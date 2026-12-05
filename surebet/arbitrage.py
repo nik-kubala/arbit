@@ -666,6 +666,24 @@ def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec,
     def bump_used(key: str, n: int = 1) -> None:
         stats[key] += n
 
+    if stats is None:
+        first_fam = None
+        multi = False
+        for raw in ev.markets.values():
+            for qs in raw.values():
+                for q in qs:
+                    f = family(q.bookmaker)
+                    if first_fam is None:
+                        first_fam = f
+                    elif f != first_fam:
+                        multi = True
+                        break
+                if multi:
+                    break
+            if multi:
+                break
+        if not multi:
+            return []
     bump = _nobump if stats is None else bump_used      # bez stats: žiadna práca ani alokácia
     fresh = _fresh_view(ev, max_age_sec, now, books, exclude, stats)
     # stávkovky s prehodenými tímami – ich kurzy sa pri tomto zápase nepoužijú; hlasujú len

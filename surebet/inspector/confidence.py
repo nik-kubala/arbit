@@ -31,16 +31,19 @@ FNS_MAX = 4                    # naraz najviac toľko sád pravidiel s vlastnou 
 
 @dataclass(frozen=True, slots=True)
 class Rules:
-    """Diagnostické pravidlá profilu; predvolené = aktuálne pravidlá (10b6b7e)."""
+    """Diagnostické pravidlá profilu; predvolené = aktuálne pravidlá (10b6b7e) s opravami 6 FP dier."""
     containment_tiers: bool = True
     anchor_substitution: bool = True
     orientation_dominance: bool = True
     witness_veto: bool = False
     window_sec: int = WINDOW
+    enhanced_normalization: bool = False
+    adaptive_window: bool = False
 
     @classmethod
     def from_params(cls, params: dict) -> "Rules":
-        return cls(**{f.name: params[f.name] for f in fields(cls)})
+        defaults = {f.name: f.default for f in fields(cls)}
+        return cls(**{f.name: params.get(f.name, defaults[f.name]) for f in fields(cls)})
 
 
 DEFAULT_RULES = Rules()
@@ -53,14 +56,14 @@ def _fns(rules: Rules) -> tuple:
     with _FNS_LOCK:
         fns = _FNS.get(rules)
         if fns is None:
-            nq = lru_cache(maxsize=48_000)(partial(_name_quality, tiers=rules.containment_tiers))
+            nq = lru_cache(maxsize=48_000)(partial(
+                _name_quality, tiers=rules.containment_tiers, enhanced=rules.enhanced_normalization))
             fns = _FNS[rules] = nq, lru_cache(maxsize=24_000)(partial(_assessment, rules=rules, nq=nq))
             while len(_FNS) > FNS_MAX:
                 _FNS.popitem(last=False)
         else:
             _FNS.move_to_end(rules)
         return fns
-
 
 @lru_cache(maxsize=24_000)
 def _words(text: str) -> tuple[str, ...]:
@@ -69,16 +72,55 @@ def _words(text: str) -> tuple[str, ...]:
     return tuple(re.findall(r"[^\W_]+", plain))
 
 
-def _name_quality(a: str, b: str, kind: str, *, tiers: bool = True) -> int:
+def _name_quality(a: str, b: str, kind: str, *, tiers: bool = True, enhanced: bool = False,
+                  ctx: frozenset[str] = frozenset(),
+                  squad_a: identity.SquadClass | None = None,
+                  squad_b: identity.SquadClass | None = None) -> int:
     if identity.exact_name(a) == identity.exact_name(b):
         return 100
+    if kind == "league":
+        if not enhanced:
+            x, y = _words(a), _words(b)
+            if not x or not y:
+                return 0
+            if x == y:
+                return 98
+            if sorted(x) == sorted(y):
+                return 96
+            common = set(x).intersection(y) - {w for w in x if len(w) < 4}
+            if not common:
+                return 0
+            ratio = SequenceMatcher(None, " ".join(x), " ".join(y), autojunk=False).ratio()
+            return min(91, int(100 * ratio)) if ratio >= .84 else 0
+        ca, cb = matcher.canon_name(a), matcher.canon_name(b)
+        if not ca or not cb:
+            return 0
+        if ca == cb:
+            return 98
+        ta, tb = set(ca.split()), set(cb.split())
+        if ta & tb - {w for w in ta if len(w) < 4}:
+            ratio = SequenceMatcher(None, ca, cb, autojunk=False).ratio()
+            return min(91, int(100 * ratio)) if ratio >= .65 else 0
+        return 0
+    if enhanced:
+        sc, _full, _near = matcher.lexical_pair_score(
+            a, b, kind=kind, ctx=ctx, squad_a=squad_a, squad_b=squad_b)
+        return sc
     if kind == "pair":
         return 0  # dvojica musí sedieť menom oboch osôb alebo overenou mapou
+    # P1: Prísna kontrola súťažnej triedy, číslovaných tímov a RIVAL/CITY/GENERIC vet aj v default profile
+    sa_cls = squad_a if squad_a is not None else identity.squad_class_from_text(a)
+    sb_cls = squad_b if squad_b is not None else identity.squad_class_from_text(b)
+    if not identity.squad_strict_compatible(sa_cls, sb_cls, kind=kind):
+        return 0
+    if kind == "team" and identity.team_suffix_marker(a) != identity.team_suffix_marker(b):
+        return 0
     x, y = _words(a), _words(b)
     if not x or not y:
         return 0
     if x == y:
         return 98
+    raw_x, raw_y = x, y
     if kind == "team":
         x = tuple(w for w in x if w not in CLUB_MARKS)
         y = tuple(w for w in y if w not in CLUB_MARKS)
@@ -92,18 +134,38 @@ def _name_quality(a: str, b: str, kind: str, *, tiers: bool = True) -> int:
     common = set(x).intersection(y) - {w for w in x if len(w) < 4}
     if not common:
         return 0  # žiadny skrytý kandidát mimo predvýberu presných tokenov
+    # Oprava 6 FP dier (Man City vs Man United, Real Madrid vs Real Sociedad, PSG vs Paris FC)
+    if common <= matcher._W1_GENERIC:
+        return 0
+    own_x = [w for w in x if w not in common]
+    own_y = [w for w in y if w not in common]
+    if own_x and own_y:
+        rx = [matcher._gk(w) for w in own_x]
+        ry = [matcher._gk(w) for w in own_y]
+        if all(w in matcher._W1_RIVAL for w in rx) and all(w in matcher._W1_RIVAL for w in ry) and not (set(rx) & set(ry)):
+            return 0
+        if common <= (matcher._W1_CITY | ctx):
+            if (any(w not in matcher._W1_CITY and w not in matcher._W1_GENERIC for w in own_x)
+                    and any(w not in matcher._W1_CITY and w not in matcher._W1_GENERIC for w in own_y)):
+                return 0
+            if any(matcher._gk(w) in matcher._W1_RIVAL for w in own_x + own_y):
+                return 0
+    elif common <= matcher._W1_CITY and (own_x or own_y):
+        short_raw = raw_x if len(x) <= len(y) else raw_y
+        if any(w in CLUB_MARKS for w in short_raw):
+            extra = own_x + own_y
+            if any(w not in matcher._W1_CITY and w not in matcher._W1_GENERIC for w in extra) or any(
+                    matcher._gk(w) in matcher._W1_RIVAL for w in extra):
+                return 0
     ratio = SequenceMatcher(None, " ".join(x), " ".join(y), autojunk=False).ratio()
     if ratio >= .84:
         return min(91, int(100 * ratio))
-    # Slabšie, odstupňované dôkazy (iba tímy): skrátený/predĺžený zápis toho istého klubu („Marseille“ –
-    # „Olympique Marseille“) aj spoločné výrazné slovo. Iná značka družstva (B, II, ženy, U19) nikdy.
-    if not tiers or kind != "team" or identity.squad_class_from_text(a) != identity.squad_class_from_text(b):
+    if not tiers or kind != "team":
         return 0
     short, long = sorted((set(x), set(y)), key=len)
     if {w for w in short if len(w) >= 3} <= long:
         return 70
     return int(60 * ratio)
-
 
 @dataclass(frozen=True, slots=True)
 class Pair:
@@ -126,7 +188,7 @@ class Header:
     countries: frozenset
     score: tuple | None
     evidence: identity.FixtureEvidence
-
+    game: str | None = None
 
 @dataclass(slots=True)
 class Candidates:
@@ -144,16 +206,22 @@ def header_key(ev: Event) -> tuple:
             ev.participant_ids, ev.identity_conflict, ev.identity_extra_refs, ev.identity_extra_headers)
 
 
-def _participant(a, b, an: str, bn: str, kind: str, nq=None) -> tuple[int, bool]:
+def _participant(a, b, an: str, bn: str, kind: str, nq=None, *,
+                 enhanced: bool = False, ctx: frozenset[str] = frozenset(),
+                 squad_a: identity.SquadClass | None = None,
+                 squad_b: identity.SquadClass | None = None) -> tuple[int, bool]:
     if a[0] == b[0] == "mapped":
         return (100, True) if a == b else (0, False)
     if a[0] == b[0] == "pair":
         if a == b:
             return 100, all(p[0] == "mapped" for p in a[1:])
-        # Ani rovnaký text nesmie zakryť overený rozpor jednotlivých hráčov.
-        return 0, False
-    return (nq or _fns(DEFAULT_RULES)[0])(an, bn, kind), False
-
+        if not enhanced:
+            return 0, False
+        # Pri enhanced: ak obaja hráči v páre sú zamapovaní na iné kanonické ID, je to konflikt
+        if all(p[0] == "mapped" for p in a[1:]) and all(p[0] == "mapped" for p in b[1:]):
+            return 0, False
+        return (nq or _fns(DEFAULT_RULES)[0])(an, bn, "pair", ctx=ctx, squad_a=squad_a, squad_b=squad_b), False
+    return (nq or _fns(DEFAULT_RULES)[0])(an, bn, kind, ctx=ctx, squad_a=squad_a, squad_b=squad_b), False
 def _evidence_key(sig):
     return None if sig is None else (sig.instance, sig.sides, sig.competition, sig.refs, sig.anchors)
 
@@ -168,6 +236,9 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False, rules: Rule
     x, y = a.evidence, b.evidence
     if a.kind != b.kind or (a.countries and b.countries and not a.countries & b.countries):
         return None
+    # P1: Rozdielne esportové tituly rovnakého tímu (Team Liquid CS2 vs Team Liquid LoL) sú rôzne zápasy.
+    if a.game and b.game and a.game != b.game:
+        return None
     if x.competition and y.competition and x.competition != y.competition:
         return None
     refs = dict(x.refs)
@@ -178,32 +249,65 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False, rules: Rule
     if left and right and left != right:
         return None
     delta = abs(x.instance[2] - y.instance[2])
-    if delta > rules.window_sec:
+    sport = x.instance[0]
+    max_possible_win = matcher.sport_window_sec(sport, strong_both=True, base_sec=rules.window_sec) if rules.adaptive_window else rules.window_sec
+    if delta > max_possible_win:
         return None
     possible = []
     # Spoločná dôveryhodná kotva (napr. auditované sportradar ID) nahradí chýbajúcu zhodu mena jednej strany;
     # rozpor (iný zamapovaný účastník, dvojica) nenahradí nikdy. Skóre ostáva nízke: min(domáci, hostia) = 0.
     anchored = rules.anchor_substitution and bool(x.anchors & y.anchors)
-    tags_a, tags_b = tuple(map(matcher._tags, a.sides)), tuple(map(matcher._tags, b.sides))
+    if rules.enhanced_normalization:
+        tags_a = tuple(matcher.player_tag(s) or None for s in a.sides)
+        tags_b = tuple(matcher.player_tag(s) or None for s in b.sides)
+    else:
+        tags_a, tags_b = tuple(map(matcher._tags, a.sides)), tuple(map(matcher._tags, b.sides))
+    # Kontextové slová zdieľané oboma tímami v tom istom zápase (napr. Tel Aviv, Milano)
+    ctx_words: frozenset[str] = frozenset()
+    if a.kind == "team":
+        ta0 = set(matcher.canonical_tokens(a.sides[0], "team"))
+        ta1 = set(matcher.canonical_tokens(a.sides[1], "team"))
+        tb0 = set(matcher.canonical_tokens(b.sides[0], "team"))
+        tb1 = set(matcher.canonical_tokens(b.sides[1], "team"))
+        ctx_words = frozenset((ta0 & ta1) | (tb0 & tb1))
     for rev in (False, True):
         if tags_a != (tags_b[::-1] if rev else tags_b):
             continue
-        strength, mapped, classes = [], [], []
+        strength, raw_strength, mapped, classes = [], [], [], []
+        youth_or_women = False
         for i in (0, 1):
             j = i ^ rev
-            (left, lc), (right, rc) = x.sides[i], y.sides[j]
+            (left_s, lc), (right_s, rc) = x.sides[i], y.sides[j]
             lk, rk = lc.split("/"), rc.split("/")
-            if any(p != identity.UNKNOWN and q != identity.UNKNOWN and p != q for p, q in zip(lk, rk)):
+            cls_l = identity.SquadClass(lk[0], lk[1], lk[2])
+            cls_r = identity.SquadClass(rk[0], rk[1], rk[2])
+            if cls_l.gender == "women" or cls_r.gender == "women" or cls_l.age != identity.UNKNOWN or cls_r.age != identity.UNKNOWN:
+                youth_or_women = True
+            # Oprava P1: prísna kompatibilita súťažnej triedy (Barcelona vs Barcelona B, Vítkovice vs Vítkovice B)
+            if not identity.squad_strict_compatible(cls_l, cls_r, kind=a.kind):
                 break
-            value, verified = _participant(left, right, a.sides[i], b.sides[j], a.kind, nq)
-            if not value and (not anchored or "pair" in (left[0], right[0]) or left[0] == right[0] == "mapped"):
+            value, verified = _participant(
+                left_s, right_s, a.sides[i], b.sides[j], a.kind, nq,
+                enhanced=rules.enhanced_normalization, ctx=ctx_words,
+                squad_a=cls_l, squad_b=cls_r)
+            if not value and (not anchored or "pair" in (left_s[0], right_s[0]) or left_s[0] == right_s[0] == "mapped"):
                 break
+            raw_strength.append(value)
             strength.append(min(value, 80) if a.kind == "person" and not verified
                             and (_abbreviated(a.sides[i]) or _abbreviated(b.sides[j])) else value)
             mapped.append(verified)
             classes.append(lk == rk and all(p != identity.UNKNOWN for p in lk))
         else:
             if any(strength):
+                if rules.adaptive_window:
+                    strong_both = min(raw_strength) >= 85
+                    allowed_dt = matcher.sport_window_sec(
+                        sport, strong_both=strong_both, youth_or_women=youth_or_women, base_sec=rules.window_sec)
+                    if rev:
+                        # Prehodené poradie strán akceptuj iba pri tesnom čase výkopu (zabráni zlučovaniu odviet)
+                        allowed_dt = min(allowed_dt, rules.window_sec)
+                    if delta > allowed_dt:
+                        continue
                 possible.append((rev, strength, mapped, classes))
     if not possible:
         return None
@@ -259,15 +363,23 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False, rules: Rule
     return min(99, round(points)), "swapped" if rev else "same", home, away, delta, tuple(support), tuple(missing)
 
 
-def _index_keys(head: Header, window: int = WINDOW):
+def _index_keys(head: Header, window: int = WINDOW, *, enhanced: bool = False):
     sig = head.evidence
-    # Každé prijaté porovnanie zdieľa presný token alebo odvodenú identitu účastníka.
+    # Každé prijaté porovnanie zdieľa presný token, kanonický/transliterovaný kľúč alebo identitu účastníka.
     words = {word for name in head.sides for word in _words(name)}
     keys = {("name", word) for word in words} | {("side", side) for side, _ in sig.sides} | sig.anchors
+    if enhanced:
+        for name in head.sides:
+            for tok in matcher.canonical_tokens(name, head.kind):
+                if len(tok) >= 2:
+                    keys.add(("cn", tok))
+                    if len(tok) >= 5:
+                        keys.add(("tr", matcher.tr_fold(tok)))
+                        keys.add(("tr1", matcher.tr1_fold(tok)))
+                        keys.add(("pre5", tok[:5]))
     sport, live, start, _ = sig.instance
     slot = int(start // window)
     return keys, sport, live, slot
-
 
 def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(), incomplete=(),
                rules: Rules = DEFAULT_RULES) -> Candidates:
@@ -366,18 +478,19 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
             block(mid, "alternate_header")
         kind = "pair" if sig.sides[0][0][0] == "pair" else (
             "person" if ev.sport in {"tennis", "tabletennis", "table-tennis", "badminton"} else "team")
+        game = identity.esport_game(ev.league or "") if ev.sport == "esports" else None
         head = headers[mid] = Header((ev.home, ev.away), ev.league or "", kind, matcher._league_countries(ev.league),
-                                     matcher._norm_score(ev.score) if ev.live else None, sig)
+                                     matcher._norm_score(ev.score) if ev.live else None, sig, game=game)
         if ev.live and head.score is None:
             block(mid, "live_no_score")      # LIVE hlavička bez skóre môže iba vylúčiť nejednoznačnosť
-        keys, sport, live, slot = _index_keys(head, window)
+        index_win = matcher.sport_window_sec(ev.sport, strong_both=True, base_sec=window) if rules.adaptive_window else window
+        keys, sport, live, slot = _index_keys(head, index_win, enhanced=rules.enhanced_normalization)
         nearby = {other for key in keys for pos in (slot - 1, slot, slot + 1)
                   for other in index.get((sport, live, pos, key), ())}
         for other in nearby:
             prev = headers[other]
-            if abs(prev.evidence.instance[2] - sig.instance[2]) > window:
+            if abs(prev.evidence.instance[2] - sig.instance[2]) > index_win:
                 continue
-            counts["comparisons"] += 1
             if counts["comparisons"] > MAX_COMPARISONS:
                 counts["truncated"] = True
                 return result                 # neúplný predvýber nevie vylúčiť konkurentov

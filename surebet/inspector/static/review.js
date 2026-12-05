@@ -1,0 +1,254 @@
+/* Dedikovaná karta Identita, Učenie & Review Queue (Wave 1 C10).
+   Zobrazuje stavy mapovaní (VERIFIED, CANDIDATE, QUARANTINED, REJECTED/REVOKED),
+   aktivitu učenia, 3-kategóriovú Review Queue (identity / market_classification / odds_anomaly)
+   a bezpečný XLSX export + dvojstupňový preview → potvrdený import. */
+(function () {
+  "use strict";
+
+  const R = {
+    cat: "",
+    book: "",
+    status: "pending",
+    queue: null,
+    learning: null,
+    err: null,
+    preview: null,
+    fileBytes: null,
+    fileName: "",
+    applyResult: null,
+  };
+
+  function escHtml(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  async function fetchJson(url, opts) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  async function loadReviewData() {
+    R.err = null;
+    try {
+      const qs = new URLSearchParams();
+      if (R.cat) qs.set("category", R.cat);
+      if (R.book) qs.set("bookmaker", R.book);
+      if (R.status) qs.set("status", R.status);
+      const [q, l] = await Promise.all([
+        fetchJson(`/api/review/queue?${qs.toString()}`),
+        fetchJson("/api/identity/learning"),
+      ]);
+      R.queue = q;
+      R.learning = l;
+    } catch (e) {
+      R.err = e.message || String(e);
+    }
+    renderReviewContent();
+  }
+
+  function exportUrl() {
+    const qs = new URLSearchParams();
+    if (R.cat) qs.set("category", R.cat);
+    if (R.book) qs.set("bookmaker", R.book);
+    if (R.status) qs.set("status", R.status);
+    return `/api/review/export.xlsx?${qs.toString()}`;
+  }
+
+  function renderLearningSection() {
+    const l = R.learning;
+    if (!l || !l.available) {
+      return '<div class="card"><h3>Identita &amp; adaptívne učenie</h3><p class="note">Register identity nie je momentálne dostupný alebo neobsahuje záznamy učenia.</p></div>';
+    }
+    const cnt = l.counts || {};
+    const badges = [
+      ["VERIFIED", "Overené", "ok"],
+      ["CANDIDATE", "Kandidáti", "warn"],
+      ["QUARANTINED", "V karanténe", "bad"],
+      ["REJECTED", "Zamietnuté", "stale"],
+      ["REVOKED", "Revokované", "stale"],
+    ].map(([k, lbl, cls]) => `<span class="tag ${cls}">${lbl}: <b>${escHtml(cnt[k] || 0)}</b></span>`).join(" ");
+
+    const quar = (l.states && l.states.QUARANTINED) || [];
+    const verified = (l.states && l.states.VERIFIED) || [];
+    const autoLearned = verified.filter((x) => String(x.provenance || "").startsWith("auto:"));
+    const activity = (l.activity || []).slice(0, 15);
+
+    return `<div class="card">
+      <h3>Identita &amp; adaptívne učenie</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">${badges}
+        <span class="tag ok">Automaticky naučené: <b>${autoLearned.length}</b></span>
+      </div>
+      ${quar.length ? `<div class="banner warn" style="margin-bottom:10px"><div><b>Konflikty / Karanténa (${quar.length}):</b> tieto mapovania sú okamžite vyradené z overenej publikácie, kým ich nepotvrdíte alebo neodmietnete.</div></div>
+        <table class="tbl"><tr><th>Typ</th><th>Stávkovka</th><th>Šport</th><th>Natívny názov</th><th>Navrhovaný kanonický</th><th>Dôvod</th></tr>
+        ${quar.slice(0, 20).map((x) => `<tr><td class="mono">${escHtml(x.kind)}</td><td>${escHtml(x.bookmaker)}</td><td>${escHtml(x.sport)}</td><td class="mono">${escHtml(x.native)}</td><td class="mono">${escHtml(x.canonical)}</td><td>${escHtml(x.reason || "")}</td></tr>`).join("")}
+        </table>` : '<p class="note">Žiadne mapovania v karanténe.</p>'}
+      <details style="margin-top:8px"><summary>Posledná aktivita učenia a auditu (${activity.length})</summary>
+        ${activity.length ? `<table class="tbl" style="margin-top:6px"><tr><th>Čas</th><th>Predmet</th><th>Akcia</th><th>Detail</th></tr>
+        ${activity.map((a) => `<tr><td class="mono">${escHtml(new Date((a.at || 0) * 1000).toISOString().slice(0, 19).replace("T", " "))}</td><td class="mono">${escHtml(a.subject)}</td><td><b>${escHtml(a.action)}</b></td><td class="dim">${escHtml(a.detail)}</td></tr>`).join("")}
+        </table>` : '<p class="note">Zatiaľ bez zaznamenanej aktivity učenia.</p>'}
+      </details>
+    </div>`;
+  }
+
+  function renderPreviewBox() {
+    if (!R.preview) return "";
+    const p = R.preview;
+    const s = p.summary || {};
+    const canApply = (s.valid || 0) > 0 && !p.already_applied;
+    return `<div class="card" style="border-color:var(--accent,#3b82f6)">
+      <h3>Náhľad XLSX importu (${escHtml(R.fileName)}) — bez zápisu do databázy</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <span class="tag ok">Platné zmeny: <b>${escHtml(s.valid || 0)}</b></span>
+        <span class="tag bad">Konflikty: <b>${escHtml(s.conflicts || 0)}</b></span>
+        <span class="tag bad">Neplatné riadky: <b>${escHtml(s.invalid || 0)}</b></span>
+        <span class="tag stale">Už vyriešené: <b>${escHtml(s.already_resolved || 0)}</b></span>
+        <span class="tag stale">Ponechané prázdne: <b>${escHtml(s.skipped_unresolved || 0)}</b></span>
+      </div>
+      ${p.already_applied ? '<div class="banner warn">Tento súbor už bol v minulosti aplikovaný (idempotentný import).</div>' : ""}
+      ${(p.valid_changes || []).length ? `<table class="tbl"><tr><th>Riadok</th><th>Proposal ID</th><th>Kategória</th><th>Rozhodnutie</th><th>Cieľ</th><th>Očakávaný dopad</th></tr>
+        ${p.valid_changes.slice(0, 50).map((c, idx) => `<tr><td class="mono">${escHtml(c.row)}</td><td class="mono">${escHtml(c.proposal_id)}</td><td>${escHtml(c.category)}</td><td><b>${escHtml(c.decision)}</b></td><td class="mono">${escHtml(c.target_canonical || "–")}</td><td class="dim">${escHtml((p.expected_effects[idx] && p.expected_effects[idx].effect) || "")}</td></tr>`).join("")}
+      </table>` : ""}
+      ${(p.conflicts || []).length ? `<div class="banner bad" style="margin-top:8px"><div><b>Konflikty (${p.conflicts.length}):</b> ${p.conflicts.slice(0, 10).map((x) => `${escHtml(x.proposal_id || "riadok " + x.row)}: ${escHtml(x.error)}`).join(" · ")}</div></div>` : ""}
+      ${(p.invalid_rows || []).length ? `<div class="banner bad" style="margin-top:8px"><div><b>Neplatné riadky (${p.invalid_rows.length}):</b> ${p.invalid_rows.slice(0, 10).map((x) => `riadok ${escHtml(x.row)}: ${escHtml(x.error)}`).join(" · ")}</div></div>` : ""}
+      <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
+        <input id="rq-author" type="text" value="operator" placeholder="Autor rozhodnutia" style="padding:6px 8px">
+        <button id="rq-apply" class="btn" type="button" ${canApply ? "" : "disabled"}>Potvrdiť a transakčne aplikovať (${escHtml(s.valid || 0)})</button>
+        <button id="rq-cancel-prev" class="btn" type="button">Zrušiť náhľad</button>
+      </div>
+    </div>`;
+  }
+
+  function renderReviewContent() {
+    const root = document.getElementById("rq-root");
+    if (!root) return;
+    const q = R.queue;
+    const stats = (q && q.stats) || { total: 0, pending: 0, by_category: {} };
+    const proposals = (q && q.proposals) || [];
+    root.innerHTML = `
+      ${R.err ? `<div class="banner bad">${escHtml(R.err)}</div>` : ""}
+      ${R.applyResult ? `<div class="banner ok">Import aplikovaný: ${escHtml(R.applyResult.applied)} zmien${R.applyResult.idempotent_replay ? " (opakované nahratie — bez duplikácie)" : ""}.</div>` : ""}
+      ${renderLearningSection()}
+      <div class="card">
+        <h3 style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          Jednotná Review Queue (${escHtml(stats.pending || 0)} čakajúcich / ${escHtml(stats.total || 0)} celkom)
+          <span class="spacer"></span>
+          <a class="btn" href="${escHtml(exportUrl())}" download>Stiahnuť XLSX</a>
+        </h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px;align-items:center">
+          <label>Kategória:
+            <select id="rq-cat">
+              <option value="" ${R.cat === "" ? "selected" : ""}>Všetky</option>
+              <option value="identity" ${R.cat === "identity" ? "selected" : ""}>identity</option>
+              <option value="market_classification" ${R.cat === "market_classification" ? "selected" : ""}>market_classification</option>
+              <option value="odds_anomaly" ${R.cat === "odds_anomaly" ? "selected" : ""}>odds_anomaly</option>
+            </select>
+          </label>
+          <label>Stav:
+            <select id="rq-status">
+              <option value="pending" ${R.status === "pending" ? "selected" : ""}>pending</option>
+              <option value="" ${R.status === "" ? "selected" : ""}>Všetky</option>
+              <option value="approved" ${R.status === "approved" ? "selected" : ""}>approved</option>
+              <option value="corrected" ${R.status === "corrected" ? "selected" : ""}>corrected</option>
+              <option value="rejected" ${R.status === "rejected" ? "selected" : ""}>rejected</option>
+              <option value="quarantined" ${R.status === "quarantined" ? "selected" : ""}>quarantined</option>
+            </select>
+          </label>
+          <label>Stávkovka:
+            <input id="rq-book" type="text" value="${escHtml(R.book)}" placeholder="napr. FortunaSK" style="width:130px">
+          </label>
+          <button id="rq-reload" class="btn" type="button">Obnoviť</button>
+          <span class="spacer"></span>
+          <input id="rq-file" type="file" accept=".xlsx">
+          <button id="rq-preview-btn" class="btn" type="button">Náhľad importu XLSX</button>
+        </div>
+        ${renderPreviewBox()}
+        ${proposals.length ? `<table class="tbl">
+          <tr><th>ID / Rev</th><th>Kategória</th><th>Stávkovka · Šport</th><th>Natívny vstup</th><th>Navrhovaný cieľ</th><th>Dôvod</th><th class="num">Výskyty</th><th>Stav</th></tr>
+          ${proposals.slice(0, 150).map((p) => `<tr>
+            <td class="mono">${escHtml(p.proposal_id)}<div class="dim">rev ${escHtml(p.decision_revision)}</div></td>
+            <td><span class="tag">${escHtml(p.category)}</span><div class="dim">${escHtml(p.entity_type)}</div></td>
+            <td><b>${escHtml(p.bookmaker || "–")}</b><div class="dim">${escHtml(p.sport || "–")}${p.competition ? " · " + escHtml(p.competition) : ""}</div></td>
+            <td class="mono">${escHtml(JSON.stringify(p.raw_labels || p.native_identifiers || {}))}</td>
+            <td class="mono">${escHtml(p.suggested_canonical || "–")}</td>
+            <td>${escHtml(p.reason || "–")}</td>
+            <td class="num mono">${escHtml(p.observation_count)}</td>
+            <td><span class="tag ${p.status === "approved" || p.status === "corrected" ? "ok" : p.status === "pending" ? "warn" : "stale"}">${escHtml(p.status)}</span></td>
+          </tr>`).join("")}
+        </table>` : '<p class="note">Žiadne položky pre zvolený filter.</p>'}
+      </div>`;
+
+    const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+    bind("rq-cat", "change", (e) => { R.cat = e.target.value; loadReviewData(); });
+    bind("rq-status", "change", (e) => { R.status = e.target.value; loadReviewData(); });
+    bind("rq-reload", "click", () => {
+      const bk = document.getElementById("rq-book");
+      R.book = bk ? bk.value.trim() : "";
+      loadReviewData();
+    });
+    bind("rq-preview-btn", "click", async () => {
+      const fi = document.getElementById("rq-file");
+      if (!fi || !fi.files || !fi.files[0]) {
+        R.err = "Najprv vyberte vyplnený .xlsx súbor.";
+        renderReviewContent();
+        return;
+      }
+      R.err = null;
+      R.applyResult = null;
+      R.fileName = fi.files[0].name;
+      R.fileBytes = await fi.files[0].arrayBuffer();
+      try {
+        R.preview = await fetchJson("/api/review/import/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+          body: R.fileBytes,
+        });
+      } catch (e) {
+        R.preview = null;
+        R.err = `Chyba náhľadu XLSX: ${e.message || e}`;
+      }
+      renderReviewContent();
+    });
+    bind("rq-cancel-prev", "click", () => {
+      R.preview = null;
+      R.fileBytes = null;
+      renderReviewContent();
+    });
+    bind("rq-apply", "click", async () => {
+      if (!R.preview || !R.fileBytes) return;
+      const authorEl = document.getElementById("rq-author");
+      const author = (authorEl && authorEl.value.trim()) || "operator";
+      try {
+        R.err = null;
+        R.applyResult = await fetchJson(
+          `/api/review/import/apply?confirm=1&author=${encodeURIComponent(author)}&expected_hash=${encodeURIComponent(R.preview.import_hash)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+            body: R.fileBytes,
+          }
+        );
+        R.preview = null;
+        R.fileBytes = null;
+        await loadReviewData();
+      } catch (e) {
+        R.err = `Chyba aplikovania XLSX: ${e.message || e}`;
+        renderReviewContent();
+      }
+    });
+  }
+
+  window.renderReviewView = function renderReviewView() {
+    const app = document.getElementById("app");
+    if (!app) return;
+    app.innerHTML = '<div class="arb"><div class="arb-in stack" id="rq-root"><div class="boot">Načítavam Review Queue…</div></div></div>';
+    loadReviewData();
+  };
+})();

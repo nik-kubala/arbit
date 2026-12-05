@@ -19,6 +19,7 @@ nezahodí. Potvrdené skupiny nesú members a canonical_id.
 """
 from __future__ import annotations
 
+import copy
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -196,6 +197,498 @@ CLUB_ALIASES = {
     "omag consolini san giovanni women": "marignano women",   # Omag Consolini San Giovanni = Marignano (ženský volejbal, T-pár)
     "cefat": "atletas do tirol", "cefat ce": "atletas do tirol",  # CEFAT = CF Atletas do Tirol (futsal)
 }
+
+# ---------------------------------------------------------------------------
+# Wave 1 (P1/P5/P6): Viacjazyčná kanonikalizácia, transliterácia, RIVAL/CITY/ctx vetá
+# a športovo adaptívne časové okná (zdieľané medzi matcher.resolve_verified a inspector/confidence.py).
+# ---------------------------------------------------------------------------
+
+_W1_PHRASES: dict[str, str] = {
+    "faerske ostrovy": "faroe islands", "cerna hora": "montenegro", "cierna hora": "montenegro",
+    "severni irsko": "northern ireland", "severne irsko": "northern ireland", "sev irsko": "northern ireland",
+    "bosna a hercegovina": "bosnia", "bosnia and herzegovina": "bosnia", "bosnia herzegovina": "bosnia",
+    "severni makedonie": "north macedonia", "severne macedonsko": "north macedonia",
+    "sev macedonsko": "north macedonia", "nordmazedonien": "north macedonia",
+    "san marino": "sanmarino", "novy zeland": "new zealand", "jizni korea": "south korea",
+    "juzna korea": "south korea", "korea republic": "south korea", "republic of korea": "south korea",
+    "spojene arabske emiraty": "uae", "united arab emirates": "uae",
+    "saudska arabie": "saudi arabia", "saudska arabia": "saudi arabia",
+    "spojene staty": "usa", "united states": "usa", "jizni afrika": "south africa", "juzna afrika": "south africa",
+    "pobrezi slonoviny": "ivory coast", "pobrezie slonoviny": "ivory coast",
+    "pobr slonoviny": "ivory coast", "cote d ivoire": "ivory coast",
+    "kapverdy": "cape verde", "cabo verde": "cape verde", "trinidad a tobago": "trinidad and tobago",
+    "dominikanska republika": "domrep", "dominikanska rep": "domrep",
+    "dominican republic": "domrep", "dominican rep": "domrep",
+    "svata lucie": "st lucia", "svata lucia": "st lucia", "saint lucia": "st lucia",
+    "stredoafricka republika": "central african republic", "stredoafr rep": "central african republic",
+    "czech republic": "czech", "severna korea": "north korea",
+    "v britania": "great britain", "velka britania": "great britain", "velka britanie": "great britain",
+    "n zeland": "new zealand", "s arabia": "saudi arabia", "j korea": "south korea",
+    "st petersburg": "st petersburg", "sankt peterburg": "st petersburg", "petrohrad": "st petersburg",
+    # Klubové skratky
+    "man city": "manchester city", "man united": "manchester united", "man utd": "manchester united",
+    "sporting l": "sporting lisboa", "un berlin": "union berlin", "univ cluj": "universitatea cluj",
+    "part beograd": "partizan beograd", "v sarsfield": "velez sarsfield", "santa fe": "santafe",
+    "paris sg": "paris saint germain", "psg": "paris saint germain",
+    "hap haifa": "hapoel haifa", "hap tel aviv": "hapoel tel aviv", "hap beer sheva": "hapoel beer sheva",
+    "mac haifa": "maccabi haifa", "mac tel aviv": "maccabi tel aviv",
+}
+
+_W1_WORDS: dict[str, str] = {
+    "island": "iceland", "lotysko": "latvia", "lotyssko": "latvia", "rakusko": "austria", "rakousko": "austria",
+    "svajciarsko": "switzerland", "svycarsko": "switzerland", "francuzsko": "france", "francie": "france",
+    "taliansko": "italy", "italie": "italy", "anglicko": "england", "anglie": "england",
+    "grecko": "greece", "recko": "greece", "bielorusko": "belarus", "belorusko": "belarus",
+    "belgicko": "belgium", "belgie": "belgium", "brazilia": "brazil", "brazilie": "brazil",
+    "australie": "australia", "australsko": "australia", "gruzinsko": "georgia", "gruzie": "georgia",
+    "armensko": "armenia", "armenie": "armenia", "albansko": "albania", "albanie": "albania",
+    "luxembursko": "luxembourg", "lucembursko": "luxembourg", "makedonie": "north macedonia",
+    "macedonsko": "north macedonia", "lichtenstejnsko": "liechtenstein", "lichtenstajnsko": "liechtenstein",
+    "argentinie": "argentina", "argentina": "argentina", "bolivie": "bolivia", "kostarika": "costa rica",
+    "jamajka": "jamaica", "salvador": "el salvador", "katar": "qatar", "irak": "iraq",
+    "jordansko": "jordan", "libanon": "lebanon", "syrie": "syria", "kuvajt": "kuwait",
+    "indie": "india", "indonesie": "indonesia", "indonezia": "indonesia", "thajsko": "thailand",
+    "malajsie": "malaysia", "malajzia": "malaysia", "filipiny": "philippines", "zambie": "zambia",
+    "keni": "kenya", "kena": "kenya", "jar": "south africa", "cesko": "czech", "czechia": "czech",
+    "slovensko": "slovakia", "spanelsko": "spain", "spanielsko": "spain", "litva": "lithuania",
+    "svedsko": "sweden", "kanada": "canada", "nemecko": "germany", "skotsko": "scotland",
+    "irsko": "ireland", "polsko": "poland", "madarsko": "hungary", "slovinsko": "slovenia",
+    "chorvatsko": "croatia", "srbsko": "serbia", "rumunsko": "romania", "bulharsko": "bulgaria",
+    "turecko": "turkey", "turkiye": "turkey", "ukrajina": "ukraine", "rusko": "russia",
+    "estonsko": "estonia", "finsko": "finland", "norsko": "norway", "dansko": "denmark",
+    "nizozemsko": "netherlands", "holandsko": "netherlands", "portugalsko": "portugal",
+    "japonsko": "japan", "cina": "china", "kazachstan": "kazakhstan", "mexiko": "mexico",
+    "izrael": "israel", "kypr": "cyprus", "moldavsko": "moldova", "azerbajdzan": "azerbaijan",
+    "maroko": "morocco", "tunisko": "tunisia", "alzirsko": "algeria", "nigerie": "nigeria",
+    "kamerun": "cameroon", "kolumbie": "colombia", "kolumbia": "colombia", "ekvador": "ecuador",
+    "portoriko": "puerto rico", "dominika": "dominica", "bermudy": "bermuda", "komory": "comoros",
+    "kongo": "congo", "uruguaj": "uruguay", "paraguaj": "paraguay", "cile": "chile",
+    "tchajwan": "taiwan", "singapur": "singapore", "bahrajn": "bahrain", "brasil": "brazil",
+    # DE (Bet365)
+    "armenien": "armenia", "zypern": "cyprus", "schottland": "scotland", "deutschland": "germany",
+    "osterreich": "austria", "oesterreich": "austria", "schweiz": "switzerland", "frankreich": "france",
+    "italien": "italy", "spanien": "spain", "niederlande": "netherlands", "belgien": "belgium",
+    "tschechien": "czech", "slowakei": "slovakia", "polen": "poland", "ungarn": "hungary",
+    "kroatien": "croatia", "serbien": "serbia", "rumanien": "romania", "bulgarien": "bulgaria",
+    "griechenland": "greece", "turkei": "turkey", "russland": "russia", "schweden": "sweden",
+    "norwegen": "norway", "danemark": "denmark", "finnland": "finland", "irland": "ireland",
+    "nordirland": "northern ireland", "albanien": "albania", "georgien": "georgia", "moldawien": "moldova",
+    "kasachstan": "kazakhstan", "litauen": "lithuania", "lettland": "latvia", "estland": "estonia",
+    "slowenien": "slovenia", "luxemburg": "luxembourg", "weissrussland": "belarus",
+    "aserbaidschan": "azerbaijan", "nordmazedonien": "north macedonia",
+    # Mestá (EN/SK/CS/DE)
+    "munich": "munchen", "mnichov": "munchen", "prague": "praha", "vienna": "wien", "vieden": "wien",
+    "cologne": "koln", "kolner": "koln", "turin": "torino", "milan": "milano", "rome": "roma", "rim": "roma",
+    "drazdany": "dresden", "lipsko": "leipzig", "neapol": "napoli", "janov": "genoa", "antverpy": "antwerp",
+    "bremy": "bremen", "stetin": "szczecin", "zahreb": "zagreb", "kodan": "copenhagen", "kobenhavn": "copenhagen",
+    "lubljana": "ljubljana", "lublana": "ljubljana", "solun": "thessaloniki",
+    "kyjiv": "kyiv", "kiev": "kyiv", "kijev": "kyiv", "kyjev": "kyiv",
+    "kluz": "cluj", "charkov": "kharkiv", "ateny": "athens", "belehrad": "beograd", "belgrade": "beograd",
+    "lisabon": "lisboa", "lisbon": "lisboa", "varsava": "warszawa", "warsaw": "warszawa",
+    "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti",
+    "moskva": "moscow", "pireus": "piraeus", "naser": "nasr", "nasser": "nasr",
+    # Skratky klubových predpôn (zachráni Hap.Haifa bez oslabenia ctx)
+    "hap": "hapoel", "mac": "maccabi", "utd": "united", "atl": "atletico",
+}
+
+_W1_COUNTRIES = frozenset(_W1_WORDS.values()) | frozenset(_W1_PHRASES.values())
+_W1_PHRASE_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in sorted(_W1_PHRASES, key=len, reverse=True)) + r")\b"
+)
+_W1_SPECIAL_TRANS = str.maketrans({
+    "ø": "o", "Ø": "o", "æ": "ae", "Æ": "ae", "đ": "d", "Đ": "d",
+    "ł": "l", "Ł": "l", "œ": "oe", "Œ": "oe", "þ": "th", "Þ": "th", "ß": "ss",
+})
+_W1_STOP = frozenset({
+    "fc", "sc", "sk", "sv", "ac", "fk", "cf", "cd", "afc", "bk", "hc", "hk", "tsg", "vfb", "vfl", "rb",
+    "as", "us", "ss", "ud", "club", "de", "the", "if", "ik", "nk", "mfk", "ofk", "tj", "ks", "kv", "jk",
+    "cs", "ca", "cr", "se", "ec", "sd", "fsv", "spvgg", "ssc", "calcio", "v", "vs", "sa", "spor", "kk",
+    "gnk", "hnk", "kfc", "bc", "sk", "msk", "mhk", "jhc", "mhc", "cfc", "rc", "rcd", "sl",
+})
+_W1_GENERIC = frozenset({
+    "al", "el", "la", "le", "los", "town", "city", "united", "utd", "county", "rovers", "athletic",
+    "atletico", "sporting", "real", "deportivo", "inter", "dynamo", "dinamo", "olympic", "olympique",
+    "ol", "st", "saint", "san", "santa", "sport", "sports", "fk", "team", "esports", "gaming",
+    "academy", "junior", "juniors", "hapoel", "hap", "maccabi", "mac", "beitar", "bnei", "ironi",
+    "sk", "spor", "clube", "esporte", "nacional", "union", "racing", "gimnasia", "independiente",
+    "sparta", "slavia", "banik", "dukla", "slovan", "tatran", "lokomotiv", "spartak", "cska",
+})
+_W1_CITY = frozenset({
+    "zagreb", "praha", "prague", "praga", "bratislava", "kosice", "budapest", "wien", "vienna",
+    "beograd", "belgrade", "warszawa", "warsaw", "krakow", "cracow", "ljubljana", "sofia",
+    "bucuresti", "bucharest", "moskva", "moscow", "kyiv", "kiev", "istanbul", "madrid", "lisboa",
+    "lisbon", "roma", "rome", "milano", "milan", "london", "paris", "berlin", "munchen", "munich",
+    "plzen", "brno", "ostrava", "zilina", "nitra", "trnava", "athens", "athina", "sarajevo",
+    "skopje", "tirana", "podgorica", "riga", "vilnius", "tallinn", "minsk", "amsterdam", "brussels",
+    "barcelona", "split", "rijeka", "osijek", "torino", "genoa", "verona",
+})
+_W1_RIVAL = frozenset({
+    "city", "united", "inter", "milano", "real", "athletic", "atletico", "rovers", "county",
+    "town", "sporting", "dynamo", "olympic", "olympique", "wednesday", "wanderers", "albion",
+    "hotspur", "forest", "palace", "villa", "sociedad", "rayo", "espanyol", "germain", "paris",
+    "lokomotiv", "spartak", "cska", "torpedo", "slavia", "sparta", "hapoel", "maccabi", "beitar",
+})
+_W1_MARKER_WORD = re.compile(
+    r"^(?:u\d{2}s?|ii|iii|res|rez|reserves?|rezervy|women|zeny|ladies|wfc|jong|castilla|atletic|"
+    r"amateure|youth|juniors?|academy|youngsters|damen|frauen|feminino|femenino|femeni|femminile|"
+    r"femenil|kobiet|dames|kvinner|naiset|nxt|ares|talent|rising|fe|female|fem|b|c)$"
+)
+_W1_SURNAME_COMMA_RE = re.compile(
+    r"^\s*([^\W\d_][^\W\d_]*(?:[-'’][^\W\d_]+)*)\s*,\s*([^\W\d_][^\W\d_.'’-]+)\s*$", re.U
+)
+_W1_CC_GROUPS = {
+    "sa": ("ksa", "saud", "sau"), "ae": ("uae", "sae", "are"), "kw": ("kuv", "kuw", "kw"),
+    "qa": ("qat", "kat"), "om": ("oma", "omn"), "bh": ("bhr", "bah"), "eg": ("egy",),
+    "iq": ("irq",), "sy": ("syr",), "jo": ("jor",), "ar": ("arg",), "sd": ("sdn", "sud"),
+    "hn": ("hnd", "hon"), "sv": ("slv",),
+}
+_W1_CC = {code: canon for canon, codes in _W1_CC_GROUPS.items() for code in (canon, *codes)}
+_W1_PLAYER_TAG_RE = re.compile(r"\(([^()]+)\)\s*$")
+_W1_TAG_IGNORE_RE = re.compile(r"^(?:w|z|ž|f|women|zeny|ladies|wfc|u\s*\d{2}|ii|res|reserves?|b|am\.?)$", re.I)
+
+
+@lru_cache(maxsize=65_536)
+def pre_raw_name(name: str) -> str:
+    """Predspracovanie surového mena pred zložením diakritiky (port z names.js preRaw bez bugu holého Z)."""
+    parts = []
+    for p in str(name or "").split("/"):
+        m = _W1_SURNAME_COMMA_RE.match(p)
+        parts.append(f"{m.group(1)} {m.group(2)[0].upper()}." if m else p)
+    n = "/".join(parts)
+    n = re.sub(r"\s+ž\.?$", " women", n, flags=re.I)
+    n = re.sub(r"\s+(?:rezervn[ýy]\s+t[íi]m|rez\.?)$", " reserves", n, flags=re.I)
+    n = re.sub(r"\s+jun\.?$", " U20", n, flags=re.I)
+    n = re.sub(r"\s*\(\s*(?:[A-Z]{3}|SAUD|KW|SA|AE|QA|OM|BH|EG|IQ|SY|JO|SD|HN|SV)\s*\)", "", n)
+    m = re.match(r"^(.+\D)\s+(1[7-9]|2[0-3])$", n.strip())
+    if m:
+        n = f"{m.group(1)} U{m.group(2)}"
+    return n
+
+
+@lru_cache(maxsize=65_536)
+def canon_name(name: str) -> str:
+    """Viacjazyčná kanonikalizácia mena (SK/CS/EN/DE krajiny, mestá, kluby, ne-NFD písmená ø/æ/đ/ł/œ/þ/ß)."""
+    raw = pre_raw_name(name).translate(_W1_SPECIAL_TRANS)
+    folded = unicodedata.normalize("NFKD", raw)
+    folded = "".join(c for c in folded if not unicodedata.combining(c)).lower()
+    folded = re.sub(r"\(\s*(?:w|z|zeny|women)\s*\)", " women ", folded)
+    folded = re.sub(r"[^a-z0-9]+", " ", folded).strip()
+    if not folded:
+        return ""
+    n = _W1_PHRASE_RE.sub(lambda m: _W1_PHRASES[m.group(1)], f" {folded} ").strip()
+    words = [_W1_WORDS.get(w, w) for w in n.split()]
+    n = " ".join(words)
+    m = re.match(r"^(.+?)\s+(1[7-9]|2[0-3])$", n)
+    if m and m.group(1) in _W1_COUNTRIES:
+        n = f"{m.group(1)} u{m.group(2)}"
+    return n
+
+
+def _tr0(w: str) -> str:
+    return (w.replace("zh", "z").replace("kh", "h").replace("ch", "c").replace("sh", "s")
+            .replace("ts", "c").replace("ph", "f").replace("th", "t")
+            .replace("y", "i").replace("j", "i").replace("w", "v").replace("c", "k"))
+
+
+@lru_cache(maxsize=65_536)
+def tr_fold(w: str) -> str:
+    return _tr0(w)
+
+
+@lru_cache(maxsize=65_536)
+def tr1_fold(w: str) -> str:
+    return _tr0(w.replace("kh", "k"))
+
+
+def lev1(x: str, y: str) -> bool:
+    """Presne 1 úprava (zámena alebo vloženie) pri |len(x)-len(y)| <= 1 a rovnakom prvom aj poslednom znaku."""
+    if len(x) > len(y):
+        x, y = y, x
+    if len(y) - len(x) > 1:
+        return False
+    i = 0
+    while i < len(x) and x[i] == y[i]:
+        i += 1
+    if len(x) == len(y):
+        return x[i + 1:] == y[i + 1:]
+    return x[i:] == y[i + 1:]
+
+
+def exact_tok(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if len(a) >= 5 and len(b) >= 5 and (tr_fold(a) == tr_fold(b) or tr1_fold(a) == tr1_fold(b)):
+        return True
+    x, y = (a, b) if len(a) <= len(b) else (b, a)
+    if len(x) >= 6 and y.startswith(x) and re.fullmatch(r"r|er|e|n|en", y[len(x):]):
+        return True
+    return (len(x) >= 6 and len(y) - len(x) <= 1
+            and x[0] == y[0] and x[-1] == y[-1] and lev1(x, y))
+
+
+def tok_eq(a: str, b: str) -> bool:
+    if exact_tok(a, b):
+        return True
+    if len(a) >= 6 and len(b) >= 6 and abs(len(a) - len(b)) <= 2 and (a.startswith(b) or b.startswith(a)):
+        return True
+    p = 0
+    lim = min(len(a), len(b))
+    while p < lim and a[p] == b[p]:
+        p += 1
+    return p >= 5
+
+
+def player_tag(name: str) -> str:
+    """Hráč v zátvorke pri esports („Chelsea (Hurricane)“) alebo normalizovaný kód krajiny `cc:sa`."""
+    m = _W1_PLAYER_TAG_RE.search(str(name or ""))
+    if not m:
+        return ""
+    t = m.group(1).strip().lower()
+    if t in _W1_CC:
+        return f"cc:{_W1_CC[t]}"
+    return "" if _W1_TAG_IGNORE_RE.match(t) else t
+
+
+@lru_cache(maxsize=65_536)
+def canonical_tokens(name: str, kind: str = "team") -> tuple[str, ...]:
+    """Kanonické tokeny mena pre P1/P5 matching (zachováva iniciály pre osoby; pre tímy čistí stop-slová)."""
+    cn = re.sub(r"\bu (\d{2})\b", r"u\1", canon_name(name))
+    raw_toks = [t for t in cn.split() if t]
+    if kind in ("person", "pair"):
+        return tuple(t for t in raw_toks if not _W1_MARKER_WORD.match(t))
+    toks = [t for i, t in enumerate(raw_toks)
+            if (t not in _W1_STOP or (t == "v" and i == len(raw_toks) - 1 and i > 0))
+            and not _W1_MARKER_WORD.match(t)]
+    non_gen = [t for t in toks if t not in _W1_GENERIC and len(t) > 1]
+    if len(non_gen) >= 2:
+        return tuple(non_gen)
+    if toks:
+        return tuple(toks)
+    return tuple(t for t in raw_toks if t in {"nxt", "ares", "talent", "rising"})
+
+
+def _gk(t: str) -> str:
+    return {"utd": "united", "dinamo": "dynamo", "sport": "sports", "junior": "juniors"}.get(t, t)
+
+
+def _join_adjacent(x: list[str], y: list[str]) -> list[str]:
+    ys = set(y)
+    out = list(x)
+    i = 0
+    while i + 1 < len(out):
+        comb = out[i] + out[i + 1]
+        if comb in ys:
+            out = out[:i] + [comb] + out[i + 2:]
+        else:
+            i += 1
+    return out
+
+
+def lexical_pair_score(a: str, b: str, *, kind: str = "team",
+                       ctx: frozenset[str] = frozenset(),
+                       squad_a: _identity.SquadClass | None = None,
+                       squad_b: _identity.SquadClass | None = None) -> tuple[int, bool, bool]:
+    """Viacjazyčné lexikálne skóre dvoch účastníkov (0–100, is_full, is_near) s P1/P5 vetami.
+
+    Chráni proti:
+    - Barcelona vs Barcelona B / Vítkovice vs Vítkovice B / U21 vs senior / ženy vs muži
+    - Manchester City vs Manchester United (RIVAL veto)
+    - Real Madrid vs Real Sociedad / Dinamo Záhreb vs Dynamo Kyjev (GENERIC-only veto)
+    - PSG vs Paris FC / Cedevita Zagreb vs Virtus Zagreb (CITY/ctx veto)
+    - Japonsko 1 vs Japonsko 2 (team suffix marker)
+    - Plíšková Ka. vs Plíšková Kr. / Wang X. vs Wang Y. / Oracz J. vs Oracz Lukasz (iniciály)
+    - Krawietz K./Puetz T. vs Krawietz K. (dvojica vs jednotlivec)
+    - Chelsea (Hurricane) vs Chelsea (Holis) (playerTag)
+    """
+    if _identity.exact_name(a) == _identity.exact_name(b):
+        return 100, True, False
+    # Dvojice („A/B“): obe strany musia byť dvojice a obaja hráči musia sedieť (v ľubovoľnom poradí)
+    slash_a, slash_b = "/" in a, "/" in b
+    if kind == "pair" or (kind == "person" and (slash_a or slash_b)):
+        if not (slash_a and slash_b):
+            return 0, False, False
+        pa = [p.strip() for p in a.split("/") if p.strip()]
+        pb = [p.strip() for p in b.split("/") if p.strip()]
+        if len(pa) != 2 or len(pb) != 2:
+            return 0, False, False
+        s1 = min(lexical_pair_score(pa[0], pb[0], kind="person")[0],
+                 lexical_pair_score(pa[1], pb[1], kind="person")[0])
+        s2 = min(lexical_pair_score(pa[0], pb[1], kind="person")[0],
+                 lexical_pair_score(pa[1], pb[0], kind="person")[0])
+        best = max(s1, s2)
+        return best, best >= 90, False
+
+    sa_cls = squad_a if squad_a is not None else _identity.squad_class_from_text(a)
+    sb_cls = squad_b if squad_b is not None else _identity.squad_class_from_text(b)
+    if not _identity.squad_strict_compatible(sa_cls, sb_cls, kind=kind):
+        return 0, False, False
+    if kind == "team" and _identity.team_suffix_marker(a) != _identity.team_suffix_marker(b):
+        return 0, False, False
+
+    ta, tb = player_tag(a), player_tag(b)
+    if ta and tb and ta != tb:
+        return 0, False, False
+    if (ta.startswith("cc:") and tb and not tb.startswith("cc:")) or (
+            tb.startswith("cc:") and ta and not ta.startswith("cc:")):
+        return 0, False, False
+
+    raw_ta = canonical_tokens(a, kind)
+    raw_tb = canonical_tokens(b, kind)
+    solo = kind == "person"
+    la = [t for t in raw_ta if len(t) > 1]
+    lb = [t for t in raw_tb if len(t) > 1]
+    if solo:
+        ga = [t for t in la if t not in _W1_GENERIC or t in lb]
+        gb = [t for t in lb if t not in _W1_GENERIC or t in la]
+        if ga:
+            la = ga
+        if gb:
+            lb = gb
+    la = _join_adjacent(la, lb)
+    lb = _join_adjacent(lb, la)
+    if not la or not lb:
+        return 0, False, False
+
+    # Konflikt rozlišujúcich skrátených mien v tenise/TT: „Plíšková Ka.“ vs „Plíšková Kr.“
+    if solo:
+        # Kontrola 2-písmenových skratiek krstného mena s bodkou v pôvodnom mene (Ka. vs Kr.)
+        abbr_a = [m.lower() for m in re.findall(r"\b([A-Za-zÀ-ž]{1,2})\.", a)]
+        abbr_b = [m.lower() for m in re.findall(r"\b([A-Za-zÀ-ž]{1,2})\.", b)]
+        if abbr_a and abbr_b:
+            if not any(x == y or x.startswith(y) or y.startswith(x) for x in abbr_a for y in abbr_b):
+                return 0, False, False
+        # Jednopísmenové iniciály vs celé krstné meno / druhá iniciála
+        ia = [t for t in raw_ta if len(t) == 1]
+        ib = [t for t in raw_tb if len(t) == 1]
+        if ia and ib and not (set(ia) & set(ib)):
+            return 0, False, False
+        for x_ini, lx, ly in ((ia, la, lb), (ib, lb, la)):
+            if x_ini and not ([t for t in (ib if x_ini is ia else ia)]):
+                rest_x = [t for t in lx if not any(tok_eq(t, u) for u in ly)]
+                rest_y = [t for t in ly if not any(tok_eq(t, u) for u in lx)]
+                if not rest_x and rest_y and not any(t[0] in x_ini for t in rest_y):
+                    return 0, False, False
+        # Dve celé krstné mená rovnakého priezviska musia sedieť („Oracz Jacek“ vs „Oracz Lukasz“)
+        unmatched_a = [t for t in la if not any(tok_eq(t, u) for u in lb)]
+        unmatched_b = [t for t in lb if not any(tok_eq(t, u) for u in la)]
+        if unmatched_a and unmatched_b:
+            if not any(x.startswith(y) or y.startswith(x) for x in unmatched_a for y in unmatched_b):
+                return 0, False, False
+
+    s, l = (la, lb) if len(la) <= len(lb) else (lb, la)
+    hits = [t for t in s if any(tok_eq(t, u) for u in l)]
+    if not hits:
+        return 0, False, False
+    # Presné čísla v menách klubov (okrem už normalizovaného veku) nesmú byť v rozpore (napr. 04 vs 05)
+    if not solo:
+        da = {t for t in la if any(c.isdigit() for c in t)}
+        db = {t for t in lb if any(c.isdigit() for c in t)}
+        if da != db:
+            return 0, False, False
+    if not any(len(t) >= 3 or (len(t) == 2 and (any(c.isdigit() for c in t) or len(s) == 1 or solo))
+               for t in hits):
+        return 0, False, False
+    # Len generické slovo nestačí („Real Madrid“ vs „Real Sociedad“, „Dinamo Záhreb“ vs „Dynamo Kyjev“)
+    if not any(t not in _W1_GENERIC for t in hits) and (
+            any(t not in _W1_GENERIC for t in s) or any(t not in _W1_GENERIC for t in l)):
+        return 0, False, False
+
+    own_s = [t for t in s if t not in hits]
+    own_l = [u for u in l if not any(tok_eq(t, u) for t in s)]
+
+    # RIVAL veto: zdieľajú rozlišujúce slovo/mesto, ale zvyšky sú konkurenčné klubové značky
+    # (Manchester City vs Manchester United, Inter Milan vs AC Milan, Real Madrid vs Real Sociedad)
+    if own_s and own_l:
+        rs = [_gk(t) for t in own_s]
+        rl = [_gk(u) for u in own_l]
+        if all(t in _W1_RIVAL for t in rs) and all(u in _W1_RIVAL for u in rl) and not (set(rs) & set(rl)):
+            return 0, False, False
+        # Spoločné mesto + každá strana má vlastné ne-generické odlišné slovo (PSG vs Paris FC,
+        # Cedevita Zagreb vs Virtus Zagreb)
+        def _is_place(tok: str) -> bool:
+            return tok in _W1_CITY or tok in ctx
+        if all(_is_place(t) for t in hits) and (
+                any(not _is_place(t) and t not in _W1_GENERIC for t in own_s)
+                and any(not _is_place(u) and u not in _W1_GENERIC for u in own_l)):
+            return 0, False, False
+        # Špeciálne: „Paris Saint Germain“ (PSG) vs „Paris FC“ — po odstránení stop-slova „fc“ ostáva „paris“
+        # na jednej strane a („saint“, „germain“) na druhej strane! Ak je JEDINÝ hit mesto a druhá strana má
+        # ne-generické klubové rozlišovacie slovo („germain“) zatiaľ čo kratšia strana je iba holé mesto + FC:
+        if len(hits) == 1 and hits[0] in _W1_CITY and any(t in _W1_RIVAL for t in own_s + own_l):
+            return 0, False, False
+
+    # Zdieľaný hit je len mesto (napr. „Paris FC“ vs „Paris Saint-Germain“, „AC Milan“ vs „Inter Milan“):
+    # ak kratšia strana sama nesie klubovú značku (FC/AC/SC...) a dlhšia má vlastné rozlišovacie slovo, sú to dva kluby.
+    if not solo and len(hits) == 1 and hits[0] in _W1_CITY and (own_s or own_l):
+        short_raw = a if len(la) <= len(lb) else b
+        short_has_club = any(w in _W1_STOP for w in canon_name(short_raw).split())
+        extra_words = own_s + own_l
+        if short_has_club and any(w not in _W1_CITY and w not in _W1_GENERIC for w in extra_words):
+            return 0, False, False
+        if short_has_club and any(_gk(w) in _W1_RIVAL for w in extra_words):
+            return 0, False, False
+
+    # ctx veto: zdieľané slová sú výlučne kontextové (nesú ich oba tímy zápasu, napr. Tel Aviv)
+    if ctx and all(t in ctx for t in hits):
+        fa = [t for t in canon_name(a).split() if len(t) > 1 and t not in _W1_STOP and not _W1_MARKER_WORD.match(t)]
+        fb = [t for t in canon_name(b).split() if len(t) > 1 and t not in _W1_STOP and not _W1_MARKER_WORD.match(t)]
+        if any(not any(exact_tok(t, u) for u in fb) for t in fa) or any(
+                not any(exact_tok(t, u) for u in fa) for t in fb):
+            return 0, False, False
+
+    # „AS Rím“ (roma) vs „Rimini“ (rimini): krátky token nesmie prefixovo lícovať nesúvisiace slovo
+    def _sk(w: str) -> str:
+        return (w.replace("zh", "z").replace("ch", "c").replace("sh", "s").replace("kh", "h")
+                .replace("y", "i").replace("j", "i").replace("w", "v"))
+    near = any(
+        t[0] == u[0] and (t[:2] == u[:2] or min(len(t), len(u)) <= 3)
+        for t in map(_sk, own_s) for u in map(_sk, own_l)
+    )
+    eff_s = [t for t in s if any(tok_eq(t, u) for u in l) or t not in ctx or t in _W1_GENERIC] if ctx else s
+    eff_l = [t for t in l if any(tok_eq(t, u) for u in s) or t not in ctx or t in _W1_GENERIC] if ctx else l
+    den = max(1, min(len(eff_s), len(eff_l)))
+    weight = sum(1.0 if any(exact_tok(t, u) for u in l) else 0.5 for t in hits)
+    exact_cnt = sum(1 for t in hits if any(exact_tok(t, u) for u in l))
+    ratio = min(1.0, weight / den)
+    # Thin match check: len 1 ne-úplné slovo bez blízkeho zvyšku pri nezhodných slovách oboch strán
+    if not solo and ratio < 1.0 and exact_cnt < 2 and not near and own_s and own_l:
+        return 0, False, False
+    if ratio >= 0.999 and not own_s and not own_l:
+        score = 98 if exact_cnt == len(s) else 94
+    elif ratio >= 0.999:
+        # Containment (kratší plne obsiahnutý v dlhšom, napr. „Olympiakos“ ⊂ „Olympiacos Piraeus“)
+        score = 90 if exact_cnt == len(s) else 82
+    else:
+        score = int(round(60 + 30 * ratio))
+    if score < 60:
+        return 0, False, False
+    return min(98, score), (ratio >= 0.999 and exact_cnt >= 1), near
+
+
+# P6: Športovo adaptívne časové okná pre diagnostických kandidátov (v sekundách).
+# Nikdy samy osebe nepotvrdzujú identitu – len riadia generovanie kandidátov bez FP na TT/esports/baseball.
+_NO_WIDE_SPORTS = frozenset({"tabletennis", "table-tennis", "esports", "baseball"})
+_WIDE_SPORTS = frozenset({"soccer", "handball", "volleyball", "futsal", "floorball", "rugby", "american_football"})
+_MID_SPORTS = frozenset({"tennis", "badminton"})
+_MED60_SPORTS = frozenset({"icehockey", "basketball"})
+
+
+def sport_window_sec(sport: str, *, strong_both: bool = False,
+                     youth_or_women: bool = False, base_sec: int = 1200) -> int:
+    """Povolená odchýlka výkopu pre daný šport a silu zhody oboch strán."""
+    sp = (sport or "").lower()
+    base = max(300, int(base_sec))
+    if sp in _NO_WIDE_SPORTS:
+        return min(base, 1200)
+    if not strong_both:
+        return base
+    if sp in _MID_SPORTS or youth_or_women:
+        return max(base, 4500)      # 75 min
+    if sp in _WIDE_SPORTS:
+        return max(base, 10800)     # 3 h (len pri plnej zhode oboch strán)
+    if sp in _MED60_SPORTS:
+        return max(base, 3600)      # 60 min (nie 3 h kvôli doubleheaderom / odvetám)
+    return base
 
 
 def _is_country(name: str) -> bool:
@@ -379,8 +872,9 @@ def _expand_abbr(short: list[str], full: list[str]) -> list[str]:
 
 def _copy(ev: Event) -> Event:
     """Kópia so samostatnými zoznamami kurzov – zdroje si dáta cachujú, nesmú sa meniť."""
-    return replace(ev, markets={m: {o: list(q) for o, q in out.items()} for m, out in ev.markets.items()})
-
+    out = copy.copy(ev)
+    out.markets = {m: {o: list(q) for o, q in outs.items()} for m, outs in ev.markets.items()}
+    return out
 
 def _swap_sides(ev: Event) -> None:
     """Prehodí domácich a hostí vrátane kurzov (pre prípad, že zdroj ich má naopak)."""
@@ -933,8 +1427,10 @@ _TAG = re.compile(r"\(([^)]+)\)")
 
 def _tags(name: str) -> str | None:
     m = _TAG.search(name or "")
-    return re.sub(r"[^a-z0-9]", "", m.group(1).lower()) if m else None
-
+    if not m:
+        return None
+    cleaned = re.sub(r"[^a-z0-9]", "", m.group(1).lower())
+    return cleaned or None
 
 def _has_tags(e: Event) -> bool:
     return bool(_tags(e.home) or _tags(e.away))
@@ -1825,6 +2321,8 @@ class EventIdentityProof:
     signatures: dict[str, _identity.FixtureEvidence]
     instance: str
     contexts: tuple
+    anchor_bridge: bool = False
+    anchor_dt_sec: float = 0.0
 
 
 def _verified_orientation(a, b) -> str | None:
@@ -1837,20 +2335,121 @@ def _verified_orientation(a, b) -> str | None:
     return None
 
 
+def _anchor_bridge_orientation(ev_a: Event, sig_a: _identity.FixtureEvidence,
+                               ev_b: Event, sig_b: _identity.FixtureEvidence,
+                               *, max_dt: float = 900.0) -> tuple[str | None, int, int, float]:
+    """Orientácia a sila mennej koroborácie pri spoločnej auditovanej externej kotve (P2).
+
+    Vráti `(orientation, min_side_score, margin, dt_sec)`.
+    Pravidlá:
+    - Rovnaký šport, fáza (live), zlučiteľná súťažná trieda (prísne), zlučiteľný esports titul,
+      žiadny rozpor v overených `mapped` účastníkoch, krajinách ani referenciách.
+    - Orientácia musí byť jednoznačná (marža alebo presná zhoda zamapovaných strán); symetrické mená
+      bez marže nikdy nehádajú orientáciu (`orientation=None`).
+    """
+    if sig_a.instance[:2] != sig_b.instance[:2]:
+        return None, 0, 0, math.inf
+    dt = abs(sig_a.instance[2] - sig_b.instance[2])
+    if dt > max_dt:
+        return None, 0, 0, dt
+    if ev_a.sport == "esports":
+        ga, gb = _identity.esport_game(ev_a.league), _identity.esport_game(ev_b.league)
+        if ga and gb and ga != gb:
+            return None, 0, 0, dt
+    ac, bc = _league_countries(ev_a.league), _league_countries(ev_b.league)
+    if ac and bc and ac.isdisjoint(bc):
+        return None, 0, 0, dt
+    if sig_a.competition and sig_b.competition and sig_a.competition != sig_b.competition:
+        return None, 0, 0, dt
+    rb = dict(sig_b.refs)
+    if any(rb.get(ns, val) != val for ns, val in sig_a.refs):
+        return None, 0, 0, dt
+    kind_a, ha_cls, aa_cls = _identity.participant_class(ev_a.home, ev_a.away, ev_a.sport, ev_a.league or "")
+    kind_b, hb_cls, ab_cls = _identity.participant_class(ev_b.home, ev_b.away, ev_b.sport, ev_b.league or "")
+    if kind_a != kind_b:
+        return None, 0, 0, dt
+    if ev_a.sport in {"tennis", "tabletennis", "table-tennis", "badminton"}:
+        ha_cls = _identity.SquadClass(ha_cls.gender, ha_cls.age, ha_cls.reserve if ha_cls.reserve != "b" else _identity.UNKNOWN)
+        aa_cls = _identity.SquadClass(aa_cls.gender, aa_cls.age, aa_cls.reserve if aa_cls.reserve != "b" else _identity.UNKNOWN)
+        hb_cls = _identity.SquadClass(hb_cls.gender, hb_cls.age, hb_cls.reserve if hb_cls.reserve != "b" else _identity.UNKNOWN)
+        ab_cls = _identity.SquadClass(ab_cls.gender, ab_cls.age, ab_cls.reserve if ab_cls.reserve != "b" else _identity.UNKNOWN)
+
+    def _side_match(side_l, side_r, name_l, name_r, cls_l, cls_r) -> tuple[bool, int]:
+        if not _identity.squad_strict_compatible(cls_l, cls_r, kind=kind_a):
+            return False, 0
+        if side_l[0] == side_r[0] == "mapped":
+            return (True, 100) if side_l == side_r else (False, 0)
+        if side_l[0] == "pair" or side_r[0] == "pair":
+            if side_l[0] != side_r[0]:
+                return False, 0
+            if side_l == side_r:
+                return True, 100
+            # Ak sú obaja hráči v dvojici zamapovaní na iné kanonické ID, je to konflikt
+            if all(p[0] == "mapped" for p in side_l[1:]) and all(p[0] == "mapped" for p in side_r[1:]):
+                return False, 0
+        sc, _, _ = lexical_pair_score(name_l, name_r, kind=kind_a, squad_a=cls_l, squad_b=cls_r)
+        return True, sc
+
+    ok_s0, sc_s0 = _side_match(sig_a.sides[0][0], sig_b.sides[0][0], ev_a.home, ev_b.home, ha_cls, hb_cls)
+    ok_s1, sc_s1 = _side_match(sig_a.sides[1][0], sig_b.sides[1][0], ev_a.away, ev_b.away, aa_cls, ab_cls)
+    ok_w0, sc_w0 = _side_match(sig_a.sides[0][0], sig_b.sides[1][0], ev_a.home, ev_b.away, ha_cls, ab_cls)
+    ok_w1, sc_w1 = _side_match(sig_a.sides[1][0], sig_b.sides[0][0], ev_a.away, ev_b.home, aa_cls, hb_cls)
+
+    same_ok = ok_s0 and ok_s1 and (not ev_a.live or _score_ok(ev_a, ev_b, "same") is not False)
+    swap_ok = ok_w0 and ok_w1 and (not ev_a.live or _score_ok(ev_a, ev_b, "swapped") is not False)
+    same_sum = (sc_s0 + sc_s1) if same_ok else -1
+    swap_sum = (sc_w0 + sc_w1) if swap_ok else -1
+    if same_sum < 0 and swap_sum < 0:
+        return None, 0, 0, dt
+    if same_sum > swap_sum and same_ok:
+        margin = same_sum - max(0, swap_sum)
+        # Pri spoločnej kotve vyžadujeme aspoň jednu koroborovanú stranu (nie úplne odlišné tímy Telford vs Oxford)
+        if max(sc_s0, sc_s1) < 60 or margin < 25:
+            return None, min(sc_s0, sc_s1), margin, dt
+        return "same", min(sc_s0, sc_s1), margin, dt
+    if swap_sum > same_sum and swap_ok:
+        margin = swap_sum - max(0, same_sum)
+        if max(sc_w0, sc_w1) < 60 or margin < 25:
+            return None, min(sc_w0, sc_w1), margin, dt
+        return "swapped", min(sc_w0, sc_w1), margin, dt
+    return None, 0, 0, dt
+
 def verified_orientation(event: Event, native: Event, evidence) -> str | None:
     a = _identity.fixture_evidence(event, evidence)
     b = _identity.fixture_evidence(native, evidence)
-    return _verified_orientation(a, b) if a is not None and b is not None else None
-
+    if a is None or b is None:
+        return None
+    rel = _verified_orientation(a, b)
+    if rel is not None:
+        return rel
+    proof = event.identity_proof
+    if isinstance(proof, EventIdentityProof) and proof.anchor_bridge:
+        if native.id not in proof.native:
+            return None
+        if not (set(a.anchors) & set(b.anchors) & set(proof.contexts)):
+            return None
+        rel_ab, min_sc, _margin, dt = _anchor_bridge_orientation(event, a, native, b, max_dt=900.0)
+        if rel_ab is None or (dt > 120.0 and min_sc < 75):
+            return None
+        if event.orient.get(native.id) != rel_ab:
+            return None
+        return rel_ab
+    return None
 
 def _identity_claims_compatible(items) -> bool:
-    refs, competitions, scores = {}, set(), set()
+    refs, competitions, scores, games = {}, set(), set(), set()
     countries = None
     first, signature = items[0]
     for ev, sig in items:
         rel = _verified_orientation(signature, sig)
         if rel is None:
             return False
+        if ev.sport == "esports":
+            g = _identity.esport_game(ev.league)
+            if g:
+                games.add(g)
+                if len(games) > 1:
+                    return False
         known = _league_countries(ev.league)
         if known:
             countries = known if countries is None else countries & known
@@ -1867,7 +2466,6 @@ def _identity_claims_compatible(items) -> bool:
                 # Otočiť natívne skóre do poradia zakladateľa, nie menový fuzzy odhad.
                 scores.add(score if rel == "same" else score[::-1])
     return len(competitions) <= 1 and len(scores) <= 1
-
 
 def _cohort_evidence(items: list[tuple[Event, _identity.FixtureEvidence]]) -> tuple:
     """Spoločný dôkaz musia mať všetci členovia, ktorí dôkaz prinášajú. Člen bez
@@ -1904,6 +2502,28 @@ def verify_event_group(event: Event, evidence) -> bool:
     if founder is None or not founder.contexts or proof.instance != _instance_id(founder):
         return False
     items = []
+    if proof.anchor_bridge:
+        # P2: Overená skupina premostená spoločnou auditovanou externou kotvou (trojstavové dt + orientácia).
+        shared_anchors = set(founder.anchors)
+        for mid, native in proof.native.items():
+            sig = _identity.fixture_evidence(native, evidence)
+            if sig is None or not sig.anchors or sig != proof.signatures[mid] or mid != native.id:
+                return False
+            shared_anchors &= sig.anchors
+            if mid == event.id:
+                if event.orient.get(mid) != "same":
+                    return False
+            else:
+                rel, min_sc, _margin, dt = _anchor_bridge_orientation(event, founder, native, sig, max_dt=900.0)
+                if rel is None or event.orient.get(mid) != rel:
+                    return False
+                if dt > 120.0 and min_sc < 75:
+                    return False
+            items.append((native, sig))
+        if len({sig.scope[0].lower() for _, sig in items}) != len(items):
+            return False
+        shared = tuple(sorted(shared_anchors))
+        return bool(shared and proof.contexts and set(proof.contexts) <= set(shared))
     for mid, native in proof.native.items():
         sig = _identity.fixture_evidence(native, evidence)
         if (sig is None or not sig.contexts or sig != proof.signatures[mid] or mid != native.id
@@ -1911,7 +2531,6 @@ def verify_event_group(event: Event, evidence) -> bool:
             return False
         items.append((native, sig))
     return bool(proof.contexts and proof.contexts == _cohort_evidence(items))
-
 
 def cohort_compatible(event: Event, evidence, candidates) -> bool:
     """Odhalí nový konkurenčný zápas aj medzi dokončením skenu a publikovaním."""
@@ -1949,10 +2568,13 @@ def cohort_compatible(event: Event, evidence, candidates) -> bool:
             continue
         refs.update(sig.anchors)
         items.append((native, sig))
+    if proof.anchor_bridge:
+        return bool(not refs.intersection(outside) and observed == proof.native.keys()
+                    and verify_event_group(event, evidence)
+                    and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
     return bool(not refs.intersection(outside) and observed == proof.native.keys()
                 and _identity_claims_compatible(items + mirrors) and _cohort_evidence(items)
                 and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
-
 
 def current_cohort(event: Event, evidence, now: float, lookup) -> bool:
     """Indexované natívne hlavičky, nie znovu celý export alebo fuzzy matcher."""
@@ -2092,11 +2714,15 @@ def _identity_proposals(a: Event, sa, b: Event, sb, anchor, propose) -> None:
 
 
 def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrides=None, propose=None,
-                     spelling: bool = True) -> Resolution:
+                     spelling: bool = True, anchor_bridge: bool = False,
+                     anchor_auto_dt: float = 120.0, anchor_max_dt: float = 900.0) -> Resolution:
     """Aktívna cesta. Meno, čas a externé ID samy osebe nie sú rozsudok o zápase.
 
     spelling = parameter profilu `spelling_tolerance` (surebet/match_profiles.py): False vráti správanie c5cc0ed,
-    keď každý rozdiel inštancií pri spoločnej kotve je rozpor („iný zápas“)."""
+    keď každý rozdiel inštancií pri spoločnej kotve je rozpor („iný zápas“).
+    anchor_bridge = Wave 1 (P2): trojstavové dt pravidlo nad auditovanými externými kotvami
+      (<=120 s auto-verified s jednoznačnou orientáciou a nekonfliktnými menami; 120–900 s iba pri
+      silnej obojstrannej koroborácii; >900 s nikdy auto-merge -> `identity_anchor_rescheduled`)."""
     flat = [ev for source in sources for ev in source]
     duplicates = {mid for mid, n in Counter(ev.id for ev in flat).items() if n > 1}
     events = sorted((ev for ev in flat if ev.id not in duplicates), key=lambda ev: ev.id)
@@ -2117,6 +2743,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
     distinct = evidence.denied | {k for k, v in _norm_overrides(overrides).items() if v == "different"}
     blocked = set()
     decisions = []
+    anchor_cohorts: list[tuple[tuple[str, str], list[str], dict[str, str], float]] = []
 
     def decision(members, reason, outcome="ambiguous"):
         ids = sorted(set(members))
@@ -2128,7 +2755,44 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
     for (_live, namespace, ref), members in anchors.items():
         if len(set(members)) > 1 and (any(sigs.get(mid) is None for mid in members)
                                     or len({sigs[mid].instance for mid in members}) > 1):
-            if spelling and len(set(members)) == len(members) and _spelling_only([sigs.get(mid) for mid in members]):
+            if anchor_bridge and len(set(members)) == len(members) and all(sigs.get(mid) is not None for mid in members):
+                mids = sorted(members)
+                books = [sigs[m].scope[0].lower() for m in mids]
+                if len(set(books)) == len(mids) and not _denied_members(mids, distinct):
+                    founder_id = mids[0]
+                    founder_ev, founder_sig = by_id[founder_id], sigs[founder_id]
+                    # Skontroluj max dt v kohorte (trojstavové pravidlo)
+                    starts = [sigs[m].instance[2] for m in mids]
+                    span_dt = max(starts) - min(starts)
+                    if span_dt > anchor_max_dt:
+                        # Stav 3 (> 900 s): preložený zápas – nikdy nezlúčiť, neposlať do trvalého distinct,
+                        # smerovať do Review Queue ako `identity_anchor_rescheduled`.
+                        decision(mids, "identity_anchor_rescheduled", "ambiguous")
+                    else:
+                        orients = {founder_id: "same"}
+                        ok_all = True
+                        min_corrob = 100
+                        for other_id in mids[1:]:
+                            rel, min_sc, _margin, _dt = _anchor_bridge_orientation(
+                                founder_ev, founder_sig, by_id[other_id], sigs[other_id], max_dt=anchor_max_dt)
+                            if rel is None:
+                                ok_all = False
+                                break
+                            orients[other_id] = rel
+                            min_corrob = min(min_corrob, min_sc)
+                        if ok_all and (span_dt <= anchor_auto_dt or min_corrob >= 75):
+                            anchor_cohorts.append(((namespace, ref), mids, orients, span_dt))
+                        elif ok_all:
+                            decision(mids, "identity_anchor_dt_review", "ambiguous")
+                        elif spelling and _spelling_only([sigs.get(mid) for mid in mids]):
+                            decision(mids, "identity_anchor_unverified_names")
+                        else:
+                            blocked.update(mids)
+                            decision(mids, "identity_anchor_conflict", "distinct")
+                else:
+                    blocked.update(members)
+                    decision(members, "identity_anchor_conflict", "distinct")
+            elif spelling and len(set(members)) == len(members) and _spelling_only([sigs.get(mid) for mid in members]):
                 # Rovnaké externé ID, rozdiel len v nezamapovanom zápise mien: neoverené, nie iný zápas.
                 decision(members, "identity_anchor_unverified_names")
             else:
@@ -2171,6 +2835,66 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                                               {ev.id: s for ev, s in proven}, _instance_id(sig), contexts)
         confirmed.append(g)
         grouped.update(ev.id for ev, _ in proven)
+    if anchor_bridge and anchor_cohorts:
+        # P2: Zostav overené kohorty z auditovaných kotiev (trojstavové dt, jednoznačná orientácia).
+        # Ak Pass 1 overil vlastnú podmnožinu (napr. 2 z 3 stávkoviek) a 3. má rovnakú auditovanú kotvu
+        # bez konfliktu, rozšír skupinu na celú kotvovú kohortu (monotónnosť učenia).
+        group_of = {
+            mid: idx
+            for idx, grp in enumerate(confirmed)
+            if grp.identity_proof is not None
+            for mid in grp.identity_proof.native
+        }
+        replaced_idxs: set[int] = set()
+        member_anchor_hits = Counter(mid for _, mids, _, _ in anchor_cohorts for mid in mids)
+        for anchor_key, mids, orients, span_dt in sorted(anchor_cohorts, key=lambda x: x[1]):
+            if any(m in blocked or member_anchor_hits[m] > 1 for m in mids):
+                continue
+            if all(m in grouped for m in mids):
+                continue
+            existing_idxs = {group_of[m] for m in mids if m in group_of}
+            if len(existing_idxs) > 1:
+                continue
+            if len(existing_idxs) == 1:
+                eidx = next(iter(existing_idxs))
+                if eidx in replaced_idxs:
+                    continue
+                if not set(confirmed[eidx].identity_proof.native.keys()).issubset(mids):
+                    continue
+            if any(sigs[m].instance in blocked_instances for m in mids):
+                decision(mids, "identity_competing_or_conflicting_instance", "distinct")
+                continue
+            # Každý člen musí byť v rámci svojej inštancie bez druhého zápasu tej istej stávkovky
+            if any(len({sigs[x].scope[0].lower() for x in instances[sigs[m].instance]}) != len(instances[sigs[m].instance])
+                   for m in mids):
+                decision(mids, "identity_competing_or_conflicting_instance", "distinct")
+                continue
+            shared_ctx = tuple(sorted(frozenset.intersection(*(sigs[m].anchors for m in mids))))
+            if not shared_ctx:
+                continue
+            founder_id = mids[0]
+            founder, fsig = by_id[founder_id], sigs[founder_id]
+            g = _copy(founder)
+            _promote(g, 0)
+            for mid in mids[1:]:
+                _join(g, by_id[mid], orients[mid])
+            g.identity_proof = EventIdentityProof(
+                {m: by_id[m] for m in mids},
+                {m: sigs[m] for m in mids},
+                _instance_id(fsig),
+                shared_ctx,
+                anchor_bridge=True,
+                anchor_dt_sec=span_dt,
+            )
+            if len(existing_idxs) == 1:
+                replaced_idxs.add(next(iter(existing_idxs)))
+            new_idx = len(confirmed)
+            confirmed.append(g)
+            for m in mids:
+                group_of[m] = new_idx
+            grouped.update(mids)
+        if replaced_idxs:
+            confirmed = [g for idx, g in enumerate(confirmed) if idx not in replaced_idxs]
     if memo is not None:
         memo.sweep_verified(instances)
     seen = {tuple(d["members"]) for d in decisions}

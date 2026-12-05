@@ -20,6 +20,8 @@ from .arbitrage import leg_market, valid_price
 from .ingestion import bridge
 from .ingestion.contract import OPEN
 from .markets import swapped_key, swapped_outcome
+from . import consistency
+from .ingestion.freshness import PrematchFreshnessPolicy
 
 
 def delivery_id(sb) -> str:
@@ -43,10 +45,22 @@ def validate_current(bets, evidence, max_age, store) -> bool:
     return True
 
 
-def validate(sb, evidence, now: float, max_age: float | None = None, *, current=None) -> str | None:
+def validate(sb, evidence, now: float, max_age: float | None = None, *, current=None,
+             policy: PrematchFreshnessPolicy | None = None,
+             anomaly_report: consistency.PriceAnomalyReport | None = None,
+             freshly_confirmed_after: float | None = None) -> str | None:
     """Overí tip; None = overený. Inak vráti dôvod odmietnutia (stabilný snake_case kľúč).
     `current(bookmaker, source, fixture_id, now, *, market_id) -> (Fixture, deadline, token) | None`
-    vráti autoritatívnu kópiu pre trh; None = len natívna snímka (offline testy)."""
+    vráti autoritatívnu kópiu pre trh; None = len natívna snímka (offline testy).
+
+    Wave 1 (C2/P3): ak je zadaný `policy` (`PrematchFreshnessPolicy`), aplikuje
+    publikačnú bránu čerstvosti (v unified režime 30 s, resp. 15 s pri zisku ≥ 10 %).
+    Ak `anomaly_report` vyžaduje recheck (`requires_recheck=True`), príležitosť sa
+    pozdrží (`pending_recheck:<reasons>`), kým všetky nohy nie sú čerstvo potvrdené
+    po `freshly_confirmed_after` (alebo priamo v `current` s novším `confirmed_at`).
+    Po čerstvom potvrdení a splnení povinných kontrol sa príležitosť POVAŽUJE ZA PLATNÚ
+    aj pri otočenom favoritovi alebo vysokom zisku (žiadny ROI strop).
+    """
     sb.identity_verified = False
     sb.identity_valid_until = None
     if not isinstance(now, (int, float)) or not math.isfinite(now):
@@ -60,6 +74,13 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
         return "identity_group_unverified"
     if not sb.legs:
         return "no_legs"
+    effective_max_age = max_age
+    if policy is not None and not sb.event.live:
+        pol_age = policy.publish_age_limit(sb.profit_pct)
+        if effective_max_age is None:
+            effective_max_age = pol_age
+        elif policy.mode == "unified_300s":
+            effective_max_age = min(effective_max_age, pol_age)
     limits: list[float] = []
     until = _registry_until(proof)
     if until is not None:
@@ -74,11 +95,32 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
         limits.append(kickoff)
     decisions: dict = {}
     contexts = set(proof.contexts) if current is not None else None
+    leg_ages: list[float] = []
+    leg_confirmed: list[float] = []
     for leg in sb.legs:
-        why, more = _leg(sb, leg, native_map, evidence, now, max_age, current, decisions, contexts)
+        why, more = _leg(sb, leg, native_map, evidence, now, effective_max_age, current, decisions, contexts)
         if why:
             return why
         limits.extend(more)
+        q = leg.quote
+        if q is not None and isinstance(q.updated, (int, float)) and math.isfinite(q.updated):
+            leg_ages.append(now - float(q.updated))
+            leg_confirmed.append(float(q.updated))
+    if policy is not None and not sb.event.live:
+        if not leg_ages or len(leg_ages) != len(sb.legs):
+            return "missing_confirmed_at"
+        for age in leg_ages:
+            ok, why_pol = policy.check_publish_freshness(
+                age_sec=age, trusted_confirmation=True, profit_pct=sb.profit_pct,
+            )
+            if not ok:
+                return why_pol or "quote_stale"
+    # vrátia dočasný blokovací kód `pending_recheck` na cielenú revalidáciu.
+    if anomaly_report is not None and anomaly_report.requires_recheck:
+        if freshly_confirmed_after is None:
+            return "pending_recheck"
+        if not leg_confirmed or min(leg_confirmed) <= freshly_confirmed_after:
+            return "pending_recheck"
     if not all(math.isfinite(x) for x in limits):
         return "event_invalid"
     if limits and min(limits) <= now:
@@ -86,7 +128,6 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
     sb.identity_valid_until = min(limits) if limits else None
     sb.identity_verified = True
     return None
-
 
 def native_fields(leg) -> dict:
     """JSON polia natívneho pôvodu nohy (source/fixture/market_id/selection_id/trace/expires) alebo {}."""

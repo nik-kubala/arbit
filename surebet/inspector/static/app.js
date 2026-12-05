@@ -166,7 +166,7 @@ async function post(path, body) {
 
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
@@ -186,14 +186,14 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality") {
+  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "review") {
     closeStream();
     if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
     else if (r.view === "ops") renderOpsView();
     else if (r.view === "quality") renderQualityView();
+    else if (r.view === "review") { if (typeof window.renderReviewView === "function") window.renderReviewView(); }
     else {
-      if (prev.view !== "odds" || prev.bk !== r.bk || !$("#oddslist")) renderOddsShell();
       if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
       loadOdds();
     }
@@ -246,7 +246,7 @@ function bookState(b) { return b ? b.state : "waiting"; }
 function renderTabs() {
   const el = $("#tabs");
   const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"]]
+  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["review", "Identita & Review"]]
     .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
   const html = fixed + S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
@@ -2494,18 +2494,31 @@ function oppCard(o, a, n, opened, laneTag) {
         <span class="tag ${verified ? "ok" : "stale"}" title="Overenie identity je nezávislé od vyhodnotenia a čerstvosti kurzov.">${verified ? "zhoda zápasu overená" : "zhoda zápasu neoverená"}</span>
         ${o.state !== "active" ? `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>` : stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
         ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
+        ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reason_codes || []).join(", "))}">${o.pending_recheck ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
         <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span>
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
       ${o.state !== "active" ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div>${esc(o.reason || "")}</div></div>` : ""}
-      <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th></th></tr>
+      <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th>Akcia</th></tr>
       ${o.legs.map((l) => {
         const eventLink = l.event_link ? httpUrl(l.event_link) : null;
+        const dl = l.deep_link || null;
+        const rawDlUrl = dl ? (dl.betslip_url || dl.best_navigation_url || dl.market_url || dl.event_url) : null;
+        const dlUrl = (actionable && rawDlUrl) ? httpUrl(rawDlUrl) : null;
+        const dlLabel = dl && dl.betslip_url ? "Tiket" : dl && dl.market_url ? "Trh" : "Zápas";
+        const dlLim = (dl && Array.isArray(dl.limitations) && dl.limitations.length) ? dl.limitations.join(", ") : "deep_link_unavailable";
+        const legAction = !actionable
+          ? "–"
+          : dlUrl
+            ? `<a class="btn" href="${esc(dlUrl)}" target="_blank" rel="noopener noreferrer" title="Overený deep-link (${esc(dlLabel)}): len navigácia, bez automatickej stávky.">${I.ext} ${dlLabel}</a>`
+            : (l.link && httpUrl(l.link)
+              ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>`
+              : `<span class="dim" title="${esc(dlLim)}">nedostupné</span>`);
         return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b>${l.family !== l.bookmaker ? `<div class="dim">${esc(l.family)}</div>` : ""}</td>
         <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : "?"}
           <div class="dim mono">${esc(l.trace || "")}${l.fixture ? ` · zápas ${esc(l.fixture)}` : ""}${eventLink ? ` · <a class="diag-link" href="${esc(eventLink)}" target="_blank" rel="noopener noreferrer nofollow" title="Diagnostický odkaz na natívnu udalosť stávkovky – nie je to stávkový tiket ani vklad.">${I.ext} natívna udalosť</a>` : ""}</div></td>
         <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${actionable ? esc(l.stake) : "–"}</td>
         <td class="mono">${agoEl(l.updated, "")}</td><td class="mono">${l.expires ? `<span data-left="${l.expires}"></span>` : "–"}</td>
-        <td>${actionable && l.link && httpUrl(l.link) ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : "–"}</td></tr>`;
+        <td>${legAction}</td></tr>`;
       }).join("")}</table>
       ${mcf ? `<details class="conf-d"${opened.has(o.key) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
         <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky. Rozhoduje najslabšia dvojica vybraných nôh; hodnotenie Domáci/Hostia je v poradí zápasu A.</p>
