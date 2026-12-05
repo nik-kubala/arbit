@@ -1,33 +1,32 @@
 # NikeSK – pokrytie
 
-Posledné meranie: 24. 11. 2026 · zdroj čísel: záznamy vo `fixtures/prematch.json.gz` (HAR z 18. 11. 2026)
+Posledné meranie: 5. 12. 2026 (Wave 1 `feat/nike-v2-acquisition`, offline) · zdroj čísel: záznamy vo `fixtures/prematch.json.gz` (HAR z 18. 11. 2026) a `fixtures/prematch-extra.json.gz`
 
 ## Zhrnutie
 
 Meranie je z **jedného záznamu** (18. 11. 2026, 4 futbalové zápasy), nie z reálneho behu na serveri.
-Zozbieraných je 178 trhov a 575 výberov, z toho 90 trhov (18 typov) má overenú sémantiku; do arbitráže ide
-4 zápasy / 87 trhov / 196 kurzov. Zápas `1015894699` (92 trhov, promo box `superchance`) sa klasifikuje ako
-každý iný: promo box je prezentácia, kým `extras=['SUPER_CHANCE']` je variant (trh `5659` ostáva bez
-sémantiky). Úplnosť ponuky Niké **nie je dokázaná** – `Coverage.complete=False` a nikdy nebolo zmerané,
-koľko trhov stávkovka v danom čase reálne ponúkala. LIVE sa v tejto ceste nezbiera vôbec.
-
+Zozbieraných je 178 trhov a 575 výberov, z toho 92 trhov (20 typov) má overenú sémantiku (v Wave 1 pribudli
+futbalové `168`/`169` — oba tímy dajú gól v 1./2. polčase); do arbitráže ide 4 zápasy / 89 trhov / 200 kurzov.
+Zápas `1015894699` (92 trhov, promo box `superchance`) sa klasifikuje ako každý iný: promo box je prezentácia,
+kým `extras=['SUPER_CHANCE']` je variant (trh `5659` ostáva bez sémantiky). Úplnosť ponuky Niké **nie je
+dokázaná** – `Coverage.complete=False` a nikdy nebolo zmerané, koľko trhov stávkovka v danom čase reálne
+ponúkala. LIVE sa v tejto ceste nezbiera vôbec.
 ## Overené športy, súťaže, zápasy a trhy
 
 Čísla nižšie sú presný výstup `python -m surebet.ingestion evidence nike` (bez ručných úprav):
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
-| prematch | 4 (0) | 1 | 2 | 178 | 54 | 575 (573) | 90 (18) | 4 / 87 / 196 |
+| prematch | 4 (0) | 1 | 2 | 178 | 54 | 575 (573) | 92 (20) | 4 / 89 / 200 |
 
 ### prematch
 
 - Športy (natívny → scanner): `1` → soccer
-- Kľúče trhov v arbitráži: `totals` 9, `1h_totals` 5, `2h_totals` 5, `ah` 5, `home_1h_totals` 5, `home_2h_totals` 5, `home_totals` 5, `1h_dc` 4, `1h_dnb` 4, `1h_h2h` 4, `2h_dc` 4, `2h_dnb` 4, `2h_h2h` 4, `away_totals` 4, `btts` 4, `dc` 4, `dnb` 4, `h2h` 4, `away_1h_totals` 2, `away_2h_totals` 2
+- Kľúče trhov v arbitráži: `totals` 9, `1h_totals` 5, `2h_totals` 5, `ah` 5, `home_1h_totals` 5, `home_2h_totals` 5, `home_totals` 5, `1h_dc` 4, `1h_dnb` 4, `1h_h2h` 4, `2h_dc` 4, `2h_dnb` 4, `2h_h2h` 4, `away_totals` 4, `btts` 4, `dc` 4, `dnb` 4, `h2h` 4, `away_1h_totals` 2, `away_2h_totals` 2, `1h_btts` 1, `2h_btts` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 88, `engine_unsupported` 3
+- Vyradené trhy: `unclassified` 86, `engine_unsupported` 3
 - So sémantikou, ale scanner ich neporovnáva: `soccer: winner/2 match overtime scanner neporovnáva` 3
-- Trhy bez sémantiky: 36 typov; najčastejšie (typ, počet, príklad – dôvod): `113` 4× (1. gól – natívny typ pre tento šport nemá overený význam), `115` 4× (Chesterfield FC - Cheltenham 1.polčas a zápas – natívny typ pre tento šport nemá overený význam), `116` 4× (1.polčas alebo zápas – natívny typ pre tento šport nemá overený význam), `117` 4× (Chesterfield FC - Cheltenham: Presný výsledok – natívny typ pre tento šport nemá overený význam), `118` 4× (Chesterfield FC - Cheltenham: Presný výsledok – natívny typ pre tento šport nemá overený význam), `120` 4× (Chesterfield FC-Cheltenham: Chesterfield FC dá gól – natívny typ pre tento šport nemá overený význam), `121` 4× (Chesterfield FC - Cheltenham: Cheltenham dá gól – natívny typ pre tento šport nemá overený význam), `127` 4× (Zápas - Súčet gólov párny (+0:0)/nepárny – natívny typ pre tento šport nemá overený význam), `170` 4× (Chesterfield FC - Cheltenham: 1. polčas pár+0:0/nepár – natívny typ pre tento šport nemá overený význam), `171` 4× (Chesterfield FC - Cheltenham: 2. polčas pár+0:0/nepár – natívny typ pre tento šport nemá overený význam), `3099` 4× (Chesterfield FC - Cheltenham: Presný výsledok – natívny typ pre tento šport nemá overený význam), `3128` 4× (CR Flamengo RJ-Atlético PR  : Výsledok a počet gólov v zápase – natívny typ pre tento šport nemá overený význam)
-
+- Trhy bez sémantiky: 34 typov; najčastejšie (typ, počet, príklad – dôvod): `113` 4× (1. gól – natívny typ pre tento šport nemá overený význam), `115` 4× (Chesterfield FC - Cheltenham 1.polčas a zápas – natívny typ pre tento šport nemá overený význam), `116` 4× (1.polčas alebo zápas – natívny typ pre tento šport nemá overený význam), `117` 4× (Chesterfield FC - Cheltenham: Presný výsledok – natívny typ pre tento šport nemá overený význam), `118` 4× (Chesterfield FC - Cheltenham: Presný výsledok – natívny typ pre tento šport nemá overený význam), `120` 4× (Chesterfield FC-Cheltenham: Chesterfield FC dá gól – natívny typ pre tento šport nemá overený význam), `121` 4× (Chesterfield FC - Cheltenham: Cheltenham dá gól – natívny typ pre tento šport nemá overený význam), `127` 4× (Zápas - Súčet gólov párny (+0:0)/nepárny – natívny typ pre tento šport nemá overený význam), `170` 4× (Chesterfield FC - Cheltenham: 1. polčas pár+0:0/nepár – natívny typ pre tento šport nemá overený význam), `171` 4× (Chesterfield FC - Cheltenham: 2. polčas pár+0:0/nepár – natívny typ pre tento šport nemá overený význam), `3099` 4× (Chesterfield FC - Cheltenham: Presný výsledok – natívny typ pre tento šport nemá overený význam), `3128` 4× (CR Flamengo RJ-Atlético PR  : Výsledok a počet gólov v zápase – natívny typ pre tento šport nemá overený význam)
 ## Dôkazy úplnosti
 
 - **PREMATCH – deklarované počty Niké:** NEOVERENÉ. `betCount` je v odpovediach API a detail sa publikuje
@@ -139,28 +138,41 @@ neumožňuje overenú arbitráž; pravidlá identity, čerstvosti ani vyrovnania
 - Úplnosť katalógu (koľko zápasov/trhov Niké ponúka) – NEOVERENÉ, `complete=False` všade.
 - LIVE – neimplementované v tejto ceste.
 - Úplnosť jedného menu (či `hasMoreBets` naozaj znamená koniec) – NEOVERENÉ naživo.
-- 69 nových pravidiel pre hokej, tenis, basketbal, hádzanú, volejbal a stolný tenis.
-  Rekonštruovaný záznam `prematch-extra.json.gz`: 12 zápasov, 91 kontraktových trhov, 76 má sémantiku
-  aj kľúč enginu. 2. polčas a 4. štvrtina basketbalu sú nejasné pri predĺžení; OT/SO počty v hokeji,
-  volejbalové počty, e-športy a ostatné športy/typy zostávajú v kontrakte bez nepreukázanej sémantiky.
-- **Neklasifikované futbalové rodiny (36 typov, 88 trhov)** – zbierajú sa, ale nemajú dôkaz vyrovnania:
+- **Rozšírenie klasifikácie Wave 1 (5. 12. 2026, Herný plán Niké 000836/2026):**
+  - Doplnených 11 doložených pravidiel: futbal `168`/`169` (1./2. polčas BTTS), hokej `3184`/`4131`/`4132`
+    (1./2./3. tretina BTTS), basketbal `10321`/`656`/`10324` (FT/1H/Q1 DNB, bez remízy), hádzaná `5241`
+    (FT DNB), volejbal `230`/`3140` (body 1. setu totals/handicap — imunné voči zlatému setu).
+  - Rekonštruovaný záznam `prematch-extra.json.gz`: 12 zápasov, 91 kontraktových trhov, **78** (predtým 76)
+    má sémantiku aj kľúč enginu (volejbal `4 → 6`). Na produkčnom inventári z 1. 12. 2026
+    (`market-inventory-production.json`) pokrývajú bežné (`ordinary`) pravidlá 376 trhov okamžite;
+    `656`/`10321`/`10324`/`5241` sú v danej snímke označené `variant=True`, takže ich ochrana `special`
+    konzervatívne drží bez sémantiky až kým neprídu v ne-variantnom tvare.
+  - Zámerne ponechané bez sémantiky (nejasné vyrovnanie): volejbal celozápasové počty/handicapy
+    `228`/`229`/`4289`/`5492` (zlatý set), hokejové OT/SO typy `174`/`178`/`183`/`422`/`10320`/`2510`
+    (predĺženie vs. nájazdy), basketbal 2. polčas a 4. štvrtina (nejasné pri predĺžení), e-športy
+    (`sport="esports"`, `extra["esport_game"]` zachovaný, bez nepreukázanej sémantiky).
+  - Nezaradené a sporné trhy sú agregované do spoločného kontraktu `status()["market_review"]`
+    (`mapping.market_review_evidence()`, zoskupené podľa `(sport, type_id, period, reason)`).
+- **SRL (Simulated Reality League) — výnimka z Collect all:** audit 1 049 uchovaných produkčných zápasov
+  (`classification-input-NikeSK.ndjson`) a oboch záznamov `.json.gz` našiel **0 SRL zápasov**. Napriek tomu
+  adaptér implementuje defenzívny filter `is_srl_event()` (príznaky `isVirtual`/`virtual` alebo `\bSRL\b`/
+  `simulated reality`/`SR League`) bez zásahu do e-športov (`/counter-strike`, `/dota-2`, `/league-of-legends`,
+  `/valorant`, `/efutbal`, `/ehokej`, `/ebasketbal`, `/eamericky-futbal`).
+- **Neklasifikované futbalové rodiny (34 typov, 86 trhov v `prematch.json.gz`)** – zbierajú sa, ale nemajú dôkaz vyrovnania:
   - `127`/`170`/`171` pár/nepár, `4113` červené karty – scanner nemá takú rodinu (parita a karty nie sú
     góly ani jedna z jednotiek, ktoré porovnáva);
-  - `113`, `120`/`121`, `376`/`379`/`380`/`381`, `123`/`124`, `126`, `168`/`169`, `4419`–`4424`
-    (prvý gól, tím dá gól, gól v každom polčase, oba tímy v polčase, vyhrá každý/aspoň jeden polčas,
+  - `113`, `120`/`121`, `376`/`379`/`380`/`381`, `123`/`124`, `126`, `4419`–`4424`
+    (prvý gól, tím dá gól, gól v každom polčase, vyhrá každý/aspoň jeden polčas,
     viac gólov v jednom polčase) – viacnásobné podmienky bez kľúča scannera a bez pravidla v Hernom pláne;
   - `115`/`116` (polčas a zápas / polčas alebo zápas), `810`, `3128`, `3731` – kombinácie; engine ich
     pozná len ako `x:<časť>&<časť>` s presne danými časťami a ich vyrovnaním, čo pre tieto tvary nie je
     doložené;
   - `117`/`118`/`3099`/`9982`/`9983` presný výsledok, `3727` rozpätie gólov, `3728` presný počet gólov,
-    `3732` víťazný rozdiel – intervalové/presné výsledky; `markets[].name` síce hovorí, čo sa počíta,
-    ale chýba dôkaz o presných intervaloch a o tom, že iná stávkovka ponúka ten istý interval (engine
-    `range`/`margin` je pre ne pripravený, doložené to nie je);
+    `3732` víťazný rozdiel – intervalové/presné výsledky;
   - `5659` Superšanca – variant (`extras=['SUPER_CHANCE']`), nie bežný trh.
-- Čas obnovy detailu naživo a správanie pri 403/429 (zníženie `nike_rps`) – NEOVERENÉ naživo.
+- Čas obnovy detailu naživo a správanie pri 403/429 (zníženie `nike_rps`) – NEOVERENÉ naživo v Wave 1.
 - Riziko vyrovnania §13.3 bod 5 (vrátenie TIP-u v kombinácii s istou výhrou) – právne otvorené,
   pozri `INTEGRATION.md`.
-
 ## Ako meranie zopakovať
 
 ```bash

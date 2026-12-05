@@ -37,10 +37,12 @@ from urllib.parse import parse_qs, urlparse
 
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import CLOSED, INTERVAL, Coverage, Fixture, Health
+from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ...ingestion.semantics import engine_market
 from . import INFO
-from .mapping import (PRE_MAX_AGE, merge_catalogue, merge_incomplete, merge_markets, prematch_fixture,
-                      same_matchup, well_formed)
+from .mapping import (ESPORT_GAMES, PRE_MAX_AGE, _event_url, effective_max_age, is_srl_event,
+                      market_review_evidence, merge_catalogue, merge_incomplete, merge_markets,
+                      prematch_fixture, same_matchup, well_formed)
 
 SITE = "nike"
 HOSTS = ("nike.sk",)
@@ -50,11 +52,11 @@ _DETAIL_SUFFIX = "boxes/extended/sport-event-id"
 _LIST_SUFFIX = "boxes/search/portal"
 _CATALOGUE_SUFFIX = "init-data/portal"
 _SKIP_MARKERS = ("__surebet_blocked", "__surebet_state")
-_PRUNE_AGE = 7 * 86400.0       # zápasy viac než 7 dní pred posledným capture zdroj nedopĺňa
-_TARGET_AGE = PRE_MAX_AGE / 2.0   # detail sa plánuje, keď je kurz v polovici svojej platnosti
+_PRUNE_AGE = 7 * 86400.0          # zápasy viac než 7 dní pred posledným capture zdroj nedopĺňa
+_TARGET_AGE = PRE_MAX_AGE / 2.0   # legacy cieľ plánovania (polovica 120 s)
 _REFRESH_LEAD = 15.0              # pred skutočným vypršaním, nie nová platnosť kurzu
 _START_MARGIN = 2.0               # zápas, ktorý začne skôr, kurz nestihne byť použiteľný
-
+_SINGLE_MARKET_VERIFY_SEC = 900.0 # periodická kontrola 1-trhového zápasu (15 min)
 
 def _newer(pid: str, current: str) -> bool | None:
     """`pass` je ms čas prechodu: True = novší, False = starší (requeue). None = nedá sa porovnať."""
@@ -198,24 +200,38 @@ def _with_header(detail: Fixture, header: Fixture) -> Fixture:
     return replace(detail, competition_id=comp, refs=refs,
                    extra={**detail.extra, "unassigned_participant_ids": ids})
 
-def _merge_listing(fixture: Fixture, page: Fixture, complete_at: float) -> Fixture:
+def _merge_listing(fixture: Fixture, page: Fixture, complete_at: float) -> tuple[Fixture, int, int]:
     """Stránka zoznamu vedľa detailu: doplní šport zo slugu, nové trhy a cenu/dostupnosť zhodných trhov.
 
     Dokázanú rolu ani význam trhu nemení – neoverený názov zo zoznamu nesmie prepísať to, čo detail
     dokázal; obnovený trh si nesie `detail_confirmed_at`, takže plán sa riadi vekom detailu. Po ďalšom
-    úplnom detaile rozhoduje jeho zoznam trhov.
+    úplnom detaile rozhoduje jeho zoznam trhov. Vracia `(fixture, potvrdené_trhy, potvrdené_klasifikované)`.
     """
     if not same_matchup(fixture, page):
-        return fixture
+        return fixture, 0, 0
     slug = fixture.extra.get("sports_slug") or page.extra.get("sports_slug") or ""
-    markets = merge_catalogue(fixture.markets, page.markets) if page.confirmed_at > complete_at else fixture.markets
+    reconf = reconf_eligible = 0
+    if page.confirmed_at > complete_at:
+        before = {m.id: m.confirmed_at or 0.0 for m in fixture.markets}
+        markets = merge_catalogue(fixture.markets, page.markets)
+        for m in markets:
+            prev_at = before.get(m.id)
+            if prev_at is not None and (m.confirmed_at or 0.0) > prev_at:
+                reconf += 1
+                if m.semantics is not None:
+                    reconf_eligible += 1
+    else:
+        markets = fixture.markets
+    extra = {**fixture.extra, "sports_slug": slug}
+    if slug in ESPORT_GAMES:
+        extra["esport_game"] = ESPORT_GAMES[slug]
     return replace(fixture, markets=markets,
                    sport=fixture.sport or page.sport,
                    start=fixture.start if fixture.start is not None else page.start,
                    competition=fixture.competition or page.competition,
                    competition_id=fixture.competition_id or page.competition_id,
-                   url=f"https://www.nike.sk/tipovanie{slug}" if slug else fixture.url,
-                   extra={**fixture.extra, "sports_slug": slug})
+                   url=_event_url(slug) if slug else fixture.url,
+                   extra=extra), reconf, reconf_eligible
 
 
 class CaptureSource:
@@ -223,8 +239,10 @@ class CaptureSource:
 
     info = INFO
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time,
+                 freshness_policy: PrematchFreshnessPolicy | None = None) -> None:
         self._clock = clock
+        self._freshness = freshness_policy or DEFAULT_PREMATCH_POLICY
         self._lock = threading.Lock()
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
         self._listed: dict[str, _Listing] = {}
@@ -236,11 +254,25 @@ class CaptureSource:
         # Deklarácia ponuky z katalógu menu (init-data/portal): koreňový slug -> natívny sportId.
         self._declared: dict[str, str] = {}
         self._declared_at = 0.0
-        # Diagnostika posledného prechodu katalógom: reťazce (menu × deň) a dôvod ich konca.
+        # Diagnostika posledného prechodu katalógom: reťazce (menu × deň alebo bez-date) a dôvod ich konca.
         self._pass: dict[str, Any] | None = None
         # Prvý export založí snímku; potom musí aj prázdny stav prejsť builderom, inak `removed` nepríde.
         self._exported = False
+        # Wave 1 telemetria a ochrany: SRL vylúčenie, neúplné detaily, prehľadové potvrdenia, 1-trhové úspory.
+        self._filtered_srl_ids: set[str] = set()
+        self._filtered_srl_seen = 0
+        self._incomplete_attempts: dict[str, tuple[int, float]] = {}
+        self._overview_reconfirmed = 0
+        self._overview_reconfirmed_eligible = 0
+        self._single_market_skipped = 0
 
+    def _ttl(self) -> float:
+        return effective_max_age(self._freshness)
+
+    def _target_for(self, start: float | None, now: float) -> float:
+        if self._freshness.mode == "unified_300s":
+            return self._freshness.refresh_target_for(start, now, matched=True)
+        return self._ttl() / 2.0
     # ------------------------------------------------------------------------ vstup
     def accept(self, item: dict) -> str | None:
         """None = spotrebované; str = stabilné odmietnutie. Nefunkčné vstupy nehází."""
@@ -317,8 +349,18 @@ class CaptureSource:
         if not isinstance(events, list) or not isinstance(bets, list):
             return self._reject("parse_error")
         query = _query(url)
-        slug = _root_slug(query.get("menu", [None])[0])
-        day = (query.get("date") or [None])[0] if (query.get("menu") or [""])[0] == slug else None
+        raw_menus = query.get("menu") or []
+        slugs = tuple(dict.fromkeys(_root_slug(m) for m in raw_menus if _root_slug(m)))
+        slug = slugs[0] if len(slugs) == 1 else ""
+        exact_roots = bool(raw_menus) and all(m == _root_slug(m) for m in raw_menus if m)
+        day_param = (query.get("date") or [None])[0]
+        no_date_scope = (query.get("scope") or [None])[0] == "all"
+        if exact_roots and day_param:
+            day: str | None = day_param
+        elif exact_roots and no_date_scope and not day_param:
+            day = ""
+        else:
+            day = None
         valid = [e for e in events if isinstance(e, dict) and isinstance(e.get("sportEventId"), (str, int))
                  and not isinstance(e.get("sportEventId"), bool) and e.get("sportId") is not None]
         ids = {str(e["sportEventId"]) for e in valid}
@@ -332,20 +374,40 @@ class CaptureSource:
                     and isinstance(b.get("selectionGrid"), list) and str(b.get("sportEventId")) in ids):
                 grouped[str(b["sportEventId"])].append(b)
         with self._lock:
+            # Pri multi-menu odpovedi priradí udalosť k jej skutočnému koreňovému slugu podľa sportId z katalógu.
+            sid_to_slug: dict[str, str] = {}
+            if len(slugs) > 1:
+                counts: Counter[str] = Counter()
+                for k, v in self._declared.items():
+                    if k in slugs:
+                        counts[v] += 1
+                for k, v in self._declared.items():
+                    if k in slugs and counts[v] == 1:
+                        sid_to_slug[v] = k
             updates = {}
+            srl_seen_ids: set[str] = set()
             for e in valid:
                 eid = str(e["sportEventId"])
+                if is_srl_event(e):
+                    self._filtered_srl_ids.add(eid)
+                    self._filtered_srl_seen += 1
+                    self._listed.pop(eid, None)
+                    self._details.pop(eid, None)
+                    self._incomplete_attempts.pop(eid, None)
+                    srl_seen_ids.add(eid)
+                    continue
+                ev_slug = slug or sid_to_slug.get(str(e["sportId"]), "")
                 old = updates.get(eid) or self._listed.get(eid)
+                if not ev_slug and old is not None:
+                    ev_slug = old.slug
                 stale = old is not None and old.fixture.confirmed_at > at
                 page_bets = grouped[eid]
                 special_bets = (old.special_bets if old is not None else frozenset()) | {
                     b["betId"] for b in page_bets if b["betId"] in specials}
-                # trhy stránky sa stavajú vždy: zoznam vie obnoviť cenu a dostupnosť trhu s rovnakou
-                # definíciou, pridať nový trh a dokázanej role sa nedotýka (`merge_catalogue`)
                 detail = self._details.get(eid)
-                fx = prematch_fixture(e, page_bets, at, slug, complete=False, classify=False,
-                                      special_bets=special_bets, transport="CDP:list",
-                                      keep_markets=not stale)
+                fx = prematch_fixture(e, page_bets, at, ev_slug, complete=False, classify=False,
+                                      special_bets=special_bets, freshness_policy=self._freshness,
+                                      transport="CDP:list", keep_markets=not stale)
                 closed_at = max(old.closed_at if old is not None else 0.0, at if fx.status == CLOSED else 0.0)
                 if stale:
                     old.closed_at = closed_at
@@ -359,9 +421,6 @@ class CaptureSource:
                 if old is not None and _contradicts(old.fixture, fx):
                     fx = _with_conflict(fx, old.fixture)
                 if detail is not None:
-                    # stránka po detaile: doplní šport zo slugu (detail bez zoznamu by ostal bez
-                    # sémantiky), cenu/dostupnosť trhu s rovnakou definíciou a nové trhy; dokázanú
-                    # rolu ani vek detailu nemení (`merge_catalogue`)
                     if special_bets and (old is None or special_bets - old.special_bets):
                         detail.mark_special(special_bets)
                     detail.fixture = _with_header(detail.fixture, fx)
@@ -369,31 +428,31 @@ class CaptureSource:
                     if changed and at >= detail.complete_at:
                         detail.schedule_pending = True
                     if not detail.fixture.identity_conflict and not changed:
-                        detail.fixture = _merge_listing(detail.fixture, fx, detail.complete_at)
+                        merged_fx, rc, rce = _merge_listing(detail.fixture, fx, detail.complete_at)
+                        detail.fixture = merged_fx
+                        self._overview_reconfirmed += rc
+                        self._overview_reconfirmed_eligible += rce
                         fx = replace(fx, markets=())
                     elif old is not None and not _schedule_differs(old.fixture, fx):
                         fx = replace(fx, markets=merge_markets(old.fixture.markets, fx.markets))
                 elif old is not None and old.fixture.markets and not _schedule_differs(old.fixture, fx):
-                    # stránka nesie len svoje trhy: trh, ktorý v nej nie je, ostáva s pôvodným
-                    # potvrdením (stránka mu nesmie predĺžiť platnosť)
                     fx = replace(fx, markets=merge_markets(old.fixture.markets, fx.markets))
-                updates[eid] = _Listing(fx, slug, special_bets,
-                                        day or (old.day if old is not None and old.slug == slug else None), closed_at)
+                stored_day = day if day is not None else (old.day if old is not None and old.slug == ev_slug else None)
+                updates[eid] = _Listing(fx, ev_slug, special_bets, stored_day, closed_at)
             self._listed.update(updates)
         valid_page = len(valid) == len(events) and sum(map(len, grouped.values())) == len(bets)
         if valid_page and "pass" in query:
-            # Pri neúplnom tele môže chýbať stávka, na ktorú odkazuje natívny box.
             bet_ids = {b["betId"] for b in bets}
             valid_page = isinstance(data.get("markets"), list) and isinstance(boxes, list) and all(
                 isinstance(box, dict) and isinstance(box.get("betIds"), list)
                 and all(isinstance(bid, str) and bid in bet_ids for bid in box["betIds"])
                 for box in boxes)
-        self._page(query, slug, day, at, ids, data.get("hasMoreBets"), valid_page)
+        self._page(query, slugs, day, at, ids - srl_seen_ids, data.get("hasMoreBets"), valid_page)
         return self._ok(at)
 
-    def _page(self, query: dict[str, list[str]], slug: str, day: str | None, at: float,
+    def _page(self, query: dict[str, list[str]], slugs: tuple[str, ...], day: str | None, at: float,
               ids: set[str], more: object, valid_page: bool) -> None:
-        """Diagnostika strany zoznamu: prechod (`pass`), reťazec (menu × deň) a dôvod jeho konca.
+        """Diagnostika strany zoznamu: prechod (`pass`), reťazec (menu × deň alebo bez-date) a dôvod jeho konca.
 
         Bez `pass` (starší zberač, rozšírenie) sa nič nesleduje a nič sa neodstraňuje. Prechod
         s iným počtom reťazcov, než koľko ich prišlo, alebo s reťazcom bez `end`, je neúplný.
@@ -414,8 +473,9 @@ class CaptureSource:
             except ValueError:
                 declared_start = math.nan
         end = (query.get("end") or [None])[0] or None
-        if not valid_page or not day or (end == "done" and more is not False) or (end is None and more is not True):
+        if not valid_page or day is None or not slugs or (end == "done" and more is not False) or (end is None and more is not True):
             end = "unverified"
+        chain_slug_key = ",".join(slugs) if slugs else ""
         with self._lock:
             current = self._pass
             if current is None or current["id"] != pid:
@@ -427,7 +487,8 @@ class CaptureSource:
             if (total != current["total"] or declared_start != current["declared_start"] or
                     declared_start is not None and not 0 < declared_start <= at):
                 current["broken"] = True
-            chain = current["chains"].setdefault((slug, day), {"pages": set(), "end": None, "last": None})
+            chain = current["chains"].setdefault((chain_slug_key, day),
+                                                 {"pages": set(), "end": None, "last": None, "slugs": slugs})
             chain["pages"].add(page)        # indexy, nie počet: stratená strana nesmie vyzerať ako prejdená
             if end is not None:
                 if chain["end"] is not None and (chain["end"], chain["last"]) != (end, page):
@@ -435,10 +496,10 @@ class CaptureSource:
                 chain["last"] = page
                 chain["end"] = end
                 current["ends"][end] += 1
-            current["menus"][slug] += 1
+            for s in slugs:
+                current["menus"][s] += 1
             current["seen"] |= ids
             current["start"] = declared_start if declared_start is not None else min(current["start"], at)
-
     def _detail(self, url: str, data: dict, at: float) -> str | None:
         events, bets = data.get("sportEvents"), data.get("bets")
         if not isinstance(events, list) or not isinstance(bets, list):
@@ -454,6 +515,14 @@ class CaptureSource:
             return self._reject("parse_error")
         if any(not isinstance(b, dict) or str(b.get("sportEventId")) != eid for b in bets):
             return self._reject("parse_error")
+        if is_srl_event(event):
+            with self._lock:
+                self._filtered_srl_ids.add(eid)
+                self._filtered_srl_seen += 1
+                self._listed.pop(eid, None)
+                self._details.pop(eid, None)
+                self._incomplete_attempts.pop(eid, None)
+            return self._ok(at)
         with self._lock:
             listed = self._listed.get(eid)
             count = event.get("betCount")
@@ -471,7 +540,7 @@ class CaptureSource:
             fresh = prematch_fixture(
                 event, bets, at, slug, complete=complete, classify=True,
                 special_bets=listed.special_bets if listed is not None else frozenset(),
-                transport="CDP:detail")
+                freshness_policy=self._freshness, transport="CDP:detail")
             listed_markets = (listed.fixture.markets if listed is not None
                               and not _contradicts(fresh, listed.fixture)
                               and not _schedule_differs(fresh, listed.fixture) else ())
@@ -526,11 +595,15 @@ class CaptureSource:
                 fixture = _with_conflict(_with_conflict(fixture, previous.fixture), fresh)
             if listed is not None:
                 fixture = _with_header(fixture, listed.fixture)
+            if complete and fixture is fresh:
+                self._incomplete_attempts.pop(eid, None)
+            elif not complete and not stale:
+                prev_cnt, prev_at = self._incomplete_attempts.get(eid, (0, 0.0))
+                self._incomplete_attempts[eid] = (prev_cnt + 1, max(prev_at, at))
             self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at)
             if listed is not None and listed.fixture.markets and not _schedule_differs(fixture, listed.fixture):
                 listed.fixture = replace(listed.fixture, markets=())
         return self._ok(at)
-
     # ------------------------------------------------------------------------ výstup
     def _fixture(self, eid: str) -> Fixture:
         detail = self._details.get(eid)
@@ -579,19 +652,23 @@ class CaptureSource:
         return {slug: p["start"] for slug in p["menus"]}
 
     def _settle(self) -> None:
-        """Zápas, ktorý v úplne prejdenom okne (menu × dni) posledného prechodu nebol, zdroj v ňom neponúka.
+        """Zápas, ktorý v úplne prejdenom okne (menu × dni alebo bez-date reťazec) posledného prechodu nebol,
+        zdroj v ňom neponúka.
 
         Mazanie je fail closed: neúplný prechod (chýbajúci/chybový koniec, iný počet reťazcov,
         menu bez reťazca) nemení nič. Čerstvý detail z toho istého prechodu znamená, že zápas
-        existuje (len nebol v tejto strane) – taký sa tiež nemazaže.
+        existuje (len nebol v tejto strane) – taký sa tiež nemaže.
         """
         swept = self._swept()
         if not swept:
             return
         seen = self._pass["seen"]
         chains = self._pass["chains"]
+        all_date_slugs = {s for (_, d), ch in chains.items() if d == "" for s in ch.get("slugs", ())}
         for eid, listed in list(self._listed.items()):
-            if (listed.slug, listed.day) not in chains:
+            in_date_chain = (listed.slug, listed.day) in chains
+            in_all_chain = listed.slug in all_date_slugs
+            if not (in_date_chain or in_all_chain):
                 continue
             start = swept.get(listed.slug)
             if start is None or listed.fixture.confirmed_at >= start or eid in seen:
@@ -601,7 +678,7 @@ class CaptureSource:
                 continue
             del self._listed[eid]
             self._details.pop(eid, None)
-
+            self._incomplete_attempts.pop(eid, None)
     def _gaps(self) -> tuple[str, ...]:
         """Pokrytie katalógu: čo stránka deklaruje, čo prechod zozbieral a kde nedobehol."""
         p = self._pass or {}
@@ -641,10 +718,11 @@ class CaptureSource:
             fixtures = {eid: self._fixture(eid) for eid in set(self._listed) | set(self._details)}
             if not fixtures and not self._exported:
                 return []
+            ttl = self._ttl()
             pending = 0
             for eid in fixtures:
                 last = self._observed(eid)
-                if last is None or now - last >= PRE_MAX_AGE:
+                if last is None or now - last >= ttl:
                     pending += 1
             listed = [v.fixture for v in self._listed.values()]
             declared = {"sports": len({fx.sport_raw for fx in listed}),
@@ -676,56 +754,79 @@ class CaptureSource:
             return None
         return detail.timing()[0]
 
+    def _single_market_list_ok(self, detail: _Detail | None, listed: _Listing | None, now: float, ttl: float) -> bool:
+        """1-trhový zápas smie preskočiť redundantný detail len keď:
+        1) úplný detail už preukázal `declared_markets == 1` a význam jediného trhu,
+        2) zoznam naďalej hlási `declared_markets == 1` (nepribudli trhy),
+        3) jediný trh je čerstvo potvrdený zoznamom (ešte pred expiráciou) a
+        4) neuplynul periodický overovací interval (`_SINGLE_MARKET_VERIFY_SEC`).
+        """
+        if (detail is None or not detail.complete_at or detail.schedule_pending
+                or detail.fixture.identity_conflict or listed is None):
+            return False
+        if listed.fixture.declared_markets != 1 or detail.fixture.declared_markets != 1:
+            return False
+        if now - detail.complete_at >= _SINGLE_MARKET_VERIFY_SEC:
+            return False
+        markets = detail.fixture.markets
+        bet_ids = {m.extra.get("bet_id") for m in markets if m.extra.get("bet_id")}
+        if len(bet_ids) != 1:
+            return False
+        return all((m.confirmed_at or 0.0) + (m.max_age or ttl) > now + _REFRESH_LEAD for m in markets)
+
     def plan(self, now: float, peers: Sequence[Fixture]) -> dict[str, Any]:
         """Plán detailov: `wanted` pre starší zberač, `detail` s časovaním pre nový.
 
-        Riadok `detail` = `[id, target, prior, start, due_keys, detail_at]`. Prvé štyri polia
-        ostávajú použiteľné pre existujúci automat. `due_keys` = počet kľúčov, ktorým do 15 s
-        vyprší skutočné potvrdenie (aj zo zoznamu), `None` = zatiaľ neznámy potenciál.
-        Identita, okamžitá dostupnosť ani živý pár u druhej stávkovky nie sú podmienkou obnovy.
-        `detail_at` je vek natívneho detailu pre spravodlivé poradie mimo priority, nie vek cien.
-
-        Zápas, ktorý začne skôr než `_START_MARGIN`, sa neplánuje: kurz by prišiel po štarte a
-        `ingestion.bridge._fixture_reason` by ho odmietol ako `started` (premárnená požiadavka,
-        rovnaké pravidlo ako `doxxbet.cdp_source.plan`).
+        Riadok `detail` = `[id, target, prior, start, due_keys, detail_at, incomplete_count, single_ok]`.
+        Prvých 6 polí ostáva spätnokompatibilných. `incomplete_count` odlišuje opakovane neúplný detail
+        od naozaj nového zápasu; `single_ok = 1` označuje 1-trhový zápas dostatočne potvrdený zoznamom
+        do najbližšej periodickej kontroly (`_SINGLE_MARKET_VERIFY_SEC`).
         """
         with self._lock:
+            ttl = self._ttl()
             wanted: list[tuple[tuple, str]] = []
             refresh: list[tuple[float, float, str]] = []
             missing: list[tuple[float, str]] = []
-            timing: dict[str, tuple[int | None, float]] = {}
-            pending = overdue = refresh_due = 0
+            timing: dict[str, tuple[int | None, float, int, int]] = {}
+            pending = overdue = refresh_due = single_ok_count = 0
             for eid in set(self._listed) | set(self._details):
                 start = self._start_of(eid)
                 if start is not None and start - now <= _START_MARGIN:
                     continue
                 detail, listed = self._details.get(eid), self._listed.get(eid)
                 head = detail.fixture if detail is not None else listed.fixture
-                if listed is not None and (listed.fixture.confirmed_at > head.confirmed_at
-                                           or listed.fixture.confirmed_at == head.confirmed_at
-                                           and listed.fixture.status == CLOSED):
-                    head = listed.fixture
                 if head.status == CLOSED:
                     continue
-                order = (0, start) if start is not None else (1, math.inf)
+                order = (0 if head.sport == "soccer" else 1,
+                         start if start is not None else math.inf, eid)
                 edge = start if start is not None else math.inf
+                inc_count = self._incomplete_attempts.get(eid, (0, 0.0))[0]
+                single_ok = self._single_market_list_ok(detail, listed, now, ttl)
+                if single_ok:
+                    single_ok_count += 1
                 if detail is None:
                     last, keys, detail_at = None, None, 0.0
                 else:
                     last, deadlines = detail.timing()
-                    keys = bisect_right(deadlines, now + _REFRESH_LEAD) if deadlines or detail.complete_at else None
+                    keys = 0 if single_ok else (
+                        bisect_right(deadlines, now + _REFRESH_LEAD) if deadlines or detail.complete_at else None)
                     detail_at = detail.fixture.confirmed_at
-                timing[eid] = (keys, round(detail_at, 1))
+                timing[eid] = (keys, round(detail_at, 1), inc_count, 1 if single_ok else 0)
                 refresh_due += bool(keys)
                 if last is None:
                     pending += 1
                     missing.append((edge, eid))
                     wanted.append((order, eid))
                     continue
-                if now - last >= PRE_MAX_AGE:
-                    overdue += 1
-                    wanted.append((order, eid))
-                refresh.append((last + _TARGET_AGE, edge, eid))
+                if single_ok:
+                    target = detail.complete_at + _SINGLE_MARKET_VERIFY_SEC
+                else:
+                    if now - last >= ttl:
+                        overdue += 1
+                        wanted.append((order, eid))
+                    target = last + self._target_for(start, now)
+                refresh.append((target, edge, eid))
+            self._single_market_skipped = single_ok_count
             wanted.sort()
             refresh.sort()
             missing.sort()
@@ -738,11 +839,16 @@ class CaptureSource:
                 "pending": pending,
                 "overdue": overdue,
                 "refresh_due": refresh_due,
+                "single_market_ok": single_ok_count,
+                "incomplete_events": len(self._incomplete_attempts),
+                "candidate_ttl_sec": ttl,
+                "freshness_mode": self._freshness.mode,
             }
 
     def status(self) -> dict:
         with self._lock:
             now = self._clock()
+            ttl = self._ttl()
             ids = set(self._listed) | set(self._details)
             fixtures = [self._fixture(eid) for eid in ids]
             observed = [self._observed(eid) for eid in ids]
@@ -757,7 +863,16 @@ class CaptureSource:
                     "detailed": len(self._details),
                     # čerstvosť detailov: bez cien / s vypršanou cenou (rovnaké pravidlo ako plan)
                     "pending": sum(1 for t in observed if t is None),
-                    "overdue": sum(1 for t in observed if t is not None and now - t >= PRE_MAX_AGE),
+                    "overdue": sum(1 for t in observed if t is not None and now - t >= ttl),
+                    "freshness_mode": self._freshness.mode,
+                    "candidate_ttl_sec": ttl,
+                    "filtered_srl_events_count": len(self._filtered_srl_ids),
+                    "filtered_srl_events_seen": self._filtered_srl_seen,
+                    "single_market_skipped": self._single_market_skipped,
+                    "incomplete_events": len(self._incomplete_attempts),
+                    "overview_reconfirmed_markets": self._overview_reconfirmed,
+                    "overview_reconfirmed_eligible": self._overview_reconfirmed_eligible,
+                    "market_review": market_review_evidence(fixtures, limit=25),
                     # katalóg: deklarované menu vs. menu posledného prechodu, strany a dôvody konca reťazcov
                     "menus_declared": len(self._declared), "menus_listed": len(p.get("menus") or {}),
                     "pass": p.get("id"), "chains": len(chains), "chains_declared": p.get("total", 0),

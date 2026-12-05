@@ -7,10 +7,32 @@ referenciou mapovania, ale tento adaptér je čistý RemoteAdapter (PREMATCH onl
 from __future__ import annotations
 
 from ... import config
+from ...ingestion.deeplink import DeepLinkCapabilities
 from ...ingestion.wire import RemoteAdapter
 from . import INFO
 
+NIKE_DEEP_LINK_CAPABILITIES = DeepLinkCapabilities(
+    bookmaker=INFO.bookmaker,
+    allowed_domains=("www.nike.sk", "nike.sk"),
+    event_link=True,
+    market_link=False,
+    prefill_betslip=False,
+    required_params=("native_event_id", "sports_slug"),
+    limitations=(
+        "sport_section_url_only_exact_event_slug_unverified",
+        "market_link_unverified",
+        "prefill_betslip_unverified",
+    ),
+)
 
-def build() -> RemoteAdapter:
+
+class NikeAdapter(RemoteAdapter):
+    """Vzdialený Niké adaptér so zdieľanou deklaráciou schopností odkazov (C13)."""
+
+    def deep_link_capabilities(self) -> DeepLinkCapabilities:
+        return NIKE_DEEP_LINK_CAPABILITIES
+
+
+def build() -> NikeAdapter:
     url = config.INGEST_REMOTE.get(INFO.key) or config.CDP_GATEWAY_URL
-    return RemoteAdapter(INFO, url, config.INGEST_REMOTE_TOKEN)
+    return NikeAdapter(INFO, url, config.INGEST_REMOTE_TOKEN)

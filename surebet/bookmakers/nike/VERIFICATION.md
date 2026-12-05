@@ -186,3 +186,29 @@ Replay predpokladá úspešný detail s rovnakou sadou trhov. Nevypovedá o skut
 overených pároch ani o pokrytí celého webu. Zámerná výmena: pri 3 h replay klesol medián obnovy
 kandidátov z 1 633 na 106 s, ale p95 rozpisu pozadia narástol z 1 688 na 7 517 s. Podiel na pozadí
 je garantovaný pre požiadavky pri fungujúcom zbere, nie pre úspešné potvrdenia napriek výpadkom.
+
+## Wave 1 – `feat/nike-v2-acquisition` (5. 12. 2026, offline)
+
+Základ: Wave 0 `5b377907e7624d69e6031f7f9f26220c5308bc7f` · Worktree: `/tmp/surebet-ws-nike` · Žiadne živé požiadavky na `www.nike.sk` ani zmeny na produkcii.
+
+### Spustené overenia (Wave 1)
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `node tools/bet365-cdp/test-nike.mjs` | Node 22.23.4 | `nike: všetky testy prešli ✅` (rc 0) — vrátane 7 nových Wave 1 testov (pool, pacing, multi-menu/no-date + fallback, `singleOk`, incomplete backoff, `age/goal` + overlap, `verifyFixture` + `attachVerifyPoller`) |
+| `node tools/bet365-cdp/test-{shared-contracts,adaptive-rate,plan,flush,doxx,fortuna}.mjs` | Node 22.23.4 | všetky 6 sád OK (rc 0) — nulová regresia na podtriedach `doxx`/`fortuna` a Wave 0 kontraktoch |
+| `uv run --no-project --python 3.11 --with-requirements requirements.txt python -B -m surebet.bookmakers.nike.tests && ... ingestion.tests_shared_contracts && ... surebet.tests` | Python 3.11 | `Niké CDP: všetky regresie a Wave 1 v2 testy prešli ✅`, `ingestion.tests_shared_contracts: OK`, `Všetky testy prešli ✅` (rc 0, 107,2 s) |
+| `uv run --no-project --python 3.14 --with-requirements requirements.txt python -B -m surebet.bookmakers.nike.tests && ... ingestion.tests_shared_contracts && ... surebet.tests` | Python 3.14 | `Niké CDP: všetky regresie a Wave 1 v2 testy prešli ✅`, `ingestion.tests_shared_contracts: OK`, `Všetky testy prešli ✅` (rc 0, 101,7 s) |
+| `venv/bin/python -B .omp/skills/bookmaker-integration/scripts/check_integration.py nike --inspector .` | Python 3.15 (venv) | `OK: surebet/bookmakers/nike passes the integration gate` (rc 0, `evidence rows: 1, stale: 0`, Inspector E2E OK) |
+| `node .../nike-v2-20261205/benchmark.mjs` | Node 22.23.4 | rc 0 (77,9 s) — uložené v `/Users/nkubala/Projekty/surebet-scanner-evidence/nike-v2-20261205/benchmark-results.json` a `BENCHMARK.md` |
+
+### Zhrnutie offline benchmarku (baseline `5b37790` → Wave 1 `feat/nike-v2-acquisition`)
+
+- **Zoznamy (`boxes/search/portal`, 30 športov, 3 plné prechody):** `114 → 28` požiadaviek na ustálený plný prechod (**-75,4 %**; režim `date` ostáva identických `114`).
+- **Súbežnosť (reálny čas, RTT ~220 ms, `AdaptiveRate`):** pri 8 req/s `4,44 → 7,08 req/s` (+59,5 %, `maxInflight=3`); pri 20 req/s `4,46 → 16,22 req/s` (+263,7 %, `maxInflight=5`), limit neprekročený.
+- **3 h replay (`replay-input.json`, rovnaký rozpočet 7,95 req/s):**
+  - Pri 120 s TTL: čerstvé vhodné trhy `23 798 → 29 329` (**67,1 % → 82,7 %**, expirované `-47,5 %`), `<1h: 71,9 → 100 %`, `1–6h: 84,3 → 99,0 %`, `6–24h: 59,7 → 94,6 %`, vek p95 `844,6 → 140,0 s` (-83 %), `first` sloty `1 377 → 30`.
+  - Pri 300 s TTL (jednotná politika): `26 326 (74,3 %) → 35 429 (99,96 %, 15 expirovaných)`.
+  - S `plan.overlap` (300 spárovaných zápasov): overlap čerstvosť **100 %** aj pri 120 s TTL (interval p50 `105,5 s`).
+  - Model 20 req/s: **100 %** čerstvých vhodných trhov na všetkých horizontoch aj pri 120 s TTL (vek p95 `92,6 s`, cyklus `76,5 s`, modelový prenos `801,6 MB/h` wire / `12,98 GB/h` decoded).
+- **Zostáva pred nasadením (mimo Wave 1):** napojenie `CR-1` (`main.mjs:360` `attachVerifyPoller`), centrálna aktivácia 300 s TTL, postupné overenie CPU PSI na `proxmox2` pred zvýšením stropu na 20 req/s, reálny beh proti `www.nike.sk` po schválení integrácie.

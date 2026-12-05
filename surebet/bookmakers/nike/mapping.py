@@ -9,14 +9,28 @@ from typing import Iterable
 from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OPEN,
                                    OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection,
                                    Semantics, valid_price)
+from ...ingestion.deeplink import validate_bookmaker_url
+from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 
-PRE_MAX_AGE = 120.0
+PRE_MAX_AGE = 120.0                          # historický/legacy základ; smerodajná je PrematchFreshnessPolicy (C2)
+ALLOWED_DOMAINS = ("www.nike.sk", "nike.sk")
 SPORTS = {
     "/futbal": "soccer", "/hokej": "icehockey", "/tenis": "tennis", "/basketbal": "basketball",
     "/hadzana": "handball", "/volejbal": "volleyball", "/stolny-tenis": "tabletennis",
     "/efutbal": "esports", "/ehokej": "esports", "/ebasketbal": "esports", "/eamericky-futbal": "esports",
-    "/counter-strike": "esports", "/dota-2": "esports",
+    "/counter-strike": "esports", "/dota-2": "esports", "/league-of-legends": "esports", "/valorant": "esports",
 }
+ESPORT_GAMES = {
+    "/counter-strike": "cs2",
+    "/dota-2": "dota2",
+    "/league-of-legends": "lol",
+    "/valorant": "valorant",
+    "/efutbal": "efootball",
+    "/ehokej": "ehockey",
+    "/ebasketbal": "ebasketball",
+    "/eamericky-futbal": "eamerican_football",
+}
+_SRL_RE = re.compile(r"(?:\bSRL\b|simulated\s+reality|\bSR\s+League\b)", re.IGNORECASE)
 PLAN = "https://prod-static.nike.sk/nike/cms_uploads/HP-KS_1.7.2025.pdf"
 # Herný plán Niké 000836/2026, účinnosť 1. 12. 2026 – autoritatívny zdroj pravidiel pre nové športy
 # (odkaz overený v evidence NIKE-MARKET-CLASSIFICATION; futbalové RULES vyššie citujú staršiu v1.7.2025).
@@ -63,6 +77,8 @@ RULES = {
     "657": Rule(DRAW_NO_BET, _TEAMS, _DNB_H1, "half1"),
     "658": Rule(DRAW_NO_BET, _TEAMS, _DNB_H2, "half2"),
     "122": Rule(BTTS, _GOAL, _GOALS),
+    "168": Rule(BTTS, _GOAL, f"{PLAN2026} §15.1; hlavička záznamu „Obaja dajú gól 1.pol.“; 1. polčas, riadny hrací čas", "half1"),
+    "169": Rule(BTTS, _GOAL, f"{PLAN2026} §15.1; hlavička záznamu „Obaja dajú gól 2.pol.“; 2. polčas, riadny hrací čas", "half2"),
     "3675": Rule(TOTALS, _TOTAL, _GOALS),
     "507": Rule(TOTALS, _TOTAL, _GOALS_H1, "half1"),
     "508": Rule(TOTALS, _TOTAL, _GOALS_H2, "half2"),
@@ -95,13 +111,14 @@ _S_TOT = "§15.1 (bez klauzuly): riadny hrací čas; betParams a tipy „menej/v
 _S_BTTS = "§15.1 (bez klauzuly): riadny hrací čas; tipy „áno“/„nie“"
 _NA_WIN = "§15.1: víťaz zápasu; predĺženie/rozstrel šport nemá"
 _NA_SET = "§15.1: víťaz uvedeného setu; predĺženie/rozstrel šport nemá"
-# Volejbal: §14.1 (skrátený vs. predčasne ukončený zápas – dokončený úsek / neodvolateľný počet ostáva
-# platný) je z plánu známy, ale či sa zlatý set počíta do bodových/setových trhov nemá v repozitári
-# žiadny dôkaz → počtové rodiny sa neklasifikujú.
-_GOLDEN_AMBIGUOUS = {("volleyball", tid) for tid in ("229", "5492", "228", "230", "3140", "4289")}
-# Basketbal 2. polčas / 4. štvrtina: či sa do nich ráta predĺženie, záznam ani plán nedokazuje
-# (predĺženie beží bezprostredne po konci 4. štvrtiny a časť stávkových trhov ho ráta inak).
-_OT_AMBIGUOUS = {("basketball", tid) for tid in ("174", "178", "183", "422")}
+# Volejbal: §14.1 (skrátený vs. predčasne ukončený zápas) je známy, ale či sa zlatý set počíta do
+# celozápasových bodových/setových trhov (228/229/4289/5492) nemá dôkaz → tie ostávajú neklasifikované.
+# Trhy výlučne 1. setu (230, 3140) zlatý set nikdy nemôže ovplyvniť, preto sú v SPORT_RULES.
+_GOLDEN_AMBIGUOUS = {("volleyball", tid) for tid in ("229", "5492", "228", "4289")}
+# Basketbal 2. polčas / 4. štvrtina: či sa do nich ráta predĺženie, záznam ani plán nedokazuje.
+_OT_AMBIGUOUS = {("basketball", tid) for tid in ("174", "178", "183", "422", "10320")}
+# Hokej totál „do rozhodnutia“ (2510): zahŕňa rozhodujúci gól nájazdov (§14 bod 6), ktorý kanonický OT nerozlíši.
+_SO_AMBIGUOUS = {("icehockey", "2510")}
 SPORT_RULES: dict[tuple[str, str], Rule] = {
     # Hokej (sportId 3): dvojtip 51/52/53 beží kompletne („12“ v zázname je). 4135 vs 2510 sú dva
     # rôzne typy (bez klauzuly vs „do rozhodnutia“) – koexistencia dokazuje, že 4135 je riadny čas.
@@ -130,6 +147,9 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("icehockey", "660"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy 2.tretina", "2. tretina"), "period2", half_only=True),
     ("icehockey", "661"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy 3.tretina", "3. tretina"), "period3", half_only=True),
     ("icehockey", "654"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "NY Islanders - Florida: Kaźdý z tímov strelí aspoň jeden gól", "zápas, riadny hrací čas"), half_only=True),
+    ("icehockey", "3184"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "Obaja dajú gól v 1.tretine", "1. tretina"), "period1", half_only=True),
+    ("icehockey", "4131"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "Obaja dajú gól v 2.tretine", "2. tretina"), "period2", half_only=True),
+    ("icehockey", "4132"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "Obaja dajú gól v 3.tretine", "3. tretina"), "period3", half_only=True),
     # Tenis (7): body nemajú vlastný typ – totály/handicapy sú gemy alebo sety, nie body; tie-break
     # a super tie-break sú jeden gem (§14 bod 5).
     ("tennis", "367"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
@@ -166,6 +186,9 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("basketball", "10325"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "1.štvrtina handicap", "1. štvrtina; betParams a opačné čiary účastníkov; jednotka body"), "quarter1", unit="points", half_only=True),
     ("basketball", "10326"): Rule(TOTALS, _TOTAL, _ev("§15.1", "1. štvrtina Phoenix počet bodov", "1. štvrtina; hlavička menuje práve domácich; jednotka body"), "quarter1", side="home", unit="points", half_only=True),
     ("basketball", "10327"): Rule(TOTALS, _TOTAL, _ev("§15.1", "1. štvrtina LA Clippers počet bodov", "1. štvrtina; hlavička menuje práve hostí; jednotka body"), "quarter1", side="away", unit="points", half_only=True),
+    ("basketball", "10321"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy", "zápas, riadny hrací čas; pri remíze výherný kurz 1,00"), half_only=True),
+    ("basketball", "656"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Bez remízy 1.polčas", "1. polčas; pri remíze výherný kurz 1,00"), "half1", half_only=True),
+    ("basketball", "10324"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "1.štvrtina stávka bez remízy", "1. štvrtina; pri remíze výherný kurz 1,00"), "quarter1", half_only=True),
     # Hádzaná (11): bez klauzuly „do rozhodnutia“ = riadny hrací čas (§15.1); žiadny OT variant
     # v inventári nie je.
     ("handball", "364"): Rule(WINNER, _RESULT, _ev(_S_WIN, "Zápas", "zápas, riadny hrací čas"), double=True, half_only=True),
@@ -179,6 +202,7 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("handball", "10318"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "1. polčas handicap", "1. polčas; betParams a opačné čiary účastníkov; jednotka góly"), "half1", unit="goals", half_only=True),
     ("handball", "10317"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "1. polčas stávka bez remízy", "1. polčas"), "half1", half_only=True),
     ("handball", "10319"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "2. polčas stávka bez remízy", "2. polčas"), "half2", half_only=True),
+    ("handball", "5241"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Bez remízy", "zápas, riadny hrací čas; pri remíze výherný kurz 1,00"), half_only=True),
     # Volejbal (13): víťazi zápasu/setov sa klasifikujú (zápas sa hrá do rozhodnutia vrátane zlatého
     # setu). Počtové rodiny (229/5492/228/230/3140/4289) sú v `_GOLDEN_AMBIGUOUS` – bez dôkazu,
     # či zlatý set ráta body/sety, sa neklasifikujú.
@@ -186,11 +210,89 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("volleyball", "217"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "1.set", "1. set"), "set1", scope=NOT_APPLICABLE, half_only=True),
     ("volleyball", "218"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "2.set", "2. set"), "set2", scope=NOT_APPLICABLE, half_only=True),
     ("volleyball", "219"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "3.set", "3. set"), "set3", scope=NOT_APPLICABLE, half_only=True),
+    ("volleyball", "230"): Rule(TOTALS, _TOTAL, _ev("§15.1", "počet bodov 1.set", "1. set (bez vplyvu zlatého setu); betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka body"), "set1", scope=NOT_APPLICABLE, unit="points", half_only=True),
+    ("volleyball", "3140"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Prvý set - handicap body", "1. set (bez vplyvu zlatého setu); betParams a opačné čiary účastníkov; jednotka body"), "set1", scope=NOT_APPLICABLE, unit="points", half_only=True),
     # Stolný tenis (61).
     ("tabletennis", "2782"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
 }
 _TEAM_TOTAL_TYPES = {tid for (_, tid), rule in SPORT_RULES.items() if rule.side}
 
+
+
+def effective_max_age(policy: PrematchFreshnessPolicy | None = None) -> float:
+    """Kandidátske PREMATCH TTL podľa zdieľanej politiky (legacy 120 s / unified_300s 300 s)."""
+    return (policy or DEFAULT_PREMATCH_POLICY).effective_candidate_max_age(PRE_MAX_AGE)
+
+
+def is_srl_event(event: dict) -> bool:
+    """Spoľahlivo rozpozná Simulated Reality League / virtuálne udalosti bez zásahu do reálnych športov ani esportov."""
+    if not isinstance(event, dict):
+        return False
+    if event.get("isVirtual") is True or event.get("virtual") is True:
+        return True
+    parts = [text(event.get("tournamentName")), text(event.get("eventName")), text(event.get("name"))]
+    participants = event.get("participants")
+    if isinstance(participants, list):
+        parts.extend(text(p) for p in participants)
+    return any(_SRL_RE.search(p) for p in parts if p)
+
+
+def _event_url(slug: str) -> str | None:
+    """Validný Level 1 odkaz z potvrdeného `slug`; bez `slug` vráti None (nikdy generický root)."""
+    if not isinstance(slug, str) or not slug.startswith("/") or len(slug) < 2:
+        return None
+    candidate = f"https://www.nike.sk/tipovanie{slug}"
+    ok, _ = validate_bookmaker_url(candidate, ALLOWED_DOMAINS)
+    return candidate if ok else None
+
+
+def _min_multiple(bet: dict) -> int:
+    vr = bet.get("validationRules")
+    if isinstance(vr, dict):
+        mm = vr.get("minMultiple")
+        if type(mm) is int and mm > 1:
+            return mm
+    return 1
+
+
+def _dc_recalc_locked(cells_by_code: dict[str, dict]) -> bool:
+    """Prítomná bunka dvojtipu zamknutá/vypnutá s kurzom > 1 signalizuje prepočet (uzavretý favorit má kurz <= 1)."""
+    for code in _DOUBLE:
+        cell = cells_by_code.get(code)
+        if not isinstance(cell, dict):
+            continue
+        is_open = cell.get("enabled") is True and cell.get("locked") is False
+        price = cell.get("odds")
+        if not is_open and valid_price(price):
+            return True
+    return False
+
+
+def _dc_1x2_contradicts(main: Market, double: Market, *, max_skew_sec: float = 30.0,
+                        tol: float = 0.04) -> bool:
+    """Štrukturálny rozpor medzi 1X2 a dvojtipom pri miešaní rôznych časových pečiatok (rozdiel > 30 s)."""
+    if main.status != OPEN or double.status != OPEN:
+        return False
+    if main.semantics is None or double.semantics is None:
+        return False
+    if main.semantics.family != WINNER or main.semantics.way != 3 or double.semantics.family != DOUBLE_CHANCE:
+        return False
+    if main.semantics.period != double.semantics.period:
+        return False
+    t1, t2 = main.confirmed_at or 0.0, double.confirmed_at or 0.0
+    if abs(t1 - t2) <= max_skew_sec:
+        return False
+    r1 = {s.role: s.price for s in main.selections if s.offered and s.role and s.price}
+    r2 = {s.role: s.price for s in double.selections if s.offered and s.role and s.price}
+    if not ({"home", "draw", "away"} <= r1.keys() and {"1X", "12", "X2"} <= r2.keys()):
+        return False
+    s1 = (1.0 / r1["home"]) + (1.0 / r1["draw"]) + (1.0 / r1["away"])
+    s2 = ((1.0 / r2["1X"]) + (1.0 / r2["12"]) + (1.0 / r2["X2"])) / 2.0
+    if s1 <= 0 or s2 <= 0:
+        return False
+    p_h, p_d, p_a = (1.0 / r1["home"]) / s1, (1.0 / r1["draw"]) / s1, (1.0 / r1["away"]) / s1
+    p_1x, p_12, p_x2 = (1.0 / r2["1X"]) / s2, (1.0 / r2["12"]) / s2, (1.0 / r2["X2"]) / s2
+    return max(abs(p_h - (1.0 - p_x2)), abs(p_d - (1.0 - p_12)), abs(p_a - (1.0 - p_1x))) > tol
 
 def text(value) -> str:
     if isinstance(value, dict):
@@ -373,6 +475,19 @@ def merge_catalogue(previous: Iterable[Market], fresh: Iterable[Market]) -> tupl
                            else _repriced(prev, part))
             seen.add(part.id)
     out.extend(m for m in old.values() if m.id not in seen)
+    # Krížová kontrola 1X2 <-> dvojtip len pri rôznych časových pečiatkach (>30 s): staršiu časť pozastaví,
+    # natívne dáta sa zachovajú (žiadne svojvoľné filtrovanie cien z rovnakej snímky).
+    by_id = {m.id: i for i, m in enumerate(out)}
+    for mid, idx in list(by_id.items()):
+        d_idx = by_id.get(f"{mid}/double")
+        if d_idx is None:
+            continue
+        m1, m2 = out[idx], out[d_idx]
+        if _dc_1x2_contradicts(m1, m2):
+            if (m1.confirmed_at or 0.0) <= (m2.confirmed_at or 0.0):
+                out[idx] = replace(m1, status=SUSPENDED, extra={**m1.extra, "dc_1x2_contradiction": True})
+            else:
+                out[d_idx] = replace(m2, status=SUSPENDED, extra={**m2.extra, "dc_1x2_contradiction": True})
     return tuple(out)
 
 
@@ -420,8 +535,9 @@ def merge_incomplete(previous: Fixture, fresh: Fixture) -> Fixture:
         declared_markets=(fresh.declared_markets if fresh.declared_markets is not None
                           else previous.declared_markets),
         markets=merge_markets(previous.markets, fresh.markets),
-        url=f"https://www.nike.sk/tipovanie{slug}" if slug else previous.url,
-        extra={**fresh.extra, "sports_slug": slug},
+        url=_event_url(slug) if slug else previous.url,
+        extra={**fresh.extra, "sports_slug": slug,
+               **({"esport_game": ESPORT_GAMES[slug]} if slug in ESPORT_GAMES else {})},
         complete=False,
     )
 
@@ -447,10 +563,17 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         # vlastnosť trhu: promo box záznamu nesie CELÝ zoznam trhov zápasu (92 = `betCount`) a skutočná
         # Superšanca je samostatný trh s `extras=['SUPER_CHANCE']`. Variant trhu dokazuje len jeho pole.
         special = bool(extras or b.get("special") or b.get("variant"))
+        mm = _min_multiple(b)
+        bet_num = b.get("betNumber")
+        base_extra = {"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
+                      "params": params, "flags": extras, "special": special,
+                      "betting_state": b.get("bettingState"), "promo_box": bid in special_bets}
+        if mm > 1:
+            base_extra["min_multiple"] = mm
+        if bet_num is not None:
+            base_extra["bet_number"] = str(bet_num)
         base = Market(bid, name, selections, typ, state, observed_at=at, confirmed_at=at, transport=transport,
-                      extra={"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
-                             "params": params, "flags": extras, "special": special,
-                             "betting_state": b.get("bettingState"), "promo_box": bid in special_bets})
+                      extra=base_extra)
         if special:
             yield replace(base, note="špeciál/variant nemá overené pravidlá")
             continue
@@ -468,7 +591,9 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
             elif (sport, typ) in _OT_AMBIGUOUS:
                 yield replace(base, note="započítanie predĺženia do 2. polčasu/4. štvrtiny nemá dôkaz – neklasifikované")
             elif (sport, typ) in _GOLDEN_AMBIGUOUS:
-                yield replace(base, note="započítanie zlatého setu do počtu nemá dôkaz – neklasifikované")
+                yield replace(base, note="započítanie zlatého setu do celozápasového počtu nemá dôkaz – neklasifikované")
+            elif (sport, typ) in _SO_AMBIGUOUS:
+                yield replace(base, note="totál do rozhodnutia (vrátane nájazdov) nemá jednoznačné vyhodnotenie – neklasifikované")
             else:
                 yield replace(base, note="natívny typ pre tento šport nemá overený význam")
             continue
@@ -486,22 +611,24 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
             yield replace(base, note="neočakávané natívne výbery")
             continue
         codes = {s.id: s for s in selections}
+        cells_by_code = {code: c for code, c in pairs} if not dup else {}
+        dc_recalc = bool(rule.double) and _dc_recalc_locked(cells_by_code)
         sem = _semantics(rule, codes, params, teams, name, sport) if isinstance(params, (tuple, list)) else None
         if sem is None:
             yield replace(base, note="nepodporovaná čiara alebo nesúlad parametrov a tipov")
             continue
-        yield _classified(base, sem, rule.roles, rule.evidence)
+        emitted = replace(base, status=SUSPENDED, extra={**base.extra, "dc_recalc_locked": True}) if dc_recalc else base
+        yield _classified(emitted, sem, rule.roles, rule.evidence)
         full_double = set(ids) >= _DOUBLE.keys()
         if rule.double is True or (rule.double == "partial" and full_double):
-            double = replace(base, id=f"{bid}/double", name=f"{name} – dvojtip")
+            double = replace(emitted, id=f"{bid}/double", name=f"{name} – dvojtip")
             yield _classified(double, Semantics(DOUBLE_CHANCE, 3, sem.period), _DOUBLE, rule.evidence)
         elif rule.double == "partial" and not full_double:
             # Neúplná dvojtipová sada (bežne bez „12“): výbery sa nesmú zahodiť – idú ako surový
             # neklasifikovaný trh `<id>/double` (nič neexportuje; zber ostáva celý).
-            yield replace(base, id=f"{bid}/double", name=f"{name} – dvojtip",
+            yield replace(emitted, id=f"{bid}/double", name=f"{name} – dvojtip",
                           selections=tuple(replace(s, role=None) for s in base.selections if s.id in _DOUBLE),
                           note="neúplná dvojtipová sada (bez „12“) – surové výbery bez overeného významu")
-
 
 def _classified(market: Market, sem: Semantics, roles: dict[str, str], evidence: str) -> Market:
     return replace(market, semantics=sem, extra={**market.extra, "evidence": evidence},
@@ -541,8 +668,8 @@ def _statistics_refs(event: dict) -> tuple[dict[str, str], tuple[tuple[str, str]
 
 def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "", *, complete: bool = True,
                      classify: bool | None = None, special_bets: frozenset[str] = frozenset(),
-                     max_age: float = PRE_MAX_AGE, transport: str = "REST:detail",
-                     keep_markets: bool = True) -> Fixture:
+                     max_age: float | None = None, freshness_policy: PrematchFreshnessPolicy | None = None,
+                     transport: str = "REST:detail", keep_markets: bool = True) -> Fixture:
     """`classify=None` = význam len pri úplnom detaile (predvolené). Zoznam a neúplný detail sa
     klasifikujú podľa toho, čo ich vlastné polia dokazujú; `complete` hovorí len o úplnosti zoznamu trhov.
     `keep_markets=False` = iba hlavička zápasu (katalóg), trhy dodá neskorší detail."""
@@ -553,15 +680,73 @@ def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "
     sport = SPORTS.get(slug)
     bets = tuple(bets)
     refs, alternatives = _statistics_refs(event)
+    ttl = effective_max_age(freshness_policy) if max_age is None else float(max_age)
     markets = tuple(_markets(bets, at=at, sport=sport, teams=teams, special_bets=special_bets,
                              transport=transport,
                              classify=complete if classify is None else classify)) if keep_markets else ()
     count = event.get("betCount")
-    return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(event["sportId"]), at, max_age, markets,
+    extra = {"template": event.get("matchTemplate"), "sports_slug": slug,
+             "unassigned_participant_ids": _unassigned_participants(event, bets)}
+    if slug in ESPORT_GAMES:
+        extra["esport_game"] = ESPORT_GAMES[slug]
+    if is_srl_event(event):
+        extra["srl"] = True
+    return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(event["sportId"]), at, ttl, markets,
                    sport, text(event.get("tournamentName")), str(event["tournamentId"]) if event.get("tournamentId") is not None else None,
                    home, away, _start(event.get("expiration")), status=CLOSED if event.get("isLive") is True else OPEN,
                    complete=complete, declared_markets=count if type(count) is int else None, observed_at=at,
-                   url=f"https://www.nike.sk/tipovanie{slug}" if slug else "https://www.nike.sk/tipovanie",
+                   url=_event_url(slug),
                    refs=refs, identity_extra_refs=tuple((sport or "", ns, rid) for ns, rid in alternatives),
-                   extra={"template": event.get("matchTemplate"), "sports_slug": slug,
-                          "unassigned_participant_ids": _unassigned_participants(event, bets)})
+                   extra=extra)
+
+
+def market_review_evidence(fixtures: Iterable[Fixture], *, limit: int = 40) -> list[dict]:
+    """Zoskupená natívna evidencia neklasifikovaných/sporných trhov pre spoločnú Review Queue (C10)."""
+    groups: dict[tuple[str, str | None, str, str], dict] = {}
+    for fx in fixtures:
+        for m in fx.markets:
+            if m.semantics is not None:
+                continue
+            reason = m.note or "unclassified"
+            key = (fx.sport_raw, fx.sport, m.type_id or "", reason)
+            g = groups.get(key)
+            if g is None:
+                g = {
+                    "sport_raw": fx.sport_raw,
+                    "sport": fx.sport,
+                    "type_id": m.type_id,
+                    "reason": reason,
+                    "count": 0,
+                    "fixtures": set(),
+                    "sample_names": [],
+                    "sample_selections": [],
+                    "sample_odds": [],
+                    "params_sample": [],
+                }
+                groups[key] = g
+            g["count"] += 1
+            g["fixtures"].add(fx.id)
+            if m.name and m.name not in g["sample_names"] and len(g["sample_names"]) < 3:
+                g["sample_names"].append(m.name)
+            params = m.extra.get("params")
+            if params and params not in g["params_sample"] and len(g["params_sample"]) < 3:
+                g["params_sample"].append(list(params) if isinstance(params, (list, tuple)) else params)
+            if not g["sample_selections"] and m.selections:
+                g["sample_selections"] = [f"{s.id}:{s.name}" for s in m.selections[:6]]
+                g["sample_odds"] = [s.price for s in m.selections[:6] if s.price is not None]
+    ranked = sorted(groups.values(), key=lambda x: (-x["count"], str(x["sport_raw"]), str(x["type_id"])))[:limit]
+    return [
+        {
+            "sport_raw": g["sport_raw"],
+            "sport": g["sport"],
+            "type_id": g["type_id"],
+            "reason": g["reason"],
+            "count": g["count"],
+            "fixture_count": len(g["fixtures"]),
+            "sample_names": g["sample_names"],
+            "sample_selections": g["sample_selections"],
+            "sample_odds": g["sample_odds"],
+            "params_sample": g["params_sample"],
+        }
+        for g in ranked
+    ]
