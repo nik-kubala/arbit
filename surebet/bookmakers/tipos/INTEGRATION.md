@@ -296,3 +296,30 @@ Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
 - Elektronický futbal (164) a ďalšie športy bez `mapping.SPORTS` sa zbierajú, ale neporovnávajú.
 - Synottip (`synottip.sk`) beží na rovnakej platforme a rovnakých ID typov; je to iná stávkovka – vlastný
   adaptér by mohol použiť `api.py`, ale nie je súčasťou tejto integrácie.
+
+## Wave 1 – dvojvrstvový PRE-MATCH zber, zdieľané kontrakty a optimalizácie (5. 12. 2026, offline)
+
+Nasledujúce zmeny sú implementované a overené **výhradne offline** na vetve `feat/tipos-v2-offline` (základ `5b377907e7624d69e6031f7f9f26220c5308bc7f`). Produkčný zberač ostáva neaktívny s nezmeneným `/var/lib/surebet-server/tipos/ACCESS-STOP`.
+
+- **Dvojvrstvový PRE-MATCH zber (`adapter.py`):**
+  - **Rýchla vrstva (`fast_cycle()`, `TIPOS_FAST_CYCLE_SEC`, predvolene `0` pre spätnú kompatibilitu, odporúčané `45 s` pre budúcu produkčnú aktiváciu):** dopytuje `GetWebStandardEvents` s dynamickými `GameIds` z `mapping.classified_game_ids(sport_id)` pre klasifikované športy (príp. priorizované C3 overlapom). Odpoveď je **čiastočná a aditívna**: aktualizuje a potvrdí **iba vrátené trhy** s vlastným `market.confirmed_at = at` a `extra["confirmed_by_fixture"] = False`, nikdy neobnoví čas ostatných trhov ani neodstráni neprítomné trhy a chráni proti oneskoreným odpovediam (`request_started_at` voči poslednému autoritatívnemu prechodu cez `merge_partial_and_authoritative`).
+  - **Úplná vrstva (`cycle()`, `TIPOS_CYCLE_SEC`):** zachováva kompletný zber všetkých non-SRL športov, súťaží, zápasov a trhov (`Collect all, classify few`). Len úplný a konzistentný prechod športu je autoritatívny pre odstraňovanie zrušených zápasov/trhov. Anti-starvation obmedzenie zaručuje, že rýchle prechody nikdy nevyhladujú úplný prechod.
+- **Bezpečné stránkovanie (`page` konfigurovateľné, predvolene `PAGE = 100`, bezpečne testovateľné pre `PAGE = 200`):** krok `skip` sa posúva o skutočne vrátený `len(rows)` (nie napevno o `self.page`), takže pri prípadnom strope servera pod vyžiadaným `Top` nedôjde k predčasnému ukončeniu stránkovania ani strate zápasov.
+- **Pamäťová a dekódovacia optimalizácia (`api.py`, `adapter.py`, `mapping.py`):**
+  - Z protobuf schémy `Game` odstránené nikdy nečítané pole `13: Info` (154 KB UTF-8 na 155 zápasov v záznamoch).
+  - `_items["prematch"]` a `_items["live"]` uchovávajú kompaktný 16-bajtový `blake2b` podpis namiesto kópií surových dekódovaných JSON slovníkov (predtým držaných duplicitne spolu s `Fixture` v `OddsStore`) + internovanie opakujúcich sa reťazcov. Merané na 155 zápasoch: aktuálna RAM klesla z `28,09 → 15,26 MiB` (**-45,7 %**), špička `28,13 → 16,96 MiB` (**-39,7 %**) bez straty jediného poľa kontraktu.
+- **Pripravenosť na kompresiu (`api.py`):** pridaná štandardná hlavička `Accept-Encoding: gzip, deflate` (plus kompatibilita s `requests`/`urllib3`) bez zmeny predpokladu, že IIS 10 historicky odpovedal nekomprimovane – reálna kompresia ostáva na budúce autorizované overenie.
+- **Vylúčenie SRL (`mapping.is_srl_category`, `mapping.is_srl_event`, `adapter.py`):** včasné vyradenie na úrovni katalógu aj zápasu (`exclude_srl=True`), korektné stiahnutie predtým uložených SRL zápasov (`removed`) bez vymazania histórie, zachovanie skutočnej ligy `1. SRL` a e-športov.
+- **Spotrebované Wave 0 kontrakty:**
+  - **C1 (`contract.py`):** per-market `confirmed_at`, `confirmed_by_fixture=False`, `is_srl_fixture`, `OfferItemState` (číselný kurz nikdy neprepíše stav `suspended`/`closed`).
+  - **C2 (`freshness.py`):** `PrematchFreshnessPolicy` – režim `legacy` (predvolený) aj `unified_300s` (300 s TTL kandidáta bez vlastnej TTL autority adaptéra).
+  - **C3 (`overlap.py`):** `OverlapConsumer` + `select_capacity_aware_batch` pre prioritizáciu prekrývajúcich sa športov/udalostí a reportovanie nestihnutých cieľov v `status()["capacity"]`.
+  - **C4 (`refresh.py` / `adapter.py`):** `refresh(fixture_id, *, market_ids=None, deadline_ms=None, force_fresh=False)` nad `GetWebStandardEventExt` s okamžitým fail-closed výsledkom pri `ACCESS-STOP`/`blocked`/nepripojenej proxy (0 upstream volaní) a kontrolou skutočného nového potvrdenia v dátach.
+  - **C5 (`transport/pool.py`):** `SourceCapabilities`, `merge_partial_and_authoritative`, konzervatívny strop `workers` (predvolene 1, max 2).
+  - **C7/C8 (`bookmaker_config.py`):** čítanie konfigurácie a proxy (`ProxySpec`), fail-closed pri nepodporovanej/nepriradenej proxy bez fallbacku na direct; žiadne utajované údaje v `status()["proxy"]`.
+  - **C9/C10 (`adapter.status()`, `mapping.collect_review_evidence()`):** zdieľané operačné stavy/dôvody a zoskupené dôkazy neklasifikovaných trhov pre spoločnú Review Queue.
+  - **C13 (`deeplink.py`):** `DEEP_LINK_CAPABILITIES` (`event_link=True` pre `https://tipkurz.etipos.sk/zapas/<id>`, `market_link=False`, `prefill_betslip=False`) + `resolve_event_link()` s validáciou domény a bez tokenov/hesiel.
+- **Požiadavky na zmeny u vlastníkov zdieľaných vrstiev (neimplementované lokálne pre rešpektovanie hraníc vlastníctva):**
+  1. **Shared Core (`surebet/ingestion/store.py`):** pri `Batch.confirmed` zatiaľ `OddsStore` posúva len `Fixture.confirmed_at`, nie per-market `m.confirmed_at`; pre čisto nezmenené potvrdenia čiastočných (fast-layer) trhov adaptér preto emituje aktualizovaný `Fixture` v `Batch.fixtures` (korektné, no v budúcnosti je možné pridať `market_confirmed` do `Batch` na ďalšie zníženie veľkosti delty).
+  2. **Shared Core (`surebet/bookmaker_config.py` / `surebet/config.py`):** po integrácii vystaviť konfiguračné kľúče pre Tipos `fast_cycle_sec`, `page` (predvolene 100), `exclude_srl` a `freshness_mode` v centrálnom schema loader-i a `PoliteHTTP` napojiť na reálny `ProxySpec` transport (dnes fail-closed guard v adaptéri).
+  3. **Matching (`surebet/matching/`):** pri budúcom porovnaní sesterských feedov Tipos/Synottip spotrebovať natívne `type_id`, `confirmed_at` a `OfferItemState` (spoločná platforma neznamená automaticky zhodné ceny).

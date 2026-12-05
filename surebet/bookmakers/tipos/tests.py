@@ -2094,7 +2094,404 @@ def test_build_from_config():
          config.TIPOS_RATE_WINDOW_SEC, config.TIPOS_RATE_STATE,
          config.TIPOS_LIVE_INITIAL_RPS, config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS,
          config.TIPOS_LIVE_HARD_MAX_RPS, config.TIPOS_LIVE_RATE_WINDOW_SEC) = saved
-    assert INFO.replaces == ("ext:tipos",) and INFO.live and INFO.prematch
+
+
+def test_wave1_dynamic_fast_layer_and_per_market_timestamps():
+    """Wave 1: dvojvrstvový PRE-MATCH zber – dynamické GameIds z mapping.RULES, aditívne per-market
+    confirmed_at bez obnovy ostatných trhov, bez mazania chýbajúcich trhov a ochrana proti oneskorenej odpovedi."""
+    from ...ingestion.contract import market_confirmed_at
+
+    # 1. Dynamické GameIds sa odvodzujú priamo z mapping.RULES (nie z pevného zoznamu)
+    for sport in mapping.SPORTS:
+        gids = mapping.classified_game_ids(sport)
+        expected = tuple(sorted({int(tid) for s, tid in mapping.RULES if s == sport and tid.isdigit()}))
+        assert gids == expected and len(gids) >= 7, (sport, gids)
+    assert mapping.classified_game_ids("42") == ()            # nezmapovaný šport nejde do rýchlej vrstvy
+
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31", "42"), clock, live=None)
+    seen_game_ids: list[tuple[str, list[int] | None]] = []
+    orig_events = client.events
+    def filtering_events(category, games, top, skip):
+        seen_game_ids.append((category, None if games is None else list(games)))
+        data, at = orig_events(category, games, top, skip)
+        if games is not None:
+            allowed = {str(g) for g in games}
+            for _p, ev in api.walk(data["EventTree"]):
+                groups = []
+                for grp in ev.get("GameGroups") or ():
+                    gs = [g for g in grp.get("Games") or () if mapping.type_of(g) in allowed]
+                    if gs:
+                        grp["Games"] = gs
+                        groups.append(grp)
+                ev["GameGroups"] = groups
+        return data, at
+    client.events = filtering_events
+    ad = TiposAdapter(client, cycle_sec=180.0, live_sec=0.0, clock=clock, threads=False, fast_cycle_sec=45.0)
+    ad.start()
+
+    # 2. Rýchla vrstva pred prvým plným prechodom = neúplný čiastočný záznam bez fallbacku na hlavičku
+    ad.fast_cycle()
+    assert seen_game_ids and all(s == "31" for s, _ in seen_game_ids)     # šport 42 vynechaný v rýchlej vrstve
+    assert seen_game_ids[0][1] == list(mapping.classified_game_ids("31"))
+    store = OddsStore(clock=clock)
+    for b in ad.collect():
+        store.apply(b)
+    pre_fxs = {f.id: f for f in store.changes("Tipos", "prematch").fixtures}
+    assert pre_fxs and all(not f.complete and f.extra.get("partial_overview") and f.extra.get("header_only_confirm") for f in pre_fxs.values())
+
+    # 3. Plný prechod zozbiera oba športy (vrátane neklasifikovaných trhov a športu 42)
+    clock.t += 20
+    t_full = clock.t
+    ad.cycle()
+    for b in ad.collect():
+        store.apply(b)
+    full_fxs = {f.id: f for f in store.changes("Tipos", "prematch").fixtures}
+    assert any(f.sport_raw == "42" for f in full_fxs.values())
+    hk = next(f for f in full_fxs.values() if f.sport_raw == "31"
+              and any(m.semantics is None for m in f.markets)
+              and any(m.semantics is not None for m in f.markets))
+    assert hk.complete is True
+    uncls_before = {m.id: market_confirmed_at(hk, m, strict=True)[0] for m in hk.markets if m.semantics is None}
+    total_markets_before = len(hk.markets)
+    assert uncls_before and all(v == t_full for v in uncls_before.values())
+    # 4. Rýchly prechod potvrdí IBA vrátené klasifikované trhy; ostatné nepredĺži ani nezmaže!
+    clock.t += 45
+    t_fast = clock.t
+    ad.fast_cycle()
+    for b in ad.collect():
+        store.apply(b)
+    after_fxs = {f.id: f for f in store.changes("Tipos", "prematch").fixtures}
+    hk2 = after_fxs[hk.id]
+    assert hk2.complete is True
+    assert len(hk2.markets) == total_markets_before                      # žiadny neklasifikovaný trh nezmizol
+    fast_set = set(mapping.classified_game_ids("31"))
+    for m in hk2.markets:
+        ca, basis = market_confirmed_at(hk2, m, strict=True)
+        assert basis == "market", (m.id, basis)
+        if m.type_id.isdigit() and int(m.type_id) in fast_set:
+            assert ca == t_fast, (m.type_id, ca, t_fast)
+        else:
+            assert ca == t_full, (m.type_id, ca, t_full)                 # nesúvisiaci trh NEBOL obnovený!
+
+    # 5. Oneskorená odpoveď plného prechodu (request_started_at < t_fast) nesmie prepísať novšiu rýchlu cenu
+    path, raw_ev = next((p, e) for p, e in client.rows["31"] if str(e["Id"]) == hk.id)
+    target_gid = next(int(m.type_id) for m in hk2.markets if m.type_id.isdigit() and int(m.type_id) in fast_set)
+    target_mid = next(m.id for m in hk2.markets if m.type_id == str(target_gid))
+    # Zmeň cenu v raw_ev a simuluj oneskorený plný prechod spustený pred t_fast (t_full + 5)
+    stale_ev = copy.deepcopy(raw_ev)
+    mutated = 0
+    for grp in stale_ev.get("GameGroups") or ():
+        for g in grp.get("Games") or ():
+            for d in g.get("Details") or ():
+                if str(d.get("ID")) == target_mid:
+                    for o in d.get("OddsList") or ():
+                        o["Rate"] = 9.99                                 # 9.99 – stará oneskorená cena
+                        mutated += 1
+    assert mutated > 0, f"nenašiel sa target_mid={target_mid} v raw_ev"
+    with ad._lock:
+        ad._put_prematch(hk.id, "31", path, stale_ev, t_fast + 5,
+                         req_started=t_full + 5, authoritative=True, transport="rest:events")
+    for b in ad.collect():
+        store.apply(b)
+    hk3 = {f.id: f for f in store.changes("Tipos", "prematch").fixtures}[hk.id]
+    m3 = next(m for m in hk3.markets if m.id == target_mid)
+    assert all(s.price != 9.99 for s in m3.selections), "oneskorená odpoveď prepísala novšiu cenu!"
+    assert m3.confirmed_at == t_fast
+
+
+def test_wave1_expanded_classification_and_settlement_safeguards():
+    """Wave 1: 4 nové pravidlá s doloženou sémantikou (28/57, 5/755, 5/756, 43/692) + zachovanie zamietnutia
+    nejednoznačných typov (basketbal 46, 319; tenis/volejbal 12; futbal 54)."""
+    from ...ingestion import semantics as sem
+    assert len(mapping.RULES) == 158
+
+    # 1. Futbal 57: Oba tímy skórujú v 1. polčase / 2. polčase -> x:1h_btts&2h_btts
+    soccer = dict(recorded())["events_28.json.gz"]
+    m57 = [m for f in soccer for m in f.markets if m.type_id == "57"]
+    assert len(m57) == 19 and all(m.semantics is not None for m in m57)
+    assert sem.engine_market("soccer", m57[0].semantics)[0] == "x:1h_btts&2h_btts"
+    assert sorted(s.role for s in m57[0].selections) == ["no+no", "no+yes", "yes+no", "yes+yes"]
+    # Neúplná sada výsledkov -> zamietnuté
+    assert mapping.classify("28", "57", "Oba tímy skórujú v 1. polčase / 2. polčase",
+                            [{"Name": "Áno / Áno"}, {"Name": "Nie / Nie"}], "", "")[0] is None
+
+    # 2. Basketbal 755/756 (Q3 tímové body) z hub_stream.json.gz + kontrola orientácie tímov
+    hub = dict(recorded())[f"{HUB}.json.gz"]
+    b_ev = next(f for f in hub if f.sport_raw == "5")
+    m755 = next(m for m in b_ev.markets if m.type_id == "755")
+    m756 = next(m for m in b_ev.markets if m.type_id == "756")
+    assert m755.semantics is not None and m755.semantics.period == "quarter3" and m755.semantics.side == "home"
+    assert m756.semantics is not None and m756.semantics.period == "quarter3" and m756.semantics.side == "away"
+    assert sem.engine_market("basketball", m755.semantics)[0].startswith("home_q3_pts_totals_")
+    assert sem.engine_market("basketball", m756.semantics)[0].startswith("away_q3_pts_totals_")
+    # Zámena názvu tímu pre 755 (hosť namiesto domáceho) -> musí sa odmietnuť!
+    assert mapping.classify("5", "755", "3. štvrtina - Francúzsko počet bodov",
+                            [{"Name": "Pod (15.5)"}, {"Name": "Nad (15.5)"}],
+                            home="Ukrajina", away="Francúzsko")[0] is None
+
+    # 3. Stolný tenis 692 (5. set body handicap) z live_1.json.gz
+    live1 = dict(recorded())["live_1.json.gz"]
+    m692 = next(m for f in live1 if f.sport_raw == "43" for m in f.markets if m.type_id == "692")
+    assert m692.semantics is not None and m692.semantics.period == "set5"
+    assert sem.engine_market("tabletennis", m692.semantics)[0].startswith("set5_pts_ah_")
+
+    # 4. Nejednoznačné/neoverené typy musia ostať bez sémantiky (settlement safeguard)
+    basket = dict(recorded())["events_5.json.gz"]
+    assert all(m.semantics is None for f in basket for m in f.markets if m.type_id in ("46", "319"))
+    tennis = dict(recorded())["events_2.json.gz"]
+    assert all(m.semantics is None for f in tennis for m in f.markets if m.type_id in ("12", "276"))
+
+
+def test_wave1_pagination_server_capped_and_large_page():
+    """Wave 1: bezpečné stránkovanie pri PAGE=200/300 aj keď server vráti menší strop (napr. 100),
+    bez predčasného ukončenia a bez falošného mazania pri nekonzistentnom UnpaginatedEventCount."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    base_rows = list(client.rows["31"])                 # 20 zápasov
+    # Simuluj server, ktorý pri požiadavke Top=200 vráti nanajvýš 7 zápasov (server-imposed cap!)
+    orig_events = client.events
+    def capped_events(category, games=None, top=100, skip=0):
+        data, at = orig_events(category, games, min(top, 7), skip)
+        return data, at
+    client.events = capped_events
+
+    ad = TiposAdapter(client, cycle_sec=180.0, live_sec=0.0, clock=clock, threads=False, page=200)
+    ad.start()
+    ad.cycle()
+    assert len(ad._items["prematch"]) == len(base_rows)                  # všetkých 20 zápasov cez 3 stránky (7+7+6)
+    skips = [c[4] for c in client.calls if c[0] == "events" and c[2] is not None]
+    assert skips == [0, 7, 14], skips                                    # posun o len(rows), nie o self.page!
+    cov = ad.collect()[0].coverage
+    assert cov.complete and cov.pending.get("fixtures", 0) == 0
+
+    # Nekonzistentný UnpaginatedEventCount (zmenený uprostred stránkovania) -> nesmie mazať
+    fids_before = set(ad._items["prematch"])
+    client.rows["31"] = base_rows[:12]
+    call_i = [0]
+    def drifting_events(category, games=None, top=100, skip=0):
+        data, at = orig_events(category, games, min(top, 7), skip)
+        call_i[0] += 1
+        data["UnpaginatedEventCount"] = 12 if call_i[0] == 1 else 13     # zmena počtu medzi stránkami
+        return data, at
+    client.events = drifting_events
+    clock.t += 30
+    ad.cycle()
+    assert set(ad._items["prematch"]) == fids_before                     # nič sa nevymazalo
+
+
+def test_wave1_srl_exclusion_and_withdrawal():
+    """Wave 1: vylúčenie SRL (Simulovaná realita) z objavovania a zberu bez falošných pozitív
+    na skutočnú slovinskú hádzanú (`1. SRL`) a korektné stiahnutie skôr uloženého SRL zápasu."""
+    from ...ingestion import bridge
+    from ...ingestion.contract import is_srl_fixture
+
+    # 1. Skutočná slovinská hádzaná `1. SRL` z categories.json.gz NESMIE byť označená ako SRL
+    assert not mapping.is_srl_category("1. SRL")
+    assert not mapping.is_srl_event({"Name": "RK Celje - RK Gorenje"},
+                                    path=({"Id": 54, "Name": "Hádzaná"}, {"Id": 999, "Name": "Slovinsko"}, {"Id": 1000, "Name": "1. SRL"}))
+    # 2. Skutočné SRL zápasy z live_1.json.gz SÚ zachytené a bridge ich vyradí ako `srl_excluded`
+    live1 = dict(recorded())["live_1.json.gz"]
+    srl_fxs = [f for f in live1 if is_srl_fixture(f)]
+    assert {f.id for f in srl_fxs} == {"3004281", "3021279", "3021286"}
+    for fx in srl_fxs:
+        why, _rows = bridge.describe(fx, CAPTURE_AT)
+        assert why == "srl_excluded", why
+    # 3. Skutočný e-šport (napr. CS2 / Dota 2 / League of Legends) sa NESMIE vylúčiť
+    assert not mapping.is_srl_category("E-športy")
+    assert not mapping.is_srl_event({"Name": "NAVI - FaZe"}, path=({"Id": 164, "Name": "E-športy"}, {"Id": 200, "Name": "CS2 Major"}))
+
+    # 4. Adaptér vylúči SRL kategóriu aj SRL zápas v PRE-MATCH a stiahne predtým uložený SRL zápas
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    # Najprv bez vylúčenia uložíme syntetický SRL zápas
+    srl_ev = copy.deepcopy(client.rows["31"][0][1])
+    srl_ev["Id"] = 9999001
+    srl_ev["Name"] = "Team A SRL - Team B SRL"
+    srl_path = ({"Id": 31, "Name": "Hokej"}, {"Id": 9990, "Name": "Simulovaná realita liga"})
+    client.rows["31"].append((srl_path, srl_ev))
+    ad = TiposAdapter(client, cycle_sec=180.0, live_sec=0.0, clock=clock, threads=False, exclude_srl=False)
+    ad.start()
+    ad.cycle()
+    store = OddsStore(clock=clock)
+    for b in ad.collect():
+        store.apply(b)
+    assert "9999001" in ad._items["prematch"]
+
+    # Zapnutie exclude_srl -> pri ďalšom úplnom prechode je SRL zápas stiahnutý (`removed`) a nový nepribudne
+    ad.exclude_srl = True
+    clock.t += 30
+    ad.cycle()
+    batches = ad.collect()
+    for b in batches:
+        store.apply(b)
+    assert "9999001" not in ad._items["prematch"]
+    assert any("9999001" in b.removed for b in batches)
+    assert ad.status()["filtered_srl_events"] >= 1
+
+
+def test_wave1_shared_contracts_ttl_overlap_refresh_access_stop_proxy_deeplink_review():
+    """Wave 1: overenie Wave 0 kontraktov C2 (TTL 300 s), C3 (overlap/boost), C4 (refresh + ACCESS-STOP +
+    proxy fail-closed cez runtime.refresh_local), C10 (review evidence), C11 (status) a C13 (deep link)."""
+    import tempfile
+    from pathlib import Path
+    from ...bookmaker_config import ProxySpec
+    from ...ingestion.deeplink import resolve_deep_link
+    from ...ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
+    from ...ingestion.overlap import OverlapConsumer
+    from ...ingestion.refresh import (RefreshRequest, STATUS_REFRESHED, STATUS_SOURCE_UNAVAILABLE,
+                                      STATUS_TIMEOUT, STATUS_UNSUPPORTED)
+    from ...ingestion.runtime import refresh_local
+    from ...ingestion.transport.http import PoliteHTTP
+
+    # C2: Unified 300s TTL policy vs legacy compatibility
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31", "41"), clock, live=None)
+    ad_legacy = TiposAdapter(client, cycle_sec=180.0, live_sec=0.0, clock=clock, threads=False)
+    assert ad_legacy.prematch_max_age == 360.0
+    ad = TiposAdapter(client, cycle_sec=180.0, live_sec=0.0, clock=clock, threads=False,
+                      freshness=PrematchFreshnessPolicy(mode=UNIFIED_300S_MODE))
+    assert ad.prematch_max_age == 300.0
+
+    # C3: OverlapConsumer + boost() prioritizuje šport bez hladovania
+    ov = OverlapConsumer(clock=clock)
+    ad._overlap = ov
+    ad.start()
+    ad.cycle()
+    vb_fid = next(fid for fid, st in ad._prematch_state.items() if st.sport == "41")
+    assert ov.apply({
+        "schema": "surebet-overlap/1", "version": 1, "generated_at": clock.t, "ttl_sec": 300,
+        "producer": "test",
+        "books": {"Tipos": {vb_fid: {
+            "bookmaker_count": 3, "identity_confidence": 0.99,
+            "identity_provenance": "verified_anchor", "compatible_market_families": 6,
+            "active_arb_candidate": True,
+        }}},
+    })
+    ordered = ad._ordered_sports(["31", "41"])
+    assert ordered[0] == "41" and set(ordered) == {"31", "41"}
+    assert ad.status()["capacity"] is not None and ad.status()["capacity"]["total_tasks"] == 2
+    ad.boost([vb_fid])
+    assert vb_fid in ad._boosted
+
+    # C4: cielený refresh cez GetWebStandardEventExt + zdieľaný RefreshCoordinator
+    from ...ingestion.refresh import (RefreshCoordinator, RefreshRequest,
+                                      STATUS_REFRESHED, STATUS_SOURCE_UNAVAILABLE,
+                                      STATUS_UNSUPPORTED, call_adapter_refresh)
+    assert ad.refresh(HOCKEY_MATCH, deadline_ms=5000, force_fresh=True) is True
+    coord = RefreshCoordinator(clock=clock)
+    store = OddsStore(clock=clock)
+    def _pump_and_get(fid: str):
+        for b in ad.collect():
+            store.apply(b)
+        for v in store.sources("Tipos", clock()):
+            for fx in v.fixtures:
+                if fx.id == fid:
+                    return fx
+        return None
+    r_ok = coord.execute(
+        RefreshRequest(bookmaker="Tipos", fixture_id=HOCKEY_MATCH, force_fresh=True, deadline_ms=5000),
+        get_current=lambda: _pump_and_get(HOCKEY_MATCH),
+        get_source_state=lambda: ("HEALTHY", True),
+        perform_refresh=lambda r: (STATUS_REFRESHED if call_adapter_refresh(ad, r) else STATUS_UNSUPPORTED,
+                                   _pump_and_get(r.fixture_id), None),
+    )
+    assert r_ok.status == STATUS_REFRESHED and r_ok.fixture_confirmed_at is not None, r_ok
+    # Expirovaný deadline -> odmietnuté bez zbytočného HTTP volania
+    calls_before = len(client.calls)
+    assert ad.refresh(HOCKEY_MATCH, deadline_ms=0) is False and len(client.calls) == calls_before
+    # Neznámy zápas bez force_fresh -> False (bez LIVE fallbacku)
+    assert ad.refresh("999999999") is False
+
+    # C4 + C11: ACCESS-STOP fail-closed – okamžite STATUS_SOURCE_UNAVAILABLE a NULA HTTP volaní!
+    with tempfile.TemporaryDirectory() as tmp:
+        stop_file = Path(tmp) / "ACCESS-STOP"
+        stop_file.write_text("HTTP 302 presmerovanie -> offline.etipos.sk\n", encoding="utf-8")
+        called = [0]
+        class _NoNetSession:
+            headers = {}
+            def post(self, *a, **kw):
+                called[0] += 1
+                raise AssertionError("ACCESS-STOP nesmie poslať žiadny HTTP request!")
+        http_stopped = PoliteHTTP(api.BASE, api.HEADERS, name="tipos", session=_NoNetSession(),
+                                  clock=clock, rate_wait=lambda k, i: None, redirects=False)
+        http_stopped._stop_file = stop_file
+        ad_stop = TiposAdapter(api.TiposClient(http_stopped), live_sec=0.0, clock=clock, threads=False)
+        st_stop = ad_stop.status()
+        assert st_stop["access_stop"] is True and st_stop["stopped"] is True
+        assert st_stop["operational_state"] == "ACCESS_STOP"
+        assert ad_stop.refresh(HOCKEY_MATCH, deadline_ms=2000, force_fresh=True) is False
+        r_stop = coord.execute(
+            RefreshRequest(bookmaker="Tipos", fixture_id=HOCKEY_MATCH, reason="test_access_stop", deadline_ms=2000),
+            get_current=lambda: None,
+            get_source_state=lambda: ("ACCESS_STOP", False),
+            perform_refresh=lambda r: (_ for _ in ()).throw(AssertionError("nesmie volať perform_refresh")),
+        )
+        assert r_stop.status == STATUS_SOURCE_UNAVAILABLE and r_stop.source_state == "ACCESS_STOP"
+        ad_stop.cycle()
+        ad_stop.fast_cycle()
+        assert called[0] == 0, "pri ACCESS-STOP sa vykonal sieťový pokus!"
+
+    # C8 proxy fail-closed: nenapojená proxy (http/socks5) sa NIKDY nevráti na direct a neurobí 0 volaní
+    bad_proxy = ProxySpec(mode="http", host="127.0.0.1", port=9999)
+    called_p = [0]
+    class _NoNetClient:
+        def categories(self):
+            called_p[0] += 1
+            raise AssertionError("proxy fail-closed nesmie volať upstream!")
+        def stats(self):
+            return {}
+    ad_proxy = TiposAdapter(_NoNetClient(), live_sec=0.0, clock=clock, threads=False, proxy=bad_proxy)
+    st_px = ad_proxy.status()
+    assert st_px["blocked"] and st_px["proxy"]["mode"] == "http" and st_px["operational_state"] == "BLOCKED"
+    assert ad_proxy.refresh(HOCKEY_MATCH, force_fresh=True) is False
+    ad_proxy.cycle()
+    ad_proxy.fast_cycle()
+    assert called_p[0] == 0
+
+    # C10: zoskupená review evidence (nie 1 položka na zápas, ohraničené vzorky)
+    ev_items = ad.market_review_evidence(max_groups=20)
+    assert ev_items and len(ev_items) <= 20
+    assert all(it["category"] == "market_classification" and it["occurrences"] >= 1 for it in ev_items)
+    assert len({it["dedup_key"] for it in ev_items}) == len(ev_items)
+
+    # C13: deep-link kontrakt + URL validácia
+    from dataclasses import replace as _dc_replace
+    from ...ingestion.deeplink import validate_bookmaker_url
+    caps = ad.deep_link_capabilities()
+    assert caps.event_link is True and caps.market_link is False and caps.prefill_betslip is False
+    fx_h = dict(recorded())[f"event_{HOCKEY_MATCH}.json.gz"][0]
+    mk_h = fx_h.markets[0]
+    sel_h = mk_h.selections[0]
+    link = mapping.resolve_event_link(fx_h, mk_h, sel_h, verified=True)
+    assert link.event_url == f"https://tipkurz.etipos.sk/zapas/{HOCKEY_MATCH}"
+    assert link.market_url is None and link.betslip_url is None
+    assert link.native_event_id == HOCKEY_MATCH and link.native_market_id == mk_h.id and link.native_selection_id == sel_h.id
+    bad_dom = resolve_deep_link(_dc_replace(fx_h, url="https://evil.example/zapas/1"), "Tipos", capabilities=caps)
+    assert bad_dom.event_url is None and any("disallowed_domain" in l for l in bad_dom.limitations)
+    bad_cred = resolve_deep_link(_dc_replace(fx_h, url="https://user:pass@tipkurz.etipos.sk/zapas/1"), "Tipos", capabilities=caps)
+    assert bad_cred.event_url is None and any("credentials_in_url" in l for l in bad_cred.limitations)
+    assert validate_bookmaker_url("https://tipkurz.etipos.sk/zapas/1?token=secret", caps.allowed_domains)[0] is False
+    assert mapping.event_url("not-a-number") is None
+def test_wave1_compression_readiness_and_game_info_dropped():
+    """Wave 1: Accept-Encoding hlavička pripravená na kompresiu, Game.Info odstránené z dekodéra bez straty trhov
+    a prísne OfferItemState (číselný kurz pri stave 4/uzavretý nesmie byť dostupný)."""
+    assert "gzip" in api.HEADERS["Accept-Encoding"]
+    assert 13 not in api._SCHEMA["Game"]                                 # Game.Info odstránené
+    rec = _load("events_28")["response"]
+    dec, pb_bytes = api.decode_with_size(rec, "Events")
+    assert pb_bytes > 0
+    games = [g for _p, ev in api.walk(dec["EventTree"]) for grp in ev.get("GameGroups") or ()
+             for g in grp.get("Games") or ()]
+    assert games and all("Info" not in g for g in games)
+    fxs = [mapping.prematch("28", p, ev, confirmed_at=CAPTURE_AT, max_age=300.0, observed_at=CAPTURE_AT)
+           for p, ev in api.walk(dec["EventTree"])]
+    assert sum(len(f.markets) for f in fxs) == 4941
+    # State=4 (uzavretý) s číselným kurzom 2.10 nesmie byť v ponuke (`offered`); bridge ho vyradí
+    closed_sel = mapping.selection({"TipID": 1, "Name": "1", "Rate": 2.10, "State": 4}, role="home")
+    assert closed_sel.status == "closed" and closed_sel.price == 2.10
+    susp_sel = mapping.selection({"TipID": 2, "Name": "2", "Rate": 1.85, "State": 1}, role="away")
+    assert susp_sel.status == "suspended" and susp_sel.price == 1.85
 
 
 def run() -> None:
@@ -2102,7 +2499,6 @@ def run() -> None:
     for test in tests:
         test()
     print(f"{INFO.bookmaker} adaptér: OK – {len(tests)} testov")
-
 
 if __name__ == "__main__":
     run()

@@ -182,3 +182,28 @@ a reštartuje `surebet-server-tipos`. Proxy, VPN ani iná IP sa nepoužívajú.
 | `python -m surebet.ingestion.tests` | 3.15 (venv) | `OK – 42 scenárov offline`, 0 |
 | `python -m surebet.tests` (integračná vetva `release/tipos-fortuna-20261130` @ `5e41968`) | 3.11 aj 3.14 (`uv run`) | `Všetky testy prešli ✅`, 0; aj serverové testy pri `surebet-release stage` |
 | `check_integration.py tipos` | 3.15 (venv) | `OK: surebet/bookmakers/tipos passes the integration gate`, evidence 13 / stale 0, inspector OK |
+
+## Doplnenie 5. 12. 2026 – Wave 1 offline overenie (`feat/tipos-v2-offline`)
+
+Základ: schválený Wave 0 commit `5b377907e7624d69e6031f7f9f26220c5308bc7f` (`feat/shared-core-contracts`), pracovný strom `/tmp/surebet-ws-tipos`.
+Všetky testy a benchmarky bežali **výhradne offline** (0 požiadaviek na Tipos, blokovaný `socket.connect` v hlavnom behu, `ACCESS-STOP` a produkčné servery nedotknuté).
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `python -m surebet.bookmakers.tipos.tests` (s blokovaným `socket.connect`) | 3.15 (venv) | `Tipos adaptér: OK – 37 testov`, 0 |
+| `python -m surebet.bookmakers.tipos.tests` | 3.11 (`uv run`) | `Tipos adaptér: OK – 37 testov`, 0 |
+| `python -m surebet.bookmakers.tipos.tests` | 3.14 (`uv run`) | `Tipos adaptér: OK – 37 testov`, 0 |
+| `python -m surebet.ingestion.tests_shared_contracts` | 3.11 / 3.14 / 3.15 | `ingestion.tests_shared_contracts: OK – 11 konformančných scenárov offline`, 0 |
+| `python -m surebet.tests` | 3.15 (venv) | `Všetky testy prešli ✅`, 0 |
+| `check_integration.py tipos` | 3.15 (venv) | `OK: surebet/bookmakers/tipos passes the integration gate` (evidence 13 / stale 0), 0 |
+| `python -m surebet.main --demo --once` (izolovaný `/tmp`, bez Telegramu) | 3.15 (venv) | exit 0, `state.json` 4 068 B |
+
+Nové offline testy Wave 1 (6 testovacích funkcií, 31 → 37 testov):
+- `test_wave1_dynamic_fast_layer_and_per_market_timestamps` – dynamické `GameIds`, aditívny merge bez obnovy iných trhov, ochrana proti oneskoreným odpovediam, anti-starvation úplnej vrstvy.
+- `test_wave1_pagination_server_capped_and_large_page` – `PAGE=200` aj serverom orezané odpovede (`len(rows) < page`), posun `skip` o `len(rows)`, konzistentné `UnpaginatedEventCount`.
+- `test_wave1_expanded_classification_and_settlement_safeguards` – 4 nové pravidlá (`57`, `755`, `756`, `692`), negatívne prípady (basketbal `319`, `46`, tenis `12`), automatický vstup do `classified_game_ids()`.
+- `test_wave1_srl_exclusion_and_withdrawal` – reálne SRL zápasy z `live_1.json.gz` → `srl_excluded`, ochrana ligy `1. SRL` a e-športov, stiahnutie predtým uloženého SRL zápasu.
+- `test_wave1_shared_contracts_ttl_overlap_refresh_access_stop_proxy_deeplink_review` – C2 (300 s TTL), C3 (overlap/capacity), C4 (`refresh` + okamžitý fail-closed `ACCESS-STOP` s 0 volaniami), C8 (proxy fail-closed s 0 volaniami), C10 (zoskupená review evidencia), C13 (deep-link + validácia URL).
+- `test_wave1_compression_readiness_and_game_info_dropped` – `Accept-Encoding`, vypustené `Game.Info` pri zachovaní 4 941/4 941 trhov v `events_28`, prísny `OfferItemState` (`closed`/`suspended` s číselným kurzom).
+
+Podrobné porovnávacie merania pred/po (`5b37790` vs. Wave 1), 1-hodinové simulácie tempa/čerstvosti/prenosu a plán budúceho autorizovaného nasadenia sú uložené v `/Users/nkubala/Projekty/surebet docs/Tipos/README.md` a `BENCHMARKS.md`.

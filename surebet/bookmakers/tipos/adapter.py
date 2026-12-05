@@ -18,24 +18,31 @@ from __future__ import annotations
 
 import collections
 import functools
+import hashlib
 import logging
 import math
 import threading
 import time
-from dataclasses import replace
-from typing import Callable, NamedTuple
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Iterable, NamedTuple
 
 from ...ingestion.adapter import Adapter, BatchBuilder, Item
-from ...ingestion.contract import Batch, Coverage, Fixture, Health
+from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
+from ...ingestion.freshness import LEGACY_MODE, PrematchFreshnessPolicy
+from ...ingestion.overlap import OverlapConsumer, ScheduledTask, select_capacity_aware_batch
+from ...ingestion.transport.pool import (MarketObservation, PacedWorkerPool, SourceCapabilities,
+                                         merge_partial_and_authoritative)
 from . import INFO, api, mapping, signalr
-
 log = logging.getLogger("surebet.bookmakers.tipos")
 
 HEALTH_TTL = 30.0          # collect() sa volá každé ~2 s; po tomto čase bez dávky je zdroj v store „silent“
 ERROR_PAUSE_SEC = 10.0
-PAGE = 100                 # zápasov na stránku; futbal so všetkými trhmi ~5 MB/stránka (strop PoliteHTTP 16 MiB)
+PAGE = 100                 # predvolená bezpečná veľkosť stránky (100..300 otestovateľné; živý limit neoverený)
+FAST_CYCLE_SEC = 45.0      # rýchla vrstva (dynamické GameIds z mapping.RULES); plný prechod beží s cyklom `cycle_sec`
+MAX_FAST_PER_FULL = 4      # ochrana proti vyhladovaniu plného prechodu (max. N rýchlych cyklov medzi plnými)
+DEFAULT_WORKERS = 1        # konzervatívna východisková súbežnosť pre bulk endpoint (strop technicky 2)
+MAX_WORKERS_TECHNICAL = 2
 LIVE_GAP = "SignalR detail nie je zapojený: LIVE zoznam nesie len hlavné trhy"
-# SignalR (merania 17. 11. 2026 v INTEGRATION.md)
 SUBSCRIBE, UNSUBSCRIBE, COUNT = "subscribeToEventDetail", "unsubscribeFromEventDetail", "subscribeToLiveEventsCount"
 HUB_LIST_SEC = 15.0        # zoznam, keď detail pokrýva všetky zápasy (už len objavovanie nových a skončených)
 REFRESH_SEC = 120.0        # tichý zápas server neposiela (prestávka) -> po tomto čase nový odber = nová úplná snímka
@@ -52,6 +59,37 @@ class Detail(NamedTuple):
     declared: int | None
 
 
+
+@dataclass(slots=True)
+class _PrematchState:
+    """Kompaktný stav jedného PRE-MATCH zápasu (bez držania surových dekódovaných slovníkov v RAM)."""
+    sport: str
+    league: tuple[tuple[str, str], ...]
+    fixture: Fixture
+    obs: dict[str, MarketObservation]
+    last_auth_started_at: float
+    last_auth_at: float
+    has_partial: bool = False
+
+
+def _content_signature(fx: Fixture) -> bytes:
+    """16-bajtový blake2b odtlačok obsahu zápasu (bez časových značiek) – šetrí duplicitnú kópiu Fixture v RAM."""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{fx.id}\x1f{fx.name}\x1f{fx.sport_raw}\x1f{fx.competition}\x1f{fx.start}\x1f{fx.status}\x1f"
+             f"{int(fx.complete)}\x1f{fx.declared_markets}\x1f{fx.url}\x1f".encode("utf-8"))
+    for m in fx.markets:
+        h.update(f"\x1e{m.id}\x1f{m.type_id}\x1f{m.name}\x1f{m.status}\x1f{m.note}\x1f".encode("utf-8"))
+        for s in m.selections:
+            h.update(f"\x1d{s.id}\x1f{s.name}\x1f{s.price}\x1f{s.status}\x1f{s.role}".encode("utf-8"))
+    return h.digest()
+
+
+def _ts_signature(markets: Iterable[Market]) -> bytes:
+    """16-bajtový odtlačok per-market `confirmed_at` značiek (lacné porovnanie bez veľkých n-tíc)."""
+    h = hashlib.blake2b(digest_size=16)
+    for m in markets:
+        h.update(f"{m.id}:{m.confirmed_at};".encode("ascii"))
+    return h.digest()
 def _odds(event: dict) -> dict:
     """Stav zápasu (kľúč None) a ID detailu -> (stav typu, stav detailu, Suspended, kurzy (TipID, Rate, stav))
     na porovnanie zoznamu s detailom; stratená správa o pozastavení mení stav, nie cenu."""
@@ -70,13 +108,32 @@ class TiposAdapter(Adapter):
 
     def __init__(self, client, cycle_sec: float = 180.0, live_sec: float = 3.0,
                  clock: Callable[[], float] = time.time, threads: bool = True, page: int = PAGE,
-                 hub: Callable[[], signalr.Connection] | None = None):
+                 hub: Callable[[], signalr.Connection] | None = None, *,
+                 fast_cycle_sec: float = FAST_CYCLE_SEC,
+                 freshness: PrematchFreshnessPolicy | None = None,
+                 overlap: OverlapConsumer | None = None,
+                 exclude_srl: bool = True,
+                 workers: int = DEFAULT_WORKERS,
+                 max_fast_per_full: int | None = None,
+                 proxy: Any = None):
         self.info = replace(INFO, live=live_sec > 0)
-        self.client, self.clock, self.page = client, clock, page
+        self.client, self.clock = client, clock
+        self.page = max(1, int(page))
         self.cycle_sec, self.live_sec = float(cycle_sec), float(live_sec)
+        self.fast_cycle_sec = max(0.0, float(fast_cycle_sec))
         self.hub = hub if self.info.live else None
-        self.prematch_max_age = 2 * self.cycle_sec          # jeden zmeškaný prechod = kurzy expirujú
+        self._freshness = freshness if freshness is not None else PrematchFreshnessPolicy(mode=LEGACY_MODE)
+        self.prematch_max_age = self._freshness.effective_candidate_max_age(2 * self.cycle_sec)
         self.live_max_age = max(10.0, 4 * self.live_sec)
+        self._overlap = overlap
+        self.exclude_srl = bool(exclude_srl)
+        self._workers_count = max(1, min(MAX_WORKERS_TECHNICAL, int(workers)))
+        if max_fast_per_full is None:
+            auto_cap = int(math.ceil(self.cycle_sec / max(self.fast_cycle_sec, 1.0))) + 1 if self.fast_cycle_sec > 0 else MAX_FAST_PER_FULL
+            self._max_fast_per_full = max(MAX_FAST_PER_FULL, auto_cap)
+        else:
+            self._max_fast_per_full = max(1, int(max_fast_per_full))
+        self._proxy = proxy
         self._threads = threads
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -86,19 +143,29 @@ class TiposAdapter(Adapter):
         self._builders = {"prematch": BatchBuilder(self.info.bookmaker, "prematch", clock),
                           "live": BatchBuilder(self.info.bookmaker, "live", clock)}
         self._items: dict[str, dict[str, Item]] = {"prematch": {}}
+        self._prematch_state: dict[str, _PrematchState] = {}
         self._games: set[int] = set()            # známe typy trhov (GameIds) naprieč športami
         self._probed: set[str] = set()
-        self._sports: dict[str, str] = {}        # katalóg: ID -> názov (bez virtuálnych skratiek)
+        self._sports: dict[str, str] = {}        # katalóg: ID -> názov (bez virtuálnych skratiek a SRL)
         self._declared: dict[str, tuple[int, int, int]] = {}   # šport -> (deklarované zápasy, trhy, chýbajúce zápasy)
         self._list: dict[str, tuple[str, dict, float]] = {}   # LIVE zoznam: zápas -> (šport, zápas, čas)
         self._live_sports = 0
-        self._passes = self._polls = 0
-        self._pass_at = self._poll_at = 0.0      # čas posledného úplného prechodu / LIVE odpovede
+        self._passes = self._polls = self._fast_passes = 0
+        self._pass_at = self._poll_at = self._fast_pass_at = 0.0
+        self._last_full_started = self._last_fast_started = 0.0
+        self._fast_since_full = 0
+        self._fast_req_seq = 0
+        self._filtered_srl_events = 0
+        self._boosted: set[str] = set()
+        self._scheduler_stats: collections.Counter = collections.Counter()
         self._errors: dict[str, str | None] = {"prematch": None, "live": None, "hub": None}
         self._pass_errors: dict[str, str] = {}   # športy, ktoré zlyhali v poslednom DOKONČENOM prechode (health)
         self._pass_failed: dict[str, str] = {}   # zlyhania prebiehajúceho prechodu; do `_pass_errors` pri dokončení
         self._pass_all_failed = False            # posledný dokončený prechod nestiahol ani jeden šport
         self._blocked: str | None = None
+        self._last_capacity: dict[str, Any] | None = None
+        if proxy is not None and getattr(proxy, "mode", "direct") != "direct":
+            self._blocked = f"proxy_transport_unsupported:{getattr(proxy, 'mode', 'unknown')}"
         # SignalR (mení len vlákno hubu, pod zámkom)
         self._hub_up = False
         self._hub_at = 0.0                       # posledný rámec spojenia (aj keepalive)
@@ -118,18 +185,18 @@ class TiposAdapter(Adapter):
         self._started = True
         if not self._threads:
             return
-        loops = [("prematch", self.cycle, self.cycle_sec, None)]
+        t = threading.Thread(target=self._prematch_loop, name="tipos-prematch", daemon=True)
+        self._workers.append(t)
+        t.start()
         if self.info.live:
-            loops.append(("live", self.poll, self._list_every, self._wake))
-        for name, step, every, wake in loops:
-            t = threading.Thread(target=self._loop, args=(name, step, every, wake), name=f"tipos-{name}",
-                                 daemon=True)
-            self._workers.append(t)
-            t.start()
+            tl = threading.Thread(target=self._loop, args=("live", self.poll, self._list_every, self._wake),
+                                  name="tipos-live", daemon=True)
+            self._workers.append(tl)
+            tl.start()
         if self.hub is not None:
-            t = threading.Thread(target=self._hub_loop, name="tipos-hub", daemon=True)
-            self._workers.append(t)
-            t.start()
+            th = threading.Thread(target=self._hub_loop, name="tipos-hub", daemon=True)
+            self._workers.append(th)
+            th.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -163,6 +230,60 @@ class TiposAdapter(Adapter):
             if wake is not None:
                 wake.clear()
 
+    def _is_access_stopped(self) -> bool:
+        http = getattr(self.client, "http", None)
+        checker = getattr(http, "_access_stopped", None)
+        return bool(checker()) if callable(checker) else False
+
+    def _is_paused(self) -> bool:
+        http = getattr(self.client, "http", None)
+        checker = getattr(http, "paused", None)
+        return bool(checker()) if callable(checker) else False
+
+    def _prematch_loop(self) -> None:
+        """Dvojvrstvový PRE-MATCH plánovač v jednom vlákne: plný prechod + rýchla vrstva bez vyhladovania."""
+        while not self._stop.is_set() and not self._blocked and not self._is_access_stopped():
+            now = self.clock()
+            need_full = (
+                self._passes == 0
+                or self.fast_cycle_sec <= 0.0
+                or (now - self._last_full_started) >= self.cycle_sec
+                or self._fast_since_full >= self._max_fast_per_full
+            )
+            if need_full and self._passes > 0 and self._fast_since_full >= self._max_fast_per_full:
+                self._scheduler_stats["starvation_guard_triggers"] += 1
+            started = self.clock()
+            try:
+                if need_full:
+                    self._last_full_started = started
+                    self.cycle()
+                    self._fast_since_full = 0
+                else:
+                    self._last_fast_started = started
+                    self.fast_cycle()
+                    self._fast_since_full += 1
+                self._errors["prematch"] = None
+            except api.ApiError as e:
+                self._errors["prematch"] = str(e)
+                if e.blocked:
+                    self._blocked = str(e)
+                    log.error("Tipos prematch: prístup odmietnutý (%s) – zber zastavený do reštartu", e)
+                    return
+                log.warning("Tipos prematch: %s", e)
+            except Exception as e:                                   # noqa: BLE001 – vlákno nesmie umrieť
+                self._errors["prematch"] = f"{type(e).__name__}: {e}"
+                log.exception("Tipos prematch: chyba zberu")
+            now = self.clock()
+            next_full = self._last_full_started + self.cycle_sec
+            next_step = next_full
+            if self.fast_cycle_sec > 0.0 and self._passes > 0 and self._fast_since_full < self._max_fast_per_full:
+                next_step = min(next_full, max(self._last_fast_started, self._last_full_started) + self.fast_cycle_sec)
+            wait = next_step - now
+            if self._errors["prematch"]:
+                wait = max(wait, ERROR_PAUSE_SEC)
+            if self._stop.wait(max(wait, 0.0)):
+                return
+
     # ------------------------------------------------------------------ PRE-MATCH
     def _pressure(self, lane: str, elapsed: float, target: float, pending: int = 0,
                   overdue: int = 0) -> None:
@@ -172,35 +293,126 @@ class TiposAdapter(Adapter):
         if setter is not None:
             setter(elapsed > target, pending=pending, overdue=overdue)
 
+    def _call_events(self, sport: str, games: list[int] | None, top: int, skip: int,
+                     endpoint: str = "events") -> tuple[dict, float, float]:
+        """Zavolá `client.events` a vráti `(data, finished_at, request_started_at)` (kompatibilné s test doubles)."""
+        before = self.clock()
+        if endpoint != "events" and isinstance(self.client, api.TiposClient):
+            data, at = self.client.events(sport, games, top, skip, endpoint=endpoint)
+        else:
+            data, at = self.client.events(sport, games, top, skip)
+        getter = getattr(self.client, "last_request_started_at", None)
+        started = getter() if callable(getter) else None
+        if started is None or started > at:
+            started = min(before, at)
+        return data, at, float(started)
+
+    def _ordered_sports(self, sports: Iterable[str]) -> list[str]:
+        """Usporiada športy pre rýchlu vrstvu podľa C3 overlapu a boostnutých zápasov s C3 kapacitnou diagnostikou."""
+        sport_list = list(sports)
+        if not sport_list:
+            return []
+        now = self.clock()
+        prioritized: set[str] = set()
+        active_arb_sports: set[str] = set()
+        sport_age: dict[str, float] = {}
+        with self._lock:
+            boosted = set(self._boosted)
+            states = list(self._prematch_state.items())
+        for fid, st in states:
+            age = max(0.0, now - st.fixture.confirmed_at) if st.fixture.confirmed_at else self.fast_cycle_sec
+            if st.sport not in sport_age or age > sport_age[st.sport]:
+                sport_age[st.sport] = age
+            if fid in boosted:
+                prioritized.add(st.sport)
+            if self._overlap is not None:
+                entry = self._overlap.entry(self.info.bookmaker, fid, now)
+                if entry is not None and entry.priority_multiplier() < 1.0:
+                    prioritized.add(st.sport)
+                    if entry.active_arb_candidate:
+                        active_arb_sports.add(st.sport)
+        target = max(15.0, float(self.fast_cycle_sec or self.cycle_sec))
+        tasks = [
+            ScheduledTask(
+                fixture_id=s,
+                age_sec=sport_age.get(s, target),
+                target_sec=target * 0.5 if s in prioritized else target,
+                matched=s in prioritized,
+                active_arb=s in active_arb_sports,
+            )
+            for s in sport_list
+        ]
+        http = getattr(self.client, "http", None)
+        avail_rps = 1.0 / max(getattr(http, "min_interval", 1.0), 0.1) if http is not None else 1.0
+        assessment = select_capacity_aware_batch(tasks, batch_size=len(tasks), available_rps=avail_rps,
+                                                 background_reserve_share=0.15)
+        self._last_capacity = assessment.as_dict()
+        if not prioritized:
+            return sport_list
+        self._scheduler_stats["overlap_prioritized_sports"] += len(prioritized)
+        sel = list(assessment.selected_ids)
+        return [s for s in sel if s in prioritized] + [s for s in sel if s not in prioritized]
+    def _run_sports(self, sports: list[str], fn: Callable[[str], None]) -> None:
+        """Spustí spracovanie športov sekvenčne (workers=1) alebo cez C5 PacedWorkerPool (workers=2)."""
+        if self._workers_count <= 1 or len(sports) <= 1:
+            for sport in sports:
+                if self._stop.is_set() or self._blocked or self._is_access_stopped():
+                    return
+                try:
+                    fn(sport)
+                except api.ApiError as e:
+                    self._sport_error(sport, e)
+            return
+        pool = PacedWorkerPool(max_workers=self._workers_count, clock=self.clock, name="tipos-prematch-pool")
+        try:
+            futs = [(sport, pool.submit(fn, sport)) for sport in sports]
+            for sport, fut in futs:
+                if self._stop.is_set() or self._blocked or self._is_access_stopped():
+                    break
+                try:
+                    fut.result()
+                except api.ApiError as e:
+                    self._sport_error(sport, e)
+        finally:
+            pool.shutdown(wait=True)
+
     def cycle(self) -> None:
-        """Jeden úplný prechod ponukou (v testoch sa volá priamo)."""
+        """Jeden úplný prechod ponukou (plná vrstva; v testoch sa volá priamo)."""
+        if self._blocked or self._is_access_stopped():
+            return
         started = self.clock()
         cats, _ = self.client.categories()
-        sports = {str(c["Base"]["Id"]): str(c["Base"].get("Name") or "") for c in cats
-                  if not c.get("IsVirtual") and (c.get("Base") or {}).get("Id")}
+        sports: dict[str, str] = {}
+        for c in cats:
+            if c.get("IsVirtual"):
+                continue
+            base = c.get("Base") or {}
+            sid = base.get("Id")
+            if not sid:
+                continue
+            sname = str(base.get("Name") or "")
+            if self.exclude_srl and mapping.is_srl_category(sname):
+                self._filtered_srl_events += 1
+                continue
+            sports[str(sid)] = sname
         with self._lock:
             self._sports = sports
             self._pass_failed = {}               # `_pass_errors` platí, kým tento prechod nedobehne (žiadne čistenie)
         for sport in sports:                     # typy trhov všetkých športov skôr, než sa stiahne prvý
             if sport not in self._probed and not self._stop.is_set():
                 try:
-                    data, _ = self.client.events(sport, None, 1, 0)   # bez GameIds = hlavný typ + AvailableGames
+                    data, _at, _req_at = self._call_events(sport, None, 1, 0, endpoint="events")
                 except api.ApiError as e:
                     self._sport_error(sport, e)
                     continue
-                self._games |= api.game_ids(data)
+                self._games |= api.game_ids(data) | set(mapping.classified_game_ids(sport))
                 self._probed.add(sport)
-        for sport in sports:
-            if self._stop.is_set():
-                return
-            try:
-                self._sport(sport)
-            except api.ApiError as e:
-                self._sport_error(sport, e)
+        self._run_sports(list(sports), self._sport)
         with self._lock:
             items = self._items["prematch"]
             for fid in [f for f, it in items.items() if it.token[0] not in sports]:
                 del items[fid]
+                self._prematch_state.pop(fid, None)
             for sport in [s for s in self._declared if s not in sports]:
                 del self._declared[sport]
             self._passes += 1
@@ -209,40 +421,119 @@ class TiposAdapter(Adapter):
             # „ani jeden šport“ sa počíta z katalógu TOHTO prechodu: ďalší prechod môže katalóg zmeniť
             self._pass_all_failed = bool(self._pass_errors) and len(self._pass_errors) >= len(sports)
             now = self.clock()
+            if now - started > self.cycle_sec:
+                self._scheduler_stats["full_deadlines_missed"] += 1
             pending = sum(d[2] for d in self._declared.values())
             overdue = sum(1 for it in items.values() if now - it.confirmed_at > self.cycle_sec)
         self._pressure("http", now - started, self.cycle_sec, pending, overdue)
 
-    def _sport(self, sport: str) -> None:
-        for attempt in (0, 1):
-            games, seen, declared, skip, listed = sorted(self._games), {}, 0, 0, set()
-            counts, end, pages = set(), False, set()
-            while True:
-                data, at = self.client.events(sport, games, self.page, skip)
+    def fast_cycle(self) -> None:
+        """Rýchla vrstva: aktualizuje iba dynamicky klasifikované GameIds z `mapping.RULES` bez mazania zvyšku."""
+        if self._blocked or self._is_access_stopped():
+            return
+        started = self.clock()
+        with self._lock:
+            sports = dict(self._sports)
+        if not sports:
+            cats, _ = self.client.categories()
+            sports = {
+                str(c["Base"]["Id"]): str(c["Base"].get("Name") or "")
+                for c in cats
+                if not c.get("IsVirtual") and (c.get("Base") or {}).get("Id")
+                and not (self.exclude_srl and mapping.is_srl_category(c["Base"].get("Name")))
+            }
+            with self._lock:
+                self._sports = sports
+        mapped_sports = [s for s in sports if mapping.classified_game_ids(s)]
+        ordered = self._ordered_sports(mapped_sports)
+        self._run_sports(ordered, self._sport_fast)
+        now = self.clock()
+        with self._lock:
+            self._fast_passes += 1
+            self._fast_pass_at = now
+            if self.fast_cycle_sec > 0.0 and (now - started) > self.fast_cycle_sec:
+                self._scheduler_stats["fast_deadlines_missed"] += 1
+            pending = sum(d[2] for d in self._declared.values())
+            overdue = sum(1 for it in self._items["prematch"].values()
+                          if self.fast_cycle_sec > 0.0 and now - it.confirmed_at > self.fast_cycle_sec)
+        if self.fast_cycle_sec > 0.0:
+            self._pressure("http", now - started, self.fast_cycle_sec, pending, overdue)
+
+    def _fetch_sport_pages(self, sport: str, games: list[int], *, endpoint: str = "events",
+                           track_games: bool = True) -> tuple[dict, int, int, bool, set[int]]:
+        """Bezpečné stránkovanie jedného športu: posun podľa `len(rows)`, toleruje serverový strop stránky,
+        chráni proti chýbajúcemu/kolísavému `UnpaginatedEventCount` aj opakovanej stránke."""
+        seen: dict[str, tuple[tuple, dict, float, float]] = {}
+        raw_seen: set[str] = set()
+        declared = skip = 0
+        listed: set[int] = set()
+        counts: set[int] = set()
+        end = False
+        pages: set[tuple[str, ...]] = set()
+        while True:
+            data, at, req_started = self._call_events(sport, games, self.page, skip, endpoint=endpoint)
+            if track_games:
                 self._games |= api.game_ids(data)
                 listed |= api.available(data)
-                declared = max(declared, int(data.get("UnpaginatedEventCount") or 0))
-                counts.add(int(data.get("UnpaginatedEventCount") or 0))
-                rows = list(api.walk(data.get("EventTree")))
-                for path, event in rows:
-                    seen[str(event.get("Id"))] = (path, event, at)
-                skip += self.page
-                # koniec ponuky pozorovaný: krátka/prázdna stránka, alebo stiahnuté všetko deklarované
-                end = len(rows) < self.page or bool(declared and skip >= declared)
-                if end or self._stop.is_set():
-                    break
-                # server ignoruje skip a vracia už videnú stránku bez počtu zápasov -> koniec ponuky sa nikdy
-                # nepozoruje (predtým nekonečné stránkovanie); šport je neúplný a prechod ide ďalším športom
-                ids = tuple(str(event.get("Id")) for _path, event in rows)
-                if not declared and ids in pages:
-                    raise api.ApiError("events: tá istá stránka sa opakuje (server ignoruje skip)")
+            raw_decl = int(data.get("UnpaginatedEventCount") or 0)
+            declared = max(declared, raw_decl)
+            counts.add(raw_decl)
+            rows = list(api.walk(data.get("EventTree")))
+            ids = tuple(str(event.get("Id")) for _path, event in rows)
+            if ids and ids in pages:
+                raise api.ApiError("events: tá istá stránka sa opakuje (server ignoruje skip)")
+            if ids:
                 pages.add(ids)
+            for path, event in rows:
+                fid = str(event.get("Id"))
+                raw_seen.add(fid)
+                if self.exclude_srl and mapping.is_srl_event(event, path):
+                    with self._lock:
+                        self._filtered_srl_events += 1
+                        if fid in self._items["prematch"]:
+                            del self._items["prematch"][fid]
+                            self._prematch_state.pop(fid, None)
+                            self._scheduler_stats["srl_withdrawn"] += 1
+                    continue
+                seen[fid] = (path, event, at, req_started)
+            fetched = len(rows)
+            skip += fetched
+            if fetched == 0:
+                end = True
+            elif declared > 0:
+                end = skip >= declared
+            else:
+                end = fetched < self.page
+            if end or self._stop.is_set():
+                break
+        complete = end and len(counts) == 1
+        return seen, len(raw_seen), declared, complete, listed
+
+    def _sport(self, sport: str) -> None:
+        for attempt in (0, 1):
+            games = sorted(self._games)
+            seen, raw_count, declared, complete, listed = self._fetch_sport_pages(
+                sport, games, endpoint="events", track_games=True)
             # typ z filtra športu, o ktorý sme nežiadali (pribudol počas dňa) -> v zápasoch chýba, šport ešte raz;
             # typy, ktoré prišli priamo v zápasoch, už v odpovedi sú
             if attempt or listed <= set(games):
                 break
         # počet sa medzi stránkami zmenil = posun stránok mohol zápas preskočiť -> nič sa neodstraňuje
-        self._apply(sport, seen, declared, complete=end and len(counts) == 1)
+        self._apply(sport, seen, declared, raw_count=raw_count, complete=complete)
+
+    def _sport_fast(self, sport: str) -> None:
+        games = list(mapping.classified_game_ids(sport))
+        if not games:
+            return
+        seen, _raw_count, _declared, _complete, _listed = self._fetch_sport_pages(
+            sport, games, endpoint="events_fast", track_games=False)
+        with self._lock:
+            self._fast_req_seq += 1
+            req_id = f"fast:{sport}:{self._fast_req_seq}"
+            for fid, (path, event, at, req_started) in seen.items():
+                self._put_prematch(fid, sport, path, event, at,
+                                   req_started=req_started, authoritative=False,
+                                   transport="rest:events_fast", overview_request_id=req_id)
 
     def _sport_error(self, sport: str, e: api.ApiError) -> None:
         """Zlyhanie jedného športu nesmie zastaviť ostatné (inak ich kurzy po dvoch prechodoch expirujú);
@@ -256,42 +547,170 @@ class TiposAdapter(Adapter):
                 declared, markets, missing = self._declared[sport]
                 self._declared[sport] = (declared, markets, max(1, missing))
 
-    def _apply(self, sport: str, seen: dict, declared: int, complete: bool) -> None:
-        markets = sum(int(event.get("DetailCount") or 0) for _path, event, _at in seen.values())
+    def _apply(self, sport: str, seen: dict, declared: int, complete: bool, *,
+               raw_count: int | None = None) -> None:
+        markets = sum(int(event.get("DetailCount") or 0) for _path, event, _at, _rs in seen.values())
+        observed_total = len(seen) if raw_count is None else raw_count
         with self._lock:
             items = self._items["prematch"]
-            for fid, (path, event, at) in seen.items():
-                self._put(fid, sport, path, event, at)
-            if complete and len(seen) >= declared and not self._stop.is_set():
+            for fid, (path, event, at, req_started) in seen.items():
+                self._put_prematch(fid, sport, path, event, at,
+                                   req_started=req_started, authoritative=True, transport="rest:events")
+            if complete and observed_total >= declared and not self._stop.is_set():
                 for fid in [f for f, it in items.items() if it.token[0] == sport and f not in seen]:
                     del items[fid]
+                    self._prematch_state.pop(fid, None)
                 # úplný prechod športu nahradil zlyhanie jeho sondy v tom istom prechode
                 self._pass_failed.pop(sport, None)
-            missing = max(0, declared - len(seen))
+            missing = max(0, declared - observed_total)
             self._declared[sport] = (declared, markets, missing if complete else max(1, missing))
 
-    def _put(self, fid: str, sport: str, path: tuple, event: dict, at: float) -> None:
-        """Pod zámkom. Token = obsah zápasu; nezmenený obsah drží ten istý objekt (lacné porovnanie v collect)
-        a nové dekódovanie sa hneď zahodí – inak by adaptér držal dva grafy celej ponuky (peak 2×)."""
+    def _put_prematch(self, fid: str, sport: str, path: tuple, event: dict, at: float, *,
+                      req_started: float, authoritative: bool, transport: str,
+                      overview_request_id: str | None = None) -> None:
+        """Pod zámkom. Aditívne per-market zlučovanie (C5) bez držania surových slovníkov v pamäti.
+        - Plný prechod (`authoritative=True`) nahrádza celú sadu trhov, ale zachová novšie rýchle trhy a zahodí
+          oneskorenú odpoveď spustenú pred posledným autoritatívnym prechodom.
+        - Rýchla vrstva (`authoritative=False`) obnovuje len vrátené trhy; nevrátené trhy si zachovajú vlastné
+          `confirmed_at` a nikdy sa nemažú ani neobnovujú."""
         items = self._items["prematch"]
-        old = items.get(fid)
-        if old is not None and old.confirmed_at > at:
-            return                               # refresh() medzitým priniesol novší stav
+        old_item = items.get(fid)
+        old_state = self._prematch_state.get(fid)
         league = tuple((str(b.get("Id") or ""), str(b.get("Name") or "")) for b in path)
-        key = (sport, league, event)
-        if old is not None and old.token == key:
-            # Obsah rovnaký: podrž starý graf, len posuň potvrdenie (snímka po resyncu musí mať aktuálny čas).
-            if at > old.confirmed_at:
-                token = old.token
-                items[fid] = Item(fid, token, at,
-                                  functools.partial(self._prematch_fixture, token[0], token[1], token[2], at))
+
+        if authoritative:
+            if old_state is not None and (req_started < old_state.last_auth_started_at or old_state.last_auth_at > at):
+                self._scheduler_stats["stale_responses_ignored"] += 1
+                return
+            incoming = mapping.prematch(
+                sport, path, event, confirmed_at=at, max_age=self.prematch_max_age,
+                observed_at=at, transport=transport, complete=True, market_confirmed_at=None,
+            )
+            if old_state is None:
+                obs = {m.id: MarketObservation(m, req_started, True) for m in incoming.markets}
+                sig = _content_signature(incoming)
+                token = (sport, league, sig)
+                self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, req_started, at, False)
+                items[fid] = Item(fid, token, at, lambda fx=incoming: fx)
+                self._scheduler_stats["full_markets_confirmed"] += len(incoming.markets)
+                return
+
+            merged_obs, new_auth_started = merge_partial_and_authoritative(
+                old_state.obs, {m.id: m for m in incoming.markets},
+                request_started_at=req_started, authoritative=True,
+                last_authoritative_started_at=old_state.last_auth_started_at,
+            )
+            has_newer_fast = any(not o.authoritative and o.request_started_at > req_started for o in merged_obs.values())
+            if has_newer_fast:
+                final_markets: list[Market] = []
+                final_obs: dict[str, MarketObservation] = {}
+                for mid, o in merged_obs.items():
+                    m = o.market
+                    if o.authoritative and m.confirmed_at is None:
+                        m = replace(m, confirmed_at=at)
+                    final_markets.append(m)
+                    final_obs[mid] = MarketObservation(m, o.request_started_at, o.authoritative)
+                fx_extra = dict(incoming.extra)
+                fx_extra["header_only_confirm"] = True
+                fx_confirmed = max(at, *(m.confirmed_at for m in final_markets if m.confirmed_at is not None))
+                merged_fx = replace(incoming, markets=tuple(final_markets), confirmed_at=fx_confirmed,
+                                    complete=True, extra=fx_extra)
+                sig = _content_signature(merged_fx)
+                ts_sig = _ts_signature(merged_fx.markets)
+                token = (sport, league, sig, ts_sig)
+                self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, final_obs,
+                                                           new_auth_started, at, True)
+                items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx)
+                self._scheduler_stats["full_markets_confirmed"] += sum(
+                    1 for o in final_obs.values() if o.authoritative)
+                return
+
+            # Čistý plný prechod: všetky trhy sú potvrdené týmto prechodom v čase `at` -> jednotná sémantika
+            merged_markets = tuple(o.market for o in merged_obs.values())
+            merged_fx = replace(incoming, markets=merged_markets, confirmed_at=at, complete=True)
+            sig = _content_signature(merged_fx)
+            if (old_item is not None and not old_state.has_partial and len(old_item.token) == 3
+                    and old_item.token[0] == sport and old_item.token[1] == league and old_item.token[2] == sig):
+                # Nezmenený plný prechod: podrž pôvodný token a graf objektov, posuň iba confirmed_at
+                if at > old_item.confirmed_at:
+                    kept_fx = replace(old_state.fixture, confirmed_at=at)
+                    kept_obs = {m.id: MarketObservation(m, req_started, True) for m in kept_fx.markets}
+                    self._prematch_state[fid] = _PrematchState(sport, league, kept_fx, kept_obs,
+                                                               new_auth_started, at, False)
+                    items[fid] = Item(fid, old_item.token, at, lambda fx=kept_fx: fx)
+                    self._scheduler_stats["full_markets_confirmed"] += len(kept_fx.markets)
+                return
+            token = (sport, league, sig)
+            self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, merged_obs,
+                                                       new_auth_started, at, False)
+            items[fid] = Item(fid, token, at, lambda fx=merged_fx: fx)
+            self._scheduler_stats["full_markets_confirmed"] += len(merged_fx.markets)
             return
-        items[fid] = Item(fid, key, at, functools.partial(self._prematch_fixture, sport, league, event, at))
 
-    def _prematch_fixture(self, sport: str, league: tuple, event: dict, at: float) -> Fixture:
-        path = tuple({"Id": i, "Name": n} for i, n in league)
-        return mapping.prematch(sport, path, event, confirmed_at=at, max_age=self.prematch_max_age, observed_at=at)
+        # Rýchla vrstva (partial / aditívna): obnovuje výhradne vrátené trhy s ich vlastným confirmed_at
+        incoming = mapping.prematch(
+            sport, path, event, confirmed_at=at, max_age=self.prematch_max_age,
+            observed_at=at, transport=transport, complete=False,
+            market_confirmed_at=at, overview_request_id=overview_request_id,
+        )
+        if old_state is None:
+            obs = {m.id: MarketObservation(m, req_started, False) for m in incoming.markets}
+            sig = _content_signature(incoming)
+            ts_sig = _ts_signature(incoming.markets)
+            token = (sport, league, sig, ts_sig)
+            self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, 0.0, 0.0, True)
+            items[fid] = Item(fid, token, at, lambda fx=incoming: fx)
+            self._scheduler_stats["fast_markets_confirmed"] += len(incoming.markets)
+            return
 
+        # Materializuj vlastný `confirmed_at` existujúcich trhov skôr, než pribudne rýchly trh s novším časom
+        base_obs: dict[str, MarketObservation] = {}
+        for mid, o in old_state.obs.items():
+            m = o.market
+            if m.confirmed_at is None:
+                m = replace(m, confirmed_at=old_state.last_auth_at or old_state.fixture.confirmed_at)
+            base_obs[mid] = MarketObservation(m, o.request_started_at, o.authoritative)
+
+        merged_obs, _ = merge_partial_and_authoritative(
+            base_obs, {m.id: m for m in incoming.markets},
+            request_started_at=req_started, authoritative=False,
+            last_authoritative_started_at=old_state.last_auth_started_at,
+        )
+        updated_count = sum(
+            1 for m in incoming.markets
+            if m.id in merged_obs and merged_obs[m.id].market is m
+        )
+        if updated_count == 0:
+            self._scheduler_stats["stale_responses_ignored"] += 1
+            return
+        merged_markets = tuple(o.market for o in merged_obs.values())
+        fx_extra = dict(old_state.fixture.extra)
+        fx_extra["header_only_confirm"] = True
+        fx_extra["partial_overview"] = True
+        fx_confirmed = max(old_state.fixture.confirmed_at, at)
+        merged_fx = replace(
+            old_state.fixture,
+            name=incoming.name or old_state.fixture.name,
+            competition=incoming.competition or old_state.fixture.competition,
+            competition_id=incoming.competition_id or old_state.fixture.competition_id,
+            home=incoming.home if incoming.home is not None else old_state.fixture.home,
+            away=incoming.away if incoming.away is not None else old_state.fixture.away,
+            start=incoming.start if incoming.start is not None else old_state.fixture.start,
+            declared_markets=incoming.declared_markets if incoming.declared_markets is not None
+            else old_state.fixture.declared_markets,
+            markets=merged_markets,
+            confirmed_at=fx_confirmed,
+            extra=fx_extra,
+        )
+        sig = _content_signature(merged_fx)
+        ts_sig = _ts_signature(merged_markets)
+        token = (sport, league, sig, ts_sig)
+        self._prematch_state[fid] = _PrematchState(
+            sport, league, merged_fx, merged_obs,
+            old_state.last_auth_started_at, old_state.last_auth_at, True,
+        )
+        items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx)
+        self._scheduler_stats["fast_markets_confirmed"] += updated_count
     # ------------------------------------------------------------------ LIVE: zoznam
     def poll(self) -> None:
         """Jedna odpoveď GetLiveEventsWL = úplný zoznam LIVE zápasov (objavenie + hlavné trhy ako náhrada)."""
@@ -554,17 +973,67 @@ class TiposAdapter(Adapter):
     def ready(self, live: bool = False) -> bool:
         return self._polls > 0 if live else self._passes > 0
 
-    def refresh(self, fixture_id: str) -> bool:
-        """Overenie jedného zápasu pred upozornením: LIVE = nová LIVE odpoveď, PRE-MATCH = detail zápasu."""
-        if self._blocked:
+    def capabilities(self) -> SourceCapabilities:
+        return SourceCapabilities(
+            transport="native_http",
+            layers=("fast_classified", "full_catalog", "detail_ext"),
+            supports_parallel_workers=True,
+            max_workers_technical=MAX_WORKERS_TECHNICAL,
+            supports_single_fixture_refresh=True,
+            supports_market_subset_refresh=True,
+            supports_live_push=self.hub is not None,
+        )
+
+    def deep_link_capabilities(self):
+        return mapping.DEEP_LINK_CAPABILITIES
+
+    def boost(self, fixture_ids: Iterable[str]) -> None:
+        ids = {str(fid) for fid in fixture_ids if fid}
+        with self._lock:
+            if len(ids) > 500:
+                ids = set(list(ids)[:500])
+            self._boosted = ids
+
+    def withdraw_srl(self) -> list[str]:
+        """Vyradí z aktuálneho stavu všetky predtým uložené SRL zápasy bez mazania historických súborov."""
+        removed: list[str] = []
+        with self._lock:
+            for fid, st in list(self._prematch_state.items()):
+                if st.fixture.extra.get("srl") is True or mapping.is_srl_category(st.fixture.competition):
+                    self._items["prematch"].pop(fid, None)
+                    self._prematch_state.pop(fid, None)
+                    removed.append(fid)
+            self._scheduler_stats["srl_withdrawn"] += len(removed)
+        return removed
+
+    def market_review_evidence(self, max_groups: int = 200) -> list[dict[str, Any]]:
+        """Zoskupené dôkazy neklasifikovaných trhov v C10-kompatibilnom tvare (len čítanie, bez vlastného úložiska)."""
+        with self._lock:
+            fixtures = [st.fixture for st in self._prematch_state.values()]
+        return mapping.collect_review_evidence(fixtures, max_groups=max_groups)
+
+    def refresh(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
+                deadline_ms: int | None = None, force_fresh: bool = False) -> bool:
+        """C4 overenie jedného zápasu pred upozornením: fail-closed pri ACCESS-STOP/blokovaní/pauze,
+        LIVE = nová LIVE odpoveď, PRE-MATCH = `GetWebStandardEventExt`."""
+        if self._blocked or self._is_access_stopped() or self._is_paused():
+            return False
+        if deadline_ms is not None and deadline_ms <= 0:
             return False
         try:
             if fixture_id in self._list:
                 self.poll()
                 return fixture_id in self._list
-            if fixture_id not in self._items["prematch"]:
+            with self._lock:
+                known = fixture_id in self._items["prematch"]
+            if not known and not (force_fresh and str(fixture_id).isdigit()):
                 return False
+            before = self.clock()
             data, at = self.client.event(fixture_id)
+            getter = getattr(self.client, "last_request_started_at", None)
+            req_started = getter() if callable(getter) else None
+            if req_started is None or req_started > at:
+                req_started = min(before, at)
         except api.ApiError as e:
             if e.blocked:
                 self._blocked = str(e)
@@ -574,28 +1043,83 @@ class TiposAdapter(Adapter):
                 if str(event.get("Id")) == fixture_id]
         if len(hits) != 1:                      # zápas už beží (IsLiveAvailable) alebo zmizol z ponuky
             return False
+        path, event = hits[0]
+        if self.exclude_srl and mapping.is_srl_event(event, path):
+            with self._lock:
+                self._filtered_srl_events += 1
+                if fixture_id in self._items["prematch"]:
+                    del self._items["prematch"][fixture_id]
+                    self._prematch_state.pop(fixture_id, None)
+                    self._scheduler_stats["srl_withdrawn"] += 1
+            return False
         with self._lock:
             old = self._items["prematch"].get(fixture_id)
-            if old is None:
+            sport = old.token[0] if old is not None else (str((path[0].get("Id") or "")) if path else "")
+            if not sport:
                 return False
-            self._put(fixture_id, old.token[0], *hits[0], at)
+            self._put_prematch(fixture_id, sport, path, event, at,
+                               req_started=float(req_started), authoritative=True, transport="rest:event")
         return True
+
+    def _operational_state(self, now: float) -> tuple[str, str | None]:
+        """Štandardizovaný stav zdroja pre C4/C11 (ACCESS-STOP a blokovanie sú vždy nadradené)."""
+        if self._is_access_stopped():
+            http = getattr(self.client, "http", None)
+            return "ACCESS_STOP", getattr(http, "pause_reason", None) or "ACCESS-STOP"
+        if self._blocked:
+            return "BLOCKED", self._blocked
+        if not self._started:
+            return "STOPPED", "zber nebol spustený"
+        if self._stop.is_set():
+            return "STOPPED", "zber je zastavený"
+        h = self._prematch_health(now)
+        if h.state == "syncing":
+            return "SYNCING", h.reasons[0] if h.reasons else None
+        if h.state == "stale":
+            return "STALE", h.reasons[0] if h.reasons else None
+        if h.reasons:
+            return "DEGRADED", h.reasons[0]
+        return "HEALTHY", None
 
     def status(self) -> dict:
         now = self.clock()
+        access_stop = self._is_access_stopped()
         with self._lock:
+            op_state, op_reason = self._operational_state(now)
             hub = {"up": self._hub_up, "frame_age": round(now - self._hub_at, 1) if self._hub_at else None,
                    "subscribed": len(self._subs), "detail": sum(1 for f in self._list if self._usable(f, now)),
                    "no_offer": sum(1 for f, (_s, e, _a) in self._list.items() if self._no_offer(f, e)),
                    "in_flight": len(self._inflight), **self._hub_stats} if self.hub is not None else None
-            return {"passes": self._passes, "last_pass_at": self._pass_at or None, "live_polls": self._polls,
-                    "last_live_at": self._poll_at or None, "errors": dict(self._errors), "blocked": self._blocked,
-                    "sports": len(self._sports), "game_types": len(self._games),
-                    "fixtures": {"prematch": len(self._items["prematch"]), "live": len(self._list)},
-                    "hub": hub, "http": self.client.stats()}
+            proxy_info = (self._proxy.redacted_dict() if hasattr(self._proxy, "redacted_dict")
+                          else {"mode": "direct", "telemetry_label": "direct"})
+            return {
+                "passes": self._passes, "last_pass_at": self._pass_at or None,
+                "fast_passes": self._fast_passes, "last_fast_pass_at": self._fast_pass_at or None,
+                "fast_cycle_sec": self.fast_cycle_sec, "page": self.page, "workers": self._workers_count,
+                "live_polls": self._polls, "last_live_at": self._poll_at or None,
+                "errors": dict(self._errors), "blocked": self._blocked,
+                "access_stop": access_stop, "stopped": access_stop or self._stop.is_set(),
+                "operational_state": op_state, "operational_reason": op_reason,
+                "freshness_mode": self._freshness.mode,
+                "effective_prematch_max_age": self.prematch_max_age,
+                "filtered_srl_events": self._filtered_srl_events,
+                "classified_game_ids_by_sport": {s: len(mapping.classified_game_ids(s)) for s in mapping.SPORTS},
+                "scheduler": dict(self._scheduler_stats),
+                "capacity": self._last_capacity,
+                "proxy": proxy_info,
+                "capabilities": self.capabilities().as_dict(),
+                "deep_link_capabilities": self.deep_link_capabilities().as_dict(),
+                "sports": len(self._sports), "game_types": len(self._games),
+                "fixtures": {"prematch": len(self._items["prematch"]), "live": len(self._list)},
+                "hub": hub, "http": self.client.stats(),
+            }
 
     # ------------------------------------------------------------------ stav a pokrytie (pod zámkom)
     def _down(self) -> Health | None:
+        if self._is_access_stopped():
+            http = getattr(self.client, "http", None)
+            why = getattr(http, "pause_reason", None) or "ACCESS-STOP"
+            return Health(False, "stopped", (why,), HEALTH_TTL)
         if self._blocked:
             return Health(False, "blocked", (f"prístup odmietnutý: {self._blocked}",), HEALTH_TTL)
         if not self._started:
@@ -603,7 +1127,6 @@ class TiposAdapter(Adapter):
         if self._stop.is_set():
             return Health(False, "stopped", ("zber je zastavený",), HEALTH_TTL)
         return None
-
     def _alive(self, name: str) -> bool:
         return not self._threads or any(t.name == f"tipos-{name}" and t.is_alive() for t in self._workers)
 
@@ -675,23 +1198,39 @@ class TiposAdapter(Adapter):
 
 
 def build() -> TiposAdapter:
-    """Adaptér z `surebet.config`. Bez siete – spojenia otvára až `start()`."""
-    from ... import config
+    """Adaptér z `surebet.config` a voliteľnej C7 `bookmakers.json` konfigurácie (bez siete – otvára až `start()`)."""
+    from ... import bookmaker_config, config
     from ...ingestion.transport.http import PoliteHTTP
+
+    eff = bookmaker_config.load_bookmaker_config().get("tipos")
+    use_central = eff is not None and eff.authoritative_source == "bookmakers.json"
+    freshness = eff.freshness if use_central else PrematchFreshnessPolicy(mode=LEGACY_MODE)
+    exclude_srl = eff.srl_exclusion if use_central else True
+    workers = eff.workers if use_central else DEFAULT_WORKERS
+    proxy = eff.proxy if use_central else None
+    prematch_initial = (eff.initial_rps if use_central and eff.initial_rps is not None
+                        else config.TIPOS_INITIAL_RPS)
+    prematch_ceiling = (eff.effective_ceiling_rps if use_central and eff.effective_ceiling_rps is not None
+                        else config.TIPOS_ADAPTIVE_CEILING_RPS)
+    prematch_hard = (min(config.TIPOS_HARD_MAX_RPS, eff.technical_max_rps)
+                     if use_central and eff.technical_max_rps is not None and config.TIPOS_HARD_MAX_RPS is not None
+                     else (eff.technical_max_rps if use_central else config.TIPOS_HARD_MAX_RPS))
 
     def http(lane: str, timeout: float) -> PoliteHTTP:
         live = lane == "live"
         return PoliteHTTP(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
-                          timeout=timeout, max_in_flight=1, redirects=False,   # 3xx = brána prístupu, fail closed
-                          rate_initial_rps=(config.TIPOS_LIVE_INITIAL_RPS if live else config.TIPOS_INITIAL_RPS),
+                          timeout=timeout, max_in_flight=1 if live else max(1, min(MAX_WORKERS_TECHNICAL, workers)),
+                          redirects=False,   # 3xx = brána prístupu, fail closed
+                          rate_initial_rps=(config.TIPOS_LIVE_INITIAL_RPS if live else prematch_initial),
                           rate_adaptive_ceiling_rps=(config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS if live
-                                                     else config.TIPOS_ADAPTIVE_CEILING_RPS),
-                          rate_hard_max_rps=(config.TIPOS_LIVE_HARD_MAX_RPS if live else config.TIPOS_HARD_MAX_RPS),
+                                                     else prematch_ceiling),
+                          rate_hard_max_rps=(config.TIPOS_LIVE_HARD_MAX_RPS if live else prematch_hard),
                           rate_window_sec=(config.TIPOS_LIVE_RATE_WINDOW_SEC if live
-                                           else config.TIPOS_RATE_WINDOW_SEC),
+                                           else (eff.adaptive_window_sec if use_central else config.TIPOS_RATE_WINDOW_SEC)),
                           rate_state=config.TIPOS_RATE_STATE)
 
     live_http = http("live", 10) if config.TIPOS_LIVE_SEC > 0 else None
     hub = functools.partial(signalr.connect, live_http) if live_http is not None else None
     return TiposAdapter(api.TiposClient(http("prematch", 30), live_http), cycle_sec=config.TIPOS_CYCLE_SEC,
-                        live_sec=config.TIPOS_LIVE_SEC, hub=hub)
+                        live_sec=config.TIPOS_LIVE_SEC, hub=hub,
+                        freshness=freshness, exclude_srl=exclude_srl, workers=workers, proxy=proxy)
