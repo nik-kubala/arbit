@@ -25,7 +25,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from . import match_store, review_xlsx
 
@@ -732,6 +732,41 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
     reg.add_post("/api/review/ingest-evidence", _post_ingest_evidence)
     reg.add_post("/api/review/import/preview", _post_preview, raw_body=True)
     reg.add_post("/api/review/import/apply", _post_apply, raw_body=True)
+
+
+def _canonical_bookmaker(name: str) -> str:
+    """Technické meno producenta (`fortuna`, ops názov, kľúč stránky) -> kanonická stávkovka z registra.
+    Neznáme meno ostáva nedotknuté – nič sa nevymýšľa."""
+    try:
+        from .ingestion import registry
+        for key, info in registry.infos().items():
+            if str(name).casefold() in (key.casefold(), info.bookmaker.casefold()):
+                return info.bookmaker
+    except Exception:  # noqa: BLE001 – chýbajúci register nesmie zhodiť sync dôkazov
+        pass
+    return name
+
+
+def _row_labels(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Natívne označenia z riadku dôkazu: adaptéry ich nesú v troch tvaroch – dict, list mien
+    (`raw_labels`) alebo zoznam vzoriek (`sample_names`/`sample_selections`)."""
+    labels = row.get("raw_labels")
+    if isinstance(labels, Mapping):
+        return dict(labels)
+    out: dict[str, Any] = {}
+    if isinstance(labels, (list, tuple)) and labels:
+        out["labels"] = [str(x) for x in labels[:12]]
+    names = row.get("sample_names")
+    if isinstance(names, (list, tuple)) and names:
+        out["sample_names"] = [str(x) for x in names[:3]]
+    sels = row.get("sample_selections")
+    if isinstance(sels, (list, tuple)) and sels:
+        out["sample_selections"] = [str(x) for x in sels[:6]]
+    if row.get("raw_name") and "labels" not in out:
+        out["name"] = str(row["raw_name"])
+    return out
+
+
 def submit_adapter_review_evidence(
     queue: ReviewQueue,
     bookmaker: str,
@@ -740,29 +775,50 @@ def submit_adapter_review_evidence(
     source: str = "prematch",
     now: float | None = None,
 ) -> int:
-    """Zjednotí zoskupené dôkazy neklasifikovaných trhov z adaptérov (Fortuna, Nike, Tipos)
-    a uloží ich do zdieľanej `ReviewQueue` pod kategóriou `market_classification`."""
+    """Zjednotí zoskupené dôkazy neklasifikovaných trhov z adaptérov (Fortuna, Nike, Stake, Tipos,
+    SYNOTtip, Tipsport) a uloží ich do zdieľanej `ReviewQueue` pod kategóriou `market_classification`.
+    Natívne identifikátory (`type_id`/`game_id`/`native_type_id`, `period`/`period_hint`, `sport_raw`,
+    natívne ID zápasu/trhu) a natívne označenia musia prejsť do XLSX exportu – reviewer rozhoduje
+    podľa nich, nie podľa preložených mien. `dedup_key` od adaptéra má prednosť (nesie natívny rozsah
+    vrátane `sport_raw`), inak sa odvodí z natívnych identifikátorov."""
     submitted = 0
     for row in items or ():
         if not isinstance(row, dict):
             continue
-        sport = str(row.get("sport") or row.get("sport_id") or "")
-        type_id = str(row.get("type_id") or row.get("game_id") or row.get("market_type") or "")
-        period = str(row.get("period") or "")
+        sport_raw = str(row.get("sport_raw") or "")
+        sport = str(row.get("sport") or row.get("sport_id") or sport_raw)
+        type_id = str(row.get("type_id") or row.get("native_type_id") or row.get("game_id")
+                     or row.get("market_type") or "")
+        period = str(row.get("period") or row.get("period_hint") or "")
         reason = str(row.get("reason") or row.get("note") or "unclassified")
-        name = str(row.get("name") or row.get("market_name") or row.get("sample_name") or type_id)
+        samples = row.get("sample_names")
+        name = str(row.get("name") or row.get("market_name") or row.get("raw_name")
+                   or (samples[0] if isinstance(samples, (list, tuple)) and samples else "")
+                   or row.get("sample_name") or type_id)
         occ = int(row.get("occurrences") or row.get("count") or 1)
-        dedup_key = f"market|{bookmaker}|{source}|{sport}|{type_id}|{period}|{reason}"
+        dedup_key = str(row.get("dedup_key") or "") or (
+            f"market|{bookmaker}|{source}|{sport_raw or sport}|{type_id}|{period}|{reason}")
         examples = row.get("examples") or row.get("sample_events") or row.get("fixture_examples") or []
         first_ex = examples[0] if isinstance(examples, list) and examples else None
+        native_ids: dict[str, Any] = {"type_id": type_id, "period": period}
+        if sport_raw:
+            native_ids["sport_raw"] = sport_raw
+        for key in ("native_event_id", "native_market_id", "fixture_count", "fixtures_seen"):
+            val = row.get(key)
+            if val is not None and not isinstance(val, (list, tuple, dict)):
+                native_ids[key] = val
+        labels = _row_labels(row)
+        if name and "name" not in labels:
+            labels["name"] = name
+        labels["reason"] = reason
         queue.submit(
             category="market_classification",
             entity_type="market",
             bookmaker=bookmaker,
-            source=source,
+            source=str(row.get("source") or source),
             sport=sport,
-            native_identifiers={"type_id": type_id, "period": period},
-            raw_labels={"name": name, "reason": reason},
+            native_identifiers=native_ids,
+            raw_labels=labels,
             existing_evidence={"occurrences": occ, "sample": row},
             reason=reason,
             fixture_example=first_ex if isinstance(first_ex, dict) else ({"example": first_ex} if first_ex else None),
@@ -774,44 +830,95 @@ def submit_adapter_review_evidence(
     return submitted
 
 
+def _evidence_items(data: Mapping[str, Any] | None) -> list:
+    items = (data or {}).get("market_review") or (data or {}).get("review_evidence")
+    return list(items) if isinstance(items, list) and items else []
+
+
+def _sync_one(seen: set[tuple[str, str]], queue: ReviewQueue, book_key: str, items: list,
+              *, now: float | None) -> int:
+    """Jeden producent (kanonická stávkovka) x zdroj prematch; v rámci jedného sync prechodu sa
+    neopakuje – ops-file `fortuna` a stránka brány s `bookmaker=FortunaSK` sú ten istý producent."""
+    key = str(book_key or "").strip()
+    if not key or not items:
+        return 0
+    canon = _canonical_bookmaker(key)
+    if (canon.casefold(), "prematch") in seen:
+        return 0
+    seen.add((canon.casefold(), "prematch"))
+    return submit_adapter_review_evidence(queue, canon, items, source="prematch", now=now)
+
+
 def sync_ops_review_evidence(
     ops_snapshot: Mapping[str, Any] | None,
     queue: ReviewQueue,
     *,
     now: float | None = None,
 ) -> int:
-    """Extrahuje `market_review`/`review_evidence` z `OpsMonitor` snímky (Fortuna, Nike, Tipos, Gateway)
-    a uloží ich do spoločnej `ReviewQueue` bez akýchkoľvek dodatočných požiadaviek na stávkovky."""
+    """Extrahuje `market_review`/`review_evidence` z `OpsMonitor` snímky a uloží ich do spoločnej
+    `ReviewQueue` bez akýchkoľvek dodatočných požiadaviek na stávkovky.
+
+    Pokrýva všetky tri produkčné tvary ops riadkov:
+    1. HTTP riadok brány (`summary.sites.<site>.package.market_review` po `summarize()`;
+       stránka nesie kanonickú stávkovku vo svojom poli `bookmaker`).
+    2. HTTP riadok kolektora s vlastným statusom (`summary.raw` – generické nestovanie pre
+       nie-bránové statusy; priamo `raw.market_review` alebo `raw.bookmakers.<key>.adapter...`).
+    3. ops-file riadok (`ingest_status.json` runtime zberača: dôkazy vybrané `OpsMonitor`
+       do `summary.adapter_review`, fallback `summary.bookmakers.<key>.adapter`)."""
     if not isinstance(ops_snapshot, Mapping):
         return 0
     submitted = 0
-    seen_sources: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()
+
+    def from_container(container: Mapping[str, Any], fallback_key: str) -> int:
+        """Dôkazy v jednom statuse: priamo, v `adapter`, alebo vnorené v `bookmakers.<key>`."""
+        n = 0
+        items = _evidence_items(container)
+        if items:
+            n += _sync_one(seen, queue, fallback_key, items, now=now)
+        adapter = container.get("adapter")
+        if not items and isinstance(adapter, Mapping):
+            items = _evidence_items(adapter)
+            if items:
+                n += _sync_one(seen, queue, fallback_key, items, now=now)
+        books = container.get("bookmakers")
+        if isinstance(books, Mapping):
+            for bkey, bdata in books.items():
+                if not isinstance(bdata, Mapping):
+                    continue
+                b_items = _evidence_items(bdata)
+                if not b_items and isinstance(bdata.get("adapter"), Mapping):
+                    b_items = _evidence_items(bdata["adapter"])
+                if b_items:
+                    n += _sync_one(seen, queue, str(bkey), b_items, now=now)
+        return n
+
     for ep in (ops_snapshot.get("ops") or ()):
         if not isinstance(ep, Mapping) or not ep.get("reachable", ep.get("ok")):
             continue
-        name = str(ep.get("name") or "").strip().lower()
-        data = ep.get("summary", ep.get("data"))
-        if not isinstance(data, Mapping):
+        name = str(ep.get("name") or "").strip()
+        data = ep.get("summary") if ep.get("summary") is not None else ep.get("data")
+        if not isinstance(data, Mapping) or not name:
             continue
-        # 1. Priamy status adaptéra (Fortuna, Tipos)
-        direct_items = data.get("market_review") or data.get("review_evidence")
-        if isinstance(direct_items, list) and direct_items and name:
-            if (name, "prematch") not in seen_sources:
-                seen_sources.add((name, "prematch"))
-                submitted += submit_adapter_review_evidence(queue, name, direct_items, source="prematch", now=now)
-        # 2. Gateway status.sites.<site> (Nike atď.)
+        # 1. Brána: rozobrané stránky (kanonická stávkovka z poľa `bookmaker`, kľúč stránky je fallback)
         sites = data.get("sites")
         if isinstance(sites, Mapping):
             for site, sdata in sites.items():
                 if not isinstance(sdata, Mapping):
                     continue
-                items = sdata.get("market_review") or sdata.get("review_evidence")
-                package = sdata.get("package")
-                if not items and isinstance(package, Mapping):
-                    items = package.get("market_review")
-                if isinstance(items, list) and items:
-                    sk = str(site).strip().lower()
-                    if (sk, "prematch") not in seen_sources:
-                        seen_sources.add((sk, "prematch"))
-                        submitted += submit_adapter_review_evidence(queue, sk, items, source="prematch", now=now)
+                items = _evidence_items(sdata)
+                if not items and isinstance(sdata.get("package"), Mapping):
+                    items = _evidence_items(sdata["package"])
+                if items:
+                    book = str(sdata.get("bookmaker") or site).strip()
+                    submitted += _sync_one(seen, queue, book, items, now=now)
+        # 2. Generické nestovanie nie-bránového HTTP statusu
+        raw = data.get("raw")
+        if isinstance(raw, Mapping):
+            submitted += from_container(raw, name)
+        # 3. ops-file: vybrané dôkazy adaptéra alebo celý runtime kontajner
+        direct = data.get("adapter_review")
+        if isinstance(direct, list) and direct:
+            submitted += _sync_one(seen, queue, name, direct, now=now)
+        submitted += from_container(data, name)
     return submitted

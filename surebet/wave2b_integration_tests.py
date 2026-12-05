@@ -37,7 +37,7 @@ from .ingestion.transport import proxy as proxy_mod
 from .inspector import arb as arb_mod
 from .inspector import hub as hub_mod
 from .inspector import outages as outages_mod
-from .inspector.ops import summarize as summarize_ops
+from .inspector.ops import OpsMonitor, summarize as summarize_ops
 from .inspector import overlap_export
 from .inspector import revalidator as reval_mod
 from .inspector import server as server_mod
@@ -340,7 +340,8 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
 
 def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
     """Overenie: klik 'Incorrect match' cez HTTP API -> pair override -> blokovanie auto-učenia
-    len pre tento pár -> XLSX export -> úprava -> preview -> apply + sync Fortuna/Nike/Tipos."""
+    len pre tento pár -> XLSX export -> úprava -> preview -> apply + sync dôkazov všetkých šiestich
+    zdrojov (FortunaSK, NikeSK, Stake, Tipos, Synottip, TipsportSK) do Review Queue."""
     now = 1_760_000_000.0
     start = now + 7200.0
 
@@ -420,38 +421,107 @@ def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
                     learned = match_store.observe_cross_book_events(reg_path, [bad_f, bad_n], now=now)
                     assert learned["observations"] == 0, f"denied pair must not be re-learned: {learned}"
 
-                    # 2D: Synchronizácia market_review dôkazov z Fortuny, Niké a Tiposu do Review Queue
-                    ops_snap = {"ops": [
-                        {"name": "fortuna", "ok": True, "data": {"market_review": [
-                            {"sport": "football", "type_id": "ufo:mtyp:00-lq", "name": "Hráč dá gól", "occurrences": 12, "reason": "unclassified"}
-                        ]}},
-                        {"name": "gateway", "ok": True, "data": {"sites": {"nike": {"market_review": [
-                            {"sport": "hockey", "type_id": "2510", "name": "SO Total", "count": 7, "reason": "ambiguous"}
-                        ]}}}},
-                        {"name": "tipos", "ok": True, "data": {"market_review": [
-                            {"sport": "basketball", "game_id": "999", "name": "Special", "occurrences": 5, "reason": "unclassified"}
-                        ]}},
-                        {"name": "cdp", "reachable": True, "summary": summarize_ops({
-                            "schema": "surebet-collector-status/1", "sites": {"stake": {
-                                "bookmaker": "Stake", "package": {"market_review": [
-                                    {"sport": "soccer", "type_id": "extra", "name": "Strely", "count": 2}
-                                ]}}}})},
-                        {"name": "gateway", "reachable": True, "summary": {"sites": {
-                            "synottip": {"package": {"market_review": [
-                                {"sport": "Hokej", "type_id": "102", "reason": "shootout_settlement_unknown"}
-                            ]}}
-                        }}},
+                    # 2D: Sync market_review dôkazov všetkých šiestich zdrojov do Review Queue.
+                    # Tvary zodpovedajú produkcii: fortuna/tipos = ops-file ingest_status.json
+                    # (reálny OpsMonitor._status_file -> summary.adapter_review -> sync),
+                    # nike/stake/synottip/tipsport = stránky brány (sites.<site>.package.market_review
+                    # po summarize). Riadok `raw` simuluje generický HTTP status vzdialeného
+                    # runtime kolektora a zároveň overí dedup cez kanonické meno v rámci prechodu.
+                    def _ingest_file(key: str, review_rows: list) -> str:
+                        path = os.path.join(td, f"ingest_status_{key}.json")
+                        with open(path, "w", encoding="utf-8") as fh:
+                            json.dump({"updated": now, "bookmakers": {key: {
+                                "adapter": {"market_review": review_rows},
+                                "coverage": [], "export": {}, "collect_errors": 0}}}, fh)
+                        return path
+
+                    fortuna_rows = [
+                        {"sport_raw": "1", "sport": "football", "type_id": "ufo:mtyp:00-lq", "period": "match",
+                         "raw_name": "Hráč dá gól", "raw_labels": ["Hráč dá gól – áno", "Hráč dá gól – nie"],
+                         "occurrences": 12, "reason": "unclassified"}]
+                    tipos_rows = [
+                        {"sport_raw": "Tenis", "sport": "tennis", "game_id": "999", "period_hint": "set",
+                         "raw_name": "Špeciál", "occurrences": 5, "reason": "unclassified"}]
+                    monitor = OpsMonitor([], ops_files=[
+                        ("fortuna", _ingest_file("fortuna", fortuna_rows)),
+                        ("tipos", _ingest_file("tipos", tipos_rows))], clock=lambda: now)
+                    monitor.poll_once()
+                    ops_file_rows = [r for r in monitor.snapshot() if r.get("reachable")]
+                    assert len(ops_file_rows) == 2, ops_file_rows
+                    assert all(r["summary"].get("adapter_review") for r in ops_file_rows), ops_file_rows
+
+                    ops_snap = {"ops": ops_file_rows + [
+                        {"name": "gateway", "reachable": True, "summary": summarize_ops({
+                            "schema": "surebet-collector-status/1", "sites": {
+                                "nike": {"bookmaker": "NikeSK", "package": {"market_review": [
+                                    {"sport_raw": "ice-hockey", "sport": "hockey", "type_id": "2510",
+                                     "sample_names": ["SO Total"], "count": 7, "reason": "ambiguous"}
+                                ]}},
+                                "stake": {"bookmaker": "Stake", "package": {"market_review": [
+                                    {"sport_raw": "soccer", "sport": "soccer", "type_id": "extra",
+                                     "sample_names": ["Strely"], "count": 2}
+                                ]}},
+                                "synottip": {"bookmaker": "Synottip", "package": {"market_review": [
+                                    {"sport_raw": "Hokej", "sport": "hockey", "type_id": "102",
+                                     "period_hint": "tretina", "sample_names": ["Strely na bránu"],
+                                     "count": 3, "reason": "shootout_settlement_unknown",
+                                     "examples": [{"fixture_id": "771", "market_id": "102-1"}]}
+                                ]}},
+                                "tipsport": {"bookmaker": "TipsportSK", "package": {"market_review": [
+                                    {"sport_raw": "tenis", "sport": "tennis", "type_id": "es-88",
+                                     "native_type_id": "es-88", "native_event_id": "9201", "native_market_id": "m-5",
+                                     "sample_names": ["Počet es"], "occurrences": 4, "reason": "unclassified",
+                                     "dedup_key": "market_classification:TipsportSK:tenis:es-88:unclassified"}
+                                ]}},
+                            }})},
+                        # Generický HTTP status vzdialeného runtime kolektora (`summary.raw`,
+                        # vnorené bookmakers.<key>.adapter): producent tipos je už syncnutý z ops-file,
+                        # takže sa v tomto prechodu nezapočíta – overuje dedup cez kanonické meno.
+                        {"name": "tipos-remote", "reachable": True, "summary": {"schema": None, "raw": {
+                            "updated": now, "bookmakers": {"tipos": {"adapter": {
+                                "market_review": [
+                                    {"sport_raw": "Tenis", "sport": "tennis", "game_id": "999", "period_hint": "set",
+                                     "raw_name": "Špeciál", "occurrences": 5, "reason": "unclassified"}
+                                ]}},
+                        }}}},
                     ]}
                     n_synced = sync_ops_review_evidence(ops_snap, rq, now=now)
-                    assert n_synced == 4
+                    assert n_synced == 6, n_synced   # 6 zdrojov; duplicitný tipos z `raw` sa v prechodu nezapočíta
                     mc = rq.list_proposals(category="market_classification")
-                    assert {r["bookmaker"] for r in mc} == {"fortuna", "nike", "tipos", "stake", "synottip"}
+                    assert {r["bookmaker"] for r in mc} == {
+                        "FortunaSK", "NikeSK", "Stake", "Tipos", "Synottip", "TipsportSK"}, mc
+
+                    # 2D2: Natívne identifikátory a označenia prešli do fronty aj do XLSX exportu
+                    by_book = {r["bookmaker"]: r for r in mc}
+                    assert by_book["Synottip"]["native_identifiers"]["period"] == "tretina"
+                    assert by_book["Synottip"]["native_identifiers"]["sport_raw"] == "Hokej"
+                    assert by_book["TipsportSK"]["native_identifiers"]["native_event_id"] == "9201"
+                    assert by_book["TipsportSK"]["native_identifiers"]["sport_raw"] == "tenis"
+                    assert "Počet es" in (by_book["TipsportSK"]["raw_labels"].get("sample_names") or [])
+                    assert "labels" in by_book["FortunaSK"]["raw_labels"], by_book["FortunaSK"]["raw_labels"]
+                    assert by_book["NikeSK"]["raw_labels"]["sample_names"] == ["SO Total"]
+                    assert by_book["Synottip"]["fixture_examples"] and \
+                        by_book["Synottip"]["fixture_examples"][0]["fixture_id"] == "771"
+
+                    # 2D3: Opakovaný sync = zoskupenie podľa stabilného dedup_key (žiadne nové riadky)
+                    n_again = sync_ops_review_evidence(ops_snap, rq, now=now + 30)
+                    assert n_again == 6
+                    mc2 = rq.list_proposals(category="market_classification")
+                    assert len(mc2) == len(mc)
+                    tip_row = {r["bookmaker"]: r for r in mc2}["TipsportSK"]
+                    assert tip_row["observation_count"] == 2, tip_row   # dedup cez adaptérom dodaný dedup_key
 
                     # 2E: XLSX export -> rozhodnutie operátora -> preview -> apply (idempotentné + audit)
                     code, xlsx_bytes, _ = _http_json(f"{base}/api/review/export.xlsx?status=pending")
                     assert code == 200 and xlsx_bytes[:2] == b"PK"
                     rows = review_xlsx.parse_proposals_xlsx(xlsx_bytes)
                     assert len(rows) >= 1
+
+                    # XLSX nesie natívne doklady (reviewer rozhoduje podľa nich), nie len preložené mená
+                    nat_xlsx = {json.loads(r["native_identifiers"]).get("type_id"): r
+                                for r in rows if r.get("category") == "market_classification"}
+                    assert "es-88" in nat_xlsx and "102" in nat_xlsx, list(nat_xlsx)
+                    assert json.loads(nat_xlsx["es-88"]["native_identifiers"]).get("sport_raw") == "tenis"
                     rows[0]["decision"] = "reject"
                     rows[0]["reviewer_notes"] = "Overene operatorom"
                     edited_xlsx = review_xlsx.export_proposals_xlsx(rows)

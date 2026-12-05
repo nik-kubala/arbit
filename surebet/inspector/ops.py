@@ -128,6 +128,29 @@ def read_host(path: str | None, now: float | None = None) -> dict:
     return {"configured": True, "path": path, "host": body, "error": None}
 
 
+def _adapter_review_rows(body: dict, name: str) -> list:
+    """`market_review`/`review_evidence` adaptéra z `ingest_status.json` (runtime kontajner
+    `bookmakers.<key>.adapter` alebo priamy status adaptéra). Ohraničené na 25 riadkov – sync
+    do Review Queue ich číta z `summary.adapter_review`; bez tohto výberu by sanitizácia
+    stavového súboru dôkazy potichu zahodila."""
+    def pick(container) -> list:
+        if not isinstance(container, dict):
+            return []
+        rows = container.get("market_review") or container.get("review_evidence")
+        return [r for r in rows[:25] if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    books = body.get("bookmakers")
+    if isinstance(books, dict):
+        data = books.get(name)
+        if not isinstance(data, dict) and len(books) == 1:
+            data = next(iter(books.values()))
+        if isinstance(data, dict):
+            rows = pick(data.get("adapter")) or pick(data)
+            if rows:
+                return rows
+    return pick(body.get("adapter")) or pick(body)
+
+
 class OpsMonitor:
     """Poller stavových endpointov a lokálnych stavových súborov v pozadí (HTTP volania nikdy na vlakne UI;
     súbory majú vlastné vlákno, takže pomalý HTTP status neposúva ich čerstvosť)."""
@@ -182,6 +205,7 @@ class OpsMonitor:
             log.exception("ops-file %s: register stávkoviek sa nedá načítať", name)
         return None
 
+
     def _status_file(self, name: str, path: str, at: float) -> None:
         """Lokálny stav producenta: do API idú len sanitizované metriky, nie surové telo."""
         try:
@@ -204,6 +228,9 @@ class OpsMonitor:
                 summary.update(collection=collection, bookmaker=canonical)
             if lanes := bandwidth.native(body, name):
                 summary["traffic"] = {"bookmaker": canonical, "lanes": lanes}
+            review = _adapter_review_rows(body, name)
+            if review:
+                summary["adapter_review"] = review     # dôkazy neklasifikovaných trhov pre Review Queue
             row = {"name": name, "url": path, "reachable": True, "error": None, "last_ok": at,
                    "last_fetch_at": at, "summary": summary}
         except FileNotFoundError as e:          # zámerne zastavený/nespustený producent: očakávaný stav, bez varovania
