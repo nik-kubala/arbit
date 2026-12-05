@@ -185,8 +185,13 @@ export class TipsportCollector {
       catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
     }
     if (restrictedStatus(r.s)) {
-      this.blockedUntil = capturedAt + Math.max(1800, retry);
+      this.blockedUntil = Math.max(this.blockedUntil, capturedAt + Math.max(1800, retry));
       this.adaptive.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
+      // Ukladaj dôkaz vedľa zákazu, nie telo, query, proxy ani autorizačné hlavičky.
+      this.d.save?.({last_denial: {received_at: capturedAt,
+        operation: Object.keys(this.ops).find(key => this.ops[key] === op) ?? 'unknown',
+        method: body ? 'POST' : 'GET', path: path.split('?')[0], status: r.s,
+        retry_after_sec: r.retry ? retry : null}});
       await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
       op.denied++;
       return {outcome: 'denied', startedAt, capturedAt, status: r.s};

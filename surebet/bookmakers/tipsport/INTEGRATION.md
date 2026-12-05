@@ -47,6 +47,8 @@ node tools/bet365-cdp/test-tipsport.mjs
 
 Rozlišovať nedoručenie, neplatnú štruktúru, pozastavenie, prázdny pohľad a platné cenové pozorovanie. `python -m surebet.ingestion evidence tipsport` opisuje obsah nahraných vstupov – nie aktívnu ponuku stávkovky. CDP interne prenesené a dekódované bajty nie sú meradlom úspor upstream prevádzky.
 
+Pri odmietnutí aplikačného HTTP dopytu zapisuje hotfix do `tipsport-state.json` iba `last_denial`: čas prijatia (Unix s), operáciu, metódu, cestu bez query, status a spracované `retry_after_sec` (`null`, ak hlavička chýba). Ide o posledný pozorovaný incident, nie kontrolu dostupnosti. Staré záznamy sa nedopočítavajú. Navigačná blokácia a zákaz v Gateway sú samostatné dôkazy; nevypovedajú o pôvode upstream odpovede.
+
 ## Známe obmedzenia
 
 Chýba archivované skutočné telo `v3/offer` porovnateľné s detailom rovnakého zápasu a intervalom. Neznáma je wire efektivita, úplnosť živého katalógu aj udržateľné tempo. Nezbierajú sa kurzy z inej značky, neautomatizuje sa tiket ani nenasadzuje alternatívny transport po odmietnutí. Pred koordinovaným nasadením treba overiť presný verdikt za každý súbežný cieľ v spoločnom C4 a zablokovať publikáciu po neúspešnom povinnom overení. Nič z tejto vetvy nemá byť samostatne aktivované.
