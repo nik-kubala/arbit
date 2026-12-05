@@ -95,7 +95,7 @@
         ? `<span class="tag ${lt.ok ? "ok" : "bad"}">${lt.ok ? "OK" : "Zlyhalo"}${lt.latency_ms != null ? ` (${lt.latency_ms} ms)` : ""}</span> <span class="dim">${escHtml(lt.detail || lt.error || "")} · ${escHtml(fmtTs(lt.tested_at))}</span>`
         : '<span class="dim">zatiaľ netestované</span>';
       const authNote = b.proxy_authorization_note || b.authorization_note || "";
-      const restr = b.active_restriction
+      const restr = b.active_restriction && !(b.bookmaker === "tipos" && b.active_restriction === "ACCESS-STOP")
         ? `<span class="tag bad">Obmedzenie: ${escHtml(b.active_restriction)} (zachované)</span>`
         : "";
       const effCls = b.effective_route === "direct" ? "stale" : "ok";
