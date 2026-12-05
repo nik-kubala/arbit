@@ -380,7 +380,7 @@ class TiposAdapter(Adapter):
             return
         pool = PacedWorkerPool(max_workers=self._workers_count, clock=self.clock, name="tipos-prematch-pool")
         try:
-            futs = [(sport, pool.submit(fn, sport)) for sport in sports]
+            futs = [(sport, pool.submit(sport, lambda s=sport: fn(s))[0]) for sport in sports]
             for sport, fut in futs:
                 if self._stop.is_set() or self._blocked or self._is_access_stopped():
                     break
@@ -389,7 +389,7 @@ class TiposAdapter(Adapter):
                 except api.ApiError as e:
                     self._sport_error(sport, e)
         finally:
-            pool.shutdown(wait=True)
+            pool.stop()
 
     def cycle(self) -> None:
         """Jeden úplný prechod ponukou (plná vrstva; v testoch sa volá priamo)."""

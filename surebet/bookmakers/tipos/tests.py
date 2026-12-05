@@ -982,6 +982,21 @@ def test_paging_and_new_market_types():
     assert len(adapter.collect()) == 1                                       # LIVE vypnuté = jedna dávka
 
 
+def test_parallel_prematch_exports_same_sports_as_serial():
+    clock = Clock(CAPTURE_AT)
+    prices = []
+    for workers in (1, 10):
+        client = FakeClient(("41", "43"), clock, live=None)
+        adapter = adapter_for(client, clock, live_sec=0, workers=workers)
+        store = OddsStore(clock=clock)
+        adapter.cycle()
+        adapter.fast_cycle()
+        _pump(adapter, store)
+        assert adapter.collect()[0].health.usable
+        prices.append(testkit.prices(store, "Tipos", False, clock.t))
+    assert prices[0] and prices[0] == prices[1]
+
+
 def test_failing_sport_does_not_abort_pass():
     """Jeden zlyhaný šport nezastaví ostatné: ich kurzy sa obnovia (inak po dvoch prechodoch expirujú a ich zápasy
     sa odstránia a vrátia ako nové). Zlyhaný šport je `pending` s dôvodom, zdravé ostanú použiteľné; ak nevyšiel
