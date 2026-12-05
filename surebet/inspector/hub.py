@@ -269,6 +269,7 @@ class Hub:
         self._active: dict[str, int] = {}               # stávkovka -> počet prijatých push prúdov (strop Fleet.max_lanes)
         self._lock = threading.Lock()
         self._http = http
+        self._refresh_fn = None                         # voliteľný hook pre deterministické offline testy revalidácie
         self._local = threading.local()
         self._stop = threading.Event()
         self._started = False
@@ -414,6 +415,63 @@ class Hub:
         for pair in self._list(ep) or ():
             self._pull(ep, pair)
 
+    def refresh_market(self, bookmaker: str, source: str, req):
+        """Odošle prioritnú požiadavku na revalidáciu (`POST /odds/v1/refresh`) príslušnému exportu
+        a po potvrdení okamžite stiahne delta zmeny (`/odds/v1/changes`), aby mal `Hub` čerstvé ceny."""
+        from ..ingestion import refresh as refresh_mod
+
+        if self._refresh_fn is not None:
+            return self._refresh_fn(bookmaker, source, req)
+        with self._lock:
+            ep = self._owner.get((bookmaker, source))
+            pair = (bookmaker, source)
+            if ep is None:
+                for (bk, src), cand_ep in self._owner.items():
+                    if bk.lower() == bookmaker.lower():
+                        ep, pair = cand_ep, (bk, src)
+                        break
+        if ep is None:
+            return refresh_mod.RefreshResult(
+                request_id=req.request_id, candidate_id=req.candidate_id,
+                bookmaker=bookmaker, fixture_id=req.fixture_id,
+                status=refresh_mod.STATUS_SOURCE_UNAVAILABLE, error="no_owning_endpoint",
+            )
+        remaining = max(1.0, min(30.0, float(req.deadline_ms) / 1000.0))
+        headers = {TOKEN_HEADER: ep.token} if ep.token else {}
+        try:
+            r = self._session().post(
+                ep.url + "/odds/v1/refresh",
+                json=req.to_json(),
+                headers=headers,
+                timeout=(min(3.0, remaining), remaining + 0.5),
+                allow_redirects=False,
+            )
+            if r.status_code == 404:
+                return refresh_mod.RefreshResult(
+                    request_id=req.request_id, candidate_id=req.candidate_id,
+                    bookmaker=bookmaker, fixture_id=req.fixture_id,
+                    status=refresh_mod.STATUS_UNSUPPORTED, error="endpoint_404",
+                )
+            r.raise_for_status()
+            res = refresh_mod.RefreshResult.from_json(r.json())
+        except requests.Timeout:
+            return refresh_mod.RefreshResult(
+                request_id=req.request_id, candidate_id=req.candidate_id,
+                bookmaker=bookmaker, fixture_id=req.fixture_id,
+                status=refresh_mod.STATUS_TIMEOUT, error="http_timeout",
+            )
+        except (requests.RequestException, ValueError, KeyError) as e:
+            return refresh_mod.RefreshResult(
+                request_id=req.request_id, candidate_id=req.candidate_id,
+                bookmaker=bookmaker, fixture_id=req.fixture_id,
+                status=refresh_mod.STATUS_ERROR, error=f"{type(e).__name__}: {e}",
+            )
+        if res.ok:
+            try:
+                self._pull(ep, pair)
+            except Exception:
+                log.debug("pull po revalidácii %s zlyhal", pair, exc_info=True)
+        return res
     def _list(self, ep: Endpoint) -> list[tuple[str, str]] | None:
         """Zdroje, ktoré číta tento export. Chyba prenosu = zdroje bez dávky po ttl samy prejdú do stale."""
         try:

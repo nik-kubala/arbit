@@ -268,32 +268,49 @@ def _dc_recalc_locked(cells_by_code: dict[str, dict]) -> bool:
     return False
 
 
-def _dc_1x2_contradicts(main: Market, double: Market, *, max_skew_sec: float = 30.0,
-                        tol: float = 0.04) -> bool:
-    """Štrukturálny rozpor medzi 1X2 a dvojtipom pri miešaní rôznych časových pečiatok (rozdiel > 30 s)."""
+def _dc_1x2_divergence(main: Market, double: Market, *, max_skew_sec: float = 30.0) -> tuple[float, bool]:
+    """Meria vnútornú odchýlku medzi 1X2 a dvojtipom jednej stávkovky pri časovom posune > `max_skew_sec`.
+
+    Vráti `(max_prob_diff, intra_book_self_arb)`:
+    - `max_prob_diff`: maximálny rozdiel normalizovaných pravdepodobností `|p(1) - (1-p(X2))|` a pod.
+    - `intra_book_self_arb`: True, ak vlastné 1X2 a DC tej istej stávkovky vytvárajú nemožnú samo-arbitráž
+      (`1/single + 1/opposite_dc < 0.99`), čo je silný dôkaz neplatnej/zastarannej polovice.
+    """
     if main.status != OPEN or double.status != OPEN:
-        return False
+        return 0.0, False
     if main.semantics is None or double.semantics is None:
-        return False
+        return 0.0, False
     if main.semantics.family != WINNER or main.semantics.way != 3 or double.semantics.family != DOUBLE_CHANCE:
-        return False
+        return 0.0, False
     if main.semantics.period != double.semantics.period:
-        return False
+        return 0.0, False
     t1, t2 = main.confirmed_at or 0.0, double.confirmed_at or 0.0
     if abs(t1 - t2) <= max_skew_sec:
-        return False
+        return 0.0, False
     r1 = {s.role: s.price for s in main.selections if s.offered and s.role and s.price}
     r2 = {s.role: s.price for s in double.selections if s.offered and s.role and s.price}
     if not ({"home", "draw", "away"} <= r1.keys() and {"1X", "12", "X2"} <= r2.keys()):
-        return False
+        return 0.0, False
     s1 = (1.0 / r1["home"]) + (1.0 / r1["draw"]) + (1.0 / r1["away"])
     s2 = ((1.0 / r2["1X"]) + (1.0 / r2["12"]) + (1.0 / r2["X2"])) / 2.0
     if s1 <= 0 or s2 <= 0:
-        return False
+        return 0.0, False
     p_h, p_d, p_a = (1.0 / r1["home"]) / s1, (1.0 / r1["draw"]) / s1, (1.0 / r1["away"]) / s1
     p_1x, p_12, p_x2 = (1.0 / r2["1X"]) / s2, (1.0 / r2["12"]) / s2, (1.0 / r2["X2"]) / s2
-    return max(abs(p_h - (1.0 - p_x2)), abs(p_d - (1.0 - p_12)), abs(p_a - (1.0 - p_1x))) > tol
+    diff = max(abs(p_h - (1.0 - p_x2)), abs(p_d - (1.0 - p_12)), abs(p_a - (1.0 - p_1x)))
+    self_arb = (
+        (1.0 / r1["home"] + 1.0 / r2["X2"]) < 0.99
+        or (1.0 / r1["draw"] + 1.0 / r2["12"]) < 0.99
+        or (1.0 / r1["away"] + 1.0 / r2["1X"]) < 0.99
+    )
+    return diff, self_arb
 
+
+def _dc_1x2_contradicts(main: Market, double: Market, *, max_skew_sec: float = 30.0,
+                        tol: float = 0.08) -> bool:
+    """Jasný vnútorný rozpor 1X2 vs DC (zastaraná polovica): odchýlka > 8 p.b. alebo samo-arbitráž."""
+    diff, self_arb = _dc_1x2_divergence(main, double, max_skew_sec=max_skew_sec)
+    return self_arb or diff > tol
 def text(value) -> str:
     if isinstance(value, dict):
         value = value.get("sk") or value.get("en")
@@ -483,11 +500,25 @@ def merge_catalogue(previous: Iterable[Market], fresh: Iterable[Market]) -> tupl
         if d_idx is None:
             continue
         m1, m2 = out[idx], out[d_idx]
-        if _dc_1x2_contradicts(m1, m2):
-            if (m1.confirmed_at or 0.0) <= (m2.confirmed_at or 0.0):
-                out[idx] = replace(m1, status=SUSPENDED, extra={**m1.extra, "dc_1x2_contradiction": True})
-            else:
-                out[d_idx] = replace(m2, status=SUSPENDED, extra={**m2.extra, "dc_1x2_contradiction": True})
+        diff, self_arb = _dc_1x2_divergence(m1, m2)
+        if self_arb or diff > 0.08:
+            # Silný dôkaz vnútornej nekonzistencie (>8 p.b. alebo nemožná samo-arbitráž): staršiu polovicu pozastav
+            target = idx if (m1.confirmed_at or 0.0) <= (m2.confirmed_at or 0.0) else d_idx
+            tm = out[target]
+            out[target] = replace(
+                tm, status=SUSPENDED,
+                extra={**tm.extra, "dc_1x2_contradiction": True, "dc_1x2_diff": round(diff, 4),
+                       "needs_revalidation": True},
+            )
+        elif diff > 0.04:
+            # Nejednoznačný posun (4–8 p.b.): nezahadzuj kurz, iba označ na varovanie a cielenú revalidáciu
+            target = idx if (m1.confirmed_at or 0.0) <= (m2.confirmed_at or 0.0) else d_idx
+            tm = out[target]
+            out[target] = replace(
+                tm,
+                extra={**tm.extra, "dc_1x2_warning": True, "dc_1x2_diff": round(diff, 4),
+                       "needs_revalidation": True},
+            )
     return tuple(out)
 
 

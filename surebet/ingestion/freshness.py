@@ -52,6 +52,7 @@ class PrematchFreshnessPolicy:
     publish_max_age_sec: float = 30.0
     high_profit_publish_max_age_sec: float = 15.0
     high_profit_threshold_pct: float = 10.0
+    high_roi_review_threshold_pct: float = 20.0
     refresh_timeout_ms: int = 4000
     favourite_disagreement_pp: float = 20.0
     clock_ahead_sec: float = CLOCK_AHEAD_SEC
@@ -64,6 +65,7 @@ class PrematchFreshnessPolicy:
         _finite_pos(self.publish_max_age_sec, "publish_max_age_sec")
         _finite_pos(self.high_profit_publish_max_age_sec, "high_profit_publish_max_age_sec")
         _finite_pos(self.high_profit_threshold_pct, "high_profit_threshold_pct")
+        _finite_pos(self.high_roi_review_threshold_pct, "high_roi_review_threshold_pct")
         _finite_pos(self.favourite_disagreement_pp, "favourite_disagreement_pp")
         _finite_pos(self.clock_ahead_sec, "clock_ahead_sec")
         if isinstance(self.refresh_timeout_ms, bool) or not isinstance(self.refresh_timeout_ms, int) or self.refresh_timeout_ms <= 0:
@@ -149,6 +151,19 @@ class PrematchFreshnessPolicy:
             return False
         return abs(prob_diff) >= (self.favourite_disagreement_pp / 100.0)
 
+    def requires_high_roi_review(self, profit_pct: float | None) -> bool:
+        """True, ak ROI dosahuje prah pre automatickú revíziu a dodatočnú revalidáciu (default 20 %).
+
+        Oddelené od `high_profit_threshold_pct` (10 % prísnejšia čerstvosť) aj od
+        `favourite_disagreement_pp` (20 p.b. rozdiel implicitnej pravdepodobnosti).
+        """
+        return (
+            profit_pct is not None
+            and isinstance(profit_pct, (int, float))
+            and math.isfinite(profit_pct)
+            and float(profit_pct) >= self.high_roi_review_threshold_pct
+        )
+
     def as_dict(self) -> dict:
         return {
             "mode": self.mode,
@@ -158,6 +173,7 @@ class PrematchFreshnessPolicy:
             "publish_max_age_sec": self.publish_max_age_sec,
             "high_profit_publish_max_age_sec": self.high_profit_publish_max_age_sec,
             "high_profit_threshold_pct": self.high_profit_threshold_pct,
+            "high_roi_review_threshold_pct": self.high_roi_review_threshold_pct,
             "refresh_timeout_ms": self.refresh_timeout_ms,
             "favourite_disagreement_pp": self.favourite_disagreement_pp,
             "clock_ahead_sec": self.clock_ahead_sec,

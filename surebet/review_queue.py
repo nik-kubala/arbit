@@ -713,15 +713,25 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
         except (review_xlsx.UnsafeSpreadsheetError, ValueError) as exc:
             return 400, {"error": str(exc)}
 
+    def _post_ingest_evidence(body, _query, _headers=None):
+        if not isinstance(body, dict):
+            return 400, {"error": "json_object_required"}
+        bk = str(body.get("bookmaker") or "").strip()
+        items = body.get("items")
+        if not bk or not isinstance(items, list):
+            return 400, {"error": "bookmaker_and_items_required"}
+        src = str(body.get("source") or "prematch")
+        n = submit_adapter_review_evidence(queue, bk, items, source=src)
+        return 200, {"ok": True, "submitted": n, "stats": queue.stats()}
+
     reg.add_get("/api/review/ui.js", _get_ui_js)
     reg.add_get("/api/review/queue", _get_queue)
     reg.add_get("/api/review/export.xlsx", _get_export)
     reg.add_get("/api/identity/learning", _get_learning)
     reg.add_post("/api/review/submit", _post_submit)
+    reg.add_post("/api/review/ingest-evidence", _post_ingest_evidence)
     reg.add_post("/api/review/import/preview", _post_preview, raw_body=True)
     reg.add_post("/api/review/import/apply", _post_apply, raw_body=True)
-
-
 def submit_adapter_review_evidence(
     queue: ReviewQueue,
     bookmaker: str,
@@ -761,4 +771,44 @@ def submit_adapter_review_evidence(
             now=now,
         )
         submitted += 1
+    return submitted
+
+
+def sync_ops_review_evidence(
+    ops_snapshot: Mapping[str, Any] | None,
+    queue: ReviewQueue,
+    *,
+    now: float | None = None,
+) -> int:
+    """Extrahuje `market_review`/`review_evidence` z `OpsMonitor` snímky (Fortuna, Nike, Tipos, Gateway)
+    a uloží ich do spoločnej `ReviewQueue` bez akýchkoľvek dodatočných požiadaviek na stávkovky."""
+    if not isinstance(ops_snapshot, Mapping):
+        return 0
+    submitted = 0
+    seen_sources: set[tuple[str, str]] = set()
+    for ep in (ops_snapshot.get("ops") or ()):
+        if not isinstance(ep, Mapping) or not ep.get("ok"):
+            continue
+        name = str(ep.get("name") or "").strip().lower()
+        data = ep.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        # 1. Priamy status adaptéra (Fortuna, Tipos)
+        direct_items = data.get("market_review") or data.get("review_evidence")
+        if isinstance(direct_items, list) and direct_items and name:
+            if (name, "prematch") not in seen_sources:
+                seen_sources.add((name, "prematch"))
+                submitted += submit_adapter_review_evidence(queue, name, direct_items, source="prematch", now=now)
+        # 2. Gateway status.sites.<site> (Nike atď.)
+        sites = data.get("sites")
+        if isinstance(sites, Mapping):
+            for site, sdata in sites.items():
+                if not isinstance(sdata, Mapping):
+                    continue
+                items = sdata.get("market_review") or sdata.get("review_evidence")
+                if isinstance(items, list) and items:
+                    sk = str(site).strip().lower()
+                    if (sk, "prematch") not in seen_sources:
+                        seen_sources.add((sk, "prematch"))
+                        submitted += submit_adapter_review_evidence(queue, sk, items, source="prematch", now=now)
     return submitted

@@ -1,0 +1,541 @@
+"""Centralizovaná per-bookmaker proxy konfigurácia a fail-closed transport pre Python (C9).
+
+Každá stávkovka má nezávislú konfiguráciu proxy (`proxies.json` + oddelený súbor tajomstiev
+`proxy_secrets.json` s právami 0600). Prihlasovacie údaje nikdy nejdú do logov, diagnostiky,
+bežných API odpovedí ani do `proxies.json`.
+
+Bezpečnostné invarianty:
+- Zlyhanie alebo neplatná konfigurácia zapnutej proxy NIKDY nesmie potichu spadnúť na priame spojenie.
+- `session.trust_env = False` pri každom pripojení cez tento modul: prostredie (`HTTP_PROXY` atď.)
+  nesmie neúmyselne presmerovať iného bookmakera.
+- Test spojenia overuje iba TCP / handshake voči samotnej proxy (nikdy neposiela požiadavky na stávkovku).
+- Tipos zachováva `ACCESS-STOP` a ostatné ochrany prístupu bez automatickej rotácie IP/trás.
+"""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import os
+import re
+import socket
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import quote
+
+from ... import bookmaker_config
+
+SCHEMA = "surebet-proxies/1"
+ENV_PROXIES_FILE = "SUREBET_PROXIES_FILE"
+VALID_PROTOCOLS = ("http", "https", "socks5", "socks5h")
+DEFAULT_BOOKMAKERS = ("fortuna", "nike", "tipos")
+
+_CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
+
+
+class ProxyConfigError(RuntimeError):
+    """Neplatná alebo nepoužiteľná konfigurácia proxy – fail-closed."""
+
+
+def redact_proxy_text(text: str | None) -> str:
+    """Odstráni `user:pass@` z ľubovoľnej URL alebo chybovej správy pred logovaním/API."""
+    if not text:
+        return ""
+    return _CRED_URL_RE.sub(r"\1***@", str(text))
+
+
+def socks_available() -> bool:
+    """Či je v aktuálnom Python prostredí nainštalovaný `socks` (PySocks) pre SOCKS5."""
+    return importlib.util.find_spec("socks") is not None
+
+
+@dataclass(frozen=True)
+class ResolvedProxy:
+    bookmaker: str
+    enabled: bool = False
+    protocol: str = "http"
+    host: str | None = None
+    port: int | None = None
+    username: str | None = None
+    password: str | None = None
+    credentials_ref: str | None = None
+    source: str = "direct"                  # "proxies.json" | "bookmakers.json" | "direct"
+    error: str | None = None
+
+    @property
+    def effective_route(self) -> str:
+        if not self.enabled:
+            return "direct"
+        if self.error:
+            return f"blocked:{self.error}"
+        return f"{self.protocol}://{self.host}:{self.port}"
+
+    def proxy_url(self) -> str | None:
+        """Zostaví URL pre `requests.Session.proxies` (nikdy ju neloguj ani nevracaj do API)."""
+        if not self.enabled:
+            return None
+        if self.error:
+            raise ProxyConfigError(self.error)
+        if not self.host or not self.port:
+            raise ProxyConfigError("proxy_missing_host_or_port")
+        scheme = self.protocol
+        if scheme == "socks5":
+            # Remote DNS cez proxy (ochrana pred DNS leakom pri SOCKS5)
+            scheme = "socks5h"
+        if scheme in ("socks5", "socks5h") and not socks_available():
+            raise ProxyConfigError("socks5_unavailable_install_pysocks")
+        auth = ""
+        if self.username is not None and self.username != "":
+            u = quote(self.username, safe="")
+            p = quote(self.password or "", safe="")
+            auth = f"{u}:{p}@"
+        return f"{scheme}://{auth}{self.host}:{self.port}"
+
+    def public_dict(self) -> dict[str, Any]:
+        """Bezpečný pohľad pre API, diagnostiku a metriky – bez hesiel a používateľských mien."""
+        return {
+            "bookmaker": self.bookmaker,
+            "enabled": self.enabled,
+            "protocol": self.protocol if self.enabled else "direct",
+            "host": self.host if self.enabled else None,
+            "port": self.port if self.enabled else None,
+            "has_credentials": bool(self.username or self.password or self.credentials_ref),
+            "credentials_ref": self.credentials_ref,
+            "source": self.source,
+            "effective_route": self.effective_route,
+            "error": redact_proxy_text(self.error) or None,
+        }
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any], *, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        if mode is not None:
+            os.chmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        if mode is not None:
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_host_port(host: Any, port: Any) -> tuple[str, int]:
+    if not isinstance(host, str) or not host.strip():
+        raise ProxyConfigError("proxy_host_required")
+    h = host.strip()
+    if any(c in h for c in ("/", "@", " ", "\r", "\n", "\t")) or not _HOST_RE.match(h):
+        raise ProxyConfigError("proxy_host_invalid")
+    if isinstance(port, bool):
+        raise ProxyConfigError("proxy_port_invalid")
+    try:
+        p = int(port)
+    except (TypeError, ValueError) as e:
+        raise ProxyConfigError("proxy_port_invalid") from e
+    if not (1 <= p <= 65535):
+        raise ProxyConfigError("proxy_port_range")
+    return h, p
+
+
+def _resolve_secret(credentials_ref: str | None, secrets: dict[str, dict[str, str]]) -> tuple[str | None, str | None, str | None]:
+    """Vráti (username, password, error). Pri neexistujúcej referencii vráti chybu (fail-closed)."""
+    if not credentials_ref:
+        return None, None, None
+    ref = str(credentials_ref).strip()
+    if ref.startswith("env:"):
+        env_key = ref[4:].strip()
+        raw = os.environ.get(env_key, "")
+        if not raw:
+            return None, None, f"missing_proxy_secret:{ref}"
+        user, sep, pwd = raw.partition(":")
+        return (user, pwd, None) if sep else (user, "", None)
+    rec = secrets.get(ref)
+    if isinstance(rec, dict) and rec.get("username") is not None:
+        return str(rec.get("username") or ""), str(rec.get("password") or ""), None
+    env_fallback = os.environ.get(f"SUREBET_PROXY_CRED_{re.sub(r'[^A-Za-z0-9_]', '_', ref).upper()}")
+    if env_fallback:
+        user, sep, pwd = env_fallback.partition(":")
+        return (user, pwd, None) if sep else (user, "", None)
+    return None, None, f"missing_proxy_secret:{ref}"
+
+
+def test_proxy_connection(spec: ResolvedProxy, *, timeout: float = 5.0,
+                          probe_fn: Callable[[ResolvedProxy, float], dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Overí dosiahnuteľnosť a protokolový handshake samotnej proxy bez akéhokoľvek volania stávkovky."""
+    if probe_fn is not None:
+        res = dict(probe_fn(spec, timeout))
+        if res.get("error"):
+            res["error"] = redact_proxy_text(str(res["error"]))
+        return res
+    started = time.monotonic()
+    if not spec.enabled:
+        return {
+            "ok": True,
+            "latency_ms": 0.0,
+            "effective_route": "direct",
+            "status": "direct",
+            "error": None,
+            "tested_at": time.time(),
+        }
+    if spec.error:
+        return {
+            "ok": False,
+            "latency_ms": 0.0,
+            "effective_route": spec.effective_route,
+            "status": "config_error",
+            "error": redact_proxy_text(spec.error),
+            "tested_at": time.time(),
+        }
+    if spec.protocol in ("socks5", "socks5h") and not socks_available():
+        return {
+            "ok": False,
+            "latency_ms": 0.0,
+            "effective_route": "blocked:socks5_unavailable_install_pysocks",
+            "status": "unsupported_protocol",
+            "error": "socks5_unavailable_install_pysocks",
+            "tested_at": time.time(),
+        }
+    try:
+        with socket.create_connection((str(spec.host), int(spec.port)), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            if spec.protocol in ("socks5", "socks5h"):
+                # SOCKS5 greeting: version 5, 1 or 2 methods (0x00 no-auth, 0x02 user/pass)
+                methods = b"\x00\x02" if spec.username else b"\x00"
+                sock.sendall(bytes([5, len(methods)]) + methods)
+                resp = sock.recv(2)
+                if len(resp) < 2 or resp[0] != 5:
+                    raise OSError("invalid_socks5_greeting")
+                if resp[1] == 0xFF:
+                    raise OSError("socks5_auth_method_rejected")
+                if resp[1] == 0x02:
+                    u = (spec.username or "").encode("utf-8")
+                    p = (spec.password or "").encode("utf-8")
+                    sock.sendall(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
+                    auth_resp = sock.recv(2)
+                    if len(auth_resp) < 2 or auth_resp[1] != 0:
+                        raise OSError("socks5_auth_failed")
+            else:
+                # HTTP/HTTPS proxy: pasívny OPTIONS/CONNECT bez cielenia stávkovky; TCP + validná HTTP odpoveď alebo TCP spojenie stačí
+                hdrs = ["OPTIONS * HTTP/1.1", f"Host: {spec.host}:{spec.port}"]
+                if spec.username:
+                    tok = base64.b64encode(f"{spec.username}:{spec.password or ''}".encode("utf-8")).decode("ascii")
+                    hdrs.append(f"Proxy-Authorization: Basic {tok}")
+                hdrs.append("Connection: close")
+                sock.sendall(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
+                first = sock.recv(64)
+                if first.startswith(b"HTTP/") and b" 407 " in first.split(b"\r\n", 1)[0]:
+                    raise OSError("proxy_auth_required_407")
+        latency = round((time.monotonic() - started) * 1000.0, 1)
+        return {
+            "ok": True,
+            "latency_ms": latency,
+            "effective_route": spec.effective_route,
+            "status": "connected",
+            "error": None,
+            "tested_at": time.time(),
+        }
+    except OSError as e:
+        latency = round((time.monotonic() - started) * 1000.0, 1)
+        return {
+            "ok": False,
+            "latency_ms": latency,
+            "effective_route": f"failed:{spec.protocol}://{spec.host}:{spec.port}",
+            "status": "unreachable",
+            "error": redact_proxy_text(f"{type(e).__name__}: {e}"),
+            "tested_at": time.time(),
+        }
+
+
+def apply_proxy_to_session(session, spec: ResolvedProxy | None) -> str:
+    """Aplikuje `ResolvedProxy` na `requests.Session` fail-closed. Vráti `effective_route`."""
+    # Vždy vypni ambientné HTTP_PROXY/HTTPS_PROXY, aby jedna stávkovka neovplyvnila druhú.
+    session.trust_env = False
+    if spec is None or not spec.enabled:
+        session.proxies = {}
+        return "direct"
+    url = spec.proxy_url()
+    session.proxies = {"http": url, "https": url}
+    return spec.effective_route
+
+
+class ProxyConfigStore:
+    """Centrálne úložisko per-bookmaker proxy konfigurácie pre Inspector aj kolektory."""
+
+    def __init__(self, path: str | Path, *, secrets_path: str | Path | None = None,
+                 budgets_path: str | Path | None = None,
+                 probe_fn: Callable[[ResolvedProxy, float], dict[str, Any]] | None = None):
+        self.path = Path(path)
+        self.secrets_path = Path(secrets_path) if secrets_path is not None else self.path.with_name("proxy_secrets.json")
+        self._budgets_path = budgets_path
+        self._probe_fn = probe_fn
+        self._lock = threading.Lock()
+
+    def _load_public(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"schema": SCHEMA, "bookmakers": {}}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"schema": SCHEMA, "bookmakers": {}}
+        if not isinstance(raw, dict):
+            return {"schema": SCHEMA, "bookmakers": {}}
+        books = raw.get("bookmakers")
+        return {"schema": SCHEMA, "bookmakers": dict(books) if isinstance(books, dict) else {}}
+
+    def _load_secrets(self) -> dict[str, dict[str, str]]:
+        if not self.secrets_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.secrets_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, str]] = {}
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                out[str(k)] = {"username": str(v.get("username") or ""), "password": str(v.get("password") or "")}
+        return out
+
+    def _budgets(self) -> dict[str, bookmaker_config.SourceAuthorization]:
+        try:
+            return bookmaker_config.load_source_budgets(self._budgets_path)
+        except Exception:
+            return {}
+
+    def resolve(self, bookmaker: str) -> ResolvedProxy:
+        key = str(bookmaker or "").strip().lower()
+        with self._lock:
+            pub = self._load_public()["bookmakers"].get(key)
+            secrets = self._load_secrets()
+        if not isinstance(pub, dict) or not pub.get("enabled"):
+            return ResolvedProxy(bookmaker=key, enabled=False, source="direct")
+        proto = str(pub.get("protocol") or "http").strip().lower()
+        if proto not in VALID_PROTOCOLS:
+            return ResolvedProxy(bookmaker=key, enabled=True, protocol=proto,
+                                 source="proxies.json", error=f"invalid_protocol:{proto}")
+        try:
+            host, port = _validate_host_port(pub.get("host"), pub.get("port"))
+        except ProxyConfigError as e:
+            return ResolvedProxy(bookmaker=key, enabled=True, protocol=proto,
+                                 source="proxies.json", error=str(e))
+        cred_ref = pub.get("credentials_ref")
+        user, pwd, err = _resolve_secret(cred_ref, secrets)
+        if err is None and proto in ("socks5", "socks5h") and not socks_available():
+            err = "socks5_unavailable_install_pysocks"
+        return ResolvedProxy(
+            bookmaker=key,
+            enabled=True,
+            protocol=proto,
+            host=host,
+            port=port,
+            username=user,
+            password=pwd,
+            credentials_ref=str(cred_ref) if cred_ref else None,
+            source="proxies.json",
+            error=err,
+        )
+
+    def save(self, bookmaker: str, payload: dict[str, Any]) -> dict[str, Any]:
+        key = str(bookmaker or "").strip().lower()
+        if not key or not re.match(r"^[a-z0-9_-]{2,32}$", key):
+            raise ProxyConfigError("invalid_bookmaker_key")
+        enabled = bool(payload.get("enabled"))
+        proto = str(payload.get("protocol") or "http").strip().lower()
+        if enabled and proto not in VALID_PROTOCOLS:
+            raise ProxyConfigError(f"invalid_protocol:{proto}")
+        host, port = (None, None)
+        if enabled:
+            host, port = _validate_host_port(payload.get("host"), payload.get("port"))
+        with self._lock:
+            doc = self._load_public()
+            secrets = self._load_secrets()
+            prev = doc["bookmakers"].get(key) or {}
+            cred_ref = prev.get("credentials_ref")
+            clear_creds = bool(payload.get("clear_credentials"))
+            has_new_user = "username" in payload and payload.get("username") not in (None, "")
+            has_new_pass = "password" in payload and payload.get("password") not in (None, "")
+            if clear_creds:
+                if cred_ref:
+                    secrets.pop(str(cred_ref), None)
+                cred_ref = None
+            elif has_new_user or has_new_pass:
+                cred_ref = f"proxy:{key}"
+                prev_sec = secrets.get(cred_ref, {})
+                secrets[cred_ref] = {
+                    "username": str(payload.get("username")) if has_new_user else str(prev_sec.get("username") or ""),
+                    "password": str(payload.get("password")) if has_new_pass else str(prev_sec.get("password") or ""),
+                }
+            elif payload.get("credentials_ref"):
+                cred_ref = str(payload["credentials_ref"]).strip()
+            entry = {
+                "enabled": enabled,
+                "protocol": proto if enabled else "http",
+                "host": host,
+                "port": port,
+                "has_credentials": bool(cred_ref),
+                "credentials_ref": cred_ref,
+                "updated_at": time.time(),
+                "last_test": prev.get("last_test") if (prev.get("host") == host and prev.get("port") == port and prev.get("protocol") == proto and prev.get("enabled") == enabled) else None,
+            }
+            doc["bookmakers"][key] = entry
+            _atomic_write_json(self.secrets_path, secrets, mode=0o600)
+            _atomic_write_json(self.path, doc, mode=0o644)
+        return self.view_one(key)
+
+    def test(self, bookmaker: str, payload: dict[str, Any] | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
+        key = str(bookmaker or "").strip().lower()
+        if payload:
+            # Test s neuloženými alebo práve zadanými údajmi bez ukladania hesiel do logov
+            enabled = bool(payload.get("enabled", True))
+            proto = str(payload.get("protocol") or "http").strip().lower()
+            err = None
+            host, port = None, None
+            if enabled:
+                if proto not in VALID_PROTOCOLS:
+                    err = f"invalid_protocol:{proto}"
+                else:
+                    try:
+                        host, port = _validate_host_port(payload.get("host"), payload.get("port"))
+                    except ProxyConfigError as e:
+                        err = str(e)
+            with self._lock:
+                secrets = self._load_secrets()
+                prev = self._load_public()["bookmakers"].get(key) or {}
+            user = payload.get("username") or None
+            pwd = payload.get("password") or None
+            if user is None and prev.get("credentials_ref"):
+                u2, p2, e2 = _resolve_secret(prev.get("credentials_ref"), secrets)
+                user, pwd = u2, p2
+                if err is None and e2 is not None:
+                    err = e2
+            spec = ResolvedProxy(bookmaker=key, enabled=enabled, protocol=proto, host=host, port=port,
+                                 username=user, password=pwd, credentials_ref=prev.get("credentials_ref"),
+                                 source="preview", error=err)
+        else:
+            spec = self.resolve(key)
+        res = test_proxy_connection(spec, timeout=timeout, probe_fn=self._probe_fn)
+        if not payload:
+            with self._lock:
+                doc = self._load_public()
+                entry = doc["bookmakers"].setdefault(key, {"enabled": False, "protocol": "http", "host": None, "port": None})
+                entry["last_test"] = res
+                _atomic_write_json(self.path, doc, mode=0o644)
+        return {"bookmaker": key, "test": res, "config": self.view_one(key)}
+
+    def view_one(self, bookmaker: str) -> dict[str, Any]:
+        key = str(bookmaker or "").strip().lower()
+        spec = self.resolve(key)
+        with self._lock:
+            pub = self._load_public()["bookmakers"].get(key) or {}
+        auth = self._budgets().get(key)
+        return {
+            **spec.public_dict(),
+            "bookmaker_name": auth.bookmaker if auth else key.capitalize(),
+            "updated_at": pub.get("updated_at"),
+            "last_test": pub.get("last_test"),
+            "active_restriction": auth.active_restriction if auth else None,
+            "proxy_authorization_kind": auth.proxy_authorization_kind if auth else None,
+            "proxy_authorization_note": auth.proxy_authorization_note if auth else "",
+            "socks5_supported": socks_available(),
+        }
+
+    def view_all(self, bookmakers: tuple[str, ...] = DEFAULT_BOOKMAKERS) -> dict[str, Any]:
+        with self._lock:
+            stored = list(self._load_public()["bookmakers"].keys())
+        keys = list(dict.fromkeys([*bookmakers, *stored]))
+        return {
+            "schema": SCHEMA,
+            "config_path": str(self.path),
+            "socks5_supported": socks_available(),
+            "bookmakers": [self.view_one(k) for k in keys],
+        }
+
+
+def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_config.BookmakerEffectiveConfig | None = None,
+                                proxies_file: str | Path | None = None) -> ResolvedProxy:
+    """Vyhodnotí proxy pre jedného bookmakera.
+
+    Priorita:
+      1. Centrálny `proxies.json` (`proxies_file` alebo `SUREBET_PROXIES_FILE`), ak pre bookmakera existuje zapnutý záznam.
+      2. `bookmaker_cfg.proxy` z `surebet-bookmakers-config/1` (`bookmakers.json`), ak `mode != 'direct'`.
+      3. `direct`.
+    """
+    key = str(bookmaker or "").strip().lower()
+    pf = proxies_file or os.environ.get(ENV_PROXIES_FILE)
+    if pf:
+        store = ProxyConfigStore(pf)
+        spec = store.resolve(key)
+        if spec.enabled or spec.error:
+            return spec
+    if bookmaker_cfg is not None and bookmaker_cfg.proxy.mode != "direct":
+        ps = bookmaker_cfg.proxy
+        secrets: dict[str, dict[str, str]] = {}
+        if pf:
+            secrets = ProxyConfigStore(pf)._load_secrets()
+        user, pwd, err = _resolve_secret(ps.credentials_ref, secrets)
+        if err is None and ps.mode in ("socks5", "socks5h") and not socks_available():
+            err = "socks5_unavailable_install_pysocks"
+        return ResolvedProxy(
+            bookmaker=key,
+            enabled=True,
+            protocol=ps.mode,
+            host=ps.host,
+            port=ps.port,
+            username=user,
+            password=pwd,
+            credentials_ref=ps.credentials_ref,
+            source="bookmakers.json",
+            error=err,
+        )
+    return ResolvedProxy(bookmaker=key, enabled=False, source="direct")
+
+
+def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
+    """Registruje Inspector HTTP API pre per-bookmaker proxy konfiguráciu (`/api/proxies*`)."""
+
+    def _list(q, _headers):
+        return 200, store.view_all()
+
+    def _save(payload, q, _headers):
+        if not isinstance(payload, dict):
+            return 400, {"error": "json"}
+        bk = str(payload.get("bookmaker") or q.get("bk") or "").strip().lower()
+        if not bk:
+            return 400, {"error": "bookmaker_required"}
+        try:
+            rec = store.save(bk, payload)
+        except ProxyConfigError as e:
+            return 400, {"error": str(e)}
+        return 200, {"ok": True, "bookmaker": bk, "config": rec, "all": store.view_all()}
+
+    def _test(payload, q, _headers):
+        if not isinstance(payload, dict):
+            return 400, {"error": "json"}
+        bk = str(payload.get("bookmaker") or q.get("bk") or "").strip().lower()
+        if not bk:
+            return 400, {"error": "bookmaker_required"}
+        preview = payload if any(k in payload for k in ("host", "port", "protocol", "enabled")) else None
+        out = store.test(bk, preview)
+        return 200, {"ok": bool(out["test"].get("ok")), **out}
+
+    routes.add_get("/api/proxies", _list)
+    routes.add_post("/api/proxies/save", _save)
+    routes.add_post("/api/proxies/test", _test)

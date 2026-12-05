@@ -1,0 +1,80 @@
+// Offline konformné testy pre per-bookmaker fail-closed proxy v Node/CDP (`proxy.mjs`).
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  resolveSiteProxy,
+  createIsolatedContextTarget,
+  attachProxyAuth,
+  redactProxyText,
+} from './proxy.mjs';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-proxy-test-'));
+const proxiesPath = path.join(tmp, 'proxies.json');
+const secretsPath = path.join(tmp, 'proxy_secrets.json');
+fs.writeFileSync(proxiesPath, JSON.stringify({
+  bookmakers: {
+    nike: {enabled: true, protocol: 'http', host: '127.0.0.1', port: 8888, credentials_ref: 'nike'},
+    fortuna: {enabled: false, protocol: 'http', host: '', port: null},
+  },
+}));
+fs.writeFileSync(secretsPath, JSON.stringify({nike: {username: 'u_nike', password: 'super_secret_pw'}}));
+
+// 1. Nezávislé rozlíšenie per-site (nike má proxy, fortuna ostáva direct)
+const nikeSpec = resolveSiteProxy('nike', {proxiesFile: proxiesPath});
+assert.equal(nikeSpec.enabled, true);
+assert.equal(nikeSpec.chromeProxyServer, 'http://127.0.0.1:8888');
+assert.equal(nikeSpec.effectiveRoute, 'http://127.0.0.1:8888');
+assert.equal(nikeSpec.username, 'u_nike');
+assert.equal(nikeSpec.password, 'super_secret_pw');
+const fortSpec = resolveSiteProxy('fortuna', {proxiesFile: proxiesPath});
+assert.equal(fortSpec.enabled, false);
+assert.equal(fortSpec.effectiveRoute, 'direct');
+
+// 2. Izolovaný BrowserContext v CDP: neposiela proxyServer pri direct, posiela pri enabled
+const calls = [];
+const fakeSession = {
+  async send(method, params) {
+    calls.push({method, params});
+    if (method === 'Target.createBrowserContext') return {browserContextId: 'ctx-nike-1'};
+    if (method === 'Target.createTarget') return {targetId: 'tgt-nike-1'};
+    return {};
+  },
+};
+const created = await createIsolatedContextTarget(fakeSession, nikeSpec, {background: true});
+assert.equal(created.browserContextId, 'ctx-nike-1');
+assert.equal(created.targetId, 'tgt-nike-1');
+assert.equal(calls[0].method, 'Target.createBrowserContext');
+assert.equal(calls[0].params.proxyServer, 'http://127.0.0.1:8888');
+assert.equal(calls[0].params.proxyBypassList, '<-loopback>');
+assert.equal(calls[1].method, 'Target.createTarget');
+assert.equal(calls[1].params.browserContextId, 'ctx-nike-1');
+
+// 3. Fail-closed: ak createBrowserContext zlyhá, vyhodí chybu a NIKDY nespadne na priamy Target.createTarget
+const failSession = {
+  async send(method) {
+    if (method === 'Target.createBrowserContext') throw new Error('proxy_context_refused');
+    throw new Error('must_not_be_called');
+  },
+};
+await assert.rejects(() => createIsolatedContextTarget(failSession, nikeSpec), /proxy_context_refused/);
+
+// 4. CDP Fetch.authRequired bez logovania hesla
+const authEvents = {};
+const authSent = [];
+const fakeTab = {
+  async send(method, params) { authSent.push({method, params}); return {}; },
+  on(evt, fn) { authEvents[evt] = fn; },
+};
+await attachProxyAuth(fakeTab, nikeSpec);
+assert.equal(authSent[0].method, 'Fetch.enable');
+await authEvents['Fetch.authRequired']({requestId: 'r1', authChallenge: {source: 'Proxy'}});
+assert.equal(authSent[1].method, 'Fetch.continueWithAuth');
+assert.equal(authSent[1].params.authChallengeResponse.username, 'u_nike');
+assert.equal(authSent[1].params.authChallengeResponse.password, 'super_secret_pw');
+
+// 5. Redigovanie
+assert.equal(redactProxyText('http://u_nike:super_secret_pw@127.0.0.1:8888').includes('super_secret_pw'), false);
+fs.rmSync(tmp, {recursive: true, force: true});
+console.log('test-proxy.mjs: OK (5 scenarios)');

@@ -21,18 +21,18 @@ import time
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
 
-from .. import config, consistency, match_profiles
+from .. import config, consistency, match_profiles, settlement
 from ..arbitrage import classify_opportunities
 from ..ingestion import deeplink
 from ..incremental_match import MatchMemo
 from ..matcher import current_cohort, resolve_verified
-from ..match_store import evidence_snapshot
+from ..match_store import MatchStore, evidence_snapshot
 from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
 from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
-
+from .revalidator import ArbRevalidator
 log = logging.getLogger("surebet.inspector")
 SCAN_SEC = 2.0
 KEEP_INVALID_SEC = 600.0
@@ -235,8 +235,16 @@ class Lane:
         if self.key == "A" and search.overlap_producer is not None:
             try:
                 verified_events = [ev for r in comp.resolved.values() for ev in r.confirmed]
-                diag_cands = [g for p in comp.plans.values() for g in p.groups]
-                active_sbs = [sb for sbs in comp.sbs.values() for sb in sbs]
+                diag_cands = []
+                for live_flag, p in comp.plans.items():
+                    ph = inp.phases.get(live_flag)
+                    nat = {ev.id: ev for events in (ph.exports if ph is not None else ()) for ev in events}
+                    for members, pairs in p.groups:
+                        evs = [nat[m] for m in members if m in nat]
+                        if len(evs) >= 2:
+                            sc = min((float(getattr(pr, "score", 0.0) or 0.0) for pr in pairs), default=0.0)
+                            diag_cands.append(_DiagOverlapGroup(events=evs, score=sc))
+                active_sbs = [sb for sb, _live, _max_age, _diag in comp.found]
                 search.overlap_producer.build_and_publish(
                     verified_events=verified_events,
                     diagnostic_candidates=diag_cands,
@@ -246,6 +254,13 @@ class Lane:
                 )
             except Exception:
                 log.warning("publikovanie overlap snapshotu zlyhalo", exc_info=True)
+        if self.key == "A" and search.revalidator is not None:
+            search.revalidator.prune(current)
+            for key in current:
+                opp_row = self.opps.get(key)
+                active_tuple = self._active.get(key)
+                if opp_row is not None and not opp_row.get("live") and active_tuple is not None:
+                    search.revalidator.trigger(opp_row, active_tuple[0], now=now)
         return changes
 
     def _prune(self, now: float) -> None:
@@ -296,9 +311,15 @@ class Lane:
     def view(self, running: bool) -> list[dict]:
         opps = []
         for row in sorted(self.opps.values(), key=lambda o: (o["state"] != "active", -o["profit"])):
+            reval = self.search.revalidator.state_for(row["key"]) if self.search.revalidator is not None else None
+            reval_invalid = bool(reval and reval.get("status") == "invalidated")
             verified = running and row["state"] == "active" and row["identity_verified"]
-            actionable = verified and row["settlement"] == "verified" and row["klass"] == "confirmed"
+            actionable = verified and row["settlement"] == "verified" and row["klass"] == "confirmed" and not reval_invalid
             view = dict(row, identity_verified=verified, actionable=actionable)
+            if reval is not None:
+                view["revalidation"] = reval
+                if reval.get("confirmed_profit") is not None:
+                    view["confirmed_profit"] = reval["confirmed_profit"]
             if not verified and not row["identity_provisional"]:
                 view["match_confidence"] = {"score": None, "pairs": []}
             if not actionable:
@@ -329,11 +350,22 @@ class Lane:
         return opps
 
 
+@dataclass(slots=True)
+class _DiagOverlapGroup:
+    events: list
+    score: float = 0.0
+
 class ArbSearch:
     def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None,
-                 overlap_producer=None):
+                 overlap_producer=None, revalidator=None, review_queue=None, registry_path: str | None = None):
         self.hub, self._clock, self.interval = hub, clock, interval
         self.overlap_producer = overlap_producer
+        self.review_queue = review_queue
+        self.registry_path = registry_path or config.MATCH_STORE_FILE
+        self.revalidator = revalidator if revalidator is not None else ArbRevalidator(
+            hub, clock=clock, review_queue=review_queue, auto_enabled=True,
+        )
+        self._last_ops_review_sync = 0.0
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._wake = threading.Event()
@@ -656,6 +688,13 @@ class ArbSearch:
     def run_once(self) -> float:
         """Jeden vstup: A vždy, potom B (ak je zapnuté a stráž dovolí). Vráti čas strávený tieňom."""
         inp = self._input()
+        if self.review_queue is not None and (inp.now - self._last_ops_review_sync) >= 60.0:
+            self._last_ops_review_sync = inp.now
+            try:
+                from ..review_queue import sync_ops_review_evidence
+                sync_ops_review_evidence(self.hub.ops_view(), self.review_queue, now=inp.now)
+            except Exception:
+                log.debug("synchronizácia review_evidence z ops zlyhala", exc_info=True)
         if self.compare.run is None:           # run_once bez start() (testy, offline replay) má tiež štatistiky
             self._begin_run(self.profiles.snapshot(), inp.now)
         run_id = self.compare.run["id"]        # vstup rozpracovaný cez hranicu behu sa nezapočíta
@@ -782,8 +821,31 @@ class ArbSearch:
         ev = sb.event
         sems = [l["semantics"] for l in legs if l["semantics"]]
         anom = consistency.evaluate_price_anomalies(sb, now=now)
+        # 3-stavová kompatibilita vyhodnotenia: compatible | unknown | incompatible
+        st_code, st_risks = settlement.settlement_status(
+            sb.market, ev.sport, [l.get("family") or l["bookmaker"] for l in legs],
+        )
+        risk_text = "; ".join(settlement.RISKS.get(r, r) for r in st_risks)
+        if sb.settlement == "verified" or st_code == settlement.VERIFIED:
+            settlement_status = "compatible"
+            settlement_warning = None
+            settlement_warning_reason = None
+        elif sb.settlement == "incompatible" or st_code == settlement.INCOMPATIBLE:
+            settlement_status = "incompatible"
+            settlement_warning = "Confirmed incompatible settlement rules"
+            settlement_warning_reason = risk_text or "nekompatibilné pravidlá vyhodnotenia"
+        else:
+            settlement_status = "unknown"
+            settlement_warning = "Potentially incompatible settlement rules"
+            settlement_warning_reason = risk_text or "kompatibilita vyhodnotenia medzi stávkovkami zatiaľ nie je overená"
+        reval_state = self.revalidator.state_for(sb.key) if self.revalidator is not None else {"status": "detected"}
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "settlement": sb.settlement, "klass": sb.klass,
+                "settlement_status": settlement_status,
+                "settlement_warning": settlement_warning,
+                "settlement_warning_reason": settlement_warning_reason,
+                "high_roi_review": bool(anom.requires_review),
+                "revalidation": reval_state,
                 "identity_provisional": diagnostic, "match_confidence": rating,
                 "identity_valid_until": sb.identity_valid_until,
                 "pending_recheck": anom.requires_recheck,
@@ -798,6 +860,145 @@ class ArbSearch:
                 "equivalence": {"engine_key": sb.market,
                                 "period_scope": sorted({f"{x['period']}/{x['scope']}" for x in sems}),
                                 "verified": len(sems) == len(legs)}}
+
+    def revalidate_opportunity(self, opp_key: str, *, force: bool = True) -> dict:
+        """Manuálna alebo API revalidácia konkrétnej príležitosti (synchrónne vráti prepočítaný výsledok)."""
+        with self._lock:
+            opp = None
+            sb = None
+            for lane in self.lanes.values():
+                if opp_key in lane.opps:
+                    opp = dict(lane.opps[opp_key], legs=[dict(l) for l in lane.opps[opp_key]["legs"]])
+                    active_tuple = lane._active.get(opp_key)
+                    sb = active_tuple[0] if active_tuple is not None else None
+                    break
+        if opp is None:
+            raise KeyError("opportunity_not_found")
+        res = self.revalidator.revalidate_sync(opp, sb, force=force)
+        return {"ok": True, "key": opp_key, "revalidation": res}
+
+    def report_incorrect_match(self, opp_key: str, *, author: str = "operator", reason: str = "") -> dict:
+        """Operátorská akcia 'Incorrect match' priamo z príležitosti v Inspectore.
+
+        Zachová presnú príležitosť aj natívne eventy, zapíše trvalé zamietnutie páru (`override`
+        `scope='pair', verdict='different'`) bez narušenia nesúvisiacich mapovaní, zaradí prípad
+        do Review Queue a okamžite zneplatní aktívnu príležitosť v Inspectore.
+        """
+        now = self._clock()
+        with self._lock:
+            opp = None
+            for lane in self.lanes.values():
+                if opp_key in lane.opps:
+                    opp = dict(lane.opps[opp_key], legs=[dict(l) for l in lane.opps[opp_key]["legs"]])
+                    break
+        if opp is None:
+            raise KeyError("opportunity_not_found")
+
+        native_events = []
+        event_ids: list[str] = []
+        for leg in opp["legs"]:
+            bk, src, fid, mid = leg.get("bookmaker"), leg.get("source"), leg.get("fixture"), leg.get("market_id")
+            cur = self.hub.current_fixture(bk, src, fid, now, market_id=mid) if (bk and src and fid) else None
+            fx = cur[0] if cur else None
+            eid = f"{bk}:{fid}" if (bk and fid) else ""
+            if eid:
+                event_ids.append(eid)
+            native_events.append({
+                "bookmaker": bk,
+                "source": src,
+                "native_event_id": fid,
+                "event_id": eid,
+                "home": fx.home if fx else opp["event"].get("home"),
+                "away": fx.away if fx else opp["event"].get("away"),
+                "competition": fx.competition if fx else opp["event"].get("league"),
+                "sport": fx.sport if fx else opp["event"].get("sport"),
+                "start_at": fx.start if fx else opp["event"].get("start"),
+                "market_id": mid,
+                "selection_id": leg.get("selection_id"),
+                "market_name": leg.get("market_name"),
+                "selection_name": leg.get("selection_name"),
+                "price": leg.get("price"),
+                "updated": leg.get("updated"),
+                "refs": dict(fx.refs) if (fx and fx.refs) else {},
+            })
+
+        unique_eids = sorted(set(event_ids))
+        if len(unique_eids) < 2:
+            raise ValueError("insufficient_native_events")
+        pair_key = "|".join(unique_eids)
+        note = (reason or "").strip() or "operator_incorrect_match"
+
+        # 1. Trvalé zamietnutie iba tohto konkrétneho páru (neovplyvní nesúvisiace mapovania)
+        override_recorded = False
+        try:
+            store = MatchStore(self.registry_path, panel=True)
+            try:
+                store.add_override("pair", pair_key, "different", author=author, reason=note)
+                override_recorded = True
+            finally:
+                store.close()
+        except Exception:
+            log.warning("zápis pair override pre %s zlyhal", pair_key, exc_info=True)
+
+        # 2. Záznam do jednotnej Review Queue pre audit a XLSX pracovný tok
+        review_id = None
+        if self.review_queue is not None:
+            rec = self.review_queue.submit(
+                category="identity",
+                entity_type="event_match",
+                bookmaker="+".join(sorted({str(l.get("bookmaker") or "") for l in opp["legs"]})),
+                source="inspector_incorrect_match",
+                sport=str(opp["event"].get("sport") or ""),
+                competition=str(opp["event"].get("league") or ""),
+                native_identifiers={
+                    "opportunity_key": opp_key,
+                    "pair_key": pair_key,
+                    "market": opp.get("market"),
+                    "events": native_events,
+                },
+                raw_labels={
+                    "event": f"{opp['event'].get('home', '')} vs {opp['event'].get('away', '')}".strip(),
+                    "market": opp.get("label") or opp.get("market"),
+                    "legs": [
+                        f"{e['bookmaker']}: {e['home']} vs {e['away']} ({e['competition']})"
+                        for e in native_events
+                    ],
+                },
+                reason=f"operator_incorrect_match: {note}",
+                existing_evidence={
+                    "match_confidence": opp.get("match_confidence"),
+                    "identity_verified": opp.get("identity_verified"),
+                    "settlement": opp.get("settlement"),
+                    "profit": opp.get("profit"),
+                    "override_recorded": override_recorded,
+                    "operator_reason": note,
+                },
+                fixture_example={"opportunity": opp, "native_events": native_events, "reported_at": now},
+                impact_score=95.0,
+                dedup_key=f"incorrect_match|{pair_key}",
+                now=now,
+            )
+            review_id = rec.get("proposal_id") if isinstance(rec, dict) else None
+        # 3. Okamžité zneplatnenie príležitosti v aktívnych dráhach Inspectora
+        changes = []
+        with self._lock:
+            for lkey, lane in self.lanes.items():
+                row = lane.opps.get(opp_key)
+                if row is not None and row.get("state") == "active":
+                    row.update(state="invalid", invalid_at=now, identity_verified=False,
+                               reason=f"operator_incorrect_match: {note}")
+                    lane._active.pop(opp_key, None)
+                    changes.append((lkey, row))
+        self._finish(changes, None)
+
+        return {
+            "ok": True,
+            "key": opp_key,
+            "pair_key": pair_key,
+            "override_recorded": override_recorded,
+            "review_id": review_id,
+            "native_events": native_events,
+        }
     def _why(self, opp: dict, now: float) -> str:
         """Prečo predtým platná príležitosť zmizla – podľa aktuálneho stavu nôh v store a trackeri."""
         for leg in opp["legs"]:
@@ -881,6 +1082,7 @@ class ArbSearch:
                              "scanner": self.consistency(state, now),
                              "shadow_running": lane_b is not None and self.running},
                 "guard": self.guard.view(),
+                "revalidator": self.revalidator.stats() if self.revalidator is not None else None,
                 "history": self.history.stats() if self.history is not None else None,
                 "config": {"min_profit": config.MIN_PROFIT, "live_min_profit": config.LIVE_MIN_PROFIT,
                            "stake": config.TOTAL_STAKE, "round_to": config.STAKE_ROUND,

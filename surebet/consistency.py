@@ -108,6 +108,7 @@ DEFAULT_KICKOFF_ANOMALY_SEC = 1800.0
 class PriceAnomalyReport:
     """Výsledok zdieľanej cenovej validácie pre jednu arbitrážnu príležitosť."""
     requires_recheck: bool
+    requires_review: bool = False
     reasons: tuple[str, ...] = ()
     diagnosis: str = "none"
     max_prob_diff_pp: float = 0.0
@@ -120,6 +121,7 @@ class PriceAnomalyReport:
     def to_dict(self) -> dict:
         return {
             "requires_recheck": self.requires_recheck,
+            "requires_review": self.requires_review,
             "reasons": list(self.reasons),
             "diagnosis": self.diagnosis,
             "max_prob_diff_pp": round(self.max_prob_diff_pp, 2),
@@ -373,6 +375,12 @@ def evaluate_price_anomalies(
         reasons.append("high_profit_recheck")
         details["profit_pct"] = round(float(sb.profit_pct), 4)
         details["high_profit_threshold_pct"] = pol.high_profit_threshold_pct
+    # 4b. Vysoké ROI >= 20 % -> zostáva viditeľné, ale automaticky ide do Review Queue a dodatočnej revalidácie
+    # (oddelené od 10 % high_profit_recheck aj od 20 p.b. favourite_disagreement)
+    if not sb.event.live and pol.requires_high_roi_review(sb.profit_pct):
+        reasons.append("high_roi_review")
+        details["profit_pct"] = round(float(sb.profit_pct), 4)
+        details["high_roi_review_threshold_pct"] = pol.high_roi_review_threshold_pct
 
     # 5. Materiálny rozdiel výkopu medzi členmi skupiny
     proof = sb.event.identity_proof
@@ -405,13 +413,20 @@ def evaluate_price_anomalies(
         diagnosis = "cross_line_anomaly"
     elif "kickoff_discrepancy" in reasons:
         diagnosis = "kickoff_discrepancy"
+    elif "high_roi_review" in reasons:
+        diagnosis = "high_roi_review"
     elif "high_profit_recheck" in reasons:
         diagnosis = "high_profit_recheck"
     else:
         diagnosis = "none"
 
+    requires_review = any(
+        r in ("high_roi_review", "suspected_shifted_line", "self_ladder_break")
+        for r in reasons
+    )
     return PriceAnomalyReport(
         requires_recheck=bool(reasons),
+        requires_review=requires_review,
         reasons=tuple(reasons),
         diagnosis=diagnosis,
         max_prob_diff_pp=max_pp,

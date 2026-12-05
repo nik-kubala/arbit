@@ -18,7 +18,7 @@ import {createQueue} from './queue.mjs';
 import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
 import {rateDisabled} from './adaptive-rate.mjs';
-
+import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
 const VERSION = 'cdp-1.10.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // Všetky zapisované súbory idú do SUREBET_DATA_DIR (na serveri mimo priečinka programu); bez nej ako doteraz vedľa programu.
@@ -277,31 +277,47 @@ let tabLock = Promise.resolve();
 function locked(fn) { const p = tabLock.then(fn); tabLock = p.catch(() => {}); return p; }
 const ownTab = name => locked(() => ownTabRaw(name));
 const recycleTab = (name, old) => locked(() => recycleTabRaw(name, old));
+function siteKeyForTab(name) {
+  return ['fast', 'lists', 'detail3', 'detail4'].includes(name) ? 'bet365' : String(name || '').toLowerCase();
+}
 async function ownTabRaw(name) {
   let st = {};
-  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
+  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
+  const proxySpec = resolveSiteProxy(siteKeyForTab(name));
+  if (proxySpec.enabled && proxySpec.error) {
+    throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
+  }
   const tabs = await listTabs(cfg.base);
-  let t = tabs.find(x => x.id === (st.tabs || {})[name]);
+  const savedRoute = (st.routes || {})[name] || 'direct';
+  let t = savedRoute === proxySpec.effectiveRoute ? tabs.find(x => x.id === (st.tabs || {})[name]) : null;
   if (!t) {
-    t = await newWindowTab(cfg.base);
+    t = await newWindowTab(cfg.base, false, proxySpec);
     st.tabs = {...(st.tabs || {}), [name]: t.id};
+    st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
     fs.writeFileSync(STATE, JSON.stringify(st));
   }
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
+  await attachProxyAuth(tab.s, proxySpec);
   return metered(name, tab);
 }
 // Výmena karty za novú (uvoľnenie pamäte): najprv nové okno na pozadí, až potom sa staré zatvorí – Chrome nikdy neostane
-// bez okna automatu. Prihlásenie ostáva (rovnaký profil).
+// bez okna automatu. Prihlásenie ostáva (rovnaký profil), proxy kontext ostáva izolovaný pre stávkovku.
 async function recycleTabRaw(name, old) {
   let st = {};
-  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
+  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
+  const proxySpec = resolveSiteProxy(siteKeyForTab(name));
+  if (proxySpec.enabled && proxySpec.error) {
+    throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
+  }
   const oldId = (st.tabs || {})[name];
-  const t = await newWindowTab(cfg.base, true);
+  const t = await newWindowTab(cfg.base, true, proxySpec);
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
+  await attachProxyAuth(tab.s, proxySpec);
   await metered(name, tab);
   st.tabs = {...(st.tabs || {}), [name]: t.id};
+  st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
   fs.writeFileSync(STATE, JSON.stringify(st));
   try { old.s.close(); } catch (_) {}
   if (oldId && oldId !== t.id) await closeTab(cfg.base, oldId).catch(() => {});

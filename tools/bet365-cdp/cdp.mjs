@@ -1,5 +1,7 @@
 // Malý klient Chrome DevTools Protocol bez závislostí (Node 22+: vstavané fetch a WebSocket).
 // Pripája sa LEN na Chrome, ktorý si používateľ sám spustil s ladiacim portom na 127.0.0.1.
+import {createIsolatedContextTarget} from './proxy.mjs';
+
 export async function version(base) {
   const r = await fetch(base + '/json/version');
   if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -18,22 +20,27 @@ export async function newTab(base, url = 'about:blank') {
 
 // Vlastná karta vo VLASTNOM okne (ako doterajší automat): karta na pozadí iného okna sa v Chrome nevykresľuje spoľahlivo.
 // background = okno sa otvorí na pozadí (výmena karty počas behu nesmie používateľovi brať okno, v ktorom práve pracuje).
-export async function newWindowTab(base, background = false) {
+export async function newWindowTab(base, background = false, proxySpec = null) {
+  const useProxy = Boolean(proxySpec && proxySpec.enabled);
   try {
     const s = await new Session((await version(base)).webSocketDebuggerUrl).open();
     try {
-      const {targetId} = await s.send('Target.createTarget', {url: 'about:blank', newWindow: true, background});
+      const {targetId, browserContextId, effectiveRoute} = await createIsolatedContextTarget(s, proxySpec, {background});
       try {
         const {windowId} = await s.send('Browser.getWindowForTarget', {targetId});
         await s.send('Browser.setWindowBounds', {windowId, bounds: {width: 1000, height: 850}});
       } catch (_) {}
       for (let i = 0; i < 20; i++) {
         const t = (await listTabs(base)).find(x => x.id === targetId);
-        if (t) return t;
+        if (t) return {...t, browserContextId, effectiveRoute};
         await new Promise(r => setTimeout(r, 200));
       }
+      if (useProxy) throw new Error('Proxy karta sa nenašla v zozname kariet (fail-closed)');
     } finally { s.close(); }
-  } catch (_) {}
+  } catch (e) {
+    // Ak má bookmaker zapnutú proxy, NIKDY nespadni na priamu kartu (`newTab(base)`).
+    if (useProxy) throw e;
+  }
   return newTab(base);
 }
 export async function closeTab(base, id) {

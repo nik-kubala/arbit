@@ -19,11 +19,14 @@ import sys
 import threading
 
 from .. import config
+from ..ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigStore, register_proxy_routes
 from ..match_profiles import ProfileStore
 from ..review_queue import ReviewQueue, register_review_routes
 from .arb import ArbSearch
 from .arb_history import ArbHistory
+from .outages import OutageMonitor, register_outage_routes
 from .overlap_export import OverlapProducer, register_overlap_route
+from .revalidator import ArbRevalidator
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB
 from .fleet import MAX_LANES, MAX_STREAMS, Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
@@ -31,7 +34,6 @@ from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
 from .ops import OpsMonitor, parse_ops, parse_ops_files, redact_url
 from .server import RouteRegistry, make_server
-
 
 def _interrupt(*_):
     raise KeyboardInterrupt
@@ -140,8 +142,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="atómový výstupný súbor pre surebet-overlap/1 (predvolene v --history-dir/overlap.json)")
     ap.add_argument("--review-db", default=None, metavar="SÚBOR",
                     help="SQLite databáza pre jednotnú 3-kategóriovú Review Queue")
+    ap.add_argument("--proxies-file", default=None, metavar="SÚBOR",
+                    help="centrálny súbor per-bookmaker proxy konfigurácie (predvolene --history-dir/proxies.json)")
     a = ap.parse_args(args)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.only_export:
         endpoints = [Endpoint(u.rstrip("/"), "--export", config.INGEST_REMOTE_TOKEN) for u in dict.fromkeys(a.export)]
         enabled = {}
@@ -164,13 +167,21 @@ def main(argv: list[str] | None = None) -> int:
     overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
     overlap = OverlapProducer(output_path=overlap_path)
     review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
-    review_q = ReviewQueue(review_db, registry_path=config.MATCH_REGISTRY_FILE)
-    arb = ArbSearch(hub, profiles=profiles, history=arb_history, overlap_producer=overlap)
+    review_q = ReviewQueue(review_db, registry_path=config.MATCH_STORE_FILE)
+    revalidator = ArbRevalidator(hub, review_queue=review_q)
+    arb = ArbSearch(hub, profiles=profiles, history=arb_history, overlap_producer=overlap,
+                    revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE)
     hub.processing_extra = arb.resource_summary
+    proxies_path = a.proxies_file or os.environ.get(ENV_PROXIES_FILE) or os.path.join(a.history_dir, "proxies.json")
+    proxy_store = ProxyConfigStore(proxies_path)
+    outage_mon = OutageMonitor(hub, state_path=os.path.join(a.history_dir, "outage_incidents.json"))
     routes = RouteRegistry()
     register_overlap_route(routes, overlap)
-    register_review_routes(routes, review_q, registry_path=config.MATCH_REGISTRY_FILE)
+    register_review_routes(routes, review_q, registry_path=config.MATCH_STORE_FILE)
+    register_proxy_routes(routes, proxy_store)
+    register_outage_routes(routes, outage_mon)
     server = make_server(hub, arb, a.host, a.port, routes=routes)
+    ingest = None
     if not a.no_ingest:
         pf = ProducersFile(a.producers)
         fleet = Fleet(hub, pf, state_path=os.path.join(a.history_dir, "servers.json"),
@@ -212,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
         arb.stop()
+        revalidator.close()
         arb_history.close()
         ops.stop()
         hub.close()                     # dopíše rozpracovanú históriu na disk

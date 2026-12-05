@@ -293,8 +293,8 @@ class FortunaAdapter(Adapter):
                 "deep_link": self.deep_link_capabilities().as_dict(),
                 "freshness_policy": self._freshness.as_dict(),
                 "proxy": self._proxy.redacted_dict(),
+                "market_review": self.review_evidence(limit=40),
                 "config": self._effective_config.as_redacted_dict() if self._effective_config is not None else None}
-    # ------------------------------------------------------------------ PRE-MATCH
     def _prematch_status(self, now: float) -> dict:
         status = self._engine.status(now)
         self._ready = self._ready or (status.get("coverage") or {}).get("first_complete_sec") is not None
@@ -552,6 +552,8 @@ def build(*, bookmaker_config: BookmakerEffectiveConfig | None = None,
     if bcfg is None or bcfg.overlap_enabled:
         overlap = default_overlap_consumer(path=overlap_path)
 
+    from ...ingestion.transport.proxy import resolve_proxy_for_bookmaker
+    resolved_proxy = resolve_proxy_for_bookmaker("fortuna", bookmaker_cfg=bcfg)
     rate_meta = {}
     if use_central and bcfg is not None:
         rate_meta = {
@@ -566,6 +568,7 @@ def build(*, bookmaker_config: BookmakerEffectiveConfig | None = None,
                        rate_hard_max_rps=hard,
                        rate_window_sec=window_sec,
                        rate_state=config.FORTUNA_RATE_STATE,
+                       proxy=resolved_proxy,
                        **rate_meta)
     engine = PrematchEngine(
         http,

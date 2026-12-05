@@ -1110,13 +1110,15 @@ class TiposAdapter(Adapter):
                 "scheduler": dict(self._scheduler_stats),
                 "capacity": self._last_capacity,
                 "proxy": proxy_info,
+                "market_review": mapping.collect_review_evidence(
+                    [st.fixture for st in self._prematch_state.values()], max_groups=40,
+                ),
                 "capabilities": self.capabilities().as_dict(),
                 "deep_link_capabilities": self.deep_link_capabilities().as_dict(),
                 "sports": len(self._sports), "game_types": len(self._games),
                 "fixtures": {"prematch": len(self._items["prematch"]), "live": len(self._list)},
                 "hub": hub, "http": self.client.stats(),
             }
-
     # ------------------------------------------------------------------ stav a pokrytie (pod zámkom)
     def _down(self) -> Health | None:
         if self._is_access_stopped():
@@ -1233,6 +1235,9 @@ def build(*, overlap_path: str | None = None) -> TiposAdapter:
     if eff is None or eff.overlap_enabled:
         overlap = default_overlap_consumer(path=overlap_path)
 
+    from ...ingestion.transport.proxy import resolve_proxy_for_bookmaker
+    resolved_proxy = resolve_proxy_for_bookmaker("tipos", bookmaker_cfg=eff if use_central else None)
+
     def http(lane: str, timeout: float) -> PoliteHTTP:
         live = lane == "live"
         return PoliteHTTP(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
@@ -1245,6 +1250,7 @@ def build(*, overlap_path: str | None = None) -> TiposAdapter:
                           rate_window_sec=(config.TIPOS_LIVE_RATE_WINDOW_SEC if live
                                            else (eff.adaptive_window_sec if use_central else config.TIPOS_RATE_WINDOW_SEC)),
                           rate_state=config.TIPOS_RATE_STATE,
+                          proxy=resolved_proxy,
                           **({} if live else rate_meta))
 
     live_http = http("live", 10) if config.TIPOS_LIVE_SEC > 0 else None

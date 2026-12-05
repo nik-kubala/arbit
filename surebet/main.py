@@ -1097,18 +1097,28 @@ def reverify_candidates(
     return verified_out, diagnostics
 
 
+_INGEST_VERIFY_COOLDOWN: dict[tuple[str, str], tuple[float, float | None]] = {}
+
+
 def _verify_ingest(surebets: list, recompute) -> list:
     """Prematch, stávkovky z BOOKMAKERS: vzdialené zápasy adaptér obnovuje zriedka. Zápasy so surebetom na chvíľu
-    uprednostní (boost). Pred odoslaním surebetu s kurzom starším ako INGEST_VERIFY_AGE_SEC (alebo podľa
-    Wave 0 PrematchFreshnessPolicy pri zapnutom unified režime) si adaptér zápas znovu overí u stávkovky
-    (C4 `runner.refresh(RefreshRequest)` alebo legacy `runner.refreshed()`), vymení kurzy a prepočíta surebety."""
-    from .ingestion import runtime
+    uprednostní (boost). Pred odoslaním surebetu vyhodnotí cenové anomálie (vrátane ROI >= 20 %) a politiku
+    čerstvosti, vyžiada cielené potvrdenie cez C4 `runner.refresh(RefreshRequest)` (deduplikované, bez
+    zdvojeného `runner.refreshed()` a s cooldown ochranou proti slučkám), vymení kurzy a prepočíta surebety."""
+    from . import consistency, publication
+    from .ingestion import bridge, runtime
+    from .ingestion.freshness import PrematchFreshnessPolicy
+    from .ingestion.refresh import RefreshRequest, STATUS_FRESH_ENOUGH, STATUS_NOT_FOUND, STATUS_REFRESHED
+
     if not surebets or not config.BOOKMAKERS:
         return surebets
     now = time.time()
+    policy = PrematchFreshnessPolicy()
     boost: dict[str, set] = {}
     todo, seen = [], set()
     for sb in sorted(surebets, key=lambda x: -x.profit_pct):
+        anom = consistency.evaluate_price_anomalies(sb, now=now, policy=policy)
+        force_fresh = bool(anom.requires_recheck)
         for leg in sb.legs:
             runner = runtime.find(leg.bookmaker)
             fid = runner and next((q.ref for outs in sb.event.markets.values() for qs in outs.values() for q in qs
@@ -1116,20 +1126,27 @@ def _verify_ingest(surebets: list, recompute) -> list:
             if not fid:
                 continue
             boost.setdefault(leg.bookmaker, set()).add(fid)
-            if (sb.event.id, leg.bookmaker) in seen or len(todo) >= config.INGEST_VERIFY_MAX \
-                    or not config.INGEST_VERIFY_AGE_SEC \
-                    or (leg.updated and now - leg.updated < config.INGEST_VERIFY_AGE_SEC):
+            dedup_key = (leg.bookmaker, fid)
+            if dedup_key in seen or len(todo) >= config.INGEST_VERIFY_MAX:
                 continue
-            seen.add((sb.event.id, leg.bookmaker))
-            todo.append((sb, sb.event, leg, fid, runner))
+            age = (now - leg.updated) if leg.updated else None
+            if not config.INGEST_VERIFY_AGE_SEC:
+                continue
+            # Práve potvrdený kurz (< 5 s) netreba okamžite dopytovať znova; bez anomálie platí INGEST_VERIFY_AGE_SEC
+            if age is not None and age < (5.0 if force_fresh else config.INGEST_VERIFY_AGE_SEC):
+                continue
+            # Ochrana proti revalidačnej slučke: rovnaký (book, fid, leg.updated) sa neopakovane nežiada v cooldowne
+            prev = _INGEST_VERIFY_COOLDOWN.get(dedup_key)
+            if prev is not None and (now - prev[0]) < 15.0 and prev[1] == leg.updated:
+                continue
+            seen.add(dedup_key)
+            todo.append((sb, sb.event, leg, fid, runner, force_fresh, anom.reasons))
     for book, ids in boost.items():
         runtime.find(book).adapter.boost(ids)
     changed = 0
-    for sb, ev, leg, fid, runner in todo:
+    for sb, ev, leg, fid, runner, force_fresh, anomaly_reasons in todo:
         book = leg.bookmaker
         if hasattr(runner, "refresh"):
-            from . import publication
-            from .ingestion.refresh import RefreshRequest, STATUS_FRESH_ENOUGH, STATUS_REFRESHED
             nf = publication.native_fields(leg)
             req = RefreshRequest(
                 candidate_id=f"{ev.id}|{sb.market}",
@@ -1137,19 +1154,23 @@ def _verify_ingest(surebets: list, recompute) -> list:
                 fixture_id=fid,
                 market_ids=(nf["market_id"],) if nf.get("market_id") else (),
                 selection_ids=(nf["selection_id"],) if nf.get("selection_id") else (),
-                reason="pre_publish_verify",
-                deadline_ms=4000,
+                reason="anomaly_recheck" if force_fresh else "pre_publish_verify",
+                deadline_ms=policy.refresh_timeout_ms,
+                max_confirmed_age_sec=policy.publish_age_limit(sb.profit_pct),
+                force_fresh=True,
+                anomaly_reasons=tuple(anomaly_reasons),
             )
             res = runner.refresh(req)
-            if getattr(res, "status", None) in (STATUS_REFRESHED, STATUS_FRESH_ENOUGH):
-                ok, fresh = runner.refreshed(fid) if hasattr(runner, "refreshed") else (False, None)
-                if ok and fresh is not None:
-                    _replace_quotes(ev, fresh, book)
-                    changed += 1
+            if getattr(res, "status", None) in (STATUS_REFRESHED, STATUS_FRESH_ENOUGH, STATUS_NOT_FOUND):
+                fresh = bridge.one(runner.store, book, fid, False, runner.store.now())
+                _replace_quotes(ev, fresh, book)
+                _INGEST_VERIFY_COOLDOWN[(book, fid)] = (now, getattr(res, "fixture_confirmed_at", None))
+                changed += 1
         else:
             ok, fresh = runner.refreshed(fid)
             if ok:                      # neúspešné overenie: kurzy ostanú staré a odoslanie zablokuje vek
                 _replace_quotes(ev, fresh, book)
+                _INGEST_VERIFY_COOLDOWN[(book, fid)] = (now, now)
                 changed += 1
     if todo:
         log.info("Overenie adaptérov: %d/%d zápasov s čerstvými trhmi", changed, len(todo))

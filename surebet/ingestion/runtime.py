@@ -16,6 +16,15 @@ from pathlib import Path
 from .. import providers as _providers   # legacy UNMAPPED počítadlá do ingest_status.json (WP3.4/K6)
 from . import bridge, coverage, locks, registry
 from .adapter import Adapter
+from .refresh import (
+    RefreshCoordinator,
+    RefreshRequest,
+    RefreshResult,
+    STATUS_ERROR,
+    STATUS_NOT_FOUND,
+    STATUS_REFRESHED,
+    call_adapter_refresh,
+)
 from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
@@ -42,6 +51,7 @@ class Runner:
         self._started = False
         self._worker: threading.Thread | None = None   # prebiehajúci zber na pozadí (vzdialený adaptér)
         self._worker_lock = threading.Lock()
+        self._refresh_coord = RefreshCoordinator(clock=store.now)
 
     def pump(self) -> None:
         """Prenesie pripravené dávky do store; pri strate kontinuity vyžiada od adaptéra snapshot
@@ -114,6 +124,52 @@ class Runner:
             return False, None
         self.pump()
         return True, bridge.one(self.store, self.adapter.info.bookmaker, fixture_id, live, self.store.now())
+
+    def refresh(self, req: RefreshRequest) -> RefreshResult:
+        """C4 cielená revalidácia cez lokálny alebo vzdialený adaptér bez zdvojeného dotazu."""
+        remote_fn = getattr(self.adapter, "refresh_request", None)
+        if callable(remote_fn):
+            res = remote_fn(req)
+            if res.ok:
+                self.pump()
+            return res
+
+        def _get_current():
+            for v in self.store.sources(self.adapter.info.bookmaker, self.store.now()):
+                if v.usable:
+                    for fx in v.fixtures:
+                        if fx.id == req.fixture_id:
+                            return fx
+            return None
+
+        def _get_source_state():
+            sources = self.store.sources(self.adapter.info.bookmaker, self.store.now())
+            if not sources:
+                return "HEALTHY", True
+            usable = any(v.usable for v in sources)
+            state = "HEALTHY" if usable else (sources[0].state or "STALE").upper()
+            return state, usable
+
+        def _perform(r: RefreshRequest):
+            out = call_adapter_refresh(self.adapter, r)
+            if isinstance(out, RefreshResult):
+                if out.ok or out.status == STATUS_NOT_FOUND:
+                    self.pump()
+                return out.status, _get_current(), out.error
+            if not out:
+                return STATUS_ERROR, _get_current(), "adapter_refresh_failed"
+            self.pump()
+            fx = _get_current()
+            if fx is None:
+                return STATUS_NOT_FOUND, None, "fixture_not_found_after_refresh"
+            return STATUS_REFRESHED, fx, None
+
+        return self._refresh_coord.execute(
+            req,
+            get_current=_get_current,
+            get_source_state=_get_source_state,
+            perform_refresh=_perform,
+        )
 
     def status(self, now: float) -> dict:
         info = self.adapter.info

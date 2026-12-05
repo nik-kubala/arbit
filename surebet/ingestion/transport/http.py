@@ -45,8 +45,8 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from ...providers import RateLimiter
+from . import proxy as _proxy
 from .rate import AdaptiveRate
-
 log = logging.getLogger(__name__)
 CHUNK = 64 * 1024
 RECOVER_AFTER = 20            # po koľkých úspechoch po sebe sa adaptívny interval zmenší
@@ -208,18 +208,34 @@ class PoliteHTTP:
                  redirects: bool = True,
                  rate_authorization_kind: str | None = None,
                  rate_operator_desired_max_rps: float | None = None,
-                 rate_technical_max_rps: float | None = None):
+                 rate_technical_max_rps: float | None = None,
+                 proxy: _proxy.ResolvedProxy | None = None):
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
         self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx = brána prístupu, fail closed
         self.max_in_flight = max(1, int(max_in_flight))
         self.max_bytes, self.adaptive = max_bytes, adaptive
         self.max_interval = max(max_interval, min_interval)
+        if proxy is None and os.environ.get(_proxy.ENV_PROXIES_FILE):
+            proxy = _proxy.resolve_proxy_for_bookmaker(name)
+        self._proxy: _proxy.ResolvedProxy = proxy if proxy is not None else _proxy.ResolvedProxy(bookmaker=name)
+        self._proxy_error: str | None = None
         if session is None:
             session = requests.Session()
             adapter = HTTPAdapter(pool_connections=2, pool_maxsize=self.max_in_flight, pool_block=True)
             session.mount("https://", adapter)
             session.mount("http://", adapter)
+            try:
+                _proxy.apply_proxy_to_session(session, self._proxy)
+            except _proxy.ProxyConfigError as e:
+                self._proxy_error = str(e)
+                session.trust_env = False
+                session.proxies = {}
+        elif self._proxy.enabled:
+            try:
+                _proxy.apply_proxy_to_session(session, self._proxy)
+            except _proxy.ProxyConfigError as e:
+                self._proxy_error = str(e)
         self.session = session
         self.session.headers.update(headers)
         self.clock = clock
@@ -381,9 +397,9 @@ class PoliteHTTP:
                 "pause_reason": self.pause_reason, "terminal": self._terminal,
                 "last_ok_at": self.last_ok_at or None, "last_error": self.last_error,
                 "consecutive_failures": self._fails, "bytes_wire": self.bytes_wire, "bytes_body": self.bytes_body,
+                "proxy": {**self._proxy.public_dict(), **({"error": self._proxy_error} if self._proxy_error else {})},
                 "adaptive_rate": self.rate.snapshot({"pending": self._pending, "overdue": self._overdue}),
                 "metrics": self.metrics(), "traffic": self.traffic()}
-
     def traffic(self) -> dict:
         """Kumulatívne počítadlá prenosu od vzniku inštancie (`epoch`); Inspector z nich počíta prírastky."""
         with self._lock:
@@ -431,6 +447,9 @@ class PoliteHTTP:
 
     def _request(self, endpoint: str, send) -> Result:
         now = self.clock()
+        if self._proxy_error is not None:
+            self.last_error = f"proxy_config_error: {_proxy.redact_proxy_text(self._proxy_error)}"
+            return Result(False, error="proxy_config_error", started_at=now, finished_at=now)
         if self._access_stopped():
             return Result(False, error="blocked", started_at=now, finished_at=now)
         if now < self.paused_until or self.rate.paused():
@@ -460,12 +479,18 @@ class PoliteHTTP:
     def _send(self, send, endpoint: str, started: float, kind: str, demand: bool) -> Result:
         try:
             r = send()
+        except requests.exceptions.ProxyError as e:
+            self._count_traffic(endpoint, None, None, False, 0)
+            # Fail-closed: zlyhaná proxy NIKDY nespadne na priame spojenie; prihlasovacie údaje redigujeme.
+            return self._fail(endpoint, None, "proxy_error", started,
+                              _proxy.redact_proxy_text(f"{type(e).__name__}: {e}"), kind=kind, demand=demand)
         except requests.Timeout:
             self._count_traffic(endpoint, None, None, False, 0)
             return self._fail(endpoint, None, "timeout", started, kind=kind, demand=demand)
         except requests.RequestException as e:
             self._count_traffic(endpoint, None, None, False, 0)
-            return self._fail(endpoint, None, "connection", started, type(e).__name__, kind=kind, demand=demand)
+            return self._fail(endpoint, None, "connection", started,
+                              _proxy.redact_proxy_text(type(e).__name__), kind=kind, demand=demand)
         meter, res = _meter(r), None
         try:
             res = self._handle(r, endpoint, started, kind, demand)

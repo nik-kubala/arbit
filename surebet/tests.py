@@ -1384,8 +1384,10 @@ def run():
     # Wave 2A krížová integrácia všetkých 4 workstreamov nad zdieľanými kontraktmi
     from .wave2a_integration_tests import run as run_wave2a_integration
     run_wave2a_integration()
+    # Wave 2B end-to-end revalidácia, Incorrect match + XLSX, 3-stavový settlement, ROI>=20%, proxy, výpadky
+    from .wave2b_integration_tests import run as run_wave2b_integration
+    run_wave2b_integration()
     print("Všetky testy prešli ✅")
-
 
 if __name__ == "__main__":
     run()

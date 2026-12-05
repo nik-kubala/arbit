@@ -23,6 +23,7 @@ STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
          "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
          "/review.js": ("review.js", "text/javascript; charset=utf-8"),
+         "/proxy.js": ("proxy.js", "text/javascript; charset=utf-8"),
          "/app.css": ("app.css", "text/css; charset=utf-8")}
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 SSE_WAIT_SEC = 15.0
@@ -261,6 +262,23 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                         return self._json(400, {"error": "lanes"})
                     n = arb.clear_history(sorted(set(lanes)))
                     return self._json(200, {"ok": True, "deleted": n, "state": arb.state()})
+                if path == "/api/arb/revalidate":
+                    opp_key = str(body.get("key") or "").strip()
+                    if not opp_key:
+                        return self._json(400, {"error": "key_required"})
+                    force = bool(body.get("force", True))
+                    out = arb.revalidate_opportunity(opp_key, force=force)
+                    return self._json(200, {**out, "state": arb.state()})
+                if path == "/api/arb/incorrect-match":
+                    opp_key = str(body.get("key") or "").strip()
+                    if not opp_key:
+                        return self._json(400, {"error": "key_required"})
+                    reason = str(body.get("reason") or "")
+                    author = str(body.get("author") or "operator")
+                    out = arb.report_incorrect_match(opp_key, author=author, reason=reason)
+                    return self._json(200, {**out, "state": arb.state()})
+            except KeyError as e:
+                return self._json(404, {"error": str(e.args[0]) if e.args else "not_found"})
             except (TypeError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             except OSError as e:

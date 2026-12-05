@@ -1367,7 +1367,14 @@ def observe_cross_book_events(
     if len(flat) < 2:
         return {"observations": 0, "candidates": 0, "promoted": 0, "quarantined": 0, "conflicts": []}
 
-    # Krok 1: Zozbieraj nezávislé pozorovania zo zdieľaných auditovaných kotiev (anchor-backed)
+    # Krok 0: Načítaj aktívne manuálne zamietnutia párov (verdict='different'), aby automatické učenie
+    # nikdy okamžite neobnovilo operátorom nahlásený chybný zápas, pričom nesúvisiace mapovania ostávajú.
+    denied_pairs: set[str] = set()
+    try:
+        ev_snap = evidence_snapshot(path=path, now=t)
+        denied_pairs = set(ev_snap.denied)
+    except Exception:
+        denied_pairs = set()
     by_anchor: dict[tuple[bool, str, str], list[Event]] = {}
     for ev in flat:
         scope = ev.identity_source
@@ -1411,6 +1418,9 @@ def observe_cross_book_events(
         aligned: list[tuple[Event, str]] = [(founder, "same")]
         ok_group = True
         for other in elist[1:]:
+            if "|".join(sorted((founder.id, other.id))) in denied_pairs:
+                ok_group = False
+                break
             other_sig = _id.fixture_evidence(other, empty_ev)
             if other_sig is None:
                 ok_group = False
@@ -1425,7 +1435,6 @@ def observe_cross_book_events(
             aligned.append((other, ori))
         if not ok_group:
             continue
-        # Kanonický identifikátor účastníka pre túto kotvu = stabilný kľúč z normalizovaných mien v kohorte
         side_names: list[list[str]] = [[], []]
         for e, ori in aligned:
             h, a = (e.away, e.home) if ori == "swapped" else (e.home, e.away)
@@ -1492,9 +1501,10 @@ def observe_cross_book_events(
                 bb, sb = b.identity_source
                 if ba == bb or fa == _sf.upstream_feed_family(bb):
                     continue
+                if "|".join(sorted((a.id, b.id))) in denied_pairs:
+                    continue
                 if abs(a.start.timestamp() - b.start.timestamp()) > 300.0:
                     continue
-                # Esport titul nesmie chýbať alebo kolidovať
                 if sport == "esports":
                     ga = a.esport_game or _id.esport_game(a.league)
                     gb = b.esport_game or _id.esport_game(b.league)

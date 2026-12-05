@@ -166,7 +166,7 @@ async function post(path, body) {
 
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review" || p[0] === "proxy") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
@@ -186,13 +186,14 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "review") {
+  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "review" || r.view === "proxy") {
     closeStream();
     if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
     else if (r.view === "ops") renderOpsView();
     else if (r.view === "quality") renderQualityView();
     else if (r.view === "review") { if (typeof window.renderReviewView === "function") window.renderReviewView(); }
+    else if (r.view === "proxy") { if (typeof window.renderProxyView === "function") window.renderProxyView(); }
     else {
       if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
       loadOdds();
@@ -246,7 +247,7 @@ function bookState(b) { return b ? b.state : "waiting"; }
 function renderTabs() {
   const el = $("#tabs");
   const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["review", "Identita & Review"]]
+  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["review", "Identita & Review"], ["proxy", "Proxy"]]
     .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
   const html = fixed + S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
@@ -2487,22 +2488,39 @@ function oppCard(o, a, n, opened, laneTag) {
         <td class="num mono">${Number.isFinite(k) ? `${k > 0 ? "+" : ""}${esc(k)} s` : "–"}</td>
         <td>${sup || '<span class="dim">–</span>'}</td><td>${miss || '<span class="dim">–</span>'}</td></tr>`;
     };
+    const rv = o.revalidation || { status: "detected" };
+    const rvStatus = rv.status || "detected";
+    const rvTag = rvStatus === "confirmed"
+      ? `<span class="tag ok" title="Čerstvo overené kurzy (${esc(rv.reason || "confirmed")})">potvrdená${rv.confirmed_profit != null ? ` (${Number(rv.confirmed_profit).toFixed(2)} %)` : ""}</span>`
+      : rvStatus === "refreshing"
+        ? `<span class="tag warn" title="Prebieha prioritné overenie kurzov u stávkoviek">overuje sa…</span>`
+        : rvStatus === "invalidated"
+          ? `<span class="tag bad" title="Revalidácia neprešla: ${esc(rv.reason || "invalidated")}">zneplatnená${rv.reason ? ` (${esc(rv.reason)})` : ""}</span>`
+          : `<span class="tag stale" title="Príležitosť zistená, čaká na potvrdenie kurzov">detekovaná</span>`;
+    const settStatus = o.settlement_status || (o.settlement === "verified" ? "compatible" : o.settlement === "incompatible" ? "incompatible" : "unknown");
+    const settBanner = settStatus === "unknown"
+      ? `<div class="banner warn" style="margin:0 14px 8px">${I.warn}<div><b>Potentially incompatible settlement rules</b>${o.settlement_warning_reason ? ` — ${esc(o.settlement_warning_reason)}` : ""}</div></div>`
+      : settStatus === "incompatible"
+        ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div><b>Confirmed incompatible settlement rules</b> (neakčná)${o.settlement_warning_reason ? ` — ${esc(o.settlement_warning_reason)}` : ""}</div></div>`
+        : "";
     return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${verified ? `data-proof-until="${Number(o.identity_valid_until)}"` : ""}>
       <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>${laneTag}
         <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b> <span class="mono dim">${esc(o.market)}</span></div></div>
+        ${rvTag}
         <span class="tag ${verified ? "ok" : "stale"}" title="Overenie identity je nezávislé od vyhodnotenia a čerstvosti kurzov.">${verified ? "zhoda zápasu overená" : "zhoda zápasu neoverená"}</span>
         ${o.state !== "active" ? `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>` : stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
         ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
+        ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
         ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reason_codes || []).join(", "))}">${o.pending_recheck ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
         <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span>
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
+      ${settBanner}
       ${o.state !== "active" ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div>${esc(o.reason || "")}</div></div>` : ""}
       <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th>Akcia</th></tr>
       ${o.legs.map((l) => {
         const eventLink = l.event_link ? httpUrl(l.event_link) : null;
         const dl = l.deep_link || null;
-        const rawDlUrl = dl ? (dl.betslip_url || dl.best_navigation_url || dl.market_url || dl.event_url) : null;
         const dlUrl = (actionable && rawDlUrl) ? httpUrl(rawDlUrl) : null;
         const dlLabel = dl && dl.betslip_url ? "Tiket" : dl && dl.market_url ? "Trh" : "Zápas";
         const dlLim = (dl && Array.isArray(dl.limitations) && dl.limitations.length) ? dl.limitations.join(", ") : "deep_link_unavailable";
@@ -2526,8 +2544,11 @@ function oppCard(o, a, n, opened, laneTag) {
       <div class="opp-f"><span class="tag ok">rovnaký kľúč scannera: ${esc(o.equivalence.engine_key)}</span>
         <span>obdobie/rozsah: <span class="mono">${esc(o.equivalence.period_scope.join(", ") || "–")}</span></span>
         <span>${o.equivalence.verified ? "všetky nohy majú význam z pravidiel semantics.py" : '<span class="down">niektorá noha bez dohľadaného významu</span>'}</span>
-        <span class="tag ${o.settlement === "verified" ? "ok" : "warn"}">${o.settlement === "verified" ? "vyhodnotenie overené" : o.settlement === "incompatible" ? "vyhodnotenie nekompatibilné" : "matematická príležitosť · vyhodnotenie neoverené"}</span>
-        <span>${actionable ? `vklad ${esc(o.stake)} · ` : ""}zmien marže ${o.changes}</span></div></div>`;
+        <span class="tag ${settStatus === "compatible" ? "ok" : settStatus === "incompatible" ? "bad" : "warn"}">${settStatus === "compatible" ? "vyhodnotenie overené" : settStatus === "incompatible" ? "vyhodnotenie nekompatibilné" : "vyhodnotenie neoverené"}</span>
+        <span>${actionable ? `vklad ${esc(o.stake)} · ` : ""}zmien marže ${o.changes}</span>
+        <span class="spacer"></span>
+        <button class="btn" data-reval-opp="${esc(o.key)}" title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>
+        <button class="btn" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Incorrect match</button></div></div>`;
 }
 
 // ------------------------------------------------------------------ hodiny a obnovy
@@ -2539,11 +2560,35 @@ function setConn(cls, text) {
 }
 
 // Aj pri uspatom časovači rozhoduje o kliku aktuálny deadline, nie posledné vykreslenie.
-document.addEventListener("click", e => {
+document.addEventListener("click", async e => {
   const row = e.target.closest?.("#arblist a.btn[target='_blank']")?.closest("[data-proof-until]");
-  if (row && !(+row.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); }
+  if (row && !(+row.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); return; }
+  const revalBtn = e.target.closest?.("[data-reval-opp]");
+  if (revalBtn) {
+    const key = revalBtn.getAttribute("data-reval-opp");
+    revalBtn.disabled = true;
+    revalBtn.textContent = "Overuje sa…";
+    try {
+      const res = await post("/api/arb/revalidate", { key, force: true });
+      if (res.data && res.data.state) { S.arb = res.data.state; renderArbBody(); }
+    } finally {
+      revalBtn.disabled = false;
+    }
+    return;
+  }
+  const badBtn = e.target.closest?.("[data-incorrect-match]");
+  if (badBtn) {
+    const key = badBtn.getAttribute("data-incorrect-match");
+    const reason = window.prompt("Voliteľný dôvod pre Incorrect match (prípad sa uloží do Review Queue a zablokuje opätovné spárovanie):", "") || "";
+    badBtn.disabled = true;
+    try {
+      const res = await post("/api/arb/incorrect-match", { key, reason });
+      if (res.data && res.data.state) { S.arb = res.data.state; renderArbBody(); }
+    } finally {
+      badBtn.disabled = false;
+    }
+  }
 }, true);
-
 function tick() {
   const n = now();
   if ($$("[data-proof-until]").some(el => +el.dataset.proofUntil <= n)) renderArbList();
