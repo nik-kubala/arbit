@@ -58,8 +58,9 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _http_json(url: str, timeout: float = 3.0, headers: dict | None = None):
-    req = urllib.request.Request(url, headers=headers or {})
+def _http_json(url: str, timeout: float = 3.0, headers: dict | None = None, body: dict | None = None):
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
     ctx = ssl._create_unverified_context() if url.startswith("https:") else None
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
         return json.loads(r.read().decode("utf-8"))
@@ -176,20 +177,6 @@ class Fixtures:
             self.note.append("tipsport: detail z tipsport_feed fixtures/prematch/match_detail_8424987.json")
 
 
-    def _peer_fixture(self) -> tuple[int, str, str] | None:
-        """Zápas iného zdroja (Niké) ako (ms, domáci, hostia) – aby balík Stake zaradil turnaj do `plan.wanted`."""
-        for det in (self.nike_detail or {}).values():
-            for event in det.get("sportEvents") or []:
-                names = event.get("matchHeaders") or []
-                exp = event.get("expiration")
-                if str(event.get("sportId")) == "1" and len(names) >= 2 and isinstance(exp, str):
-                    try:
-                        ms = int(datetime.datetime.fromisoformat(exp).timestamp() * 1000)
-                    except ValueError:
-                        continue
-                    return ms, str(names[0]), str(names[1])
-        return None
-
     def nike_page(self, menu: str):
         """Zoznam pre jedno menu. Fixture obsahuje len futbalové zápasy: iné menu (tenis/hokej/volejbal) vráti
         prázdnu stranu – inak by tie isté zápasy prešli pod posledným menu a Niké by mali šport hokej/tenis."""
@@ -200,11 +187,7 @@ class Fixtures:
         return self.nike_list
 
     def _load_stake(self, repo: Path) -> None:
-        """Syntetické odovzdávky balíka Stake (`fixtures/prematch.json`) → odpovede GraphQL pre mock.
-
-        Jeden zápas prevezme dvojicu a čas z iného zdroja (Niké): balík Stake číta plné kurzy len pre turnaje,
-        ktoré sa párujú so zápasom iného zdroja (`plan.wanted`), takže bez toho by mock nikdy nedodal ceny.
-        """
+        """Natívne polia syntetickej ponuky; začiatky posunieme pred hodiny testu."""
         p = repo / "surebet/bookmakers/stake/fixtures/prematch.json"
         if not p.exists():
             self.note.append("stake: chýba fixtures/prematch.json")
@@ -214,19 +197,13 @@ class Fixtures:
             d = item.get("data") or {}
             key = (str(d.get("sport") or ""), str(d.get("path") or ""))
             for f in d.get("fx") or []:
-                row = self.stake.setdefault(key, {}).setdefault(str(f.get("slug")), {
-                    "start": f.get("start"), "h": f.get("h"), "a": f.get("a"), "m": []})
-                if f.get("m"):
-                    row["m"] = f["m"]
-        peer = self._peer_fixture()
-        if peer:
-            for (sport, path), rows in sorted(self.stake.items()):
-                if sport == "soccer" and rows:
-                    slug = sorted(rows)[0]
-                    rows[slug].update({"start": peer[0], "h": peer[1], "a": peer[2]})
-                    self.note.append(f"stake: zápas {slug} ({path}) nastavený na dvojicu iného zdroja "
-                                     f"({peer[1]} – {peer[2]}), aby plán ponúkol plné kurzy")
-                    break
+                # Detail jednej skupiny nenahrádza celý turnajový fixture.
+                rows = self.stake.setdefault(key, {})
+                if d.get("detail") and f["slug"] in rows:
+                    continue
+                f["data"]["startTime"] = datetime.datetime.fromtimestamp(
+                    time.time() + 7200, datetime.timezone.utc).isoformat()
+                rows[f["slug"]] = f
         self.note.append(f"stake: fixtures prematch.json ({len(self.stake)} turnajov, "
                          f"{sum(len(r) for r in self.stake.values())} zápasov)")
 
@@ -385,7 +362,11 @@ class MockServer(ThreadingHTTPServer):
         if host.endswith("stake.com"):
             if path.startswith("/_api/v1/graphql"):
                 return (200, "application/json", _stake_answer(body, fx.stake))
-            return (200, "text/html", PAGE.format(host=host, script=""))
+            if path == "/sports/home":
+                # Časovač stránky zdieľa rozpočet s GraphQL; počíta nezávislý mock, nie klient.
+                script = "<script>setTimeout(()=>[1,2,3].forEach(i=>fetch('/background/'+i)),8200)</script>"
+                return (200, "text/html", PAGE.format(host=host, script=script))
+            return (200, "text/plain", "ok")
         return (404, "text/html", PAGE.format(host=host, script=""))
 
 
@@ -480,37 +461,31 @@ def _tipsport_body(body, mid: str | None = None):
 
 
 def _stake_answer(body: bytes, stake: dict) -> dict:
-    """GraphQL odpoveď pre Stake zo syntetických odovzdávok balíka (až na jednu dvojicu tímov z iného zdroja)."""
+    """Offline model len skutočne používaných operácií; neznámy dotaz je chyba."""
     try:
         q = json.loads(body or b"{}")
     except ValueError:
         q = {}
     query, var = str(q.get("query") or ""), (q.get("variables") or {})
     sport = str(var.get("sport") or "")
-    if "slugSport" in query:                                    # prehľad turnajov športu
-        cats: dict[str, list] = {}
+    offset = int(var.get("offset") or 0)
+    if "sportList(" in query:
+        return {"data": {"sportList": []}}
+    if "slugSport(" in query:
+        tours = []
         for (sp, path), rows in sorted(stake.items()):
-            if sp != sport:
-                continue
-            cat, _, tour = path.partition("/")
-            cats.setdefault(cat, []).append({"slug": tour, "fixtureCount": len(rows)})
-        return {"data": {"slugSport": {"categoryList": [{"slug": c, "tournamentList": t}
-                                                       for c, t in sorted(cats.items())]}}}
-    rows = stake.get((sport, f"{var.get('category')}/{var.get('tournament')}")) or {}
-    full = "groups" in var
-    out = []
-    for slug, f in sorted(rows.items()):
-        item = {"slug": slug, "data": {"__typename": "SportFixtureDataMatch",
-                                       "startTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(f["start"]) / 1000)),
-                                       "teams": [{"name": f["h"], "qualifier": "home"}, {"name": f["a"], "qualifier": "away"}]}}
-        if full and f["m"]:
-            item["group"] = [{"name": "main", "templates": [
-                {"extId": str(tpl), "markets": [{"extId": str(tpl), "specifiers": str(spec), "status": "active",
-                                                 "outcomes": [{"extId": str(oid), "odds": float(odds), "active": True}
-                                                              for oid, odds in outs]}]}
-                for tpl, spec, outs in f["m"]]}]
-        out.append(item)
-    return {"data": {"slugTournament": {"fixtureList": out}}}
+            if sp == sport:
+                cat, _, tour = path.partition("/")
+                tours.append({"id": path, "slug": tour, "name": tour, "category": {"name": cat, "slug": cat},
+                              "fixtureCount": len(rows)})
+        return {"data": {"slugSport": {"tournamentList": tours[offset:offset + 300]}}}
+    if "slugFixture(" in query:
+        row = next((r[var["f"]] for r in stake.values() if var.get("f") in r), None)
+        return {"data": {"slugFixture": row}}
+    if "slugTournament(" in query:
+        rows = stake.get((sport, f"{var.get('category')}/{var.get('tournament')}"), {})
+        return {"data": {"slugTournament": {"fixtureList": list(rows.values())[offset:offset + 50]}}}
+    return {"errors": [{"message": "unknown mock query"}]}
 
 
 # --------------------------------------------------------------------------- procesy
@@ -571,6 +546,13 @@ def run(args) -> int:
             print("·", n)
         mock = _start_mock(mock_port, fx, expected)
         env = {**os.environ, "CDP_INGEST_TOKEN": TOKEN}
+        if "stake" in sites:
+            central = tmp / "bookmakers.json"
+            central.write_text(json.dumps({"schema": "surebet-bookmakers-config/1",
+                "bookmakers": {"stake": {"enabled": True, "mode": "cdp", "desired_max_rps": 10,
+                    "initial_rps": 1, "workers": 2, "freshness": {"prematch_policy_mode": "unified_300s",
+                    "candidate_ttl_sec": 300}}}}))
+            env["SUREBET_BOOKMAKERS_CONFIG"] = str(central)
         gateway = subprocess.Popen([sys.executable, "-m", "surebet.cdp_gateway", "serve", "--host", "127.0.0.1",
                                     "--port", str(gw_port), "--state-dir", str(tmp / "state"), "--sites", ",".join(sites)],
                                    cwd=REPO, env=env, start_new_session=True,
@@ -591,7 +573,7 @@ def run(args) -> int:
                                    "--disable-features=Translate,OptimizationHints,OptimizationGuideModelDownloading,"
                                    "MediaRouter,AccountConsistency,ChromeSignin,SigninPromo,GaiaServices",
                                    "--ignore-certificate-errors",
-                                   f"--host-resolver-rules=MAP * 127.0.0.1:{mock_port}, EXCLUDE localhost",
+                                   f"--host-resolver-rules=MAP www.google.com ~NOTFOUND, MAP * 127.0.0.1:{mock_port}, EXCLUDE localhost",
                                    "about:blank"], start_new_session=True,
                                   stdout=(tmp / "chrome.log").open("w"), stderr=subprocess.STDOUT)
         _wait_port(cdp_port, time.time() + 30, "Chrome (CDP)")
@@ -603,11 +585,18 @@ def run(args) -> int:
                "synottip_rps": 10, "synottip_list_sec": 5, "synottip_hours": 6,
                "tipsport_rps": 1, "tipsport_list_sec": 15, "tipsport_bulk_views": ["ASIAN_TOTAL_25"], "tipsport_bulk_sec": 60,
                "chance_rps": 1, "chance_from": 0, "chance_goal_sec": 60,
-               "stake_rps": 5, "stake_disc_sec": 120, "stake_light_sec": 120, "stake_full_sec": 8}
+               "stake_disc_sec": 120, "stake_full_sec": 8}
         (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        node_env = {**os.environ, "SUREBET_SERVER": gw_base, "SUREBET_TOKEN": TOKEN, "SUREBET_CDP_PORT": str(cdp_port),
+        node_env = {**env, "SUREBET_SERVER": gw_base, "SUREBET_TOKEN": TOKEN, "SUREBET_CDP_PORT": str(cdp_port),
                     "SUREBET_DATA_DIR": str(data), "SUREBET_CONFIG": str(tmp / "config.json"), "SUREBET_NAME": "e2e"}
-        node = subprocess.Popen([args.node, str(REPO / "tools/bet365-cdp/main.mjs")], cwd=REPO, env=node_env,
+        # Produkčný automat sleduje mtime a končí pri aktualizácii. Testuje sa jedna nemenná verzia.
+        tools = tmp / "tools/bet365-cdp"
+        tools.mkdir(parents=True)
+        for module in (REPO / "tools/bet365-cdp").glob("*.mjs"):
+            shutil.copyfile(module, tools / module.name)
+        (tmp / "surebet").mkdir()
+        shutil.copyfile(REPO / "surebet/source_budgets.json", tmp / "surebet/source_budgets.json")
+        node = subprocess.Popen([args.node, str(tools / "main.mjs")], cwd=REPO, env=node_env,
                                 start_new_session=True,
                                 stdout=(tmp / "automat.log").open("w"), stderr=subprocess.STDOUT)
 
@@ -678,6 +667,28 @@ def run(args) -> int:
         _wait_port(insp_port, time.time() + 30, "Inspector")
         inspected = _check_inspector(f"http://127.0.0.1:{insp_port}", books, problems)
         scanned = _check_scanner(gw_base, sites, books, tmp, problems)
+        if ready.get("stake"):
+            batch = _http_json(gw_base + "/odds/v1/changes?bookmaker=Stake&source=prematch")
+            fid, mid, sid = next((f["id"], m["id"], s["id"]) for f in batch["fixtures"]
+                                 for m in f["markets"] if m.get("semantics") and m["status"] == "open"
+                                 for s in m["selections"] if s["status"] == "open" and s["price"])
+            req = {"bookmaker": "Stake", "fixture_id": fid, "market_ids": [mid], "selection_ids": [sid],
+                   "force_fresh": True, "deadline_ms": 20000}
+            before = time.time()
+            proof = _http_json(gw_base + "/odds/v1/refresh", timeout=22, body=req)
+            detail = proof.get("markets", {}).get(mid, {})
+            if not (proof["status"] == "refreshed" and proof["matched_requested_selections"]
+                    and detail.get("confirmed_at", 0) >= before and detail.get("prices", {}).get(sid)):
+                problems.append(f"Stake: chýba nové potvrdenie presného výberu: {proof}")
+            print(f"· revalidácia Stake {fid}/{mid}/{sid}: {proof['status']}")
+            with mock.lock:
+                timed = [(ts, path) for ts, h, _, path in mock.hits if h == SITE_HOSTS["stake"]
+                         and (path.startswith("/background/") or path == "/_api/v1/graphql")]
+            bg = {path for _, path in timed if path.startswith("/background/")}
+            spacing = min((b[0] - a[0] for a, b in zip(timed, timed[1:])), default=0)
+            if len(bg) != 3 or spacing < 0.8:  # tolerancia merania príchodov pri rozpočte 1/s
+                problems.append(f"Stake: HTTP stránky a API nezdieľajú limit: {len(bg)} pozadia, {spacing:.3f}s")
+            print(f"· Stake: pozadie {len(bg)}/3, minimum medzi HTTP pozadia/API {spacing:.3f}s")
         ok = ok and not problems
 
         # 403 na jednej stránke: brána ju staví a zberač do nej prestane chodiť

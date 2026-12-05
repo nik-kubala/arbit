@@ -5,7 +5,6 @@ import zlib from 'node:zlib';
 import {createQueue} from './queue.mjs';
 import {NikeCollector} from './nike.mjs';
 import {TipsportCollector, TIPSPORT_ORIGIN} from './tipsport.mjs';
-import {StakeCollector, fixtures} from './stake.mjs';
 
 // --- fronta: 413 sa delí (zahodí sa len sama príliš veľká položka), 5xx sa skúsi znova, 200 sa prijme
 function queueWith(responses) {
@@ -256,57 +255,6 @@ assert.equal(tc.counts[16], 1, 'počty sa rátajú aj tak z orezaného tvaru');
   assert.equal(evals, 0, 'zákaz počas čakania: Tipsport požiadavku nepošle');
 }
 
-// --- Stake: collect_all nevypúšťa trhy, ktoré nie sú v KEEP
-const tour = {fixtureList: [{slug: 'a-b', data: {__typename: 'SportFixtureDataMatch', startTime: '2026-11-24T20:00:00Z',
-    teams: [{name: 'A', qualifier: 'home'}, {name: 'B', qualifier: 'away'}]},
-  group: [{templates: [{extId: '1', markets: [{specifiers: '', status: 'active', outcomes: [{extId: '1', odds: 2.0, active: true}]}]},
-    {extId: '999', markets: [{specifiers: '', status: 'active', outcomes: [{extId: '9', odds: 3.0, active: true}]}]}]}]}]};
-assert.equal(fixtures(tour, 'soccer', false).length, 1);
-assert.equal(fixtures(tour, 'soccer', false)[0].m.length, 1, 'bez collect_all len trhy zo zoznamu KEEP');
-assert.equal(fixtures(tour, 'soccer', false, true)[0].m.length, 2, 'collect_all ponechá všetky trhy');
-assert.equal(fixtures(tour, 'soccer', true, true)[0].m.length, 0, 'ľahký zoznam kurzov nemá');
-
-// --- Stake: odrezaná stránka (limit 50) sa nesmie tváriť ako úplná snímka
-// Zberač posiela v `rows` surový počet riadkov `fixtureList`, aby server poznal odrezanú stránku.
-const kept = {fixtureList: [tour.fixtureList[0], {slug: 'BAD SLUG', data: {__typename: 'SportFixtureDataMatch'},
-  group: []}]};
-const sw0 = {t: 1000, sent: [], said: [], plan: {at: 1000, wanted: {}, hot: {}}};
-sw0.d = {now: () => sw0.t, sleep: async ms => { sw0.t += ms / 1000; }, upload: async i => sw0.sent.push(i),
-  plan: () => sw0.plan, say: (...a) => sw0.said.push(a.join(' ')), cfg: {stake_rps: 10}, load: () => ({}), save: () => {},
-  evalAsync: async () => JSON.stringify({s: 200, t: JSON.stringify({data: {slugTournament: kept}})})};
-const sc0 = new StakeCollector(sw0.d);
-await sc0.light('soccer', 'england/premier-league');
-assert.equal(sw0.sent.length, 1);
-assert.equal(sw0.sent[0].data.rows, 2, 'rows = surový počet riadkov fixtureList pred filtrovaním');
-assert.equal(sw0.sent[0].data.fx.length, 1, 'neplatný riadok sa filtruje');
-assert.equal(sw0.sent[0].data.light, true);
-await sc0.full('soccer', 'england/premier-league');
-assert.equal(sw0.sent[1].data.rows, 2);
-assert.equal(sw0.sent[1].data.light, false);
-
-// --- Stake: odpoveď bez `fixtureList` (null alebo mimo poľa) NIE je prázdny turnaj. So `rows: 0` by server
-// vyhodnotil snímok ako úplný a zmazal kurzy turnaja, preto sa taká odpoveď neposiela (fail closed).
-{
-  const sw1 = {t: 1000, sent: [], said: [], plan: {at: 1000, wanted: {}, hot: {}}};
-  sw1.d = {now: () => sw1.t, sleep: async ms => { sw1.t += ms / 1000; }, upload: async i => sw1.sent.push(i),
-    plan: () => sw1.plan, say: (...a) => sw1.said.push(a.join(' ')), cfg: {stake_rps: 10}, load: () => ({}), save: () => {},
-    evalAsync: async () => JSON.stringify({s: 200, t: JSON.stringify({data: {slugTournament: {fixtureList: null}}})})};
-  const sc1 = new StakeCollector(sw1.d);
-  await sc1.light('soccer', 'england/premier-league');
-  await sc1.full('soccer', 'england/premier-league');
-  assert.equal(sw1.sent.length, 0, 'chýbajúci fixtureList sa neposiela (rows: 0 by zmazalo kurzy turnaja)');
-  assert.equal(sc1.stat.fail, 2);
-  // prázdny (ale platný) zoznam sa posiela ako doteraz – turnaj naozaj nemá zápasy
-  sw1.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({data: {slugTournament: {fixtureList: []}}})});
-  await sc1.light('soccer', 'england/premier-league');
-  assert.equal(sw1.sent.length, 1); assert.equal(sw1.sent[0].data.rows, 0); assert.deepEqual(sw1.sent[0].data.fx, []);
-}
-const sw = nikeWorld(() => '{}', {collect_all: true});
-sw.plan = {at: sw.t, disabled: ['stake'], wanted: {stake: ['soccer|england/premier-league']}, hot: {}};
-const sc = new StakeCollector(sw.d);
-assert.ok(sc.blocked(), 'Stake podľa plan.disabled nezbiera');
-assert.equal(await sc.gql('query D', {}), null);
-assert.equal(sw.calls.length, 0, 'zakázaný Stake: ani jedna požiadavka');
-assert.deepEqual(sc.wanted(), ['soccer|england/premier-league']);
+// --- Stake je oddelený do test-stake.mjs (Wave 2B redizajn: objavovanie, stránkovanie, revalidácia, STOP).
 
 console.log('test-flush.mjs: OK');

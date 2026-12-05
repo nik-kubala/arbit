@@ -843,6 +843,9 @@ def test_ops_monitor() -> None:
                                              "age": 1.0, "fixtures": 2, "markets": 6, "selections": 18},
                                   "package": {}}},
                "telemetry": {}, "unrouted": {}}
+    # Zdroj pred prvým dátovým priechodom: meraná nula zápasov nie je meranie počtu trhov.
+    sparse = summarize({**gateway, "sites": {"stake": {"source": {"fixtures": 0}}}})["sites"]["stake"]["source"]
+    assert sparse["fixtures"] == 0 and sparse["markets"] is None and sparse["selections"] is None, sparse
     generic = {"status": "ok", "uptime": 123}
 
     def fake_get(url, timeout):

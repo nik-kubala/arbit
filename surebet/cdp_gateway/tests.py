@@ -604,6 +604,434 @@ def test_nike_gateway_applies_configured_candidate_ttl() -> None:
             gw = Gateway(["nike"], tmp, clock=_Clock(), lock_dir="")
         assert gw.status()["sites"]["nike"]["package"]["candidate_ttl_sec"] == 300
 
+def _verify_module(site: str = "fakebook", hosts=("fake.example",), info: BookmakerInfo = INFO) -> types.ModuleType:
+    """cdp_source pre verify/lifecycle testy: upload `{id, price, markets?, capture_at?}` prijme čokoľvek
+    (zámerne nedropuje staré capture – dokazovanie čerstvosti je výlučne na bráne)."""
+    mod = types.ModuleType("fake_verify_source")
+    mod.SITE, mod.HOSTS, mod.SOURCE = site, hosts, "prematch"
+    _info = info
+
+    class CaptureSource:
+        info = _info
+
+        def __init__(self, clock=None):
+            self.builder = BatchBuilder(self.info.bookmaker, "prematch", clock)
+            self.fx: dict[str, Fixture] = {}
+
+        def accept(self, item):
+            d = item["data"]
+            if not isinstance(d, dict) or "id" not in d:
+                return "parse_error"
+            at = d.get("capture_at", item["captured_at"])
+            markets = []
+            for mid, sels in (d.get("markets") or {"1x2": {"1": d.get("price", 2.1), "2": 2.0}}).items():
+                markets.append(Market(mid, mid, tuple(Selection(sid, sid, price) for sid, price in sels.items())))
+            self.fx[str(d["id"])] = Fixture(str(d["id"]), "A - B", "football", at, 300.0, tuple(markets),
+                                            sport="football", home="A", away="B", start=at + 7200)
+            return None
+
+        def collect(self):
+            if not self.fx:
+                return []
+            return [self.builder.build([Item.of(f) for f in self.fx.values()], Health(True, "ok", (), 60.0))]
+
+        def resync(self, source):
+            self.builder.reset()
+
+        def plan(self, now, peers):
+            return {}
+
+        def status(self):
+            return {"fixtures": len(self.fx)}
+
+    mod.CaptureSource = CaptureSource
+    return mod
+
+
+def _vgw(tmp: str, clock: _Clock) -> Gateway:
+    return Gateway(["fakebook"], tmp, clock=clock, lock_dir="", modules={"fakebook": _verify_module()})
+
+
+def _state(gw: Gateway, action: str) -> None:
+    """Operátorská zmena stavu fake stránky priamo: CLI `sites` pozná len KNOWN stránky automatu
+    (test používa vymyslenú 'fakebook'), no zapisuje tú istú `sites.json` a posúva generáciu rovnako."""
+    assert gw.states.set("fakebook", mod.DISABLED if action == "disable" else mod.ENABLED,
+                         "vypnuté operátorom" if action == "disable" else None, "operator",
+                         allowed_from=(mod.ENABLED, mod.DISABLED))
+
+
+def _complete_verify(gw: Gateway, req, complete) -> object:
+    """Pošle refresh, počká na zaradenie medzi čakajúce a dokončí ho `complete(rid)`; vráti RefreshResult."""
+    from ..ingestion.refresh import RefreshRequest  # lokálne: testy načítavajú len tu
+    box: list = []
+
+    def _run():
+        box.append(gw.request_refresh(req))
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    rid = None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        pending = gw.pending_verifications()
+        rows = [r for r in pending["items"] if r["fixture_id"] == req.fixture_id]
+        if rows:
+            rid = rows[0]["request_id"]
+            break
+        if box:                     # fresh_enough skratka: žiadna sieťová práca
+            break
+        time.sleep(0.01)
+    if rid is not None:
+        complete(rid)
+    th.join(timeout=5.0)
+    assert box, "refresh vlákno sa nedokončilo"
+    return box[0]
+
+
+def _refresh_req(fid: str, markets=("1x2",), selections=("1",), **kw):
+    from ..ingestion.refresh import RefreshRequest
+    return RefreshRequest(bookmaker="FakeBook", fixture_id=fid, market_ids=tuple(markets),
+                          selection_ids=tuple(selections), deadline_ms=kw.pop("deadline_ms", 2000), **kw)
+
+
+def test_verify_end_to_end_store_proof() -> None:
+    """request_refresh → pending → upload → store → dôkaz: refreshed len pri presnom a čerstvom potvrdení;
+    chýbajúci trh/výber, cena-lookalike v inom trhu ani stale capture nikdy nepotvrdia."""
+    from ..ingestion.refresh import STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            gw.pump()
+
+            def finish(fid, data):
+                def go(_rid):
+                    clock.t += 2.0                            # capture až po dispatchi
+                    assert gw.ingest([_item(fid, at=clock.t, data=data)], "prematch")["accepted"] == 1
+                    assert gw.submit_verify_result(_rid, ok_flag=True)
+                return go
+
+            # pozitívne: trh aj výber potvrdené čerstvým capture
+            r = _complete_verify(gw, _refresh_req("e_pos"), finish("e_pos", {"id": "e_pos"}))
+            assert r.status == STATUS_REFRESHED and r.matched_requested_markets and r.matched_requested_selections, r
+            assert r.markets["1x2"]["prices"].get("1") is not None
+
+            # chýbajúci požadovaný trh v odpovedi
+            bad = finish("e_missing", {"id": "e_missing", "markets": {"other": {"1": 2.1}}})
+            r = _complete_verify(gw, _refresh_req("e_missing"), bad)
+            assert r.status == STATUS_NOT_FOUND and r.error == "requested_market_missing", (r.status, r.error)
+
+            # cena-lookalike: iný trh má výber s rovnakou cenou – identita je ID, nie hodnota kurzu
+            look = finish("e_look", {"id": "e_look", "markets": {"total25": {"1": 2.1}}})
+            r = _complete_verify(gw, _refresh_req("e_look"), look)
+            assert r.status == STATUS_NOT_FOUND, (r.status, r.error)
+            assert not r.matched_requested_markets
+
+            # požadovaný výber v trhu chýba
+            nosel = finish("e_nosel", {"id": "e_nosel", "markets": {"1x2": {"2": 2.0}}})
+            r = _complete_verify(gw, _refresh_req("e_nosel"), nosel)
+            assert r.status == STATUS_NOT_FOUND and r.error == "requested_selection_missing", (r.status, r.error)
+
+            # stale capture: balík ho prijme, ale potvrdenie pochádza z času pred dispatchom
+            def stale_go(_rid):
+                clock.t += 2.0
+                assert gw.ingest([_item("e_stale", at=clock.t,
+                                        data={"id": "e_stale", "capture_at": clock.t - 100.0})], "prematch")["accepted"] == 1
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            r = _complete_verify(gw, _refresh_req("e_stale"), stale_go)
+            assert r.status == STATUS_ERROR and r.error == "verify_proof_not_fresh", (r.status, r.error)
+
+            # samotné ok=True bez akéhokoľvek capture: fixture nemá nové potvrdenie
+            def empty_go(_rid):
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            r = _complete_verify(gw, _refresh_req("e_empty"), empty_go)
+            assert r.status != STATUS_REFRESHED, (r.status, r.error)
+        finally:
+            locks.release_all()
+
+
+def test_verify_result_after_reenable_denied() -> None:
+    """Oneskorený verify-result z epizódy pred re-enable nikdy nepotvrdí: generácia zmenená počas verify."""
+    from ..ingestion.refresh import STATUS_REFRESHED
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            gw.pump()
+
+            def revive(_rid):
+                clock.t += 1.0
+                _state(gw, "disable")
+                _state(gw, "enable")
+                clock.t += 1.0
+                # oneskorený capture aj result z predchádzajúcej generácie dorazia až po re-enable
+                assert gw.ingest([_item("e_rev", at=clock.t, data={"id": "e_rev"})], "prematch")["accepted"] == 1
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+
+            r = _complete_verify(gw, _refresh_req("e_rev"), revive)
+            assert r.status != STATUS_REFRESHED and "generation" in (r.error or ""), (r.status, r.error)
+        finally:
+            locks.release_all()
+
+
+def test_pending_verify_never_delivered_to_disabled_site() -> None:
+    """Čakajúca revalidácia sa vypnutej stránke nedoručí a zlyhá bez čakania na deadline."""
+    from ..ingestion.refresh import STATUS_ERROR, STATUS_REFRESHED
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            gw.pump()
+            done: list = []
+
+            def _run():
+                done.append(gw.request_refresh(_refresh_req("e_dis")))
+
+            th = threading.Thread(target=_run, daemon=True)
+            th.start()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not gw.pending_verifications()["items"]:
+                time.sleep(0.01)
+            _state(gw, "disable")
+            th.join(timeout=5.0)
+            assert done and done[0].status == STATUS_ERROR, (done[0].status, done[0].error)
+            assert done[0].error == "site_disabled_during_verify", done[0].error
+            assert done[0].status != STATUS_REFRESHED
+        finally:
+            locks.release_all()
+
+
+def test_generation_fencing_and_reenable_invalidation() -> None:
+    """Generácia rastie len pri prechode do enabled; capture zo zrevokovanej epizódy je stale_generation;
+    pre-disable export sa po re-enable neoživí (drop_source) a položka bez generácie je legacy-akceptovaná."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            assert gw.plan()["generation"]["fakebook"] == 0
+            # legacy položka bez generácie: správanie ako doteraz
+            r = gw.ingest([_item("e1", at=clock.t)], "prematch")
+            assert r["accepted"] == 1 and not r["rejected"], r
+            gw.pump()
+            views = list(gw.store.sources("FakeBook", clock.t))
+            assert views and any(f.id == "e1" for f in views[0].fixtures)
+
+            gen0 = gw.states.generation("fakebook")
+            _state(gw, "disable")
+            assert gw.states.generation("fakebook") == gen0, "disable generáciu nemení"
+            # počas disable: upload zamietnutý stavom (leak signál), in-flight capture neprejde
+            r = gw.ingest([_item("e2", at=clock.t, generation=gen0)], "prematch")
+            assert r["rejected"].get("site_disabled") == 1, r
+            st = gw.status()["sites"]["fakebook"]
+            assert st["disabled_contacts"] == 1 and st["disabled_contact_at"] is not None, st
+
+            _state(gw, "enable")
+            gen1 = gw.states.generation("fakebook")
+            assert gen1 == gen0 + 1, (gen0, gen1)
+            gw.pump()
+            # export sa neoživil: starý zápas e1 je preč, kým neprídu nové dáta
+            views = list(gw.store.sources("FakeBook", clock.t))
+            alive = {f.id for v in views for f in v.fixtures}
+            assert "e1" not in alive and "e2" not in alive, alive
+
+            # in-flight capture z epizódy pred revoke, doručený až po re-enable: stale_generation
+            r = gw.ingest([_item("e3", at=clock.t, generation=gen0)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            # aktuálna generácia prejde (aj ako integrálny float z JSON)
+            r = gw.ingest([_item("e3", at=clock.t, generation=float(gen1))], "prematch")
+            assert r["accepted"] == 1, r
+            gw.pump()
+            views = list(gw.store.sources("FakeBook", clock.t))
+            assert any(f.id == "e3" for v in views for f in v.fixtures)
+            assert gw.plan()["generation"]["fakebook"] == gen1
+
+            # generácia prežije reštart brány (perzistencia v sites.json)
+            gw2 = _vgw(tmp, clock)
+            assert gw2.states.generation("fakebook") == gen1
+            locks.release_all()
+        finally:
+            locks.release_all()
+
+
+def test_lifecycle_relay_and_no_silent_stop() -> None:
+    """Stop/zlyhanie hlási len zberač: relay platí aj počas disable, nehlásené = chýba (nikdy stop_confirmed),
+    stale lifecycle hlásenie sa nefence-uje a koreláciu nesie generation v hlásení."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            st = gw.status()["sites"]["fakebook"]
+            assert st["lifecycle"] is None, "bez hlásenia zberača nie je žiadny lifecycle stav"
+            state_url = "https://fake.example/__surebet_state"
+
+            def state_item(data, at):
+                return {"url": state_url, "body": None, "data": data, "captured_at": at}
+
+            running = {"lifecycle": {"site": "fakebook", "phase": "running", "generation": 0, "at": clock.t}}
+            r = gw.ingest([state_item({**running, "note": "x"}, clock.t)], "prematch")
+            assert r["accepted"] == 1, r
+            assert gw.status()["sites"]["fakebook"]["lifecycle"]["phase"] == "running"
+
+            _state(gw, "disable")
+            # zlyhanie disposalu dorazí aj po vypnutí a nie je počítané ako leak kolekcie
+            failed = {"lifecycle": {"site": "fakebook", "phase": "incomplete", "generation": 0,
+                                    "at": clock.t + 1, "detail": "target close timeout"}}
+            r = gw.ingest([state_item(failed, clock.t + 1)], "prematch")
+            assert r["accepted"] == 1, r
+            st = gw.status()["sites"]["fakebook"]
+            assert st["lifecycle"]["phase"] == "incomplete" and st["lifecycle"]["detail"] == "target close timeout"
+            assert st["disabled_contacts"] == 0, "lifecycle markery nie sú leak kolekcie"
+            # neplatné hlásenie sa neuloží
+            bogus = {"lifecycle": {"site": "fakebook", "phase": "stopped-ish", "generation": 0, "at": clock.t + 2}}
+            gw.ingest([state_item(bogus, clock.t + 2)], "prematch")
+            assert gw.status()["sites"]["fakebook"]["lifecycle"]["phase"] == "incomplete"
+            # validný stopped po incomplete sa prejaví (novší čas)
+            stopped = {"lifecycle": {"site": "fakebook", "phase": "stopped", "generation": 0, "at": clock.t + 3}}
+            gw.ingest([state_item(stopped, clock.t + 3)], "prematch")
+            st = gw.status()["sites"]["fakebook"]
+            assert st["lifecycle"]["phase"] == "stopped" and st["lifecycle"]["generation"] == 0
+            assert isinstance(st["lifecycle"]["reported_at"], float)
+        finally:
+            locks.release_all()
+
+
+def test_market_review_survives_package_bounding() -> None:
+    """Dôkazy market_review v package nesmie zahodiť celkový strop: orezávajú sa riadky, nie celý kľúč."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = [{"type_id": str(1000 + i), "name": "M" * 200, "occurrences": i + 1,
+                 "examples": [{"fixture": f"f{i}"}]} for i in range(60)]
+        mod = _verify_module()
+        orig = mod.CaptureSource.status
+
+        def status(self):
+            base = orig(self)
+            base["market_review"] = rows
+            return base
+        mod.CaptureSource.status = status
+        gw = Gateway(["fakebook"], tmp, clock=clock, lock_dir="", modules={"fakebook": mod})
+        try:
+            gw.ingest([_item("e1", at=clock.t)], "prematch")
+            pkg = gw.status()["sites"]["fakebook"]["package"]
+            review = pkg.get("market_review")
+            assert isinstance(review, list) and review, pkg.keys()
+            assert len(review) <= 25, len(review)
+            assert pkg.get("market_review_dropped") == 60 - len(review), pkg.get("market_review_dropped")
+            assert "review_evidence" not in pkg
+            assert not pkg.get("_truncated"), "mierne balenie nesmie skončiť celkovým _truncated"
+            # aj pri rozvláknenom zvyšku statusu dôkazy prežijú
+            def huge_status(self):
+                base = orig(self)
+                base["noise"] = "N" * 40000
+                base["market_review"] = rows[:5]
+                return base
+            mod.CaptureSource.status = huge_status
+            pkg = gw.status()["sites"]["fakebook"]["package"]
+            assert len(pkg.get("market_review") or []) == 5, pkg.keys()
+        finally:
+            locks.release_all()
+
+
+def test_http_refresh_roundtrip_and_denials() -> None:
+    """End-to-end cez HTTP: POST /odds/v1/refresh → /api/ingest-verify → upload → verify-result → store."""
+    from ..ingestion.refresh import STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = _Clock(time.time())
+        gw = _vgw(tmp, clock)
+        try:
+            srv = make_server(gw, "127.0.0.1", 0, ingest_token="ing", odds_token="odds")
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                gw.pump()
+
+                def roundtrip(fid, data, expect_status, expect_err=None):
+                    out: list = []
+
+                    def _call():
+                        resp = requests.post(f"{base}/odds/v1/refresh",
+                                             json=_refresh_req(fid).to_json(),
+                                             headers={"X-Odds-Token": "odds"}, timeout=6.0)
+                        out.append(resp.json())
+
+                    t = threading.Thread(target=_call, daemon=True)
+                    t.start()
+                    rid = None
+                    end = time.monotonic() + 3.0
+                    while time.monotonic() < end:
+                        ver = requests.get(f"{base}/api/ingest-verify",
+                                           headers={"X-Ingest-Token": "ing"}, timeout=3.0).json()
+                        rows = [r for r in ver["items"] if r["fixture_id"] == fid]
+                        if rows:
+                            rid = rows[0]["request_id"]
+                            break
+                        if out:
+                            break
+                        time.sleep(0.02)
+                    if rid is not None:
+                        clock.t = time.time()
+                        if data is not None:
+                            up = requests.post(f"{base}/api/ingest",
+                                               json={"items": [_item(fid, at=clock.t, data=data)]},
+                                               headers={"X-Ingest-Token": "ing",
+                                                        "X-Surebet-Automat": "prematch"}, timeout=3.0)
+                            assert up.status_code == 200 and up.json()["accepted"] == 1, up.text
+                        rb = requests.post(f"{base}/api/ingest-verify-result",
+                                           json={"request_id": rid, "ok": True},
+                                           headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                        assert rb.status_code == 200 and rb.json()["ok"] is True
+                    t.join(timeout=6.0)
+                    assert out, "refresh odpoveď chýba"
+                    assert out[0]["status"] == expect_status, out[0]
+                    if expect_err is not None:
+                        assert out[0]["error"] == expect_err, out[0]
+                    return out[0]
+
+                r = roundtrip("h_pos", {"id": "h_pos"}, STATUS_REFRESHED)
+                assert r["markets"]["1x2"]["prices"]["1"] == 2.1
+                roundtrip("h_missing", {"id": "h_missing", "markets": {"other": {"1": 2.1}}},
+                          STATUS_NOT_FOUND, "requested_market_missing")
+                roundtrip("h_look", {"id": "h_look", "markets": {"dc": {"1": 2.1}}},
+                          STATUS_NOT_FOUND, "requested_market_missing")
+                roundtrip("h_empty", None, STATUS_ERROR)          # ok=True bez capture: žiadny dôkaz
+                # výsledok pre neznáme request_id: 404
+                rb = requests.post(f"{base}/api/ingest-verify-result",
+                                   json={"request_id": "req_none", "ok": True},
+                                   headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert rb.status_code == 404
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            locks.release_all()
+
+
+
+def test_stake_requires_lease_and_preserves_query_start() -> None:
+    from ..bookmakers.stake.tests import AB, DETAIL_AT, _item as capture
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["stake"], tmp, clock=lambda: DETAIL_AT, lock_dir=tmp)
+        try:
+            row = capture(light=False, detail=True, fid=AB)
+            for invalid in ({}, {"generation": None}, {"generation": True}, {"generation": -1}):
+                result = gw.ingest([{**row, **invalid}], "prematch")
+                assert result["rejected"].get("stale_generation") == 1, result
+            assert gw.ingest([{**row, "generation": 0}], "prematch")["accepted"] == 1
+            gw.pump()
+            fx = next(f for src in gw.store.sources("Stake", DETAIL_AT) for f in src.fixtures if f.id == AB)
+            assert fx.markets[0].confirmed_at == row["started_at"] < row["captured_at"]
+            gw.states.set("stake", mod.DISABLED, "test", "test")
+            gw.ingest([{"url": "https://stake.com/__surebet_state", "captured_at": DETAIL_AT,
+                        "data": {"lifecycle": {"site": "stake", "phase": "stopped", "generation": 0,
+                                               "at": DETAIL_AT}}}], "prematch")
+            assert gw.status()["sites"]["stake"]["lifecycle"]["phase"] == "stopped"
+            gw.states.set("stake", mod.ENABLED, "test", "test")
+            assert gw.status()["sites"]["stake"]["lifecycle"] is None, "nová epizóda nemá dôkaz predchádzajúceho STOP"
+        finally:
+            locks.release_all()
+
 
 def run() -> None:
     test_routing_and_export()
@@ -625,6 +1053,14 @@ def run() -> None:
     test_bad_urls_do_not_break_upload()
     test_http()
     test_http_limits_and_denial_persistence()
+    test_verify_end_to_end_store_proof()
+    test_verify_result_after_reenable_denied()
+    test_pending_verify_never_delivered_to_disabled_site()
+    test_generation_fencing_and_reenable_invalidation()
+    test_stake_requires_lease_and_preserves_query_start()
+    test_lifecycle_relay_and_no_silent_stop()
+    test_market_review_survives_package_bounding()
+    test_http_refresh_roundtrip_and_denials()
     print("cdp_gateway: OK")
 
 

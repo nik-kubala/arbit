@@ -37,6 +37,7 @@ from .ingestion.transport import proxy as proxy_mod
 from .inspector import arb as arb_mod
 from .inspector import hub as hub_mod
 from .inspector import outages as outages_mod
+from .inspector.ops import summarize as summarize_ops
 from .inspector import overlap_export
 from .inspector import revalidator as reval_mod
 from .inspector import server as server_mod
@@ -196,6 +197,9 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
         def handle_refresh(req: refresh_mod.RefreshRequest) -> refresh_mod.RefreshResult:
             refresh_calls.append(req)
             t_cur = t_box[0]
+            if mode[0] == "ack_only":
+                return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                                 req.fixture_id, refresh_mod.STATUS_REFRESHED)
             if req.bookmaker == "FortunaSK":
                 p_h = 2.18 if mode[0] == "confirm" else 1.50
                 upd = _make_fixture("f1", "Novak Djokovic", "Jannik Sinner", now=t_cur, start_at=start,
@@ -264,6 +268,17 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 before_calls = len(refresh_calls)
                 reval.revalidate_sync(opp, None, now=t_box[0] + 2.0, force=False)
                 assert len(refresh_calls) == before_calls, "fresh_enough/cooldown must avoid redundant refresh"
+
+                # Čerstvý trh nestačí: iný výber s identickou cenou nesmie potvrdiť túto nohu.
+                other = {**opp, "key": "missing-exact-leg",
+                         "legs": [{**opp["legs"][0], "selection_id": "missing"}, *opp["legs"][1:]]}
+                failed = reval.revalidate_sync(other, arb.lanes["A"]._active[opp["key"]][0], now=t_box[0])
+                assert failed["status"] == "invalidated" and "selection_removed" in failed["reason"], failed
+                # HTTP ACK bez nového pozorovania nesmie potvrdiť včerajšiu (hoci stále mladú) cenu.
+                mode[0] = "ack_only"
+                t_box[0] += 1
+                ack_only = arb.revalidate_opportunity(opp["key"], force=True)["revalidation"]
+                assert ack_only["status"] == "invalidated", ack_only
 
                 # 1C: Pokles kurzu pri force revalidácii -> invalidated!
                 mode[0] = "drop"
@@ -416,11 +431,16 @@ def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
                         {"name": "tipos", "ok": True, "data": {"market_review": [
                             {"sport": "basketball", "game_id": "999", "name": "Special", "occurrences": 5, "reason": "unclassified"}
                         ]}},
+                        {"name": "cdp", "reachable": True, "summary": summarize_ops({
+                            "schema": "surebet-collector-status/1", "sites": {"stake": {
+                                "bookmaker": "Stake", "package": {"market_review": [
+                                    {"sport": "soccer", "type_id": "extra", "name": "Strely", "count": 2}
+                                ]}}}})},
                     ]}
                     n_synced = sync_ops_review_evidence(ops_snap, rq, now=now)
-                    assert n_synced == 3
+                    assert n_synced == 4
                     mc = rq.list_proposals(category="market_classification")
-                    assert {r["bookmaker"] for r in mc} == {"fortuna", "nike", "tipos"}
+                    assert {r["bookmaker"] for r in mc} == {"fortuna", "nike", "tipos", "stake"}
 
                     # 2E: XLSX export -> rozhodnutie operátora -> preview -> apply (idempotentné + audit)
                     code, xlsx_bytes, _ = _http_json(f"{base}/api/review/export.xlsx?status=pending")
@@ -543,6 +563,28 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         tipos_pub = store.view_one("tipos")
         assert tipos_pub["active_restriction"] == "ACCESS-STOP"
         assert tipos_pub["proxy_authorization_kind"] == "operator_attested_proxy_authorized"
+        # Stake (Wave 2B): registrovaný v per-bookmaker proxy katalógu, nezávisle od Fortuny/Niké/Tiposu
+        assert "stake" in proxy_mod.DEFAULT_BOOKMAKERS
+        assert any(b["bookmaker"] == "stake" for b in store.view_all()["bookmakers"])
+        assert store.view_one("stake")["effective_route"] == "direct"  # bez uloženej konfigurácie ostáva direct
+        assert store.view_one("stake")["active_restriction"] is None
+        assert store.view_one("stake")["proxy_authorization_kind"] is None  # žiadne doložené proxy oprávnenie
+        saved_stake = store.save("stake", {
+            "enabled": True, "protocol": "http", "host": "proxy.local",
+            "port": 3128, "credentials_ref": "env:SUREBET_STAKE_TEST_MISSING",
+        })
+        assert saved_stake["enabled"] is True
+        # Neexistujúce tajomstvo -> fail-closed blocked, nikdy nie tichý fallback na direct
+        spec_stake = store.resolve("stake")
+        assert spec_stake.enabled is True
+        assert spec_stake.effective_route.startswith("blocked:missing_proxy_secret:")
+        # Nezávislosť trasy: konfigurácia Stake nemení Fortunu/Niké a opačne
+        assert store.view_one("fortuna")["effective_route"] == f"http://127.0.0.1:{proxy_port}"
+        assert store.view_one("nike")["effective_route"] == "direct"
+        assert "secret_password_123" not in json.dumps(store.view_all())
+        store.save("stake", {"enabled": False})
+        assert store.resolve("stake").enabled is False
+
 
         # Test pripojenia proti lokálnemu TCP portu
         t = threading.Thread(target=_accept_once, daemon=True)
@@ -618,9 +660,14 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
             stream("Tipos", usable=False, state="stopped", reasons=("ACCESS-STOP",)),
         ]
         fh.ops = {"ops": [{"name": "tipos", "ok": True, "data": {"access_stop": True, "operational_reason": "ACCESS-STOP"}}]}
+        # Zámerne vypnutý zberač nemusí mať žiadnu dráhu: brána ho pozná skôr než príde prvá cena.
+        fh.ops["collectors"] = [{"site": "stake", "bookmaker": "Stake", "reachable": True,
+                                 "state": "disabled", "reason": "operator"}]
         s1 = mon.evaluate()
         tipos_act = [i for i in s1["active_incidents"] if i["bookmaker"] == "Tipos"]
         tipos_notifs = [n for n in s1["notifications"] if n["bookmaker"] == "Tipos"]
+        assert any(i["bookmaker"] == "Stake" and i["state"] == "DISABLED"
+                   for i in s1["active_incidents"])
         assert len(tipos_act) == 1 and tipos_act[0]["state"] == "ACCESS_STOP"
         assert len(tipos_notifs) == 1 and tipos_notifs[0]["persistent"] is True
 
@@ -642,6 +689,7 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
         f_act4 = [i for i in s4["active_incidents"] if i["bookmaker"] == "FortunaSK"][0]
         f_notifs4 = [n for n in s4["notifications"] if n["bookmaker"] == "FortunaSK"]
         assert f_act4["alerted"] is True and f_act4["duration_sec"] >= 605.0
+        assert not any(n["bookmaker"] == "Stake" for n in s4["notifications"])
         assert len(f_notifs4) == 1 and f_notifs4[0]["kind"] == "outage"
 
         # Po ďalších 300s -> stále presne 1 outage notifikácia (deduplikácia)
@@ -658,6 +706,12 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
         assert len(rec_notifs) == 1 and rec_notifs[0]["recovered_at"] == t_box[0]
         assert rec_notifs[0]["duration_sec"] >= 965.0
         assert mon.acknowledge(rec_notifs[0]["id"]) is True
+
+        # Zakázanie plánu je okamžité; neúspešné zatvorenie vlastníkových zdrojov je stále porucha.
+        fh.ops["collectors"][0]["lifecycle"] = {"phase": "incomplete", "detail": "context still open"}
+        after = mon.evaluate()
+        incident = next(i for i in after["active_incidents"] if i["bookmaker"] == "Stake")
+        assert incident["state"] != "DISABLED" and "STOP" in incident["reason"], incident
 
 
 def test_6_inspector_pipeline_performance_benchmark():

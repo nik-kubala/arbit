@@ -73,8 +73,33 @@ await authEvents['Fetch.authRequired']({requestId: 'r1', authChallenge: {source:
 assert.equal(authSent[1].method, 'Fetch.continueWithAuth');
 assert.equal(authSent[1].params.authChallengeResponse.username, 'u_nike');
 assert.equal(authSent[1].params.authChallengeResponse.password, 'super_secret_pw');
+await authEvents['Fetch.authRequired']({requestId: 'site', authChallenge: {source: 'Server'}});
+assert.deepEqual(authSent.at(-1).params.authChallengeResponse, {response: 'CancelAuth'});
+// Rovnaká vstupná brána pre stránku aj jej API: odvolaná požiadavka neopustí prehliadač.
+let admitted = false;
+await attachProxyAuth(fakeTab, {enabled: false}, async () => admitted);
+await authEvents['Fetch.requestPaused']({requestId: 'page'});
+assert.equal(authSent.at(-1).method, 'Fetch.failRequest');
+admitted = true;
+await authEvents['Fetch.requestPaused']({requestId: 'api'});
+assert.deepEqual(authSent.at(-1), {method: 'Fetch.continueRequest', params: {requestId: 'api'}});
 
 // 5. Redigovanie
 assert.equal(redactProxyText('http://u_nike:super_secret_pw@127.0.0.1:8888').includes('super_secret_pw'), false);
+// 6. Stake Wave 2B: per-book rozlíšenie aj pre stake; chýbajúce tajomstvo -> fail-closed blocked, nie direct
+fs.writeFileSync(proxiesPath, JSON.stringify({
+  bookmakers: {
+    nike: {enabled: true, protocol: 'http', host: '127.0.0.1', port: 8888, credentials_ref: 'nike'},
+    stake: {enabled: true, protocol: 'http', host: 'proxy.local', port: 3128, credentials_ref: 'env:SUREBET_STAKE_TEST_MISSING'},
+  },
+}));
+const stakeSpec = resolveSiteProxy('stake', {proxiesFile: proxiesPath});
+assert.equal(stakeSpec.enabled, true);
+assert.ok(stakeSpec.effectiveRoute.startsWith('blocked:missing_proxy_secret:'));
+// Nezávislosť trasy: stake konfigurácia nemení nike a nike ostáva funkčná
+assert.equal(resolveSiteProxy('nike', {proxiesFile: proxiesPath}).effectiveRoute, 'http://127.0.0.1:8888');
+// Vypnutie stake je explicitná zmena iba jeho trasy
+fs.writeFileSync(proxiesPath, JSON.stringify({bookmakers: {stake: {enabled: false}}}));
+assert.equal(resolveSiteProxy('stake', {proxiesFile: proxiesPath}).effectiveRoute, 'direct');
 fs.rmSync(tmp, {recursive: true, force: true});
-console.log('test-proxy.mjs: OK (5 scenarios)');
+console.log('test-proxy.mjs: OK (6 scenarios)');

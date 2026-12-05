@@ -48,11 +48,18 @@ export class AdaptiveRate {
     this.hist = BUCKETS.map(() => 0);
   }
   paused() { return !this.hard || this.d.now() < this.backoff; }
+  // Pozadie vlastnej stránky (jej vlastné fetch/WS časovače) čerpá ten istý rozpočet: efektívne tempo
+  // vlastných požiadaviek je current − background. Rozpočet zjedený pozadím = žiadne vlastné požiadavky,
+  // kým sa pozadie neukončí (zavretie karty) alebo nezníži; zákaz sa preveruje pravidelne.
+  setBackground(rps) { this.background = Math.max(0, Number(rps) || 0); }
+  effective() { return Math.max(0, this.current - (this.background || 0)); }
   async pace(isOff) {
-    // Počas čakania sa tempo aj zákaz môžu zmeniť, napr. pri súbežnej odpovedi.
+    // Počas čakania sa tempo aj zákaz môže zmeniť, napr. pri súbežnej odpovedi.
     const permit = this.seq.then(async () => {
       while (!isOff() && !this.paused()) {
-        const wait = this.margin / this.current - (this.d.now() - this.last);
+        const eff = this.effective();
+        if (eff <= 1e-9) { await this.d.sleep(5000); continue; }
+        const wait = this.margin / eff - (this.d.now() - this.last);
         if (wait <= 1e-6) { this.last = this.d.now(); return true; }
         await this.d.sleep(Math.min(60_000, Math.ceil(wait * 1000)));
       }
@@ -157,6 +164,7 @@ export class AdaptiveRate {
     const sample = this.lastWindow && now - this.since < this.windowSec && this.n < 20 ? this.lastWindow : this.stats(now);
     return {...sample, initial_rps: this.initial, current_rps: this.current, adaptive_ceiling_rps: this.ceiling,
       hard_max_rps: this.hard, backoff_until: now < this.backoff ? this.backoff : null, last_adjustment: this.adjustments.at(-1) || null,
+      background_rps: this.background || 0, effective_rps: round(this.effective()),
       adjustments: this.adjustments.slice(), workload};
   }
 }

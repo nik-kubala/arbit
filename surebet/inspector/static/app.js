@@ -387,8 +387,11 @@ function renderOpsBody(d) {
     const rej = Object.entries(c.rejected || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(", ");
     const cs = c.collector_state || {};
     const csLine = Object.entries(cs).slice(0, 6).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ");
+    const phase = c.lifecycle?.phase;
+    const stop = phase === "incomplete" ? `<div class="down">STOP neúplný: ${esc(c.lifecycle.detail || "zdroje neboli uvoľnené")}</div>`
+      : c.state === "disabled" ? `<div class="dim">${phase === "stopped" ? "Vlastník potvrdil STOP" : "STOP bez potvrdenia vlastníka"}</div>` : "";
     return `<tr><td class="mono">${esc(c.name || "")}</td><td>${esc(c.site || c.automat || "")}${c.parent ? `<div class="dim">kanál ${esc(c.parent)}</div>` : ""}</td>
-      <td><b>${esc(c.state || (c.reachable ? "dostupný" : c.reachable === false ? "nedostupný" : "–"))}</b>${c.reason ? `<div class="dim">${esc(c.reason)}</div>` : ""}${c.error ? `<div class="down">${esc(c.error)}</div>` : ""}</td>
+      <td><b>${esc(c.state || (c.reachable ? "dostupný" : c.reachable === false ? "nedostupný" : "–"))}</b>${c.reason ? `<div class="dim">${esc(c.reason)}</div>` : ""}${stop}${c.error ? `<div class="down">${esc(c.error)}</div>` : ""}</td>
       <td class="mono">${c.last_accept_at ? agoEl(c.last_accept_at, "") : (c.last_upload_at ? agoEl(c.last_upload_at, "") : "–")}</td>
       <td class="num mono">${esc(c.accepted ?? c.uploads ?? "–")}<div class="dim">${esc(c.items ?? "")}</div></td>
       <td class="mono">${rej || csLine || "–"}</td></tr>`;
@@ -514,7 +517,7 @@ function qualityFallback(d) {
       const expired = qn(of.expired), unknown = qn(of.unknown);
       const fresh = measured && expired != null ? measured - expired : null;
       freshness = { fixture: null, selection: null, market: {
-        p50: null, p95: null, p99: null, max: null, fresh: fresh, expired: expired, unknown: unknown,
+        p50: null, p90: null, p95: null, p99: null, max: null, fresh: fresh, expired: expired, unknown: unknown,
         fresh_pct: fresh != null && measured ? 100 * fresh / measured : null,
         expired_pct: expired != null && measured ? 100 * expired / measured : null, bands } };
     }
@@ -692,7 +695,7 @@ function renderQuality() {
       (alebo ešte nemá prvú vzorku): stav a čerstvosť sú z módov zdrojov, počty z príjmu, tempo z hlásení zberačov, prostredie z <span class="mono">--host-status</span>.
       Polia, ktoré tam nie sú, ostávajú „–“; nič sa neodhaduje.</div></div>` : ""}
     ${m.error ? `<div class="banner bad" style="margin-top:6px">${esc(m.error)}</div>` : ""}
-    <p class="note" style="margin:6px 0 0">Čerstvosť je vek v sekundách (p50/p95/p99/max), pásma &lt;30 / 30–119 / 120–599 / ≥600 s.
+    <p class="note" style="margin:6px 0 0">Čerstvosť je vek v sekundách (p50/p90/p95/p99/max), pásma &lt;30 / 30–119 / 120–599 / ≥600 s.
     Priepustnosť sú udalosti za minútu tak, ako ich normalizoval server. Percentá sú 0–100; „–“ znamená, že zdroj pole neposkytol.</p>`;
   renderQualityOverview(m);
   renderQualityResources(d, m);
@@ -765,7 +768,7 @@ const Q_COLS = [
       const f = r.freshness;
       if (!f || typeof f !== "object") return '<span class="dim">–</span>';
       const line = (label, x) => (x && typeof x === "object"
-        ? `<div><b>${label}</b> <span class="mono">${qage(qn(x.p50))}/${qage(qn(x.p95))}/${qage(qn(x.p99))}/${qage(qn(x.max))}</span>
+        ? `<div><b>${label}</b> <span class="mono">${qage(qn(x.p50))}/${qage(qn(x.p90))}/${qage(qn(x.p95))}/${qage(qn(x.p99))}/${qage(qn(x.max))}</span>
             <span class="dim">čerstvé ${qnum(qn(x.fresh))} · expir. ${qnum(qn(x.expired))} · bez času ${qnum(qn(x.unknown))} · ${qpct(qn(x.fresh_pct))}/${qpct(qn(x.expired_pct))}</span>
             ${x.bands ? `<div class="dim">pásma ${Q_BANDS.map(([k, l]) => `${esc(l)}: ${qnum(qv(x.bands, k))}`).join(" · ")}</div>` : ""}</div>`
         : "");

@@ -965,6 +965,7 @@ class Hub:
                                    "accepted": s.get("accepted"), "rejected": s.get("rejected"),
                                    "last_accept_at": s.get("last_accept_at"),
                                    "collector_state": s.get("collector_state"),
+                                   "lifecycle": s.get("lifecycle"),
                                    "collector_state_at": s.get("collector_state_at"),
                                    "package": s.get("package"),
                                    "source": s.get("source"), "reachable": row.get("reachable"),

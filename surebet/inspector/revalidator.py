@@ -98,7 +98,7 @@ class ArbRevalidator:
 
         self._lock = threading.Lock()
         self._records: dict[str, RevalidationRecord] = {}
-        self._inflight_legs: dict[tuple[str, str, tuple[str, ...]], tuple[threading.Event, list[refresh_mod.RefreshResult | None]]] = {}
+        self._inflight_legs: dict[tuple, tuple[threading.Event, list[refresh_mod.RefreshResult | None]]] = {}
         self._inflight_opps: set[str] = set()
         self._stats = {
             "triggered": 0,
@@ -152,11 +152,8 @@ class ArbRevalidator:
             return True
         if m.status != contract.OPEN:
             return True
-        cat_raw = contract.market_confirmed_at(fx, m)
-        cat = cat_raw[0] if isinstance(cat_raw, tuple) else cat_raw
-        if cat is None:
-            return True
-        return (now - float(cat)) > self.policy.publish_fresh_without_reval_sec
+        cat, _ = contract.market_confirmed_at(fx, m, strict=True)
+        return self.policy.requires_fresh_confirmation(now - cat if cat is not None else None)
 
     def _enqueue_high_roi_review(self, opp_rec: dict[str, Any], anom: consistency.PriceAnomalyReport, now: float) -> str | None:
         if self.review_queue is None or not anom.requires_review:
@@ -282,7 +279,8 @@ class ArbRevalidator:
 
     def _call_leg_refresh(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest) -> refresh_mod.RefreshResult:
         """Koaleskuje súbežné refresh požiadavky na tú istú nohu naprieč vláknami/príležitosťami."""
-        key = (bookmaker.lower(), req.fixture_id, tuple(sorted(req.market_ids)))
+        key = (bookmaker.lower(), source, req.fixture_id, tuple(sorted(req.market_ids)),
+               tuple(sorted(req.selection_ids)), req.force_fresh, req.max_confirmed_age_sec)
         leader = False
         with self._lock:
             existing = self._inflight_legs.get(key)
@@ -325,44 +323,18 @@ class ArbRevalidator:
             age_limit = self.policy.publish_age_limit(profit_pct)
 
             # 1. Zisti, ktoré nohy potrebujú refresh (čerstvé nohy bez anomálie šetria rozpočet)
-            leg_statuses: list[dict[str, Any]] = []
             to_refresh: list[dict[str, Any]] = []
             for leg in legs:
                 needs = force_fresh or self._needs_leg_revalidation(leg, started_at)
                 if needs:
                     to_refresh.append(leg)
-                else:
-                    leg_statuses.append({
-                        "bookmaker": leg.get("bookmaker"),
-                        "fixture_id": leg.get("fixture"),
-                        "market_id": leg.get("market_id"),
-                        "status": refresh_mod.STATUS_FRESH_ENOUGH,
-                        "price": leg.get("price"),
-                        "confirmed_at": leg.get("updated"),
-                    })
-
-            if not to_refresh:
-                now_done = self._clock()
-                with self._lock:
-                    self._stats["fresh_enough"] += 1
-                    self._stats["confirmed"] += 1
-                    rec = self._records[opp_key]
-                    rec.status = STATE_CONFIRMED
-                    rec.completed_at = now_done
-                    rec.reason = "fresh_enough"
-                    rec.confirmed_profit = round(profit_pct, 3)
-                    rec.force_fresh = force_fresh
-                    rec.high_roi_review_id = review_id
-                    rec.legs = leg_statuses
-                    return rec.to_dict()
-
             # 2. Spusti prioritný refresh cez Gateway / kolektory pre potrebné nohy
             refresh_reason = (
                 "high_profit_recheck"
                 if profit_pct >= self.policy.high_profit_threshold_pct
                 else "surebet_verify"
             )
-            refresh_results: dict[tuple[str, str], refresh_mod.RefreshResult] = {}
+            refresh_results = {}
             for leg in to_refresh:
                 bk = str(leg.get("bookmaker") or "")
                 src = str(leg.get("source") or "")
@@ -381,7 +353,7 @@ class ArbRevalidator:
                     force_fresh=force_fresh,
                     anomaly_reasons=tuple(anom.reasons) if anom else (),
                 )
-                refresh_results[(bk, fid)] = self._call_leg_refresh(bk, src, req)
+                refresh_results[(bk, src, fid, mid, sid)] = self._call_leg_refresh(bk, src, req)
 
             # 3. Prepočítaj príležitosť z novopotvrdených kurzov v Hub._stores
             now_done = self._clock()
@@ -395,7 +367,7 @@ class ArbRevalidator:
                 fid = str(leg.get("fixture") or "")
                 mid = leg.get("market_id")
                 sid = leg.get("selection_id")
-                rres = refresh_results.get((bk, fid))
+                rres = refresh_results.get((bk, src, fid, mid, sid))
                 if rres is not None and not rres.ok:
                     failure_reason = failure_reason or f"{bk}:{rres.status}"
                     leg_statuses.append({
@@ -422,9 +394,12 @@ class ArbRevalidator:
                         "status": "market_suspended", "price": s.price,
                     })
                     continue
-                cat_raw = contract.market_confirmed_at(fx, m)
-                cat = cat_raw[0] if isinstance(cat_raw, tuple) else cat_raw
-                if cat is None or (now_done - float(cat)) > age_limit:
+                cat, _ = contract.market_confirmed_at(fx, m, strict=True)
+                publishable, _ = self.policy.check_publish_freshness(
+                    now_done - cat if cat is not None else None, trusted_confirmation=cat is not None,
+                    profit_pct=profit_pct)
+                # Pri vynútenom overení musí aj lokálna delta niesť pozorovanie z tohto kola, nie iba ACK.
+                if not publishable or (force_fresh and (cat is None or cat < started_at)):
                     failure_reason = failure_reason or f"{bk}:stale_after_refresh"
                     leg_statuses.append({
                         "bookmaker": bk, "fixture_id": fid, "market_id": mid,
@@ -454,7 +429,9 @@ class ArbRevalidator:
                 rec.confirmed_profit = confirmed_profit
                 if failure_reason is None:
                     rec.status = STATE_CONFIRMED
-                    rec.reason = "refreshed"
+                    rec.reason = "refreshed" if to_refresh else "fresh_enough"
+                    if not to_refresh:
+                        self._stats["fresh_enough"] += 1
                     self._stats["confirmed"] += 1
                 else:
                     rec.status = STATE_INVALIDATED
@@ -483,7 +460,7 @@ class ArbRevalidator:
             reasons.append("high_roi_review")
             requires_recheck = True
             requires_review = True
-        elif self.policy.requires_high_profit_recheck(profit):
+        elif profit >= self.policy.high_profit_threshold_pct:
             reasons.append("high_profit_recheck")
             requires_recheck = True
         return consistency.PriceAnomalyReport(

@@ -1,137 +1,57 @@
 # Stake – správa o overení integrácie
 
-Dátum: 24. 11. 2026 · Adaptér: `surebet/bookmakers/stake/` · Kontrakt: `surebet-odds/1`
+5. 12. 2026 · PREMATCH · `surebet-odds/1`. Výsledky sú offline, nie potvrdenie ostrej prevádzky.
 
 ## Rozsah a vstupy
 
-Zadaná stávkovka: stake.com, prematch ponuka. Vstupom bol existujúci zberač
-`tools/bet365-cdp/stake.mjs` (GraphQL v karte) a legacy provider `surebet/providers/stake.py`
-(mapovanie trhov). Reálne dáta stake.com sa v tejto práci nezbierali (zákaz prevádzky na stake.com),
-preto sú všetky záznamy vo `fixtures/prematch.json` syntetické a kopírujú presne tvar, ktorý zberač
-posiela (`stake.mjs fixtures()`).
+Technický referenčný zdroj: Mirov `src/providers/browser/stake.js` a `scripts/compare.js`; historická mapa `surebet/providers/stake.py`. Fixture `prematch.json` je syntetická. Samostatný historický archív `classification-input-Stake.ndjson` je normalizovaná ponuka, nie surová GraphQL odpoveď ani časová séria.
 
 ## Spôsob objavovania
 
-Autonómne, z repozitára: čítal sa zberač `stake.mjs` (dotazy, `GROUPS`, `KEEP`, tvar uploadu), legacy
-provider `stake.py` (tabuľky šablón a rolí) a kontrakt `surebet/ingestion/*`. Proti stake.com sa
-neuskutočnila ani jedna požiadavka. Browser-assisted výskum nebol – karta stake.com sa neotvárala.
-Nedalo sa preskúmať: skutočné tvary GraphQL odpovedí, reálne tempo a čerstvosť, správanie pri blokovaní.
+Bez kontaktu so stávkovkou. Bežné športy zo siedmich doložených slugov, dynamický zoznam ešportov; dynamické turnaje po stránkach, zápasy po 50. Neznámy menovateľ športov, skupín či trhov sa nedopočítava. Nepredpokladáme funkčnosť sessionless Python HTTP ani užší endpoint pre výber.
 
 ## Spustené overenia
 
-| Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
-|---|---|---|
-| `python -m surebet.bookmakers.stake.tests` | 3.11 (venv) | `Stake adaptér: OK – 15 testov` (rc 0) |
-| `python -m surebet.bookmakers.stake.tests` | 3.14 (venv314) | `Stake adaptér: OK – 15 testov` (rc 0) |
-| `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅` (rc 0, 25. 11. 2026) |
-| `python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅` (rc 0, 25. 11. 2026) |
-| `python -m surebet.cdp_gateway.e2e --chance` | 3.11 | `E2E OK`: `stake.mjs` (Chrome for Testing) proti syntetickému GraphQL mocku → brána → Inspector → scanner; 6 uploadov, 3 zápasy v exporte, 27 výberov s cenou, 1 zápas pre arbitráž (plán žiadal 1 turnaj) |
-| `python -m surebet.ingestion evidence stake` | 3.11 | tabuľka 1 záznamu, 6 zápasov / 24 trhov / 52 výberov (rc 0) |
-| `python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate (still required: python -m surebet.tests on 3.11 and 3.14, isolated demo)` (rc 0, 8,1 s) |
-| `python .omp/skills/bookmaker-integration/scripts/check_inspector.py stake --inspector .` | 3.11 | `stake passes the Odds Inspector compatibility check (contract + inspector E2E)` |
-| izolované demo (`README.md`) | – | NEPOUŽITÉ – adaptér nemá vlastný server, číta z CDP brány |
-
-### Zmena 25. 11. 2026 – autonómna rotácia plných kurzov a stránkovanie `fixtureList`
-
-Nové overenia (spustené v tejto zmene, offline, bez siete):
-
-| Príkaz | Interpret | Výsledok |
-|---|---|---|
-| `python -m surebet.bookmakers.stake.tests` (venv 3.14 v `review/other-scrapers`) | 3.14 (2026-11-27) | `Stake adaptér: OK – 28 testov` (rc 0) – nové: `test_plan_sees_fixtures_from_full_pass_not_only_light_catalogue` (plán vidí aj zápasy len z `_full`; pred opravou prázdny plán). Pôvodný riadok s 21 testami (3.11) je z 25. 11. |
-| `venv/bin/python -m surebet.bookmakers.stake.tests` | 3.11 | `Stake adaptér: OK – 21 testov` (rc 0); nové: `test_paginated_pass_merges_into_one_snapshot`, `test_partial_paginated_pass_never_removes`, `test_paginated_light_pass_merges_catalogue`, `test_paginated_metadata_must_be_sane`, `test_paginated_pass_end_to_end_arbitrage` |
-| `venv314/bin/python -m surebet.bookmakers.stake.tests` | 3.14 | `Stake adaptér: OK – 21 testov` (rc 0) |
-| `node tools/bet365-cdp/test-flush.mjs` | node 22 | `test-flush.mjs: OK` (rc 0) – staré správanie zberača v zásobníku/flushi nezmenené |
-| `node --check tools/bet365-cdp/stake.mjs` + `node --check tools/bet365-cdp/test-stake.mjs` | node 22 | syntakticky OK (rc 0) |
-| `node tools/bet365-cdp/test-stake.mjs` | node 22 | `stake: všetky testy prešli ✅` (rc 0) – rotácia bez plánu, strop `stake_full_batch` za okno `stake_all_sec`, `offset` stránky, strop `stake_pages`, dnešný tvar odovzdávky pre panel; test 7 (plný prechod = obnova katalógu, ľahký zoznam sa nečíta znova), test 8 (rotácia sa pri 169 turnajoch a tempe 1/s dostane na rad aj pri stále splatnom ľahkom zozname, tempo ≤ 1/s), test 9 (rotácia obchádza turnaje z plánu), test 10 (plný zoznam turnajov = priznané odrezanie `disc_capped`) a test 11 (poradie vybraných jobov nižšej triedy `L,R,L,R…`; pred opravou `R,R,R…`) |
-| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate` (rc 0, 8,0 s) |
-
-Syntetické je všetko: stránky GraphQL odpovedí v node teste aj v `fixtures/prematch.json`; žiadna
-požiadavka na stake.com neprebehla. Celý `python -m surebet.tests` aj bránový E2E (Chrome + mock) spúšťa vedúci
-vetvy – v tejto zmene sa nespúšťali.
-
-### Zmena 26. 11. 2026 – audit pokrytia, fail-closed špecifikátory, dôkaz po riadkoch
-
-Žiadne nové pravidlo trhu sa nepridalo: v repozitári nie je ani jeden záznam reálnej odpovede stake.com
-(`fixtures/prematch.json` je syntetický, `fixtures/README.md`) a legacy `market_of` ani kolegový archív
-nie sú dôkaz o význame šablóny (`.omp/skills/bookmaker-integration/references/semantics.md`). Zmeny sú
-preto fail-closed a evidenčné:
-
-- `mapping.UNKNOWN_SPEC` – trh, ktorého špecifikátory nie sú presne tie doložené (`total`/`hcp` podľa
-  pravidla, `setnr=1`), ostáva bez významu (`semantics=None`), zozbieraný a viditeľný v Inšpektorovi.
-- `mapping._E` nesie presný odkaz `legacy: surebet/providers/stake.py:89-142 … unverified` a putuje do
-  `Market.extra["evidence"]`.
-- Ekvivalenčný test s legacy orákulom (`test_mapping_is_equivalent_to_the_legacy_oracle`): na každom
-  zaznamenanom trhu musí nové mapovanie dať ten istý kľúč a tie isté roly ako `market_of`; nové pravidlá
-  smú byť len prísnejšie.
-- COVERAGE.md „Sémantika trhov“ má dôkaz po riadkoch; INTEGRATION.md dopĺňa riadky `Market.status` a
-  `Fixture.home/away` (odkiaľ je `OPEN` a poradie domáci/hostia) a chýbajúci settlement profil.
-
-| Príkaz | Interpret | Výsledok (posledný riadok, rc) |
-|---|---|---|
-| `venv/bin/python -m surebet.bookmakers.stake.tests` | 3.11 | `Stake adaptér: OK – 26 testov` (rc 0); nové: `test_mapping_is_equivalent_to_the_legacy_oracle`, `test_mapping_refuses_undocumented_specifiers`, `test_rules_cover_exactly_the_collectors_template_table`, `test_overtime_regulation_and_scope_lookalikes_never_share_a_key` |
-| `venv314/bin/python -m surebet.bookmakers.stake.tests` | 3.14 | `Stake adaptér: OK – 26 testov` (rc 0) |
-| `venv/bin/python -m surebet.ingestion evidence stake` | 3.11 | tabuľka 1 záznamu: 6 zápasov / 24 trhov / 52 výberov, 21 s významom, do arbitráže 4 / 21 / 46 (rc 0) – počty sa zmenou nezmenili, žiadny zaznamenaný trh nemá nedoložený špecifikátor |
-| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate` (rc 0, 7,9 s; `evidence rows: 1, stale: 0`, `inspector: contract + inspector E2E`) |
-
-Bez siete a bez behu proti stake.com; `python -m surebet.tests` (celý) spúšťa vedúci vetvy.
+| Overenie | Pozorovaný výsledok |
+|---|---|
+| `python -m surebet.bookmakers.stake.tests` | 39 regresií: presná identita, nejednoznačná orientácia, duplicitné skupiny, separácia časov/poradia, čiastočné strany, suspendovanie, začiatok zápasu, arbitráž a jej falošné náprotivky. |
+| `python -m surebet.tests` | Offline sada prešla v Pythone 3.11 aj 3.14. Izolované demo: 1 spárovaný zápas, 4,16 % pred kontrolou, 0 publikovaných, Telegram vypnutý. |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | Brána prešla vrátane kontroly Inspector kontraktu a jeho E2E; tabuľka `evidence` nemala zastaraný riadok. |
+| `python -m surebet.cdp_gateway.e2e --sites stake` | Samostatný skutočný Chrome s DNS na localhost → automat → Gateway → Inspector → scanner. Inspector 7 zápasov, scanner 6 udalostí; hlavička bez použiteľných trhov neprešla. Vynútený detail `47005898/47005898:mkt88000001/1`: `refreshed`, nová pečiatka aj konkrétna cena. Po simulovanej 403 stav `denied`, 0 ďalších požiadaviek na daný host v kontrolnom okne. |
+| `python -m surebet.cdp_gateway.tests`, `python -m surebet.ingestion.tests_shared_contracts` a Wave 2B integračný test | Chýbajúci aj starý grant sa odmietajú, spracuje sa iba požadovaná aktívna noha. Samotné ACK bez nového pozorovania pri vynútenom overení tip nepotvrdí. Zmena ceny spôsobí nový prepočet, high ROI ide na kontrolu; príklad XLSX prešiel rozhraním Review Queue. |
+| `node tools/bet365-cdp/test-stake-stop.mjs` | Reálny Chrome a nezávislé počítadlá na localhoste: rozbehnutá požiadavka, fronta, načítavanie stránky, otvorený WS, reštart, vypnutý štart, zmena generácie a výmena karty pod tým istým grantom. V **každom z 8 okien** počas ≥180 s po vypnutí: **0 HTTP požiadaviek a 0 WS rámcov**. Cudzia karta ostala otvorená, starý producent nemohol publikovať. |
+| `node tools/bet365-cdp/test-proxy.mjs` | Chyba nastavenej proxy nemá priamy fallback. Proxy poverenia dostane len proxy challenge, nie autentifikačná výzva cieľovej stránky. Po odvolaní povolenia sa pozastavená požiadavka neodošle. |
+| Spoločný HTTP rozpočet v tom istom Chrome E2E | Tri súbežné požiadavky časovača stránky dorazili 3/3; mock nameral medzi požiadavkami pozadia a API minimálny odstup 1,000 s pri limite 1/s. Meranie sa nevzťahuje na iné targety ani na produkciu. |
 
 ## Pokrytie
 
-| Oblasť | Verdikt | Dôkaz, rozsah a medzery |
-|---|---|---|
-| Natívna prevádzková pripravenosť | NEPOUŽITÉ | stake.com nemá doložené verejné API pre ponuku; legacy cesta je GraphQL v karte. Dôkaz: `stake.mjs`, `surebet/providers/stake.py`. |
-| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Zberač `stake.mjs` bežal iba proti localhost mocku so syntetickými odpoveďami (`surebet.cdp_gateway.e2e`); beh proti reálnemu stake.com chýba. |
-| Offline implementačná správnosť | OVERENÉ | 21 testov (`python -m surebet.bookmakers.stake.tests`, rc 0; 25. 11. 2026) + `check_inspector.py` E2E + mock E2E: bezstratový prenos, delty, medzery, snapshot, náhrada stavu turnaja plným snapshotom, pozastavené trhy mimo arbitráže. |
-| Reálny PREMATCH zber | NEOVERENÉ | Žiadne dáta zo stake.com; všetky záznamy sú syntetické. |
-| Reálny LIVE zber | NEPOUŽITÉ | `INFO.live=False`, zberač je prematch automat. |
-| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Capy zberača (4 športy, `KEEP` šablóny, stránkovanie po 50 s krokom `stake_pages`, 6 MB odpoveď), obnova mimo plánu `ceil(M / stake_full_batch) × stake_all_sec` (M = turnaje mimo plánu), obnova z plánu `stake_full_sec` len do stropu tempa (simulácia pri `stake_rps` 1: 20 turnajov v pláne → 40 s); žiadny menovateľ z reálnej ponuky. |
-| Zostávajúce neoverené správanie | tvary GraphQL odpovedí, či `slugTournament.fixtureList(type, limit, offset)` prijíma `offset`, reálne tempo/čerstvosť, reálny počet turnajov (N) pre rotáciu, správanie pri 401/403/429, vyhodnotenie šablón mimo legacy tabuľky | Overiť behom automatu s otvorenou kartou stake.com a uložením odpovedí do `fixtures/`; potom `python -m surebet.ingestion evidence stake` a porovnanie s legacy `stake.py`. |
+`python -m surebet.ingestion evidence stake`: 7 syntetických zápasov, 28 natívnych trhov, 64 výberov, 24 trhov s významom; 6 zápasov/23 trhov/52 výberov vstúpilo do výpočtu. Neznamená to 23 potvrdených zhodných settlementov. Podrobnosti: [COVERAGE.md](COVERAGE.md).
+
+| Oblasť | Verdikt |
+|---|---|
+| Natívna prevádzková pripravenosť | Neoverená; klient bez prehliadača nie je súčasťou vetvy. |
+| Prevádzková pripravenosť s prehliadačom | Neoverená na Stake; izolovaný prehliadač a rozhranie brány overené na localhoste. |
+| Offline implementačná správnosť | Overená pre uvedené prípady a fixture, nie pre ľubovoľnú budúcu schému. |
+| Reálny PREMATCH / LIVE | Nová verzia PREMATCH neaktivovaná; LIVE mimo rozsahu. |
+| Komplexné pokrytie dostupnej ponuky | Neoverené. Sedem štartovacích športov, najviac 60 ešportov; query žiada do 150 šablón/skupinu, 40 inštancií/šablónu a 50 zápasov/stranu. `fixtureList(offset:)` na ďalších stranách potrebuje živý dôkaz; pri odmietnutí sa nič autoritatívne nemaže. |
+
+**Replay pri rovnakom rozpočte 400 požiadaviek.** `node tools/bet365-cdp/stake-replay.mjs --prev <stake.mjs-z-d78cf49> --archive <classification-input-Stake.ndjson> --budget 400 --check`. Historické vstupy: 853 zápasov/178 turnajov, 606 zápasov s trhmi, 19 998 trhov, 91 231 výberov. Výstupy sú model, nie produkčné merania:
+
+| Model | Objavovanie / plný / ľahký dotaz | Rôzne pozorované trhy | Výbery | Vek p50 / p95 medzi pozorovanými |
+|---|---:|---:|---:|---:|
+| Predchádzajúci | 12 / 12 / 376 | 8 919 | 40 508 | 321 / 327 s |
+| Nový | 24 / 376 / 0 | 19 998 | 91 231 | 68 / 434 s |
+
+Vyšší p95 je dôležitý: pri danom rozpočte neboli všetky trhy v 300 s. Predchádzajúce percentily nezahŕňajú trhy, ktoré plán vôbec nepozoroval. Archív nemá časové zmeny cien ani signál prekrytia a príležitostí; replay nezmeral presnosť tipov či latenciu C4. V jednom procese trval výpočet približne 0,3 s na variant; kumulatívna pamäť Node sa nedá vydávať za samostatný RSS zberača, produkčné CPU/RAM ani prenos nie sú zmerané.
 
 ## Kompatibilita s inšpektorom kurzov
 
-`python .omp/skills/bookmaker-integration/scripts/check_inspector.py stake --inspector .` →
-`note: prematch: 6 fixtures, 24 markets (3 unclassified) lossless over /odds/v1`,
-`note: contract: no-op delta empty, duplicate/out-of-order ignored, gap -> unusable -> snapshot, restart -> snapshot,
-suspended/unusable excluded from arbitrage`, verdikt OK (rc 0).
-
-Kontrolný zoznam:
-
-- Identita a rodina (`Stake`/`Stake`) – overené, žiadny iný adaptér ju nepoužíva.
-- PREMATCH režim – overený na 6 syntetických zápasoch; LIVE nepodporované (`INFO.live=False`), v
-  inšpektorovi sa nezobrazí.
-- Bezstratový prenos všetkých trhov a výberov cez `/odds/v1` – overené (`_plain` porovnanie všetkých polí
-  vrátane `extra`).
-- Delta, duplicita, správa mimo poradia, medzera → nepoužiteľný zdroj → snapshot, reštart → snapshot –
-  overené offline.
-- Pozastavený trh a `Health.usable=False` sa do arbitráže nedostanú – overené.
-- Reálny beh inšpektora proti živému zdroju – NEOVERENÉ (žiadny reálny Stake zdroj neexistuje).
+Overená v tom istom worktree cez `--inspector .` aj skutočným lokálnym Chrome E2E uvedeným vyššie. Rozhranie `/api/ops` prevzalo `Stake PREMATCH`; kvalita ponuky používa vlastný čas trhu, nie čas hlavičky zápasu. Panel rozlíšil potvrdený STOP, neúplný STOP a vypnutý plán bez potvrdenia vlastníka.
 
 ## Neoverené predpoklady
 
-- Tvar GraphQL odpovedí (`slugTournament.fixtureList`, `group.templates`, `specifiers`) – vychádza len zo
-  zberača; zmena na strane stake.com sa prejaví prázdnym zoznamom.
-- Význam šablón 202 (len `setnr=1`), 60 (1. polčas), 19/20 (tímové totals), 16/410/188 (čiara patrí
-  domácim) – prevzaté z legacy providera (`stake.py:89-142`), vlastné pravidlá stake.com NEOVERENÉ.
-  Skrátené telo zberača nemá mená výberov, takže čiara ani strana tímu sa z dát overiť nedajú.
-- `max_age=120 s` a cyklus 20 s – z legacy konfigurácie, nie z merania.
-- Zhoda turnajov s peerom cez normalizované mená a ±3 h – heuristika z legacy `targets()`; reálne
-  správanie na živých menách NEOVERENÉ.
-- Stabilita slugu zápasu medzi ľahkým a plným čítaním – predpoklad z tvaru `f.slug`.
-- Vyhodnotenie (settlement) nemá pre Stake profil: `docs/settlement-profiles.md` ho neuvádza, preto je
-  každý pár so Stake `unverified` a nič sa nevynucuje. Chýbajúci dôkaz: riadky pravidiel stake.com
-  (riadny čas vs. predĺženie, skreč v tenise, odloženie, push) uložené v repozitári.
-- Overené *je* (oproti minulému auditu): `Market.status=OPEN` nie je predpoklad adaptéra – zberač
-  posiela len trhy `active` so všetkými aktívnymi výbermi a kurzom > 1 (`stake.mjs:56`); poradie
-  domáci/hostia určuje `teams{qualifier}` (`stake.mjs:47`), nie poradie v zozname.
+Živé schémy, country/locale, kompresia konkrétnych operácií a dĺžka relácie bez prihlásenia neboli v tejto zmene skúšané. Pre schválené živé okno: porovnať natívne identity detailu a stránky, skontrolovať capy skupín/šablón a počty oproti deklarovaným počtom. Settlement overiť písomnými pravidlami Stake; podobná cena ani známy názov nie sú dôkazom. Žiadny trhový odkaz, prefill ani LIVE.
 
 ## Obmedzenia a zostávajúca práca
 
-Integrácia **nie je pripravená na ostrú prevádzku**: chýba reálny beh proti stake.com (zákaz v tejto
-úlohe) a tým aj dôkaz, že zberač naozaj dostane ponuku a že mapovanie sedí na živé dáta.
-
-Ďalšie kroky: (1) spustiť prematch automat s otvorenou kartou stake.com a uložiť **surové** odpovede
-(aj s `templates{name}` a `outcomes{name}`, nielen skrátené telo – práve mená sú dôkaz) do `fixtures/`,
-(2) `python -m surebet.ingestion evidence stake` a porovnať počty s legacy `stake.py`, (3) zmerať reálne
-intervaly a čerstvosť, (4) overiť plán turnajov proti reálnym menám tímov, (5) zvážiť rozšírenie
-`KEEP`/`GROUPS` podľa toho, čo scanner potrebuje, (6) z textu pravidiel stake.com doplniť settlement
-profil.
+Nenasadzovať samostatne. Spojiť vetvy Stake, SYNOTtip a Tipsport nad spoločným základom, skontrolovať spoločné konfigurácie a testovať ich súčasne. Pred aktiváciou samostatný súhlas pre trasu a tempo, preukázaný STOP, nulový prenos vypnutého zdroja a kontrola zdravia ostatných služieb. Zachovať trvalé zákazy, naučené tempo aj rezervu; žiadaných 10/s nie je povolenie zvýšiť efektívny strop 1/s.

@@ -12,7 +12,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 
 from ..ingestion import bridge
-from ..ingestion.contract import CLOCK_AHEAD_SEC, OPEN
+from ..ingestion.contract import CLOCK_AHEAD_SEC, OPEN, market_confirmed_at
 
 AGE_BANDS = (30, 120, 600)
 BAND_KEYS = ("age_lt_30", "age_lt_120", "age_lt_600", "age_gte_600")
@@ -32,7 +32,8 @@ def number(value):
 
 
 def market_time(fixture, market):
-    return fixture.confirmed_at if market.confirmed_at is None else market.confirmed_at
+    # Nula je pre históriu aj histogram neznámy čas, nie čerstvá hlavička.
+    return market_confirmed_at(fixture, market)[0] or 0.0
 
 
 def pct(n, denominator):
@@ -60,9 +61,10 @@ class Ages:
 
     def view(self):
         known = self.fresh + self.expired
-        quantile = dict.fromkeys(("p50", "p95", "p99"))
+        quantile = dict.fromkeys(("p50", "p90", "p95", "p99"))
         if known:
-            ranks = deque((math.ceil(known * q), key) for key, q in (("p50", .50), ("p95", .95), ("p99", .99)))
+            ranks = deque((math.ceil(known * q), key) for key, q in
+                          (("p50", .50), ("p90", .90), ("p95", .95), ("p99", .99)))
             total = 0
             for i, count in sorted(self.bins.items()):
                 total += count

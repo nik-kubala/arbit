@@ -281,6 +281,13 @@ def test_c4_wire_refresh_and_boost_roundtrip():
         assert r1.status == refresh.STATUS_FRESH_ENOUGH and r1.ok
         assert r1.matched_requested_markets and r1.matched_requested_selections
         assert ad.refresh_calls == 0
+        # ID výberu môže byť lokálne pre každý trh. Bez jednoznačného trhu nemá ísť ani požiadavka do zdroja.
+        for mids in ((), ("m1", "m2")):
+            ambiguous = rem.refresh_request(refresh.RefreshRequest(
+                bookmaker="FakeBook", fixture_id="fx1", market_ids=mids, selection_ids=("s1",)))
+            assert not ambiguous.ok and ad.refresh_calls == 0
+        assert not refresh.fixture_satisfies_fresh_enough(ad._fx, refresh.RefreshRequest(
+            bookmaker="FakeBook", fixture_id="fx1", market_ids=("m1",)), now - 60)
 
         # 2) Anomália (favourite_disagreement) OBÍDE fresh_enough a vynúti nové potvrdenie!
         r2 = rem.refresh_request(refresh.RefreshRequest(
@@ -543,6 +550,41 @@ def test_c7_central_bookmaker_config():
         assert any("FORTUNA_INITIAL_RPS" in w for w in loaded.warnings)
 
         # Fail-closed na inline heslo v proxy
+        # Stake Wave 2B offline: operátor deklaruje desired_max_rps 10, ale efektívny strop je
+        # min(authorized 1.0, desired 10.0, technical 5.0) = 1.0 – bez rozšírenia oprávnenia.
+        stake_cfg = Path(td) / "stake_cfg.json"
+        stake_cfg.write_text(json.dumps({
+            "schema": bookmaker_config.SCHEMA,
+            "defaults": {"freshness": {"prematch_policy_mode": "unified_300s", "candidate_ttl_sec": 300}},
+            "bookmakers": {
+                "stake": {"enabled": True, "desired_max_rps": 10.0, "initial_rps": 2.0,
+                          "proxy": {"mode": "http", "host": "proxy.local", "port": 3128,
+                                    "credentials_ref": "STAKE_PROXY_AUTH"}},
+            },
+        }), encoding="utf-8")
+        st = bookmaker_config.load_bookmaker_config(stake_cfg, env={}).get("stake")
+        assert st.operator_desired_max_rps == 10.0
+        assert st.effective_ceiling_rps == 1.0
+        assert st.initial_rps == 1.0  # zaseknuté na efektívny strop
+        assert st.freshness.mode == "unified_300s"
+        assert st.freshness.candidate_ttl_sec == 300.0
+        assert st.mode == "cdp"
+        assert st.enabled is True
+        assert st.source_authorization.migration_scope == "wave2b_offline"
+        assert st.source_authorization.authorization_kind == "documented_internal_budget"
+        assert st.proxy.mode == "http" and st.proxy.credentials_ref == "STAKE_PROXY_AUTH"
+        red = st.as_redacted_dict()
+        assert red["rate"]["operator_desired_max_rps"] == 10.0
+        assert red["rate"]["effective_ceiling_rps"] == 1.0
+        assert red["rate"]["authorization_kind"] == "documented_internal_budget"
+        # Bez rozšírenia oprávnenia ani pri desired nad technický strop
+        stake_cfg.write_text(json.dumps({
+            "schema": bookmaker_config.SCHEMA,
+            "bookmakers": {"stake": {"desired_max_rps": 50.0}},
+        }), encoding="utf-8")
+        st2 = bookmaker_config.load_bookmaker_config(stake_cfg, env={}).get("stake")
+        assert st2.effective_ceiling_rps == 1.0
+
         bad_proxy = Path(td) / "bad_proxy.json"
         bad_proxy.write_text(json.dumps({
             "schema": bookmaker_config.SCHEMA,

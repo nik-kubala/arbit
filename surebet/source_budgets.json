@@ -46,9 +46,9 @@
     },
     "stake": {
       "bookmaker": "Stake",
-      "migration_scope": "deferred",
+      "migration_scope": "wave2b_offline",
       "authorization_kind": "documented_internal_budget",
-      "authorization_note": "Ponechané v pôvodnom režime (migrácia v ďalšej iterácii).",
+      "authorization_note": "Migrované offline v Wave 2B bez rozšírenia oprávnenia: operátorské tempo ostáva interným konzervatívnym rozpočtom 1 rps, žiadne produkčné aktivovanie vyššieho tempa. Operátor môže v bookmakers.json deklarovať desired_max_rps (napr. 10), ale efektívny strop zostáva min(authorized, desired, technical).",
       "authorized_max_rps": 1.0,
       "technical_max_rps": 5.0,
       "legacy_operating_rps": 1.0,

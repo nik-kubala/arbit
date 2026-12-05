@@ -70,7 +70,7 @@ inicializovaného registra a dostatočných dôkazov zbierajú dáta ďalej, ale
 | `surebet/bookmakers/nike/` | Niké SK (`BOOKMAKERS=nike`): PREMATCH z Node/CDP automatu cez CDP bránu (`INGEST_REMOTE=nike=http://127.0.0.1:8780`), LIVE nie |
 | `surebet/bookmakers/doxxbet/` | DOXXbet (`BOOKMAKERS=doxxbet`): PREMATCH cez CDP bránu, LIVE nie |
 | `surebet/bookmakers/synottip/` | Synottip (`BOOKMAKERS=synottip`): PREMATCH cez CDP bránu (zberač zdieľaný s Tiposom, vlastná identita), LIVE nie |
-| `surebet/bookmakers/stake/` | Stake (`BOOKMAKERS=stake`): PREMATCH cez CDP bránu, detaily len pre turnaje z plánu, LIVE nie |
+| `surebet/bookmakers/stake/` | [Stake PREMATCH](surebet/bookmakers/stake/INTEGRATION.md): CDP brána, natívne trhy, rotácia turnajov a presná revalidácia jedného zápasu. Bez LIVE. |
 | `surebet/bookmakers/tipsport/` | Tipsport SK: LIVE z rozšírenia (receiver 8765) + PREMATCH cez CDP bránu (`prematch-cdp`, doplnok chance.sk), `INGEST_REMOTE=tipsport=URL1\|URL2` |
 | `surebet/cdp_gateway/` | CDP brána (8780): prijíma odpovede Node automatu `tools/bet365-cdp`, trvalé stavy stránok (403/429/výzva), `/odds/v1` |
 | `deploy/`, `surebet/server/` | Linux server: inštalácia, systemd jednotky, `surebetctl`, `surebet-release`, monitor CPU/RAM |

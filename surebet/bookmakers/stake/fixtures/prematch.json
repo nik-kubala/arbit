@@ -1,86 +1,350 @@
 {
   "synthetic": true,
-  "note": "Syntetické odovzdávky zberača tools/bet365-cdp/stake.mjs; žiadne reálne dáta stake.com.",
+  "note": "Syntetické odovzdávky natívneho wire tvaru zberača stake.mjs (native=true). Žiadne reálne dáta stake.com; mená, ID, kurzy a časy sú vymyslené. Provenencia detailne vo fixtures/README.md.",
   "items": [
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
       "body": "soccer|england/premier-league|l",
       "data": {
+        "native": true,
         "sport": "soccer",
         "path": "england/premier-league",
+        "tournament": {
+          "id": 501,
+          "slug": "premier-league",
+          "name": "Premier League",
+          "category": {
+            "slug": "england",
+            "name": "England"
+          },
+          "fixtureCount": 3
+        },
         "light": true,
-        "rows": 2,
+        "rows": 3,
         "fx": [
-          {"slug": "47005898-alpha-beta", "start": 1795542300000, "h": "Alpha FC", "a": "Beta FC", "m": []},
-          {"slug": "47005899-gamma-delta", "start": 1795553100000, "h": "Gamma United", "a": "Delta Town", "m": []}
+          {
+            "id": 47005898,
+            "slug": "1795542300000-alpha-beta",
+            "name": "Alpha FC vs Beta FC",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T17:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Alpha FC",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Beta FC",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Alpha FC"
+                },
+                {
+                  "name": "Beta FC"
+                }
+              ]
+            },
+            "group": []
+          },
+          {
+            "id": 47005899,
+            "slug": "1795553100000-gamma-delta",
+            "name": "Gamma United vs Delta Town",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T20:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Gamma United",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Delta Town",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Gamma United"
+                },
+                {
+                  "name": "Delta Town"
+                }
+              ]
+            },
+            "group": []
+          },
+          {
+            "id": 47005900,
+            "slug": "1795563900000-epsilon-zeta",
+            "name": "Epsilon SC vs Zeta City",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T23:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Epsilon SC",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Zeta City",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Epsilon SC"
+                },
+                {
+                  "name": "Zeta City"
+                }
+              ]
+            },
+            "group": []
+          }
         ]
       },
+      "started_at": 1795499999.5,
       "captured_at": 1795500000.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "soccer|spain/la-liga|l",
+      "body": "soccer|czech/1-liga|l",
       "data": {
+        "native": true,
         "sport": "soccer",
-        "path": "spain/la-liga",
+        "path": "czech/1-liga",
+        "tournament": {
+          "id": 502,
+          "slug": "1-liga",
+          "name": "1. liga",
+          "category": {
+            "slug": "czech",
+            "name": "Czech Republic"
+          },
+          "fixtureCount": 1
+        },
         "light": true,
         "rows": 1,
         "fx": [
-          {"slug": "47006001-epsilon-zeta", "start": 1795560300000, "h": "Epsilon CF", "a": "Zeta CF", "m": []}
+          {
+            "id": 47005901,
+            "slug": "1795643100000-eta-theta",
+            "name": "Eta Praha vs Theta Brno",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-25T21:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Eta Praha",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Theta Brno",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Eta Praha"
+                },
+                {
+                  "name": "Theta Brno"
+                }
+              ]
+            },
+            "group": []
+          }
         ]
       },
-      "captured_at": 1795500005.0,
+      "started_at": 1795499999.5,
+      "captured_at": 1795500000.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "ice-hockey|finland/liiga|l",
+      "body": "ice-hockey|usa/nhl|l",
       "data": {
+        "native": true,
         "sport": "ice-hockey",
-        "path": "finland/liiga",
+        "path": "usa/nhl",
+        "tournament": {
+          "id": 503,
+          "slug": "nhl",
+          "name": "NHL",
+          "category": {
+            "slug": "usa",
+            "name": "USA"
+          },
+          "fixtureCount": 1
+        },
         "light": true,
         "rows": 1,
         "fx": [
-          {"slug": "47007001-eta-theta", "start": 1795545900000, "h": "Eta IFK", "a": "Theta TPS", "m": []}
+          {
+            "id": 47006001,
+            "slug": "1795589100000-rho-sigma",
+            "name": "Rho Rangers vs Sigma Sharks",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-25T06:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Rho Rangers",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Sigma Sharks",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Rho Rangers"
+                },
+                {
+                  "name": "Sigma Sharks"
+                }
+              ]
+            },
+            "group": []
+          }
         ]
       },
-      "captured_at": 1795500010.0,
+      "started_at": 1795499999.6,
+      "captured_at": 1795500000.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "tennis|atp/atp-250|l",
+      "body": "tennis|atp/atp-finals|l",
       "data": {
+        "native": true,
         "sport": "tennis",
-        "path": "atp/atp-250",
+        "path": "atp/atp-finals",
+        "tournament": {
+          "id": 504,
+          "slug": "atp-finals",
+          "name": "ATP Finals",
+          "category": {
+            "slug": "atp",
+            "name": "ATP"
+          },
+          "fixtureCount": 1
+        },
         "light": true,
         "rows": 1,
         "fx": [
-          {"slug": "47008001-iota-kappa", "start": 1795549500000, "h": "Iota Novy", "a": "Kappa Stary", "m": []}
+          {
+            "id": 47008001,
+            "slug": "1795567500000-iota-kappa",
+            "name": "Iota Novak vs Kappa Rafa",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-25T00:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Iota Novak",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Kappa Rafa",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Iota Novak"
+                },
+                {
+                  "name": "Kappa Rafa"
+                }
+              ]
+            },
+            "group": []
+          }
         ]
       },
-      "captured_at": 1795500015.0,
+      "started_at": 1795499999.7,
+      "captured_at": 1795500000.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "volleyball|italy/serie-a|l",
+      "body": "volleyball|italy/superlega|l",
       "data": {
+        "native": true,
         "sport": "volleyball",
-        "path": "italy/serie-a",
+        "path": "italy/superlega",
+        "tournament": {
+          "id": 505,
+          "slug": "superlega",
+          "name": "SuperLega",
+          "category": {
+            "slug": "italy",
+            "name": "Italy"
+          },
+          "fixtureCount": 1
+        },
         "light": true,
         "rows": 1,
         "fx": [
-          {"slug": "47009001-lambda-mu", "start": 1795556700000, "h": "Lambda Perugia", "a": "Mu Modena", "m": []}
+          {
+            "id": 47009001,
+            "slug": "1795560300000-lambda-mu",
+            "name": "Lambda Modena vs Mu Milano",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T22:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Lambda Modena",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Mu Milano",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Lambda Modena"
+                },
+                {
+                  "name": "Mu Milano"
+                }
+              ]
+            },
+            "group": []
+          }
         ]
       },
-      "captured_at": 1795500020.0,
+      "started_at": 1795499999.8,
+      "captured_at": 1795500000.0,
       "via": null
     },
     {
@@ -88,114 +352,1203 @@
       "host": "stake.com",
       "body": "soccer|england/premier-league|f",
       "data": {
+        "native": true,
         "sport": "soccer",
         "path": "england/premier-league",
+        "tournament": {
+          "id": 501,
+          "slug": "premier-league",
+          "name": "Premier League",
+          "category": {
+            "slug": "england",
+            "name": "England"
+          },
+          "fixtureCount": 3
+        },
         "light": false,
-        "rows": 1,
+        "rows": 3,
         "fx": [
           {
-            "slug": "47005898-alpha-beta",
-            "start": 1795542300000,
-            "h": "Alpha FC",
-            "a": "Beta FC",
-            "m": [
-              [1, "", [[1, 2.1], [2, 3.6], [3, 3.4]]],
-              [60, "", [[1, 2.6], [2, 2.2], [3, 4.4]]],
-              [10, "", [[9, 1.35], [10, 2.25], [11, 1.45]]],
-              [11, "", [[4, 1.6], [5, 2.35]]],
-              [29, "", [[74, 1.85], [76, 1.95]]],
-              [18, "total=2.5", [[12, 1.95], [13, 1.85]]],
-              [68, "total=1.5", [[12, 1.6], [13, 2.3]]],
-              [19, "total=1.5", [[12, 2.05], [13, 1.75]]],
-              [20, "total=1.5", [[12, 2.4], [13, 1.55]]],
-              [16, "hcp=-1.5", [[1714, 2.6], [1715, 2.0]]],
-              [202, "setnr=2", [[4, 1.9], [5, 1.9]]],
-              [9, "total=10.5", [[12, 1.85], [13, 1.95]]]
+            "id": 47005898,
+            "slug": "1795542300000-alpha-beta",
+            "name": "Alpha FC vs Beta FC",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T17:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Alpha FC",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Beta FC",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Alpha FC"
+                },
+                {
+                  "name": "Beta FC"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 1,
+                    "name": "1x2",
+                    "markets": [
+                      {
+                        "extId": 88000001,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Alpha FC",
+                            "odds": 2.1,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 3.4,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Beta FC",
+                            "odds": 3.2,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 10,
+                    "name": "Double chance",
+                    "markets": [
+                      {
+                        "extId": 88000010,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 9,
+                            "name": "Alpha FC or Draw",
+                            "odds": 1.3,
+                            "active": true
+                          },
+                          {
+                            "extId": 10,
+                            "name": "Alpha FC or Beta FC",
+                            "odds": 1.25,
+                            "active": true
+                          },
+                          {
+                            "extId": 11,
+                            "name": "Draw or Beta FC",
+                            "odds": 1.6,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 11,
+                    "name": "Draw no bet",
+                    "markets": [
+                      {
+                        "extId": 88000011,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Alpha FC",
+                            "odds": 1.55,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Beta FC",
+                            "odds": 2.3,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 16,
+                    "name": "Handicap {hcp}",
+                    "markets": [
+                      {
+                        "extId": 88000016,
+                        "status": "active",
+                        "specifiers": "hcp=-0.5",
+                        "outcomes": [
+                          {
+                            "extId": 1714,
+                            "name": "Alpha FC (-0.5)",
+                            "odds": 2.05,
+                            "active": true
+                          },
+                          {
+                            "extId": 1715,
+                            "name": "Beta FC (+0.5)",
+                            "odds": 1.72,
+                            "active": true
+                          }
+                        ]
+                      },
+                      {
+                        "extId": 88000017,
+                        "status": "active",
+                        "specifiers": "hcp=1",
+                        "outcomes": [
+                          {
+                            "extId": 1714,
+                            "name": "Alpha FC (+1)",
+                            "odds": 1.4,
+                            "active": true
+                          },
+                          {
+                            "extId": 1715,
+                            "name": "Beta FC (-1)",
+                            "odds": 2.8,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 60,
+                    "name": "1st Half - 1x2",
+                    "markets": [
+                      {
+                        "extId": 88000060,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Alpha FC",
+                            "odds": 2.9,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 2.05,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Beta FC",
+                            "odds": 4.5,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "goals",
+                "templates": [
+                  {
+                    "extId": 29,
+                    "name": "Both teams to score",
+                    "markets": [
+                      {
+                        "extId": 88000029,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 74,
+                            "name": "Yes",
+                            "odds": 1.75,
+                            "active": true
+                          },
+                          {
+                            "extId": 76,
+                            "name": "No",
+                            "odds": 2.0,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 18,
+                    "name": "Total",
+                    "markets": [
+                      {
+                        "extId": 88000018,
+                        "status": "active",
+                        "specifiers": "total=2.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 1.9,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.85,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 68,
+                    "name": "1st Half - Total",
+                    "markets": [
+                      {
+                        "extId": 88000068,
+                        "status": "active",
+                        "specifiers": "total=0.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 1.6,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 2.25,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 19,
+                    "name": "{$competitor1} Total",
+                    "markets": [
+                      {
+                        "extId": 88000019,
+                        "status": "active",
+                        "specifiers": "total=1.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 2.1,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.7,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 20,
+                    "name": "{$competitor2} Total",
+                    "markets": [
+                      {
+                        "extId": 88000020,
+                        "status": "active",
+                        "specifiers": "total=1.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 2.5,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.5,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 9,
+                    "name": "Exact total goals",
+                    "markets": [
+                      {
+                        "extId": 88000021,
+                        "status": "active",
+                        "specifiers": "total=2.75",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 2.2,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.65,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "winner",
+                "templates": [
+                  {
+                    "extId": 1,
+                    "name": "1x2",
+                    "markets": [
+                      {
+                        "extId": 88000001,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Alpha FC",
+                            "odds": 2.1,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 3.4,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Beta FC",
+                            "odds": 3.2,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": 47005899,
+            "slug": "1795553100000-gamma-delta",
+            "name": "Gamma United vs Delta Town",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T20:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Gamma United",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Delta Town",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Gamma United"
+                },
+                {
+                  "name": "Delta Town"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 1,
+                    "name": "1x2",
+                    "markets": [
+                      {
+                        "extId": 88000101,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Gamma United",
+                            "odds": 1.95,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 3.5,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Delta Town",
+                            "odds": 3.6,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 60,
+                    "name": "1st Half - 1x2",
+                    "markets": [
+                      {
+                        "extId": 88000160,
+                        "status": "suspended",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Gamma United",
+                            "odds": 2.7,
+                            "active": false
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 2.1,
+                            "active": false
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Delta Town",
+                            "odds": 4.2,
+                            "active": false
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": 47005900,
+            "slug": "1795563900000-epsilon-zeta",
+            "name": "Epsilon SC vs Zeta City",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T23:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Epsilon SC",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Zeta City",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Epsilon SC"
+                },
+                {
+                  "name": "Zeta City"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 1,
+                    "name": "1x2",
+                    "markets": [
+                      {
+                        "extId": 88000201,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Epsilon SC",
+                            "odds": 2.4,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 3.3,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Zeta City",
+                            "odds": 2.8,
+                            "active": true
+                          }
+                        ]
+                      },
+                      {
+                        "extId": 88000202,
+                        "status": "active",
+                        "specifiers": "exactorder=1",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Epsilon SC",
+                            "odds": 2.5,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 3.4,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Zeta City",
+                            "odds": 2.9,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
             ]
           }
         ]
       },
+      "started_at": 1795500029.5,
       "captured_at": 1795500030.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "ice-hockey|finland/liiga|f",
+      "body": "ice-hockey|usa/nhl|f",
       "data": {
+        "native": true,
         "sport": "ice-hockey",
-        "path": "finland/liiga",
+        "path": "usa/nhl",
+        "tournament": {
+          "id": 503,
+          "slug": "nhl",
+          "name": "NHL",
+          "category": {
+            "slug": "usa",
+            "name": "USA"
+          },
+          "fixtureCount": 1
+        },
         "light": false,
         "rows": 1,
         "fx": [
           {
-            "slug": "47007001-eta-theta",
-            "start": 1795545900000,
-            "h": "Eta IFK",
-            "a": "Theta TPS",
-            "m": [
-              [406, "", [[4, 1.75], [5, 2.1]]],
-              [1, "", [[1, 2.05], [2, 4.2], [3, 4.1]]],
-              [412, "total=5.5", [[12, 1.9], [13, 1.9]]],
-              [410, "hcp=-1.5", [[1714, 2.75], [1715, 1.9]]]
+            "id": 47006001,
+            "slug": "1795589100000-rho-sigma",
+            "name": "Rho Rangers vs Sigma Sharks",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-25T06:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Rho Rangers",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Sigma Sharks",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Rho Rangers"
+                },
+                {
+                  "name": "Sigma Sharks"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 406,
+                    "name": "Winner (Incl. Overtime)",
+                    "markets": [
+                      {
+                        "extId": 88000406,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Rho Rangers",
+                            "odds": 1.8,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Sigma Sharks",
+                            "odds": 1.95,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 1,
+                    "name": "1x2",
+                    "markets": [
+                      {
+                        "extId": 88000401,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Rho Rangers",
+                            "odds": 2.6,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 4.0,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Sigma Sharks",
+                            "odds": 2.3,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "goals",
+                "templates": [
+                  {
+                    "extId": 412,
+                    "name": "Total (Incl. Overtime)",
+                    "markets": [
+                      {
+                        "extId": 88000412,
+                        "status": "active",
+                        "specifiers": "total=6.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 1.85,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.9,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 410,
+                    "name": "Handicap {hcp} (Incl. Overtime)",
+                    "markets": [
+                      {
+                        "extId": 88000410,
+                        "status": "active",
+                        "specifiers": "hcp=0.5",
+                        "outcomes": [
+                          {
+                            "extId": 1714,
+                            "name": "Rho Rangers (+0.5)",
+                            "odds": 1.5,
+                            "active": true
+                          },
+                          {
+                            "extId": 1715,
+                            "name": "Sigma Sharks (-0.5)",
+                            "odds": 2.5,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
             ]
           }
         ]
       },
-      "captured_at": 1795500035.0,
+      "started_at": 1795500030.5,
+      "captured_at": 1795500031.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "tennis|atp/atp-250|f",
+      "body": "tennis|atp/atp-finals|f",
       "data": {
+        "native": true,
         "sport": "tennis",
-        "path": "atp/atp-250",
+        "path": "atp/atp-finals",
+        "tournament": {
+          "id": 504,
+          "slug": "atp-finals",
+          "name": "ATP Finals",
+          "category": {
+            "slug": "atp",
+            "name": "ATP"
+          },
+          "fixtureCount": 1
+        },
         "light": false,
         "rows": 1,
         "fx": [
           {
-            "slug": "47008001-iota-kappa",
-            "start": 1795549500000,
-            "h": "Iota Novy",
-            "a": "Kappa Stary",
-            "m": [
-              [186, "", [[4, 1.55], [5, 2.45]]],
-              [202, "setnr=1", [[4, 1.7], [5, 2.1]]],
-              [202, "setnr=2", [[4, 2.3], [5, 1.6]]]
+            "id": 47008001,
+            "slug": "1795567500000-iota-kappa",
+            "name": "Iota Novak vs Kappa Rafa",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-25T00:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Iota Novak",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Kappa Rafa",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Iota Novak"
+                },
+                {
+                  "name": "Kappa Rafa"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 186,
+                    "name": "Winner",
+                    "markets": [
+                      {
+                        "extId": 88000186,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Iota Novak",
+                            "odds": 1.65,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Kappa Rafa",
+                            "odds": 2.2,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "sets",
+                "templates": [
+                  {
+                    "extId": 202,
+                    "name": "{!setnr} Set - Winner",
+                    "markets": [
+                      {
+                        "extId": 88000202,
+                        "status": "active",
+                        "specifiers": "setnr=1",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Iota Novak",
+                            "odds": 1.7,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Kappa Rafa",
+                            "odds": 2.1,
+                            "active": true
+                          }
+                        ]
+                      },
+                      {
+                        "extId": 88000203,
+                        "status": "active",
+                        "specifiers": "setnr=2",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Iota Novak",
+                            "odds": 1.75,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Kappa Rafa",
+                            "odds": 2.05,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
             ]
           }
         ]
       },
-      "captured_at": 1795500040.0,
+      "started_at": 1795500031.5,
+      "captured_at": 1795500032.0,
       "via": null
     },
     {
       "url": "https://stake.com/_api/v1/graphql",
       "host": "stake.com",
-      "body": "volleyball|italy/serie-a|f",
+      "body": "volleyball|italy/superlega|f",
       "data": {
+        "native": true,
         "sport": "volleyball",
-        "path": "italy/serie-a",
+        "path": "italy/superlega",
+        "tournament": {
+          "id": 505,
+          "slug": "superlega",
+          "name": "SuperLega",
+          "category": {
+            "slug": "italy",
+            "name": "Italy"
+          },
+          "fixtureCount": 1
+        },
         "light": false,
         "rows": 1,
         "fx": [
           {
-            "slug": "47009001-lambda-mu",
-            "start": 1795556700000,
-            "h": "Lambda Perugia",
-            "a": "Mu Modena",
-            "m": [
-              [186, "", [[4, 1.5], [5, 2.6]]],
-              [202, "setnr=1", [[4, 1.65], [5, 2.2]]],
-              [314, "total=3.5", [[12, 1.8], [13, 2.0]]],
-              [188, "hcp=-1.5", [[1714, 2.1], [1715, 1.7]]],
-              [238, "total=180.5", [[12, 1.85], [13, 1.95]]]
+            "id": 47009001,
+            "slug": "1795560300000-lambda-mu",
+            "name": "Lambda Modena vs Mu Milano",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T22:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Lambda Modena",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Mu Milano",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Lambda Modena"
+                },
+                {
+                  "name": "Mu Milano"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 186,
+                    "name": "Winner",
+                    "markets": [
+                      {
+                        "extId": 88009186,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Lambda Modena",
+                            "odds": 1.5,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Mu Milano",
+                            "odds": 2.5,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "sets",
+                "templates": [
+                  {
+                    "extId": 202,
+                    "name": "{!setnr} Set - Winner",
+                    "markets": [
+                      {
+                        "extId": 88009202,
+                        "status": "active",
+                        "specifiers": "setnr=1",
+                        "outcomes": [
+                          {
+                            "extId": 4,
+                            "name": "Lambda Modena",
+                            "odds": 1.55,
+                            "active": true
+                          },
+                          {
+                            "extId": 5,
+                            "name": "Mu Milano",
+                            "odds": 2.35,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 314,
+                    "name": "Total sets",
+                    "markets": [
+                      {
+                        "extId": 88009314,
+                        "status": "active",
+                        "specifiers": "total=4.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 1.85,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.9,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 188,
+                    "name": "Set handicap {hcp}",
+                    "markets": [
+                      {
+                        "extId": 88009188,
+                        "status": "active",
+                        "specifiers": "hcp=-1.5",
+                        "outcomes": [
+                          {
+                            "extId": 1714,
+                            "name": "Lambda Modena (-1.5)",
+                            "odds": 1.95,
+                            "active": true
+                          },
+                          {
+                            "extId": 1715,
+                            "name": "Mu Milano (+1.5)",
+                            "odds": 1.8,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "extId": 238,
+                    "name": "Total points",
+                    "markets": [
+                      {
+                        "extId": 88009238,
+                        "status": "active",
+                        "specifiers": "total=180.5",
+                        "outcomes": [
+                          {
+                            "extId": 12,
+                            "name": "Over",
+                            "odds": 1.9,
+                            "active": true
+                          },
+                          {
+                            "extId": 13,
+                            "name": "Under",
+                            "odds": 1.85,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
             ]
           }
         ]
       },
+      "started_at": 1795500032.5,
+      "captured_at": 1795500033.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "soccer|england/premier-league|d|1795542300000-alpha-beta",
+      "data": {
+        "native": true,
+        "sport": "soccer",
+        "path": "england/premier-league",
+        "tournament": {
+          "id": 501,
+          "slug": "premier-league",
+          "name": "Premier League",
+          "category": {
+            "slug": "england",
+            "name": "England"
+          },
+          "fixtureCount": null
+        },
+        "light": false,
+        "detail": true,
+        "rows": 1,
+        "fx": [
+          {
+            "id": 47005898,
+            "slug": "1795542300000-alpha-beta",
+            "name": "Alpha FC vs Beta FC",
+            "status": "active",
+            "data": {
+              "__typename": "SportFixtureDataMatch",
+              "startTime": "2026-11-24T17:45:00.000Z",
+              "isOutright": false,
+              "teams": [
+                {
+                  "name": "Alpha FC",
+                  "qualifier": "home"
+                },
+                {
+                  "name": "Beta FC",
+                  "qualifier": "away"
+                }
+              ],
+              "competitors": [
+                {
+                  "name": "Alpha FC"
+                },
+                {
+                  "name": "Beta FC"
+                }
+              ]
+            },
+            "group": [
+              {
+                "name": "main",
+                "templates": [
+                  {
+                    "extId": 1,
+                    "name": "1x2",
+                    "markets": [
+                      {
+                        "extId": 88000001,
+                        "status": "active",
+                        "specifiers": "",
+                        "outcomes": [
+                          {
+                            "extId": 1,
+                            "name": "Alpha FC",
+                            "odds": 2.15,
+                            "active": true
+                          },
+                          {
+                            "extId": 2,
+                            "name": "Draw",
+                            "odds": 3.35,
+                            "active": true
+                          },
+                          {
+                            "extId": 3,
+                            "name": "Beta FC",
+                            "odds": 3.15,
+                            "active": true
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "started_at": 1795500044.5,
       "captured_at": 1795500045.0,
       "via": null
     }

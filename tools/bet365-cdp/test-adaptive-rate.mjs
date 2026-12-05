@@ -97,4 +97,32 @@ await Promise.all(Array.from({length: 6}, async () => {
 }));
 assert.equal(starts.length, 6);
 assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fronta nezmenší odstup štartov');
+// Pozadie stránky zíva rozpočet: efektívne tempo = current − background; pôvodné tempo sa neprepisuje.
+{
+  const w2 = world('stake'), r2 = w2.make();
+  r2.setBackground(0.6);
+  assert.ok(await r2.pace(() => false), 'prvá požiadavka ide hneď (rozohriatie)');
+  const t0 = t;
+  assert.ok(await r2.pace(() => false), 'druhá požiadavka prejde');
+  assert.ok(t - t0 >= 1 / (1 - 0.6) - 1e-9, 'tempo znížené o pozadie 0.6/s: ' + (t - t0));
+  assert.equal(r2.current, 1, 'naučené tempo sa nemení – mení sa len efektívne');
+  assert.equal(r2.snapshot().background_rps, 0.6);
+  assert.equal(r2.snapshot().effective_rps, 0.4);
+}
+// Pozadie vyčerpá celý rozpočet: žiadna požiadavka (čaká sa a zakaždým sa preverí zákaz), stav je viditeľný.
+{
+  const w3 = world('stake'), r3 = w3.make();
+  w3.d.sleep = async ms => { t += ms / 1000; await new Promise(r => setTimeout(r, 0)); };   // reálny yield: microtask slučka by inak zahltila setImmediate
+  r3.setBackground(1.0);
+  assert.equal(r3.snapshot().effective_rps, 0);
+  const t1 = t;
+  let off = false;
+  const p = r3.pace(() => off);
+  await new Promise(r => setImmediate(r));
+  off = true;                                        // zákaz sa preverí aj pri vyčerpanom rozpočte
+  assert.equal(await p, false, 'vyčerpaný rozpočet = žiadne vlastné požiadavky');
+  assert.ok(t - t1 < 61, 'čakanie je premostené, nie nekonečné');
+  r3.setBackground(0);
+  assert.equal(r3.snapshot().effective_rps, r3.current, 'bez pozadia pôvodné tempo');
+}
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');
