@@ -263,6 +263,10 @@ Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
 - `blocked` = server vrátil 401/403/407 alebo API presmerovalo (3xx, `redirects=False`) – adaptér už nič
   neposiela; na serveri s `SUREBET_NATIVE_STOP_FILE` zapíše `ACCESS-STOP` (dôvod vrátane cieľa presmerovania
   bez query), ktorý zmaže iba človek. Nezvyšuj frekvenciu, zisti príčinu, až potom marker zmaž a reštartuj.
+- **Autorizácia je výhradne cez proxy.** Chýbajúci alebo `enabled=false` záznam v platnom `proxies.json`,
+  ako aj produkčný profil bez `SUREBET_PROXIES_FILE` a bez centrálnej proxy, vráti trasu `blocked:*`
+  (`proxy_entry_missing_or_disabled` / `proxy_required`); adaptér nikdy neopustí priamu trasu. Proxy je
+  oddelená od ľudského oprávnenia: doložené oprávnenie samé zber nespustí.
 - Veľa `fixture_suspended` v LIVE = zápasy v prestávke (`State 3`), nie chyba.
 
 ## Známe obmedzenia

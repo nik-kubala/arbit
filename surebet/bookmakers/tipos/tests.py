@@ -2075,7 +2075,9 @@ def test_build_from_config():
         assert (a.cycle_sec, a.live_sec, a.info.live, a.prematch_max_age, a.live_max_age) == (240, 5, True, 480, 20)
         assert a.client.http.min_interval == 2.0 and a.client.live_http.lane == "live"
         assert a.client.http.rate.authorized is False and a.client.http.rate.hard == 0.5
-        assert a.hub.func is signalr.connect and a.hub.args == (a.client.live_http,)   # SignalR cez LIVE pruh
+        # Proxy-only Tipos bez trasy: build() zostaví regulátory, ale hub sa potlačí (žiadny direct socket).
+        assert a.hub is None and a.status()["live_detail_disabled"] == "proxy_transport_unsupported"
+        assert a.status()["proxy"]["effective_route"] == "blocked:proxy_required"
         assert a.collect()[0].health.state == "stopped" and not a.ready()
         (config.TIPOS_INITIAL_RPS, config.TIPOS_ADAPTIVE_CEILING_RPS, config.TIPOS_HARD_MAX_RPS,
          config.TIPOS_RATE_WINDOW_SEC, config.TIPOS_RATE_STATE) = (1.0, 2.0, 3.0, 120.0, None)
@@ -2105,14 +2107,14 @@ def test_build_live_proxy_fail_closed():
     from ... import config
     from .adapter import build
 
-    # Produkčný cieľ bez proxy: LIVE pruh aj SignalR hub existujú, marker je čistý, trasa je direct.
+    # Produkčný cieľ bez trasy: proxy-only Tipos je blocked (žiadny direct), hub sa potlačí.
     saved_live = config.TIPOS_LIVE_SEC
     try:
         config.TIPOS_LIVE_SEC = 5.0
         a = build()
-        assert a.hub is not None and a.client.live_http is not a.client.http
-        assert a.status()["live_detail_disabled"] is None
-        assert a.status()["proxy"]["effective_route"] == "direct"
+        assert a.hub is None and a.client.live_http is not a.client.http
+        assert a.status()["live_detail_disabled"] == "proxy_transport_unsupported"
+        assert a.status()["proxy"]["effective_route"] == "blocked:proxy_required"
         assert a.client.http.session.trust_env is False
         # Centrálna proxy: adaptér sa skladá offline, hub je potlačený, PREMATCH HTTP pruh má proxy trasu.
         with tempfile.TemporaryDirectory() as td:

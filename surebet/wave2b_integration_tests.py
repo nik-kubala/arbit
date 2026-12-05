@@ -723,6 +723,30 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
                     raise AssertionError("zápis cez chybný register zmenil cudzie trasy")
                 assert registry.read_text() == damaged
 
+        # Platný register bez zapnutého záznamu Tiposu (chýba alebo enabled=false) nesmie skončiť
+        # priamym spojením – autorizácia je výhradne cez proxy.
+        missing_registry = Path(td, "proxies-missing.json")
+        missing_registry.write_text('{"schema":"surebet-proxies/1","bookmakers":{}}', encoding="utf-8")
+        disabled_registry = Path(td, "proxies-disabled.json")
+        disabled_registry.write_text('{"schema":"surebet-proxies/1","bookmakers":{"tipos":{"enabled":false}}}',
+                                     encoding="utf-8")
+        for registry in (missing_registry, disabled_registry):
+            route = proxy_mod.resolve_proxy_for_bookmaker("tipos", proxies_file=registry)
+            assert route.enabled is True and route.effective_route.startswith("blocked:"), route
+            client = http_mod.PoliteHTTP("http://127.0.0.1:9", {}, name="tipos", proxy=route, redirects=False)
+            with patch.object(client.session, "request", side_effect=AssertionError("direct connection")):
+                assert client.get("/").error == "proxy_config_error"
+
+        # Bez akejkoľvek trasy je proxy-only zdroj vždy blocked – bez env heuristiky a bez direct fallbacku.
+        with patch.dict(os.environ, {"SUREBET_PROXIES_FILE": ""}, clear=False):
+            route = proxy_mod.resolve_proxy_for_bookmaker("tipos")
+        assert route.enabled is True and route.error == "proxy_required", route
+        assert route.effective_route == "blocked:proxy_required"
+
+        with patch.object(proxy_mod.bookmaker_config, "load_source_budgets", side_effect=ValueError("schema")):
+            route = proxy_mod.resolve_proxy_for_bookmaker("tipos", proxies_file=missing_registry)
+        assert route.effective_route == "blocked:source_policy_unavailable"
+
 
 def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
     """Overenie: 10-min prah, deduplikácia incidentov, trvalý ACCESS-STOP bez spamu,

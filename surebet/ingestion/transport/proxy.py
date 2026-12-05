@@ -9,7 +9,8 @@ Bezpečnostné invarianty:
 - `session.trust_env = False` pri každom pripojení cez tento modul: prostredie (`HTTP_PROXY` atď.)
   nesmie neúmyselne presmerovať iného bookmakera.
 - Test spojenia overuje iba TCP / handshake voči samotnej proxy (nikdy neposiela požiadavky na stávkovku).
-- Tipos zachováva `ACCESS-STOP` a ostatné ochrany prístupu bez automatickej rotácie IP/trás.
+- Tipos zachováva `ACCESS-STOP` a ostatné ochrany prístupu bez automatickej rotácie IP/trás a jeho
+  autorizácia je výhradne cez proxy – chýbajúca/zakázaná trasa je `blocked:*`, nikdy `direct`.
 """
 from __future__ import annotations
 
@@ -451,6 +452,9 @@ class ProxyConfigStore:
         with self._lock:
             pub = self._load_public()["bookmakers"].get(key) or {}
         auth = self._budgets().get(key)
+        if not spec.enabled and auth is not None and auth.proxy_authorization_kind:
+            # Autorizácia výhradne cez proxy: chýbajúca trasa sa nesmie zobraziť ako direct.
+            spec = ResolvedProxy(bookmaker=key, enabled=True, source="direct", error="proxy_required")
         return {
             **spec.public_dict(),
             "bookmaker_name": auth.bookmaker if auth else key.capitalize(),
@@ -482,8 +486,17 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
       1. Centrálny `proxies.json` (`proxies_file` alebo `SUREBET_PROXIES_FILE`), ak pre bookmakera existuje zapnutý záznam.
       2. `bookmaker_cfg.proxy` z `surebet-bookmakers-config/1` (`bookmakers.json`), ak `mode != 'direct'`.
       3. `direct`.
+
+    Ak zdroj dokumentuje autorizáciu výhradne cez proxy, platný register bez zapnutého záznamu alebo chýbajúca
+    trasa vráti `blocked:*` – nikdy priame spojenie.
     """
     key = str(bookmaker or "").strip().lower()
+    try:
+        auth = bookmaker_config.load_source_budgets()[key]
+    except (ValueError, KeyError, TypeError, OSError):
+        return ResolvedProxy(bookmaker=key, enabled=True, source="source_budgets.json",
+                             error="source_policy_unavailable")
+    proxy_only = bool(auth.proxy_authorization_kind)
     pf = proxies_file or os.environ.get(ENV_PROXIES_FILE)
     if pf:
         store = ProxyConfigStore(pf)
@@ -493,6 +506,9 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
             return ResolvedProxy(bookmaker=key, enabled=True, source="proxies.json", error=str(e))
         if spec.enabled or spec.error:
             return spec
+        if proxy_only:
+            return ResolvedProxy(bookmaker=key, enabled=True, source="proxies.json",
+                                 error="proxy_entry_missing_or_disabled")
     if bookmaker_cfg is not None and bookmaker_cfg.proxy.mode != "direct":
         ps = bookmaker_cfg.proxy
         secrets: dict[str, dict[str, str]] = {}
@@ -513,6 +529,8 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
             source="bookmakers.json",
             error=err,
         )
+    if proxy_only:
+        return ResolvedProxy(bookmaker=key, enabled=True, source="direct", error="proxy_required")
     return ResolvedProxy(bookmaker=key, enabled=False, source="direct")
 
 
