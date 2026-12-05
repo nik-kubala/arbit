@@ -919,7 +919,7 @@ def test_central_bookmaker_states():
         sites.write_text(json.dumps({"version": 1, "sites": {"synottip": {"state": "auth_required"},
                                                             "stake": {"state": "enabled"}}}))
         dev = DevSource(clock)
-        for book in ("NikeSK", "Stake"):
+        for book in ("NikeSK", "Tipos", "Stake"):
             dev.publish(book, "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
         ep = Endpoint(DEV, "test")
         with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg),
@@ -930,7 +930,7 @@ def test_central_bookmaker_states():
         rows = hub.ops_view()["bookmaker_states"]
         assert {k: v["state"] for k, v in rows.items() if k in
                 ("fortuna", "nike", "tipos", "synottip", "stake")} == {
-            "fortuna": "stopped", "nike": "healthy", "tipos": "disabled",
+            "fortuna": "stopped", "nike": "healthy", "tipos": "healthy",
             "synottip": "blocked", "stake": "disabled"}
         assert all(book != "Stake" for book, _ in ep.listed)
 
