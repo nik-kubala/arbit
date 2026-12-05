@@ -35,6 +35,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
+from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import CLOSED, INTERVAL, Coverage, Fixture, Health
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
@@ -242,7 +243,10 @@ class CaptureSource:
     def __init__(self, clock: Callable[[], float] = time.time,
                  freshness_policy: PrematchFreshnessPolicy | None = None) -> None:
         self._clock = clock
-        self._freshness = freshness_policy or DEFAULT_PREMATCH_POLICY
+        if freshness_policy is None:
+            cfg = load_bookmaker_config().get(SITE)
+            freshness_policy = cfg.freshness if cfg is not None else DEFAULT_PREMATCH_POLICY
+        self._freshness = freshness_policy
         self._lock = threading.Lock()
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
         self._listed: dict[str, _Listing] = {}
