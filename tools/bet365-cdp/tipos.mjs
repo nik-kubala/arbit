@@ -2,14 +2,20 @@
 // NEPRIHLÁSENÁ karta v okne automatu. Každú požiadavku vykoná otvorená stránka (fetch v jej kontexte), plánuje ich
 // tento program. Stránka pri načítaní dostane anonymný kľúč relácie a posiela ho v každej svojej požiadavke; program
 // ho číta len z jej vlastnej prevádzky (d.token()) a používa len v tej istej stránke – nikam sa neukladá ani neloguje.
-// Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz. Tempo učí AdaptiveRate
-// (adaptive-rate.mjs: "${site}_rps" = pôvodné tempo, "${site}_hard_max_rps" = povolený strop), 5xx s Retry-After
+// Zásady: len čítanie ponuky, žiadne prihlásenie. Rozpočet = séria štartov požiadaviek v regulátore tempo
+// (AdaptiveRate.pace): odstupy dodržuje každá požiadavka vrátane cielenej revalidácie, odpovede sa môžu prekrývať.
+// Tempo učí AdaptiveRate (adaptive-rate.mjs: "${site}_rps" = pôvodné tempo, "${site}_hard_max_rps" = povolený strop), 5xx s Retry-After
 // predlžuje pauzu. Synottip má fail-closed strop 1 požiadavka/s (autorizovaný rozpočet) bez ohľadu na konfiguráciu;
 // Tipos rast nad pôvodné tempo len explicitným `tipos_hard_max_rps` (technický strop platformy 10/s).
 // Pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min STOJÍ (dlhší Retry-After platí),
 // tempo klesne na 75 %, brána dostane `__surebet_blocked` (miestny zákaz) a nič sa NEopakuje ani NEobnovuje.
-// Výnimka SynotTip 401: ojedinelá 401 overenej relácie sa preskočí, opakovaná obnoví reláciu (on401(), SKIP_401, RENEW_MAX).
-// Keď API prestane kľúč prijímať, stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
+// SynotTip 401 je terminálny rovnako: žiadne preskočenie, žiadna obnova relácie ani nové načítanie stránky –
+// ani pri relácii, ktorá predtým úspešne odpovedala (rozhodnutie prevádzky; natívne sporadické 401 z 29. 11. 2026
+// sa ako výnimka neakceptujú). Keď API prestane kľúč prijímať pri bežnej odpovedi (nie prístupové odmietnutie),
+// stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
+// Aktívna cielená revalidácia (C4): položky z `GET /api/ingest-verify` obslúži verifyFixture() – detail zápasu
+// cez ten istý regulátor a ten istý sériový rozpočet, výsledok na `POST /api/ingest-verify-result`
+// (createVerifyPoller, plan.mjs). Verify sa neobchádza zákaz ani pauzu a s bežným zberom zdieľa dedup detailov.
 //   zoznam športu: GetWebStandardEvents {CategoryID, [From, To,] Top, Skip, GameIds} -> zápasy športu s trhmi naraz
 //     Tipos: jedna požiadavka Top 1000 s From/To (pôvodné správanie).
 //     Synottip: stránkuje sa (Top = synottip_page_size, predvolene 100, Skip += počet zápasov stránky, najviac
@@ -24,7 +30,7 @@
 //   detail zápasu: GetWebStandardEventExt {EventID}                 -> všetky trhy zápasu (len spárované zápasy)
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server
 // (surebet/bookmakers/tipos/api.py), takže zmena čítania trhov nevyžaduje novú verziu tohto programu.
-import {siteOff, looksHtml} from './plan.mjs';
+import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 export const TIPOS_ORIGIN = 'https://tipkurz.etipos.sk';
 export const TIPOS_HOME = TIPOS_ORIGIN + '/';
@@ -119,23 +125,54 @@ const fields = b => {
 // Zápasy jednej stránky zoznamu (pole 5 „Events“ v Base každej úrovne stromu); null = nedá sa prečítať.
 // Miesta, kde zápasy visia, sú tie isté, ktoré prechádza serverový `walk()`.
 const kids = (m, f) => m.filter(x => x[0] === f).map(x => x[1]);
-function pageEventList(b64) {
+// Zápasy jedného stromu kategórií (zoznam aj detail zdieľajú rovnakú štruktúru EventTree); throw = nečitateľné.
+function treeEvents(tree) {
   const events = node => {                 // zápasy jednej úrovne: Base (pole 1) -> Events (pole 5)*
     const base = kids(node, 1)[0];
     return Buffer.isBuffer(base) ? kids(fields(base), 5) : [];
   };
+  const out = [];
+  for (const sport of kids(fields(tree), 1)) {                    // L2 šport
+    out.push(...events(fields(sport)));
+    for (const country of kids(fields(sport), 4)) {               // L3 krajina
+      out.push(...events(fields(country)));
+      for (const league of kids(fields(country), 2)) out.push(...events(fields(league)));   // L4 súťaž
+    }
+  }
+  return out;
+}
+function pageEventList(b64) {
   try {
     const tree = kids(fields(Buffer.from(b64, 'base64')), 1)[0];
     if (!Buffer.isBuffer(tree)) return null;
-    const out = [];
-    for (const sport of kids(fields(tree), 1)) {                    // L2 šport
-      out.push(...events(fields(sport)));
-      for (const country of kids(fields(sport), 4)) {               // L3 krajina
-        out.push(...events(fields(country)));
-        for (const league of kids(fields(country), 2)) out.push(...events(fields(league)));   // L4 súťaž
+    return treeEvents(tree);
+  } catch (_) { return null; }
+}
+// Obsah detailu GetWebStandardEventExt pre cielenú revalidáciu: natívne ID zápasu a ID všetkých trhov/výberov,
+// ktoré odpoveď nesie. Ext pole 1 = EventResp -> pole 1 EventTree (rovnaký strom ako zoznam); Event pole 6
+// GameGroups -> pole 3 Games -> pole 6 Details; Detail pole 1 = ID (varint, v kontrakte desiatkový reťazec),
+// pole 4 Odds -> pole 1 TipID (reťazec). null = nečitateľné alebo cudzie; stavy výberov sa tu neposudzujú
+// (dôveryhodnosť a stavy kontroluje brána).
+export function detailContents(b64) {
+  try {
+    const resp = kids(fields(Buffer.from(b64, 'base64')), 1)[0];
+    if (!Buffer.isBuffer(resp)) return null;
+    const tree = kids(fields(resp), 1)[0];
+    if (!Buffer.isBuffer(tree)) return null;
+    const events = treeEvents(tree);
+    if (events.length !== 1) return null;
+    const ev = fields(events[0]), eventId = kids(ev, 1)[0];
+    if (!Number.isSafeInteger(eventId) || eventId <= 0) return null;
+    const marketIds = [], selectionIds = [];
+    for (const group of kids(ev, 6)) for (const game of kids(fields(group), 3)) for (const det of kids(fields(game), 6)) {
+      const df = fields(det), mid = kids(df, 1)[0];
+      if (Number.isSafeInteger(mid)) marketIds.push(String(mid));
+      for (const odd of kids(df, 4)) {
+        const tid = kids(fields(odd), 1)[0];
+        if (Buffer.isBuffer(tid)) selectionIds.push(tid.toString('utf8'));
       }
     }
-    return out;
+    return {eventId, marketIds, selectionIds};
   } catch (_) { return null; }
 }
 // Počet zápasov v jednej stránke zoznamu – podľa neho sa posúva Skip; -1 = nedá sa prečítať.
@@ -206,21 +243,18 @@ export function availableGames(b64) {
 
 // Meškanie, od ktorého sa práca hlási ako materiálna (rast tempa); pod ním sa tempo neučí nahor.
 const MATERIAL_BACKLOG = 3;
-// SynotTip 29. 11. 2026 (produkcia): backend vracia sporadické HTTP 401 (telo = všeobecná WCF chyba, bez
-// WWW-Authenticate) aj natívnym požiadavkám stránky s platným kľúčom (GetWebHomeData hneď po GetLiveInitData,
-// getServerTime) a ten istý kľúč potom ďalej platí; natívna aplikácia na 401 nereaguje a reláciu obnovuje len pri
-// Result SessionExpired (location.reload). Overená relácia (stránka už odpovedala) preto ojedinelú 401 preskočí
-// (najviac SKIP_401 po sebe); ďalšia 401 po sebe alebo 401 skôr než prvou úspešnou odpoveďou = obnova relácie
-// (nové načítanie stránky = nový GetLiveInitData), najviac RENEW_MAX za hodinu. Stránka otvorená obnovou, ktorá
-// odmietne skôr než prvou úspešnou odpoveďou, alebo vyčerpaný limit = terminálny stop ako pri ostatných zákazoch.
-const SKIP_401 = 2, RENEW_MAX = 6, RENEW_SEC = 3600;
+// Prístupové odmietnutie (401/403/407/429/overovacia stránka) je pre obe stránky terminálne: nič sa neopakuje,
+// relácia sa neobnovuje a stránka sa kvôli nemu nenačítava. Natívne pozorovanie zo 29. 11. 2026 (sporadické 401
+// aj pri platnom anonymnom kľúči, natívna aplikácia na ne nereaguje) je zachytené v INTEGRATION.md ako história;
+// prevádzka ho ako výnimku neakceptuje. Historické kľúče stavu `renewals`/`fresh401` sa ignorujú.
 const F2_HOURS = 72;              // hodiny UTC, nie lokálne kalendárne dni
 const F2_TTL = 300;               // kandidátsky TTL PREMATCH (C2 unified_300s), nezvyšovať kvôli F2
 // Každá povolená kategória začína plným kolom; zúžené kolo musí potvrdiť brána.
 
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null,
-  //     say(...), cfg, load(), save(obj)}; load/save sú merge (main.mjs `collectorState`) a kľúč relácie v nich nikdy nie je.
+  //     say(...), cfg, load(), save(obj), api?}; load/save sú merge (main.mjs `collectorState`) a kľúč relácie v nich nikdy nie je.
+  // `api` (fetch gateway, main.mjs) zapne C4 verify poller (len Synottip).
   constructor(d) {
     this.d = d;
     this.S = d.site || SITES.tipos;                 // ktorá stránka (Tipos / Synottip); nastavenia majú predponu podľa nej
@@ -251,8 +285,7 @@ export class TiposCollector {
     this.details = c[k + '_details'] === true || !this.full;
     // Stránkovanie zoznamu: Synottip vracia najviac `Top` zápasov a ďalšie sa pýtajú cez Skip (archív synottip.js:278-302,
     // tam predvolene Top 500 / 6 strán). Tipos ostáva na jednej požiadavke Top 1000 ako doteraz.
-    // Synottip: stránkovanie, obnova relácie po 401 a katalóg športov.
-    this.renewable = k === 'synottip';
+    // Synottip: stránkovanie a katalóg športov.
     // Synottip so všetkými typmi trhov: futbal 500 zápasov = 16,5 MB (29. 11. 2026). 100 na stránku: pri 200 trvala
     // stránka futbalu 2,6–3,6 s (7,3 MB, pasívne CDP 30. 11. 2026), čo 15 % požiadaviek obehu posúvalo nad latenčnú
     // brzdu regulátora (p95 > 1,8 × baseline) a tempo uviazlo na 0,25/s.
@@ -277,13 +310,14 @@ export class TiposCollector {
       d.say && d.say(this.S.label + ': stránka opakovane odmieta požiadavky – zber 30 min stojí.');
     }
     this.deniedBefore = (Number(st.denied) || 0) < 3 ? (Number(st.denied) || 0) : 0;
-    this.renewals = (Array.isArray(st.renewals) ? st.renewals : []).map(Number).filter(Number.isFinite);
-    this.fresh401 = Number(st.fresh401) || 0;      // 1 = stránka je otvorená obnovou po 401 a ešte neodpovedala úspešne
-    this.reload = false;                           // obnova relácie: starým kľúčom sa už nič nežiada
-    this.c401 = 0;                                 // 401 po sebe od poslednej úspešnej odpovede tejto stránky
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
+    this.detailInflight = new Map();               // EventID -> zdieľaná upstream požiadavka (dedup verify/bežného detailu)
+    this.verifyCache = new Map();                  // EventID -> {at, detailContents} posledného čerstvého detailu
+    this.verifyPolling = false;
+    this.verifyPoller = this.S.site === 'synottip' && d.api ? this.attachVerifyPoller() : null;
     this.counts = {}; this.denied = 0; this.noTokenSince = 0;
-    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0};
+    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0,
+      requests: 0, verifyOk: 0, verifyFail: 0};
     this.wrongHost = 0; this.pageFail = 0;
   }
   get rate() { return this.limiter.current; }
@@ -313,35 +347,14 @@ export class TiposCollector {
     this.d.say && this.d.say(`${this.S.label}: ${status === 'challenge' ? 'overovacia stránka' : 'HTTP ' + status}` +
       ` pri ${kind} – prístup zastavený, obnovu povoľuje operátor`);
   }
-  // SynotTip 401: overená relácia ojedinelú 401 preskočí (SKIP_401 po sebe), inak obnova relácie; false = terminálny stop.
-  on401(kind, settle) {
-    if (!this.stat.ok || this.c401 >= SKIP_401) return this.renew(kind, settle);
-    settle('transient'); this.c401++; this.stat.fail++; this.stat.lastFail = this.d.now();
-    this.stat.err = 'HTTP 401 – ojedinelé odmietnutie, relácia platí ďalej';
-    this.d.say && this.d.say(`${this.S.label}: HTTP 401 pri ${kind} – ojedinelé odmietnutie overenej relácie, pokračujem bez nového načítania (${this.c401}/${SKIP_401} po sebe)`);
-    return true;
-  }
-  renew(kind, settle) {
-    const n = this.d.now(), recent = this.renewals.filter(t => n - t < RENEW_SEC), fresh = !this.stat.ok;
-    if (recent.length >= RENEW_MAX || (fresh && this.fresh401 >= 1)) {
-      this.d.say && this.d.say(`${this.S.label}: HTTP 401 aj po obnove relácie (${fresh ? 'čerstvá relácia odmietnutá znova' : RENEW_MAX + ' obnov za hodinu'})`);
-      return false;
-    }
-    settle('invalid');                             // nie je to signál tempa (izolované 401 pri stálom tempe)
-    this.renewals = [...recent, n]; this.fresh401 = 1;
-    this.d.save && this.d.save({renewals: this.renewals, fresh401: this.fresh401});
-    this.reload = true; this.stat.fail++; this.stat.lastFail = n;
-    this.stat.err = 'HTTP 401 – obnovujem reláciu stránky';
-    this.d.say && this.d.say(`${this.S.label}: HTTP 401 pri ${kind} – obnovujem reláciu načítaním stránky (${this.renewals.length}/${RENEW_MAX} za hodinu)`);
-    return true;
-  }
-  async get(ep, body) {       // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
-    if (this.reload || this.blocked()) return null;
+  async get(ep, body) {       // jedna požiadavka; pace drží sériovosť tempa, fetchy sa môžu prekrývať (verify + bežný zber)
+    if (this.blocked()) return null;
     const t = this.d.token && this.d.token();
     if (!t || !t.tok) return null;
     const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
     const demand = this.pressure();
     if (!(await this.limiter.pace(() => this.blocked()))) return null;     // tempo, pauza aj miestny zákaz
+    this.stat.requests++;      // vlastná požiadavka kolektora (sieťový permit oddelí pozadie stránky)
     const startedAt = this.d.now();
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
     let r;
@@ -356,7 +369,6 @@ export class TiposCollector {
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
     const retry = retryAfter(r.retry, this.d.now());
-    if (r.s === 401 && this.renewable && this.on401(kind, settle)) return null;
     if (restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
     if (r.s !== 200) { settle(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let j;
@@ -374,8 +386,7 @@ export class TiposCollector {
     }
     settle('ok');
     if (this.deniedBefore) { this.deniedBefore = 0; this.d.save && this.d.save({denied: 0}); }
-    if (this.fresh401) { this.fresh401 = 0; this.d.save && this.d.save({fresh401: 0}); }
-    this.denied = 0; this.c401 = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
+    this.denied = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     return j.ReturnValue;
   }
   // AvailableGames = dôkaz, ktoré typy trhov šport naozaj ponúka. Synottip ďalšou dávkou žiada GAME_IDS ∪ posledné
@@ -439,7 +450,7 @@ export class TiposCollector {
     this.f2Counts.set(id, counts);
   }
   filterPageCost() {
-    if (this.blocked() || this.reload) return 0;
+    if (this.blocked()) return 0;
     const limiter = this.limiter, sample = limiter.snapshot(), p95 = sample.latency_ms.p95;
     if (sample.sample_count < 20 || sample.success_rate < 0.98 || !p95 ||
         (limiter.n < 20 && limiter.n !== limiter.ok) ||
@@ -562,14 +573,77 @@ export class TiposCollector {
     if (scoped) this._f2Count(id, 'pagination_abort');
     return null;
   }
+  // Detail zápasu cez ten istý regulátor; súbežné žiadosti o ten istý EventID (verify + bežný zber)
+  // zdieľajú jednu upstream požiadavku aj jeden upload na bránu (dedup podľa EventID počas letu).
+  async _fetchDetail(id) {
+    const rv = await this.get('GetWebStandardEventExt', detailBody(id));
+    if (!rv) return null;
+    await this.d.upload({url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
+    return rv;
+  }
   async detail(id) {
     id = String(id);
     this.attempt.set(id, this.d.now());
-    const rv = await this.get('GetWebStandardEventExt', detailBody(id));
-    if (!rv) return null;
-    this.lastDetail.set(id, this.d.now()); this.stat.details++;
-    await this.d.upload({url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
+    let job = this.detailInflight.get(id);
+    if (!job) {
+      job = this._fetchDetail(id).finally(() => { if (this.detailInflight.get(id) === job) this.detailInflight.delete(id); });
+      this.detailInflight.set(id, job);
+    }
+    const rv = await job;
+    if (rv) {
+      const at = this.d.now();
+      this.lastDetail.set(id, at); this.stat.details++;
+      const contents = detailContents(rv);
+      if (contents) this.verifyCache.set(id, {at, contents});
+    }
     return rv;
+  }
+  // Cielené overenie / revalidácia jedného zápasu pred publikáciou (C4 verify hook): detail cez ten istý
+  // sériový rozpočet. ok = čerstvé pozorovanie obsahuje žiadané trhy a výbery konkrétne tohto zápasu;
+  // dôveryhodnosť, stavy a TTL posudzuje brána z odovzdaného detailu (rovnaká cesta ako bežný zber).
+  async verifyFixture(item) {
+    const id = String(item && item.fixture_id != null ? item.fixture_id : '');
+    const fail = status => { this.stat.verifyFail++; return {ok: false, status, deduplicated: false}; };
+    if (!/^\d+$/.test(id)) return fail('invalid_request');
+    if (this.blocked()) return fail('source_unavailable');
+    const now = this.d.now();
+    const deadline = Number.isFinite(item && item.deadline_at) ? item.deadline_at : Infinity;
+    if (now >= deadline) return fail('timeout');
+    const maxAge = Number.isFinite(item && item.max_confirmed_age_sec) ? item.max_confirmed_age_sec : 15;
+    const wantM = new Set((Array.isArray(item && item.market_ids) ? item.market_ids : []).map(String));
+    const wantS = new Set((Array.isArray(item && item.selection_ids) ? item.selection_ids : []).map(String));
+    const covers = c => c && (!wantM.size || [...wantM].every(m => c.marketIds.includes(m)))
+      && (!wantS.size || [...wantS].every(s => c.selectionIds.includes(s)));
+    if (!(item && item.force_fresh)) {
+      const prev = this.lastDetail.get(id) || 0, cached = this.verifyCache.get(id);
+      if (prev && now - prev <= maxAge && cached && now - cached.at <= maxAge && cached.contents.eventId === Number(id) && covers(cached.contents)) {
+        this.stat.verifyOk++;
+        return {ok: true, status: 'fresh_enough', confirmed_at: prev, deduplicated: false};
+      }
+    }
+    const dedup = this.detailInflight.has(id);
+    const rv = await this.detail(id).catch(() => null);
+    const fin = (ok, status) => {
+      if (ok) this.stat.verifyOk++; else this.stat.verifyFail++;
+      return {ok, status, confirmed_at: this.lastDetail.get(id) || null, deduplicated: dedup};
+    };
+    if (this.blocked()) return fin(false, 'source_unavailable');
+    if (!rv) return fin(false, this.d.now() >= deadline ? 'timeout' : 'fetch_failed');
+    if (this.d.now() >= deadline) return fin(false, 'timeout');
+    const contents = detailContents(rv);
+    if (!contents || contents.eventId !== Number(id)) return fin(false, 'mismatched_fixture');
+    if (!covers(contents)) return fin(false, 'missing_markets');
+    return fin(true, 'refreshed');
+  }
+  // Zdieľaný C4 poller (plan.mjs): položky brány z /api/ingest-verify, výsledok na /api/ingest-verify-result.
+  attachVerifyPoller() {
+    this.verifyPoller = createVerifyPoller({
+      api: this.d.api, site: this.S.site,
+      onVerify: async item => (await this.verifyFixture(item)).ok,
+      isOff: () => this.blocked(),
+      now: () => this.d.now(),
+    });
+    return this.verifyPoller;
   }
   ids(kind) {
     const p = this.d.plan() || {};
@@ -633,13 +707,14 @@ export class TiposCollector {
       games: Object.fromEntries(this.games), available: Object.fromEntries(this.available),
       f2: f2slot, f2_sports: [...this.f2Sports].sort((a, b) => a - b),
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
-      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
+      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '',
+      requests: s.requests, verify_ok: s.verifyOk, verify_fail: s.verifyFail};
   }
   async run(stopped) {
     let stateAt = 0;
     for (;;) {
       if (stopped()) return 'stopped';
-      if (this.reload || this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
+      if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
       const n = this.d.now();
       if (this.denied >= 3) {          // kľúč stránky už neplatí -> nové načítanie stránky (a evidencia, koľkokrát po sebe)
         this.d.save && this.d.save({denied: this.deniedBefore + 1, deniedAt: n});
@@ -657,6 +732,12 @@ export class TiposCollector {
         continue;
       }
       this.noTokenSince = 0;
+      // Verify poller beží mimo step(): obslúži položky brány bez blokovania bežného zberu; dedup detailov
+      // zaručuje najviac jednu upstream požiadavku na zápas a obe cesty čakajú v tej istej sérii tempa.
+      if (this.verifyPoller && !this.verifyPolling) {
+        this.verifyPolling = true;
+        this.verifyPoller.pollOnce().catch(() => {}).finally(() => { this.verifyPolling = false; });
+      }
       if (!(await this.step())) await this.d.sleep(500);
     }
   }

@@ -99,7 +99,7 @@ Fallback signály (fail close, žiadne zvýšenie TTL ani limitov):
   plné; filtrovaná stránka, ktorá neprešla kontrolou, sa nikdy neposiela na bránu;
 - HTTP 400 na filtrované kolo = server filter pre TÚTO kategóriu nepodporuje: žiadny 30-min stop,
   žiadny prístupový zákaz, kategória ostáva plná do reštartu (auto-clear by spôsobil ping-pong
-  plné/filtrované pokusy). Existujúci režim obnovy relácie pri 401 a STOP pri 403/407/429 či výzve sa nemenia;
+  plné/filtrované pokusy). Terminálny STOP pri 401/403/407/429 či výzve sa nemenia (žiadna obnova relácie);
 - nezdravý regulátor, neznáme trvanie aktívnej kategórie alebo nedostatočná rezerva do 300 s → plné;
 - oneskorená filtrovaná stránka staršia než posledné úplné kolo kategórie sa ignoruje (nevzkriesi
   odstránený zápas). Legitímne odstránenie/presun zápasu je dôvod pre plné kolo, nikdy pre filtrované mazanie.
@@ -113,7 +113,7 @@ Brána hlási výsledok (`filtered_pass`) pre presné zdrojové plné kolo. Po z
 vráti na plné kolá do reštartu.
 
 Spoločný sériový plánovač: tempo nemusí dosiahnuť `initial_rps`. F2 vyžaduje zdravú vzorku regulátora
-(aspoň 20 požiadaviek, ≥98 % úspešnosť, p95 pod hranicou brzdy), bez pauzy či rozbehnutej obnovy relácie.
+(aspoň 20 požiadaviek, ≥98 % úspešnosť, p95 pod hranicou brzdy), bez pauzy.
 Pre všetky aktívne kategórie vrátane tých mimo F2 odhadne trvanie plného obehu:
 pre každú berie väčšie z posledného trvania a počtu strán × (`margin / current_rps` + p95 odozvy).
 K súčtu pripočíta jeden katalóg; ak je `list_sec` alebo posledný odstup v kategórii dlhší, použije ten.
@@ -176,21 +176,18 @@ obchádzanie. Pred otvorením karty `tiposLoop` čaká, kým nevyprší `blocked
 `adaptive_rate.backoff` (`collectorState.paused()`), takže sa karta po zákaze ani počas pauzy
 z `Retry-After` znova neotvára.
 
-**HTTP 401 = ojedinelé odmietnutie, nie koniec relácie** (29. 11. 2026, produkcia proxmox2). Backend
-SynotTipu vracia sporadické HTTP 401 aj natívnym požiadavkám stránky s platným anonymným kľúčom:
-`GetWebHomeData` hneď po úspešnom `GetLiveInitData` a `getServerTime` (2 z 55 za 29 min) dostali 401,
-ďalšie natívne požiadavky s tým istým kľúčom prešli (`Result` 1) a kľúč platil ešte hodinu po načítaní
-stránky aj 41 min po 401 nášho zberača. Telo 401 je všeobecná WCF chyba (`jsonerror`, „There was an
-error processing the request.“) bez `WWW-Authenticate`. Natívna aplikácia na HTTP 401 nereaguje; reláciu
-obnovuje iba pri `Result` `SessionExpired` (3) načítaním stránky (nový `GetLiveInitData`). Zberač
-(`on401()` v `tipos.mjs`) preto pri 401 neposiela `__surebet_blocked`: stránka, ktorá už odpovedala,
-ojedinelú 401 preskočí a pokračuje tým istým kľúčom (najviac 2 po sebe; výsledok `transient`, takže
-častejšie 401 brzdia tempo). Tretia 401 po sebe alebo 401 skôr než prvá úspešná odpoveď stránky = obnova
-relácie: starým kľúčom už nič nežiada, `run()` vráti `page` a `tiposLoop` stránku načíta znova a nový kľúč
-prečíta z jej vlastnej prevádzky. Obnova je ohraničená (`renew()`): najviac 6 za hodinu (`renewals`
-v `synottip-state.json`) a stránka otvorená obnovou, ktorá odmietne skôr než prvou úspešnou odpoveďou
-(`fresh401`), alebo vyčerpaný limit = pôvodný terminálny stop (`auth_required`, obnovu povoľuje
-operátor). Tipos 401 ostáva terminálny – sporadické 401 tam doložené nie sú.
+**HTTP 401 = terminálny zákaz ako 403/407/429/overovacia stránka** (rozhodnutie prevádzky 5. 12. 2026).
+Žiadne preskočenie, žiadna obnova relácie, žiadne nové načítanie stránky, žiadne opakovanie – ani pri
+relácii, ktorá predtým úspešne odpovedala. Prvá 401 (kedykoľvek v živote relácie, aj v strede stránkovanej
+dávky) ukončí zber: 30 min stop, tempo na 75 %, hlásenie `__surebet_blocked` a ďalšia požiadavka sa už
+neodošle; obnovu povoľuje operátor. Historické pozorovanie (zostáva ako história, nie ako pravidlo):
+29. 11. 2026 backend SynotTipu vracal sporadické HTTP 401 aj natívnym požiadavkám stránky s platným
+anonymným kľúčom (`GetWebHomeData` hneď po `GetLiveInitData`, `getServerTime`; všeobecná WCF chyba bez
+`WWW-Authenticate`), kľúč potom platil ďalej a natívna aplikácia na 401 nereagovala. Predchádzajúci zberač
+(`on401()`/`renew()`, do 5. 12. 2026) ojedinelú 401 overenej relácie preskočil a po tretej reláciu obnovil
+novým načítaním stránky; táto výnimka je z kódu odstránená a vymierené správanie je terminálne pre Tipos
+aj SynotTip. Vypršanie anonymnej relácie pri bežnej odpovedi (API vráti `Result != 1`, nie HTTP odmietnutie)
+sa za prístupové odmietnutie nepovažuje – stránka sa načíta znova a dostane nový anonymný kľúč ako doteraz.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -217,8 +214,18 @@ Dekóder protobuf (`surebet.bookmakers.tipos.api`), plán a uploady (`tools/bet3
 inspector. Špecifické pre balík zostáva mapovanie (`mapping.py`, Synottip pravidlá) a
 `cdp_source` (identita `synottip`, host `synottip.sk`).
 
-**Revalidácia (C4):** brána môže počkať na nový bežný vstup bez dodatočnej požiadavky
-stávkovke. Pri vynútenom overení musí mať každý požadovaný trh dôveryhodné potvrdenie
+**Revalidácia (C4):** brána môže počkať na nový bežný vstup bez dodatočnej požiadavky stávkovke
+(pasívna cesta). Aktívna cesta je v zberači implementovaná (`verifyFixture`/`createVerifyPoller`
+v `tipos.mjs`, offline testy v `test-tipos.mjs` vrátane replayu voči reálnym záznamom detailov):
+položku z `GET /api/ingest-verify` vybaví cieleným detailom `GetWebStandardEventExt` cez ten istý
+regulátor a ten istý sériový rozpočet (fail-closed strop 1/s, dedup letu detailu podľa `EventID`),
+výsledok hlási na `POST /api/ingest-verify-result`. ok platí len pre čerstvé pozorovanie obsahujúce
+žiadané trhy aj výbery konkrétneho zápasu (zhoda natívneho `Event.Id` s `EventID` požiadavky, prítomnosť
+všetkých `market_ids`/`selection_ids`); cudzí detail, chýbajúci trh či výber alebo meškanie za lehotu =
+neúspech s dôvodom, nahrávka ide na bránu rovnakou cestou ako bežný zber a brána ju tiež validuje sama.
+Aktivácia vyžaduje, aby brána pre synottip verify položky zverejňovala (namiesto hardcoded pasívneho
+režimu) a `main.mjs` zberačovi odovzdal `api`; dovtedy ostáva revalidácia pasívna a verify poller je nečinný.
+Pri vynútenom overení musí mať každý požadovaný trh dôveryhodné potvrdenie
 novšie než začiatok požiadavky a obsahovať požadované výbery. Iný trh toho istého zápasu,
 starý kurz ani ACK fronty nestačia. Bez dôkazu v lehote sa príležitosť nepotvrdí.
 Pri detaile musí byť pred prvým zápisom preukázaná zhoda jedného natívneho `Event.Id` s `EventID` požiadavky. Prázdny, viacnásobný alebo cudzí detail nesmie meniť ponuku ani ukončiť PREMATCH iného zápasu.

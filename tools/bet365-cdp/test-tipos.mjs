@@ -1,6 +1,6 @@
 // Testy zberača Tiposu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITE_SPORTS, SITES, GAME_IDS, MAX_GAME_ID, CATALOGUE_SEC, wcfDate, listBody, detailBody, catalogueBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents, pageGames, availableGames, catalogueSports} from './tipos.mjs';
+import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITE_SPORTS, SITES, GAME_IDS, MAX_GAME_ID, CATALOGUE_SEC, wcfDate, listBody, detailBody, catalogueBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents, pageGames, availableGames, catalogueSports, detailContents} from './tipos.mjs';
 
 const LIST = TIPOS_ORIGIN + API + 'GetWebStandardEvents', DETAIL = TIPOS_ORIGIN + API + 'GetWebStandardEventExt';
 // odpoveď zoznamu: pole 1 (strom, tu prázdny) + pole 3 = počet zápasov
@@ -407,11 +407,10 @@ assert.equal(w.sent.find(x => x.url === TIPOS_ORIGIN + '/__surebet_blocked').dat
 const nCh = w.calls.length; w.t += 60;
 guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w.calls.length, nCh);
 
-// SynotTip (29. 11. 2026, produkcia): backend vracia sporadické HTTP 401 aj natívnym požiadavkám stránky s platným
-// kľúčom a ten istý kľúč potom ďalej platí (natívna aplikácia pokračuje bez načítania). Overená relácia preto ojedinelú
-// 401 preskočí; až tretia 401 po sebe obnoví reláciu (nové načítanie = nový GetLiveInitData). Stránka, ktorá ešte
-// neodpovedala, sa obnoví raz; ak aj tá odmietne skôr než prvou úspešnou odpoveďou, alebo je vyčerpaný hodinový limit
-// obnov, platí terminálny stav ako pri ostatných zákazoch.
+// SynotTip 401 = terminálny zákaz ako 403/407/429/overovacia stránka (rozhodnutie prevádzky): žiadne preskočenie,
+// žiadna obnova relácie, žiadne nové načítanie stránky, žiadne opakovanie – ani pri relácii, ktorá predtým
+// úspešne odpovedala. Natívne sporadické 401 z 29. 11. 2026 sa už ako výnimka neakceptujú: jediná 401 ukončí
+// zber na 30 min, hlási sa bráne a tempo klesne na 75 % (rovnaká cesta ako pri ostatných zákazoch).
 const synWorld = (mode, state) => {
   const x = world((ep, body) => (mode.s === 200 ? ok(ep, body) : {s: mode.s}), {cfg: {synottip_sports: [28]}, state});
   x.d.site = SITES.synottip; return x;
@@ -422,62 +421,34 @@ let mode = {s: 200};
 w = synWorld(mode); c = new TiposCollector(w.d);
 assert.equal(await c.step(), true); assert.equal(w.calls.length, 1);
 await synStep(w, c, 401);
-assert.equal(w.calls.length, 2); assert.equal(synBlocked(w), undefined, 'sporadická 401 nie je zákaz stránky');
-assert.equal(c.blockedUntil, 0); assert.equal(c.rate, 1, 'ojedinelá 401 tempo neznižuje');
-assert.equal(c.reload, false, 'overená relácia sa pri ojedinelej 401 nenačítava znova');
-assert.equal(c.state().err, 'HTTP 401 – ojedinelé odmietnutie, relácia platí ďalej'); assert.equal(c.state().last_status, 401);
-assert.equal(w.state.renewals, undefined);
-assert.ok(w.said.some(s => /HTTP 401 pri discovery – ojedinelé odmietnutie overenej relácie, pokračujem bez nového načítania \(1\/2 po sebe\)/.test(s)));
-await synStep(w, c, 401); assert.equal(w.calls.length, 3); assert.equal(c.reload, false);
-await synStep(w, c, 200); assert.equal(w.calls.length, 4); assert.equal(c.c401, 0, 'úspešná odpoveď nuluje 401 po sebe');
-assert.equal(c.state().err, '');
-await synStep(w, c, 401); await synStep(w, c, 401); assert.equal(c.reload, false); assert.equal(w.state.renewals, undefined);
-// tretia 401 po sebe = obnova relácie
-await synStep(w, c, 401); assert.equal(w.calls.length, 7);
-assert.equal(synBlocked(w), undefined); assert.equal(c.rate, 1, 'tempo sa pri obnove relácie neznižuje');
-assert.equal(c.state().err, 'HTTP 401 – obnovujem reláciu stránky');
-assert.equal(w.state.renewals.length, 1); assert.equal(w.state.fresh401, 1);
-assert.ok(w.said.some(s => /HTTP 401 pri discovery – obnovujem reláciu načítaním stránky \(1\/6 za hodinu\)/.test(s)));
+assert.equal(w.calls.length, 2, '401 spotrebuje len svoju požiadavku, nič sa neopakuje');
+assert.deepEqual(synBlocked(w).data, {status: 401, until: c.blockedUntil * 1000}, 'prvá 401 overenej relácie = trvalý zákaz');
+assert.ok(c.blocked()); assert.equal(c.rate, 0.75, 'terminálny stav: tempo na 75 %');
+assert.equal(c.state().err, 'HTTP 401'); assert.equal(c.state().last_status, 401);
+assert.equal(w.state.renewals, undefined); assert.equal(w.state.fresh401, undefined);
+const n401t = w.calls.length; w.t += 60;
 guard = 0;
-assert.equal(await c.run(() => ++guard > 3), 'page', 'obnova = nové načítanie stránky (nový kľúč)');
-assert.equal(w.calls.length, 7, 'starým kľúčom sa už nič nežiada');
-// stránka otvorená obnovou, ktorá odmietne skôr než prvou úspešnou odpoveďou = terminálny stav
-let w2 = synWorld(mode, w.state); w2.t = w.t + 15; c = new TiposCollector(w2.d);
-mode.s = 401; assert.equal(await c.step(), true);
-assert.deepEqual(synBlocked(w2).data, {status: 401, until: c.blockedUntil * 1000}, 'odmietnutá obnovená relácia = trvalý zákaz');
-assert.ok(c.blocked()); assert.equal(c.rate, 0.75, 'terminálny stav: tempo na 75 %'); assert.equal(c.state().err, 'HTTP 401');
-assert.ok(w2.said.some(s => /HTTP 401 aj po obnove relácie \(čerstvá relácia odmietnutá znova\)/.test(s)));
-const n401s = w2.calls.length; w2.t += 60;
-guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w2.calls.length, n401s);
-// bežne otvorená stránka: 401 skôr než prvá úspešná odpoveď smie reláciu obnoviť raz, druhá = terminálny stav
+assert.equal(await c.run(() => ++guard > 3), 'stopped', 'zákaz kartu neotvára znova');
+assert.equal(w.calls.length, n401t, 'po 401 žiadna ďalšia požiadavka');
+assert.equal(await c.step(), false);
+// 401 skôr než prvá úspešná odpoveď: rovnaký terminálny stav, žiadna obnova novou stránkou
 mode = {s: 401}; w = synWorld(mode); c = new TiposCollector(w.d);
-assert.equal(await c.step(), true); assert.equal(synBlocked(w), undefined); assert.equal(w.state.fresh401, 1);
-guard = 0; assert.equal(await c.run(() => ++guard > 3), 'page');
-let w3 = synWorld(mode, w.state); w3.t = w.t + 15; c = new TiposCollector(w3.d);
-assert.equal(await c.step(), true); assert.equal(synBlocked(w3).data.status, 401);
-// úspešná odpoveď obnovenej relácie nuluje príznak
-mode = {s: 200}; w = synWorld(mode, {fresh401: 1}); c = new TiposCollector(w.d);
-await c.step(); assert.equal(w.state.fresh401, 0);
-// hodinový limit obnov: 6 obnov za poslednú hodinu = terminálny stav; staršie obnovy sa nepočítajú
-mode = {s: 200}; w = synWorld(mode, {renewals: [400, 500, 600, 700, 800, 900]}); c = new TiposCollector(w.d);
-await c.step(); for (let i = 0; i < 3; i++) await synStep(w, c, 401);
-assert.equal(synBlocked(w).data.status, 401, 'vyčerpaný limit obnov = trvalý zákaz');
-assert.ok(w.said.some(s => /HTTP 401 aj po obnove relácie \(6 obnov za hodinu\)/.test(s)));
-mode = {s: 200}; w = synWorld(mode, {renewals: [1000 - 3601, 1000 - 3700, 400, 500, 600, 700]}); c = new TiposCollector(w.d);
-await c.step(); for (let i = 0; i < 3; i++) await synStep(w, c, 401);
-assert.equal(synBlocked(w), undefined); assert.equal(w.state.renewals.length, 5, 'obnovy staršie ako hodina vypadnú');
-// zákaz po ojedinelej 401 ostáva terminálny
-mode = {s: 200}; w = synWorld(mode); c = new TiposCollector(w.d);
-await c.step(); await synStep(w, c, 401); await synStep(w, c, 403);
-assert.equal(synBlocked(w).data.status, 403);
+assert.equal(await c.step(), true);
+assert.equal(synBlocked(w).data.status, 401); assert.ok(c.blocked());
+guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w.calls.length, 1);
+// uložené kľúče starých obnov (renewals/fresh401) sa ignorujú – nový zberač ich nenesie ani nezapisuje
+mode = {s: 200}; w = synWorld(mode, {renewals: [400, 500, 600, 700, 800, 900], fresh401: 1}); c = new TiposCollector(w.d);
+assert.equal(c.renewals, undefined); assert.equal(c.fresh401, undefined); assert.equal(c.reload, undefined);
+await c.step();
+assert.equal(w.state.fresh401, 1, 'staré kľúče sa nemazú, len sa nečítajú'); assert.ok(!w.saved.some(o => 'renewals' in o || 'fresh401' in o), 'nové kľúče sa nezapisujú');
 // 403/407/429 a overovacia stránka ostávajú pre SynotTip terminálne bez obnovy
 for (const s of [403, 407, 429, 'challenge']) {
   mode = {s: 200}; w = synWorld(mode); c = new TiposCollector(w.d);
   await c.step(); await synStep(w, c, s);
-  assert.equal(synBlocked(w).data.status, s, s + ' = trvalý zákaz'); assert.equal(w.state.renewals, undefined);
+  assert.equal(synBlocked(w).data.status, s, s + ' = trvalý zákaz');
 }
 // 401 v strede stránkovanej dávky: stránka 1 ide na server, 401 preruší dávku (brána podľa
-// neúplnej dávky nič neodstráni); ďalšia dávka má nový pass a pokračuje na overenej relácii.
+// neúplnej dávky nič neodstráni) a je to terminálny zákaz – dávka sa nikdy nedokončí.
 {
   const ww = world((ep, body) => ({Result: 1, Token: body.Token, ReturnValue: body.Skip === 0 ? listPage(2, 3) : listPage(1, 3)}),
     {cfg: {synottip_sports: [28], synottip_page_size: 2, synottip_max_pages: 5, synottip_list_sec: 5}});
@@ -502,19 +473,11 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.equal(upsMid.length, 1, 'brána dostane len prvú stránku; neúplnú dávku nič neodstráni');
   assert.equal(upsMid[0].page, 0);
   assert.equal(cc.events, 3);
-  ww.t += 6;
-  ww.d.evalAsync = async expr => {
-    const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
-    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
-    ww.calls.push({ep: path.replace(API, ''), body, t: ww.t});
-    ww.t += 0.1;
-    return JSON.stringify({s: 200, t: JSON.stringify({Result: 1, Token: body.Token, ReturnValue: body.Skip === 0 ? listPage(2, 3) : listPage(1, 3)})});
-  };
-  assert.equal(await cc.step(), true, 'ďalšia dávka pokračuje na overenej relácii');
-  assert.equal(ww.calls.length, 4);
-  const upsNext = ww.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).map(x => JSON.parse(x.body));
-  assert.notEqual(upsNext.at(-1).pass, upsMid[0].pass, 'nová dávka = nový pass');
-  assert.equal(cc.reload, false);
+  assert.equal(synBlocked(ww).data.status, 401, '401 v strede dávky = trvalý zákaz');
+  assert.ok(cc.blocked());
+  const nMid = ww.calls.length; ww.t += 60;
+  guard = 0; assert.equal(await cc.run(() => ++guard > 3), 'stopped');
+  assert.equal(ww.calls.length, nMid, 'po zákaze nič nebeží');
 }
 
 // F2 proti syntetickému protobufu so skutočnou schémou Event.Date.
@@ -746,5 +709,138 @@ for (const s of [403, 407, 429, 'challenge']) {
     assert.equal(w.calls.length, 3);
     assert.equal(w.sent.at(-1).data.status, denied);
   }
+}
+// ---- Aktívna cielená revalidácia (C4) pre Synottip: verify položky brány cez createVerifyPoller ----
+{
+  // syntetický detail GetWebStandardEventExt (schéma app.min.js): Ext pole 1 EventResp -> pole 1 EventTree
+  // -> pole 1 šport -> pole 4 krajina -> pole 2 liga -> Base pole 5 zápas; Event pole 6 GameGroups -> pole 3
+  // Games -> pole 6 Details (Detail pole 1 ID varint, pole 4 Odds -> pole 1 TipID reťazec).
+  const odds = tips => Buffer.concat(tips.map(t => pb(4, pb(1, Buffer.from(String(t))))));
+  const pbDetail = (id, tips) => pb(6, Buffer.concat([pb(1, id), odds(tips)]));
+  const detailRv = (eventId, details) => {
+    const games = pb(3, Buffer.concat(details.map(([id, tips]) => pbDetail(id, tips))));
+    const ev = Buffer.concat([pb(1, eventId), pb(2, Buffer.from('Zapas')), pb(6, games)]);
+    const league = pb(1, Buffer.concat([pb(1, Buffer.from('10')), pb(2, Buffer.from('Liga')), pb(5, ev)]));
+    const sport = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('28')), pb(2, Buffer.from('Futbal'))])), pb(4, Buffer.concat([pb(1, pb(1, Buffer.from('21'))), pb(2, league)]))]);
+    return Buffer.concat([pb(1, pb(1, pb(1, sport)))]).toString('base64');
+  };
+  const det = detailRv(4321, [[111, ['1', 'x', '2']], [222, ['over', 'under']]]);
+  // rovnaký parser proti bajtovo reálnym záznamom detailov (offline, bez siete): presné natívne ID zápasu
+  // a počty trhov/výberov zapisujú fixtures synottip balíka
+  const {readFileSync} = await import('node:fs');
+  const {gunzipSync} = await import('node:zlib');
+  const FIXD = new URL('../../surebet/bookmakers/synottip/fixtures/', import.meta.url);
+  for (const [name, eid, markets, selections] of [['prematch_ext_3925289', 3925289, 194, 754], ['probe_ext_3906268', 3906268, 74, 202],
+    ['probe_ext_3966550', 3966550, 72, 185], ['probe_ext_3990278', 3990278, 65, 141], ['probe_ext_3993929', 3993929, 12, 28]]) {
+    const rec = JSON.parse(gunzipSync(readFileSync(new URL(name + '.json.gz', FIXD))));
+    const c = detailContents(rec.response.ReturnValue);
+    assert.ok(c && c.eventId === eid && c.marketIds.length === markets && c.selectionIds.length === selections,
+      name + ': natívne ID a počty trhov/výberov z reálneho záznamu');
+  }
+
+  assert.deepEqual(detailContents(det), {eventId: 4321, marketIds: ['111', '222'], selectionIds: ['1', 'x', '2', 'over', 'under']});
+  assert.equal(detailContents(Buffer.from('cudzie').toString('base64')), null, 'nečitateľná odpoveď = null');
+  assert.equal(detailContents(listPage(1, 1)), null, 'zoznam (bez Ext obalu) nie je detail');
+
+  // verifyFixture: cielený detail cez ten istý rozpočet; výsledok berie do úvahy žiadané trhy/výbery
+  const verifyWorld = (rv, extra = {}) => {
+    const x = world((ep, body) => ({Result: 1, Token: body.Token, ReturnValue: ep === 'GetWebStandardEventExt' ? rv : listPage(1, 1)}),
+      {cfg: {synottip_sports: [28], synottip_list_sec: 1000}, ...extra});
+    x.d.site = SITES.synottip; return x;
+  };
+  w = verifyWorld(det); c = new TiposCollector(w.d);
+  const bad = await c.verifyFixture({fixture_id: '12x3'});
+  assert.equal(bad.ok, false); assert.equal(bad.status, 'invalid_request'); assert.equal(w.calls.length, 0, 'neplatné ID nežiada');
+  const late = await c.verifyFixture({fixture_id: '4321', deadline_at: w.t - 1});
+  assert.equal(late.ok, false); assert.equal(late.status, 'timeout'); assert.equal(w.calls.length, 0, 'po termíne sa nežiada');
+  const item = {request_id: 'r1', fixture_id: '4321', market_ids: ['111'], selection_ids: ['2'], deadline_at: w.t + 4};
+  const res = await c.verifyFixture(item);
+  assert.equal(res.ok, true); assert.equal(res.status, 'refreshed');
+  assert.equal(w.calls.length, 1); assert.equal(w.calls[0].ep, 'GetWebStandardEventExt'); assert.equal(w.calls[0].body.EventID, 4321);
+  assert.ok(w.sent.some(x => /GetWebStandardEventExt$/.test(x.url)), 'detail ide na bránu rovnako ako bežný');
+  assert.equal(c.stat.verifyOk, 1); assert.equal(c.state().verify_ok, 1);
+  // žiadaný trh/výber, ktorý detail neobsahuje: čerstvé pozorovanie, ale ok = false
+  const miss = await c.verifyFixture({fixture_id: '4321', market_ids: ['999'], force_fresh: true, deadline_at: w.t + 4});
+  assert.equal(miss.ok, false); assert.equal(miss.status, 'missing_markets');
+  const missSel = await c.verifyFixture({fixture_id: '4321', selection_ids: ['1', 'neexistuje'], force_fresh: true, deadline_at: w.t + 4});
+  assert.equal(missSel.ok, false); assert.equal(missSel.status, 'missing_markets');
+  // detail iného zápasu (iné EventId): ok = false, nahrávka sa ale odovzdá – brána ju odmietne vlastnou kontrolou
+  const wx2 = verifyWorld(detailRv(9999, [[111, ['1']]])), cx2 = new TiposCollector(wx2.d);
+  const alien = await cx2.verifyFixture({fixture_id: '4321', deadline_at: wx2.t + 4});
+  assert.equal(alien.ok, false); assert.equal(alien.status, 'mismatched_fixture');
+  assert.equal(wx2.sent.filter(x => /GetWebStandardEventExt$/.test(x.url)).length, 1);
+  // čerstvosť bez novej požiadavky: detail v rámci max_confirmed_age_sec s dokrytými trhmi/výbermi
+  const wx3 = verifyWorld(det), cx3 = new TiposCollector(wx3.d);
+  await cx3.verifyFixture({fixture_id: '4321', market_ids: ['111'], selection_ids: ['2'], deadline_at: wx3.t + 4});
+  const nFresh = wx3.calls.length;
+  wx3.t += 10;
+  const fresh = await cx3.verifyFixture({fixture_id: '4321', market_ids: ['111'], selection_ids: ['2'], deadline_at: wx3.t + 4});
+  assert.equal(fresh.ok, true); assert.equal(fresh.status, 'fresh_enough');
+  assert.equal(wx3.calls.length, nFresh, 'čerstvý detail sa nežiada znova');
+  // force_fresh vyžaduje nové potvrdenie
+  const forced = await cx3.verifyFixture({fixture_id: '4321', market_ids: ['999'], force_fresh: true, deadline_at: wx3.t + 4});
+  assert.equal(forced.ok, false); assert.equal(wx3.calls.length, nFresh + 1, 'force_fresh žiada znova');
+  const forcedOk = await cx3.verifyFixture({fixture_id: '4321', market_ids: ['111'], force_fresh: true, deadline_at: wx3.t + 4});
+  assert.equal(forcedOk.ok, true); assert.equal(forcedOk.status, 'refreshed');
+  // súbežné požiadavky na ten istý zápas zdieľajú jednu upstream požiadavku (dedup podľa EventID)
+  const wx4 = verifyWorld(det), cx4 = new TiposCollector(wx4.d);
+  const p1 = cx4.verifyFixture({fixture_id: '4321', deadline_at: wx4.t + 30});
+  const p2 = cx4.verifyFixture({fixture_id: '4321', deadline_at: wx4.t + 30});
+  const [r1x, r2x] = await Promise.all([p1, p2]);
+  assert.equal(wx4.calls.filter(x => x.ep === 'GetWebStandardEventExt').length, 1, 'jedna upstream požiadavka pre dvoch čakateľov');
+  assert.ok(r1x.ok && r2x.ok); assert.ok(r2x.deduplicated, 'druhý čakateľ zdieľa let');
+  assert.equal(wx4.sent.filter(x => /GetWebStandardEventExt$/.test(x.url)).length, 1, 'na bránu ide detail raz');
+  // verify detail spotrebuje ten istý rozpočet: odstup vlastných požiadaviek drží limiter (1/s)
+  const wx5 = verifyWorld(det), cx5 = new TiposCollector(wx5.d);
+  await cx5.verifyFixture({fixture_id: '4321', deadline_at: wx5.t + 30});
+  await cx5.verifyFixture({fixture_id: '4321', force_fresh: true, deadline_at: wx5.t + 30});
+  const detCalls = wx5.calls.filter(x => x.ep === 'GetWebStandardEventExt');
+  assert.ok(detCalls[1].t - detCalls[0].t >= 1 - 1e-9, 'druhá verify požiadavka čakala na tempo 1/s: ' + (detCalls[1].t - detCalls[0].t));
+  // poller: by_site položka sa vybaví a výsledok sa pošle späť
+  const wx6 = verifyWorld(det), cx6 = new TiposCollector(wx6.d);
+  assert.equal(cx6.verifyPoller, null, 'bez api sa poller nezapne');
+  const posted = [], vbody = {at: wx6.t, by_site: {synottip: [{request_id: 'r9', fixture_id: '4321', market_ids: ['111'], selection_ids: ['2'], deadline_at: wx6.t + 30}]}};
+  const mockApi = async (path, opts) => {
+    if (path === '/api/ingest-verify') return {ok: true, text: async () => JSON.stringify(vbody)};
+    posted.push(JSON.parse(opts.body)); return {ok: true, text: async () => '{}'};
+  };
+  cx6.d.api = mockApi; cx6.attachVerifyPoller();
+  const pres = await cx6.verifyPoller.pollOnce();
+  assert.deepEqual(pres, {polled: true, handled: 1});
+  assert.deepEqual(posted, [{request_id: 'r9', ok: true}]);
+  // po termíne položky sa poller ani nesnaží
+  vbody.by_site.synottip[0].deadline_at = wx6.t - 1; posted.length = 0;
+  const skip = await cx6.verifyPoller.pollOnce();
+  assert.equal(skip.handled, 0); assert.equal(posted.length, 0);
+  // blokovaný zdroj: poller podľa zdieľanej zmluvy vôbec nepoluje; priame onVerify zlyhá bez požiadavky na stávkovku
+  vbody.by_site.synottip[0].deadline_at = wx6.t + 30; posted.length = 0;
+  cx6.blockedUntil = wx6.t + 60;
+  const off = await cx6.verifyPoller.pollOnce();
+  assert.deepEqual(off, {polled: false, handled: 0}, 'blokovaný zdroj: poller stojí'); assert.equal(posted.length, 0);
+  const direct = await cx6.verifyFixture({fixture_id: '4321', deadline_at: wx6.t + 30});
+  assert.equal(direct.ok, false); assert.equal(direct.status, 'source_unavailable');
+  assert.equal(wx6.calls.filter(x => x.ep === 'GetWebStandardEventExt').length, 1, 'blokovaný zdroj nežiada');
+  // bežná slučka: poller sa obslúži a výsledok dorazí
+  const wx7 = verifyWorld(det), cx7 = new TiposCollector(wx7.d);
+  const vbody2 = {at: wx7.t, by_site: {synottip: [{request_id: 'r10', fixture_id: '4321', deadline_at: wx7.t + 30}]}};
+  const posted2 = [];
+  cx7.d.api = async (path, opts) => {
+    if (path === '/api/ingest-verify') return {ok: true, text: async () => JSON.stringify(vbody2)};
+    posted2.push(JSON.parse(opts.body)); return {ok: true, text: async () => '{}'};
+  };
+  cx7.attachVerifyPoller();
+  guard = 0;
+  assert.equal(await cx7.run(() => posted2.length ? true : ++guard > 200), 'stopped');
+  assert.equal(posted2.length, 1); assert.equal(posted2[0].request_id, 'r10');
+  assert.ok(wx7.calls.some(x => x.ep === 'GetWebStandardEventExt' && x.body.EventID === 4321));
+  // dve force_fresh verify po sebe držia odstup regulátora (fail-closed 1/s) a učenie z výsledkov pokračuje
+  const wx8 = verifyWorld(det);
+  const cx8 = new TiposCollector(wx8.d);
+  await cx8.verifyFixture({fixture_id: '4321', deadline_at: wx8.t + 30});
+  await cx8.verifyFixture({fixture_id: '4321', force_fresh: true, deadline_at: wx8.t + 30});
+  const npCalls = wx8.calls.filter(x => x.ep === 'GetWebStandardEventExt');
+  assert.ok(npCalls.length === 2 && npCalls[1].t - npCalls[0].t >= 0.5, 'vlastný pacing drží odstup aj pri verify: ' + (npCalls[1].t - npCalls[0].t));
+  assert.ok(cx8.stat.requests >= 2, 'vlastné požiadavky sa počítajú pre oddelenie od pozadia');
+  assert.ok(cx8.state().adaptive_rate.sample_count >= 2, 'učenie z výsledkov pokračuje');
 }
 console.log('tipos: všetky testy prešli ✅');

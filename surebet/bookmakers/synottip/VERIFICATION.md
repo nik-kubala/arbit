@@ -119,7 +119,7 @@ stránky 0,2–0,9 s. Regulátor potom dvakrát rástol (`healthy_recovery` 0,25
 | Reálny PREMATCH zber | OVERENÉ | Produkcia 29. 11. 2026 22:05: 24 športov, 1 365 zápasov, 99 918 trhov, 370 532 výberov; detaily vypnuté (nepotrebné). |
 | Reálny LIVE zber | NESPLNENÉ | LIVE sa vedome nezbiera (`info.live=False`) – pre CDP cestu neponúkaný; natívny LIVE hub zostáva na vetve. |
 | Komplexné pokrytie dostupnej ponuky | OVERENÉ (PREMATCH, okamih merania) | Všetkých 24 športov katalógu bez LIVE, 450/450 ponúkaných typov trhov, 255/255 úplných dávok za 7 min, 1 351 z 1 365 zápasov s počtom trhov = `DetailCount`; 14 neúplných (vzorka: začatý zápas). Platí pre katalóg a filter ponuky stránky – typ trhu, ktorý stávkovka nehlási ani v `AvailableGames`, ani v `DetailCount`, by sa nezistil. |
-| Zostávajúce neoverené správanie | NEOVERENÉ | Terminálny stop po odmietnutej obnove relácie (len offline), správanie pri 403/429/challenge naživo. |
+| Zostávajúce neoverené správanie | NEOVERENÉ | Správanie pri 401/403/429/challenge naživo (terminálny zákaz zatiaľ len offline); obnova relácie po 401 je z kódu odstránená (5. 12. 2026). |
 
 ## Kompatibilita s inšpektorom kurzov
 
@@ -252,3 +252,27 @@ Reprodukcia: `python -m surebet.bookmakers.synottip.budget_replay "$RUN" --valid
 **C4 (iba offline).** `node tools/bet365-cdp/synottip-replay-slots.mjs` vygeneruje sloty cez spoločný AdaptiveRate s virtuálnymi hodinami. `python -m surebet.bookmakers.synottip.revalidation_replay --slots-file SLOTS.json` spotrebuje tie isté sloty; nevytvára druhý regulátor. Rezerva v demonštračnom scenári je 50 %, nevyužitá časť je k dispozícii druhej vrstve. Z 30 slotov bolo 21 pre pozadie, 1 pre detail a 8 bez práce. Dvaja čakatelia na trh `478806894` zdieľali jeden detail: čerstvé pozorovanie potvrdilo výber dlhšiemu po 2,667 s, krátky skončil po 1,200 s bez potvrdenia. Toto nie je prepočet ani potvrdenie viacnohej arbitráže. Aktívny transport nie je zapojený a produkčná C4 ostáva pasívna. Na skutočný cutover treba povolený dátový vstup, časovo zosúladené signály prekryvu a overenie celého prepočtu Scannerom.
 
 Samostatný offline test posiela požiadavku z `ArbRevalidator` do replayu a nechá Inspector znovu načítať všetky tri výbery 1X2. Pri kurzoch 3,30 / 3 / 3 potvrdil +3,125 %, pri 2,40 / 3 / 3 zamietol −7,692 %. ID pochádzajú zo záznamu, druhá stávkovka a ceny sú simulované. Test odhalil aj neexistujúce volanie politiky pri prepočte zo záznamu bez objektu `Surebet`; používa sa existujúci `high_profit_threshold_pct`.
+
+## Aktívna C4 v zberači a terminálna 401 (5. 12. 2026, vetva `fix/six-synot-verify`, iba offline)
+
+Zmena prístupovej politiky: HTTP 401 je pre Synottip terminálny zákaz rovnako ako 403/407/429/overovacia
+stránka – bez preskočenia, obnovy relácie, nového načítania stránky či opakovania (rozhodnutie prevádzky).
+Predchádzajúca výnimka (`on401`/`renew`/`SKIP_401`/`renewals`/`fresh401`) je z `tipos.mjs` odstránená;
+vypršanie anonymnej relácie pri bežnej odpovedi (`Result != 1`) nie je prístupové odmietnutie a správanie
+sa nemení. Sekcia „HTTP 401 = ojedinelé odmietnutie“ vyššie a produkčné merania z 29.–30. 11. 2026 ostávajú
+v dokumente ako história merania, nie ako aktuálne pravidlo.
+
+Aktívna cielená revalidácia: zberač obsluhuje položky `GET /api/ingest-verify` cez zdieľaný
+`createVerifyPoller` (plan.mjs); detail zápasu ide cez ten istý regulátor a sériový rozpočet ako bežný
+zber (dedup letu podľa `EventID`), výsledok na `POST /api/ingest-verify-result`. Bez zverejnených položiek
+brány (hardcoded pasívny režim) a bez `api` z `main.mjs` je poller nečinný – nasadenie je gateway-first.
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `node --check tools/bet365-cdp/tipos.mjs && node tools/bet365-cdp/test-tipos.mjs` | Node 22 (2026-12-05) | `tipos: všetky testy prešli ✅` – nové: verify happy path cez poller (by_site položka → detail → upload → `ok: true`), `missing_markets`/`mismatched_fixture`/`invalid_request`/`timeout`/`fetch_failed` vetvy, `fresh_enough` bez novej požiadavky a `force_fresh` znova, dedup letu detailu (2 čakatelia = 1 upstream + 1 upload), odstup verify požiadaviek drží limiter 1/s, blokovaný zdroj nepoluje ani nežiada, `stat.requests` počíta vlastné požiadavky a force_fresh odstup drží regulátor; terminálna 401: prvá 401 overenej relácie = trvalý zákaz bez obnovy, 401 pred prvou odpoveďou rovnako, 401 v strede stránkovanej dávky preruší dávku a nič sa nežiada, staré kľúče `renewals`/`fresh401` sa ignorujú |
+| `detailContents` na bajtovo reálnych záznamoch `fixtures/probe_ext_*` a `prematch_ext_3925289` | Node 22 (offline, bez siete) | presné natívne `Event.Id` (3925289/3906268/3966550/3990278/3993929) a počty trhov/výberov: 194/754, 74/202, 72/185, 65/141, 12/28 |
+| `node tools/bet365-cdp/test-plan.mjs` · `test-shared-contracts.mjs` | Node 22 (2026-12-05) | `test-plan.mjs: OK` · `OK – všetky JS Wave 0 konformančné testy prešli` |
+
+Neoverené naživo (žiadny sieťový ruch v tejto práci): obsluha reálnych verify položiek brány end-to-end,
+správanie terminálnej 401 v produkcii a vplyv verify detailov na čerstvosť pozadia. Integračné predpoklady
+mimo tohto balíka sú zapísané v INTEGRATION.md „Revalidácia (C4)“.
