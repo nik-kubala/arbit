@@ -297,12 +297,11 @@ class OutageMonitor:
     def _hub_sources(self, now: float) -> list[dict[str, Any]]:
         if self.hub is None:
             return []
-        try:
-            if hasattr(self.hub, "sources"):
-                return list(self.hub.sources(now))
-        except Exception:
-            pass
-        return []
+        return [
+            {"bookmaker": view.bookmaker, "usable": view.usable,
+             "state": view.state, "why": view.reasons}
+            for view in self.hub.sources(now)
+        ]
 
     def _hub_ops(self) -> dict[str, dict[str, Any]]:
         if self.hub is None:
