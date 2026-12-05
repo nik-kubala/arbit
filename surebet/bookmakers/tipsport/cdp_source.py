@@ -1,51 +1,57 @@
 """CDP zber Tipsportu (PREMATCH) na strane zberača: preklad uploadov `tools/bet365-cdp/tipsport.mjs`
-a pomocného kanála `chance.mjs` do dávok kontraktu `surebet-odds/1`. Zdroj `prematch-cdp`, identita
-`TipsportSK` (rodina `Tipsport`).
+do dávok kontraktu `surebet-odds/1`. Zdroj `prematch-cdp`, identita `TipsportSK` (rodina `Tipsport`).
 
-Odovzdávky zberača (`tipsport.mjs`):
+Vrstvy pozorovania (všetky pasívne, zverejnená ponuka v karte prehliadača):
 
-  zoznam  `{url: TIPSPORT_ORIGIN + '/rest/offer/v2/offer?limit=1000', body: '{"type":"SUPERSPORT",...}',
-           data: {offerSuperSports: [...]}, captured_at}` – ponuka športu so zápasmi a bunkami
-  detail  `{url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/<id>?fromResults=false', body: null,
-           data: {match: {...}}, captured_at}` – úplný zoznam trhov zápasu
-  Chance  ten istý detail z `chance.mjs` s `via: 'chance'` (druhý kanál, tie isté zápasy a kurzy)
+  zoznam  `POST /rest/offer/v2/offer` – objavenie zápasov + čiastočné ceny (riadky `oppsTab` buniek)
+  pohľad  `POST /rest/offer/v3/offer` – jeden `matchView` naprieč zápasmi; rovnaký bunkový formát
+  detail  `GET  /rest/offer/v3/matches/<id>` – úplná štruktúra trhov zápasu (tabuľky/boxy/bunky)
 
-`body` je pri GET `None`, nosičom je `data`; surové telá (nie `trimList`/`trimDetail`) vyžaduje
-`collect_all: true` v konfigurácii zberača (viď INTEGRATION.md).
+Zlučovanie je **cell-exact** (bunka = `(match_id, event_id, opp_id)`; archív 16. 11. dokazuje
+rovnaké `eventId` v detaile aj v2/v3 pohľade):
 
-Použiteľnosť: celý `GET v3/matches/{id}` je úplný cenový stav zápasu v čase `captured_at`, preto
-`Health.usable=True` a ceny vstupujú do arbitráže. Kontinuita predzápasových aktualizácií nie je
-overená (`docs/tipsport-prematch-discovery.md`), preto `max_age = PREMATCH_MAX_AGE_SEC` (300 s)
-a každý trh nesie vlastný `confirmed_at` z času svojej snímky; po 300 s most trh vykáže ako `stale`.
-Natívna vetva (`hub_source.py`) túto voľbu nemení – tam platí pravidlo receivera.
+  * Každá bunka nesie vlastný dôkaz: `request_started_at` (kotva začiatku požiadavky z obálky),
+    `captured_at` (prijatie odpovede), cenu, dostupnosť a kanál. Čas potvrdenia je
+    `request_started_at`; pri starých uploadoch bez obálky len `captured_at` a dôkaz je označený
+    `legacy` (slabšia autorita – shared validator ho nemá čítať ako kotvený).
+  * Preteky `request_started_at` vs `captured_at`: pomalý detail a rýchly pohľad sa prekrývajú.
+    Vyhráva dôkaz s neskorším started; pri neznámom started sa porovnáva captured; pri zhode
+    víťazí existujúci stav. Neskorší started nesmie byť prehnitý staršou hodnotou ani pri
+    neskoršom capture (requeue) a naopak starší started nesmie vrátiť cenu späť.
+  * Čiastočné vrstvy (v2/v3 pohľady) sú striktne aditívne per bunka: novšia odpoveď bez riadku
+    zápasu NIKDY nemaže trh ani neobnovuje iné bunky. Prázdna bunka (`null` alebo nulová výplň
+    `id:0, eventId:0`) nie je dôkaz – nemá natívnu identitu, nenesie ani suspensiu.
+  * Len autoritatívny úplný detail nahrádza vo svojom rozsahu: úplnosť dokazuje
+    `GROUP_ALL ⊆ eventTables` (+ negatívny signál `countEventTables`); detail bez tohto dôkazu
+    zlúči bunky, ale nič nemaže a `complete` netvrdí. Detail so started pred čerstvým čiastkovým
+    dôkazom zachová novo potvrdené bunky prehľadu (C5 poradie). Vymazané trhy majú tombstone:
+    oneskorený starý detail ich neznovuzrodení.
+  * Hlavička zápasu (zoznam bez buniek) nikdy nepotvrdzuje žiadny trh.
+  * Trh je čerstvý len tak, ako jeho najmenej potvrdená bunka (`confirmed_at` = MINIMUM per-cell
+    časov): chýbajúci kolega výberu sa nikdy nestane akčným cez razítko odpovede.
+  * Explicitná suspensia (`active`/`bettingEnabled` false) je presný stav bunky; neznáma
+    dostupnosť (pole chýba) ostáva v per-cell dôkaze ako `None`, nikdy sa nedoplňa.
+  * Roly, labely a štruktúra trhov pochádzajú z detailu a sú stabilné naprieč čerstvými bulk
+    cenami; trhy známe len z pohľadov sa klasifikujú z vlastných buniek.
 
-Identita a mapovanie idú tou istou cestou ako natívna vetva: odpoveď sa vloží do súkromného
-`PrematchFeed`, prečíta sa z `snapshot_json()` a namapuje `mapping.fixture`, takže `matchId`,
-`eventId` aj `oppId` sú tie isté ako pri receiveri a most ich spája. Zápas je vždy celý nový objekt;
-starší `captured_at` (requeue) nesmie prepísať novšie ceny.
+Obálka uploadu: zberač posiela v `item.body` JSON `tipsport-cdp-upload/1` (`request_started_at`,
+`captured_at`, `kind`, `scope`, `payload`) aj pri GET – brána hlavičky nestíska. Malformovaná nová
+obálka je odmietnutie `bad_envelope` (fail closed). Staré uploady (bez obálky, surové telo alebo
+`body=None`) sa prijímajú konzervatívne: neznámy started = slabšia autorita.
 
-Precedencia: úplný detail vyhráva nad zoznamom, kým je čerstvý. Keď jeho `confirmed_at` prestane
-platiť (`now - max_age`), slovo berie novší zoznam – inak by sa jeho čerstvé ceny ticho zahodili
-a zápas by uviazol v `stale`, hoci ponuka nesie aspoň jeden trh; `plan()` si úplné trhy vypýta tak či tak.
+Žiadna substitúcia tretích strán: `via` iné než prázdne je odmietnutie `third_party_origin` –
+rovnaké natívne ID u inej značky nedokazuje rovnaké ceny ani oprávnenie (Chance je len rodina,
+nie nezávislý svedok). SRL/simulácie sa filtrujú pri objavovaní (schválená výnimka), počítadlo
+je v telemetrii.
 
-Orezané uploady sa odmietajú, nie ticho mapujú: `trimList` zahadzuje `oppsTab[].id/eventId` (ceny by
-zmizli bez stopy) a `trimDetail` zahadzuje `superSportId`/`competitionId` (zápas by ostal bez športu).
-Zoznam bez identít buniek sa preto spracuje ako zoznam zápasov bez cien (`complete=False`), aby si
-`plan()` vypýtal ich detail; orezaný detail je odmietnutie `trimmed_detail`.
-
-Bulk pohľady (`v3/offer`): jeden upload = jeden `matchView` pre všetky športy naraz,
-`{url: ORIGIN + '/rest/offer/v3/offer?limit=3000', body: '{"matchView":…,"sports":[…]}',
-data: {offerSuperSports[].tabs[].{offerCompetitionAnnuals|subTabs[].offerCompetitionAnnuals}
-[].matches[].oppRows[].oppsTab[]}, captured_at}`. Trh sa skladá z natívnej identity (matchView +
-riadok/účastník + ID buniek), nie z názvu trhu: význam dostane len vtedy, keď ho doloží
-`mapping.classify`, inak `semantics=None` a `note` meno pohľadu. Bulk nikdy nenasadí
-`complete=True`; úplný detail je autoritatívny pre celý zápas (novší detail zahodí staršie bulk ceny,
-novšia odpoveď pohľadu bez riadku zápasu zruší trhy toho pohľadu) a starší capture neprepíše novší.
+Politika čerstvosti: zdieľaná `PrematchFreshnessPolicy` – nie vlastná konštanta; exportné
+`max_age` = `effective_candidate_max_age(PREMATCH_MAX_AGE_SEC)` (300 s v oboch režimoch).
 """
 from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections import Counter
@@ -54,14 +60,16 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import Batch, Coverage, Fixture, Health
-from ...tipsport_feed.prematch import PrematchFeed
-from . import INFO, mapping
+from ...ingestion.contract import Batch, CLOSED, Coverage, Fixture, Health, OPEN, SUSPENDED
+from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
+from . import INFO, mapping, native_detail
 from .hub_source import HEALTH_TTL, PREMATCH_MAX_AGE_SEC
 
 SITE = "tipsport"
 HOSTS = ("tipsport.sk",)
 SOURCE = "prematch-cdp"
+
+ENVELOPE_SCHEMA = "tipsport-cdp-upload/1"
 
 _LIST_SUFFIX = "/rest/offer/v2/offer"
 _BULK_SUFFIX = "/rest/offer/v3/offer"
@@ -69,11 +77,19 @@ _DETAIL_MARK = "/rest/offer/v3/matches/"
 _SKIP_MARKERS = ("__surebet_blocked", "__surebet_state")
 _PRUNE_AGE = 86400.0                        # zápasy so štartom viac než deň pred posledným capture
 
+_CH_V2 = "v2/offer"
+_CH_BULK = "v3/offer"
+_CH_DETAIL = "v3/matches"
+
+_OP_FOR_CHANNEL = {_CH_DETAIL: "detail", _CH_BULK: "view", _CH_V2: "discovery"}
+
+_SRL_RE = re.compile(r"\bSRL\b|simulated reality", re.IGNORECASE)
+
 
 def _payload(data: object) -> dict | None:
-    """`data` položky ako objekt alebo JSON text/bar; inak None (volajúci rozlíši dôvod)."""
-    if isinstance(data, Mapping):
-        return dict(data)
+    """`data` položky ako objekt alebo JSON text; inak None (volajúci rozlíši dôvod)."""
+    if isinstance(data, dict):
+        return data
     if isinstance(data, (str, bytes)):
         try:
             parsed = json.loads(data)
@@ -89,32 +105,75 @@ def _time(value: object) -> float | None:
     return float(value)
 
 
-def _trimmed(body: Mapping[str, Any]) -> bool:
-    """True, keď bunky ponuky nemajú `id`/`eventId` – telo prešlo `trimList` a ceny sa nedajú prečítať."""
-    stack: list[Any] = [body]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(node)
-            continue
-        if not isinstance(node, Mapping):
-            continue
-        opps = node.get("oppsTab")
-        if isinstance(opps, list):
-            for opp in opps:
-                if isinstance(opp, Mapping) and ("id" not in opp or "eventId" not in opp):
-                    return True
-        stack.extend(value for value in node.values() if isinstance(value, (list, Mapping)))
-    return False
-
-
 def _num(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _is_srl(meta: Mapping[str, Any]) -> bool:
+    """SRL/virtuálne simulácie: schválená výnimka z Collect all – filtrujú sa pri objavovaní."""
+    return any(_SRL_RE.search(str(meta.get(key) or "")) for key in ("competition", "name", "super_sport"))
+
+
+# ---------------------------------------------------------------------- obálka uploadu
+
+def _envelope(body: object) -> tuple[dict | None, str | None]:
+    """`item.body` -> (obálka, chyba). Nový tvar je JSON aj pri GET; staré telo = `(None, None)`.
+
+    `(None, kód)` znamená malformovanú novú obálku – volajúci musí odmietnuť (fail closed).
+    """
+    if body is None:
+        return None, None
+    raw = body
+    if isinstance(raw, (str, bytes)):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return None, "bad_envelope"                # string, ktorý nie je JSON, nie je staré telo
+    if not isinstance(raw, Mapping):
+        return None, "bad_envelope"
+    if "schema" not in raw:
+        return None, None                              # staré surové telo požiadavky (POST payload)
+    if raw.get("schema") != ENVELOPE_SCHEMA:
+        return None, "bad_envelope"
+    if _time(raw.get("request_started_at")) is None:
+        return None, "bad_envelope"
+    if not isinstance(raw.get("kind"), str) or not raw.get("kind"):
+        return None, "bad_envelope"
+    payload = raw.get("payload")
+    if payload is not None and not isinstance(payload, Mapping):
+        return None, "bad_envelope"
+    return dict(raw), None
+
+
+def _scope_of(envelope: Mapping[str, Any] | None, payload: Mapping[str, Any] | None) -> dict:
+    """Natívny rozsah objavovania: z obálky, inak odvodený zo surového tela požiadavky."""
+    if envelope is not None and isinstance(envelope.get("scope"), Mapping):
+        return dict(envelope["scope"])
+    if payload:
+        if isinstance(payload.get("type"), str):
+            return {"op": _CH_V2, "type": payload.get("type"), "id": _num(payload.get("id")),
+                    "page": _num(payload.get("page")) or 1, "limit": _num(payload.get("limit")),
+                    "continuation": bool(payload.get("continuation"))}
+        filters = payload.get("matchViewFilters")
+        if isinstance(filters, list) and filters and isinstance(filters[0], Mapping):
+            first = filters[0]
+            ids = [_num((f.get("id") or {}).get("superSportId"))
+                   for f in filters if isinstance(f, Mapping) and isinstance(f.get("id"), Mapping)]
+            return {"op": _CH_BULK, "match_view": first.get("matchView"),
+                    "super_sport_ids": [i for i in ids if i is not None]}
+        # Najstarší tvar zberača: {"matchView":…,"sports":[…]} priamo.
+        if isinstance(payload.get("matchView"), str):
+            return {"op": _CH_BULK, "match_view": payload.get("matchView"),
+                    "super_sport_ids": [i for i in (payload.get("sports") or ()) if isinstance(i, int)]}
+    return {}
+
+
+# ---------------------------------------------------------------------- natívne parsrovanie
+
 def _meta(match: Mapping[str, Any], match_id: int, fallback: str | None) -> dict:
-    """Meta zápasu pre `mapping.fixture` – rovnaké kľúče, aké skladá `prematch._match_meta`."""
-    return {
+    """Meta zápasu pre `mapping.fixture` – rovnaké kľúče, aké skladá `prematch._match_meta` (+ `in_live`)."""
+    home, away = native_detail._team(match, "homeParticipants"), native_detail._team(match, "visitingParticipants")
+    out = {
         "match_id": match_id,
         "name": match.get("nameFull") if isinstance(match.get("nameFull"), str) else "",
         "competition": match.get("competition") if isinstance(match.get("competition"), str) else None,
@@ -127,111 +186,204 @@ def _meta(match: Mapping[str, Any], match_id: int, fallback: str | None) -> dict
         "date_closed": match.get("dateClosed") if isinstance(match.get("dateClosed"), str) else None,
         "url": match.get("url") if isinstance(match.get("url"), str) else None,
         "declared_markets": _num(match.get("countEventTables")),
+        "in_live": match.get("inLive") if isinstance(match.get("inLive"), bool) else None,
+        "ended": match.get("ended") if isinstance(match.get("ended"), bool) else None,
+        "postponed": any(match.get(k) is True for k in ("postponed", "canceled", "cancelled", "abandoned")),
     }
+    if not out["name"]:
+        home_name = match.get("participantHome") if isinstance(match.get("participantHome"), str) else None
+        away_name = match.get("participantVisiting") if isinstance(match.get("participantVisiting"), str) else None
+        if home_name and away_name:
+            out["name"] = f"{home_name} - {away_name}"
+    if home or away:
+        out["native_teams"] = (home, away)
+    return out
 
 
-def _list_metas(body: Mapping[str, Any]) -> list[tuple[str, dict]]:
-    """Zápasy zoznamu bez cien: (id, meta)."""
-    out: list[tuple[str, dict]] = []
-    for ss in body.get("offerSuperSports") or ():
+def _absent_cell(opp: object) -> bool:
+    """Prázdna bunka: JSON `null` alebo nulová výplň – nemá identitu, nenesie žiadny dôkaz."""
+    if opp is None:
+        return True
+    if not isinstance(opp, Mapping):
+        return False
+    return (_num(opp.get("id")) == 0 and _num(opp.get("eventId")) == 0
+            and opp.get("label") == "" and opp.get("odd") == 1 and opp.get("bettingEnabled") is False)
+
+
+def _offer_cell(opp: Mapping[str, Any]) -> dict | None:
+    """Bunka v2/v3 riadku -> interná podoba; None, ak bunka nemá natívnu identitu (preskočí sa)."""
+    opp_id, event_id = _num(opp.get("id")), _num(opp.get("eventId"))
+    if opp_id is None or event_id is None or opp_id <= 0 or event_id <= 0:
+        return None
+    odd = opp.get("odd")
+    price = float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) and odd > 1 else None
+    enabled = opp.get("bettingEnabled")
+    return {"opp_id": opp_id, "event_id": event_id, "price": price,
+            "enabled": enabled if isinstance(enabled, bool) else None,   # tri-stav: neznáme ≠ zámok
+            "label": str(opp.get("label")) if opp.get("label") is not None else "",
+            "name": str(opp.get("label")) if opp.get("label") is not None else "",
+            "type": str(opp.get("type")) if opp.get("type") is not None else None,
+            "winning": None,
+            "date_closed": opp.get("dateClosed") if isinstance(opp.get("dateClosed"), str) else None}
+
+
+def _detail_evidence(match: Mapping[str, Any]) -> dict[int, dict]:
+    """Per-cell dôkaz detailu priamo zo surového tela: presná trojstavová dostupnosť (`active`).
+
+    shortcut: štruktúru trhov parsuje `native_detail.parse_detail`; tu sa číta len dostupnosť
+    a cena buniek, ktoré `native_detail` splošťuje – upgrade: trojstav priamo v native_detail.
+    """
+    out: dict[int, dict] = {}
+    for table in match.get("eventTables") or ():
+        if not isinstance(table, Mapping):
+            continue
+        for box in table.get("boxes") or ():
+            if not isinstance(box, Mapping):
+                continue
+            for cell in box.get("cells") or ():
+                if not isinstance(cell, Mapping):
+                    continue
+                opp_id, event_id = _num(cell.get("id")), _num(cell.get("eventId"))
+                if opp_id is None or event_id is None or opp_id <= 0 or event_id <= 0:
+                    continue
+                odd = cell.get("odd")
+                price = (float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) and odd > 1
+                         else None)
+                active = cell.get("active")
+                out[opp_id] = {"opp_id": opp_id, "event_id": event_id, "price": price,
+                               "enabled": active if isinstance(active, bool) else None,
+                               "label": str(cell.get("oppNumber")) if cell.get("oppNumber") is not None else "",
+                               "name": str(cell.get("name")) if cell.get("name") is not None else "",
+                               "type": None,
+                               "winning": cell.get("winning") if isinstance(cell.get("winning"), bool) else None,
+                               "date_closed": cell.get("dateClosed") if isinstance(cell.get("dateClosed"), str) else None}
+    return out
+
+
+def _offer_nodes(node: Mapping[str, Any], view: str | None, name: str | None):
+    """Rekurzívne `tabs`/`subTabs`: (uzol s annuals, matchView, názov záložky)."""
+    out = []
+    node_view = node.get("matchView") if isinstance(node.get("matchView"), str) else view
+    node_name = node.get("name") if isinstance(node.get("name"), str) and node.get("name") else name
+    if isinstance(node.get("offerCompetitionAnnuals"), list) and node["offerCompetitionAnnuals"]:
+        out.append((node, node_view, node_name))
+    for sub in node.get("subTabs") or ():
+        if isinstance(sub, Mapping):
+            out.extend(_offer_nodes(sub, node_view, node_name))
+    return out
+
+
+def _grid(data: Mapping[str, Any]):
+    """Zoznam/pohľad: `(match_dict, view, tab_name, ss_id, ss_name)` pre každý riadok každého zápasu."""
+    for ss in data.get("offerSuperSports") or ():
         if not isinstance(ss, Mapping):
             continue
-        fallback = ss.get("name") if isinstance(ss.get("name"), str) else None
-        stack = [tab for tab in ss.get("tabs") or () if isinstance(tab, Mapping)]
-        while stack:
-            node = stack.pop()
-            for annual in node.get("offerCompetitionAnnuals") or ():
-                if not isinstance(annual, Mapping):
-                    continue
-                for match in annual.get("matches") or ():
-                    if not isinstance(match, Mapping):
-                        continue
-                    match_id = _num(match.get("id"))
-                    if match_id is None:
-                        continue
-                    out.append((str(match_id), _meta(match, match_id, fallback)))
-            stack.extend(sub for sub in node.get("subTabs") or () if isinstance(sub, Mapping))
-    return out
-
-
-def _declared(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
-
-
-def _sport_id(value: object) -> int | None:
-    """`ss.id` v bulk odpovedi je buď číslo, alebo `{superSportId: N}`."""
-    return _num(value.get("superSportId")) if isinstance(value, Mapping) else _num(value)
-
-
-def _bulk_nodes(ss: Mapping[str, Any], default_view: str | None) -> list[tuple[str, Mapping[str, Any]]]:
-    """`tabs[]` a ich `subTabs[]` s menom pohľadu.
-
-    Keď zberač poslal `matchView` v tele, je to pohľad, ktorý sme si vypýtali – rozhoduje on (podľa neho
-    sa potom rušia staré riadky). Inak sa berie `matchView` zo servera.
-    """
-    out: list[tuple[str, Mapping[str, Any]]] = []
-    for tab in ss.get("tabs") or ():
-        if not isinstance(tab, Mapping):
-            continue
-        view = default_view or (tab.get("matchView") if isinstance(tab.get("matchView"), str) else None)
-        if view:
-            out.append((view, tab))
-        for sub in tab.get("subTabs") or ():
-            if not isinstance(sub, Mapping):
+        ss_id = _num(ss.get("id").get("superSportId")) if isinstance(ss.get("id"), Mapping) else _num(ss.get("id"))
+        ss_name = ss.get("name") if isinstance(ss.get("name"), str) else None
+        for tab in ss.get("tabs") or ():
+            if not isinstance(tab, Mapping):
                 continue
-            sub_view = view or (sub.get("matchView") if isinstance(sub.get("matchView"), str) else None)
-            if sub_view:
-                out.append((sub_view, sub))
-    return out
+            for node, view, tab_name in _offer_nodes(tab, None, None):
+                for annual in node.get("offerCompetitionAnnuals") or ():
+                    if not isinstance(annual, Mapping):
+                        continue
+                    for match in annual.get("matches") or ():
+                        if isinstance(match, Mapping) and _num(match.get("id")) is not None:
+                            yield match, view, tab_name, ss_id, ss_name, annual
 
 
-def _bulk_meta(match: Mapping[str, Any], match_id: int, sport_id: int | None, fallback: str | None) -> dict:
-    """Meta zápasu, ktorý poznáme len z bulk odpovede (zoznam ho ešte nedodal)."""
-    home = match.get("participantHome") if isinstance(match.get("participantHome"), str) else None
-    away = match.get("participantVisiting") if isinstance(match.get("participantVisiting"), str) else None
-    return {
-        "match_id": match_id,
-        "name": f"{home} - {away}" if home and away else "",
-        "competition": None, "competition_id": None, "competition_annual_id": None,
-        "super_sport_id": sport_id, "sport_id": None, "sport": None, "super_sport": fallback,
-        "date_closed": match.get("dateClosed") if isinstance(match.get("dateClosed"), str) else None,
-        "url": match.get("url") if isinstance(match.get("url"), str) else None,
-        "declared_markets": None,
-    }
+def _detail_completeness(match: Mapping[str, Any], tables_present: int) -> tuple[bool, str | None]:
+    """Dôkaz úplnosti detailu: `GROUP_ALL ⊆ eventTables`; bez neho detail nie je autorita rozsahu."""
+    tables = match.get("eventTables")
+    if not isinstance(tables, list) or not tables or tables_present == 0:
+        return False, "no_tables"
+    groups = match.get("eventTableGroups")
+    group_all = None
+    if isinstance(groups, list):
+        for group in groups:
+            if isinstance(group, Mapping) and group.get("groupId") == "GROUP_ALL":
+                group_all = group
+                break
+    if group_all is None:
+        return False, "group_all_missing"
+    declared = group_all.get("tableIds")
+    if not isinstance(declared, list) or not declared:
+        return False, "group_all_missing"
+    present = {str(t.get("id")) for t in tables if isinstance(t, Mapping) and t.get("id") is not None}
+    if not all(str(tid) in present for tid in declared):
+        return False, "group_all_missing_tables"
+    if any(not isinstance(t.get("boxes"), list) or not t["boxes"] or
+           any(not isinstance(b.get("cells"), list) or not b["cells"] for b in t["boxes"]) for t in tables):
+        return False, "incomplete_structure"
+    count = _num(match.get("countEventTables"))
+    if count is not None and count > len(tables):
+        return False, "count_shortfall"
+    return True, None
 
 
-def _bulk_markets(match: Mapping[str, Any], view: str, sport_name: str | None, at: float) -> tuple:
-    """Riadky jedného pohľadu -> trhy kontraktu. Identita = pohľad + riadok + natívne ID buniek.
+# ---------------------------------------------------------------------- časové preteky
 
-    Bunky sa nekrátia (collect all): každá bunka je výber, aj pozastavená alebo bez kurzu. Význam sa
-    neodhaduje – `mapping.classify` ho buď doloží z existujúcich pravidiel, alebo ostane `None` a
-    `note` povie, z ktorého pohľadu trh je.
+def _order_key(evidence: Mapping[str, Any]) -> float:
+    """Poradový kľúč dôkazu: kotvený started, pri legacy len captured (horšia, ale jediná známa hranica)."""
+    return evidence["started"] if evidence["started"] is not None else evidence["captured"]
+
+
+def _newer(candidate: Mapping[str, Any], incumbent: Mapping[str, Any]) -> bool:
+    """True, ak je `candidate` prísne novší dôkaz než `incumbent`; pri zhode víťazí existujúci."""
+    ka, kb = _order_key(candidate), _order_key(incumbent)
+    if ka != kb:
+        return ka > kb
+    return candidate["captured"] > incumbent["captured"]
+
+
+def _evidence(cell: Mapping[str, Any], *, started: float | None, captured: float,
+              channel: str, view: str | None) -> dict:
+    return {"opp_id": cell["opp_id"], "event_id": cell["event_id"], "price": cell["price"],
+            "enabled": cell["enabled"], "label": cell.get("label") or "", "name": cell.get("name") or "",
+            "type": cell.get("type"), "winning": cell.get("winning"), "date_closed": cell.get("date_closed"),
+            "started": started, "captured": captured, "channel": channel, "view": view,
+            "changed_at": captured}
+
+
+def _start_ts(meta: Mapping[str, Any]) -> float | None:
+    """`date_closed` (ISO s časovým pásmom) -> unix čas; neplatný vstup ostáva neznámy."""
+    stamp = meta.get("date_closed")
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    from datetime import datetime
+    try:
+        parsed = datetime.fromisoformat(stamp)
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _phase(meta: Mapping[str, Any], now: float) -> tuple[str, str]:
+    """Fáza zápasu pre `Fixture.status`: fail-closed.
+
+    OPEN len pri explicitnom `inLive=false` v hlavičke a neprebehnutom začiatku;
+    `ended=true` alebo začatý zápas = CLOSED (LIVE odberá receiver, nie tento zdroj);
+    všetko ostatné (inLive=true/None – archív ukazuje true aj na prematch, takže to nedokazuje
+    fázu; neznámy ended; neznámy štart) = SUSPENDED: zápas sa zbiera pre diagnostiku,
+    ale nevojde do arbitráže ani cielenej verifikácie.
     """
-    markets = []
-    for index, row in enumerate(item for item in match.get("oppRows") or () if isinstance(item, Mapping)):
-        cells = [cell for cell in row.get("oppsTab") or () if isinstance(cell, Mapping)]
-        if not cells:
-            continue
-        selections = []
-        for cell in cells:
-            label = cell.get("label") if isinstance(cell.get("label"), str) else cell.get("name")
-            label = str(label) if label is not None else ""
-            enabled = (cell.get("bettingEnabled") if isinstance(cell.get("bettingEnabled"), bool)
-                       else cell.get("active"))
-            selections.append({"opp_id": cell.get("id"), "label": label, "name": label, "odd": cell.get("odd"),
-                               "betting_enabled": enabled, "event_id": cell.get("eventId")})
-        row_name = row.get("participant") or row.get("name")
-        row_key = row_name.strip() if isinstance(row_name, str) and row_name.strip() else str(index)
-        native = ",".join(sorted(str(cell["id"]) for cell in cells
-                                 if isinstance(cell.get("id"), int) and not isinstance(cell.get("id"), bool)))
-        raw = {"event_id": f"{view}/{row_key}/{native or '|'.join(sel['label'] for sel in selections)}",
-               "event_group_id": view, "name": view, "label": None, "selections": selections,
-               "source": {"endpoint": "v3/offer"}}
-        market = mapping.market(raw, sport_name=sport_name, transport="CDP", observed_at=at,
-                                confirmed_at=at, max_age=PREMATCH_MAX_AGE_SEC)
-        markets.append(replace(market, note=f"bulk view {view}: {market.note}",
-                               extra={**market.extra, "view": view, "row": row_key}))
-    return tuple(markets)
+    ended = meta.get("ended")
+    start = _start_ts(meta)
+    if ended is True:
+        return CLOSED, "ended=true"
+    if meta.get("postponed"):
+        return SUSPENDED, "postponed/cancelled"
+    in_live = meta.get("in_live")
+    if start is not None and start <= now:
+        return CLOSED, f"started {start:.0f} <= {now:.0f}"
+    if in_live is False and start is not None:
+        return OPEN, "inLive=false, nezačatý"
+    bits = [f"inLive={in_live!r}"]
+    if ended is not True:
+        bits.append(f"ended={ended!r}")
+    if start is None:
+        bits.append("štart neznámy")
+    return SUSPENDED, "nejednoznačná fáza (" + ", ".join(bits) + ")"
 
 
 class CaptureSource:
@@ -239,20 +391,20 @@ class CaptureSource:
 
     info = INFO
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time,
+                 freshness: PrematchFreshnessPolicy | None = None) -> None:
         self._clock = clock
         self._lock = threading.RLock()
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
-        self._listed: dict[str, dict[str, Any]] = {}     # eid -> {at, fx} (ponuka alebo holý zoznam)
-        self._details: dict[str, Fixture] = {}           # eid -> posledný úplný detail
-        self._view_at: dict[str, float] = {}             # matchView -> čas poslednej prijatej odpovede
-        self._rows: dict[str, dict[str, dict]] = {}      # matchView -> eid -> {at, view, markets, meta}
+        self._policy = freshness or DEFAULT_PREMATCH_POLICY
+        self._ttl = self._policy.effective_candidate_max_age(PREMATCH_MAX_AGE_SEC)
+        self._fixtures: dict[str, dict[str, Any]] = {}   # eid -> interný stav zápasu
         self._accepted = 0
         self._rejected: Counter[str] = Counter()
-        self._chance_details = 0
+        self._filtered_srl = 0
         self._last_accept_at: float | None = None
         self._last_error: str | None = None
-        # Prvý export založí snímku; potom musí aj prázdny stav prejsť builderom, inak `removed` nepríde.
+        self._scopes: dict[str, dict] = {}               # posledné natívne rozsahy objavovania podľa op
         self._exported = False
 
     # ------------------------------------------------------------------------ vstup
@@ -265,29 +417,48 @@ class CaptureSource:
             if any(mark in url for mark in _SKIP_MARKERS):
                 return None                              # hlásenie zberača, nie kurzy
             host = str(item.get("host") or "")
-            if not any(host == name or host.endswith("." + name) for name in HOSTS):
+            origin = urlparse(url)
+            if origin.scheme != "https" or origin.netloc not in ("www.tipsport.sk", "tipsport.sk") or origin.hostname != host:
                 return self._reject("unknown_url")
             via = item.get("via")
-            if via not in (None, "", "chance"):
-                return self._reject("unknown_via")
+            if via not in (None, ""):
+                # Žiadna substitúcia: rovnaké natívne ID u inej značky nedokazuje rovnaké ceny
+                # ani oprávnenie. Tretia strana nesmie vytvárať, meniť ani potvrdzovať ceny.
+                return self._reject("third_party_origin")
             at = _time(item.get("captured_at"))
             if at is None or at > self._clock() + 300.0:
                 return self._reject("bad_capture_time")
+            envelope, error = _envelope(item.get("body"))
+            if error:
+                return self._reject(error)
+            started = _time(envelope.get("request_started_at")) if envelope is not None else None
+            if envelope is not None:
+                env_captured = _time(envelope.get("captured_at"))
+                if env_captured is None or env_captured != at or started > at:
+                    return self._reject("bad_capture_time")
             data = _payload(item.get("data"))
             if data is None:
                 return self._reject("not_json")
+            payload = envelope.get("payload") if envelope is not None else _payload(item.get("body"))
+            scope = _scope_of(envelope, payload)
             path = urlparse(url).path
             tail = path[len(_DETAIL_MARK):].strip("/") if path.startswith(_DETAIL_MARK) else ""
             if tail.isdigit():
-                return self._detail(path, tail, data, at, via == "chance")
-            if path.startswith(_BULK_SUFFIX):
-                if via == "chance":
-                    return self._reject("chance_list")   # Chance nesie len detail
-                return self._bulk(data, at, item.get("body"))
-            if path.endswith(_LIST_SUFFIX):
-                if via == "chance":
-                    return self._reject("chance_list")   # zoznam nesie Chance len ako detail
-                return self._list(path, data, at)
+                if scope:
+                    if scope.get("op") != _CH_DETAIL:
+                        return self._reject("identity_mismatch")   # obálka hovorí o inom type než URL
+                    scope_id = str(scope.get("match_id") or "")
+                    if scope_id and scope_id != tail:
+                        return self._reject("identity_mismatch")
+                return self._detail(path, tail, data, at, started)
+            if path == _BULK_SUFFIX:
+                if scope and scope.get("op") not in (None, _CH_BULK):
+                    return self._reject("identity_mismatch")
+                return self._offer(data, at, started, _CH_BULK, scope)
+            if path == _LIST_SUFFIX:
+                if scope and scope.get("op") not in (None, _CH_V2):
+                    return self._reject("identity_mismatch")
+                return self._offer(data, at, started, _CH_V2, scope)
             return self._reject("unknown_url")
         except Exception as exc:                          # noqa: BLE001 – zlá dávka nespadne
             return self._reject("parse_error", f"{type(exc).__name__}: {exc}")
@@ -304,8 +475,65 @@ class CaptureSource:
             # Requeued starší upload nesmie posunúť horizont prunovania dozadu.
             self._last_accept_at = at if self._last_accept_at is None else max(self._last_accept_at, at)
 
-    # ------------------------------------------------------------------------ spracovanie
-    def _detail(self, path: str, eid: str, data: dict, at: float, chance: bool) -> str | None:
+    # ------------------------------------------------------------------------ stav zápasu
+    def _fx(self, eid: str) -> dict[str, Any]:
+        state = self._fixtures.get(eid)
+        if state is None:
+            state = {"meta": None, "meta_key": -1.0, "meta_rank": -1, "cells": {}, "identity": {},
+                     "events": {}, "detail": None, "tombstones": {}, "dirty": True, "export": None,
+                     "identity_conflicts": 0}
+            self._fixtures[eid] = state
+        return state
+
+    def _apply_meta(self, state: dict, meta: dict, key: float, rank: int) -> None:
+        """Bohatšia alebo novšia hlavička vyhráva; samotná hlavička nikdy nepotvrdzuje trhy."""
+        if state["meta"] is None:
+            state["meta"], state["meta_key"], state["meta_rank"] = meta, key, rank
+        elif key >= state["meta_key"]:
+            previous = state["meta"]
+            state["meta"] = {**previous, **{k: v for k, v in meta.items() if v is not None}}
+            for field in ("in_live", "ended", "date_closed", "postponed"):
+                state["meta"][field] = meta.get(field)
+            state["meta_key"], state["meta_rank"] = key, rank
+        else:
+            return
+        state["dirty"] = True
+
+    def _apply_cell(self, state: dict, cell: dict, *, started: float | None, captured: float,
+                    channel: str, view: str | None) -> None:
+        opp_id = cell["opp_id"]
+        # Tombstone: trh vypadol z novšieho autoritatívneho detailu – starší dôkaz ho nesmie vrátiť.
+        stone = state["tombstones"].get(cell["event_id"])
+        key = started if started is not None else captured
+        if stone is not None and key <= stone and cell["event_id"] not in (
+                state["detail"]["structure"] if state["detail"] else ()):
+            return
+        ev = _evidence(cell, started=started, captured=captured, channel=channel, view=view)
+        old = state["cells"].get(opp_id)
+        if old is not None:
+            if old["event_id"] != ev["event_id"]:
+                # Natívny konflikt identity: tá istá bunka pod iným eventId. Neprehadzujeme –
+                # prvé viazanie ostáva, konflikt sa počíta (žiaden dôkaz sa nedomýšľa).
+                state["identity_conflicts"] += 1
+                return
+            if not _newer(ev, old):
+                return                                     # starší alebo rovnocenný dôkaz: nič nemení
+        if old is not None and (old["price"], old["enabled"]) == (ev["price"], ev["enabled"]):
+            ev["changed_at"] = old["changed_at"]           # obsah sa nezmenil – zostáva čas zmeny
+        state["cells"][opp_id] = ev
+        # Štrukturálna identita (label/name/type): najnovší dôkaz v poradí detail > pohľad.
+        ident = {"label": ev["label"], "name": ev["name"], "type": ev["type"], "key": key,
+                 "rank": 2 if channel == _CH_DETAIL else 1}
+        old_id = state["identity"].get(opp_id)
+        if old_id is None or ident["rank"] > old_id["rank"] or (
+                ident["rank"] == old_id["rank"] and ident["key"] >= old_id["key"]):
+            state["identity"][opp_id] = ident
+        event = state["events"].setdefault(ev["event_id"], {"view_opps": set(), "extra_opps": set()})
+        event["view_opps"].add(opp_id)
+        state["dirty"] = True
+
+    # ------------------------------------------------------------------------ detail
+    def _detail(self, path: str, eid: str, data: dict, at: float, started: float | None) -> str | None:
         match = data.get("match")
         if not isinstance(match, Mapping):
             return self._reject("parse_error")
@@ -313,200 +541,312 @@ class CaptureSource:
             return self._reject("identity_mismatch")      # telo nie je o zápase z URL
         if "superSportId" not in match or "competitionId" not in match:
             return self._reject("trimmed_detail")         # trimDetail zahadzuje šport a súťaž
-        with self._lock:
-            old = self._details.get(eid)
-            if old is not None and old.confirmed_at > at:
-                return None                               # requeue staršieho capture
-        fixture = self._build(data, "detail", at, path, eid)
-        if fixture is None:
+        try:
+            match_id, row = native_detail.parse_detail(data, at)
+        except (ValueError, TypeError) as exc:
+            return self._reject("parse_error", f"{type(exc).__name__}: {exc}")
+        cells = _detail_evidence(match)                   # presná trojstavová dostupnosť per bunka
+        if not cells:
             return self._reject("parse_error")
-        if chance:
-            # Proveniencia: tie isté ceny prišli z chance.sk – potvrdenie detailu, nie druhý zdroj.
-            fixture = replace(fixture, participant_ids=None, extra={**fixture.extra, "via": "chance.sk"})
-        with self._lock:
-            old = self._details.get(eid)
-            if old is not None and old.confirmed_at > at:
-                return None
-            self._details[eid] = fixture
-            if chance:
-                self._chance_details += 1
-        self._accepted_at(at)
-        return None
-
-    def _list(self, path: str, data: dict, at: float) -> str | None:
-        if _trimmed(data):
-            metas = _list_metas(data)
-            if not metas:
-                return self._reject("parse_error")
+        meta = _meta(match, match_id, None)
+        if _is_srl(meta):
             with self._lock:
-                for eid, meta in metas:
-                    fixture = mapping.fixture(meta, live=False, confirmed_at=at, max_age=PREMATCH_MAX_AGE_SEC,
-                                              complete=False, transport="CDP",
-                                              declared_markets=_declared(meta.get("declared_markets")))
-                    self._put_listed(eid, at, fixture)
+                self._filtered_srl += 1
             self._accepted_at(at)
             return None
-        feed = PrematchFeed()
-        feed.ingest("offer", data, at, path)
-        rows = feed.snapshot_json(at).get("matches") or ()
-        if not rows:
-            return self._reject("parse_error")
+        # Štruktúra trhov z natívneho parsera (event_id -> trh s natívnymi dokladmi).
+        structure = {}
+        for market in row["markets"]:
+            entry = {"event_id": int(market["event_id"]), "name": market.get("name") or "",
+                     "event_group_id": market.get("event_group_id") or "",
+                     "table_id": market.get("table_id"), "box_id": market.get("box_id"),
+                     "box_name": market.get("box_name"), "quarter_line": market.get("quarter_line"),
+                     "count_active_opp": market.get("count_active_opp"),
+                     "opps": [int(sel["opp_id"]) for sel in market.get("selections") or ()
+                              if _num(sel.get("opp_id")) is not None]}
+            structure[entry["event_id"]] = entry
+        complete, reason = _detail_completeness(match, len(structure))
+        key = started if started is not None else at
         with self._lock:
-            for row in rows:
-                eid = str(row.get("match_id"))
-                captured = max((_time((raw.get("source") or {}).get("captured_at"))
-                                for raw in row.get("markets") or ()), default=None)
-                self._put_listed(eid, at, self._map(row, "offer", captured or at))
+            state = self._fx(eid)
+            for cell in cells.values():
+                self._apply_cell(state, cell, started=started, captured=at, channel=_CH_DETAIL, view=None)
+            self._apply_meta(state, meta, key, 3)
+            old_detail = state["detail"]
+            if old_detail is None or key >= (old_detail["started"] if old_detail["started"] is not None
+                                             else old_detail["captured"]):
+                # Autorita rozsahu len pri prísne novšej (alebo prvej) štruktúre. Či už je detail
+                # úplný, alebo nie – jeho bunky sa zlúčili vyššie; tu sa rozhoduje len náhrada rozsahu.
+                self._replace_structure(state, structure, started=started, captured=at,
+                                        complete=complete, reason=reason)
+            self._scopes[_CH_DETAIL] = {"op": _CH_DETAIL, "match_id": eid, "at": at}
         self._accepted_at(at)
         return None
 
-    def _bulk(self, data: dict, at: float, body: object) -> str | None:
-        """Jeden `v3/offer` pohľad: riadky všetkých zápasov -> trhy; novšia odpoveď platí, staršia sa zahodí."""
-        parsed = _payload(body) or {}
-        default_view = parsed.get("matchView") if isinstance(parsed.get("matchView"), str) else None
-        matches: dict[str, dict[str, dict]] = {}
-        for ss in data.get("offerSuperSports") or ():
-            if not isinstance(ss, Mapping):
-                continue
-            sport_id = _sport_id(ss.get("id"))
-            sport_name, _ = mapping.sport(sport_id)
-            fallback = ss.get("name") if isinstance(ss.get("name"), str) else None
-            for view, node in _bulk_nodes(ss, default_view):
-                bucket = matches.setdefault(view, {})
-                for annual in node.get("offerCompetitionAnnuals") or ():
-                    if not isinstance(annual, Mapping):
+    def _replace_structure(self, state: dict, structure: dict, *, started: float | None, captured: float,
+                           complete: bool, reason: str | None) -> None:
+        """Detail nahrádza štruktúru vo svojom rozsahu; nič nemaže mimo neho a nie bez dôkazu úplnosti."""
+        key = started if started is not None else captured
+        if not complete and state["detail"]:
+            previous = state["detail"]["structure"]
+            for event_id, old in previous.items():
+                if event_id not in structure:
+                    structure[event_id] = old
+                else:
+                    entry = structure[event_id]
+                    entry["opps"] = list(dict.fromkeys((*entry["opps"], *old["opps"])))
+        dropped = []
+        if complete:
+            # Autoritatívny rozsah = všetky známe trhy, nielen tie z predošlého detailu: trh mimo
+            # novej úplnej štruktúry prežije len s čerstvejším čiastkovým dôkazom (C5).
+            for event_id in list(state["events"]):
+                if event_id in structure:
+                    continue
+                event = state["events"][event_id]
+                newer = [opp for opp in event["view_opps"]
+                         if (cell := state["cells"].get(opp)) is not None
+                         and _order_key(cell) > key and cell["channel"] != _CH_DETAIL]
+                if not newer:
+                    dropped.append(event_id)
+        if complete:
+            for event_id in dropped:
+                for opp in list(state["events"][event_id]["view_opps"]):
+                    state["cells"].pop(opp, None)
+                del state["events"][event_id]
+                # Tombstone drží len dovtedy, kým trh neznovuožije v novšom detaile.
+                state["tombstones"][event_id] = key
+        state["detail"] = {"structure": structure, "started": started, "captured": captured,
+                           "complete": complete, "reason": reason, "dropped": len(dropped)}
+        for event_id in list(state["tombstones"]):
+            if event_id in structure:
+                del state["tombstones"][event_id]          # trh sa v novšej štruktúre vrátil
+        # Členstvo: bunky detailu + externé bunky prísne novšie než detail (napr. nová čiara z pohľadu).
+        for event_id, entry in structure.items():
+            event = state["events"].setdefault(event_id, {"view_opps": set(), "extra_opps": set()})
+            extras = set()
+            for opp in event["view_opps"]:
+                if opp in entry["opps"]:
+                    continue
+                cell = state["cells"].get(opp)
+                if cell is not None and cell["channel"] != _CH_DETAIL and _order_key(cell) > key:
+                    extras.add(opp)
+            event["extra_opps"] = extras
+        state["dirty"] = True
+
+    # ------------------------------------------------------------------------ zoznam / pohľad
+    def _offer(self, data: dict, at: float, started: float | None, channel: str, scope: dict) -> str | None:
+        rows = list(_grid(data))
+        supersports = data.get("offerSuperSports")
+        if not rows and not isinstance(supersports, list):
+            return self._reject("parse_error")           # telo nemá tvar ponuky vôbec
+        key = started if started is not None else at
+        rank = 2 if channel == _CH_V2 else 1
+        with self._lock:
+            for match, view, tab_name, ss_id, ss_name, annual in rows:
+                match_id = _num(match.get("id"))
+                eid = str(match_id)
+                meta = _meta(match, match_id, ss_name)
+                meta["competition"] = meta["competition"] or annual.get("name")
+                meta["competition_id"] = meta["competition_id"] or _num(annual.get("competitionId"))
+                if meta["super_sport_id"] is None:
+                    meta["super_sport_id"] = ss_id
+                if _is_srl(meta):
+                    self._filtered_srl += 1
+                    continue
+                state = self._fx(eid)
+                self._apply_meta(state, meta, key, rank)
+                for row in match.get("oppRows") or ():
+                    if not isinstance(row, Mapping):
                         continue
-                    for match in annual.get("matches") or ():
-                        if not isinstance(match, Mapping):
+                    for opp in row.get("oppsTab") or ():
+                        if _absent_cell(opp):
+                            continue                      # prázdna bunka nie je dôkaz – ani suspensia
+                        if not isinstance(opp, Mapping):
                             continue
-                        match_id = _num(match.get("id"))
-                        if match_id is None:
+                        cell = _offer_cell(opp)
+                        if cell is None:
                             continue
-                        markets = _bulk_markets(match, view, sport_name, at)
-                        if not markets:
-                            continue
-                        bucket[str(match_id)] = {"at": at, "view": view, "markets": markets,
-                                                 "meta": _bulk_meta(match, match_id, sport_id, fallback)}
-        if not matches and default_view:
-            matches[default_view] = {}                    # prázdna odpoveď = pohľad už nič neponúka
-        if not matches:
-            return self._reject("parse_error")
-        with self._lock:
-            for view, rows in matches.items():
-                if at < self._view_at.get(view, 0.0):
-                    continue                              # starší capture neprepíše novší pohľad
-                self._view_at[view] = at
-                known = self._rows.setdefault(view, {})
-                for eid in [eid for eid in known if eid not in rows]:
-                    del known[eid]                        # novšia odpoveď pohľadu riadok nemá = trh zmizol
-                for eid, row in rows.items():
-                    known[eid] = row
-                    if eid not in self._listed and eid not in self._details:
-                        self._put_listed(eid, at, mapping.fixture(
-                            row["meta"], live=False, confirmed_at=at, max_age=PREMATCH_MAX_AGE_SEC,
-                            complete=False, transport="CDP"))
+                        self._apply_cell(state, cell, started=started, captured=at,
+                                         channel=channel, view=view)
+            if scope:
+                # Natívne deklarované počty: matchesTotalCount videných supersportov + stránkovanie.
+                # Čestný denominator pokrytia – nič sa nedopočítava, len čo server sám tvrdí.
+                record = {**scope, "at": at}
+                totals = {}
+                for ss in supersports or ():
+                    if not isinstance(ss, Mapping):
+                        continue
+                    ss_id = _num(ss.get("id").get("superSportId")) if isinstance(ss.get("id"), Mapping) else _num(ss.get("id"))
+                    total = _num(ss.get("matchesTotalCount"))
+                    if ss_id is not None and total is not None:
+                        totals[str(ss_id)] = total
+                if totals:
+                    record["declared_matches"] = totals
+                pagination = data.get("pagination")
+                if isinstance(pagination, Mapping):
+                    record["pagination"] = {k: pagination.get(k) for k in ("page", "limit", "offset", "nextPage")
+                                            if pagination.get(k) is not None}
+                self._scopes[channel] = record
+
         self._accepted_at(at)
         return None
 
-    def _build(self, data: dict, endpoint: str, at: float, path: str, eid: str) -> Fixture | None:
-        """Jedna odpoveď -> fixture tou istou cestou ako natívna vetva (`PrematchFeed` + `mapping`)."""
-        feed = PrematchFeed()
-        feed.ingest(endpoint, data, at, path)
-        rows = feed.snapshot_json(at).get("matches") or ()
-        row = next((raw for raw in rows if str(raw.get("match_id")) == eid), None)
-        if row is None:
+    # ------------------------------------------------------------------------ export
+    def _market_raw(self, state: dict, event_id: int) -> tuple[dict, dict] | None:
+        """Surový trh pre `mapping` + per-cell dôkazy; None, ak trh nemá žiadnu bunku.
+
+        Štruktúra (názov, label, rola) zostáva stabilná z detailu/nativity; cena a dostupnosť
+        vždy z najnovšieho dôkazu bunky – timestamp + rola sú tak stabilné naprieč čerstvým bulkom.
+        """
+        detail = state["detail"]
+        structured = detail["structure"].get(event_id) if detail else None
+        event = state["events"].get(event_id)
+        if structured is not None:
+            members = list(structured["opps"])
+            extras = sorted((event or {}).get("extra_opps") or ())
+            members.extend(opp for opp in extras if opp not in members)
+            cells = [state["cells"].get(opp) for opp in members]
+            cells = [ev for ev in cells if ev is not None]
+            if not cells:
+                return None
+            raw_cells = []
+            for ev in cells:
+                ident = state["identity"].get(ev["opp_id"]) or {}
+                label = ident.get("label") or ev["label"]
+                raw_cells.append({"opp_id": ev["opp_id"], "event_id": event_id, "label": label,
+                                  "name": ident.get("name") or ev["name"] or label,
+                                  "odd": ev["price"], "betting_enabled": ev["enabled"],
+                                  "type": ident.get("type") or ev["type"], "winning": ev["winning"],
+                                  "date_closed": ev["date_closed"]})
+            raw = {"event_id": event_id, "name": structured["name"], "label": structured.get("box_name"),
+                   "event_group_id": structured["event_group_id"], "selections": raw_cells,
+                   "table_id": structured.get("table_id"), "box_id": structured.get("box_id"),
+                   "box_name": structured.get("box_name"), "quarter_line": structured.get("quarter_line"),
+                   "count_active_opp": structured.get("count_active_opp"),
+                   "source": {"endpoint": _CH_DETAIL}}
+            return raw, {ev["opp_id"]: ev for ev in cells}
+        # Trh známy len z pohľadov: štruktúra = najnovšie dôkazy buniek, nič sa neodhaduje.
+        cells = [state["cells"].get(opp) for opp in sorted((event or {}).get("view_opps") or ())]
+        cells = [ev for ev in cells if ev is not None]
+        if not cells:
             return None
-        captured = max((_time((raw.get("source") or {}).get("captured_at"))
-                        for raw in row.get("markets") or ()), default=None)
-        return self._map(row, endpoint, captured or at)
+        newest = max(cells, key=_order_key)
+        view = newest.get("view") or newest["channel"]
+        raw_cells = [{"opp_id": ev["opp_id"], "event_id": event_id,
+                      "label": (state["identity"].get(ev["opp_id"]) or {}).get("label") or ev["label"],
+                      "name": (state["identity"].get(ev["opp_id"]) or {}).get("name") or ev["name"] or ev["label"],
+                      "odd": ev["price"], "betting_enabled": ev["enabled"],
+                      "type": (state["identity"].get(ev["opp_id"]) or {}).get("type") or ev["type"],
+                      "winning": ev["winning"], "date_closed": ev["date_closed"]}
+                     for ev in cells]
+        raw = {"event_id": event_id, "name": view, "label": None, "event_group_id": view,
+               "selections": raw_cells, "source": {"endpoint": newest["channel"]}}
+        return raw, {ev["opp_id"]: ev for ev in cells}
 
-    def _map(self, row: Mapping[str, Any], endpoint: str, at: float) -> Fixture:
-        def market_times(raw: Mapping[str, Any]) -> tuple[float | None, float | None]:
-            captured = _time((raw.get("source") or {}).get("captured_at"))
-            return captured if captured is not None else at, PREMATCH_MAX_AGE_SEC
+    def _export_fixture(self, eid: str, state: dict) -> Fixture | None:
+        meta = state["meta"]
+        if meta is None:
+            return None
+        raws, evidence = [], {}
+        for event_id in sorted(state["events"]):
+            built = self._market_raw(state, event_id)
+            if built is None:
+                continue
+            raw, cells = built
+            raws.append(raw)
+            evidence[event_id] = cells
+        row = dict(meta)
+        row["markets"] = raws
+        confirmed = max((ev["started"] if ev["started"] is not None else ev["captured"])
+                        for cells in evidence.values() for ev in cells.values()) if evidence else 0.0
+        detail = state["detail"]
+        # `complete` = úplná štruktúra z autoritatívneho detailu a žiadne čerstvé protirečenie:
+        # novšia bunka mimo štruktúry dokazuje, že zoznam trhov nie je (už) úplný.
+        contradicted = any(
+            detail is not None and event_id not in detail["structure"]
+            for event_id in evidence) if detail else False
+        complete = bool(detail and detail["complete"] and not contradicted)
+        fixture = mapping.fixture(row, live=False, confirmed_at=confirmed, max_age=self._ttl,
+                                  complete=complete, transport="CDP",
+                                  declared_markets=meta.get("declared_markets"))
+        # Per-market časy a per-cell dôkazy: `mapping` ich nepozná, doplnia sa tu pred exportom.
+        markets = []
+        for market, raw in zip(fixture.markets, raws):
+            cells = evidence[int(raw["event_id"])]
+            confirms = [(ev["started"] if ev["started"] is not None else ev["captured"])
+                        for ev in cells.values()]
+            changed = max((ev["changed_at"] for ev in cells.values()), default=0.0)
+            by_opp = {}
+            for sel in cells.values():
+                evidence_extra = {"confirmed_at": sel["started"] if sel["started"] is not None else sel["captured"],
+                                  "captured_at": sel["captured"], "request_started_at": sel["started"],
+                                  "channel": sel["channel"], "changed_at": sel["changed_at"],
+                                  "enabled": sel["enabled"], "legacy": sel["started"] is None}
+                if sel.get("view"):
+                    evidence_extra["view"] = sel["view"]
+                by_opp[sel["opp_id"]] = evidence_extra
+            new_sels = tuple(
+                replace(s, extra={**s.extra, "cdp": by_opp.get(int(s.id), {})})
+                for s in market.selections)
+            channels = sorted({ev["channel"] for ev in cells.values()})
+            markets.append(replace(
+                market, selections=new_sels,
+                confirmed_at=min(confirms) if confirms else None,   # trh je čerstvý ako najslabšia bunka
+                observed_at=changed,
+                max_age=self._ttl,
+                extra={**market.extra,
+                       "partial_source": channels[0] if len(channels) == 1 else "+".join(channels),
+                       "confirmation_channels": tuple(channels),
+                       "structure_source": "detail" if detail and int(raw["event_id"]) in detail["structure"] else "view"}))
+        # Fáza zápasu je fail-closed (`docs/tipsport-prematch-discovery.md:194–195`: `inLive` ani
+        # budúci `dateClosed` samotné fázu nedokazujú). OPEN len pri explicitnom `inLive=false`
+        # v najnovšej hlavičke; LIVE-ovlivnené alebo začaté = CLOSED; nejednoznacné = SUSPENDED
+        # (zbiera sa pre diagnostiku, ale neexportuje sa do arbitráže ani neverifikuje).
+        now = self._clock()
+        phase, reason = _phase(meta, now)
+        fixture = replace(fixture, markets=tuple(markets), status=phase,
+                          observed_at=max((m.observed_at for m in markets), default=0.0),
+                          extra={**fixture.extra, "phase_evidence": reason})
+        return fixture
 
-        return mapping.fixture(row, live=False, confirmed_at=at, max_age=PREMATCH_MAX_AGE_SEC,
-                               complete=endpoint == "detail", transport="CDP",
-                               declared_markets=_declared(row.get("declared_markets")),
-                               market_times=market_times)
-
-    def _put_listed(self, eid: str, at: float, fixture: Fixture) -> None:
-        old = self._listed.get(eid)
-        if old is not None and old["at"] > at:
-            return                                        # starší capture neprepíše novší zoznam
-        self._listed[eid] = {"at": at, "fx": fixture}
+    def _rebuild(self, eid: str, state: dict) -> None:
+        state["export"] = self._export_fixture(eid, state)
+        state["dirty"] = False
 
     # ------------------------------------------------------------------------ výstup
-    def _bulk_rows(self, eid: str) -> list[dict]:
-        """Čerstvé bulk trhy zápasu; novší úplný detail je autoritatívny pre celý zápas."""
-        detail = self._details.get(eid)
-        rows = []
-        for rows_of_view in self._rows.values():
-            row = rows_of_view.get(eid)
-            if row is not None and (detail is None or row["at"] > detail.confirmed_at):
-                rows.append(row)
-        return rows
-
-    def _fixture(self, eid: str, now: float | None = None) -> Fixture:
-        detail = self._details.get(eid)
-        if detail is not None:
-            listed = self._listed.get(eid)
-            # Detail je úplný stav v čase svojho capture, preto inak vyhráva. Keď však už po max_age
-            # nie je dôveryhodný, slovo berie novší zoznam (aj keď nesie jediný trh) – inak by sa jeho
-            # čerstvé ceny ticho zahodili a zápas by zostal `stale` až do nového detailu.
-            if (listed is not None and now is not None and listed["at"] > detail.confirmed_at
-                    and detail.confirmed_at <= now - PREMATCH_MAX_AGE_SEC):
-                base = listed["fx"]
-            else:
-                base = detail
-        else:
-            base = self._listed[eid]["fx"]
-        rows = self._bulk_rows(eid)
-        if not rows:
-            return base
-        at = max(row["at"] for row in rows)
-        # Bulk je iná snímka než detail, preto zlúčený zápas nikdy netvrdí `complete=True`.
-        return replace(base, markets=base.markets + tuple(m for row in rows for m in row["markets"]),
-                       complete=False, confirmed_at=max(base.confirmed_at, at),
-                       observed_at=max(base.observed_at, at),
-                       extra={**base.extra, "bulk_views": tuple(sorted(row["view"] for row in rows))})
-
     def _prune(self) -> None:
         # Odrezanie podľa času posledného capture, nie hodín steny: historický záznam prežije.
         horizon = (self._last_accept_at or 0.0) - _PRUNE_AGE
-        for eid in set(self._listed) | set(self._details):
-            started = self._fixture(eid).start
-            if started is not None and started < horizon:
-                self._listed.pop(eid, None)
-                self._details.pop(eid, None)
-                for rows in self._rows.values():
-                    rows.pop(eid, None)
+        for eid, state in list(self._fixtures.items()):
+            fixture = state["export"]
+            if fixture is not None and fixture.start is not None and fixture.start < horizon:
+                del self._fixtures[eid]
 
     def collect(self) -> list[Batch]:
         with self._lock:
             now = self._clock()
+            for eid, state in self._fixtures.items():
+                if state["dirty"]:
+                    self._rebuild(eid, state)
             self._prune()
-            ids = list(dict.fromkeys([*self._listed, *self._details]))
-            if not ids and not self._exported:
+            fixtures = [(eid, state["export"]) for eid, state in self._fixtures.items()]
+            fixtures = [(eid, fx) for eid, fx in fixtures if fx is not None]
+            if not fixtures and not self._exported:
                 return []
-            chosen = [self._fixture(eid, now) for eid in ids]
-            items = [Item.of(fx) for fx in chosen]
-            pending = sum(1 for eid in ids
-                          if (self._details.get(eid) is None
-                              or self._details[eid].confirmed_at <= now - PREMATCH_MAX_AGE_SEC))
-            declared = {"sports": len({fx.extra.get("super_sport") for fx in chosen
-                                       if fx.extra.get("super_sport")}),
-                        "competitions": len({fx.competition_id for fx in chosen if fx.competition_id}),
-                        "fixtures": len(ids),
-                        "markets": sum(fx.declared_markets or 0 for fx in chosen)}
-            gaps = ["CDP cesta: zoznam ponuky je len prvý tab a stránka, koniec katalógu nie je overený",
-                    "úplné trhy dáva len detail; zoznam nesie ceny iba pre prvý tab",
+            items = [Item.of(fx) for _, fx in fixtures]
+            pending = sum(1 for eid, state in self._fixtures.items()
+                          if not self._detail_fresh(state, now))
+            # Čestný denominator: súčet natívne deklarovaných počtov zápasov vo videných supersportoch
+            # (`matchesTotalCount` v odpovedi), nikdy odhad; bez známeho súčtu ostáva len zozbierané.
+            # Celkový katalóg pozná len stránka – úplnosť sa netvrdí (complete=None).
+            scope = self._scopes.get(_CH_V2) or {}
+            totals = scope.get("declared_matches") if isinstance(scope.get("declared_matches"), Mapping) else {}
+            declared = {"fixtures": sum(totals.values())} if totals else {}
+            if fixtures and all(fx.declared_markets is not None for _, fx in fixtures):
+                declared["markets"] = sum(fx.declared_markets for _, fx in fixtures)
+            gaps = ["objavenie zápasov závisí od rozsahu natívneho zoznamu; úplnosť katalógu nie je overená",
+                    "úplné trhy dáva len detail s dôkazom GROUP_ALL; zoznam a pohľady sú čiastočné",
                     "LIVE sa v tomto zdroji nezbiera (patrí receiveru rozšírenia)"]
-            if self._view_at:
-                priced_partial = sum(1 for fx in chosen if fx.markets and not fx.complete)
-                gaps.append(f"bulk views: {len(self._view_at)} pohľadov, najstarší "
-                            f"{max(now - at for at in self._view_at.values()):.0f} s; {priced_partial} zápasov "
-                            f"má ceny len zo zoznamu/bulk, nie z úplného detailu")
             coverage = Coverage(declared, {"fixtures": pending} if pending else {}, None, tuple(gaps))
             batch = self._builder.build(items, Health(True, "ok", (), HEALTH_TTL), coverage)
             self._exported = True
@@ -517,38 +857,127 @@ class CaptureSource:
             if source == SOURCE:
                 self._builder.reset()          # `_exported` ostáva: prázdny stav po resync musí vyčistiť store
 
-    def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict[str, list]:
-        """Zápasy bez čerstvého detailu, najskôr začínajúce (tvar číta `tipsport.mjs` `ids(kind)`).
+    def _detail_fresh(self, state: dict, now: float) -> bool:
+        detail = state["detail"]
+        if not detail:
+            return False
+        key = detail["started"] if detail["started"] is not None else detail["captured"]
+        return key > now - self._ttl
 
-        Bulk ceny poradie nemenia a `complete` neovplyvňujú: zberač pýta detaily v pásmach 60/300/540 s,
-        takže odsunutie zápasu s čerstvým bulkom za 60. miesto by jeho detail posunulo na 540 s – viac
-        než `PREMATCH_MAX_AGE_SEC` (300 s). Bezpečná deprioritizácia preto neexistuje a detail sa pýta
-        pre každý zápas bez čerstvého detailu rovnako ako pred bulk cestou.
+    def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict[str, list]:
+        """Zápasy bez čerstvej detailnej štruktúry, najskôr začínajúce (tvar číta `tipsport.mjs`).
+
+        Bulk ceny poradie nemenia: pohľad obnovuje ceny, nie štruktúru trhov – detail treba bez ohľadu
+        na čerstvosť cien. Zápasy v LIVE fáze nepatria do PREMATCH fronty (odoberie ich receiver).
         """
         with self._lock:
             wanted = []
-            for eid in set(self._listed) | set(self._details):
-                detail = self._details.get(eid)
-                if detail is not None and detail.confirmed_at > now - PREMATCH_MAX_AGE_SEC:
+            for eid, state in self._fixtures.items():
+                if state["dirty"]:
+                    self._rebuild(eid, state)
+                if self._detail_fresh(state, now):
                     continue
-                started = self._fixture(eid, now).start
+                fixture = state["export"]
+                if fixture is not None and fixture.status == CLOSED:
+                    continue                               # začatý/skônčený: receiverova doména, nie náš plán
+                started = fixture.start if fixture is not None else None
                 wanted.append(((0, started) if started is not None else (1, math.inf), eid))
             wanted.sort()
             return {"wanted": [eid for _, eid in wanted]}
 
+
+    # ------------------------------------------------------------------------ review a telemetria
+    def review_evidence(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Zoskupená natívna evidencia neklasifikovaných trhov pre zdieľanú Review Queue (C10).
+
+        Implementácia je v `mapping.collect_review_evidence` (vlastní ju NativeMeaning) – tu sa len
+        dodávajú exportované zápasy. Bez helpera vracia prázdny zoznam (žiadna duplicitná logika).
+        """
+        helper = getattr(mapping, "collect_review_evidence", None)
+        if not callable(helper):
+            return []
+        with self._lock:
+            fixtures = []
+            for eid, state in self._fixtures.items():
+                if state["dirty"]:
+                    self._rebuild(eid, state)
+                if state["export"] is not None:
+                    fixtures.append(state["export"])
+        return helper(fixtures, max_groups=limit)
+
+    def _telemetry(self, now: float) -> dict:
+        """C12 slovník v rozsahu, ktorý zdroj vie podložiť; `eligible` je source-side aproximácia
+        (open + sémantika + ponúkaný výber s rolou + neexpirované), presné vyradenie robí bridge.
+        `unknown` počty sú trhy/bunky, kde natívna odpoveď nenesie dostupnosť (neznáme ≠ zámok)."""
+        native_m = native_s = classified_m = classified_s = eligible_m = eligible_s = 0
+        expired_m = unknown_avail_s = 0
+        ages: list[float] = []
+        for eid, state in self._fixtures.items():
+            fx = state["export"]
+            if fx is None:
+                continue
+            for m in fx.markets:
+                native_m += 1
+                native_s += len(m.selections)
+                if m.semantics is not None:
+                    classified_m += 1
+                    classified_s += len(m.selections)
+                for s in m.selections:
+                    ev = (s.extra or {}).get("cdp") or {}
+                    if ev.get("enabled") is None and "enabled" in ev:
+                        unknown_avail_s += 1
+                at = m.confirmed_at
+                if at:
+                    ages.append(now - at)
+                    if now - at > (m.max_age or self._ttl):
+                        expired_m += 1
+                        continue
+                if at and fx.status == OPEN and m.status == OPEN and m.semantics is not None and any(s.offered and s.role for s in m.selections):
+                    eligible_m += 1
+                    eligible_s += sum(1 for s in m.selections if s.offered and s.role)
+        ages.sort()
+
+        def pct(p: float) -> float | None:
+            return round(ages[min(len(ages) - 1, int(p * len(ages)))], 3) if ages else None
+        denominator = len(ages)                      # trhy s potvrdením; bez neho percentá nemajú zmysel
+        return {"native_markets_count": native_m, "native_selections_count": native_s,
+                "classified_markets_count": classified_m, "classified_selections_count": classified_s,
+                "eligible_markets_count": eligible_m, "eligible_selections_count": eligible_s,
+                "expired_markets_count": expired_m,
+                "expired_markets_pct": (round(100.0 * expired_m / denominator, 2) if denominator else None),
+                "unknown_availability_selections_count": unknown_avail_s,
+                "market_confirmed_age_sec": {"p50": pct(0.5), "p90": pct(0.9), "p95": pct(0.95),
+                                             "p99": pct(0.99),
+                                             "max": round(ages[-1], 3) if ages else None,
+                                             "markets": denominator or None},
+                "filtered_srl_events_count": self._filtered_srl,
+                "eligible_note": "source-side aproximácia; presné vyradenie robí bridge export"}
+
     def status(self) -> dict:
         with self._lock:
             now = self._clock()
-            fixtures = [self._fixture(eid, now) for eid in set(self._listed) | set(self._details)]
-            sports: Counter[str] = Counter(fx.sport_raw for fx in fixtures)
+            for eid, state in self._fixtures.items():
+                if state["dirty"]:
+                    self._rebuild(eid, state)
+            fixtures = [state["export"] for state in self._fixtures.values() if state["export"] is not None]
+            sports: Counter[str] = Counter(str(fx.sport_raw) for fx in fixtures)
+            last_detail = max((state["detail"]["captured"] for state in self._fixtures.values()
+                               if state["detail"]), default=None)
+            helper = getattr(mapping, "collect_review_evidence", None)
+            market_review = self.review_evidence() if callable(helper) else []
             return {"accepted": self._accepted, "rejected": dict(self._rejected),
                     "last_accept_at": self._last_accept_at, "last_error": self._last_error,
+                    "last_detail_at": last_detail,
                     "fixtures": len(fixtures),
                     "markets": sum(len(fx.markets) for fx in fixtures),
                     "selections": sum(len(m.selections) for fx in fixtures for m in fx.markets),
-                    "sports": dict(sports), "listed": len(self._listed), "detailed": len(self._details),
-                    "chance_details": self._chance_details,
-                    "bulk_views": dict(sorted(self._view_at.items())),
-                    "bulk_markets": sum(len(row["markets"]) for rows in self._rows.values()
-                                        for row in rows.values()),
-                    "bulk_only": sum(1 for fx in fixtures if fx.markets and not fx.complete)}
+                    "sports": dict(sports),
+                    "detailed": sum(1 for state in self._fixtures.values() if state["detail"]),
+                    "complete": sum(1 for state in self._fixtures.values()
+                                    if state["detail"] and state["detail"]["complete"]),
+                    "filtered_srl_events": self._filtered_srl,
+                    "identity_conflicts": sum(state["identity_conflicts"] for state in self._fixtures.values()),
+                    "scopes": dict(self._scopes),
+                    "market_review": market_review,
+                    "market_review_available": callable(helper),
+                    "telemetry": self._telemetry(now)}

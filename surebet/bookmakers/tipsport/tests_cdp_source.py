@@ -1,0 +1,715 @@
+"""Regresné testy cell-exact zlučovania CDP zdroja Tipsportu (Vlna 2B) – offline, bez siete.
+
+Pokryté zmluvné body zadania:
+  * obálka `tipsport-cdp-upload/1` v `item.body` (aj pre GET): request_started_at vs captured_at;
+    malformovaná nová obálka = fail closed; staré uploady konzervatívne (slabšia autorita);
+  * cell-exact merge v2/v3/detail: čiastočná odpoveď nikdy nemaže; len autoritatívny úplný detail
+    nahrádza vo svojom rozsahu; hlavička neobnovuje trhy; chýbajúci kolega výberu sa nestane
+    akčným cez čerstvé razítko trhu (per-cell minimum);
+  * explicitná suspensia (`active`/`bettingEnabled` false) sa prenáša presne;
+  * via=chance / akýkoľvek tretí pôvod sa odmietne pre prematch-cdp (žiadna substitúcia);
+  * SRL sa odfiltruje pri objavovaní; neznáme trhy ostávajú v kontrakte s note;
+  * timestamps + role sú stabilné naprieč starým detailom a čerstvým bulkom;
+  * review evidence hook a telemetria (native/classified/eligible, vek, expirované).
+
+Spúšťa ich `python -m surebet.tests` (registry) aj samostatne.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from ...ingestion.contract import OPEN, SUSPENDED, market_confirmed_at
+from ...tipsport_feed.source import RECORDED_DIR
+from .cdp_source import CaptureSource
+
+ORIGIN = "https://www.tipsport.sk"
+DETAIL_URL = f"{ORIGIN}/rest/offer/v3/matches/8424987?fromResults=false"
+LIST_URL = f"{ORIGIN}/rest/offer/v2/offer?limit=1000"
+BULK_URL = f"{ORIGIN}/rest/offer/v3/offer?limit=3000"
+CAPTURE_AT = 1793867710.0
+EID = "8424987"
+# Natívne ID z reálneho detailu 8424987 (hádzaná): trh Výsledok zápasu a jeho tri bunky.
+WIN_EVENT = 2295367321
+WIN_OPPS = {"1": 2766116577, "0": 2766116578, "2": 2766116579}
+TOTAL_EVENT = 2295367316                       # Počet gólov v zápase 59.5 (prvá čiara)
+TOTAL_OPPS = {"over": 2766116567, "under": 2766116568}
+
+
+def _load(*parts: str) -> dict:
+    return json.loads((RECORDED_DIR.joinpath(*parts)).read_text(encoding="utf-8"))
+
+
+def _clock(at: float):
+    return lambda: at
+
+
+def _rebase(data: dict, start: float) -> dict:
+    """Záznam posunutý tak, aby zápas začínal v `start` (inak ho odreže čistenie starých).
+
+    Syntetická fáza: archívny zápas nesie `inLive: true` aj keď je prematch – práve preto
+    `inLive` fázu nedokazuje (docs/tipsport-prematch-discovery.md:194–195). Rebase preto doplní
+    explicitné `inLive=false` a `ended=false`, aby mal fixture pozitívny dôkaz prematch fázy
+    a mohol byť OPEN. Archívny súbor sa nemení – ide o syntetický doplnok testu."""
+    from datetime import datetime, timedelta, timezone
+    out = json.loads(json.dumps(data))
+    stamp = datetime.fromtimestamp(start, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "dateClosed" and isinstance(value, str):
+                    node[key] = stamp
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    def prematch_phase(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("nameFull"), str) or node.get("eventTables"):
+                node["inLive"] = False
+                node["ended"] = False
+            for value in node.values():
+                prematch_phase(value)
+        elif isinstance(node, list):
+            for item in node:
+                prematch_phase(item)
+    walk(out)
+    prematch_phase(out)
+    return out
+
+
+def _envelope(payload, *, started: float, captured: float, kind: str, scope: dict) -> str:
+    return json.dumps({"schema": "tipsport-cdp-upload/1", "request_started_at": started,
+                       "captured_at": captured, "kind": kind, "scope": scope, "payload": payload})
+
+
+def _detail(at: float, *, started: float | None = None, start: float | None = None,
+            mutate=None) -> dict:
+    """Detail upload; `started` nastaví novú obálku, inak legacy tvar (body=None)."""
+    data = _load("prematch", "match_detail_8424987.json")
+    if start is not None:
+        data = _rebase(data, start)
+    if mutate:
+        mutate(data)
+    body = None
+    if started is not None:
+        body = _envelope(None, started=started, captured=at, kind="detail",
+                         scope={"op": "v3/matches", "match_id": EID})
+    return {"url": DETAIL_URL, "host": "www.tipsport.sk", "body": body,
+            "data": data, "captured_at": at, "via": None}
+
+
+def _list(at: float, *, started: float | None = None, start: float | None = None, name="supersport_20.json") -> dict:
+    data = _load("prematch", "offers", name)
+    if start is not None:
+        data = _rebase(data, start)
+    body = None
+    if started is not None:
+        body = _envelope({"type": "SUPERSPORT", "id": 20, "limit": 1000}, started=started, captured=at,
+                         kind="discovery", scope={"op": "v2/offer", "type": "SUPERSPORT", "id": 20,
+                                                  "page": 1, "limit": 1000, "continuation": False})
+    return {"url": LIST_URL, "host": "www.tipsport.sk", "body": body,
+            "data": data, "captured_at": at, "via": None}
+
+
+def _bulk(at: float, *, started: float | None = None, view: str = "ASIAN_TOTAL_25",
+          event: int = TOTAL_EVENT, opp_over: int = TOTAL_OPPS["over"], opp_under: int = TOTAL_OPPS["under"],
+          odd_over: float | None = 1.9, odd_under: float | None = 2.0,
+          enabled_over: bool = True, enabled_under: bool = True,
+          include_under: bool = True, match: int = int(EID), start: float | None = None) -> dict:
+    """Syntetický v3/offer upload zarovnaný na reálnu identitu detailu 8424987."""
+    from datetime import datetime, timedelta, timezone
+    when = (datetime.fromtimestamp(start, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
+            if start is not None else "2026-11-05T20:00:00.000+01:00")
+    cells = [{"id": opp_over, "eventId": event, "type": "o", "label": "Viac ako 59.5", "odd": odd_over,
+              "bettingEnabled": enabled_over, "dateClosed": when}]
+    if include_under:
+        cells.append({"id": opp_under, "eventId": event, "type": "u", "label": "Menej ako 59.5",
+                      "odd": odd_under, "bettingEnabled": enabled_under, "dateClosed": when})
+    data = {"offerSuperSports": [{"id": {"superSportId": 20}, "name": "Hádzaná", "tabs": [{
+        "matchView": view, "offerCompetitionAnnuals": [{"name": "Liga", "oppHeaders": ["viac", "menej"],
+            "matches": [{"id": match, "url": f"/kurzy/zapas/a-b/{match}", "dateClosed": when,
+                         "inLive": False, "ended": False,   # syntetický pozitívny dôkaz prematch fázy
+                         "participantHome": "Viborg Ž", "participantVisiting": "Esbjerg Ž",
+                         "oppRows": [{"oppsTab": cells}]}]}]}]}]}
+    payload = {"filterByDate": False, "results": False, "limit": 3000,
+               "matchViewFilters": [{"matchView": view, "id": {"superSportId": 20}}]}
+    if started is not None:
+        body = _envelope(payload, started=started, captured=at, kind="view",
+                         scope={"op": "v3/offer", "match_view": view, "super_sport_ids": [20]})
+    else:
+        body = json.dumps(payload)                 # legacy: surové telo požiadavky bez obálky
+    return {"url": BULK_URL, "host": "www.tipsport.sk", "body": body,
+            "data": data, "captured_at": at, "via": None}
+
+
+_VIEWS: dict[int, dict] = {}
+
+
+def _fx(src: CaptureSource, eid: str = EID):
+    """Kumulatívny pohľad cez skutočné dávky: kontrakt je delta-stream (nezmenené zápasy sa
+    neposielajú znova), test ale potrebuje plný stav – dávky sa skladajú rovnako ako store."""
+    view = _VIEWS.setdefault(id(src), {})
+    for batch in src.collect():
+        for fixture in batch.fixtures:
+            view[fixture.id] = fixture
+        for removed in batch.removed:
+            view.pop(removed, None)
+    return view.get(eid)
+
+
+def _market(fx, event: int):
+    return next((m for m in fx.markets if m.id == str(event)), None)
+
+
+def _sel(market, opp: int):
+    return next((s for s in market.selections if s.id == str(opp)), None)
+
+
+def _evidence(sel) -> dict:
+    return (sel.extra.get("cdp") or {}) if sel is not None else {}
+
+
+# ------------------------------------------------------------------ obálka a časové preteky
+def test_envelope_started_governs_race_against_capture_order():
+    """Novšia obálka podľa captured_at, ale STARŠIA podľa request_started_at nesmie vyhrať preteky."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    # Detail: pomalý request (started 100, captured 130). Bulk: rýchly (started 110, captured 112),
+    # ale nahraný neskôr. Podľa capture poradia by bulk vyzeral novší; podľa started nie je jednoznačne
+    # novší – pre bunku, ktorú obaja nesú, vyhráva dôkaz s neskorším started.
+    assert src.accept(_detail(130.0 + CAPTURE_AT - CAPTURE_AT, started=100.0, start=start)) is None
+    detail_fx = _fx(src)
+    total = _market(detail_fx, TOTAL_EVENT)
+    assert total is not None, "detail musí dať trh totals"
+    over_before = _sel(total, TOTAL_OPPS["over"])
+    assert over_before is not None and over_before.price == 1.68
+    # Bulk s started 110 (novší než detail started 100): jeho cena vyhráva pre over bunku.
+    assert src.accept(_bulk(112.0, started=110.0, odd_over=2.5, start=start)) is None
+    fx = _fx(src)
+    over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
+    assert over.price == 2.5, "bulk so started po detail started potvrdzuje novšiu cenu"
+    # Opakovanie toho istého bulk dopytu s oneskoreným uploadom (starší started) nesmie vrátiť cenu späť.
+    assert src.accept(_bulk(150.0, started=95.0, odd_over=1.01, start=start)) is None
+    fx = _fx(src)
+    over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
+    assert over.price == 2.5, "starší started nesmie prepísať novší dôkaz ani pri novšom captured_at"
+
+
+def test_envelope_malformed_fails_closed():
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    for bad in (
+        json.dumps({"schema": "tipsport-cdp-upload/1", "captured_at": 5.0, "payload": None}),   # bez started
+        json.dumps({"schema": "tipsport-cdp-upload/1", "request_started_at": "100", "payload": None}),
+        json.dumps({"schema": "tipsport-cdp-upload/1", "request_started_at": -3.0, "payload": None}),
+        json.dumps({"schema": "tipsport-cdp-upload/2", "request_started_at": 100.0, "payload": None}),
+        "{not json",
+    ):
+        code = src.accept({"url": DETAIL_URL, "host": "www.tipsport.sk", "body": bad,
+                           "data": _load("prematch", "match_detail_8424987.json"),
+                           "captured_at": now, "via": None})
+        assert code == "bad_envelope", (bad[:60], code)
+    assert src.status()["rejected"]["bad_envelope"] == 5
+    assert src.collect() == [], "malformed obálka nesmie zanechať žiadny stav"
+
+
+def test_legacy_upload_has_weaker_authority_but_is_accepted():
+    """Legacy upload (bez obálky) sa prijme; jeho neznámy started nesmie vyhrať proti kotvenému dôkazu."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(200.0, started=200.0, start=start)) is None
+    assert src.accept(_bulk(210.0, started=210.0, odd_over=2.5, start=start)) is None
+    fx = _fx(src)
+    assert _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 2.5
+    # Legacy bulk (bez started) s novším captured_at: nevie sa kotviť, cenu nemení…
+    assert src.accept(_bulk(300.0, odd_over=1.01, start=start)) is None
+    fx = _fx(src)
+    over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
+    assert over.price == 1.01, "bez konfliktu kotvených dôkazov je legacy najnovšie pozorovanie"
+    ev = _evidence(over)
+    assert ev.get("request_started_at") is None and ev.get("legacy") is True, \
+        "legacy dôkaz sa označí, aby ho shared validator nečítal ako kotvený"
+    # …ale kotvený dôkaz so started pred legacy captured ho zasa legálne prehrá.
+    assert src.accept(_bulk(320.0, started=250.0, odd_over=2.7, start=start)) is None
+    fx = _fx(src)
+    # Kotvený dôkaz, ktorého started je PRED legacy captured, je v nejednoznačnom poradí
+    # (jeho interval [250, 320] sa prekrýva s hranicou ~300 legacy dôkazu) – nesmie ho nahradiť.
+    assert src.accept(_bulk(320.0, started=250.0, odd_over=2.7, start=start)) is None
+    fx = _fx(src)
+    assert _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 1.01, \
+        "nejednoznačné poradie: existujúci dôkaz ostáva (obaja scenáre sú konzistentné)"
+    # Až prísne novší started (po legacy captured) dokazuje poradie a legálne prehráva.
+    assert src.accept(_bulk(340.0, started=305.0, odd_over=2.7, start=start)) is None
+    fx = _fx(src)
+    assert _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 2.7
+
+
+def test_confirmed_at_is_request_started_not_captured():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1130.0, started=1000.0, start=start)) is None
+    fx = _fx(src)
+    total = _market(fx, TOTAL_EVENT)
+    at, prov = market_confirmed_at(fx, total)
+    assert at == 1000.0 and prov == "market", (at, prov)
+    ev = _evidence(_sel(total, TOTAL_OPPS["over"]))
+    assert ev["confirmed_at"] == 1000.0 and ev["captured_at"] == 1130.0
+
+
+# ------------------------------------------------------------------ per-cell minimum a chýbajúci kolega
+def test_partial_row_never_confirms_missing_peer():
+    """Bulk vráti len over bunku: trh sa neomladi cez razítko odpovede; leg under ostáva starý."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    # Čiastočný bulk (bez under) o 200 s neskôr.
+    assert src.accept(_bulk(1200.0, started=1200.0, include_under=False, odd_over=2.9, start=start)) is None
+    fx = _fx(src)
+    total = _market(fx, TOTAL_EVENT)
+    over, under = _sel(total, TOTAL_OPPS["over"]), _sel(total, TOTAL_OPPS["under"])
+    assert over.price == 2.9, "vrátená bunka sa aktualizuje"
+    assert _evidence(over)["confirmed_at"] == 1200.0
+    assert _evidence(under)["confirmed_at"] == 1000.0, "nevrátený kolega si drží staré potvrdenie"
+    at, _ = market_confirmed_at(fx, total)
+    assert at == 1000.0, "trh je čerstvý len tak, ako jeho najstaršia ponúkaná bunka"
+
+
+def test_full_row_refreshes_whole_market():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_bulk(1200.0, started=1200.0, odd_over=2.9, odd_under=2.1, start=start)) is None
+    fx = _fx(src)
+    at, _ = market_confirmed_at(fx, _market(fx, TOTAL_EVENT))
+    assert at == 1200.0, "riadok s oboma explicitnými bunkami obnoví celý trh"
+
+
+def test_header_without_cells_does_not_renew_any_market():
+    """Zoznam, ktorý zápas len objaví (trimmed bez cien), nesmie omladiť žiadny trh."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    fx = _fx(src)
+    before = {m.id: market_confirmed_at(fx, m)[0] for m in fx.markets}
+    assert before, "detail musí dať trhy"
+    # Novší trimmed zoznam (bez buniek = bez cien) pre ten istý zápas.
+    trimmed = _list(1500.0, started=1500.0, start=start)
+    def strip_cells(node):
+        if isinstance(node, dict):
+            node.pop("oppRows", None)
+            for value in node.values():
+                strip_cells(value)
+        elif isinstance(node, list):
+            for item in node:
+                strip_cells(item)
+    strip_cells(trimmed["data"])
+    assert src.accept(trimmed) is None
+    fx = _fx(src)
+    after = {m.id: market_confirmed_at(fx, m)[0] for m in fx.markets}
+    assert after == before, "hlavičková aktualizácia nesmie zmeniť potvrdenie žiadneho trhu"
+
+
+# ------------------------------------------------------------------ čiastočné nikdy nemaže, detail áno
+def test_newer_partial_reply_without_row_never_deletes_market():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_bulk(1100.0, started=1100.0, start=start)) is None
+    fx = _fx(src)
+    assert _market(fx, TOTAL_EVENT) is not None
+    # Novšia odpoveď pohľadu, v ktorej zápas vôbec nie je: nič sa nemaže.
+    empty = _bulk(1200.0, started=1200.0, start=start)
+    empty["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]["matches"] = []
+    assert src.accept(empty) is None
+    fx = _fx(src)
+    assert _market(fx, TOTAL_EVENT) is not None, "čiastočný pohľad nikdy nemaže trhy"
+    at, _ = market_confirmed_at(fx, _market(fx, TOTAL_EVENT))
+    assert at == 1100.0, "ani potvrdenie sa nehýbe"
+
+
+def test_complete_detail_replaces_in_scope_and_drops_absent_market():
+    """Novší úplný detail je autorita: trh, ktorý v ňom nie je (a nemá novší view dôkaz), zaniká."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    fx = _fx(src)
+    assert _market(fx, TOTAL_EVENT) is not None
+    # Novší detail bez totals tabulky (zápas ich prestáva ponúkať).
+    def drop_totals(data):
+        tables = data["match"]["eventTables"]
+        data["match"]["eventTables"] = [t for t in tables if t.get("eventStatId") != "ASIAN_TOTAL-1/1"]
+        for group in data["match"].get("eventTableGroups") or []:
+            group["tableIds"] = [tid for tid in group.get("tableIds") or () if tid != "ttotal_2w_gp1-1"]
+    assert src.accept(_detail(2000.0, started=2000.0, start=start, mutate=drop_totals)) is None
+    fx = _fx(src)
+    assert _market(fx, TOTAL_EVENT) is None, "autoritatívny úplný detail nahradil rozsah"
+    winner = _market(fx, WIN_EVENT)
+    assert winner is not None and market_confirmed_at(fx, winner)[0] == 2000.0
+
+
+def test_incomplete_detail_never_replaces_scope():
+    """Detail, ktorý nespĺňa dôkaz úplnosti (GROUP_ALL chýba), zlúči bunky, ale nemaže nič."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    def break_complete(data):
+        tables = data["match"]["eventTables"]
+        data["match"]["eventTables"] = [t for t in tables if t.get("eventStatId") != "ASIAN_TOTAL-1/1"]
+        # GROUP_ALL zostáva nedotknutý -> tableIds už nepokrývajú eventTables len čiastočne;
+        # úplnosť tu znemožní vynechanie tabuľky z GROUP_ALL tableIds… preto tableIds rozšírime
+        # o neexistujúcu tabuľku: GROUP_ALL ⊄ eventTables => neúplný.
+        for group in data["match"].get("eventTableGroups") or []:
+            if group.get("groupId") == "GROUP_ALL":
+                group["tableIds"] = list(group.get("tableIds") or ()) + ["tid_missing_1"]
+    assert src.accept(_detail(2000.0, started=2000.0, start=start, mutate=break_complete)) is None
+    fx = _fx(src)
+    assert _market(fx, TOTAL_EVENT) is not None, "neúplný detail nesmie vymazať trh"
+    assert fx.complete is False, "zápas bez dôkazu úplnosti nemôže tvrdiť complete"
+
+
+def test_late_detail_started_before_newer_view_preserves_view_cells():
+    """C5 poradie: detail so started pred čerstvým bulkom zachová bulk potvrdené bunky."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_bulk(1100.0, started=1100.0, odd_over=2.9, include_under=False, start=start)) is None
+    # Detail oneskorený: started 1000 < bulk started 1100, captured až 1200.
+    assert src.accept(_detail(1200.0, started=1000.0, start=start)) is None
+    fx = _fx(src)
+    over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
+    assert over.price == 2.9, "novšie potvrdený čiastkový prehľad sa zachováva"
+    assert _evidence(over)["confirmed_at"] == 1100.0
+    # Cena v detaile (1.68) prehrala, ale druhá bunka z detailu, ktorú bulk nemal, ostáva z detailu.
+    under = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["under"])
+    assert under.price == 2.06 and _evidence(under)["confirmed_at"] == 1000.0
+
+
+def test_failed_or_unsupported_never_deletes():
+    """Odmietnuté uploady (parse chyba, orezaný detail) nemenia zozbieraný stav."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    markets_before = len(_fx(src).markets)
+    broken = _detail(1100.0, started=1100.0, start=start)
+    broken["data"] = {"match": {"id": 8424987}}          # neúplné telo
+    code = src.accept(broken)
+    assert code is not None, "neúplný detail sa odmietne"
+    trimmed = _detail(1200.0, started=1200.0, start=start)
+    for key in ("superSportId", "competitionId"):
+        trimmed["data"]["match"].pop(key, None)
+    assert src.accept(trimmed) == "trimmed_detail"
+    fx = _fx(src)
+    assert len(fx.markets) == markets_before, "zlyhanie nikdy nemaže ani nemení trhy"
+
+
+# ------------------------------------------------------------------ explicitná suspensia a stabilita
+def test_explicit_suspension_is_exact_not_padded():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_bulk(1100.0, started=1100.0, enabled_over=False, odd_over=None, start=start)) is None
+    fx = _fx(src)
+    total = _market(fx, TOTAL_EVENT)
+    over = _sel(total, TOTAL_OPPS["over"])
+    assert over.status == SUSPENDED and not over.offered, "explicitne zamknutá bunka sa neponúka"
+    under = _sel(total, TOTAL_OPPS["under"])
+    assert under.status == OPEN and under.offered, "susedná bunka ostáva otvorená"
+
+
+def test_roles_and_timestamps_stable_across_old_detail_and_fresh_bulk():
+    """Roly sa počítajú zo štruktúry detailu; čerstvý bulk mení len cenu a čas, nie rolu ani názov."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    fx0 = _fx(src)
+    win0 = _market(fx0, WIN_EVENT)
+    roles0 = {s.id: s.role for s in win0.selections}
+    names0 = {s.id: s.name for s in win0.selections}
+    assert roles0[str(WIN_OPPS["1"])] == "home" and roles0[str(WIN_OPPS["0"])] == "draw"
+    # Čerstvý bulk nesúci iné labely pre tie isté bunky (napr. zobrazené meno tímu).
+    assert src.accept(_bulk(2000.0, started=2000.0, odd_over=2.9, odd_under=2.1, start=start)) is None
+    fx = _fx(src)
+    win = _market(fx, WIN_EVENT)
+    assert win is not None, "bulk iného trhu nesmie zahodiť víťazný trh"
+    roles1 = {s.id: s.role for s in win.selections}
+    names1 = {s.id: s.name for s in win.selections}
+    assert roles1 == roles0 and names1 == names0, "roly ani názvy sa bulkom nepreklasifikujú"
+    total = _market(fx, TOTAL_EVENT)
+    assert total is not None and _sel(total, TOTAL_OPPS["over"]).price == 2.9
+
+
+def test_cell_evidence_in_selection_extra_for_shared_validator():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_bulk(1100.0, started=1100.0, odd_over=2.9, include_under=False, start=start)) is None
+    fx = _fx(src)
+    over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
+    ev = _evidence(over)
+    assert ev["confirmed_at"] == 1100.0 and ev["captured_at"] == 1100.0
+    assert ev["request_started_at"] == 1100.0 and ev["channel"] == "v3/offer"
+    assert "changed_at" in ev and ev["changed_at"] <= ev["confirmed_at"]
+    under = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["under"])
+    assert _evidence(under)["channel"] == "v3/matches", "nevrátená bunka drží pôvod dôkazu detailu"
+
+
+# ------------------------------------------------------------------ third party a SRL
+def test_chance_and_any_third_party_rejected():
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    for item in (
+        dict(_detail(1.0, started=1.0, start=start), via="chance"),
+        dict(_list(2.0, started=2.0, start=start), via="chance"),
+        dict(_bulk(3.0, started=3.0, start=start), via="chance"),
+        dict(_detail(4.0, started=4.0, start=start), via="other-brand"),
+    ):
+        assert src.accept(item) == "third_party_origin", item["via"]
+    assert src.status()["rejected"]["third_party_origin"] == 4
+    assert src.collect() == [], "žiadna substitúcia: tretia strana nevytvára ani nepotvrdzuje ceny"
+
+
+def test_srl_filtered_at_discovery():
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    data = _rebase(_load("prematch", "offers", "supersport_20.json"), start)
+    first = data["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]
+    first["matches"][0]["competition"] = "Futbal SRL - Simulated Reality League"
+    srl_id = str(first["matches"][0]["id"])
+    item = {"url": LIST_URL, "host": "www.tipsport.sk", "body": None, "data": data,
+            "captured_at": 10.0, "via": None}
+    assert src.accept(item) is None
+    batch, = src.collect()
+    ids = {fx.id for fx in batch.fixtures}
+    assert srl_id not in ids, "SRL zápas sa odfiltruje pri objavovaní"
+    assert len(ids) >= 1, "ostatné zápasy ostávajú"
+    assert src.status()["filtered_srl_events"] == 1
+
+
+# ------------------------------------------------------------------ neznáme zostávajú, telemetria, review
+def test_unknown_view_only_market_is_retained_unclassified():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    # Bulk nesie eventId, ktorý detail nepozná (iný, neznámy trh).
+    assert src.accept(_bulk(1100.0, started=1100.0, event=999000001, opp_over=999000002,
+                            opp_under=999000003, start=start)) is None
+    fx = _fx(src)
+    unknown = _market(fx, 999000001)
+    assert unknown is not None, "neznámy trh zo view ostáva v kontrakte"
+    assert unknown.semantics is None and unknown.note, "bez dôkazu nemá význam, ale má dôvod"
+    known = _market(fx, WIN_EVENT)
+    assert known is not None and market_confirmed_at(fx, known)[0] == 1000.0, \
+        "cudzí trh neomladiť nemôže"
+
+
+def test_telemetry_native_classified_eligible_and_expired():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    st = src.status()
+    tel = st.get("telemetry") or {}
+    for key in ("native_markets_count", "native_selections_count", "classified_markets_count",
+                    "eligible_markets_count", "eligible_selections_count", "market_confirmed_age_sec",
+                    "expired_markets_count", "filtered_srl_events_count"):
+        assert key in tel, key
+    assert tel["native_markets_count"] > 0 and tel["native_selections_count"] > 0
+    ages = tel["market_confirmed_age_sec"]
+    assert ages["p50"] >= 0 and ages["max"] >= ages["p50"]
+    # Po 400 s od detailu je všetko expirované.
+    src2 = CaptureSource(clock=_clock(now + 400.0))
+    assert src2.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    tel2 = src2.status()["telemetry"]
+    assert tel2["expired_markets_count"] == tel2["native_markets_count"] > 0
+    assert tel2["eligible_markets_count"] == 0, "expirované nie je eligible"
+
+
+def test_review_evidence_groups_unclassified_with_native_ids():
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_bulk(1100.0, started=1100.0, event=999000001, opp_over=999000002,
+                            opp_under=999000003, start=start)) is None
+    evidence = src.review_evidence()
+    assert evidence, "neklasifikované trhy musia mať review záznam"
+    row = next((r for r in evidence if str(r.get("native_market_id")) == "999000001"), None)
+    assert row is not None, evidence
+    assert row["bookmaker"] == "TipsportSK" and row["category"] == "market_classification"
+    assert row.get("sample_selections") and row.get("reason")
+    assert str(row.get("native_event_id")) == EID
+
+
+def test_archive_group_all_covers_tables_with_real_boxes_and_cells():
+    """Archívny detail 8424987 musí mať GROUP_ALL presne nad eventTables a každá tabuľka
+    reálne boxy s bunkami s natívnymi ID – inak testy zlučovania nedokazujú nič o reálnych dátach."""
+    match = _load("prematch", "match_detail_8424987.json")["match"]
+    tables = match["eventTables"]
+    table_ids = {str(t["id"]) for t in tables}
+    assert len(table_ids) == len(tables) > 0, "tabuľky majú jednoznačné ID"
+    group_all = next((g for g in match["eventTableGroups"] if g.get("groupId") == "GROUP_ALL"), None)
+    assert group_all is not None, "archív nemá GROUP_ALL – úplnosť detailu by nebola overiteľná"
+    declared = {str(tid) for tid in group_all["tableIds"]}
+    assert declared and declared == table_ids, (declared - table_ids, table_ids - declared)
+    cells = 0
+    for table in tables:
+        assert table.get("boxes"), f"tabuľka {table['id']} nemá boxy"
+        for box in table["boxes"]:
+            assert box.get("cells"), f"box {box.get('id')} nemá bunky"
+            for cell in box["cells"]:
+                assert isinstance(cell.get("id"), int) and isinstance(cell.get("eventId"), int), cell
+                cells += 1
+    assert cells == 40, f"archívny detail má mať 40 buniek, nie {cells}"
+
+
+
+# ------------------------------------------------------------------ fáza zápasu (fail closed)
+def test_archive_prematch_truth_is_ambiguous_inlive_true():
+    """Archívny detail aj v2 riadky nesú `inLive: true` na prematch zápasoch – dôkaz, že
+    `inLive` samotné fázu nedokazuje. Tento invariant drží zdroj fail-closed."""
+    detail = _load("prematch", "match_detail_8424987.json")["match"]
+    assert detail.get("inLive") is True, "archívny prematch detail má inLive=true (dôkaz nejednoznačnosti)"
+    rows = []
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("nameFull"), str) and "oppRows" in node:
+                rows.append(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+    walk(_load("prematch", "offers", "supersport_20.json"))
+    assert rows and any(row.get("inLive") is True for row in rows), \
+        "aspoň jeden prematch riadok archívu má inLive=true"
+
+
+def test_ambiguous_phase_is_not_open_but_still_collected():
+    """Detail z archívu (inLive=true, bez ended) je diagnostický: trhy sa zozbierajú,
+    ale zápas NIE je OPEN – nevojde do arbitráže ani verifikácie."""
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    item = _detail(1000.0, started=1000.0, start=start)
+    def strip_phase(data):
+        data["match"]["inLive"] = True
+        data["match"].pop("ended", None)
+    item["data"] = _rebase(item["data"], start)
+    strip_phase(item["data"])
+    assert src.accept(item) is None
+    fx = _fx(src)
+    assert fx is not None and fx.markets, "diagnostický zber beží aj pri nejednoznačnej fáze"
+    assert fx.status == "suspended", f"nejednoznačná fáza nesmie byť OPEN: {fx.status}"
+    assert fx.extra.get("phase_evidence"), "dôvod fázy je viditeľný pre diagnostiku"
+
+
+def test_explicit_prematch_phase_is_open():
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    fx = _fx(src)
+    assert fx.status == "open", f"explicitné inLive=false + nezačatý = OPEN: {fx.status}"
+
+
+def test_started_fixture_closes_and_leaves_plan():
+    """Zápas, ktorého začiatok už prebehol, je CLOSED (receiverova doména) a vypadne z fronty detailov."""
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    past = now - 1200.0
+    item = _detail(1000.0, started=1000.0, start=past)
+    assert src.accept(item) is None
+    fx = _fx(src)
+    assert fx.status == "closed", f"začatý zápas musí byť CLOSED: {fx.status}"
+    assert EID not in src.plan(now)["wanted"], "začatý zápas sa v prematch pláne nepýta"
+
+
+def test_ended_fixture_closes_without_deleting_markets():
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    start = now + 7200.0
+    def ended(data):
+        data["match"]["ended"] = True
+    assert src.accept(_detail(1000.0, started=1000.0, start=start, mutate=ended)) is None
+    fx = _fx(src)
+    assert fx.status == "closed", f"ended=true = CLOSED: {fx.status}"
+    assert len(fx.markets) == 14, "fáza mení open stav, nie mazanie trhov"
+    assert EID not in src.plan(now)["wanted"]
+
+def test_newer_header_changes_phase_without_touching_older_markets():
+    now = CAPTURE_AT
+    src = CaptureSource(clock=_clock(now))
+    src.accept(_detail(now - 10, started=now - 11, start=now + 7200))
+    item = _bulk(now, started=now - 1, start=now + 7200)
+    match = item["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]["matches"][0]
+    match["postponed"] = True
+    match["oppRows"] = []
+    src.accept(item)
+    fx = _fx(src)
+    assert fx.status == SUSPENDED and _market(fx, WIN_EVENT).confirmed_at == now - 11
+
+
+def test_empty_group_or_partial_detail_cannot_erase_sibling():
+    now = CAPTURE_AT
+    src = CaptureSource(clock=_clock(now))
+    src.accept(_detail(now - 10, started=now - 11, start=now + 7200))
+    item = _detail(now, started=now - 1, start=now + 7200)
+    match = item["data"]["match"]
+    match["eventTables"] = match["eventTables"][:1]
+    match["eventTables"][0]["boxes"][0]["cells"] = match["eventTables"][0]["boxes"][0]["cells"][:1]
+    match["eventTableGroups"] = [{"groupId": "GROUP_ALL", "tableIds": []}]
+    src.accept(item)
+    fx = _fx(src)
+    assert not fx.complete and len(fx.markets) == 14 and len(_market(fx, WIN_EVENT).selections) == 3
+
+
+def test_broken_padding_does_not_hide_valid_view_cells():
+    src = CaptureSource(clock=_clock(CAPTURE_AT))
+    item = _bulk(CAPTURE_AT, started=CAPTURE_AT - 1)
+    annual = item["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]
+    annual["matches"][0]["oppRows"][0]["oppsTab"].append({"label": "–"})
+    assert src.accept(item) is None
+    assert _sel(_market(_fx(src), TOTAL_EVENT), TOTAL_OPPS["over"]).price == 1.9
+
+
+def test_future_envelope_or_foreign_url_never_becomes_price():
+    now = CAPTURE_AT
+    src = CaptureSource(clock=_clock(now))
+    item = _detail(now, started=now - 1)
+    env = json.loads(item["body"])
+    env["captured_at"] = env["request_started_at"] = now + 86400
+    bad = {**item, "body": json.dumps(env)}
+    assert src.accept(bad) and not src.collect()
+    assert src.accept({**item, "url": DETAIL_URL.replace("www.tipsport.sk", "example.invalid")}) and not src.collect()
+
+
+def run() -> None:
+    tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
+    for fn in tests:
+        fn()
+    print(f"TipsportSK CDP source cell-merge: OK – {len(tests)} testov")
+
+
+if __name__ == "__main__":
+    run()

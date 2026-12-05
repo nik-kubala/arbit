@@ -66,13 +66,13 @@
     },
     "tipsport": {
       "bookmaker": "TipsportSK",
-      "migration_scope": "deferred",
-      "authorization_kind": "access_restricted",
-      "authorization_note": "Zdroj obmedzený (429); nemigruje sa a neoveruje sa v tejto iterácii.",
-      "authorized_max_rps": 1.0,
-      "technical_max_rps": 1.0,
-      "legacy_operating_rps": 1.0,
-      "active_restriction": "rate_limited_429"
+      "migration_scope": "wave2b_offline",
+      "authorization_kind": "operator_desired_only",
+      "authorization_note": "10 req/s je požadovaný strop operátora, nie povolenie poskytovateľa. Bez explicitnej prevádzkovej konfigurácie sa zber nespustí; živé zákazy naďalej vlastní brána.",
+      "authorized_max_rps": null,
+      "technical_max_rps": 10.0,
+      "legacy_operating_rps": null,
+      "active_restriction": "requires_operator_enable"
     },
     "chance": {
       "bookmaker": "ChanceSK",

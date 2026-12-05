@@ -1,259 +1,693 @@
-// Samostatný zberač Tipsportu (prematch) – verejná ponuka tipsport.sk, NEPRIHLÁSENÁ karta v okne automatu.
+// Samostatný zberač Tipsportu (prematch) – verejná ponuka tipsport.sk v neprihlásenej karte automatu.
 // Každú požiadavku vykoná otvorená stránka tipsport.sk (fetch v jej kontexte), plánuje ich tento program.
-// Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz a najviac 1 za sekundu
-// (10. 11. 2026: pri 2/s Tipsport blokoval), pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min stojí a tempo klesne na 75 %.
-//   zoznam športu: POST /rest/offer/v2/offer?limit=1000 -> všetky zápasy športu s 1 / 10 / 0 / 02 / 2 v jednej odpovedi
-//   detail zápasu: GET /rest/offer/v3/matches/ID -> góly, handicap, oba tímy… (len overenie tipu a spárované zápasy)
-//   neúspešný detail (iný kód než 200) dostane rastúcu pauzu 10/20/40…/900 s, nie nový pokus o 5 s:
-//   25. 11. 2026 bolo pred 429 342 chýb a zápas, ktorý ponuka už nemala, sa pýtal každých 5 s (test-tipsport.mjs).
-//   bulk pohľady (len brána/collect_all): POST /rest/offer/v3/offer?limit=3000 -> jeden trh pre všetky zápasy a športy
-import {siteOff, looksHtml, gatewayPlan} from './plan.mjs';
+// Zásady: len čítanie ponuky, žiadne prihlásenie, žiadne obchádzanie blokád; tempo riadi jediný zdieľaný
+// AdaptiveRate (strop = operátorom žiadané maximum z d.bookConfig, technický strop 10 req/s – nie autorizácia).
+// Pri 401/403/407/429/challenge sa zber zastaví a hlási bráne; trvalý zákaz vlastní brána (plan.disabled).
+//
+// Vrstvy:
+//   objavovanie: POST /rest/offer/v2/offer?limit=3000 – široký zoznam bez filtra športu, stránkovanie
+//     podľa pagination.nextPage tela; čiastkový alebo opakovaný pass NIKDY nie je úplný.
+//   v3 pohľady:  POST /rest/offer/v3/offer?limit=3000 – jeden matchView pre viac športov naraz; vyberajú
+//     sa len pohľady deklarované katalógom (+ operátorom povolená diagnostická sonda), podľa dopytu
+//     prioritných zápasov; zero/unsupported/unavailable sú oddelené diagnózy.
+//   detail:      GET /rest/offer/v3/matches/ID?fromResults=false – plná štruktúra zápasu; cielený fallback
+//     pre čakajúce verify žiadosti (C4), zlúčený podľa zápasu (jedna požiadavka, žiadna druhá fronta).
+import {siteOff, looksHtml} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
+import {listScan, detailScan, scanForConfirmation, catalogueOf} from './tipsport-cells.mjs';
+import {MatchBook, ViewBook, planNext, pickDetail, pickLane, ingestList, ingestDetail, targetFor, reconcileViews, DEFAULT_DETAIL_TARGETS} from './tipsport-plan.mjs';
+import {VerifyRegistry} from './tipsport-verify.mjs';
+
 export const TIPSPORT_ORIGIN = 'https://www.tipsport.sk';
 export const TIPSPORT_HOME = TIPSPORT_ORIGIN + '/kurzy';
-export const SPORTS = {16: 'futbal', 43: 'tenis', 23: 'hokej', 47: 'volejbal'};
-export const LIST_PATH = '/rest/offer/v2/offer?limit=1000';
-export const BULK_PATH = '/rest/offer/v3/offer?limit=3000';
-export const listBody = id => ({results: false, highlightAnyTime: false, limit: 1000, order: 'DATESTART', type: 'SUPERSPORT', id: Number(id), matchViewFilters: [], withLive: false});
-// Jeden pohľad pre všetky športy naraz; `filterByDate:false` a `results:false` sú z tela archívneho zberača.
-export const bulkBody = (view, sports) => ({filterByDate: false, results: false, limit: 3000,
-  matchViewFilters: sports.map(id => ({matchView: view, id: {superSportId: Number(id)}}))});
+export const LIST_PATH = '/rest/offer/v2/offer?limit=3000';
+export const VIEW_PATH = '/rest/offer/v3/offer?limit=3000';
+export const ENVELOPE_SCHEMA = 'tipsport-cdp-upload/1';
+// Bezpečnostný strop strán jedného discovery passu: reálne dáta končia skôr, ale nemá zmysel držať
+// pass otvorený donekonečna, ak by server súvisle hlásil `nextPage` (chýbajúci tail sa doberie v ďalšom passe).
+const PAGE_SAFETY_LIMIT = 500;
+// Široký zoznam všetkých športov naraz (bez `type`/`id`); stránkové pokračovanie pridáva `page`
+// (mechanizmus prečítaný z doloženého zberača; opakovaná stránka bez nových ID pass preruší ako neúplný).
+export const listBody = ({limit = 3000, page = 1} = {}) => {
+  const b = {results: false, highlightAnyTime: false, limit, order: 'DATESTART', matchViewFilters: [], withLive: false};
+  if (page > 1) b.page = page;
+  return b;
+};
+// Jeden pohľad pre viac športov naraz; `filterByDate:false` a `results:false` sú z tela archívneho zberača.
+export const viewBody = (view, sportIds) => ({filterByDate: false, results: false, limit: 3000,
+  matchViewFilters: sportIds.map(id => ({matchView: view, id: {superSportId: Number(id)}}))});
 export const detailPath = id => `/rest/offer/v3/matches/${encodeURIComponent(id)}?fromResults=false`;
-const KEEP = new Set(['Výsledok zápasu', 'Víťaz zápasu', 'Počet gólov v zápase', 'Počet gólov v 1. polčase', 'Handicap v zápase', 'Každý tím dá v zápase',
-  'Výsledok zápasu bez remízy', 'Výsledok 1. polčasu', 'Počet gólov tímu v zápase', 'Víťaz 1. setu']);      // 11. 11. 2026: ďalšie trhy z toho istého detailu (zhodné so serverom, _TIPSPORT_KEEP)
+export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss) => n + ((ss.tabs || []).reduce((k, t) =>
+  k + [t, ...(t.subTabs || [])].reduce((j, x) => j + ((x.offerCompetitionAnnuals || []).reduce((q, ca) => q + (ca.matches || []).length, 0)), 0), 0)), 0);
 
-// Orezanie zoznamu: len prvá záložka (Zápas) a polia, ktoré server číta (zhodné s _trim_tipsport_list na serveri).
-export function trimList(d) {
-  if (!d || !Array.isArray(d.offerSuperSports)) return d;
-  return {offerSuperSports: d.offerSuperSports.map(ss => ({id: ss.id, name: ss.name, matchesTotalCount: ss.matchesTotalCount,
-    tabs: [{offerCompetitionAnnuals: ((((ss.tabs || [])[0] || {}).offerCompetitionAnnuals) || []).map(ca => ({name: ca.name, oppHeaders: ca.oppHeaders,
-      matches: (ca.matches || []).map(m => ({id: m.id, url: m.url, dateClosed: m.dateClosed, inLive: m.inLive, participantHome: m.participantHome,
-        participantVisiting: m.participantVisiting,
-        oppRows: [{oppsTab: ((((m.oppRows || [])[0] || {}).oppsTab) || []).map(o => o ? {label: o.label, odd: o.odd, bettingEnabled: o.bettingEnabled} : null)}]}))}))}]}))};
-}
-export function trimDetail(d) {      // zhodné s extension/inject.js
-  if (!d || !d.match) return d;
-  return {match: {id: d.match.id, nameFull: d.match.nameFull, dateClosed: d.match.dateClosed,
-    eventTables: (d.match.eventTables || []).filter(t => KEEP.has((t.name || '').trim()))}};
-}
-export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss) => n + ((ss.tabs[0] || {}).offerCompetitionAnnuals || []).reduce((k, ca) => k + (ca.matches || []).length, 0), 0);
-
-// Bulk odpoveď: server potrebuje ID bunky (natívna identita trhu aj výberu), hlavičky stĺpcov a meno pohľadu.
-// Ostatné polia sa zahadzujú (zhodné s `_bulk_markets` v `surebet/bookmakers/tipsport/cdp_source.py`).
-export function trimBulk(d) {
-  if (!d || !Array.isArray(d.offerSuperSports)) return d;
-  const cells = m => (m.oppRows || []).map(row => ({name: row.name, participant: row.participant,
-    oppsTab: (row.oppsTab || []).map(o => o ? {id: o.id, eventId: o.eventId, type: o.type, label: o.label, odd: o.odd,
-      bettingEnabled: o.bettingEnabled} : null)}));
-  const annuals = node => (node.offerCompetitionAnnuals || []).map(ca => ({oppHeaders: ca.oppHeaders,
-    matches: (ca.matches || []).map(m => ({id: m.id, url: m.url, dateClosed: m.dateClosed, participantHome: m.participantHome,
-      participantVisiting: m.participantVisiting, oppRows: cells(m)}))}));
-  return {offerSuperSports: d.offerSuperSports.map(ss => ({id: ss.id, name: ss.name, tabs: (ss.tabs || []).map(t => ({
-    matchView: t.matchView, offerCompetitionAnnuals: annuals(t),
-    subTabs: (t.subTabs || []).map(st => ({matchView: st.matchView, offerCompetitionAnnuals: annuals(st)}))}))}))};
-}
-
-// host = stránka, v ktorej sa požiadavka smie vykonať (tipsport.sk; pre druhý kanál chance.sk – chance.mjs)
-// maxLen: strop odpovede; bulk pohľad nesie tisíce zápasov, preto má vlastný (vyšší) strop.
+// host = stránka, v ktorej sa požiadavka smie vykonať (tipsport.sk).
+// maxLen: strop odpovede; pohľad/zoznam nesú tisíce zápasov, preto majú vlastný (vyšší) strop.
+// Žiadne hlavičky identity prehliadača ani autorizácie sa nepridávajú – je to obyčajný fetch stránky.
 export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) => `(async () => { try {
-  if (!/(^|\\.)${host.replace(/\./g, '\\.')}$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
-  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
+  if (location.origin !== ${JSON.stringify(TIPSPORT_ORIGIN)}) return JSON.stringify({s: -2, h: location.hostname});
+  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
   if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
   return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
+const num = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
+const cfgNum = (cfg, key, fallback) => {
+  const v = Number(cfg && cfg[key]);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+};
+
+// Telemetria jednej operácie: počty pokusov/štartov/dokončení, výsledky, bajty a výnos.
+// `bytes` sú DEKÓDOVANÉ bajty JSON textu; upstream wire bajty tento transport nevie zmerať (hlási sa osobitne).
+function opStat() {
+  return {attempts: 0, starts: 0, completions: 0, ok: 0, fail: 0, timeout: 0, denied: 0, invalid: 0,
+    bytes: 0, rows: 0, cells: 0, open_cells: 0, latency: [], codes: {}};
+}
+function opNote(st, ms) {
+  st.latency.push(Math.max(0, Math.round(ms)));
+  if (st.latency.length > 200) st.latency.shift();
+}
+function opQuantile(st, p) {
+  if (!st.latency.length) return null;
+  const s = st.latency.slice().sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1)))];
+}
+
 export class TipsportCollector {
-  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, verify() -> /api/ingest-verify, say(...), cfg, load(), save(obj)}
+  // d: {evalAsync(expr) -> text, upload(item), uploadVerified(item) -> bool, verifyResult(rid, ok, err),
+  //     verify() -> {by_site:{tipsport:[riadky]}}, plan(), now() s, sleep(ms), say(...), cfg, bookConfig, load(), save(obj), off(site)}
   constructor(d) {
     this.d = d;
     const c = d.cfg || {};
-    const legacy = Math.min(1, Math.max(0.2, Number(c.tipsport_rps) || 1));
-    this.adaptive = new AdaptiveRate(d, 'tipsport', legacy, 1.05, 1, true);
-    this.listSec = Math.max(15, Number(c.tipsport_list_sec) || 30);
-    this.bulkSec = Math.max(15, Number(c.tipsport_bulk_sec) || 120);                 // ako často sa má pohľad obnoviť
-    this.bulkViews = Array.isArray(c.tipsport_bulk_views) ? c.tipsport_bulk_views.map(String).filter(Boolean) : [];
-    this.sports = (Array.isArray(c.tipsport_sports) ? c.tipsport_sports : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
+    const bc = d.bookConfig && typeof d.bookConfig === 'object' ? d.bookConfig : null;
+    // Tempo: výhradne operátorom schválený efektívny strop z centralizovanej konfigurácie (nie autorizácia!),
+    // technický strop 10/s. Chýbajúci efektívny strop pri bookConfig = zber vypnutý (main.mjs ho aj tak vyžaduje).
+    // Bez bookConfig je zber vypnutý: runtime musí mať zdieľanú konfiguráciu; žiadny tichý 1/s fallback.
+    const effective = bc ? num(bc.effective_ceiling_rps) : null;
+    const hard = bc ? Math.min(10, effective ?? 0) : 0;
+    const initial = Math.min(hard, (bc && num(bc.initial_rps)) || hard);
+    const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: initial};
+    this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'tipsport', initial, 1.0, hard, false);
+    this.hardRps = hard;
+    this.workers = Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : cfgNum(c, 'tipsport_workers', 1))));
+    this.cfgPlan = {
+      discoverySec: cfgNum(c, 'tipsport_discovery_sec', 60),
+      viewSec: cfgNum(c, 'tipsport_view_sec', 180),
+      neverShare: num(Number(c.tipsport_never_share)) ?? 0.25,
+      backgroundShare: bc && num(bc.background_reserve_share) ? num(bc.background_reserve_share) : 0.15,
+      farShare: num(Number(c.tipsport_far_share)) ?? 0.33,
+      zeroStreakLimit: Math.max(1, Math.floor(cfgNum(c, 'tipsport_zero_streak', 5))),
+      slowFactor: cfgNum(c, 'tipsport_slow_factor', 6),
+      diagnosticProbe: c.tipsport_diagnostic_probe === true,
+      discoveryShare: num(Number(c.tipsport_discovery_share)) ?? 0.2,
+      backfillShare: num(Number(c.tipsport_backfill_share)) ?? 0.25,
+      detailTargets: DEFAULT_DETAIL_TARGETS,
+    };
     const st = (d.load && d.load()) || {};
     this.blockedUntil = Number(st.blockedUntil) || 0;
-    this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map(); this.verified = new Map();
-    this.fails = new Map();                       // zápas -> chyby za sebou; pauza medzi pokusmi rastie
-    this.failAt = new Map();                      // zápas -> kedy sa pokus skončil (pauza sa ráta od konca)
-    this.reqs = 0;                                // počet skutočne odoslaných požiadaviek
-    this.bulkAt = new Map();
-    this.counts = {};
-    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, verifies: 0, bulks: 0, codes: {}};
+    this.matches = new MatchBook();
+    this.views = new ViewBook(this.cfgPlan);
+    this.catalogue = {sports: new Map()};
+    this.verifyReg = new VerifyRegistry();
+    this.busy = new Map();                        // kľúč úlohy -> {kind, startedAt} (in-flight dedup, žiadna druhá fronta)
+    this.detailHistory = [];                      // posledné detailné voľby pre férové rezervy
+    this.laneHistory = [];                        // posledné zvolené lane-y pre férové rezervy (discovery/backfill)
+    this.verifyViewTried = new Set();             // zápasy, pre ktoré už raz skúsil potvrdzujúci pohľad
+    this.fails = new Map();                       // zápas -> chyby detailu za sebou; pauza medzi pokusmi rastie
+    this.failAt = new Map();
+    this.discovery = {complete: false, finishedAt: 0, passes: 0, completePasses: 0, repeats: 0, failures: 0,
+      pass: null, incompletePauseUntil: 0, capped: 0, malformed: 0, partial: 0, pageExhausted: false};
+    this.last = 0;
+    this.reqs = 0;
+    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', codes: {}};
+    this.ops = {discovery: opStat(), view: opStat(), detail: opStat(), verify: opStat()};
+    this.srlFiltered = 0;
     this.wrongHost = 0; this.pageFail = 0;
+    this.exit = null;
   }
   get rate() { return this.adaptive.current; }
   get cap() { return this.rate; }
   blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, 'tipsport'); }
-  get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
-  // Bulk len pre bránu (plán so `disabled`) alebo `collect_all`; starý panel sa správa presne ako doteraz.
-  bulkMode() { return this.bulkViews.length > 0 && (gatewayPlan(this.d.plan && this.d.plan()) || this.collectAll); }
-  get events() { return Object.values(this.counts).reduce((a, b) => a + b, 0); }
-  async get(path, body, maxLen) {       // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
-    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return null;
-    const started = this.d.now(), id = path.match(/\/matches\/(\d+)/)?.[1], kind = id ? 'refresh' : 'discovery';
-    const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, !!this.refreshPressure, retry);
-    let r;
+
+  // Obálka odozvy: body nesie request_started_at aj rozsah požiadavky (brána top-level kľúče položky zahodí),
+  // data je surová odpoveď bez orezania. captured_at je epochový čas prijatia odpovede (sekundy).
+  item(url, kind, scope, payload, data, startedAt, capturedAt) {
+    return {url, captured_at: capturedAt, data,
+      body: JSON.stringify({schema: ENVELOPE_SCHEMA, request_started_at: startedAt, captured_at: capturedAt,
+        kind, scope, payload: payload ?? null})};
+  }
+
+  // Jediná cesta požiadavky: pace cez zdieľaný AdaptiveRate, potom fetch v stránke.
+  // kind pre alokáciu tempa: 'discovery' (zoznam/pohľad) alebo 'refresh' (detail/verify).
+  async fetchRaw(path, body, kind, maxLen, op) {
+    op.attempts++;
+    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return {outcome: 'no_request'};
+    const startedAt = this.d.now();
+    op.starts++;
     this.reqs++;
+    const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, !!this.refreshPressure, retry);
+    let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen))); }
-    catch (e) { if (e?.code !== 'CDP_NOT_SENT') observe('transient'); this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++; return null; }
-    this.last = this.d.now();
+    catch (e) {
+      if (e?.code !== 'CDP_NOT_SENT') observe('transient');
+      this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++;
+      op.timeout++; opNote(op, (this.d.now() - startedAt) * 1000);
+      return {outcome: 'transport', startedAt};
+    }
+    const capturedAt = this.d.now();
+    opNote(op, (capturedAt - startedAt) * 1000);
+    this.last = capturedAt;
     this.stat.lastStatus = r.s;
-    if (r.s === -2) { this.wrongHost++; return null; }
-    const retry = retryAfter(r.retry, this.last);
+    op.completions++;
+    if (r.s === -2) { this.wrongHost++; return {outcome: 'wrong_host', startedAt, capturedAt}; }
+    if (r.s === -3) {
+      observe('invalid'); this.stat.fail++;
+      op.invalid++;
+      return {outcome: 'too_big', startedAt, capturedAt, status: r.s};
+    }
+    const retry = retryAfter(r.retry, capturedAt);
     let data;
     if (r.s === 200) {
       try { data = JSON.parse(r.t); }
       catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
     }
     if (restrictedStatus(r.s)) {
-      this.blockedUntil = this.last + Math.max(1800, retry);
-      this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
+      this.blockedUntil = capturedAt + Math.max(1800, retry);
+      this.adaptive.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
-      return null;
+      op.denied++;
+      return {outcome: 'denied', startedAt, capturedAt, status: r.s};
     }
-    // posledný nečakaný kód ostane v `err`; `codes` ich počíta, aby bol pri ďalšej blokácii vidieť kód
-    // (živý test 25. 11.: 342 chýb pred 429 a nikto nevedel, aký kód to bol)
     if (r.s !== 200) {
       observe(statusOf(r.s), retry);
-      this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'HTTP ' + r.s;
+      this.stat.fail++; this.stat.lastFail = capturedAt; this.stat.err = 'HTTP ' + r.s;
       this.stat.codes['HTTP ' + r.s] = (this.stat.codes['HTTP ' + r.s] || 0) + 1;
+      op.fail++; op.codes['HTTP ' + r.s] = (op.codes['HTTP ' + r.s] || 0) + 1;
       if (r.s === 0) this.pageFail++;
-      return null;
+      return {outcome: 'http_error', startedAt, capturedAt, status: r.s, retry};
     }
-    if (this.blocked()) return null;
-    if (!(id ? String(data?.match?.id) === id : Array.isArray(data?.offerSuperSports))) {
-      observe('invalid'); this.stat.fail++; return null;
+    if (this.blocked()) return {outcome: 'no_request', startedAt, capturedAt};
+    if (!data || typeof data !== 'object') {
+      observe('invalid'); this.stat.fail++;
+      op.invalid++;
+      return {outcome: 'invalid', startedAt, capturedAt, status: r.s};
     }
-    observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.pageFail = 0;
-    return data;
+    observe('ok'); this.stat.ok++; this.stat.lastOk = capturedAt; this.pageFail = 0;
+    const bytes = Buffer.byteLength(r.t, 'utf8');
+    op.ok++; op.bytes += bytes;
+    return {outcome: 'ok', startedAt, capturedAt, status: r.s, data, bytes};
   }
-  async list(id) {
-    this.listAt.set(id, this.d.now());
-    const body = listBody(id), data = await this.get(LIST_PATH, body);
-    if (!data || !Array.isArray(data.offerSuperSports)) return null;
-    const trimmed = trimList(data);
-    this.counts[id] = countMatches(trimmed); this.stat.lists++;
-    // body = čo sme sa pýtali (šport) – server podľa neho rozlišuje súbory jednotlivých športov
-    await this.d.upload({url: TIPSPORT_ORIGIN + LIST_PATH, body: JSON.stringify({type: body.type, id: body.id}), data: this.collectAll ? data : trimmed, captured_at: this.d.now()});
-    return trimmed;
-  }
-  async detail(id) {
-    id = String(id);
-    this.attempt.set(id, this.d.now());
-    const sent = this.reqs;
-    const data = await this.get(detailPath(id));
-    if (!data || !data.match) {
-      // Chyba sa počíta až po skončení pokusu (pomalá odpoveď nesmie pauzu zožrať) a po overení tela:
-      // `200 {}` bez `match` je tiež neúspech, rovnako CDP timeout – inak by sa pýtal každých 5 s.
-      if (this.reqs > sent) { this.fails.set(id, Math.min(8, (this.fails.get(id) || 0) + 1)); this.failAt.set(id, this.d.now()); }
-      return null;
+
+  // Sken odpovede voči čakajúcim verify riadkom; vráti zoznamy na potvrdenie/zamietnutie.
+  // startedAt = kedy odpoveď začala (request_started_at); riadok vyhodnotí len odpoveď začatá po registrácii.
+  scanVerify(data, kind, startedAt = null) {
+    const out = {confirmed: [], negative: [], fixtures: new Set()};
+    const pending = this.verifyReg.pendingFixtures();
+    if (!pending.size) return out;
+    for (const [fixtureId, rows] of pending) {
+      const oppIds = [...new Set(rows.flatMap(r => r.selectionIds))];
+      const eventIds = [...new Set(rows.flatMap(r => r.marketIds))];
+      if (!oppIds.length && !eventIds.length) continue;
+      const scan = scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, this.d.now());
+      if (!scan.found) continue;
+      out.fixtures.add(fixtureId);
+      const ev = this.verifyReg.evaluate(scan, rows, this.d.now(), startedAt);
+      out.confirmed.push(...ev.confirmed);
+      out.negative.push(...ev.negative);
     }
-    this.fails.delete(id); this.failAt.delete(id);
-    this.lastDetail.set(id, this.d.now()); this.stat.details++;
-    await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: this.collectAll ? data : trimDetail(data), captured_at: this.d.now()});
-    return data;
+    return out;
   }
-  async bulk(view) {                    // jeden pohľad = jeden trh všetkých zápasov všetkých športov
-    this.bulkAt.set(view, this.d.now());
-    const body = bulkBody(view, this.sports);
-    const data = await this.get(BULK_PATH, body, 4e7);
-    if (!data || !Array.isArray(data.offerSuperSports)) return null;
-    this.stat.bulks++;
-    const sent = this.collectAll ? data : trimBulk(data);
-    await this.d.upload({url: TIPSPORT_ORIGIN + BULK_PATH, body: JSON.stringify({matchView: view, sports: this.sports}), data: sent, captured_at: this.d.now()});
-    return data;
-  }
-  ids(kind) {
-    const p = this.d.plan() || {};
-    if (kind === 'hot' && !(Number.isFinite(p.at) && this.d.now() - p.at < 60)) return [];
-    const w = p[kind];
-    return Array.isArray(w && w.tipsport) ? [...new Set(w.tipsport.map(String))].filter(x => /^\d+$/.test(x)) : [];
-  }
-  // Pauza medzi pokusmi rastie s chybami za sebou: 10, 20, 40 … 900 s a ráta sa od KONCA neúspešného
-  // pokusu. Bez toho sa mŕtvy zápas (najstarší `lastDetail`, preto stále prvý v poradí) pýtal každých 5 s
-  // a mazal rozpočet 1/s.
-  due(id, sec) {
-    const n = this.d.now(), k = String(id), fails = this.fails.get(k) || 0;
-    const wait = fails ? Math.min(900, 5 * 2 ** fails) : 5;
-    return n - (this.lastDetail.get(id) || 0) >= sec && n - (this.failAt.get(k) ?? this.attempt.get(id) ?? 0) >= wait;
-  }
-  // Čo je teraz najdôležitejšie: 1. overenie tipu pred odoslaním, 2. zoznam športu, 3. bulk pohľady (brána/collect_all),
-  // 4. zápasy blízko surebetu, 5. ostatné spárované zápasy.
-  next() {
-    const n = this.d.now();
-    const v = (this.d.verify && this.d.verify()) || {};
-    for (const [mid, t] of (Array.isArray(v.tipsport) ? v.tipsport : [])) {
-      const id = String(mid);
-      if (/^\d+$/.test(id) && this.verified.get(id) !== t) { this.verified.set(id, t); return ['verify', id]; }
+
+  // Rozhodnutie o ceste uploadu a reportovaní verify riadkov pre jednu úspešnú odpoveď.
+  // Úspech sa hlási až po PRIJATÍ snímky bránou (`uploadVerified`); lehota sa prehodnocuje po awaite,
+  // takže riadok, ktorému medzitým vypršala, dostane `deadline_exceeded`, nie úspech.
+  async settleVerify(scanResult, makeItem) {
+    const now = this.d.now();
+    const confirmed = scanResult.confirmed.filter(row => now < row.deadlineAt);
+    const negative = scanResult.negative.filter(({row}) => now < row.deadlineAt);
+    if (!confirmed.length && !negative.length) return false;
+    // Optimisticky vyňaté pred awaitmi: súbežná odpoveď iného workera ten istý riadok nespracuje dvakrát.
+    this.verifyReg.remove([...confirmed, ...negative.map(x => x.row)]);
+    this.ops.verify.attempts++;
+    const report = async (row, ok, error) => {
+      try { await this.d.verifyResult(row.requestId, ok, error); } catch (_) {}
+    };
+    let ack = false;
+    if (typeof this.d.uploadVerified === 'function') {
+      try { ack = await this.d.uploadVerified(makeItem()) === true; } catch (_) { ack = false; }
     }
-    let best = null;
-    for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
-    if (best) return ['list', best[0]];
-    // Bulk pohľady: jeden trh všetkých zápasov; poradie pod zoznamami a nad rutinnými detailmi.
-    if (this.bulkMode()) for (const view of this.bulkViews) if (n - (this.bulkAt.get(view) || 0) >= this.bulkSec) return ['bulk', view];
-    // 11. 11. 2026: tempo 1/s nestačí na všetko, preto pevné poradie (nie pomerné delenie – to natiahlo všetko nad 10 min, čo server už nepoužije):
-    // horúce (blízko surebetu) každých 30 s -> prvých 15 hľadaných po 60 s -> ďalších 45 po 5 min -> ostatné len z voľného času (najstaršie prvé).
-    // Tip pred odoslaním má aj tak vlastné čerstvé overenie (vyššie).
-    const hot = this.ids('hot'), hs = new Set(hot);
-    for (const id of hot) if (this.due(id, 30)) return ['detail', id];
-    // Druhý kanál (chance.mjs, tie isté zápasy a kurzy): zápasy, ktoré si práve berie, tu vynecháme. Keď druhý kanál nebeží
-    // alebo stojí, neberie nič a všetko ostáva tu (ako doteraz). Overenia tipov, zoznamy a horúce zápasy idú vždy odtiaľto.
-    const pa = this.d.partner && this.d.partner();
-    const want = this.ids('wanted').filter(id => !hs.has(id)).map((id, i) => (pa && pa.takes(id, i) ? null : id)), age = id => n - (this.lastDetail.get(id) || 0);
-    for (const [from, to, goal] of [[0, 15, 60], [15, 60, 300], [60, Infinity, 540]]) {
-      const todo = want.slice(from, to).filter(id => id && this.due(id, goal)).sort((a, b) => age(b) - age(a));
-      if (todo.length) return ['detail', todo[0]];
+    const after = this.d.now();
+    for (const row of confirmed) {
+      if (after >= row.deadlineAt) { await report(row, false, 'deadline_exceeded'); this.verifyReg.stats.failed++; }
+      else if (ack) { await report(row, true); this.verifyReg.stats.confirmed++; }
+      else { await report(row, false, 'upload_rejected'); this.verifyReg.stats.failed++; }
     }
-    return null;
-  }
-  async step() {
-    const job = this.next();
-    if (!job) return false;
-    try {
-      if (job[0] === 'list') await this.list(job[1]);
-      else if (job[0] === 'bulk') await this.bulk(job[1]);
-      else { const ok = await this.detail(job[1]); if (job[0] === 'verify' && ok) this.stat.verifies++; }
-    } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
-    this.stat.rounds++;
-    for (const m of [this.lastDetail, this.attempt, this.verified, this.fails, this.failAt]) while (m.size > 5000) m.delete(m.keys().next().value);
+    for (const {row, error} of negative) {
+      await report(row, false, after >= row.deadlineAt ? 'deadline_exceeded' : error);
+      this.verifyReg.stats.failed++;
+    }
+    this.ops.verify.completions++;
+    // Položka už prešla priamym kanálom (bez ohľadu na ACK): bežná fronta by ju poslala znova – duplicita.
+    // Pri zamietnutom ACK ju nenahradzujeme staršou kópiou z fronty; rutinnú hodnotu zozbiera ďalšia obnova.
     return true;
   }
+
+  // ---- vrstvy -----------------------------------------------------------------
+
+  async runDiscovery() {
+    const now = this.d.now();
+    const D = this.discovery;
+    if (!D.pass) {
+      D.pass = {page: 1, seenIds: new Set(), seenBySport: new Map(), seenSports: new Set(), declared: new Map(), startedAt: now};
+      D.passes++;
+    }
+    const pass = D.pass;
+    const body = listBody({limit: 3000, page: pass.page});
+    const op = this.ops.discovery;
+    const r = await this.fetchRaw(LIST_PATH, body, 'discovery', 4e7, op);
+    if (r.outcome !== 'ok') {
+      // Neúspech stránky = pass končí neúplný; nikdy sa neoznačí za kompletný. Ďalší pass začína od prvej stránky.
+      if (r.outcome !== 'no_request') { D.failures++; this.abortPass(now); }
+      return r;
+    }
+    if (!Array.isArray(r.data.offerSuperSports)) {
+      op.invalid++;
+      D.failures++;
+      this.abortPass(now);
+      return {...r, outcome: 'invalid'};
+    }
+    const scan = listScan(r.data);
+    const isContinuation = pass.page > 1;
+    const fresh = scan.matches.filter(m => !pass.seenIds.has(m.id));
+    for (const m of scan.matches) {
+      pass.seenIds.add(m.id);
+      let set = pass.seenBySport.get(m.sportId);
+      if (!set) pass.seenBySport.set(m.sportId, set = new Set());
+      set.add(m.id);
+    }
+    for (const [sid, s] of catalogueOf(r.data)) {
+      pass.seenSports.add(sid);
+      if (s.declaredTotal !== null) pass.declared.set(sid, Math.max(pass.declared.get(sid) || 0, s.declaredTotal));
+    }
+    op.rows += scan.matches.length;
+    op.cells += scan.cells;
+    op.open_cells += scan.openCells;
+    const repeated = isContinuation && fresh.length === 0 && scan.matches.length > 0;
+    const emptyPage = isContinuation && scan.matches.length === 0;
+    // Stránkovacie metadáta musia byť prítomné a `nextPage` boolean; poškodené metadáta nezakladajú
+    // úplnosť ani špekulatívny ďalší request. Chýbajúca množina = neznámy rozsah, nie úplný pass.
+    const pgRaw = r.data.pagination;
+    const pgPresent = !!pgRaw && typeof pgRaw === 'object' && 'nextPage' in pgRaw;
+    const nextPage = pgPresent ? pgRaw.nextPage : undefined;
+    const malformed = pgPresent && typeof nextPage !== 'boolean';
+    const makeItem = () => this.item(TIPSPORT_ORIGIN + LIST_PATH, 'discovery',
+      {op: 'v2/offer', type: null, id: null, page: pass.page, limit: 3000, continuation: isContinuation},
+      body, r.data, r.startedAt, r.capturedAt);
+    // verify scan (zoznam nie je autoritatívna absencia, ale pozitívna zhoda potvrdí)
+    const vs = this.scanVerify(r.data, 'list', r.startedAt);
+    const settled = await this.settleVerify(vs, makeItem);
+    if (!settled) await this.d.upload(makeItem());
+    // katalóg a registry zápasov (čiastková stránka nikdy nekompletuje pass)
+    const ing = ingestList(r.data, r.capturedAt, this.matches, this.views, this.catalogue, {complete: false});
+    this.srlFiltered += ing.stats.srl;
+    // rozhodnutie o pokračovaní passu
+    if (repeated) {
+      // Server `page` ignoruje alebo stránka nič nepriniesla: pass je neúplný, ďalšie stránky sa neziaťujú.
+      D.repeats++;
+      this.abortPass(now, this.cfgPlan.discoverySec);
+      return {...r, repeated: true};
+    }
+    if (emptyPage) {
+      this.abortPass(now, this.cfgPlan.discoverySec);
+      return {...r, emptyPage: true};
+    }
+    if (malformed) {
+      D.malformed++;
+      this.abortPass(now, this.cfgPlan.discoverySec);
+      return {...r, malformed: true};
+    }
+    const pageExhausted = pgPresent && nextPage === false;
+    if (!pageExhausted) {
+      if (pgPresent) {                               // nextPage === true: pokračuj stránkou
+        if (pass.page >= PAGE_SAFETY_LIMIT) { D.capped++; this.abortPass(now, this.cfgPlan.discoverySec); return {...r, capped: true}; }
+        pass.page++;
+        return {...r, more: true};
+      }
+      // bez metadát sa ďalšia stránka nežiada (špekulatívne); úplnosť len cez deklarované počty
+      D.pageExhausted = false;
+      if (!this.declaredComplete(pass)) { D.partial++; this.abortPass(now, this.cfgPlan.discoverySec); return {...r, partial: true}; }
+    } else {
+      D.pageExhausted = true;
+      // stránkovanie vyčerpané NIE JE globálna úplnosť: musí sedieť deklarovaný počet na každý videný šport
+      if (!this.declaredComplete(pass)) { D.partial++; this.abortPass(now, this.cfgPlan.discoverySec); return {...r, partial: true}; }
+    }
+    // globálne úplný pass: stránkovanie vyčerpané AJ počty na šport sedia
+    D.complete = true;
+    D.completePasses++;
+    reconcileViews(this.views, r.capturedAt);
+    D.finishedAt = r.capturedAt;
+    // Neúplne videný šport sa nevyhlasuje za neprítomný; absenciu značíme len pre zastúpené športy.
+    for (const m of this.matches.all()) {
+      if (!pass.seenIds.has(m.id) && (m.listAt || 0) < pass.startedAt && pass.seenSports.has(m.sportId))
+        this.matches.observe(m.id, {absent: true}, r.capturedAt);
+    }
+    D.pass = null;
+    return {...r, passComplete: true};
+  }
+
+  // Neúplný pass: nikdy nemaže zápasy; ďalší pokus sa odloží o pauzu.
+  abortPass(now, pauseSec = Math.min(120, this.cfgPlan.discoverySec)) {
+    this.discovery.pass = null;
+    this.discovery.complete = false;
+    this.discovery.incompletePauseUntil = now + pauseSec;
+  }
+
+  // Globálna úplnosť: každý VIDENÝ šport musí mať deklarovaný počet a byť naplnený (športy bez počtu
+  // alebo bez riadkov úplnosť nezakladajú), a žiadny predtým známy šport nesmie chýbať.
+  declaredComplete(pass) {
+    if (!pass.seenSports.size) return false;
+    for (const sid of pass.seenSports) {
+      const total = pass.declared.get(sid);
+      if (total === undefined || total === null) return false;
+      if ((pass.seenBySport.get(sid)?.size || 0) < total) return false;
+    }
+    for (const sid of this.catalogue.sports.keys()) if (!pass.seenSports.has(sid)) return false;
+    return true;
+  }
+
+  async runView(view, sportIds) {
+    const now = this.d.now();
+    this.views.begin(view, now);
+    const body = viewBody(view, sportIds);
+    const op = this.ops.view;
+    const r = await this.fetchRaw(VIEW_PATH, body, 'discovery', 4e7, op);
+    if (r.outcome !== 'ok') {
+      // Blokácia (401/403/429/challenge) je vlastná diagnóza; 4xx inak = pohľad nepodporovaný; zvyšok transport.
+      if (r.outcome === 'denied' || restrictedStatus(r.status)) this.views.finish(view, 'suspended', now);
+      else if (r.outcome === 'http_error' && r.status >= 400 && r.status < 500) this.views.finish(view, 'http4xx', now);
+      else if (r.outcome !== 'no_request') this.views.finish(view, 'unavailable', now);
+      return r;
+    }
+    if (!Array.isArray(r.data.offerSuperSports)) {
+      op.invalid++;
+      this.views.finish(view, 'unparseable', now);
+      return {...r, outcome: 'invalid'};
+    }
+    const scan = listScan(r.data);
+    // výnos sa počíta len z riadkov žiadaného pohľadu; server môže pridať predvolené záložky iného pohľadu
+    let rows = 0, cells = 0, openCells = 0;
+    const covered = new Set();
+    let hasRequested = false;
+    for (const m of scan.matches) {
+      if (m.view !== view) continue;
+      hasRequested = true;
+      rows += m.rows.length || (m.cells.length ? 1 : 0);
+      cells += m.cells.length;
+      openCells += m.cells.filter(c => c.open).length;
+      covered.add(m.id);
+    }
+    // odpoveď má riadky, ale žiadnu žiadanú záložku = zmenená štruktúra, nie prázdna ponuka
+    const shapeMissing = scan.matches.length > 0 && !hasRequested;
+    op.rows += rows;
+    op.cells += cells;
+    op.open_cells += openCells;
+    const vrec = this.views.finish(view, 'ok', r.capturedAt, {rows, cells, openCells, shapeMissing});
+    vrec.coveredMatches = covered;
+    // Presné natívne ID potvrdené v TOMTO pohľade: plánovač z nich vie smerovať čakajúce/plánované
+    // overenie na tento pohľad (rýchlejší fragment) namiesto detailu. Cudzie záložky odpovede sa ignorujú.
+    if (typeof this.views.recordTargets === 'function') {
+      const entries = [];
+      for (const m of scan.matches) {
+        if (m.view !== view) continue;
+        for (const row of m.rows) for (const c of (row && row.oppsTab) || []) {
+          if (!c || typeof c !== 'object') continue;
+          const oppId = num(c.id), eventId = num(c.eventId);
+          if (oppId === null && eventId === null) continue;
+          entries.push({fixtureId: m.id, eventId, oppId});
+        }
+      }
+      if (entries.length) this.views.recordTargets(view, r.capturedAt, entries);
+    }
+    const makeItem = () => this.item(TIPSPORT_ORIGIN + VIEW_PATH, 'view',
+      {op: 'v3/offer', match_view: view, super_sport_ids: sportIds.map(Number)},
+      body, r.data, r.startedAt, r.capturedAt);
+    const vs = this.scanVerify(r.data, 'list', r.startedAt);
+    const settled = await this.settleVerify(vs, makeItem);
+    if (!settled) await this.d.upload(makeItem());
+    // zápasy z odpovede sú platné katalógové pozorovania (štart, url, počet tabuliek) – deklarácie nie
+    ingestList(r.data, r.capturedAt, this.matches, this.views, {sports: new Map()}, {complete: false});
+    return r;
+  }
+
+  async runDetail(fixtureId) {
+    const now = this.d.now();
+    const id = String(fixtureId);
+    const op = this.ops.detail;
+    const r = await this.fetchRaw(detailPath(id), null, 'refresh', 6e6, op);
+    if (r.outcome !== 'ok') {
+      if (r.outcome === 'http_error' && r.status === 404) {
+        // Zápas server nemá: definitívna záporná odpoveď pre čakajúce verify riadky – ale len tie,
+        // ktorých registrácia predchádzala ZAČIATKU tejto odpovede (opakovaný starý 404 nesmie tvoriť verdikt).
+        const pending = this.verifyReg.pendingFixtures().get(id) || [];
+        const fresh = pending.filter(row => typeof r.startedAt === 'number' && r.startedAt >= row.registeredAt);
+        for (const row of fresh) {
+          if (now < row.deadlineAt) {
+            try { await this.d.verifyResult(row.requestId, false, 'fixture_not_found'); } catch (_) {}
+            this.verifyReg.stats.failed++;
+          }
+        }
+        this.verifyReg.remove(fresh);
+      }
+      if (r.outcome !== 'no_request' && r.outcome !== 'denied') {
+        this.fails.set(id, Math.min(8, (this.fails.get(id) || 0) + 1));
+        this.failAt.set(id, now);
+        const m = this.matches.get(id);
+        if (m) m.detailBackoffUntil = now + Math.min(900, 5 * 2 ** (this.fails.get(id) || 1));
+      }
+      return r;
+    }
+    const scan = detailScan(r.data);
+    if (!scan || scan.id !== id || !Array.isArray((r.data.match || {}).eventTables)) {
+      op.invalid++;
+      this.fails.set(id, Math.min(8, (this.fails.get(id) || 0) + 1));
+      this.failAt.set(id, now);
+      const m = this.matches.get(id);
+      if (m) m.detailBackoffUntil = now + Math.min(900, 5 * 2 ** (this.fails.get(id) || 1));
+      return {...r, outcome: 'invalid'};
+    }
+    this.fails.delete(id); this.failAt.delete(id);
+    const m = this.matches.get(id);
+    if (m) m.detailBackoffUntil = 0;
+    op.rows += scan.tables;
+    op.cells += scan.cells.length;
+    op.open_cells += scan.cells.filter(c => c.open).length;
+    const makeItem = () => this.item(TIPSPORT_ORIGIN + detailPath(id).split('?')[0], 'detail',
+      {op: 'v3/matches', match_id: id}, null, r.data, r.startedAt, r.capturedAt);
+    const vs = this.scanVerify(r.data, 'detail', r.startedAt);
+    const settled = await this.settleVerify(vs, makeItem);
+    if (!settled) await this.d.upload(makeItem());
+    ingestDetail(r.data, r.capturedAt, this.matches);
+    return r;
+  }
+
+  // Splatnosť detailu pre verify zápas: backoff sa rešpektuje, ale deadline má prednosť pred vekom.
+  detailBackoffOk(id, now) {
+    const m = this.matches.get(id);
+    const until = m ? (m.detailBackoffUntil || 0) : 0;
+    const fails = this.fails.get(id) || 0;
+    const wait = fails ? Math.min(900, 5 * 2 ** fails) : 0;
+    const local = now - (this.failAt.get(id) ?? 0) >= wait;
+    return until <= now && local;
+  }
+
+  verifyRows() {
+    const v = (this.d.verify && this.d.verify()) || {};
+    return Array.isArray(v.by_site && v.by_site.tipsport) ? v.by_site.tipsport : [];
+  }
+
+  // Jeden plánovací krok: vyberie najdôležitejšiu splatnú prácu a počká na jej dokončenie.
+  // Súbežnosť je len počet voliteľov step() naraz (run() ich drží podľa `workers`); zdieľaný
+  // AdaptiveRate tempuje každú požiadavku zvlášť, takže súbežnosť rozpočet nenásobí.
+  async step() {
+    const now = this.d.now();
+    try {
+      this.verifyReg.sync(this.verifyRows(), now);
+      // vypršané riadky uprace bez reportu (timeout vlastní brána; duplicitný report by len zbytočne rezal)
+      const expired = this.verifyReg.expired(now);
+      if (expired.length) { this.verifyReg.remove(expired); this.verifyReg.stats.expired += expired.length; }
+      if (this.blocked()) return false;
+
+      const pending = this.verifyReg.pendingFixtures();
+      for (const fid of this.verifyViewTried) if (!pending.has(fid)) this.verifyViewTried.delete(fid);
+
+      // verify kandidáti (deadline najskôr) + presné požadované ID pre smerovanie na pohľad
+      const verifyDue = [...pending.entries()]
+        .map(([fid, rows]) => ({fid, deadline: Math.min(...rows.map(r => r.deadlineAt)),
+          registeredAt: Math.min(...rows.map(r => r.registeredAt || 0))}))
+        .sort((a, b) => a.deadline - b.deadline)
+        .filter(({fid}) => !this.busy.has('detail:' + fid) && this.detailBackoffOk(fid, now));
+      const verifyTargets = new Map();
+      for (const {fid, registeredAt} of verifyDue) {
+        const rows = pending.get(fid);
+        verifyTargets.set(fid, {opps: new Set(rows.flatMap(r => r.selectionIds)),
+          events: new Set(rows.flatMap(r => r.marketIds)), registeredAt});
+      }
+
+      const plan = this.d.plan && this.d.plan();
+      const work = planNext({
+        now, matches: this.matches, views: this.views,
+        discovery: {complete: this.discovery.complete, finishedAt: this.discovery.finishedAt,
+          incompletePauseUntil: this.discovery.incompletePauseUntil},
+        verifyFixtureIds: new Set(pending.keys()), verifyTargets, plan, cfg: this.cfgPlan,
+      });
+
+      // in-flight pohľad pokrývajúci čakajúci exact: neposielať duplicitný detail pre tie isté zápasy
+      const verifyIds = new Set(verifyDue.map(x => x.fid));
+      const busyCover = new Set();
+      for (const vj of work.viewJobs) if (this.busy.has('view:' + vj.view)) for (const fid of vj.verify) if (verifyIds.has(fid)) busyCover.add(fid);
+      const wantView = new Set(verifyDue.map(x => x.fid).filter(fid => !this.verifyViewTried.has(fid) && !busyCover.has(fid)));
+      // preferuj pohľad, ktorý už po registrácii riadku vrátil presné ID; inak hociktorý pokrývajúci
+      const covering = work.viewJobs.filter(vj => !this.busy.has('view:' + vj.view) && vj.verify.some(fid => wantView.has(fid)));
+      const freshCover = vj => vj.verify.some(fid => wantView.has(fid)
+        && (vj.known.get(String(fid))?.at || 0) >= (verifyTargets.get(fid)?.registeredAt || 0));
+      const viewForVerify = covering.find(freshCover) || covering[0];
+      const viewDue = work.viewJobs.find(vj => !this.busy.has('view:' + vj.view));
+      const detailPick = pickDetail(
+        work.detailJobs.filter(j => !this.busy.has('detail:' + j.id) && this.detailBackoffOk(j.id, now)
+          && !(this.matches.get(j.id) || {}).absent && !busyCover.has(j.id)),
+        this.detailHistory, work.shares);
+      const discoveryDue = !!(this.discovery.pass || work.discoverJob) && !this.busy.has('discovery');
+      const verifyDetailDue = verifyDue.filter(x => !busyCover.has(x.fid));
+
+      const lane = pickLane({
+        verify: verifyDetailDue.length > 0, discovery: discoveryDue,
+        view: !!viewDue, detail: !!detailPick || !!viewForVerify,
+      }, this.laneHistory, this.cfgPlan);
+      this.laneHistory.push(lane);
+      if (this.laneHistory.length > 40) this.laneHistory.shift();
+
+      const execView = vj => this.execute('view:' + vj.view, () => this.runView(vj.view, vj.sportIds), {kind: 'view', view: vj.view});
+      const markVerifyView = () => { for (const fid of viewForVerify.verify) if (wantView.has(fid)) this.verifyViewTried.add(fid); };
+      if (lane === 'discovery') return await this.execute('discovery', () => this.runDiscovery(), {kind: 'discovery'});
+      if (lane === 'verify' && !viewForVerify) {
+        if (!verifyDetailDue.length) return false;   // všetky čakajúce exact práve pokrýva in-flight pohľad
+        const {fid} = verifyDetailDue[0];
+        return await this.execute('detail:' + fid, () => this.runDetail(fid), {kind: 'verify', fixtureId: fid});
+      }
+      if ((lane === 'verify' || lane === 'view') && viewForVerify) { markVerifyView(); return await execView(viewForVerify); }
+      if (lane === 'view' && viewDue) return await execView(viewDue);
+      if (lane === 'detail') {
+        if (detailPick) {
+          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, far: detailPick.far});
+          if (this.detailHistory.length > 40) this.detailHistory.shift();
+          return await this.execute('detail:' + detailPick.id, () => this.runDetail(detailPick.id), {kind: 'detail', fixtureId: detailPick.id});
+        }
+        if (viewForVerify) { markVerifyView(); return await execView(viewForVerify); }
+      }
+      return false;
+    } catch (e) {
+      this.stat.err = String(e && e.message || e).slice(0, 80);
+      return false;
+    } finally {
+      this.stat.rounds++;
+      this.matches.prune(this.d.now());
+      for (const m of [this.fails, this.failAt]) while (m.size > 5000) m.delete(m.keys().next().value);
+    }
+  }
+
+  // In-flight deduplikácia: rovnaký kľúč beží raz; súbežný step() ho nezduplikuje (žiadna druhá fronta –
+  // čakajúca práca ostáva v plánovacom rozhodnutí, nie v poradovníku).
+  async execute(key, fn, meta) {
+    if (this.busy.has(key)) return false;
+    this.busy.set(key, {kind: meta.kind, startedAt: this.d.now(), ...meta});
+    try {
+      await fn();
+      return true;
+    } catch (e) {
+      this.stat.err = String(e && e.message || e).slice(0, 80);
+      return false;
+    } finally {
+      this.busy.delete(key);
+    }
+  }
+
   workload() {
-    const hot = new Set(this.ids('hot')), wanted = this.ids('wanted').filter(id => !hot.has(id));
-    let overdue = 0;
-    for (const id of hot) if (this.due(id, 30)) overdue++;
-    const partner = this.d.partner?.();
-    let pending = hot.size;
-    wanted.forEach((id, i) => {
-      if (partner?.takes(id, i)) return;
+    const now = this.d.now();
+    let overdue = 0, pending = 0;
+    for (const m of this.matches.all()) {
+      if (m.absent || m.srl) continue;
+      const start = num(m.start);
+      if (start !== null && start - now < -300) continue;
       pending++;
-      if (this.due(id, i < 15 ? 60 : i < 60 ? 300 : 540)) overdue++;
-    });
+      const target = start !== null ? targetFor(Math.max(0, start - now)) : 1800;
+      const age = m.detailAt ? now - m.detailAt : Infinity;
+      if (age >= target) overdue++;
+    }
     return {pending, overdue};
   }
+
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
     const workload = this.workload();
     this.refreshPressure = workload.overdue > 0;
+    const opOut = {};
+    for (const [k, st] of Object.entries(this.ops)) {
+      const {latency: _ring, ...rest} = st;
+      opOut[k] = {...rest,
+        latency_ms: {p50: opQuantile(st, 0.5), p95: opQuantile(st, 0.95)},
+        offered_cells_per_request: st.starts ? +(st.open_cells / st.starts).toFixed(2) : null,
+        offered_cells_per_decoded_kib: st.bytes ? +(1024 * st.open_cells / st.bytes).toFixed(3) : null};
+    }
+    const totals = [...this.catalogue.sports.values()].map(x => x.declaredTotal);
+    const declared = totals.length && totals.every(Number.isFinite) ? totals.reduce((a, x) => a + x, 0) : null;
+    const sports = {};
+    for (const [sid, sp] of this.catalogue.sports) {
+      const collected = [...this.matches.all()].filter(m => m.sportId === sid && !m.absent).length;
+      sports[sid] = {name: sp.name, declared: sp.declaredTotal, collected};
+    }
     return {site: 'tipsport', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       adaptive_rate: this.adaptive.snapshot(workload),
-      blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
-      rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
-      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '', codes: s.codes};
+      blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0,
+      hybrid: false, fill: 0,
+      rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: !this.exit, ok: s.ok, fail: s.fail, timeout: s.timeout,
+      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '', codes: s.codes,
+      telemetry: {
+        hard_rps: this.hardRps, workers: this.workers, workers_active: this.busy.size,
+        ops: opOut,
+        coverage: {sports, declared_fixtures: declared, collected_fixtures: this.matches.size,
+          absent: [...this.matches.all()].filter(m => m.absent).length,
+          srl_filtered: this.srlFiltered,
+          discovery: {complete: this.discovery.complete, passes: this.discovery.passes,
+            complete_passes: this.discovery.completePasses, repeats: this.discovery.repeats,
+            failures: this.discovery.failures, capped: this.discovery.capped, malformed: this.discovery.malformed,
+            partial: this.discovery.partial, page_exhausted: this.discovery.pageExhausted,
+            age: ago(this.discovery.finishedAt)}},
+        views: this.views.summary(n),
+        verify: {...this.verifyReg.stats, pending: this.verifyReg.size},
+        workload,
+        wire_bytes: null,                          // upstream wire bajty tento transport nemeria; len dekódované v ops[].bytes
+      }};
   }
+
   async run(stopped) {
+    // Férové klesanie: worker 0 hlási stav; každý worker len opakuje step(). Rebrík kariet/pád stránky
+    // ukončí celý beh (wrongHost/pageFail), presne ako predtým.
     let stateAt = 0;
-    for (;;) {
-      if (stopped()) return 'stopped';
-      if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
-      const n = this.d.now();
-      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
-      if (this.blocked() || !(await this.step())) await this.d.sleep(500);
-    }
+    const loop = async report => {
+      for (;;) {
+        if (stopped() || this.exit) return;
+        if (this.wrongHost >= 3 || this.pageFail >= 8) { this.exit = 'page'; return; }
+        if (report) {
+          const n = this.d.now();
+          if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+        }
+        if (this.blocked() || !(await this.step())) await this.d.sleep(500);
+      }
+    };
+    const loops = [loop(true)];
+    for (let i = 1; i < this.workers; i++) loops.push(loop(false));
+    await Promise.all(loops.map(p => p.catch(() => {})));
+    return this.exit || 'stopped';
   }
 }

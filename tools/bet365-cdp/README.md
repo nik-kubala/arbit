@@ -5,7 +5,7 @@ Tipos/Synottip, Stake). Každú požiadavku vykoná OTVORENÁ STRÁNKA stávkovk
 tento program. Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri blokácii okamžitá pauza.
 
 - `main.mjs` – spustenie, plán zo servera, odosielanie (`/api/ingest`), heartbeat; `core.mjs`/`cdp.mjs` – Bet365 karty,
-- `nike.mjs` (+ `doxx.mjs`, `fortuna.mjs`), `tipsport.mjs`, `chance.mjs`, `tipos.mjs` (Tipos aj Synottip), `stake.mjs` – zberače,
+- `nike.mjs` (+ `doxx.mjs`, `fortuna.mjs`), `tipsport.mjs`, `tipos.mjs` (Tipos aj Synottip), `stake.mjs` – zberače; Tipsport prijíma iba vlastné ceny, bez pomocného kanála Chance,
 - `plan.mjs` – spoločné pravidlá plánu (`plan.disabled`), čerstvosť plánu, miestny zákaz, doručenie hlásenia
   a rozpoznanie overovacej stránky,
 - `queue.mjs` – fronta odosielania (413 = príliš veľká dávka sa rozdelí), `test-*.mjs` – offline testy (`node test-flush.mjs`,

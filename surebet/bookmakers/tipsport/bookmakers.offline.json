@@ -1,0 +1,14 @@
+{
+  "schema": "surebet-bookmakers-config/1",
+  "bookmakers": {
+    "tipsport": {
+      "enabled": false,
+      "mode": "cdp",
+      "desired_max_rps": 10,
+      "initial_rps": 0.5,
+      "workers": 1,
+      "background_reserve_share": 0.15,
+      "freshness": {"prematch_policy_mode": "unified_300s", "candidate_ttl_sec": 300}
+    }
+  }
+}

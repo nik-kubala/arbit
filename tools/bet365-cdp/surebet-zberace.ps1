@@ -15,7 +15,7 @@ function Pause-Exit($msg) { if ($msg) { Write-Host $msg }; Read-Host 'Stlac Ente
 Write-Host 'Surebet zberace - priecinok:' $PSScriptRoot
 
 # Subory programu musia byt rozbalene v tomto priecinku (nie spustene priamo zo ZIP suboru)
-$need = 'main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipsport.mjs', 'tipos.mjs', 'chance.mjs'
+$need = 'main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipsport.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs'
 $missing = @($need | Where-Object { -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $_)) })
 if ($missing.Count -gt 0) {
   Write-Host 'Chybaju subory programu:' ($missing -join ', ')

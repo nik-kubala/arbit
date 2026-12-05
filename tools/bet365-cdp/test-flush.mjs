@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import {createQueue} from './queue.mjs';
 import {NikeCollector} from './nike.mjs';
-import {TipsportCollector, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {TipsportCollector, TIPSPORT_ORIGIN, LIST_PATH} from './tipsport.mjs';
 import {StakeCollector, fixtures} from './stake.mjs';
 
 // --- fronta: 413 sa delí (zahodí sa len sama príliš veľká položka), 5xx sa skúsi znova, 200 sa prijme
@@ -228,22 +228,24 @@ for (let i = 0; i < 3; i++) await col.get(LIST);
 assert.equal(col.state().adaptive_rate.sample_count, 0);
 assert.equal(col.state().adaptive_rate.backoff_until, null);
 
-// --- Tipsport: collect_all posiela surový zoznam, plan.disabled ho zastaví
+// Tipsport: nepovolený zdroj neodošle požiadavku; Gateway dostane surovú odpoveď s pôvodom.
 const tw = {t: 1000, sent: [], said: [], plan: {at: 1000, disabled: ['tipsport'], wanted: {}, hot: {}}};
 const tpRaw = JSON.stringify({offerSuperSports: [{id: 16, extra: 'raw-ss', tabs: [{extra: 'tab0',
   offerCompetitionAnnuals: [{name: 'L', matches: [{id: 5, extra: 'raw-m', oppRows: [{extra: 'raw-r', oppsTab: [{label: '1', odd: 2.5, extra: 'raw-o'}]}]}]}]}]}], extra: 'raw'});
-const td = {now: () => tw.t, sleep: async ms => { tw.t += ms / 1000; }, upload: async item => tw.sent.push(item), plan: () => tw.plan,
-  verify: () => ({}), partner: () => null, say: (...a) => tw.said.push(a.join(' ')), cfg: {collect_all: true, tipsport_sports: [16]}, load: () => ({}), save: () => {},
+const td = {now: () => tw.t, sleep: async ms => { tw.t += ms / 1000; tw.duringWait?.(); }, upload: async item => tw.sent.push(item), plan: () => tw.plan,
+  verify: () => ({}), say: (...a) => tw.said.push(a.join(' ')), cfg: {}, load: () => ({}), save: () => {},
+  bookConfig: {operator_desired_max_rps: 10, technical_max_rps: 10, effective_ceiling_rps: 10, initial_rps: 0.5},
   evalAsync: async () => JSON.stringify({s: 200, t: tpRaw})};
 const tc = new TipsportCollector(td);
 assert.ok(tc.blocked(), 'Tipsport podľa plan.disabled stojí');
-assert.equal(await tc.get('/rest/offer/v2/offer?limit=1000'), null);
+assert.equal((await tc.runDiscovery()).outcome, 'no_request');
 tw.plan.disabled = [];
-await tc.list(16);
+await tc.runDiscovery();
 assert.equal(tw.sent[0].data.extra, 'raw', 'collect_all: surový zoznam');
 assert.equal(tw.sent[0].data.offerSuperSports[0].extra, 'raw-ss');
-assert.equal(tw.sent[0].url, TIPSPORT_ORIGIN + '/rest/offer/v2/offer?limit=1000');
-assert.equal(tc.counts[16], 1, 'počty sa rátajú aj tak z orezaného tvaru');
+assert.equal(tw.sent[0].url, TIPSPORT_ORIGIN + LIST_PATH);
+const envelope = JSON.parse(tw.sent[0].body);
+assert.ok(envelope.request_started_at <= tw.sent[0].captured_at);
 
 // Zákaz, ktorý príde počas čakania na tempo, sa kontroluje znova: požiadavka sa už neposiela.
 {
@@ -251,8 +253,8 @@ assert.equal(tc.counts[16], 1, 'počty sa rátajú aj tak z orezaného tvaru');
   const origEval = td.evalAsync;
   td.evalAsync = async e => { evals++; return origEval(e); };
   td.off = () => toff;
-  td.sleep = async ms => { tw.t += ms / 1000; toff = true; };
-  assert.equal(await tc.get('/rest/offer/v2/offer?limit=1000'), null);
+  tw.duringWait = () => { toff = true; };
+  assert.equal((await tc.runDiscovery()).outcome, 'no_request');
   assert.equal(evals, 0, 'zákaz počas čakania: Tipsport požiadavku nepošle');
 }
 

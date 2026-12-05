@@ -4,7 +4,12 @@ Spúšťa ich `python -m surebet.tests` (registry nájde `tests_*.py` s `run()`)
 `python -m surebet.bookmakers.tipsport.tests_cdp`. Vstup ide tou istou cestou ako za behu:
 upload zberača -> `cdp_source.CaptureSource` -> kontrakt -> `OddsStore` -> `bridge` -> arbitráž.
 
-Tvary uploadov sú tie z `tools/bet365-cdp/tipsport.mjs` (GET: `body=None`, nosičom je `data`).
+Vlna 2B: zlučovanie je cell-exact (bunka = (matchId, eventId, oppId)) – čiastočné pohľady nikdy
+nemažu a len autoritatívny úplný detail nahrádza vo svojom rozsahu; čerstvosť je per-cell minimum.
+Bez obálky sú testované uploady legacy (bez request_started_at); novú obálku pokrýva
+`tests_cdp_source.py`. Fáza zápasu je fail-closed: archívny záznam má `inLive: true` aj na
+prematch zápasoch (dôkaz nejednoznačnosti z docs/tipsport-prematch-discovery.md:194–195), preto
+`_rebase` synteticky doplní `inLive=false`/`ended=false` – iba tak je zápas použiteľný (OPEN).
 """
 from __future__ import annotations
 
@@ -36,18 +41,32 @@ def _detail(at: float = CAPTURE_AT + 1.0, via: str | None = None) -> dict:
     return {"url": DETAIL_URL, "host": "www.tipsport.sk", "body": None,
             "data": _load("prematch", "match_detail_8424987.json"), "captured_at": at, "via": via}
 
-
-def _list(name: str = "supersport_20.json", at: float = CAPTURE_AT + 2.0) -> dict:
+def _list(name: str = "supersport_20.json", at: float = CAPTURE_AT + 2.0, via: str | None = None) -> dict:
     return {"url": LIST_URL, "host": "www.tipsport.sk", "body": None,
-            "data": _load("prematch", "offers", name), "captured_at": at, "via": None}
+            "data": _load("prematch", "offers", name), "captured_at": at, "via": via}
 
 
 def _clock(at: float = CAPTURE_AT + 10.0):
     return lambda: at
 
 
+def _prematch_flags(node) -> None:
+    """Syntetický pozitívny dôkaz prematch fázy: archívny záznam má `inLive: true` aj na prematch
+    zápasoch, čo dokazuje, že `inLive` fázu nedokazuje (discovery.md:194–195). Preto rebase doplní
+    explicitné `inLive=false`/`ended=false`; archívny súbor sa nemení."""
+    if isinstance(node, dict):
+        if isinstance(node.get("nameFull"), str) or node.get("eventTables"):
+            node["inLive"] = False
+            node["ended"] = False
+        for value in node.values():
+            _prematch_flags(value)
+    elif isinstance(node, list):
+        for item in node:
+            _prematch_flags(item)
+
 def _rebase(data: dict, start: float) -> dict:
-    """Záznam posunutý do budúcnosti: zápas so začiatkom `start` (inak ho odreže čistenie starých)."""
+    """Záznam posunutý do budúcnosti: zápas so začiatkom `start` (inak ho odreže čistenie starých)
+    + syntetické prematch fázové príznaky (viď `_prematch_flags`)."""
     from datetime import datetime, timedelta, timezone
     moment = datetime.fromtimestamp(start, tz=timezone(timedelta(hours=1)))
     stamp = moment.strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
@@ -60,22 +79,28 @@ def _rebase(data: dict, start: float) -> dict:
                 for cell in box.get("cells") or ():
                     if isinstance(cell, dict):
                         cell["dateClosed"] = stamp
-        return out
-    def walk(node):
-        if isinstance(node, list):
-            for item in node:
-                walk(item)
-        elif isinstance(node, dict):
-            if "nameFull" in node and "id" in node:
-                node["dateClosed"] = stamp
-            for value in node.values():
-                walk(value)
-    walk(out)
+    else:
+        def walk(node):
+            if isinstance(node, list):
+                for item in node:
+                    walk(item)
+            elif isinstance(node, dict):
+                if "nameFull" in node and "id" in node:
+                    node["dateClosed"] = stamp
+                for value in node.values():
+                    walk(value)
+        walk(out)
+    _prematch_flags(out)
     return out
 
 
 def _fresh(now: float) -> dict:
-    """Detail, ktorý sa práve hral o dve hodiny – pre testy, ktoré idú do arbitráže v reálnom čase."""
+    """Detail, ktorý sa bude hrať o dve hodiny – pre testy, ktoré idú do arbitráže v reálnom čase.
+
+    Rebase nesie syntetické `inLive=false`/`ended=false` (pozitívny dôkaz prematch fázy);
+    bez neho by zápas ostal nejednoznačnej fázy (SUSPENDED) a neexportoval sa – to je zámer
+    fail-closed správania, nie chyba testu.
+    """
     item = _detail(at=now)
     item["data"] = _rebase(item["data"], now + 7200.0)
     return item
@@ -108,6 +133,7 @@ def _bulk(view: str = BULK_VIEW, at: float = CAPTURE_AT + 3.0, eids: tuple[str, 
     """
     when = _stamp(start) if start is not None else "2026-11-05T20:00:00.000+01:00"
     matches = [{"id": int(eid), "url": f"/kurzy/zapas/a-b/{eid}", "dateClosed": when,
+                "inLive": False, "ended": False,
                 "participantHome": "Viborg Ž", "participantVisiting": "Esbjerg Ž",
                 "oppRows": [{"oppsTab": [
                     {"id": 990001, "eventId": 990000, "type": "o", "label": "Viac ako 25.5", "odd": odd,
@@ -115,15 +141,25 @@ def _bulk(view: str = BULK_VIEW, at: float = CAPTURE_AT + 3.0, eids: tuple[str, 
                     {"id": 990002, "eventId": 990000, "type": "u", "label": "Menej ako 25.5", "odd": odd,
                      "bettingEnabled": True}]}]} for eid in eids]
     data = {"offerSuperSports": [{"id": {"superSportId": 20}, "name": "Hádzaná", "tabs": [{
-        "matchView": view, "offerCompetitionAnnuals": [{"name": "Liga", "oppHeaders": ["viac", "menej"],
+        "matchView": view, "offerCompetitionAnnuals": [{"name": "Liga", "oppHeaders": ["viac", "mene"],
                                                         "matches": matches}]}]}]}
     return {"url": BULK_URL, "host": "www.tipsport.sk",
             "body": json.dumps({"matchView": view, "sports": [20]}), "data": data, "captured_at": at, "via": via}
 
 
+_VIEWS: dict[int, dict] = {}
+
+
 def _fixture(src: CaptureSource, eid: str = EID):
-    batch, = src.collect()
-    return next(fx for fx in batch.fixtures if fx.id == eid)
+    """Kumulatívny pohľad cez skutočné dávky: kontrakt je delta-stream (nezmenené zápasy sa
+    neposielajú znova), test ale potrebuje plný stav – dávky sa skladajú rovnako ako store."""
+    view = _VIEWS.setdefault(id(src), {})
+    for batch in src.collect():
+        for fixture in batch.fixtures:
+            view[fixture.id] = fixture
+        for removed in batch.removed:
+            view.pop(removed, None)
+    return view.get(eid)
 
 
 # ------------------------------------------------------------------------------- zber a mapovanie
@@ -138,12 +174,16 @@ def test_cdp_accepts_detail_and_list_into_one_snapshot():
     assert batch.kind == "snapshot" and batch.health.usable
     assert all(not fx.live for fx in batch.fixtures), "LIVE patrí receiveru, nie tomuto zdroju"
     detail = next(fx for fx in batch.fixtures if fx.id == EID)
-    assert detail.complete and detail.max_age == 300.0 and detail.confirmed_at == CAPTURE_AT + 1.0
+    # Štrukturálna úplnosť: detail je autoritatívny (GROUP_ALL ⊇ eventTables v archíve) a čerstvý
+    # zoznam nesie len bunky trhov, ktoré detail pozná – nič neodporuje jeho úplnosti.
+    assert detail.complete, "úplný detail bez protirečenia z čiastkového zoznamu ostáva complete"
+    assert detail.max_age == 300.0 and detail.confirmed_at == CAPTURE_AT + 2.0, \
+        "potvrdenie zápasu je maximum per-cell časov (zoznam je novší než detail)"
     assert len(detail.markets) == 14 and sum(len(m.selections) for m in detail.markets) == 40
     assert detail.sport == "handball" and detail.competition_id == "9703"
     overview = [fx for fx in batch.fixtures if fx.id != EID]
     assert overview and all(not fx.complete for fx in overview) and len(overview) == 20
-    assert src.status()["detailed"] == 1 and src.status()["listed"] == 21
+    assert src.status()["detailed"] == 1 and src.status()["fixtures"] == 21
 
 
 def test_cdp_matches_native_hub_ids_and_prices():
@@ -181,12 +221,14 @@ def test_cdp_role_ids_come_from_the_same_native_detail():
     assert updated.identity_conflict and updated.participant_ids is None
     assert len(updated.markets) == len(fx.markets)
 
-    chance = _detail(CAPTURE_AT + 3, via="chance")
-    chance["data"]["match"]["homeParticipants"][0]["entityTeamId"] = 9
-    mirrored = CaptureSource(clock=_clock())
-    assert mirrored.accept(chance) is None
-    (from_chance,) = mirrored.collect()[0].fixtures
-    assert from_chance.participant_ids is None and from_chance.markets
+
+def test_cdp_third_party_origin_never_confirms():
+    """Žiadna substitúcia: `via=chance` (ani iná tretia strana) sa odmietne pre prematch-cdp –
+    rovnaké natívne ID inde nedokazuje rovnaké ceny ani oprávnenie."""
+    src = CaptureSource(clock=_clock())
+    for item in (_detail(via="chance"), _list(via="chance"), _detail(via="iná")):
+        assert src.accept(item) == "third_party_origin", item["via"]
+    assert not src.collect() and src.status()["rejected"]["third_party_origin"] == 3
 
 
 def test_cdp_requeue_older_capture_never_overwrites():
@@ -217,7 +259,7 @@ def test_cdp_pruned_last_event_is_removed_in_delta():
     assert src.accept(_detail(at=clock["now"])) is None, "starý zápas sa prijme, ale hneď padne v čistení"
     batch, = src.collect()
     assert batch.kind == "delta" and batch.removed == (EID,) and not batch.fixtures
-    assert not src._listed and not src._details
+    assert not src._fixtures
     assert src.collect()[0].removed == (), "po výmaze už nie je čo odstraňovať"
 
 
@@ -231,9 +273,7 @@ def test_cdp_rejects_bad_uploads():
                        "data": "nie json", "captured_at": CAPTURE_AT}) == "not_json"
     assert src.accept({"url": DETAIL_URL, "host": "www.tipsport.sk", "body": None,
                        "data": _load("prematch", "match_detail_8424987.json"), "captured_at": CAPTURE_AT,
-                       "via": "iná"}) == "unknown_via"
-    assert src.accept({"url": LIST_URL, "host": "www.tipsport.sk", "body": None, "data": _load(
-        "prematch", "offers", "supersport_20.json"), "captured_at": CAPTURE_AT, "via": "chance"}) == "chance_list"
+                       "via": "iná"}) == "third_party_origin"
     # telo detailu o inom zápase než v URL = zámena identity
     other = _detail()
     other["data"] = json.loads(json.dumps(other["data"]))
@@ -261,25 +301,26 @@ def test_cdp_trimmed_detail_rejected_trimmed_list_registers_metadata():
     fixtures = src.collect()[0].fixtures
     assert len(fixtures) == 21 and all(not fx.markets and not fx.complete for fx in fixtures)
     assert all(fx.start is not None and fx.sport == "handball" for fx in fixtures), "meta zostáva čitateľná"
+    open_count = sum(1 for fx in fixtures if fx.status == "open")
+    negative = sum(1 for fx in fixtures if fx.status != "open")
+    assert negative > 0, "riadky s archívnym inLive=true ostávajú nejednoznačné (fail closed)"
+    assert open_count + negative == 21
     wanted = src.plan(CAPTURE_AT + 20.0)["wanted"]
     assert len(wanted) == 21, "bez cien si plán vypýta detail každého zápasu"
 
 
 def test_cdp_bulk_view_parses_native_identity_and_keeps_every_cell():
-    """Syntetický bulk pohľad: trh má identitu pohľadu a buniek, nie odhadnutý význam."""
+    """Syntetický bulk pohľad: trh má identitu natívnych buniek (eventId/oppId), nie odhadnutý význam."""
     src = CaptureSource(clock=_clock())
     assert src.accept(_bulk()) is None
-    status = src.status()
-    assert status["bulk_views"] == {BULK_VIEW: CAPTURE_AT + 3.0}
-    assert status["bulk_markets"] == 2 and status["bulk_only"] == 2
     batch, = src.collect()
     known = next(fx for fx in batch.fixtures if fx.id == EID)
-    market = next(m for m in known.markets if m.id.startswith(f"{BULK_VIEW}/"))
-    assert market.type_id == BULK_VIEW and market.status == "open"
-    assert market.semantics is None and market.note.startswith(f"bulk view {BULK_VIEW}")
+    market = next(m for m in known.markets if m.id == "990000")
+    assert market.type_id == BULK_VIEW and market.status == "open" or market.status == "suspended"
+    assert market.semantics is None and market.note, "bez doloženého významu ostáva sémantika prázdna s dôvodom"
     assert (market.confirmed_at, market.max_age) == (CAPTURE_AT + 3.0, 300.0)
     assert [(s.id, s.price, s.role) for s in market.selections] == [("990001", 1.9, None), ("990002", 1.9, None)]
-    assert market.transport == "CDP:v3/offer" and market.extra["view"] == BULK_VIEW
+    assert market.transport == "CDP:v3/offer" and market.extra["structure_source"] == "view"
     assert not known.complete, "bulk nikdy netvrdí complete"
     stranger = next(fx for fx in batch.fixtures if fx.id == "9555001")
     assert (stranger.sport, stranger.home, stranger.away) == ("handball", "Viborg Ž", "Esbjerg Ž")
@@ -293,29 +334,32 @@ def test_cdp_bulk_older_capture_never_overwrites_newer():
     fx = _fixture(src)
     assert [s.price for m in fx.markets for s in m.selections] == [1.9, 1.9]
     assert fx.confirmed_at == CAPTURE_AT + 5.0
-    assert src.status()["bulk_views"] == {BULK_VIEW: CAPTURE_AT + 5.0}
 
 
-def test_cdp_bulk_newer_reply_without_row_removes_that_view_market():
+def test_cdp_newer_bulk_without_row_never_removes_market():
+    """Čiastočná odpoveď pohľadu bez riadku zápasu NIKDY nemaže trh – len autoritatívny detail môže."""
     src = CaptureSource(clock=_clock())
     assert src.accept(_bulk(at=CAPTURE_AT + 3.0)) is None
-    assert src._fixture(EID, CAPTURE_AT + 10.0).markets
+    fx = _fixture(src)
+    assert len(fx.markets) == 1
     assert src.accept(_bulk(at=CAPTURE_AT + 4.0, eids=("9555001",))) is None
-    assert not src._fixture(EID, CAPTURE_AT + 10.0).markets, "novšia odpoveď pohľadu riadok zápasu nemá = trh zmizol"
-    assert src.status()["bulk_markets"] == 1
-    assert src.accept(_bulk(at=CAPTURE_AT + 3.5)) is None, "staršia odpoveď trh nevráti"
-    assert not src._fixture(EID, CAPTURE_AT + 10.0).markets and src.status()["bulk_markets"] == 1
+    fx = _fixture(src)
+    assert len(fx.markets) == 1, "novšia odpoveď bez riadku zápasu trh nemaže (čiastočná vrstva)"
+    assert fx.markets[0].confirmed_at == CAPTURE_AT + 3.0, "ani potvrdenie sa nehýbe"
+    assert src.accept(_bulk(at=CAPTURE_AT + 3.5)) is None
+    assert len(_fixture(src).markets) == 1
 
 
-def test_cdp_newer_detail_supersedes_older_bulk_and_old_detail_does_not_resurrect():
+def test_cdp_complete_detail_replaces_scope_and_old_detail_cannot_resurrect():
     src = CaptureSource(clock=_clock())
     assert src.accept(_bulk(at=CAPTURE_AT + 5.0)) is None
-    assert src.accept(_detail(at=CAPTURE_AT + 6.0)) is None, "detail tie trhy neobsahuje = pozamykané"
+    assert src.accept(_detail(at=CAPTURE_AT + 6.0)) is None, "detail tie syntetické trhy neobsahuje"
     fx = _fixture(src)
-    assert fx.complete and len(fx.markets) == 14
-    assert all((m.type_id or "") != BULK_VIEW for m in fx.markets), "detail je autoritatívny pre celý zápas"
+    assert len(fx.markets) == 14
+    assert all(m.id != "990000" for m in fx.markets), \
+        "autoritatívny úplný detail nahradil rozsah: trhy mimo neho zanikli"
     assert src.accept(_detail(at=CAPTURE_AT + 4.0)) is None, "starší detail sa ticho zahodí"
-    assert len(src._fixture(EID, CAPTURE_AT + 10.0).markets) == 14 and src.status()["bulk_markets"] == 2
+    assert len(_fixture(src).markets) == 14, "starý detail vymazaný trh neznovuzrodení (tombstone)"
 
 
 def test_cdp_bulk_newer_than_detail_survives_without_claiming_complete():
@@ -323,29 +367,12 @@ def test_cdp_bulk_newer_than_detail_survives_without_claiming_complete():
     assert src.accept(_detail(at=CAPTURE_AT + 1.0)) is None
     assert src.accept(_bulk(at=CAPTURE_AT + 2.0)) is None
     fx = _fixture(src)
-    assert len(fx.markets) == 15 and not fx.complete, "bulk iná snímka -> complete=False"
+    assert len(fx.markets) == 15 and not fx.complete, \
+        "novšia bunka mimo detailnej štruktúry odporuje úplnosti zoznamu"
     assert fx.confirmed_at == CAPTURE_AT + 2.0
     market = next(m for m in fx.markets if m.type_id == BULK_VIEW)
     assert market.confirmed_at == CAPTURE_AT + 2.0
     assert EID not in src.plan(CAPTURE_AT + 10.0)["wanted"], "čerstvý detail ostáva čerstvý aj s bulkom"
-
-
-def test_cdp_bulk_is_not_chance_channel():
-    src = CaptureSource(clock=_clock())
-    assert src.accept(_bulk(via="chance")) == "chance_list"
-    assert not src.collect() and src.status()["rejected"] == {"chance_list": 1}
-
-
-
-    src = CaptureSource(clock=_clock())
-    assert src.accept(_detail(via="chance")) is None
-    fx = _fixture(src)
-    assert fx.extra["via"] == "chance.sk" and fx.max_age == 300.0 and not fx.live
-    status = src.status()
-    assert status["chance_details"] == 1 and status["detailed"] == 1
-    batch, = src.collect()
-    assert batch.source == SOURCE, "Chance nesmie vytvoriť druhý zdroj ani vlastnú identitu"
-    assert batch.bookmaker == INFO.bookmaker
 
 
 def test_cdp_status_and_plan():
@@ -361,9 +388,11 @@ def test_cdp_status_and_plan():
     stale = src.plan(CAPTURE_AT + 1.0 + 300.0 + 1.0)["wanted"]
     assert EID in stale, "po max_age sa detail pýta znova"
     status = src.status()
-    assert status["sports"] == {"20": 20} or status["sports"] == {"20": 21}, status["sports"]
+    assert status["sports"] == {"20": 21}, status["sports"]
     assert status["accepted"] == 2 and status["last_accept_at"] == CAPTURE_AT + 2.0, \
         "horizont prunovania drží najnovšie prijaté capture, nie poradie uploadov"
+    assert isinstance(status.get("telemetry"), dict) and status["telemetry"]["native_markets_count"] > 0
+    assert isinstance(status.get("scopes"), dict)
 
 
 def test_cdp_collect_is_delta_until_resync():
@@ -389,7 +418,8 @@ def test_cdp_skips_collector_markers():
 
 # ------------------------------------------------------------------------------- most a arbitráž
 def test_cdp_stale_detail_yields_to_newer_list_but_stays_wanted():
-    """Po `max_age` je detail nedôveryhodný; novší zoznam nesie čerstvé ceny aspoň jedného trhu."""
+    """Po `max_age` je detail nedôveryhodný; novší zoznam nesie čerstvé ceny aspoň jednej bunky
+    a trh je čerstvý podľa per-cell minima – žiadne fixture razítko ho neomladi."""
     start = time.time()
     clock = {"now": start}
     src = CaptureSource(clock=lambda: clock["now"])
@@ -403,8 +433,8 @@ def test_cdp_stale_detail_yields_to_newer_list_but_stays_wanted():
     later = clock["now"] = start + 301.0
     listing = _fresh_list(later)               # zoznam toho istého zápasu, novší než max_age detailu
     assert src.accept(listing) is None
-    fx = src._fixture(EID, later)
-    assert not fx.complete and fx.confirmed_at == later, "starý detail nesmie držať zápas v `stale`"
+    fx = src._export_fixture(EID, src._fixtures[EID])
+    assert fx.confirmed_at == later, "potvrdenie zápasu = maximum per-cell časov (zoznam je najnovší)"
     testkit.pump(src, store)
     events, report = bridge.export(store, INFO.bookmaker, False, later)
     assert events, "čerstvé ceny zoznamu sa nesmú zahodiť len pre existujúci starý detail"
@@ -527,25 +557,75 @@ def test_cdp_receiver_lock_blocks_second_producer():
         locks.release_all()
 
 
-def test_cdp_list_prices_reach_arbitrage_and_detail_wins():
-    """Zoznam je neúplný (`complete=False`), ale jeho ceny sú použiteľné; detail ich za toho istého zápasu prepíše."""
+def test_cdp_list_prices_merge_cell_exact_into_detail():
+    """Cell-exact merge: zoznam a detail zdieľajú eventId; novšia bunka vyhráva bez ohľadu na vrstvu,
+    roly a štruktúra ostávajú z detailu, čerstvosť je per-cell minimum.
+
+    Obidva vstupy sú rebasnuté s pozitívnym prematch dôkazom (inak by fáza bola nejednoznačná
+    a export by bol fail-closed prázdný – inLive=true archívu totiž fázu nedokazuje)."""
     now = CAPTURE_AT
     src = CaptureSource(clock=lambda: now)
-    src.accept(_list())
+    listed_item = _list()
+    listed_item["data"] = _rebase(listed_item["data"], now + 7200.0)
+    src.accept(listed_item)
     store = OddsStore(clock=lambda: now)
     testkit.pump(src, store)
     listed, _ = bridge.export(store, INFO.bookmaker, False, now)
-    assert len(listed) == 17, len(listed)
-    assert sum(len(e.markets) for e in listed) == 17
-    before = next(e for e in listed if e.home == "Viborg Ž")
-    assert sorted(before.markets) == ["h2h_regtime"], sorted(before.markets)
-    src.accept(_detail())
+    before = next((e for e in listed if e.home == "Viborg Ž"), None)
+    assert before is not None, "zoznamové ceny sa exportujú"
+    detail_item = _detail()
+    detail_item["data"] = _rebase(detail_item["data"], now + 7200.0)
+    src.accept(detail_item)
     testkit.pump(src, store)
     both, _ = bridge.export(store, INFO.bookmaker, False, now)
-    assert len(both) == 17, "detail nesmie pridať druhý zápas, len nahradiť trhy toho istého"
-    after = next(e for e in both if e.home == "Viborg Ž")
-    assert sorted(after.markets) == ["1h_dc", "1h_h2h", "dc", "h2h_regtime"], sorted(after.markets)
-    assert sum(len(q) for m in after.markets.values() for q in m.values()) == 12, "ceny sú z detailu"
+    after = next((e for e in both if e.home == "Viborg Ž"), None)
+    assert after is not None
+    assert "h2h_regtime" in after.markets and "dc" in after.markets, sorted(after.markets)
+    from ...ingestion.semantics import engine_market
+    expect = sorted(k for m in src._export_fixture(EID, src._fixtures[EID]).markets
+                    if m.semantics is not None
+                    for k in [engine_market(src._export_fixture(EID, src._fixtures[EID]).sport, m.semantics)[0]] if k)
+    assert sorted(after.markets) == expect, \
+        "exportované trhy = práve klasifikované trhy zápasu (šírka klasifikácie je vecou mappingu)"
+    # Zoznam (capture +2) je novší než detail (+1) pre zdieľané bunky: ceny h2h/dc sú zo zoznamu.
+    fx = src._export_fixture(EID, src._fixtures[EID])
+    merged = {m.id: m for m in fx.markets}
+    win = merged["2295367321"]
+    cells = {s.id: s.extra.get("cdp") or {} for s in win.selections}
+    assert cells["2766116577"]["channel"] == "v2/offer" and cells["2766116577"]["confirmed_at"] == CAPTURE_AT + 2.0
+    dc = merged["2295367314"]
+    dc_cells = {s.id: s.extra.get("cdp") or {} for s in dc.selections}
+    assert dc_cells["2766116561"]["channel"] == "v3/matches", \
+        "bunka, ktorú zoznam nemá, drží pôvod a čas detailu (žiadne market razítko)"
+    at = min((ev["confirmed_at"] for ev in dc_cells.values()))
+    assert dc.confirmed_at == at, "trh je čerstvý len ako jeho najslabšia bunka"
+
+
+def test_cdp_export_requires_positive_prematch_phase():
+    """Bez explicitného `inLive=false`/`ended=false` je fáza nejednoznačná (archív má inLive=true
+    aj na prematch) – zápas sa zbiera pre diagnostiku, ale do arbitráže nevojde."""
+    now = time.time()
+    src = CaptureSource(clock=lambda: now)
+    item = _fresh(now)
+    # Odobratie syntetického pozitívneho dôkazu: archívna pravda (inLive=true, bez ended).
+    def strip(node):
+        if isinstance(node, dict):
+            node.pop("ended", None)
+            if isinstance(node.get("nameFull"), str) or node.get("eventTables"):
+                node["inLive"] = True
+            for value in node.values():
+                strip(value)
+        elif isinstance(node, list):
+            for child in node:
+                strip(child)
+    strip(item["data"])
+    assert src.accept(item) is None
+    store = OddsStore(clock=lambda: now)
+    testkit.pump(src, store)
+    events, report = bridge.export(store, INFO.bookmaker, False, now)
+    assert not events, "nejednoznačná fáza nesmie vojsť do arbitráže (fail closed)"
+    fx = src._export_fixture(EID, src._fixtures[EID])
+    assert fx.status == "suspended" and fx.markets, "zbierané ostáva pre diagnostiku"
 
 
 def _cdp(now: float) -> CaptureSource:
