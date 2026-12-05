@@ -305,3 +305,51 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
   zoznam trhov zápasu, takže jeho bežné trhy sa klasifikujú. Variant sa pozná podľa poľa betu
   (`extras=['SUPER_CHANCE']`) a taký trh ostáva bez sémantiky.
 - Zberač neposiela hlavičky ani cookies; všetko sú verejné JSON telá. Sanitizácia: `capture_summary.py --strict`.
+
+## Wave 1 (`feat/nike-v2-acquisition`, 5. 12. 2026 — offline, pred nasadením)
+
+Základ: Wave 0 `5b377907e7624d69e6031f7f9f26220c5308bc7f`. Všetky zmeny ostávajú izolované na vetve
+`feat/nike-v2-acquisition` v `/tmp/surebet-ws-nike`; produkcia na `proxmox2` sa v tejto vlne nemenila.
+
+- **Paralelný worker pool (`tools/bet365-cdp/nike.mjs`):** `priorityDetails()` využíva spoločný
+  `createWorkerPool` z Wave 0 (`pool.mjs`) s Little's Law dimenzovaním (`detailWorkers()` v rozsahu `1..8`
+  podľa `ewmaRtt × rate`). Všetky workery zdieľajú jeden `AdaptiveRate.pace()` v `get()`, takže súbežnosť
+  nikdy neprekročí rozpočet, nepredbehne backoff ani neodošle duplicitný in-flight detail. Technický strop
+  zberača pre `nike` je `20 req/s` (operátorom deklarovaný strop v `source_budgets.json`, nie predvolená
+  štartovacia hodnota; podtriedy `doxx`/`fortuna` ostávajú na `10 req/s`).
+- **Optimalizácia zoznamov (`boxes/search/portal`):** predvolený režim `nike_list_mode: 'optimized'` používa
+  bez-dátumové dopyty (`date=`, upload `&scope=all`) a dynamické zoskupovanie jednostránkových športov do
+  multi-`menu=` skupín po 6 (`MULTI_MENU_GROUP_SIZE=6`). Pri `cap` alebo chybe sa kategória automaticky
+  prepne na `date=` fallback (`DATE_FALLBACK_TTL_SEC=1800 s`) a každý 10. prechod je autoritatívny dátumový
+  (`AUTHORITATIVE_DATE_EVERY=10`). `cdp_source.py` vyhodnocuje `_settle()` fail-closed pre dátumové aj
+  bez-dátumové reťazce a koreňový slug rieši z `sportId` katalógu.
+- **Úspora 1-trhových detailov a oddelenie neúplných detailov:** `cdp_source._single_market_list_ok()` označí
+  zápas ako `single_ok=True` len pri `declared_markets == 1`, úplnom overenom detaile, čerstvom potvrdení zo
+  zoznamu a periodickej kontrole každých 900 s. Opakovane neúplné detaily (`incomplete_count > 0`) idú do
+  vlastnej linky s exponenciálnym backoffom (`60..600 s`) a nevyžierajú rezervu linky `first` pre nové zápasy.
+  `plan.detail` ostáva spätne kompatibilný: `[id, target, prior, start, due_keys, detail_at, incomplete_count, single_ok]`.
+- **Horizontové plánovanie, overlap a cielené overenie:** `nextPriority()` používa `age / goal(horizon)`
+  (`HORIZON_GOALS`: `<1h 30s`, `1–6h 60s`, `6–24h 120s`, `>24h 180s`, pozadie `240s`), konzumuje
+  `plan.overlap` cez `overlap.mjs` (`overlapSnapshot`/`priorityScore`), reportuje `missedDeadlines` a ponúka
+  `verifyFixture(item)` + `attachVerifyPoller(api)` pre C4 cielené obnovenie cez spoločné pacing.
+- **Jednotná politika čerstvosti (TTL):** `mapping.effective_max_age(policy)` a `cdp_source._ttl()` delegujú
+  na `surebet.ingestion.freshness.PrematchFreshnessPolicy` (`120 s` v režime `legacy`, `300 s` v `unified_300s`).
+  `nike.mjs` rešpektuje rovnakú politiku cez `candidateTtlSec` (`nike_candidate_ttl_sec` / `freshness_mode`).
+- **Defenzívna validácia trhov:** `mapping.py` číta `validationRules.minMultiple` do `Market.extra["min_multiple"]`
+  (bridge odmietne `> 1` ako `combo_only`), zamknuté bunky s `odds > 1` sú vždy `offered=False`, pri čiastočne
+  zamknutých bunkách 1X2/DC sa príslušná strana suspenduje (`dc_recalc_locked=True`), a pri rozpore 1X2↔DC s
+  časovým posunom `> 30 s` (`tol = 0,04`) sa staršia polovica suspenduje (`dc_1x2_contradiction=True`).
+- **SRL výnimka, e-športy, review a deep-linky:** `is_srl_event()` odfiltruje SRL zápasy pred plánovaním
+  (v 1 049 produkčných zápasoch z 1. 12. 2026 bolo nájdených 0 SRL); 8 e-športových slugov sa zachováva pod
+  `sport="esports"` a `extra["esport_game"]`. `status()["market_review"]` vracia agregované neklasifikované
+  typy (`market_review_evidence()`). `NikeAdapter.deep_link_capabilities()` vracia `NIKE_DEEP_LINK_CAPABILITIES`
+  (`event_url=True` len pri validnej URL v povolenej doméne `www.nike.sk`/`nike.sk`, nikdy generický root;
+  `market_url=False`, `selection_url=False`, `prefill_betslip=False`).
+- **Požiadavky na zmeny pre Shared Core (mimo vlastníctva Wave 1):**
+  1. **CR-1 (`tools/bet365-cdp/main.mjs:360`):** v `nikeLoop()` odovzdať `api` helper do `nike.attachVerifyPoller(api)`,
+     aby sa C4 cielené obnovenie (`createVerifyPoller`) spúšťalo automaticky v produkčnej slučke.
+  2. **CR-2 (`tools/bet365-cdp/blocked.mjs`):** `reportBlocked()` v súčasnosti konvertuje `status` na reťazec,
+     kým existujúce testy (`test-flush.mjs:197`, `test-nike.mjs:261`) očakávajú numerický `status`. Zjednotiť
+     typ pred centrálnym napojením `reportBlocked()`.
+  3. **CR-3 (spoločný proxy transport):** `nike.mjs` beží cez CDP kartu prehliadača; prípadná per-bookmaker
+     proxy konfigurácia musí byť riešená na úrovni spúšťania Chrome profilu (Shared Core / systemd).

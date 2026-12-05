@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
-import {NikeCollector, trimNike, listPath, detailPath, days, fetchExpression, menuSlugs, cataloguePath, PAGE_LIMIT,
-  MAX_PAGES, MENUS, PRE_MAX_AGE, NIKE_ORIGIN} from './nike.mjs';
+import {NikeCollector, trimNike, listPath, listMultiPath, detailPath, days, fetchExpression, menuSlugs, cataloguePath, PAGE_LIMIT,
+  MAX_PAGES, MENUS, PRE_MAX_AGE, UNIFIED_MAX_AGE, NIKE_ORIGIN} from './nike.mjs';
 
 // Katalóg menu z reálneho záznamu (HAR 18. 11. 2026, vetva feat/nike-ingestion): init-data/portal má tvar
 // {menu: {items: [{slug, sportId, items: [...]}, …]}}. Bez siete; slúži len na tvar, nie na kurzy.
@@ -15,7 +15,7 @@ function world(handler, extra = {}) {
   const w = {t: 1000, sent: [], calls: [], saved: null, plan: {at: 1000, wanted: {nike: []}, hot: {nike: []}}};
   w.d = {now: () => w.t, sleep: ms => new Promise(resolve => setImmediate(() => { w.t += ms / 1000; resolve(); })),
     upload: async item => { w.sent.push(item); }, plan: () => w.plan, say: () => {},
-    cfg: {nike_rps: 5, nike_round_sec: 20, ...extra.cfg}, load: () => extra.state || {}, save: o => { w.saved = o; },
+    cfg: {nike_rps: 5, nike_round_sec: 20, nike_list_mode: 'date', ...extra.cfg}, load: () => extra.state || {}, save: o => { w.saved = o; },
     evalAsync: async expr => {
       const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
       w.calls.push({path, t: w.t});
@@ -212,7 +212,7 @@ w.plan.at = w.t - 100; w.t += 7; await c.hotOnce(); assert.equal(w.calls.length,
   c.adaptive.last = at;
   await c.details();
   assert.deepEqual(w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId')), ['kept']);
-  assert.deepEqual(c.lanes, {fair: 1, first: 0, useful: 0}, 'zrušenie nespotrebuje rezervovaný slot');
+  assert.deepEqual(c.lanes, {fair: 1, first: 0, useful: 0, incomplete: 0}, 'zrušenie nespotrebuje rezervovaný slot');
 }
 
 // adaptívne tempo: obnova (detail) vs objavovanie (zoznam, katalóg) a platný tvar odpovede
@@ -446,9 +446,9 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     const cb = new NikeCollector(wb.d);
     assert.equal(cb.adaptive.hard, 3, 'explicitné povolenie oreže technický strop transportu');
     const wc = world(() => 404, {cfg: {nike_rps: 1, nike_hard_max_rps: 12}});
-    assert.equal(new NikeCollector(wc.d).adaptive.hard, 10, 'bez technického kľúča platí deklarovaných 10/s');
+    assert.equal(new NikeCollector(wc.d).adaptive.hard, 12, 'povolenie do technického stropu 20/s platí celé (Wave 0 source_budgets)');
     const wd = world(() => 404, {cfg: {nike_rps: 1, nike_technical_max_rps: 50, nike_hard_max_rps: 30}});
-    assert.equal(new NikeCollector(wd.d).adaptive.hard, 10, 'technický strop sa nedá zdvihnúť nad 10 konfiguráciou');
+    assert.equal(new NikeCollector(wd.d).adaptive.hard, 20, 'technický strop sa nedá zdvihnúť nad 20 konfiguráciou');
     const we = world(() => 404, {cfg: {nike_rps: 1, nike_hard_max_rps: 5}});
     assert.equal(new NikeCollector(we.d).adaptive.hard, 5, 'povolenie pod technickým stropom platí celé');
   }
@@ -487,4 +487,185 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     assert.ok(cc.blocked(), 'pauza prežije reštart');
   }
 }
-console.log('nike: všetky testy prešli ✅');
+// -----------------------------------------------------------------------------------------------
+// Wave 1 (Nike v2): paralelný worker pool, optimalizovaný no-date/multi-menu zoznam,
+// singleOk (betCount<=1), oddelenie neúplných detailov, horizon/overlap plánovanie,
+// unified 300s TTL, central config a cielený publish-verify hook (C4).
+{
+  // 1) Paralelný pool (pool.mjs) pri 200 ms latencii a nike_rps=8: saturuje tempo bez násobenia stropu, bez duplikátov
+  let inFlight = 0, maxInFlight = 0;
+  const w = world(async (path, ww) => {
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(r => setImmediate(() => { ww.t += 0.2; r(); }));
+    inFlight--;
+    return page(1, false, 0);
+  }, {cfg: {nike_rps: 8, nike_hard_max_rps: 8, nike_workers: 4, nike_list_mode: 'optimized'}});
+  const at = w.t;
+  w.plan.detail = {nike: Array.from({length: 24}, (_, i) => [`ev${i}`, at - 100, 1, at + 1800 + i, 5, at - 200, 0, 0])};
+  const c = new NikeCollector(w.d);
+  await c.details();
+  const ids = w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  assert.equal(ids.length, 24, 'všetkých 24 detailov dokončených');
+  assert.equal(new Set(ids).size, 24, 'žiadne duplicitné in-flight požiadavky');
+  assert.ok(maxInFlight >= 2 && maxInFlight <= 4, `paralelný pool využil ${maxInFlight} workerov (strop 4)`);
+  const gaps = w.calls.slice(1).map((x, i) => x.t - w.calls[i].t);
+  assert.ok(gaps.every(g => g >= 0.124), 'zdieľaný AdaptiveRate.pace() nepovolí násobenie stropu 8/s');
+  assert.equal(c.state().worker_pool.worker_limit, 4);
+  assert.ok(c.state().rtt_ms.p50 >= 150, 'RTT telemetria meria latenciu');
+}
+
+{
+  // 2) Paralelný pool + okamžitá brzda pri 429: rozbehnuté odpovede po zákaze sa nenahrajú
+  let n = 0;
+  const w = world(async () => (++n === 2 ? 429 : page(1, false, 0)),
+    {cfg: {nike_rps: 8, nike_hard_max_rps: 8, nike_workers: 4}});
+  const at = w.t;
+  w.plan.detail = {nike: Array.from({length: 20}, (_, i) => [`blk${i}`, at - 100, 1, at + 1800 + i, 5, at - 200, 0, 0])};
+  const c = new NikeCollector(w.d);
+  await c.details();
+  assert.ok(c.blocked(), '429 okamžite zablokuje všetky workery');
+  assert.ok(w.calls.length < 10, 'zber zastavil bez dobehnutia dávky: ' + w.calls.length);
+}
+
+{
+  // 3) Optimalizovaný no-date zoznam + dynamické zlučovanie malých kategórií + fail-closed fallback na date=
+  const cat = catOf([['/futbal', 1], ['/hokej', 3], ['/tenis', 5], ['/sipky', 90], ['/golf', 92], ['/sach', 95]]);
+  const w = world(path => {
+    if (/init-data\/portal/.test(path)) return cat;
+    if (/menu=%2Ffutbal/.test(path) && /order=&/.test(path)) return page(50, true, 50);
+    if (/menu=%2Ffutbal/.test(path)) return page(10, false, 60);
+    return page(1, false, 0);
+  }, {cfg: {nike_rps: 5, nike_list_mode: 'optimized', nike_authoritative_every: 4}});
+  const c = new NikeCollector(w.d);
+  // Kolo 1 (učenie): bez date=, 6 športov + 1 extra strana futbalu = 7 strán (oproti 6×2+2 = 14 v date režime)
+  await c.lists();
+  const pass1 = w.sent.filter(x => /search\/portal/.test(x.url));
+  assert.equal(pass1.length, 7, 'Pass 1 no-date: 6 športov + 2. strana futbalu');
+  assert.ok(pass1.every(x => /date=&/.test(x.url) && /&scope=all&/.test(x.url)), 'upload nesie scope=all, date=');
+  assert.ok(w.calls.every(x => !/scope=/.test(x.path)), 'scope=all nejde do požiadavky na Niké');
+  // Kolo 2 (dynamické zlučovanie): 5 malých (<=1 strana) sa zlúči do 1 multi-menu reťazca + futbal ostane sám -> 3 strany!
+  const before2 = w.sent.length;
+  await c.lists();
+  const pass2 = w.sent.slice(before2).filter(x => /search\/portal/.test(x.url));
+  assert.equal(pass2.length, 3, 'Pass 2 multi-menu: futbal (2 strany) + 1 zlúčená skupina 5 malých športov = 3 strany');
+  assert.ok(pass2.some(x => (x.url.match(/menu=/g) || []).length === 5), '5 malých športov v jednom multi-menu reťazci');
+  // Kolo 3 a 4: 4. prechod vynúti periodický autoritatívny date-partitioned check
+  await c.lists();
+  const before4 = w.sent.length;
+  while (c.pass) await c.lists();
+  await c.lists();
+  const pass4 = w.sent.slice(before4).filter(x => /search\/portal/.test(x.url));
+  assert.ok(pass4.some(x => /date=\d{4}-\d{2}-\d{2}/.test(x.url)), 'každý N-tý prechod robí autoritatívny date= check');
+  assert.ok(listMultiPath(['%2Fsipky', '%2Fgolf'], '').includes('menu=%2Fsipky&menu=%2Fgolf'));
+
+  // Fail-closed fallback: ak bez-date reťazec narazí na cap/chybu, kategória v ďalšom kole prejde na date=
+  const wfb = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1]])
+    : /date=&/.test(path) ? 500 : page(1, false, 0),
+    {cfg: {nike_rps: 5, nike_list_mode: 'optimized', nike_authoritative_every: 0}});
+  const cfb = new NikeCollector(wfb.d);
+  await cfb.lists();
+  assert.equal(cfb.stat.cut, 1);
+  await cfb.lists();
+  assert.ok(wfb.calls.some(x => /date=\d{4}-\d{2}-\d{2}/.test(x.path)), 'po chybe bez-date sa kategória bezpečne vráti na date=');
+}
+
+{
+  // 4) singleOk (betCount<=1): preskočí redundantný detail pred targetom, obnoví pri periodickej kontrole
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_list_mode: 'optimized'}});
+  const at = w.t;
+  w.plan.detail = {nike: [
+    ['single_fresh', at + 800, 1, at + 3600, 0, at - 60, 0, 1],
+    ['single_verify', at - 1, 1, at + 3600, 1, at - 901, 0, 1],
+    ['multi_due', at - 30, 1, at + 3600, 5, at - 150, 0, 0],
+  ]};
+  const c = new NikeCollector(w.d);
+  await c.details();
+  const ids = w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  assert.ok(!ids.includes('single_fresh'), 'čerstvý 1-trhový zápas potvrdený zoznamom preskočí detail');
+  assert.ok(ids.includes('single_verify'), 'po uplynutí periodického intervalu sa 1-trhový zápas overí');
+  assert.ok(ids.includes('multi_due'), 'viactrhový zápas sa obnoví normálne');
+  assert.ok(c.stat.singleSkipped >= 1);
+}
+
+{
+  // 5) Oddelenie naozaj nových zápasov od opakovane neúplných detailov (incompleteCount > 0)
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 1, nike_workers: 1}});
+  const at = w.t;
+  // 5 opakovane neúplných s čerstvým pokusom (backoff 120 s) + 3 naozaj nové zápasy
+  const incomplete = Array.from({length: 5}, (_, i) => [`inc${i}`, 0, 1, at + 1800 + i, null, at - 30, 2, 0]);
+  const brandNew = Array.from({length: 3}, (_, i) => [`new${i}`, 0, 0, at + 7200 + i, null, 0, 0, 0]);
+  w.plan.detail = {nike: [...incomplete, ...brandNew]};
+  const c = new NikeCollector(w.d);
+  await c.details();
+  const ids = w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  assert.deepEqual(new Set(ids), new Set(['new0', 'new1', 'new2']), 'opakovane neúplné nesmú vyžrať rezervu pre nové zápasy');
+  // Po uplynutí backoffu (120 s) sa neúplný znova skúsi v samostatnej vetve
+  w.t += 130;
+  w.calls.length = 0;
+  w.plan.detail = {nike: [['inc0', 0, 1, at + 1800, null, at - 30, 2, 0]]};
+  await c.details();
+  assert.equal(w.calls.length, 1, 'po uplynutí exponenciálneho backoffu sa neúplný detail znova skúsi');
+  assert.equal(c.stat.incompleteRetries, 1);
+}
+
+{
+  // 6) Horizon-aware age/goal(horizon) + Wave 0 overlap boost (overlap.mjs):
+  // čerstvý blízky zápas nehladuje starý vzdialený; active_arb z plan.overlap dostane prednosť
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_workers: 1}});
+  const at = w.t;
+  w.plan.overlap = {
+    nike: {
+      signal_version: 1, stale: false,
+      fixtures: {far_arb: {active_arb: true, bookmaker_count: 3, confidence: 'verified'}},
+    },
+  };
+  w.plan.detail = {nike: [
+    ['near_fresh', at + 40, 1, at + 1200, 10, at - 20, 0, 0],     // vek 20s / cieľ 30s = 0.67
+    ['far_stale', at - 100, 1, at + 36000, 6, at - 250, 0, 0],   // vek 250s / cieľ 120s = 2.08
+    ['far_arb', at - 10, 1, at + 36000, 6, at - 120, 0, 0],      // active_arb boost
+  ]};
+  const c = new NikeCollector(w.d);
+  c.turn = 2; // useful slot
+  const pick1 = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(pick1[0].id, 'far_arb', 'active_arb z overlap.mjs vyhrá nad ostatnými');
+  const pick2 = c.nextPriority(c.rows(), at, new Set(['far_arb']));
+  assert.equal(pick2[0].id, 'far_stale', 'starý vzdialený (age/goal=2.08) predbehne už čerstvý blízky (age/goal=0.67)');
+  assert.ok(c.stat.missedDeadlines >= 1, 'missed_deadlines hlásené');
+}
+
+{
+  // 7) Cielený publish-verify hook (C4): fresh_enough, force_fresh, timeout, blocked, createVerifyPoller
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, freshness_mode: 'unified_300s'}});
+  const c = new NikeCollector(w.d);
+  assert.equal(c.candidateTtlSec, UNIFIED_MAX_AGE, 'unified_300s nastaví TTL 300 s');
+  const r1 = await c.verifyFixture({fixture_id: 'v1', force_fresh: true, deadline_at: w.t + 10});
+  assert.equal(r1.ok, true); assert.equal(r1.status, 'refreshed');
+  const callsBefore = w.calls.length;
+  const r2 = await c.verifyFixture({fixture_id: 'v1', force_fresh: false, max_confirmed_age_sec: 15, deadline_at: w.t + 10});
+  assert.equal(r2.ok, true); assert.equal(r2.status, 'fresh_enough');
+  assert.equal(w.calls.length, callsBefore, 'čerstvé potvrdenie nevyvolá zbytočnú požiadavku');
+  const r3 = await c.verifyFixture({fixture_id: 'v2', force_fresh: true, deadline_at: w.t - 1});
+  assert.equal(r3.ok, false); assert.equal(r3.status, 'timeout');
+  // Poller integrácia s mock gateway API (Wave 0 createVerifyPoller: fetch-style api(path, opts) + pollOnce())
+  const reported = [];
+  const poller = c.attachVerifyPoller(async (path, opts) => {
+    if (path.includes('ingest-verify-result')) {
+      reported.push({path, body: JSON.parse(opts.body)});
+      return {ok: true, text: async () => '{"ok":true}'};
+    }
+    return {ok: true, text: async () => JSON.stringify({
+      by_site: {nike: [{request_id: 'req1', site: 'nike', fixture_id: 'v3', force_fresh: true, deadline_at: w.t + 10}]},
+    })};
+  });
+  const res = await poller.pollOnce();
+  assert.equal(res.handled, 1);
+  assert.equal(reported.length, 1);
+  assert.equal(reported[0].body.request_id, 'req1');
+  assert.equal(reported[0].body.ok, true);
+  // Zablokovaný zdroj nikdy neposiela verify request
+  w.plan.disabled = ['nike'];
+  const r4 = await c.verifyFixture({fixture_id: 'v4', force_fresh: true, deadline_at: w.t + 10});
+  assert.equal(r4.ok, false); assert.equal(r4.status, 'source_unavailable');
+}
+
+console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2)');

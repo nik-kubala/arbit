@@ -69,7 +69,7 @@ def test_recordings():
                       "1019828044": (27, 99), "1015894699": (95, 274)}, counts
     classified = {m.type_id for fx in fixtures for m in fx.markets if m.semantics is not None}
     assert classified == {"361", "374", "223", "122", "627", "657", "658", "3675", "507", "508", "623",
-                          "624", "4393", "4396", "4395", "4397", "458", "109"}, classified
+                          "624", "4393", "4396", "4395", "4397", "458", "109", "168", "169"}, classified
     assert all(m.semantics is None or m.note is None for fx in fixtures for m in fx.markets)
     # promo box (superchance) je prezentácia: nesie CELÝ zoznam trhov zápasu (92 = betCount), takže jeho
     # bežné trhy sa klasifikujú; variant dokazuje až pole betu (Superšanca má extras SUPER_CHANCE)
@@ -1014,15 +1014,21 @@ def test_catalogue_keeps_detail_captured_during_pass_before_first_page():
 
 
 def test_unknown_sport_collected():
-    """Menu mimo mapovania (napr. nová esport hra) sa zbiera: sport=None, trhy bez sémantiky."""
+    """Menu mimo mapovania (napr. neznámy šport / nová esport hra) sa zbiera: sport=None, trhy bez sémantiky."""
     src = CaptureSource(clock=lambda: AT)
     data = load()["details"][0]
-    assert src.accept(page(data, menu="%2Fleague-of-legends", pid="1000", end="done")) is None
+    assert src.accept(page(data, menu="%2Fnova-esport-hra", pid="1000", end="done")) is None
     (batch,) = src.collect()
     fx = batch.fixtures[0]
-    assert fx.sport is None and fx.extra["sports_slug"] == "/league-of-legends"
+    assert fx.sport is None and fx.extra["sports_slug"] == "/nova-esport-hra"
     assert fx.markets and all(m.semantics is None for m in fx.markets)
     assert src.status()["menus_listed"] == 1
+    # Overenie namapovanej esport hry (/league-of-legends): sport='esports', esport_game='lol', trhy bez sémantiky
+    src_lol = CaptureSource(clock=lambda: AT)
+    assert src_lol.accept(page(data, menu="%2Fleague-of-legends", pid="1001", end="done")) is None
+    fx_lol = src_lol.collect()[0].fixtures[0]
+    assert fx_lol.sport == "esports" and fx_lol.extra["esport_game"] == "lol"
+    assert fx_lol.markets and all(m.semantics is None for m in fx_lol.markets)
 
 # ------------------------------------------------- polčasy, góly tímu, celé čiary a falošné dvojice
 
@@ -1186,11 +1192,11 @@ def test_extra_sports_classified_positives_and_engine_keys():
     from ...ingestion.semantics import engine_market
     sems, fixtures = _extra_semantics()
     by_sport = Counter(fx.sport for fx in fixtures for m in fx.markets if m.semantics is not None)
-    # rekonštrukcia pravidiel nad záznamom: 24 hokejových typov (vrátane 3142 z iného zápasu) + 4 dvojtipy,
-    # 11 hádzaných + 3 dvojtipy, basketbal bez neistých 2H/Q4, volejbal len víťazi a víťazi setov
+    # rekonštrukcia pravidiel nad záznamom: 24 hokejových typov + 4 dvojtipy, 11 hádzaných + 3 dvojtipy,
+    # basketbal bez neistých 2H/Q4, volejbal víťazi + 1. set body/handicap (230/3140 imúnne voči zlatému setu)
     assert by_sport == {"icehockey": 28, "handball": 14, "basketball": 18,
-                        "tennis": 11, "volleyball": 4, "tabletennis": 1}, by_sport
-    assert sum(by_sport.values()) == 76
+                        "tennis": 11, "volleyball": 6, "tabletennis": 1}, by_sport
+    assert sum(by_sport.values()) == 78
     # kľúčové rozdiely rozsahu/jednotky/obdobia (RT vs do rozhodnutia je jadro zadania)
     assert sems[("icehockey", "363", "967010023")].scope == "regulation"
     assert sems[("icehockey", "324", "967010020")].scope == "overtime"
@@ -1238,6 +1244,8 @@ def test_extra_sports_classified_positives_and_engine_keys():
     assert key_of("handball", "200", "966619138/double") == "1h_dc"
     assert key_of("volleyball", "366", "967381776") == "h2h"
     assert key_of("volleyball", "217", "967381774") == "set1_h2h"
+    assert any(engine_market("volleyball", sem)[0] == "set1_pts_totals_44.5" for (sp, tid, _), sem in sems.items() if (sp, tid) == ("volleyball", "230"))
+    assert any(engine_market("volleyball", sem)[0] == "set1_pts_ah_+2.5" for (sp, tid, _), sem in sems.items() if (sp, tid) == ("volleyball", "3140"))
     assert key_of("tabletennis", "2782", "967577581") == "h2h"
     # každý klasifikovaný význam má kľúč scannera (žiadny engine_unsupported)
     for (sport, tid, mid), sem in sems.items():
@@ -1296,8 +1304,8 @@ def test_extra_sports_raw_partition_and_ambiguity_counts():
     assert len(ot_note) == 4 and all(m.semantics is None for m in ot_note)
     assert sum(len(m.selections) for m in ot_note) == 14, "2× 5 výberov (výsledok) + 2× 2 výbery (totál)"
     golden = [m for fx2 in fixtures for m in fx2.markets if "zlatého setu" in (m.note or "")]
-    assert sorted({m.type_id for m in golden}) == ["228", "229", "230", "3140", "4289", "5492"]
-    assert len(golden) == 6 and all(m.semantics is None for m in golden)
+    assert sorted({m.type_id for m in golden}) == ["228", "229", "4289", "5492"]
+    assert len(golden) == 4 and all(m.semantics is None for m in golden)
     # 2510 (totál do rozhodnutia hokej) v offline zázname nie je; ak by bol, sémantiku mať nesmie
     assert not any(m.type_id == "2510" and m.semantics is not None for fx2 in fixtures for m in fx2.markets)
     # žiadny neklasifikovaný trh nemá vyplnené roly (žiadny prenášaný význam bez dôkazu)
@@ -1475,6 +1483,268 @@ def test_extra_sports_merge_never_crosses_scope_conflict():
         sum(1 for m in fxs.markets if m.semantics is not None)
 
 
+def test_wave1_unified_ttl_and_freshness_policy():
+    """Wave 0 PrematchFreshnessPolicy: legacy (120 s) vs unified_300s (300 s) bez duplicitnej autority."""
+    from surebet.ingestion.freshness import PrematchFreshnessPolicy
+    legacy_pol = PrematchFreshnessPolicy(mode="legacy")
+    unified_pol = PrematchFreshnessPolicy(mode="unified_300s")
+    src_leg = CaptureSource(clock=lambda: AT, freshness_policy=legacy_pol)
+    src_uni = CaptureSource(clock=lambda: AT, freshness_policy=unified_pol)
+    for item in upload_items(AT):
+        assert src_leg.accept(item) is None
+        assert src_uni.accept(item) is None
+    fx_leg = src_leg.collect()[0].fixtures
+    fx_uni = src_uni.collect()[0].fixtures
+    assert all(fx.max_age == 120.0 for fx in fx_leg)
+    assert all(fx.max_age == 300.0 for fx in fx_uni)
+    assert all(m.max_age is None or m.max_age == 300.0 for fx in fx_uni for m in fx.markets)
+    # O 200 s neskôr: v legacy sú overdue (120 s TTL), v unified_300s ešte platné (300 s kandidátske okno)
+    p_leg = src_leg.plan(AT + 200, ())
+    p_uni = src_uni.plan(AT + 200, ())
+    assert p_leg["overdue"] == len(fx_leg) and p_leg["candidate_ttl_sec"] == 120.0
+    assert p_uni["overdue"] == 0 and p_uni["candidate_ttl_sec"] == 300.0
+    assert src_uni.status()["freshness_mode"] == "unified_300s"
+
+
+def _sel(tip: str, name: str, odds: float, *, locked: bool = False, enabled: bool = True) -> dict:
+    return {"type": "selection", "tip": tip, "name": name, "odds": odds, "locked": locked, "enabled": enabled}
+
+
+def test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2():
+    """Ochrany: validationRules.minMultiple>1, locked bunka s kurzom>1, 1X2/DC prepočet a rozpor."""
+    from surebet.bookmakers.nike.mapping import merge_catalogue
+    from surebet.ingestion.bridge import export
+    from surebet.ingestion.contract import SUSPENDED
+    exp = datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat()
+    ev = {"sportEventId": "9001", "sportId": 1, "matchTemplate": "H2H", "participants": ["Slovan", "Trnava"],
+          "expiration": exp, "isLive": False, "betCount": 3, "tournamentName": "Liga"}
+    bet_combo = {
+        "betId": "b_combo", "marketId": 627, "sportEventId": "9001", "header": "Stávka bez remízy",
+        "bettingState": "RUNNING", "validationRules": {"minMultiple": 3},
+        "selectionGrid": [[_sel("49", "Slovan", 1.85), _sel("50", "Trnava", 2.05)]],
+    }
+    bet_locked = {
+        "betId": "b_lock", "marketId": 122, "sportEventId": "9001", "header": "Obaja dajú gól",
+        "bettingState": "RUNNING",
+        "selectionGrid": [[_sel("49", "áno", 1.85, locked=True), _sel("50", "nie", 1.95)]],
+    }
+    bet_1x2_recalc = {
+        "betId": "b_dc", "marketId": 361, "sportEventId": "9001", "header": "Zápas",
+        "bettingState": "RUNNING",
+        "selectionGrid": [[_sel("49", "Slovan", 2.0), _sel("88", "remíza", 3.5), _sel("50", "Trnava", 3.6),
+                           _sel("52", "1X", 1.3, locked=True), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]],
+    }
+    fx = prematch_fixture(ev, [bet_combo, bet_locked, bet_1x2_recalc], AT, "/futbal", complete=True)
+    m_combo = next(m for m in fx.markets if m.id == "b_combo")
+    assert m_combo.extra["min_multiple"] == 3
+    m_lock = next(m for m in fx.markets if m.id == "b_lock")
+    assert m_lock.selections[0].offered is False and m_lock.selections[0].price == 1.85
+    m_dc = next(m for m in fx.markets if m.id == "b_dc/double")
+    assert m_dc.status == SUSPENDED and m_dc.extra.get("dc_recalc_locked") is True
+    # Bridge musí vyradiť combo-only trh (`min_multiple > 1`)
+    from surebet.ingestion.contract import Batch, Health, SNAPSHOT
+    store = OddsStore(clock=lambda: AT + 5)
+    store.apply(Batch("NikeSK", "prematch", "e1", 1, SNAPSHOT, AT, Health(True, "connected"), fixtures=(fx,)))
+    events, rep = export(store, "NikeSK", False, AT + 5)
+    assert rep.market_rejections["combo_only"] >= 1
+    # 1X2 vs DC štrukturálny rozpor cez >30 s časový posun v merge_catalogue: staršia polovica sa pozastaví
+    b_base = {
+        "betId": "b_pair", "marketId": 361, "sportEventId": "9001", "header": "Zápas", "bettingState": "RUNNING",
+        "selectionGrid": [[_sel("49", "Slovan", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Trnava", 3.6),
+                           _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]],
+    }
+    fx_old = prematch_fixture(ev, [b_base], AT, "/futbal", complete=True)
+    # Simuluj novšiu 1X2 so zmeneným kurzom 1=1.40, X=4.50 (impl. 1X ≈ 1.07), kým stará DC ostala na 1X=1.30 (>0.04 rozdiel)
+    b_new_only_1x2 = {
+        "betId": "b_pair", "marketId": 361, "sportEventId": "9001", "header": "Zápas", "bettingState": "RUNNING",
+        "selectionGrid": [[_sel("49", "Slovan", 1.40), _sel("88", "remíza", 4.50), _sel("50", "Trnava", 7.50)]],
+    }
+    fx_new = prematch_fixture(ev, [b_new_only_1x2], AT + 45, "/futbal", complete=False, classify=False)
+    merged = merge_catalogue(fx_old.markets, fx_new.markets)
+    m_main = next(m for m in merged if m.id == "b_pair")
+    m_dbl = next(m for m in merged if m.id == "b_pair/double")
+    assert m_main.status != SUSPENDED and m_dbl.status == SUSPENDED and m_dbl.extra.get("dc_1x2_contradiction") is True
+
+
+def test_wave1_expanded_classification_and_review_evidence():
+    """Overenie nových klasifikácií (futbal 168/169, hokej 3184/4131/4132, basket DNB, hádzaná DNB,
+    volejbal 1. set body 230/3140) a neklasifikovaných nejednoznačných typov v review evidencii."""
+    from surebet.bookmakers.nike.mapping import market_review_evidence
+    # Hokej P1/P2/P3 BTTS + nejednoznačný SO totál (2510)
+    exp = datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat()
+    ev_hk = {"sportEventId": "8100", "sportId": 3, "matchTemplate": "H2H", "participants": ["Slovan", "Košice"],
+             "expiration": exp, "isLive": False, "betCount": 4, "tournamentName": "Tipos"}
+    hk_bets = [
+        {"betId": "h1", "marketId": 3184, "sportEventId": "8100", "header": "Obaja dajú gól v 1.tretine",
+         "selectionGrid": [[_sel("49", "áno", 2.4), _sel("50", "nie", 1.5)]]},
+        {"betId": "h2", "marketId": 4131, "sportEventId": "8100", "header": "Obaja dajú gól v 2.tretine",
+         "selectionGrid": [[_sel("49", "áno", 2.3), _sel("50", "nie", 1.55)]]},
+        {"betId": "h3", "marketId": 4132, "sportEventId": "8100", "header": "Obaja dajú gól v 3.tretine",
+         "selectionGrid": [[_sel("49", "áno", 2.2), _sel("50", "nie", 1.6)]]},
+        # Nejednoznačný OT/SO totál 2510 ostáva neklasifikovaný a objaví sa v review evidencii
+        {"betId": "h4", "marketId": 2510, "sportEventId": "8100", "header": "Počet gólov do rozhodnutia",
+         "betParams": ["5.5"],
+         "selectionGrid": [[_sel("49", "menej ako 5.5", 1.85), _sel("50", "viac ako 5.5", 1.95)]]},
+    ]
+    fx_hk = prematch_fixture(ev_hk, hk_bets, AT, "/hokej", complete=True)
+    by_id = {m.id: m for m in fx_hk.markets}
+    assert by_id["h1"].semantics.family == "btts" and by_id["h1"].semantics.period == "period1"
+    assert by_id["h2"].semantics.family == "btts" and by_id["h2"].semantics.period == "period2"
+    assert by_id["h3"].semantics.family == "btts" and by_id["h3"].semantics.period == "period3"
+    assert by_id["h4"].semantics is None and "nájazdov" in (by_id["h4"].note or "")
+    # Basketbal DNB (FT/1H/Q1) + nejednoznačný 2H OT (174)
+    ev_bk = {"sportEventId": "8101", "sportId": 5, "matchTemplate": "H2H", "participants": ["Lakers", "Celtics"],
+             "expiration": exp, "isLive": False, "betCount": 4, "tournamentName": "NBA"}
+    bk_bets = [
+        {"betId": "b1", "marketId": 10321, "sportEventId": "8101", "header": "Stávka bez remízy",
+         "selectionGrid": [[_sel("49", "Lakers", 1.8), _sel("50", "Celtics", 2.0)]]},
+        {"betId": "b2", "marketId": 656, "sportEventId": "8101", "header": "Bez remízy 1.polčas",
+         "selectionGrid": [[_sel("49", "Lakers", 1.9), _sel("50", "Celtics", 1.9)]]},
+        {"betId": "b3", "marketId": 10324, "sportEventId": "8101", "header": "1.štvrtina stávka bez remízy",
+         "selectionGrid": [[_sel("49", "Lakers", 1.85), _sel("50", "Celtics", 1.95)]]},
+        {"betId": "b4", "marketId": 174, "sportEventId": "8101", "header": "2. polčas",
+         "selectionGrid": [[_sel("49", "Lakers", 1.9), _sel("88", "X", 9.0), _sel("50", "Celtics", 2.1)]]},
+    ]
+    fx_bk = prematch_fixture(ev_bk, bk_bets, AT, "/basketbal", complete=True)
+    bk_by = {m.id: m for m in fx_bk.markets}
+    assert [(bk_by[k].semantics.family, bk_by[k].semantics.period) for k in ("b1", "b2", "b3")] == [
+        ("draw_no_bet", "match"), ("draw_no_bet", "half1"), ("draw_no_bet", "quarter1")]
+    assert bk_by["b4"].semantics is None and "predĺženia" in (bk_by["b4"].note or "")
+    # Hádzaná FT DNB (5241, ordinary)
+    ev_hb = {"sportEventId": "8104", "sportId": 11, "matchTemplate": "H2H", "participants": ["Karviná", "Torrelavega"],
+             "expiration": exp, "isLive": False, "betCount": 1, "tournamentName": "EHF"}
+    fx_hb = prematch_fixture(ev_hb, [
+        {"betId": "hb1", "marketId": 5241, "sportEventId": "8104", "header": "Bez remízy",
+         "selectionGrid": [[_sel("49", "Karviná", 3.4), _sel("50", "Torrelavega", 1.27)]]},
+    ], AT, "/hadzana", complete=True)
+    assert fx_hb.markets[0].semantics.family == "draw_no_bet" and fx_hb.markets[0].semantics.period == "match"
+    # Volejbal 1. set body (imúnne voči zlatému setu) vs zápasové body (ostávajú neklasifikované)
+    ev_vb = {"sportEventId": "8102", "sportId": 13, "matchTemplate": "H2H", "participants": ["Tím A", "Tím B"],
+             "expiration": exp, "isLive": False, "betCount": 3, "tournamentName": "CEV"}
+    vb_bets = [
+        {"betId": "v1", "marketId": 230, "sportEventId": "8102", "header": "počet bodov 1.set",
+         "betParams": ["45.5"],
+         "selectionGrid": [[_sel("49", "menej ako 45.5", 1.85), _sel("50", "viac ako 45.5", 1.95)]]},
+        {"betId": "v2", "marketId": 3140, "sportEventId": "8102", "header": "Prvý set - handicap body",
+         "betParams": ["-2.5"],
+         "selectionGrid": [[_sel("49", "Tím A -2.5", 1.9), _sel("50", "Tím B +2.5", 1.9)]]},
+        {"betId": "v3", "marketId": 229, "sportEventId": "8102", "header": "Počet bodov v zápase",
+         "betParams": ["180.5"],
+         "selectionGrid": [[_sel("49", "menej ako 180.5", 1.85), _sel("50", "viac ako 180.5", 1.95)]]},
+    ]
+    fx_vb = prematch_fixture(ev_vb, vb_bets, AT, "/volejbal", complete=True)
+    vby = {m.id: m for m in fx_vb.markets}
+    assert vby["v1"].semantics.family == "totals" and vby["v1"].semantics.period == "set1" and vby["v1"].semantics.line == 45.5
+    assert vby["v2"].semantics.family == "handicap" and vby["v2"].semantics.period == "set1" and vby["v2"].semantics.line == -2.5
+    assert vby["v3"].semantics is None and "zlatého setu" in (vby["v3"].note or "")
+    # Review evidence zoskupí neklasifikované trhy podľa (sport, type_id, reason)
+    review = market_review_evidence([fx_hk, fx_bk, fx_vb])
+    assert any(r["type_id"] == "2510" and r["count"] == 1 for r in review)
+    assert any(r["type_id"] == "174" and r["count"] == 1 for r in review)
+    assert any(r["type_id"] == "229" and r["count"] == 1 for r in review)
+    # Esport game tag bez falošného SRL vylúčenia
+    ev_es = {"sportEventId": "8103", "sportId": 183, "matchTemplate": "H2H", "participants": ["Navi", "FaZe"],
+             "expiration": exp, "isLive": False, "betCount": 0, "tournamentName": "ESL"}
+    fx_es = prematch_fixture(ev_es, [], AT, "/counter-strike", complete=True)
+    assert fx_es.extra.get("esport_game") == "cs2"
+
+
+def test_wave1_srl_exclusion_and_esports_preserved():
+    """SRL udalosti sa vylúčia v _list aj _detail a stiahnu zo skladu; pravý esport a reálny šport ostávajú."""
+    from surebet.bookmakers.nike.mapping import is_srl_event
+    assert is_srl_event({"isVirtual": True, "participants": ["A", "B"], "tournamentName": "Liga"}) is True
+    assert is_srl_event({"participants": ["Arsenal SRL", "Chelsea SRL"], "tournamentName": "SRL Premier"}) is True
+    assert is_srl_event({"participants": ["Navi", "FaZe"], "tournamentName": "ESL Pro League"}) is False
+    assert is_srl_event({"participants": ["Sunderland", "Leeds"], "tournamentName": "Championship"}) is False
+    src = CaptureSource(clock=lambda: AT)
+    exp = datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat()
+    srl_ev = {"sportEventId": "777", "sportId": 1, "matchTemplate": "H2H", "participants": ["Real Madrid SRL", "Barcelona SRL"],
+              "expiration": exp, "isLive": False, "betCount": 1,
+              "tournamentName": "Simulated Reality League"}
+    real_ev = {"sportEventId": "778", "sportId": 1, "matchTemplate": "H2H", "participants": ["Slovan", "Trnava"],
+               "expiration": exp, "isLive": False, "betCount": 1, "tournamentName": "Niké liga"}
+    assert src.accept({"url": LIST, "data": {"sportEvents": [srl_ev, real_ev], "bets": [], "markets": [], "boxes": [],
+                                             "hasMoreBets": False}, "captured_at": AT}) is None
+    assert src.accept({"url": "https://www.nike.sk/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=777",
+                       "data": {"sportEvents": [srl_ev], "bets": [], "markets": []}, "captured_at": AT + 1}) is None
+    batches = src.collect()
+    assert [fx.id for fx in batches[0].fixtures] == ["778"]
+    assert src.status()["filtered_srl_events_count"] == 1
+    assert src.status()["filtered_srl_events_seen"] == 2
+
+
+def test_wave1_nodate_multimenu_sweep_single_market_and_incomplete_plan():
+    """No-date (scope=all) multi-menu sweep, 1-trhový single_ok, incomplete_count a overview reconfirm telemetria."""
+    now = AT
+    src = CaptureSource(clock=lambda: now)
+    cat = {"menu": {"items": [{"slug": "/futbal", "sportId": 1}, {"slug": "/sipky", "sportId": 90}, {"slug": "/golf", "sportId": 92}]}}
+    assert src.accept({"url": "https://www.nike.sk/api-gw/nikeone/v1/init-data/portal?live=false&prematch=true",
+                       "data": cat, "captured_at": now}) is None
+    exp = datetime.fromtimestamp(now + 7200, timezone.utc).isoformat()
+    e_single = {"sportEventId": "501", "sportId": 90, "matchTemplate": "H2H", "participants": ["Littler", "Humphries"],
+                "expiration": exp, "isLive": False, "betCount": 1, "tournamentName": "PDC"}
+    e_inc = {"sportEventId": "502", "sportId": 92, "matchTemplate": "H2H", "participants": ["Scheffler", "McIlroy"],
+             "expiration": exp, "isLive": False, "betCount": 5, "tournamentName": "PGA"}
+    b_single = {"betId": "bs1", "marketId": 374, "sportEventId": "501", "header": "Víťaz zápasu", "bettingState": "RUNNING",
+                "selectionGrid": [[_sel("49", "Littler", 1.8), _sel("50", "Humphries", 2.0)]]}
+    # Multi-menu bez-date prechod (scope=all)
+    u1 = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal?date=&limit=100&live=false"
+          "&menu=%2Fsipky&menu=%2Fgolf&minutes&order=&prematch=true&results=false"
+          f"&scope=all&pass=1000&pass_started_at={now}&page=0&chains=1&end=done")
+    assert src.accept({"url": u1, "data": {"sportEvents": [e_single, e_inc], "bets": [b_single],
+                                           "markets": [], "boxes": [], "hasMoreBets": False}, "captured_at": now}) is None
+    # Úplný detail pre 501 (betCount=1) a neúplný detail pre 502 (betCount=5, 0 bets)
+    assert src.accept({"url": "https://www.nike.sk/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=501",
+                       "data": {"sportEvents": [e_single], "bets": [b_single], "markets": []}, "captured_at": now + 1}) is None
+    assert src.accept({"url": "https://www.nike.sk/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=502",
+                       "data": {"sportEvents": [e_inc], "bets": [], "markets": []}, "captured_at": now + 1}) is None
+    # Novšia stránka zoznamu obnoví cenu jediného trhu 501 -> single_ok=1 a overview_reconfirmed_markets >= 1
+    b_single2 = {**b_single, "selectionGrid": [[_sel("49", "Littler", 1.82), _sel("50", "Humphries", 1.98)]]}
+    u2 = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal?date=&limit=100&live=false"
+          "&menu=%2Fsipky&menu=%2Fgolf&minutes&order=&prematch=true&results=false"
+          f"&scope=all&pass=2000&pass_started_at={now + 40}&page=0&chains=1&end=done")
+    assert src.accept({"url": u2, "data": {"sportEvents": [e_single, e_inc], "bets": [b_single2],
+                                           "markets": [], "boxes": [], "hasMoreBets": False}, "captured_at": now + 40}) is None
+    pl = src.plan(now + 50, ())
+    by_eid = {r[0]: r for r in pl["detail"]}
+    assert by_eid["501"][7] == 1 and by_eid["501"][1] > now + 800, "1-trhový zápas potvrdený zoznamom preskočí detail"
+    assert by_eid["502"][6] == 1, "opakovane neúplný detail má incomplete_count=1"
+    assert src.status()["overview_reconfirmed_markets"] >= 1
+    # Ak 501 narastie na betCount=2 v zozname, single_ok okamžite padne na 0
+    e_single_grew = {**e_single, "betCount": 2}
+    u3 = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal?date=&limit=100&live=false"
+          "&menu=%2Fsipky&menu=%2Fgolf&minutes&order=&prematch=true&results=false"
+          f"&scope=all&pass=3000&pass_started_at={now + 60}&page=0&chains=1&end=done")
+    assert src.accept({"url": u3, "data": {"sportEvents": [e_single_grew], "bets": [b_single2],
+                                           "markets": [], "boxes": [], "hasMoreBets": False}, "captured_at": now + 60}) is None
+    # 502 zmizla z úplného scope=all prechodu -> _settle() ju korektne odstráni
+    src.collect()
+    pl2 = src.plan(now + 65, ())
+    by_eid2 = {r[0]: r for r in pl2["detail"]}
+    assert by_eid2["501"][7] == 0, "po náraste betCount na 2 sa single_ok vypne"
+    assert "502" not in by_eid2, "úplný scope=all prechod odstráni zmiznutý zápas"
+
+def test_wave1_deep_link_contract_and_adapter():
+    """Overenie NikeAdapter deep-link kontraktu: povolené domény, žiadny root fallback, prefill_betslip=False."""
+    from surebet.bookmakers.nike import INFO
+    from surebet.bookmakers.nike.adapter import NIKE_DEEP_LINK_CAPABILITIES, NikeAdapter
+    from surebet.bookmakers.nike.mapping import ALLOWED_DOMAINS, _event_url
+    from surebet.ingestion.deeplink import resolve_deep_link, validate_bookmaker_url
+    assert NIKE_DEEP_LINK_CAPABILITIES.event_link is True
+    assert NIKE_DEEP_LINK_CAPABILITIES.market_link is False
+    assert NIKE_DEEP_LINK_CAPABILITIES.prefill_betslip is False
+    assert _event_url("/futbal") == "https://www.nike.sk/tipovanie/futbal"
+    assert _event_url("") is None, "bez slugu nesmie vrátiť generickú root URL"
+    assert validate_bookmaker_url("https://www.nike.sk/tipovanie/futbal", ALLOWED_DOMAINS)[0] is True
+    assert validate_bookmaker_url("https://evil.example/tipovanie/futbal", ALLOWED_DOMAINS)[0] is False
+    assert NikeAdapter(INFO, "http://127.0.0.1:0", "").deep_link_capabilities() == NIKE_DEEP_LINK_CAPABILITIES
+    ev = {"sportEventId": "1019828022", "sportId": 1, "matchTemplate": "H2H", "participants": ["Slovan", "Trnava"],
+          "expiration": datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat(), "isLive": False, "betCount": 1, "tournamentName": "Liga"}
+    fx = prematch_fixture(ev, [], AT, "/futbal", complete=True)
+    res = resolve_deep_link(fx, "NikeSK", verified=True, capabilities=NIKE_DEEP_LINK_CAPABILITIES)
+    assert res.best_navigation_url == "https://www.nike.sk/tipovanie/futbal" and res.native_event_id == "1019828022"
+    assert res.betslip_url is None
+
 def run():
     test_recordings()
     test_recorded_identity_survives_export_and_conflict_delta()
@@ -1516,8 +1786,13 @@ def run():
     test_extra_sports_raw_partition_and_ambiguity_counts()
     test_extra_sports_partial_double_merge_and_mutations()
     test_extra_sports_merge_never_crosses_scope_conflict()
-    print("Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK; extra športy 76/91 trhov")
-
+    test_wave1_unified_ttl_and_freshness_policy()
+    test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2()
+    test_wave1_expanded_classification_and_review_evidence()
+    test_wave1_srl_exclusion_and_esports_preserved()
+    test_wave1_nodate_multimenu_sweep_single_market_and_incomplete_plan()
+    test_wave1_deep_link_contract_and_adapter()
+    print("Niké CDP: všetky regresie a Wave 1 v2 testy prešli ✅")
 
 if __name__ == "__main__":
     run()
