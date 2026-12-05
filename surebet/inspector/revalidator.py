@@ -483,7 +483,7 @@ class ArbRevalidator:
             reasons.append("high_roi_review")
             requires_recheck = True
             requires_review = True
-        elif self.policy.requires_high_profit_recheck(profit):
+        elif profit >= self.policy.high_profit_threshold_pct:
             reasons.append("high_profit_recheck")
             requires_recheck = True
         return consistency.PriceAnomalyReport(

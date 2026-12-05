@@ -390,6 +390,45 @@ def test_report_schema_and_honest_labels():
         "fixné testovacie sloty 2 rps sú nad interným stropom 1 rps a report to musí ukázať"
 
 
+def test_inspector_reprices_all_three_outcomes_after_targeted_observation():
+    """Modelový 1X2: druhá kniha a zmeny cien sú syntetické, ID trhu/výberov zo záznamu."""
+    from ...inspector.revalidator import ArbRevalidator, STATE_CONFIRMED, STATE_INVALIDATED
+
+    mid, (home, draw, away) = _real_ids()
+    peer = map_capture(MAIN, 40, price_overrides={f"{mid}/{s}": 3 for s in (draw, away)})
+    for new_price, expected in ((3.3, STATE_CONFIRMED), (2.4, STATE_INVALIDATED)):
+        replay = RevalidationReplay(_base({"slots": [41], "verify": [
+            {"fixture": MAIN, "price_overrides": {f"{mid}/{home}": new_price}}]}))
+        now = 40.
+
+        class OfflineHub:
+            def current_fixture(self, bk, src, fid, at, market_id):
+                assert fid == peer.id and market_id == mid
+                return (peer if bk == "Peer" else replay.store.get(fid, at).fixture,)
+
+            def refresh_market(self, bk, src, req):
+                nonlocal now
+                assert bk == INFO.bookmaker and req.selection_ids == (home,)
+                replay._push(now, "request", req)
+                report = replay.run()
+                assert report["stats"]["fetches"] == 1
+                result = replay._entries[req.fixture_id].waiters[0].result
+                now += result.elapsed_ms / 1000
+                return result
+
+        opp = {"key": "offline-1x2", "profit": 1., "legs": [
+            {"bookmaker": bk, "source": "offline", "fixture": peer.id, "market_id": mid,
+             "selection_id": sid, "price": price}
+            for bk, sid, price in ((INFO.bookmaker, home, 3.1), ("Peer", draw, 3.), ("Peer", away, 3.))]}
+        validator = ArbRevalidator(OfflineHub(), clock=lambda: now)
+        try:
+            result = validator.revalidate_sync(opp)
+        finally:
+            validator.close()
+        assert result["status"] == expected, result
+        assert result["confirmed_profit"] == round(100 * (1 / (1 / new_price + 2 / 3) - 1), 3)
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:
