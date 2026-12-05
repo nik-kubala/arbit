@@ -196,7 +196,7 @@ def test_shared_market_review_evidence_and_xlsx() -> None:
 def test_rate_metadata_and_tipos_proxy_authorization() -> None:
     budgets = bookmaker_config.load_source_budgets()
     assert budgets["tipos"].proxy_authorization_kind == "operator_attested_proxy_authorized"
-    assert budgets["tipos"].active_restriction == "ACCESS-STOP"
+    assert budgets["tipos"].active_restriction is None
 
     # Legacy PoliteHTTP bez nových metadát zachováva pôvodnú množinu kľúčov snapshotu
     h_leg = PoliteHTTP("http://127.0.0.1:9", {}, "test", min_interval=0.5,

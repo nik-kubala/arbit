@@ -120,7 +120,7 @@ def test_routing_and_export() -> None:
         assert site["source"]["usable"] and site["source"]["priced"] == 2 and site["source"]["fresh_fixtures"] == 1
         assert st["telemetry"]["bet365_dom"]["items"] == 1 and st["unrouted"] == {"evil.example": 1}
         plan = gw.plan()
-        assert plan["wanted"] == {"fakebook": ["e1"]} and "fortuna" in plan["disabled"] and "tipos" in plan["disabled"]
+        assert plan["wanted"] == {"fakebook": ["e1"]} and "fortuna" in plan["disabled"] and "tipsport" in plan["disabled"]
         assert "fakebook" not in plan["disabled"]
 
 
@@ -621,14 +621,14 @@ def test_central_enablement_owns_plan() -> None:
         cfg.write_text(json.dumps({
             "schema": "surebet-bookmakers-config/1",
             "bookmakers": {"nike": {"enabled": False}, "synottip": {"enabled": True},
-                           "tipos": {"enabled": True}},
+                           "chance": {"enabled": True}},
         }))
         with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg)}):
             gw = Gateway(["nike"], tmp, clock=_Clock(), lock_dir="")
         gw.states.set("nike", "enabled", "starý stav", "operator")
         plan = gw.plan()
         assert plan["sites"] == ["synottip"], plan
-        assert {"nike", "tipos", "stake", "tipsport"} <= set(plan["disabled"]), plan
+        assert {"nike", "chance", "tipos", "stake", "tipsport"} <= set(plan["disabled"]), plan
         assert gw.status()["sites"]["nike"]["state"] == "disabled"
         gw.states.set("synottip", "auth_required", "401", "automat")
         assert gw.plan()["sites"] == []

@@ -526,7 +526,7 @@ def test_c7_central_bookmaker_config():
     assert legacy.authoritative_source == "legacy_fallback"
     assert legacy.get("fortuna").freshness.mode == "legacy"
     assert legacy.get("fortuna").source_authorization.authorization_kind == "operator_attested_unrestricted"
-    assert legacy.get("tipos").enabled is False  # active ACCESS-STOP restriction
+    assert legacy.get("tipos").enabled is True  # statické ACCESS-STOP zrušené; runtime marker a proxy trasa bránia
 
     with tempfile.TemporaryDirectory() as td:
         cfg_file = Path(td) / "bookmakers.json"

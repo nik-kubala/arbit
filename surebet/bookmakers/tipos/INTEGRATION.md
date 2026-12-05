@@ -303,7 +303,7 @@ Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
 
 ## Wave 1 – dvojvrstvový PRE-MATCH zber, zdieľané kontrakty a optimalizácie (5. 12. 2026, offline)
 
-Nasledujúce zmeny sú implementované a overené **výhradne offline** na vetve `feat/tipos-v2-offline` (základ `5b377907e7624d69e6031f7f9f26220c5308bc7f`). Produkčný zberač ostáva neaktívny s nezmeneným `/var/lib/surebet-server/tipos/ACCESS-STOP`.
+Nasledujúce zmeny sú implementované a overené **výhradne offline** na vetve `feat/tipos-v2-offline` (základ `5b377907e7624d69e6031f7f9f26220c5308bc7f`). Statická politika už `ACCESS-STOP` neuvádza (marker po pôvodnej manuálnej obnove nie je prítomný); ľudské oprávnenie je oddelené od dostupnej proxy. Nový runtime STOP zapíše transport a zmaže ho iba človek po overení prístupu.
 
 - **Dvojvrstvový PRE-MATCH zber (`adapter.py`):**
   - **Rýchla vrstva (`fast_cycle()`, `TIPOS_FAST_CYCLE_SEC`, predvolene `0` pre spätnú kompatibilitu, odporúčané `45 s` pre budúcu produkčnú aktiváciu):** dopytuje `GetWebStandardEvents` s dynamickými `GameIds` z `mapping.classified_game_ids(sport_id)` pre klasifikované športy (príp. priorizované C3 overlapom). Odpoveď je **čiastočná a aditívna**: aktualizuje a potvrdí **iba vrátené trhy** s vlastným `market.confirmed_at = at` a `extra["confirmed_by_fixture"] = False`, nikdy neobnoví čas ostatných trhov ani neodstráni neprítomné trhy a chráni proti oneskoreným odpovediam (`request_started_at` voči poslednému autoritatívnemu prechodu cez `merge_partial_and_authoritative`).

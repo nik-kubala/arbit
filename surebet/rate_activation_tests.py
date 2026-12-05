@@ -36,10 +36,11 @@ def test_budget_targets():
     assert budgets["nike"].authorized_max_rps == 20.0
     assert budgets["fortuna"].technical_max_rps == 20.0
     assert budgets["nike"].technical_max_rps == 20.0
-    # Tipos: operátor dosvedčil 10/s cez proxy (m00520); ACCESS-STOP stále nadradený.
+    # Tipos: operátor dosvedčil 10/s cez proxy (m00520); statické ACCESS-STOP bolo zrušené,
+    # runtime marker a proxy-only trasa ostávajú fail-closed (test_access_stop_not_suppressed, proxy testy).
     assert budgets["tipos"].technical_max_rps == 10.0, "Tipos má mať technický strop 10/s"
     assert budgets["tipos"].authorized_max_rps == 10.0
-    assert budgets["tipos"].active_restriction == "ACCESS-STOP"
+    assert budgets["tipos"].active_restriction is None
     # SYNOTtip/Stake/Tipsport: autorizovaný strop 10 rovný technickému, prevádzka ostáva nízka (legacy 1 rps).
     for key in ("synottip", "stake", "tipsport"):
         assert budgets[key].technical_max_rps == 10.0, key
@@ -55,8 +56,9 @@ def test_budget_targets():
 
 
 def test_restriction_is_independent_veto():
-    """Aktívne obmedzenie (ACCESS-STOP/429/403) je nezávislé veto: explicitné enabled=true v centrálnej
-    konfigurácii ho nesmie prebiť a žiadny zdroj sa implicitne nepovoľuje."""
+    """Aktívne obmedzenie (429/403) je nezávislé veto: explicitné enabled=true v centrálnej konfigurácii
+    ho nesmie prebiť a žiadny obmedzený zdroj sa implicitne nepovoľuje. Tipos statické ACCESS-STOP už
+    nemá; priamy prístup mu zakazuje proxy-only trasa (testované v proxy suite)."""
     with tempfile.TemporaryDirectory() as td:
         p = _central_file(td, {
             "tipos": {"enabled": True, "desired_max_rps": 5.0},
@@ -66,16 +68,17 @@ def test_restriction_is_independent_veto():
         })
         cfg = load_bookmaker_config(p, env={})
         assert cfg.get("fortuna").enabled is True
-        for key in ("tipos", "tipsport", "chance"):
+        assert cfg.get("tipos").enabled is True, "statické ACCESS-STOP bolo zrušené; bráni runtime marker a proxy"
+        for key in ("tipsport", "chance"):
             assert cfg.get(key).enabled is False, f"{key}: obmedzenie je veto aj proti explicitnému enabled"
             assert cfg.permits(key) is False
         # Neobmedzený zdroj uvedený v konfigurácii bez enabled kľúča je implicitne povolený (doterajšia politika);
         # obmedzený nie je implicitne povolený nikdy.
-        p2 = _central_file(td, {"tipos": {}, "stake": {}})
+        p2 = _central_file(td, {"tipsport": {}, "stake": {}})
         cfg2 = load_bookmaker_config(p2, env={})
         assert cfg2.get("stake").enabled is True
-        assert cfg2.get("tipos").enabled is False
-        assert cfg2.permits("tipos") is False
+        assert cfg2.get("tipsport").enabled is False
+        assert cfg2.permits("tipsport") is False
 
 def test_effective_ceiling_min_of_layers():
     with tempfile.TemporaryDirectory() as td:

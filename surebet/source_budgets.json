@@ -26,13 +26,13 @@
       "bookmaker": "Tipos",
       "migration_scope": "wave1_offline",
       "authorization_kind": "operator_attested_proxy_authorized",
-      "authorization_note": "Operátor dosvedčil oprávnenie poskytovateľa Tipos na 10 požiadaviek/s cez existujúcu proxy (operator-attested m00520, nezávisle neoverené). Veľké nekomprimované WCF odpovede (~5 MB/strana) si vyžadujú rozumné dávkovanie aj v rámci povoleného objemu. Aktuálne ACCESS-STOP (302 -> offline.etipos.sk): vyššie tempo je aktívne až po nakonfigurovaní schválenej proxy, manuálnej obnove a centrálnom povolení – ACCESS-STOP marker ostáva vždy nadradený.",
+      "authorization_note": "Operátor dosvedčil oprávnenie poskytovateľa Tipos na 10 požiadaviek/s cez existujúcu proxy (operator-attested m00520, nezávisle neoverené) a potvrdil zrušenie bývalého statického ACCESS-STOP. Statická politika preto STOP neuvádza; skutočný runtime marker /var/lib/surebet-server/tipos/ACCESS-STOP ostáva nadradený a zmaže ho iba človek po overení prístupu. Zber fail-closed zastavujú 302/401/403/407/429 aj HTTP výzva; tvrdé zlyhanie proxy nemá fallback na direct. Vyššie tempo než legacy 1/s vyžaduje nasadenie a schválenie; veľké nekomprimované WCF odpovede (~5 MB/strana) si žiadajú rozumné dávkovanie aj v rámci povoleného objemu.",
       "proxy_authorization_kind": "operator_attested_proxy_authorized",
-      "proxy_authorization_note": "Operátorom poskytnuté e-mailové oprávnenie od Tiposu na zamýšľaný prístup cez proxy (zaznamenané ako operator-provided, e-mail nebol nezávisle skontrolovaný; ACCESS-STOP a ochrany proti odmietnutiu prístupu ostávajú zachované až do konfigurácie schválenej proxy a manuálnej obnovy).",
+      "proxy_authorization_note": "Operátorom poskytnuté e-mailové oprávnenie od Tiposu na zamýšľaný prístup cez proxy (zaznamenané ako operator-provided, e-mail nebol nezávisle skontrolovaný). Trasa, tajomstvá ani rotácia IP nie sú v repozitári; chýbajúca alebo zlyhaná proxy je fail-closed bez fallbacku na direct.",
       "authorized_max_rps": 10.0,
       "technical_max_rps": 10.0,
       "legacy_operating_rps": 1.0,
-      "active_restriction": "ACCESS-STOP"
+      "active_restriction": null
     },
     "synottip": {
       "bookmaker": "Synottip",

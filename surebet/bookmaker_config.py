@@ -429,8 +429,9 @@ def load_bookmaker_config(path: str | Path | None = None, *,
 
         merged = _deep_merge(defaults, entry_raw)
         freshness = _build_freshness(merged.get("freshness") or {})
-        # Obmedzenie zdroja (ACCESS-STOP/429/403) je nezávislé veto: explicitné enabled=true ho neprebije,
-        # obnovenie prístupu vyžaduje zmenu active_restriction v source_budgets.json (revízia v Gite).
+        # Statické obmedzenie zdroja (429/403/reference) je nezávislé veto: explicitné enabled=true ho neprebije;
+        # mení sa len pri zmene doloženého oprávnenia (revízia v Gite). Runtime STOP (ACCESS-STOP/401/403/407/
+        # challenge) drží transportný marker súbor nezávisle od tohto záznamu a nie je dôvod ho sem zapisovať.
         explicit_enabled = entry_raw.get("enabled", key in books_raw)
         if not isinstance(explicit_enabled, bool):
             raise ConfigError(f"bookmakers.{key}.enabled musí byť boolean")

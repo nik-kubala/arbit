@@ -634,9 +634,10 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         assert store.view_one("nike")["effective_route"] == "direct"
         assert store.view_one("fortuna")["effective_route"] == f"http://127.0.0.1:{proxy_port}"
 
-        # Tipos má zaznamenané operator-provided e-mailové oprávnenie aj aktívny ACCESS-STOP
+        # Tipos má zaznamenané operator-provided e-mailové oprávnenie; statické ACCESS-STOP bolo zrušené.
+        # Runtime marker a fail-closed transport ostávajú (proxy-only trasa a marker test nižšie).
         tipos_pub = store.view_one("tipos")
-        assert tipos_pub["active_restriction"] == "ACCESS-STOP"
+        assert tipos_pub["active_restriction"] is None
         assert tipos_pub["proxy_authorization_kind"] == "operator_attested_proxy_authorized"
         # Stake (Wave 2B): registrovaný v per-bookmaker proxy katalógu, nezávisle od Fortuny/Niké/Tiposu
         assert "stake" in proxy_mod.DEFAULT_BOOKMAKERS
