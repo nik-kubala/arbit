@@ -22,21 +22,22 @@ from dataclasses import dataclass, replace
 
 from ..identity import exact_name
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health,
-                       bad_markets, batch_problems, fixture_problems)
+                       bad_markets, batch_problems, fixture_problems, market_confirmed_at)
 
 APPLIED, DUPLICATE, GAP, REJECTED = "applied", "duplicate", "gap", "rejected"
 NO_SNAPSHOT = "no_snapshot"
 
 
 def _confirmation_current(fx: Fixture, now: float) -> bool:
-    if now <= fx.confirmed_at + fx.max_age:
+    header_only = isinstance(fx.extra, dict) and fx.extra.get("header_only_confirm") is True
+    if not header_only and now <= fx.confirmed_at + fx.max_age:
         return True
     # Zoznam môže potvrdzovať jednotlivé trhy nezávisle od detailu. Zachováme len
     # kontinuitu zápasu, nie platnosť ostatných trhov ani čas potvrdenia detailu.
     if fx.status == OPEN:
         for market in fx.markets:
-            at = market.confirmed_at or fx.confirmed_at
-            if (market.status == OPEN and at <= now + CLOCK_AHEAD_SEC
+            at, _ = market_confirmed_at(fx, market)
+            if (market.status == OPEN and at is not None and at <= now + CLOCK_AHEAD_SEC
                     and now <= at + (market.max_age or fx.max_age)
                     and any(selection.offered for selection in market.selections)):
                 return True

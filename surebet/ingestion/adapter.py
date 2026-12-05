@@ -51,13 +51,22 @@ class Adapter:
         """Prvý úplný prechod zberu (PREMATCH alebo LIVE) je hotový – jednorazový sken čaká na True."""
         return True
 
-    def refresh(self, fixture_id: str) -> bool:
+    def refresh(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
+                deadline_ms: int | None = None, force_fresh: bool = False) -> bool:
         """Okamžite znovu overí jeden zápas u stávkovky (pred odoslaním upozornenia).
         True = čerstvý stav bude v ďalšom collect(); False = adaptér to nevie alebo sa nepodarilo."""
         return False
 
     def boost(self, fixture_ids: Iterable[str]) -> None:
         """Zápasy, o ktoré má scanner práve záujem – adaptér ich môže obnovovať častejšie."""
+
+    def capabilities(self):
+        """Voliteľná deklarácia akvizičných schopností (`transport.pool.SourceCapabilities`)."""
+        return None
+
+    def deep_link_capabilities(self):
+        """Voliteľná deklarácia schopností priamych odkazov (`deeplink.DeepLinkCapabilities`)."""
+        return None
 
     def status(self) -> dict:
         """Diagnostika špecifická pre stávkovku (ide do ingest_status.json)."""

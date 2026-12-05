@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from ..models import Event, Quote
-from .contract import CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market
+from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, is_srl_fixture,
+                       market_confirmed_at, market_min_multiple, selection_min_multiple)
 from .semantics import engine_market
 from .store import OddsStore
 
@@ -57,6 +58,10 @@ class Report:
 
 
 def _fixture_reason(fx: Fixture, now: float) -> str | None:
+    if is_srl_fixture(fx):
+        return "srl_excluded"
+    if isinstance(fx.extra, dict) and fx.extra.get("reschedule_pending") is True:
+        return "reschedule_pending"
     if fx.status != OPEN:
         return f"fixture_{fx.status}"
     if not fx.sport:
@@ -81,13 +86,20 @@ def _classify(fx: Fixture, m: Market) -> tuple[str | None, str | None, str | Non
 def _availability(fx: Fixture, m: Market, now: float) -> str | None:
     if m.status != OPEN:
         return f"market_{m.status}"
-    at = m.confirmed_at or fx.confirmed_at
+    if market_min_multiple(m) > 1:
+        return "combo_only"
+    at, _ = market_confirmed_at(fx, m)
+    if at is None:
+        return "unconfirmed"
     if at > now + CLOCK_AHEAD_SEC:
         return "clock_ahead"
     if now > at + (m.max_age or fx.max_age):
         return "stale"
-    if not any(s.offered and s.role for s in m.selections):
+    offered_with_role = [s for s in m.selections if s.offered and s.role]
+    if not offered_with_role:
         return "no_offered_selection"
+    if not any(selection_min_multiple(s) <= 1 for s in offered_with_role):
+        return "combo_only"
     return None
 
 
@@ -196,14 +208,15 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         if why:
             rep.market_rejections[why] += 1
             continue
-        at = m.confirmed_at or fx.confirmed_at
+        at, _ = market_confirmed_at(fx, m)
+        assert at is not None
         expires = at + (m.max_age or fx.max_age)
         src, dl, *more = origin.get(m.id) if origin and m.id in origin else (source, deadline)
         if dl is not None:
             expires = min(expires, dl)
         continuity = more[0] if more else token
         for s in m.selections:
-            if not s.offered:
+            if not s.offered or selection_min_multiple(s) > 1:
                 continue
             if not s.role:                  # K6 (WP3.4): ponúkaný výber bez roly = nezistený význam; spočíta sa, nezmizne
                 rep.role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1

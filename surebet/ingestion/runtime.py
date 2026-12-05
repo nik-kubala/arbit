@@ -197,6 +197,72 @@ def boost_local(bookmaker: str, ids: list[str]) -> None:
             r.adapter.boost(ids)
 
 
+
+_REFRESH_COORDINATOR = None
+
+
+def _refresh_coordinator():
+    global _REFRESH_COORDINATOR
+    if _REFRESH_COORDINATOR is None:
+        from .refresh import RefreshCoordinator
+        _REFRESH_COORDINATOR = RefreshCoordinator()
+    return _REFRESH_COORDINATOR
+
+
+def refresh_local(req):
+    """Spracuje `POST /odds/v1/refresh` pre lokálne bežiaci adaptér (C4)."""
+    from .refresh import (RefreshResult, STATUS_NOT_FOUND, STATUS_REFRESHED,
+                          STATUS_SOURCE_UNAVAILABLE, STATUS_UNSUPPORTED, call_adapter_refresh)
+    from .wire import RemoteAdapter
+
+    target = None
+    for r in list(_RUNNERS.values()):
+        if r.adapter.info.bookmaker == req.bookmaker and not isinstance(r.adapter, RemoteAdapter):
+            target = r
+            break
+    if target is None:
+        return RefreshResult(
+            request_id=req.request_id, candidate_id=req.candidate_id,
+            bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+            status=STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="adapter_not_running",
+        )
+
+    def _current():
+        now = time.time()
+        for view in target.store.sources(req.bookmaker, now):
+            for fx in view.fixtures:
+                if fx.id == req.fixture_id:
+                    return fx
+        return None
+    def _source_state() -> tuple[str, bool]:
+        st = target.adapter.status() if hasattr(target.adapter, "status") else {}
+        if isinstance(st, dict):
+            if st.get("stopped") or st.get("access_stop"):
+                return "ACCESS_STOP", False
+            if st.get("blocked"):
+                return "BLOCKED", False
+        views = target.store.sources(req.bookmaker, time.time())
+        if views and all(not v.usable and v.health.state in ("blocked", "stopped") for v in views):
+            return "ACCESS_STOP" if views[0].health.state == "stopped" else "BLOCKED", False
+        return "HEALTHY", True
+
+    def _perform(r_req):
+        res = call_adapter_refresh(target.adapter, r_req)
+        if isinstance(res, RefreshResult):
+            target.pump()
+            return res.status, _current(), res.error
+        if not res:
+            return STATUS_UNSUPPORTED, _current(), "adapter_refresh_false"
+        target.pump()
+        fx = _current()
+        if fx is None:
+            return STATUS_NOT_FOUND, None, "fixture_not_in_store_after_refresh"
+        return STATUS_REFRESHED, fx, None
+
+    return _refresh_coordinator().execute(
+        req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
+    )
+
 _last_status = [0.0]
 _written: set[tuple[str, bool]] = set()      # (adaptér, LIVE) už zapísané v stavovom súbore
 _STATUS_LOCK = threading.Lock()

@@ -171,3 +171,53 @@ export function receiverBlocks(status, now, seen = {}) {
   }
   return out;
 }
+
+// Zdieľaný hook pre cielenú revalidáciu cez `GET /api/ingest-verify` a `POST /api/ingest-verify-result` (C4).
+// Zberač dodá callback `onVerify(item) -> Promise<boolean>`, ktorý použije vlastný `AdaptiveRate.pace`
+// a nikdy neobchádza `siteOff` ani `ACCESS-STOP`.
+export function createVerifyPoller({
+  api,
+  site,
+  onVerify,
+  isOff = () => false,
+  now = () => Date.now() / 1000,
+}) {
+  const active = new Set();
+  async function pollOnce() {
+    if (isOff()) return {polled: false, handled: 0};
+    const res = await api('/api/ingest-verify', {method: 'GET'});
+    if (!res || !res.ok) return {polled: false, handled: 0};
+    let body = null;
+    try { body = JSON.parse(await res.text()); } catch (_) { return {polled: false, handled: 0}; }
+    const list = Array.isArray(body && body.by_site && body.by_site[site])
+      ? body.by_site[site]
+      : (Array.isArray(body && body.items) ? body.items.filter(x => x && x.site === site) : []);
+    let handled = 0;
+    for (const item of list) {
+      const rid = String(item.request_id || '');
+      if (!rid || active.has(rid)) continue;
+      if (Number.isFinite(item.deadline_at) && now() > Number(item.deadline_at)) continue;
+      if (isOff()) break;
+      active.add(rid);
+      let ok = false, err = null;
+      try {
+        ok = Boolean(await onVerify(item));
+      } catch (e) {
+        ok = false;
+        err = String((e && e.message) || e || 'verify_error');
+      } finally {
+        active.delete(rid);
+      }
+      try {
+        await api('/api/ingest-verify-result', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({request_id: rid, ok, ...(err ? {error: err} : {})}),
+        });
+      } catch (_) {}
+      handled++;
+    }
+    return {polled: true, handled};
+  }
+  return {pollOnce, inflightCount: () => active.size};
+}

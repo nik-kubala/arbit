@@ -1,0 +1,96 @@
+{
+  "schema": "surebet-source-budgets/1",
+  "note": "Oddelené od operátorskej konfigurácie. Zmeny vyžadujú revíziu v Gite; neaktivuje vyššie tempo v produkcii bez nasadenia a schválenia.",
+  "sources": {
+    "fortuna": {
+      "bookmaker": "FortunaSK",
+      "migration_scope": "wave1",
+      "authorization_kind": "operator_attested_unrestricted",
+      "authorization_note": "Operátorom doložené e-mailové oprávnenie na neobmedzený objem požiadaviek (zaznamenané ako operator-attested, nie nezávisle overený e-mail).",
+      "authorized_max_rps": null,
+      "technical_max_rps": 20.0,
+      "legacy_operating_rps": 4.0,
+      "active_restriction": null
+    },
+    "nike": {
+      "bookmaker": "NikeSK",
+      "migration_scope": "wave1",
+      "authorization_kind": "operator_attested_unrestricted",
+      "authorization_note": "Operátorom doložené e-mailové oprávnenie na neobmedzený objem požiadaviek (zaznamenané ako operator-attested, nie nezávisle overený e-mail).",
+      "authorized_max_rps": null,
+      "technical_max_rps": 20.0,
+      "legacy_operating_rps": 10.0,
+      "active_restriction": null
+    },
+    "tipos": {
+      "bookmaker": "Tipos",
+      "migration_scope": "wave1_offline",
+      "authorization_kind": "bulk_conservative_offline",
+      "authorization_note": "Osobitný konzervatívny bulk strop pre veľké nekomprimované WCF odpovede (~5 MB/strana). Aktuálne ACCESS-STOP (302 -> offline.etipos.sk) — výlučne offline.",
+      "authorized_max_rps": 2.0,
+      "technical_max_rps": 2.0,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": "ACCESS-STOP"
+    },
+    "synottip": {
+      "bookmaker": "Synottip",
+      "migration_scope": "deferred",
+      "authorization_kind": "documented_internal_budget",
+      "authorization_note": "Ponechané v pôvodnom režime (migrácia v ďalšej iterácii).",
+      "authorized_max_rps": 1.0,
+      "technical_max_rps": 10.0,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": null
+    },
+    "stake": {
+      "bookmaker": "Stake",
+      "migration_scope": "deferred",
+      "authorization_kind": "documented_internal_budget",
+      "authorization_note": "Ponechané v pôvodnom režime (migrácia v ďalšej iterácii).",
+      "authorized_max_rps": 1.0,
+      "technical_max_rps": 5.0,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": null
+    },
+    "doxxbet": {
+      "bookmaker": "DOXXbet",
+      "migration_scope": "deferred",
+      "authorization_kind": "documented_internal_budget",
+      "authorization_note": "Ponechané v pôvodnom režime (migrácia v ďalšej iterácii).",
+      "authorized_max_rps": 1.0,
+      "technical_max_rps": 1.5,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": null
+    },
+    "tipsport": {
+      "bookmaker": "TipsportSK",
+      "migration_scope": "deferred",
+      "authorization_kind": "access_restricted",
+      "authorization_note": "Zdroj obmedzený (429); nemigruje sa a neoveruje sa v tejto iterácii.",
+      "authorized_max_rps": 1.0,
+      "technical_max_rps": 1.0,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": "rate_limited_429"
+    },
+    "chance": {
+      "bookmaker": "ChanceSK",
+      "migration_scope": "deferred",
+      "authorization_kind": "access_restricted",
+      "authorization_note": "Zdroj odmietnutý (403); nemigruje sa v tejto iterácii.",
+      "authorized_max_rps": 1.0,
+      "technical_max_rps": 1.0,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": "denied_403"
+    },
+    "bet365": {
+      "bookmaker": "Bet365",
+      "migration_scope": "deferred",
+      "authorization_kind": "reference_only",
+      "authorization_note": "Len referenčný / pasívny zber; nemigruje sa v tejto iterácii.",
+      "authorized_max_rps": null,
+      "technical_max_rps": null,
+      "legacy_operating_rps": null,
+      "active_restriction": "reference_only"
+    }
+  }
+}

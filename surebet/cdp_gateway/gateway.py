@@ -33,8 +33,10 @@ from urllib.parse import parse_qs, urlparse
 
 from ..ingestion import locks, wire
 from ..ingestion.contract import Health
+from ..ingestion.refresh import (RefreshCoordinator, RefreshRequest, RefreshResult,
+                                 STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
+                                 STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, parse_boost_payload)
 from ..ingestion.store import OddsStore
-
 log = logging.getLogger("surebet.cdp_gateway")
 
 SCHEMA = "surebet-collector-status/1"
@@ -255,7 +257,8 @@ class _Automat:
 
 class Gateway:
     def __init__(self, sites: Iterable[str], state_dir: str | Path, clock: Callable[[], float] = time.time,
-                 lock_dir: str | None = None, modules: dict[str, ModuleType] | None = None):
+                 lock_dir: str | None = None, modules: dict[str, ModuleType] | None = None,
+                 overlap: Any = None):
         self._clock = clock
         self.started_at = clock()
         self.store = OddsStore(clock)
@@ -267,6 +270,11 @@ class Gateway:
         self.automats: dict[str, _Automat] = {}
         self.telemetry: dict[str, dict] = {}
         self.unrouted: Counter = Counter()
+        self.overlap = overlap
+        self._boosts: dict[str, dict[str, float]] = {}
+        self._verify_cond = threading.Condition()
+        self._pending_verifies: dict[str, dict[str, Any]] = {}
+        self._refresh_coordinator = RefreshCoordinator(clock=clock)
         self._plan: dict | None = None
         self._plan_disabled: list[str] = []
         self._plan_at = -math.inf
@@ -506,8 +514,155 @@ class Gateway:
         plan: dict[str, Any] = {"at": now, "disabled": disabled}
         for kind, per_site in frags.items():
             plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
+        boosts = {name: self.active_boosts(name, now) for name in self.sites if name not in disabled}
+        boosts = {k: v for k, v in boosts.items() if v}
+        if boosts:
+            plan["boost"] = boosts
+        if self.overlap is not None:
+            self.overlap.reload()
+            snap = self.overlap.active_snapshot(now)
+            ov_out: dict[str, Any] = {}
+            for name, site in self.sites.items():
+                if name not in disabled:
+                    entries = self.overlap.book_entries(site.source.info.bookmaker, now)
+                    if entries:
+                        ov_out[name] = {
+                            "signal_version": snap.version if snap is not None else 0,
+                            "stale": snap is None,
+                            "fixtures": entries,
+                        }
+            if ov_out:
+                plan["overlap"] = ov_out
         return plan
 
+    # ------------------------------------------------------------------ boost & refresh (C4)
+
+    def site_for_bookmaker(self, bookmaker: str) -> str | None:
+        with self._lock:
+            if bookmaker in self.sites:
+                return bookmaker
+            for name, site in self.sites.items():
+                if site.source.info.bookmaker == bookmaker:
+                    return name
+            return None
+
+    def accept_boost(self, bookmaker: str, ids: list[str], ttl_sec: float = 120.0) -> int:
+        site_name = self.site_for_bookmaker(bookmaker)
+        if site_name is None:
+            return 0
+        now = self._clock()
+        with self._lock:
+            if self.states.get(site_name)["state"] != ENABLED:
+                return 0
+            bucket = self._boosts.setdefault(site_name, {})
+            exp = now + max(5.0, float(ttl_sec))
+            for fid in ids:
+                bucket[fid] = max(bucket.get(fid, 0.0), exp)
+            self._plan_gen += 1
+            self._plan_at = -math.inf
+            return len(ids)
+
+    def active_boosts(self, site_name: str, now: float) -> list[str]:
+        with self._lock:
+            bucket = self._boosts.get(site_name)
+            if not bucket:
+                return []
+            alive = {fid: exp for fid, exp in bucket.items() if exp > now}
+            self._boosts[site_name] = alive
+            return sorted(alive.keys())
+
+    def pending_verifications(self) -> dict[str, Any]:
+        now = self._clock()
+        items: list[dict[str, Any]] = []
+        by_site: dict[str, list[dict[str, Any]]] = {}
+        with self._verify_cond:
+            expired = [rid for rid, rec in self._pending_verifies.items() if now > rec["deadline_at"]]
+            for rid in expired:
+                rec = self._pending_verifies.pop(rid)
+                rec["done"] = True
+                rec["status"] = STATUS_TIMEOUT
+                rec["error"] = "deadline_exceeded"
+                self._verify_cond.notify_all()
+            for rec in self._pending_verifies.values():
+                row = {
+                    "request_id": rec["req"].request_id,
+                    "site": rec["site"],
+                    "bookmaker": rec["req"].bookmaker,
+                    "fixture_id": rec["req"].fixture_id,
+                    "market_ids": list(rec["req"].market_ids),
+                    "selection_ids": list(rec["req"].selection_ids),
+                    "priority": rec["req"].priority,
+                    "reason": rec["req"].reason,
+                    "deadline_at": rec["deadline_at"],
+                    "force_fresh": rec["req"].requires_new_source_confirmation,
+                }
+                items.append(row)
+                by_site.setdefault(rec["site"], []).append(row)
+        return {"at": now, "items": items, "by_site": by_site}
+
+    def submit_verify_result(self, request_id: str, *, ok_flag: bool, error: str | None = None) -> bool:
+        with self._verify_cond:
+            rec = self._pending_verifies.pop(request_id, None)
+            if rec is None:
+                return False
+            rec["done"] = True
+            rec["status"] = STATUS_REFRESHED if ok_flag else STATUS_ERROR
+            rec["error"] = error
+            self._verify_cond.notify_all()
+            return True
+
+    def request_refresh(self, req: RefreshRequest) -> RefreshResult:
+        site_name = self.site_for_bookmaker(req.bookmaker)
+        if site_name is None:
+            return RefreshResult(
+                request_id=req.request_id, candidate_id=req.candidate_id,
+                bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+                status=STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="unknown_site",
+            )
+        site = self.sites[site_name]
+        bookmaker = site.source.info.bookmaker
+
+        def _current():
+            for view in self.store.sources(bookmaker, self._clock()):
+                for fx in view.fixtures:
+                    if fx.id == req.fixture_id:
+                        return fx
+            return None
+        def _source_state() -> tuple[str, bool]:
+            st = self.states.get(site_name)["state"]
+            if st in DENIALS:
+                return "ACCESS_STOP" if st == "denied" else "BLOCKED", False
+            if st != ENABLED:
+                return "DISABLED", False
+            return "HEALTHY", True
+
+        def _perform(r_req: RefreshRequest):
+            rec = {
+                "site": site_name,
+                "req": r_req,
+                "deadline_at": self._clock() + (r_req.deadline_ms / 1000.0),
+                "done": False,
+                "status": STATUS_TIMEOUT,
+                "error": "deadline_exceeded",
+            }
+            with self._verify_cond:
+                self._pending_verifies[r_req.request_id] = rec
+                end = time.monotonic() + (r_req.deadline_ms / 1000.0)
+                while not rec["done"]:
+                    rem = end - time.monotonic()
+                    if rem <= 0:
+                        self._pending_verifies.pop(r_req.request_id, None)
+                        return STATUS_TIMEOUT, _current(), "verify_deadline_exceeded"
+                    self._verify_cond.wait(timeout=min(0.2, rem))
+            self.pump()
+            fx = _current()
+            if rec["status"] == STATUS_REFRESHED and fx is None:
+                return STATUS_NOT_FOUND, None, "fixture_not_in_store_after_verify"
+            return rec["status"], fx, rec["error"]
+
+        return self._refresh_coordinator.execute(
+            req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
+        )
     def _build_plan(self, now: float, sites: tuple[tuple[str, _Site], ...],
                     disabled: list[str]) -> dict[str, Any]:
         """Cudzie zápasy sa skladajú raz za plán (nie pre každú stránku znovu) a mimo zámku brány.
@@ -675,7 +830,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             if url.path in ("/api/ingest-wanted", "/api/ingest-verify"):
                 if self._collector():
                     gw.touch(self._automat())
-                    self._send(200, gw.plan() if url.path == "/api/ingest-wanted" else {})
+                    self._send(200, gw.plan() if url.path == "/api/ingest-wanted" else gw.pending_verifications())
                 return
             if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
                 return self._send(403, {"error": "forbidden"})
@@ -685,6 +840,51 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
 
         def do_POST(self):
             path = urlparse(self.path).path
+            if path in (wire.PREFIX + "boost", wire.PREFIX + "refresh"):
+                if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
+                    return self._send(403, {"error": "forbidden"})
+                try:
+                    size = int(self.headers.get("Content-Length") or "0")
+                    if not 0 < size <= wire.MAX_BOOST_BODY:
+                        raise ValueError("size")
+                    raw = self._body(size)
+                    if raw is None:
+                        raise ValueError("body")
+                    body = json.loads(raw)
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    return self._send(400, {"error": "bad_request"})
+                if path == wire.PREFIX + "boost":
+                    try:
+                        book, ids, items = parse_boost_payload(body, max_ids=wire.MAX_BOOST_IDS)
+                    except ValueError:
+                        return self._send(400, {"error": "bad_request"})
+                    ttl = min((it.ttl_sec for it in items), default=120.0)
+                    accepted = gw.accept_boost(book, ids, ttl_sec=ttl)
+                    return self._send(200, {"ok": True, "accepted": accepted})
+                try:
+                    req = RefreshRequest.from_json(body)
+                except ValueError:
+                    return self._send(400, {"error": "bad_request"})
+                res = gw.request_refresh(req)
+                return self._send(200, res.to_json())
+            if path == "/api/ingest-verify-result":
+                if not self._collector():
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length") or "0")
+                    if not 0 < size <= wire.MAX_BOOST_BODY:
+                        raise ValueError("size")
+                    raw = self._body(size)
+                    if raw is None:
+                        raise ValueError("body")
+                    body = json.loads(raw)
+                    rid = str(body["request_id"])
+                    ok_flag = bool(body.get("ok", False))
+                    err = str(body["error"]) if body.get("error") is not None else None
+                except (ValueError, KeyError, TypeError):
+                    return self._send(400, {"error": "bad_request"})
+                found = gw.submit_verify_result(rid, ok_flag=ok_flag, error=err)
+                return self._send(200 if found else 404, {"ok": found})
             if path not in ("/api/ingest", "/api/extension-heartbeat"):
                 return self._send(404, {"error": "not_found"})
             if not self._collector():

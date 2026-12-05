@@ -33,11 +33,13 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from .adapter import Adapter, BookmakerInfo
-from .contract import SNAPSHOT, Batch, ContractError, Health, from_json, iter_json, to_json
+from .contract import CLOCK_AHEAD_SEC, SNAPSHOT, Batch, ContractError, Health, from_json, iter_json, to_json
+from .refresh import (RefreshRequest, RefreshResult, STATUS_ERROR, STATUS_SOURCE_UNAVAILABLE,
+                      STATUS_TIMEOUT, STATUS_UNSUPPORTED, parse_boost_payload)
 from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
-MAX_CLOCK_SKEW_SEC = 5.0
+MAX_CLOCK_SKEW_SEC = CLOCK_AHEAD_SEC
 MAX_PARALLEL = 8        # súbežne čítaných prúdov jedného adaptéra; zvyšok čaká, nie sčíta sa s timeoutom
 MAX_BOOST_IDS = 200     # zápasov v jednej spätnej väzbe boost (zvyšok sa zahodí)
 MAX_BOOST_BODY = 64 * 1024
@@ -203,8 +205,9 @@ def read_changes(http, url: str, params: dict, headers: dict, timeout) -> tuple[
 
 
 def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: str = "",
-          boost=None) -> ThreadingHTTPServer:
-    """`boost(bookmaker, ids)` = spätná väzba scannera na POST /odds/v1/boost (None = endpoint neexistuje)."""
+          boost=None, refresh=None) -> ThreadingHTTPServer:
+    """`boost(bookmaker, ids)` = spätná väzba scannera na POST /odds/v1/boost (None = 404).
+    `refresh(req: RefreshRequest) -> RefreshResult` = cielená revalidácia na POST /odds/v1/refresh (None = 404)."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -223,25 +226,37 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
             url = urlparse(self.path)
             if not token or not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
                 return _write_response(self, 403, {"error": "forbidden"})
-            if boost is None or url.path != PREFIX + "boost":
-                return _write_response(self, 404, {"error": "not_found"})
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-                if not 0 < size <= MAX_BOOST_BODY:
-                    raise ValueError("size")
-                raw = _read_body(self, size, BOOST_READ_SEC)
-                if raw is None:
-                    raise ValueError("body")
-                body = json.loads(raw)
-                book, ids = body["bookmaker"], body["fixtures"]
-                if not isinstance(book, str) or not isinstance(ids, list) \
-                        or not all(isinstance(i, str) and i for i in ids):
-                    raise ValueError("shape")
-            except (ValueError, KeyError, TypeError, RecursionError):   # RecursionError: hlboko vnorené JSON pod limitom
-                return _write_response(self, 400, {"error": "bad_request"})
-            boost(book, ids[:MAX_BOOST_IDS])
-            _write_response(self, 200, {"ok": True})
-
+            if url.path == PREFIX + "boost":
+                if boost is None:
+                    return _write_response(self, 404, {"error": "not_found"})
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                    if not 0 < size <= MAX_BOOST_BODY:
+                        raise ValueError("size")
+                    raw = _read_body(self, size, BOOST_READ_SEC)
+                    if raw is None:
+                        raise ValueError("body")
+                    book, ids, _items = parse_boost_payload(json.loads(raw), max_ids=MAX_BOOST_IDS)
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    return _write_response(self, 400, {"error": "bad_request"})
+                boost(book, ids)
+                return _write_response(self, 200, {"ok": True, "accepted": len(ids)})
+            if url.path == PREFIX + "refresh":
+                if refresh is None:
+                    return _write_response(self, 404, {"error": "not_found"})
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                    if not 0 < size <= MAX_BOOST_BODY:
+                        raise ValueError("size")
+                    raw = _read_body(self, size, BOOST_READ_SEC)
+                    if raw is None:
+                        raise ValueError("body")
+                    req = RefreshRequest.from_json(json.loads(raw))
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    return _write_response(self, 400, {"error": "bad_request"})
+                res = refresh(req)
+                return _write_response(self, 200, res.to_json() if isinstance(res, RefreshResult) else res)
+            return _write_response(self, 404, {"error": "not_found"})
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         raise SystemExit("Export kurzov mimo localhost vyžaduje token.")
     server = ThreadingHTTPServer((host, port), Handler)
@@ -446,3 +461,60 @@ class RemoteAdapter(Adapter):
 
     def status(self) -> dict:
         return {"remote": self.url, "error": self._error}
+
+    def refresh_request(self, req: RefreshRequest) -> RefreshResult:
+        """Ohraničená vzdialená revalidácia cez `POST /odds/v1/refresh` (C4)."""
+        if not self.urls:
+            return RefreshResult(
+                request_id=req.request_id, candidate_id=req.candidate_id,
+                bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+                status=STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="no_remote_urls",
+            )
+        t0 = self._clock()
+        sec = max(0.5, req.deadline_ms / 1000.0)
+        timeout = (min(5.0, sec), sec + 1.0)
+        last_err: str | None = None
+        saw_unsupported = False
+        for base in self.urls:
+            try:
+                resp = self._http.post(
+                    base + PREFIX + "refresh", json=req.to_json(),
+                    headers=self._headers, timeout=timeout, allow_redirects=False,
+                )
+                if resp.status_code == 404:
+                    saw_unsupported = True
+                    continue
+                if resp.status_code == 403:
+                    last_err = "forbidden"
+                    continue
+                if resp.status_code != 200:
+                    last_err = f"http_{resp.status_code}"
+                    continue
+                return RefreshResult.from_json(resp.json())
+            except requests.Timeout:
+                return RefreshResult(
+                    request_id=req.request_id, candidate_id=req.candidate_id,
+                    bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+                    status=STATUS_TIMEOUT, source_state="UNKNOWN",
+                    elapsed_ms=int((self._clock() - t0) * 1000), error="http_timeout",
+                )
+            except Exception as e:  # noqa: BLE001
+                last_err = f"{type(e).__name__}: {e}"
+        return RefreshResult(
+            request_id=req.request_id, candidate_id=req.candidate_id,
+            bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+            status=STATUS_UNSUPPORTED if saw_unsupported and not last_err else STATUS_ERROR,
+            source_state="UNKNOWN", elapsed_ms=int((self._clock() - t0) * 1000),
+            error=last_err or "refresh_endpoint_not_mounted",
+        )
+
+    def refresh(self, fixture_id: str, *, market_ids=None, deadline_ms: int | None = None,
+                force_fresh: bool = False) -> bool:
+        req = RefreshRequest(
+            bookmaker=self.info.bookmaker,
+            fixture_id=fixture_id,
+            market_ids=tuple(market_ids or ()),
+            deadline_ms=deadline_ms or 4000,
+            force_fresh=force_fresh,
+        )
+        return self.refresh_request(req).ok

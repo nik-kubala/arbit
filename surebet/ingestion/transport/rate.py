@@ -128,8 +128,13 @@ class AdaptiveRate:
                  initial_rps: float | None = None, adaptive_ceiling_rps: float | None = None,
                  hard_max_rps: float | None = None, window_sec: float | None = None,
                  margin: float = 1.0, state: str | os.PathLike | None = None,
-                 clock=time.time):
+                 clock=time.time, authorization_kind: str | None = None,
+                 operator_desired_max_rps: float | None = None,
+                 technical_max_rps: float | None = None):
         self.source, self.lane, self.margin, self.clock = source, lane, float(margin), clock
+        self.authorization_kind = authorization_kind
+        self.operator_desired_max_rps = operator_desired_max_rps
+        self.technical_max_rps = technical_max_rps
         self.authorized = any(v is not None for v in (initial_rps, adaptive_ceiling_rps, hard_max_rps))
         for label, value in (("initial_rps", initial_rps), ("adaptive_ceiling_rps", adaptive_ceiling_rps),
                              ("hard_max_rps", hard_max_rps)):
@@ -325,8 +330,19 @@ class AdaptiveRate:
             merged = {"demand": self.pressure, "requests": self.n,
                       "demand_ratio": round(self.pressure / self.n, 3) if self.n else None}
             merged.update({k: v for k, v in (workload or {}).items() if v is not None})
-            return {**sample, "initial_rps": self.initial, "current_rps": self.current,
-                    "adaptive_ceiling_rps": self.ceiling, "hard_max_rps": self.hard,
-                    "backoff_until": self.backoff if self.paused() else None,
-                    "last_adjustment": self.adjustments[-1] if self.adjustments else None,
-                    "adjustments": self.adjustments[:], "workload": merged}
+            out = {**sample, "initial_rps": self.initial, "current_rps": self.current,
+                   "adaptive_ceiling_rps": self.ceiling, "hard_max_rps": self.hard,
+                   "backoff_until": self.backoff if self.paused() else None,
+                   "last_adjustment": self.adjustments[-1] if self.adjustments else None,
+                   "adjustments": self.adjustments[:], "workload": merged}
+            if (self.authorization_kind is not None
+                    or self.operator_desired_max_rps is not None
+                    or self.technical_max_rps is not None):
+                out["effective_ceiling_rps"] = self.hard
+                if self.authorization_kind is not None:
+                    out["authorization_kind"] = self.authorization_kind
+                if self.operator_desired_max_rps is not None:
+                    out["operator_desired_max_rps"] = self.operator_desired_max_rps
+                if self.technical_max_rps is not None:
+                    out["technical_max_rps"] = self.technical_max_rps
+            return out

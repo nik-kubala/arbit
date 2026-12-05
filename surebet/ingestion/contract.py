@@ -533,3 +533,75 @@ def from_json(d: Mapping, *, fixture_stream=None) -> Batch:
     return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(health.get("reasons", ()))),
                  coverage=None if cov is None else _pick(Coverage, cov, gaps=tuple(cov.get("gaps", ()))),
                  fixtures=out, removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs)
+
+
+def is_srl_fixture(fx: Fixture) -> bool:
+    """True, ak je udalosť označená ako SRL / virtuálna simulácia (schválená výnimka z Collect all)."""
+    extra = fx.extra if isinstance(fx.extra, Mapping) else {}
+    return bool(extra.get("srl") is True)
+
+
+def _positive_int_extra(extra: Any, key: str, default: int = 1) -> int:
+    if not isinstance(extra, Mapping):
+        return default
+    val = extra.get(key)
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return default
+    return iv if iv >= 1 else default
+
+
+def market_min_multiple(m: Market) -> int:
+    """Minimálny počet príležitostí na tikete pre trh (>1 = len do AKO/kombinácie)."""
+    return _positive_int_extra(m.extra, "min_multiple", 1)
+
+
+def selection_min_multiple(s: Selection) -> int:
+    """Minimálny počet príležitostí na tikete pre výber (>1 = len do AKO/kombinácie)."""
+    return _positive_int_extra(s.extra, "min_multiple", 1)
+
+
+def market_confirmed_at(fx: Fixture, m: Market, *, strict: bool = False) -> tuple[float | None, str]:
+    """Efektívny čas potvrdenia jedného trhu a jeho pôvod: `(timestamp | None, provenance)`.
+
+    Pravidlo (Wave 0 §5):
+      - Ak má trh vlastný konečný `m.confirmed_at > 0`, použije sa vždy (`"market"`).
+      - Fallback na `fx.confirmed_at` je zakázaný pri `m.extra["confirmed_by_fixture"] is False`,
+        `m.extra["unconfirmed"] is True`, alebo `fx.extra["header_only_confirm"] is True` (hlavičkový
+        update alebo nesúvisiaci parciálny prehľad nesmie obnoviť čerstvosť iného trhu).
+      - V režime `strict=True` (verifikovaná publikácia) sa fallback na `fx.confirmed_at` povolí iba pri
+        explicitnom dôkaze (`m.extra["confirmed_by_fixture"] is True`, alebo úplná snímka `fx.complete=True`
+        bez `partial_source` a so zhodným `observed_at`), inak vráti `(None, "unconfirmed")`.
+    """
+    if m.confirmed_at is not None:
+        if _finite(m.confirmed_at) and m.confirmed_at > 0:
+            return float(m.confirmed_at), "market"
+        return None, "unconfirmed"
+    m_extra = m.extra if isinstance(m.extra, Mapping) else {}
+    f_extra = fx.extra if isinstance(fx.extra, Mapping) else {}
+    if m_extra.get("confirmed_by_fixture") is False or m_extra.get("unconfirmed") is True:
+        return None, "unconfirmed"
+    if f_extra.get("header_only_confirm") is True:
+        return None, "unconfirmed"
+    if not (_finite(fx.confirmed_at) and fx.confirmed_at > 0):
+        return None, "unconfirmed"
+    if m_extra.get("confirmed_by_fixture") is True:
+        return float(fx.confirmed_at), "fixture_explicit"
+    if (fx.complete and m_extra.get("partial_source") is None
+            and f_extra.get("partial_overview") is not True
+            and (m.observed_at == 0.0 or fx.observed_at == 0.0 or m.observed_at == fx.observed_at)):
+        return float(fx.confirmed_at), "fixture_explicit"
+    if strict:
+        return None, "unconfirmed"
+    if f_extra.get("partial_overview") is True and m.observed_at > 0 and fx.confirmed_at > m.observed_at:
+        return None, "unconfirmed"
+    return float(fx.confirmed_at), "fixture_legacy"
+
+
+def market_confirmation_trusted(fx: Fixture, m: Market) -> bool:
+    """True, len ak má trh dôveryhodný čas potvrdenia pre verifikovanú publikáciu."""
+    at, prov = market_confirmed_at(fx, m, strict=True)
+    return at is not None and prov in ("market", "fixture_explicit")

@@ -1375,6 +1375,9 @@ def run():
     # Nezávislé vyhodnotenie identity: zamrznutý korpus, holdout, incident a publikačná brána
     from .identity_evaluation_tests import run as run_identity_evaluation
     run_identity_evaluation()
+    # Wave 0 zdieľané kontrakty (C1–C7, C13 deep links, Inspector RouteRegistry)
+    from .ingestion.tests_shared_contracts import run as run_shared_contracts
+    run_shared_contracts()
     print("Všetky testy prešli ✅")
 
 

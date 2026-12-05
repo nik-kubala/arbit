@@ -1,0 +1,51 @@
+{
+  "schema": "surebet-overlap/1",
+  "version": 1,
+  "generated_at": 1764883200.0,
+  "ttl_sec": 180.0,
+  "producer": "fixture",
+  "books": {
+    "FortunaSK": {
+      "ufo:mtch:arb1": {
+        "bookmaker_count": 3,
+        "identity_confidence": 0.99,
+        "identity_provenance": "verified_anchor",
+        "compatible_market_families": 8,
+        "active_arb_candidate": true,
+        "best_profit_pct": 2.4,
+        "start_ts": 1764885000.0
+      },
+      "ufo:mtch:pair2": {
+        "bookmaker_count": 2,
+        "identity_confidence": 0.95,
+        "identity_provenance": "verified_registry",
+        "compatible_market_families": 4,
+        "active_arb_candidate": false,
+        "best_profit_pct": null,
+        "start_ts": 1764890400.0
+      }
+    },
+    "NikeSK": {
+      "nike-arb1": {
+        "bookmaker_count": 3,
+        "identity_confidence": 0.99,
+        "identity_provenance": "verified_anchor",
+        "compatible_market_families": 8,
+        "active_arb_candidate": true,
+        "best_profit_pct": 2.4,
+        "start_ts": 1764885000.0
+      }
+    },
+    "Tipos": {
+      "tipos-arb1": {
+        "bookmaker_count": 3,
+        "identity_confidence": 0.99,
+        "identity_provenance": "verified_anchor",
+        "compatible_market_families": 6,
+        "active_arb_candidate": true,
+        "best_profit_pct": 2.4,
+        "start_ts": 1764885000.0
+      }
+    }
+  }
+}

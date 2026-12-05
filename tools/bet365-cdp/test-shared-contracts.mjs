@@ -1,0 +1,185 @@
+// Konformančné testy Wave 0 pre Node/JS zdieľané moduly (C3, C4, C5, C6, C7).
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+import {AdaptiveRate} from './adaptive-rate.mjs';
+import {classifyResponseStatus, reportBlocked} from './blocked.mjs';
+import {CONFIG_SCHEMA, loadBookmakerConfig, toAdaptiveCfg} from './bookmaker-config.mjs';
+import {overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
+import {createVerifyPoller} from './plan.mjs';
+import {createWorkerPool} from './pool.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adaptive_rate_vectors.json');
+
+// ------------------------------------------------------------------ C6: AdaptiveRate cross-runtime vectors
+{
+  const vec = JSON.parse(fs.readFileSync(VECTORS_PATH, 'utf8'));
+  for (const c of vec.cases) {
+    let now = Number(c.init.start_at);
+    const d = {
+      now: () => now,
+      sleep: async () => {},
+      cfg: {
+        vec_initial_rps: c.init.initial_rps,
+        vec_adaptive_ceiling_rps: c.init.adaptive_ceiling_rps,
+        vec_hard_max_rps: c.init.hard_max_rps,
+        vec_rate_window_sec: c.init.window_sec,
+      },
+      load: () => ({}),
+      save: () => {},
+    };
+    const ar = new AdaptiveRate(d, 'vec', c.init.initial_rps, 1, c.init.hard_max_rps);
+    for (const s of c.steps || []) {
+      now = Number(s.at);
+      const started = now - Number(s.latency_ms) / 1000;
+      ar.observe(started, s.outcome, s.kind, Boolean(s.demand), Number(s.retry || 0));
+    }
+    for (const w of c.windows || []) {
+      let t = Number(w.start);
+      for (let i = 0; i < Number(w.count); i++) {
+        now = t;
+        const started = now - Number(w.latency_ms) / 1000;
+        ar.observe(started, w.outcome, w.kind, Boolean(w.demand), 0);
+        t += Number(w.step);
+      }
+    }
+    const exp = c.expect;
+    assert.ok(Math.abs(ar.current - exp.current) < 1e-6, `${c.name}: current ${ar.current} != ${exp.current}`);
+    if (exp.ceiling !== undefined) assert.ok(Math.abs(ar.ceiling - exp.ceiling) < 1e-6, `${c.name}: ceiling`);
+    if (exp.strikes !== undefined) assert.equal(ar.strikes, exp.strikes, `${c.name}: strikes`);
+    if (exp.backoff !== undefined) assert.ok(Math.abs(ar.backoff - exp.backoff) < 1e-6, `${c.name}: backoff`);
+    if (exp.last_reason !== undefined) {
+      assert.ok(ar.adjustments.length > 0 && ar.adjustments.at(-1).reason === exp.last_reason, `${c.name}: reason`);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ C7: bookmaker-config.mjs
+{
+  const leg = loadBookmakerConfig({configPath: '', legacyCfg: {nike_hard_max_rps: 2.5, nike_initial_rps: 2.0}});
+  assert.equal(leg.authoritative_source, 'legacy_fallback');
+  assert.equal(leg.bookmakers.nike.effective_ceiling_rps, 2.5);
+  assert.equal(leg.bookmakers.nike.freshness_mode, 'legacy');
+  assert.equal(leg.bookmakers.nike.authorization_kind, 'operator_attested_unrestricted');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-cfg-'));
+  try {
+    const cfgFile = path.join(tmp, 'bookmakers.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({
+      schema: CONFIG_SCHEMA,
+      defaults: {freshness: {prematch_policy_mode: 'unified_300s', candidate_ttl_sec: 300}},
+      bookmakers: {
+        nike: {enabled: true, desired_max_rps: 20, initial_rps: 6, workers: 6},
+      },
+    }));
+    const loaded = loadBookmakerConfig({configPath: cfgFile});
+    assert.equal(loaded.authoritative_source, 'bookmakers.json');
+    assert.equal(loaded.bookmakers.nike.effective_ceiling_rps, 20);
+    assert.equal(loaded.bookmakers.nike.initial_rps, 6);
+    assert.equal(loaded.bookmakers.nike.workers, 6);
+    assert.equal(loaded.bookmakers.nike.freshness_mode, 'unified_300s');
+    assert.equal(toAdaptiveCfg(loaded.bookmakers.nike).nike_hard_max_rps, 20);
+
+    // Fail-closed na inline proxy heslo
+    const badFile = path.join(tmp, 'bad.json');
+    fs.writeFileSync(badFile, JSON.stringify({
+      schema: CONFIG_SCHEMA,
+      bookmakers: {nike: {proxy: {mode: 'http', host: 'p', port: 3128, password: 'secret'}}},
+    }));
+    assert.throws(() => loadBookmakerConfig({configPath: badFile}));
+  } finally {
+    fs.rmSync(tmp, {recursive: true, force: true});
+  }
+}
+
+// ------------------------------------------------------------------ C5: pool.mjs
+await (async () => {
+  let paceCalls = 0;
+  let running = 0, peak = 0;
+  const pool = createWorkerPool({
+    maxWorkers: 3,
+    pace: async () => { paceCalls++; return true; },
+  });
+  const mk = (val, ms = 15) => async () => {
+    running++;
+    peak = Math.max(peak, running);
+    await new Promise(r => setTimeout(r, ms));
+    running--;
+    return val;
+  };
+  const a = pool.submit('k1', mk('v1'), {layer: 'detail', priority: 10});
+  const aDup = pool.submit('k1', mk('v1-dup'), {layer: 'detail', priority: 10});
+  assert.equal(a.deduplicated, false);
+  assert.equal(aDup.deduplicated, true);
+  const b = pool.submit('k2', mk('v2'), {layer: 'detail', priority: 20});
+  const c = pool.submit('k3', mk('v3'), {layer: 'overview', priority: 5});
+  const vals = await Promise.all([a.promise, aDup.promise, b.promise, c.promise]);
+  assert.deepEqual(vals, ['v1', 'v1', 'v2', 'v3']);
+  assert.equal(paceCalls, 3);
+  assert.ok(peak <= 3);
+  assert.equal(pool.status().deduplicated, 1);
+  assert.equal(pool.status().executed, 3);
+  pool.stop();
+})();
+
+// ------------------------------------------------------------------ C3: overlap.mjs
+{
+  const plan = {
+    boost: {nike: ['n-boost']},
+    overlap: {
+      nike: {
+        signal_version: 2,
+        stale: false,
+        fixtures: {
+          'n-hi': {bookmaker_count: 3, confidence: 'verified', active_arb: false, compatible_markets: 5},
+          'n-ov': {bookmaker_count: 2, confidence: 'verified', active_arb: false, compatible_markets: 2},
+        },
+      },
+    },
+  };
+  const snap = overlapSnapshot(plan, 'nike');
+  assert.equal(overlapTier(snap, 'n-boost'), 'active_arb');
+  assert.equal(overlapTier(snap, 'n-hi'), 'high_overlap');
+  assert.equal(overlapTier(snap, 'n-ov'), 'overlap');
+  assert.equal(overlapTier(snap, 'n-unmatched'), 'unmatched');
+  assert.ok(priorityScore(snap, 'n-hi', {ageSec: 40, targetSec: 30}) > priorityScore(snap, 'n-unmatched', {ageSec: 40, targetSec: 240}));
+}
+
+// ------------------------------------------------------------------ blocked.mjs & plan.mjs createVerifyPoller
+await (async () => {
+  assert.deepEqual(classifyResponseStatus(403), {blocked: true, reason: '403'});
+  assert.deepEqual(classifyResponseStatus(429), {blocked: true, reason: '429'});
+  assert.deepEqual(classifyResponseStatus(200, '<!doctype html><html><body>Cloudflare</body></html>'), {blocked: true, reason: 'challenge'});
+  assert.deepEqual(classifyResponseStatus(200, '{"ok":true}'), {blocked: false, reason: null});
+
+  const uploaded = [];
+  await reportBlocked({now: () => 1000, upload: async x => uploaded.push(x)}, 'https://www.nike.sk', 429);
+  assert.equal(uploaded.length, 1);
+  assert.equal(uploaded[0].url, 'https://www.nike.sk/__surebet_blocked');
+  assert.equal(uploaded[0].data.status, '429');
+
+  const posted = [];
+  let verifyCalls = 0;
+  const poller = createVerifyPoller({
+    site: 'nike',
+    now: () => 1000,
+    onVerify: async item => { verifyCalls++; return item.fixture_id === 'fx1'; },
+    api: async (url, opts) => {
+      if (url === '/api/ingest-verify') {
+        return {ok: true, text: async () => JSON.stringify({by_site: {nike: [{request_id: 'r1', site: 'nike', fixture_id: 'fx1', deadline_at: 1005}]}})};
+      }
+      posted.push({url, body: JSON.parse(opts.body)});
+      return {ok: true, text: async () => '{"ok":true}'};
+    },
+  });
+  const res = await poller.pollOnce();
+  assert.deepEqual(res, {polled: true, handled: 1});
+  assert.equal(verifyCalls, 1);
+  assert.deepEqual(posted, [{url: '/api/ingest-verify-result', body: {request_id: 'r1', ok: true}}]);
+})();
+
+console.log('test-shared-contracts.mjs: OK – všetky JS Wave 0 konformančné testy prešli');

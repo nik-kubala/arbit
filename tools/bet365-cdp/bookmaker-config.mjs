@@ -1,0 +1,154 @@
+// Centralizovaný loader konfigurácie bookmakerov pre Node/CDP runtime (`surebet-bookmakers-config/1`, C7).
+// Zhodná sémantika s `surebet/bookmaker_config.py`: ak `SUREBET_BOOKMAKERS_CONFIG` chýba, zachováva
+// spätnú kompatibilitu s existujúcim `deploy/automat/prematch.json` (legacy režim).
+import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+export const CONFIG_SCHEMA = 'surebet-bookmakers-config/1';
+export const BUDGETS_SCHEMA = 'surebet-source-budgets/1';
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_BUDGETS_PATH = path.resolve(HERE, '../../surebet/source_budgets.json');
+const PROXY_FORBIDDEN = new Set(['password', 'username', 'user', 'pass', 'url', 'auth']);
+
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMerge(base, override) {
+  const out = {...base};
+  for (const [k, v] of Object.entries(override || {})) {
+    if (isPlainObject(v) && isPlainObject(out[k])) out[k] = deepMerge(out[k], v);
+    else out[k] = v;
+  }
+  return out;
+}
+
+function numOrNull(v, name, minVal = null) {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${name}: očakávam konečné číslo`);
+  if (minVal !== null && v < minVal) throw new Error(`${name}: hodnota ${v} < ${minVal}`);
+  return v;
+}
+
+function validateProxy(raw, label) {
+  if (!raw) return {mode: 'direct', host: null, port: null, credentials_ref: null, remote_dns: true, tls_verify: true};
+  if (!isPlainObject(raw)) throw new Error(`${label}.proxy musí byť objekt`);
+  for (const k of Object.keys(raw)) {
+    if (PROXY_FORBIDDEN.has(k)) throw new Error(`${label}.proxy nesmie obsahovať ${k} – použi credentials_ref`);
+  }
+  const mode = String(raw.mode || 'direct');
+  if (!['direct', 'http', 'socks5'].includes(mode)) throw new Error(`${label}.proxy.mode neplatné: ${mode}`);
+  if (mode !== 'direct') {
+    if (typeof raw.host !== 'string' || !raw.host.trim()) throw new Error(`${label}.proxy.host je povinný`);
+    if (!Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error(`${label}.proxy.port neplatný`);
+  }
+  return {
+    mode,
+    host: mode === 'direct' ? null : raw.host.trim(),
+    port: mode === 'direct' ? null : raw.port,
+    credentials_ref: raw.credentials_ref ? String(raw.credentials_ref).trim() : null,
+    remote_dns: raw.remote_dns !== false,
+    tls_verify: raw.tls_verify !== false,
+  };
+}
+
+export function loadSourceBudgets(budgetsPath = DEFAULT_BUDGETS_PATH) {
+  const raw = JSON.parse(fs.readFileSync(budgetsPath, 'utf8'));
+  if (!isPlainObject(raw) || raw.schema !== BUDGETS_SCHEMA || !isPlainObject(raw.sources)) {
+    throw new Error(`${budgetsPath}: neplatná schéma source_budgets`);
+  }
+  return raw.sources;
+}
+
+export function loadBookmakerConfig({
+  configPath = process.env.SUREBET_BOOKMAKERS_CONFIG || '',
+  budgetsPath = DEFAULT_BUDGETS_PATH,
+  legacyCfg = {},
+} = {}) {
+  const budgets = loadSourceBudgets(budgetsPath);
+  const trimmed = String(configPath || '').trim();
+  if (!trimmed) {
+    const out = {};
+    for (const [key, auth] of Object.entries(budgets)) {
+      const legacyHard = Number(legacyCfg[`${key}_hard_max_rps`]);
+      const legacyInit = Number(legacyCfg[`${key}_initial_rps`]);
+      const eff = Number.isFinite(legacyHard) ? legacyHard : auth.legacy_operating_rps;
+      const init = Number.isFinite(legacyInit) ? legacyInit : eff;
+      out[key] = {
+        key,
+        bookmaker: auth.bookmaker,
+        authoritative_source: 'legacy_fallback',
+        enabled: !auth.active_restriction,
+        authorization_kind: auth.authorization_kind,
+        authorized_max_rps: auth.authorized_max_rps,
+        operator_desired_max_rps: eff,
+        technical_max_rps: auth.technical_max_rps,
+        effective_ceiling_rps: eff,
+        initial_rps: init,
+        workers: 1,
+        background_reserve_share: 0.15,
+        freshness_mode: 'legacy',
+        candidate_ttl_sec: 300,
+        revalidation_deadline_ms: 4000,
+        srl_exclusion: true,
+        proxy: validateProxy(null, key),
+      };
+    }
+    return {authoritative_source: 'legacy_fallback', bookmakers: out};
+  }
+
+  const raw = JSON.parse(fs.readFileSync(trimmed, 'utf8'));
+  if (!isPlainObject(raw) || raw.schema !== CONFIG_SCHEMA) {
+    throw new Error(`${trimmed}: očakávam schému ${CONFIG_SCHEMA}`);
+  }
+  const defaults = isPlainObject(raw.defaults) ? raw.defaults : {};
+  const books = isPlainObject(raw.bookmakers) ? raw.bookmakers : {};
+  const out = {};
+  for (const key of new Set([...Object.keys(budgets), ...Object.keys(books)])) {
+    const auth = budgets[key];
+    if (!auth) throw new Error(`${trimmed}: bookmaker ${key} chýba v source_budgets.json`);
+    const entry = books[key] || {};
+    if (!isPlainObject(entry)) throw new Error(`${trimmed}: bookmakers.${key} musí byť objekt`);
+    const merged = deepMerge(defaults, entry);
+    const desired = numOrNull(entry.desired_max_rps ?? auth.legacy_operating_rps, `bookmakers.${key}.desired_max_rps`, 0.05);
+    const bounds = [auth.authorized_max_rps, desired, auth.technical_max_rps].filter(v => v !== null && v !== undefined);
+    const eff = bounds.length ? Math.min(...bounds) : null;
+    const initRaw = numOrNull(entry.initial_rps ?? auth.legacy_operating_rps, `bookmakers.${key}.initial_rps`, 0.05);
+    const init = initRaw !== null && eff !== null ? Math.min(initRaw, eff) : initRaw;
+    const fresh = isPlainObject(merged.freshness) ? merged.freshness : {};
+    const reval = isPlainObject(merged.revalidation) ? merged.revalidation : {};
+    out[key] = {
+      key,
+      bookmaker: auth.bookmaker,
+      authoritative_source: 'bookmakers.json',
+      enabled: entry.enabled !== undefined ? Boolean(entry.enabled) : !auth.active_restriction,
+      authorization_kind: auth.authorization_kind,
+      authorized_max_rps: auth.authorized_max_rps,
+      operator_desired_max_rps: desired,
+      technical_max_rps: auth.technical_max_rps,
+      effective_ceiling_rps: eff,
+      initial_rps: init,
+      workers: Number.isInteger(entry.workers) && entry.workers >= 1 ? entry.workers : 1,
+      background_reserve_share: Number.isFinite(merged.background_reserve_share) ? merged.background_reserve_share : 0.15,
+      freshness_mode: String(fresh.prematch_policy_mode || fresh.mode || 'legacy'),
+      candidate_ttl_sec: Number(fresh.candidate_ttl_sec || 300),
+      revalidation_deadline_ms: Number(reval.deadline_ms || fresh.refresh_timeout_ms || 4000),
+      srl_exclusion: merged.srl_exclusion === undefined ? true : Boolean(isPlainObject(merged.srl_exclusion) ? merged.srl_exclusion.enabled !== false : merged.srl_exclusion),
+      proxy: validateProxy(merged.proxy, `bookmakers.${key}`),
+    };
+  }
+  return {authoritative_source: 'bookmakers.json', bookmakers: out};
+}
+
+// Premietne vyhodnotenú konfiguráciu do plochých `site_*` kľúčov kompatibilných s `AdaptiveRate`.
+export function toAdaptiveCfg(effectiveBook) {
+  const k = effectiveBook.key;
+  const out = {};
+  if (effectiveBook.initial_rps != null) out[`${k}_initial_rps`] = effectiveBook.initial_rps;
+  if (effectiveBook.effective_ceiling_rps != null) {
+    out[`${k}_hard_max_rps`] = effectiveBook.effective_ceiling_rps;
+    out[`${k}_adaptive_ceiling_rps`] = Math.min(effectiveBook.initial_rps ?? effectiveBook.effective_ceiling_rps, effectiveBook.effective_ceiling_rps);
+  }
+  return out;
+}
