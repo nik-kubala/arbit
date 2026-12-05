@@ -33,7 +33,7 @@ from typing import Callable, Iterable
 
 from ..ingestion.transport.http import Result, percentiles
 from .api import FortunaHTTP
-from .model import REST, Fixture, Market, Sport, Tournament
+from .model import REST, Fixture, Market, Sport, Tournament, is_srl_fixture, is_srl_tournament
 from .parse import Issues, parse_fixture, parse_markets, parse_sport, parse_tournament
 
 log = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class PrematchConfig:
     hot_sec: float = 900              # ako dlho je zápas horúci po boost() (surebet / overenie)
     hot_interval: float = 30          # najdlhší interval hlavného kanála horúceho zápasu
     max_detail_age: float = 7200      # horný strop intervalu detailu
-
+    srl_exclusion: bool = True        # skoré vylúčenie Simulated Reality League (výnimka z Collect all)
 
 @dataclass(frozen=True)
 class FixtureView:
@@ -138,7 +138,8 @@ class FixtureView:
     detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(view=…))
     detail_ids: frozenset = frozenset() # ID trhov poslednej snímky detailu (ich platnosť neskracuje vedľajší kanál)
     detail_adapt: float = 1.0           # násobok podľa volatility v čase toho istého potvrdenia
-
+    has_overview: bool | None = None    # predpočítané pre O(1) _ages() v adaptéri (None = ručná testovacia snímka)
+    has_side_overview: bool | None = None
 
 @dataclass
 class _Listing:
@@ -152,7 +153,7 @@ class _Listing:
     fetched_count: int | None = None
     declared: int | None = None
     not_found: bool = False
-
+    srl_excluded: int = 0
 
 @dataclass
 class _Codebook:
@@ -188,7 +189,7 @@ class _TournamentState:
     sport_ids: set = field(default_factory=set)    # pod ktorými športmi je turnaj zaradený
     branches: dict[str, _Listing] = field(default_factory=dict)
     filtered: bool = False
-
+    srl_excluded: bool = False
 
 @dataclass
 class _FixtureState:
@@ -224,7 +225,9 @@ class _FixtureState:
     relevant_detail_at: float | None = None
     request_floor: float = -1.0                   # po zmene fázy/času nezoberieme odpoveď pre starú udalosť
     counts: dict = field(default_factory=lambda: {k: 0 for k in _COUNT_KEYS})
-
+    has_overview: bool = False
+    has_side_overview: bool = False
+    _view: FixtureView | None = None
 
 @dataclass
 class _Task:
@@ -255,11 +258,17 @@ class _FetchOutcome:
     typed: bool = False                             # overview odoslané s marketTypeIds (typovaný filter)
 
 
-def _market_counts(markets: Iterable[Market]) -> dict[str, int]:
-    """Počty trhov/výsledkov pre status (open = aspoň jeden stávkovateľný výsledok)."""
+def _market_counts(markets: Iterable[Market]) -> tuple[dict[str, int], bool, bool]:
+    """Počty trhov/výsledkov pre status + príznaky overview kanála (pre O(1) _ages() v adaptéri)."""
     c = {k: 0 for k in _COUNT_KEYS}
+    has_ov = has_side = False
     for m in markets:
         c["markets"] += 1
+        if m.endpoint == "overview":
+            if m.overview_request is not None and m.overview_request[1]:
+                has_side = True
+            else:
+                has_ov = True
         any_open = any_susp = False
         for o in m.outcomes:
             c["outcomes"] += 1
@@ -277,8 +286,7 @@ def _market_counts(markets: Iterable[Market]) -> dict[str, int]:
             c["markets_suspended"] += 1
         else:
             c["markets_invalid"] += 1
-    return c
-
+    return c, has_ov, has_side
 
 def _counts_shift(total: dict, removed: dict, added: dict) -> dict:
     for k in _COUNT_KEYS:
@@ -373,7 +381,9 @@ class PrematchEngine:
 
     def __init__(self, http: FortunaHTTP, config: PrematchConfig | None = None,
                  clock: Callable[[], float] = time.time,
-                 priority: Callable[[Fixture, tuple[Market, ...]], tuple[str, float | None]] | None = None) -> None:
+                 priority: Callable[[Fixture, tuple[Market, ...]], tuple[str, float | None]] | None = None,
+                 overview_types_filter: Callable[[str, tuple[str, ...]], tuple[str, ...]] | None = None,
+                 overlap: object | None = None) -> None:
         self.http = http
         self.cfg = config or PrematchConfig()
         if self.cfg.mode not in MODES:
@@ -382,6 +392,9 @@ class PrematchEngine:
             raise ValueError(f"neznámy markets {self.cfg.markets!r} (čakám {MARKETS_MODES})")
         self.clock = clock
         self._priority = priority
+        self._overview_types_filter = overview_types_filter
+        self._filtered_side_types: dict[tuple[str, tuple[str, ...]], tuple[str, ...]] = {}
+        self._overlap = overlap
         self._schedule_fit: tuple[float, float] | None = None
         self._detail_requests_by_priority = Counter()
         self._promoted = Counter()
@@ -448,17 +461,31 @@ class PrematchEngine:
         self._side_requests = 0                      # typované vedľajšie prehľady spolu
         self._side_markets = 0                       # trhy z nich aplikované (počet položiek odpovedí)
         self._side_outcomes = 0                      # výsledky týchto trhov
+        self._srl_excluded_tournaments: set[str] = set()
+        self._srl_excluded_fixtures: set[str] = set()
+        self._refresh_inflight: dict[str, tuple[float, threading.Event, dict]] = {}
 
     # ---------------------------------------------------------------- verejné API
+    def _view_of(self, st: _FixtureState) -> FixtureView:
+        view = st._view
+        if view is None:
+            view = FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
+                               st.detail_at, st.overview_at, st.detail_scale, st.detail_ids, st.detail_adapt,
+                               st.has_overview, st.has_side_overview)
+            st._view = view
+        return view
+
     def views(self) -> list[FixtureView]:
-        """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
+        """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov); nemenné FixtureView sú cachované."""
         with self._lock:
-            out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at, st.detail_scale, st.detail_ids, st.detail_adapt)
-                   for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
+            out = [self._view_of(st) for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
 
+    def view(self, fixture_id: str) -> FixtureView | None:
+        with self._lock:
+            st = self._fixtures.get(fixture_id)
+            return None if st is None else self._view_of(st)
     def refresh_interval(self, fixture: Fixture, now: float, endpoint: str | None = None, hot: bool = True,
                          view: FixtureView | None = None) -> float:
         """Očakávaná perióda obnovy kanála `endpoint` (predvolene hlavného kanála zápasu), nikdy 0.
@@ -485,31 +512,93 @@ class PrematchEngine:
                 return self._interval(st, ep, now, hot=False, side=False)
             return self._interval(st, ep, now, hot=hot)
 
+    def refresh_fixture_detailed(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
+                                 deadline_ms: int | None = None, force_fresh: bool = False) -> dict:
+        """Cielená obnova jedného zápasu s C4 single-flight deduplikáciou, deadlinom a ochranou proti stopu.
+
+        Nikdy neobchádza aktívnu HTTP pauzu/ACCESS-STOP. Pri `force_fresh=True` vždy vyvolá novú
+        zdrojovú požiadavku so `started_at >= začiatok volania`. Pri `force_fresh=False` zdeduplikuje
+        bežiacu ekvivalentnú požiadavku na detail toho istého zápasu.
+        """
+        req_start = self.clock()
+        deadline_at = None if deadline_ms is None else req_start + max(0.0, float(deadline_ms)) / 1000.0
+        if self.http.paused():
+            return {"ok": False, "status": "source_unavailable", "deduplicated": False, "elapsed_ms": 0,
+                    "view": self.view(fixture_id), "error": "http_paused", "source_state": "BLOCKED"}
+        if deadline_at is not None and deadline_at <= req_start:
+            return {"ok": False, "status": "timeout", "deduplicated": False, "elapsed_ms": 0,
+                    "view": self.view(fixture_id), "error": "deadline_exceeded", "source_state": "HEALTHY"}
+        wait_ev: threading.Event | None = None
+        shared_box: dict | None = None
+        my_ev: threading.Event | None = None
+        my_box: dict | None = None
+        with self._lock:
+            st = self._fixtures.get(fixture_id)
+            if st is None or not self._market_schedulable(st.fixture, req_start):
+                return {"ok": False, "status": "not_found", "deduplicated": False, "elapsed_ms": 0,
+                        "view": None, "error": "fixture_not_found_or_closed", "source_state": "HEALTHY"}
+            inflight = self._refresh_inflight.get(fixture_id)
+            if not force_fresh and inflight is not None:
+                _started, wait_ev, shared_box = inflight
+            else:
+                endpoint, probe = self._plan_unit_endpoint(st, req_start)
+                if probe:
+                    self._last_detail_probe = req_start
+                self._inflight_fx[fixture_id] += 1
+                if endpoint == "detail":
+                    self._detail_requests_by_priority[st.priority] += 1
+                my_ev = threading.Event()
+                my_box = {}
+                if not force_fresh or fixture_id not in self._refresh_inflight:
+                    self._refresh_inflight[fixture_id] = (req_start, my_ev, my_box)
+        if wait_ev is not None and shared_box is not None:
+            timeout = None if deadline_at is None else max(0.0, deadline_at - self.clock())
+            finished = wait_ev.wait(timeout=timeout)
+            elapsed = int(max(0.0, (self.clock() - req_start) * 1000.0))
+            if not finished:
+                return {"ok": False, "status": "timeout", "deduplicated": True, "elapsed_ms": elapsed,
+                        "view": self.view(fixture_id), "error": "deadline_exceeded", "source_state": "HEALTHY"}
+            out = dict(shared_box)
+            out["deduplicated"] = True
+            out["elapsed_ms"] = elapsed
+            out["view"] = self.view(fixture_id)
+            return out
+        try:
+            outcomes, _ = self._fetch_unit(_Task(endpoint, fixtures=(fixture_id,), probe=probe))
+        finally:
+            with self._lock:
+                self._release_fixtures((fixture_id,))
+        applied, failed, _skipped = self._apply_outcomes(outcomes)
+        elapsed = int(max(0.0, (self.clock() - req_start) * 1000.0))
+        paused_now = self.http.paused()
+        first_err = next((o.error for o in outcomes if o.error), None)
+        if applied > 0:
+            res = {"ok": True, "status": "refreshed", "deduplicated": False, "elapsed_ms": elapsed,
+                   "view": self.view(fixture_id), "error": None,
+                   "source_state": "BLOCKED" if paused_now else "HEALTHY"}
+        elif paused_now or first_err in ("paused", "blocked"):
+            res = {"ok": False, "status": "source_unavailable", "deduplicated": False, "elapsed_ms": elapsed,
+                   "view": self.view(fixture_id), "error": first_err or "http_paused", "source_state": "BLOCKED"}
+        else:
+            res = {"ok": False, "status": "error", "deduplicated": False, "elapsed_ms": elapsed,
+                   "view": self.view(fixture_id), "error": first_err or ("refresh_failed" if failed else "outdated"),
+                   "source_state": "DEGRADED" if failed else "HEALTHY"}
+        if my_ev is not None and my_box is not None:
+            my_box.update(res)
+            with self._lock:
+                cur = self._refresh_inflight.get(fixture_id)
+                if cur is not None and cur[1] is my_ev:
+                    del self._refresh_inflight[fixture_id]
+            my_ev.set()
+        return res
+
     def refresh_fixture(self, fixture_id: str) -> bool:
         """Obnoví trhy jedného zápasu (overenie pred alertom) vlastnou požiadavkou. True = aplikované čerstvé trhy.
 
         Volateľné z iného vlákna ako `run_cycle`; k rozpracovanej plánovanej požiadavke sa nepripája
         (overenie musí začať až teraz) a stará odpoveď sa zahodí podľa started_at.
         """
-        now = self.clock()
-        with self._lock:
-            st = self._fixtures.get(fixture_id)
-            if st is None or not self._market_schedulable(st.fixture, now):
-                return False
-            endpoint, probe = self._plan_unit_endpoint(st, now)
-            if probe:
-                self._last_detail_probe = now
-            self._inflight_fx[fixture_id] += 1
-            if endpoint == "detail":
-                self._detail_requests_by_priority[st.priority] += 1
-        try:
-            outcomes, _ = self._fetch_unit(_Task(endpoint, fixtures=(fixture_id,), probe=probe))
-        finally:
-            with self._lock:
-                self._release_fixtures((fixture_id,))
-        applied, _failed, _skipped = self._apply_outcomes(outcomes)
-        return applied > 0
-
+        return bool(self.refresh_fixture_detailed(fixture_id, force_fresh=True)["ok"])
     def boost(self, fixture_ids: Iterable[str], now: float | None = None) -> None:
         """Horúce zápasy (surebet, overenie): na `hot_sec` skrátený interval hlavného kanála na `hot_interval`.
         Najviac HOT_SHARE kapacity: pri desiatkach (aj falošných) surebetov by boost inak vyhladoval ostatné zápasy;
@@ -716,7 +805,7 @@ class PrematchEngine:
                                        f"(deklarované {declared}, prijaté {observed}, rozpor počtov {conflict})")
                 elif fresh or ts.branches["matches"].error == "partial_listing":
                     ls = ts.branches["matches"]
-                    received = len(ls.observed_ids if ls.observed_ids is not None else ls.known_ids)
+                    received = len(ls.observed_ids if ls.observed_ids is not None else ls.known_ids) + ls.srl_excluded
                     declared = ls.declared if ls.declared is not None else ts.tournament.fixtures_count
                     if declared is not None and received != declared:
                         mismatches.append({"tournament": tid, "name": ts.tournament.name, "declared": declared,
@@ -753,6 +842,9 @@ class PrematchEngine:
             main_ages: list[float] = []
             detail_ages: list[float] = []
             overview_ages: list[float] = []
+            overview_raw_ages: list[float] = []
+            overview_covered_by_detail = 0
+            overview_ineligible_stale = 0
             lateness: list[float] = []
             uncovered: list[str] = []
             demand = 0.0
@@ -814,9 +906,20 @@ class PrematchEngine:
                 if st.detail_at is not None:
                     with_detail += 1
                     detail_ages.append(now - st.detail_at)
-                if st.overview_at is not None:
+                side_types = self._side_types(st) if (side_on and ep == "detail" and st.priority not in BACKGROUND) else None
+                ov_active = ep == "overview" or side_types is not None
+                if ov_active:
+                    eff_ov = self._overview_at(st)
+                    if eff_ov is not None:
+                        overview_ages.append(max(0.0, now - eff_ov))
+                        if st.overview_at is None or (st.detail_at is not None and st.detail_at > st.overview_at):
+                            overview_covered_by_detail += 1
+                    if st.overview_at is not None:
+                        with_overview += 1
+                        overview_raw_ages.append(max(0.0, now - st.overview_at))
+                elif st.overview_at is not None:
                     with_overview += 1
-                    overview_ages.append(now - st.overview_at)
+                    overview_ineligible_stale += 1
                 if main_at is not None:
                     covered += 1
                     main_ages.append(now - main_at)
@@ -824,7 +927,7 @@ class PrematchEngine:
                 else:
                     uncovered.append(st.fixture.id)
                 demand += 1.0 / interval if ep == "detail" else 1.0 / (interval * batch)
-                if side_on and ep == "detail" and st.priority not in BACKGROUND and self._side_types(st) is not None:
+                if side_types is not None:
                     side = 1.0 / (self._interval(st, "overview", now) * side_batch)
                     side_demand += side
                     demand += side
@@ -878,6 +981,7 @@ class PrematchEngine:
                         "outcomes_per_request": (round(self._side_outcomes / self._side_requests, 1)
                                                  if self._side_requests else None),
                         "demand_rps": round(side_demand, 3),
+                        "types_filtered": self._overview_types_filter is not None,
                     },
                     "codebook": {
                         "sports": len(self._codebook_sports()),
@@ -904,6 +1008,7 @@ class PrematchEngine:
                 "tournaments": {
                     "listed": len(self._tournaments), "fetched_ok": t_ok, "failed": t_failed,
                     "pending": t_pending, "never_fetched": t_never, "non_match": t_non_match, "filtered": t_filtered,
+                    "srl_excluded": len(self._srl_excluded_tournaments),
                     "partial_listings": sum(ls.error == "partial_listing"
                                             for ts in self._tournaments.values() for ls in ts.branches.values()),
                     "count_mismatches": mismatches, "sport_sums": sport_sums,
@@ -915,6 +1020,7 @@ class PrematchEngine:
                     "max_overdue_sec": max_overdue, "oldest_markets_age_sec": oldest_age,
                     "removed": self._removed_fixtures, "started": f_started,
                     "native_closed": unschedulable,
+                    "srl_excluded": len(self._srl_excluded_fixtures),
                     "outrights": non_match_counts["otrt"], "races": non_match_counts["race"],
                 },
                 "coverage": {
@@ -932,10 +1038,12 @@ class PrematchEngine:
                     "main_age_sec": _age_stats(main_ages),
                     "detail_age_sec": _age_stats(detail_ages),
                     "overview_age_sec": _age_stats(overview_ages),
+                    "overview_raw_age_sec": _age_stats(overview_raw_ages),
+                    "overview_covered_by_detail": overview_covered_by_detail,
+                    "overview_ineligible_stale": overview_ineligible_stale,
                     "lateness": percentiles(lateness, digits=2),
                     "full_detail_refresh_sec": (round(max(detail_ages), 1)
                                                 if detail_ages and with_detail == eligible else None),
-                    # posledných DIAG_SAMPLES udalostí: medzera medzi úspešnými detailmi podľa pásma, oneskorenie
                     # splatného detailu pri výbere (0 = včas) a čakanie nového zápasu na prvý detail
                     "refresh_gap_sec": {label: _age_stats(v) for label, v in sorted(gaps.items())},
                     "queue_delay_sec": _age_stats(list(self._diag_delay)),
@@ -956,6 +1064,12 @@ class PrematchEngine:
                     "groups": groups,
                     "detail_attempts_by_priority": dict(self._detail_requests_by_priority),
                     "promoted_to_relevant": dict(self._promoted),
+                    "overlap": self._overlap.status(now) if self._overlap is not None else None,
+                },
+                "srl": {
+                    "exclusion": cfg.srl_exclusion,
+                    "excluded_tournaments": len(self._srl_excluded_tournaments),
+                    "excluded_fixtures": len(self._srl_excluded_fixtures),
                 },
                 "issues": self._issues.as_dict(),
                 "invalid": {k: v for k, v in sorted(self._invalid.items())},
@@ -986,12 +1100,19 @@ class PrematchEngine:
 
     def _side_types(self, st: _FixtureState) -> tuple | None:
         """Zoradené overview typy športu zápasu pre typovaný vedľajší kanál; None = bez úspešného codebooku
-        alebo s autoritatívne prázdnym zoznamom – taký zápas vedľajší kanál nemá (detail beží ako doteraz)."""
-        book = self._codebooks.get(st.fixture.sport_id or "")
+        alebo bez užitočných (klasifikovaných) typov – taký zápas vedľajší kanál nemá (detail beží ako doteraz)."""
+        sid = st.fixture.sport_id or ""
+        book = self._codebooks.get(sid)
         if book is None or not book.types:
             return None
-        return book.types
-
+        if self._overview_types_filter is None:
+            return book.types
+        key = (sid, book.types)
+        filtered = self._filtered_side_types.get(key)
+        if filtered is None:
+            filtered = tuple(self._overview_types_filter(sid, book.types))
+            self._filtered_side_types[key] = filtered
+        return filtered or None
     def _codebook_sports(self) -> set[str]:
         """Športy so známy PREMATCH zápasom – pre ne sa drží codebook overview typov."""
         return {st.fixture.sport_id for st in self._fixtures.values()
@@ -1078,10 +1199,13 @@ class PrematchEngine:
             if cfg.fit:
                 seconds *= self._fit_scale(now) if scale is None else scale
             seconds = min(seconds * (self._adapt(st) if adapt is None else adapt), cfg.max_detail_age)
+        if hot and self._overlap is not None and st.priority not in BACKGROUND:
+            seconds = float(self._overlap.effective_target_sec(seconds, "FortunaSK", st.fixture.id, now=now))
+            if endpoint == "detail":
+                seconds = min(seconds, cfg.max_detail_age)
         if hot and not side and st.hot_until > now:
             seconds = min(seconds, cfg.hot_interval)
         return max(seconds, 0.001)
-
     def _fit_scale(self, now: float, *, scheduling: bool = False) -> float:
         """Násobok pásiem detailu, pri ktorom Σ 1/interval detailu = kapacita − štruktúra − overview/boost.
         Štruktúra je `_structure_load` (pri záťaži odložená obnova); malé prekročenie objavovaním a retry
@@ -1394,10 +1518,45 @@ class PrematchEngine:
     def _fill_group(self, now: float, need: int, taken: set[str], kind: str,
                     type_union: set[str] | None) -> list[str]:
         """Doplní dávku overview rovnakého druhu (`kind`): najprv splatní kandidáti, potom tí, ktorým uplynula
-        polovica intervalu. Vedľajšia dávka berie len zápasy s codebookom, ktoré sa zmestia do capu únie typov;
-        hlavná dávka len zápasy, ktorým je prehľad hlavným kanálom (zmiešanie by typovanie rozbilo)."""
+        polovica intervalu. Vedľajšia dávka najprv zoskupí zápasy rovnakého športu (0 nových typov v `type_union`),
+        až potom dopĺňa iné športy do `side_type_cap`; hlavná dávka mieša len hlavné zápasy."""
         out: list[str] = []
         rank = self._rank
+        fill = self._rank_fill
+        if kind == "side" and type_union is not None:
+            # 1. priechod: rovnaký šport / podmnožina typov (nepridáva cudzie marketTypeIds do jednej dávky)
+            for idx in range(self._rank_ov_pos, len(rank)):
+                if len(out) >= need:
+                    return out
+                _prio, fid, channel = rank[idx]
+                if channel != "side" or fid in taken:
+                    continue
+                st = self._valid_entry(fid, channel, now)
+                if st is None:
+                    continue
+                types = self._side_types(st)
+                if types is None or not set(types).issubset(type_union):
+                    continue
+                out.append(fid)
+                taken.add(fid)
+                self._rank_taken.add((fid, channel))
+                if self.cfg.mode == "max":
+                    self._cycle_seen.add(fid)
+            for idx in range(self._rank_fill_pos, len(fill)):
+                if len(out) >= need:
+                    return out
+                _prio, fid, channel = fill[idx]
+                if fid in taken:
+                    continue
+                st = self._valid_entry(fid, channel, now, fill=True)
+                if st is None:
+                    continue
+                types = self._side_types(st)
+                if types is None or not set(types).issubset(type_union):
+                    continue
+                out.append(fid)
+                taken.add(fid)
+                self._rank_taken.add((fid, channel))
         while self._rank_ov_pos < len(rank) and len(out) < need:
             _prio, fid, channel = rank[self._rank_ov_pos]
             self._rank_ov_pos += 1                       # detailové položky ostávajú pre _next_entry (vlastný ukazovateľ)
@@ -1420,7 +1579,6 @@ class PrematchEngine:
             self._rank_taken.add((fid, channel))
             if self.cfg.mode == "max":
                 self._cycle_seen.add(fid)
-        fill = self._rank_fill
         while kind == "side" and self._rank_fill_pos < len(fill) and len(out) < need:
             _prio, fid, channel = fill[self._rank_fill_pos]
             self._rank_fill_pos += 1
@@ -1758,6 +1916,14 @@ class PrematchEngine:
             else:
                 ts.tournament = tournament
             ts.sport_ids.add(sid)
+            srl_t = self.cfg.srl_exclusion and is_srl_tournament(tournament, sport_id=sid)
+            ts.srl_excluded = srl_t
+            if srl_t:
+                self._srl_excluded_tournaments.add(tournament.id)
+                ts.branches = {}
+                ts.filtered = True
+                sport.tournament_ids.add(tournament.id)
+                continue
             branches = (kind for kind in TOURNAMENT_BRANCHES
                         if kind.upper() in tournament.features and tournament.fixtures_count != 0)
             previous = ts.branches if not complete else {}
@@ -1794,10 +1960,9 @@ class PrematchEngine:
         listings = [ls for ls in ts.branches.values() if ls.observed_ids is not None]
         if not listings:
             return None, declared, False
-        observed = len(set().union(*(ls.observed_ids for ls in listings)))
+        observed = len(set().union(*(ls.observed_ids for ls in listings))) + sum(ls.srl_excluded for ls in listings)
         conflict = any(ls.declared is not None and ls.declared != declared for ls in listings)
         return observed, declared, conflict
-
     @staticmethod
     def _non_match_complete(ts: _TournamentState, observed: int | None, declared: int | None,
                             conflict: bool) -> bool:
@@ -1878,8 +2043,16 @@ class PrematchEngine:
                     error = "incomplete_races_catalogue"
 
         new_ids: set[str] = set()
+        srl_in_listing = 0
         for fixture in parsed:
             if kind == "races" and self._filtered_tournaments and fixture.tournament_id not in self._filtered_tournaments:
+                continue
+            owner = self._tournaments.get(fixture.tournament_id)
+            league_name = (race_tours[fixture.tournament_id].name if kind == "races"
+                           else ((owner.tournament.name if owner is not None else None) or ts.tournament.name))
+            if self.cfg.srl_exclusion and is_srl_fixture(fixture, league=league_name):
+                srl_in_listing += 1
+                self._srl_excluded_fixtures.add(fixture.id)
                 continue
             new_ids.add(fixture.id)
             st = self._fixtures.get(fixture.id)
@@ -1893,13 +2066,13 @@ class PrematchEngine:
             else:
                 changed = (fixture.sport_id, fixture.home, fixture.away) != (st.fixture.sport_id, st.fixture.home, st.fixture.away)
                 st.fixture = fixture
+                st._view = None
                 if changed:
                     self._classify_priority(st)
-            owner = self._tournaments.get(fixture.tournament_id)
-            if kind == "races":
-                st.league = race_tours[fixture.tournament_id].name
-            else:
-                st.league = (owner.tournament.name if owner is not None else None) or ts.tournament.name
+            if st.league != league_name:
+                st.league = league_name
+                st._view = None
+        ls.srl_excluded = srl_in_listing
         ls.attempt_at = res.finished_at
         ls.error = error
         if error is not None:
@@ -2136,16 +2309,19 @@ class PrematchEngine:
                             st.overview_authoritative_started_at = o.started_at
                         st.overview_at, st.overview_started_at, st.overview_retry_at = (
                             o.finished_at, o.started_at, 0.0)
-                    new_counts = _market_counts(markets)
+                    new_counts, has_ov, has_side = _market_counts(markets)
                     self._totals = _counts_shift(self._totals, st.counts, new_counts)
                     st.counts = new_counts
                     st.markets = markets
+                    st.has_overview = has_ov
+                    st.has_side_overview = has_side
                     self._classify_priority(st)
                     if authoritative:
                         # čerstvosť celej zostavy potvrdzuje len autoritatívna odpoveď (detail, hlavný prehľad);
                         # vedľajší typovaný prehľad obnoví čas len vráteným trhom (ich Market.received_at)
                         st.markets_at = o.finished_at
                         st.markets_endpoint = o.endpoint
+                    st._view = None
                     st.fetch_ok += 1
                     if o.issues is not None:
                         self._issues.merge(o.issues)

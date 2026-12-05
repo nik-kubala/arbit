@@ -5,6 +5,7 @@ polovičnú zmenu trhu (mix starých a nových kurzov).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -137,3 +138,60 @@ class Tournament:
     features: tuple = ()
     seo: str | None = None
     extra: dict = field(default_factory=dict, hash=False, compare=False)
+
+# Skutočné e-športy Fortuny (CS2, LoL, Dota 2, Overwatch, Valorant) – pri nich sa token „SRL“ v názve
+# tímu/turnaja nesmie zameniť za Simulated Reality League.
+ESPORT_SPORT_IDS = frozenset(("ufo:sprt:02", "ufo:sprt:03", "ufo:sprt:04", "ufo:sprt:08", "ufo:sprt:23"))
+_SRL_PHRASE = re.compile(r"\bsimulated[\s_-]+reality\b", re.I)
+_SRL_TOKEN = re.compile(r"(?<![A-Za-z0-9])srl(?![A-Za-z0-9])", re.I)
+_SRL_LEGAL = re.compile(r"\bs\.r\.l\.?\b", re.I)
+
+
+def _has_srl_marker(text: str | None, *, allow_token: bool) -> bool:
+    if not text:
+        return False
+    if _SRL_PHRASE.search(text):
+        return True
+    if not allow_token:
+        return False
+    cleaned = _SRL_LEGAL.sub("", text)
+    return _SRL_TOKEN.search(cleaned) is not None
+
+
+def _extra_srl_flag(extra: dict | None) -> bool:
+    if not isinstance(extra, dict):
+        return False
+    return bool(extra.get("srl") is True or extra.get("isSrl") is True
+                or extra.get("isSimulatedReality") is True)
+
+
+def is_srl_tournament(tournament: Tournament, *, sport_id: str | None = None,
+                      category_name: str | None = None, category_seo: str | None = None) -> bool:
+    """Spoľahlivá detekcia Simulated Reality League turnaja bez falošných pozitív na e-športoch/S.r.l."""
+    if _extra_srl_flag(tournament.extra):
+        return True
+    sid = sport_id or tournament.sport_id or ""
+    allow_token = sid not in ESPORT_SPORT_IDS
+    extra_cat = tournament.extra.get("categoryName") if isinstance(tournament.extra, dict) else None
+    extra_cat_seo = tournament.extra.get("categorySeoName") if isinstance(tournament.extra, dict) else None
+    for field_val in (tournament.name, tournament.seo, category_name, category_seo, extra_cat, extra_cat_seo):
+        if isinstance(field_val, str) and _has_srl_marker(field_val, allow_token=allow_token):
+            return True
+    return False
+
+
+def is_srl_fixture(fixture: Fixture, *, league: str | None = None) -> bool:
+    """Spoľahlivá detekcia SRL udalosti z metadát turnaja, kategórie, SEO a účastníkov.
+
+    Chráni skutočné e-športy (ESPORT_SPORT_IDS), právne formy „S.r.l.“ a náhodné podreťazce („Isrl“).
+    """
+    if _extra_srl_flag(fixture.extra):
+        return True
+    allow_token = (fixture.sport_id or "") not in ESPORT_SPORT_IDS
+    for field_val in (league, fixture.tournament_seo, fixture.category_seo, fixture.seo, fixture.name):
+        if _has_srl_marker(field_val, allow_token=allow_token):
+            return True
+    for p in fixture.participants:
+        if _has_srl_marker(p.name, allow_token=allow_token):
+            return True
+    return False

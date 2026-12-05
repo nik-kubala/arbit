@@ -1000,3 +1000,36 @@ Návrat k `3abdcd27fb4f`: zastav iba Fortunu, odlož iba tento drop-in a vykonaj
 `systemctl daemon-reload`. Over pôvodný `PYTHONPATH`, aktívny guard, `surebetctl
 collection check`, schválenie zberu a neprítomnosť Fortuna `ACCESS-STOP`; potom
 spusti len Fortunu. Technický drop-in, `native_rate.json` a ostatné služby ponechaj.
+
+## Wave 1 – offline overenie a benchmarky (5. 12. 2026)
+
+Základná revízia: `5b377907e7624d69e6031f7f9f26220c5308bc7f` (`feat/shared-core-contracts`), vetva `feat/fortuna-v2-acquisition` (`/tmp/surebet-ws-fortuna`). **Všetky overenia prebehli výhradne offline (0 živých požiadaviek na Fortunu, 0 zmien na `proxmox2` ani `surebet_miro`, Tipos `ACCESS-STOP` nedotknutý).**
+
+### Spustené testovacie sady
+
+| Príkaz | Runtime | Výsledok |
+|---|---|---|
+| `python -m surebet.fortuna.tests` | Python 3.11 (`uv`), 3.14 (`uv`), 3.15 (`venv`) | OK |
+| `python -m surebet.fortuna.tests_prematch` | Python 3.11 (`uv`), 3.14 (`uv`), 3.15 (`venv`) | OK – 60 scenárov offline (vrátane 4 nových Wave 1) |
+| `python -m surebet.bookmakers.fortuna.tests` | Python 3.11 (`uv`), 3.14 (`uv`), 3.15 (`venv`) | OK – 15 zachytení + 4 nové Wave 1 sady |
+| `python -m surebet.ingestion.tests_shared_contracts` | Python 3.11 (`uv`), 3.14 (`uv`), 3.15 (`venv`) | OK – 11 konformančných scenárov |
+| `python -m surebet.tests` | Python 3.15 (`venv`) | Všetky testy prešli ✅ |
+| `node tools/bet365-cdp/test-shared-contracts.mjs` | Node.js | OK – všetky JS Wave 0 testy |
+| Izolované `python -m surebet.main --demo --once` (temp CWD, prázdne `TELEGRAM_*`) | Python 3.15 (`venv`) | OK (`events: 1`, zapísaný `state.json`) |
+
+### Reprodukovateľné offline porovnanie pred/po
+
+1. **CPU a pamäť (`detail_1xn-014.json.gz` + syntetický workload 2 371 zápasov × 80 trhov, Python 3.15):**
+   - `parse_markets(detail_1xn-014.json.gz)` medián (5 behov): `26,62 ms → 23,67 ms` (−11,1 %).
+   - `FortunaAdapter.collect()` prvý snapshot: `4 531,69 ms → 3 775,79 ms` (−16,7 %), peak `tracemalloc` `166,05 → 164,62 MiB`.
+   - `FortunaAdapter.collect()` ustálený stav (medián 10 behov, 0 zmien): `13,97 ms → 6,50 ms` (−53,5 %, 2,15× rýchlejšie).
+   - Voliteľné závislosti: `orjson` ani `brotli`/`brotlicffi` nie sú v prostredí nainštalované (`urllib3 2.8.0` posiela `Accept-Encoding: gzip, deflate, zstd`).
+2. **Offline mock plánovač (600 reálnych zápasov naprieč 4 športmi, simulovaný deterministický strop 18 trhov/zápas v prehľade):**
+   - **Rovnaký rozpočet 4 req/s (Pred `5b37790` → Po Wave 1):** užitočné trhy na prehľad `0,0/892,5 (0,0 %) → 410,2/410,2 (100,0 %)`; veľkosť prehľadu `756,4 → 369,8 KB/req` (−51,1 %); `main_age` p50/p95 `51,0/222,3 s → 3,6/132,0 s`; `status.overview_age_sec` p95 `244,2 s → 132,0 s` (anomália odstránená).
+   - **Úspora SRL pri 4 req/s (600 reálnych + 120 SRL zápasov, Pred → Po):** zozbierané zápasy `720 → 600` (`excluded_tournaments: 2`, 0 požiadaviek na SRL), detaily `1 398 → 1 211` (−13,4 %), celkový JSON `39,58 → 30,95 MB` (−21,8 %), `detail_age` reálnych zápasov p50/p95 `148,5/398,4 s → 95,4/222,0 s`.
+   - **Modelovaný cieľ 20 req/s (offline mock, 600 reálnych zápasov):** `detail_age` p50 `30,4 s` / p95 `57,3 s` / p99 `59,7 s`, `main_age` p50 `10,4 s` / p95 `37,3 s`. C4 cielená obnova (`force_fresh=True`): `status="refreshed"`, potvrdenie za `+0,1 s` (@ 20 req/s) / `+0,3 s` (@ 4 req/s).
+
+### Hranice dôkazu a čakajúca integrácia
+
+- Offline mock nepreukazuje reálne chovanie produkčnej siete ani skutočnú latenciu pri 20 req/s; aktiváciu `unified_300s` a vyššieho stropu riadi Shared Core až po spoločnom integračnom teste.
+- Chýbajúce zdieľané moduly z Wave 0 (`surebet/ingestion/proxy.py`, `surebet/ingestion/conformance.py`, `ReviewQueue.submit`, posun C6 metadát cez `PoliteHTTP`, e-športové periódy/metriky v `semantics.py`) ostávajú zaznamenané ako zmenové požiadavky pre Shared Core a Matching.

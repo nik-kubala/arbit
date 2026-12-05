@@ -319,7 +319,7 @@ class SimSession:
         self.world, self.clock = world, clock
         self.headers: dict = {}
 
-    def get(self, url: str, params=None, timeout=None, stream=False) -> _Resp:
+    def get(self, url: str, params=None, timeout=None, stream=False, **_kw) -> _Resp:
         t = self.clock.t
         resp = self.world.respond(url[len(BASE):], dict(params or {}), t)
         self.clock.t = t + self.world.latency

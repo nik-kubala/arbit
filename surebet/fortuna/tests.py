@@ -253,7 +253,7 @@ class FakeSession:
         self.script = list(script)
         self.calls: list = []
 
-    def get(self, url, params=None, timeout=None, stream=False):
+    def get(self, url, params=None, timeout=None, stream=False, **_kw):
         self.calls.append((url, params))
         item = self.script.pop(0)
         if isinstance(item, Exception):
@@ -376,7 +376,7 @@ def test_http_transport() -> None:
     class Slow:
         headers: dict = {}
 
-        def get(self, url, params=None, timeout=None, stream=False):
+        def get(self, url, params=None, timeout=None, stream=False, **_kw):
             with lock:
                 active[0] += 1
                 peak[0] = max(peak[0], active[0])

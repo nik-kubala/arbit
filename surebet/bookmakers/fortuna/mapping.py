@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 from ...fortuna import model as fm
-from ...ingestion import semantics
+from ...ingestion import deeplink, semantics
 from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH, NOT_APPLICABLE,
                                    OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market,
                                    Selection, Semantics, interval_role)
@@ -29,12 +29,21 @@ SPORTS = {
     "ufo:sprt:00": "soccer", "ufo:sprt:0x": "tennis", "ufo:sprt:0i": "basketball", "ufo:sprt:0j": "tabletennis",
     "ufo:sprt:0w": "icehockey", "ufo:sprt:0m": "volleyball", "ufo:sprt:0y": "handball",
     "ufo:sprt:02": "esports", "ufo:sprt:03": "esports", "ufo:sprt:04": "esports",
+    "ufo:sprt:08": "esports", "ufo:sprt:23": "esports",
 }
+# Kanonické označenie e-športovej hry podľa SHARED_CONTRACTS.md C1 (`extra["esport_game"]`).
+ESPORT_GAMES: dict[str, str] = {
+    "ufo:sprt:02": "cs",
+    "ufo:sprt:03": "lol",
+    "ufo:sprt:04": "dota",
+    "ufo:sprt:08": "ow",
+    "ufo:sprt:23": "valorant",
+}
+FORTUNA_DEEP_LINK = deeplink.DEFAULT_CAPABILITIES["FortunaSK"]
 SCORE_SPORTS = {"soccer"}      # skóre posielame len tam, kde je jeho tvar overený proti iným zdrojom
 ACTIVE, LIVE_KIND = "ACTIVE", "LIVE"   # natívne hodnoty `status` a `kind` (zápas aj trh)
 
-
-NAMES, OVER_UNDER, TEAM_HANDICAP = "names", "over_under", "team_handicap"
+NAMES, OVER_UNDER, TEAM_HANDICAP, TEAM_NAMES = "names", "over_under", "team_handicap", "team_names"
 PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM = "period_names", "period_over_under", "period_team"
 EURO_HANDICAP = "euro_handicap"
 SIDE_HANDICAP = "side_handicap"
@@ -93,13 +102,18 @@ _COMBO_B = {"Áno": "yes", "Ano": "yes", "Nie": "no"}
 _WIN3 = Semantics(WINNER, 3, MATCH, REGULATION)
 _H1WIN3 = Semantics(WINNER, 3, "half1", REGULATION)
 _H2WIN3 = Semantics(WINNER, 3, "half2", REGULATION)
+_Q1WIN3 = Semantics(WINNER, 3, "quarter1", REGULATION)
 _GOALS_T = Semantics(TOTALS, 2, MATCH, REGULATION, "goals")
 _H1GOALS = Semantics(TOTALS, 2, "half1", REGULATION, "goals")
 _H2GOALS = Semantics(TOTALS, 2, "half2", REGULATION, "goals")
+_PTS_M_REG = Semantics(TOTALS, 2, MATCH, REGULATION, "points")
+_PTS_H1_REG = Semantics(TOTALS, 2, "half1", REGULATION, "points")
+_PTS_Q1_REG = Semantics(TOTALS, 2, "quarter1", REGULATION, "points")
 _BTTS_M = Semantics(BTTS, 2, MATCH, REGULATION)
 _BTTS_H1 = Semantics(BTTS, 2, "half1", REGULATION)
 _BTTS_H2 = Semantics(BTTS, 2, "half2", REGULATION)
 _LINE = r"(\d+(?:[.,]\d+)?)"
+_SNAP_EVIDENCE = "produkčné snímky Fortuny 30. 11. 2026 (export_before + after-2314); " + _RULES_EVIDENCE
 
 
 def _count_interval(name: str) -> str | None:
@@ -164,6 +178,7 @@ TYPE_RULES: dict[str, Rule] = {
     # (`total_goals` ≠ `total_goals(incl._ot_and_decisive_so)`)
     "ufo:mtyp:0w-05": Rule(_GOALS_REG, None, "total_goals", _prod(213, _HOCKEY_REC), OVER_UNDER),
     # futbal ufo:sprt:00 – prevzaté z produkčného zdroja (ten ich mapoval podľa názvu typu)
+    "ufo:mtyp:00-00": Rule(_WIN3_REG, _1X2, "match", "futbal 1X2 riadny čas; " + _SNAP_EVIDENCE),
     "ufo:mtyp:00-2d": Rule(Semantics(WINNER, 3, "half1", REGULATION), _1X2, "1st_half",
                            _prod(191, "detail_1xn-014, detail_1xn-027")),
     "ufo:mtyp:00-03": Rule(Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), _12, "draw_no_bet",
@@ -382,9 +397,157 @@ TYPE_RULES: dict[str, Rule] = {
                           "~ 1X2 1. polčasu max |ΔP| 0,0102, P(FT combo) ~ 1X2 max |ΔP| 0,0153, "
                           "P(totály combo) ~ počet gólov v 1. polčase 0,5 max |ΔP| 0,0154 (1 trh, "
                           "detail_1xn-014; 24. 11. 2026)", COMBO_NAMES),
+    # basketbal ufo:sprt:0i – overené naprieč produkčnými snímkami (0 nezhôd čiar, 0 neštandardných variantov).
+    # Celozápasové OT trhy nesú výslovné „(vrátane predĺženia)“; štvrtinové/polčasové/1X2 trhy sú riadny čas.
+    "ufo:mtyp:0i-00": Rule(_WIN3_REG, _1X2, "match", _SNAP_EVIDENCE),
+    "ufo:mtyp:0i-04": Rule(_WIN2_OT, _12, "winner_(including_overtime)",
+                           "basketbal víťaz vrátane predĺženia; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0i-06": Rule(Semantics(HANDICAP, 2, MATCH, OVERTIME, "points"), None,
+                           "handicap_(including_overtime)",
+                           "basketbal handicap bodov vrátane predĺženia; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0i-07": Rule(Semantics(TOTALS, 2, MATCH, OVERTIME, "points"), None,
+                           "total_points_(including_overtime)",
+                           "basketbal počet bodov vrátane predĺženia; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0i-08": Rule(Semantics(TOTALS, 2, MATCH, OVERTIME, "points", side="home"), None, None,
+                           "basketbal domáci počet bodov vrátane predĺženia; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="home", suffix="počet bodov (vrátane predĺženia)"),
+    "ufo:mtyp:0i-09": Rule(Semantics(TOTALS, 2, MATCH, OVERTIME, "points", side="away"), None, None,
+                           "basketbal hostia počet bodov vrátane predĺženia; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="away", suffix="počet bodov (vrátane predĺženia)"),
+    "ufo:mtyp:0i-0h": Rule(_H1WIN3, _1X2, "1st_half", "basketbal 1. polčas 1X2; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0i-0i": Rule(Semantics(DRAW_NO_BET, 2, "half1", REGULATION), _12, "1st_half:_draw_no_bet",
+                           "basketbal 1. polčas stávka bez remízy; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0i-0j": Rule(Semantics(HANDICAP, 2, "half1", REGULATION, "points"), None, "1st_half:_handicap",
+                           "basketbal 1. polčas handicap bodov; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0i-0k": Rule(_PTS_H1_REG, None, "1st_half:_total_points",
+                           "basketbal 1. polčas počet bodov; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0i-0l": Rule(Semantics(TOTALS, 2, "half1", REGULATION, "points", side="home"), None, None,
+                           "basketbal 1. polčas domáci počet bodov; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="home", suffix="počet bodov v 1. polčase"),
+    "ufo:mtyp:0i-0m": Rule(Semantics(TOTALS, 2, "half1", REGULATION, "points", side="away"), None, None,
+                           "basketbal 1. polčas hostia počet bodov; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="away", suffix="počet bodov v 1. polčase"),
+    "ufo:mtyp:0i-0b": Rule(_Q1WIN3, _1X2, "1st_quarter", "basketbal 1. štvrtina 1X2; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0i-0c": Rule(_PTS_Q1_REG, None, "1st_quarter:_total_points",
+                           "basketbal 1. štvrtina počet bodov; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0i-1b": Rule(Semantics(HANDICAP, 2, "quarter1", REGULATION, "points"), None, "quarter_1:_handicap",
+                           "basketbal 1. štvrtina handicap bodov; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0i-0o": Rule(Semantics(TOTALS, 2, "quarter1", REGULATION, "points", side="home"), None, None,
+                           "basketbal 1. štvrtina domáci počet bodov; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="home", suffix="počet bodov v 1. štvrtine"),
+    "ufo:mtyp:0i-0p": Rule(Semantics(TOTALS, 2, "quarter1", REGULATION, "points", side="away"), None, None,
+                           "basketbal 1. štvrtina hostia počet bodov; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="away", suffix="počet bodov v 1. štvrtine"),
+    "ufo:mtyp:0i-0g": Rule(Semantics(COMBO, 9, parts=(_H1WIN3, _WIN3)), None, "half_time/full_time",
+                           "basketbal polčas/zápas (riadny čas, 1/0/2); " + _SNAP_EVIDENCE, COMBO_NAMES),
+    "ufo:mtyp:0i-0f": Rule(Semantics(COMBO, 6, parts=(_WIN3, _PTS_M_REG)), None, None,
+                           "basketbal výsledok zápasu a počet bodov v zápase (riadny čas); " + _SNAP_EVIDENCE,
+                           COMBO_NAMES),
+    "ufo:mtyp:0i-02": Rule(Semantics(COMBO, 6, parts=(_H1WIN3, _PTS_H1_REG)), None, None,
+                           "basketbal 1. polčas výsledok a počet bodov; " + _SNAP_EVIDENCE, COMBO_NAMES),
+    "ufo:mtyp:0i-01": Rule(Semantics(COMBO, 6, parts=(_Q1WIN3, _PTS_Q1_REG)), None, None,
+                           "basketbal 1. štvrtina výsledok a počet bodov; " + _SNAP_EVIDENCE, COMBO_NAMES),
+    # hádzaná ufo:sprt:0y – všetko „v zápase“ = 60 min riadny čas (Herný plán § 15.2, § 14.11)
+    "ufo:mtyp:0y-00": Rule(_WIN3_REG, _1X2, "match", "hádzaná 1X2 riadny čas; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-01": Rule(_DC_REG, _DC, "match_-_double_chance", "hádzaná dvojtip riadny čas; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-02": Rule(Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), _12, "draw_no_bet",
+                           "hádzaná stávka bez remízy riadny čas; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-04": Rule(Semantics(HANDICAP, 2, MATCH, REGULATION, "goals"), None, "match:_handicap",
+                           "hádzaná handicap gólov riadny čas; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0y-05": Rule(_GOALS_REG, None, "total_goals",
+                           "hádzaná počet gólov v zápase riadny čas; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0y-06": Rule(Semantics(TOTALS, 2, MATCH, REGULATION, "goals", side="home"), None, None,
+                           "hádzaná domáci počet gólov v zápase; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="home", suffix="počet gólov v zápase"),
+    "ufo:mtyp:0y-07": Rule(Semantics(TOTALS, 2, MATCH, REGULATION, "goals", side="away"), None, None,
+                           "hádzaná hostia počet gólov v zápase; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="away", suffix="počet gólov v zápase"),
+    "ufo:mtyp:0y-0a": Rule(Semantics(COMBO, 9, parts=(_H1WIN3, _WIN3)), None, "half_time/full_time",
+                           "hádzaná polčas/zápas (riadny čas); " + _SNAP_EVIDENCE, COMBO_NAMES),
+    "ufo:mtyp:0y-09": Rule(Semantics(COMBO, 6, parts=(_WIN3, _GOALS_T)), None, None,
+                           "hádzaná výsledok zápasu a počet gólov (riadny čas); " + _SNAP_EVIDENCE, COMBO_NAMES),
+    "ufo:mtyp:0y-0c": Rule(_H1WIN3, _1X2, "1st_half", "hádzaná 1. polčas 1X2; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-0d": Rule(Semantics(DOUBLE_CHANCE, 3, "half1", REGULATION), _DC, "1st_half_-_double_chance",
+                           "hádzaná 1. polčas dvojtip; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-0e": Rule(Semantics(DRAW_NO_BET, 2, "half1", REGULATION), _12, "1st_half:_draw_no_bet",
+                           "hádzaná 1. polčas stávka bez remízy; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-0f": Rule(Semantics(HANDICAP, 2, "half1", REGULATION, "goals"), None, "1st_half:_handicap",
+                           "hádzaná 1. polčas handicap gólov; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0y-0g": Rule(_H1GOALS, None, "1st_half_total_goals",
+                           "hádzaná 1. polčas počet gólov; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0y-0i": Rule(_H2WIN3, _1X2, "2nd_half", "hádzaná 2. polčas 1X2; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0y-0j": Rule(Semantics(DRAW_NO_BET, 2, "half2", REGULATION), _12, "2nd_half:_draw_no_bet",
+                           "hádzaná 2. polčas stávka bez remízy; " + _SNAP_EVIDENCE),
+    # tenis ufo:sprt:0x – kanonická klasifikácia oddelená od cross-bookmaker pravidiel skreču (settlement.py)
+    "ufo:mtyp:0x-01": Rule(_WIN2_NA, _12, "match", "tenis víťaz zápasu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0x-02": Rule(Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "games"), None, "handicap_games",
+                           "tenis handicap gemov v zápase; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0x-03": Rule(Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "sets"), None, "handicap_sets",
+                           "tenis handicap setov v zápase; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0x-04": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "games"), None, "total_games",
+                           "tenis počet gemov v zápase; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0x-05": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "games", side="home"), None, None,
+                           "tenis hráč 1 počet gemov; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="home", suffix="počet gemov"),
+    "ufo:mtyp:0x-06": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "games", side="away"), None, None,
+                           "tenis hráč 2 počet gemov; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="away", suffix="počet gemov"),
+    "ufo:mtyp:0x-0e": Rule(Semantics(WINNER, 2, "set1", NOT_APPLICABLE), _12, "1st_set",
+                           "tenis víťaz 1. setu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0x-3o": Rule(Semantics(WINNER, 2, "set1", NOT_APPLICABLE), _12, "1st_set",
+                           "tenis víťaz 1. setu (alternatívny typ ITF/WTA, 0 súvýskyt s 0x-0e); " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0x-0f": Rule(Semantics(HANDICAP, 2, "set1", NOT_APPLICABLE, "games"), None, "1stset:_handicap_games",
+                           "tenis 1. set handicap gemov; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0x-0g": Rule(Semantics(TOTALS, 2, "set1", NOT_APPLICABLE, "games"), None, "1st_set:_games_total",
+                           "tenis 1. set počet gemov; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0x-0i": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "sets"), None, "total_sets_in_match",
+                           "tenis počet setov v zápase; " + _SNAP_EVIDENCE, OVER_UNDER),
+    # volejbal ufo:sprt:0m – overené na produkčných snímkach (pôvodne len TYPE_NAME_RULES bez typových ID)
+    "ufo:mtyp:0m-00": Rule(_WIN2_NA, _12, "match", "volejbal víťaz zápasu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0m-01": Rule(Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "sets"), None, "sets_handicap",
+                           "volejbal handicap setov v zápase; " + _SNAP_EVIDENCE, TEAM_HANDICAP),
+    "ufo:mtyp:0m-02": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "points", side="home"), None, None,
+                           "volejbal domáci počet bodov v zápase; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="home", suffix="počet bodov v zápase"),
+    "ufo:mtyp:0m-07": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "points", side="away"), None, None,
+                           "volejbal hostia počet bodov v zápase; " + _SNAP_EVIDENCE,
+                           OVER_UNDER, team="away", suffix="počet bodov v zápase"),
+    "ufo:mtyp:0m-09": Rule(Semantics(WINNER, 2, "set1", NOT_APPLICABLE), _12, "1st_set",
+                           "volejbal víťaz 1. setu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0m-0a": Rule(Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "points"), None, "points_handicap",
+                           "volejbal handicap bodov v zápase; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0m-0b": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "points"), None, "total_points",
+                           "volejbal počet bodov v zápase; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0m-0c": Rule(Semantics(HANDICAP, 2, "set1", NOT_APPLICABLE, "points"), None, "1st_set_handicap_points",
+                           "volejbal 1. set handicap bodov; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0m-0d": Rule(Semantics(TOTALS, 2, "set1", NOT_APPLICABLE, "points"), None, "1st_set_total_points",
+                           "volejbal 1. set počet bodov; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0m-0f": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "sets"), None, "total_sets",
+                           "volejbal počet setov v zápase; " + _SNAP_EVIDENCE, OVER_UNDER),
+    # stolný tenis ufo:sprt:0j
+    "ufo:mtyp:0j-00": Rule(_WIN2_NA, _12, "match", "stolný tenis víťaz zápasu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0j-02": Rule(Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "points"), None, "points_handicap",
+                           "stolný tenis handicap bodov v zápase; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:0j-03": Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "points"), None, "total_points",
+                           "stolný tenis počet bodov v zápase; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0j-0a": Rule(Semantics(WINNER, 2, "set1", NOT_APPLICABLE), _12, "1st_set",
+                           "stolný tenis víťaz 1. setu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:0j-0b": Rule(Semantics(TOTALS, 2, "set1", NOT_APPLICABLE, "points"), None, "1st_set_total_points",
+                           "stolný tenis 1. set počet bodov; " + _SNAP_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:0j-0c": Rule(Semantics(HANDICAP, 2, "set1", NOT_APPLICABLE, "points"), None, "1st_set:_handicap",
+                           "stolný tenis 1. set handicap bodov; " + _SNAP_EVIDENCE, SIDE_HANDICAP),
+    # e-športy (CS2 02, LoL 03, Overwatch 08, Valorant 23) – engine podporuje iba 2-cestného víťaza zápasu;
+    # mapové/kolové trhy ostávajú v natívnej vrstve, kým Shared Core nerozšíri semantics.SPORTS["esports"].
+    "ufo:mtyp:02-00": Rule(_WIN2_NA, None, "match",
+                           "CS2 víťaz zápasu (výsledky = mená tímov); " + _SNAP_EVIDENCE, TEAM_NAMES),
+    "ufo:mtyp:03-01": Rule(_WIN2_NA, _12, "match_winner", "LoL víťaz zápasu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:08-00": Rule(_WIN2_NA, _12, "match", "Overwatch víťaz zápasu; " + _SNAP_EVIDENCE),
+    "ufo:mtyp:23-01": Rule(_WIN2_NA, _12, "match_winner", "Valorant víťaz zápasu; " + _SNAP_EVIDENCE),
 }
-# Známe, zámerne neklasifikované typy: význam nie je doložený, preto nedostanú Semantics.
-KNOWN_UNMAPPED: dict[str, str] = {}
+# Známe, zámerne neklasifikované typy: špeciálne pravidlá alebo neoverené vyhodnotenie -> bez Semantics.
+KNOWN_UNMAPPED: dict[str, str] = {
+    "ufo:mtyp:0x-3t": "špeciálne pravidlo (vrátenie vkladu pri prehre 1:2) – nie je štandardný víťaz zápasu",
+}
 # Mapovanie podľa presného názvu (overené 3. 11. 2026 na webe, nie v HAR) – len pre tieto športy.
 # Futbalový 2-cestný „Víťaz zápasu“ tu zámerne nie je (postup/predĺženie ≠ 1X2).
 NAME_RULES: dict[str, dict[str, tuple[Rule, ...]]] = {
@@ -479,6 +642,8 @@ def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, 
         return _side_handicap(m, first)
     if first.shape == TEAM_HANDICAP:
         return _team_handicap(fx, m, first)
+    if first.shape == TEAM_NAMES:
+        return _team_names(fx, m, first)
     if first.shape == EURO_HANDICAP:
         return _euro_handicap(m, first)
     if first.shape == COMBO_NAMES:
@@ -486,11 +651,15 @@ def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, 
     if first.shape == INTERVAL:
         return _interval(m, first)
     names = [o.name for o in m.outcomes]
-    rule = next((r for r in rules if set(names) == set(r.roles)), None)
-    if rule is None or len(set(names)) != len(names):
+    if len(set(names)) != len(names):
         return None, {}, "neočakávaná sada výsledkov"
-    return rule.semantics, {o.id: rule.roles[o.name] for o in m.outcomes}, None
-
+    name_set = set(names)
+    for r in rules:
+        role_maps = (r.roles, _1X2_X) if r.roles is _1X2 else (r.roles,)
+        for rmap in role_maps:
+            if rmap is not None and name_set == set(rmap):
+                return r.semantics, {o.id: rmap[o.name] for o in m.outcomes}, None
+    return None, {}, "neočakávaná sada výsledkov"
 
 def _period(m: fm.Market) -> str | None:
     """Obdobie z prvého slova syntheticGroupKey („1st_period_-_total_goals“ -> period1)."""
@@ -529,8 +698,13 @@ COMBO_SHAPES: dict[str, tuple[str, tuple[int | None, ...]]] = {
     "ufo:mtyp:00-26": (rf"^{_B}/{_B}$", (0, 1)),
     "ufo:mtyp:00-1n": (rf"^{_W}/{_W}$", (0, 1)),
     "ufo:mtyp:00-2v": (rf"^{_W}/{_W} a {_SGN}{_LINE}$", (0, 1, 2, None)),
+    "ufo:mtyp:0i-0g": (rf"^{_W}/{_W}$", (0, 1)),
+    "ufo:mtyp:0i-0f": (rf"^{_W}/{_SGN}$", (0, 1)),
+    "ufo:mtyp:0i-02": (rf"^{_W}/{_SGN}$", (0, 1)),
+    "ufo:mtyp:0i-01": (rf"^{_W}/{_SGN}$", (0, 1)),
+    "ufo:mtyp:0y-0a": (rf"^{_W}/{_W}$", (0, 1)),
+    "ufo:mtyp:0y-09": (rf"^{_W}/{_SGN}$", (0, 1)),
 }
-
 
 def _role_of(part: Semantics, token: str) -> str | None:
     """Role jednej časti z tokenu názvu výsledku (1/0/2/X, Áno/Ano/Nie, +/−); neznámy token = None."""
@@ -621,6 +795,21 @@ def _team_handicap(fx: fm.Fixture, m: fm.Market, rule: Rule) -> tuple[Semantics 
     return _handicap(m, rule, roles, lines)
 
 
+def _team_names(fx: fm.Fixture, m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """2-cestný víťaz s názvami tímov namiesto „1“/„2“ (napr. CS2 02-00): presná zhoda mien, fail closed."""
+    teams = {_norm(fx.home): "home", _norm(fx.away): "away"}
+    if len(teams) != 2 or "" in teams or len(m.outcomes) != 2:
+        return None, {}, "tímy zápasu sa nedajú rozlíšiť"
+    roles: dict[str, str] = {}
+    for o in m.outcomes:
+        who = teams.get(_norm(o.name))
+        if who is None or who in roles.values():
+            return None, {}, "neočakávaná sada výsledkov"
+        roles[o.id] = who
+    if set(roles.values()) != {"home", "away"}:
+        return None, {}, "neočakávaná sada výsledkov"
+    return rule.semantics, roles, None
+
 def _handicap(m: fm.Market, rule: Rule, roles: dict[str, str],
               lines: dict[str, float]) -> tuple[Semantics | None, dict[str, str], str | None]:
     if set(lines) != {"home", "away"} or lines["home"] != -lines["away"]:
@@ -669,6 +858,99 @@ def prematch_priority(fx: fm.Fixture, markets: tuple[fm.Market, ...]) -> tuple[s
                 oldest_detail = m.received_at
     return ("relevant" if relevant else "unsupported_markets"), oldest_detail
 
+def _sample_semantics_for_rule(rule: Rule) -> Semantics:
+    """Doplní reprezentatívnu polovičnú čiaru / obdobie do šablóny pravidla pre test engine_market."""
+    sem = rule.semantics
+    if rule.shape in (PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM, PERIOD_HANDICAP) and sem.period == MATCH:
+        sem = replace(sem, period="half1")
+    if sem.family in (HANDICAP, TOTALS) and sem.line is None:
+        sem = replace(sem, line=0.5)
+    elif sem.family == COMBO and sem.parts:
+        parts = tuple(replace(p, line=0.5) if (p.family in (HANDICAP, TOTALS) and p.line is None) else p
+                      for p in sem.parts)
+        sem = replace(sem, parts=parts)
+    return sem
+
+
+def _rule_engine_eligible(sport_id: str, type_id: str) -> bool:
+    """True, ak `type_id` má overené pravidlo v `TYPE_RULES` a pre daný šport prejde `semantics.engine_market`."""
+    sport = SPORTS.get(sport_id or "")
+    if sport not in semantics.SPORTS:
+        return False
+    rule = TYPE_RULES.get(type_id)
+    if rule is None:
+        return False
+    sample = _sample_semantics_for_rule(rule)
+    if rule.shape in (PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM, PERIOD_HANDICAP):
+        spec = semantics.SPORTS[sport]
+        if not spec.periods:
+            return False
+        sample = replace(sample, period=next(iter(spec.periods)))
+    return semantics.engine_market(sport, sample)[0] is not None
+
+
+def useful_overview_types(sport_id: str, codebook_types: Iterable[str]) -> tuple[str, ...]:
+    """Dynamicky odvodí užitočné `marketTypeIds` pre typovaný prehľad z aktívnych `TYPE_RULES` a športu.
+
+    Zachová poradie z codebooku; neudržiava samostatný ručne kopírovaný zoznam.
+    """
+    return tuple(tid for tid in codebook_types if _rule_engine_eligible(sport_id, tid))
+
+
+def review_evidence(entries: Iterable[tuple[fm.Fixture, str | None, Iterable[fm.Market]]], *,
+                    limit: int = 200) -> list[dict]:
+    """Zoskupené, ohraničené natívne dôkazy pre neklasifikované / sporné trhy (C12 Review Queue).
+
+    Zoskupuje podľa `(sport_id, market_type_id, period_hint, reason)` – nevytvára položku na každý zápas.
+    """
+    groups: dict[tuple[str, str, str, str], dict] = {}
+    for entry in entries:
+        if hasattr(entry, "fixture"):
+            fx, markets = entry.fixture, entry.markets
+        else:
+            fx, _league, markets = entry
+        sport_id = fx.sport_id or ""
+        sport = SPORTS.get(sport_id)
+        if sport not in semantics.SPORTS:
+            continue
+        for m in markets:
+            sem, _, note = _market_classification(fx, m)
+            if sem is not None:
+                continue
+            tid = m.market_type_id or ""
+            period = _period(m) or (m.synthetic_group_key or "match")
+            reason = note or UNVERIFIED
+            key = (sport_id, tid, period, reason)
+            item = groups.get(key)
+            if item is None:
+                raw_labels = [o.name for o in m.outcomes[:6]]
+                rep_odds = {o.name: o.odds for o in m.outcomes[:6] if o.odds is not None}
+                item = {
+                    "category": "market_classification",
+                    "dedup_key": f"market_classification:FortunaSK:{sport}:{tid}:{period}:{reason}",
+                    "bookmaker": "FortunaSK",
+                    "sport_id": sport_id,
+                    "sport": sport,
+                    "type_id": tid,
+                    "type_name": m.market_type_name,
+                    "period": period,
+                    "raw_labels": raw_labels,
+                    "representative_odds": rep_odds,
+                    "reason": reason,
+                    "occurrences": 0,
+                    "_fixtures": set(),
+                }
+                groups[key] = item
+            item["occurrences"] += 1
+            item["_fixtures"].add(fx.id)
+    ordered = sorted(groups.values(), key=lambda r: (-r["occurrences"], r["sport"], r["type_id"]))[:max(1, limit)]
+    out = []
+    for item in ordered:
+        row = dict(item)
+        row["fixtures_seen"] = len(row.pop("_fixtures"))
+        out.append(row)
+    return out
+
 
 def _market_classification(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, str], str | None]:
     if m.fixture_id != fx.id:
@@ -710,14 +992,20 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
     markets = tuple(markets)
     sport = SPORTS.get(fx.sport_id or "")
     closed = _closed_reason(fx, markets, live)
+    esport_game = ESPORT_GAMES.get(fx.sport_id or "")
+    srl = fm.is_srl_fixture(fx, league=league)
     # `totalMarketCount` je v záznamoch iba 0/1 (príznak ponuky), nie počet trhov – nesie sa len ako provenance
     extra = {k: v for k, v in (("category_id", fx.category_id), ("kind", fx.kind), ("status", fx.status),
                                ("has_markets", fx.has_markets), ("closed_reason", closed),
                                ("total_market_count", fx.total_market_count),
-                               ("sportradar_ids", list(fx.sportradar_ids) or None)) if v is not None}
+                               ("sportradar_ids", list(fx.sportradar_ids) or None),
+                               ("esport_game", esport_game),
+                               ("srl", True if srl else None)) if v is not None}
     roles = {p.type: p.id for p in fx.participants if p.type in ("HOME", "AWAY")}
     pair = (roles.get("HOME"), roles.get("AWAY"))
     ambiguous_roles = bool(fx.home and fx.away and (len(fx.participants) != 2 or (pair[0] and pair[0] == pair[1])))
+    ok_url, _url_err = deeplink.validate_bookmaker_url(fx.link, FORTUNA_DEEP_LINK.allowed_domains)
+    validated_url = fx.link if ok_url else None
     return Fixture(
         id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,
         max_age=max_age,
@@ -725,7 +1013,7 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
         home=fx.home, away=fx.away, start=None if fx.start_ms is None else fx.start_ms / 1000, live=live,
         status=SUSPENDED if closed else OPEN,
-        complete=complete, observed_at=fx.received_at, url=fx.link,
+        complete=complete, observed_at=fx.received_at, url=validated_url,
         participant_ids=pair if any(pair) and not ambiguous_roles else None, identity_conflict=ambiguous_roles,
         score=score if sport in SCORE_SPORTS else None, clock=clock, extra=extra,
         # Menný priestor `sportradar` je overený reálnym zberom 23. 11. 2026 (docs/matching-learning-
