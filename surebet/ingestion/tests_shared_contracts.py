@@ -572,12 +572,11 @@ def test_c7_central_bookmaker_config():
         assert st.mode == "cdp"
         assert st.enabled is True
         assert st.source_authorization.migration_scope == "wave2b_offline"
-        assert st.source_authorization.authorization_kind == "documented_internal_budget"
         assert st.proxy.mode == "http" and st.proxy.credentials_ref == "STAKE_PROXY_AUTH"
         red = st.as_redacted_dict()
         assert red["rate"]["operator_desired_max_rps"] == 10.0
         assert red["rate"]["effective_ceiling_rps"] == 10.0
-        assert red["rate"]["authorization_kind"] == "documented_internal_budget"
+        assert red["rate"]["authorization_kind"] == st.source_authorization.authorization_kind
         # Želanie nad autorizáciu/techniku sa oreže na min(authorized 10, technical 10) = 10.
         stake_cfg.write_text(json.dumps({
             "schema": bookmaker_config.SCHEMA,

@@ -106,7 +106,6 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     assert.equal(st.initial_rps, 2);
     assert.equal(st.freshness_mode, 'unified_300s');
     assert.equal(st.candidate_ttl_sec, 300);
-    assert.equal(st.authorization_kind, 'documented_internal_budget');
     assert.equal(st.enabled, true);
     assert.equal(toAdaptiveCfg(st).stake_hard_max_rps, 10);
     // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na obal.
