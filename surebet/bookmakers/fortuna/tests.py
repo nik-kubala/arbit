@@ -25,12 +25,12 @@ from ...fortuna.api import FortunaHTTP
 from ...fortuna.live import LiveSync
 from ...fortuna.normalize import Diagnostics, build_event, normalize
 from ...fortuna.parse import parse_fixture, parse_markets
-from ...fortuna.prematch import PrematchConfig
+from ...fortuna.prematch import FixtureView, PrematchConfig
 from ...ingestion import bridge, testkit
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import (BTTS, HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME, REGULATION, SUSPENDED,
-                                   TOTALS, WINNER, Fixture as ContractFixture, Health, Semantics, bad_markets,
-                                   batch_problems, fixture_problems)
+                                   TOTALS, WINNER, Batch, Coverage, Fixture as ContractFixture, Health, Semantics,
+                                   bad_markets, batch_problems, fixture_problems)
 from ...ingestion.semantics import engine_market
 from ...ingestion.store import OddsStore
 from ...ingestion.transport import stomp
@@ -40,6 +40,39 @@ from ...providers import fortuna as production
 from . import mapping
 from .adapter import FortunaAdapter, build, sport_ids
 
+from ...fortuna import parse as fparse
+def Participant(name: str, order: int) -> fm.Participant:
+    return fm.Participant(f"p{order}", name, "HOME" if order == 1 else "AWAY")
+def FOutcome(id: str, name: str, odds: float, display_type: str = "OPEN", *, market_id: str = "m1") -> fm.Outcome:
+    return fm.Outcome(id, market_id, name, name, None, odds, odds, None, display_type, None, None, None, None,
+                      params=fparse.outcome_params(name))
+def FMarket(id: str, fixture_id: str, market_type_id: str | None, name: str, status: str,
+            received_at: float, endpoint: str, outcomes: tuple = (), group: str = "",
+            line: float | None = None, params: dict | None = None,
+            type_name: str | None = None) -> fm.Market:
+    p = dict(params or {})
+    if line is not None and "handicap" not in p:
+        p["line"] = float(line)
+    return fm.Market(
+        id=id, fixture_id=fixture_id, market_type_id=market_type_id,
+        market_type_name=type_name or name, name=name, raw_name=name,
+        kind="PREMATCH", variant="STANDARD", specifiers=None,
+        synthetic_group_key=group or None, outcomes=outcomes,
+        source="REST", endpoint=endpoint, received_at=received_at, params=p,
+    )
+def FTournament(id: str, name: str, *, sport_id: str = "ufo:sprt:00", seo: str | None = None) -> fm.Tournament:
+    return fm.Tournament(id=id, name=name, sport_id=sport_id, category_id="ufo:cat:1", fixtures_count=1, seo=seo)
+def FFixture(id: str, name: str, sport_id: str, kind: str = "PREMATCH", *,
+             start_ms: int | None = None, participants: tuple = (),
+             sport_seo: str | None = "sport", category_seo: str | None = "cat",
+             tournament_seo: str | None = "tour", seo: str | None = "match-1",
+             link: str | None = None) -> fm.Fixture:
+    return fm.Fixture(
+        id=id, name=name, kind=kind, status="OPEN", start_ms=start_ms or int((NOW + 7200) * 1000),
+        sport_id=sport_id, tournament_id="ufo:tour:t1", category_id="ufo:cat:c1",
+        participants=participants, has_markets=True, total_market_count=10,
+        sport_seo=sport_seo, category_seo=category_seo, tournament_seo=tournament_seo, seo=seo,
+    )
 FIX = Path(__file__).resolve().parents[2] / "fortuna" / "fixtures"
 FID = "ufo:mtch:1xn-0bo"
 CAPTURE_AT = 1.0            # HAR telá bez času odpovede: pevný čas zachytenia namiesto hodín
@@ -1092,7 +1125,7 @@ class FakeSession:
         self.script = list(script)
         self.calls: list = []
 
-    def get(self, url, params=None, timeout=None, stream=False):
+    def get(self, url, params=None, timeout=None, stream=False, **_kw):
         self.calls.append(url)
         return self.script.pop(0)
 
@@ -1412,7 +1445,7 @@ def test_sport_ids_and_build_from_config():
     """Konfigurácia scannera: filtre športov a zostavenie adaptéra (bez siete, bez spustenia)."""
     from ... import config
     assert sport_ids(["icehockey", "ufo:sprt:00", "esports", "nope"]) == (
-        "ufo:sprt:0w", "ufo:sprt:00", "ufo:sprt:02", "ufo:sprt:03", "ufo:sprt:04")
+        "ufo:sprt:0w", "ufo:sprt:00", "ufo:sprt:02", "ufo:sprt:03", "ufo:sprt:04", "ufo:sprt:08", "ufo:sprt:23")
     assert sport_ids(()) == ()
     adapter = build()
     assert (adapter.info.key, adapter.info.bookmaker, adapter.info.family) == ("fortuna", "FortunaSK", "Fortuna")
@@ -1614,6 +1647,342 @@ def test_recorded_is_offline_and_valid():
     assert again == recording      # deterministické: rovnaké zápasy aj hodnoty, bez hodín
 
 
+def test_wave1_classification_expansion():
+    """Overí nové pravidlá klasifikácie (basketbal, hádzaná, tenis, volejbal, stolný tenis, e-športy),
+    oddelenie klasifikácie od settlement kompatibility, `esport_game`, dynamický `useful_overview_types`
+    a zoskupené `review_evidence`."""
+    from ... import settlement
+    from ...ingestion import semantics
+    from .mapping import ESPORT_GAMES, prematch_priority, review_evidence, useful_overview_types
+
+    def mkt(fid: str, mid: str, tid: str, name: str, outs: list[tuple[str, float]],
+            grp: str = "", line: float | None = None, type_name: str | None = None) -> FMarket:
+        params = {"handicap": str(line)} if line is not None and any("(" in n for n, _ in outs) else {}
+        return FMarket(
+            id=mid, fixture_id=fid, market_type_id=tid, name=name, type_name=type_name or name,
+            status="OPEN", received_at=NOW, endpoint="detail", group=grp, line=line, params=params,
+            outcomes=tuple(FOutcome(f"{mid}:{i}", n, p, "OPEN") for i, (n, p) in enumerate(outs)),
+        )
+
+    # 1. Basketbal (vrátane predĺženia vs. riadny hrací čas, štvrtina, polčas, tímové totals, HT/FT)
+    bb = FFixture(id="ufo:mtch:bb1", name="Lakers - Celtics", sport_id="ufo:sprt:0i", kind="PREMATCH",
+                  start_ms=int((NOW + 7200) * 1000), link="https://www.ifortuna.sk/stavkovanie/basketbal/bb1",
+                  participants=(Participant("Lakers", 1), Participant("Celtics", 2)))
+    bb_mkts = (
+        mkt(bb.id, "b0", "ufo:mtyp:0i-00", "Výsledok zápasu", [("1", 1.9), ("0", 12.0), ("2", 2.0)], "match"),
+        mkt(bb.id, "b1", "ufo:mtyp:0i-04", "Víťaz zápasu (vrátane predĺženia)", [("1", 1.85), ("2", 1.95)], "winner_(including_overtime)"),
+        mkt(bb.id, "b2", "ufo:mtyp:0i-06", "Handicap -3.5 (vrátane predĺženia)", [("1 (-3.5)", 1.9), ("2 (+3.5)", 1.9)], "handicap_(including_overtime)", -3.5),
+        mkt(bb.id, "b3", "ufo:mtyp:0i-07", "Počet bodov 215.5 (vrátane predĺženia)", [("menej ako 215.5", 1.9), ("viac ako 215.5", 1.9)], "total_points_(including_overtime)", 215.5),
+        mkt(bb.id, "b4", "ufo:mtyp:0i-08", "Lakers počet bodov 108.5 (vrátane predĺženia)", [("menej ako 108.5", 1.9), ("viac ako 108.5", 1.9)], "home_team_total", 108.5, type_name="Lakers počet bodov (vrátane predĺženia)"),
+        mkt(bb.id, "b5", "ufo:mtyp:0i-09", "Celtics počet bodov 106.5 (vrátane predĺženia)", [("menej ako 106.5", 1.9), ("viac ako 106.5", 1.9)], "away_team_total", 106.5, type_name="Celtics počet bodov (vrátane predĺženia)"),
+        mkt(bb.id, "b6", "ufo:mtyp:0i-0j", "1. polčas handicap -1.5", [("1 (-1.5)", 1.9), ("2 (+1.5)", 1.9)], "1st_half:_handicap", -1.5),
+        mkt(bb.id, "b7", "ufo:mtyp:0i-0k", "1. polčas počet bodov 107.5", [("menej ako 107.5", 1.9), ("viac ako 107.5", 1.9)], "1st_half:_total_points", 107.5),
+        mkt(bb.id, "b8", "ufo:mtyp:0i-1b", "1. štvrtina handicap -0.5", [("1 (-0.5)", 1.9), ("2 (+0.5)", 1.9)], "quarter_1:_handicap", -0.5),
+        mkt(bb.id, "b9", "ufo:mtyp:0i-0g", "Polčas/zápas", [("1/1", 2.5), ("1/0", 20.0), ("1/2", 5.0),
+                                                           ("0/1", 12.0), ("0/0", 50.0), ("0/2", 12.0),
+                                                           ("2/1", 5.0), ("2/0", 20.0), ("2/2", 2.6)], "half_time/full_time"),
+    )
+    bfx = mapping.fixture(bb, "NBA", bb_mkts, live=False, confirmed_at=NOW, max_age=300.0)
+    assert bfx.sport == "basketball"
+    by_id = {m.id: m for m in bfx.markets}
+    assert all(m.semantics is not None for m in by_id.values()), [(m.id, m.note) for m in by_id.values() if m.semantics is None]
+    assert by_id["b0"].semantics.scope == "regulation" and by_id["b1"].semantics.scope == "overtime"
+    assert by_id["b2"].semantics.family == "handicap" and by_id["b2"].semantics.line == -3.5 and by_id["b2"].semantics.scope == "overtime"
+    assert by_id["b3"].semantics.family == "totals" and by_id["b3"].semantics.unit == "points"
+    assert by_id["b4"].semantics.side == "home" and by_id["b5"].semantics.side == "away"
+    assert by_id["b6"].semantics.period == "half1" and by_id["b8"].semantics.period == "quarter1"
+    assert prematch_priority(bb, bb_mkts)[0] == "relevant"
+    # Oddelenie klasifikácie od cross-bookmaker settlement kompatibility:
+    em_key, _ = semantics.engine_market("basketball", by_id["b3"].semantics)
+    assert em_key is not None and "215.5" in em_key
+    assert settlement.settlement_status(em_key, "basketball", ["FortunaSK", "Nike"])[0] == settlement.UNVERIFIED
+
+    # 2. Hádzaná (riadny hrací čas + 1./2. polčas)
+    hb = FFixture(id="ufo:mtch:hb1", name="Kiel - Barcelona", sport_id="ufo:sprt:0y", kind="PREMATCH",
+                  start_ms=int((NOW + 7200) * 1000),
+                  participants=(Participant("Kiel", 1), Participant("Barcelona", 2)))
+    hb_mkts = (
+        mkt(hb.id, "h0", "ufo:mtyp:0y-00", "Zápas", [("1", 2.1), ("0", 8.0), ("2", 2.0)], "match"),
+        mkt(hb.id, "h1", "ufo:mtyp:0y-01", "Dvojtip", [("10", 1.5), ("02", 1.45), ("12", 1.1)], "match_-_double_chance"),
+        mkt(hb.id, "h2", "ufo:mtyp:0y-02", "Bez remízy", [("1", 1.9), ("2", 1.9)], "draw_no_bet"),
+        mkt(hb.id, "h3", "ufo:mtyp:0y-04", "Handicap +1.5", [("1 (+1.5)", 1.85), ("2 (-1.5)", 1.95)], "match:_handicap", 1.5),
+        mkt(hb.id, "h4", "ufo:mtyp:0y-05", "Počet gólov 58.5", [("menej ako 58.5", 1.9), ("viac ako 58.5", 1.9)], "total_goals", 58.5),
+        mkt(hb.id, "h5", "ufo:mtyp:0y-0c", "1. polčas", [("1", 2.2), ("0", 6.0), ("2", 2.1)], "1st_half"),
+        mkt(hb.id, "h6", "ufo:mtyp:0y-0g", "1. polčas počet gólov 28.5", [("menej ako 28.5", 1.9), ("viac ako 28.5", 1.9)], "1st_half_total_goals", 28.5),
+    )
+    hfx = mapping.fixture(hb, "Champions League", hb_mkts, live=False, confirmed_at=NOW, max_age=300.0)
+    assert hfx.sport == "handball" and all(m.semantics is not None and m.semantics.scope == "regulation" for m in hfx.markets)
+    assert prematch_priority(hb, hb_mkts)[0] == "relevant"
+
+    # 3. Tenis (vrátane 0x-3o a záporného guardu 0x-3t!)
+    tn = FFixture(id="ufo:mtch:tn1", name="Wehnelt K. - Novak D.", sport_id="ufo:sprt:0x", kind="PREMATCH",
+                  start_ms=int((NOW + 7200) * 1000),
+                  participants=(Participant("Wehnelt K.", 1), Participant("Novak D.", 2)))
+    tn_mkts = (
+        mkt(tn.id, "t0", "ufo:mtyp:0x-01", "Zápas", [("1", 1.7), ("2", 2.1)], "match"),
+        mkt(tn.id, "t1", "ufo:mtyp:0x-02", "Handicap gemov -2.5", [("1 (-2.5)", 1.9), ("2 (+2.5)", 1.9)], "handicap_games", -2.5),
+        mkt(tn.id, "t2", "ufo:mtyp:0x-03", "Handicap setov -1.5", [("1 (-1.5)", 2.4), ("2 (+1.5)", 1.55)], "handicap_sets", -1.5),
+        mkt(tn.id, "t3", "ufo:mtyp:0x-04", "Počet gemov 22.5", [("menej ako 22.5", 1.85), ("viac ako 22.5", 1.95)], "total_games", 22.5),
+        mkt(tn.id, "t4", "ufo:mtyp:0x-05", "Wehnelt K.: počet gemov", [("menej ako 12.5", 1.8), ("viac ako 12.5", 2.0)], "", 12.5, type_name="Wehnelt K.: počet gemov"),
+        mkt(tn.id, "t5", "ufo:mtyp:0x-3o", "1. set", [("1", 1.75), ("2", 2.05)], "1st_set"),
+        mkt(tn.id, "t6", "ufo:mtyp:0x-0g", "1. set počet gemov 9.5", [("menej ako 9.5", 1.9), ("viac ako 9.5", 1.9)], "1st_set:_games_total", 9.5),
+        mkt(tn.id, "t7", "ufo:mtyp:0x-3t", "Víťaz (vrátenie pri prehre 1:2)", [("1", 1.5), ("2", 2.4)], "special"),
+    )
+    tfx = mapping.fixture(tn, "ITF", tn_mkts, live=False, confirmed_at=NOW, max_age=300.0)
+    tby = {m.id: m for m in tfx.markets}
+    for k in ("t0", "t1", "t2", "t3", "t4", "t5", "t6"):
+        assert tby[k].semantics is not None, f"tenis {k} má byť klasifikovaný ({tby[k].note})"
+    assert tby["t4"].semantics.side == "home" and tby["t4"].semantics.unit == "games"
+    assert tby["t7"].semantics is None and "vrátenie" in (tby["t7"].note or "")
+
+    # 4. Volejbal & stolný tenis
+    vb = FFixture(id="ufo:mtch:vb1", name="Bielsko Biala - Chemik Police", sport_id="ufo:sprt:0m", kind="PREMATCH",
+                  start_ms=int((NOW + 7200) * 1000),
+                  participants=(Participant("Bielsko Biala", 1), Participant("Chemik Police", 2)))
+    vb_mkts = (
+        mkt(vb.id, "v0", "ufo:mtyp:0m-01", "Handicap sety +2.5", [("Bielsko Biala +2.5", 1.4), ("Chemik Police -2.5", 2.8)], "sets_handicap", 2.5),
+        mkt(vb.id, "v1", "ufo:mtyp:0m-0d", "1. set počet bodov 45.5", [("menej ako 45.5", 1.9), ("viac ako 45.5", 1.9)], "1st_set_total_points", 45.5),
+    )
+    vfx = mapping.fixture(vb, "PL", vb_mkts, live=False, confirmed_at=NOW, max_age=300.0)
+    assert all(m.semantics is not None for m in vfx.markets)
+
+    tt = FFixture(id="ufo:mtch:tt1", name="Novak - Dvorak", sport_id="ufo:sprt:0j", kind="PREMATCH",
+                  start_ms=int((NOW + 7200) * 1000),
+                  participants=(Participant("Novak", 1), Participant("Dvorak", 2)))
+    tt_mkts = (mkt(tt.id, "tt0", "ufo:mtyp:0j-00", "Zápas", [("1", 1.8), ("2", 2.0)], "match"),
+               mkt(tt.id, "tt1", "ufo:mtyp:0j-0b", "1. set počet bodov 18.5", [("menej ako 18.5", 1.9), ("viac ako 18.5", 1.9)], "1st_set_total_points", 18.5))
+    ttfx = mapping.fixture(tt, "TT Cup", tt_mkts, live=False, confirmed_at=NOW, max_age=300.0)
+    assert all(m.semantics is not None for m in ttfx.markets)
+    cs = FFixture(id="ufo:mtch:cs1", name="Fortress - Rounds", sport_id="ufo:sprt:02", kind="PREMATCH",
+                  start_ms=int((NOW + 7200) * 1000),
+                  participants=(Participant("Fortress", 1), Participant("Rounds", 2)))
+    cs_ok = mkt(cs.id, "c0", "ufo:mtyp:02-00", "Zápas", [("Fortress", 1.65), ("Rounds", 2.15)], "match")
+    cs_bad = mkt(cs.id, "c1", "ufo:mtyp:02-00", "Zápas", [("InyTim", 1.65), ("Rounds", 2.15)], "match")
+    csfx = mapping.fixture(cs, "ESL", (cs_ok, cs_bad), live=False, confirmed_at=NOW, max_age=300.0)
+    assert csfx.sport == "esports" and csfx.extra.get("esport_game") == "cs"
+    assert csfx.markets[0].semantics is not None and csfx.markets[1].semantics is None
+    assert prematch_priority(cs, (cs_ok,))[0] == "relevant"
+    for sid, expected_game in ESPORT_GAMES.items():
+        efx = FFixture(id=f"ufo:mtch:e_{expected_game}", name="A - B", sport_id=sid, kind="PREMATCH",
+                       start_ms=int((NOW + 7200) * 1000),
+                       participants=(Participant("A", 1), Participant("B", 2)))
+        assert mapping.fixture(efx, "Cup", (), live=False, confirmed_at=NOW, max_age=300.0).extra.get("esport_game") == expected_game
+
+    # 6. Dynamický `useful_overview_types`
+    got_bb = useful_overview_types("ufo:sprt:0i", ("ufo:mtyp:0i-00", "ufo:mtyp:0i-06", "ufo:mtyp:0i-99", "ufo:mtyp:unknown"))
+    assert got_bb == ("ufo:mtyp:0i-00", "ufo:mtyp:0i-06")
+    assert useful_overview_types("ufo:sprt:0x", ("ufo:mtyp:0x-01", "ufo:mtyp:0x-3t", "ufo:mtyp:0x-04")) == (
+        "ufo:mtyp:0x-01", "ufo:mtyp:0x-04")
+    assert useful_overview_types("ufo:sprt:0c", ("ufo:mtyp:0c-00",)) == ()   # nepodporovaný šport
+
+    # 7. Zoskupené `review_evidence`: 400 neznámych trhov toho istého typu -> 1 záznam s occurrences=400
+    views_400 = [
+        FixtureView(
+            fixture=FFixture(id=f"ufo:mtch:rev{i}", name="A - B", sport_id="ufo:sprt:0i", kind="PREMATCH",
+                             start_ms=int((NOW + 7200) * 1000),
+                             participants=(Participant("A", 1), Participant("B", 2))),
+            league="NBA",
+            markets=(mkt(f"ufo:mtch:rev{i}", f"m{i}", "ufo:mtyp:0i-99", "Neznámy basket trh", [("Ano", 1.8), ("Nie", 1.9)], "1st_half"),),
+            markets_at=NOW, detail_at=NOW, overview_at=None, markets_endpoint="detail",
+        )
+        for i in range(400)
+    ]
+    ev = review_evidence(views_400, limit=50)
+    assert len(ev) == 1
+    assert ev[0]["occurrences"] == 400 and ev[0]["fixtures_seen"] == 400
+    assert ev[0]["type_id"] == "ufo:mtyp:0i-99" and ev[0]["sport"] == "basketball"
+    assert ev[0]["raw_labels"] == ["Ano", "Nie"] and ev[0]["representative_odds"]["Ano"] == 1.8
+
+def test_wave1_srl_exclusion_and_defense_in_depth():
+    """Overí presnú detekciu SRL bez falošných pozitív na e-športoch, S.r.l. ani podreťazcoch
+    a zhodu s `bridge.export` (`srl_excluded`)."""
+    from ...fortuna.model import is_srl_fixture, is_srl_tournament
+    from ...ingestion import bridge
+    from ...ingestion.store import OddsStore
+
+    # Pozitívne SRL signály
+    assert is_srl_tournament(FTournament("t1", "Premier League SRL", sport_id="ufo:sprt:00")) is True
+    assert is_srl_tournament(FTournament("t2", "ATP Simulated Reality", sport_id="ufo:sprt:0x")) is True
+    assert is_srl_tournament(FTournament("t3", "Liga", seo="premier-league-srl", sport_id="ufo:sprt:00")) is True
+    srl_fx = FFixture(id="ufo:mtch:srl1", name="Gaziantep SRL - Fenerbahce SRL", sport_id="ufo:sprt:00",
+                      kind="PREMATCH", start_ms=int((NOW + 3600) * 1000),
+                      participants=(Participant("Gaziantep SRL", 1), Participant("Fenerbahce SRL", 2)))
+    assert is_srl_fixture(srl_fx, league="Turecko 1. liga") is True
+
+    # Negatívne prípady (nesmú byť vylúčené!)
+    assert is_srl_tournament(FTournament("te", "SRL Open Cup", sport_id="ufo:sprt:02")) is False
+    esport_fx = FFixture(id="ufo:mtch:es1", name="Team SRL - Astralis", sport_id="ufo:sprt:02", kind="PREMATCH",
+                         start_ms=int((NOW + 3600) * 1000),
+                         participants=(Participant("Team SRL", 1), Participant("Astralis", 2)))
+    assert is_srl_fixture(esport_fx, league="SRL Masters") is False
+    substr_fx = FFixture(id="ufo:mtch:sub1", name="Isrl United - AC Milan S.r.l.", sport_id="ufo:sprt:00",
+                         kind="PREMATCH", start_ms=int((NOW + 3600) * 1000),
+                         participants=(Participant("Isrl United", 1), Participant("AC Milan S.r.l.", 2)))
+    assert is_srl_fixture(substr_fx, league="Serie A") is False
+    virtual_non_srl = FFixture(id="ufo:mtch:ef1", name="Real Madrid (Kuba) - PSG (Luka)", sport_id="ufo:sprt:0c",
+                               kind="PREMATCH", start_ms=int((NOW + 3600) * 1000),
+                               participants=(Participant("Real Madrid (Kuba)", 1), Participant("PSG (Luka)", 2)))
+    assert is_srl_fixture(virtual_non_srl, league="eFutbal Liga") is False
+
+    # Defense-in-depth cez mapping.fixture() -> extra["srl"] = True -> bridge.export srl_excluded
+    m = FMarket(id="m1", fixture_id=srl_fx.id, market_type_id="ufo:mtyp:00-00", name="Zápas", status="OPEN",
+                received_at=NOW, endpoint="detail",
+                outcomes=(FOutcome("o1", "1", 2.0, "OPEN"), FOutcome("o2", "0", 3.2, "OPEN"), FOutcome("o3", "2", 3.5, "OPEN")))
+    mapped = mapping.fixture(srl_fx, "Premier League SRL", (m,), live=False, confirmed_at=NOW, max_age=300.0)
+    assert mapped.extra.get("srl") is True
+    from ...ingestion.adapter import BatchBuilder, Item
+    from ...ingestion.contract import Coverage, Health
+    store = OddsStore(clock=lambda: NOW)
+    b = BatchBuilder("FortunaSK", "prematch", lambda: NOW).build(
+        [Item(mapped.id, False, mapped, lambda: mapped)], Health("connected", True), Coverage(complete=True))
+    store.apply(b)
+    events, report = bridge.export(store, "FortunaSK", False, NOW)
+    assert events == [] and report.fixture_rejections.get("srl_excluded", 0) >= 1
+
+
+def test_wave1_shared_contracts_c2_c4_c5_c7_c13():
+    """Overí napojenie Fortuny na zdieľané kontrakty Vlny 0: C2 (unified_300s vs legacy), C4 (RefreshResult),
+    C5 (SourceCapabilities), C7 (bookmaker_config + fail-closed proxy), C13 (DeepLinkCapabilities + URL validácia)."""
+    from ...bookmaker_config import BookmakerEffectiveConfig, ProxySpec
+    from ...ingestion.freshness import PrematchFreshnessPolicy
+    from ...ingestion.refresh import (
+        RefreshRequest,
+        RefreshResult,
+        STATUS_NOT_FOUND,
+        STATUS_REFRESHED,
+        STATUS_SOURCE_UNAVAILABLE,
+        STATUS_TIMEOUT,
+        call_adapter_refresh,
+    )
+
+    clock = Clock(NOW)
+    v = hockey_view(NOW)
+    eng = FakeEngine([v], interval=300.0)
+
+    # C2: legacy vs unified_300s
+    ad_legacy = FortunaAdapter(eng, clock=clock, threads=False, cycle_sec=300.0, max_age_factor=2.0,
+                               freshness_policy=PrematchFreshnessPolicy(mode="legacy"))
+    ad_unified = FortunaAdapter(eng, clock=clock, threads=False, cycle_sec=300.0, max_age_factor=2.0,
+                                freshness_policy=PrematchFreshnessPolicy(mode="unified_300s", candidate_ttl_sec=300.0))
+    b_leg = ad_legacy.collect()[0].fixtures[0]
+    b_uni = ad_unified.collect()[0].fixtures[0]
+    assert b_leg.max_age == 600.0                    # 2 × 300 s (legacy)
+    assert b_uni.max_age == 300.0                    # unified 300 s strop
+    assert ad_unified.status()["freshness_policy"]["mode"] == "unified_300s"
+
+    # C5: SourceCapabilities
+    caps = ad_unified.capabilities()
+    assert caps.transport == "native_http" and caps.supports_single_fixture_refresh is True
+    assert caps.supports_live_push is False
+
+    # C13: DeepLinkCapabilities + validácia URL (odmietnutie cudzej domény a prihlasovacích údajov)
+    dl = ad_unified.deep_link_capabilities()
+    assert dl.event_link is True and dl.market_link is False and dl.prefill_betslip is False
+    assert "www.ifortuna.sk" in dl.allowed_domains
+    from ...ingestion.deeplink import validate_bookmaker_url
+    bad_urls = ("https://evil.example/match/1", "https://user:pass@www.ifortuna.sk/match/1", "javascript:alert(1)")
+    for bad in bad_urls:
+        ok, _reason = validate_bookmaker_url(bad, dl.allowed_domains)
+        assert ok is False, bad
+    good_fx = FFixture(id="ufo:mtch:goodurl", name="A - B", sport_id="ufo:sprt:0w", kind="PREMATCH",
+                       start_ms=int((NOW + 3600) * 1000),
+                       participants=(Participant("A", 1), Participant("B", 2)),
+                       sport_seo="hokej", category_seo="usa", tournament_seo="nhl", seo="zapas-1")
+    good_eng = FakeEngine([FixtureView(good_fx, "NHL", hockey_view(NOW).markets, NOW, NOW, None, "detail")])
+    ad_link = FortunaAdapter(good_eng, clock=clock, threads=False)
+    ad_link.collect()
+    target = ad_link.resolve_link("ufo:mtch:goodurl", verified=False)
+    assert target is not None and target.best_navigation_url == target.event_url
+    assert target.event_url == "https://www.ifortuna.sk/stavkovanie/hokej/usa/nhl/zapas-1"
+    assert target.market_url is None and target.betslip_url is None and dict(target.prefill_params) == {}
+    # C4: call_adapter_refresh -> RefreshResult (vrátane unavailable/timeout/not_found/refreshed)
+    class DetailedFakeEngine(FakeEngine):
+        def __init__(self, views):
+            super().__init__(views)
+            self.mode = "ok"
+        def refresh_fixture_detailed(self, fid, *, market_ids=None, deadline_ms=None, force_fresh=False):
+            if self.mode == "paused":
+                return {"status": STATUS_SOURCE_UNAVAILABLE, "view": None, "deduplicated": False,
+                        "elapsed_ms": 0, "error": "http_paused", "source_state": "DEGRADED"}
+            if self.mode == "timeout":
+                return {"status": STATUS_TIMEOUT, "view": None, "deduplicated": False,
+                        "elapsed_ms": 0, "error": "deadline_exceeded", "source_state": "HEALTHY"}
+            if fid != FID:
+                return {"status": STATUS_NOT_FOUND, "view": None, "deduplicated": False,
+                        "elapsed_ms": 1, "error": "fixture_not_found", "source_state": "HEALTHY"}
+            return {"status": STATUS_REFRESHED, "view": self._views[0], "deduplicated": not force_fresh,
+                    "elapsed_ms": 12, "error": None, "source_state": "HEALTHY"}
+
+    deng = DetailedFakeEngine([v])
+    dad = FortunaAdapter(deng, clock=clock, threads=False)
+    first_mid = v.markets[0].id
+    req = RefreshRequest(bookmaker="FortunaSK", fixture_id=FID, market_ids=(first_mid,), force_fresh=True)
+    res = call_adapter_refresh(dad, req)
+    assert isinstance(res, RefreshResult) and res.status == STATUS_REFRESHED and res.deduplicated is False
+    assert first_mid in res.markets and res.matched_requested_markets is True
+    deng.mode = "paused"
+    res_p = call_adapter_refresh(dad, req)
+    assert isinstance(res_p, RefreshResult) and res_p.status == STATUS_SOURCE_UNAVAILABLE
+    deng.mode = "timeout"
+    res_t = call_adapter_refresh(dad, req)
+    assert isinstance(res_t, RefreshResult) and res_t.status == STATUS_TIMEOUT
+    deng.mode = "ok"
+    res_nf = call_adapter_refresh(dad, RefreshRequest(bookmaker="FortunaSK", fixture_id="ufo:mtch:missing"))
+    assert isinstance(res_nf, RefreshResult) and res_nf.status == STATUS_NOT_FOUND
+
+    # C7: build() s centrálnou konfiguráciou (20 req/s, unified_300s) a fail-closed proxy
+    from ...bookmaker_config import load_bookmaker_config
+    central = replace(
+        load_bookmaker_config().get("fortuna"),
+        workers=4,
+        effective_ceiling_rps=20.0,
+        freshness=PrematchFreshnessPolicy(mode="unified_300s", candidate_ttl_sec=300.0),
+        srl_exclusion=True,
+        proxy=ProxySpec(mode="direct"),
+        capabilities_override={"side_batch": 40, "side_type_cap": 32},
+    )
+    built = build(bookmaker_config=central)
+    st = built.status()
+    assert st["freshness_policy"]["mode"] == "unified_300s"
+    assert st["prematch"]["http"]["adaptive_rate"]["hard_max_rps"] == 20.0
+    assert st["prematch"]["markets"]["side"]["configured"] == 40
+    assert st["prematch"]["markets"]["side"]["types_filtered"] is True
+
+    # Fail-closed pri non-direct proxy bez zdieľaného proxy transportu
+    proxied = replace(central, proxy=ProxySpec(mode="http", host="proxy.internal", port=8080))
+    try:
+        build(bookmaker_config=proxied)
+        assert False, "non-direct proxy musí zlyhať fail-closed"
+    except RuntimeError as exc:
+        assert "proxy" in str(exc).lower()
+
+
+def test_wave1_http_redirects_fail_closed():
+    """FortunaHTTP má predvolene `redirects=False` – HTTP 302 sa nesleduje, ale zablokuje fail-closed."""
+    from ...fortuna.api import FortunaHTTP
+
+    seen_kwargs = []
+
+    class RedirectSession:
+        headers: dict = {}
+        def get(self, url, params=None, timeout=None, stream=False, **kw):
+            seen_kwargs.append(kw)
+            class Resp:
+                status_code = 302
+                headers = {"Location": "https://offline.ifortuna.sk/maintenance"}
+                history = ()
+                url = "https://api.ifortuna.sk/offer/test"
+                def iter_content(self, chunk_size=0):
+                    return iter(())
+                def close(self):
+                    pass
+            return Resp()
+
+    http = FortunaHTTP("https://api.ifortuna.sk/offer", min_interval=0.0, session=RedirectSession())
+    res = http.get("/test", "test")
+    assert not res.ok and res.error == "blocked"
+    assert seen_kwargs and seen_kwargs[0].get("allow_redirects") is False
+
 def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
@@ -1638,6 +2007,10 @@ def run() -> None:
     test_sport_ids_and_build_from_config()
     test_scanner_integration()
     test_verify_before_alert()
+    test_wave1_classification_expansion()
+    test_wave1_srl_exclusion_and_defense_in_depth()
+    test_wave1_shared_contracts_c2_c4_c5_c7_c13()
+    test_wave1_http_redirects_fail_closed()
     labels = [label for label, _fixtures in recorded()]
     print(f"Fortuna adaptér (kontrakt, zhoda so starou cestou, správanie): testy prešli – OK; "
           f"`recorded()` pokrýva {len(labels)} zachytení")

@@ -68,9 +68,8 @@ class ValuePool:
             return value
         if not value:
             return _EMPTY_DICT if isinstance(value, dict) else ()
-        try:
-            key = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        except (TypeError, ValueError):
+        key = self._key(value)
+        if key is None:
             return value
         containers = self._containers
         found = containers.get(key)
@@ -81,6 +80,35 @@ class ValuePool:
             self._containers = containers = {}
         containers[key] = frozen
         return frozen
+
+    @classmethod
+    def _key(cls, value: Any) -> Any:
+        """Hashovateľný kľúč pre ValuePool bez json.dumps (typy rozlíšené, aby 1 != True)."""
+        t = type(value)
+        if t is str:
+            return value
+        if t is int or t is float or t is bool or value is None:
+            return (t, value)
+        if t is list or t is tuple:
+            parts = []
+            for x in value:
+                k = cls._key(x)
+                if k is None:
+                    return None
+                parts.append(k)
+            return (tuple, tuple(parts))
+        if t is dict:
+            items = []
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    return None
+                vk = cls._key(v)
+                if vk is None:
+                    return None
+                items.append((k, vk))
+            items.sort(key=lambda kv: kv[0])
+            return (dict, tuple(items))
+        return None
 
     def _freeze(self, value: Any) -> Any:
         if isinstance(value, str):

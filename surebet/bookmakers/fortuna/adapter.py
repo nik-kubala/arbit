@@ -23,13 +23,28 @@ import time
 from dataclasses import replace
 from typing import Any, Callable, Iterable
 
+from ...bookmaker_config import BookmakerEffectiveConfig, ProxySpec, load_bookmaker_config
 from ...fortuna.prematch import NON_MATCH_PREFIXES
 from ...ingestion.adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
+from ...ingestion.deeplink import DeepLinkCapabilities, DeepLinkTarget, resolve_deep_link
+from ...ingestion.freshness import PrematchFreshnessPolicy
+from ...ingestion.overlap import OverlapConsumer
+from ...ingestion.refresh import (
+    RefreshResult,
+    STATUS_ERROR,
+    STATUS_NOT_FOUND,
+    STATUS_REFRESHED,
+    STATUS_SOURCE_UNAVAILABLE,
+    STATUS_TIMEOUT,
+    extract_market_confirmations,
+)
+from ...ingestion.transport.pool import SourceCapabilities
 from . import INFO
-from .mapping import SPORTS, prematch_priority
+from .mapping import FORTUNA_DEEP_LINK, SPORTS, prematch_priority, review_evidence, useful_overview_types
 from .mapping import fixture as map_fixture
 
+_UNSET = object()
 log = logging.getLogger("surebet.bookmakers.fortuna")
 
 HEALTH_TTL = 30.0          # po tomto čase bez dávky je zdroj v store stale
@@ -66,13 +81,21 @@ class FortunaAdapter(Adapter):
 
     def __init__(self, engine, live=None, cycle_sec: float = 120.0, max_age_factor: float = 2.0,
                  live_stale_sec: float = 25.0, clock: Callable[[], float] = time.time, threads: bool = True,
-                 gaps: Iterable[str] = ()):
+                 gaps: Iterable[str] = (), *,
+                 freshness_policy: PrematchFreshnessPolicy | None = None,
+                 overlap: OverlapConsumer | None = None,
+                 proxy: ProxySpec | None = None,
+                 effective_config: BookmakerEffectiveConfig | None = None):
         self._engine, self._live = engine, live
         self.cycle_sec, self.max_age_factor = float(cycle_sec), float(max_age_factor)
         self._live_stale_sec = float(live_stale_sec)
         self.clock = clock
         self._threads = bool(threads)
         self._extra_gaps = tuple(gaps)
+        self._freshness = freshness_policy or PrematchFreshnessPolicy()
+        self._overlap = overlap
+        self._proxy = proxy or ProxySpec()
+        self._effective_config = effective_config
         self.info: BookmakerInfo = replace(INFO, live=live is not None)
         self._prematch = BatchBuilder(self.info.bookmaker, "prematch", clock)
         self._live_batches = BatchBuilder(self.info.bookmaker, "live", clock) if live is not None else None
@@ -87,7 +110,6 @@ class FortunaAdapter(Adapter):
         self._cycle_error: str | None = None
         self._cycle_at = 0.0
         self._last_report: dict | None = None
-
     # ------------------------------------------------------------------ životný cyklus
     def start(self) -> None:
         if self._started:
@@ -153,8 +175,110 @@ class FortunaAdapter(Adapter):
             return self._live is not None and bool(self._live.ready())
         return self._ready          # prvý úplný prechod PRE-MATCH zberu z `engine.status()`
 
-    def refresh(self, fixture_id: str) -> bool:
-        return bool(self._engine.refresh_fixture(fixture_id))
+    def capabilities(self) -> SourceCapabilities:
+        cfg = getattr(self._engine, "cfg", None)
+        workers = max(1, int(getattr(cfg, "workers", 2) or 1))
+        side_on = bool(getattr(cfg, "overview_refresh", False)) and getattr(cfg, "markets", "detail") == "detail"
+        layers = ("overview", "detail") if side_on else ("detail",)
+        return SourceCapabilities(
+            transport="native_http",
+            layers=layers,
+            supports_parallel_workers=workers > 1,
+            max_workers_technical=workers,
+            supports_single_fixture_refresh=True,
+            supports_market_subset_refresh=False,
+            supports_live_push=self._live is not None,
+        )
+
+    def deep_link_capabilities(self) -> DeepLinkCapabilities:
+        return FORTUNA_DEEP_LINK
+
+    def resolve_link(self, fixture_id: str, *, market_id: str | None = None,
+                     selection_id: str | None = None, verified: bool = False) -> DeepLinkTarget | None:
+        """Zostaví validovaný C13 `DeepLinkTarget` z existujúceho namapovaného zápasu bez hádania URL."""
+        hit = self._mapped.get(fixture_id) or self._live_mapped.get(fixture_id)
+        fx = hit[1] if hit is not None else None
+        if fx is None:
+            getter = getattr(self._engine, "view", None)
+            view = getter(fixture_id) if callable(getter) else None
+            if view is not None:
+                now = self.clock()
+                ages = self._ages(view, now)
+                fx = self._map_prematch(view, ages, object())
+        if fx is None:
+            return None
+        market = next((m for m in fx.markets if m.id == market_id), None) if market_id else None
+        selection = None
+        if selection_id:
+            search_markets = (market,) if market is not None else fx.markets
+            for m in search_markets:
+                selection = next((s for s in m.selections if s.id == selection_id), None)
+                if selection is not None:
+                    if market is None:
+                        market = m
+                    break
+        return resolve_deep_link(fx, self.info.bookmaker, market=market, selection=selection,
+                                 verified=verified, capabilities=self.deep_link_capabilities())
+
+    def review_evidence(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Zoskupené dôkazy neklasifikovaných trhov pre spoločnú Review Queue (Matching)."""
+        return review_evidence(self._engine.views(), limit=limit)
+
+    def refresh(self, fixture_id: str, *, market_ids: Any = _UNSET, deadline_ms: Any = _UNSET,
+                force_fresh: Any = _UNSET) -> bool | RefreshResult:
+        """Cielená obnova zápasu: 1-argumentové volanie vracia `bool` (spätná kompatibilita),
+        C4 volanie s kľúčovými argumentmi (`call_adapter_refresh`) vracia `RefreshResult` s dôkazmi trhov."""
+        c4 = market_ids is not _UNSET or deadline_ms is not _UNSET or force_fresh is not _UNSET
+        if not c4:
+            return bool(self._engine.refresh_fixture(fixture_id))
+        m_ids = tuple(market_ids) if market_ids not in (_UNSET, None) else ()
+        d_ms = None if deadline_ms is _UNSET else deadline_ms
+        force = False if force_fresh is _UNSET else bool(force_fresh)
+        detailed = getattr(self._engine, "refresh_fixture_detailed", None)
+        if callable(detailed):
+            raw = detailed(fixture_id, market_ids=m_ids or None, deadline_ms=d_ms, force_fresh=force)
+            status_str = str(raw.get("status") or STATUS_ERROR)
+            view = raw.get("view")
+            dedup = bool(raw.get("deduplicated", False))
+            elapsed = int(raw.get("elapsed_ms") or 0)
+            err = raw.get("error")
+            src_state = str(raw.get("source_state") or "HEALTHY")
+        else:
+            t0 = self.clock()
+            ok = bool(self._engine.refresh_fixture(fixture_id))
+            elapsed = int(max(0.0, (self.clock() - t0) * 1000.0))
+            status_str = STATUS_REFRESHED if ok else STATUS_ERROR
+            getter = getattr(self._engine, "view", None)
+            view = getter(fixture_id) if callable(getter) else None
+            dedup = False
+            err = None if ok else "refresh_failed"
+            src_state = "HEALTHY"
+        mapped: Fixture | None = None
+        if view is not None and view.markets_at is not None:
+            now = self.clock()
+            ages = self._ages(view, now)
+            key = tuple(sorted(ages.items()))
+            token = Same((view.fixture, view.markets), (view.league, view.markets_at, view.detail_at,
+                                                        view.overview_at, view.markets_endpoint, key))
+            mapped = self._map_prematch(view, ages, token)
+        markets_map, ok_m, ok_s = extract_market_confirmations(mapped, market_ids=m_ids)
+        if status_str not in (STATUS_REFRESHED, STATUS_NOT_FOUND, STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, STATUS_ERROR):
+            status_str = STATUS_ERROR
+        return RefreshResult(
+            request_id=f"fortuna:{fixture_id}",
+            candidate_id=None,
+            bookmaker=self.info.bookmaker,
+            fixture_id=fixture_id,
+            status=status_str,
+            source_state=src_state,
+            deduplicated=dedup,
+            elapsed_ms=elapsed,
+            fixture_confirmed_at=mapped.confirmed_at if mapped is not None else None,
+            markets=markets_map,
+            matched_requested_markets=ok_m,
+            matched_requested_selections=ok_s,
+            error=str(err) if err is not None else None,
+        )
 
     def boost(self, fixture_ids: Iterable[str]) -> None:
         self._engine.boost(fixture_ids)
@@ -164,8 +288,12 @@ class FortunaAdapter(Adapter):
                           "last_at": self._cycle_at or None, "running": self._prematch_running(),
                           "last_report": self._last_report, "ready": self._ready},
                 "prematch": self._engine.status(),
-                "live": self._live.status() if self._live is not None else None}
-
+                "live": self._live.status() if self._live is not None else None,
+                "capabilities": self.capabilities().as_dict(),
+                "deep_link": self.deep_link_capabilities().as_dict(),
+                "freshness_policy": self._freshness.as_dict(),
+                "proxy": self._proxy.redacted_dict(),
+                "config": self._effective_config.as_redacted_dict() if self._effective_config is not None else None}
     # ------------------------------------------------------------------ PRE-MATCH
     def _prematch_status(self, now: float) -> dict:
         status = self._engine.status(now)
@@ -196,10 +324,11 @@ class FortunaAdapter(Adapter):
         return Health(True, state, (), HEALTH_TTL)
 
     def _max_age(self, view, now: float, endpoint: str) -> float:
-        """Rovnaké pravidlo ako starý provider: 2 × interval obnovy kanála, bez skrátenia boostom; parametre platnosti
-        z tej istej snímky ako trhy (nový detail/prehľad medzi `views()` a týmto výpočtom nesmie predĺžiť starý kurz)."""
+        """Platnosť kurzu podľa spoločnej politiky čerstvosti (`PrematchFreshnessPolicy`): v legacy režime
+        2 × interval obnovy kanála (bez skrátenia boostom), v unified_300s jednotný kandidátny strop 300 s."""
         interval = self._engine.refresh_interval(view.fixture, now, endpoint, hot=False, view=view)
-        return self.max_age_factor * max(60.0, float(interval))
+        legacy = self.max_age_factor * max(60.0, float(interval))
+        return self._freshness.effective_candidate_max_age(legacy)
 
     def _prematch_batch(self, status: dict, now: float) -> Batch:
         views = self._engine.views()
@@ -210,8 +339,10 @@ class FortunaAdapter(Adapter):
                 continue
             ages = self._ages(view, now)
             key = tuple(sorted(ages.items()))
-            token = Same((view.fixture, *view.markets), (view.league, view.markets_at, view.detail_at,
-                                                         view.overview_at, view.markets_endpoint, key))
+            # PrematchEngine nahrádza celú tuple `view.markets` atómovo pri každej zmene → porovnanie
+            # referencie n-tice namiesto rozbaľovania všetkých ~190k Market objektov šetrí ~17 ms/collect().
+            token = Same((view.fixture, view.markets), (view.league, view.markets_at, view.detail_at,
+                                                        view.overview_at, view.markets_endpoint, key))
             seen.add(view.fixture.id)
             items.append(Item(view.fixture.id, token, view.markets_at,
                               functools.partial(self._map_prematch, view, ages, token)))
@@ -225,6 +356,15 @@ class FortunaAdapter(Adapter):
         crossed = start is not None and now >= start and f.id.startswith(NON_MATCH_PREFIXES)
         detail_now = start - 0.001 if crossed and 0 < (view.detail_at or 0) < start else now
         ages = {"detail": self._max_age(view, detail_now, "detail")}
+        has_ov = getattr(view, "has_overview", None)
+        has_side = getattr(view, "has_side_overview", None)
+        if not crossed and has_ov is not None and has_side is not None:
+            # O(1) cesta bez skenovania trhov (PrematchEngine predpočíta príznaky raz pri aplikácii trhov)
+            if has_ov:
+                ages["overview"] = self._max_age(view, now, "overview")
+            if has_side:
+                ages["side_overview"] = self._max_age(view, now, "side_overview")
+            return ages
         for m in view.markets:
             if m.endpoint != "overview":
                 continue
@@ -234,7 +374,6 @@ class FortunaAdapter(Adapter):
             if key not in ages:
                 ages[key] = self._max_age(view, start - 0.001 if before_start else now, ep)
         return ages
-
     def _map_prematch(self, view, ages: dict[str, float], token: Any) -> Fixture:
         """Kontrakt zápasu; hotový objekt sa znovu použije, kým sa token nezmenil."""
         hit = self._mapped.get(view.fixture.id)
@@ -354,47 +493,93 @@ class FortunaAdapter(Adapter):
 
 # ---------------------------------------------------------------------- konfigurácia scannera
 
-def build() -> FortunaAdapter:
-    """Adaptér z `surebet.config` (BOOKMAKERS=fortuna). Bez siete – spojenia otvára až `start()`."""
+def build(*, bookmaker_config: BookmakerEffectiveConfig | None = None,
+          overlap_path: str | None = None) -> FortunaAdapter:
+    """Adaptér z jednotnej konfigurácie (`bookmaker_config.py`) a `surebet.config` (bez siete do `start()`)."""
     from ... import config
     from ...fortuna.api import FortunaHTTP
     from ...fortuna.prematch import PrematchConfig, PrematchEngine
     from ...ingestion.transport.rate import MIN_RATE
 
-    ceiling, authorized = config.FORTUNA_PREMATCH_MAX_RPS, config.FORTUNA_HARD_MAX_RPS
-    if not MIN_RATE <= ceiling <= 10:
-        raise ValueError(f"FORTUNA_PREMATCH_MAX_RPS musí byť medzi {MIN_RATE} a 10")
-    interval = config.FORTUNA_MIN_INTERVAL
-    if authorized is None:
-        limit = min(4.0, ceiling)
-        if config.FORTUNA_INITIAL_RPS is None and config.FORTUNA_ADAPTIVE_CEILING_RPS is None:
-            hard = None
-            interval = max(interval, 1 / limit)
-        else:
-            hard = min(limit, 1 / interval) if interval > 0 else limit
+    bcfg = bookmaker_config if bookmaker_config is not None else load_bookmaker_config().get("fortuna")
+    if bcfg is not None and bcfg.proxy.mode != "direct":
+        # Fail-closed: zdieľaný proxy transport (`surebet/ingestion/proxy.py`) ešte nebol dodaný Shared Core.
+        raise RuntimeError(
+            f"Fortuna: nakonfigurovaný proxy režim {bcfg.proxy.mode!r}, ale zdieľaný proxy transport "
+            f"nie je dostupný (zákaz tichého fallbacku na priame spojenie)"
+        )
+
+    use_central = (bookmaker_config is not None) or (
+        bcfg is not None and bcfg.authoritative_source == "bookmakers.json")
+    max_allowed = float(bcfg.technical_max_rps or 20.0) if bcfg is not None else 20.0
+    if use_central:
+        ceiling = float(bcfg.effective_ceiling_rps or bcfg.operator_desired_max_rps or 4.0)
+        if not MIN_RATE <= ceiling <= max_allowed:
+            raise ValueError(f"Fortuna effective_ceiling_rps musí byť medzi {MIN_RATE} a {max_allowed}")
+        interval = 0.0
+        workers = int(bcfg.workers)
+        initial_rps = bcfg.initial_rps
+        adaptive_ceiling = bcfg.effective_ceiling_rps
+        hard = bcfg.effective_ceiling_rps
+        window_sec = float(bcfg.adaptive_window_sec)
+        side_batch = int(bcfg.capabilities_override.get("side_batch", config.FORTUNA_SIDE_BATCH))
+        side_type_cap = int(bcfg.capabilities_override.get("side_type_cap", config.FORTUNA_SIDE_TYPE_CAP))
     else:
-        hard = min(authorized, ceiling) if math.isfinite(authorized) else authorized
+        ceiling, authorized = config.FORTUNA_PREMATCH_MAX_RPS, config.FORTUNA_HARD_MAX_RPS
+        if not MIN_RATE <= ceiling <= max_allowed:
+            raise ValueError(f"FORTUNA_PREMATCH_MAX_RPS musí byť medzi {MIN_RATE} a {max_allowed}")
+        interval = config.FORTUNA_MIN_INTERVAL
+        workers = config.FORTUNA_WORKERS
+        initial_rps = config.FORTUNA_INITIAL_RPS
+        adaptive_ceiling = config.FORTUNA_ADAPTIVE_CEILING_RPS
+        window_sec = config.FORTUNA_RATE_WINDOW_SEC
+        side_batch = config.FORTUNA_SIDE_BATCH
+        side_type_cap = config.FORTUNA_SIDE_TYPE_CAP
+        if authorized is None:
+            limit = min(4.0, ceiling)
+            if initial_rps is None and adaptive_ceiling is None:
+                hard = None
+                interval = max(interval, 1 / limit)
+            else:
+                hard = min(limit, 1 / interval) if interval > 0 else limit
+        else:
+            hard = min(authorized, ceiling) if math.isfinite(authorized) else authorized
+
+    srl_excl = bcfg.srl_exclusion if bcfg is not None else True
+    freshness = bcfg.freshness if bcfg is not None else PrematchFreshnessPolicy()
+    overlap = None
+    if bcfg is not None and bcfg.overlap_enabled and overlap_path:
+        overlap = OverlapConsumer(overlap_path)
+        overlap.reload()
 
     http = FortunaHTTP(config.FORTUNA_API_BASE, interval, lane="prematch",
-                       max_in_flight=config.FORTUNA_WORKERS,
-                       rate_initial_rps=config.FORTUNA_INITIAL_RPS,
-                       rate_adaptive_ceiling_rps=config.FORTUNA_ADAPTIVE_CEILING_RPS,
+                       max_in_flight=workers,
+                       rate_initial_rps=initial_rps,
+                       rate_adaptive_ceiling_rps=adaptive_ceiling,
                        rate_hard_max_rps=hard,
-                       rate_window_sec=config.FORTUNA_RATE_WINDOW_SEC,
+                       rate_window_sec=window_sec,
                        rate_state=config.FORTUNA_RATE_STATE)
-    engine = PrematchEngine(http, PrematchConfig(
-        mode=config.FORTUNA_MODE, markets=config.FORTUNA_MARKETS, sports=sport_ids(config.FORTUNA_SPORTS),
-        tournaments=tuple(config.FORTUNA_TOURNAMENTS), overview_batch=config.FORTUNA_OVERVIEW_BATCH,
-        workers=config.FORTUNA_WORKERS, overview_refresh=config.FORTUNA_OVERVIEW_REFRESH,
-        side_batch=config.FORTUNA_SIDE_BATCH, side_type_cap=config.FORTUNA_SIDE_TYPE_CAP,
-        codebook_ttl=config.FORTUNA_CODEBOOK_TTL, adaptive=config.FORTUNA_ADAPTIVE), priority=prematch_priority)
+    engine = PrematchEngine(
+        http,
+        PrematchConfig(
+            mode=config.FORTUNA_MODE, markets=config.FORTUNA_MARKETS, sports=sport_ids(config.FORTUNA_SPORTS),
+            tournaments=tuple(config.FORTUNA_TOURNAMENTS), overview_batch=config.FORTUNA_OVERVIEW_BATCH,
+            workers=workers, overview_refresh=config.FORTUNA_OVERVIEW_REFRESH,
+            side_batch=side_batch, side_type_cap=side_type_cap,
+            codebook_ttl=config.FORTUNA_CODEBOOK_TTL, adaptive=config.FORTUNA_ADAPTIVE,
+            srl_exclusion=srl_excl,
+        ),
+        priority=prematch_priority,
+        overview_types_filter=useful_overview_types,
+        overlap=overlap,
+    )
     live = None
     if config.FORTUNA_LIVE:
         from ...fortuna.live import FortunaLive, LiveSync
 
-        workers = max(1, config.FORTUNA_LIVE_SNAPSHOT_WORKERS)
+        lworkers = max(1, config.FORTUNA_LIVE_SNAPSHOT_WORKERS)
         lhttp = FortunaHTTP(config.FORTUNA_API_BASE, config.FORTUNA_LIVE_MIN_INTERVAL, lane="live",
-                            max_in_flight=workers,
+                            max_in_flight=lworkers,
                             rate_initial_rps=config.FORTUNA_LIVE_INITIAL_RPS,
                             rate_adaptive_ceiling_rps=config.FORTUNA_LIVE_ADAPTIVE_CEILING_RPS,
                             rate_hard_max_rps=config.FORTUNA_LIVE_HARD_MAX_RPS,
@@ -408,7 +593,10 @@ def build() -> FortunaAdapter:
         live = FortunaLive(lhttp, sync, ws_base=config.FORTUNA_WS_BASE, info_url=_info_url(config.FORTUNA_WS_BASE),
                            discovery_sec=config.FORTUNA_LIVE_DISCOVERY_SEC,
                            max_fixtures=config.FORTUNA_LIVE_MAX_FIXTURES, sports=sports,
-                           snapshot_workers=workers, priority_sports=priority)
+                           snapshot_workers=lworkers, priority_sports=priority)
     return FortunaAdapter(engine, live, cycle_sec=config.FORTUNA_CYCLE_SEC,
                           max_age_factor=config.FORTUNA_MAX_AGE_FACTOR,
-                          live_stale_sec=config.FORTUNA_LIVE_STALE_SEC)
+                          live_stale_sec=config.FORTUNA_LIVE_STALE_SEC,
+                          freshness_policy=freshness, overlap=overlap,
+                          proxy=bcfg.proxy if bcfg is not None else None,
+                          effective_config=bcfg)

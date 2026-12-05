@@ -331,3 +331,23 @@ Detaily a postup schvaľovania: `docs/settlement-profiles.md`.
 ./venv/bin/python -m surebet.fortuna.tests_live
 ./venv/bin/python -m surebet.tests
 ```
+
+## Wave 1 – offline rozšírenie klasifikácie (`feat/fortuna-v2-acquisition`)
+
+Tabuľka 15 zaznamenaných futbalových/hokejových fixtures vyššie ostáva 100 % zachovaná (`surebet.ingestion evidence fortuna`). Nasledujúce pokrytie bolo overené offline prehratím produkčnej snímky `export_before.json` (1 717 zápasov, 33 športov, 293 súťaží, 95 359 natívnych trhov / 246 498 výberov; bez nových požiadaviek na Fortunu):
+
+| Šport | Zápasy | Natívne trhy | Klasifikované trhy (pred → po) | Klasifikované výbery (pred → po) | Výpočtom oprávnené trhy (po) |
+|---|---:|---:|---:|---:|---:|
+| Futbal (`00`) | 815 | 80 930 | 31 356 → 31 356 | 95 226 → 95 226 | 31 356 |
+| Hokej (`0w`) | 96 | 5 437 | 4 068 → 4 068 | 9 186 → 9 186 | 4 068 |
+| Basketbal (`0i`) | 89 | 3 639 | 135 → **1 673** | 335 → **3 814** | 1 673 |
+| Tenis (`0x`) | 210 | 3 049 | 200 → **1 839** | 400 → **3 678** | 1 839 |
+| Hádzaná (`0y`) | 51 | 402 | 0 → **348** | 0 → **1 006** | 348 |
+| Volejbal (`0m`) | 21 | 155 | 73 → **98** | 146 → **196** | 98 |
+| Stolný tenis (`0j`) | 103 | 103 | 103 → 103 | 206 → 206 | 103 |
+| E-športy (`02`/`03`/`08`/`23`) | 23 | 198 | 0 → **22** | 0 → **44** | 22 |
+| **Spolu (všetkých 33 športov)** | **1 717** | **95 359** | **35 935 (37,68 %) → 39 515 (41,44 %)** | **105 499 (42,80 %) → 113 372 (45,99 %)** | **39 507** |
+
+- Klasifikácia ≠ overená cross-bookmaker settlement kompatibilita: nové rozsahy basketbalu, hádzanej, tenisu, volejbalu a e-športov ostávajú `settlement.UNVERIFIED`.
+- Neznáme trhy sú zachované v natívnej ponuke a zoskupené cez `adapter.review_evidence(limit=200)` (200 skupín; top 5 tvoria futbalové hráčske/kombo trhy `00-lq`, `00-6z`, `00-ln`, `00-ev`, `00-hh`).
+- Prehľadové typy zúžené dynamicky cez `useful_overview_types`: futbal 217 → 41, basketbal 64 → 21, hokej 61 → 23, hádzaná 23 → 16, tenis 23 → 11, volejbal 23 → 10.

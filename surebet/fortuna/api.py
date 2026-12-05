@@ -12,4 +12,6 @@ HEADERS = {"Accept": "application/json", "Accept-Language": "sk-SK"}
 
 class FortunaHTTP(PoliteHTTP):
     def __init__(self, base: str = BASE, min_interval: float = 0.5, lane: str = "prematch", **kw):
+        # Offer JSON API Fortuny legitímne nepresmerováva; 3xx značí bránu prístupu / údržbu -> fail closed.
+        kw.setdefault("redirects", False)
         super().__init__(base, HEADERS, "fortuna", min_interval, lane, **kw)
