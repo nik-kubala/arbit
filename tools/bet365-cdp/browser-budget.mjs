@@ -1,11 +1,7 @@
-// Sieťový rozpočet vlastnej karty (C7/C9): JEDEN AdaptiveRate kolektora admittuje cez CDP Fetch.requestPaused
-// VŠETKY požiadavky stránky – navigáciu, podzdroje, jej vlastné časovače (pozadie) aj API volania kolektora.
-// Pozadie teda nemôže obísť rozpočet zdroja; druhý regulátor sa nepridáva. Kolektor pri `networkPaced` sám
-// nepace-uje (žiadne dvojité čakanie) – jeho `pace()` preskočí len pri networkPaced, učenie výsledkov
-// (`observe`) ostáva v kolektore a len pre vlastné požiadavky; permit nikdy nevolá `observe`.
-// Fail-closed: chyba permitu, chýbajúci regulátor alebo kolektor bez potvrdeného networkPaced = požiadavka
-// zlyhá (Aborted) resp. karta sa vôbec neotvorí. WebSocket rámce CDP Fetch nezachytáva – kryté sú požiadavky,
-// ktoré vieme riadiť; otvorenie WS samotné permitom prejde.
+// Jeden AdaptiveRate povoľuje požiadavky zachytené cez CDP Fetch. Zahŕňa vlastné API aj zachytené pozadie;
+// networkPaced preskočí druhé čakanie v kolektore. Výsledok vlastnej požiadavky učí iba kolektor (`observe`).
+// Zamietnutý permit zastaví zachytenú požiadavku. Nezaručuje však, že Fetch vidí každý worker alebo HTTP
+// handshake WebSocketu. `admitted` je počet povolení, nie nezávislé meranie všetkej komunikácie na sieti.
 
 // Zdroje so sieťovým rozpočtom. Bet365 nie je v zozname: nemá per-source rozpočet (source_budgets.json
 // reference_only, authorized/technical strop je null) a jeho karty riadia minGap plánovače kariet –
