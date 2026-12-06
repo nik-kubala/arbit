@@ -9,6 +9,7 @@ import {
   attachProxyAuth,
   redactProxyText,
 } from './proxy.mjs';
+import {assertTipsportRoute} from './tipsport-gateway.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-proxy-test-'));
 const proxiesPath = path.join(tmp, 'proxies.json');
@@ -128,6 +129,24 @@ assert.equal(resolveSiteProxy('stake', {proxiesFile: proxiesPath}).effectiveRout
 for (const malformed of ['{', '{}', '{"bookmakers":[]}', '{"bookmakers":{"stake":{}}}']) {
   fs.writeFileSync(proxiesPath, malformed);
   assert.match(resolveSiteProxy('stake', {proxiesFile: proxiesPath}).effectiveRoute, /^blocked:/);
+}
+// Trasa je explicitná len s uloženou voľbou direct. Vypnutá proxy sama osebe voľbou nie je.
+for (const [entry, allowed] of [[{}, false], [{enabled: false}, false], [{enabled: false, mode: 'direct'}, true],
+  [{enabled: true, mode: 'direct'}, false]]) {
+  fs.writeFileSync(proxiesPath, JSON.stringify({bookmakers: {tipsport: entry}}));
+  const spec = resolveSiteProxy('tipsport', {proxiesFile: proxiesPath});
+  if (!allowed) {
+    assert.throws(() => assertTipsportRoute(spec, proxiesPath));
+    continue;
+  }
+  assertTipsportRoute(spec, proxiesPath);
+  const requests = [];
+  await createIsolatedContextTarget({send: async (method, params) => {
+    requests.push({method, params});
+    return method === 'Target.createBrowserContext' ? {browserContextId: 'direct-context'} : {targetId: 'tab'};
+  }}, spec);
+  assert.equal(requests[0].params.proxyServer, 'direct://');
+  assert.equal(requests[1].params.browserContextId, 'direct-context');
 }
 fs.unlinkSync(proxiesPath);
 assert.match(resolveSiteProxy('stake', {proxiesFile: proxiesPath}).effectiveRoute, /^blocked:/);

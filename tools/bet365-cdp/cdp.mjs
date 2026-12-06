@@ -21,7 +21,7 @@ export async function newTab(base, url = 'about:blank') {
 // Vlastná karta vo VLASTNOM okne (ako doterajší automat): karta na pozadí iného okna sa v Chrome nevykresľuje spoľahlivo.
 // background = okno sa otvorí na pozadí (výmena karty počas behu nesmie používateľovi brať okno, v ktorom práve pracuje).
 export async function newWindowTab(base, background = false, proxySpec = null) {
-  const useProxy = Boolean(proxySpec && proxySpec.enabled);
+  const useProxy = Boolean(proxySpec?.enabled || proxySpec?.effectiveRoute === 'explicit-direct');
   try {
     const s = await new Session((await version(base)).webSocketDebuggerUrl).open();
     try {

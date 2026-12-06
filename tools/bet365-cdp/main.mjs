@@ -421,6 +421,7 @@ async function recycleTabRaw(name, old) {
   let st = {};
   try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
   const proxySpec = resolveSiteProxy(siteKeyForTab(name));
+  if (name === 'tipsport') assertTipsportRoute(proxySpec, process.env.SUREBET_PROXIES_FILE);
   if (proxySpec.enabled && proxySpec.error) {
     throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
   }

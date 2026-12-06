@@ -69,6 +69,11 @@ export function resolveSiteProxy(siteKey, {
         effectiveRoute: 'blocked:invalid_proxy_config'};
     }
     const entry = entries[key];
+    if (key === 'tipsport' && entry?.mode === 'direct') {
+      if (entry.enabled) return {bookmaker: key, enabled: true, source: 'proxies.json', error: 'conflicting_proxy_mode'};
+      return {bookmaker: key, enabled: false, protocol: 'direct', chromeProxyServer: 'direct://',
+        source: 'proxies.json', effectiveRoute: 'explicit-direct', error: null};
+    }
     if (entry && entry.enabled) {
       const protocol = String(entry.protocol || 'http').trim().toLowerCase();
       if (!VALID_PROTOCOLS.has(protocol)) {
@@ -165,7 +170,7 @@ export async function attachProxyAuth(session, proxySpec, permit = null) {
 
 // Vytvorí izolovaný CDP BrowserContext s vlastným proxyServer. Ak je proxy zapnutá a zlyhá, NIKDY nespadne na direct!
 export async function createIsolatedContextTarget(browserSession, proxySpec, {background = false} = {}) {
-  if (!proxySpec || !proxySpec.enabled) {
+  if (!proxySpec?.enabled && proxySpec?.effectiveRoute !== 'explicit-direct') {
     const {targetId} = await browserSession.send('Target.createTarget', {url: 'about:blank', newWindow: true, background});
     return {targetId, browserContextId: null, effectiveRoute: 'direct'};
   }
