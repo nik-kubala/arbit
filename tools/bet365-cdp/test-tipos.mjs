@@ -505,6 +505,12 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.equal(upsMid[0].page, 0);
   assert.equal(cc.events, 3);
   assert.equal(synBlocked(ww).data.status, 401, '401 v strede dávky = trvalý zákaz');
+  const incident = ww.state.last_upstream_401;
+  assert.equal(incident.request.operation, 'GetWebStandardEvents');
+  assert.equal(incident.request.skip, 2);
+  assert.equal(incident.last_success.skip, 0);
+  assert.equal(incident.request.mode, 'full');
+  assert.ok(!JSON.stringify(incident).includes('"Token"'));
   assert.ok(cc.blocked());
   const nMid = ww.calls.length; ww.t += 60;
   guard = 0; assert.equal(await cc.run(() => ++guard > 3), 'stopped');

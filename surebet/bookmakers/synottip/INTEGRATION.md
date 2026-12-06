@@ -179,6 +179,11 @@ anonymným kľúčom (`GetWebHomeData` hneď po `GetLiveInitData`, `getServerTim
 novým načítaním stránky; táto výnimka je z kódu odstránená a vymierené správanie je terminálne pre Tipos
 aj SynotTip. Ani nepriehľadné `Result != 1` nie je povolenie obnoviť kľúč; zber ostane zastavený.
 
+Automat zapisuje pri skutočnej upstream 401 stručný kontext do denníka a posledný výskyt do
+`last_upstream_401` svojho stavu. `last_success` je posledná úspešná odpoveď toho istého
+endpointu v aktuálnej inštancii zberača; `null` znamená, že taká odpoveď chýba.
+Záznam neobsahuje telo, token ani cookies. Samotný status nepreukazuje chýbajúce prihlásenie.
+
 ## Úvodný stav a priebežné aktualizácie
 
 Žiadny natívny update stream: snímky zoznamov + detaily. `cdp_source` drží prijatý stav a
