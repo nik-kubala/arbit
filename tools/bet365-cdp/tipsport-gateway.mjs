@@ -42,6 +42,6 @@ export async function watchDocumentDenial(session, deny) {
 // Kontrola výsledku spoločného resolvera, nie druhý výber trasy.
 export function assertTipsportRoute(spec, proxyFile) {
   if (spec?.bookmaker !== 'tipsport' || spec.error) throw Error('Neplatná trasa pre Tipsport');
-  if (proxyFile && spec.source !== 'proxies.json') throw Error('Zakázaný fallback z explicitnej proxy konfigurácie na direct alebo inú trasu');
+  if (!proxyFile || spec.enabled !== true || spec.source !== 'proxies.json') throw Error('Tipsport vyžaduje vlastnú povolenú proxy; direct je zakázaný');
   if (spec.credentialsRef || spec.username || spec.password) throw Error('Tipsport: autentifikovaná proxy čaká na spoločnú opravu rozsahu poverení');
 }

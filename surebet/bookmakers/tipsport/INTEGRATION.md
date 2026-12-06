@@ -49,6 +49,8 @@ Rozlišovať nedoručenie, neplatnú štruktúru, pozastavenie, prázdny pohľad
 
 Pri odmietnutí aplikačného HTTP dopytu zapisuje hotfix do `tipsport-state.json` iba `last_denial`: čas prijatia (Unix s), operáciu, metódu, cestu bez query, status a spracované `retry_after_sec` (`null`, ak hlavička chýba). Ide o posledný pozorovaný incident, nie kontrolu dostupnosti. Staré záznamy sa nedopočítavajú. Navigačná blokácia a zákaz v Gateway sú samostatné dôkazy; nevypovedajú o pôvode upstream odpovede.
 
+V hotfixe sa pred vytvorením karty vyžaduje `SUREBET_PROXIES_FILE` s povolenou vlastnou položkou `bookmakers.tipsport`. Bez nej zberač skončí pred navigáciou; nikdy nepoužije direct ani náhradnú trasu Tiposu. `TIPSPORT_PROXY_URL=<PROXY_URL>` je formát odovzdania do chráneného úložiska, nie premenná automaticky načítavaná prehliadačom. Autentifikovanú trasu tento adaptér zatiaľ odmietne. Čerstvé oprávnenie na prístup a rozpočet zostávajú samostatné podmienky; bez nich sa živý test nespúšťa.
+
 ## Známe obmedzenia
 
 Chýba archivované skutočné telo `v3/offer` porovnateľné s detailom rovnakého zápasu a intervalom. Neznáma je wire efektivita, úplnosť živého katalógu aj udržateľné tempo. Nezbierajú sa kurzy z inej značky, neautomatizuje sa tiket ani nenasadzuje alternatívny transport po odmietnutí. Pred koordinovaným nasadením treba overiť presný verdikt za každý súbežný cieľ v spoločnom C4 a zablokovať publikáciu po neúspešnom povinnom overení. Nič z tejto vetvy nemá byť samostatne aktivované.

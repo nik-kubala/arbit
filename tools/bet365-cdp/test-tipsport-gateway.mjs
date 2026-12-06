@@ -32,5 +32,8 @@ const direct = {bookmaker: 'tipsport', enabled: false, error: null, source: 'dir
 assert.throws(() => assertTipsportRoute(direct, 'unreadable-proxies.json'), /direct/);
 assert.throws(() => assertTipsportRoute({...direct, bookmaker: 'tipos'}, ''), /Tipsport/);
 assert.throws(() => assertTipsportRoute({...direct, enabled: true, source: 'proxies.json', credentialsRef: 'ref'}, 'routes'), /autentifik/);
-assert.doesNotThrow(() => assertTipsportRoute(direct, ''));
+for (const source of ['direct', 'proxies.json', 'bookmakers.json']) {
+  assert.throws(() => assertTipsportRoute({...direct, source}, ''), /direct/);
+}
+assert.doesNotThrow(() => assertTipsportRoute({...direct, source: 'proxies.json', enabled: true}, 'routes'));
 console.log('Tipsport: potvrdenie ingestu rozlišuje prijatú a odmietnutú snímku.');
