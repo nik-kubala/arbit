@@ -86,7 +86,7 @@ export function createNativeTransport({origin = TIPSPORT_ORIGIN} = {}) {
       }
       if (res.headers['cf-mitigated'] === 'challenge') {
         res.destroy();
-        return JSON.stringify({s: 'challenge', retry});
+        return JSON.stringify({s: 'challenge', http_status: res.statusCode, retry});
       }
       if (res.statusCode !== 200) {
         res.destroy();
@@ -95,7 +95,7 @@ export function createNativeTransport({origin = TIPSPORT_ORIGIN} = {}) {
       const t = await readCapped(res, maxLen);
       if (t === 'too_large') return JSON.stringify({s: -3});
       if (t === 'unknown_encoding' || t === 'decode_error') return JSON.stringify({s: 0, e: t});
-      return JSON.stringify({s: 200, t});
+      return JSON.stringify({s: 200, t, retry});
     } catch (e) {
       return JSON.stringify({s: 0, e: String(e && (e.code || e.name) || e).slice(0, 40)});
     }

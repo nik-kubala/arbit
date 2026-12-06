@@ -47,10 +47,10 @@ export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) 
   if (location.origin !== ${JSON.stringify(TIPSPORT_ORIGIN)}) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
   if (r.type === 'opaqueredirect') return JSON.stringify({s: 'redirect'});
-  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
+  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', http_status: r.status, retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
-  return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
+  return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t, retry: r.headers.get('Retry-After')});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
 const num = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -188,10 +188,16 @@ export class TipsportCollector {
       return {outcome: 'too_big', startedAt, capturedAt, status: r.s};
     }
     const retry = retryAfter(r.retry, capturedAt);
+    let evidence = r.s === 'challenge' ? {signal: 'cf_mitigated', http_status: r.http_status} : null;
     let data;
     if (r.s === 200) {
       try { data = JSON.parse(r.t); }
-      catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
+      catch (_) {
+        if (looksHtml(r.t)) {
+          evidence = {signal: 'html_instead_of_json', http_status: 200};
+          r.s = 'challenge';
+        }
+      }
     }
     if (restrictedStatus(r.s) || r.s === 'redirect') {
       this.blockedUntil = Math.max(this.blockedUntil, capturedAt + Math.max(1800, retry));
@@ -200,7 +206,7 @@ export class TipsportCollector {
       this.d.save?.({last_denial: {received_at: capturedAt,
         operation: Object.keys(this.ops).find(key => this.ops[key] === op) ?? 'unknown',
         method: body ? 'POST' : 'GET', path: path.split('?')[0], status: r.s,
-        retry_after_sec: r.retry ? retry : null}});
+        retry_after_sec: r.retry ? retry : null, ...evidence}});
       await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
       op.denied++;
       return {outcome: 'denied', startedAt, capturedAt, status: r.s};

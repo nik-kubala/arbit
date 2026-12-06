@@ -211,6 +211,29 @@ const json = (res, obj, status = 200, extra = {}) => {
   console.log('Tipsport-native: po odmietnutí 429 stojí celá pipeline, fail-closed pamäť prežíva reštart.');
 }
 
+// Rovnaký STOP nesmie z HTML údržby vyrobiť dôkaz výzvy v hlavičke ani zahodiť Retry-After.
+for (const [status, responseHeaders, signal] of [
+  [403, {'cf-mitigated': 'challenge'}, 'cf_mitigated'],
+  [200, {}, 'html_instead_of_json'],
+]) {
+  const {hits, origin, close} = await serve((_, res) => {
+    res.writeHead(status, {...responseHeaders, 'Retry-After': '7200', 'Content-Type': 'text/html'});
+    res.end('<html>maintenance</html>');
+  });
+  try {
+    const saved = {};
+    const col = new TipsportCollector({now: () => 2000, sleep: async () => {}, cfg: {},
+      plan: () => ({disabled: []}), off: () => false, load: () => saved, save: p => Object.assign(saved, p),
+      bookConfig: {effective_ceiling_rps: 10, initial_rps: 1, workers: 1},
+      nativeTransport: createNativeTransport({origin}), upload: async () => {}});
+    assert.equal((await col.runDiscovery()).outcome, 'denied');
+    await col.runDetail('8424987');
+    assert.equal(hits.length, 1);
+    assert.deepEqual([saved.last_denial.status, saved.last_denial.signal, saved.last_denial.http_status,
+      saved.last_denial.retry_after_sec, col.blockedUntil], ['challenge', signal, status, 7200, 9200]);
+  } finally { close(); }
+}
+
 // --- redirect end-to-end: jediná požiadavka, žiadny follow-up hop, zápis dôkazu ---
 {
   const {hits, origin, close} = await serve((req, res) => {
