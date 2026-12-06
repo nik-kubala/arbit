@@ -695,3 +695,12 @@ Tipy na diagnostiku bez ďalších požiadaviek stávkovke: lokálny Inspector `
 Pre tento cutover sú na `ec476c298d0f` pripnuté iba `surebet-server-{tipos,scanner,inspector}` pomocou `zzzzz-tipos-worker-fix.conf`. Pôvodný Scanner aj Inspector filtrujú povolené zdroje počas štartu; samotný štart producenta ich nezmení. Fortuna, guard, Gateway a globálny symlink sa pri tomto nasadení nemenili. Konfigurácia proxy a naučené tempo ostali na pôvodnom mieste.
 
 **Návrat k `d92c231`, ak je potrebný:** zastaviť iba `surebet-server-tipos.service`. V drop-inoch týchto troch jednotiek odstrániť *len* `zzzzz-tipos-worker-fix.conf`, pre Tipos aj skorší `zzzzz-tipos-approved-proxy.conf`; neodstraňovať `zzzz-six-source-release.conf`. Porovnať zostávajúce pripnutia so zálohami `/root/surebet-tipos-activation-ec476c298d0f/`, spustiť `systemctl daemon-reload`, skontrolovať `systemctl show -p ExecStart` a reštartovať iba Scanner a Inspector. Tipos nechať vypnutý. Nemeniť schválenie guardu, prevádzkové dáta, proxy ani nové STOP markery.
+
+**Meranie 6. 12., približne 00:58–01:04 CET (nie SLA).** Scanner aj Inspector prijali Fortunu aj Tipos. Nasledujúce počty sú natívne dáta producenta; vek trhu je samostatná snímka Inspectora, nie vek najnovšieho zápasu.
+
+| PREMATCH | zápasy | trhy | výbery | klasifikované trhy | vek trhu p50/p95 | skutočné tempo v meraní | adaptívny / tvrdý strop |
+|---|---:|---:|---:|---:|---|---|---|
+| Fortuna | 2 006 | 139 450 | 327 551 | 49 358 | 135 / 900 s | 735 štartov / 122,7 s = 5,99/s | 6,5 / 20/s |
+| Tipos | 1 914 | 133 820 | 578 817 | 77 423 | 131 / 151 s | 166 / 422,7 s = 0,393/s od štartu | 1 / 10/s |
+
+Neskôr Tipos: 4 úplné prechody, 209/209 úspešných odpovedí, rýchly cyklus vypnutý. Naučený limit netreba zvyšovať preto, že zber medzi dávkami čaká. Fortuna v snímke: 25 306 štartov, 25 270 OK, 35 nenájdených, jeden výsledok ešte nezaúčtovaný. `p95 > 300 s` vyjadruje aj expirované pozorovania; nie je povolenie ich publikovať. Niké, SYNOTtip, Stake a Tipsport sú vypnuté; žiadny produkčný Chromium proces, žiadna nová odpoveď ani použiteľné meranie percentilov týchto zdrojov.
