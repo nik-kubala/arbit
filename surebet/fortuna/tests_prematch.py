@@ -2190,6 +2190,36 @@ def test_fallback_promotes_and_detail_only_confirmation_drives_queue_order():
     assert task.kind == "detail" and task.fixtures == (b,)
 
 
+def test_unified_policy_drives_real_detail_queue():
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+    from ..ingestion.overlap import OverlapConsumer
+
+    a, b = "ufo:mtch:shared", "ufo:mtch:fuzzy"
+    clock = Clock()
+    overlap = OverlapConsumer()
+    overlap.apply({"schema": "surebet-overlap/1", "version": 1, "generated_at": clock.t,
+                   "ttl_sec": 180, "books": {"FortunaSK": {
+                       fid: {"bookmaker_count": 2, "identity_provenance": prov, "identity_confidence": .99}
+                       for fid, prov in ((a, "verified_registry"), (b, "diagnostic_high"))}}})
+    rows = [_fixture(fid, "A - B", "A", "B", int((clock.t + 5000) * 1000), AHL) for fid in (a, b)]
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 2, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)}, detail={fid: [_market("m", fid)] for fid in (a, b)})
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 900),), overview_refresh=False)
+    cfg.freshness = PrematchFreshnessPolicy(mode="unified_300s")
+    eng = engine_for(fake, clock, cfg, priority=prematch_priority, overlap=overlap)
+    eng.run_cycle(clock.t + 100)
+    first = eng.view(b).detail_at
+    clock.tick(61)
+    eng.run_cycle(clock.t + 100)
+    assert eng.view(a).detail_at == clock.t and eng.view(b).detail_at == first
+    clock.tick(181)  # signál vypršal; neoverený zápas musí napriek tomu dostať celý detail
+    eng.run_cycle(clock.t + 100)
+    assert eng.view(b).detail_at == clock.t and eng.view(a).detail_at < clock.t
+    eng.close()
+
+
 def test_adaptive_change_rate_cannot_renew_unchanged_quotes():
     fid = "ufo:mtch:test-adaptive-validity"
     row = _fixture(fid, "A - B", "A", "B", int((T0 + 10000) * 1000), AHL)
@@ -2522,6 +2552,7 @@ def run():
              test_reopened_outright_requires_new_confirmation,
              test_priority_follows_market_capability_not_quote_availability, test_cutoff_and_reschedule_require_new_detail,
              test_fallback_promotes_and_detail_only_confirmation_drives_queue_order,
+             test_unified_policy_drives_real_detail_queue,
              test_adaptive_change_rate_cannot_renew_unchanged_quotes,
              test_malformed_detail_cannot_replace_complete_snapshot, test_prematch_configured_ceiling_preserves_learned_budget,
              test_srl_excluded_early_and_withdrawn_on_rename, test_dynamic_typed_overview_filter_and_sport_grouping,

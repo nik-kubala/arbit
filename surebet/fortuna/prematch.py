@@ -31,6 +31,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
+from ..ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
 from ..ingestion.transport.http import Result, percentiles
 from .api import FortunaHTTP
 from .model import REST, Fixture, Market, Sport, Tournament, is_srl_fixture, is_srl_tournament
@@ -123,6 +124,7 @@ class PrematchConfig:
     hot_interval: float = 30          # najdlhší interval hlavného kanála horúceho zápasu
     max_detail_age: float = 7200      # horný strop intervalu detailu
     srl_exclusion: bool = True        # skoré vylúčenie Simulated Reality League (výnimka z Collect all)
+    freshness: PrematchFreshnessPolicy | None = None  # iba plán fronty; nikdy nemení TTL snímky
 
 @dataclass(frozen=True)
 class FixtureView:
@@ -1283,9 +1285,15 @@ class PrematchEngine:
             return self._interval(st, endpoint, now)
         if st.priority in BACKGROUND:
             return BACKGROUND_DUE_SEC
-        if not self.cfg.fit:
-            return self._interval(st, endpoint, now)
-        return self._interval(st, endpoint, now, scale=self._fit_scale(now, scheduling=True))
+        scale = self._fit_scale(now, scheduling=True) if self.cfg.fit else None
+        interval = self._interval(st, endpoint, now, scale=scale)
+        policy = self.cfg.freshness
+        if policy is not None and policy.mode == UNIFIED_300S_MODE and st.priority == "relevant":
+            matched = self._overlap is not None and self._overlap.multiplier("FortunaSK", st.fixture.id, now) < 1
+            start = st.fixture.start_ms
+            target = policy.refresh_target_for(start / 1000 if start is not None else None, now, matched=matched)
+            return min(interval, target)
+        return interval
 
     def _classify_priority(self, st: _FixtureState) -> None:
         if self._priority is None:
