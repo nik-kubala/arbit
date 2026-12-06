@@ -67,12 +67,12 @@
     "tipsport": {
       "bookmaker": "TipsportSK",
       "migration_scope": "deferred",
-      "authorization_kind": "access_restricted",
-      "authorization_note": "Operátor potvrdil objem do 10 požiadaviek/s. Pretrvávajúce odmietnutie 429 má prednosť; uvedený strop nespúšťa ani neobnovuje zber.",
+      "authorization_kind": "operator_attested",
+      "authorization_note": "6. 12. 2026 operátor potvrdil automatický PREMATCH zber priamou trasou do 10 požiadaviek/s. Historický incident 429 z 25. 11. je archivovaný, nie je novou odpoveďou. Nové odmietnutie, Retry-After a prevádzkové STOP majú prednosť; táto zmena ich nemaže.",
       "authorized_max_rps": 10.0,
       "technical_max_rps": 10.0,
       "legacy_operating_rps": 1.0,
-      "active_restriction": "rate_limited_429"
+      "active_restriction": null
     },
     "chance": {
       "bookmaker": "ChanceSK",

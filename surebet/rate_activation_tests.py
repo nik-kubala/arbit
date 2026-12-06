@@ -48,17 +48,14 @@ def test_budget_targets():
         assert budgets[key].legacy_operating_rps == 1.0, key
     for key in ("synottip", "tipsport", "chance", "doxxbet", "bet365"):
         assert budgets[key].migration_scope == "deferred", key
-    # Obmedzenia zdrojov sú nezávislé od povolených stropov: Tipsport ostáva obmedzený (429),
-    # Chance odmietnutý (403), Bet365 len referenčný – žiadne z nich tempo nepovoľuje.
-    assert budgets["tipsport"].active_restriction == "rate_limited_429"
+    # Historická pauza Tipsportu neblokuje nový schválený PREMATCH beh.
+    assert budgets["tipsport"].active_restriction is None
     assert budgets["chance"].active_restriction == "denied_403"
     assert budgets["bet365"].active_restriction == "reference_only"
 
 
 def test_restriction_is_independent_veto():
-    """Aktívne obmedzenie (429/403) je nezávislé veto: explicitné enabled=true v centrálnej konfigurácii
-    ho nesmie prebiť a žiadny obmedzený zdroj sa implicitne nepovoľuje. Tipos statické ACCESS-STOP už
-    nemá; priamy prístup mu zakazuje proxy-only trasa (testované v proxy suite)."""
+    """Centrálne povolenie neobíde aktuálny zákaz; obnovený zdroj potrebuje položku v pláne."""
     with tempfile.TemporaryDirectory() as td:
         p = _central_file(td, {
             "tipos": {"enabled": True, "desired_max_rps": 5.0},
@@ -69,15 +66,14 @@ def test_restriction_is_independent_veto():
         cfg = load_bookmaker_config(p, env={})
         assert cfg.get("fortuna").enabled is True
         assert cfg.get("tipos").enabled is True, "statické ACCESS-STOP bolo zrušené; bráni runtime marker a proxy"
-        for key in ("tipsport", "chance"):
+        assert cfg.permits("tipsport")
+        for key in ("chance", "bet365"):
             assert cfg.get(key).enabled is False, f"{key}: obmedzenie je veto aj proti explicitnému enabled"
             assert cfg.permits(key) is False
-        # Neobmedzený zdroj uvedený v konfigurácii bez enabled kľúča je implicitne povolený (doterajšia politika);
-        # obmedzený nie je implicitne povolený nikdy.
-        p2 = _central_file(td, {"tipsport": {}, "stake": {}})
+        p2 = _central_file(td, {"chance": {}, "stake": {}})
         cfg2 = load_bookmaker_config(p2, env={})
         assert cfg2.get("stake").enabled is True
-        assert cfg2.get("tipsport").enabled is False
+        assert not cfg2.permits("chance")
         assert cfg2.permits("tipsport") is False
 
 def test_effective_ceiling_min_of_layers():
