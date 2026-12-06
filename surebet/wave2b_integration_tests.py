@@ -660,6 +660,19 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         assert "secret_password_123" not in json.dumps(store.view_all())
         store.save("stake", {"enabled": False})
         assert store.resolve("stake").enabled is False
+        # DIRECT is explicit. Editing the inactive alternative must not erase the route or credentials.
+        alternative = {"enabled": True, "protocol": "https", "host": "proxy.test", "port": 3129,
+                       "username": "sample-user", "password": "sample-password"}
+        store.save("tipsport", alternative)
+        store.save("tipsport", {"enabled": False, "mode": "direct"})
+        inactive = store.save("tipsport", {"enabled": False})
+        assert inactive["effective_route"] == "explicit-direct"
+        assert (inactive["protocol"], inactive["host"], inactive["port"]) == ("https", "proxy.test", 3129)
+        assert inactive["has_credentials"] and "sample-password" not in json.dumps(inactive)
+        assert store.resolve("tipsport").proxy_url() is None
+        store.save("tipsport", {k: v for k, v in alternative.items() if k not in ("username", "password")})
+        assert store.resolve("tipsport").password == "sample-password"
+        assert store.save("tipsport", {"enabled": False})["effective_route"] != "explicit-direct"
 
 
         # Test pripojenia proti lokálnemu TCP portu

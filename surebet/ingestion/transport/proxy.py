@@ -367,6 +367,9 @@ class ProxyConfigStore:
         proto = str(payload.get("protocol") or "http").strip().lower()
         if enabled and proto not in VALID_PROTOCOLS:
             raise ProxyConfigError(f"invalid_protocol:{proto}")
+        mode = payload.get("mode")
+        if mode is not None and (key != "tipsport" or mode != "direct" or enabled):
+            raise ProxyConfigError("conflicting_proxy_mode")
         host, port = (None, None)
         if enabled:
             host, port = _validate_host_port(payload.get("host"), payload.get("port"))
@@ -401,6 +404,13 @@ class ProxyConfigStore:
                 "updated_at": time.time(),
                 "last_test": prev.get("last_test") if (prev.get("host") == host and prev.get("port") == port and prev.get("protocol") == proto and prev.get("enabled") == enabled) else None,
             }
+            if key == "tipsport" and not enabled:
+                # Vypnutá proxy zostáva uloženou alternatívou; vypnutie samo nepovoľuje direct.
+                for field in ("host", "port", "protocol"):
+                    if field in prev:
+                        entry[field] = prev[field]
+                if mode == "direct" or prev.get("mode") == "direct":
+                    entry["mode"] = "direct"
             doc["bookmakers"][key] = entry
             _atomic_write_json(self.secrets_path, secrets, mode=0o600)
             _atomic_write_json(self.path, doc, mode=0o644)
@@ -457,6 +467,11 @@ class ProxyConfigStore:
             spec = ResolvedProxy(bookmaker=key, enabled=True, source="direct", error="proxy_required")
         return {
             **spec.public_dict(),
+            **({"effective_route": "explicit-direct" if pub.get("mode") == "direct"
+                                   else "blocked:explicit_route_required",
+                "protocol": pub.get("protocol"), "host": pub.get("host"), "port": pub.get("port"),
+                "has_credentials": bool(pub.get("credentials_ref"))}
+               if key == "tipsport" and not spec.enabled else {}),
             "bookmaker_name": auth.bookmaker if auth else key.capitalize(),
             "updated_at": pub.get("updated_at"),
             "last_test": pub.get("last_test"),
