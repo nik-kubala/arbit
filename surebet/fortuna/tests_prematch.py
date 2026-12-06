@@ -2220,6 +2220,32 @@ def test_unified_policy_drives_real_detail_queue():
     eng.close()
 
 
+def test_unified_saturated_queue_serves_first_detail_and_due_batch():
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+
+    a, b, c = ("ufo:mtch:test-fair-" + s for s in "abc")
+    clock = Clock()
+    fixtures = [_fixture(fid, "A - B", "A", "B", int((T0 + 5000) * 1000), AHL) for fid in (a, b, c)]
+    markets = {fid: [_market("m" + fid, fid)] for fid in (a, b, c)}
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 3, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, fixtures)}, detail=markets, overview=markets)
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 240),), overview_tiers=((None, 60),),
+                         freshness=PrematchFreshnessPolicy(mode="unified_300s"))
+    eng = engine_for(fake, clock, cfg, priority=prematch_priority)
+    eng.run_cycle(clock.t + 100)
+    clock.tick(140)
+    assert eng.refresh_fixture(b)
+    clock.tick(160)
+    # C čaká od objavenia, B má prehľad splatný v +200 a A celý detail v +240.
+    eng._fixtures[c].detail_at = None
+    eng._rank_dirty = True
+    tasks = eng._market_tasks(clock.t, 3)
+    assert [(t.kind, t.fixtures) for t in tasks] == [("detail", (c,)), ("overview", (b,)), ("detail", (a,))]
+    eng.close()
+
+
 def test_adaptive_change_rate_cannot_renew_unchanged_quotes():
     fid = "ufo:mtch:test-adaptive-validity"
     row = _fixture(fid, "A - B", "A", "B", int((T0 + 10000) * 1000), AHL)
@@ -2553,6 +2579,7 @@ def run():
              test_priority_follows_market_capability_not_quote_availability, test_cutoff_and_reschedule_require_new_detail,
              test_fallback_promotes_and_detail_only_confirmation_drives_queue_order,
              test_unified_policy_drives_real_detail_queue,
+             test_unified_saturated_queue_serves_first_detail_and_due_batch,
              test_adaptive_change_rate_cannot_renew_unchanged_quotes,
              test_malformed_detail_cannot_replace_complete_snapshot, test_prematch_configured_ceiling_preserves_learned_budget,
              test_srl_excluded_early_and_withdrawn_on_rename, test_dynamic_typed_overview_filter_and_sport_grouping,

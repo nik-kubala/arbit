@@ -1623,6 +1623,8 @@ class PrematchEngine:
             return None
         # aditívny prehľad bez detailu potvrdzuje len trhy, nie zápas -> hlavný kanál ostáva "prvá snímka"
         if at is None or (endpoint == "overview" and st.markets_at is None):
+            if self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE and endpoint == "detail":
+                return (-1, st.seen_at, start)  # prvý detail nesmie pri trvalom tlaku čakať za každou obnovou
             return (0, 1, start)
         if self.cfg.mode == "max":
             return (1, at, start)
@@ -1636,6 +1638,9 @@ class PrematchEngine:
             deadline = st.relevant_detail_at + interval
             if now >= deadline:
                 return (-1, deadline, start)
+        if (endpoint == "detail" and self.cfg.freshness is not None
+                and self.cfg.freshness.mode == UNIFIED_300S_MODE and now >= at + interval):
+            return (-1, at + interval, start)
         late = (now - at) / interval - 1.0
         if endpoint == "detail" and st.prefer_overview_until:
             late = max(late, 0.0)                        # cooldown po 404 vypršal: detail skúsiť hneď, kurzy prehľadu starnú
@@ -1658,7 +1663,10 @@ class PrematchEngine:
             return None, None
         if at is None:
             return "rank", (0, 0, start)
-        late = (now - at) / self._interval(st, "overview", now) - 1.0
+        interval = self._interval(st, "overview", now)
+        if self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE and now >= at + interval:
+            return "rank", (-1, at + interval, start)  # dávka aj detail súťažia podľa skutočnej splatnosti
+        late = (now - at) / interval - 1.0
         if late >= 0:
             return "rank", (1, -late, start)
         if late >= -PIGGYBACK:
