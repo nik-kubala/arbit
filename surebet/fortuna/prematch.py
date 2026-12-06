@@ -368,7 +368,7 @@ def _odds_map(markets: Iterable[Market]) -> dict:
 
 
 def _age_stats(ages: list[float]) -> dict:
-    out = percentiles(ages)
+    out = percentiles(ages, (50, 90, 95, 99))
     out["max"] = round(max(ages), 1) if ages else None
     out["count"] = len(ages)
     return out
