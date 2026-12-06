@@ -45,7 +45,8 @@ export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss
 // Žiadne hlavičky identity prehliadača ani autorizácie sa nepridávajú – je to obyčajný fetch stránky.
 export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) => `(async () => { try {
   if (location.origin !== ${JSON.stringify(TIPSPORT_ORIGIN)}) return JSON.stringify({s: -2, h: location.hostname});
-  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
+  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
+  if (r.type === 'opaqueredirect') return JSON.stringify({s: 'redirect'});
   if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
@@ -94,7 +95,10 @@ export class TipsportCollector {
     // a persistovaný strop regulátora nie je skryto orezaný.
     const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: hard};
     this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'tipsport', initial, 1.0, hard, false);
-    if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
+    // Natívny transport (anonymný HTTP, bez prehliadača): zberač tempuje každú požiadavku vlastným pace(),
+    // sieťová vrstva prehliadača neexistuje – `networkPaced` sem nepatrí (konflikt = pace vždy zapnutý).
+    this.nativeTransport = typeof d.nativeTransport === 'function' ? d.nativeTransport : null;
+    if (d.networkPaced && !this.nativeTransport) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.hardRps = hard;
     this.workers = Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : cfgNum(c, 'tipsport_workers', 1))));
     this.cfgPlan = {
@@ -152,14 +156,19 @@ export class TipsportCollector {
     op.attempts++;
     // networkPaced: povolenie vystavuje sieťová vrstva automatu (jediný pace bod vrátane pozadia stránky);
     // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
-    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return {outcome: 'no_request'};
+    // Natívny transport nemá sieťovú vrstvu – pace() je tu jediný a povinný bod tempovania.
+    if (!(this.d.networkPaced && !this.nativeTransport) && !await this.adaptive.pace(() => this.blocked())) return {outcome: 'no_request'};
     if (this.blocked()) return {outcome: 'no_request'};
     const startedAt = this.d.now();
     op.starts++;
     this.reqs++;
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, !!this.refreshPressure, retry);
     let r;
-    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen))); }
+    try {
+      r = JSON.parse(await (this.nativeTransport
+        ? this.nativeTransport(path, body, maxLen)
+        : this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen))));
+    }
     catch (e) {
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++;
@@ -184,7 +193,7 @@ export class TipsportCollector {
       try { data = JSON.parse(r.t); }
       catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
     }
-    if (restrictedStatus(r.s)) {
+    if (restrictedStatus(r.s) || r.s === 'redirect') {
       this.blockedUntil = Math.max(this.blockedUntil, capturedAt + Math.max(1800, retry));
       this.adaptive.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       // Ukladaj dôkaz vedľa zákazu, nie telo, query, proxy ani autorizačné hlavičky.
@@ -670,6 +679,7 @@ export class TipsportCollector {
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: !this.exit, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '', codes: s.codes,
       telemetry: {
+        transport: this.nativeTransport ? 'native' : 'page',
         hard_rps: this.hardRps, workers: this.workers, workers_active: this.busy.size,
         ops: opOut,
         coverage: {sports, declared_fixtures: declared, collected_fixtures: this.matches.size,

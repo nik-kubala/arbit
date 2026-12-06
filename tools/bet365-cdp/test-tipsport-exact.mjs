@@ -103,7 +103,7 @@ assert.equal(parseVerifyRow({request_id: 'r', fixture_id: '101'}, 100), null, 'b
 {
   const e = fetchExpression('/x', null);
   assert.ok(e.includes(JSON.stringify(TIPSPORT_ORIGIN)) && e.includes('location.origin !=='));
-  assert.ok(e.includes("redirect: 'error'"));
+  assert.ok(e.includes("redirect: 'manual'") && e.includes("opaqueredirect"), 'presmerovanie sa zastaví pred follow hopom a hlási sa');
   assert.ok(!/fetch\('http:/.test(e));
 }
 

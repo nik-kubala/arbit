@@ -10,8 +10,9 @@ import {Planner, StandalonePlanner, runLane} from './core.mjs';
 import {NikeCollector, NIKE_HOME, NIKE_ORIGIN} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME, DOXX_ORIGIN} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
-import {TipsportCollector, TIPSPORT_HOME, TIPSPORT_ORIGIN} from './tipsport.mjs';
-import {assertTipsportRoute, gatewayVerification, watchDocumentDenial} from './tipsport-gateway.mjs';
+import {TipsportCollector, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {createNativeTransport} from './tipsport-native.mjs';
+import {assertTipsportRoute, gatewayVerification} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES, tokenOf} from './tipos.mjs';
 import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
 import {createQueue} from './queue.mjs';
@@ -551,63 +552,47 @@ async function tipsportLoop() {
   // Schválená trasa/rozpočet sa berie z tej istej centrálnej konfigurácie ako všetky ostatné zdroje
   // (pri štarte načítaná z env/config cesty – nie druhým načítaním len z env, čo by cestu z config.json prehliadlo).
   const bookConfig = cfg.central && cfg.central.tipsport;
-  if (!cfg.central) { say('Tipsport: chýba centrálna konfigurácia; kartu neotváram.'); return; }
+  if (!cfg.central) { say('Tipsport: chýba centrálna konfigurácia; zber nebeží.'); return; }
   if (bookConfig?.enabled !== true || bookConfig.authoritative_source !== 'bookmakers.json' ||
       !(bookConfig.operator_desired_max_rps > 0 && bookConfig.authorized_max_rps > 0 && bookConfig.effective_ceiling_rps > 0)) {
-    say('Tipsport: chýba schválená trasa/rozpočet alebo výslovná aktivácia; kartu neotváram.'); return;
+    say('Tipsport: chýba schválená trasa/rozpočet alebo výslovná aktivácia; zber nebeží.'); return;
   }
+  // Natívny anonymný identifikovaný HTTP transport (tipsport-native.mjs) – jediná schválená forma.
+  // Automatizovaný prehliadač proti tipsport.sk zakazuje pravidlo repozitára; legacy stránková cesta
+  // zberača ostáva len pre offline archívne testy. Bez karty, kontextu, interceptu aj pozadia stránky:
+  // každú požiadavku tempuje výhradne zdieľaný AdaptiveRate zberača (wire metering tu nevzniká).
+  const direct = () => {
+    const spec = resolveSiteProxy('tipsport');
+    return spec?.effectiveRoute === 'explicit-direct' && !spec.error;
+  };
   const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: siteCfg('tipsport'), bookConfig,
     ...gatewayVerification(api, (...args) => METERS.get('tipsport')?.internal(...args)),
-    off: () => !GATE.gateway() || off('tipsport'), networkPaced: true, ...collectorState('tipsport')};
+    off: () => !GATE.gateway() || off('tipsport') || !direct(), nativeTransport: createNativeTransport(),
+    ...collectorState('tipsport')};
   setInterval(loadVerify, 2000);
   for (;;) {
     if (d.off() || d.paused()) { await sleep(5000); continue; }
-    let tab = null, col = null, ledger = null;
+    let col = null;
     try {
-      await version(cfg.base);
-      ledger = new ResourceLedger();
-      col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
-      if (!networkPacedConfirmed(col)) {
-        if (!tipsport.toldPaced) {
-          tipsport.toldPaced = true;
-          say('Tipsport: kolektor nepotvrdil networkPaced – kartu neotváram (pozadie stránky by obchádzalo rozpočet alebo by sa tempo počítalo dvakrát). Nasadená verzia kolektora je stará.');
-        }
-        continue;
-      }
-      const lost = () => col.disposed || !tab || tab.closed || !!ledger.incomplete;
-      tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger}), ledger, TIPSPORT_ORIGIN);
-      await watchDocumentDenial(tab.s, status => upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status}}));
-      // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
-      if (await tab.navigate(TIPSPORT_HOME, () => d.off() || d.paused()) === false) continue;
-      await sleep(8000);
-      tipsport.collector = col; tipsport.connected = true; tipsport.ledger = ledger;
-      say(`Tipsport: karta pripravená; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
+      col = new TipsportCollector(d);
+      tipsport.collector = col; tipsport.connected = true;
+      say(`Tipsport: natívny zber pripravený; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
+      const lost = () => col.disposed;
       const why = await col.run(lost);
-      if (!accountingStop('tipsport', 'Tipsport', ledger))
-        say(why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
+      say(why === 'page' ? 'Tipsport: natívny transport opakovane zlyháva – skúšam znova.' : 'Tipsport: zber zastavený – skúšam znova.');
     } catch (e) {
-      accountingStop('tipsport', 'Tipsport', ledger);
-      if (tipsport.connected) say('Tipsport: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      if (tipsport.connected) say('Tipsport: natívny zber sa prerušil (' + (e.message || e) + ') – skúšam znova.');
     } finally {
-      tipsport.connected = false; tipsport.collector = null; tipsport.budgetSample = null; tipsport.ledger = null;
+      tipsport.connected = false; tipsport.collector = null;
       if (col) col.disposed = true;
-      // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
-      // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.
-      const gone = await closeOwnTarget(tab);
-      if (gone) {
-        try { ledger && ledger.detach(); } catch (_) {}
-        try { tab && tab.s.close(); } catch (_) {}
-      } else if (tab && tab.targetId) {
-        stopSite('tipsport', 'Tipsport', 'kartu sa nepodarilo potvrdene zavrieť; intercept ostáva na živej karte');
-      }
     }
     await sleep(5000);
   }
 }
 
 // --- Tipos: neprihlásená karta na tipkurz.etipos.sk, jedna požiadavka naraz (tipos.mjs).
-// Kľúč relácie stránka posiela v každej svojej požiadavke na /WebServices/ – program ho len číta z jej vlastnej prevádzky
-// (udalosť prehliadača „požiadavka odoslaná“), nikam ho neukladá a používa ho iba v tej istej stránke.
+// Kľúč relácie si kolektor bootstrapuje vlastným fetchom stránky (tipos.mjs _bootstrap); žiadne čítanie
+// prevádzky stránky – jej skripty sú pri kontrolovanom zdroji zakázané a nič samé neposielajú.
 const stake = {collector: null, connected: false};
 // --- Stake životný cyklus (stake-lifecycle.mjs): vypnutie zdroja ZAVRIE vlastný target aj izolovaný kontext
 // (žiadne skryté pozadie stránky počas zákazu), rozpracované čítania zomrú s reláciou, zastarané položky
