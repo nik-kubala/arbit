@@ -1525,6 +1525,11 @@ class PrematchEngine:
             return None
         if self.cfg.mode == "max" and fid in self._cycle_seen:
             return None
+        # Jeden zápas naraz iba v jednej úlohe, aj keď je splatný v oboch kanáloch.
+        if (self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE
+                and (fid, "side" if channel == "main" else "main") in self._rank_taken):
+            self._rank_dirty = True
+            return None
         if fill:
             return st
         if channel == "side":
@@ -1695,7 +1700,10 @@ class PrematchEngine:
             prio = self._main_prio(st, now)
             if prio is not None:
                 ranked.append((prio + (fid,), fid, "main"))
-            if side_on and self._plan_unit_endpoint(st, now)[0] == "detail" and (prio is None or prio[0] == 0):
+            # Pri jednotnej politike typovaná dávka súťaží vlastným termínom aj so splatným detailom.
+            if (side_on and self._plan_unit_endpoint(st, now)[0] == "detail"
+                    and (prio is None or prio[0] == 0
+                         or (self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE))):
                 kind, side = self._side_prio(st, now)
                 if kind == "rank":
                     ranked.append((side + (fid,), fid, "side"))

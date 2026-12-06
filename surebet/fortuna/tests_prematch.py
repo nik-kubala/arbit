@@ -2242,7 +2242,39 @@ def test_unified_saturated_queue_serves_first_detail_and_due_batch():
     eng._fixtures[c].detail_at = None
     eng._rank_dirty = True
     tasks = eng._market_tasks(clock.t, 3)
-    assert [(t.kind, t.fixtures) for t in tasks] == [("detail", (c,)), ("overview", (b,)), ("detail", (a,))]
+    assert [(t.kind, t.fixtures) for t in tasks] == [("detail", (c,)), ("overview", (a, b))]
+    eng.close()
+
+
+def test_unified_overdue_detail_does_not_collapse_typed_side_channel():
+    """Regresia kolapsu vedľajšieho kanála pri preťažení (produkcia 6. 12. 2026): do typovanej dávky sa brali
+    len zápasy, ktorých detail nebol splatný – pri preťažení je splatný takmer vždy, takže najlacnejší kanál
+    (~415 potvrdených trhov na požiadavku) zhasol presne vtedy, keď detail nestíhal (0,31 -> 0,05 req/s,
+    hoci fit rezervuje jeho dopyt nepretržite). Dávka súťaží o kapacitu vlastnou splatnosťou (žiadna tvrdá
+    priorita): detaily v rovnakom kole bežia ďalej a zápas, ktorého detail je práve rozpracovaný, slot
+    v dávke neobsadí."""
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+
+    a, b = "ufo:mtch:test-side-a", "ufo:mtch:test-side-b"
+    clock = Clock()
+    rows = [_fixture(fid, "A - B", "A", "B", int((T0 + 5000) * 1000), AHL) for fid in (a, b)]
+    markets = {fid: [_market("m" + fid, fid)] for fid in (a, b)}
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 2, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)}, detail=markets, overview=markets)
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 240),), overview_tiers=((None, 60),),
+                         freshness=PrematchFreshnessPolicy(mode="unified_300s"))
+    eng = engine_for(fake, clock, cfg, priority=prematch_priority)
+    eng.run_cycle(clock.t + 100)
+    before = len(fake.calls)
+    clock.tick(400)                                   # detail splatný od +240, prehľad od +60: trvalý tlak
+    eng.run_cycle(clock.t + 100)
+    batches = [q for p, q in fake.calls[before:]
+               if p == OVERVIEW_PATH and q.get("marketTypeIds")]
+    assert batches and set(batches[0]["fixtureIds"].split(",")) == {a, b}, batches
+    details = {p.rsplit("/", 2)[-2] for p, _q in fake.calls[before:] if "/fixture/" in p}
+    assert details == {a, b}                          # dávka detail nevytlačí: oba bežia v tom istom kole
     eng.close()
 
 
@@ -2580,6 +2612,7 @@ def run():
              test_fallback_promotes_and_detail_only_confirmation_drives_queue_order,
              test_unified_policy_drives_real_detail_queue,
              test_unified_saturated_queue_serves_first_detail_and_due_batch,
+             test_unified_overdue_detail_does_not_collapse_typed_side_channel,
              test_adaptive_change_rate_cannot_renew_unchanged_quotes,
              test_malformed_detail_cannot_replace_complete_snapshot, test_prematch_configured_ceiling_preserves_learned_budget,
              test_srl_excluded_early_and_withdrawn_on_rename, test_dynamic_typed_overview_filter_and_sport_grouping,
