@@ -6,10 +6,19 @@ inst="${1:?inštancia}"
 LIB=/var/lib/surebet-server
 export DISPLAY=":${XVFB_DISPLAY:?XVFB_DISPLAY chýba v browser-$inst.env}"
 export XAUTHORITY="$LIB/x11/$inst.xauth"
-export HOME="$LIB/profiles/$inst/home"
-mkdir -p "$HOME" "$LIB/profiles/$inst/chromium"
+profile="$LIB/profiles/$inst"
+if [ "$inst" = prematch ]; then
+  # Starý profil má vlastné workery; nesmú odštartovať pred prvým rozpočtovým povolením.
+  profile="$profile/controlled"
+  if [ "${BROWSER_START_URL:-about:blank}" != about:blank ] || [ -n "${BROWSER_EXTENSION:-}${BROWSER_EXTRA_FLAGS:-}" ]; then
+    echo "PREMATCH vyžaduje about:blank, bez rozšírení a dodatočných prepínačov." >&2
+    exit 1
+  fi
+fi
+export HOME="$profile/home"
+mkdir -p "$HOME" "$profile/chromium"
 args=(
-  --user-data-dir="$LIB/profiles/$inst/chromium"
+  --user-data-dir="$profile/chromium"
   --no-first-run --no-default-browser-check --password-store=basic
   --window-size=1280,1000
   --disk-cache-size="${BROWSER_CACHE_BYTES:-268435456}"
