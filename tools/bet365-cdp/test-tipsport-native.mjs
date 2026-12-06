@@ -212,12 +212,13 @@ const json = (res, obj, status = 200, extra = {}) => {
 }
 
 // Rovnaký STOP nesmie z HTML údržby vyrobiť dôkaz výzvy v hlavičke ani zahodiť Retry-After.
-for (const [status, responseHeaders, signal] of [
-  [403, {'cf-mitigated': 'challenge'}, 'cf_mitigated'],
-  [200, {}, 'html_instead_of_json'],
+for (const [status, responseHeaders, signal, mime] of [
+  [403, {'cf-mitigated': 'challenge'}, 'cf_mitigated', 'text/html'],
+  [200, {}, 'html_instead_of_json', 'text/html'],
+  [401, {}, undefined, 'application/problem+json'],
 ]) {
   const {hits, origin, close} = await serve((_, res) => {
-    res.writeHead(status, {...responseHeaders, 'Retry-After': '7200', 'Content-Type': 'text/html'});
+    res.writeHead(status, {...responseHeaders, 'Retry-After': '7200', 'Content-Type': mime + '; charset=utf-8'});
     res.end('<html>maintenance</html>');
   });
   try {
@@ -230,7 +231,9 @@ for (const [status, responseHeaders, signal] of [
     await col.runDetail('8424987');
     assert.equal(hits.length, 1);
     assert.deepEqual([saved.last_denial.status, saved.last_denial.signal, saved.last_denial.http_status,
-      saved.last_denial.retry_after_sec, col.blockedUntil], ['challenge', signal, status, 7200, 9200]);
+      saved.last_denial.retry_after_sec, col.blockedUntil],
+    [signal ? 'challenge' : status, signal, status, 7200, 9200]);
+    assert.equal(saved.last_denial.content_type, mime);
   } finally { close(); }
 }
 

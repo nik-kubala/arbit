@@ -80,22 +80,25 @@ export function createNativeTransport({origin = TIPSPORT_ORIGIN} = {}) {
       }, payload);
       if (error) return JSON.stringify({s: 0, e: String(error && (error.code || error.name) || error).slice(0, 40)});
       const retry = res.headers['retry-after'] || null;
+      const mime = (res.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+      const meta = {retry, http_status: res.statusCode,
+        content_type: /^[a-z0-9.+-]{1,63}\/[a-z0-9.+-]{1,63}$/.test(mime) ? mime : null};
       if (res.statusCode >= 300 && res.statusCode < 400) {
         res.destroy();
-        return JSON.stringify({s: 'redirect', retry});
+        return JSON.stringify({s: 'redirect', ...meta});
       }
       if (res.headers['cf-mitigated'] === 'challenge') {
         res.destroy();
-        return JSON.stringify({s: 'challenge', http_status: res.statusCode, retry});
+        return JSON.stringify({s: 'challenge', ...meta});
       }
       if (res.statusCode !== 200) {
         res.destroy();
-        return JSON.stringify({s: res.statusCode, retry});
+        return JSON.stringify({s: res.statusCode, ...meta});
       }
       const t = await readCapped(res, maxLen);
       if (t === 'too_large') return JSON.stringify({s: -3});
       if (t === 'unknown_encoding' || t === 'decode_error') return JSON.stringify({s: 0, e: t});
-      return JSON.stringify({s: 200, t, retry});
+      return JSON.stringify({s: 200, t, ...meta});
     } catch (e) {
       return JSON.stringify({s: 0, e: String(e && (e.code || e.name) || e).slice(0, 40)});
     }
