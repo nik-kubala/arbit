@@ -286,6 +286,7 @@ export class TiposCollector {
   // karty (main.mjs) už drží tempo – kolektor potom vlastné pace() nevolá, len zaznamenáva výsledky.
   constructor(d) {
     this.d = d;
+    this.networkPaced = d.networkPaced === true;
     this.S = d.site || SITES.tipos;                 // ktorá stránka (Tipos / Synottip); nastavenia majú predponu podľa nej
     const c = d.cfg || {}, k = this.S.site;
     this.rpsMax = Math.min(10, Math.max(0.2, Number(c[k + '_rps']) || 5));
@@ -392,7 +393,7 @@ export class TiposCollector {
   // cez limiter rovnako ako doteraz. Vráti {j, settle} pri HTTP 200 s čitateľnou JSON obálkou – výsledkový
   // verdikt (ok/invalid) zaznamená volajúci. null = transient/redirect/challenge/zlý host/neodoslané.
   async _issue(ep, body, kind, demand) {
-    if (!this.d.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;  // tempo, pauza aj miestny zákaz
+    if (!this.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;
     const startedAt = this.d.now();
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
     let r;

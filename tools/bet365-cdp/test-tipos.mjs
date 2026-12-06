@@ -913,6 +913,7 @@ for (const s of [403, 407, 429, 'challenge']) {
   // nečaká v regulátore; učenie z výsledkov (observe) a počítanie vlastných požiadaviek pokračuje
   const wxN = verifyWorld(det); wxN.d.networkPaced = true;
   const cxN = new TiposCollector(wxN.d);
+  assert.equal(cxN.networkPaced, true, 'plánovač musí spustiť kolektor, ktorý odovzdáva pacing karte');
   await cxN.verifyFixture({fixture_id: '4321', deadline_at: wxN.t + 30});
   await cxN.verifyFixture({fixture_id: '4321', force_fresh: true, deadline_at: wxN.t + 30});
   const nc = wxN.calls.filter(x => x.ep === 'GetWebStandardEventExt');
