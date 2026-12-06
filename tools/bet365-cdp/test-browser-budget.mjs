@@ -1,7 +1,8 @@
 // Offline testy sieťového rozpočtu kariet (browser-budget.mjs): permit, echo kontrakt, oddelená telemetria
 // pozadia a premietnutie centrálnej konfigurácie. Spustenie: node test-browser-budget.mjs
 import assert from 'node:assert/strict';
-import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked} from './browser-budget.mjs';
+import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType} from './browser-budget.mjs';
+import {ResourceLedger} from './resource-ledger.mjs';
 
 // Falošný regulátor s rovnakým rozhraním ako AdaptiveRate.pace: postupnosť výsledkov + záznam isOff volaní.
 function fakeRate({grants = [true], hang = false} = {}) {
@@ -224,6 +225,130 @@ const collector = (rate, {blocked = false} = {}) => ({
   for (const s of ['nike', 'doxxbet', 'fortuna', 'tipsport', 'tipos', 'synottip', 'stake']) assert.ok(BUDGET_SITES.has(s), s);
   assert.ok(!BUDGET_SITES.has('bet365'), 'bet365 nemá per-source rozpočet (reference_only) – nie je v zozname');
   assert.ok(!BUDGET_SITES.has('chance'), 'Chance nie je zberaný (403 denial); bez kolektora nemá čo chrániť');
+}
+
+
+// ---------------------------------------------------------------- admitType: brána typov pred rozpočtom
+{
+  const mf = 'FRAME-1';
+  // povolené: XHR/Fetch kolektora a navigácia hlavného rámcu
+  assert.equal(admitType({resourceType: 'XHR'}, mf), true);
+  assert.equal(admitType({resourceType: 'Fetch'}, mf), true);
+  assert.equal(admitType({resourceType: 'Document', frameId: mf}, mf), true);
+  // zamietnuté: dokumenty rámocov, podzdroje, prefetch/ping, websocket upgrade, neznáme typy
+  assert.equal(admitType({resourceType: 'Document', frameId: 'OTHER'}, mf), false, 'iframe navigácia neminie rozpočet');
+  assert.equal(admitType({resourceType: 'Document'}, mf), false, 'dokument bez frameId = fail closed');
+  for (const t of ['Image', 'Stylesheet', 'Font', 'Script', 'Media', 'Prefetch', 'Ping', 'EventSource', 'WebSocket', ''])
+    assert.equal(admitType({resourceType: t, frameId: mf}, mf), false, t + ' nie je potrebný pre zber');
+  assert.equal(admitType(null, mf), false, 'neznámy typ = fail closed');
+  // v child relácii rámca (mainFrameId = null) neprejde žiadny dokument
+  assert.equal(admitType({resourceType: 'Document', frameId: 'X'}, null), false);
+}
+
+// ---------------------------------------------------------------- ledger: worker/WS zákaz alebo detekcia (zameraná regresia prijímača)
+// Falošná CDP relácia: udalosti sa vystrelia ručne, send() sa tvári úspešne.
+function fakeCdp() {
+  const handlers = new Map(), sent = [];
+  return {
+    sent,
+    on: (m, fn) => handlers.set(m, [...(handlers.get(m) || []), fn]),
+    fire: (m, p, sid) => { for (const fn of handlers.get(m) || []) fn(p, sid); },
+    send: async (method, params, timeout, sessionId) => {
+      sent.push({method, params, sessionId: sessionId || null});
+      if (method === 'Page.getFrameTree') return {frameTree: {frame: {id: 'MAIN'}}};
+      if (method === 'Target.getTargets') return {targetInfos: []};
+      return {};
+    },
+  };
+}
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+// (1) WebSocket handshake/stránkové spojenie: nikdy nevznikne pri zakázaných skriptoch; jeho existencia = stop
+{
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp, {origin: 'https://x.example'});
+  assert.equal(ledger.ready, true, 'čistá karta bez pozadia je pripravená');
+  cdp.fire('Network.webSocketCreated', {url: 'wss://x.example/ws'});
+  assert.equal(ledger.incomplete, 'uncontrolled_websocket', 'websocket spojenie = zdroj sa nesmie zbierať');
+  assert.equal(ledger.ws.connections, 1);
+}
+
+// (2) worker/worklet target nášho zdroja: Fetch jeho HTTP nevie spoľahlivo admittovat – nekontrolovaný kontext
+{
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp, {origin: 'https://x.example'});
+  // dedičný service worker už existujúci v prehliadači (targetCreated/InfoChanged alebo getTargets)
+  cdp.fire('Target.targetCreated', {targetInfo: {type: 'service_worker', url: 'https://x.example/sw.js'}});
+  assert.equal(ledger.incomplete, 'uncontrolled_context:service_worker');
+  // čistý ledger + auto-attach child targetu typu worker (za vypnutými skriptami nemá ako vzniknúť)
+  const cdp2 = fakeCdp();
+  const ledger2 = await new ResourceLedger().attach(cdp2, {origin: 'https://x.example'});
+  cdp2.fire('Target.attachedToTarget', {targetInfo: {type: 'worker', targetId: 'W1'}, sessionId: 'S1'});
+  assert.equal(ledger2.incomplete, 'uncontrolled_context:worker');
+  await tick();
+  assert.ok(!cdp2.sent.some(m => m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'S1'),
+    'nekontrolovaný worker sa NESPUSTÍ – žiadna jeho požiadavka neodíde');
+  // cudzí worker iného zdroja (iný origin) sa pri shared/service detekcii ignoruje – netýka sa nás
+  const cdp3 = fakeCdp();
+  const ledger3 = await new ResourceLedger().attach(cdp3, {origin: 'https://x.example'});
+  cdp3.fire('Target.targetCreated', {targetInfo: {type: 'shared_worker', url: 'https://ine.example/sw.js'}});
+  assert.equal(ledger3.incomplete, null, 'cudzia sieť nie je náš kontext');
+}
+
+// (3) HTTP z worker kontextu: nekontrolovaná; z iframe kontextu sa rámcové HTTP ráta, nie workerové
+{
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp, {origin: 'https://x.example'});
+  cdp.fire('Target.attachedToTarget', {targetInfo: {type: 'worker', targetId: 'W1'}, sessionId: 'S1'});
+  ledger.incomplete = null;                                     // izolujeme vetvu countRequest
+  cdp.fire('Network.requestWillBeSent', {requestId: 'r1', frameId: 'MAIN', request: {url: 'https://x.example/a'}, type: 'XHR'}, 'S1');
+  assert.equal(ledger.incomplete, 'uncontrolled_http:worker', 'XHR z workera je nekontrolovaný');
+  assert.equal(ledger.http.uncontrolled, 1);
+}
+
+// (4) hlavný dokument: redirect/401/403/429 zastaví zberač pred prvým API fetchom; poddokumenty nie
+{
+  for (const [status, reason] of [[302, 'main_document_status:302'], [401, 'main_document_status:401'], [429, 'main_document_status:429'], [200, null]]) {
+    const cdp = fakeCdp();
+    const ledger = await new ResourceLedger().attach(cdp, {origin: 'https://x.example'});
+    ledger.incomplete = null;
+    cdp.fire('Network.responseReceived', {requestId: 'd1', frameId: 'MAIN', type: 'Document', response: {status}});
+    assert.equal(ledger.incomplete, reason, 'dokument ' + status + ' -> ' + reason);
+  }
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp, {origin: 'https://x.example'});
+  ledger.incomplete = null;
+  cdp.fire('Network.responseReceived', {requestId: 'x1', frameId: 'MAIN', type: 'XHR', response: {status: 429}});
+  assert.equal(ledger.incomplete, null, 'XHR stavy učí kolektor, ledger ich nemieša do prístupu');
+  assert.equal(ledger.http.failed, 1, 'zlyhanie sa stále účtuje');
+}
+
+// (5) child relácia rámca pri intercepte: iframe dokumenty zamietne brána bez permitu; XHR ide cez permit
+{
+  const cdp = fakeCdp();
+  const rate = fakeRate();
+  const col = collector(rate);
+  const permit = createBudgetPermit({col, lost: () => false});
+  const ledger = await new ResourceLedger().attach(cdp, {permit, origin: 'https://x.example'});
+  cdp.fire('Fetch.requestPaused', {requestId: 'q1', resourceType: 'Document', request: {url: 'https://x.example/f'}}, 'S9');
+  await tick();
+  const fail = cdp.sent.find(m => m.method === 'Fetch.failRequest' && m.params.requestId === 'q1' && m.sessionId === 'S9');
+  assert.ok(fail, 'iframe dokument zlyhá pred odoslaním');
+  assert.equal(rate.calls.length, 0, 'zamietnutie typu nespotrebuje permit');
+  cdp.fire('Fetch.requestPaused', {requestId: 'q2', resourceType: 'XHR', request: {url: 'https://x.example/api'}}, 'S9');
+  await tick();
+  assert.equal(rate.calls.length, 1, 'XHR rámca ide cez jediný permit zdroja');
+  assert.ok(cdp.sent.some(m => m.method === 'Fetch.continueRequest' && m.params.requestId === 'q2' && m.sessionId === 'S9'));
+}
+
+// (6) bez permitu na child relácii sa nič nepokračuje (fail closed)
+{
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp, {permit: null, origin: 'https://x.example'});
+  cdp.fire('Fetch.requestPaused', {requestId: 'q3', resourceType: 'XHR', request: {url: 'https://x.example/api'}}, 'S9');
+  await tick();
+  assert.ok(cdp.sent.some(m => m.method === 'Fetch.failRequest' && m.params.requestId === 'q3'));
+  assert.equal(ledger.incomplete, 'permit_missing:iframe');
 }
 
 console.log('test-browser-budget.mjs: OK – sieťový rozpočet kariet overený offline');

@@ -60,7 +60,8 @@ export function days(nowMs, hours) {
 // Výraz pre stránku: jedna požiadavka GET na vlastnú adresu stránky (rovnaká, akú robí web pri prezeraní ponuky).
 export const fetchExpression = path => `(async () => { try {
   if (!/(^|\\.)nike\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
-  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', signal: AbortSignal.timeout(20000)});
+  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(20000)});
+  if (r.type === 'opaqueredirect') return JSON.stringify({s: 'redirect'});
   if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
@@ -253,7 +254,7 @@ export class NikeCollector {
     this.stat.requests++;             // požiadavka skutočne odišla zo stránky (network-admitted, split telemetria)
     const retry = retryAfter(r.retry, this.d.now());
     const cls = classifyResponseStatus(r.s, r.t);
-    if (restrictedStatus(r.s) || (cls.blocked && r.s !== 200)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
+    if (r.s === 'redirect' || restrictedStatus(r.s) || (cls.blocked && r.s !== 200)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
     if (r.s !== 200) { observe(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail = (this.pageFail || 0) + 1; return null; }
     let data;
     try { data = JSON.parse(r.t); }

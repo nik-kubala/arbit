@@ -36,6 +36,24 @@ export function createBudgetPermit({col, lost, cap = 256, ledger = null}) {
   };
 }
 
+// Brána typov priamo pri intercepte (pred permitom): cez rozpočet môže ísť len navigácia hlavného rámcu
+// (Document hlavnej stránky) a API volania kolektora (XHR/Fetch). Všetko ostatné – podzdroje statického
+// obsahu, iframe dokumenty, prefetch/prerender, ping, EventSource, WebSocket upgrade, neznáme typy –
+// zlyhá ešte pred odoslaním a NESPOTREBUJE permit: nie sú potrebné pre zber a každý povolený byte zbytočne
+// zožiera rozpočet zdroja. Skripty stránky sú pri kontrolovanom zdroji zakázané (cdp.mjs prepare), preto
+// za behu žiadne ďalšie typy vznikať nemajú; ak sa predsa objavia, je to dôkaz nekontrolovanej emisie.
+// `mainFrameId` zdieľa resource-ledger (rovnaká relácia karty); v child relácii rámca sa volá bez neho –
+// žiadny dokument v rámci nie je potrebný. Neznámy resourceType = fail closed.
+export function admitType(params, mainFrameId) {
+  const type = params && params.resourceType;
+  if (type === 'XHR' || type === 'Fetch') return true;
+  if (type === 'Document') {
+    const frameId = params.frameId;
+    return Boolean(frameId && mainFrameId && frameId === mainFrameId);
+  }
+  return false;
+}
+
 // Kolektor, ktorý dostal `networkPaced: true`, musí implementáciu potvrdiť (`this.networkPaced = true`).
 // Bez potvrdenia by jeho vlastné pace() + sieťový permit čakali dvakrát (zakázané dvojité tempo) – preto
 // sa taká karta neotvorí vôbec. Je to kontrakt zbierky, nie konfigurácia: starý kolektor = chyba nasadenia.

@@ -1,21 +1,27 @@
 // Účtovníctvo siete vlastnej karty zdroja (nie Bet365): normalizuje, čo karta skutočne urobila, do jedného
-// spoločného prehľadu. NIE JE úplným dôkazom kontroly – to je dôvod fail-closed pravidiel nižšie:
-//   - HTTP požiadavky z hlavnej stránky, jej časovačov/skriptov, same-origin rámcov, OOPIF rámcov (Fetch permit
-//     na relácii rámca) a dedikovaných workerov (Fetch rodičovskej stránky) sa počítajú a admittyjú,
-//   - ServiceWorker ani SharedWorker HTTP sa nedá cez CDP Fetch zastaviť; ledger ich existenciu/požiadavky
-//     rozpozná a nastaví `incomplete` – karta/zdroj sa potom nesmie zbierať (detekcia, nie kontrola),
-//   - WebSocket upgrade Fetch neinterceptuje: WS má preto VLASTNÉ počítadlá (spojenie, stav, rx/tx rámce a
-//     bajty) a nikdy sa nemieša do HTTP rozpočtu ani do jeho grantov.
-// Preto `ready:true, incomplete:null` znamená „známe HTTP kontexty sú pokryté“, nie „všetky cesty sú pod
-// rozpočtom“. Tento modul NIKDY netempuje a nepridáva druhý regulátor: jediný rozpočet zostáva AdaptiveRate
+// spoločného prehľadu. Kontrolovaný zdroj beží so ZAKÁZANÝMI skriptami stránky (cdp.mjs prepare) a s bránou
+// typov pri intercepte (browser-budget.mjs admitType) – primárna kontrola je preventívna: žiadne pozadie
+// vôbec nevzniká a povolené sú len navigácia hlavného rámcu a XHR/Fetch. Tento modul je druhá, reaktívna
+// vrstva fail-closed dokazovania: čokoľvek, čo by model vypnutých skriptov nemalo byť možné, je porušenie:
+//   - objavenie sa AKÉHOKOĽVEK worker targetu (dedicated/shared/service/worklet) zdroja = nekontrolovaný
+//     kontext; nespustí sa a karta zlyhá (detekcia + fail closed, nie kontrola worker HTTP),
+//   - WebSocket vykazovaný Network doménou = nekontrolovaná emisia mimo HTTP rozpočtu (upgrade Fetch
+//     neinterceptuje) = porušenie, zdroj sa nesmie zbierať,
+//   - HTTP z child relácie iného rámcu ako známeho OOPIF = nekontrolované.
+// Preto `ready:true, incomplete:null` znamená „žiadne porušenie modelu sa neobjavilo a známe HTTP kontexty
+// sú pokryté“. Tento modul NIKDY netempuje a nepridáva druhý regulátor: jediný rozpočet zostáva AdaptiveRate
 // zdroja cez `createBudgetPermit` (browser-budget.mjs); `grant()` len počíta skutočné povolenia.
 //
 // Kompletnosť merania HTTP: `Target.setAutoAttach(waitForDebuggerOnStart: true, flatten: true)` pripája detské
 // targety ešte pred ich štartom, `Network.enable` na nich zachytí ich požiadavky; OOPIF rámec dostáva Fetch
 // permit a rekurzívny auto-attach. Bajty WS: `traffic.frameBytes` (payload + odhad hlavičky rámca, nie TLS).
 import {frameBytes} from './traffic.mjs';
+import {admitType} from './browser-budget.mjs';
+import {retryAfter} from './adaptive-rate.mjs';
 const HTTP_RE = /^https?:/i;
-const UNCONTROLLED_TYPES = new Set(['service_worker', 'shared_worker']);
+// Child targety, ktoré za vypnutých skriptov nemajú ako vzniknúť; každý je dôkaz úniku mimo kontrolu.
+// Výslovne nepomenúvame len niektoré typy: čokoľvek iné ako OOPIF rámec je porušenie.
+const KNOWN_WORKER_TYPES = new Set(['worker', 'service_worker', 'shared_worker', 'worklet']);
 
 export class ResourceLedger {
   constructor() {
@@ -59,7 +65,7 @@ export class ResourceLedger {
     session.on('Network.responseReceived', p => this.countResponse(p));
     session.on('Network.loadingFinished', () => { this.http.completed++; });
     session.on('Network.loadingFailed', p => this.countFailure(p));
-    session.on('Network.webSocketCreated', () => { this.ws.connections++; this.ws.open++; });
+    session.on('Network.webSocketCreated', () => { this.ws.connections++; this.ws.open++; this.fail('uncontrolled_websocket'); });
     session.on('Network.webSocketClosed', () => { this.ws.open = Math.max(0, this.ws.open - 1); this.ws.closed++; });
     session.on('Network.webSocketHandshakeResponseReceived', () => { this.ws.handshakes++; });
     session.on('Network.webSocketFrameReceived', p => { this.ws.frames_rx++; this.ws.rx_bytes += frameBytes(p.response, false); });
@@ -72,9 +78,21 @@ export class ResourceLedger {
     // kontrolu a zdroj sa nesmie zbierať.
     session.on('Target.targetCreated', ({targetInfo}) => this.checkTarget(targetInfo));
     session.on('Target.targetInfoChanged', ({targetInfo}) => this.checkTarget(targetInfo));
-    // Fetch na detskom rámci (page permit rieši attachProxyAuth na relácii stránky).
+    // Verdikt hlavného dokumentu z response-stage pauzy na relácii stránky (attachProxyAuth len prepúšťa):
+    // pri intercepte sa 302/4xx dokumentu ako Network.responseReceived nespoľahlivo objaví.
     session.on('Fetch.requestPaused', (p, sid) => {
+      if (!sid && p && p.responseStatusCode && p.resourceType === 'Document' && this.mainFrameId && p.frameId === this.mainFrameId) {
+        const hs = {};
+        for (const e of Array.isArray(p.responseHeaders) ? p.responseHeaders : []) hs[String(e.name || '').toLowerCase()] = String(e.value || '');
+        this.checkMainDocument(Number(p.responseStatusCode), hs);
+      }
       if (!sid) return;                                   // stránku obsluhuje attachProxyAuth
+      // Brána typov aj v rámci: iframe dokumenty ani iné typy sa nepotrebujú (skripty sú zakázané) – cez
+      // permit ide len XHR/Fetch rámca. Čokoľvek iné zlyhá pred odoslaním bez čerpania rozpočtu.
+      if (!admitType(p, null)) {
+        session.send('Fetch.failRequest', {requestId: p.requestId, errorReason: 'Aborted'}, 15000, sid).catch(() => {});
+        return;
+      }
       const ok = permit ? Promise.resolve(permit({url: p.request && p.request.url, resourceType: p.resourceType})).catch(() => false) : Promise.resolve(false);
       ok.then(granted => session.send(granted ? 'Fetch.continueRequest' : 'Fetch.failRequest',
         granted ? {requestId: p.requestId} : {requestId: p.requestId, errorReason: 'Aborted'}, 15000, sid).catch(() => {}));
@@ -99,10 +117,12 @@ export class ResourceLedger {
     return this;
   }
 
-  // Target nášho zdroja, ktorý Fetch nevie admittovať: service worker alebo shared worker.
+  // Target nášho zdroja, ktorý za vypnutých skriptov nemá ako vzniknúť: akýkoľvek worker/worklet. Fetch ich
+  // HTTP nevie spoľahlivo admittovať (service/shared worker vôbec), preto ich existencia = nekontrolovaný
+  // kontext a zdroj sa nesmie zbierať.
   checkTarget(info) {
     const type = info && info.type;
-    if (!this.origin || (type !== 'shared_worker' && type !== 'service_worker')) return;
+    if (!this.origin || !KNOWN_WORKER_TYPES.has(type)) return;
     let origin = '';
     try { origin = new URL(info.url).origin; } catch (_) { return; }
     if (origin === this.origin) this.fail('uncontrolled_context:' + type);
@@ -120,10 +140,10 @@ export class ResourceLedger {
     const type = targetInfo && targetInfo.type;
     if (!sessionId || !type || type === 'page') return;   // auto-attach hlási aj samotnú stránku
     this.types.set(sessionId, type);
-    // Service worker: Fetch na jeho relácii požiadavku nepozastaví (overené na localhoste), takže jeho HTTP
-    // by obchádzalo rozpočet. Neúplnú kontrolu nesmieme ani spustiť – target ostane pozastavený a karta sa
-    // zavrie; žiadna jeho požiadavka tak neodíde bez povolenia.
-    const uncontrolled = UNCONTROLLED_TYPES.has(type);
+    // Worker ľubovoľného druhu: za vypnutými skriptami nemá ako vzniknúť a Fetch jeho HTTP nevie spoľahlivo
+    // zastaviť (service/shared worker vôbec). Nekontrolovaný kontext nesmieme ani spustiť – target ostane
+    // pozastavený a karta sa zavrie; žiadna jeho požiadavka tak neodíde bez povolenia.
+    const uncontrolled = type !== 'iframe';
     if (uncontrolled) this.fail('uncontrolled_context:' + type);
     (async () => {
       try { await this.session.send('Network.enable', {}, 5000, sessionId); }
@@ -148,14 +168,19 @@ export class ResourceLedger {
   countRequest(p, sid) {
     const url = p && p.request && p.request.url || '';
     if (!HTTP_RE.test(url) || p.type === 'WebSocket') return;   // WS má vlastné počítadlá
+    // Presmerovaný hop hlavného dokumentu: Network hlási predchádzajúcu odpoveď v redirectResponse.
+    // Údržba/prihlásenie sa nenasleduje ako ponuka (precedens 302 Tipos) – zber stojí pred prvým API fetchom.
+    const rr = p.redirectResponse;
+    if (rr && p.type === 'Document' && this.mainFrameId && p.frameId === this.mainFrameId)
+      this.checkMainDocument(Number(rr.status), rr.headers || {});
     this.http.attempted++;
     const type = sid ? this.types.get(sid) : null;
     if (sid) {
       if (type === 'iframe') this.http.frames++;
       else this.http.workers++;
-      // Normálna HTTP požiadavka z kontextu, ktorého Fetch nevieme (service worker) alebo ktorý sme nevideli
-      // pri auto-attachu = nekontrolovaná; zdroj sa nesmie zbierať.
-      if (UNCONTROLLED_TYPES.has(type) || !type || (type !== 'iframe' && type !== 'worker')) {
+      // Normálna HTTP požiadavka z kontextu iného ako známeho OOPIF rámcu (worker/worklet alebo nepoznaný
+      // child) = nekontrolovaná; zdroj sa nesmie zbierať.
+      if (type !== 'iframe') {
         this.http.uncontrolled++;
         this.fail('uncontrolled_http:' + (type || 'unknown'));
       }
@@ -167,6 +192,27 @@ export class ResourceLedger {
   countResponse(p) {
     const status = Number(p && p.response && p.response.status);
     if (status >= 400) this.countFailure(p);
+    // Hlavný dokument: presmerovanie (údržba/prihlásenie sa nenasleduje ako ponuka – precedens 302 Tipos)
+    // aj prístupové odmietnutie (401/403/407/429) zastavia zberač ešte pred prvým API fetchom; zberač
+    // stránky pri zakázaných skriptoch žiadne legitímne presmerovanie nevydáva. XHR/Fetch samotné si
+    // svoje stavy učia v kolektore – tu ich netreba počítať dvakrát.
+    if (!this.mainFrameId || !p.frameId || p.frameId !== this.mainFrameId) return;
+    if (p.type !== 'Document') return;
+    this.checkMainDocument(Number(p.response && p.response.status), (p.response && p.response.headers) || {});
+  }
+
+  // Verdikt prístupu nad hlavným dokumentom z HTTP stavu a hlavičiek (Network responseReceived aj
+  // response-stage pauza Fetchu – pri intercepte sa redirect reťaz ako responseReceived neobjaví).
+  // Presmerovanie (údržba/prihlásenie sa nenasleduje ako ponuka – precedens 302 Tipos), 401/403/407/429
+  // a CF-Mitigated overenie zastavia zberač ešte pred prvým API fetchom. Hlavičky sa nelogujú –
+  // jediný údaj je stav a číselný Retry-After (žiadne poverenia ani telo).
+  checkMainDocument(status, headers) {
+    this.documentOK = status >= 200 && status < 300;
+    const hdr = n => { for (const k of Object.keys(headers || {})) if (k.toLowerCase() === n) return String(headers[k] || ''); return ''; };
+    const retry = retryAfter(hdr('retry-after'), Date.now() / 1000);
+    const reason = hdr('cf-mitigated') === 'challenge' ? 'challenge' : status;
+    if (reason === 'challenge' || (status >= 300 && status < 400) || [401, 403, 407, 429].includes(status))
+      this.fail('main_document_status:' + reason + (retry ? ':' + retry : ''));
   }
 
   countFailure(p) {

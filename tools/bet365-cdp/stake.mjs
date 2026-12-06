@@ -65,8 +65,9 @@ const DENIAL_CODES = {UNAUTHENTICATED: 401, FORBIDDEN: 403, RATE_LIMITED: 429, T
 // Výraz pre stránku: jedna požiadavka POST na vlastný GraphQL endpoint (rovnaký tvar ako doteraz).
 export const fetchExpression = (query, variables) => `(async () => { try {
   if (!/(^|\\.)stake\\.com$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
-  const r = await fetch('/_api/v1/graphql', {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
+  const r = await fetch('/_api/v1/graphql', {method: 'POST', credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(20000),
     headers: {'Content-Type': 'application/json', 'Accept': 'application/json'}, body: ${JSON.stringify(JSON.stringify({query, variables}))}});
+  if (r.type === 'opaqueredirect') return JSON.stringify({s: 'redirect'});
   if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
@@ -290,7 +291,7 @@ export class StakeCollector {
         if (restrictedStatus(status)) { r.s = status; break; }
       }
     }
-    if (restrictedStatus(r.s)) {
+    if (r.s === 'redirect' || restrictedStatus(r.s)) {
       this.stat.lastStatus = r.s;
       this.blockedUntil = this.last + Math.max(1800, retry);
       this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);

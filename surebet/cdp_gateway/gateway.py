@@ -55,7 +55,8 @@ STATES = (ENABLED, DISABLED) + DENIALS
 KNOWN_SITES = ("nike", "doxxbet", "tipsport", "synottip", "stake")     # stránky automatu s balíkom cdp_source
 # Hlásenie zberača `__surebet_blocked` {status} -> stav; čokoľvek iné = odmietnutý prístup (fail closed).
 BLOCKED = {"403": "denied", "429": "rate_limited", "401": "auth_required", "407": "auth_required",
-           "login": "auth_required", "auth": "auth_required", "challenge": "challenge", "captcha": "challenge"}
+           "login": "auth_required", "auth": "auth_required", "challenge": "challenge", "captcha": "challenge",
+           "redirect": "denied"}       # presmerovanie API (údržba/prihlásenie) = odmietnutie trasy, nie ponuka
 SILENT_SEC = 120.0              # povolená stránka bez jediného uploadu/stavu = zberač nebeží
 PUMP_SEC = 1.0
 PLAN_CACHE_SEC = 5.0

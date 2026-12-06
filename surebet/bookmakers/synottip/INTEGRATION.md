@@ -135,21 +135,14 @@ Návrat (collector/config first, potom gateway): vyprázdniť `synottip_f2_sport
 
 ## Transport a protokoly
 
-Dva diely: (1) zber v prehliadači – stránka SynotTipu vykonáva POST požiadavky vlastným fetchom,
-relácia z jej vlastnej prevádzky (anonymný token, `LanguageID=17`), odpovede sa posielajú na
+Dva diely: (1) zber v izolovanom kontexte Chrome. Skripty stránky sú zakázané pred navigáciou. Každý potrebný POST na pôvod stránky vrátane úvodnej anonymnej relácie prejde tým istým rozpočtom; odpovede sa posielajú na
 bránu ako `{url, body, data: {ReturnValue}, captured_at}`; `body` zoznamu nesie
 `{CategoryID, Skip, Top, page, pass, GameIds}` (F2 namiesto `page, pass` posiela `From, To`), `body` detailu len `{EventID}`; (2) prevod v `cdp_source.py` –
 protobuf base64 `ReturnValue` rozbaľuje zdieľaný dekóder `surebet.bookmakers.tipos.api.decode`/
 `walk` (schéma prepísaná z `app.min.js` webu). Previdávkovanie, brána ani Scanner žiadne
 prihlasovanie nevykonávajú.
 
-**Relácia.** Anonymný token vydá stránke jej vlastná úvodná požiadavka (`GetLiveInitData`) a stránka
-ho posiela vo svojich požiadavkách; `main.mjs` `tiposLoop` ho číta len z jej skutočnej prevádzky
-(`Network.requestWillBeSent`, `tokenOf`) a používa ho výhradne v tej istej stránke. Token sa nikam
-neukladá ani neloguje: nie je v `body` uploadov, v `__surebet_state` ani v súbore stavu; vlastné
-požiadavky zberača sa z odpočúvania vylučujú (`isOurs`), takže token sa nedá „naučiť“ z nás.
-Keď API prestane kľúč prijímať (`Result != 1`), stránka sa po troch odmietnutiach za sebou načíta
-znova a dostane nový token.
+**Relácia.** Po potvrdení hlavného dokumentu zberač raz požiada `GetLiveInitData` o anonymnú PREMATCH reláciu (`CZ-I`, `LanguageID=17`, `AppType=1`). Nepreberá poverenia stránky, neprihlasuje sa a nerieši výzvy. Vydaný kľúč používa iba na tej istej karte. Nie je v uploadoch ani diagnostike. Ak ho server nevydá alebo odmietne, zber skončí bez žiadosti o nový kľúč.
 
 **Štruktúra trhov.** Zápas je úplný len s dôkazom: počet jeho trhov sa rovná natívnemu `DetailCount`
 (zoznam aj detail rovnako). Úplné pozorovanie je pre množinu trhov autoritatívne – trh, ktorý stávkovka
@@ -162,9 +155,7 @@ pri **presnom** počte deklarovaných zápasov a staršia (znova doručená) dá
 pozorovanie. `collect()` skladá token zápasu pre `BatchBuilder` len pri zmenenom zápase (brána volá
 `collect()` každú sekundu; pri ~300 tis. výberoch by plné porovnanie stálo ~0,15 s CPU zakaždým).
 
-**Tempo a zákazy.** Jeden regulátor `AdaptiveRate` na stránku. `synottip_rps` určuje počiatočné tempo,
-`synottip_hard_max_rps` jeho hornú hranicu; obidve sú navyše obmedzené interným stropom 1 req/s.
-Nižší limit platí a interný strop nenahrádza oprávnenie na zber. 5xx a `Retry-After` predlžujú pauzu.
+**Tempo a zákazy.** Autoritatívna centrálna konfigurácia nastaví nezávislý regulátor SYNOTtipu najviac na 10 req/s (potvrdenie operátora, 6. 12. 2026). Nižší plánovaný strop má prednosť; bez centrály je maximum 1 req/s. Uložené tempo, pauzy aj adaptačné okná ostávajú zachované. 5xx a `Retry-After` predlžujú pauzu.
 `demand` (rast tempa) sa hlási len pri materiálnom meškaní (aspoň 3 splatné ciele;
 `workload` v stave) – prázdny beh tempo nezvyšuje. Pri HTTP 403/407/429 a pri overovacej stránke
 (HTML alebo `CF-Mitigated: challenge`) sa zber ZASTAVÍ – miestny 30 min stop je len spodná hranica
@@ -186,8 +177,7 @@ anonymným kľúčom (`GetWebHomeData` hneď po `GetLiveInitData`, `getServerTim
 `WWW-Authenticate`), kľúč potom platil ďalej a natívna aplikácia na 401 nereagovala. Predchádzajúci zberač
 (`on401()`/`renew()`, do 5. 12. 2026) ojedinelú 401 overenej relácie preskočil a po tretej reláciu obnovil
 novým načítaním stránky; táto výnimka je z kódu odstránená a vymierené správanie je terminálne pre Tipos
-aj SynotTip. Vypršanie anonymnej relácie pri bežnej odpovedi (API vráti `Result != 1`, nie HTTP odmietnutie)
-sa za prístupové odmietnutie nepovažuje – stránka sa načíta znova a dostane nový anonymný kľúč ako doteraz.
+aj SynotTip. Ani nepriehľadné `Result != 1` nie je povolenie obnoviť kľúč; zber ostane zastavený.
 
 ## Úvodný stav a priebežné aktualizácie
 

@@ -1,7 +1,8 @@
 // Samostatný zberač Tiposu a SynotTipu (prematch) – verejná ponuka tipkurz.etipos.sk / sport.synottip.sk,
-// NEPRIHLÁSENÁ karta v okne automatu. Každú požiadavku vykoná otvorená stránka (fetch v jej kontexte), plánuje ich
-// tento program. Stránka pri načítaní dostane anonymný kľúč relácie a posiela ho v každej svojej požiadavke; program
-// ho číta len z jej vlastnej prevádzky (d.token()) a používa len v tej istej stránke – nikam sa neukladá ani neloguje.
+// NEPRIHLÁSENÁ karta v okne automatu. Každú požiadavku vykoná otvorená stránka (fetch v jej kontexte cez
+// Runtime.evaluate), plánuje ich tento program; skripty samotnej stránky sú zakázané (browser-budget.mjs),
+// takže pozadie nebeží. Anonymný kľúč relácie si zberač bootstrapuje vlastným fetchom GetLiveInitData
+// (rovnaký tvar ako natívny klient api.py) a používa ho len v tej istej stránke – nikam sa neukladá ani neloguje.
 // Zásady: len čítanie ponuky, žiadne prihlásenie. Rozpočet = séria štartov požiadaviek v regulátore tempo
 // (AdaptiveRate.pace): odstupy dodržuje každá požiadavka vrátane cielenej revalidácie, odpovede sa môžu prekrývať.
 // Tempo učí AdaptiveRate (adaptive-rate.mjs: "${site}_rps" = pôvodné tempo, "${site}_hard_max_rps" = povolený strop), 5xx s Retry-After
@@ -11,8 +12,9 @@
 // tempo klesne na 75 %, brána dostane `__surebet_blocked` (miestny zákaz) a nič sa NEopakuje ani NEobnovuje.
 // SynotTip 401 je terminálny rovnako: žiadne preskočenie, žiadna obnova relácie ani nové načítanie stránky –
 // ani pri relácii, ktorá predtým úspešne odpovedala (rozhodnutie prevádzky; natívne sporadické 401 z 29. 11. 2026
-// sa ako výnimka neakceptujú). Keď API prestane kľúč prijímať pri bežnej odpovedi (nie prístupové odmietnutie),
-// stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
+// sa ako výnimka neakceptujú). Presmerovanie API (údržba/prihlásenie) sa nenasleduje – je to odmietnutie trasy.
+// Keď API prestane kľúč prijímať pri bežnej odpovede (nie prístupové odmietnutie), kľúč sa zahodí a najbližšia
+// požiadavka si vypýta nový bootstrap; po troch takých odmietnutiach za sebou zber 30 min stojí.
 // Aktívna cielená revalidácia (C4): položky z `GET /api/ingest-verify` obslúži verifyFixture() – detail zápasu
 // cez ten istý regulátor a ten istý sériový rozpočet, výsledok na `POST /api/ingest-verify-result`
 // (createVerifyPoller, plan.mjs). Verify sa neobchádza zákaz ani pauzu a s bežným zberom zdieľa dedup detailov.
@@ -36,6 +38,11 @@ import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-r
 export const TIPOS_ORIGIN = 'https://tipkurz.etipos.sk';
 export const TIPOS_HOME = TIPOS_ORIGIN + '/';
 export const API = '/WebServices/Api/SportsBettingService.svc/';
+// Anonymný kľúč relácie vydá samostatný session endpoint (rovnaký tvar ako natívny klient api.py:
+// Version/LanguageID/AppType/CanGetRightBanner/RecaptchaResponse). Zberač ho používa iba v tej istej stránke,
+// nikam ho neukladá ani neloguje. AppType 1 = PREMATCH session.
+export const INIT_API = '/WebServices/ApiSession/SportsBettingSessionService.svc/GetLiveInitData';
+export const initBody = site => ({Version: site === 'synottip' ? 'CZ-I' : 'SK-I', LanguageID: 17, AppType: 1, CanGetRightBanner: site === 'synottip'});
 export const SPORTS = {28: 'futbal', 31: 'hokej', 2: 'tenis', 41: 'volejbal', 5: 'basketbal', 54: 'hádzaná', 43: 'stolný tenis', 97: 'e-športy'};
 // Ktoré športy zberač pre stránku žiada: Tipos ostáva na pôvodných 4. Synottip začne týmito 8 (archív
 // nike-synottip-scraper/src/providers/browser/synottip.js: SPORTS) a po prvom katalógu (GetWebStandardCategories,
@@ -66,8 +73,9 @@ export const SITES = {
   tipos: {site: 'tipos', label: 'Tipos', origin: 'https://tipkurz.etipos.sk', host: 'tipkurz.etipos.sk'},
   synottip: {site: 'synottip', label: 'Synottip', origin: 'https://sport.synottip.sk', host: 'sport.synottip.sk'}};
 export const detailBody = id => ({EventID: Number(id), UseLongPolling: false, TimeStamp: 0});
-// Naše požiadavky sa od požiadaviek stránky líšia (stránka pýta 50 zápasov, detail s dlhým čakaním a katalóg
-// s LIVE kategóriami) – kľúč sa číta len z jej vlastných. Naše zoznamy majú Top > 50, GameIds alebo Skip > 0.
+// TESTOVACIA pomôcka (produkcia ju nepoužíva): rozlíšenie požiadaviek zberača od požiadaviek stránky
+// a vytiahnutie kľúča z postData. Ostáva ako dôkaz, že sa nikdy nemiešajú identity prevádzky – transport
+// už token nečíta (bootstrap vydáva vlastný).
 export const isOurs = b => !!b && ((typeof b.Top === 'number' && b.Top > 50) || Array.isArray(b.GameIds) || (typeof b.Skip === 'number' && b.Skip > 0)
   || (b.UseLongPolling === false && 'EventID' in b) || (b.IncludeLiveCategories === false && !('CategoryID' in b)));
 export const tokenOf = postData => {
@@ -77,13 +85,21 @@ export const tokenOf = postData => {
     return {tok: b.Token, lang: Number.isInteger(b.LanguageID) ? b.LanguageID : 17};
   } catch (_) { return null; }
 };
+// Najskorší ďalší pokus o vydanie anonymného tokenu po neúspechu (žiadne opakovanie v slučke).
+const SESSION_RETRY_SEC = 15;
 
 const FETCH_TIMEOUT = 20;         // sekundy
 
+// Plná cesta (session endpoint je mimo API prefix): relatívny názov metódy dostane API prefix, cesta s '/'
+// sa použije tak, ako je.
+export const apiPath = ep => ep.startsWith('/') ? ep : API + ep;
+
 export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async () => { try {
   if (!/(^|\\.)${host.replace(/\./g, '\\.')}$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
-  const r = await fetch(${JSON.stringify(API + ep)}, {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(${FETCH_TIMEOUT * 1000}),
+  const r = await fetch(${JSON.stringify(apiPath(ep))}, {method: 'POST', credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(${FETCH_TIMEOUT * 1000}),
     headers: {'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*'}, body: ${JSON.stringify(JSON.stringify(body))}});
+  // presmerovanie API (údržba/prihlásenie) sa NENASLEDUJE – je to odmietnutie trasy, nie ponuka (precedens 302 Tipos).
+  if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) return JSON.stringify({s: 'redirect', retry: r.headers.get('Retry-After')});
   if (r.headers.get('CF-Mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
@@ -264,7 +280,7 @@ const F2_TTL = 300;               // kandidátsky TTL PREMATCH (C2 unified_300s)
 // Každá povolená kategória začína plným kolom; zúžené kolo musí potvrdiť brána.
 
 export class TiposCollector {
-  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null,
+  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted,
   //     say(...), cfg, load(), save(obj), api?}; load/save sú merge (main.mjs `collectorState`) a kľúč relácie v nich nikdy nie je.
   // `api` (fetch gateway, main.mjs) zapne C4 verify poller (len Synottip); `networkPaced` = sieťový permit
   // karty (main.mjs) už drží tempo – kolektor potom vlastné pace() nevolá, len zaznamenáva výsledky.
@@ -274,10 +290,22 @@ export class TiposCollector {
     const c = d.cfg || {}, k = this.S.site;
     this.rpsMax = Math.min(10, Math.max(0.2, Number(c[k + '_rps']) || 5));
     // Jeden regulátor na stránku: učí sa z odpovedí (adaptive-rate.mjs) a spolu s ním sa ukladá legacy
-    // `cap`/`blockedUntil`. Bez `"${site}_hard_max_rps"` je stropom pôvodné tempo. Synottip má fail-closed
-    // strop 1 požiadavka/s (autorizovaný rozpočet source_budgets.json `authorized_max_rps: 1.0`) – platí
-    // bez ohľadu na konfiguráciu, `synottip_hard_max_rps` ho môže len znížiť. Tipos: technický strop 10/s.
-    this.limiter = new AdaptiveRate(d, k, this.rpsMax, 1, k === 'synottip' ? 1 : 10, false, 0.2);
+    // `cap`/`blockedUntil`. Bez `"${site}_hard_max_rps"` je stropom pôvodné tempo. Autoritatívny hardLimit
+    // sa odvodzuje z OVERENEJ centrálnej konfigurácie (bookmakers_central.effective_ceiling_rps, najviac
+    // technický strop platformy 10/s); bez nej zostáva Synottip na bezpečnom 1/s (historický autorizovaný
+    // rozpočet source_budgets.json `authorized_max_rps: 1.0`). Operátorský `synottip_hard_max_rps` môže
+    // výsledný strop len znížiť (adaptive-rate.mjs clamp), nikdy ho nezvýši nad centrálny. Tipos: technický
+    // strop 10/s rovnako cez centrálu, bez nej zachované 10 (doterajší produkčný strop).
+    const centralCeiling = Number(d.cfg && d.cfg.bookmakers_central && d.cfg.bookmakers_central.effective_ceiling_rps);
+    const hardLimit = k === 'synottip'
+      ? (Number.isFinite(centralCeiling) && centralCeiling > 0 ? Math.min(10, centralCeiling) : 1)
+      : (Number.isFinite(centralCeiling) && centralCeiling > 0 ? Math.min(10, centralCeiling) : 10);
+    // legacyRps (implicitné tempo aj implicitný hard) nesmie byť stropom učenia: initial ostáva na
+    // konzervatívnom rpsMax, ale implicitný hard je autoritatívny hardLimit – operátorský kľúč ho len zníži.
+    // Preto sa regulátor dostáva s kópiou cfg, kde chýbajúci `${site}_hard_max_rps` doplní hardLimit.
+    const rateCfg = {...c};
+    if (!Number.isFinite(Number(rateCfg[k + '_hard_max_rps']))) rateCfg[k + '_hard_max_rps'] = hardLimit;
+    this.limiter = new AdaptiveRate({...d, cfg: rateCfg}, k, this.rpsMax, 1, hardLimit, false, 0.2);
     this.listSec = Math.max(5, Number(c[k + '_list_sec']) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c[k + '_hours']) || 32));
     const st = (d.load && d.load()) || {};
@@ -328,7 +356,7 @@ export class TiposCollector {
     this.verifyCache = new Map();                  // EventID -> {at, detailContents} posledného čerstvého detailu
     this.verifyPolling = false;
     this.verifyPoller = this.S.site === 'synottip' && d.api ? this.attachVerifyPoller() : null;
-    this.counts = {}; this.denied = 0; this.noTokenSince = 0;
+    this.counts = {}; this.denied = 0; this.session = null; this.bootAt = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0,
       requests: 0, verifyOk: 0, verifyFail: 0};
     this.wrongHost = 0; this.pageFail = 0;
@@ -360,17 +388,15 @@ export class TiposCollector {
     this.d.say && this.d.say(`${this.S.label}: ${status === 'challenge' ? 'overovacia stránka' : 'HTTP ' + status}` +
       ` pri ${kind} – prístup zastavený, obnovu povoľuje operátor`);
   }
-  async get(ep, body) {       // jedna požiadavka; pace drží sériovosť tempa, fetchy sa môžu prekrývať (verify + bežný zber)
-    if (this.blocked()) return null;
-    const t = this.d.token && this.d.token();
-    if (!t || !t.tok) return null;
-    const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
-    const demand = this.pressure();
+  // Transportné jadro jednej požiadavky (HTTP úroveň): pace drží sieťový permit karty; učenie výsledku
+  // cez limiter rovnako ako doteraz. Vráti {j, settle} pri HTTP 200 s čitateľnou JSON obálkou – výsledkový
+  // verdikt (ok/invalid) zaznamená volajúci. null = transient/redirect/challenge/zlý host/neodoslané.
+  async _issue(ep, body, kind, demand) {
     if (!this.d.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;  // tempo, pauza aj miestny zákaz
     const startedAt = this.d.now();
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
     let r;
-    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, this.S.host))); }
+    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, body, this.S.host))); }
     catch (error) {
       // Požiadavka, ktorú CDP ani neodoslal (karta/relácia zanikla), nie je chyba zdroja – tempo sa z nej neučí.
       if (error?.code !== 'CDP_NOT_SENT') settle('transient');
@@ -382,7 +408,7 @@ export class TiposCollector {
     if (r.s === -2) { this.wrongHost++; return null; }
     this.stat.requests++;      // požiadavka skutočne odišla zo stránky (rovnaké počítanie ako nike/stake/tipsport)
     const retry = retryAfter(r.retry, this.d.now());
-    if (restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
+    if (r.s === 'redirect' || restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
     if (r.s !== 200) { settle(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let j;
     try { j = JSON.parse(r.t); }
@@ -390,14 +416,55 @@ export class TiposCollector {
       if (looksHtml(r.t)) { await this.restrict(startedAt, kind, 'challenge', 0); return null; }
       settle('invalid'); this.stat.fail++; this.stat.lastFail = this.d.now(); return null;
     }
-    if (!j || j.Result !== 1 || typeof j.ReturnValue !== 'string' || !j.ReturnValue) {
-      // API odpovedalo, ale kľúč neprijalo (relácia vypršala) – nič neskúšať, stránka sa načíta znova a dostane nový
-      settle('invalid');
-      this.denied++; this.stat.fail++; this.stat.lastFail = this.d.now();
-      this.stat.err = 'API neprijalo požiadavku (relácia alebo formát odpovede)';
+    return {j, settle};
+  }
+  // Bootstrap anonymného tokenu relácie vlastným fetchom stránky. Pri zakázaných skriptoch stránka sama
+  // žiadne požiadavky nerobí (žiadne čítanie kľúča z jej prevádzky) – zberač si ho vydá rovnakým tvarom
+  // ako natívny klient (api.py). Token žije len v pamäti kolektora a používa sa iba v tej istej stránke.
+  // Neúspech vydania = odmietnutý kľúč (denied) a najskôr ďalší pokus až po SESSION_RETRY_SEC – žiadne
+  // opakovanie v slučke. Prístupové odmietnutie (401/403/407/429/challenge/redirect) cez restrict ako doteraz.
+  async _bootstrap(kind = 'discovery') {
+    if (this.session) return this.session;
+    const n = this.d.now();
+    if (n < this.bootAt + SESSION_RETRY_SEC) return null;
+    this.bootAt = n;
+    const startedAt0 = this.d.now();
+    const out = await this._issue(INIT_API, initBody(this.S.site), kind, false);
+    if (!out) return null;               // transient/redirect/challenge – prístupové odmietnutie už hlási restrict, žiadne denied
+    const j = out.j;
+    if (!j || j.Result !== 1 || typeof j.Token !== 'string' || !j.Token) {
+      // 200 bez platného anonymného kľúča (výzva/odmietnutie účtu, neznáma auth obálka) je odmietnutie
+      // prístupu, NIE len vypršanie: STOP cez rovnakú terminálnu cestu ako 401/403/429 – žiadne opätovné
+      // vydanie tokenu ani reinicializácia relácie. 'denied' = trvalý zákaz do obnovy operátorom (brána).
+      out.settle('invalid');
+      this.stat.fail++; this.stat.lastFail = this.d.now();
+      await this.restrict(startedAt0, kind, 'denied', 0);
       return null;
     }
-    settle('ok');
+    out.settle('ok');
+    this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
+    this.session = {tok: j.Token, lang: 17};
+    return this.session;
+  }
+  async get(ep, body) {       // jedna požiadavka; pace drží sériovosť tempa, fetchy sa môžu prekrývať (verify + bežný zber)
+    if (this.blocked()) return null;
+    const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
+    const t = await this._bootstrap(kind);      // relácia sa vydáva v triede prvej skutočnej požiadavky
+    if (!t) return null;
+    const out = await this._issue(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, kind, this.pressure());
+    if (!out || !out.j) return null;
+    const j = out.j;
+    if (j.Result !== 1 || typeof j.ReturnValue !== 'string' || !j.ReturnValue) {
+      // API odpovedalo, ale kľúč neprijalo. Bez VÝSLOVNÉHO dokumentovaného expiračného kontraktu je to
+      // nepriehľadné odmietnutie prístupu – STOP cez rovnakú terminálnu cestu ako 401/403/429: žiadna
+      // obnova relácie, žiadna nová poverenka. Obnovu povoľuje operátor po overení prístupu.
+      out.settle('invalid');
+      this.stat.fail++; this.stat.lastFail = this.d.now();
+      this.session = null;
+      await this.restrict(this.d.now(), kind, 'denied', 0);
+      return null;
+    }
+    out.settle('ok');
     if (this.deniedBefore) { this.deniedBefore = 0; this.d.save && this.d.save({denied: 0}); }
     this.denied = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     return j.ReturnValue;
@@ -753,22 +820,14 @@ export class TiposCollector {
       if (stopped()) return 'stopped';
       if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
       const n = this.d.now();
-      if (this.denied >= 3) {          // kľúč stránky už neplatí -> nové načítanie stránky (a evidencia, koľkokrát po sebe)
+      if (this.denied >= 3) {          // tri odmietnutia kľúča za sebou (bootstrap aj vypršanie) -> epizóda končí
         this.d.save && this.d.save({denied: this.deniedBefore + 1, deniedAt: n});
         return 'page';
       }
       if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.S.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
       // Blok (miestny zákaz, 30 min stop, pauza z Retry-After): čakať a nič nežiadať; kartu NEotvárať znova.
       if (this.blocked()) { await this.d.sleep(Math.min(30, Math.max(1, this.blockedUntil - n)) * 1000); continue; }
-      const t = this.d.token && this.d.token();
-      if (!t || !t.tok) {              // stránka ešte neposlala žiadnu vlastnú požiadavku s kľúčom
-        if (!this.noTokenSince) this.noTokenSince = n;
-        this.stat.err = 'čakám na kľúč relácie stránky';
-        if (n - this.noTokenSince > 90) return 'page';
-        await this.d.sleep(500);
-        continue;
-      }
-      this.noTokenSince = 0;
+      // Token relácie bootstrapuje get() lenivosťou (_bootstrap); žiadne čakanie na prevádzku stránky.
       // Verify poller beží mimo step(): obslúži položky brány bez blokovania bežného zberu; dedup detailov
       // zaručuje najviac jednu upstream požiadavku na zápas a obe cesty čakajú v tej istej sérii tempa.
       if (this.verifyPoller && !this.verifyPolling) {

@@ -20,26 +20,35 @@ export async function newTab(base, url = 'about:blank') {
 
 // Vlastná karta vo VLASTNOM okne (ako doterajší automat): karta na pozadí iného okna sa v Chrome nevykresľuje spoľahlivo.
 // background = okno sa otvorí na pozadí (výmena karty počas behu nesmie používateľovi brať okno, v ktorom práve pracuje).
-export async function newWindowTab(base, background = false, proxySpec = null) {
+// isolate = izolovaný BrowserContext aj bez proxy (čisté úložisko/service workre; smerovanie sa nemení).
+// Izolované kontexty majú disposeOnDetach:true a tvoriaca browser relácia sa NEPREDANE zatvára – drží ju
+// volajúci na vrátenej hodnote (`browserSession`) a zavrie až po potvrdenom zániku targetu; inak by kontext
+// s kartou zanikol hneď pri vytvorení. Chyba izolácie je fail-closed (žiadny fallback na zdieľaný profil).
+export async function newWindowTab(base, background = false, proxySpec = null, {isolate = false} = {}) {
   const useProxy = Boolean(proxySpec?.enabled || proxySpec?.effectiveRoute === 'explicit-direct');
   try {
     const s = await new Session((await version(base)).webSocketDebuggerUrl).open();
+    let keep = false;
     try {
-      const {targetId, browserContextId, effectiveRoute} = await createIsolatedContextTarget(s, proxySpec, {background});
+      const {targetId, browserContextId, effectiveRoute} =
+        await createIsolatedContextTarget(s, proxySpec, {background, isolate, disposeOnDetach: true});
       try {
         const {windowId} = await s.send('Browser.getWindowForTarget', {targetId});
         await s.send('Browser.setWindowBounds', {windowId, bounds: {width: 1000, height: 850}});
       } catch (_) {}
       for (let i = 0; i < 20; i++) {
         const t = (await listTabs(base)).find(x => x.id === targetId);
-        if (t) return {...t, browserContextId, effectiveRoute};
+        if (t) {
+          keep = Boolean(browserContextId);
+          return {...t, browserContextId, effectiveRoute, browserSession: browserContextId ? s : null};
+        }
         await new Promise(r => setTimeout(r, 200));
       }
-      if (useProxy) throw new Error('Proxy karta sa nenašla v zozname kariet (fail-closed)');
-    } finally { s.close(); }
+      if (useProxy || isolate) throw new Error('Izolovaná karta sa nenašla v zozname kariet (fail-closed)');
+    } finally { if (!keep) s.close(); }
   } catch (e) {
-    // Ak má bookmaker zapnutú proxy, NIKDY nespadni na priamu kartu (`newTab(base)`).
-    if (useProxy) throw e;
+    // Ak má bookmaker zapnutú proxy alebo povinnú izoláciu, NIKDY nespadni na priamu/zdieľanú kartu (`newTab(base)`).
+    if (useProxy || isolate) throw e;
   }
   return newTab(base);
 }
@@ -98,8 +107,15 @@ export class Session {
 export class Tab {
   constructor(session) { this.s = session; }
   get closed() { return this.s.closed; }
-  async prepare() {
+  // scripts:false = sieťovo kontrolovaný zdroj (browser-budget.mjs): skripty stránky sa zakážu LEN pre túto kartu.
+  // Bez nich nemôže vzniknúť žiadne pozadie – časovače, workre, WebSockety ani dynamické dotahovanie; jediné
+  // sieťové požiadavky potom sú navigácia, statické podzdroje (intercept ich zlyhá cez bránu typov) a fetch
+  // z Runtime.evaluate kolektora (overené Chrome 149: evaluate funguje aj so zakázanými skriptami, pretože
+  // beží v inspektorovom kontexte, nie ako skript stránky). Zákaz prežije navigáciu aj cross-process prechod.
+  // Zlyhanie príkazu NIE JE tiché – bez potvrdeného zákazu sa karta nesmie používať (fail closed).
+  async prepare({scripts = true} = {}) {
     await this.s.send('Page.enable').catch(() => {});
+    if (!scripts) await this.s.send('Emulation.setScriptExecutionDisabled', {value: true});
     // Karta sa správa ako zobrazená aj v okne na pozadí (rovnaké ako „Emulate a focused page“ v DevTools,
     // rovnako to robí rozšírenie). Len vykresľovanie – žiadne požiadavky navyše.
     await this.s.send('Emulation.setFocusEmulationEnabled', {enabled: true}).catch(() => {});

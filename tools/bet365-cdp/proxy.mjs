@@ -150,7 +150,10 @@ export function resolveSiteProxy(siteKey, {
 }
 
 // Pripojí CDP `Fetch.authRequired` handler iba k relácii danej karty (izolovaný kontext), bez logovania hesiel.
-export async function attachProxyAuth(session, proxySpec, permit = null) {
+// `gate(params)` = kontrola typu/rámcového pôvodu pred povolením (browser-budget.mjs admitType): vráti false =
+// požiadavka zlyhá ešte pred odoslaním a nespotrebuje permit. Permit sa pýta LEN na to, čo gate prepustí –
+// tak sa každá sieťová emisia rezervuje v AdaptiveRate práve raz a žiadna neobíde rozpočet.
+export async function attachProxyAuth(session, proxySpec, permit = null, gate = null) {
   if (proxySpec?.enabled && proxySpec.error) throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
   const auth = Boolean(proxySpec?.enabled && proxySpec.username);
   if (!auth && !permit) return;
@@ -158,29 +161,50 @@ export async function attachProxyAuth(session, proxySpec, permit = null) {
     session.send('Fetch.continueWithAuth', {requestId, authChallengeResponse: authChallenge?.source === 'Proxy'
       ? {response: 'ProvideCredentials', username: proxySpec.username, password: proxySpec.password || ''}
       : {response: 'CancelAuth'}}).catch(() => {}));
-  session.on('Fetch.requestPaused', async ({requestId}, sessionId) => {
+  session.on('Fetch.requestPaused', async (params, sessionId) => {
     if (sessionId) return;                    // ploché child relácie (rámce) admittyje resource-ledger.mjs
-    let ok = !permit;
-    try { if (permit) ok = await permit(); } catch (_) { /* bez povolenia nič neodoslať */ }
+    const requestId = params && params.requestId;
+    // Response-stage pauza: len prepustiť – rozpočet rezervuje request-stage (žiadne dvojité počítanie);
+    // samotný verdikt 302/401/403/429/challenge číta účtovníctvo z Network udalostí.
+    if (params && params.responseStatusCode) {
+      await session.send('Fetch.continueRequest', {requestId}).catch(() => {});
+      return;
+    }
+    let ok = false;
+    try {
+      if (!gate || gate(params)) {
+        ok = !permit;
+        try { if (permit) ok = await permit(); } catch (_) { /* bez povolenia nič neodoslať */ }
+      }
+    } catch (_) { ok = false; }               // chyba brány typov = fail closed, nič neodoslať
     await session.send(ok ? 'Fetch.continueRequest' : 'Fetch.failRequest',
       ok ? {requestId} : {requestId, errorReason: 'Aborted'}).catch(() => {});
   });
-  await session.send('Fetch.enable', {handleAuthRequests: auth});
+  // requestStage Response je potrebný pre dôkaz prístupového odmietnutia na dokumente: pri intercepte len
+  // vo fáze požiadavky redirect reťaz (302 údržba/prihlásenie) v Network udalostiach vôbec nevidno, takže
+  // by sa tiché presmerovanie zozbieralo ako ponuka. Odozva sa pustí hneď ďalej – verdikt čítajú
+  // Network udalosti (resource-ledger.mjs), nie dvojitá rezervácia rozpočtu.
+  await session.send('Fetch.enable', {handleAuthRequests: auth,
+    patterns: [{urlPattern: '*', requestStage: 'Request'}, {urlPattern: '*', requestStage: 'Response'}]});
 }
 
 // Vytvorí izolovaný CDP BrowserContext s vlastným proxyServer. Ak je proxy zapnutá a zlyhá, NIKDY nespadne na direct!
-export async function createIsolatedContextTarget(browserSession, proxySpec, {background = false} = {}) {
-  if (!proxySpec?.enabled && proxySpec?.effectiveRoute !== 'explicit-direct') {
+// `isolate` = izolovaný kontext aj bez proxy (priama trasa sa NEMENÍ – kontext nemá proxyServer kľúč):
+// čisté úložisko/service workre pre kontrolovaný zdroj, nezávisle od histórie zdieľaného profilu.
+// `disposeOnDetach` = kontext zanikne s reláciou, ktorá ho vytvorila (volajúci ju drží počas života karty),
+// takže nezostane visieť ani pri páde procesu.
+export async function createIsolatedContextTarget(browserSession, proxySpec, {background = false, isolate = false, disposeOnDetach = false} = {}) {
+  if (!isolate && !proxySpec?.enabled && proxySpec?.effectiveRoute !== 'explicit-direct') {
     const {targetId} = await browserSession.send('Target.createTarget', {url: 'about:blank', newWindow: true, background});
     return {targetId, browserContextId: null, effectiveRoute: 'direct'};
   }
-  if (proxySpec.error || !proxySpec.chromeProxyServer) {
+  const needsProxy = Boolean(proxySpec?.enabled || proxySpec?.effectiveRoute === 'explicit-direct');
+  if (needsProxy && (proxySpec.error || !proxySpec.chromeProxyServer)) {
     throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error || 'missing_proxy_server'}`);
   }
   const {browserContextId} = await browserSession.send('Target.createBrowserContext', {
-    disposeOnDetach: false,
-    proxyServer: proxySpec.chromeProxyServer,
-    proxyBypassList: '<-loopback>',
+    disposeOnDetach,
+    ...(needsProxy ? {proxyServer: proxySpec.chromeProxyServer, proxyBypassList: '<-loopback>'} : {}),
   });
   try {
     const {targetId} = await browserSession.send('Target.createTarget', {
@@ -189,7 +213,7 @@ export async function createIsolatedContextTarget(browserSession, proxySpec, {ba
       newWindow: true,
       background,
     });
-    return {targetId, browserContextId, effectiveRoute: proxySpec.effectiveRoute};
+    return {targetId, browserContextId, effectiveRoute: proxySpec?.effectiveRoute || 'direct'};
   } catch (e) {
     await browserSession.send('Target.disposeBrowserContext', {browserContextId}).catch(() => {});
     throw e;

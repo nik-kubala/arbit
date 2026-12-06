@@ -148,6 +148,18 @@ for (const [entry, allowed] of [[{}, false], [{enabled: false}, false], [{enable
   assert.equal(requests[0].params.proxyServer, 'direct://');
   assert.equal(requests[1].params.browserContextId, 'direct-context');
 }
+// Produktový tvar: uložená proxy (host/port/credentials_ref) je pri explicit-direct vypnutá a nepoužitá –
+// záznam sa nemaže a poverenia zostávajú nedotknuté v proxy_secrets.json.
+fs.writeFileSync(proxiesPath, JSON.stringify({bookmakers: {tipsport:
+  {enabled: false, mode: 'direct', protocol: 'http', host: '82.39.79.14', port: 44159, credentials_ref: 'proxy:tipsport'}}}));
+{
+  const spec = resolveSiteProxy('tipsport', {proxiesFile: proxiesPath});
+  assertTipsportRoute(spec, proxiesPath);
+  assert.equal(spec.effectiveRoute, 'explicit-direct');
+  assert.equal(spec.chromeProxyServer, 'direct://');
+  assert.ok(!spec.username && !spec.password, 'priama trasa nesmie načítať uložené poverenia');
+  assert.ok(!spec.credentialsRef, 'odkaz na tajomstvo sa pri priamej trase neprenáša');
+}
 fs.unlinkSync(proxiesPath);
 assert.match(resolveSiteProxy('stake', {proxiesFile: proxiesPath}).effectiveRoute, /^blocked:/);
 fs.rmSync(tmp, {recursive: true, force: true});
