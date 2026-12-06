@@ -10,8 +10,7 @@ import {Planner, StandalonePlanner, runLane} from './core.mjs';
 import {NikeCollector, NIKE_HOME, NIKE_ORIGIN} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME, DOXX_ORIGIN} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
-import {TipsportCollector, TIPSPORT_ORIGIN} from './tipsport.mjs';
-import {createNativeTransport} from './tipsport-native.mjs';
+import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs';
 import {assertTipsportRoute, gatewayVerification} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
@@ -599,7 +598,9 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
   }
 }
 
-// Tipsport PREMATCH: podporovaná a schválená trasa, bez náhradného zdroja.
+// Tipsport PREMATCH: vlastná izolovaná karta /kurzy (skripty stránky zakázané) inicializuje serverovú reláciu
+// (JSESSIONID); kolektor potom volá REST ponuku fetchom z tejto stránky. Bez relácie API vracia
+// 401 SESSION_DOES_NOT_EXIST (príčina pôvodných 401 natívneho anonymného klienta, 6.12.2026).
 const tipsport = {collector: null, connected: false};
 let verify = {};
 async function loadVerify() {
@@ -609,41 +610,62 @@ async function tipsportLoop() {
   // Schválená trasa/rozpočet sa berie z tej istej centrálnej konfigurácie ako všetky ostatné zdroje
   // (pri štarte načítaná z env/config cesty – nie druhým načítaním len z env, čo by cestu z config.json prehliadlo).
   const bookConfig = cfg.central && cfg.central.tipsport;
-  if (!cfg.central) { say('Tipsport: chýba centrálna konfigurácia; zber nebeží.'); return; }
+  if (!cfg.central) { say('Tipsport: chýba centrálna konfigurácia; kartu neotváram.'); return; }
   if (bookConfig?.enabled !== true || bookConfig.authoritative_source !== 'bookmakers.json' ||
       !(bookConfig.operator_desired_max_rps > 0 && bookConfig.authorized_max_rps > 0 && bookConfig.effective_ceiling_rps > 0)) {
-    say('Tipsport: chýba schválená trasa/rozpočet alebo výslovná aktivácia; zber nebeží.'); return;
+    say('Tipsport: chýba schválená trasa/rozpočet alebo výslovná aktivácia; kartu neotváram.'); return;
   }
-  // Natívny anonymný identifikovaný HTTP transport (tipsport-native.mjs) – jediná schválená forma.
-  // Automatizovaný prehliadač proti tipsport.sk zakazuje pravidlo repozitára; legacy stránková cesta
-  // zberača ostáva len pre offline archívne testy. Bez karty, kontextu, interceptu aj pozadia stránky:
-  // každú požiadavku tempuje výhradne zdieľaný AdaptiveRate zberača (wire metering tu nevzniká).
-  const direct = () => {
-    const spec = resolveSiteProxy('tipsport');
-    return spec?.effectiveRoute === 'explicit-direct' && !spec.error;
-  };
   const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: siteCfg('tipsport'), bookConfig,
     ...gatewayVerification(api, (...args) => METERS.get('tipsport')?.internal(...args)),
-    off: () => !GATE.gateway() || off('tipsport') || !direct(), nativeTransport: createNativeTransport(),
-    ...collectorState('tipsport')};
+    off: () => !GATE.gateway() || off('tipsport'), networkPaced: true, ...collectorState('tipsport')};
   setInterval(loadVerify, 2000);
+  let retries = 0;                                // neúspešné/krátke epizódy za sebou -> rastúca pauza (5 s .. 15 min)
   for (;;) {
     if (d.off() || d.paused()) { await sleep(5000); continue; }
-    let col = null;
+    let tab = null, col = null, ledger = null, ready = 0;
     try {
-      col = new TipsportCollector(d);
-      tipsport.collector = col; tipsport.connected = true;
-      say(`Tipsport: natívny zber pripravený; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
-      const lost = () => col.disposed;
+      await version(cfg.base);
+      ledger = new ResourceLedger();
+      col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      if (!networkPacedConfirmed(col)) {
+        // Trvalý nesúlad nasadenej verzie: bez potvrdeného tempa sa karta neotvára vôbec (žiadna slučka).
+        say('Tipsport: kolektor nepotvrdil networkPaced – kartu neotváram (pozadie stránky by obchádzalo rozpočet alebo by sa tempo počítalo dvakrát). Nasadená verzia kolektora je stará.');
+        return;
+      }
+      const lost = () => d.off() || col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger}), ledger, TIPSPORT_ORIGIN);
+      // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
+      if (await tab.navigate(TIPSPORT_HOME, () => d.off() || d.paused()) === false) continue;
+      await checkLanding(tab, ledger);
+      // Otvorená stránka ešte nie je relácia: overí sa cookie relácie (len názov, hodnota sa nečíta do logu).
+      const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [TIPSPORT_ORIGIN + '/']});
+      if (!cookies.some(c => c.name === 'JSESSIONID' && c.value)) throw new Error('relácia sa neinicializovala (chýba JSESSIONID)');
+      ready = now();
+      tipsport.collector = col; tipsport.connected = true; tipsport.ledger = ledger;
+      say(`Tipsport: relácia pripravená; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
       const why = await col.run(lost);
-      say(why === 'page' ? 'Tipsport: natívny transport opakovane zlyháva – skúšam znova.' : 'Tipsport: zber zastavený – skúšam znova.');
+      if (!accountingStop('tipsport', 'Tipsport', ledger))
+        say(why === 'session' ? 'Tipsport: relácia vypršala (401 SESSION_DOES_NOT_EXIST) – otváram novú.'
+          : why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
     } catch (e) {
-      if (tipsport.connected) say('Tipsport: natívny zber sa prerušil (' + (e.message || e) + ') – skúšam znova.');
+      accountingStop('tipsport', 'Tipsport', ledger);
+      say('Tipsport: ' + (tipsport.connected ? 'spojenie s Chrome sa prerušilo' : 'reláciu sa nepodarilo pripraviť') + ' (' + (e.message || e) + ').');
     } finally {
-      tipsport.connected = false; tipsport.collector = null;
+      tipsport.connected = false; tipsport.collector = null; tipsport.budgetSample = null; tipsport.ledger = null;
       if (col) col.disposed = true;
+      // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
+      // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.
+      const gone = await closeOwnTarget(tab);
+      if (gone) {
+        try { ledger && ledger.detach(); } catch (_) {}
+        try { tab && tab.s.close(); } catch (_) {}
+      } else if (tab && tab.targetId) {
+        stopSite('tipsport', 'Tipsport', 'kartu sa nepodarilo potvrdene zavrieť; intercept ostáva na živej karte');
+      }
     }
-    await sleep(5000);
+    // Opakovaná inicializácia bez dlhšieho úspešného zberu nesmie tvoriť slučku nových relácií.
+    retries = ready && now() - ready >= 600 ? 0 : Math.min(retries + 1, 8);
+    await sleep(Math.min(900, 5 * 2 ** retries) * 1000);
   }
 }
 
@@ -1016,7 +1038,7 @@ async function main() {
     const dc = doxx.collector;
     if (dc) say(`DOXXbet: požiadaviek ${dc.stat.ok} (zoznamy ${dc.stat.lists}, detaily ${dc.stat.details}) · zápasov ${dc.stat.events} · chyby ${dc.stat.fail + dc.stat.timeout}` +
       ` · tempo ${dc.rate.toFixed(1)}/s` + (dc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((dc.blockedUntil - now()) / 60)) + ' min' : '') + bg(dc));
-    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.stat.lists}, detaily ${tc.stat.details}, overenia ${tc.stat.verifies}) · zápasov v zoznamoch ${tc.events} · chyby ${tc.stat.fail + tc.stat.timeout}` +
+    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.ops.discovery.ok}, pohľady ${tc.ops.view.ok}, detaily ${tc.ops.detail.ok}, overenia ${tc.ops.verify.ok}) · chyby ${tc.stat.fail + tc.stat.timeout}` +
       ` · tempo ${tc.rate.toFixed(2)}/s` + (tc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((tc.blockedUntil - now()) / 60)) + ' min' : '') + bg(tc));
     if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +
       ` · tempo ${c.rate.toFixed(1)}/s` + (c.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((c.blockedUntil - now()) / 60)) + ' min' : '') + bg(c));

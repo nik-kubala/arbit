@@ -27,18 +27,6 @@ export function gatewayVerification(api, internal = () => {}) {
   };
 }
 
-// Aj navigácia môže byť odmietnutá skôr než prvá API odpoveď. Hlavičky sa neukladajú.
-export async function watchDocumentDenial(session, deny) {
-  const {frameTree} = await session.send('Page.getFrameTree');
-  const id = frameTree?.frame?.id;
-  if (!id) throw Error('Neznáma hlavná karta');
-  session.on('Network.responseReceived', ({frameId, type, response}) => {
-    if (frameId !== id || type !== 'Document') return;
-    if ([401, 403, 429].includes(response?.status)) deny(response.status);
-    else if (Object.entries(response?.headers ?? {}).some(([k, v]) => k.toLowerCase() === 'cf-mitigated' && v === 'challenge')) deny('challenge');
-  });
-}
-
 // Kontrola výsledku spoločného resolvera, nie druhý výber trasy.
 export function assertTipsportRoute(spec, proxyFile) {
   if (spec?.bookmaker !== 'tipsport' || spec.error) throw Error('Neplatná trasa pre Tipsport');

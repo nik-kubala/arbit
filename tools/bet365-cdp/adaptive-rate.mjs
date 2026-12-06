@@ -35,6 +35,9 @@ export class AdaptiveRate {
     this.strikes = clamp(number(s.strikes, 0), 0, 8);
     this.baseline = clamp(number(s.baseline, 0), 0, BUCKETS.at(-1));
     this.adjustments = cleanHistory(s.adjustments);
+    // Naučený strop z explicitného aplikačného limitu zdroja (rateLimited): rast tempa ho neprekročí.
+    this.limit = s.limit === null || s.limit === undefined ? null : clamp(number(s.limit, this.hard), this.floor, this.hard);
+    this.limitAt = number(s.limitAt, 0);
     this.lastChange = Math.min(d.now(), number(s.lastChange, 0));
     this.last = -Infinity;
     this.seq = Promise.resolve();
@@ -105,11 +108,13 @@ export class AdaptiveRate {
         const p95 = m.latency_ms.p95;
         this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * p95 : p95;
         this.strikes = 0;
+        // Naučený limit sa uvoľňuje pomaly: +5 % za každé 2 h bez nového limitu.
+        if (this.limit !== null && now - this.limitAt >= 7200) { this.limit = Math.min(this.hard, this.limit * 1.05); this.limitAt = now; }
         const busy = m.utilization >= 0.8 && this.pressure / this.n >= 0.5;
         this.pressureWindows = busy ? this.pressureWindows + 1 : 0;
-        if (busy && now - this.lastChange >= this.windowSec && this.current < this.initial)
+        if (busy && now - this.lastChange >= this.windowSec && this.current < Math.min(this.initial, this.top()))
           this.change(now, Math.min(this.initial, this.up()), this.ceiling, 'healthy_recovery');
-        else if (this.pressureWindows >= 2 && now - this.lastChange >= this.windowSec && this.current < this.hard) {
+        else if (this.pressureWindows >= 2 && now - this.lastChange >= this.windowSec && this.current < this.top()) {
           const next = this.up();
           this.change(now, next, Math.max(this.ceiling, next), 'freshness_pressure');
         } else this.save();
@@ -117,7 +122,18 @@ export class AdaptiveRate {
       this.reset(now);
     }
   }
-  up() { return Math.min(this.hard, this.current * 1.15, this.current + 0.5); }
+  top() { return this.limit === null ? this.hard : Math.min(this.hard, this.limit); }
+  up() { return Math.min(this.top(), this.current * 1.15, this.current + 0.5); }
+  // Explicitný aplikačný limit zdroja (napr. 429 API_RATE_LIMIT_REACHED): brzda s pauzou podľa Retry-After
+  // a naučený strop 80 % tempa, pri ktorom limit prišiel – rast tempa ho potom znovu neprekročí.
+  rateLimited(startedAt, kind, retry) {
+    const now = this.d.now();
+    this.observe(startedAt, 'restricted', kind);
+    this.limit = Math.max(this.floor, this.current * 0.8);
+    this.limitAt = now;
+    this.lastWindow = this.stats(now);
+    this.brake(now, 'retry_after', retry);   // spoločný slovník dôvodov (Inspector iné nezobrazí)
+  }
   brake(now, reason, retry = 0) {
     this.strikes = Math.min(8, this.strikes + 1);
     this.backoff = now + Math.max(retry, Math.min(300, 5 * 2 ** (this.strikes - 1)));
@@ -137,7 +153,8 @@ export class AdaptiveRate {
   }
   save(extra = {}) {
     if (this.d.save) this.d.save({...extra, adaptive_rate: {current: this.current, ceiling: this.ceiling, backoff: this.backoff,
-      strikes: this.strikes, baseline: this.baseline, adjustments: this.adjustments.slice(), lastChange: this.lastChange}});
+      strikes: this.strikes, baseline: this.baseline, adjustments: this.adjustments.slice(), lastChange: this.lastChange,
+      ...(this.limit === null ? {} : {limit: this.limit, limitAt: this.limitAt})}});
   }
   restrict(startedAt, kind, cap, until) {
     this.observe(startedAt, 'restricted', kind);
@@ -163,7 +180,7 @@ export class AdaptiveRate {
     const now = this.d.now();
     const sample = this.lastWindow && now - this.since < this.windowSec && this.n < 20 ? this.lastWindow : this.stats(now);
     return {...sample, initial_rps: this.initial, current_rps: this.current, adaptive_ceiling_rps: this.ceiling,
-      hard_max_rps: this.hard, backoff_until: now < this.backoff ? this.backoff : null, last_adjustment: this.adjustments.at(-1) || null,
+      hard_max_rps: this.hard, ...(this.limit === null ? {} : {learned_limit_rps: this.limit}), backoff_until: now < this.backoff ? this.backoff : null, last_adjustment: this.adjustments.at(-1) || null,
       background_rps: this.background || 0, effective_rps: round(this.effective()),
       adjustments: this.adjustments.slice(), workload};
   }

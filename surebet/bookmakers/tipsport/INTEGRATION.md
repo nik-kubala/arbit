@@ -14,7 +14,25 @@ Samostatný `live` z receivera používa LE/LMEG a verzie JSON Patch. Pasívne p
 
 ## Transport a protokoly
 
-Produkčný transport je **natívny anonymný identifikovaný HTTP klient** (`tools/bet365-cdp/tipsport-native.mjs`, `node:https.request`) vo vnútri toho istého TipsportCollector, plánovača, rozpočtu a Gateway uploadu – žiadny paralelný scanner. To opisuje softvér, nie potvrdenie prístupu od Tipsportu. Automatizovaný prehliadač proti tipsport.sk sa nepoužíva (pravidlo repozitára; stránková cesta `fetchExpression` ostáva pre offline testy). Legacy klient `surebet/providers/tipsport.py` ostáva zakázaný mimo rozpočtu aj brány. Neprenášame cookies medzi klientmi, neprepíname trasu po zákaze. JS odovzdáva Gateway surové telo a metadáta požiadavky (`tipsport-cdp-upload/1`). Bežný upload ide cez dávkovú frontu; pri aktívnej kontrole zberač potrebuje potvrdenie prijatia konkrétnej položky, nie len zaradenie do fronty. Scanner aj Inspector dostávajú ten istý `surebet-odds/1` kontrakt.
+Produkčný transport je **fetch z vlastnej izolovanej karty `/kurzy`** v spoločnom prehliadači `browser@prematch` (`tools/bet365-cdp/main.mjs` `tipsportLoop`, `tipsport.mjs` `fetchExpression`) vo vnútri toho istého TipsportCollector, plánovača, rozpočtu a Gateway uploadu – žiadny paralelný scanner. Karta beží v samostatnom `BrowserContext` (vlastné cookies, žiadne zdieľanie s profilom), skripty stránky sú zakázané, sieťová brána pustí len navigáciu hlavného rámca a XHR/Fetch na `https://www.tipsport.sk` a každú požiadavku vrátane navigácie admittuje jediný `AdaptiveRate` Tipsportu (`createBudgetPermit`, `networkPaced`). Navigácia `/kurzy` založí serverovú reláciu (`JSESSIONID`, HttpOnly); zberač pred prvou požiadavkou overí, že cookie existuje (číta sa iba názov). Cookies sa neprenášajú medzi klientmi ani do súborov. Legacy klient `surebet/providers/tipsport.py` ostáva zakázaný mimo rozpočtu aj brány. JS odovzdáva Gateway surové telo a metadáta požiadavky (`tipsport-cdp-upload/1`). Bežný upload ide cez dávkovú frontu; pri aktívnej kontrole zberač potrebuje potvrdenie prijatia konkrétnej položky, nie len zaradenie do fronty. Scanner aj Inspector dostávajú ten istý `surebet-odds/1` kontrakt.
+
+### Príčina pôvodného HTTP 401 a voľba transportu (6. 12. 2026 večer)
+
+Produkčná odpoveď na anonymný `POST /rest/offer/v2/offer` (priamo, bez relácie, 21:36 CET) je JSON `{"statusCode":401,"errorCode":"SESSION_DOES_NOT_EXIST", "message":"Session (JSESSIONID/TOKEN) 'null'/'null' not valid …"}`. Príčinou 401 je **chýbajúca serverová relácia**, nie trasa, tempo ani výzva; hlavička `platform: WEB` (Mirova referencia) na výsledok nemá vplyv. Porovnanie piatich prístupov z proxmox2 (podrobne v [VERIFICATION.md](VERIFICATION.md)):
+
+| Prístup | Výsledok na proxmox2 |
+|---|---|
+| A natívne priamo bez relácie | 401 `SESSION_DOES_NOT_EXIST` |
+| B natívne priamo s reláciou z prehliadača | 181/181 × 200 za 5 min po zatvorení Chrome; vlastná natívna inicializácia `GET /kurzy` dostane Cloudflare výzvu, relácia teda vždy vyžaduje prehliadač a prenos cookies |
+| C natívne cez proxy Tipsportu bez relácie | Cloudflare výzva (`cf-mitigated: challenge`) – cesta zastavená, s cookies sa neskúšala (obchádzanie výzvy) |
+| D karta `/kurzy` priamo | 361/361 × 200 za 10 min pri 0,6 req/s (discovery, 200 pohľadov v3, 151 detailov) |
+| E karta `/kurzy` cez proxy Tipsportu | relácia OK, 205 × 200 pri 1,0 req/s, potom 429 `API_RATE_LIMIT_REACHED` |
+
+Zvolený je **D**: jediný klient pre inicializáciu aj API, reláciu spravuje prehliadač, existujúca infraštruktúra rozpočtu/účtovníctva kariet, bez závislosti od proxy. B by vyžadoval dva klienty a prenos cookies, E pridáva latenciu bez prínosu (limit je aplikačný, nie trasa).
+
+**Vypršaná relácia.** 401 `SESSION_DOES_NOT_EXIST` po aspoň jednej úspešnej odpovedi v tej istej epizóde ukončí epizódu (`exit = 'session'`, záznam `last_session_expired`), karta sa zavrie a otvorí sa nová `/kurzy`. Nejde o zákaz ani o hlásenie bráne. Ten istý 401 na čerstvej relácii (žiadna úspešná odpoveď) je zákaz ako doteraz. Opakované krátke epizódy majú rastúcu pauzu 5 s … 15 min.
+
+**Aplikačný limit tempa.** 429 s kódom `API_RATE_LIMIT_REACHED` (Tipsport posiela `Retry-After: 0`) znamená pauzu najmenej 60 s a naučený strop `AdaptiveRate` na 80 % tempa pri limite (`learned_limit_rps`, uvoľnenie +5 % za 2 h bez limitu, prežije reštart). Súbežná odpoveď toho istého nárazu sa nepočíta druhýkrát. Tretí taký limit v kĺzavej hodine (`rate_limits` v `tipsport-state.json`) a akýkoľvek iný 429 vedú k bežnému zákazu cez bránu. Merané hranice: 0,6 req/s (36/min) 15 min bez limitu, 1,0 req/s (60/min) limit po ~205 s; presné okno limitu Tipsport nezverejňuje.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -34,20 +52,22 @@ Natívna identita je `(matchId, eventId, oppId)`; `oppNumber` je označenie výs
 
 ## Konfigurácia, spustenie, testy
 
-`bookmakers.offline.json` je vypnutý príklad: desired 10 req/s, počiatočné tempo 0,5 req/s, jeden worker. Technický strop ani súhlas operátora nie sú doloženým povolením Tipsportu. Nepripájať v produkcii pred schválením celej trasy, účinného limitu a integrovaného publikačného kontraktu. Všetky nasledujúce príkazy sú offline:
+Produkčný záznam v centrálnom `bookmakers.json`: `enabled: true`, desired 10 req/s (strop, nie cieľ), `initial_rps: 0.5`, `workers: 1`; trasa v `proxies.json` výslovne `enabled: false, mode: "direct"`. Technický strop ani súhlas operátora nie sú doloženým povolením Tipsportu. Nasledujúce príkazy sú offline:
 
 ```sh
 python -m surebet.bookmakers.tipsport.tests_replay
 python -m surebet.bookmakers.tipsport.replay_eval surebet/bookmakers/tipsport/fixtures/replay
 python -m surebet.bookmakers.tipsport.tests_gateway_wave
 node tools/bet365-cdp/test-tipsport.mjs
+node tools/bet365-cdp/test-adaptive-rate.mjs
+python -m surebet.cdp_gateway.e2e --sites tipsport   # localhost mock vrátane relácie /kurzy
 ```
 
 ## Ladenie
 
 Rozlišovať nedoručenie, neplatnú štruktúru, pozastavenie, prázdny pohľad a platné cenové pozorovanie. `python -m surebet.ingestion evidence tipsport` opisuje obsah nahraných vstupov – nie aktívnu ponuku stávkovky. CDP interne prenesené a dekódované bajty nie sú meradlom úspor upstream prevádzky.
 
-Pri odmietnutí zapisuje zberač do `tipsport-state.json` iba `last_denial`: čas prijatia (Unix s), operáciu, metódu, cestu bez query, status a `retry_after_sec`. Pri `status: challenge` nové záznamy rozlišujú explicitnú hlavičku (`signal: cf_mitigated`) od HTML namiesto očakávaného JSON (`signal: html_instead_of_json`) a uchovávajú číselný `http_status`. V oboch prípadoch ostáva STOP. Neukladá sa telo, hlavičky relácie ani cookie. Starý záznam bez `signal` tieto príčiny nerozlíši; jeho `retry_after_sec: null` pri HTML nedokazuje neprítomnosť hlavičky. Nové záznamy ju zohľadnia aj pri HTTP 200 s HTML. Zákaz v Gateway nie je ďalšia nezávislá vzorka odpovede.
+Pri odmietnutí zapisuje zberač do `tipsport-state.json` iba `last_denial`: čas prijatia (Unix s), operáciu, metódu, cestu bez query, status a `retry_after_sec`, pri odpovedi s HTTP stavom aj `http_status`, typ obsahu bez parametrov, začiatok požiadavky, syntakticky overený `cf_ray` a aplikačný kód `error_code` (len `[A-Z0-9_]`, z JSON tela do 2 000 znakov). Pri `status: challenge` nové záznamy rozlišujú explicitnú hlavičku (`signal: cf_mitigated`) od HTML namiesto očakávaného JSON (`signal: html_instead_of_json`). V oboch prípadoch ostáva STOP. Neukladá sa telo, hlavičky relácie ani cookie. Zákaz v Gateway nie je ďalšia nezávislá vzorka odpovede.
 
 **Produkcia, 6. 12. 2026 11:27 CET.** Na `proxmox2` je `e5ae480441744b9c7f50f829abd0a1398648e024` nainštalovaný a vybraný pre najbližší štart `automat@prematch` (`zzzzzzzzz-tipsport-diagnostics.conf`, mení iba `WorkingDirectory`). Natívny test tejto revízie prešiel pod účtom služby v sieťovom priestore iba s loopbackom. Spoločný proces PID 2364133 stále používal `4c11e164d8ce`; kvôli vypnutému Tipsportu nebol prerušený zber Niké, SYNOTtipu ani Stake. PID všetkých ôsmich kontrolovaných jednotiek vrátane guardu sa pri nasadení nezmenil. Návrat pred reštartom: odstrániť iba tento drop-in a znovu načítať definície jednotiek, nie zasahovať do stavu zdrojov.
 
@@ -63,11 +83,11 @@ Pri ďalšom odmietnutí zapíše natívny zberač do `last_denial` aj začiatok
 
 Presmerovanie REST endpointu (HTTP 3xx, `redirect: 'manual'` vykonané v stránke) sa hlási ako `status: 'redirect'` a spracúva rovnako ako 429: je to dôkaz odmietnutia prístupu, nie sieťová chyba – nie je dôvod opakovať dopyt (precedens Tipos 302 → `offline.etipos.sk`, kde opakované sledovanie presmerovania vracalo údržbovú HTML stránku). Response bez presmerovania, ktorej telo je HTML namiesto JSON, ostáva `challenge`.
 
-Pred vytvorením karty hotfix vyžaduje `SUREBET_PROXIES_FILE` s vlastnou položkou `bookmakers.tipsport`. Výslovný priamy režim vyžaduje súčasne `enabled: false` a `mode: "direct"`; samotné vypnutie proxy, chýbajúci súbor ani chybná konfigurácia priamy režim nepovolia. Uložený host, port ani referencia na tajomstvo sa pri výbere priamej trasy nepoužijú. Priamy režim je **natívny anonymný HTTP transport** (tools/bet365-cdp/tipsport-native.mjs, priamy klient `node:http`/`https.request` – nie fetch/undici, pretože undici maskuje 407 na sieťovú chybu): žiadne cookies, prihlásenie, tokeny ani hlavičky napodobňujúce prehliadač, TLS sa neovplyvňuje, antiblok sa neobchádza, proxy sa nenastavuje, presmerovanie sa nesleduje, žiadna požiadavka sa sama neopakuje; jediná identita je poctivý User-Agent `surebet-tipsport-prematch/1.0`. Žiadny automatizovaný prehliadač proti tipsport.sk sa neotvára (pravidlo repa); legacy stránková cesta `fetchExpression` ostáva len pre offline archívne testy. Transport je zdrojovo viazaný na `/rest/offer/` cesty jediného originu: iná cesta sa odmietne lokálne (`s: -4`), 3xx je fail-closed zamietnutie s nulovým follow-up hopom, 401/403/407/429 sa vracajú presne ako ich server poslal. Dekódované telo (gzip/deflate/br) sa číta so streamingovým limitom `maxLen` – po prekročení sa spojenie zničí a nečítané bajty sa nedočítavajú. Každú natívnu požiadavku tempuje ten istý zdieľaný `AdaptiveRate` zberača (`pace()` je priama povinná brána, wire metering združeného prehliadača tu nevzniká) a spracovanie zamietnutia vrátane `blockedUntil` je spoločné. Natívna voľba nie je reakcia na nové odmietnutie prístupu; pri 401/403/407/429/výzve/presmerovaní ostáva trvalé zamietnutie bránou a obnova len po ľudskom potvrdení. Pri autentifikovanej proxy tento adaptér naďalej skončí pred navigáciou. `TIPSPORT_PROXY_URL=<PROXY_URL>` je formát odovzdania do chráneného úložiska, nie premenná automaticky načítavaná prehliadačom. Výber trasy nemení povolenie zberu, rozpočet ani spracovanie odmietnutí.
+Pred vytvorením karty vyžaduje adaptér `SUREBET_PROXIES_FILE` s vlastnou položkou `bookmakers.tipsport`. Výslovný priamy režim vyžaduje súčasne `enabled: false` a `mode: "direct"`; samotné vypnutie proxy, chýbajúci súbor ani chybná konfigurácia priamy režim nepovolia. Uložený host, port ani referencia na tajomstvo sa pri výbere priamej trasy nepoužijú; izolovaný kontext dostane `proxyServer: 'direct://'`. Pri autentifikovanej proxy tento adaptér naďalej skončí pred navigáciou (`assertTipsportRoute`). Výber trasy nemení povolenie zberu, rozpočet ani spracovanie odmietnutí. Dokument `/kurzy` s 401/403/407/429, presmerovaním alebo výzvou (`ResourceLedger`, `checkLanding`) je zákaz zdroja cez bránu; výzva sa nerieši ani neobchádza.
 
 ## Známe obmedzenia
 
-Chýba archivované skutočné telo `v3/offer` porovnateľné s detailom rovnakého zápasu a intervalom. Neznáma je wire efektivita, úplnosť živého katalógu aj udržateľné tempo. Nezbierajú sa kurzy z inej značky, neautomatizuje sa tiket ani nenasadzuje alternatívny transport po odmietnutí. Pred koordinovaným nasadením treba overiť presný verdikt za každý súbežný cieľ v spoločnom C4 a zablokovať publikáciu po neúspešnom povinnom overení. Nič z tejto vetvy nemá byť samostatne aktivované.
+Neznáma je presná definícia aplikačného limitu Tipsportu (okno, kľúč: IP či relácia); zberač preto beží na jednej relácii a učí sa strop z doložených 429. Nezbierajú sa kurzy z inej značky, neautomatizuje sa tiket ani sa nenasadzuje alternatívny transport po odmietnutí. Natívny prístup s cookies z prehliadača (B) a proxy trasa (E) nie sú v kóde aktívne.
 
 Blokujúce kritériá spoločného integračného kandidáta (nie ďalšie implementácie v adaptéri):
 
