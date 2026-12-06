@@ -350,3 +350,11 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
   - `build()` konzumuje `bookmaker_config.load_bookmaker_config().get("fortuna")` (C7), podporuje `PrematchFreshnessPolicy` (`legacy` aj `unified_300s`, C2), `OverlapConsumer` (C3), fail-closed kontrolu ne-direct proxy (kým chýba `ingestion/proxy.py`).
   - `refresh(fixture_id, *, market_ids=None, deadline_ms=None, force_fresh=False)` podporuje C4 `RefreshResult` (vrátane `extract_market_confirmations`, single-flight deduplikácie a `force_fresh=True`) aj spätnú kompatibilitu 1-argumentového `bool` volania.
   - `capabilities() -> SourceCapabilities` (C5), `deep_link_capabilities() -> DeepLinkCapabilities` + `resolve_link()` (C13; Level 1 validované URL, Level 2/3 explicitne nepodporované), `review_evidence(limit=200)` (zoskupené dôkazy neznámych trhov).
+
+## Produkčný PREMATCH: plán detailov pri `unified_300s` (6. 12. 2026)
+
+`build()` odovzdáva rovnakú politiku čerstvosti adaptéru aj `PrematchConfig`. Pre klasifikovaný relevantný zápas je interval úplného detailu **kratší** z doterajšieho plánu (vrátane boostu) a cieľa politiky. Overená identita alebo čerstvý aktívny signál dáva cieľ podľa času do začiatku (v tejto konfigurácii 30/60/120/180 s); pre samotnú diagnostickú zhodu či chýbajúci signál platí 240 s. Je to termín plánovania, nie garancia služby ani nové povolenie na publikáciu. Rozhodujú zdrojové potvrdenie konkrétneho trhu, dostupnosť a pôvodné kontroly scannera.
+
+Pri trvalo zaplnenom rade sa prvý detail radí podľa času objavenia, splatný typovaný prehľad a opakovaný detail podľa svojho termínu. Nové detaily a hromadné potvrdenia tak nespadnú za *každú* obnovu jedného známeho zápasu. Pri súbehu oboch termínov pre tú istú udalosť ju pokryje úplný detail; explicitná urgentná revalidácia zostáva prvá.
+
+Neznámy zápas naďalej dostane úplný klasifikačný detail; nepodporované športy a trhy ostávajú v zbere na pozadí. Typovaný prehľad potvrdzuje len skutočne vrátené trhy. Nepredlžuje sa `max_age`, neprenáša sa čerstvosť na zvyšok detailu. `AdaptiveRate` ostáva jedinou bránou pre tempo: 20 req/s je povolené maximum, nie žiadané trvalé zaťaženie. Výsledky nasadenia a rollback: [VERIFICATION.md](VERIFICATION.md#produkčná-čerstvosť-prematch-6-12-2026).
