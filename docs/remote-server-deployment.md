@@ -749,3 +749,28 @@ SYNOTtip navyše v konštruktore orezával hard na 1/s bez ohľadu na centrálu.
 Odber 10:48:37–10:50:29 CET; rozdiely počítadiel za interval medzi hláseniami daného zdroja (92–121 s), nie nastavené tempo. Inspector a Scanner pracujú asynchrónne, čísla nie sú spoločná dávka ani doklad úplnosti ponuky. Tipos mal v tomto okne 26/26 úspešných odpovedí, Fortuna 633/634. V poslednom hlásení mali Niké 1 764, SYNOTtip 60 a Stake 260 úspechov od štartu príslušného zberača. Vek trhov nebol nahradený vekom procesu. CPU (% jedného jadra) / RAM (MiB): Scanner 98,4 / 3 187; Inspector 105,6 / 4 306; Gateway 22,7 / 527; automat 12,5 / 141; zdieľaný PREMATCH Chrome 14,4 / 504. CPU/memory PSI avg10 2,77 % / 0 %, dostupná RAM 14,85 GiB.
 
 **Verzie a návrat:** `automat@prematch` = `4c11e164d8ce`, Gateway = `290a769d4dab`, Scanner a Inspector = `fbd41283ba55`, launcher prehliadača = `95ab32cbb80e`, Tipos = `ec476c298d0f`. Fortuna v paralelnej správe = `9f07d0b88107`, guard = `d92c23198323` (PID 1862372 bez reštartu). Žiadna globálna aktivácia. Záloha vstupov pred zapnutím trojice je `/root/surebet-prematch-rollout-p25ar8p4`. Na izoláciu zdroja použiť `sites disable` iba pre povolený zdroj, **nie** `resume` ani obnovu celého `sites.json`: stratili by sa novšie odmietnutia. Pri návrate k starému transportu najprv zastaviť automat a nechať tri zdroje zakázané. LIVE aj Telegram ostali vypnuté.
+
+### Kontrola po reštarte automatu, 6. 12. 2026 11:35:59 CET
+
+Reštartovaná bola iba `surebet-server-automat@prematch.service`, PID 2364133 → 2460654. Pracovný adresár bežiaceho procesu potvrdil `e5ae480441744b9c7f50f829abd0a1398648e024`, nie iba nastavenie pre nasledujúci štart. Fortuna (PID 2319432), Tipos (2314883), guard (1862372), prehliadač, Gateway, Scanner a Inspector pri reštarte nezmenili PID. Naučené tempa ani záznamy o odmietnutí sa neprepisovali.
+
+- **Tipsport:** plán povolený, priama trasa, hard 10/s. Reštart nezmenil `challenge` z 10:25:56.609 CET pri `POST /rest/offer/v2/offer`. Nie je to nová odpoveď po reštarte. Pôvodný záznam nerozlišuje explicitnú hlavičku výzvy od HTML namiesto JSON; presný kód ani príčinu nemožno spätne určiť. Neotvárala sa nová relácia a neskúšala sa proxy cez tento STOP. Bez potvrdeného prístupu neprebehli v3, detaily ani 15 minút produkčného zberu.
+- **SYNOTtip:** už **pred reštartom** zaznamenal pôvodný PID 2364133 o 11:15:27 CET `HTTP 401 pri discovery`. Gateway uložila `auth_required` o 11:15:27.251. F2 sa nemenilo; staré trhy Inspectora nie sú nové kurzy. Obnova automatu nie je obnovou oprávnenia zdroja.
+- **Niké a Stake:** po reštarte prišli nové potvrdenia na úrovni trhu. Niké: zápas `1020732909`, trh `969675175`, výber `49`, kurz 2,48 o 11:37:35.433. Stake: zápas `baaf922a-8fb8-4a78-b962-1b21f447193e`, trh s príponou `:mkt1`, výber `1`, kurz 1,61 o 11:38:26.847. Pôvodný automat pri vypnutí zavrel kartu Stake a odvolal jej generáciu.
+
+Odber 11:36:57–11:40:02 CET (185 s; producent, Inspector a Scanner publikujú asynchrónne):
+
+| PREMATCH | Merané req/s / hard | Inspector: zápasy / natívne trhy / výbery | Vek trhov p50 / p95 (s) | Scanner: kurzy |
+|---|---:|---:|---:|---:|
+| Fortuna, priama | 6,862 / 20 | 76 / 1 794 / 6 152 | 7 / 11 | 155 |
+| Niké, priama | 2,752 / 20 | 1 963 / 107 871 / 268 056 | 355 / 900 | 45 745 |
+| Tipos, pôvodná proxy | 0,281 / 10 | 1 933 / 132 175 / 577 591 | 57 / 83 | 223 020 |
+| SYNOTtip F2, `auth_required` | 0 / 10 | 2 239 / 133 482 / 602 973 (staré) | 1 620 / 1 680 | 0 |
+| Stake, priama | 0,424 / 10 | 1 149 / 27 702 / 139 271 | 227 / 1 530 | 5 614 |
+| Tipsport, `challenge` | 0 / 10 | bez zdroja | — | 0 |
+
+Niké a Stake: nárast povolených požiadaviek medzi hláseniami 578 a 89; v poslednom aplikačnom hlásení nového procesu 542 OK / 0 chýb a 93 OK / 0 chýb. Gateway prijala 588 a 77 nových dávok. Tipos mal v intervale 51 nových požiadaviek a 51 OK. SYNOTtip a Tipsport mali nula nových povolení aj dávok; všetkých 133 482 trhov SYNOTtipu už expirovalo. Exportované kurzy nie sú dôkazom čerstvosti celej ponuky Niké ani Stake; TTL kandidáta zostal 300 s.
+
+**Fortuna:** po našom reštarte automatu ešte bežal pôvodný PID. `journalctl -u surebet-server-fortuna` ukazuje samostatné zastavenie o 11:38:18 a štart o 11:38:23, nový PID 2464900 na `9f07d0b88107`. Táto úloha na Fortunu neposlala žiadny príkaz na zmenu ani reštart. Jej počítadlá cez zmenu PID nemožno odčítať: tabuľka používa merané tempo nového procesu a ukazuje neúplné pokrytie počas plnenia. V poslednom 60-sekundovom okne producent hlásil 410 HTTP 200 a 1 HTTP 404.
+
+Na konci odberu: CPU PSI `some avg10` 1,04 %, memory PSI 0,00 %, dostupná RAM 13,25 GiB. Zdieľaný PREMATCH Chromium 392 MiB / 5,0 % jedného jadra; automat 115 MiB / 5,4 % (CPU priemer za interval). Guard aktívny, PID 1862372; Tipos nezmenený PID 2314883. Toto meranie štyroch aktívnych zdrojov nie je 15-minútový test Tipsportu.
