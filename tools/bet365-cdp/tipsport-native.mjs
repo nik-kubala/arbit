@@ -83,6 +83,8 @@ export function createNativeTransport({origin = TIPSPORT_ORIGIN} = {}) {
       const mime = (res.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
       const meta = {retry, http_status: res.statusCode,
         content_type: /^[a-z0-9.+-]{1,63}\/[a-z0-9.+-]{1,63}$/.test(mime) ? mime : null};
+      const ray = res.headers['cf-ray'];
+      if (typeof ray === 'string' && /^[a-f0-9]{16}(?:-[A-Z]{3})?$/.test(ray)) meta.cf_ray = ray;
       if (res.statusCode >= 300 && res.statusCode < 400) {
         res.destroy();
         return JSON.stringify({s: 'redirect', ...meta});

@@ -213,9 +213,9 @@ const json = (res, obj, status = 200, extra = {}) => {
 
 // Rovnaký STOP nesmie z HTML údržby vyrobiť dôkaz výzvy v hlavičke ani zahodiť Retry-After.
 for (const [status, responseHeaders, signal, mime] of [
-  [403, {'cf-mitigated': 'challenge'}, 'cf_mitigated', 'text/html'],
+  [403, {'cf-mitigated': 'challenge', 'cf-ray': '0123456789abcdef-PRG'}, 'cf_mitigated', 'text/html'],
   [200, {}, 'html_instead_of_json', 'text/html'],
-  [401, {}, undefined, 'application/problem+json'],
+  [401, {'cf-ray': 'untrusted arbitrary string'}, undefined, 'application/problem+json'],
 ]) {
   const {hits, origin, close} = await serve((_, res) => {
     res.writeHead(status, {...responseHeaders, 'Retry-After': '7200', 'Content-Type': mime + '; charset=utf-8'});
@@ -234,6 +234,8 @@ for (const [status, responseHeaders, signal, mime] of [
       saved.last_denial.retry_after_sec, col.blockedUntil],
     [signal ? 'challenge' : status, signal, status, 7200, 9200]);
     assert.equal(saved.last_denial.content_type, mime);
+    assert.equal(saved.last_denial.cf_ray, status === 403 ? '0123456789abcdef-PRG' : undefined);
+    assert.equal(saved.last_denial.request_started_at, 2000);
   } finally { close(); }
 }
 

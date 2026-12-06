@@ -207,7 +207,8 @@ export class TipsportCollector {
         operation: Object.keys(this.ops).find(key => this.ops[key] === op) ?? 'unknown',
         method: body ? 'POST' : 'GET', path: path.split('?')[0], status: r.s,
         retry_after_sec: r.retry ? retry : null,
-        ...(r.http_status === undefined ? {} : {http_status: r.http_status, content_type: r.content_type}), ...evidence}});
+        ...(r.http_status === undefined ? {} : {http_status: r.http_status, content_type: r.content_type,
+          request_started_at: startedAt, ...(r.cf_ray ? {cf_ray: r.cf_ray} : {})}), ...evidence}});
       await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
       op.denied++;
       return {outcome: 'denied', startedAt, capturedAt, status: r.s};
