@@ -1,0 +1,179 @@
+// Účtovníctvo siete vlastnej karty zdroja (nie Bet365): normalizuje, čo karta skutočne urobila, do jedného
+// spoločného prehľadu. NIE JE úplným dôkazom kontroly – to je dôvod fail-closed pravidiel nižšie:
+//   - HTTP požiadavky z hlavnej stránky, jej časovačov/skriptov, same-origin rámcov, OOPIF rámcov (Fetch permit
+//     na relácii rámca) a dedikovaných workerov (Fetch rodičovskej stránky) sa počítajú a admittyjú,
+//   - ServiceWorker ani SharedWorker HTTP sa nedá cez CDP Fetch zastaviť; ledger ich existenciu/požiadavky
+//     rozpozná a nastaví `incomplete` – karta/zdroj sa potom nesmie zbierať (detekcia, nie kontrola),
+//   - WebSocket upgrade Fetch neinterceptuje: WS má preto VLASTNÉ počítadlá (spojenie, stav, rx/tx rámce a
+//     bajty) a nikdy sa nemieša do HTTP rozpočtu ani do jeho grantov.
+// Preto `ready:true, incomplete:null` znamená „známe HTTP kontexty sú pokryté“, nie „všetky cesty sú pod
+// rozpočtom“. Tento modul NIKDY netempuje a nepridáva druhý regulátor: jediný rozpočet zostáva AdaptiveRate
+// zdroja cez `createBudgetPermit` (browser-budget.mjs); `grant()` len počíta skutočné povolenia.
+//
+// Kompletnosť merania HTTP: `Target.setAutoAttach(waitForDebuggerOnStart: true, flatten: true)` pripája detské
+// targety ešte pred ich štartom, `Network.enable` na nich zachytí ich požiadavky; OOPIF rámec dostáva Fetch
+// permit a rekurzívny auto-attach. Bajty WS: `traffic.frameBytes` (payload + odhad hlavičky rámca, nie TLS).
+import {frameBytes} from './traffic.mjs';
+const HTTP_RE = /^https?:/i;
+const UNCONTROLLED_TYPES = new Set(['service_worker', 'shared_worker']);
+
+export class ResourceLedger {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.ready = false;
+    this.incomplete = null;
+    this.attached = false;
+    this.mainFrameId = null;
+    this.types = new Map();          // sessionId -> targetInfo.type (worker/iframe/service_worker)
+    this.http = {attempted: 0, completed: 0, failed: 0, granted: 0, main: 0, timers: 0, frames: 0, workers: 0, uncontrolled: 0};
+    this.ws = {connections: 0, open: 0, closed: 0, handshakes: 0, frames_rx: 0, frames_tx: 0, rx_bytes: 0, tx_bytes: 0,
+      failed: 0, bytes_unit: 'payload+frame_header_estimate'};
+    this.failedIds = new Set();      // jedna požiadavka = najviac jedno zlyhanie (4xx/5xx aj loadingFailed)
+  }
+
+  // Volá ho permit po skutočnom povolení požiadavky (nie pri čakaní ani odmietnutí).
+  grant() { this.http.granted++; }
+
+  fail(reason) {
+    if (!this.incomplete) this.incomplete = String(reason || 'incomplete');
+    return false;
+  }
+
+  snapshot() {
+    return {ready: this.ready, incomplete: this.incomplete, http: {...this.http}, ws: {...this.ws}};
+  }
+
+  // Pripojenie k relácii karty pred prvou navigáciou. `permit` je ten istý createBudgetPermit ako pre stránku;
+  // inštaluje sa na OOPIF rámce, aby aj ich HTTP išlo cez jediný rozpočet zdroja. `origin` (napr.
+  // 'https://www.stake.com') ohraničuje objavovanie targetov: zdieľaný/service worker nášho zdroja sa
+  // nepripája, ale jeho existenciu musíme vidieť – Fetch jeho HTTP nevie zastaviť, preto sa zdroj vypne.
+  async attach(session, {permit = null, origin = null} = {}) {
+    if (this.attached) throw new Error('účtovníctvo už je pripojené');
+    this.attached = true;
+    this.session = session;
+    this.origin = origin || null;
+    session.on('Network.requestWillBeSent', (p, sid) => this.countRequest(p, sid));
+    session.on('Network.responseReceived', p => this.countResponse(p));
+    session.on('Network.loadingFinished', () => { this.http.completed++; });
+    session.on('Network.loadingFailed', p => this.countFailure(p));
+    session.on('Network.webSocketCreated', () => { this.ws.connections++; this.ws.open++; });
+    session.on('Network.webSocketClosed', () => { this.ws.open = Math.max(0, this.ws.open - 1); this.ws.closed++; });
+    session.on('Network.webSocketHandshakeResponseReceived', () => { this.ws.handshakes++; });
+    session.on('Network.webSocketFrameReceived', p => { this.ws.frames_rx++; this.ws.rx_bytes += frameBytes(p.response, false); });
+    session.on('Network.webSocketFrameSent', p => { this.ws.frames_tx++; this.ws.tx_bytes += frameBytes(p.response, true); });
+    session.on('Network.webSocketFrameError', () => { this.ws.failed++; });
+    session.on('Target.attachedToTarget', (p, sid) => this.onAttach(p, permit));
+    session.on('Target.detachedFromTarget', p => { if (p && p.sessionId) this.types.delete(p.sessionId); });
+    // SharedWorker sa cez auto-attach stránky nepripája vôbec (overené na localhoste) – bez objavovania by
+    // jeho HTTP bolo neviditeľné. Target domain na relácii stránky ho vidí; existenciu berieme ako neúplnú
+    // kontrolu a zdroj sa nesmie zbierať.
+    session.on('Target.targetCreated', ({targetInfo}) => this.checkTarget(targetInfo));
+    session.on('Target.targetInfoChanged', ({targetInfo}) => this.checkTarget(targetInfo));
+    // Fetch na detskom rámci (page permit rieši attachProxyAuth na relácii stránky).
+    session.on('Fetch.requestPaused', (p, sid) => {
+      if (!sid) return;                                   // stránku obsluhuje attachProxyAuth
+      const ok = permit ? Promise.resolve(permit({url: p.request && p.request.url, resourceType: p.resourceType})).catch(() => false) : Promise.resolve(false);
+      ok.then(granted => session.send(granted ? 'Fetch.continueRequest' : 'Fetch.failRequest',
+        granted ? {requestId: p.requestId} : {requestId: p.requestId, errorReason: 'Aborted'}, 15000, sid).catch(() => {}));
+      if (!permit) this.fail('permit_missing:iframe');
+    });
+    try {
+      await session.send('Network.enable', {}, 3000);
+      await session.send('Page.enable', {}, 3000);
+      const tree = await session.send('Page.getFrameTree', {}, 3000);
+      this.mainFrameId = tree && tree.frameTree && tree.frameTree.frame ? tree.frameTree.frame.id : null;
+      if (!this.mainFrameId) this.fail('frame_tree');
+      if (this.origin) {
+        await session.send('Target.setDiscoverTargets', {discover: true}, 3000);
+        const {targetInfos} = await session.send('Target.getTargets', {}, 3000);
+        for (const info of targetInfos || []) this.checkTarget(info);
+      }
+      await session.send('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: true, flatten: true}, 3000);
+      this.ready = !this.incomplete;
+    } catch (e) {
+      this.fail('attach:' + ((e && e.message) || 'error'));
+    }
+    return this;
+  }
+
+  // Target nášho zdroja, ktorý Fetch nevie admittovať: service worker alebo shared worker.
+  checkTarget(info) {
+    const type = info && info.type;
+    if (!this.origin || (type !== 'shared_worker' && type !== 'service_worker')) return;
+    let origin = '';
+    try { origin = new URL(info.url).origin; } catch (_) { return; }
+    if (origin === this.origin) this.fail('uncontrolled_context:' + type);
+  }
+
+  detach() {
+    this.attached = false;
+    this.ready = false;
+  }
+
+  // Detský target sa pripája pred štartom (waitForDebuggerOnStart): najprv Network, pri OOPIF rámci aj Fetch
+  // permit a rekurzívny auto-attach (worker vnútri rámca), až potom ho pustíme. Chyba ktoréhokoľvek kroku =
+  // neúplná kontrola, karta sa nesmie zbierať.
+  onAttach({targetInfo, sessionId} = {}, permit) {
+    const type = targetInfo && targetInfo.type;
+    if (!sessionId || !type || type === 'page') return;   // auto-attach hlási aj samotnú stránku
+    this.types.set(sessionId, type);
+    // Service worker: Fetch na jeho relácii požiadavku nepozastaví (overené na localhoste), takže jeho HTTP
+    // by obchádzalo rozpočet. Neúplnú kontrolu nesmieme ani spustiť – target ostane pozastavený a karta sa
+    // zavrie; žiadna jeho požiadavka tak neodíde bez povolenia.
+    const uncontrolled = UNCONTROLLED_TYPES.has(type);
+    if (uncontrolled) this.fail('uncontrolled_context:' + type);
+    (async () => {
+      try { await this.session.send('Network.enable', {}, 5000, sessionId); }
+      catch (e) { this.fail('network_enable:' + type + ':' + String((e && e.message) || 'error').slice(0, 80)); }
+      if (type === 'iframe') {
+        if (!permit) this.fail('permit_missing:iframe');
+        else {
+          try { await this.session.send('Fetch.enable', {handleAuthRequests: false}, 5000, sessionId); }
+          catch (_) { this.fail('fetch_enable:iframe'); }
+        }
+        // Rámec má vlastné deti (worker, vnorený rámec): bez ich pripojenia by účtovníctvo bolo neúplné.
+        try {
+          await this.session.send('Target.setAutoAttach',
+            {autoAttach: true, waitForDebuggerOnStart: true, flatten: true}, 5000, sessionId);
+        } catch (_) { this.fail('autoattach:iframe'); }
+      }
+      if (uncontrolled) return;                  // neúplný kontext sa nespúšťa
+      try { await this.session.send('Runtime.runIfWaitingForDebugger', {}, 5000, sessionId); } catch (_) {}
+    })().catch(() => {});
+  }
+
+  countRequest(p, sid) {
+    const url = p && p.request && p.request.url || '';
+    if (!HTTP_RE.test(url) || p.type === 'WebSocket') return;   // WS má vlastné počítadlá
+    this.http.attempted++;
+    const type = sid ? this.types.get(sid) : null;
+    if (sid) {
+      if (type === 'iframe') this.http.frames++;
+      else this.http.workers++;
+      // Normálna HTTP požiadavka z kontextu, ktorého Fetch nevieme (service worker) alebo ktorý sme nevideli
+      // pri auto-attachu = nekontrolovaná; zdroj sa nesmie zbierať.
+      if (UNCONTROLLED_TYPES.has(type) || !type || (type !== 'iframe' && type !== 'worker')) {
+        this.http.uncontrolled++;
+        this.fail('uncontrolled_http:' + (type || 'unknown'));
+      }
+    } else if (this.mainFrameId && p.frameId && p.frameId !== this.mainFrameId) this.http.frames++;
+    else if (p.initiator && p.initiator.type === 'script') this.http.timers++;
+    else this.http.main++;
+  }
+
+  countResponse(p) {
+    const status = Number(p && p.response && p.response.status);
+    if (status >= 400) this.countFailure(p);
+  }
+
+  countFailure(p) {
+    const id = p && p.requestId;
+    if (!id || this.failedIds.has(id)) return;
+    if (this.failedIds.size >= 8192) this.failedIds.clear();   // pamäť epizódy je ohraničená; dedupe nie je presný po pretečení
+    this.failedIds.add(id);
+    this.http.failed++;
+  }
+}

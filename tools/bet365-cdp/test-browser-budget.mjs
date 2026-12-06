@@ -105,6 +105,24 @@ const collector = (rate, {blocked = false} = {}) => ({
   assert.equal(isOffFn(), true, 'blokovaný kolektor zastaví čakanie v pace');
 }
 
+// permit + ledger (resource-ledger.mjs): bez potvrdeného a úplného účtovníctva nič nepustí;
+// povolená požiadavka sa započíta presne raz a chýbajúci grant sa nedoplní.
+{
+  const rate = fakeRate();
+  const col = collector(rate);
+  const ledger = {ready: false, incomplete: null, granted: 0, grant() { this.granted++; }};
+  const permit = createBudgetPermit({col, lost: () => false, ledger});
+  assert.equal(await permit(), false, 'nepripravené účtovníctvo = fail closed');
+  assert.equal(rate.calls.length, 0, 'bez účtovníctva sa regulátor ani nepýta');
+  ledger.ready = true;
+  assert.equal(await permit(), true);
+  assert.equal(ledger.granted, 1, 'grant sa započíta raz');
+  assert.equal(col.admitted, 1, 'kolektor počíta to isté povolenie');
+  ledger.incomplete = 'uncontrolled_http:service_worker';
+  assert.equal(await permit(), false, 'neúplné účtovníctvo = fail closed');
+  assert.equal(ledger.granted, 1, 'odmietnutie grant nezvýši');
+}
+
 // ---------------------------------------------------------------- echo kontrakt networkPaced
 {
   assert.equal(networkPacedConfirmed({networkPaced: true}), true);

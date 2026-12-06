@@ -92,6 +92,13 @@ assert.equal('username' in authSent[3].params.authChallengeResponse, false);
 await authEvents['Fetch.authRequired']({requestId: 'r4', authChallenge: {source: 'Proxy'}});
 assert.equal(authSent[4].params.authChallengeResponse.response, 'ProvideCredentials');
 assert.equal(authSent[4].params.authChallengeResponse.username, 'u_nike');
+// 4e. Plochá child relácia (OOPIF rámec): attachProxyAuth ju neobsluhuje – permit inštaluje
+// resource-ledger.mjs na relácii dieťaťa, preto sa tu nesmie odoslať continue ani fail.
+await attachProxyAuth(fakeTab, {enabled: false}, async () => true);
+const beforeChild = authSent.length;
+await authEvents['Fetch.requestPaused']({requestId: 'child-frame'}, 'child-session');
+assert.equal(authSent.length, beforeChild, 'child požiadavku necháva ledgeru, nie tejto relácii');
+
 // Rovnaká vstupná brána pre stránku aj jej API: odvolaná požiadavka neopustí prehliadač.
 let admitted = false;
 await attachProxyAuth(fakeTab, {enabled: false}, async () => admitted);

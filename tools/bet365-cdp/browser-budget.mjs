@@ -16,10 +16,13 @@ export const BUDGET_SITES = new Set(['nike', 'doxxbet', 'fortuna', 'tipsport', '
 // `admitted` = všetky admitnuté požiadavky (vlastné aj pozadie); vlastné počíta kolektor v `stat.requests`.
 // `lost()` = koniec epizódy karty (zákaz, zatvorená karta, výmena kolektora) – zlyhá okamžite, bez čakania.
 // Strop `cap` čakajúcich: nad ním sa požiadavky zahadzujú, inak by pri pomalom tempe rástlo čakanie stránky.
-export function createBudgetPermit({col, lost, cap = 256}) {
+// `ledger` (resource-ledger.mjs) = spoločné účtovníctvo kontextov karty; bez potvrdeného a úplného účtovníctva
+// permit nič nepustí (fail closed) a povolenú požiadavku započíta ako grant (`http.granted`).
+export function createBudgetPermit({col, lost, cap = 256, ledger = null}) {
   let waiting = 0;
   return async () => {
     if (lost()) return false;
+    if (ledger && (!ledger.ready || ledger.incomplete)) return false;
     if (waiting >= cap) return false;
     waiting++;
     try {
@@ -29,6 +32,7 @@ export function createBudgetPermit({col, lost, cap = 256}) {
       if (!await rate.pace(off)) return false;
       if (off()) return false;
       col.admitted = (col.admitted || 0) + 1;
+      if (ledger) ledger.grant();
       return true;
     } catch (_) {
       return false;                       // bez povolenia nič neodoslať (fail closed)

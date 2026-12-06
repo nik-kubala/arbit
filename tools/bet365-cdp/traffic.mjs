@@ -35,7 +35,7 @@ function requestBytes(r) {
   return (r.method || 'GET').length + path.length + 12 + headerBytes(r.headers) + 2 + body;
 }
 // Payload rámca: text (opcode 1) v UTF-8, binárny (opcode 2) ako base64.
-function frameBytes(resp, masked) {
+export function frameBytes(resp, masked) {
   const d = String((resp || {}).payloadData || '');
   const n = resp && resp.opcode === 2 ? Math.floor(d.length * 3 / 4) - (d.endsWith('==') ? 2 : d.endsWith('=') ? 1 : 0) : utf8(d);
   return n + 2 + (n > 65535 ? 8 : n > 125 ? 2 : 0) + (masked ? 4 : 0);

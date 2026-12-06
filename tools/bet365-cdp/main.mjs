@@ -22,6 +22,7 @@ import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
 import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, STAKE_HOST_RE} from './stake-lifecycle.mjs';
 import {automationSites, loadBookmakerConfig, DEFAULT_BUDGETS_PATH} from './bookmaker-config.mjs';
 import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked} from './browser-budget.mjs';
+import {ResourceLedger} from './resource-ledger.mjs';
 import {TargetResources} from './target-resources.mjs';
 const VERSION = 'cdp-1.11.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -101,11 +102,15 @@ const DENY = createDenialStore({file: path.join(DATA, 'denied.json'), now});
 // Stránky, ktoré brána zakázala (plan.disabled, napr. po 403 alebo overovacej stránke): automat ich nechá tak a nič nežiada.
 // Počas ukončovania programu platí zákaz pre všetko – žiadna nová navigácia.
 let shuttingDown = false;
+// Zdroj, na ktorého karte sa objavila normálna HTTP požiadavka z kontextu, ktorý nevieme admittovať (service
+// worker): chýba dôkaz, že každá požiadavka ide cez rozpočet. Do reštartu programu sa taký zdroj nezbiera –
+// rovnaké fail-closed pravidlo ako pri zákaze, ale dôvod je technický (resource-ledger.mjs `incomplete`).
+const UNCONTROLLED = new Set();
 // Zákaz zdroja: ukončenie programu, plán brány, miestny zákaz, a konečne rozpočtové povolenie. V central režime
 // rozhoduje výhradne centrálna konfigurácia (enabled + efektívny strop; zdroj bez položky nemá schválenú trasu).
 // V legacy režime platia ploché kľúče config.json ako doteraz (rateDisabled). Zmena centrálneho súboru
 // reštartuje program (SELF), preto stačí hodnoty zo štartu; Stake má navyše vlastný runtime hlídač (stakeAccess).
-const off = site => shuttingDown || GATE.off(site) || DENY.has(site) || (site !== 'bet365' &&
+const off = site => shuttingDown || UNCONTROLLED.has(site) || GATE.off(site) || DENY.has(site) || (site !== 'bet365' &&
   (cfg.central ? centralBlocked(cfg.central, site) : rateDisabled(cfg.raw, site === 'doxxbet' ? 'doxx' : site)));
 // Konfigurácia kolektora zdroja: centrálne efektívne stropy premietnuté do plochých kľúčov AdaptiveRate
 // (browser-budget.mjs); nike navyše dostáva vyhodnotenú centrálnu položku (jej konštruktor ju číta priamo).
@@ -113,6 +118,35 @@ function siteCfg(site) {
   const flat = centralRateCfg(cfg.central, site, cfg.raw);
   if (site === 'nike' && cfg.central?.nike) return {...flat, bookmakers_central: cfg.central.nike};
   return flat;
+}
+// Koniec epizódy kvôli neúplnému účtovníctvu: zdroj sa do reštartu nezbiera (off() cez UNCONTROLLED), aby
+// nekontrolované HTTP neobišlo rozpočet. Hláška raz za proces; karta sa zavrie volajúcim cez `lost()`.
+const accountingTold = new Set();
+function stopSite(key, label, reason) {
+  UNCONTROLLED.add(key);
+  if (!accountingTold.has(key)) {
+    accountingTold.add(key);
+    say(`${label}: ${reason} – zdroj do reštartu nezbieram.`);
+  }
+}
+function accountingStop(key, label, ledger) {
+  if (!ledger || !ledger.incomplete) return false;
+  stopSite(key, label, `sieťové účtovníctvo nie je úplné (${ledger.incomplete}); nekontrolované HTTP by obchádzalo rozpočet zdroja`);
+  return true;
+}
+// Zavretie vlastného targetu s overením. Intercept (CDP reláciu) smieme odpojiť LEN keď target preukázateľne
+// zmizol; pri neistote reláciu necháme na živej karte a zdroj zastavíme (off), inak by stránka posielala HTTP bez Fetch.
+async function closeOwnTarget(tab) {
+  if (!tab || !tab.targetId) return true;
+  for (let i = 0; i < 3; i++) {
+    await closeTab(cfg.base, tab.targetId).catch(() => {});
+    try {
+      const open = await listTabs(cfg.base);
+      if (!open.some(t => t.id === tab.targetId)) return true;
+    } catch (_) { return false; }              // nevieme overiť = nezaručené zastavenie
+    await sleep(250);
+  }
+  return false;
 }
 const altStat = {fails: 0};      // spoločná pamäť všetkých kariet: darí sa otvárať alternatívne čiary ázijského handicapu?
 const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, last_page_at: 0, lastSkip: '', lanes: {}, stop: '', connected: false};
@@ -309,7 +343,7 @@ let tabLock = Promise.resolve();
 function locked(fn) { const p = tabLock.then(fn); tabLock = p.catch(() => {}); return p; }
 // Sieťový permit (network pacing zdrojov s rozpočtom) sa pripája karte pri jej vytvorení — intercept musí
 // byť aktívny ešte pred prvou navigáciou, inak by úvodný nápor požiadaviek stránky obišiel rozpočet.
-const ownTab = (name, permit = null) => locked(() => ownTabRaw(name, permit));
+const ownTab = (name, permit = null, ledger = null, origin = null) => locked(() => ownTabRaw(name, permit, ledger, origin));
 const recycleTab = (name, old) => locked(() => recycleTabRaw(name, old));
 function siteKeyForTab(name) {
   return ['fast', 'lists', 'detail3', 'detail4'].includes(name) ? 'bet365' : String(name || '').toLowerCase();
@@ -334,7 +368,7 @@ async function closeStoppedTabs() {
     } finally { closingTargets.delete(id); }
   }));
 }
-async function ownTabRaw(name, permit = null) {
+async function ownTabRaw(name, permit = null, ledger = null, origin = null) {
   let st = {};
   try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
   const proxySpec = resolveSiteProxy(siteKeyForTab(name));
@@ -362,6 +396,22 @@ async function ownTabRaw(name, permit = null) {
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
   await attachProxyAuth(tab.s, proxySpec, permit);
+  // Účtovníctvo kontextov sa pripája pred prvou navigáciou; bez potvrdenia úplnosti kartu zavrieme a zdroj
+  // nezberáme (inak by pozadie/workery mohli posielať HTTP mimo rozpočtu alebo by sa meralo neúplne).
+  if (ledger) {
+    await ledger.attach(tab.s, {permit, origin});
+    if (!ledger.ready) {
+      // Reláciu (intercept) odpojíme len po preukázanom zániku targetu; inak karta ostane pod dohľadom
+      // a zdroj sa zastaví, aby nič neposielala bez Fetch.
+      if (await closeOwnTarget({targetId: t.id})) {
+        try { tab.s.close(); } catch (_) {}
+        if (ownedTargets[name] === t.id) delete ownedTargets[name];
+      } else {
+        stopSite(siteKeyForTab(name), name, 'kartu sa nepodarilo potvrdene zavrieť; intercept ostáva na živej karte');
+      }
+      throw new Error('net-accounting-incomplete:' + (ledger.incomplete || 'not_ready'));
+    }
+  }
   tab.targetId = t.id;
   return metered(name, tab);
 }
@@ -447,9 +497,10 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
   const d = {now, sleep, upload, plan: () => plan, say, cfg: siteCfg(key), off: () => off(key), api, networkPaced: true, ...collectorState(key)};
   for (;;) {
     if (off(key) || d.paused()) { await sleep(5000); continue; }
-    let tab = null, col = null;
+    let tab = null, col = null, ledger = null;
     try {
       await version(cfg.base);
+      ledger = new ResourceLedger();
       col = new Collector({...d, evalAsync: e => tab.evaluateAsync(e, evalTimeout)});
       if (!networkPacedConfirmed(col)) {
         if (!box.toldPaced) {
@@ -458,23 +509,32 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
         }
         continue;
       }
-      const lost = () => col.disposed || !tab || tab.closed;
-      tab = await ownTab(key, createBudgetPermit({col, lost}));
+      const lost = () => col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      tab = await ownTab(key, createBudgetPermit({col, lost, ledger}), ledger, new URL(home).origin);
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(home, () => off(key) || d.paused()) === false) continue;
       await sleep(8000);                         // nech sa stránka najprv sama načíta (jej nápor ide cez permit)
-      box.collector = col; box.connected = true;
+      box.collector = col; box.connected = true; box.ledger = ledger;
       say(label + ': karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
       const why = await col.run(lost);
-      say(label + (why === 'page' ? ': stránka neodpovedá – otváram ju znova.' : ': karta bola zatvorená – otvorím novú.'));
+      if (!accountingStop(key, label, ledger))
+        say(label + (why === 'page' ? ': stránka neodpovedá – otváram ju znova.' : ': karta bola zatvorená – otvorím novú.'));
     } catch (e) {
+      accountingStop(key, label, ledger);
       if (box.connected) say(label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
       else if (!box.told) { box.told = true; say(label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
     } finally {
-      box.connected = false; box.collector = null; box.budgetSample = null;
+      box.connected = false; box.collector = null; box.budgetSample = null; box.ledger = null;
       if (col) col.disposed = true;
-      try { tab && tab.s.close(); } catch (_) {}
-      if (tab && tab.targetId) await closeTab(cfg.base, tab.targetId).catch(() => {});
+      // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
+      // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.
+      const gone = await closeOwnTarget(tab);
+      if (gone) {
+        try { ledger && ledger.detach(); } catch (_) {}
+        try { tab && tab.s.close(); } catch (_) {}
+      } else if (tab && tab.targetId) {
+        stopSite(key, label, 'kartu sa nepodarilo potvrdene zavrieť; intercept ostáva na živej karte');
+      }
     }
     await sleep(5000);
   }
@@ -501,9 +561,10 @@ async function tipsportLoop() {
   setInterval(loadVerify, 2000);
   for (;;) {
     if (d.off() || d.paused()) { await sleep(5000); continue; }
-    let tab = null, col = null;
+    let tab = null, col = null, ledger = null;
     try {
       await version(cfg.base);
+      ledger = new ResourceLedger();
       col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
       if (!networkPacedConfirmed(col)) {
         if (!tipsport.toldPaced) {
@@ -512,23 +573,32 @@ async function tipsportLoop() {
         }
         continue;
       }
-      const lost = () => col.disposed || !tab || tab.closed;
-      tab = await ownTab('tipsport', createBudgetPermit({col, lost}));
+      const lost = () => col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger}), ledger, TIPSPORT_ORIGIN);
       await watchDocumentDenial(tab.s, status => upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status}}));
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(TIPSPORT_HOME, () => d.off() || d.paused()) === false) continue;
       await sleep(8000);
-      tipsport.collector = col; tipsport.connected = true;
+      tipsport.collector = col; tipsport.connected = true; tipsport.ledger = ledger;
       say(`Tipsport: karta pripravená; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
       const why = await col.run(lost);
-      say(why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
+      if (!accountingStop('tipsport', 'Tipsport', ledger))
+        say(why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
     } catch (e) {
+      accountingStop('tipsport', 'Tipsport', ledger);
       if (tipsport.connected) say('Tipsport: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
     } finally {
-      tipsport.connected = false; tipsport.collector = null; tipsport.budgetSample = null;
+      tipsport.connected = false; tipsport.collector = null; tipsport.budgetSample = null; tipsport.ledger = null;
       if (col) col.disposed = true;
-      try { tab && tab.s.close(); } catch (_) {}
-      if (tab && tab.targetId) await closeTab(cfg.base, tab.targetId).catch(() => {});
+      // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
+      // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.
+      const gone = await closeOwnTarget(tab);
+      if (gone) {
+        try { ledger && ledger.detach(); } catch (_) {}
+        try { tab && tab.s.close(); } catch (_) {}
+      } else if (tab && tab.targetId) {
+        stopSite('tipsport', 'Tipsport', 'kartu sa nepodarilo potvrdene zavrieť; intercept ostáva na živej karte');
+      }
     }
     await sleep(5000);
   }
@@ -692,13 +762,14 @@ async function stakeLoop() {
       if (!stake.toldGen) { stake.toldGen = true; say('Stake: čakám na generáciu z čerstvého plánu brány – kým nepríde, kartu neotváram.'); }
       await sleep(5000); continue;
     }
-    let lease = null;
+    let lease = null, ledger = null;
     try {
       await version(cfg.base);
       lease = await stakeLc.open();
       const tab = lease.tab;
+      ledger = new ResourceLedger();
       const lost = () => off('stake') || !!stakeAccessMemo().blocked || stakeLc.phase !== 'running' ||
-        stakeLc.lease() !== lease || stakeServerGen() !== lease.serverGen || tab.closed;
+        stakeLc.lease() !== lease || stakeServerGen() !== lease.serverGen || tab.closed || !!ledger.incomplete;
       const col = new StakeCollector({...d, off: lost, networkPaced: true,
         evalAsync: e => tab.evaluateAsync(e, 30000), upload: item => stakeUpload(item, lease)});
       if (!networkPacedConfirmed(col)) {
@@ -711,23 +782,38 @@ async function stakeLoop() {
       }
       // Jediný permit (browser-budget.mjs) aj pre načítanie stránky, jej vlastné HTTP časovače a GraphQL.
       // Bez zásahu do URL/hlavičiek; chyba permitu = požiadavka zlyhá (fail closed).
-      await attachProxyAuth(tab.s, lease.proxy, createBudgetPermit({col, lost}));
+      const permit = createBudgetPermit({col, lost, ledger});
+      await attachProxyAuth(tab.s, lease.proxy, permit);
+      // Účtovníctvo kontextov (resource-ledger.mjs) musí byť pripojené pred navigáciou; bez úplnosti sa
+      // karta zavrie cez životný cyklus a zber sa neobnoví.
+      await ledger.attach(tab.s, {permit, origin: STAKE_ORIGIN});
+      if (!ledger.ready) {
+        accountingStop('stake', 'Stake', ledger);
+        await stakeLc.close('net-accounting-incomplete', {revoke: false}).catch(() => {});
+        continue;
+      }
       stakeRes.reset(); stakeResLast = null;
       if (await tab.navigate(STAKE_HOME, () => off('stake') || st.paused() || stakeAccessMemo().blocked) === false) { await stakeLc.close('navigate-denied', {revoke: true}).catch(() => {}); continue; }
       await sleep(8000);                            // nech sa stránka najprv sama načíta
       if (lost()) { await stakeLc.close('permit-lost', {revoke: true}); continue; }
-      stake.collector = col; stake.connected = true;
+      stake.collector = col; stake.connected = true; stake.ledger = ledger;
       say('Stake: karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s).');
       const why = await col.run(lost);
-      if (stakeAccessMemo().blocked || off('stake')) await stakeLc.close('disabled', {revoke: true}).catch(() => {});
+      const acctStop = accountingStop('stake', 'Stake', ledger);
+      if (acctStop) await stakeLc.close('net-accounting-incomplete', {revoke: true}).catch(() => {});
+      else if (stakeAccessMemo().blocked || off('stake')) await stakeLc.close('disabled', {revoke: true}).catch(() => {});
       else await stakeLc.close('recycle', {revoke: false}).catch(() => {});   // pády/recyklácia: dáta ostávajú platné
-      say(why === 'page' ? 'Stake: stránka neodpovedá – otváram ju znova.' : 'Stake: karta bola zatvorená – otvorím novú.');
+      if (!acctStop) say(why === 'page' ? 'Stake: stránka neodpovedá – otváram ju znova.' : 'Stake: karta bola zatvorená – otvorím novú.');
     } catch (e) {
+      accountingStop('stake', 'Stake', ledger);
       if (stake.connected) say('Stake: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
       else if (!stakeAccessMemo().blocked && !stake.told) { stake.told = true; say('Stake: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
       try { await stakeLc.close('error', {revoke: false}).catch(() => {}); } catch (_) {}
     }
-    stake.connected = false; stake.collector = null; stake.budgetSample = null;
+    stake.connected = false; stake.collector = null; stake.budgetSample = null; stake.ledger = null;
+    // Životný cyklus zatvára relácie až po potvrdenom zániku targetu aj kontextu; kým je stav 'uncertain',
+    // intercept ostáva na živej karte a účtovníctvo sa neodpája.
+    if (stakeLc.status === 'closed') { try { ledger && ledger.detach(); } catch (_) {} }
     await sleep(5000);
   }
 }
@@ -751,9 +837,10 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
     off: () => off(S.site), api, networkPaced: true, ...collectorState(S.site)};
   for (;;) {
     if (off(S.site) || d.paused()) { await sleep(5000); continue; }
-    let tab = null, col = null;
+    let tab = null, col = null, ledger = null;
     try {
       await version(cfg.base);
+      ledger = new ResourceLedger();
       col = new TiposCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000), token: () => (sess.tok ? sess : null)});
       if (!networkPacedConfirmed(col)) {
         if (!holder.toldPaced) {
@@ -762,8 +849,8 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         }
         continue;
       }
-      const lost = () => col.disposed || !tab || tab.closed;
-      tab = await ownTab(S.site, createBudgetPermit({col, lost}));
+      const lost = () => col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      tab = await ownTab(S.site, createBudgetPermit({col, lost, ledger}), ledger, S.origin);
       // zákaz alebo pauza (30 min stop / Retry-After) mohli prísť počas otvárania karty: nič neotvárať
       if (off(S.site) || d.paused()) continue;
       const sess = {tok: '', lang: 17};
@@ -776,18 +863,27 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       await tab.s.send('Network.enable', NETWORK_PARAMS).catch(() => {});      // rovnaké parametre ako meranie (metered)
       if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) continue;      // aj po `Network.enable`
       await sleep(8000);                         // nech sa stránka najprv sama načíta (jej nápor ide cez permit)
-      holder.collector = col; holder.connected = true;
+      holder.collector = col; holder.connected = true; holder.ledger = ledger;
       say(S.label + ': karta pripravená, zber beží (najviac ' + col.rate.toFixed(1) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
       const why = await col.run(lost);
-      say(why === 'page' ? S.label + ': stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : S.label + ': karta bola zatvorená – otvorím novú.');
+      if (!accountingStop(S.site, S.label, ledger))
+        say(why === 'page' ? S.label + ': stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : S.label + ': karta bola zatvorená – otvorím novú.');
     } catch (e) {
+      accountingStop(S.site, S.label, ledger);
       if (holder.connected) say(S.label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
       else if (!holder.told) { holder.told = true; say(S.label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
     } finally {
-      holder.connected = false; holder.collector = null; holder.budgetSample = null;
+      holder.connected = false; holder.collector = null; holder.budgetSample = null; holder.ledger = null;
       if (col) col.disposed = true;
-      try { tab && tab.s.close(); } catch (_) {}
-      if (tab && tab.targetId) await closeTab(cfg.base, tab.targetId).catch(() => {});
+      // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
+      // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.
+      const gone = await closeOwnTarget(tab);
+      if (gone) {
+        try { ledger && ledger.detach(); } catch (_) {}
+        try { tab && tab.s.close(); } catch (_) {}
+      } else if (tab && tab.targetId) {
+        stopSite(S.site, S.label, 'kartu sa nepodarilo potvrdene zavrieť; intercept ostáva na živej karte');
+      }
     }
     await sleep(5000);
   }
@@ -795,7 +891,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
 // zmena rozpočtov/povolení v bookmakers.json alebo source_budgets.json teda nabehne bez zásahu človeka.
@@ -898,6 +994,9 @@ async function main() {
         background_rps: col && Number.isFinite(col.backgroundRps) ? Math.round(col.backgroundRps * 100) / 100 : null,
         current_rps: rate && Number.isFinite(rate.current) ? Math.round(rate.current * 100) / 100 : null,
         hard_rps: rate && Number.isFinite(rate.hard) ? rate.hard : null,
+        // Spoločné účtovníctvo kontextov karty (resource-ledger.mjs): `http.granted` = povolenia permitom,
+        // `http.attempted`/`completed` = skutočné požiadavky z CDP, `ws.*` oddelené (Fetch upgrade nevidí).
+        accounting: holder.ledger ? holder.ledger.snapshot() : null,
       };
     }
     try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,

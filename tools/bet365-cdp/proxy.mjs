@@ -153,7 +153,8 @@ export async function attachProxyAuth(session, proxySpec, permit = null) {
     session.send('Fetch.continueWithAuth', {requestId, authChallengeResponse: authChallenge?.source === 'Proxy'
       ? {response: 'ProvideCredentials', username: proxySpec.username, password: proxySpec.password || ''}
       : {response: 'CancelAuth'}}).catch(() => {}));
-  session.on('Fetch.requestPaused', async ({requestId}) => {
+  session.on('Fetch.requestPaused', async ({requestId}, sessionId) => {
+    if (sessionId) return;                    // ploché child relácie (rámce) admittyje resource-ledger.mjs
     let ok = !permit;
     try { if (permit) ok = await permit(); } catch (_) { /* bez povolenia nič neodoslať */ }
     await session.send(ok ? 'Fetch.continueRequest' : 'Fetch.failRequest',

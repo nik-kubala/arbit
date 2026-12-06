@@ -66,7 +66,9 @@ export class Session {
       });
       ws.addEventListener('message', ev => {
         let m; try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch (_) { return; }
-        if (m.method) { for (const h of this.handlers.get(m.method) || []) { try { h(m.params || {}); } catch (_) {} } return; }
+        // Ploché relácie (worker/iframe/SW child targety): druhý argument nesie sessionId, aby si poslucháč
+        // vedel rozlíšiť, z ktorého kontextu udalosť prišla, a mohol odpovedať na tú istú reláciu.
+        if (m.method) { for (const h of this.handlers.get(m.method) || []) { try { h(m.params || {}, m.sessionId || null); } catch (_) {} } return; }
         const w = m.id && this.wait.get(m.id);
         if (!w) return;
         this.wait.delete(m.id); clearTimeout(w.timer);
@@ -74,14 +76,15 @@ export class Session {
       });
     });
   }
-  send(method, params = {}, timeout = 15000) {
+  // `sessionId` = plochá child relácia (Target.setAutoAttach flatten); príkazy pre ňu majú ísť tou istou WS.
+  send(method, params = {}, timeout = 15000, sessionId = null) {
     if (this.closed || this.ws.readyState !== WebSocket.OPEN)
       return Promise.reject(Object.assign(new Error('Karta nie je pripojená'), {code: 'CDP_NOT_SENT'}));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.wait.delete(id); reject(new Error(method + ': bez odpovede')); }, timeout);
       this.wait.set(id, {resolve, reject, timer});
-      try { this.ws.send(JSON.stringify({id, method, params})); }
+      try { this.ws.send(JSON.stringify({id, method, params, ...(sessionId ? {sessionId} : {})})); }
       catch (e) {
         this.wait.delete(id); clearTimeout(timer);
         reject(Object.assign(new Error('Príkaz CDP nebol odoslaný', {cause: e}), {code: 'CDP_NOT_SENT'}));
