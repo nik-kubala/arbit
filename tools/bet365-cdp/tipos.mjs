@@ -382,12 +382,12 @@ export class TiposCollector {
   pressure() { return this.workload() >= MATERIAL_BACKLOG; }
   // Terminálny stav (401/403/407/429/overovacia stránka): 30 min stop (dlhší Retry-After platí), tempo na 75 %,
   // hlásenie bráne = trvalý miestny zákaz. Nič sa NEopakuje a stránka sa NEnačítava znova.
-  async restrict(startedAt, kind, status, retry) {
+  async restrict(startedAt, kind, status, retry, context = null) {
     const n = this.d.now();
     if (n < this.blockedUntil) return;                     // prvá z rozbehnutých odpovedí hlási, ostatné len čakajú
     this.blockedUntil = n + Math.max(1800, retry);
     this.limiter.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);      // uloží cap+blockedUntil+adaptive_rate
-    await this.d.upload({url: this.S.origin + '/__surebet_blocked', body: null, data: {status, until: this.blockedUntil * 1000}});
+    await this.d.upload({url: this.S.origin + '/__surebet_blocked', body: null, data: {status, until: this.blockedUntil * 1000, ...context}});
     this.stat.err = 'HTTP ' + status;
     this.d.say && this.d.say(`${this.S.label}: ${status === 'challenge' ? 'overovacia stránka' : 'HTTP ' + status}` +
       ` pri ${kind} – prístup zastavený, obnovu povoľuje operátor`);
@@ -426,7 +426,10 @@ export class TiposCollector {
         this.d.save?.({last_upstream_401: incident});
       } catch { /* Zlyhanie diagnostiky nesmie oddialiť STOP. */ }
     }
-    if (r.s === 'redirect' || restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
+    if (r.s === 'redirect' || restrictedStatus(r.s)) {
+      await this.restrict(startedAt, kind, r.s, retry, meta && r.s === 401 ? {operation: meta.operation, category: meta.category} : null);
+      return null;
+    }
     if (r.s !== 200) { settle(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let j;
     try { j = JSON.parse(r.t); }
