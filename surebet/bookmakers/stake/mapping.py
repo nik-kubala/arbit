@@ -19,6 +19,8 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Iterable, Mapping
 
 from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME,
@@ -406,10 +408,12 @@ def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *
         st = data.get("startTime")
         if isinstance(st, str):
             try:
-                from datetime import datetime, timezone
-                start = datetime.fromisoformat(st.replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                start = None
+                dt = (parsedate_to_datetime(st) if st.endswith(" GMT") else
+                      datetime.fromisoformat(st.replace("Z", "+00:00")))
+                if dt.tzinfo is not None:
+                    start = dt.timestamp()
+            except (TypeError, ValueError, OverflowError):
+                pass
     scanner = SPORTS.get(sport)
     esport_game = None
     if scanner is None and sport in ESPORT_GAMES:

@@ -738,6 +738,18 @@ def test_verify_detail_reconfirms_end_to_end():
     assert at == m1x2.confirmed_at and prov == "market"
 
 
+def test_native_http_date_kickoff():
+    item = _item(fid=AB)
+    row = next(r for r in item["data"]["fx"] if str(r["id"]) == AB)
+    row.pop("start", None)
+    for raw, expected in (("Sun, 06 Dec 2026 13:00:00 GMT", 1796562000),
+                          ("neznámy čas", None)):
+        row["data"]["startTime"] = raw
+        src = CaptureSource(clock=lambda: FULL_AT)
+        _feed(src, item)
+        assert _fixtures(src)[AB].start == expected
+
+
 def test_remote_adapter_roundtrip_via_wire():
     """Dávky prejdú `wire.respond` a /odds/v1 ich vráti tak, ako ich prečíta RemoteAdapter."""
     src = CaptureSource(clock=lambda: DETAIL_AT)
