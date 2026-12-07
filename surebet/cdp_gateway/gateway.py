@@ -392,7 +392,8 @@ class SiteStates:
             raise
 
     def set(self, site: str, state: str, reason: str | None, by: str,
-            allowed_from: Iterable[str] | None = None) -> bool:
+            allowed_from: Iterable[str] | None = None, *, expected_row: dict | None = None,
+            expected_generation: int | None = None) -> bool:
         """Zapíše stav, ak je terajší stav v `allowed_from` (None = z ľubovoľného); inak vráti False.
 
         Pod zámkom sa súbor načíta striktne: poškodený súbor vyhodí `StatesCorrupt` a nič sa neprepíše."""
@@ -407,6 +408,10 @@ class SiteStates:
             # Rozhoduje stav v súbore (ten sa prepisuje), nie neuložený `hold` v pamäti: po oprave súboru sa tak
             # zopakované odmietnutie uloží bez reštartu brány.
             prev_state = (self._sites.get(site) or {}).get("state", ENABLED)
+            if expected_row is not None and self._raw_sites.get(site) != expected_row:
+                return False
+            if expected_generation is not None and self._gen.get(site) != expected_generation:
+                return False
             if allowed_from is not None and prev_state not in tuple(allowed_from):
                 return False
             sites = dict(self._raw_sites)
@@ -652,6 +657,10 @@ class Gateway:
         reason, by = f"zberač hlási {status or 'neznámy stav'}", f"automat:{automat}"
         if site == "synottip" and status == "401":
             reason = "Upstream HTTP 401 — príčina nepotvrdená"
+            if data.get("threshold") == 10:
+                reason += "; STOP: 10 odpovedí v 300 s"
+            elif data.get("operation") == "main_document":
+                reason += "; hlavný dokument odmietnutý (samostatná ochrana transportu)"
             operation, category = data.get("operation"), data.get("category")
             if operation in ("GetWebStandardEvents", "GetWebStandardCategories", "GetWebStandardEventExt", "GetLiveInitData"):
                 reason += f"; {operation}"

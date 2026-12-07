@@ -14,6 +14,7 @@ import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs';
 import {assertTipsportRoute, gatewayVerification} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
+import {SynottipAuth401} from './synottip-auth401.mjs';
 import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
 import {createQueue} from './queue.mjs';
 import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
@@ -147,6 +148,7 @@ function accountingStop(key, label, ledger, report = upload) {
     const origin = (ORIGINS[key] || '').replace(/\/$/, '');
     if (origin) report({url: origin + '/__surebet_blocked', body: null,
       data: {status: typeof status === 'number' && status >= 300 && status < 400 ? 'redirect' : status,
+        ...(key === 'synottip' && status === 401 && {operation: 'main_document'}),
         until: (now() + Math.max(1800, retry)) * 1000}});
   }
   return true;
@@ -549,10 +551,14 @@ async function session(planner) {
   return results;
 }
 
-function collectorState(key) {
+function collectorState(key, requireExisting = false) {
   const file = path.join(DATA, key + '-state.json');
   let state = {};
-  try { state = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (_) {}
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (requireExisting && (!saved || typeof saved !== 'object' || Array.isArray(saved))) throw Error('Neplatný stav zdroja');
+    state = saved || {};
+  } catch (e) { if (requireExisting) throw e; }
   const load = () => state;
   const save = patch => {
     state = {...state, ...patch};
@@ -1045,8 +1051,23 @@ function tiposPlan() {
 // Rovnaká slučka pre Tipos aj Synottip (rovnaký systém ponuky, tipos.mjs); S = jedna zo stránok v TIPOS_SITES.
 async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
   const d = {now, sleep, upload, plan: S.site === 'tipos' ? tiposPlan : () => plan, say, cfg: siteCfg(S.site), site: S,
-    off: () => off(S.site), api, networkPaced: true, ...collectorState(S.site)};
+    off: () => off(S.site), api, networkPaced: true};
+  try {
+    if (S.site === 'synottip') d.auth401 = new SynottipAuth401(path.join(DATA, 'synottip-auth401.json'), now);
+    Object.assign(d, collectorState(S.site, S.site === 'synottip'));
+  } catch {
+    stopSite(S.site, S.label, 'nečitateľný uložený stav zdroja alebo okna HTTP 401');
+    return;
+  }
+  let reportedAt = 0;
   for (;;) {
+    if (d.auth401 && (d.auth401.stopped || d.auth401.paused || off(S.site))) {
+      if (now() - reportedAt >= 20) {
+        reportedAt = now();
+        await upload({url: S.origin + '/__surebet_state', body: null, data: {site: S.site, collect: false, auth401: d.auth401.snapshot()}});
+      }
+      await sleep(5000); continue;
+    }
     if (off(S.site) || d.paused()) { await sleep(5000); continue; }
     let tab = null, col = null, ledger = null;
     try {
@@ -1060,7 +1081,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         }
         continue;
       }
-      const lost = () => off(S.site) || d.paused() || col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      const lost = () => off(S.site) || d.paused() || d.auth401?.stopped || col.disposed || !tab || tab.closed || !!ledger.incomplete;
       tab = await ownTab(S.site, createBudgetPermit({col, lost, ledger}), ledger, S.origin);
       // zákaz alebo pauza (30 min stop / Retry-After) mohli prísť počas otvárania karty: nič neotvárať
       if (off(S.site) || d.paused()) continue;
@@ -1098,6 +1119,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
 const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
+SELF.push(path.join(HERE, 'synottip-auth401.mjs'));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
 // zmena rozpočtov/povolení v bookmakers.json alebo source_budgets.json teda nabehne bez zásahu človeka.

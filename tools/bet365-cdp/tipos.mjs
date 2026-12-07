@@ -101,7 +101,7 @@ export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async
   // presmerovanie API (údržba/prihlásenie) sa NENASLEDUJE – je to odmietnutie trasy, nie ponuka (precedens 302 Tipos).
   if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) return JSON.stringify({s: 'redirect', retry: r.headers.get('Retry-After')});
   if (r.headers.get('CF-Mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
-  if (r.status === 401 && ${host === 'sport.synottip.sk'}) return JSON.stringify({s: 401, retry: r.headers.get('Retry-After'),
+  if (r.status === 401 && ${host === 'sport.synottip.sk'}) return JSON.stringify({s: 401, id: crypto.randomUUID(), at: Date.now()/1000, retry: r.headers.get('Retry-After'),
     mime: r.headers.get('Content-Type')?.split(';')[0], correlation: r.headers.get('X-Request-ID')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
@@ -366,7 +366,7 @@ export class TiposCollector {
     this.wrongHost = 0; this.pageFail = 0;
   }
   get rate() { return this.limiter.current; }
-  blocked() { return this.limiter.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, this.S.site); }
+  blocked() { return this.d.auth401?.stopped || this.d.auth401?.paused || this.limiter.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, this.S.site); }
   get events() { return Object.values(this.counts).reduce((a, b) => a + b, 0); }
   // Práca: `overdue` = ciele po termíne, `pending` = ciele vôbec (zoznamy športov + zápasy z plánu).
   // Tempo smie rásť len pri materiálnom meškaní (MATERIAL_BACKLOG).
@@ -396,6 +396,8 @@ export class TiposCollector {
   // cez limiter rovnako ako doteraz. Vráti {j, settle} pri HTTP 200 s čitateľnou JSON obálkou – výsledkový
   // verdikt (ok/invalid) zaznamená volajúci. null = transient/redirect/challenge/zlý host/neodoslané.
   async _issue(ep, body, kind, demand, mode = null) {
+    const policy = this.d.auth401;
+    if (policy && (this.blocked() || policy.held(ep, body))) return null;
     if (!this.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;
     const startedAt = this.d.now();
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
@@ -425,6 +427,23 @@ export class TiposCollector {
         this.d.say?.(`Synottip: Upstream HTTP 401 — cause not established. ${JSON.stringify(incident)}`);
         this.d.save?.({last_upstream_401: incident});
       } catch { /* Zlyhanie diagnostiky nesmie oddialiť STOP. */ }
+      if (policy) {
+        this.stat.fail++; this.stat.lastFail = this.last;
+        this.stat.err = 'auth_required: HTTP 401';
+        let result;
+        try {
+          result = policy.record({...meta, id: r.id, at: r.at, scope: policy.scope(ep, body)}, retry,
+            ep === 'GetWebStandardEvents' ? this.listSec : 15);
+        } catch {
+          this.d.say?.('Synottip: 401 sa nepodarilo bezpečne zaevidovať; zber zastavený.');
+          await this.restrict(startedAt, kind, 'denied', retry);
+          return null;
+        }
+        if (result === 'stop') {
+          await this.restrict(startedAt, kind, 401, retry, {operation: meta.operation, category: meta.category, threshold: 10});
+        } else if (result === 'observe') settle('other', retry);
+        return null;
+      }
     }
     if (r.s === 'redirect' || restrictedStatus(r.s)) {
       await this.restrict(startedAt, kind, r.s, retry, meta && r.s === 401 ? {operation: meta.operation, category: meta.category} : null);
@@ -829,6 +848,7 @@ export class TiposCollector {
         filtered_ack: this._filteredAck(id), ...this.f2Counts.get(id)};
     }
     return {site: this.S.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+      ...(this.d.auth401 && {auth401: this.d.auth401.snapshot()}),
       adaptive_rate: this.limiter.snapshot(work),
       blocked_for: this.blocked() ? Math.max(0, Math.round(Math.max(this.blockedUntil, this.limiter.backoff) - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       games: Object.fromEntries(this.games), available: Object.fromEntries(this.available),

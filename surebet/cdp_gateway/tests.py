@@ -385,6 +385,11 @@ def test_site_state_writes_preserve_other_sites_and_generations() -> None:
         path.write_text(json.dumps({"version": 1, "sites": others, "note": {"by": "novší nástroj"},
                                     "generations": {"synottip": 1, "bet365": 1, "odd": "x"}}))
         st = mod.SiteStates(path)
+        old = others["synottip"]
+        for expected, gen in (({**old, "since": 2.0}, 1), (old, 0)):
+            assert not st.set("synottip", "enabled", None, "operator", ("auth_required",),
+                              expected_row=expected, expected_generation=gen)
+            assert st.get("synottip")["state"] == "auth_required"
         assert _cli("disable", "bet365", *d)[0] == 0 and _cli("enable", "bet365", *d)[0] == 0
         assert st.set("tipsport", "disabled", "test", "operator") and st.set("tipsport", "enabled", None, "operator")
         data = json.loads(path.read_text())

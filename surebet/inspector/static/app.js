@@ -387,6 +387,16 @@ function renderOpsBody(d) {
     const rej = Object.entries(c.rejected || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(", ");
     const cs = c.collector_state || {};
     const csLine = Object.entries(cs).slice(0, 6).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ");
+    let authLine = "";
+    if (c.site === "synottip" && Array.isArray(cs.auth401?.times)) {
+      const a = cs.auth401, last = a.last, t = now();
+      const count = a.times.filter(v => Number.isFinite(v) && v > t - 300).length;
+      const phase401 = a.storage_error ? "STOP: neuložený stav" : a.stopped ? "STOP po 10× 401" : c.state !== "enabled" ? c.state
+        : a.paused_until > t ? "pauza Retry-After" : cs.blocked_for > 0 ? "dočasná pauza"
+        : c.source?.usable ? "zbiera" : "bez potvrdeného zberu";
+      authLine = `<div>${esc(phase401)} · HTTP 401 za 5 min: ${count}; do prahu ${Math.max(0, 10-count)}</div>`;
+      if (last) authLine += `<div class="dim">auth_required · ${esc(last.operation)} · ${esc(last.endpoint)} · kategória ${esc(last.category ?? "–")} · Skip/Top ${esc(last.skip ?? "–")}/${esc(last.top ?? "–")} · ${Number.isFinite(last.at) ? esc(fmtT(last.at)) : "–"}</div>`;
+    }
     const phase = c.lifecycle?.phase;
     const stop = phase === "incomplete" ? `<div class="down">STOP neúplný: ${esc(c.lifecycle.detail || "zdroje neboli uvoľnené")}</div>`
       : c.state === "disabled" ? `<div class="dim">${phase === "stopped" ? "Vlastník potvrdil STOP" : "STOP bez potvrdenia vlastníka"}</div>` : "";
@@ -394,7 +404,7 @@ function renderOpsBody(d) {
       <td><b>${esc(c.state || (c.reachable ? "dostupný" : c.reachable === false ? "nedostupný" : "–"))}</b>${c.reason ? `<div class="dim">${esc(c.reason)}</div>` : ""}${stop}${c.error ? `<div class="down">${esc(c.error)}</div>` : ""}</td>
       <td class="mono">${c.last_accept_at ? agoEl(c.last_accept_at, "") : (c.last_upload_at ? agoEl(c.last_upload_at, "") : "–")}</td>
       <td class="num mono">${esc(c.accepted ?? c.uploads ?? "–")}<div class="dim">${esc(c.items ?? "")}</div></td>
-      <td class="mono">${rej || csLine || "–"}</td></tr>`;
+      <td class="mono">${rej || csLine || "–"}${authLine}</td></tr>`;
   }).join("");
   const srcRows = Object.values(d.modes || {}).filter((m) => m.source).map((m) => `<tr><td><b>${esc(m.bookmaker)}</b></td>
     <td class="mono">${esc(m.source)}</td>

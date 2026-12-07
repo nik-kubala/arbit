@@ -613,6 +613,11 @@ def run(args) -> int:
         _wait_port(cdp_port, time.time() + 30, "Chrome (CDP)")
 
         data = tmp / "data"
+        if "synottip" in sites:
+            data.mkdir(exist_ok=True)
+            (data / "synottip-state.json").write_text("{}")
+            (data / "synottip-auth401.json").write_text(json.dumps({
+                "version": 1, "events": [], "pauseUntil": 0, "last": None, "stopped": False}))
         cfg = {"server": gw_base, "token": TOKEN, "sites": sites + (["chance"] if aux else []), "collect_all": True,
                "nike_rps": 10, "nike_round_sec": 5, "nike_list_interval_sec": 5, "nike_hours": 6,
                "doxx_rps": 1.5, "doxx_round_sec": 5, "doxx_hours": 6,
