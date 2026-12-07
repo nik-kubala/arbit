@@ -150,11 +150,12 @@ export class AdaptiveRate {
   top() { return this.limit === null ? this.hard : Math.min(this.hard, this.limit); }
   up() { return Math.min(this.top(), this.current * 1.15, this.current + 0.5); }
   // Explicitný aplikačný limit zdroja (napr. 429 API_RATE_LIMIT_REACHED): brzda s pauzou podľa Retry-After
-  // a naučený strop 80 % tempa, pri ktorom limit prišiel – rast tempa ho potom znovu neprekročí.
+  // a naučený strop 90 % tempa, pri ktorom limit prišiel – rast tempa ho potom znovu neprekročí.
   rateLimited(startedAt, kind, retry) {
     const now = this.d.now();
     this.observe(startedAt, 'restricted', kind);
-    this.limit = Math.max(this.floor, this.current * 0.8);
+    // 0,9: Tipsport 7. 12. – 429 pri 0,76 aj 0,704, čisto 0,661–0,671; 0,8 vracalo tempo ~9 h pod čistú úroveň.
+    this.limit = Math.max(this.floor, this.current * 0.9);
     this.limitAt = now;
     this.lastWindow = this.stats(now);
     this.brake(now, 'retry_after', retry);   // spoločný slovník dôvodov (Inspector iné nezobrazí)

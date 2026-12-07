@@ -129,7 +129,7 @@ function world(reply) {
   assert.deepEqual((await both).map(r => r.outcome), ['rate_limited', 'rate_limited']);
   assert.equal(w.blocks().length, 0, 'limit tempa nezastaví zdroj cez bránu');
   assert.deepEqual(w.saved.rate_limits, [w.at], 'súbežná odpoveď sa nepočíta druhýkrát');
-  assert.equal(col.adaptive.snapshot().learned_limit_rps, rate * 0.8);
+  assert.equal(col.adaptive.snapshot().learned_limit_rps, rate * 0.9);
   assert.equal(col.adaptive.adjustments.length, 1, 'jedna brzda za jeden náraz');
   assert.ok(col.blocked());
   w.at += 59;

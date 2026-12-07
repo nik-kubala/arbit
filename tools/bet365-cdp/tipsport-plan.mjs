@@ -52,6 +52,9 @@ export class ViewBook {
     this.zeroStreakLimit = Math.max(1, Math.floor(num(cfg.zeroStreakLimit) ?? 5));
     this.slowFactor = Math.max(2, num(cfg.slowFactor) ?? 6);
     this.unsupportedFactor = Math.max(this.slowFactor, num(cfg.unsupportedFactor) ?? 12);
+    // Pohľad s menej otvorenými bunkami než bežný detail (~125) potvrdzuje menej za požiadavku:
+    // obnovuje sa úmerne zriedkavejšie (najviac slowFactor ×), uvoľnená kapacita ide detailom.
+    this.lowYieldCells = Math.max(0, num(cfg.lowYieldCells) ?? 100);
     this.knownTargetsLimit = Math.max(100, Math.floor(num(cfg.knownTargetsLimit) ?? 20000));
   }
   get(view) {
@@ -150,6 +153,7 @@ export class ViewBook {
     if (v.state === 'unsupported' || v.state === 'unparseable') return baseSec * this.unsupportedFactor;
     if (v.state === 'zero' || v.state === 'closed' || v.state === 'shape') return baseSec * this.slowFactor;
     if (v.state === 'unavailable') return baseSec * 2;
+    if (v.openCells > 0 && v.openCells < this.lowYieldCells) return baseSec * Math.min(this.slowFactor, this.lowYieldCells / v.openCells);
     return baseSec;
   }
   due(view, now, baseSec) {
@@ -256,7 +260,10 @@ export function planNext({
     eff = Math.max(15, eff);
     const age = m.detailAt ? now - m.detailAt : Infinity;
     if (age < eff) continue;
-    const score = priorityScore(snap, m.id, {ageSec: Math.min(age, 1e7), targetSec: eff, startInSec: startIn})
+    // Nikdy nečítaný detail je zálohový dopĺňač (hlavné trhy už potvrdzujú pohľady): počíta sa ako
+    // dvojnásobne zmeškaný, nie nekonečne – inak po každom novom zbere ~100 min vytláča blízke zápasy.
+    // Pokrok dopĺňania drží neverShare v pickDetail.
+    const score = priorityScore(snap, m.id, {ageSec: m.detailAt ? Math.min(age, 1e7) : 2 * eff, targetSec: eff, startInSec: startIn})
       * (wanted.has(m.id) ? 1.5 : 1) * (isHot ? 2 : 1);
     due.push({id: m.id, score, tier, never: !m.detailAt, startIn, start: start ?? Infinity,
       far: startIn === Infinity || startIn > (targets.at(-1) || [48, 1800])[0] * 3600});
