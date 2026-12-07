@@ -238,7 +238,12 @@ class AdaptiveRate:
                 elif (self.n >= 20 and self.baseline
                       and m["latency_ms"]["p95"] is not None
                       and m["latency_ms"]["p95"] > max(self.baseline * 1.8, self.baseline + 150)):
-                    self.brake("latency")
+                    if (self.source == "tipos" and self.lane == "prematch"
+                            and self.current == self.floor and self.ok == self.n):
+                        # Pomalé úspešné okno na minime: ponechaj p95, nezrýchľuj ani nepreruš zber.
+                        self._pressure_windows = 0
+                    else:
+                        self.brake("latency")
                 elif self.n >= 20 and m["success_rate"] is not None and m["success_rate"] >= 0.98:
                     p95 = m["latency_ms"]["p95"]
                     if p95 is not None:

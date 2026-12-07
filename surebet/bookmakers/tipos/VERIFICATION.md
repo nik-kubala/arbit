@@ -207,3 +207,9 @@ Nové offline testy Wave 1 (6 testovacích funkcií, 31 → 37 testov):
 - `test_wave1_compression_readiness_and_game_info_dropped` – `Accept-Encoding`, vypustené `Game.Info` pri zachovaní 4 941/4 941 trhov v `events_28`, prísny `OfferItemState` (`closed`/`suspended` s číselným kurzom).
 
 Podrobné porovnávacie merania pred/po (`5b37790` vs. Wave 1), 1-hodinové simulácie tempa/čerstvosti/prenosu a plán budúceho autorizovaného nasadenia sú uložené v `/Users/nkubala/Projekty/surebet docs/Tipos/README.md` a `BENCHMARKS.md`.
+
+## Latencia na minimálnom tempe a cielený refresh (7. 12. 2026)
+
+Na minime Tipos PREMATCH ponechá po celom pomalom, ale úspešnom okne tempo aj meranie p95 bez ďalšej päťminútovej pauzy. Nad minimom ostáva pôvodná brzda; chyby, prístupové obmedzenia a už uložené pauzy majú prednosť. Samostatné základne pre `events` a `categories` by vyžadovali dostatok vzoriek oboch operácií; táto oprava ich nezavádza.
+
+Cielený refresh číta `SourceView.usable` a `SourceView.state`; cenu z nepoužiteľného prúdu nepoužije. Pri nedostupnom zdroji vráti `source_unavailable` pred kontaktovaním zdroja.

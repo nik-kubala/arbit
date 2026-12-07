@@ -292,6 +292,8 @@ def refresh_local(req):
     def _current():
         now = time.time()
         for view in target.store.sources(req.bookmaker, now):
+            if not view.usable:
+                continue
             for fx in view.fixtures:
                 if fx.id == req.fixture_id:
                     return fx
@@ -304,9 +306,16 @@ def refresh_local(req):
             if st.get("blocked"):
                 return "BLOCKED", False
         views = target.store.sources(req.bookmaker, time.time())
-        if views and all(not v.usable and v.health.state in ("blocked", "stopped") for v in views):
-            return "ACCESS_STOP" if views[0].health.state == "stopped" else "BLOCKED", False
-        return "HEALTHY", True
+        owning = [v for v in views if any(fx.id == req.fixture_id for fx in v.fixtures)]
+        relevant = owning or views
+        if any(v.usable for v in relevant):
+            return "HEALTHY", True
+        states = {v.state for v in relevant}
+        if "stopped" in states:
+            return "ACCESS_STOP", False
+        if "blocked" in states:
+            return "BLOCKED", False
+        return "STALE" if states - {"no_data"} else "NO_DATA", False
 
     def _perform(r_req):
         res = call_adapter_refresh(target.adapter, r_req)
