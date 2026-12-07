@@ -3,6 +3,8 @@
 // Zásady: len čítanie ponuky, žiadne prihlásenie, žiadne obchádzanie blokád; tempo riadi jediný zdieľaný
 // AdaptiveRate (strop = operátorom žiadané maximum z d.bookConfig, technický strop 10 req/s – nie autorizácia).
 // Pri 401/403/407/429/challenge sa zber zastaví a hlási bráne; trvalý zákaz vlastní brána (plan.disabled).
+// Výnimky s doloženým významom (6.12.2026): 401 SESSION_DOES_NOT_EXIST po platnej relácii = vypršaná relácia
+// (nová karta /kurzy), 429 API_RATE_LIMIT_REACHED = pauza + naučený nižší strop; tretí taký limit za hodinu zastaví.
 //
 // Vrstvy:
 //   objavovanie: POST /rest/offer/v2/offer?limit=3000 – široký zoznam bez filtra športu, stránkovanie
@@ -42,15 +44,27 @@ export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss
 
 // host = stránka, v ktorej sa požiadavka smie vykonať (tipsport.sk).
 // maxLen: strop odpovede; pohľad/zoznam nesú tisíce zápasov, preto majú vlastný (vyšší) strop.
-// Žiadne hlavičky identity prehliadača ani autorizácie sa nepridávajú – je to obyčajný fetch stránky.
+// Žiadne hlavičky identity prehliadača ani autorizácie sa nepridávajú – je to obyčajný fetch stránky,
+// ktorej reláciu (JSESSIONID z /kurzy) spravuje sám prehliadač. Pri odmietnutí sa vracia len bezpečná
+// diagnostika: status, typ obsahu, cf-ray a aplikačný kód chyby z krátkeho JSON tela (errorCode Tipsportu).
 export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) => `(async () => { try {
   if (location.origin !== ${JSON.stringify(TIPSPORT_ORIGIN)}) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
   if (r.type === 'opaqueredirect') return JSON.stringify({s: 'redirect'});
-  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
-  if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
+  const diag = {http_status: r.status, retry: r.headers.get('Retry-After'), content_type: (r.headers.get('Content-Type') || '').split(';')[0].trim().slice(0, 80) || null,
+    cf_ray: /^[0-9a-f]{16}-[A-Z]{3}$/.test(r.headers.get('cf-ray') || '') ? r.headers.get('cf-ray') : null};
+  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', ...diag});
+  if (!r.ok) {
+    let error_code = null;
+    if (/json/i.test(diag.content_type || '')) try {
+      const t = (await r.text()).slice(0, 2000), j = JSON.parse(t);
+      const c = j && (j.errorCode || (Array.isArray(j.errors) && j.errors[0] && j.errors[0].code));
+      if (typeof c === 'string' && /^[A-Z0-9_]{1,64}$/.test(c)) error_code = c;
+    } catch (_) {}
+    return JSON.stringify({s: r.status, ...diag, error_code});
+  }
   const t = await r.text();
-  return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
+  return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t, retry: diag.retry});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
 const num = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -95,10 +109,7 @@ export class TipsportCollector {
     // a persistovaný strop regulátora nie je skryto orezaný.
     const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: hard};
     this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'tipsport', initial, 1.0, hard, false);
-    // Natívny transport (anonymný HTTP, bez prehliadača): zberač tempuje každú požiadavku vlastným pace(),
-    // sieťová vrstva prehliadača neexistuje – `networkPaced` sem nepatrí (konflikt = pace vždy zapnutý).
-    this.nativeTransport = typeof d.nativeTransport === 'function' ? d.nativeTransport : null;
-    if (d.networkPaced && !this.nativeTransport) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
+    if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.hardRps = hard;
     this.workers = Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : cfgNum(c, 'tipsport_workers', 1))));
     this.cfgPlan = {
@@ -116,6 +127,8 @@ export class TipsportCollector {
     };
     const st = (d.load && d.load()) || {};
     this.blockedUntil = Number(st.blockedUntil) || 0;
+    // Explicitné 429 API_RATE_LIMIT_REACHED za poslednú hodinu (epochy prijatia); prežijú novú reláciu.
+    this.rateLimits = Array.isArray(st.rate_limits) ? st.rate_limits.filter(Number.isFinite) : [];
     this.matches = new MatchBook();
     this.views = new ViewBook(this.cfgPlan);
     this.catalogue = {sports: new Map()};
@@ -156,8 +169,7 @@ export class TipsportCollector {
     op.attempts++;
     // networkPaced: povolenie vystavuje sieťová vrstva automatu (jediný pace bod vrátane pozadia stránky);
     // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
-    // Natívny transport nemá sieťovú vrstvu – pace() je tu jediný a povinný bod tempovania.
-    if (!(this.d.networkPaced && !this.nativeTransport) && !await this.adaptive.pace(() => this.blocked())) return {outcome: 'no_request'};
+    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return {outcome: 'no_request'};
     if (this.blocked()) return {outcome: 'no_request'};
     const startedAt = this.d.now();
     op.starts++;
@@ -165,9 +177,7 @@ export class TipsportCollector {
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, !!this.refreshPressure, retry);
     let r;
     try {
-      r = JSON.parse(await (this.nativeTransport
-        ? this.nativeTransport(path, body, maxLen)
-        : this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen))));
+      r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen)));
     }
     catch (e) {
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
@@ -188,19 +198,52 @@ export class TipsportCollector {
       return {outcome: 'too_big', startedAt, capturedAt, status: r.s};
     }
     const retry = retryAfter(r.retry, capturedAt);
+    let evidence = r.s === 'challenge' ? {signal: 'cf_mitigated', http_status: r.http_status} : null;
     let data;
     if (r.s === 200) {
       try { data = JSON.parse(r.t); }
-      catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
+      catch (_) {
+        if (looksHtml(r.t)) {
+          evidence = {signal: 'html_instead_of_json', http_status: 200};
+          r.s = 'challenge';
+        }
+      }
+    }
+    const operation = Object.keys(this.ops).find(key => this.ops[key] === op) ?? 'unknown';
+    // Relácia, ktorá už vracala dáta, vypršala: nie je to zákaz – epizóda končí a main.mjs otvorí novú
+    // izolovanú kartu /kurzy. 401 hneď na novej relácii (žiadna úspešná odpoveď) ide cestou zákazu nižšie.
+    if (r.s === 401 && r.error_code === 'SESSION_DOES_NOT_EXIST' && this.stat.ok > 0) {
+      this.exit = 'session';
+      this.d.save?.({last_session_expired: {received_at: capturedAt, operation, ...(r.cf_ray ? {cf_ray: r.cf_ray} : {})}});
+      op.fail++; op.codes['HTTP 401'] = (op.codes['HTTP 401'] || 0) + 1;
+      return {outcome: 'session_expired', startedAt, capturedAt, status: r.s};
+    }
+    // Explicitný aplikačný limit (429 + API_RATE_LIMIT_REACHED): rešpektuje sa pauzou (Retry-After, najmenej
+    // 60 s – server posiela 0) a naučeným nižším stropom tempa, bez zastavenia zdroja. Odpoveď na požiadavku
+    // odoslanú ešte pred posledným limitom je ten istý nárazový stav (súbežný worker), nepočíta sa znova.
+    // Tretí limit za hodinu = tempo sa nedá udržať -> štandardný zákaz nižšie (operátor obnoví).
+    if (r.s === 429 && r.error_code === 'API_RATE_LIMIT_REACHED') {
+      this.rateLimits = this.rateLimits.filter(t => capturedAt - t < 3600);
+      const known = this.rateLimits.length && startedAt <= this.rateLimits.at(-1);
+      if (!known) this.rateLimits.push(capturedAt);
+      this.d.save?.({rate_limits: this.rateLimits.slice()});
+      if (known || this.rateLimits.length < 3) {
+        if (!known) this.adaptive.rateLimited(startedAt, kind, Math.max(60, retry));
+        this.stat.fail++; this.stat.lastFail = capturedAt; this.stat.err = 'HTTP 429 API_RATE_LIMIT_REACHED';
+        this.stat.codes['HTTP 429'] = (this.stat.codes['HTTP 429'] || 0) + 1;
+        op.fail++; op.codes['HTTP 429'] = (op.codes['HTTP 429'] || 0) + 1;
+        return {outcome: 'rate_limited', startedAt, capturedAt, status: r.s, retry};
+      }
     }
     if (restrictedStatus(r.s) || r.s === 'redirect') {
       this.blockedUntil = Math.max(this.blockedUntil, capturedAt + Math.max(1800, retry));
       this.adaptive.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       // Ukladaj dôkaz vedľa zákazu, nie telo, query, proxy ani autorizačné hlavičky.
-      this.d.save?.({last_denial: {received_at: capturedAt,
-        operation: Object.keys(this.ops).find(key => this.ops[key] === op) ?? 'unknown',
+      this.d.save?.({last_denial: {received_at: capturedAt, operation,
         method: body ? 'POST' : 'GET', path: path.split('?')[0], status: r.s,
-        retry_after_sec: r.retry ? retry : null}});
+        retry_after_sec: r.retry ? retry : null,
+        ...(r.http_status === undefined ? {} : {http_status: r.http_status, content_type: r.content_type,
+          request_started_at: startedAt, ...(r.cf_ray ? {cf_ray: r.cf_ray} : {}), ...(r.error_code ? {error_code: r.error_code} : {})}), ...evidence}});
       await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
       op.denied++;
       return {outcome: 'denied', startedAt, capturedAt, status: r.s};
@@ -410,7 +453,8 @@ export class TipsportCollector {
     const r = await this.fetchRaw(VIEW_PATH, body, 'discovery', 4e7, op);
     if (r.outcome !== 'ok') {
       // Blokácia (401/403/429/challenge) je vlastná diagnóza; 4xx inak = pohľad nepodporovaný; zvyšok transport.
-      if (r.outcome === 'denied' || restrictedStatus(r.status)) this.views.finish(view, 'suspended', now);
+      // Aplikačný limit tempa nie je vlastnosť pohľadu: pohľad je len dočasne nedostupný, nie dlhodobo suspendovaný.
+      if (r.outcome === 'denied' || (r.outcome !== 'rate_limited' && restrictedStatus(r.status))) this.views.finish(view, 'suspended', now);
       else if (r.outcome === 'http_error' && r.status >= 400 && r.status < 500) this.views.finish(view, 'http4xx', now);
       else if (r.outcome !== 'no_request') this.views.finish(view, 'unavailable', now);
       return r;
@@ -679,7 +723,7 @@ export class TipsportCollector {
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: !this.exit, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '', codes: s.codes,
       telemetry: {
-        transport: this.nativeTransport ? 'native' : 'page',
+        transport: 'page',
         hard_rps: this.hardRps, workers: this.workers, workers_active: this.busy.size,
         ops: opOut,
         coverage: {sports, declared_fixtures: declared, collected_fixtures: this.matches.size,

@@ -240,6 +240,13 @@ class MockHandler(BaseHTTPRequestHandler):
         self.server.note(host, method, url.path)
         if host in self.server.denied:
             return self._send(403, b"e2e: 403", "text/plain")
+        if host == SITE_HOSTS["tipsport"]:
+            # Tvar produkcie 6.12.2026: relácia vzniká dokumentom /kurzy, REST bez nej vracia 401.
+            if url.path == "/kurzy":
+                return self._send(200, PAGE.format(host=host, script=""), "text/html",
+                                  {"Set-Cookie": "JSESSIONID=e2e-session; Path=/; Secure; HttpOnly"})
+            if url.path.startswith("/rest/") and "JSESSIONID=e2e-session" not in (self.headers.get("Cookie") or ""):
+                return self._send(401, {"statusCode": 401, "errorCode": "SESSION_DOES_NOT_EXIST"}, "application/json")
         status, ctype, payload = self.server.route(host, method, url.path, url.query, body)
         self._send(status, payload, ctype)
 
@@ -254,7 +261,7 @@ class MockHandler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"denied": sorted(self.server.denied)}).encode(), "application/json")
         return self._send(404, b"{}", "application/json")
 
-    def _send(self, status: int, payload: bytes, ctype: str) -> None:
+    def _send(self, status: int, payload: bytes, ctype: str, headers: dict | None = None) -> None:
         if isinstance(payload, (dict, list)):
             payload, ctype = json.dumps(payload).encode(), "application/json"
         elif isinstance(payload, str):
@@ -263,6 +270,8 @@ class MockHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") or "json" in ctype else ""))
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -342,14 +351,16 @@ class MockServer(ThreadingHTTPServer):
             if path.startswith("/rest/offer/v3/offer"):
                 # Bulk pohľad (matchViewFilters): reálny živý tvar nie je zaznamenaný – SYNTETICKY sa vráti zoznam
                 # zo záznamu v tvare odpovede archívneho zberača (tabs[].matchView + offerCompetitionAnnuals), len pre
-                # jeden pohľad; ostatné pohľady sú prázdne (nič neponúkajú). Overuje to cestu zberač → brána → export.
+                # pohľad, ktorého riadky záznam naozaj nesie (prvá záložka katalógu); ostatné pohľady sú prázdne.
+                # Overuje to cestu zberač → brána → export.
                 try:
                     view = (json.loads(body or b"{}").get("matchViewFilters") or [{}])[0].get("matchView")
                 except (ValueError, AttributeError, IndexError):
                     view = None
-                if view != "ASIAN_TOTAL_25" or not fx.tp_list:
+                out = _tipsport_body(fx.tp_list) if fx.tp_list else None
+                first = [((ss.get("tabs") or [{}])[0].get("matchView")) for ss in (out or {}).get("offerSuperSports") or []]
+                if not view or view not in first:
                     return (200, "application/json", {"offerSuperSports": []})
-                out = _tipsport_body(fx.tp_list)
                 for ss in out.get("offerSuperSports") or []:
                     tabs = ss.get("tabs") or [{}]
                     ss["tabs"] = [{"matchView": view, "offerCompetitionAnnuals": tabs[0].get("offerCompetitionAnnuals") or []}]
@@ -546,12 +557,21 @@ def run(args) -> int:
             print("·", n)
         mock = _start_mock(mock_port, fx, expected)
         env = {**os.environ, "CDP_INGEST_TOKEN": TOKEN}
+        central_books = {}
         if "stake" in sites:
+            central_books["stake"] = {"enabled": True, "mode": "cdp", "desired_max_rps": 10,
+                "initial_rps": 1, "workers": 2, "freshness": {"prematch_policy_mode": "unified_300s",
+                "candidate_ttl_sec": 300}}
+        if "tipsport" in sites:
+            # Tipsport zbiera len s výslovnou aktiváciou v centrále a výslovnou priamou trasou (proxies.json).
+            central_books["tipsport"] = {"enabled": True, "desired_max_rps": 10, "initial_rps": 1, "workers": 1,
+                "freshness": {"prematch_policy_mode": "unified_300s", "candidate_ttl_sec": 300}}
+            (tmp / "proxies.json").write_text(json.dumps({"schema": "surebet-proxies/1",
+                "bookmakers": {"tipsport": {"enabled": False, "mode": "direct"}}}))
+            env["SUREBET_PROXIES_FILE"] = str(tmp / "proxies.json")
+        if central_books:
             central = tmp / "bookmakers.json"
-            central.write_text(json.dumps({"schema": "surebet-bookmakers-config/1",
-                "bookmakers": {"stake": {"enabled": True, "mode": "cdp", "desired_max_rps": 10,
-                    "initial_rps": 1, "workers": 2, "freshness": {"prematch_policy_mode": "unified_300s",
-                    "candidate_ttl_sec": 300}}}}))
+            central.write_text(json.dumps({"schema": "surebet-bookmakers-config/1", "bookmakers": central_books}))
             env["SUREBET_BOOKMAKERS_CONFIG"] = str(central)
         gateway = subprocess.Popen([sys.executable, "-m", "surebet.cdp_gateway", "serve", "--host", "127.0.0.1",
                                     "--port", str(gw_port), "--state-dir", str(tmp / "state"), "--sites", ",".join(sites)],
@@ -583,7 +603,7 @@ def run(args) -> int:
                "nike_rps": 10, "nike_round_sec": 5, "nike_hours": 6,
                "doxx_rps": 1.5, "doxx_round_sec": 5, "doxx_hours": 6,
                "synottip_rps": 10, "synottip_list_sec": 5, "synottip_hours": 6,
-               "tipsport_rps": 1, "tipsport_list_sec": 15, "tipsport_bulk_views": ["ASIAN_TOTAL_25"], "tipsport_bulk_sec": 60,
+               "tipsport_discovery_sec": 10, "tipsport_view_sec": 20,
                "chance_rps": 1, "chance_from": 0, "chance_goal_sec": 60,
                "stake_disc_sec": 120, "stake_full_sec": 8}
         (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -619,8 +639,8 @@ def run(args) -> int:
                 ready[s] = (site.get("accepted", 0) > 0) and got["fixtures"] > 0 and got["priced"] > 0
                 if s == "tipsport":         # bulk pohľad (v3/offer, matchViewFilters) musí prejsť až do balíka
                     pkg = site.get("package") or {}
-                    per_site[s]["bulk_markets"] = pkg.get("bulk_markets")
-                    ready[s] = ready[s] and bool(pkg.get("bulk_markets"))
+                    per_site[s]["bulk_scope"] = (pkg.get("scopes") or {}).get("v3/offer")
+                    ready[s] = ready[s] and bool(per_site[s]["bulk_scope"])
                 per_site[s]["exported"] = got
             if all(ready.get(s) for s in sites):
                 break

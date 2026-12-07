@@ -634,6 +634,77 @@ def _cdp(now: float) -> CaptureSource:
     return src
 
 
+# ------------------------------------------------------------------------------- záťaž exportu
+def _bulk_event(event: int, **kw) -> dict:
+    """`_bulk` s iným natívnym trhom (eventId) a bunkami `event+1`, `event+2`."""
+    item = _bulk(view=f"SYNTH_{event}", **kw)
+    for ss in item["data"]["offerSuperSports"]:
+        for match in ss["tabs"][0]["offerCompetitionAnnuals"][0]["matches"]:
+            for offset, opp in enumerate(match["oppRows"][0]["oppsTab"], 1):
+                opp["id"], opp["eventId"] = event + offset, event
+    return item
+
+
+def test_cdp_reconfirmation_is_coalesced_but_changes_go_out_now():
+    """Samotné potvrdenie ide von najviac raz za 60 s na zápas (každé znamená celý zápas v dávke
+    a v produkcii pri ~45 tis. trhoch zahltilo bránu); zmena ceny, potvrdenie po dlhej medzere
+    a detail idú hneď. Odložené potvrdenie nesie svoj pravý čas – nikdy čas exportu."""
+    t0 = time.time()
+    start = t0 + 7200.0
+    clock = {"now": t0}
+    src = CaptureSource(clock=lambda: clock["now"])
+
+    def step(at: float, *items: dict) -> dict:
+        clock["now"] = at
+        for item in items:
+            assert src.accept(item) is None
+        [batch] = src.collect()
+        return {fx.id: fx for fx in batch.fixtures}
+
+    def confirms(fx) -> dict:
+        return {m.id: m.confirmed_at for m in fx.markets}
+
+    first = step(t0, _bulk_event(990000, at=t0, start=start, eids=(EID,)),
+                 _bulk_event(880000, at=t0, start=start, eids=(EID,)))
+    assert set(confirms(first[EID]).values()) == {t0}
+    # Potvrdenie 20 s po exporte čaká; po 60 s ide von s časom zachytenia t0+20.
+    assert step(t0 + 20, _bulk_event(990000, at=t0 + 20, start=start, eids=(EID,))) == {}
+    held = step(t0 + 60)
+    assert sorted(confirms(held[EID]).values()) == [t0, t0 + 20]
+    # Zmena ceny ide hneď, hoci export bol pred 10 s.
+    moved = step(t0 + 70, _bulk_event(880000, at=t0 + 70, start=start, eids=(EID,), odd=2.05))
+    assert {s.price for m in moved[EID].markets for s in m.selections} == {1.9, 2.05}
+    # Export pred 5 s, ale trh 990000 potvrdený naposledy pred 220 s (≥ TTL − 60 − 30): ide hneď,
+    # aby odklad nenechal trh expirovať.
+    assert EID in step(t0 + 235, _bulk_event(880000, at=t0 + 235, start=start, eids=(EID,), odd=2.1))
+    late = step(t0 + 240, _bulk_event(990000, at=t0 + 240, start=start, eids=(EID,)))
+    assert sorted(confirms(late[EID]).values()) == [t0 + 235, t0 + 240]
+    # Potvrdenie 10 s po predošlom už zase čaká.
+    assert step(t0 + 250, _bulk_event(990000, at=t0 + 250, start=start, eids=(EID,))) == {}
+
+
+def test_cdp_detail_goes_out_immediately_for_revalidation():
+    """Detail slúži aktívnej revalidácii: aj samotné potvrdenie z detailu ide von hneď."""
+    t0 = time.time()
+    start = t0 + 7200.0
+    clock = {"now": t0}
+    src = CaptureSource(clock=lambda: clock["now"])
+
+    def detail(at: float) -> dict:
+        item = _detail(at=at)
+        item["data"] = _rebase(item["data"], start)
+        return item
+
+    assert src.accept(detail(t0)) is None
+    [batch] = src.collect()
+    assert [fx.id for fx in batch.fixtures] == [EID]
+    clock["now"] = t0 + 10
+    assert src.accept(detail(t0 + 10)) is None
+    [batch] = src.collect()
+    [fx] = batch.fixtures
+    assert {m.confirmed_at for m in fx.markets} == {t0 + 10}
+
+
 class _Loopback:
     """`requests`-rozhranie nad dvojicou store-ov: `wire.respond` bez HTTP."""
 

@@ -76,6 +76,11 @@ _BULK_SUFFIX = "/rest/offer/v3/offer"
 _DETAIL_MARK = "/rest/offer/v3/matches/"
 _SKIP_MARKERS = ("__surebet_blocked", "__surebet_state")
 _PRUNE_AGE = 86400.0                        # zápasy so štartom viac než deň pred posledným capture
+# Samotné potvrdenie bez zmeny obsahu ide von najviac raz za minútu na zápas: každé potvrdenie
+# znamená prestavbu a odoslanie celého zápasu (BatchBuilder), čo pri ~45 tis. trhoch zahltilo bránu.
+_CONFIRM_COALESCE_SEC = 60.0
+_PRICE_FIELDS = ("price", "enabled", "winning", "date_closed")
+_IDENTITY_FIELDS = ("label", "name", "type")
 
 _CH_V2 = "v2/offer"
 _CH_BULK = "v3/offer"
@@ -398,6 +403,8 @@ class CaptureSource:
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
         self._policy = freshness or DEFAULT_PREMATCH_POLICY
         self._ttl = self._policy.effective_candidate_max_age(PREMATCH_MAX_AGE_SEC)
+        # Potvrdenie po dlhšej medzere ide von hneď: odložený export nesmie nechať trh expirovať.
+        self._urgent_gap = max(0.0, self._ttl - _CONFIRM_COALESCE_SEC - 30.0)
         self._fixtures: dict[str, dict[str, Any]] = {}   # eid -> interný stav zápasu
         self._accepted = 0
         self._rejected: Counter[str] = Counter()
@@ -480,8 +487,8 @@ class CaptureSource:
         state = self._fixtures.get(eid)
         if state is None:
             state = {"meta": None, "meta_key": -1.0, "meta_rank": -1, "cells": {}, "identity": {},
-                     "events": {}, "detail": None, "tombstones": {}, "dirty": True, "export": None,
-                     "identity_conflicts": 0}
+                     "events": {}, "detail": None, "tombstones": {}, "dirty": True, "urgent": True,
+                     "export": None, "exported_at": None, "identity_conflicts": 0}
             self._fixtures[eid] = state
         return state
 
@@ -489,12 +496,17 @@ class CaptureSource:
         """Bohatšia alebo novšia hlavička vyhráva; samotná hlavička nikdy nepotvrdzuje trhy."""
         if state["meta"] is None:
             state["meta"], state["meta_key"], state["meta_rank"] = meta, key, rank
+            state["urgent"] = True
         elif key >= state["meta_key"]:
             previous = state["meta"]
             state["meta"] = {**previous, **{k: v for k, v in meta.items() if v is not None}}
             for field in ("in_live", "ended", "date_closed", "postponed"):
                 state["meta"][field] = meta.get(field)
             state["meta_key"], state["meta_rank"] = key, rank
+            now = self._clock()
+            if (previous.get("date_closed") != state["meta"]["date_closed"]
+                    or _phase(previous, now)[0] != _phase(state["meta"], now)[0]):
+                state["urgent"] = True
         else:
             return
         state["dirty"] = True
@@ -518,6 +530,8 @@ class CaptureSource:
                 return
             if not _newer(ev, old):
                 return                                     # starší alebo rovnocenný dôkaz: nič nemení
+        urgent = old is None or key - _order_key(old) >= self._urgent_gap or any(
+            old[k] != ev[k] for k in _PRICE_FIELDS)
         if old is not None and (old["price"], old["enabled"]) == (ev["price"], ev["enabled"]):
             ev["changed_at"] = old["changed_at"]           # obsah sa nezmenil – zostáva čas zmeny
         state["cells"][opp_id] = ev
@@ -528,9 +542,11 @@ class CaptureSource:
         if old_id is None or ident["rank"] > old_id["rank"] or (
                 ident["rank"] == old_id["rank"] and ident["key"] >= old_id["key"]):
             state["identity"][opp_id] = ident
+            urgent = urgent or old_id is None or any(old_id[k] != ident[k] for k in _IDENTITY_FIELDS)
         event = state["events"].setdefault(ev["event_id"], {"view_opps": set(), "extra_opps": set()})
         event["view_opps"].add(opp_id)
         state["dirty"] = True
+        state["urgent"] = state["urgent"] or urgent
 
     # ------------------------------------------------------------------------ detail
     def _detail(self, path: str, eid: str, data: dict, at: float, started: float | None) -> str | None:
@@ -580,6 +596,8 @@ class CaptureSource:
                 self._replace_structure(state, structure, started=started, captured=at,
                                         complete=complete, reason=reason)
             self._scopes[_CH_DETAIL] = {"op": _CH_DETAIL, "match_id": eid, "at": at}
+            # Detail slúži aj aktívnej revalidácii: ide von hneď, aj keď len potvrdil ceny.
+            state["dirty"] = state["urgent"] = True
         self._accepted_at(at)
         return None
 
@@ -809,9 +827,19 @@ class CaptureSource:
                           extra={**fixture.extra, "phase_evidence": reason})
         return fixture
 
-    def _rebuild(self, eid: str, state: dict) -> None:
-        state["export"] = self._export_fixture(eid, state)
-        state["dirty"] = False
+    def _due(self, state: dict, now: float) -> bool:
+        """Zmenu exportuj hneď; samotné potvrdenie najviac raz za `_CONFIRM_COALESCE_SEC` na zápas."""
+        return state["dirty"] and (state["urgent"] or state["exported_at"] is None
+                                   or now - state["exported_at"] >= _CONFIRM_COALESCE_SEC)
+
+    def _rebuild_due(self) -> None:
+        # Prestavba mimo collect() je bezpečná: BatchBuilder porovná token pri najbližšom collect().
+        now = self._clock()
+        for eid, state in self._fixtures.items():
+            if self._due(state, now):
+                state["export"] = self._export_fixture(eid, state)
+                state["dirty"] = state["urgent"] = False
+                state["exported_at"] = now
 
     # ------------------------------------------------------------------------ výstup
     def _prune(self) -> None:
@@ -825,9 +853,7 @@ class CaptureSource:
     def collect(self) -> list[Batch]:
         with self._lock:
             now = self._clock()
-            for eid, state in self._fixtures.items():
-                if state["dirty"]:
-                    self._rebuild(eid, state)
+            self._rebuild_due()
             self._prune()
             fixtures = [(eid, state["export"]) for eid, state in self._fixtures.items()]
             fixtures = [(eid, fx) for eid, fx in fixtures if fx is not None]
@@ -872,9 +898,8 @@ class CaptureSource:
         """
         with self._lock:
             wanted = []
+            self._rebuild_due()
             for eid, state in self._fixtures.items():
-                if state["dirty"]:
-                    self._rebuild(eid, state)
                 if self._detail_fresh(state, now):
                     continue
                 fixture = state["export"]
@@ -898,9 +923,8 @@ class CaptureSource:
             return []
         with self._lock:
             fixtures = []
-            for eid, state in self._fixtures.items():
-                if state["dirty"]:
-                    self._rebuild(eid, state)
+            self._rebuild_due()
+            for state in self._fixtures.values():
                 if state["export"] is not None:
                     fixtures.append(state["export"])
         return helper(fixtures, max_groups=limit)
@@ -956,9 +980,7 @@ class CaptureSource:
     def status(self) -> dict:
         with self._lock:
             now = self._clock()
-            for eid, state in self._fixtures.items():
-                if state["dirty"]:
-                    self._rebuild(eid, state)
+            self._rebuild_due()
             fixtures = [state["export"] for state in self._fixtures.values() if state["export"] is not None]
             sports: Counter[str] = Counter(str(fx.sport_raw) for fx in fixtures)
             last_detail = max((state["detail"]["captured"] for state in self._fixtures.values()

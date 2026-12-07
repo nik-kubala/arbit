@@ -146,7 +146,9 @@ class SiteStates:
     Zapisuje brána (blokovanie hlásené zberačom) aj operátor (CLI `sites`); chýbajúca stránka = enabled.
     Každá zmena je kontrola-a-zápis pod zámkom súboru (`allowed_from`), aby sa súbežné rozhodnutia neprepísali.
     Okrem stavov drží `generation` (inkarnácia kolekcie): rastie iba pri prechode stránky DO stavu enabled,
-    takže zberač aj brána vedia odmietnuť capture zo zrevokovanej epizódy nahrádzajúci sa po re-enable."""
+    takže zberač aj brána vedia odmietnuť capture zo zrevokovanej epizódy nahrádzajúci sa po re-enable.
+    Zápis je read-modify-write surového súboru: nedotknuté stránky a neznáme polia ostávajú doslova. Starší
+    zapisovač (vydanie bez `generations`) pole zahodí – pamäť generácie nikdy nezníži a súbor hneď opraví."""
 
     def __init__(self, path: Path, clock: Callable[[], float] = time.time):
         self.path, self._clock = Path(path), clock
@@ -155,6 +157,7 @@ class SiteStates:
         self._gen: dict[str, int] = {}
         self._volatile: dict[str, dict] = {}    # odmietnutia, ktoré sa nepodarilo uložiť (platia do reštartu)
         self._bad_mtime: int | None = None
+        self._raw: dict = {"version": 1, "sites": {}}     # posledný platný obsah súboru (pre read-modify-write)
         try:
             self.reload(strict=True)
         except StatesCorrupt as e:
@@ -165,8 +168,8 @@ class SiteStates:
         try:
             mtime = self.path.stat().st_mtime_ns
         except FileNotFoundError:
-            self._sites, self._mtime = {}, None
-            self._gen = {}
+            # generácie ostávajú v pamäti: zmazaný súbor ich nesmie vrátiť na 0 (stale capture by prešiel)
+            self._sites, self._mtime, self._raw = {}, None, {"version": 1, "sites": {}}
             return
         if mtime == self._mtime:
             return
@@ -193,7 +196,17 @@ class SiteStates:
             for name, g in gens.items():                # len sa ignoruje (nová stránka by chybala tiež)
                 if isinstance(g, int) and not isinstance(g, bool) and g >= 0:
                     gen[str(name)] = g
-        self._sites, self._mtime, self._gen = sites, mtime, gen
+        lost = sorted(n for n, g in self._gen.items() if g > gen.get(n, 0))
+        for n in lost:
+            gen[n] = self._gen[n]
+        self._sites, self._mtime, self._gen, self._raw = sites, mtime, gen, data
+        if lost and not strict:     # strict = práve zapisujeme pod zámkom; zápis generácie aj tak uloží
+            log.warning("%s: generácie %s v súbore chýbajú alebo klesli (zapisoval starší nástroj?) – obnovujem",
+                        self.path, ", ".join(lost))
+            try:
+                self._rewrite(lambda sites, gens: True)
+            except (StatesCorrupt, OSError) as e:
+                log.error("%s: obnova generácií zlyhala (%s); platia aspoň v pamäti", self.path, e)
 
     def generation(self, site: str) -> int:
         """Aktuálna inkarnácia kolekcie stránky; nikdy neklesá (0 pre stránku bez záznamu)."""
@@ -234,19 +247,13 @@ class SiteStates:
         Pod zámkom sa súbor načíta striktne: poškodený súbor vyhodí `StatesCorrupt` a nič sa neprepíše."""
         if state not in STATES:
             raise ValueError(f"neznámy stav {state!r}")
-        import fcntl
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        owner = os.stat(self.path.parent)
-        with open(self.path.with_suffix(".lock"), "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._mtime = None
-            self.reload(strict=True)
+
+        def change(sites: dict, gens: dict) -> bool:
             # Rozhoduje stav v súbore (ten sa prepisuje), nie neuložený `hold` v pamäti: po oprave súboru sa tak
             # zopakované odmietnutie uloží bez reštartu brány.
-            if allowed_from is not None and (self._sites.get(site) or {}).get("state", ENABLED) not in tuple(allowed_from):
-                return False
-            sites = {k: dict(v) for k, v in self._sites.items()}
             prev_state = (self._sites.get(site) or {}).get("state", ENABLED)
+            if allowed_from is not None and prev_state not in tuple(allowed_from):
+                return False
             if state == ENABLED:
                 sites.pop(site, None)
             else:
@@ -254,13 +261,34 @@ class SiteStates:
             # Generácia rastie iba pri prechode DO enabled: počas nepovolenej epizódy capture neprejde
             # stavovou bránou a po re-enable sa pre-revoke položky odlíšia od novej inkarnácie. Počas
             # vypnutej epizódy je tak aktuálna generácia == generácia ukončenej kolekcie (korelácia stop ACK).
-            gens = dict(self._gen)
             if state == ENABLED and prev_state != ENABLED:
-                gens[site] = gens.get(site, 0) + 1
+                gens[site] = self._gen.get(site, 0) + 1
+            return True
+
+        if not self._rewrite(change):
+            return False
+        self._volatile.pop(site, None)
+        return True
+
+    def _rewrite(self, change: Callable[[dict, dict], bool]) -> bool:
+        """Read-modify-write pod flock: `change(sites, generations)` upraví surové kópie (False = nezapisovať)."""
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        owner = os.stat(self.path.parent)
+        with open(self.path.with_suffix(".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._mtime = None
+            self.reload(strict=True)
+            raw = self._raw
+            sites = dict(raw["sites"])
+            gens = raw.get("generations")
+            gens = {**(gens if isinstance(gens, dict) else {}), **self._gen}   # pamäť ≥ súbor (reload)
+            if not change(sites, gens):
+                return False
             tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
             try:
                 with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(json.dumps({"version": 1, "sites": sites, "generations": gens},
+                    f.write(json.dumps({**raw, "version": 1, "sites": sites, "generations": gens},
                                        ensure_ascii=False, indent=1))
                     f.flush()
                     os.fsync(f.fileno())
@@ -271,7 +299,6 @@ class SiteStates:
             except BaseException:
                 tmp.unlink(missing_ok=True)
                 raise
-            self._volatile.pop(site, None)
             self._mtime = None
             self.reload()
         return True

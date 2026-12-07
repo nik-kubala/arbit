@@ -51,8 +51,23 @@ units_of() {
     tipsport-live) echo "${P}xvfb@tipsport-live.service ${P}browser@tipsport-live.service ${P}tipsport-receiver.service" ;;
   esac
 }
+# Stav stránok mení kód vydania, ktoré spúšťa jednotka brány – nie vydanie tohto skriptu: staršie vydanie
+# nepozná novšie polia sites.json (6. 12. 2026 surebetctl z b15871d zahodil `generations`). Bez zisteného
+# vydania brány sa sites.json nemení ani nečíta (žiadny návrat k vlastnému vydaniu).
+gw_release() {
+  local rel
+  rel=$(systemctl show -p ExecStart --value "${P}gateway.service" 2>/dev/null \
+    | sed -n "s|.*path=\($ROOT/releases/[A-Za-z0-9][A-Za-z0-9._-]*\)/venv/bin/python ;.*|\1|p" | head -n 1)
+  [ -n "$rel" ] && [ -x "$rel/venv/bin/python" ] && [ -f "$rel/REVISION" ] \
+    || { echo "Nezistím vydanie brány z ExecStart ${P}gateway.service – stav stránok nemením." >&2; return 1; }
+  echo "$rel"
+}
 # cwd $LIB: config.py číta `.env` z aktuálneho adresára a /root používateľ služby nesmie čítať
-gw_cli() { (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$RELEASE" PYTHONDONTWRITEBYTECODE=1 "$PY" -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway"); }
+gw_cli() {
+  local rel; rel=$(gw_release) || return 1
+  (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$rel" PYTHONDONTWRITEBYTECODE=1 "$rel/venv/bin/python" \
+    -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway")
+}
 gw_state() { gw_cli list 2>/dev/null | awk -v s="$1" '$1==s {print $2}'; }
 
 # Jedna mutácia naraz: sources.conf → stav brány → jednotky → scanner-sources.env. Bez zámku by sa dve

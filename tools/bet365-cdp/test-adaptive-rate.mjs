@@ -158,4 +158,24 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   r3.setBackground(0);
   assert.equal(r3.snapshot().effective_rps, r3.current, 'bez pozadia pôvodné tempo');
 }
+// Explicitný aplikačný limit zdroja (Tipsport 429 API_RATE_LIMIT_REACHED): pauza podľa Retry-After,
+// naučený strop 80 % tempa pri limite, rast ho neprekročí, prežije reštart a po 2 h bez limitu sa uvoľní.
+{
+  const w = world('tipsport', {tipsport_initial_rps: 1, tipsport_adaptive_ceiling_rps: 1, tipsport_hard_max_rps: 3});
+  const lim = w.make();
+  assert.equal(lim.snapshot().learned_limit_rps, undefined, 'bez limitu žiadny naučený strop (ani kľúč)');
+  await window(lim, 300, true);
+  const before = lim.current;
+  assert.ok(before > 1, 'tlak na čerstvosť zdvihol tempo');
+  lim.rateLimited(t, 'discovery', 60);
+  assert.ok(lim.paused() && lim.snapshot().backoff_until >= t + 60, 'pauza najmenej podľa Retry-After');
+  assert.equal(lim.snapshot().learned_limit_rps, before * 0.8);
+  assert.ok(lim.current < before);
+  t = lim.snapshot().backoff_until + 1;
+  await window(lim, 1800, true);
+  assert.ok(lim.current > before * 0.75 && lim.current <= before * 0.8 + 1e-9, 'rast tempa končí na naučenom strope');
+  assert.equal(w.make().snapshot().learned_limit_rps, before * 0.8, 'naučený strop prežije reštart');
+  await window(lim, 7300, true);
+  assert.ok(lim.snapshot().learned_limit_rps > before * 0.8, 'po 2 h bez limitu sa strop pomaly uvoľní');
+}
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');
