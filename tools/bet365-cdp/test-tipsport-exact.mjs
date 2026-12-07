@@ -177,6 +177,20 @@ const verifyRow = (over = {}) => ({request_id: 'v1', fixture_id: '101', market_i
   assert.deepEqual(replies, [['v1', false, 'fixture_not_found']]);
 }
 
+// --- zápas medzitým LIVE: PREMATCH výber sa nepotvrdí, ale zápor príde hneď (nie detail každým krokom do lehoty) ---
+{
+  const live = {match: {...good.match, inLive: true}};
+  const w = world(path => /\/matches\/101/.test(path) ? live : 404);
+  const replies = [];
+  w.d.verifyResult = async (rid, ok, err) => { replies.push([rid, ok, err]); return true; };
+  const c = new TipsportCollector(w.d);
+  w.verify = {by_site: {tipsport: [verifyRow()]}};
+  await c.step();
+  await c.step();
+  assert.deepEqual(replies, [['v1', false, 'fixture_not_prematch']]);
+  assert.equal(w.calls.filter(x => /\/matches\/101/.test(x.path)).length, 1, 'po zápore už žiadny ďalší verify detail');
+}
+
 // --- knownTargets: presné ID len z požadovaného pohľadu ---
 {
   const viewData = {offerSuperSports: [{id: {superSportId: 20}, name: 'Hádzaná', tabs: [

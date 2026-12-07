@@ -279,7 +279,13 @@ export class TipsportCollector {
       const eventIds = [...new Set(rows.flatMap(r => r.marketIds))];
       if (!oppIds.length && !eventIds.length) continue;
       const scan = scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, this.d.now());
-      if (!scan.found) continue;
+      if (!scan.found) {
+        // bez verdiktu by verify lane opakoval detail každým krokom až do lehoty brány
+        if (scan.notPrematch) for (const row of rows) {
+          if (startedAt === null || startedAt >= row.registeredAt) out.negative.push({row, error: 'fixture_not_prematch'});
+        }
+        continue;
+      }
       out.fixtures.add(fixtureId);
       const ev = this.verifyReg.evaluate(scan, rows, this.d.now(), startedAt);
       out.confirmed.push(...ev.confirmed);

@@ -457,6 +457,7 @@ def _tipsport_body(body, mid: str | None = None):
     def fix(match):
         if isinstance(match, dict) and match.get("dateClosed"):
             match["dateClosed"] = when
+            match["inLive"] = False         # záznam detailu je z LIVE; PREMATCH overenie živý zápas nepotvrdí
 
     match = out.get("match")
     if isinstance(match, dict):
@@ -687,20 +688,26 @@ def run(args) -> int:
         _wait_port(insp_port, time.time() + 30, "Inspector")
         inspected = _check_inspector(f"http://127.0.0.1:{insp_port}", books, problems)
         scanned = _check_scanner(gw_base, sites, books, tmp, problems)
-        if ready.get("stake"):
-            batch = _http_json(gw_base + "/odds/v1/changes?bookmaker=Stake&source=prematch")
-            fid, mid, sid = next((f["id"], m["id"], s["id"]) for f in batch["fixtures"]
+        # C4: presný výber musí dostať nové potvrdenie cez /odds/v1/refresh → zberač → upload → store.
+        # Tipsport overuje detailom, preto len trh, ktorého štruktúru dal detail.
+        for site_name, book, source in (("stake", "Stake", "prematch"), ("tipsport", "TipsportSK", "prematch-cdp")):
+            if not ready.get(site_name):
+                continue
+            batch = _http_json(gw_base + f"/odds/v1/changes?bookmaker={book}&source={source}")
+            fid, mid, sid = next((f["id"], m["id"], sel["id"]) for f in batch["fixtures"]
                                  for m in f["markets"] if m.get("semantics") and m["status"] == "open"
-                                 for s in m["selections"] if s["status"] == "open" and s["price"])
-            req = {"bookmaker": "Stake", "fixture_id": fid, "market_ids": [mid], "selection_ids": [sid],
+                                 and (site_name != "tipsport" or (m.get("extra") or {}).get("structure_source") == "detail")
+                                 for sel in m["selections"] if sel["status"] == "open" and sel["price"])
+            req = {"bookmaker": book, "fixture_id": fid, "market_ids": [mid], "selection_ids": [sid],
                    "force_fresh": True, "deadline_ms": 20000}
             before = time.time()
             proof = _http_json(gw_base + "/odds/v1/refresh", timeout=22, body=req)
             detail = proof.get("markets", {}).get(mid, {})
             if not (proof["status"] == "refreshed" and proof["matched_requested_selections"]
                     and detail.get("confirmed_at", 0) >= before and detail.get("prices", {}).get(sid)):
-                problems.append(f"Stake: chýba nové potvrdenie presného výberu: {proof}")
-            print(f"· revalidácia Stake {fid}/{mid}/{sid}: {proof['status']}")
+                problems.append(f"{book}: chýba nové potvrdenie presného výberu: {proof}")
+            print(f"· revalidácia {book} {fid}/{mid}/{sid}: {proof['status']}")
+        if ready.get("stake"):
             with mock.lock:
                 timed = [(ts, path) for ts, h, _, path in mock.hits if h == SITE_HOSTS["stake"]
                          and (path.startswith("/background/") or path == "/_api/v1/graphql")]

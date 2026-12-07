@@ -195,7 +195,11 @@ export function scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, now
   if (kind === 'detail') {
     const scan = detailScan(data);
     if (!scan || scan.id !== String(fixtureId)) return out;
-    if (scan.srl || scan.postponed || scan.ended || data.match.inLive !== false || !future(data.match.dateClosed)) return out;
+    // Ten istý zápas, ale už nie PREMATCH: PREMATCH výber sa ním potvrdiť nedá (verdikt dá scanVerify).
+    if (scan.srl || scan.postponed || scan.ended || data.match.inLive !== false || !future(data.match.dateClosed)) {
+      out.notPrematch = true;
+      return out;
+    }
     out.found = true;
     out.authoritativeAbsence = scan.completeTables === true;   // čiastkový/tvarovo zlý detail nikdy neodstraňuje
     cells = scan.cells;

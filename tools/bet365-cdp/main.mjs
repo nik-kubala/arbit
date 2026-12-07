@@ -1043,7 +1043,7 @@ async function main() {
     const dc = doxx.collector;
     if (dc) say(`DOXXbet: požiadaviek ${dc.stat.ok} (zoznamy ${dc.stat.lists}, detaily ${dc.stat.details}) · zápasov ${dc.stat.events} · chyby ${dc.stat.fail + dc.stat.timeout}` +
       ` · tempo ${dc.rate.toFixed(1)}/s` + (dc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((dc.blockedUntil - now()) / 60)) + ' min' : '') + bg(dc));
-    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.ops.discovery.ok}, pohľady ${tc.ops.view.ok}, detaily ${tc.ops.detail.ok}, overenia ${tc.ops.verify.ok}) · chyby ${tc.stat.fail + tc.stat.timeout}` +
+    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.ops.discovery.ok}, pohľady ${tc.ops.view.ok}, detaily ${tc.ops.detail.ok}, overenia ${tc.verifyReg.stats.confirmed} ✓/${tc.verifyReg.stats.failed} ✗) · chyby ${tc.stat.fail + tc.stat.timeout}` +
       ` · tempo ${tc.rate.toFixed(2)}/s` + (tc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((tc.blockedUntil - now()) / 60)) + ' min' : '') + bg(tc));
     if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +
       ` · tempo ${c.rate.toFixed(1)}/s` + (c.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((c.blockedUntil - now()) / 60)) + ' min' : '') + bg(c));
