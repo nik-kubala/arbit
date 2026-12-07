@@ -289,6 +289,9 @@ class Batch:
     confirmed: tuple[tuple[str, float], ...] = ()
     coverage: Coverage | None = None
     schema: str = SCHEMA
+    # (zápas, trh, čas): potvrdenie jednotlivých trhov bez prenosu celého zápasu; len pre čitateľa,
+    # ktorý o ne požiada (`changes(..., market_level=True)`), inak ich store pošle ako celý zápas.
+    market_confirmed: tuple[tuple[str, str, float], ...] = ()
 
 def _squad_out(s) -> dict | None:
     """SquadClass -> JSON (tri dimenzie, každá hodnota alebo unknown)."""
@@ -390,15 +393,18 @@ def batch_problems(b: Batch) -> list[str]:
     if not isinstance(b.seq, int) or isinstance(b.seq, bool) or b.seq < 0:
         out.append("neplatné seq")
     if b.kind == SNAPSHOT:
-        if b.after is not None or b.removed or b.confirmed:
-            out.append("snapshot nesmie mať after/removed/confirmed")
+        if b.after is not None or b.removed or b.confirmed or b.market_confirmed:
+            out.append("snapshot nesmie mať after/removed/confirmed/market_confirmed")
     elif b.kind == DELTA:
         if not isinstance(b.after, int) or isinstance(b.after, bool) or not 0 <= b.after <= b.seq:
             out.append("delta bez platného after")
-        elif b.after == b.seq and (b.fixtures or b.removed or b.confirmed):
+        elif b.after == b.seq and (b.fixtures or b.removed or b.confirmed or b.market_confirmed):
             out.append("delta s after == seq nesmie niesť zmeny")
     else:
         out.append(f"neznámy druh dávky {b.kind!r}")
+    if any(not (isinstance(x, tuple) and len(x) == 3 and isinstance(x[0], str) and isinstance(x[1], str)
+                and _finite(x[2]) and x[2] > 0) for x in b.market_confirmed):
+        out.append("neplatné market_confirmed")
     if not _finite(b.at):
         out.append("chýba čas dávky")
     if not _finite(b.health.ttl) or b.health.ttl <= 0:
@@ -454,7 +460,8 @@ def _batch_out(b: Batch) -> dict:
                 "declared": dict(b.coverage.declared), "pending": dict(b.coverage.pending),
                 "complete": b.coverage.complete, "gaps": list(b.coverage.gaps)},
             "removed": list(b.removed),
-            "confirmed": [[i, t] for i, t in b.confirmed]}
+            "confirmed": [[i, t] for i, t in b.confirmed],
+            **({"market_confirmed": [list(x) for x in b.market_confirmed]} if b.market_confirmed else {})}
 
 
 def to_json(b: Batch) -> dict:
@@ -520,19 +527,23 @@ def from_json(d: Mapping, *, fixture_stream=None) -> Batch:
         raise ContractError("Batch: stream nesmie obsahovať fixtures v obálke")
     fixtures = d.get("fixtures", [])
     confirmed = d.get("confirmed", [])
-    if not isinstance(fixtures, list) or not isinstance(confirmed, list) or not isinstance(d.get("removed", []), list):
-        raise ContractError("Batch: fixtures/removed/confirmed musia byť zoznamy")
+    market_confirmed = d.get("market_confirmed", [])
+    if (not isinstance(fixtures, list) or not isinstance(confirmed, list) or not isinstance(market_confirmed, list)
+            or not isinstance(d.get("removed", []), list)):
+        raise ContractError("Batch: fixtures/removed/confirmed/market_confirmed musia byť zoznamy")
     try:
         pairs = tuple((str(i), float(t)) for i, t in confirmed)
+        triples = tuple((str(f), str(m), float(t)) for f, m, t in market_confirmed)
     except (TypeError, ValueError):
-        raise ContractError("Batch: neplatné confirmed") from None
+        raise ContractError("Batch: neplatné confirmed/market_confirmed") from None
     out = tuple(_fixture_in(f) for f in (fixtures if fixture_stream is None else fixture_stream))
     cov, health = d.get("coverage"), d.get("health")
     if not isinstance(health, Mapping) or (cov is not None and not isinstance(cov, Mapping)):
         raise ContractError("Batch: chýba health alebo neplatné coverage")
     return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(health.get("reasons", ()))),
                  coverage=None if cov is None else _pick(Coverage, cov, gaps=tuple(cov.get("gaps", ()))),
-                 fixtures=out, removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs)
+                 fixtures=out, removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs,
+                 market_confirmed=triples)
 
 
 def _as_map(val: Any) -> Mapping[str, Any] | None:

@@ -522,7 +522,7 @@ class Hub:
         try:
             path = "/odds/v1/changes"
             params = {"bookmaker": pair[0], "source": pair[1], "epoch": epoch or "",
-                      "after": "" if after is None else after}
+                      "after": "" if after is None else after, "mc": "1"}
             http = self._session()
             if isinstance(http, requests.Session):
                 headers = {TOKEN_HEADER: ep.token} if ep.token else {}

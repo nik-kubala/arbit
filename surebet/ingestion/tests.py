@@ -19,7 +19,7 @@ import requests
 from ..arbitrage import find_surebets
 from ..matcher import merge_sources
 from . import bridge, coverage, runtime, wire
-from .adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
+from .adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same, market_times
 from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, NOT_APPLICABLE, OPEN,
                        OVERTIME, RANGE,
                        REGULATION, SCHEMA, SNAPSHOT, SUSPENDED, TOTALS, WINNER, Batch, ContractError, Coverage,
@@ -627,6 +627,84 @@ def test_batch_builder() -> None:
     b = bb.build([Item.of(f2)], OK)
     assert b.kind == SNAPSHOT and b.seq == 5 and [f.id for f in b.fixtures] == ["f2"]
     assert Same((f1,), 1) == Same((f1,), 1) and Same((f1,), 1) != Same((replace(f1),), 1) != Same((f1,), 2)
+
+
+def test_market_confirmed() -> None:
+    """Potvrdenie jedného trhu bez celého zápasu (`market_confirmed`): builder ho pošle len adaptéru, ktorého
+    token časy trhov nezahŕňa; store posunie iba ten trh, starší alebo neznámy nič nemení; čitateľ s `mc=1`
+    dostane trojicu, starý čitateľ celý zápas; po prestávke zápas stráca spojitosť ako pri `confirmed`."""
+    clock = Clock(1000.0)
+    bb, gw = BatchBuilder("BookA", "prematch", clock), OddsStore(clock)
+
+    def fx(t1: float, t2: float, price: float = 2.1) -> Fixture:
+        return fix("f1", [winner3("m1", price, 3.4, 3.6, confirmed_at=t1, max_age=300.0),
+                          winner3("m2", 1.5, 4.0, 6.0, confirmed_at=t2, max_age=300.0)], max(t1, t2), max_age=300.0,
+                   start=4600.0)
+
+    def item(f: Fixture, markets=None) -> Item:     # token bez časov trhov (ako Tipsport CDP)
+        token = replace(f, confirmed_at=0.0, markets=tuple(replace(m, confirmed_at=0.0) for m in f.markets))
+        return Item(f.id, token, f.confirmed_at, lambda: f, markets or market_times(f))
+
+    cursors: dict[int, tuple[str, str]] = {}
+
+    def pull(reader: OddsStore, mc: bool) -> Batch:
+        epoch, after = cursors.get(id(reader), ("", ""))
+        query = {"bookmaker": "BookA", "source": "prematch", "epoch": epoch, "after": after, **({"mc": "1"} if mc else {})}
+        code, data = wire.respond(gw, wire.PREFIX + "changes", query)
+        b = from_json(json.loads(json.dumps(data)))
+        assert code == 200 and not batch_problems(b) and reader.apply(b).status == APPLIED, (code, data)
+        cursors[id(reader)] = (b.epoch, str(b.seq))
+        return b
+
+    def times(store: OddsStore) -> dict:
+        [f] = store.sources("BookA")[0].fixtures
+        return {m.id: m.confirmed_at for m in f.markets}
+
+    assert gw.apply(bb.build([item(fx(1000.0, 1000.0))], OK)).status == APPLIED
+    new, old = OddsStore(clock), OddsStore(clock)
+    assert pull(new, True).kind == pull(old, False).kind == SNAPSHOT
+    clock.t = 1020.0
+    b = bb.build([item(fx(1020.0, 1000.0))], OK)
+    assert (b.fixtures, b.confirmed, b.market_confirmed) == ((), (("f1", 1020.0),), (("f1", "m1", 1020.0),))
+    assert not batch_problems(b) and gw.apply(b).status == APPLIED and times(gw) == {"m1": 1020.0, "m2": 1000.0}
+    got = pull(new, True)
+    assert (got.fixtures, got.market_confirmed) == ((), (("f1", "m1", 1020.0),)) and times(new) == times(gw)
+    got = pull(old, False)
+    assert [f.id for f in got.fixtures] == ["f1"] and not got.market_confirmed and times(old) == times(gw)
+    # Oneskorený starší čas ani nič nové: žiadna zmena, seq stojí.
+    b = bb.build([item(fx(1010.0, 1000.0))], OK)
+    assert (b.fixtures, b.confirmed, b.market_confirmed, b.after) == ((), (), (), b.seq)
+    # Trh, ktorý čitateľ nepozná (rovnaký token, iné ID v časoch): radšej celý zápas než hádanie.
+    b = bb.build([item(fx(1020.0, 1000.0), (("m1", 1030.0), ("m9", 1030.0)))], OK)
+    assert [f.id for f in b.fixtures] == ["f1"] and not b.market_confirmed and gw.apply(b).status == APPLIED
+    # Zmena ceny = celý zápas aj pre nového čitateľa; staré trojice sa už neposielajú.
+    clock.t = 1030.0
+    b = bb.build([item(fx(1030.0, 1000.0, price=2.2))], OK)
+    assert [f.id for f in b.fixtures] == ["f1"] and not b.market_confirmed and gw.apply(b).status == APPLIED
+    got = pull(new, True)
+    assert [f.id for f in got.fixtures] == ["f1"] and not got.market_confirmed and times(new) == times(gw)
+    # Store priamo: starší a neznámy trh/zápas sa len spočítajú; validovaný stav ide do histórie Inspectora.
+    store, long = OddsStore(clock), Health(True, "ok", (), 1000.0)    # zdroj zostáva živý aj po prestávke kurzov
+    assert store.apply(snap([fx(1000.0, 1000.0)], 1000.0, health=long)).status == APPLIED
+    validated: dict = {}
+    b = delta(1030.0, 2, 1, health=long, market_confirmed=(("f1", "m1", 990.0), ("f1", "zz", 1030.0),
+                                                           ("f9", "m1", 1030.0), ("f1", "m2", 1030.0)))
+    assert store.apply(b, validated=validated).status == APPLIED and times(store) == {"m1": 1000.0, "m2": 1030.0}
+    counters = store.sources("BookA")[0].counters
+    assert (counters["market_confirmed"], counters["market_confirmed_stale"], counters["market_confirmed_unknown"]) \
+        == (1, 1, 2)
+    assert [m.confirmed_at for m in validated["f1"].markets] == [1000.0, 1030.0]
+    # Po prestávke (zápas aj trhy po max_age) potvrdenie trhu vráti zápas, ale ako nový vstup (removed + celý).
+    cursor = store.changes("BookA", "prematch").seq
+    clock.t = 1400.0
+    assert store.apply(delta(1400.0, 3, 2, health=long, market_confirmed=(("f1", "m1", 1400.0),))).status == APPLIED
+    got = store.changes("BookA", "prematch", store.id, cursor, market_level=True)
+    assert got.removed == ("f1",) and [f.id for f in got.fixtures] == ["f1"] and not got.market_confirmed
+    # Obálka: snímka ani prázdna delta (after == seq) ho nesmú niesť; čas musí byť konečný a kladný.
+    for bad in (snap([], 1.0, market_confirmed=(("f1", "m1", 1.0),)), delta(1.0, 1, 1, market_confirmed=(("f1", "m1", 1.0),)),
+                delta(1.0, 2, 1, market_confirmed=(("f1", "m1", float("nan")),)),
+                delta(1.0, 2, 1, market_confirmed=(("f1", 1.0),))):              # zlá arita = problém, nie výnimka
+        assert batch_problems(bad), bad
 
 
 # ---------------------------------------------------------------------------------------------- bridge
