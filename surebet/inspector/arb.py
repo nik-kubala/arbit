@@ -360,22 +360,37 @@ TIPSPORT_BOOK = "TipsportSK"
 REVIEW_EVENT_DEDUP = "ws3_match_audit|event_match|TipsportSK|prematch-cdp|fixture:{}"
 
 
-def _review_proposals(plan, native, known):
-    """Prelož diagnostické skupiny spoločného párovača. Žiadny zápis do registra identity."""
+def _review_cases(plan, native):
+    for mid, rivals in plan.alternatives.items():
+        if mid not in native or native[mid].identity_source != (TIPSPORT_BOOK, "prematch-cdp"):
+            continue
+        peers = sorted(p for p in rivals if p in native)
+        if peers:
+            digest = hashlib.sha256(json.dumps(peers).encode()).hexdigest()
+            key = REVIEW_EVENT_DEDUP.format(mid.partition(":")[2]) + "|alternatives:" + digest
+            yield key, mid, (mid, *peers), [rivals[p] for p in peers if rivals[p]], plan.outcomes.get(mid, "ambiguous:orientation")
     for members, pairs in plan.groups:
         tips = [mid for mid in members if mid in native and native[mid].identity_source == (TIPSPORT_BOOK, "prematch-cdp")]
         if len(tips) != 1 or any(mid not in native for mid in members):
             continue
         mid, = tips
+        yield REVIEW_EVENT_DEDUP.format(mid.partition(":")[2]), mid, members, pairs, None
+
+
+def _review_proposals(cases, native, known):
+    for key, mid, members, pairs, collision in cases:
+        if key in known:
+            continue
         event = native[mid]
         fid = mid.partition(":")[2]
-        key = REVIEW_EVENT_DEDUP.format(fid)
-        if not fid or key in known:
-            continue
         comparisons = [{"peer": p.b if p.a == mid else p.a, "orientation": p.orientation, "score": p.score,
                         "home_score": p.home, "away_score": p.away, "kickoff_delta_seconds": p.kickoff_seconds,
                         "support": p.support, "missing": p.missing} for p in pairs if mid in (p.a, p.b)]
-        if not comparisons:
+        if collision:
+            scored = {p["peer"] for p in comparisons}
+            comparisons.extend({"peer": peer, "orientation": "unknown", "score": None}
+                               for peer in members if peer != mid and peer not in scored)
+        if not fid or not comparisons:
             continue
         members_native = [{"member": k, "source": native[k].identity_source, "fixture_id": k.partition(":")[2],
                            "home": native[k].home, "away": native[k].away, "competition": native[k].league,
@@ -386,9 +401,11 @@ def _review_proposals(plan, native, known):
                    native_identifiers={"tipsport_fixture_id": fid, "members": members_native, "pairs": comparisons},
                    raw_labels={"home": event.home, "away": event.away},
                    alternative_candidates=[p["peer"] for p in comparisons],
-                   existing_evidence={"provenance": "inspector_lane_a_candidates", "verified": False},
-                   reason="Diagnostická zhoda bez overenej identity; skontrolovať zápas a orientáciu strán.",
-                   impact_score=min(p["score"] for p in comparisons))
+                   existing_evidence={"provenance": "inspector_lane_a_candidates", "verified": False,
+                                      **({"collision": collision} if collision else {})},
+                   reason=("Kolízia v párovaní. Alternatívy posúdiť samostatne; zhodu nemožno predpokladať."
+                           if collision else "Diagnostická zhoda bez overenej identity; skontrolovať zápas a orientáciu strán."),
+                   impact_score=min((p["score"] for p in comparisons if p["score"] is not None), default=0))
 
 
 class ArbSearch:
@@ -707,17 +724,16 @@ class ArbSearch:
         if self.review_queue is None or inp.now < self._next_identity_review:
             return
         plan, phase = comp.plans.get(False), inp.phases.get(False)
-        if not plan or not plan.groups or phase is None:
+        if not plan or not (plan.groups or plan.alternatives) or phase is None:
             return
         self._next_identity_review = inp.now + 60
         native = {ev.id: ev for events in phase.exports for ev in events}
-        keys = [REVIEW_EVENT_DEDUP.format(k.partition(":")[2]) for k, ev in native.items()
-                if ev.identity_source == (TIPSPORT_BOOK, "prematch-cdp")]
-        if not keys:
+        cases = list(_review_cases(plan, native))
+        if not cases:
             return
         try:
-            known = self.review_queue.existing_keys(keys)
-            for i, proposal in enumerate(_review_proposals(plan, native, known), 1):
+            known = self.review_queue.existing_keys([c[0] for c in cases])
+            for i, proposal in enumerate(_review_proposals(cases, native, known), 1):
                 self.review_queue.submit(now=inp.now, **proposal)
                 known.add(proposal["dedup_key"])
                 if i == 8:
