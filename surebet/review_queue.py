@@ -296,6 +296,16 @@ class ReviewQueue:
         finally:
             c.close()
 
+    def existing_keys(self, keys: list[str]) -> set[str]:
+        """Len kľúče aktuálnych zápasov; zahŕňa aj rozhodnuté návrhy."""
+        c = self._connect()
+        try:
+            rows = c.execute("SELECT dedup_key FROM review_proposal WHERE dedup_key IN "
+                             "(SELECT value FROM json_each(?))", (_json_compact(keys),))
+            return {r[0] for r in rows}
+        finally:
+            c.close()
+
     def audit_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
         c = self._connect()
         try:

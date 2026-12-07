@@ -105,9 +105,50 @@ def test_candidates_reach_threshold():
     assert not groups([a, b], witnesses=(event("B", "w2", "Chelsea", "Crystal Palace"),))[1].groups
 
 
+def test_review_routing_is_bounded_and_preserves_existing_items():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from ..review_queue import ReviewQueue
+    from .arb import ArbSearch
+
+    now = BASELINE_NOW
+    evidence = EvidenceSnapshot(now, True, (), frozenset())
+    books = ("TipsportSK", "FortunaSK")
+    sources = [[event_of(dict(book=book, source="prematch-cdp" if idx == 0 else "prematch",
+                              fixture=str(i), home="Telford", away="South Shields", league="National League",
+                              start=now + 7200 * (i + 1)), now) for i in range(10)] for idx, book in enumerate(books)]
+    plan = candidates(sources, evidence, resolve_verified(sources, evidence=evidence), {b: b for b in books}, now)
+    assert len(plan.groups) == 10
+    inp = SimpleNamespace(now=now, phases={False: SimpleNamespace(exports=sources)})
+    comp = SimpleNamespace(plans={False: plan})
+    with TemporaryDirectory() as tmp:
+        queue = ReviewQueue(Path(tmp) / "queue.sqlite3")
+        route = SimpleNamespace(review_queue=queue, _next_identity_review=0.0)
+        ArbSearch._route_tipsport_review(route, comp, inp)
+        first = queue.list_proposals()
+        assert len(first) == 8, len(first)
+        assert all(p["bookmaker"] == "TipsportSK" and p["source"] == "prematch-cdp"
+                   and p["status"] == "pending" and p["native_identifiers"]["pairs"] for p in first)
+        import sqlite3
+        with sqlite3.connect(Path(tmp) / "queue.sqlite3") as db:
+            db.execute("UPDATE review_proposal SET status='rejected',decision_revision=2 WHERE proposal_id=?",
+                       (first[0]["proposal_id"],))
+        inp.now += 1
+        ArbSearch._route_tipsport_review(route, comp, inp)
+        assert len(queue.list_proposals()) == 8
+        inp.now += 60
+        ArbSearch._route_tipsport_review(route, comp, inp)
+        final = queue.list_proposals()
+        assert len(final) == 10 and all(p["observation_count"] == 1 for p in final)
+        reviewed, = [p for p in final if p["proposal_id"] == first[0]["proposal_id"]]
+        assert (reviewed["status"], reviewed["decision_revision"]) == ("rejected", 2)
+
+
 def run():
     test_identity_graph()
     test_candidates_reach_threshold()
+    test_review_routing_is_bounded_and_preserves_existing_items()
 
 
 if __name__ == "__main__":
