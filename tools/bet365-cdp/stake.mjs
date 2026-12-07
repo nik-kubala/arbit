@@ -8,7 +8,8 @@
 //      skupiny) so statusmi [active, suspended, deactivated]; natívne id/slug/status/špecifikátory/extId sa nestracajú,
 //   3. jeden rozpočet: všetky požiadavky (objavovanie, prechody turnajov, verify) cez jeden AdaptiveRate; worker pool
 //      len prekrýva RTT, nikdy nenásobí tempo; HTTP stránky v produkcii čaká na ten istý permit pred odoslaním,
-//   4. background garantovane dostane podiel výberu (rezerva z konfigurácie) aj pri trvalom prítoku kandidátov,
+//   4. background garantovane dostane podiel výberu (rezerva z konfigurácie) aj pri trvalom prítoku kandidátov;
+//      objavovanie je naopak ohraničené dávkami (1 šport + pauza úmerná trvaniu), takže nikdy nevyhladoví ceny
 //   5. verify: cielený dotaz slugFixture(fixture:) – tvar dokladuje Mirov compare.js – striktne len pre známy zápas
 //      z katalógu; pri anomálii (force_fresh) nikdy fresh_enough; výsledok je vždy aditívny detail (bez autority
 //      odstránenia peerov), presné natívne ID nesie upload, nie textové porovnanie cien,
@@ -118,6 +119,9 @@ export function validRow(f) {
 const isoMs = v => Date.parse(v);
 // Fast layer (C5 `fast_layer / overlap_high`): vlastný cielený detail pre preukázateľne prekrytú udalosť.
 const FAST_LAYER_SEC = 30;
+// Detail, ktorý cieľ nepotvrdil (zápas je live/suspend/mimo prematch), sa neopakuje skôr – inak by fast
+// vrstva slučkovala na mŕtvom zápase, kým ho overlap signál nezahodí. Úspech pauzu zruší.
+const FAST_RETRY_SEC = 60;
 const MKEEP = 400;                  // strop držaných trhov na zápas (dôkaz používa len čerstvé pozorovania)
 // Natívne id ako Python `ext_id`: konečné číslo alebo neprázdny text; inak null.
 const extIdVal = v => (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v !== '') ? v : null;
@@ -329,6 +333,8 @@ export class StakeCollector {
   }
   discoveryNeed(now) {
     if (this.busy.has('discovery')) return false;
+    // Medzera medzi dávkami objavovania: prechody turnajov (ceny) sa vždy dostanú k rozpočtu.
+    if (now < (this.discNext || 0)) return false;
     if (!this.lastProbe || now - this.lastProbe >= this.discSec) return true;
     for (const s of this.sportList()) if (now - ((this.sports.get(s) || {}).at || 0) >= this.discSec) return true;
     return false;
@@ -387,6 +393,7 @@ export class StakeCollector {
           passAt: prev ? prev.passAt : 0, passStarted: prev ? prev.passStarted : 0,
           pagesDone: prev ? prev.pagesDone : 0, lastEnd: prev ? prev.lastEnd : '',
           evalCache: prev ? prev.evalCache : null,
+          passFail: prev ? (prev.passFail || 0) : 0, passFailAt: prev ? (prev.passFailAt || 0) : 0,
         });
       }
       if (!capHit) break;
@@ -410,14 +417,31 @@ export class StakeCollector {
     return true;
   }
   async discovery() {
+    // Objavovanie je ohraničená dávka: najviac esport sonda + JEDEN meškajúci šport, potom povinná
+    // medzera (`discNext`). Dávka nikdy nezaberie rozpočet na celé minúty – ceny turnajov sa plánujú
+    // medzi dávkami – a opakované zlyhanie objavovania sa nereťazí v každom kole slučky.
     this.lanes.discovery++;
-    await this.probeSports();
-    const now = this.d.now();
+    const n0 = this.d.now();
+    if (!this.lastProbe || n0 - this.lastProbe >= this.discSec) await this.probeSports();
+    // Spravodlivá rotácia: vždy splatný šport s najstarším POKUSOM (nie úspechom). Trvalé zlyhanie
+    // prvého športu tak nevie uviaznuť chvost – každý pokus posunie šport na koniec radu.
+    let pick = null, oldest = Infinity;
     for (const sport of this.sportList()) {
-      if (this.blocked()) return;
-      if (now - ((this.sports.get(sport) || {}).at || 0) < this.discSec && this.sports.get(sport)) continue;
-      await this.discover(sport);
+      const entry = this.sports.get(sport);
+      if (entry && n0 - (entry.at || 0) < this.discSec) continue;
+      const a = entry ? (entry.attemptAt || 0) : 0;
+      if (a < oldest) { oldest = a; pick = sport; }
     }
+    if (pick && !this.blocked()) {
+      const entry = this.sports.get(pick) || {at: 0, esport: false};
+      if (!this.sports.has(pick)) this.sports.set(pick, entry);
+      entry.attemptAt = this.d.now();                       // pokus, nie úspech: rotácia platí aj pri chybe
+      await this.discover(pick);
+    }
+    const end = this.d.now();
+    // Medzera rastie s trvaním dávky (viac strán = dlhšia pauza): objavovanie zostane menšinovým
+    // podielom rozpočtu a prechody turnajov sa medzi dávky vždy dostanú.
+    this.discNext = end + Math.max(3, 2 * (end - n0));
   }
 
   // --- plánovanie ---
@@ -437,12 +461,22 @@ export class StakeCollector {
   // Prepočet cieľa/váhy turnaja najviac raz za GOAL_CACHE_SEC – overlap sa mení zvolna, horizonty tiež.
   evalTour(key, now, overlap) {
     const t = this.tours.get(key);
-    if (!t) return {goal: HORIZON_GOALS.unmatched_bg, weight: 1, minStart: null, background: true};
+    if (!t) return {goal: HORIZON_GOALS.unmatched_bg, weight: 1, minStart: null, background: true, yieldW: 1};
     if (t.evalCache && now - t.evalCache.at < GOAL_CACHE_SEC) return t.evalCache;
     let best = Infinity, weight = 1, minStart = null, background = true;
+    // Odhad výťažnosti z posledných vlastných pozorovaní: použiteľné natívne trhy na stránku turnaja.
+    // Bez akéhokoľvek pozorovania neutrálne 1.0; staré pozorovania (> 3× TTL) sa nerátajú, takže turnaj,
+    // ktorý sa nedá potvrdiť, si vysoký faktor neudrží a nikdy nemonopolizuje výber.
+    let yieldSum = 0, yieldObs = 0;
     for (const id of this.tourFx.get(key) || []) {
       const fx = this.fxIndex.get(id);
       if (!fx) continue;
+      // Začatý (live) zápas je pre prematch mŕtvy: nesmie tvoriť cieľ, váhu ani horizont turnaja,
+      // inak by sa rozpočet pálil na udalostiach, ktoré už nemajú prematch hodnotu.
+      if (fx.start !== null && fx.start <= now) continue;
+      if (typeof fx.useful === 'number' && fx.at && now - fx.at <= 3 * this.candidateTtlSec) {
+        yieldSum += fx.useful; yieldObs++;
+      }
       const horizon = (fx.start ?? Infinity) - now;
       let base = horizon <= 3600 ? HORIZON_GOALS.lt_1h : horizon <= 21600 ? HORIZON_GOALS.h1_6
         : horizon <= 86400 ? HORIZON_GOALS.h6_24 : HORIZON_GOALS.gt_24h;
@@ -463,13 +497,20 @@ export class StakeCollector {
       if (base < best) best = base;
       if (fx.start !== null && (minStart === null || fx.start < minStart)) minStart = fx.start;
     }
-    const out = {at: now, goal: Number.isFinite(best) ? best : HORIZON_GOALS.unmatched_bg, weight, minStart, background};
+    const pages = Math.max(1, t.pagesDone || 1);
+    const yieldW = !yieldObs ? 1 : Math.min(1.5, Math.max(0.7, 1 + (yieldSum / pages - 16) / 160));
+    const out = {at: now, goal: Number.isFinite(best) ? best : HORIZON_GOALS.unmatched_bg, weight, minStart, background, yieldW};
     t.evalCache = out;
     return out;
   }
   // Vyberie ďalšiu prácu: splatná discovery > prechody turnajov. Medzi prechodmi je background podiel
   // vynútený kĺzavým oknom: ak podiel background výberov klesne pod rezervu, vyhrá najstarší background;
   // inak najvyššie skóre (meškanie/cieľ × overlap váha × horizont). Garantuje prekrytie aj hladovací scenár.
+  // Odstup po zlyhaní prvej stránky turnaja: rastúci (5 s → 10 → 20 → …), ohraničený 60 s. Vzťahuje sa
+  // na každý výber prechodu turnaja – aj na konverziu fast detailu na prechod – nie len na skórovanie.
+  passCooledDown(t, now) {
+    return (t.passFail || 0) > 0 && now - (t.passFailAt || 0) < Math.min(60, 5 * 2 ** (t.passFail - 1));
+  }
   pickJob(now) {
     if (this.discoveryNeed(now)) return {kind: 'discovery'};
     const overlap = overlapSnapshot(this.d.plan(), 'stake');
@@ -481,13 +522,16 @@ export class StakeCollector {
       const age = last ? now - last : Infinity;
       const effAge = last ? age : 1e9;                 // nikdy neprejdený turnaj = najviac mešká
       if (last && now - last < RETRY_SEC) continue;
+      // Odstup po zlyhaní prvej stránky (žiadna použiteľná stránka): rastúci, ohraničený 60 s –
+      // pretrvávajúci mŕtvy turnaj nemôže vyhladovať ostatné, ale nikdy sa nevykazuje navždy.
+      if (this.passCooledDown(t, now)) continue;
       const due = !last || effAge >= Math.min(ev.goal, this.candidateTtlSec);
       if (!due) continue;
       if (last && effAge > ev.goal) missed++;
       if (ev.background && effAge > oldestBgAge) { oldestBgAge = effAge; oldestBg = key; }
       const horizon = ev.minStart !== null ? ev.minStart - now : null;
       const horizonW = horizon !== null && horizon >= 0 ? (horizon <= 1800 ? 1.6 : horizon <= 7200 ? 1.25 : 1) : 1;
-      const sc = ev.weight * (1 + effAge / Math.max(1, ev.goal)) * horizonW;
+      const sc = ev.weight * (1 + effAge / Math.max(1, ev.goal)) * horizonW * (ev.yieldW || 1);
       if (sc > bestScore) { bestScore = sc; best = key; }
     }
     this.missedNow = missed;
@@ -506,6 +550,13 @@ export class StakeCollector {
         for (const id of ids) {
           const fx = this.fxIndex.get(String(id));
           if (!fx || this.busy.has('detail:' + id)) continue;
+          // Turnaj zápasu sa práve prechádza: stránky potvrdia trhy samy, fast detail by bola duplicitná práca.
+          if (this.busy.has('pass:' + fx.key)) continue;
+          // Detail, ktorý cieľ nepotvrdil (zápas je live/mimo prematch), má povinnú pauzu: bez nej by
+          // fast vrstva páľovala rozpočet v opakujúcej sa slučke na udalosti, ktorá sa nezmení.
+          if (fx.fastFailAt && now - fx.fastFailAt < FAST_RETRY_SEC) continue;
+          // Začatý zápas nemá prematch význam: žiadny detail, ani keď overlap signál mešká za koncom zápasu.
+          if (fx.start !== null && fx.start <= now) continue;
           const tier = this.tierOf(overlap, id, fx);
           if (tier !== 'active_arb' && tier !== 'high_overlap') continue;
           const age = now - (fx.at || 0);
@@ -514,11 +565,30 @@ export class StakeCollector {
       }
       const pick = this.fastPick;
       if (pick && pick.age >= FAST_LAYER_SEC && !this.busy.has('detail:' + pick.id)
+          && !this.busy.has('pass:' + pick.key)
+          && !(this.fxIndex.get(pick.id)?.start !== null && this.fxIndex.get(pick.id)?.start <= now)
+          && (!this.fxIndex.get(pick.id)?.fastFailAt || now - this.fxIndex.get(pick.id).fastFailAt >= FAST_RETRY_SEC)
           && now - (this.fxIndex.get(pick.id)?.at || 0) >= FAST_LAYER_SEC) fast = {id: pick.id, key: pick.key};
+    }
+    // Fast detail vlastného turnaja je duplicitný, keď je turnaj splatný, jednostránkový a viaczápasový:
+    // prechod stojí rovnako (1 požiadavka), ale potvrdí viac trhov naraz. Viacstránkový alebo
+    // jednozápasový turnaj zostáva pri cielenom detaile. Explicitná revalidácia (verify) sa nikdy nemení.
+    let preferPass = false;
+    if (fast) {
+      const t = this.tours.get(fast.key);
+      if (t) {
+        const ev = this.evalTour(fast.key, now, overlap);
+        const size = this.tourFx.get(fast.key)?.size || 0;
+        const last = t.passAt || 0;
+        const effAge = last ? now - last : 1e9;
+        const due = !last || effAge >= Math.min(ev.goal, this.candidateTtlSec);
+        if ((t.pagesDone || 0) === 1 && size >= 2 && due && !this.passCooledDown(t, now)) preferPass = true;
+      }
     }
     if (!best && !oldestBg && !fast) return null;
     let job;
     if (needBg) job = {kind: 'pass', key: oldestBg, lane: 'background'};
+    else if (preferPass) job = {kind: 'pass', key: fast.key, lane: 'refresh'};
     else if (fast) job = {kind: 'detail', id: fast.id, key: fast.key, lane: 'fast'};
     else if (best) job = {kind: 'pass', key: best, lane: 'refresh'};
     else job = {kind: 'pass', key: oldestBg, lane: 'background'};
@@ -591,6 +661,7 @@ export class StakeCollector {
     }
     if (whole && pageCount) {
       t.passAt = this.d.now(); t.pagesDone = pageCount; t.lastEnd = 'done';
+      t.passFail = 0; t.passFailAt = 0;                        // úspech zruší odstup po zlyhaniach
       this.stat.passes++;
       this.gaps.delete('pass_capped:' + key);
     } else if (pageCount) {
@@ -599,6 +670,12 @@ export class StakeCollector {
       this.stat.passes_capped++;
       t.passAt = Math.max(t.passAt || 0, n0); t.lastEnd = this.blocked() ? 'blocked' : 'cap';
       if (!this.blocked()) this.gaps.add('pass_capped:' + key);
+    } else if (!this.blocked()) {
+      // Ani jedna použiteľná stránka (chyba prvej stránky, neznámy turnaj, chýbajúci fixtureList):
+      // rastúci odstup pred ďalším pokusom – pretrvávajúce zlyhanie nemôže vyhladovať ostatné turnaje.
+      // Zákaz (blocked) sa nepočíta: je to vlastnosť zdroja, nie turnaja.
+      t.passFail = (t.passFail || 0) + 1;
+      t.passFailAt = this.d.now();
     }
     return pageCount > 0;
   }
@@ -610,7 +687,16 @@ export class StakeCollector {
   observeRow(entry, row, at) {
     if (!entry) return;
     const mk = entry.mk || (entry.mk = new Map());
-    for (const [key, rec] of rowMarkets(row, at)) {
+    const rows = rowMarkets(row, at);
+    // Odhad výťažnosti pre plánovanie: počet otvorených trhov s aspoň jedným aktívnym výberom s platnou
+    // cenou v TOMTO pozorovaní (rozporné inštancie sa nerátajú – nie sú použiteľný dôkaz).
+    let useful = 0;
+    for (const rec of rows.values()) {
+      if (rec.conflict || rec.status !== 'active') continue;
+      for (const s of rec.sels.values()) if (s.active && Number(s.odds) > 1) { useful++; break; }
+    }
+    entry.useful = useful;
+    for (const [key, rec] of rows) {
       const prev = mk.get(key);
       if (prev && prev.at > at) continue;                       // staršie pozorovanie neprepíše novšie
       // Tá istá natívna inštancia v JEDNEJ odpovedi s iným stavom/šablónou/výbermi je rozpor: žiadna
@@ -825,7 +911,12 @@ export class StakeCollector {
         if (found) this.submit('detail:' + job.id, 'refresh', 10, async () => {
           if (this.blocked()) return null;
           this.stat.fast++;
-          return this.execDetail({id: job.id, ...found});
+          const r = await this.execDetail({id: job.id, ...found});
+          // Pauza sa viaže na kanonický záznam katalógu: nepotvrdený detail (žiadne vlastné pozorovanie,
+          // napr. zápas už je live) oddiali ďalší pokus; úspech pauzu zruší.
+          const live = this.fxIndex.get(job.id);
+          if (live) { if (r) delete live.fastFailAt; else live.fastFailAt = this.d.now(); }
+          return r;
         });
         continue;
       }

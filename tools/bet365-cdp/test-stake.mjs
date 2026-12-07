@@ -723,4 +723,381 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   assert.ok(w.calls.some(x => isDetail(x.query)), 'detail sa stihol vykonať');
 }
 
+// --- 36. Objavovanie je dávka po JEDNOM športe s pauzou: nikdy nevyhladoví prechody turnajov
+{
+  const sports = ['soccer', 'tennis', 'ice-hockey'];
+  const w = world((q) => (isDisc(q) ? discPage([trow('cat', 'x')]) : null), {stake_sports: sports});
+  const c = new StakeCollector(w.d);
+  await c.discovery();
+  const afterFirst = [...c.tours.keys()];
+  assert.equal(afterFirst.length, 1, 'jediný šport v jednej dávke objavovania: ' + JSON.stringify(afterFirst));
+  assert.equal(afterFirst[0].split('|')[0], 'soccer', 'prvý šport v poradí inventára');
+  assert.equal(c.discoveryNeed(w.t), false, 'po dávke objavovania platí medzera (nesmie reťaziť v rade)');
+  const jobDuring = c.pickJob(w.t);
+  assert.notEqual(jobDuring && jobDuring.kind, 'discovery', 'počas medzery sa discovery nevyberie');
+  // medzera je ohraničená (žiadne hladovanie objavovania) a zvyšné športy sa objavia v oddelených dávkach
+  let jobs = 1, guard = 0;
+  while (!sports.every(s => [...c.tours.keys()].some(k => k.startsWith(s + '|'))) && guard++ < 400) {
+    w.t += 1;
+    if (c.discoveryNeed(w.t)) { await c.discovery(); jobs++; }
+  }
+  for (const s of sports) assert.ok([...c.tours.keys()].some(k => k.startsWith(s + '|')), 'objavený aj ' + s);
+  assert.equal(jobs, 3, 'tri športy = tri oddelené dávky objavovania: ' + jobs);
+  assert.ok(w.t - 5000 < c.discSec / 2, 'celé objavenie stihne zlomok periódy: ' + (w.t - 5000));
+  // splatná práca turnaja vyhrá počas medzery: prechod sa naplánuje aj keď discovery mešká
+  const w2 = world((q) => (isDisc(q) ? discPage([trow('cat', 'x')]) : null), {stake_sports: ['soccer', 'tennis']});
+  const c2 = new StakeCollector(w2.d);
+  await c2.discovery();
+  const job = c2.pickJob(w2.t);
+  assert.equal(job && job.kind, 'pass', 'počas medzery objavovania beží prechod turnaja, nie čakanie');
+}
+
+// --- 37. Začatý (live) zápas nikdy netvorí prematch cieľ turnaja: bez neho spadne do pozadia
+{
+  const w = world(() => null, {stake_disc_sec: 1e9});
+  const c = new StakeCollector(w.d);
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false,
+    fixtures: {'1000001': {bookmaker_count: 2, identity_provenance: 'verified_registry'}}}}};
+  seed(c, w, ['soccer|cat/t']);
+  const overlap = overlapSnapshot(w.plan, 'stake');
+  c.tourFx.set('soccer|cat/t', new Set(['1000001']));
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: w.t - 600, at: 1000});
+  let ev = c.evalTour('soccer|cat/t', w.t, overlap);
+  assert.equal(ev.background, true, 'prekrytý, ale už začatý zápas nesmie zrýchľovať prematch zber');
+  assert.equal(ev.minStart, null, 'začatý zápas netvorí horizont turnaja');
+  c.tours.get('soccer|cat/t').evalCache = null;
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: w.t + 1800, at: 1000});
+  ev = c.evalTour('soccer|cat/t', w.t, overlap);
+  assert.equal(ev.background, false, 'nezačatý prekrytý zápas zrýchľuje zber');
+  assert.equal(ev.minStart, w.t + 1800);
+  // zmiešaný turnaj: horizont a cieľ počíta len nezačatý zápas
+  c.tours.get('soccer|cat/t').evalCache = null;
+  c.tourFx.set('soccer|cat/t', new Set(['1000001', '1000002']));
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: w.t - 600, at: 1000});
+  c.fxIndex.set('1000002', {slug: 'a-b-2', key: 'soccer|cat/t', start: w.t + 5400, at: 1000});
+  ev = c.evalTour('soccer|cat/t', w.t, overlap);
+  assert.equal(ev.minStart, w.t + 5400, 'minStart berie len nezačaté zápasy');
+  // boost začatého zápasu taktiež nezrýchľuje (prematch je pre neho mŕtvy)
+  c.tours.get('soccer|cat/t').evalCache = null;
+  const boosted = overlapSnapshot({at: 5000, disabled: [], boost: {stake: ['1000001']}}, 'stake');
+  c.fxIndex.set('1000002', {slug: 'a-b-2', key: 'soccer|cat/t', start: w.t - 60, at: 1000});
+  ev = c.evalTour('soccer|cat/t', w.t, boosted);
+  assert.equal(ev.background, true, 'boost na začatý zápas nepatri do prematch plánovania');
+}
+
+// --- 38. Fast lane detail, ktorý cieľ nepotvrdí (live/mŕtvy zápas), má ohraničené opakovanie – žiadna slučka
+{
+  const dead = fixture(1, true, {id: 1000001, slug: 'a-b-1', status: 'live'});
+  const w = world((q) => (isDetail(q) ? {data: {slugFixture: dead}} : null), {stake_disc_sec: 1e9});
+  const c = new StakeCollector(w.d);
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
+  c.lastProbe = w.t;
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: null, at: 1000});
+  const job = c.pickJob(w.t);
+  assert.deepEqual([job.kind, job.id], ['detail', '1000001'], 'prekrytý starý zápas dostane fast detail');
+  await c.schedule();
+  for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c.stat.fast, 1, 'detail sa vykonal');
+  assert.equal(w.calls.filter(x => isDetail(x.query)).length, 1, 'presne jedna požiadavka detailu');
+  w.t += 31;                                            // starší než prah fast vrstvy (30 s), live stále
+  const again = c.pickJob(w.t);
+  assert.notEqual(again && again.kind, 'detail', 'detail, ktorý cieľ nepotvrdil, sa nesmie reťaziť hneď znova');
+  // po ohraničenej pauze sa skúša znova (zápas sa mohol vrátiť medzi prematch)
+  w.t += 60;
+  const later = c.pickJob(w.t);
+  assert.deepEqual(later && [later.kind, later.id], ['detail', '1000001'], 'po pauze je opakovanie povolené');
+  // úspešný detail pauzu zruší
+  const entry = c.fxIndex.get('1000001');
+  w.d.evalAsync = async expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    w.calls.push({query: body.query, vars: body.variables, t: w.t});
+    if (isDetail(body.query)) return JSON.stringify({s: 200, t: JSON.stringify({data: {slugFixture: fixture(1, true, {id: 1000001, slug: 'a-b-1'})}})});
+    return JSON.stringify({s: 0, e: 'boom'});
+  };
+  await c.schedule();
+  for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r));
+  assert.equal(entry.fastFailAt ?? 0, 0, 'úspešný detail zruší backoff');
+}
+
+// --- 39. Spravodlivá rotácia objavovania: trvalé zlyhanie prvého športu nezablokuje chvost,
+// ani pri pomalom tempe 0.25/s (operátorský strop); prechody sa vkladajú medzi dávky a zlyhanie sa skúša znova
+{
+  const sports = ['soccer', ...Array.from({length: 20}, (_, i) => 'sport' + String(i).padStart(2, '0'))];
+  const w = world((q, v) => {
+    if (/sportList/.test(q)) return {data: {sportList: sports.slice(1).map(slug => ({slug}))}};   // chvost objavuje sonda
+    if (isDisc(q)) {
+      if (v && v.sport === 'soccer') return {data: {slugSport: null}};     // soccer trvale zlyháva
+      // dve stránky na šport (plná + chvost): viacpožiadavkové objavovanie ako v produkcii, čas cyklu
+      // presiahne periódu – bez spravodlivej rotácie by sa chvost nikdy nedostal na rad
+      const full = Array.from({length: DISC_LIMIT}, (_, i) => trow('cat', 'x' + i));
+      return discPage((v.offset || 0) === 0 ? full : [trow('cat', 'tail')]);
+    }
+    return null;
+  }, {stake_sports: sports, stake_hard_max_rps: 0.25, stake_initial_rps: 0.25, stake_disc_sec: 120});
+  const c = new StakeCollector(w.d);
+  assert.equal(c.rate, 0.25, 'operátorský strop 0.25/s platí (inak je test zavádzajúci): ' + c.rate);
+  assert.equal(c.discSec, 120);
+  const failCalls = () => w.calls.filter(x => isDisc(x.query) && x.vars && x.vars.sport === 'soccer').length;
+  const discSeq = () => w.calls.filter(x => isDisc(x.query) && !/sportList/.test(x.query)).map(x => x.vars.sport);
+  let passJobs = 0, guard = 0;
+  const okDone = () => sports.slice(1).every(s => [...c.tours.keys()].some(k => k.startsWith(s + '|')));
+  while (!okDone() && guard++ < 6000) {
+    w.t += 0.5;
+    if (c.discoveryNeed(w.t) && !c.busy.has('discovery')) { await c.discovery(); continue; }
+    const job = c.pickJob(w.t);
+    if (job && job.kind === 'pass') passJobs++;
+  }
+  assert.ok(okDone(), 'všetkých 20 fungujúcich športov sa objaví napriek trvalému zlyhaniu prvého');
+  const seq = discSeq();
+  assert.equal(seq[0], 'soccer', 'prvý pokus patrí prvému športu inventára');
+  assert.ok(new Set(seq.slice(0, 8)).size >= 4, 'pokusy rotujú medzi športmi, nie len prvý: ' + seq.slice(0, 8).join(','));
+  const elapsed = w.t - 5000;
+  assert.ok(elapsed > c.discSec, 'cyklus 21 športov na 0.25/s je dlhší než perióda – chvost by bez rotácie zahynul: ' + elapsed);
+  assert.ok(elapsed < 4 * c.discSec, 'objavenie je ohraničené (žiadne hladovanie objavovania): ' + elapsed);
+  assert.ok(passJobs > 0, 'prechody turnajov sa plánovali medzi dávkami objavovania: ' + passJobs);
+  // zlyhávajúci šport sa nevzdáva: po rotácii chvostu prichádza na rad znova
+  const before = failCalls();
+  guard = 0;
+  while (failCalls() === before && guard++ < 6000) {
+    w.t += 0.5;
+    if (c.discoveryNeed(w.t) && !c.busy.has('discovery')) await c.discovery();
+  }
+  assert.ok(failCalls() > before, 'zlyhávajúci šport sa po kole skúša znova (nie sa vzdáva, ani netíško)');
+}
+
+// --- 40. Fast vrstva nikdy nežiada detail začatého zápasu (prematch je mŕtvy, signál mešká)
+{
+  const w = world((q) => (isDetail(q) ? {data: {slugFixture: fixture(1, true, {id: 1000001, slug: 'a-b-1'})}} : null), {stake_disc_sec: 1e9});
+  const c = new StakeCollector(w.d);
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}},
+    boost: {stake: ['1000001']}};
+  c.lastProbe = w.t;
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: w.t - 10, at: 1000});
+  const job = c.pickJob(w.t);
+  assert.notEqual(job && job.kind, 'detail', 'začatý zápas nedostane fast detail ani pri booste');
+  w.t += 40;
+  assert.equal(c.pickJob(w.t), null, 'žiadna práca: jediný signál je mŕtvy zápas');
+  assert.equal(w.calls.filter(x => isDetail(x.query)).length, 0, 'ani jedna požiadavka detailu');
+}
+
+// Výber s n otvorenými natívnymi trhmi (aktívny výber s cenou > 1) pre testy výťažnosti.
+const richFixture = (i, markets, opts = {}) => {
+  const f = fixture(i, false, opts);
+  f.group = [{name: 'main', templates: [{extId: '1', name: 'T', markets: Array.from({length: markets}, (_, k) => ({
+    extId: String(k + 1), specifiers: '', status: 'active',
+    outcomes: [{extId: String(1000 + k), odds: 2 + k / 10, active: true}]}))}]}];
+  return f;
+};
+
+// --- 41. Váha výťažnosti: pri zhode meškania vyhrá turnaj s viac potvrditeľnými trhmi na stránku;
+// odhad je ohraničený, neznáme sú neutrálne a nikdy neprebijú splatnosť (TTL) ani neprejdený turnaj
+{
+  const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false,
+    fixtures: {'1000001': {bookmaker_count: 2, identity_provenance: 'verified_registry'},
+      '1000002': {bookmaker_count: 2, identity_provenance: 'verified_registry'}}}}};
+  seed(c, w, ['soccer|cat/low', 'soccer|cat/high']);
+  c.tourFx.set('soccer|cat/low', new Set(['1000001']));
+  c.tourFx.set('soccer|cat/high', new Set(['1000002']));
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/low', start: w.t + 7200, at: w.t, useful: 2});
+  c.fxIndex.set('1000002', {slug: 'a-b-2', key: 'soccer|cat/high', start: w.t + 7200, at: w.t, useful: 30});
+  for (const k of ['soccer|cat/low', 'soccer|cat/high']) { c.tours.get(k).passAt = w.t - 400; c.tours.get(k).evalCache = null; }
+  const job = c.pickJob(w.t);
+  assert.equal(job.kind, 'pass');
+  assert.equal(job.key, 'soccer|cat/high', 'vyššia výťažnosť na stránku vyhrá pri inak zhodných kandidátoch');
+  // ohraničenie: faktor výťažnosti je viazaný (žiadna dominancia mimo meškania)
+  const overlap = overlapSnapshot(w.plan, 'stake');
+  const evHigh = c.evalTour('soccer|cat/high', w.t, overlap);
+  const evLow = c.evalTour('soccer|cat/low', w.t, overlap);
+  assert.ok(evHigh.yieldW <= 1.5 && evLow.yieldW >= 0.7, 'váhy ohraničené: ' + JSON.stringify([evHigh.yieldW, evLow.yieldW]));
+  assert.equal(evLow.yieldW < evHigh.yieldW, true);
+  // neprejdený turnaj (žiadne pozorovanie) vyhrá skóre aj proti vysoko výnosnému – pokrytie má prednosť
+  seed(c, w, ['soccer|cat/new']);
+  assert.equal(c.pickJob(w.t).key, 'soccer|cat/new', 'neprejdený turnaj nikdy neprehrá proti odhadu výťažnosti');
+}
+// splatnosť sa výťažnosťou nerozširuje: čerstvý turnaj sa nevyberie, ak ešte nemešká
+{
+  const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false,
+    fixtures: {'1000001': {bookmaker_count: 2, identity_provenance: 'verified_registry'}}}}};
+  seed(c, w, ['soccer|cat/hot']);
+  c.tourFx.set('soccer|cat/hot', new Set(['1000001']));
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/hot', start: w.t + 7200, at: w.t, useful: 30});
+  c.tours.get('soccer|cat/hot').passAt = w.t - 10;
+  c.tours.get('soccer|cat/hot').evalCache = null;
+  assert.equal(c.pickJob(w.t), null, 'čerstvý turnaj nie je splatný ani pri najvyššej výťažnosti');
+}
+
+// --- 42. Fast detail vlastného turnaja: ak je turnaj splatný, jednostránkový a viaczápasový,
+// vyhrá prechod (za cenu jednej požiadavky potvrdí viac trhov); inak detail; verify sa nemení
+{
+  const mk = (pagesDone, fxCount) => {
+    const w = world((q) => (isDetail(q) ? {data: {slugFixture: fixture(1, true, {id: 1000001, slug: 'a-b-1'})}} : null), {stake_disc_sec: 1e9});
+    const c = new StakeCollector(w.d);
+    w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
+    c.lastProbe = w.t;
+    seed(c, w, ['soccer|cat/t']);
+    const ids = Array.from({length: fxCount}, (_, k) => String(1000001 + k));
+    c.tourFx.set('soccer|cat/t', new Set(ids));
+    ids.forEach((id, k) => c.fxIndex.set(id, {slug: 'a-b-' + (k + 1), key: 'soccer|cat/t', start: w.t + 7200, at: 1000}));
+    const t = c.tours.get('soccer|cat/t');
+    t.passAt = w.t - 400; t.pagesDone = pagesDone; t.evalCache = null;
+    return {w, c};
+  };
+  {
+    const {w, c} = mk(1, 3);
+    const job = c.pickJob(w.t);
+    assert.deepEqual([job.kind, job.key], ['pass', 'soccer|cat/t'], 'splatný jednostránkový viaczápasový turnaj: prechod namiesto duplicitného detailu');
+  }
+  {
+    const {w, c} = mk(4, 3);
+    const job = c.pickJob(w.t);
+    assert.deepEqual([job.kind, job.id], ['detail', '1000001'], 'viacstránkový turnaj: cielený detail je lacnejší, ostáva fast');
+  }
+  {
+    const {w, c} = mk(1, 1);
+    const job = c.pickJob(w.t);
+    assert.deepEqual([job.kind, job.id], ['detail', '1000001'], 'jednozápasový turnaj: detail a prechod potvrdia rovnako – ostáva fast');
+  }
+  // práve prechádzaný turnaj: žiadny fast detail, ale explicitná revalidácia detail urobí vždy
+  {
+    const {w, c} = mk(1, 3);
+    c.busy.add('pass:soccer|cat/t');
+    assert.equal(c.pickJob(w.t), null, 'počas prechodu turnaja sa fast detail neplánuje (duplicitná práca)');
+    const r = await c.verifyFixture({fixture_id: '1000001', force_fresh: true, deadline_at: w.t + 30});
+    assert.equal(r.status, 'refreshed', 'explicitná revalidácia sa konverziou nikdy nemení');
+    assert.ok(w.calls.some(x => isDetail(x.query)), 'verify detail sa vykonal aj počas prechodu turnaja');
+  }
+}
+
+// --- 43. Turnaj s pretrvávajúcim zlyhaním prvej stránky má rastúci odstup: nemôže vyhladovať ostatné
+{
+  const w = world((q) => {
+    if (isDisc(q)) return discPage([trow('cat', 'dead'), trow('cat', 'live')]);
+    if (isPass(q)) {
+      return null;
+    }
+    return null;
+  }, {}, {at: 5000, disabled: []});
+  // handler podľa premenných: dead turnaj nikdy neodpovie, live odpovie vždy
+  w.d.evalAsync = async expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    w.calls.push({query: body.query, vars: body.variables, t: w.t});
+    if (isDisc(body.query)) return JSON.stringify({s: 200, t: JSON.stringify(discPage([trow('cat', 'dead'), trow('cat', 'live')]))});
+    if (isPass(body.query)) {
+      if (body.variables.tournament === 'dead') return JSON.stringify({s: 0, e: 'boom'});
+      return JSON.stringify({s: 200, t: JSON.stringify(fxPage([fixture(1, true)]))});
+    }
+    return JSON.stringify({s: 0, e: 'boom'});
+  };
+  const c = new StakeCollector(w.d);
+  await c.discover('soccer');
+  c.lastProbe = w.t;                                       // objavovanie hotové, nesmie prebiť prechody
+  assert.equal(await c.pass('soccer|cat/dead'), false, 'prvá stránka zlyhala – žiadne použiteľné stránky');
+  const t0 = w.t;
+  const j1 = c.pickJob(w.t);
+  assert.notEqual(j1 && j1.key, 'soccer|cat/dead', 'po zlyhaní prvej stránky je odstup – iný turnaj má prednosť');
+  assert.equal(j1 && j1.key, 'soccer|cat/live', 'živý turnaj sa naplánuje namiesto mŕtveho');
+  w.t = t0 + 6;
+  const j2 = c.pickJob(w.t);
+  // po prvej pauze je mŕtvy znova voliteľný len ak je splatnejší; druhé zlyhanie pauzu zdvojnásobí
+  assert.equal(j2.key, 'soccer|cat/dead', 'po prvej (krátkej) pauze sa skúša znova');
+  assert.equal(await c.pass('soccer|cat/dead'), false);
+  w.t += 6;
+  const j3 = c.pickJob(w.t);
+  assert.notEqual(j3 && j3.key, 'soccer|cat/dead', 'druhé zlyhanie = dvojnásobná pauza, ešte stále odstup');
+  w.t += 6;
+  assert.equal(c.pickJob(w.t).key, 'soccer|cat/dead', 'po druhej pauze je opäť voliteľný (ohraničené, nie vykázané)');
+  // úspech odstup zruší
+  await c.pass('soccer|cat/live');
+  assert.equal((c.tours.get('soccer|cat/live').passFail || 0), 0, 'úspešný prechod vynuluje počítadlo zlyhaní');
+  // konverzia fast detailu na prechod rešpektuje rovnaký odstup – nesmie obísť backoff mŕtveho turnaja
+  {
+    const w2 = world((q) => (isDisc(q) ? discPage([trow('cat', 'dead')]) : null), {stake_disc_sec: 1e9}, {at: 5000, disabled: []});
+    const c2 = new StakeCollector(w2.d);
+    await c2.discover('soccer');
+    c2.lastProbe = w2.t;
+    assert.equal(await c2.pass('soccer|cat/dead'), false, 'prvá stránka zlyhala');
+    const t = c2.tours.get('soccer|cat/dead');
+    t.pagesDone = 1; t.passAt = w2.t - 400;                 // kedysi úspešný jednostránkový viaczápasový turnaj
+    c2.tourFx.set('soccer|cat/dead', new Set(['1000001', '1000002']));
+    c2.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/dead', start: w2.t + 7200, at: 1000});
+    c2.fxIndex.set('1000002', {slug: 'a-b-2', key: 'soccer|cat/dead', start: w2.t + 7200, at: 1000});
+    w2.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
+    const job = c2.pickJob(w2.t);
+    assert.ok(!(job && job.kind === 'pass'), 'počas odstupu sa fast detail NEkonvertuje na prechod mŕtveho turnaja');
+    assert.equal(job && job.kind, 'detail', 'namiesto toho zostáva cielený detail (fast)');
+    w2.t += 6;
+    const later = c2.pickJob(w2.t);
+    assert.deepEqual(later && [later.kind, later.key], ['pass', 'soccer|cat/dead'], 'po odstupe konverzia opäť platí');
+  }
+}
+
+// --- 44. Rovnaký počet požiadaviek -> viac rozdielnych čerstvých potvrdených trhov (nie len výbery),
+// s rešpektovaním rezervy pozadia a TTL 300 s
+{
+  // Skutočná nedostatkovosť: 6 chudobných + 1 bohatý turnaj, rozpočet 6 prechodov – slepý výber minie
+  // požiadavky na chudobné turnaje, výťažnostný výber obslúži bohatý skôr. Počítajú sa len trhy
+  // potvrdené požiadavkami v meranom okne (rec.at), čerstvé v rámci TTL 300 s.
+  const LO = Array.from({length: 6}, (_, i) => 'lo' + i);
+  const idsOf = key => key === 'hi' ? [1000001, 1000002] : key.startsWith('lo') ? [1000010 + Number(key.slice(2))] : [];
+  const run = async blind => {
+    const w = world((q, v) => {
+      if (isPass(q)) {
+        const ids = idsOf(v.tournament);
+        return fxPage(ids.map(id => richFixture(id - 1000000, v.tournament === 'hi' ? 10 : 1, {id, slug: 'm-' + id})));
+      }
+      return null;
+    }, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'}, {at: 5000, disabled: []});
+    const c = new StakeCollector(w.d);
+    assert.equal(c.candidateTtlSec, UNIFIED_MAX_AGE, 'režim unified 300 s');
+    if (blind) {
+      const orig = c.evalTour.bind(c);
+      c.evalTour = (k, n, o) => ({...orig(k, n, o), yieldW: 1});   // slepý variant: bez váhy výťažnosti
+    }
+    const allIds = ['hi', ...LO].flatMap(idsOf);
+    w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false,
+      fixtures: Object.fromEntries(allIds.map(id => [String(id), {bookmaker_count: 2, identity_provenance: 'verified_registry'}]))}}};
+    c.lastProbe = w.t;
+    seed(c, w, [...LO.map(k => 'soccer|cat/' + k), 'soccer|cat/hi', 'soccer|cat/bg']);   // lo pred hi: slepý vezme lo
+    // zasiahnutie pozorovaní: každý bodový turnaj dostane jeden skutočný prechod (odhad výťažnosti z neho)
+    for (const key of ['soccer|cat/hi', ...LO.map(k => 'soccer|cat/' + k)]) {
+      c.tourFx.set(key, new Set(idsOf(key.split('/')[1]).map(String)));
+      await c.pass(key);
+    }
+    await c.pass('soccer|cat/bg');
+    const t0 = w.t;
+    // zhodné meškanie všetkých turnajov (starý passAt, čerstvé pozorovania trhov)
+    for (const key of c.tours.keys()) { c.tours.get(key).passAt = w.t - 400; c.tours.get(key).evalCache = null; }
+    // rozpočet: 6 prechodových požiadaviek v meranom okne
+    const before = w.calls.filter(x => isPass(x.query)).length;
+    let bgPicked = 0;
+    while (w.calls.filter(x => isPass(x.query)).length < before + 6) {
+      const job = c.pickJob(w.t);
+      assert.ok(job && job.kind === 'pass', 'vždy je splatná práca: ' + JSON.stringify(job));
+      if (job.key === 'soccer|cat/bg') bgPicked++;
+      await c.pass(job.key);
+      w.t += 6;                                     // nad rámec minimálneho odstupu RETRY_SEC
+    }
+    const end = w.t;
+    let distinct = 0;
+    for (const fx of c.fxIndex.values()) {
+      for (const rec of (fx.mk || new Map()).values()) {
+        if (rec.conflict || rec.status !== 'active') continue;
+        if (rec.at < t0) continue;                              // len potvrdenia z meraného okna (nie priming)
+        if (!(end - rec.at <= c.candidateTtlSec)) continue;     // TTL 300 s: len použiteľné potvrdenia
+        if (![...rec.sels.values()].some(s => s.active && Number(s.odds) > 1)) continue;
+        distinct++;
+      }
+    }
+    return {distinct, bgPicked, w};
+  };
+  const aware = await run(false);
+  const blind = await run(true);
+  assert.ok(aware.distinct > blind.distinct, 'rovnaké požiadavky, viac potvrdených trhov: ' + aware.distinct + ' > ' + blind.distinct);
+  assert.ok(aware.bgPicked >= 1 && blind.bgPicked >= 1, 'rezerva pozadia platí v oboch režimoch');
+}
+
 console.log('stake: všetky testy prešli ✅');
