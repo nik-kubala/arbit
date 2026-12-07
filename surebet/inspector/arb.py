@@ -355,6 +355,59 @@ class _DiagOverlapGroup:
     events: list
     score: float = 0.0
 
+TIPSPORT_BOOK = "TipsportSK"
+# Rovnaký kľúč ako pri audite: nerozdeľ rozhodnutie o jednom natívnom zápase do dvoch návrhov.
+REVIEW_EVENT_DEDUP = "ws3_match_audit|event_match|TipsportSK|prematch-cdp|fixture:{}"
+
+
+def _review_cases(plan, native):
+    for mid, rivals in plan.alternatives.items():
+        if mid not in native or native[mid].identity_source != (TIPSPORT_BOOK, "prematch-cdp"):
+            continue
+        peers = sorted(p for p in rivals if p in native)
+        if peers:
+            digest = hashlib.sha256(json.dumps(peers).encode()).hexdigest()
+            key = REVIEW_EVENT_DEDUP.format(mid.partition(":")[2]) + "|alternatives:" + digest
+            yield key, mid, (mid, *peers), [rivals[p] for p in peers if rivals[p]], plan.outcomes.get(mid, "ambiguous:orientation")
+    for members, pairs in plan.groups:
+        tips = [mid for mid in members if mid in native and native[mid].identity_source == (TIPSPORT_BOOK, "prematch-cdp")]
+        if len(tips) != 1 or any(mid not in native for mid in members):
+            continue
+        mid, = tips
+        yield REVIEW_EVENT_DEDUP.format(mid.partition(":")[2]), mid, members, pairs, None
+
+
+def _review_proposals(cases, native, known):
+    for key, mid, members, pairs, collision in cases:
+        if key in known:
+            continue
+        event = native[mid]
+        fid = mid.partition(":")[2]
+        comparisons = [{"peer": p.b if p.a == mid else p.a, "orientation": p.orientation, "score": p.score,
+                        "home_score": p.home, "away_score": p.away, "kickoff_delta_seconds": p.kickoff_seconds,
+                        "support": p.support, "missing": p.missing} for p in pairs if mid in (p.a, p.b)]
+        if collision:
+            scored = {p["peer"] for p in comparisons}
+            comparisons.extend({"peer": peer, "orientation": "unknown", "score": None}
+                               for peer in members if peer != mid and peer not in scored)
+        if not fid or not comparisons:
+            continue
+        members_native = [{"member": k, "source": native[k].identity_source, "fixture_id": k.partition(":")[2],
+                           "home": native[k].home, "away": native[k].away, "competition": native[k].league,
+                           "start": native[k].start.isoformat() if native[k].start else None,
+                           "refs": native[k].refs} for k in members]
+        yield dict(category="identity", entity_type="event_match", bookmaker=TIPSPORT_BOOK, source="prematch-cdp",
+                   sport=event.sport, competition=event.league or "", dedup_key=key,
+                   native_identifiers={"tipsport_fixture_id": fid, "members": members_native, "pairs": comparisons},
+                   raw_labels={"home": event.home, "away": event.away},
+                   alternative_candidates=[p["peer"] for p in comparisons],
+                   existing_evidence={"provenance": "inspector_lane_a_candidates", "verified": False,
+                                      **({"collision": collision} if collision else {})},
+                   reason=("Kolízia v párovaní. Alternatívy posúdiť samostatne; zhodu nemožno predpokladať."
+                           if collision else "Diagnostická zhoda bez overenej identity; skontrolovať zápas a orientáciu strán."),
+                   impact_score=min((p["score"] for p in comparisons if p["score"] is not None), default=0))
+
+
 class ArbSearch:
     def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None,
                  overlap_producer=None, revalidator=None, review_queue=None, registry_path: str | None = None):
@@ -366,6 +419,7 @@ class ArbSearch:
             hub, clock=clock, review_queue=review_queue, auto_enabled=True,
         )
         self._last_ops_review_sync = 0.0
+        self._next_identity_review = 0.0
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._wake = threading.Event()
@@ -666,6 +720,27 @@ class ArbSearch:
             pass                                               # snímka sa ponechá pre obe dráhy
         return Check(checked_at, final, snapshot, inp.evidence.revision == final.revision, inp.family)
 
+    def _route_tipsport_review(self, comp: Computation, inp: Input) -> None:
+        if self.review_queue is None or inp.now < self._next_identity_review:
+            return
+        plan, phase = comp.plans.get(False), inp.phases.get(False)
+        if not plan or not (plan.groups or plan.alternatives) or phase is None:
+            return
+        self._next_identity_review = inp.now + 60
+        native = {ev.id: ev for events in phase.exports for ev in events}
+        cases = list(_review_cases(plan, native))
+        if not cases:
+            return
+        try:
+            known = self.review_queue.existing_keys([c[0] for c in cases])
+            for i, proposal in enumerate(_review_proposals(cases, native, known), 1):
+                self.review_queue.submit(now=inp.now, **proposal)
+                known.add(proposal["dedup_key"])
+                if i == 8:
+                    break
+        except Exception:
+            log.warning("Návrhy identity: zápis odložený do ďalšej minúty", exc_info=True)
+
     def _lane_run(self, lane: Lane, inp: Input, check: Check | None, run_id: str | None) -> tuple:
         started, cpu, rss = time.perf_counter(), time.thread_time(), current_rss_mb()
         comp = lane.compute(inp)
@@ -683,6 +758,8 @@ class ArbSearch:
         summary = summarize(lane.key, inp.seq, lane.params, comp)
         with self._stats_lock:
             self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
+        if lane.key == "A":
+            self._route_tipsport_review(comp, inp)
         return check, summary, metrics
 
     def run_once(self) -> float:

@@ -197,6 +197,8 @@ class Candidates:
     # na vysvetlenie rozdielov profilov: výsledok komponentu pre každý nacenený člen a hlavičky porovnania
     outcomes: dict[str, str] = field(default_factory=dict)
     headers: dict = field(default_factory=dict)
+    # Priame hrany pre ručné posúdenie, nikdy nie vstup do merge()/výpočtu.
+    alternatives: dict[str, dict[str, Pair | None]] = field(default_factory=dict)
 
 
 def header_key(ev: Event) -> tuple:
@@ -401,6 +403,24 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
     def block(node, why):
         blocked.setdefault(node, why)
 
+    review_edges = 0
+
+    def remember(a, b, pair):
+        nonlocal review_edges
+        if a[1] or b[1] or a[0] in denied_members or b[0] in denied_members:
+            return
+        x, y = headers[a].evidence, headers[b].evidence
+        if x.instance[1] or family[x.scope[0]] == family[y.scope[0]]:
+            return
+        if review_edges == MAX_COMPARISONS:
+            if result.alternatives:
+                result.alternatives.clear()   # čiastočnú množinu konkurentov nevydávaj za úplnú
+                counts["review_truncated"] = True
+            return
+        review_edges += 1
+        result.alternatives.setdefault(a[0], {})[b[0]] = pair
+        result.alternatives.setdefault(b[0], {})[a[0]] = pair
+
     for mid in denied_members:
         block((mid, 0), "veto")
     vetoed = set(blocked)
@@ -499,6 +519,7 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
             if match == ():
                 block(mid, f"ambiguous:{other[0]}")
                 block(other, f"ambiguous:{mid[0]}")
+                remember(mid, other, None)
             elif match is not None:
                 graph[mid][other] = graph[other][mid] = Pair(a[0], b[0], *match)
                 counts["pairs"] += 1
@@ -510,6 +531,11 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
         for mid, k in members:
             if not k:
                 outcomes.setdefault(mid, why)
+        if why.startswith(("ambiguous:", "blocked:ambiguous:")) or why == "conflict":
+            for a in members:
+                for b, pair in graph[a].items():
+                    if a < b:
+                        remember(a, b, pair)
 
     seen = set()
     for first in sorted(graph):

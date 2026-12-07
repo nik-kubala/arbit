@@ -63,7 +63,7 @@ gw_cli() {
     IFS= read -r -d '' py < "/proc/$pid/cmdline" || return 1
     while IFS= read -r -d '' entry; do
       case "$entry" in PYTHONPATH=*) rel=${entry#PYTHONPATH=} ;; esac
-    done < "/proc/$pid/environ"
+    done < "/proc/$pid/environ" || return 1
     if [ "$rel" = "$ROOT/current" ] && [ "$py" = "$ROOT/current/venv/bin/python" ]; then
       rel=$(readlink -f "$rel") || return 1; py="$rel/venv/bin/python"
     fi
@@ -71,10 +71,17 @@ gw_cli() {
   [[ $rel =~ ^$ROOT/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*$ && $py =~ ^$ROOT/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*/venv/bin/python$ ]] \
     && [ -f "$rel/REVISION" ] && [ -x "$py" ] && [ "$(systemctl show -p MainPID --value "$unit")" = "$pid" ] \
     || { echo "Neoverené nemenné vydanie brány – stav stránok nemením." >&2; return 1; }
+  if [ "$pid" != 0 ] && ! cmp -s "$rel/surebet/cdp_gateway/gateway.py" "/proc/$pid/root$rel/surebet/cdp_gateway/gateway.py"; then
+    echo "Brána používa iný pripojený zapisovač – stav stránok nemením." >&2; return 1
+  fi
   (cd "$LIB/gateway" && runuser -u "$APP" -- env PYTHONPATH="$rel" PYTHONDONTWRITEBYTECODE=1 "$py" \
-    -c 'from surebet.cdp_gateway.gateway import SiteStates
-if not hasattr(SiteStates, "claim_generation"): raise SystemExit("Starý zapisovač bez podpory grantov – stav stránok nemením.")
-import runpy; runpy.run_module("surebet.cdp_gateway", run_name="__main__")' sites "$@" --state-dir "$LIB/gateway")
+    -c 'import json, pathlib, runpy
+from surebet.cdp_gateway.gateway import SiteStates
+if not hasattr(SiteStates, "claim_generation"):
+    path = pathlib.Path("sites.json")
+    if not hasattr(SiteStates, "_rewrite") or (path.exists() and "claims" in json.loads(path.read_text())):
+        raise SystemExit("Nekompatibilný zapisovač stavu stránok – nič nemením.")
+runpy.run_module("surebet.cdp_gateway", run_name="__main__")' sites "$@" --state-dir "$LIB/gateway")
 }
 gw_state() { gw_cli list 2>/dev/null | awk -v s="$1" '$1==s {print $2}'; }
 

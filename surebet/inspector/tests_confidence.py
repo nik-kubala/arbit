@@ -105,9 +105,87 @@ def test_candidates_reach_threshold():
     assert not groups([a, b], witnesses=(event("B", "w2", "Chelsea", "Crystal Palace"),))[1].groups
 
 
+def test_review_routing_is_bounded_and_preserves_existing_items():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from ..review_queue import ReviewQueue
+    from .arb import ArbSearch
+
+    now = BASELINE_NOW
+    evidence = EvidenceSnapshot(now, True, (), frozenset())
+    books = ("TipsportSK", "FortunaSK")
+    sources = [[event_of(dict(book=book, source="prematch-cdp" if idx == 0 else "prematch",
+                              fixture=str(i), home="Telford", away="South Shields", league="National League",
+                              start=now + 7200 * (i + 1)), now) for i in range(10)] for idx, book in enumerate(books)]
+    plan = candidates(sources, evidence, resolve_verified(sources, evidence=evidence), {b: b for b in books}, now)
+    assert len(plan.groups) == 10
+    inp = SimpleNamespace(now=now, phases={False: SimpleNamespace(exports=sources)})
+    comp = SimpleNamespace(plans={False: plan})
+    with TemporaryDirectory() as tmp:
+        queue = ReviewQueue(Path(tmp) / "queue.sqlite3")
+        route = SimpleNamespace(review_queue=queue, _next_identity_review=0.0)
+        ArbSearch._route_tipsport_review(route, comp, inp)
+        first = queue.list_proposals()
+        assert len(first) == 8, len(first)
+        assert all(p["bookmaker"] == "TipsportSK" and p["source"] == "prematch-cdp"
+                   and p["status"] == "pending" and p["native_identifiers"]["pairs"] for p in first)
+        import sqlite3
+        with sqlite3.connect(Path(tmp) / "queue.sqlite3") as db:
+            db.execute("UPDATE review_proposal SET status='rejected',decision_revision=2 WHERE proposal_id=?",
+                       (first[0]["proposal_id"],))
+        inp.now += 1
+        ArbSearch._route_tipsport_review(route, comp, inp)
+        assert len(queue.list_proposals()) == 8
+        inp.now += 60
+        ArbSearch._route_tipsport_review(route, comp, inp)
+        final = queue.list_proposals()
+        assert len(final) == 10 and all(p["observation_count"] == 1 for p in final)
+        reviewed, = [p for p in final if p["proposal_id"] == first[0]["proposal_id"]]
+        assert (reviewed["status"], reviewed["decision_revision"]) == ("rejected", 2)
+        # Reštart procesu: nová inštancia smerovača (bez pamäte) nesmie nad tou istou databázou
+        # nič znovu odoslať – dedup je trvalý v tabuľke, nie v procese.
+        restarted = SimpleNamespace(review_queue=queue, _next_identity_review=0.0)
+        ArbSearch._route_tipsport_review(restarted, comp, inp)
+        persisted = queue.list_proposals()
+        assert len(persisted) == 10 and all(p["observation_count"] == 1 for p in persisted)
+        # Prehodené poradie účastníkov len u jednej strany (swapped) sa prenesie do dôkazu návrhu.
+        flipped = [list(book_events) for book_events in sources]
+        flipped[1] = [replace(ev, home=ev.away, away=ev.home) for ev in flipped[1]]
+        flip_plan = candidates(flipped, evidence, resolve_verified(flipped, evidence=evidence),
+                               {b: b for b in books}, now)
+        assert len(flip_plan.groups) == 10
+        flip_inp = SimpleNamespace(now=inp.now + 120, phases={False: SimpleNamespace(exports=flipped)})
+        flip_comp = SimpleNamespace(plans={False: flip_plan})
+        with TemporaryDirectory() as tmp2:
+            queue2 = ReviewQueue(Path(tmp2) / "queue.sqlite3")
+            route2 = SimpleNamespace(review_queue=queue2, _next_identity_review=0.0)
+            ArbSearch._route_tipsport_review(route2, flip_comp, flip_inp)
+            rows = queue2.list_proposals()
+            assert rows and all(p["native_identifiers"]["pairs"][0]["orientation"] == "swapped" for p in rows), rows
+        # Konfliktný zápas sa nevypočíta; na posúdenie ostanú obaja priami súperi.
+        rival = event_of(dict(book="FortunaSK", source="prematch", fixture="rival", home="Telford",
+                              away="South Shields", league="National League", start=now + 7200 + 240), now)
+        conflicted = [list(sources[0]), list(sources[1]) + [rival]]
+        con_plan = candidates(conflicted, evidence, resolve_verified(conflicted, evidence=evidence),
+                              {b: b for b in books}, now)
+        assert len(con_plan.groups) == 9, len(con_plan.groups)   # kolízny zápas vypadne, zvyšných 9 ostáva
+        con_inp = SimpleNamespace(now=inp.now + 120, phases={False: SimpleNamespace(exports=conflicted)})
+        con_comp = SimpleNamespace(plans={False: con_plan})
+        with TemporaryDirectory() as tmp3:
+            queue3 = ReviewQueue(Path(tmp3) / "queue.sqlite3")
+            route3 = SimpleNamespace(review_queue=queue3, _next_identity_review=0.0)
+            ArbSearch._route_tipsport_review(route3, con_comp, con_inp)
+            rows3 = queue3.list_proposals()
+            hit, = [p for p in rows3 if p["native_identifiers"]["tipsport_fixture_id"] == "0"]
+            assert hit["status"] == "pending" and hit["existing_evidence"]["verified"] is False
+            assert set(hit["alternative_candidates"]) == {"FortunaSK:0", "FortunaSK:rival"}
+
+
 def run():
     test_identity_graph()
     test_candidates_reach_threshold()
+    test_review_routing_is_bounded_and_preserves_existing_items()
 
 
 if __name__ == "__main__":
