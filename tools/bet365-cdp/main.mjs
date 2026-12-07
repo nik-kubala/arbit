@@ -21,7 +21,6 @@ import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, recei
 import {rateDisabled} from './adaptive-rate.mjs';
 import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
 import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, createEpisodeClaimer, STAKE_HOST_RE} from './stake-lifecycle.mjs';
-import {randomUUID} from 'node:crypto';
 import {automationSites, loadBookmakerConfig, DEFAULT_BUDGETS_PATH} from './bookmaker-config.mjs';
 import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
@@ -1176,7 +1175,7 @@ async function main() {
     const dc = doxx.collector;
     if (dc) say(`DOXXbet: požiadaviek ${dc.stat.ok} (zoznamy ${dc.stat.lists}, detaily ${dc.stat.details}) · zápasov ${dc.stat.events} · chyby ${dc.stat.fail + dc.stat.timeout}` +
       ` · tempo ${dc.rate.toFixed(1)}/s` + (dc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((dc.blockedUntil - now()) / 60)) + ' min' : '') + bg(dc));
-    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.ops.discovery.ok}, pohľady ${tc.ops.view.ok}, detaily ${tc.ops.detail.ok}, overenia ${tc.ops.verify.ok}) · chyby ${tc.stat.fail + tc.stat.timeout}` +
+    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.ops.discovery.ok}, pohľady ${tc.ops.view.ok}, detaily ${tc.ops.detail.ok}, overenia ${tc.verifyReg.stats.confirmed} ✓/${tc.verifyReg.stats.failed} ✗) · chyby ${tc.stat.fail + tc.stat.timeout}` +
       ` · tempo ${tc.rate.toFixed(2)}/s` + (tc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((tc.blockedUntil - now()) / 60)) + ' min' : '') + bg(tc));
     if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +
       ` · tempo ${c.rate.toFixed(1)}/s` + (c.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((c.blockedUntil - now()) / 60)) + ' min' : '') + bg(c));

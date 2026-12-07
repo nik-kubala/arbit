@@ -117,6 +117,12 @@ assert.equal(vb.cadence('WINNER_WHOLE_MATCH', 180), 1080, 'zero ide do pomalej k
 vb.begin('WINNER_WHOLE_MATCH', 200);
 vb.finish('WINNER_WHOLE_MATCH', 'ok', 200, {rows: 5, cells: 10, openCells: 8});
 assert.equal(vb.get('WINNER_WHOLE_MATCH').state, 'active', 'riadky resetujú zero');
+// malý pohľad (prod 7. 12.: 20 z 53 pohľadov pod 100 bunkami = 38 % pohľadových požiadaviek, 1,9 % otvorených buniek) sa obnovuje úmerne zriedkavejšie
+assert.equal(vb.cadence('WINNER_WHOLE_MATCH', 180), 180 * 6, '8 buniek: strop slowFactor');
+vb.begin('WINNER_WHOLE_MATCH', 210); vb.finish('WINNER_WHOLE_MATCH', 'ok', 210, {rows: 25, cells: 50, openCells: 50});
+assert.equal(vb.cadence('WINNER_WHOLE_MATCH', 180), 360, '50 buniek: 2× (100/50)');
+vb.begin('WINNER_WHOLE_MATCH', 220); vb.finish('WINNER_WHOLE_MATCH', 'ok', 220, {rows: 300, cells: 600, openCells: 600});
+assert.equal(vb.cadence('WINNER_WHOLE_MATCH', 180), 180, 'výnosný pohľad drží základnú kadenciu');
 vb.begin('X', 100); vb.finish('X', 'http4xx', 100);
 assert.equal(vb.get('X').state, 'unsupported');
 assert.equal(vb.cadence('X', 180), 2160, 'unsupported ešte pomalšie');
@@ -237,5 +243,22 @@ zeroV.get('EMPTY_VIEW').state = 'zero';
 const workZ = planNext({now, matches: mb3, views: zeroV, discovery: {complete: true, finishedAt: now}, plan, cfg: {viewSec: 180}});
 assert.ok(workZ.viewJobs[0].score > workZ.viewJobs[1].score, 'pohľad s reálnym pokrytím overeného zápasu má vyššie skóre');
 assert.ok(workZ.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'pohľad pokrývajúci prekrytý zápas je prvý');
+
+// --- nový zber s veľkým nečítaným zostatkom nesmie vyhladovať zmeškané blízke zápasy (prod 7. 12.: 3–12 h p50 1 809 s) ---
+{
+  const t0 = 1e6, mb = new MatchBook(), hist = [];
+  for (let i = 0; i < 10; i++) mb.observe('n' + i, {start: t0 + 3600 * (3.5 + i * 0.8), detailAt: t0 - 1800}, t0);   // 3,5–10,7 h: cieľ 600 s, 3× zmeškané
+  for (let i = 0; i < 200; i++) mb.observe('f' + i, {start: t0 + 3600 * (12 + i * 0.1)}, t0);             // nikdy nečítané
+  const picks = [];
+  for (let k = 0; k < 20; k++) {
+    const w = planNext({now: t0, matches: mb, views: new ViewBook(), discovery: {complete: true, finishedAt: t0}});
+    const j = pickDetail(w.detailJobs, hist, w.shares);
+    hist.push({never: j.never, tier: j.tier, far: j.far});
+    picks.push(j.id);
+    mb.get(j.id).detailAt = t0;
+  }
+  assert.equal(picks.filter(id => id[0] === 'n').length, 10, 'všetky zmeškané blízke zápasy v prvých 20 detailoch: ' + picks);
+  assert.ok(picks.filter(id => id[0] === 'f').length >= 5, 'dopĺňanie nečítaných pokračuje (neverShare)');
+}
 
 console.log('tipsport-plan: všetky testy prešli');

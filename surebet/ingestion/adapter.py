@@ -94,15 +94,23 @@ class Same:
 @dataclass(frozen=True, slots=True)
 class Item:
     """Jeden zápas aktuálneho stavu adaptéra. `token` sa zmení práve vtedy, keď sa zmení čokoľvek okrem
-    `confirmed_at`; `make` postaví Fixture až keď ho treba poslať."""
+    `confirmed_at`; `make` postaví Fixture až keď ho treba poslať.
+    `markets` (voliteľné) = (ID trhu, confirmed_at) trhov s vlastným časom potvrdenia: adaptér, ktorého
+    token tieto časy nezahŕňa, tak posiela posun potvrdenia trhu bez celého zápasu (`market_confirmed`)."""
     id: str
     token: Any
     confirmed_at: float
     make: Callable[[], Fixture]
+    markets: tuple[tuple[str, float], ...] | None = None
 
     @classmethod
     def of(cls, fx: Fixture) -> "Item":
         return cls(fx.id, replace(fx, confirmed_at=0.0), fx.confirmed_at, lambda: fx)
+
+
+def market_times(fx: Fixture) -> tuple[tuple[str, float], ...]:
+    """Vlastné časy potvrdenia trhov zápasu (trh bez vlastného času dedí čas zápasu a nemá tu riadok)."""
+    return tuple((str(m.id), m.confirmed_at) for m in fx.markets if m.confirmed_at is not None)
 
 
 class BatchBuilder:
@@ -110,7 +118,8 @@ class BatchBuilder:
         self.bookmaker, self.source, self._clock = bookmaker, source, clock
         self.epoch = uuid.uuid4().hex[:12]
         self.seq = 0
-        self._sent: dict[str, tuple[Any, float]] | None = None
+        # id -> (token, confirmed_at, časy trhov naposledy odoslané; None = adaptér ich nesleduje)
+        self._sent: dict[str, tuple[Any, float, Any]] | None = None
 
     def reset(self) -> None:
         """Ďalšia dávka bude snapshot."""
@@ -118,20 +127,33 @@ class BatchBuilder:
 
     def build(self, items: Iterable[Item], health: Health, coverage: Coverage | None = None) -> Batch:
         snapshot, prev = self._sent is None, self._sent or {}
-        cur: dict[str, tuple[Any, float]] = {}
+        cur: dict[str, tuple[Any, float, Any]] = {}
         fixtures: list[Fixture] = []
         confirmed: list[tuple[str, float]] = []
+        market_confirmed: list[tuple[str, str, float]] = []
         for it in items:
             old = prev.get(it.id)
-            if snapshot or old is None or old[0] != it.token:
+            moved: list[tuple[str, str, float]] | None = []
+            if not (snapshot or old is None or old[0] != it.token) and it.markets is not None \
+                    and it.markets is not old[2]:
+                sent = dict(old[2] or ())
+                for mid, t in it.markets:
+                    if mid not in sent:          # trh, ktorý čitateľ nepozná: pošle sa celý zápas
+                        moved = None
+                        break
+                    if t > sent[mid]:            # len posun dopredu; oneskorený starší čas nič nevracia
+                        moved.append((it.id, mid, t))
+            if snapshot or old is None or old[0] != it.token or moved is None:
                 fx = it.make()
                 fixtures.append(fx)
-                cur[it.id] = (it.token, fx.confirmed_at)
-            elif it.confirmed_at > old[1]:
+                cur[it.id] = (it.token, fx.confirmed_at, it.markets)
+                continue
+            at = old[1]
+            if it.confirmed_at > at:
                 confirmed.append((it.id, it.confirmed_at))
-                cur[it.id] = (it.token, it.confirmed_at)
-            else:
-                cur[it.id] = old
+                at = it.confirmed_at
+            market_confirmed.extend(moved)
+            cur[it.id] = (it.token, at, old[2] if it.markets is None else it.markets)
         removed = () if snapshot else tuple(i for i in prev if i not in cur)
         self._sent = cur
         base = dict(bookmaker=self.bookmaker, source=self.source, epoch=self.epoch, at=self._clock(),
@@ -140,7 +162,7 @@ class BatchBuilder:
             self.seq += 1
             return Batch(seq=self.seq, kind=SNAPSHOT, fixtures=tuple(fixtures), **base)
         after = self.seq
-        if fixtures or confirmed or removed:
+        if fixtures or confirmed or removed or market_confirmed:
             self.seq += 1
         return Batch(seq=self.seq, kind=DELTA, after=after, fixtures=tuple(fixtures), removed=removed,
-                     confirmed=tuple(confirmed), **base)
+                     confirmed=tuple(confirmed), market_confirmed=tuple(market_confirmed), **base)

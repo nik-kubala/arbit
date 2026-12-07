@@ -119,7 +119,9 @@ def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, 
         after = int(query["after"]) if query.get("after") else None
     except ValueError:
         return 400, {"error": "after"}
-    batch = store.changes(query.get("bookmaker", ""), query.get("source", ""), query.get("epoch"), after)
+    # `mc=1`: čitateľ rozumie `market_confirmed` (starý export parameter ignoruje a pošle celé zápasy)
+    level = {"market_level": True} if query.get("mc") == "1" else {}
+    batch = store.changes(query.get("bookmaker", ""), query.get("source", ""), query.get("epoch"), after, **level)
     if batch is None:
         return 404, {"error": "unknown_source"}
     return 200, batch
@@ -360,7 +362,7 @@ class RemoteAdapter(Adapter):
             epoch, after = self._cursor.get(name) or (None, None)
             dup = (f"duplicate_producer: {name} ponúka {', '.join(bases)}",) if len(bases) > 1 else ()
             params = {"bookmaker": self.info.bookmaker, "source": name,
-                      "epoch": epoch or "", "after": "" if after is None else after}
+                      "epoch": epoch or "", "after": "" if after is None else after, "mc": "1"}
             tasks[name] = (bases[0], params, dup, self._clock())
         calls = list(tasks.items())
         futures = dict(zip(_spawn([(self._batch, (base, name, params)) for name, (base, params, _, _) in calls],

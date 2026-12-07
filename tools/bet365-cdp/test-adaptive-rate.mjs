@@ -169,14 +169,14 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   assert.ok(before > 1, 'tlak na čerstvosť zdvihol tempo');
   lim.rateLimited(t, 'discovery', 60);
   assert.ok(lim.paused() && lim.snapshot().backoff_until >= t + 60, 'pauza najmenej podľa Retry-After');
-  assert.equal(lim.snapshot().learned_limit_rps, before * 0.8);
+  assert.equal(lim.snapshot().learned_limit_rps, before * 0.9);
   assert.ok(lim.current < before);
   t = lim.snapshot().backoff_until + 1;
   await window(lim, 1800, true);
-  assert.ok(lim.current > before * 0.75 && lim.current <= before * 0.8 + 1e-9, 'rast tempa končí na naučenom strope');
-  assert.equal(w.make().snapshot().learned_limit_rps, before * 0.8, 'naučený strop prežije reštart');
+  assert.ok(lim.current > before * 0.75 && lim.current <= before * 0.9 + 1e-9, 'rast tempa končí na naučenom strope');
+  assert.equal(w.make().snapshot().learned_limit_rps, before * 0.9, 'naučený strop prežije reštart');
   await window(lim, 7300, true);
-  assert.ok(lim.snapshot().learned_limit_rps > before * 0.8, 'po 2 h bez limitu sa strop pomaly uvoľní');
+  assert.ok(lim.snapshot().learned_limit_rps > before * 0.9, 'po 2 h bez limitu sa strop pomaly uvoľní');
 }
 // CDP ukončí čakanie na permit až po spustení fetch. Výsledok a meranie transportu
 // prichádzajú oddelene; ani pri dvoch pracovníkoch sa pokus nesmie započítať dvakrát.

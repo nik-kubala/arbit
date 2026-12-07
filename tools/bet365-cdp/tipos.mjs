@@ -101,6 +101,8 @@ export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async
   // presmerovanie API (údržba/prihlásenie) sa NENASLEDUJE – je to odmietnutie trasy, nie ponuka (precedens 302 Tipos).
   if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) return JSON.stringify({s: 'redirect', retry: r.headers.get('Retry-After')});
   if (r.headers.get('CF-Mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
+  if (r.status === 401 && ${host === 'sport.synottip.sk'}) return JSON.stringify({s: 401, retry: r.headers.get('Retry-After'),
+    mime: r.headers.get('Content-Type')?.split(';')[0], correlation: r.headers.get('X-Request-ID')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
   return t.length > 16e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
@@ -358,6 +360,7 @@ export class TiposCollector {
     this.verifyPolling = false;
     this.verifyPoller = this.S.site === 'synottip' && d.api ? this.attachVerifyPoller() : null;
     this.counts = {}; this.denied = 0; this.session = null; this.bootAt = 0;
+    if (this.S.site === 'synottip') this.lastSuccess = new Map();
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0,
       requests: 0, verifyOk: 0, verifyFail: 0};
     this.wrongHost = 0; this.pageFail = 0;
@@ -379,12 +382,12 @@ export class TiposCollector {
   pressure() { return this.workload() >= MATERIAL_BACKLOG; }
   // Terminálny stav (401/403/407/429/overovacia stránka): 30 min stop (dlhší Retry-After platí), tempo na 75 %,
   // hlásenie bráne = trvalý miestny zákaz. Nič sa NEopakuje a stránka sa NEnačítava znova.
-  async restrict(startedAt, kind, status, retry) {
+  async restrict(startedAt, kind, status, retry, context = null) {
     const n = this.d.now();
     if (n < this.blockedUntil) return;                     // prvá z rozbehnutých odpovedí hlási, ostatné len čakajú
     this.blockedUntil = n + Math.max(1800, retry);
     this.limiter.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);      // uloží cap+blockedUntil+adaptive_rate
-    await this.d.upload({url: this.S.origin + '/__surebet_blocked', body: null, data: {status, until: this.blockedUntil * 1000}});
+    await this.d.upload({url: this.S.origin + '/__surebet_blocked', body: null, data: {status, until: this.blockedUntil * 1000, ...context}});
     this.stat.err = 'HTTP ' + status;
     this.d.say && this.d.say(`${this.S.label}: ${status === 'challenge' ? 'overovacia stránka' : 'HTTP ' + status}` +
       ` pri ${kind} – prístup zastavený, obnovu povoľuje operátor`);
@@ -392,7 +395,7 @@ export class TiposCollector {
   // Transportné jadro jednej požiadavky (HTTP úroveň): pace drží sieťový permit karty; učenie výsledku
   // cez limiter rovnako ako doteraz. Vráti {j, settle} pri HTTP 200 s čitateľnou JSON obálkou – výsledkový
   // verdikt (ok/invalid) zaznamená volajúci. null = transient/redirect/challenge/zlý host/neodoslané.
-  async _issue(ep, body, kind, demand) {
+  async _issue(ep, body, kind, demand, mode = null) {
     if (!this.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;
     const startedAt = this.d.now();
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
@@ -409,7 +412,24 @@ export class TiposCollector {
     if (r.s === -2) { this.wrongHost++; return null; }
     this.stat.requests++;      // požiadavka skutočne odišla zo stránky (rovnaké počítanie ako nike/stake/tipsport)
     const retry = retryAfter(r.retry, this.d.now());
-    if (r.s === 'redirect' || restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
+    const meta = this.lastSuccess && {at: this.last, endpoint: apiPath(ep), operation: ep.split('/').pop(),
+      method: 'POST', category: /^\d{1,10}$/.test(String(body.CategoryID)) ? Number(body.CategoryID) : null,
+      skip: Number.isSafeInteger(body.Skip) ? body.Skip : null, top: Number.isSafeInteger(body.Top) ? body.Top : null,
+      mode, game_ids: Array.isArray(body.GameIds) ? body.GameIds.length : 0, status: r.s};
+    if (meta && r.s === 401) {
+      const incident = {request: meta, last_success: this.lastSuccess.get(ep) ?? null,
+        content_type: ['application/json', 'text/html', 'text/plain', 'application/problem+json'].includes(r.mime) ? r.mime : null,
+        retry_after_sec: r.retry ? retry : null,
+        correlation_id: /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(r.correlation) ? r.correlation : null};
+      try {
+        this.d.say?.(`Synottip: Upstream HTTP 401 — cause not established. ${JSON.stringify(incident)}`);
+        this.d.save?.({last_upstream_401: incident});
+      } catch { /* Zlyhanie diagnostiky nesmie oddialiť STOP. */ }
+    }
+    if (r.s === 'redirect' || restrictedStatus(r.s)) {
+      await this.restrict(startedAt, kind, r.s, retry, meta && r.s === 401 ? {operation: meta.operation, category: meta.category} : null);
+      return null;
+    }
     if (r.s !== 200) { settle(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let j;
     try { j = JSON.parse(r.t); }
@@ -417,7 +437,7 @@ export class TiposCollector {
       if (looksHtml(r.t)) { await this.restrict(startedAt, kind, 'challenge', 0); return null; }
       settle('invalid'); this.stat.fail++; this.stat.lastFail = this.d.now(); return null;
     }
-    return {j, settle};
+    return {j, settle, meta};
   }
   // Bootstrap anonymného tokenu relácie vlastným fetchom stránky. Pri zakázaných skriptoch stránka sama
   // žiadne požiadavky nerobí (žiadne čítanie kľúča z jej prevádzky) – zberač si ho vydá rovnakým tvarom
@@ -443,16 +463,17 @@ export class TiposCollector {
       return null;
     }
     out.settle('ok');
+    if (out.meta) this.lastSuccess.set(INIT_API, out.meta);
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     this.session = {tok: j.Token, lang: 17};
     return this.session;
   }
-  async get(ep, body) {       // jedna požiadavka; pace drží sériovosť tempa, fetchy sa môžu prekrývať (verify + bežný zber)
+  async get(ep, body, mode = null) {
     if (this.blocked()) return null;
     const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
     const t = await this._bootstrap(kind);      // relácia sa vydáva v triede prvej skutočnej požiadavky
     if (!t) return null;
-    const out = await this._issue(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, kind, this.pressure());
+    const out = await this._issue(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, kind, this.pressure(), mode);
     if (!out || !out.j) return null;
     const j = out.j;
     if (j.Result !== 1 || typeof j.ReturnValue !== 'string' || !j.ReturnValue) {
@@ -466,6 +487,7 @@ export class TiposCollector {
       return null;
     }
     out.settle('ok');
+    if (out.meta) this.lastSuccess.set(ep, out.meta);
     if (this.deniedBefore) { this.deniedBefore = 0; this.d.save && this.d.save({denied: 0}); }
     this.denied = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     return j.ReturnValue;
@@ -593,7 +615,7 @@ export class TiposCollector {
       }
       const body = listBody(id, scoped ? pass : this.d.now() * 1000, scoped ? F2_HOURS : this.hours,
         this.full, skip, this.pageSize, scoped || dates, games);
-      const rv = await this.get('GetWebStandardEvents', body);
+      const rv = await this.get('GetWebStandardEvents', body, scoped ? 'F2' : 'full');
       if (!rv) {
         if (scoped && this.stat.lastStatus === 400) {   // 400 = server nepodporuje filter pre TÚTO kategóriu,
           this.f2BadCat.add(id);                        // nie prístupový zákaz: žiadny 30-min stop, najbližšie plné

@@ -175,9 +175,8 @@ class SiteStates:
     `generation` rastie pri prechode DO enabled a pri každom novom udelení epizódy; `claims` viaže
     aktuálnu generáciu na token epizódy, ktorá si ho vyziadala – len položky s generáciou udeleného
     grantu prejdú striktným fencingom. Zápis je read-modify-write surového súboru: nedotknuté stránky,
-    neznáme polia aj nevalidné položky sekcií ostávajú doslova. Súbor je JEDINÁ autorita – pamäť sa
-    nikdy nezliepa späť do staršieho obsahu: generácie zahodí len zapisovač, ktorý nezapisuje cez
-    túto triedu (zastaralé vydanie CLI), a koordinované vydanie všetkých ciest je súčasť nasadenia."""
+    neznáme polia aj nevalidné položky sekcií ostávajú doslova. Starší zápis môže prísť o
+    generácie; opravujú sa iba čísla starších stránok, nikdy nie hlavy ani granty Niké/Stake."""
 
     def __init__(self, path: Path, clock: Callable[[], float] = time.time):
         self.path, self._clock = Path(path), clock
@@ -190,6 +189,7 @@ class SiteStates:
         self._claims_raw: dict = {}             # (zapisujú sa späť nezmenené – žiadna cesta nesmie zahodiť cudzie dáta)
         self._volatile: dict[str, dict] = {}    # odmietnutia, ktoré sa nepodarilo uložiť (platia do reštartu)
         self._bad_mtime: int | None = None
+        self._raw_sites: dict = {}
         try:
             self.reload(strict=True)
         except StatesCorrupt as e:
@@ -200,8 +200,9 @@ class SiteStates:
         try:
             mtime = self.path.stat().st_mtime_ns
         except FileNotFoundError:
-            self._sites, self._mtime = {}, None
-            self._gen, self._claims = {}, {}
+            self._raw_sites, self._sites, self._mtime = {}, {}, None
+            self._gen = {k: g for k, g in self._gen.items() if k not in ("stake", "nike") and k not in self._claims}
+            self._claims = {}
             self._extra, self._gen_raw, self._claims_raw = {}, {}, {}
             return
         if mtime == self._mtime:
@@ -215,7 +216,7 @@ class SiteStates:
                 raise StatesCorrupt(str(e)) from None
             if mtime != self._bad_mtime:     # raz na verziu súboru, nie každú sekundu
                 self._bad_mtime = mtime
-            log.error("%s: poškodený súbor stavov (%s), ponechávam predošlé stavy", self.path, e)
+                log.error("%s: poškodený súbor stavov (%s), ponechávam predošlé stavy", self.path, e)
             return
         sites = {}
         for name, s in data["sites"].items():
@@ -244,8 +245,21 @@ class SiteStates:
                 else:
                     claims_raw[str(name)] = c
         extra = {k: v for k, v in data.items() if k not in ("version", "sites", "generations", "claims")}
+        lost = {k: g for k, g in self._gen.items()
+                if k not in ("stake", "nike") and k not in self._claims and k not in claims
+                and k not in gen_raw and g > gen.get(k, 0)}
+        gen.update(lost)
+        self._raw_sites = data["sites"]
         self._sites, self._mtime, self._gen, self._claims = sites, mtime, gen, claims
         self._extra, self._gen_raw, self._claims_raw = extra, gen_raw, claims_raw
+        if lost and not strict:
+            # Pod zámkom znova čítaj súbor: medzi detekciou straty a opravou mohol pribudnúť cudzí zákaz.
+            import fcntl
+            with open(self.path.with_suffix(".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self._mtime = None
+                self.reload(strict=True)
+                self._write_locked(self._raw_sites, self._gen, self._claims, lock)
 
     def generation(self, site: str) -> int:
         """Aktuálna inkarnácia kolekcie stránky; nikdy neklesá (0 pre stránku bez záznamu)."""
@@ -314,8 +328,7 @@ class SiteStates:
                 claims.pop(site, None)
             else:
                 claims[site] = {"generation": previous + 1, "claim": claim}
-            sites = {k: dict(v) for k, v in self._sites.items()}
-            self._write_locked(sites, gens, claims, lock)
+            self._write_locked(self._raw_sites, gens, claims, lock)
             self._mtime = None
             self.reload()
             return "advanced", previous + 1
@@ -393,10 +406,10 @@ class SiteStates:
             self.reload(strict=True)
             # Rozhoduje stav v súbore (ten sa prepisuje), nie neuložený `hold` v pamäti: po oprave súboru sa tak
             # zopakované odmietnutie uloží bez reštartu brány.
-            if allowed_from is not None and (self._sites.get(site) or {}).get("state", ENABLED) not in tuple(allowed_from):
-                return False
-            sites = {k: dict(v) for k, v in self._sites.items()}
             prev_state = (self._sites.get(site) or {}).get("state", ENABLED)
+            if allowed_from is not None and prev_state not in tuple(allowed_from):
+                return False
+            sites = dict(self._raw_sites)
             if state == ENABLED:
                 sites.pop(site, None)
             else:
@@ -593,8 +606,11 @@ class Gateway:
             ok = outcome in ("advanced", "replayed")
             # `claimed` rozlišuje konflikty: hlava bez udeleného grantu (operátorský bump po disable)
             # je legitímne obnoviteľná bootstrapon; udelená hlava patrí inému producentovi (vytlačenie).
-            return {"ok": ok, "generation": generation, "advanced": outcome == "advanced",
-                    "claimed": self.states.claimed(site), "error": None if ok else outcome}
+            result = {"ok": ok, "generation": generation, "advanced": outcome == "advanced",
+                      "error": None if ok else outcome}
+            if site != "nike":
+                result["claimed"] = self.states.claimed(site)
+            return result
 
     def claim_stake_generation(self, previous: int, claim: str) -> dict:
         """HTTP brána CAS registrácie epizódy Stake (POST /api/ingest-stake-generation)."""
@@ -634,6 +650,13 @@ class Gateway:
         status = str((data or {}).get("status", "")).strip().lower() if isinstance(data, dict) else ""
         state = BLOCKED.get(status, "denied")
         reason, by = f"zberač hlási {status or 'neznámy stav'}", f"automat:{automat}"
+        if site == "synottip" and status == "401":
+            reason = "Upstream HTTP 401 — príčina nepotvrdená"
+            operation, category = data.get("operation"), data.get("category")
+            if operation in ("GetWebStandardEvents", "GetWebStandardCategories", "GetWebStandardEventExt", "GetLiveInitData"):
+                reason += f"; {operation}"
+            if type(category) is int and 0 <= category <= 2147483647:
+                reason += f"; kategória {category}"
         held = self.states.unsaved(site)
         if held:    # prvé odmietnutie čakajúce na zápis má prednosť pred neskorším hlásením (429 po 403)
             state, reason, by = held

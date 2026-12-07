@@ -269,7 +269,7 @@ const verifyRows = now => ({by_site: {tipsport: [{request_id: 'r1', fixture_id: 
     if (probed) { vb.get(id).completions = 1; vb.get(id).rows = 1; vb.get(id).openCells = openCells; vb.get(id).lastRowsAt = now; }
     return vb;
   };
-  const vb = mk('A', 10, true);
+  const vb = mk('A', 200, true);  // nad lowYieldCells, aby kadencia (úmerná výnosu) nebola súčasťou tohto testu
   vb.declare('B', [20], 0); vb.get('B').refreshAt = now - 400; vb.get('B').completions = 1; vb.get('B').rows = 0; vb.get('B').lastRowsAt = now;
   const work = planNext({now, matches: new MatchBook(), views: vb, discovery: {complete: true, finishedAt: now}, plan: {at: now}, cfg: {}});
   assert.equal(work.viewJobs[0].view, 'A', 'pohľad so známymi otvorenými bunkami je prvý');

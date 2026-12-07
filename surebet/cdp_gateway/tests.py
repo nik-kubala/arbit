@@ -373,6 +373,37 @@ def test_unsaved_denial_survives_file_restore() -> None:
         locks.release_all()
 
 
+def test_site_state_writes_preserve_other_sites_and_generations() -> None:
+    """Zmena jednej stránky nepoškodí iné: cudzie záznamy, neznáme polia aj generácie ostanú; starší zapisovač
+    bez `generations` (produkcia 6. 12.: surebetctl z b15871d) generácie nevynuluje ani po reštarte brány."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path, d = Path(tmp, "sites.json"), ("--state-dir", tmp)
+        others = {"chance": {"state": "denied", "reason": "zberač hlási 403", "since": 1.0, "by": "automat:prematch"},
+                  "doxxbet": {"state": "disabled", "reason": "vypnuté", "since": 2.0, "by": "operator", "ticket": 7},
+                  "synottip": {"state": "auth_required", "reason": "401", "since": 3.0, "by": "automat:prematch"},
+                  "future": {"state": "paused_v3", "since": 4.0}}       # stav novšieho vydania
+        path.write_text(json.dumps({"version": 1, "sites": others, "note": {"by": "novší nástroj"},
+                                    "generations": {"synottip": 1, "bet365": 1, "odd": "x"}}))
+        st = mod.SiteStates(path)
+        assert _cli("disable", "bet365", *d)[0] == 0 and _cli("enable", "bet365", *d)[0] == 0
+        assert st.set("tipsport", "disabled", "test", "operator") and st.set("tipsport", "enabled", None, "operator")
+        data = json.loads(path.read_text())
+        assert {k: data["sites"][k] for k in others} == others, data["sites"]
+        assert data["note"] == {"by": "novší nástroj"}, data
+        assert data["generations"] == {"synottip": 1, "bet365": 2, "odd": "x", "tipsport": 1}, data["generations"]
+        # starší zapisovač prepíše súbor bez generácií: brána ich z pamäte vráti hneď pri ďalšom načítaní
+        path.write_text(json.dumps({"version": 1, "sites": data["sites"]}))
+        st.reload()
+        assert (st.generation("bet365"), st.generation("synottip"), st.generation("tipsport")) == (2, 1, 1)
+        assert json.loads(path.read_text())["generations"] == {"synottip": 1, "bet365": 2, "tipsport": 1}
+        assert mod.SiteStates(path).generation("bet365") == 2, "reštart brány vidí opravený súbor"
+        path.unlink()                                  # zmazaný súbor = všetko povolené, generácie nie späť na 0
+        st.reload()
+        assert st.get("chance")["state"] == "enabled" and st.generation("bet365") == 2
+        assert st.set("bet365", "disabled", "test", "operator") and st.set("bet365", "enabled", None, "operator")
+        assert json.loads(path.read_text())["generations"]["bet365"] == 3
+
+
 def test_plan_disabled_is_fresh_and_complete() -> None:
     """Zákaz platí hneď (nie po vypršaní cache plánu) a nenakonfigurované stránky automat nezbiera."""
     clock = _Clock()
@@ -2316,6 +2347,7 @@ def run() -> None:
     test_operator_cli_semantics()
     test_corrupt_runtime_holds_denial()
     test_unsaved_denial_survives_file_restore()
+    test_site_state_writes_preserve_other_sites_and_generations()
     test_plan_disabled_is_fresh_and_complete()
     test_plan_peers_are_foreign_fixtures_only()
     test_source_plan_is_serialized_with_ingest()

@@ -100,6 +100,8 @@ class _Entry:
     rev: int        # revízia poslednej zmeny obsahu
     crev: int       # revízia posledného potvrdenia (>= rev)
     continuity: int  # revízia vstupu tejto inštancie do súvislého použiteľného stavu
+    mrev: int = 0   # revízia posledného potvrdenia jednotlivého trhu (`market_confirmed`)
+    mconf: dict[str, int] | None = None   # ID trhu -> revízia jeho posledného potvrdenia
 
 
 class _Source:
@@ -216,6 +218,8 @@ class OddsStore:
                             self._tomb(src, fid)
                             e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
                         e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
+                if b.market_confirmed:
+                    self._market_confirmed(src, b.market_confirmed, now, validated)
             for fx in b.fixtures:
                 stored = self._upsert(src, fx, now)
                 if validated is not None and isinstance(fx.id, str):
@@ -233,6 +237,44 @@ class OddsStore:
             if b.coverage is not None:
                 src.coverage = b.coverage
             return Applied(APPLIED)
+
+    def _market_confirmed(self, src: _Source, triples, now: float, validated: dict | None) -> None:
+        """Posun času potvrdenia jednotlivých trhov; obsah ani ostatné trhy zápasu sa nemenia."""
+        by_fixture: dict[str, list[tuple[str, float]]] = {}
+        for fid, mid, at in triples:
+            by_fixture.setdefault(fid, []).append((mid, at))
+        for fid, moves in by_fixture.items():
+            e = src.entries.get(fid)
+            if e is None:
+                src.counters["market_confirmed_unknown"] += len(moves)
+                continue
+            markets = list(e.fixture.markets)
+            index = {str(m.id): i for i, m in enumerate(markets)}
+            moved = []
+            for mid, at in moves:
+                i = index.get(mid)
+                current = None if i is None else markets[i].confirmed_at
+                if current is None:      # neznámy trh alebo trh bez vlastného času: nič sa nedomýšľa
+                    src.counters["market_confirmed_unknown"] += 1
+                elif at > current:
+                    markets[i] = replace(markets[i], confirmed_at=at)
+                    moved.append(mid)
+                else:
+                    src.counters["market_confirmed_stale"] += 1
+            if not moved:
+                continue
+            if not _confirmation_current(e.fixture, now):
+                self._tomb(src, fid)
+                e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
+            rev = self._bump()
+            e.fixture, e.mrev = replace(e.fixture, markets=tuple(markets)), rev
+            if e.mconf is None:
+                e.mconf = {}
+            for mid in moved:
+                e.mconf[mid] = rev
+            src.counters["market_confirmed"] += len(moved)
+            if validated is not None:
+                validated[fid] = e.fixture
 
     def _source(self, bookmaker: str, source: str) -> _Source:
         """Zdroj vzniká s revíziou, od ktorej platí; po `drop_source` je to nová inkarnácia a staré
@@ -477,13 +519,14 @@ class OddsStore:
         return dropped
 
     def changes(self, bookmaker: str, source: str, epoch: str | None = None, after: int | None = None,
-                now: float | None = None) -> Batch | None:
+                now: float | None = None, *, market_level: bool = False) -> Batch | None:
         """Dávka pre čitateľa s kurzorom (epoch, after): delta, ak sa dá nadviazať, inak snapshot.
         None = taký zdroj store nepozná.
         Odstránený a medzi dvoma odbermi znovu pridaný zápas delta nesie v `removed` aj vo `fixtures`
         (poradie: drop, potom upsert) – čitateľ tým stratí spojitosť namiesto tichého updatu.
         Starší producent (pred zavedením tohto pravidla) pošle iba nový zápas, takže jeho čitateľ
-        re-add neodlíši; snímka po resynci je pre starého producenta tiež jediná záruka."""
+        re-add neodlíši; snímka po resynci je pre starého producenta tiež jediná záruka.
+        `market_level`: čitateľ rozumie `market_confirmed`; inak dostane potvrdený trh ako celý zápas."""
         with self._lock:
             src = self._sources.get((bookmaker, source))
             if src is None:
@@ -498,12 +541,18 @@ class OddsStore:
                     or not src.tomb_floor <= after <= self._rev or after < src.base_rev):
                 return Batch(bookmaker, source, self.id, self._rev, SNAPSHOT, now, health,
                              fixtures=tuple(e.fixture for e in src.entries.values()), coverage=src.coverage)
-            fixtures, confirmed = [], []
+            fixtures, confirmed, market_confirmed = [], [], []
             for fid, e in src.entries.items():
-                if e.rev > after:
+                if e.rev > after or (e.mrev > after and not market_level):
                     fixtures.append(e.fixture)
-                elif e.crev > after:
+                    continue
+                if e.crev > after:
                     confirmed.append((fid, e.fixture.confirmed_at))
+                if e.mrev > after:
+                    times = {str(m.id): m.confirmed_at for m in e.fixture.markets}
+                    market_confirmed.extend((fid, mid, times[mid]) for mid, rev in e.mconf.items()
+                                            if rev > after and times.get(mid) is not None)
             return Batch(bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
                          fixtures=tuple(fixtures), confirmed=tuple(confirmed),
-                         removed=tuple(i for i, rev in src.tombs.items() if rev > after), coverage=src.coverage)
+                         removed=tuple(i for i, rev in src.tombs.items() if rev > after), coverage=src.coverage,
+                         market_confirmed=tuple(market_confirmed))

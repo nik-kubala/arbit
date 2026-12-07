@@ -387,7 +387,7 @@ class MockServer(ThreadingHTTPServer):
             if path.startswith("/_api/v1/graphql"):
                 return (200, "application/json", _stake_answer(body, fx.stake))
             if path == "/sports/home":
-                # Časovač stránky zdieľa rozpočet s GraphQL; počíta nezávislý mock, nie klient.
+                # Pri vypnutých skriptoch sa žiadny z troch fetchov nesmie dostať k mocku.
                 script = "<script>setTimeout(()=>[1,2,3].forEach(i=>fetch('/background/'+i)),8200)</script>"
                 return (200, "text/html", PAGE.format(host=host, script=script))
             return (200, "text/plain", "ok")
@@ -470,6 +470,7 @@ def _tipsport_body(body, mid: str | None = None):
     def fix(match):
         if isinstance(match, dict) and match.get("dateClosed"):
             match["dateClosed"] = when
+            match["inLive"] = False         # záznam detailu je z LIVE; PREMATCH overenie živý zápas nepotvrdí
 
     match = out.get("match")
     if isinstance(match, dict):
@@ -572,6 +573,8 @@ def run(args) -> int:
         env = {**os.environ, "CDP_INGEST_TOKEN": TOKEN}
         central_books = {}
         if "stake" in sites:
+            subprocess.run([sys.executable, "-m", "surebet.cdp_gateway", "sites", "enable", "stake",
+                            "--state-dir", str(tmp / "state")], cwd=REPO, env=env, check=True, capture_output=True)
             central_books["stake"] = {"enabled": True, "mode": "cdp", "desired_max_rps": 10,
                 "initial_rps": 1, "workers": 2, "freshness": {"prematch_policy_mode": "unified_300s",
                 "candidate_ttl_sec": 300}}
@@ -583,6 +586,8 @@ def run(args) -> int:
                 "bookmakers": {"tipsport": {"enabled": False, "mode": "direct"}}}))
             env["SUREBET_PROXIES_FILE"] = str(tmp / "proxies.json")
         if central_books:
+            for site in sites + (["chance"] if aux else []):
+                central_books.setdefault(site, {"enabled": True})
             central = tmp / "bookmakers.json"
             central.write_text(json.dumps({"schema": "surebet-bookmakers-config/1", "bookmakers": central_books}))
             env["SUREBET_BOOKMAKERS_CONFIG"] = str(central)
@@ -695,35 +700,41 @@ def run(args) -> int:
                                       "--port", str(insp_port), "--only-export", "--export", gw_base,
                                       "--ops", f"gateway={gw_base}/api/status", "--no-ingest",
                                       "--history-dir", str(tmp / "inspector_history")],
-                                     cwd=tmp, env={**os.environ, "PYTHONPATH": str(REPO)}, start_new_session=True,
+                                     cwd=tmp, env={**env, "PYTHONPATH": str(REPO)}, start_new_session=True,
                                      stdout=(tmp / "inspector.log").open("w"), stderr=subprocess.STDOUT)
         _wait_port(insp_port, time.time() + 30, "Inspector")
         inspected = _check_inspector(f"http://127.0.0.1:{insp_port}", books, problems)
         scanned = _check_scanner(gw_base, sites, books, tmp, problems)
         if ready.get("nike"):
             _check_nike_episode(mock, gw_base, cdp_port, data)
-        if ready.get("stake"):
-            batch = _http_json(gw_base + "/odds/v1/changes?bookmaker=Stake&source=prematch")
-            fid, mid, sid = next((f["id"], m["id"], s["id"]) for f in batch["fixtures"]
+        # C4: presný výber musí dostať nové potvrdenie cez /odds/v1/refresh → zberač → upload → store.
+        # Tipsport overuje detailom, preto len trh, ktorého štruktúru dal detail.
+        for site_name, book, source in (("stake", "Stake", "prematch"), ("tipsport", "TipsportSK", "prematch-cdp")):
+            if not ready.get(site_name):
+                continue
+            batch = _http_json(gw_base + f"/odds/v1/changes?bookmaker={book}&source={source}")
+            fid, mid, sid = next((f["id"], m["id"], sel["id"]) for f in batch["fixtures"]
                                  for m in f["markets"] if m.get("semantics") and m["status"] == "open"
-                                 for s in m["selections"] if s["status"] == "open" and s["price"])
-            req = {"bookmaker": "Stake", "fixture_id": fid, "market_ids": [mid], "selection_ids": [sid],
+                                 and (site_name != "tipsport" or (m.get("extra") or {}).get("structure_source") == "detail")
+                                 for sel in m["selections"] if sel["status"] == "open" and sel["price"])
+            req = {"bookmaker": book, "fixture_id": fid, "market_ids": [mid], "selection_ids": [sid],
                    "force_fresh": True, "deadline_ms": 20000}
             before = time.time()
             proof = _http_json(gw_base + "/odds/v1/refresh", timeout=22, body=req)
             detail = proof.get("markets", {}).get(mid, {})
             if not (proof["status"] == "refreshed" and proof["matched_requested_selections"]
                     and detail.get("confirmed_at", 0) >= before and detail.get("prices", {}).get(sid)):
-                problems.append(f"Stake: chýba nové potvrdenie presného výberu: {proof}")
-            print(f"· revalidácia Stake {fid}/{mid}/{sid}: {proof['status']}")
+                problems.append(f"{book}: chýba nové potvrdenie presného výberu: {proof}")
+            print(f"· revalidácia {book} {fid}/{mid}/{sid}: {proof['status']}")
+        if ready.get("stake"):
             with mock.lock:
                 timed = [(ts, path) for ts, h, _, path in mock.hits if h == SITE_HOSTS["stake"]
                          and (path.startswith("/background/") or path == "/_api/v1/graphql")]
             bg = {path for _, path in timed if path.startswith("/background/")}
             spacing = min((b[0] - a[0] for a, b in zip(timed, timed[1:])), default=0)
-            if len(bg) != 3 or spacing < 0.8:  # tolerancia merania príchodov pri rozpočte 1/s
-                problems.append(f"Stake: HTTP stránky a API nezdieľajú limit: {len(bg)} pozadia, {spacing:.3f}s")
-            print(f"· Stake: pozadie {len(bg)}/3, minimum medzi HTTP pozadia/API {spacing:.3f}s")
+            if bg or spacing < 0.8:  # žiadne skripty stránky; príchody GraphQL pri rozpočte 1/s
+                problems.append(f"Stake: nepovolené HTTP pozadia alebo prekročené tempo API: {sorted(bg)}, {spacing:.3f}s")
+            print(f"· Stake: požiadavky skriptov stránky {len(bg)}/3, minimum medzi HTTP API {spacing:.3f}s")
         ok = ok and not problems
 
         # 403 na jednej stránke: brána ju staví a zberač do nej prestane chodiť
@@ -791,8 +802,10 @@ def _check_inspector(base: str, books: dict, problems: list) -> dict:
     """Inspector musí vidieť každú stávkovku ako 'ingesting' (použiteľný zdroj s práve platnými ponúkanými
     kurzami, nie heartbeat), riadok stránky z --ops a počet zápasov zdroja. `eligible` (zápasy s trhom pre
     arbitráž) sa len vypisuje – záznam môže mať všetky trhy neklasifikované (collect all, classify few)."""
-    deadline, view, seen = time.time() + 60, {}, {}
-    while time.time() < deadline:
+    from surebet.inspector.quality import SAMPLE_SEC
+    # Prvá vzorka môže predbehnúť prvý export aj stavový poll; počkaj na ďalšiu celú vzorku.
+    deadline, view, seen = time.monotonic() + 2 * SAMPLE_SEC + 5, {}, {}
+    while time.monotonic() < deadline:
         try:
             view = _http_json(base + "/api/ops", timeout=10)
         except (urllib.error.URLError, OSError, ValueError):
@@ -808,6 +821,8 @@ def _check_inspector(base: str, books: dict, problems: list) -> dict:
         if all(v["ingesting"] and v["site_row"] == "enabled" and v["fixtures"] > 0 for v in seen.values()):
             break
         time.sleep(2)
+    if not seen:
+        problems.append("Inspector: /api/ops nevrátil platný pohľad pred uplynutím lehoty")
     for s, v in seen.items():
         if not (v["ingesting"] and v["site_row"] == "enabled" and v["fixtures"] > 0):
             problems.append(f"{s}: Inspector neukazuje príjem ({v})")

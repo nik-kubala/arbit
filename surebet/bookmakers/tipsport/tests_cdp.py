@@ -19,6 +19,7 @@ import time
 
 from ...ingestion import bridge, locks, testkit
 from ...ingestion.adapter import Item as _Item
+from ...ingestion.contract import batch_problems
 from ...ingestion.store import OddsStore
 from ...ingestion.wire import RemoteAdapter
 from ...tipsport_feed.source import RECORDED_DIR
@@ -632,6 +633,124 @@ def _cdp(now: float) -> CaptureSource:
     src = CaptureSource(clock=lambda: now)
     src.accept(_fresh(now))
     return src
+
+
+# ------------------------------------------------------------------------------- záťaž exportu
+def _bulk_event(event: int, **kw) -> dict:
+    """`_bulk` s iným natívnym trhom (eventId) a bunkami `event+1`, `event+2`."""
+    item = _bulk(view=f"SYNTH_{event}", **kw)
+    for ss in item["data"]["offerSuperSports"]:
+        for match in ss["tabs"][0]["offerCompetitionAnnuals"][0]["matches"]:
+            for offset, opp in enumerate(match["oppRows"][0]["oppsTab"], 1):
+                opp["id"], opp["eventId"] = event + offset, event
+    return item
+
+
+def test_cdp_reconfirmation_goes_out_per_market_and_changes_as_fixture():
+    """Samotné potvrdenie ide von hneď ako `market_confirmed` presného trhu (celý zápas pri každom
+    potvrdení pri ~45 tis. trhoch zahltil bránu); zmena ceny ide hneď ako celý zápas; zmena hlavičky
+    bez vplyvu na fázu najviac raz za 60 s. Potvrdenie nesie svoj pravý čas zachytenia."""
+    t0 = time.time()
+    start = t0 + 7200.0
+    clock = {"now": t0}
+    src = CaptureSource(clock=lambda: clock["now"])
+    store = OddsStore(clock=lambda: clock["now"])
+
+    def step(at: float, *items: dict):
+        clock["now"] = at
+        for item in items:
+            assert src.accept(item) is None
+        [batch] = src.collect()
+        assert not batch_problems(batch) and store.apply(batch).status == "applied"
+        return batch
+
+    def bulk(event: int, at: float, **kw) -> dict:
+        return _bulk_event(event, at=at, start=start, eids=(EID,), **kw)
+
+    def stored() -> dict:
+        fx = next(f for f in store.changes(INFO.bookmaker, SOURCE).fixtures if f.id == EID)
+        return {m.id: m.confirmed_at for m in fx.markets}
+
+    first = step(t0, bulk(990000, t0), bulk(880000, t0))
+    assert [fx.id for fx in first.fixtures] == [EID] and stored() == {"990000": t0, "880000": t0}
+    # Potvrdenie jedného trhu: žiadny celý zápas, len tento trh s časom zachytenia; druhý trh stojí.
+    again = step(t0 + 20, bulk(990000, t0 + 20))
+    assert again.fixtures == () and again.market_confirmed == ((EID, "990000", t0 + 20),)
+    assert again.confirmed == ((EID, t0 + 20),)
+    assert stored() == {"990000": t0 + 20, "880000": t0}
+    assert step(t0 + 25).market_confirmed == (), "bez nového dôkazu nič"
+    # Zmena ceny ide hneď ako celý zápas.
+    moved = step(t0 + 30, bulk(880000, t0 + 30, odd=2.05))
+    assert [fx.id for fx in moved.fixtures] == [EID] and moved.market_confirmed == ()
+    assert {s.price for m in moved.fixtures[0].markets for s in m.selections} == {1.9, 2.05}
+    # Zmena hlavičky bez vplyvu na fázu (meno) počká; potvrdenie medzitým ide samostatne.
+    renamed = bulk(990000, t0 + 40)
+    for ss in renamed["data"]["offerSuperSports"]:
+        ss["tabs"][0]["offerCompetitionAnnuals"][0]["matches"][0]["participantHome"] = "Viborg HK"
+    held = step(t0 + 40, renamed)
+    assert held.fixtures == () and held.market_confirmed == ((EID, "990000", t0 + 40),)
+    [late] = step(t0 + 90).fixtures
+    assert late.name.startswith("Viborg HK") and {m.id: m.confirmed_at for m in late.markets} == \
+        {"990000": t0 + 40, "880000": t0 + 30}
+    # Oneskorená staršia odpoveď nič nevráti ani nepotvrdí.
+    assert src.accept(bulk(990000, t0 + 35)) is None
+    stale = step(t0 + 95)
+    assert stale.fixtures == () and stale.market_confirmed == ()
+    assert stored() == {"990000": t0 + 40, "880000": t0 + 30}
+    assert src.status()["exports"]["patched"] == 2
+
+def test_cdp_view_after_detail_confirms_without_whole_fixture():
+    """Pohľad po detaile mení len diagnostiku bunky (winning/dateClosed bunky pohľad nenesie): to vynúti
+    prestavbu, ale porovnávaný obsah je rovnaký, takže ide len `market_confirmed` (inak by každý pohľad po
+    každom detaile poslal celý zápas – v produkčnom meradle ~7 400 celých zápasov za 2 min)."""
+    t0 = time.time()
+    clock = {"now": t0}
+    src = CaptureSource(clock=lambda: clock["now"])
+    detail = _fresh(t0)
+    assert src.accept(detail) is None
+    [first] = src.collect()
+    match = detail["data"]["match"]
+    cells = [c for t in match["eventTables"] for b in t["boxes"] for c in b["cells"]]
+    event = cells[0]["eventId"]
+    view = _bulk(at=t0 + 20, eids=(str(match["id"]),))
+    annual = view["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]
+    annual["name"] = first.fixtures[0].competition         # hlavička rovnaká ako z detailu (mení sa len bunka)
+    [row] = annual["matches"]
+    del row["url"]
+    row["dateClosed"] = match["dateClosed"]
+    row["oppRows"] = [{"oppsTab": [{"id": c["id"], "eventId": event, "type": "o", "label": c["name"],
+                                    "odd": c["odd"], "bettingEnabled": True}
+                                   for c in cells if c["eventId"] == event]}]
+    clock["now"] = t0 + 20
+    assert src.accept(view) is None
+    [batch] = src.collect()
+    assert src.status()["exports"]["change"] == 2, "bunky detailu sa zmenili na bunky pohľadu"
+    assert batch.fixtures == () and batch.market_confirmed == ((str(match["id"]), str(event), t0 + 20),)
+    assert [fx.id for fx in first.fixtures] == [str(match["id"])]
+
+
+def test_cdp_detail_goes_out_immediately_for_revalidation():
+    """Detail slúži aktívnej revalidácii: aj samotné potvrdenie z detailu ide von hneď (bez zmeny obsahu
+    ako `market_confirmed` každého vráteného trhu)."""
+    t0 = time.time()
+    start = t0 + 7200.0
+    clock = {"now": t0}
+    src = CaptureSource(clock=lambda: clock["now"])
+
+    def detail(at: float) -> dict:
+        item = _detail(at=at)
+        item["data"] = _rebase(item["data"], start)
+        return item
+
+    assert src.accept(detail(t0)) is None
+    [batch] = src.collect()
+    assert [fx.id for fx in batch.fixtures] == [EID]
+    clock["now"] = t0 + 10
+    assert src.accept(detail(t0 + 10)) is None
+    [again] = src.collect()
+    assert again.fixtures == () and again.market_confirmed
+    assert {mid for _, mid, _ in again.market_confirmed} == {m.id for m in batch.fixtures[0].markets}
+    assert {t for _, _, t in again.market_confirmed} == {t0 + 10}
 
 
 class _Loopback:
