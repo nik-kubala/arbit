@@ -65,6 +65,8 @@ def adaptive(raw: dict, now: float, observed_at) -> dict:
     """`AdaptiveRate.snapshot()` -> spoločné kľúče (len známe polia, žiadne surové telo)."""
     age, stale = _age(now, observed_at)
     latency = raw.get("latency_ms") if isinstance(raw.get("latency_ms"), dict) else {}
+    timing_keys = {k: raw.get(k) if isinstance(raw.get(k), dict) else {}
+                   for k in ("request_latency_ms", "queue_wait_ms")}
     alloc = raw.get("allocation") if isinstance(raw.get("allocation"), dict) else {}
     work = raw.get("workload") if isinstance(raw.get("workload"), dict) else {}
     history = raw.get("adjustments") if isinstance(raw.get("adjustments"), list) else []
@@ -77,6 +79,8 @@ def adaptive(raw: dict, now: float, observed_at) -> dict:
         "utilization": _num(raw.get("utilization")), "success_rate": _num(raw.get("success_rate")),
         "error_rate": _num(raw.get("error_rate")),
         "latency_ms": {"p50": _num(latency.get("p50")), "p95": _num(latency.get("p95"))},
+        **{k: {"p50": _num(v.get("p50")), "p95": _num(v.get("p95")), "count": _int(v.get("count"))}
+           for k, v in timing_keys.items()},
         "allocation": {"discovery": _int(alloc.get("discovery")), "refresh": _int(alloc.get("refresh"))},
         "workload": {"pending": _int(work.get("pending")), "overdue": _int(work.get("overdue")),
                      "demand": _int(work.get("demand")), "requests": _int(work.get("requests")),
@@ -95,7 +99,10 @@ def passive(now: float, observed_at, current_rps=None) -> dict:
         "mode": "passive", "observed_at": _num(observed_at), "age": age, "stale": stale,
         "initial_rps": None, "current_rps": _num(current_rps), "adaptive_ceiling_rps": None, "hard_max_rps": None,
         "observed_rps": None, "utilization": None, "success_rate": None, "error_rate": None,
-        "latency_ms": {"p50": None, "p95": None}, "allocation": None, "workload": None, "backoff_until": None,
+        "latency_ms": {"p50": None, "p95": None},
+        "request_latency_ms": {"p50": None, "p95": None, "count": None},
+        "queue_wait_ms": {"p50": None, "p95": None, "count": None},
+        "allocation": None, "workload": None, "backoff_until": None,
         "last_adjustment": None, "adjustments": None, "sample_count": None, "sample_sec": None,
     }
 
