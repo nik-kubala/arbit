@@ -31,6 +31,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
+from ..ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
 from ..ingestion.transport.http import Result, percentiles
 from .api import FortunaHTTP
 from .model import REST, Fixture, Market, Sport, Tournament, is_srl_fixture, is_srl_tournament
@@ -123,6 +124,7 @@ class PrematchConfig:
     hot_interval: float = 30          # najdlhší interval hlavného kanála horúceho zápasu
     max_detail_age: float = 7200      # horný strop intervalu detailu
     srl_exclusion: bool = True        # skoré vylúčenie Simulated Reality League (výnimka z Collect all)
+    freshness: PrematchFreshnessPolicy | None = None  # iba plán fronty; nikdy nemení TTL snímky
 
 @dataclass(frozen=True)
 class FixtureView:
@@ -366,7 +368,7 @@ def _odds_map(markets: Iterable[Market]) -> dict:
 
 
 def _age_stats(ages: list[float]) -> dict:
-    out = percentiles(ages)
+    out = percentiles(ages, (50, 90, 95, 99))
     out["max"] = round(max(ages), 1) if ages else None
     out["count"] = len(ages)
     return out
@@ -1283,9 +1285,15 @@ class PrematchEngine:
             return self._interval(st, endpoint, now)
         if st.priority in BACKGROUND:
             return BACKGROUND_DUE_SEC
-        if not self.cfg.fit:
-            return self._interval(st, endpoint, now)
-        return self._interval(st, endpoint, now, scale=self._fit_scale(now, scheduling=True))
+        scale = self._fit_scale(now, scheduling=True) if self.cfg.fit else None
+        interval = self._interval(st, endpoint, now, scale=scale)
+        policy = self.cfg.freshness
+        if policy is not None and policy.mode == UNIFIED_300S_MODE and st.priority == "relevant":
+            matched = self._overlap is not None and self._overlap.multiplier("FortunaSK", st.fixture.id, now) < 1
+            start = st.fixture.start_ms
+            target = policy.refresh_target_for(start / 1000 if start is not None else None, now, matched=matched)
+            return min(interval, target)
+        return interval
 
     def _classify_priority(self, st: _FixtureState) -> None:
         if self._priority is None:
@@ -1517,6 +1525,11 @@ class PrematchEngine:
             return None
         if self.cfg.mode == "max" and fid in self._cycle_seen:
             return None
+        # Jeden zápas naraz iba v jednej úlohe, aj keď je splatný v oboch kanáloch.
+        if (self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE
+                and (fid, "side" if channel == "main" else "main") in self._rank_taken):
+            self._rank_dirty = True
+            return None
         if fill:
             return st
         if channel == "side":
@@ -1615,6 +1628,8 @@ class PrematchEngine:
             return None
         # aditívny prehľad bez detailu potvrdzuje len trhy, nie zápas -> hlavný kanál ostáva "prvá snímka"
         if at is None or (endpoint == "overview" and st.markets_at is None):
+            if self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE and endpoint == "detail":
+                return (-1, st.seen_at, start)  # prvý detail nesmie pri trvalom tlaku čakať za každou obnovou
             return (0, 1, start)
         if self.cfg.mode == "max":
             return (1, at, start)
@@ -1628,6 +1643,9 @@ class PrematchEngine:
             deadline = st.relevant_detail_at + interval
             if now >= deadline:
                 return (-1, deadline, start)
+        if (endpoint == "detail" and self.cfg.freshness is not None
+                and self.cfg.freshness.mode == UNIFIED_300S_MODE and now >= at + interval):
+            return (-1, at + interval, start)
         late = (now - at) / interval - 1.0
         if endpoint == "detail" and st.prefer_overview_until:
             late = max(late, 0.0)                        # cooldown po 404 vypršal: detail skúsiť hneď, kurzy prehľadu starnú
@@ -1650,7 +1668,10 @@ class PrematchEngine:
             return None, None
         if at is None:
             return "rank", (0, 0, start)
-        late = (now - at) / self._interval(st, "overview", now) - 1.0
+        interval = self._interval(st, "overview", now)
+        if self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE and now >= at + interval:
+            return "rank", (-1, at + interval, start)  # dávka aj detail súťažia podľa skutočnej splatnosti
+        late = (now - at) / interval - 1.0
         if late >= 0:
             return "rank", (1, -late, start)
         if late >= -PIGGYBACK:
@@ -1679,7 +1700,10 @@ class PrematchEngine:
             prio = self._main_prio(st, now)
             if prio is not None:
                 ranked.append((prio + (fid,), fid, "main"))
-            if side_on and self._plan_unit_endpoint(st, now)[0] == "detail" and (prio is None or prio[0] == 0):
+            # Pri jednotnej politike typovaná dávka súťaží vlastným termínom aj so splatným detailom.
+            if (side_on and self._plan_unit_endpoint(st, now)[0] == "detail"
+                    and (prio is None or prio[0] == 0
+                         or (self.cfg.freshness is not None and self.cfg.freshness.mode == UNIFIED_300S_MODE))):
                 kind, side = self._side_prio(st, now)
                 if kind == "rank":
                     ranked.append((side + (fid,), fid, "side"))

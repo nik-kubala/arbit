@@ -2190,6 +2190,94 @@ def test_fallback_promotes_and_detail_only_confirmation_drives_queue_order():
     assert task.kind == "detail" and task.fixtures == (b,)
 
 
+def test_unified_policy_drives_real_detail_queue():
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+    from ..ingestion.overlap import OverlapConsumer
+
+    a, b = "ufo:mtch:shared", "ufo:mtch:fuzzy"
+    clock = Clock()
+    overlap = OverlapConsumer()
+    overlap.apply({"schema": "surebet-overlap/1", "version": 1, "generated_at": clock.t,
+                   "ttl_sec": 180, "books": {"FortunaSK": {
+                       fid: {"bookmaker_count": 2, "identity_provenance": prov, "identity_confidence": .99}
+                       for fid, prov in ((a, "verified_registry"), (b, "diagnostic_high"))}}})
+    rows = [_fixture(fid, "A - B", "A", "B", int((clock.t + 5000) * 1000), AHL) for fid in (a, b)]
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 2, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)}, detail={fid: [_market("m", fid)] for fid in (a, b)})
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 900),), overview_refresh=False)
+    cfg.freshness = PrematchFreshnessPolicy(mode="unified_300s")
+    eng = engine_for(fake, clock, cfg, priority=prematch_priority, overlap=overlap)
+    eng.run_cycle(clock.t + 100)
+    first = eng.view(b).detail_at
+    clock.tick(61)
+    eng.run_cycle(clock.t + 100)
+    assert eng.view(a).detail_at == clock.t and eng.view(b).detail_at == first
+    clock.tick(181)  # signál vypršal; neoverený zápas musí napriek tomu dostať celý detail
+    eng.run_cycle(clock.t + 100)
+    assert eng.view(b).detail_at == clock.t and eng.view(a).detail_at < clock.t
+    eng.close()
+
+
+def test_unified_saturated_queue_serves_first_detail_and_due_batch():
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+
+    a, b, c = ("ufo:mtch:test-fair-" + s for s in "abc")
+    clock = Clock()
+    fixtures = [_fixture(fid, "A - B", "A", "B", int((T0 + 5000) * 1000), AHL) for fid in (a, b, c)]
+    markets = {fid: [_market("m" + fid, fid)] for fid in (a, b, c)}
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 3, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, fixtures)}, detail=markets, overview=markets)
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 240),), overview_tiers=((None, 60),),
+                         freshness=PrematchFreshnessPolicy(mode="unified_300s"))
+    eng = engine_for(fake, clock, cfg, priority=prematch_priority)
+    eng.run_cycle(clock.t + 100)
+    clock.tick(140)
+    assert eng.refresh_fixture(b)
+    clock.tick(160)
+    # C čaká od objavenia, B má prehľad splatný v +200 a A celý detail v +240.
+    eng._fixtures[c].detail_at = None
+    eng._rank_dirty = True
+    tasks = eng._market_tasks(clock.t, 3)
+    assert [(t.kind, t.fixtures) for t in tasks] == [("detail", (c,)), ("overview", (a, b))]
+    eng.close()
+
+
+def test_unified_overdue_detail_does_not_collapse_typed_side_channel():
+    """Regresia kolapsu vedľajšieho kanála pri preťažení (produkcia 6. 12. 2026): do typovanej dávky sa brali
+    len zápasy, ktorých detail nebol splatný – pri preťažení je splatný takmer vždy, takže najlacnejší kanál
+    (~415 potvrdených trhov na požiadavku) zhasol presne vtedy, keď detail nestíhal (0,31 -> 0,05 req/s,
+    hoci fit rezervuje jeho dopyt nepretržite). Dávka súťaží o kapacitu vlastnou splatnosťou (žiadna tvrdá
+    priorita): detaily v rovnakom kole bežia ďalej a zápas, ktorého detail je práve rozpracovaný, slot
+    v dávke neobsadí."""
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+
+    a, b = "ufo:mtch:test-side-a", "ufo:mtch:test-side-b"
+    clock = Clock()
+    rows = [_fixture(fid, "A - B", "A", "B", int((T0 + 5000) * 1000), AHL) for fid in (a, b)]
+    markets = {fid: [_market("m" + fid, fid)] for fid in (a, b)}
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 2, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)}, detail=markets, overview=markets)
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 240),), overview_tiers=((None, 60),),
+                         freshness=PrematchFreshnessPolicy(mode="unified_300s"))
+    eng = engine_for(fake, clock, cfg, priority=prematch_priority)
+    eng.run_cycle(clock.t + 100)
+    before = len(fake.calls)
+    clock.tick(400)                                   # detail splatný od +240, prehľad od +60: trvalý tlak
+    eng.run_cycle(clock.t + 100)
+    batches = [q for p, q in fake.calls[before:]
+               if p == OVERVIEW_PATH and q.get("marketTypeIds")]
+    assert batches and set(batches[0]["fixtureIds"].split(",")) == {a, b}, batches
+    details = {p.rsplit("/", 2)[-2] for p, _q in fake.calls[before:] if "/fixture/" in p}
+    assert details == {a, b}                          # dávka detail nevytlačí: oba bežia v tom istom kole
+    eng.close()
+
+
 def test_adaptive_change_rate_cannot_renew_unchanged_quotes():
     fid = "ufo:mtch:test-adaptive-validity"
     row = _fixture(fid, "A - B", "A", "B", int((T0 + 10000) * 1000), AHL)
@@ -2522,6 +2610,9 @@ def run():
              test_reopened_outright_requires_new_confirmation,
              test_priority_follows_market_capability_not_quote_availability, test_cutoff_and_reschedule_require_new_detail,
              test_fallback_promotes_and_detail_only_confirmation_drives_queue_order,
+             test_unified_policy_drives_real_detail_queue,
+             test_unified_saturated_queue_serves_first_detail_and_due_batch,
+             test_unified_overdue_detail_does_not_collapse_typed_side_channel,
              test_adaptive_change_rate_cannot_renew_unchanged_quotes,
              test_malformed_detail_cannot_replace_complete_snapshot, test_prematch_configured_ceiling_preserves_learned_budget,
              test_srl_excluded_early_and_withdrawn_on_rename, test_dynamic_typed_overview_filter_and_sport_grouping,

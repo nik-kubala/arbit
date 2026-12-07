@@ -1033,3 +1033,49 @@ Základná revízia: `5b377907e7624d69e6031f7f9f26220c5308bc7f` (`feat/shared-co
 
 - Offline mock nepreukazuje reálne chovanie produkčnej siete ani skutočnú latenciu pri 20 req/s; aktiváciu `unified_300s` a vyššieho stropu riadi Shared Core až po spoločnom integračnom teste.
 - Chýbajúce zdieľané moduly z Wave 0 (`surebet/ingestion/proxy.py`, `surebet/ingestion/conformance.py`, `ReviewQueue.submit`, posun C6 metadát cez `PoliteHTTP`, e-športové periódy/metriky v `semantics.py`) ostávajú zaznamenané ako zmenové požiadavky pre Shared Core a Matching.
+
+## Produkčná čerstvosť PREMATCH (6. 12. 2026)
+
+**Nasadená revízia: `9f07d0b8810770f4a24ab6c10938788506b46394`, 10:04:04 CET.** Východisko `d92c2319832380c4dddc34cca5c19be5692f28ba`, medzivariant `3f8c296` (09:45:53). Iba reštarty `surebet-server-fortuna.service` (PID 1862428 → 2303552 → 2319432). Guard ostal aktívny, PID 1862372; bez našich zásahov do Gateway, Inspectora, Scannera a iných zberačov. Spoločný `current`, konfigurácia stávkoviek, `ExecCondition`, stav regulátora, limity hostiteľa, matching, settlement ani publikačný kód sa nemenili. `healthz` po oboch reštartoch `ok`; nie je to dôkaz naplnenia ponuky.
+
+**Príčina:** v aktívnom `unified_300s` dostávali ceny 300 s, ale skutočný rad úplných detailov relevantných zápasov nepoužíval intervaly tejto politiky. Medián cieľa 450 s, p95 900 s, pri reálnom meškaní radu p50/p95 len 0,3/2,8 s. Potvrdenia vedľajšieho prehľadu sa netýkajú celého detailu. Obnova preto už podľa plánu prichádzala po expirácii; samotné zvýšenie stropu pri dosiahnutej minimálnej mierke 0,5 neriešilo termíny. Regulátor nebol zaseknutý na 6,5: pred zásahom už dosiahol 8. Na zvýšenie o najviac 0,5 potrebuje dve zdravé 900 s okná, využitie ≥ 80 %, úspech ≥ 98 % a príznak splatnej práce pri ≥ 50 % požiadaviek. Vstupom nie je počet expirovaných trhov. Brzdenie pri chybe alebo rastúcej latencii má prednosť.
+
+**Prečo dva varianty:** prvé nasadenie pripojilo politiku k radu detailov. Po 12 minútach však malo plný detail len 1 700 z 1 989 udalostí; približne za štyri minúty prešla len jedna typovaná dávka. Nízke percento expirácií na tejto čiastočnej ponuke nebolo porovnateľné. Splatné obnovenia relevantných trhov mali absolútnu prednosť pred prvým detailom a typovanou dávkou aj pri veľkom meškaní. Finálna zmena ich radí do spoločného poradia podľa splatnosti; prvý detail od objavenia, ostatné podľa svojich intervalov. Nezvyšovala sa súbežnosť a nebol vynútený skok na 20 req/s. Kontrola: regresie poradia vo fronte, úplné `python -m surebet.tests` na 3.11 a 3.14 a izolované demo s jedným zápasom, bez odoslania správy.
+
+**Menovatele:** v nočnom zázname 01:46:44 CET bolo 41 830 expirovaných otvorených ponúkaných trhov v Inspectore, nie 41 830 expirovaných klasifikovaných trhov. `coverage.expired` adaptéra má inú jednotku (zápasy). V 76 nočných vzorkách kolísal pomer `expired / markets` od 8,8 % po 65,3 % (medián 29,3 %); percentily Inspectora sú histogramové. Nezávislá kontrola začína úplnou dávkou `/odds/v1/changes` na loopbacku: čas skutočného potvrdenia každého trhu, vlastný TTL, otvorený kurz, význam a rozhodnutie produkčného `bridge`. Pred zmenou druhá snímka: 151 519 trhov skontrolovaných oproti kontraktu, nulový nesúlad kľúča, dostupnosti a proveniencie. Žiadny trh bez známeho veku. Pri porovnávaní rôznych snímok sa mení ponuka aj zoznam overených dvojíc.
+
+**Meranie na proxmox2, nie replay.** Pred: natívne snímky 09:36:50 a 09:44:30 CET. Po: štyri snímky v 45., 51., 55. a 60. minúte od nasadenia (strop 8,5); potom štyri v 66., 70., 75. a 80. minúte (strop 6,375). Rozsahy sú minimum–maximum podielov alebo percentilov jednotlivých snímok, nie percentil zo zlepených cien. Nejde o kontrolovaný A/B: menili sa udalosti i počet overených dvojíc počas obnovy ostatných zdrojov.
+
+| Čerstvosť otvorených ponúkaných trhov | Pred | Po, 8,5 req/s | Po brzdení, 6,375 req/s |
+|---|---:|---:|---:|
+| Natívne, expirované | 34,87 % (09:36) | 3,04–5,90 % | 6,19–27,57 % |
+| Natívne, vek p50 / p95 (s) | 162 / 525 (09:36) | 85–147 / 223–311 | 147–225 / 315–380 |
+| Klasifikované, expirované | 13,28–31,92 % | 0,02–5,27 % | 3,40–22,33 % |
+| Klasifikované, vek p95 (s) | 889 (09:44) | 220–301 | 293–374 |
+| Klasifikované na overených spoločných udalostiach, expirované | 0,72–4,82 % | 0 % vo všetkých štyroch | 1,15–4,64 % |
+| Trhy spĺňajúce podmienky výpočtu okrem veku, expirované | 6 426 / 48 396 (09:44) | 0–5,27 % | 3,39–22,34 % |
+
+Prvý úplný prechod 329,5 s. V 60. minúte detaily 1 971/1 971, 348 483 natívnych výberov; 5 742/153 699 otvorených trhov po TTL. Z 47 809 klasifikovaných bolo po TTL osem a ani jeden zo 47 801 inak použiteľných; 17 144 klasifikovaných na overených udalostiach bez expirácie. V 80. minúte detaily 2 011/2 012, 154 548 natívnych trhov a 349 628 výberov; 2 660/47 912 klasifikovaných a 695/14 992 na overených udalostiach po TTL. V posledných ôsmich kontrolách exportnej dostupnosti nebol nesúlad kľúča, proveniencie ani dostupnosti. Jedna skoršia kontrola v 30. minúte porovnala dva trhy už začatého zápasu iba s rozhodnutím o trhu; produkčný `bridge._event` najprv zamieta celý zápas. Opravený iba porovnávač v dôkazoch, nie rozhodovanie ani počítanie veku. Pri prázdnom zdroji párovania v 24., 30. a 36. minúte sa nepripisuje nulová expirácia overeným párom.
+
+| Intervalové rozdiely počítadiel | Pred (458 s) | Po zahriatí, min. 12–60 (2 883 s) | Po brzdení, min. 66–80 (860 s) |
+|---|---:|---:|---:|
+| Požiadavky/s; úspešné/celkom | 6,120; 2 802/2 805 | 7,652; 22 043/22 059 | 5,754; 4 939/4 946 |
+| Úspešné plné detaily/min | 283,5 | 419,7 | 298,0 |
+| Trhy vrátené typovaným prehľadom na požiadavku | 415,4 | 415,9 | 422,9 |
+| Potvrdenia z typovaných dávok/min (vrátane opakovaní) | 7 776 | 3 766 | 1 181 |
+| Prenos TX+RX / dekódované telo (MiB/h) | 162,7 / 2 012 | 222,6 / 2 798 | 154,7 / 1 874 |
+| CPU (% jedného jadra) / pamäť cgroup na konci (MiB) | 42,3 / 740 | 42,4 / 760 | 55,9 / 779 |
+
+Čerstvosť sa nezlepšila rastom všetkých počítadiel: pribudli úplné detaily (aj trhy mimo dávok), klesla frekvencia dávok. Odlišný ukazovateľ: počet **rôznych** klasifikovaných trhov s vlastným potvrdením za posledných 60 s bol pred zásahom 18 695 (3 602 na overených udalostiach), pri strope 8,5 medián 15 089 (4 009 overených) a pri strope 6,375 medián 9 979 (2 429 overených). Nie sú to zmeny cien ani záruka použiteľnosti páru.
+
+**Hranica po brzdení:** o 10:34:04 `freshness_pressure` zvýšil limit 8 → 8,5. O 11:04:04 regulátor zistil zvýšenú latenciu (vedro p95 350 ms) a znížil ho na 6,375. Brzda ostala účinná. Na konci nižšieho okna bol dopyt plánu 8,88 req/s; pri 1 660 relevantných udalostiach potrebuje len jediný plný detail za 300 s aspoň 5,53 detailu/s, bez zrýchlenia overených zápasov a bez objavovania. Skutočnosť: 4,97 úspešného detailu/s vrátane pozadia. Typovaná dávka úplný detail nenahradí. V najhoršej nižšej snímke preto expirovalo 22,33 % klasifikovaných, hoci na overených zápasoch v tej istej snímke iba 2,55 %. Toto nie je garancia SLA ani dôvod zvyšovať TTL či ignorovať latenciu. V meraných vzorkách nebol aktívny arbitrážny signál; úspešné odoslanie tipu sa nepreukazovalo.
+
+Surové agregované dôkazy: `~/Projekty/surebet-scanner-evidence/fortuna-production-freshness-h3ryr9ut/` (`metrics-before-earlier.json`, `metrics_before.json`, `final-*-native.json`, `final-*.json`, `*-resources.txt`, `ops-final-*.json`). `native` = ponúkané trhy zo samostatnej čerstvej snímky, nie všetky riadky alebo kumulatívne počty HTTP.
+
+**Návrat:** najprv skontrolovať, že stále beží práve táto revízia, súbor má uvedenú kontrolnú sumu a predchádzajúci drop-in stále smeruje na `d92c23198`. Pri neskoršom nasadení tieto príkazy nepoužiť. Návrat tiež vyprázdni pamäťovú cache Fortuny.
+
+```sh
+ssh proxmox2 'systemctl show surebet-server-fortuna.service -p ExecStart -p DropInPaths'
+ssh proxmox2 'set -eu; f=/etc/systemd/system/surebet-server-fortuna.service.d/zzzzz-fortuna-unified-detail.conf; echo "04a87388ea571905a885132b68b41ad7e1e22d0547ba340af1ed8c4eb6e1fd03  $f" | sha256sum -c -; rm -- "$f"; systemctl daemon-reload; systemctl restart surebet-server-fortuna.service'
+ssh proxmox2 'systemctl is-active surebet-server-collection-guard.service surebet-server-fortuna.service && curl -fsS http://127.0.0.1:8770/healthz'
+```
