@@ -1378,6 +1378,10 @@ def run():
     # Wave 0 zdieľané kontrakty (C1–C7, C13 deep links, Inspector RouteRegistry)
     from .ingestion.tests_shared_contracts import run as run_shared_contracts
     run_shared_contracts()
+    from .ingestion.tests_rate_floor import run as run_rate_floor
+    from .ingestion.tests_refresh_health import run as run_refresh_health
+    run_rate_floor()
+    run_refresh_health()
     # Wave 1 matching, identita, Sportradar kotvy, validácia, staleSister a Review Queue + XLSX
     from .wave1_matching_tests import run as run_wave1_matching
     run_wave1_matching()
