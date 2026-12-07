@@ -314,7 +314,9 @@ export class StakeCollector {
       return {errors: j.errors, data: j.data};
     }
     observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.pageFail = 0; this.stat.err = '';
-    this.recordRtt(Math.max(0, this.d.now() - started));
+    // networkPaced (CDP): RTT kŕmi výhradne transportný pozorovateľ na meranej odpovedi (transport-timing.mjs);
+    // wall stena obsahuje čakanie rozpočtu a do Littleho zákona workerov sa nikdy nemieša. Legacy si wall necháva.
+    if (!this.d.networkPaced) this.recordRtt(Math.max(0, this.d.now() - started));
     return j.data;
   }
 
