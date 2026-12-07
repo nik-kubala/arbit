@@ -1164,6 +1164,8 @@ def test_rate_metrics() -> None:
     snapshot = {"initial_rps": 1, "current_rps": 2, "adaptive_ceiling_rps": 3, "hard_max_rps": 4,
                 "observed_rps": 1.5, "utilization": 0.75, "success_rate": 0.98, "error_rate": 0.02,
                 "latency_ms": {"p50": 40, "p95": 120}, "allocation": {"discovery": 10, "refresh": 5},
+                "request_latency_ms": {"p50": 35, "p95": 110, "count": 100},
+                "queue_wait_ms": {"p50": 450, "p95": 900, "count": 100},
                 "workload": {"pending": 7, "overdue": 2}, "backoff_until": t + 60,
                 "last_adjustment": {"at": t - 20, "from": 2.2, "to": 2, "ceiling": 3,
                                     "reason": "freshness_pressure"},
@@ -1211,6 +1213,8 @@ def test_rate_metrics() -> None:
         (1, 2, 3, 4) and nike["observed_rps"] == 1.5, nike
     assert (nike["utilization"], nike["success_rate"], nike["error_rate"]) == (0.75, 0.98, 0.02), nike
     assert nike["latency_ms"] == {"p50": 40, "p95": 120}, nike
+    assert nike["request_latency_ms"] == {"p50": 35, "p95": 110, "count": 100}, nike
+    assert nike["queue_wait_ms"] == {"p50": 450, "p95": 900, "count": 100}, nike
     assert nike["allocation"] == {"discovery": 10, "refresh": 5}
     assert nike["workload"] == {"pending": 7, "overdue": 2, "demand": None, "requests": None,
                                 "demand_ratio": None}, nike
@@ -1224,6 +1228,8 @@ def test_rate_metrics() -> None:
                                         "utilization", "success_rate", "error_rate", "allocation", "workload",
                                         "backoff_until", "last_adjustment", "adjustments")), syn
     assert syn["latency_ms"] == {"p50": None, "p95": None}, syn
+    assert syn["request_latency_ms"] == {"p50": None, "p95": None, "count": None}, syn
+    assert syn["queue_wait_ms"] == {"p50": None, "p95": None, "count": None}, syn
     # stale hlásenie je označené, nie vynulované
     tip = entries[("TipsportSK", "tipsport", None)]
     assert tip["stale"] is True and tip["age"] == 300 and tip["current_rps"] == 2, tip

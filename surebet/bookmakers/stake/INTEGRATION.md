@@ -40,11 +40,11 @@ Preskúmané bez kontaktu so stávkovkou: syntetická fixture `fixtures/prematch
 
 **Účastníci.** Žiadne natívne ID v žiadnom doloženom tvare: všetky dotazy žiadajú len `teams{name qualifier}` a `competitors{name}`; žiadna zachytená odpoveď s `id` tímu/hráča neexistuje a introspekcia schémy sa nikdy nezaznamenala. Adaptér preto `participant_ids` nevypĺňa; účastníci sú mená s orientáciou podľa `qualifier`, pozičný fallback je označený `identity_conflict`. Presne chýbajúci dôkaz: zachytená odpoveď obsahujúca `id` v `teams`/`competitors` (pasívny záznam skutočného UI dotazu; vlastné sondy na nedokumentované polia sa neposielajú).
 
-**Externé ID (sportradar a pod.).** Na úrovni udalosti, súťaže ani účastníka žiadne nedoložené. Jediný výskyt tvaru `sr:` je v trhových špecifikátoroch (napr. `variant=sr:correct_score:bestof:3` v tvare kopírovanom zo živého Stake 16. 11. 2026) – identita varianty trhu, nie udalosti; do `refs` sa neprenáša a scoped register pre Stake zatiaľ nemá žiadny externý menný priestor.
+**Externé ID (napr. Sportradar).** V skúmaných odpovediach nie je doložené externé ID udalosti, súťaže ani účastníka. Tvar `variant=sr:correct_score:bestof:3` označuje variant trhu, nie udalosť; nepatrí do `refs`.
 
-Dotazy sa v tejto zmene **nerozšírili**: žiadne ďalšie identifikačné pole nie je doložené v zachytených odpovedziach ani vo funkcne použitých tvaroch, a polia mimo dôkazu sa nepridávajú. Zmenené je len mapovanie už získavaného `tournament.id` do `competition_id`.
+Dotazy sa nezmenili. Mapujeme už získavané `tournament.id`; pre ďalšie identifikačné polia nemáme doloženú schému ani odpoveď.
 
-**Čo UUID identita nedokazuje.** Žiadne zo Stake UUID nie je dôkaz identity zápasu/súťaže voči inej stávkovke – je to lokálny menný priestor zdroja (`Stake`, `prematch`) a scoped register ho drží pod týmto scope. Krížová zhoda udalosti sa môže zakladať len cestami spoločného registra: (a) overené väzby **dvoch účastníkov** (oba smery) spolu so zhodou súťaže, alebo (b) auditovaný externý menný priestor (ako sportradar pri Fortuna/Tipos/Niké/SYNOTtip) – Stake nemá ani jedno, kým neexistuje dôkaz `id` účastníkov alebo externého mapovania. Samotná zhoda času výkopu a mien účastníkov zostáva kandidát, nie overená identita.
+**Čo stačí na overenie páru.** UUID sú lokálne pre Stake. Spoločný register potrebuje buď zhodný identifikátor zápasu v auditovanom externom mennom priestore, alebo nezávisle overené väzby súťaže a oboch účastníkov. Zdrojové ID účastníka nie je nutné: overená väzba môže priradiť aj presný názov účastníka v danom zdroji a športe ku kanonickému účastníkovi (`identity.py`, `_derive_fixture`). Podobnosť mien, rovnaký čas ani samotné UUID súťaže takú väzbu nevytvoria.
 
 ## Konfigurácia, spustenie, testy
 
