@@ -343,7 +343,8 @@ def parse_proposals_xlsx(raw_bytes: bytes) -> list[dict[str, Any]]:
                     rid = rel.attrib.get("Id")
                     tgt = rel.attrib.get("Target")
                     if rid and tgt:
-                        rel_targets[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt.lstrip('/')}"
+                        # Absolútne ciele sú od koreňa ZIP balíka, relatívne od xl/workbook.xml.
+                        rel_targets[rid] = tgt.removeprefix("/") if tgt.startswith(("/", "xl/")) else f"xl/{tgt}"
             chosen = None
             first = None
             for sh in wb_root.iter():

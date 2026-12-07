@@ -53,6 +53,10 @@ jeden skutočný surebet (1X2) a pasce, ktoré surebet byť nesmú: iná čiara 
 pozastavená dvojitá šanca, starý kurz, trh bez overeného významu, simulovaný výpadok LIVE zdroja. `--replay`
 používa `recorded()` z `surebet/bookmakers/<kľúč>/tests.py` a kurzy mení deterministicky – nie sú to živé dáta.
 
+## Import XLSX v záložke Identita & Review
+
+Upravený zošit môže mať ľubovoľný názov s príponou `.xlsx`. Import podporuje interné odkazy na hárky relatívne k zošitu aj absolútne od koreňa XLSX balíka. **Náhľad importu XLSX** skontroluje obsah bez zápisu; zmeny uloží až explicitné potvrdenie.
+
 ## Ako to funguje
 
 ```mermaid

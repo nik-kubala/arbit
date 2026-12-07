@@ -692,11 +692,33 @@ def test_c10_review_queue_xlsx_security_and_inspector_http() -> None:
                 d["corrected_canonical"] = "p:atletico_madrid"
                 d["research_evidence"] = "Overené podľa oficiálnej súpisky La Ligy"
             filled_rows.append(d)
-        edited_xlsx = review_xlsx.export_proposals_xlsx(filled_rows)
+
+        def _tamper(raw: bytes, mutate) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zin, zipfile.ZipFile(buf, "w") as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    out_data = mutate(info.filename, data)
+                    if out_data is not None:
+                        zout.writestr(info, out_data)
+                extra = mutate("__ADD__", b"")
+                if extra:
+                    for k, v in extra.items():
+                        zout.writestr(k, v)
+            return buf.getvalue()
+
+        # Editory môžu uložiť ciele hárkov ako absolútne cesty od koreňa XLSX.
+        edited_xlsx = _tamper(
+            review_xlsx.export_proposals_xlsx(filled_rows),
+            lambda n, d: d.replace(b'Target="worksheets/', b'Target="/xl/worksheets/')
+            if n == "xl/_rels/workbook.xml.rels" else d,
+        )
 
         # Preview nesmie mutovať DB
         prev = rq.preview_import(edited_xlsx)
-        assert len(prev["valid_changes"]) == 1
+        assert [(ch["proposal_id"], ch["decision"]) for ch in prev["valid_changes"]] == [
+            (r1["proposal_id"], "approve"),
+        ]
         assert rq.list_proposals(status="pending") and len(rq.list_proposals(status="pending")) == 3
 
         # Apply vyžaduje confirm=True
@@ -717,20 +739,6 @@ def test_c10_review_queue_xlsx_security_and_inspector_http() -> None:
         assert replay["idempotent_replay"] is True
 
         # 3) Bezpečnostné testy untrusted XLSX: makro, externý link, XXE, formula <f>, leading '='
-        def _tamper(raw: bytes, mutate) -> bytes:
-            buf = io.BytesIO()
-            with zipfile.ZipFile(io.BytesIO(raw), "r") as zin, zipfile.ZipFile(buf, "w") as zout:
-                for info in zin.infolist():
-                    data = zin.read(info.filename)
-                    out_data = mutate(info.filename, data)
-                    if out_data is not None:
-                        zout.writestr(info, out_data)
-                extra = mutate("__ADD__", b"")
-                if extra:
-                    for k, v in extra.items():
-                        zout.writestr(k, v)
-            return buf.getvalue()
-
         # Makro
         bad_macro = _tamper(edited_xlsx, lambda n, d: {"xl/vbaProject.bin": b"MACRO"} if n == "__ADD__" else d)
         # Externý link
