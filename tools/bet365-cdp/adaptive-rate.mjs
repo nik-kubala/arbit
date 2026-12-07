@@ -4,6 +4,16 @@ const number = (v, fallback) => Number.isFinite(Number(v)) && v !== null && v !=
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const rateDisabled = (cfg, site) => number(cfg[`${site}_hard_max_rps`], 1) <= 0;
 const round = n => Math.round(n * 1000) / 1000;
+function addSample(hist, ms) {
+  const i = BUCKETS.findIndex(x => x >= ms);
+  hist[i < 0 ? BUCKETS.length - 1 : i]++;
+}
+function quantile(hist, n, p) {
+  if (!n) return null;
+  let target = Math.ceil(n * p);
+  for (let i = 0; i < hist.length; i++) if ((target -= hist[i]) <= 0) return BUCKETS[i];
+  return null;
+}
 const REASONS = new Set(['transient_errors', 'retry_after', 'latency', 'healthy_recovery', 'freshness_pressure', 'access_restricted']);
 const cleanHistory = v => Array.isArray(v) ? v.slice(-8).filter(a => a && REASONS.has(a.reason) &&
   [a.at, a.from, a.to, a.ceiling].every(Number.isFinite)).map(({at, from, to, ceiling, reason}) => ({at, from, to, ceiling, reason})) : [];
@@ -49,6 +59,8 @@ export class AdaptiveRate {
     this.since = now;
     this.n = this.ok = this.transient = this.pressure = this.discovery = this.refresh = 0;
     this.hist = BUCKETS.map(() => 0);
+    this.waitHist = BUCKETS.map(() => 0);
+    this.timed = this.waitCount = 0;
   }
   paused() { return !this.hard || this.d.now() < this.backoff; }
   // Pozadie vlastnej stránky (jej vlastné fetch/WS časovače) čerpá ten istý rozpočet: efektívne tempo
@@ -71,6 +83,17 @@ export class AdaptiveRate {
     this.seq = permit.catch(() => {});
     return permit;
   }
+  // Pri CDP prideľuje permit až prehliadač; stena okolo evaluateAsync nie je latencia zdroja.
+  useTransportTiming() { this.transportTimed = true; }
+  recordTransportTiming(queueWaitMs, requestLatencyMs) {
+    if (!this.transportTimed || !Number.isFinite(requestLatencyMs) || requestLatencyMs < 0) return;
+    addSample(this.hist, requestLatencyMs);
+    this.timed++;
+    if (Number.isFinite(queueWaitMs) && queueWaitMs >= 0) {
+      addSample(this.waitHist, queueWaitMs);
+      this.waitCount++;
+    }
+  }
   observe(startedAt, outcome, kind, demand = false, retry = 0) {
     if (outcome === 'no_request') return;
     const now = this.d.now();
@@ -81,9 +104,10 @@ export class AdaptiveRate {
     if (demand) this.pressure++;
     if (outcome === 'ok') {
       this.ok++;
-      const ms = Math.max(0, (now - startedAt) * 1000);
-      const i = BUCKETS.findIndex(x => x >= ms);
-      this.hist[i < 0 ? BUCKETS.length - 1 : i]++;
+      if (!this.transportTimed && Number.isFinite(startedAt)) {
+        addSample(this.hist, Math.max(0, (now - startedAt) * 1000));
+        this.timed++;
+      }
     }
     if (outcome === 'transient') { this.streak++; this.transient++; }
     else this.streak = 0;
@@ -102,9 +126,10 @@ export class AdaptiveRate {
       this.brake(now, retry > 0 ? 'retry_after' : 'transient_errors', retry);
     } else if (now - this.since >= this.windowSec) {
       const m = this.lastWindow = this.stats(now);
+      const timingReady = !this.transportTimed || this.timed >= 20;
       if (this.n >= 20 && this.transient / this.n >= 0.05) this.brake(now, 'transient_errors');
-      else if (this.n >= 20 && this.baseline && m.latency_ms.p95 > Math.max(this.baseline * 1.8, this.baseline + 150)) this.brake(now, 'latency');
-      else if (this.n >= 20 && m.success_rate >= 0.98) {
+      else if (timingReady && this.n >= 20 && this.baseline && m.latency_ms.p95 > Math.max(this.baseline * 1.8, this.baseline + 150)) this.brake(now, 'latency');
+      else if (timingReady && this.n >= 20 && m.latency_ms.p95 !== null && m.success_rate >= 0.98) {
         const p95 = m.latency_ms.p95;
         this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * p95 : p95;
         this.strikes = 0;
@@ -164,16 +189,13 @@ export class AdaptiveRate {
     this.reset(until);
   }
   stats(now) {
-    const quantile = p => {
-      if (!this.ok) return null;
-      let target = Math.ceil(this.ok * p);
-      for (let i = 0; i < this.hist.length; i++) { target -= this.hist[i]; if (target <= 0) return BUCKETS[i]; }
-      return null;
-    };
+    const latency = {p50: quantile(this.hist, this.timed, 0.5), p95: quantile(this.hist, this.timed, 0.95)};
     const observed = this.n / Math.max(1, now - this.since);
     return {sample_count: this.n, sample_sec: Math.max(0, now - this.since), observed_rps: round(observed),
       utilization: this.current ? round(Math.min(1, observed * this.margin / this.current)) : null, success_rate: this.n ? this.ok / this.n : null,
-      error_rate: this.n ? 1 - this.ok / this.n : null, latency_ms: {p50: quantile(0.5), p95: quantile(0.95)},
+      error_rate: this.n ? 1 - this.ok / this.n : null, latency_ms: latency,
+      request_latency_ms: {...latency, count: this.timed},
+      queue_wait_ms: {p50: quantile(this.waitHist, this.waitCount, 0.5), p95: quantile(this.waitHist, this.waitCount, 0.95), count: this.waitCount},
       allocation: {discovery: this.discovery, refresh: this.refresh}};
   }
   snapshot(workload = null) {

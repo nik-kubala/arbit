@@ -178,4 +178,46 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   await window(lim, 7300, true);
   assert.ok(lim.snapshot().learned_limit_rps > before * 0.8, 'po 2 h bez limitu sa strop pomaly uvoľní');
 }
+// CDP ukončí čakanie na permit až po spustení fetch. Výsledok a meranie transportu
+// prichádzajú oddelene; ani pri dvoch pracovníkoch sa pokus nesmie započítať dvakrát.
+{
+  const measured = world('stake', {}, {adaptive_rate: {baseline: 250}}).make();
+  measured.useTransportTiming();
+  function samples(wait, latency) {
+    for (let i = 0; i < 60; i++) {
+      t++;
+      if (latency !== null) measured.recordTransportTiming(wait, latency);
+      measured.observe(t - 8, 'ok', 'refresh', true);
+    }
+    return measured.snapshot();
+  }
+  const healthy = samples(7860, 140);
+  assert.equal(healthy.sample_count, 60);
+  assert.equal(healthy.request_latency_ms.count, 60);
+  assert.equal(healthy.request_latency_ms.p95, 175);
+  assert.equal(healthy.queue_wait_ms.p50, 10000);
+  assert.equal(healthy.backoff_until, null);
+  const missing = samples(null, null);
+  assert.equal(missing.request_latency_ms.count, 0);
+  assert.equal(missing.request_latency_ms.p95, null);
+  assert.equal(missing.backoff_until, null);
+  assert.equal(measured.current, 1, 'neúplné meranie nesmie zvýšiť tempo');
+  const slowSource = samples(1, 1200);
+  assert.equal(slowSource.last_adjustment.reason, 'latency');
+  assert.ok(measured.paused());
+}
+// Chýbajúce úspešné TTFB (spadnuté spojenie alebo 429) nesmie vyradiť chybovú brzdu.
+{
+  const rate = world('stake').make();
+  rate.useTransportTiming();
+  for (let n = 0; n < 3; n++) rate.observe(t - 8, 'transient', 'refresh');
+  assert.equal(rate.snapshot().request_latency_ms.count, 0);
+  assert.equal(rate.snapshot().last_adjustment.reason, 'transient_errors');
+  assert.equal(await rate.pace(() => false), false);
+  const limited = world('tipsport').make();
+  limited.useTransportTiming();
+  limited.rateLimited(t, 'discovery', 90);
+  assert.ok(limited.snapshot().backoff_until >= t + 90);
+  assert.equal(await limited.pace(() => false), false);
+}
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');

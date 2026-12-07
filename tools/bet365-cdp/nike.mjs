@@ -266,7 +266,9 @@ export class NikeCollector {
     if (this.blocked()) return null;       // ďalšia rozbehnutá odpoveď nesmie po zákaze nahrať dáta
     if (!this.validResponse(path, data)) { observe('invalid'); this.stat.fail++; return null; }
     observe('ok');
-    this.recordRtt(rtt);
+    // networkPaced (CDP): RTT kŕmi výhradne transportný pozorovateľ na meranej odpovedi (bez queue wait);
+    // wall stena obsahuje čakanie rozpočtu a do Littleho zákona sa nikdy nemieša. Legacy si wall necháva.
+    if (!this.d.networkPaced) this.recordRtt(rtt);
     const capturedAt = this.d.now();
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
     const out = this.collectAll ? data : this.trim(path, data);

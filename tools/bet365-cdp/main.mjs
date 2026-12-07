@@ -23,6 +23,7 @@ import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCap
 import {automationSites, loadBookmakerConfig, DEFAULT_BUDGETS_PATH} from './bookmaker-config.mjs';
 import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
+import {wireTransportTiming} from './transport-timing.mjs';
 import {TargetResources} from './target-resources.mjs';
 const VERSION = 'cdp-1.11.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -572,6 +573,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(home, () => off(key) || d.paused()) === false) continue;
       await checkLanding(tab, ledger);
+      wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       box.collector = col; box.connected = true; box.ledger = ledger;
       say(label + ': karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
       const why = await col.run(lost);
@@ -637,6 +639,7 @@ async function tipsportLoop() {
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(TIPSPORT_HOME, () => d.off() || d.paused()) === false) continue;
       await checkLanding(tab, ledger);
+      wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       // Otvorená stránka ešte nie je relácia: overí sa cookie relácie (len názov, hodnota sa nečíta do logu).
       const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [TIPSPORT_ORIGIN + '/']});
       if (!cookies.some(c => c.name === 'JSESSIONID' && c.value)) throw new Error('relácia sa neinicializovala (chýba JSESSIONID)');
@@ -870,6 +873,7 @@ async function stakeLoop() {
       stakeRes.reset(); stakeResLast = null;
       if (await tab.navigate(STAKE_HOME, () => off('stake') || st.paused() || stakeAccessMemo().blocked) === false) { await stakeLc.close('navigate-denied', {revoke: true}).catch(() => {}); continue; }
       await checkLanding(tab, ledger);
+      wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       if (lost()) { accountingStop('stake', 'Stake', ledger); await stakeLc.close('permit-lost', {revoke: true}); continue; }
       stake.collector = col; stake.connected = true; stake.ledger = ledger;
       say('Stake: karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s).');
@@ -932,6 +936,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       // vlastným fetchom GetLiveInitData (tipos.mjs _bootstrap) v tej istej stránke; žiadne čítanie prevádzky.
       if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) continue;
       await checkLanding(tab, ledger);
+      wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       holder.collector = col; holder.connected = true; holder.ledger = ledger;
       say(S.label + ': karta pripravená, zber beží (najviac ' + col.rate.toFixed(1) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
       const why = await col.run(lost);
@@ -960,7 +965,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
 // zmena rozpočtov/povolení v bookmakers.json alebo source_budgets.json teda nabehne bez zásahu človeka.
