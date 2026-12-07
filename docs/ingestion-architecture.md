@@ -102,7 +102,7 @@ providery; staršie zdroje tej istej identity sa vypnú podľa `INFO.replaces`.
 
 ## 3. Kontrakt `surebet-odds/1`
 
-`Batch(bookmaker, source, epoch, seq, kind, at, health, after, fixtures, removed, confirmed, coverage, schema)`
+`Batch(bookmaker, source, epoch, seq, kind, at, health, after, fixtures, removed, confirmed, coverage, schema, market_confirmed)`
 
 - **Zdroj** = jeden nezávislý kanál stávkovky (`prematch`, `live`, `browser-live` …). Kontinuita, zdravie
   a pokrytie sú na zdroj.
@@ -131,7 +131,9 @@ kedy bol stav naposledy potvrdený ako aktuálny (snímka alebo živý kanál be
 - `delta` platí iba ak `epoch` sedí a `after == posledné seq`. Menšie `seq` = duplikát (ignoruje sa),
   iné `after` = **medzera**: zdroj je nepoužiteľný, ďalšie delty sa zahadzujú a `Runner` žiada snapshot
   (`adapter.resync`), ktorý prevezme ešte v tom istom kole.
-- `confirmed` = potvrdenie bez zmeny obsahu (heartbeat) – posunie len `confirmed_at`.
+- `confirmed` posunie čas potvrdenia zápasu. Neposúva vlastné časy jeho trhov.
+- `market_confirmed` je voliteľná zmena bez náhrady obsahu: `(fixture_id, market_id, confirmed_at)`. Posúva len vlastný čas už známeho trhu, iba dopredu. Nikdy nezakladá trh ani nepotvrdzuje susedný trh. Cena, stav, nový trh alebo výber sa prenášajú celým zápasom.
+- Pri `GET /odds/v1/changes` si čitateľ vyžiada trojice parametrom `mc=1` (Scanner a Inspector). Bez neho dostane pri zmene času trhu celý zápas. Snímky sú úplné pre obidva režimy; trojice patria iba do delty. Pred zapnutím producenta je výhodné nasadiť čitateľov, aby nemuseli prijímať zbytočné celé zápasy. Na push do staršieho prijímača sa táto dohoda nevzťahuje.
 - Pri obnovení zápasu po prestávke sa kontinuita zmení. Ak vypršal iba čas detailu, no zápas má
   stále otvorený trh s platným potvrdením a ponúkaným kurzom, nejde o prestávku. Kontrola používa
   vlastný čas a `max_age` trhu, ak sú uvedené; nemení žiadne časové pečiatky ani platnosť iných trhov.
@@ -153,7 +155,7 @@ Predvolené `/odds/v1/changes` zostáva `application/json` s rovnakými poliami 
 Pri `Accept: application/vnd.surebet.odds-stream+ndjson` môže export s neprázdnym `fixtures` odpovedať
 rovnomenným `Content-Type`. Formát: prvý UTF-8 JSON riadok obsahuje obálku `Batch` bez `fixtures`,
 potom jeden JSON objekt `Fixture` na riadok, nakoniec samostatný `null` a koniec odpovede.
-Zdravie, časy, deklarované pokrytie, zmeny bez náhrady (`confirmed`/`removed`) a kurzor sú v obálke.
+Zdravie, časy, deklarované pokrytie, zmeny bez náhrady (`confirmed`/`market_confirmed`/`removed`) a kurzor sú v obálke.
 Čitateľ dávku neaplikuje pred koncom; predčasný koniec nie je prázdna snímka. Odmietnutie,
 heartbeat aj export od staršieho producenta môžu byť obyčajný JSON. Native export a CDP brána
 ponúkajú oba formáty, `RemoteAdapter` a Inspector prijímajú oba. Publisher a vzdialený ingest
