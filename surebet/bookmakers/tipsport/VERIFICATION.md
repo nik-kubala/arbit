@@ -1,5 +1,24 @@
 # TipsportSK – správa o overení integrácie
 
+## Súvislý zber po oprave brány `5b0c8dd` – 7. 12. 2026 00:33–06:05 CET
+
+Brána reštartovaná s opravou 00:32:29 (PID 3770723), Tipsport znova zapnutý 00:33:48. Jedna relácia `/kurzy` bez prerušenia do konca merania (5 h 31 min, v `automat.log` žiadne nové otvorenie karty, žiadny `last_session_expired`). Za celé obdobie: 10 248 úspešných požiadaviek do 05:22 (discovery 280, pohľady 4 813, detaily 5 155), 206 × HTTP 404 na detail (zápas už nie je v ponuke – záporný dôkaz len pre čakajúce overenia), 1 × HTTP 429 `API_RATE_LIMIT_REACHED` o 01:34:52 pri tempe 0,76 req/s: pauza 60 s, naučený strop 0,608 req/s, bez zákazu v bráne; 03:35:59 strop uvoľnený na 0,639 (+5 % po 2 h). Formálne okno: vzorkovač 60 s, 40 vzoriek 05:25:48–06:04:48 (39 min), `verify/samples-postfix.jsonl`, `verify/analysis-postfix.txt`.
+
+| Veličina | Nameraná hodnota (39 min, 05:25–06:04) |
+|---|---|
+| Požiadavky | 1 425 = 0,609 req/s; discovery 38/38, pohľady 629/629, detaily 704/758 (54 × 404 a 1 × prechodná chyba siete); žiadna 401, 403, výzva ani nový 429 |
+| AdaptiveRate | aktuálne 0,608 req/s (merané 0,57–0,61), naučený limit 0,639, využitie 99,9 %, úloha `pending` ~1 012, `overdue` ~545 – zber je obmedzený tempom, ktoré Tipsport toleruje |
+| Brána | `enabled`, prijaté dávky 10 358 → 11 727, odmietnuté 0; 1 105 zápasov (všetky s detailom), 55 887 trhov, 169 100 výberov, 0 konfliktov identity |
+| Snímka exportu `/odds/v1` (05:23) | 1 099 zápasov, 174 súťaží, 55 726 trhov, 168 788 výberov (167 519 s cenou), všetky trojice `(matchId, eventId, oppId)` jedinečné; stav zápasu: 765 otvorených, 270 pozastavených (nejasná fáza), 64 uzavretých |
+| Inspector | `TipsportSK/prematch-cdp` `ok`/`healthy`, 1 105 zápasov, 55 886 trhov, 169 098 výberov, 8 športov kontraktu, 0 odmietnutých dávok; Review Queue 25 návrhov `market_classification` (1 724 pozorovaní) |
+| Scanner | `TipsportSK PREMATCH: stiahnuté` 548–551 zápasov s oprávnenými trhmi; priemerný cyklus Scannera 3,42 s (21:00–22:20 pred Tipsportom 3,18 s) |
+| Vek trhu (brána) | p50 1 806 s (1 699–1 959), p95 12 354 s; expirovaných (> 300 s) 43 519 z 55 887 (78 %), oprávnených trhov 1 041–1 195 |
+| Vek podľa zdroja (snímka 05:23) | výbery posledne potvrdené pohľadom v3: 25 411, p50 131 s, 94 % do 300 s; posledne potvrdené detailom: 143 294, p50 3 135 s, 6 % do 300 s; discovery v2 bola posledným potvrdením len pri 83 výberoch (hokej, basketbal, stolný tenis, e-šport; pri futbale nie – príčina nezistená) |
+| Prenos (CDP meter, 22:24–06:05) | 860,7 MB prijatých za 7 h 41 min = 112 MB/h, odoslané 29,5 MB, dekódovaný JSON 10,1 GB; 15 169 požiadaviek, 0 WebSocketov, 84 dokumentových/stránkových požiadaviek (otvorenia `/kurzy`) |
+| CPU/RAM (1 jadro = 100 %) | brána 29,8 % (817–841 MiB; pred opravou 65–100 %), automat 5,2 % (148–175 MiB), `browser@prematch` 4,2 % (459–562 MiB), Scanner 91 %, Inspector 83 %; PSI CPU avg10 max 2,2 %, pamäť 0; MemAvailable 11,5–12,0 GiB; guard bez zásahu |
+
+Ostatné zdroje brány: Niké zbiera vo vlastnom 15/5-min cykle karty (rovnaký vzor ako pred nasadením, preto striedavo `silent`), Stake od obnovy generácie 05:24:13 zbiera (prijaté 10 → 323 v okne), SYNOTtip ostáva v `auth_required` zo 16:37. Aktívne overenie (C4) za celé obdobie nedostalo žiadnu požiadavku (`verify` 0/0): identita Tipsportu voči iným stávkovkám je stále iba diagnostická (359 udalostí s 2–5 stávkovkami, 0 overených).
+
 ## Produkčný zber po nasadení `8ecae66` – 6. 12. 2026 22:24–23:10 CET
 
 Nasadené 22:24:13 (`automat@prematch` PID 3562088, release `8ecae66bd10d…`, priama trasa, `initial_rps 0.5`, `workers 1`); `surebetctl resume tipsport` o 22:24:5x. Relácia pripravená 22:24:49, do 23:13 žiadne nové otvorenie (`last_session_expired` ani `rate_limits` v `tipsport-state.json` nevznikli). Vzorkovač každých 60 s, 45 vzoriek 22:26:25–23:10:25 (44 min); surové dáta a súhrn `verify/samples.jsonl`, `verify/analysis.txt` v adresári dôkazov.
@@ -123,4 +142,4 @@ Režim PREMATCH v inšpektore: natívna vetva je zámerne nepoužiteľná (konti
 
 ## Obmedzenia a zostávajúca práca
 
-Stav 6. 12. 2026 23:10: zber beží v produkcii (sekcia na začiatku). Zostáva: (1) tempo je obmedzené aplikačným limitom Tipsportu, preto trhy dostupné iba z detailov často expirujú; (2) identita udalostí voči iným stávkovkám je iba diagnostická (žiadna externá kotva, žiadna overená väzba v registri), takže príležitosť s Tipsportom nie je overená; (3) aktívne overenie C4 a správanie pri prvom produkčnom 429 ešte nenastali; (4) sanitizovaný záznam reálneho pohľadu v3 nie je v `fixtures/`. Demo `surebetov: 0` je očakávané (Bet365 len na porovnanie, pozri vyššie).
+Stav 7. 12. 2026 06:05: zber beží v produkcii (sekcie na začiatku). Zostáva: (1) tempo je obmedzené aplikačným limitom Tipsportu (~0,6–0,76 req/s), preto trhy dostupné iba z detailov väčšinou expirujú (detail jedného zápasu ~raz za hodinu); (2) identita udalostí voči iným stávkovkám je iba diagnostická (žiadna externá kotva, žiadna overená väzba v registri), takže príležitosť s Tipsportom nie je overená; (3) aktívne overenie C4 v produkcii ešte nenastalo; (4) samotné potvrdenie zápasu ide z brány najviac raz za 60 s, takže pre akčnú publikáciu (≤ 30 s) je nutná revalidácia detailom – ten ide von hneď; (5) brána exportuje celý zápas vrátane expirovaných trhov a uzavretých zápasov (24 h po štarte), takže jej záťaž rastie s počtom trhov – riešením je spoločný per-market delta kontrakt (otázka návrhu Shared Core, nie adaptéra); (6) sanitizovaný záznam reálneho pohľadu v3 nie je v `fixtures/`. Demo `surebetov: 0` je očakávané (Bet365 len na porovnanie, pozri vyššie).
