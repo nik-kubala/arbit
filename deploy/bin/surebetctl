@@ -51,22 +51,36 @@ units_of() {
     tipsport-live) echo "${P}xvfb@tipsport-live.service ${P}browser@tipsport-live.service ${P}tipsport-receiver.service" ;;
   esac
 }
-# Stav stránok mení kód vydania, ktoré spúšťa jednotka brány – nie vydanie tohto skriptu: staršie vydanie
-# nepozná novšie polia sites.json (6. 12. 2026 surebetctl z b15871d zahodil `generations`). Bez zisteného
-# vydania brány sa sites.json nemení ani nečíta (žiadny návrat k vlastnému vydaniu).
-gw_release() {
-  local rel
-  rel=$(systemctl show -p ExecStart --value "${P}gateway.service" 2>/dev/null \
-    | sed -n "s|.*path=\($ROOT/releases/[A-Za-z0-9][A-Za-z0-9._-]*\)/venv/bin/python ;.*|\1|p" | head -n 1)
-  [ -n "$rel" ] && [ -x "$rel/venv/bin/python" ] && [ -f "$rel/REVISION" ] \
-    || { echo "Nezistím vydanie brány z ExecStart ${P}gateway.service – stav stránok nemením." >&2; return 1; }
-  echo "$rel"
-}
-# cwd $LIB: config.py číta `.env` z aktuálneho adresára a /root používateľ služby nesmie čítať
+# ExecStart môže určiť iba venv. Zapisovač sites.json vyberá PYTHONPATH procesu brány.
 gw_cli() {
-  local rel; rel=$(gw_release) || return 1
-  (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$rel" PYTHONDONTWRITEBYTECODE=1 "$rel/venv/bin/python" \
-    -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway")
+  local unit="${P}gateway.service" pid py rel="" entry
+  pid=$(systemctl show -p MainPID --value "$unit") || return 1
+  if [ "$pid" = 0 ]; then
+    rel="$RELEASE"; py="$PY"
+  else
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    IFS= read -r -d '' py < "/proc/$pid/cmdline" || return 1
+    while IFS= read -r -d '' entry; do
+      case "$entry" in PYTHONPATH=*) rel=${entry#PYTHONPATH=} ;; esac
+    done < "/proc/$pid/environ" || return 1
+    if [ "$rel" = "$ROOT/current" ] && [ "$py" = "$ROOT/current/venv/bin/python" ]; then
+      rel=$(readlink -f "$rel") || return 1; py="$rel/venv/bin/python"
+    fi
+  fi
+  [[ $rel =~ ^$ROOT/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*$ && $py =~ ^$ROOT/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*/venv/bin/python$ ]] \
+    && [ -f "$rel/REVISION" ] && [ -x "$py" ] && [ "$(systemctl show -p MainPID --value "$unit")" = "$pid" ] \
+    || { echo "Neoverené nemenné vydanie brány – stav stránok nemením." >&2; return 1; }
+  if [ "$pid" != 0 ] && ! cmp -s "$rel/surebet/cdp_gateway/gateway.py" "/proc/$pid/root$rel/surebet/cdp_gateway/gateway.py"; then
+    echo "Brána používa iný pripojený zapisovač – stav stránok nemením." >&2; return 1
+  fi
+  (cd "$LIB/gateway" && runuser -u "$APP" -- env PYTHONPATH="$rel" PYTHONDONTWRITEBYTECODE=1 "$py" \
+    -c 'import json, pathlib, runpy
+from surebet.cdp_gateway.gateway import SiteStates
+if not hasattr(SiteStates, "claim_generation"):
+    path = pathlib.Path("sites.json")
+    if not hasattr(SiteStates, "_rewrite") or (path.exists() and "claims" in json.loads(path.read_text())):
+        raise SystemExit("Nekompatibilný zapisovač stavu stránok – nič nemením.")
+runpy.run_module("surebet.cdp_gateway", run_name="__main__")' sites "$@" --state-dir "$LIB/gateway")
 }
 gw_state() { gw_cli list 2>/dev/null | awk -v s="$1" '$1==s {print $2}'; }
 
@@ -142,6 +156,7 @@ apply() {
         || { echo "Stav $s sa nepodarilo vypnúť." >&2; bad=1; }   # odmietnutie (denied…) sa neprepisuje
     fi
   done
+  [ "$bad" = 0 ] || { echo "Stavy stránok nie sú zosúladené – jednotky nemením." >&2; return 1; }
   if enabled chance && ! enabled tipsport; then echo "Upozornenie: chance je pomocný kanál Tipsportu; bez zdroja tipsport sa nezbiera." >&2; fi
   # 2) jednotky (enable = trvalé cez reštart, štart cez surebet-server.target)
   [ "$want_prematch" = 1 ] && gateway=1
