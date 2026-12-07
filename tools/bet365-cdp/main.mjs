@@ -20,7 +20,8 @@ import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
 import {rateDisabled} from './adaptive-rate.mjs';
 import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
-import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, STAKE_HOST_RE} from './stake-lifecycle.mjs';
+import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, createEpisodeClaimer, STAKE_HOST_RE} from './stake-lifecycle.mjs';
+import {randomUUID} from 'node:crypto';
 import {automationSites, loadBookmakerConfig, DEFAULT_BUDGETS_PATH} from './bookmaker-config.mjs';
 import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
@@ -374,6 +375,21 @@ async function heartbeat(planner) {
 
 // Vlastné karty: ich čísla si pamätáme v state.json, aby po reštarte programu nepribúdali nové. Cudzích kariet sa nedotýkame.
 const STATE = process.env.SUREBET_STATE || path.join(DATA, 'state.json');
+// Jediná cesta zápisu state.json: tmp + fsync + rename + fsync adresára – záznam vlastníctva kariet ani
+// záznam epizódy Stake sa pri páde procesu/hosta nestratí a nerozbije (atómový aj trvalý zápis).
+function writeStateFile(st) {
+  const tmp = STATE + '.tmp';
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(st));
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, STATE);
+  try {
+    const dfd = fs.openSync(path.dirname(STATE), 'r');
+    try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+  } catch (_) {}
+}
 // Zápisy do state.json idú po jednom: zberače štartujú naraz a bez zámku si navzájom prepísali čísla kariet –
 // po reštarte potom program svoje okná nenašiel, otvoril nové a staré ostali visieť (12. 11. 2026).
 let tabLock = Promise.resolve();
@@ -432,7 +448,7 @@ async function ownTabRaw(name, permit = null, ledger = null, origin = null) {
     t = await newWindowTab(cfg.base, false, proxySpec, {isolate});
     st.tabs = {...(st.tabs || {}), [name]: t.id};
     st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
-    fs.writeFileSync(STATE, JSON.stringify(st));
+    writeStateFile(st);
     // Karta na zastaralej trase (zmena proxy) alebo mimo zoznamu sa nesmie nechať visieť: jej natívne pozadie
     // by bežalo bez interceptu a mimo rozpočet/zákaz, navyše na trase, ktorá už neplatí (fail-closed proxy).
     // closeStoppedTabs ju zavrie pri najbližšom pláne a skúša znova, kým sa nepotvrdí (umelý kľúč nikdy
@@ -496,7 +512,7 @@ async function recycleTabRaw(name, old) {
   await metered(name, tab);
   st.tabs = {...(st.tabs || {}), [name]: t.id};
   st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
-  fs.writeFileSync(STATE, JSON.stringify(st));
+  writeStateFile(st);
   ownedTargets[name] = t.id;            // sledovanie musí ísť za vymenovanou kartou, inak by zákaz nedokázal novú zavrieť
   tab.targetId = t.id;
   try { old.s.close(); } catch (_) {}
@@ -754,8 +770,17 @@ function stakeServerGen() {
   const raw = plan && plan.generation && plan.generation.stake;
   return isServerGeneration(raw) ? raw : null;   // STRIKTNE celé číslo >= 0 (false/'0'/null sa neprijímajú)
 }
+// Či hlava generácie nesie udelený grant (podľa rovnako čerstvého plánu ako serverGen). Bez plánu alebo
+// bez údaja = fail closed true: vyššia hlava sa považuje za cudzie vytlačenie, nie za obnoviteľný bump.
+function stakeServerClaimed() {
+  if (!GATE.ready()) return true;
+  const raw = plan && plan.generation_claimed && plan.generation_claimed.stake;
+  return raw !== false;
+}
 function stakeLifecycleReport() {
-  return {site: 'stake', phase: stakeLc.phase, generation: stakeServerGen(), at: Math.round((stakeLc.phaseAt || now()) * 1000) / 1000,
+  // Generácia je identita EPIZÓDY (CAS grant), nie čerstvého plánu: stop ACK zrevokovanej epizódy musí
+  // korelovať s epizódou, ktorá sa zastavuje – Inspector tak vie rozlíšiť ukončenie starého producenta.
+  return {site: 'stake', phase: stakeLc.phase, generation: stakeLc.episodeGen, at: Math.round((stakeLc.phaseAt || now()) * 1000) / 1000,
     ...(stakeLc.status === 'uncertain' && stakeLc.lastError ? {detail: String(stakeLc.lastError).slice(0, 120)} : {})};
 }
 // Kurzové položky Stake vo fronte odosielania: purge pri odvolaní generácie (všetky sú pre-revoke captures),
@@ -778,6 +803,14 @@ function stakeStaleWarn() {
 }
 async function stakeUpload(item, capturedLease) {
   const url = String(item && item.url || '');
+  // Root generácia epizódy pre VŠETKY stake položky (aj deny/state/traffic markery): striktný fencing brány
+  // ich bez nej zahodí. Vyznačuje sa generácia epizódy pri emisii – stop ACK/marker zhasnutej epizódy nesie
+  // jej generáciu a brána ho správne zafence-uje (koreláciu robí Inspector podľa hlásenia samotného).
+  // Vyznačená generácia sa nikdy neprepisuje (jednorázové bindGeneration).
+  if (STAKE_HOST_RE.test((() => { try { return new URL(url).hostname; } catch (_) { return ''; } })())
+      && isServerGeneration(stakeLc.episodeGen) && item.generation === undefined) {
+    item.generation = stakeLc.episodeGen;
+  }
   if (url.endsWith('/__surebet_state')) {
     try {
       let host = '';
@@ -794,6 +827,56 @@ async function stakeUpload(item, capturedLease) {
   }
   return upload(item);
 }
+
+// --- Stake epizodický grant (CAS voči bráne). Záznam epizódy je jediná perzistovaná autorita pokračovania:
+// zapisuje sa atomicky (tmp + rename + fsync súboru aj adresára) a nikdy sa nečíta ako oprávnenie bez CAS.
+function readEpisodeRecord() {
+  let raw;
+  try { raw = fs.readFileSync(STATE, 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return null;      // prvý štart: žiadny záznam je legitímny
+    throw e;                                        // nečitateľný súbor != žiadna epizóda (fail closed)
+  }
+  const st = JSON.parse(raw) || {};                 // poškodený JSON vyhodí – tichý bootstrap je zakázaný
+  const rec = st.stake_episode;
+  if (rec === undefined || rec === null) return null;
+  if (typeof rec !== 'object') throw new Error('stake_episode má cudzí tvar');
+  return rec;
+}
+async function writeEpisodeRecord(rec) {
+  return locked(async () => {
+    let st = {};
+    try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (e) {
+      if (!e || e.code !== 'ENOENT') throw e;       // poškodený súbor sa nesmie „opraviť“ prepisom – záznam by sa zahodil
+    }
+    if (rec === null) delete st.stake_episode; else st.stake_episode = rec;
+    writeStateFile(st);
+  });
+}
+// CAS transport: 200 = grant (advanced = novo udelený, false = replay potvrdený), 409 = konflikt hlavy
+// s autoritatívnou generáciou; ostatné = transportná chyba (retry s tou istou dvojicou).
+async function stakeCasPost(previous, claim) {
+  let response;
+  try {
+    response = await api('/api/ingest-stake-generation', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({previous, claim})});
+  } catch (e) { throw new Error('CAS: brána nedostupná (' + (e && e.message || e) + ')'); }
+  if (response.status === 409) {
+    const body = await response.json().catch(() => ({}));
+    return {kind: 'conflict', generation: Number.isSafeInteger(body.generation) ? body.generation : null,
+      claimed: body.claimed !== false, error: typeof body.error === 'string' ? body.error : null};
+  }
+  if (!response.ok) throw new Error('CAS: registrácia epizódy zlyhala (HTTP ' + response.status + ')');
+  const body = await response.json().catch(() => ({}));
+  return {kind: 'ok', generation: body.generation, advanced: body.advanced === true};
+}
+const stakeEpisodes = createEpisodeClaimer({
+  casPost: stakeCasPost,
+  randomToken: () => randomUUID(),
+  planned: () => stakeServerGen(),
+  readRecord: readEpisodeRecord,
+  writeRecord: writeEpisodeRecord,
+  now,
+});
 
 const stakeRes = new TargetResources();
 let stakeResLast = null;
@@ -813,13 +896,16 @@ const stakeLc = createStakeLifecycle({
     if (st.tabs?.stake !== id) throw new Error('Záznam vlastníctva sa počas upratovania zmenil.');
     delete st.tabs.stake;
     if (st.routes) delete st.routes.stake;
-    fs.writeFileSync(STATE + '.tmp', JSON.stringify(st), {mode: 0o600});
-    fs.renameSync(STATE + '.tmp', STATE);
+    writeStateFile(st);
   }),
   resolveProxy: () => stakeProxyMemo(),
   isOff: () => off('stake'),
   access: () => stakeAccessMemo(),
   serverGen: () => stakeServerGen(),
+  serverClaimed: () => stakeServerClaimed(),
+  claimEpisode: stakeEpisodes.claimEpisode,
+  revokeEpisode: stakeEpisodes.revokeEpisode,
+  forfeitEpisode: stakeEpisodes.forfeitEpisode,
   makeTab: async (session, proxy) => {
     const tab = new Tab(session);
     await tab.prepare();
@@ -880,8 +966,11 @@ async function stakeLoop() {
       lease = await stakeLc.open();
       const tab = lease.tab;
       ledger = new ResourceLedger();
+      // Strata epizódy: len DOKÁZANÉ vytlačenie (plán hlási vyššiu generáciu) ukončí zber pre generáciu;
+      // oneskorený/chýbajúci plán je pauza publikácie (acceptOddsCapture), nie strata – enforce rozhodne.
       const lost = () => off('stake') || !!stakeAccessMemo().blocked || stakeLc.phase !== 'running' ||
-        stakeLc.lease() !== lease || stakeServerGen() !== lease.serverGen || tab.closed || !!ledger.incomplete;
+        stakeLc.lease() !== lease || (isServerGeneration(stakeServerGen()) && stakeServerGen() > lease.serverGen) ||
+        tab.closed || !!ledger.incomplete;
       const col = new StakeCollector({...d, off: lost, networkPaced: true,
         evalAsync: e => tab.evaluateAsync(e, 30000), upload: item => stakeUpload(item, lease)});
       if (!networkPacedConfirmed(col)) {

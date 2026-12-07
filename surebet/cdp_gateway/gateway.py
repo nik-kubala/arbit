@@ -82,12 +82,13 @@ MAX_TRAFFIC_AUTOMATS = 4        # počítadlá prenosu (traffic.mjs) na stránku
 STALE_LIFECYCLE_PHASES = ("paused", "recovering", "reconnecting", "lost")   # nike_lifecycle mimo aktívneho zberu
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_REVOKE_PREFIX = "revoke:"
 
 
 def _generation_fenced(mod: ModuleType) -> bool:
-    """Stránka s plným epizodickým fencingom (nike): KAŽDÁ položka musí niesť generáciu aktuálne
-    udeleného grantu (CAS), inak sa odmietne bez jediného vedľajšieho efektu – vrátane markerov."""
+    """Data and current collector markers require a grant for this producer episode."""
     return bool(getattr(mod, "GENERATION_FENCED_MARKERS", False))
+
 
 def _fixture_market_expiry(fx: Any, now: float) -> float:
     """Najneskoršia expirácia čerstvého ponúkaného trhu zápasu (0 = žiadny použiteľný dôkaz).
@@ -105,7 +106,6 @@ def _fixture_market_expiry(fx: Any, now: float) -> float:
     if expiry and fx.start is not None:
         expiry = min(expiry, fx.start)
     return expiry
-
 
 
 def _host_in(host: str, suffixes: Iterable[str]) -> str | None:
@@ -169,10 +169,15 @@ class StatesCorrupt(ValueError):
 class SiteStates:
     """Trvalé stavy stránok `<state-dir>/sites.json` (atómový zápis, flock, načítanie pri zmene mtime).
 
-    Zapisuje brána (blokovanie hlásené zberačom) aj operátor (CLI `sites`); chýbajúca stránka = enabled.
-    Každá zmena je kontrola-a-zápis pod zámkom súboru (`allowed_from`), aby sa súbežné rozhodnutia neprepísali.
-    Okrem stavov drží `generation` (inkarnácia kolekcie): rastie iba pri prechode stránky DO stavu enabled,
-    takže zberač aj brána vedia odmietnuť capture zo zrevokovanej epizódy nahrádzajúci sa po re-enable."""
+    Zapisuje brána (blokovanie hlásené zberačom, CAS registrácia epizód) aj operátor (CLI `sites`);
+    chýbajúca stránka = enabled. Každá zmena je kontrola-a-zápis pod zámkom súboru (`allowed_from`,
+    CAS `claim_generation`), aby sa súbežné rozhodnutia neprepísali. Autorita generácií je tu:
+    `generation` rastie pri prechode DO enabled a pri každom novom udelení epizódy; `claims` viaže
+    aktuálnu generáciu na token epizódy, ktorá si ho vyziadala – len položky s generáciou udeleného
+    grantu prejdú striktným fencingom. Zápis je read-modify-write surového súboru: nedotknuté stránky,
+    neznáme polia aj nevalidné položky sekcií ostávajú doslova. Súbor je JEDINÁ autorita – pamäť sa
+    nikdy nezliepa späť do staršieho obsahu: generácie zahodí len zapisovač, ktorý nezapisuje cez
+    túto triedu (zastaralé vydanie CLI), a koordinované vydanie všetkých ciest je súčasť nasadenia."""
 
     def __init__(self, path: Path, clock: Callable[[], float] = time.time):
         self.path, self._clock = Path(path), clock
@@ -210,7 +215,7 @@ class SiteStates:
                 raise StatesCorrupt(str(e)) from None
             if mtime != self._bad_mtime:     # raz na verziu súboru, nie každú sekundu
                 self._bad_mtime = mtime
-                log.error("%s: poškodený súbor stavov (%s), ponechávam predošlé stavy", self.path, e)
+            log.error("%s: poškodený súbor stavov (%s), ponechávam predošlé stavy", self.path, e)
             return
         sites = {}
         for name, s in data["sites"].items():
@@ -247,10 +252,73 @@ class SiteStates:
         return self._gen.get(site, 0)
 
     def claimed(self, site: str) -> bool:
-        """Je aktuálna generácia udelená epizóde cez CAS registráciu? Počiatočná 0 ani bump z re-enable
-        operátora grant nemajú – položky s takouto generáciou sa striktným stránkam neprijímajú."""
+        """Je aktuálna generácia udelená epizóde cez CAS registráciu? Bez grantu (počiatočná 0 ani bump
+        z re-enable operátora ho nemajú) položky striktným stránkam neprejdú – taká generácia nemá producenta."""
         c = self._claims.get(site)
         return c is not None and c["generation"] == self._gen.get(site, 0)
+
+    def claim_generation(self, site: str, previous: int, claim: str) -> tuple[str, int]:
+        """Compare-and-swap registrácia epizódy pod zámkom súboru (perzistovaný grant +1).
+
+        Výsledok: ("advanced", g) – táto požiadavka udelila grant previous+1 (atomicky, raz);
+        ("replayed", g) – identický replay vlastníka (rovnaké previous aj claim), nič sa nezapisuje;
+        ("conflict", g) / ("not_enabled", g) / ("inconsistent", g) – nič sa nezapisuje: iný
+        nárokovateľ, nesediacie previous, nepovolená/odmietnutá stránka (vrátane neuloženého
+        odmietnutia v pamäti – žiadne vzkriesenie disable ani denial epizódy, ani replay) alebo
+        rozbité generačné sekcie pri existujúcom grante. Číta sa vždy čerstvo pod flock –
+        žiadna rotácia z pred-refresh pamäte; zápisom sa nenormalizuje nič z cudzích sekcií."""
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_suffix(".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._mtime = None
+            self.reload(strict=True)
+            cur = self._gen.get(site, 0)
+            receipt = self._claims.get(site)
+            if self.get(site)["state"] != ENABLED:   # volatile-aware: neuložené denial blokuje aj replay
+                return "not_enabled", cur            # vypnutá/zamietnutá stránka nemá živú epizódu – grant sa neudelí
+            # Nečitateľný stav nie je prvý štart: opätovné vydanie čísla by pustilo starú kartu.
+            if site in self._gen_raw or site in self._claims_raw or (receipt and receipt["generation"] > cur):
+                return "inconsistent", cur
+            if receipt is not None and receipt["generation"] == cur \
+                    and receipt["generation"] == previous + 1 and receipt["claim"] == claim:
+                return "replayed", cur           # stratená odpoveď vlastníka: potvrdzuje sa, nikdy sa neprepisuje
+            if cur != previous:
+                return "conflict", cur           # stale/mismatch: iný nárokovateľ nikdy nepokračuje v cudzej epizóde
+            active = receipt is not None and receipt["generation"] == cur
+            if site == "nike":
+                # Niké rotates directly on target replacement; Stake first revokes its owned head.
+                if claim.startswith(_REVOKE_PREFIX):
+                    return "conflict", cur
+            elif claim.startswith(_REVOKE_PREFIX):
+                # Revokácia je viazaná na vlastníctvo: token nesie grant, ktorý odvoláva (revoke:<claim>).
+                # Bez zhody s udeleným grantom hlavy nezasiahne – cudzia revokácia nikdy nezabije epizódu.
+                if not (active and receipt["claim"] == claim[len("revoke:"):]):
+                    return "conflict", cur
+            elif active:
+                # Hlava nesie cudzí živý grant: posunúť ju bootstrapom = ukradnúť epizódu víťazovi
+                # (zberateľ so strateným/malformed záznamom by inak strčil víťaza len čerstvým plánom).
+                return "conflict", cur
+            elif cur == 0 and site not in self._gen:
+                # Chýbajúci súbor, chýbajúca položka generácie ani zmazaná sekcia NIE JE prvý štart:
+                # tichý bootstrap 0→1 by vzkriesil historicky odvolanú generáciu 1. Inicializáciu píše
+                # výlučne operátor cez `sites enable` (explicitná 0 v sekcii), nie klient.
+                return "inconsistent", cur
+            gens = dict(self._gen)
+            gens[site] = previous + 1
+            claims = dict(self._claims)
+            if claim.startswith("revoke:"):
+                # Revokačný posun hlavy NIE JE grant epizódy: hlava zostane NEUDELENÁ, aby sa zberateľ
+                # po vlastnom odvolaní obnovil bootstrapom (nie trvalým konfliktom). Replay revokácie je
+                # moot conflict – generácia je mŕtva tak či tak, čo je jediná potrebná záruka.
+                claims.pop(site, None)
+            else:
+                claims[site] = {"generation": previous + 1, "claim": claim}
+            sites = {k: dict(v) for k, v in self._sites.items()}
+            self._write_locked(sites, gens, claims, lock)
+            self._mtime = None
+            self.reload()
+            return "advanced", previous + 1
 
     def get(self, site: str) -> dict:
         s = self._volatile.get(site) or self._sites.get(site) or {}
@@ -284,7 +352,8 @@ class SiteStates:
         """Atómový prepis sites.json pod držaným flock zámkom; všetky sekcie sa zapisujú naraz,
         aby ich žiadna cesta neprepla (generácie a granty musia prežiť aj operátorský sites enable).
         Neznáme top-level kľúče a surové nevalidné položky sekcií sa zapisujú späť nezmenené –
-        zapisovacia cesta nikdy nezahodí dáta, ktoré sama nečíta."""
+        zapisovacia cesta nikdy nezahodí dáta, ktoré sama nečíta. fsync súboru + fsync adresára po
+        os.replace: atomický (rename) aj trvalý (prežije pád hosta) zápis."""
         payload = dict(self._extra)
         payload.update({"version": 1, "sites": sites,
                         "generations": {**self._gen_raw, **gens},
@@ -300,6 +369,11 @@ class SiteStates:
                 os.chown(tmp, owner.st_uid, owner.st_gid)
                 os.chown(lock.name, owner.st_uid, owner.st_gid)
             os.replace(tmp, self.path)
+            dirfd = os.open(self.path.parent, os.O_RDONLY)      # rename je atomický; fsync adresára ho robí trvalým
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -330,8 +404,14 @@ class SiteStates:
             # Generácia rastie iba pri prechode DO enabled: počas nepovolenej epizódy capture neprejde
             # stavovou bránou a po re-enable sa pre-revoke položky odlíšia od novej inkarnácie. Počas
             # vypnutej epizódy je tak aktuálna generácia == generácia ukončenej kolekcie (korelácia stop ACK).
-            # Bump z re-enable NIE je grant: epizóda si ho musí vyziadat CAS registráciou.
+            # Bump z re-enable NIE je grant: epizóda si ho musí vyziadať CAS registráciou (generácia sa posunie znovu).
             gens = dict(self._gen)
+            if state == ENABLED and site not in gens:
+                # Explicitná inicializácia operátorom: súbor nesie dôkaz prvého použitia (0, neudelená),
+                # chýbajúca položka by bola neodlíšiteľná od straty sekcie – CAS z nej odmietne bootstrap.
+                # Zápis ide pred prípadným bumpom prechodu: prvý disable+enable cyklus panenskej stránky
+                # tak stále zmení generáciu (0→1) a invalidate zostane zachovaná.
+                gens[site] = 0
             if state == ENABLED and prev_state != ENABLED:
                 gens[site] = gens.get(site, 0) + 1
             self._write_locked(sites, gens, dict(self._claims), lock)
@@ -339,44 +419,6 @@ class SiteStates:
             self._mtime = None
             self.reload()
         return True
-
-    def claim_generation(self, site: str, previous: int, claim: str) -> tuple[str, int]:
-        """Compare-and-swap registrácia epizódy pod zámkom súboru (perzistovaný grant +1).
-
-        Výsledok: ("advanced", g) – táto požiadavka udelila grant previous+1 (atomicky, raz);
-        ("replayed", g) – identický replay vlastníka (rovnaké previous aj claim), nič sa nezapisuje;
-        ("conflict", g) / ("not_enabled", g) / ("inconsistent", g) – nič sa nezapisuje: iný
-        nárokovateľ, nesediacie previous, nepovolená/odmietnutá stránka (vrátane neuloženého
-        odmietnutia v pamäti – žiadne vzkriesenie disable ani denial epizódy, ani replay) alebo
-        rozbité generačné sekcie pri existujúcom grante. Číta sa vždy čerstvo pod flock –
-        žiadna rotácia z pred-refresh pamäte; zápisom sa nenormalizuje nič z cudzích sekcií."""
-        import fcntl
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path.with_suffix(".lock"), "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._mtime = None
-            self.reload(strict=True)
-            cur = self._gen.get(site, 0)
-            receipt = self._claims.get(site)
-            if self.get(site)["state"] != ENABLED:   # volatile-aware: neuložené denial blokuje aj replay
-                return "not_enabled", cur            # vypnutá/zamietnutá stránka nemá živú epizódu – grant sa neudelí
-            # Nečitateľný stav nie je prvý štart: opätovné vydanie čísla by pustilo starú kartu.
-            if site in self._gen_raw or site in self._claims_raw or (receipt and receipt["generation"] > cur):
-                return "inconsistent", cur
-            if receipt is not None and receipt["generation"] == cur \
-                    and receipt["generation"] == previous + 1 and receipt["claim"] == claim:
-                return "replayed", cur           # stratená odpoveď vlastníka: potvrdzuje sa, nikdy sa neprepisuje
-            if cur != previous:
-                return "conflict", cur           # stale/mismatch: iný nárokovateľ nikdy nepokračuje v cudzej epizóde
-            gens = dict(self._gen)
-            gens[site] = previous + 1
-            claims = dict(self._claims)
-            claims[site] = {"generation": previous + 1, "claim": claim}
-            sites = {k: dict(v) for k, v in self._sites.items()}
-            self._write_locked(sites, gens, claims, lock)
-            self._mtime = None
-            self.reload()
-            return "advanced", previous + 1
 
 @dataclass
 class _Site:
@@ -531,6 +573,33 @@ class Gateway:
         log.info("%s: prechod do enabled – nová inkarnácia kolekcie (generácia %d), export zahodený",
                  site.name, self.states.generation(site.name))
 
+    def _claim_site_generation(self, site: str, previous: int, claim: str) -> dict:
+        """Spoločné jadro CAS registrácie epizódy. Odpoveď vždy nesie autoritatívnu generáciu
+        brány (nikdy nie claim token); `ok` len pre vlastníka grantu – čerstvo udeleného
+        (advanced) aj replikovaného (replayed, advanced=False). Posun generácie invaliduje
+        export hneď (nie až pri ďalšom ingest/pumpe): pre-epizóda dáta sa neoživia."""
+        with self._lock:
+            if site not in self.sites:
+                return {"ok": False, "error": "unknown_site", "generation": 0, "advanced": False}
+            try:
+                outcome, generation = self.states.claim_generation(site, previous, claim)
+            except (StatesCorrupt, OSError) as e:
+                log.error("%s: CAS registrácia epizódy zlyhala (%s) – nič sa nezapísalo", site, e)
+                return {"ok": False, "error": "state_store_error", "generation": 0, "advanced": False}
+            if outcome == "advanced":
+                self._sync_states()     # rotácia z invaliduje export a balík hneď, nie až pri ďalšom ingest/pumpe
+                self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
+                log.info("%s: udelená epizóda generácie %d (CAS)", site, generation)
+            ok = outcome in ("advanced", "replayed")
+            # `claimed` rozlišuje konflikty: hlava bez udeleného grantu (operátorský bump po disable)
+            # je legitímne obnoviteľná bootstrapon; udelená hlava patrí inému producentovi (vytlačenie).
+            return {"ok": ok, "generation": generation, "advanced": outcome == "advanced",
+                    "claimed": self.states.claimed(site), "error": None if ok else outcome}
+
+    def claim_stake_generation(self, previous: int, claim: str) -> dict:
+        """HTTP brána CAS registrácie epizódy Stake (POST /api/ingest-stake-generation)."""
+        return self._claim_site_generation("stake", previous, claim)
+
 
     def site_state(self, name: str, now: float) -> tuple[str, str | None]:
         st = self.states.get(name)
@@ -544,22 +613,7 @@ class Gateway:
         return ENABLED, None
 
     def claim_nike_generation(self, previous: int, claim: str) -> dict:
-        """HTTP brána CAS registrácie epizódy Niké. Odpoveď vždy nesie autoritatívnu generáciu
-        (nikdy nie claim UUID); `ok` len pre vlastníka grantu – čerstvo udeleného aj replikovaného."""
-        with self._lock:
-            if "nike" not in self.sites:
-                return {"ok": False, "error": "unknown_site", "generation": 0, "advanced": False}
-            try:
-                outcome, generation = self.states.claim_generation("nike", previous, claim)
-            except (StatesCorrupt, OSError) as e:
-                log.error("nike: CAS registrácia epizódy zlyhala (%s) – nič sa nezapísalo", e)
-                return {"ok": False, "error": "state_store_error", "generation": 0, "advanced": False}
-            if outcome == "advanced":
-                self._sync_states()     # rotácia z invaliduje export a balík hneď, nie až pri ďalšom ingest/pumpe
-                self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
-            ok = outcome in ("advanced", "replayed")
-            return {"ok": ok, "generation": generation, "advanced": outcome == "advanced",
-                    "error": None if ok else outcome}
+        return self._claim_site_generation("nike", previous, claim)
 
     def disabled(self) -> list[str]:
         """Stránky, ktoré automat nesmie zbierať: nie povolené, nenakonfigurované alebo s natívnym producentom."""
@@ -642,22 +696,34 @@ class Gateway:
         if name := next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None):
             site = self.sites[name]
             strict = _generation_fenced(site.module)
-            current = self.states.generation(name)
             gen = raw.get(GEN_KEY)
             if isinstance(gen, float) and gen.is_integer():
                 gen = int(gen)                  # JSON serializácia niektorých klientov posiela integrály ako float
-            # Striktná stránka (nike): jediná platná generácia je generácia aktuálne udeleného grantu
-            # (CAS registrácia epizódy). Číselná zhoda bez grantu (počiatočná 0, bump z re-enable
-            # operátora) nestačí – taká generácia nemá žiadneho producenta.
+            current = self.states.generation(name)
+            # Striktná stránka (GENERATION_FENCED_MARKERS): jediná platná generácia je generácia aktuálne
+            # udeleného grantu (CAS registrácia epizódy). Číselná zhoda bez grantu (počiatočná 0, bump
+            # z re-enable operátora) nestačí – taká generácia nemá žiadneho producenta. Všetko ostatné
+            # vrátane markerov sa odmietne BEZ vedľajšieho efektu: zastaralý producent nesmie vymysleným
+            # odmietnutím zablokovať novší zdroj (dôkaz odmietnutia hlási epizóda, ktorá naň doplatí).
             granted = type(gen) is int and gen == current and (not strict or self.states.claimed(name))
-            if strict and via is not None:      # Niké nemá pomocný kanál: via je vždy cudzia/mylná položka
+            if strict and via is not None:      # striktné stránky nemajú pomocný kanál: via je vždy cudzia položka
                 site.rejected["unknown_via"] += 1
                 return "unknown_via"
             if marker:      # hlásenie Chance (via) patrí pomocnému kanálu, nie celej stránke Tipsportu
+                data = raw.get("data")
                 if strict and not granted:
+                    # Stop/incomplete ACK je retrospektíva epizódy, ktorá práve zhasla: revoke posunie hlavu
+                    # PRED zatvorením karty, takže prísny fence by ho vždy zahodil a dôkaz zastavenia by
+                    # nikdy nedošiel. Lifecycle-only hlásenie prejde oklieštené len o `lifecycle` – žiadne
+                    # deny (kradnuteľné) ani collector_state/dáta mŕtvej epizódy sa nezaznamenajú.
+                    if (name != "nike" and marker == "/__surebet_state" and isinstance(data, dict)
+                            and isinstance(data.get("lifecycle"), dict)):
+                        return self._marker(via if via in self.aux else name, marker,
+                                            {"lifecycle": data["lifecycle"]}, now, automat, at, gen,
+                                            stripped=True)
                     site.rejected["stale_generation"] += 1
                     return "stale_generation"   # ani deny: bez stopy, bez potvrdenia – zákaz drží zberač lokálne
-                return self._marker(via if via in self.aux else name, marker, raw.get("data"), now, automat, at, gen)
+                return self._marker(via if via in self.aux else name, marker, data, now, automat, at, gen)
             if via is not None and via not in self.aux:
                 site.rejected["unknown_via"] += 1
                 return "unknown_via"
@@ -668,8 +734,8 @@ class Gateway:
                 site.disabled_contact_at = now
                 return "site_disabled"
             # Inkarnácia kolekcie: capture zo zrevokovanej epizódy (pred re-enable) ani od zastaralého
-            # zberača nikdy neprejde. Položka bez `generation` = legacy zberač – správanie ako doteraz,
-            # fencing získa automaticky, keď jeho upload pipeline začne generáciu posielať.
+            # zberača nikdy neprejde. Položka bez `generation` = legacy zberač – neprísné stránky ju prijímajú
+            # ako doteraz, striktná stránka ju odmietne (bez grantu nemá producenta).
             if strict:
                 ok = granted
             else:
@@ -725,7 +791,7 @@ class Gateway:
         return "unrouted"
 
     def _marker(self, name: str, marker: str, data: Any, now: float, automat: str, at: float,
-                gen: Any = None) -> str | None:
+                gen: Any = None, stripped: bool = False) -> str | None:
         """`__surebet_blocked` zastaví stránku (trvalo), `__surebet_state` je len prevádzkový stav zberača,
         `__surebet_traffic` kumulatívne počítadlá prenosu karty (nie je kontakt zberača – posiela sa aj pri vypnutej stránke).
         Striktné stránky sem vstúpia len s udeleným grantom (`_route` fence): všetko, čo sa tu zaznamená,
@@ -737,7 +803,11 @@ class Gateway:
         rec.contact_at = now
         if marker == "/__surebet_blocked":
             return None if self._block(name, data, automat) else "denial_not_persisted"
-        if rec.collector_state_at is None or rec.collector_state_at <= at:
+        # Ok lieštené lifecycle-only hlásenie (striktný fence pustil len dôkaz zastavenia mŕtvej epizódy)
+        # nie je stav zberača: ukladalo by sa ako falošný collector_state. Ukladá sa len plné hlásenie.
+        if stripped:
+            pass
+        elif rec.collector_state_at is None or rec.collector_state_at <= at:
             rec.collector_state, rec.collector_state_at = _bounded(data), at
             if isinstance(rec, _Site):
                 rec.collector_state_gen = gen if type(gen) is int else None
@@ -745,9 +815,11 @@ class Gateway:
         # nefence-uje generáciou: koreláciu robí Inspector cez `generation` v samotnom hlásení. Brána len
         # validuje tvar a posúva ďalej – nikdy sama nevymyslí fázu (ticho nie je dôkaz zastavenia).
         rep = _lifecycle_report(name, data, now) if isinstance(rec, _Site) else None
+        # Korelácia je v hlásení samotnom (`generation` nesie epizódu, ktorej hlásenie patrí): striktná
+        # stránka hlási stop/epizódu aj po posune hlavy (revoke/re-enable), preto sa generácia hlásenia
+        # neporovnáva s aktuálnou hlavou. Inspector vie podľa nej spárovať zastavenie s epizódou.
         if (rep is not None
-                and (not getattr(rec.module, "REQUIRES_GENERATION", False)
-                     or rep["generation"] == self.states.generation(name))
+                and (name != "nike" or rep["generation"] == self.states.generation(name))
                 and rep["at"] <= now + FUTURE_SEC
                 and (rec.lifecycle is None or rep["at"] >= rec.lifecycle.get("at", 0.0))):
             rec.lifecycle = rep
@@ -816,17 +888,17 @@ class Gateway:
             now = self._clock()
             for name, site in self.sites.items():
                 state, reason = self.site_state(name, now)
-                fenced = _generation_fenced(site.module)
+                nike_health = name == "nike"
                 try:
                     for _ in range(2):                  # strata dávky -> resync -> hneď nová snímka
                         lost = []
                         for b in site.source.collect():
-                            if fenced:
+                            if nike_health:
                                 self._freshness_update(site, b, now)   # aj zánik trhu počas pauzy platí
                             if state != ENABLED:
                                 b = replace(b, health=Health(False, state, (f"{state}: {reason or name}",),
                                                              b.health.ttl))
-                            elif fenced and b.health.usable:
+                            elif nike_health and b.health.usable:
                                 verdict = self._strict_health(name, site, now)
                                 if verdict is not None:
                                     why, detail = verdict
@@ -871,6 +943,10 @@ class Gateway:
         plan: dict[str, Any] = {"at": now, "disabled": disabled,
                                 "sites": [name for name in self.sites if name not in disabled]}
         plan[GEN_KEY] = {name: self.states.generation(name) for name in self.sites}
+        # Či hlava generácie nesie udelený grant epizódy: zberač podľa toho rozlíši cudzie vytlačenie
+        # (udelená hlava = iný producent, fail closed) od operátorského posunu bez grantu (re-enable),
+        # ktorý je legitímne obnoviteľný bez manuálneho zásahu.
+        plan["generation_claimed"] = {name: self.states.claimed(name) for name in self.sites}
         for kind, per_site in frags.items():
             plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
         boosts = {name: self.active_boosts(name, now) for name in self.sites if name not in disabled}
@@ -1014,8 +1090,7 @@ class Gateway:
                     "deadline_at": rec["deadline_at"],
                     "force_fresh": rec["req"].requires_new_source_confirmation,
                 }
-                site = self.sites.get(rec["site"])
-                if site is not None and _generation_fenced(site.module):
+                if rec["site"] == "nike":
                     row["generation"] = rec["generation"]   # zberač ho vracia v ACK; inak sa lístok neodovzdá
                 items.append(row)
                 by_site.setdefault(rec["site"], []).append(row)
@@ -1030,8 +1105,7 @@ class Gateway:
             rec = self._pending_verifies.get(request_id)
             if rec is None:
                 return False
-            site = self.sites.get(rec["site"])
-            if site is not None and _generation_fenced(site.module):
+            if rec["site"] == "nike":
                 gen = generation
                 if isinstance(gen, float) and gen.is_integer():
                     gen = int(gen)
@@ -1363,7 +1437,8 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     return self._send(400, {"error": "bad_request"})
                 res = gw.request_refresh(req)
                 return self._send(200, res.to_json())
-            if path == "/api/ingest-nike-generation":
+            if path in ("/api/ingest-nike-generation", "/api/ingest-stake-generation"):
+                stake = path == "/api/ingest-stake-generation"
                 if not self._collector():
                     return
                 try:
@@ -1381,19 +1456,23 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                         previous = int(previous)            # integrálny float ako v ingest fencingu
                     if isinstance(previous, bool) or not isinstance(previous, int) or previous < 0:
                         raise ValueError("previous")
-                    if not isinstance(claim, str) or not _UUID.match(claim):
+                    if not isinstance(claim, str) or (
+                            not _UUID.match(claim)
+                            and not (stake and claim.startswith(_REVOKE_PREFIX)
+                                     and _UUID.match(claim[len(_REVOKE_PREFIX):]))):
                         raise ValueError("claim")
                 except (ValueError, KeyError, TypeError):
                     return self._send(400, {"error": "bad_request"})
                 gw.touch(self._automat())
-                out = gw.claim_nike_generation(previous, claim)
+                register = gw.claim_stake_generation if stake else gw.claim_nike_generation
+                out = register(previous, claim)
                 if out["error"] == "unknown_site":
                     return self._send(404, {"error": "unknown_site", "generation": out["generation"]})
                 if out["error"] == "state_store_error":
                     return self._send(500, {"error": "state_store_error"})
                 if not out["ok"]:
                     return self._send(409, {"generation": out["generation"], "advanced": False,
-                                            "error": out["error"]})
+                                            **({"claimed": out["claimed"]} if stake else {}), "error": out["error"]})
                 return self._send(200, {"generation": out["generation"], "advanced": out["advanced"], "ok": True})
             if path == "/api/ingest-verify-result":
                 if not self._collector():

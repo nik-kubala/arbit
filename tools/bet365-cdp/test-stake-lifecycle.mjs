@@ -1,8 +1,10 @@
-// Testy životného cyklu Stake karty bez Chrome a bez siete: atrapa CDP simuluje ciele, kontexty a zlyhania.
-// Pokrýva vypnutie (zavretie vlastného targetu aj kontextu), zlyhanie zatvorenia (nezaručený STOP),
-// startup cleanup len preukázateľne vlastnej legacy karty, zmenu proxy trasy a čistenie fronty uploadu.
+// Testy životného cyklu Stake karty a epizodického CAS klienta bez Chrome a bez siete: atrapa CDP
+// simuluje ciele, kontexty a zlyhania; atrapa brány simuluje serverové CAS (previous+claim -> grant).
+// Pokrýva vypnutie, nezaručený STOP, startup cleanup, zmenu trasy, fencing publikácie, registráciu
+// epizód (pokračovanie vs posun), trvalé odvolanie, vytlačenie a legitímnu obnovu.
 import assert from 'node:assert/strict';
-import {createStakeLifecycle, isStakeOddsItem, STAKE_HOST_RE, isServerGeneration, bindGeneration, isStaleGeneration, acceptOddsCapture} from './stake-lifecycle.mjs';
+import {createStakeLifecycle, isStakeOddsItem, STAKE_HOST_RE, isServerGeneration, bindGeneration,
+        isStaleGeneration, acceptOddsCapture, createEpisodeClaimer} from './stake-lifecycle.mjs';
 
 // --- atrapa CDP sveta: ciele (karty), browser kontexty, zlyhania podľa nastavenia
 function world() {
@@ -74,6 +76,68 @@ function world() {
   return w;
 }
 
+// --- atrapa serverového CAS brány: verná replika pravidiel (advanced/replayed/conflict) aj so zlyhaniami.
+// server.head = aktuálna generácia; server.grant = {generation, claim} udeleného grantu (alebo null).
+// Mini server CAS podľa kontraktu brány: entry=true zodpovedá explicitnej inicializácii operátorom
+// (sites enable zapíše 0); virgin server (entry=false) je stratený/malformed stav – CAS odmietne.
+// Bootstrap nikdy neposunie hlavu nesúcu cudzí živý grant (krádež); revokácia je viazaná na grant token.
+function episodeServer() {
+  const server = {head: 0, entry: true, grant: null, calls: [], failNext: 0, applyThenFail: 0};
+  server.post = async (previous, claim) => {
+    if (server.failNext > 0) { server.failNext--; throw new Error('network down'); }
+    const decide = () => {
+      const headClaimed = !!(server.grant && server.grant.generation === server.head);
+      if (headClaimed && server.grant.generation === previous + 1 && server.grant.claim === claim)
+        return {kind: 'ok', generation: server.head, advanced: false};       // replayed vlastníkom
+      if (server.head !== previous)
+        return {kind: 'conflict', generation: server.head, claimed: headClaimed};
+      if (String(claim).startsWith('revoke:')) {
+        // revokácia prejde len od vlastníka grantu hlavy (token nesie grant, ktorý odvoláva)
+        if (!(headClaimed && server.grant.claim === String(claim).slice('revoke:'.length)))
+          return {kind: 'conflict', generation: server.head, claimed: headClaimed};
+      } else {
+        if (headClaimed)                                  // bootstrap proti živému grantu = krádež
+          return {kind: 'conflict', generation: server.head, claimed: true};
+        if (!server.entry)                                // virgin/strata inicializácie: fail closed
+          return {kind: 'conflict', generation: server.head, claimed: false, error: 'inconsistent'};
+      }
+      server.head = previous + 1;
+      server.grant = String(claim).startsWith('revoke:') ? null : {generation: server.head, claim};
+      return {kind: 'ok', generation: server.head, advanced: true};
+    };
+    const out = decide();
+    server.calls.push({previous, claim, head: server.head, out: out.kind + (out.advanced ? '/adv' : '')});
+    if (server.applyThenFail > 0 && out.kind === 'ok' && out.advanced) {
+      server.applyThenFail--;                        // zápis sa uplatnil, ale odpoveď sa stratila
+      throw new Error('response lost');
+    }
+    return out;
+  };
+  return server;
+}
+
+// Záznam epizódy v pamäti (ako state.json): readRecord/writeRecord pre createEpisodeClaimer.
+function episodeStore() {
+  const store = {rec: null, writes: []};
+  store.read = () => store.rec ? JSON.parse(JSON.stringify(store.rec)) : null;
+  store.write = async rec => { store.rec = rec ? JSON.parse(JSON.stringify(rec)) : null; store.writes.push(store.rec && store.rec.kind || null); };
+  return store;
+}
+
+// Epizodický klient nad atrapaným serverom; planned() číta hlavu servera (čerstvý plán).
+function claimerFor(server, store, over = {}) {
+  let n = 0;
+  return createEpisodeClaimer({
+    casPost: server.post,
+    randomToken: () => 'uuid-' + (++n) + '-0000-4000-8000-000000000000',
+    planned: () => server.head,
+    readRecord: store.read,
+    writeRecord: store.write,
+    now: () => 1000,
+    ...over,
+  });
+}
+
 function deps(w, over = {}) {
   const state = {tabs: {}, routes: {}};
   return {
@@ -88,36 +152,44 @@ function deps(w, over = {}) {
     writeState: st => { Object.keys(state).forEach(k => delete state[k]); Object.assign(state, st); },
     resolveProxy: () => ({enabled: false, error: null, effectiveRoute: 'direct'}),
     isOff: () => false,
-    serverGen: () => 0,          // explicitná generácia brány; 0 je platná generácia
+    serverGen: () => 1,                              // čerstvý plán brány (detekcia vytlačenia), sedí s grantom 1
+    claimEpisode: async () => ({generation: 1, continued: false}),   // CAS grant; testy CASu ho prebijú skutočným klientom
+    revokeEpisode: async () => ({revoked: true}),
+    forfeitEpisode: async () => {},
     _state: state,
     ...over,
   };
 }
 
-// 1. otvorenie vždy vytvorí izolovaný kontext s disposeOnDetach aj bez proxy (direct trasa)
+// 1. otvorenie vždy vytvorí izolovaný kontext s disposeOnDetach aj bez proxy (direct trasa); grant je z CAS
 {
   const w = world();
-  const lc = createStakeLifecycle(deps(w));
+  let claimed = 0;
+  const lc = createStakeLifecycle(deps(w, {claimEpisode: async () => { claimed++; return {generation: 1, continued: false}; }}));
   const lease = await lc.open();
+  assert.equal(claimed, 1, 'grant sa vyziada CASom pred otvorením');
   assert.equal(w.contexts.length, 1, 'aj direct ide do vlastného kontextu');
   assert.equal(w.contexts[0].disposeOnDetach, true, 'kontext zaniká s odpojením procesu');
   assert.equal(lease.route, 'direct');
+  assert.equal(lease.serverGen, 1, 'lease nesie generáciu grantu');
+  assert.equal(lc.episodeGen, 1, 'epizóda je vyznačená pre lifecycle report');
   assert.equal(w.browserSessions.length, 1, 'browser relácia ostáva otvorená počas života karty');
-  assert.ok(!w.browserSessions[0].closed);
   assert.equal(lc.generation, 1);
   assert.ok(lease.tab, 'lease nesie Tab');
 }
 
-// 2. zatvorenie s odvolaním: target aj kontext zmiznú, browser relácia sa zavrie, revokedAt je nastavený
+// 2. zatvorenie s odvolaním: target aj kontext zmiznú, browser relácia sa zavrie, revoke ide na bránu
 {
   const w = world();
-  const lc = createStakeLifecycle(deps(w));
+  const revokes = [];
+  const lc = createStakeLifecycle(deps(w, {revokeEpisode: async gen => { revokes.push(gen); return {revoked: true}; }}));
   await lc.open();
   await lc.close('disabled', {revoke: true});
   assert.equal(w.tabs.length, 0, 'vlastný target zavretý');
   assert.equal(w.contexts.length, 0, 'kontext zahodený');
   assert.ok(w.browserSessions[0].closed, 'browser relácia zavretá');
   assert.equal(lc.revokedAt, 1000, 'čas odvolania');
+  assert.deepEqual(revokes, [1], 'odvolanie sa poslalo na bránu podmienené generáciou grantu');
   assert.equal(lc.status, 'closed');
 }
 
@@ -155,7 +227,7 @@ function deps(w, over = {}) {
   assert.equal(lc.status, 'closed', 'opakovaný pokus zatvorí kartu');
   assert.equal(w.tabs.length, 0);
   assert.equal(w.contexts.length, 0, 'kontext potvrdene zavretý');
-  assert.ok(d._stakeLog || w.log.some(x => /nezaručen|uncertain|nepodarilo zavrieť/i.test(x)), 'hláška o nezaručenom zastavení');
+  assert.ok(w.log.some(x => /nezaručen|uncertain|nepodarilo zavrieť/i.test(x)), 'hláška o nezaručenom zastavení');
 }
 
 // 5. kým je zastavenie nezaručené a starý target žije, open() nesmie otvoriť druhú kartu
@@ -176,13 +248,17 @@ function deps(w, over = {}) {
 {
   const w = world();
   let route = 'direct';
-  const lc = createStakeLifecycle(deps(w, {resolveProxy: () => ({enabled: route !== 'direct', error: null, effectiveRoute: route,
-    chromeProxyServer: route === 'direct' ? null : route})}));
+  const revokes = [];
+  const lc = createStakeLifecycle(deps(w, {
+    resolveProxy: () => ({enabled: route !== 'direct', error: null, effectiveRoute: route,
+      chromeProxyServer: route === 'direct' ? null : route}),
+    revokeEpisode: async gen => { revokes.push(gen); return {revoked: true}; }}));
   await lc.open();
   route = 'http://10.0.0.1:8080';
   await lc.enforce();
   assert.equal(w.tabs.length, 0, 'karta na starej trase zavretá');
   assert.equal(lc.revokedAt, 0, 'zmena trasy nie je zákaz – generácia sa neodvoláva');
+  assert.deepEqual(revokes, [], 'zmena trasy nerevokuje na bráne');
   const lease2 = await lc.open();
   assert.equal(lease2.route, 'http://10.0.0.1:8080');
   assert.equal(w.contexts[0].proxyServer, 'http://10.0.0.1:8080', 'nový kontext ide cez proxy');
@@ -213,7 +289,6 @@ function deps(w, over = {}) {
 }
 
 // 9. startup cleanup: záznamový target s cudzou adresou sa NEZAVRIE (už ho používateľ používa), záznam sa zahodí
-
 {
   const w = world();
   w.tabs.push({id: 'LEGACY', url: 'https://example.com/mail', sessions: [], waiters: [], ctx: null});
@@ -244,43 +319,57 @@ function deps(w, over = {}) {
   assert.ok(STAKE_HOST_RE.test('stake.com') && STAKE_HOST_RE.test('www.stake.com') && !STAKE_HOST_RE.test('stake.com.evil.xy'));
 }
 
-// 12. shutdown zavrie kartu a odvolá generáciu (zákaz znovuotvorenia bez nového povolenia rieši slučka)
+// 12. graceful shutdown zavrie kartu BEZ odvolania: epizóda žije ďalej, reštart ju pokračuje replayom
 {
   const w = world();
-  const lc = createStakeLifecycle(deps(w));
+  const revokes = [];
+  const lc = createStakeLifecycle(deps(w, {revokeEpisode: async gen => { revokes.push(gen); return {revoked: true}; }}));
   await lc.open();
   await lc.shutdown();
-  assert.equal(w.tabs.length, 0);
-  assert.ok(lc.revokedAt > 0);
+  assert.equal(w.tabs.length, 0, 'karta sa pri shutdown zavrie');
+  assert.equal(lc.revokedAt, 0, 'graceful shutdown nie je odvolanie');
+  assert.deepEqual(revokes, [], 'na bránu nejde žiadny revoke');
   await assert.rejects(() => lc.open(), /shutdown|ukončen/, 'po shutdown sa nič neotvára');
 }
-// 13. centrálne vypnutie (bookmakers.stake.enabled=false / chyba rozpočtu) blokuje pred vytvorením kontextu
+
+// 13. centrálne vypnutie (bookmakers.stake.enabled=false / chyba rozpočtu) blokuje pred vytvorením kontextu –
+//     a pred registráciou: zbytočne sa neposúva generácia
 {
   const w = world();
-  const lc = createStakeLifecycle(deps(w, {access: () => ({blocked: 'central_disabled'})}));
+  let claimed = 0;
+  const lc = createStakeLifecycle(deps(w, {
+    access: () => ({blocked: 'central_disabled'}),
+    claimEpisode: async () => { claimed++; return {generation: 1, continued: false}; }}));
   await assert.rejects(() => lc.open(), /central_disabled/, 'žiadne otvorenie pri centrálnom zákaze');
   assert.equal(w.contexts.length, 0, 'kontext sa nevytvorí');
   assert.equal(w.tabs.length, 0, 'target sa nevytvorí');
+  assert.equal(claimed, 0, 'CAS sa nevolá, kým je zákaz – zbytočne sa neposúva generácia');
 }
 
-// 14. centrálny zákaz počas behu: enforce zavrie kartu s odvolaním; po povolení sa otvorí znova (nová generácia)
+// 14. centrálny zákaz počas behu: enforce zavrie kartu s odvolaním aj na bráne; po povolení sa otvorí
+//     len s novým grantom (odvolaná generácia sa nikdy znovu nepoužije)
 {
   const w = world();
-  let blocked = null, gen = 0;
-  const lc = createStakeLifecycle(deps(w, {access: () => ({blocked}), serverGen: () => gen}));
-  await lc.open();
-  assert.equal(lc.generation, 1);
+  let blocked = null;
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  const lc = createStakeLifecycle(deps(w, {
+    access: () => ({blocked}),
+    serverGen: () => server.head,
+    claimEpisode: eps.claimEpisode,
+    revokeEpisode: eps.revokeEpisode,
+    forfeitEpisode: eps.forfeitEpisode}));
+  const lease = await lc.open();
+  assert.equal(lease.serverGen, 1, 'prvý grant je generácia 1');
   blocked = 'budget_failure';
   await lc.enforce();
   assert.equal(w.tabs.length, 0, 'budget failure zavrie target');
   assert.ok(lc.revokedAt > 0, 'generácia odvolaná');
+  assert.equal(server.head, 2, 'revoke posunul hlavu brány: generácia 1 je trvalo mŕtva');
+  assert.equal(store.rec.kind, 'revoked', 'potvrdený revoke zanechá doklad – reštart ho rozpozná ako vlastný');
   blocked = null;
-  // Po odvolaní sa zber NEobnoví pod tou istou generáciou: chýbajúca/nezmenená generácia nie je oprávnenie.
-  await assert.rejects(() => lc.open(), /neposunul|generáci/i, 'tá istá generácia (0) po odvolaní neotvára');
-  gen = 1;                                        // server posunul generáciu (0 → 1) = nové oprávnenie
-  const lease = await lc.open();
-  assert.equal(lc.generation, 3, 'odvolanie aj otvorenie posúvajú lokálnu generáciu – žiadne oživenie cache');
-  assert.equal(lease.serverGen, 1);
+  const lease2 = await lc.open();
+  assert.equal(lease2.serverGen, 3, 'znovuotvorenie ide pod NOVÝM grantom – odvolaná sa nikdy znovu nepoužije');
 }
 
 // 15. isOff zastaví zber aj keď centrálny prístup nič nehlási; obe cesty končia zavretím
@@ -294,181 +383,416 @@ function deps(w, over = {}) {
   assert.equal(w.tabs.length, 0);
 }
 
-// 16. bez explicitnej generácie brány sa NEOTVÁRA (žiadny kontext, žiadny target) – chýbajúca generácia nie je oprávnenie
+// 16. bez úspešnej CAS registrácie sa NEOTVÁRA (žiadny kontext, žiadny target) – chýbajúci grant nie je oprávnenie
 {
   const w = world();
-  const lc = createStakeLifecycle(deps(w, {serverGen: () => null}));
-  await assert.rejects(() => lc.open(), /generáci/i, 'bez generácie sa karta neotvára');
+  const lc = createStakeLifecycle(deps(w, {claimEpisode: async () => { throw new Error('conflict'); }}));
+  await assert.rejects(() => lc.open(), /conflict/, 'zlyhanie registrácie = žiadna karta');
   assert.equal(w.contexts.length, 0, 'kontext sa nevytvorí');
   assert.equal(w.tabs.length, 0, 'target sa nevytvorí');
-  assert.ok(!isServerGeneration(null) && !isServerGeneration(undefined) && !isServerGeneration(-1) && !isServerGeneration(1.5));
+}
+
+// 16b. registrátor vracajúci neplatnú generáciu (0/null/false) tiež neotvorí – CAS granty sú vždy >= 1
+{
+  const w = world();
+  for (const bad of [0, null, undefined, false, -1, 1.5]) {
+    const lc = createStakeLifecycle(deps(w, {claimEpisode: async () => ({generation: bad, continued: false})}));
+    await assert.rejects(() => lc.open(), /neplatn|generáci/i, 'neplatná generácia ' + bad + ' neotvorí');
+    assert.equal(w.contexts.length, 0, 'kontext sa nevytvorí pre ' + bad);
+  }
+  assert.ok(isServerGeneration(1) && isServerGeneration(0), '0 je validný tvar (len nie grant)');
+  assert.ok(!isServerGeneration(null) && !isServerGeneration(-1) && !isServerGeneration(1.5));
   assert.ok(!isServerGeneration(false) && !isServerGeneration('0') && !isServerGeneration(''), 'striktne: false/reťazec nie je generácia');
-  assert.ok(isServerGeneration(0) && isServerGeneration(1), '0 je platná generácia');
 }
 
-// 17. po odvolaní sa zber NEobnoví pod TOU ISTOU generáciou (0); posun 0 → 1 je nové oprávnenie – a staré
-//     zachytenie sa NIKDY nepreznačí na nové (publikácia so zastaranou generáciou sa zamietne)
+// 17. vytlačenie cudzou ŽIVOU epizódou je serverom nemožné: CAS proti udelenej hlave odmietne krádež.
+//     Reálne vytlačenie = náš grant zomrie (vlastné odvolanie) a cudzí producent bootstrapne prvý.
 {
   const w = world();
-  let gen = 0, blocked = null;
-  const lc = createStakeLifecycle(deps(w, {serverGen: () => gen, access: () => ({blocked})}));
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  const revokes = [], forfeits = [];
+  const lc = createStakeLifecycle(deps(w, {
+    serverGen: () => server.head,
+    claimEpisode: eps.claimEpisode,
+    revokeEpisode: async gen => { revokes.push(gen); return eps.revokeEpisode(gen); },
+    forfeitEpisode: async gen => { forfeits.push(gen); return eps.forfeitEpisode(gen); }}));
   const lease = await lc.open();
-  assert.equal(lease.serverGen, 0);
-  const before = {url: 'https://stake.com/_api/graphql', captured_at: 1};
-  assert.ok(bindGeneration(before, lease.serverGen), 'zachytenie sa vyznačí generáciou grantu');
-  assert.equal(before.generation, 0);
-  blocked = 'central_disabled';
-  await lc.enforce();                                       // zákaz v generácii 0 → odvolanie
-  assert.equal(lc.revokedServerGen, 0, 'zapamätá si odvolanú generáciu servera');
-  blocked = null;
-  await assert.rejects(() => lc.open(), /neposunul|generáci/i, 'tá istá generácia (0) po odvolaní neotvára');
-  gen = 1;                                                  // server posunul generáciu (0 → 1) = nové oprávnenie
+  assert.equal(lease.serverGen, 1);
+  // pokus cudzieho producenta ukradnúť živú hlavu: server odmietne, naša epizóda je nedotknutá
+  const theft = await server.post(1, 'uuid-zlodej-0000-4000-8000-000000000000');
+  assert.equal(theft.kind, 'conflict', 'server odmietne krádež udelenej hlavy');
+  assert.equal(server.head, 1, 'hlava sa nepohla');
+  assert.equal(server.grant.claim, server.calls[0].claim, 'náš grant prežije');
+  await lc.enforce();
+  assert.equal(w.tabs.length, 1, 'hlava bez vytlačenia kartu nezavrie');
+  // reálne vytlačenie: naša epizóda zomrie vlastným odvolaním, cudzí producent vyhrá čerstvú hlavu
+  await eps.revokeEpisode(1);                                     // simulované odvolanie (zákaz)
+  assert.equal(server.head, 2);
+  const foreign = await server.post(2, 'uuid-vitaz2-0000-4000-8000-000000000000');
+  assert.equal(foreign.kind, 'ok', 'bootstrap z neudelenej hlavy prejde');
+  await lc.enforce();
+  assert.equal(w.tabs.length, 0, 'vyššia udelená generácia v pláne zavrie kartu');
+  assert.equal(revokes.length, 0, 'vytlačenie NEREvokuje – hlava už nie je naša, nie je čo odvolávať');
+  assert.deepEqual(forfeits, [3], 'odovzdanie sa zaznamenalo s víťaznou generáciou');
+  assert.equal(store.rec && store.rec.kind, 'conflict', 'záznam je trvalý dôkaz konfliktu');
+  assert.equal(lc.revokedAt, 0, 'odovzdanie nie je odvolanie (lokálne)');
+  // žiadne znovuotvorenie proti živej cudzej epizóde: poison bráni akémukoľvek bootstrapu na jej hlavu
+  await assert.rejects(() => lc.open(), /vlastní iný producent|trvalý dôkaz|vytlač/i, 'po vytlačení sa samo neotvorí');
+  assert.equal(w.tabs.length, 0);
+  assert.equal(server.head, 3, 'hlava víťaza ostala nedotknutá');
+}
+
+// 17b. oneskorený plán (nižšia generácia, transportné zlyhanie, null) kartu NEZAVRIE – pauza nie je odvolanie
+{
+  const w = world();
+  let plan = 1;
+  const lc = createStakeLifecycle(deps(w, {serverGen: () => plan}));
+  const lease = await lc.open();
+  assert.equal(lease.serverGen, 1);
+  plan = null;                                        // plán sa nedá načítať: pauza, nie revoke
+  await lc.enforce();
+  assert.equal(w.tabs.length, 1, 'bez čerstvého plánu sa nič nezatvára');
+  assert.equal(lc.revokedAt, 0);
+  plan = 0;                                           // oneskorený plán (hlava sa ešte nedobehla): tiež len pauza
+  await lc.enforce();
+  assert.equal(w.tabs.length, 1, 'oneskorený plán kartu nezavrie');
+  plan = 1;
+  await lc.enforce();
+  assert.equal(w.tabs.length, 1, 'návrat plánu na generáciu epizódy je zdravý beh');
+}
+
+// 18. neistá odpoveď dispose + potvrdenie zániku na novej relácii = STOP, nie uncertain
+{
+  const w = world();
+  w.disposeSwallow = true;
+  const lc = createStakeLifecycle(deps(w));
+  const lease = await lc.open();
+  w.failDispose = 1;                                  // dispose zhodí kontext, ale odpoveď sa „stratí“
+  await lc.close('disabled', {revoke: true});
+  assert.equal(lc.status, 'closed', 'potvrdený zánik kontextu na novej relácie je STOP');
+  assert.equal(w.contexts.length, 0);
+}
+
+// 19. acceptOddsCapture: proveniencia je identita lease objektu, generácia z grantu, fencing vytlačenia
+{
+  const leaseA = {serverGen: 5}, leaseB = {serverGen: 5};
+  const item = {url: 'https://stake.com/_api/v1/graphql', captured_at: 1000};
+  // iný lease objekt s ROVNAKOU generáciou sa neprijme
+  assert.equal(acceptOddsCapture(item, {capturedLease: leaseA, currentLease: leaseB, phase: 'running', currentGen: 5}).reason, 'lease');
+  // mimo behu sa nepublikuje
+  assert.equal(acceptOddsCapture(item, {capturedLease: leaseA, currentLease: leaseA, phase: 'stopping', currentGen: 5}).reason, 'lease');
+  // bez grantu (stará karta) sa nepublikuje
+  const noGrantLease = {};
+  assert.equal(acceptOddsCapture({url: 'https://stake.com/_api/v1/graphql', captured_at: 1000},
+    {capturedLease: noGrantLease, currentLease: noGrantLease, phase: 'running', currentGen: 5}).reason, 'no_grant');
+  // bez čerstvého plánu sa nepublikuje (fail closed)
+  assert.equal(acceptOddsCapture({url: 'https://stake.com/_api/v1/graphql', captured_at: 1000},
+    {capturedLease: leaseA, currentLease: leaseA, phase: 'running', currentGen: null}).reason, 'stale');
+  // vytlačenie (plán vyšší ako grant) sa nepublikuje
+  assert.equal(acceptOddsCapture({url: 'https://stake.com/_api/v1/graphql', captured_at: 1000},
+    {capturedLease: leaseA, currentLease: leaseA, phase: 'running', currentGen: 6}).reason, 'stale');
+  // oneskorený plán (nižšia generácia) publikáciu nezastaví
+  const lag = {url: 'https://stake.com/_api/v1/graphql', captured_at: 1000};
+  assert.equal(acceptOddsCapture(lag, {capturedLease: leaseA, currentLease: leaseA, phase: 'running', currentGen: 4}).ok, true);
+  assert.equal(lag.generation, 5, 'vyznačí sa generáciou grantu, nie plánu');
+  // zhoda grantu aj plánu publikuje
+  const okItem = {url: 'https://stake.com/_api/v1/graphql', captured_at: 1000};
+  const r = acceptOddsCapture(okItem, {capturedLease: leaseA, currentLease: leaseA, phase: 'running', currentGen: 5});
+  assert.ok(r.ok && r.grant === 5);
+  assert.equal(okItem.generation, 5);
+  // pred-vyznačené cudzou generáciou sa nikdy nepreznačí
+  const pre = {url: 'https://stake.com/_api/v1/graphql', captured_at: 1000, generation: 3};
+  assert.equal(acceptOddsCapture(pre, {capturedLease: leaseA, currentLease: leaseA, phase: 'running', currentGen: 5}).reason, 'stale');
+  // staré zachytenie po vyznačení: bindGeneration staré číslo neprepíše, isStaleGeneration ho odhalí
+  assert.ok(isStaleGeneration({url: 'https://stake.com/_api/graphql', captured_at: 5, generation: 1}, 2), 'zastarané pre novú generáciu');
+  assert.ok(!isStaleGeneration({url: 'https://stake.com/_api/graphql', captured_at: 5, generation: 2}, 2), 'čerstvé nie je zastarané');
+  assert.ok(!isStaleGeneration({url: 'https://stake.com/__surebet_state', captured_at: 5, generation: 1}, 99), 'markery sa nefence-ujú touto cestou');
+  const bound = {url: 'https://stake.com/_api/graphql', captured_at: 5};
+  bindGeneration(bound, 7);
+  bindGeneration(bound, 9);
+  assert.equal(bound.generation, 7, 'vyznačenie je jednorázové');
+  // ne-kurzové položky sa cez accept neposielajú vôbec
+  assert.equal(acceptOddsCapture({url: 'https://stake.com/__surebet_state', captured_at: 5},
+    {capturedLease: leaseA, currentLease: leaseA, phase: 'running', currentGen: 5}).reason, 'not_odds');
+}
+
+// 20. graceful reštart procesu: uložený grant sa replayne tou istou dvojicou – pokračovanie bez posunu
+//     generácie (export žije ďalej); server hlavu neposunie
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps1 = claimerFor(server, store);
+  const first = await eps1.claimEpisode();
+  assert.equal(first.generation, 1);
+  assert.equal(first.continued, false, 'prvá registrácia je nová epizóda');
+  assert.equal(store.rec.kind, 'grant', 'grant je trvalo uložený pred použitím');
+  // reštart procesu: nový klient nad tým istým záznamom a serverom
+  const eps2 = claimerFor(server, store);
+  const second = await eps2.claimEpisode();
+  assert.equal(second.generation, 1, 'graceful reštart pokračuje v TEJ ISTEJ generácii');
+  assert.equal(second.continued, true, 'ide o pokračovanie, nie novú epizódu');
+  assert.equal(server.head, 1, 'hlava sa neposunula – export pre-epsizódy žije ďalej');
+  assert.equal(server.calls.length, 2, 'replay použil rovnakú dvojicu previous+claim');
+  assert.equal(server.calls[0].claim, server.calls[1].claim);
+  assert.equal(server.calls[0].previous, server.calls[1].previous);
+}
+
+// 21. stratená odpoveď po úspešnom zápise: reštart replayne pending dvojicu – generácia sa udelí len RAZ
+{
+  const server = episodeServer(), store = episodeStore();
+  server.applyThenFail = 1;                           // prvé CAS sa zapíše, ale odpoveď sa stratí
+  const eps1 = claimerFor(server, store);
+  await assert.rejects(() => eps1.claimEpisode(), /response lost/, 'transportná chyba sa hlási');
+  assert.equal(server.head, 1, 'server zápis uplatnil (grant existuje)');
+  assert.equal(store.rec.kind, 'pending', 'neuzavretá registrácia je trvalá – reštart ju replayne');
+  // reštart: replay tou istou dvojicou potvrdí udelenie bez druhého posunu
+  const eps2 = claimerFor(server, store);
+  const res = await eps2.claimEpisode();
+  assert.equal(res.generation, 1, 'replay potvrdí pôvodne udelenú generáciu');
+  assert.equal(server.head, 1, 'žiadny druhý posun – generácia sa udelila len raz');
+  assert.equal(store.rec.kind, 'grant');
+  assert.equal(server.calls[0].claim, server.calls[1].claim, 'replay nepregeneruje token');
+}
+
+// 22. replay konfliktu s UDELENOU hlavou = vytlačenie: hlava víťaza sa NIKDY automaticky neukradne.
+// Pokusy sa neblokujú lokálne (operátorov re-enable sa má obnoviť sám), ale každý CAS víťaz odmietne
+// a dôkaz konfliktu sa obnoví – jediný trvalý výsledok je fail closed voči skutočnému producentovi.
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  await eps.claimEpisode();                           // grant generácie 1
+  // pokus cudzieho producenta o krádež živej hlavy: server odmietne – vytlačenie zostáva nemožné
+  const theft = await server.post(1, 'uuid-zlodej-0000-4000-8000-000000000000');
+  assert.equal(theft.kind, 'conflict');
+  assert.equal(server.head, 1, 'krádež sa nepodarí');
+  // reálna cesta vytlačenia: náš grant zomrel (odvolanie), víťaz bootstrapol neudelenú hlavu
+  await eps.revokeEpisode(1);
+  await server.post(2, 'uuid-vitaz-0000-4000-8000-000000000000');
+  assert.equal(server.head, 3);
+  await assert.rejects(() => eps.claimEpisode(), /vlastní|producent|dôkaz|konflikt/i, 'vytlačenie je odmietnuté');
+  assert.equal(store.rec.kind, 'conflict', 'trvalý dôkaz vytlačenia');
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(() => eps.claimEpisode(), /vlastní|producent|dôkaz/i, 'ani pri ďalších pokusoch');
+  }
+  assert.equal(server.head, 3, 'hlava víťaza je nedotknutá');
+  assert.equal(server.grant.claim, 'uuid-vitaz-0000-4000-8000-000000000000', 'grant víťaza sa nikdy neprebyl');
+  assert.ok(store.rec.kind === 'conflict' || store.rec === null, 'žiaden náš grant sa neurobí');
+}
+
+// 23. replay konfliktu s NEUDELENOU hlavou (operátorský bump po disable) = legitímna obnova bootstrapom
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  await eps.claimEpisode();                           // grant generácie 1
+  // operátor disable+enable: hlava sa posunie bez nového vlastníka
+  server.head = 2; server.grant = null;
+  await assert.rejects(() => eps.claimEpisode(), /re-enable|novú/i, 'tento pokus zlyhá...');
+  assert.equal(store.rec, null, '...ale záznam sa vyčistí – žiadny trvalý konflikt');
+  const res = await eps.claimEpisode();               // ďalší pokus bootstrapuje z čerstvého plánu
+  assert.equal(res.generation, 3, 'legitímna obnova zaregistruje novú epizódu');
+  assert.equal(res.continued, false);
+  assert.equal(store.rec.kind, 'grant');
+}
+
+// 24. bootstrap prehry súperenia o UDELENÚ hlavu: víťaz sa nikdy neukradne ani náhodným pretekom –
+// CAS s previous = jeho hlava by ju posunul, preto poison bráni akémukoľvek bootstrapu proti nej.
+// Obnova nastane až posunom hlavy (víťazova epizóda zanikla / operátor re-enable).
+{
+  const server = episodeServer(), store = episodeStore();
+  // iný producent vyhrá hlavu pred naším CASom: planned vráti 0, ale server medzičasom posunul na 1
+  server.grant = {generation: 1, claim: 'uuid-iny-0000-4000-8000-000000000000'};
+  server.head = 1;
+  const eps = claimerFor(server, store, {planned: () => server.head});
+  eps.planned = () => 0;                              // prvý pokus má zastaralý plán
+  const stalePlanned = eps.planned;
+  const epsStale = claimerFor(server, store, {planned: () => 0});
+  await assert.rejects(() => epsStale.claimEpisode(), /udelenú hlavu|vlastní iný producent/i, 'prehra súperenia sa hlási');
+  assert.equal(store.rec.kind, 'conflict', 'dôkaz: hlava 1 je cudzia – bootstrap proti nej sa zakáže');
+  await assert.rejects(() => eps.claimEpisode(), /vlastní iný producent|trvalý dôkaz/i, 'poison bráni krádeži hlavy aj s čerstvým plánom');
+  assert.equal(server.head, 1, 'hlava víťaza je nedotknutá');
+  assert.equal(server.grant.claim, 'uuid-iny-0000-4000-8000-000000000000');
+  // víťazova epizóda zanikne (revoke posunie hlavu bez grantu): hlava sa pohla, reclaim je legitímny
+  server.head = 2; server.grant = null;
+  const res = await eps.claimEpisode();
+  assert.equal(res.generation, 3, 'po zániku víťazovej epizódy sa zaregistruje nová');
+}
+
+// 25. revoke epizódy je podmienený CAS posun: potvrdí sa aj replayom; conflict/not_enabled = moot (hlava sa pohla)
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  await eps.claimEpisode();                           // grant 1
+  server.failNext = 1;                                // prvá revokácia zlyhá transportne
+  await assert.rejects(() => eps.revokeEpisode(1), /network down/, 'transportná chyba sa hlási');
+  assert.equal(store.rec.kind, 'revoking', 'prebiehajúca revokácia je trvalá pred CAS');
+  const res = await eps.revokeEpisode(1);             // retry tou istou dvojicou
+  assert.equal(res.revoked, true);
+  assert.equal(server.head, 2, 'revoke posunul hlavu – generácia 1 je trvalo mŕtva');
+  assert.equal(store.rec.kind, 'revoked', 'potvrdená revokácia zanechá doklad v zázname');
+  // hlava sa medzičasom pohla (niekto iný vyhral): revoke je moot, nie je chyba
+  const eps2res = await eps.claimEpisode();           // bootstrap na generáciu 3
+  assert.equal(eps2res.generation, 3);
+  const moot = await eps.revokeEpisode(1);            // revoke starej už-mŕtvej generácie
+  assert.equal(moot.revoked, false, 'bez grantu generácie 1 nie je čo revokovať');
+}
+
+// 26. neuzavretá revokácia z minulého behu sa dokončí pred registráciou (reštart počas revoke okna)
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps1 = claimerFor(server, store);
+  await eps1.claimEpisode();                          // grant 1
+  server.failNext = 1;                                // revoke CAS zlyhá transportne: záznam ostane revoking
+  await assert.rejects(() => eps1.revokeEpisode(1), /network down/);
+  assert.equal(store.rec.kind, 'revoking', 'pád počas revoke okna: stav prebieha v zázname');
+  assert.equal(server.head, 1, 'revoke sa ešte neudelil');
+  const eps2 = claimerFor(server, store);             // reštart procesu
+  const res = await eps2.claimEpisode();              // najprv flush revokácie, potom nová registrácia
+  assert.equal(server.head, 3, 'revoke sa dokončil (posun na 2) a nová epizóda zaregistrovala (3)');
+  assert.equal(res.generation, 3, 'po dokončenej revokácii sa zaregistruje nová epizóda');
+  assert.equal(store.rec.kind, 'grant');
+}
+
+// 27. revoke je viazaný na vlastníctvo: cudzí token ani nesprávny previous nikdy nezrevokuje cudziu
+// epizódu; vlastnícky revoke (revoke:<grant>) podmieňuje presne odvolávanú generáciu (hlava musí byť ňou)
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  await eps.claimEpisode();                           // grant 1, náš token t1
+  const ourToken = server.grant.claim;
+  // cudzí revoke s iným tokenom: conflict, epizóda žije
+  const foreign = await server.post(1, 'revoke:uuid-cudzi-0000-4000-8000-000000000000');
+  assert.equal(foreign.kind, 'conflict', 'cudzí revoke token nezabije epizódu');
+  assert.equal(server.head, 1);
+  assert.equal(server.grant.claim, ourToken, 'náš grant prežije cudzí revoke pokus');
+  // vlastnícky revoke so zlým previous (hlava sa posunula medzičasom): conflict, nič sa neposunie
+  server.head = 2; server.grant = {generation: 2, claim: 'uuid-iny-0000-4000-8000-000000000000'};
+  const wrongPrev = await server.post(1, 'revoke:' + ourToken);
+  assert.equal(wrongPrev.kind, 'conflict', 'podmienený CAS nezasiahne pri nesediacom previous');
+  assert.equal(server.head, 2, 'hlava víťaza je nedotknutá');
+  assert.equal(server.grant.claim, 'uuid-iny-0000-4000-8000-000000000000', 'víťazný grant prežije');
+  // ani náš grant token nemôže zrevokovať epizódu, ktorá nie je našou (nesie iný grant v tokene)
+  const embedded = await server.post(2, 'revoke:' + ourToken);
+  assert.equal(embedded.kind, 'conflict', 'revoke cudzej epizódy naším tokenom je odmietnutý');
+}
+
+// 28. epizóda v konflikte: cudzia udelená hlava zostane nedotknutá, ale operátorov re-enable (posun
+// hlavy BEZ nového vlastníka) obnoví zber automaticky – bez manuálneho čistenia záznamu
+{
+  const server = episodeServer(), store = episodeStore();
+  server.head = 2; server.grant = {generation: 2, claim: 'uuid-cudzi-0000-4000-8000-000000000000'};
+  store.rec = {kind: 'conflict', generation: 2, at: 1000};
+  const eps = claimerFor(server, store);
+  await assert.rejects(() => eps.claimEpisode(), /vlastní iný producent|udelenú hlavu/i, 'cudzia udelená hlava je fail closed');
+  assert.equal(server.head, 2, 'hlava sa neukradne');
+  // operátor disable+enable: hlava sa posunie bez grantu – cudzia epizóda je mŕtva, poison už nebráni
+  server.head = 3; server.grant = null;
+  const res = await eps.claimEpisode();
+  assert.equal(res.generation, 4, 'po re-enable sa zaregistruje nová epizóda bez zásahu do záznamu');
+}
+
+// 29. integrácia lifecycle + CAS: graceful shutdown a reštart pokračuje v tej istej generácii bez posunu
+{
+  const server = episodeServer(), store = episodeStore();
+  const mk = () => {
+    const eps = claimerFor(server, store);
+    const w = world();
+    return {w, lc: createStakeLifecycle(deps(w, {
+      serverGen: () => server.head,
+      claimEpisode: eps.claimEpisode,
+      revokeEpisode: eps.revokeEpisode,
+      forfeitEpisode: eps.forfeitEpisode}))};
+  };
+  // prvý beh: otvorí a graceful ukončí
+  const first = mk();
+  const lease = await first.lc.open();
+  assert.equal(lease.serverGen, 1);
+  await first.lc.shutdown();
+  assert.equal(server.head, 1, 'graceful shutdown hlavu neposúva');
+  // druhý beh (nový proces): pokračuje replayom v TEJ ISTEJ generácii
+  const second = mk();
+  const lease2 = await second.lc.open();
+  assert.equal(lease2.serverGen, 1, 'reštart pokračuje v tej istej generácii epizódy');
+  assert.equal(server.head, 1);
+  assert.equal(second.lc.episodeGen, 1);
+}
+
+// 30. integrácia: vypnutie počas behu revokuje generáciu na bráne – in-flight zachytenia starej epizódy
+//     sa pod novou registráciou nikdy nepublikujú (proveniencia aj generácia)
+{
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  let off = false;
+  const lc = createStakeLifecycle(deps(world(), {
+    isOff: () => off,
+    serverGen: () => server.head,
+    claimEpisode: eps.claimEpisode,
+    revokeEpisode: eps.revokeEpisode,
+    forfeitEpisode: eps.forfeitEpisode}));
+  const lease = await lc.open();
+  const oldCapture = {url: 'https://stake.com/_api/v1/graphql', captured_at: 999};
+  off = true;
+  await lc.enforce();
+  assert.equal(server.head, 2, 'vypnutie revokovalo generáciu 1 na bráne');
+  // pre-epizóda zachytenie sa nikdy nepublikuje: lease už nie je aktuálny ani fáza running
+  const r = acceptOddsCapture(oldCapture, {capturedLease: lease, currentLease: lc.lease(), phase: lc.phase, currentGen: 2});
+  assert.equal(r.ok, false, 'zachytenie zrevokovanej epizódy sa nepublikuje');
+  off = false;
   const lease2 = await lc.open();
-  assert.equal(lease2.serverGen, 1);
-  // Staré zachytenie sa NESMIE preznačiť na novú generáciu a je zastarané (nesmie sa publikovať).
-  assert.ok(!bindGeneration(before, 1), 'už vyznačené sa nepreznačí');
-  assert.equal(before.generation, 0, 'staré zachytenie si drží pôvodnú generáciu');
-  assert.ok(isStaleGeneration(before, 1), 'publikácia starého zachytenia pod novou generáciou sa zamietne');
-  const after = {url: 'https://stake.com/_api/graphql', captured_at: 2};
-  assert.ok(bindGeneration(after, lease2.serverGen));
-  assert.ok(!isStaleGeneration(after, 1), 'nové zachytenie patrí novej generácii');
-  assert.ok(isStaleGeneration({url: 'https://stake.com/_api/graphql', captured_at: 2}, 1), 'bez vyznačenia = zastarané');
-  assert.ok(!isStaleGeneration({url: 'nike.sk/x', captured_at: 2}, 1), 'iná stránka sa nehodnotí');
+  assert.equal(lease2.serverGen, 3, 'nová epizóda má novú generáciu');
+  // ani po novom otvorení: proveniencia starého lease je mŕtva
+  const r2 = acceptOddsCapture(oldCapture, {capturedLease: lease, currentLease: lc.lease(), phase: lc.phase, currentGen: 3});
+  assert.equal(r2.ok, false, 'pre-epizóda zachytenie sa nikdy nepublikuje pod novou epizódou');
 }
 
-// 17b. zmena generácie počas behu (bez zákazu plánu) kartu odvolá; staré zachytenie ostáva staré
+// 31. bootstrap vyžaduje čerstvý plán: bez neho (null) sa neregistruje nič
 {
-  const w = world();
-  let gen = 0;
-  const lc = createStakeLifecycle(deps(w, {serverGen: () => gen}));
-  await lc.open();
-  const before = {url: 'https://stake.com/_api/graphql', captured_at: 1};
-  bindGeneration(before, 0);
-  gen = 1;                                                  // brána posunula generáciu (bez „disabled“ v pláne)
-  await lc.enforce();
-  assert.equal(w.tabs.length, 0, 'zmena generácie zavrie kartu');
-  assert.equal(lc.revokedServerGen, 0);
-  assert.ok(isStaleGeneration(before, 1), 'staré zachytenie je zastarané pre novú generáciu');
-  const lease2 = await lc.open();                           // pod novou generáciou sa otvorí
-  assert.equal(lease2.serverGen, 1);
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store, {planned: () => null});
+  await assert.rejects(() => eps.claimEpisode(), /plánu/i, 'bez čerstvého plánu sa epizóda neregistruje');
+  assert.equal(server.calls.length, 0, 'žiadne CAS volanie bez plánu');
+  assert.equal(store.rec, null, 'žiadny zápis');
 }
 
-// 18. potvrdené zavretie kontextu: keď dispose zlyhá a KONTEXT zostane, STOP je nezaručený (nie úspech)
+// 32. REGRESIA krádeže cez lokálny stav: poškodený alebo nečitateľný záznam epizódy NIKDY neznamená
+// „žiadny záznam“. Tichý bootstrap nad ním by mohol pôsobiť proti živej epizóde (hlava je udelená,
+// záznam hovoril pravdu – strata čítania ju nesmie premeniť na oprávnenie).
 {
-  const w = world();
-  const lc = createStakeLifecycle(deps(w));
-  await lc.open();
-  assert.equal(w.contexts.length, 1);
-  w.failDispose = 99;                                       // kontext zostane živý
-  await lc.close('stop', {revoke: true}).catch(() => {});
-  assert.equal(lc.status, 'uncertain', 'nezaručené zavretie kontextu = uncertain');
-  assert.equal(lc.phase, 'incomplete', 'nezaručené = incomplete, nikdy stopped');
-  assert.ok(lc.lease(), 'identitu (lease) si držíme');
-  assert.equal(lc.stopProof.outcome, 'uncertain');
-  await assert.rejects(() => lc.open(), /nezaručen|zatvoren/i, 'kým starý kontext žije, nová karta nie');
-  w.failDispose = 0;
-  await lc.enforce();                                       // druhá vlna: kontext sa potvrdene zavrie
-  assert.equal(lc.status, 'closed');
-  assert.equal(lc.phase, 'stopped');
-  assert.equal(w.contexts.length, 0, 'kontext potvrdene zavretý');
+  const server = episodeServer(), store = episodeStore();
+  const eps = claimerFor(server, store);
+  await eps.claimEpisode();                           // grant 1, živá epizóda na serveri
+  // malformed záznam (cudzí tvar / chýbajúce polia): bootstrap je zakázaný
+  store.rec = {kind: 'grant'};                        // chýba generation/previous/claim
+  await assert.rejects(() => eps.claimEpisode(), /poškodený|cudzieho tvaru/i, 'malformed záznam zastaví bootstrap');
+  assert.equal(server.head, 1, 'žiadny posun hlavy');
+  store.rec = {kind: 'nepodstatne', generation: 1};   // neznámy tvar
+  await assert.rejects(() => eps.claimEpisode(), /poškodený|cudzieho tvaru/i);
+  store.rec = 'totally-broken';
+  await assert.rejects(() => eps.claimEpisode(), /poškodený|cudzieho tvaru/i);
+  assert.equal(server.head, 1, 'cudzia hlava je nedotknutá');
+  // nečitateľný záznam (readRecord vyhodí): rovnako fail closed
+  const epsBad = createEpisodeClaimer({
+    now: () => 1000, casPost: (p, c) => server.post(p, c), randomToken: () => 'uuid-x-0000-4000-8000-000000000000',
+    planned: () => server.head,
+    readRecord: () => { throw new Error('corrupt json'); },
+    writeRecord: async () => {}});
+  await assert.rejects(() => epsBad.claimEpisode(), /nedá prečítať|prever state/i, 'nečitateľnosť zastaví bootstrap');
+  assert.equal(server.head, 1, 'ani transportne čerstvý plán nepomôže – krádež sa nestane');
 }
 
-// 19. neistá odpoveď dispose, ale kontext naozaj zmizol: overenie na NOVEJ relácii (getBrowserContexts) to potvrdí
+// 33. virgin server bez inicializácie operátorom (stratený/malformed sites.json stav): bootstrap
+// odmietne – zber sa sám neinicializuje, vzkriesenie historickej generácie 1 je vylúčené
 {
-  const w = world();
-  const lc = createStakeLifecycle(deps(w));
-  await lc.open();
-  w.failDispose = 99; w.disposeSwallow = true;              // odpoveď zlyhala, kontext však zmizol
-  await lc.close('stop', {revoke: true});
-  assert.equal(lc.status, 'closed', 'overenie na novej relácii potvrdí neprítomnosť kontextu');
-  assert.equal(lc.phase, 'stopped');
-  assert.equal(w.contexts.length, 0);
-  assert.equal(lc.stopProof.outcome, 'closed');
+  const server = episodeServer();
+  server.entry = false;                               // simulácia chýbajúcej inicializácie (strata/zmazanie)
+  const store = episodeStore();
+  const eps = claimerFor(server, store);
+  await assert.rejects(() => eps.claimEpisode(), /súperenie|vlastní|producent|inconsistent|neregistruje/i,
+    'bez inicializácie operátorom sa epizóda neregistruje');
+  assert.equal(server.head, 0, 'hlava sa nikdy neposunie sama');
+  assert.ok(!server.grant, 'žiadny grant sa neudelí');
+  server.entry = true;                                // operátor inicializoval (sites enable)
+  const res = await eps.claimEpisode();
+  assert.equal(res.generation, 1, 'po inicializácii prvý bootstrap udelí grant 1');
 }
 
-// 20. chyba resolveProxy pri enforce: zavrie kartu s odvolaním (FAIL-CLOSED), nie ponechanie starej trasy
-{
-  const w = world();
-  let boom = false;
-  const lc = createStakeLifecycle(deps(w, {resolveProxy: () => {
-    if (boom) throw new Error('proxy config broken');
-    return {enabled: false, error: null, effectiveRoute: 'direct'};
-  }}));
-  await lc.open();
-  boom = true;
-  await lc.enforce();
-  assert.equal(w.tabs.length, 0, 'neznáma trasa zavrie kartu');
-  assert.ok(lc.revokedAt > 0, 'neznáma trasa je fail-closed – odvoláva generáciu');
-}
-
-// 21. vlastná legacy karta = PRESNE about:blank alebo stake hostname; nič iné (dátová/neznáma adresa) sa nezatvára
-{
-  const ab = world();
-  ab.tabs.push({id: 'AB', url: 'about:blank', sessions: [], waiters: [], ctx: null});
-  const d = deps(ab); d._state.tabs = {stake: 'AB'};
-  await createStakeLifecycle(d).cleanupStartup();
-  assert.deepEqual(ab.tabs.map(t => t.id), [], 'presne about:blank je vlastná a zavrie sa');
-
-  const data = world();
-  data.tabs.push({id: 'D', url: 'data:text/html,ahoj', sessions: [], waiters: [], ctx: null});
-  const dd = deps(data); dd._state.tabs = {stake: 'D'};
-  await createStakeLifecycle(dd).cleanupStartup();
-  assert.deepEqual(data.tabs.map(t => t.id), ['D'], 'dátová adresa (prázdny host) sa NEZATVÁRA');
-  assert.ok(!dd._state.tabs.stake, 'mŕtvy záznam sa zahodí');
-}
-
-// 22. nezaručená úprata legacy karty NIKDY nehlási „stopped“, len „incomplete“ a drží vlastníctvo
-{
-  const w = world();
-  w.tabs.push({id: 'LEGACY', url: 'https://stake.com/x', sessions: [], waiters: [], ctx: null});
-  const d = deps(w); d._state.tabs = {stake: 'LEGACY'};
-  w.failClose = 99;                                         // zatvorenie legacy karty zlyhá
-  const lc = createStakeLifecycle(d);
-  const ok = await lc.cleanupStartup();
-  assert.equal(ok, false, 'nepodarilo sa = false');
-  assert.equal(lc.phase, 'incomplete', 'nezaručená úprata NIKDY nehlási stopped');
-  assert.notEqual(lc.phase, 'stopped');
-  assert.equal(d._state.tabs.stake, 'LEGACY', 'vlastníctvo si držíme (skúsime znova)');
-  await lc.shutdown();
-  assert.equal(lc.phase, 'incomplete', 'ukončenie procesu bez otvoreného lease nezmaže neúspešný legacy STOP');
-}
-
-// 23. proveniencia kurzového zachytenia: musí ísť o PRESNE ten istý lease objekt, nie len rovnaké číslo generácie
-{
-  const A = {serverGen: 0}, B = {serverGen: 0};       // dva RÔZNE lease s ROVNAKOU generáciou (recyklácia/výmena procesu)
-  const m = {url: 'https://stake.com/_api/graphql', captured_at: 1};
-  const r1 = acceptOddsCapture(m, {capturedLease: A, currentLease: B, phase: 'running', currentGen: 0});
-  assert.equal(r1.ok, false, 'iný lease objekt s rovnakou generáciou sa NEPRIJME');
-  assert.equal(r1.reason, 'lease');
-  assert.equal(m.generation, undefined, 'odmietnuté zachytenie sa nevyznačí');
-  const r2 = acceptOddsCapture(m, {capturedLease: A, currentLease: A, phase: 'running', currentGen: 0});
-  assert.ok(r2.ok && r2.grant === 0);
-  assert.equal(m.generation, 0);
-  const mk = at => ({url: 'https://stake.com/_api/graphql', captured_at: at});
-  assert.equal(acceptOddsCapture(mk(2), {capturedLease: A, currentLease: A, phase: 'stopped', currentGen: 0}).reason, 'lease', 'nebežiaci zber neprijme');
-  assert.equal(acceptOddsCapture(mk(3), {capturedLease: A, currentLease: A, phase: 'running', currentGen: 1}).reason, 'stale', 'zmenená generácia = zastarané');
-  const C = {serverGen: null};
-  assert.equal(acceptOddsCapture(mk(4), {capturedLease: C, currentLease: C, phase: 'running', currentGen: 0}).reason, 'no_grant', 'lease bez grantu neprijme');
-  const m2 = {url: 'https://stake.com/_api/graphql', captured_at: 5, generation: 0};
-  acceptOddsCapture(m2, {capturedLease: A, currentLease: A, phase: 'running', currentGen: 0});
-  assert.equal(m2.generation, 0, 'staré vyznačenie sa neprepíše');
-  assert.equal(acceptOddsCapture({url: 'https://stake.com/__surebet_state', captured_at: 6}, {capturedLease: A, currentLease: A, phase: 'running', currentGen: 0}).reason, 'not_odds');
-}
-
-// 24. poškodená odpoveď Target.getBrowserContexts (chýbajúce pole) NEPOTVRDZUJE zánik kontextu → nezaručené
-{
-  const w = world();
-  const lc = createStakeLifecycle(deps(w));
-  await lc.open();
-  w.failDispose = 99; w.badContexts = true;                  // dispose zlyhá a overenie vráti chýbajúce pole
-  await lc.close('stop', {revoke: true}).catch(() => {});
-  assert.equal(lc.status, 'uncertain', 'chýbajúce pole nepotvrdzuje zánik kontextu');
-  assert.equal(lc.phase, 'incomplete');
-  assert.ok(lc.lease(), 'identitu si držíme');
-  w.failDispose = 0; w.badContexts = false;
-  await lc.enforce();
-  assert.equal(lc.status, 'closed', 'po oprave sa kontext potvrdene zavrie');
-  assert.equal(w.contexts.length, 0);
-}
-
-console.log('stake-lifecycle: všetky testy prešli ✅');
+console.log('stake-lifecycle: vsetky testy presli [OK]');

@@ -42,6 +42,7 @@ SITE = "stake"
 HOSTS = ("stake.com",)
 SOURCE = "prematch"
 REQUIRES_GENERATION = True
+GENERATION_FENCED_MARKERS = True   # každá položka vrátane markerov len s generáciou udeleného grantu (CAS)
 _GRAPHQL = "/_api/v1/graphql"
 _MARKERS = ("__surebet_state", "__surebet_blocked")
 _PATH_RE = re.compile(r"^[a-z0-9-]+/[a-z0-9-]+$")

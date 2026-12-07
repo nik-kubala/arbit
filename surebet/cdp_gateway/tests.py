@@ -876,6 +876,8 @@ def test_generation_fencing_and_reenable_invalidation() -> None:
             views = list(gw.store.sources("FakeBook", clock.t))
             assert any(f.id == "e3" for v in views for f in v.fixtures)
             assert gw.plan()["generation"]["fakebook"] == gen1
+            # plán nesie aj udelenie hlavy: zberač podľa neho rozlíši cudzie vytlačenie od re-enable bumpu
+            assert "generation_claimed" in gw.plan() and gw.plan()["generation_claimed"]["fakebook"] is False
 
             # generácia prežije reštart brány (perzistencia v sites.json)
             gw2 = _vgw(tmp, clock)
@@ -923,6 +925,365 @@ def test_lifecycle_relay_and_no_silent_stop() -> None:
             st = gw.status()["sites"]["fakebook"]
             assert st["lifecycle"]["phase"] == "stopped" and st["lifecycle"]["generation"] == 0
             assert isinstance(st["lifecycle"]["reported_at"], float)
+        finally:
+            locks.release_all()
+
+
+def _claim_module(site: str = "fakebook") -> types.ModuleType:
+    """cdp_source so striktným generačným fencingom (ako stake): všetko vrátane markerov len s grantom."""
+    m = _verify_module()
+    m.SITE = site
+    m.REQUIRES_GENERATION = True
+    m.GENERATION_FENCED_MARKERS = True
+    return m
+
+
+def _cgw(tmp: str, clock: _Clock, site: str = "fakebook") -> Gateway:
+    """Brána striktnej stránky po operátorskom `sites enable`: inicializácia zapíše explicitnú 0
+    (neudelenú), z ktorej prvý CAS bootstrap udelí grant 1 – rovnaký postup ako produkcia."""
+    gw = Gateway([site], tmp, clock=clock, lock_dir="", modules={site: _claim_module(site)})
+    assert gw.states.set(site, mod.ENABLED, None, "operator")
+    return gw
+
+
+_TOK_A = "11111111-1111-4111-8111-111111111111"
+_TOK_B = "22222222-2222-4222-8222-222222222222"
+_TOK_C = "33333333-3333-4333-8333-333333333333"
+_TOK_D = "44444444-4444-4444-8444-444444444444"
+
+
+def test_claim_generation_cas() -> None:
+    """CAS registrácia epizódy: grant sa udeľuje len vzostupne z `previous` nad NEUDELENOU hlavou;
+    identický replay vlastníka sa potvrdzuje bez zápisu; bootstrap proti udelenej hlave je krádež
+    (conflict); revokácia je viazaná na vlastníctvo grantu (revoke:<token>); chýbajúci súbor,
+    chýbajúca položka generácie ani rozbité sekcie nikdy neudelia tichý bootstrap 0→1."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        st = mod.SiteStates(Path(tmp, "sites.json"), clock)
+        # REGRESIA vzkriesenia: chýbajúci súbor/položka generácie nie je prvý štart – CAS odmietne.
+        outcome, gen = st.claim_generation("fakebook", 0, _TOK_A)
+        assert outcome == "inconsistent" and gen == 0, (outcome, gen)
+        # inicializuje výlučne operátor (enable zapíše explicitnú 0, neudelenú)
+        assert st.set("fakebook", mod.ENABLED, None, "operator")
+        assert st.generation("fakebook") == 0 and not st.claimed("fakebook")
+        data = json.loads(Path(tmp, "sites.json").read_text())
+        assert data["generations"]["fakebook"] == 0, "inicializácia je explicitná v súbore"
+        # prvý bootstrap z inicializovanej 0: advanced na 1
+        outcome, gen = st.claim_generation("fakebook", 0, _TOK_A)
+        assert (outcome, gen) == ("advanced", 1), (outcome, gen)
+        # replay strateného potvrdenia vlastníka: rovnaké previous aj token -> replayed, nič sa neposúva
+        outcome, gen = st.claim_generation("fakebook", 0, _TOK_A)
+        assert (outcome, gen) == ("replayed", 1), (outcome, gen)
+        # KRITICKÁ REGRESIA krádeže: bootstrap s previous == hlavou nesúcou cudzí živý grant je conflict.
+        # Zberateľ so strateným/malformed záznamom by inak strčil víťaza len čerstvým plánom.
+        outcome, gen = st.claim_generation("fakebook", 1, _TOK_B)
+        assert outcome == "conflict" and gen == 1, (outcome, gen)
+        assert st.generation("fakebook") == 1 and st.claimed("fakebook"), "hlava víťaza je nedotknutá"
+        # vlastníkovo pokračovanie po revoke/re-enable nevzniká bootstrapom – najprv odvolanie:
+        # cudzí revoke (token nezodpovedá grantu) je conflict, hlava aj grant zostanú
+        outcome, gen = st.claim_generation("fakebook", 1, "revoke:" + _TOK_B)
+        assert outcome == "conflict" and gen == 1, (outcome, gen)
+        assert st.claimed("fakebook"), "cudzia revokácia epizódu nezabije"
+        # vlastnícka revokácia (revoke:<grant token>): hlava sa posunie a ostane NEUDELENÁ
+        outcome, gen = st.claim_generation("fakebook", 1, "revoke:" + _TOK_A)
+        assert (outcome, gen) == ("advanced", 2), (outcome, gen)
+        assert st.generation("fakebook") == 2, "revoke hlavu posunul – generácia 1 je mŕtva"
+        assert not st.claimed("fakebook"), "revokačný posun nie je grant epizódy"
+        # replay revokačnej dvojice: žiadny replayed – conflict je moot, hlava stojí
+        outcome, gen = st.claim_generation("fakebook", 1, "revoke:" + _TOK_A)
+        assert outcome == "conflict" and gen == 2, (outcome, gen)
+        # trvalé v súbore: po reštarte brány je hlava stále neudelená
+        st2 = mod.SiteStates(Path(tmp, "sites.json"), clock)
+        assert st2.generation("fakebook") == 2 and not st2.claimed("fakebook")
+        # bootstrap z neudelenej hlavy udeľuje normálne
+        outcome, gen = st2.claim_generation("fakebook", 2, _TOK_B)
+        assert (outcome, gen) == ("advanced", 3), (outcome, gen)
+        # STALE TOKEN PO NOVŠOM GRANTE: A sa nesmie nikdy nere-registrovať do svojej starej epizódy
+        outcome, gen = st2.claim_generation("fakebook", 0, _TOK_A)
+        assert outcome == "conflict" and gen == 3, (outcome, gen)
+        assert st2.generation("fakebook") == 3, "conflict nič nezapisuje"
+        # ani A s novším (ale stále zastaraným) previous: conflict
+        outcome, gen = st2.claim_generation("fakebook", 1, _TOK_A)
+        assert outcome == "conflict" and gen == 3, (outcome, gen)
+        # replay vlastníka cez reštart brány
+        st2b = mod.SiteStates(Path(tmp, "sites.json"), clock)
+        outcome, gen = st2b.claim_generation("fakebook", 2, _TOK_B)
+        assert (outcome, gen) == ("replayed", 3), (outcome, gen)
+        # nepovolená stránka: žiadny grant – ani replay vlastníka
+        assert st2b.set("fakebook", mod.DISABLED, "test", "operator")
+        outcome, gen = st2b.claim_generation("fakebook", 2, _TOK_B)
+        assert outcome == "not_enabled", outcome
+        outcome, gen = st2b.claim_generation("fakebook", 3, _TOK_C)
+        assert outcome == "not_enabled", outcome
+        # re-enable posúva generáciu (bump NIE je grant); bootstrap z nej udelí ďalšiu
+        assert st2b.set("fakebook", mod.ENABLED, None, "operator")
+        assert st2b.generation("fakebook") == 4 and not st2b.claimed("fakebook")
+        outcome, gen = st2b.claim_generation("fakebook", 4, _TOK_C)
+        assert (outcome, gen) == ("advanced", 5), (outcome, gen)
+        # zlý previous (vynechaná generácia): conflict – epizódy sa nepreskakujú
+        outcome, gen = st2b.claim_generation("fakebook", 3, _TOK_D)
+        assert outcome == "conflict" and gen == 5, (outcome, gen)
+        # rozbitá položka generácie/grantu v súbore pri existujúcom grante: fail closed, nič sa neudeľuje
+        data = json.loads(Path(tmp, "sites.json").read_text())
+        data["generations"]["fakebook"] = "rozbité"
+        Path(tmp, "sites.json").write_text(json.dumps(data))
+        st3 = mod.SiteStates(Path(tmp, "sites.json"), clock)
+        outcome, _ = st3.claim_generation("fakebook", 5, _TOK_D)
+        assert outcome == "inconsistent", outcome
+        outcome, _ = st3.claim_generation("fakebook", 4, _TOK_C)
+        assert outcome == "inconsistent", outcome   # ani replay sa nespáruje cez rozbité sekcie
+        # rozbitý CELÝ kontajner generácií (nie dict): fail closed – tichá obnova 0→1 je zakázaná
+        data = json.loads(Path(tmp, "sites.json").read_text())
+        data["generations"] = "rozbitý kontajner"
+        data["claims"] = ["nie", "dict"]
+        Path(tmp, "sites.json").write_text(json.dumps(data))
+        st4 = mod.SiteStates(Path(tmp, "sites.json"), clock)
+        outcome, _ = st4.claim_generation("fakebook", 0, _TOK_D)
+        assert outcome == "inconsistent", outcome
+        # zmazaný súbor = žiadne pozitívne zázemie: bootstrap odmietne, kým operátor neinicializuje
+        Path(tmp, "sites.json").unlink()
+        st5 = mod.SiteStates(Path(tmp, "sites.json"), clock)
+        outcome, gen = st5.claim_generation("fakebook", 0, _TOK_A)
+        assert outcome == "inconsistent" and gen == 0, (outcome, gen)
+        assert st5.set("fakebook", mod.ENABLED, None, "operator")
+        outcome, gen = st5.claim_generation("fakebook", 0, _TOK_A)
+        assert (outcome, gen) == ("advanced", 1), (outcome, gen)
+
+
+def test_sites_json_durable_write_merging() -> None:
+    """Zápis je read-modify-write surového súboru: nedotknuté stránky, neznáme kľúče, generácie aj granty
+    ostanú doslova; rozbitá položka inej stránky sa zapisuje späť surovo; zmazaný súbor = čistý štát
+    (súbor je jediná autorita – žiadne pamäťové späťzliepanie)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, "sites.json")
+        others = {"chance": {"state": "denied", "reason": "zberač hlási 403", "since": 1.0, "by": "automat:prematch"},
+                  "future": {"state": "disabled", "since": 4.0, "note_x": 1}}
+        path.write_text(json.dumps({"version": 1, "sites": others, "note": {"by": "novší nástroj"},
+                                    "generations": {"synottip": 1, "odd": "x"},
+                                    "claims": {"synottip": {"generation": 1, "claim": "c1", "extra": 9}}}))
+        st = mod.SiteStates(path)
+        # operátorská zmena inej stránky nič cudzie nezahodí
+        assert st.set("stake", mod.DISABLED, "test", "operator")
+        data = json.loads(path.read_text())
+        assert {k: data["sites"][k] for k in others} == others, data["sites"]
+        assert data["note"] == {"by": "novší nástroj"}
+        assert data["generations"]["synottip"] == 1 and data["generations"]["odd"] == "x"
+        assert data["claims"]["synottip"] == {"generation": 1, "claim": "c1", "extra": 9}
+        # CAS grant sa zapíše spolu so stavmi naraz (žiadna cesta ho nesmie prepla) – stake je disabled,
+        # preto najprv enable (bump nie je grant) a až potom CAS
+        assert st.set("stake", mod.ENABLED, None, "operator")
+        cur = st.generation("stake")
+        assert st.claim_generation("stake", cur, _TOK_A) == ("advanced", cur + 1)
+        data = json.loads(path.read_text())
+        assert data["claims"]["stake"]["generation"] == data["generations"]["stake"] == cur + 1
+        assert data["generations"]["synottip"] == 1 and data["claims"]["synottip"]["claim"] == "c1"
+        # zmazaný súbor: čistý štát podľa súboru (žiadna pamäťová obnova); povolené stránky, generácia 0
+        path.unlink()
+        st.reload()
+        assert st.get("chance")["state"] == "enabled" and st.generation("stake") == 0
+        assert not st.claimed("stake")
+        # reštart brány číta presne súbor: nič viac, nič menej
+        assert mod.SiteStates(path).generation("stake") == 0
+
+
+def test_strict_claim_fencing() -> None:
+    """Stránka s GENERATION_FENCED_MARKERS (stake) prijme kurz len s generáciou udeleného grantu:
+    chýbajúca/nulová/bump generácia je stale_generation – ani po re-enable operátora, kým si epizóda
+    grant nevyžiada. Markery vrátane odmietnutí: stale generácia sa odmietne bez vedľajšieho efektu
+    (zastaralý producent nesmie zablokovať novší zdroj)."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _cgw(tmp, clock)
+        try:
+            # migrácia: gen0 bez grantu – legacy položky aj „zhodná“ 0 sa zamietnu
+            r = gw.ingest([_item("e1", at=clock.t)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            r = gw.ingest([_item("e1", at=clock.t, generation=0)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            # CAS grant: jediná platná generácia epizódy
+            res = gw._claim_site_generation("fakebook", 0, _TOK_A)
+            assert res["ok"] and res["generation"] == 1 and res["advanced"], res
+            assert res["claimed"] is True, "udelený grant hlásí vlastníctvo hlavy"
+            assert gw.plan()["generation_claimed"]["fakebook"] is True
+            r = gw.ingest([_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1, r
+            # pre-enable bump generácie (bez grantu) je stale aj pri numerickej zhode po re-enable
+            _state(gw, "disable")
+            _state(gw, "enable")
+            cur = gw.states.generation("fakebook")
+            assert cur == 2 and not gw.states.claimed("fakebook")
+            r = gw.ingest([_item("e2", at=clock.t, generation=cur)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            res = gw._claim_site_generation("fakebook", 2, _TOK_B)
+            assert res["ok"] and res["generation"] == 3, res
+            r = gw.ingest([_item("e2", at=clock.t, generation=3)], "prematch")
+            assert r["accepted"] == 1, r
+            # in-flight zo zrevokovanej epizódy: stale
+            r = gw.ingest([_item("e3", at=clock.t, generation=1)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            # stop/incomplete ACK je retrospektíva epizódy, ktorá zhasla: revoke posunie hlavu PRED
+            # zatvorením karty, takže prísny fence by ho vždy zahodil a STOP by nikdy nedošiel. Lifecycle-only
+            # hlásenie prejde aj so starou generáciou, ale OKLIEŠTENÉ: deny/dáta mŕtvej epizódy sa nezaznamenajú.
+            st_item = {"url": "https://fake.example/__surebet_state", "captured_at": clock.t,
+                       "data": {"lifecycle": {"site": "fakebook", "phase": "stopped", "generation": 1,
+                                              "at": clock.t}, "extra": "nesmie sa uložiť"}, "generation": 1}
+            r = gw.ingest([st_item], "prematch")
+            assert r["accepted"] == 1, r
+            rep = gw.status()["sites"]["fakebook"]["lifecycle"]
+            assert rep and rep["phase"] == "stopped" and rep["generation"] == 1, rep
+            assert gw.sites["fakebook"].collector_state is None, "collector_state z mŕtvej epizódy sa neuloží"
+            # granted state marker prejde celý (vrátane collector_state)
+            st_item["generation"] = 3
+            st_item["data"]["lifecycle"] = {"site": "fakebook", "phase": "running", "generation": 3, "at": clock.t + 1}
+            r = gw.ingest([st_item], "prematch")
+            assert r["accepted"] == 1, r
+            assert gw.sites["fakebook"].collector_state is not None
+            # stale-tagované odmietnutie cudzej epizódy: zamietnuté, stránka sa neblokuje
+            r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 403},
+                            "captured_at": clock.t, "generation": 1}], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            assert gw.states.get("fakebook")["state"] == "enabled"
+            # odmietnutie BEZ generácie na striktnej stránke: legacy/zombie – zamietnuté, nezablokuje
+            r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 403},
+                            "captured_at": clock.t}], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            assert gw.states.get("fakebook")["state"] == "enabled"
+        finally:
+            locks.release_all()
+
+
+def test_blocked_marker_fencing_order() -> None:
+    """Odmietnutie s aktuálnym grantom epizódy prejde a zablokuje stránku; CAS na zamietnutej stránke
+    je odmietnutý – ani replay vlastníka; po resume sa grant udeľuje znovu (na vyššiu generáciu)."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _cgw(tmp, clock)
+        try:
+            res = gw._claim_site_generation("fakebook", 0, _TOK_A)
+            assert res["ok"] and res["generation"] == 1, res
+            r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 429},
+                            "captured_at": clock.t, "generation": 1}], "prematch")
+            assert r["accepted"] == 1, r
+            assert gw.states.get("fakebook")["state"] == "rate_limited"
+            # CAS na zamietnutej stránke je odmietnutý – ani replay vlastníka
+            res = gw._claim_site_generation("fakebook", 0, _TOK_A)
+            assert not res["ok"] and res["error"] == "not_enabled", res
+            res = gw._claim_site_generation("fakebook", 1, _TOK_C)
+            assert not res["ok"], res
+            # resume (jedine východisko) znova povolí registráciu; grant ide na vyššiu generáciu
+            assert gw.states.set("fakebook", mod.ENABLED, None, "operator", allowed_from=(mod.ENABLED,) + mod.DENIALS)
+            cur = gw.states.generation("fakebook")
+            res = gw._claim_site_generation("fakebook", cur, _TOK_D)
+            assert res["ok"] and res["generation"] == cur + 1, res
+        finally:
+            locks.release_all()
+
+
+def test_continuation_vs_advance_invalidation() -> None:
+    """Graceful restart (identický replay páru previous+claim) je pokračovanie: generácia sa nemení,
+    export žije ďalej a stránka sa neinvaliduje. Nová epizóda (posun cez CAS) invaliduje export.
+    Revoke epizódy je CAS posun čerstvým tokenom: starý grant zhasína okamžite a trvalo.
+    Reštart brány samotný nič nemení (trvalý súbor)."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _cgw(tmp, clock)
+        try:
+            assert gw._claim_site_generation("fakebook", 0, _TOK_A)["ok"]
+            r = gw.ingest([_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1
+            gw.pump()
+            alive = {f.id for v in gw.store.sources("FakeBook", clock.t) for f in v.fixtures}
+            assert "e1" in alive, alive
+            # replay pokračovania: žiadna invalidácia – dáta ostávajú exportované
+            res = gw._claim_site_generation("fakebook", 0, _TOK_A)
+            assert res["ok"] and not res["advanced"] and res["generation"] == 1, res
+            gw.pump()
+            alive = {f.id for v in gw.store.sources("FakeBook", clock.t) for f in v.fixtures}
+            assert "e1" in alive, "graceful restart nesmie zhodiť export"
+            # cudzí revoke (token nezodpovedá grantu) je conflict – epizódu nezabije
+            res = gw._claim_site_generation("fakebook", 1, "revoke:" + _TOK_D)
+            assert not res["ok"] and res["error"] == "conflict", res
+            r = gw.ingest([_item("e1y", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1, "grant žije – cudzia revokácia ho nezasiahla"
+            # REVOKE epizódy 1 vlastníkom: revoke:<grant token> z previous=1 – hlava sa posunie NEUDELENÁ
+            res = gw._claim_site_generation("fakebook", 1, "revoke:" + _TOK_A)
+            assert res["ok"] and res["advanced"] and res["generation"] == 2, res
+            assert not gw.states.claimed("fakebook"), "revokačná hlava nie je grant"
+            # grant 1 je mŕtvy: replay jeho pôvodnej dvojice je conflict, položky gen1 sú stale
+            res = gw._claim_site_generation("fakebook", 0, _TOK_A)
+            assert not res["ok"] and res["error"] == "conflict", res
+            r = gw.ingest([_item("e1x", at=clock.t, generation=1)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            alive = {f.id for v in gw.store.sources("FakeBook", clock.t) for f in v.fixtures}
+            assert "e1" not in alive, "revoke nesmie nechať pre-epsizóda export živiť"
+            # generácia z plánu je autoritatívna pre zberača; hlava je neudelená (reštart sa obnoví bootstrapom)
+            assert gw.plan()["generation"]["fakebook"] == 2
+            assert gw.plan()["generation_claimed"]["fakebook"] is False
+            # reštart brány: generácia prežije trvalo; bootstrap z neudelenej hlavy udelí nový grant
+            locks.release_all()
+            gw2 = _cgw(tmp, clock)
+            res = gw2._claim_site_generation("fakebook", 2, _TOK_D)
+            assert res["ok"] and res["advanced"] and res["generation"] == 3, res
+        finally:
+            locks.release_all()
+
+
+def test_claim_endpoint_http() -> None:
+    """POST /api/ingest-stake-generation: ingest token povinný, validácia tvaru (previous int >= 0,
+    claim UUID), conflict 409 s autoritatívnou generáciou, replay 200 advanced=false; chybné telo 400."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _cgw(tmp, clock, site="stake")
+        try:
+            srv = make_server(gw, port=0, ingest_token="ing", odds_token="tok")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 0, "claim": _TOK_A}, timeout=3.0)
+                assert r.status_code == 403, r.status_code        # bez tokenu
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 0, "claim": _TOK_A},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 200, r.text
+                body = r.json()
+                assert body["ok"] and body["generation"] == 1 and body["advanced"], body
+                # identický replay: 200, advanced=false, generácia rovnaká
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 0, "claim": _TOK_A},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 200 and r.json()["advanced"] is False and r.json()["generation"] == 1, r.text
+                # stale previous: 409 s autoritatívnou generáciou brány
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 0, "claim": _TOK_B},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 409, r.status_code
+                assert r.json()["generation"] == 1 and r.json()["error"] == "conflict", r.text
+                # chybné tvary: 400 (zlý previous, zlý claim UUID, chýbajúce polia)
+                for bad in ({"claim": _TOK_A}, {"previous": 0}, {"previous": -1, "claim": _TOK_A},
+                            {"previous": "0", "claim": _TOK_A}, {"previous": 0, "claim": "nie-uuid"},
+                            {"previous": 0, "claim": ""}, {"previous": 0.5, "claim": _TOK_A}):
+                    r = requests.post(f"{base}/api/ingest-stake-generation", json=bad,
+                                      headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                    assert r.status_code == 400, (bad, r.status_code, r.text)
+                # bootstrap proti udelenej hlave je krádež: 409 conflict aj s čerstvým previous
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 1, "claim": _TOK_B},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 409 and r.json()["claimed"] is True, r.text
+                # vlastnícka revokácia cez HTTP: revoke:<grant token> posunie hlavu neudelene
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 1, "claim": "revoke:" + _TOK_A},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 200 and r.json()["generation"] == 2, r.text
+                # integrálny float previous sa prijme (JSON klienti) – bootstrap z neudelenej hlavy
+                r = requests.post(f"{base}/api/ingest-stake-generation",
+                                  json={"previous": 2.0, "claim": _TOK_B},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 200 and r.json()["generation"] == 3, r.text
+            finally:
+                srv.shutdown()
+                srv.server_close()
         finally:
             locks.release_all()
 
@@ -1041,22 +1402,29 @@ def test_http_refresh_roundtrip_and_denials() -> None:
 
 
 
+
 def test_stake_requires_lease_and_preserves_query_start() -> None:
     from ..bookmakers.stake.tests import AB, DETAIL_AT, _item as capture
     with tempfile.TemporaryDirectory() as tmp:
         gw = Gateway(["stake"], tmp, clock=lambda: DETAIL_AT, lock_dir=tmp)
         try:
             row = capture(light=False, detail=True, fid=AB)
-            for invalid in ({}, {"generation": None}, {"generation": True}, {"generation": -1}):
+            # stake je striktne generačne fence-ovaný: bez udeleného grantu neprejde nič, ani „zhodná“ 0
+            for invalid in ({}, {"generation": None}, {"generation": True}, {"generation": -1},
+                            {"generation": 0}, {"generation": 1}):
                 result = gw.ingest([{**row, **invalid}], "prematch")
                 assert result["rejected"].get("stale_generation") == 1, result
-            assert gw.ingest([{**row, "generation": 0}], "prematch")["accepted"] == 1
+            assert gw.states.set("stake", mod.ENABLED, None, "operator")  # inicializácia generácie operátorom
+            res = gw.claim_stake_generation(0, "tok-stake")
+            assert res["ok"] and res["generation"] == 1 and res["advanced"], res
+            assert gw.ingest([{**row, "generation": 1}], "prematch")["accepted"] == 1
             gw.pump()
             fx = next(f for src in gw.store.sources("Stake", DETAIL_AT) for f in src.fixtures if f.id == AB)
             assert fx.markets[0].confirmed_at == row["started_at"] < row["captured_at"]
             gw.states.set("stake", mod.DISABLED, "test", "test")
-            gw.ingest([{"url": "https://stake.com/__surebet_state", "captured_at": DETAIL_AT,
-                        "data": {"lifecycle": {"site": "stake", "phase": "stopped", "generation": 0,
+            # striktný fencing: aj stop ACK musí niesť generáciu epizódy, ktorá ho hlási (inak sa zahodí)
+            gw.ingest([{"url": "https://stake.com/__surebet_state", "captured_at": DETAIL_AT, "generation": 1,
+                        "data": {"lifecycle": {"site": "stake", "phase": "stopped", "generation": 1,
                                                "at": DETAIL_AT}}}], "prematch")
             assert gw.status()["sites"]["stake"]["lifecycle"]["phase"] == "stopped"
             gw.states.set("stake", mod.ENABLED, "test", "test")
@@ -1962,6 +2330,12 @@ def run() -> None:
     test_generation_fencing_and_reenable_invalidation()
     test_stake_requires_lease_and_preserves_query_start()
     test_lifecycle_relay_and_no_silent_stop()
+    test_claim_generation_cas()
+    test_sites_json_durable_write_merging()
+    test_strict_claim_fencing()
+    test_blocked_marker_fencing_order()
+    test_continuation_vs_advance_invalidation()
+    test_claim_endpoint_http()
     test_market_review_survives_package_bounding()
     test_http_refresh_roundtrip_and_denials()
     test_nike_generation_cas_semantics()
