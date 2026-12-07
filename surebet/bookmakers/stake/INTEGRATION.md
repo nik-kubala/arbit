@@ -54,6 +54,10 @@ V `bookmakers.stake` centrálneho súboru `SUREBET_BOOKMAKERS_CONFIG`: `enabled:
 
 V Inspectore rozlišovať natívne/klasifikované/použiteľné trhy, vek potvrdení, kurzové operácie verzus ostatné HTTP a WS, stav vlastníka verzus požadovaný stav brány. `disabled` sám nedokazuje STOP. Generácia uploadu musí zodpovedať grantu; stará alebo neprítomná generácia neobnoví ponuku.
 
+**Pred zmenou grantu.** Skontrolovať `generation` a stav Stake v Gateway, čerstvosť plánu, generáciu a fázu producenta v `automat/prematch/status.json`, jeho STOP dôkaz a skutočný zoznam kariet. Lokálny token karty, serverový grant a posledné hlásenie v Inspectore nie sú zameniteľné. Ak Gateway hlási `silent`, ale worker a karta sú aktívne, grant naslepo neodvolávať. `sites.json` neupravovať editorom ani starým `surebetctl`: staré vydania pri zápise jednej stránky strácali generácie ostatných. V rozdelenom nasadení sa kód brány určuje podľa `PYTHONPATH` procesu; `ExecStart` môže určovať iba starší venv.
+
+**Koordinovaná výmena.** Jediný vlastník výmeny spoločného workera. Počas migrácie neplatného grantu držať Stake vypnutý. Pred obnovením overiť guard, zhodu oboch nasadených revízií, konkrétny operátorský zákaz a neprítomnosť nového odmietnutia. Obnova musí dostať nový grant; po nej overiť skutočne prijaté trhy a vek ich vlastných potvrdení, nie iba otvorenú kartu. Pri regresii zastaviť iba Stake a overiť zánik jeho kontextu aj uploadov. **Neobnovovať starý `sites.json` ani token workera zo zálohy** – tým by sa mohol vrátiť odvolaný producent. Návrat spoločného softvéru koordinovať pri trvajúcom zákaze Stake.
+
 ## Známe obmedzenia
 
 Kurzy a schému na živom Stake sme v tejto zmene netestovali. Žiadny garantovaný trhový deeplink, prefill tiketu, natívne HTTP, prevádzkový benchmark ani potvrdenie úplnosti. Koordinovať s vetvami SYNOTtip/Tipsport; neaktivovať starú a novú verziu naraz. Pri návrate najprv zastaviť vlastníka, preukázať nulový prenos, ponechať odmietnutia a nové dáta znova získať. Čísla a hranice dôkazu sú v [COVERAGE.md](COVERAGE.md) a [VERIFICATION.md](VERIFICATION.md).

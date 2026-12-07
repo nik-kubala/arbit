@@ -51,8 +51,31 @@ units_of() {
     tipsport-live) echo "${P}xvfb@tipsport-live.service ${P}browser@tipsport-live.service ${P}tipsport-receiver.service" ;;
   esac
 }
-# cwd $LIB: config.py číta `.env` z aktuálneho adresára a /root používateľ služby nesmie čítať
-gw_cli() { (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$RELEASE" PYTHONDONTWRITEBYTECODE=1 "$PY" -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway"); }
+# ExecStart môže určiť iba venv; schému sites.json určuje importovaná verzia brány z PYTHONPATH.
+gw_cli() {
+  local unit="${P}gateway.service" pid py rel="" entry
+  pid=$(systemctl show -p MainPID --value "$unit") || return 1
+  if [ "$pid" = 0 ]; then
+    # Prvý apply nastavuje sites.json ešte pred spustením brány. Použi vlastný overený zapisovač.
+    rel="$RELEASE"; py="$PY"
+  else
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    IFS= read -r -d '' py < "/proc/$pid/cmdline" || return 1
+    while IFS= read -r -d '' entry; do
+      case "$entry" in PYTHONPATH=*) rel=${entry#PYTHONPATH=} ;; esac
+    done < "/proc/$pid/environ"
+    if [ "$rel" = "$ROOT/current" ] && [ "$py" = "$ROOT/current/venv/bin/python" ]; then
+      rel=$(readlink -f "$rel") || return 1; py="$rel/venv/bin/python"
+    fi
+  fi
+  [[ $rel =~ ^$ROOT/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*$ && $py =~ ^$ROOT/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*/venv/bin/python$ ]] \
+    && [ -f "$rel/REVISION" ] && [ -x "$py" ] && [ "$(systemctl show -p MainPID --value "$unit")" = "$pid" ] \
+    || { echo "Neoverené nemenné vydanie brány – stav stránok nemením." >&2; return 1; }
+  (cd "$LIB/gateway" && runuser -u "$APP" -- env PYTHONPATH="$rel" PYTHONDONTWRITEBYTECODE=1 "$py" \
+    -c 'from surebet.cdp_gateway.gateway import SiteStates
+if not hasattr(SiteStates, "claim_generation"): raise SystemExit("Starý zapisovač bez podpory grantov – stav stránok nemením.")
+import runpy; runpy.run_module("surebet.cdp_gateway", run_name="__main__")' sites "$@" --state-dir "$LIB/gateway")
+}
 gw_state() { gw_cli list 2>/dev/null | awk -v s="$1" '$1==s {print $2}'; }
 
 # Jedna mutácia naraz: sources.conf → stav brány → jednotky → scanner-sources.env. Bez zámku by sa dve
@@ -127,6 +150,7 @@ apply() {
         || { echo "Stav $s sa nepodarilo vypnúť." >&2; bad=1; }   # odmietnutie (denied…) sa neprepisuje
     fi
   done
+  [ "$bad" = 0 ] || { echo "Stavy stránok nie sú zosúladené – jednotky nemením." >&2; return 1; }
   if enabled chance && ! enabled tipsport; then echo "Upozornenie: chance je pomocný kanál Tipsportu; bez zdroja tipsport sa nezbiera." >&2; fi
   # 2) jednotky (enable = trvalé cez reštart, štart cez surebet-server.target)
   [ "$want_prematch" = 1 ] && gateway=1
