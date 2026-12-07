@@ -656,7 +656,8 @@ def _verify_module(site: str = "fakebook", hosts=("fake.example",), info: Bookma
             at = d.get("capture_at", item["captured_at"])
             markets = []
             for mid, sels in (d.get("markets") or {"1x2": {"1": d.get("price", 2.1), "2": 2.0}}).items():
-                markets.append(Market(mid, mid, tuple(Selection(sid, sid, price) for sid, price in sels.items())))
+                markets.append(Market(mid, mid, tuple(Selection(sid, sid, price) for sid, price in sels.items()),
+                                      confirmed_at=d.get("stamp")))
             self.fx[str(d["id"])] = Fixture(str(d["id"]), "A - B", "football", at, 300.0, tuple(markets),
                                             sport="football", home="A", away="B", start=at + 7200)
             return None
@@ -1307,6 +1308,629 @@ def test_refresh_concurrent_callers_are_independent() -> None:
             locks.release_all()
 
 
+def _nike_module() -> types.ModuleType:
+    """Falošná Niké stránka: rovnaký capture tvar ako _verify_module, ale s epizodickým fencingom
+    (REQUIRES_GENERATION + striktné markery), ako ho vyžaduje reálny balík nike/cdp_source."""
+    mod = _verify_module("nike", ("nike.sk",), BookmakerInfo("nike", "Niké", "Niké", "https://nike.sk/", True, False))
+    mod.REQUIRES_GENERATION = True
+    mod.GENERATION_FENCED_MARKERS = True
+    return mod
+
+
+def _ngw(tmp: str, clock: _Clock) -> Gateway:
+    return Gateway(["nike"], tmp, clock=clock, lock_dir="", modules={"nike": _nike_module()})
+
+
+def _nike_item(fid="e1", at=None, generation=0, path="/api/x", **extra):
+    it = _item(fid, at=at, host="nike.sk", path=path, generation=generation)
+    for key in ("markets", "stamp"):                    # brána preposiela len data – kľúče drôtu patria doň
+        if key in extra:
+            it["data"][key] = extra.pop(key)
+    return {**it, **extra}
+
+
+def _nike_state(data, at, generation=0, **extra):
+    return {"url": "https://nike.sk/__surebet_state", "body": None, "data": data,
+            "captured_at": at, "generation": generation, **extra}
+
+
+CLAIM1 = "11111111-2222-4333-8444-555555555555"
+CLAIM2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+CLAIM3 = "12345678-1234-4234-8234-123456789abc"
+
+
+def test_nike_generation_cas_semantics() -> None:
+    """CAS registrácia epizódy: valid/stale/mismatch/replay/rollover/reštart + žiadne vzkriesenie
+    pri disabled/denied. Potvrdenie (claim UUID) je perzistované a replikované len identicky."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            # valid: 0 -> 1
+            r = gw.claim_nike_generation(0, CLAIM1)
+            assert r["ok"] and r["generation"] == 1 and r["advanced"] is True, r
+            assert gw.states.generation("nike") == 1
+            # replay rovnakého potvrdenia: stále ok, generácia 1 (idempotentné, nie advanced znova)
+            r = gw.claim_nike_generation(0, CLAIM1)
+            assert r["ok"] and r["generation"] == 1 and r["advanced"] is False, r
+            # cudzie potvrdenie pre rovnaké previous: konflikt, generácia sa nehýbe
+            r = gw.claim_nike_generation(0, CLAIM2)
+            assert not r["ok"] and r["error"] == "conflict" and r["generation"] == 1, r
+            # stale previous (epizóda 0 dávno preč)
+            r = gw.claim_nike_generation(0, CLAIM3)
+            assert not r["ok"] and r["error"] == "conflict" and r["generation"] == 1, r
+            # mismatch: previous nesedí s aktuálnou generáciou
+            r = gw.claim_nike_generation(3, CLAIM2)
+            assert not r["ok"] and r["error"] == "conflict" and r["generation"] == 1, r
+            assert gw.states.generation("nike") == 1
+            # rollover: správne previous posunie ďalej
+            r = gw.claim_nike_generation(1, CLAIM2)
+            assert r["ok"] and r["generation"] == 2 and r["advanced"] is True, r
+            # replay staršieho prechodu už neplatí (generácia je 2, nie previous+1)
+            r = gw.claim_nike_generation(0, CLAIM1)
+            assert not r["ok"] and r["generation"] == 2, r
+            # perzistencia cez reštart brány (sites.json): generácia aj potvrdenie prežijú
+            gw2 = _ngw(tmp, clock)
+            assert gw2.states.generation("nike") == 2
+            r = gw2.claim_nike_generation(1, CLAIM2)
+            assert r["ok"] and r["generation"] == 2 and r["advanced"] is False, r
+            # receipt sa nikdy neukazuje cez status
+            blob = json.dumps(gw2.status())
+            assert CLAIM1 not in blob and CLAIM2 not in blob, "claim UUID nesmie uniknúť do /api/status"
+            # vypnutá stránka: žiadne vzkriesenie cez CAS
+            assert gw.states.set("nike", mod.DISABLED, "vypnuté operátorom", "operator")
+            assert gw.states.generation("nike") == 2, "disable generáciu nemení"
+            r = gw.claim_nike_generation(2, CLAIM3)
+            assert not r["ok"] and r["error"] == "not_enabled" and r["generation"] == 2, r
+            assert gw.states.generation("nike") == 2
+            # denied stránka: tiež nie
+            assert gw.states.set("nike", "denied", "403", "automat")
+            r = gw.claim_nike_generation(2, CLAIM3)
+            assert not r["ok"] and r["error"] == "not_enabled", r
+            assert gw.states.generation("nike") == 2
+            # po re-enable operátora generácia rastie sama; staré previous už nikdy neprejde
+            assert gw.states.set("nike", mod.ENABLED, None, "operator")
+            assert gw.states.generation("nike") == 3
+            r = gw.claim_nike_generation(2, CLAIM3)
+            assert not r["ok"] and r["generation"] == 3, r
+            r = gw.claim_nike_generation(3, CLAIM3)
+            assert r["ok"] and r["generation"] == 4, r
+        finally:
+            locks.release_all()
+
+
+def test_nike_generation_cas_http() -> None:
+    """HTTP binding POST /api/ingest-nike-generation: auth, tvar tela, 200 ok / 409 konflikt."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            srv = make_server(gw, "127.0.0.1", 0, ingest_token="ing", odds_token="odds")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            hdr = {"X-Ingest-Token": "ing", "X-Surebet-Automat": "prematch"}
+
+            def claim(body, headers=hdr):
+                return requests.post(base + "/api/ingest-nike-generation", json=body, headers=headers, timeout=3.0)
+
+            try:
+                r = claim({"previous": 0, "claim": CLAIM1}, headers={"X-Ingest-Token": "zly"})
+                assert r.status_code == 403, r.text
+                for bad in ({"claim": CLAIM1}, {"previous": 0}, {"previous": "0", "claim": CLAIM1},
+                            {"previous": -1, "claim": CLAIM1}, {"previous": True, "claim": CLAIM1},
+                            {"previous": 0, "claim": "nie-uuid"}, {"previous": 0, "claim": 5}):
+                    r = claim(bad)
+                    assert r.status_code == 400, (bad, r.status_code, r.text)
+                assert gw.states.generation("nike") == 0, "neplatné požiadavky nesmú pohnúť generáciou"
+                r = claim({"previous": 0, "claim": CLAIM1})
+                assert r.status_code == 200 and r.json() == {"generation": 1, "advanced": True, "ok": True}, r.text
+                # zopakovaná (sieťovo stratená) odpoveď: identický replay je ok
+                r = claim({"previous": 0, "claim": CLAIM1})
+                assert r.status_code == 200 and r.json()["generation"] == 1 and r.json()["advanced"] is False, r.text
+                # iný nárokovateľ s rovnakým previous: 409 a generácia sa nehýbe
+                r = claim({"previous": 0, "claim": CLAIM2})
+                assert r.status_code == 409 and r.json()["generation"] == 1 and r.json()["advanced"] is False, r.text
+                blob = r.text
+                assert CLAIM1 not in blob and CLAIM2 not in blob, "409 nesmie prezradiť claim UUID"
+                # integrálny float previous sa toleruje ako v ingest fencingu
+                r = claim({"previous": 1.0, "claim": CLAIM2})
+                assert r.status_code == 200 and r.json()["generation"] == 2, r.text
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            locks.release_all()
+
+
+def test_nike_marker_fencing_and_denial_fail_closed() -> None:
+    """Striktný fencing markerov pre Niké: položka bez udeleného grantu (nevyžiadaná generácia) ani
+    so stale/missing generáciou nemá žiadny vedľajší efekt (kontakt, collector_state, traffic,
+    accepted) – vrátane __surebet_blocked, ktorý sa potvrdzuje a zasekáva len v grante aktuálnej
+    epizódy (fail closed). Ostatné stránky sa správajú legacy."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            before = gw.status()["sites"]["nike"]["contact_at"]
+            # nevyžiadaná generácia 0 (počiatočná, žiadny producent): číselná zhoda nestačí
+            r = gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=0)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1 and r["accepted"] == 0, r
+            st = gw.status()["sites"]["nike"]
+            assert st["contact_at"] == before and st["collector_state"] is None, st
+            # CAS 0 -> 1: epizóda má grant; state bez generácie je fenced
+            assert gw.claim_nike_generation(0, CLAIM1)["generation"] == 1
+            row = _nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)
+            del row["generation"]
+            r = gw.ingest([row], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            assert gw.status()["sites"]["nike"]["collector_state"] is None
+            # state so zlou generáciou: fenced, zdravotný marker sa nedotkne ničoho
+            r = gw.ingest([_nike_state({"nike_lifecycle": "paused"}, clock.t, generation=7)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            assert gw.status()["sites"]["nike"]["collector_state"] is None
+            # správny grant prejde a kontakt aj stav sa uložia
+            r = gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1, r
+            st = gw.status()["sites"]["nike"]
+            assert st["contact_at"] == clock.t and st["collector_state"]["nike_lifecycle"] == "ingesting", st
+            # traffic so zlou generáciou sa neuloží, so správnou áno
+            traf = {"url": "https://nike.sk/__surebet_traffic", "body": None, "data": {"bytes": 5},
+                    "captured_at": clock.t, "generation": 7}
+            assert gw.ingest([traf], "prematch")["rejected"].get("stale_generation") == 1
+            assert gw.status()["sites"]["nike"]["traffic"] == {}
+            traf["generation"] = 1
+            assert gw.ingest([traf], "prematch")["accepted"] == 1
+            assert gw.status()["sites"]["nike"]["traffic"], "traffic so správnou generáciou sa ukladá"
+            # denied hlásenie so STAROU/cudzou generáciou: zamietnuté bez akejkoľvek stopy – nepotvrdzuje sa,
+            # nezasekáva stránku (dôkaz mŕtvej epizódy), nedotýka sa kontaktu ani grantu
+            blocked = {"url": "https://nike.sk/__surebet_blocked", "body": None,
+                       "data": {"status": "403"}, "captured_at": clock.t, "generation": 99}
+            r = gw.ingest([blocked], "prematch")
+            assert r["accepted"] == 0 and r["rejected"].get("stale_generation") == 1, r
+            assert gw.states.get("nike")["state"] == "enabled", "stale deny nesmie zaseknúť živú epizódu"
+            assert gw.status()["sites"]["nike"]["contact_at"] == clock.t, "stale deny nie je kontakt"
+            assert gw.states.generation("nike") == 1, "stale deny nesmie zmeniť grant"
+            del blocked["generation"]
+            r = gw.ingest([blocked], "prematch")
+            assert r["accepted"] == 0 and r["rejected"].get("stale_generation") == 1, r
+            assert gw.states.get("nike")["state"] == "enabled", "deny bez generácie sa nepotvrdzuje"
+            # denied hlásenie v grante AKTUÁLNEJ epizódy: reálne obmedzenie sa zasekne fail closed
+            blocked["generation"] = 1
+            r = gw.ingest([blocked], "prematch")
+            assert r["accepted"] == 1, r
+            assert gw.states.get("nike")["state"] == "denied", "403 v grante epizódy musí zastaviť stránku"
+            # a deny marker nesmie nikdy prejsť ako kurzy: žiadne kurzové dáta z neho
+            views = list(gw.store.sources("Niké", clock.t))
+            assert not views or not any(v.fixtures for v in views)
+        finally:
+            locks.release_all()
+    # ostatné stránky: markery bez generácie fungujú legacy (žiadna zmena správania)
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            row = {"url": "https://fake.example/__surebet_state", "body": None,
+                   "data": {"lifecycle": {"site": "fakebook", "phase": "running", "generation": 0, "at": clock.t}},
+                   "captured_at": clock.t}
+            assert gw.ingest([row], "prematch")["accepted"] == 1
+            assert gw.status()["sites"]["fakebook"]["collector_state"] is not None
+        finally:
+            locks.release_all()
+
+
+def test_nike_unclaimed_generation_is_rejected() -> None:
+    """Generácia bez udeleného grantu nie je platná: počiatočná 0 ani bump z re-enable pred prvým
+    CAS nedovoľuje žiadnu návštevu; grant inej stránky sa neprenáša. Po CAS epizóda zbiera."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            # počiatočná generácia 0: capture aj pri číselnej zhode zamietnutý (žiadny grant)
+            r = gw.ingest([_nike_item("e0", at=clock.t, generation=0)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1 and r["accepted"] == 0, r
+            gw.pump()
+            assert not list(gw.store.sources("Niké", clock.t)), "bez grantu sa nič neuloží"
+            # disable+enable operátorom: generácia skočí 0 -> 1 bez udelenia epizódy
+            assert gw.states.set("nike", mod.DISABLED, "test", "operator")
+            assert gw.states.set("nike", mod.ENABLED, None, "operator")
+            assert gw.states.generation("nike") == 1
+            r = gw.ingest([_nike_item("e0", at=clock.t, generation=1)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, \
+                "bump z re-enable bez CAS grantu nesmie prijímať návštevy"
+            # CAS previous=1 udelí grant generácie 2: odvtedy generácia 2 zbiera
+            assert gw.claim_nike_generation(1, CLAIM1)["generation"] == 2
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=2)], "prematch")
+            assert r["accepted"] == 1, r
+            # grant generácie 1 (medzibump) ostáva neplatný aj po udelení 2
+            r = gw.ingest([_nike_item("e0", at=clock.t, generation=1)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+        finally:
+            locks.release_all()
+    # ostatné stránky: markery bez generácie fungujú legacy (žiadna zmena správania)
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            row = {"url": "https://fake.example/__surebet_state", "body": None,
+                   "data": {"lifecycle": {"site": "fakebook", "phase": "running", "generation": 0, "at": clock.t}},
+                   "captured_at": clock.t}
+            assert gw.ingest([row], "prematch")["accepted"] == 1
+            assert gw.status()["sites"]["fakebook"]["collector_state"] is not None
+        finally:
+            locks.release_all()
+
+
+def test_nike_late_arrivals_after_rotation() -> None:
+    """Oneskorené príchody z mŕtvej epizódy po CAS rotácii: capture, aj oneskorený state/traffic
+    sú stale_generation bez akejkoľvek stopy; nová epizóda s generáciou +1 prechádza.
+    Rotácia zahodí export (drop_source) – pre-rotation kurzy sa nikdy neoživia."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            # epizóda 1 po CAS: zber beží
+            assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1, r
+            gw.pump()
+            views = list(gw.store.sources("Niké", clock.t))
+            assert any(f.id == "e1" for v in views for f in v.fixtures), "epizóda 1 zbiera"
+            # strata karty -> nová epizóda: CAS 1 -> 2
+            assert gw.claim_nike_generation(1, CLAIM2)["generation"] == 2
+            gw.pump()
+            views = list(gw.store.sources("Niké", clock.t))
+            assert not any(f.id == "e1" for v in views for f in v.fixtures), \
+                "rotácia zahodí pre-rotation export (žiadne vzkriesenie starých cien)"
+            # oneskorený capture z epizódy 1: zamietnutý, žiadny kontakt ani dáta
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            # oneskorený state z epizódy 1: zamietnutý, collector_state ostane prázdny
+            r = gw.ingest([_nike_state({"nike_lifecycle": "lost"}, clock.t, generation=1)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1, r
+            assert gw.status()["sites"]["nike"]["collector_state"] is None
+            # nová epizóda prijíma generáciu 2 (aj ako integrálny float)
+            r = gw.ingest([_nike_item("e2", at=clock.t, generation=2.0)], "prematch")
+            assert r["accepted"] == 1, r
+            r = gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=2)], "prematch")
+            assert r["accepted"] == 1, r
+            gw.pump()
+            views = list(gw.store.sources("Niké", clock.t))
+            assert any(f.id == "e2" for v in views for f in v.fixtures)
+        finally:
+            locks.release_all()
+
+
+def test_nike_lifecycle_health_and_staleness() -> None:
+    """paused/recovering/reconnecting/lost z autentifikovaného stavu = export nepoužiteľný
+    (bez zmeny potvrdení cien); ingesting bez čerstvého potvrdeného trhu tiež – ani heartbeat
+    ani katalógový kontakt nemôže držať zdroj „zdravý“, keď nič čerstvé neostáva."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1
+            assert gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert v.usable, (v.state, v.reasons)
+            # paused: export zdravotne nepoužiteľný aj pri neexpirovaných cenách
+            assert gw.ingest([_nike_state({"nike_lifecycle": "paused"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable and v.state == "paused", (v.state, v.reasons)
+            # potvrdenie cien sa nemení: trh má naďalej pôvodný čas
+            fx = next(f for f in v.fixtures if f.id == "e1")
+            assert fx.confirmed_at == clock.t
+            # recovering/lost/reconnecting: rovnako nepoužiteľné
+            for phase in ("recovering", "lost", "reconnecting"):
+                assert gw.ingest([_nike_state({"nike_lifecycle": phase}, clock.t, generation=1)], "prematch")["accepted"] == 1
+                gw.pump()
+                (v,) = gw.store.sources("Niké", clock.t)
+                assert not v.usable and v.state == phase, (phase, v.state)
+            # späť na ingesting: zdravie sa obnoví (ceny sú ešte čerstvé)
+            assert gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert v.usable, (v.state, v.reasons)
+            # stale stav zo starej generácie nesmie prebiť zdravie aktuálnej epizódy
+            r = gw.ingest([_nike_state({"nike_lifecycle": "paused"}, clock.t, generation=9)], "prematch")
+            assert r["rejected"].get("stale_generation") == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert v.usable, "stale hlásenie nesmie zmeniť zdravie"
+            # ceny zostarnú (max_age 300 s): zdroj je nepoužiteľný aj napriek ingesting heartbeatom –
+            # prázdna dávka ani kontakt katalógu nemôže držať zdroj použiteľný bez čerstvého trhu
+            clock.t += 400.0
+            for _ in range(3):
+                assert gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+                gw.pump()
+                (v,) = gw.store.sources("Niké", clock.t)
+                assert not v.usable, f"heartbeat bez čerstvého trhu držal zdroj použiteľný: {v.state}"
+            assert v.state == "stale", v.state
+            # čerstvé potvrdenie trhu aktuálnej generácie zdroj ozdraví
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert v.usable, (v.state, v.reasons)
+        finally:
+            locks.release_all()
+
+
+def test_nike_last_accepted_capture_timestamp() -> None:
+    """Produkčná observabilita: status nesie čas capture poslednej prijatej položky Niké
+    (odozva capture->brána vrátane fronty uploadu); je to len telemetria, nie zdravie."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+            cap = clock.t - 12.5
+            r = gw.ingest([_nike_item("e1", at=cap, generation=1)], "prematch")
+            assert r["accepted"] == 1
+            st = gw.status()["sites"]["nike"]
+            assert st.get("last_accepted_capture_at") == cap, st.get("last_accepted_capture_at")
+            # stale položka ho nesmie pohnúť
+            assert gw.ingest([_nike_item("e1", at=clock.t, generation=0)], "prematch")["rejected"].get("stale_generation") == 1
+            assert gw.status()["sites"]["nike"]["last_accepted_capture_at"] == cap
+        finally:
+            locks.release_all()
+
+
+def test_nike_watermark_maintained_during_pause() -> None:
+    """Watermark sa udržiava za KAŽDÚ dávku aj počas pauzy: trhy uzavreté/vymiznuté počas pauzy
+    po resume žiadne zdravie nepotvrdzujú – žiadny obnovený stale watermark. Marker samotný
+    zostáva nepoužiteľný a fixture-only heartbeat so starými pečiatkami zostáva stale."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1)], "prematch")
+            assert r["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert v.usable, (v.state, v.reasons)
+            # pauza: trh počas nej zanikne z ponuky (žiadne ponúkané výsledky); watermark to musí
+            # zaznamenať hneď, nie až po resume
+            assert gw.ingest([_nike_state({"nike_lifecycle": "paused"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1, markets={"1x2": {}})], "prematch")
+            assert r["accepted"] == 1
+            gw.pump()
+            # resume: dôkaz z pauzy je stratený – export zostáva nepoužiteľný aj po návrate ingesting
+            assert gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable and v.state == "stale", (v.state, v.reasons)
+            # len samotný marker žiadne čerstvé trhy nepridá
+            assert gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable, v.state
+            # fixture-only heartbeat (nová cena) so starými pečiatkami trhov: pečiatka trhu rozhoduje,
+            # čas doručenia/capture žiadne zdravie nepredlžuje
+            stamped = clock.t - 500.0          # max_age 300 -> už dávno po expirácii
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1, stamp=stamped)], "prematch")
+            assert r["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable and v.state == "stale", (v.state, v.reasons)
+            # čerstvá pečiatka trhu zdroj ozdraví
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1, stamp=clock.t)], "prematch")
+            assert r["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert v.usable, (v.state, v.reasons)
+        finally:
+            locks.release_all()
+
+
+def test_nike_cas_volatile_denial_and_aba_corruption() -> None:
+    """CAS nikdy nepotvrdí živú epizódu nepovolenej stránky: neuložené odmietnutie blokuje aj
+    replay vlastníka. Rozbitá generácia pri existujúcom grante zlyhá fail-closed ('inconsistent')
+    – nikdy sa nevydá generácia odznova (ABA kolízia s pôvodnou epizódou); cudzie neznáme polia
+    grantov sa zapisujú späť nezmenené."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1) == {
+                "ok": True, "generation": 1, "advanced": True, "error": None}
+            # vypnutie operátorom: replay vlastníka NESMIE potvrdiť živý grant (žiadne vzkriesenie)
+            assert gw.states.set("nike", "disabled", "vypnuté", "operator", allowed_from=(mod.ENABLED, mod.DISABLED))
+            r = gw.claim_nike_generation(0, CLAIM1)
+            assert not r["ok"] and r["error"] == "not_enabled", r
+            # neuložené (volatile) odmietnutie: súbor je corrupt, deny platí len v pamäti – rovnako blokuje
+            gw.states.set("nike", "enabled", None, "operator", allowed_from=(mod.ENABLED, mod.DISABLED))
+            assert gw.states.generation("nike") == 2, "re-enable bump zdvihol generáciu"
+            path = Path(tmp) / "sites.json"
+            r = gw.claim_nike_generation(2, CLAIM2)          # epizóda generácie 3 (vlastník CLAIM2)
+            assert r["ok"] and r["advanced"] and r["generation"] == 3, r
+            blob = json.loads(path.read_text())
+            blob.setdefault("sites", {}).setdefault("tipsport", {"state": "disabled"})["foreign"] = {"keep": True}
+            # cudzí záznam inej stránky vrátane neznámych polí: zápis nike CAS ho nesmie normalizovať
+            blob.setdefault("claims", {}).setdefault("tipsport", {"generation": 7, "claim": "x"})["opaque"] = {"future": 1}
+            # neznáme pole cudzieho grantu: zápis nike CAS ho nesmie normalizovať ani zahodiť
+            path.write_text(json.dumps(blob))
+            gw.states.reload(strict=True)
+            path.write_text(json.dumps(json.loads(path.read_text()))[:40] + "...")  # syntakticky rozbitý súbor:
+            # strict reload odmietne -> deny sa nedá uložiť a drží len pamäť
+            r = gw.ingest([{**_nike_item("e1", at=clock.t, generation=3),
+                            "url": "https://nike.sk/__surebet_blocked", "data": {"status": "403"}}], "prematch")
+            assert r["rejected"].get("denial_not_persisted") == 1, r   # corrupt súbor -> deny drží len pamäť
+            assert gw.states.get("nike")["state"] == "denied"
+            # corrupt súbor: CAS ani nevie čítať granty -> fail closed úplne
+            r = gw.claim_nike_generation(2, CLAIM2)
+            assert not r["ok"] and r["error"] == "state_store_error", r
+            # obnov súbor: deny žije len v pamäti (v súbore nie je) – CAS ho musí rešpektovať:
+            # ani replay vlastníka, ani nová epizóda sa nevzkriesi
+            path.write_text(json.dumps(blob))
+            r = gw.claim_nike_generation(2, CLAIM2)                     # replay vlastníka počas deny: zamietnuté
+            assert not r["ok"] and r["error"] == "not_enabled", r
+            r = gw.claim_nike_generation(3, CLAIM3)                     # ani nová epizóda: denial sa nevzkriesi
+            assert not r["ok"] and r["error"] == "not_enabled", "neuložené denial musí zastaviť CAS"
+            # resume zmaže aj pamäťový hold: súbor deny nikdy nezaznamenal (žiadny prechod, žiadny
+            # bump) a replay vlastníka opäť platí – epizóda pokračuje tam, kde bola
+            assert gw.states.set("nike", "enabled", None, "operator")    # resume: z ľubovoľného stavu
+            assert gw.states.generation("nike") == 3
+            r = gw.claim_nike_generation(2, CLAIM2)
+            assert r["ok"] and not r["advanced"] and r["generation"] == 3, "replay vlastníka po resume platí"
+            r = gw.claim_nike_generation(3, CLAIM3)
+            assert r["ok"] and r["advanced"] and r["generation"] == 4, r
+            blob2 = json.loads(path.read_text())
+            assert blob2["sites"]["tipsport"]["foreign"] == {"keep": True}, "cudzie položky sa zahodili"
+            # ABA: receipt existuje, ale generations.nike chýba/je rozbitá -> inconsistent, nie nové 1
+            bad = json.loads(path.read_text())
+            del bad["generations"]["nike"]
+            path.write_text(json.dumps(bad))
+            gw.states.reload(strict=True)
+            r = gw.claim_nike_generation(3, CLAIM3)
+            assert not r["ok"] and r["error"] == "inconsistent", r
+            r = gw.claim_nike_generation(0, CLAIM1)
+            assert not r["ok"] and r["error"] == "inconsistent", "rozbitá generácia nesmie re-issue grant odznova"
+            bad2 = json.loads(path.read_text())
+            assert "nike" not in bad2["generations"], "fail-closed nič nezapisuje"
+            # rozbitá (neint) generácia pri existujúcom grante – rovnako fail closed
+            bad["generations"]["nike"] = "štyri"
+            path.write_text(json.dumps(bad))
+            gw.states.reload(strict=True)
+            r = gw.claim_nike_generation(3, CLAIM3)
+            assert not r["ok"] and r["error"] == "inconsistent", r
+            broken = {**bad, "claims": {**bad["claims"], "nike": None}}
+            path.write_text(json.dumps(broken))
+            r = gw.claim_nike_generation(0, CLAIM1)
+            assert not r["ok"] and r["error"] == "inconsistent", r
+            # oprava: konzistentný súbor (generácia pokrýva grant) -> CAS opäť funguje a postúpi ďalej
+            bad["generations"]["nike"] = 4
+            path.write_text(json.dumps(bad))
+            gw.states.reload(strict=True)
+            r = gw.claim_nike_generation(3, CLAIM3)
+            assert r["ok"] and not r["advanced"] and r["generation"] == 4, "replay vlastníka sa potvrdzuje"
+            r = gw.claim_nike_generation(4, CLAIM1)
+            assert r["ok"] and r["advanced"] and r["generation"] == 5, r
+            blob3 = json.loads(path.read_text())
+            assert blob3["claims"]["tipsport"]["opaque"] == {"future": 1}, "cudzie polia grantu sa zahodili"
+            assert blob3["claims"]["nike"] == {"generation": 5, "claim": CLAIM1}, blob3["claims"]["nike"]
+        finally:
+            locks.release_all()
+
+
+def test_nike_via_rejected_and_centrally_disabled_cas() -> None:
+    """Niké nemá pomocný kanál: položka s via sa vždy odmietne (aux iných stránk beze zmeny).
+    Centrálne vypnutá Niké (bookmakers.json) nie je v bráne vôbec – CAS končí unknown_site/404."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["generation"] == 1
+            # data aj marker s via: striktná stránka ich nesmie nasmerovať na cudzí kanál
+            r = gw.ingest([_nike_item("e1", at=clock.t, generation=1, via="chance")], "prematch")
+            assert r["rejected"].get("unknown_via") == 1 and r["accepted"] == 0, r
+            row = _nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1, via="chance")
+            r = gw.ingest([row], "prematch")
+            assert r["rejected"].get("unknown_via") == 1 and r["accepted"] == 0, r
+            assert gw.status()["sites"]["nike"]["collector_state"] is None
+            blocked = {"url": "https://nike.sk/__surebet_blocked", "body": None, "data": {"status": "403"},
+                       "captured_at": clock.t, "generation": 1, "via": "chance"}
+            r = gw.ingest([blocked], "prematch")
+            assert r["rejected"].get("unknown_via") == 1, r
+            assert gw.states.get("nike")["state"] == "enabled", "via deny sa nesmie zaseknúť"
+        finally:
+            locks.release_all()
+    # centrálne vypnutie: Niké v bráne nie je, CAS odpovedá unknown_site (HTTP 404)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "bookmakers.json"
+        cfg.write_text(json.dumps({
+            "schema": "surebet-bookmakers-config/1",
+            "bookmakers": {"nike": {"enabled": False}},
+        }))
+        with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg)}):
+            gw = Gateway(["nike"], tmp, clock=clock, lock_dir="")
+        try:
+            assert "nike" not in gw.sites
+            out = gw.claim_nike_generation(0, CLAIM1)
+            assert not out["ok"] and out["error"] == "unknown_site", out
+            srv = make_server(gw, "127.0.0.1", 0, ingest_token="ing", odds_token="odds")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                r = requests.post(f"http://127.0.0.1:{srv.server_address[1]}/api/ingest-nike-generation",
+                                  json={"previous": 0, "claim": CLAIM1},
+                                  headers={"X-Ingest-Token": "ing"}, timeout=3.0)
+                assert r.status_code == 404, r.text
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            locks.release_all()
+
+
+def test_nike_verify_result_fencing() -> None:
+    """Revalidačný lístok Niké nesmie skonzumovať stale producent: riadok fronty nesie generáciu
+    dispatchu a ACK sa prijme len so zhodným, aktuálne udeleným grantom; inak 409 a lístok čaká."""
+    from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED
+    clock = _Clock(time.time())
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["generation"] == 1
+            srv = make_server(gw, "127.0.0.1", 0, ingest_token="ing", odds_token="odds")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            hdr = {"X-Ingest-Token": "ing", "X-Surebet-Automat": "prematch"}
+            try:
+                gw.pump()
+                out: list = []
+
+                def _call():
+                    resp = requests.post(f"{base}/odds/v1/refresh",
+                                         json=RefreshRequest("Niké", "e1", deadline_ms=4000,
+                                                             force_fresh=True).to_json(),
+                                         headers={"X-Odds-Token": "odds"}, timeout=6.0)
+                    out.append(resp.json())
+
+                t = threading.Thread(target=_call, daemon=True)
+                t.start()
+                rid = row_gen = None
+                end = time.monotonic() + 3.0
+                while time.monotonic() < end:
+                    ver = requests.get(f"{base}/api/ingest-verify", headers=hdr, timeout=3.0).json()
+                    rows = [r for r in ver["items"] if r["fixture_id"] == "e1"]
+                    if rows:
+                        rid, row_gen = rows[0]["request_id"], rows[0].get("generation")
+                        break
+                    time.sleep(0.02)
+                assert rid, "čakajúci riadok sa neobjavil"
+                assert row_gen == 1, "riadok fronty Niké musí niesť generáciu dispatchu"
+
+                def result(payload):
+                    return requests.post(f"{base}/api/ingest-verify-result", json=payload,
+                                         headers=hdr, timeout=3.0)
+
+                # ACK bez generácie: ne-2xx, lístok zostáva čakať
+                r = result({"request_id": rid, "ok": True})
+                assert r.status_code == 409 and not r.json().get("ok"), r.text
+                assert rid in gw._pending_verifies, "beztagový ACK nesmie skonzumovať lístok"
+                # ACK so zlou generáciou: rovnako
+                r = result({"request_id": rid, "ok": True, "generation": 7})
+                assert r.status_code == 409, r.text
+                assert rid in gw._pending_verifies
+                # ACK so starou generáciou 0 (pred grantom): rovnako
+                r = result({"request_id": rid, "ok": True, "generation": 0})
+                assert r.status_code == 409, r.text
+                assert rid in gw._pending_verifies
+                # správny grant: lístok sa skonzumuje (ACK je prijatý)
+                r = result({"request_id": rid, "ok": False, "error": "x", "generation": 1})
+                assert r.status_code == 200 and r.json()["ok"] is True, r.text
+                assert rid not in gw._pending_verifies
+                t.join(timeout=6.0)
+                assert out and out[0]["status"] != STATUS_REFRESHED
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            locks.release_all()
+
+
 def run() -> None:
     test_refresh_concurrent_callers_are_independent()
     test_routing_and_export()
@@ -1340,6 +1964,17 @@ def run() -> None:
     test_lifecycle_relay_and_no_silent_stop()
     test_market_review_survives_package_bounding()
     test_http_refresh_roundtrip_and_denials()
+    test_nike_generation_cas_semantics()
+    test_nike_generation_cas_http()
+    test_nike_marker_fencing_and_denial_fail_closed()
+    test_nike_late_arrivals_after_rotation()
+    test_nike_lifecycle_health_and_staleness()
+    test_nike_last_accepted_capture_timestamp()
+    test_nike_unclaimed_generation_is_rejected()
+    test_nike_verify_result_fencing()
+    test_nike_via_rejected_and_centrally_disabled_cas()
+    test_nike_watermark_maintained_during_pause()
+    test_nike_cas_volatile_denial_and_aba_corruption()
     print("cdp_gateway: OK")
 
 

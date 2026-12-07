@@ -48,6 +48,10 @@ from .mapping import (ESPORT_GAMES, PRE_MAX_AGE, _event_url, effective_max_age, 
 SITE = "nike"
 HOSTS = ("nike.sk",)
 SOURCE = "prematch"
+# Epizodická kolekcia: každá položka (kurzy aj markery) musí niesť generáciu grantu udeleného bránou
+# cez CAS registráciu; stale/legacy príchod z mŕtvej epizódy sa odmietne bez jediného vedľajšieho efektu.
+REQUIRES_GENERATION = True
+GENERATION_FENCED_MARKERS = True
 
 _DETAIL_SUFFIX = "boxes/extended/sport-event-id"
 _LIST_SUFFIX = "boxes/search/portal"
@@ -781,17 +785,20 @@ class CaptureSource:
     def plan(self, now: float, peers: Sequence[Fixture]) -> dict[str, Any]:
         """Plán detailov: `wanted` pre starší zberač, `detail` s časovaním pre nový.
 
-        Riadok `detail` = `[id, target, prior, start, due_keys, detail_at, incomplete_count, single_ok]`.
-        Prvých 6 polí ostáva spätnokompatibilných. `incomplete_count` odlišuje opakovane neúplný detail
-        od naozaj nového zápasu; `single_ok = 1` označuje 1-trhový zápas dostatočne potvrdený zoznamom
-        do najbližšej periodickej kontroly (`_SINGLE_MARKET_VERIFY_SEC`).
+        Riadok `detail` = `[id, target, prior, start, due_keys, detail_at, incomplete_count, single_ok,
+        eligible_keys]`. Prvých 6 polí ostáva spätnokompatibilných. `incomplete_count` odlišuje opakovane
+        neúplný detail od naozaj nového zápasu; `single_ok = 1` označuje 1-trhový zápas dostatočne
+        potvrdený zoznamom do najbližšej periodickej kontroly (`_SINGLE_MARKET_VERIFY_SEC`).
+        `eligible_keys` = počet použiteľných kľúčov trhov (bez ohľadu na blízkosť expirácie):
+        zberač podľa neho pozná štrukturálnu splnenosť pre výpočet kandidátov – `due_keys` samotné
+        ju rozlíšiť nedokážu (0 = „žiadny neexpiruje“ aj „žiadne použiteľné kľúče“).
         """
         with self._lock:
             ttl = self._ttl()
             wanted: list[tuple[tuple, str]] = []
             refresh: list[tuple[float, float, str]] = []
             missing: list[tuple[float, str]] = []
-            timing: dict[str, tuple[int | None, float, int, int]] = {}
+            timing: dict[str, tuple[int | None, float, int, int, int]] = {}
             pending = overdue = refresh_due = single_ok_count = 0
             for eid in set(self._listed) | set(self._details):
                 start = self._start_of(eid)
@@ -809,13 +816,14 @@ class CaptureSource:
                 if single_ok:
                     single_ok_count += 1
                 if detail is None:
-                    last, keys, detail_at = None, None, 0.0
+                    last, keys, detail_at, eligible_keys = None, None, 0.0, 0
                 else:
                     last, deadlines = detail.timing()
                     keys = 0 if single_ok else (
                         bisect_right(deadlines, now + _REFRESH_LEAD) if deadlines or detail.complete_at else None)
                     detail_at = detail.fixture.confirmed_at
-                timing[eid] = (keys, round(detail_at, 1), inc_count, 1 if single_ok else 0)
+                    eligible_keys = len(deadlines) if detail.complete_at else 0
+                timing[eid] = (keys, round(detail_at, 1), inc_count, 1 if single_ok else 0, eligible_keys)
                 refresh_due += bool(keys)
                 if last is None:
                     pending += 1

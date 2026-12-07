@@ -212,3 +212,27 @@ Základ: Wave 0 `5b377907e7624d69e6031f7f9f26220c5308bc7f` · Worktree: `/tmp/su
   - S `plan.overlap` (300 spárovaných zápasov): overlap čerstvosť **100 %** aj pri 120 s TTL (interval p50 `105,5 s`).
   - Model 20 req/s: **100 %** čerstvých vhodných trhov na všetkých horizontoch aj pri 120 s TTL (vek p95 `92,6 s`, cyklus `76,5 s`, modelový prenos `801,6 MB/h` wire / `12,98 GB/h` decoded).
 - **Zostáva pred nasadením (mimo Wave 1):** napojenie `CR-1` (`main.mjs:360` `attachVerifyPoller`), centrálna aktivácia 300 s TTL, postupné overenie CPU PSI na `proxmox2` pred zvýšením stropu na 20 req/s, reálny beh proti `www.nike.sk` po schválení integrácie.
+
+## 7. 12. – životný cyklus, generácia a meranie času
+
+Základ pred úpravou: automat `d2cc86902435`, Gateway `035327a59e4b`. Zdieľané meranie transportu
+pochádza zo Stake; `adaptive-rate.mjs` nemá zmenu Niké. V produkčnom okne 338,9 s pred nasadením
+kandidáta bolo 253 úspechov (240 detailových požiadaviek a 13 objavovacích), 0 chýb a 0,747 pož./s.
+Histogram času do hlavičiek mal p50/p95 25/100 ms; čakanie na povolenie bolo na oboch percentiloch
+v poslednom koši 20 000 ms. Vek trhov, čas do hlavičiek ani počet jedinečných udalostí nie sú tá istá metrika.
+
+Lokálny `python -m surebet.cdp_gateway.e2e --sites nike --keep` (Python 3.11, skutočný Chrome, server na
+loopbacku): vynútená dočasná odpoveď 503 zachovala totožný target a generáciu 1, počas pauzy neprišla
+žiadna požiadavka. Zber sa obnovil na pôvodnej karte. Po zatvorení jej targetu vznikla generácia 2,
+Inspector zaznamenal príjem a Scanner exportoval 4 zápasy. Po 403 odišlo 0 ďalších požiadaviek.
+Test overuje rozlíšenie pauzy od straty relácie; nemeria hodinovú dostupnosť ani produkčný prírastok čerstvosti.
+
+`python -B -m surebet.tests` prešiel na 3.11 aj 3.14; po sprísnení kontroly poškodeného čísla generácie
+na oboch prešiel aj celý `surebet.cdp_gateway.tests`. Prešli Node sady `test-nike`, `test-doxx`,
+`test-fortuna`, `test-plan`, `test-shared-contracts` a `test-flush`, integračná kontrola Niké s Inspectorom
+a izolované demo (1 udalosť, 1 predbežný tip s referenčnou stávkovkou, 0 správ).
+
+Lokálny HTTP experiment: rovnakých 14 rôznych detailov, rovnaké 25 ms oneskorenie odpovede a rozpočet
+0,75/s. Aktívni pracovníci 8 → 1, p95 čakania na povolenie 10 650 → 1 308 ms, tempo 0,749/s v oboch
+verziách. Vo výbere 60 detailov zo zmrazených produkčných údajov bez signálu prekrytia sa podiel
+blízkych udalostí nezmenil (43 do 6 h). Žiadny z týchto testov nedokazuje počet čerstvých trhov po nasadení.

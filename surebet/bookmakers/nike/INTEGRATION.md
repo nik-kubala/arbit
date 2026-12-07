@@ -81,14 +81,34 @@ nový čas však nepredĺži platnosť cien z predchádzajúceho termínu.
 
 `GET` na `https://www.nike.sk/api-gw/nikeone/v1/...` vykonáva otvorená karta v Chrome for Testing
 (CDP `Runtime.evaluate` s `fetch` v kontexte stránky), nie samostatný HTTP klient. Zberač posiela
-položky `{"url", "body": null, "data", "captured_at"}` na `POST /api/ingest` brány, gzip, hlavička
+položky `{"url", "body": null, "data", "captured_at", "generation"}` na `POST /api/ingest` brány, gzip, hlavička
 `X-Ingest-Token`. `collect_all: true` znamená **bez orezania** (`trimNike` sa nepoužije) – do brány ide
 surové telo API, takže `cdp_source.py` vidí všetky trhy, nie len `KEEP` zoznam z `nike.mjs`.
 
-Tempo riadi samostatný regulátor. `nike_technical_max_rps` je technický strop (najviac 10/s);
-`nike_hard_max_rps` je tvrdý limit podľa povoleného rozpočtu. Dnes 1/s, rovnako štart aj
-adaptívny strop. HTTP 401/403/407/429 a overovacia výzva zastavia zdroj. `__surebet_blocked` zmení
-stav brány, nejde do balíka. Automat zákaz sám neodstráni. Relácia a cookies sa neukladajú do repozitára.
+V centrálnom režime rozhoduje `effective_ceiling_rps` z konfigurácie bookmakerov, nie starší `nike_hard_max_rps`
+v konfigurácii automatu. Naučené tempo môže byť podstatne nižšie. Na produkčnej základni pred touto zmenou
+(7. 12.) bol tvrdý strop 20/s, adaptívny strop 3/s, tempo 0,75/s. Nie sú to predvolené hodnoty.
+HTTP 401/403/407/429 a overovacia výzva sú oddelené od dočasného pozastavenia regulátorom.
+`__surebet_blocked` mení stav brány; automat skutočný zákaz sám neodstráni.
+
+**Generácia a obnova (verzia s `ingest-nike-generation`).** Pred prvou navigáciou si producent cez
+`POST /api/ingest-nike-generation` vyžiada nasledujúce číslo oproti plánu. Pri strate odpovede použije ten istý
+identifikátor žiadosti, nevytvorí ďalší grant naslepo. Číslo platí len pre túto epizódu, vrátane údajov vo fronte,
+stavových hlásení, prenosu a výsledkov cielenej revalidácie. Neoznačené ani staršie položky neobnovia ceny.
+Na `sites.json` nepoužívať starý `surebetctl`, ktorý nezachová cudzie generácie.
+
+Počas dočasného `backoff` ostáva karta otvorená, sieťový rozpočet nepovolí požiadavky a trhom neobnoví čas.
+Po pauze sa obnoví tá istá epizóda. Skutočná strata karty vyžaduje novú generáciu a nové dáta.
+`collector_state.nike_lifecycle` rozlišuje `paused`, `lost`, `reconnecting`, `recovering` a `ingesting`;
+o použiteľnosti pre Scanner rozhoduje aj `source.usable` a vlastná expirácia každého trhu, nie samotný kontakt.
+
+V novom pláne detailov je deviate pole `eligible_keys` počet výpočtovo vhodných kľúčov úplného detailu,
+nie počet práve expirujúcich kľúčov (`due_keys`). Blízky vhodný zápas tak dostane častejšiu obnovu aj bez
+overeného súpera z inej stávkovky. Overené prekrytie cieľový interval skracuje; podobnosť názvov nestačí.
+Pri dostatočnom dopyte patrí jeden z piatich slotov najstaršiemu pozadiu vrátane splatných opakovaní
+neúplného detailu a ďalší prvému detailu. Pred odoslaním sa splatnosť preverí oproti najnovšiemu plánu
+a novšiemu lokálnemu detailu. Počet aktívnych pracovníkov závisí od nameranej odozvy a tempa;
+konfigurovaný počet je strop. Cielené overenie a bežný detail tej istej udalosti zdieľajú jeden pool.
 
 ### push.nike.sk (LIVE) – čo je overené a čo by mala budúca integrácia použiť
 
@@ -232,12 +252,10 @@ v `mapping.py` doložené, ale prevádzkové riziko ostáva otvorené.
 Táto vetva je browser-dependent výnimka podľa `references/architecture.md`: zber stojí na Chrome
 (Xvfb + CDP) a na `tools/bet365-cdp/main.mjs`. Bez nich adaptér nemá dáta.
 
-Kľúče v `config.json` zberača: `nike_rps` (záložné tempo), `nike_technical_max_rps` (10),
-`nike_hard_max_rps` (1), `nike_initial_rps` (1), `nike_adaptive_ceiling_rps` (1),
-`nike_rate_window_sec` (900), `nike_round_sec` (odstup kôl), `nike_hours` (horizont 6–168 h)
-a `nike_menus` (záložné menu, ak katalóg stránky nepríde). Pravidlá regulátora opisujú
-[samostatné tempá](../../../docs/adaptive-bookmaker-rates.md). Technický limit 10/s ani
-historický naučený strop 5/s nie sú povolenie na zvýšenie.
+Bez centrálnej konfigurácie sú `nike_rps`, `nike_technical_max_rps`, `nike_hard_max_rps`, `nike_initial_rps`
+a `nike_adaptive_ceiling_rps` záložné hodnoty. `nike_rate_window_sec` určuje okno učenia, `nike_round_sec`
+odstup kôl, `nike_hours` horizont a `nike_menus` záložné menu. Stav regulátora overiť na bežiacom zberači;
+uložené maximum nie je aktuálne tempo ani dôvod prekročiť schválený rozpočet.
 
 ```bash
 # server: brána pre prematch stránky (Niké je jedna z nich)
@@ -277,6 +295,9 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
   vrátane počtu kandidátov s trhmi na obnovu (`useful_due`) a pokusov podľa skupín (`fair_attempts`,
   `first_attempts`, `useful_attempts`). Tempo sa smie dvihnúť iba pri tlaku na obnovu a zdravom okne;
   limit povoleného rozpočtu neprekročí ani po načítaní naučeného stavu.
+- `adaptive_rate.queue_wait_ms` je čakanie na povolenie; `request_latency_ms` je čas do HTTP hlavičiek.
+  Nezahŕňa načítanie tela, parsovanie ani príjem v Gateway. Počet úspešných detailových požiadaviek
+  nie je počet rôznych zápasov s novým potvrdením.
 - `python -m surebet.cdp_gateway sites list --state-dir …` ukáže, či stránka nie je vypnutá;
   po ručnom vypnutí ju vráti `sites enable nike --state-dir …`, odmietnutie prístupu (403/429/…)
   zmaže iba `sites resume nike --state-dir …` po vyriešení príčiny (bežiaca brána zmenu načíta do ~1 s).

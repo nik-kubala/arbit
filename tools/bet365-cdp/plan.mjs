@@ -76,7 +76,11 @@ export function createDenialStore({file, now = () => Date.now() / 1000}) {
     unsent: () => Object.entries(mem).filter(([, v]) => !v.sent).map(([site, v]) => ({site, ...v})),
     // Adresa hlásenia sa pamätá, aby sa nedoručené hlásenie dalo po reštarte poslať znova; `via` (pomocný kanál,
     // napr. Chance na adrese Tipsportu) musí ostať, inak by brána po reštarte zakázala celý Tipsport.
-    ban: (site, status, url = null, via = null) => { mem[String(site)] = {status: String(status), at: Math.round(now()), ...(url ? {url: String(url)} : {}), ...(via ? {via: String(via)} : {})}; write(); },
+    ban: (site, status, url = null, via = null, generation = undefined) => {
+      mem[String(site)] = {status: String(status), at: Math.round(now()), ...(url ? {url: String(url)} : {}),
+        ...(via ? {via: String(via)} : {}), ...(site === 'nike' && Number.isSafeInteger(generation) ? {generation} : {})};
+      write();
+    },
     // Brána hlásenie prijala (`accepted` v odpovedi = jej `_block` ho uložil do sites.json).
     confirm: site => { if (mem[String(site)]) { mem[String(site)].sent = now(); write(); } },
     // Miestny zákaz sa ruší, len keď ho brána naozaj prevzala (`sent`) a jej plán je postavený až po prevzatí:
@@ -178,6 +182,7 @@ export function receiverBlocks(status, now, seen = {}) {
 export function createVerifyPoller({
   api,
   site,
+  generation,
   onVerify,
   isOff = () => false,
   now = () => Date.now() / 1000,
@@ -194,6 +199,7 @@ export function createVerifyPoller({
       : (Array.isArray(body && body.items) ? body.items.filter(x => x && x.site === site) : []);
     let handled = 0;
     for (const item of list) {
+      if (generation !== undefined && item.generation !== generation) continue;
       const rid = String(item.request_id || '');
       if (!rid || active.has(rid)) continue;
       if (Number.isFinite(item.deadline_at) && now() > Number(item.deadline_at)) continue;
@@ -212,7 +218,7 @@ export function createVerifyPoller({
         await api('/api/ingest-verify-result', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({request_id: rid, ok, ...(err ? {error: err} : {})}),
+          body: JSON.stringify({request_id: rid, ok, ...(generation === undefined ? {} : {generation}), ...(err ? {error: err} : {})}),
         });
       } catch (_) {}
       handled++;

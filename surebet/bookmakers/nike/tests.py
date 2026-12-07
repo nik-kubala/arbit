@@ -18,7 +18,7 @@ from ...ingestion.contract import Health, from_json, to_json
 from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
-from .cdp_source import CaptureSource
+from .cdp_source import CaptureSource, _REFRESH_LEAD
 from .mapping import PRE_MAX_AGE, prematch_fixture
 
 FIX = Path(__file__).with_name("fixtures")
@@ -576,6 +576,39 @@ def test_plan_skips_fixtures_too_close_to_start():
     plan = src.plan(start - 1.5, [])
     assert plan["detail"] == [] and plan["wanted"] == [] and plan["pending"] == 0, \
         "do štartu 1,5 s sa detail nežiada (kurz by prišiel po štarte)"
+
+
+def test_plan_row_exposes_eligible_keys_separate_from_expiring():
+    """Riadok `detail` má 9 polí; posledné `eligible_keys` je štrukturálna splnenosť (počet
+    použiteľných kľúčov trhov) NEZÁVISLÁ od blízkosti expirácie – narozdiel od `due_keys` (index 4)
+    neklesá na 0, keď sú ceny čerstvé.
+
+    Zberač podľa neho rozlišuje stavy, ktoré `due_keys` zamieňa: žiadne použiteľné kľúče (pozadie),
+    použiteľné kľúče mimo núdze (horizontová kadencia) a kľúče blízko expirácie (núdzová obnova).
+    """
+    src = CaptureSource(clock=lambda: AT)
+    detail = load()["details"][0]
+    eid = str(detail["sportEvents"][0]["sportEventId"])
+    assert src.accept(page(detail)) is None
+    row = src.plan(AT, [])["detail"][0]
+    assert len(row) == 9, "riadok detailu má 9 polí (spätná kompatibilita prvých 6)"
+    assert row[4] is None and row[8] == 0, "objavený zápas bez detailu: keys None, žiadne kľúče"
+    assert src.accept(_detail(detail, AT)) is None
+    fresh = src.plan(AT + 1, [])["detail"][0]
+    assert fresh[4] == 0 and fresh[8] == 10, \
+        "čerstvý detail: žiadny kľúč neexpiruje (0), ale splatnosť drží všetkých 10 použiteľných kľúčov"
+    near = src.plan(AT + PRE_MAX_AGE - _REFRESH_LEAD + 1, [])["detail"][0]
+    assert near[4] == 10 and near[8] == 10, \
+        "blízko expirácie: všetkých 10 kľúčov núdzových, štrukturálny počet sa nemení"
+    late = src.plan(AT + PRE_MAX_AGE * 2, [])["detail"][0]
+    assert late[4] == 10 and late[8] == 10, \
+        "ani po expirácii sa použiteľné kľúče štrukturálne nestrácajú (zotavenie ostáva splatné)"
+    # Riadok bez úplného detailu nikdy nedeklaruje splnenosť: neúplná odpoveď nemá dôkaz o kľúčoch.
+    src2 = CaptureSource(clock=lambda: AT)
+    assert src2.accept(page(detail)) is None
+    row2 = src2.plan(AT, [])["detail"][0]
+    assert row2[4] is None and row2[8] == 0, \
+        "neúplný/chýbajúci detail nevie o použiteľných kľúčoch – zostáva úloha prvého detailu"
 
 
 def test_incomplete_detail_preserves_markets_with_their_own_freshness():
@@ -1506,6 +1539,40 @@ def test_wave1_unified_ttl_and_freshness_policy():
     assert src_uni.status()["freshness_mode"] == "unified_300s"
 
 
+
+def test_plan_row_capture_stays_detail_based_and_keys_track_expiry():
+    """Zmluva riadku plánu, na ktorej stojí rozhodovanie zberača (`nextPriority`):
+
+    1) `detail_at` (r[5]) je výhradne čas posledného DETAILU – prehľadová obnova cien ho
+       nesmie posunúť, inak by zberač nemohol z času riadku poznať, či plán vie o jeho
+       poslednom obnovení (dôvera v počet expirujúcich kľúčov r[4]).
+    2) r[4] = počet použiteľných kľúčov trhov blížiacich sa expirácii: prehľadovo
+       obnovený trh má deadline podľa najnovšieho potvrdenia (cena je použiteľná),
+       takže z počtu ubudne práve tých kľúčov, ktoré prehľad naozaj obnovil.
+    """
+    original = load()["details"][0]
+    eid = str(original["sportEvents"][0]["sportEventId"])
+    src = CaptureSource(clock=lambda: AT)
+    assert src.accept(page(original)) is None
+    assert src.accept(_detail(original, AT)) is None
+    row = src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0]
+    assert abs(row[5] - AT) < 0.15, "detail_at je čas posledného detailu"
+    keys_before = row[4]
+    # Prehľad s novšími cenami jediného (btts) trhu: deadline sa posunie, detail_at ostane.
+    market_id = next(m.id for m, k, *_ in bridge._rows(src.collect()[0].fixtures[0]) if k == "btts")
+    one = {"sportEvents": original["sportEvents"],
+           "bets": [b for b in original["bets"] if b["betId"] == market_id]}
+    assert len(one["bets"]) == 1
+    assert src.accept(page(one, AT + 90)) is None
+    row2 = src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0]
+    assert abs(row2[5] - AT) < 0.15, \
+        "prehľadová obnova cien nesmie posunúť detail_at – r[5] zostáva čas detailu"
+    assert row2[4] == keys_before - 1, "prehľadovo obnovený kľúč už nepatrí medzi expirujúce"
+    # Nový detail: detail_at sa posunie na jeho capture (a plán tak vie, že obnova prebehla).
+    assert src.accept(_detail(original, AT + 100)) is None
+    row3 = src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0]
+    assert abs(row3[5] - (AT + 100)) < 0.15, "detail_at sleduje posledný prijatý detail"
+
 def _sel(tip: str, name: str, odds: float, *, locked: bool = False, enabled: bool = True) -> dict:
     return {"type": "selection", "tip": tip, "name": name, "odds": odds, "locked": locked, "enabled": enabled}
 
@@ -1763,6 +1830,8 @@ def run():
     test_plan_uses_newer_list_start()
     test_plan_exposes_detail_timing_prior_and_pending_overdue()
     test_refresh_plan_uses_current_classification_and_market_confirmations()
+    test_plan_row_capture_stays_detail_based_and_keys_track_expiry()
+    test_plan_row_exposes_eligible_keys_separate_from_expiring()
     test_plan_skips_fixtures_too_close_to_start()
     test_incomplete_detail_preserves_markets_with_their_own_freshness()
     test_incomplete_detail_never_rewrites_a_different_definition()

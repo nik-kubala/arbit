@@ -112,7 +112,14 @@ class Fixtures:
         details = [x for x in d.get("details") or [] if isinstance(x, dict)]
         # zoznam sa skladá z detailov (HAR záznam zoznamu v fixture nie je): tie isté trhy, ktoré zberač číta
         events, bets, markets = [], [], []
+        # PREMATCH scenár musí aj po dátume záznamu naplánovať skutočné detaily.
+        kickoff = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).isoformat()
         for det in details:
+            for event in det.get("sportEvents") or []:
+                event["expiration"] = kickoff
+            for bet in det.get("bets") or []:
+                if "expirationTime" in bet:
+                    bet["expirationTime"] = kickoff
             events += det.get("sportEvents") or []
             bets += det.get("bets") or []
             markets += det.get("markets") or []
@@ -240,6 +247,11 @@ class MockHandler(BaseHTTPRequestHandler):
         self.server.note(host, method, url.path)
         if host in self.server.denied:
             return self._send(403, b"e2e: 403", "text/plain")
+        if host == SITE_HOSTS["nike"] and url.path.startswith("/api-gw/"):
+            with self.server.lock:
+                pause, self.server.nike_pause_once = self.server.nike_pause_once, False
+            if pause:
+                return self._send(503, b"temporary", "text/plain", {"Retry-After": "15"})
         if host == SITE_HOSTS["tipsport"]:
             # Tvar produkcie 6.12.2026: relácia vzniká dokumentom /kurzy, REST bez nej vracia 401.
             if url.path == "/kurzy":
@@ -288,6 +300,7 @@ class MockServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.hits: list[tuple[float, str, str, str]] = []
         self.denied: set[str] = set()
+        self.nike_pause_once = False
         self.unexpected: set[str] = set()
 
     def note(self, host: str, method: str, path: str) -> None:
@@ -600,7 +613,7 @@ def run(args) -> int:
 
         data = tmp / "data"
         cfg = {"server": gw_base, "token": TOKEN, "sites": sites + (["chance"] if aux else []), "collect_all": True,
-               "nike_rps": 10, "nike_round_sec": 5, "nike_hours": 6,
+               "nike_rps": 10, "nike_round_sec": 5, "nike_list_interval_sec": 5, "nike_hours": 6,
                "doxx_rps": 1.5, "doxx_round_sec": 5, "doxx_hours": 6,
                "synottip_rps": 10, "synottip_list_sec": 5, "synottip_hours": 6,
                "tipsport_discovery_sec": 10, "tipsport_view_sec": 20,
@@ -687,6 +700,8 @@ def run(args) -> int:
         _wait_port(insp_port, time.time() + 30, "Inspector")
         inspected = _check_inspector(f"http://127.0.0.1:{insp_port}", books, problems)
         scanned = _check_scanner(gw_base, sites, books, tmp, problems)
+        if ready.get("nike"):
+            _check_nike_episode(mock, gw_base, cdp_port, data)
         if ready.get("stake"):
             batch = _http_json(gw_base + "/odds/v1/changes?bookmaker=Stake&source=prematch")
             fid, mid, sid = next((f["id"], m["id"], s["id"]) for f in batch["fixtures"]
@@ -864,6 +879,55 @@ def _check_scanner(gw_base: str, sites: list, books: dict, tmp: Path, problems: 
         elif bk not in out["books"]:
             problems.append(f"{s}: kurzy {bk} chýbajú po merge_sources ({out['books']})")
     return out
+
+
+
+
+def _check_nike_episode(mock, gateway, cdp_port, data):
+    """Reálna karta počas dočasného 503 zostane živá, po skutočnom zatvorení ju nahradí nová."""
+    host = SITE_HOSTS["nike"]
+    def targets():
+        return {t["id"] for t in _http_json(f"http://127.0.0.1:{cdp_port}/json/list")
+                if urlparse(t["url"]).hostname == host}
+    def wait_for(fn, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if result := fn():
+                return result
+            time.sleep(.25)
+        raise AssertionError(f"Niké: podmienka nenastala za {timeout} s")
+    def site():
+        return _http_json(gateway + "/api/status")["sites"]["nike"]
+    def generation():
+        return _http_json(gateway + "/api/ingest-wanted?source=cdp", headers={"X-Ingest-Token": TOKEN})["generation"]["nike"]
+    def pause_until():
+        p = data / "nike-state.json"
+        until = json.loads(p.read_bytes())["adaptive_rate"]["backoff"] if p.is_file() else 0
+        return until if until > time.time() + 2 else None
+    before = targets()
+    assert len(before) == 1
+    gen = generation()
+    with mock.lock:
+        mock.nike_pause_once = True
+    until = wait_for(pause_until, 40)
+    start = time.time() + .5   # z testu vylúč požiadavky odoslané ešte pred prijatím 503
+    wait_for(lambda: (site().get("collector_state") or {}).get("nike_lifecycle") == "paused"
+             and not site()["source"]["usable"], max(2, until - time.time() - 1))
+    while time.time() < until - .5:
+        assert targets() == before, "dočasný backoff zrušil vlastnú kartu"
+        time.sleep(.25)
+    with mock.lock:
+        assert not any(start <= ts < until - .5 and h == host for ts, h, _, _ in mock.hits)
+    assert generation() == gen
+    accepted = site()["accepted"]
+    wait_for(lambda: site()["accepted"] > accepted and site()["source"]["usable"], 40)
+    assert targets() == before and generation() == gen
+    # Zatvára sa výhradne karta z izolovaného localhost Chrome spusteného týmto testom.
+    urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/close/{next(iter(before))}", timeout=3).close()
+    wait_for(lambda: targets() and targets().isdisjoint(before) and generation() > gen, 40)
+    accepted = site()["accepted"]
+    wait_for(lambda: site()["accepted"] > accepted and site()["source"]["usable"], 40)
+    print(f"· Niké: bez požiadaviek počas 503; rovnaká karta/generácia {gen}; po strate nová {generation()}")
 
 
 def _plan_counts(base: str, sites: list) -> dict:

@@ -107,7 +107,9 @@ const file = path.join(tmp, 'denied.json');
   assert.deepEqual(b.unsent(), []);
   b.settle(t + 1);
   // Aj keď brána stránku vedie v `disabled`, nepotvrdený zákaz sa neruší: hlásenie mohlo ostať nedoručené.
-  b.ban('nike', '403');
+  b.ban('nike', '403', 'https://www.nike.sk/__surebet_blocked', null, 17);
+  const replay = createDenialStore({file, now: () => t}).unsent();
+  assert.equal(replay.find(x => x.site === 'nike').generation, 17, 'po reštarte ostáva zákaz viazaný na pôvodnú kartu');
   assert.deepEqual(b.settle(t + 100), []);
   assert.equal(b.has('nike'), true);
   assert.equal(createDenialStore({file, now: () => t}).has('bet365'), false);

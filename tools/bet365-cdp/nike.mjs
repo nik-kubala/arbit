@@ -9,7 +9,7 @@ import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
 import {classifyResponseStatus} from './blocked.mjs';
-import {overlapFactor, overlapSnapshot, priorityScore} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
 import {loadBookmakerConfig} from './bookmaker-config.mjs';
 export const NIKE_ORIGIN = 'https://www.nike.sk';
 export const NIKE_HOME = NIKE_ORIGIN + '/';
@@ -172,7 +172,9 @@ export class NikeCollector {
     this.workerPoolSize = 0;
     this.verifyPoller = d.api && this.site === 'nike' ? this.attachVerifyPoller(d.api) : null;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
-      lists: 0, details: 0, events: 0, ends: {}, cut: 0, singleSkipped: 0, incompleteRetries: 0, verifyOk: 0, verifyFail: 0, missedDeadlines: 0};
+      lists: 0, details: 0, events: 0, ends: {}, cut: 0, singleSkipped: 0, incompleteRetries: 0, verifyOk: 0, verifyFail: 0, missedDeadlines: 0,
+      staleKeysVetoes: 0, recheckAborts: 0, inflightSkips: 0};
+    if (this.site === 'nike') this.inflightDetails = new Set();   // čakajúci detail nesmie spotrebovať druhý slot
     this.lanes = {fair: 0, first: 0, useful: 0, incomplete: 0};
     this.turn = 0;
     this.wrongHost = 0;
@@ -184,20 +186,25 @@ export class NikeCollector {
   get rate() { return this.adaptive.current; }
   get cap() { return this.rate; }
   get K() { return Math.max(1, Math.min(10, Math.ceil(this.rate))); }
-  detailWorkers() {
+  // Pre Niké je počet nakonfigurovaných workerov strop, nie minimálny počet čakajúcich požiadaviek.
+  workerCap() {
     if (Number.isFinite(this.configuredWorkers) && this.configuredWorkers >= 1) {
       return Math.max(1, Math.min(MAX_DETAIL_WORKERS, Math.floor(this.configuredWorkers)));
     }
-    // Little's Law: L = λ * W s 1,5× rezervou, bounded [1, 8]. Pri 1 req/s = 1 worker, pri 8 req/s × 0,25 s = 3 workery.
-    const rtt = Math.max(0.15, Math.min(0.6, this.ewmaRtt || 0.25));
-    return Math.max(1, Math.min(MAX_DETAIL_WORKERS, Math.ceil(this.paceRate() * rtt * 1.5)));
+    return MAX_DETAIL_WORKERS;
   }
-  ensurePool(workers = this.detailWorkers()) {
-    const target = Math.max(1, Math.min(MAX_DETAIL_WORKERS, workers));
-    if (!this.workerPool || this.workerPoolSize !== target) {
+  detailWorkers() {
+    if (this.site !== 'nike' && Number.isFinite(this.configuredWorkers) && this.configuredWorkers >= 1) return this.workerCap();
+    const rtt = Math.max(0.15, Math.min(0.6, this.ewmaRtt || 0.25));
+    return Math.max(1, Math.min(this.workerCap(), Math.ceil(this.paceRate() * rtt * 1.5)));
+  }
+  ensurePool() {
+    // Niké mení počet aktívnych slučiek, nie pool: výmena by rozdelila deduplikáciu s publish_verify.
+    const target = this.site === 'nike' ? this.workerCap() : this.detailWorkers();
+    if (!this.workerPool || target !== this.workerPoolSize) {
       this.workerPoolSize = target;
       // Pacing ostáva jediné miesto v this.get() -> adaptive.pace(); pool nesmie zdvojiť čakanie.
-      this.workerPool = createWorkerPool({maxWorkers: target, pace: async () => true, maxQueue: 256, now: () => this.d.now()});
+      this.workerPool = createWorkerPool({maxWorkers: this.workerPoolSize, pace: async () => true, maxQueue: 256, now: () => this.d.now()});
     }
     return this.workerPool;
   }
@@ -247,10 +254,16 @@ export class NikeCollector {
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, outcome === 'ok' && (this.pressure?.() ?? false), retry);
     let r;
     try { r = JSON.parse(await this.d.evalAsync(this.expr(path))); }
-    catch (e) { if (e?.code !== 'CDP_NOT_SENT') observe('transient'); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail = (this.pageFail || 0) + 1; return null; }
+    catch (e) {
+      if (this.site === 'nike' && this.adaptive.paused()) return null;  // zastavený permit nie je strata karty
+      if (e?.code !== 'CDP_NOT_SENT') observe('transient');
+      this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1;
+      this.pageFail = (this.pageFail || 0) + 1; return null;
+    }
     this.stat.lastStatus = r.s;
     const rtt = Math.max(0, this.d.now() - startedAt);
     if (r.s === -2) { this.wrongHost++; return null; }
+    if (r.s === 0 && this.site === 'nike' && this.adaptive.paused()) return null;
     this.stat.requests++;             // požiadavka skutočne odišla zo stránky (network-admitted, split telemetria)
     const retry = retryAfter(r.retry, this.d.now());
     const cls = classifyResponseStatus(r.s, r.t);
@@ -429,8 +442,11 @@ export class NikeCollector {
   }
   wanted() { const w = (this.d.plan() || {}).wanted; return Array.isArray(w && w[this.site]) ? [...new Set(w[this.site].map(String))] : []; }
   hot() { const p = this.d.plan() || {}; const fresh = Number.isFinite(p.at) && this.d.now() - p.at < 60; const h = p.hot; return fresh && Array.isArray(h && h[this.site]) ? [...new Set(h[this.site].map(String))] : []; }
-  // Riadky plánu detailov: brána posiela `detail[site]` = [id, target, prior, start], kde `target` je
-  // čas ďalšieho detailu (vek ceny) a `prior` = ceny už sú. Starší plán nesie len `wanted`.
+  // Riadky plánu detailov: brána posiela `detail[site]` = [id, target, prior, start, keys, capture,
+  // incomplete, single_ok, eligible_keys]. `target` = čas ďalšieho detailu, `keys` = počet expirujúcich
+  // použiteľných kľúčov (null = ešte bez detailu), `capture` = čas posledného detailu podľa brány
+  // (dôvera v počty kľúčov), `eligible_keys` = štrukturálna splnenosť nezávislá od expirácie.
+  // Starší plán nesie len `wanted`; riadky bez 9. poľa používajú `keys` ako proxy splnenosti.
   rows() {
     const p = this.d.plan() || {}, frag = p.detail && p.detail[this.site];
     if (Array.isArray(frag)) {
@@ -447,6 +463,7 @@ export class NikeCollector {
           row.capture = Number.isFinite(r[5]) ? r[5] : 0;
           row.incompleteCount = r.length >= 7 && Number.isFinite(r[6]) ? r[6] : 0;
           row.singleOk = r.length >= 8 && (r[7] === 1 || r[7] === true);
+          row.eligibleKeys = r.length >= 9 && Number.isFinite(r[8]) ? r[8] : undefined;   // undefined = proxy z keys
         }
         out.push(row);
       }
@@ -458,65 +475,112 @@ export class NikeCollector {
   }
   eligible(row, now) { return row.start === null || row.start - now > EXPIRY_SEC; }
   firstReserve() { return this.batch > 1 ? Math.max(1, Math.min(this.batch - 1, Math.floor(this.batch * FIRST_SHARE))) : 0; }
+  // Štrukturálna splnenosť pre výpočet kandidátov: zápas má použiteľné kľúče trhov (`eligibleKeys`,
+  // r[8]); staršie riadky bez 9. poľa používajú expirujúce kľúče ako proxy. Overené prekrytie ani
+  // boost nie sú podmienkou – horizon cadence patrí všetkému, čo vie vstúpiť do generovania.
+  eligibleForCalc(row) {
+    if (Number.isFinite(row.eligibleKeys)) return row.eligibleKeys > 0;
+    return row.keys > 0;
+  }
   goalSec(row, now, overlap) {
     const horizon = (row.start ?? Infinity) - now;
-    const matched = row.keys > 0;
-    let base = !matched ? HORIZON_GOALS.unmatched_bg
+    // Základ cadence: horizont platí pre štrukturálne použiteľné zápasy (bez ohľadu na overené
+    // prekrytie – s prázdnou mapou prekrytí nesmie <6 h ponuka hnijúť na pozadí 240 s). Bez
+    // použiteľných kľúčov ide riadok na pozadie. Násobiteľ `overlapFactor` je oddelená vec:
+    // zrýchľuje len overená identita/živý boost, zastaraný súbor centrálne vypne.
+    const eligible = this.eligibleForCalc(row);
+    const base = !eligible ? HORIZON_GOALS.unmatched_bg
       : horizon <= 3600 ? HORIZON_GOALS.lt_1h
       : horizon <= 21600 ? HORIZON_GOALS.h1_6
       : horizon <= 86400 ? HORIZON_GOALS.h6_24
       : HORIZON_GOALS.gt_24h;
-    // Kanonický server multiplier (verified-only, rodiny trhov v cene); boost platí aj pri stale,
-    // zastaraný signál akceleráciu vypne – oboje zaisťuje overlapFactor centrálne.
     return Math.max(15, base * overlapFactor(overlap, row.id));
   }
+  // Plán vie o poslednom detaile? `capture` (r[5]) je čas detailu, ktorý brána pozná; ak je môj
+  // novší detail ešte neingestovaný (fronta/upload), počty kľúčov v riadku sú zastaralé.
+  keysTrusted(row) {
+    return !(this.lastDetail.get(row.id) > (row.capture || 0) + 0.1);
+  }
+  // Ceny treba obnoviť? Splatnosť cadence (vek ≥ cieľ horizontu/splnenosti) alebo dôveryhodne
+  // expirujúce použiteľné kľúče trhov. Zdieľané nextPriority aj re-validáciou pri exekúcii.
+  rowDue(row, now, overlap) {
+    if (row.keys === null || row.keys === undefined) return true;      // prvý detail: vždy
+    const goal = this.goalSec(row, now, overlap);
+    const elapsed = Math.max(0, now - Math.max(row.capture, this.attempt.get(row.id) || 0));
+    return elapsed >= goal || (row.keys > 0 && this.keysTrusted(row));
+  }
   nextPriority(rows, now, tried) {
-    let first, fair, useful, incomplete, score = 0;
+    let first, fair, useful, usefulBg, score = 0, scoreBg = 0;
     const overlap = overlapSnapshot(this.d.plan(), this.site);
+    // Zastaraný signál nesmie zrýchliť skóre cez `overlapTier` (nemá vlastnú kontrolu stale):
+    // na skórovanie sa použije neutralizovaná snímka bez záznamov – živý explicitný boost ostáva.
+    const scoring = overlap.stale
+      ? {signalVersion: overlap.signalVersion, stale: true, fixtures: {}, boostSet: overlap.boostSet}
+      : overlap;
     const ageOf = r => Math.max(r.capture, this.attempt.get(r.id) || 0);
     const earlier = (a, b) => (a.start ?? Infinity) < (b.start ?? Infinity)
       || (a.start === b.start && a.id < b.id);
     const older = (a, b) => !b || ageOf(a) < ageOf(b) || (ageOf(a) === ageOf(b) && earlier(a, b));
-    let missed = 0;
+    let missed = 0, vetoes = 0, skips = 0;
     for (const r of rows) {
       if (tried?.has(r.id) || this.pending.has(r.id) || !this.eligible(r, now)) continue;
+      // Úloha už čaká vo fronte poolu (v zahltení cez 10 s): re-pick by spálil slot dávky duplicitou.
+      if (this.inflightDetails.has(r.id)) { skips++; continue; }
       // 1-trhový zápas potvrdený zoznamom: preskočí detail až do periodickej kontroly (`row.target`).
       if (r.singleOk && now < r.target) { this.stat.singleSkipped++; continue; }
       const lastAt = ageOf(r);
       const elapsed = Math.max(0, now - lastAt);
       // Opakovane neúplný detail má exponenciálny backoff a nesmie vyžrať rezervu pre naozaj nové zápasy.
-      if (r.keys === null && (r.incompleteCount || 0) > 0) {
-        const backoff = Math.min(INCOMPLETE_MAX_SEC, INCOMPLETE_BASE_SEC * (2 ** Math.min(4, r.incompleteCount - 1)));
-        if (elapsed >= backoff && older(r, incomplete)) incomplete = r;
-        continue;
-      }
-      const goal = this.goalSec(r, now, overlap);
-      if (r.keys > 0 && elapsed > goal) missed++;
+      const incBackoff = r.keys === null && (r.incompleteCount || 0) > 0
+        ? Math.min(INCOMPLETE_MAX_SEC, INCOMPLETE_BASE_SEC * (2 ** Math.min(4, r.incompleteCount - 1)))
+        : 0;
+      const incDue = incBackoff > 0 && elapsed >= incBackoff;
+      if (incBackoff > 0 && !incDue) continue;
+      const goal = this.goalSec(r, now, scoring);
+      const trusted = this.keysTrusted(r);
+      const emergency = r.keys > 0 && trusted;
+      const cadenceDue = elapsed >= goal;
+      if (r.keys > 0 && !trusted) vetoes++;      // zastaralý počet kľúčov: veto re-picku, nie núdza
+      if (emergency || cadenceDue) missed++;
       const minGap = r.keys === null ? RETRY_SEC : Math.min(REFRESH_SEC, Math.max(RETRY_SEC, goal * 0.5));
       if (!this.due(r.id, minGap, now)) continue;
-      if (elapsed >= this.candidateTtlSec || r.keys === null) {
-        if (r.keys === null) {
-          if (older(r, first)) first = r;
-        } else if (older(r, fair)) fair = r;
+      // Prvý detail (naozaj nový zápas, bez backoffu) má vlastný slot rotácie. Pozadie bez cien
+      // (splatné opakovane neúplné alebo plne vypršané) podporuje každá piata požiadavka:
+      // najstaršie splatné prvé – vrátane splatných neúplných – takže ich useful dlh nehladuje.
+      if (r.keys === null && !incBackoff) {
+        if (older(r, first)) first = r;
+      } else if ((r.keys === null && incDue) || (r.keys !== null && elapsed >= this.candidateTtlSec)) {
+        if (older(r, fair)) fair = r;
       }
-      if (!(r.keys > 0)) continue;
-      // age / goal(horizon) s váhou počtu trhov a overlap boostu: blízke majú prísnejší goal (30/60 s),
-      // ale už čerstvé blízke nehladujú staré vzdialené (6-24 h / >24 h).
+      // Obnova len keď ceny treba: splatnosť cadence alebo dôveryhodne expirujúce kľúče. Čerstvý
+      // kvalifikovaný riadok sa neopakuje – slot patrí objavovaniu, pozadiu alebo splatným obnovám.
+      if (!(cadenceDue || emergency)) continue;
+      // age / goal(horizon) s váhou počtu trhov a overlap boostu. Núdzový riadok (expirujúce kľúče)
+      // sa skóruje aspoň ako plne splatný: jeho kľúče expirujú do `_REFRESH_LEAD` sekúnd.
       const horizon = (r.start ?? Infinity) - now;
-      const pScore = priorityScore(overlap, r.id, {ageSec: elapsed, targetSec: goal, startInSec: horizon});
-      const keyBoost = 1 + Math.log2(1 + Math.min(64, r.keys)) * 0.35;
+      const pScore = priorityScore(scoring, r.id, {ageSec: emergency ? Math.max(elapsed, goal) : elapsed,
+        targetSec: goal, startInSec: horizon});
+      const keyBoost = 1 + Math.log2(1 + Math.min(64, r.keys || 0)) * 0.35;
       const gain = pScore * keyBoost;
-      if (gain > score || (gain === score && older(r, useful))) {
-        useful = r; score = gain;
+      // Štrukturálne splatné (použiteľné pre výpočet) majú v lane vždy prednosť pred nepoužiteľnými
+      // alebo neznámymi: tie lane zaplnia, len keď splatný splatný kandidát neexistuje.
+      if (this.eligibleForCalc(r)) {
+        if (gain > score || (gain === score && older(r, useful))) {
+          useful = r; score = gain;
+        }
+      } else if (gain > scoreBg || (gain === scoreBg && older(r, usefulBg))) {
+        usefulBg = r; scoreBg = gain;
       }
     }
     this.stat.missedDeadlines = missed;
+    this.stat.staleKeysVetoes += vetoes;
+    this.stat.inflightSkips += skips;
+    const refresh = useful || usefulBg;
     const turn = this.turn % PRIORITY_SHARE;
     if (turn === 0 && fair) return [fair, 'fair'];
     if (turn === 1 && first) return [first, 'first'];
-    if (useful) return [useful, 'useful'];
+    if (refresh) return [refresh, 'useful'];
     if (first) return [first, 'first'];
-    if (incomplete) return [incomplete, 'incomplete'];
     if (fair) return [fair, 'fair'];
     return null;
   }
@@ -524,7 +588,7 @@ export class NikeCollector {
     // Paralelný worker pool cez Wave 0 pool.mjs; všetky workery zdieľajú jeden AdaptiveRate.pace() v get().
     const tried = new Set();
     const workers = this.detailWorkers();
-    const pool = this.ensurePool(workers);
+    const pool = this.ensurePool();
     let picked = 0;
     let latestRows = rows;
     const runWorker = async () => {
@@ -534,15 +598,24 @@ export class NikeCollector {
         const [row, lane] = choice;
         tried.add(row.id);
         picked++;
-        const layer = lane === 'first' ? 'discovery' : lane === 'fair' || lane === 'incomplete' ? 'background' : 'refresh';
-        await pool.submit('detail:' + row.id, () => this.detail(row.id, () => {
+        const layer = lane === 'first' ? 'discovery' : lane === 'fair' ? 'background' : 'refresh';
+        this.inflightDetails.add(row.id);          // aj čakajúca vo fronte: re-pick by spálil slot
+        const sub = pool.submit('detail:' + row.id, () => this.detail(row.id, () => {
           const latest = this.rows(), current = latest === latestRows ? row : latest.find(r => r.id === row.id);
           if (!current || !this.eligible(current, this.d.now())) return false;
+          // Re-validácia pri exekúcii (fronty > 10 s): pôvodne splatný pick medzitým mohol odpadnúť –
+          // prehľad obnovil expirujúce kľúče alebo iný kanál potvrdil ceny. Požiadavka by nič nepriniesla.
+          if (current.keys !== null && current.keys !== undefined && !this.rowDue(current, this.d.now(), overlapSnapshot(this.d.plan(), this.site))) {
+            this.stat.recheckAborts++;
+            return false;
+          }
           this.turn++;
           this.lanes[lane] = (this.lanes[lane] || 0) + 1;
-          if (lane === 'incomplete') this.stat.incompleteRetries++;
+          if (row.keys === null && (row.incompleteCount || 0) > 0) this.stat.incompleteRetries++;
           return true;
-        }), {layer, priority: lane === 'useful' ? 5 : 10}).promise.catch(() => {});
+        }), {layer, priority: lane === 'useful' ? 5 : 10});
+        await sub.promise.catch(() => {});
+        this.inflightDetails.delete(row.id);
         latestRows = this.rows();
       }
     };
@@ -579,9 +652,9 @@ export class NikeCollector {
   }
   attachVerifyPoller(api) {
     this.verifyPoller = createVerifyPoller({
-      api, site: this.site,
+      api, site: this.site, generation: this.d.generation,
       onVerify: async item => (await this.verifyFixture(item)).ok,
-      isOff: () => this.blocked(),
+      isOff: () => !Number.isSafeInteger(this.d.generation) || this.d.generation <= 0 || this.disposed || this.blocked(),
       now: () => this.d.now(),
     });
     return this.verifyPoller;
@@ -662,9 +735,16 @@ export class NikeCollector {
     this.stat.roundEnd = this.d.now(); this.stat.rounds++;
     for (const m of [this.lastDetail, this.attempt]) while (m.size > 5000) m.delete(m.keys().next().value);
   }
+  nikePhase() {
+    if (this.adaptive.paused()) return 'paused';
+    return this.stat.ok && this.stat.lastOk >= this.adaptive.backoff ? 'ingesting' : 'recovering';
+  }
   state() {       // rovnaký tvar ako hlásenie karty rozšírenia -> panel ukáže stav bez zmeny servera
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
     return {site: this.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+      ...(this.site === 'nike' ? {nike_lifecycle: this.nikePhase(), stale_keys_vetoes: s.staleKeysVetoes,
+        recheck_aborts: s.recheckAborts, inflight_skips: s.inflightSkips, worker_activation: this.detailWorkers(),
+        inflight_details: this.inflightDetails.size} : {}),
       adaptive_rate: this.adaptive.snapshot(this.workload?.() ?? null),
       blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.wanted().length, hot: this.hot().length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(s.roundAt), round_end: ago(s.roundEnd), running: s.roundAt > s.roundEnd, ok: s.ok, fail: s.fail, timeout: s.timeout,
@@ -676,12 +756,25 @@ export class NikeCollector {
   }
   // Hlavná slučka; skončí, keď `stopped()` alebo keď stránka prestane odpovedať (volajúci kartu otvorí znova).
   async run(stopped) {
-    let stateAt = 0, hotBusy = false;
+    let stateAt = 0, hotBusy = false, previousPhase;
     for (;;) {
       if (stopped()) return 'stopped';
-      if (this.wrongHost >= 3 || (this.pageFail || 0) >= 8) return 'page';
+      if (this.wrongHost >= 3) return 'page';
+      if ((this.pageFail || 0) >= 8) {
+        if (this.site !== 'nike') return 'page';
+        if (!this.adaptive.paused()) {
+          if (await this.d.evalAsync('location.origin').catch(() => null) !== this.origin) return 'page';
+          this.pageFail = 0;
+        }
+      }
       const n = this.d.now();
-      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+      const phase = this.site === 'nike' ? this.nikePhase() : undefined;
+      if (phase !== previousPhase || n - stateAt >= 20) {
+        if (phase && phase !== previousPhase) this.d.say?.(`${this.label}: ${phase}`);
+        previousPhase = phase;
+        stateAt = n;
+        try { await this.d.upload({url: this.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {}
+      }
       if (!this.blocked()) {
         if (this.verifyPoller) this.verifyPoller.pollOnce().catch(() => {});
         if (!hotBusy) { hotBusy = true; this.hotOnce().catch(() => {}).finally(() => { hotBusy = false; }); }

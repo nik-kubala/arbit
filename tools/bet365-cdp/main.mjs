@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import {randomUUID} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {closeTab, listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, StandalonePlanner, runLane} from './core.mjs';
@@ -132,7 +133,7 @@ function stopSite(key, label, reason) {
     say(`${label}: ${reason} – zdroj do reštartu nezbieram.`);
   }
 }
-function accountingStop(key, label, ledger) {
+function accountingStop(key, label, ledger, report = upload) {
   if (!ledger || !ledger.incomplete) return false;
   stopSite(key, label, `sieťové účtovníctvo nie je úplné (${ledger.incomplete}); nekontrolované HTTP by obchádzalo rozpočet zdroja`);
   // Odmietnutie už na hlavnom dokumente (presmerovanie na údržbu/prihlásenie alebo 401/403/407/429) je
@@ -144,7 +145,7 @@ function accountingStop(key, label, ledger) {
     const status = m[1] === 'challenge' ? 'challenge' : Number(m[1]);
     const retry = Number(m[2]) || 0;
     const origin = (ORIGINS[key] || '').replace(/\/$/, '');
-    if (origin) upload({url: origin + '/__surebet_blocked', body: null,
+    if (origin) report({url: origin + '/__surebet_blocked', body: null,
       data: {status: typeof status === 'number' && status >= 300 && status < 400 ? 'redirect' : status,
         until: (now() + Math.max(1800, retry)) * 1000}});
   }
@@ -211,7 +212,13 @@ async function metered(name, tab) {
   await tab.s.send('Network.enable', NETWORK_PARAMS).catch(() => {});
   return tab;
 }
-const sendTraffic = () => { for (const [site, m] of METERS) if (ORIGINS[site]) upload({url: ORIGINS[site] + '/__surebet_traffic', body: null, data: m.snapshot(), captured_at: now()}); };
+const sendTraffic = () => {
+  for (const [site, m] of METERS) if (ORIGINS[site]) {
+    if (site === 'nike' && !Number.isSafeInteger(nike.generation)) continue;
+    upload({url: ORIGINS[site] + '/__surebet_traffic', body: null, data: m.snapshot(), captured_at: now(),
+      ...(site === 'nike' ? {generation: nike.generation} : {})});
+  }
+};
 const LOG = path.join(DATA, 'visits.log');
 function log(e) {
   try { if (fs.statSync(LOG).size > 3e6) fs.renameSync(LOG, LOG + '.1'); } catch (_) {}
@@ -260,12 +267,9 @@ if (REC.sec) setInterval(recDump, REC.sec * 1000);
 const POSTER = createMarkerPoster({api, now, say, onok: item => { const s = markerSite(item.url, item.via); if (s) DENY.confirm(s); }});
 const upload = async item => {
   const url = String(item.url || '');
-  if (!url.endsWith('/__surebet_blocked')) {
-    if (url.endsWith('/__surebet_state')) item.captured_at ??= now();
-    recKeep(item); up.queue.push(item); return flush();
-  }
+  if (!url.endsWith('/__surebet_blocked')) { recKeep(item); up.queue.push(item); return flush(); }
   const site = markerSite(item.url, item.via);
-  if (site) DENY.ban(site, (item.data || {}).status, item.url, item.via);
+  if (site) DENY.ban(site, (item.data || {}).status, item.url, item.via, item.generation);
   // Starý panel nepotvrdzuje prevzatie zákazu; miestny zákaz sa preto v tomto režime sám neuvoľní.
   if (!GATE.gateway()) {
     if (!item.via) { up.queue.push(item); return flush(); }
@@ -340,7 +344,8 @@ async function loadPlan() {
         if (!replayedDenials && GATE.gateway()) {
           replayedDenials = true;
           for (const b of DENY.unsent()) if (b.url)
-            POSTER.post({url: b.url, body: null, data: {status: b.status}, ...(b.via ? {via: b.via} : {})});
+            POSTER.post({url: b.url, body: null, data: {status: b.status}, ...(b.via ? {via: b.via} : {}),
+              ...(b.generation !== undefined ? {generation: b.generation} : {})});
         }
         settleDeny(); POSTER.kick(); ok = true;
       }
@@ -552,15 +557,45 @@ function collectorState(key) {
 // (bez potvrdenia by čakal dvakrát: sám aj cez permit). Na konci epizódy sa karta zavrie – zatvorená stránka
 // neposiela nič, preto medzi epizódami nikdy nebeží pozadie bez interceptu.
 const nike = {collector: null, connected: false}, fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false};
+// Číslo prideľuje brána pred prvou navigáciou. Oneskorený upload nesmie prevziať číslo novej karty.
+async function claimNikeEpisode({previous, claim}) {
+  const response = await api('/api/ingest-nike-generation', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({previous, claim})});
+  if (!response.ok) throw new Error(`Niké: registrácia generácie (HTTP ${response.status})`);
+  const {generation} = await response.json();
+  if (!Number.isSafeInteger(generation) || generation !== previous + 1) throw new Error('Niké: neplatná generácia brány');
+  return generation;
+}
 async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
   const d = {now, sleep, upload, plan: () => plan, say, cfg: siteCfg(key), off: () => off(key), api, networkPaced: true, ...collectorState(key)};
+  const isNike = key === 'nike';
+  let ownedGeneration = null, pendingClaim = null;
   for (;;) {
+    // Po pozorovanom vypnutí smie nová, výslovne povolená epizóda prevziať nový plán.
+    if (isNike && GATE.ready() && plan.disabled?.includes(key)) ownedGeneration = pendingClaim = null;
     if (off(key) || d.paused()) { await sleep(5000); continue; }
     let tab = null, col = null, ledger = null;
+    let report = upload, generation;
     try {
       await version(cfg.base);
+      if (isNike) {
+        const planned = GATE.ready() && plan.generation?.nike;
+        if (!Number.isSafeInteger(planned) || planned < 0 ||
+            (!pendingClaim && ownedGeneration !== null && planned !== ownedGeneration) ||
+            (pendingClaim && planned > pendingClaim.previous + 1)) {
+          await sleep(1000);
+          continue;
+        }
+        // Pri neznámom výsledku opakuj tú istú registráciu; nikdy si neprivlastni novšieho producenta.
+        pendingClaim ??= {previous: planned, claim: randomUUID()};
+        generation = await claimNikeEpisode(pendingClaim);
+        pendingClaim = null;
+        ownedGeneration = box.generation = generation;
+        report = item => upload({...item, captured_at: item.captured_at ?? now(), generation});
+        await report({url: NIKE_ORIGIN + '/__surebet_state', data: {nike_lifecycle: 'reconnecting'}});
+      }
       ledger = new ResourceLedger();
-      col = new Collector({...d, evalAsync: e => tab.evaluateAsync(e, evalTimeout)});
+      col = new Collector({...d, ...(isNike ? {generation} : {}), upload: report, evalAsync: e => tab.evaluateAsync(e, evalTimeout)});
       if (!networkPacedConfirmed(col)) {
         if (!box.toldPaced) {
           box.toldPaced = true;
@@ -568,7 +603,9 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
         }
         continue;
       }
-      const lost = () => off(key) || d.paused() || col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      const lost = () => off(key) || (isNike
+        ? col.blockedUntil > now() || plan.generation?.nike > generation
+        : d.paused()) || col.disposed || !tab || tab.closed || !!ledger.incomplete;
       tab = await ownTab(key, createBudgetPermit({col, lost, ledger}), ledger, new URL(home).origin);
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(home, () => off(key) || d.paused()) === false) continue;
@@ -577,14 +614,21 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       box.collector = col; box.connected = true; box.ledger = ledger;
       say(label + ': karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
       const why = await col.run(lost);
-      if (!accountingStop(key, label, ledger))
-        say(label + (why === 'page' ? ': stránka neodpovedá – otváram ju znova.' : ': karta bola zatvorená – otvorím novú.'));
+      if (!accountingStop(key, label, ledger, report)) {
+        if (isNike && !off(key) && col.blockedUntil <= now() && plan.generation?.nike <= generation) {
+          say(`${label}: strata karty/relácie (${why === 'page' ? 'page' : 'target'}), generácia ${generation}`);
+          await report({url: NIKE_ORIGIN + '/__surebet_state', data: {nike_lifecycle: 'lost'}});
+        } else if (!isNike) say(label + (why === 'page' ? ': stránka neodpovedá – otváram ju znova.' : ': karta bola zatvorená – otvorím novú.'));
+      }
     } catch (e) {
-      accountingStop(key, label, ledger);
+      accountingStop(key, label, ledger, report);
       if (box.connected) say(label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
       else if (!box.told) { box.told = true; say(label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
+      if (isNike && generation !== undefined && !off(key) && !ledger?.incomplete)
+        await report({url: NIKE_ORIGIN + '/__surebet_state', data: {nike_lifecycle: 'lost'}});
     } finally {
       box.connected = false; box.collector = null; box.budgetSample = null; box.ledger = null;
+      if (isNike) box.generation = null;
       if (col) col.disposed = true;
       // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
       // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.

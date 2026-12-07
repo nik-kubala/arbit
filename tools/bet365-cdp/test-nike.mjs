@@ -24,6 +24,16 @@ function world(handler, extra = {}) {
     }};
   return w;
 }
+
+// Neúspešný fetch sám nepreukazuje stratu karty. Stav kontextu zisťujeme lokálne, bez požiadavky na web.
+for (const [origin, expected] of [[NIKE_ORIGIN, 'stopped'], ['https://example.invalid', 'page']]) {
+  const w = world(() => 0);
+  const c = new NikeCollector({...w.d, evalAsync: async expr => {
+    assert.equal(expr, 'location.origin'); return origin;
+  }});
+  c.pageFail = 8; c.round = c.hotOnce = async () => {};
+  assert.equal(await c.run(() => w.t > 1000), expected);
+}
 const page = (n, more, order) => ({hasMoreBets: more, maxBoxOrder: order, extra: 'x',
   sportEvents: Array.from({length: n}, (_, i) => ({sportEventId: 's' + i, participants: ['A', 'B'], expiration: 1, isLive: false, sportId: 1, tournamentName: 'L', junk: 1})),
   markets: [{marketId: 1, name: 'Zápas', z: 1}, {marketId: 2, name: 'Presný výsledok'}],
@@ -609,8 +619,9 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
 }
 
 {
-  // 6) Horizon-aware age/goal(horizon) + Wave 0 overlap boost (overlap.mjs):
-  // čerstvý blízky zápas nehladuje starý vzdialený; active_arb z plan.overlap dostane prednosť
+  // 6) Horizon-aware cadence + Wave 0 overlap boost (overlap.mjs): štrukturálne splatné zápasy
+  //    (eligible_count, 9. pole) idú podľa horizontu bez ohľadu na prekrytie; expirujúce kľúče
+  //    (keys>0) = núdzový stav s podlahou plnej splatnosti; active_arb z plan.overlap má prednosť.
   const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_workers: 1}});
   const at = w.t;
   w.plan.overlap = {
@@ -620,23 +631,31 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     },
   };
   w.plan.detail = {nike: [
-    ['near_fresh', at + 40, 1, at + 1200, 10, at - 20, 0, 0],     // vek 20s / cieľ 30s = 0.67
-    ['far_stale', at - 100, 1, at + 36000, 6, at - 250, 0, 0],   // vek 250s / cieľ 120s = 2.08
-    ['far_arb', at - 10, 1, at + 36000, 6, at - 120, 0, 0],      // active_arb boost
+    // [id, target, prior, start, keys, capture, incomplete, single_ok, eligible_keys]
+    ['near_fresh', at + 40, 1, at + 1200, 0, at - 20, 0, 0, 10],   // vek 20 s, zdravé kľúče: nie je splatný
+    ['far_stale', at - 100, 1, at + 36000, 6, at - 250, 0, 0, 6],  // vek 250 s, núdzové kľúče: splatný
+    ['far_arb', at - 10, 1, at + 36000, 0, at - 120, 0, 0, 6],     // active_arb boost
   ]};
   const c = new NikeCollector(w.d);
   c.turn = 2; // useful slot
   const pick1 = c.nextPriority(c.rows(), at, new Set());
   assert.equal(pick1[0].id, 'far_arb', 'active_arb z overlap.mjs vyhrá nad ostatnými');
+  assert.ok(c.stat.missedDeadlines >= 1, 'missed_deadlines hlásené (splatné neservisované riadky)');
   const pick2 = c.nextPriority(c.rows(), at, new Set(['far_arb']));
-  assert.equal(pick2[0].id, 'far_stale', 'starý vzdialený (age/goal=2.08) predbehne už čerstvý blízky (age/goal=0.67)');
-  assert.ok(c.stat.missedDeadlines >= 1, 'missed_deadlines hlásené');
+  assert.equal(pick2[0].id, 'far_stale', 'núdzový vzdialený predbehne čerstvý blízky (ten nie je splatný)');
+  const pick3 = c.nextPriority(c.rows(), at, new Set(['far_arb', 'far_stale']));
+  assert.notEqual(pick3 && pick3[0].id, 'near_fresh', 'čerstvý kvalifikovaný riadok sa useful lane netýka');
+  // Prázdna mapa prekrytí (MATCH_STORE=0): splatný blízky zápas drží horizontovú cadence (30 s),
+  // neprepne sa na pozadie 240 s.
+  const snap = c.rows().map(r => [r.id, c.goalSec(r, at, {fixtures: {}, boostSet: new Set(), stale: true})]);
+  assert.equal(snap.find(x => x[0] === 'near_fresh')[1], 30, 'splatný <1 h bez overeného prekrytia: cadence 30 s');
+  assert.equal(snap.find(x => x[0] === 'far_stale')[1], 120, 'splatný 6–24 h bez prekrytia: cadence 120 s');
 }
 
 {
   // 7) Cielený publish-verify hook (C4): fresh_enough, force_fresh, timeout, blocked, createVerifyPoller
   const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, freshness_mode: 'unified_300s'}});
-  const c = new NikeCollector(w.d);
+  const c = new NikeCollector({...w.d, generation: 4});
   assert.equal(c.candidateTtlSec, UNIFIED_MAX_AGE, 'unified_300s nastaví TTL 300 s');
   const r1 = await c.verifyFixture({fixture_id: 'v1', force_fresh: true, deadline_at: w.t + 10});
   assert.equal(r1.ok, true); assert.equal(r1.status, 'refreshed');
@@ -654,13 +673,17 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
       return {ok: true, text: async () => '{"ok":true}'};
     }
     return {ok: true, text: async () => JSON.stringify({
-      by_site: {nike: [{request_id: 'req1', site: 'nike', fixture_id: 'v3', force_fresh: true, deadline_at: w.t + 10}]},
+      by_site: {nike: [3, undefined, 4].map(generation => ({
+        request_id: `req-${generation}`, generation, site: 'nike', fixture_id: `v-${generation}`, force_fresh: true, deadline_at: w.t + 10,
+      }))},
     })};
   });
   const res = await poller.pollOnce();
   assert.equal(res.handled, 1);
   assert.equal(reported.length, 1);
-  assert.equal(reported[0].body.request_id, 'req1');
+  assert.equal(reported[0].body.request_id, 'req-4');
+  assert.equal(reported[0].body.generation, 4);
+  assert.ok(w.calls.every(({path}) => !path.includes('v-3') && !path.includes('v-undefined')), 'stará karta nesmie míňať rozpočet na cudzie overenie');
   assert.equal(reported[0].body.ok, true);
   // Zablokovaný zdroj nikdy neposiela verify request
   w.plan.disabled = ['nike'];
@@ -711,6 +734,220 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   const gaps = simFast.calls.slice(1).map((x, i) => x.t - simFast.calls[i].t);
   assert.ok(gaps.every(g => g >= 0.0499), 'odstup štartov 1/20 s pri plnom tempe: min ' + Math.min(...gaps).toFixed(4));
   assert.ok(gaps.some(g => g < 0.054), 'žiadna skrytá 1,1× rezerva – tempo dosahuje skutočných 20/s: ' + Math.min(...gaps).toFixed(4));
+}
+{
+  // 9) Splatnosť (cadence) riadi obnovu: čerstvý kvalifikovaný zápas sa NEVYBERIE, kým jeho
+  //    ceny nepotrebujú obnovu (vek < cieľ a žiadny kľúč neexpiruje). Starý zdroj by ho
+  //    podľa skóre vybral znova hneď po minGap – tým pálil rozpočet bez novej informácie.
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_workers: 1}});
+  const at = w.t;
+  w.plan.detail = {nike: [
+    ['qualified_fresh', at + 40, 1, at + 36000, 0, at - 20, 0, 0],  // vek 20 s, kľúče zdravé (0 = žiadny neexpiruje)
+    ['due_unmatched', at - 5, 1, at + 36000, 0, at - 250, 0, 0],     // vek 250 s > cieľ 240 s pozadia
+  ]};
+  const c = new NikeCollector(w.d);
+  c.turn = 2;   // useful slot – nesmie padnúť na first/fair len preto, že useful nič nenašiel…
+  const pick = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(pick[0].id, 'due_unmatched', 'splatný zápas má prednosť');
+  assert.equal(pick[1], 'useful');
+  const none = c.nextPriority(c.rows(), at, new Set(['due_unmatched']));
+  assert.equal(none, null, 'čerstvý kvalifikovaný zápas sa neopakuje, kým je čerstvý (žiadna práca = null)');
+  // …ale voľný slot vtedy patrí stále objavovaniu/pozadiu (first/fair), nie čerstvej obnove.
+  w.plan.detail = {nike: [
+    ['qualified_fresh', at + 40, 1, at + 36000, 0, at - 20, 0, 0],
+    ['brand_new', 0, 0, at + 7200, null, 0, 0, 0],
+  ]};
+  const pickFirst = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(pickFirst[0].id, 'brand_new', 'objavovanie (first) dostane kapacitu namiesto čerstvej obnovy');
+}
+
+{
+  // 10) Dôvera v expirujúce kľúče: plán ešte nevie o poslednom detaile (ingest/upload lag rádovo
+  //     desiatky sekúnd v zahltení) -> r[4] je zastaralý a nesmie spôsobiť re-pick: novší detail
+  //     kľúže pravdepodobne obnovil, len to plán ešte nevidí. Len čo plán detail dobehne
+  //     (r[5] capture >= lastDetail), počet kľúčov platí a núdzová obnova je kandidát znova.
+  //     (Krátke zahltenie pokryje aj minGap; veto je rozhodujúce pri lag > odstupu požiadaviek.)
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_workers: 1}});
+  const at = w.t;
+  // Detail bežal pred 65 s (za minGap), plán ešte drží capture at-120 (pred ingestom):
+  w.plan.detail = {nike: [['stale_keys', at + 40, 1, at + 36000, 6, at - 120, 0, 0, 6]]};
+  const c = new NikeCollector(w.d);
+  c.turn = 2;
+  c.lastDetail.set('stale_keys', at - 65);
+  c.attempt.set('stale_keys', at - 65);
+  const vetoed = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(vetoed, null, 'zastaralé expirujúce kľúče (ingest lag) nesmú vyvolať re-pick: plan capture < lastDetail');
+  assert.ok(c.stat.staleKeysVetoes >= 1, 'vetovanie zastaralých kľúčov sa počíta');
+  // Plán dobehol (capture >= lastDetail) a kľúče stále expirujú -> núdzová obnova je kandidát.
+  w.plan.detail = {nike: [['stale_keys', at + 40, 1, at + 36000, 6, at - 64.9, 0, 0, 6]]};
+  const pick2 = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(pick2 && pick2[0].id, 'stale_keys', 'keď plán detail dobehne, počet expirujúcich kľúčov zasa platí');
+}
+
+{
+  // 11) Úloha čakajúca vo fronte poolu sa v ďalšom kole nesmie vybrať znova (merané fronty > 10 s):
+  //     re-pick by spálil slot dávky duplicitou, ktorú pool aj tak združí.
+  const w = world(async (path, ww) => { ww.t += 0.05; return page(1, false, 0); },
+    {cfg: {nike_rps: 1, nike_workers: 1}});
+  const at = w.t;
+  w.plan.detail = {nike: [
+    ['queued_ev', at - 5, 1, at + 36000, 6, at - 250, 0, 0],
+    ['free_ev', at - 5, 1, at + 36000, 5, at - 250, 0, 0],
+  ]};
+  const c = new NikeCollector(w.d);
+  c.inflightDetails = new Set(['queued_ev']);   // odoslané, ale ešte sa nevykonáva (vo fronte)
+  c.turn = 2;
+  const pick = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(pick[0].id, 'free_ev', 'zápas čakajúci vo fronte poolu sa preskočí');
+  const ids = [];
+  await c.details();
+  for (const x of w.calls) ids.push(new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  assert.equal(ids.filter(x => x === 'queued_ev').length, 0, 'čakajúca úloha nedostane druhý slot dávky');
+}
+
+{
+  // 12) Re-validácia pri exekúcii: núdzový pick (expirujúce kľúče), ktorý medzitým prehľad
+  //     obnovil (kľúče už neexpirujú), sa pri vykonaní zruší – požiadavka by nič nepriniesla.
+  //     Deterministicky: tempo čaká pred vykonaním a plán sa vymení počas toho čakania.
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 0.2, nike_workers: 1}});
+  const at = w.t;
+  w.plan.detail = {nike: [['rescued', at - 5, 1, at + 36000, 4, at - 250, 0, 0, 4]]};
+  // Hook sleep PRED konštrukciou: adaptívne tempo si kopíruje `d` pri vzniku kolektora.
+  let swapped = false;
+  const origSleep = w.d.sleep;
+  w.d.sleep = async ms => {
+    if (!swapped) {
+      swapped = true;
+      // Kým pick čaká na tempo, nový plán ukáže, že prehľad trhy obnovil (keys 0, čerstvé capture).
+      w.plan.detail = {nike: [['rescued', at + 200, 1, at + 36000, 0, at - 4, 0, 0, 4]]};
+    }
+    return origSleep(ms);
+  };
+  const c = new NikeCollector(w.d);
+  c.adaptive.last = at;                 // tempo práve pustilo požiadavku -> pace čaká celý odstup
+  await c.details();
+  assert.equal(w.calls.filter(x => /extended/.test(x.path)).length, 0, 'zrušená núdzová obnova sa nevykoná');
+  assert.ok(c.stat.recheckAborts >= 1, 'zrušenie sa počíta (recheck_aborts)');
+}
+
+{
+  // 13) Zmluva troch oddelených signálov: štrukturálna splnenosť (eligible_keys) riadi horizon
+  //     cadence, overené prekrytie len zrýchľuje multiplierom, diagnostické fuzzy hinty nikdy
+  //     neakcelerujú a zastaraný súbor platí ako neznámy. Kandidát != overená identita.
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_workers: 1}});
+  const at = w.t;
+  w.plan.overlap = {nike: {signal_version: 2, stale: false, fixtures: {
+    ver2: {bookmaker_count: 2, identity_provenance: 'verified_anchor', multiplier: 0.7},
+    diag: {bookmaker_count: 3, identity_provenance: 'diagnostic_high', multiplier: 1},
+  }}};
+  const c = new NikeCollector(w.d);
+  const snap = (await import('./overlap.mjs')).overlapSnapshot(w.plan, 'nike');
+  // splatný zápas (eligibleKeys 5), vek 30 s, štart o 50 min (horizont lt_1h, základ 30 s):
+  const row = (id, eligible) => ({id, target: 0, prior: true, start: at + 3000, keys: 0,
+    capture: at - 30, incompleteCount: 0, singleOk: false, eligibleKeys: eligible});
+  assert.equal(c.goalSec(row('ver2', 5), at, snap), 21, 'overené 2-knihové prekrytie: 30 × 0.7 = 21 s');
+  assert.equal(c.goalSec(row('diag', 5), at, snap), 30, 'diagnostický hint: horizont áno, žiadne zrýchlenie');
+  assert.equal(c.goalSec(row('plain', 5), at, snap), 30, 'splatný bez prekrytia: horizon cadence 30 s');
+  assert.equal(c.goalSec(row('nokeys', 0), at, snap), 240, 'bez použiteľných kľúčov: pozadie 240 s');
+  // Zastaraný súbor: multiplier sa vypne (overlapFactor), cadence zostane horizontová.
+  const staleSnap = {signalVersion: 2, stale: true, fixtures: snap.fixtures, boostSet: new Set()};
+  assert.equal(c.goalSec(row('ver2', 5), at, staleSnap), 30, 'zastarané overené prekrytie: bez zrýchlenia, ale horizont drží');
+  // Živý explicitný boost nesmie závisieť od čerstvosti súbora (plan.boost ide živo z brány).
+  const boostSnap = {signalVersion: 0, stale: true, fixtures: {}, boostSet: new Set(['ver2'])};
+  assert.equal(c.goalSec(row('ver2', 5), at, boostSnap), 15, 'živý boost: 30 × 0.35, podlaha 15 s aj pri stale súbore');
+  // Priorita: overené prekrytie je splatné skôr (21 s) než neoverené rovnako splatné (30 s);
+  // keys-null (prvý detail) nesmie vyhrať useful lane pred známymi splatnými splatnými riadkami.
+  w.plan.detail = {nike: [
+    ['ver2', 0, 1, at + 3000, 0, at - 25, 0, 0, 5],
+    ['plain', 0, 1, at + 3000, 0, at - 25, 0, 0, 5],
+    ['brand_new', 0, 0, at + 3000, null, 0, 0, 0],
+  ]};
+  c.turn = 2;
+  const pick = c.nextPriority(c.rows(), at, new Set());
+  assert.equal(pick && pick[0].id, 'ver2', 'overené prekrytie je splatné skôr (kratšia cadence) a vyhrá useful');
+  assert.equal(pick[1], 'useful');
+}
+
+{
+  // 14) Hladovanie pri trvalom dopyte: useful backlog (splatné splatné riadky) nesmie navždy
+  //     vytlačiť pozadie. Každá piata požiadavka patrí najstaršiemu splatnému pozadiu (fair):
+  //     plne vypršané aj splatné opakovane neúplné sa obslúžia; nové zápasy držia svoj slot.
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, nike_workers: 1}});
+  const at = w.t;
+  // neúplné: keys null, incomplete 2 -> backoff 120 s; capture 0 -> ageOf len z attempt
+  const incomplete = Array.from({length: 8}, (_, i) => [`inc${i}`, 0, 1, at + 1800 + i, null, 0, 2, 0]);
+  const expired = Array.from({length: 8}, (_, i) => [`exp${i}`, 0, 1, at + 7200 + i, 0, at - 400 - i, 0, 0, 0]);
+  const freshNew = Array.from({length: 6}, (_, i) => [`new${i}`, 0, 0, at + 5400 + i, null, 0, 0, 0]);
+  const usefulRows = Array.from({length: 120}, (_, i) => [`use${i}`, 0, 1, at + 3600 + i, 5, at - 500 - i, 0, 0, 5]);
+  w.plan.detail = {nike: [...usefulRows, ...incomplete, ...expired, ...freshNew]};
+  const c = new NikeCollector(w.d);
+  // Trvalý dopyt: 10 kol; plán sa medzitým nemení (ingest v teste nebeží) – práve vtedy hrozí hladovanie.
+  for (let round = 0; round < 10; round++) await c.details();
+  const ids = w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  const servedInc = new Set(ids.filter(x => x.startsWith('inc')));
+  const servedExp = new Set(ids.filter(x => x.startsWith('exp')));
+  const servedNew = new Set(ids.filter(x => x.startsWith('new')));
+  assert.equal(servedNew.size, 6, 'všetky naozaj nové zápasy dostali svoj first slot: ' + [...servedNew]);
+  assert.ok(servedExp.size >= 4, 'plne vypršané pozadie sa obslúži cez fair slot: ' + servedExp.size);
+  assert.ok(servedInc.size >= 2, 'splatné opakovane neúplné sa obslúžia cez fair slot: ' + [...servedInc]);
+  assert.ok(c.stat.incompleteRetries >= 1, 'obslúženie neúplného sa počíta');
+  // neúplné sa nehladujú navzájom: backoff neobslúži ten istý zápas dvakrát za sebou bez pauzy
+  const incIdx = ids.map((x, i) => x.startsWith('inc') ? i : -1).filter(i => i >= 0);
+  assert.ok(new Set(incIdx.map(i => ids[i])).size === servedInc.size, 'neúplný zápas sa v rámci backoffu nezdvojuje');
+}
+
+{
+  // 15) Aktivácia workerov: konfigurácia je TVRDÝ strop, nie pevná veľkosť. Pri nízkom tempe beží
+  //     jedna slučka (fronta nerastie, queue wait ~0); pri vysokom tempe sa využije kapacita.
+  //     Pool sa nevymieňa za behu – deduplikácia zdieľaných `detail:` kľúcov zostáva jednotná.
+  {
+    // nízke tempo 0.75/s (produkčný stav): aktivácia 1 aj pri configuredWorkers 8
+    let maxQueued = 0, c = null;
+    const w = world(async (path, ww) => {
+      if (c?.workerPool) maxQueued = Math.max(maxQueued, c.workerPool.status().queued);
+      ww.t += 0.05; return page(1, false, 0);
+    }, {cfg: {nike_rps: 0.75, nike_workers: 8}});
+    const at = w.t;
+    w.plan.detail = {nike: Array.from({length: 20}, (_, i) => [`lo${i}`, 0, 1, at + 3600 + i, 5, at - 500 - i, 0, 0, 5])};
+    c = new NikeCollector(w.d);
+    assert.equal(c.workerCap(), 8, 'konfigurovaný strop je 8');
+    assert.equal(c.detailWorkers(), 1, 'aktivácia pri 0.75 req/s × ~25 ms RTT je 1 worker');
+    await c.details();
+    assert.equal(c.workerPool.status().worker_limit, 8, 'pool drží tvrdý strop (kapacita), nie aktiváciu');
+    assert.ok(maxQueued <= 1, 'fronta pri aktivácii 1 nerastie: max ' + maxQueued);
+    assert.equal(c.state().worker_activation, 1, 'worker_activation v state() ukazuje aktiváciu, nie strop');
+    assert.equal(w.calls.length, 20, 'všetky splatné riadky sa vykonajú aj pri aktivácii 1');
+    assert.equal(new Set(w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'))).size, 20,
+      'žiadny duplicitný fetch (dedup zostáva)');
+  }
+  {
+    // vysoké tempo 8/s × 200 ms RTT: aktivácia využije viac workerov, ale nie viac než strop 4
+    let inFlight = 0, maxInFlight = 0;
+    const w = world(async (path, ww) => {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(r => setImmediate(() => { ww.t += 0.2; r(); }));
+      inFlight--;
+      return page(1, false, 0);
+    }, {cfg: {nike_rps: 8, nike_workers: 4}});
+    const at = w.t;
+    w.plan.detail = {nike: Array.from({length: 24}, (_, i) => [`hi${i}`, 0, 1, at + 3600 + i, 5, at - 500 - i, 0, 0, 5])};
+    const c = new NikeCollector(w.d);
+    c.recordRtt(0.2);
+    assert.equal(c.detailWorkers(), 3, 'aktivácia 8 × 0.2 × 1.5 ≈ 3 workery (strop 4)');
+    const pool1 = c.ensurePool();
+    await c.details();
+    assert.equal(c.ensurePool(), pool1, 'pool sa za behu nevymieňa (dedup priestor kľúčov zostáva)');
+    assert.ok(maxInFlight >= 2 && maxInFlight <= 4, `súbežnosť ${maxInFlight} v rámci aktivácie a stropu`);
+    // deduplikácia zdieľaného kľúča počas čakania: verify a priorita pre ten istý zápas = jedna požiadavka
+    const before = w.calls.length;
+    c.inflightDetails.clear();
+    w.plan.detail = {nike: [['dup1', 0, 1, at + 3600, 5, at - 500, 0, 0, 5]]};
+    const verify = c.verifyFixture({fixture_id: 'dup1', force_fresh: true, deadline_at: w.t + 30});
+    const detail = c.detail('dup1');
+    await Promise.all([verify, detail]);
+    const dupCalls = w.calls.length - before;
+    assert.equal(dupCalls <= 1, true, 'rovnaké ID cez verify aj prioritu = najviac jedna sieťová požiadavka: ' + dupCalls);
+  }
 }
 
 console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2)');
