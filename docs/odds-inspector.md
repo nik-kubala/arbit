@@ -135,6 +135,8 @@ flowchart LR
 by mohol rátať tú istú ponuku dvakrát. `0` je nameraná nula, `—` chýbajúci údaj; pasívny zdroj
 nemá vlastné HTTP tempo. Zastarané, vypnuté a blokované zdroje majú vlastný stav.
 
+V `/api/ops` je `quality.rows[].freshness.market.expired_classified` podmnožina `expired`: otvorené klasifikované trhy s ponúkaným výberom a známym časom starším než ich TTL. Nie je to počet výberov ani rozhodnutie o publikovaní.
+
 | Metrika | Význam |
 |---|---|
 | Čerstvosť | Vek `Market.confirmed_at` alebo zdedeného `Fixture.confirmed_at`, nie čas exportu ani ingestu. Výbery dedia čas a maximálny vek trhu; kontrakt nemá vlastný čas výberu. Zápas je taký starý ako jeho najstarší ponúkaný trh, expirovaný pri expirácii ktoréhokoľvek ponúkaného trhu. Pri chýbajúcom veku trhu vek zápasu nie je známy. |

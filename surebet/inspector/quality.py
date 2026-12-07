@@ -86,6 +86,7 @@ class Scope:
     unknown: int = 0
     eligible: int = 0
     priced: int = 0
+    expired_classified: int = 0
     sports: set = field(default_factory=set)
     mapped_sports: set = field(default_factory=set)
     competitions: set = field(default_factory=set)
@@ -142,6 +143,8 @@ class Scope:
                 continue
             oldest = age if oldest is None else max(oldest, age)
             expired |= late
+            if late and m.semantics is not None:
+                self.expired_classified += 1
             priced |= not late
             if validate_eligible and not eligible and not late and m.semantics is not None:
                 eligible = bridge._availability(f, m, now) is None
@@ -155,7 +158,8 @@ class Scope:
                              "unknown": self.unknown, "sports": len(self.sports),
                              "competitions": len(self.competitions), "markets": self.markets,
                              "selections": self.selections},
-                "freshness": {"fixture": self.fixture_age.view(), "market": self.market_age.view(),
+                "freshness": {"fixture": self.fixture_age.view(),
+                              "market": {**self.market_age.view(), "expired_classified": self.expired_classified},
                               "selection": self.selection_age.view()},
                 "priced": self.priced, "eligible": self.eligible, "mapped_sports": sorted(self.mapped_sports)}
 

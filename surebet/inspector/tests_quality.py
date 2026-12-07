@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..ingestion.contract import DELTA, SNAPSHOT, Batch, Fixture, Health, Market, Selection
+from ..ingestion.contract import DELTA, SNAPSHOT, Batch, Fixture, Health, Market, Selection, Semantics
 from ..ingestion.store import OddsStore
 from .history import History
 from .quality import MinuteCounts, QualityHistory, request_yield, summarize
@@ -103,6 +103,9 @@ def run():
     header = replace(f, extra={"header_only_confirm": True})
     market_age = summarize([header], 1000)[False]["freshness"]["market"]
     assert (market_age["fresh"], market_age["expired"], market_age["unknown"]) == (0, 1, 2)
+    classified = replace(f, markets=tuple(replace(m, semantics=Semantics("winner", 2)) for m in f.markets))
+    for event, expected in ((f, 0), (classified, 1)):
+        assert summarize([event], 1000)[False]["freshness"]["market"]["expired_classified"] == expected
     sample = replace(f, markets=tuple(replace(f.markets[0], id=str(i), confirmed_at=999-i*2)
                                       for i in range(20)))
     percentiles = summarize([sample], 1000)[False]["freshness"]["market"]
