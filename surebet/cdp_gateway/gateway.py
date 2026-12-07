@@ -483,6 +483,13 @@ class Gateway:
         status = str((data or {}).get("status", "")).strip().lower() if isinstance(data, dict) else ""
         state = BLOCKED.get(status, "denied")
         reason, by = f"zberač hlási {status or 'neznámy stav'}", f"automat:{automat}"
+        if site == "synottip" and status == "401":
+            reason = "Upstream HTTP 401 — príčina nepotvrdená"
+            operation, category = data.get("operation"), data.get("category")
+            if operation in ("GetWebStandardEvents", "GetWebStandardCategories", "GetWebStandardEventExt", "GetLiveInitData"):
+                reason += f"; {operation}"
+            if type(category) is int and 0 <= category <= 2147483647:
+                reason += f"; kategória {category}"
         held = self.states.unsaved(site)
         if held:    # prvé odmietnutie čakajúce na zápis má prednosť pred neskorším hlásením (429 po 403)
             state, reason, by = held
