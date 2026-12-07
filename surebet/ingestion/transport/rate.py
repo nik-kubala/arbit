@@ -1,10 +1,14 @@
 """Adaptívne tempo jedného pruhu zdroja (natívne REST zbery).
 
 Zrkadlí kontrakt `tools/bet365-cdp/adaptive-rate.mjs` (rovnaké názvy stavu a rozhodnutí), ale čas je
-v sekundách a stav sa ukladá podľa zdroja a pruhu. Bez explicitnej konfigurácie (`*_HARD_MAX_RPS`,
-`*_INITIAL_RPS`, `*_ADAPTIVE_CEILING_RPS`, `*_RATE_WINDOW_SEC`) sa tempo **nezvyšuje** (`current == initial ==
-hard`) a platí pôvodné spomalenie/obnova `PoliteHTTP`; skok p95 latencie ho môže spomaliť aj vtedy. Až
-explicitný strop povoľuje rast.
+v sekundách a stav sa ukladá podľa zdroja a pruhu. Latenčný signál je zhodne ohraničený ako v JS:
+s transportovým meraním (`use_transport_timing` + `record_transport_timing`) ide do histogramu len dispatch
+-> prijaté hlavičky a čakanie vo fronte zvlášť do `queue_wait_ms`; učenie kŕmia len reálne úspešné dokončenia
+2xx bez presmerovaného reťazca (výber robí `PoliteHTTP`, zmluva s CDP). Bez transportového merania platí
+spätné kompatibilné `observe` odvodené z `started_at`. Bez explicitnej
+konfigurácie (`*_HARD_MAX_RPS`, `*_INITIAL_RPS`, `*_ADAPTIVE_CEILING_RPS`, `*_RATE_WINDOW_SEC`) sa tempo
+**nezvyšuje** (`current == initial == hard`) a platí pôvodné spomalenie/obnova `PoliteHTTP`; skok p95
+latencie ho môže spomaliť aj vtedy. Až explicitný strop povoľuje rast.
 """
 from __future__ import annotations
 
@@ -165,6 +169,7 @@ class AdaptiveRate:
         self.adjustments = _clean_history(saved.get("adjustments"))
         self.last_change = min(self.clock(), _number(saved.get("lastChange"), 0.0))
         self._lock = threading.RLock()
+        self._transport_timed = False
         self._pressure_windows = 0
         self._last_window: dict | None = None
         self._reset(self.clock())
@@ -175,6 +180,29 @@ class AdaptiveRate:
         self.n = self.ok = self.transient = self.pressure = self.discovery = self.refresh = 0
         self.streak = 0
         self._hist = [0] * len(BUCKETS)
+        self._wait_hist = [0] * len(BUCKETS)
+        self.timed = self.wait_count = 0
+
+    # Latenciu pre rozhodnutia meria transport (dispatch -> prijatie hlavičiek), nie príchod vysledku:
+    # čakanie vo fronte na rozpočet ani prenos/parsovanie tela nie je latencia zdroja. Zrkadlí
+    # `useTransportTiming`/`recordTransportTiming` v tools/bet365-cdp/adaptive-rate.mjs.
+    def use_transport_timing(self) -> None:
+        self._transport_timed = True
+
+    def record_transport_timing(self, queue_wait_ms: float, request_latency_ms: float) -> None:
+        """Jedna odoslaná požiadavka s prijatými hlavičkami: čas vo fronte zvlášť, latencia hlavičiek zvlášť."""
+        with self._lock:
+            if not self._transport_timed or not math.isfinite(request_latency_ms) or request_latency_ms < 0:
+                return
+            self._hist[self._bucket(request_latency_ms)] += 1
+            self.timed += 1
+            if math.isfinite(queue_wait_ms) and queue_wait_ms >= 0:
+                self._wait_hist[self._bucket(queue_wait_ms)] += 1
+                self.wait_count += 1
+
+    @staticmethod
+    def _bucket(ms: float) -> int:
+        return next((i for i, x in enumerate(BUCKETS) if x >= ms), len(BUCKETS) - 1)
 
     def paused(self) -> bool:
         return self.clock() < self.backoff
@@ -216,8 +244,10 @@ class AdaptiveRate:
                 self.pressure += 1
             if outcome == "ok":
                 self.ok += 1
+            if outcome == "ok" and not self._transport_timed:
                 ms = max(0.0, (now - started_at) * 1000.0)
-                self._hist[next((i for i, x in enumerate(BUCKETS) if x >= ms), len(BUCKETS) - 1)] += 1
+                self._hist[self._bucket(ms)] += 1
+                self.timed += 1
             if outcome == "transient":
                 self.streak += 1
                 self.transient += 1
@@ -233,9 +263,10 @@ class AdaptiveRate:
                 self.brake("retry_after" if retry > 0 else "transient_errors", retry)
             elif now - self.since >= self.window:
                 m = self._last_window = self.stats(now)
+                timing_ready = not self._transport_timed or self.timed >= 20
                 if self.authorized and self.n >= 20 and self.transient / self.n >= 0.05:
                     self.brake("transient_errors")
-                elif (self.n >= 20 and self.baseline
+                elif (timing_ready and self.n >= 20 and self.baseline
                       and m["latency_ms"]["p95"] is not None
                       and m["latency_ms"]["p95"] > max(self.baseline * 1.8, self.baseline + 150)):
                     if (self.source == "tipos" and self.lane == "prematch"
@@ -244,7 +275,7 @@ class AdaptiveRate:
                         self._pressure_windows = 0
                     else:
                         self.brake("latency")
-                elif self.n >= 20 and m["success_rate"] is not None and m["success_rate"] >= 0.98:
+                elif timing_ready and self.n >= 20 and m["success_rate"] is not None and m["success_rate"] >= 0.98:
                     p95 = m["latency_ms"]["p95"]
                     if p95 is not None:
                         self.baseline = 0.8 * self.baseline + 0.2 * p95 if self.baseline else p95
@@ -307,21 +338,28 @@ class AdaptiveRate:
         with self._lock:
             n, ok = self.n, self.ok
             observed = n / max(1.0, now - self.since)
+            latency = {"p50": self._quantile(0.50), "p95": self._quantile(0.95)}
             return {
                 "sample_count": n, "sample_sec": max(0.0, now - self.since),
                 "observed_rps": round(observed, 3),
                 "utilization": round(min(1.0, observed * self.margin / max(1e-9, self.current)), 3),
                 "success_rate": ok / n if n else None,
                 "error_rate": 1.0 - ok / n if n else None,
-                "latency_ms": {"p50": self._quantile(0.50), "p95": self._quantile(0.95)},
+                "latency_ms": latency,
+                "request_latency_ms": {**latency, "count": self.timed},
+                "queue_wait_ms": {"p50": self._quantile(0.50, self._wait_hist, self.wait_count),
+                                  "p95": self._quantile(0.95, self._wait_hist, self.wait_count),
+                                  "count": self.wait_count},
                 "allocation": {"discovery": self.discovery, "refresh": self.refresh},
             }
 
-    def _quantile(self, q: float) -> int | None:
-        if not self.ok:
+    def _quantile(self, q: float, hist: list | None = None, n: int | None = None) -> int | None:
+        hist = self._hist if hist is None else hist
+        n = self.timed if n is None else n
+        if not n:
             return None
-        target = max(1, int(-(-self.ok * q // 1)))     # ceil(ok*q)
-        for bound, count in zip(BUCKETS, self._hist):
+        target = max(1, int(-(-n * q // 1)))           # ceil(n*q)
+        for bound, count in zip(BUCKETS, hist):
             target -= count
             if target <= 0:
                 return bound

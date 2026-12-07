@@ -2068,12 +2068,180 @@ def test_http_adaptive_snapshot_schema_and_workload() -> None:
     assert h.get("/d", endpoint="detail").ok
     rate = h.stats()["adaptive_rate"]
     assert set(rate) == {"sample_count", "sample_sec", "observed_rps", "utilization", "success_rate",
-                         "error_rate", "latency_ms", "allocation", "initial_rps", "current_rps",
+                         "error_rate", "latency_ms", "request_latency_ms", "queue_wait_ms", "allocation",
+                         "initial_rps", "current_rps",
                          "adaptive_ceiling_rps", "hard_max_rps", "backoff_until", "last_adjustment",
                          "adjustments", "workload"}, rate
     assert rate["allocation"] == {"discovery": 1, "refresh": 1} and rate["workload"]["demand"] == 2
     assert (rate["workload"]["pending"], rate["workload"]["overdue"]) == (0, 0)
     assert set(rate["latency_ms"]) == {"p50", "p95"}
+    assert set(rate["request_latency_ms"]) == {"p50", "p95", "count"}
+    assert set(rate["queue_wait_ms"]) == {"p50", "p95", "count"}
+
+
+def test_http_transport_timing_separates_queue_wait_from_ttfb() -> None:
+    """Zhodná hranica s browser regulátorom: latenčný signál adaptívneho tempa je dispatch→prijatie hlavičiek
+    (TTFB) bez fronty čakania na rozpočet/slot aj bez prenosu tela a parsovania JSON. Čas vo fronte ide
+    zvlášť do `queue_wait_ms` a nikdy nezafarbí latenciu."""
+    from .transport.http import PoliteHTTP
+
+    clock = Clock(1000.0)
+    session = _Seq(clock, latency=0.01)
+
+    def budget_wait(_key, interval):
+        clock.t += interval          # skutočné čakanie na rozpočet (rate limiter)
+
+    h = PoliteHTTP("http://test", {}, "test", min_interval=0.5, session=session, clock=clock,
+                   rate_wait=budget_wait, rate_initial_rps=2, rate_adaptive_ceiling_rps=3,
+                   rate_hard_max_rps=3, rate_window_sec=60)
+    _paced(h, clock, session, 120, 0.5)
+    rate = h.stats()["adaptive_rate"]
+    assert rate["latency_ms"]["p95"] == 25, rate["latency_ms"]          # TTFB 10 ms, nie čakanie 500 ms
+    assert rate["latency_ms"]["p95"] == rate["request_latency_ms"]["p95"]
+    assert rate["request_latency_ms"]["count"] == rate["sample_count"]
+    assert rate["queue_wait_ms"]["p50"] == 500 and rate["queue_wait_ms"]["count"] >= 20, rate["queue_wait_ms"]
+    # čas čakania vo fronte nesmie brzdiť tempo ako latencia zdroja (500 ms ≫ zdravá základňa z TTFB)
+    assert rate["backoff_until"] is None and rate["last_adjustment"] is None, rate["last_adjustment"]
+    # skutočný skok TTFB brzdu spustí: test_http_adaptive_latency_brake (integračne) a
+    # test_http_adaptive_timing_gate_without_samples (regulátor s transportovými vzorkami)
+
+
+def test_http_transport_timing_body_transfer_and_errors() -> None:
+    """Proti reálnemu loopback serveru: streamované telo (pomalé) TTFB nepredlžuje; meraná je len odozva
+    hlavičiek. Do latenčného učenia patria len úspešné 2xx bez presmerovania (zmluva s CDP): chybové statusy
+    a presmerovaný reťazec majú plnú diagnostiku (`ttfb_ms`/`latency_ms` v metrics aj stavové `observe`),
+    ale netrénujú latenciu ani frontu."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from .transport.http import PoliteHTTP
+
+    payload = b"x" * 50000
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _respond(self, status: int) -> None:
+            time.sleep(0.1)              # server premýšľa: hlavičky až po 100 ms
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            for i in range(0, len(payload), 4096):     # prenos tela ďalších ~0,4 s, streamovane
+                self.wfile.write(payload[i:i + 4096])
+                self.wfile.flush()
+                time.sleep(0.03)
+
+        def do_GET(self):
+            if self.path.startswith("/redir"):
+                self.send_response(302)
+                self.send_header("Location", "/big2")
+                self.end_headers()
+                return
+            self._respond(500 if self.path.startswith("/err") else 200)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.handle_error = lambda *a: None       # klient telo chybovej odpovede nečíta celé (broken pipe je očakávaný)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        h = PoliteHTTP(f"http://127.0.0.1:{server.server_port}", {}, "ttfb", min_interval=0,
+                       rate_wait=lambda *_: None, rate_initial_rps=2, rate_hard_max_rps=2)
+        r = h.get("/big", endpoint="detail")
+        # bez streamovania by .json() zlyhalo na ne-JSON tele; dôkaz, že klient sám číta telo cez stream
+        assert r.error == "invalid_json" and r.bytes_body == len(payload), (r.error, r.bytes_body)
+        metrics = h.stats()["metrics"]
+        assert metrics["ttfb_ms"]["p50"] is not None and 50 <= metrics["ttfb_ms"]["p50"] < 350, metrics["ttfb_ms"]
+        assert metrics["latency_ms"]["p50"] >= 400, metrics["latency_ms"]   # koniec tela je zvlášť
+        assert metrics["ttfb_ms"]["p50"] < metrics["latency_ms"]["p50"]     # telo TTFB nepredlžuje
+        assert metrics["queue_wait_ms"]["p50"] is not None and metrics["queue_wait_ms"]["p50"] < 100, \
+            metrics["queue_wait_ms"]
+        rate = h.stats()["adaptive_rate"]
+        assert rate["request_latency_ms"]["p50"] is not None and rate["request_latency_ms"]["p50"] <= 250
+        assert rate["queue_wait_ms"]["count"] == 1, rate["queue_wait_ms"]
+        # chybový status: TTFB a latencia v metrikách + stavová spätná väzba, ale bez tréningu učenia
+        h.get("/err", endpoint="detail")
+        trained = h.stats()["adaptive_rate"]
+        assert trained["request_latency_ms"]["count"] == 1 and trained["queue_wait_ms"]["count"] == 1, trained
+        assert trained["sample_count"] == 2, trained                      # chyba sa počíta do odozvy aj brzd
+        m2 = h.stats()["metrics"]
+        assert m2["ttfb_ms"]["p50"] is not None                            # diagnostika TTFB sa zachová aj pre chyby
+        assert (m2["ttfb_ms"]["p95"] or 0) < (m2["latency_ms"]["p95"] or 0), (m2["ttfb_ms"], m2["latency_ms"])
+        # presmerovaný reťazec ukončený 2xx sa z učenia vynecháva (nejednoznačné priradenie, ako v CDP)
+        h.get("/redir", endpoint="detail")
+        trained = h.stats()["adaptive_rate"]
+        assert trained["request_latency_ms"]["count"] == 1 and trained["queue_wait_ms"]["count"] == 1, trained
+        assert h.stats()["metrics"]["latency_ms"]["p95"] is not None      # diagnóza reťazca v metrics ostáva
+    finally:
+        server.shutdown()
+        server.server_close()
+    # spojenie odmietnuté: žiadne hlavičky -> žiadna vzorka latencie ani čakania vo fronte
+    clock = Clock(1000.0)
+
+    class DeadSession:
+        headers: dict = {}
+
+        def get(self, *args, **kwargs):
+            raise requests.ConnectionError("odmietnuté")
+
+    dead = PoliteHTTP("http://test", {}, "dead", min_interval=0.5, session=DeadSession(), clock=clock,
+                      rate_wait=lambda *_: None, rate_initial_rps=2, rate_hard_max_rps=2)
+    assert dead.get("/x").error == "connection"
+    rate = dead.stats()["adaptive_rate"]
+    assert rate["request_latency_ms"]["count"] == 0 and rate["request_latency_ms"]["p50"] is None
+    assert rate["queue_wait_ms"]["count"] == 0 and rate["queue_wait_ms"]["p50"] is None
+
+
+def test_http_adaptive_timing_gate_without_samples() -> None:
+    """Transportovo časovaný regulátor bez dostatku vzoriek latencie nebrzdí ani nerastie na `latency`
+    základe (zrkadlo JS `timingReady`); po doplnení vzoriek reaguje na skutočný skok TTFB."""
+    from .transport.rate import AdaptiveRate
+
+    clock = Clock(1000.0)
+    rate = AdaptiveRate("gated", "prematch", 2.0, initial_rps=2, adaptive_ceiling_rps=4, hard_max_rps=4,
+                        window_sec=60, clock=clock)
+    rate.use_transport_timing()
+    rate.baseline = 25                                    # naučená zdravá základňa z predošlých okien
+    for _ in range(120):                                  # odpovede počítané, ale bez merania transportu
+        started = clock.t
+        clock.t += 1.0
+        rate.observe(started, "ok", "refresh", True)
+    snap = rate.snapshot()
+    assert snap["request_latency_ms"]["count"] == 0 and snap["latency_ms"]["p95"] is None
+    assert snap["current_rps"] == 2.0, snap               # žiadny rast ani brzda bez meraných vzoriek
+    for _ in range(120):                                  # pomalý zdroj: TTFB 1200 ms pri rovnakom okne
+        started = clock.t
+        clock.t += 1.0
+        rate.record_transport_timing(0.0, 1200.0)
+        rate.observe(started, "ok", "refresh", True)
+    snap = rate.snapshot()
+    assert snap["current_rps"] < 2.0 and snap["last_adjustment"]["reason"] == "latency", snap
+    assert snap["adjustments"][0]["reason"] == "latency" and snap["backoff_until"] is not None, snap
+
+
+def test_http_adaptive_legacy_latency_fallback_without_transport() -> None:
+    """Spätná kompatibilita: regulátor použitý bez transportu meria latenciu `observe` z `started_at`
+    ako doteraz (hist čakania zostáva prázdny, brzda latencie funguje hneď)."""
+    from .transport.rate import AdaptiveRate
+
+    clock = Clock(1000.0)
+    rate = AdaptiveRate("legacy", "prematch", 2.0, initial_rps=2, hard_max_rps=3, window_sec=60, clock=clock)
+    for _ in range(120):                                 # dve zdravé okná: základňa ~1 ms
+        started = clock.t
+        clock.t += 0.001                                 # latencia odpovede (fallback: observe - started)
+        rate.observe(started, "ok", "refresh", True)
+        clock.t += 1.0                                   # medzera do ďalšej požiadavky
+    snap = rate.snapshot()
+    assert snap["latency_ms"]["p50"] == 25 and snap["latency_ms"]["p50"] == snap["request_latency_ms"]["p50"]
+    assert snap["request_latency_ms"]["count"] >= 20, snap["request_latency_ms"]
+    assert snap["queue_wait_ms"]["count"] == 0 and snap["queue_wait_ms"]["p50"] is None
+    for _ in range(120):                                 # skok latencie bez transportu = brzda ako doteraz
+        started = clock.t
+        clock.t += 0.5                                   # odozva zdroja sa spomalila na ~500 ms
+        rate.observe(started, "ok", "refresh", True)
+        clock.t += 0.5
+    snap = rate.snapshot()
+    assert snap["current_rps"] < 2.0 and snap["last_adjustment"]["reason"] == "latency", snap
 
 
 def test_http_adaptive_store_rejects_malformed_and_hard_bound() -> None:

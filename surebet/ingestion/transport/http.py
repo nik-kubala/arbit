@@ -20,7 +20,11 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
 - opakované 5xx/timeouty: krátka pauza s backoffom; jednotlivá požiadavka sa hneď neopakuje,
 - strop dekódovaného tela `max_bytes` (Result.error "too_large") a metriky: latencie p50/p95/p99, req/s,
-  MB/s (prenos aj telo), statusy, rozpracované požiadavky,
+  MB/s (prenos aj telo), statusy, rozpracované požiadavky; časovanie požiadavky je dvojité – čakanie vo
+  fronte (slot + rozpočet) ide do `queue_wait_ms` a odozva zdroja dispatch -> prijaté hlavičky (TTFB, bez
+  prenosu/parsovania tela) do `ttfb_ms` a latenčného signálu regulátora (učenie len z úspešných 2xx bez
+  presmerovaného reťazca, zmluva s CDP) – rovnaké kľúče `queue_wait_ms`/`request_latency_ms` ako browserový
+  regulátor v `tools/bet365-cdp/adaptive-rate.mjs`,
 - `traffic()`: kumulatívne počítadlá prenosu (`TRAFFIC_SCHEMA`) od vzniku inštancie – bajty tela tak, ako ich
   http.client číta zo socketu (pred dekompresiou, vrátane chunked rámcov), rekonštruované hlavičky odpovede,
   odhad odoslanej požiadavky; neúspešné požiadavky zvlášť. TLS/TCP réžia ani neprečítané telá chýb sa nerátajú.
@@ -252,6 +256,7 @@ class PoliteHTTP:
                                  technical_max_rps=rate_technical_max_rps)
         # Najkratší povolený odstup (1/hard) musí platiť aj vtedy, keď je menší než pôvodný max_interval.
         self.max_interval = max(self.max_interval, 1.0 / self.rate.hard)
+        self.rate.use_transport_timing()     # latenciu pre regulátor meria transport (dispatch -> hlavičky)
         self.interval = min_interval         # aktuálny (adaptívny) odstup štartov
         explicit = any(v is not None for v in (rate_initial_rps, rate_adaptive_ceiling_rps, rate_hard_max_rps))
         if min_interval > 0 or explicit:     # uložené tempo prežije reštart, ale nikdy nie pod hard strop
@@ -375,6 +380,8 @@ class PoliteHTTP:
             "mb_per_sec_body": round(body / span / 2**20, 4),
             "latency_ms": percentiles(lat),
             "latency_ok_ms": percentiles(s[1] * 1000 for s in samples if s[5] == "ok"),
+            "ttfb_ms": percentiles((s[8] * 1000 for s in samples if s[8] is not None)),
+            "queue_wait_ms": percentiles(s[7] * 1000 for s in samples),
             "by_endpoint": {ep: {"count": len(v), **percentiles((x[1] * 1000 for x in v), (50, 95)),
                                  "bytes_wire": sum(x[2] for x in v), "bytes_body": sum(x[3] for x in v)}
                             for ep, v in sorted(by_ep.items())},
@@ -466,7 +473,7 @@ class PoliteHTTP:
                 self.total += 1
                 self.in_flight += 1
             try:
-                return self._send(send, endpoint, started, kind, demand)
+                return self._send(send, endpoint, started, kind, demand, enqueued=now)
             finally:
                 with self._lock:
                     self.in_flight -= 1
@@ -476,24 +483,38 @@ class PoliteHTTP:
             self.counts[(endpoint, "paused")] += 1
         return Result(False, None, None, "paused", 0.0, now, now)
 
-    def _send(self, send, endpoint: str, started: float, kind: str, demand: bool) -> Result:
+    def _send(self, send, endpoint: str, started: float, kind: str, demand: bool, enqueued: float) -> Result:
+        queue_wait = max(0.0, started - enqueued)     # slot + čakanie na rozpočet; nie latencia zdroja
         try:
             r = send()
         except requests.exceptions.ProxyError as e:
             self._count_traffic(endpoint, None, None, False, 0)
             # Fail-closed: zlyhaná proxy NIKDY nespadne na priame spojenie; prihlasovacie údaje redigujeme.
             return self._fail(endpoint, None, "proxy_error", started,
-                              _proxy.redact_proxy_text(f"{type(e).__name__}: {e}"), kind=kind, demand=demand)
+                              _proxy.redact_proxy_text(f"{type(e).__name__}: {e}"), kind=kind, demand=demand,
+                              timing=(queue_wait, None))
         except requests.Timeout:
             self._count_traffic(endpoint, None, None, False, 0)
-            return self._fail(endpoint, None, "timeout", started, kind=kind, demand=demand)
+            return self._fail(endpoint, None, "timeout", started, kind=kind, demand=demand,
+                              timing=(queue_wait, None))
         except requests.RequestException as e:
             self._count_traffic(endpoint, None, None, False, 0)
             return self._fail(endpoint, None, "connection", started,
-                              _proxy.redact_proxy_text(type(e).__name__), kind=kind, demand=demand)
+                              _proxy.redact_proxy_text(type(e).__name__), kind=kind, demand=demand,
+                              timing=(queue_wait, None))
+        # stream=True (aj interne pri POST): send() sa vráti až po prijatí hlavičiek odpovede, pred čítaním
+        # tela – bez ohľadu na to, či sa telo použije ako JSON alebo text. Latencia zdroja pre regulátor
+        # je dispatch -> hlavičky, nikdy nie prenos/parsovanie tela.
+        headers_at = self.clock()
+        timing = (queue_wait, max(0.0, headers_at - started))
+        # Latenčné učenie len z reálnych úspešných 2xx bez redirect reťazca (zmluva s CDP): chybové
+        # (4xx/5xx/timeout/spojenie) aj presmerované odpovede majú plnú diagnostiku a stavovú spätnú
+        # väzbu (`observe`), ale do latenčných ani frontových vzoriek nepatria.
+        if 200 <= r.status_code < 300 and not getattr(r, "history", None):
+            self.rate.record_transport_timing(timing[0] * 1000.0, timing[1] * 1000.0)
         meter, res = _meter(r), None
         try:
-            res = self._handle(r, endpoint, started, kind, demand)
+            res = self._handle(r, endpoint, started, kind, demand, timing)
             return res
         finally:
             self._count_traffic(endpoint, r, meter, bool(res and res.ok), res.bytes_body if res else 0)
@@ -501,14 +522,14 @@ class PoliteHTTP:
             if close is not None:
                 close()
 
-    def _handle(self, r, endpoint: str, started: float, kind: str, demand: bool) -> Result:
+    def _handle(self, r, endpoint: str, started: float, kind: str, demand: bool, timing) -> Result:
         status = r.status_code
         headers = getattr(r, "headers", None) or {}
         challenge = next((v for k, v in headers.items() if str(k).lower() == "cf-mitigated"), "")
         if isinstance(challenge, str) and challenge.strip().lower() == "challenge":
             finished = self.clock()
             self.last_error = "challenge"
-            self._record(endpoint, "challenge", started, finished, 0, 0, status)
+            self._record(endpoint, "challenge", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "restricted", kind, demand)
             if self._stop_file is not None:
                 self._stop_access("challenge")
@@ -517,12 +538,12 @@ class PoliteHTTP:
                 self._terminal = True
             return Result(False, status, None, "blocked", finished - started, started, finished, challenge=True)
         if status == 200:
-            return self._ok(r, endpoint, started, kind, demand)
+            return self._ok(r, endpoint, started, kind, demand, timing)
         finished = self.clock()
         if status == 404:
             with self._lock:
                 self._fails = 0
-            self._record(endpoint, "not_found", started, finished, 0, 0, status)
+            self._record(endpoint, "not_found", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "other", kind, demand)
             return Result(False, status, None, "not_found", finished - started, started, finished)
         # API s redirects=False legitímne nepresmerováva: 3xx (offline/údržba len pre túto IP) = brána prístupu
@@ -530,14 +551,14 @@ class PoliteHTTP:
         where = f" presmerovanie -> {_where(headers.get('Location'))}" if gate else ""
         if (gate or status in (401, 403, 407, 429)) and self._stop_file is not None:
             self._stop_access(f"HTTP {status}{where}")
-            self._record(endpoint, "blocked", started, finished, 0, 0, status)
+            self._record(endpoint, "blocked", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "restricted", kind, demand)
             return Result(False, status, None, "blocked", finished - started, started, finished)
         if gate or status in (401, 403, 407):  # odmietnutie prístupu = fail closed, žiadne ďalšie pokusy
             self.last_error = f"blocked {status}{where}"
             self.pause_reason = f"HTTP {status}{where} – zastavené"
             self._terminal = True
-            self._record(endpoint, "blocked", started, finished, 0, 0, status)
+            self._record(endpoint, "blocked", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "restricted", kind, demand)
             log.warning("%s %s %s: %s", self.name, self.lane, endpoint, self.pause_reason)
             return Result(False, status, None, "blocked", finished - started, started, finished)
@@ -551,25 +572,26 @@ class PoliteHTTP:
             if wait is None:
                 wait = min(900.0, 30.0 * 2 ** (hits - 1)) * random.uniform(1.0, 1.25)
             self.last_error = f"HTTP {status}"
-            self._record(endpoint, "rate_limited", started, finished, 0, 0, status)
+            self._record(endpoint, "rate_limited", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "transient", kind, demand, retry=retry or 0.0)
             self._sync_rate()
             self._pause(max(wait, 1.0), f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
-                          kind=kind, demand=demand)
+                          kind=kind, demand=demand, timing=timing)
 
-    def _ok(self, r, endpoint: str, started: float, kind: str, demand: bool) -> Result:
+    def _ok(self, r, endpoint: str, started: float, kind: str, demand: bool, timing) -> Result:
         wire = body_len = 0
         if hasattr(r, "iter_content"):
             try:
                 body, wire, body_len = self._read_body(r)
             except requests.RequestException as e:
-                return self._fail(endpoint, 200, "connection", started, type(e).__name__, kind=kind, demand=demand)
+                return self._fail(endpoint, 200, "connection", started, type(e).__name__, kind=kind, demand=demand,
+                                  timing=timing)
             if body is None:
                 finished = self.clock()
                 self.last_error = f"too_large > {self.max_bytes} B"
-                self._record(endpoint, "too_large", started, finished, wire, body_len, 200)
+                self._record(endpoint, "too_large", started, finished, wire, body_len, 200, timing)
                 self.rate.observe(started, "invalid", kind, demand)
                 log.warning("%s %s %s: odpoveď väčšia než %d B – zahodená", self.name, self.lane, endpoint,
                             self.max_bytes)
@@ -578,12 +600,12 @@ class PoliteHTTP:
                 data = json.loads(body)
             except ValueError as e:
                 return self._fail(endpoint, 200, "invalid_json", started, body_hint(r, body, e), wire=wire,
-                                  body=body_len, kind=kind, demand=demand)
+                                  body=body_len, kind=kind, demand=demand, timing=timing)
         else:                                       # injektovaná testovacia session bez streamovania
             try:
                 data = r.json()
             except ValueError:
-                return self._fail(endpoint, 200, "invalid_json", started, kind=kind, demand=demand)
+                return self._fail(endpoint, 200, "invalid_json", started, kind=kind, demand=demand, timing=timing)
         finished = self.clock()
         with self._lock:
             self._fails = self._rate_hits = 0
@@ -594,7 +616,7 @@ class PoliteHTTP:
                 self._ok_streak = 0
                 self.rate.note_interval(1.0 / self.interval, "healthy_recovery")
             self.last_ok_at = finished
-        self._record(endpoint, "ok", started, finished, wire, body_len, 200)
+        self._record(endpoint, "ok", started, finished, wire, body_len, 200, timing)
         self.rate.observe(started, "ok", kind, demand)
         self._sync_rate()
         return Result(True, 200, data, None, finished - started, started, finished, wire, body_len)
@@ -622,15 +644,16 @@ class PoliteHTTP:
             return fallback
 
     def _record(self, endpoint: str, outcome: str, started: float, finished: float, wire: int, body: int,
-                status: int | None) -> None:
+                status: int | None, timing: tuple[float, float | None] = (0.0, None)) -> None:
         with self._lock:
             self.counts[(endpoint, outcome)] += 1
             self.bytes_wire += wire
             self.bytes_body += body
-            self._samples.append((finished, max(0.0, finished - started), wire, body, endpoint, outcome, status))
+            self._samples.append((finished, max(0.0, finished - started), wire, body, endpoint, outcome, status,
+                                  timing[0], timing[1]))
 
     def _fail(self, endpoint: str, status: int | None, error: str, started: float, detail: str = "",
-              wire: int = 0, body: int = 0, *, kind: str, demand: bool) -> Result:
+              wire: int = 0, body: int = 0, *, kind: str, demand: bool, timing: tuple[float, float | None] = (0.0, None)) -> Result:
         finished = self.clock()
         with self._lock:
             self._fails += 1
@@ -638,7 +661,7 @@ class PoliteHTTP:
             if error in ("timeout", "connection", "server_error"):
                 self._slow_down()
         self.last_error = f"{error} {detail}".strip()
-        self._record(endpoint, error, started, finished, wire, body, status)
+        self._record(endpoint, error, started, finished, wire, body, status, timing)
         outcome = "transient" if error in ("timeout", "connection", "server_error") else "invalid"
         self.rate.observe(started, outcome, kind, demand)
         legacy_pause = min(300.0, 5.0 * 2 ** (fails - 5)) * random.uniform(1.0, 1.3) if fails >= 5 else 0.0
