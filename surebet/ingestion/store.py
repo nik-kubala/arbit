@@ -20,7 +20,7 @@ import uuid
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 
-from ..identity import exact_name
+from ..identity import exact_name, participant_parts
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health,
                        bad_markets, batch_problems, fixture_problems, market_confirmed_at)
 
@@ -50,12 +50,12 @@ def identity_index_keys(bookmaker: str, fx: Fixture):
     yield ("start", fx.sport, fx.live, fx.start)
     for side in (fx.home, fx.away):
         if isinstance(side, str):
-            for person in side.split("/"):
+            for person in participant_parts(side, fx.sport):
                 yield ("participant", fx.sport, fx.live, fx.start, exact_name(person))
     for sport, start, home, away, _ in fx.identity_extra_headers:
         yield ("start", sport, fx.live, start)
         for side in (home, away):
-            for person in side.split("/"):
+            for person in participant_parts(side, sport):
                 yield ("participant", sport, fx.live, start, exact_name(person))
     for native_id in fx.participant_ids or ():
         yield ("participant_id", fx.sport, fx.live, fx.start, native_id)

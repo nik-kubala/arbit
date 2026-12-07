@@ -7,6 +7,7 @@ tvrdenia sa nesmú stratiť. Beží offline (dočasný register, žiadna sieť).
 from __future__ import annotations
 
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from . import identity, matcher
@@ -157,6 +158,48 @@ def start_shift_with_shared_anchor_is_not_joined() -> None:
     assert any("identity_anchor_conflict" in d["reasons"] for d in res.decisions)
 
 
+def historical_lens_slash() -> None:
+    # Hlavičky zo snímky 7. 12. 2026: Niké uviedlo ö, nie ø.
+    t = 1796846400.0
+    fortuna = Native("FortunaSK", "ufo:mtch:1ye-00f", "Lens", "B.Glimt", t, None,
+                     league="Liga Majstrov", refs=(("sportradar", "74166082"),))
+    nike = Native("NikeSK", "1017909572", "Lens", "Bodö/Glimt", t, None,
+                  league="Liga majstrov", refs=(("nike-betradar", "74166082"),))
+    res, snap = _resolve((fortuna, nike), ())
+    sig = identity.fixture_evidence(_event(nike), snap)
+    assert sig is not None and [side for side, _ in sig.sides] == [("name", "lens"), ("name", "bodö/glimt")]
+    assert identity.participant_kind(nike.home, nike.away, nike.sport) == "team"
+    assert not _groups(res)  # spoločná kotva nedokazuje skratku B.Glimt
+    assert any("identity_anchor_unverified_names" in d["reasons"] for d in res.decisions)
+
+
+def football_club_orientation() -> None:
+    f = Native("FortunaSK", "club1", "Bodø/Glimt", "Drochtersen/Assel", STALE, None,
+               refs=(("sportradar", "42"),))
+    n = Native("NikeSK", "club2", f.away, f.home, STALE, None, refs=(("nike-betradar", "42"),))
+    for home, away, orientation in ((f.home, f.away, "same"), (f.away, f.home, "swapped")):
+        res, snap = _resolve((f, replace(n, home=home, away=away)), ())
+        group, = (g for g in res.confirmed if len(g.members) == 2)
+        assert group.orient == {f.id: "same", n.id: orientation}
+        assert matcher.verify_event_group(group, snap)
+    # Poradie častí mena klubu nie je zameniteľné ako poradie hráčov.
+    res, _ = _resolve((f, replace(n, away="Glimt/Bodø")), ())
+    assert not _groups(res)
+
+
+def doubles_partner_identity() -> None:
+    for sport in ("tennis", "tabletennis", "badminton"):
+        f = Native("FortunaSK", "db1", "Novak / Dvorak", "Perez / Diaz", STALE, None,
+                   sport=sport, refs=(("sportradar", "42"),))
+        n = Native("NikeSK", "db2", "Diaz / Perez", "Dvorak / Novak", STALE, None,
+                   sport=sport, refs=(("nike-betradar", "42"),))
+        res, _ = _resolve((f, n), ())
+        group, = (g for g in res.confirmed if len(g.members) == 2)
+        assert group.orient[n.id] == "swapped", sport
+        res, _ = _resolve((f, replace(n, away="Dvorak / Klein")), ())
+        assert not _groups(res), sport
+
+
 def swap_sides_swaps_participant_ids() -> None:
     ev = Event("B:1", "soccer", "L", "Alpha", "Beta", datetime_now(), participant_ids=("id-home", "id-away"))
     matcher._swap_sides(ev)
@@ -176,6 +219,9 @@ def run() -> None:
     blank_member_ref_conflict_blocks()
     candidate_names_are_complete_inverse()
     start_shift_with_shared_anchor_is_not_joined()
+    historical_lens_slash()
+    football_club_orientation()
+    doubles_partner_identity()
     swap_sides_swaps_participant_ids()
     print("identity resolver tests: partial cohort, explicit conflicts, candidate names OK")
 

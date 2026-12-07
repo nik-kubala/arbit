@@ -6,6 +6,8 @@ Scanner a Inspector zbierajú natívnu ponuku bez nového filtra zberu. Publikuj
 
 `identity.fixture_evidence` spája presný šport, fázu, čas a dvojicu účastníkov vrátane triedy tímu. Smer `same`/`swapped` vyplýva z poradia identít, nie z kurzu či podobnosti. Pri dvojiciach sa porovnávajú obaja hráči na každej strane. Normalizácia mena zachováva interpunkciu, diakritiku a označenie družstva. Skratky a transliterácie, ktoré sa takto nezhodujú, vyžadujú overenú väzbu. Rovnaký čas alebo súťaž samy osebe nestačia.
 
+Vo futbale (`soccer`) je `Bodø/Glimt` jeden účastník. Lomka aj poradie častí mena zostávajú v podpise a v indexe hlavičiek na kontrolu konfliktov. Nejde o alias: pri vypnutom `anchor_bridge` samotné spoločné Sportradar ID nepotvrdí odlišný zápis `B.Glimt`. Pri tenisovej, stolnotenisovej a bedmintonovej štvorhre lomka naďalej oddeľuje partnerov; ich poradie v dvojici nerozhoduje.
+
 Skupina potrebuje jeden spoločný dôkaz pre všetkých členov:
 
 - Dôveryhodná externá kotva a zhodné identity oboch účastníkov. Pri kotve možno použiť aj presné natívne mená, ak sa zhodujú na oboch stranách. Zabudovaný Sportradar platí len pre zdokumentované prúdy FortunaSK a Tipos; ďalšie menné priestory alebo jednotlivé prepojenia patria do registra.

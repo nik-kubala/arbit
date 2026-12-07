@@ -160,6 +160,30 @@ def _guard_publish_path():
         main._ANOMALY_RECHECK.clear()
 
 
+def _failed_exact_refresh():
+    """20-sekundový kurz ešte spĺňa publikačné maximum, ale po chýbajúcom výbere nie je overený."""
+    from types import SimpleNamespace
+    from .ingestion.refresh import RefreshResult, STATUS_ERROR
+
+    _, evidence, _, _, sb = _case(_duo())
+    _age_quotes(sb, 20.0, book="AlphaSK")
+    assert publication.validate(sb, evidence, NOW, policy=_fresh_policy()) is None
+    requests = []
+
+    def missing(req):
+        requests.append(req)
+        return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+                             STATUS_ERROR, error="selection_not_offered")
+
+    runner = SimpleNamespace(refresh=missing, adapter=SimpleNamespace(boost=lambda ids: None))
+    with patch.object(config, "BOOKMAKERS", ("AlphaSK",)), patch.object(config, "INGEST_VERIFY_AGE_SEC", 120), \
+            patch.object(runtime, "find", side_effect=lambda book: runner if book == "AlphaSK" else None), \
+            patch.object(main, "_INGEST_VERIFY_COOLDOWN", {}), patch("time.time", return_value=NOW):
+        result = main._verify_ingest([sb], lambda: [sb])
+    assert len(requests) == 1 and requests[0].selection_ids == ("AlphaSK-home",)
+    assert result == [], "po zamietnutí presného výberu sa vrátil starý kandidát"
+
+
 def _telegram_actionable():
     """Akčná revalidácia Telegram tlačidiel používa tú istú politiku aj pamäť revalidácií scannera."""
     from . import telegram_calc
@@ -214,6 +238,7 @@ def run() -> None:
     _validate_default_policy()
     _validate_roi_recheck()
     _guard_publish_path()
+    _failed_exact_refresh()
     _telegram_actionable()
 
 
