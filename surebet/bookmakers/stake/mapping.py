@@ -4,9 +4,12 @@ význam len tam, kde je doložený legacy tabuľkou (NEOVERENÉ u stávkovky).
 Vstup = natívny wire tvar zberača `tools/bet365-cdp/stake.mjs` (`native=true`): sledované GraphQL
 objekty zápasu `{id, slug, name, status, data{__typename,startTime,isOutright,teams,competitors},
 group:[{name, templates:[{extId,name,markets:[{extId,status,specifiers,outcomes:[{extId,name,odds,active}]}]}]}]}`.
-Identita je bezstratová natívna: zápas = číselné `id` (slug je len referencia, obsahuje kickoff ms a mení
-sa pri preložení), trh = natívne `extId` inštancie (inak kompozit šablóna+špecifikátory), výber =
-natívne `extId` výberu (inak natívne meno). Mená šablón, trhov a výberov sa zachovávajú v `extra`.
+Identita je bezstratová natívna: zápas = natívne `id` (naživo opaque UUID, pozorované 7. 12. 2026;
+slug je len referencia, obsahuje kickoff ms a mení sa pri preložení), súťaž = natívne `tournament.id`
+v scope zdroja (rovnako opaque UUID; slugová cesta je navigačný dôkaz v `extra["tournament_path"]`),
+trh = natívne `extId` inštancie (inak kompozit šablóna+špecifikátory), výber = natívne `extId` výberu
+(inak natívne meno). Mená šablón, trhov a výberov sa zachovávajú v `extra`.
+Účastníci nemajú natívne ID v žiadnom doloženom tvare odpovede – držia sa mená s qualifier orientáciou.
 
 Dôkaz klasifikácie: legacy provider `surebet/providers/stake.py` (`market_of`, tabuľky rolí) – ten istý
 Betradar význam čísel šablón a výberov. Vlastné pravidlá vyhodnotenia stake.com sú **NEOVERENÉ**;
@@ -423,10 +426,17 @@ def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *
     tour = tournament if isinstance(tournament, Mapping) else {}
     cat = tour.get("category") if isinstance(tour.get("category"), Mapping) else {}
     competition = " ".join(x for x in (str(cat.get("name") or ""), str(tour.get("name") or "")) if x).strip() or path
+    # Súťažná identita v scope zdroja = natívne id turnaja (opaque UUID; zlučovanie stránkových
+    # odpovedí kľúčom t.id v dvoch nezávislých zberačoch M/A koroboruje konzistenciu v rámci
+    # inventára, nie dlhodobú stabilitu – pozri INTEGRATION.md „Identita“). Slugová cesta je
+    # navigačný údaj pre dotaz aj Level 1 odkaz, nie identita: bez natívneho id ostáva competition_id
+    # prázdne a nič sa neodvodzuje z textu cesty (žiadne miešanie menných priestorov v registri).
+    tour_id = ext_id(tour.get("id"))
     extra: dict[str, Any] = {
         "orientation": orientation,
         "native_status": str(fx_raw.get("status") or ""),
         "native_name": str(fx_raw.get("name") or ""),
+        "tournament_path": path,
     }
     outright = data.get("isOutright") is True or data.get("__typename") != "SportFixtureDataMatch"
     if outright:
@@ -445,7 +455,8 @@ def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *
     refs = {"stake-slug": slug} if slug else {}
     return Fixture(id=fid, name=str(fx_raw.get("name") or f"{home} - {away}"), sport_raw=sport,
                    confirmed_at=confirmed_at, max_age=max_age, sport=scanner, competition=competition,
-                   competition_id=path, home=home or None, away=away or None, start=start, live=live,
+                   competition_id=str(tour_id) if tour_id is not None else None,
+                   home=home or None, away=away or None, start=start, live=live,
                    status=status, complete=False, observed_at=confirmed_at, refs=refs,
                    url=event_url(sport, path, slug) if slug else None,
                    identity_conflict=outright or orientation == "positional", extra=extra)

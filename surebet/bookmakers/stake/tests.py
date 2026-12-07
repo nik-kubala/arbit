@@ -209,21 +209,113 @@ def test_volleyball_units_and_periods():
 
 # ---------------------------------------------------------------------- natívna identita a dôkazy
 def test_fixture_identity_is_native_and_lossless():
-    """Identita zápasu = natívne číselné id; slug v refs, deeplink Level 1, tímy podľa qualifier,
-    natívne mená súťaže/turnaja, štart v sekundách."""
+    """Identita zápasu = natívne id (opaque; v syntetickom zázname číselné, naživo UUID); slug v refs,
+    deeplink Level 1, tímy podľa qualifier, natívne mená súťaže/turnaja, štart v sekundách."""
     fx = prematch_fixture(skip_detail=True)
     assert fx.id == AB
     assert fx.refs.get("stake-slug") == "1795542300000-alpha-beta"
     assert fx.home == "Alpha FC" and fx.away == "Beta FC"
     assert fx.start == 1795542300.0
     assert fx.sport_raw == "soccer" and fx.sport == "soccer"
-    assert fx.competition_id == "england/premier-league"
+    # Natívne id turnaja je súťažná identita v scope zdroja (opaque; tu synteticky číselné);
+    # slugová cesta je len navigačný údaj, nie identita.
+    assert fx.competition_id == "501"
     assert "Premier League" in fx.competition
     assert fx.url == "https://stake.com/sports/soccer/england/premier-league/1795542300000-alpha-beta"
     ok, why = __import__("surebet.ingestion.deeplink", fromlist=["validate_bookmaker_url"]
                          ).validate_bookmaker_url(fx.url, mapping.ALLOWED_DOMAINS)
     assert ok, why
     assert fx.extra.get("tournament_id") == "501" or fx.extra.get("tournament", {}).get("id") in (501, "501")
+
+
+def test_competition_id_is_scoped_tournament_id_not_slug_path():
+    """Pre každý turnaj so záznamom: competition_id = natívne tournament.id (rovnaký tvar vo všetkých
+    vrstvách – light, full, detail), cesta zostáva navigačným dôkazom v extra. Tvar je opaque:
+    v syntetickom zázname číselný, naživo UUID – test viaže len presnosť, nie abecedu."""
+    want = {}
+    for item in items():
+        data = item.get("data") or {}
+        tid = (data.get("tournament") or {}).get("id")
+        for row in data.get("fx") or []:
+            if isinstance(row, dict) and row.get("id") is not None:
+                want[str(row["id"])] = str(tid) if tid is not None else None
+    src = CaptureSource(clock=lambda: DETAIL_AT)
+    _feed(src, *items())
+    got = _fixtures(src)
+    assert set(got) == set(want)
+    for fid, tid in want.items():
+        fx = got[fid]
+        assert fx.competition_id == tid, (fid, fx.competition_id)
+        assert fx.extra.get("tournament_path") == fx.url.split("/sports/", 1)[1].split("/", 1)[1].rsplit("/", 1)[0]
+
+
+def test_competition_id_is_none_without_tournament_id():
+    """Bez natívneho tournament.id sa competition_id nevymýšľa zo slug cesty – žiadne miešanie
+    menných priestorov v scoped registri; navigácia ostáva len v extra."""
+    item = _item(light=False, detail=False, fid=AB)
+    (item["data"].get("tournament") or {}).pop("id", None)
+    src = CaptureSource(clock=lambda: FULL_AT)
+    _feed(src, item)
+    fx = _fixtures(src)[AB]
+    assert fx.competition_id is None
+    assert fx.extra.get("tournament_path") == "england/premier-league"
+
+
+def test_tournament_id_numeric_string_normalizes_to_same_key():
+    """Textové číselné tournament.id z wire sa znormalizuje na rovnaký kľúč ako číslo (jedna identita)."""
+    item = _item(light=False, detail=False, fid=AB)
+    item["data"]["tournament"]["id"] = "501"
+    src = CaptureSource(clock=lambda: FULL_AT)
+    _feed(src, item)
+    assert _fixtures(src)[AB].competition_id == "501"
+
+
+def test_opaque_uuid_identity_roundtrips_export_and_scoped_evidence():
+    """Produkčný tvar identity je opaque UUID (pozorované 7. 12. 2026, 704/704 zápasov): natívne id
+    zápasu aj turnaja prežije accept -> batch -> wire -> export do natívneho Eventu so scoped
+    zdrojom bezo zmeny. Žiadna číslica sa nepredpokladá ani sa text nenormalizuje."""
+    f_uuid = "e7aaddcc-9d96-43ea-8a7c-ed7af6594fee"
+    t_uuid = "656ef645-5872-4645-ae8c-001d74d9ce58"
+    item = _item(light=False, detail=False, fid=AB)
+    item["data"]["tournament"]["id"] = t_uuid
+    seen = []
+    for row in item["data"]["fx"]:
+        if isinstance(row, dict) and str(row.get("id")) == AB:
+            row["id"] = f_uuid
+            seen.append(True)
+    assert seen, "záznam bez zápasu AB"
+    src = CaptureSource(clock=lambda: FULL_AT)
+    _feed(src, item)
+    from ...ingestion.contract import from_json, to_json
+    from ...ingestion.store import identity_index_keys
+    (batch,) = src.collect()
+    assert batch.kind == "snapshot"
+    fx, = [f for f in batch.fixtures if f.id == f_uuid]
+    assert fx.competition_id == t_uuid and fx.extra.get("tournament_id") == t_uuid
+    assert fx.refs.get("stake-slug") and f_uuid not in fx.refs.get("stake-slug")
+
+    back = from_json(to_json(batch))
+    out, = [f for f in back.fixtures if f.id == f_uuid]
+    assert out.competition_id == t_uuid
+    assert ("native", INFO.bookmaker, f_uuid) in set(identity_index_keys(INFO.bookmaker, out))
+
+    event = bridge.native_event(out, INFO.bookmaker, SOURCE)
+    assert event is not None
+    assert event.id == f"{INFO.bookmaker}:{f_uuid}"
+    assert event.competition_id == t_uuid
+    assert event.identity_source == (INFO.bookmaker, SOURCE)
+    # Matcher kľúčuje súťažné dôkazy pod zdrojom: „kniha/competition_id“ – UUID je lokálne pre Stake,
+    # nikdy sa neporovnáva ako globálne ID inej knihy.
+    from ... import matcher as _matcher
+    assert _matcher._comp_key(event) == f"{INFO.bookmaker}/{t_uuid}"
+
+
+def test_participant_ids_stay_empty_without_native_proof():
+    """Wire (všetky doložené dotazy) nesie účastníkov len ako meno + qualifier; natívne ID účastníka
+    neexistuje v žiadnom dôkaze, preto adaptér participant_ids nevypĺňa a podľa mien sa len kandiduje."""
+    for fid in (AB, NHL, TEN):
+        fx = prematch_fixture(fid, skip_detail=True)
+        assert fx.participant_ids is None
 
 
 def test_market_and_selection_identity_is_native():
@@ -751,7 +843,8 @@ def test_native_http_date_kickoff():
 
 
 def test_remote_adapter_roundtrip_via_wire():
-    """Dávky prejdú `wire.respond` a /odds/v1 ich vráti tak, ako ich prečíta RemoteAdapter."""
+    """Dávky prejdú `wire.respond` a /odds/v1 ich vráti tak, ako ich prečíta RemoteAdapter. Identita
+    (natívne id zápasu, scoped id súťaže, prázdne participant_ids) prežije serializáciu."""
     src = CaptureSource(clock=lambda: DETAIL_AT)
     _feed(src, *items())
     batches = src.collect()
@@ -762,6 +855,11 @@ def test_remote_adapter_roundtrip_via_wire():
         blob = to_json(batches[0])
         back = from_json(blob)
         assert [f.id for f in back.fixtures] == [f.id for f in batches[0].fixtures]
+        # Opaque identita (číslo v zázname, UUID naživo): prežije serializáciu bajtovo presne,
+        # žiadny tvar sa nepredpokladá.
+        assert {f.id: f.competition_id for f in back.fixtures} == \
+            {f.id: f.competition_id for f in batches[0].fixtures}
+        assert all(f.participant_ids is None for f in back.fixtures)
     else:
         assert resp
 
