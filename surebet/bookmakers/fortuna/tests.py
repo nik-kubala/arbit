@@ -1579,11 +1579,11 @@ def test_verify_before_alert():
         fresh = compute()
         assert main._verify_ingest(fresh, compute) == fresh and engine.refreshed == []
         assert engine.boosted == [{FID}]
-        # kurzy predsa len staré a request zlyhal: surebety ostávajú (odoslanie zablokuje INGEST_MAX_SEND_AGE_SEC)
+        # Zamietnutý povinný refresh sa nesmie prepočítať späť na tip zo starých kurzov.
         stale()
         cross = next(sb for sb in compute() if sb.market == "crossot_home")
         out = main._verify_ingest([cross], compute)      # prepočet vráti aj iné tipy zápasu (napr. pokrytie osi)
-        assert [sb for sb in out if sb.market == "crossot_home"] == [cross] and engine.refreshed == [FID]
+        assert not any(sb.market == "crossot_home" for sb in out) and engine.refreshed == [FID]
         # čerstvé trhy: víťaz do rozhodnutia už nie je v ponuke -> starý kurz zmizne aj surebet
         t = time.time()
         fresh_view = hockey_view(t, at=t)              # čerstvé trhy bez „víťaza do rozhodnutia“ (0w-0d)

@@ -274,5 +274,5 @@ Zostáva mimo tejto práce (zoradené podľa prínosu):
    `python -m surebet.ingestion status` s validačným dashboardom.
 2. Dôkazy pravidiel vyhodnotenia pre ďalšie typy trhov (futbal: počet gólov, handicap, dvojitá šanca …) –
    postup je v `.omp/skills/bookmaker-integration/references/semantics.md`; každé pravidlo potrebuje dôkaz.
-3. `POST /odds/v1/refresh`, aby aj vzdialený zber vedel overiť zápas pred odoslaním.
+3. Vzdialené overenie už používa `POST /odds/v1/refresh`. Scanner rozlišuje zdroj, zápas, trh a výber. Keď povinná kontrola konkrétnej nohy zlyhá alebo na ňu neostane rozpočet, neprejde ani prepočítaný tip s touto nohou. Samotný vek do 30 s ani potvrdenie susedného výberu nenahrádzajú výsledok kontroly. Úspešná odpoveď musí mať otvorený trh, cenu požadovaného výberu a dôveryhodné potvrdenie od začiatku požiadavky; prepočet používa aktuálne kurzy z OddsStore.
 4. Migrácia ostatných zdrojov (PulseScore, rozšírenie pre Niké/DOXXbet/Bet365) na adaptéry – každá samostatne.
