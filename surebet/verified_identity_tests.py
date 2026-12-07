@@ -220,7 +220,7 @@ def _participant_bindings(natives):
     bindings = set()
     for n in natives:
         for observed, canonical in zip((n.home, n.away), n.keys()):
-            names = observed.split("/")
+            names = observed.split("/") if n.sport != "soccer" else [observed]
             if len(names) == 2:
                 people = (_exact(name) for name in names)
                 bindings.update(Binding("participant", n.book, n.source, n.sport, p, p) for p in people)

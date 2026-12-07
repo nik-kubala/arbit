@@ -198,10 +198,17 @@ def squad_strict_compatible(left: SquadClass, right: SquadClass, *, kind: str = 
 _PAIR_MARK = "/"
 
 
+def participant_parts(name: str, sport: str) -> tuple[str, ...]:
+    """Vo futbale patrí lomka klubu. Prázdne časti dvojíc nechávame na validáciu."""
+    if sport == "soccer" or _PAIR_MARK not in name:
+        return (name,)
+    return tuple(name.split(_PAIR_MARK))
+
+
 @lru_cache(maxsize=100_000)
 def participant_kind(home: str, away: str, sport: str) -> str:
     """team / pair / person (druh účastníka podľa zápisu a športu); čistá funkcia -> cache."""
-    if _PAIR_MARK in home or _PAIR_MARK in away:
+    if len(participant_parts(home, sport)) > 1 or len(participant_parts(away, sport)) > 1:
         return "pair"
     # tenis/stolný tenis sú osoby: stačí jedna strana v tvare osoby („Willwerth B.“ vs
     # „De Carvalho Cardoso Alves M.“ – 4 slová), inak by sa iniciála „B.“ čítala ako B-tím
@@ -438,10 +445,10 @@ def _derive_fixture(lookup, scope, sport, live, start, home_name, away_name, lea
         return ("mapped", canonical) if canonical else ("name", key)
 
     def side(name):
-        if "/" not in name:
+        parts = participant_parts(name, sport)
+        if len(parts) == 1:
             return person(name)
-        parts = split_doubles(name)
-        if len(parts) != 2 or name.count("/") != 1:
+        if len(parts) != 2:
             return ()
         a, b = map(person, parts)
         return ("pair", *sorted((a, b))) if a and b and a != b else ()

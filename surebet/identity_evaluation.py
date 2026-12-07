@@ -210,10 +210,7 @@ def _gap(ev: Event, snap) -> str:
         return "ok"
     checks = []
     for name in (ev.home, ev.away):
-        if "/" in name:
-            checks.extend(identity.split_doubles(name))
-        else:
-            checks.append(name)
+        checks.extend(identity.participant_parts(name, ev.sport))
     checks.append(ev.competition_id or "name:" + _exact(ev.league))
     for kind, native in (("participant", _exact(x)) for x in checks[:-1]):
         record = snap.lookup(kind, book, source, ev.sport, native)

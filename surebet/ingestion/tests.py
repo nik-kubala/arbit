@@ -444,7 +444,7 @@ def test_store_identity_candidates_include_stale_header() -> None:
 def test_participant_shortlist_keeps_mirrors_anchors_and_doubles():
     now = 1000.0
     store = OddsStore(lambda: now, identity_index=True)
-    base = replace(fix("wanted", [], now), home="García / Vlk", away="Acosta / Klein")
+    base = replace(fix("wanted", [], now), sport="tennis", home="García / Vlk", away="Acosta / Klein")
     mirror = replace(base, id="mirror", home="Other", away="Teams", start=base.start + 30)
     clash = replace(mirror, id="clash", refs={"feed": "conflicting-id"})
     other = replace(mirror, id="irrelevant", start=base.start)
@@ -458,6 +458,20 @@ def test_participant_shortlist_keeps_mirrors_anchors_and_doubles():
     updated = replace(other, away="Garcia / Wall")
     assert store.apply(delta(now, 2, 1, [updated, replace(base, home="Other / Vlk")])).status == APPLIED
     assert ids() == {"irrelevant", "clash", "mirror"}
+
+
+def test_football_shortlist_preserves_club_in_both_headers():
+    now = 1000.0
+    store = OddsStore(lambda: now, identity_index=True)
+    club = replace(fix("club", [], now), home="Bodø/Glimt", away="Lens")
+    other = replace(club, id="other", home="Lille", away="Metz",
+                    identity_extra_headers=(("soccer", club.start, "Lens", "Bodø/Glimt", ""),))
+    assert store.apply(snap([club, other], now)).status == APPLIED
+    def candidates(name):
+        return {fx.id for _, _, fx in store.identity_candidates("soccer", False, club.start, (), now,
+                                                                 names={("participant", name)})}
+    assert candidates("bodø/glimt") == {"club", "other"}
+    assert not candidates("glimt")
 
 
 def test_store_export_readd_breaks_continuity() -> None:
