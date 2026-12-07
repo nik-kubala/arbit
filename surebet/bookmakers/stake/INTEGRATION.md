@@ -50,6 +50,12 @@ Dotazy sa v tejto zmene **nerozšírili**: žiadne ďalšie identifikačné pole
 
 V `bookmakers.stake` centrálneho súboru `SUREBET_BOOKMAKERS_CONFIG`: `enabled:false`, `mode:"cdp"`, `desired_max_rps:10`, `workers:2`, `freshness.prematch_policy_mode:"unified_300s"`. V produkčnom základe `d92c231` je povolené aj technické maximum **10 HTTP/s**. Naposledy uložené adaptívne tempo/strop bolo **1/1**, nie skutočné tempo vypnutého procesu. Kandidátske TTL 300 s nemení podmienky publikovania. Vlastný `proxy` zo spoločného registra sa uplatňuje iba na Stake, tajomstvá odkazom `credentials_ref`. Overenie bez internetu: `python -m surebet.bookmakers.stake.tests`, `python -m surebet.cdp_gateway.tests`, `python -m surebet.ingestion evidence stake`.
 
+### Ako čítať čerstvosť
+
+Discovery hľadá turnaje; nepotvrdzuje tým ich trhy. Prechod turnaja môže jednou odpoveďou potvrdiť viac zápasov, ale vždy len skutočne vrátené trhy. Ak je turnaj splatný, posledný prechod mal jednu stránku a obsahuje viac zápasov, plánovač použije prechod namiesto rýchleho detailu jedného zápasu. Výslovná požiadavka Scanneru na konkrétny výber má naďalej vlastné overenie. Neúspešný prvý list má prestávku 5 až 60 s; nejde o nové potvrdenie.
+
+Pri nedostatku rozpočtu rozhoduje aj počet naposledy vrátených otvorených trhov s použiteľným kurzom na stránku. Je to pomocný odhad, nie filter ponuky: zostáva rotácia športov, rezerva pre pozadie aj priorita zhody s inými zdrojmi. Hodnotiť počet rôznych zápasov a trhov potvrdených za posledných 300 s aj podiel do 30 s; samotný počet požiadaviek, rýchlosť prehľadávania katalógu ani jedno úspešné meranie na archíve nedokazujú lepšiu produkčnú čerstvosť.
+
 ## Ladenie
 
 V Inspectore rozlišovať natívne/klasifikované/použiteľné trhy, vek potvrdení, kurzové operácie verzus ostatné HTTP a WS, stav vlastníka verzus požadovaný stav brány. `disabled` sám nedokazuje STOP. Generácia uploadu musí zodpovedať grantu; stará alebo neprítomná generácia neobnoví ponuku.
