@@ -217,12 +217,6 @@ class Fixtures:
 
 PAGE = ("<!doctype html><html><head><meta charset=\"utf-8\"><title>{host}</title></head><body>"
         "<h1>{host}</h1><div id=\"app\">e2e mock</div>{script}</body></html>")
-# Stránka Synottipu (systém Tipos/Etipos): zberač číta kľúč relácie z TEJTO požiadavky stránky, nie z vlastných.
-SYN_SCRIPT = ("<script>fetch('/WebServices/Api/SportsBettingService.svc/GetWebStandardEvents',"
-              "{method:'POST',headers:{'Content-Type':'application/json'},"
-              "body:JSON.stringify({LanguageID:17,Token:'E2EMOCKTOKEN0123456789',CategoryID:'28',"
-              "From:'/Date(1+0100)/',To:'/Date(1+0100)/',Top:50,Skip:0,IncludeLiveCategories:false})})"
-              ".then(r=>r.text()).catch(()=>{});</script>")
 
 
 class MockHandler(BaseHTTPRequestHandler):
@@ -343,6 +337,8 @@ class MockServer(ThreadingHTTPServer):
                 return (200, "application/json", fx.doxx_detail) if fx.doxx_detail else (404, "application/json", {})
             return (200, "text/html", PAGE.format(host=host, script=""))
         if host.endswith("synottip.sk") or host.endswith("etipos.sk"):
+            if path == "/WebServices/ApiSession/SportsBettingSessionService.svc/GetLiveInitData":
+                return (200, "application/json", {"Result": 1, "Token": "E2EMOCKTOKEN0123456789"})
             if path.endswith("GetWebStandardEvents"):
                 cat = ""
                 try:
@@ -357,7 +353,7 @@ class MockServer(ThreadingHTTPServer):
             if path.endswith("GetWebStandardCategories"):
                 # SYNTETICKÝ katalóg (schéma app.min.js): športy = kategórie zoznamov z fixtures, každý s jednou podkategóriou
                 return (200, "application/json", {"Result": 1, "ReturnValue": _syn_catalogue(sorted(fx.syn_events))})
-            return (200, "text/html", PAGE.format(host=host, script=SYN_SCRIPT))
+            return (200, "text/html", PAGE.format(host=host, script=""))
         if host.endswith("tipsport.sk") or host.endswith("chance.sk"):
             if path.startswith("/rest/offer/v2/offer"):
                 return (200, "application/json", _tipsport_body(fx.tp_list)) if fx.tp_list else (404, "application/json", {})
