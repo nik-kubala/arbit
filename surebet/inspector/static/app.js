@@ -2291,6 +2291,23 @@ function renderArbStatus() {
 // ExactVerification Lane.view: confirmed+guarantee_safe -> opp.allocation (+ legs quote_age_sec);
 // inak preliminary_allocation = rovnaký tvar z kandidátnych cien, preliminary:true, NIKDY akčná.
 // Jediný tvar výstupu (bez fallbackov): confirmed alokácia, alebo preliminary, alebo nič.
+function isEstimatedRv(o) { return !!(o && o.revalidation && o.revalidation.status === "estimated"); }
+function estimatedRvAllocs(o, alloc) {
+  // Repriced (odhadnuté) vklady smie UI ukázať len ako podmienené: preliminary
+  // alokácia pri presnej zhode nôh (stávkovka/zápas/trh/výber/cena) zobrazeného
+  // riadku. Server presnú zhodu už vynucuje (Lane.view); UI ju kontroluje znova,
+  // lebo inak by stará odhadnutá alokácia po zmene ceny vyzerala aktuálne.
+  if (!isEstimatedRv(o) || !alloc || alloc.valid !== true || alloc.preliminary !== true
+      || alloc.guarantee_safe === true || (alloc.payout_basis || "") === "legs_only"
+      || !Array.isArray(alloc.legs) || !Array.isArray(o.legs)) return false;
+  if (alloc.legs.length !== o.legs.length) return false;
+  return o.legs.every((leg) => alloc.legs.some((x) =>
+    String(x.bookmaker) === String(leg.bookmaker)
+    && String(x.fixture ?? x.fixture_id ?? "") === String(leg.fixture ?? leg.fixture_id ?? "")
+    && String(x.market_id) === String(leg.market_id)
+    && String(x.selection_id) === String(leg.selection_id)
+    && (+x.price) === (+leg.price)));
+}
 function oppAllocation(o) {
   if (!o) return null;
   if ("allocation" in o) return o.allocation || o.preliminary_allocation || null;
@@ -2430,7 +2447,9 @@ function oppCard(o, a, n, opened) {
   const actionUntil = actionableUntilOf(o);
   const actionExpired = o.actionable === true && !(actionUntil !== null && actionUntil > n);
   const prelimBlocked = o.state !== "active" || !a.running || expiredEarly || actionExpired || rvStatus === "invalidated" || settStatusEarly === "incompatible";
-  const prelim = !genuineLive && !prelimBlocked && isPrelimAlloc(o, alloc) && !!nums && o.allocation !== alloc;
+  const estimated = rvStatus === "estimated";
+  const estimatedAlloc = estimated && estimatedRvAllocs(o, alloc);
+  const prelim = !genuineLive && !prelimBlocked && isPrelimAlloc(o, alloc) && !!nums && o.allocation !== alloc && (!estimated || estimatedAlloc);
   const guaranteedAlloc = ((rvStatus === "confirmed" || genuineLive) && !!nums && nums.guaranteed);
   const confirmedUnguaranteed = (rvStatus === "confirmed" && o.actionable === true && actionLive(o, n) && !!nums && !nums.guaranteed && !prelimBlocked);
   const actionable = verified && o.actionable && !prov && guaranteedAlloc && nums.valid && actionLive(o, n);
@@ -2463,6 +2482,8 @@ function oppCard(o, a, n, opened) {
       ? `<span class="tag bad" title="Platnosť vypršala alebo bola zneplatnená – bez akcie, len záznam.">expirovaná</span>`
       : isLive
         ? (rvStatus === "confirmed" ? (actionLive(o, n) ? `<span class="tag ok" title="Manuálne overenie pre LIVE sa neponúka; stav nižšie je posledné potvrdenie servera.">potvrdená</span>` : `<span class="tag stale" title="Akčná platnosť vypršala alebo chýba – bez akcií.">potvrdenie zamietnuté</span>`) : rvStatus === "invalidated" ? `<span class="tag bad" title="Revalidácia neprešla: ${esc(rv.reason || "invalidated")}">zneplatnená</span>` : "")
+        : estimated
+          ? `<span class="tag warn" title="Odhad z čerstvých cien bez potvrdenia garancie – zisk je odhad, nie potvrdený.">${estimatedAlloc ? "odhad · podmienené" : "odhad"}${rv.estimated_profit != null ? ` (${Number(rv.estimated_profit).toFixed(2)} % odhad)` : ""}</span>`
         : rvStatus === "confirmed"
         ? (actionLive(o, n) ? `<span class="tag ok" title="Čerstvo overené kurzy (${esc(rv.reason || "confirmed")})">potvrdená${rv.confirmed_profit != null ? ` (${Number(rv.confirmed_profit).toFixed(2)} %)` : ""}</span>` : `<span class="tag stale" title="Server nepotvrdil akčnosť (dôkaz zamietnutý) – bez garancie a bez akcií.">potvrdenie zamietnuté</span>`)
         : rvStatus === "refreshing"
@@ -2479,9 +2500,9 @@ function oppCard(o, a, n, opened) {
   const displayProfit = ((guaranteedAlloc || confirmedUnguaranteed) && nums.roi !== null) ? nums.roi
     : (guaranteedAlloc && rv.confirmed_profit != null ? rv.confirmed_profit : (prelim && nums.roi !== null ? nums.roi : o.profit));
   const ROUND_LABEL = { as_allocated: "bez prepočtu zaokrúhlenia", cents_recomputed: "prepočítané na centy", step_rounding_recomputed: "zaokrúhlené na krok vkladu" };
-  const prelimNote = prelim ? `<span class="tag stale" title="Podmienená allokácia z aktuálnych kandidátnych cien. Nie je potvrdená revalidáciou – pred stávkou over kurzy. Bez garancie.">podmienené vklady · bez garancie</span>` : "";
+  const prelimNote = prelim ? `<span class="tag stale" title="${estimated ? "Odhadnuté vklady z čerstvých (repriced) cien – nie sú potvrdené revalidáciou ani kryté garanciou. Pred stávkou over kurzy." : "Podmienená allokácia z aktuálnych kandidátnych cien. Nie je potvrdená revalidáciou – pred stávkou over kurzy. Bez garancie."}">${estimated ? "odhadnuté vklady · bez garancie" : "podmienené vklady · bez garancie"}</span>` : "";
   const allocSummary = showStakes && nums ? `<div class="alloc-line">
-      <span>${prelim ? "podmienený vklad spolu" : "vklad spolu"} <b>${fmtMoney(nums.total)}</b></span>
+      <span>${prelim ? (estimated ? "odhadnutý vklad spolu" : "podmienený vklad spolu") : "vklad spolu"} <b>${fmtMoney(nums.total)}</b></span>
       <span>najhoršia výplata <b>${fmtMoney(nums.worstPayout)}</b></span>
       <span>zisk <b>${fmtMoney(nums.worstProfit)}</b> (ROI ${fmtN2(nums.roi)} %)</span>
       ${nums.theoreticalPct !== null ? `<span>teoreticky ${fmtN2(nums.theoreticalPct)} %</span>` : ""}
@@ -2519,7 +2540,7 @@ function oppCard(o, a, n, opened) {
       <td class="num mono">${payout !== null ? fmtMoney(payout) : "–"}</td>
       <td class="mono">${age}</td><td>${legAction}</td></tr>`;
   }).join("");
-  const prelimFoot = prelim ? `<div class="note" style="padding:0 14px 6px">* Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie.</div>` : "";
+  const prelimFoot = prelim ? `<div class="note" style="padding:0 14px 6px">* ${estimated ? "Odhadnutý vklad – vypočítaný z čerstvých (repriced) kurzov pri presnej zhode nôh, nepotvrdený revalidáciou. Bez garancie." : "Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie."}</div>` : "";
   const proofUntil = actionable ? Math.min(Number(o.identity_valid_until), actionUntil) : (verified ? Number(o.identity_valid_until) : null);
   return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${proofUntil !== null && Number.isFinite(proofUntil) ? `data-proof-until="${Number(proofUntil)}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
       <div class="opp-h"><span class="pct">${fmtN2(displayProfit)} %</span>
@@ -2541,7 +2562,7 @@ function oppCard(o, a, n, opened) {
         ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>` : ""}
       <div class="opp-f">
         <span class="tag ${settStatus === "compatible" ? "ok" : settStatus === "incompatible" ? "bad" : "warn"}">${settStatus === "compatible" ? "vyhodnotenie overené" : settStatus === "incompatible" ? "vyhodnotenie nekompatibilné" : "vyhodnotenie neoverené"}</span>
-        ${rv.completed_at ? `<span class="dim">overené ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
+        ${rv.completed_at ? `<span class="dim">${estimated ? "odhad z" : "overené"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
         <span class="spacer"></span>
         ${isLive ? "" : `<button class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}
         <button class="btn" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Incorrect match</button></div></div>`;
@@ -2623,7 +2644,8 @@ function histTransitionsHtml(eps) {
   return `<table class="tbl"><tr><th>#</th><th>Kedy</th><th>Zmena</th><th>Stav</th><th class="num">Zisk %</th><th>Overenie</th><th>Dôvod / revalidácia / snapshot</th></tr>` +
     trs.map((t) => {
       const rv = t.revalidation || {};
-      const rvTxt = rv.status ? `${rv.status}${rv.confirmed_profit != null ? ` (${fmtN2(rv.confirmed_profit)} %)` : ""}${rv.completed_at ? ` · ${esc(fmtFull(+rv.completed_at))}` : ""}` : "";
+      const rvIsEst = rv.status === "estimated";
+      const rvTxt = rv.status ? `${rvIsEst ? "estimated (odhad)" : rv.status}${!rvIsEst && rv.confirmed_profit != null ? ` (${fmtN2(rv.confirmed_profit)} %)` : ""}${rvIsEst && rv.estimated_profit != null ? ` (${fmtN2(rv.estimated_profit)} % odhad)` : ""}${rv.completed_at ? ` · ${esc(fmtFull(+rv.completed_at))}` : ""}` : "";
       return `<tr><td class="mono dim">${esc(t.id ?? "–")}</td><td>${esc(fmtFull(t.at))}</td><td>${esc(kindSk[t.kind] || t.kind || "–")}</td><td>${esc(t.state || "–")}</td><td class="num mono">${fmtN2(t.profit)}</td><td>${histVerifyBadges(t)}</td><td>${esc(t.reason || "")}${rvTxt ? `<div class="dim">${esc(rvTxt)}</div>` : ""}${snapLegs(t)}</td></tr>`;
     }).join("") + "</table>";
 }
@@ -2706,6 +2728,7 @@ document.addEventListener("click", async e => {
         S.arb = d.state; ++S.arbReq;
         const rv = d.revalidation || {};
         if (rv.status === "confirmed") { S.arbMsg = ""; S.arbNotice = "Kurzy potvrdené – zobrazená alokácia je z čerstvých cien."; }
+        else if (rv.status === "estimated") { S.arbMsg = ""; S.arbNotice = "Odhad z čerstvých cien bez potvrdenia garancie – zisk a prípadné vklady sú len podmienené, nie potvrdené."; }
         else if (rv.status === "invalidated") { S.arbNotice = ""; S.arbMsg = `Revalidácia neprešla (${rv.reason || "invalidated"}) – príležitosť je zneplatnená.`; }
         else { S.arbMsg = ""; S.arbNotice = `Revalidácia: ${rv.status || "hotovo"}.`; }
         renderArbBody();

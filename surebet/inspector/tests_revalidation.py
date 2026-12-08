@@ -338,6 +338,113 @@ def test_post_reprice_mid_tier_keeps_existing_gate():
     assert not q.submitted, res
     rev.close(wait=False)
 
+class _GatedHub:
+    """Každý refresh blokuje na vlastnej bráne; entered[i] signalizuje štart volania i."""
+    def __init__(self):
+        self.calls = []
+        self.entered = [threading.Event() for _ in range(4)]
+        self.gates = [threading.Event() for _ in range(4)]
+
+    def refresh_market(self, bk, src, req):
+        idx = len(self.calls)
+        self.calls.append(req)
+        self.entered[idx].set()
+        assert self.gates[idx].wait(timeout=10), f"hub gate {idx} never released"
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, bk, req.fixture_id,
+                                         refresh_mod.STATUS_REFRESHED, elapsed_ms=idx + 1,
+                                         matched_requested_markets=True, matched_requested_selections=True)
+
+
+def _leg_req(rid, cand):
+    return refresh_mod.RefreshRequest(bookmaker="BookA", fixture_id="f1", request_id=rid,
+                                      candidate_id=cand, market_ids=("m1",), selection_ids=("s1",),
+                                      force_fresh=True, max_confirmed_age_sec=30.0)
+
+
+def test_replaced_leader_survives_old_leader_completion_third_joins():
+    """Starý leader nesmie pri dokončení zmazať registráciu náhradníka: tretí
+    volajúci s cutoffom == čas náhradníka sa pripojí k náhradníkovi
+    (deduplicated), nie je tretí súbežný leader."""
+    clock = _Clock(1000.0)
+    hub = _GatedHub()
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False)
+    out = {}
+
+    def call(name, req, started_at):
+        try:
+            out[name] = rev._call_leg_refresh("BookA", "prematch", req, started_at=started_at)
+        except BaseException as e:  # noqa: BLE001
+            out[name + "_err"] = e
+
+    tA = threading.Thread(target=call, args=("A", _leg_req("reqA", "candA"), 1000.0))
+    tA.start()
+    assert hub.entered[0].wait(timeout=5), "leader A never entered hub"
+    clock.t = 1001.0
+    tB = threading.Thread(target=call, args=("B", _leg_req("reqB", "candB"), 1001.0))
+    tB.start()
+    assert hub.entered[1].wait(timeout=5), "replacement leader B never entered hub"
+    hub.gates[0].set()          # starý leader A dobehne, kým B ešte beží
+    tA.join(timeout=10)
+    assert not tA.is_alive(), "leader A never finished"
+    tC = threading.Thread(target=call, args=("C", _leg_req("reqC", "candC"), 1001.0))
+    tC.start()
+    # Condition-based sync bez sleepu: C sa pripojil k B (deduped_leg==2) alebo,
+    # ak registrácia náhradníka zmizla, stal sa tretím leaderom (hub volanie 3).
+    deadline = time.monotonic() + 5.0
+    with rev._lock:
+        while rev._stats["deduped_leg"] < 2 and len(hub.calls) < 3:
+            left = deadline - time.monotonic()
+            assert left > 0, "third caller neither joined replacement nor called hub"
+            rev._lock.wait(timeout=min(0.05, left))
+    hub.gates[1].set()
+    hub.gates[2].set()
+    tB.join(timeout=10)
+    tC.join(timeout=10)
+    assert not tB.is_alive() and not tC.is_alive(), out
+    assert not any(k.endswith("_err") for k in out), out
+    assert len(hub.calls) == 2, f"expected exactly 2 hub refreshes, got {len(hub.calls)}"
+    assert out["A"].request_id == "reqA" and out["A"].elapsed_ms == 1 and not out["A"].deduplicated, out["A"]
+    assert out["B"].request_id == "reqB" and out["B"].elapsed_ms == 2 and not out["B"].deduplicated, out["B"]
+    assert out["C"].request_id == "reqC" and out["C"].candidate_id == "candC", out["C"]
+    assert out["C"].deduplicated and out["C"].elapsed_ms == 2, out["C"]
+    rev.close(wait=False)
+
+
+def test_failed_pool_submit_preserves_concurrent_manual_record():
+    """Zlyhaný submit triggera nesmie prepísať záznam, ktorý medzitým vytvoril
+    a dokončil súbežný manuálny revalidate_sync (gen N+1)."""
+    clock = _Clock()
+    now = clock.t
+    hub = FakeHub(clock)
+    hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+        "f1", [_market("m1", "s1", 2.20, now, confirmed_at=now)], now)
+    hub.fixtures[("BookB", "prematch", "f2")] = _fx(
+        "f2", [_market("m2", "s2", 2.20, now, confirmed_at=now)], now)
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=True)
+    opp = _opp(now)
+    manual = {}
+
+    class _FailingPool:
+        def submit(self, fn, *a):
+            # Medzitým (po uvoľnení locku triggera, pred submitom) prebehne manuál.
+            manual["res"] = rev.revalidate_sync(opp, None, now=now, force=True)
+            raise RuntimeError("pool shutdown")
+
+        def shutdown(self, wait=False):
+            pass
+
+    rev._pool.shutdown(wait=True)
+    rev._pool = _FailingPool()
+    out = rev.trigger(opp, None, now=now, force=True)
+    assert manual["res"]["status"] == "confirmed", manual
+    st = rev.state_for("opp1")
+    assert st["status"] == "confirmed", st
+    assert st["generation"] == manual["res"]["generation"] == 2, st
+    assert out["status"] == "confirmed" and out["generation"] == 2, out
+    assert not rev._inflight_opps, rev._inflight_opps
+    stats = rev.stats()
+    assert stats["triggered"] == 2 and stats["by_status"]["confirmed"] == 1, stats
+    rev.close(wait=False)
 
 def run() -> None:
     test_missing_native_ids_refused_without_refresh()
@@ -352,6 +459,8 @@ def run() -> None:
     test_post_reprice_high_roi_requires_post_request_confirmation()
     test_post_reprice_high_roi_post_request_confirmation_confirms()
     test_post_reprice_mid_tier_keeps_existing_gate()
+    test_replaced_leader_survives_old_leader_completion_third_joins()
+    test_failed_pool_submit_preserves_concurrent_manual_record()
     print("inspector revalidation tests: OK")
 
 

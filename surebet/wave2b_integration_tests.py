@@ -259,11 +259,13 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 assert opp["actionable"] is False
 
                 # 1A: Plná E2E revalidácia. Táto detekcia je provisional (prov: kľúč, unknown
-                # settlement) -> allocation nikdy nie je guarantee_safe (MathVerify #6):
-                # fail-close invalidated allocation_not_guaranteed, profit prepočítaný (6.82 %).
+                # settlement) -> čerstvé exact-repriced ceny sú odhad, nikdy garancia
+                # (MathVerify #6): estimated, observed ROI 6.82 %, bez confirmed stakes.
                 res = arb.revalidate_opportunity(opp["key"], force=True)["revalidation"]
-                assert res["status"] == "invalidated" and "allocation_not_guaranteed" in res["reason"], res
-                assert res["confirmed_profit"] is not None and abs(res["confirmed_profit"] - 6.82) < 0.1, res
+                assert res["status"] == "estimated" and res["reason"] == "fresh_estimate_not_guaranteed", res
+                assert res.get("confirmed_profit") is None and res.get("guarantee_verified") is False, res
+                observed = res.get("estimated_profit") if res.get("estimated_profit") is not None else res.get("observed_profit")
+                assert observed is not None and abs(observed - 6.82) < 0.1, res
                 assert len(refresh_calls) == 2
 
                 # 1B: Ochrana pred slučkami + fresh_enough: druhé trigger() s rovnakými cenami v cooldown NEVOLÁ refresh

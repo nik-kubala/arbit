@@ -5,11 +5,12 @@ still advance last_seen/verification transitions; confidence thresholds keep
 live safety (below-threshold diagnostic candidates stay out of `found`)."""
 from __future__ import annotations
 
+import copy
 import os
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from .. import config, match_store
 from ..ingestion.contract import Fixture, Market, Selection, Semantics
@@ -258,10 +259,284 @@ def test_live_confirmed_allocation_shown_and_blocked_revalidation_safe():
     assert blocked is not None and blocked["state"] == "invalid" and blocked.get("preliminary") is True, blocked
     assert blocked["end_kind"] == "expired", blocked
 
+def test_pending_trigger_frozen_and_fenced_across_unlocked_commit():
+    """Lane._pending_triggers + ArbSearch._finish dispatch fence (DispatchFence):
+    opp row/legs are frozen at apply time (deep copy under _lock), _finish commits
+    frozen rows outside _lock, and dispatch re-checks identity+fingerprint under
+    _lock. A concurrent mutation/removal/reincarnation during the unlocked
+    history commit must never trigger the replacement with the obsolete
+    snapshot, nor should the dispatched snapshot reflect the mutation.
+    Deterministic barrier: history.write blocks on an Event while the test
+    mutates the live row, invalidates it, and reincarnates the same key with
+    different prices — all without the ArbSearch lock."""
+    from .arb import ArbSearch as _AS
+    from .revalidator import _opp_fingerprint
+    clock = _Clock()
+    now = clock.t
+    triggers: list = []
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class _BlockingHistory:
+        def write(self, rows):
+            entered.set()
+            assert gate.wait(timeout=10), "barrier never released"
+            self.rows = rows
+            return True
+
+    _hub_, arb, lane = _make_lane(clock)
+    arb._record = _fake_record_factory(clock)
+    arb._block_reason = lambda sb, ev, at, ma, fam: None
+    arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
+    arb._why = lambda opp, n: "gone"
+    arb._why_cause = lambda opp, n: "below_threshold"
+    # minimal _lane_run surface (no compute/history needed beyond _finish)
+    lane.params = {"diagnostic": False}
+    arb.compare = SimpleNamespace(run=None, closed=lambda k, o: None, processed=lambda *a, **k: None)
+    arb._meta = lambda lane_, inp: {"lane": lane_.key,
+                                    "profile": {"name": "p", "version": 1, "digest": "d"},
+                                    "config_revision": 1, "input": inp or {"seq": 1, "digest": "d"}}
+    arb.revalidator = SimpleNamespace(
+        state_for=lambda k: {"status": "detected"},
+        prune=lambda keys: None,
+        trigger=lambda opp, sb, now=None: triggers.append((copy.deepcopy(opp), sb, now)),
+        set_transition_hook=lambda h: None,
+    )
+    arb.history = _BlockingHistory()
+    lane.last_input = {"seq": 1, "digest": "d", "at": now}
+    arb.lanes = {"A": lane}
+    sb = _sb(clock)
+    inp = _inp(now)
+    chk = _check(now)
+    comp = _comp([(sb, False, 300.0, None)])
+    # _lane_run calls lane.compute(inp) -- stub it to the prepared comp
+    lane.compute = lambda _inp: comp
+    # hub.snapshot context manager surface used by _lane_run
+    import contextlib
+    arb.hub.snapshot = lambda reuse=None: contextlib.nullcontext()
+    out: dict = {}
+    def _run():
+        try:
+            out["r"] = arb._lane_run(lane, inp, chk, None)
+        except Exception as e:  # noqa: BLE001
+            out["e"] = e
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    assert entered.wait(timeout=10), "history.write never entered"
+    # --- unlocked window: _lane_run is inside history.write, lock is free ---
+    row = lane.opps[sb.key]
+    frozen_prices = [(l["bookmaker"], l["fixture"], l["market_id"], l["selection_id"], l["price"], l["updated"]) for l in row["legs"]]
+    frozen_fp = _opp_fingerprint(copy.deepcopy(row))
+    # mutate nested legs + row profit in place (the pre-fix leak)
+    row["legs"][0]["price"] = 9.99
+    row["legs"][0]["selection_id"] = "MUTATED"
+    row["profit"] = 99.0
+    # invalidate (obsolete incarnation) then reincarnate same key, new prices
+    lane.opps[sb.key] = {**copy.deepcopy(row), "state": "invalid", "identity_verified": False}
+    lane._active.pop(sb.key, None)
+    new_sb = _sb(clock)
+    new_sb.legs[0].price = 3.30
+    new_sb.legs[1].price = 1.50
+    new_row = _fake_record_factory(clock)(new_sb, False, 300.0, now + 5, _family(), {"score": 100, "pairs": []}, False)
+    new_row.update(sig="x", lane="A", input_seq=2, checked_at=now + 5)
+    lane.opps[sb.key] = new_row
+    lane._active[sb.key] = (new_sb, 300.0, None)
+    assert _opp_fingerprint(new_row) != frozen_fp
+    gate.set()
+    th.join(timeout=10)
+    assert not th.is_alive(), "_lane_run hung"
+    assert "e" not in out, out.get("e")
+    # dispatched snapshot (if any) must carry the FROZEN original economics
+    for opp_row, _sb_, _now in triggers:
+        assert [(l["bookmaker"], l["fixture"], l["market_id"], l["selection_id"], l["price"], l["updated"]) for l in opp_row["legs"]] == frozen_prices, opp_row["legs"]
+        assert opp_row.get("profit") != 99.0, opp_row.get("profit")
+    # obsolete incarnation must never trigger the reincarnated row
+    assert triggers == [], triggers
+    # history committed the frozen change rows (no mutation leaked into commit)
+    committed = getattr(arb.history, "rows", [])
+    for _k, _r, opp_c, _m in committed:
+        assert opp_c["legs"][0]["price"] != 9.99 and opp_c["legs"][0]["selection_id"] != "MUTATED", opp_c["legs"]
+
+def test_revalidation_callback_fenced_by_fingerprint():
+    """Result-callback fence: a confirmed transition for the OLD incarnation
+    (different prices -> different fingerprint) must never be written onto the
+    reincarnated row with the same key; a matching-fingerprint transition persists."""
+    clock = _Clock()
+    now = clock.t
+    written: list = []
+    class _Hist:
+        def write(self, rows):
+            written.extend(rows); return True
+    _hub_, arb, lane = _make_lane(clock, history=_Hist())
+    arb._record = _fake_record_factory(clock)
+    arb._block_reason = lambda *a: None
+    arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
+    arb._why = lambda o, n: "gone"; arb._why_cause = lambda o, n: "below_threshold"
+    arb.compare = SimpleNamespace(run=None)
+    arb.profiles = SimpleNamespace(state={"revision": 1})
+    arb.lanes = {"A": lane}
+    lane.profile = {"name": "p", "version": 1, "digest": "d"}
+    arb._meta = lambda lane_, inp: {"lane": lane_.key,
+                                    "profile": {"name": "p", "version": 1, "digest": "d"},
+                                    "config_revision": 1, "input": inp or {"seq": 1, "digest": "d"}}
+    sb1 = _sb(clock); sb1.key = "opp-cb"
+    lane.apply(_comp([(sb1, False, 300.0, None)]), _inp(now), _check(now))
+    from .revalidator import _opp_fingerprint
+    fp1 = _opp_fingerprint(lane.opps["opp-cb"])
+    sb2 = _sb(clock); sb2.key = "opp-cb"; sb2.legs[0].price = 3.30; sb2.legs[1].price = 1.50
+    clock.t = now + 5
+    lane.apply(_comp([(sb2, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
+    fp2 = _opp_fingerprint(lane.opps["opp-cb"])
+    assert fp1 != fp2
+    stale = {"opp_key": "opp-cb", "key": "opp-cb", "status": "confirmed", "confirmed_profit": 5.0,
+             "completed_at": now + 6, "fingerprint": fp1, "generation": 1,
+             "allocation": {"valid": True, "guarantee_safe": True}, "legs": []}
+    arb._on_revalidation_transition(stale)
+    assert written == [], written
+    arb._reval_last = {}
+    ok = {**stale, "fingerprint": fp2, "completed_at": now + 7}
+    arb._on_revalidation_transition(ok)
+    assert len(written) == 1 and written[0][2]["revalidation"]["fingerprint"] == fp2, written
+
+def _barrier_harness(clock, *, mutate):
+    """Deterministic _lane_run barrier: history.write blocks; the test thread
+    then runs `mutate(lane, sb)` (optionally under arb._lock) before release."""
+    triggers: list = []
+    gate, entered = threading.Event(), threading.Event()
+    class _BlockingHistory:
+        def write(self, rows):
+            entered.set(); assert gate.wait(timeout=10); self.rows = rows; return True
+    _hub_, arb, lane = _make_lane(clock)
+    arb._record = _fake_record_factory(clock)
+    arb._block_reason = lambda *a: None
+    arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
+    arb._why = lambda o, n: "gone"; arb._why_cause = lambda o, n: "below_threshold"
+    lane.params = {"diagnostic": False}
+    arb.compare = SimpleNamespace(run=None, closed=lambda k, o: None, processed=lambda *a, **k: None)
+    arb._meta = lambda lane_, inp: {"lane": lane_.key, "profile": {"name": "p", "version": 1, "digest": "d"},
+                                    "config_revision": 1, "input": inp or {"seq": 1, "digest": "d"}}
+    arb.revalidator = SimpleNamespace(state_for=lambda k: {"status": "detected"}, prune=lambda keys: None,
+        trigger=lambda opp, sb, now=None: triggers.append((copy.deepcopy(opp), sb, now)), set_transition_hook=lambda h: None)
+    arb.history = _BlockingHistory()
+    lane.last_input = {"seq": 1, "digest": "d", "at": clock.t}
+    arb.lanes = {"A": lane}
+    sb = _sb(clock)
+    comp = _comp([(sb, False, 300.0, None)])
+    lane.compute = lambda _i: comp
+    import contextlib
+    arb.hub.snapshot = lambda reuse=None: contextlib.nullcontext()
+    out: dict = {}
+    def _run():
+        try: arb._lane_run(lane, _inp(clock.t), _check(clock.t), None)
+        except Exception as e: out["e"] = e  # noqa: BLE001
+    th = threading.Thread(target=_run, daemon=True); th.start()
+    assert entered.wait(timeout=10), "history.write never entered"
+    mutate(lane, sb, arb)
+    gate.set(); th.join(timeout=10)
+    assert not th.is_alive() and "e" not in out, out.get("e")
+    return triggers, lane, sb
+
+
+def test_dispatch_positive_control_and_inplace_invalidation():
+    """(a) no-mutation control: exactly 1 trigger with frozen legs.
+    (b) in-place invalidation under _lock during barrier (same row object,
+    same prices, state->invalid + _active pop): must NOT dispatch."""
+    clock = _Clock(); now = clock.t
+    def _noop(lane, sb, arb): pass
+    trig, lane, sb = _barrier_harness(clock, mutate=_noop)
+    assert len(trig) == 1, trig
+    assert trig[0][0]["legs"][0]["price"] == 2.20 and trig[0][0]["active_since"] == now, trig[0][0]
+    clock2 = _Clock()
+    def _invalidate_inplace(lane, sb, arb):
+        with arb._lock:
+            row = lane.opps[sb.key]
+            row.update(state="invalid", invalid_at=clock2.t + 1, identity_verified=False)
+            lane._active.pop(sb.key, None)
+    trig2, _l2, _s2 = _barrier_harness(clock2, mutate=_invalidate_inplace)
+    assert trig2 == [], trig2
+
+
+def test_callback_same_price_new_episode_and_repriced_same_episode():
+    """Episode fence: same-price NEW episode (later active_since) must reject
+    the old episode's confirmed result; repriced SAME episode must persist;
+    rejected stale sig must not poison _reval_last dedup."""
+    from .revalidator import _opp_fingerprint
+    clock = _Clock(); now = clock.t
+    written: list = []
+    class _Hist:
+        def write(self, rows): written.extend(rows); return True
+    _hub_, arb, lane = _make_lane(clock, history=_Hist())
+    arb._record = _fake_record_factory(clock)
+    arb._block_reason = lambda *a: None
+    arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
+    arb._why = lambda o, n: "gone"; arb._why_cause = lambda o, n: "below_threshold"
+    arb.compare = SimpleNamespace(run=None); arb.profiles = SimpleNamespace(state={"revision": 1})
+    arb.lanes = {"A": lane}; lane.profile = {"name": "p", "version": 1, "digest": "d"}
+    arb._meta = lambda lane_, inp: {"lane": lane_.key, "profile": {"name": "p", "version": 1, "digest": "d"},
+                                    "config_revision": 1, "input": inp or {"seq": 1, "digest": "d"}}
+    sb1 = _sb(clock); sb1.key = "opp-ep"
+    lane.apply(_comp([(sb1, False, 300.0, None)]), _inp(now), _check(now))
+    ep1 = lane.opps["opp-ep"]["active_since"]; fp1 = _opp_fingerprint(lane.opps["opp-ep"])
+    # end ep1 in-place, then SAME-PRICE new episode ep2 (new row object)
+    lane.opps["opp-ep"].update(state="invalid", invalid_at=now + 1, identity_verified=False)
+    lane._active.pop("opp-ep", None)
+    clock.t = now + 10
+    sb2 = _sb(clock); sb2.key = "opp-ep"  # same prices, newer leg updated
+    lane.apply(_comp([(sb2, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
+    ep2 = lane.opps["opp-ep"]["active_since"]; fp2 = _opp_fingerprint(lane.opps["opp-ep"])
+    assert ep2 > ep1  # new episode; fingerprint differs only by leg updated
+    # stale ep1 result carrying ep1's fingerprint AND episode tag: both fences bite
+    stale = {"opp_key": "opp-ep", "key": "opp-ep", "status": "confirmed", "confirmed_profit": 5.0,
+             "completed_at": now + 11, "fingerprint": fp1, "generation": 1, "episode_since": ep1,
+             "allocation": {"valid": True, "guarantee_safe": True}, "legs": []}
+    arb._on_revalidation_transition(stale)
+    assert written == [], written
+    assert arb._reval_last.get("opp-ep") is None, arb._reval_last  # no dedup poisoning
+    # same fingerprint as current row but OLD episode tag: episode fence alone must bite
+    stale_ep = {**stale, "fingerprint": fp2, "completed_at": now + 11.5}
+    arb._on_revalidation_transition(stale_ep)
+    assert written == [], written
+    assert arb._reval_last.get("opp-ep") is None, arb._reval_last
+    # legitimate same-episode confirm (repriced legs inside result, trigger fp = ep2 fp)
+    ok = {**stale, "fingerprint": fp2, "episode_since": ep2, "completed_at": now + 12}
+    arb._on_revalidation_transition(ok)
+    assert len(written) == 1 and written[0][2]["revalidation"]["episode_since"] == ep2, written
+    # in-place invalidated current episode: same ep+fp but state invalid -> reject
+    arb._reval_last = {}
+    lane.opps["opp-ep"].update(state="invalid", invalid_at=now + 20, identity_verified=False)
+    arb._on_revalidation_transition({**ok, "completed_at": now + 21})
+    assert len(written) == 1, written
+
+def test_view_episode_fence_old_record_same_prices():
+    """Consumer fence (Main): an old-episode confirmed record (same prices,
+    completed after new episode start) must not make the new episode actionable."""
+    from .tests_proof_gates import _lane_with, _reval
+    from .tests import _Clock as _C
+    clock = _C(); now = clock.t
+    sb = _sb(clock); sb.key = "opp-proof"
+    row = _fake_record_factory(clock)(sb, False, 600.0, now, _family(), {"score": 100, "pairs": []}, False)
+    row.update({"key": "opp-proof", "state": "active", "identity_verified": True,
+                "active_since": now, "first_seen": now - 1000, "last_seen": now})
+    reval = _reval(clock, row, at=now + 50)
+    reval["episode_since"] = now - 100
+    lane = _lane_with(clock, row, reval)
+    lane.search = SimpleNamespace(revalidator=SimpleNamespace(state_for=lambda k: reval, policy=None), _clock=lambda: now + 50, hub=None)
+    v = lane.view(running=True)[0]
+    assert v["actionable"] is False and v.get("allocation") is None, v
+    reval["episode_since"] = now
+    v2 = lane.view(running=True)[0]
+    assert v2["actionable"] is True, v2
+
+
 def run() -> None:
     test_detected_then_vetoed_before_active_recorded_once()
     test_unchanged_price_still_advances_last_seen_and_verification()
     test_live_confirmed_allocation_shown_and_blocked_revalidation_safe()
+    test_pending_trigger_frozen_and_fenced_across_unlocked_commit()
+    test_revalidation_callback_fenced_by_fingerprint()
+    test_dispatch_positive_control_and_inplace_invalidation()
+    test_callback_same_price_new_episode_and_repriced_same_episode()
+    test_view_episode_fence_old_record_same_prices()
     print("inspector blocked-capture tests: OK")
 
 

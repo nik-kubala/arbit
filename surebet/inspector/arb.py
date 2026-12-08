@@ -14,6 +14,7 @@ vynechaný vstup je zapísaný ako medzera. B nikdy nič nepublikuje ani nezapis
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import logging
 import math
@@ -34,7 +35,7 @@ from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
 from .arb_history import _fingerprint as _archive_fingerprint
-from .revalidator import ArbRevalidator
+from .revalidator import ArbRevalidator, _opp_fingerprint
 log = logging.getLogger("surebet.inspector")
 SCAN_SEC = 2.0
 KEEP_INVALID_SEC = 600.0
@@ -43,6 +44,40 @@ RUN_SAVE_SEC = 30.0
 PROMOTE_MIN_INPUTS = 20
 PROMOTE_MIN_COVERAGE = 0.5
 STORE_KEY = {"A": "production", "B": "shadow"}
+_MISSING = object()
+
+
+def _num(v):
+    return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and math.isfinite(float(v))) else None
+
+def _leg_key(leg: dict, fixture_key: str) -> tuple:
+    return (leg.get("bookmaker"), leg.get(fixture_key) or leg.get("fixture_id") or leg.get("fixture"),
+            leg.get("market_id"), leg.get("selection_id"))
+
+
+def _exact_leg_sets(row_legs, reval_legs, alloc_legs) -> tuple[dict, dict] | None:
+    """Bijection row↔reval↔alloc po natívnom kľúči: sety kľúčov sa musia presne
+    rovnať (duplicitný riadok/noha v ktorejkoľvek množine => None)."""
+    if not row_legs or len(reval_legs or ()) != len(row_legs) or len(alloc_legs or ()) != len(row_legs):
+        return None
+    rk = [_leg_key(l, "fixture") for l in row_legs]
+    if len(set(rk)) != len(rk) or any(not all(k) for k in rk):
+        return None
+    rd = {_leg_key(l, "fixture_id"): l for l in reval_legs}
+    ad = {_leg_key(l, "fixture"): l for l in alloc_legs}
+    if set(rd) != set(rk) or set(ad) != set(rk):
+        return None
+    return rd, ad
+
+
+def _now_from_clock(search) -> float | None:
+    clock = getattr(search, "_clock", None)
+    try:
+        now = _num(clock()) if callable(clock) else None
+    except Exception:
+        return None
+    return now if now is not None and now > 0 else None
 
 # Stabilný kontrakt konca (DurableHistory): `end_kind` odvodzuje PRODUCENT zo stabilnej
 # príčiny v mieste terminácie — nikdy parsovaním slovenského `reason`.
@@ -244,6 +279,16 @@ class Lane:
                 rec["changes"] = old.get("changes", 0) + (old["profit"] != rec["profit"])
                 if old["state"] == "active":
                     rec["active_since"] = old["active_since"]
+            # Adopcia až PO priradení epizódy: predchádzajúci genuine výsledok
+            # smie prejsť len pri zhodnom fingerprint + episode tagu tejto epizódy.
+            if search.revalidator is not None:
+                _raw = search.revalidator.state_for(rec["key"])
+                _fp = str(_raw.get("fingerprint") or "")
+                _ep_tag = _num(_raw.get("episode_since"))
+                if _raw.get("status") in ("confirmed", "estimated") and _fp \
+                        and _fp == _opp_fingerprint(rec) \
+                        and (_ep_tag is None or _ep_tag == rec["active_since"]):
+                    rec["revalidation"] = _raw
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
             if (old is None or old["state"] != "active" or old["profit"] != rec["profit"]
                     or old.get("identity_verified") != rec.get("identity_verified")
@@ -296,8 +341,12 @@ class Lane:
                 del search._reval_last[_k]   # #9 bounded
             # Trigger AŽ po `_finish` prvého commitu (#3): odložené do `_lane_run` po
             # `self._finish(...)`, inak fresh_enough job môže zamraziť first_data po revalidácii.
+            # Zmraz economically relevant snapshot pod _lock: riadok/legs sú mutable
+            # a zdieľané; commit (_finish) beží bez _lock, takže živá referencia
+            # by niesla neskoršiu mutáciu/použitie na novú inkarnáciu toho istého kľúča.
             self._pending_triggers = [
-                (self.opps[key], ci, now) for key in current
+                (copy.deepcopy(self.opps[key]), ci, now, self.opps[key], _opp_fingerprint(self.opps[key]))
+                for key in current
                 if (ci := self._active.get(key)) is not None
                 and self.opps.get(key) is not None and not self.opps[key].get("live")]
         return changes
@@ -399,39 +448,48 @@ class Lane:
                 self.opps[key]["identity_valid_until"] = sb.identity_valid_until
         return changes
 
-    def _current_proof(self, row: dict, reval: dict | None, alloc: dict | None) -> bool:
-        """Genuine current proof pre akčné zobrazenie (Main): PREMATCH len potvrdená
-        revalidation, ktorej každá noha presne zodpovedá AKTUÁLNEMU lane riadku
-        (fixture/market/selection/cena) a ktorej vlastný čas quoty je stále v publish
-        okne. `last_seen` je scan tick (2 s), NIE dôkaz quoty — nikdy sa neporovnáva
-        s `confirmed_at`: `fresh_enough`/cooldown potvrdenie má legitímne starší
-        `confirmed_at` než nový tick. Platí vek voči teraz (`_clock`, inak last_seen/
-        offline replay), recency voči začiatku epizódy (`active_since`) a koniec
-        platnosti celej epizódy. Key-reuse inej epizódy preto neotvára akciu.
-        LIVE: bez manuálneho refreshu — proof je samotná lane/publication brána
-        (active + identity_verified + settlement verified), počíta sa z aktuálnych cien."""
+    def _live_deadline(self, row: dict, now: float | None) -> float | None:
+        """LIVE deadline: min(identity_valid_until, min_leg(updated)+row.max_age).
+        identity_valid_until/max_age sú z publication.validate/Phase (LIVE_MAX_AGE_SEC),
+        nie PREMATCH publish politiky. `now` dodáva view raz na riadok; chýbajúci/
+        neplatný leg čas, max_age alebo now -> None (equality = expired)."""
+        if now is None or row.get("state") != "active" or not row.get("identity_verified"):
+            return None
+        ident = _num(row.get("identity_valid_until"))
+        max_age = _num(row.get("max_age"))
+        if ident is None or ident <= 0 or max_age is None or max_age <= 0:
+            return None
+        legs = row.get("legs") or ()
+        if not legs:
+            return None
+        ups = [_num(l.get("updated")) for l in legs]
+        if any(u is None or u <= 0 for u in ups):
+            return None
+        deadline = min(ident, min(ups) + max_age)
+        return deadline if deadline > now else None
+    def _current_proof(self, row: dict, reval: dict | None, alloc: dict | None,
+                       now=_MISSING, live_deadline=_MISSING) -> bool:
+        """Genuine current proof: PREMATCH len potvrdená revalidation s presne
+        zodpovedajúcimi nohami a čerstvou quotou; vek voči `now` (view raz/riadok),
+        inak hodiny, inde last_seen len PREMATCH. LIVE: len `_live_deadline`."""
         if row.get("settlement") != "verified" or row.get("klass") != "confirmed":
             return False
         if row.get("live"):
-            return bool(row.get("state") == "active" and row.get("identity_verified"))
+            if live_deadline is _MISSING:
+                live_now = _now_from_clock(self.search) if now is _MISSING else now
+                live_deadline = self._live_deadline(row, live_now)
+            return bool(row.get("state") == "active" and row.get("identity_verified")
+                        and live_deadline is not None)
         if not (isinstance(alloc, dict) and alloc.get("valid") and alloc.get("guarantee_safe") is True):
             return False
         if not reval or reval.get("status") != "confirmed":
             return False
-        def _nk(leg: dict, fixture_key: str) -> tuple:
-            return (leg.get("bookmaker"), leg.get(fixture_key) or leg.get("fixture_id") or leg.get("fixture"),
-                    leg.get("market_id"), leg.get("selection_id"))
-        rlegs = {_nk(l, "fixture_id"): l for l in (reval.get("legs") or ())}
-        alegs = {_nk(l, "fixture"): l for l in (alloc.get("legs") or ())}
-        if len(rlegs) != len(row["legs"]) or len(alegs) != len(row["legs"]):
+        sets = _exact_leg_sets(row["legs"], reval.get("legs") or (), alloc.get("legs") or ())
+        if sets is None:
             return False
-        def _num(v):
-            return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))) else None
-        clock = getattr(self.search, "_clock", None)
-        try:
-            now = _num(clock()) if callable(clock) else None
-        except Exception:
-            now = None
+        rlegs, alegs = sets
+        if now is _MISSING:
+            now = _now_from_clock(self.search)
         if now is None:
             now = _num(row.get("last_seen"))
         if now is None or now <= 0:
@@ -451,9 +509,15 @@ class Lane:
             completed_at = None
         if episode_start is not None and completed_at is not None and completed_at < episode_start:
             return False
+        # episode identity: tag z jobu musí sedieť s epizódou riadku; completed_at
+        # priečok sám nerozlíši starú epizódu s rovnakými cenami dokončenú po
+        # začiatku novej. Legacy bez tagu (None) -> fallback na completed_at+fp.
+        ep_tag = _num(reval.get("episode_since"))
+        if ep_tag is not None and ep_raw is not None and ep_tag != ep_raw:
+            return False
         for leg in row["legs"]:
-            rl = rlegs.get(_nk(leg, "fixture"))
-            al = alegs.get(_nk(leg, "fixture"))
+            rl = rlegs.get(_leg_key(leg, "fixture"))
+            al = alegs.get(_leg_key(leg, "fixture"))
             if rl is None or al is None:
                 return False
             if rl.get("fixture_id") != leg.get("fixture") or rl.get("market_id") != leg.get("market_id"):
@@ -475,40 +539,126 @@ class Lane:
                 if now - upd_f > age_limit and upd_f < cat:
                     return False
         return True
-    def _actionable_until(self, row: dict, reval: dict | None, alloc: dict | None) -> float | None:
-        """Koniec akčnej platnosti pre browser (Main): min(identity expiry, quote validity).
-        `identity_valid_until` sa NEMENÍ — toto je samostatné pole. Len genuine proof
-        (prematch confirmed alebo LIVE lane) + active riadok; inak None.
-        PREMATCH quote validity = min_leg(confirmed_at) + publish limit; ak je
-        quote_updated_at staršia než confirmed_at, počíta sa aj ona (skorší koniec).
-        LIVE: bez reval legov — platnosť quoty z lane `updated` + publish limit;
-        chýbajúci čas -> len identity expiry (alebo None ak ani tá nie je)."""
-        def _num(v):
-            return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))) else None
+
+    def _estimated_live(self, row: dict, reval: dict | None, *, running: bool,
+                        row_now: float | None) -> bool:
+        """Genuine-current odhad: exact bijekcia row/reval/alloc + čerstvostný
+        čas čítania (cat aj completed_at) + episode/identity brány. Inak False."""
+        if not reval or reval.get("status") != "estimated" or not running \
+                or row.get("state") != "active" or row_now is None:
+            return False
+        if row.get("settlement") == "incompatible" or row.get("settlement_status") == "incompatible" \
+                or not row.get("identity_verified"):
+            return False
+        _ident = _num(row.get("identity_valid_until"))
+        if _ident is None or _ident <= row_now:
+            return False
+        _alloc = reval.get("allocation") if isinstance(reval.get("allocation"), dict) else None
+        if not _alloc or not _alloc.get("valid") or _alloc.get("guarantee_safe") is True \
+                or _alloc.get("payout_basis") == "legs_only" or not _alloc.get("states"):
+            return False
+        _est_profit = _num(reval.get("estimated_profit"))
+        _alloc_profit = _num(_alloc.get("profit_pct"))
+        if _est_profit is None or _alloc_profit is None or abs(_est_profit - _alloc_profit) >= 0.01:
+            return False
+        _policy = getattr(getattr(self.search, "revalidator", None), "policy", None) \
+            or freshness.PrematchFreshnessPolicy()
+        _clock_ahead = float(getattr(_policy, "clock_ahead_sec", 5.0))
+        try:
+            _age_limit = float(_policy.publish_age_limit(_est_profit))
+        except Exception:
+            _age_limit = float(freshness.PrematchFreshnessPolicy().publish_age_limit(_est_profit))
+        _ep_raw = _num(row.get("active_since"))
+        if _ep_raw is None:
+            _ep_raw = _num(row.get("first_seen"))
+        _ep_start = _ep_raw - _clock_ahead if (_ep_raw is not None and _ep_raw > 0) else None
+        _ep_tag = _num(reval.get("episode_since"))
+        if _ep_tag is not None and _ep_raw is not None and _ep_tag != _ep_raw:
+            return False
+        _completed = _num(reval.get("completed_at"))
+        if _completed is None or _completed > row_now + _clock_ahead \
+                or row_now - _completed > _age_limit:
+            return False
+        if _ep_start is not None and _completed < _ep_start:
+            return False
+        sets = _exact_leg_sets(row["legs"], reval.get("legs") or (), _alloc.get("legs") or ())
+        if sets is None:
+            return False
+        _rd, _ad = sets
+        for _leg in row["legs"]:
+            _rl = _rd.get(_leg_key(_leg, "fixture"))
+            _al = _ad.get(_leg_key(_leg, "fixture"))
+            if _rl is None or _al is None \
+                    or _rl.get("price") != _leg.get("price") or _al.get("price") != _leg.get("price"):
+                return False
+            _cat = _num(_rl.get("confirmed_at"))
+            if _cat is None or _cat <= 0 or _cat > row_now + _clock_ahead \
+                    or row_now - _cat > _age_limit or _cat < _completed - _clock_ahead:
+                return False
+            if _ep_start is not None and _cat < _ep_start:
+                return False
+            _upd = _rl.get("quote_updated_at")
+            if _upd is not None:
+                _upd_f = _num(_upd)
+                if _upd_f is None or _upd_f <= 0 or _upd_f > row_now + _clock_ahead \
+                        or (row_now - _upd_f > _age_limit and _upd_f < _cat):
+                    return False
+        return True
+
+    def _sanitize_reval(self, row: dict, reval: dict, *, running: bool,
+                          row_now: float | None, proved: bool) -> dict:
+        """Zdieľaná sanitizácia pre view aj API odpoveď."""
+        status = reval.get("status")
+        if status == "estimated":
+            live = self._estimated_live(row, reval, running=running, row_now=row_now)
+            _alloc = reval.get("allocation") if isinstance(reval.get("allocation"), dict) else None
+            return {**reval, "confirmed_profit": None, "guarantee_verified": False,
+                    "quotes_fresh": live,
+                    "estimated_profit": reval.get("estimated_profit") if live else None,
+                    "observed_profit": reval.get("estimated_profit"),
+                    "allocation": ({**_alloc, "preliminary": True} if (live and _alloc) else None)}
+        if status == "invalidated" or (status == "confirmed" and (not proved or not running)):
+            return {**reval, "allocation": None, "confirmed_profit": None,
+                    "guarantee_verified": False, "quotes_fresh": False,
+                    "estimated_profit": None,
+                    "observed_profit": reval.get("confirmed_profit")
+                    if reval.get("confirmed_profit") is not None
+                    else reval.get("estimated_profit")}
+        return reval
+    def _actionable_until(self, row: dict, reval: dict | None, alloc: dict | None,
+                          now=_MISSING, live_deadline=_MISSING) -> float | None:
+        """Koniec akčnej platnosti: min(identity expiry, quote validity).
+        PREMATCH quote = min_leg(confirmed_at)+publish limit (aj staršia quote_updated_at).
+        LIVE: `_live_deadline` z dodaného deadline/now, bez PREMATCH politiky."""
         if row.get("state") != "active" or row.get("settlement") != "verified" or row.get("klass") != "confirmed":
             return None
         ident = _num(row.get("identity_valid_until"))
         if ident is not None and ident <= 0:
             ident = None
+        quote_until = None
         policy = getattr(getattr(self.search, "revalidator", None), "policy", None) or freshness.PrematchFreshnessPolicy()
         def _limit(profit):
             try:
                 return float(policy.publish_age_limit(_num(profit)))
             except Exception:
                 return float(freshness.PrematchFreshnessPolicy().publish_age_limit(_num(profit)))
-        quote_until = None
         if row.get("live"):
             if not row.get("identity_verified"):
                 return None
-            lim = _limit((alloc or {}).get("profit_pct") if isinstance(alloc, dict) else row.get("profit"))
-            ups = [_num(l.get("updated")) for l in (row.get("legs") or ())]
-            ups = [u for u in ups if u is not None and u > 0]
-            if ups:
-                quote_until = min(ups) + lim
+            if live_deadline is _MISSING:
+                live_now = _now_from_clock(self.search) if now is _MISSING else now
+                live_deadline = self._live_deadline(row, live_now)
+            return live_deadline
         else:
             if not (isinstance(alloc, dict) and alloc.get("valid") and alloc.get("guarantee_safe") is True):
                 return None
             if not reval or reval.get("status") != "confirmed":
+                return None
+            ep_tag = _num(reval.get("episode_since"))
+            ep_raw = _num(row.get("active_since"))
+            if ep_raw is None:
+                ep_raw = _num(row.get("first_seen"))
+            if ep_tag is not None and ep_raw is not None and ep_tag != ep_raw:
                 return None
             profit = _num(reval.get("confirmed_profit"))
             if profit is None:
@@ -535,9 +685,10 @@ class Lane:
             reval_status = reval.get("status") if reval else None
             reval_invalid = bool(reval_status == "invalidated")
             alloc = reval.get("allocation") if reval else None
-            # Len explicitné `guarantee_safe is True` otvára výsledok — chýbajúci flag
-            # je nepreukázaný, nikdy default True (RoundedStakes). LIVE proof je lane brána.
-            proved = self._current_proof(row, reval, alloc)
+            row_now = _now_from_clock(self.search)
+            live_deadline = self._live_deadline(row, row_now) if row.get("live") else None
+            proved = self._current_proof(row, reval, alloc, now=row_now,
+                                         live_deadline=live_deadline)
             guarantee_safe = bool(proved and isinstance(alloc, dict) and alloc.get("valid")
                                   and alloc.get("guarantee_safe") is True)
             exact_ids = bool(row["legs"]) and all(
@@ -555,25 +706,29 @@ class Lane:
             # Raw status/reason/legs ostávajú pre badge; money/profit sa potlačí.
             proof_ok = bool(guarantee_safe or (row.get("live") and proved))
             view_reval = reval
-            if reval is not None and reval_status == "confirmed" and not proved:
-                view_reval = {**reval, "allocation": None, "confirmed_profit": None}
-            elif reval is not None and reval_status == "invalidated":
-                view_reval = {**reval, "allocation": None, "confirmed_profit": None}
+            _est_live = bool(reval is not None and reval_status == "estimated"
+                             and self._estimated_live(row, reval, running=running, row_now=row_now))
+            if reval is not None:
+                view_reval = self._sanitize_reval(row, reval, running=running,
+                                                  row_now=row_now, proved=proved)
             if reval is not None:
                 view["revalidation"] = view_reval
                 if proof_ok and reval.get("confirmed_profit") is not None:
                     view["confirmed_profit"] = reval["confirmed_profit"]
                 else:
                     view["confirmed_profit"] = None
-                # quote ages + skutočný `updated` čas z revalidation_only.
+                # quote ages + skutočný `updated` čas z revalidation_only;
+                # len z genuine-current odhadu/confirmed, nikdy zo stale epizódy.
+                _use_reval_legs = bool(proved or _est_live)
                 by_key = {(ls.get("bookmaker"), ls.get("fixture_id") or ls.get("fixture"),
-                           ls.get("market_id"), ls.get("selection_id")): ls for ls in (reval.get("legs") or ())}
+                           ls.get("market_id"), ls.get("selection_id")): ls
+                          for ls in ((reval.get("legs") or ()) if _use_reval_legs else ())}
                 if by_key:
                     view["legs"] = [dict(leg,
                                          quote_age_sec=(by_key.get((leg.get("bookmaker"), leg.get("fixture"),
-                                                                  leg.get("market_id"), leg.get("selection_id"))) or {}).get("quote_age_sec"),
+                                                                      leg.get("market_id"), leg.get("selection_id"))) or {}).get("quote_age_sec"),
                                          quote_updated_at=(by_key.get((leg.get("bookmaker"), leg.get("fixture"),
-                                                                     leg.get("market_id"), leg.get("selection_id"))) or {}).get("quote_updated_at"))
+                                                                      leg.get("market_id"), leg.get("selection_id"))) or {}).get("quote_updated_at"))
                                     for leg in row["legs"]]
             if not guarantee_safe:
                 view["allocation"] = None
@@ -582,8 +737,17 @@ class Lane:
                 # ale server nesmie poslať stakes, ktorým by mohol veriť fallback).
                 prelim_blocked = (reval_invalid or row.get("state") != "active"
                                   or not running or row.get("settlement") == "incompatible"
-                                  or row.get("settlement_status") == "incompatible")
+                                  or row.get("settlement_status") == "incompatible"
+                                  or (not row.get("identity_verified")
+                                      and not row.get("identity_provisional"))
+                                  or (row.get("live") and live_deadline is None))
                 prelim = self._preliminary_allocation(row) if (exact_ids and not prelim_blocked) else None
+                if reval_status == "estimated" and _est_live and exact_ids and not prelim_blocked \
+                        and isinstance(view_reval, dict) \
+                        and isinstance(view_reval.get("allocation"), dict):
+                    # Predbežná repriced alokácia z čerstvých cien má prednosť
+                    # pred kandidátnou (rovnaké ceny); nikdy akčná.
+                    prelim = {**view_reval["allocation"], "preliminary": True}
                 if prelim is not None:
                     view["preliminary_allocation"] = prelim
                 else:
@@ -661,8 +825,16 @@ class Lane:
                         m["price"] = a["price"]
                     merged.append(m)
                 view["legs"] = merged
-            view["actionable_until"] = (self._actionable_until(row, reval, alloc if guarantee_safe else live_alloc)
-                                        if actionable else None)
+            view["actionable_until"] = (self._actionable_until(
+                row, reval, alloc if guarantee_safe else live_alloc,
+                now=row_now, live_deadline=live_deadline) if actionable else None)
+            if actionable and row.get("live") and view["actionable_until"] is None:
+                # Jednotný deadline: nesmie zostať actionable+None; skry stakes.
+                actionable = False
+                view["actionable"] = False
+                view["stake"] = None
+                view["allocation"] = None
+                view["legs"] = [dict(leg, stake=None, link=None) for leg in view["legs"]]
             if not actionable:
                 view["actionable_until"] = None
             opps.append(view)
@@ -821,21 +993,51 @@ class ArbSearch:
             if not key or self.history is None:
                 return
             sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"))
-            with self._reval_transition_lock:
-                if self._reval_last.get(key) == sig:
-                    return
-                self._reval_last[key] = sig
             with self._lock:
                 lane_key, opp = None, None
                 lane_a = self.lanes.get("A")
                 if lane_a is not None and key in lane_a.opps:
+                    # callback fence (pod _lock, pred dedup zápisom): výsledok musí
+                    # patriť AKTÍVNEJ epizóde — episode_since tag + fingerprint +
+                    # generation musia sedieť; in-place invalidácia (rovnaký riadok/
+                    # ceny/epizóda, state!=active) sa odmietne tiež. Legacy bez
+                    # episode_since tagu -> fallback fingerprint/generation.
+                    cur = lane_a.opps[key]
+                    if cur.get("state") != "active":
+                        return
+                    fp = str(reval.get("fingerprint") or "")
+                    if fp and fp != _opp_fingerprint(cur):
+                        return
+                    ep_tag = _num(reval.get("episode_since"))
+                    ep_cur = _num(cur.get("active_since"))
+                    if ep_cur is None:
+                        ep_cur = _num(cur.get("first_seen"))
+                    if ep_tag is not None and ep_cur is not None and ep_tag != ep_cur:
+                        return
+                    gen = reval.get("generation")
+                    cur_reval = cur.get("revalidation") if isinstance(cur.get("revalidation"), dict) else {}
+                    if fp and isinstance(gen, (int, float)) and isinstance(cur_reval.get("generation"), (int, float)) \
+                            and cur_reval.get("generation") != gen:
+                        return
+                    with self._reval_transition_lock:
+                        if self._reval_last.get(key) == sig:
+                            return
+                        self._reval_last[key] = sig
                     lane_key = "A"
-                    opp = dict(lane_a.opps[key], legs=[dict(l) for l in lane_a.opps[key]["legs"]])
+                    opp = copy.deepcopy(cur)
             if opp is None:
                 return
-            opp["revalidation"] = reval
-            if reval.get("allocation") is not None:
-                opp["allocation"] = reval["allocation"]
+            lane_obj = self.lanes.get(lane_key) if lane_key else None
+            _now_asof = _num(reval.get("completed_at")) or _now_from_clock(self)
+            _proved = bool(lane_obj is not None and lane_obj._current_proof(
+                opp, reval, reval.get("allocation"), now=_now_asof,
+                live_deadline=lane_obj._live_deadline(opp, _now_asof) if opp.get("live") else None))
+            clean = lane_obj._sanitize_reval(opp, reval, running=True,
+                                             row_now=_now_asof, proved=_proved) \
+                if lane_obj is not None else reval
+            opp["revalidation"] = clean
+            if clean.get("allocation") is not None:
+                opp["allocation"] = clean["allocation"]
             # #3/#4: last_seen na completed_at, inak história degraduje poradie prechodov.
             completed = reval.get("completed_at")
             if isinstance(completed, (int, float)):
@@ -925,7 +1127,7 @@ class ArbSearch:
                     {"lane": key, "profile": None, "config_revision": None, "input": {"seq": None, "digest": None}}
                 if meta["profile"] is None:
                     meta["profile"] = {"name": None, "version": None, "digest": None}
-                rows.append((key, run, opp, meta))
+                rows.append((key, run, copy.deepcopy(opp), meta))
             self.history.write(rows)
 
     def set_profile(self, lane: str, name: str, params: dict | None, preset: str | None = None) -> dict:
@@ -1035,8 +1237,11 @@ class ArbSearch:
         with self._lock:
             self.params = {"min_profit": min_profit, "stake": stake or config.TOTAL_STAKE}
             if self.revalidator is not None:      # #8: revalidation musí poznať lovný prah a stake
-                if min_profit is not None:
-                    self.revalidator.min_profit_pct = float(min_profit)
+                # PREMATCH prah revalidátora vždy = efektívny prah tejto jazdy:
+                # explicitný (vrátane 0.0) alebo config.MIN_PROFIT pri None — nikdy
+                # pozostatok z predchádzajúcej explicitnej jazdy. LIVE má vlastný
+                # fallback v _input/_preliminary_allocation, revalidátor je PREMATCH.
+                self.revalidator.min_profit_pct = float(min_profit) if min_profit is not None else float(config.MIN_PROFIT)
                 if stake is not None:
                     self.revalidator._total_stake = float(stake)
             now = self._clock()
@@ -1173,9 +1378,25 @@ class ArbSearch:
         self._finish([(lane.key, o) for o in changes], info)
         # Až po prvom commite histórie spusti revalidácie (#3 ordering).
         if lane.key == "A" and self.revalidator is not None:
-            for opp_row, active_tuple, t_now in pending:
+            for entry in pending:
                 try:
-                    self.revalidator.trigger(opp_row, active_tuple[0], now=t_now)
+                    # atomický fence+admission: _lock držíme cez trigger() — ten len
+                    # rezervuje záznam a submitne do poolu (žiadna synchrónna sieť),
+                    # callback hook beží mimo revalidator zámku. Poradie zámkov
+                    # search._lock -> revalidator._lock je už etablované (prune v apply).
+                    # Žiadny bypass: staré 3-tuple záznamy sa odmietnu.
+                    if len(entry) != 5:
+                        continue
+                    opp_row, ci, t_now, orig_row, fp = entry
+                    with self._lock:
+                        cur = lane.opps.get(opp_row.get("key"))
+                        if cur is None or cur is not orig_row or cur.get("state") != "active":
+                            continue
+                        if lane._active.get(opp_row.get("key")) is not ci:
+                            continue
+                        if _opp_fingerprint(cur) != fp:
+                            continue
+                        self.revalidator.trigger(opp_row, ci[0], now=t_now)
                 except Exception:
                     log.debug("odložený revalidation trigger zlyhal", exc_info=True)
         summary = summarize(lane.key, inp.seq, lane.params, comp)
@@ -1338,7 +1559,8 @@ class ArbSearch:
             settlement_status = "unknown"
             settlement_warning = "Potentially incompatible settlement rules"
             settlement_warning_reason = risk_text or "kompatibilita vyhodnotenia medzi stávkovkami zatiaľ nie je overená"
-        reval_state = self.revalidator.state_for(sb.key) if self.revalidator is not None else {"status": "detected"}
+        reval_state = {"status": "detected"}
+
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "settlement": sb.settlement, "klass": sb.klass,
                 "settlement_status": settlement_status,
@@ -1364,22 +1586,46 @@ class ArbSearch:
     def revalidate_opportunity(self, opp_key: str, *, force: bool = True) -> dict:
         """Manuálna/API revalidácia. LIVE príležitosť nikdy neprejde refresh cestou
         (gateway live nedokáže — baseline #5): vráti aktuálny stav bez invalidácie."""
+        lane = None
+        opp = None
+        sb = None
         with self._lock:
-            opp = None
-            sb = None
-            for lane in self.lanes.values():
-                if opp_key in lane.opps:
-                    opp = dict(lane.opps[opp_key], legs=[dict(l) for l in lane.opps[opp_key]["legs"]])
-                    active_tuple = lane._active.get(opp_key)
+            for ln in self.lanes.values():
+                if opp_key in ln.opps:
+                    lane = ln
+                    opp = dict(ln.opps[opp_key], legs=[dict(l) for l in ln.opps[opp_key]["legs"]])
+                    active_tuple = ln._active.get(opp_key)
                     sb = active_tuple[0] if active_tuple is not None else None
                     break
-        if opp is None:
+        if opp is None or lane is None:
             raise KeyError("opportunity_not_found")
-        if opp.get("live"):
-            return {"ok": True, "key": opp_key, "revalidation": self.revalidator.state_for(opp_key),
-                    "live": True}
-        res = self.revalidator.revalidate_sync(opp, sb, force=force)
-        return {"ok": True, "key": opp_key, "revalidation": res}
+        is_live = bool(opp.get("live"))
+        res = self.revalidator.state_for(opp_key) if is_live \
+            else self.revalidator.revalidate_sync(opp, sb, force=force)
+        with self._lock:
+            cur = lane.opps.get(opp_key)
+            now = _now_from_clock(self)
+            if cur is None:
+                clean = {**res, "allocation": None, "confirmed_profit": None,
+                         "guarantee_verified": False, "quotes_fresh": False,
+                         "estimated_profit": None,
+                         "observed_profit": res.get("confirmed_profit")
+                         if res.get("confirmed_profit") is not None
+                         else res.get("estimated_profit")}
+            else:
+                cur = dict(cur, legs=[dict(l) for l in cur["legs"]])
+                proved = lane._current_proof(
+                    cur, res, res.get("allocation"), now=now,
+                    live_deadline=lane._live_deadline(cur, now) if cur.get("live") else None)
+                clean = lane._sanitize_reval(cur, res, running=bool(getattr(self, "running", True)),
+                                             row_now=now, proved=proved)
+                if is_live and clean.get("status") == "estimated":
+                    clean = {**clean, "estimated_profit": None, "quotes_fresh": False,
+                             "allocation": None}
+        out = {"ok": True, "key": opp_key, "revalidation": clean}
+        if is_live:
+            out["live"] = True
+        return out
 
     def report_incorrect_match(self, opp_key: str, *, author: str = "operator", reason: str = "") -> dict:
         """Operátorská akcia 'Incorrect match' priamo z príležitosti v Inspectore.

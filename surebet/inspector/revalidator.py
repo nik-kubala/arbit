@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 STATE_DETECTED = "detected"
 STATE_REFRESHING = "refreshing"
 STATE_CONFIRMED = "confirmed"
+STATE_ESTIMATED = "estimated"
 STATE_INVALIDATED = "invalidated"
 
 @dataclass
@@ -40,6 +41,10 @@ class RevalidationRecord:
     reason: str | None = None
     original_profit: float | None = None
     confirmed_profit: float | None = None
+    episode_since: float | None = None
+    estimated_profit: float | None = None
+    quotes_fresh: bool = False
+    guarantee_verified: bool = False
     fingerprint: str = ""
     force_fresh: bool = False
     high_roi_review_id: str | None = None
@@ -60,6 +65,11 @@ class RevalidationRecord:
             "reason": self.reason,
             "original_profit": self.original_profit,
             "confirmed_profit": self.confirmed_profit,
+            "episode_since": self.episode_since,
+            "estimated_profit": self.estimated_profit,
+            "quotes_fresh": self.quotes_fresh,
+            "guarantee_verified": self.guarantee_verified,
+            "fingerprint": self.fingerprint,
             "force_fresh": self.force_fresh,
             "high_roi_review_id": self.high_roi_review_id,
             "attempts": self.attempts,
@@ -260,6 +270,7 @@ class ArbRevalidator:
         if not opp_key or opp_rec.get("live"):
             return self.state_for(opp_key)
         fp = _opp_fingerprint(opp_rec)
+        ep_tag = float(opp_rec["active_since"]) if isinstance(opp_rec.get("active_since"), (int, float)) and not isinstance(opp_rec.get("active_since"), bool) else None
         with self._lock:
             if opp_key in self._inflight_opps:
                 self._stats["deduped_opp"] += 1
@@ -270,6 +281,7 @@ class ArbRevalidator:
                 not force
                 and prev is not None
                 and prev.fingerprint == fp
+                and (prev.episode_since is None or ep_tag is None or prev.episode_since == ep_tag)
                 and prev.completed_at is not None
                 and (t - prev.completed_at) < self.cooldown_sec
             ):
@@ -287,6 +299,7 @@ class ArbRevalidator:
                 requested_at=t,
                 original_profit=opp_rec.get("profit"),
                 fingerprint=fp,
+                episode_since=ep_tag,
                 attempts=(prev.attempts + 1) if prev else 1,
                 generation=gen,
                 legs=list(prev.legs) if prev is not None else [],
@@ -302,8 +315,9 @@ class ArbRevalidator:
                 self._inflight_opps[opp_key] = max(0, self._inflight_opps.get(opp_key, 1) - 1)
                 if not self._inflight_opps[opp_key]:
                     self._inflight_opps.pop(opp_key, None)
-                self._records[opp_key] = prev if prev is not None else RevalidationRecord(
-                    opp_key=opp_key, status=STATE_DETECTED, original_profit=opp_rec.get("profit"))
+                if self._records.get(opp_key) is rec:
+                    self._records[opp_key] = prev if prev is not None else RevalidationRecord(
+                        opp_key=opp_key, status=STATE_DETECTED, original_profit=opp_rec.get("profit"))
             return self._records[opp_key].to_dict()
         return rec.to_dict()
 
@@ -321,12 +335,14 @@ class ArbRevalidator:
         if self._closed.is_set():
             return self.state_for(opp_key)
         fp = _opp_fingerprint(opp_rec)
+        ep_tag = float(opp_rec["active_since"]) if isinstance(opp_rec.get("active_since"), (int, float)) and not isinstance(opp_rec.get("active_since"), bool) else None
         with self._lock:
             prev = self._records.get(opp_key)
             if (
                 not force
                 and prev is not None
                 and prev.fingerprint == fp
+                and (prev.episode_since is None or ep_tag is None or prev.episode_since == ep_tag)
                 and prev.completed_at is not None
                 and (t - prev.completed_at) < self.cooldown_sec
                 and opp_key not in self._inflight_opps
@@ -341,6 +357,7 @@ class ArbRevalidator:
                 requested_at=t,
                 original_profit=opp_rec.get("profit"),
                 fingerprint=fp,
+                episode_since=ep_tag,
                 attempts=(prev.attempts + 1) if prev else 1,
                 generation=gen,
                 legs=list(prev.legs) if prev is not None else [],
@@ -371,14 +388,16 @@ class ArbRevalidator:
                     self._stats["deduped_leg"] += 1
                     box = [None]
                     ev = threading.Event()
-                    self._inflight_legs[key] = (ev, box, self._clock())
+                    entry = (ev, box, self._clock())
+                    self._inflight_legs[key] = entry
                     leader = True
                 else:
                     self._stats["deduped_leg"] += 1
             else:
                 ev = threading.Event()
                 box = [None]
-                self._inflight_legs[key] = (ev, box, self._clock())
+                entry = (ev, box, self._clock())
+                self._inflight_legs[key] = entry
                 self._stats["refresh_calls"] += 1
                 leader = True
         if not leader:
@@ -401,7 +420,8 @@ class ArbRevalidator:
             return res
         finally:
             with self._lock:      # #4: najprv odobrať inflight, až potom zobudiť čakateľov
-                self._inflight_legs.pop(key, None)
+                if self._inflight_legs.get(key) is entry:
+                    self._inflight_legs.pop(key, None)
             ev.set()
 
     def _publish_allocation(self, leg_statuses: list[dict[str, Any]], total_stake: float | None = None,
@@ -442,10 +462,30 @@ class ArbRevalidator:
                         "updated": src_leg.get("quote_updated_at")})
         return alloc
 
+    @staticmethod
+    def _is_estimate_only_denial(allocation: dict[str, Any] | None, opp_rec: dict[str, Any]) -> bool:
+        """True len keď je jediným dôvodom bezgarancie settlement unknown/unverified
+        alebo provisional klass pri inak úplnom couvertnom tvare (nie legs_only).
+        Incompatible / chýbajúce / iné triedy nikdy nie sú estimate."""
+        if not isinstance(allocation, dict) or not allocation.get("valid"):
+            return False
+        if allocation.get("payout_basis") == "legs_only" or not allocation.get("states"):
+            return False
+        settlement = str(opp_rec.get("settlement") or allocation.get("settlement") or "")
+        klass = str(opp_rec.get("klass") or allocation.get("klass") or "")
+        if settlement == "incompatible":
+            return False
+        if klass == "confirmed" and settlement == "verified":
+            return False
+        if settlement in ("unverified", "unknown") and klass in ("confirmed", "provisional"):
+            return True
+        return settlement == "verified" and klass == "provisional"
+
     def _finish_record(self, rec: RevalidationRecord, generation: int, *, status: str, reason: str,
                        completed_at: float, force_fresh: bool, review_id, leg_statuses: list[dict[str, Any]],
                        confirmed_profit: float | None, allocation: dict[str, Any] | None,
-                       fresh_enough: bool = False) -> dict[str, Any]:
+                       fresh_enough: bool = False, estimated_profit: float | None = None,
+                       quotes_fresh: bool = False, guarantee_verified: bool = False) -> dict[str, Any]:
         """Zapíše výsledok len ak je job stále aktuálnou generáciou; inak vráti aktuálny záznam.
         Nikdy nevyrobí falošné potvrdenie pre starší/súbežný job (baseline #5)."""
         with self._lock:
@@ -457,13 +497,18 @@ class ArbRevalidator:
             rec.high_roi_review_id = review_id
             rec.legs = leg_statuses
             rec.confirmed_profit = confirmed_profit
-            rec.allocation = allocation if status == STATE_CONFIRMED else None
+            rec.estimated_profit = estimated_profit
+            rec.quotes_fresh = quotes_fresh
+            rec.guarantee_verified = guarantee_verified
+            rec.allocation = allocation if status in (STATE_CONFIRMED, STATE_ESTIMATED) else None
             rec.status = status
             rec.reason = reason
             if status == STATE_CONFIRMED:
                 if fresh_enough:
                     self._stats["fresh_enough"] += 1
                 self._stats["confirmed"] += 1
+            elif status == STATE_ESTIMATED:
+                self._stats["estimated"] = self._stats.get("estimated", 0) + 1
             elif status == STATE_INVALIDATED:
                 self._stats["invalidated"] += 1
             result = rec.to_dict()
@@ -657,7 +702,9 @@ class ArbRevalidator:
                                      "price": float(s.price), "confirmed_at": cat, "quote_age_sec": quote_age})
 
             confirmed_profit: float | None = None
+            estimated_profit: float | None = None
             allocation: dict[str, Any] | None = None
+            estimate_only = False
             if failure_reason is None and len(refreshed_prices) == len(legs) and len(refreshed_prices) >= 2:
                 allocation = self._publish_allocation(leg_statuses, opp_rec.get("stake"), opp_rec=opp_rec)
                 if allocation is not None:
@@ -665,12 +712,19 @@ class ArbRevalidator:
                 else:
                     inv = sum(1.0 / p for p in refreshed_prices)
                     confirmed_profit = round(((1.0 / inv) - 1.0) * 100.0, 3) if inv > 0 else -100.0
-                if confirmed_profit < self.min_profit_pct:
+                if confirmed_profit < self.min_profit_pct \
+                        or (allocation is not None and allocation.get("meets_min_profit") is not True):
                     failure_reason = f"profit_dropped:{confirmed_profit:.2f}%"
                     allocation = None
                 elif allocation is not None and allocation.get("guarantee_safe") is not True:
-                    failure_reason = f"{legs[0].get('bookmaker') or ''}:allocation_not_guaranteed"
-                    allocation = None
+                    if self._is_estimate_only_denial(allocation, opp_rec):
+                        estimate_only = True
+                        estimated_profit = confirmed_profit
+                        confirmed_profit = None
+                        allocation["preliminary"] = True
+                    else:
+                        failure_reason = f"{legs[0].get('bookmaker') or ''}:allocation_not_guaranteed"
+                        allocation = None
                 elif allocation is None:
                     failure_reason = f"{legs[0].get('bookmaker') or ''}:allocation_invalid"
                 else:
@@ -697,17 +751,43 @@ class ArbRevalidator:
                                 failure_reason = f"{ls.get('bookmaker') or ''}:stale_after_refresh"
                                 allocation = None
                                 break
+            if failure_reason is None and estimate_only and allocation is not None and estimated_profit is not None:
+                # Rovnaká high-profit čerstvostná brána ako pri garancii: odhad
+                # z repricovaných cien nesmie prejsť starší než povolený limit.
+                high_roi = self.policy.requires_high_roi_review(estimated_profit)
+                if high_roi:
+                    extra_anom = self._anom_from_rec({**opp_rec, "profit": estimated_profit})
+                    review_id = self._enqueue_high_roi_review(opp_rec, extra_anom, now_done) or review_id
+                if estimated_profit >= self.policy.high_profit_threshold_pct:
+                    hp_limit = self.policy.publish_age_limit(estimated_profit)
+                    for ls in leg_statuses:
+                        age = ls.get("quote_age_sec")
+                        cat = ls.get("confirmed_at")
+                        if (age is None or age > hp_limit
+                                or (high_roi and (cat is None or cat < started_at))):
+                            failure_reason = f"{ls.get('bookmaker') or ''}:stale_after_refresh"
+                            allocation = None
+                            break
+            if failure_reason is None and estimate_only and allocation is not None:
+                return self._finish_record(
+                    rec, generation, status=STATE_ESTIMATED,
+                    reason="fresh_estimate_not_guaranteed",
+                    completed_at=now_done, force_fresh=global_force, review_id=review_id,
+                    leg_statuses=leg_statuses, confirmed_profit=None, allocation=allocation,
+                    estimated_profit=estimated_profit, quotes_fresh=True, guarantee_verified=False)
             if failure_reason is None:
                 return self._finish_record(
                     rec, generation, status=STATE_CONFIRMED,
                     reason="refreshed" if to_refresh else "fresh_enough",
                     completed_at=now_done, force_fresh=global_force, review_id=review_id,
                     leg_statuses=leg_statuses, confirmed_profit=confirmed_profit, allocation=allocation,
+                    estimated_profit=confirmed_profit, quotes_fresh=True, guarantee_verified=True,
                     fresh_enough=not to_refresh)
             return self._finish_record(
                 rec, generation, status=STATE_INVALIDATED, reason=failure_reason,
                 completed_at=now_done, force_fresh=global_force, review_id=review_id,
-                leg_statuses=leg_statuses, confirmed_profit=confirmed_profit, allocation=None)
+                leg_statuses=leg_statuses, confirmed_profit=confirmed_profit,
+                estimated_profit=estimated_profit, allocation=None)
         except Exception as e:
             log.debug("revalidácia príležitosti %s zlyhala", opp_key, exc_info=True)
             try:

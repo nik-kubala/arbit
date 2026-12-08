@@ -244,11 +244,14 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                 th.start()
                 base_url = f"http://127.0.0.1:{server.server_address[1]}"
                 try:
-                    # Button POST (force) -> confirmed with allocation + actual ages.
+                    # Button POST (force) -> estimated (unknown settlement, fresh exact
+                    # repriced quotes) with preliminary allocation + actual ages.
                     clock.t = now + 5
                     out = _post(base_url + "/api/arb/revalidate", {"key": key, "force": True})
-                    assert out["ok"] and out["revalidation"]["status"] in ("confirmed", "invalidated"), out
-                    assert out["revalidation"].get("allocation") is None or out["revalidation"]["allocation"].get("guarantee_safe") is True, out
+                    assert out["ok"] and out["revalidation"]["status"] in ("confirmed", "invalidated", "estimated"), out
+                    assert out["revalidation"].get("allocation") is None or out["revalidation"]["allocation"].get("guarantee_safe") is True \
+                        or out["revalidation"]["status"] == "estimated", out
+                    assert out["revalidation"].get("confirmed_profit") is None or out["revalidation"]["status"] == "confirmed", out
                     legs = out["revalidation"]["legs"]
                     assert all(l["quote_updated_at"] is not None for l in legs), legs
                     assert all(l["quote_age_sec"] is not None and l["quote_age_sec"] <= 10 for l in legs), legs
@@ -271,13 +274,15 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                     assert timed["status"] == "invalidated" and "timeout" in timed["reason"], timed
                     preserved = next((l for l in timed["legs"] if l["selection_id"] == legs[0]["selection_id"]), None)
                     assert preserved is not None and preserved.get("confirmed_at") == prior_stamp, (preserved, prior_stamp)
-                    # Restore: provisional lane (unknown settlement) correctly fail-closes
-                    # without guarantee; verified path is covered by wave2b E2E.
+                    # Restore: provisional lane (unknown settlement) -> fresh estimate,
+                    # never guarantee; verified path is covered by wave2b E2E.
                     mode[0] = "confirm"
                     clock.t = now + 20
                     again = rev.revalidate_sync(opps[0], None, now=clock.t, force=True)
-                    assert again["status"] in ("confirmed", "invalidated"), again
-                    assert again.get("allocation") is None or again["allocation"].get("guarantee_safe") is True, again
+                    assert again["status"] in ("confirmed", "invalidated", "estimated"), again
+                    assert again.get("allocation") is None or again["allocation"].get("guarantee_safe") is True \
+                        or again["status"] == "estimated", again
+                    assert again.get("confirmed_profit") is None or again["status"] == "confirmed", again
                 finally:
                     server.shutdown()
                     rev.close(wait=False)

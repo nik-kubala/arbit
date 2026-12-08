@@ -555,6 +555,8 @@ def run():
     from .inspector.tests_revalidation2 import run as run_inspector_revalidation2
     from .inspector.tests_blocked_capture import run as run_inspector_blocked
     from .inspector.tests_proof_gates import run as run_inspector_proof_gates
+    from .inspector.tests_restart_profit import run as run_inspector_restart_profit
+    from .inspector.tests_revalidation_estimate import run as run_inspector_estimates
     from .inspector.tests_ui_replay import run as run_inspector_ui_replay
     from . import arbitrage_calc_tests
     from . import tests_scanner_arb_history, tests_scanner_spool
@@ -588,6 +590,8 @@ def run():
     run_inspector_revalidation2()       # vláknové _pull+refresh, E2E button POST, stop-race, timestamps
     run_inspector_blocked()             # blocked genuine detekcie: preliminary→invalid, last_seen/verification
     run_inspector_proof_gates()       # genuine current proof, LIVE lane proof, coalescing/silent/1-leg gates
+    run_inspector_restart_profit()  # start() explicit->default: revalidator prah=MIN_PROFIT, repriced <min neconfirm
+    run_inspector_estimates()
     run_inspector_ui_replay()         # producer frozen payloads (browser/node opt-in CLI)
     arbitrage_calc_tests.test_presentation_profit_floor_and_guarantee()
     tests_scanner_arb_history.run()

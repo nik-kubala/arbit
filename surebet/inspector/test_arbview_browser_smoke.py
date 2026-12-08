@@ -48,6 +48,18 @@ MATRIX_JS = r"""
     rounding_note: "cents_recomputed", payout_basis: "market_outcomes", constraints: [], uncertainty: [],
     states: [{ state: "home", payout: 101.5, profit_eur: 1.5, profit_pct: 1.5 }],
     legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.03, stake: 50, payout: 101.5, fixture_id: "fx1", fixture: "fx1", market_id: "1", selection_id: "s1" }] };
+  const estAlloc = { ...allocOk, guarantee_safe: false, preliminary: true, total_stake: 100,
+    worst_payout: 103, profit_eur: 3, profit_pct: 3,
+    legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.03, stake: 50, payout: 101.5, fixture_id: "fx1", fixture: "fx1", market_id: "1", selection_id: "s1" }] };
+  const estOpp = (key, priceOverride) => {
+    const o = mkOpp(key, { actionable: false, withDl: true,
+      revalidation: { status: "estimated", estimated_profit: 3.0, confirmed_profit: null,
+        guarantee_verified: false, completed_at: 99, allocation: estAlloc,
+        legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] } });
+    o.allocation = null; o.preliminary_allocation = estAlloc;
+    if (priceOverride != null) o.legs = o.legs.map((l) => ({ ...l, price: priceOverride }));
+    return o;
+  };
   const cases = [
     ["confirmed-actionable+dl", mkOpp("c1", { actionable: true, withDl: true, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
     ["confirmed-actionable-dl", mkOpp("c2", { actionable: true, withDl: false, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
@@ -55,6 +67,8 @@ MATRIX_JS = r"""
     ["confirmed-nonactionable-dl", mkOpp("c4", { actionable: false, withDl: false, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
     ["expired+dl", mkOpp("c5", { actionable: true, withDl: true, revalidation: { status: "detected" } }), 111],
     ["expired-dl", mkOpp("c6", { actionable: true, withDl: false, revalidation: { status: "detected" } }), 111],
+    ["estimated-exact", estOpp("e1"), 100],
+    ["estimated-priceflip", estOpp("e2", 2.60), 100],
   ];
   const a = { running: true };
   for (const [kind, o, n] of cases) {
@@ -64,12 +78,28 @@ MATRIX_JS = r"""
       tmp.innerHTML = html;
       const text = tmp.textContent.replace(/\s+/g, " ").trim();
       const links = [...tmp.querySelectorAll("a")].map((x) => x.getAttribute("href"));
-      results.push({ kind, ok: true, text: text.slice(0, 220), links, hasBetslip: links.some((h) => h && h.includes("betslip")) });
+      results.push({ kind, ok: true, text: text.slice(0, 220), links, hasBetslip: links.some((h) => h && h.includes("betslip")), hasStake: text.includes("50.00 €"), hasEstimated: text.includes("odhad"), hasConfirmedWord: /(^| )potvrdená( |$)/.test(text), hasDetectedWord: text.includes("detekovaná") });
     } catch (e) {
       results.push({ kind, ok: false, error: String(e), stack: String(e.stack).split("\n").slice(0, 4) });
     }
   }
-  // Všetkých 6 kariet naraz (jeden render) — zachytí prípadný pád na prvej akčnej karte.
+  try {
+    const histHtml = histTransitionsHtml({ transitions: [
+      { id: 1, at: 99, kind: "revalidated", state: "active", profit: 3, identity_verified: true, publication_verified: false,
+        revalidation: { status: "estimated", estimated_profit: 3, confirmed_profit: null, completed_at: 99 } },
+      { id: 2, at: 100, kind: "profit_changed", state: "active", profit: 4, identity_verified: true, publication_verified: false,
+        revalidation: { status: "detected" } },
+    ] });
+    const htmp = document.createElement("div"); htmp.innerHTML = histHtml;
+    const htext = htmp.textContent.replace(/\s+/g, " ").trim();
+    results.push({ kind: "history-estimated", ok: true, text: htext.slice(0, 400),
+      hasEstimatedOdhad: htext.includes("estimated (odhad)"),
+      hasOdhadProfit: htext.includes("3.00 % odhad"),
+      leaksConfirmed: htext.includes("confirmed_profit") });
+  } catch (e) {
+    results.push({ kind: "history-estimated", ok: false, error: String(e), stack: String(e.stack).split("\n").slice(0, 4) });
+  }
+  // Všetkých 8 kariet naraz (jeden render) — zachytí prípadný pád na prvej akčnej karte.
   try {
     document.querySelector("#app").innerHTML = cases.map(([, o, n]) => oppCard(o, a, n, new Set())).join("");
     results.push({ kind: "render-all-6", ok: true, cards: document.querySelectorAll(".opp").length,
@@ -110,12 +140,26 @@ def run(chrome: str, out_json: Path, out_png: Path) -> int:
 
     rendered_all = next((r for r in results if r.get("kind") == "render-all-6"), {})
     fails = [r for r in results if not r.get("ok")]
+    by_kind = {r.get("kind"): r for r in results}
+    est_exact = by_kind.get("estimated-exact") or {}
+    est_flip = by_kind.get("estimated-priceflip") or {}
+    hist_est = by_kind.get("history-estimated") or {}
+    est_ok = (
+        est_exact.get("hasEstimated") is True and est_exact.get("hasStake") is True
+        and est_exact.get("hasBetslip") is False and est_exact.get("hasConfirmedWord") is False
+        and est_exact.get("hasDetectedWord") is False
+        and est_flip.get("hasEstimated") is True and est_flip.get("hasStake") is False
+        and est_flip.get("hasBetslip") is False and est_flip.get("hasConfirmedWord") is False
+        and est_flip.get("hasDetectedWord") is False
+        and hist_est.get("hasEstimatedOdhad") is True and hist_est.get("hasOdhadProfit") is True
+    )
     report = {
         "matrix": results,
         "network_requests": requests,
         "network_count": len(requests),
         "render_all_6": rendered_all,
-        "passed": not fails and rendered_all.get("cards") == 6 and len(requests) == 0 and all((r.get("hasBetslip") is True) == (r.get("kind") == "confirmed-actionable+dl") for r in results if r.get("kind") != "render-all-6"),
+        "estimated_ok": est_ok,
+        "passed": not fails and rendered_all.get("cards") == 8 and len(requests) == 0 and est_ok and all((r.get("hasBetslip") is True) == (r.get("kind") == "confirmed-actionable+dl") for r in results if r.get("kind") not in ("render-all-6", "history-estimated")),
     }
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if report["passed"] else 1

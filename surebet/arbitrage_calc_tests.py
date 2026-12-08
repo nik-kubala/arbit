@@ -113,7 +113,7 @@ def test_presentation_two_and_three_way() -> None:
     assert v["valid"] and v["rounding_note"] == "as_allocated" and v["payout_basis"] == "market_outcomes", v
     assert v["profit_pct"] == 21.81 and v["total_stake"] == 100.0, v
     assert v["theoretical_profit_pct"] > v["profit_pct"] and v["delta_pct"] < 0, v
-    assert v["guarantee_safe"] and v["meets_min_profit"], v
+    assert not v["guarantee_safe"] and v["meets_min_profit"], v  # bez overeného settlementu iba výpočet
     assert [l["payout"] for l in v["legs"]] == [121.84, 121.81], v["legs"]   # 55,38*2,2 / 44,62*2,73
     v3 = allocation_presentation([{"outcome": o, "bookmaker": b, "price": p, "market": "h2h"}
                                   for o, b, p in (("home", "Bet365", 3.4), ("draw", "TipsportSK", 3.3), ("away", "Bet365", 3.6))],
@@ -222,7 +222,7 @@ def test_presentation_invalid_and_thresholds() -> None:
     v2b = allocation_presentation([{"outcome": "home", "bookmaker": "Bet365", "price": 2.2, "market": "h2h"},
                                    {"outcome": "away", "bookmaker": "TipsportSK", "price": 2.73, "market": "h2h"}],
                                   total_stake=100.0, min_profit_pct=1.0)
-    assert v2b["profitable"] and v2b["meets_min_profit"] and v2b["guarantee_safe"], v2b
+    assert v2b["profitable"] and v2b["meets_min_profit"] and not v2b["guarantee_safe"], v2b
     v3 = allocation_presentation([2.0, 2.0], total_stake=-5)
     assert v3["valid"] is False and "invalid_total" in v3["errors"], v3
     # fail-closed (Main): zero stake, non-finite stake/price nikdy nie sú valid/guarantee
@@ -345,6 +345,11 @@ def test_presentation_profit_floor_and_guarantee() -> None:
            {"outcome": "away", "bookmaker": "B", "price": 2.5, "stake": 50.0, "market": "h2h"}]
     v = allocation_presentation(src, min_profit_pct=25.0, **ctx())
     assert v["profit_pct"] == 25.0 and v["profitable"] and v["meets_min_profit"] and v["guarantee_safe"], v
+    for sem, cls in [(None, "confirmed"), ("unknown", "confirmed"), ("unverified", "confirmed"),
+                     ("verified", None), ("verified", "invalid"), ("verified", "provisional")]:
+        estimate = allocation_presentation(src, min_profit_pct=25.0, **ctx(settlement=sem, klass=cls))
+        assert estimate["valid"] and estimate["profit_eur"] == 25.0 and estimate["meets_min_profit"], estimate
+        assert estimate["guarantee_safe"] is False, (sem, cls, estimate)
     v = allocation_presentation(src, min_profit_pct=25.01, **ctx())
     assert v["profitable"] and not v["meets_min_profit"] and not v["guarantee_safe"], v
     # Exaktná desatinná hranica: 2.005/2.005 na 100 EUR -> worst 100.25, prah 0.25 % musí prejsť

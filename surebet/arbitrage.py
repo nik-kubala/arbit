@@ -487,7 +487,7 @@ def allocation_presentation(source, total_stake: float | None = None, round_to: 
     if klass_v == PROVISIONAL:
         constraints.append("provisional")
     guarantee = bool(full_cent and basis_out != "legs_only" and meets
-                     and settlement_v != "incompatible" and klass_v != PROVISIONAL)
+                     and settlement_v == "verified" and klass_v == CONFIRMED)
     return {"valid": True, "errors": [], "payout_basis": basis_out, "legs": legs_out, "states": states,
             "total_stake": total, "requested_total_stake": total_stake,
             "profit_pct": profit_pct, "profit_eur": round(worst - total, 2),

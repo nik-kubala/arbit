@@ -133,6 +133,8 @@ flowchart LR
   Na odporúčanie vkladu treba zisk aspoň jeden celý cent aj pri najhoršom výsledku
   a splnený aktívny limit ROI príslušného hľadania, vrátane LIVE. Nulový ani záporný
   limit z prehry či návratnosti bez zisku neurobí príležitosť.
+  Výnos pri neoverených pravidlách vyhodnotenia je iba odhad, aj keď presahuje limit.
+  Nové hľadanie bez vlastného limitu používa nastavené minimum, nie limit z predošlého behu.
   Neúspech neposúva čas posledného potvrdenia. Experimentálne profily naďalej fungujú mimo hlavného rozhrania.
 
 ### História príležitostí
@@ -140,6 +142,9 @@ flowchart LR
 Jedna kombinácia presných natívnych nôh môže mať viac epizód. Archív zachová prvý a posledný známy
 stav epizódy a prechody medzi stavmi; historický vklad nie je pokyn na stávku. Reštart producenta
 ukončí jeho nedokončené epizódy ako prerušené, nie ako potvrdené ani ako preukázateľne expirované.
+Pri aktualizácii archívu sa z prerušených záznamov odstráni nesprávny dôvod expirácie či zamietnutia.
+Ak sa posledná snímka nedá prečítať, migrácia nesmie odstrániť zachovanú staršiu projekciu.
+Už zmazané snímky vie obnoviť iba záloha, ktorá ich ešte obsahuje.
 Zmena kurzu alebo vkladu pre konkrétny výber sa archivuje aj pri nezmenenom celkovom ROI.
 Overenie identity zápasu nie je overením publikácie. Kladné rozhodnutie o publikácii sa zaznamenáva až
 za publikačným filtrom Scannera; pri starších záznamoch bez tohto údaja je výsledok neznámy.

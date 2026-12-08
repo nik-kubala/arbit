@@ -20,7 +20,8 @@ from .tests import _Clock
 def _row(clock, *, live=False, price_a=2.20, price_b=2.20, settlement="verified", last_seen=None):
     now = clock.t
     return {"key": "opp-proof", "live": live, "market": "h2h", "label": "h2h",
-            "identity_verified": True, "settlement": settlement, "klass": "confirmed",
+            "identity_verified": True, "identity_valid_until": now + 3600, "max_age": 30.0 if live else 600.0,
+            "settlement": settlement, "klass": "confirmed",
             "identity_provisional": False, "match_confidence": {"score": 100, "pairs": []},
             "profit": 5.0, "best_profit": 5.0, "stake": 100.0, "state": "active",
             "reason": None, "invalid_at": None, "first_seen": now - 100,
@@ -230,11 +231,11 @@ def test_actionable_until_contract():
     r_stop = _row(clock, last_seen=now)
     r_stop["identity_valid_until"] = now + 3600
     assert _lane_with(clock, r_stop, _reval(clock, r_stop, at=now)).view(False)[0].get("actionable_until") is None
-    # LIVE genuine: quote-bound z lane updated (profit_pct=10 -> limit 15 s; updated=now-5 -> now+10)
+    # LIVE genuine: quote-bound z lane updated + LIVE max_age riadku (30 s; updated=now-5 -> now+25).
     r_live = _row(clock, live=True, last_seen=now)
     r_live["identity_valid_until"] = now + 3600
     v_live = _lane_with(clock, r_live, {"status": "detected", "allocation": None, "legs": []}).view(True)[0]
-    assert v_live["actionable"] is True and v_live["actionable_until"] == now + 10, v_live
+    assert v_live["actionable"] is True and v_live["actionable_until"] == now + 25, v_live
 
 
 def test_live_lane_proof_stakes_only_when_genuine():
@@ -274,12 +275,110 @@ def test_live_preliminary_respects_active_min_profit():
     v0 = lane0.view(True)[0]
     assert v0["actionable"] is True and v0["allocation"] is not None, v0
     # unset (None) -> config fallback LIVE_MIN_PROFIT (3.0) > 2.5% -> not actionable
-    assert _cfg.LIVE_MIN_PROFIT > 2.5, _cfg.LIVE_MIN_PROFIT
+    from unittest.mock import patch
     rowf = _row(clock, live=True, price_a=2.05, price_b=2.05)
     lanef = _lane_with(clock, rowf, detected)
     lanef.search.params = {"min_profit": None, "stake": 100.0}
-    vf = lanef.view(True)[0]
+    with patch.object(_cfg, "LIVE_MIN_PROFIT", 3.0), patch.object(_cfg, "MIN_PROFIT", 1.0):
+        vf = lanef.view(True)[0]
     assert vf["actionable"] is False and vf["allocation"] is None, vf
+
+def test_live_expired_identity_quote_hides_all_stakes():
+    """LIVE proof deadline = identity_valid_until (publication.validate s LIVE max_age)
+    + quote updated+row.max_age. Ani PREMATCH publish-age (30 s) ani preliminary/
+    revalidation fallback nesmie stařité quoty otvoriť. Equality = expired (UI > n)."""
+    clock = _Clock()
+    now = clock.t
+    detected = {"status": "detected", "allocation": None, "legs": []}
+    # valid: updated 5 s ago, max_age 30 -> quote deadline now+25 < identity now+3600;
+    # age 31 by PREMATCH high-profit would fail, LIVE 30 s passes (profit irrelevant).
+    row = _row(clock, live=True)
+    row["profit"] = 12.0
+    v = _lane_with(clock, row, detected).view(True)[0]
+    assert v["actionable"] is True and v["actionable_until"] == now + 25, v
+    assert v["allocation"] is not None and v["stake"] is not None, v
+    assert all(l.get("stake") is not None for l in v["legs"]), v["legs"]
+    # equality on quote deadline: clock at min(updated)+30 -> expired, no stakes anywhere
+    clock.t = now + 25
+    v = _lane_with(clock, row, detected).view(True)[0]
+    assert v["actionable"] is False and v["actionable_until"] is None, v
+    assert v["allocation"] is None and v["stake"] is None, v
+    assert v.get("preliminary_allocation") is None, v
+    assert all(l.get("stake") is None and l.get("link") is None for l in v["legs"]), v["legs"]
+    assert (v.get("revalidation") or {}).get("allocation") is None, v
+    # recovery: fresh quote leg restores actionable with new deadline
+    clock.t = now
+    row_rec = _row(clock, live=True)
+    row_rec["legs"][0]["updated"] = now - 2
+    row_rec["legs"][1]["updated"] = now - 2
+    v = _lane_with(clock, row_rec, detected).view(True)[0]
+    assert v["actionable"] is True and v["actionable_until"] == now + 28, v
+    # identity equality/expired -> not actionable, no preliminary/reval stakes
+    for ident in (now, now - 1):
+        r = _row(clock, live=True)
+        r["identity_valid_until"] = ident
+        v = _lane_with(clock, r, detected).view(True)[0]
+        assert v["actionable"] is False and v["actionable_until"] is None, v
+        assert v["allocation"] is None and v["stake"] is None, v
+        assert v.get("preliminary_allocation") is None, v
+    # missing/zero/bool/non-finite updated on ANY leg -> not actionable, hidden stakes
+    for bad in (None, 0, True, float("nan"), float("inf")):
+        r = _row(clock, live=True)
+        r["legs"][1]["updated"] = bad
+        v = _lane_with(clock, r, detected).view(True)[0]
+        assert v["actionable"] is False and v["actionable_until"] is None, (bad, v)
+        assert v["allocation"] is None and v["stake"] is None, (bad, v)
+        assert v.get("preliminary_allocation") is None, (bad, v)
+        assert all(l.get("stake") is None for l in v["legs"]), (bad, v["legs"])
+    # stale quote only on one leg -> min(updated) governs, hidden
+    r = _row(clock, live=True)
+    r["legs"][0]["updated"] = now - 31
+    v = _lane_with(clock, r, detected).view(True)[0]
+    assert v["actionable"] is False and v["allocation"] is None, v
+    assert v.get("preliminary_allocation") is None, v
+    # confirmed revalidation fallback must not leak when LIVE proof expired
+    r = _row(clock, live=True)
+    rv = _reval(clock, r, at=now)
+    clock.t = now + 40
+    v = _lane_with(clock, r, rv).view(True)[0]
+    assert v["actionable"] is False and v["allocation"] is None and v["stake"] is None, v
+    assert v.get("preliminary_allocation") is None, v
+    assert (v.get("revalidation") or {}).get("allocation") is None, v
+    assert v.get("confirmed_profit") is None, v
+    clock.t = now
+    # identity-bound deadline: valid identity sooner than quote
+    r = _row(clock, live=True)
+    r["identity_valid_until"] = now + 10
+    v = _lane_with(clock, r, detected).view(True)[0]
+    assert v["actionable"] is True and v["actionable_until"] == now + 10, v
+    # no LIVE max_age on row -> fail closed (never PREMATCH fallback)
+    r = _row(clock, live=True)
+    r["max_age"] = None
+    v = _lane_with(clock, r, detected).view(True)[0]
+    assert v["actionable"] is False and v["actionable_until"] is None, v
+    assert v.get("preliminary_allocation") is None, v
+    # boundary: clock jumps after first read in view -> one now/deadline per row,
+    # never actionable=True with actionable_until=None; invalid clock fail-closed.
+    for vals, want in (((now, now + 100), True), ((float("nan"), now), False),
+                       ((None, now), False)):
+        tc = iter(vals).__next__
+        base = _Clock()
+        r = _row(base, live=True)
+        r["last_seen"] = now
+        v = _lane_with(tc, r, detected).view(True)[0]
+        assert v["actionable"] is want, (vals, v)
+        assert (v["actionable_until"] is not None) is want, (vals, v)
+        if not want:
+            assert v["allocation"] is None and v["stake"] is None, (vals, v)
+            assert v.get("preliminary_allocation") is None, (vals, v)
+    class _BoomClock:
+        def __call__(self):
+            raise RuntimeError("clock down")
+    r = _row(_Clock(), live=True)
+    r["last_seen"] = now
+    v = _lane_with(_BoomClock(), r, detected).view(True)[0]
+    assert v["actionable"] is False and v["actionable_until"] is None, v
+    assert v.get("preliminary_allocation") is None, v
 
 
 def test_opp_key_in_hook_and_transition_persisted():
@@ -455,6 +554,7 @@ def run() -> None:
     test_actionable_until_contract()
     test_live_lane_proof_stakes_only_when_genuine()
     test_live_preliminary_respects_active_min_profit()
+    test_live_expired_identity_quote_hides_all_stakes()
     test_opp_key_in_hook_and_transition_persisted()
     test_coalescing_cutoff_and_close_bounded()
     test_one_leg_nan_inf_and_silent_classification()
