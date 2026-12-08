@@ -38,6 +38,10 @@ Zvolený je **D**: jediný klient pre inicializáciu aj API, reláciu spravuje p
 
 Discovery a plný detail sú úplná zberová vrstva; filtrovaný pohľad je aditívna rýchla vrstva. Nenájdený výber v pohľade sa nemaže. Čas štartu požiadavky určuje poradie pretekajúcich odpovedí; čas prijatia platí iba pre explicitne doručené údaje. PREMATCH kandidát má TTL 300 s, nie automatické 300-sekundové povolenie na publikáciu.
 
+**Priorita cien.** Balík Tipsportu posiela v existujúcom pláne Gateway voliteľný `scheduling` fragment. Počíta iba ponúkané výbery, ktorých trh prešiel spoločnou klasifikáciou pre jednotlivé stávky; neznamená to zhodu zápasu ani povolenie na publikovanie. Rozlišuje posledný doklad z v2 a z konkrétneho pohľadu v3. Úplnosť trhu sa neopiera iba o vrátené bunky: čas trhu určuje aj jeho najstaršia bunka. Nový termín v poradí nikdy nemení `confirmed_at`.
+
+V detailnej fronte majú prednosť overené zápasy s vhodnými trhmi, ostatné overené zápasy a potom vhodné trhy s menej ako 120 s do expirácie alebo už po nej. Pri splatnom trhu nepokrytom hromadnými odpoveďami nemusí detail čakať 600–3 600 s na obnovu štruktúry; tá istá žiadosť sa nespúšťa v slučke. Ostávajú rezervy na nové zápasy, neklasifikovanú ponuku a vzdialené štarty. Poradie deklarovaných pohľadov vychádza z doloženého pokrytia; nový pohľad dostane prvú skúšku. Žiadny obsah plánu nezvyšuje povolené tempo, nepotvrdzuje absentujúci kurz ani nezakladá overenú identitu.
+
 ## Prečo táto stratégia
 
 Prevádzkové meranie referencie potvrdzuje, že jeden pohľad môže obslúžiť viac zápasov. Nepotvrdzuje, že lacnejšie nahradí každý detail, ani úplnosť výsledku pre všetky požadované športy. Preto má detail vlastnú kapacitu aj po získaní cien cez pohľad. Dve hráčske rodiny s opakovaným nulovým počtom mapovaných riadkov nie sú dôkaz neexistencie týchto trhov. Na diagnostiku patrí surová odpoveď a dôvod odmietnutia, nie zvyšovanie tempa.
@@ -49,6 +53,10 @@ Prevádzkové meranie referencie potvrdzuje, že jeden pohľad môže obslúži�
 ## Mapovanie na kontrakt
 
 Natívna identita je `(matchId, eventId, oppId)`; `oppNumber` je označenie výsledku, nie identifikátor. Natívny typ, pohľad, tabuľka, box a jeho podmienky sa nesmú zamieňať za dobu hry alebo settlement. Zachovávajú sa natívne ceny aj pri pozastavení; neprístupný alebo neidentifikovateľný výber nesmie overiť tip. Dôkaz významu je v `mapping.py` a v archivovaných vstupoch, nie v samotnom názve pohľadu. Nejasný rozsah, účastník, jednotka či push znamená bez výpočtu; spoločná kontrola nevydá neoverené pravidlá za kompatibilné.
+
+Účastnícke ID z `homeParticipants` / `visitingParticipants` sú lokálne pre Tipsport. O ich poradí rozhoduje začiatok požiadavky obsahujúcej tento dôkaz, nie príchod poslednej hlavičky zápasu. Zoznam bez údajov o tímoch nemení predchádzajúci dôkaz; novší detail bez tímov ruší staré ID. Výmena alebo strata ID je obsahová zmena, nie cenové potvrdenie.
+
+V produkčnej vzorke 8. 12. mali Genk – OH Leuven (`8319350`) aj Coventry – Aston Villa (`8285862`) identifikátory tímov, súťaže a ročníka, no prázdne externé `refs`. Smer, súťaž a čas zodpovedali [rozpisu Pro League](https://www.proleague.be/wedstrijden/seizoen-2026-2027-jupiler-pro-league-14-krc-genk-vs-oh-leuven-716) a [rozpisu Premier League](https://www.premierleague.com/en/news/4743152/fixture-amendments-for-premier-league-matches-in-december/). Ani jedna stránka nepriraďuje obe natívne ID stávkových zdrojov k spoločnému ID. Dôkazy sú v existujúcich návrhoch Review Queue `rq_dfe0cd12cee00e02` a `rq_21135c50934b49aa`; oba ostali `pending`, nie automaticky overené.
 
 ## Konfigurácia, spustenie, testy
 

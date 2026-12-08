@@ -655,7 +655,7 @@ export class TipsportCollector {
       if (lane === 'view' && viewDue) return await execView(viewDue);
       if (lane === 'detail') {
         if (detailPick) {
-          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, far: detailPick.far});
+          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far});
           if (this.detailHistory.length > 40) this.detailHistory.shift();
           return await this.execute('detail:' + detailPick.id, () => this.runDetail(detailPick.id), {kind: 'detail', fixtureId: detailPick.id});
         }
@@ -742,6 +742,21 @@ export class TipsportCollector {
             age: ago(this.discovery.finishedAt)}},
         views: this.views.summary(n),
         verify: {...this.verifyReg.stats, pending: this.verifyReg.size},
+        // Plánovací signál brány z POSLEDNÉHO známeho plánu (menovatele explicitné): počty zápasov
+        // v riadkoch, súčty použiteľných/splatných kľúčov a pokryté pohľady. Bez fragmentu je signál
+        // neprítomný (`present:false`) – nula sa nikdy nehlási ako meraná hodnota.
+        scheduling: (() => {
+          const pl = this.d.plan && this.d.plan();
+          const sch = pl && pl.scheduling && pl.scheduling.tipsport;
+          if (!sch || typeof sch.rows !== 'object' || !sch.rows) return {present: false};
+          let ek = 0, dk = 0, dd = 0, rows = 0;
+          for (const r of Object.values(sch.rows)) {
+            if (!Array.isArray(r) || r.length < 5) continue;
+            rows++; ek += num(r[0]) || 0; dk += num(r[1]) || 0; dd += num(r[4]) || 0;
+          }
+          return {present: true, age: ago(pl.at), rows, eligible_keys: ek, due_keys: dk, detail_only_due: dd,
+            views_measured: sch.views && typeof sch.views === 'object' ? Object.keys(sch.views).length : 0};
+        })(),
         workload,
         wire_bytes: null,                          // upstream wire bajty tento transport nemeria; len dekódované v ops[].bytes
       }};

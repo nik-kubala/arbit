@@ -4,6 +4,7 @@ import {TipsportCollector, fetchExpression, TIPSPORT_ORIGIN} from './tipsport.mj
 import './test-tipsport-gateway.mjs';
 import './test-tipsport-plan.mjs';
 import './test-tipsport-schedule.mjs';
+import './test-tipsport-scheduling-order.mjs';
 import './test-tipsport-exact.mjs';
 
 let at = 1000, attempts = 0;

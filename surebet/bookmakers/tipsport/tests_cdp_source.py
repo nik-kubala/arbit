@@ -704,6 +704,103 @@ def test_future_envelope_or_foreign_url_never_becomes_price():
     assert src.accept({**item, "url": DETAIL_URL.replace("www.tipsport.sk", "example.invalid")}) and not src.collect()
 
 
+def test_explicit_offer_participants_survive_without_detail():
+    # Syntetická ponuka s natívnymi poliami z archívu; zoznam bez týchto polí nie je vyvrátením.
+    now = CAPTURE_AT
+    src = CaptureSource(clock=_clock(now))
+    match = _detail(now)["data"]["match"]
+    item = _bulk(now, started=now - 1, start=now + 7200)
+    row = item["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]["matches"][0]
+    for key in ("nameFull", "homeParticipants", "visitingParticipants"):
+        row[key] = match[key]
+    assert src.accept(item) is None
+    assert _fx(src).participant_ids == ("team:36207", "team:45703")
+
+
+def test_detail_teams_survive_lost_header_race():
+    """Preteky hlavičiek: zoznam s novším kľúčom aplikovaný pred pomalým detailom získa hlavičku,
+    ale účastnícke ID (nesie ich len detail) sa nesmú stratiť – držia sa v zázname detailu.
+    Pred opravou: `participant_ids` bolo None presne podľa poradia uploadov."""
+    now = CAPTURE_AT + 4000.0
+    start = now + 7200.0
+    # Najprv dôkaz, že rovnaké uploady v priamom poradí ID nesú (záznam detailu ich má).
+    src = CaptureSource(clock=_clock(now))
+    assert src.accept(_detail(100.0, started=99.5, start=start)) is None
+    assert src.accept(_list(200.0, started=199.5, start=start)) is None
+    fx = _fx(src)
+    assert fx.participant_ids == ("team:36207", "team:45703")
+    # Preteky: zoznam s novším started sa aplikuje skôr, pomalý detail (starší started) príde po ňom.
+    src2 = CaptureSource(clock=_clock(now))
+    assert src2.accept(_list(200.0, started=199.5, start=start)) is None
+    assert src2.accept(_detail(150.0, started=100.0, start=start)) is None
+    fx2 = _fx(src2)
+    assert fx2 is not None and len(fx2.markets) == 14, "štruktúra detailu sa aplikuje aj po prehranej hlavičke"
+    assert fx2.participant_ids == ("team:36207", "team:45703"), \
+        "účastnícke ID detailu nesmú závisieť od poradia uploadov hlavičiek"
+    assert not fx2.identity_conflict
+
+
+def test_newer_detail_without_participants_clears_stale_ids():
+    """Detail je jediná autorita účastníckych ID: najnovší detail bez nich znamená žiadne ID,
+    nie zdedené staré (tie by vyzerali ako aktuálny doklad, ktorý natívna odpoveď už nepotvrdzuje)."""
+    now = CAPTURE_AT + 4000.0
+    start = now + 7200.0
+    src = CaptureSource(clock=_clock(now))
+    assert src.accept(_detail(100.0, started=99.5, start=start)) is None
+    assert _fx(src).participant_ids == ("team:36207", "team:45703")
+
+    def strip(data):
+        data["match"].pop("homeParticipants", None)
+        data["match"].pop("visitingParticipants", None)
+    assert src.accept(_detail(200.0, started=199.5, start=start, mutate=strip)) is None
+    fx = _fx(src)
+    assert fx.participant_ids is None and not fx.identity_conflict, \
+        "novší detail bez účastníkov zahodí zastarané ID, nenechá ich visieť"
+
+
+def test_detail_box_evidence_reaches_market_extra():
+    """Natívne doklady tabuľky/boxu (`eventStatId`, viditeľnosť a pozícia mena boxu, `eventNoteId`)
+    nesie parser detailu – cez štruktúru musia prejsť do `Market.extra`, kde ich číta Review Queue.
+    V detaile 8424987 má `TOTAL_PARTICIPANT` box `nameVisible=True` a `namePosition='TOP'`."""
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    assert src.accept(_detail(100.0, started=99.5, start=now + 7200.0)) is None
+    fx = _fx(src)
+    participant = next((m for m in fx.markets if (m.type_id or "").startswith("TOTAL_PARTICIPANT")), None)
+    assert participant is not None, "detail hádzanej má trh počtu gólov tímu"
+    extra = participant.extra or {}
+    assert extra.get("box_name_visible") is True and extra.get("box_name_position") == "TOP", \
+        "viditeľnosť/pozícia mena boxu je doklad podmienky účastníka, nesmie sa zahodiť"
+    assert extra.get("event_stat_id", "").startswith("TOTAL_PARTICIPANT")
+    assert extra.get("table_id") and extra.get("box_id")
+    rows = src.review_evidence()
+    team_rows = [row for row in rows if str(row.get("native_type_id") or "").startswith("TOTAL_PARTICIPANT")]
+    assert team_rows and team_rows[0]["representative"][0]["native"].get("box_name_visible") is True, \
+        "doklad viditeľnosti boxu musí prežiť až do záznamu pre Review Queue"
+
+
+def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
+    n = CAPTURE_AT
+    src = CaptureSource(clock=_clock(n))
+    src.accept(_detail(n-210, started=n-210, start=n+3600))
+    view = _bulk(n-1, started=n-1, start=n+3600, event=2295367321, opp_over=2766116577,
+                 opp_under=2766116578, odd_over=7.1, odd_under=12.3, view="WIN")
+    assert src.accept(view) is None
+    sched = src.plan(n)["scheduling"]
+    assert sched["rows"][EID] == [4, 4, 0, n+90, 4]
+    assert sched["views"]["WIN"] == [.67, .67, 0]
+    # Rovnaké ceny; tretí výber práve umožnil kompaktné potvrdenie celého trhu.
+    full = _bulk(n, started=n, start=n+3600, event=2295367321, opp_over=2766116577,
+                 opp_under=2766116578, odd_over=7.1, odd_under=12.3, view="WIN")
+    cells = full["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]["matches"][0]["oppRows"][0]["oppsTab"]
+    cells.append(dict(cells[0], id=2766116579, odd=1.15))
+    assert src.accept(full) is None
+    sched = src.plan(n)["scheduling"]
+    assert sched["rows"][EID] == [4, 3, 0, n+90, 3]
+    assert sched["views"]["WIN"] == [1, 0, 0]
+    assert src.plan(n+200)["scheduling"]["rows"][EID][2] == 1
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for fn in tests:

@@ -259,21 +259,29 @@ const verifyRows = now => ({by_site: {tipsport: [{request_id: 'r1', fixture_id: 
   assert.equal(work2.viewJobs.find(v => v.view === 'V').verify.length, 0, 'iné event/opp nepokrýva');
 }
 
-// --- 8. skórovanie pohľadov: známe otvorené bunky > prázdny; neznámy pohľad sa naučí ---
+// --- 8. skórovanie pohľadov: MERANÝ použiteľný výnos rozhoduje, surové openCells nie ---
 {
   const now = 2000;
-  const mk = (id, openCells, probed) => {
+  const mk = (id, openCells) => {
     const vb = new ViewBook({});
     vb.declare(id, [20], 0);
     vb.get(id).refreshAt = now - 400;
-    if (probed) { vb.get(id).completions = 1; vb.get(id).rows = 1; vb.get(id).openCells = openCells; vb.get(id).lastRowsAt = now; }
+    vb.get(id).completions = 1; vb.get(id).rows = 1; vb.get(id).openCells = openCells; vb.get(id).lastRowsAt = now;
     return vb;
   };
-  const vb = mk('A', 200, true);  // nad lowYieldCells, aby kadencia (úmerná výnosu) nebola súčasťou tohto testu
-  vb.declare('B', [20], 0); vb.get('B').refreshAt = now - 400; vb.get('B').completions = 1; vb.get('B').rows = 0; vb.get('B').lastRowsAt = now;
-  const work = planNext({now, matches: new MatchBook(), views: vb, discovery: {complete: true, finishedAt: now}, plan: {at: now}, cfg: {}});
-  assert.equal(work.viewJobs[0].view, 'A', 'pohľad so známymi otvorenými bunkami je prvý');
-  assert.ok(work.viewJobs.every(v => v.zero !== undefined) && work.viewJobs[0].score > work.viewJobs[1].score);
+  // A má vysoký surový natívny výnos (200 otvorených buniek), B menší (120) – bez plánovacieho
+  // signálu brány ani jeden nemá meraný použiteľný obsah a poradie je neutrálne (žiadna fikcia).
+  const vb = mk('A', 200);
+  vb.declare('B', [20], 0); vb.get('B').refreshAt = now - 400; vb.get('B').completions = 1; vb.get('B').rows = 1; vb.get('B').openCells = 120; vb.get('B').lastRowsAt = now;  // pod lowYield cadencia by inak nebola splatná
+  const nosignal = planNext({now, matches: new MatchBook(), views: vb, discovery: {complete: true, finishedAt: now}, plan: {at: now}, cfg: {}});
+  assert.ok(Math.abs(nosignal.viewJobs[0].score - nosignal.viewJobs[1].score) < 1e-9,
+    'bez signálu surový počet buniek skóre nerozhoduje: ' + nosignal.viewJobs.map(v => v.score));
+  // so signálom: B nesie merané použiteľné bunky (v3), A len surové nepoužiteľné – B je prvý
+  // napriek desaťnásobne menšiemu surovému výnosu.
+  const planS = {at: now, scheduling: {tipsport: {rows: {}, views: {B: [40, 20, 0], A: [2, 0, 0]}}}};  // A malý nenulový výnos: nie je junk-držaný, ale prehráva
+  const work = planNext({now, matches: new MatchBook(), views: vb, discovery: {complete: true, finishedAt: now}, plan: planS, cfg: {}});
+  assert.equal(work.viewJobs[0].view, 'B', 'meraný použiteľný výnos poráža vysoký surový natívny výnos');
+  assert.ok(work.viewJobs[0].score > work.viewJobs[1].score);
 }
 
 // --- 9. zdieľaný multiplier: skracuje cieľ detailu a váži reálne pokrytie pohľadu ---
