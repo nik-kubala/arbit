@@ -1,0 +1,693 @@
+"""Offline testy trvalého outboxu archívu (`archive_writer`): poradie write/save_run v jednej
+sekvencii, replay po reštarte pred recovery markerom, retry cez `flush()` bez nových zmien,
+idempotentita (receipt batch_id), dvojitá chyba→RAM fronta (status failed, nič sa nestratí),
+koruptná pending dávka→karanténa (payload zachovaný, nikdy ticho preskočený), disk-pause
+histórie sa radí do fronty. Vstupný bod `run()` volá agregátor `inspector/tests.py`."""
+from __future__ import annotations
+
+import copy
+import os
+import sqlite3
+import tempfile
+import time
+
+from .archive_writer import ArchiveLockError, ArchiveWriter
+
+
+class _Clock:
+    def __init__(self, t: float = 1_700_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _rec(key="ver:k1", since=100.0, last=100.0, profit=4.0, state="active"):
+    return {"key": key, "market": "1x2", "label": "Zápas", "state": state, "profit": profit,
+            "best_profit": profit, "active_since": since, "first_seen": since, "last_seen": last,
+            "invalid_at": None if state == "active" else last, "reason": None,
+            "identity_verified": True, "identity_provisional": False, "live": False,
+            "event": {"id": "ev1", "sport": "soccer", "league": "Liga", "home": "Alfa",
+                      "away": "Beta", "start": since + 3600, "live": False},
+            "legs": [{"bookmaker": "FortunaSK", "source": "prematch", "outcome": "home",
+                      "fixture": "f1", "market_id": "m1", "selection_id": "s1",
+                      "price": 2.0, "stake": 50.0},
+                     {"bookmaker": "Tipos", "source": "prematch", "outcome": "away",
+                      "fixture": "f2", "market_id": "m2", "selection_id": "s2",
+                      "price": 2.1, "stake": 47.6}]}
+
+
+META = {"profile": {"name": "Produkcia", "version": 1, "digest": "p1"}, "config_revision": 3,
+        "input": {"seq": 7, "digest": "in1", "at": 100.0}}
+RUN = {"id": "run1", "started": 90.0, "ended": None, "updated": 100.0}
+
+
+class FakeHistory:
+    """Nahrádza ArbHistory: `fail` = DB nedostupná (OperationalError), `disk` = disk-pause
+    (write→False / save_run ticho preskočí, disk_paused=True), `apply_then_fail` = aplikuje
+    a až potom padne (okno medzi commitom histórie a zmazaním pending riadku)."""
+
+    producer = "inspector"
+
+    def __init__(self):
+        self.fail = self.disk = self.apply_then_fail = False
+        self.disk_paused = False
+        self.applied: list = []
+        self.receipts: set = set()
+        self.runs: dict = {}
+        self.recovered_count = 0
+        self._recovered = False
+        self.written = self.skipped = self.errors = 0
+        self.last_error = None
+
+    def write(self, rows, *, batch_id=None):
+        if self.fail:
+            raise sqlite3.OperationalError("database is locked")
+        if self.disk:
+            self.disk_paused = True
+            return False
+        self.disk_paused = False
+        if batch_id is not None and batch_id in self.receipts:
+            return False                      # receipt: už aplikované, no-op
+        self.applied.append(("write", copy.deepcopy(rows), batch_id))
+        if batch_id is not None:
+            self.receipts.add(batch_id)
+        self.written += len(rows)
+        if self.apply_then_fail:
+            raise sqlite3.OperationalError("database is locked")
+        return True
+
+    def save_run(self, record):
+        if self.fail:
+            raise sqlite3.OperationalError("database is locked")
+        if self.disk:
+            self.disk_paused = True
+            self.last_error = "disk: málo miesta"
+            return False
+        self.disk_paused = False
+        self.applied.append(("save_run", copy.deepcopy(record), None))
+        self.runs[record["id"]] = copy.deepcopy(record)
+        return True
+
+    def _finish_interrupted(self, *, force: bool = False):
+        if self.fail:
+            raise sqlite3.OperationalError("database is locked")
+        if self._recovered and not force:
+            return
+        self._recovered = True
+        self.recovered_count += 1
+        self.applied.append(("recover", None, None))
+
+
+def _kinds(hist: FakeHistory) -> list:
+    return [a[0] for a in hist.applied]
+
+
+def test_happy_path_and_marker_once() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        assert w.recover() is True and hist.recovered_count == 1
+        assert w.recover() is True and hist.recovered_count == 1      # marker len raz
+        rows = [("A", "run1", _rec(), META)]
+        assert w.write(rows) is True
+        assert w.save_run(dict(RUN)) is True
+        assert w.pending_count() == 0 and w.pending == 0
+        assert w.degraded is False and w.status == "ok" and w.last_error is None
+        h = w.health()
+        assert h["status"] == "ok" and h["pending"] == 0 and h["ram_pending"] == 0
+        assert h["quarantined"] == 0 and h["durable"] is True and h["recovered"] is True
+        assert _kinds(hist) == ["recover", "write", "save_run"]
+        assert hist.applied[1][1] == rows and hist.runs["run1"]["started"] == 90.0
+        w.close()
+
+
+def test_down_queues_in_order_and_flush_retries_without_new_ops() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        assert w.recover() is False                     # degraded, bez raise
+        assert w.degraded is True and w.status == "degraded" and w.last_error
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        assert w.save_run(dict(RUN)) is False
+        assert w.write([("A", "run1", _rec(last=110.0), META)]) is False
+        assert w.pending_count() == 4                   # marker + 3 ops, jedna sekvencia
+        assert hist.applied == [] and hist.recovered_count == 0
+        assert w.flush() is False                       # stále dole: nič ticho nezmizne
+        assert w.pending_count() == 4
+        hist.fail = False                               # DB sa vráti, žiadne nové zmeny
+        assert w.flush() is True
+        assert _kinds(hist) == ["recover", "write", "save_run", "write"]   # poradie zachované
+        assert hist.recovered_count == 1 and w.pending_count() == 0 and w.status == "ok"
+        w.close()
+
+
+def test_restart_replays_old_pending_before_recovery_marker() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist1 = FakeHistory()
+        hist1.fail = True
+        w1 = ArchiveWriter(hist1, pending, clock=_Clock())
+        assert w1.write([("A", "run1", _rec(profit=4.0), META)]) is False   # starý beh, DB dole
+        w1.close()                                        # proces "zomrie" za behu
+        # Reštart: nový writer + zdravá história; recover() sám (bez ArbSearch.start)
+        # musí najprv replayovať staré operácie a až potom prerušiť staré epizódy.
+        hist2 = FakeHistory()
+        w2 = ArchiveWriter(hist2, pending, clock=_Clock())
+        assert w2.recover() is True
+        # w1 netušil o recover() → auto-marker pred zápisom; w2 marker až za starým zápisom
+        assert _kinds(hist2) == ["recover", "write", "recover"], _kinds(hist2)
+        writes = [a for a in hist2.applied if a[0] == "write"]
+        assert len(writes) == 1 and writes[0][1][0][2]["profit"] == 4.0
+        assert hist2.recovered_count == 2 and w2.pending_count() == 0
+        w2.close()
+
+
+def test_idempotent_replay_after_apply_then_crash() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        hist.apply_then_fail = True                       # história commitne, writer padne pred delete
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        rows = [("A", "run1", _rec(), META)]
+        assert w.write(rows) is False                     # zaradené, ešte nie potvrdené
+        assert len(hist.applied) == 1 or _kinds(hist)[-1] == "write"
+        n_after_crash = sum(1 for a in hist.applied if a[0] == "write")
+        assert n_after_crash == 1
+        hist.apply_then_fail = False
+        assert w.flush() is True                          # replay cez receipt = no-op
+        assert sum(1 for a in hist.applied if a[0] == "write") == 1   # aplikované práve raz
+        assert w.pending_count() == 0
+        w.close()
+
+
+def test_repeat_payload_after_intervening_run_not_merged() -> None:
+    """Main: per-operation UUID — rovnaký payload A, potom iná operácia B medzi nimi,
+    potom znova A: za výpadku sa nesmú zlúčiť do jednej pending operácie."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        rows_a = [("A", "run1", _rec(profit=4.0), META)]
+        assert w.write(rows_a) is False
+        assert w.save_run(dict(RUN)) is False           # B medzi dvomi rovnakými A
+        assert w.write(copy.deepcopy(rows_a)) is False  # A znova: samostatná operácia
+        assert w.pending_count() == 4                   # marker + A + save_run + A
+        hist.fail = False
+        assert w.flush() is True
+        assert _kinds(hist) == ["recover", "write", "save_run", "write"], _kinds(hist)
+        w.close()
+
+
+def test_double_failure_keeps_op_in_ram_and_status_failed() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, pending, clock=_Clock())  # pending DB zdravá: op ide tam
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        w.close()
+        # Dvojitá chyba: história dole + pending cesta neotvoriteľná (adresár namiesto súboru).
+        os.mkdir(pending + ".dir")
+        hist2 = FakeHistory()
+        hist2.fail = True
+        w2 = ArchiveWriter(hist2, pending + ".dir", clock=_Clock())
+        assert w2.write([("A", "run1", _rec(key="ver:ram"), META)]) is False
+        h = w2.health()
+        assert h["ram_pending"] >= 1 and h["status"] == "failed" and h["durable"] is False
+        assert h["pending"] >= 1 and h["last_error"]
+        # Zdroj sa vráti a pending cesta sa uvoľní: RAM op sa najprv perzistuje, potom aplikuje.
+        os.rmdir(pending + ".dir")
+        hist2.fail = False
+        assert w2.flush() is True
+        assert any(a[0] == "write" and a[1][0][2]["key"] == "ver:ram" for a in hist2.applied)
+        assert w2.health()["ram_pending"] == 0 and w2.pending_count() == 0
+        w2.close()
+
+
+def test_corrupt_pending_payload_quarantined_never_skipped() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        w.close()
+        con = sqlite3.connect(pending)
+        con.execute("UPDATE archive_pending SET payload = '%%%not-json%%%' WHERE kind = 'write'")
+        con.commit(); con.close()
+        hist2 = FakeHistory()
+        w2 = ArchiveWriter(hist2, pending, clock=_Clock())
+        assert w2.flush() is True                          # drain pokračuje, jed otrávený sa odloží
+        assert w2.health()["quarantined"] == 1 and w2.status == "failed" and w2.last_error
+        con = sqlite3.connect(pending)
+        rows = con.execute("SELECT payload, reason FROM archive_quarantine").fetchall()
+        con.close()
+        assert rows == [("%%%not-json%%%", rows[0][1])] and "%%%not-json%%%" in rows[0][0]
+        assert "JSON" in rows[0][1] or "json" in rows[0][1].lower()
+        assert sum(1 for a in hist2.applied if a[0] == "write") == 0   # skorumpované sa neaplikovalo
+        w2.close()
+
+
+def test_disk_pause_is_queued_not_claimed_applied() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        assert w.recover() is True                     # marker aplikovaný ešte pred disk-pause
+        hist.disk = True
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        assert w.save_run(dict(RUN)) is False
+        assert [a for a in hist.applied if a[0] in ("write", "save_run")] == [] and w.degraded is True
+        hist.disk = False
+        assert w.flush() is True
+        assert _kinds(hist) == ["recover", "write", "save_run"]
+        w.close()
+
+
+def test_close_is_idempotent_and_write_after_close_raises() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        assert w.write([("A", "run1", _rec(), META)]) is True
+        w.close()
+        w.close()                                          # idempotentné
+        try:
+            w.write([("A", "run1", _rec(), META)])
+            raise AssertionError("zápis po close mal raise RuntimeError")
+        except RuntimeError:
+            pass
+        assert w.health()["closed"] is True
+
+
+def test_empty_write_and_programmer_errors() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        assert w.write([]) is False and w.pending_count() == 0
+        try:
+            w.write([("A", "run1", {"key": "x", "bad": object()}, META)])
+            raise AssertionError("neserializovateľný payload mal raise")
+        except ValueError:
+            pass
+        assert w.pending_count() == 0                      # chyba programátora sa neradí do fronty
+        assert hist.applied == []
+        w.close()
+
+
+def test_real_arbhistory_restart_replay_then_interrupted() -> None:
+    """End-to-end s reálnou ArbHistory: pending zápis za výpadku sa po reštarte replayne
+    a až potom recovery marker označí epizódu ako interrupted (nie naopak)."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        h1 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w1 = ArchiveWriter(h1, pending, clock=clock)
+        h1._con.close()                                    # simulovaný výpadok zdieľanej DB
+        assert w1.write([("A", "run1", _rec(), META)]) is False
+        assert w1.save_run({"id": "run1", "started": 90.0, "ended": None, "updated": 100.0}) is False
+        w1.close()
+        h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w2 = ArchiveWriter(h2, pending, clock=clock)
+        assert w2.recover() is True
+        page = h2.page("A")
+        assert len(page) == 1 and page[0]["state"] == "interrupted", page
+        assert h2._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run1'").fetchone()[0] == 1
+        assert w2.pending_count() == 0 and w2.status == "ok"
+        w2.close(); h2.close()
+
+
+def test_real_disk_guard_keeps_pending_until_lowered() -> None:
+    """Main: skutočný ArbHistory, vysoký min_free_mb nastavený AŽ PO prvom markerovi —
+    potom ostávajú write/save_run aj forced marker nepotvrdené (epizóda nedotknutá,
+    0 nových riadkov) pri opakovaných flush; po znížení presne 1 epizóda (interrupted) + 1 beh."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        h = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w = ArchiveWriter(h, pending, clock=clock)
+        assert w.recover() is True                        # marker 1 pri normálnej rezerve
+        assert w.write([("A", "run1", _rec(), META)]) is True   # existujúca otvorená epizóda
+        h.min_free_mb = 10**9                             # guard až teraz (disk nikdy neplníme)
+        assert w.write([("A", "run1", _rec(last=110.0, profit=5.0), META)]) is False
+        assert w.save_run({"id": "run1", "started": 90.0, "ended": None, "updated": 100.0}) is False
+        for _ in range(3):
+            assert w.flush() is False
+        # epizóda nedotknutá: stále active s profitom 4.0, žiadny nový beh
+        assert h._con.execute("SELECT state, profit FROM episodes").fetchall() == [("active", 4.0)]
+        assert h._con.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+        assert w.pending_count() == 2 and w.degraded is True
+        h.min_free_mb = 0.0                               # guard klesne → replay bez nových zmien
+        assert w.flush() is True
+        assert h._con.execute("SELECT state, profit FROM episodes").fetchall() == [("active", 5.0)]
+        assert h._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run1'").fetchone()[0] == 1
+        assert w.pending_count() == 0 and w.status == "ok"
+        w.close(); h.close()
+
+
+def test_real_disk_guard_blocks_forced_marker() -> None:
+    """Main: forced recovery marker Inspectora pod vysokou rezervou NESMIE prerušiť existujúcu
+    otvorenú epizódu — marker ostáva pending (flush False), epizóda active; po znížení marker
+    epizódu preruší. Guard je len na forced Inspector ceste (Scanner nedotknutý)."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        h1 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w1 = ArchiveWriter(h1, pending, clock=clock)
+        assert w1.write([("A", "run1", _rec(), META)]) is True   # otvorená epizóda, marker 1 za ňou
+        w1.close(); h1.close()
+        # Reštart s vysokou rezervou: marker 2 (forced) musí počkať, epizóda ostáva active.
+        h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True, min_free_mb=10**9)
+        w2 = ArchiveWriter(h2, pending, clock=clock)
+        assert w2.recover() is False                      # marker pod guardom: pending, nie applied
+        assert h2._con.execute("SELECT state FROM episodes").fetchall() == [("active",)]
+        assert w2.pending_count() >= 1 and w2.degraded is True
+        assert w2.flush() is False
+        assert h2._con.execute("SELECT state FROM episodes").fetchall() == [("active",)]
+        h2.min_free_mb = 0.0
+        assert w2.flush() is True                         # marker teraz preruší epizódu
+        assert h2._con.execute("SELECT state FROM episodes").fetchall() == [("interrupted",)]
+        w2.close(); h2.close()
+
+def test_real_busy_save_run_zero_rows_until_retry() -> None:
+    """Main m02355: recover() najprv uspeje; AŽ POTOM držíme BEGIN IMMEDIATE lock,
+    save_run cez writer → chyba zdroja je BUSY na save_run (nie na markeri), 0 riadkov
+    pred retry a 1 riadok po dvoch retry."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        h = ArbHistory(hist_path, clock=clock, defer_recovery=True, timeout=0.2)
+        w = ArchiveWriter(h, pending, clock=clock, timeout=0.2)
+        assert w.recover() is True                      # marker aplikovaný bez locku
+        holder = sqlite3.connect(hist_path, timeout=5)
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("INSERT INTO history_meta (key, value) VALUES ('busy_holder', '1')")
+        assert w.save_run({"id": "run1", "started": 90.0, "ended": None, "updated": 100.0}) is False
+        assert w.last_error and "save_run" in w.last_error, w.last_error   # chyba z save_run, nie marker
+        assert w.health()["pending"] == 1
+        holder.execute("ROLLBACK")
+        assert h._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run1'").fetchone()[0] == 0
+        assert w.flush() is True                          # retry 1: lock uvoľnený → aplikuje
+        assert h._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run1'").fetchone()[0] == 1
+        assert w.flush() is True                          # retry 2: idempotentný no-op, stále 1
+        assert h._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run1'").fetchone()[0] == 1
+        assert w.pending_count() == 0
+        w.close(); h.close(); holder.close()
+
+def test_two_consecutive_outages_second_marker_closes_rows_between() -> None:
+    """Main: dva po sebe idúce výpadky/procesy — druhý marker MUSÍ zavrieť riadky medzi
+    markermi (nie preskočiť cez _recovered). Proti regresii: nový writer po prvom markeri
+    zapíše riadok za výpadku; po druhom reštarte marker 2 ten riadok preruší."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        # Proces 1: zdravý štart → marker 1 aplikovaný, potom riadok k1.
+        h1 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w1 = ArchiveWriter(h1, pending, clock=clock)
+        assert w1.recover() is True
+        assert w1.write([("A", "run1", _rec(key="ver:k1"), META)]) is True
+        w1.close(); h1.close()
+        # Proces 2: DB dole (zatvorené conn), nový riadok k2 + save_run idú do pending.
+        h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w2 = ArchiveWriter(h2, pending, clock=clock)
+        h2._con.close()
+        assert w2.write([("A", "run2", _rec(key="ver:k2", since=200.0, last=200.0), META)]) is False
+        assert w2.save_run({"id": "run2", "started": 190.0, "ended": None, "updated": 200.0}) is False
+        w2.close()
+        # Proces 3: zdravá história; marker 2 musí prerušiť k1 aj replaynuté k2, nie preskočiť.
+        h3 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w3 = ArchiveWriter(h3, pending, clock=clock)
+        assert w3.recover() is True
+        states = {r["key"]: r["state"] for r in h3.page("A", ) + h3.page("A", run="run2")}
+        assert states.get("ver:k1") == "interrupted", states
+        assert states.get("ver:k2") == "interrupted", states
+        assert h3._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run2'").fetchone()[0] == 1
+        w3.close(); h3.close()
+
+
+def test_real_trigger_blocks_save_run_until_removed() -> None:
+    """Main: failing SQLite trigger → save_run sa RETRY-uje (nie karanténa); po odstránení
+    triggera flush aplikuje presne raz."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        h = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w = ArchiveWriter(h, pending, clock=clock)
+        assert w.recover() is True
+        h._con.execute("CREATE TRIGGER boom_runs BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        assert w.save_run({"id": "run1", "started": 90.0, "ended": None, "updated": 100.0}) is False
+        assert w.health()["pending"] == 1 and w.health()["quarantined"] == 0   # retry, nie karanténa
+        assert h._con.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+        h._con.execute("DROP TRIGGER boom_runs")
+        assert w.flush() is True
+        assert h._con.execute("SELECT COUNT(*) FROM runs WHERE id = 'run1'").fetchone()[0] == 1
+        assert w.pending_count() == 0
+        w.close(); h.close()
+
+
+def test_quarantine_insert_failure_keeps_pending_row() -> None:
+    """Main: ak INSERT do karantény zlyhá, pending riadok NESMIE zmiznúť (jedna transakcia)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        w.close()
+        con = sqlite3.connect(pending)
+        con.execute("UPDATE archive_pending SET payload = '%%%not-json%%%' WHERE kind = 'write'")
+        con.execute("CREATE TRIGGER boom_q BEFORE INSERT ON archive_quarantine BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        con.commit(); con.close()
+        hist2 = FakeHistory()
+        w2 = ArchiveWriter(hist2, pending, clock=_Clock())
+        assert w2.flush() is False                       # karanténa nedopadne → drain zastaví
+        con = sqlite3.connect(pending)
+        n_pending = con.execute("SELECT COUNT(*) FROM archive_pending").fetchone()[0]
+        n_quar = con.execute("SELECT COUNT(*) FROM archive_quarantine").fetchone()[0]
+        con.execute("DROP TRIGGER boom_q")
+        con.commit(); con.close()
+        # marker (platný) + skorumpovaný write; flush najprv aplikuje marker, pri write zastaví:
+        # pending riadok skorumpovanej dávky ostáva, karanténa je prázdna → nič ticho nezmizlo
+        assert n_quar == 0 and n_pending >= 1, (n_pending, n_quar)
+        con2 = sqlite3.connect(pending)
+        kinds_left = [r[0] for r in con2.execute("SELECT kind FROM archive_pending").fetchall()]
+        con2.close()
+        assert "write" in kinds_left, kinds_left
+        assert w2.flush() is True                        # teraz karanténa + ACK atomicky
+        con = sqlite3.connect(pending)
+        assert con.execute("SELECT COUNT(*) FROM archive_pending").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM archive_quarantine").fetchone()[0] == 1
+        con.close()
+        assert w2.health()["quarantined"] == 1 and w2.status == "failed"
+        w2.close()
+
+
+def test_failed_ack_stops_drain_fifo() -> None:
+    """Main: failed ACK (DELETE pending) okamžite zastaví drain — novšia operácia
+    neprebehne staršiu, ktorá ostáva pending (po reštarte sa replayne cez receipt)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        assert w.save_run(dict(RUN)) is False
+        w.close()
+        con = sqlite3.connect(pending)
+        # DELETE na archive_pending zlyhá vždy → ACK padne po prvej úspešnej aplikácii
+        con.execute("CREATE TRIGGER boom_del BEFORE DELETE ON archive_pending BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        con.commit(); con.close()
+        hist2 = FakeHistory()
+        w2 = ArchiveWriter(hist2, pending, clock=_Clock())
+        assert w2.flush() is False
+        assert _kinds(hist2) == ["recover"], _kinds(hist2)   # marker aplikovaný, ACK padol → stop
+        assert "save_run" not in _kinds(hist2)               # novšia operácia neprebehla
+        con = sqlite3.connect(pending)
+        con.execute("DROP TRIGGER boom_del")
+        con.commit(); con.close()
+        assert w2.flush() is True
+        # druhý marker (w2.flush auto-recover) + replay: poradie operácií FIFO, nič sa nestratilo;
+        # write cez receipt práve raz (pozri nižšie), opakovanie markera je idempotentné
+        kinds = _kinds(hist2)
+        assert kinds.index("write") < kinds.index("save_run"), kinds
+        # receipt: write aplikované práve raz aj po replayi (hist2 receipts pozná len vlastné)
+        assert sum(1 for a in hist2.applied if a[0] == "write") == 1
+        w2.close()
+
+
+def test_second_writer_same_path_refused_before_marker() -> None:
+    """Main/Oracle: simultánny druhý writer na tej istej pending ceste odmietne štart
+    (ArchiveLockError, odlíšená lock_error) skôr než by sa dotkol markeru/histórie;
+    prvý writer ďalej funguje nedotknuto."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist1 = FakeHistory()
+        w1 = ArchiveWriter(hist1, pending, clock=_Clock())
+        assert w1.recover() is True
+        applied_before = list(hist1.applied)
+        hist2 = FakeHistory()
+        w2 = ArchiveWriter(hist2, pending, clock=_Clock())   # konštruktor sám nepadá...
+        h = w2.health()
+        assert h["lock_error"] and h["lock_owned"] is False and h["status"] == "failed"
+        try:
+            w2.recover()                                   # ...ale marker/štart je odmietnutý
+            raise AssertionError("druhý writer mal dostať ArchiveLockError")
+        except ArchiveLockError as e:
+            assert "vlastníka" in str(e)
+        assert hist2.applied == [] and hist1.applied == applied_before   # história nedotknutá
+        assert w1.write([("A", "run1", _rec(), META)]) is True           # vlastník pokračuje
+        w2.close(); w1.close()
+        # po close vlastníka môže cesta prebrať nový writer
+        w3 = ArchiveWriter(FakeHistory(), pending, clock=_Clock())
+        assert w3.health()["lock_owned"] is True and w3.recover() is True
+        w3.close()
+
+
+def test_deep_recursive_payload_quarantined_not_thread_kill() -> None:
+    """Malformed hlboko vnorený JSON v pending nesmie zabiť replay (RecursionError→karanténa)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        assert w.write([("A", "run1", _rec(), META)]) is False
+        w.close()
+        deep = "[" * 5000 + "]" * 5000
+        con = sqlite3.connect(pending)
+        con.execute("UPDATE archive_pending SET payload = ? WHERE kind = 'write'", (deep,))
+        con.commit(); con.close()
+        w2 = ArchiveWriter(FakeHistory(), pending, clock=_Clock())
+        assert w2.flush() is True                        # replay prežije, jed odsunutý do karantény
+        assert w2.health()["quarantined"] == 1
+        w2.close()
+
+
+def test_ram_fifo_many_ops_dedup_and_no_bypass() -> None:
+    """Main m02458: >8 volatílnych ops v RAM (dict FIFO, O(1) dedupe bez scanu):
+    opakovany submit toho istého UUID raz; pri návrate disku sa perzistuje/aplikuje
+    striktne FIFO a novšie nikdy neprebehnú staršie volatílne ops."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        # 12 write ops za výpadku histórie; každé submit dostane vlastné UUID (batch_id fix)
+        ids: list[str] = []
+        for i in range(12):
+            assert w.write([("A", "run1", _rec(key=f"ver:k{i}", last=100.0 + i, profit=3.0 + i), META)],
+                           batch_id=f"op-{i:02d}") is False
+            ids.append(f"op-{i:02d}")
+        # opakovany submit s rovnakým UUID (napr. retry volajúceho) = raz, žiadny druhý riadok
+        assert w.write([("A", "run1", _rec(key="ver:k0", last=100.0, profit=3.0), META)],
+                       batch_id="op-00") is False
+        st = w.health()
+        # pending DB zdravá → ops sú trvalo zaradené tam (RAM prázdna), dedupe prebieha bez scanu
+        assert st["pending"] == 13 and st["ram_pending"] == 0, st   # marker + 12 uniques
+        assert w.pending_count() == 13
+        # pending DB sa „vráti": najprv perzistuj/aplikuj FIFO prefix, žiadne bypass
+        hist.fail = False
+        applied_idx = 0
+        flushes = 0
+        while w.pending_count() > 0 and flushes < 10:
+            assert w.flush() is False or w.pending_count() == 0
+            flushes += 1
+        assert w.flush() is True and w.pending_count() == 0
+        keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+        assert keys == [f"ver:k{i}" for i in range(12)], keys     # striktné FIFO
+        assert len(set(keys)) == 12                                # dedupe: každé práve raz
+        w.close()
+
+
+def test_ram_prefix_drained_before_newer_ops_when_disk_resumes() -> None:
+    """Main: >8 RAM ops, disk sa vráti — flush perzistuje/aplikuje FIFO prefix (cap 8),
+    zvyšok RAM ostáva pozadu a aplikuje sa až po prefixe v ďalších flush-och."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        # pending DB nedostupná od štartu (adresár namiesto súboru) + história dole
+        disk_dir = pending + ".dir"
+        os.mkdir(disk_dir)
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, disk_dir, clock=_Clock())
+        for i in range(10):
+            assert w.write([("A", "run1", _rec(key=f"ver:r{i}", last=100.0 + i), META)],
+                           batch_id=f"ram-{i:02d}") is False
+        assert w.health()["ram_pending"] == 11           # marker + 10
+        os.rmdir(disk_dir)                               # cesta sa uvoľní: owner lock+DB idú
+        hist.fail = False
+        assert w.flush() is False                        # cap 8: prefix perzistovaný+aplikovaný, zvyšok čaká
+        keys1 = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+        assert keys1 == [f"ver:r{i}" for i in range(7)], keys1   # marker spotrebuje 1 z cappu
+        assert w.health()["ram_pending"] == 3 and w.health()["db_pending"] == 0
+        assert w.flush() is True                         # zvyšok FIFO dobehne
+        keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+        assert keys == [f"ver:r{i}" for i in range(10)], keys
+        w.close()
+
+
+def test_new_op_after_prefix_flush_stays_behind_ram_tail() -> None:
+    """Main regression: po prvom prefix flush (8 perzistovaných/aplikovaných, 3 ešte v RAM,
+    self._con zdravé) NESMIE nový submit vložiť novú op priamym INSERT-om pred zvyšný RAM
+    chvost. Nová op ide za chvost; poradie aplikácie: prefix → pôvodný chvost → nová op."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        disk_dir = pending + ".dir"
+        os.mkdir(disk_dir)
+        hist = FakeHistory()
+        hist.fail = True
+        w = ArchiveWriter(hist, disk_dir, clock=_Clock())
+        for i in range(10):
+            assert w.write([("A", "run1", _rec(key=f"ver:r{i}", last=100.0 + i), META)],
+                           batch_id=f"ram-{i:02d}") is False
+        os.rmdir(disk_dir)                               # pending cesta sa uvoľní (con None→reconnect)
+        hist.fail = False
+        assert w.flush() is False                        # prefix: marker+7, 3 ostávajú v RAM
+        assert w.health()["ram_pending"] == 3 and w.health()["db_pending"] == 0
+        # KLÚČOVÝ KROK: nový submit po prefix flush, kým je RAM chvost neprázdny
+        # submit sám drain-uje (prefix chvost sa perzistuje+aplikuje pred novou op) —
+        # nové op môže vrátiť True, ale poradie aplikácie je rozhodujúce (assert nižšie)
+        w.write([("A", "run1", _rec(key="ver:NEW", last=999.0), META)], batch_id="op-new")
+        assert w.flush() is True
+        keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+        assert keys == [f"ver:r{i}" for i in range(10)] + ["ver:NEW"], keys
+        w.close()
+
+
+def test_pending_uncertainty_when_con_drops_after_ack() -> None:
+    """Main: ak spojenie padne po commite histórie a ACK čítanie zlyhá, writer nesmie tvrdiť
+    úspešnú aplikáciu. Scenár: pending cesta nedostupná (con zostáva None, reconnect zlyhá) —
+    _is_pending_locked pri mŕtvom spojení (op nie je v RAM) vracia True (neisté) a submit
+    vráti False, op ostáva v RAM na replay."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        dead = os.path.join(tmp, "dead.sqlite3") + ".dir"
+        os.mkdir(dead)                             # cesta ako adresár: connect vždy zlyhá
+        w = ArchiveWriter(hist, dead, clock=_Clock())
+        assert w._con is None and w._db_error
+        assert w._is_pending_locked("anything") is True   # neistota ≠ potvrdená aplikácia
+        assert w._submit("op-x", "write", [("A", "run1", _rec(key="ver:u1"), META)]) is False
+        assert "op-x" in w._ram                    # op ostáva zaradená na replay, nie potvrdená
+        assert not any(a[0] == "write" for a in hist.applied)
+        w.close()
+
+
+def run() -> None:
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for fn in tests:
+        fn()
+    print(f"archive_writer: {len(tests)} testov OK")
+
+
+if __name__ == "__main__":
+    run()

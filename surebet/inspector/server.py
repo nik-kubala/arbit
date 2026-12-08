@@ -291,8 +291,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 ok, msg = arb.start(mp, stake)
                 return self._json(200 if ok else 409, {"ok": ok, "message": msg, "state": arb.state()})
             if path == "/api/arb/stop":
-                arb.stop()
-                return self._json(200, {"ok": True, "state": arb.state()})
+                ok = arb.stop()
+                return self._json(200 if ok else 409, {"ok": ok, "state": arb.state(),
+                                  "message": "Zastavené." if ok else "Ukončenie behu ešte nie je potvrdené."})
             if not isinstance(body, dict):
                 return self._json(400, {"error": "json"})
             try:

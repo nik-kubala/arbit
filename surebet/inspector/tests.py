@@ -722,6 +722,12 @@ def test_server_access() -> None:
         assert call("POST", "/api/arb/start", {}, Origin="http://evil.example")[0] == 403
         code, res = call("POST", "/api/arb/start", {}, Origin=f"http://127.0.0.1:{port}")
         assert code == 409 and not res["ok"] and not arb.running
+        from unittest.mock import patch
+        import sqlite3
+        arb.running = True
+        with patch.object(arb, "_end_run", side_effect=sqlite3.OperationalError("finalization locked")):
+            code, res = call("POST", "/api/arb/stop", {}, Origin=f"http://127.0.0.1:{port}")
+        assert code == 409 and res["ok"] is False and "finalization locked" in res["state"]["error"]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1465,6 +1471,8 @@ def run() -> None:
         from . import (tests_history_atomic, tests_history_economic, tests_history_migration,
                        tests_history_migration_interrupted)
         tests_history_atomic.run()
+        from .tests_archive_writer import run as run_archive_writer
+        run_archive_writer()              # trvalý outbox archívu: poradie, replay, karanténa, RAM pri dvojitej chybe
         tests_history_economic.run()
         tests_history_migration.run()
         tests_history_migration_interrupted.run()

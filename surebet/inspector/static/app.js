@@ -2286,6 +2286,15 @@ function renderArbStatus() {
     : a.runs ? `<div class="banner warn">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
     : `<div class="note">Hľadanie ešte nebolo spustené.</div>`;
   if (a.error) el.innerHTML += `<div class="banner bad" style="margin-top:6px">Chyba behu: ${esc(a.error)}</div>`;
+  const archive = a.archive_writer;
+  if (archive && archive.status !== "ok") {
+    const failed = archive.status === "failed";
+    const message = archive.ram_pending > 0 ? "Časť histórie je iba v pamäti. Nereštartujte Inspector. Po obnovení zápisu môžete znova spustiť hľadanie."
+      : archive.quarantined > 0 ? `Nečitateľné zápisy zostali v karanténe na kontrolu: ${archive.quarantined}.`
+      : failed ? "Históriu nemožno bezpečne uložiť. Skontrolujte úložisko Inspectora."
+      : "História mešká. Čakajúce zápisy sa po obnovení úložiska prenesú automaticky.";
+    el.innerHTML += `<div class="banner ${failed ? "bad" : "warn"}" role="status">${esc(message)}${Number.isInteger(archive.pending) ? ` Čaká: ${archive.pending}.` : ""}</div>`;
+  }
 }
 // RoundedStakes: allocation_presentation(...) -> worst_payout/profit_pct/profit_eur/states/guarantee_safe.
 // ExactVerification Lane.view: confirmed+guarantee_safe -> opp.allocation (+ legs quote_age_sec);

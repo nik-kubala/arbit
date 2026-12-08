@@ -339,13 +339,17 @@ class Lane:
             search.revalidator.prune(current)
             for _k in [k for k in search._reval_last if k not in current]:
                 del search._reval_last[_k]   # #9 bounded
+            for _k in [k for k in getattr(search, "_reval_runs", {}) if k not in current]:
+                del search._reval_runs[_k]
             # Trigger AŽ po `_finish` prvého commitu (#3): odložené do `_lane_run` po
             # `self._finish(...)`, inak fresh_enough job môže zamraziť first_data po revalidácii.
             # Zmraz economically relevant snapshot pod _lock: riadok/legs sú mutable
             # a zdieľané; commit (_finish) beží bez _lock, takže živá referencia
             # by niesla neskoršiu mutáciu/použitie na novú inkarnáciu toho istého kľúča.
+            _cmp = getattr(self.search, "compare", None)
+            _run_id = _cmp.run["id"] if (_cmp is not None and getattr(_cmp, "run", None)) else "-"
             self._pending_triggers = [
-                (copy.deepcopy(self.opps[key]), ci, now, self.opps[key], _opp_fingerprint(self.opps[key]))
+                (copy.deepcopy(self.opps[key]), ci, now, self.opps[key], _opp_fingerprint(self.opps[key]), _run_id)
                 for key in current
                 if (ci := self._active.get(key)) is not None
                 and self.opps.get(key) is not None and not self.opps[key].get("live")]
@@ -695,6 +699,9 @@ class Lane:
                 leg.get("bookmaker") and leg.get("fixture") and leg.get("market_id") and leg.get("selection_id")
                 for leg in row["legs"])
             verified = running and row["state"] == "active" and row["identity_verified"]
+            # running=False (RAM pauza/stop): verified=False → actionable=False,
+            # stakes skryté nižšie; epizódy v pamäti ostávajú active pre TTL/identity
+            # a neskoré inflight callbacky. Žiadne actionable stakes pri pauze.
             # Akčné LEN s genuine current proof (Main): detected/refreshing/bez overenia
             # nikdy nie sú akčné — ani keď UI skryje stakes. Žiadny dedičný proof.
             actionable = bool(verified and exact_ids and proved and not reval_invalid)
@@ -939,7 +946,8 @@ def _review_proposals(cases, native, known):
 
 class ArbSearch:
     def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None,
-                 overlap_producer=None, revalidator=None, review_queue=None, registry_path: str | None = None):
+                 overlap_producer=None, revalidator=None, review_queue=None, registry_path: str | None = None,
+                 archive_writer=None):
         self.hub, self._clock, self.interval = hub, clock, interval
         self.overlap_producer = overlap_producer
         self.review_queue = review_queue
@@ -949,6 +957,7 @@ class ArbSearch:
         )
         self._reval_transition_lock = threading.Lock()
         self._reval_last: dict[str, tuple] = {}
+        self._reval_runs: dict[str, str] = {}   # dispatch run per key (neskoré callbacky po compare.end)
         self.revalidator.set_transition_hook(self._on_revalidation_transition)
         self._last_ops_review_sync = 0.0
         self._next_identity_review = 0.0
@@ -960,6 +969,7 @@ class ArbSearch:
         self.params: dict = {}
         self.profiles = profiles if profiles is not None else match_profiles.ProfileStore(None, clock)
         self.history = history
+        self.archive_writer = archive_writer
         self.guard = guard if guard is not None else ShadowGuard(clock=clock)
         self.compare = Comparison(clock)
         self.started_at = self.stopped_at = None
@@ -984,72 +994,141 @@ class ArbSearch:
         return self.lanes["A"].last_run
 
 
+    # ---------------------------------------------------------- archive outbox
+    # Produkčný bootstrap vždy injektuje ArchiveWriter: všetky zápisy idú
+    # cez neho (durably outbox; periodický flush/retry vlastní procesný bootstrap, nie arb worker).
+    # tu NEdrží druhú frontu/replay; bez writera (priame testy) sa píše
+    # priamo do history a chyba propaguje úprimne — worker ju ošetrí ako
+    # fatálnu (running=False + error + cleanup), nič sa ticho nezahodí.
+    def _archive_sink(self):
+        return getattr(self, "archive_writer", None) or getattr(self, "history", None)
+
+    def _archive_write(self, rows) -> bool:
+        sink = self._archive_sink()
+        if sink is None:
+            return False
+        applied = sink.write(rows)
+        if applied is False and getattr(self, "archive_writer", None) is None:
+            raise OSError("disk_paused: priamy zápis histórie zamietnutý (False), nič sa neuložilo")
+        return bool(applied)
+
+    def _archive_save_run(self, record) -> bool:
+        sink = self._archive_sink()
+        if sink is None:
+            return False
+        applied = sink.save_run(record)
+        if applied is False and getattr(self, "archive_writer", None) is None:
+            raise OSError("disk_paused: priamy save_run histórie zamietnutý (False), nič sa neuložilo")
+        return bool(applied)
+
+    def _archive_ram_blocked(self) -> bool:
+        """Dvojitá porucha: writer drží len RAM payloady (ram_pending>0) —
+        ďalšia práca by len rástla volatilná fronta. Durably pending (obyčajný
+        výpadok DB) blokovanie nespúšťa. Lacná cesta cez writer.ram_pending
+        property (bez COUNT(*)); nečitateľný stav = FAIL-CLOSED (True)."""
+        writer = getattr(self, "archive_writer", None)
+        if writer is None:
+            return False
+        try:
+            v = getattr(writer, "ram_pending", None)
+            if v is not None:
+                return int(v() if callable(v) else v) > 0
+            return int(writer.health().get("ram_pending") or 0) > 0
+        except Exception as e:  # noqa: BLE001 - nečitateľný archiv stav nikdy fail-open
+            log.error("archiv health nečitateľný — ram gate fail-closed: %s: %s", type(e).__name__, e)
+            return True
+
+    def _archive_health(self) -> dict:
+        """state()['archive_writer'] kontrakt: {status, pending, ram_pending,
+        quarantined, last_error}. S writerom jeho typed health(); bez writera
+        priamy stav histórie (ram/quarantine neexistujú → 0)."""
+        writer = getattr(self, "archive_writer", None)
+        if writer is not None:
+            h = writer.health()
+            return {"status": str(h["status"]), "pending": int(h["pending_count"]),
+                    "ram_pending": int(h.get("ram_pending") or 0),
+                    "quarantined": int(h.get("quarantined") or 0),
+                    "last_error": h.get("last_error")}
+        hist = getattr(self, "history", None)
+        if hist is None:
+            return {"status": "ok", "pending": 0, "ram_pending": 0, "quarantined": 0,
+                    "last_error": None}
+        err = getattr(hist, "last_error", None) or getattr(self, "error", None)
+        degraded = bool(getattr(hist, "disk_paused", False)) or bool(err)
+        return {"status": "degraded" if degraded else "ok", "pending": 0,
+                "ram_pending": 0, "quarantined": 0, "last_error": str(err) if err else None}
+
+    def _history_view(self) -> tuple[dict | None, dict]:
+        """stats() histórie môže pri locked/corrupt DB hodiť sqlite3.Error —
+        vtedy stats=None, ale archive_writer kontrakt ostáva viditeľný."""
+        hist = getattr(self, "history", None)
+        stats = None
+        if hist is not None:
+            try:
+                stats = hist.stats()
+            except Exception as e:  # noqa: BLE001 - pozorovateľnosť nesmie padnúť
+                log.error("história arbitráže: stats() zlyhalo: %s", e)
+                if getattr(self, "archive_writer", None) is None:
+                    self.error = self.error or f"{type(e).__name__}: {e}"
+        return stats, self._archive_health()
+
     def _on_revalidation_transition(self, reval: dict) -> None:
-        """Trvalý zápis významného revalidation prechodu cez existujúce `history.write`.
-        Dedup podľa (status, confirmed_profit, completed_at) — opakovaný rovnaký výsledok
-        históriu nezaplaví; prvý/posledný snapshot nesie plnú revalidation + allocation."""
+        """Trvalý zápis významného revalidation prechodu cez `history.write`.
+        Jeden _lock cez fence+snapshot+enqueue+dedup commit: gate-stop/fatal
+        close_all (tiež _lock) nemôže terminálnu dávku predbehnúť; run sa
+        zachytí pri admission v tom istom zámku (neskorý callback po
+        compare.end() patrí pôvodnému behu). Dedup sig sa registruje až po
+        admission ACK — výnimka pred ACK retry toho istého sig povolí."""
         try:
             key = str(reval.get("opp_key") or reval.get("key") or "")
-            if not key or self.history is None:
+            if not key or (self.history is None and getattr(self, "archive_writer", None) is None):
                 return
             sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"))
             with self._lock:
-                lane_key, opp = None, None
                 lane_a = self.lanes.get("A")
-                if lane_a is not None and key in lane_a.opps:
-                    # callback fence (pod _lock, pred dedup zápisom): výsledok musí
-                    # patriť AKTÍVNEJ epizóde — episode_since tag + fingerprint +
-                    # generation musia sedieť; in-place invalidácia (rovnaký riadok/
-                    # ceny/epizóda, state!=active) sa odmietne tiež. Legacy bez
-                    # episode_since tagu -> fallback fingerprint/generation.
-                    cur = lane_a.opps[key]
-                    if cur.get("state") != "active":
-                        return
-                    fp = str(reval.get("fingerprint") or "")
-                    if fp and fp != _opp_fingerprint(cur):
-                        return
-                    ep_tag = _num(reval.get("episode_since"))
-                    ep_cur = _num(cur.get("active_since"))
-                    if ep_cur is None:
-                        ep_cur = _num(cur.get("first_seen"))
-                    if ep_tag is not None and ep_cur is not None and ep_tag != ep_cur:
-                        return
-                    gen = reval.get("generation")
-                    cur_reval = cur.get("revalidation") if isinstance(cur.get("revalidation"), dict) else {}
-                    if fp and isinstance(gen, (int, float)) and isinstance(cur_reval.get("generation"), (int, float)) \
-                            and cur_reval.get("generation") != gen:
-                        return
-                    with self._reval_transition_lock:
-                        if self._reval_last.get(key) == sig:
-                            return
-                        self._reval_last[key] = sig
-                    lane_key = "A"
-                    opp = copy.deepcopy(cur)
-            if opp is None:
-                return
-            lane_obj = self.lanes.get(lane_key) if lane_key else None
-            _now_asof = _num(reval.get("completed_at")) or _now_from_clock(self)
-            _proved = bool(lane_obj is not None and lane_obj._current_proof(
-                opp, reval, reval.get("allocation"), now=_now_asof,
-                live_deadline=lane_obj._live_deadline(opp, _now_asof) if opp.get("live") else None))
-            clean = lane_obj._sanitize_reval(opp, reval, running=True,
-                                             row_now=_now_asof, proved=_proved) \
-                if lane_obj is not None else reval
-            opp["revalidation"] = clean
-            if clean.get("allocation") is not None:
-                opp["allocation"] = clean["allocation"]
-            # #3/#4: last_seen na completed_at, inak história degraduje poradie prechodov.
-            completed = reval.get("completed_at")
-            if isinstance(completed, (int, float)):
-                opp["last_seen"] = max(float(opp.get("last_seen") or 0.0), float(completed))
-            lane = self.lanes.get(lane_key)
-            run = self.compare.run["id"] if self.compare.run else "-"
-            meta = self._meta(lane, lane.last_input) if lane is not None else {
-                "lane": lane_key, "profile": {"name": None, "version": None, "digest": None},
-                "config_revision": None, "input": {"seq": None, "digest": None}}
-            self.history.write([(lane_key, run, opp, meta)])
-        except Exception:
-            log.debug("zápis revalidation prechodu do histórie zlyhal", exc_info=True)
+                if lane_a is None or key not in lane_a.opps:
+                    return
+                cur = lane_a.opps[key]
+                if cur.get("state") != "active":
+                    return
+                fp = str(reval.get("fingerprint") or "")
+                if fp and fp != _opp_fingerprint(cur):
+                    return
+                ep_tag = _num(reval.get("episode_since"))
+                ep_cur = _num(cur.get("active_since"))
+                if ep_cur is None:
+                    ep_cur = _num(cur.get("first_seen"))
+                if ep_tag is not None and ep_cur is not None and ep_tag != ep_cur:
+                    return
+                gen = reval.get("generation")
+                cur_reval = cur.get("revalidation") if isinstance(cur.get("revalidation"), dict) else {}
+                if fp and isinstance(gen, (int, float)) and isinstance(cur_reval.get("generation"), (int, float)) \
+                        and cur_reval.get("generation") != gen:
+                    return
+                if self._reval_last.get(key) == sig:
+                    return
+                admitted_run = getattr(self, "_reval_runs", {}).get(key) or (self.compare.run["id"] if self.compare.run else "-")
+                opp = copy.deepcopy(cur)
+                lane_obj = lane_a
+                _now_asof = _num(reval.get("completed_at")) or _now_from_clock(self)
+                _proved = bool(lane_obj._current_proof(
+                    opp, reval, reval.get("allocation"), now=_now_asof,
+                    live_deadline=lane_obj._live_deadline(opp, _now_asof) if opp.get("live") else None))
+                clean = lane_obj._sanitize_reval(opp, reval, running=True,
+                                                 row_now=_now_asof, proved=_proved)
+                opp["revalidation"] = clean
+                if clean.get("allocation") is not None:
+                    opp["allocation"] = clean["allocation"]
+                completed = reval.get("completed_at")
+                if isinstance(completed, (int, float)):
+                    opp["last_seen"] = max(float(opp.get("last_seen") or 0.0), float(completed))
+                meta = self._meta(lane_obj, lane_obj.last_input)
+                self._archive_write([("A", admitted_run, opp, meta)])
+                self._reval_last[key] = sig          # až po admission ACK
+        except Exception as e:  # noqa: BLE001 - nečakaná chyba zápisu: viditeľne zastaví worker, nie tichý debug
+            log.error("zápis revalidation prechodu do histórie zlyhal: %s: %s", type(e).__name__, e, exc_info=True)
+            self.error = f"{type(e).__name__}: {e}"
+            self.running = False
     @property
     def runs(self) -> int:
         return self.lanes["A"].runs
@@ -1090,16 +1169,17 @@ class ArbSearch:
     def _end_run(self, now: float) -> None:
         with self._stats_lock:
             record = self.compare.end(now)
-        if record is not None and self.history is not None:
-            self.history.save_run(record)
+        if record is not None:
+            self._archive_save_run(record)
 
     def _save_run(self, now: float, force: bool = False) -> None:
-        if self.history is None or (not force and now - self._saved_run < RUN_SAVE_SEC):
+        if (self.history is None and getattr(self, "archive_writer", None) is None) or \
+                (not force and now - self._saved_run < RUN_SAVE_SEC):
             return
         with self._stats_lock:
             record = self.compare.record(now)
         if record is not None:
-            self.history.save_run(record)
+            self._archive_save_run(record)
         self._saved_run = now
 
     def _meta(self, lane: Lane, input_info: dict | None) -> dict:
@@ -1111,7 +1191,11 @@ class ArbSearch:
     def _finish(self, changes: list[tuple[str, dict]], input_info: dict | None) -> None:
         """Ukončené výskyty do štatistík životnosti, všetky zmeny do histórie (obe dráhy oddelene).
         Preliminary (blocked pred active) riadky idú LEN do histórie — nikdy do `compare.closed`
-        životných štatistík (neboli nikdy aktívne) a nikdy nie sú akčné."""
+        životných štatistík (neboli nikdy aktívne) a nikdy nie sú akčné.
+        UŽ ODOVDENÝ batch sa enqueue vždy celý (žiadna strata objavov z
+        prijatého ticku/concurrent callbacku) — RAM gate bráni odvodzovaniu
+        nových zmien na vstupných cestách (worker tick, _state revalidate,
+        nové triggery/manuálne sync), nie tu a nie pre už prijaté callbacky."""
         if not changes:
             return
         with self._stats_lock:
@@ -1119,7 +1203,7 @@ class ArbSearch:
                 if opp["state"] != "active" and not opp.get("preliminary"):
                     self.compare.closed(key, opp)
             run = self.compare.run["id"] if self.compare.run else "-"
-        if self.history is not None:
+        if self.history is not None or getattr(self, "archive_writer", None) is not None:
             rows = []
             for key, opp in changes:
                 lane = self.lanes.get(key)
@@ -1128,7 +1212,7 @@ class ArbSearch:
                 if meta["profile"] is None:
                     meta["profile"] = {"name": None, "version": None, "digest": None}
                 rows.append((key, run, copy.deepcopy(opp), meta))
-            self.history.write(rows)
+            self._archive_write(rows)
 
     def set_profile(self, lane: str, name: str, params: dict | None, preset: str | None = None) -> dict:
         if preset is not None and params is None:
@@ -1197,6 +1281,16 @@ class ArbSearch:
     def clear_history(self, lanes: list[str]) -> int:
         if self.history is None:
             raise ValueError("história príležitostí nie je zapnutá (chýba --history-dir)")
+        writer = getattr(self, "archive_writer", None)
+        if writer is not None:
+            try:
+                pending = int(writer.health().get("pending_count") or 0)
+            except Exception:  # noqa: BLE001 - health chyba: clear nikdy ticho nespustiť
+                pending = 1
+            if pending:
+                raise RuntimeError(
+                    f"archív má {pending} čakajúcich operácií — clear odmietnutý, "
+                    "nech sa fronta najprv vyprázdni (inak by clear zmazal dáta, ktoré pending replay hneď vráti)")
         return self.history.clear(lanes)
 
     def resource_summary(self) -> dict:
@@ -1231,9 +1325,13 @@ class ArbSearch:
         return {"ok": ok, "families": fams, "excluded": excluded, "reason": reason}
 
     def start(self, min_profit: float | None = None, stake: float | None = None) -> tuple[bool, str]:
+        if self._archive_ram_blocked():
+            return False, "archív len v RAM (dvojitá porucha) — štart odmietnutý, kým sa RAM nedrainuje/perzistuje"
         el = self.eligibility()
         if not el["ok"]:
             return False, el["reason"]
+        # Recheck pod _lock po _begin_run nižšie môže ešte odmietnuť; tu len skorý
+        # lacný reject bez vedľajších efektov (params/revalidator/run).
         with self._lock:
             self.params = {"min_profit": min_profit, "stake": stake or config.TOTAL_STAKE}
             if self.revalidator is not None:      # #8: revalidation musí poznať lovný prah a stake
@@ -1248,6 +1346,13 @@ class ArbSearch:
             self._end_run(now)           # nové parametre výpočtu = nový beh štatistík
             self.running, self.started_at, self.stopped_at, self.error = True, now, None, None
             self._begin_run(self.profiles.snapshot(), now)
+            if self._archive_ram_blocked():
+                # RAM flipol počas štartu: uložené behy ostaňu (FIFO), worker
+                # sa nespustí; prvý tick gate-stop by bol zbytočný churn.
+                self.running = False
+                self.error = "archív len v RAM (dvojitá porucha) — štart odmietnutý po rechecku"
+                log.error("štart odmietnutý po _begin_run: archív len v RAM")
+                return False, self.error
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, daemon=True, name="inspector-arb")
                 self._thread.start()
@@ -1257,12 +1362,18 @@ class ArbSearch:
     def stop(self, join_timeout: float | None = 5.0) -> bool:
         """Zastaví beh a spojí worker vlákno. Fail-closed: ak vlákno do timeoutu neskončí,
         vráti False a volateli nesmie zavrieť DB/históriu pred zastavením workera (Main).
-        Revalidator pool sa tu NEzatvára (žije s procesom, zatvára ho `__main__`)."""
-        with self._lock:
-            if self.running:
-                self.running, self.stopped_at = False, self._clock()
-                self._end_run(self.stopped_at)
-            thread = self._thread
+        Revalidator pool sa tu NEzatvára (žije s procesom, zatvára ho `__main__`).
+        ArchiveWriter sa tu NEzatvára ani nereplayuje — retry vlastní proces/bootstrap."""
+        try:
+            with self._lock:
+                if self.running:
+                    self.running, self.stopped_at = False, self._clock()
+                    self._end_run(self.stopped_at)
+                thread = self._thread
+        except Exception as e:  # noqa: BLE001 - priama história bez writera: úprimne viditeľné, nie swallow
+            self.error = f"{type(e).__name__}: {e}"
+            log.error("finalizácia behu pri zastavení zlyhala: %s", self.error, exc_info=True)
+            return False
         self._wake.set()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=join_timeout)
@@ -1271,28 +1382,85 @@ class ArbSearch:
                 return False
         return True
 
-    def _loop(self) -> None:
-        while True:
+    def _archive_gate_stop(self) -> None:
+        """Dvojitá porucha (writer len RAM): pauza fail-closed na ďalšom ticku.
+        Epizódy sa NEZATVÁRAJÚ (žiadne fabulované konce trhov): zostávajú
+        active podľa normálneho TTL/identity, UI ich vidí ako non-actionable
+        cez running=False. Už prijaté inflight callbacky na ne stále dosiahnu
+        fence (state==active) a dokončia zápis v poradí pod _lock.
+        Finálny save_run behu enqueue vždy (FIFO za inflight zápismi)."""
+        now = self._clock()
+        self.error = "archív len v RAM (dvojitá porucha) — worker zastavený fail-closed"
+        log.error("archív v RAM-only stave (ram_pending>0): pauza worker; epizódy ostávajú active, nové admissions pozastavené")
+        try:
+            with self._stats_lock:
+                self.compare.failed("A", self.error)
+        except Exception:  # noqa: BLE001
+            log.debug("compare.failed pri RAM gate zlyhal", exc_info=True)
+        try:
             with self._lock:
-                if not self.running:
-                    self._thread = None
-                    return
-            spent = 0.0
-            try:
-                spent = self.run_once()
-            except Exception as e:  # noqa: BLE001 – chyba výpočtu nesmie zhodiť inšpektor; je vidno v UI
-                log.exception("arbitráž inšpektora zlyhala")
-                self.error = f"{type(e).__name__}: {e}"
-                now = self._clock()
+                self._end_run(now)
+        except Exception as e:  # noqa: BLE001 - save_run ide do writera; chyba nesmie maskovať gate
+            log.error("final save_run pri RAM gate zlyhal: %s: %s", type(e).__name__, e, exc_info=True)
+        with self._lock:
+            self.running = False
+            self.stopped_at = now
+
+    def _worker_fatal(self, e: BaseException) -> None:
+        """Nečakaná chyba workera: worker sa zastaví (running=False + error),
+        lanes sa uzavru CENZUROVANE (nie ako obyčajný koniec trhu)."""
+        log.exception("fatálna chyba arb workera — zastavujem")
+        self.error = f"{type(e).__name__}: {e}"
+        now = self._clock()
+        try:
+            with self._lock:
+                changes = [(k, o) for k, ln in self.lanes.items()
+                           for o in ln.close_all(now, "fatálna chyba workera", censored=True)]
+                self._finish(changes, None)
+        except Exception as cleanup_e:  # noqa: BLE001 - cleanup nesmie maskovať pôvodnú chybu
+            log.error("cleanup po fatálnej chybe zlyhal: %s: %s", type(cleanup_e).__name__, cleanup_e, exc_info=True)
+        try:
+            with self._stats_lock:
+                self.compare.failed("A", self.error)
+        finally:
+            with self._lock:
+                self.running = False
+                self.stopped_at = now
+
+    def _loop(self) -> None:
+        try:
+            while True:
                 with self._lock:
-                    changes = [(k, o) for k, ln in self.lanes.items() for o in ln.close_all(now, "chyba výpočtu")]
-                    self._finish(changes, None)
-                with self._stats_lock:
-                    self.compare.failed("A", self.error)
-            self._save_run(self._clock())
-            # tieň beží v čase, ktorý by A inak čakala – A sa oneskorí len o to, čo B presiahne interval
-            self._wake.wait(max(0.0, self.interval - spent))
-            self._wake.clear()
+                    if not self.running:
+                        return
+                if self._archive_ram_blocked():
+                    self._archive_gate_stop()
+                    return
+                spent = 0.0
+                try:
+                    spent = self.run_once()
+                except Exception as e:  # noqa: BLE001 – chyba výpočtu nesmie zhodiť inšpektor; je vidno v UI
+                    log.exception("arbitráž inšpektora zlyhala")
+                    self.error = f"{type(e).__name__}: {e}"
+                    now = self._clock()
+                    with self._lock:
+                        changes = [(k, o) for k, ln in self.lanes.items()
+                                   for o in ln.close_all(now, "chyba výpočtu", censored=True)]
+                        self._finish(changes, None)
+                    with self._stats_lock:
+                        self.compare.failed("A", self.error)
+                if self._archive_ram_blocked():
+                    self._archive_gate_stop()
+                    return
+                self._save_run(self._clock())
+                self._wake.wait(max(0.0, self.interval - spent))
+                self._wake.clear()
+        except Exception as e:  # noqa: BLE001 - nečakaná chyba (vrátane priameho zapisu bez writera)
+            self._worker_fatal(e)
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
     # ------------------------------------------------------------------ výpočet
 
@@ -1385,10 +1553,16 @@ class ArbSearch:
                     # callback hook beží mimo revalidator zámku. Poradie zámkov
                     # search._lock -> revalidator._lock je už etablované (prune v apply).
                     # Žiadny bypass: staré 3-tuple záznamy sa odmietnu.
-                    if len(entry) != 5:
+                    if len(entry) == 5:                    # legacy bez run: aktuálny beh
+                        opp_row, ci, t_now, orig_row, fp = entry
+                        _run_id = self.compare.run["id"] if self.compare.run else "-"
+                    elif len(entry) == 6:
+                        opp_row, ci, t_now, orig_row, fp, _run_id = entry
+                    else:
                         continue
-                    opp_row, ci, t_now, orig_row, fp = entry
                     with self._lock:
+                        if self._archive_ram_blocked():
+                            break
                         cur = lane.opps.get(opp_row.get("key"))
                         if cur is None or cur is not orig_row or cur.get("state") != "active":
                             continue
@@ -1396,6 +1570,9 @@ class ArbSearch:
                             continue
                         if _opp_fingerprint(cur) != fp:
                             continue
+                        if not hasattr(self, "_reval_runs"):
+                            self._reval_runs = {}
+                        self._reval_runs[opp_row.get("key")] = _run_id
                         self.revalidator.trigger(opp_row, ci[0], now=t_now)
                 except Exception:
                     log.debug("odložený revalidation trigger zlyhal", exc_info=True)
@@ -1596,6 +1773,12 @@ class ArbSearch:
                     opp = dict(ln.opps[opp_key], legs=[dict(l) for l in ln.opps[opp_key]["legs"]])
                     active_tuple = ln._active.get(opp_key)
                     sb = active_tuple[0] if active_tuple is not None else None
+                    if not opp.get("live"):
+                        if self._archive_ram_blocked():
+                            return {"ok": False, "key": opp_key,
+                                    "error": "archív len v RAM — manuálna revalidácia odmietnutá"}
+                        if self.compare.run:
+                            self._reval_runs[opp_key] = self.compare.run["id"]
                     break
         if opp is None or lane is None:
             raise KeyError("opportunity_not_found")
@@ -1843,12 +2026,14 @@ class ArbSearch:
                 return cache["rows"]
 
             for key, lane in self.lanes.items():
-                changes += [(key, o) for o in lane.revalidate(now, evidence, family, stamps_for)]
+                if not self._archive_ram_blocked():
+                    changes += [(key, o) for o in lane.revalidate(now, evidence, family, stamps_for)]
         self._finish(changes, None)
         lane_a, lane_b = self.lanes["A"], self.lanes.get("B")
         state = self.profiles.snapshot()
         with self._stats_lock:
             comparison = self.compare.view(now)
+        _hist_stats, _archive_view = self._history_view()
         return {"now": now, "running": self.running, "params": self.params,
                 "started_at": self.started_at, "stopped_at": self.stopped_at, "last_run": lane_a.last_run,
                 "runs": lane_a.runs, "error": self.error or lane_a.error, "counts": lane_a.last_counts,
@@ -1867,7 +2052,8 @@ class ArbSearch:
                              "shadow_running": lane_b is not None and self.running},
                 "guard": self.guard.view(),
                 "revalidator": self.revalidator.stats() if self.revalidator is not None else None,
-                "history": self.history.stats() if self.history is not None else None,
+                "history": _hist_stats,
+                "archive_writer": _archive_view,
                 "config": {"min_profit": config.MIN_PROFIT, "live_min_profit": config.LIVE_MIN_PROFIT,
                            "stake": config.TOTAL_STAKE, "round_to": config.STAKE_ROUND,
                            "max_age_prematch_sec": config.MAX_ODDS_AGE_MIN * 60 or None,

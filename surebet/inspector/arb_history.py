@@ -35,6 +35,10 @@ PAGE_MAX = 1000
 LEVEL = 6
 _REASONS = {"inspector": "Inspector sa reštartoval počas aktívneho výskytu",
             "scanner": "Scanner sa reštartoval počas aktívneho výskytu"}
+class _DiskGuardRetry(RuntimeError):
+    """Forced recovery Inspectora odložená disk-guardom; volajúci (outbox) ju retryuje."""
+
+
 _EMPTY_META = {"profile": {"name": None, "version": None, "digest": None}, "config_revision": None,
                "input": {"seq": None, "digest": None, "at": None}}
 
@@ -593,13 +597,18 @@ class ArbHistory:
             return ("A", "B")
         return (self.producer,)
 
-    def _finish_interrupted(self) -> None:
+    def _finish_interrupted(self, *, force: bool = False) -> None:
         """Vlastný producent: aktívne výskyty = prerušené (stĺpce aj JSON). Historický JSON-repair
         sweep skorumpovaných riadkov beží len raz (`history_meta.json_repaired`); bežný reštart
         dotkne len aktívne riadky vlastných dráh (bounded). Chyba = rollback pod zámkom + raise,
         `_recovered` sa nastaví až po úspešnom COMMITe (retry na tom istom objekte funguje)."""
-        if getattr(self, "_recovered", False):
-            return                      # recovery sa robí presne raz (pozri defer_recovery)
+        if getattr(self, "_recovered", False) and not force:
+            return                      # recovery sa robí presne raz (pozri defer_recovery);
+                                        # force len pre receipt-based replay marker outboxu
+        if force and self.producer == "inspector" and not self._disk_ok():
+            # forced marker pod disk-guardom nesmie prerušiť epizódy: signalizuj retry,
+            # aby outbox marker ostal pending a uplatnil sa až po uvoľnení miesta.
+            raise _DiskGuardRetry("disk guard: forced recovery odložená")
         lanes = self._lanes()
         reason = _REASONS.get(self.producer, f"Producent {self.producer} sa reštartoval počas aktívneho výskytu")
         ph = ",".join("?" * len(lanes))
@@ -957,12 +966,12 @@ class ArbHistory:
             (eid, self.producer, lane, gk, key, at, kind, m[0], m[1], m[2], int(m[3]), int(m[4]), int(m[5]),
              m[6], m[7], m[8], ek, ec, fp, (None if pv is None else int(pv)), int(m[4]), blob))
 
-    def save_run(self, run: dict) -> None:
+    def save_run(self, run: dict) -> bool:
         if self.producer != "inspector":
             raise ValueError("runs ukladá len producent inspector")
         if not self._disk_ok():
             self.skipped += 1
-            return
+            return False
         try:
             with self._lock:
                 self._con.execute(
@@ -971,6 +980,7 @@ class ArbHistory:
                     (run["id"], run["started"], run.get("ended"), run.get("updated", self._clock()),
                      json.dumps(run, ensure_ascii=False, separators=(",", ":"), default=str)))
             self.last_error = None
+            return True
         except sqlite3.Error as e:
             self.errors += 1
             self.last_error = str(e)

@@ -158,6 +158,15 @@ zisku, predbežného stavu alebo kurzov založí novú epizódu v čase jej dete
 Ak uloženie zlyhá, celá dávka sa vráti späť pred sprístupnením spojenia ďalšiemu vláknu.
 
 Inspector používa `SUREBET_ARB_HISTORY_DB`, inak `arb_history.sqlite3` vo svojom adresári histórie.
+Pri výpadku spoločného archívu Inspector uchováva zmeny príležitostí aj stav behov vo vlastnej fronte
+`--history-dir/inspector-arb-pending.sqlite3`. Zápisy prehrá v poradí aj bez spustenia nového hľadania.
+Karta Arbitráž rozlišuje meškajúcu históriu od zlyhania bezpečného uloženia. Ak nie je možné zapísať
+ani do fronty, **nereštartujte Inspector**: neuložené zmeny v pamäti neprežijú ukončenie procesu.
+Inspector vtedy pozastaví nové hľadanie, ale už prijaté zmeny ponechá vo fronte a ďalej skúša zápis.
+Obnovte právo zápisu alebo voľné miesto. Po uložení zmien môžete hľadanie znova spustiť.
+Riadne ukončenie čaká na presun zmien z pamäte na disk; vynútené ukončenie túto ochranu obíde.
+Pri zálohe alebo návrate na staršie vydanie zachovajte aj túto SQLite databázu s čakajúcimi zápismi;
+staršia verzia ju sama neprehrá.
 Scanner zapisuje iba pri nastavenej `SUREBET_ARB_HISTORY_DB` a pripojených volaniach `detected` pred
 publikačným filtrom a `decided` po ňom. Oba procesy potrebujú právo zápisu do adresára spoločnej
 databázy vrátane súborov SQLite WAL. Pri zlyhaní zápisu Scanner použije `arb-history-pending.sqlite3`

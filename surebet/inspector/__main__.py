@@ -17,6 +17,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 
 from .. import config
 from ..ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigStore, register_proxy_routes
@@ -24,6 +25,7 @@ from ..match_profiles import ProfileStore
 from ..review_queue import ReviewQueue, register_review_routes
 from .arb import ArbSearch
 from .arb_history import ArbHistory
+from .archive_writer import ArchiveWriter
 from .outages import OutageMonitor, register_outage_routes
 from .overlap_export import OverlapProducer, register_overlap_route
 from .revalidator import ArbRevalidator
@@ -37,6 +39,15 @@ from .server import RouteRegistry, make_server
 
 def _interrupt(*_):
     raise KeyboardInterrupt
+
+
+def _archive_replay(writer, stopped, interval=3.0):
+    # História musí dobehnúť aj po reštarte, keď operátor hľadanie ešte nespustil.
+    while not stopped.wait(interval):
+        try:
+            writer.flush()
+        except Exception:
+            logging.getLogger("surebet.inspector").exception("Prehratie histórie zlyhalo; fronta ostáva na ďalší pokus.")
 
 
 def _families(pairs: list[str]) -> dict[str, str]:
@@ -164,13 +175,16 @@ def main(argv: list[str] | None = None) -> int:
     profiles.ensure()
     history_path = os.environ.get("SUREBET_ARB_HISTORY_DB") or os.path.join(a.history_dir, "arb_history.sqlite3")
     arb_history = ArbHistory(history_path, retain_days=a.retain_days,
-                             retain_mb=a.retain_mb, min_free_mb=a.min_free_mb)
+                             retain_mb=a.retain_mb, min_free_mb=a.min_free_mb, defer_recovery=True, timeout=0.1)
+    archive_writer = ArchiveWriter(arb_history, os.path.join(a.history_dir, "inspector-arb-pending.sqlite3"),
+                                   timeout=0.1)
+    archive_writer.recover()
     overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
     overlap = OverlapProducer(output_path=overlap_path)
     review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
     review_q = ReviewQueue(review_db, registry_path=config.MATCH_STORE_FILE)
     revalidator = ArbRevalidator(hub, review_queue=review_q)
-    arb = ArbSearch(hub, profiles=profiles, history=arb_history, overlap_producer=overlap,
+    arb = ArbSearch(hub, profiles=profiles, history=arb_history, archive_writer=archive_writer, overlap_producer=overlap,
                     revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE)
     hub.processing_extra = arb.resource_summary
     proxies_path = a.proxies_file or os.environ.get(ENV_PROXIES_FILE) or os.path.join(a.history_dir, "proxies.json")
@@ -215,6 +229,10 @@ def main(argv: list[str] | None = None) -> int:
         log.info("Príjem od serverov: %s://%s:%d/ingest/v1/batches (producenti: %s, %d)",
                  "https" if a.tls_cert else "http", a.ingest_host, ingest.server_address[1], a.producers,
                  len(fleet.producers.producers()))
+    replay_stop = threading.Event()
+    replay = threading.Thread(target=_archive_replay, args=(archive_writer, replay_stop),
+                              daemon=True, name="inspector-history-replay")
+    replay.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -225,6 +243,18 @@ def main(argv: list[str] | None = None) -> int:
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
         if arb.stop():
             revalidator.close()
+            replay_stop.set()
+            replay.join(timeout=5)
+            if replay.is_alive():
+                log.critical("Prehrávanie histórie ešte beží; čakám pred zatvorením databázy.")
+                replay.join()
+            if archive_writer.health()["ram_pending"]:
+                log.critical("História nie je bezpečne uložená. Inspector čaká na obnovenie zápisu pred ukončením.")
+                while archive_writer.health()["ram_pending"]:
+                    archive_writer.flush()
+                    if archive_writer.health()["ram_pending"]:
+                        time.sleep(1)
+            archive_writer.close()
             arb_history.close()
         else:
             log.error("arb worker beží ďalej — revalidator/história sa NEzatvárajú (fail-closed)")

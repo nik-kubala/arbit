@@ -596,6 +596,8 @@ def run():
     arbitrage_calc_tests.test_presentation_profit_floor_and_guarantee()
     tests_scanner_arb_history.run()
     tests_scanner_spool.run()
+    from .inspector import tests_archive_worker
+    tests_archive_worker.run()
     run_publish()
     run_release()                       # deploy/bin/surebet-release: stage + publikácia/rollback Inspector app.js
     from .cdp_gateway.tests import run as run_cdp_gateway

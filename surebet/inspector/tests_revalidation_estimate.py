@@ -356,10 +356,13 @@ def test_manual_api_success_and_midrefresh_invalidation():
     search.params = {"min_profit": 0.0}
     search.running = True
     search.lanes = {"A": lane}
+    search.compare = SimpleNamespace(run={"id": "manual-test"})
+    search._reval_runs = {}
     search._lock = threading.RLock()
     lane.search = search
     try:
         out = search.revalidate_opportunity("opp1", force=True)
+        assert search._reval_runs["opp1"] == "manual-test"
         rv = out["revalidation"]
         assert rv["status"] == "confirmed" and rv["confirmed_profit"] is not None \
             and rv["guarantee_verified"] is True, rv
