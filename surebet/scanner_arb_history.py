@@ -76,6 +76,11 @@ class HistorySink:
                     for batch, payload in q.execute("SELECT batch,payload FROM pending ORDER BY rowid LIMIT 8").fetchall():
                         try:
                             saved = json.loads(payload)
+                        except (ValueError, TypeError, RecursionError) as exc:
+                            # RecursionError z obnovy alebo zápisu nie je dôvod zahodiť platnú dávku.
+                            self._quarantine(batch, payload, exc)
+                            continue
+                        try:
                             saved_run = self._validate_replay(saved)
                             if saved_run == self.run:
                                 self._recover()

@@ -509,12 +509,17 @@ def test_malformed_current_run_does_not_recover_before_quarantine():
         original_recover = sink._recover
 
         def observe_recover():
-            recovered.append(True)
+            # Stav fronty v momente PRVÉHO _recover: správne poradie = bad už v karanténe;
+            # obrátené poradie (recover pred karanténou) by tu videlo pending=[bad], quarantine=[].
+            recovered.append((
+                [b for b, _ in _pending_batches(sink)],
+                [b for b, _, _ in _quarantine_rows(sink)],
+            ))
             return original_recover()
 
         sink._recover = observe_recover
         sink.write([_batch('cur', run='new', since=500.)])
-        assert recovered == [True]
+        assert recovered == [([], ['bad-current'])], recovered
         assert [(b, p) for b, p, _ in _quarantine_rows(sink)] == [('bad-current', bad)]
         states = {k: s for k, s, _ in _episodes(db)}
         assert states == {'cur': 'active', 'o0': 'interrupted'}, states
@@ -623,6 +628,99 @@ def test_transient_operational_error_stays_pending_with_bind_poison_present():
         assert _episodes(db) == [('held', 'active', 'scanner')], _episodes(db)
         sink.close()
 
+def _deeply_nested_payload(depth=100_000):
+    # Striedané [ { zhnité vnorené JSON: na 3.11 RecursionError od ~1000,
+    # na 3.13+ od ~60–100k; 100k padá všade bez zmeny recursion limitu.
+    return '[{"a":' * depth + '1' + '}]' * depth
+
+
+def test_deeply_nested_pending_quarantined_and_queue_continues_across_restart():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'new')
+        nested = _deeply_nested_payload()
+        _seed(sink, 'nested', nested)
+        _seed(sink, 'good-old', json.dumps([_batch('good', run='old', since=50.)]))
+        with _captured_logs() as records:
+            sink.write([_batch('cur', run='new', since=500.)])
+        assert [(b, p) for b, p, _ in _quarantine_rows(sink)] == [('nested', nested)]
+        reason = _quarantine_rows(sink)[0][2]
+        assert reason.startswith('RecursionError:'), reason
+        assert [b for b, _ in _pending_batches(sink)] == []
+        critical = [r.getMessage() for r in records
+                    if r.levelno == logging.CRITICAL and 'HISTÓRIA NEZAPÍSANÁ' in r.getMessage()]
+        assert len(critical) == 1 and 'RecursionError' in critical[0], [r.getMessage() for r in records]
+        assert _episodes(db) == [('cur', 'active', 'scanner'), ('good', 'interrupted', 'scanner')], _episodes(db)
+        sink.close()
+        # Reštart: otrávená dávka je už v karanténe; fronta pokračuje, nič sa nestratí ani nezdvojí.
+        sink2 = HistorySink(db, spool, 'new2')
+        sink2.write([_batch('after-restart', run='new2', since=900.)])
+        assert _pending_batches(sink2) == []
+        assert [(b, p) for b, p, _ in _quarantine_rows(sink2)] == [('nested', nested)]
+        assert _episodes(db) == [('after-restart', 'active', 'scanner'),
+                                 ('cur', 'interrupted', 'scanner'),
+                                 ('good', 'interrupted', 'scanner')], _episodes(db)
+        sink2.close()
+
+
+def test_recursion_error_from_db_write_not_quarantined():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r')
+        sink.write([])  # otvorí DB aj spool
+        held_payload = json.dumps([_batch('held', run='r', since=20.)])
+        _seed(sink, 'held', held_payload)
+        real_write = sink.db.write
+
+        def exploding_write(rows, batch_id=None):
+            raise RecursionError('simulated stack overflow in ArbHistory.write')
+
+        sink.db.write = exploding_write
+        try:
+            sink.write([])  # platná dávka, ale DB zápis padá: nesmie ísť do karantény
+        except RecursionError:
+            pass  # dnešné správanie: propaguje (modulové detected/decided to zachytia)
+        else:
+            raise AssertionError('RecursionError z DB sa potichu stratila')
+        assert [(b, p) for b, p in _pending_batches(sink)] == [('held', held_payload)]
+        assert _quarantine_rows(sink) == []
+        sink.db.write = real_write
+        sink.write([])  # po oprave DB sa tá istá dávka prehrá — žiadna strata
+        assert _pending_batches(sink) == []
+        assert _quarantine_rows(sink) == []
+        assert _episodes(db) == [('held', 'active', 'scanner')], _episodes(db)
+        sink.close()
+
+
+def test_recursion_error_from_recovery_not_quarantined():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r')
+        held_payload = json.dumps([_batch('held', run='r', since=20.)])
+        _seed(sink, 'held', held_payload)
+
+        def exploding_recover():
+            raise RecursionError('simulated stack overflow in _recover')
+
+        sink._recover = exploding_recover
+        try:
+            sink.write([])  # _recover padá pred DB zápisom: dávka musí zostať v pending
+        except RecursionError:
+            pass
+        else:
+            raise AssertionError('RecursionError z _recover sa potichu stratila')
+        assert [(b, p) for b, p in _pending_batches(sink)] == [('held', held_payload)]
+        assert _quarantine_rows(sink) == []
+        del sink._recover  # obnova metódy triedy; recovered ostáva False
+        sink.write([])
+        assert _pending_batches(sink) == []
+        assert _quarantine_rows(sink) == []
+        assert _episodes(db) == [('held', 'active', 'scanner')], _episodes(db)
+        sink.close()
+
 def run():
     test_poison_quarantined_and_replay_continues()
     test_transient_sqlite_failure_not_quarantined()
@@ -641,6 +739,9 @@ def run():
     test_structurally_malformed_valid_json_batches_quarantined()
     test_transient_operational_error_stays_pending_with_bind_poison_present()
     test_non_scalar_rec_bind_fields_quarantined_and_healthy_replays()
+    test_deeply_nested_pending_quarantined_and_queue_continues_across_restart()
+    test_recursion_error_from_db_write_not_quarantined()
+    test_recursion_error_from_recovery_not_quarantined()
 
 
 if __name__ == '__main__':
