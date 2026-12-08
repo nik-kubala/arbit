@@ -270,6 +270,35 @@ function replay(world, hours, {manifest = true} = {}) {
   assert.equal(pickDetail([{...rep, cls: 3}, ...newJobs], history(8), shares).id, 'repeat');
   assert.equal(pickDetail([rep, newJobs[0]], history(8), shares).id, 'repeat');
 }
+// Po reštarte automatu: zápas už prečítaný bránou (čerstvý bulk ek + manifest identity ok +
+// detail_since_restart true) nesmie obsadiť unread rezervu len kvôli vysokému countTables.
+// Ostáva v due (ordinary detail, mk/cls/lead nedotknuté), ale rezerva patrí skutočne neprečítanému.
+{
+  const now = 5000, matches = new MatchBook();
+  matches.observe('read', {countTables: 42, start: now + 7200}, 100);
+  matches.observe('unread', {countTables: 2, start: now + 8000}, 400);
+  const plan = {at: now,
+    structure: {tipsport: {read: {identity: 'ok', detail_since_restart: true, usable: 5}}},
+    scheduling: {tipsport: {rows: {
+      read: [5, 1, 1, now - 60, 0, 0],
+      unread: [0, 0, 0, null, 0, 0]}}}};
+  const jobs = () => planNext({now, matches, views: new ViewBook(), discovery: {complete: true, finishedAt: now}, plan}).detailJobs;
+  const shares = {neverShare: 0.25, bgShare: 0.15, farShare: 0.33};
+  const readJob = jobs().find(j => j.id === 'read');
+  assert.ok(readJob, 'prečítaný zápas ostáva medzi splatnými detailmi');
+  assert.equal(readJob.never, false, 'dôkaz prečítania bránou vypadáva z unread rezervy');
+  assert.equal(pickDetail(jobs(), [], shares).id, 'unread', 'malý skutočne neprečítaný vyhráva rezervu pred veľkým prečítaným');
+  // mk dôkaz medzery trvá aj pri prečítanom zápase – vypadnutie z rezervy, nie z ordinary detailu ani z FIFO
+  plan.scheduling.tipsport.rows.read[5] = 2;
+  const gapJob = jobs().find(j => j.id === 'read');
+  assert.equal(gapJob.cls, 1, 'mk>0 stále zdvíha prečítaný zápas do triedy 1');
+  assert.equal(gapJob.never, false, 'mk nemení reserve-eligibility');
+  // bez štruktúry brány (chýbajúci/starý plán, detail_since_restart=false): žiadne vylúčenie
+  plan.structure.tipsport.read.detail_since_restart = false;
+  assert.equal(jobs().find(j => j.id === 'read').never, true, 'detail_since_restart=false rezervu nevylučuje');
+  delete plan.structure;
+  assert.equal(jobs().find(j => j.id === 'read').never, true, 'bez structure ostáva rezerva nedotknutá');
+}
 
 // --- 5. čerstvosť detail-only kľúčov sa preferenciou nezhorší pod úroveň bežného sveta ----------------
 {

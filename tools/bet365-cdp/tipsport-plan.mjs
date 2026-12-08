@@ -225,6 +225,12 @@ export function planNext({
   // Nikdy nepotvrdený splatný kľúč (dk>0 bez expirácie, lebo potvrdenie neexistuje) je naliehavejší
   // než čokoľvek so známou expiráciou – preto lead -Infinity, nie null (null = žiadna informácia).
   const expiryLead = row => !row ? null : row.exp !== null ? row.exp + clockShift - now : (row.dk > 0 ? -Infinity : null);
+  // Cena z pohľadu nie je dôkaz prečítania detailu. Signál mení iba rezervu prvého čítania.
+  const structures = planFresh ? p.structure?.tipsport : null;
+  const gatewayRead = id => {
+    const recorded = structures?.[id];
+    return recorded?.identity === 'ok' && recorded.detail_since_restart === true;
+  };
 
   const viewBase = Math.max(30, num(cfg.viewSec) ?? 180);
   // Kanonický server multiplier (verified-only, rodiny trhov v cene; boost aj pri stale) –
@@ -348,7 +354,7 @@ export function planNext({
     const ordScore = viewCovered && !wanted.has(m.id) ? score * 0.25 : score;
     due.push({id: m.id, score: ordScore, baseScore: score, cls, lead, viewCovered,
       countTables: m.countTables ?? 0, firstSeen: m.firstSeen,
-      ek: row ? row.ek : null, mk: row ? row.mk : 0, tier, never: !m.detailAt, startIn, start: start ?? Infinity,
+      ek: row ? row.ek : null, mk: row ? row.mk : 0, tier, never: !m.detailAt && !gatewayRead(m.id), startIn, start: start ?? Infinity,
       far: startIn === Infinity || startIn > (targets.at(-1) || [48, 1800])[0] * 3600});
   }
   // wanted zápasy, ktoré katalóg (zatiaľ) nepozná – dostanú rovnakú šancu ako neprečítané; dôkaz manifestu
@@ -358,7 +364,7 @@ export function planNext({
     const urow = rowOf(id);
     const umk = urow ? urow.mk : 0;
     due.push({id, score: 3, baseScore: 3, cls: umk > 0 ? 1 : 0, lead: umk > 0 ? -Infinity : null, viewCovered: false,
-      ek: null, mk: umk, tier: 'unmatched', never: true, startIn: Infinity, start: Infinity, far: false, unknown: true});
+      ek: null, mk: umk, tier: 'unmatched', never: !gatewayRead(id), startIn: Infinity, start: Infinity, far: false, unknown: true});
   }
   // Poradie: najprv trieda, v rámci nej naliehavosť expirácie (menší lead skôr; expirované sú záporné),
   // potom doterajšie skóre a deterministické rozbitie. Detaily mimo signálu držia len skóre –

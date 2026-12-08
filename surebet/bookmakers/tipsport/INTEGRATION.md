@@ -121,7 +121,9 @@ Gateway si v `tipsport-structure.json` pri `sites.json` pamätá, ktoré zápasy
 
 Ak Gateway nedáva silnejší signál a na rade je rezervovaný prvý detail, zberač preferuje zápas s vyšším natívnym `countEventTables`. Splatný kurz obnoviteľný pohľadom nie je dôvod minúť tento slot. V okne 20 detailov s aspoň štyrmi prvými čítaniami dostane pri ďalšom rezervovanom výbere prednosť najdlhšie čakajúci známy zápas, ak také čítanie v okne ešte nebolo. Počet tabuliek nehovorí nič o použiteľnosti ani o vyhodnotení trhu.
 
-Pri najmenej 20 splatných neprečítaných zápasoch so známym kladným počtom tabuliek sa rezerva prvých detailov zväčší podľa ich podielu v splatnom rade, najviac na 80 % detailných volieb. Pri zmenšení radu alebo čakajúcej overenej priorite ostáva základná rezerva. Týka sa len rozdelenia už pridelených detailov; počet požiadaviek, pohľady, TTL a klasifikáciu to nemení.
+Pri najmenej 20 neprečítaných splatných zápasoch so známym kladným počtom tabuliek môže plánovač venovať prvému čítaniu až 80 % detailov. Podiel klesá s radom; pri vyššej overenej priorite ostáva základná rezerva.
+
+Po reštarte automatu zápas nečerpá rezervu na prvé čítanie, ak čerstvý plán Gateway uvádza `identity: "ok"` a `detail_since_restart: true`. Stále sa môže dostať na rad ako bežný detail. Samotné čerstvé kurzy z pohľadu (`ek`, `exp`) čítanie detailu nedokazujú.
 
 `ops.detail.{never_picks,repeat_picks,gap_picks,view_covered_repeats}` meria výber práce, nie úspech na zdroji. Účinok overuj oproti rovnakým pôvodným kľúčom a podľa vlastných potvrdení trhov; samotný počet obnovených záznamov na disku nie je pokrytie.
 
