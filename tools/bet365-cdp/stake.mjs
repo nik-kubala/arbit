@@ -392,6 +392,7 @@ export class StakeCollector {
           fixtureCount: Number.isSafeInteger(t && t.fixtureCount) && t.fixtureCount >= 0 ? t.fixtureCount : null,
           passAt: prev ? prev.passAt : 0, passStarted: prev ? prev.passStarted : 0,
           pagesDone: prev ? prev.pagesDone : 0, lastEnd: prev ? prev.lastEnd : '',
+          pageYield: prev?.pageYield || 0,
           evalCache: prev ? prev.evalCache : null,
           passFail: prev ? (prev.passFail || 0) : 0, passFailAt: prev ? (prev.passFailAt || 0) : 0,
         });
@@ -511,10 +512,11 @@ export class StakeCollector {
   passCooledDown(t, now) {
     return (t.passFail || 0) > 0 && now - (t.passFailAt || 0) < Math.min(60, 5 * 2 ** (t.passFail - 1));
   }
-  pickJob(now) {
+  pickJob(now, spareWorker = true) {
     if (this.discoveryNeed(now)) return {kind: 'discovery'};
     const overlap = overlapSnapshot(this.d.plan(), 'stake');
     let best = null, bestScore = 0, oldestBg = null, oldestBgAge = -1, missed = 0;
+    let spare = null, spareYield = 0;
     for (const [key, t] of this.tours) {
       if (this.busy.has('pass:' + key)) continue;
       const ev = this.evalTour(key, now, overlap);
@@ -526,7 +528,15 @@ export class StakeCollector {
       // pretrvávajúci mŕtvy turnaj nemôže vyhladovať ostatné, ale nikdy sa nevykazuje navždy.
       if (this.passCooledDown(t, now)) continue;
       const due = !last || effAge >= Math.min(ev.goal, this.candidateTtlSec);
-      if (!due) continue;
+      if (!due) {
+        // Voľný worker: hustá, naposledy úplná stránka môže obnoviť viac cien než čakanie na horizont.
+        // 16 trhov → 180 s; štvornásobná výťažnosť polovičný interval, nikdy skôr než za 30 s.
+        if (spareWorker && t.pageYield > spareYield
+            && age >= Math.max(FAST_LAYER_SEC, HORIZON_GOALS.gt_24h * Math.sqrt(16 / t.pageYield))) {
+          spare = key; spareYield = t.pageYield;
+        }
+        continue;
+      }
       if (last && effAge > ev.goal) missed++;
       if (ev.background && effAge > oldestBgAge) { oldestBgAge = effAge; oldestBg = key; }
       const horizon = ev.minStart !== null ? ev.minStart - now : null;
@@ -585,7 +595,7 @@ export class StakeCollector {
         if ((t.pagesDone || 0) === 1 && size >= 2 && due && !this.passCooledDown(t, now)) preferPass = true;
       }
     }
-    if (!best && !oldestBg && !fast) return null;
+    if (!best && !oldestBg && !fast) return spare ? {kind: 'pass', key: spare, lane: 'spare'} : null;
     let job;
     if (needBg) job = {kind: 'pass', key: oldestBg, lane: 'background'};
     else if (preferPass) job = {kind: 'pass', key: fast.key, lane: 'refresh'};
@@ -607,8 +617,9 @@ export class StakeCollector {
     const sport = t.sport, category = t.category, tournament = t.tournament;
     const n0 = this.d.now();
     t.passStarted = n0;
+    t.pageYield = 0;
     const gw = this.gateway, pages = gw ? this.maxPages : 1, token = Math.round(n0 * 1000);
-    let count = 0, whole = false, pageCount = 0;
+    let pageYield = 0, whole = false, pageCount = 0;
     for (let i = 0; i < pages; i++) {
       if (this.blocked()) break;
       const started = this.d.now();
@@ -634,7 +645,7 @@ export class StakeCollector {
         valid.push(f);
       }
       const fx = valid.map(trimFixture);
-      count += fx.length; pageCount++;
+      pageCount++;
       this.stat.pages++;
       await this.d.upload({
         url: STAKE_ORIGIN + '/_api/v1/graphql', body: key + '|f',
@@ -653,6 +664,7 @@ export class StakeCollector {
         entry.at = Math.max(entry.at || 0, started);            // vlastné pozorovanie (nie čas prijatia)
         this.fxIndex.set(id, entry);
         this.observeRow(entry, f, started);                     // presné trhy/výbery pre revalidáciu
+        if (i === 0 && f.status === 'active' && entry.start > started) pageYield += entry.useful;
         let set = this.tourFx.get(key);
         if (!set) { set = new Set(); this.tourFx.set(key, set); }
         set.add(id);
@@ -661,6 +673,7 @@ export class StakeCollector {
     }
     if (whole && pageCount) {
       t.passAt = this.d.now(); t.pagesDone = pageCount; t.lastEnd = 'done';
+      t.pageYield = pageCount === 1 ? pageYield : 0;
       t.passFail = 0; t.passFailAt = 0;                        // úspech zruší odstup po zlyhaniach
       this.stat.passes++;
       this.gaps.delete('pass_capped:' + key);
@@ -899,7 +912,7 @@ export class StakeCollector {
       const pool = this.ensurePool();
       const st = pool.status();
       if (st.queued + st.active_workers >= this.poolSize + this.pagesAhead) return;
-      const job = this.pickJob(this.d.now());
+      const job = this.pickJob(this.d.now(), !st.queued && st.active_workers < this.poolSize);
       if (!job) return;
       if (job.kind === 'discovery') {
         this.submit('discovery', 'discovery', 5, () => this.discovery());
@@ -921,9 +934,11 @@ export class StakeCollector {
         continue;
       }
       const key = job.key;
-      this.submit('pass:' + key, job.lane === 'background' ? 'background' : 'refresh', 20, async () => {
+      this.submit('pass:' + key, job.lane === 'refresh' ? 'refresh' : 'background', job.lane === 'spare' ? 30 : 20, async () => {
         if (this.blocked()) return false;
-        return this.pass(key);
+        const ok = await this.pass(key);
+        if (ok && job.lane === 'spare' && this.tours.get(key)?.lastEnd === 'done') this.lanes.spare = (this.lanes.spare || 0) + 1;
+        return ok;
       });
     }
   }
