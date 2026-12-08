@@ -297,7 +297,8 @@ def test_operator_mutations_real_writer_noop_when_ram_blocked() -> None:
     clock = _Clock()
     with tempfile.TemporaryDirectory() as d:
         arb, store, ppath, hist, _fw, queue, registry = _setup(clock, d, block=False)
-        _ = _fw
+        arb.run_once()
+        key = next(iter(arb.lanes["A"].opps))
         real = ArchiveWriter(hist, os.path.join(d, "realpending.sqlite3"), clock=clock)
         assert real.recover() is True
         arb.archive_writer = real
@@ -307,6 +308,8 @@ def test_operator_mutations_real_writer_noop_when_ram_blocked() -> None:
         ok, _check = arb.promote()
         assert ok is False, "promote pod RAM musí odmietnuť"
         _blocked(lambda: arb.rollback(), "real-rollback")
+        _blocked(lambda: arb.report_incorrect_match(key, reason="test"), "real-incorrect")
+        assert arb.lanes["A"].opps[key]["state"] == "active"
         _assert_same(before, _snap(arb, store, ppath, hist, _fw, queue, registry), "real-writer")
         real._ram.clear()
         arb.set_profile("B", "Prísny", {"min_confidence": 90})
@@ -388,13 +391,12 @@ def test_promote_rechecks_evidenced_run() -> None:
         arb, store, ppath, hist, writer, queue, registry = _setup(clock, d, block=False)
         writer.ram_fail = False
         assert writer.flush() is True
+        arb.set_profile("B", "Prísny", {"min_confidence": 90})
         arb.set_compare(enabled=True)
         arb.run_once()
         with patch.object(arb_mod, "PROMOTE_MIN_INPUTS", 1):
             chk = arb.promote_check()
-            if not chk["ok"]:
-                hist.close()
-                return  # diag hub neposkytne dost dôkaz; revízia/digest recheck kryje zvyšok
+            assert chk["ok"], chk["reasons"]
             before_file = Path(ppath).read_bytes()
             orig_check = arb.promote_check
 
@@ -446,6 +448,55 @@ def test_incorrect_match_episode_refence() -> None:
 
 
 
+def test_incorrect_match_writer_flips_during_lookup():
+    from .archive_writer import ArchiveWriter
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, _, _, hist, _, queue, registry = _setup(clock, d, block=False)
+        writer = ArchiveWriter(hist, os.path.join(d, "pending.sqlite3"), clock=clock)
+        arb.archive_writer = writer
+        assert writer.recover()
+        with patch.object(config, "MATCH_STORE_FILE", registry):
+            arb.run_once()
+        key = next(iter(arb.lanes["A"].opps))
+        lookup, flipped = threading.Event(), threading.Event()
+        def induce_outage():
+            assert lookup.wait(5)
+            hist.min_free_mb = 10**9
+            writer.save_run(arb.compare.record(clock()))
+            flipped.set()
+
+        original = arb.hub.current_fixture
+        def during_lookup(*args, **kwargs):
+            lookup.set()
+            assert flipped.wait(5) and writer.ram_pending == 1
+            return original(*args, **kwargs)
+
+        from ..match_store import evidence_snapshot
+        def mappings():
+            return evidence_snapshot(path=registry, now=clock()).denied
+
+        before = mappings()
+        t = threading.Thread(target=induce_outage, daemon=True)
+        t.start()
+        try:
+            with patch.object(arb.hub, "current_fixture", during_lookup):
+                _blocked(lambda: arb.report_incorrect_match(key), "outage during lookup")
+            assert mappings() == before and not queue.submitted
+            assert arb.lanes["A"].opps[key]["state"] == "active"
+            hist.min_free_mb = 0
+            assert writer.flush() and not writer.ram_pending
+            accepted = arb.report_incorrect_match(key)
+            assert accepted["override_recorded"] and accepted["review_id"]
+            assert mappings() != before and len(queue.submitted) == 1
+            assert arb.lanes["A"].opps[key]["state"] == "invalid"
+        finally:
+            t.join(5)
+            hist.min_free_mb = 0
+            writer.close()
+            hist.close()
+
+
 def run() -> None:
     # Každý test si registráciu vytvára v TemporaryDirectory; config patch musí trvať
     # počas celého testu, preto ho držíme tu okolo všetkých troch (registry sa líšia podľa tmp).
@@ -465,6 +516,7 @@ def run() -> None:
         test_manual_revalidation_admitted_before_dispatch()
         test_promote_rechecks_evidenced_run()
         test_incorrect_match_episode_refence()
+        test_incorrect_match_writer_flips_during_lookup()
     _outer.cleanup()
 
 

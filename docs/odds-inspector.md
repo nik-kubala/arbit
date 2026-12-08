@@ -165,6 +165,9 @@ ani do fronty, **nereštartujte Inspector**: neuložené zmeny v pamäti neprež
 Inspector vtedy pozastaví nové hľadanie, ale už prijaté zmeny ponechá vo fronte a ďalej skúša zápis.
 Kým sú zmeny iba v pamäti, odmietne aj úpravu profilov, porovnania či nahlásenie nesprávneho páru.
 Po odmietnutí sa profil ani fronta na kontrolu nezmenia; akciu zopakujte po obnove zápisu.
+To neplatí pre poruchu **po prijatí** hlásenia: ak je Review Queue zamknutá, zápis čaká
+do 5 s na SQLite zámok a zákaz páru už môže byť uložený bez položky na kontrolu.
+Po uvoľnení fronty zopakujte hlásenie. Počas zápisu čakajú aj zmeny stavu a zápisy archívu.
 Obnovte právo zápisu alebo voľné miesto. Po uložení zmien môžete hľadanie znova spustiť.
 Riadne ukončenie čaká na presun zmien z pamäte na disk; vynútené ukončenie túto ochranu obíde.
 Pri zálohe alebo návrate na staršie vydanie zachovajte aj túto SQLite databázu s čakajúcimi zápismi;
