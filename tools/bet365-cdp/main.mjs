@@ -199,7 +199,7 @@ const {up, flush} = createQueue({api, now, say, sent: (items, sizeOf, wire, ok) 
   const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
   for (const i of items) {
     const m = METERS.get(markerSite(i.url, i.via));
-    if (m) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
+    if (m && (m.generation === undefined || m.generation === i.generation)) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
   }
 }});
 // Meranie prenosu vlastných kariet (traffic.mjs): jedno počítadlo na stránku, prežije výmenu karty, nový proces = nová epocha.
@@ -207,9 +207,11 @@ const METERS = new Map();
 const ORIGINS = {bet365: 'https://www.bet365.com', nike: NIKE_ORIGIN, doxxbet: DOXX_ORIGIN, fortuna: FORTUNA_ORIGIN, tipsport: TIPSPORT_ORIGIN,
   stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin};
 const BET365_TABS = new Set(['fast', 'lists', 'detail3', 'detail4']);
-async function metered(name, tab) {
+async function metered(name, tab, generation) {
   const site = BET365_TABS.has(name) ? 'bet365' : name;
-  if (!METERS.has(site)) METERS.set(site, createMeter({site, now}));
+  if (!METERS.has(site) || METERS.get(site).generation !== generation) {
+    METERS.set(site, {...createMeter({site, now}), generation});
+  }
   METERS.get(site).attach(tab.s);
   await tab.s.send('Network.enable', NETWORK_PARAMS).catch(() => {});
   return tab;
@@ -217,8 +219,9 @@ async function metered(name, tab) {
 const sendTraffic = () => {
   for (const [site, m] of METERS) if (ORIGINS[site]) {
     if (site === 'nike' && !Number.isSafeInteger(nike.generation)) continue;
+    if (site === 'stake' && (stakeLc.phase !== 'running' || stakeLc.lease()?.serverGen !== m.generation)) continue;
     upload({url: ORIGINS[site] + '/__surebet_traffic', body: null, data: m.snapshot(), captured_at: now(),
-      ...(site === 'nike' ? {generation: nike.generation} : {})});
+      ...(site === 'nike' ? {generation: nike.generation} : site === 'stake' ? {generation: m.generation} : {})});
   }
 };
 const LOG = path.join(DATA, 'visits.log');
@@ -911,10 +914,10 @@ const stakeLc = createStakeLifecycle({
   claimEpisode: stakeEpisodes.claimEpisode,
   revokeEpisode: stakeEpisodes.revokeEpisode,
   forfeitEpisode: stakeEpisodes.forfeitEpisode,
-  makeTab: async (session, proxy) => {
+  makeTab: async (session, proxy, grant) => {
     const tab = new Tab(session);
     await tab.prepare();
-    await metered('stake', tab);
+    await metered('stake', tab, grant);
     return tab;
   },
 });

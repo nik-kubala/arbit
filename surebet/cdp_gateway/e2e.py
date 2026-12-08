@@ -728,6 +728,15 @@ def run(args) -> int:
                 problems.append(f"{book}: chýba nové potvrdenie presného výberu: {proof}")
             print(f"· revalidácia {book} {fid}/{mid}/{sid}: {proof['status']}")
         if ready.get("stake"):
+            # Aj samostatná správa o prenose patrí otvorenej epizóde, nielen kurzové dáta.
+            due = time.monotonic() + 35
+            while time.monotonic() < due:
+                site = _http_json(gw_base + "/api/status")["sites"]["stake"]
+                if ((site.get("traffic") or {}).get("prematch", {}).get("c") or {}).get("requests", 0) > 0:
+                    break
+                time.sleep(1)
+            else:
+                problems.append("Stake: prenos aktívnej generácie nedorazil do brány")
             with mock.lock:
                 timed = [(ts, path) for ts, h, _, path in mock.hits if h == SITE_HOSTS["stake"]
                          and (path.startswith("/background/") or path == "/_api/v1/graphql")]

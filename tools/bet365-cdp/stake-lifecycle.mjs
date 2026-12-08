@@ -418,7 +418,7 @@ export function createStakeLifecycle(deps) {
       if (!info) throw new Error('karta sa nenašla v zozname kariet');
       const session = await openTabSession(info);
       const generation = lc.generation + 1;
-      lease = {targetId, browserContextId, browserSession: bs, session, tab: await makeTab(session, proxy),
+      lease = {targetId, browserContextId, browserSession: bs, session, tab: await makeTab(session, proxy, grant),
         route: proxy.effectiveRoute || 'direct', info, generation, proxy, serverGen: grant};
       lc.generation = generation;
       lc.episodeGen = grant;
