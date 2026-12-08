@@ -283,7 +283,7 @@ class ArbHistory:
         self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=timeout)
         try:
             self._con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
-            self._con.execute("PRAGMA synchronous=NORMAL")
+            self._con.execute("PRAGMA synchronous=FULL")  # ACK v druhej DB nesmie prežiť commit archívu.
             try:                      # pod cudzím BUSY init nesmie spadnúť; WAL je perzistentný po prvom nastavení
                 self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor
                 self._con.execute("PRAGMA journal_mode=WAL")

@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from .. import match_profiles
 from . import bandwidth
 from .arb import ArbSearch
+from .archive_writer import ArchiveMutationBlocked
 from .hub import Hub
 
 log = logging.getLogger("surebet.inspector")
@@ -338,6 +339,8 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     author = str(body.get("author") or "operator")
                     out = arb.report_incorrect_match(opp_key, author=author, reason=reason)
                     return self._json(200, {**out, "state": arb.state()})
+            except ArchiveMutationBlocked as e:
+                return self._json(409, {"ok": False, "error": str(e), "state": arb.state()})
             except KeyError as e:
                 return self._json(404, {"error": str(e.args[0]) if e.args else "not_found"})
             except (TypeError, ValueError) as e:

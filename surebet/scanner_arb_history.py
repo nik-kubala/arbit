@@ -7,11 +7,14 @@ import logging
 import os
 import sqlite3
 import threading
+import math
 import time
+import shutil
 import uuid
 from pathlib import Path
 
 from .inspector.arb_history import ArbHistory, group_key
+from .inspector.history import MIN_FREE_MB
 from .publication import native_fields
 
 
@@ -32,20 +35,71 @@ class HistorySink:
 
     _POISON = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError)
     _BIND_POISON = (sqlite3.InterfaceError, sqlite3.ProgrammingError)
+    VOLATILE_MAX_BATCHES = 64      # tvrdá hranica RAM fronty pre súčasne prijaté LIVE+PRE
 
-    def __init__(self, path, spool, run):
+    @staticmethod
+    def _effective_min_free_mb(value):
+        """Poradie účinnosti: explicitný parameter sinku > zdieľaný Inspector default MIN_FREE_MB.
+        Žiadne env/CLI knob navyše: produkčný Inspector si rezervu 1024 MB nastavuje sám cez --min-free-mb,
+        scanner bez explicitnej hodnoty používa konzervatívnych 5120 MB. NaN/nekonečno/záporné/bool = chyba."""
+        if value is None:
+            return float(MIN_FREE_MB)
+        if isinstance(value, bool):
+            raise ValueError(f"min_free_mb musí byť nezáporné číslo, nie bool: {value!r}")
+        try:
+            effective = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"min_free_mb musí byť nezáporné číslo: {value!r}") from exc
+        if not math.isfinite(effective) or effective < 0:
+            raise ValueError(f"min_free_mb musí byť konečné a nezáporné: {value!r}")
+        return effective
+
+    def __init__(self, path, spool, run, *, min_free_mb=None, disk_free=None):
         self.path, self.spool, self.run = path, Path(spool), run
+        self.min_free_mb = self._effective_min_free_mb(min_free_mb)
         self.db = self.queue = None
         self.recovered = False
+        self._disk_free = disk_free or (lambda d: shutil.disk_usage(d).free)
+        self.lost_batches = self.lost_rows = 0
+        self._volatile = []            # [(batch, payload, n_rows)] FIFO: prijaté, ešte nie trvalé
+        self._last_error = None
         self._lock = threading.RLock()
         self._closed = False
+
+    def _reserve_ok_for(self, dirpath, extra_bytes=0):
+        """True = mutácia na danom FS nesmie zjesť chránenú rezervu.
+        Neplatné voľné miesto (chyba/NaN/záporné) = pauza, nie povolenie."""
+        if not self.min_free_mb:
+            return True
+        try:
+            free = float(self._disk_free(dirpath))
+            extra = max(0.0, float(extra_bytes))
+        except (OSError, ValueError, TypeError, OverflowError):
+            return False
+        if not math.isfinite(free) or free < 0 or not math.isfinite(extra):
+            return False
+        return free - extra >= self.min_free_mb * 1024**2
+
+    def _reserve_ok(self, extra_bytes=0):
+        return self._reserve_ok_for(os.path.dirname(os.path.abspath(self.spool)), extra_bytes)
+
+    def _history_reserve_ok(self, extra_bytes=0):
+        return self._reserve_ok_for(os.path.dirname(os.path.abspath(self.path)), extra_bytes)
 
     def _queue(self):
         if self._closed:
             raise sqlite3.ProgrammingError("História Scanneru je zatvorená")
         if self.queue is None:
+            if not self._reserve_ok():
+                raise OSError("disk_paused: spool init odložený, kým je disk pod rezervou")
             con = sqlite3.connect(self.spool, timeout=0.1, isolation_level=None, check_same_thread=False)
             try:
+                con.execute("PRAGMA busy_timeout = 100")
+                con.execute("PRAGMA synchronous = FULL")      # pred prvým DDL: commit prežije výpadok napájania
+                try:
+                    con.execute("PRAGMA journal_mode = WAL")
+                except sqlite3.OperationalError:
+                    pass
                 con.execute("CREATE TABLE IF NOT EXISTS pending (batch TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)")
                 con.execute("CREATE TABLE IF NOT EXISTS quarantine (batch TEXT PRIMARY KEY, payload TEXT NOT NULL,"
                             " reason TEXT NOT NULL, quarantined_at REAL NOT NULL DEFAULT 0)")
@@ -57,54 +111,221 @@ class HistorySink:
 
     def _recover(self):
         if not self.recovered:
-            self.db._finish_interrupted()
+            if not self._history_reserve_ok():
+                raise OSError("disk_paused: recovery odložená, kým je disk pod rezervou")
+            self._ensure_db_locked()._finish_interrupted()
             self.recovered = True
+            if not self._volatile:
+                self._last_error = None
 
-    def write(self, rows):
+    # -- admission / health (volá producent pred novým skenom) ---------------
+    @property
+    def volatile_count(self):
+        with self._lock:
+            return len(self._volatile)
+
+    def can_admit_scan(self):
+        """Fail-closed brána pred novým skenom. Najprv skúsi ohraničenú obnovu
+        (persist volatile FIFO + replay spoolu); ak po pokuse ostane ČOJKOĽVEK
+        v RAM, nový sken sa nepustí — žiadne ďalšie dávky za nedokončenou prácou."""
         with self._lock:
             if self._closed:
-                if rows:
+                return False
+            try:
+                self._drain_locked()
+            except (sqlite3.Error, OSError, ValueError, RecursionError) as exc:
+                self._last_error = str(exc)
+            return not self._volatile
+
+    def health(self):
+        """Read-only: žiadne init, žiadne zápisy. Spool stav je trojhodnotový:
+        0 = dokázane prázdny (súbor neexistuje alebo queue hlási 0), >0 = backlog,
+        None = neznámy (queue dole a súbor existuje / chyba čítania) → NIKDY ok."""
+        with self._lock:
+            volatile_batches = len(self._volatile)
+            volatile_rows = sum(n for _, _, n in self._volatile)
+            quarantined = None
+            spool_pending = None
+            if self.queue is not None:
+                try:
+                    spool_pending = self.queue.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+                    quarantined = self.queue.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+                except sqlite3.Error:
+                    spool_pending = quarantined = None
+            elif not self.spool.exists():
+                spool_pending = 0
+                quarantined = 0
+            archive_ok, spool_ok = self._history_reserve_ok(), self._reserve_ok()
+            durable = not volatile_batches and spool_pending == 0 and not quarantined and not self.lost_batches
+            if self._closed or quarantined or self.lost_batches or spool_pending is None:
+                status = "failed"
+            elif volatile_batches or spool_pending or self._last_error or not (archive_ok and spool_ok):
+                status = "failed" if volatile_batches else "degraded"
+            else:
+                status = "ok"
+            return {"status": status, "durable": durable,
+                    "min_free_mb": self.min_free_mb,
+                    "reserve_ok": archive_ok and spool_ok,
+                    "history_reserve_ok": archive_ok, "spool_reserve_ok": spool_ok,
+                    "volatile_bytes": sum(len(pl.encode('utf-8', 'surrogatepass')) for _, pl, _ in self._volatile),
+                    "volatile_batches": volatile_batches, "volatile_rows": volatile_rows,
+                    "at_risk_batches": volatile_batches, "at_risk_rows": volatile_rows,
+                    "spool_pending_batches": spool_pending, "quarantined_batches": quarantined,
+                    "known_lost_batches": self.lost_batches, "known_lost_rows": self.lost_rows,
+                    "recovered": self.recovered, "closed": self._closed,
+                    "last_error": self._last_error}
+
+    def write(self, rows):
+        """Nikdy nespôsobí rozhodnutie o publikácii ani výnimku volajúcemu.
+        Dávka sa serializuje raz (immutable payload) a ide do FIFO; perzistencia
+        a replay prebiehajú v poradí. Bez trvalého úložiska ostáva volatile —
+        producent to vidí cez can_admit_scan()/health(); prijatá dávka ostáva v RAM, kým ju drain nepotvrdí."""
+        with self._lock:
+            if not rows:
+                try:
+                    self._drain_locked()
+                except (sqlite3.Error, OSError, ValueError):
+                    pass
+                return
+            batch = uuid.uuid4().hex
+            try:
+                payload = json.dumps(rows, ensure_ascii=False, allow_nan=False)
+            except (ValueError, TypeError, RecursionError) as exc:
+                self.lost_batches += 1
+                self.lost_rows += len(rows)
+                self._last_error = f"serializácia dávky {batch}: {exc}"
+                logging.getLogger(__name__).critical("HISTÓRIA NEZAPÍSANÁ: dávka %s, %d zmien; zlyhala aj %s: %s",
+                                                     batch, len(rows), self.spool, exc)
+                return
+            if self._closed or len(self._volatile) >= self.VOLATILE_MAX_BATCHES:
+                self.lost_batches += 1
+                self.lost_rows += len(rows)
+                self._last_error = f"dávka {batch} odmietnutá: {'zatvorený sink' if self._closed else 'volatile FIFO plná'}"
+                if self._closed:
                     logging.getLogger(__name__).critical(
                         "HISTÓRIA NEZAPÍSANÁ: dávka zatvoreného sinku, %d zmien sa zahadzuje", len(rows))
+                else:
+                    logging.getLogger(__name__).critical(
+                        "HISTÓRIA NEZAPÍSANÁ: dávka %s, %d zmien odmietnutá (%s); známa strata, sken pokračuje",
+                        batch, len(rows), self._last_error)
+                return
+            self._volatile.append((batch, payload, len(rows)))
+            try:
+                self._drain_locked()
+            except (sqlite3.Error, OSError, ValueError, RecursionError) as exc:
+                self._last_error = str(exc)
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: dávka %s, %d zmien ostáva len v RAM (at-risk, %d dávok); "
+                    "nové skeny blokuje scan_admissible(): %s", batch, len(rows), len(self._volatile), exc)
+            if self._volatile and self._volatile[0][0] == batch:
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: dávka %s, %d zmien NEULOŽENÁ trvalo (RAM-only, at-risk); "
+                    "known_lost=%d/%d, volatile=%d dávok; recovery pri uvoľnení miesta/úložiska",
+                    batch, len(rows), self.lost_batches, self.lost_rows, len(self._volatile))
+
+    # -- interné: FIFO persist -> spool replay -> priamy zápis -------------------
+    def _earlier_pending_gone(self, q, batch):
+        return q.execute("SELECT 1 FROM pending WHERE rowid < (SELECT rowid FROM pending WHERE batch=?) LIMIT 1",
+                         (batch,)).fetchone() is None
+    def _ensure_db_locked(self):
+        if self.db is None:
+            if not self._history_reserve_ok():
+                raise OSError("disk_paused: init histórie odložený, kým je disk pod rezervou")
+            self.db = ArbHistory(self.path, producer='scanner', timeout=0.1, defer_recovery=True,
+                                 min_free_mb=self.min_free_mb)
+        return self.db
+
+    def _spool_proven_empty_locked(self):
+        """True len keď je spool dokázane prázdny: súbor neexistuje, alebo otvorená
+        queue bez jediného pending riadku (ohraničený SELECT 1 ... LIMIT 1, nie COUNT).
+        Existujúci neznámy spool (queue dole / chyba čítania) nikdy nie je dôkaz."""
+        if self.queue is not None:
+            try:
+                return self.queue.execute("SELECT 1 FROM pending LIMIT 1").fetchone() is None
+            except sqlite3.Error:
+                return False
+        return not self.spool.exists()
+
+    def _pending_count_locked(self):
+        if self.queue is None:
+            return 0 if not self.spool.exists() else -1
+        try:
+            return self.queue.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+        except sqlite3.Error:
+            return -1
+
+    def _drain_locked(self):
+        self._persist_volatile_locked()
+        if self._volatile:
+            return                       # ešte nie je kam bezpečne zapísať novšie
+        db = self._ensure_db_locked()
+        # spool replay (ohraničených 8 na volanie, staré pred novým)
+        if self.queue is not None or self.spool.exists():
+            q = self._queue()
+            for batch, payload in q.execute("SELECT batch,payload FROM pending ORDER BY rowid LIMIT 8").fetchall():
+                try:
+                    saved = json.loads(payload)
+                except (ValueError, TypeError, RecursionError) as exc:
+                    self._quarantine_locked(batch, payload, exc)
+                    continue
+                try:
+                    saved_run = self._validate_replay(saved)
+                    if saved_run == self.run and not self.recovered and self._earlier_pending_gone(q, batch):
+                        self._recover()
+                    db.write(saved, batch_id=batch)
+                except self._BIND_POISON as exc:
+                    self._quarantine_locked(batch, payload, exc)
+                    continue
+                except sqlite3.Error:
+                    raise
+                except self._POISON as exc:
+                    self._quarantine_locked(batch, payload, exc)
+                    continue
+                if not self._reserve_ok():
+                    raise OSError("disk_paused: ACK spoolu odložené, kým je disk pod rezervou")
+                q.execute("DELETE FROM pending WHERE batch=?", (batch,))
+            if q.execute("SELECT 1 FROM pending LIMIT 1").fetchone():
+                return
+        if not self.recovered:
+            self._recover()
+        self._last_error = None  # FIFO aj recovery prešli, nejde o aktívnu poruchu
+
+    def _persist_volatile_locked(self):
+        """FIFO strict: najprv archív priamo (len ak je spool dokázane prázdny a
+        archív/rezerva dovoľujú), inak spool pod jeho rezervou. Prvá chyba zastaví."""
+        while self._volatile:
+            batch, payload, _n = self._volatile[0]
+            if self._spool_proven_empty_locked():
+                try:
+                    self._recover()
+                    self._ensure_db_locked().write(json.loads(payload), batch_id=batch)
+                    self._volatile.pop(0)
+                    continue
+                except (sqlite3.Error, OSError, ValueError, RecursionError):
+                    pass        # fallback: spool (ak rezerva dovolí)
+            nbytes = len(payload.encode('utf-8', 'surrogatepass'))
+            if not self._reserve_ok(nbytes):
+                self._last_error = f"disk_paused: spool odložený pod rezervou (min_free_mb={self.min_free_mb:g})"
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: dávka %s ostáva v RAM odmietnutá REZERVOU disku "
+                    "(min_free_mb=%g); at-risk volatile=%d dávok, scan_admissible blokuje ďalšie skeny",
+                    batch, self.min_free_mb, len(self._volatile))
                 return
             try:
-                if self.db is None:
-                    self.db = ArbHistory(self.path, producer='scanner', timeout=0.1, defer_recovery=True)
-                if self.queue is not None or self.spool.exists():
-                    q = self._queue()
-                    # Obnova má ohraničenú prácu na sken; nová dávka nepredbehne staršiu.
-                    for batch, payload in q.execute("SELECT batch,payload FROM pending ORDER BY rowid LIMIT 8").fetchall():
-                        try:
-                            saved = json.loads(payload)
-                        except (ValueError, TypeError, RecursionError) as exc:
-                            # RecursionError z obnovy alebo zápisu nie je dôvod zahodiť platnú dávku.
-                            self._quarantine(batch, payload, exc)
-                            continue
-                        try:
-                            saved_run = self._validate_replay(saved)
-                            if saved_run == self.run:
-                                self._recover()
-                            self.db.write(saved, batch_id=batch)
-                        except self._BIND_POISON as exc:
-                            # Binding-domain: payload po JSON parse nie je bindovateľný do stĺpcov
-                            # (non-scalar rec/meta/set, obrovské int). Sú to dáta, nie stav DB;
-                            # karanténa bez kopírovania celého kontraktu ArbHistory do validátora.
-                            self._quarantine(batch, payload, exc)
-                            continue
-                        except sqlite3.Error:
-                            raise
-                        except self._POISON as exc:
-                            self._quarantine(batch, payload, exc)
-                            continue
-                        q.execute("DELETE FROM pending WHERE batch=?", (batch,))
-                    if q.execute("SELECT 1 FROM pending LIMIT 1").fetchone():
-                        self._save(rows)
-                        return
-                self._recover()
-                self.db.write(rows)
-            except (sqlite3.Error, OSError, ValueError) as exc:
-                logging.getLogger(__name__).error("Zápis histórie Scanneru nedostupný: %s", exc)
-                self._save(rows)
+                self._queue().execute("INSERT INTO pending(batch,payload) VALUES (?,?)", (batch, payload))
+            except sqlite3.Error:
+                self._drop_queue_locked()
+                raise
+            self._volatile.pop(0)
+            logging.getLogger(__name__).warning("História čaká na obnovu: dávka %s v %s", batch, self.spool)
+
+    def _drop_queue_locked(self):
+        if self.queue is not None:
+            try:
+                self.queue.close()
+            except sqlite3.Error:
+                pass
+            self.queue = None
 
     @staticmethod
     def _validate_replay(saved):
@@ -155,7 +376,10 @@ class HistorySink:
             raise ValueError(f"dávka má lane {lane!r}, očakáva sa 'scanner'")
         return run
 
-    def _quarantine(self, batch, payload, exc):
+
+    def _quarantine_locked(self, batch, payload, exc):
+        if not self._reserve_ok():
+            raise OSError("disk_paused: karanténa odložená, kým je disk pod rezervou")
         q = self._queue()
         reason = f"{type(exc).__name__}: {exc}"
         try:
@@ -172,31 +396,36 @@ class HistorySink:
             raise
         logging.getLogger(__name__).critical(
             "HISTÓRIA NEZAPÍSANÁ: otrávená dávka %s presunutá do karantény: %s", batch, reason)
+    _quarantine = _quarantine_locked
 
-    def _save(self, rows):
+    def close(self, *, force=False):
+        """Bez force zatvorí iba po potvrdení prázdnej RAM aj spoolu.
+        Nútené ukončenie vyčísli stratu RAM; trvalý backlog ponechá na replay."""
         with self._lock:
-            if not rows:
-                return
             if self._closed:
-                logging.getLogger(__name__).critical(
-                    "HISTÓRIA NEZAPÍSANÁ: dávka zatvoreného sinku, %d zmien sa zahadzuje", len(rows))
-                return
-            batch = uuid.uuid4().hex
+                return True
             try:
-                self._queue().execute("INSERT INTO pending(batch,payload) VALUES (?,?)",
-                                      (batch, json.dumps(rows, ensure_ascii=False, allow_nan=False)))
-            except (sqlite3.Error, OSError, ValueError) as exc:
-                logging.getLogger(__name__).critical("HISTÓRIA NEZAPÍSANÁ: dávka %s, %d zmien; zlyhala aj %s: %s",
-                                                     batch, len(rows), self.spool, exc)
-            else:
-                logging.getLogger(__name__).warning("História čaká na obnovu: dávka %s, %d zmien v %s",
-                                                    batch, len(rows), self.spool)
-
-
-    def close(self):
-        with self._lock:
-            if self._closed:
-                return
+                self._drain_locked()
+            except (sqlite3.Error, OSError, ValueError, RecursionError) as exc:
+                self._last_error = str(exc)
+            pending = self._pending_count_locked()
+            if (self._volatile or pending != 0) and not force:
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: close odmietnutý, %d dávok (%d zmien) ostáva v RAM, "
+                    "spool_pending=%s; retry po uvoľnení úložiska alebo close(force=True) s explicitnou known-loss",
+                    len(self._volatile), sum(n for _, _, n in self._volatile), pending)
+                return False
+            if self._volatile:
+                n_batches = len(self._volatile)
+                n_rows = sum(n for _, _, n in self._volatile)
+                ids = [b for b, _, _ in self._volatile]
+                self.lost_batches += n_batches
+                self.lost_rows += n_rows
+                self._volatile.clear()
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: close(force) ukončuje sink s %d dávkami (%d zmien) len v RAM — "
+                    "známa strata pri vypnutí: %s; known_lost=%d dávok/%d zmien",
+                    n_batches, n_rows, ids, self.lost_batches, self.lost_rows)
             self._closed = True
             db, queue = self.db, self.queue
             self.db = self.queue = None
@@ -204,6 +433,7 @@ class HistorySink:
                 db.close()
             if queue is not None:
                 queue.close()
+            return True
 
 
 class ScannerHistory:
@@ -302,6 +532,14 @@ class ScannerHistory:
             self.history.write([('scanner', self.run, rec, {}) for rec in changes])
             self.rows[live] = current
 
+    def can_admit_scan(self):
+        admit = getattr(self.history, 'can_admit_scan', None)
+        return admit() if admit is not None else True
+
+    def health(self):
+        health = getattr(self.history, 'health', None)
+        return health() if health is not None else None
+
     def detected(self, live, confirmed, provisional, at):
         self._apply(live, confirmed, provisional, at, False)
 
@@ -313,9 +551,18 @@ _instance = None
 _init_lock = threading.Lock()
 
 def _close_instance():
+    # atexit: proces končí, normálne odmietnutie by bolo falošné. Najprv presná správa
+    # o stave (vrátane spool backlogu), až potom force — nikdy netvrdiť riadny shutdown
+    # pri zahodení obnoviteľných dát.
     if _instance is not None:
         with _instance.lock:
-            _instance.history.close()
+            sink = _instance.history
+            health = sink.health() if hasattr(sink, 'health') else {}
+            if health.get('volatile_batches') or health.get('spool_pending_batches'):
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: atexit force-close so stavom %s; "
+                    "spool backlog je obnoviteľný po reštarte, RAM-only časť je známa strata", health)
+            sink.close(force=True)
 
 
 def _recorder():
@@ -328,6 +575,21 @@ def _recorder():
                 _instance = ScannerHistory(HistorySink(path, 'arb-history-pending.sqlite3', run), run)
                 atexit.register(_close_instance)
     return _instance
+
+
+def scan_admissible() -> bool:
+    """Brána pred novým skenom: skúsi ohraničenú obnovu; ak ostane čokoľvek v RAM, False.
+    Bez nakonfigurovanej histórie (SUREBET_ARB_HISTORY_DB) vždy True."""
+    inst = _recorder()
+    return True if inst is None else inst.can_admit_scan()
+
+
+def history_health():
+    """Read-only zdravotný stav histórie pre operátora; None bez nakonfigurovanej histórie.
+    Nikdy nezapisuje (žiadne init/mutácie)."""
+    if _instance is None:
+        return None
+    return _instance.health()
 
 
 def detected(live, confirmed, provisional):

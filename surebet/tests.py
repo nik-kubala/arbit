@@ -598,6 +598,9 @@ def run():
     tests_scanner_spool.run()
     from .inspector import tests_archive_worker
     tests_archive_worker.run()
+    from .inspector import tests_archive_clear, tests_thread_gate
+    tests_archive_clear.run()
+    tests_thread_gate.run()
     run_publish()
     run_release()                       # deploy/bin/surebet-release: stage + publikácia/rollback Inspector app.js
     from .cdp_gateway.tests import run as run_cdp_gateway

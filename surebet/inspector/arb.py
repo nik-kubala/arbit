@@ -34,6 +34,7 @@ from ..publication import native_fields, validate
 from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
+from .archive_writer import ArchiveMutationBlocked
 from .arb_history import _fingerprint as _archive_fingerprint
 from .revalidator import ArbRevalidator, _opp_fingerprint
 log = logging.getLogger("surebet.inspector")
@@ -965,6 +966,7 @@ class ArbSearch:
         self._stats_lock = threading.Lock()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._worker_stopping = False   # retiring worker: brána pre start() do finally exitu
         self.running = False
         self.params: dict = {}
         self.profiles = profiles if profiles is not None else match_profiles.ProfileStore(None, clock)
@@ -1038,25 +1040,46 @@ class ArbSearch:
             log.error("archiv health nečitateľný — ram gate fail-closed: %s: %s", type(e).__name__, e)
             return True
 
+    def _require_archive_admission(self, what: str) -> None:
+        """RAM gate pred KAŽDÝM efektom mutácie (súbor/revizia/_sync/override/queue/lane):
+        blokované = ArchiveMutationBlocked (HTTP 409), žiadny efekt sa nesmie stať."""
+        if self._archive_ram_blocked():
+            raise ArchiveMutationBlocked(
+                f"archív len v RAM (dvojitá porucha) — {what} odmietnuté, kým sa RAM nedrainuje/perzistuje")
+
     def _archive_health(self) -> dict:
-        """state()['archive_writer'] kontrakt: {status, pending, ram_pending,
-        quarantined, last_error}. S writerom jeho typed health(); bez writera
-        priamy stav histórie (ram/quarantine neexistujú → 0)."""
+        """state()['archive_writer'] kontrakt. Writer health sa propaguje vrátane
+        reserve_paused/counts_known; neznáme počty (None) ostávajú None — nikdy 0.
+        Bez writera: pending/ram/quarantine neexistujú → známe 0 (stav histórie)."""
         writer = getattr(self, "archive_writer", None)
         if writer is not None:
             h = writer.health()
-            return {"status": str(h["status"]), "pending": int(h["pending_count"]),
+            pending = h.get("pending_count", h.get("pending"))
+            return {"status": str(h["status"]),
+                    "pending": None if pending is None else int(pending),
                     "ram_pending": int(h.get("ram_pending") or 0),
-                    "quarantined": int(h.get("quarantined") or 0),
+                    "db_pending": (None if h.get("db_pending") is None and "db_pending" in h
+                                   else int(h["db_pending"]) if h.get("db_pending") is not None
+                                   else max(0, int(pending or 0) - int(h.get("ram_pending") or 0))),
+                    "counts_known": bool(h.get("counts_known", pending is not None)),
+                    "reserve_paused": bool(h.get("reserve_paused", False)),
+                    "disk_free_mb": h.get("disk_free_mb"),
+                    "min_free_mb": h.get("min_free_mb"),
+                    "quarantined": (None if h.get("quarantined") is None and "quarantined" in h
+                                     else int(h.get("quarantined") or 0)),
                     "last_error": h.get("last_error")}
         hist = getattr(self, "history", None)
         if hist is None:
-            return {"status": "ok", "pending": 0, "ram_pending": 0, "quarantined": 0,
-                    "last_error": None}
+            return {"status": "ok", "pending": None, "ram_pending": 0, "db_pending": None,
+                    "counts_known": False, "reserve_paused": False, "disk_free_mb": None,
+                    "min_free_mb": None, "quarantined": 0, "last_error": None}
         err = getattr(hist, "last_error", None) or getattr(self, "error", None)
         degraded = bool(getattr(hist, "disk_paused", False)) or bool(err)
         return {"status": "degraded" if degraded else "ok", "pending": 0,
-                "ram_pending": 0, "quarantined": 0, "last_error": str(err) if err else None}
+                "ram_pending": 0, "db_pending": 0, "counts_known": True,
+                "reserve_paused": bool(getattr(hist, "disk_paused", False)),
+                "disk_free_mb": None, "min_free_mb": getattr(hist, "min_free_mb", None),
+                "quarantined": 0, "last_error": str(err) if err else None}
 
     def _history_view(self) -> tuple[dict | None, dict]:
         """stats() histórie môže pri locked/corrupt DB hodiť sqlite3.Error —
@@ -1215,6 +1238,7 @@ class ArbSearch:
             self._archive_write(rows)
 
     def set_profile(self, lane: str, name: str, params: dict | None, preset: str | None = None) -> dict:
+        self._require_archive_admission("zmena profilu")
         if preset is not None and params is None:
             name, params = match_profiles.PRESETS[preset]
         state = (self.profiles.set_production if lane == "A" else self.profiles.set_shadow)(name, params, preset)
@@ -1223,6 +1247,7 @@ class ArbSearch:
         return state
 
     def set_compare(self, enabled: bool | None = None, max_cpu_share: float | None = None) -> dict:
+        self._require_archive_admission("zapnutie/vypnutie porovnania")
         state = self.profiles.set_compare(enabled, max_cpu_share)
         with self._lock:
             self._sync(state, self._clock())
@@ -1264,34 +1289,32 @@ class ArbSearch:
         return {"ok": not reasons, "reasons": reasons, "evidence": evidence}
 
     def promote(self) -> tuple[bool, dict]:
+        if self._archive_ram_blocked():
+            return False, {"ok": False,
+                           "reasons": ["archív len v RAM (dvojitá porucha) — povýšenie odmietnuté, kým sa RAM nedrainuje/perzistuje"],
+                           "evidence": None}
         check = self.promote_check()
         if not check["ok"]:
             return False, check
+        self._require_archive_admission("povýšenie profilu")   # recheck: RAM mohla flipnúť počas checku
         state = self.profiles.promote(json.dumps(check["evidence"], ensure_ascii=False, default=str))
         with self._lock:
             self._sync(state, self._clock())
         return True, check
 
     def rollback(self) -> dict:
+        self._require_archive_admission("rollback profilu")
         state = self.profiles.rollback()
         with self._lock:
             self._sync(state, self._clock())
         return state
 
     def clear_history(self, lanes: list[str]) -> int:
+        self._require_archive_admission("vymazanie histórie")
         if self.history is None:
             raise ValueError("história príležitostí nie je zapnutá (chýba --history-dir)")
         writer = getattr(self, "archive_writer", None)
-        if writer is not None:
-            try:
-                pending = int(writer.health().get("pending_count") or 0)
-            except Exception:  # noqa: BLE001 - health chyba: clear nikdy ticho nespustiť
-                pending = 1
-            if pending:
-                raise RuntimeError(
-                    f"archív má {pending} čakajúcich operácií — clear odmietnutý, "
-                    "nech sa fronta najprv vyprázdni (inak by clear zmazal dáta, ktoré pending replay hneď vráti)")
-        return self.history.clear(lanes)
+        return (writer if writer is not None else self.history).clear(lanes)
 
     def resource_summary(self) -> dict:
         """Ploché metriky dráh pre prevádzkový monitoring (`/api/ops` → quality.resources.processing)."""
@@ -1325,6 +1348,11 @@ class ArbSearch:
         return {"ok": ok, "families": fams, "excluded": excluded, "reason": reason}
 
     def start(self, min_profit: float | None = None, stake: float | None = None) -> tuple[bool, str]:
+        # Retiring-worker gate pred každou mutáciou: stop/gate/fatal nastavujú
+        # flag pod _lock pred cleanupom, _loop.finally ho púšťa s _thread=None.
+        self.__dict__.setdefault("_worker_stopping", False)
+        if self._worker_stopping:
+            return False, "arb worker sa ešte zastavuje — štart odmietnutý, kým nedobehne"
         if self._archive_ram_blocked():
             return False, "archív len v RAM (dvojitá porucha) — štart odmietnutý, kým sa RAM nedrainuje/perzistuje"
         el = self.eligibility()
@@ -1333,6 +1361,10 @@ class ArbSearch:
         # Recheck pod _lock po _begin_run nižšie môže ešte odmietnuť; tu len skorý
         # lacný reject bez vedľajších efektov (params/revalidator/run).
         with self._lock:
+            if self._worker_stopping:
+                return False, "arb worker sa ešte zastavuje — štart odmietnutý, kým nedobehne"
+            if self._archive_ram_blocked():
+                return False, "archív len v RAM (dvojitá porucha) — štart odmietnutý, kým sa RAM nedrainuje/perzistuje"
             self.params = {"min_profit": min_profit, "stake": stake or config.TOTAL_STAKE}
             if self.revalidator is not None:      # #8: revalidation musí poznať lovný prah a stake
                 # PREMATCH prah revalidátora vždy = efektívny prah tejto jazdy:
@@ -1347,13 +1379,16 @@ class ArbSearch:
             self.running, self.started_at, self.stopped_at, self.error = True, now, None, None
             self._begin_run(self.profiles.snapshot(), now)
             if self._archive_ram_blocked():
-                # RAM flipol počas štartu: uložené behy ostaňu (FIFO), worker
-                # sa nespustí; prvý tick gate-stop by bol zbytočný churn.
-                self.running = False
+                # Beh bol legitímne prijatý (_begin_run už mohol prvý záznam
+                # odovzdať do fronty): pravdivo ho uzavri ako stopped cez
+                # _end_run (FIFO queue), bez nového workera a bez rollbacku.
+                self.running, self.stopped_at = False, now
                 self.error = "archív len v RAM (dvojitá porucha) — štart odmietnutý po rechecku"
+                self._end_run(now)
                 log.error("štart odmietnutý po _begin_run: archív len v RAM")
                 return False, self.error
             if self._thread is None or not self._thread.is_alive():
+                self._worker_stopping = False
                 self._thread = threading.Thread(target=self._loop, daemon=True, name="inspector-arb")
                 self._thread.start()
         self._wake.set()
@@ -1364,21 +1399,31 @@ class ArbSearch:
         vráti False a volateli nesmie zavrieť DB/históriu pred zastavením workera (Main).
         Revalidator pool sa tu NEzatvára (žije s procesom, zatvára ho `__main__`).
         ArchiveWriter sa tu NEzatvára ani nereplayuje — retry vlastní proces/bootstrap."""
+        thread = None
         try:
             with self._lock:
+                thread = self._thread
+                if thread is not None and thread.is_alive():
+                    self._worker_stopping = True
                 if self.running:
                     self.running, self.stopped_at = False, self._clock()
                     self._end_run(self.stopped_at)
-                thread = self._thread
         except Exception as e:  # noqa: BLE001 - priama história bez writera: úprimne viditeľné, nie swallow
-            self.error = f"{type(e).__name__}: {e}"
-            log.error("finalizácia behu pri zastavení zlyhala: %s", self.error, exc_info=True)
+            with self._lock:
+                if self._thread is thread:
+                    self.error = f"{type(e).__name__}: {e}"
+            log.error("finalizácia behu pri zastavení zlyhala: %s: %s", type(e).__name__, e, exc_info=True)
             return False
-        self._wake.set()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            with self._lock:
+                claimed = self._thread is thread
+            if claimed:
+                self._wake.set()
             thread.join(timeout=join_timeout)
             if thread.is_alive():
-                log.error("arb worker sa nezastavil do %ss — fail-closed, DB sa nezatvára", join_timeout)
+                with self._lock:
+                    if self._thread is thread:
+                        log.error("arb worker sa nezastavil do %ss — fail-closed, DB sa nezatvára", join_timeout)
                 return False
         return True
 
@@ -1390,6 +1435,8 @@ class ArbSearch:
         fence (state==active) a dokončia zápis v poradí pod _lock.
         Finálny save_run behu enqueue vždy (FIFO za inflight zápismi)."""
         now = self._clock()
+        with self._lock:
+            self._worker_stopping = True
         self.error = "archív len v RAM (dvojitá porucha) — worker zastavený fail-closed"
         log.error("archív v RAM-only stave (ram_pending>0): pauza worker; epizódy ostávajú active, nové admissions pozastavené")
         try:
@@ -1410,6 +1457,8 @@ class ArbSearch:
         """Nečakaná chyba workera: worker sa zastaví (running=False + error),
         lanes sa uzavru CENZUROVANE (nie ako obyčajný koniec trhu)."""
         log.exception("fatálna chyba arb workera — zastavujem")
+        with self._lock:
+            self._worker_stopping = True
         self.error = f"{type(e).__name__}: {e}"
         now = self._clock()
         try:
@@ -1461,6 +1510,7 @@ class ArbSearch:
             with self._lock:
                 if self._thread is threading.current_thread():
                     self._thread = None
+                    self._worker_stopping = False
 
     # ------------------------------------------------------------------ výpočet
 
@@ -1817,6 +1867,7 @@ class ArbSearch:
         `scope='pair', verdict='different'`) bez narušenia nesúvisiacich mapovaní, zaradí prípad
         do Review Queue a okamžite zneplatní aktívnu príležitosť v Inspectore.
         """
+        self._require_archive_admission("nahlásenie incorrect-match")
         now = self._clock()
         with self._lock:
             opp = None

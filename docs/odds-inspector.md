@@ -170,11 +170,24 @@ staršia verzia ju sama neprehrá.
 Scanner zapisuje iba pri nastavenej `SUREBET_ARB_HISTORY_DB` a pripojených volaniach `detected` pred
 publikačným filtrom a `decided` po ňom. Oba procesy potrebujú právo zápisu do adresára spoločnej
 databázy vrátane súborov SQLite WAL. Pri zlyhaní zápisu Scanner použije `arb-history-pending.sqlite3`
-vo svojom pracovnom adresári a pri ďalších skenoch dávky postupne obnoví. Zlyhanie oboch úložísk hlási
-ako `HISTÓRIA NEZAPÍSANÁ`; nemení rozhodnutie o publikácii. Zálohovať treba spoločnú DB aj nerozobratú
-frontu konzistentnou SQLite zálohou, nie kopírovaním samotného hlavného súboru za behu.
+vo svojom pracovnom adresári. Ak nemožno zapísať ani tam, dávky detekcie a rozhodnutia už prijatého
+skenu zostávajú v poradí v RAM. Pred novým PREMATCH aj LIVE skenom musí `scan_once` zavolať
+`scan_admissible()`: pokúsi sa o obnovu a odmietne ďalší sken, kým zostáva neuložená dávka.
+Brána počíta s jedným skenom PREMATCH a jedným LIVE naraz. Nevyhradzuje jedno spoločné miesto:
+obidva už prijaté skeny môžu dokončiť svoje `detected` aj `decided` (najviac štyri dávky).
+Pridanie ďalších súbežných producentov vyžaduje znovu overiť kapacitu RAM a prijímanie skenov.
+`history_health()` rozlišuje čakanie na disku, ohrozené údaje v RAM a známe straty. **Pri dávkach
+iba v RAM nereštartujte Scanner**: po páde nemožno ich počet spätne spoľahlivo zistiť.
+Zálohujte spoločnú DB aj nerozobratú frontu konzistentnou SQLite zálohou.
 Poškodená dávka zostane vo fronte v tabuľke `quarantine` s pôvodným obsahom a dôvodom; neblokuje
 ďalšie dávky. Pri dočasnej nedostupnosti archívu zostávajú nespracované dávky v `pending`.
+
+Rezerva voľného miesta sa posudzuje na zväzku príslušnej databázy. Pri nedostatku miesta sa odloží
+aj potvrdenie vymazaním z fronty: SQLite môže zapisovať do žurnálu i pri `DELETE`. Cieľová databáza
+aj fronty používajú `synchronous=FULL`; trvácnosť pri strate napájania závisí aj od úložiska.
+Identifikátory aplikovaných dávok (`history_replays`) sa automaticky nemažú: aj stará obnovená
+fronta musí rozpoznať už zapísanú dávku. Na dočasnej databáze s 4 KiB stránkami zväčšilo
+50 000 identifikátorov databázu po checkpointe o 4 710 400 B (~94 B/dávku, bez dát príležitostí).
 
 ## Kvalita zberu
 

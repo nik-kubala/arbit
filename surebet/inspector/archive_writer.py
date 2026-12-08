@@ -12,6 +12,7 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
+import shutil
 import os
 import sqlite3
 import threading
@@ -25,6 +26,12 @@ log = logging.getLogger("surebet.inspector")
 
 class ArchiveLockError(RuntimeError):
     """Druhý writer na tej istej pending ceste: ownership neistá → odmietni štart pred markerom."""
+
+class ArchiveMutationBlocked(RuntimeError):
+    """RAM admission: writer drží len RAM payloady (ram_pending>0) — nová mutácia archívu
+    (profil/compare/promote/rollback/clear/incorrect-match) by len rástla volatilná fronta.
+    HTTP vrstva mapuje len túto výnimku na 409; clear ju musí hádzať aj na blocked backlog."""
+
 
 DRAIN_LIMIT = 8                      # drain nikdy nenačítava celú backlog naraz
 
@@ -77,6 +84,9 @@ class ArchiveWriter:
         self.pending_path = pending_path
         self._clock = clock
         self._timeout = timeout
+        # Jediný zdroj rezervy: `history.min_free_mb`. Pending meria voľné miesto
+        # na VLASTNOM zväzku (pending_path), suma je tá istá.
+        self._reserve_paused = False
         self._lock = threading.RLock()
         self._closed = False
         self._ram: dict = {}                          # op_id -> (kind, serialized_payload), poradie vloženia = FIFO
@@ -84,7 +94,7 @@ class ArchiveWriter:
         self._recovered = False
         self.errors = 0
         self.last_error: str | None = None
-        self._quarantined = 0
+        self._quarantined: int | None = None   # None = ešte nikdy neoverené (bez spojenia)
         self._con = None
         self._db_error: str | None = None             # pending DB nedostupná na štarte
         self._lock_fd = None
@@ -100,15 +110,50 @@ class ArchiveWriter:
         self._acquire_owner_lock_locked()
         if self._lock_error is not None:
             return                                    # NIKDY nespúšťaj bez vlastníctva
-        try:
-            self._con = _connect(pending_path, timeout)
-            self._quarantined = self._con.execute(
-                "SELECT COUNT(*) FROM archive_quarantine").fetchone()[0]
-        except (sqlite3.Error, OSError) as e:          # nedostupná pending DB ≠ spadnutý štart
-            self._db_error = f"pending DB nedostupná: {e}"
+        if self._reserve_ok_locked():
+            try:
+                self._con = _connect(pending_path, timeout)
+                self._quarantined = self._con.execute(
+                    "SELECT COUNT(*) FROM archive_quarantine").fetchone()[0]
+            except (sqlite3.Error, OSError) as e:          # nedostupná pending DB ≠ spadnutý štart
+                self._db_error = f"pending DB nedostupná: {e}"
+                self.last_error = self._db_error
+                self.errors += 1
+                self._con = None
+        else:
+            self._db_error = f"pending DB: rezerva disku ({self._reserve_mb():g} MB) na {os.path.dirname(os.path.abspath(pending_path))}"
             self.last_error = self._db_error
             self.errors += 1
-            self._con = None
+
+    def _reserve_mb(self) -> float:
+        return float(getattr(self.history, "min_free_mb", 0.0) or 0.0)
+
+    def _reserve_state(self) -> tuple[bool, float | None]:
+        """(paused, free_bytes|None) — ČISTÉ čítanie FS, bez zápisu do stavu ani DB
+        pripojenia. Zdroj pravdy na write ceste aj v health (idle nesmie zastarať)."""
+        need = self._reserve_mb()
+        if not need:
+            return False, None
+        folder = os.path.dirname(os.path.abspath(self.pending_path))
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            return True, 0
+        return free < need * 1024**2, free
+
+    def _reserve_ok_locked(self) -> bool:
+        """Write brána: pod rezervou ŽIADNY zápis do pending DB
+        (init/INSERT/quarantine/ACK DELETE — WAL DELETE môže pridať rámce)."""
+        paused, _free = self._reserve_state()
+        self._reserve_paused = paused
+        if paused:
+            need = self._reserve_mb()
+            folder = os.path.dirname(os.path.abspath(self.pending_path))
+            self._db_error = f"pending DB: rezerva disku ({need:g} MB) na {folder}"
+            self.last_error = self._db_error
+        elif self._db_error and "rezerva disku" in self._db_error:
+            self._db_error = None
+        return not paused
 
     def _acquire_owner_lock_locked(self) -> None:
         """Exkluzívny advisory flock na pending_path+'.lock' do close(). Konflikt alebo
@@ -132,29 +177,47 @@ class ArchiveWriter:
             return
         self._lock_fd = fd
 
+    def clear(self, lanes: list[str]) -> int:
+        # Rovnaký zámok ako submit/replay: medzi dôkazom prázdnej fronty a DELETE
+        # sa iný zápis nesmie potvrdiť a vzápätí nechtiac zmazať.
+        with self._lock:
+            if self._closed or self._con is None:
+                raise ArchiveMutationBlocked("Frontu archívu nemožno overiť; história sa nezmazala.")
+            try:
+                pending = self._con.execute("SELECT 1 FROM archive_pending LIMIT 1").fetchone()
+            except sqlite3.Error as exc:
+                raise ArchiveMutationBlocked("Frontu archívu nemožno overiť; história sa nezmazala.") from exc
+            if pending or self._ram:
+                raise ArchiveMutationBlocked("Archív má nespracované zápisy; história sa nezmazala.")
+            return self.history.clear(lanes)
+
     # -- pozorovateľný stav -------------------------------------------------
     @property
     def degraded(self) -> bool:
         with self._lock:
-            return bool(self._ram or self._db_error or self._pending_count_locked()) \
-                or bool(getattr(self.history, "disk_paused", False))
+            pending = self._pending_count_locked()
+            return bool(self._ram or self._db_error or pending is None or pending) \
+                or bool(getattr(self.history, "disk_paused", False)) or self._reserve_state()[0]
 
     @property
-    def pending(self) -> int:
+    def pending(self) -> int | None:
         return self.pending_count()
 
-    def pending_count(self) -> int:
+    def pending_count(self) -> int | None:
         with self._lock:
             return self._pending_count_locked()
 
-    def _pending_count_locked(self) -> int:
+    def _pending_count_locked(self) -> int | None:
+        """RAM + DB COUNT; VŽDY None ak spojenie chýba (RAM je len známa dolná
+        hranica — `ram_pending` ju nesie). Neznáme NIE je 0."""
+        if self._con is None:
+            return None
         n = len(self._ram)
-        if self._con is not None:
-            try:
-                n += self._con.execute("SELECT COUNT(*) FROM archive_pending").fetchone()[0]
-            except sqlite3.Error as e:
-                self._db_error = f"pending DB: {e}"
-        return n
+        try:
+            return n + self._con.execute("SELECT COUNT(*) FROM archive_pending").fetchone()[0]
+        except sqlite3.Error as e:
+            self._db_error = f"pending DB: {e}"
+            return None
 
     @property
     def ram_pending(self) -> int:
@@ -167,17 +230,26 @@ class ArchiveWriter:
         return self.health()["status"]
 
     def health(self) -> dict:
+        """LEN ČÍTANIE: čerstvé potvrdenie rezervy (`_reserve_state`), žiadny reconnect
+        ani zápis. Neznámy počet (pending/db_pending=None) nikdy nie je `ok`."""
         with self._lock:
             pending = self._pending_count_locked()
-            durable = self._con is not None and not self._ram
-            if self._quarantined or self._ram or self._lock_error:
-                status = "failed"       # karanténa/RAM-only/vlastníctvo neisté: nie je to durably potvrdené
-            elif pending or self._db_error or getattr(self.history, "disk_paused", False):
-                status = "degraded"
+            paused, free_bytes = self._reserve_state()
+            db_pending = None if pending is None else pending - len(self._ram)
+            durable = self._con is not None and not self._ram and pending is not None
+            if (self._quarantined or self._ram or self._lock_error
+                    or self._quarantined is None):
+                status = "failed"       # karanténa/RAM-only/neoverená karanténa/vlastníctvo neisté
+            elif pending is None or paused or pending or self._db_error or getattr(self.history, "disk_paused", False):
+                status = "degraded"     # neznáme (None) ≠ 0; rezerva potvrdená čítaním FS
             else:
                 status = "ok"
             return {"status": status, "pending": pending, "pending_count": pending,
-                    "ram_pending": len(self._ram), "db_pending": pending - len(self._ram),
+                    "ram_pending": len(self._ram), "db_pending": db_pending,
+                    "counts_known": pending is not None and self._quarantined is not None,
+                    "reserve_paused": paused,
+                    "disk_free_mb": None if free_bytes is None else round(free_bytes / 1024**2, 1),
+                    "min_free_mb": self._reserve_mb(),
                     "quarantined": self._quarantined, "durable": durable,
                     "degraded": status != "ok", "last_error": self.last_error,
                     "errors": self.errors, "recovered": self._recovered,
@@ -267,7 +339,7 @@ class ArchiveWriter:
             # do DB pred ním — inak by novšia operácia predbehla staršie volatílne)
             self._ram.setdefault(op_id, (kind, payload))
             return False
-        if self._con is not None:
+        if self._con is not None and self._reserve_ok_locked():
             try:
                 exists = self._con.execute(
                     "SELECT 1 FROM archive_pending WHERE op_id = ?", (op_id,)).fetchone()
@@ -297,6 +369,8 @@ class ArchiveWriter:
             self._con = None
 
     def _reconnect_locked(self) -> None:
+        if not self._reserve_ok_locked():
+            return
         try:
             self._con = _connect(self.pending_path, self._timeout)
             self._db_error = None
@@ -338,12 +412,16 @@ class ArchiveWriter:
         """Perzistuj RAM ops STRIKTNE FIFO, najviac `limit` na volanie; prvá chyba zastaví.
         True = RAM je vyprázdnená do DB. False s ešte neprázdnou RAM != chyba sama osebe
         (cap), ale drain vtedy musí aplikovať už perzistovaný prefix pred novšími ops."""
-        if self._con is None and self._db_error:
+        if not self._reserve_ok_locked():
+            return False
+        if self._con is None:
             self._reconnect_locked()
         if self._con is None or not self._ram:
             return not self._ram
         promoted = 0
         while self._ram and promoted < limit:
+            if not self._reserve_ok_locked():   # rezerva sa môže preklopiť aj vnútri 8
+                return False
             op_id = next(iter(self._ram))
             kind, payload = self._ram[op_id]
             try:
@@ -412,6 +490,8 @@ class ArchiveWriter:
                 if outcome == "retry":
                     return False
                 # applied: ACK teraz; failed ACK zastaví drain (FIFO)
+                if not self._reserve_ok_locked():
+                    return False            # WAL DELETE môže pridať rámce; riadok ostáva, replay je idempotentný (receipt)
                 try:
                     self._con.execute("DELETE FROM archive_pending WHERE seq = ?", (seq,))
                 except (sqlite3.Error, OSError) as e:
@@ -490,6 +570,8 @@ class ArchiveWriter:
     def _quarantine_locked(self, seq: int, op_id: str, kind: str, payload: str, exc: BaseException) -> bool:
         """INSERT karantény + DELETE pending v JEDNEJ transakcii; False = nič sa nestratilo."""
         reason = f"{type(exc).__name__}: {exc}"
+        if not self._reserve_ok_locked():
+            return False                    # zápis do karantény čaká na miesto nad rezervou
         try:
             self._con.execute("BEGIN IMMEDIATE")
             self._con.execute(
@@ -508,7 +590,7 @@ class ArchiveWriter:
             log.warning("ArchiveWriter: karanténa zlyhala, pending riadok seq=%s ostáva: %s", seq, e)
             return False
         self.errors += 1
-        self._quarantined += 1
+        self._quarantined = (self._quarantined or 0) + 1   # INSERT práve prešiel: počet je overený
         self.last_error = f"operácia {op_id[:8]} v karanténe: {reason}"
         log.critical("HISTÓRIA NEZAPÍSANÁ: operácia %s presunutá do karantény: %s", op_id[:8], reason)
         return True

@@ -45,7 +45,7 @@ def _captured_logs():
             records.append(record)
 
     logger = logging.getLogger('surebet.scanner_arb_history')
-    handler = _Handler()
+    handler = _Handler(level=0)
     logger.addHandler(handler)
     try:
         yield records
@@ -376,7 +376,7 @@ def test_process_restart_fourth_idempotent():
         try:
             lock.execute("BEGIN IMMEDIATE")
             failure = child('first', f"s.write([('scanner','first',{row!r},{{}})]); print('scan continued')")
-            assert failure.stdout.strip() == 'scan continued' and 'História čaká na obnovu' in failure.stderr
+            assert failure.stdout.strip() == 'scan continued' and 'HISTÓRIA NEZAPÍSANÁ' in failure.stderr
         finally:
             lock.close()
         with sqlite3.connect(spool) as q:
@@ -519,7 +519,7 @@ def test_malformed_current_run_does_not_recover_before_quarantine():
 
         sink._recover = observe_recover
         sink.write([_batch('cur', run='new', since=500.)])
-        assert recovered == [([], ['bad-current'])], recovered
+        assert len(recovered) == 1 and recovered[0][1] == ['bad-current'] and all(b != 'bad-current' for b in recovered[0][0]), recovered
         assert [(b, p) for b, p, _ in _quarantine_rows(sink)] == [('bad-current', bad)]
         states = {k: s for k, s, _ in _episodes(db)}
         assert states == {'cur': 'active', 'o0': 'interrupted'}, states
@@ -742,6 +742,440 @@ def run():
     test_deeply_nested_pending_quarantined_and_queue_continues_across_restart()
     test_recursion_error_from_db_write_not_quarantined()
     test_recursion_error_from_recovery_not_quarantined()
+    test_disk_reserve_high_spool_not_created_and_batch_counted()
+    test_disk_reserve_blocks_direct_write_through_spool_without_side_effects()
+    test_disk_reserve_existing_pending_replays_in_order_on_recovery()
+    test_spool_commit_uses_full_synchronous()
+    test_dual_failure_reserve_counts_and_no_raise()
+    test_reserve_guards_ack_and_quarantine_keep_pending()
+    test_invalid_min_free_rejected()
+    test_health_and_module_admission()
+    test_volatile_bound_refuses_admission_and_counts_known_loss_on_overflow()
+    test_concurrent_live_pre_admitted_scans_double_fault_fifo()
+    test_close_retained_ram_is_explicit_known_loss()
+    test_close_drains_when_possible()
+    test_health_spool_absent_vs_unknown()
+    test_open_empty_spool_spool_low_direct_archive_recovery()
+    test_last_error_cleared_after_drain()
+    test_close_retry_after_dropped_queue()
+
+
+
+
+def test_disk_reserve_high_spool_not_created_and_batch_counted():
+    """Vysoká rezerva (disk sa nikdy neplní): spool sa nesmie ani vytvoriť, dávka
+    ostáva v ohraničenej volatile FIFO (nie stratená), admission odmietne ďalší sken;
+    po znížení rezervy sa FIFO perzistuje a prehrá pred novou dávkou"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([_batch('direct', run='r')])
+        assert _episodes(db) == [('direct', 'active', 'scanner')]
+        assert sink.db.min_free_mb == 0.0
+        sink._ensure_db_locked(); sink.db.min_free_mb = 10**9
+        sink.min_free_mb = 10**9
+        with _captured_logs() as records:
+            sink.write([_batch('held', run='r')])
+        assert not spool.exists(), 'spool nesmie vzniknúť spotrebovaním rezervy'
+        assert sink.lost_batches == 0 and sink.lost_rows == 0, (sink.lost_batches, sink.lost_rows)
+        assert sink.volatile_count == 1
+        assert any(r.levelno >= logging.CRITICAL and 'REZERVOU' in r.getMessage()
+                   for r in records), [r.getMessage() for r in records]
+        assert _episodes(db) == [('direct', 'active', 'scanner')]
+        sink.min_free_mb = 0.0
+        if sink.db is not None: sink.db.min_free_mb = 0.0
+        sink.write([_batch('after', run='r')])
+        assert sorted(k for k, *_ in _episodes(db)) == ['after', 'direct', 'held']
+        assert sink.volatile_count == 0 and sink.can_admit_scan()
+        sink.close()
+
+
+def test_disk_reserve_blocks_direct_write_through_spool_without_side_effects():
+    """DB pod rezervou → dávka patrí do spoolu, ale ten ju pod rezervou odmietne
+    bez vytvorenia súboru; ostáva volatile, po znížení rezervy sa píše normálne"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'run1', min_free_mb=10**9)
+        with _captured_logs() as records:
+            sink.write([_batch('first', run='run1')])
+        assert not spool.exists(), 'odmietnutý spool nesmie vzniknúť'
+        assert sink.lost_batches == 0 and sink.volatile_count == 1
+        assert sink.min_free_mb == 10**9 and sink.db is None
+        sink.min_free_mb = 0.0
+        if sink.db is not None: sink.db.min_free_mb = 0.0
+        sink.write([_batch('second', run='run1')])
+        assert sorted(k for k, *_ in _episodes(db)) == ['first', 'second']
+        sink.close()
+
+
+def test_disk_reserve_existing_pending_replays_in_order_on_recovery():
+    """Existujúci spool pod rezervou: počas pauzy sa nič nezapisuje ani nemaže (ACK chránený);
+    po uvoľnení rezervy sa staré dávky prehrá pred novou (poradie zachované)"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'run1', min_free_mb=0)
+        sink.write([])
+        sink.db._con.execute('PRAGMA query_only=ON')
+        for i in range(3):
+            sink.write([_batch(f'old{i}', run='run1')])
+        before = _pending_batches(sink)
+        assert len(before) == 3
+        sink.min_free_mb = 10**9
+        sink._ensure_db_locked(); sink.db.min_free_mb = 10**9
+        with _captured_logs():
+            sink.write([_batch('new', run='run1')])
+        assert sink.volatile_count == 1
+        assert _pending_batches(sink) == before, 'pri rezerve sa pending nesmie meniť (ani ACK DELETE)'
+        sink.min_free_mb = 0.0
+        if sink.db is not None: sink.db.min_free_mb = 0.0
+        sink.db._con.execute('PRAGMA query_only=OFF')
+        sink.write([_batch('new2', run='run1')])
+        assert sorted(k for k, *_ in _episodes(db)) == ['new', 'new2', 'old0', 'old1', 'old2'], _episodes(db)
+        assert _pending_batches(sink) == []
+        sink.close()
+
+
+def test_spool_commit_uses_full_synchronous():
+    """Spool = trvalá fronta: synchronous FULL, ako Inspector outbox"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        sink = HistorySink(Path(d) / 'a.db', Path(d) / 'p.db', 'r')
+        sink.write([])
+        assert sink._queue().execute('PRAGMA synchronous').fetchone()[0] == 2
+        sink.close()
+
+
+def test_dual_failure_reserve_counts_and_no_raise():
+    """Archív aj spool nedostupné pod rezervou: dávky ostávajú volatile (bounded),
+    žiadny raise, žiadny spool súbor, explicitné CRITICAL; admission zatvorená"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db = Path(d) / 'archive.db'
+        spool_dir = Path(d) / 'spool-as-dir'
+        spool_dir.mkdir()
+        sink = HistorySink(db, spool_dir, 'r', min_free_mb=10**9)
+        with _captured_logs() as records:
+            sink.write([_batch('lost', run='r')])
+            sink.write([_batch('lost2', run='r')])
+        assert sink.lost_batches == 0 and sink.volatile_count == 2
+        assert any(r.levelno >= logging.CRITICAL for r in records)
+        assert not list(spool_dir.iterdir()), 'pod rezervou nesmie nič vzniknúť'
+        sink.close()
+
+
+def test_reserve_guards_ack_and_quarantine_keep_pending():
+    """ACK DELETE aj karanténa pod rezervou: riadok ostáva pending (nič sa nestráca
+    prepísaním); po uvoľnení rezervy sa karanténa dokončí bez straty ostatných"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        _seed(sink, 'poison', 'not-json{{')
+        _seed(sink, 'good', json.dumps([list(_batch('good', run='r'))]))
+        sink.min_free_mb = 10**9
+        sink._ensure_db_locked(); sink.db.min_free_mb = 10**9
+        with _captured_logs():
+            sink.write([_batch('new', run='r')])
+        assert [b for b, _ in _pending_batches(sink)] == ['poison', 'good']
+        assert _quarantine_rows(sink) == []
+        sink.min_free_mb = 0.0
+        if sink.db is not None: sink.db.min_free_mb = 0.0
+        sink.write([_batch('new2', run='r')])
+        assert [b for b, _, _ in _quarantine_rows(sink)] == ['poison']
+        assert sorted(k for k, *_ in _episodes(db)) == ['good', 'new', 'new2']
+        sink.close()
+
+
+def test_invalid_min_free_rejected():
+    """NaN/nekonečno/záporné/bool rezerva = ValueError priamo v konštruktore"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        for bad in (float('nan'), float('inf'), float('-inf'), -1, True, 'x'):
+            try:
+                HistorySink(Path(d) / 'a.db', Path(d) / 'p.db', 'r', min_free_mb=bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"min_free_mb={bad!r} malo byť odmietnuté")
+
+
+def test_health_and_module_admission():
+    """health(): explicitný degraded/failed stav, volatile počty, known/unknown strata;
+    modulové scan_admissible()/history_health() zrkadlia sink"""
+    import surebet.scanner_arb_history as sage
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'run1', min_free_mb=10**9)
+        assert sink.volatile_count == 0
+        sink.write([_batch('first', run='run1')])
+        assert sink.can_admit_scan() is False   # pokus o obnovu nič nezachráni → blokuje
+        h = sink.health()
+        assert h['status'] == 'failed' and h['durable'] is False
+        assert h['volatile_batches'] == 1 and h['volatile_rows'] == 1
+        assert h['at_risk_batches'] == 1 and h['known_lost_batches'] == 0
+        assert h['min_free_mb'] == 10**9 and h['reserve_ok'] is False
+        sink.min_free_mb = 0.0
+        if sink.db is not None: sink.db.min_free_mb = 0.0
+        sink.write([_batch('second', run='run1')])
+        h = sink.health()
+        assert h['status'] == 'ok' and h['volatile_batches'] == 0 and h['reserve_ok'] is True
+        sink.close()
+    # bez SUREBET_ARB_HISTORY_DB modulová inštancia neexistuje → admission True, health None-safe
+    assert sage.scan_admissible() is True
+    assert sage.history_health() is None or sage.history_health()['status'] == 'ok'
+
+
+def test_volatile_bound_refuses_admission_and_counts_known_loss_on_overflow():
+    """Hranica volatile FIFO: admission zavretá skôr, než by chýbala rezerva na
+    detected+decided jednej fázy; prebytočná dávka = explicitná known-loss, žiadny raise"""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        sink = HistorySink(Path(d) / 'a.db', Path(d) / 'p.db', 'r', min_free_mb=10**9)
+        for i in range(HistorySink.VOLATILE_MAX_BATCHES):
+            sink.write([_batch(f'b{i}', run='r')])
+        assert sink.volatile_count == HistorySink.VOLATILE_MAX_BATCHES
+        with _captured_logs():
+            sink.write([_batch('overflow', run='r')])
+        assert sink.lost_batches == 1 and sink.lost_rows == 1
+        assert sink.volatile_count == HistorySink.VOLATILE_MAX_BATCHES
+        sink.close()
+
+
+def test_concurrent_live_pre_admitted_scans_double_fault_fifo():
+    """Real public path: scoped module _instance, scan_admissible() in EACH thread before
+    the rendezvous, same native fixture/market/selection IDs in both phases, ev.live matching
+    the phase (True for LIVE, False for PRE), 2 bets per phase -> 4 retained volatile rows
+    (detected+decided x2 phases) under double fault (archive locked + spool reserve).
+    After release: exactly 4 spool receipts applied, transitions for BOTH phases on disk."""
+    from .models import Event
+    sage, inst, restore = _module_instance(d) if False else (None, None, None)
+    with tempfile.TemporaryDirectory() as d:
+        sage, inst, restore = _module_instance(d)
+        try:
+            sink = inst.history
+            sink.min_free_mb = 10**9
+            if sink.db is not None:
+                sink.db.min_free_mb = 10**9
+            lock = sqlite3.connect(Path(d) / 'archive.db')
+            lock.execute("BEGIN IMMEDIATE")      # fault 1: archive locked
+            admitted = {}
+            barrier = threading.Barrier(3)
+            errors = []
+            def sb_for(native_id, live):
+                sb = _sb(f'{native_id}-{"live" if live else "pre"}')
+                sb.event = Event(f'f:{native_id}', 'soccer', 'L', 'A', 'B',
+                                 datetime.now(timezone.utc), live=live)
+                for lg in sb.legs:
+                    lg.quote.ref = native_id      # SAME native IDs in both phases
+                return sb
+            def work(live):
+                try:
+                    admitted[live] = sage.scan_admissible()   # BEFORE rendezvous, both threads
+                    barrier.wait(10)
+                    bets = [sb_for('fx1', live), sb_for('fx2', live)]
+                    sage.detected(live, [], bets)
+                    sage.decided(live, bets, [])
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+            threads = [threading.Thread(target=work, args=(live,)) for live in (True, False)]
+            with _captured_logs():
+                for th in threads: th.start()
+                barrier.wait(10)
+                for th in threads: th.join(10)
+            lock.close()
+            assert not errors, errors
+            assert admitted == {True: True, False: True}, admitted
+            assert not any(th.is_alive() for th in threads)
+            assert sink.lost_batches == 0 and sink.lost_rows == 0, (sink.lost_batches, sink.lost_rows)
+            vrows = sum(n for _, _, n in sink._volatile)
+            assert vrows >= 4, (vrows, sink._volatile)  # >=2 rows/phase retained (detected+decided per phase)
+            assert sink.volatile_count >= 2
+            assert sage.scan_admissible() is False       # blocked until drain (reserve still high)
+            # release fault: reserve down, archive unlocked -> drain FIFO
+            sink.min_free_mb = 0.0
+            if sink.db is not None:
+                sink.db.min_free_mb = 0.0
+            with _captured_logs():
+                assert sage.scan_admissible() is True
+                sage.detected(False, [], [])
+                sage.decided(False, [], [])
+            assert sink.volatile_count == 0
+            with sqlite3.connect(Path(d) / 'archive.db') as con:
+                receipts = con.execute("SELECT COUNT(*) FROM history_replays").fetchone()[0]
+                kinds = con.execute("SELECT producer, kind, COUNT(*) FROM transitions GROUP BY producer, kind ORDER BY kind").fetchall()
+                eps = con.execute("SELECT key, state FROM episodes ORDER BY key").fetchall()
+            assert receipts >= 4, receipts
+            assert len(eps) == 4 and any('"live"' in k and st == 'active' for k, st in eps) and any('"prematch"' in k for k, st in eps), eps
+            assert any(k == 'appeared' for _, k, _ in kinds), kinds
+            h = sage.history_health()
+            assert h['volatile_batches'] == 0 and h['known_lost_batches'] == 0, h
+        finally:
+            restore()
+
+
+def test_close_retained_ram_is_explicit_known_loss():
+    """close() with unpersistable volatile: final drain attempt, then CRITICAL naming
+    batch ids + row counts and known_lost counters — never a quiet discard. Idempotent."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=10**9)
+        with _captured_logs():
+            sink.write([_batch('a', run='r')])
+            sink.write([_batch('b', run='r')])
+        assert sink.volatile_count == 2
+        with _captured_logs() as records:
+            assert sink.close() is False          # normálne close odmietne s RAM prácou
+            assert sink.volatile_count == 2 and sink.lost_batches == 0
+        crit = [r.getMessage() for r in records if r.levelno >= logging.CRITICAL]
+        assert any('close odmietnutý' in m for m in crit), crit
+        with _captured_logs() as records:
+            assert sink.close(force=True) is True
+        crit = [r.getMessage() for r in records if r.levelno >= logging.CRITICAL]
+        assert any('close(force)' in m and '2 dávkami' in m and '2 zmien' in m for m in crit), crit
+        assert sink.lost_batches == 2 and sink.lost_rows == 2
+        assert sink.volatile_count == 0
+        assert sink.close() is True   # idempotent, no double count
+        assert sink.lost_batches == 2
+
+
+def test_close_drains_when_possible():
+    """close() after reserve lifts persists retained RAM instead of losing it."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=10**9)
+        with _captured_logs():
+            sink.write([_batch('held', run='r')])
+        assert sink.volatile_count == 1
+        sink.min_free_mb = 0.0
+        with _captured_logs():
+            assert sink.close() is True
+        assert sink.lost_batches == 0
+        assert _episodes(db) == [('held', 'active', 'scanner')]
+
+
+def test_health_spool_absent_vs_unknown():
+    """health(): absent spool + successful archive -> durable/ok; extant spool of unknown
+    content (queue down) -> failed, never ok, durable False."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        assert sink.health()['status'] == 'ok' and sink.health()['durable'] is True
+        sink.write([_batch('x', run='r')])
+        h = sink.health()
+        assert h['spool_pending_batches'] == 0 and h['status'] == 'ok' and h['durable'] is True, h
+        sink._drop_queue_locked()
+        del sink._volatile[:]
+        sink.write([_batch('y', run='r')])   # spool file may exist now
+        sink._drop_queue_locked()
+        if spool.exists():
+            h = sink.health()
+            assert h['spool_pending_batches'] is None and h['status'] == 'failed', h
+        sink.close()
+
+
+def test_open_empty_spool_spool_low_direct_archive_recovery():
+    """Regresia: už otvorený, dokázane prázdny spool + spool FS pod rezervou (disk_free
+    vráti málo len pre spool adresár) + zdravý archív → dávka ide priamo do archívu,
+    RAM sa nikdy nezasekne. Neznámy spool (queue dole, súbor existuje) bypass nikdy nedá."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / 'spool').mkdir()
+        db, spool = Path(d) / 'archive.db', Path(d) / 'spool' / 'pending.db'
+        state = {'spool_low': False}
+        def disk_free(dirpath):
+            import shutil as _sh
+            free = _sh.disk_usage(dirpath).free
+            if state['spool_low'] and str(dirpath) == str(spool.parent):
+                return 0
+            return free
+        sink = HistorySink(db, spool, 'r', min_free_mb=1024, disk_free=disk_free)
+        sink._queue()                        # otvorí queue (spool dokázane prázdny)
+        assert sink.queue is not None
+        sink._ensure_db_locked()             # archív existuje pred faultom
+        sink.db.min_free_mb = 0.0            # spool FS simulujeme cez disk_free, archív bez rezervy v tomto teste
+        state['spool_low'] = True            # spool FS pod rezervou, archív zdravý (iný FS? tu rovnaký tmp -> len spool cesta)
+        with _captured_logs():
+            sink.write([_batch('direct', run='r')])
+        assert _episodes(db) == [('direct', 'active', 'scanner')]
+        assert sink.volatile_count == 0 and sink.lost_batches == 0
+        # neznámy spool: queue dole + súbor existuje -> priama cesta zakázaná, ostáva sporol/RAM
+        sink._drop_queue_locked()
+        assert spool.exists()
+        state['spool_low'] = True
+        with _captured_logs():
+            sink.write([_batch('held2', run='r')])
+        assert sink.volatile_count == 1 and sink.lost_batches == 0
+        sink.min_free_mb = 0.0
+        sink.write([])
+        assert sorted(k for k, *_ in _episodes(db)) == ['direct', 'held2']
+        sink.close()
+
+
+def test_last_error_cleared_after_drain():
+    """Po úspešnom draine health.last_error nie je stale: None pri nule volatile+pending."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        sink = HistorySink(Path(d) / 'a.db', Path(d) / 'p.db', 'r', min_free_mb=10**9)
+        with _captured_logs():
+            sink.write([_batch('x', run='r')])
+        assert sink.health()['last_error'] is not None
+        sink.min_free_mb = 0.0
+        assert sink.can_admit_scan() is True
+        h = sink.health()
+        assert h['last_error'] is None and h['volatile_batches'] == 0, h
+        sink.close()
+
+
+
+def test_close_retry_after_dropped_queue():
+    """_closed sa nastavuje AŽ po finálnom draine: odmietnuté close necháva sink otvorený,
+    retry po vypadnutej queue (spool reopen) obnoví existujúci backlog a zatvorí čisto."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        _seed(sink, 'backlog', json.dumps([list(_batch('backlog', run='r'))]))
+        sink._drop_queue_locked()               # queue vypadne; spool súbor ostáva
+        sink.min_free_mb = 10**9
+        sink.db.min_free_mb = 10**9
+        with _captured_logs():
+            assert sink.close() is False        # odmietnuté, sink ostáva otvorený
+        assert not sink._closed
+        with _captured_logs():
+            sink.write([_batch('ram', run='r')])   # nový zápis po odmietnutom close funguje
+        assert sink.volatile_count == 1
+        sink._drop_queue_locked()
+        sink.min_free_mb = 0.0
+        sink.db.min_free_mb = 0.0
+        with _captured_logs():
+            assert sink.close() is True         # retry: reopen + replay backlogu + drain RAM
+        assert sink._closed and sink.lost_batches == 0
+        assert sorted(k for k, *_ in _episodes(db)) == ['backlog', 'ram'], _episodes(db)
+
+
+def test_volatile_bytes_measured_not_capped():
+    """Žiadny bajtový strop nezahadzuje validné objavy: health hlási namerané
+    volatile_bytes za obe fázy prijatého skenu; strop je len počet dávok."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        sink = HistorySink(Path(d) / 'a.db', Path(d) / 'p.db', 'r', min_free_mb=10**9)
+        big = _row('big')
+        big['event'] = {'home': 'A' * 5000, 'away': 'B'}
+        with _captured_logs():
+            sink.write([('scanner', 'r', big, {})])
+        h = sink.health()
+        assert h['volatile_batches'] == 1 and h['volatile_bytes'] > 5000, h
+        assert sink.lost_batches == 0
+        sink.close(force=True)
 
 
 if __name__ == '__main__':

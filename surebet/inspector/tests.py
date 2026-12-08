@@ -1473,6 +1473,8 @@ def run() -> None:
         tests_history_atomic.run()
         from .tests_archive_writer import run as run_archive_writer
         run_archive_writer()              # trvalý outbox archívu: poradie, replay, karanténa, RAM pri dvojitej chybe
+        from .tests_archive_mutations import run as run_archive_mutations
+        run_archive_mutations()         # RAM admission mutácií archívu (profile/compare/promote/rollback/incorrect-match)
         tests_history_economic.run()
         tests_history_migration.run()
         tests_history_migration_interrupted.run()

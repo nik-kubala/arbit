@@ -163,7 +163,10 @@ def test_write_via_writer_degraded_then_writer_flush_recovers() -> None:
         writer.fail = False
         assert writer.flush() is True                  # procesné retry, bez nových zmien
         assert arb._archive_health() == {"status": "ok", "pending": 0, "ram_pending": 0,
-                                         "quarantined": 0, "last_error": None}
+                                         "db_pending": 0, "counts_known": True,
+                                         "reserve_paused": False, "disk_free_mb": None,
+                                         "min_free_mb": None, "quarantined": 0,
+                                         "last_error": None}
         assert hist.page("A")
         hist.close()
 
@@ -531,8 +534,10 @@ def test_history_stats_sqlite_error_still_exposes_archive_writer() -> None:
         arb = _make_arb(clock, history=BrokenStats(), writer=writer)
         stats, archive = arb._history_view()
         assert stats is None
-        assert archive == {"status": "ok", "pending": 0, "ram_pending": 0, "quarantined": 0,
-                           "last_error": None}, archive
+        assert archive == {"status": "ok", "pending": 0, "ram_pending": 0, "db_pending": 0,
+                           "counts_known": True, "reserve_paused": False,
+                           "disk_free_mb": None, "min_free_mb": None,
+                           "quarantined": 0, "last_error": None}, archive
         writer.fail = True
         arb._archive_save_run(dict(RUN1))              # queue do writera
         _stats, archive = arb._history_view()

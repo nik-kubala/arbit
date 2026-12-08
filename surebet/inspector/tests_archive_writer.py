@@ -10,8 +10,16 @@ import os
 import sqlite3
 import tempfile
 import time
+import unittest.mock as mock
 
 from .archive_writer import ArchiveLockError, ArchiveWriter
+
+
+def _usage(free_box):
+    """Fake `shutil.disk_usage` vracajúci z boxu — test nikdy neplní disk."""
+    def _fake(path):
+        return mock.Mock(total=10**18, used=0, free=free_box[0])
+    return _fake
 
 
 class _Clock:
@@ -49,7 +57,8 @@ class FakeHistory:
 
     producer = "inspector"
 
-    def __init__(self):
+    def __init__(self, min_free_mb: float = 0.0):
+        self.min_free_mb = min_free_mb
         self.fail = self.disk = self.apply_then_fail = False
         self.disk_paused = False
         self.applied: list = []
@@ -215,7 +224,7 @@ def test_double_failure_keeps_op_in_ram_and_status_failed() -> None:
         assert w2.write([("A", "run1", _rec(key="ver:ram"), META)]) is False
         h = w2.health()
         assert h["ram_pending"] >= 1 and h["status"] == "failed" and h["durable"] is False
-        assert h["pending"] >= 1 and h["last_error"]
+        assert h["pending"] is None and h["db_pending"] is None and h["counts_known"] is False and h["last_error"]  # bez spojenia: súčet nepoznateľný, RAM nesie dolnú hranicu
         # Zdroj sa vráti a pending cesta sa uvoľní: RAM op sa najprv perzistuje, potom aplikuje.
         os.rmdir(pending + ".dir")
         hist2.fail = False
@@ -366,7 +375,7 @@ def test_real_disk_guard_blocks_forced_marker() -> None:
         w2 = ArchiveWriter(h2, pending, clock=clock)
         assert w2.recover() is False                      # marker pod guardom: pending, nie applied
         assert h2._con.execute("SELECT state FROM episodes").fetchall() == [("active",)]
-        assert w2.pending_count() >= 1 and w2.degraded is True
+        assert w2.pending_count() is None and w2.ram_pending >= 1 and w2.degraded is True  # súčet bez spojenia nepoznateľný
         assert w2.flush() is False
         assert h2._con.execute("SELECT state FROM episodes").fetchall() == [("active",)]
         h2.min_free_mb = 0.0
@@ -680,6 +689,274 @@ def test_pending_uncertainty_when_con_drops_after_ack() -> None:
         assert "op-x" in w._ram                    # op ostáva zaradená na replay, nie potvrdená
         assert not any(a[0] == "write" for a in hist.applied)
         w.close()
+
+
+def test_pending_reserve_pauses_without_filling_disk_then_resumes() -> None:
+    """Pending na tom istom FS nesmie obísť rezervu: pri nízkom voľnom mieste ostávajú
+    op v RAM (žiadne riadky v pending DB, degraded), po uvoľnení sa replayne v poradí."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=1.0)
+        free = [0]                       # žiadne skutočné napĺňanie disku
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+            assert w._con is None and w.health()["reserve_paused"] is True
+            assert w.write([("A", "run1", _rec(), META)]) is False
+            assert w.save_run(dict(RUN)) is False
+            assert w.pending_count() is None and w.ram_pending == 3   # bez spojenia: súčet nepoznateľný (RAM=3 dolná hranica)
+            assert w.degraded is True and w.health()["status"] == "failed"
+            assert not any(a[0] == "write" for a in hist.applied)
+            assert w.flush() is False and w.pending_count() is None and w.ram_pending == 3   # retry pod rezervou stále nič nepíše
+            free[0] = 1024**3
+            assert w.flush() is True
+            assert _kinds(hist) == ["recover", "write", "save_run"] and w.pending_count() == 0
+            assert w.health()["reserve_paused"] is False and w.health()["db_pending"] == 0
+            w.close()
+
+
+def test_pending_reserve_independent_volume_and_history_default() -> None:
+    """Rezerva sa meria na VOLUME pending cesty (nie histórie); suma je jediný zdroj
+    `history.min_free_mb`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=10**9)   # história pod rezervou… ale pending volume má miesto
+        seen = []
+        def _fake(path):
+            seen.append(path)
+            return mock.Mock(total=10**21, used=0, free=10**18)
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _fake):
+            w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+            assert w.write([("A", "run1", _rec(), META)]) is True   # pending meria vlastný FS
+            w.close()
+        assert seen and seen[0] == os.path.dirname(os.path.abspath(os.path.join(tmp, "pending.sqlite3")))
+
+
+def test_pending_reserve_follows_history_setting() -> None:
+    """Jediný zdroj: neskoršia zmena `history.min_free_mb` prepne bránu oboma smermi."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        free = [1024**3]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+            assert w.write([("A", "run1", _rec(key="ver:k2", last=110.0), META)]) is True
+            hist.min_free_mb = 10**9
+            assert w.write([("A", "run1", _rec(key="ver:k2", last=120.0), META)]) is False
+            assert w.ram_pending == 1 and w.health()["reserve_paused"] is True
+            hist.min_free_mb = 0.0
+            assert w.flush() is True and w.pending_count() == 0
+            w.close()
+
+
+_MUTATION_VERBS = ("insert", "update", "delete", "replace", "pragma")
+
+
+def _mutation_sql(sql: str) -> str | None:
+    """Prvé slovo príkazu, ak je mutačné (INSERT/UPDATE/DELETE/REPLACE/PRAGMA …)."""
+    words = sql.strip().lstrip("(").split()
+    if not words:
+        return None
+    verb = words[0].strip(";").lower()
+    return verb if verb in _MUTATION_VERBS else None
+
+
+def test_pending_reserve_zero_outbox_dml_when_low() -> None:
+    """Pod rezervou NESMIE ísť žiadny DML do existujúcej pending DB. Skutočný trace
+    callback na writer spojení počas paused obdobia zachytí každý mutačný verb."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=1.0)
+        free = [1024**3]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            pending = os.path.join(tmp, "pending.sqlite3")
+            w = ArchiveWriter(hist, pending, clock=_Clock())
+            assert w.write([("A", "run1", _rec(), META)]) is True
+            traced: list[str] = []
+            w._con.set_trace_callback(lambda sql: traced.append(sql))
+            free[0] = 0                        # rezerva padne až teraz
+            assert w.write([("A", "run1", _rec(key="ver:k2", last=110.0), META)]) is False
+            assert w.flush() is False and w.flush() is False
+            mutations = [s for s in traced if _mutation_sql(s)]
+            assert mutations == [], mutations   # žiadny INSERT/UPDATE/DELETE/PRAGMA pod rezervou
+            assert w.ram_pending == 1          # len RAM; prvá op už aplikovaná+ACK pred pádom
+            con = sqlite3.connect(pending)
+            assert con.execute("SELECT COUNT(*) FROM archive_pending").fetchone()[0] == 0
+            con.close()
+            free[0] = 1024**3
+            assert w.flush() is True and w.pending_count() == 0
+            assert any(_mutation_sql(s) == "insert" for s in traced)   # uvoľnenie opäť zapisuje
+            w.close()
+
+
+def test_pending_reserve_flip_within_ram_prefix() -> None:
+    """Rezerva sa môže preklopiť vnútri propagácie 8 RAM→DB: prvých pár prefixu sa
+    perzistuje/aplikuje, zvyšok ostáva v RAM až po uvoľnení (poradie zachované)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=1.0)
+        free = [0]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+            for i in range(5):
+                assert w.write([("A", "run1", _rec(key=f"ver:f{i}", last=100.0 + i), META)]) is False
+            assert w.ram_pending == 6          # marker + 5
+            # flip po 3 propagáciách: fake usage počíta volania
+            calls = [0]
+            real = _usage(free)
+            def _flipping(path):
+                calls[0] += 1
+                free[0] = 1024**3 if calls[0] <= 2 else 0
+                return real(path)
+            with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _flipping):
+                w.flush()
+            assert w.ram_pending >= 1 and w.pending_count() == w.ram_pending
+            keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+            assert keys == sorted(keys)        # FIFO, žiadne predbehnutie
+            free[0] = 1024**3
+            assert w.flush() is True and w.pending_count() == 0
+            keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+            assert keys == [f"ver:f{i}" for i in range(5)]
+            w.close()
+
+
+def test_pending_reserve_ack_after_apply_is_idempotent() -> None:
+    """Apply pred ACK pod rezervou: riadok ostáva pending (žiadne WAL DELETE),
+    po uvoľnení je replay no-op cez receipt (história aplikuje presne raz)."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        free = [1024**3]
+        h = ArbHistory(hist_path, clock=clock, defer_recovery=True, min_free_mb=1.0)
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(h, pending, clock=clock)
+            assert w.recover() is True
+            # flip sekvenčne: INSERT prejde (málo volaní), pri ACK už rezerva padla
+            calls = [0]; limit = [10**9]
+            real = _usage(free)
+            def _seq(path):
+                calls[0] += 1
+                free[0] = 1024**3 if calls[0] <= limit[0] else 0
+                return real(path)
+            with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _seq):
+                # zistíme počet volaní do ACK: enqueue(1) + persist(1) + ACK(1)
+                limit[0] = 3
+                assert w.write([("A", "run1", _rec(), META)]) is False   # aplikované, ACK zdržané rezervou
+            assert h._con.execute("SELECT state FROM episodes").fetchall() == [("active",)]
+            assert w.pending_count() == 1      # riadok ostáva pending, nie zmazaný
+            assert w.flush() is False
+            free[0] = 1024**3
+            assert w.flush() is True           # receipt replay: žiadna duplicitná epizóda
+            assert h._con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 1
+            assert h._con.execute("SELECT COUNT(*) FROM transitions").fetchone()[0] == 1
+            w.close(); h.close()
+
+
+def test_pending_reserve_quarantine_waits_for_room() -> None:
+    """Karanténny INSERT je tiež zápis: pod rezervou ostáva poškodený riadok pending
+    (flush False, nič sa nestratí); po uvoľnení sa presunie do karantény."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=1.0)
+        pending = os.path.join(tmp, "pending.sqlite3")
+        free = [1024**3]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, pending, clock=_Clock())
+            assert w.recover() is True
+            con = sqlite3.connect(pending)
+            con.execute("INSERT INTO archive_pending (op_id, kind, payload, created_at)"
+                        " VALUES ('bad1', 'write', 'not-json', 1.0)")
+            con.commit(); con.close()
+            free[0] = 0
+            assert w.flush() is False
+            con = sqlite3.connect(pending)
+            assert con.execute("SELECT COUNT(*) FROM archive_pending WHERE op_id='bad1'").fetchone()[0] == 1
+            assert con.execute("SELECT COUNT(*) FROM archive_quarantine").fetchone()[0] == 0
+            con.close()
+            free[0] = 1024**3
+            assert w.flush() is True
+            assert w.health()["quarantined"] == 1 and w.pending_count() == 0
+            w.close()
+
+
+def test_pending_reserve_startup_shutdown_restart_deterministic() -> None:
+    """Štart/vypnutie pod rezervou: init sa nepripojí, RAM op sa pri close nepredstiera
+    ako zapísaná; reštart po uvoľnení proste začne nový marker bez falošnej epizódy."""
+    from .arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "hist", "arb.sqlite3")
+        pending = os.path.join(tmp, "hist", "inspector-arb-pending.sqlite3")
+        clock = _Clock()
+        free = [0]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            h1 = ArbHistory(hist_path, clock=clock, defer_recovery=True, min_free_mb=1.0)
+            w1 = ArchiveWriter(h1, pending, clock=clock)
+            assert w1.write([("A", "run1", _rec(), META)]) is False
+            assert h1._con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 0
+            assert not os.path.exists(pending)               # nikdy sa nevytvoril pending súbor
+            w1.close(); h1.close()                           # shutdown pod rezervou: nič ticho zapísané
+            free[0] = 1024**3
+            h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True, min_free_mb=1.0)
+            w2 = ArchiveWriter(h2, pending, clock=clock)
+            assert w2.flush() is True
+            assert h2._con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 0
+            assert w2.write([("A", "run1", _rec(), META)]) is True
+            assert h2._con.execute("SELECT state FROM episodes").fetchall() == [("active",)]
+            w2.close(); h2.close()
+
+
+def test_pending_health_confirms_reserve_without_flush() -> None:
+    """Health-only potvrdenie rezervy oboma smermi BEZ flush/write: idle writer
+    (žiadny nový zápis) musí ukázať čerstvý stav; health nič nezapisuje ani nereconnectuje."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=1.0)
+        free = [1024**3]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+            assert w.write([("A", "run1", _rec(), META)]) is True
+            assert w.health()["reserve_paused"] is False
+            free[0] = 0                        # rezerva padne počas idle — žiadny flush
+            h = w.health()
+            assert h["reserve_paused"] is True and h["status"] == "degraded", h
+            assert h["disk_free_mb"] == 0.0 and h["counts_known"] is True
+            assert w._con is not None          # health nereconnectovala/nezhodila spojenie
+            free[0] = 1024**3                  # a späť hore — stále bez flush
+            h = w.health()
+            assert h["reserve_paused"] is False and h["status"] == "ok", h
+            w.close()
+
+
+def test_pending_health_unknown_counts_never_ok() -> None:
+    """Neprístupná fronta (con=None, RAM prázdna) → pending/db_pending=None,
+    counts_known=False, status≠ok; po obnovení spojenia známe hodnoty."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        assert w.write([("A", "run1", _rec(), META)]) is True
+        w._drop_con_locked()                   # simulácia mŕtveho spojenia bez RAM chvosta
+        h = w.health()
+        assert h["pending"] is None and h["db_pending"] is None, h
+        assert h["counts_known"] is False and h["status"] != "ok", h
+        assert w.pending_count() is None and w.degraded is True
+        w.close()
+
+
+def test_pending_health_unknown_with_ram_and_quarantine() -> None:
+    """RAM>0 bez spojenia: pending/db_pending/quarantined=None, counts_known=False
+    (ram_pending nesie dolnú hranicu); pred prvým spojením je karanténa neoverená."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory(min_free_mb=1.0)
+        free = [0]
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+            h = w.health()
+            assert h["quarantined"] is None and h["counts_known"] is False, h
+            assert h["pending"] is None and h["db_pending"] is None, h
+            assert w.write([("A", "run1", _rec(), META)]) is False
+            h = w.health()
+            assert h["ram_pending"] == 2 and h["pending"] is None and h["db_pending"] is None, h
+            assert h["counts_known"] is False and h["status"] == "failed", h
+            assert w.pending_count() is None and w.pending is None
+            free[0] = 1024**3
+            assert w.flush() is True
+            h = w.health()
+            assert h["counts_known"] is True and h["quarantined"] == 0 and h["pending"] == 0, h
+            w.close()
 
 
 def run() -> None:
