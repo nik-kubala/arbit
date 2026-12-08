@@ -23,6 +23,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
+from .scanner_arb_history import detected, decided
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
 from .match_store import evidence_snapshot, note_candidate
 from .publication import delivery_id, native_fields, validate_current
@@ -1187,8 +1188,9 @@ def _verify_ingest(surebets: list, recompute, refresh_proofs=None) -> list:
     for sb in sorted(surebets, key=lambda x: -x.profit_pct):
         anom = consistency.evaluate_price_anomalies(sb, now=now, policy=policy)
         force_fresh = bool(anom.requires_recheck)
+        detected_at = None
         if force_fresh and policy.requires_high_roi_review(sb.profit_pct):
-            _ANOMALY_RECHECK.setdefault(f"{sb.event.id}|{sb.market}", (anom, now))
+            _, detected_at = _ANOMALY_RECHECK.setdefault(f"{sb.event.id}|{sb.market}", (anom, now))
         for leg in sb.legs:
             runner = runtime.find(leg.bookmaker)
             fields = publication.native_fields(leg)
@@ -1199,9 +1201,9 @@ def _verify_ingest(surebets: list, recompute, refresh_proofs=None) -> list:
             age = (now - leg.updated) if leg.updated else None
             if not config.INGEST_VERIFY_AGE_SEC:
                 continue
-            if age is not None and (age < 5.0 if force_fresh else age <= min(
-                    config.INGEST_VERIFY_AGE_SEC, policy.publish_fresh_without_reval_sec,
-                    policy.publish_age_limit(sb.profit_pct))):
+            if age is not None and 0 <= age and (detected_at is None or leg.updated > detected_at) and (
+                    age < 5.0 if force_fresh else age <= min(config.INGEST_VERIFY_AGE_SEC,
+                    policy.publish_fresh_without_reval_sec, policy.publish_age_limit(sb.profit_pct))):
                 continue
             key = _refresh_key(leg)
             if key in proofs:
@@ -3077,6 +3079,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                        max_profit=config.LIVE_MAX_PROFIT,
                        max_age_sec=config.LIVE_MAX_AGE_SEC or None, round_to=config.STAKE_ROUND,
                        books=config.MY_BOOKS or None)
+        detected(live, ops.confirmed, ops.provisional)
         surebets = ops.confirmed
         store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
         ops.provisional[:] = [sb for sb in ops.provisional if publishable(sb)]
@@ -3108,6 +3111,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                        max_profit=config.MAX_PROFIT,
                        max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
                        books=config.MY_BOOKS or None, confirmed_raw=found_main)
+        detected(live, ops.confirmed, ops.provisional)
 
         def compute(**kw):
             return classify(events, prov_groups, min_profit=config.MIN_PROFIT, max_profit=config.MAX_PROFIT,
@@ -3136,6 +3140,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if engine is not None:
         engine.sweep()                         # zápasy, ktoré tento sken nepoužil, z pamäte von
     surebets = [sb for sb in surebets if publishable(sb)]
+    decided(live, surebets, ops.provisional)
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}

@@ -183,6 +183,18 @@ def _failed_exact_refresh():
     assert len(requests) == 1 and requests[0].selection_ids == ("AlphaSK-home",)
     assert result == [], "po zamietnutí presného výberu sa vrátil starý kandidát"
 
+    # Aj sekundový kurz je pri prvom zistení ROI >= 20 % starší než detekcia.
+    rich = replace(sb, profit_pct=22.)
+    _age_quotes(rich, 1.)
+    requests.clear()
+    with patch.object(config, "BOOKMAKERS", ("AlphaSK",)), patch.object(config, "INGEST_VERIFY_AGE_SEC", 120), \
+            patch.object(runtime, "find", side_effect=lambda book: runner if book == "AlphaSK" else None), \
+            patch.object(main, "_INGEST_VERIFY_COOLDOWN", {}), patch.object(main, "_ANOMALY_RECHECK", {}), \
+            patch("time.time", return_value=NOW):
+        result = main._verify_ingest([rich], lambda: [rich])
+    assert len(requests) == 1 and requests[0].force_fresh and requests[0].selection_ids == ("AlphaSK-home",)
+    assert result == []
+
 
 def _telegram_actionable():
     """Akčná revalidácia Telegram tlačidiel používa tú istú politiku aj pamäť revalidácií scannera."""
