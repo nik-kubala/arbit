@@ -41,11 +41,66 @@ def _interrupt(*_):
     raise KeyboardInterrupt
 
 
-def _archive_replay(writer, stopped, interval=3.0):
+def _startup_archive_replay(writer, journal_path, drain_pending) -> None:
+    """Poradový štart: intent-only incorrect-match terminály (originálny
+    run/meta) MUSIA prebehnúť PRED generickou interrupted recovery markera —
+    inak recovery uzavrie epizódu ako `interrupted` a operátorovo `rejected`
+    by zmizlo. Gate sa drží (hold_recovery) PRED akýmkoľvek drenážou a
+    uvoľní len keď probe (`has_unarchived`) nepotvrdí žiadny nearchivovaný
+    intent; chyba probe = fail-closed (gate ostáva). Review-pending riadky
+    (archived=1) recovery neblokujú. Volajúci je zodpovedný za opakovanie
+    drainu, kým gate drží (`flush` medzitým nikdy marker neaplikuje)."""
+    from .incorrect_match_journal import IncorrectMatchJournal
+    log = logging.getLogger("surebet.inspector")
+    if not writer.recovery_held and getattr(writer, "_startup_gate_done", False):
+        writer.flush()                       # gate už raz uvoľnená: len obyčajný replay, žiadny re-drain
+        return
+    if writer.recovery_held:
+        # Opakovaný pass za gate: len journal drain + probe (žiadny re-hold).
+        try:
+            drain_pending()
+        except Exception:
+            log.exception("Štartový replay incorrect-match journalu zlyhal; journal ostáva pending.")
+        try:
+            blocked = IncorrectMatchJournal.has_unarchived_at_path(journal_path)
+        except Exception:
+            log.exception("Probe incorrect-match journalu zlyhal — recovery ostáva fail-closed odsunutá.")
+            blocked = True
+        if blocked:
+            log.error("Incorrect-match journal má nearchivovaný intent — interrupted recovery je "
+                      "odložená, kým sa terminál originálnej transakcie nezarchívuje.")
+            return
+        writer.release_recovery()
+        writer._startup_gate_done = True
+        writer.recover()
+        return
+    writer.hold_recovery()
+    try:
+        drain_pending()
+    except Exception:
+        log.exception("Štartový replay incorrect-match journalu zlyhal; journal ostáva pending.")
+    try:
+        blocked = IncorrectMatchJournal.has_unarchived_at_path(journal_path)
+    except Exception:
+        log.exception("Probe incorrect-match journalu zlyhal — recovery ostáva fail-closed odsunutá.")
+        blocked = True
+    if blocked:
+        log.error("Incorrect-match journal má nearchivovaný intent — interrupted recovery je "
+                  "odložená, kým sa terminál originálnej transakcie nezarchívuje.")
+        return
+    writer.release_recovery()
+    writer.recover()
+    writer._startup_gate_done = True
+
+
+def _archive_replay(writer, stopped, interval=3.0, journal_path=None, drain_pending=None):
     # História musí dobehnúť aj po reštarte, keď operátor hľadanie ešte nespustil.
     while not stopped.wait(interval):
         try:
-            writer.flush()
+            if journal_path is not None and drain_pending is not None and writer.recovery_held:
+                _startup_archive_replay(writer, journal_path, drain_pending)
+            else:
+                writer.flush()
         except Exception:
             logging.getLogger("surebet.inspector").exception("Prehratie histórie zlyhalo; fronta ostáva na ďalší pokus.")
 
@@ -178,14 +233,16 @@ def main(argv: list[str] | None = None) -> int:
                              retain_mb=a.retain_mb, min_free_mb=a.min_free_mb, defer_recovery=True, timeout=0.1)
     archive_writer = ArchiveWriter(arb_history, os.path.join(a.history_dir, "inspector-arb-pending.sqlite3"),
                                    timeout=0.1)
-    archive_writer.recover()
-    overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
-    overlap = OverlapProducer(output_path=overlap_path)
     review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
     review_q = ReviewQueue(review_db, registry_path=config.MATCH_STORE_FILE)
     revalidator = ArbRevalidator(hub, review_queue=review_q)
-    arb = ArbSearch(hub, profiles=profiles, history=arb_history, archive_writer=archive_writer, overlap_producer=overlap,
+    arb = ArbSearch(hub, profiles=profiles, history=arb_history, archive_writer=archive_writer, overlap_producer=None,
                     revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE)
+    journal_path = str(config.MATCH_STORE_FILE) + ".incorrect-match-journal.sqlite3"
+    _startup_archive_replay(archive_writer, journal_path, arb._im_drain_pending)
+    overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
+    overlap = OverlapProducer(output_path=overlap_path)
+    arb.overlap_producer = overlap
     hub.processing_extra = arb.resource_summary
     proxies_path = a.proxies_file or os.environ.get(ENV_PROXIES_FILE) or os.path.join(a.history_dir, "proxies.json")
     proxy_store = ProxyConfigStore(proxies_path)
@@ -230,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
                  "https" if a.tls_cert else "http", a.ingest_host, ingest.server_address[1], a.producers,
                  len(fleet.producers.producers()))
     replay_stop = threading.Event()
-    replay = threading.Thread(target=_archive_replay, args=(archive_writer, replay_stop),
+    replay = threading.Thread(target=_archive_replay, args=(archive_writer, replay_stop, 3.0, journal_path, arb._im_drain_pending),
                               daemon=True, name="inspector-history-replay")
     replay.start()
     try:

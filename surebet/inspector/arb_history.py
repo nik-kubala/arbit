@@ -966,6 +966,35 @@ class ArbHistory:
             (eid, self.producer, lane, gk, key, at, kind, m[0], m[1], m[2], int(m[3]), int(m[4]), int(m[5]),
              m[6], m[7], m[8], ek, ec, fp, (None if pv is None else int(pv)), int(m[4]), blob))
 
+    def terminal_exists(self, *, lane: str, run: str, key: str, since: float,
+                        group_key: str, end_kind: str, end_cause: str) -> bool:
+        """Exact durable evidence for one operator terminal.
+
+        Identity is producer + lane + run + key + exact since, or a persisted
+        episode_aliases row for that exact source since. This deliberately does
+        NOT use _resolve_episode's closed-interval/active adoption fallbacks: a
+        different episode, producer, run, or an unpersisted alias is not proof.
+        Group/end_kind/end_cause must match the episode columns exactly.
+        """
+        exact = (self.producer, lane, run, key, float(since), group_key, end_kind, end_cause)
+        with self._lock:
+            row = self._con.execute(
+                "SELECT 1 FROM episodes "
+                "WHERE producer = ? AND lane = ? AND run = ? AND key = ? AND since = ? "
+                "AND group_key = ? AND end_kind = ? AND end_cause = ? LIMIT 1",
+                exact).fetchone()
+            if row is not None:
+                return True
+            row = self._con.execute(
+                "SELECT 1 FROM episode_aliases a "
+                "JOIN episodes e ON e.id = a.episode_id "
+                "WHERE a.producer = ? AND a.lane = ? AND a.run = ? AND a.key = ? "
+                "AND a.alias_since = ? AND e.producer = a.producer "
+                "AND e.lane = a.lane AND e.run = a.run AND e.key = a.key "
+                "AND e.group_key = ? AND e.end_kind = ? AND e.end_cause = ? LIMIT 1",
+                (self.producer, lane, run, key, float(since), group_key, end_kind, end_cause)).fetchone()
+            return row is not None
+
     def save_run(self, run: dict) -> bool:
         if self.producer != "inspector":
             raise ValueError("runs ukladá len producent inspector")

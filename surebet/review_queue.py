@@ -140,12 +140,14 @@ class ReviewQueue:
         fixture_example: Mapping[str, Any] | None = None,
         impact_score: float = 1.0,
         dedup_key: str | None = None,
+        once: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Zaregistruje alebo zoskupí položku v Review Queue.
 
         Opakované pozorovanie tej istej položky zvýši `observation_count` a pridá ukážku
         (max 5 ukážok), ale NEZVÝŠI `decision_revision` — exporty zostanú platné!
+        Pri `once=True` je `dedup_key` ID pôvodného hlásenia: retry nie je nové pozorovanie.
         """
         if category not in CATEGORIES:
             raise ValueError(f"neznáma kategória Review Queue: {category!r}")
@@ -165,6 +167,10 @@ class ReviewQueue:
                 "examples_json, impact_score FROM review_proposal WHERE dedup_key=?",
                 (dkey,),
             ).fetchone()
+            if once and row is not None:
+                c.execute("COMMIT")
+                return {"proposal_id": row["proposal_id"], "created": False,
+                        "decision_revision": row["decision_revision"], "observation_count": row["observation_count"]}
             if row is None:
                 examples = [dict(fixture_example)] if fixture_example else []
                 c.execute(

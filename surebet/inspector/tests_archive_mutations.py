@@ -10,6 +10,7 @@ import copy
 import http.client
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 from dataclasses import replace
@@ -497,6 +498,216 @@ def test_incorrect_match_writer_flips_during_lookup():
             hist.close()
 
 
+def test_locked_review_queue_survives_tick_prune_and_restart():
+    from contextlib import contextmanager, closing
+    from ..review_queue import ReviewQueue
+    from .archive_writer import ArchiveWriter
+    from .arb import KEEP_INVALID_SEC
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+
+        @contextmanager
+        def inspector():
+            arb, _, _, hist, _, _, registry = _setup(clock, d, block=False)
+            writer = ArchiveWriter(hist, str(root / "pending.db"), clock=clock)
+            assert writer.recover()
+            arb.archive_writer = writer
+            arb.review_queue = ReviewQueue(root / "review.db", registry_path=registry)
+            srv = make_server(arb.hub, arb, port=0)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            def post(body):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=12)
+                try:
+                    conn.request("POST", "/api/arb/incorrect-match", body=json.dumps(body),
+                                 headers={"Content-Type": "application/json",
+                                          "Origin": f"http://127.0.0.1:{srv.server_port}"})
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read())
+                finally:
+                    conn.close()
+            try:
+                with patch.object(config, "MATCH_STORE_FILE", registry):
+                    yield arb, post
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(5)
+                writer.close()
+                hist.close()
+
+        def terminal(key):
+            with closing(sqlite3.connect(root / "hist.sqlite3")) as db:
+                return db.execute("SELECT end_kind,end_cause FROM transitions "
+                                  "WHERE key=? AND end_kind IS NOT NULL", (key,)).fetchall()
+
+        with inspector() as (arb, post):
+            arb.run_once()
+            key, row = next(iter(arb.lanes["A"].opps.items()))
+            legs = json.loads(json.dumps(row["legs"]))
+            at = clock()
+            with closing(sqlite3.connect(root / "review.db")) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                code, partial = post({"key": key, "reason": "wrong participants", "author": "local-test"})
+                assert code == 503 and partial["status"] == "partial" and not partial["ok"], (code, partial)
+                assert partial.get("override_recorded") and partial.get("archived") and partial["retryable"], partial
+                assert partial["report_id"] and partial["review_pending"] and not partial.get("review_id")
+                clock.t += 1
+                arb.run_once()
+                clock.t += KEEP_INVALID_SEC + 1
+                arb.run_once()
+                assert key not in arb.lanes["A"].opps
+                assert terminal(key) == [("rejected", "operator_incorrect_match")]
+                lock.rollback()
+
+        with inspector() as (arb, post):
+            assert key not in arb.lanes["A"].opps
+            retry = {"key": key, "report_id": partial["report_id"]}
+            submit = arb.review_queue.submit
+            def lost_ack(**proposal):
+                submit(**proposal)
+                raise sqlite3.OperationalError("lost review ACK after COMMIT")
+            with patch.object(arb.review_queue, "submit", lost_ack):
+                code, ambiguous = post(retry)
+                assert code == 503 and ambiguous["review_pending"], (code, ambiguous)
+
+        with inspector() as (arb, post):
+            responses = [post(retry), post(retry)]
+            assert all(code == 200 and result["ok"] for code, result in responses), responses
+            assert responses[0][1]["review_id"] == responses[1][1]["review_id"]
+            assert terminal(key) == [("rejected", "operator_incorrect_match")]
+            with closing(sqlite3.connect(root / "review.db")) as db:
+                rows = db.execute("SELECT observation_count,examples_json,reason FROM review_proposal").fetchall()
+                assert len(rows) == 1
+                count, examples, reason = rows[0]
+                example, = json.loads(examples)
+                assert count == 1 and reason.endswith("wrong participants")
+                assert example["opportunity"]["legs"] == legs and example["reported_at"] == at
+            with closing(sqlite3.connect(root / "registry.sqlite3")) as db:
+                assert db.execute("SELECT count(*) FROM override WHERE scope='pair' AND verdict='different'").fetchone() == (1,)
+
+def test_report_drive_releases_locks_during_review_submit() -> None:
+    """Regression (lock inversion): while review_queue.submit is blocked, a real
+    concurrent tick must acquire ArbSearch._lock and complete; the drive must not
+    reacquire while holding the writer lock, because it holds neither. Also pins:
+    once=True only at the per-report site, compare.closed counted once."""
+    from .archive_writer import ArchiveWriter
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, _, _, hist, _, _, registry = _setup(clock, d, block=False)
+        writer = ArchiveWriter(hist, os.path.join(d, "pending-reg.sqlite3"), clock=clock)
+        assert writer.recover()
+        arb.archive_writer = writer
+        submitted = threading.Event()
+        release = threading.Event()
+        seen = {}
+
+        class BlockingQueue:
+            def submit(self, **kw):
+                seen.update(kw)
+                submitted.set()
+                assert release.wait(timeout=10), "test never released review submit"
+                return {"proposal_id": "rev-blocked"}
+
+        arb.review_queue = BlockingQueue()
+        try:
+            with patch.object(config, "MATCH_STORE_FILE", registry):
+                arb.run_once()
+            key = next(iter(arb.lanes["A"].opps))
+            before_closed = dict(arb.compare.lanes["A"].invalidations)
+            result = {}
+
+            def drive():
+                try:
+                    result["out"] = arb.report_incorrect_match(key, author="op", reason="blocked-review")
+                except BaseException as e:  # noqa: BLE001
+                    result["error"] = e
+
+            t_drive = threading.Thread(target=drive, daemon=True)
+            t_drive.start()
+            assert submitted.wait(timeout=10), "review submit never started"
+            assert seen.get("once") is True, seen
+            assert seen.get("dedup_key", "").startswith("incorrect_match_report|"), seen
+            assert not arb._lock.locked(), "drive must release ArbSearch lock before queue IO"
+            assert not writer._lock.locked(), "drive must not hold writer lock during queue IO"
+            tick_done = threading.Event()
+
+            def tick():
+                try:
+                    arb.run_once()
+                except BaseException as e:  # noqa: BLE001
+                    result["tick_error"] = e
+                finally:
+                    tick_done.set()
+
+            t_tick = threading.Thread(target=tick, daemon=True)
+            t_tick.start()
+            assert tick_done.wait(timeout=10), "concurrent tick blocked behind review submit (lock inversion)"
+            assert "tick_error" not in result, result
+            release.set()
+            t_drive.join(timeout=10)
+            t_tick.join(timeout=10)
+            assert not t_drive.is_alive() and not t_tick.is_alive(), "deadlock"
+            assert "error" not in result, result
+            out = result["out"]
+            assert out["ok"] and out["review_id"] == "rev-blocked", out
+            after_closed = dict(arb.compare.lanes["A"].invalidations)
+            delta = {k: after_closed.get(k, 0) - before_closed.get(k, 0)
+                     for k in set(after_closed) | set(before_closed)}
+            assert sum(delta.values()) == 1, (before_closed, after_closed)
+        finally:
+            release.set()
+            writer.close()
+            hist.close()
+
+def test_held_drain_prioritizes_unarchived_over_review_only() -> None:
+    """Startup gate: with recovery held, 50 older claimed/review-only rows must
+    not starve the newest unarchived intent in the 50-row incomplete window."""
+    from .archive_writer import ArchiveWriter
+    from .incorrect_match_journal import IncorrectMatchJournal
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, _, _, hist, _, _, registry = _setup(clock, d, block=False)
+        writer = ArchiveWriter(hist, os.path.join(d, "pending-held.sqlite3"), clock=clock)
+        assert writer.recover()
+        arb.archive_writer = writer
+        try:
+            with patch.object(config, "MATCH_STORE_FILE", registry):
+                arb.run_once()
+            key = next(iter(arb.lanes["A"].opps))
+            out = arb.report_incorrect_match(key, author="op", reason="starvation")
+            assert out["ok"], out
+            j = IncorrectMatchJournal(registry + ".incorrect-match-journal.sqlite3")
+            j.update_phase(out["report_id"], archived=False, review_done=False,
+                           review_claimed=False, review_id=None)
+            now = clock.t
+            for i in range(50):
+                j.create({"report_id": f"imr-old-{i:02d}", "opp_key": f"old:{i}",
+                          "episode_since": now - 1000 + i, "fingerprint": "x",
+                          "pair_key": f"old:{i}", "author": "op", "note": "old",
+                          "reported_at": now - 1000 + i, "created_at": now - 1000 + i,
+                          "updated_at": now - 1000 + i,
+                          "payload": {"opportunity": {"legs": [], "event": {}}, "native_events": []},
+                          "finish_rows": [], "archive_batch_id": f"im-old-{i}", "attempt_id": None})
+                j.update_phase(f"imr-old-{i:02d}", archived=True, review_claimed=True,
+                               review_error="pending")
+            writer.hold_recovery()
+            try:
+                arb._im_drain_pending()
+                row = j.get(out["report_id"])
+                assert row["archived"] and row["review_done"] and row["review_id"], row
+            finally:
+                writer.release_recovery()
+                writer.flush()
+        finally:
+            writer.close()
+            hist.close()
+
+
 def run() -> None:
     # Každý test si registráciu vytvára v TemporaryDirectory; config patch musí trvať
     # počas celého testu, preto ho držíme tu okolo všetkých troch (registry sa líšia podľa tmp).
@@ -517,6 +728,9 @@ def run() -> None:
         test_promote_rechecks_evidenced_run()
         test_incorrect_match_episode_refence()
         test_incorrect_match_writer_flips_during_lookup()
+        test_locked_review_queue_survives_tick_prune_and_restart()
+        test_report_drive_releases_locks_during_review_submit()
+        test_held_drain_prioritizes_unarchived_over_review_only()
     _outer.cleanup()
 
 

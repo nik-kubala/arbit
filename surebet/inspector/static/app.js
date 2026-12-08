@@ -28,6 +28,62 @@ function rememberArbConfidence(v) {
   try { localStorage.setItem(ARB_CONF_PREF, v); } catch { /* iba preferencia */ }
 }
 
+// Compact pending incorrect-match tokens: {key, report_id|null, episode_since,
+// attempt_id, label, since}. NO native_events/opp snapshot — server journal is
+// the evidence once a row exists. Token is persisted BEFORE the first fetch
+// (incl. reload / lost response): episode_since binds every retry to the exact
+// episode the operator saw, so a key-only retry can never ban a successor.
+// report_id fills in from the first response that carries it; retries send
+// report_id when known, else (key, episode_since) — server replays that exact
+// journal row or rejects with no effects. Multiple tokens per key (different
+// episodes/attempts) coexist; no slicing. Removed only on HTTP 200 complete
+// (or 404 where server proved no row for that exact report/episode — see
+// handler). 409 refused-before-effects also removes only its own token.
+const IM_PENDING_KEY = "surebet.inspector.arb.incorrect-match-pending";
+function imEpisodeOf(o) {
+  const v = o?.active_since ?? o?.first_seen;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+function imOppFor(key) {
+  return (S.arb?.opportunities || []).find(x => x.key === key)
+      || (S.arb?.lanes?.B?.opportunities || []).find(x => x.key === key) || null;
+}
+function imPendingLoad() {
+  try {
+    const v = JSON.parse(localStorage.getItem(IM_PENDING_KEY) || "[]");
+    if (!Array.isArray(v)) return [];
+    return v.filter(x => x && typeof x.key === "string" && x.key).map(x => ({
+      key: x.key,
+      report_id: typeof x.report_id === "string" && x.report_id ? x.report_id : null,
+      episode_since: Number.isFinite(+x.episode_since) && +x.episode_since > 0 ? +x.episode_since : null,
+      attempt_id: typeof x.attempt_id === "string" && x.attempt_id ? x.attempt_id : null,
+      label: typeof x.label === "string" ? x.label.slice(0, 120) : "",
+      since: +x.since || 0 }));
+  } catch { return []; }
+}
+function imPendingSave(list) {
+  try { localStorage.setItem(IM_PENDING_KEY, JSON.stringify(list)); } catch { /* best effort */ }
+}
+function imTokenId(tok) { return tok.attempt_id || tok.report_id || (tok.key + "|" + (tok.episode_since || "")); }
+function imSameToken(x, y) {
+  if (x.attempt_id && y.attempt_id) return x.attempt_id === y.attempt_id;
+  if (x.report_id && y.report_id) return x.report_id === y.report_id;
+  return x.key === y.key && !!x.episode_since && x.episode_since === y.episode_since;
+}
+function imPendingUpsert(tok) {
+  const list = imPendingLoad().filter(x => !imSameToken(x, tok));
+  list.push(tok); imPendingSave(list); return list;
+}
+function imPendingRemove(tokOrId, key) {
+  let list;
+  if (tokOrId && typeof tokOrId === "object") list = imPendingLoad().filter(x => !imSameToken(x, tokOrId));
+  else if (typeof tokOrId === "string" && tokOrId) list = imPendingLoad().filter(x => x.attempt_id !== tokOrId && x.report_id !== tokOrId);
+  else list = imPendingLoad().filter(x => x.key !== key);
+  imPendingSave(list); return list;
+}
+const imPending = () => imPendingLoad();
+
 const S = {
   off: 0, books: [], endpoints: [], configured: [], booksLoaded: false,
   route: { view: "", bk: null, src: null, fid: null },
@@ -2245,6 +2301,64 @@ async function loadArb() {
     }
   }
 }
+function imLabelFor(key) {
+  const ev = imOppFor(key)?.event || {};
+  return (ev.home || key) + (ev.away ? " – " + ev.away : "");
+}
+function imBodyFor(tok) {
+  const body = { key: tok.key };
+  if (tok.report_id) body.report_id = tok.report_id;
+  if (tok.episode_since) body.episode_since = tok.episode_since;
+  if (tok.attempt_id) body.attempt_id = tok.attempt_id;
+  return body;
+}
+function imPendingBanner() {
+  const list = imPending();
+  if (!list.length) return "";
+  const rows = list.map(t => `<div style="margin-top:6px">${I.warn}<div><b>Čakajúce hlásenie nesprávnej zhody:</b> ${esc(t.label || t.key)}
+    <span class="mono">${esc(t.report_id || t.attempt_id || t.key)}</span>
+    <button class="btn" data-im-retry="${esc(t.report_id || "")}" data-im-key="${esc(t.key)}" data-im-episode="${esc(t.episode_since || "")}" data-im-attempt="${esc(t.attempt_id || "")}" title="Znova poslať hlásenie z journalu pre presnú epizódu (idempotentné)">Skúsiť znova</button>
+    <button class="btn" data-im-dismiss="${esc(t.report_id || t.attempt_id || "")}" data-im-key="${esc(t.key)}" title="Odstrániť len tento lokálny token bez potvrdenia na serveri">Zrušiť lokálne</button></div></div>`).join("");
+  return `<div class="banner warn" style="margin-top:8px" data-im-pending>${rows}</div>`;
+}
+async function imRetryToken(tokIn, btn) {
+  const orig = btn?.textContent || "";
+  if (btn) { btn.disabled = true; btn.textContent = "Posielam…"; }
+  const tok = { key: tokIn.key, report_id: tokIn.report_id || null,
+                episode_since: tokIn.episode_since || null, attempt_id: tokIn.attempt_id || null,
+                label: tokIn.label || imLabelFor(tokIn.key), since: tokIn.since || Date.now() / 1000 };
+  try {
+    const res = await post("/api/arb/incorrect-match", imBodyFor(tok));
+    const d = res.data || {};
+    if (res.status === 200 && d.ok === true) {
+      if (d.report_id) tok.report_id = d.report_id;
+      imPendingRemove(tok, tok.key);
+      S.arbMsg = ""; S.arbNotice = "Čakajúce hlásenie dokončené (rovnaké review_id).";
+    } else if (res.status === 404 && (d.error === "report_not_found" || d.error === "opportunity_not_found")) {
+      imPendingRemove(tok, tok.key);
+      S.arbNotice = ""; S.arbMsg = `Hlásenie pre túto epizódu sa nenašlo (HTTP 404: ${d.error}) — lokálny token odstránený. Nástupca nebol dotknutý.`;
+    } else if (res.status === 409) {
+      if (d.report_id) tok.report_id = d.report_id;
+      imPendingUpsert(tok);
+      S.arbNotice = ""; S.arbMsg = `Hlásenie pozastavené archívnou bránou (HTTP 409): ${d.error || "archive_blocked"} — token zostáva uložený, skúste znova po obnovení zápisu.`;
+    } else {
+      const parts = [];
+      if (d.override_error) parts.push(`ban: ${d.override_error}`);
+      if (d.archive_error) parts.push(`archív: ${d.archive_error}`);
+      if (d.review_error) parts.push(`review: ${d.review_error}`);
+      if (d.report_id) tok.report_id = d.report_id;
+      if (d.episode_since) tok.episode_since = d.episode_since;
+      imPendingUpsert(tok);
+      S.arbNotice = ""; S.arbMsg = `Hlásenie stále čaká (HTTP ${res.status}): ${d.error || parts.join("; ") || "neznáma chyba"}`;
+    }
+  } catch (err) {
+    imPendingUpsert(tok);
+    S.arbNotice = ""; S.arbMsg = `Opakovanie sa nepodarilo odoslať: ${err.message} — token zostáva uložený.`;
+  } finally {
+    if (btn?.isConnected) { btn.disabled = false; btn.textContent = orig; }
+    renderArbBody();
+  }
+}
 
 
 function renderArbBody() {
@@ -2265,6 +2379,7 @@ function renderArbBody() {
         ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason || "Hľadanie nie je povolené.")}</div></div>` : ""}
         ${S.arbMsg ? `<div class="banner bad" style="margin-top:8px">${esc(S.arbMsg)}</div>` : ""}
         ${S.arbNotice ? `<div class="banner info" style="margin-top:8px">${esc(S.arbNotice)}</div>` : ""}
+        ${imPendingBanner()}
       </div>
       <div class="ctl">
         <label class="field">Min. zisk %<input id="arbmin" type="number" step="0.1" value="${esc(minv)}" placeholder="${esc(a.config.min_profit)} / LIVE ${esc(a.config.live_min_profit)}"></label>
@@ -2754,23 +2869,117 @@ document.addEventListener("click", async e => {
     }
     return;
   }
+  const imRetryBtn = e.target.closest?.("[data-im-retry]");
+  if (imRetryBtn) {
+    const tok = { key: imRetryBtn.getAttribute("data-im-key"),
+                  report_id: imRetryBtn.getAttribute("data-im-retry") || null,
+                  episode_since: imRetryBtn.getAttribute("data-im-episode") ? +imRetryBtn.getAttribute("data-im-episode") : null,
+                  attempt_id: imRetryBtn.getAttribute("data-im-attempt") || null,
+                  label: imLabelFor(imRetryBtn.getAttribute("data-im-key")), since: Date.now() / 1000 };
+    if (!tok.report_id && !tok.episode_since && !tok.attempt_id) {
+      S.arbNotice = ""; S.arbMsg = "Token bez report_id, epizódy ani attempt_id sa nedá bezpečne opakovať — naked-key retry je zakázaný (mohol by zasiahnuť nástupcu).";
+      renderArbBody(); return;
+    }
+    await imRetryToken(tok, imRetryBtn); return;
+  }
+  const imDismissBtn = e.target.closest?.("[data-im-dismiss]");
+  if (imDismissBtn) {
+    if (!window.confirm("Odstrániť len tento lokálny pending token? Server journal sa tým nemení a hlásenie môže zostať nedokončené.")) return;
+    imPendingRemove(imDismissBtn.getAttribute("data-im-dismiss") || null, imDismissBtn.getAttribute("data-im-key"));
+    renderArbBody(); return;
+  }
   const badBtn = e.target.closest?.("[data-incorrect-match]");
   if (badBtn) {
     const key = badBtn.getAttribute("data-incorrect-match");
-    const reason = window.prompt("Voliteľný dôvod pre Incorrect match (prípad sa uloží do Review Queue a zablokuje opätovné spárovanie):", "") || "";
+    const opp = imOppFor(key);
+    const episodeSince = imEpisodeOf(opp);
+    if (!episodeSince) {
+      S.arbNotice = ""; S.arbMsg = "Epizódu tejto karty nemožno overiť (chýba active_since) — hlásenie nebolo odoslané, aby sa retry nemohol viazať na nástupcu.";
+      renderArbBody(); return;
+    }
+    const reasonRaw = window.prompt("Voliteľný dôvod pre Incorrect match (prípad sa uloží do Review Queue a zablokuje opätovné spárovanie):", "");
+    if (reasonRaw === null) return;
+    const reason = reasonRaw || "";
     const origText = badBtn.textContent;
+    const label = imLabelFor(key);
+    // Token BEFORE first fetch: survives reload/lost response; binds key+episode.
+    const tok = { key, report_id: null, episode_since: episodeSince,
+                  attempt_id: "imtry_" + Math.random().toString(36).slice(2) + Date.now().toString(36),
+                  label, since: Date.now() / 1000 };
+    imPendingUpsert(tok);
     badBtn.disabled = true;
+    badBtn.textContent = "Nahlasujem…";
+    const keep = () => imPendingUpsert(tok);
+    const clearTok = () => imPendingRemove(tok, key);
+    const sendIncorrect = () => post("/api/arb/incorrect-match",
+      { ...imBodyFor(tok), reason });
+    const adopt = (d) => { if (d.report_id) tok.report_id = d.report_id; if (d.episode_since) tok.episode_since = d.episode_since; };
     try {
-      const res = await post("/api/arb/incorrect-match", { key, reason });
-      const d = res.data || {};
-      if (res.status === 200 && d.state) { S.arb = d.state; ++S.arbReq; { S.arbMsg = ""; S.arbNotice = "Nesprávna zhoda nahlásená."; } renderArbBody(); }
-      else { { S.arbNotice = ""; S.arbMsg = `Nahlásenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || "neznáma chyba"}`; } renderArbBody(); }
+      let res = await sendIncorrect();
+      let d = res.data || {};
+      adopt(d);
+      if (res.status === 200 && d.ok === true && d.status === "complete") {
+        clearTok();
+        { S.arbMsg = ""; S.arbNotice = d.replayed ? "Nahlásenie opakovane potvrdené (rovnaké review_id)." : "Nesprávna zhoda nahlásená."; }
+        if (badBtn.isConnected) badBtn.remove();
+        renderArbBody(); loadArb();
+      } else if (res.status === 404) {
+        // Contract: report_not_found (explicit id) or episode-bound miss
+        // (no journal row for this episode, live mismatch/gone) proved no
+        // insert for THIS episode. Remove only this token.
+        clearTok();
+        { S.arbNotice = ""; S.arbMsg = `Hlásenie pre túto epizódu nenájdené (HTTP 404: ${d.error || "not_found"}) — token odstránený, nástupca nedotknutý.`; }
+        renderArbBody();
+      } else if (res.status === 409) {
+        keep();
+        { S.arbNotice = ""; S.arbMsg = `Nahlásenie pozastavené archívnou bránou (HTTP 409): ${d.error || "archive_blocked"} — token zostáva uložený (journal mohol vzniknúť), skúste tlačidlo „Skúsiť znova“ hore po obnovení zápisu.`; }
+        renderArbBody();
+      } else if (d.retryable || res.status === 503 || res.status === 502) {
+        keep();
+        if (window.confirm(`Hlásenie je čiastočné (HTTP ${res.status}: ${d.error || d.review_error || d.archive_error || d.override_error || "retryable"}). Token (epizóda ${tok.episode_since}) je uložený pred odoslaním a tlačidlo „Skúsiť znova“ zostane dostupné aj po obnovení/prune karty. Chcete skúsiť znova hneď?`)) {
+          res = await sendIncorrect();
+          d = res.data || {};
+          adopt(d);
+          if (res.status === 200 && d.ok === true && d.status === "complete") {
+            clearTok();
+            { S.arbMsg = ""; S.arbNotice = "Nahlásenie dokončené (rovnaké review_id)."; }
+            if (badBtn.isConnected) badBtn.remove();
+            renderArbBody(); loadArb();
+          } else if (res.status === 404) {
+            clearTok();
+            { S.arbNotice = ""; S.arbMsg = `Opakovanie nenájdené (HTTP 404: ${d.error || "not_found"}) — token odstránený, nástupca nedotknutý.`; }
+            renderArbBody();
+          } else if (res.status === 409) {
+            keep();
+            { S.arbNotice = ""; S.arbMsg = `Opakovanie pozastavené (HTTP 409) — token zostáva uložený.`; }
+            renderArbBody();
+          } else {
+            keep();
+            { S.arbNotice = ""; S.arbMsg = `Hlásenie stále čaká — použite tlačidlo „Skúsiť znova“ v bani hore (HTTP ${res.status}).`; }
+            renderArbBody();
+          }
+        } else {
+          { S.arbNotice = ""; S.arbMsg = `Hlásenie je uložené a čaká — tlačidlo „Skúsiť znova“ je v bani hore aj po obnovení stránky/prune karty.`; }
+          renderArbBody();
+        }
+      } else if (res.status === 200 && d.state) {
+        clearTok();
+        S.arb = d.state; ++S.arbReq; { S.arbMsg = ""; S.arbNotice = "Nesprávna zhoda nahlásená."; } renderArbBody();
+      } else {
+        keep();
+        const parts = [];
+        if (d.override_error) parts.push(`ban: ${d.override_error}`);
+        if (d.archive_error) parts.push(`archív: ${d.archive_error}`);
+        if (d.review_error) parts.push(`review: ${d.review_error}`);
+        { S.arbNotice = ""; S.arbMsg = `Nahlásenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || parts.join("; ") || "neznáma chyba"}`; }
+        renderArbBody();
+      }
     } catch (err) {
-      { S.arbNotice = ""; S.arbMsg = `Nahlásenie sa nepodarilo odoslať: ${err.message}`; }
+      keep();
+      { S.arbNotice = ""; S.arbMsg = `Nahlásenie sa nepodarilo odoslať: ${err.message} — token (pred odoslaním) zostáva, skúste tlačidlo „Skúsiť znova“ hore.`; }
       renderArbBody();
     } finally {
-      badBtn.disabled = false;
-      if (badBtn.isConnected) badBtn.textContent = origText;
+      if (badBtn.isConnected) { badBtn.disabled = false; if (badBtn.textContent === "Nahlasujem…") badBtn.textContent = origText; }
     }
   }
 }, true);

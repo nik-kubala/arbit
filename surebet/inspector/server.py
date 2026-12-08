@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -334,11 +335,54 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if path == "/api/arb/incorrect-match":
                     opp_key = str(body.get("key") or "").strip()
                     if not opp_key:
-                        return self._json(400, {"error": "key_required"})
+                        return self._json(400, {"ok": False, "error": "key_required"})
                     reason = str(body.get("reason") or "")
                     author = str(body.get("author") or "operator")
-                    out = arb.report_incorrect_match(opp_key, author=author, reason=reason)
-                    return self._json(200, {**out, "state": arb.state()})
+                    report_id = (str(body.get("report_id") or "").strip() or None)
+                    attempt_id = (str(body.get("attempt_id") or "").strip() or None)
+                    episode_since = body["episode_since"] if "episode_since" in body else None
+                    if episode_since is not None:
+                        # Provided must be a finite positive number (JSON bool is
+                        # an int subclass — reject it; never degrade to naked key).
+                        if isinstance(episode_since, bool) or not isinstance(episode_since, (int, float)):
+                            return self._json(400, {"ok": False, "error": "episode_since"})
+                        episode_since = float(episode_since)
+                        if not (episode_since > 0) or episode_since != episode_since or episode_since in (float("inf"), float("-inf")):
+                            return self._json(400, {"ok": False, "error": "episode_since"})
+                    # Bez arb.state(): správny tvar odpovede nesmie byť side-effectom
+                    # GET revalidácie aktívnych riadkov. Odpoveď na POST vzniká len
+                    # z report_incorrect_match() — retry aj po prune Lane rovnako
+                    # prejde journal replayom v arb.py, nie z čítania stavu.
+                    # episode_since + attempt_id viažu request na presnú epizódu:
+                    # retry bez report_id nikdy nesmie vytvoriť nový report pre
+                    # nástupcu (attempt_id lookup nájde pôvodný journal riadok).
+                    try:
+                        out = arb.report_incorrect_match(opp_key, author=author, reason=reason,
+                                                         report_id=report_id, episode_since=episode_since,
+                                                         attempt_id=attempt_id)
+                    except ArchiveMutationBlocked as e:
+                        return self._json(409, {"ok": False, "error": str(e) or "archive_blocked",
+                                                "status": "partial", "retryable": True})
+                    except sqlite3.Error as e:
+                        return self._json(503, {"ok": False, "status": "partial", "retryable": True,
+                                                "error": f"{type(e).__name__}: {e}"})
+                    except Exception as e:
+                        name, retryable = type(e).__name__, getattr(e, "retryable", None)
+                        if name == "IncorrectMatchJournalError" or retryable is True:
+                            return self._json(503, {"ok": False, "status": "partial",
+                                                    "retryable": True, "error": str(e) or name})
+                        raise
+                    if not isinstance(out, dict):
+                        return self._json(502, {"ok": False, "status": "partial",
+                                                "retryable": False, "error": "invalid_report_result"})
+                    # Štruktúrovaná lokálna sémantika: 200 len pri úplnom úspechu.
+                    # Partial (journal persistentný, ale časť efektov čaká/zlyhala)
+                    # → 503 ak je retryable, inak 502.
+                    if out.get("ok") is True and out.get("status", "complete") == "complete":
+                        return self._json(200, {**out, "error": None})
+                    partial = {"status": "partial", "retryable": bool(out.get("retryable"))}
+                    return self._json(503 if partial["retryable"] else 502,
+                                      {**out, **partial, "ok": False})
             except ArchiveMutationBlocked as e:
                 return self._json(409, {"ok": False, "error": str(e), "state": arb.state()})
             except KeyError as e:

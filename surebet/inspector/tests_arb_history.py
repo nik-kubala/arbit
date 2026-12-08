@@ -407,6 +407,57 @@ def test_end_kind_from_explicit_and_cause() -> None:
         assert h.episode(h.episodes()["rows"][0]["episodes"][0]["id"])["transitions"][-1]["end_kind"] == "rejected"
         h.close()
 
+def test_terminal_exists_exact_alias_and_rejections() -> None:
+    """Exact evidence: persisted alias accepted; different producer/episode/run,
+    unpersisted since, wrong group/end and active rows are not proof."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        # Canonical episode since=100; later writes adopt source since 999/1000
+        # (persisted aliases), then the operator terminal closes canonical 100.
+        h.write([("A", "run1", _rec(since=100.0, last=100.0), META)])
+        h.write([("A", "run1", _rec(since=999.0, last=110.0), META)])
+        h.write([("A", "run1", _rec(since=1000.0, last=120.0), META)])
+        term = _rec(since=1000.0, last=140.0, state="invalid",
+                    end_kind="rejected", end_cause="operator_incorrect_match")
+        h.write([("A", "run1", term, META)])
+        gk = group_key(term)
+        kw = dict(lane="A", run="run1", key="ver:k1", group_key=gk,
+                  end_kind="rejected", end_cause="operator_incorrect_match")
+        assert h.terminal_exists(since=100.0, **kw) is True          # exact canonical
+        assert h.terminal_exists(since=999.0, **kw) is True          # persisted alias
+        assert h.terminal_exists(since=1000.0, **kw) is True         # persisted alias
+        assert h.terminal_exists(since=555.0, **kw) is False         # never persisted / interval only
+        assert h.terminal_exists(since=100.0, **{**kw, "run": "run2"}) is False
+        assert h.terminal_exists(since=100.0, **{**kw, "key": "ver:other"}) is False
+        assert h.terminal_exists(since=100.0, **{**kw, "group_key": gk + "x"}) is False
+        assert h.terminal_exists(since=100.0, **{**kw, "end_cause": "other"}) is False
+        assert h.terminal_exists(since=100.0, **{**kw, "end_kind": "ended"}) is False
+        h.close()
+    # Different producer on the same file must not accept inspector evidence.
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        h.write([("A", "run1", _rec(state="invalid", end_kind="rejected",
+                                     end_cause="operator_incorrect_match"), META)])
+        gk = group_key(_rec(state="invalid", end_kind="rejected",
+                             end_cause="operator_incorrect_match"))
+        assert h.terminal_exists(lane="A", run="run1", key="ver:k1", since=100.0,
+                                 group_key=gk, end_kind="rejected",
+                                 end_cause="operator_incorrect_match") is True
+        h.close()
+        s = ArbHistory(_db(tmp), clock=_Clock(), producer="scanner")
+        assert s.terminal_exists(lane="A", run="run1", key="ver:k1", since=100.0,
+                                 group_key=gk, end_kind="rejected",
+                                 end_cause="operator_incorrect_match") is False
+        s.close()
+    # Active episode is never terminal proof.
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        h.write([("A", "run1", _rec(), META)])
+        assert h.terminal_exists(lane="A", run="run1", key="ver:k1", since=100.0,
+                                 group_key=group_key(_rec()), end_kind="rejected",
+                                 end_cause="operator_incorrect_match") is False
+        h.close()
+
 
 def test_end_kind_precedence_inheritance_and_coexistence() -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -970,6 +1021,7 @@ def run() -> None:
     test_publication_verified_historical_never_inferred_from_identity()
     test_archive_interrupted_not_rewritten_and_transitions_identity_backfill()
     test_archive_scanner_first_repairs_other_lane_blob_before_import()
+    test_terminal_exists_exact_alias_and_rejections()
     print("inspector arb_history: OK")
 
 

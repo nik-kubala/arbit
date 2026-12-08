@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -32,10 +33,11 @@ from ..matcher import current_cohort, resolve_verified
 from ..match_store import MatchStore, evidence_snapshot
 from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
+from .incorrect_match_journal import IncorrectMatchJournal, IncorrectMatchJournalError
 from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
-from .archive_writer import ArchiveMutationBlocked
+from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
 from .arb_history import _fingerprint as _archive_fingerprint
 from .revalidator import ArbRevalidator, _opp_fingerprint
 log = logging.getLogger("surebet.inspector")
@@ -946,14 +948,31 @@ def _review_proposals(cases, native, known):
                    impact_score=min((p["score"] for p in comparisons if p["score"] is not None), default=0))
 
 
+
+def _err_str(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"
+
+
+def _im_retryable(e: BaseException) -> bool:
+    import sqlite3
+    return isinstance(e, (sqlite3.Error, OSError, TimeoutError))
+
+
+
+
+
+
 class ArbSearch:
     def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None,
                  overlap_producer=None, revalidator=None, review_queue=None, registry_path: str | None = None,
-                 archive_writer=None):
+                 archive_writer=None, incorrect_match_journal=None):
         self.hub, self._clock, self.interval = hub, clock, interval
         self.overlap_producer = overlap_producer
         self.review_queue = review_queue
         self.registry_path = registry_path or config.MATCH_STORE_FILE
+        self._incorrect_match_journal_path = str(self.registry_path) + ".incorrect-match-journal.sqlite3"
+        self._incorrect_match_journal = incorrect_match_journal
+        self._imj_drain_lock = threading.Lock()
         self.revalidator = revalidator if revalidator is not None else ArbRevalidator(
             hub, clock=clock, review_queue=review_queue, auto_enabled=True,
         )
@@ -1505,6 +1524,15 @@ class ArbSearch:
                 self._end_run(now)
                 log.error("štart odmietnutý po _begin_run: archív len v RAM")
                 return False, self.error
+            # Journal drain BEFORE worker spawn: a tick must not prune/revalidate
+            # episodes whose operator terminal intent is still pending.
+            needs_thread = self._thread is None or not self._thread.is_alive()
+        if needs_thread:
+            try:
+                self._im_drain_pending()
+            except Exception:
+                log.warning("drain incorrect-match journal pri štarte zlyhal", exc_info=True)
+        with self._lock:
             if self._thread is None or not self._thread.is_alive():
                 self._worker_stopping = False
                 if getattr(self, "_worker_owner", None) is None:
@@ -1770,6 +1798,12 @@ class ArbSearch:
     def run_once(self) -> float:
         """Jeden vstup: A vždy, potom B (ak je zapnuté a stráž dovolí). Vráti čas strávený tieňom."""
         inp = self._input()
+        # Tick driver for journal partials: a row that became completable while
+        # running (review/archive recovered) drains here, not only at start.
+        try:
+            self._im_drain_pending()
+        except Exception:
+            log.debug("tick drain incorrect-match journal zlyhal", exc_info=True)
         if self.review_queue is not None and (inp.now - self._last_ops_review_sync) >= 60.0:
             self._last_ops_review_sync = inp.now
             try:
@@ -2013,14 +2047,408 @@ class ArbSearch:
             out["live"] = True
         return out
 
-    def report_incorrect_match(self, opp_key: str, *, author: str = "operator", reason: str = "") -> dict:
+    # ---------------------------------------------------------- incorrect-match journal
+    def _imj(self) -> IncorrectMatchJournal:
+        j = getattr(self, "_incorrect_match_journal", None)
+        if j is None:
+            j = IncorrectMatchJournal(self._incorrect_match_journal_path)
+            self._incorrect_match_journal = j
+        return j
+
+    def _imj_existing(self):
+        """Existing journal only; None when the file was never created (no DB creation)."""
+        j = getattr(self, "_incorrect_match_journal", None)
+        if j is not None:
+            return j
+        return self._imj() if IncorrectMatchJournal.path_exists(self._incorrect_match_journal_path) else None
+
+    def im_has_unarchived(self) -> bool:
+        """Startup gate probe (archived=0 only): no Arb lock, no DB creation; unreadable = fail-closed True."""
+        try:
+            j = getattr(self, "_incorrect_match_journal", None)
+            if j is not None:
+                return bool(j.has_unarchived())
+            return bool(IncorrectMatchJournal.has_unarchived_at_path(self._incorrect_match_journal_path))
+        except Exception:
+            return True
+
+    # MarkerOrdering compatibility: probe keys on unarchived rows, never incomplete/review state.
+    im_has_pending = im_has_unarchived
+
+    def _imj_read(self, report_id: str | None = None, opp_key: str | None = None) -> dict | None:
+        try:
+            j = self._imj_existing()
+            if j is None:
+                return None
+            return j.get(report_id) if report_id else j.latest_for_key(opp_key or "")
+        except Exception as e:
+            raise IncorrectMatchJournalError(
+                f"incorrect-match journal čítanie zlyhalo pred efektom: {_err_str(e)}") from e
+
+    def _imj_read_episode(self, opp_key: str, episode_since: float) -> dict | None:
+        try:
+            j = self._imj_existing()
+            return None if j is None else j.get_for_episode(opp_key, float(episode_since))
+        except Exception as e:
+            raise IncorrectMatchJournalError(
+                f"incorrect-match journal čítanie zlyhalo pred efektom: {_err_str(e)}") from e
+
+    def _imj_read_attempt(self, attempt_id: str) -> dict | None:
+        try:
+            j = self._imj_existing()
+            return None if j is None else j.get_by_attempt(attempt_id)
+        except Exception as e:
+            raise IncorrectMatchJournalError(
+                f"incorrect-match journal čítanie zlyhalo pred efektom: {_err_str(e)}") from e
+
+    def _im_finish_rows(self, row) -> bool:
+        """Zápis terminálnych riadkov s ORIGINÁLNYM run/meta z journalu.
+        True len pri overenej durable aplikácii: writer True ≠ dôkaz (history.write
+        ovú True aj pri closed-target skip), preto sa terminál číta späť z histórie.
+        Empty finish_rows = archived bez writera."""
+        fr = row.get("finish_rows") or []
+        if not fr:
+            return True
+        if self.history is None and getattr(self, "archive_writer", None) is None:
+            return True
+        out = []
+        for lane_key, opp, run_id, meta in fr:
+            out.append((lane_key, run_id, copy.deepcopy(opp), copy.deepcopy(meta)))
+        sink = self._archive_sink()
+        if sink is None:
+            return True
+        writer = getattr(self, "archive_writer", None)
+        if writer is not None:
+            if isinstance(writer, ArchiveWriter):
+                applied = bool(writer.write(out, batch_id=row.get("archive_batch_id") or row.get("report_id"),
+                                             before_recovery=True))
+            else:
+                applied = bool(writer.write(out, batch_id=row.get("archive_batch_id") or row.get("report_id")))
+        else:
+            applied = sink.write(out)
+            if applied is False:
+                raise OSError("disk_paused: priamy zápis histórie zamietnutý (False), nič sa neuložilo")
+            applied = bool(applied)
+        return bool(applied and self._archive_evidence_matches(row, out))
+
+    def _archive_evidence_matches(self, row, out) -> bool:
+        """Exact durable proof per finish row via ArbHistory.terminal_exists
+        (producer/lane/run/key + exact or persisted-alias since + group/end).
+        No UI search, no interval/active fallback; missing method = False."""
+        hist = getattr(self, "history", None)
+        check = getattr(hist, "terminal_exists", None) if hist is not None else None
+        if not callable(check):
+            return False
+        try:
+            from .arb_history import group_key as _gk
+            for lane_key, run_id, opp, meta in out:
+                since = opp.get("active_since") or opp.get("first_seen")
+                if since is None or opp.get("key") is None:
+                    return False
+                if not check(lane=lane_key, run=run_id, key=opp["key"], since=float(since),
+                             group_key=_gk(opp), end_kind="rejected",
+                             end_cause="operator_incorrect_match"):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _im_result(self, row: dict, *, replayed: bool) -> dict:
+        payload = row.get("payload") or {}
+        override_done = bool(row.get("override_done"))
+        archived = bool(row.get("archived"))
+        review_done = bool(row.get("review_done"))
+        review_error = row.get("review_error")
+        review_pending = not review_done
+        if review_pending and not review_error:
+            review_error = "review_pending"
+        complete = override_done and archived and review_done
+        retryable = not complete and (not archived or bool(row.get("review_retryable", 1)) or not override_done)
+        if not archived:
+            retryable = True
+        return {
+            "ok": bool(complete),
+            "status": "complete" if complete else "partial",
+            "key": row.get("opp_key"),
+            "report_id": row.get("report_id"),
+            "pair_key": row.get("pair_key"),
+            "episode_since": row.get("episode_since"),
+            "fingerprint": row.get("fingerprint"),
+            "override_recorded": override_done,
+            "override_error": row.get("override_error"),
+            "archived": archived,
+            "archive_error": row.get("archive_error"),
+            "review_id": row.get("review_id") if review_done else None,
+            "review_done": review_done,
+            "review_pending": review_pending,
+            "review_error": None if review_done else review_error,
+            "review_retryable": bool(row.get("review_retryable", 1)) if not review_done else False,
+            "replayed": bool(replayed),
+            "retryable": bool(retryable),
+            "native_events": payload.get("native_events") or [],
+        }
+
+    def _im_apply_phase_a(self, row: dict) -> None:
+        """Override + lane invalidation + archive (volať pod _lock+_admitted).
+        compare.closed len pri live inactive prechode; žiadna sieť, žiadna queue IO."""
+        rid = row["report_id"]
+        if not row.get("override_done"):
+            try:
+                store = MatchStore(self.registry_path, panel=True)
+                try:
+                    store.add_override("pair", row["pair_key"], "different",
+                                       author=row.get("author") or "operator", reason=row.get("note") or "")
+                    active = store.active_overrides().get(("pair", row["pair_key"]))
+                finally:
+                    store.close()
+                if not active or active.get("verdict") != "different":
+                    raise RuntimeError("override_not_active_different")
+                self._imj().update_phase(rid, override_done=True, override_error=None)
+                row["override_done"] = 1
+                row["override_error"] = None
+            except Exception as e:
+                err = _err_str(e)
+                log.warning("zápis pair override pre %s zlyhal: %s", row["pair_key"], err, exc_info=True)
+                try:
+                    self._imj().update_phase(rid, override_error=err)
+                except Exception:
+                    pass
+                row["override_done"] = 0
+                row["override_error"] = err
+        live_closed = []
+        for item in (row.get("finish_rows") or []):
+            lane_key, snap = item[0], item[1]
+            lane = self.lanes.get(lane_key)
+            if lane is None:
+                continue
+            cur = lane.opps.get(row["opp_key"])
+            if cur is None or cur.get("state") != "active":
+                continue
+            if row.get("fingerprint") and _opp_fingerprint(cur) != row["fingerprint"]:
+                continue
+            ep_row = _num(row.get("episode_since"))
+            ep_cur = _num(cur.get("active_since")) or _num(cur.get("first_seen"))
+            if ep_row is not None and ep_cur is not None and ep_cur != ep_row:
+                continue
+            cur.update(state="invalid", invalid_at=snap.get("invalid_at") or row.get("reported_at"),
+                       identity_verified=False,
+                       last_seen=max(float(cur.get("last_seen") or 0.0), float(snap.get("last_seen") or row.get("reported_at") or 0.0)),
+                       reason=snap.get("reason"), end_cause=snap.get("end_cause") or "operator_incorrect_match",
+                       end_kind=snap.get("end_kind") or "rejected")
+            lane._active.pop(row["opp_key"], None)
+            if not cur.get("preliminary"):
+                live_closed.append((lane_key, cur))
+        for lane_key, cur in live_closed:
+            with self._stats_lock:
+                self.compare.closed(lane_key, cur)
+        if not row.get("archived"):
+            try:
+                if not self._im_finish_rows(row):
+                    err = "archive_outbox_pending"
+                    try:
+                        self._imj().update_phase(rid, archive_error=err)
+                    except Exception:
+                        pass
+                    row["archived"] = 0
+                    row["archive_error"] = err
+                    return
+                self._imj().update_phase(rid, archived=True, archive_error=None)
+                row["archived"] = 1
+                row["archive_error"] = None
+            except Exception as e:
+                err = _err_str(e)
+                log.warning("archív incorrect-match %s zlyhal: %s", rid, err, exc_info=True)
+                try:
+                    self._imj().update_phase(rid, archive_error=err)
+                except Exception:
+                    pass
+                row["archived"] = 0
+                row["archive_error"] = err
+
+    def _im_review_kwargs(self, row: dict) -> dict:
+        payload = row.get("payload") or {}
+        opp = payload.get("opportunity") or {}
+        events = payload.get("native_events") or []
+        rid = row["report_id"]
+        return dict(category="identity", entity_type="event_match",
+                    bookmaker="+".join(sorted({str(l.get("bookmaker") or "") for l in opp.get("legs") or []})),
+                    source="inspector_incorrect_match",
+                    sport=str((opp.get("event") or {}).get("sport") or ""),
+                    competition=str((opp.get("event") or {}).get("league") or ""),
+                    native_identifiers={"opportunity_key": row["opp_key"], "pair_key": row["pair_key"],
+                                       "report_id": rid, "market": opp.get("market"), "events": events},
+                    raw_labels={"event": f"{(opp.get('event') or {}).get('home', '')} vs {(opp.get('event') or {}).get('away', '')}".strip(),
+                                "market": opp.get("label") or opp.get("market"),
+                                "legs": [f"{e['bookmaker']}: {e['home']} vs {e['away']} ({e['competition']})" for e in events]},
+                    reason=f"operator_incorrect_match: {row.get('note') or ''}",
+                    existing_evidence={"match_confidence": opp.get("match_confidence"),
+                                       "identity_verified": opp.get("identity_verified"),
+                                       "settlement": opp.get("settlement"), "profit": opp.get("profit"),
+                                       "override_recorded": bool(row.get("override_done")),
+                                       "operator_reason": row.get("note") or ""},
+                    fixture_example={"opportunity": opp, "native_events": events,
+                                     "reported_at": row.get("reported_at"), "report_id": rid},
+                    impact_score=95.0, dedup_key=f"incorrect_match_report|{rid}", now=row.get("reported_at"))
+
+    def _im_record_review(self, row: dict, review_rec, review_exc) -> None:
+        """Persist outcome of an unlocked review submit (short journal write only)."""
+        rid = row["report_id"]
+        review_id = review_rec.get("proposal_id") if isinstance(review_rec, dict) else None
+        if review_exc is None and not review_id:
+            review_exc = RuntimeError("review_queue_submit_no_proposal_id")
+        if review_exc is None:
+            try:
+                self._imj().update_phase(rid, review_done=True, review_id=review_id,
+                                         review_error=None, review_retryable=False)
+                row["review_done"] = 1
+                row["review_id"] = review_id
+                row["review_error"] = None
+                row["review_retryable"] = 0
+                return
+            except Exception as e:
+                review_exc = e
+        err = _err_str(review_exc)
+        retryable = _im_retryable(review_exc)
+        log.warning("zápis do Review Queue zlyhal (%s): %s", rid, err, exc_info=True)
+        try:
+            self._imj().update_phase(rid, review_error=err, review_retryable=retryable, review_claimed=False)
+        except Exception:
+            pass
+        row["review_error"] = err
+        row["review_retryable"] = 1 if retryable else 0
+        row["review_claimed"] = 0
+
+    def _im_drive(self, report_id: str, *, replayed: bool) -> dict:
+        """Replay/driver by report id. Phase A (override/lane/archive) runs atomically
+        under _lock+admission (hierarchy Arb→writer); the review submit runs with NO
+        Arb/writer lock held (queue IO may block on its DB), then only the journal
+        receipt is persisted. Never raises for handled partial phases."""
+        cur = self._imj_read(report_id=report_id)
+        if cur is None:
+            raise KeyError("report_not_found")
+        if not (cur.get("override_done") and cur.get("archived")):
+            with self._lock, self._admitted("nahlásenie incorrect-match"):
+                cur = self._imj_read(report_id=report_id) or cur
+                if not (cur.get("override_done") and cur.get("archived")):
+                    self._im_apply_phase_a(cur)
+        if cur.get("review_done"):
+            return self._im_result(cur, replayed=replayed)
+        if not cur.get("archived"):
+            return self._im_result(cur, replayed=replayed)
+        if self.review_queue is None:
+            err = "review_queue_unavailable"
+            try:
+                self._imj().update_phase(report_id, review_error=err, review_retryable=True)
+            except Exception:
+                pass
+            cur["review_error"] = err
+            cur["review_retryable"] = 1
+            return self._im_result(cur, replayed=replayed)
+        # Claim before submit: a concurrent tick-drain must not re-enter the same
+        # blocked submit; another drive seeing review_claimed=1 skips this row.
+        if not cur.get("review_claimed"):
+            try:
+                self._imj().update_phase(report_id, review_claimed=True)
+                cur["review_claimed"] = 1
+            except Exception:
+                pass
+        kwargs = self._im_review_kwargs(cur)
+        # once=True ONLY here: dedup_key is the per-report receipt; a retry after a
+        # lost ACK returns the original row without bumping observation_count.
+        try:
+            review_rec = self.review_queue.submit(once=True, **kwargs)
+            review_exc = None
+        except Exception as e:
+            review_rec = None
+            review_exc = e
+        self._im_record_review(cur, review_rec, review_exc)
+        return self._im_result(cur, replayed=replayed)
+
+    def _im_drain_pending(self) -> None:
+        """Drive every incomplete journal row. Serialized by a non-blocking drain
+        lock (start/manual/replay-thread may call concurrently); never raises to
+        the caller. A RAM-blocked row stops only itself, not later rows."""
+        lock = getattr(self, "_imj_drain_lock", None)
+        if lock is None:
+            lock = self._imj_drain_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            j = self._imj_existing()
+            if j is None:
+                return
+            try:
+                writer = getattr(self, "archive_writer", None)
+                held = bool(getattr(writer, "recovery_held", False)) if writer is not None else False
+                # Startup gate: unarchived intents first — 50 review-only/claimed
+                # rows must never starve the terminal holding recovery.
+                if held:
+                    rows = j.list_unarchived(limit=50)
+                    seen = {r["report_id"] for r in rows}
+                    rows += [r for r in j.list_incomplete(limit=50) if r["report_id"] not in seen]
+                else:
+                    rows = j.list_incomplete(limit=50)
+            except Exception:
+                log.warning("drain incorrect-match journal: zoznam zlyhal", exc_info=True)
+                return
+            for row in rows:
+                try:
+                    if row.get("review_claimed") and row.get("archived") and not row.get("review_done"):
+                        continue  # review in flight in another drive; tick must not re-enter
+                    if not (row.get("override_done") and row.get("archived")):
+                        try:
+                            with self._lock, self._admitted("nahlásenie incorrect-match"):
+                                cur = j.get(row["report_id"]) or row
+                                if not (cur.get("override_done") and cur.get("archived")):
+                                    self._im_apply_phase_a(cur)
+                        except ArchiveMutationBlocked:
+                            log.debug("drain incorrect-match %s: archív v RAM, preskakujem", row.get("report_id"))
+                            continue
+                    self._im_drive(row["report_id"], replayed=True)
+                except Exception:
+                    log.warning("drain incorrect-match journal %s zlyhal", row.get("report_id"), exc_info=True)
+        finally:
+            lock.release()
+
+    def report_incorrect_match(self, opp_key: str, *, author: str = "operator", reason: str = "",
+                              report_id: str | None = None, episode_since: float | None = None,
+                              attempt_id: str | None = None) -> dict:
         """Operátorská akcia 'Incorrect match' priamo z príležitosti v Inspectore.
 
         Zachová presnú príležitosť aj natívne eventy, zapíše trvalé zamietnutie páru (`override`
         `scope='pair', verdict='different'`) bez narušenia nesúvisiacich mapovaní, zaradí prípad
         do Review Queue a okamžite zneplatní aktívnu príležitosť v Inspectore.
+        Poradie: durable journal intent (pred banom) → override → _finish archivácia
+        (pred queue) → review submit. Replay z journalu je nezávislý od lane.
         """
         now = self._clock()
+        # Explicitné report_id: replay/drive presne toho reportu.
+        if report_id:
+            row0 = self._imj_read(report_id=report_id)
+            if row0 is None:
+                raise KeyError("report_not_found")
+            if row0.get("opp_key") not in (None, opp_key):
+                raise KeyError("report_not_found")
+            if episode_since is not None and row0.get("episode_since") is not None \
+                    and float(episode_since) != float(row0["episode_since"]):
+                raise ValueError("episode_mismatch")
+            return self._im_drive(report_id, replayed=True)
+        if attempt_id:
+            row_a = self._imj_read_attempt(attempt_id)
+            if row_a is not None:
+                if row_a.get("opp_key") not in (None, opp_key):
+                    raise ValueError("episode_mismatch")
+                if episode_since is not None and row_a.get("episode_since") is not None \
+                        and float(episode_since) != float(row_a["episode_since"]):
+                    raise ValueError("episode_mismatch")
+                if report_id and row_a.get("report_id") != report_id:
+                    raise ValueError("episode_mismatch")
+                return self._im_drive(row_a["report_id"], replayed=True)
+        # Episode-bound retry bez report_id: presný journal riadok epizódy.
+        if episode_since is not None:
+            row_e = self._imj_read_episode(opp_key, float(episode_since))
+            if row_e is not None:
+                return self._im_drive(row_e["report_id"], replayed=True)
         with self._lock:
             opp = None
             for lane in self.lanes.values():
@@ -2028,8 +2456,16 @@ class ArbSearch:
                     opp = dict(lane.opps[opp_key], legs=[dict(l) for l in lane.opps[opp_key]["legs"]])
                     break
         if opp is None:
+            if episode_since is not None:
+                raise KeyError("opportunity_not_found")
+            row0 = self._imj_read(opp_key=opp_key)
+            if row0 is not None and not (row0.get("override_done") and row0.get("archived") and row0.get("review_done")):
+                return self._im_drive(row0["report_id"], replayed=True)
             raise KeyError("opportunity_not_found")
-
+        if episode_since is not None:
+            _live_ep = _num(opp.get("active_since")) or _num(opp.get("first_seen"))
+            if _live_ep is not None and float(episode_since) != float(_live_ep):
+                raise ValueError("episode_mismatch")
         native_events = []
         event_ids: list[str] = []
         for leg in opp["legs"]:
@@ -2040,116 +2476,76 @@ class ArbSearch:
             if eid:
                 event_ids.append(eid)
             native_events.append({
-                "bookmaker": bk,
-                "source": src,
-                "native_event_id": fid,
-                "event_id": eid,
+                "bookmaker": bk, "source": src, "native_event_id": fid, "event_id": eid,
                 "home": fx.home if fx else opp["event"].get("home"),
                 "away": fx.away if fx else opp["event"].get("away"),
                 "competition": fx.competition if fx else opp["event"].get("league"),
                 "sport": fx.sport if fx else opp["event"].get("sport"),
                 "start_at": fx.start if fx else opp["event"].get("start"),
-                "market_id": mid,
-                "selection_id": leg.get("selection_id"),
-                "market_name": leg.get("market_name"),
-                "selection_name": leg.get("selection_name"),
-                "price": leg.get("price"),
-                "updated": leg.get("updated"),
+                "market_id": mid, "selection_id": leg.get("selection_id"),
+                "market_name": leg.get("market_name"), "selection_name": leg.get("selection_name"),
+                "price": leg.get("price"), "updated": leg.get("updated"),
                 "refs": dict(fx.refs) if (fx and fx.refs) else {},
             })
-
         unique_eids = sorted(set(event_ids))
         if len(unique_eids) < 2:
             raise ValueError("insufficient_native_events")
         pair_key = "|".join(unique_eids)
         note = (reason or "").strip() or "operator_incorrect_match"
-
-        # Atómová admission: pomalé hub lookupy sú nad týmto bodom; efektová
-        # časť (override/queue/invalidation/_finish) beží pod _lock→writer guardom.
+        ep_snap = _num(opp.get("active_since")) or _num(opp.get("first_seen"))
+        fingerprint = _opp_fingerprint(opp)
+        rid = "imr_" + hashlib.sha256(f"{opp_key}|{ep_snap}|{fingerprint}".encode()).hexdigest()[:20]
+        author = author or "operator"
+        # Snapshot finish riadkov vopred (pod _lock, pred lookupmi sa nezmení).
+        def _inv(snap):
+            snap.update(state="invalid", invalid_at=now, identity_verified=False,
+                        last_seen=max(float(snap.get("last_seen") or 0.0), float(now)),
+                        reason=f"operator_incorrect_match: {note}",
+                        end_cause="operator_incorrect_match", end_kind="rejected")
+            return snap
+        with self._lock:
+            finish_rows = []
+            run_id = self.compare.run["id"] if self.compare.run else "-"
+            for lkey, lane in self.lanes.items():
+                r = lane.opps.get(opp_key)
+                if r is not None and r.get("state") == "active":
+                    meta = self._meta(lane, lane.last_input)
+                    if meta.get("profile") is None:
+                        meta["profile"] = {"name": None, "version": None, "digest": None}
+                    finish_rows.append([lkey, _inv(copy.deepcopy(r)), run_id, copy.deepcopy(meta)])
+            if not finish_rows:
+                lane0 = self.lanes.get("A")
+                meta0 = (self._meta(lane0, lane0.last_input) if lane0 is not None
+                         else {"lane": "A", "profile": {"name": None, "version": None, "digest": None},
+                               "config_revision": None, "input": {"seq": None, "digest": None}})
+                if meta0.get("profile") is None:
+                    meta0["profile"] = {"name": None, "version": None, "digest": None}
+                finish_rows = [["A", _inv(copy.deepcopy(opp)), run_id, meta0]]
+        payload = {"opportunity": opp, "native_events": native_events}
+        new_row = {"report_id": rid, "opp_key": opp_key, "episode_since": ep_snap,
+                   "fingerprint": fingerprint, "pair_key": pair_key, "author": author,
+                   "note": note, "reported_at": now, "created_at": now, "updated_at": now,
+                   "payload": payload, "finish_rows": finish_rows,
+                   "archive_batch_id": "im-" + rid, "attempt_id": attempt_id}
         with self._lock, self._admitted("nahlásenie incorrect-match"):
-            # Re-fence: príležitosť sa počas lookupov nesmie vymeniť/zaniknúť —
-            # inak by override/queue zaznamenali už neplatný pár.
             cur_opp = None
             for lane in self.lanes.values():
                 if opp_key in lane.opps:
                     cur_opp = lane.opps[opp_key]
                     break
-            _ep_snap = _num(opp.get("active_since")) or _num(opp.get("first_seen"))
             _ep_cur = _num(cur_opp.get("active_since")) if cur_opp is not None else None
             _ep_cur = _ep_cur or (_num(cur_opp.get("first_seen")) if cur_opp is not None else None)
-            if (cur_opp is None or _opp_fingerprint(cur_opp) != _opp_fingerprint(opp)
-                    or (_ep_snap is not None and _ep_cur is not None and _ep_cur != _ep_snap)):
+            if (cur_opp is None or _opp_fingerprint(cur_opp) != fingerprint
+                    or (ep_snap is not None and _ep_cur is not None and _ep_cur != ep_snap)):
                 raise KeyError("opportunity_not_found")
-            # 1. Trvalé zamietnutie iba tohto konkrétneho páru
-            override_recorded = False
             try:
-                store = MatchStore(self.registry_path, panel=True)
-                try:
-                    store.add_override("pair", pair_key, "different", author=author, reason=note)
-                    override_recorded = True
-                finally:
-                    store.close()
-            except Exception:
-                log.warning("zápis pair override pre %s zlyhal", pair_key, exc_info=True)
-            # 2. Záznam do jednotnej Review Queue pre audit a XLSX pracovný tok
-            review_id = None
-            if self.review_queue is not None:
-                rec = self.review_queue.submit(
-                    category="identity",
-                    entity_type="event_match",
-                    bookmaker="+".join(sorted({str(l.get("bookmaker") or "") for l in opp["legs"]})),
-                    source="inspector_incorrect_match",
-                    sport=str(opp["event"].get("sport") or ""),
-                    competition=str(opp["event"].get("league") or ""),
-                    native_identifiers={
-                        "opportunity_key": opp_key,
-                        "pair_key": pair_key,
-                        "market": opp.get("market"),
-                        "events": native_events,
-                    },
-                    raw_labels={
-                        "event": f"{opp['event'].get('home', '')} vs {opp['event'].get('away', '')}".strip(),
-                        "market": opp.get("label") or opp.get("market"),
-                        "legs": [
-                            f"{e['bookmaker']}: {e['home']} vs {e['away']} ({e['competition']})"
-                            for e in native_events
-                        ],
-                    },
-                    reason=f"operator_incorrect_match: {note}",
-                    existing_evidence={
-                        "match_confidence": opp.get("match_confidence"),
-                        "identity_verified": opp.get("identity_verified"),
-                        "settlement": opp.get("settlement"),
-                        "profit": opp.get("profit"),
-                        "override_recorded": override_recorded,
-                        "operator_reason": note,
-                    },
-                    fixture_example={"opportunity": opp, "native_events": native_events, "reported_at": now},
-                    impact_score=95.0,
-                    dedup_key=f"incorrect_match|{pair_key}",
-                    now=now,
-                )
-                review_id = rec.get("proposal_id") if isinstance(rec, dict) else None
-            # 3. Okamžité zneplatnenie príležitosti v aktívnych dráhach Inspectora
-            changes = []
-            for lkey, lane in self.lanes.items():
-                row = lane.opps.get(opp_key)
-                if row is not None and row.get("state") == "active":
-                    row.update(state="invalid", invalid_at=now, identity_verified=False, last_seen=max(float(row.get("last_seen") or 0.0), float(now)),
-                               reason=f"operator_incorrect_match: {note}",
-                               end_cause="operator_incorrect_match", end_kind="rejected")
-                    lane._active.pop(opp_key, None)
-                    changes.append((lkey, row))
-            self._finish(changes, None)
+                row = self._imj().create(new_row)
+            except Exception as e:
+                raise IncorrectMatchJournalError(
+                    f"incorrect-match journal intent zlyhal pred efektom: {_err_str(e)}") from e
+            created_rid = row["report_id"]
+        return self._im_drive(created_rid, replayed=False)
 
-        return {
-            "ok": True,
-            "key": opp_key,
-            "pair_key": pair_key,
-            "override_recorded": override_recorded,
-            "review_id": review_id,
-            "native_events": native_events,
-        }
     def _why(self, opp: dict, now: float) -> str:
         """Prečo predtým platná príležitosť zmizla – podľa aktuálneho stavu nôh v store a trackeri."""
         for leg in opp["legs"]:

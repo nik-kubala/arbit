@@ -958,6 +958,239 @@ def test_pending_health_unknown_with_ram_and_quarantine() -> None:
             assert h["counts_known"] is True and h["quarantined"] == 0 and h["pending"] == 0, h
             w.close()
 
+def test_gate_write_before_recovery_ordering() -> None:
+    """Gated writer (pending intent): terminál cez write(before_recovery=True)
+    je prvý a jediný v sekvencii — žiadny marker pred ním ani za ním; po
+    release_recovery ďalší flush naplánuje marker až ZA terminál."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, os.path.join(tmp, "pending.sqlite3"), clock=_Clock())
+        w.hold_recovery()
+        try:
+            assert w.write([("A", "run1", _rec(state="invalid", last=200.0), META)], before_recovery=True) is True
+            assert _kinds(hist) == ["write"], hist.applied
+            assert hist.recovered_count == 0
+            assert w.flush() is True                         # gated: marker sa ani neregistruje, fronta prázdna
+            assert hist.recovered_count == 0
+            w.release_recovery()
+            assert w.flush() is True
+            assert _kinds(hist) == ["write", "recover"], hist.applied
+            assert w.flush() is True and hist.recovered_count == 1   # marker len raz (idempotent)
+        finally:
+            w.close()
+
+
+def test_gate_skips_preexisting_marker_row() -> None:
+    """Starý pending súbor s markerom PRED terminálom (crash po auto-enqueue):
+    gated drain marker preskočí, terminál aplikuje prvý; po release marker
+    dobehne v pôvodnej sekvencii (queue nie je prázdna dovtedy)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        pending = os.path.join(tmp, "pending.sqlite3")
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        hist.fail = True
+        assert w.write([("A", "run1", _rec(), META)]) is False   # marker + write v pending
+        con = sqlite3.connect(pending)
+        assert [k for (k,) in con.execute("SELECT kind FROM archive_pending ORDER BY seq")] == ["recover", "write"]
+        con.close()
+        w.hold_recovery()
+        hist.fail = False
+        try:
+            assert w.flush() is True                          # drenáž dobehla (skip nie je blokovanie)
+            assert _kinds(hist) == ["write"], hist.applied    # terminál pred markerom
+            assert hist.recovered_count == 0
+            assert w.pending_count() == 2                     # prior marker + startup marker ostávajú pending
+            w.release_recovery()
+            assert w.flush() is True
+            assert _kinds(hist) == ["write", "recover", "recover"], hist.applied   # oba markery v sekvencii
+            assert hist.recovered_count == 2
+        finally:
+            w.close()
+
+
+def test_gate_unavailable_destination_retry_and_restart() -> None:
+    """Nedostupná história: gated terminál ostáva v pending (False), marker sa
+    nikdy neuloží; po obnovení + release sa replayne terminál a až potom
+    marker, aj po reálnom reštarte writera nad tým istým súborom."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        pending = os.path.join(tmp, "pending.sqlite3")
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        w.hold_recovery()
+        hist.fail = True
+        try:
+            assert w.write([("A", "run1", _rec(state="invalid", last=200.0), META)],
+                           batch_id="term-1", before_recovery=True) is False
+            assert hist.applied == [] and w.pending_count() == 2   # startup marker + terminál, žiadny applied
+        finally:
+            hist.fail = False
+        # Reštart pred release: nový writer nad tým istým pending súborom,
+        # gated flush aplikuje terminál, marker ešte nie.
+        w.close()
+        w2 = ArchiveWriter(hist, pending, clock=_Clock())
+        w2.hold_recovery()
+        try:
+            assert w2.flush() is True
+            assert _kinds(hist) == ["write"], hist.applied
+            assert w2.write([("A", "run1", _rec(state="invalid", last=200.0), META)],
+                            batch_id="term-1", before_recovery=True) is True   # receipt idempotent
+            assert _kinds(hist) == ["write"], hist.applied   # žiadna duplicitná aplikácia
+            w2.release_recovery()
+            assert w2.flush() is True
+            assert _kinds(hist) == ["write", "recover", "recover"], hist.applied
+            assert w2.flush() is True and hist.recovered_count == 2
+        finally:
+            w2.close()
+
+
+def test_startup_helper_ordering_real_files() -> None:
+    """Skutočný startup helper + skutočné SQLite súbory (história + journal):
+    intent-only crash → terminál (invalid) pred interrupted recovery;
+    review-pending riadok recovery neblokuje; bez pending intentu recovery
+    prebehne normálne (graceful path unchanged)."""
+    from .__main__ import _startup_archive_replay
+    from .arb_history import ArbHistory
+    from .incorrect_match_journal import IncorrectMatchJournal
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "arb_history.sqlite3")
+        pending = os.path.join(tmp, "inspector-arb-pending.sqlite3")
+        journal_path = os.path.join(tmp, "registry.sqlite3.incorrect-match-journal.sqlite3")
+        clock = _Clock()
+        h1 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        assert h1.write([("A", "run1", _rec(), META)], batch_id="seed-1") is True
+        h1.close()
+        term = {**_rec(state="invalid", last=200.0), "reason": "operator rejected"}
+        journal = IncorrectMatchJournal(journal_path)
+        journal.create({"report_id": "rep1", "opp_key": "ver:k1", "episode_since": 100.0,
+                        "fingerprint": None, "pair_key": "pair1", "author": "op", "note": "test",
+                        "reported_at": 200.0, "created_at": 200.0, "updated_at": 200.0,
+                        "payload": {}, "finish_rows": [["A", term, "run1", META]],
+                        "archive_batch_id": "term-1"})
+        journal.create({"report_id": "rep2-review-pending", "opp_key": "ver:other", "episode_since": 100.0,
+                        "fingerprint": None, "pair_key": "pair2", "author": "op", "note": "test",
+                        "reported_at": 200.0, "created_at": 200.0, "updated_at": 200.0,
+                        "payload": {}, "finish_rows": [], "archive_batch_id": "term-2"})
+        journal.update_phase("rep2-review-pending", archived=True)
+
+        h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w = ArchiveWriter(h2, pending, clock=clock)
+        calls = []
+
+        def fake_drain():
+            calls.append("drain")
+
+        try:
+            _startup_archive_replay(w, journal_path, fake_drain)
+            assert calls == ["drain"]
+            state = h2._con.execute("SELECT state FROM episodes WHERE key='ver:k1'").fetchone()[0]
+            assert state == "active", state   # terminál ešte nedorazil → recovery nesmie uzavrieť ako interrupted
+            assert w.pending_count() == 1 and not w.health()["recovered"]   # len odložený startup marker
+            # Replay terminálu (ako _im_drive po štarte) + ďalší startup pass:
+            assert w.write([("A", "run1", term, META)], batch_id="term-1", before_recovery=True) is True
+            journal.update_phase("rep1", archived=True)
+            _startup_archive_replay(w, journal_path, fake_drain)
+            assert calls == ["drain", "drain"]
+            state = h2._con.execute("SELECT state FROM episodes WHERE key='ver:k1'").fetchone()[0]
+            assert state == "invalid", state                    # operátorovo rejected, nie interrupted
+            assert h2._recovered is True
+        finally:
+            w.close(); h2.close()
+        # Graceful restart bez pending intentu: recovery normálne.
+        h3 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w3 = ArchiveWriter(h3, pending, clock=clock)
+        try:
+            _startup_archive_replay(w3, journal_path, lambda: None)
+            assert h3._recovered is True
+        finally:
+            w3.close(); h3.close()
+
+
+def test_gate_new_write_queues_until_marker() -> None:
+    """Bug 1 (deterministické preloženie): gated writer + nový obyčajný zápis
+    (worker tick počas startup gate) — zápis sa len zaradí (False), marker MUSÍ
+    prebehnúť pred ním aj po release. Prior zápis (pred gate) ide pred markerom."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        pending = os.path.join(tmp, "pending.sqlite3")
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        hist.fail = True
+        assert w.write([("A", "run1", _rec(key="ver:prior"), META)]) is False   # prior proces
+        hist.fail = False
+        w.hold_recovery()
+        try:
+            assert w.write([("A", "run1", _rec(key="ver:new"), META)]) is False      # nový: fail-closed queue
+            assert _kinds(hist) == ["write"], hist.applied                         # prior (pred gate) hneď, nový nie
+            assert w.flush() is True
+            assert _kinds(hist) == ["write"], hist.applied                         # len prior pred markerom
+            assert hist.applied[0][1][0][2]["key"] == "ver:prior"
+            assert hist.recovered_count == 0
+            w.release_recovery()
+            assert w.flush() is True
+            assert _kinds(hist) == ["write", "recover", "recover", "write"], hist.applied    # markery pred novým
+            keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+            assert keys == ["ver:prior", "ver:new"]
+        finally:
+            w.close()
+
+
+def test_gate_many_deferred_markers_no_starvation() -> None:
+    """Bug 2 (deterministické preloženie): >=8 odložených recover riadkov na
+    čele fronty nesmie vyhladovať terminál za nimi — po gate-apply prechádza
+    cursor drenáž celú frontu bez ohľadu na LIMIT."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = FakeHistory()
+        pending = os.path.join(tmp, "pending.sqlite3")
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        con = sqlite3.connect(pending)
+        for i in range(10):
+            con.execute("INSERT INTO archive_pending (op_id, kind, payload, created_at) VALUES (?,?,?,?)",
+                        (f"mk{i}", "recover", '{"at": 1.0}', 1.0))
+        con.commit(); con.close()
+        w.hold_recovery()
+        try:
+            assert w.write([("A", "run1", _rec(state="invalid", last=200.0), META)],
+                           batch_id="term-x", before_recovery=True) is True   # terminál prebehol
+            assert _kinds(hist) == ["write"], hist.applied
+            assert w.pending_count() == 11                                     # 10 markerov + startup marker
+            w.release_recovery()
+            assert w.flush() is False                                  # LIMIT 8: len časť markerov
+            assert w.flush() is True
+            assert hist.recovered_count == 11
+        finally:
+            w.close()
+
+
+def test_startup_probe_review_only_no_redrain() -> None:
+    """Review-only pending (archived=1): startup helper uvoľní gate a volá
+    drain len raz — ďalší startup pass pri uvoľnenej gate journal znovu
+    nedrenážuje (žiadny 5 s busy-retry šum); recovery prebehne normálne."""
+    from .__main__ import _startup_archive_replay
+    from .arb_history import ArbHistory
+    from .incorrect_match_journal import IncorrectMatchJournal
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "arb_history.sqlite3")
+        pending = os.path.join(tmp, "inspector-arb-pending.sqlite3")
+        journal_path = os.path.join(tmp, "registry.sqlite3.incorrect-match-journal.sqlite3")
+        clock = _Clock()
+        h = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        assert h.write([("A", "run1", _rec(), META)], batch_id="seed-1") is True
+        h.close()
+        journal = IncorrectMatchJournal(journal_path)
+        journal.create({"report_id": "rev-only", "opp_key": "ver:k1", "episode_since": 100.0,
+                        "fingerprint": None, "pair_key": "pair1", "author": "op", "note": "test",
+                        "reported_at": 200.0, "created_at": 200.0, "updated_at": 200.0,
+                        "payload": {}, "finish_rows": [], "archive_batch_id": "term-r"})
+        journal.update_phase("rev-only", archived=True)   # review stále pending
+        h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w = ArchiveWriter(h2, pending, clock=clock)
+        calls = []
+        try:
+            _startup_archive_replay(w, journal_path, lambda: calls.append(1))
+            assert calls == [1] and w.recovery_held is False and h2._recovered is True
+            _startup_archive_replay(w, journal_path, lambda: calls.append(1))
+            assert calls == [1]                       # gate uvoľnená → žiadny re-drain
+        finally:
+            w.close(); h2.close()
 
 def run() -> None:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

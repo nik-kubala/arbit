@@ -165,9 +165,43 @@ ani do fronty, **nereštartujte Inspector**: neuložené zmeny v pamäti neprež
 Inspector vtedy pozastaví nové hľadanie, ale už prijaté zmeny ponechá vo fronte a ďalej skúša zápis.
 Kým sú zmeny iba v pamäti, odmietne aj úpravu profilov, porovnania či nahlásenie nesprávneho páru.
 Po odmietnutí sa profil ani fronta na kontrolu nezmenia; akciu zopakujte po obnove zápisu.
-To neplatí pre poruchu **po prijatí** hlásenia: ak je Review Queue zamknutá, zápis čaká
-do 5 s na SQLite zámok a zákaz páru už môže byť uložený bez položky na kontrolu.
-Po uvoľnení fronty zopakujte hlásenie. Počas zápisu čakajú aj zmeny stavu a zápisy archívu.
+To neplatí pre poruchu **po prijatí** hlásenia: pôvodné hlásenie (presná príležitosť, natívne
+eventy, epizóda a odtlačok) sa najprv trvalo uloží do journalu
+(`<registry>.incorrect-match-journal.sqlite3`, WAL, `synchronous=FULL`), až potom prebehne
+zákaz páru a terminálny zápis histórie; Review Queue je posledný krok. Ak Review Queue zlyhá
+(napr. je zamknutá), zákaz a archív nie sú stratené: hlásenie je v journale čiastočné
+(`status=partial`). Karta Arbitráž vtedy ponúkne bezpečné znovuposlanie toho istého kľúča —
+server ho deterministicky prehrá z journalu (rovnaký `report_id`/`review_id`, bez druhého
+zákazu, bez druhého review riadku, bez invalidácie nástupnickej epizódy) aj po prune dráhy
+alebo reštarte Inspectora. Po úspešnom nakopnutí fronty hlásenie zopakujte; odpoveď je `200`
+len pri `status=complete`, inak `503` (retryable) alebo `502` (nerecoverable). Bežné čítanie
+stavu (`GET /api/arb`) samo nenahlasuje ani neprepisuje terminál: POST incorrect-match nevracia
+`state`, takže nevynucuje revalidáciu aktívnych riadkov ako vedľajší efekt.
+Ak proces spadne po uložení intentu, ale pred terminálnym zápisom histórie,
+pri štarte sa najprv prehrá terminál originálnej transakcie a až potom
+generický interrupted recovery marker (`ArchiveWriter` gate + probe
+`has_unarchived`; chyba probe = fail-closed). Review-pending riadok
+(archív už zapísaný) recovery neblokuje. Gate pri štarte okamžite zaregistruje
+marker za riadky predošlého procesu; kým drží, aplikujú sa len tie a terminály
+originálnej transakcie — nové zápisy len čakajú vo fronte za markerom. Po
+uvoľnení gate sa journal už znovu nedrenážuje (žiadny busy-retry šum) a
+periodický replay len flushuje frontu; terminál ostáva v pending fronte aj
+pri dočasne nedostupnej histórii a operátorovo `rejected` nikdy neprepíše
+generické `interrupted`.
+Lokálny pending token v prehliadači (`localStorage`, len `{key, report_id, episode_since,
+attempt_id, label, since}` — bez natívnych eventov ani snímky príležitosti) sa uloží
+**pred prvým odoslaním** a prežije refresh, prune karty aj stratenú odpoveď: viaže retry
+na presnú epizódu (`episode_since` z karty + stabilné `attempt_id` zo zadania operátora).
+Server preposiela obe hodnoty do journalu; retry bez `report_id` ide cez
+`(key, episode_since)`/`attempt_id` lookup na pôvodný riadok — nikdy nevytvorí nový report
+pre nástupcu a nikdy neklesne na naked-key. Token sa odstráni podľa `attempt_id` až pri
+potvrdenom `200 complete` (aj keď odpoveď dodá nový `report_id`); `404` (riadok pre daný
+attempt/epizódu neexistuje) ho odstráni ako bez-efektny, zatiaľ čo `409` na replayi token
+**zachová** (journal mohol vzniknúť, dokázanie neprítomnosti riadka nemožno predpokladať).
+`episode_since <= 0`, nečíselná/bool/nefinite hodnota je na serveri `400` — nikdy tichý
+fallback na naked key. Samotná periodická aktualizácia UI (`GET /api/arb`) nikdy
+nedokončuje ani nemaže pending hlásenie — dokončenie potvrdzuje len odpoveď POSTu.
+Počas zápisu čakajú aj zmeny stavu a zápisy archívu.
 Obnovte právo zápisu alebo voľné miesto. Po uložení zmien môžete hľadanie znova spustiť.
 Riadne ukončenie čaká na presun zmien z pamäte na disk; vynútené ukončenie túto ochranu obíde.
 Pri zálohe alebo návrate na staršie vydanie zachovajte aj túto SQLite databázu s čakajúcimi zápismi;

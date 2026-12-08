@@ -92,6 +92,10 @@ class ArchiveWriter:
         self._closed = False
         self._ram: dict = {}                          # op_id -> (kind, serialized_payload), poradie vloženia = FIFO
         self._marker_registered = False
+        self._recovery_held = False                    # startup gate (pozri hold_recovery)
+        self._gate_seq = 0                             # seq maximá pri gate: prior rady ≤ gate_seq
+        self._gate_ram: frozenset = frozenset()         # op_ids prítomné v RAM pri gate (prior proces)
+        self._before_recovery: set = set()              # op_ids terminálov originálnej transakcie (za gate)
         self._recovered = False
         self.errors = 0
         self.last_error: str | None = None
@@ -259,7 +263,7 @@ class ArchiveWriter:
             if (self._quarantined or self._ram or self._lock_error
                     or self._quarantined is None):
                 status = "failed"       # karanténa/RAM-only/neoverená karanténa/vlastníctvo neisté
-            elif pending is None or paused or pending or self._db_error or getattr(self.history, "disk_paused", False):
+            elif pending is None or paused or pending or self._recovery_held or self._db_error or getattr(self.history, "disk_paused", False):
                 status = "degraded"     # neznáme (None) ≠ 0; rezerva potvrdená čítaním FS
             else:
                 status = "ok"
@@ -272,17 +276,19 @@ class ArchiveWriter:
                     "quarantined": self._quarantined, "durable": durable,
                     "degraded": status != "ok", "last_error": self.last_error,
                     "errors": self.errors, "recovered": self._recovered,
-                    "closed": self._closed, "lock_error": self._lock_error,
+                    "closed": self._closed, "lock_error": self._lock_error, "recovery_held": self._recovery_held,
                     "lock_owned": self._lock_fd is not None,
                     "written": getattr(self.history, "written", None),
                     "skipped": getattr(self.history, "skipped", None)}
 
     # -- verejné API ---------------------------------------------------------
-    def write(self, rows, *, batch_id=None) -> bool:
-        """Drop-in voči `ArbHistory.write`. True = aplikované teraz; False = v outboute."""
+    def write(self, rows, *, batch_id=None, before_recovery: bool = False) -> bool:
+        """Drop-in voči `ArbHistory.write`. True = aplikované teraz; False = v outboute.
+        `before_recovery=True`: terminál originálnej transakcie — nikdy sám
+        neregistruje marker a v gated drenáži môže predbehnúť čakaný marker."""
         if not rows:
             return False
-        return self._submit(batch_id or uuid.uuid4().hex, "write", rows)
+        return self._submit(batch_id or uuid.uuid4().hex, "write", rows, before_recovery=before_recovery)
 
     def record(self, producer: str, lane: str, run: str, rec: dict, meta: dict | None = None) -> bool:
         return self._submit(uuid.uuid4().hex, "write", [(lane, run, rec, meta)])
@@ -297,6 +303,45 @@ class ArchiveWriter:
             self._ensure_open()
             self._ensure_marker_locked()
             return self._drain_locked()
+
+    def hold_recovery(self) -> None:
+        """Startup-only gate: OKAMŽITE zaregistruje recovery marker (sekvencia
+        hneď za prior riadkami predošlého procesu) a snapshotne prior hranicu
+        (max DB seq + RAM op_ids). Kým gate drží: drain aplikuje len prior
+        riadky (≤ hranica; obnoviteľné RAM) a `before_recovery` terminály;
+        VŠETKY `recover` riadky a post-gate obyčajné zápisy ostávajú pending
+        (nové admissions fail-closed do fronty, nikdy pred korektným markerom).
+        Volá `__main__` PRED akýmkoľvek drenážou; uvoľní až keď journal probe
+        nepotvrdí nearchivovaný intent (review stage gate nedrží)."""
+        with self._lock:
+            self._ensure_open()
+            if self._recovery_held:
+                return
+            max_seq = 0
+            if self._con is not None:
+                try:
+                    r = self._con.execute("SELECT COALESCE(MAX(seq),0) FROM archive_pending").fetchone()
+                    max_seq = int(r[0]) if r else 0
+                except sqlite3.Error:
+                    max_seq = 0
+            self._gate_seq = max_seq
+            self._gate_ram = frozenset(self._ram)
+            self._recovery_held = True
+            self._marker_registered = True
+            self._enqueue_locked(uuid.uuid4().hex, "recover", _canonical({"at": self._clock()}))
+
+    def release_recovery(self) -> None:
+        """Uvoľní startup gate; ďalší flush/recover aplikuje v sekvencii:
+        prior → terminál (už aplikovaný za gate) → marker → post-gate zápisy."""
+        with self._lock:
+            self._recovery_held = False
+            self._gate_seq = 0
+            self._gate_ram = frozenset()
+
+    @property
+    def recovery_held(self) -> bool:
+        with self._lock:
+            return self._recovery_held
 
     def flush(self) -> bool:
         """Replay pending (RAM najprv) bez nových operácií; True len ak je fronta prázdna."""
@@ -339,13 +384,17 @@ class ArchiveWriter:
             self._marker_registered = True
             self._enqueue_locked(uuid.uuid4().hex, "recover", _canonical({"at": self._clock()}))
 
-    def _submit(self, op_id: str, kind: str, payload_obj) -> bool:
+    def _submit(self, op_id: str, kind: str, payload_obj, *, before_recovery: bool = False) -> bool:
         canonical = _canonical(payload_obj)             # programátorská chyba: raise hneď, bez queue
         with self._lock:
             self._ensure_open()
-            self._ensure_marker_locked()
+            if not before_recovery:
+                self._ensure_marker_locked()
+            elif self._recovery_held:
+                self._before_recovery.add(op_id)
             self._enqueue_locked(op_id, kind, canonical)
             self._drain_locked()
+            self._before_recovery.discard(op_id)
             return not self._is_pending_locked(op_id) and not self._is_quarantined_locked(op_id)
 
     def _enqueue_locked(self, op_id: str, kind: str, payload: str) -> bool:
@@ -443,6 +492,8 @@ class ArchiveWriter:
                 return False
             op_id = next(iter(self._ram))
             kind, payload = self._ram[op_id]
+            if self._gated_skip_locked(10**18, op_id, kind):
+                return False                     # post-gate RAM admission čaká na marker (fail-closed, bez DB zápisu)
             try:
                 self._con.execute(
                     "INSERT INTO archive_pending (op_id, kind, payload, created_at) VALUES (?,?,?,?)",
@@ -476,11 +527,13 @@ class ArchiveWriter:
         else:
             ram_blocked = False
         done = 0
+        cursor = 0                       # seq-kurzor: marker na čele fronty nikdy nevyhladuje riadky za ním
+        seen = 0
         while done < DRAIN_LIMIT:
             try:
                 rows = self._con.execute(
-                    "SELECT seq, op_id, kind, payload FROM archive_pending ORDER BY seq LIMIT ?",
-                    (DRAIN_LIMIT - done,)).fetchall()
+                    "SELECT seq, op_id, kind, payload FROM archive_pending WHERE seq > ? ORDER BY seq LIMIT ?",
+                    (cursor, DRAIN_LIMIT + seen)).fetchall()
             except (sqlite3.Error, OSError) as e:
                 self._db_error = f"pending DB čítanie zlyhalo: {e}"
                 self.last_error = self._db_error
@@ -489,9 +542,15 @@ class ArchiveWriter:
                 return False
             if not rows:
                 return not self._ram
+            pass_start = done
+            pass_seen = seen
             for seq, op_id, kind, payload in rows:
+                cursor = seq
+                seen += 1
                 if done >= DRAIN_LIMIT:
                     break
+                if self._gated_skip_locked(seq, op_id, kind):
+                    continue                     # gated: marker/post-gate ostáva pending, terminály/prior idú ďalej
                 try:
                     obj = self._decode_locked(kind, payload)
                 except _Malformed as e:
@@ -521,7 +580,23 @@ class ArchiveWriter:
                 done += 1
             if done >= DRAIN_LIMIT:
                 return False if (ram_blocked or self._is_any_pending_locked()) else not self._ram
+            if done == pass_start and seen == pass_seen:
+                break                            # len preskočené riadky: žiadny ďalší pokrok možný
         return False if (ram_blocked or self._is_any_pending_locked()) else not self._ram
+
+    def _gated_skip_locked(self, seq: int, op_id: str, kind: str) -> bool:
+        """True = riadok sa počas startup gate NEaplikuje (ostáva v sekvencii).
+        `before_recovery` terminály poznáme podľa `_before_recovery` množiny;
+        ostatné riadky za prior hranicou (post-gate admissions) čakajú na marker."""
+        if not self._recovery_held:
+            return False
+        if kind == "recover":
+            return True
+        if op_id in getattr(self, "_before_recovery", frozenset()):
+            return False
+        if op_id in self._gate_ram:
+            return False
+        return seq > self._gate_seq
 
     def _decode_locked(self, kind: str, payload: str):
         """Len decode/schema chyby sú malformed; všetko ostatné nižšie je retry."""
