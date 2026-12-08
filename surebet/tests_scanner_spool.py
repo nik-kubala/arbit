@@ -758,6 +758,8 @@ def run():
     test_open_empty_spool_spool_low_direct_archive_recovery()
     test_last_error_cleared_after_drain()
     test_close_retry_after_dropped_queue()
+    test_volatile_bytes_measured_not_capped()
+    test_malformed_volatile_head_preserved_without_blocking_admission()
 
 
 
@@ -1160,6 +1162,32 @@ def test_close_retry_after_dropped_queue():
             assert sink.close() is True         # retry: reopen + replay backlogu + drain RAM
         assert sink._closed and sink.lost_batches == 0
         assert sorted(k for k, *_ in _episodes(db)) == ['backlog', 'ram'], _episodes(db)
+
+
+def test_malformed_volatile_head_preserved_without_blocking_admission():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=10**9)
+        bad = _batch('bad-int', 'r')
+        bad[3]['config_revision'] = 2**100
+        bad_time = _batch('bad-time', 'r')
+        bad_time[2].update(state='invalid', invalid_at='invalid-time')
+        with _captured_logs():
+            for row in (bad, bad_time, _batch('\ud800', 'r'), _batch('valid', 'r')):
+                sink.write([row])
+            assert sink.can_admit_scan() is False
+            expected = [(batch, payload) for batch, payload, _ in sink._volatile]
+            sink.min_free_mb = 0
+            assert sink.can_admit_scan() is True
+            assert sink.close()
+        with sqlite3.connect(spool) as q, sqlite3.connect(db) as archive:
+            rows = q.execute('SELECT batch,payload,reason FROM quarantine ORDER BY rowid').fetchall()
+            assert [(batch, payload) for batch, payload, _ in rows] == expected[:-1]
+            assert [r.split(':')[0] for _, _, r in rows] == ['OverflowError', 'TypeError', 'UnicodeEncodeError']
+            assert q.execute('SELECT count(*) FROM pending').fetchone() == (0,)
+            assert archive.execute('SELECT key FROM episodes').fetchall() == [('valid',)]
+            assert archive.execute('SELECT batch_id FROM history_replays').fetchall() == [(expected[-1][0],)]
 
 
 def test_volatile_bytes_measured_not_capped():

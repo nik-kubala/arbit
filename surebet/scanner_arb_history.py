@@ -167,7 +167,7 @@ class HistorySink:
                     "min_free_mb": self.min_free_mb,
                     "reserve_ok": archive_ok and spool_ok,
                     "history_reserve_ok": archive_ok, "spool_reserve_ok": spool_ok,
-                    "volatile_bytes": sum(len(pl.encode('utf-8', 'surrogatepass')) for _, pl, _ in self._volatile),
+                    "volatile_bytes": sum(len(payload) for _, payload, _ in self._volatile),
                     "volatile_batches": volatile_batches, "volatile_rows": volatile_rows,
                     "at_risk_batches": volatile_batches, "at_risk_rows": volatile_rows,
                     "spool_pending_batches": spool_pending, "quarantined_batches": quarantined,
@@ -189,7 +189,8 @@ class HistorySink:
                 return
             batch = uuid.uuid4().hex
             try:
-                payload = json.dumps(rows, ensure_ascii=False, allow_nan=False)
+                # JSON escapes keep malformed Unicode representable in SQLite TEXT quarantine.
+                payload = json.dumps(rows, allow_nan=False)
             except (ValueError, TypeError, RecursionError) as exc:
                 self.lost_batches += 1
                 self.lost_rows += len(rows)
@@ -265,13 +266,14 @@ class HistorySink:
             for batch, payload in q.execute("SELECT batch,payload FROM pending ORDER BY rowid LIMIT 8").fetchall():
                 try:
                     saved = json.loads(payload)
-                except (ValueError, TypeError, RecursionError) as exc:
+                    saved_run = self._validate_replay(saved)
+                except (*self._POISON, RecursionError) as exc:
                     self._quarantine_locked(batch, payload, exc)
                     continue
+                # Recovery nie je vlastnosť payloadu. Jej chyba nesmie označiť dávku za poškodenú.
+                if saved_run == self.run and not self.recovered and self._earlier_pending_gone(q, batch):
+                    self._recover()
                 try:
-                    saved_run = self._validate_replay(saved)
-                    if saved_run == self.run and not self.recovered and self._earlier_pending_gone(q, batch):
-                        self._recover()
                     db.write(saved, batch_id=batch)
                 except self._BIND_POISON as exc:
                     self._quarantine_locked(batch, payload, exc)
@@ -298,13 +300,14 @@ class HistorySink:
             if self._spool_proven_empty_locked():
                 try:
                     self._recover()
-                    self._ensure_db_locked().write(json.loads(payload), batch_id=batch)
+                    saved = json.loads(payload)
+                    self._validate_replay(saved)
+                    self._ensure_db_locked().write(saved, batch_id=batch)
                     self._volatile.pop(0)
                     continue
-                except (sqlite3.Error, OSError, ValueError, RecursionError):
-                    pass        # fallback: spool (ak rezerva dovolí)
-            nbytes = len(payload.encode('utf-8', 'surrogatepass'))
-            if not self._reserve_ok(nbytes):
+                except (sqlite3.Error, OSError, RecursionError, *self._POISON):
+                    pass  # Odovzdať pôvodný payload spoolu; iba replay ho môže presunúť do karantény.
+            if not self._reserve_ok(len(payload)):
                 self._last_error = f"disk_paused: spool odložený pod rezervou (min_free_mb={self.min_free_mb:g})"
                 logging.getLogger(__name__).critical(
                     "HISTÓRIA NEZAPÍSANÁ: dávka %s ostáva v RAM odmietnutá REZERVOU disku "
