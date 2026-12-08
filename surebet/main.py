@@ -23,7 +23,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
-from .scanner_arb_history import detected, decided
+from .scanner_arb_history import detected, decided, scan_admissible
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
 from .match_store import evidence_snapshot, note_candidate
 from .publication import delivery_id, native_fields, validate_current
@@ -2978,6 +2978,9 @@ def _close_stale_sent(sent: dict, notifier, live: bool, active_keys: set | None 
 
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
+    if not scan_admissible():
+        log.warning("Sken odložený: predchádzajúca dávka histórie ešte nie je trvalo uložená.")
+        return 0
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
     store_diag: dict = {}
