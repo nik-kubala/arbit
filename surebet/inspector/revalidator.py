@@ -54,6 +54,8 @@ class RevalidationRecord:
     stake_round: float = 0.0
     attempts: int = 0
     generation: int = 0
+    run_id: str | None = None
+    worker_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +76,8 @@ class RevalidationRecord:
             "high_roi_review_id": self.high_roi_review_id,
             "attempts": self.attempts,
             "generation": self.generation,
+            "run_id": self.run_id,
+            "worker_id": self.worker_id,
             "legs": list(self.legs),
             "allocation": self.allocation,
         }
@@ -262,7 +266,8 @@ class ArbRevalidator:
             log.debug("zápis high-ROI anomálie do ReviewQueue zlyhal", exc_info=True)
             return None
 
-    def trigger(self, opp_rec: dict[str, Any], sb=None, *, now: float | None = None, force: bool = False) -> dict[str, Any]:
+    def trigger(self, opp_rec: dict[str, Any], sb=None, *, now: float | None = None, force: bool = False,
+                run_id: str | None = None, worker_id: int | None = None) -> dict[str, Any]:
         """Naplanuje pozadovú revalidáciu. LIVE príležitosti sa nikdy automaticky nerevalidujú.
         Ak už beží job (aj manuálny), nový trigger sa dedupuje — nikdy neprepisuje záznam bežiaceho jobu."""
         t = self._clock() if now is None else float(now)
@@ -302,6 +307,8 @@ class ArbRevalidator:
                 episode_since=ep_tag,
                 attempts=(prev.attempts + 1) if prev else 1,
                 generation=gen,
+                run_id=run_id,
+                worker_id=worker_id,
                 legs=list(prev.legs) if prev is not None else [],
             )
             self._records[opp_key] = rec
@@ -322,7 +329,8 @@ class ArbRevalidator:
         return rec.to_dict()
 
     def revalidate_sync(self, opp_rec: dict[str, Any], sb=None, *, now: float | None = None,
-                        force: bool = False) -> dict[str, Any]:
+                        force: bool = False, run_id: str | None = None,
+                        worker_id: int | None = None) -> dict[str, Any]:
         """Synchrónna revalidácia (manuálne tlačidlo / deterministické testy).
         LIVE príležitosti odmietne bez prechodu na invalidated (baseline #5): gateway/coordinátor
         live refresh nevedia dokázať, takže tlačidlo nesmie príležitosť zneplatniť.
@@ -360,6 +368,8 @@ class ArbRevalidator:
                 episode_since=ep_tag,
                 attempts=(prev.attempts + 1) if prev else 1,
                 generation=gen,
+                run_id=run_id,
+                worker_id=worker_id,
                 legs=list(prev.legs) if prev is not None else [],
             )
             self._records[opp_key] = rec

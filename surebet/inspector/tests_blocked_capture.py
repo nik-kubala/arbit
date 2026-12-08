@@ -35,6 +35,15 @@ def _make_lane(clock, history=None):
     arb._stats_lock = __import__("threading").Lock()
     arb._lock = __import__("threading").Lock()
     arb._reval_transition_lock = __import__("threading").Lock()
+    arb._wake = __import__("threading").Event()
+    arb._worker_stopping = False
+    arb._worker_id = 0
+    arb._worker_owner = None
+    arb._worker_seq = 0
+    arb._callback_owner = None
+    arb._thread = None
+    arb.running = False
+    arb.error = None
     arb._reval_last = {}
     arb.revalidator = SimpleNamespace(
         state_for=lambda k: {"status": "detected"},
@@ -299,7 +308,7 @@ def test_pending_trigger_frozen_and_fenced_across_unlocked_commit():
     arb.revalidator = SimpleNamespace(
         state_for=lambda k: {"status": "detected"},
         prune=lambda keys: None,
-        trigger=lambda opp, sb, now=None: triggers.append((copy.deepcopy(opp), sb, now)),
+        trigger=lambda opp, sb, now=None, **k: triggers.append((copy.deepcopy(opp), sb, now)),
         set_transition_hook=lambda h: None,
     )
     arb.history = _BlockingHistory()
@@ -416,7 +425,7 @@ def _barrier_harness(clock, *, mutate):
     arb._meta = lambda lane_, inp: {"lane": lane_.key, "profile": {"name": "p", "version": 1, "digest": "d"},
                                     "config_revision": 1, "input": inp or {"seq": 1, "digest": "d"}}
     arb.revalidator = SimpleNamespace(state_for=lambda k: {"status": "detected"}, prune=lambda keys: None,
-        trigger=lambda opp, sb, now=None: triggers.append((copy.deepcopy(opp), sb, now)), set_transition_hook=lambda h: None)
+        trigger=lambda opp, sb, now=None, **k: triggers.append((copy.deepcopy(opp), sb, now)), set_transition_hook=lambda h: None)
     arb.history = _BlockingHistory()
     lane.last_input = {"seq": 1, "digest": "d", "at": clock.t}
     arb.lanes = {"A": lane}

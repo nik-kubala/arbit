@@ -9,6 +9,7 @@ producent pozastaviť nové hľadanie. Poškodené dáta sa uchovajú v karanté
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import logging
@@ -224,6 +225,24 @@ class ArchiveWriter:
         """Počet len-RAM operácií bez COUNT(*) — lacná cesta pre gate kontroly."""
         with self._lock:
             return len(self._ram)
+
+    @contextlib.contextmanager
+    def admission(self, what: str = "mutácia archívu"):
+        """Atomická RAM admission: kým volajúci drží tento guard (writer._lock),
+        žiadny _submit/flush/recover zápis nemôže flipnúť RAM — kontrola ram==0
+        a efekty volajúceho sú voči flipu atomické. Volajúci drží ArbSearch._lock
+        (hierarchia Arb → writer); vnútri patria len lokálne efekty, žiadna pomalá
+        sieťová práca. Lokálna rezerva sa kontroluje pred yieldom; neskorší
+        diskový pokles po admission nemení už prijatý efekt (outbox ho zachová
+        na replay). Nečitateľný/stopped stav = fail-closed."""
+        with self._lock:
+            if self._closed or self._lock_error is not None or self._con is None or self._ram:
+                raise ArchiveMutationBlocked(
+                    f"archív len v RAM (dvojitá porucha) — {what} odmietnuté, kým sa RAM nedrainuje/perzistuje")
+            if self._reserve_state()[0] or not self._reserve_ok_locked():
+                raise ArchiveMutationBlocked(
+                    f"archív nemá lokálnu diskovú rezervu — {what} odmietnuté, kým sa miesto neuvoľní")
+            yield
 
     @property
     def status(self) -> str:

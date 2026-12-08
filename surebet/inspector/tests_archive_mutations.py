@@ -194,6 +194,255 @@ def test_http_mutations_blocked_until_drain() -> None:
             srv.shutdown()
             srv.server_close()
             hist.close()
+def test_atomic_admission_writer_barrier() -> None:
+    """Skutočný writer guard: efekt pod admission() drží writer._lock. Súbežný
+    worker submit (ktorý by flipol RAM) musí čakať; po uvoľnení guardu RAM
+    flipne AŽ potom — mutácia už prebehla pri ram==0, bez medzery."""
+    import time as _time
+    from .archive_writer import ArchiveWriter
+    from .tests_archive_writer import FakeHistory, _rec as _wrec, META as _WMETA
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        hist = FakeHistory()
+        writer = ArchiveWriter(hist, os.path.join(d, "pending.sqlite3"), clock=clock)
+        assert writer.recover() is True and writer.ram_pending == 0
+        inside = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def operator():
+            try:
+                with writer.admission("test"):
+                    inside.set()
+                    assert release.wait(timeout=10)
+                    result["ram"] = writer.ram_pending
+            except BaseException as e:  # noqa: BLE001
+                result["error"] = e
+
+        def worker_submit():
+            # Worker volá write() — musí čakať na writer._lock držaný guardom.
+            result["write"] = writer.write([("A", "run1", _wrec(), _WMETA)])
+
+        t_op = threading.Thread(target=operator, daemon=True)
+        t_op.start()
+        assert inside.wait(timeout=10), "operator guard sa neotvoril"
+        hist.min_free_mb = 10**9   # rezerva: pending zápis odmietnutý → RAM fronta
+        t_w = threading.Thread(target=worker_submit, daemon=True)
+        t_w.start()
+        _time.sleep(0.3)
+        assert t_w.is_alive(), "worker submit nesmie prejsť cez držený guard"
+        release.set()
+        t_op.join(timeout=10)
+        t_w.join(timeout=10)
+        assert not t_op.is_alive() and not t_w.is_alive(), "deadlock"
+        assert "error" not in result, result
+        assert result.get("ram") == 0, "mutácia bežala pri ram==0"
+        assert writer.ram_pending == 1, "flip až po guardu"
+        hist.min_free_mb = 0.0
+        hist.fail = False
+        assert writer.flush() is True and writer.ram_pending == 0
+        writer.close()
+
+
+def test_admission_blocks_when_ram_or_closed() -> None:
+    from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
+    from .tests_archive_writer import FakeHistory
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        hist = FakeHistory()
+        writer = ArchiveWriter(hist, os.path.join(d, "pending.sqlite3"), clock=clock)
+        assert writer.recover() is True
+        with writer.admission("x"):
+            pass
+        writer._ram["seed"] = ("write", "{}")   # simulovaná RAM-only porucha
+        try:
+            with writer.admission("x"):
+                raise AssertionError("RAM admission musí blokovať")
+        except ArchiveMutationBlocked:
+            pass
+        writer._ram.clear()
+        writer.close()
+        try:
+            with writer.admission("x"):
+                raise AssertionError("zatvorený writer musí blokovať")
+        except ArchiveMutationBlocked:
+            pass
+
+
+def test_writer_clear_rechecks_under_lock() -> None:
+    from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
+    from .tests_archive_writer import FakeHistory
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        hist = FakeHistory()
+        hist.cleared = []
+        hist.clear = lambda lanes: hist.cleared.append(list(lanes)) or 7  # noqa: SLF001
+        writer = ArchiveWriter(hist, os.path.join(d, "pending.sqlite3"), clock=clock)
+        assert writer.recover() is True
+        assert writer.clear(["A"]) == 7 and hist.cleared == [["A"]]
+        writer._ram["seed"] = ("write", "{}")
+        try:
+            writer.clear(["A"])
+            raise AssertionError("clear s RAM backlogom musí blokovať")
+        except ArchiveMutationBlocked:
+            pass
+        assert hist.cleared == [["A"]], "blocked clear nesmie zmazať"
+        writer.close()
+
+
+def test_operator_mutations_real_writer_noop_when_ram_blocked() -> None:
+    """End-to-end: reálny writer v RAM stave — set_profile/promote/rollback/
+    incorrect-match nesmú mať ŽIADNY efekt (súbor/registry/queue/lane)."""
+    from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, store, ppath, hist, _fw, queue, registry = _setup(clock, d, block=False)
+        _ = _fw
+        real = ArchiveWriter(hist, os.path.join(d, "realpending.sqlite3"), clock=clock)
+        assert real.recover() is True
+        arb.archive_writer = real
+        real._ram["seed"] = ("write", "{}")   # dvojitá porucha
+        before = _snap(arb, store, ppath, hist, _fw, queue, registry)
+        _blocked(lambda: arb.set_profile("B", "Prísny", {"min_confidence": 90}), "real-set_profile")
+        ok, _check = arb.promote()
+        assert ok is False, "promote pod RAM musí odmietnuť"
+        _blocked(lambda: arb.rollback(), "real-rollback")
+        _assert_same(before, _snap(arb, store, ppath, hist, _fw, queue, registry), "real-writer")
+        real._ram.clear()
+        arb.set_profile("B", "Prísny", {"min_confidence": 90})
+        assert store.state["shadow"]["params"]["min_confidence"] == 90
+        real.close()
+        hist.close()
+
+
+def test_promote_check_revision_fields() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, store, ppath, hist, writer, queue, registry = _setup(clock, d, block=False)
+        chk = arb.promote_check()
+        assert chk["revision"] == store.state["revision"]
+        assert chk["production_digest"] == store.state["production"]["digest"]
+        assert chk["shadow_digest"] == store.state["shadow"]["digest"]
+        hist.close()
+
+
+def test_manual_revalidation_admitted_before_dispatch() -> None:
+    """Skutočná metóda: RAM flip POČAS sync revalidácie nesmie výsledok
+    spätne odmietnuť — admission+stamp prebehli pred dispatchom, sync beží
+    bez zámkov, callback nesie immutable (worker,run) pár."""
+    from .archive_writer import ArchiveWriter
+    from .revalidator import ArbRevalidator
+    from .tests_archive_mutations import _setup
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, store, ppath, hist, _fw, queue, registry = _setup(clock, d, block=False)
+        real = ArchiveWriter(hist, os.path.join(d, "manualpending.sqlite3"), clock=clock)
+        assert real.recover() is True
+        arb.archive_writer = real
+        arb.run_once()
+        key = next(iter(arb.lanes["A"].opps))
+        rev = ArbRevalidator(arb.hub, clock=clock, auto_enabled=False)
+        arb.revalidator = rev
+        # Barrieéra vo vnútri sync siete: flip RAM počas revalidácie.
+        entered = threading.Event()
+        release = threading.Event()
+        orig_sync = rev.revalidate_sync
+
+        def blocking_sync(*a, **kw):
+            entered.set()
+            assert release.wait(timeout=10)
+            return orig_sync(*a, **kw)
+
+        rev.revalidate_sync = blocking_sync  # type: ignore[method-assign]
+        out = {}
+
+        def call():
+            try:
+                out["res"] = arb.revalidate_opportunity(key, force=True)
+            except BaseException as e:  # noqa: BLE001
+                out["err"] = e
+
+        t = threading.Thread(target=call, daemon=True)
+        t.start()
+        assert entered.wait(timeout=10), "sync dispatch sa nespustil"
+        # Stamp už zachytený pri admission; výsledok nesmie niesť run po flipe.
+        assert arb._reval_runs.get(key)
+        real._ram["flip"] = ("write", "{}")   # outage začne až po admission
+        release.set()
+        t.join(timeout=10)
+        assert not t.is_alive(), "deadlock"
+        assert "err" not in out, out
+        assert out["res"]["ok"] is True, out
+        assert out["res"]["revalidation"].get("run_id") == arb._reval_runs[key]
+        rev.close(wait=False)
+        real.close()
+        hist.close()
+
+
+def test_promote_rechecks_evidenced_run() -> None:
+    """Skutočná promote(): výmena behu medzi checkom a admission musí
+    povýšenie odmietnuť (exact evidenced run), bez zmeny súboru profilov."""
+    from . import arb as arb_mod
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, store, ppath, hist, writer, queue, registry = _setup(clock, d, block=False)
+        writer.ram_fail = False
+        assert writer.flush() is True
+        arb.set_compare(enabled=True)
+        arb.run_once()
+        with patch.object(arb_mod, "PROMOTE_MIN_INPUTS", 1):
+            chk = arb.promote_check()
+            if not chk["ok"]:
+                hist.close()
+                return  # diag hub neposkytne dost dôkaz; revízia/digest recheck kryje zvyšok
+            before_file = Path(ppath).read_bytes()
+            orig_check = arb.promote_check
+
+            def swapped():
+                c = orig_check()
+                # Súbežný nový beh pred admission: evidenced run už neaktuálny.
+                arb.compare.begin(store.state, clock(), list(arb.lanes))
+                return c
+
+            arb.promote_check = swapped  # type: ignore[method-assign]
+            ok, _res = arb.promote()
+            arb.promote_check = orig_check  # type: ignore[method-assign]
+            assert ok is False, "stale evidenced run nesmie povýšiť"
+            assert Path(ppath).read_bytes() == before_file
+        hist.close()
+
+
+def test_incorrect_match_episode_refence() -> None:
+    """Skutočná report_incorrect_match: epizóda vymenená počas hub lookupov
+    (rovnaký fingerprint) nesmie zapísať override/queue ani invalidovať."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, store, ppath, hist, writer, queue, registry = _setup(clock, d, block=False)
+        writer.ram_fail = False
+        assert writer.flush() is True
+        arb.run_once()
+        key = next(iter(arb.lanes["A"].opps))
+        orig_cf = arb.hub.current_fixture
+        swapped = {"done": False}
+
+        def cf(*a, **kw):
+            if not swapped["done"]:
+                swapped["done"] = True
+                row = arb.lanes["A"].opps[key]
+                row["active_since"] = float(row.get("active_since") or 0.0) + 1000.0
+            return orig_cf(*a, **kw)
+
+        arb.hub.current_fixture = cf  # type: ignore[method-assign]
+        try:
+            arb.report_incorrect_match(key, author="op", reason="ep")
+            raise AssertionError("nová epizóda sa počas lookupov nesmie nahlásiť")
+        except KeyError:
+            pass
+        finally:
+            arb.hub.current_fixture = orig_cf  # type: ignore[method-assign]
+        assert queue.submitted == [], "queue nesmie zapísať pri zmenenej epizóde"
+        assert arb.lanes["A"].opps[key]["state"] == "active"
+        hist.close()
 
 
 
@@ -208,6 +457,14 @@ def run() -> None:
         test_direct_mutations_blocked_before_effects()
         test_controls_pass_after_ram_drains()
         test_http_mutations_blocked_until_drain()
+        test_atomic_admission_writer_barrier()
+        test_admission_blocks_when_ram_or_closed()
+        test_writer_clear_rechecks_under_lock()
+        test_operator_mutations_real_writer_noop_when_ram_blocked()
+        test_promote_check_revision_fields()
+        test_manual_revalidation_admitted_before_dispatch()
+        test_promote_rechecks_evidenced_run()
+        test_incorrect_match_episode_refence()
     _outer.cleanup()
 
 

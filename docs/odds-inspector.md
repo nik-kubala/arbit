@@ -163,6 +163,8 @@ Pri výpadku spoločného archívu Inspector uchováva zmeny príležitostí aj 
 Karta Arbitráž rozlišuje meškajúcu históriu od zlyhania bezpečného uloženia. Ak nie je možné zapísať
 ani do fronty, **nereštartujte Inspector**: neuložené zmeny v pamäti neprežijú ukončenie procesu.
 Inspector vtedy pozastaví nové hľadanie, ale už prijaté zmeny ponechá vo fronte a ďalej skúša zápis.
+Kým sú zmeny iba v pamäti, odmietne aj úpravu profilov, porovnania či nahlásenie nesprávneho páru.
+Po odmietnutí sa profil ani fronta na kontrolu nezmenia; akciu zopakujte po obnove zápisu.
 Obnovte právo zápisu alebo voľné miesto. Po uložení zmien môžete hľadanie znova spustiť.
 Riadne ukončenie čaká na presun zmien z pamäte na disk; vynútené ukončenie túto ochranu obíde.
 Pri zálohe alebo návrate na staršie vydanie zachovajte aj túto SQLite databázu s čakajúcimi zápismi;

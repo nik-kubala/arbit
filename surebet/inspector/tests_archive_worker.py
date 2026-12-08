@@ -47,6 +47,16 @@ class FakeWriter:
     def ram_pending(self) -> int:
         return len(self.ram)
 
+    import contextlib as _contextlib
+
+    @_contextlib.contextmanager
+    def admission(self, what="mutácia archívu"):
+        from .archive_writer import ArchiveMutationBlocked
+        if self.ram:
+            raise ArchiveMutationBlocked(
+                f"archív len v RAM (dvojitá porucha) — {what} odmietnuté, kým sa RAM nedrainuje/perzistuje")
+        yield
+
     def health(self) -> dict:
         return {"status": self.status, "pending": self.pending_count(),
                 "pending_count": self.pending_count(), "ram_pending": len(self.ram),

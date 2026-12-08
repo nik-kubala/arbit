@@ -458,6 +458,243 @@ def test_start_ram_flip_during_eligibility_no_side_effects() -> None:
             arb.stop(join_timeout=2.0)
         except Exception:
             pass
+def _callback_arb(clock, writer):
+    from .tests_blocked_capture import _check, _comp, _fake_record_factory, _inp, _make_lane, _sb
+    from .revalidator import _opp_fingerprint
+    _hub_, arb, lane = _make_lane(clock, history=None)
+    arb.hub = SimpleNamespace(arb_books=lambda: ({"FA": {"BookA"}, "FB": {"BookB"}}, []))
+    arb.archive_writer = writer
+    arb.history = None
+    arb.running = True
+    arb.error = None
+    arb.compare = _Compare()
+    arb.profiles = SimpleNamespace(snapshot=lambda: {}, state={"revision": 1})
+    arb._record = _fake_record_factory(clock)
+    arb._block_reason = lambda *a: None
+    arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
+    arb._why = lambda o, n: "gone"
+    arb._why_cause = lambda o, n: "below_threshold"
+    lane.profile = {"name": "p", "version": 1, "digest": "d"}
+    arb._meta = lambda lane_, inp: {"lane": lane_.key,
+                                    "profile": {"name": "p", "version": 1, "digest": "d"},
+                                    "config_revision": 1, "input": inp or {"seq": 1, "digest": "d"}}
+    arb.lanes = {"A": lane}
+    sb = _sb(clock)
+    sb.key = "opp-cb"
+    lane.apply(_comp([(sb, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
+    reval = {"opp_key": "opp-cb", "key": "opp-cb", "status": "confirmed",
+             "confirmed_profit": 5.0, "completed_at": clock.t + 1,
+             "fingerprint": _opp_fingerprint(lane.opps["opp-cb"]),
+             "episode_since": lane.opps["opp-cb"]["active_since"],
+             "generation": 1, "allocation": {"valid": True, "guarantee_safe": True},
+             "legs": []}
+    return arb, lane, reval
+
+
+def test_revalidation_write_failure_claims_current_worker_before_start() -> None:
+    """Write failure in the callback must claim stopping/wake under _lock
+    before a concurrent start can adopt the retiring worker."""
+    clock = _Clock()
+    write_entered, fail_release = threading.Event(), threading.Event()
+
+    class BlockingWriter(_Writer):
+        def write(self, rows, *, batch_id=None):
+            self.submissions += len(rows)
+            write_entered.set()
+            assert fail_release.wait(timeout=10)
+            raise ValueError("boom-callback")
+
+    writer = BlockingWriter()
+    arb, lane, reval = _callback_arb(clock, writer)
+    hold = threading.Event()
+    worker = threading.Thread(target=lambda: hold.wait(timeout=10), daemon=True, name="retiring-callback-worker")
+    worker.start()
+    arb._thread = worker
+    arb._set_worker_owner(worker)
+    starter_result: list = []
+    starter = None
+    try:
+        callback = threading.Thread(target=lambda: arb._on_revalidation_transition(reval),
+                                    daemon=True, name="test-revalidation-callback")
+        callback.start()
+        assert write_entered.wait(timeout=5), "callback never entered writer"
+
+        def do_start():
+            try:
+                starter_result.append(arb.start(min_profit=9.9))
+            except Exception as e:  # noqa: BLE001
+                starter_result.append(e)
+
+        starter = threading.Thread(target=do_start, daemon=True, name="test-callback-starter")
+        starter.start()
+
+        # Callback holds _lock while writer blocks. Prompt rejection through the
+        # lock-free retiring precheck is valid (no wait on _lock, no adoption);
+        # blocking until the claim lands is also valid. Either way the result
+        # must be (False, reason), never a new worker.
+        fail_release.set()
+        callback.join(timeout=5)
+        assert not callback.is_alive()
+        assert _wait_until(lambda: not starter.is_alive()), "start after callback failure hung"
+        assert starter_result and isinstance(starter_result[0], tuple) and starter_result[0][0] is False, starter_result
+        assert "zastavuje" in starter_result[0][1], starter_result
+        assert arb._worker_stopping is True
+        assert arb._thread is worker and worker.is_alive()
+        assert arb.compare.begins == 0 and arb.compare.ends == 0
+        assert "ValueError" in (arb.error or "") and arb.running is False
+        # Positive control: after the retiring worker exits, a clean restart works.
+        arb._thread = None
+        arb._worker_owner = None
+        arb._worker_stopping = False
+        hold.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        arb.run_once = lambda: 0.0  # type: ignore[method-assign]
+        ok, why = arb.start(min_profit=2.0)
+        assert ok is True, why
+        assert arb.stop(join_timeout=5.0) is True
+    finally:
+        fail_release.set()
+        if starter is not None:
+            starter.join(timeout=5)
+        try:
+            arb.stop(join_timeout=2.0)
+        except Exception:
+            pass
+
+
+def test_late_old_run_callback_ignored_after_successor_redispatch_same_worker() -> None:
+    """Old A callback with identical fp/episode/generation must be fenced by
+    its dispatch run even when successor B reuses the same worker and the
+    latest _reval_runs[key] has been overwritten with B."""
+    clock = _Clock()
+    written: list = []
+
+    class RecordingWriter(_Writer):
+        def write(self, rows, *, batch_id=None):
+            self.submissions += 1
+            written.extend(list(rows))
+            return True
+
+    writer = RecordingWriter()
+    arb, lane, reval_a = _callback_arb(clock, writer)
+    hold = threading.Event()
+    worker = threading.Thread(target=lambda: hold.wait(timeout=10), daemon=True, name="shared-arb-worker")
+    worker.start()
+    arb._thread = worker
+    arb._set_worker_owner(worker)
+    arb._reval_runs = {"opp-cb": "runA"}
+    arb._reval_last = {}
+    try:
+        ok, why = arb.start(min_profit=2.0)
+        assert ok is True, why
+        assert arb._thread is worker
+        run_b = arb.compare.run["id"]
+        assert run_b != "runA"
+        # Successor admits the same native opportunity before the old callback lands.
+        arb._reval_runs["opp-cb"] = run_b
+        before = list(written)
+        arb._on_revalidation_transition({**reval_a, "run_id": "runA", "worker_id": arb._worker_id})
+        assert written == before, written
+        assert arb.running is True and arb.error is None, (arb.running, arb.error)
+        assert arb._reval_last.get("opp-cb") is None, arb._reval_last
+        arb._on_revalidation_transition({**reval_a, "run_id": run_b, "worker_id": arb._worker_id})
+        assert len(written) == len(before) + 1, written
+        assert written[-1][1] == run_b, written[-1]
+        assert worker.is_alive()
+        hold.set()
+        worker.join(timeout=5)
+    finally:
+        try:
+            arb.stop(join_timeout=2.0)
+        except Exception:
+            pass
+
+
+def test_old_callback_write_failure_does_not_demote_successor() -> None:
+    """A late failure tagged to run A is ignored for successor B even when
+    B shares the same worker: B stays running, error-free and claimable."""
+    clock = _Clock()
+    written: list = []
+
+    class SelectiveWriter(_Writer):
+        def write(self, rows, *, batch_id=None):
+            self.submissions += 1
+            if rows and rows[0][1] == "runA":
+                raise ValueError("boom-old-run")
+            written.extend(list(rows))
+            return True
+
+    writer = SelectiveWriter()
+    arb, lane, reval_a = _callback_arb(clock, writer)
+    hold = threading.Event()
+    worker = threading.Thread(target=lambda: hold.wait(timeout=10), daemon=True, name="shared-arb-worker-old-fail")
+    worker.start()
+    arb._thread = worker
+    arb._set_worker_owner(worker)
+    arb._reval_runs = {"opp-cb": "runA"}
+    arb._reval_last = {}
+    try:
+        ok, why = arb.start(min_profit=2.0)
+        assert ok is True, why
+        run_b = arb.compare.run["id"]
+        arb._reval_runs["opp-cb"] = run_b
+        arb._on_revalidation_transition({**reval_a, "run_id": "runA", "worker_id": arb._worker_id})
+        assert written == [], written
+        assert arb.running is True and arb.error is None, (arb.running, arb.error)
+        assert arb._worker_stopping is False
+        assert arb._thread is worker
+        assert worker.is_alive()
+        hold.set()
+        worker.join(timeout=5)
+    finally:
+        try:
+            arb.stop(join_timeout=2.0)
+        except Exception:
+            pass
+
+
+def test_successful_callback_keeps_preexisting_stopping() -> None:
+    """A successful callback must never reopen admission: a stopping flag set
+    before the callback (concurrent stop/fatal) stays set after a good write."""
+    clock = _Clock()
+    written: list = []
+
+    class RecordingWriter(_Writer):
+        def write(self, rows, *, batch_id=None):
+            self.submissions += 1
+            written.extend(list(rows))
+            return True
+
+    writer = RecordingWriter()
+    arb, lane, reval = _callback_arb(clock, writer)
+    hold = threading.Event()
+    worker = threading.Thread(target=lambda: hold.wait(timeout=10), daemon=True, name="stopping-worker")
+    worker.start()
+    arb._thread = worker
+    arb._set_worker_owner(worker)
+    arb._reval_runs = {"opp-cb": "runA"}
+    arb._reval_last = {}
+    try:
+        ok, why = arb.start(min_profit=2.0)
+        assert ok is True, why
+        run_b = arb.compare.run["id"]
+        arb._worker_stopping = True       # concurrent stop/fatal claimed first
+        arb._on_revalidation_transition({**reval, "run_id": run_b, "worker_id": arb._worker_id})
+        assert len(written) == 1 and written[0][1] == run_b, written
+        assert arb._worker_stopping is True, "successful callback reopened admission"
+        ok2, why2 = arb.start(min_profit=9.9)
+        assert ok2 is False and "zastavuje" in why2, (ok2, why2)
+        assert arb._thread is worker and worker.is_alive()
+        hold.set()
+        worker.join(timeout=5)
+    finally:
+        hold.set()
+        try:
+            arb.stop(join_timeout=2.0)
+        except Exception:
+            pass
+
 
 
 def run() -> None:
@@ -467,6 +704,10 @@ def run() -> None:
     test_start_rejected_during_ram_gate_exit_then_clean_restart()
     test_start_ram_flip_during_eligibility_no_side_effects()
     test_stale_stop_does_not_claim_successor()
+    test_revalidation_write_failure_claims_current_worker_before_start()
+    test_late_old_run_callback_ignored_after_successor_redispatch_same_worker()
+    test_old_callback_write_failure_does_not_demote_successor()
+    test_successful_callback_keeps_preexisting_stopping()
     print("inspector thread-gate tests: OK")
 
 

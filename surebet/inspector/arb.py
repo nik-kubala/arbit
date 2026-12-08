@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import copy
+import contextlib
 import json
 import logging
 import math
@@ -967,6 +968,9 @@ class ArbSearch:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._worker_stopping = False   # retiring worker: brána pre start() do finally exitu
+        self._worker_id = 0
+        self._worker_owner: threading.Thread | None = None
+        self._worker_seq = 0
         self.running = False
         self.params: dict = {}
         self.profiles = profiles if profiles is not None else match_profiles.ProfileStore(None, clock)
@@ -994,6 +998,45 @@ class ArbSearch:
     @property
     def last_run(self):
         return self.lanes["A"].last_run
+
+    def _set_worker_owner(self, thread: threading.Thread | None) -> int:
+        """Nastaví ownera nového workera (volať pod _lock)."""
+        self._worker_seq = int(getattr(self, "_worker_seq", 0) or 0) + 1
+        self._worker_owner = thread
+        self._worker_id = self._worker_seq
+        return self._worker_id
+
+    def _claim_worker_retiring_locked(self) -> bool:
+        """(volať pod _lock) worker -> retiring pred cleanupom/wake."""
+        self._worker_stopping = True
+        return True
+
+    def _current_run_id_locked(self) -> str:
+        run = getattr(getattr(self, "compare", None), "run", None)
+        return str(run.get("id")) if isinstance(run, dict) and run.get("id") else "-"
+
+    def _callback_claim_locked(self, reval: dict) -> tuple[int, str]:
+        tagged_run = reval.get("run_id")
+        tagged_worker = reval.get("worker_id")
+        # Explicitný immutable pár má prednosť — žiadne odvodenie z aktuálneho workera.
+        if (isinstance(tagged_run, str) and tagged_run
+                and isinstance(tagged_worker, (int, float)) and not isinstance(tagged_worker, bool)):
+            return (int(tagged_worker), tagged_run)
+        if isinstance(tagged_run, str) and tagged_run:
+            return (int(getattr(self, "_worker_id", 0) or 0), tagged_run)
+        key = str(reval.get("opp_key") or reval.get("key") or "")
+        mapped = (getattr(self, "_reval_runs", {}) or {}).get(key)
+        return (int(getattr(self, "_worker_id", 0) or 0), str(mapped or self._current_run_id_locked()))
+
+    def _owns_callback_locked(self, claim: tuple[int, str]) -> bool:
+        if claim[0] != int(getattr(self, "_worker_id", 0) or 0):
+            return False
+        # Bez explicitného claimu: aktuálny beh prijímame vždy. Pôvodný beh po
+        # pauze/fatal (worker retiring, žiadny successor) tiež — je to neskorý
+        # inflight callback, nie demotácia successorа.
+        if claim[1] == self._current_run_id_locked():
+            return True
+        return bool(getattr(self, "_worker_stopping", False)) and not getattr(self, "running", False)
 
 
     # ---------------------------------------------------------- archive outbox
@@ -1046,6 +1089,28 @@ class ArbSearch:
         if self._archive_ram_blocked():
             raise ArchiveMutationBlocked(
                 f"archív len v RAM (dvojitá porucha) — {what} odmietnuté, kým sa RAM nedrainuje/perzistuje")
+
+    @contextlib.contextmanager
+    def _admitted(self, what: str):
+        """Atómová admission: volajúci MUSÍ držať _lock (hierarchia _lock → writer).
+
+        S writerom drží writer._lock cez celý efekt: flip do RAM (worker submit/
+        flush) nemôže kontrolu ram==0 predbehnúť počas efektu. Bez writera (priame
+        testy) je _lock jediný zámok — kontrola je bodová, vráti nullcontext.
+        Nečitateľný writer = fail-closed (ArchiveMutationBlocked)."""
+        writer = getattr(self, "archive_writer", None)
+        if writer is None:
+            with contextlib.nullcontext():
+                yield
+            return
+        try:
+            guard = writer.admission(what)
+        except Exception as e:  # noqa: BLE001 — writer bez admission(): fail-closed
+            log.error("archiv admission nedostupná — fail-closed: %s: %s", type(e).__name__, e)
+            raise ArchiveMutationBlocked(
+                f"archív len v RAM (dvojitá porucha) — {what} odmietnuté, kým sa RAM nedrainuje/perzistuje") from e
+        with guard:
+            yield
 
     def _archive_health(self) -> dict:
         """state()['archive_writer'] kontrakt. Writer health sa propaguje vrátane
@@ -1102,12 +1167,16 @@ class ArbSearch:
         zachytí pri admission v tom istom zámku (neskorý callback po
         compare.end() patrí pôvodnému behu). Dedup sig sa registruje až po
         admission ACK — výnimka pred ACK retry toho istého sig povolí."""
+        claim: tuple[int, str] | None = None
         try:
             key = str(reval.get("opp_key") or reval.get("key") or "")
             if not key or (self.history is None and getattr(self, "archive_writer", None) is None):
                 return
             sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"))
             with self._lock:
+                claim = self._callback_claim_locked(reval)
+                if not self._owns_callback_locked(claim):
+                    return
                 lane_a = self.lanes.get("A")
                 if lane_a is None or key not in lane_a.opps:
                     return
@@ -1130,7 +1199,8 @@ class ArbSearch:
                     return
                 if self._reval_last.get(key) == sig:
                     return
-                admitted_run = getattr(self, "_reval_runs", {}).get(key) or (self.compare.run["id"] if self.compare.run else "-")
+                admitted_run = claim[1] or (getattr(self, "_reval_runs", {}) or {}).get(key) \
+                    or (self.compare.run["id"] if self.compare.run else "-")
                 opp = copy.deepcopy(cur)
                 lane_obj = lane_a
                 _now_asof = _num(reval.get("completed_at")) or _now_from_clock(self)
@@ -1146,12 +1216,35 @@ class ArbSearch:
                 if isinstance(completed, (int, float)):
                     opp["last_seen"] = max(float(opp.get("last_seen") or 0.0), float(completed))
                 meta = self._meta(lane_obj, lane_obj.last_input)
-                self._archive_write([("A", admitted_run, opp, meta)])
+                try:
+                    self._archive_write([("A", admitted_run, opp, meta)])
+                except Exception as e:  # noqa: BLE001 - still under _lock: claim retiring only for current owner
+                    log.error("zápis revalidation prechodu do histórie zlyhal: %s: %s", type(e).__name__, e, exc_info=True)
+                    owner_thread = getattr(self, "_worker_owner", None) or getattr(self, "_thread", None)
+                    live = owner_thread is not None and owner_thread.is_alive()
+                    current_run = self._current_run_id_locked()
+                    owns = claim[0] == int(getattr(self, "_worker_id", 0) or 0) \
+                        and (claim[1] == current_run or not getattr(self, "running", False))
+                    if owns and live:
+                        self._claim_worker_retiring_locked()
+                        self.error = f"{type(e).__name__}: {e}"
+                        self.running = False
+                        self._wake.set()
+                    elif owns:
+                        self.error = f"{type(e).__name__}: {e}"
+                        self.running = False
+                    return
                 self._reval_last[key] = sig          # až po admission ACK
-        except Exception as e:  # noqa: BLE001 - nečakaná chyba zápisu: viditeľne zastaví worker, nie tichý debug
+        except Exception as e:  # noqa: BLE001 - fence/snapshot errors outside the write: visible, never silent
             log.error("zápis revalidation prechodu do histórie zlyhal: %s: %s", type(e).__name__, e, exc_info=True)
-            self.error = f"{type(e).__name__}: {e}"
-            self.running = False
+            with self._lock:
+                owner_thread = getattr(self, "_worker_owner", None) or getattr(self, "_thread", None)
+                if owner_thread is not None and owner_thread.is_alive() \
+                        and claim is not None and claim[0] == int(getattr(self, "_worker_id", 0) or 0):
+                    self._claim_worker_retiring_locked()
+                    self.error = f"{type(e).__name__}: {e}"
+                    self.running = False
+                    self._wake.set()
     @property
     def runs(self) -> int:
         return self.lanes["A"].runs
@@ -1238,18 +1331,16 @@ class ArbSearch:
             self._archive_write(rows)
 
     def set_profile(self, lane: str, name: str, params: dict | None, preset: str | None = None) -> dict:
-        self._require_archive_admission("zmena profilu")
         if preset is not None and params is None:
             name, params = match_profiles.PRESETS[preset]
-        state = (self.profiles.set_production if lane == "A" else self.profiles.set_shadow)(name, params, preset)
-        with self._lock:
+        with self._lock, self._admitted("zmena profilu"):
+            state = (self.profiles.set_production if lane == "A" else self.profiles.set_shadow)(name, params, preset)
             self._sync(state, self._clock())
         return state
 
     def set_compare(self, enabled: bool | None = None, max_cpu_share: float | None = None) -> dict:
-        self._require_archive_admission("zapnutie/vypnutie porovnania")
-        state = self.profiles.set_compare(enabled, max_cpu_share)
-        with self._lock:
+        with self._lock, self._admitted("zapnutie/vypnutie porovnania"):
+            state = self.profiles.set_compare(enabled, max_cpu_share)
             self._sync(state, self._clock())
         return state
 
@@ -1286,35 +1377,59 @@ class ArbSearch:
                 reasons.append("súbor profilov nie je zdieľaný so scannerom (MATCH_PROFILES_FILE)")
             elif not cons["ok"]:
                 reasons.append(f"scanner: {cons['reason']}")
-        return {"ok": not reasons, "reasons": reasons, "evidence": evidence}
+        return {"ok": not reasons, "reasons": reasons, "evidence": evidence,
+                "revision": state["revision"],
+                "production_digest": state["production"]["digest"],
+                "shadow_digest": state["shadow"]["digest"]}
 
     def promote(self) -> tuple[bool, dict]:
         if self._archive_ram_blocked():
             return False, {"ok": False,
                            "reasons": ["archív len v RAM (dvojitá porucha) — povýšenie odmietnuté, kým sa RAM nedrainuje/perzistuje"],
                            "evidence": None}
-        check = self.promote_check()
+        check = self.promote_check()   # pomalé lookupy (snapshot/stats/scanner) PRED guardom
         if not check["ok"]:
             return False, check
-        self._require_archive_admission("povýšenie profilu")   # recheck: RAM mohla flipnúť počas checku
-        state = self.profiles.promote(json.dumps(check["evidence"], ensure_ascii=False, default=str))
-        with self._lock:
-            self._sync(state, self._clock())
+        try:
+            with self._lock, self._admitted("povýšenie profilu"):
+                # Recheck pod admission: profily, RAM aj exact evidenced run.
+                # Bežiaci beh sa po validácii nesmie vymeniť za iný; completed
+                # run (record None po end) sa nepovýši bez nového behu — dôkaz
+                # patrí pôvodnému behu, nie ľubovoľnému neskoršiemu.
+                cur = self.profiles.snapshot()
+                evidenced_run = (check.get("evidence") or {}).get("run")
+                with self._stats_lock:
+                    now_rec = self.compare.record(self._clock())
+                current_run = now_rec.get("id") if isinstance(now_rec, dict) else None
+                if (cur["revision"] != check["revision"]
+                        or cur["production"]["digest"] != check["production_digest"]
+                        or cur["shadow"]["digest"] != check["shadow_digest"]
+                        or not evidenced_run or evidenced_run != current_run):
+                    return False, {"ok": False,
+                                   "reasons": ["profily/beh sa medzitým zmenili — povýšenie odmietnuté, zopakujte kontrolu"],
+                                   "evidence": None}
+                state = self.profiles.promote(json.dumps(check["evidence"], ensure_ascii=False, default=str))
+                self._sync(state, self._clock())
+        except ArchiveMutationBlocked:
+            return False, {"ok": False,
+                           "reasons": ["archív len v RAM (dvojitá porucha) — povýšenie odmietnuté, kým sa RAM nedrainuje/perzistuje"],
+                           "evidence": None}
         return True, check
 
     def rollback(self) -> dict:
-        self._require_archive_admission("rollback profilu")
-        state = self.profiles.rollback()
-        with self._lock:
+        with self._lock, self._admitted("rollback profilu"):
+            state = self.profiles.rollback()
             self._sync(state, self._clock())
         return state
 
     def clear_history(self, lanes: list[str]) -> int:
-        self._require_archive_admission("vymazanie histórie")
         if self.history is None:
             raise ValueError("história príležitostí nie je zapnutá (chýba --history-dir)")
         writer = getattr(self, "archive_writer", None)
-        return (writer if writer is not None else self.history).clear(lanes)
+        if writer is None:
+            with self._lock, self._admitted("vymazanie histórie"):
+                return self.history.clear(lanes)
+        return writer.clear(lanes)   # writer.clear recheckuje RAM/pending pod writer._lock
 
     def resource_summary(self) -> dict:
         """Ploché metriky dráh pre prevádzkový monitoring (`/api/ops` → quality.resources.processing)."""
@@ -1350,14 +1465,17 @@ class ArbSearch:
     def start(self, min_profit: float | None = None, stake: float | None = None) -> tuple[bool, str]:
         # Retiring-worker gate pred každou mutáciou: stop/gate/fatal nastavujú
         # flag pod _lock pred cleanupom, _loop.finally ho púšťa s _thread=None.
-        self.__dict__.setdefault("_worker_stopping", False)
-        if self._worker_stopping:
+        # Prvý precheck je bez _lock (callback môže _lock držať cez blokujúci
+        # zapisovateľ): retiring flag sa číta atomicky pred akýmkoľvek čakaním.
+        if getattr(self, "_worker_stopping", False):
             return False, "arb worker sa ešte zastavuje — štart odmietnutý, kým nedobehne"
         if self._archive_ram_blocked():
             return False, "archív len v RAM (dvojitá porucha) — štart odmietnutý, kým sa RAM nedrainuje/perzistuje"
         el = self.eligibility()
         if not el["ok"]:
             return False, el["reason"]
+        if getattr(self, "_worker_stopping", False):
+            return False, "arb worker sa ešte zastavuje — štart odmietnutý, kým nedobehne"
         # Recheck pod _lock po _begin_run nižšie môže ešte odmietnuť; tu len skorý
         # lacný reject bez vedľajších efektov (params/revalidator/run).
         with self._lock:
@@ -1389,8 +1507,13 @@ class ArbSearch:
                 return False, self.error
             if self._thread is None or not self._thread.is_alive():
                 self._worker_stopping = False
-                self._thread = threading.Thread(target=self._loop, daemon=True, name="inspector-arb")
-                self._thread.start()
+                if getattr(self, "_worker_owner", None) is None:
+                    self._set_worker_owner(None)
+                if getattr(self, "_thread", None) is None or not self._thread.is_alive():
+                    owner = threading.Thread(target=self._loop, daemon=True, name="inspector-arb")
+                    self._set_worker_owner(owner)
+                    self._thread = owner
+                    owner.start()
         self._wake.set()
         return True, "spustené"
 
@@ -1404,7 +1527,7 @@ class ArbSearch:
             with self._lock:
                 thread = self._thread
                 if thread is not None and thread.is_alive():
-                    self._worker_stopping = True
+                    self._claim_worker_retiring_locked()
                 if self.running:
                     self.running, self.stopped_at = False, self._clock()
                     self._end_run(self.stopped_at)
@@ -1436,8 +1559,9 @@ class ArbSearch:
         Finálny save_run behu enqueue vždy (FIFO za inflight zápismi)."""
         now = self._clock()
         with self._lock:
-            self._worker_stopping = True
-        self.error = "archív len v RAM (dvojitá porucha) — worker zastavený fail-closed"
+            self._claim_worker_retiring_locked()
+            self.error = "archív len v RAM (dvojitá porucha) — worker zastavený fail-closed"
+            self._wake.set()
         log.error("archív v RAM-only stave (ram_pending>0): pauza worker; epizódy ostávajú active, nové admissions pozastavené")
         try:
             with self._stats_lock:
@@ -1458,8 +1582,9 @@ class ArbSearch:
         lanes sa uzavru CENZUROVANE (nie ako obyčajný koniec trhu)."""
         log.exception("fatálna chyba arb workera — zastavujem")
         with self._lock:
-            self._worker_stopping = True
-        self.error = f"{type(e).__name__}: {e}"
+            self._claim_worker_retiring_locked()
+            self.error = f"{type(e).__name__}: {e}"
+            self._wake.set()
         now = self._clock()
         try:
             with self._lock:
@@ -1490,9 +1615,11 @@ class ArbSearch:
                     spent = self.run_once()
                 except Exception as e:  # noqa: BLE001 – chyba výpočtu nesmie zhodiť inšpektor; je vidno v UI
                     log.exception("arbitráž inšpektora zlyhala")
-                    self.error = f"{type(e).__name__}: {e}"
                     now = self._clock()
                     with self._lock:
+                        # Recoverable tick error: loop CONTINUES (next tick) —
+                        # worker is not retiring, so no stopping claim here.
+                        self.error = f"{type(e).__name__}: {e}"
                         changes = [(k, o) for k, ln in self.lanes.items()
                                    for o in ln.close_all(now, "chyba výpočtu", censored=True)]
                         self._finish(changes, None)
@@ -1508,8 +1635,13 @@ class ArbSearch:
             self._worker_fatal(e)
         finally:
             with self._lock:
-                if self._thread is threading.current_thread():
+                current = threading.current_thread()
+                if self._thread is current:
                     self._thread = None
+                    self._worker_owner = None
+                    self._worker_stopping = False
+                elif getattr(self, "_worker_owner", None) is current:
+                    self._worker_owner = None
                     self._worker_stopping = False
 
     # ------------------------------------------------------------------ výpočet
@@ -1623,7 +1755,9 @@ class ArbSearch:
                         if not hasattr(self, "_reval_runs"):
                             self._reval_runs = {}
                         self._reval_runs[opp_row.get("key")] = _run_id
-                        self.revalidator.trigger(opp_row, ci[0], now=t_now)
+                        self.revalidator.trigger(opp_row, ci[0], now=t_now,
+                                                 run_id=_run_id,
+                                                 worker_id=int(getattr(self, "_worker_id", 0) or 0))
                 except Exception:
                     log.debug("odložený revalidation trigger zlyhal", exc_info=True)
         summary = summarize(lane.key, inp.seq, lane.params, comp)
@@ -1812,10 +1946,19 @@ class ArbSearch:
 
     def revalidate_opportunity(self, opp_key: str, *, force: bool = True) -> dict:
         """Manuálna/API revalidácia. LIVE príležitosť nikdy neprejde refresh cestou
-        (gateway live nedokáže — baseline #5): vráti aktuálny stav bez invalidácie."""
+        (gateway live nedokáže — baseline #5): vráti aktuálny stav bez invalidácie.
+
+        PREMATCH admission je JEDNORAZOVÁ a pred dispatchom: pod Arb→writer
+        zachytí immutable (worker_id, run_id), uvoľní zámky a až potom volá
+        sync revalidation (žiadna sieť pod zámkami). Revalidátor nesie stamp
+        na zázname, callback ho číta z emisie. Ak outage začne až po admission,
+        výsledok sa zachová (outbox replay), neskoré odmietnutie neexistuje."""
         lane = None
         opp = None
         sb = None
+        is_live = False
+        stamp_run: str | None = None
+        stamp_worker: int | None = None
         with self._lock:
             for ln in self.lanes.values():
                 if opp_key in ln.opps:
@@ -1823,18 +1966,28 @@ class ArbSearch:
                     opp = dict(ln.opps[opp_key], legs=[dict(l) for l in ln.opps[opp_key]["legs"]])
                     active_tuple = ln._active.get(opp_key)
                     sb = active_tuple[0] if active_tuple is not None else None
-                    if not opp.get("live"):
-                        if self._archive_ram_blocked():
-                            return {"ok": False, "key": opp_key,
-                                    "error": "archív len v RAM — manuálna revalidácia odmietnutá"}
-                        if self.compare.run:
-                            self._reval_runs[opp_key] = self.compare.run["id"]
                     break
-        if opp is None or lane is None:
+            if opp is None:
+                raise KeyError("opportunity_not_found")
+            is_live = bool(opp.get("live"))
+            if not is_live:
+                # Admission + stamp atomicky PRED dispatchom (Arb → writer).
+                try:
+                    with self._admitted("manuálna revalidácia"):
+                        stamp_worker = int(getattr(self, "_worker_id", 0) or 0)
+                        stamp_run = self._current_run_id_locked()
+                        if not hasattr(self, "_reval_runs"):
+                            self._reval_runs = {}
+                        self._reval_runs[opp_key] = stamp_run
+                except ArchiveMutationBlocked:
+                    return {"ok": False, "key": opp_key,
+                            "error": "archív len v RAM — manuálna revalidácia odmietnutá"}
+        if lane is None:
             raise KeyError("opportunity_not_found")
-        is_live = bool(opp.get("live"))
-        res = self.revalidator.state_for(opp_key) if is_live \
-            else self.revalidator.revalidate_sync(opp, sb, force=force)
+        # Bez zámkov: pomalá sieťová revalidácia nesie immutable stamp.
+        res = self.revalidator.state_for(opp_key) if is_live else \
+            self.revalidator.revalidate_sync(
+                opp, sb, force=force, run_id=stamp_run, worker_id=stamp_worker)
         with self._lock:
             cur = lane.opps.get(opp_key)
             now = _now_from_clock(self)
@@ -1867,7 +2020,6 @@ class ArbSearch:
         `scope='pair', verdict='different'`) bez narušenia nesúvisiacich mapovaní, zaradí prípad
         do Review Queue a okamžite zneplatní aktívnu príležitosť v Inspectore.
         """
-        self._require_archive_admission("nahlásenie incorrect-match")
         now = self._clock()
         with self._lock:
             opp = None
@@ -1912,60 +2064,74 @@ class ArbSearch:
         pair_key = "|".join(unique_eids)
         note = (reason or "").strip() or "operator_incorrect_match"
 
-        # 1. Trvalé zamietnutie iba tohto konkrétneho páru (neovplyvní nesúvisiace mapovania)
-        override_recorded = False
-        try:
-            store = MatchStore(self.registry_path, panel=True)
+        # Atómová admission: pomalé hub lookupy sú nad týmto bodom; efektová
+        # časť (override/queue/invalidation/_finish) beží pod _lock→writer guardom.
+        with self._lock, self._admitted("nahlásenie incorrect-match"):
+            # Re-fence: príležitosť sa počas lookupov nesmie vymeniť/zaniknúť —
+            # inak by override/queue zaznamenali už neplatný pár.
+            cur_opp = None
+            for lane in self.lanes.values():
+                if opp_key in lane.opps:
+                    cur_opp = lane.opps[opp_key]
+                    break
+            _ep_snap = _num(opp.get("active_since")) or _num(opp.get("first_seen"))
+            _ep_cur = _num(cur_opp.get("active_since")) if cur_opp is not None else None
+            _ep_cur = _ep_cur or (_num(cur_opp.get("first_seen")) if cur_opp is not None else None)
+            if (cur_opp is None or _opp_fingerprint(cur_opp) != _opp_fingerprint(opp)
+                    or (_ep_snap is not None and _ep_cur is not None and _ep_cur != _ep_snap)):
+                raise KeyError("opportunity_not_found")
+            # 1. Trvalé zamietnutie iba tohto konkrétneho páru
+            override_recorded = False
             try:
-                store.add_override("pair", pair_key, "different", author=author, reason=note)
-                override_recorded = True
-            finally:
-                store.close()
-        except Exception:
-            log.warning("zápis pair override pre %s zlyhal", pair_key, exc_info=True)
-
-        # 2. Záznam do jednotnej Review Queue pre audit a XLSX pracovný tok
-        review_id = None
-        if self.review_queue is not None:
-            rec = self.review_queue.submit(
-                category="identity",
-                entity_type="event_match",
-                bookmaker="+".join(sorted({str(l.get("bookmaker") or "") for l in opp["legs"]})),
-                source="inspector_incorrect_match",
-                sport=str(opp["event"].get("sport") or ""),
-                competition=str(opp["event"].get("league") or ""),
-                native_identifiers={
-                    "opportunity_key": opp_key,
-                    "pair_key": pair_key,
-                    "market": opp.get("market"),
-                    "events": native_events,
-                },
-                raw_labels={
-                    "event": f"{opp['event'].get('home', '')} vs {opp['event'].get('away', '')}".strip(),
-                    "market": opp.get("label") or opp.get("market"),
-                    "legs": [
-                        f"{e['bookmaker']}: {e['home']} vs {e['away']} ({e['competition']})"
-                        for e in native_events
-                    ],
-                },
-                reason=f"operator_incorrect_match: {note}",
-                existing_evidence={
-                    "match_confidence": opp.get("match_confidence"),
-                    "identity_verified": opp.get("identity_verified"),
-                    "settlement": opp.get("settlement"),
-                    "profit": opp.get("profit"),
-                    "override_recorded": override_recorded,
-                    "operator_reason": note,
-                },
-                fixture_example={"opportunity": opp, "native_events": native_events, "reported_at": now},
-                impact_score=95.0,
-                dedup_key=f"incorrect_match|{pair_key}",
-                now=now,
-            )
-            review_id = rec.get("proposal_id") if isinstance(rec, dict) else None
-        # 3. Okamžité zneplatnenie príležitosti v aktívnych dráhach Inspectora
-        changes = []
-        with self._lock:
+                store = MatchStore(self.registry_path, panel=True)
+                try:
+                    store.add_override("pair", pair_key, "different", author=author, reason=note)
+                    override_recorded = True
+                finally:
+                    store.close()
+            except Exception:
+                log.warning("zápis pair override pre %s zlyhal", pair_key, exc_info=True)
+            # 2. Záznam do jednotnej Review Queue pre audit a XLSX pracovný tok
+            review_id = None
+            if self.review_queue is not None:
+                rec = self.review_queue.submit(
+                    category="identity",
+                    entity_type="event_match",
+                    bookmaker="+".join(sorted({str(l.get("bookmaker") or "") for l in opp["legs"]})),
+                    source="inspector_incorrect_match",
+                    sport=str(opp["event"].get("sport") or ""),
+                    competition=str(opp["event"].get("league") or ""),
+                    native_identifiers={
+                        "opportunity_key": opp_key,
+                        "pair_key": pair_key,
+                        "market": opp.get("market"),
+                        "events": native_events,
+                    },
+                    raw_labels={
+                        "event": f"{opp['event'].get('home', '')} vs {opp['event'].get('away', '')}".strip(),
+                        "market": opp.get("label") or opp.get("market"),
+                        "legs": [
+                            f"{e['bookmaker']}: {e['home']} vs {e['away']} ({e['competition']})"
+                            for e in native_events
+                        ],
+                    },
+                    reason=f"operator_incorrect_match: {note}",
+                    existing_evidence={
+                        "match_confidence": opp.get("match_confidence"),
+                        "identity_verified": opp.get("identity_verified"),
+                        "settlement": opp.get("settlement"),
+                        "profit": opp.get("profit"),
+                        "override_recorded": override_recorded,
+                        "operator_reason": note,
+                    },
+                    fixture_example={"opportunity": opp, "native_events": native_events, "reported_at": now},
+                    impact_score=95.0,
+                    dedup_key=f"incorrect_match|{pair_key}",
+                    now=now,
+                )
+                review_id = rec.get("proposal_id") if isinstance(rec, dict) else None
+            # 3. Okamžité zneplatnenie príležitosti v aktívnych dráhach Inspectora
+            changes = []
             for lkey, lane in self.lanes.items():
                 row = lane.opps.get(opp_key)
                 if row is not None and row.get("state") == "active":
@@ -1974,7 +2140,7 @@ class ArbSearch:
                                end_cause="operator_incorrect_match", end_kind="rejected")
                     lane._active.pop(opp_key, None)
                     changes.append((lkey, row))
-        self._finish(changes, None)
+            self._finish(changes, None)
 
         return {
             "ok": True,
