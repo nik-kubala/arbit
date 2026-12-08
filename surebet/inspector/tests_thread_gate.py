@@ -506,11 +506,16 @@ def test_revalidation_write_failure_claims_current_worker_before_start() -> None
 
     writer = BlockingWriter()
     arb, lane, reval = _callback_arb(clock, writer)
+    arb.interval = 1.0
     hold = threading.Event()
-    worker = threading.Thread(target=lambda: hold.wait(timeout=10), daemon=True, name="retiring-callback-worker")
-    worker.start()
+    def owned_loop():
+        assert hold.wait(timeout=10)
+        arb._loop()
+
+    worker = threading.Thread(target=owned_loop, daemon=True, name="retiring-callback-worker")
     arb._thread = worker
     arb._set_worker_owner(worker)
+    worker.start()
     starter_result: list = []
     starter = None
     try:
@@ -543,18 +548,19 @@ def test_revalidation_write_failure_claims_current_worker_before_start() -> None
         assert arb.compare.begins == 0 and arb.compare.ends == 0
         assert "ValueError" in (arb.error or "") and arb.running is False
         # Positive control: after the retiring worker exits, a clean restart works.
-        arb._thread = None
-        arb._worker_owner = None
-        arb._worker_stopping = False
         hold.set()
         worker.join(timeout=5)
         assert not worker.is_alive()
-        arb.run_once = lambda: 0.0  # type: ignore[method-assign]
+        assert arb._thread is None and not arb._worker_stopping
+        ticked = threading.Event()
+        arb.run_once = lambda: ticked.set() or 0.0  # type: ignore[method-assign]
         ok, why = arb.start(min_profit=2.0)
+        assert ticked.wait(timeout=5) and arb.running and not arb.error
         assert ok is True, why
         assert arb.stop(join_timeout=5.0) is True
     finally:
         fail_release.set()
+        hold.set()
         if starter is not None:
             starter.join(timeout=5)
         try:
