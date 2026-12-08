@@ -28,7 +28,7 @@ MATRIX_JS = r"""
     outcome: "home", bookmaker: "FortunaSK", source: "prematch", fixture: "fx1",
     market_id: "1", selection_id: "s1", price: 2.03, stake: 50, updated: 95, expires: 110,
     market_name: "1X2", selection_name: "home",
-    deep_link: withDl ? { betslip_url: "https://example.test/betslip/1", market_url: null, limitations: [] } : { betslip_url: null, market_url: null, limitations: ["deep_link_unavailable"] },
+    deep_link: withDl ? { betslip_url: "https://example.test/betslip/1", market_url: null, event_url: "https://www.fortuna.sk/event/1", best_navigation_url: null, limitations: [] } : { betslip_url: null, market_url: null, event_url: "https://www.fortuna.sk/event/1", best_navigation_url: null, limitations: ["market_link_unavailable"] },
     link: null,
   }];
   const mkOpp = (key, over) => ({
@@ -47,12 +47,12 @@ MATRIX_JS = r"""
     worst_payout: 101.5, profit_eur: 1.5, profit_pct: 1.5, theoretical_profit_pct: 1.5, delta_pct: 0,
     rounding_note: "cents_recomputed", payout_basis: "market_outcomes", constraints: [], uncertainty: [],
     states: [{ state: "home", payout: 101.5, profit_eur: 1.5, profit_pct: 1.5 }],
-    legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.03, stake: 50, payout: 101.5, fixture: "fx1", market_id: "1", selection_id: "s1" }] };
+    legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.03, stake: 50, payout: 101.5, fixture_id: "fx1", fixture: "fx1", market_id: "1", selection_id: "s1" }] };
   const cases = [
-    ["confirmed-actionable+dl", mkOpp("c1", { actionable: true, withDl: true, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk }, allocation: allocOk }), 100],
-    ["confirmed-actionable-dl", mkOpp("c2", { actionable: true, withDl: false, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk }, allocation: allocOk }), 100],
-    ["confirmed-nonactionable+dl", mkOpp("c3", { actionable: false, withDl: true, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk }, allocation: allocOk }), 100],
-    ["confirmed-nonactionable-dl", mkOpp("c4", { actionable: false, withDl: false, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk }, allocation: allocOk }), 100],
+    ["confirmed-actionable+dl", mkOpp("c1", { actionable: true, withDl: true, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
+    ["confirmed-actionable-dl", mkOpp("c2", { actionable: true, withDl: false, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
+    ["confirmed-nonactionable+dl", mkOpp("c3", { actionable: false, withDl: true, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
+    ["confirmed-nonactionable-dl", mkOpp("c4", { actionable: false, withDl: false, revalidation: { status: "confirmed", confirmed_profit: 1.5, allocation: allocOk, legs: [{ bookmaker: "FortunaSK", fixture_id: "fx1", market_id: "1", selection_id: "s1", outcome: "home", price: 2.03, confirmed_at: 99 }] }, allocation: allocOk }), 100],
     ["expired+dl", mkOpp("c5", { actionable: true, withDl: true, revalidation: { status: "detected" } }), 111],
     ["expired-dl", mkOpp("c6", { actionable: true, withDl: false, revalidation: { status: "detected" } }), 111],
   ];

@@ -2126,16 +2126,16 @@ function renderArbShell() {
       if (act === "start") {
         const r = await post("/api/arb/start", { min_profit: $("#arbmin").value, stake: $("#arbstake").value });
         if (r.data && r.data.state) { S.arb = r.data.state; ++S.arbReq; }
-        if (!r.data || r.data.ok !== true) S.arbMsg = (r.data && (r.data.message || r.data.error)) || `HTTP ${r.status}`;
+        if (!r.data || r.data.ok !== true) { S.arbNotice = ""; S.arbMsg = (r.data && (r.data.message || r.data.error)) || `HTTP ${r.status}`; }
         else { S.arbMsg = ""; S.arbNotice = "Hľadanie spustené."; }
       } else if (act === "stop") {
         const r = await post("/api/arb/stop");
         if (r.data && r.data.state) { S.arb = r.data.state; ++S.arbReq; }
-        if (!r.data || r.data.ok !== true) S.arbMsg = (r.data && (r.data.message || r.data.error)) || `HTTP ${r.status}`;
+        if (!r.data || r.data.ok !== true) { S.arbNotice = ""; S.arbMsg = (r.data && (r.data.message || r.data.error)) || `HTTP ${r.status}`; }
         else { S.arbMsg = ""; S.arbNotice = "Hľadanie zastavené – zobrazené príležitosti už nie sú čerstvé."; }
       }
     } catch (err) {
-      S.arbMsg = `Akciu sa nepodarilo vykonať: ${err.message}`;
+      { S.arbNotice = ""; S.arbMsg = `Akciu sa nepodarilo vykonať: ${err.message}`; }
     } finally { restore(); renderArbBody(); }
   });
   const histReload = () => { resetHistPage(); loadHist(true); };
@@ -2153,6 +2153,38 @@ function renderArbShell() {
   $("#histbody").addEventListener("click", async (e) => {
     const more = e.target.closest("button[data-histmore]");
     if (more && !more.disabled) { loadHist(false, true); return; }
+    const trBtn = e.target.closest("button[data-histtrans]");
+    if (trBtn && !trBtn.disabled) {
+      const epid = trBtn.getAttribute("data-histtrans"), cur = trBtn.getAttribute("data-cursor") || "";
+      trBtn.disabled = true; trBtn.textContent = "Načítavam…";
+      const reqT = S.hist.req;
+      try {
+        const d = await api(`/api/arb/history/episode?id=${enc(epid)}&limit=200&before_cursor=${enc(cur)}`);
+        if (reqT !== S.hist.req || S.route.view !== "arb") return;
+        const det = d && d.transitions;
+        if (Array.isArray(det)) {
+          for (const g of S.hist.groups) {
+            const ep = (g.episodes || []).find((x) => String(x.id) === String(epid));
+            if (!ep) continue;
+            if (!cur) {
+              // Prvá strana detailu nahrádza list-súhrny plnými snapshotmi (vrátane stredných).
+              ep.transitions = det.slice();
+              if (d.first) ep.first = d.first;
+              if (d.latest) ep.latest = d.latest;
+            } else {
+              const seenT = new Set((ep.transitions || []).map((t) => t.id));
+              ep.transitions = (ep.transitions || []).concat(det.filter((t) => t.id == null || !seenT.has(t.id)));
+            }
+            ep.transitions_total = d.transitions_total != null ? d.transitions_total : ep.transitions_total;
+            ep.next_cursor = d.next_cursor || null;
+            ep.detail_loaded = true;
+            break;
+          }
+        }
+      } catch (err) { S.hist.err = err.message; }
+      finally { renderHist(); }
+      return;
+    }
     const epBtn = e.target.closest("button[data-histepisodes]");
     if (!epBtn || epBtn.disabled) return;
     const gk = epBtn.getAttribute("data-histepisodes"), cur = epBtn.getAttribute("data-cursor");
@@ -2162,10 +2194,15 @@ function renderArbShell() {
       const h = S.hist, p = new URLSearchParams();
       p.set("group_key", gk); p.set("limit", "20");
       if (cur) p.set("cursor", cur);
+      if (h.q) p.set("q", h.q);
       if (h.state && h.state !== "all") p.set("state", h.state);
       if (h.endKind && h.endKind !== "all") p.set("end_kind", h.endKind);
+      if (h.sport) p.set("sport", h.sport);
+      if (h.bookmaker) p.set("bookmaker", h.bookmaker);
+      const mp = parseFloat(h.min); if (!isNaN(mp)) p.set("min_profit", String(mp));
+      if (h.live && h.live !== "all") p.set("live", h.live === "live" ? "1" : "0");
       const d = await api(`/api/arb/history/group?${p.toString()}`);
-      if (req !== S.hist.req) return;
+      if (req !== S.hist.req || S.route.view !== "arb") return;
       const grp = S.hist.groups.find((x) => x.group_key === gk);
       if (grp && Array.isArray(d.episodes)) {
         const seen = new Set((grp.episodes || []).map((x) => x.id));
@@ -2175,8 +2212,8 @@ function renderArbShell() {
         grp.episodes_truncated = !!grp.episodes_next_cursor;
       }
     } catch (err) {
-      S.hist.err = err.message;
-    } finally { renderHist(); }
+      if (req === S.hist.req) S.hist.err = err.message;
+    } finally { if (req === S.hist.req) renderHist(); }
   });
   if (S.arb) renderArbBody();
   if (S.hist.loaded) renderHist();
@@ -2202,6 +2239,7 @@ async function loadArb() {
       if (el) el.innerHTML = `<div class="banner bad">Stav arbitráže sa nepodarilo načítať: ${esc(e.message)}</div>`;
     } else {
       S.arbPollErr = true;
+      S.arbNotice = "";
       S.arbMsg = `Aktualizácia zlyhala, zobrazujem posledný stav: ${e.message}`;
       if (S.route.view === "arb") renderArbBody();
     }
@@ -2254,21 +2292,35 @@ function renderArbStatus() {
 // inak preliminary_allocation = rovnaký tvar z kandidátnych cien, preliminary:true, NIKDY akčná.
 // Jediný tvar výstupu (bez fallbackov): confirmed alokácia, alebo preliminary, alebo nič.
 function oppAllocation(o) {
-  const rv = (o && o.revalidation) || {};
-  if (rv.status === "confirmed") return (rv.allocation || o.allocation) || null;
-  return (o && o.preliminary_allocation) || null;
+  if (!o) return null;
+  if ("allocation" in o) return o.allocation || o.preliminary_allocation || null;
+  const rv = o.revalidation || {};
+  if (rv.status === "confirmed") return rv.allocation || null;
+  return o.preliminary_allocation || null;
+}
+function isGenuineLiveAlloc(o, alloc) {
+  // Lane genuine LIVE: view.allocation pripravená serverom len pri proved+actionable
+  // (active + identity_verified + settlement verified, guarantee_safe z aktuálnych cien).
+  // Revalidácia sa nevyžaduje; tlačidlo Overiť sa pre LIVE nikdy nevykreslí.
+  return !!(o && o.live && o.allocation && alloc === o.allocation && alloc && alloc.guarantee_safe === true && alloc.valid === true);
 }
 function isPrelimAlloc(o, alloc) {
   return !!alloc && alloc.preliminary === true;
 }
+function legMatches(x, leg) {
+  if (!x || !leg) return false;
+  if (!x.bookmaker || !leg.bookmaker || String(x.bookmaker) !== String(leg.bookmaker)) return false;
+  const xf = x.fixture_id ?? x.fixture ?? "";
+  const lf = leg.fixture ?? "";
+  if (!xf || !lf || String(xf) !== String(lf)) return false;
+  if (x.market_id != null && leg.market_id != null && String(x.market_id) !== String(leg.market_id)) return false;
+  if (x.selection_id != null && leg.selection_id != null) return String(x.selection_id) === String(leg.selection_id);
+  if (x.outcome != null && leg.outcome != null && x.selection_id == null) return String(x.outcome) === String(leg.outcome);
+  return false;
+}
 function allocLegFor(alloc, leg) {
   if (!alloc || !Array.isArray(alloc.legs)) return null;
-  return alloc.legs.find((x) => x && (
-    (x.fixture && leg.fixture && String(x.fixture) === String(leg.fixture)
-      && (x.selection_id === leg.selection_id || x.market_id === leg.market_id || !x.selection_id))
-    || (x.bookmaker === leg.bookmaker && x.selection_id && x.selection_id === leg.selection_id)
-    || (x.bookmaker === leg.bookmaker && x.outcome === leg.outcome && !x.selection_id)
-  )) || null;
+  return alloc.legs.find((x) => legMatches(x, leg)) || null;
 }
 const numOrNull = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(+v) ? +v : null);
 function allocNumbers(alloc, o) {
@@ -2361,11 +2413,15 @@ function oppCard(o, a, n, opened) {
   const rvStatus = rv.status || "detected";
   const alloc = oppAllocation(o);
   const nums = allocNumbers(alloc, o);
-  const prelim = isPrelimAlloc(o, alloc) && !!nums;
-  const confirmedAlloc = (rvStatus === "confirmed" && !!nums && !prelim);
-  const guaranteedAlloc = confirmedAlloc && nums.guaranteed;
+  const genuineLive = isGenuineLiveAlloc(o, alloc);
+  const settStatusEarly = o.settlement_status || (o.settlement === "verified" ? "compatible" : o.settlement === "incompatible" ? "incompatible" : "unknown");
+  const expiredEarly = !(o.state === "active" && verified) && (o.state !== "active" || rvStatus === "invalidated" || (o.identity_valid_until && o.identity_valid_until <= n));
+  const prelimBlocked = o.state !== "active" || !a.running || expiredEarly || rvStatus === "invalidated" || settStatusEarly === "incompatible";
+  const prelim = !genuineLive && !prelimBlocked && isPrelimAlloc(o, alloc) && !!nums && o.allocation !== alloc;
+  const guaranteedAlloc = ((rvStatus === "confirmed" || genuineLive) && !!nums && nums.guaranteed);
+  const confirmedUnguaranteed = (rvStatus === "confirmed" && o.actionable === true && !!nums && !nums.guaranteed && !prelimBlocked);
   const actionable = verified && o.actionable && !prov && guaranteedAlloc && nums.valid;
-  const showStakes = actionable || prelim;
+  const showStakes = actionable || prelim || confirmedUnguaranteed;
   const mcf = o.match_confidence;
   const rawScore = mcf && Number.isFinite(mcf.score) ? mcf.score : null;
   const demoted = rawScore === 100 && !verified;
@@ -2388,18 +2444,14 @@ function oppCard(o, a, n, opened) {
       <td>${sup || '<span class="dim">–</span>'}</td><td>${miss || '<span class="dim">–</span>'}</td></tr>`;
   };
   const rvLegs = Array.isArray(rv.legs) ? rv.legs : [];
-  const rvLegFor = (l, i) => {
-    const hit = rvLegs.find((x) => x && x.fixture && l.fixture && String(x.fixture) === String(l.fixture)
-      && (x.selection_id === l.selection_id || x.market_id === l.market_id || !x.selection_id));
-    return hit || rvLegs[i] || null;
-  };
+  const rvLegFor = (l, i) => rvLegs.find((x) => legMatches(x, l)) || null;
   const expiredCard = !(o.state === "active" && verified) && (o.state !== "active" || rvStatus === "invalidated" || (o.identity_valid_until && o.identity_valid_until <= n));
-  const rvTag = isLive
-    ? (rvStatus === "confirmed" ? `<span class="tag ok" title="Manuálne overenie pre LIVE sa neponúka; stav nižšie je posledné potvrdenie servera.">potvrdená</span>` : "")
-    : expiredCard
+  const rvTag = expiredCard
       ? `<span class="tag bad" title="Platnosť vypršala alebo bola zneplatnená – bez akcie, len záznam.">expirovaná</span>`
-      : rvStatus === "confirmed"
-        ? `<span class="tag ok" title="Čerstvo overené kurzy (${esc(rv.reason || "confirmed")})">potvrdená${rv.confirmed_profit != null ? ` (${Number(rv.confirmed_profit).toFixed(2)} %)` : ""}</span>`
+      : isLive
+        ? (rvStatus === "confirmed" ? `<span class="tag ok" title="Manuálne overenie pre LIVE sa neponúka; stav nižšie je posledné potvrdenie servera.">potvrdená</span>` : rvStatus === "invalidated" ? `<span class="tag bad" title="Revalidácia neprešla: ${esc(rv.reason || "invalidated")}">zneplatnená</span>` : "")
+        : rvStatus === "confirmed"
+        ? (o.actionable === true ? `<span class="tag ok" title="Čerstvo overené kurzy (${esc(rv.reason || "confirmed")})">potvrdená${rv.confirmed_profit != null ? ` (${Number(rv.confirmed_profit).toFixed(2)} %)` : ""}</span>` : `<span class="tag stale" title="Server nepotvrdil akčnosť (dôkaz zamietnutý) – bez garancie a bez akcií.">potvrdenie zamietnuté</span>`)
         : rvStatus === "refreshing"
           ? `<span class="tag warn" title="Prebieha prioritné overenie kurzov u stávkoviek">overuje sa…</span>`
           : rvStatus === "invalidated"
@@ -2411,8 +2463,8 @@ function oppCard(o, a, n, opened) {
     : settStatus === "incompatible"
       ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div><b>Confirmed incompatible settlement rules</b> (neakčná)${o.settlement_warning_reason ? ` — ${esc(o.settlement_warning_reason)}` : ""}</div></div>`
       : "";
-  const displayProfit = guaranteedAlloc && nums.roi !== null ? nums.roi
-    : (confirmedAlloc && rv.confirmed_profit != null ? rv.confirmed_profit : (prelim && nums.roi !== null ? nums.roi : o.profit));
+  const displayProfit = ((guaranteedAlloc || confirmedUnguaranteed) && nums.roi !== null) ? nums.roi
+    : (guaranteedAlloc && rv.confirmed_profit != null ? rv.confirmed_profit : (prelim && nums.roi !== null ? nums.roi : o.profit));
   const ROUND_LABEL = { as_allocated: "bez prepočtu zaokrúhlenia", cents_recomputed: "prepočítané na centy", step_rounding_recomputed: "zaokrúhlené na krok vkladu" };
   const prelimNote = prelim ? `<span class="tag stale" title="Podmienená allokácia z aktuálnych kandidátnych cien. Nie je potvrdená revalidáciou – pred stávkou over kurzy. Bez garancie.">podmienené vklady · bez garancie</span>` : "";
   const allocSummary = showStakes && nums ? `<div class="alloc-line">
@@ -2433,17 +2485,19 @@ function oppCard(o, a, n, opened) {
   const legRows = (o.legs || []).map((l, i) => {
     const al = allocLegFor(alloc, l);
     const rl = rvLegFor(l, i);
-    const stake = showStakes ? (numOrNull(al && al.stake) !== null ? numOrNull(al.stake) : numOrNull(l.stake)) : null;
-    const payout = showStakes ? (numOrNull(al && al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(l.price) !== null ? Math.round(stake * numOrNull(l.price) * 100) / 100 : null)) : null;
+    const legPriceEarly = (al && al.price != null ? al.price : l.price);
+    const stake = showStakes && al ? numOrNull(al.stake) : null;
+    const payout = showStakes && al ? (numOrNull(al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(legPriceEarly) !== null ? Math.round(stake * numOrNull(legPriceEarly) * 100) / 100 : null)) : null;
     const dl = l.deep_link || null;
-    const rawDl = dl ? (dl.betslip_url || dl.market_url || null) : null;
+    const rawDl = dl ? (dl.betslip_url || dl.market_url || dl.best_navigation_url || dl.event_url || null) : null;
     const dlUrl = actionable && rawDl ? httpUrl(rawDl) : null;
-    const dlLabel = dl && dl.betslip_url ? "Tiket" : dl && dl.market_url ? "Trh" : "Zápas";
+    const dlLabel = dl && dl.betslip_url ? "Tiket" : dl && (dl.market_url || dl.best_navigation_url) ? "Trh" : "Zápas";
     const dlLim = (dl && Array.isArray(dl.limitations) && dl.limitations.length) ? dl.limitations.join(", ") : "deep_link_unavailable";
     const legAction = !actionable ? "–"
       : dlUrl ? `<a class="btn" href="${esc(dlUrl)}" target="_blank" rel="noopener noreferrer" title="Overený deep-link (${esc(dlLabel)}): len navigácia, bez automatickej stávky.">${I.ext} ${dlLabel}</a>`
-      : (l.link && httpUrl(l.link) ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : `<span class="dim" title="${esc(dlLim)}">nedostupné</span>`);
-    const legPrice = (al && al.price != null ? al.price : l.price);
+      : dl ? `<span class="dim" title="${esc(dlLim)}">nedostupné</span>`
+      : `<span class="dim" title="${esc(dlLim)}">nedostupné</span>`;
+    const legPrice = legPriceEarly;
     const age = quoteAgeHtml(legQuoteTs(l, rl, al), n);
     return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
       <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : esc(l.selection_name || l.outcome || "?")}</td>
@@ -2482,7 +2536,7 @@ function oppCard(o, a, n, opened) {
 // Skupina = stabilná príležitosť (group_key). Epizódy sa nikdy nemiešajú s aktívnym stavom:
 // historická epizóda nemá akčné tlačidlá ani odkazy na stávky, aj keď bola kedysi potvrdená.
 function resetHistPage() {
-  Object.assign(S.hist, { groups: [], before: null, beforeKey: null, hasMore: false, truncated: false, loaded: false, err: null, nextCursor: null, nextBefore: null });
+  Object.assign(S.hist, { groups: [], before: null, beforeKey: null, hasMore: false, truncated: false, loaded: false, err: null, nextCursor: null, nextBefore: null, total: null });
 }
 function histQuery(append) {
   const h = S.hist, p = new URLSearchParams();
@@ -2509,11 +2563,14 @@ async function loadHist(reset = false, append = false) {
     if (req !== S.hist.req || S.route.view !== "arb") return;
     if (!d.enabled) { S.hist.groups = []; S.hist.err = "História nie je povolená na tomto serveri."; S.hist.loaded = true; return; }
     const rows = Array.isArray(d.rows) ? d.rows : [];
-    S.hist.groups = append && !reset ? S.hist.groups.concat(rows) : rows;
+    if (append && !reset) {
+      const seenG = new Set(S.hist.groups.map((x) => x.group_key || x.key));
+      S.hist.groups = S.hist.groups.concat(rows.filter((x) => !seenG.has(x.group_key || x.key)));
+    } else S.hist.groups = rows;
     if (d.total != null) S.hist.total = d.total;
     S.hist.nextCursor = d.next_cursor || null;
     S.hist.nextBefore = d.next_before != null ? d.next_before : null;
-    S.hist.hasMore = !!(d.next_cursor || d.next_before != null || (d.total != null && S.hist.groups.length < d.total));
+    S.hist.hasMore = !!(d.next_cursor || d.next_before != null);
     S.hist.truncated = !!d.truncated;
     S.hist.err = null; S.hist.loaded = true;
   } catch (e) {
@@ -2530,15 +2587,30 @@ function histGroupLive(g) {
   const eps = g.episodes || [];
   return eps.some((e) => e.live === true || (e.latest && e.latest.live) || (e.first && e.first.live));
 }
+function histBadge(v, okLabel, badLabel) {
+  if (v === true) return `<span class="tag ok">${esc(okLabel)}</span>`;
+  if (v === false) return `<span class="tag bad">${esc(badLabel)}</span>`;
+  return `<span class="tag stale">neznáme</span>`;
+}
+function histVerifyBadges(row) {
+  const r = row || {};
+  return `${histBadge(r.identity_verified, "identita overená", "identita neoverená")} ${histBadge(r.publication_verified, "publikované overené", "publikované neoverené")}`;
+}
 function histTransitionsHtml(eps) {
   const trs = (eps && eps.transitions) || [];
   if (!trs.length) return '<span class="dim">bez zaznamenaných zmien</span>';
   const kindSk = { appeared: "vznikla", profit_changed: "zmena zisku", revalidated: "revalidácia", invalidated: "zneplatnená", interrupted: "prerušená", state_changed: "zmena stavu", imported: "importovaná" };
-  return `<table class="tbl"><tr><th>Kedy</th><th>Zmena</th><th>Stav</th><th class="num">Zisk %</th><th>Dôvod / revalidácia</th></tr>` +
+  const snapLegs = (t) => {
+    const snap = t.data || t.snapshot || null;
+    const legs = (snap && Array.isArray(snap.legs)) ? snap.legs : (Array.isArray(t.legs) ? t.legs : []);
+    if (!legs.length) return "";
+    return `<div class="dim mono">${legs.map((l) => `${esc(l.bookmaker || "?")}:${esc(l.outcome || "?")}@${price(l.price)} stake ${fmtMoney(l.stake)}`).join(" · ")}</div>`;
+  };
+  return `<table class="tbl"><tr><th>#</th><th>Kedy</th><th>Zmena</th><th>Stav</th><th class="num">Zisk %</th><th>Overenie</th><th>Dôvod / revalidácia / snapshot</th></tr>` +
     trs.map((t) => {
       const rv = t.revalidation || {};
       const rvTxt = rv.status ? `${rv.status}${rv.confirmed_profit != null ? ` (${fmtN2(rv.confirmed_profit)} %)` : ""}${rv.completed_at ? ` · ${esc(fmtFull(+rv.completed_at))}` : ""}` : "";
-      return `<tr><td>${esc(fmtFull(t.at))}</td><td>${esc(kindSk[t.kind] || t.kind || "–")}</td><td>${esc(t.state || "–")}</td><td class="num mono">${fmtN2(t.profit)}</td><td>${esc(t.reason || "")}${rvTxt ? `<div class="dim">${esc(rvTxt)}</div>` : ""}</td></tr>`;
+      return `<tr><td class="mono dim">${esc(t.id ?? "–")}</td><td>${esc(fmtFull(t.at))}</td><td>${esc(kindSk[t.kind] || t.kind || "–")}</td><td>${esc(t.state || "–")}</td><td class="num mono">${fmtN2(t.profit)}</td><td>${histVerifyBadges(t)}</td><td>${esc(t.reason || "")}${rvTxt ? `<div class="dim">${esc(rvTxt)}</div>` : ""}${snapLegs(t)}</td></tr>`;
     }).join("") + "</table>";
 }
 function histEpisodeHtml(ep) {
@@ -2551,12 +2623,18 @@ function histEpisodeHtml(ep) {
       legs.map((l) => `<tr><td class="mono">${esc(l.outcome || "?")}</td><td>${esc(l.bookmaker || "?")}</td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("") + "</table>";
   };
   const stateSk = ep.state === "active" ? "aktívna (vtedy)" : ep.state === "interrupted" ? "prerušená" : "zaniknutá";
+  const trs = ep.transitions || [];
+  const trTotal = ep.transitions_total != null ? ep.transitions_total : (ep.transitions_count != null ? ep.transitions_count : trs.length);
+  const detailBtn = !ep.detail_loaded
+    ? `<div class="feed-foot"><button class="btn" data-histtrans="${esc(ep.id)}" data-cursor="">Načítať detaily (${esc(trs.length)} z ${esc(trTotal)} zmien)</button></div>`
+    : (ep.next_cursor ? `<div class="feed-foot"><button class="btn" data-histtrans="${esc(ep.id)}" data-cursor="${esc(ep.next_cursor)}">Načítať ďalšie zmeny (${esc(trs.length)} z ${esc(trTotal)})</button></div>` : "");
   return `<div class="hist-ep">
     <div><b>Epizóda</b> <span class="mono dim">#${esc(ep.id ?? "–")}</span> · ${esc(stateSk)} · ${esc(fmtFull(ep.since ?? ep.started))} → ${ep.ended_at ? esc(fmtFull(ep.ended_at)) : "ešte bežala pri poslednom zápise"} · zisk ${fmtN2(ep.profit ?? latest.profit)} % · najlepší ${fmtN2(ep.best_profit ?? latest.best_profit)} %${ep.origin === "legacy_import" ? ' · <span class="dim">importovaná zo staršej histórie (počiatočný stav je odhad)</span>' : ""}
+    <div style="margin-top:4px">${histVerifyBadges(ep)}</div>
     ${ep.reason ? `<div class="dim">${esc(ep.reason)}</div>` : ""}</div>
     ${legsHtml(first, "Prvý zaznamenaný stav (nemenný):")}
     ${legsHtml(latest, "Posledný zaznamenaný stav:")}
-    <div class="dim" style="margin-top:6px">Zmeny:</div>${histTransitionsHtml(ep)}
+    <div class="dim" style="margin-top:6px">Zmeny:</div>${histTransitionsHtml(ep)}${detailBtn}
   </div>`;
 }
 function renderHist() {
@@ -2612,16 +2690,16 @@ document.addEventListener("click", async e => {
       if (res.status === 200 && d.state) {
         S.arb = d.state; ++S.arbReq;
         const rv = d.revalidation || {};
-        if (rv.status === "confirmed") S.arbNotice = "Kurzy potvrdené – zobrazená alokácia je z čerstvých cien.";
-        else if (rv.status === "invalidated") S.arbMsg = `Revalidácia neprešla (${rv.reason || "invalidated"}) – príležitosť je zneplatnená.`;
-        else S.arbNotice = `Revalidácia: ${rv.status || "hotovo"}.`;
+        if (rv.status === "confirmed") { S.arbMsg = ""; S.arbNotice = "Kurzy potvrdené – zobrazená alokácia je z čerstvých cien."; }
+        else if (rv.status === "invalidated") { S.arbNotice = ""; S.arbMsg = `Revalidácia neprešla (${rv.reason || "invalidated"}) – príležitosť je zneplatnená.`; }
+        else { S.arbMsg = ""; S.arbNotice = `Revalidácia: ${rv.status || "hotovo"}.`; }
         renderArbBody();
       } else {
-        S.arbMsg = `Overenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || "neznáma chyba"}`;
+        { S.arbNotice = ""; S.arbMsg = `Overenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || "neznáma chyba"}`; }
         renderArbBody();
       }
     } catch (err) {
-      S.arbMsg = `Overenie sa nepodarilo odoslať: ${err.message}`;
+      { S.arbNotice = ""; S.arbMsg = `Overenie sa nepodarilo odoslať: ${err.message}`; }
       renderArbBody();
     } finally {
       revalBtn.disabled = false;
@@ -2638,10 +2716,10 @@ document.addEventListener("click", async e => {
     try {
       const res = await post("/api/arb/incorrect-match", { key, reason });
       const d = res.data || {};
-      if (res.status === 200 && d.state) { S.arb = d.state; ++S.arbReq; S.arbNotice = "Nesprávna zhoda nahlásená."; renderArbBody(); }
-      else { S.arbMsg = `Nahlásenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || "neznáma chyba"}`; renderArbBody(); }
+      if (res.status === 200 && d.state) { S.arb = d.state; ++S.arbReq; { S.arbMsg = ""; S.arbNotice = "Nesprávna zhoda nahlásená."; } renderArbBody(); }
+      else { { S.arbNotice = ""; S.arbMsg = `Nahlásenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || "neznáma chyba"}`; } renderArbBody(); }
     } catch (err) {
-      S.arbMsg = `Nahlásenie sa nepodarilo odoslať: ${err.message}`;
+      { S.arbNotice = ""; S.arbMsg = `Nahlásenie sa nepodarilo odoslať: ${err.message}`; }
       renderArbBody();
     } finally {
       badBtn.disabled = false;

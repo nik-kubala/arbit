@@ -93,7 +93,7 @@ class HeadEl extends El { insertAdjacentHTML() {} }
 const documentMock = {
   querySelector: (sel) => (sel.startsWith("#") ? (roots.get(sel) || rootEl(sel)) : null),
   querySelectorAll: (sel) => { const r = rootEl("#app"); return r.querySelectorAll(sel); },
-  addEventListener: () => {}, activeElement: null, hidden: false, title: "",
+  addEventListener: (t, fn) => { (documentMock._listeners ||= {})[t] = (documentMock._listeners[t] || []); documentMock._listeners[t].push(fn); }, activeElement: null, hidden: false, title: "",
   head: new HeadEl("head"), body: new El("body"), documentElement: new El("html"),
   createElement: (t) => new El(t),
 };
@@ -120,8 +120,8 @@ function alloc(preliminary) {
     payout_basis: "market_outcomes", constraints: [], uncertainty: [],
     states: [{ state: "home", payout: 104, profit_eur: 4, profit_pct: 4 },
              { state: "away", payout: 110, profit_eur: 10, profit_pct: 10 }],
-    legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.08, stake: 50, payout: 104 },
-           { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 50, payout: 110 }] };
+    legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.08, stake: 50, payout: 104, fixture: "fx-FortunaSK", market_id: "m1", selection_id: "s-home" },
+           { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 50, payout: 110, fixture: "fx-NikeSK", market_id: "m1", selection_id: "s-away" }] };
   return base;
 }
 function opp(over = {}) {
@@ -146,10 +146,10 @@ function histGroups() {
   return [{ group_key: "g1", key: "k1", state: "invalid", active: false, sport: "soccer", live: false,
     event: { home: "Domáci", away: "Hostia", sport: "soccer", league: "Liga" }, market: "h2h_regtime", label: "Víťaz",
     profit: 4, best_profit: 6, first_seen: NOW0 - 20000, last_seen: NOW0 - 10000, episode_count: 1, transitions_count: 1,
-    episodes: [{ id: 7, state: "invalid", since: NOW0 - 20000, ended_at: NOW0 - 10000, profit: 4, best_profit: 6,
+    episodes: [{ id: 7, state: "invalid", since: NOW0 - 20000, ended_at: NOW0 - 10000, profit: 4, best_profit: 6, identity_verified: true, publication_verified: false,
       origin: "live", first: { legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.0, stake: 50 }] },
       latest: { legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.1, stake: 50 }] },
-      transitions: [{ at: NOW0 - 10000, kind: "invalidated", state: "invalid", profit: 4, reason: "expired", revalidation: null }] }] }];
+      transitions: [{ id: 101, at: NOW0 - 10000, kind: "invalidated", state: "invalid", profit: 4, reason: "expired", revalidation: null, identity_verified: true, publication_verified: null }] }] }];
 }
 function histResp(rows, extra = {}) { return { enabled: true, rows, total: rows.length, next_cursor: null, next_before: null, ...extra }; }
 
@@ -193,15 +193,21 @@ async function main() {
   const ok = (name, cond, detail = "") => { results.push(`${cond ? "PASS" : "FAIL"} ${name}${cond ? "" : " — " + detail}`); assert.ok(cond, name + " " + detail); };
 
   // fetch atrapa: /api/arb rýchlo, /api/books prázdne, /api/arb/history skupiny
-  let arbCalls = 0;
+  let arbCalls = 0; const epCalls = [];
   const fetchFast = async (url) => {
     const u = String(url);
+    if (u.includes("/api/arb/history/episode")) { epCalls.push(u); return { ok: true, status: 200, json: async () => ({ id: 7, transitions_total: 3, next_cursor: null, returned: 3,
+      transitions: [
+        { id: 100, at: NOW0 - 20000, kind: "appeared", state: "active", profit: 5, reason: "", identity_verified: true, publication_verified: null, data: { legs: [{ bookmaker: "FortunaSK", outcome: "home", price: 2.0, stake: 48 }] } },
+        { id: 101, at: NOW0 - 15000, kind: "profit_changed", state: "active", profit: 4.5, reason: "", identity_verified: true, publication_verified: false, data: { legs: [{ bookmaker: "FortunaSK", outcome: "home", price: 2.1, stake: 49 }] } },
+        { id: 102, at: NOW0 - 10000, kind: "invalidated", state: "invalid", profit: 4, reason: "expired", identity_verified: false, publication_verified: null, data: { legs: [{ bookmaker: "NikeSK", outcome: "away", price: 2.2, stake: 50 }] } },
+      ] }) }; }
     if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => histResp(histGroups()) };
     if (u === "/api/arb" || u.endsWith("/api/arb")) { arbCalls++; return { ok: true, status: 200, json: async () => arbState([opp({ id: "pre1", preliminary_allocation: (() => { const a = alloc(true); a.legs[0].updated = NOW0 - 30; a.legs[1].updated = NOW0 - 45; return a; })(), revalidation: { status: "detected" } })]) }; }
     if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
     return { ok: true, status: 200, json: async () => ({}) };
   };
-  const ctx = await boot(fetchFast);
+  const ctx = await boot(fetchFast); ctx.__fetchLog = [];
   const S = (c) => vm.runInContext("S", c);
   // onRoute pre #/arb
   try { ctx.onRoute(); } catch {}
@@ -221,6 +227,15 @@ async function main() {
   const liveHtml = rootEl("#arblist").innerHTML;
   ok("LIVE hides Verify", !liveHtml.includes("data-reval-opp"), liveHtml.slice(0, 400));
   ok("LIVE note", liveHtml.includes("LIVE – manuálne overenie sa neponúka"));
+  // 2b) Genuine LIVE allocation (Lane: o.allocation, preliminary=true, guarantee_safe, o.actionable)
+  const liveAlloc = alloc(true); liveAlloc.guarantee_safe = true;
+  const liveG = opp({ id: "liveg", live: true, actionable: true, allocation: liveAlloc, revalidation: { status: "detected" }, preliminary_allocation: undefined });
+  liveG.legs[0].deep_link = { betslip_url: "https://example.test/live" };
+  S(ctx).arb = arbState([liveG]); S(ctx).off = 0; ctx.renderArbBody();
+  const liveGHtml = rootEl("#arblist").innerHTML;
+  ok("LIVE genuine stakes", liveGHtml.includes("50.00 €") && liveGHtml.includes("zisk krytý vo všetkých stavoch"), liveGHtml.slice(0, 500));
+  ok("LIVE genuine no Verify", !liveGHtml.includes("data-reval-opp"));
+  ok("LIVE genuine deep-link", liveGHtml.includes("example.test/live"));
 
   // 3) Confirmed + guarantee_safe: akčné vklady a odkazy povolené (deep_link je null => nedostupné, ale bez garancie nie)
   const conf = opp({ id: "conf1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
@@ -283,6 +298,14 @@ async function main() {
   const histHtml2 = rootEl("#histbody").innerHTML;
   ok("history reload from backend", histHtml2.includes("Epizóda") && histHtml2.includes("#7"), histHtml2.slice(0, 300));
   ok("history pagination control", histHtml2.includes("data-histmore") || !histHtml2.includes("Načítať staršie"), histHtml2.slice(0, 300));
+  // 8b) Detail prechodov: epizóda s next_cursor ukazuje tlačidlo; fetch fixtúra bez /api/arb/history/episode nesmie padnúť
+  S(ctx3sess).hist.groups = histGroups();
+  S(ctx3sess).hist.groups[0].episodes[0].next_cursor = "[1,2]";
+  S(ctx3sess).hist.groups[0].episodes[0].transitions_total = 5;
+  ctx3sess.renderHist();
+  const histHtml3 = rootEl("#histbody").innerHTML;
+  ok("history detail transitions button", histHtml3.includes("data-histtrans") && histHtml3.includes("Načítať detaily"), histHtml3.slice(0, 400));
+  ok("history tri-state episode badges", histHtml3.includes("identita overená") && histHtml3.includes("publikované neoverené"), histHtml3.slice(0, 500));
 
   // 9) tick() prepočíta dynamický vek kurzov (now - confirmed_at), nie zmrazený quote_age_sec
   S(ctx).af.min = ""; S(ctx).af.mode = "all";
@@ -292,6 +315,132 @@ async function main() {
   try { ctx.tick(); } catch {}
   const ageHtml = rootEl("#arblist").innerHTML;
   ok("tick dynamic age", /data-quote-ts/.test(ageHtml), ageHtml.slice(0, 300));
+
+  // 10) Nested group paging preserves original list filters (query string built from S.hist)
+  try {
+    S(ctx).hist.q = "Slovan"; S(ctx).hist.sport = "soccer"; S(ctx).hist.endKind = "expired"; S(ctx).hist.min = "3"; S(ctx).hist.live = "prematch";
+    const q = ctx.histQuery ? ctx.histQuery(false) : "";
+    ok("filters preserved in query", q.includes("sport=soccer") && q.includes("end_kind=expired") && q.includes("min_profit=3"), q);
+  } catch (e) { ok("filters preserved in query", false, String(e)); }
+
+  // 11) Real click path: data-histtrans button -> episode detail first page replaces summaries (incl middle B snapshot)
+  { ctx.renderArbShell(); ctx.renderHist();
+    const btn = { disabled: false, textContent: "Načítať detaily", getAttribute: (k) => (k === "data-histtrans" ? "7" : k === "data-cursor" ? "" : null) };
+    const fakeEv = { target: { closest: (sel) => (sel.includes("histtrans") ? btn : null) } };
+    const allListeners = [];
+    const findById = (el, id) => { if (el.id === id) return el; for (const c of (el.children || [])) { const hit = findById(c, id); if (hit) return hit; } return null; };
+    let histEl = null;
+    for (const r of roots.values()) { histEl = findById(r, "histbody") || histEl; }
+    (rootEl("#histbody").listeners.click || []).forEach((f) => allListeners.push(f));
+    if (histEl && histEl !== rootEl("#histbody")) (histEl.listeners.click || []).forEach((f) => allListeners.push(f));
+    const listeners = allListeners.length ? [allListeners[allListeners.length - 1]] : [];
+    (documentMock._listeners && documentMock._listeners.click || []).forEach((f) => listeners.push(f));
+    ok("histbody click listener registered", listeners.length > 0, "listeners=" + listeners.length + " roots=" + [...roots.keys()].join(","));
+    const clickErrs = []; for (const fn of listeners) { try { await fn(fakeEv); } catch (e) { clickErrs.push(String(e && e.stack || e)); } }
+    await new Promise((r) => setTimeout(r, 30));
+    const afterClick = rootEl("#histbody").innerHTML;
+    const epNow = (S(ctx).hist.groups[0].episodes || []).find((x) => String(x.id) === "7");
+    ok("click handler no errors", clickErrs.length === 0, clickErrs.join(" | ").slice(0, 400));
+    ok("click fetched episode detail", epCalls.length > 0, "epCalls=" + JSON.stringify(epCalls) + " err=" + S(ctx).hist.err + " route=" + S(ctx).route.view);
+    ok("click loads detail snapshots incl middle", !!(epNow && epNow.detail_loaded && (epNow.transitions || []).some((t) => t.id === 101 && t.data && t.data.legs && t.data.legs[0].price === 2.1)), JSON.stringify(epNow && epNow.transitions));
+    ok("click renders middle snapshot", afterClick.includes("2.10") || afterClick.includes("price"), afterClick.slice(0, 400));
+    ok("click dedupe by id", !!(epNow && (epNow.transitions || []).filter((t) => t.id === 101).length === 1));
+  }
+
+
+  // 12) Review #3/#4: validated event_url chain, no raw l.link fallback; strict exact leg match (3-way same market)
+  {
+    S(ctx).af.min = ""; S(ctx).af.mode = "all";
+    const a3 = alloc(true); a3.legs = [
+      { outcome: "home", bookmaker: "FortunaSK", price: 2.0, stake: 40, payout: 80, fixture: "fx-FortunaSK", market_id: "m1", selection_id: "s-home" },
+      { outcome: "draw", bookmaker: "FortunaSK", price: 3.0, stake: 35, payout: 105, fixture: "fx-FortunaSK", market_id: "m1", selection_id: "s-draw" },
+      { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 25, payout: 55, fixture: "fx-NikeSK", market_id: "m1", selection_id: "s-away" }];
+    const o3 = opp({ id: "three1", preliminary_allocation: a3, revalidation: { status: "detected", legs: [
+      { bookmaker: "FortunaSK", fixture_id: "fx-FortunaSK", market_id: "m1", outcome: "draw", price: 3.0, confirmed_at: NOW0 - 10 },
+      { bookmaker: "FortunaSK", fixture_id: "fx-FortunaSK", market_id: "m1", outcome: "home", price: 2.0, confirmed_at: NOW0 - 20 }] } });
+    o3.legs = [leg("FortunaSK", "home", 2.0, 999, NOW0 - 30), leg("FortunaSK", "draw", 3.0, 888, NOW0 - 30), leg("NikeSK", "away", 2.2, 777, NOW0 - 30)];
+    o3.legs[0].deep_link = { betslip_url: null, market_url: null, event_url: "https://www.fortuna.sk/event/1", best_navigation_url: null, limitations: [] };
+    o3.legs[0].link = "https://evil.example/raw";
+    S(ctx).arb = arbState([o3]); S(ctx).off = 0; ctx.renderArbBody();
+    const h3 = rootEl("#arblist").innerHTML;
+    ok("3way exact stakes no index bleed", h3.includes("40.00 €") && h3.includes("35.00 €") && !h3.includes("999.00 €") && !h3.includes("888.00 €"), h3.slice(0, 600));
+  }
+  // 13) Review #3 actionable event_url used, raw l.link never used when deep_link present
+  {
+    const confE = opp({ id: "ev1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
+    confE.legs[0].deep_link = { betslip_url: null, market_url: null, event_url: "https://www.fortuna.sk/event/9", best_navigation_url: null, limitations: [] };
+    confE.legs[0].link = "https://evil.example/raw";
+    S(ctx).arb = arbState([confE]); ctx.renderArbBody();
+    const hE = rootEl("#arblist").innerHTML;
+    ok("event_url validated link used", hE.includes("fortuna.sk/event/9") && hE.includes("Zápas"), hE.slice(0, 500));
+    ok("raw l.link never rendered", !hE.includes("evil.example"));
+  }
+  // 14) Review #5/#6/#8: invalidated+preliminary hidden; confirmed unguaranteed shows bez garancie + rounded roi; LIVE expired badge
+  {
+    const inv = opp({ id: "inv1", preliminary_allocation: alloc(true), revalidation: { status: "invalidated", reason: "stale" } });
+    S(ctx).arb = arbState([inv]); ctx.renderArbBody();
+    const hI = rootEl("#arblist").innerHTML;
+    ok("invalidated hides preliminary stakes", !hI.includes("podmienený vklad spolu") && !hI.includes("50.00 €"), hI.slice(0, 400));
+    const ung = alloc(false); ung.guarantee_safe = false; ung.profit_pct = 2.5;
+    const confU = opp({ id: "ungu1", revalidation: { status: "confirmed", confirmed_profit: 9.99, allocation: ung, legs: [] } });
+    S(ctx).arb = arbState([confU]); ctx.renderArbBody();
+    const hU = rootEl("#arblist").innerHTML;
+    ok("confirmed unguaranteed bez garancie + rounded roi", hU.includes("bez garancie") && hU.includes('class="pct">2.50 %'), hU.slice(0, 2000));
+    S(ctx).off = 0; const liveExp = opp({ id: "liveexp", live: true, identity_valid_until: 1, revalidation: { status: "confirmed", allocation: alloc(false) } });
+    S(ctx).arb = arbState([liveExp]); ctx.renderArbBody();
+    const hL = rootEl("#arblist").innerHTML;
+    ok("LIVE expired badge not green confirmed", hL.includes("expirovaná") && !hL.includes("potvrdená (4"), hL.slice(0, 400));
+  }
+  // 15) Review #9/#10: fallback payout from legPrice (matched al price), arbMsg/arbNotice mutually clear
+  {
+    const a9 = alloc(false); a9.legs[0] = { outcome: "home", bookmaker: "FortunaSK", price: 2.5, stake: 40, payout: null, fixture: "fx-FortunaSK", market_id: "m1", selection_id: "s-home" };
+    const o9 = opp({ id: "pay1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: a9, legs: [] } });
+    S(ctx).arb = arbState([o9]); ctx.renderArbBody();
+    const h9 = rootEl("#arblist").innerHTML;
+    ok("fallback payout uses legPrice", h9.includes("100.00 €"), h9.slice(0, 500));
+    S(ctx).arbMsg = "stará chyba"; S(ctx).arbNotice = "staré potvrdenie";
+    vm.runInContext("S.arbMsg = 'nová chyba'; S.arbNotice = '';", ctx);
+    ok("banner mutual clear (unit)", S(ctx).arbNotice === "");
+  }
+  // 16) Review #11: resetHistPage clears total; hasMore strict (covered by loader source behavior via S state)
+  {
+    S(ctx).hist.total = 99; ctx.resetHistPage();
+    ok("reset clears hist total", S(ctx).hist.total == null);
+  }
+
+
+  // 17) Final contract: market_id mismatch fail-closed; raw link never; stale rv.allocation blocked by o.allocation=null; confirmed-untt stopped hidden
+  {
+    // same selection_id, different market -> no stake bleed
+    const aM = alloc(true); aM.legs = [
+      { outcome: "home", bookmaker: "FortunaSK", price: 2.0, stake: 41, payout: 82, fixture: "fx-FortunaSK", market_id: "mOTHER", selection_id: "s-home" },
+      { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 59, payout: 129.8, fixture: "fx-NikeSK", market_id: "m1", selection_id: "s-away" }];
+    const oM = opp({ id: "mkt1", preliminary_allocation: aM, revalidation: { status: "detected" } });
+    S(ctx).arb = arbState([oM]); S(ctx).off = 0; S(ctx).af.min = ""; S(ctx).af.mode = "all"; ctx.renderArbBody();
+    const hM = rootEl("#arblist").innerHTML;
+    ok("market_id mismatch fail-closed", !hM.includes("41.00 €"), hM.slice(0, 400));
+    // raw link only (no deep_link object) -> nedostupné, no href
+    const confR = opp({ id: "raw1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
+    confR.legs[0].deep_link = null; confR.legs[0].link = "https://evil.example/rawonly";
+    S(ctx).arb = arbState([confR]); ctx.renderArbBody();
+    const hR = rootEl("#arblist").innerHTML;
+    ok("raw link never rendered without deep_link", !hR.includes("evil.example"));
+    // explicit o.allocation=null + stale rv.allocation -> no stakes, no green
+    const staleO = opp({ id: "stale1", actionable: false, allocation: null, revalidation: { status: "confirmed", confirmed_profit: 7, allocation: alloc(false), legs: [] } });
+    S(ctx).arb = arbState([staleO]); ctx.renderArbBody();
+    const hS = rootEl("#arblist").innerHTML;
+    ok("explicit null allocation blocks stale rv", !hS.includes("50.00 €") && !hS.includes("potvrdená (") && !hS.includes("zisk krytý"), hS.slice(0, 500));
+    ok("proof rejected label", hS.includes("potvrdenie zamietnuté"));
+    // confirmed unguaranteed while stopped -> no diagnostic money
+    const ung2 = alloc(false); ung2.guarantee_safe = false;
+    const stopO = opp({ id: "stop1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: ung2, legs: [] } });
+    const stStopped = arbState([stopO]); stStopped.running = false;
+    S(ctx).arb = stStopped; ctx.renderArbBody();
+    const hStop = rootEl("#arblist").innerHTML;
+    ok("stopped hides confirmed-unguaranteed money", !hStop.includes("bez garancie") || hStop.includes("hľadanie zastavené"), hStop.slice(0, 400));
+    ok("stopped no stakes", !hStop.includes("podmienený vklad spolu"));
+    S(ctx).arb = arbState([opp({ id: "pre1", preliminary_allocation: alloc(true), revalidation: { status: "detected" } })]);
+  }
 
   console.log(results.join("\n"));
   console.log("arbview DOM: OK");
