@@ -1400,6 +1400,8 @@ def run():
     run_rate_activation()
     from .publication_freshness_tests import run as run_publication_freshness
     run_publication_freshness()
+    from .reverify_selection_tests import run as run_reverify_selection
+    run_reverify_selection()
     print("Všetky testy prešli ✅")
 
 if __name__ == "__main__":

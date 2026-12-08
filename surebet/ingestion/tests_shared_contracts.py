@@ -209,6 +209,10 @@ def test_c3_overlap_consumer_and_fixtures():
         assert overlap.OverlapConsumer(broken, clock=lambda: now_ref).reload() is False
 # ------------------------------------------------------------------ C4: Refresh & Boost over wire + Gateway
 
+def test_remote_not_found_delta_syncs_without_deleting_on_error():
+    from .tests_remote_refresh_notfound import run as _run_remote_not_found
+    _run_remote_not_found()
+
 class _FakeRefreshAdapter(Adapter):
     info = BookmakerInfo("fake", "FakeBook", "fake", "https://fake.example", prematch=True, live=False)
 
@@ -719,6 +723,7 @@ def run() -> None:
     test_c3_overlap_consumer_and_fixtures()
     test_c4_wire_refresh_and_boost_roundtrip()
     test_c4_gateway_boost_and_verify_flow()
+    test_remote_not_found_delta_syncs_without_deleting_on_error()
     test_c5_worker_pool_and_out_of_order_merge()
     test_c6_adaptive_rate_vectors()
     test_c7_central_bookmaker_config()

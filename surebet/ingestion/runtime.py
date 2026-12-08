@@ -131,7 +131,10 @@ class Runner:
         remote_fn = getattr(self.adapter, "refresh_request", None)
         if callable(remote_fn):
             res = remote_fn(req)
-            if res.ok:
+            # not_found = autoritatívne potvrdená neprítomnosť (chýbajúci trh/výber/zápas v čerstvom capture):
+            # vzdialená delta už môže obsahovať odstránenie, takže ju treba prebrať do store rovnako ako pri ok.
+            # Nejde o chybu ani neúplnosť – tie vracajú error/cooldown/source_unavailable a pump sa nespúšťa.
+            if res.ok or res.status == STATUS_NOT_FOUND:
                 self.pump()
             return res
 

@@ -934,7 +934,7 @@ def reverify_candidates(
         return [], diagnostics
 
     verified_out: list = []
-    dedup_results: dict[tuple[str, str, tuple[str, ...], bool], object] = {}
+    dedup_results: dict[tuple[str, str, tuple[str, ...], tuple[str, ...], bool], object] = {}
     checked = 0
 
     for sb in sorted(surebets, key=lambda x: -x.profit_pct):
@@ -1020,7 +1020,7 @@ def reverify_candidates(
                 continue
             mids = (mid,) if mid else ()
             sids = (sid,) if sid else ()
-            dedup_key = (book, fid, mids, force_fresh)
+            dedup_key = (book, fid, mids, sids, force_fresh)
             res = dedup_results.get(dedup_key)
             if res is None:
                 last_cd = cd.get(dedup_key)
