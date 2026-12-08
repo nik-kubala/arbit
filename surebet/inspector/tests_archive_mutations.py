@@ -631,8 +631,9 @@ def test_report_drive_releases_locks_during_review_submit() -> None:
             assert submitted.wait(timeout=10), "review submit never started"
             assert seen.get("once") is True, seen
             assert seen.get("dedup_key", "").startswith("incorrect_match_report|"), seen
-            assert not arb._lock.locked(), "drive must release ArbSearch lock before queue IO"
-            assert not writer._lock.locked(), "drive must not hold writer lock during queue IO"
+            for lock in (arb._lock, writer._lock):
+                assert lock.acquire(blocking=False), "report drive held a lock during review queue IO"
+                lock.release()
             tick_done = threading.Event()
 
             def tick():
