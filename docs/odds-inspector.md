@@ -112,8 +112,8 @@ flowchart LR
   Spoločný vstup je aktuálny, súvislý export (`resolve.py`). Overené identity prechádzajú rovnakou
   publikačnou bránou ako scanner. Diagnostická vetva beží iba tu: obe strany musia sedieť
   samostatne, orientácia musí byť jednoznačná a všetci členovia musia tvoriť úplnú skupinu
-  bez konkurenta a bez rozporu. Obe vetvy používajú rovnaký výpočet ROI a vkladov; diagnostický
-  výsledok nesprístupňuje vklady, akčné odkazy ani notifikácie. Natívny odkaz na zápas ostáva na kontrolu.
+  bez konkurenta a bez rozporu. Pri úplných nohách sa dá ukázať podmienený rozpis vkladov.
+  Neoverená identita ani neznáme vyhodnotenie trhu neumožnia akčný odkaz alebo tvrdenie o garantovanom zisku.
   Skóre 100 je vyhradené aktuálne overenej identite. Pod 100 sa hodnotí slabšia strana, súťaž,
   čas, klasifikácia, zdroj a referenčné dôkazy. Skrátený zápis klubu („Marseille“ – „Olympique Marseille“)
   je slabší dôkaz (70), spoločné výrazné slovo ešte slabší; iná značka družstva (B, II, ženy, U19) pri slabej
@@ -128,10 +128,27 @@ flowchart LR
   nový či zmenený iný zápas v ponuke sa započíta až v ďalšom behu. Predtým ho zneplatnila každá zmena
   hlavičky v ktorejkoľvek stávkovke, takže v produkcii (30. 11. 2026) vypadli všetky diagnostické riadky
   približne v každom druhom behu aj pri každom obnovení zobrazenia.
-  Zaniknutá príležitosť ostáva viditeľná 10 min s dôvodom a bez aktuálneho skóre overenia.
-  **Porovnanie profilov A/B** (predvolene vypnuté): dráha A s produkčným profilom (ten istý číta scanner)
-  a tieňová dráha B nad tým istým vstupom a v tom istom okamihu kontroly, s oddelenými štatistikami,
-  históriou, vysvetlením rozdielov, povýšením B a spätným krokom – `docs/arb-profile-comparison.md`.
+  Aktívna karta oddeľuje predbežný výpočet od potvrdených kurzov. ROI vychádza z najnižšej
+  výplaty po zaokrúhlení vkladov. „Overiť kurzy“ je určené pre PREMATCH, nie pre históriu.
+  Neúspech neposúva čas posledného potvrdenia. Experimentálne profily naďalej fungujú mimo hlavného rozhrania.
+
+### História príležitostí
+
+Jedna kombinácia presných natívnych nôh môže mať viac epizód. Archív zachová prvý a posledný známy
+stav epizódy a prechody medzi stavmi; historický vklad nie je pokyn na stávku. Reštart producenta
+ukončí jeho nedokončené epizódy ako prerušené, nie ako potvrdené ani ako preukázateľne expirované.
+Zmena kurzu alebo vkladu pre konkrétny výber sa archivuje aj pri nezmenenom celkovom ROI.
+Overenie identity zápasu nie je overením publikácie. Kladné rozhodnutie o publikácii sa zaznamenáva až
+za publikačným filtrom Scannera; pri starších záznamoch bez tohto údaja je výsledok neznámy.
+Staré záznamy sa importujú z dostupných dát. Už zmazané alebo nikdy nezaznamenané nálezy nemožno obnoviť.
+
+Inspector používa `SUREBET_ARB_HISTORY_DB`, inak `arb_history.sqlite3` vo svojom adresári histórie.
+Scanner zapisuje iba pri nastavenej `SUREBET_ARB_HISTORY_DB` a pripojených volaniach `detected` pred
+publikačným filtrom a `decided` po ňom. Oba procesy potrebujú právo zápisu do adresára spoločnej
+databázy vrátane súborov SQLite WAL. Pri zlyhaní zápisu Scanner použije `arb-history-pending.sqlite3`
+vo svojom pracovnom adresári a pri ďalších skenoch dávky postupne obnoví. Zlyhanie oboch úložísk hlási
+ako `HISTÓRIA NEZAPÍSANÁ`; nemení rozhodnutie o publikácii. Zálohovať treba spoločnú DB aj nerozobratú
+frontu konzistentnou SQLite zálohou, nie kopírovaním samotného hlavného súboru za behu.
 
 ## Kvalita zberu
 
@@ -174,7 +191,7 @@ karty, 1 h až 30 dní); metódy merania, obmedzenia a úložisko sú v `docs/ba
 | Kanál v prehliadači | 1 500 záznamov na stávkovku, po „Načítať staršie“ max. 5 000 |
 | Odstránené zápasy, trhy a výbery | 30 min, max. 300 trhov na zápas |
 | Zmeny jedného zápasu v detaile | 200 na stránku, staršie z disku |
-| Zaniknuté arbitrážne príležitosti | 10 min, max. 200 |
+| Arbitrážne príležitosti | Trvalý archív epizód; lehota zobrazenia v pamäti ani retencia kanála kurzov ho nemažú |
 | Prenos dát zberačov | `collection-quality.sqlite`: minútové riadky 2 dni, 15-minútové 35 dní (≈ 0,8 MB na zdroj) |
 
 ### Ako sa skladajú dni a MB

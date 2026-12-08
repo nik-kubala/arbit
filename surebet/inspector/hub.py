@@ -35,7 +35,7 @@ from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
-from ..ingestion.store import REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
+from ..ingestion.store import DUPLICATE, REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import bandwidth
 from . import rates as rate_metrics
@@ -67,6 +67,7 @@ class Endpoint:
     cursor: dict = field(default_factory=dict)      # (bookmaker, source) -> (epoch, seq) | None
     dupes: set = field(default_factory=set)         # zdroje ponúkané aj iným exportom (duplicate_producer; číta prvý vlastník)
     workers: dict = field(default_factory=dict)     # (bookmaker, source) -> vlákno čítania
+    pull_locks: dict = field(default_factory=dict)  # (bookmaker, source) -> zámok serializácie _pull
 
 
 @dataclass
@@ -478,12 +479,40 @@ class Hub:
                 bookmaker=bookmaker, fixture_id=req.fixture_id,
                 status=refresh_mod.STATUS_ERROR, error=f"{type(e).__name__}: {e}",
             )
-        if res.ok:
+        if res.ok or res.status == refresh_mod.STATUS_NOT_FOUND:
             try:
                 self._pull(ep, pair)
             except Exception:
-                log.debug("pull po revalidácii %s zlyhal", pair, exc_info=True)
+                log.warning("pull po revalidácii %s zlyhal", pair, exc_info=True)
         return res
+
+    def source_state(self, bookmaker: str, source: str, now: float | None = None) -> dict | None:
+        """Stav jedného prúdu pre revalidáciu: usable/state/age/deadline. Mlčiaci, ale ešte použiteľný
+        prúd (age < ttl) je `usable` — ticho samo osebe neznamená neplatnosť kurzu (baseline #2/#5).
+        Fleet dostupnosť (#7): ak producent prúdu nie je dostupný, prúd nie je usable ani keď
+        store ešte drží čerstvý stav — inak by revalidator healthy zdroj nesprávne označil za silent."""
+        ln = self.lane(bookmaker, create=False)
+        if ln is None:
+            return None
+        now = self._clock() if now is None else now
+        for v in ln.store.sources(bookmaker, now, fixtures=False):
+            if v.source == source:
+                fleet_ok = True
+                try:
+                    streams = self.streams(bookmaker, now, fixtures=False)
+                    match = [s for s in streams if s.source == source]
+                    if match:
+                        fleet_ok = all(s.available for s in match)
+                except Exception:
+                    fleet_ok = True
+                usable = bool(v.usable and fleet_ok)
+                reasons = list(v.reasons)
+                if not fleet_ok and "fleet_unavailable" not in reasons:
+                    reasons.append("fleet_unavailable")
+                return {"bookmaker": v.bookmaker, "source": v.source, "usable": usable,
+                        "state": v.state, "reasons": reasons, "age": v.age,
+                        "deadline": v.deadline, "epoch": v.epoch, "seq": v.seq,
+                        "fleet_available": fleet_ok}
     def _list(self, ep: Endpoint) -> list[tuple[str, str]] | None:
         """Zdroje, ktoré číta tento export. Chyba prenosu = zdroje bez dávky po ttl samy prejdú do stale."""
         try:
@@ -513,9 +542,22 @@ class Hub:
         ep.listed = set(mine)
         ep.dupes = dupes
         return mine
+    def _pull_lock(self, ep: Endpoint, pair: tuple[str, str]) -> threading.Lock:
+        with self._lock:
+            lock = ep.pull_locks.get(pair)
+            if lock is None:
+                lock = ep.pull_locks[pair] = threading.Lock()
+            return lock
 
     def _pull(self, ep: Endpoint, pair: tuple[str, str]) -> bool:
-        """Jedno čítanie zdroja; True ak dávka niečo menila (ďalšie čítanie hneď)."""
+        """Jedno serializované čítanie zdroja; True ak dávka niečo menila (ďalšie čítanie hneď).
+        Zámok kryje čítanie kurzora, fetch, apply aj zápis kurzora naraz — refresh vlákno a poller
+        nesmú čítať ten istý kurzor súčasne, inak starší delta apply vytvorí GAP alebo kurzor
+        vráti dozadu (pozri baseline-review #3)."""
+        with self._pull_lock(ep, pair):
+            return bool(self._pull_locked(ep, pair))
+
+    def _pull_locked(self, ep: Endpoint, pair: tuple[str, str]) -> bool:
         epoch, after = ep.cursor.get(pair) or (None, None)
         ln = self.lane(pair[0])
         sent = self._clock()
@@ -542,7 +584,11 @@ class Hub:
             self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
             return False
         applied = self._apply(ln, b, size, sent=sent)
-        ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
+        if applied.resync:
+            ep.cursor[pair] = None
+        elif applied.status != DUPLICATE:
+            ep.cursor[pair] = (b.epoch, b.seq)
+        # duplicate: kurzor nikdy dozadu — novšia dávka už bola aplikovaná skôr
         return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
 
     def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0, sent: float | None = None,

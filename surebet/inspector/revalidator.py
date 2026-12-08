@@ -20,7 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from .. import consistency
+from .. import config, consistency
+from ..arbitrage import allocation_presentation
 from ..ingestion import contract, freshness, refresh as refresh_mod
 
 log = logging.getLogger(__name__)
@@ -29,7 +30,6 @@ STATE_DETECTED = "detected"
 STATE_REFRESHING = "refreshing"
 STATE_CONFIRMED = "confirmed"
 STATE_INVALIDATED = "invalidated"
-
 
 @dataclass
 class RevalidationRecord:
@@ -44,10 +44,16 @@ class RevalidationRecord:
     force_fresh: bool = False
     high_roi_review_id: str | None = None
     legs: list[dict[str, Any]] = field(default_factory=list)
+    allocation: dict[str, Any] | None = None
+    total_stake: float | None = None
+    stake_round: float = 0.0
     attempts: int = 0
+    generation: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "opp_key": self.opp_key,
+            "key": self.opp_key,
             "status": self.status,
             "requested_at": self.requested_at,
             "completed_at": self.completed_at,
@@ -57,7 +63,9 @@ class RevalidationRecord:
             "force_fresh": self.force_fresh,
             "high_roi_review_id": self.high_roi_review_id,
             "attempts": self.attempts,
+            "generation": self.generation,
             "legs": list(self.legs),
+            "allocation": self.allocation,
         }
 
 
@@ -86,20 +94,26 @@ class ArbRevalidator:
         min_profit_pct: float = 0.0,
         max_workers: int = 4,
         auto_enabled: bool = True,
+        total_stake: float | None = None,
+        stake_round: float | None = None,
     ):
         self.hub = hub
         self._clock = clock
         self.policy = policy if policy is not None else freshness.PrematchFreshnessPolicy()
         self.review_queue = review_queue
         self.cooldown_sec = max(1.0, float(cooldown_sec))
+        self._total_stake = float(total_stake) if total_stake is not None else None
+        self._stake_round = float(stake_round) if stake_round is not None else None
         self.deadline_sec = max(1.0, float(deadline_sec))
         self.min_profit_pct = float(min_profit_pct)
         self.auto_enabled = bool(auto_enabled)
 
-        self._lock = threading.Lock()
+        self._lock = threading.Condition(threading.RLock())
         self._records: dict[str, RevalidationRecord] = {}
+        self._generations: dict[str, int] = {}
         self._inflight_legs: dict[tuple, tuple[threading.Event, list[refresh_mod.RefreshResult | None]]] = {}
-        self._inflight_opps: set[str] = set()
+        self._inflight_opps: dict[str, int] = {}
+        self._transition_hook: Callable[[dict[str, Any]], None] | None = None
         self._stats = {
             "triggered": 0,
             "deduped_opp": 0,
@@ -111,11 +125,42 @@ class ArbRevalidator:
             "refresh_calls": 0,
         }
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix="arb-reval")
-        self._closed = False
+        self._closed = threading.Event()
 
-    def close(self) -> None:
-        self._closed = True
+    def set_transition_hook(self, hook: Callable[[dict[str, Any]], None] | None) -> None:
+        """Hook pre ArbSearch: po každom dokončenom prechode zavolá hook(record_dict)."""
+        self._transition_hook = hook
+
+    def close(self, wait: bool = True, timeout: float | None = None) -> None:
+        """Zastaví príjem nových jobov a bezpečne ukončí/drainuje worker pool.
+        Bounded wait (#9): ThreadPoolExecutor.shutdown nemá timeout param — čakáme na
+        inflight joby s deadlineom cez lock condition, potom shutdown(wait=False)."""
+        self._closed.set()
+        if wait:
+            deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+            with self._lock:
+                while self._inflight_opps and (deadline is None or time.monotonic() < deadline):
+                    self._lock.wait(timeout=0.05)
         self._pool.shutdown(wait=False)
+
+    def _next_generation(self, opp_key: str) -> int:
+        with self._lock:
+            gen = self._generations.get(opp_key, 0) + 1
+            self._generations[opp_key] = gen
+            return gen
+
+    def _is_current(self, opp_key: str, generation: int) -> bool:
+        with self._lock:
+            return self._generations.get(opp_key, 0) == generation
+
+    def _emit_transition(self, rec: RevalidationRecord) -> None:
+        hook = self._transition_hook
+        if hook is None:
+            return
+        try:
+            hook(rec.to_dict())
+        except Exception:
+            log.debug("revalidation transition hook zlyhal", exc_info=True)
 
     def state_for(self, opp_key: str) -> dict[str, Any]:
         with self._lock:
@@ -136,6 +181,7 @@ class ArbRevalidator:
             for k in list(self._records):
                 if k not in active_keys and k not in self._inflight_opps:
                     del self._records[k]
+                    self._generations.pop(k, None)   # #9 bounded: generácie len pre tracked kľúče
 
     def _needs_leg_revalidation(self, leg: dict[str, Any], now: float) -> bool:
         """Skontroluje, či má noha Nike `needs_revalidation`/`dc_1x2_warning` alebo chýba čerstvosť."""
@@ -207,7 +253,8 @@ class ArbRevalidator:
             return None
 
     def trigger(self, opp_rec: dict[str, Any], sb=None, *, now: float | None = None, force: bool = False) -> dict[str, Any]:
-        """Nehlásene naplánuje revalidáciu na pozadí (deduplikovaná, s prevenciou slučiek)."""
+        """Naplanuje pozadovú revalidáciu. LIVE príležitosti sa nikdy automaticky nerevalidujú.
+        Ak už beží job (aj manuálny), nový trigger sa dedupuje — nikdy neprepisuje záznam bežiaceho jobu."""
         t = self._clock() if now is None else float(now)
         opp_key = str(opp_rec.get("key") or "")
         if not opp_key or opp_rec.get("live"):
@@ -216,7 +263,8 @@ class ArbRevalidator:
         with self._lock:
             if opp_key in self._inflight_opps:
                 self._stats["deduped_opp"] += 1
-                return self._records[opp_key].to_dict()
+                rec = self._records.get(opp_key)
+                return rec.to_dict() if rec is not None else RevalidationRecord(opp_key=opp_key, status=STATE_REFRESHING).to_dict()
             prev = self._records.get(opp_key)
             if (
                 not force
@@ -227,10 +275,12 @@ class ArbRevalidator:
             ):
                 self._stats["deduped_opp"] += 1
                 return prev.to_dict()
-            if self._closed or (not self.auto_enabled and not force):
+            if self._closed.is_set() or (not self.auto_enabled and not force):
                 rec = prev or RevalidationRecord(opp_key=opp_key, status=STATE_DETECTED, original_profit=opp_rec.get("profit"))
                 self._records[opp_key] = rec
                 return rec.to_dict()
+            gen = self._generations.get(opp_key, 0) + 1
+            self._generations[opp_key] = gen
             rec = RevalidationRecord(
                 opp_key=opp_key,
                 status=STATE_REFRESHING,
@@ -238,20 +288,38 @@ class ArbRevalidator:
                 original_profit=opp_rec.get("profit"),
                 fingerprint=fp,
                 attempts=(prev.attempts + 1) if prev else 1,
+                generation=gen,
+                legs=list(prev.legs) if prev is not None else [],
             )
             self._records[opp_key] = rec
-            self._inflight_opps.add(opp_key)
+            self._inflight_opps[opp_key] = self._inflight_opps.get(opp_key, 0) + 1
             self._stats["triggered"] += 1
-
         opp_copy = dict(opp_rec, legs=[dict(l) for l in (opp_rec.get("legs") or ())])
-        self._pool.submit(self._run_job, opp_copy, sb, t, force)
+        try:
+            self._pool.submit(self._run_job, opp_copy, sb, t, force, gen, rec)
+        except RuntimeError:
+            with self._lock:
+                self._inflight_opps[opp_key] = max(0, self._inflight_opps.get(opp_key, 1) - 1)
+                if not self._inflight_opps[opp_key]:
+                    self._inflight_opps.pop(opp_key, None)
+                self._records[opp_key] = prev if prev is not None else RevalidationRecord(
+                    opp_key=opp_key, status=STATE_DETECTED, original_profit=opp_rec.get("profit"))
+            return self._records[opp_key].to_dict()
         return rec.to_dict()
 
     def revalidate_sync(self, opp_rec: dict[str, Any], sb=None, *, now: float | None = None,
                         force: bool = False) -> dict[str, Any]:
-        """Synchrónna revalidácia (pre manuálne tlačidlo v UI aj deterministické testy)."""
+        """Synchrónna revalidácia (manuálne tlačidlo / deterministické testy).
+        LIVE príležitosti odmietne bez prechodu na invalidated (baseline #5): gateway/coordinátor
+        live refresh nevedia dokázať, takže tlačidlo nesmie príležitosť zneplatniť.
+        Súbežná pozadová revalidácia sa serializuje generáciou — manuálny job dostane novšiu
+        generáciu a pozadový výsledok už nemôže prepísať jeho záznam."""
         t = self._clock() if now is None else float(now)
         opp_key = str(opp_rec.get("key") or "")
+        if opp_rec.get("live"):
+            return self.state_for(opp_key)
+        if self._closed.is_set():
+            return self.state_for(opp_key)
         fp = _opp_fingerprint(opp_rec)
         with self._lock:
             prev = self._records.get(opp_key)
@@ -261,9 +329,12 @@ class ArbRevalidator:
                 and prev.fingerprint == fp
                 and prev.completed_at is not None
                 and (t - prev.completed_at) < self.cooldown_sec
+                and opp_key not in self._inflight_opps
             ):
                 self._stats["deduped_opp"] += 1
                 return prev.to_dict()
+            gen = self._generations.get(opp_key, 0) + 1
+            self._generations[opp_key] = gen
             rec = RevalidationRecord(
                 opp_key=opp_key,
                 status=STATE_REFRESHING,
@@ -271,13 +342,15 @@ class ArbRevalidator:
                 original_profit=opp_rec.get("profit"),
                 fingerprint=fp,
                 attempts=(prev.attempts + 1) if prev else 1,
+                generation=gen,
+                legs=list(prev.legs) if prev is not None else [],
             )
             self._records[opp_key] = rec
-            self._inflight_opps.add(opp_key)
+            self._inflight_opps[opp_key] = self._inflight_opps.get(opp_key, 0) + 1
             self._stats["triggered"] += 1
-        return self._run_job(opp_rec, sb, t, force)
+        return self._run_job(opp_rec, sb, t, force, gen, rec)
 
-    def _call_leg_refresh(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest) -> refresh_mod.RefreshResult:
+    def _call_leg_refresh(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest, started_at: float | None = None) -> refresh_mod.RefreshResult:
         """Koaleskuje súbežné refresh požiadavky na tú istú nohu naprieč vláknami/príležitosťami.
 
         Zdieľanie je exaktné: kľúč kryje kompletný dôkazový vstup (zápas, presné trhy aj výbery,
@@ -286,16 +359,26 @@ class ArbRevalidator:
         neoverovalo. Čakateľ dostane kópiu výsledku so SVOJÍM request_id a `deduplicated=True`."""
         key = (bookmaker.lower(), source, req.fixture_id, tuple(sorted(req.market_ids)),
                tuple(sorted(req.selection_ids)), req.requires_new_source_confirmation, req.max_confirmed_age_sec)
+        join_cutoff = float(started_at if started_at is not None else (getattr(req, "requested_at", 0.0) or 0.0))
         leader = False
+        leader_at = join_cutoff
         with self._lock:
             existing = self._inflight_legs.get(key)
             if existing is not None:
-                ev, box = existing
-                self._stats["deduped_leg"] += 1
+                ev, box, leader_at = existing
+                # #4: nesmie sa pripojiť k skoršiemu leaderovi, ktorého dôkaz predchádza náš cutoff
+                if join_cutoff and leader_at < join_cutoff - 1e-9:
+                    self._stats["deduped_leg"] += 1
+                    box = [None]
+                    ev = threading.Event()
+                    self._inflight_legs[key] = (ev, box, self._clock())
+                    leader = True
+                else:
+                    self._stats["deduped_leg"] += 1
             else:
                 ev = threading.Event()
                 box = [None]
-                self._inflight_legs[key] = (ev, box)
+                self._inflight_legs[key] = (ev, box, self._clock())
                 self._stats["refresh_calls"] += 1
                 leader = True
         if not leader:
@@ -317,32 +400,141 @@ class ArbRevalidator:
             box[0] = res
             return res
         finally:
-            ev.set()
-            with self._lock:
+            with self._lock:      # #4: najprv odobrať inflight, až potom zobudiť čakateľov
                 self._inflight_legs.pop(key, None)
+            ev.set()
 
-    def _run_job(self, opp_rec: dict[str, Any], sb, started_at: float, force: bool) -> dict[str, Any]:
+    def _publish_allocation(self, leg_statuses: list[dict[str, Any]], total_stake: float | None = None,
+                            opp_rec: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Allokácia výlučne z novo spočítaného kandidáta (čerstvé ceny z konzumentného store).
+        Fail-closed: bez platného `allocation_presentation` výsledku žiadna allokácia.
+        Market context (#1): per-leg canonical `leg_market(opp market, outcome)` + sport/
+        settlement/klass kwargs — bez neho je payout_basis vždy legs_only a guarantee_safe False."""
+        from ..arbitrage import leg_market
+        opp_market = str((opp_rec or {}).get("market") or "")
+        ev = (opp_rec or {}).get("event") or {}
+        source = [{"outcome": ls.get("outcome"), "bookmaker": ls.get("bookmaker"), "price": ls.get("price"),
+                   "market": leg_market(opp_market, str(ls.get("outcome") or "")) if opp_market else ""}
+                  for ls in leg_statuses]
+        total = float(total_stake or self._total_stake or config.TOTAL_STAKE)
+        stake_round = float(self._stake_round if self._stake_round is not None else config.STAKE_ROUND)
+        try:
+            kwargs: dict[str, Any] = {}
+            if opp_rec is not None:
+                kwargs = {"sport": ev.get("sport"), "settlement": opp_rec.get("settlement"),
+                          "klass": opp_rec.get("klass"), "market": opp_market or None}
+            try:
+                alloc = allocation_presentation(source, total, round_to=stake_round,
+                                                min_profit_pct=self.min_profit_pct, **kwargs)
+            except TypeError:
+                alloc = allocation_presentation(source, total, round_to=stake_round,
+                                                min_profit_pct=self.min_profit_pct)
+        except Exception:
+            log.debug("allocation_presentation zlyhala", exc_info=True)
+            return None
+        if not isinstance(alloc, dict) or not alloc.get("valid"):
+            return None
+        for dst, src_leg in zip(alloc.get("legs") or (), leg_statuses):
+            dst.update({"fixture": src_leg.get("fixture_id"), "market_id": src_leg.get("market_id"),
+                        "selection_id": src_leg.get("selection_id"),
+                        "confirmed_at": src_leg.get("confirmed_at"),
+                        "quote_age_sec": src_leg.get("quote_age_sec"),
+                        "updated": src_leg.get("quote_updated_at")})
+        return alloc
+
+    def _finish_record(self, rec: RevalidationRecord, generation: int, *, status: str, reason: str,
+                       completed_at: float, force_fresh: bool, review_id, leg_statuses: list[dict[str, Any]],
+                       confirmed_profit: float | None, allocation: dict[str, Any] | None,
+                       fresh_enough: bool = False) -> dict[str, Any]:
+        """Zapíše výsledok len ak je job stále aktuálnou generáciou; inak vráti aktuálny záznam.
+        Nikdy nevyrobí falošné potvrdenie pre starší/súbežný job (baseline #5)."""
+        with self._lock:
+            if self._generations.get(rec.opp_key, 0) != generation:
+                cur = self._records.get(rec.opp_key)
+                return cur.to_dict() if cur is not None else rec.to_dict()
+            rec.completed_at = completed_at
+            rec.force_fresh = force_fresh
+            rec.high_roi_review_id = review_id
+            rec.legs = leg_statuses
+            rec.confirmed_profit = confirmed_profit
+            rec.allocation = allocation if status == STATE_CONFIRMED else None
+            rec.status = status
+            rec.reason = reason
+            if status == STATE_CONFIRMED:
+                if fresh_enough:
+                    self._stats["fresh_enough"] += 1
+                self._stats["confirmed"] += 1
+            elif status == STATE_INVALIDATED:
+                self._stats["invalidated"] += 1
+            result = rec.to_dict()
+        self._emit_transition(rec)
+        return result
+
+    def _run_job(self, opp_rec: dict[str, Any], sb, started_at: float, force: bool,
+                 generation: int | None = None, rec: RevalidationRecord | None = None) -> dict[str, Any]:
         opp_key = str(opp_rec.get("key") or "")
         legs = list(opp_rec.get("legs") or ())
+        if generation is None:
+            generation = self._generations.get(opp_key, 0)
+        if rec is None:
+            with self._lock:
+                rec = self._records.get(opp_key) or RevalidationRecord(opp_key=opp_key, generation=generation)
+
+        def _release_inflight():
+            with self._lock:
+                left = self._inflight_opps.get(opp_key, 0) - 1
+                if left > 0:
+                    self._inflight_opps[opp_key] = left
+                else:
+                    self._inflight_opps.pop(opp_key, None)
+                try:
+                    self._lock.notify_all()
+                except Exception:
+                    pass
+
         try:
+            # Presná identita je podmienka dôkazu: chýbajúce natívne ID sa nikdy nepremieňa
+            # na fixture-wide refresh (VerifyScope gap #3). Odmietame pred akoukoľvek sieťou.
+            missing = [str(l.get("bookmaker") or "?") for l in legs
+                       if not (l.get("bookmaker") and l.get("fixture") and l.get("market_id") and l.get("selection_id"))]
+            if missing or len(legs) < 2:
+                one_leg = bool(legs) and len(legs) < 2 and not missing
+                leg_statuses = [{"bookmaker": str(l.get("bookmaker") or ""), "fixture_id": l.get("fixture"),
+                                 "market_id": l.get("market_id"), "selection_id": l.get("selection_id"),
+                                 "outcome": l.get("outcome"),
+                                 "status": "invalid_legs" if one_leg else "missing_native_ids",
+                                 "price": l.get("price"),
+                                 "quote_age_sec": None, "quote_updated_at": l.get("updated"),
+                                 "confirmed_at": None} for l in legs]
+                return self._finish_record(
+                    rec, generation, status=STATE_INVALIDATED,
+                    reason="invalid_legs:<2" if one_leg
+                    else "missing_native_ids:" + ",".join(missing[:3] or ["empty"]),
+                    completed_at=self._clock(), force_fresh=bool(force), review_id=None,
+                    leg_statuses=leg_statuses, confirmed_profit=None, allocation=None)
+            if opp_rec.get("live"):
+                return rec.to_dict()
+
             anom = consistency.evaluate_price_anomalies(sb, now=started_at, policy=self.policy) if sb is not None else self._anom_from_rec(opp_rec)
             review_id = self._enqueue_high_roi_review(opp_rec, anom, started_at)
-            force_fresh = bool(force or anom.requires_recheck)
+            global_force = bool(force or anom.requires_recheck)
             profit_pct = float(opp_rec.get("profit") or 0.0)
             age_limit = self.policy.publish_age_limit(profit_pct)
+            fresh_window = min(float(self.policy.publish_fresh_without_reval_sec), age_limit)
 
-            # 1. Zisti, ktoré nohy potrebujú refresh (čerstvé nohy bez anomálie šetria rozpočet)
+            # 1. Ktoré nohy povinne potrebujú refresh (baseline #2): Niké varovania aj vek
+            # 15–30 s musia ísť s force_fresh — inak koordinátor legálne vráti fresh_enough bez siete.
+            mandatory: dict[tuple, bool] = {}
             to_refresh: list[dict[str, Any]] = []
             for leg in legs:
-                needs = force_fresh or self._needs_leg_revalidation(leg, started_at)
+                needs = global_force or self._needs_leg_revalidation(leg, started_at)
+                mandatory[(str(leg.get("bookmaker") or ""), str(leg.get("source") or ""),
+                           str(leg.get("fixture") or ""), leg.get("market_id"), leg.get("selection_id"))] = bool(needs)
                 if needs:
                     to_refresh.append(leg)
-            # 2. Spusti prioritný refresh cez Gateway / kolektory pre potrebné nohy
-            refresh_reason = (
-                "high_profit_recheck"
-                if profit_pct >= self.policy.high_profit_threshold_pct
-                else "surebet_verify"
-            )
+
+            refresh_reason = ("high_profit_recheck" if profit_pct >= self.policy.high_profit_threshold_pct
+                              else "surebet_verify")
             refresh_results = {}
             for leg in to_refresh:
                 bk = str(leg.get("bookmaker") or "")
@@ -354,21 +546,23 @@ class ArbRevalidator:
                     bookmaker=bk,
                     fixture_id=fid,
                     candidate_id=opp_key,
-                    market_ids=(str(mid),) if mid else (),
-                    selection_ids=(str(sid),) if sid else (),
+                    market_ids=(str(mid),),
+                    selection_ids=(str(sid),),
                     reason=refresh_reason,
                     deadline_ms=int(self.deadline_sec * 1000),
-                    max_confirmed_age_sec=age_limit,
-                    force_fresh=force_fresh,
+                    max_confirmed_age_sec=fresh_window if mandatory[(bk, src, fid, mid, sid)] else age_limit,
+                    force_fresh=True,
                     anomaly_reasons=tuple(anom.reasons) if anom else (),
                 )
-                refresh_results[(bk, src, fid, mid, sid)] = self._call_leg_refresh(bk, src, req)
+                refresh_results[(bk, src, fid, mid, sid)] = self._call_leg_refresh(bk, src, req, started_at=started_at)
 
-            # 3. Prepočítaj príležitosť z novopotvrdených kurzov v Hub._stores
+            # 3. Dôkaz z konzumentného store (Hub), nie z ACK: presný zápas/trh/výber,
+            # OPEN, cena > 1, dôveryhodné confirmed_at v publish okne; pri povinnej nohe
+            # navyše confirmed_at >= started_at (novšie pozorovanie než požiadavka).
             now_done = self._clock()
             refreshed_prices: list[float] = []
             failure_reason: str | None = None
-            leg_statuses = []
+            leg_statuses: list[dict[str, Any]] = []
 
             for leg in legs:
                 bk = str(leg.get("bookmaker") or "")
@@ -376,89 +570,155 @@ class ArbRevalidator:
                 fid = str(leg.get("fixture") or "")
                 mid = leg.get("market_id")
                 sid = leg.get("selection_id")
-                rres = refresh_results.get((bk, src, fid, mid, sid))
+                key = (bk, src, fid, mid, sid)
+                rres = refresh_results.get(key)
+                base = {"bookmaker": bk, "source": src, "fixture_id": fid, "market_id": mid,
+                        "selection_id": sid, "outcome": leg.get("outcome"),
+                        "quote_updated_at": leg.get("updated")}
                 if rres is not None and not rres.ok:
+                    # Timeout/chyba nesmie prepísať predchádzajúcu pečiatku dôkazu.
+                    # Plná natívna identita (#5), nie iba selection_id (kolízie naprieč bookmakerami).
+                    prev_leg = next((pl for pl in (rec.legs or ())
+                                     if pl.get("bookmaker") == bk and pl.get("fixture_id") == fid
+                                     and pl.get("market_id") == mid and pl.get("selection_id") == sid), None)
+                    prior = {}
+                    if prev_leg:
+                        prior = {k: prev_leg.get(k) for k in ("confirmed_at", "quote_age_sec", "quote_updated_at")}
+                        if prior == {"confirmed_at": None, "quote_age_sec": None, "quote_updated_at": None}:
+                            prior = {}
                     failure_reason = failure_reason or f"{bk}:{rres.status}"
-                    leg_statuses.append({
-                        "bookmaker": bk, "fixture_id": fid, "market_id": mid,
-                        "status": rres.status, "error": rres.error, "price": leg.get("price"),
-                    })
+                    leg_statuses.append({**base, **prior, "status": rres.status, "error": rres.error,
+                                         "price": leg.get("price")})
                     continue
+                if rres is not None and rres.status == refresh_mod.STATUS_REFRESHED:
+                    if mid and not getattr(rres, "matched_requested_markets", False):
+                        failure_reason = failure_reason or f"{bk}:refresh_market_mismatch"
+                        leg_statuses.append({**base, "status": "refresh_market_mismatch", "price": leg.get("price"),
+                                             "quote_age_sec": None, "confirmed_at": None})
+                        continue
+                    if sid and not getattr(rres, "matched_requested_selections", False):
+                        failure_reason = failure_reason or f"{bk}:refresh_selection_mismatch"
+                        leg_statuses.append({**base, "status": "refresh_selection_mismatch", "price": leg.get("price"),
+                                             "quote_age_sec": None, "confirmed_at": None})
+                        continue
 
                 cur = self.hub.current_fixture(bk, src, fid, now_done, market_id=mid) if src else None
                 fx = cur[0] if cur else None
                 m = next((x for x in fx.markets if x.id == mid), None) if (fx and mid) else None
                 s = next((x for x in m.selections if x.id == sid), None) if (m and sid) else None
                 if fx is None or m is None or s is None:
-                    failure_reason = failure_reason or f"{bk}:selection_removed"
-                    leg_statuses.append({
-                        "bookmaker": bk, "fixture_id": fid, "market_id": mid,
-                        "status": "selection_removed", "price": None,
-                    })
+                    # Klasifikácia (#7): fixture existuje, chýba trh/výber = odstránené.
+                    # Fixture chýba: silent keď zdroj NIE je usable (ttl pretečie),
+                    # fixture_removed keď zdravý autoritatívny zdroj zápas skutočne nemá.
+                    if fx is not None:
+                        st_status = "selection_removed"
+                    else:
+                        st = self.hub.source_state(bk, src, now_done) if hasattr(self.hub, "source_state") else None
+                        usable = bool(st and st.get("usable"))
+                        st_status = "fixture_removed" if usable else "source_silent"
+                    failure_reason = failure_reason or f"{bk}:{st_status}"
+                    leg_statuses.append({**base, "status": st_status, "price": None,
+                                         "quote_age_sec": None, "confirmed_at": None})
                     continue
-                if m.status != contract.OPEN or s.status != contract.OPEN or s.price is None or s.price <= 1.0:
+                if m.status != contract.OPEN or s.status != contract.OPEN or not contract.valid_price(s.price):
                     failure_reason = failure_reason or f"{bk}:market_suspended"
-                    leg_statuses.append({
-                        "bookmaker": bk, "fixture_id": fid, "market_id": mid,
-                        "status": "market_suspended", "price": s.price,
-                    })
+                    leg_statuses.append({**base, "status": "market_suspended", "price": s.price,
+                                         "quote_age_sec": None, "confirmed_at": None})
                     continue
-                cat, _ = contract.market_confirmed_at(fx, m, strict=True)
-                publishable, _ = self.policy.check_publish_freshness(
-                    now_done - cat if cat is not None else None, trusted_confirmation=cat is not None,
-                    profit_pct=profit_pct)
-                # Pri vynútenom overení musí aj lokálna delta niesť pozorovanie z tohto kola, nie iba ACK.
-                if not publishable or (force_fresh and (cat is None or cat < started_at)):
+                cat, _prov = contract.market_confirmed_at(fx, m, strict=True)
+                # Skutočný čas citácie: po refreshe autoritatívne pozorovanie zo store
+                # (`m.observed_at`/`confirmed_at` aktuálneho trhu); kandidátny `leg.updated`
+                # (Quote.updated z detekcie) je fallback len keď store čas chýba/je starší
+                # než refresh začiatok a noha nebola povinne refreshovaná.
+                market_obs = m.observed_at if isinstance(m.observed_at, (int, float)) and m.observed_at > 0 else None
+                store_at = cat if cat is not None else market_obs
+                leg_upd = leg.get("updated")
+                if not (isinstance(leg_upd, (int, float)) and not isinstance(leg_upd, bool)
+                        and leg_upd > 0 and leg_upd <= now_done + 60):
+                    leg_upd = None
+                if store_at is not None and (mandatory.get(key, False) or leg_upd is None or store_at >= leg_upd):
+                    quote_updated = store_at
+                else:
+                    quote_updated = leg_upd
+                quote_age = round(now_done - quote_updated, 3) if quote_updated is not None else None
+                if quote_age is not None and quote_age < 0:
+                    quote_age = None
+                publishable, _why = self.policy.check_publish_freshness(
+                    round(now_done - cat, 3) if cat is not None else None, trusted_confirmation=cat is not None, profit_pct=profit_pct)
+                stale = (not publishable) or (mandatory.get(key, False) and (cat is None or cat < started_at))
+                if stale:
                     failure_reason = failure_reason or f"{bk}:stale_after_refresh"
-                    leg_statuses.append({
-                        "bookmaker": bk, "fixture_id": fid, "market_id": mid,
-                        "status": "stale_after_refresh", "price": s.price, "confirmed_at": cat,
-                    })
+                    leg_statuses.append({**base, "quote_updated_at": quote_updated, "status": "stale_after_refresh", "price": float(s.price),
+                                         "confirmed_at": cat, "quote_age_sec": quote_age})
                     continue
                 refreshed_prices.append(float(s.price))
-                leg_statuses.append({
-                    "bookmaker": bk, "fixture_id": fid, "market_id": mid,
-                    "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,
-                    "price": float(s.price), "confirmed_at": cat,
-                })
+                leg_statuses.append({**base, "quote_updated_at": quote_updated,
+                                     "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,
+                                     "price": float(s.price), "confirmed_at": cat, "quote_age_sec": quote_age})
 
             confirmed_profit: float | None = None
+            allocation: dict[str, Any] | None = None
             if failure_reason is None and len(refreshed_prices) == len(legs) and len(refreshed_prices) >= 2:
-                inv = sum(1.0 / p for p in refreshed_prices)
-                confirmed_profit = round(((1.0 / inv) - 1.0) * 100.0, 3) if inv > 0 else -100.0
+                allocation = self._publish_allocation(leg_statuses, opp_rec.get("stake"), opp_rec=opp_rec)
+                if allocation is not None:
+                    confirmed_profit = round(float(allocation.get("profit_pct")), 3)
+                else:
+                    inv = sum(1.0 / p for p in refreshed_prices)
+                    confirmed_profit = round(((1.0 / inv) - 1.0) * 100.0, 3) if inv > 0 else -100.0
                 if confirmed_profit < self.min_profit_pct:
                     failure_reason = f"profit_dropped:{confirmed_profit:.2f}%"
-
-            with self._lock:
-                rec = self._records[opp_key]
-                rec.completed_at = now_done
-                rec.force_fresh = force_fresh
-                rec.high_roi_review_id = review_id
-                rec.legs = leg_statuses
-                rec.confirmed_profit = confirmed_profit
-                if failure_reason is None:
-                    rec.status = STATE_CONFIRMED
-                    rec.reason = "refreshed" if to_refresh else "fresh_enough"
-                    if not to_refresh:
-                        self._stats["fresh_enough"] += 1
-                    self._stats["confirmed"] += 1
+                    allocation = None
+                elif allocation is not None and allocation.get("guarantee_safe") is not True:
+                    failure_reason = f"{legs[0].get('bookmaker') or ''}:allocation_not_guaranteed"
+                    allocation = None
+                elif allocation is None:
+                    failure_reason = f"{legs[0].get('bookmaker') or ''}:allocation_invalid"
                 else:
-                    rec.status = STATE_INVALIDATED
-                    rec.reason = failure_reason
-                    self._stats["invalidated"] += 1
-                return rec.to_dict()
+                    # Post-reprice escalation (#3): review enqueue AND the stricter
+                    # freshness gate are independent — >=20 % must not skip the
+                    # high-profit age check via elif chaining.
+                    high_roi = self.policy.requires_high_roi_review(confirmed_profit)
+                    if high_roi:
+                        extra_anom = self._anom_from_rec({**opp_rec, "profit": confirmed_profit})
+                        review_id = self._enqueue_high_roi_review(opp_rec, extra_anom, now_done) or review_id
+                    if confirmed_profit >= self.policy.high_profit_threshold_pct:
+                        # #8: non-refreshed legs older than the high-profit window must
+                        # not pass under the normal 30s window. At >=20 % additionally
+                        # require actual post-request confirmation (cat >= started_at,
+                        # same rule as mandatory legs above): a merely fresh-at-start
+                        # quote is not exact confirmation of the repriced candidate.
+                        # Missing stamps fail closed — never fabricate evidence.
+                        hp_limit = self.policy.publish_age_limit(confirmed_profit)
+                        for ls in leg_statuses:
+                            age = ls.get("quote_age_sec")
+                            cat = ls.get("confirmed_at")
+                            if (age is None or age > hp_limit
+                                    or (high_roi and (cat is None or cat < started_at))):
+                                failure_reason = f"{ls.get('bookmaker') or ''}:stale_after_refresh"
+                                allocation = None
+                                break
+            if failure_reason is None:
+                return self._finish_record(
+                    rec, generation, status=STATE_CONFIRMED,
+                    reason="refreshed" if to_refresh else "fresh_enough",
+                    completed_at=now_done, force_fresh=global_force, review_id=review_id,
+                    leg_statuses=leg_statuses, confirmed_profit=confirmed_profit, allocation=allocation,
+                    fresh_enough=not to_refresh)
+            return self._finish_record(
+                rec, generation, status=STATE_INVALIDATED, reason=failure_reason,
+                completed_at=now_done, force_fresh=global_force, review_id=review_id,
+                leg_statuses=leg_statuses, confirmed_profit=confirmed_profit, allocation=None)
         except Exception as e:
             log.debug("revalidácia príležitosti %s zlyhala", opp_key, exc_info=True)
-            with self._lock:
-                rec = self._records[opp_key]
-                rec.status = STATE_INVALIDATED
-                rec.completed_at = self._clock()
-                rec.reason = f"error:{type(e).__name__}"
-                self._stats["invalidated"] += 1
+            try:
+                return self._finish_record(
+                    rec, generation, status=STATE_INVALIDATED, reason=f"error:{type(e).__name__}",
+                    completed_at=self._clock(), force_fresh=bool(force), review_id=None,
+                    leg_statuses=list(rec.legs), confirmed_profit=None, allocation=None)
+            except Exception:
                 return rec.to_dict()
         finally:
-            with self._lock:
-                self._inflight_opps.discard(opp_key)
+            _release_inflight()
 
     def _anom_from_rec(self, opp_rec: dict[str, Any]) -> consistency.PriceAnomalyReport:
         profit = float(opp_rec.get("profit") or 0.0)

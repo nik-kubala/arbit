@@ -2304,6 +2304,17 @@ function isGenuineLiveAlloc(o, alloc) {
   // Revalidácia sa nevyžaduje; tlačidlo Overiť sa pre LIVE nikdy nevykreslí.
   return !!(o && o.live && o.allocation && alloc === o.allocation && alloc && alloc.guarantee_safe === true && alloc.valid === true);
 }
+function actionableUntilOf(o) {
+  const v = o && o.actionable_until;
+  return (v != null && Number.isFinite(+v)) ? +v : null;
+}
+function actionLive(o, n) {
+  // Server-projected actionable rows MUST carry a future actionable_until;
+  // null/missing/expired = reject even if identity proof is still valid.
+  if (!o || o.actionable !== true) return false;
+  const au = actionableUntilOf(o);
+  return au !== null && au > n;
+}
 function isPrelimAlloc(o, alloc) {
   return !!alloc && alloc.preliminary === true;
 }
@@ -2416,11 +2427,13 @@ function oppCard(o, a, n, opened) {
   const genuineLive = isGenuineLiveAlloc(o, alloc);
   const settStatusEarly = o.settlement_status || (o.settlement === "verified" ? "compatible" : o.settlement === "incompatible" ? "incompatible" : "unknown");
   const expiredEarly = !(o.state === "active" && verified) && (o.state !== "active" || rvStatus === "invalidated" || (o.identity_valid_until && o.identity_valid_until <= n));
-  const prelimBlocked = o.state !== "active" || !a.running || expiredEarly || rvStatus === "invalidated" || settStatusEarly === "incompatible";
+  const actionUntil = actionableUntilOf(o);
+  const actionExpired = o.actionable === true && !(actionUntil !== null && actionUntil > n);
+  const prelimBlocked = o.state !== "active" || !a.running || expiredEarly || actionExpired || rvStatus === "invalidated" || settStatusEarly === "incompatible";
   const prelim = !genuineLive && !prelimBlocked && isPrelimAlloc(o, alloc) && !!nums && o.allocation !== alloc;
   const guaranteedAlloc = ((rvStatus === "confirmed" || genuineLive) && !!nums && nums.guaranteed);
-  const confirmedUnguaranteed = (rvStatus === "confirmed" && o.actionable === true && !!nums && !nums.guaranteed && !prelimBlocked);
-  const actionable = verified && o.actionable && !prov && guaranteedAlloc && nums.valid;
+  const confirmedUnguaranteed = (rvStatus === "confirmed" && o.actionable === true && actionLive(o, n) && !!nums && !nums.guaranteed && !prelimBlocked);
+  const actionable = verified && o.actionable && !prov && guaranteedAlloc && nums.valid && actionLive(o, n);
   const showStakes = actionable || prelim || confirmedUnguaranteed;
   const mcf = o.match_confidence;
   const rawScore = mcf && Number.isFinite(mcf.score) ? mcf.score : null;
@@ -2445,13 +2458,13 @@ function oppCard(o, a, n, opened) {
   };
   const rvLegs = Array.isArray(rv.legs) ? rv.legs : [];
   const rvLegFor = (l, i) => rvLegs.find((x) => legMatches(x, l)) || null;
-  const expiredCard = !(o.state === "active" && verified) && (o.state !== "active" || rvStatus === "invalidated" || (o.identity_valid_until && o.identity_valid_until <= n));
+  const expiredCard = actionExpired || (!(o.state === "active" && verified) && (o.state !== "active" || rvStatus === "invalidated" || (o.identity_valid_until && o.identity_valid_until <= n)));
   const rvTag = expiredCard
       ? `<span class="tag bad" title="Platnosť vypršala alebo bola zneplatnená – bez akcie, len záznam.">expirovaná</span>`
       : isLive
-        ? (rvStatus === "confirmed" ? `<span class="tag ok" title="Manuálne overenie pre LIVE sa neponúka; stav nižšie je posledné potvrdenie servera.">potvrdená</span>` : rvStatus === "invalidated" ? `<span class="tag bad" title="Revalidácia neprešla: ${esc(rv.reason || "invalidated")}">zneplatnená</span>` : "")
+        ? (rvStatus === "confirmed" ? (actionLive(o, n) ? `<span class="tag ok" title="Manuálne overenie pre LIVE sa neponúka; stav nižšie je posledné potvrdenie servera.">potvrdená</span>` : `<span class="tag stale" title="Akčná platnosť vypršala alebo chýba – bez akcií.">potvrdenie zamietnuté</span>`) : rvStatus === "invalidated" ? `<span class="tag bad" title="Revalidácia neprešla: ${esc(rv.reason || "invalidated")}">zneplatnená</span>` : "")
         : rvStatus === "confirmed"
-        ? (o.actionable === true ? `<span class="tag ok" title="Čerstvo overené kurzy (${esc(rv.reason || "confirmed")})">potvrdená${rv.confirmed_profit != null ? ` (${Number(rv.confirmed_profit).toFixed(2)} %)` : ""}</span>` : `<span class="tag stale" title="Server nepotvrdil akčnosť (dôkaz zamietnutý) – bez garancie a bez akcií.">potvrdenie zamietnuté</span>`)
+        ? (actionLive(o, n) ? `<span class="tag ok" title="Čerstvo overené kurzy (${esc(rv.reason || "confirmed")})">potvrdená${rv.confirmed_profit != null ? ` (${Number(rv.confirmed_profit).toFixed(2)} %)` : ""}</span>` : `<span class="tag stale" title="Server nepotvrdil akčnosť (dôkaz zamietnutý) – bez garancie a bez akcií.">potvrdenie zamietnuté</span>`)
         : rvStatus === "refreshing"
           ? `<span class="tag warn" title="Prebieha prioritné overenie kurzov u stávkoviek">overuje sa…</span>`
           : rvStatus === "invalidated"
@@ -2507,7 +2520,8 @@ function oppCard(o, a, n, opened) {
       <td class="mono">${age}</td><td>${legAction}</td></tr>`;
   }).join("");
   const prelimFoot = prelim ? `<div class="note" style="padding:0 14px 6px">* Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie.</div>` : "";
-  return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${verified ? `data-proof-until="${Number(o.identity_valid_until)}"` : ""}>
+  const proofUntil = actionable ? Math.min(Number(o.identity_valid_until), actionUntil) : (verified ? Number(o.identity_valid_until) : null);
+  return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${proofUntil !== null && Number.isFinite(proofUntil) ? `data-proof-until="${Number(proofUntil)}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
       <div class="opp-h"><span class="pct">${fmtN2(displayProfit)} %</span>
         <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b>${o.live ? ' · <span class="dim">LIVE – manuálne overenie sa neponúka</span>' : ""}</div></div>
@@ -2677,7 +2691,8 @@ function setConn(cls, text) {
 // Aj pri uspatom časovači rozhoduje o kliku aktuálny deadline, nie posledné vykreslenie.
 document.addEventListener("click", async e => {
   const row = e.target.closest?.("#arblist a.btn[target='_blank']")?.closest("[data-proof-until]");
-  if (row && !(+row.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); return; }
+  const rowActionUntil = row ? (row.dataset.actionUntil !== "" && row.dataset.actionUntil != null ? +row.dataset.actionUntil : +row.dataset.proofUntil) : null;
+  if (row && !(rowActionUntil > now())) { e.preventDefault(); renderArbList(); return; }
   const revalBtn = e.target.closest?.("[data-reval-opp]");
   if (revalBtn) {
     const key = revalBtn.getAttribute("data-reval-opp");
@@ -2729,7 +2744,7 @@ document.addEventListener("click", async e => {
 }, true);
 function tick() {
   const n = now();
-  if ($$("[data-proof-until]").some(el => +el.dataset.proofUntil <= n)) renderArbList();
+  if ($$("[data-proof-until]").some(el => { const au = el.dataset.actionUntil !== "" && el.dataset.actionUntil != null ? +el.dataset.actionUntil : +el.dataset.proofUntil; return !(au > n); })) renderArbList();
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-quote-ts]")) el.textContent = ago(Math.max(0, n - +el.dataset.quoteTs)); // dynamický vek: now − confirmed_at
   for (const el of $$("[data-until]")) if (n > +el.dataset.until) el.remove();

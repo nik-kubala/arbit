@@ -152,12 +152,72 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, arb.state())
             if path == "/api/arb/history":
                 if arb.history is None:
-                    return self._json(200, {"enabled": False, "rows": []})
-                lane = q.get("lane", "A")
-                if lane not in ("A", "B"):
-                    return self._json(400, {"error": "lane"})
-                return self._json(200, {"enabled": True, "rows": arb.history.page(
-                    lane, _num(q, "limit", 200), _num(q, "before", None, float), q.get("run") or None)})
+                    return self._json(200, {"enabled": False, "rows": [], "total": 0,
+                                            "next_cursor": None, "next_before": None})
+                # Jediný tvar (bez fallbackov): skupinové episodes() + filtre + cursor.
+                try:
+                    res = arb.history.episodes(
+                        producer=q.get("producer") or None,
+                        lane=q.get("lane") or None,
+                        state=q.get("state") or None,
+                        q=q.get("q") or None,
+                        sport=q.get("sport") or None,
+                        bookmaker=q.get("bookmaker") or None,
+                        run=q.get("run") or None,
+                        group_key=q.get("group_key") or None,
+                        before=_num(q, "before", None, float),
+                        cursor=q.get("cursor") or None,
+                        limit=_num(q, "limit", 200),
+                        min_profit=_num(q, "min_profit", None, float),
+                        live=q.get("live") or None,
+                        end_kind=(q.get("end_kind") or None) if (q.get("end_kind") or "all") != "all" else None,
+                    )
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                return self._json(200, {"enabled": True, **res})
+            if path == "/api/arb/history/episode":
+                if arb.history is None:
+                    return self._json(200, {"enabled": False})
+                try:
+                    epid = int(q.get("id") or 0)
+                except ValueError:
+                    return self._json(400, {"error": "id"})
+                if not epid:
+                    return self._json(400, {"error": "id"})
+                try:
+                    ep = arb.history.episode(
+                        epid,
+                        limit=_num(q, "limit", 200),
+                        before_cursor=q.get("before_cursor") or q.get("cursor") or None,
+                    )
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                return self._json(200, ep) if ep is not None else self._json(404, {"error": "unknown_episode"})
+            if path == "/api/arb/history/group":
+                if arb.history is None:
+                    return self._json(200, {"enabled": False, "episodes": [], "total": 0, "next_cursor": None})
+                gk = q.get("group_key") or ""
+                if not gk:
+                    return self._json(400, {"error": "group_key"})
+                try:
+                    res = arb.history.group_episodes(
+                        gk,
+                        cursor=q.get("cursor") or None,
+                        limit=_num(q, "limit", 20),
+                        producer=q.get("producer") or None,
+                        lane=q.get("lane") or None,
+                        state=q.get("state") or None,
+                        end_kind=(q.get("end_kind") or None) if (q.get("end_kind") or "all") != "all" else None,
+                        q=q.get("q") or None,
+                        sport=q.get("sport") or None,
+                        bookmaker=q.get("bookmaker") or None,
+                        run=q.get("run") or None,
+                        live=q.get("live") or None,
+                        min_profit=_num(q, "min_profit", None, float),
+                    )
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                return self._json(200, {"enabled": True, **res})
             if path == "/api/arb/runs":
                 runs = arb.history.runs(_num(q, "limit", 20)) if arb.history is not None else []
                 return self._json(200, {"enabled": arb.history is not None, "runs": runs})

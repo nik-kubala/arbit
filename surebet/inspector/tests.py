@@ -1460,8 +1460,12 @@ def run() -> None:
         run_confidence()
         from .tests_compare import run as run_compare
         run_compare()                   # porovnanie A/B profilov párovania
+        from .tests_arb_history import run as run_arb_history
+        run_arb_history()              # trvalá história arbitráže: epizódy, prechody, recovery, import
         from .tests_bandwidth import run as run_bandwidth
         run_bandwidth()                 # prenos dát zberačov
+        from .tests_arbview import run as run_arbview
+        run_arbview()                   # karta Arbitráž: LIVE bez Overiť, alokácia, história
         test_server_access()
         test_passive_rate_rows_from_exports()
         test_remote_split()

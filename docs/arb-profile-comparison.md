@@ -4,6 +4,9 @@ Voliteľný, predvolene **vypnutý** režim: Inspector počíta arbitráž dvoma
 vstupom. A je produkčný profil (ten istý číta scanner), B je tieňový experiment. Kód: `surebet/match_profiles.py`,
 `surebet/inspector/arb.py`, `compare.py`, `arb_history.py`, `compare_replay.py`; testy `inspector/tests_compare.py`.
 
+Ovládanie porovnania a jeho histórie už nie je na hlavnej karte Arbitráž. Nasledujúci opis
+profilov a merania vysvetľuje samostatný porovnávací mechanizmus, nie ovládanie dnešnej karty.
+
 ## Profily
 
 Profil je pomenovaná sada parametrov pravidiel, ktoré už existujú v kóde. Nič sa nehádá: neznámy parameter
@@ -91,12 +94,9 @@ vykazujú zvlášť („nezávislé“). Vyšší počet príležitostí ani pá
 
 ## História
 
-`arb_history.sqlite3` v `--history-dir` (rovnaké limity `--retain-days`, `--retain-mb`, `--min-free-mb`).
-Riadok = jeden výskyt príležitosti dráhy s verziou a odtlačkom profilu, revíziou konfigurácie, revíziou vstupu,
-časom zistenia a kontroly. Zápis len pri zmene. Mazanie histórie A, B alebo oboch nezastaví výpočet ani
-nezmení aktívne príležitosti; aktívny výskyt sa pri ďalšej zmene zapíše znova. Štatistiky behov (`runs`) mazanie
-nemení. Beh = pevné profily a nastavenie počas hľadania; zmena profilu alebo porovnania začne nový beh.
-Po reštarte sa nedokončený beh uzavrie poslednou aktualizáciou a aktívne výskyty dostanú stav `interrupted`.
+Trvalý archív príležitostí a jeho konfiguráciu opisuje [Inšpektor kurzov](odds-inspector.md#história-príležitostí).
+Štatistiky A/B behov (`runs`) sú samostatné. Zatvorenie experimentu ani jeho odstránenie z hlavného
+rozhrania nemaže epizódy. Po reštarte ostáva nedokončený výskyt v histórii ako `interrupted`.
 
 ## Zdroje a stráž
 
@@ -161,7 +161,7 @@ cyklus kolísal medzi oknami viac (P0 vs. P1 bez zmeny záťaže: p95 7,46 vs. 4
   Príčiny rozdielov príležitostí: skrátený názov tímu, svedok blokuje skupinu, nepriamo zloženie skupiny; žiadny
   nevysvetlený rozdiel.
 - **História:** pri min. zisku −3 % a Tipose ~1 600 výskytov za 23 min; textový záznam 3,5 KB, komprimovaný 1,5 KB
-  (≈ 6 MB/h). Pri predvolenom min. zisku vznikali len štatistiky behov. Strop 256 MB a 7 dní platí.
+  (≈ 6 MB/h). Pri predvolenom min. zisku vznikali len štatistiky behov. V meranej verzii platil strop 256 MB a 7 dní.
 
 Záver: nepretržité porovnanie je na proxmox2 prakticky použiteľné so stropom **0,2 jadra** (predvolené po zapnutí).
 Strop 0,5 sa hodí na krátke cielené porovnania. Pri vyššej záťaži stráž tieň pozastaví, ešte pred STOP zberu.

@@ -92,7 +92,7 @@ function rootEl(sel) {
 class HeadEl extends El { insertAdjacentHTML() {} }
 const documentMock = {
   querySelector: (sel) => (sel.startsWith("#") ? (roots.get(sel) || rootEl(sel)) : null),
-  querySelectorAll: (sel) => { const r = rootEl("#app"); return r.querySelectorAll(sel); },
+  querySelectorAll: (sel) => { const out = []; for (const r of roots.values()) out.push(...r.querySelectorAll(sel)); return out; },
   addEventListener: (t, fn) => { (documentMock._listeners ||= {})[t] = (documentMock._listeners[t] || []); documentMock._listeners[t].push(fn); }, activeElement: null, hidden: false, title: "",
   head: new HeadEl("head"), body: new El("body"), documentElement: new El("html"),
   createElement: (t) => new El(t),
@@ -130,7 +130,7 @@ function opp(over = {}) {
     event: { home: "Domáci", away: "Hostia", sport: "soccer", league: "Liga", start: NOW0 + 3600, live: false, score: "" },
     market: "h2h_regtime", label: "Víťaz / 1X2", identity_verified: true, identity_valid_until: NOW0 + 600,
     identity_provisional: false, actionable: true, settlement: "verified", settlement_status: "compatible",
-    klass: "confirmed", changes: 1, first_seen: NOW0 - 120, active_since: NOW0 - 120,
+    klass: "confirmed", changes: 1, first_seen: NOW0 - 120, active_since: NOW0 - 120, actionable_until: NOW0 + 3600,
     legs: [leg("FortunaSK", "home", 2.08, null, NOW0 - 30), leg("NikeSK", "away", 2.2, null, NOW0 - 45)],
     match_confidence: { score: 95, pairs: [] }, anomalies: { has_anomaly: false }, ...over };
 }
@@ -440,6 +440,33 @@ async function main() {
     ok("stopped hides confirmed-unguaranteed money", !hStop.includes("bez garancie") || hStop.includes("hľadanie zastavené"), hStop.slice(0, 400));
     ok("stopped no stakes", !hStop.includes("podmienený vklad spolu"));
     S(ctx).arb = arbState([opp({ id: "pre1", preliminary_allocation: alloc(true), revalidation: { status: "detected" } })]);
+  }
+
+
+  // 18) actionable_until: exact age crosses without poll; null/expired rejects even with identity valid
+  {
+    S(ctx).af.min = ""; S(ctx).af.mode = "all"; S(ctx).off = 0;
+    const confA = opp({ id: "au1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
+    confA.legs[0].deep_link = { betslip_url: "https://example.test/au", market_url: null, event_url: null, limitations: [] };
+    confA.actionable_until = NOW0 + 130; // n at render = NOW0+100 (S.off=0? now()=real now) -> use relative below
+    // Render s now() založeným na S.off: nastav off tak aby now == NOW0+100
+    S(ctx).off = (NOW0 + 100) - Date.now() / 1000;
+    S(ctx).arb = arbState([confA]); ctx.renderArbBody();
+    const hBefore = rootEl("#arblist").innerHTML;
+    ok("actionable before deadline shows money+link", hBefore.includes("50.00 €") && hBefore.includes("example.test/au"), hBefore.slice(0, 400));
+    // Bez pollu prekroč deadline o 1 s a zavolaj tick() — karta musí prerenderovať bez akcií
+    S(ctx).off = (NOW0 + 131) - Date.now() / 1000;
+    let tickErr = null; try { ctx.tick(); } catch (e) { tickErr = e; }
+    ok("tick no error on action expiry", tickErr === null, String(tickErr));
+    const hAfter = rootEl("#arblist").innerHTML;
+    ok("action expiry hides money without poll", !hAfter.includes("50.00 €") && (hAfter.includes("expirovaná") || hAfter.includes("zamietnuté")), hAfter.slice(0, 3000));
+    // null deadline na projected actionable riadku = reject aj keď identity platí
+    const confNull = opp({ id: "au2", actionable_until: null, revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
+    S(ctx).off = (NOW0 + 100) - Date.now() / 1000;
+    S(ctx).arb = arbState([confNull]); ctx.renderArbBody();
+    const hNull = rootEl("#arblist").innerHTML;
+    ok("null actionable_until rejects", !hNull.includes("50.00 €") && !hNull.includes("zisk krytý"), hNull.slice(0, 500));
+    S(ctx).off = 0;
   }
 
   console.log(results.join("\n"));

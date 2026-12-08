@@ -209,7 +209,7 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                     request_id=req.request_id, candidate_id=req.candidate_id,
                     bookmaker=req.bookmaker, fixture_id=req.fixture_id,
                     status=refresh_mod.STATUS_REFRESHED, fixture_confirmed_at=t_cur,
-                    markets={"m1": {"confirmed_at": t_cur}},
+                    markets={"m1": {"confirmed_at": t_cur}}, matched_requested_markets=True, matched_requested_selections=True,
                 )
             p_a = 2.12 if mode[0] == "confirm" else 1.50
             upd = _make_fixture("n1", "Novak Djokovic", "Jannik Sinner", now=t_cur, start_at=start,
@@ -219,7 +219,7 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 request_id=req.request_id, candidate_id=req.candidate_id,
                 bookmaker=req.bookmaker, fixture_id=req.fixture_id,
                 status=refresh_mod.STATUS_REFRESHED, fixture_confirmed_at=t_cur,
-                markets={"m1": {"confirmed_at": t_cur}},
+                markets={"m1": {"confirmed_at": t_cur}}, matched_requested_markets=True, matched_requested_selections=True,
             )
 
         export_srv, export_url = _start_mock_export(
@@ -258,10 +258,12 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 assert opp["settlement_warning_reason"]
                 assert opp["actionable"] is False
 
-                # 1A: Plná E2E revalidácia -> confirmed s prepočítaným profitom (2.18 vs 2.12 -> ~7.52%)
+                # 1A: Plná E2E revalidácia. Táto detekcia je provisional (prov: kľúč, unknown
+                # settlement) -> allocation nikdy nie je guarantee_safe (MathVerify #6):
+                # fail-close invalidated allocation_not_guaranteed, profit prepočítaný (6.82 %).
                 res = arb.revalidate_opportunity(opp["key"], force=True)["revalidation"]
-                assert res["status"] == "confirmed", res
-                assert res["confirmed_profit"] is not None and abs(res["confirmed_profit"] - 7.50) < 0.1
+                assert res["status"] == "invalidated" and "allocation_not_guaranteed" in res["reason"], res
+                assert res["confirmed_profit"] is not None and abs(res["confirmed_profit"] - 6.82) < 0.1, res
                 assert len(refresh_calls) == 2
 
                 # 1B: Ochrana pred slučkami + fresh_enough: druhé trigger() s rovnakými cenami v cooldown NEVOLÁ refresh

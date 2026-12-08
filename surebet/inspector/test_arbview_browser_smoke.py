@@ -33,7 +33,7 @@ MATRIX_JS = r"""
   }];
   const mkOpp = (key, over) => ({
     key, state: "active", live: false, profit: 4.0, best_profit: 4.0, changes: 0,
-    identity_verified: true, identity_valid_until: 110, identity_provisional: false,
+    identity_verified: true, identity_valid_until: 110, identity_provisional: false, actionable_until: 10**9,
     actionable: over.actionable, settlement: "verified", settlement_status: "compatible", klass: "confirmed",
     event: { home: "A", away: "B", sport: "soccer", league: "Liga", start: 2000, live: false, score: "" },
     market: "h2h_regtime", label: "Víťaz / 1X2", first_seen: 90,

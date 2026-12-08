@@ -162,7 +162,8 @@ def main(argv: list[str] | None = None) -> int:
               ops_exports={name: url.rstrip("/") for name, url in ops_exports})
     profiles = ProfileStore(config.MATCH_PROFILES_FILE)
     profiles.ensure()
-    arb_history = ArbHistory(os.path.join(a.history_dir, "arb_history.sqlite3"), retain_days=a.retain_days,
+    history_path = os.environ.get("SUREBET_ARB_HISTORY_DB") or os.path.join(a.history_dir, "arb_history.sqlite3")
+    arb_history = ArbHistory(history_path, retain_days=a.retain_days,
                              retain_mb=a.retain_mb, min_free_mb=a.min_free_mb)
     overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
     overlap = OverlapProducer(output_path=overlap_path)
@@ -222,9 +223,11 @@ def main(argv: list[str] | None = None) -> int:
         if ingest is not None:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
-        arb.stop()
-        revalidator.close()
-        arb_history.close()
+        if arb.stop():
+            revalidator.close()
+            arb_history.close()
+        else:
+            log.error("arb worker beží ďalej — revalidator/história sa NEzatvárajú (fail-closed)")
         ops.stop()
         hub.close()                     # dopíše rozpracovanú históriu na disk
     return 0
