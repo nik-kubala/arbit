@@ -555,6 +555,7 @@ def run():
     from .inspector.tests_revalidation2 import run as run_inspector_revalidation2
     from .inspector.tests_blocked_capture import run as run_inspector_blocked
     from .inspector.tests_proof_gates import run as run_inspector_proof_gates
+    from .inspector.tests_ui_replay import run as run_inspector_ui_replay
     from .ingestion.tests_publish import run as run_publish
     from .release_tests import run as run_release
     from .eval_tests import run as run_eval
@@ -585,6 +586,7 @@ def run():
     run_inspector_revalidation2()       # vláknové _pull+refresh, E2E button POST, stop-race, timestamps
     run_inspector_blocked()             # blocked genuine detekcie: preliminary→invalid, last_seen/verification
     run_inspector_proof_gates()       # genuine current proof, LIVE lane proof, coalescing/silent/1-leg gates
+    run_inspector_ui_replay()         # producer frozen payloads (browser/node opt-in CLI)
     run_publish()
     run_release()                       # deploy/bin/surebet-release: stage + publikácia/rollback Inspector app.js
     from .cdp_gateway.tests import run as run_cdp_gateway
