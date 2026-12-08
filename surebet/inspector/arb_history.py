@@ -1,11 +1,21 @@
-"""Trvalá história príležitostí arbitráže Inspectora: logicky oddelené dráhy A (produkcia) a B (tieň) v jednom
-SQLite súbore v adresári histórie Inspectora (rovnaká infraštruktúra a limity ako história zmien).
+"""Trvalá história príležitostí arbitráže: logicky oddelené dráhy A (produkcia) a B (tieň) Inspectora
+a producent `scanner` v jednom SQLite súbore (rovnaká infraštruktúra ako história zmien). Legacy tabuľky
+`runs` a `opps` (19 stĺpcov) ostávajú nezmenené kvôli rollbacku; nad nimi sú aditívne tabuľky `episodes`
+a `transitions`: jeden stabilný kľúč = jedna skupina, jeden výskyt (`since` = začiatok aktívneho obdobia)
+= jedna epizóda s nemenným prvým snapshotom a len významnými prechodmi (vzhľad, zmena zisku, revalidácia,
+koniec). História sa nikdy nepreriedi: retencia (`retain_*`) ostáva len v konfigurácii/štatistikách,
+`prune()` už nič nemaže. Zápis pod rezervou voľného miesta sa vynechá, počíta (`skipped`, viditeľný cez
+`health`) a nikdy sa ticho nestrácajú DB chyby — `write()` po rollbacku výnimku propaguje volajúcemu.
 
-Riadok = jeden výskyt príležitosti (`since` = začiatok aktívneho obdobia) s presnou verziou profilu, revíziou
-konfigurácie, revíziou vstupu a časmi zistenia. Zápis len pri zmene (nový výskyt, iný zisk, koniec). Mazanie
-histórie jednej alebo oboch dráh nemení aktívne príležitosti ani výpočet: aktívny výskyt sa pri ďalšej zmene
-zapíše znova. Štatistiky behov (`runs`) mazanie histórie nemení. Retencia: vek a veľkosť (platí, čo nastane
-skôr), pod rezervou voľného miesta sa nezapisuje a vynechané zápisy sa počítajú ako medzera.
+Jeden proces = jedna inštancia viazaná na producenta (`producer="inspector"`/`"scanner"`): pri otvorení
+uzatvára ako prerušené len vlastné aktívne epizódy (stĺpce aj JSON payload, vrátane riadkov poškodených
+starým kódom, ktorý opravoval len stĺpce); cudzie živé riadky nikdy. Na prvom otvorení sa staré riadky
+`opps` bez epizódy importujú ako epizódy `origin="legacy_import"` (raz, `history_meta`); riadky dráhy
+`scanner` sa importujú ako producent `scanner`, nikdy nie ako Inspector. Úprimný limit importu: prežil
+len posledný snapshot, skoršie zmeny zisku/revalidácie sa nedajú rekonštruovať.
+
+Čítanie: zoznam epizód (`episodes()`) nikdy nenačítava snapshoty (len metadáta + zhrnutia prechodov);
+plné snapshoty patria len detailu (`episode()`, po stranách prechodov).
 """
 from __future__ import annotations
 
@@ -22,11 +32,172 @@ log = logging.getLogger("surebet.inspector")
 PRUNE_SEC = 60.0
 PAGE_MAX = 1000
 LEVEL = 6
+_REASONS = {"inspector": "Inspector sa reštartoval počas aktívneho výskytu",
+            "scanner": "Scanner sa reštartoval počas aktívneho výskytu"}
+_EMPTY_META = {"profile": {"name": None, "version": None, "digest": None}, "config_revision": None,
+               "input": {"seq": None, "digest": None, "at": None}}
 
 
 def _decode(data) -> dict:
     """Záznam je zlib-komprimovaný JSON (≈5× menší); staršie riadky boli čistý text."""
     return json.loads(zlib.decompress(data) if isinstance(data, bytes) else data)
+
+
+def _safe_decode(data) -> dict:
+    try:
+        return _decode(data)
+    except Exception:
+        return {}
+
+
+def _phase(rec: dict) -> str:
+    live = rec.get("live")
+    if live is None and isinstance(rec.get("event"), dict):
+        live = rec["event"].get("live")
+    return "live" if live else "prematch"
+
+
+def _live(rec: dict):
+    live = rec.get("live")
+    if live is None and isinstance(rec.get("event"), dict):
+        live = rec["event"].get("live")
+    return None if live is None else (1 if live else 0)
+
+
+def _market(rec: dict) -> str:
+    """Kanonický trh (`sb.market`), nikdy preložený label. Producent ho dáva ako `market`/`market_key`."""
+    return str(rec.get("market_key") or rec.get("canonical_market") or rec.get("market") or "")
+
+
+_LEG_FIELDS = ("bookmaker", "source", "outcome", "fixture", "market_id", "selection_id")
+
+
+def group_key(rec: dict) -> str:
+    """Stabilná identita príležitosti naprieč dráhami/profilmi/producentmi: kanonický JSON trhu, fázy a
+    zoradených presných natívnych nôh (stávkovka, zdroj, výsledok, zápas, trh, výber). Len ak sú úplné
+    všetky nohy; inak úzki fallback viazaný na kľúč záznamu a čiastočné nohy (bez miešania rôznych kľúčov)."""
+    tuples, complete = [], True
+    for leg in rec.get("legs") or ():
+        vals = [str(leg.get(f) or "") for f in _LEG_FIELDS]
+        tuples.append(vals)
+        complete = complete and all(vals)
+    market, phase = _market(rec), _phase(rec)
+    if tuples and complete:
+        return json.dumps([market, phase, sorted(tuples)], ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(["fallback", str(rec.get("key") or ""), market, phase, sorted(tuples)],
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def _profit(rec: dict):
+    return rec.get("profit") if rec.get("profit") is not None else rec.get("profit_pct")
+
+
+def _fingerprint(rec: dict) -> str:
+    """Odtlačok významných natívnych polí: presné nohy (stávkovka/výsledok/zápas/trh/výber) s cenou a
+    vkladom + prípadná alokácia. Swap cien pri rovnakom ROI/profite je iný odtlačok; identický repeat nie."""
+    legs = []
+    for leg in rec.get("legs") or ():
+        legs.append([str(leg.get(f) or "") for f in _LEG_FIELDS] +
+                    [leg.get("price"), leg.get("stake")])
+    payload = {"legs": sorted(legs, key=lambda x: json.dumps(x, default=str)),
+               "alloc": rec.get("allocation")}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _pub_verified(rec: dict):
+    """Tri-state publikácie: True len z explicitného signálu producenta po bráne; None = neznáme.
+    Nikdy sa neodvodzuje z `identity_verified` (historické riadky ostávajú None)."""
+    v = rec.get("publication_verified")
+    return True if v is True else False if v is False else None
+
+
+def _meaningful(rec: dict) -> tuple:
+    """To, čo rozhoduje o významnom prechode (vrátane revalidácie); opakovaný rovnaký záznam je dedup."""
+    rv = rec.get("revalidation") or {}
+    ek, ec = _end_kind(rec)
+    return (rec.get("state") or "active", _profit(rec), rec.get("reason"), bool(rec.get("censored")),
+            bool(rec.get("identity_verified")), bool(rec.get("identity_provisional")),
+            rv.get("status"), rv.get("confirmed_profit"), rv.get("completed_at"), ek, ec,
+            _fingerprint(rec), _pub_verified(rec))
+
+
+END_KINDS = ("expired", "ended", "rejected")
+_END_EXPIRED = {"identity_expired", "quote_stale", "native_stale", "started", "quote_expired", "over_age"}
+_END_ENDED = {"native_unavailable"}
+
+
+def _end_kind(rec: dict) -> tuple[str | None, str | None]:
+    """(end_kind, end_cause) zo STABILNEJ príčiny producenta; nikdy zo slovenského `reason`.
+    Priorita: explicitné `end_kind` > mapovanie `end_cause`/`cause` > 'ended' (disappeared/close)."""
+    if (rec.get("state") or "active") == "active":
+        return None, None          # aktívne záznamy nenesú end_kind/cause (inak padá dedup)
+    cause = rec.get("end_cause") or rec.get("cause")
+    explicit = rec.get("end_kind")
+    if explicit in END_KINDS:
+        return explicit, (str(cause) if cause else None)
+    if cause:
+        c = str(cause)
+        if c in _END_EXPIRED or c.endswith("_stale") or c.endswith("_expired"):
+            return "expired", c
+        if c in _END_ENDED:
+            return "ended", c
+        return "rejected", c
+    if rec.get("state") == "interrupted":
+        return None, None
+    if rec.get("state") and rec.get("state") != "active":
+        return "ended", None
+    return None, None
+
+
+def _kind(prev: tuple, cur: tuple) -> str:
+    if cur[0] != prev[0]:
+        if cur[0] == "interrupted":
+            return "interrupted"
+        return "invalidated" if cur[0] != "active" else "state_changed"
+    if cur[6:9] != prev[6:9]:
+        return "revalidated"
+    if cur[1] != prev[1]:
+        return "profit_changed"
+    return "state_changed"
+
+
+def _event_view(rec: dict) -> dict:
+    ev = rec.get("event")
+    if isinstance(ev, dict) and ("home" in ev or "away" in ev):
+        return ev
+    return {"home": rec.get("home"), "away": rec.get("away"), "league": rec.get("league"),
+            "sport": rec.get("sport"), "start": rec.get("start"), "live": rec.get("live"),
+            "score": rec.get("score"), "clock": rec.get("clock")}
+
+
+def _sport(rec: dict):
+    ev = rec.get("event") if isinstance(rec.get("event"), dict) else {}
+    return ev.get("sport") or rec.get("sport")
+
+
+def _books(rec: dict) -> str:
+    return "|" + "|".join(sorted({str(l.get("bookmaker")) for l in rec.get("legs") or () if l.get("bookmaker")})) + "|"
+
+
+def _search(rec: dict) -> str:
+    ev = _event_view(rec)
+    return " ".join(str(x) for x in (ev.get("home"), ev.get("away"), ev.get("league"), ev.get("sport"),
+                                     rec.get("market"), _market(rec), rec.get("label")) if x).lower()
+
+
+def _list_summary(rec: dict) -> dict:
+    """Odľahčený list-view snapshot: udalosť + nohy (outcome/bookmaker/kurz/vklad) – bez plných dát."""
+    ev = _event_view(rec)
+    legs = []
+    for leg in rec.get("legs") or ():
+        legs.append({"outcome": leg.get("outcome"), "bookmaker": leg.get("bookmaker"),
+                     "price": leg.get("price"), "stake": leg.get("stake")})
+    return {"event": dict(ev), "legs": legs, "market": rec.get("market"), "label": rec.get("label"),
+            "live": rec.get("live") if rec.get("live") is not None else ev.get("live")}
+
+
+def _blob(obj) -> bytes:
+    return zlib.compress(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode(), LEVEL)
 
 
 _SCHEMA = """
@@ -42,61 +213,350 @@ CREATE INDEX IF NOT EXISTS opps_lane_last ON opps (lane, last);
 CREATE INDEX IF NOT EXISTS opps_last ON opps (last);
 """
 
+_SCHEMA2 = """
+CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, producer TEXT NOT NULL, lane TEXT NOT NULL,
+                                     run TEXT NOT NULL, group_key TEXT NOT NULL, key TEXT NOT NULL, since REAL NOT NULL,
+                                     started REAL NOT NULL, last REAL NOT NULL, ended REAL, state TEXT NOT NULL,
+                                     origin TEXT NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, first_profit REAL,
+                                     profit REAL, best REAL, reason TEXT, invalid_at REAL, sport TEXT, live INTEGER,
+                                     books TEXT, search TEXT, first_data BLOB NOT NULL, latest_data BLOB NOT NULL, first_summary BLOB, latest_summary BLOB, end_kind TEXT, end_cause TEXT, fingerprint TEXT, publication_verified INTEGER, identity_verified INTEGER,
+                                     UNIQUE (producer, lane, run, key, since));
+CREATE INDEX IF NOT EXISTS episodes_group_last ON episodes (group_key, last);
+CREATE INDEX IF NOT EXISTS episodes_prod_lane_state_last ON episodes (producer, lane, state, last);
+CREATE INDEX IF NOT EXISTS episodes_last ON episodes (last);
+CREATE TABLE IF NOT EXISTS transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL,
+                                        producer TEXT, lane TEXT, group_key TEXT, key TEXT, at REAL NOT NULL,
+                                        kind TEXT NOT NULL, state TEXT, profit REAL, reason TEXT,
+                                        censored INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0,
+                                        provisional INTEGER NOT NULL DEFAULT 0, reval_status TEXT, reval_profit REAL,
+                                        reval_at REAL, end_kind TEXT, end_cause TEXT, fingerprint TEXT, publication_verified INTEGER, identity_verified INTEGER, data BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS transitions_episode_at ON transitions (episode_id, at, id);
+CREATE INDEX IF NOT EXISTS transitions_group_at ON transitions (group_key, at);
+CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS history_replays (batch_id TEXT PRIMARY KEY, applied_at REAL NOT NULL);
+"""
+
+
+def _derived_producer(lane: str) -> str:
+    return "scanner" if lane == "scanner" else "inspector"
+
 
 class ArbHistory:
     def __init__(self, path: str, retain_days: float = 30.0, retain_mb: float = 256.0, min_free_mb: float = 0.0,
-                 clock=time.time):
+                 clock=time.time, producer: str = "inspector", timeout: float = 30.0,
+                 defer_recovery: bool = False):
         self.path, self.retain_days, self.retain_mb, self.min_free_mb = path, retain_days, retain_mb, min_free_mb
+        self.producer = producer or "inspector"
         self._clock = clock
         self._lock = threading.Lock()
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
-        self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor (retencia vracia miesto)
-        self._con.execute("PRAGMA journal_mode=WAL")
+        self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=timeout)
+        self._con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
         self._con.execute("PRAGMA synchronous=NORMAL")
+        try:                          # pod cudzím BUSY init nesmie spadnúť; WAL je perzistentný po prvom nastavení
+            self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor
+            self._con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
         self._con.executescript(_SCHEMA)
+        self._con.executescript(_SCHEMA2)
+        def _alter(table: str, col: str, typ: str) -> None:
+            have = {r[1] for r in self._con.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col in have:
+                return
+            try:
+                self._con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    raise                          # súbežná inštancia stihla ALTER pred nami
+        for col in ("first_summary", "latest_summary"):
+            _alter("episodes", col, "BLOB")
+        for col in ("end_kind", "end_cause"):
+            _alter("episodes", col, "TEXT")
+            _alter("transitions", col, "TEXT")
+        _alter("episodes", "fingerprint", "TEXT")
+        _alter("transitions", "fingerprint", "TEXT")
+        _alter("episodes", "publication_verified", "INTEGER")
+        _alter("episodes", "identity_verified", "INTEGER")
+        _alter("transitions", "publication_verified", "INTEGER")
+        _alter("transitions", "identity_verified", "INTEGER")
+        self._con.execute("CREATE INDEX IF NOT EXISTS episodes_end_kind_last ON episodes (end_kind, last)")
+        self._backfill_summaries()
         self._pruned = 0.0
         self.written = self.skipped = self.errors = 0
+        self.last_error: str | None = None
+        self.disk_paused = False
         self.cleared: dict[str, float] = {}
-        self._finish_interrupted()
+        self._closed = False
+        self._recovered = False
+        if not defer_recovery:
+            self._finish_interrupted()
+
+    def _backfill_summaries(self) -> None:
+        """Staršie epizódy po ALTER majú summary/end_kind NULL: doplní z first/latest_data (raz, lacno)."""
+        try:
+            with self._lock:
+                self._con.execute("BEGIN IMMEDIATE")
+                rows = self._con.execute(
+                    "SELECT id, first_data, latest_data, state FROM episodes"
+                    " WHERE first_summary IS NULL OR latest_summary IS NULL"
+                    " OR (state = 'invalid' AND end_kind IS NULL) OR fingerprint IS NULL"
+                    " OR (identity_verified IS NULL AND state != 'interrupted')").fetchall()
+                for eid, first_blob, latest_blob, state in rows:
+                    first = _safe_decode(first_blob)
+                    latest = _safe_decode(latest_blob)
+                    ek, ec = _end_kind(latest or first)
+                    self._con.execute(
+                        "UPDATE episodes SET first_summary = ?, latest_summary = ?,"
+                        " end_kind = COALESCE(end_kind, ?), end_cause = COALESCE(end_cause, ?),"
+                        " fingerprint = COALESCE(fingerprint, ?),"
+                        " identity_verified = COALESCE(identity_verified, ?),"
+                        " publication_verified = COALESCE(publication_verified, ?) WHERE id = ?",
+                        (_blob(_list_summary(first)), _blob(_list_summary(latest)), ek, ec,
+                         _fingerprint(latest or first),
+                         (None if (latest or first) == {} else
+                          (1 if (latest or first).get("identity_verified") else 0)),
+                         (1 if _pub_verified(latest or first) is True else
+                          0 if _pub_verified(latest or first) is False else None), eid))
+                # transitions: identity z existujúceho `verified` stĺpca; fingerprint zo snapshotu.
+                # Bez snapshotu (data nemožno dekódovať) ostáva fingerprint NULL = neznáme, nikdy vymyslený.
+                self._con.execute(
+                    "UPDATE transitions SET identity_verified = verified WHERE identity_verified IS NULL")
+                for tid, data in self._con.execute(
+                        "SELECT id, data FROM transitions WHERE fingerprint IS NULL").fetchall():
+                    rec_t = _safe_decode(data)
+                    if rec_t:
+                        self._con.execute("UPDATE transitions SET fingerprint = ? WHERE id = ?",
+                                          (_fingerprint(rec_t), tid))
+                self._con.execute("COMMIT")
+        except sqlite3.Error:
+            try:
+                self._con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise                      # otvorenie nesmie ticho preskočiť migráciu
+
+    def _lanes(self) -> tuple[str, ...]:
+        if self.producer == "scanner":
+            return ("scanner",)
+        if self.producer == "inspector":
+            return ("A", "B")
+        return (self.producer,)
 
     def _finish_interrupted(self) -> None:
-        """Beh prerušený pádom/reštartom: koniec = posledná aktualizácia; aktívne výskyty sa uzavrú ako nedokončené."""
-        with self._lock:
-            self._con.execute("UPDATE runs SET ended = updated WHERE ended IS NULL")
-            self._con.execute("UPDATE opps SET state = 'interrupted', ended = last, "
-                              "reason = 'Inspector sa reštartoval počas aktívneho výskytu' WHERE state = 'active'")
+        """Vlastný producent: aktívne výskyty = prerušené (stĺpce aj JSON). Historický JSON-repair
+        sweep skorumpovaných riadkov beží len raz (`history_meta.json_repaired`); bežný reštart
+        dotkne len aktívne riadky vlastných dráh (bounded). Chyba = rollback pod zámkom + raise,
+        `_recovered` sa nastaví až po úspešnom COMMITe (retry na tom istom objekte funguje)."""
+        if getattr(self, "_recovered", False):
+            return                      # recovery sa robí presne raz (pozri defer_recovery)
+        lanes = self._lanes()
+        reason = _REASONS.get(self.producer, f"Producent {self.producer} sa reštartoval počas aktívneho výskytu")
+        ph = ",".join("?" * len(lanes))
+        try:
+            with self._lock:
+                self._con.execute("BEGIN IMMEDIATE")
+                repaired: dict[tuple, bytes] = {}
+                sweep_key = f"json_repaired:{self.producer}"   # per-producer: scanner sweep nesmie umlčať inspector
+                sweep = not self._con.execute(
+                    "SELECT 1 FROM history_meta WHERE key = ?", (sweep_key,)).fetchone()
+                states = ("active", "interrupted", "invalid") if sweep else ("active",)
+                if sweep:
+                    self._con.execute(
+                        "INSERT OR IGNORE INTO history_meta (key, value) VALUES (?, '1')", (sweep_key,))
+                if self.producer == "inspector":
+                    run_sql = ("SELECT id, ended, updated, data FROM runs" if sweep
+                               else "SELECT id, ended, updated, data FROM runs WHERE ended IS NULL")
+                    for rid, ended, updated, data in self._con.execute(run_sql).fetchall():
+                        try:
+                            run = json.loads(data)
+                        except Exception:
+                            continue
+                        want = ended if ended is not None else updated
+                        if run.get("ended") != want or ended is None:
+                            run["ended"] = want
+                            self._con.execute(
+                                "UPDATE runs SET ended = ?, data = ? WHERE id = ?",
+                                (want, json.dumps(run, ensure_ascii=False, separators=(",", ":"), default=str), rid))
+                run_states = ",".join("?" * len(states))
+                for lane, run_id, key, since, last, ended, state, col_reason, data in self._con.execute(
+                        f"SELECT lane, run, key, since, last, ended, state, reason, data FROM opps "
+                        f"WHERE lane IN ({ph}) AND state IN ({run_states})",
+                        list(lanes) + list(states)).fetchall():
+                    rec = _safe_decode(data)
+                    if not rec:
+                        continue
+                    new_state, new_ended, new_reason, changed = state, ended, col_reason, False
+                    if state == "active":
+                        new_state, new_ended, new_reason, changed = "interrupted", last, reason, True
+                    elif rec.get("state") != state:
+                        changed = True
+                    if changed or rec.get("state") != new_state:
+                        rec["state"] = new_state
+                        rec["invalid_at"] = new_ended
+                        if new_reason:
+                            rec["reason"] = new_reason
+                        blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
+                                                         default=str).encode(), LEVEL)
+                        self._con.execute(
+                            "UPDATE opps SET state = ?, ended = ?, reason = ?, data = ? "
+                            "WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                            (new_state, new_ended, new_reason, blob, lane, run_id, key, since))
+                        repaired[(lane, run_id, key, since)] = blob
+                for (eid, lane, run_id, key, since, last, latest_blob) in self._con.execute(
+                        "SELECT id, lane, run, key, since, last, latest_data FROM episodes "
+                        "WHERE producer = ? AND state = 'active'", (self.producer,)).fetchall():
+                    blob = repaired.get((lane, run_id, key, since))
+                    if blob is None:
+                        rec = _safe_decode(latest_blob)
+                        rec.update(state="interrupted", invalid_at=last, reason=reason)
+                        blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
+                                                         default=str).encode(), LEVEL)
+                    else:
+                        rec = _safe_decode(blob)
+                    m = _meaningful(rec)
+                    self._con.execute(
+                        "UPDATE episodes SET state = 'interrupted', ended = ?, reason = ?, latest_data = ?,"
+                        " latest_summary = ?, end_kind = NULL, end_cause = NULL,"
+                        " publication_verified = ?, identity_verified = ? WHERE id = ?",
+                        (last, reason, blob, _blob(_list_summary(rec)),
+                         (None if _pub_verified(rec) is None else int(_pub_verified(rec))),
+                         int(bool(rec.get("identity_verified"))), eid))
+                    self._con.execute(
+                        "INSERT INTO transitions (episode_id, producer, lane, group_key, key, at, kind, state,"
+                        " profit, reason, censored, verified, provisional, reval_status, reval_profit, reval_at,"
+                        " end_kind, end_cause, fingerprint, publication_verified, identity_verified, data)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (eid, self.producer, lane, group_key(rec), key, last, "interrupted", m[0], m[1], m[2],
+                         int(m[3]), int(m[4]), int(m[5]), m[6], m[7], m[8], None, None, m[11],
+                         (None if m[12] is None else int(m[12])), int(m[4]), blob))
+                self._import_legacy()
+                self._con.execute("COMMIT")
+            self._recovered = True        # až po COMMITe; BUSY predtým = retry na tom istom objekte
+        except sqlite3.Error as e:
+            self.last_error = str(e)
+            self.errors += 1
+            log.exception("Oprava prerušenej histórie arbitráže zlyhala")
+            with self._lock:
+                try:
+                    self._con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+
+    def _import_legacy(self) -> None:
+        """Len raz (`history_meta.legacy_imported`): legacy riadky opps bez epizódy → epizóda
+        origin=legacy_import s jediným prechodom imported. Producent podľa dráhy (scanner nikdy ako
+        Inspector). Prvý snapshot = jediný prežilší snapshot (opps.data)."""
+        if self._con.execute("SELECT 1 FROM history_meta WHERE key = 'legacy_imported'").fetchone():
+            return
+        have = {(r[0], r[1], r[2], r[3], r[4]) for r in self._con.execute(
+            "SELECT producer, lane, run, key, since FROM episodes").fetchall()}
+        for (lane, run_id, key, since, last, ended, state, reason, profit, best, data) in self._con.execute(
+                "SELECT lane, run, key, since, last, ended, state, reason, profit, best, data FROM opps").fetchall():
+            ident = (_derived_producer(lane), lane, run_id, key, since)
+            if ident in have:
+                continue
+            rec = _safe_decode(data)
+            if not rec:
+                continue
+            # SQL stĺpce sú autoritatívne pred importom (aj cudzej dráhy): zarovnaj blob, inak by
+            # Scanner importoval skorumpovaný active JSON a Inspector by neskôr videl rozpor.
+            rec = {**rec, "state": state, "profit": profit if profit is not None else rec.get("profit"),
+                   "reason": reason if reason is not None else rec.get("reason"),
+                   "invalid_at": rec.get("invalid_at") if state == "active" else (ended if ended is not None else rec.get("invalid_at"))}
+            blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
+                                            default=str).encode(), LEVEL)
+            m = _meaningful(rec)
+            summary = _blob(_list_summary(rec))
+            ek, ec = _end_kind(rec)
+            cur = self._con.execute(
+                "INSERT INTO episodes (producer, lane, run, group_key, key, since, started, last, ended, state,"
+                " origin, seen_count, first_profit, profit, best, reason, invalid_at, sport, live, books, search,"
+                " first_data, latest_data, first_summary, latest_summary, end_kind, end_cause, fingerprint,"
+                " publication_verified, identity_verified)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ident[0], lane, run_id, group_key(rec), key, since, since, last, ended, state, "legacy_import", 1,
+                 profit, profit, best, reason, rec.get("invalid_at") if state != "active" else ended,
+                 _sport(rec), _live(rec), _books(rec), _search(rec), blob, blob, summary, summary, ek, ec, m[11],
+                 (None if m[12] is None else int(m[12])), int(m[4])))
+            self._con.execute(
+                "INSERT INTO transitions (episode_id, producer, lane, group_key, key, at, kind, state, profit,"
+                " reason, censored, verified, provisional, reval_status, reval_profit, reval_at, end_kind, end_cause, fingerprint, publication_verified, identity_verified, data)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cur.lastrowid, ident[0], lane, group_key(rec), key, last, "imported", m[0], m[1], m[2],
+                 int(m[3]), int(m[4]), int(m[5]), m[6], m[7], m[8], ek, ec, m[11],
+                 (None if m[12] is None else int(m[12])), int(m[4]), blob))
+            have.add(ident)
+        self._con.execute("INSERT OR IGNORE INTO history_meta (key, value) VALUES ('legacy_imported', '1')")
 
     def _disk_ok(self) -> bool:
         if not self.min_free_mb:
+            self.disk_paused = False
             return True
         try:
-            return shutil.disk_usage(os.path.dirname(os.path.abspath(self.path))).free >= self.min_free_mb * 1024**2
+            ok = shutil.disk_usage(os.path.dirname(os.path.abspath(self.path))).free >= self.min_free_mb * 1024**2
         except OSError:
-            return False
+            ok = False
+        self.disk_paused = not ok
+        if not ok:
+            self.last_error = f"disk: voľných menej ako {self.min_free_mb:g} MB"
+        return ok
 
-    def write(self, rows: list[tuple[str, str, dict, dict]]) -> None:
-        """rows = (dráha, beh, záznam príležitosti, meta) – meta: profil, revízie, vstup."""
+    def record(self, producer: str, lane: str, run: str, rec: dict, meta: dict | None = None) -> bool:
+        """Zápis jedného záznamu inštancie viazanej na svojho producenta; chyba DB dávky sa propaguje
+        (rollback, nič sa ticho nezahodí). Pod rezervou disku vráti False a počíta `skipped`."""
+        if producer != self.producer:
+            raise ValueError(f"ArbHistory je viazaná na producenta {self.producer!r}, nie {producer!r}")
+        before = self.skipped
+        self.write([(lane, run, rec, meta or _EMPTY_META)])
+        return self.skipped == before
+
+    def write(self, rows: list[tuple[str, str, dict, dict]], *, batch_id: str | None = None) -> bool:
+        """rows = (dráha, beh, záznam príležitosti, meta) – meta: profil, revízie, vstup (všetko voliteľné).
+        Celá dávka v jednej transakcii; pri DB chybe rollback a výnimka sa propaguje volajúcemu.
+        `batch_id` (len replay spoolu): receipt `history_replays` v rovnakej transakcii — opakovaný
+        replay je no-op. Vráti True, ak sa dávka práve aplikovala; False pri už aplikovanej (aj po
+        disk-pause bežného zápisu; prázdna dávka nikdy receipt nevytvára)."""
         if not rows:
-            return
+            return False
         if not self._disk_ok():
             self.skipped += len(rows)
-            return
-        data = []
+            if self.producer == "scanner":
+                raise OSError("disk_paused: história scanneru nedá zapísať, dávka patrí do spoolu")
+            return False
+        data, items = [], []
         for lane, run, rec, meta in rows:
-            profile = meta["profile"]
+            meta = meta or _EMPTY_META
+            profile = meta.get("profile") or {}
+            inp = meta.get("input") or {}
             rating = rec.get("match_confidence") or {}
-            data.append((lane, run, rec["key"], rec["active_since"], rec["last_seen"],
-                         rec["invalid_at"] if rec["state"] != "active" else None, rec["state"], profile["name"],
-                         profile["version"], profile["digest"], meta["config_revision"], meta["input"]["seq"],
-                         meta["input"]["digest"], int(bool(rec["identity_verified"])),
-                         int(bool(rec["identity_provisional"])), rec["profit"], rec.get("best_profit"),
-                         rec.get("reason"), zlib.compress(json.dumps(
-                             {**rec, "score": rating.get("score"), "meta": meta}, ensure_ascii=False,
-                             separators=(",", ":"), default=str).encode(), LEVEL)))
+            state = rec.get("state") or "active"
+            since = rec.get("active_since") or rec.get("first_seen") or self._clock()
+            last = rec.get("last_seen") or since
+            if state != "active":
+                last = max(last, rec.get("invalid_at") or 0.0)   # invalidation nesmie mať starší čas než koniec
+            profit = _profit(rec)
+            blob = zlib.compress(json.dumps(
+                {**rec, "score": rating.get("score"), "meta": meta}, ensure_ascii=False,
+                separators=(",", ":"), default=str).encode(), LEVEL)
+            data.append((lane, run, rec["key"], since, last,
+                         rec.get("invalid_at") if state != "active" else None, state, profile.get("name"),
+                         profile.get("version"), profile.get("digest"), meta.get("config_revision"), inp.get("seq"),
+                         inp.get("digest"), int(bool(rec.get("identity_verified"))),
+                         int(bool(rec.get("identity_provisional"))), profit, rec.get("best_profit"),
+                         rec.get("reason"), blob))
+            items.append((lane, run, rec, since, last, state, profit, blob))
         try:
             with self._lock:
-                self._con.execute("BEGIN")
+                self._con.execute("BEGIN IMMEDIATE")
+                if batch_id is not None:
+                    if self._con.execute("SELECT 1 FROM history_replays WHERE batch_id = ?",
+                                         (batch_id,)).fetchone():
+                        self._con.execute("COMMIT")
+                        return False
+                    self._con.execute("INSERT INTO history_replays (batch_id, applied_at) VALUES (?, ?)",
+                                      (batch_id, self._clock()))
                 self._con.executemany(
                     "INSERT INTO opps (lane, run, key, since, last, ended, state, profile, profile_version,"
                     " profile_digest, config_revision, input_seq, input_digest, verified, diagnostic, profit, best,"
@@ -105,19 +565,104 @@ class ArbHistory:
                     " state=excluded.state, input_seq=excluded.input_seq, input_digest=excluded.input_digest,"
                     " verified=excluded.verified, profit=excluded.profit, best=excluded.best,"
                     " reason=excluded.reason, data=excluded.data", data)
+                for lane, run, rec, since, last, state, profit, blob in items:
+                    self._upsert_episode(lane, run, rec, since, last, state, profit, blob)
                 self._con.execute("COMMIT")
             self.written += len(data)
-        except sqlite3.Error:
+            self.last_error = None
+            return True
+        except sqlite3.Error as e:
             self.errors += 1
             self.skipped += len(data)
+            self.last_error = str(e)
             log.exception("História arbitráže sa nezapísala")
-            try:
-                self._con.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
+            with self._lock:
+                try:
+                    self._con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
         self.prune()
 
+    def _upsert_episode(self, lane: str, run: str, rec: dict, since: float, last: float, state: str,
+                        profit, blob: bytes) -> None:
+        """Epizóda (producent, dráha, beh, kľúč, since): prvý snapshot nemenný; prechod len pri významnej zmene."""
+        key, gk = rec["key"], group_key(rec)
+        row = self._con.execute(
+            "SELECT id, since, last, profit FROM episodes WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
+            " AND since = ?", (self.producer, lane, run, key, since)).fetchone()
+        if row is None:      # aktívny výskyt s posunutým since: adoptuj otvorenú epizódu toho istého kľúča
+            row = self._con.execute(
+                "SELECT id, since, last, profit FROM episodes WHERE producer = ? AND lane = ? AND run = ?"
+                " AND key = ? AND state = 'active' ORDER BY since DESC LIMIT 1",
+                (self.producer, lane, run, key)).fetchone()
+        m = _meaningful(rec)
+        terminal = state != "active"
+        invalid_at = rec.get("invalid_at") if terminal else None
+        if row is None:
+            summary = _blob(_list_summary(rec))
+            ek, ec = _end_kind(rec)
+            cur = self._con.execute(
+                "INSERT INTO episodes (producer, lane, run, group_key, key, since, started, last, ended, state,"
+                " origin, seen_count, first_profit, profit, best, reason, invalid_at, sport, live, books, search,"
+                " first_data, latest_data, first_summary, latest_summary, end_kind, end_cause, fingerprint,"
+                " publication_verified, identity_verified)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (self.producer, lane, run, gk, key, since, since, last, invalid_at if terminal else None, state,
+                 "live", 1, profit, profit, rec.get("best_profit"), rec.get("reason"), invalid_at,
+                 _sport(rec), _live(rec), _books(rec), _search(rec), blob, blob, summary, summary,
+                 ek if terminal else None, ec, m[11],
+                 (None if m[12] is None else int(m[12])), int(m[4])))
+            kind = "interrupted" if state == "interrupted" else "invalidated" if terminal else "appeared"
+            self._insert_transition(cur.lastrowid, lane, gk, key, last, kind, m, blob)
+            return
+        eid, ep_since, ep_last, _ep_profit = row
+        if last < ep_last:
+            return           # oneskorené/replay: nemení ani epizódu, ani prechody
+        if ep_since != since:
+            # write() už zapísal opps riadok s novým since (rovnaký blob): presuň stĺpce na adoptované
+            # since, aby PK opps sedelo s epizódou; starý active riadok s ep_since tým zmizne.
+            self._con.execute(
+                "DELETE FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                (lane, run, key, ep_since))
+        prev = self._con.execute(
+            "SELECT state, profit, reason, censored, verified, provisional, reval_status, reval_profit, reval_at,"
+            " end_kind, end_cause, fingerprint, publication_verified FROM transitions WHERE episode_id = ? ORDER BY at DESC, id DESC LIMIT 1", (eid,)).fetchone()
+        if prev is not None:
+            prev_m = (prev[0], prev[1], prev[2], bool(prev[3]), bool(prev[4]), bool(prev[5]),
+                      prev[6], prev[7], prev[8], prev[9], prev[10], prev[11],
+                      None if prev[12] is None else bool(prev[12]))
+            if prev_m != m:
+                self._insert_transition(eid, lane, gk, key, last, _kind(prev_m, m), m, blob)
+        ek, ec = _end_kind(rec)
+        self._con.execute(
+            "UPDATE episodes SET last = ?, ended = ?, state = ?, profit = ?,"
+            " best = MAX(COALESCE(best, -1e9), COALESCE(?, -1e9)), reason = ?,"
+            " invalid_at = ?, sport = ?, live = ?, books = ?, search = ?, latest_data = ?, latest_summary = ?,"
+            " end_kind = ?, end_cause = ?, fingerprint = ?, publication_verified = ?, identity_verified = ?,"
+            " seen_count = seen_count + 1 WHERE id = ?",
+            (last, invalid_at if terminal else None, state, profit, rec.get("best_profit"), rec.get("reason"),
+             invalid_at, _sport(rec), _live(rec), _books(rec), _search(rec), blob,
+             _blob(_list_summary(rec)), ek if terminal else None, ec, m[11],
+             (None if m[12] is None else int(m[12])), int(m[4]), eid))
+
+    def _insert_transition(self, eid: int, lane: str, gk: str, key: str, at: float, kind: str, m: tuple,
+                           blob: bytes) -> None:
+        ek = m[9] if len(m) > 9 else None
+        ec = m[10] if len(m) > 10 else None
+        fp = m[11] if len(m) > 11 else None
+        pv = m[12] if len(m) > 12 else None
+        self._con.execute(
+            "INSERT INTO transitions (episode_id, producer, lane, group_key, key, at, kind, state, profit, reason,"
+            " censored, verified, provisional, reval_status, reval_profit, reval_at, end_kind, end_cause, fingerprint,"
+            " publication_verified, identity_verified, data)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (eid, self.producer, lane, gk, key, at, kind, m[0], m[1], m[2], int(m[3]), int(m[4]), int(m[5]),
+             m[6], m[7], m[8], ek, ec, fp, (None if pv is None else int(pv)), int(m[4]), blob))
+
     def save_run(self, run: dict) -> None:
+        if self.producer != "inspector":
+            raise ValueError("runs ukladá len producent inspector")
         if not self._disk_ok():
             self.skipped += 1
             return
@@ -128,32 +673,19 @@ class ArbHistory:
                     "UPDATE SET ended=excluded.ended, updated=excluded.updated, data=excluded.data",
                     (run["id"], run["started"], run.get("ended"), run.get("updated", self._clock()),
                      json.dumps(run, ensure_ascii=False, separators=(",", ":"), default=str)))
-        except sqlite3.Error:
+            self.last_error = None
+        except sqlite3.Error as e:
             self.errors += 1
+            self.last_error = str(e)
             log.exception("Štatistika behu porovnania sa nezapísala")
+            raise
 
     def prune(self, force: bool = False) -> None:
+        """Permanentná história: retencia už nič nemaže (len drží rytmus volania kvôli kompatibilite)."""
         now = self._clock()
         if not force and now - self._pruned < PRUNE_SEC:
             return
         self._pruned = now
-        try:
-            with self._lock:
-                if self.retain_days:
-                    cut = now - self.retain_days * 86400
-                    self._con.execute("DELETE FROM opps WHERE last < ? AND state != 'active'", (cut,))
-                    self._con.execute("DELETE FROM runs WHERE updated < ? AND ended IS NOT NULL", (cut,))
-                if self.retain_mb:
-                    limit = self.retain_mb * 1024**2
-                    while self._size() > limit:
-                        n = self._con.execute("DELETE FROM opps WHERE rowid IN (SELECT rowid FROM opps "
-                                              "WHERE state != 'active' ORDER BY last LIMIT 1000)").rowcount
-                        if not n:
-                            break
-                        self._con.execute("PRAGMA incremental_vacuum")
-        except sqlite3.Error:
-            self.errors += 1
-            log.exception("Retencia histórie arbitráže zlyhala")
 
     def _size(self) -> int:
         pages = self._con.execute("PRAGMA page_count").fetchone()[0] - self._con.execute(
@@ -161,8 +693,22 @@ class ArbHistory:
         return pages * self._con.execute("PRAGMA page_size").fetchone()[0]
 
     def clear(self, lanes: list[str]) -> int:
+        """Explicitné zmazanie operátorom: legacy `opps` danej dráhy + jej epizódy/prechody. Aktívne
+        príležitosti výpočtu sa nedotkne (pri ďalšej zmene sa zapíšu znova). Raz importované legacy
+        riadky sa po zmazaní `opps` neimportujú znova (sú preč aj zdrojové riadky)."""
+        if not lanes:
+            return 0
+        ph = ",".join("?" * len(lanes))
         with self._lock:
-            n = self._con.execute(f"DELETE FROM opps WHERE lane IN ({','.join('?' * len(lanes))})", lanes).rowcount
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                n = self._con.execute(f"DELETE FROM opps WHERE lane IN ({ph})", lanes).rowcount
+                self._con.execute(f"DELETE FROM transitions WHERE lane IN ({ph})", lanes)
+                self._con.execute(f"DELETE FROM episodes WHERE lane IN ({ph})", lanes)
+                self._con.execute("COMMIT")
+            except sqlite3.Error:
+                self._con.execute("ROLLBACK")
+                raise
         for lane in lanes:
             self.cleared[lane] = self._clock()
         return n
@@ -184,20 +730,368 @@ class ArbHistory:
                                      (max(1, min(limit, 200)),)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    # ------------------------------------------------------------------ nové skupinové API
+
+    def _filters(self, prefix: str, *, producer, lane, q, sport, bookmaker, run, group_key_, live, min_profit):
+        conds, args = [], []
+        if producer:
+            conds.append(f"{prefix}producer = ?"); args.append(producer)
+        if lane:
+            conds.append(f"{prefix}lane = ?"); args.append(lane)
+        if sport:
+            conds.append(f"{prefix}sport = ?"); args.append(sport)
+        if bookmaker:
+            conds.append(f"{prefix}books LIKE ?"); args.append(f"%|{bookmaker}|%")
+        if run:
+            conds.append(f"{prefix}run = ?"); args.append(run)
+        if group_key_:
+            conds.append(f"{prefix}group_key = ?"); args.append(group_key_)
+        if live is not None:
+            conds.append(f"{prefix}live = ?"); args.append(1 if live in (True, 1, "1") else 0)
+        if min_profit is not None:
+            conds.append(f"{prefix}profit >= ?"); args.append(min_profit)
+        if q:
+            conds.append(f"({prefix}group_key LIKE ? OR {prefix}key LIKE ? OR {prefix}search LIKE ?)")
+            args += [f"%{q}%", f"%{q}%", f"%{q.lower()}%"]
+        return (" AND ".join(conds) if conds else "1 = 1"), args
+
+    def episodes(self, *, producer: str | None = None, lane: str | None = None, state: str | None = None,
+                 q: str | None = None, sport: str | None = None, bookmaker: str | None = None,
+                 run: str | None = None, group_key: str | None = None, before: float | None = None,
+                 cursor: str | None = None, limit: int = 200, min_profit: float | None = None,
+                 live=None, end_kind: str | None = None, episodes_limit: int = 20) -> dict:
+        """Skupiny podľa stabilného kľúča (obe dráhy/producenti spolu), strany podľa `last_seen` zostupne.
+        `cursor` = `next_cursor` z predchádzajúcej strany; `before` = legacy hranica (max last < before).
+        `live`: True/"1" = live, False/"0" = prematch; `min_profit`: epizódy so ziskom >= prahu.
+        Zoznam nikdy nenačítava snapshoty: epizódy nesú len metadáta + zhrnuté prechody (bez `data`)."""
+        limit = max(1, min(int(limit or 200), PAGE_MAX))
+        episodes_limit = max(1, min(int(episodes_limit or 20), 100))
+        kw = dict(producer=producer, lane=lane, q=q, sport=sport, bookmaker=bookmaker, run=run,
+                  group_key_=group_key, live=live, min_profit=min_profit)
+        base, base_args = self._filters("", **kw)
+        base2, base2_args = self._filters("e2.", **kw)
+        state_sql, state_args = "", []
+        if state:
+            active = (f"EXISTS (SELECT 1 FROM episodes e2 WHERE e2.group_key = g.group_key AND ({base2})"
+                      f" AND e2.state = 'active')")
+            if state == "active":
+                state_sql, state_args = f" AND {active}", list(base2_args)
+            else:
+                state_sql = (f" AND NOT {active} AND (SELECT e2.state FROM episodes e2"
+                             f" WHERE e2.group_key = g.group_key AND ({base2})"
+                             f" ORDER BY e2.last DESC, e2.id DESC LIMIT 1) = ?")
+                state_args = list(base2_args) + list(base2_args) + [state]
+        active = (f"EXISTS (SELECT 1 FROM episodes e2 WHERE e2.group_key = g.group_key AND ({base2})"
+                  f" AND e2.state = 'active')")
+        ek_sql, ek_args = "", []
+        if end_kind in ("expired", "ended", "rejected"):
+            ek_sql = (f" AND NOT {active} AND (SELECT e2.end_kind FROM episodes e2"
+                      f" WHERE e2.group_key = g.group_key AND ({base2})"
+                      f" ORDER BY e2.last DESC, e2.id DESC LIMIT 1) = ?")
+            ek_args = list(base2_args) + list(base2_args) + [end_kind]   # NOT EXISTS (...) + subselect (...) + hodnota
+        elif end_kind == "interrupted":
+            ek_sql = (f" AND NOT {active} AND (SELECT e2.state FROM episodes e2"
+                      f" WHERE e2.group_key = g.group_key AND ({base2})"
+                      f" ORDER BY e2.last DESC, e2.id DESC LIMIT 1) = 'interrupted'")
+            ek_args = list(base2_args) + list(base2_args)
+        elif end_kind == "active":
+            ek_sql, ek_args = f" AND {active}", list(base2_args)
+        cur_sql, cur_args = "", []
+        if cursor:
+            try:
+                c_last, c_key = json.loads(cursor)
+                cur_sql = " AND (g.glast < ? OR (g.glast = ? AND g.group_key > ?))"
+                cur_args = [c_last, c_last, c_key]
+            except Exception:
+                cur_sql, cur_args = "", []
+        before_sql, before_args = (" AND g.glast < ?", [before]) if before is not None else ("", [])
+        with self._lock:
+            total = self._con.execute(
+                f"WITH g AS (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key)"
+                f" SELECT COUNT(*) FROM g WHERE 1 = 1{before_sql}{state_sql}{ek_sql}",
+                base_args + before_args + state_args + ek_args).fetchone()[0]
+            rows = self._con.execute(
+                f"WITH g AS (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key)"
+                f" SELECT g.group_key, g.glast FROM g WHERE 1 = 1{cur_sql}{before_sql}{state_sql}{ek_sql}"
+                f" ORDER BY g.glast DESC, g.group_key ASC LIMIT ?",
+                base_args + cur_args + before_args + state_args + ek_args + [limit + 1]).fetchall()
+        groups = rows[:limit]
+        out = [self._group(gk, episodes_limit=episodes_limit, **kw) for gk, _glast in groups]
+        next_cursor = next_before = None
+        if len(rows) > limit and groups:
+            next_cursor = json.dumps([groups[-1][1], groups[-1][0]])
+            next_before = groups[-1][1]
+        return {"rows": out, "total": total, "next_cursor": next_cursor, "next_before": next_before}
+
+    _EP_META_COLS = ("id, producer, lane, run, group_key, key, since, started, last, ended, state, origin, seen_count,"
+                     " first_profit, profit, best, reason, invalid_at, sport, live, first_summary, latest_summary, end_kind, end_cause,"
+                     " fingerprint, publication_verified, identity_verified")
+    _EP_COLS = _EP_META_COLS + ", first_data, latest_data"
+
+    def _ep_summary(self, row, transitions: list[dict], *, snapshots: bool) -> dict:
+        base = row[:20]
+        (eid, producer, lane, run, gk, key, since, started, last, ended, state, origin, seen,
+         first_profit, profit, best, reason, invalid_at, sport, live) = base
+        if snapshots:
+            first_blob, latest_blob = row[27], row[28]
+            first, latest = _safe_decode(first_blob), _safe_decode(latest_blob)
+            extras = {"first": first, "latest": latest}
+            market, market_key = latest.get("market") or first.get("market"), _market(latest or first)
+        else:
+            first_sum, latest_sum = _safe_decode(row[20]), _safe_decode(row[21])
+            extras = {"first": first_sum, "latest": latest_sum}
+            market = latest_sum.get("market") or first_sum.get("market")
+            market_key = str(market or "")
+        return {"id": eid, "producer": producer, "lane": lane, "run": run, "group_key": gk, "key": key,
+                "since": since, "started": started, "last_seen": last, "ended_at": ended, "state": state,
+                "reason": reason, "invalid_at": invalid_at, "profit": profit, "best_profit": best,
+                "first_profit": first_profit, "sport": sport,
+                "live": bool(live) if live is not None else None,
+                "end_kind": row[22] if state != "active" else None,
+                "end_cause": row[23] if state != "active" else None,
+                "publication_verified": (None if row[25] is None else bool(row[25])),
+                "identity_verified": (None if row[26] is None else bool(row[26])),
+                "market": market, "market_key": market_key,
+                "origin": origin, "seen_count": seen, "transitions_count": len(transitions),
+                "transitions": transitions, **extras}
+
+    def _transitions_count(self, episode_ids: list[int]) -> dict[int, int]:
+        if not episode_ids:
+            return {}
+        ph = ",".join("?" * len(episode_ids))
+        with self._lock:
+            return {r[0]: int(r[1]) for r in self._con.execute(
+                f"SELECT episode_id, COUNT(*) FROM transitions WHERE episode_id IN ({ph})"
+                f" GROUP BY episode_id", episode_ids).fetchall()}
+
+    def _transitions(self, episode_ids: list[int], *, with_data: bool) -> dict[int, list[dict]]:
+        """Jeden dávkový dotaz pre všetky epizódy strany; bez `with_data` nikdy nečíta BLOB snapshoty
+        a na epizódu berie len posledných 50 súhrnov (detail stránkuje kľúčom)."""
+        if not episode_ids:
+            return {}
+        cols = ("episode_id, at, kind, state, profit, reason, censored, reval_status, reval_profit, reval_at,"
+                " end_kind, end_cause, publication_verified, identity_verified, id" + (", data" if with_data else ""))
+        ph = ",".join("?" * len(episode_ids))
+        out: dict[int, list[dict]] = {e: [] for e in episode_ids}
+        with self._lock:
+            if with_data:
+                rows = self._con.execute(
+                    f"SELECT {cols} FROM transitions WHERE episode_id IN ({ph}) ORDER BY episode_id, at, id",
+                    episode_ids).fetchall()
+            else:
+                rows = self._con.execute(
+                    f"SELECT episode_id, at, kind, state, profit, reason, censored, reval_status,"
+                    f" reval_profit, reval_at, end_kind, end_cause, publication_verified, identity_verified, _tid FROM ("
+                    f"SELECT {cols}, id AS _tid, ROW_NUMBER() OVER (PARTITION BY episode_id"
+                    f" ORDER BY at DESC, id DESC) AS rn FROM transitions WHERE episode_id IN ({ph}))"
+                    f" WHERE rn <= 50 ORDER BY episode_id, at, _tid", episode_ids).fetchall()
+        for r in rows:
+            t = {"id": r[14], "at": r[1], "kind": r[2], "state": r[3], "profit": r[4], "reason": r[5],
+                 "censored": bool(r[6]),
+                 "revalidation": ({"status": r[7], "confirmed_profit": r[8], "completed_at": r[9]}
+                                  if r[7] is not None else None),
+                 "end_kind": r[10], "end_cause": r[11],
+                 "publication_verified": (None if r[12] is None else bool(r[12])),
+                 "identity_verified": (None if r[13] is None else bool(r[13]))}
+            if with_data:
+                t["data"] = _safe_decode(r[15])
+                t["legs"] = t["data"].get("legs") or []
+            out[r[0]].append(t)
+        return out
+
+    def _group(self, gk: str, *, producer=None, lane=None, q=None, sport=None, bookmaker=None,
+               run=None, group_key_=None, live=None, min_profit=None, episodes_limit: int = 20) -> dict:
+        base, fargs = self._filters("", producer=producer, lane=lane, q=q, sport=sport,
+                                    bookmaker=bookmaker, run=run, group_key_=group_key_,
+                                    live=live, min_profit=min_profit)
+        with self._lock:
+            agg = self._con.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(seen_count), 0), MIN(since),"
+                f" MAX(best), MAX(CASE WHEN state = 'active' THEN 1 ELSE 0 END),"
+                f" (SELECT first_profit FROM episodes WHERE group_key = ? AND ({base})"
+                f"  ORDER BY since ASC, id ASC LIMIT 1),"
+                f" MAX(ended), MAX(last)"
+                f" FROM episodes WHERE group_key = ? AND ({base})", [gk] + fargs + [gk] + fargs).fetchone()
+            eps = self._con.execute(
+                f"SELECT {self._EP_META_COLS} FROM episodes WHERE group_key = ? AND ({base})"
+                f" ORDER BY last DESC, id DESC LIMIT ?", [gk] + fargs + [episodes_limit]).fetchall()
+            trans_total = self._con.execute(
+                f"SELECT COUNT(*) FROM transitions t WHERE EXISTS (SELECT 1 FROM episodes e"
+                f" WHERE e.id = t.episode_id AND ({base})) AND t.group_key = ?",
+                fargs + [gk]).fetchone()[0]
+        trans = self._transitions([r[0] for r in eps], with_data=False)
+        tcounts = self._transitions_count([r[0] for r in eps])
+        summaries = sorted((self._ep_summary(r, trans.get(r[0], []), snapshots=False) for r in eps),
+                           key=lambda s: (s["since"], s["id"]))
+        for sm in summaries:
+            sm["transitions_count"] = int(tcounts.get(sm["id"], len(sm["transitions"])))
+        episodes_total = int(agg[0]) if agg else 0
+        latest = max(summaries, key=lambda s: (s["last_seen"], s["id"])) if summaries else None
+        first = min(summaries, key=lambda s: (s["since"], s["id"])) if summaries else None
+        active = bool(agg and agg[4]) if agg else any(s["state"] == "active" for s in summaries)
+        ended_at = None
+        if summaries and not active:
+            ended_at = max((agg[6] or 0), (agg[7] or 0)) or max(
+                (s["ended_at"] or s["last_seen"]) for s in summaries)
+        latest_ep = latest["id"] if latest else None
+        return {"group_key": gk, "key": latest["key"] if latest else "",
+                "state": "active" if active else (latest["state"] if latest else None), "active": active,
+                "producers": sorted({s["producer"] for s in summaries}),
+                "lanes": sorted({s["lane"] for s in summaries}),
+                "provenance": [{"producer": p, "lane": l} for p, l in
+                               sorted({(s["producer"], s["lane"]) for s in summaries})],
+                "sport": latest["sport"] if latest else None,
+                "live": latest["live"] if latest else None,
+                "event": (latest["latest"].get("event") if latest else None),
+                "latest_episode_id": latest_ep,
+                "market": latest["market"] if latest else None,
+                "market_key": latest["market_key"] if latest else "",
+                "label": latest["latest"].get("label") if latest else None,
+                "profit": latest["profit"] if latest else None,
+                "best_profit": (agg[3] if agg and agg[3] is not None else (latest["best_profit"] if latest else None)),
+                "first_profit": (agg[5] if agg and agg[5] is not None else (first["first_profit"] if first else None)),
+                "since": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
+                "first_seen": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
+                "episodes_next_cursor": (json.dumps([eps[-1][8], eps[-1][0]])
+                                         if eps and episodes_total > len(summaries) else None),
+                "last_seen": latest["last_seen"] if latest else None,
+                "ended_at": ended_at,
+                "end_kind": latest["end_kind"] if latest and not active else None,
+                "publication_verified": latest["publication_verified"] if latest else None,
+                "identity_verified": latest["identity_verified"] if latest else None,
+                "episode_count": episodes_total,
+                "episodes_total": episodes_total,
+                "episodes_truncated": episodes_total > len(summaries),
+                "transitions_count": int(trans_total),
+                "episodes": summaries}
+
+    def group_episodes(self, group_key: str, *, cursor: str | None = None, limit: int = 20,
+                       producer: str | None = None, lane: str | None = None,
+                       state: str | None = None, end_kind: str | None = None,
+                       q: str | None = None, sport: str | None = None, bookmaker: str | None = None,
+                       run: str | None = None, live=None, min_profit: float | None = None) -> dict:
+        """Stránkovanie epizód jednej skupiny od najnovšej (pre epizódy 21+ mimo ohraničeného listu).
+        `cursor` = `next_cursor` predchádzajúcej strany (JSON `[last, id]` poslednej vrátenej epizódy).
+        Vracia {"group_key", "episodes": [...najnovšie prvé...], "total", "next_cursor"}; epizódy majú
+        rovnaký tvar ako v skupinovom zozname (súhrny prechodov bez plných dát)."""
+        limit = max(1, min(int(limit or 20), 100))
+        if end_kind not in (None, "expired", "ended", "rejected", "active", "interrupted"):
+            raise ValueError(f"end_kind: {end_kind!r}")
+        fbase, fargs = self._filters("", producer=producer, lane=lane, q=q, sport=sport,
+                                     bookmaker=bookmaker, run=run, group_key_=None,
+                                     live=live, min_profit=min_profit)
+        conds, args = ["group_key = ?", f"({fbase})"], [group_key] + list(fargs)
+        if state:
+            conds.append("state = ?"); args.append(state)
+        if end_kind == "active":
+            conds.append("state = 'active'")
+        elif end_kind == "interrupted":
+            conds.append("state = 'interrupted'")
+        elif end_kind:
+            conds.append("state != 'active' AND end_kind = ?"); args.append(end_kind)
+        base = " AND ".join(conds)
+        cur_sql, cur_args = "", []
+        if cursor:
+            try:
+                c_last, c_id = json.loads(cursor)
+                cur_sql, cur_args = " AND (last < ? OR (last = ? AND id < ?))", [c_last, c_last, c_id]
+            except Exception:
+                cur_sql, cur_args = "", []
+        with self._lock:
+            total = self._con.execute(
+                f"SELECT COUNT(*) FROM episodes WHERE {base}", args).fetchone()[0]
+            rows = self._con.execute(
+                f"SELECT {self._EP_META_COLS} FROM episodes WHERE {base}{cur_sql}"
+                f" ORDER BY last DESC, id DESC LIMIT ?", args + cur_args + [limit + 1]).fetchall()
+        trans = self._transitions([r[0] for r in rows[:limit]], with_data=False)
+        tcounts = self._transitions_count([r[0] for r in rows[:limit]])
+        summaries = [self._ep_summary(r, trans.get(r[0], []), snapshots=False) for r in rows[:limit]]
+        for sm in summaries:
+            sm["transitions_count"] = int(tcounts.get(sm["id"], len(sm["transitions"])))
+        next_cursor = None
+        if len(rows) > limit and summaries:
+            last_row = rows[limit - 1]
+            next_cursor = json.dumps([last_row[8], last_row[0]])
+        return {"group_key": group_key, "episodes": summaries, "total": int(total),
+                "next_cursor": next_cursor, "returned": len(summaries)}
+
+    def episode(self, episode_id: int, *, limit: int = 200, before_cursor: str | None = None) -> dict | None:
+        """Detail epizódy: metadáta + prvá/posledná strana prechodov vrátane plných snapshotov,
+        zoradených podľa času vzostupne. `before_cursor` = `next_cursor` predchádzajúcej strany
+        (JSON pár `[at, id]` posledného vráteného prechodu); návrat obsahuje `transitions_total`,
+        `next_cursor` a `returned`."""
+        limit = max(1, min(int(limit or 200), PAGE_MAX))
+        with self._lock:
+            total = self._con.execute(
+                "SELECT COUNT(*) FROM transitions WHERE episode_id = ?", (episode_id,)).fetchone()[0]
+            row = self._con.execute(f"SELECT {self._EP_COLS} FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+            if row is None:
+                return None
+            cur_sql, cur_args = "", []
+            if before_cursor:
+                try:
+                    c_at, c_id = json.loads(before_cursor)
+                    cur_sql, cur_args = " AND (at > ? OR (at = ? AND id > ?))", [c_at, c_at, c_id]
+                except Exception:
+                    cur_sql, cur_args = "", []
+            rows = self._con.execute(
+                f"SELECT at, kind, state, profit, reason, censored, reval_status, reval_profit, reval_at,"
+                f" end_kind, end_cause, publication_verified, identity_verified, data, id"
+                f" FROM transitions WHERE episode_id = ?{cur_sql} ORDER BY at ASC, id ASC LIMIT ?",
+                [episode_id] + cur_args + [limit + 1]).fetchall()
+        transitions = []
+        for r in rows[:limit]:
+            transitions.append({"at": r[0], "kind": r[1], "state": r[2], "profit": r[3], "reason": r[4],
+                                "censored": bool(r[5]),
+                                "revalidation": ({"status": r[6], "confirmed_profit": r[7], "completed_at": r[8]}
+                                                 if r[6] is not None else None),
+                                "end_kind": r[9], "end_cause": r[10],
+                                "publication_verified": (None if r[11] is None else bool(r[11])),
+                                "identity_verified": (None if r[12] is None else bool(r[12])),
+                                "data": _safe_decode(r[13])})
+            transitions[-1]["legs"] = transitions[-1]["data"].get("legs") or []
+            transitions[-1]["id"] = r[14]
+        next_cursor = None
+        if len(rows) > limit and transitions:
+            last_row = rows[limit - 1]
+            next_cursor = json.dumps([last_row[0], last_row[14]])
+        out = self._ep_summary(row, transitions, snapshots=True)
+        out.update({"transitions_total": total, "next_cursor": next_cursor, "returned": len(transitions)})
+        return out
+
+    def health(self) -> dict:
+        """Viditeľný stav disku a chýb zápisu (bez tichých strát): `disk_paused`, počty a posledná chyba."""
+        free_mb = None
+        try:
+            free_mb = round(shutil.disk_usage(os.path.dirname(os.path.abspath(self.path))).free / 1024**2, 1)
+        except OSError:
+            free_mb = None
+        return {"producer": self.producer, "disk_paused": self.disk_paused,
+                "min_free_mb": self.min_free_mb, "disk_free_mb": free_mb,
+                "written": self.written, "skipped": self.skipped, "errors": self.errors,
+                "last_error": self.last_error}
+
     def stats(self) -> dict:
         with self._lock:
             counts = dict(self._con.execute("SELECT lane, COUNT(*) FROM opps GROUP BY lane").fetchall())
             runs = self._con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
             size = self._size()
+            eps = dict(self._con.execute("SELECT producer, COUNT(*) FROM episodes GROUP BY producer").fetchall())
+            transitions = self._con.execute("SELECT COUNT(*) FROM transitions").fetchone()[0]
         try:
             disk = os.path.getsize(self.path) + sum(os.path.getsize(self.path + s) for s in ("-wal", "-shm")
                                                     if os.path.exists(self.path + s))
         except OSError:
             disk = None
-        return {"path": self.path, "rows": counts, "runs": runs, "bytes_used": size, "bytes_on_disk": disk,
-                "written": self.written, "skipped": self.skipped, "errors": self.errors, "cleared": self.cleared,
-                "retain_days": self.retain_days, "retain_mb": self.retain_mb}
+        out = {"path": self.path, "rows": counts, "runs": runs, "bytes_used": size, "bytes_on_disk": disk,
+               "written": self.written, "skipped": self.skipped, "errors": self.errors, "cleared": self.cleared,
+               "retain_days": self.retain_days, "retain_mb": self.retain_mb,
+               "episodes": eps, "transitions": transitions}
+        out.update(self.health())
+        return out
 
     def close(self) -> None:
         with self._lock:
-            self._con.close()
+            if not self._closed:
+                self._closed = True
+                self._con.close()
