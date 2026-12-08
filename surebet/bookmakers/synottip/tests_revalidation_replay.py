@@ -417,17 +417,39 @@ def test_inspector_reprices_all_three_outcomes_after_targeted_observation():
                 now += result.elapsed_ms / 1000
                 return result
 
-        opp = {"key": "offline-1x2", "profit": 1., "legs": [
+        opp = {"key": "offline-1x2", "profit": 1., "market": "h2h", "settlement": "verified",
+               "klass": "confirmed", "stake": 100.0, "event": {"sport": "soccer"}, "legs": [
             {"bookmaker": bk, "source": "offline", "fixture": peer.id, "market_id": mid,
-             "selection_id": sid, "price": price}
-            for bk, sid, price in ((INFO.bookmaker, home, 3.1), ("Peer", draw, 3.), ("Peer", away, 3.))]}
+             "selection_id": sid, "price": price, "outcome": outcome}
+            for bk, sid, price, outcome in ((INFO.bookmaker, home, 3.1, "home"), ("Peer", draw, 3., "draw"), ("Peer", away, 3., "away"))]}
         validator = ArbRevalidator(OfflineHub(), clock=lambda: now)
         try:
             result = validator.revalidate_sync(opp)
         finally:
             validator.close()
         assert result["status"] == expected, result
-        assert result["confirmed_profit"] == round(100 * (1 / (1 / new_price + 2 / 3) - 1), 3)
+        theoretical = round(100 * (1 / (1 / new_price + 2 / 3) - 1), 3)
+        alloc = result["allocation"]
+        if expected == STATE_CONFIRMED:
+            # new_price == 3.3: stakes (31, 34, 35), payouts (102.3, 102.0, 105.0), worst 102.0,
+            # actual profit 2.0 %, theoretical 3.125 %.
+            assert alloc is not None and alloc["valid"], result
+            assert [l["stake"] for l in alloc["legs"]] == [31.0, 34.0, 35.0], alloc["legs"]
+            assert [l["payout"] for l in alloc["legs"]] == [102.3, 102.0, 105.0], alloc["legs"]
+            assert alloc["total_stake"] == 100.0 and alloc["worst_payout"] == 102.0, alloc
+            assert alloc["profit_pct"] == 2.0, alloc["profit_pct"]
+            assert round(alloc["theoretical_profit_pct"], 3) == 3.125, alloc["theoretical_profit_pct"]
+            assert result["confirmed_profit"] == 2.0, result["confirmed_profit"]
+            assert theoretical == 3.125 and result["confirmed_profit"] != theoretical
+        else:
+            # new_price == 2.4 (profit_dropped): theoretical -7.692 %, actual rounded -7.7 %,
+            # stakes (38.46, 30.77, 30.77), payouts (92.3, 92.31, 92.31), worst 92.3.
+            assert alloc is None, result
+            assert result["reason"] == "profit_dropped:-7.70%", result["reason"]
+            worst = min(round(stake * odd, 2) for stake, odd in
+                        zip((38.46, 30.77, 30.77), (new_price, 3.0, 3.0)))
+            assert worst == 92.30 and theoretical == -7.692
+            assert result["confirmed_profit"] == round(worst - 100., 2) == -7.70
 
 
 def run() -> None:

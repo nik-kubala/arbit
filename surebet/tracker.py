@@ -19,7 +19,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from .arbitrage import calc_stakes, leg_market as _leg_market
+from .arbitrage import calc_stakes, leg_market as _leg_market, valid_price
 
 log = logging.getLogger(__name__)
 TRACK_FILE = Path("tips_tracking.jsonl")
@@ -42,8 +42,13 @@ def _native_quote(ev, leg, token, now):
         return None
     found = [q for outcomes in native.markets.values() for quotes in outcomes.values() for q in quotes
              if q.bookmaker == leg["book"] and q.ref == leg["fixture"] and q.trace == leg["trace"]
-             and q.continuity == token and (q.expires is None or q.expires > now)]
+             and q.continuity == token and valid_price(q.price) and (q.expires is None or q.expires > now)]
     return found[0] if len(found) == 1 else None
+
+
+def _best_valid(quotes):
+    """Najlepší PLATNÝ kurz: neplatný (nan/inf/≤1) nesmie max() prekryť platný ani rozbiť výpočet."""
+    return max((q for q in quotes if valid_price(q.price)), key=lambda x: x.price, default=None)
 
 
 class TipTracker:
@@ -123,15 +128,18 @@ class TipTracker:
                 if r.get("identity_verified_at_send"):
                     q = _native_quote(ev, leg, r["_tokens"][i], now)
                 else:
-                    qs = (q for q in ev.markets.get(leg["mk"], {}).get(leg["o"], []) if q.bookmaker == leg["book"])
-                    q = max(qs, key=lambda x: x.price, default=None)
+                    q = _best_valid(q for q in ev.markets.get(leg["mk"], {}).get(leg["o"], [])
+                                    if q.bookmaker == leg["book"])
                 if q is None:
                     missing.append(leg["book"])
                     continue
                 if q.updated and leg.get("ts") and q.updated < leg["ts"] - 1:
                     # starší kurz ako ten, ktorý už poznáme (napr. starý výpis ligy Bet365 po overení
                     # čerstvým detailom) – nie je to zmena, nechaj posledný známy
-                    prices.append(leg.get("now", leg["price"]))
+                    if valid_price(leg.get("now", leg["price"])):
+                        prices.append(leg.get("now", leg["price"]))
+                    else:
+                        missing.append(leg["book"])
                     continue
                 p = q.price
                 if q.updated:
@@ -140,13 +148,20 @@ class TipTracker:
                 if abs(p - leg.get("now", leg["price"])) > 1e-9:
                     changed.append(f"{leg['book']} {leg.get('now', leg['price'])}→{p}")
                 leg["now"] = p
-            if missing:
+            if missing or len(r["legs"]) < 2 or len(prices) != len(r["legs"]) or not all(valid_price(p) for p in prices):
                 r["_miss"] += 1
                 if r["_miss"] >= MISSING_SCANS:
                     self._finish(r, now, "kurz zmizol: " + ", ".join(sorted(set(missing))), alive=False)
                 continue
-            r["_miss"] = 0
-            profit, _ = calc_stakes(prices, 100)
+            try:
+                profit, _ = calc_stakes(prices, 100)
+            except ValueError:
+                r["_miss"] += 1
+                if r["_miss"] >= MISSING_SCANS:
+                    self._finish(r, now, "neplatný kurz: " + ", ".join(repr(p) for p in prices if not valid_price(p)),
+                                 alive=False)
+                continue
+            r["_miss"] = 0        # #11: reset AŽ po úspešnom calc — predtým sa pult nikdy nedosiahol
             profit = round(profit, 2)
             r["pmax"], r["pmin"] = max(r["pmax"], profit), min(r["pmin"], profit)
             if profit >= 0:

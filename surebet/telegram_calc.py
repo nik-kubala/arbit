@@ -19,6 +19,7 @@ import dataclasses
 import html
 import json
 import logging
+import math
 import pickle
 import re
 import threading
@@ -139,9 +140,19 @@ def parse_amount(text: str) -> float | None:
 
 # ---------- prepočet ----------
 def rescale(sb, amount: float):
-    """Kópia surebetu s vkladmi prepočítanými na `amount` (rovnaký výpočet ako v tipe: celé eurá, reálny zisk)."""
-    from .arbitrage import calc_stakes
-    profit, stakes = calc_stakes([l.price for l in sb.legs], amount, config.STAKE_ROUND)
+    """Kópia surebetu s vkladmi prepočítanými na `amount` (rovnaký výpočet ako v tipe: celé eurá, reálny zisk).
+    Neplatná suma (mimo MIN/MAX alebo non-finite) alebo neplatný kurz -> pôvodný tip bez zmeny
+    (predtým calc_stakes vyhadzoval / delil nulou; volajúci z UI sumu síce kontroluje, tipy z pickle nie vždy)."""
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool) or not math.isfinite(amount) \
+            or not (MIN_AMOUNT <= amount <= MAX_AMOUNT):
+        return sb
+    from .arbitrage import calc_stakes, valid_price
+    if not sb.legs or len(sb.legs) < 2 or not all(valid_price(l.price) for l in sb.legs):
+        return sb
+    try:
+        profit, stakes = calc_stakes([l.price for l in sb.legs], amount, config.STAKE_ROUND)
+    except ValueError:
+        return sb
     legs = [dataclasses.replace(l, stake=s) for l, s in zip(sb.legs, stakes)]
     return dataclasses.replace(sb, legs=legs, profit_pct=profit, total_stake=round(sum(stakes), 2))
 

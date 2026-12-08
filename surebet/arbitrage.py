@@ -136,7 +136,7 @@ def best_quote(quotes: list[Quote]) -> Quote:
 
 
 def valid_price(price) -> bool:
-    return isinstance(price, (int, float)) and math.isfinite(price) and price > 1
+    return isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 1
 
 
 def _quick_profit(prices: list[float]) -> float:
@@ -145,7 +145,19 @@ def _quick_profit(prices: list[float]) -> float:
 
 def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) -> tuple[float, list[float]]:
     """Vráti (zisk v %, vklady). Funguje pre 2 aj 3 výsledky.
-    round_to = zaokrúhliť vklady (napr. na celé eurá – nenápadnejšie pre stávkovku)."""
+    round_to = zaokrúhliť vklady (napr. na celé eurá – nenápadnejšie pre stávkovku).
+    Nefinite/≤1 cena, nekladné/non-finite total alebo round_to, alebo total < n*0,01
+    -> ValueError (predtým delenie nulou / nan-limbo / tichý zlom súčtu);
+    volajúci filtre (_fresh) ceny drží platné, surové vstupy si treba overiť valid_price."""
+    if not prices or not all(valid_price(p) for p in prices) \
+            or not isinstance(total_stake, (int, float)) or isinstance(total_stake, bool) \
+            or not math.isfinite(total_stake) or total_stake <= 0 \
+            or not isinstance(round_to, (int, float)) or isinstance(round_to, bool) \
+            or not math.isfinite(round_to) or round_to < 0:
+        raise ValueError(f"calc_stakes: neplatné ceny {prices!r}, total {total_stake!r} alebo round_to {round_to!r}")
+    total_stake = round(float(total_stake), 2)
+    if total_stake <= 0 or total_stake < round(len(prices) * 0.01, 2):
+        raise ValueError(f"calc_stakes: total {total_stake!r} nedá každú nohu aspoň 0,01 (n={len(prices)})")
     inv_sum = sum(1 / p for p in prices)
     profit_pct = (1 / inv_sum - 1) * 100
     exact = [total_stake * (1 / p) / inv_sum for p in prices]
@@ -172,12 +184,317 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
             stakes = best
             break
     stakes = [round(s, 2) for s in stakes]
+    # Cents musí sedieť presne: jednoduché round() dával ±centy mimo total (sum ≠ total_stake)
+    # a nulový vklad pri total < n*0,01. Zarovnanie vždy na najhoršiu výplatu (rozdiel na
+    # numpy/najlepšiu nohu by istý zisk len znížil); malý vklad sa zdvihne na 0,01 z najväčšej nohy.
+    stakes = _cents(stakes, total_stake, prices)
     if stakes != exact:
         # 10. 11. 2026: zisk v % pre ZAOKRUHLENE vklady, nie teoreticky presne. Cordova - Dillon: 5,19 % v sprave,
         # ale 68/32 dávalo len +4,26 (4,26 %); Bidan - Nara 3,66 % -> realne 2,73 % presla cez filter 3 %.
         # Aj same centy (442,26 miesto 442,2564) posuvaju vyplatu -> hlaseny zisk = najhorsí pripad (plan 11.9).
         profit_pct = sure(stakes) / sum(stakes) * 100
     return profit_pct, stakes
+
+
+def _cents(stakes: list[float], total: float, prices: list[float]) -> list[float]:
+    """Zarovná centové vklady na presné total; zvyšok ide do nohy s najmenšou výplatou
+    (pri zarovnávaní nadol z najväčšej, aby výplata neklesla), nulový vklad sa zdvihne na 0,01."""
+    out = [round(s, 2) for s in stakes]
+    units = int(round(total * 100))
+    if units <= 0 or any(round(s * 100) < 0 for s in out):
+        return out
+    have = int(round(sum(out) * 100))
+    while have < units:      # chýbajú centy -> do najhoršej výplaty
+        i = min(range(len(out)), key=lambda k: out[k] * prices[k])
+        out[i] = round(out[i] + 0.01, 2)
+        have += 1
+    while have > units and len(out) > 1:   # prebytok z najväčšej nohy, nikdy pod 0,01
+        cand = [k for k in range(len(out)) if out[k] > 0.01]
+        if not cand:
+            break
+        i = max(cand, key=lambda k: out[k] * prices[k])
+        out[i] = round(out[i] - 0.01, 2)
+        have -= 1
+    for i, s in enumerate(out):     # nulová noha -> cent z najväčšej výplaty
+        if s <= 0:
+            cand = [k for k in range(len(out)) if out[k] > 0.01]
+            if not cand:
+                break
+            j = max(cand, key=lambda k: out[k] * prices[k])
+            out[i], out[j] = 0.01, round(out[j] - 0.01, 2)
+    return out
+
+def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tuple[str, list[dict] | None, list[str]]:
+    """Terminal-state výplaty; prekrývajúce sa nohy (crossot_/dnb_/osi) sa sčítajú, nie berie len min.
+    Vráti (basis, states|None, uncertainty). Os: výplaty len z celej výhry (full_win) – podlaha,
+    čiastočná-výhra/vrátenie skladu-stav môže len pridať; stavy = zástupcovia intervalov.
+    Bez sportu sa axis nepreukazuje pri rôznych market reťazcoch (legs_only) — chýbajúce
+    pokrytie cien NIKDY nie je dôkaz dvojtajnosti; soccer h2h vyžaduje draw nohu."""
+    names = [str(l.get("outcome")) for l in legs]
+    if market.startswith("crossot_"):      # hokej: OT-inclusive single (home/away) vs regulatorny dvojtip
+        # Stavy: strana vyhra v regulatorskom case = LEN single; opacna strana = LEN dvojtip;
+        # remiza + strana vyhra OT = OBE; remiza + opacna strana vyhra OT = LEN dvojtip.
+        side = market[len("crossot_"):]
+        other = "1X" if side == "away" else "X2"
+        singles = [l for l in legs if l.get("outcome") == side and l.get("market") in (None, "", "h2h")]
+        doubles = [l for l in legs if l.get("outcome") == other and l.get("market") in (None, "", "dc")]
+        if side not in ("home", "away") or not singles or not doubles or len(singles) + len(doubles) != len(legs):
+            return "legs_only", None, ["overlap_unverified"]
+        sp = round(sum(l["stake"] * l["price"] for l in singles), 2)
+        dp = round(sum(l["stake"] * l["price"] for l in doubles), 2)
+        st = [{"state": f"{side}_regtime", "payout": sp},
+              {"state": other, "payout": dp},
+              {"state": f"draw+{side}_ot", "payout": round(sp + dp, 2)},
+              {"state": f"draw+{other}_ot", "payout": dp}]
+        return "cross_states", st, []
+    if market.startswith("dnb_"):      # DNB strany vs opacny dvojtip v regulatorskom case
+        # Stavy: strana vyhra = LEN DNB; opacna strana = LEN dvojtip; remiza = navratka DNB (1x) + dvojtip.
+        side = market[len("dnb_"):]
+        other = "1X" if side == "away" else "X2"
+        dnbs = [l for l in legs if l.get("outcome") == side and l.get("market") in (None, "", "dnb")]
+        dcs = [l for l in legs if l.get("outcome") == other and l.get("market") in (None, "", "dc")]
+        if side not in ("home", "away") or not dnbs or not dcs or len(dnbs) + len(dcs) != len(legs):
+            return "legs_only", None, ["overlap_unverified"]
+        dn = round(sum(l["stake"] * l["price"] for l in dnbs), 2)
+        dcp = round(sum(l["stake"] * l["price"] for l in dcs), 2)
+        refund = round(sum(l["stake"] for l in dnbs), 2)
+        st = [{"state": side, "payout": dn},
+              {"state": "draw", "payout": round(refund + dcp, 2)},
+              {"state": other, "payout": dcp}]
+        return "cross_states", st, []
+    def _axis_ok() -> bool:
+        mks = [str(l.get("market") or "") for l in legs]
+        if not all(mks):
+            return False
+        if sport:
+            dims = [axis_dim(sport, mk) for mk in mks]
+            return all(d is not None for d in dims) and len(set(dims)) == 1
+        return len(set(mks)) == 1        # bez sportu: len identický market reťazec
+    if "~" in market:      # os / dve čiary jedného trhu
+        return _axis_payouts(legs) if _axis_ok() else ("legs_only", None, ["axis_dim_mismatch"])
+    if market.startswith(("cross_", "crossot_")):      # historické krížové kľúče bez _axis skupiny
+        return _axis_payouts(legs) if _axis_ok() else ("legs_only", None, ["axis_dim_mismatch"])
+    needed = None
+    try:
+        if sport == "soccer" and parse(market).family == "h2h" and parse(market).period in ("match", "regtime", "half1", "half2"):
+            needed = ("home", "draw", "away")     # futbal 1X2: remíza povinná, chýbajúca noha = neúplné
+        else:
+            needed = required_outcomes(market, {o: [None] for o in names})
+    except Exception:
+        needed = None
+    if needed and set(names) == set(needed) and len(names) == len(needed):
+        return "market_outcomes", [{"state": l.get("outcome"), "payout": round(l["stake"] * l["price"], 2)} for l in legs], []
+    if _axis_ok():
+        return _axis_payouts(legs)     # neznámy samostatný trh: skús osu, inak legs_only-fallback
+    return "legs_only", None, ["axis_dim_mismatch"]
+
+
+def _axis_payouts(legs: list[dict]) -> tuple[str, list[dict] | None, list[str]]:
+    """Podlaha z celej výhry na spoločnej osi (leg_interval); None keď noha nemá interval/pokrytie."""
+    items, bounds = [], []
+    for l in legs:
+        mk = str(l.get("market") or "")
+        iv = leg_interval(mk, str(l.get("outcome"))) if mk else None
+        if iv is None:
+            return "legs_only", None, []
+        items.append((iv, l))
+        bounds += [b for b in iv if not math.isinf(b)]
+    lo, hi = (min(bounds) - 1, max(bounds) + 1) if bounds else (-1, 1)
+    count = all(parse(str(l.get("market"))).family in ("totals", "range") for l in legs)
+    reps = sorted({min(max(int(b) + d, 0 if count else int(b) + d), int(hi)) for b in bounds for d in (-1, 0, 1)}
+                  | {max(int(lo), 0 if count else int(lo)), int(hi)})
+    if len(reps) > 64:
+        return "legs_only", None, ["state_space_too_large"]
+    states = []
+    for x in reps:
+        pay = sum(l["stake"] * l["price"] for iv, l in items if iv[0] <= x <= iv[1])
+        states.append({"state": str(x), "payout": round(pay, 2)})
+    return "full_win_floor", states, ["floor_full_win_only"]
+
+
+def allocation_presentation(source, total_stake: float | None = None, round_to: float = 0,
+                            min_profit_pct: float = 0.0, *, sport: str | None = None,
+                            settlement: str | None = None, klass: str | None = None,
+                            basis: str | None = None, assumptions=None, risks=None,
+                            market: str | None = None) -> dict:
+    """Prezentácia prideľovania vkladov pre Inspector (JSON-ready dict, nikdy nehádže výnimku).
+
+    source: Surebet | iterable Leg/dict{outcome,bookmaker,price,stake?,market?} | iterable cien.
+    market= explicitný kanonický trh príležitosti pre dict legs (crossot_*/dnb_*/cross_*):
+    bez neho cross tvary padajú do legs_only, lebo per-leg markety (h2h+dc) samy trh neurčujú.
+    total_stake daný -> vklady prepočítané calc_stakes(prices,total,round_to); inak sa hodnotia
+    vklady ako sú (as_allocated). Výplaty po koncových stavoch sčítavajú prekrývajúce sa nohy
+    (crossot: regulačná výhra strany = len single, draw+OT výhra strany = obe;
+    dnb: výhra strany = len DNB, remíza = návratka DNB + výhra dvojtipu).
+    osové nohy = podlaha len z celej výhry (čiastočná výhra/vrátenie môže len pridať).
+    profit_pct = najhorší koncový stav; delta_* = strata voči teoretickým presným vkladom.
+    Volajúci MUSÍ dodať kanonický kontext pre garanciu: market + per-leg `market`, `sport`,
+    `settlement`, `klass` — chýbajúce pokrytie cien nie je dôkaz dvojtajnosti."""
+    errors: list[str] = []
+    market_v, legs_in, settlement_v = (str(market) if market else ""), [], settlement
+    klass_v, assumptions_v = klass, list(assumptions) if assumptions else []
+    risks_v, reasons_v, basis_v = (list(risks) if risks else []), [], basis
+    if isinstance(source, Surebet):
+        market_v, legs_in = str(source.market), list(source.legs)
+        settlement_v, klass_v = source.settlement, source.klass
+        assumptions_v, risks_v, reasons_v = list(source.assumptions), list(source.risks), list(source.reasons)
+        basis_v = getattr(source, "basis", None)
+        if sport is None:
+            sport = source.event.sport    # kanonický šport je súčasťou Surebetu
+        # total_stake=None = hodnotiť vklady ako sú (as_allocated); prepočet len na výslovnú žiadosť volajúceho
+    else:
+        try:
+            legs_in = list(source)
+        except TypeError:
+            legs_in = []
+    rows: list[dict] = []
+    for it in legs_in:
+        if isinstance(it, (int, float)) and not isinstance(it, bool):
+            rows.append({"outcome": None, "bookmaker": None, "price": it, "stake": None, "market": market_v})
+        elif isinstance(it, dict):
+            rows.append({"outcome": it.get("outcome"), "bookmaker": it.get("bookmaker"),
+                         "price": it.get("price"), "stake": it.get("stake"),
+                         "market": it.get("market") or (leg_market(market_v, it.get("outcome")) if market_v else None)})
+        elif hasattr(it, "price") and hasattr(it, "stake"):
+            rows.append({"outcome": getattr(it, "outcome", None), "bookmaker": getattr(it, "bookmaker", None),
+                         "price": it.price, "stake": it.stake,
+                         "market": leg_market(market_v, getattr(it, "outcome", None)) if market_v else None})
+        else:
+            rows.append({"outcome": None, "bookmaker": None, "price": None, "stake": None, "market": market_v})
+            errors.append("incomplete_legs")
+    prices = [r["price"] for r in rows]
+    if not rows or len(rows) < 2:
+        errors.append("incomplete_legs")
+    if any(not valid_price(p) for p in prices):
+        errors.append("invalid_price")
+    if total_stake is not None and (not isinstance(total_stake, (int, float)) or isinstance(total_stake, bool)
+                                    or not math.isfinite(total_stake) or total_stake <= 0):
+        errors.append("invalid_total")
+        total_stake = None
+    if not isinstance(min_profit_pct, (int, float)) or isinstance(min_profit_pct, bool) \
+            or not math.isfinite(min_profit_pct):
+        errors.append("invalid_min_profit")
+        min_profit_pct = 0.0
+    note = "as_allocated"
+    stakes: list[float] | None = None
+    theoretical_pct = theoretical_payout = None
+    if not errors:
+        try:
+            inv = sum(1 / p for p in prices)
+            theoretical_pct = round((1 / inv - 1) * 100, 10)
+        except Exception:
+            errors.append("invalid_price")
+    if not errors and total_stake is not None:
+        try:
+            _, stakes = calc_stakes(prices, float(total_stake), round_to)
+            note = "step_rounding_recomputed" if round_to else "cents_recomputed"
+            theoretical_payout = round(float(total_stake) * (1 + theoretical_pct / 100), 2)
+        except ValueError:
+            errors.append("invalid_price")
+    if not errors and stakes is None:
+        if any(s is None or not isinstance(s, (int, float)) or isinstance(s, bool)
+               or not math.isfinite(s) or s <= 0 for s in (r["stake"] for r in rows)):
+            errors.append("invalid_stake")
+        else:
+            stakes = [round(float(r["stake"]), 2) for r in rows]
+            total_stake = round(sum(stakes), 2)
+            theoretical_payout = round(total_stake * (1 + theoretical_pct / 100), 2) if total_stake else None
+    if errors:
+        def _jv(v):
+            return v if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)) else None
+        return {"valid": False, "errors": errors, "payout_basis": "invalid",
+                "legs": [{"outcome": r["outcome"], "bookmaker": r["bookmaker"], "price": _jv(r["price"]),
+                          "stake": _jv(round(float(r["stake"]), 2)) if isinstance(r.get("stake"), (int, float)) else None,
+                          "payout": None, "share_pct": None} for r in rows],
+                "states": None, "total_stake": None, "requested_total_stake": _jv(total_stake),
+                "profit_pct": None, "profit_eur": None, "worst_payout": None, "best_payout": None,
+                "theoretical_profit_pct": _jv(theoretical_pct), "theoretical_payout": _jv(theoretical_payout),
+                "delta_pct": None, "delta_eur": None, "guarantee_safe": False, "profitable": False,
+                "meets_min_profit": False, "rounding_note": note, "constraints": [], "uncertainty": [],
+                "settlement": settlement_v, "settlement_basis": basis_v, "klass": klass_v,
+                "assumptions": assumptions_v, "risks": risks_v, "reasons": reasons_v}
+    total = round(sum(stakes), 2)
+    if total <= 0 or any(not math.isfinite(s) or s <= 0 for s in stakes):
+        return {"valid": False, "errors": ["invalid_stake"], "payout_basis": "invalid",
+                "legs": [{"outcome": r["outcome"], "bookmaker": r["bookmaker"],
+                          "price": r["price"] if valid_price(r["price"]) else None,
+                          "stake": round(s, 2) if math.isfinite(s) else None, "payout": None, "share_pct": None}
+                         for r, s in zip(rows, stakes)],
+                "states": None, "total_stake": None, "requested_total_stake": total_stake,
+                "profit_pct": None, "profit_eur": None, "worst_payout": None, "best_payout": None,
+                "theoretical_profit_pct": theoretical_pct, "theoretical_payout": theoretical_payout,
+                "delta_pct": None, "delta_eur": None, "guarantee_safe": False, "profitable": False,
+                "meets_min_profit": False, "rounding_note": note, "constraints": [], "uncertainty": [],
+                "settlement": settlement_v, "settlement_basis": basis_v, "klass": klass_v,
+                "assumptions": assumptions_v, "risks": risks_v, "reasons": reasons_v}
+    legs_out = [{"outcome": r["outcome"], "bookmaker": r["bookmaker"], "price": r["price"], "market": r["market"],
+                 "stake": round(s, 2), "payout": round(s * r["price"], 2),
+                 "share_pct": round(100 * s / total, 2)}
+                for r, s in zip(rows, stakes)]
+    eff_market = market_v or (rows[0]["market"] if rows and all(r["market"] == rows[0]["market"] for r in rows) else "")
+    basis_out, states, uncertainty = _leg_payouts(eff_market or "", legs_out, sport)
+    if states:
+        for st in states:
+            st["profit_eur"] = round(st["payout"] - total, 2)
+            st["profit_pct"] = round(100 * (st["payout"] / total - 1), 2) if total > 0 else None
+        worst = min(st["payout"] for st in states)
+        raw_payouts = []
+        for st in states:
+            name = st["state"]
+            if basis_out == "market_outcomes":
+                raw_payouts.append(next(l["stake"] * l["price"] for l in legs_out if l["outcome"] == name))
+            elif basis_out == "full_win_floor":
+                x = int(name)
+                raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out
+                                       if (lambda iv: iv and iv[0] <= x <= iv[1])(leg_interval(str(l.get("market") or ""), str(l.get("outcome"))))))
+            elif name.endswith("_regtime"):
+                raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out if l["outcome"] == name[:-len("_regtime")]))
+            elif name == "draw":
+                raw_payouts.append(sum(l["stake"] for l in legs_out if l.get("market") == "dnb")
+                                   + sum(l["stake"] * l["price"] for l in legs_out if l.get("market") == "dc"))
+            elif name.startswith("draw+"):
+                side = name[len("draw+"):-3] if name.endswith("_ot") else name[len("draw+"):]
+                if side in ("home", "away"):
+                    raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out))
+                else:
+                    raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out if l["outcome"] == side))
+            else:
+                raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out if l["outcome"] == name))
+        worst_raw = min(raw_payouts) if raw_payouts else float(worst)
+    else:
+        states = [{"state": str(l["outcome"]), "payout": l["payout"],
+                   "profit_eur": round(l["payout"] - total, 2),
+                   "profit_pct": round(100 * (l["payout"] / total - 1), 2) if total > 0 else None} for l in legs_out]
+        worst = min(l["payout"] for l in legs_out)
+        worst_raw = min(l["stake"] * l["price"] for l in legs_out)
+        uncertainty += ["overlap_unverified"]
+    profit_pct = round(100 * (worst / total - 1), 2) if total > 0 else None
+    profit_raw_pct = 100 * (worst_raw / total - 1) if total > 0 else None
+    meets = bool(profit_raw_pct is not None and profit_raw_pct >= float(min_profit_pct))
+    constraints: list[str] = []
+    if settlement_v:
+        constraints.append(f"settlement_{settlement_v}")
+    if assumptions_v:
+        constraints += [f"assumption:{a}" for a in assumptions_v]
+    if risks_v:
+        constraints += [f"risk:{r}" for r in risks_v]
+    if klass_v == PROVISIONAL:
+        constraints.append("provisional")
+    guarantee = bool(total > 0 and basis_out != "legs_only" and meets
+                     and settlement_v != "incompatible" and klass_v != PROVISIONAL)
+    return {"valid": True, "errors": [], "payout_basis": basis_out, "legs": legs_out, "states": states,
+            "total_stake": total, "requested_total_stake": total_stake,
+            "profit_pct": profit_pct, "profit_eur": round(worst - total, 2),
+            "worst_payout": round(worst, 2), "best_payout": round(max(st["payout"] for st in states), 2),
+            "theoretical_profit_pct": theoretical_pct, "theoretical_payout": theoretical_payout,
+            "delta_pct": round(profit_pct - theoretical_pct, 2) if profit_pct is not None and theoretical_pct is not None else None,
+            "delta_eur": round(worst - theoretical_payout, 2) if theoretical_payout is not None else None,
+            "guarantee_safe": guarantee,
+            "profitable": bool(profit_raw_pct is not None and profit_raw_pct > 0),
+            "meets_min_profit": meets,
+            "rounding_note": note, "constraints": constraints, "uncertainty": uncertainty,
+            "settlement": settlement_v, "settlement_basis": basis_v, "klass": klass_v,
+            "assumptions": assumptions_v, "risks": risks_v, "reasons": reasons_v}
 
 
 # Hokej: víťaz vrátane predĺženia (h2h, Bet365 Money Line) + opačná dvojitá šanca v riadnom čase (Tipsport).
