@@ -347,7 +347,7 @@ def test_history_switching_and_clearing() -> None:
             # reštart: história ostáva, aktívny výskyt sa označí ako prerušený
             history.close()
             reopened = ArbHistory(db, clock=clock)
-            assert reopened.page("A")[0]["state"] == "active"    # JSON záznam je pôvodný, stĺpec state je nový
+            assert reopened.page("A")[0]["state"] == "interrupted"    # JSON aj stĺpec súhlasí (baseline #1; regresia v tests_arb_history)
             states = {r[0] for r in reopened._con.execute("SELECT state FROM opps WHERE lane='A'")}
             assert states == {"interrupted"}
             assert {r["id"] for r in reopened.runs()} >= {first_run}
