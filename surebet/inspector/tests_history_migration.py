@@ -105,7 +105,7 @@ def test_concurrent_alter_from_premigration_schema() -> None:
         assert len(opened) == 2
         con = opened[0]._con
         assert con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 2
-        assert con.execute("SELECT COUNT(*) FROM history_meta WHERE key LIKE 'backfill%'").fetchone()[0] == 1
+        assert {r[0] for r in con.execute("SELECT key FROM history_meta WHERE key LIKE 'backfill%'")} == {"backfill_v1", "backfill_v2"}
         for h in opened:
             h.close()
 
@@ -470,6 +470,156 @@ def test_stale_nonnull_fingerprints_recalculated_from_snapshots() -> None:
         assert h3._con.execute("SELECT fingerprint FROM transitions").fetchone() == ("keep-transition",)
         h3.close()
 
+def test_reconcile_preserves_divergent_evidence_when_no_safe_projection() -> None:
+    """Bez bezpečnej kanonickej projekcie (nede kódovateľné latest_data, unsupported
+    producent, alebo čitateľné kanonické data nepotvrdené latest) divergentný opps
+    riadok ostáva nedotknutý bajt-za-bajtom, kanonický riadok sa neprepisuje,
+    žiadny dôkaz sa nevymýšľa a default-open z neho nesmie vyrobiť fantomovú epizódu.
+    Bezpečná (a59e858) epizóda v tej istej DB sa naďalej reconciliuje."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        con = h._con
+        # k_bad: latest_data nede kódovateľné; divergentný riadok (105) je jediné čitateľné
+        # svedectvo a kanonický riadok (100) nesie vlastné platné data — nič sa nesmie meniť.
+        first_bad = _rec(key="ver:k_bad", since=100.0, last=110.0, profit=4.0)
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data,"
+            "fingerprint) VALUES ('inspector','A','r1','g1','ver:k_bad',100,100,130,NULL,'valid','live',4,4,6,-1e9,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?,'keep-fp-bad')", (_blob(first_bad), b"not-zlib-ab"))
+        canon_bad = _rec(key="ver:k_bad", since=100.0, last=130.0, profit=6.0, state="invalid")
+        _insert_opps(con, "ver:k_bad", 100.0, 130.0, 6.0, 6.0, "invalid", canon_bad)
+        shifted_bad = _rec(key="ver:k_bad", since=105.0, last=120.0, profit=5.0, state="invalid")
+        _insert_opps(con, "ver:k_bad", 105.0, 120.0, 5.0, 5.0, "invalid", shifted_bad)
+        # k_unsup: unsupported producent + čitateľné latest — reconcile ho nesmie použiť na DELETE.
+        first_unsup = _rec(key="ver:k_unsup", since=100.0, last=110.0, profit=4.0)
+        latest_unsup = _rec(key="ver:k_unsup", since=100.0, last=130.0, profit=6.0)
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data)"
+            " VALUES ('otherprod','A','r1','g1','ver:k_unsup',100,100,130,NULL,'valid','live',4,4,6,6,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?)", (_blob(first_unsup), _blob(latest_unsup)))
+        shifted_unsup = _rec(key="ver:k_unsup", since=105.0, last=120.0, profit=5.0, state="invalid")
+        _insert_opps(con, "ver:k_unsup", 105.0, 120.0, 5.0, 5.0, "invalid", shifted_unsup)
+        # k_unread: čitateľné kanonické data, latest s cudzím active_since ich nepotvrdzuje.
+        first_unread = _rec(key="ver:k_unread", since=100.0, last=110.0, profit=4.0)
+        foreign = _rec(key="ver:k_unread", since=999.0, last=130.0, profit=9.0)
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data)"
+            " VALUES ('inspector','A','r1','g1','ver:k_unread',100,100,130,NULL,'valid' ,'live',4,4,6,6,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?)", (_blob(first_unread), _blob(foreign)))
+        canon_unread = _rec(key="ver:k_unread", since=100.0, last=130.0, profit=6.0)
+        _insert_opps(con, "ver:k_unread", 100.0, 130.0, 6.0, 6.0, "valid", canon_unread)
+        shifted_unread = _rec(key="ver:k_unread", since=106.0, last=125.0, profit=2.0)
+        _insert_opps(con, "ver:k_unread", 106.0, 125.0, 2.0, 2.0, "valid", shifted_unread)
+        # k_safe: bezpečná a59e858 epizóda — divergentné riadky sa majú vymazať, kanonika prepísať.
+        first_safe = _rec(key="ver:k_safe", since=100.0, last=110.0, profit=4.0); first_safe.pop("best_profit")
+        latest_safe = _rec(key="ver:k_safe", since=100.0, last=130.0, profit=6.0); latest_safe.pop("best_profit")
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data)"
+            " VALUES ('inspector','A','r1','g1','ver:k_safe',100,100,130,NULL,'valid','live',4,4,6,-1e9,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?)", (_blob(first_safe), _blob(latest_safe)))
+        canon_safe = _rec(key="ver:k_safe", since=100.0, last=130.0, profit=6.0)
+        _insert_opps(con, "ver:k_safe", 100.0, 130.0, 6.0, 6.0, "valid", canon_safe)
+        shifted_safe = _rec(key="ver:k_safe", since=105.0, last=120.0, profit=5.0)
+        _insert_opps(con, "ver:k_safe", 105.0, 120.0, 5.0, 5.0, "valid", shifted_safe)
+        # Control: čiastočne prekrývajúci riadok (last > ep.last) je odlišný legacy
+        # záznam — reconcile ho necháva a import z neho VYROBÍ epizódu (nie fantóm).
+        partial = _rec(key="ver:k_bad", since=120.0, last=200.0, profit=7.0, state="invalid")
+        _insert_opps(con, "ver:k_bad", 120.0, 200.0, 7.0, 7.0, "invalid", partial)
+        # B1: producer/lane nesúlad — epizóda 'inspector'@lane scanner s čitateľným latest
+        # nesmie zmazať jediný opps riadok @105 (cudzí dôkaz podľa lane->producent).
+        first_x = _rec(key="ver:k_xlane", since=100.0, last=110.0, profit=4.0)
+        latest_x = _rec(key="ver:k_xlane", since=100.0, last=130.0, profit=6.0)
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data)"
+            " VALUES ('inspector','scanner','s1','g1','ver:k_xlane',100,100,130,NULL,'valid','live',4,4,6,6,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?)", (_blob(first_x), _blob(latest_x)))
+        shifted_x = _rec(key="ver:k_xlane", since=105.0, last=120.0, profit=5.0, state="invalid")
+        con.execute(
+            "INSERT INTO opps (lane,run,key,since,last,ended,state,verified,diagnostic,profit,best,reason,data)"
+            " VALUES ('scanner','s1','ver:k_xlane',105,120,NULL,'invalid',1,0,5,5,NULL,?)", (_blob(shifted_x),))
+        # A1: kanonický riadok @ep.since cudzej epizódy (producer='otherprod', lane A):
+        # identita have (derived inspector) nesedí a since<since bola false — bez fixu phantom.
+        first_c = _rec(key="ver:k_canon", since=100.0, last=110.0, profit=4.0)
+        latest_c = _rec(key="ver:k_canon", since=100.0, last=130.0, profit=6.0)
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data)"
+            " VALUES ('otherprod','A','r1','g1','ver:k_canon',100,100,130,NULL,'valid','live',4,4,6,6,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?)", (_blob(first_c), _blob(latest_c)))
+        canon_c = _rec(key="ver:k_canon", since=100.0, last=130.0, profit=6.0, state="invalid")
+        _insert_opps(con, "ver:k_canon", 100.0, 130.0, 6.0, 6.0, "invalid", canon_c)
+        orig = {}
+        for k, s in (("ver:k_bad", 105.0), ("ver:k_bad", 100.0), ("ver:k_unsup", 105.0),
+                     ("ver:k_unread", 100.0), ("ver:k_unread", 106.0), ("ver:k_safe", 100.0),
+                     ("ver:k_bad", 120.0)):
+            orig[(k, s)] = con.execute(
+                "SELECT data, profit, best, state, last FROM opps WHERE key=? AND since=?", (k, s)).fetchone()
+        orig[("ver:k_xlane", 105.0)] = con.execute(
+            "SELECT data, profit, best, state, last FROM opps WHERE key=? AND since=? AND lane='scanner'",
+            ("ver:k_xlane", 105.0)).fetchone()
+        orig[("ver:k_canon", 100.0)] = con.execute(
+            "SELECT data, profit, best, state, last FROM opps WHERE key=? AND since=?",
+            ("ver:k_canon", 100.0)).fetchone()
+        con.execute("DELETE FROM history_meta WHERE key LIKE 'backfill%'")
+        con.execute("DELETE FROM history_meta WHERE key = 'legacy_imported'")
+        h.close()
+
+        d = ArbHistory(path, clock=_Clock(), defer_recovery=False)  # defaultný open: backfill + recovery/import
+        for k, s in (("ver:k_bad", 105.0), ("ver:k_bad", 100.0), ("ver:k_unsup", 105.0),
+                     ("ver:k_unread", 100.0), ("ver:k_unread", 106.0)):
+            row = d._con.execute(
+                "SELECT data, profit, best, state, last FROM opps WHERE key=? AND since=?", (k, s)).fetchone()
+            assert row == orig[(k, s)], (k, s, row, orig[(k, s)])     # bajt-za-bajtom zachované
+        # Bezpečná epizóda sa reconciliovala: shifted zmazaný, kanonika = latest projection.
+        assert d._con.execute(
+            "SELECT COUNT(*) FROM opps WHERE key='ver:k_safe' AND since=105").fetchone()[0] == 0
+        safe_canon = d._con.execute(
+            "SELECT data, profit, best, state, last FROM opps WHERE key='ver:k_safe' AND since=100").fetchone()
+        assert safe_canon[1:] == (6.0, 6.0, "valid", 130.0), safe_canon
+        assert json.loads(zlib.decompress(safe_canon[0]))["profit"] == 6.0
+        # Z úzko vnorených zachovaných riadkov žiadna fantomová epizóda; čiastočne
+        # prekrývajúci control riadok (120,200) epizódu VYROBÍ (odlišný legacy záznam).
+        phantom = d._con.execute(
+            "SELECT COUNT(*) FROM episodes WHERE origin='legacy_import' AND key IN"
+            " ('ver:k_unsup','ver:k_unread','ver:k_safe','ver:k_canon')").fetchone()[0]
+        assert phantom == 0, phantom
+        # B1: jediný riadok cudzej dráhy ostáva bajt-za-bajtom; kanonika @100 nevznikla.
+        xrow = d._con.execute(
+            "SELECT data, profit, best, state, last FROM opps WHERE key='ver:k_xlane' AND since=105 AND lane='scanner'").fetchone()
+        assert xrow == orig[("ver:k_xlane", 105.0)], xrow
+        assert d._con.execute(
+            "SELECT COUNT(*) FROM opps WHERE key='ver:k_xlane' AND since=100").fetchone()[0] == 0
+        # A1: kanonický riadok cudzej epizódy bez phantomu; riadok nedotknutý.
+        crow = d._con.execute(
+            "SELECT data, profit, best, state, last FROM opps WHERE key='ver:k_canon' AND since=100").fetchone()
+        assert crow == orig[("ver:k_canon", 100.0)], crow
+        ctrl = d._con.execute(
+            "SELECT since, last, profit, state FROM episodes WHERE origin='legacy_import'"
+            " AND key='ver:k_bad'").fetchall()
+        assert ctrl == [(120.0, 200.0, 7.0, "invalid")], ctrl
+        total = d._con.execute(
+            "SELECT COUNT(*) FROM episodes WHERE key IN ('ver:k_bad','ver:k_unsup','ver:k_unread','ver:k_safe','ver:k_xlane','ver:k_canon')").fetchone()[0]
+        assert total == 7, total
+        # Žiadny vymyslený dôkaz: nede kódovateľné latest ostáva ako bolo, fingerprint sa nevyrába.
+        bad_ep = d._con.execute(
+            "SELECT latest_data, fingerprint FROM episodes WHERE key='ver:k_bad'").fetchone()
+        assert bad_ep[0] == b"not-zlib-ab" and bad_ep[1] == "keep-fp-bad", bad_ep
+        d.close()
+
+        r = ArbHistory(path, clock=_Clock(), defer_recovery=True)    # reopen: zachovanie je stabilné
+        for k, s in (("ver:k_bad", 105.0), ("ver:k_bad", 100.0), ("ver:k_unsup", 105.0),
+                     ("ver:k_unread", 100.0), ("ver:k_unread", 106.0)):
+            row = r._con.execute(
+                "SELECT data, profit, best, state, last FROM opps WHERE key=? AND since=?", (k, s)).fetchone()
+            assert row == orig[(k, s)], (k, s, row)
+        r.close()
+
 
 def run() -> None:
     test_concurrent_alter_from_premigration_schema()
@@ -483,6 +633,7 @@ def run() -> None:
     test_reconcile_preserves_other_episodes_opps_rows_and_provenance()
     test_reconcile_preserves_valid_opps_evidence_when_latest_undecodable()
     test_partial_migration_backfills_null_fingerprint_and_publication()
+    test_reconcile_preserves_divergent_evidence_when_no_safe_projection()
     print("inspector history_migration: OK")
 
 

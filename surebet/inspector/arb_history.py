@@ -134,6 +134,18 @@ def _interrupted_rec(rec: dict, last, reason: str) -> dict:
     return {**{k: v for k, v in rec.items() if k not in ("end_kind", "end_cause", "cause")},
             "state": "interrupted", "invalid_at": last, "reason": reason}
 
+def _strip_end_fields(rec: dict) -> dict:
+    """Odstráni zvyškové end_kind/end_cause/cause (interrupted záznam ich nikdy nenesie)."""
+    return {k: v for k, v in rec.items() if k not in ("end_kind", "end_cause", "cause")}
+
+def _canon_read(state, rec: dict) -> dict:
+    """Kanonická read projekcia: SQL state/kind je autoritatívny. Keď SQL hovorí interrupted,
+    dekódovaný snapshot nesmie niesť stale end_kind/end_cause/cause (bez ohľadu na jeho vlastný
+    state); inak sa vracia nezmenený. Nikdy sa nezapisuje — čistí len pohľad, nie dôkazný blob."""
+    if state == "interrupted" and rec:
+        return _strip_end_fields(rec)
+    return rec
+
 def _end_kind(rec: dict) -> tuple[str | None, str | None]:
     """(end_kind, end_cause) zo STABILNEJ príčiny producenta; nikdy zo slovenského `reason`.
     Priorita: explicitné `end_kind` > mapovanie `end_cause`/`cause` > 'ended' (disappeared/close).
@@ -233,6 +245,7 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, produ
 CREATE INDEX IF NOT EXISTS episodes_group_last ON episodes (group_key, last);
 CREATE INDEX IF NOT EXISTS episodes_prod_lane_state_last ON episodes (producer, lane, state, last);
 CREATE INDEX IF NOT EXISTS episodes_last ON episodes (last);
+CREATE INDEX IF NOT EXISTS episodes_lane_run_key_span ON episodes (lane, run, key, since, last);
 CREATE TABLE IF NOT EXISTS transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL,
                                         producer TEXT, lane TEXT, group_key TEXT, key TEXT, at REAL NOT NULL,
                                         kind TEXT NOT NULL, state TEXT, profit REAL, reason TEXT,
@@ -346,7 +359,10 @@ class ArbHistory:
         skeny (init pod cudzím writer lockom nezlyhá); stĺpec pridaný týmto initom (`added`) alebo
         NULL diera = pending. Dopĺňa aj transitions end_kind/end_cause/publication_verified +
         fingerprint, interrupted identity/publication, best sentinel (-1e9) z dôkazov a reconcile
-        divergentných opps riadkov (a59e858) na kanonickú epizódu."""
+        divergentných opps riadkov (a59e858) na kanonickú epizódu. Marker `backfill_v2` (aditívny,
+        v tej istej transakcii): DB len s v1 na ňu spustí iba `_normalize_interrupted` — vyčistí
+        stale end_kind/end_cause interrupted epizód/prechodov v stĺpcoch aj JSON bloboch, bez
+        opakovania destruktívneho v1 reconcile/DELETE. Platné terminálne riadky ostávajú."""
         def _pending() -> bool:
             if any(added or ()):
                 return True          # tento init pridal stĺpce (alebo downgrade ich dropol)
@@ -355,7 +371,14 @@ class ArbHistory:
             return not self._con.execute(
                 "SELECT 1 FROM history_meta WHERE key = 'backfill_v1'").fetchone()
 
+        def _v2_pending() -> bool:
+            return not self._con.execute(
+                "SELECT 1 FROM history_meta WHERE key = 'backfill_v2'").fetchone()
+
         if not _pending():
+            if not _v2_pending():
+                return
+            self._normalize_interrupted()   # len v2 pass: bez v1 summaries/reconcile/DELETE
             return
         with self._transaction():
             def _chunks(sql: str, key_col: str):
@@ -418,7 +441,7 @@ class ArbHistory:
                     rec_t = _safe_decode(data)
                     if not rec_t:
                         continue
-                    ek, ec = _end_kind(rec_t)
+                    ek, ec = (None, None) if rec_t.get("state") == "interrupted" else _end_kind(rec_t)
                     pv = _pub_verified(rec_t)
                     self._con.execute(
                         "UPDATE transitions SET end_kind = COALESCE(end_kind, ?),"
@@ -444,11 +467,39 @@ class ArbHistory:
             # latest blob (active_since = ep.since). Pokryté = [opps.since, opps.last]
             # ⊆ [ep.since, ep.last]; čiastočne pokrývajúce riadky a legacy bez epizódy
             # ostávajú nedotknuté. Diagnostic zachovávame z pokrytého riadku.
+            # Bez bezpečnej kanonickej projekcie (latest_data nerozšifrovateľné/unsupported
+            # producent, alebo kanonický opps riadok s jedinými čitateľnými data) sa nič
+            # nemaže ani neprepisuje — divergentný riadok ostáva ako zachovateľný dôkaz.
             for rows in _chunks(
                     "SELECT id, producer, lane, run, key, since, last, ended, state, profit, best,"
                     " reason, latest_data, identity_verified FROM episodes", "id"):
                 for (epid, prod, lane, run, key, esince, elast, eended, estate, eprofit, ebest,
                      ereason, eblob, ev) in rows:
+                    newest = _safe_decode(eblob)
+                    # Bezpečná projekcia vyžaduje súlad producenta s dráhou: epizóda
+                    # producer='inspector', lane='scanner' (alebo naopak) je cudzia —
+                    # DELETE/INSERT podľa (lane,run,key) by inak zmazal cudzí dôkaz.
+                    safe = prod == _derived_producer(lane) and bool(newest)
+                    canon_diag = None
+                    canon_data = None
+                    if safe:
+                        canon_row = self._con.execute(
+                            "SELECT diagnostic, data FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                            (lane, run, key, esince)).fetchone()
+                        if canon_row:
+                            canon_diag, canon_data = canon_row
+                            # Kanonický riadok existuje: prepísať smie len latest, ktorý
+                            # ho potvrdzuje (rovnaký active_since), alebo ak sú kanonické
+                            # data nede kódovateľné (nič čitateľné sa nestratí). Inak je
+                            # kanonický blob jediné čitateľné svedectvo — zachovať obe strany.
+                            if _safe_decode(canon_data) and newest.get("active_since") != esince:
+                                safe = False
+                    if not safe:
+                        continue                  # bez bezpečnej kanoniky: nič nemaž, nič neprepisuj
+                    if newest.get("active_since") != esince:
+                        newest["active_since"] = esince
+                        eblob = _blob(newest)
+                        self._con.execute("UPDATE episodes SET latest_data = ? WHERE id = ?", (eblob, epid))
                     diag_kept = 0
                     for osince, olast, odiag in self._con.execute(
                             "SELECT since, last, diagnostic FROM opps WHERE lane = ? AND run = ? AND key = ?",
@@ -464,39 +515,76 @@ class ArbHistory:
                             self._con.execute(
                                 "DELETE FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
                                 (lane, run, key, osince))
-                    newest = _safe_decode(eblob)
-                    if newest and newest.get("active_since") != esince:
-                        newest["active_since"] = esince
-                        eblob = _blob(newest)
-                        self._con.execute("UPDATE episodes SET latest_data = ? WHERE id = ?", (eblob, epid))
-                    canon = self._con.execute(
-                        "SELECT diagnostic FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
-                        (lane, run, key, esince)).fetchone()
-                    if canon:
-                        if newest:
-                            self._con.execute(
-                                "UPDATE opps SET last = ?, ended = ?, state = ?, profit = ?, best = ?,"
-                                " reason = ?, verified = COALESCE(?, verified), diagnostic = ?, data = ?"
-                                " WHERE lane = ? AND run = ? AND key = ? AND since = ?",
-                                (elast, eended, estate, eprofit, ebest, ereason,
-                                 None if ev is None else int(bool(ev)), canon[0] or diag_kept, eblob,
-                                 lane, run, key, esince))
-                        else:
-                            self._con.execute(
-                                "UPDATE opps SET last = ?, ended = ?, state = ?, profit = ?, best = ?,"
-                                " reason = ?, verified = COALESCE(?, verified), diagnostic = ?"
-                                " WHERE lane = ? AND run = ? AND key = ? AND since = ?",
-                                (elast, eended, estate, eprofit, ebest, ereason,
-                                 None if ev is None else int(bool(ev)), canon[0] or diag_kept,
-                                 lane, run, key, esince))
-                    elif prod in ("inspector", "scanner") and newest:
+                    if canon_diag is not None:
+                        self._con.execute(
+                            "UPDATE opps SET last = ?, ended = ?, state = ?, profit = ?, best = ?,"
+                            " reason = ?, verified = COALESCE(?, verified), diagnostic = ?, data = ?"
+                            " WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                            (elast, eended, estate, eprofit, ebest, ereason,
+                             None if ev is None else int(bool(ev)), canon_diag or diag_kept, eblob,
+                             lane, run, key, esince))
+                    else:
                         self._con.execute(
                             "INSERT INTO opps (lane, run, key, since, last, ended, state, verified,"
                             " diagnostic, profit, best, reason, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (lane, run, key, esince, elast, eended, estate,
                              0 if ev is None else int(bool(ev)), diag_kept, eprofit, ebest, ereason, eblob))
+            self._normalize_interrupted(_own_txn=False)   # jedno telo; marker až po úspechu, v tejto tx
             self._con.execute(
                 "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v1', '1')")
+            self._con.execute(
+                "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v2', '1')")
+
+    def _normalize_interrupted(self, *, _own_txn: bool = True) -> None:
+        """Jediné normalizačné telo: interrupted epizódy/prechody nesmú niesť stale
+        end_kind/end_cause ani v stĺpcoch, ani v dekódovanom JSON blobe. SQL stav je
+        autoritatívny pre latest/interrupted riadky: strip vždy, keď SQL hovorí interrupted
+        (bez ohľadu na blob state) — kanonická read projekcia v _ep_summary/_transitions/
+        episode() robí to isté aj pre už-označený archív; opps.data ostáva byte-for-byte
+        a projekcia je len čítacia v page(). Platné terminálne riadky ostávajú nedotknuté
+        aj pri nekonzistentnom blobe; first_data (historický prvý snapshot) sa stripuje len
+        keď sám hlási interrupted. Volajúci je vo vlastnej transakcii (`_own_txn=False` =
+        v1 cesta na konci svojej transakcie, bez markeru)."""
+        def _body() -> None:
+            self._con.execute(
+                "UPDATE episodes SET end_kind = NULL, end_cause = NULL"
+                " WHERE state = 'interrupted' AND (end_kind IS NOT NULL OR end_cause IS NOT NULL)")
+            self._con.execute(
+                "UPDATE transitions SET end_kind = NULL, end_cause = NULL"
+                " WHERE (kind = 'interrupted' OR state = 'interrupted')"
+                " AND (end_kind IS NOT NULL OR end_cause IS NOT NULL)")
+            def _strip_rows(sql: str, setcol: str, upd_col: str, *, blob_state=None) -> None:
+                # keyset po id: jeden chunk blobov, nikdy celý archív v RAM
+                last_id = 0
+                while True:
+                    rows = self._con.execute(sql, (last_id,)).fetchall()
+                    if not rows:
+                        return
+                    for rid, blob in rows:
+                        last_id = rid
+                        rec = _safe_decode(blob)
+                        if not rec or (blob_state is not None and rec.get("state") != blob_state):
+                            continue      # nede kódovateľné / (first_data) nesúlad stavu
+                        if any(k in rec for k in ("end_kind", "end_cause", "cause")):
+                            self._con.execute(
+                                f"UPDATE {upd_col} SET {setcol} = ? WHERE id = ?",
+                                (_blob(_strip_end_fields(rec)), rid))
+            _strip_rows("SELECT id, latest_data FROM episodes WHERE state = 'interrupted' AND id > ?"
+                        " ORDER BY id LIMIT 500", "latest_data", "episodes")
+            _strip_rows("SELECT id, first_data FROM episodes WHERE state = 'interrupted' AND id > ?"
+                        " ORDER BY id LIMIT 500", "first_data", "episodes", blob_state="interrupted")
+            _strip_rows("SELECT id, data FROM transitions"
+                        " WHERE (kind = 'interrupted' OR state = 'interrupted') AND id > ?"
+                        " ORDER BY id LIMIT 500", "data", "transitions")
+            # opps.data sa na zápise NEprepisuje (byte-for-byte dôkaz); projekcia je čítacia v page()
+        if _own_txn:
+            with self._transaction():
+                _body()
+                self._con.execute(
+                    "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v2', '1')")
+        else:
+            _body()
+
 
     def _lanes(self) -> tuple[str, ...]:
         if self.producer == "scanner":
@@ -610,6 +698,12 @@ class ArbHistory:
             return
         have = {(r[0], r[1], r[2], r[3], r[4]) for r in self._con.execute(
             "SELECT producer, lane, run, key, since FROM episodes").fetchall()}
+        # Zachované divergentné opps riadky (reconcile bez bezpečnej kanoniky) sú
+        # úzko vnorené v okne epizódy: [row.since, row.last] ⊆ [ep.since, ep.last]
+        # pri rovnakej dráhe/behu/kľúči (nezávisle od uloženého producenta — import
+        # producenta odvodzuje z dráhy). Len takéto riadky preskočiť; čiastočne
+        # prekrývajúce riadky sú odlišný legacy záznam a importujú sa normálne.
+        # Index episodes_lane_run_key_span + EXISTS: žiadny scan všetkých epizód.
         for (lane, run_id, key, since, last, ended, state, reason, profit, best, data) in self._con.execute(
                 "SELECT lane, run, key, since, last, ended, state, reason, profit, best, data FROM opps").fetchall():
             ident = (_derived_producer(lane), lane, run_id, key, since)
@@ -618,11 +712,23 @@ class ArbHistory:
             rec = _safe_decode(data)
             if not rec:
                 continue
+            # Plné vnorenie vrátane rovnakého since: kanonický riadok @ep.since
+            # cudzej epizódy (identita have podľa producenta nesedí) nesmie vzniknúť
+            # ako phantom legacy_import. Čiastočný presah (row.last > ep.last) ostáva
+            # odlišným legacy záznamom — podmienka last >= ho nepustí cez.
+            contained = self._con.execute(
+                "SELECT 1 FROM episodes WHERE lane = ? AND run = ? AND key = ?"
+                " AND since <= ? AND last >= ? LIMIT 1",
+                (lane, run_id, key, since, last)).fetchone()
+            if contained:
+                continue                  # divergentný pozostatok cudzej epizódy: žiadny nový dôkaz
             # SQL stĺpce sú autoritatívne pred importom (aj cudzej dráhy): zarovnaj blob, inak by
             # Scanner importoval skorumpovaný active JSON a Inspector by neskôr videl rozpor.
             rec = {**rec, "state": state, "profit": profit if profit is not None else rec.get("profit"),
                    "reason": reason if reason is not None else rec.get("reason"),
                    "invalid_at": rec.get("invalid_at") if state == "active" else (ended if ended is not None else rec.get("invalid_at"))}
+            if state == "interrupted":
+                rec = _strip_end_fields(rec)   # SQL interrupted: blob nesmie niesť stale end_*
             blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
                                             default=str).encode(), LEVEL)
             m = _meaningful(rec)
@@ -727,6 +833,8 @@ class ArbHistory:
                             " VALUES (?, ?, ?, ?, ?, ?)",
                             (self.producer, lane, run, rec["key"], source_since, target[0]))
                     rec = {**rec, "active_since": since, "first_seen": since, "best_profit": best}
+                    if state == "interrupted":
+                        rec = _strip_end_fields(rec)   # blob+stĺpce nesmú niesť stale end_* zvyšky
                     blob = _blob({**rec, "score": (rec.get("match_confidence") or {}).get("score"),
                                   "meta": meta})
                     self._upsert_episode(lane, run, rec, since, last, state, profit, blob, best,
@@ -898,7 +1006,7 @@ class ArbHistory:
         return n
 
     def page(self, lane: str, limit: int = 200, before: float | None = None, run: str | None = None) -> list[dict]:
-        sql, args = "SELECT data FROM opps WHERE lane = ?", [lane]
+        sql, args = "SELECT data, state FROM opps WHERE lane = ?", [lane]
         if before is not None:
             sql, args = sql + " AND last < ?", args + [before]
         if run:
@@ -906,7 +1014,8 @@ class ArbHistory:
         sql += " ORDER BY last DESC LIMIT ?"
         with self._lock:
             rows = self._con.execute(sql, args + [max(1, min(limit, PAGE_MAX))]).fetchall()
-        return [_decode(r[0]) for r in rows]
+        # SQL state autoritatívny; opps.data bajty ostávajú nedotknuté (len pohľad)
+        return [_canon_read(r[1], _decode(r[0])) for r in rows]
 
     def runs(self, limit: int = 20) -> list[dict]:
         with self._lock:
@@ -969,7 +1078,7 @@ class ArbHistory:
                   f" AND e2.state = 'active')")
         ek_sql, ek_args = "", []
         if end_kind in ("expired", "ended", "rejected"):
-            ek_sql = (f" AND NOT {active} AND (SELECT e2.end_kind FROM episodes e2"
+            ek_sql = (f" AND NOT {active} AND (SELECT CASE WHEN e2.state = 'interrupted' THEN NULL ELSE e2.end_kind END FROM episodes e2"
                       f" WHERE e2.group_key = g.group_key AND ({base2})"
                       f" ORDER BY e2.last DESC, e2.id DESC LIMIT 1) = ?")
             ek_args = list(base2_args) + list(base2_args) + [end_kind]   # NOT EXISTS (...) + subselect (...) + hodnota
@@ -1021,7 +1130,9 @@ class ArbHistory:
         if snapshots:
             first_blob, latest_blob = row[27], row[28]
             first, latest = _safe_decode(first_blob), _safe_decode(latest_blob)
-            extras = {"first": first, "latest": latest}
+            # latest: SQL autoritatívne; first: strip len keď sám hlási interrupted (historický prvý snapshot)
+            extras = {"first": _canon_read(first.get("state"), first),
+                      "latest": _canon_read(state, latest)}
             market, market_key = latest.get("market") or first.get("market"), _market(latest or first)
         else:
             first_sum, latest_sum = _safe_decode(row[20]), _safe_decode(row[21])
@@ -1033,8 +1144,8 @@ class ArbHistory:
                 "reason": reason, "invalid_at": invalid_at, "profit": profit, "best_profit": best,
                 "first_profit": first_profit, "sport": sport,
                 "live": bool(live) if live is not None else None,
-                "end_kind": row[22] if state != "active" else None,
-                "end_cause": row[23] if state != "active" else None,
+                "end_kind": row[22] if state not in ("active", "interrupted") else None,
+                "end_cause": row[23] if state not in ("active", "interrupted") else None,
                 "publication_verified": (None if row[25] is None else bool(row[25])),
                 "identity_verified": (None if row[26] is None else bool(row[26])),
                 "market": market, "market_key": market_key,
@@ -1076,11 +1187,13 @@ class ArbHistory:
                  "censored": bool(r[6]),
                  "revalidation": ({"status": r[7], "confirmed_profit": r[8], "completed_at": r[9]}
                                   if r[7] is not None else None),
-                 "end_kind": r[10], "end_cause": r[11],
+                 "end_kind": None if r[2] == "interrupted" or r[3] == "interrupted" else r[10],
+                 "end_cause": None if r[2] == "interrupted" or r[3] == "interrupted" else r[11],
                  "publication_verified": (None if r[12] is None else bool(r[12])),
                  "identity_verified": (None if r[13] is None else bool(r[13]))}
             if with_data:
-                t["data"] = _safe_decode(r[15])
+                t["data"] = _canon_read("interrupted" if r[2] == "interrupted" or r[3] == "interrupted" else r[3],
+                                        _safe_decode(r[15]))
                 t["legs"] = t["data"].get("legs") or []
             out[r[0]].append(t)
         return out
@@ -1176,7 +1289,7 @@ class ArbHistory:
         elif end_kind == "interrupted":
             conds.append("state = 'interrupted'")
         elif end_kind:
-            conds.append("state != 'active' AND end_kind = ?"); args.append(end_kind)
+            conds.append("state NOT IN ('active', 'interrupted') AND end_kind = ?"); args.append(end_kind)
         base = " AND ".join(conds)
         cur_sql, cur_args = "", []
         if cursor:
@@ -1233,10 +1346,12 @@ class ArbHistory:
                                 "censored": bool(r[5]),
                                 "revalidation": ({"status": r[6], "confirmed_profit": r[7], "completed_at": r[8]}
                                                  if r[6] is not None else None),
-                                "end_kind": r[9], "end_cause": r[10],
+                                "end_kind": None if r[1] == "interrupted" or r[2] == "interrupted" else r[9],
+                                "end_cause": None if r[1] == "interrupted" or r[2] == "interrupted" else r[10],
                                 "publication_verified": (None if r[11] is None else bool(r[11])),
                                 "identity_verified": (None if r[12] is None else bool(r[12])),
-                                "data": _safe_decode(r[13])})
+                                "data": _canon_read("interrupted" if r[1] == "interrupted" or r[2] == "interrupted" else r[2],
+                                                  _safe_decode(r[13]))})
             transitions[-1]["legs"] = transitions[-1]["data"].get("legs") or []
             transitions[-1]["id"] = r[14]
         next_cursor = None
