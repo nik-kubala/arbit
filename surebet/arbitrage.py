@@ -9,6 +9,7 @@ Tým pádom je výplata rovnaká nech skončí zápas akokoľvek.
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -404,7 +405,7 @@ def allocation_presentation(source, total_stake: float | None = None, round_to: 
             return v if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)) else None
         return {"valid": False, "errors": errors, "payout_basis": "invalid",
                 "legs": [{"outcome": r["outcome"], "bookmaker": r["bookmaker"], "price": _jv(r["price"]),
-                          "stake": _jv(round(float(r["stake"]), 2)) if isinstance(r.get("stake"), (int, float)) else None,
+                          "stake": _jv(round(float(r["stake"]), 2)) if isinstance(r.get("stake"), (int, float)) and not isinstance(r.get("stake"), bool) else None,
                           "payout": None, "share_pct": None} for r in rows],
                 "states": None, "total_stake": None, "requested_total_stake": _jv(total_stake),
                 "profit_pct": None, "profit_eur": None, "worst_payout": None, "best_payout": None,
@@ -438,39 +439,44 @@ def allocation_presentation(source, total_stake: float | None = None, round_to: 
             st["profit_eur"] = round(st["payout"] - total, 2)
             st["profit_pct"] = round(100 * (st["payout"] / total - 1), 2) if total > 0 else None
         worst = min(st["payout"] for st in states)
+        def _prod(l):
+            return Decimal(str(l["stake"])) * Decimal(str(l["price"]))
         raw_payouts = []
         for st in states:
             name = st["state"]
             if basis_out == "market_outcomes":
-                raw_payouts.append(next(l["stake"] * l["price"] for l in legs_out if l["outcome"] == name))
+                raw_payouts.append(next(_prod(l) for l in legs_out if l["outcome"] == name))
             elif basis_out == "full_win_floor":
                 x = int(name)
-                raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out
-                                       if (lambda iv: iv and iv[0] <= x <= iv[1])(leg_interval(str(l.get("market") or ""), str(l.get("outcome"))))))
+                raw_payouts.append(sum((_prod(l) for l in legs_out
+                                       if (lambda iv: iv and iv[0] <= x <= iv[1])(leg_interval(str(l.get("market") or ""), str(l.get("outcome"))))), Decimal(0)))
             elif name.endswith("_regtime"):
-                raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out if l["outcome"] == name[:-len("_regtime")]))
+                raw_payouts.append(sum((_prod(l) for l in legs_out if l["outcome"] == name[:-len("_regtime")]), Decimal(0)))
             elif name == "draw":
-                raw_payouts.append(sum(l["stake"] for l in legs_out if l.get("market") == "dnb")
-                                   + sum(l["stake"] * l["price"] for l in legs_out if l.get("market") == "dc"))
+                raw_payouts.append(sum((Decimal(str(l["stake"])) for l in legs_out if l.get("market") == "dnb"), Decimal(0))
+                                   + sum((_prod(l) for l in legs_out if l.get("market") == "dc"), Decimal(0)))
             elif name.startswith("draw+"):
                 side = name[len("draw+"):-3] if name.endswith("_ot") else name[len("draw+"):]
                 if side in ("home", "away"):
-                    raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out))
+                    raw_payouts.append(sum((_prod(l) for l in legs_out), Decimal(0)))
                 else:
-                    raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out if l["outcome"] == side))
+                    raw_payouts.append(sum((_prod(l) for l in legs_out if l["outcome"] == side), Decimal(0)))
             else:
-                raw_payouts.append(sum(l["stake"] * l["price"] for l in legs_out if l["outcome"] == name))
-        worst_raw = min(raw_payouts) if raw_payouts else float(worst)
+                raw_payouts.append(sum((_prod(l) for l in legs_out if l["outcome"] == name), Decimal(0)))
+        worst_raw = min(raw_payouts) if raw_payouts else Decimal(str(worst))
     else:
         states = [{"state": str(l["outcome"]), "payout": l["payout"],
                    "profit_eur": round(l["payout"] - total, 2),
                    "profit_pct": round(100 * (l["payout"] / total - 1), 2) if total > 0 else None} for l in legs_out]
         worst = min(l["payout"] for l in legs_out)
-        worst_raw = min(l["stake"] * l["price"] for l in legs_out)
+        worst_raw = min(Decimal(str(l["stake"])) * Decimal(str(l["price"])) for l in legs_out)
         uncertainty += ["overlap_unverified"]
     profit_pct = round(100 * (worst / total - 1), 2) if total > 0 else None
-    profit_raw_pct = 100 * (worst_raw / total - 1) if total > 0 else None
-    meets = bool(profit_raw_pct is not None and profit_raw_pct >= float(min_profit_pct))
+    floor_money = min(Decimal(str(worst)), worst_raw)
+    total_d = Decimal(str(total))
+    profitable = bool(total > 0 and floor_money > total_d)
+    meets = bool(total > 0 and floor_money >= total_d * (1 + Decimal(str(min_profit_pct)) / 100))
+    full_cent = bool(total > 0 and floor_money >= total_d + Decimal("0.01"))
     constraints: list[str] = []
     if settlement_v:
         constraints.append(f"settlement_{settlement_v}")
@@ -480,7 +486,7 @@ def allocation_presentation(source, total_stake: float | None = None, round_to: 
         constraints += [f"risk:{r}" for r in risks_v]
     if klass_v == PROVISIONAL:
         constraints.append("provisional")
-    guarantee = bool(total > 0 and basis_out != "legs_only" and meets
+    guarantee = bool(full_cent and basis_out != "legs_only" and meets
                      and settlement_v != "incompatible" and klass_v != PROVISIONAL)
     return {"valid": True, "errors": [], "payout_basis": basis_out, "legs": legs_out, "states": states,
             "total_stake": total, "requested_total_stake": total_stake,
@@ -490,7 +496,7 @@ def allocation_presentation(source, total_stake: float | None = None, round_to: 
             "delta_pct": round(profit_pct - theoretical_pct, 2) if profit_pct is not None and theoretical_pct is not None else None,
             "delta_eur": round(worst - theoretical_payout, 2) if theoretical_payout is not None else None,
             "guarantee_safe": guarantee,
-            "profitable": bool(profit_raw_pct is not None and profit_raw_pct > 0),
+            "profitable": profitable,
             "meets_min_profit": meets,
             "rounding_note": note, "constraints": constraints, "uncertainty": uncertainty,
             "settlement": settlement_v, "settlement_basis": basis_v, "klass": klass_v,

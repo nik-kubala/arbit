@@ -130,6 +130,9 @@ flowchart LR
   približne v každom druhom behu aj pri každom obnovení zobrazenia.
   Aktívna karta oddeľuje predbežný výpočet od potvrdených kurzov. ROI vychádza z najnižšej
   výplaty po zaokrúhlení vkladov. „Overiť kurzy“ je určené pre PREMATCH, nie pre históriu.
+  Na odporúčanie vkladu treba zisk aspoň jeden celý cent aj pri najhoršom výsledku
+  a splnený aktívny limit ROI príslušného hľadania, vrátane LIVE. Nulový ani záporný
+  limit z prehry či návratnosti bez zisku neurobí príležitosť.
   Neúspech neposúva čas posledného potvrdenia. Experimentálne profily naďalej fungujú mimo hlavného rozhrania.
 
 ### História príležitostí
@@ -141,6 +144,13 @@ Zmena kurzu alebo vkladu pre konkrétny výber sa archivuje aj pri nezmenenom ce
 Overenie identity zápasu nie je overením publikácie. Kladné rozhodnutie o publikácii sa zaznamenáva až
 za publikačným filtrom Scannera; pri starších záznamoch bez tohto údaja je výsledok neznámy.
 Staré záznamy sa importujú z dostupných dát. Už zmazané alebo nikdy nezaznamenané nálezy nemožno obnoviť.
+Počas jednej epizódy zostáva čas jej začiatku rovnaký aj v staršom pohľade `opps`.
+Neskoro doručená staršia snímka nesmie vrátiť kurz ani zisk späť v žiadnom z oboch pohľadov.
+Uzavretá epizóda je nemenná: neskoršie ceny ani potvrdenia ju nikdy nemenia a jej `last_seen` nikdy
+nepresiahne čas ukončenia. Blokovaná detekcia pred aktívnou epizódou je samostatný terminálny
+predbežný záznam. Pri rovnakom nepretržitom blokovaní sa zápis neopakuje. Zmena dôvodu,
+zisku, predbežného stavu alebo kurzov založí novú epizódu v čase jej detekcie.
+Ak uloženie zlyhá, celá dávka sa vráti späť pred sprístupnením spojenia ďalšiemu vláknu.
 
 Inspector používa `SUREBET_ARB_HISTORY_DB`, inak `arb_history.sqlite3` vo svojom adresári histórie.
 Scanner zapisuje iba pri nastavenej `SUREBET_ARB_HISTORY_DB` a pripojených volaniach `detected` pred
@@ -149,6 +159,8 @@ databázy vrátane súborov SQLite WAL. Pri zlyhaní zápisu Scanner použije `a
 vo svojom pracovnom adresári a pri ďalších skenoch dávky postupne obnoví. Zlyhanie oboch úložísk hlási
 ako `HISTÓRIA NEZAPÍSANÁ`; nemení rozhodnutie o publikácii. Zálohovať treba spoločnú DB aj nerozobratú
 frontu konzistentnou SQLite zálohou, nie kopírovaním samotného hlavného súboru za behu.
+Poškodená dávka zostane vo fronte v tabuľke `quarantine` s pôvodným obsahom a dôvodom; neblokuje
+ďalšie dávky. Pri dočasnej nedostupnosti archívu zostávajú nespracované dávky v `pending`.
 
 ## Kvalita zberu
 

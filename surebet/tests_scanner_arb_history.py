@@ -48,14 +48,233 @@ def run():
             assert snapshots[-1]["state"] == "invalid" and snapshots[-1]["end_kind"] == "ended"
             previous = _decode(con.execute("select latest_data from episodes where since=100").fetchone()[0])
             assert previous["publication_verified"] is False
+            # Uzavretá epizóda 100 je nemenná: neskoršie skeny 102/103 ju nerezapisujú.
+            assert con.execute("select last,ended,seen_count from episodes where since=100").fetchone() == (101., 101., 2)
+            assert [k for (k,) in con.execute("select transitions.kind from transitions join episodes on episodes.id=episode_id where episodes.since=100 order by transitions.id")] == ['appeared', 'invalidated']
             assert con.execute("select best from episodes where since=200").fetchone() == (5.,)
-        assert len(eps)==2 and eps[0][0]==eps[1][0] and eps[0][1:]==(100.,'invalid') and eps[1][1:]==(200.,'invalid'), eps
-        reopened=ArbHistory(str(db), producer='scanner'); reopened.close()
-        with sqlite3.connect(db) as con:
-            assert con.execute("select count(*) from episodes where state='active'").fetchone()==(0,)
+        assert len(eps)==3 and len({e[0] for e in eps})==1 and [e[1:] for e in eps]==[(100.,'invalid'),(102.,'invalid'),(200.,'invalid')], eps
+        counts=[]
+        for _ in range(2):
+            ArbHistory(str(db), producer='scanner').close()
+            with sqlite3.connect(db) as con:
+                counts.append(con.execute('select count(*), sum(seen_count) from episodes').fetchone())
+        assert counts[0]==counts[1] and counts[0][0]==3
     test_queue_restart()
     test_storage_errors()
+    test_closed_immutable_and_rediscovery()
+    test_rejected_preserves_identity()
+    test_final_provisional_preserves_identity()
+    test_detected_dedup_identity_settlement()
+    test_fallback_keys_and_defaults()
+    test_run_inheritance_and_wrapper_failsafe()
 
+
+def _arc_sb(ev, *, key='k', profit=5., verified=False, settlement='unverified', price=2.1, trace=True):
+    def _leg(book, fixture, outcome):
+        q = NS(trace=f'prematch|m|{outcome}' if trace else '', ref=fixture, expires=300)
+        return NS(bookmaker=book, outcome=outcome, quote=q, stake=50., price=price, updated=100.)
+    return NS(key=key, profit_pct=profit, total_stake=100., event=ev, market='h2h',
+              legs=[_leg('F', '1', 'home'), _leg('N', '2', 'away')],
+              identity_verified=verified, klass='provisional', settlement=settlement)
+
+
+def test_closed_immutable_and_rediscovery():
+    import sqlite3
+    from .scanner_arb_history import ScannerHistory
+    from .inspector.arb_history import ArbHistory, _decode
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', datetime.now(timezone.utc))
+    sb = _arc_sb(ev)
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
+        r.detected(False, [], [sb], 100.); r.decided(False, [], [], 101.)          # ep1 rejected
+        sb.profit_pct = 7.                               # zmena ceny/zisku pred bránou
+        r.detected(False, [], [sb], 102.)                # nesmie prepísať ep1; nový výskyt
+        r.decided(False, [], [], 103.)                   # opäť odmietnuté -> ep2 rejected
+        r.detected(False, [], [sb], 200.)                # tretí výskyt, crash pred bránou
+        h.close()
+        with sqlite3.connect(db) as con:
+            rows = con.execute('select since,last,ended,seen_count,profit,best,state from episodes order by since').fetchall()
+            assert rows == [(100., 101., 101., 2, 5., 5., 'invalid'),
+                            (102., 103., 103., 2, 7., 7., 'invalid'),
+                            (200., 200., None, 1, 7., 7., 'active')], rows
+            kinds = [k for (k,) in con.execute('select kind from transitions join episodes on episodes.id=episode_id where episodes.since=100 order by transitions.id')]
+            assert kinds == ['appeared', 'invalidated'], kinds
+            snap = _decode(con.execute('select latest_data from episodes where since=100').fetchone()[0])
+            assert snap['profit'] == 5. and snap['publication_verified'] is False
+        # Reštart so scanner recovery: iba otvorený tretí výskyt sa preruší.
+        h2 = ArbHistory(db, producer='scanner')
+        with sqlite3.connect(db) as con:
+            assert con.execute("select since,state from episodes order by since").fetchall() == [
+                (100., 'invalid'), (102., 'invalid'), (200., 'interrupted')]
+        h2.close()
+
+
+def test_rejected_preserves_identity():
+    import sqlite3
+    from .scanner_arb_history import ScannerHistory
+    from .inspector.arb_history import ArbHistory, _decode
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', datetime.now(timezone.utc))
+    sb = _arc_sb(ev, verified=True, settlement='verified')
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
+        r.detected(False, [sb], [], 100.)                 # confirmed vstup, identity True
+        r.decided(False, [], [], 101.)                    # brána nepotvrdila -> rejected
+        # Odmietnutie mení publication verdikt, nie pozitívny dôkaz identity/settlement.
+        sb.identity_verified = False
+        r.decided(False, [], [sb], 102.)                  # nový výskyt po uzavretí, provisional False
+        h.close()
+        with sqlite3.connect(db) as con:
+            snaps = [_decode(row[0]) for row in con.execute(
+                'select transitions.data from transitions join episodes on episodes.id=episode_id '
+                'where episodes.since=100 order by transitions.id')]
+            assert [(s['identity_verified'], s['identity_provisional'], s['publication_verified'], s['settlement']) for s in snaps] == [
+                (True, False, None, 'verified'), (True, False, False, 'verified')], snaps
+            assert snaps[-1]['state'] == 'invalid' and snaps[-1]['end_kind'] == 'rejected'
+            ep2 = _decode(con.execute('select latest_data from episodes where since=102').fetchone()[0])
+            assert (ep2['identity_verified'], ep2['publication_verified'], ep2['state']) == (False, False, 'active')
+
+
+def test_final_provisional_preserves_identity():
+    # Cross-boundary (FinalEpisodes): detected s overeným priorom, potom decided
+    # vracia provisional bucket s predvoleným identity_verified=False. Fallthrough
+    # nesmie zrušiť pozitívny dôkaz; publication=False a pozorovaný settlement ostávajú.
+    # Súčasne: final-only nový nález bez aktívneho priora identitu nevymýšľa.
+    import sqlite3
+    from .scanner_arb_history import ScannerHistory
+    from .inspector.arb_history import ArbHistory, _decode
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', datetime.now(timezone.utc))
+    sb = _arc_sb(ev, verified=True, settlement='unverified')
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
+        r.detected(False, [], [sb], 100.)                 # identity True (nezmenený nález)
+        sb.identity_verified = False                      # default v provisional buckete
+        sb.settlement = 'incompatible'                    # skutočne pozorovaný settlement
+        r.decided(False, [], [sb], 101.)                  # provisional -> publication False
+        other = _arc_sb(ev, key='other', verified=False); other.legs[0].quote.ref = '9'   # iný fixture = iná identita
+        r.decided(False, [], [other], 102.)               # final-only bez priora: False, žiadny dôkaz navyše
+        h.close()
+        with sqlite3.connect(db) as con:
+            snaps = [_decode(row[0]) for row in con.execute(
+                'select transitions.data from transitions join episodes on episodes.id=episode_id '
+                'where episodes.since=100 order by transitions.id')]
+            assert [(s['identity_verified'], s['identity_provisional'], s['publication_verified'], s['settlement']) for s in snaps] == [
+                (True, False, None, 'unverified'), (True, False, False, 'incompatible'), (True, False, False, 'incompatible')], snaps
+            ep_other = _decode(con.execute('select latest_data from episodes where since=102').fetchone()[0])
+            assert (ep_other['identity_verified'], ep_other['publication_verified']) == (False, False)
+
+def test_detected_dedup_identity_settlement():
+    import sqlite3
+    from .scanner_arb_history import ScannerHistory
+    from .inspector.arb_history import ArbHistory, _decode
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', datetime.now(timezone.utc))
+    sb = _arc_sb(ev, verified=True)
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
+        r.detected(False, [sb], [], 100.)                 # identity True
+        r.detected(False, [], [sb], 101.)                 # nezmenené ceny, identita True -> dedup
+        sb.identity_verified = False
+        r.detected(False, [], [sb], 102.)                 # pre-filter False = wildcard, dedup
+        sb.settlement = 'verified'
+        r.detected(False, [], [sb], 103.)                 # iba settlement zmena -> snapshot, identity dedená True
+        sb.identity_verified = True
+        r.detected(False, [], [sb], 104.)                 # už bez zmeny -> dedup
+        r.decided(False, [sb], [], 105.)
+        h.close()
+        with sqlite3.connect(db) as con:
+            snaps = [_decode(row[0]) for row in con.execute(
+                'select transitions.data from transitions join episodes on episodes.id=episode_id '
+                'where episodes.since=100 order by transitions.id')]
+            assert [(s['identity_verified'], s['settlement']) for s in snaps] == [
+                (True, 'unverified'), (True, 'verified'), (True, 'verified')], snaps
+            assert con.execute('select seen_count from episodes where since=100').fetchone() == (3,)
+
+
+def test_fallback_keys_and_defaults():
+    import sqlite3
+    from .scanner_arb_history import ScannerHistory, _row
+    from .inspector.arb_history import ArbHistory, group_key
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', None)        # LIVE bez času štartu
+    empty = _arc_sb(ev, key='empty'); empty.legs = []
+    assert _row(empty)['event']['start'] is None
+    partial = _arc_sb(ev, key='partial', trace=False)       # nohy bez natívnych polí
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
+        r.detected(False, [], [empty, partial], 100.)
+        r.detected(False, [], [NS(key='empty2', profit_pct=5., total_stake=100., event=ev, market='h2h',
+                                  legs=[], identity_verified=False, klass='provisional',
+                                  settlement='unverified')], 101.)
+        h.close()
+        with sqlite3.connect(db) as con:
+            keys = [row[0] for row in con.execute('select key from episodes order by since')]
+            assert keys == ['empty', 'partial', 'empty2'], keys
+            for k in keys:
+                assert not k.startswith('["fallback"'), k
+            gks = [row[0] for row in con.execute('select group_key from episodes order by since')]
+            assert gks[0] == group_key(_row(empty)) and gks[1] == group_key(_row(partial)), gks
+
+
+def test_run_inheritance_and_wrapper_failsafe():
+    import logging
+    from .scanner_arb_history import ScannerHistory, HistorySink, detected as mdetected, decided as mdecided
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', datetime.now(timezone.utc))
+    with tempfile.TemporaryDirectory() as d:
+        sink = HistorySink(str(Path(d)/'h.db'), str(Path(d)/'p.db'), 'run-x')
+        assert ScannerHistory(sink).run == 'run-x'                    # #5 inherit
+        try:
+            ScannerHistory(sink, run='other')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('mismatch run musí byť ValueError')
+        assert ScannerHistory(sink, run='run-x').run == 'run-x'
+        sink.close()
+    # #4: modulové wrappery izolujú chyby vstupu aj zlyhanie recordera.
+    import surebet.scanner_arb_history as mod
+    class Boom:
+        def detected(self, *a): raise RuntimeError('boom')
+        def decided(self, *a): raise RuntimeError('boom')
+    old = mod._instance; mod._instance = Boom()
+    try:
+        with _capture_logs() as logs:
+            mdetected(False, [], []); mdecided(False, [], [])
+        assert len(logs) == 2 and all('HISTÓRIA NEZAPÍSANÁ' in m for m in logs), logs
+    finally:
+        mod._instance = old
+    bad = _arc_sb(ev); bad.event = None
+    # Chyba vstupu vnútri _apply sa propaguje; izoluje ju modulový wrapper (vyššie Boom).
+    from .inspector.arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as d:
+        h = ArbHistory(str(Path(d)/'h.db'), producer='scanner'); r = ScannerHistory(h)
+        try:
+            r.detected(False, [], [bad], 100.)
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError('_apply smie chybu vstupu propagovať vnútri; izoluje ju wrapper')
+        h.close()
+
+
+class _capture_logs:
+    def __enter__(self):
+        import logging as _lg
+        self.msgs = []
+        class H(_lg.Handler):
+            def emit(self, record): self_ref.msgs.append(record.getMessage())
+        self_ref = self
+        self.handler = H(level=_lg.WARNING)
+        _lg.getLogger('surebet.scanner_arb_history').addHandler(self.handler)
+        _lg.getLogger('surebet.scanner_arb_history').setLevel(_lg.WARNING)
+        return self.msgs
+    def __exit__(self, *a):
+        import logging as _lg
+        _lg.getLogger('surebet.scanner_arb_history').removeHandler(self.handler)
+        return False
 
 def test_storage_errors():
     import sqlite3

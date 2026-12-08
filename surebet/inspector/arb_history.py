@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
 import os
 import shutil
 import sqlite3
@@ -101,6 +102,8 @@ def _fingerprint(rec: dict) -> str:
                     [leg.get("price"), leg.get("stake")])
     payload = {"legs": sorted(legs, key=lambda x: json.dumps(x, default=str)),
                "alloc": rec.get("allocation")}
+    if rec.get("settlement") is not None or rec.get("settlement_status") is not None:
+        payload["settlement"] = [rec.get("settlement"), rec.get("settlement_status")]
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
@@ -126,11 +129,19 @@ _END_EXPIRED = {"identity_expired", "quote_stale", "native_stale", "started", "q
 _END_ENDED = {"native_unavailable"}
 
 
+def _interrupted_rec(rec: dict, last, reason: str) -> dict:
+    """Kanonická interrupted projekcia: bez zvyškov end_kind/end_cause/cause, invalid_at = last."""
+    return {**{k: v for k, v in rec.items() if k not in ("end_kind", "end_cause", "cause")},
+            "state": "interrupted", "invalid_at": last, "reason": reason}
+
 def _end_kind(rec: dict) -> tuple[str | None, str | None]:
     """(end_kind, end_cause) zo STABILNEJ príčiny producenta; nikdy zo slovenského `reason`.
-    Priorita: explicitné `end_kind` > mapovanie `end_cause`/`cause` > 'ended' (disappeared/close)."""
+    Priorita: explicitné `end_kind` > mapovanie `end_cause`/`cause` > 'ended' (disappeared/close).
+    `interrupted` nikdy neniesie end_kind/cause (aj so zvyškovými poľami z aktívneho záznamu)."""
     if (rec.get("state") or "active") == "active":
         return None, None          # aktívne záznamy nenesú end_kind/cause (inak padá dedup)
+    if rec.get("state") == "interrupted":
+        return None, None
     cause = rec.get("end_cause") or rec.get("cause")
     explicit = rec.get("end_kind")
     if explicit in END_KINDS:
@@ -142,8 +153,6 @@ def _end_kind(rec: dict) -> tuple[str | None, str | None]:
         if c in _END_ENDED:
             return "ended", c
         return "rejected", c
-    if rec.get("state") == "interrupted":
-        return None, None
     if rec.get("state") and rec.get("state") != "active":
         return "ended", None
     return None, None
@@ -234,6 +243,9 @@ CREATE INDEX IF NOT EXISTS transitions_episode_at ON transitions (episode_id, at
 CREATE INDEX IF NOT EXISTS transitions_group_at ON transitions (group_key, at);
 CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS history_replays (batch_id TEXT PRIMARY KEY, applied_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS episode_aliases (producer TEXT NOT NULL, lane TEXT NOT NULL, run TEXT NOT NULL,
+                                            key TEXT NOT NULL, alias_since REAL NOT NULL, episode_id INTEGER NOT NULL,
+                                            PRIMARY KEY (producer, lane, run, key, alias_since));
 """
 
 
@@ -248,93 +260,243 @@ class ArbHistory:
         self.path, self.retain_days, self.retain_mb, self.min_free_mb = path, retain_days, retain_mb, min_free_mb
         self.producer = producer or "inspector"
         self._clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._txn_depth = 0          # hĺbka vnorenia _transaction() na tomto vlákne (RLock drží len vlastník)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=timeout)
-        self._con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
-        self._con.execute("PRAGMA synchronous=NORMAL")
-        try:                          # pod cudzím BUSY init nesmie spadnúť; WAL je perzistentný po prvom nastavení
-            self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor
-            self._con.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError:
-            pass
-        self._con.executescript(_SCHEMA)
-        self._con.executescript(_SCHEMA2)
-        def _alter(table: str, col: str, typ: str) -> None:
-            have = {r[1] for r in self._con.execute(f"PRAGMA table_info({table})").fetchall()}
-            if col in have:
-                return
-            try:
-                self._con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
-            except sqlite3.OperationalError as e:
-                if "duplicate column" not in str(e).lower():
-                    raise                          # súbežná inštancia stihla ALTER pred nami
-        for col in ("first_summary", "latest_summary"):
-            _alter("episodes", col, "BLOB")
-        for col in ("end_kind", "end_cause"):
-            _alter("episodes", col, "TEXT")
-            _alter("transitions", col, "TEXT")
-        _alter("episodes", "fingerprint", "TEXT")
-        _alter("transitions", "fingerprint", "TEXT")
-        _alter("episodes", "publication_verified", "INTEGER")
-        _alter("episodes", "identity_verified", "INTEGER")
-        _alter("transitions", "publication_verified", "INTEGER")
-        _alter("transitions", "identity_verified", "INTEGER")
-        self._con.execute("CREATE INDEX IF NOT EXISTS episodes_end_kind_last ON episodes (end_kind, last)")
-        self._backfill_summaries()
-        self._pruned = 0.0
-        self.written = self.skipped = self.errors = 0
-        self.last_error: str | None = None
-        self.disk_paused = False
-        self.cleared: dict[str, float] = {}
-        self._closed = False
-        self._recovered = False
-        if not defer_recovery:
-            self._finish_interrupted()
-
-    def _backfill_summaries(self) -> None:
-        """Staršie epizódy po ALTER majú summary/end_kind NULL: doplní z first/latest_data (raz, lacno)."""
         try:
-            with self._lock:
-                self._con.execute("BEGIN IMMEDIATE")
-                rows = self._con.execute(
-                    "SELECT id, first_data, latest_data, state FROM episodes"
-                    " WHERE first_summary IS NULL OR latest_summary IS NULL"
-                    " OR (state = 'invalid' AND end_kind IS NULL) OR fingerprint IS NULL"
-                    " OR (identity_verified IS NULL AND state != 'interrupted')").fetchall()
-                for eid, first_blob, latest_blob, state in rows:
+            self._con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+            self._con.execute("PRAGMA synchronous=NORMAL")
+            try:                      # pod cudzím BUSY init nesmie spadnúť; WAL je perzistentný po prvom nastavení
+                self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor
+                self._con.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass
+            self._con.executescript(_SCHEMA)
+            self._con.executescript(_SCHEMA2)
+            def _alter(table: str, col: str, typ: str) -> bool:
+                have = {r[1] for r in self._con.execute(f"PRAGMA table_info({table})").fetchall()}
+                if col in have:
+                    return False
+                try:
+                    self._con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise          # súbežná inštancia stihla ALTER pred nami
+                    return False       # stihla to druhá inštancia: nič nové sme nepridali
+                return True
+            added = []
+            for col in ("first_summary", "latest_summary"):
+                added.append(_alter("episodes", col, "BLOB"))
+            for col in ("end_kind", "end_cause"):
+                added.append(_alter("episodes", col, "TEXT"))
+                added.append(_alter("transitions", col, "TEXT"))
+            added.append(_alter("episodes", "fingerprint", "TEXT"))
+            added.append(_alter("transitions", "fingerprint", "TEXT"))
+            added.append(_alter("episodes", "publication_verified", "INTEGER"))
+            added.append(_alter("episodes", "identity_verified", "INTEGER"))
+            added.append(_alter("transitions", "publication_verified", "INTEGER"))
+            added.append(_alter("transitions", "identity_verified", "INTEGER"))
+            self._con.execute("CREATE INDEX IF NOT EXISTS episodes_end_kind_last ON episodes (end_kind, last)")
+            self._backfill_summaries(added)
+            self._pruned = 0.0
+            self.written = self.skipped = self.errors = 0
+            self.last_error: str | None = None
+            self.disk_paused = False
+            self.cleared: dict[str, float] = {}
+            self._closed = False
+            self._recovered = False
+            if not defer_recovery:
+                self._finish_interrupted()
+        except BaseException:
+            self._con.close()          # zlyhaný init nesmie nechať otvorené spojenie
+            raise
+
+    @contextmanager
+    def _transaction(self, *, immediate: bool = True):
+        """Jediná transakčná hranica: zámok + BEGIN..COMMIT, rollback pri akejkoľvek výnimke
+        (aj nesql) ešte pod zámkom — druhý thread nikdy nevstúpi do otvorenej transakcie.
+        Vnorenie na tom istom vlákne sa pripojí k vonkajšej (bez vlastného BEGIN/COMMIT);
+        vonkajšia rozhoduje. `immediate=False` = odložený BEGIN pre čítacie snapshoty."""
+        with self._lock:
+            if self._txn_depth:
+                self._txn_depth += 1
+                try:
+                    yield
+                finally:
+                    self._txn_depth -= 1
+                return
+            self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            self._txn_depth = 1
+            try:
+                yield
+                self._con.execute("COMMIT")
+            except BaseException:
+                self._txn_depth = 0
+                if self._con.in_transaction:
+                    try:
+                        self._con.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
+            self._txn_depth = 0
+    def _backfill_summaries(self, added: list[bool] | None = None) -> None:
+        """Staršie epizódy po ALTER majú summary/end_kind NULL: doplní z first/latest_data (raz, lacno).
+        Marker `backfill_v1` v history_meta: aktuálna DB bez diery preskočí BEGIN IMMEDIATE aj
+        skeny (init pod cudzím writer lockom nezlyhá); stĺpec pridaný týmto initom (`added`) alebo
+        NULL diera = pending. Dopĺňa aj transitions end_kind/end_cause/publication_verified +
+        fingerprint, interrupted identity/publication, best sentinel (-1e9) z dôkazov a reconcile
+        divergentných opps riadkov (a59e858) na kanonickú epizódu."""
+        def _pending() -> bool:
+            if any(added or ()):
+                return True          # tento init pridal stĺpce (alebo downgrade ich dropol)
+            # Marker + žiadny nový stĺpec = aktuálna schéma: BEZ skenov von (inak by
+            # nede kódovateľné riadky s legitímnym NULL nútili write tx pri každom inite).
+            return not self._con.execute(
+                "SELECT 1 FROM history_meta WHERE key = 'backfill_v1'").fetchone()
+
+        if not _pending():
+            return
+        with self._transaction():
+            def _chunks(sql: str, key_col: str):
+                # keyset po PK: trvalý archív nikdy celý v RAM, len jeden chunk blobov
+                last_id = 0
+                while True:
+                    cur = self._con.execute(
+                        f"SELECT * FROM ({sql}) WHERE {key_col} > ? ORDER BY {key_col} LIMIT 500", (last_id,))
+                    rows = cur.fetchall()
+                    if not rows:
+                        return
+                    yield rows
+                    last_id = rows[-1][0] if key_col == "id" else None
+            repair_ids: set[int] = set()
+            for rows in _chunks(
+                    "SELECT id, first_data, latest_data, state, best FROM episodes", "id"):
+                for eid, first_blob, latest_blob, state, best in rows:
                     first = _safe_decode(first_blob)
                     latest = _safe_decode(latest_blob)
-                    ek, ec = _end_kind(latest or first)
-                    self._con.execute(
-                        "UPDATE episodes SET first_summary = ?, latest_summary = ?,"
-                        " end_kind = COALESCE(end_kind, ?), end_cause = COALESCE(end_cause, ?),"
-                        " fingerprint = COALESCE(fingerprint, ?),"
-                        " identity_verified = COALESCE(identity_verified, ?),"
-                        " publication_verified = COALESCE(publication_verified, ?) WHERE id = ?",
-                        (_blob(_list_summary(first)), _blob(_list_summary(latest)), ek, ec,
-                         _fingerprint(latest or first),
-                         (None if (latest or first) == {} else
-                          (1 if (latest or first).get("identity_verified") else 0)),
-                         (1 if _pub_verified(latest or first) is True else
-                          0 if _pub_verified(latest or first) is False else None), eid))
-                # transitions: identity z existujúceho `verified` stĺpca; fingerprint zo snapshotu.
-                # Bez snapshotu (data nemožno dekódovať) ostáva fingerprint NULL = neznáme, nikdy vymyslený.
-                self._con.execute(
-                    "UPDATE transitions SET identity_verified = verified WHERE identity_verified IS NULL")
-                for tid, data in self._con.execute(
-                        "SELECT id, data FROM transitions WHERE fingerprint IS NULL").fetchall():
+                    src = latest or first
+                    if best == -1e9:
+                        vals = [v for v in (src.get("best_profit"), src.get("profit"),
+                                            first.get("best_profit"), first.get("profit")) if v is not None]
+                        vals += [r[0] for r in self._con.execute(
+                            "SELECT MAX(profit) FROM transitions WHERE episode_id = ?", (eid,)).fetchall()
+                            if r[0] is not None]
+                        best_new = max(vals) if vals else None
+                    else:
+                        best_new = best
+                    if latest:
+                        ek, ec = _end_kind(src)
+                        self._con.execute(
+                            "UPDATE episodes SET first_summary = COALESCE(first_summary, ?),"
+                            " latest_summary = COALESCE(latest_summary, ?),"
+                            " end_kind = COALESCE(end_kind, ?), end_cause = COALESCE(end_cause, ?),"
+                            " fingerprint = ?,"
+                            " identity_verified = COALESCE(identity_verified, ?),"
+                            " publication_verified = COALESCE(publication_verified, ?),"
+                            " best = ? WHERE id = ?",
+                            (_blob(_list_summary(first)), _blob(_list_summary(latest)), ek, ec,
+                             _fingerprint(src),
+                             (1 if src.get("identity_verified") else 0),
+                             (1 if _pub_verified(src) is True else
+                              0 if _pub_verified(src) is False else None), best_new, eid))
+                    else:
+                        self._con.execute(
+                            "UPDATE episodes SET first_summary = COALESCE(first_summary, ?),"
+                            " latest_summary = COALESCE(latest_summary, ?), best = ? WHERE id = ?",
+                            (_blob(_list_summary(first)), _blob(_list_summary(latest)), best_new, eid))
+                    repair_ids.add(eid)
+            # transitions: identity z existujúceho `verified` stĺpca (pre všetky riadky);
+            # end_kind/end_cause/publication zo snapshotu len tam, kde chýbajú; fingerprint
+            # sa pri jednorazovej migrácii prepočítava vždy z dekódovateľného snapshotu.
+            # Bez snapshotu (nede kódovateľné) ostáva existujúci fingerprint nedotknutý.
+            self._con.execute(
+                "UPDATE transitions SET identity_verified = verified WHERE identity_verified IS NULL")
+            for rows in _chunks(
+                    "SELECT id, data FROM transitions", "id"):
+                for tid, data in rows:
                     rec_t = _safe_decode(data)
-                    if rec_t:
-                        self._con.execute("UPDATE transitions SET fingerprint = ? WHERE id = ?",
-                                          (_fingerprint(rec_t), tid))
-                self._con.execute("COMMIT")
-        except sqlite3.Error:
-            try:
-                self._con.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise                      # otvorenie nesmie ticho preskočiť migráciu
+                    if not rec_t:
+                        continue
+                    ek, ec = _end_kind(rec_t)
+                    pv = _pub_verified(rec_t)
+                    self._con.execute(
+                        "UPDATE transitions SET end_kind = COALESCE(end_kind, ?),"
+                        " end_cause = COALESCE(end_cause, ?), fingerprint = ?,"
+                        " publication_verified = COALESCE(publication_verified, ?) WHERE id = ?",
+                        (ek, ec, _fingerprint(rec_t),
+                         (1 if pv is True else 0 if pv is False else None), tid))
+            # opps best sentinel (legacy rows bez epizódy): dôkaz len z vlastného blobu.
+            cur = self._con.execute(
+                "SELECT lane, run, key, since, data FROM opps WHERE best = -1e9 ORDER BY lane, run, key, since")
+            while True:
+                rows = cur.fetchmany(500)
+                if not rows:
+                    break
+                for lane, run, key, since, data in rows:
+                    rec_o = _safe_decode(data)
+                    vals = [v for v in (rec_o.get("best_profit"), rec_o.get("profit")) if v is not None]
+                    self._con.execute(
+                        "UPDATE opps SET best = ? WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                        (max(vals) if vals else None, lane, run, key, since))
+            # Reconcile divergentných opps riadkov (a59e858 since-shift/regress): epizóda
+            # je kanonická; opps projection sa zosynchronizuje na jej stĺpce + kanonický
+            # latest blob (active_since = ep.since). Pokryté = [opps.since, opps.last]
+            # ⊆ [ep.since, ep.last]; čiastočne pokrývajúce riadky a legacy bez epizódy
+            # ostávajú nedotknuté. Diagnostic zachovávame z pokrytého riadku.
+            for rows in _chunks(
+                    "SELECT id, producer, lane, run, key, since, last, ended, state, profit, best,"
+                    " reason, latest_data, identity_verified FROM episodes", "id"):
+                for (epid, prod, lane, run, key, esince, elast, eended, estate, eprofit, ebest,
+                     ereason, eblob, ev) in rows:
+                    diag_kept = 0
+                    for osince, olast, odiag in self._con.execute(
+                            "SELECT since, last, diagnostic FROM opps WHERE lane = ? AND run = ? AND key = ?",
+                            (lane, run, key)).fetchall():
+                        if not (esince <= osince and olast <= elast):
+                            continue                  # mimo okna: cudzia/legacy história
+                        if self._con.execute(
+                                "SELECT 1 FROM episodes WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
+                                " AND since = ? AND id != ?", (prod, lane, run, key, osince, epid)).fetchone():
+                            continue                  # kanonický riadok inej epizódy: nedotýkať sa
+                        diag_kept = odiag or diag_kept
+                        if osince != esince:
+                            self._con.execute(
+                                "DELETE FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                                (lane, run, key, osince))
+                    newest = _safe_decode(eblob)
+                    if newest and newest.get("active_since") != esince:
+                        newest["active_since"] = esince
+                        eblob = _blob(newest)
+                        self._con.execute("UPDATE episodes SET latest_data = ? WHERE id = ?", (eblob, epid))
+                    canon = self._con.execute(
+                        "SELECT diagnostic FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                        (lane, run, key, esince)).fetchone()
+                    if canon:
+                        if newest:
+                            self._con.execute(
+                                "UPDATE opps SET last = ?, ended = ?, state = ?, profit = ?, best = ?,"
+                                " reason = ?, verified = COALESCE(?, verified), diagnostic = ?, data = ?"
+                                " WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                                (elast, eended, estate, eprofit, ebest, ereason,
+                                 None if ev is None else int(bool(ev)), canon[0] or diag_kept, eblob,
+                                 lane, run, key, esince))
+                        else:
+                            self._con.execute(
+                                "UPDATE opps SET last = ?, ended = ?, state = ?, profit = ?, best = ?,"
+                                " reason = ?, verified = COALESCE(?, verified), diagnostic = ?"
+                                " WHERE lane = ? AND run = ? AND key = ? AND since = ?",
+                                (elast, eended, estate, eprofit, ebest, ereason,
+                                 None if ev is None else int(bool(ev)), canon[0] or diag_kept,
+                                 lane, run, key, esince))
+                    elif prod in ("inspector", "scanner") and newest:
+                        self._con.execute(
+                            "INSERT INTO opps (lane, run, key, since, last, ended, state, verified,"
+                            " diagnostic, profit, best, reason, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (lane, run, key, esince, elast, eended, estate,
+                             0 if ev is None else int(bool(ev)), diag_kept, eprofit, ebest, ereason, eblob))
+            self._con.execute(
+                "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v1', '1')")
 
     def _lanes(self) -> tuple[str, ...]:
         if self.producer == "scanner":
@@ -354,8 +516,7 @@ class ArbHistory:
         reason = _REASONS.get(self.producer, f"Producent {self.producer} sa reštartoval počas aktívneho výskytu")
         ph = ",".join("?" * len(lanes))
         try:
-            with self._lock:
-                self._con.execute("BEGIN IMMEDIATE")
+            with self._transaction():
                 repaired: dict[tuple, bytes] = {}
                 sweep_key = f"json_repaired:{self.producer}"   # per-producer: scanner sweep nesmie umlčať inspector
                 sweep = not self._con.execute(
@@ -392,10 +553,12 @@ class ArbHistory:
                     elif rec.get("state") != state:
                         changed = True
                     if changed or rec.get("state") != new_state:
-                        rec["state"] = new_state
-                        rec["invalid_at"] = new_ended
-                        if new_reason:
-                            rec["reason"] = new_reason
+                        if new_state == "interrupted":
+                            rec = _interrupted_rec(rec, new_ended, new_reason or reason)
+                        else:
+                            rec = {**rec, "state": new_state, "invalid_at": new_ended}
+                            if new_reason:
+                                rec["reason"] = new_reason
                         blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
                                                          default=str).encode(), LEVEL)
                         self._con.execute(
@@ -403,23 +566,24 @@ class ArbHistory:
                             "WHERE lane = ? AND run = ? AND key = ? AND since = ?",
                             (new_state, new_ended, new_reason, blob, lane, run_id, key, since))
                         repaired[(lane, run_id, key, since)] = blob
-                for (eid, lane, run_id, key, since, last, latest_blob) in self._con.execute(
-                        "SELECT id, lane, run, key, since, last, latest_data FROM episodes "
+                for (eid, lane, run_id, key, since, last, ep_gk, latest_blob) in self._con.execute(
+                        "SELECT id, lane, run, key, since, last, group_key, latest_data FROM episodes "
                         "WHERE producer = ? AND state = 'active'", (self.producer,)).fetchall():
                     blob = repaired.get((lane, run_id, key, since))
                     if blob is None:
-                        rec = _safe_decode(latest_blob)
-                        rec.update(state="interrupted", invalid_at=last, reason=reason)
+                        rec = _interrupted_rec(_safe_decode(latest_blob), last, reason)
                         blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
                                                          default=str).encode(), LEVEL)
                     else:
-                        rec = _safe_decode(blob)
+                        rec = _interrupted_rec(_safe_decode(blob), last, reason)
+                        blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
+                                                         default=str).encode(), LEVEL)
                     m = _meaningful(rec)
                     self._con.execute(
-                        "UPDATE episodes SET state = 'interrupted', ended = ?, reason = ?, latest_data = ?,"
+                        "UPDATE episodes SET state = 'interrupted', ended = ?, invalid_at = ?, reason = ?, latest_data = ?,"
                         " latest_summary = ?, end_kind = NULL, end_cause = NULL,"
                         " publication_verified = ?, identity_verified = ? WHERE id = ?",
-                        (last, reason, blob, _blob(_list_summary(rec)),
+                        (last, last, reason, blob, _blob(_list_summary(rec)),
                          (None if _pub_verified(rec) is None else int(_pub_verified(rec))),
                          int(bool(rec.get("identity_verified"))), eid))
                     self._con.execute(
@@ -427,21 +591,15 @@ class ArbHistory:
                         " profit, reason, censored, verified, provisional, reval_status, reval_profit, reval_at,"
                         " end_kind, end_cause, fingerprint, publication_verified, identity_verified, data)"
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (eid, self.producer, lane, group_key(rec), key, last, "interrupted", m[0], m[1], m[2],
+                        (eid, self.producer, lane, ep_gk, key, last, "interrupted", m[0], m[1], m[2],
                          int(m[3]), int(m[4]), int(m[5]), m[6], m[7], m[8], None, None, m[11],
                          (None if m[12] is None else int(m[12])), int(m[4]), blob))
                 self._import_legacy()
-                self._con.execute("COMMIT")
             self._recovered = True        # až po COMMITe; BUSY predtým = retry na tom istom objekte
         except sqlite3.Error as e:
             self.last_error = str(e)
             self.errors += 1
             log.exception("Oprava prerušenej histórie arbitráže zlyhala")
-            with self._lock:
-                try:
-                    self._con.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
             raise
 
     def _import_legacy(self) -> None:
@@ -508,9 +666,7 @@ class ArbHistory:
         (rollback, nič sa ticho nezahodí). Pod rezervou disku vráti False a počíta `skipped`."""
         if producer != self.producer:
             raise ValueError(f"ArbHistory je viazaná na producenta {self.producer!r}, nie {producer!r}")
-        before = self.skipped
-        self.write([(lane, run, rec, meta or _EMPTY_META)])
-        return self.skipped == before
+        return self.write([(lane, run, rec, meta or _EMPTY_META)])
 
     def write(self, rows: list[tuple[str, str, dict, dict]], *, batch_id: str | None = None) -> bool:
         """rows = (dráha, beh, záznam príležitosti, meta) – meta: profil, revízie, vstup (všetko voliteľné).
@@ -525,7 +681,7 @@ class ArbHistory:
             if self.producer == "scanner":
                 raise OSError("disk_paused: história scanneru nedá zapísať, dávka patrí do spoolu")
             return False
-        data, items = [], []
+        items = []
         for lane, run, rec, meta in rows:
             meta = meta or _EMPTY_META
             profile = meta.get("profile") or {}
@@ -537,65 +693,104 @@ class ArbHistory:
             if state != "active":
                 last = max(last, rec.get("invalid_at") or 0.0)   # invalidation nesmie mať starší čas než koniec
             profit = _profit(rec)
+            best_cand = rec.get("best_profit") if rec.get("best_profit") is not None else profit
             blob = zlib.compress(json.dumps(
                 {**rec, "score": rating.get("score"), "meta": meta}, ensure_ascii=False,
                 separators=(",", ":"), default=str).encode(), LEVEL)
-            data.append((lane, run, rec["key"], since, last,
-                         rec.get("invalid_at") if state != "active" else None, state, profile.get("name"),
-                         profile.get("version"), profile.get("digest"), meta.get("config_revision"), inp.get("seq"),
-                         inp.get("digest"), int(bool(rec.get("identity_verified"))),
-                         int(bool(rec.get("identity_provisional"))), profit, rec.get("best_profit"),
-                         rec.get("reason"), blob))
-            items.append((lane, run, rec, since, last, state, profit, blob))
+            items.append((lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand, blob))
+        applied = 0
         try:
-            with self._lock:
-                self._con.execute("BEGIN IMMEDIATE")
+            with self._transaction():
                 if batch_id is not None:
                     if self._con.execute("SELECT 1 FROM history_replays WHERE batch_id = ?",
                                          (batch_id,)).fetchone():
-                        self._con.execute("COMMIT")
                         return False
                     self._con.execute("INSERT INTO history_replays (batch_id, applied_at) VALUES (?, ?)",
                                       (batch_id, self._clock()))
-                self._con.executemany(
-                    "INSERT INTO opps (lane, run, key, since, last, ended, state, profile, profile_version,"
-                    " profile_digest, config_revision, input_seq, input_digest, verified, diagnostic, profit, best,"
-                    " reason, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                    " ON CONFLICT (lane, run, key, since) DO UPDATE SET last=excluded.last, ended=excluded.ended,"
-                    " state=excluded.state, input_seq=excluded.input_seq, input_digest=excluded.input_digest,"
-                    " verified=excluded.verified, profit=excluded.profit, best=excluded.best,"
-                    " reason=excluded.reason, data=excluded.data", data)
-                for lane, run, rec, since, last, state, profit, blob in items:
-                    self._upsert_episode(lane, run, rec, since, last, state, profit, blob)
-                self._con.execute("COMMIT")
-            self.written += len(data)
+                data = []
+                for lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand, blob in items:
+                    target = self._resolve_episode(lane, run, rec["key"], since, last)
+                    if target is not None and target[4] != "active":
+                        continue      # uzavretý cieľ je nemenný: žiadne neskoršie ceny ani posteriorné potvrdenie
+                    if target is not None and last < target[2]:
+                        continue      # oneskorené/replay: ani opps, ani epizóda sa nesmie regresovať
+                    if target is None and since > last:
+                        continue      # malformed: since po last bez adoptovateľného cieľa nemôže začať epizódu
+                    ep_best = target[3] if target is not None else None
+                    best = best_cand if ep_best is None else (
+                        best_cand if best_cand is not None and best_cand > ep_best else ep_best)
+                    source_since = since
+                    if target is not None and target[1] != since:
+                        since = target[1]     # kanonický since adoptovanej epizódy na oboch projekciách
+                        self._con.execute(
+                            "INSERT OR IGNORE INTO episode_aliases (producer, lane, run, key, alias_since, episode_id)"
+                            " VALUES (?, ?, ?, ?, ?, ?)",
+                            (self.producer, lane, run, rec["key"], source_since, target[0]))
+                    rec = {**rec, "active_since": since, "first_seen": since, "best_profit": best}
+                    blob = _blob({**rec, "score": (rec.get("match_confidence") or {}).get("score"),
+                                  "meta": meta})
+                    self._upsert_episode(lane, run, rec, since, last, state, profit, blob, best,
+                                         target)
+                    data.append((lane, run, rec["key"], since, last,
+                                 rec.get("invalid_at") if state != "active" else None, state, profile.get("name"),
+                                 profile.get("version"), profile.get("digest"), meta.get("config_revision"),
+                                 inp.get("seq"), inp.get("digest"), int(bool(rec.get("identity_verified"))),
+                                 int(bool(rec.get("identity_provisional"))), profit, best,
+                                 rec.get("reason"), blob))
+                applied = len(data)
+                if data:
+                    self._con.executemany(
+                        "INSERT INTO opps (lane, run, key, since, last, ended, state, profile, profile_version,"
+                        " profile_digest, config_revision, input_seq, input_digest, verified, diagnostic, profit, best,"
+                        " reason, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT (lane, run, key, since) DO UPDATE SET last=excluded.last, ended=excluded.ended,"
+                        " state=excluded.state, input_seq=excluded.input_seq, input_digest=excluded.input_digest,"
+                        " verified=excluded.verified, profit=excluded.profit, best=excluded.best,"
+                        " reason=excluded.reason, data=excluded.data WHERE excluded.last >= opps.last", data)
+            self.written += applied
             self.last_error = None
+            if applied:
+                self.prune()
             return True
         except sqlite3.Error as e:
             self.errors += 1
-            self.skipped += len(data)
+            self.skipped += len(items)
             self.last_error = str(e)
             log.exception("História arbitráže sa nezapísala")
-            with self._lock:
-                try:
-                    self._con.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
             raise
-        self.prune()
+
+    def _resolve_episode(self, lane: str, run: str, key: str, since: float, last: float):
+        """Cieľ (id, since, last, best, state): presný riadok; explicitný alias pozorovaný pri adopcii;
+        uzavretá epizóda, ktorej interval [since,last] obsahuje prichádzajúci `since`; inak otvorená na adopciu.
+        Uzavretý cieľ write() úplne ignoruje — nový výskyt vzniká až z vlastného nového since."""
+        base = "SELECT id, since, last, best, state FROM episodes WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
+        row = self._con.execute(base + " AND since = ?",
+                                (self.producer, lane, run, key, since)).fetchone()
+        if row is not None:
+            return row
+        alias = self._con.execute(
+            "SELECT episode_id FROM episode_aliases WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
+            " AND alias_since = ?", (self.producer, lane, run, key, since)).fetchone()
+        if alias is not None:
+            row = self._con.execute(base + " AND id = ?",
+                                    (self.producer, lane, run, key, alias[0])).fetchone()
+            if row is not None:
+                return row
+        row = self._con.execute(
+            base + " AND state != 'active' AND ? < last AND ? > since ORDER BY last DESC, id DESC LIMIT 1",
+            (self.producer, lane, run, key, since, last)).fetchone()
+        if row is not None:
+            return row
+        return self._con.execute(
+            base + " AND state = 'active' ORDER BY since DESC LIMIT 1",
+            (self.producer, lane, run, key)).fetchone()
 
     def _upsert_episode(self, lane: str, run: str, rec: dict, since: float, last: float, state: str,
-                        profit, blob: bytes) -> None:
-        """Epizóda (producent, dráha, beh, kľúč, since): prvý snapshot nemenný; prechod len pri významnej zmene."""
+                        profit, blob: bytes, best_cand=None, target=None) -> None:
+        """Epizóda (producent, dráha, beh, kľúč, since): prvý snapshot nemenný; prechod len pri významnej zmene.
+        `target` je už vyriešený riadok z write() (bez opakovaného lookupu); None = nová epizóda."""
         key, gk = rec["key"], group_key(rec)
-        row = self._con.execute(
-            "SELECT id, since, last, profit FROM episodes WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
-            " AND since = ?", (self.producer, lane, run, key, since)).fetchone()
-        if row is None:      # aktívny výskyt s posunutým since: adoptuj otvorenú epizódu toho istého kľúča
-            row = self._con.execute(
-                "SELECT id, since, last, profit FROM episodes WHERE producer = ? AND lane = ? AND run = ?"
-                " AND key = ? AND state = 'active' ORDER BY since DESC LIMIT 1",
-                (self.producer, lane, run, key)).fetchone()
+        row = target
         m = _meaningful(rec)
         terminal = state != "active"
         invalid_at = rec.get("invalid_at") if terminal else None
@@ -609,22 +804,16 @@ class ArbHistory:
                 " publication_verified, identity_verified)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (self.producer, lane, run, gk, key, since, since, last, invalid_at if terminal else None, state,
-                 "live", 1, profit, profit, rec.get("best_profit"), rec.get("reason"), invalid_at,
+                 "live", 1, profit, profit, best_cand, rec.get("reason"), invalid_at,
                  _sport(rec), _live(rec), _books(rec), _search(rec), blob, blob, summary, summary,
                  ek if terminal else None, ec, m[11],
                  (None if m[12] is None else int(m[12])), int(m[4])))
             kind = "interrupted" if state == "interrupted" else "invalidated" if terminal else "appeared"
             self._insert_transition(cur.lastrowid, lane, gk, key, last, kind, m, blob)
             return
-        eid, ep_since, ep_last, _ep_profit = row
+        eid, ep_since, ep_last, _ep_best, _ep_state = row
         if last < ep_last:
             return           # oneskorené/replay: nemení ani epizódu, ani prechody
-        if ep_since != since:
-            # write() už zapísal opps riadok s novým since (rovnaký blob): presuň stĺpce na adoptované
-            # since, aby PK opps sedelo s epizódou; starý active riadok s ep_since tým zmizne.
-            self._con.execute(
-                "DELETE FROM opps WHERE lane = ? AND run = ? AND key = ? AND since = ?",
-                (lane, run, key, ep_since))
         prev = self._con.execute(
             "SELECT state, profit, reason, censored, verified, provisional, reval_status, reval_profit, reval_at,"
             " end_kind, end_cause, fingerprint, publication_verified FROM transitions WHERE episode_id = ? ORDER BY at DESC, id DESC LIMIT 1", (eid,)).fetchone()
@@ -637,11 +826,11 @@ class ArbHistory:
         ek, ec = _end_kind(rec)
         self._con.execute(
             "UPDATE episodes SET last = ?, ended = ?, state = ?, profit = ?,"
-            " best = MAX(COALESCE(best, -1e9), COALESCE(?, -1e9)), reason = ?,"
+            " best = ?, reason = ?,"
             " invalid_at = ?, sport = ?, live = ?, books = ?, search = ?, latest_data = ?, latest_summary = ?,"
             " end_kind = ?, end_cause = ?, fingerprint = ?, publication_verified = ?, identity_verified = ?,"
             " seen_count = seen_count + 1 WHERE id = ?",
-            (last, invalid_at if terminal else None, state, profit, rec.get("best_profit"), rec.get("reason"),
+            (last, invalid_at if terminal else None, state, profit, best_cand, rec.get("reason"),
              invalid_at, _sport(rec), _live(rec), _books(rec), _search(rec), blob,
              _blob(_list_summary(rec)), ek if terminal else None, ec, m[11],
              (None if m[12] is None else int(m[12])), int(m[4]), eid))
@@ -699,16 +888,11 @@ class ArbHistory:
         if not lanes:
             return 0
         ph = ",".join("?" * len(lanes))
-        with self._lock:
-            self._con.execute("BEGIN IMMEDIATE")
-            try:
-                n = self._con.execute(f"DELETE FROM opps WHERE lane IN ({ph})", lanes).rowcount
-                self._con.execute(f"DELETE FROM transitions WHERE lane IN ({ph})", lanes)
-                self._con.execute(f"DELETE FROM episodes WHERE lane IN ({ph})", lanes)
-                self._con.execute("COMMIT")
-            except sqlite3.Error:
-                self._con.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            n = self._con.execute(f"DELETE FROM opps WHERE lane IN ({ph})", lanes).rowcount
+            self._con.execute(f"DELETE FROM transitions WHERE lane IN ({ph})", lanes)
+            self._con.execute(f"DELETE FROM episodes WHERE lane IN ({ph})", lanes)
+            self._con.execute(f"DELETE FROM episode_aliases WHERE lane IN ({ph})", lanes)
         for lane in lanes:
             self.cleared[lane] = self._clock()
         return n
@@ -796,6 +980,8 @@ class ArbHistory:
             ek_args = list(base2_args) + list(base2_args)
         elif end_kind == "active":
             ek_sql, ek_args = f" AND {active}", list(base2_args)
+        elif end_kind is not None:
+            raise ValueError(f"end_kind: {end_kind!r}")
         cur_sql, cur_args = "", []
         if cursor:
             try:
@@ -805,7 +991,7 @@ class ArbHistory:
             except Exception:
                 cur_sql, cur_args = "", []
         before_sql, before_args = (" AND g.glast < ?", [before]) if before is not None else ("", [])
-        with self._lock:
+        with self._transaction(immediate=False):
             total = self._con.execute(
                 f"WITH g AS (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key)"
                 f" SELECT COUNT(*) FROM g WHERE 1 = 1{before_sql}{state_sql}{ek_sql}",
@@ -815,8 +1001,8 @@ class ArbHistory:
                 f" SELECT g.group_key, g.glast FROM g WHERE 1 = 1{cur_sql}{before_sql}{state_sql}{ek_sql}"
                 f" ORDER BY g.glast DESC, g.group_key ASC LIMIT ?",
                 base_args + cur_args + before_args + state_args + ek_args + [limit + 1]).fetchall()
-        groups = rows[:limit]
-        out = [self._group(gk, episodes_limit=episodes_limit, **kw) for gk, _glast in groups]
+            groups = rows[:limit]
+            out = [self._group(gk, episodes_limit=episodes_limit, **kw) for gk, _glast in groups]
         next_cursor = next_before = None
         if len(rows) > limit and groups:
             next_cursor = json.dumps([groups[-1][1], groups[-1][0]])
@@ -915,6 +1101,9 @@ class ArbHistory:
             eps = self._con.execute(
                 f"SELECT {self._EP_META_COLS} FROM episodes WHERE group_key = ? AND ({base})"
                 f" ORDER BY last DESC, id DESC LIMIT ?", [gk] + fargs + [episodes_limit]).fetchall()
+            sources = self._con.execute(
+                f"SELECT DISTINCT producer, lane FROM episodes WHERE group_key = ? AND ({base})"
+                " ORDER BY producer, lane", [gk] + fargs).fetchall()
             trans_total = self._con.execute(
                 f"SELECT COUNT(*) FROM transitions t WHERE EXISTS (SELECT 1 FROM episodes e"
                 f" WHERE e.id = t.episode_id AND ({base})) AND t.group_key = ?",
@@ -936,10 +1125,9 @@ class ArbHistory:
         latest_ep = latest["id"] if latest else None
         return {"group_key": gk, "key": latest["key"] if latest else "",
                 "state": "active" if active else (latest["state"] if latest else None), "active": active,
-                "producers": sorted({s["producer"] for s in summaries}),
-                "lanes": sorted({s["lane"] for s in summaries}),
-                "provenance": [{"producer": p, "lane": l} for p, l in
-                               sorted({(s["producer"], s["lane"]) for s in summaries})],
+                "producers": sorted({p for p, _ in sources}),
+                "lanes": sorted({l for _, l in sources}),
+                "provenance": [{"producer": p, "lane": l} for p, l in sources],
                 "sport": latest["sport"] if latest else None,
                 "live": latest["live"] if latest else None,
                 "event": (latest["latest"].get("event") if latest else None),

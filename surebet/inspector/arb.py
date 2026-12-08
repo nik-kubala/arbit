@@ -33,6 +33,7 @@ from ..publication import native_fields, validate
 from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
+from .arb_history import _fingerprint as _archive_fingerprint
 from .revalidator import ArbRevalidator
 log = logging.getLogger("surebet.inspector")
 SCAN_SEC = 2.0
@@ -304,7 +305,10 @@ class Lane:
     def _capture_blocked(self, sb, live: bool, max_age, now: float, family: dict, why: str, *,
                          diagnostic: bool, rating=None, changes: list[dict]) -> None:
         """History-only preliminary záznam pre genuine detekciu zamietnutú bránou pred active.
-        Nikdy active/actionable; dedup podľa (reason, profit, provisional, ceny nôh) z Lane pamäte."""
+        Nikdy active/actionable. Identický nepretržitý blokovaný stav sa sploští v pamäti Lane:
+        memo môže posunúť len svoj interný `last_seen`, ale do histórie sa nič neemitne (uzavretá
+        epizóda je nemenná — bez heartbeatu s novším časom). Materiálna zmena (dôvod/profit/
+        provisional/ceny nôh) vytvorí novú terminálnu epizódu v čase vlastnej detekcie."""
         try:
             rec = self.search._record(sb, live, max_age, now, family,
                                       rating if rating is not None else {"score": 100, "pairs": []}, diagnostic)
@@ -313,27 +317,26 @@ class Lane:
             return
         key = rec["key"]
         prev = self._blocked_rows.get(key)
+
+        def _sig(r):
+            return (r.get("reason"), r.get("profit"), bool(r.get("identity_provisional")),
+                    _archive_fingerprint(r))
+
         rec.update(state="invalid", preliminary=True, invalid_at=now,
                    reason=f"blocked:{why}", end_cause=why, end_kind=_end_kind_for_cause(why),
                    identity_verified=False,
-                   first_seen=prev["first_seen"] if prev is not None else now,
-                   active_since=prev["active_since"] if prev is not None else now,
-                   last_seen=now, sig=sb_sig(sb), lane=self.key)
+                   sig=sb_sig(sb), lane=self.key)
         if isinstance(rec.get("revalidation"), dict):
             rec["revalidation"] = {**rec["revalidation"], "status": "invalidated",
                                    "reason": f"blocked:{why}"}
-        def _sig(r):
-            return (r.get("reason"), r.get("profit"), bool(r.get("identity_provisional")),
-                    tuple((l.get("selection_id"), l.get("price")) for l in (r.get("legs") or ())))
-        self._blocked_rows[key] = rec
         if prev is not None and _sig(prev) == _sig(rec):
-            # Rovnaká detekcia znova: len `last_seen` heartbeat do histórie (history podľa
-            # `_meaningful` z toho neurobí nový prechod, len posunie last/seen_count).
-            # Nikdy tichý no-op — skutočná opakovaná detekcia musí byť vidieť v "last seen".
-            active_seen = self.opps.get(key)
-            if active_seen is None or active_seen["state"] != "active":
-                changes.append(rec)
+            # Rovnaký nepretržitý blokovaný stav: sploštiť. Memo ostáva s pôvodným since/invalid_at
+            # (identita už emitovaného terminálneho riadka), posúva sa len jeho neviditeľný last_seen
+            # pre pruning; žiadny nový history riadok, žiadna mutácia uzavretej epizódy.
+            prev["last_seen"] = now
             return
+        rec.update(first_seen=now, active_since=now, last_seen=now)
+        self._blocked_rows[key] = rec
         active = self.opps.get(key)
         if active is not None and active["state"] == "active":
             return                      # koniec aktívnej rieši terminal vetva, nie preliminary rad
@@ -680,8 +683,12 @@ class Lane:
             if not (isinstance(total, (int, float)) and total > 0):
                 total = None
             _sr = getattr(self.search.revalidator, "_stake_round", None) if self.search.revalidator is not None else None
+            _min_p = (getattr(self.search, "params", None) or {}).get("min_profit")
+            if _min_p is None:
+                _min_p = config.LIVE_MIN_PROFIT if row.get("live") else config.MIN_PROFIT
             alloc = allocation_presentation(
                 source, total, round_to=float(_sr if _sr is not None else config.STAKE_ROUND),
+                min_profit_pct=float(_min_p),
                 sport=(row.get("event") or {}).get("sport"), settlement=row.get("settlement"), klass=row.get("klass"),
                 market=opp_market or None)
             if not isinstance(alloc, dict) or not alloc.get("valid"):

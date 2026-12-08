@@ -657,8 +657,9 @@ def test_terminal_time_and_meaningful_kind() -> None:
         h.write([("A", "run1", _rec(state="invalid", end_cause="quote_stale"), META)])
         h.write([("A", "run1", _rec(last=110.0, state="invalid", end_cause="family_changed"), META)])
         ep = h.episodes()["rows"][0]["episodes"][0]
-        assert [t["kind"] for t in ep["transitions"]] == ["invalidated", "state_changed"]
-        assert ep["transitions"][-1]["end_kind"] == "rejected"
+        assert [t["kind"] for t in ep["transitions"]] == ["invalidated"]   # uzavretá epizóda je nemenná
+        assert ep["transitions"][-1]["end_kind"] == "expired"
+        assert ep["seen_count"] == 1 and ep["last_seen"] == 100.0 and ep["end_cause"] == "quote_stale"
         h.close()
 
 
@@ -675,6 +676,14 @@ def test_group_aggregates_sql_and_active_beyond_window() -> None:
         assert grp["best_profit"] == 27.0              # MAX(best) cez všetky epizódy, nie latest (aktívna má len 4.0)
         assert grp["first_profit"] == 4.0              # najstaršia epizóda (since=50)
         assert grp["episodes_total"] == 26
+        assert grp["lanes"] == ["A", "B"] and grp["provenance"] == [
+            {"producer": "inspector", "lane": "A"}, {"producer": "inspector", "lane": "B"}]
+        try:
+            h.episodes(end_kind="expird")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an invalid filter must not return all episodes")
         assert grp["transitions_count"] == 26
         assert h.episodes(producer="inspector")["rows"][0]["transitions_count"] == 26
         a_only = h.episodes(lane="A")["rows"][0]
@@ -690,10 +699,24 @@ def test_best_profit_max_monotonic_and_since_adoption_aligns_opps() -> None:
         h.write([("A", "run1", _rec(last=110.0, profit=5.0, best_profit=5.0), META)])
         ep = h.episodes()["rows"][0]["episodes"][0]
         assert ep["best_profit"] == 8.0                # MAX, nikdy pokles
-        # since sa posunie počas aktivity: opps riadok musí zostať zarovnaný, nie osiirelý active
+        # since sa posunie počas aktivity: opps PK aj JSON musia zostať na kanonickom since epizódy
         h.write([("A", "run1", _rec(since=999.0, last=120.0, profit=4.0), META)])
         rows = h._con.execute("SELECT since, state FROM opps WHERE lane='A' ORDER BY since").fetchall()
-        assert {r[1] for r in rows} == {"active"} and len(rows) == 1
+        assert rows == [(100.0, "active")]              # kanonický since, nie osiirelý posunutý riadok
+        assert h.page("A")[0]["active_since"] == 100.0
+        # druhý posun + zatvorenie posunutým since: jediný riadok na oboch projekciách, bez duplicitnej epizódy
+        h.write([("A", "run1", _rec(since=1000.0, last=130.0, profit=6.0), META)])
+        h.write([("A", "run1", _rec(since=1000.0, last=140.0, profit=6.0, state="invalid"), META)])
+        assert h._con.execute("SELECT since, last, profit, best, state FROM episodes").fetchall() == [
+            (100.0, 140.0, 6.0, 8.0, "invalid")]
+        assert h._con.execute("SELECT since, last, profit, best, state FROM opps").fetchall() == [
+            (100.0, 140.0, 6.0, 8.0, "invalid")]
+        # oneskorený zápis (last < ep_last) nesmie regresovať ani opps, ani epizódu
+        h.write([("A", "run1", _rec(since=1000.0, last=135.0, profit=1.0), META)])
+        assert h._con.execute("SELECT since, last, profit, best, state FROM opps").fetchall() == [
+            (100.0, 140.0, 6.0, 8.0, "invalid")]
+        assert h._con.execute("SELECT since, last, profit, best, state FROM episodes").fetchall() == [
+            (100.0, 140.0, 6.0, 8.0, "invalid")]
         h.close()
 
 
@@ -840,6 +863,7 @@ def test_archive_interrupted_not_rewritten_and_transitions_identity_backfill() -
         # simuluj starú DB: transitions.identity_verified chýba (NULL), verified stojí
         con = h2._con
         con.execute("UPDATE transitions SET identity_verified = NULL")
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")   # skutočný upgrade: marker chýba
         snap = con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
         h2.close()
         h3 = ArbHistory(path, clock=_Clock())          # reopen: backfill transitions.identity z verified
@@ -889,6 +913,28 @@ def test_archive_scanner_first_repairs_other_lane_blob_before_import() -> None:
         ins.close()
 
 
+def test_group_page_is_one_snapshot() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        reader = ArbHistory(path, clock=_Clock())
+        writer = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        try:
+            writer.write([("A", "run1", _rec(last=100., profit=5.), META)])
+            original = reader._group
+            def reprice_then_fetch(*args, **kwargs):
+                writer.write([("A", "run1", _rec(last=101., profit=1.), META)])
+                return original(*args, **kwargs)
+            from unittest.mock import patch
+            with patch.object(reader, "_group", reprice_then_fetch):
+                page = reader.episodes(min_profit=4.)
+            assert page["total"] == 1 and page["rows"][0]["episode_count"] == 1
+            assert page["rows"][0]["profit"] == 5.
+            assert reader.episodes(min_profit=4.)["rows"] == []
+        finally:
+            writer.close()
+            reader.close()
+
+
 def run() -> None:
     test_reopen_repairs_json_state_in_opps_and_runs()
     test_producer_scoped_recovery_and_reopen_idempotent()
@@ -915,6 +961,7 @@ def run() -> None:
     test_busy_recovery_retries_same_object_and_disk_pause_oserror()
     test_terminal_time_and_meaningful_kind()
     test_group_aggregates_sql_and_active_beyond_window()
+    test_group_page_is_one_snapshot()
     test_best_profit_max_monotonic_and_since_adoption_aligns_opps()
     test_group_episodes_full_filters()
     test_price_swap_same_roi_is_meaningful_and_archived()

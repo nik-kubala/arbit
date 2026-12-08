@@ -251,6 +251,36 @@ def test_live_lane_proof_stakes_only_when_genuine():
     v2 = _lane_with(clock, row2, {"status": "detected", "allocation": None, "legs": []}).view(True)[0]
     assert v2["actionable"] is False and v2["stake"] is None, v2
 
+def test_live_preliminary_respects_active_min_profit():
+    """Audit #2: LIVE Lane.view gates on _preliminary_allocation.guarantee_safe, which
+    must be evaluated against the ACTIVE min profit (search.params, incl. 0.0), falling
+    back to config.LIVE_MIN_PROFIT when unset — not allocation_presentation's 0.0 default.
+    Prices 2.05/2.05 recalculate to +2.5% profit."""
+    from .. import config as _cfg
+    clock = _Clock()
+    detected = {"status": "detected", "allocation": None, "legs": []}
+    # active min 5% > recalculated 2.5% -> not actionable, no allocation stakes
+    row = _row(clock, live=True, price_a=2.05, price_b=2.05)
+    lane = _lane_with(clock, row, detected)
+    lane.search.params = {"min_profit": 5.0, "stake": 100.0}
+    v = lane.view(True)[0]
+    assert v["actionable"] is False and v["allocation"] is None and v["stake"] is None, v
+    assert v["preliminary_allocation"]["profit_pct"] == 2.5, v["preliminary_allocation"]
+    assert v["preliminary_allocation"]["meets_min_profit"] is False, v["preliminary_allocation"]
+    # active min 0.0 is honoured (not replaced by config fallback) -> actionable
+    row0 = _row(clock, live=True, price_a=2.05, price_b=2.05)
+    lane0 = _lane_with(clock, row0, detected)
+    lane0.search.params = {"min_profit": 0.0, "stake": 100.0}
+    v0 = lane0.view(True)[0]
+    assert v0["actionable"] is True and v0["allocation"] is not None, v0
+    # unset (None) -> config fallback LIVE_MIN_PROFIT (3.0) > 2.5% -> not actionable
+    assert _cfg.LIVE_MIN_PROFIT > 2.5, _cfg.LIVE_MIN_PROFIT
+    rowf = _row(clock, live=True, price_a=2.05, price_b=2.05)
+    lanef = _lane_with(clock, rowf, detected)
+    lanef.search.params = {"min_profit": None, "stake": 100.0}
+    vf = lanef.view(True)[0]
+    assert vf["actionable"] is False and vf["allocation"] is None, vf
+
 
 def test_opp_key_in_hook_and_transition_persisted():
     clock = _Clock()
@@ -424,6 +454,7 @@ def run() -> None:
     test_prelim_blocked_states()
     test_actionable_until_contract()
     test_live_lane_proof_stakes_only_when_genuine()
+    test_live_preliminary_respects_active_min_profit()
     test_opp_key_in_hook_and_transition_persisted()
     test_coalescing_cutoff_and_close_bounded()
     test_one_leg_nan_inf_and_silent_classification()

@@ -145,31 +145,51 @@ def test_detected_then_vetoed_before_active_recorded_once():
         hist.write([("A", meta_run, blocked[0], meta)])
         eps = hist.episodes(lane="A")["rows"]
         assert len(eps) == 1 and eps[0]["state"] == "invalid", eps
-        # Scan 2: identical blocked scan again -> heartbeat (newer last_seen) but NO new
-        # episode and NO new transition in history (distinct detection vs new transition).
+        # Scan 2: identical blocked condition is flattened in Lane memory: no history row,
+        # no heartbeat mutation of the closed episode (last/ended stay at first detection).
         clock.t = now + 10
         changes2 = lane.apply(_comp([(sb, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
         b2 = [c for c in changes2 if c["key"] == sb.key]
-        assert len(b2) == 1 and b2[0]["last_seen"] == clock.t, changes2
-        assert b2[0]["active_since"] == blocked[0]["active_since"], b2
-        hist.write([("A", meta_run, b2[0], meta)])
+        assert b2 == [], changes2
+        assert lane._blocked_rows[sb.key]["active_since"] == blocked[0]["active_since"]
+        assert lane._blocked_rows[sb.key]["last_seen"] == clock.t
         eps_mid = hist.episodes(lane="A")["rows"]
-        assert len(eps_mid) == 1 and eps_mid[0]["last_seen"] == clock.t, eps_mid
+        assert len(eps_mid) == 1 and eps_mid[0]["last_seen"] == now, eps_mid
         detail_mid = hist.episode(eps_mid[0].get("latest_episode_id") or eps_mid[0]["id"])
         assert len(detail_mid["transitions"]) == 1, detail_mid["transitions"]
-        # Scan 3: changed reason -> one state_changed transition, same episode.
+        assert detail_mid["seen_count"] == 1 or detail_mid["episodes"][0]["seen_count"] == 1, detail_mid
+        # Scan 2b: same reason/prices but settlement evidence changed -> material, own terminal episode.
+        sb_settle = _sb(clock)
+        sb_settle.settlement = "moneyline"
+        changes2b = lane.apply(_comp([(sb_settle, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
+        b2b = [c for c in changes2b if c["key"] == sb.key]
+        assert len(b2b) == 1 and b2b[0]["settlement"] == "moneyline", b2b
+        assert b2b[0]["active_since"] == clock.t and b2b[0]["invalid_at"] == clock.t, b2b
+        hist.write([("A", meta_run, b2b[0], meta)])
+        assert hist.episodes(lane="A")["rows"][0]["episode_count"] == 2
+        # Identical settlement again -> flattened once more (no third episode).
+        clock.t = now + 20
+        changes2c = lane.apply(_comp([(sb_settle, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
+        assert [c for c in changes2c if c["key"] == sb.key] == [], changes2c
+        assert hist.episodes(lane="A")["rows"][0]["episode_count"] == 2
+        # Scan 3: changed reason is a material change -> distinct terminal episode at its own time.
         arb._block_reason = lambda sb_, ev, at, ma, fam: "family_changed"
         changes3 = lane.apply(_comp([(sb, False, 300.0, None)]), _inp(clock.t), _check(clock.t))
         b3 = [c for c in changes3 if c["key"] == sb.key]
         assert len(b3) == 1 and b3[0]["reason"] == "blocked:family_changed", b3
+        assert b3[0]["active_since"] == clock.t and b3[0]["first_seen"] == clock.t, b3
+        assert b3[0]["invalid_at"] == clock.t and b3[0]["last_seen"] == clock.t, b3
         hist.write([("A", meta_run, b3[0], meta)])
         eps2 = hist.episodes(lane="A")["rows"]
         assert len(eps2) == 1, eps2
-        detail = hist.episode(eps2[0].get("latest_episode_id") or eps2[0]["id"])
-        kinds = [t["kind"] for t in detail["transitions"]]
-        assert "invalidated" in kinds, detail["transitions"]
-        assert len(kinds) >= 2 and kinds[-1] != "invalidated", kinds
-        hist.close()
+        assert eps2[0]["episode_count"] == 3, eps2
+        by_since = {e["since"]: e for e in eps2[0]["episodes"]}
+        assert by_since[now]["ended_at"] == now and by_since[now]["last_seen"] == now, by_since
+        assert by_since[now + 10]["ended_at"] == now + 10 and by_since[now + 10]["state"] == "invalid", by_since
+        assert by_since[clock.t]["ended_at"] == clock.t and by_since[clock.t]["state"] == "invalid", by_since
+        second = hist.episode(by_since[clock.t]["id"])
+        assert [t["kind"] for t in second["transitions"]] == ["invalidated"], second["transitions"]
+        assert second["transitions"][-1]["end_kind"] == "rejected", second["transitions"]
 
 
 def test_unchanged_price_still_advances_last_seen_and_verification():

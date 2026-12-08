@@ -1,0 +1,490 @@
+"""Regresie #4/#5: migračná backfill kompletnosť (transitions end_kind/end_cause/
+publication_verified, interrupted identity/publication), marker-gated vynechanie
+BEGIN IMMEDIATE na aktuálnej DB, súbežný ALTER z pre-migračnej schémy, zatvorenie
+spojenia pri zlyhanom inite, oprava archívneho best=-1e9 z dôkazov a reconcile
+divergentných opps riadkov z a59e858 na kanonickú epizódu."""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import zlib
+
+from .arb_history import ArbHistory, _fingerprint
+
+
+class _Clock:
+    def __init__(self, t: float = 1_700_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _rec(key="ver:k1", since=100.0, last=100.0, profit=4.0, state="active", **kw):
+    rec = {"key": key, "market": "1x2", "label": "Zápas", "state": state, "profit": profit,
+           "best_profit": profit, "active_since": since, "first_seen": since, "last_seen": last,
+           "invalid_at": None if state == "active" else last, "reason": None, "identity_verified": True,
+           "identity_provisional": False, "live": False,
+           "event": {"id": "ev1", "sport": "soccer", "league": "Liga", "home": "Alfa", "away": "Beta",
+                     "start": since + 3600, "live": False},
+           "legs": [{"bookmaker": "FortunaSK", "source": "prematch", "outcome": "home", "fixture": "f1",
+                     "market_id": "m1", "selection_id": "s1", "price": 2.0, "stake": 50.0},
+                    {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": "f2",
+                     "market_id": "m2", "selection_id": "s2", "price": 2.1, "stake": 47.6}]}
+    rec.update(kw)
+    return rec
+
+
+META = {"profile": {"name": "Produkcia", "version": 1, "digest": "p1"}, "config_revision": 3,
+        "input": {"seq": 7, "digest": "in1", "at": 100.0}}
+
+
+def _db(tmp: str) -> str:
+    return os.path.join(tmp, "hist", "arb.sqlite3")
+
+
+def _blob(rec) -> bytes:
+    return zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=str).encode())
+
+
+def _pre_migration_db(path: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript("""
+    CREATE TABLE runs (id TEXT PRIMARY KEY, started REAL NOT NULL, ended REAL, updated REAL NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE opps (lane TEXT NOT NULL, run TEXT NOT NULL, key TEXT NOT NULL, since REAL NOT NULL, last REAL NOT NULL,
+     ended REAL, state TEXT NOT NULL, profile TEXT, profile_version INTEGER, profile_digest TEXT,
+     config_revision INTEGER, input_seq INTEGER, input_digest TEXT, verified INTEGER NOT NULL,
+     diagnostic INTEGER NOT NULL, profit REAL, best REAL, reason TEXT, data TEXT NOT NULL,
+     PRIMARY KEY (lane, run, key, since));
+    CREATE TABLE episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, producer TEXT NOT NULL, lane TEXT NOT NULL,
+     run TEXT NOT NULL, group_key TEXT NOT NULL, key TEXT NOT NULL, since REAL NOT NULL, started REAL NOT NULL,
+     last REAL NOT NULL, ended REAL, state TEXT NOT NULL, origin TEXT NOT NULL,
+     seen_count INTEGER NOT NULL DEFAULT 1, first_profit REAL, profit REAL, best REAL, reason TEXT,
+     invalid_at REAL, sport TEXT, live INTEGER, books TEXT, search TEXT,
+     first_data BLOB NOT NULL, latest_data BLOB NOT NULL,
+     UNIQUE (producer, lane, run, key, since));
+    CREATE TABLE transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL,
+     producer TEXT, lane TEXT, group_key TEXT, key TEXT, at REAL NOT NULL, kind TEXT NOT NULL, state TEXT,
+     profit REAL, reason TEXT, censored INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0,
+     provisional INTEGER NOT NULL DEFAULT 0, reval_status TEXT, reval_profit REAL, reval_at REAL, data BLOB NOT NULL);
+    CREATE TABLE history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE history_replays (batch_id TEXT PRIMARY KEY, applied_at REAL NOT NULL);
+    """)
+    con.commit(); con.close()
+
+
+def test_concurrent_alter_from_premigration_schema() -> None:
+    """Dve inštancie súčasne otvoria skutočnú pre-migračnú DB: ALTER race sa toleruje, migrácia raz."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        _pre_migration_db(path)
+        errors: list[BaseException] = []
+        opened: list[ArbHistory] = []
+        barrier = threading.Barrier(2)
+
+        def worker(key: str) -> None:
+            try:
+                barrier.wait(10)
+                h = ArbHistory(path, clock=_Clock(), producer="inspector", timeout=15.0, defer_recovery=True)
+                opened.append(h)
+                h.write([("A", "run1", _rec(key=key), META)])
+            except BaseException as e:                # noqa: BLE001 - test zbiera chyby z threadu
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(f"ver:c{i}",)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert not errors, errors
+        assert len(opened) == 2
+        con = opened[0]._con
+        assert con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 2
+        assert con.execute("SELECT COUNT(*) FROM history_meta WHERE key LIKE 'backfill%'").fetchone()[0] == 1
+        for h in opened:
+            h.close()
+
+
+def test_current_db_opens_under_writer_lock_and_pending_still_raises() -> None:
+    """Aktuálna DB (marker nastavený, bez NULL diery): open pod BEGIN IMMEDIATE iného spojenia
+    nesmie zlyhať — backfill sa vynechá. S pending NULL dierou musí migrácia zlyhať (nie ticho)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock())
+        h.write([("A", "run1", _rec(), META)])
+        h.close()
+        holder = sqlite3.connect(path, timeout=5)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            d = ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)   # nesmie raise
+            try:
+                d.write([("A", "run1", _rec(last=110.0), META)])
+                raise AssertionError("zápis pod cudzím lockom mal zlyhať")
+            except sqlite3.OperationalError:
+                pass
+            d.close()
+        finally:
+            holder.execute("ROLLBACK")
+        # pending: diera + chýbajúci marker (skutočný upgrade) — init musí skúsiť migráciu a pod lockom padnúť
+        con = sqlite3.connect(path)
+        con.execute("UPDATE episodes SET identity_verified = NULL")
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")
+        con.commit(); con.close()
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            try:
+                ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)
+                raise AssertionError("pending migrácia pod lockom mala zlyhať")
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        h2 = ArbHistory(path, clock=_Clock(), timeout=5.0, defer_recovery=True)
+        assert h2.episodes()["rows"][0]["episodes"][0]["identity_verified"] is True
+        h2.close()
+
+
+def test_interrupted_episode_identity_and_publication_backfill() -> None:
+    """Interrupted epizóda: identity/publication sa doplnia z latest snapshotu (aj keď chýba signál)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock())
+        h.write([("A", "run1", _rec(publication_verified=True), META)])
+        h.write([("A", "run1", _rec(key="ver:k2", since=200.0, last=200.0), META)])  # bez pub signálu
+        h.close()
+        h2 = ArbHistory(path, clock=_Clock())          # -> interrupted
+        assert h2.episodes()["rows"][0]["state"] == "interrupted"
+        con = h2._con
+        con.execute("UPDATE episodes SET identity_verified = NULL, publication_verified = NULL")
+        con.execute("UPDATE transitions SET identity_verified = NULL, publication_verified = NULL")
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")   # skutočný upgrade
+        h2.close()
+        h3 = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        eps = {e["key"]: e for g in h3.episodes()["rows"] for e in g["episodes"]}
+        assert eps["ver:k1"]["identity_verified"] is True and eps["ver:k1"]["publication_verified"] is True
+        assert eps["ver:k2"]["identity_verified"] is True and eps["ver:k2"]["publication_verified"] is None
+        t1 = eps["ver:k1"]["transitions"][-1]
+        assert t1["identity_verified"] is True and t1["publication_verified"] is True
+        h3.close()
+
+
+def test_dropped_columns_db_backfills_transitions_and_best_sentinel() -> None:
+    """Simulovaný downgrade dropnutím stĺpcov (marker ostáva): reopen doplní transitions
+    end_kind/end_cause/publication + identity, epizódy publication, a opraví best=-1e9 z dôkazov."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock())
+        rec = _rec(state="invalid", end_kind="expired", end_cause="quote_stale", publication_verified=True)
+        h.write([("A", "run1", _rec(), META)])
+        h.write([("A", "run1", _rec(last=110.0, state="invalid", end_kind="expired",
+                                    end_cause="quote_stale", publication_verified=True), META)])
+        h.close()
+        con = sqlite3.connect(path)
+        for stmt in ("ALTER TABLE episodes DROP COLUMN publication_verified",
+                     "ALTER TABLE transitions DROP COLUMN publication_verified",
+                     "ALTER TABLE transitions DROP COLUMN end_kind",
+                     "ALTER TABLE transitions DROP COLUMN end_cause",
+                     "ALTER TABLE transitions DROP COLUMN fingerprint",
+                     "UPDATE episodes SET best = -1e9",
+                     "UPDATE transitions SET identity_verified = NULL",
+                     "DELETE FROM history_meta WHERE key = 'backfill_v1'"):
+            con.execute(stmt)
+        con.commit(); con.close()
+        h2 = ArbHistory(path, clock=_Clock())
+        ep = h2.episodes()["rows"][0]["episodes"][0]
+        assert ep["best_profit"] == 4.0 and ep["publication_verified"] is True   # sentinel opravený z blobov
+        t = ep["transitions"][-1]
+        assert t["end_kind"] == "expired" and t["end_cause"] == "quote_stale"
+        assert h2._con.execute(
+            "SELECT fingerprint IS NOT NULL FROM transitions ORDER BY at DESC LIMIT 1").fetchone()[0] == 1
+        h2.close()
+
+def test_undecodable_blobs_leave_fingerprint_null_and_preserve_summaries() -> None:
+    """Oba bloby nede kódovateľné: fingerprint ostáva NULL (nie vymyslený odtlačok prázdneho
+    rec), existujúce summaries sa neprepíšu (COALESCE), summary z prázdneho dekódu ostáva prázdny
+    objekt a best bez dôkazu ide na NULL (nie -1e9)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock())
+        h.write([("A", "run1", _rec(state="invalid", end_kind="expired"), META)])
+        h.close()
+        con = sqlite3.connect(path)
+        sentinel = _blob({"event": {"home": "SENT"}, "legs": [], "market": None, "label": None, "live": False})
+        con.execute("UPDATE episodes SET first_data = ?, latest_data = ?, first_summary = ?,"
+                    " latest_summary = NULL, fingerprint = NULL, end_kind = NULL, best = -1e9",
+                    (b"not-zlib-ab", b"not-zlib-cd", sentinel))
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")   # skutočný upgrade: marker chýba
+        con.commit(); con.close()
+        h2 = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        row = h2._con.execute("SELECT fingerprint, first_summary, latest_summary, best FROM episodes").fetchone()
+        assert row[0] is None                                     # nikdy vymyslený odtlačok
+        assert json.loads(zlib.decompress(row[1]))["event"]["home"] == "SENT"   # COALESCE zachoval
+        assert json.loads(zlib.decompress(row[2]))["event"]["home"] is None     # prázdny summary z {}
+        assert row[3] == 4.0                                    # best z transitions.profit dôkazu
+        h2.close()
+
+
+def test_failed_init_closes_connection() -> None:
+    """Init, ktorý padne po connecte (pending migrácia pod lockom), zatvorí svoje spojenie."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock())
+        h.write([("A", "run1", _rec(), META)])
+        h.close()
+        con = sqlite3.connect(path)
+        con.execute("UPDATE episodes SET identity_verified = NULL")
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")   # skutočný upgrade: marker chýba
+        con.commit(); con.close()
+        holder = sqlite3.connect(path, timeout=5)
+        holder.execute("BEGIN IMMEDIATE")
+        real_connect = sqlite3.connect
+        made: list[sqlite3.Connection] = []
+
+        def tracking(*args, **kwargs):
+            c = real_connect(*args, **kwargs)
+            made.append(c)
+            return c
+
+        sqlite3.connect = tracking
+        try:
+            try:
+                ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)
+                raise AssertionError("init pod lockom s pending migráciou mal zlyhať")
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            sqlite3.connect = real_connect
+            holder.execute("ROLLBACK")
+            holder.close()
+        gc.collect()
+        assert made, "init mal otvoriť spojenie"
+        for c in made:
+            try:
+                c.execute("SELECT 1")
+                raise AssertionError("spojenie zo zlyhaného initu ostalo otvorené")
+            except sqlite3.ProgrammingError:
+                pass
+        h2 = ArbHistory(path, clock=_Clock(), timeout=5.0, defer_recovery=True)   # retry funguje
+        h2.close()
+
+
+def _insert_opps(con, key, since, last, profit, best, state, rec) -> None:
+    con.execute(
+        "INSERT INTO opps (lane, run, key, since, last, ended, state, verified, diagnostic,"
+        " profit, best, reason, data) VALUES ('A','r1',?,?,?,NULL,?,1,0,?,?,NULL,?)",
+        (key, since, last, state, profit, best, _blob(rec)))
+
+def _insert_episode(con, key, since, last, profit, best, state, first, latest, *, ended=None,
+                    reason=None, identity_verified=1, fingerprint="fp") -> int:
+    con.execute(
+        "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+        "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data,"
+        "fingerprint,identity_verified) VALUES ('inspector','A','r1','g1',?,?,?, ?,?,?,'live',1,?,?,?,NULL,"
+        "'soccer',0,'|FortunaSK|','alfa be',?,?,?,?,?)",
+        (key, since, since, last, ended, state, profit, profit, best, reason, _blob(first), _blob(latest),
+         fingerprint, identity_verified))
+    return con.execute("SELECT id FROM episodes WHERE key = ? AND since = ?", (key, since)).fetchone()[0]
+
+
+def test_reconcile_preserves_other_episodes_opps_rows_and_provenance() -> None:
+    """Boundary (`ep2.since == ep1.last`) aj nested epizóda majú vlastné opps riadky: reconcile
+    ep1 nesmie tie riadky zmazať ani z nich krvácat diagnostic do ep1; ich provenance ostáva."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        con = h._con
+        rec1 = _rec(key="ver:k1", since=100.0, last=130.0, profit=6.0)
+        rec2 = _rec(key="ver:k1", since=130.0, last=135.0, profit=8.0)
+        rec_old = _rec(key="ver:k2", since=100.0, last=190.0, profit=9.0)
+        rec_nested = _rec(key="ver:k2", since=120.0, last=140.0, profit=3.0)
+        ep1 = _insert_episode(con, "ver:k1", 100.0, 130.0, 6.0, 6.0, "active", rec1, rec1)
+        ep2 = _insert_episode(con, "ver:k1", 130.0, 135.0, 8.0, 8.0, "active", rec2, rec2)
+        ep_old = _insert_episode(con, "ver:k2", 100.0, 190.0, 9.0, 9.0, "active", rec_old, rec_old)
+        ep_nested = _insert_episode(con, "ver:k2", 120.0, 140.0, 3.0, 3.0, "active", rec_nested, rec_nested)
+        for since, last, profit, diag in ((100.0, 130.0, 6.0, 0), (130.0, 135.0, 8.0, 1)):
+            rec = _rec(key="ver:k1", since=since, last=last, profit=profit)
+            con.execute(
+                "INSERT INTO opps (lane,run,key,since,last,ended,state,profile,profile_version,profile_digest,"
+                "config_revision,input_seq,input_digest,verified,diagnostic,profit,best,reason,data)"
+                " VALUES ('A','r1','ver:k1',?,?,NULL,'active','P',1,'d',7,42,'in',1,?,?,?,NULL,?)",
+                (since, last, diag, profit, profit, _blob(rec)))
+        for since, last, profit, diag in ((100.0, 190.0, 9.0, 0), (120.0, 140.0, 3.0, 1)):
+            rec = _rec(key="ver:k2", since=since, last=last, profit=profit)
+            con.execute(
+                "INSERT INTO opps (lane,run,key,since,last,ended,state,profile,profile_version,profile_digest,"
+                "config_revision,input_seq,input_digest,verified,diagnostic,profit,best,reason,data)"
+                " VALUES ('A','r1','ver:k2',?,?,NULL,'active','P',1,'d',7,42,'in',1,?,?,?,NULL,?)",
+                (since, last, diag, profit, profit, _blob(rec)))
+        con.execute("DELETE FROM history_meta WHERE key LIKE 'backfill%'")
+        h.close()
+        d = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        k1 = d._con.execute(
+            "SELECT since,last,profit,best,diagnostic,profile,input_seq FROM opps WHERE key='ver:k1' ORDER BY since").fetchall()
+        assert k1 == [(100.0, 130.0, 6.0, 6.0, 0, "P", 42), (130.0, 135.0, 8.0, 8.0, 1, "P", 42)], k1
+        k2 = d._con.execute(
+            "SELECT since,last,profit,best,diagnostic,profile,input_seq FROM opps WHERE key='ver:k2' ORDER BY since").fetchall()
+        assert k2 == [(100.0, 190.0, 9.0, 9.0, 0, "P", 42), (120.0, 140.0, 3.0, 3.0, 1, "P", 42)], k2
+        d.close()
+
+
+def test_reconcile_preserves_valid_opps_evidence_when_latest_undecodable() -> None:
+    """Nedekódovateľný episodes.latest_data pri platnom opps riadku: verified ani data sa
+    neprepíšu (provenance ostáva), epizódny identity ostáva NULL."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        con = h._con
+        first = _rec(since=100.0, last=100.0, profit=4.0)
+        valid = _rec(since=100.0, last=130.0, profit=6.0)
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data,"
+            "fingerprint,identity_verified) VALUES ('inspector','A','r1','g1','ver:k1',100,100,130,NULL,'active','live',"
+            "1,4,6,6,NULL,NULL,'soccer',0,'|FortunaSK|','alfa be',?,?,'keep-fp',NULL)", (_blob(first), b"not-zlib"))
+        con.execute(
+            "INSERT INTO opps (lane,run,key,since,last,ended,state,profile,profile_version,profile_digest,"
+            "config_revision,input_seq,input_digest,verified,diagnostic,profit,best,reason,data)"
+            " VALUES ('A','r1','ver:k1',100,130,NULL,'active','Prof',2,'dig',9,77,'inp',1,0,6,6,NULL,?)",
+            (_blob(valid),))
+        con.execute("DELETE FROM history_meta WHERE key LIKE 'backfill%'")
+        h.close()
+        d = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        row = d._con.execute(
+            "SELECT verified, profile, profile_version, profile_digest, config_revision, input_seq,"
+            " input_digest, data FROM opps WHERE key='ver:k1' AND since=100").fetchone()
+        assert row[:7] == (1, "Prof", 2, "dig", 9, 77, "inp")
+        assert json.loads(zlib.decompress(row[7]))["profit"] == 6.0
+        assert d._con.execute("SELECT identity_verified, fingerprint FROM episodes").fetchone() == (None, "keep-fp")
+        d.close()
+
+
+def test_partial_migration_backfills_null_fingerprint_and_publication() -> None:
+    """Čiastočná migrácia: summaries/identity/best sú populované, ale fingerprint a
+    publication_verified sú NULL — bez markeru sa musia doplniť z snapshotov."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        rec = _rec(state="invalid", end_kind="expired", publication_verified=True)
+        h.write([("A", "run1", rec, META)])
+        h.close()
+        fresh = _fingerprint(rec)
+        con = sqlite3.connect(path)
+        con.execute("UPDATE episodes SET fingerprint = NULL, publication_verified = NULL")
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")   # skutočný upgrade: marker chýba
+        con.commit(); con.close()
+        h2 = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        assert h2._con.execute("SELECT fingerprint, publication_verified FROM episodes").fetchone() == (fresh, 1)
+        h2.close()
+
+
+def test_a59e858_divergent_opps_reconciled_to_canonical_episode() -> None:
+    """a59e858 baseline: opps (105,120,5),(106,125,2) bez best_profit; epizóda (100,130,6,-1e9).
+    Upgrade: obe projekcie = (100,130,6,6,active); out-of-window a legacy riadky ostávajú;
+    reštart preruší kanonicky jedným prechodom."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        con = h._con
+        first = _rec(since=100.0, last=110.0, profit=4.0); first.pop("best_profit")
+        latest = _rec(since=100.0, last=130.0, profit=6.0); latest.pop("best_profit")
+        con.execute(
+            "INSERT INTO episodes (producer,lane,run,group_key,key,since,started,last,ended,state,origin,"
+            "seen_count,first_profit,profit,best,reason,invalid_at,sport,live,books,search,first_data,latest_data)"
+            " VALUES ('inspector','A','r1','g1','ver:k1',100,100,130,NULL,'active','live',4,4,6,-1e9,NULL,NULL,"
+            "'soccer',0,'|FortunaSK|','alfa be',?,?)", (_blob(first), _blob(latest)))
+        eid = con.execute("SELECT id FROM episodes").fetchone()[0]
+        con.execute(
+            "INSERT INTO transitions (episode_id,producer,lane,group_key,key,at,kind,state,profit,data)"
+            " VALUES (?,?,?,?,?,100,'appeared','active',4,?)", (eid, "inspector", "A", "g1", "ver:k1", _blob(first)))
+        for since, last, profit in ((105.0, 120.0, 5.0), (106.0, 125.0, 2.0)):
+            rec = _rec(since=since, last=last, profit=profit); rec.pop("best_profit")
+            _insert_opps(con, "ver:k1", since, last, profit, None, "active", rec)
+        early = _rec(key="ver:k1", since=90.0, last=95.0, profit=3.0); early.pop("best_profit")
+        _insert_opps(con, "ver:k1", 90.0, 95.0, 3.0, -1e9, "active", early)      # mimo okna epizódy
+        legacy = _rec(key="ver:legacy", since=50.0, last=60.0, profit=7.0, state="invalid"); legacy.pop("best_profit")
+        _insert_opps(con, "ver:legacy", 50.0, 60.0, 7.0, -1e9, "invalid", legacy)
+        con.execute("DELETE FROM history_meta WHERE key LIKE 'backfill%'")
+        h.close()
+
+        d = ArbHistory(path, clock=_Clock(), defer_recovery=True)    # upgrade rebuild
+        rows = d._con.execute(
+            "SELECT since, last, profit, best, state FROM opps WHERE key='ver:k1' ORDER BY since").fetchall()
+        assert rows == [(90.0, 95.0, 3.0, 3.0, "active"), (100.0, 130.0, 6.0, 6.0, "active")], rows
+        canon = d._con.execute(
+            "SELECT data FROM opps WHERE key='ver:k1' AND since=100").fetchone()[0]
+        latest_blob = d._con.execute("SELECT latest_data, best FROM episodes").fetchone()
+        assert canon == latest_blob[0] and latest_blob[1] == 6.0               # sentinel opravený, projekcie zhodné
+        assert d._con.execute("SELECT best, state FROM opps WHERE key='ver:legacy'").fetchone() == (7.0, "invalid")
+        assert d._con.execute("SELECT COUNT(*) FROM transitions WHERE episode_id=?", (eid,)).fetchone()[0] == 1
+        d.close()
+
+        r = ArbHistory(path, clock=_Clock())                         # reštart: kanonické prerušenie
+        ep = r.episodes()["rows"][0]["episodes"][0]
+        assert ep["state"] == "interrupted" and ep["best_profit"] == 6.0 and ep["profit"] == 6.0
+        assert [t["kind"] for t in ep["transitions"]] == ["appeared", "interrupted"]
+        orow = r._con.execute(
+            "SELECT last, state, ended, best FROM opps WHERE key='ver:k1' AND since=100").fetchone()
+        assert orow == (130.0, "interrupted", 130.0, 6.0)
+        assert json.loads(zlib.decompress(r._con.execute(
+            "SELECT data FROM opps WHERE key='ver:k1' AND since=100").fetchone()[0]))["state"] == "interrupted"
+        r.close()
+
+def test_stale_nonnull_fingerprints_recalculated_from_snapshots() -> None:
+    """a59e858 archív: non-NULL fingerprinty podľa starej schémy sa jednorazovo (bez markeru)
+    prepočítajú z dekódovateľných snapshotov vrátane settlementu; nede kódovateľný snapshot
+    existujúci fingerprint nesmie prepísať ani inventovať."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        rec = _rec(settlement="won", settlement_status="settled")
+        h.write([("A", "run1", rec, META)])
+        h.close()
+        fresh = _fingerprint(rec)
+        con = sqlite3.connect(path)
+        con.execute("UPDATE episodes SET fingerprint = 'stale-episode',"
+                    " first_summary = NULL, latest_summary = NULL")
+        con.execute("UPDATE transitions SET fingerprint = 'stale-transition'")
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")   # skutočný upgrade: marker chýba
+        con.commit(); con.close()
+        h2 = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        row = h2._con.execute("SELECT fingerprint FROM episodes").fetchone()
+        trow = h2._con.execute("SELECT fingerprint FROM transitions").fetchone()
+        assert row == (fresh,) and '"settlement"' in fresh
+        assert trow == (fresh,)
+        h2.close()
+        con = sqlite3.connect(path)
+        con.execute("UPDATE episodes SET fingerprint = 'keep-me', first_data = ?, latest_data = ?,"
+                    " first_summary = NULL, latest_summary = NULL", (b"not-zlib-ab", b"not-zlib-cd"))
+        con.execute("UPDATE transitions SET fingerprint = 'keep-transition', data = ?",
+                    (b"not-zlib-cd",))
+        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")
+        con.commit(); con.close()
+        h3 = ArbHistory(path, clock=_Clock(), defer_recovery=True)
+        assert h3._con.execute("SELECT fingerprint FROM episodes").fetchone() == ("keep-me",)
+        assert h3._con.execute("SELECT fingerprint FROM transitions").fetchone() == ("keep-transition",)
+        h3.close()
+
+
+def run() -> None:
+    test_concurrent_alter_from_premigration_schema()
+    test_current_db_opens_under_writer_lock_and_pending_still_raises()
+    test_interrupted_episode_identity_and_publication_backfill()
+    test_dropped_columns_db_backfills_transitions_and_best_sentinel()
+    test_undecodable_blobs_leave_fingerprint_null_and_preserve_summaries()
+    test_failed_init_closes_connection()
+    test_stale_nonnull_fingerprints_recalculated_from_snapshots()
+    test_a59e858_divergent_opps_reconciled_to_canonical_episode()
+    test_reconcile_preserves_other_episodes_opps_rows_and_provenance()
+    test_reconcile_preserves_valid_opps_evidence_when_latest_undecodable()
+    test_partial_migration_backfills_null_fingerprint_and_publication()
+    print("inspector history_migration: OK")
+
+
+if __name__ == "__main__":
+    run()

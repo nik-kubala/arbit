@@ -1462,6 +1462,10 @@ def run() -> None:
         run_compare()                   # porovnanie A/B profilov párovania
         from .tests_arb_history import run as run_arb_history
         run_arb_history()              # trvalá história arbitráže: epizódy, prechody, recovery, import
+        from . import tests_history_atomic, tests_history_economic, tests_history_migration
+        tests_history_atomic.run()
+        tests_history_economic.run()
+        tests_history_migration.run()
         from .tests_bandwidth import run as run_bandwidth
         run_bandwidth()                 # prenos dát zberačov
         from .tests_arbview import run as run_arbview

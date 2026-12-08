@@ -309,6 +309,86 @@ def test_dict_cross_markets_with_explicit_market() -> None:
     if vc["payout_basis"] == "full_win_floor":
         assert vc["worst_payout"] == 110.0, vc
 
+def test_presentation_profit_floor_and_guarantee() -> None:
+    # Finding 1: break-even pri min_profit_pct=0 nesmie byť guarantee_safe (chýba strictly positive profit)
+    def ctx(**kw):
+        return {"sport": "tennis", "settlement": "verified", "klass": "confirmed", **kw}
+    v = allocation_presentation([{"outcome": "home", "bookmaker": "A", "price": 2.0, "market": "h2h"},
+                                     {"outcome": "away", "bookmaker": "B", "price": 2.0, "market": "h2h"}],
+                                    total_stake=100.0, min_profit_pct=0.0, **ctx())
+    assert v["valid"] and v["profit_pct"] == 0.0 and v["profit_eur"] == 0.0, v
+    assert v["meets_min_profit"] is True and v["profitable"] is False and v["guarantee_safe"] is False, v
+    # Finding 1: záporný min_profit_pct nesmie označiť garantovanú stratu za guarantee_safe
+    v = allocation_presentation([{"outcome": "home", "bookmaker": "A", "price": 1.9, "market": "h2h"},
+                                     {"outcome": "away", "bookmaker": "B", "price": 2.0, "market": "h2h"}],
+                                    total_stake=100.0, min_profit_pct=-5.0, **ctx())
+    assert v["valid"] and v["profit_pct"] < 0 and v["profitable"] is False and v["guarantee_safe"] is False, v
+    assert v["meets_min_profit"] is True, v    # -2,4 % >= -5 %, ale strata nie je garancia
+    # Finding 3: subcent raw payout zaokrúhlený dole na total (cent floor) nie je profit/meets/guarantee
+    v = allocation_presentation([{"outcome": "home", "bookmaker": "A", "price": 2.01, "market": "h2h"},
+                                     {"outcome": "away", "bookmaker": "B", "price": 2.01, "market": "h2h"}],
+                                    total_stake=1.0, min_profit_pct=0.5, **ctx())
+    assert v["valid"] and v["total_stake"] == 1.0 and v["worst_payout"] == 1.0 and v["profit_eur"] == 0.0, v
+    assert v["profitable"] is False and v["meets_min_profit"] is False and v["guarantee_safe"] is False, v
+    v = allocation_presentation([{"outcome": "home", "bookmaker": "A", "price": 2.00008, "stake": 50.0, "market": "h2h"},
+                                     {"outcome": "away", "bookmaker": "B", "price": 2.00008, "stake": 50.0, "market": "h2h"}],
+                                    min_profit_pct=0.0, **ctx())
+    assert v["valid"] and v["worst_payout"] == 100.0 and v["profit_pct"] == 0.0, v
+    assert v["profitable"] is False and v["guarantee_safe"] is False, v
+    # Finding 3 opačne: raw payout pod total zaokrúhlený hore na total nesmie byť profit (floor = min(raw, cent))
+    v = allocation_presentation([{"outcome": "home", "bookmaker": "A", "price": 1.99991, "stake": 50.0, "market": "h2h"},
+                                     {"outcome": "away", "bookmaker": "B", "price": 2.0, "stake": 50.0, "market": "h2h"}],
+                                    min_profit_pct=0.0, **ctx())
+    assert v["valid"] and v["profitable"] is False and v["meets_min_profit"] is False and v["guarantee_safe"] is False, v
+    # Hranica prahu: konzervatívny profit presne na min_profit_pct prechádza, tesne nad ním nie
+    src = [{"outcome": "home", "bookmaker": "A", "price": 2.5, "stake": 50.0, "market": "h2h"},
+           {"outcome": "away", "bookmaker": "B", "price": 2.5, "stake": 50.0, "market": "h2h"}]
+    v = allocation_presentation(src, min_profit_pct=25.0, **ctx())
+    assert v["profit_pct"] == 25.0 and v["profitable"] and v["meets_min_profit"] and v["guarantee_safe"], v
+    v = allocation_presentation(src, min_profit_pct=25.01, **ctx())
+    assert v["profitable"] and not v["meets_min_profit"] and not v["guarantee_safe"], v
+    # Exaktná desatinná hranica: 2.005/2.005 na 100 EUR -> worst 100.25, prah 0.25 % musí prejsť
+    # (percentuálna odčítacia aritmetika dáva 0.249999...). Porovnáva sa peňažná podlaha vs požadovaná výplata.
+    exact = [{"outcome": "home", "bookmaker": "A", "price": 2.005, "market": "h2h"},
+             {"outcome": "away", "bookmaker": "B", "price": 2.005, "market": "h2h"}]
+    v = allocation_presentation(exact, total_stake=100.0, min_profit_pct=0.25, **ctx())
+    assert v["valid"] and v["worst_payout"] == 100.25 and v["profit_eur"] == 0.25 and v["profit_pct"] == 0.25, v
+    assert v["profitable"] and v["meets_min_profit"] and v["guarantee_safe"], v
+    # Tesne pod prahom (100.24 < 100.25) nesmie prejsť ani ako rovnosť
+    under = [{"outcome": "home", "bookmaker": "A", "price": 2.0048, "stake": 50.0, "market": "h2h"},
+             {"outcome": "away", "bookmaker": "B", "price": 2.0048, "stake": 50.0, "market": "h2h"}]
+    v = allocation_presentation(under, min_profit_pct=0.25, **ctx())
+    assert v["valid"] and v["worst_payout"] == 100.24 and v["profitable"] and not v["meets_min_profit"] \
+        and not v["guarantee_safe"], v
+    # Subcent: raw zisk +0.006 EUR (2.00012 x 50) sa zaokrúhli hore na zobrazených +0.01 EUR,
+    # ale konzervatívny čistý zisk je < 1 cent -> nikdy nie je guarantee_safe (nie je akčná).
+    # Zobrazená modelovaná výplata/zisk zostávajú nezmenené.
+    sub = [{"outcome": "home", "bookmaker": "A", "price": 2.00012, "stake": 50.0, "market": "h2h"},
+           {"outcome": "away", "bookmaker": "B", "price": 2.00012, "stake": 50.0, "market": "h2h"}]
+    v = allocation_presentation(sub, min_profit_pct=0.0, **ctx())
+    assert v["valid"] and v["worst_payout"] == 100.01 and v["profit_eur"] == 0.01 and v["profit_pct"] == 0.01, v
+    assert v["profitable"] and v["meets_min_profit"] and not v["guarantee_safe"], v
+    # Presne jeden cent konzervatívneho zisku (2.0002 x 50 = 100.01) je akčný
+    cent = [{"outcome": "home", "bookmaker": "A", "price": 2.0002, "stake": 50.0, "market": "h2h"},
+            {"outcome": "away", "bookmaker": "B", "price": 2.0002, "stake": 50.0, "market": "h2h"}]
+    v = allocation_presentation(cent, min_profit_pct=0.0, **ctx())
+    assert v["valid"] and v["worst_payout"] == 100.01 and v["profit_eur"] == 0.01, v
+    assert v["profitable"] and v["guarantee_safe"], v
+    # Float artefakt nesmie zhodiť známu pozitívnu hranicu celého centu: 40.00 x 2.50025 je
+    # desatinné presne 100.01 (net +0.01 pri total 100), ale float súčin je 100.00999999999999.
+    # Druhá noha (60.00 x 1.6675 = 100.05) drží worst na prvej nohe.
+    assert 40.0 * 2.50025 < 100.01
+    art = [{"outcome": "home", "bookmaker": "A", "price": 2.50025, "stake": 40.0, "market": "h2h"},
+           {"outcome": "away", "bookmaker": "B", "price": 1.6675, "stake": 60.0, "market": "h2h"}]
+    v = allocation_presentation(art, min_profit_pct=0.0, **ctx())
+    assert v["valid"] and v["total_stake"] == 100.0 and v["worst_payout"] == 100.01 and v["profit_eur"] == 0.01, v
+    assert v["profitable"] and v["guarantee_safe"], v
+    # Finding 4: bool stake v error payload serializuj ako null, nie float(True)=1.0
+    v = allocation_presentation([{"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": True, "market": "h2h"},
+                                     {"outcome": "away", "bookmaker": "B", "price": 2.2, "stake": 50.0, "market": "h2h"}])
+    assert v["valid"] is False and "invalid_stake" in v["errors"], v
+    assert v["legs"][0]["stake"] is None and v["legs"][1]["stake"] == 50.0, v
+
 
 if __name__ == "__main__":
     test_cent_sum_and_bounds()
@@ -322,4 +402,5 @@ if __name__ == "__main__":
     test_presentation_invalid_and_thresholds()
     test_review_axis_soccer_floor_and_calc_guards()
     test_dict_cross_markets_with_explicit_market()
+    test_presentation_profit_floor_and_guarantee()
     print("arbitrage_calc_tests: OK")
