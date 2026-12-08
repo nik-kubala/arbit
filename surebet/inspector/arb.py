@@ -1240,7 +1240,7 @@ class ArbSearch:
             with self._lock:
                 owner_thread = getattr(self, "_worker_owner", None) or getattr(self, "_thread", None)
                 if owner_thread is not None and owner_thread.is_alive() \
-                        and claim is not None and claim[0] == int(getattr(self, "_worker_id", 0) or 0):
+                        and claim is not None and self._owns_callback_locked(claim):
                     self._claim_worker_retiring_locked()
                     self.error = f"{type(e).__name__}: {e}"
                     self.running = False

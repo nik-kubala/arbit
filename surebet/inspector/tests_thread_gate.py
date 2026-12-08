@@ -703,6 +703,49 @@ def test_successful_callback_keeps_preexisting_stopping() -> None:
 
 
 
+def test_snapshot_exception_after_run_replacement():
+    from unittest.mock import patch
+    from .arb import log
+
+    arb, _, record = _callback_arb(_Clock(), _Writer())
+    release_worker, caught, resume_handler = (threading.Event() for _ in range(3))
+    worker = threading.Thread(target=release_worker.wait, daemon=True)
+    arb._thread = worker
+    arb._set_worker_owner(worker)
+    worker.start()
+    callback = None
+    try:
+        assert arb.start()[0]
+        old = arb.compare.run["id"]
+        record.update(run_id=old, worker_id=arb._worker_id)
+        fault = ValueError("snapshot run A")
+
+        def after_unlock(msg, exc_type, exc, **kwargs):
+            assert exc is fault and kwargs["exc_info"]
+            caught.set()
+            assert resume_handler.wait(5)
+
+        with patch.object(arb, "_meta", side_effect=fault), patch.object(log, "error", after_unlock):
+            callback = threading.Thread(target=arb._on_revalidation_transition, args=(record,))
+            callback.start()
+            assert caught.wait(5), "callback never reached its snapshot exception handler"
+            assert arb.start()[0]
+            successor = arb.compare.run["id"]
+            assert successor != old and arb._thread is worker and worker.is_alive()
+            resume_handler.set()
+            callback.join(5)
+        assert not callback.is_alive()
+        assert arb.compare.run["id"] == successor and arb.running and arb.error is None
+        assert not arb._worker_stopping
+    finally:
+        resume_handler.set()
+        release_worker.set()
+        worker.join(5)
+        if callback is not None:
+            callback.join(5)
+        arb.stop()
+
+
 def run() -> None:
     test_start_rejected_during_stop_finalization()
     test_start_rejected_after_stop_timeout_until_worker_exits()
@@ -713,6 +756,7 @@ def run() -> None:
     test_revalidation_write_failure_claims_current_worker_before_start()
     test_late_old_run_callback_ignored_after_successor_redispatch_same_worker()
     test_old_callback_write_failure_does_not_demote_successor()
+    test_snapshot_exception_after_run_replacement()
     test_successful_callback_keeps_preexisting_stopping()
     print("inspector thread-gate tests: OK")
 
