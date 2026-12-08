@@ -381,6 +381,13 @@ export function pickDetail(detailJobs, history, {neverShare, bgShare, farShare},
   const recent = history.slice(-window);
   const ratio = pred => recent.length ? recent.filter(pred).length / recent.length : 0;
   const isNever = j => j.never, isBackground = j => j.tier === 'unmatched' && !j.cls, isFar = j => j.far;
+  // Pri veľkom rade známych neprečítaných zápasov dočasne presuň časť opakovaní na prvé čítanie.
+  // Silnejšia priorita alebo malý rad ponechá bežnú rezervu. Ostatné lanes a celkové tempo sa nemenia.
+  if (neverShare > 0 && detailJobs.length >= window && detailJobs[0].cls < 2) {
+    let unread = 0;
+    for (const j of detailJobs) if (j.never && j.countTables > 0) unread++;
+    if (unread >= window) neverShare = Math.max(neverShare, Math.min(0.8, unread / detailJobs.length));
+  }
   if (ratio(isNever) < neverShare) {
     let best = detailJobs.find(isNever);
     if (best?.cls) return best; // overená identita, splatný detail alebo manifest pred odhadom výnosu

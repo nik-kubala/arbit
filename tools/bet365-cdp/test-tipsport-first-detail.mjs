@@ -166,8 +166,9 @@ function replay(world, hours, {manifest = true} = {}) {
   const withoutM = replay(makeWorld({}), 8, {manifest: false});
   assert.ok(withM.counts.detail > 0 && withoutM.counts.detail > 0, 'detail lane beží v oboch');
   assert.equal(withM.counts.detail, withoutM.counts.detail, 'rovnaký rozpočet detailov – mení sa len poradie');
-  const gain = withM.eligCovered / Math.max(1, withoutM.eligCovered);
-  assert.ok(gain >= 1.5, `manifest zrýchli prvé detaily aspoň 1,5× (${withM.eligCovered} vs ${withoutM.eligCovered} z ${withM.eligTotal})`);
+  // Rýchlejší nábeh bez manifestu zmenšuje pomer; sleduj absolútne pokrytie oboch skupín pri rovnakom rozpočte.
+  assert.ok(withoutM.eligCovered >= 400 && withM.eligCovered > withoutM.eligCovered,
+    `prvé čítanie obnoví aspoň 400/823 aj bez manifestu; so známou medzerou viac (${withM.eligCovered}/${withoutM.eligCovered})`);
   assert.ok(withM.neverPicks > withoutM.neverPicks, 'preferencia sa prejavuje v never voľbách');
   console.log(`mk: pokrytie ${withM.eligCovered}/${withM.eligTotal} vs bez manifestu ${withoutM.eligCovered}/${withoutM.eligTotal} pri rovnakom rozpočte ${withM.counts.detail} detailov`);
 }
@@ -256,6 +257,18 @@ function replay(world, hours, {manifest = true} = {}) {
   assert.equal(pickDetail(jobs(), history, shares).id, 'small', 'aj dlhšie čakajúci malý zápas musí dostať prvé čítanie');
   plan.scheduling.tipsport.rows.small[5] = 1;
   assert.equal(pickDetail(jobs(), [], shares).id, 'small', 'preukázaná medzera má prednosť pred odhadom výnosu');
+}
+
+// Veľký studený katalóg: viac prvých čítaní, ale nie na úkor overenej obnovy alebo posledných opakovaní.
+{
+  const rep = {id: 'repeat', cls: 1, tier: 'unmatched', never: false};
+  const newJobs = Array.from({length: 40}, (_, i) => ({id: String(i), countTables: 40, never: true, cls: 0, tier: 'unmatched'}));
+  const history = n => Array.from({length: 20}, (_, i) => ({never: i < n, cls: 0, tier: 'unmatched'}));
+  const shares = {neverShare: 0.25, bgShare: 0.15, farShare: 0.33};
+  assert.equal(pickDetail([rep, ...newJobs], history(8), shares).never, true);
+  assert.equal(pickDetail([rep, ...newJobs], history(16), shares).id, 'repeat');
+  assert.equal(pickDetail([{...rep, cls: 3}, ...newJobs], history(8), shares).id, 'repeat');
+  assert.equal(pickDetail([rep, newJobs[0]], history(8), shares).id, 'repeat');
 }
 
 // --- 5. čerstvosť detail-only kľúčov sa preferenciou nezhorší pod úroveň bežného sveta ----------------
