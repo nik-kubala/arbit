@@ -15,6 +15,7 @@ import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs'
 import {assertTipsportRoute, gatewayVerification} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {SynottipAuth401} from './synottip-auth401.mjs';
+import {observeSynottipDocument} from './synottip-document.mjs';
 import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
 import {createQueue} from './queue.mjs';
 import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
@@ -1090,6 +1091,8 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       if (off(S.site) || d.paused()) continue;
       // Token relácie stránka pri zakázaných skriptoch sama nezíska – bootstrapuje ho lenive kolektor
       // vlastným fetchom GetLiveInitData (tipos.mjs _bootstrap) v tej istej stránke; žiadne čítanie prevádzky.
+      if (S.site === 'synottip') observeSynottipDocument(tab.s, ledger.mainFrameId, S.origin,
+        row => say('Synottip: main_document ' + JSON.stringify(row)));
       if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) continue;
       await checkLanding(tab, ledger);
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
@@ -1122,7 +1125,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
 const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
-SELF.push(path.join(HERE, 'synottip-auth401.mjs'));
+SELF.push(path.join(HERE, 'synottip-auth401.mjs'), path.join(HERE, 'synottip-document.mjs'));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
 // zmena rozpočtov/povolení v bookmakers.json alebo source_budgets.json teda nabehne bez zásahu človeka.
