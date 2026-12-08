@@ -347,6 +347,7 @@ export function planNext({
     const viewCovered = !!(row && row.dk > 0 && row.dd === 0 && !(row.mk > 0));
     const ordScore = viewCovered && !wanted.has(m.id) ? score * 0.25 : score;
     due.push({id: m.id, score: ordScore, baseScore: score, cls, lead, viewCovered,
+      countTables: m.countTables ?? 0, firstSeen: m.firstSeen,
       ek: row ? row.ek : null, mk: row ? row.mk : 0, tier, never: !m.detailAt, startIn, start: start ?? Infinity,
       far: startIn === Infinity || startIn > (targets.at(-1) || [48, 1800])[0] * 3600});
   }
@@ -381,8 +382,19 @@ export function pickDetail(detailJobs, history, {neverShare, bgShare, farShare},
   const ratio = pred => recent.length ? recent.filter(pred).length / recent.length : 0;
   const isNever = j => j.never, isBackground = j => j.tier === 'unmatched' && !j.cls, isFar = j => j.far;
   if (ratio(isNever) < neverShare) {
-    const j = detailJobs.find(x => x.never);
-    if (j) return j;
+    let best = detailJobs.find(isNever);
+    if (best?.cls) return best; // overená identita, splatný detail alebo manifest pred odhadom výnosu
+    if (best) {
+      // Jedno FIFO čítanie po štyroch prvých čítaniach chráni úzke aj neznáme ponuky.
+      const fifo = recent.filter(isNever).length >= 4 && !recent.some(x => x.fifo);
+      for (const j of detailJobs) {
+        if (!j.never) continue;
+        if (fifo ? (j.firstSeen ?? Infinity) < (best.firstSeen ?? Infinity)
+                 : (j.countTables ?? 0) > (best.countTables ?? 0)) best = j;
+      }
+      if (fifo) best.fifo = true;
+      return best;
+    }
   }
   if (ratio(isBackground) < bgShare) {
     const j = detailJobs.find(isBackground);

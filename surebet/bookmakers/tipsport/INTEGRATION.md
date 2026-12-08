@@ -119,6 +119,8 @@ Gateway si v `tipsport-structure.json` pri `sites.json` pamätá, ktoré zápasy
 
 Šiesty prvok `scheduling.tipsport.rows[matchId]` je počet známych trhov čakajúcich na detail. Slúži výlučne na poradie požiadaviek. Do OddsStore z neho neprejde cena, dostupnosť, klasifikácia ani potvrdenie. Rovnaké `eventId` a `oppId` nevylučujú zmenu periódy či vyhodnotenia. Na návrat detailovej klasifikácie treba nový detail; opakovanie detailu len kvôli bunkám obnoviteľným pohľadom nemá jeho prioritu. Rozpočet, rezerva pozadia a pravidlá presnej revalidácie sa nemenia.
 
+Ak Gateway nedáva silnejší signál a na rade je rezervovaný prvý detail, zberač preferuje zápas s vyšším natívnym `countEventTables`. Splatný kurz obnoviteľný pohľadom nie je dôvod minúť tento slot. V okne 20 detailov s aspoň štyrmi prvými čítaniami dostane pri ďalšom rezervovanom výbere prednosť najdlhšie čakajúci známy zápas, ak také čítanie v okne ešte nebolo. Počet tabuliek nehovorí nič o použiteľnosti ani o vyhodnotení trhu.
+
 `ops.detail.{never_picks,repeat_picks,gap_picks,view_covered_repeats}` meria výber práce, nie úspech na zdroji. Účinok overuj oproti rovnakým pôvodným kľúčom a podľa vlastných potvrdení trhov; samotný počet obnovených záznamov na disku nie je pokrytie.
 
 ## Známe obmedzenia

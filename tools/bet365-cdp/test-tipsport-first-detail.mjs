@@ -243,6 +243,21 @@ function replay(world, hours, {manifest = true} = {}) {
   assert.equal(pickLane({verify: false, discovery: false, view: true, detail: true}, laneHist, {}), 'detail', 'backfill rezerva lane drží');
 }
 
+// Katalógový počet je signál len v rezervovanom prvom čítaní bez silnejšieho dôkazu.
+{
+  const now = 5000, matches = new MatchBook();
+  matches.observe('small', {countTables: 2, start: now + 8000}, 100);
+  matches.observe('wide', {countTables: 42, start: now + 9000}, 400);
+  const plan = {at: now, scheduling: {tipsport: {rows: {small: [1, 1, 1, now - 60, 0, 0]}}}};
+  const jobs = () => planNext({now, matches, views: new ViewBook(), discovery: {complete: true, finishedAt: now}, plan}).detailJobs;
+  const shares = {neverShare: 0.25, bgShare: 0.15, farShare: 0.33};
+  const history = Array.from({length: 20}, (_, i) => ({never: i < 4, cls: 0, tier: 'unmatched'}));
+  assert.equal(pickDetail(jobs(), [], shares).id, 'wide', 'splatný pohľad nemá obsadiť prieskumný detail');
+  assert.equal(pickDetail(jobs(), history, shares).id, 'small', 'aj dlhšie čakajúci malý zápas musí dostať prvé čítanie');
+  plan.scheduling.tipsport.rows.small[5] = 1;
+  assert.equal(pickDetail(jobs(), [], shares).id, 'small', 'preukázaná medzera má prednosť pred odhadom výnosu');
+}
+
 // --- 5. čerstvosť detail-only kľúčov sa preferenciou nezhorší pod úroveň bežného sveta ----------------
 {
   const r = replay(makeWorld({}), 8, {manifest: true});

@@ -656,7 +656,7 @@ export class TipsportCollector {
       if (lane === 'view' && viewDue) return await execView(viewDue);
       if (lane === 'detail') {
         if (detailPick) {
-          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far});
+          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far, fifo: !!detailPick.fifo});
           if (this.detailHistory.length > 40) this.detailHistory.shift();
           // Telemetria výberu (nie obsahu odpovede): prvé čítanie vs opakovanie, dôkazná medzera
           // štruktúry z manifestu a mŕtva práca view-covered opakovaní – produkčne overiteľné čísla.
