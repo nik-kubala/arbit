@@ -192,6 +192,11 @@ def _failed_exact_refresh():
             patch.object(main, "_INGEST_VERIFY_COOLDOWN", {}), patch.object(main, "_ANOMALY_RECHECK", {}), \
             patch("time.time", return_value=NOW):
         result = main._verify_ingest([rich], lambda: [rich])
+        assert len(requests) == 1 and requests[0].force_fresh and result == []
+        requests.clear()
+        main._INGEST_VERIFY_COOLDOWN.clear()  # isolate the ROI latch from retry pacing
+        lower = replace(rich, profit_pct=8.)
+        result = main._verify_ingest([lower], lambda: [lower])
     assert len(requests) == 1 and requests[0].force_fresh and requests[0].selection_ids == ("AlphaSK-home",)
     assert result == []
 

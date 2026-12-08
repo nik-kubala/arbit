@@ -1188,9 +1188,11 @@ def _verify_ingest(surebets: list, recompute, refresh_proofs=None) -> list:
     for sb in sorted(surebets, key=lambda x: -x.profit_pct):
         anom = consistency.evaluate_price_anomalies(sb, now=now, policy=policy)
         force_fresh = bool(anom.requires_recheck)
-        detected_at = None
+        candidate = f"{sb.event.id}|{sb.market}"
         if force_fresh and policy.requires_high_roi_review(sb.profit_pct):
-            _, detected_at = _ANOMALY_RECHECK.setdefault(f"{sb.event.id}|{sb.market}", (anom, now))
+            _ANOMALY_RECHECK.setdefault(candidate, (anom, now))
+        latched = _ANOMALY_RECHECK.get(candidate)
+        detected_at = latched[1] if latched else None
         for leg in sb.legs:
             runner = runtime.find(leg.bookmaker)
             fields = publication.native_fields(leg)
