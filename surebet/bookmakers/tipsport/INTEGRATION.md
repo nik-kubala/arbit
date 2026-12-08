@@ -113,6 +113,14 @@ Prvú opravu `5b0c8dd` nahradilo v `2afa641` potvrdenie jednotlivého trhu v spo
 
 `surebetctl`: oprava `df4ed90` zachovala generácie, ale pri oddelenom Pythone a `PYTHONPATH` vybrala starý zapisovač z venv. Od 7. 12. 22:02 je nainštalovaný `70e3848450543d8b42140c30f333d0a403a1ee1c`. Berie interpreter a modul osobitne z bežiaceho procesu; pri inom pripojenom zapisovači alebo nekompatibilnej schéme zápis odmietne. `SiteStates` upravuje pôvodný dokument pod `sites.lock` a nahrádza ho atómovo. Záloha odkazu pred touto výmenou: `/root/backup-surebetctl-split-zliXPFT3/surebetctl.link`. Návrat samotného odkazu nevyžaduje reštart; so starým odkazom nepoužívať mutácie. Pri návrate nikdy neobnovovať starú kópiu produkčného `sites.json`.
 
+## Prvý detail po reštarte
+
+Gateway si v `tipsport-structure.json` pri `sites.json` pamätá, ktoré zápasy mali v plnom detaile použiteľné trhy. Súbor je viazaný na generáciu zdroja, schému a verziu klasifikátora; najviac 1 200 zápasov a 1 MiB. Prvé nasadenie začína bez súboru. Poškodený alebo nečitateľný súbor nesmie zablokovať príjem.
+
+Šiesty prvok `scheduling.tipsport.rows[matchId]` je počet známych trhov čakajúcich na detail. Slúži výlučne na poradie požiadaviek. Do OddsStore z neho neprejde cena, dostupnosť, klasifikácia ani potvrdenie. Rovnaké `eventId` a `oppId` nevylučujú zmenu periódy či vyhodnotenia. Na návrat detailovej klasifikácie treba nový detail; opakovanie detailu len kvôli bunkám obnoviteľným pohľadom nemá jeho prioritu. Rozpočet, rezerva pozadia a pravidlá presnej revalidácie sa nemenia.
+
+`ops.detail.{never_picks,repeat_picks,gap_picks,view_covered_repeats}` meria výber práce, nie úspech na zdroji. Účinok overuj oproti rovnakým pôvodným kľúčom a podľa vlastných potvrdení trhov; samotný počet obnovených záznamov na disku nie je pokrytie.
+
 ## Známe obmedzenia
 
 Presné okno ani kľúč aplikačného limitu nie sú známe. Jeden zberač rešpektuje pauzu aj naučený strop; `desired_max_rps: 10` nie je cieľová prevádzková rýchlosť. Pri necelom jednom dopyte za sekundu detailný zber celej ponuky nedokáže dodržať vek 300 s. Neaktuálny trh sa uchováva ako natívny dôkaz, nie ako akčná cena. Identita bez nezávislého dôkazu zostáva diagnostická aj po úspešnej revalidácii ceny. Natívny klient s cookies (B), proxy (E), LIVE a automatické stávkovanie nie sú súčasťou tejto cesty.

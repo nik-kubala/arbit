@@ -205,17 +205,18 @@ export function planNext({
   for (const id of snapUse.boostSet || []) hot.add(String(id));
   const wanted = new Set((((p.wanted || {}).tipsport) || []).map(String));
 
-  // Plánovací signál brány: rows[fid] = [ek, dk, bk, exp, dd] (počty použiteľných trhov, splatné kľúče,
-  // bulk-obnoviteľné, epoch najbližšej expirácie, len-detail) a views[matchView] = [v3_bunky, v3_splatné,
-  // v2_bunky]. Zdroj: klasifikácia brány. Bez fragmentu signál NEEXISTUJE – žiadne domýšľanie z výnosu
-  // pohľadov ani posledných hodnôt; poradie ostáva neutrálne.
+  // Plánovací signál brány: rows[fid] = [ek, dk, bk, exp, dd, mk] (počty použiteľných trhov, splatné kľúče,
+  // bulk-obnoviteľné, epoch najbližšej expirácie, len-detail, zaznamenané trhy čakajúce na prvé detailne
+  // prečítanie od witnessu – 6. prvok je voliteľný, starší producent ho neposiela) a
+  // views[matchView] = [v3_bunky, v3_splatné, v2_bunky]. Zdroj: klasifikácia brány. Bez fragmentu signál
+  // NEEXISTUJE – žiadne domýšľanie z výnosu pohľadov ani posledných hodnôt; poradie ostáva neutrálne.
   const schedRaw = planFresh ? p.scheduling?.tipsport : null;
   const schedRows = schedRaw && typeof schedRaw.rows === 'object' && schedRaw.rows ? schedRaw.rows : null;
   const schedViews = schedRaw && typeof schedRaw.views === 'object' && schedRaw.views ? schedRaw.views : null;
   const rowOf = id => {
     const r = schedRows && schedRows[String(id)];
     return Array.isArray(r) && r.length >= 5 ? {ek: num(r[0]) ?? 0, dk: num(r[1]) ?? 0, bk: num(r[2]) ?? 0,
-      exp: num(r[3]), dd: num(r[4]) ?? 0} : null;
+      exp: num(r[3]), dd: num(r[4]) ?? 0, mk: r.length >= 6 ? num(r[5]) ?? 0 : 0} : null;
   };
   // Hodiny plánu sú na bráne: expirácie sa preložia na hodiny zberača cez p.at (približná zhoda hostov
   // – rovnaký kompromis ako hot/gating; odchýlka sekúnd je oproti 120 s horizontu zanedbateľná).
@@ -329,29 +330,39 @@ export function planNext({
     // Prioritné poradie z MERANEJ splnenosti brány (žiadna heuristika podobnosti):
     //   trieda 3: overený zápas s použiteľnými kľúčmi (verified_* provenance, nikdy hint)
     //   trieda 2: overený zápas bez použiteľných kľúčov
-    //   trieda 1: použiteľné kľúče blízko expirácie / za ňou (bez ohľadu na prekrytie)
-    //   trieda 0: pozadie – objavovanie štruktúry a zápasy bez dôkazu použiteľnosti
+    //   trieda 1: len detailom obnoviteľné kľúče blízko expirácie / za ňou, ALEBO dôkazne chýbajúca
+    //     zaznamenaná štruktúra (mk>0 z manifestu brány – záznamy, ktoré žiadna odpoveď tohto procesu
+    //     detailne nepotvrdila; bez detailu sa v signáli nikdy neobjavia)
+    //   trieda 0: pozadie – objavovanie štruktúry, zápasy bez dôkazu použiteľnosti a zápasy, ktorých
+    //     splatné kľúče sú výlučne bulk-obnoviteľné (obnovujú ich pohľady za zlomok ceny jedného detailu)
     // Bez signálu brány žiadna fikcia: všetko je trieda 0 a poradie drží doterajší skóre.
     const verified = verifiedOf(m.id);
-    const cls = !row ? 0 : (verified && row.ek > 0 ? 3 : verified ? 2 : row.dk > 0 ? 1 : 0);
-    const lead = expiryLead(row);
+    const needDetail = !!row && (row.dd > 0 || row.mk > 0);
+    const cls = !row ? 0 : (verified && row.ek > 0 ? 3 : verified ? 2 : needDetail ? 1 : 0);
+    // Chýbajúca zaznamenaná štruktúra (mk>0) je splatná vždy: ak už má zápas splatný kľúč, drží sa jeho
+    // leadu od expirácie; inak je naliehavejšia než čokoľvek so známou expiráciou – v signáli neexistuje.
+    const lead = row && row.mk > 0 ? (expiryLead(row) === null ? -Infinity : Math.min(expiryLead(row), 0)) : expiryLead(row);
     // Opakovaný detail zápasu, ktorého splatné kľúče sú už všetky bulk-obnoviteľné (pohľady ich držia
     // čerstvé za zlomok ceny), je takmer mŕtva práca: ponecháva sa len pre štruktúru (wanted) a slabne.
-    const viewCovered = !!(row && row.dk > 0 && row.dd === 0);
+    const viewCovered = !!(row && row.dk > 0 && row.dd === 0 && !(row.mk > 0));
     const ordScore = viewCovered && !wanted.has(m.id) ? score * 0.25 : score;
     due.push({id: m.id, score: ordScore, baseScore: score, cls, lead, viewCovered,
-      ek: row ? row.ek : null, tier, never: !m.detailAt, startIn, start: start ?? Infinity,
+      ek: row ? row.ek : null, mk: row ? row.mk : 0, tier, never: !m.detailAt, startIn, start: start ?? Infinity,
       far: startIn === Infinity || startIn > (targets.at(-1) || [48, 1800])[0] * 3600});
   }
-  // wanted zápasy, ktoré katalóg (zatiaľ) nepozná – dostanú rovnakú šancu ako neprečítané.
+  // wanted zápasy, ktoré katalóg (zatiaľ) nepozná – dostanú rovnakú šancu ako neprečítané; dôkaz manifestu
+  // z riadku sa nestráca (zápas mimo katalógu stále môže mať zaznamenanú štruktúru z minulého behu).
   for (const id of wanted) {
     if (matches.get(id) || due.some(x => x.id === id) || verifyFixtureIds.has(id) || verifyTargets.has(String(id))) continue;
-    due.push({id, score: 3, baseScore: 3, cls: 0, lead: null, viewCovered: false, ek: null,
-      tier: 'unmatched', never: true, startIn: Infinity, start: Infinity, far: false, unknown: true});
+    const urow = rowOf(id);
+    const umk = urow ? urow.mk : 0;
+    due.push({id, score: 3, baseScore: 3, cls: umk > 0 ? 1 : 0, lead: umk > 0 ? -Infinity : null, viewCovered: false,
+      ek: null, mk: umk, tier: 'unmatched', never: true, startIn: Infinity, start: Infinity, far: false, unknown: true});
   }
   // Poradie: najprv trieda, v rámci nej naliehavosť expirácie (menší lead skôr; expirované sú záporné),
   // potom doterajšie skóre a deterministické rozbitie. Detaily mimo signálu držia len skóre –
-  // správanie bez brány je neutrálne.
+  // správanie bez brány je neutrálne. Zmeškaná obnova známej štruktúry má prednosť pred špekulatívnym
+  // prvým čítaním; dôkazne potrebný prvý detail (mk) sa radí triedou/leadom, nie špekuláciou.
   due.sort((a, b) =>
     (b.cls - a.cls) ||
     ((a.lead === null ? Infinity : a.lead) - (b.lead === null ? Infinity : b.lead)) ||

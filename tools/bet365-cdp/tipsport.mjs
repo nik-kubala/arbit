@@ -145,6 +145,7 @@ export class TipsportCollector {
     this.reqs = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', codes: {}};
     this.ops = {discovery: opStat(), view: opStat(), detail: opStat(), verify: opStat()};
+    Object.assign(this.ops.detail, {never_picks: 0, repeat_picks: 0, gap_picks: 0, view_covered_repeats: 0});
     this.srlFiltered = 0;
     this.wrongHost = 0; this.pageFail = 0;
     this.exit = null;
@@ -657,6 +658,12 @@ export class TipsportCollector {
         if (detailPick) {
           this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far});
           if (this.detailHistory.length > 40) this.detailHistory.shift();
+          // Telemetria výberu (nie obsahu odpovede): prvé čítanie vs opakovanie, dôkazná medzera
+          // štruktúry z manifestu a mŕtva práca view-covered opakovaní – produkčne overiteľné čísla.
+          const dt = this.ops.detail;
+          dt[detailPick.never ? 'never_picks' : 'repeat_picks'] = (dt[detailPick.never ? 'never_picks' : 'repeat_picks'] || 0) + 1;
+          if (detailPick.mk > 0) dt.gap_picks = (dt.gap_picks || 0) + 1;
+          if (!detailPick.never && detailPick.viewCovered) dt.view_covered_repeats = (dt.view_covered_repeats || 0) + 1;
           return await this.execute('detail:' + detailPick.id, () => this.runDetail(detailPick.id), {kind: 'detail', fixtureId: detailPick.id});
         }
         if (viewForVerify) { markVerifyView(); return await execView(viewForVerify); }

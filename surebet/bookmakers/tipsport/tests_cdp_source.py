@@ -787,7 +787,7 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
                  opp_under=2766116578, odd_over=7.1, odd_under=12.3, view="WIN")
     assert src.accept(view) is None
     sched = src.plan(n)["scheduling"]
-    assert sched["rows"][EID] == [4, 4, 0, n+90, 4]
+    assert sched["rows"][EID] == [4, 4, 0, n+90, 4, 0]
     assert sched["views"]["WIN"] == [.67, .67, 0]
     # Rovnaké ceny; tretí výber práve umožnil kompaktné potvrdenie celého trhu.
     full = _bulk(n, started=n, start=n+3600, event=2295367321, opp_over=2766116577,
@@ -796,7 +796,7 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
     cells.append(dict(cells[0], id=2766116579, odd=1.15))
     assert src.accept(full) is None
     sched = src.plan(n)["scheduling"]
-    assert sched["rows"][EID] == [4, 3, 0, n+90, 3]
+    assert sched["rows"][EID] == [4, 3, 0, n+90, 3, 0]
     assert sched["views"]["WIN"] == [1, 0, 0]
     assert src.plan(n+200)["scheduling"]["rows"][EID][2] == 1
 
