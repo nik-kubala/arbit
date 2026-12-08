@@ -732,7 +732,7 @@ def run(args) -> int:
             due = time.monotonic() + 35
             while time.monotonic() < due:
                 site = _http_json(gw_base + "/api/status")["sites"]["stake"]
-                if ((site.get("traffic") or {}).get("prematch", {}).get("c") or {}).get("requests", 0) > 0:
+                if ((site.get("traffic") or {}).get(node_env["SUREBET_NAME"], {}).get("c") or {}).get("requests", 0) > 0:
                     break
                 time.sleep(1)
             else:
