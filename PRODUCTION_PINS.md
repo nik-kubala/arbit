@@ -12,6 +12,8 @@ gateway/automat code. Proven false (mount targets are inactive roots, on no impo
 downgraded below to UNPROVEN/not-executed everywhere; configured vs last-run wording unified
 (they are equal; only ExecStart interpreter pins lag).
 
+**Neskoršia zmena (16:32 CET):** tento manifest aj statický graf zachytávajú stav pred obnovou. Pri následnom samostatnom štarte Scannera bola vykonaná revízia `352fcb08d35c08c98a738b13da4e2753b7f0816d`, PID `1441073`. Pozitívne exporty prišli od piatich zdrojov; Tipos zostal v `ACCESS-STOP`. Pre tento zásah platí `SCANNER-GATE.md` v dôkazovom adresári uvedenom vyššie, nie nasledujúca tabuľka zastavených služieb. Diagnostické zmeny Scannera hľadajte v danej revízii; graf nebol po jej nasadení prebudovaný.
+
 ## STOPPED collection — do not mistake for deployed truth
 
 `surebet-server-collection-guard` (d92c2319) exited 1 at **15:24:08 CET**:
