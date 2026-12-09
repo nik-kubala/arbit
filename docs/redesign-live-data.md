@@ -36,6 +36,8 @@ Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `stat
 
 `--upstream` je režim na čítanie; `--scanner-state-path` je samostatný osobný tracker s vlastným `--data-dir`. CLI tieto voľby nepovoľuje naraz. Spustenie jedného režimu preto nedokazuje úplnú náhradu Inspectora. Pre porovnanie ponechať pôvodný Inspector aj jeho databázy nedotknuté; náhľad nesmie spustiť druhý Scanner, `ArbSearch` ani zber.
 
+Operátorské zápisy cez náhľad nepreposielajte. Voliteľná [stránka `/operator` pôvodného Inspectora](odds-inspector.md#ovládanie-hľadania-na-pôvodnom-inspectore) používa jeho existujúce API. Potvrdenie incidentu neobnovuje zber.
+
 Archív má aj serverovú závislosť: produkčný pin Inspectora `cf8aed4e` nemá trasu `/api/arb/history/browse`; integrovaný `1cac17b` ju obsluhuje v `surebet/inspector/server.py`. Samotné nasadenie statických súborov alebo zmena allowlistu náhľadu teda nepridá stránkovanie na starý backend. Neznáma trasa nie je prázdny archív. Kým nie je schválené nasadenie kompatibilného Inspectora, úplný tok overovať iba nad izolovaným backendom.
 
 Pri príprave balíka Inspectora nevyberajte súbory len podľa adresára `surebet/inspector/`. Lokálne načítanie `surebet.inspector.__main__` z revízie `85199a4` zahŕňalo aj zmenené `surebet/review_queue.py` a `surebet/bookmakers/tipos/mapping.py`. Je to dôkaz závislosti, nie pokyn aktualizovať kolektor Tipos: testujte presný balík v oddelenom procese s dočasnými databázami, vrátane pluginov a statických súborov načítavaných až pri HTTP požiadavke.
