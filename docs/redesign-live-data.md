@@ -27,3 +27,11 @@ Inspector `GET /api/arb` spúšťa `ArbSearch.state()` s revalidáciou a zápiso
 `GET /api/app/current` nie je produkčné API Inspectora. Číta výhradne posledný PREMATCH `state.json` bežiaceho Scannera. Pole `surebets` vzniká až po poslednej publikačnej kontrole (`352fcb0`, `surebet/main.py:3436–3438,3472–3495`). Nie je dôkazom odoslania správy ani opätovného overenia v okamihu otvorenia náhľadu. Nikdy nepoužíva `provisional`, `live_state.json`, históriu ani čas zmeny súboru ako náhradu.
 
 Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `state=available|empty|unavailable`, `reason`, `expires_at`, `opportunities[]`. Len platná snímka so stavom `empty` a prázdnym poľom znamená nulový nález. Neisté, nečitateľné alebo príliš staré dáta patria do `unavailable`. Klient skryje kartu pri najskoršom termíne snímky, príležitosti, nohy, platnosti identity alebo začiatku zápasu aj medzi čítaniami. Keď vyprší posledná karta z neprázdnej snímky, ponuka je nedostupná, nie prázdna. `profit` je ROI v percentách; `legs[].updated` patrí k danej nohe. `first_seen` nie je čas potvrdenia ceny. Výstup Scannera sám nevystavuje `publication_verified` ani `sent_at`.
+
+## Podmienky vedľajšieho nasadenia
+
+`--upstream` je režim na čítanie; `--scanner-state-path` je samostatný osobný tracker s vlastným `--data-dir`. CLI tieto voľby nepovoľuje naraz. Spustenie jedného režimu preto nedokazuje úplnú náhradu Inspectora. Pre porovnanie ponechať pôvodný Inspector aj jeho databázy nedotknuté; náhľad nesmie spustiť druhý Scanner, `ArbSearch` ani zber.
+
+Pre prvú rezerváciu nestačí zobrazovaný názov trhu: producent musí do publikovaného riadka zapísať `canonical_market`. Produkčná revízia `352fcb0` toto pole neobsahuje; lokálny kandidát Scannera `16c29d1` ho pridáva na tej istej báze. Nenasadzovať namiesto neho celú vetvu Inspectora. Bez poľa osobný tracker rezerváciu odmietne; história nie je náhradný zdroj.
+
+Návrat po teste: zastaviť iba vedľajší proces. Ak boli vykonané osobné zápisy, zachovať SQLite ledger; pôvodný JSON po nových transakciách nie je bezstratová záloha. Samotné zobrazenie archívu nie je dôvod na migráciu žiadnej databázy.
