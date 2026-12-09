@@ -647,8 +647,9 @@ class ScannerHistory:
                     changes.append(prior)
                 elif prior['state'] == 'active':
                     prior = {**prior, 'state': 'invalid', 'invalid_at': at, 'last_seen': at,
-                             'reason': 'Scanner už kombináciu v tomto skene nenašiel.',
-                             'end_kind': 'ended', 'actionable': False}
+                             'reason': ('Scanner už kombináciu v tomto skene nenašiel; '
+                                        'bez priameho merania ceny/zisku príčina nie je známa.'),
+                             'end_kind': 'ended', 'end_cause': 'unknown', 'actionable': False}
                     changes.append(prior)
                 if final:
                     current[key] = prior

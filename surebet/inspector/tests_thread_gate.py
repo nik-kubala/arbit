@@ -472,8 +472,7 @@ def _callback_arb(clock, writer):
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda *a: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda o, n: "gone"
-    arb._why_cause = lambda o, n: "below_threshold"
+    arb._terminal_reason = lambda o, n: ("gone", "below_threshold")
     lane.profile = {"name": "p", "version": 1, "digest": "d"}
     arb._meta = lambda lane_, inp: {"lane": lane_.key,
                                     "profile": {"name": "p", "version": 1, "digest": "d"},

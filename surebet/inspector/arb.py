@@ -28,6 +28,7 @@ from itertools import combinations
 from .. import config, consistency, match_profiles, settlement
 from ..arbitrage import classify_opportunities
 from ..ingestion import deeplink, freshness
+from ..ingestion.contract import market_confirmed_at
 from ..incremental_match import MatchMemo
 from ..matcher import current_cohort, resolve_verified
 from ..match_store import MatchStore, evidence_snapshot
@@ -87,21 +88,47 @@ def _now_from_clock(search) -> float | None:
 # príčiny v mieste terminácie — nikdy parsovaním slovenského `reason`.
 _END_EXPIRED = {"identity_expired", "quote_stale", "native_stale", "started",
                 "quote_expired", "over_age"}
+# Len explicitné veto pred publikáciou / identity revocácia. Zmena ceny, vek
+# alebo absencia v pohľade po aktívnej epizóde sú ended, nikdy rejected.
 _END_REJECTED = {"now_invalid", "identity_unverified", "identity_group_unverified", "no_legs",
                  "event_invalid", "identity_conflict", "native_invalid", "native_missing",
                  "quote_provenance", "quote_not_merged", "leg_unquoted", "orientation_unverified",
                  "carrier_unverified", "continuity_broken", "missing_confirmed_at", "pending_recheck",
                  "family_changed", "cohort_conflict", "operator_incorrect_match"}
+# Lokálne pozorované fakty aktuálneho pohľadu (stream/zápas/trh/výber nie sú
+# práve pozorované) — ended, ale s vlastným stabilným kódom, nie plošné unknown.
+_END_ENDED = {"native_unavailable", "stream_unavailable", "fixture_not_observed",
+              "fixture_removed", "market_not_observed", "market_removed",
+              "selection_not_observed", "selection_removed", "market_suspended",
+              "selection_suspended", "unknown", "below_threshold", "eligibility",
+              "censored_close", "closed", "disappeared", "price_changed",
+              "quote_price_changed"}
+# Skutočné identity veto/expirácia: terminálny riadok vtedy identity_verified=False.
+# Bežný koniec (cena/vek/zmiznutie z pohľadu) overenú identitu NEruší.
+_IDENTITY_REVOKE = {"operator_incorrect_match", "family_changed", "cohort_conflict",
+                    "identity_expired", "identity_unverified", "identity_group_unverified",
+                    "identity_conflict", "orientation_unverified", "carrier_unverified",
+                    "native_conflict", "native_header", "continuity_changed",
+                    "continuity_unverified"}
 
 
 def _end_kind_for_cause(cause: str | None) -> str:
-    if cause in _END_EXPIRED or (cause or "").endswith("_stale") or (cause or "").endswith("_expired"):
+    c = str(cause or "").removeprefix("blocked:")
+    if c in _END_EXPIRED or c.endswith("_stale") or c.endswith("_expired"):
         return "expired"
-    if cause in _END_REJECTED or (cause or "").startswith("native_") or (cause or "").startswith("leg_") \
-            or (cause or "").startswith("identity_") and cause != "identity_expired" \
-            or (cause or "").startswith("blocked:"):
+    if c in _END_ENDED:
+        return "ended"
+    if c in _END_REJECTED or c.startswith("native_") or c.startswith("leg_") \
+            or c.startswith("identity_") and c != "identity_expired":
         return "rejected"
     return "ended"
+
+
+def _identity_revoked(cause: str | None) -> bool:
+    """True len pri skutočnom identity veto/expirácii/revokácii operátora."""
+    c = str(cause or "").removeprefix("blocked:")
+    return c in _IDENTITY_REVOKE or c.startswith("identity_") \
+        or c in ("native_conflict", "native_header")
 
 
 @dataclass
@@ -277,12 +304,11 @@ class Lane:
             counts["live" if live else "prematch"] += 1
             rec = search._record(sb, live, max_age, now, family, rating, diagnostic is not None)
             old = self.opps.get(rec["key"])
-            if old is not None:
+            if old is not None and old["state"] == "active":
                 rec["first_seen"] = old["first_seen"]
                 rec["best_profit"] = max(old.get("best_profit", 0), rec["profit"])
                 rec["changes"] = old.get("changes", 0) + (old["profit"] != rec["profit"])
-                if old["state"] == "active":
-                    rec["active_since"] = old["active_since"]
+                rec["active_since"] = old["active_since"]
             # Adopcia až PO priradení epizódy: predchádzajúci genuine výsledok
             # smie prejsť len pri zhodnom fingerprint + episode tagu tejto epizódy.
             if search.revalidator is not None:
@@ -307,10 +333,14 @@ class Lane:
                 if not el["ok"]:
                     reason, cause, kind = el["reason"], "eligibility", "ended"
                 else:
-                    reason, cause, kind = search._why(opp, now), search._why_cause(opp, now), None
+                    reason, cause = search._terminal_reason(opp, now)
                     kind = _end_kind_for_cause(cause)
-                opp.update(state="invalid", invalid_at=now, identity_verified=False, last_seen=max(float(opp.get("last_seen") or 0.0), float(now)),
-                           reason=reason, end_cause=cause, end_kind=kind)
+                fields = {"state": "invalid", "invalid_at": now,
+                          "last_seen": max(float(opp.get("last_seen") or 0.0), float(now)),
+                          "reason": reason, "end_cause": cause, "end_kind": kind}
+                if _identity_revoked(cause):
+                    fields["identity_verified"] = False
+                opp.update(fields)
                 changes.append(opp)
         self._prune(now)
         self._diagnostic_revision = check.evidence.revision
@@ -413,20 +443,29 @@ class Lane:
 
     def close_all(self, now: float, reason: str, *, censored: bool = False, end_cause: str | None = None) -> list[dict]:
         """Ukončí aktívne výskyty (chyba, pauza tieňa, zmena profilu); censored = životnosť sa nezapočíta.
-        `end_kind` zo stabilnej príčiny (`end_cause` alebo censored→ended), nikdy zo slovenčiny."""
+        `end_kind` zo stabilnej príčiny (`end_cause` alebo censored→ended), nikdy zo slovenčiny.
+        Identity revocácia len pri explicitnom identity veto (`end_cause`)."""
         changes = []
         cause = end_cause or ("censored_close" if censored else "closed")
         kind = "ended" if censored and end_cause is None else _end_kind_for_cause(cause)
+        revoked = _identity_revoked(cause)
         for opp in self.opps.values():
             if opp["state"] == "active":
-                opp.update(state="invalid", invalid_at=now, reason=reason, identity_verified=False,
-                           censored=censored, end_cause=cause, end_kind=kind)
+                fields = {"state": "invalid", "invalid_at": now, "reason": reason,
+                          "censored": censored, "end_cause": cause, "end_kind": kind}
+                if revoked:
+                    fields["identity_verified"] = False
+                opp.update(fields)
                 changes.append(opp)
         self._active.clear()
         return changes
 
     def revalidate(self, now: float, evidence, family: dict, stamps_for) -> list[dict]:
-        """Bodová kontrola aktívnych príležitostí pri čítaní stavu (rovnaká snímka pre obe dráhy)."""
+        """Bodová kontrola aktívnych príležitostí pri čítaní stavu (rovnaká snímka pre obe dráhy).
+        Dôvod tvrdí len pozorované vo vetve, ktorá ukončila. Pri ``native_valid``
+        false sa raz zavolá ``_terminal_reason`` pre konkrétny pozorovaný detail
+        (napr. zmena ceny na tom istom zápase — prípad #2645); keď ani ten nič
+        konkrétne nedá, ``native_invalid`` bez špekulácie."""
         search, changes, checked = self.search, [], {}
         stamps = stamps_for() if (self._active and family == self._diagnostic_family
                                   and evidence.revision == self._diagnostic_revision) else {}
@@ -434,22 +473,36 @@ class Lane:
             fam = {l["bookmaker"]: l["family"] for l in self.opps[key]["legs"]}
             cause = None
             if native is None:
-                why = search._block_reason(sb, evidence, now, max_age, fam)
-                cause = why
+                code = search._block_reason(sb, evidence, now, max_age, fam)
+                if code is None:
+                    self.opps[key]["identity_valid_until"] = sb.identity_valid_until
+                    continue
+                # Exaktný kód validátora ostáva príčinou (started -> expired);
+                # ľudský popis len keď je dostupný a nič netvrdí navyše.
+                _detail = {"started": "zápas sa začal"}.get(code)
+                why, cause = (_detail or code), code
             elif (now < self.last_run or sb.event.live not in stamps or not confidence.same_members(
                     self._diagnostic_stamps.get(sb.event.live, {}), stamps[sb.event.live], sb.event.members)):
                 why, cause = "zmenili sa dôkazy alebo konkurenti párovania", "stamp_changed"
             elif ((not sb.event.live and any(native[mid].start.timestamp() <= now for mid in sb.event.members))):
                 why, cause = "zápas sa začal", "started"
             elif not confidence.native_valid(sb, native, now, max_age, search.hub.current_fixture, checked):
-                why, cause = "natívna noha už nie je aktuálna", "native_invalid"
+                detail_reason, detail_cause = search._terminal_reason(self.opps[key], now)
+                if detail_cause != "unknown":
+                    why, cause = detail_reason, detail_cause
+                else:
+                    why, cause = ("natívnu cenu/autoritu už aktuálny pohľad nepotvrdzuje",
+                                  "native_invalid")
             else:
                 why = None
             if why is not None:
-                wcause = cause or search._why_cause(self.opps[key], now)
-                self.opps[key].update(state="invalid", invalid_at=now, reason=f"{why}: {search._why(self.opps[key], now)}", last_seen=max(float(self.opps[key].get("last_seen") or 0.0), float(now)),
-                                      identity_verified=False, end_cause=wcause,
-                                      end_kind=_end_kind_for_cause(wcause))
+                wcause = cause or "unknown"
+                fields = {"state": "invalid", "invalid_at": now, "reason": why,
+                          "last_seen": max(float(self.opps[key].get("last_seen") or 0.0), float(now)),
+                          "end_cause": wcause, "end_kind": _end_kind_for_cause(wcause)}
+                if _identity_revoked(wcause):
+                    fields["identity_verified"] = False
+                self.opps[key].update(fields)
                 del self._active[key]
                 changes.append(self.opps[key])
             else:
@@ -1891,13 +1944,13 @@ class ArbSearch:
 
     def _block_reason(self, sb, evidence, now, max_age, family):
         if any(self.hub.family(leg.bookmaker)["family"] != family.get(leg.bookmaker) for leg in sb.legs):
-            return "rodina stávkovky sa zmenila"
+            return "family_changed"
         why = validate(sb, evidence, now, max_age, current=self.hub.current_fixture)
         if why is not None:
             return why
         if not current_cohort(sb.event, evidence, now, self.hub.identity_candidates):
             sb.identity_verified, sb.identity_valid_until = False, None
-            return "konkurenčný zápas alebo rozporná identita"
+            return "cohort_conflict"
         return None
 
     def _record(self, sb, live: bool, max_age, now: float, family: dict[str, str], rating, diagnostic: bool) -> dict:
@@ -2627,72 +2680,68 @@ class ArbSearch:
             created_rid = row["report_id"]
         return self._im_drive(created_rid, replayed=False)
 
-    def _why(self, opp: dict, now: float) -> str:
-        """Prečo predtým platná príležitosť zmizla – podľa aktuálneho stavu nôh v store a trackeri."""
-        for leg in opp["legs"]:
-            who = f"{leg['bookmaker']}"
-            v = next((s for s in self.hub.streams(leg["bookmaker"], now) if s.id == leg["source"]), None)
-            if v is None or not v.available:
-                return f"{who}: zdroj {leg['source']} nedostupný ({'; '.join(v.why) if v else 'neznámy'})"
-            if self.hub.family(leg["bookmaker"])["family"] != leg["family"]:
-                return f"{who}: rodina stávkovky už nie je overená"
-            tr = self.hub.track((leg["bookmaker"], leg["source"], leg["fixture"]))
-            if tr is None or tr.removed_at is not None:
-                return f"{who}: zápas zmizol z ponuky"
-            fx = tr.fx
-            if fx.live != opp["live"]:
-                return f"{who}: zápas prešiel do LIVE"
-            m = next((x for x in fx.markets if x.id == leg["market_id"]), None)
-            if m is None:
-                return f"{who}: trh odstránený"
-            if m.status != "open":
-                return f"{who}: trh {'pozastavený' if m.status == 'suspended' else m.status}"
-            s = next((x for x in m.selections if x.id == leg["selection_id"]), None)
-            if s is None:
-                return f"{who}: výber odstránený"
-            if s.status != "open" or not s.offered:
-                return f"{who}: výber nie je v ponuke ({s.status})"
-            if s.price != leg["price"]:
-                return f"{who}: kurz sa zmenil {leg['price']} → {s.price}"
-            confirmed = m.confirmed_at or fx.confirmed_at
-            if now > confirmed + (m.max_age or fx.max_age):
-                return f"{who}: kurz expiroval (potvrdený pred {now - confirmed:.0f} s)"
-            if opp["max_age"] and now - confirmed > opp["max_age"]:
-                return f"{who}: kurz starší než limit {opp['max_age']:.0f} s"
-        return "kombinácia už nespĺňa podmienky (marža pod minimom alebo zmena párovania)"
+    def _terminal_reason(self, opp: dict, now: float) -> tuple[str, str]:
+        """Jeden priechod: (ľudský dôvod, stabilná príčina). Dôvod tvrdí len
+        pozorované: stream/zápas/trh/výber, ktorý v aktuálnom pohľade nie je,
+        je pozitívne lokálne pozorovaný fakt s vlastným kódom (*_not_observed);
+        čo pohľad nedokazuje (upstream stiahnutie, ROI, exspirácia bez času
+        potvrdenia), sa netvrdí. Fallback ``unknown`` len keď žiadna kontrola
+        nedala dôkaz (všetky nohy sedia, kombinácia nie je v skene)."""
+        return self._leg_terminal(opp, now) or (
+            "kombinácia už nie je v aktuálnom skene; "
+            "bez priameho merania zisku/ceny príčina nie je známa", "unknown")
 
-    def _why_cause(self, opp: dict, now: float) -> str:
-        """Stabilný kód zodpovedajúci `_why` — rovnaké kontroly, žiadne parsovanie slovenčiny."""
+    def _leg_terminal(self, opp: dict, now: float) -> tuple[str, str] | None:
+        """Prvý pozorovaný dôvod, prečo niektorá noha nie je aktuálna; None = všetky nohy sedia."""
         for leg in opp["legs"]:
+            who = leg["bookmaker"]
             v = next((s for s in self.hub.streams(leg["bookmaker"], now) if s.id == leg["source"]), None)
-            if v is None or not v.available:
-                return "native_unavailable"
-            if self.hub.family(leg["bookmaker"])["family"] != leg["family"]:
-                return "family_changed"
+            if v is None:
+                return (f"{who}: aktuálny pohľad nemá stream {leg['source']} "
+                        "(stream tu a teraz nie je pozorovaný)", "stream_unavailable")
+            if not v.available:
+                why = "; ".join(str(x) for x in (getattr(v, "why", ()) or ())) or "nedostupný"
+                return (f"{who}: stream {leg['source']} nie je aktuálne dostupný ({why})",
+                        "stream_unavailable")
+            if self.hub.family(leg["bookmaker"])["family"] != leg.get("family"):
+                return (f"{who}: rodina stávkovky už nie je overená", "family_changed")
             tr = self.hub.track((leg["bookmaker"], leg["source"], leg["fixture"]))
-            if tr is None or tr.removed_at is not None:
-                return "fixture_removed"
+            if tr is None:
+                return (f"{who}: zápas {leg['fixture']} sa v aktuálnom pohľade nepozoruje "
+                        "(tracker nemá záznam)", "fixture_not_observed")
+            if tr.removed_at is not None:
+                return (f"{who}: zápas {leg['fixture']} už nie je v aktuálnej tracker ponuke",
+                        "fixture_not_observed")
             fx = tr.fx
             if fx.live != opp["live"]:
-                return "started" if not opp["live"] else "ended"
+                return (f"{who}: zápas prešiel do LIVE", "started") if not opp["live"] \
+                    else (f"{who}: zápas skončil LIVE fázu", "ended")
             m = next((x for x in fx.markets if x.id == leg["market_id"]), None)
             if m is None:
-                return "market_removed"
+                return (f"{who}: trh {leg['market_id']} sa v aktuálnom pohľade zápasu nepozoruje",
+                        "market_not_observed")
             if m.status != "open":
-                return "market_suspended"
+                return (f"{who}: trh {'pozastavený' if m.status == 'suspended' else m.status}",
+                        "market_suspended")
             s = next((x for x in m.selections if x.id == leg["selection_id"]), None)
             if s is None:
-                return "selection_removed"
+                return (f"{who}: výber {leg['selection_id']} sa v aktuálnom pohľade trhu nepozoruje",
+                        "selection_not_observed")
             if s.status != "open" or not s.offered:
-                return "selection_suspended"
+                return (f"{who}: výber nie je v ponuke ({s.status})", "selection_suspended")
             if s.price != leg["price"]:
-                return "price_changed"
-            confirmed = m.confirmed_at or fx.confirmed_at
-            if now > confirmed + (m.max_age or fx.max_age):
-                return "quote_stale"
-            if opp["max_age"] and now - confirmed > opp["max_age"]:
-                return "over_age"
-        return "below_threshold"
+                return (f"{who}: kurz sa zmenil {leg['price']} → {s.price}", "price_changed")
+            confirmed, _prov = market_confirmed_at(fx, m, strict=True)
+            if confirmed is None or not math.isfinite(confirmed):
+                return (f"{who}: trh nemá overiteľný potvrdený čas; "
+                        "expirácia týmto pohľadom nie je dokázaná", "unknown")
+            ttl = m.max_age or fx.max_age
+            if ttl is not None and math.isfinite(ttl) and ttl > 0 and now > confirmed + ttl:
+                return (f"{who}: kurz expiroval (overiteľne potvrdený pred {now - confirmed:.0f} s)",
+                        "quote_stale")
+            if opp.get("max_age") and now - confirmed > opp["max_age"]:
+                return (f"{who}: kurz starší než limit {opp['max_age']:.0f} s", "over_age")
+        return None
 
     def _pending_rows(self, now: float) -> tuple[list[dict], set]:
         """I/O pre `_pending` mimo `_lock`: aktívne epizódy Scannera v TTL a skupiny, ktoré Inspector
@@ -2710,7 +2759,7 @@ class ArbSearch:
     def _pending(self, now: float, lane_opps, loaded=None) -> list[dict]:
         """Kandidáti Scannera, ktoré Inspector ešte neoveril: aktívna epizóda producenta `scanner`
         (posledný zápis ≤ TTL kandidáta – mŕtvy Scanner neostane navždy) a KAŽDÁ noha je práve teraz
-        autoritatívne v natívnej ponuke za rovnaký kurz v TTL (`_why_cause` + `current_fixture`). Nikdy nie akčné."""
+        autoritatívne v natívnej ponuke za rovnaký kurz v TTL (`_leg_terminal` + `current_fixture`). Nikdy nie akčné."""
         max_age = config.MAX_ODDS_AGE_MIN * 60 or 300.0
         rows, known = loaded if loaded is not None else self._pending_rows(now)
         from .arb_history import group_key as _gk
@@ -2732,7 +2781,7 @@ class ArbSearch:
                 continue
             probe = {"live": False, "max_age": max_age,
                      "legs": [{**l, "family": families[l["bookmaker"]]} for l in legs]}
-            if self._why_cause(probe, now) != "below_threshold":   # niektorá noha už nie je aktuálna
+            if self._leg_terminal(probe, now) is not None:   # niektorá noha už nie je aktuálna/overiteľná
                 continue
             out_legs = []
             for l in legs:

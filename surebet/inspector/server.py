@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 from .. import match_profiles
 from . import bandwidth
 from .arb import ArbSearch
+from .archive_browse import ArchiveBrowse, BrowseCapacity, CursorExpired
 from .archive_writer import ArchiveMutationBlocked
 from .hub import Hub
 
@@ -76,6 +77,8 @@ class RouteRegistry:
 
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
                 routes: RouteRegistry | None = None) -> ThreadingHTTPServer:
+    browse = ArchiveBrowse()
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -155,6 +158,23 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, arb.state())
             if path == "/api/arb/pending":           # read-only: bez revalidácie a zápisu (GET /api/arb nie je)
                 return self._json(200, arb.pending_view())
+            if path == "/api/arb/history/browse":
+                if arb.history is None:
+                    return self._json(200, {"enabled": False, "rows": [], "total": 0, "next_cursor": None})
+                try:
+                    params = parse_qs(url.query, keep_blank_values=True, max_num_fields=12)
+                    if any(len(values) != 1 for values in params.values()):
+                        raise ValueError("duplicate_parameter")
+                    result = browse.page(arb.history, {k: v[0] for k, v in params.items()})
+                except CursorExpired:
+                    return self._json(410, {"error": "expired_cursor"})
+                except BrowseCapacity:
+                    return self._json(413, {"error": "snapshot_too_large"})
+                except sqlite3.Error:
+                    return self._json(503, {"error": "archive_unavailable"})
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                return self._json(200, result)
             if path == "/api/arb/history":
                 if arb.history is None:
                     return self._json(200, {"enabled": False, "rows": [], "total": 0,
@@ -221,6 +241,27 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                         sport=q.get("sport") or None,
                         bookmaker=q.get("bookmaker") or None,
                         run=q.get("run") or None,
+                        live=q.get("live") or None,
+                        min_profit=_num(q, "min_profit", None, float),
+                        stable=(q.get("stable") or "") in ("1", "true"),
+                    )
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                return self._json(200, {"enabled": True, **res})
+            if path == "/api/arb/history/recent":
+                if arb.history is None:
+                    return self._json(200, {"enabled": False, "rows": [], "total": 0, "next_cursor": None})
+                try:
+                    res = arb.history.recent_episodes(
+                        cursor=q.get("cursor") or None,
+                        limit=_num(q, "limit", 20),
+                        producer=q.get("producer") or None,
+                        lane=q.get("lane") or None,
+                        q=q.get("q") or None,
+                        sport=q.get("sport") or None,
+                        bookmaker=q.get("bookmaker") or None,
+                        run=q.get("run") or None,
+                        group_key=q.get("group_key") or None,
                         live=q.get("live") or None,
                         min_profit=_num(q, "min_profit", None, float),
                     )

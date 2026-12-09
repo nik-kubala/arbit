@@ -136,7 +136,7 @@ def test_detected_then_vetoed_before_active_recorded_once():
         arb._record = _fake_record_factory(clock)
         arb._block_reason = lambda sb, ev, at, ma, fam: "quote_stale"
         arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-        arb._why = lambda opp, n: "gone"
+        arb._terminal_reason = lambda opp, n: ("gone", "below_threshold")
         sb = _sb(clock)
         inp, chk = _inp(now), _check(now)
         meta_run = "run1"
@@ -209,7 +209,7 @@ def test_unchanged_price_still_advances_last_seen_and_verification():
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda sb, ev, at, ma, fam: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda opp, n: "gone"
+    arb._terminal_reason = lambda opp, n: ("gone", "below_threshold")
     sb = _sb(clock)
     c1 = lane.apply(_comp([(sb, False, 300.0, None)]), _inp(now), _check(now))
     assert len([c for c in c1 if c["key"] == sb.key]) == 1, c1
@@ -238,7 +238,7 @@ def test_live_confirmed_allocation_shown_and_blocked_revalidation_safe():
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda sb, ev, at, ma, fam: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda opp, n: "gone"
+    arb._terminal_reason = lambda opp, n: ("gone", "below_threshold")
     sb = _sb(clock, live=True)
     lane.apply(_comp([(sb, True, 300.0, None)]), _inp(now), _check(now))
     row = lane.opps[sb.key]
@@ -297,8 +297,7 @@ def test_pending_trigger_frozen_and_fenced_across_unlocked_commit():
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda sb, ev, at, ma, fam: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda opp, n: "gone"
-    arb._why_cause = lambda opp, n: "below_threshold"
+    arb._terminal_reason = lambda opp, n: ("gone", "below_threshold")
     # minimal _lane_run surface (no compute/history needed beyond _finish)
     lane.params = {"diagnostic": False}
     arb.compare = SimpleNamespace(run=None, closed=lambda k, o: None, processed=lambda *a, **k: None)
@@ -380,7 +379,7 @@ def test_revalidation_callback_fenced_by_fingerprint():
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda *a: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda o, n: "gone"; arb._why_cause = lambda o, n: "below_threshold"
+    arb._terminal_reason = lambda o, n: ("gone", "below_threshold")
     arb.compare = SimpleNamespace(run=None)
     arb.profiles = SimpleNamespace(state={"revision": 1})
     arb.lanes = {"A": lane}
@@ -419,7 +418,7 @@ def _barrier_harness(clock, *, mutate):
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda *a: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda o, n: "gone"; arb._why_cause = lambda o, n: "below_threshold"
+    arb._terminal_reason = lambda o, n: ("gone", "below_threshold")
     lane.params = {"diagnostic": False}
     arb.compare = SimpleNamespace(run=None, closed=lambda k, o: None, processed=lambda *a, **k: None)
     arb._meta = lambda lane_, inp: {"lane": lane_.key, "profile": {"name": "p", "version": 1, "digest": "d"},
@@ -478,7 +477,7 @@ def test_callback_same_price_new_episode_and_repriced_same_episode():
     arb._record = _fake_record_factory(clock)
     arb._block_reason = lambda *a: None
     arb._verified_confidence = lambda sb: {"score": 100, "pairs": []}
-    arb._why = lambda o, n: "gone"; arb._why_cause = lambda o, n: "below_threshold"
+    arb._terminal_reason = lambda o, n: ("gone", "below_threshold")
     arb.compare = SimpleNamespace(run=None); arb.profiles = SimpleNamespace(state={"revision": 1})
     arb.lanes = {"A": lane}; lane.profile = {"name": "p", "version": 1, "digest": "d"}
     arb._meta = lambda lane_, inp: {"lane": lane_.key, "profile": {"name": "p", "version": 1, "digest": "d"},

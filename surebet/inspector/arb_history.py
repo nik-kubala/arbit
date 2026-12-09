@@ -1444,6 +1444,30 @@ class ArbHistory:
     def _legacy_cursor(glast, gk: str) -> str:
         return json.dumps([glast, gk])
 
+    @staticmethod
+    def _tagged_cursor(raw: str, tag: str) -> tuple:
+        """Opekný kurzor `[tag, *ints]` (gep/recent): presné int64 prvky, inak ValueError.
+        Dĺžku/obsah overí volajúci — cudzí tvar je chyba volajúceho (400), nikdy tichý reset."""
+        try:
+            parts = json.loads(raw)
+            if not isinstance(parts, list) or not parts or parts[0] != tag:
+                raise ValueError("cursor")
+            return tuple(ArbHistory._exact_int(v, "cursor") for v in parts[1:])
+        except ValueError as e:
+            if str(e) == "cursor":
+                raise
+            raise ValueError("cursor")
+        except Exception:
+            raise ValueError("cursor")
+
+    @staticmethod
+    def _gep_cursor(last_id: int, head: int) -> str:
+        return json.dumps(["gep", int(last_id), int(head)])
+
+    @staticmethod
+    def _recent_cursor(tid: int, head: int, gen: int) -> str:
+        return json.dumps(["recent", int(tid), int(head), int(gen)])
+
     def episodes(self, *, producer: str | None = None, lane: str | None = None, state: str | None = None,
                  q: str | None = None, sport: str | None = None, bookmaker: str | None = None,
                  run: str | None = None, group_key: str | None = None, before: float | None = None,
@@ -1976,11 +2000,22 @@ class ArbHistory:
                        producer: str | None = None, lane: str | None = None,
                        state: str | None = None, end_kind: str | None = None,
                        q: str | None = None, sport: str | None = None, bookmaker: str | None = None,
-                       run: str | None = None, live=None, min_profit: float | None = None) -> dict:
-        """Stránkovanie epizód jednej skupiny od najnovšej (pre epizódy 21+ mimo ohraničeného listu).
-        `cursor` = `next_cursor` predchádzajúcej strany (JSON `[last, id]` poslednej vrátenej epizódy).
-        Vracia {"group_key", "episodes": [...najnovšie prvé...], "total", "next_cursor"}; epizódy majú
-        rovnaký tvar ako v skupinovom zozname (súhrny prechodov bez plných dát)."""
+                       run: str | None = None, live=None, min_profit: float | None = None,
+                       stable: bool = False) -> dict:
+        """Stránkovanie epizód jednej skupiny od najnovšej.
+        Legacy režim (default, zachovaný): ORDER BY last DESC, id DESC; kurzor `[last, id]`
+          počiatočnej strany legacy listingu; zlý legacy kurzor sa ako predtým ignoruje.
+        Stable režim (`stable=True`, alebo gep kurzor — tvar rozhoduje): ORDER BY id DESC
+          (id je nemenný), kurzor `["gep", last_episode_id, head_id]` fixuje head prvej
+          strany; neskoršie zápisy meniace `last` stránkovanie nikdy neposunú a nemonotónne
+          `last` epizódy sa nestratia. Zlý gep kurzor alebo legacy kurzor v stable režime
+          → ValueError (nikdy tichý reset na prvú stranu).
+        HTTP kontrakt (/api/arb/history/group): bez `stable` a bez gep kurzora = legacy
+          režim (pôvodný endpoint nedotknutý vrátane vloženého `episodes_next_cursor`).
+          Nový /browse detail frontend volá od prvej strany `?stable=1` a gep `next_cursor`
+          vracia bez stable parametra — tvar kurzora režim nesie, nikdy nemiešať [last,id]
+          a gep v jednom walku.
+        Vracia {"group_key", "episodes": [...najnovšie prvé...], "total", "next_cursor"}."""
         limit = max(1, min(int(limit or 20), 100))
         if end_kind not in (None, "expired", "ended", "rejected", "active", "interrupted"):
             raise ValueError(f"end_kind: {end_kind!r}")
@@ -1997,30 +2032,115 @@ class ArbHistory:
         elif end_kind:
             conds.append("state NOT IN ('active', 'interrupted') AND end_kind = ?"); args.append(end_kind)
         base = " AND ".join(conds)
-        cur_sql, cur_args = "", []
+        gep = None
         if cursor:
             try:
-                c_last, c_id = json.loads(cursor)
-                cur_sql, cur_args = " AND (last < ? OR (last = ? AND id < ?))", [c_last, c_last, c_id]
+                parts = json.loads(cursor)
             except Exception:
-                cur_sql, cur_args = "", []
-        with self._lock:
-            total = self._con.execute(
-                f"SELECT COUNT(*) FROM episodes WHERE {base}", args).fetchone()[0]
-            rows = self._con.execute(
-                f"SELECT {self._EP_META_COLS} FROM episodes WHERE {base}{cur_sql}"
-                f" ORDER BY last DESC, id DESC LIMIT ?", args + cur_args + [limit + 1]).fetchall()
+                parts = None
+            if isinstance(parts, list) and parts and parts[0] == "gep":
+                gep = self._tagged_cursor(cursor, "gep")     # tvar/čítač strict → ValueError
+                if len(gep) != 2:
+                    raise ValueError("cursor")
+        if gep is not None or stable:
+            if cursor and gep is None:
+                raise ValueError("cursor")                   # legacy kurzor v stable režime
+            with self._read_snapshot() as con:
+                head = gep[1] if gep else int(con.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM episodes").fetchone()[0])
+                cur_sql, cur_args = (" AND id < ? AND id <= ?", [gep[0], head]) if gep else (" AND id <= ?", [head])
+                total = con.execute(
+                    f"SELECT COUNT(*) FROM episodes WHERE {base} AND id <= ?", args + [head]).fetchone()[0]
+                rows = con.execute(
+                    f"SELECT {self._EP_META_COLS} FROM episodes WHERE {base}{cur_sql}"
+                    f" ORDER BY id DESC LIMIT ?", args + cur_args + [limit + 1]).fetchall()
+            next_cursor = self._gep_cursor(rows[limit - 1][0], head) if len(rows) > limit else None
+        else:
+            cur_sql, cur_args = "", []
+            if cursor:
+                try:
+                    c_last, c_id = json.loads(cursor)
+                    cur_sql, cur_args = " AND (last < ? OR (last = ? AND id < ?))", [c_last, c_last, c_id]
+                except Exception:
+                    cur_sql, cur_args = "", []               # legacy tolerancia ako predtým
+            with self._lock:
+                total = self._con.execute(
+                    f"SELECT COUNT(*) FROM episodes WHERE {base}", args).fetchone()[0]
+                rows = self._con.execute(
+                    f"SELECT {self._EP_META_COLS} FROM episodes WHERE {base}{cur_sql}"
+                    f" ORDER BY last DESC, id DESC LIMIT ?", args + cur_args + [limit + 1]).fetchall()
+            next_cursor = json.dumps([rows[limit - 1][8], rows[limit - 1][0]]) if len(rows) > limit else None
         trans = self._transitions([r[0] for r in rows[:limit]], with_data=False)
         tcounts = self._transitions_count([r[0] for r in rows[:limit]])
         summaries = [self._ep_summary(r, trans.get(r[0], []), snapshots=False) for r in rows[:limit]]
         for sm in summaries:
             sm["transitions_count"] = int(tcounts.get(sm["id"], len(sm["transitions"])))
-        next_cursor = None
-        if len(rows) > limit and summaries:
-            last_row = rows[limit - 1]
-            next_cursor = json.dumps([last_row[8], last_row[0]])
         return {"group_key": group_key, "episodes": summaries, "total": int(total),
                 "next_cursor": next_cursor, "returned": len(summaries)}
+
+
+    def recent_episodes(self, *, cursor: str | None = None, limit: int = 20,
+                        producer: str | None = None, lane: str | None = None,
+                        q: str | None = None, sport: str | None = None, bookmaker: str | None = None,
+                        run: str | None = None, group_key: str | None = None, live=None,
+                        min_profit: float | None = None) -> dict:
+        """Najnovšie ukončené epizódy (aj prerušené), jedna epizóda = jeden riadok, obyčajný
+        epizódový tvar (bez skupinových rollupov; aktívny peer skupiny do riadku nikdy netečie).
+        Kotva = najnovší terminálny prechod epizódy (kind invalidated/interrupted, alebo imported
+        terminálnej epizódy): jeho id/at je nemenný, aj keď epizóda vznikla dávno pred uzavretím.
+        Poradie at DESC, id DESC; kurzor `["recent", tid, head, gen]` fixuje head (MAX transitions.id
+        prvej strany) aj generáciu — neskoršie ukončenia stránkovanie nikdy neposunú. Filtre platia
+        na epizódu (terminálna epizóda je zmrazená → dnešné stĺpce = hodnoty pri uzavretí)."""
+        limit = max(1, min(int(limit or 20), PAGE_MAX))
+        base, base_args = self._filters("e.", producer=producer, lane=lane, q=q, sport=sport,
+                                        bookmaker=bookmaker, run=run, group_key_=group_key,
+                                        live=live, min_profit=min_profit)
+        cur_vals = self._tagged_cursor(cursor, "recent") if cursor else ()
+        if cursor and len(cur_vals) != 3:
+            raise ValueError("cursor")
+        term = ("(t.kind IN ('invalidated', 'interrupted')"
+                " OR (t.kind = 'imported' AND t.state != 'active'))")
+        with self._read_snapshot() as con:
+            gen_now = self._history_gen(con)
+            if cursor and cur_vals[2] != gen_now:
+                raise ValueError("cursor")          # generácia po clear sa musí vždy dokázať
+            head, cur_args = (cur_vals[1], []) if cursor else (
+                int(con.execute("SELECT COALESCE(MAX(id), 0) FROM transitions").fetchone()[0]), [])
+            if cursor:
+                row = con.execute("SELECT at FROM transitions WHERE id = ?", (cur_vals[0],)).fetchone()
+                if row is None:
+                    raise ValueError("cursor")
+                cur_args = [row[0], row[0], cur_vals[0]]
+            # Head bound applies INSIDE the MAX: an episode whose terminal
+            # transition landed after the head must not leak its pre-head
+            # state, and anti-join cost stays one pass over terminal rows.
+            anchor = (f"SELECT MAX(t.id) AS tid, e.id AS eid FROM transitions t"
+                      f" JOIN episodes e ON e.id = t.episode_id WHERE {term} AND t.id <= ?"
+                      f" AND ({base}) GROUP BY e.id")
+            total = con.execute(
+                f"SELECT COUNT(*) FROM ({anchor})", [head] + base_args).fetchone()[0]
+            rows = con.execute(
+                f"SELECT a.eid, a.tid, t.at AS tat FROM ({anchor}) a"
+                f" JOIN transitions t ON t.id = a.tid"
+                + (" WHERE (t.at < ? OR (t.at = ? AND a.tid < ?))" if cursor else "")
+                + " ORDER BY t.at DESC, a.tid DESC LIMIT ?",
+                [head] + base_args + cur_args + [limit + 1]).fetchall()
+            eids = [r[0] for r in rows[:limit]]
+            by_id: dict[int, tuple] = {}
+            if eids:
+                ph = ",".join("?" * len(eids))
+                for r in con.execute(
+                        f"SELECT {self._EP_META_COLS} FROM episodes WHERE id IN ({ph})", eids):
+                    by_id[r[0]] = r
+        ordered = [by_id[e] for e in eids if e in by_id]
+        trans = self._transitions([r[0] for r in ordered], with_data=False)
+        tcounts = self._transitions_count([r[0] for r in ordered])
+        summaries = [self._ep_summary(r, trans.get(r[0], []), snapshots=False) for r in ordered]
+        for sm in summaries:
+            sm["transitions_count"] = int(tcounts.get(sm["id"], len(sm["transitions"])))
+        next_cursor = (self._recent_cursor(rows[limit - 1][1], head, gen_now)
+                       if len(rows) > limit and summaries else None)
+        return {"rows": summaries, "total": int(total), "next_cursor": next_cursor, "returned": len(summaries)}
 
     def episode(self, episode_id: int, *, limit: int = 200, before_cursor: str | None = None) -> dict | None:
         """Detail epizódy: metadáta + prvá/posledná strana prechodov vrátane plných snapshotov,

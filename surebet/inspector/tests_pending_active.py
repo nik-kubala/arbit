@@ -43,7 +43,7 @@ class _Hub:
 
 def _search(hist, hub):
     s = NS(history=hist, hub=hub)
-    s._why_cause = lambda opp, now: ArbSearch._why_cause(s, opp, now)
+    s._leg_terminal = lambda opp, now: ArbSearch._leg_terminal(s, opp, now)
     s._pending_rows = lambda now: ArbSearch._pending_rows(s, now)
     return s
 
