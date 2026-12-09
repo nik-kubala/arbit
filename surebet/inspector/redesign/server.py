@@ -56,12 +56,19 @@ def _archive_read(target: str) -> str | None:
             return None
         if any(not v or not v.isprintable() or len(v) > 1024 for v in q.values()):
             return None
-        if not 1 <= int(q.get("limit", 20)) <= 100:
+        page_max = 1000 if path.endswith(("/episode", "/recent")) else 100
+        if not 1 <= int(q.get("limit", 20)) <= page_max:
             return None
         if path.endswith("/episode") and not re.fullmatch(r"[1-9][0-9]{0,17}", q.get("id", "")):
             return None
-        if path.endswith("/group") and (not q.get("group_key") or q.get("stable") != "1"):
-            return None
+        if path.endswith("/group"):
+            if not q.get("group_key") or q.get("stable", "1") != "1":
+                return None
+            if "stable" not in q:
+                cursor = json.loads(q.get("cursor", "null"))
+                if not (isinstance(cursor, list) and len(cursor) == 3 and cursor[0] == "gep"
+                        and all(type(n) is int and n > 0 for n in cursor[1:])):
+                    return None
         if q.get("state", "all") not in ("all", "active", "ended") or q.get("sort", "roi") not in ("roi", "newest", "longest", "shortest", "start"):
             return None
         for k in ("sports", "exclude_books"):
@@ -69,7 +76,7 @@ def _archive_read(target: str) -> str | None:
                 return None
         if any(not math.isfinite(float(q[k])) for k in ("min_profit", "max_profit") if k in q):
             return None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return path + ("?" + urlencode(sorted(q.items())) if q else "")
 
@@ -133,7 +140,7 @@ class Upstream:
             try:
                 conn.request("GET", path_qs)
                 res = conn.getresponse()
-                allowed_status = (200, 400, 404, 410, 413) if archive else (200,)
+                allowed_status = (200, 400, 404, 410, 413, 503) if archive else (200,)
                 if res.status not in allowed_status or res.getheader("Content-Type", "").split(";")[0] != "application/json":
                     raise ValueError("unexpected upstream response")
                 body = res.read(4_194_305)

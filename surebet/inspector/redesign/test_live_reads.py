@@ -18,11 +18,13 @@ class LiveBoundary(unittest.TestCase):
 
     def test_only_exact_reads_cross_boundary(self):
         seen = []
+        continuation = "group?cursor=%5B%22gep%22%2C9%2C11%5D&group_key=abc"
 
         class Fake(BaseHTTPRequestHandler):
             def do_GET(self):
                 seen.append(self.path)
                 status = {"/api/ops": 302, "/api/arb/history/browse?cursor=gone": 410,
+                          "/api/arb/history/" + continuation: 503,
                           "/api/arb/history/browse": 413}.get(self.path, 200)
                 self.send_response(status)
                 self.send_header('Location', '/api/arb')
@@ -53,6 +55,8 @@ class LiveBoundary(unittest.TestCase):
                     c.close()
         self.assertEqual(seen, ['/api/books', '/api/ops'])
         for path, status in [("browse?cursor=gone", 410), ("browse", 413), ("group?stable=1&group_key=abc", 200),
+                             (continuation, 503), ("group?cursor=bad&group_key=abc", 403),
+                             ("episode?id=1&limit=200", 200), ("recent?limit=1001", 403),
                              ("browse?sort=bad", 403), ("browse?limit=1&limit=2", 403), ("episode?id=-1", 403)]:
             c = http.client.HTTPConnection('127.0.0.1', preview.server_port, timeout=2)
             try:
@@ -63,4 +67,5 @@ class LiveBoundary(unittest.TestCase):
             finally:
                 c.close()
         self.assertEqual(seen[2:], ["/api/arb/history/browse?cursor=gone", "/api/arb/history/browse",
-                                    "/api/arb/history/group?group_key=abc&stable=1"])
+                                    "/api/arb/history/group?group_key=abc&stable=1",
+                                    "/api/arb/history/" + continuation, "/api/arb/history/episode?id=1&limit=200"])
