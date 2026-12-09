@@ -198,7 +198,12 @@ class Upstream:
                             raise ValueError("unexpected event error")
                         body = b'{"error":"unknown_event"}'
                     else:
-                        body = json.dumps(project_event_read(event.partition("?")[0], data), allow_nan=False).encode()
+                        path, _, query = event.partition("?")
+                        if path == "/api/event":
+                            key = dict(parse_qsl(query))
+                            if (data.get("bookmaker"), data.get("source"), data.get("id")) != (key["bk"], key["src"], key["fid"]):
+                                raise ValueError("unexpected event identity")
+                        body = json.dumps(project_event_read(path, data), allow_nan=False).encode()
             except (OSError, ValueError, http.client.HTTPException):
                 code, body = 502, b'{"error":"upstream_unavailable"}'
             finally:

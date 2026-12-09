@@ -9,6 +9,7 @@
 // HOOK pre admin.js (Main): import { mountFeedBrowser } from "./feed_browser.js";
 //   pageFeed(ctx, root) { mountFeedBrowser(root, {}); }  – viď transport na konci súboru.
 import { h, api, fmt, isNum, bookInfo, sportInfo, ico, btn, emptyState, skeleton, render, clear } from "./core.js";
+import { renderEventDiagnostic } from "./event_diag.js";
 
 // Wire mená stávkoviek (parameter bk); názvy na zobrazenie rieši core.bookInfo.
 export const FEED_BOOKS = ["FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"];
@@ -153,6 +154,17 @@ function feedRow(e) {
     val = ` ${isNum(e.o) ? priceOf(e.o) + " → " : ""}${isNum(e.n) ? priceOf(e.n) : ""}`;
   }
   const mk = [e.mn, e.sn].filter(Boolean).join(" › ");
+  const detail = e.b && e.s && e.f ? h("details", null, h("summary", null, "Diagnostika zápasu")) : null;
+  if (detail) detail.addEventListener("toggle", async () => {
+    if (!detail.open || detail.childElementCount > 1) return;
+    const panel = h("div", { role: "status" }, "Načítavam diagnostiku…");
+    detail.append(panel);
+    try {
+      panel.replaceChildren(await renderEventDiagnostic({ bookmaker: e.b, source: e.s, fixtureId: e.f }));
+    } catch {
+      panel.textContent = "Diagnostiku zápasu sa nepodarilo zobraziť.";
+    }
+  });
   return h("div", { class: "fb-row", title: tip },
     h("span", { class: "fb-t num" }, timeOf(e.t)),
     h("span", { class: `pill ${tone}`.trim() }, label),
@@ -167,7 +179,7 @@ function feedRow(e) {
         mk ? h("span", null, mk) : null,
         val ? h("span", null, val) : null,
         e.x ? h("span", { class: "muted" }, ` ${e.x}`) : null,
-        e.s ? h("span", { class: "muted" }, ` · zdroj ${e.s}`) : null)));
+        e.s ? h("span", { class: "muted" }, ` · zdroj ${e.s}`) : null), detail));
 }
 
 export function mountFeedBrowser(root, opts = {}) {

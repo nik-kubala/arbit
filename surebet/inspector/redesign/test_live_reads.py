@@ -89,6 +89,7 @@ class LiveBoundary(unittest.TestCase):
                 c.close()
         self.assertEqual(seen, ["/api/feed?bk=NikeSK&limit=200"] * 2)
         for target, expected in [("/api/event?bk=FortunaSK&src=prematch&fid=42", 200),
+                                 ("/api/event?bk=FortunaSK&src=prematch&fid=wrong", 502),
                                  ("/api/event?bk=FortunaSK&src=prematch&fid=gone", 404),
                                  ("/api/raw?bk=FortunaSK&src=prematch&fid=42", 403)]:
             c = http.client.HTTPConnection("127.0.0.1", preview.server_port, timeout=2)
