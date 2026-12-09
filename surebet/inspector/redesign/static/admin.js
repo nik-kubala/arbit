@@ -536,7 +536,7 @@ export async function mount(root, ctx) {
   feed = new Feed(() => { if (!unmounted) { renderNav(); renderBody(); } });
   renderBody();
   feed.load();
-  timer = setInterval(() => { if (!unmounted) feed.load(); }, 20_000);
+  timer = setInterval(() => { if (!unmounted) feed.load(); }, 30_000);
 
   return {
     unmount() {
