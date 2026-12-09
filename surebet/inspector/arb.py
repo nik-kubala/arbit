@@ -27,6 +27,7 @@ from itertools import combinations
 
 from .. import config, consistency, match_profiles, settlement
 from ..arbitrage import classify_opportunities
+from ..bookmakers.tipos.mapping import resolve_event_link as tipos_event_link
 from ..ingestion import deeplink, freshness
 from ..ingestion.contract import market_confirmed_at
 from ..incremental_match import MatchMemo
@@ -1964,7 +1965,10 @@ class ArbSearch:
             m = next((x for x in fx.markets if x.id == mid), None) if fx else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
             if fx is not None:
-                dl_obj = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s, verified=is_verified)
+                if leg.bookmaker == "Tipos" and not fx.live:
+                    dl_obj = tipos_event_link(fx, market=m, selection=s, verified=is_verified)
+                else:
+                    dl_obj = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s, verified=is_verified)
                 dl = dl_obj.as_dict()
             else:
                 dl = {
@@ -1982,8 +1986,10 @@ class ArbSearch:
                     "limitations": ["fixture_unavailable"],
                 }
             legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": family.get(leg.bookmaker),
-                         "price": leg.price, "stake": leg.stake, "link": leg.link, "updated": leg.updated,
-                         "event_link": fx.url if fx else None,
+                         "price": leg.price, "stake": leg.stake,
+                         "link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else leg.link,
+                         "updated": leg.updated,
+                         "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl,
                          **fields,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,

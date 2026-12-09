@@ -1332,7 +1332,13 @@ class Hub:
                     for m, at in sorted(tr.gone.values(), key=lambda x: -x[1])]
         info = self.enabled.get(bookmaker) or next(
             (i for i in registry.infos().values() if i.bookmaker == bookmaker), None)
-        if fx.url:
+        if bookmaker == "Tipos" and not fx.live:
+            from ..bookmakers.tipos.mapping import resolve_event_link
+            url = resolve_event_link(fx).event_url
+            link = {"url": url, "kind": "source" if url else None,
+                    "note": "Cesta podľa natívneho ID zápasu a kategórie; otvorenie neoverené."
+                            if url else "Zdroj nedodal cestu zhodnú s identitou zápasu."}
+        elif fx.url:
             link = {"url": fx.url, "kind": "source", "note": "odkaz na zápas dodal zdroj (Fixture.url)"}
         elif info and info.site:
             link = {"url": info.site, "kind": "site", "note": "zdroj priamy odkaz na zápas nedodal; overená je len "
