@@ -32,6 +32,8 @@ class LiveBoundary(unittest.TestCase):
                 if self.path.startswith("/api/event?"):
                     status, payload = ((404, {"error": "unknown_event", "extra": SECRET})
                                        if "fid=gone" in self.path else (200, _event_payload()))
+                    if status == 200:
+                        payload["source_state"]["reasons"] = ["offline", "Bearer SYNTHETIC_ONLY"]
                     body = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header('Location', '/api/arb')
@@ -99,7 +101,9 @@ class LiveBoundary(unittest.TestCase):
                 body = response.read()
                 self.assertEqual(response.status, expected)
                 self.assertNotIn(SECRET.encode(), body)
+                self.assertNotIn(b"SYNTHETIC_ONLY", body)
                 if expected == 200:
                     self.assertEqual(json.loads(body)["markets"][0]["selections"][0]["price"], 2.1)
+                    self.assertIn("offline", json.loads(body)["source_state"]["reasons"])
             finally:
                 c.close()
