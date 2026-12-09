@@ -38,6 +38,8 @@ Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `stat
 
 Archív má aj serverovú závislosť: produkčný pin Inspectora `cf8aed4e` nemá trasu `/api/arb/history/browse`; integrovaný `1cac17b` ju obsluhuje v `surebet/inspector/server.py`. Samotné nasadenie statických súborov alebo zmena allowlistu náhľadu teda nepridá stránkovanie na starý backend. Neznáma trasa nie je prázdny archív. Kým nie je schválené nasadenie kompatibilného Inspectora, úplný tok overovať iba nad izolovaným backendom.
 
+Pri príprave balíka Inspectora nevyberajte súbory len podľa adresára `surebet/inspector/`. Lokálne načítanie `surebet.inspector.__main__` z revízie `85199a4` zahŕňalo aj zmenené `surebet/review_queue.py` a `surebet/bookmakers/tipos/mapping.py`. Je to dôkaz závislosti, nie pokyn aktualizovať kolektor Tipos: testujte presný balík v oddelenom procese s dočasnými databázami, vrátane pluginov a statických súborov načítavaných až pri HTTP požiadavke.
+
 Pre prvú rezerváciu nestačí zobrazovaný názov trhu: producent musí do publikovaného riadka zapísať `canonical_market`. Produkčná revízia `352fcb0` toto pole neobsahuje; lokálny kandidát Scannera `16c29d1` ho pridáva na tej istej báze. Nenasadzovať namiesto neho celú vetvu Inspectora. Bez poľa osobný tracker rezerváciu odmietne; história nie je náhradný zdroj.
 
 Návrat po teste: zastaviť iba vedľajší proces. Ak boli vykonané osobné zápisy, zachovať SQLite ledger; pôvodný JSON po nových transakciách nie je bezstratová záloha. Samotné zobrazenie archívu nie je dôvod na migráciu žiadnej databázy.
