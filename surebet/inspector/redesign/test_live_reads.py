@@ -3,11 +3,10 @@ import http.client
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .server import AppState, Upstream, make_server
+from .server import AppState, make_server
 
 
 class LiveBoundary(unittest.TestCase):
@@ -32,11 +31,13 @@ class LiveBoundary(unittest.TestCase):
                 self.wfile.write(b'{"now":123}')
 
         upstream = HTTPServer(('127.0.0.1', 0), Fake)
-        client = Upstream(f'http://127.0.0.1:{upstream.server_port}')
-        preview = make_server(SimpleNamespace(upstream=client), port=0)
+        self.addCleanup(upstream.server_close)
+        tmp = self.enterContext(TemporaryDirectory())
+        state = AppState(Path(tmp), f'http://127.0.0.1:{upstream.server_port}', seed=False)
+        preview = make_server(state, port=0)
+        self.addCleanup(preview.server_close)
         for server in (upstream, preview):
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
         for method, path, status in [('GET', '/api/books', 200), ('GET', '/api/books', 200), ('GET', '/api/ops', 502), ('GET', '/api/arb', 403), ('GET', '/api/books?x=1', 403), ('GET', '/__preview/scenario?name=error', 403), ('POST', '/api/arb/start', 403), ('PUT', '/api/app/balances/x', 403)]:
             with self.subTest(path=path, method=method):
