@@ -34,6 +34,8 @@ Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `stat
 
 `--upstream` je režim na čítanie; `--scanner-state-path` je samostatný osobný tracker s vlastným `--data-dir`. CLI tieto voľby nepovoľuje naraz. Spustenie jedného režimu preto nedokazuje úplnú náhradu Inspectora. Pre porovnanie ponechať pôvodný Inspector aj jeho databázy nedotknuté; náhľad nesmie spustiť druhý Scanner, `ArbSearch` ani zber.
 
+Archív má aj serverovú závislosť: produkčný pin Inspectora `cf8aed4e` nemá trasu `/api/arb/history/browse`; integrovaný `1cac17b` ju obsluhuje v `surebet/inspector/server.py`. Samotné nasadenie statických súborov alebo zmena allowlistu náhľadu teda nepridá stránkovanie na starý backend. Neznáma trasa nie je prázdny archív. Kým nie je schválené nasadenie kompatibilného Inspectora, úplný tok overovať iba nad izolovaným backendom.
+
 Pre prvú rezerváciu nestačí zobrazovaný názov trhu: producent musí do publikovaného riadka zapísať `canonical_market`. Produkčná revízia `352fcb0` toto pole neobsahuje; lokálny kandidát Scannera `16c29d1` ho pridáva na tej istej báze. Nenasadzovať namiesto neho celú vetvu Inspectora. Bez poľa osobný tracker rezerváciu odmietne; história nie je náhradný zdroj.
 
 Návrat po teste: zastaviť iba vedľajší proces. Ak boli vykonané osobné zápisy, zachovať SQLite ledger; pôvodný JSON po nových transakciách nie je bezstratová záloha. Samotné zobrazenie archívu nie je dôvod na migráciu žiadnej databázy.
