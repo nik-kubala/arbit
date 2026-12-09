@@ -2,6 +2,7 @@
 // Vlastná navigácia (ľavý rail / horná lišta na mobile); shellu patrí len „Späť do aplikácie".
 // Dáta len GET: /api/books, /api/ops, /api/host, /api/servers, /api/quality/history, /api/bandwidth.
 import { h, api, fmt, isNum, bookBadge, bookInfo, BOOK_ORDER, ico, btn, toast, emptyState, skeleton, render, clear } from "./core.js";
+import { mountFeedBrowser } from "./feed_browser.js";
 import { lineChart, barChart, sparkline } from "./charts.js";
 import {
   bKey, bookStatus, qualityOf, normQuality, lastQualityPoint, seriesFor, resourceSeries, bookReasons,
@@ -15,6 +16,7 @@ const PAGES = [
   ["stavkovky", "Stávkovky", "ticket"],
   ["kvalita", "Kvalita", "chart"],
   ["diagnostika", "Diagnostika", "search"],
+  ["kanal", "Kanál zmien", "chart"],
 ];
 const COL = { fortuna: "var(--c1)", nike: "var(--c2)", tipos: "var(--c3)", synottip: "var(--c4)", stake: "var(--c5)", tipsport: "var(--c6)" };
 const num = (v, d = 0) => fmt.dec(v, d);
@@ -530,6 +532,7 @@ export async function mount(root, ctx) {
   }
 
   renderNav();
+  if (ctx.route?.page === "kanal") return mountFeedBrowser(body);
   feed = new Feed(() => { if (!unmounted) { renderNav(); renderBody(); } });
   renderBody();
   feed.load();

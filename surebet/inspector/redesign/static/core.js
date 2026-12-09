@@ -197,7 +197,7 @@ export const skeleton = (n = 3, cls = "") => h("div", { class: `skeleton-list ${
 // ---------------------------------------------------------------------------------------------- smerovanie
 // #/arbitraz, #/bettracker, #/admin/<stránka>
 export const ROUTES = ["arbitraz", "bettracker", "admin"];
-export const ADMIN_PAGES = ["prehlad", "prevadzka", "stavkovky", "kvalita", "diagnostika"];
+export const ADMIN_PAGES = ["prehlad", "prevadzka", "stavkovky", "kvalita", "diagnostika", "kanal"];
 export function parseRoute(hash = location.hash) {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   const area = ROUTES.includes(parts[0]) ? parts[0] : "arbitraz";
