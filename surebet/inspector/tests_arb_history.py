@@ -1316,6 +1316,124 @@ def test_saved_economics_compact_positive_negative_missing() -> None:
                 "revalidation": {"status": "invalidated", "allocation": {"valid": True, "total_stake": 100.0, "worst_payout": 104.0, "profit_eur": 4.0, "guarantee_safe": True, "preliminary": False, "payout_basis": "market_outcomes"}}, "legs": []}) is None
         assert _saved_economics({"allocation": {"valid": True, "total_stake": 100.0, "profit_eur": 10.0, "worst_payout": 110.0, "payout_basis": "legs_only"}}) is None
         assert _saved_economics({"allocation": {"valid": True, "total_stake": 100.0, "profit_eur": -100.0, "worst_payout": 0, "payout_basis": "full_win_floor"}}) is None
+        # Finding 1/2 (Main repro): rovnaké neprázdne nohy, predchádzajúca
+        # confirmed revalidácia + platná guarantee alokácia, potom terminálny
+        # prepis identity_verified=False / state=invalid / end_kind=rejected
+        # (reálny Lane.apply terminal update) → žiadna € ekonomika a žiadne
+        # kryté. Rovnako revalidation=invalidated a settlement incompatible
+        # (obe polia settlement aj settlement_status) → None. Pozitívna
+        # kontrola platného krytia ostáva ver:alloc vyššie.
+        _alloc10 = {"valid": True, "total_stake": 100.0, "worst_payout": 110.0,
+                    "profit_eur": 10.0, "profit_pct": 10.0, "guarantee_safe": True,
+                    "preliminary": False, "payout_basis": "market_outcomes",
+                    "legs": [{"outcome": "home", "bookmaker": "FortunaSK", "price": 2.2, "stake": 50.0},
+                             {"outcome": "away", "bookmaker": "Tipos", "price": 2.2, "stake": 50.0}]}
+        _legs22 = _econ_legs(2.2, 50.0, 2.2, 50.0, "-bad")
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "invalid",
+                "identity_verified": False, "identity_provisional": False,
+                "end_kind": "rejected", "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "settlement": "verified", "settlement_status": "compatible",
+                "klass": "confirmed", "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True, "allocation": dict(_alloc10),
+                "revalidation": {"status": "invalidated", "allocation": dict(_alloc10)},
+                "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True, "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "settlement": "incompatible", "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True, "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "settlement_status": "incompatible", "legs": list(_legs22)}) is None
+        # Stakes-prepočet nesmie obísť blokáciu: invalidated + platné stake nohy → None
+        # (skôr fallback vracal 10 € preliminary).
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True,
+                "revalidation": {"status": "invalidated"},
+                "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "invalid",
+                "identity_verified": False, "end_kind": "rejected",
+                "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True, "settlement": "incompatible",
+                "legs": list(_legs22)}) is None
+        # Konflikt vnorená vs top-level: rôzne čísla → None; zhodné → kryté ostáva.
+        _conflict = dict(_alloc10); _conflict["profit_eur"] = 4.0; _conflict["worst_payout"] = 104.0
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True, "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": _conflict},
+                "legs": list(_legs22)}) is None
+        _okc = _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": True, "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "settlement": "verified", "settlement_status": "compatible", "klass": "confirmed",
+                "legs": list(_legs22)})
+        assert _okc["expected_profit_eur"] == 10.0 and _okc["guarantee_safe"] is True \
+            and _okc["preliminary"] is False, _okc
+        # Review sprísnenie: rejected NIKDY guarantee — identity chýba,
+        # True aj False. Čistý rejected s platnou (aj confirmed starou)
+        # alokáciou → LEN podmienená preliminary € (žiadne kryté); s
+        # identity_verified=False navyše žiadne € vôbec. Active s
+        # identity_verified=False → None (rovnako ako stakes fallback).
+        # Platná expirovaná história (ver:alloc, identity True) ostáva.
+        _rej_missing = _saved_economics({"market": "h2h", "sport": "tennis", "state": "invalid",
+                "end_kind": "rejected", "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "legs": list(_legs22)})
+        assert _rej_missing is not None and _rej_missing["expected_profit_eur"] == 10.0 \
+            and _rej_missing["preliminary"] is True and _rej_missing["guarantee_safe"] is False, _rej_missing
+        _rej_true = _saved_economics({"market": "h2h", "sport": "tennis", "state": "invalid",
+                "identity_verified": True, "end_kind": "rejected", "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "legs": list(_legs22)})
+        assert _rej_true is not None and _rej_true["preliminary"] is True \
+            and _rej_true["guarantee_safe"] is False, _rej_true
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "invalid",
+                "identity_verified": False, "end_kind": "rejected", "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": False, "allocation": dict(_alloc10),
+                "revalidation": {"status": "confirmed", "allocation": dict(_alloc10)},
+                "legs": list(_legs22)}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis", "state": "active",
+                "identity_verified": False, "legs": list(_legs22)}) is None
+        # Historický riadok bez identity poľa (None) a BEZ rejected:
+        # žiadny signál ≠ explicitne False → ekonomika ostáva (bez zmeny
+        # validných archivovaných výsledkov, napr. expirovaných).
+        _legacy = _saved_economics({"market": "h2h", "sport": "tennis", "state": "invalid",
+                "end_kind": "expired", "allocation": dict(_alloc10), "legs": list(_legs22)})
+        assert _legacy is not None and _legacy["expected_profit_eur"] == 10.0 \
+            and _legacy["guarantee_safe"] is True, _legacy
+        # Reálny lifecycle cez ArbHistory.write: confirmed aktívna epizóda →
+        # terminálny rejected prepis (identity_verified=False) v tej istej
+        # epizóde. Karta (compact) nesmie niesť € ani kryté; riadok/profit
+        # a nohy ostávajú ako pôvodné pozorovania.
+        h.write([("A", "run1", _rec(key="ver:wrongid", since=300.0, last=400.0, profit=10.0,
+                state="active", market="h2h", event=ev(9), identity_verified=True,
+                settlement="verified", settlement_status="compatible", klass="confirmed",
+                allocation=dict(_alloc10),
+                revalidation={"status": "confirmed", "allocation": dict(_alloc10)},
+                legs=_econ_legs(2.2, 50.0, 2.2, 50.0, "-wrongid")), META)])
+        h.write([("A", "run1", _rec(key="ver:wrongid", since=300.0, last=500.0, profit=10.0,
+                state="invalid", market="h2h", event=ev(9), identity_verified=False,
+                identity_provisional=False, end_kind="rejected", end_cause="identity_conflict",
+                settlement="verified", settlement_status="compatible", klass="confirmed",
+                allocation=dict(_alloc10),
+                revalidation={"status": "confirmed", "allocation": dict(_alloc10)},
+                legs=_econ_legs(2.2, 50.0, 2.2, 50.0, "-wrongid")), META)])
+        _rows2 = {r["key"]: r for r in h.episodes(limit=20, compact=True)["rows"]}
+        assert _rows2["ver:wrongid"]["economics"] is None, _rows2["ver:wrongid"]
+        assert _rows2["ver:wrongid"]["episodes"][0]["economics"] is None
+        assert _rows2["ver:wrongid"]["profit"] == 10.0 and _rows2["ver:wrongid"]["identity_verified"] is False
+        assert len(_rows2["ver:wrongid"]["episodes"][0]["latest"]["legs"]) == 2
+        # Scanner tvar: end_kind=rejected s platnými vsadenými nohami
+        # (identity True z `_rec`) → LEN podmienená preliminary €,
+        # nikdy kryté (žiadna regresia voči pozorovaniam).
+        assert rows["ver:rej"]["economics"] is not None and rows["ver:rej"]["economics"]["preliminary"] is True \
+            and rows["ver:rej"]["economics"]["guarantee_safe"] is False
         plain = {r["key"]: r for r in h.episodes(limit=20)["rows"]}
         assert plain["ver:alloc"]["economics"] is None
         h.close()

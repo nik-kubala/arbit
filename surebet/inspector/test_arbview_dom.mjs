@@ -331,6 +331,60 @@ async function main() {
     const partial = rootEl("#histbody").innerHTML;
     ok("history partial stakes omit totals", partial.split("Prerušené")[0].includes("Prerušené") === false && !partial.includes("vklad spolu (vtedy) <b>100") && partial.includes("–"), partial.slice(0, 400));
   }
+  // 7c) Finding 1/2: stale economics payload (server by ho už poslať nemal)
+  // na karte nikdy nesmie ukázať € zisk ani „kryté". Realistický lifecycle v
+  // mini-fixture: ten istý zápas/nohy najprv potvrdené kryté, potom terminálne
+  // zamietnuté s neplatnou identitou — karta ukáže len pozorovania (nohy, %),
+  // bez vklad spolu / očakávaný zisk / kryté. Platná expirovaná kontrola (7)
+  // ostáva krytá vyššie.
+  {
+    const badEcon = { basis: "allocation", total_stake: 100, expected_profit_eur: 10, worst_payout: 110, profit_pct: 10, preliminary: false, guarantee_safe: true, payout_basis: "market_outcomes", legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.2, stake: 50 }, { outcome: "away", bookmaker: "Tipos", price: 2.2, stake: 50 }] };
+    const wrongId = { group_key: "g-wrong", key: "kw", state: "invalid", active: false, sport: "tennis", live: false, end_kind: "rejected",
+      identity_verified: false, publication_verified: false, economics: badEcon, profit: 10, last_seen: NOW0 - 500, episode_count: 1,
+      event: { home: "WrongDom", away: "WrongHosť", sport: "tennis", league: "Liga" }, market: "h2h", label: "Víťaz",
+      episodes: [{ id: 77, state: "invalid", since: NOW0 - 5000, last_seen: NOW0 - 500, profit: 10, identity_verified: false, publication_verified: false, origin: "live", end_kind: "rejected", economics: badEcon,
+        latest: { event: { home: "WrongDom", away: "WrongHosť", sport: "tennis", league: "Liga" }, label: "Víťaz", legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.2, stake: 50 }, { outcome: "away", bookmaker: "Tipos", price: 2.2, stake: 50 }] }, transitions: [] }] };
+    S(ctx3sess).hist.groups = [wrongId]; S(ctx3sess).hist.loaded = true; ctx3sess.renderArbHistory();
+    const wrongHtml = rootEl("#histbody").innerHTML;
+    ok("wrong-identity rejected card hides profit and guaranteed", wrongHtml.includes("WrongDom") && wrongHtml.includes("Zamietnuté")
+      && !wrongHtml.includes("očakávaný zisk") && !wrongHtml.includes("kryté") && !wrongHtml.includes("10.00 €")
+      && !wrongHtml.includes("vklad spolu"), wrongHtml.slice(0, 600));
+    // Pozitívna kontrola v tej istej relácii: platná expirovaná krytá karta ostáva.
+    S(ctx3sess).hist.groups = histGroups(); ctx3sess.renderArbHistory();
+    const goodHtml = rootEl("#histbody").innerHTML;
+    ok("valid expired card still guaranteed", goodHtml.includes("kryté") && goodHtml.includes("4.00 €"), goodHtml.slice(0, 400));
+  }
+  // 7d) Rejected s chýbajúcou identitou + stará confirmed alokácia a active
+  // s identity_verified=false: žiadne „kryté"; podmienená € len s labelom.
+  // Surové pozorované ROI/vklady nôh ostávajú (10.00 % / 50.00 € per-leg).
+  {
+    const stale = { basis: "allocation", total_stake: 100, expected_profit_eur: 10, worst_payout: 110, profit_pct: 10, preliminary: false, guarantee_safe: true, payout_basis: "market_outcomes", legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.2, stake: 50 }, { outcome: "away", bookmaker: "Tipos", price: 2.2, stake: 50 }] };
+    const mk = (over, epOver) => ({ group_key: "g-x", key: "kx", state: "invalid", active: false, sport: "tennis", live: false, end_kind: "rejected",
+      economics: stale, profit: 10, last_seen: NOW0 - 500, episode_count: 1,
+      event: { home: "RejDom", away: "RejHosť", sport: "tennis", league: "Liga" }, market: "h2h", label: "Víťaz",
+      episodes: [{ id: 78, state: "invalid", since: NOW0 - 5000, last_seen: NOW0 - 500, profit: 10, origin: "live", end_kind: "rejected", economics: stale,
+        latest: { event: { home: "RejDom", away: "RejHosť", sport: "tennis", league: "Liga" }, label: "Víťaz", legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.2, stake: 50 }, { outcome: "away", bookmaker: "Tipos", price: 2.2, stake: 50 }] }, transitions: [] }], ...over });
+    // identity chýba (bez poľa) + rejected:
+    S(ctx3sess).hist.groups = [mk({})]; ctx3sess.renderArbHistory();
+    let hX = rootEl("#histbody").innerHTML;
+    ok("rejected missing-identity never kryte, conditional label", hX.includes("Zamietnuté") && !hX.includes("kryté")
+      && hX.includes("podmienený zisk") && hX.includes("10.00 %") && hX.includes("50.00 €"), hX.slice(0, 600));
+    // active + identity_verified=false:
+    const actFalse = mk({ state: "active", active: true, identity_verified: false, end_kind: null });
+    actFalse.episodes[0].state = "active"; actFalse.episodes[0].identity_verified = false; delete actFalse.episodes[0].end_kind;
+    S(ctx3sess).hist.groups = [actFalse]; ctx3sess.renderArbHistory();
+    hX = rootEl("#histbody").innerHTML;
+    ok("active false-identity hides euro and kryte", !hX.includes("kryté") && !hX.includes("očakávaný zisk")
+      && !hX.includes("podmienený zisk") && !hX.includes("vklad spolu") && hX.includes("10.00 %"), hX.slice(0, 600));
+    // invalidated revalidation v payload-e:
+    const inv = mk({ identity_verified: true });
+    inv.episodes[0].identity_verified = true; inv.episodes[0].revalidation = { status: "invalidated" };
+    S(ctx3sess).hist.groups = [inv]; ctx3sess.renderArbHistory();
+    hX = rootEl("#histbody").innerHTML;
+    ok("invalidated revalidation hides euro", !hX.includes("kryté") && !hX.includes("očakávaný zisk")
+      && !hX.includes("podmienený zisk"), hX.slice(0, 600));
+    S(ctx3sess).hist.groups = histGroups(); ctx3sess.renderArbHistory();
+  }
   // 8) Reload histórie z backend fixtúry (compact skupiny)
   S(ctx3sess).hist.groups = []; S(ctx3sess).hist.loaded = false; ctx3sess.renderArbHistory();
   await ctx3sess.loadHist(true);

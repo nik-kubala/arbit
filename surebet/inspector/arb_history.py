@@ -28,6 +28,7 @@ import sqlite3
 import threading
 import time
 import zlib
+import urllib.parse
 
 log = logging.getLogger("surebet.inspector")
 PRUNE_SEC = 60.0
@@ -226,6 +227,31 @@ def _econ_usable_basis(basis, worst) -> bool:
     return basis in ("market_outcomes", "cross_states")
 
 
+def _econ_blocked(rec: dict, rv: dict) -> bool:
+    """Snapshot nikdy nesmie niesť € ekonomiku, keď jeho vlastné polia hovoria,
+    že identita je explicitne neplatná (v akomkoľvek stave, aj active),
+    revalidácia je zneplatnená, alebo je vyhodnotenie preukázane
+    nekompatibilné. Chýbajúce identity pole (None, historické riadky)
+    samotné neblokuje. Rejected sa tu NEBLOKUJE celé — rieši ho
+    `_econ_rejected` (nikdy guarantee, len prípadne podmienená €)."""
+    if rec.get("settlement") == "incompatible" or rec.get("settlement_status") == "incompatible":
+        return True
+    if rv.get("status") == "invalidated":
+        return True
+    if rec.get("identity_verified") is False:
+        return True
+    return False
+
+
+def _econ_rejected(rec: dict) -> bool:
+    """Zamietnutý snapshot: explicitné `end_kind=rejected` (aj so stale
+    state=active polom) alebo odvodené z príčiny producenta (`_end_kind`).
+    Taký záznam nesmie byť na karte nikdy „kryté" — bez ohľadu na to, či
+    identita chýba, je True alebo False (False navyše blokuje € celé cez
+    `_econ_blocked`)."""
+    return rec.get("end_kind") == "rejected" or _end_kind(rec)[0] == "rejected"
+
+
 def _saved_economics(rec: dict) -> dict | None:
     """Skutočná uložená ekonomika snapshotu pre compact karty.
 
@@ -237,12 +263,42 @@ def _saved_economics(rec: dict) -> dict | None:
     je guarantee_safe; (2) inak jediný prepočet `allocation_presentation`
     as-allocated z perzistovaných nôh rec (kanonický trh+šport rec) — vždy
     preliminary=True, nikdy guarantee_safe, vyžaduje známy šport pri
-    2-leg h2h (bez neho nemožno odlíšiť 2-way od 1X2). Inak None."""
+    2-leg h2h (bez neho nemožno odlíšiť 2-way od 1X2).
+
+    Blokované snapshoty (`_econ_blocked`: identity_verified=False v akomkoľvek
+    stave — vrátane terminálneho prepisu po confirmed→rejected/invalid —,
+    revalidation invalidated, settlement/settlement_status incompatible)
+    nikdy € ekonomiku nenesú: nesprávne spárované ani zneplatnené nohy sa
+    na karte nesmú tváriť ako kryté ani ako očakávaný zisk. Pôvodné
+    pozorovania (nohy, profit %, vklady) ostávajú v histórii nedotknuté.
+    Zamietnuté snapshoty (`_econ_rejected`: explicitné alebo odvodené
+    end_kind=rejected) nikdy nie sú guarantee_safe — bez ohľadu na
+    identitu (chýba / True / False). S platnými vsadenými nohami nesú
+    LEN podmienenú (preliminary) ekonomiku z uložených vkladov; s
+    explicitne neplatnou identitou alebo invalidáciou žiadnu € vôbec.
+    Platná archivovaná história (vrátane expirovanej s overenou identitou)
+    ostáva nedotknutá.
+
+    Konflikt vnorená vs. top-level alokácia: ak je prítomná (valid)
+    `revalidation.allocation` pri stave confirmed/estimated a súčasne
+    valid top-level `allocation`, obe musia niesť rovnaké čísla
+    (total/profit/worst/basis), inak žiadna ekonomika — karty nesmú
+    miešať dve rôzne sady čísel. Inak None."""
     if not rec:
         return None
     rv = rec.get("revalidation")
     rv = rv if isinstance(rv, dict) else {}
+    if _econ_blocked(rec, rv):
+        return None
     rv_alloc = rv.get("allocation") if rv.get("status") in ("confirmed", "estimated") else None
+    _top = rec.get("allocation")
+    if (isinstance(rv_alloc, dict) and rv_alloc.get("valid") is True
+            and isinstance(_top, dict) and _top.get("valid") is True):
+        def _nums(a):
+            return (_econ_num(a.get("total_stake")), _econ_num(a.get("profit_eur")),
+                    _econ_num(a.get("worst_payout")), a.get("payout_basis"))
+        if _nums(rv_alloc) != _nums(_top):
+            return None
     alloc = src_kind = None
     for cand, kind in ((rec.get("allocation"), "allocation"),
                        (rec.get("preliminary_allocation"), "preliminary"),
@@ -258,8 +314,15 @@ def _saved_economics(rec: dict) -> dict | None:
             profit = round(worst - total, 2)
         basis = alloc.get("payout_basis")
         if total is not None and profit is not None and _econ_usable_basis(basis, worst):
+            # Guarantee len z čistej top-level/nested confirmed cesty: stale
+            # top-level guarantee pri rv≠confirmed (detected/refreshing/…)
+            # nesmie na karte vyzerať ako kryté. Prelim/estimated nikdy.
+            # Rejected NIKDY guarantee (identity chýba/True/False) — len
+            # podmienená (preliminary) € z uložených vkladov, ak existuje.
+            _rv_ok = rv.get("status") in (None, "", "confirmed") or src_kind == "preliminary"
             prelim = src_kind == "preliminary" or alloc.get("preliminary") is True \
-                or rv.get("status") == "estimated" or alloc.get("guarantee_safe") is not True
+                or rv.get("status") == "estimated" or alloc.get("guarantee_safe") is not True \
+                or not _rv_ok or _econ_rejected(rec)
             alegs = [{"outcome": l.get("outcome"), "bookmaker": l.get("bookmaker"),
                       "price": _econ_num(l.get("price")), "stake": _econ_num(l.get("stake"))}
                      for l in (alloc.get("legs") or []) if isinstance(l, dict)]
@@ -413,6 +476,8 @@ class ArbHistory:
         self._clock = clock
         self._lock = threading.RLock()
         self._txn_depth = 0          # hĺbka vnorenia _transaction() na tomto vlákne (RLock drží len vlastník)
+        self._timeout = float(timeout)
+        self._use_reader = False     # file DB vo WAL: krátke čítacie snapshoty bez RLock (viď _read_snapshot)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=timeout)
         try:
@@ -423,6 +488,14 @@ class ArbHistory:
                 self._con.execute("PRAGMA journal_mode=WAL")
             except sqlite3.OperationalError:
                 pass
+            # Krátke ro snapshoty len pre file DB vo WAL (init vyžiadal WAL; :memory:
+            # zostáva na jedinom _con pod RLock – izolované inštancie by sa inak rozdelili).
+            if path != ":memory:":
+                try:
+                    mode = self._con.execute("PRAGMA journal_mode").fetchone()[0]
+                except sqlite3.Error:
+                    mode = None
+                self._use_reader = mode == "wal"
             self._con.executescript(_SCHEMA)
             self._con.executescript(_SCHEMA2)
             def _alter(table: str, col: str, typ: str) -> bool:
@@ -492,6 +565,35 @@ class ArbHistory:
                 raise
             self._txn_depth = 0
 
+    @contextmanager
+    def _read_snapshot(self):
+        """Krátky read-only snapshot pre jedno čítanie (iba compact cesta).
+
+        File+WAL: nové ro spojenie na volanie v odloženej transakcii – zapisovateľ
+        (rovnaká inštancia, iné vlákno) commitne súbežne pod WAL; snímka vidí jeden
+        commitnutý okamih a nikdy nečaká na `_lock`. Payloady sa fetchujú vnútri,
+        dekomprimujú/odvodzujú vonku. Žiadny pool/TLS: spojenie žije len počas
+        volania. `:memory:` / non-WAL / vnorené v transakcii volajúceho: historická
+        `_con` + `_lock` cesta (jedno zdieľané spojenie)."""
+        if not self._use_reader or self._txn_depth:
+            with self._lock:
+                yield self._con
+            return
+        uri = "file:" + urllib.parse.quote(os.path.abspath(self.path)) + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=self._timeout)
+        try:
+            con.execute(f"PRAGMA busy_timeout = {int(self._timeout * 1000)}")
+            con.execute("BEGIN")
+            try:
+                yield con
+            finally:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+        finally:
+            con.close()
+
 
     @staticmethod
     def _exact_int(v, name: str) -> int:
@@ -499,12 +601,12 @@ class ArbHistory:
         if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 9223372036854775807:
             raise ValueError(name)
         return v
-    def _transitions_max_id(self) -> int:
-        row = self._con.execute("SELECT COALESCE(MAX(id), 0) FROM transitions").fetchone()
+    def _transitions_max_id(self, con=None) -> int:
+        row = (con or self._con).execute("SELECT COALESCE(MAX(id), 0) FROM transitions").fetchone()
         return int(row[0]) if row else 0
 
-    def _history_gen(self) -> int:
-        row = self._con.execute(
+    def _history_gen(self, con=None) -> int:
+        row = (con or self._con).execute(
             "SELECT CAST(value AS INTEGER) FROM history_meta WHERE key = 'history_gen'").fetchone()
         return int(row[0] or 0) if row else 0
 
@@ -1370,69 +1472,96 @@ class ArbHistory:
                 cur_sql = " AND (g.glast < ? OR (g.glast = ? AND g.group_key > ?))"
                 cur_args = [c_last, c_last, c_key]
         before_sql, before_args = (" AND g.glast < ?", [before]) if before is not None else ("", [])
-        with self._transaction(immediate=False):
+        if not compact:
+            with self._transaction(immediate=False):
+                legacy_sql = (f"SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key")
+                total = self._con.execute(
+                    f"WITH g AS ({legacy_sql})"
+                    f" SELECT COUNT(*) FROM g WHERE 1 = 1{before_sql}{state_sql}{ek_sql}",
+                    base_args + before_args + state_args + ek_args).fetchone()[0]
+                rows = self._con.execute(
+                    f"WITH g AS ({legacy_sql})"
+                    f" SELECT g.group_key, g.glast FROM g WHERE 1 = 1{cur_sql}{before_sql}{state_sql}{ek_sql}"
+                    f" ORDER BY g.glast DESC, g.group_key ASC LIMIT ?",
+                    base_args + cur_args + before_args + state_args + ek_args + [limit + 1]).fetchall()
+                groups = rows[:limit]
+                out = [self._group(gk, episodes_limit=episodes_limit, compact=False, **kw) for gk, _gl in groups]
+            next_cursor = next_before = None
+            if len(rows) > limit and groups:
+                next_cursor = self._legacy_cursor(groups[-1][1], groups[-1][0])
+                next_before = groups[-1][1]
+            return {"rows": out, "total": total, "next_cursor": next_cursor, "next_before": next_before,
+                    "rev_cursor": None, "removed": [], "reset": False}
+        # Compact iba: fetch v jednom snapshot (total+strana+skupiny), build
+        # (zlib, súhrny, € v `_group_row`) až po snapshot – nikdy pod `_lock`.
+        built = None
+        with self._read_snapshot() as con:
             if rev_after is not None:
-                return self._episodes_delta(rev_after, rev_gen, limit, episodes_limit, compact,
-                                            kw, base, base_args, state_sql, state_args, ek_sql, ek_args)
-            if compact:
+                snap = self._episodes_delta_fetch(con, rev_after, rev_gen, limit,
+                                                 base, base_args, state_sql, state_args, ek_sql, ek_args)
+                if snap.get("reset") or not snap.get("touch"):
+                    return snap
+                order = sorted(snap["matched"].items(), key=lambda kv: (-kv[1], kv[0]))
+                raw = self._compact_fetch(con, [gk for gk, _d in order], kw)
+                built = ("delta", snap, order, raw)
+            else:
+                # Jeden MATERIALIZED príkaz: filtrované CTE sa postaví raz a slúži
+                # COUNT (total) aj keyset strane. disc = MIN(id) cez VŠETKY riadky
+                # skupiny (globálne, ako delta) – kurzor drží aj pod filtrami.
                 disc_all = "SELECT group_key, MIN(id) AS disc FROM episodes GROUP BY group_key"
                 disc_sql = (f"SELECT gf.group_key, d.disc, gf.glast FROM"
                             f" (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key) gf"
                             f" JOIN ({disc_all}) d USING (group_key)")
-                total = self._con.execute(
-                    f"WITH g AS ({disc_sql})"
-                    f" SELECT COUNT(*) FROM g WHERE 1 = 1{state_sql}{ek_sql}",
-                    base_args + state_args + ek_args).fetchone()[0]
-                rows = self._con.execute(
-                    f"WITH g AS ({disc_sql})"
-                    f" SELECT g.group_key, g.disc, g.glast FROM g WHERE 1 = 1{cur_sql}{state_sql}{ek_sql}"
-                    f" ORDER BY g.disc DESC, g.group_key ASC LIMIT ?",
-                    base_args + cur_args + state_args + ek_args + [limit + 1]).fetchall()
-                groups = rows[:limit]
-                out = [self._group_with_sort(gk, disc, episodes_limit, compact, kw) for gk, disc, _gl in groups]
-                rev_now = self._transitions_max_id()
-                gen_now = self._history_gen()
-                next_cursor = next_before = None
+                all_sql = (f"WITH g AS MATERIALIZED ({disc_sql}) SELECT"
+                           f" (SELECT COUNT(*) FROM g WHERE 1 = 1{state_sql}{ek_sql}) AS total,"
+                           f" g.group_key, g.disc FROM g"
+                           f" WHERE 1 = 1{cur_sql}{state_sql}{ek_sql}"
+                           f" ORDER BY g.disc DESC, g.group_key ASC LIMIT ?")
+                rows = con.execute(all_sql,
+                                   base_args + state_args + ek_args + cur_args + state_args + ek_args
+                                   + [limit + 1]).fetchall()
+                total = int(rows[0][0]) if rows else 0
+                if not rows:
+                    total = con.execute(
+                        f"WITH g AS MATERIALIZED ({disc_sql})"
+                        f" SELECT COUNT(*) FROM g WHERE 1 = 1{state_sql}{ek_sql}",
+                        base_args + state_args + ek_args).fetchone()[0]
+                groups = [(r[1], r[2]) for r in rows[:limit]]
+                raw = self._compact_fetch(con, [gk for gk, _d in groups], kw)
+                rev_now = self._transitions_max_id(con)
+                gen_now = self._history_gen(con)
+                next_cursor = None
                 if len(rows) > limit and groups:
                     next_cursor = self._disc_cursor(groups[-1][1], groups[-1][0])
-                return {"rows": out, "total": total, "next_cursor": next_cursor, "next_before": None,
-                        "rev_cursor": self._rev_encode(rev_now, gen_now), "removed": [], "reset": False}
-            legacy_sql = (f"SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key")
-            total = self._con.execute(
-                f"WITH g AS ({legacy_sql})"
-                f" SELECT COUNT(*) FROM g WHERE 1 = 1{before_sql}{state_sql}{ek_sql}",
-                base_args + before_args + state_args + ek_args).fetchone()[0]
-            rows = self._con.execute(
-                f"WITH g AS ({legacy_sql})"
-                f" SELECT g.group_key, g.glast FROM g WHERE 1 = 1{cur_sql}{before_sql}{state_sql}{ek_sql}"
-                f" ORDER BY g.glast DESC, g.group_key ASC LIMIT ?",
-                base_args + cur_args + before_args + state_args + ek_args + [limit + 1]).fetchall()
-            groups = rows[:limit]
-            out = [self._group(gk, episodes_limit=episodes_limit, compact=False, **kw) for gk, _gl in groups]
-        next_cursor = next_before = None
-        if len(rows) > limit and groups:
-            next_cursor = self._legacy_cursor(groups[-1][1], groups[-1][0])
-            next_before = groups[-1][1]
-        return {"rows": out, "total": total, "next_cursor": next_cursor, "next_before": next_before,
-                "rev_cursor": None, "removed": [], "reset": False}
+                built = ("page", (total, next_cursor, rev_now, gen_now), groups, raw)
+        kind, payload, groups, raw = built
+        if kind == "delta":
+            snap, order = payload, groups
+            res = {"total": None, "next_cursor": None, "next_before": None,
+                   "rev_cursor": self._rev_encode(snap["new_rev"], snap["gen_now"]),
+                   "removed": snap["removed"],
+                   "rows": [self._group_row(gk, disc, raw[gk]) for gk, disc in order]}
+            if snap["truncated"]:
+                res["truncated"] = True
+            return res
+        total, next_cursor, rev_now, gen_now = payload
+        return {"rows": [self._group_row(gk, disc, raw[gk]) for gk, disc in groups],
+                "total": total, "next_cursor": next_cursor, "next_before": None,
+                "rev_cursor": self._rev_encode(rev_now, gen_now), "removed": [], "reset": False}
 
-    def _group_with_sort(self, gk: str, disc: int, episodes_limit: int, compact: bool, kw: dict) -> dict:
-        g = self._group(gk, episodes_limit=episodes_limit, compact=compact, **kw)
-        g["sort_key"] = int(disc)
-        return g
-
-    def _episodes_delta(self, rev_after: int, rev_gen: int | None, limit: int, episodes_limit: int, compact: bool,
-                        kw: dict, base: str, base_args: list, state_sql: str, state_args: list,
-                        ek_sql: str, ek_args: list) -> dict:
-        """Poll nad transitions.id (vnútri read transakcie episodes()): vzostupný sweep nových
+    def _episodes_delta_fetch(self, con, rev_after: int, rev_gen: int | None, limit: int,
+                              base: str, base_args: list, state_sql: str, state_args: list,
+                              ek_sql: str, ek_args: list) -> dict:
+        """Poll nad transitions.id (vnútri read snapshotu episodes()): vzostupný sweep nových
         transition riadkov, dedupe skupín, reevaluácia voči aktuálnym filtrom; disc skupiny
-        je globálne MIN(episodes.id) (filter-nezávislé). Staršia generácia (po clear) → reset."""
-        gen_now = self._history_gen()
+        je globálne MIN(episodes.id) (filter-nezávislé). Staršia generácia (po clear) → reset.
+        Len fetch surových riadkov; payloady/decode robí volajúci mimo zámku."""
+        gen_now = self._history_gen(con)
         if rev_gen is not None and rev_gen != gen_now:
             return {"rows": [], "total": None, "next_cursor": None, "next_before": None,
-                    "rev_cursor": self._rev_encode(self._transitions_max_id(), gen_now),
+                    "rev_cursor": self._rev_encode(self._transitions_max_id(con), gen_now),
                     "removed": [], "reset": True}
-        touch = self._con.execute(
+        touch = con.execute(
             "SELECT id, group_key FROM transitions WHERE id > ? AND group_key IS NOT NULL"
             " ORDER BY id ASC LIMIT ?", (rev_after, limit + 1)).fetchall()
         if not touch:
@@ -1455,16 +1584,11 @@ class ArbHistory:
                      f" g AS (SELECT gf.group_key, d.disc, gf.glast FROM gf JOIN d USING (group_key))"
                      f" SELECT g.group_key, g.disc FROM g WHERE g.group_key IN ({ph}){state_sql}{ek_sql}"
                      f" ORDER BY g.disc DESC, g.group_key ASC")
-        matched = {r[0]: r[1] for r in self._con.execute(
+        matched = {r[0]: r[1] for r in con.execute(
             match_sql, seen + seen + base_args + seen + state_args + ek_args).fetchall()}
         removed = [gk for gk in seen if gk not in matched]
-        ordered = sorted(matched.items(), key=lambda kv: (-kv[1], kv[0]))
-        out = [self._group_with_sort(gk, disc, episodes_limit, compact, kw) for gk, disc in ordered]
-        res = {"rows": out, "total": None, "next_cursor": None, "next_before": None,
-               "rev_cursor": self._rev_encode(new_rev, gen_now), "removed": removed}
-        if truncated:
-            res["truncated"] = True
-        return res
+        return {"touch": touch, "seen": seen, "matched": matched, "removed": removed,
+                "new_rev": new_rev, "gen_now": gen_now, "truncated": truncated}
 
     _EP_META_COLS = ("id, producer, lane, run, group_key, key, since, started, last, ended, state, origin, seen_count,"
                      " first_profit, profit, best, reason, invalid_at, sport, live, first_summary, latest_summary, end_kind, end_cause,"
@@ -1545,6 +1669,142 @@ class ArbHistory:
                 t["legs"] = t["data"].get("legs") or []
             out[r[0]].append(t)
         return out
+
+    def _compact_fetch(self, con, gks: list[str], kw: dict) -> dict:
+        """Fetch raw rows for a compact page in a fixed number of statements
+        (no per-group queries, no payload decode here). Filters are exactly
+        those of `_group(compact=True)`; `latest_data` is fetched only for
+        the representative row (active-preferred, else newest by last)."""
+        if not gks:
+            return {}
+        base, fargs = self._filters("", **kw)
+        ph = ",".join("?" * len(gks))
+        raw: dict[str, dict] = {g: {"agg": None, "eps": [], "sources": [], "trans_total": 0,
+                                    "tcounts": {}, "blob": None} for g in gks}
+        agg_rows = con.execute(
+            f"SELECT group_key, COUNT(*), COALESCE(SUM(seen_count),0), MIN(since), MAX(best),"
+            f" MAX(CASE WHEN state='active' THEN 1 ELSE 0 END), MAX(ended), MAX(last)"
+            f" FROM episodes WHERE group_key IN ({ph}) AND ({base}) GROUP BY group_key",
+            list(gks) + list(fargs)).fetchall()
+        for r in agg_rows:
+            raw[r[0]]["agg"] = r[1:]
+        win_sql = (
+            f"SELECT group_key, {self._EP_META_COLS}, latest_data,"
+            f" ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY last DESC, id DESC) AS rn_last,"
+            f" ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY since ASC, id ASC) AS rn_first,"
+            f" ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY (state='active') DESC, last DESC, id DESC) AS rn_rep"
+            f" FROM episodes WHERE group_key IN ({ph}) AND ({base})"
+        )
+        win_rows = con.execute(win_sql, list(gks) + list(fargs)).fetchall()
+        meta_n = 27
+        first_profit: dict[str, object] = {}
+        for r in win_rows:
+            g = r[0]
+            meta = r[1:1 + meta_n]
+            blob = r[1 + meta_n]
+            rn_first, rn_rep = r[1 + meta_n + 2], r[1 + meta_n + 3]
+            if rn_first == 1:
+                first_profit[g] = meta[13]
+            if rn_rep == 1:
+                raw[g]["eps"].append((meta, blob))
+                raw[g]["blob"] = blob
+        for g in raw:
+            raw[g]["first_profit"] = first_profit.get(g)
+        src_rows = con.execute(
+            f"SELECT DISTINCT group_key, producer, lane FROM episodes"
+            f" WHERE group_key IN ({ph}) AND ({base}) ORDER BY group_key, producer, lane",
+            list(gks) + list(fargs)).fetchall()
+        for g, pr, ln in src_rows:
+            if g in raw:
+                raw[g]["sources"].append((pr, ln))
+        tt_rows = con.execute(
+            f"SELECT t.group_key, COUNT(*) FROM transitions t"
+            f" WHERE t.group_key IN ({ph}) AND EXISTS (SELECT 1 FROM episodes e"
+            f" WHERE e.id = t.episode_id AND ({base})) GROUP BY t.group_key",
+            list(gks) + list(fargs)).fetchall()
+        for g, c in tt_rows:
+            if g in raw:
+                raw[g]["trans_total"] = int(c)
+        all_ids = [m[0] for g in raw for m, _b in raw[g]["eps"]]
+        if all_ids:
+            ph2 = ",".join("?" * len(all_ids))
+            trows = con.execute(
+                f"SELECT episode_id, COUNT(*) FROM transitions WHERE episode_id IN ({ph2}) GROUP BY episode_id",
+                all_ids).fetchall()
+            by_ep = {m[0]: g for g in raw for m, _b in raw[g]["eps"]}
+            for eid, cnt in trows:
+                if eid in by_ep:
+                    raw[by_ep[eid]]["tcounts"][eid] = int(cnt)
+        return raw
+
+    def _group_row(self, gk: str, disc, raw: dict) -> dict:
+        """Pure compact builder: raw fetched rows -> group dict. No SQL, no
+        lock; decompress + € derivation happen here (outside the snapshot)."""
+        agg = raw.get("agg")
+        eps = raw.get("eps") or []
+        sources = raw.get("sources") or []
+        trans_total = int(raw.get("trans_total") or 0)
+        tcounts = raw.get("tcounts") or {}
+        summaries = [self._ep_summary(meta, [], snapshots=False) for meta, _b in eps]
+        for sm in summaries:
+            sm["transitions_count"] = int(tcounts.get(sm["id"], 0))
+        episodes_total = int(agg[0]) if agg else 0
+        actives = [s for s in summaries if s["state"] == "active"]
+        pool = actives or summaries
+        latest = max(pool, key=lambda s: (s["last_seen"], s["id"])) if pool else None
+        first = min(summaries, key=lambda s: (s["since"], s["id"])) if summaries else None
+        active = bool(agg and agg[4]) if agg else any(s["state"] == "active" for s in summaries)
+        ended_at = None
+        if summaries and not active:
+            ended_at = max((agg[5] or 0), (agg[6] or 0)) or max(
+                (s["ended_at"] or s["last_seen"]) for s in summaries)
+        latest_ep = latest["id"] if latest else None
+        econ = None
+        if latest_ep is not None:
+            blob = raw.get("blob")
+            rec = _safe_decode(blob) if blob is not None else {}
+            econ = _saved_economics(rec)
+            shown = (latest.get("latest") or {}).get("legs") or []
+            if econ is not None and not _econ_legs_align(econ, shown):
+                econ = None
+            latest["economics"] = econ
+        g = {"group_key": gk, "key": latest["key"] if latest else "",
+             "state": "active" if active else (latest["state"] if latest else None), "active": active,
+             "producers": sorted({p for p, _ in sources}),
+             "lanes": sorted({l for _, l in sources}),
+             "provenance": [{"producer": p, "lane": l} for p, l in sources],
+             "sport": latest["sport"] if latest else None,
+             "live": latest["live"] if latest else None,
+             "event": (latest["latest"].get("event") if latest else None),
+             "latest_episode_id": latest_ep,
+             "market": latest["market"] if latest else None,
+             "market_key": latest["market_key"] if latest else "",
+             "label": latest["latest"].get("label") if latest else None,
+             "profit": latest["profit"] if latest else None,
+             "best_profit": (agg[3] if agg and agg[3] is not None else (latest["best_profit"] if latest else None)),
+             "first_profit": (raw.get("first_profit") if raw.get("first_profit") is not None
+                              else (first["first_profit"] if first else None)),
+             "since": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
+             "first_seen": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
+             "episodes_next_cursor": None,
+             "last_seen": latest["last_seen"] if latest else None,
+             "ended_at": ended_at,
+             "end_kind": latest["end_kind"] if latest and not active else None,
+             "publication_verified": latest["publication_verified"] if latest else None,
+             "identity_verified": latest["identity_verified"] if latest else None,
+             "episode_count": episodes_total,
+             "episodes_total": episodes_total,
+             "episodes_truncated": False,
+             "transitions_count": int(trans_total),
+             "economics": econ,
+             "episodes": summaries}
+        g["sort_key"] = int(disc)
+        return g
+
+    def _group_with_sort(self, gk: str, disc: int, episodes_limit: int, compact: bool, kw: dict) -> dict:
+        g = self._group(gk, episodes_limit=episodes_limit, compact=compact, **kw)
+        g["sort_key"] = int(disc)
+        return g
 
     def _group(self, gk: str, *, producer=None, lane=None, q=None, sport=None, bookmaker=None,
                run=None, group_key_=None, live=None, min_profit=None, episodes_limit: int = 20, compact: bool = False) -> dict:

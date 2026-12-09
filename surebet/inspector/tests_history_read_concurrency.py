@@ -1,0 +1,246 @@
+"""Offline concurrency regression + scaling probe for the compact/grouped
+read path in `arb_history` (same-instance reader/writer).
+
+Finding 3 (compact-release hold): the page repeated full-table GROUP/JOIN
+work for total and page, issued N extra queries, and decompressed JSON /
+ran money math under the same RLock as the Inspector writer.
+
+This file proves, offline and reproducibly:
+  * statement count for a page is O(1) (no per-group queries),
+  * a writer on the SAME ArbHistory instance commits while a reader holds
+    a payload, and the reader never observes a torn snapshot,
+  * page/delta/group semantics (filters, cursors) stay coherent.
+
+Run directly:  python -m surebet.inspector.tests_history_read_concurrency
+Timing lines are printed (not asserted) so Main can record scaling on
+another machine; correctness asserts are hard failures.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import zlib
+
+from .arb_history import ArbHistory, group_key
+
+
+class _Clock:
+    def __init__(self, t: float = 1_700_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+META = {"profile": {"name": "Produkcia", "version": 1, "digest": "p1"}, "config_revision": 3,
+        "input": {"seq": 7, "digest": "in1", "at": 100.0}}
+
+
+def _rec(key="ver:k1", since=100.0, last=100.0, profit=4.0, state="active", *, live=False,
+         market="1x2", event=None, legs=None, **kw):
+    rec = {"key": key, "market": market, "label": "Zápas", "state": state, "profit": profit,
+           "best_profit": profit, "active_since": since, "first_seen": since, "last_seen": last,
+           "invalid_at": None if state == "active" else last, "reason": None, "identity_verified": True,
+           "identity_provisional": False, "live": live,
+           "event": event or {"id": "ev1", "sport": "soccer", "league": "Liga", "home": "Alfa", "away": "Beta",
+                              "start": since + 3600, "live": live},
+           "legs": legs if legs is not None else [
+               {"bookmaker": "FortunaSK", "source": "prematch", "outcome": "home", "fixture": "f1",
+                "market_id": "m1", "selection_id": "s1", "price": 2.0, "stake": 50.0},
+               {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": "f2",
+                "market_id": "m2", "selection_id": "s2", "price": 2.1, "stake": 47.6}]}
+    rec.update(kw)
+    return rec
+
+
+def _seed(h: ArbHistory, n_groups: int, per_group: int = 1) -> None:
+    for gi in range(n_groups):
+        legs = [{"bookmaker": f"Book{gi}", "source": "prematch", "outcome": "home", "fixture": f"f{gi}",
+                 "market_id": "m", "selection_id": "s", "price": 2.0, "stake": 50.0},
+                {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": "fx",
+                 "market_id": "m2", "selection_id": "s2", "price": 2.1, "stake": 47.6}]
+        for ei in range(per_group):
+            h.write([("A", "run1", _rec(key=f"k{gi}e{ei}", since=100.0 + gi * 10 + ei,
+                                        last=200.0 + gi * 10 + ei, profit=3.0 + gi, legs=legs,
+                                        event={"id": f"ev{gi}", "sport": "soccer", "league": "Liga",
+                                               "home": f"Dom{gi}", "away": "Beta", "start": 9999.0,
+                                               "live": False}), META)])
+
+
+def test_page_statement_budget() -> None:
+    """A compact page must not issue per-group queries: statement count is
+    bounded independently of page size (was total+page GROUP scans + ~6/group)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(os.path.join(tmp, "h.db"), clock=_Clock())
+        _seed(h, 60)
+        orig_snap = h._read_snapshot
+        counts: list[int] = []
+
+        from contextlib import contextmanager as _cm
+
+        @_cm
+        def counting_snap():
+            with orig_snap() as con:
+                n = [0]
+                con.set_trace_callback(lambda _sql: n.__setitem__(0, n[0] + 1))
+                try:
+                    yield con
+                finally:
+                    con.set_trace_callback(None)
+                    counts.append(n[0])
+
+        h._read_snapshot = counting_snap  # type: ignore[method-assign]
+        try:
+            p5 = h.episodes(lane="A", limit=5, compact=True)
+            assert len(p5["rows"]) == 5 and p5["total"] == 60, p5["total"]
+            c5 = counts[-1]
+            p20 = h.episodes(lane="A", limit=20, compact=True)
+            assert len(p20["rows"]) == 20
+            c20 = counts[-1]
+            assert c5 <= 12 and c20 <= c5 + 3, (c5, c20)  # O(1) statements, not O(page)
+            print(f"[statement-budget] limit=5 stmts={c5} limit=20 stmts={c20}")
+        finally:
+            h._read_snapshot = orig_snap  # type: ignore[method-assign]
+            h.close()
+
+
+def test_writer_commits_during_reader_snapshot() -> None:
+    """Same-instance writer must commit while a reader transaction is open;
+    the reader snapshot stays coherent (no torn read, no lock wait)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(os.path.join(tmp, "h.db"), clock=_Clock())
+        _seed(h, 8)
+        assert h._use_reader, "file+WAL db must use reader snapshots"
+        done = threading.Event()
+        errors: list[str] = []
+
+        def writer() -> None:
+            try:
+                for i in range(5):
+                    h.write([("A", "run1", _rec(key=f"w{i}", since=1000.0 + i, last=1000.0 + i,
+                                                 legs=[{"bookmaker": f"W{i}", "source": "prematch",
+                                                        "outcome": "home", "fixture": f"fw{i}",
+                                                        "market_id": "m", "selection_id": "s",
+                                                        "price": 2.0, "stake": 50.0},
+                                                       {"bookmaker": "Tipos", "source": "prematch",
+                                                        "outcome": "away", "fixture": "fx",
+                                                        "market_id": "m2", "selection_id": "s2",
+                                                        "price": 2.1, "stake": 47.6}]), META)])
+            except BaseException as e:  # noqa: BLE001
+                errors.append(repr(e))
+            finally:
+                done.set()
+
+        with h._read_snapshot() as rcon:
+            base = rcon.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            t = threading.Thread(target=writer, daemon=True)
+            t.start()
+            # Writer must finish while this snapshot is still open (no RLock).
+            assert done.wait(timeout=10), "writer blocked behind reader snapshot"
+            t.join(timeout=10)
+            assert not errors, errors
+            mid = rcon.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            assert mid == base, (base, mid)  # snapshot is one committed instant
+        after = h.episodes(lane="A", limit=100, compact=True)
+        assert after["total"] == base + 5, (after["total"], base)
+        h.close()
+
+
+def test_memory_isolation_unchanged() -> None:
+    """:memory: instances stay isolated (no reader connection sharing)."""
+    a = ArbHistory(":memory:", clock=_Clock())
+    b = ArbHistory(":memory:", clock=_Clock())
+    assert not a._use_reader and not b._use_reader
+    a.write([("A", "run1", _rec(), META)])
+    assert a.episodes(lane="A", compact=True)["total"] == 1
+    assert b.episodes(lane="A", compact=True)["total"] == 0
+    b.write([("A", "run1", _rec(key="ver:other"), META)])
+    assert a.episodes(lane="A", compact=True)["total"] == 1
+    assert b.episodes(lane="A", compact=True)["total"] == 1
+    a.close(); b.close()
+
+
+def test_payload_not_decoded_under_writer_lock() -> None:
+    """Decompression happens outside `_lock`: while a reader builds a page,
+    the writer lock must be free (lock acquire must not block)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(os.path.join(tmp, "h.db"), clock=_Clock())
+        for gi in range(10):
+            big_legs = [{"bookmaker": f"B{gi}_{i}", "source": "prematch", "outcome": "home",
+                         "fixture": f"f{gi}_{i}", "market_id": "m", "selection_id": "s",
+                         "price": 2.0 + i * 0.01, "stake": 10.0} for i in range(200)]
+            h.write([("A", "run1", _rec(key=f"big{gi}", since=100.0 + gi, last=200.0 + gi,
+                                        legs=big_legs), META)])
+        orig = h._group_row
+        seen_locked: list[bool] = []
+
+        def spy(gk, disc, raw):  # noqa: ANN001
+            seen_locked.append(h._lock.locked())
+            return orig(gk, disc, raw)
+
+        h._group_row = spy  # type: ignore[method-assign]
+        try:
+            page = h.episodes(lane="A", limit=10, compact=True)
+            assert len(page["rows"]) == 10
+            assert seen_locked and not any(seen_locked), seen_locked
+            print(f"[no-lock-decode] group builds={len(seen_locked)} locked-under-build={sum(seen_locked)}")
+        finally:
+            h._group_row = orig  # type: ignore[method-assign]
+            h.close()
+
+
+def bench_same_instance() -> None:
+    """Reproducible offline scaling probe (printed, not asserted):
+    N groups, reader thread polls compact pages while writer thread writes
+    on the SAME instance; report page latency + writer latency."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(os.path.join(tmp, "bench.db"), clock=_Clock())
+        _seed(h, 400)
+        stop = threading.Event()
+        lat: list[float] = []
+
+        def reader() -> None:
+            while not stop.is_set():
+                t0 = time.perf_counter()
+                h.episodes(lane="A", limit=20, compact=True)
+                lat.append(time.perf_counter() - t0)
+
+        th = threading.Thread(target=reader, daemon=True)
+        th.start()
+        time.sleep(0.05)
+        wt0 = time.perf_counter()
+        for i in range(40):
+            h.write([("A", "run1", _rec(key=f"bench{i}", since=5000.0 + i, last=5000.0 + i,
+                                        legs=[{"bookmaker": f"Bench{i}", "source": "prematch",
+                                               "outcome": "home", "fixture": f"fb{i}",
+                                               "market_id": "m", "selection_id": "s",
+                                               "price": 2.0, "stake": 50.0},
+                                              {"bookmaker": "Tipos", "source": "prematch",
+                                               "outcome": "away", "fixture": "fx",
+                                               "market_id": "m2", "selection_id": "s2",
+                                               "price": 2.1, "stake": 47.6}]), META)])
+        wt = (time.perf_counter() - wt0) / 40 * 1000
+        stop.set(); th.join(timeout=10)
+        lat_ms = sorted(x * 1000 for x in lat)
+        if lat_ms:
+            p50 = lat_ms[len(lat_ms) // 2]
+            p95 = lat_ms[int(len(lat_ms) * 0.95)]
+            print(f"[bench] groups={400} reader_pages={len(lat)} page_p50={p50:.2f}ms "
+                  f"page_p95={p95:.2f}ms writer_avg={wt:.2f}ms (same instance, WAL reader)")
+        h.close()
+
+
+def run() -> None:
+    test_page_statement_budget()
+    test_writer_commits_during_reader_snapshot()
+    test_memory_isolation_unchanged()
+    test_payload_not_decoded_under_writer_lock()
+    bench_same_instance()
+    print("tests_history_read_concurrency: OK")
+
+
+if __name__ == "__main__":
+    run()

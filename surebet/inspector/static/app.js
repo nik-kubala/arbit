@@ -3051,8 +3051,26 @@ function histCardData(g) {
     price: leg.price,
     stake: numOrNull(leg.stake),
   }));
+  // Stale/konfliktný payload nesmie ukázať € ani „kryté": economics z
+  // epizódy, ktorej skupina/riadok hlási neplatnú identitu (v akomkoľvek
+  // stave, aj active), zneplatnenú revalidáciu alebo nekompatibilné
+  // vyhodnotenie, sa zahodí aj keď server ešte starú sadu čísel poslal.
+  // Rejected nikdy nesmie niesť „kryté" (identity chýba/True/False) —
+  // guarantee_safe sa na karte potlačí, podmienená € ostáva len s
+  // explicitným preliminary labelom. Server _saved_economics je primárna
+  // brána; karta je druhý, fail-closed poistka. Platná archivovaná
+  // epizóda (vrátane expirovanej s overenou identitou) ostáva nedotknutá.
+  // Surové pozorované ROI a vklady nôh sa nepotláčajú.
+  const rvStatus = (ep && ep.revalidation && ep.revalidation.status) || null;
+  const econStale = identityVerified === false
+    || rvStatus === "invalidated"
+    || statusKey === "rejected" && identityVerified === false
+    || (ep && ep.settlement_status === "incompatible")
+    || (row && row.settlement_status === "incompatible")
+    || (ep && ep.settlement === "incompatible")
+    || (row && row.settlement === "incompatible");
   const econAligned = (() => {
-    if (!econRaw) return false;
+    if (!econRaw || econStale) return false;
     const el2 = Array.isArray(econRaw.legs) ? econRaw.legs : null;
     if (!el2 || el2.length !== shownLegs.length) return false;
     const used = new Set();
@@ -3075,8 +3093,12 @@ function histCardData(g) {
   const totalStake = numOrNull(econ && econ.total_stake)
     ?? (!qualifyStakes && allStakes ? shownLegs.reduce((s, l) => s + l.stake, 0) : null);
   const expectedProfit = numOrNull(econ && econ.expected_profit_eur);
-  const econPrelim = !!(econ && econ.preliminary === true);
-  const econGuaranteed = !!(econ && econ.guarantee_safe === true && !econPrelim);
+  // Rejected nikdy „kryté" (identity chýba/True/False) — prípadná
+  // podmienená € ostáva len ako preliminary; stale payload bez
+  // preliminary príznaku na rejected karte € vôbec neukazuje.
+  const econPrelim = !!(econ && (econ.preliminary === true || statusKey === "rejected"));
+  const econGuaranteed = !!(econ && econ.guarantee_safe === true && !econPrelim
+    && statusKey !== "rejected");
   const whenRaw = row.last_seen ?? ep?.last_seen ?? row.ended_at ?? ep?.ended_at ?? null;
   const when = (typeof whenRaw === "number" && Number.isFinite(whenRaw) ? whenRaw : null);
   return { home, away, league, sport, live: live === true || live === 1 || live === "1", market,
