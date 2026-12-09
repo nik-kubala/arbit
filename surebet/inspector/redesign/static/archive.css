@@ -26,6 +26,8 @@
 /* filtre */
 .ax-filters { display: flex; flex-direction: column; gap: 10px; padding: 12px; flex: none; }
 .ax-filters[hidden] { display: none; }
+.ax-filter-fields { display: flex; flex-direction: column; gap: 10px; }
+.ax-filters .ax-filter-toggle { display: none; }
 .ax-hint { font-size: 12px; color: var(--muted); margin-top: -2px; }
 .ax-sports { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: -4px; scrollbar-width: none; }
 .ax-sports::-webkit-scrollbar { display: none; }
@@ -96,4 +98,11 @@
 @media (max-width: 620px) {
   .ax-row2 { grid-template-columns: 1fr 1fr; }
   .ax-roi b { font-size: 18px; }
+}
+@media (max-width: 640px) {
+  .ax-filters { padding: 8px; }
+  .ax-filters .ax-filter-toggle { display: inline-flex; align-self: flex-start; }
+  .ax-filters:not(.ax-filters-open) .ax-filter-fields { display: none; }
+  .ax-filter-fields { max-height: 42dvh; overflow-y: auto; }
+  .ax-filter-fields > * { flex: none; }
 }

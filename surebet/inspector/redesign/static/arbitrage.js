@@ -51,12 +51,13 @@ export function mount(root, ctx) {
   // ------------------------------------------------------------------------------------------ kostra
   const listEl = h("div", { class: "arb-list", role: "listbox", "aria-label": "Zoznam príležitostí" });
   const filtersEl = h("div", { class: "arb-filters" });
+  const publicationEl = h("p", { class: "arb-publication muted small", hidden: true });
   const detailEl = h("section", { class: "arb-detail card", "aria-label": "Detail príležitosti" });
   const pendingEl = h("div", { class: "arb-reservation", hidden: true });
   const root2 = h("div", { class: "arb page fill" },
     pendingEl,
     h("div", { class: "arb-grid" },
-      h("section", { class: "arb-left" }, filtersEl, listEl),
+      h("section", { class: "arb-left" }, filtersEl, publicationEl, listEl),
       detailEl));
   root.append(root2);
 
@@ -94,6 +95,10 @@ export function mount(root, ctx) {
     if (detailEl.contains(document.activeElement) && !current() && ended()) S.picked = true;
     syncSelection();
     paintFilters(initial);
+    const asOf = S.envelope?.as_of;
+    publicationEl.hidden = mock || !isNum(asOf) || S.currentState === "unavailable";
+    publicationEl.textContent = publicationEl.hidden ? ""
+      : `Posledný sken: ${fmt.dateTime(asOf)} · Platí k času skenu, bez opätovného overenia kurzov.`;
     paintList();
     const active = document.activeElement;
     const stakeIndex = ui.legs?.findIndex((l) => l.input === active) ?? -1;

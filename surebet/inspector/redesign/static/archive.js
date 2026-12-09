@@ -43,7 +43,8 @@ export function mountArchive(root) {
   const limitSel = h("select", { class: "select", id: "axLimit", "aria-label": "Počet na stranu" },
     LIMITS.map((v) => h("option", { value: String(v) }, fmt.num(v))));
   const footEl = h("div", { class: "ax-foot" });
-  filtersEl.append(
+  const filterToggle = h("button", { class: "btn small ax-filter-toggle", type: "button", "aria-expanded": "false", "aria-controls": "ax-filter-fields" });
+  const filterFields = h("div", { class: "ax-filter-fields", id: "ax-filter-fields" },
     h("div", { class: "field" }, h("span", { class: "lbl" }, "Športy"), sportsEl),
     h("div", { class: "field" }, h("span", { class: "lbl" }, "Vylúčiť stávkovky"),
       h("div", { class: "ax-hint" }, "Skryje skupiny, ktorých niektorá noha patrí vylúčenej stávkovke."), booksEl),
@@ -54,6 +55,12 @@ export function mountArchive(root) {
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Zoradiť"), sortSel),
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Na stranu"), limitSel)),
     profitErrEl, footEl);
+  function setFiltersOpen(open) {
+    filterToggle.setAttribute("aria-expanded", String(open));
+    filtersEl.classList.toggle("ax-filters-open", open);
+  }
+  filterToggle.addEventListener("click", () => setFiltersOpen(filterToggle.getAttribute("aria-expanded") !== "true"));
+  filtersEl.append(filterToggle, filterFields);
 
   const headEl = h("div", { class: "ax-head" });
   const listEl = h("div", { class: "ax-list" });
@@ -79,7 +86,7 @@ export function mountArchive(root) {
     const err = profitError();
     profitErrEl.hidden = !err; profitErrEl.textContent = err || "";
     invalidateBrowse();
-    paintHead(); paintList();
+    paintHead(); paintFoot(); paintList();
     if (!err) filterTimer = setTimeout(() => { if (alive) loadFirst(); }, 350);
   }));
   stateSel.addEventListener("change", () => { S.filters.state = stateSel.value; loadFirst(); });
@@ -121,6 +128,8 @@ export function mountArchive(root) {
     });
   }
   function paintFoot() {
+    filterToggle.textContent = isDefault(S.filters) && S.filters.limit === DEFAULT_FILTERS.limit
+      ? "Filtre archívu" : "Filtre archívu · upravené";
     clear(footEl);
     footEl.append(
       isDefault(S.filters)
@@ -189,7 +198,10 @@ export function mountArchive(root) {
       })));
   }
 
-  const focusFilters = () => minIn.focus();
+  const focusFilters = () => {
+    setFiltersOpen(true);
+    minIn.focus();
+  };
 
   function errBanner(e, onRetry, onNarrow) {
     const code = (e && e.body && e.body.error) || "";
