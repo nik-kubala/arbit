@@ -1,8 +1,8 @@
 """Samostatný preview server redizajnu (Arbitráž | BetTracker | Administrácia).
 
-Neimportuje scanner ani Inspector hub a nikdy nevolá stávkovky. Zapisuje iba do `--data-dir` (zostatky, stávky, nahlásenia).
-Arbitráž je vždy ukážková (arb_mock.py): `/api/arb` produkčného Inspectora NIE JE read-only (revaliduje a zapisuje históriu),
-preto sa nikdy neproxuje. Administrácia číta buď ukážkové dáta, alebo (s `--upstream`) iba povolené GET cesty produkčného Inspectora.
+`--upstream` je len na čítanie, bez lokálneho ledgeru a bez revalidácie.
+Osobný BetTracker potrebuje explicitný nekachovaný Scanner-final reader.
+Iba demo používa ukážkové príležitosti a samostatnú databázu v `--data-dir`.
 """
 from __future__ import annotations
 
@@ -13,12 +13,14 @@ import re
 import threading
 import time
 import http.client
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from . import admin_mock, arb_mock
-from .bettracker_store import BetError, BetStore, seed_demo
+from .bettracker_api import BetTrackerAPI, resolve_current, tracker_path
+from .bettracker_store import BetStore, seed_demo
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
@@ -147,21 +149,34 @@ class Upstream:
 
 
 class AppState:
-    def __init__(self, data_dir: Path, upstream: str | None, seed: bool):
+    def __init__(self, data_dir: Path, upstream: str | None, seed: bool, *, scanner_state_path: Path | None = None,
+                 legacy_path: Path | None = None):
         self.upstream = Upstream(upstream) if upstream else None
+        self.mock = self.upstream is None and scanner_state_path is None
+        self.tracker = None
         self.scenario = "normal"
         self.logos = sorted(p.stem for p in (STATIC / "logos").glob("*.*")) if (STATIC / "logos").is_dir() else []
-        if self.upstream:
+        if self.upstream is not None:
             return
-        data_dir.mkdir(parents=True, exist_ok=True)
-        self.data_dir = data_dir
-        self.store = BetStore(data_dir / "tracker.json")
-        if seed and not self.store.snapshot()["bets"]:
-            seed_demo(self.store)
-        self.review = ReviewQueue(data_dir / "review.json")
-        self.admin = admin_mock.routes()
-        self.t0 = time.time()
-        self.base = arb_mock.build(self.t0)
+        if self.mock:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            self.review = ReviewQueue(data_dir / "review.json")
+            self.admin = admin_mock.routes()
+            self.t0 = time.time()
+            self.base = arb_mock.build(self.t0)
+        resolve = self._resolve_demo if self.mock else partial(resolve_current, scanner_state_path)
+        db_name = "tracker-demo.sqlite3" if self.mock else "tracker.sqlite3"
+        store = BetStore(data_dir / db_name, resolve=resolve, legacy_path=legacy_path, demo=self.mock)
+        if self.mock and seed:
+            seed_demo(store)
+        self.tracker = BetTrackerAPI(store, scanner_state_path=scanner_state_path)
+
+    def _resolve_demo(self, key, first_seen, now):
+        if self.scenario in ("empty", "error"):
+            return None
+        return next((row for row in self.opportunities(now)
+                     if row["key"] == key and row["first_seen"] == first_seen
+                     and row["actionable"] and row["expires_at"] > now), None)
 
     def opportunities(self, now: float) -> list[dict]:
         """Ceny sú pevné; vek kurzov sa simuluje (každých ~45 s sa kurz znovu potvrdí, okrem zámerne zastaraného riadku)."""
@@ -171,18 +186,23 @@ class AppState:
             if row["key"] in hidden:
                 continue
             stale = row["legs"][0]["quote_age_sec"] > 100
+            deadline = min(row["event"]["start"], now + 90) if row["actionable"] else now
             legs = []
             for leg in row["legs"]:
                 age = leg["quote_age_sec"] + (now - self.t0) if stale else (leg["quote_age_sec"] + (now - self.t0)) % 45
-                legs.append({**leg, "quote_age_sec": round(age, 1), "quote_updated_at": now - age, "updated": now - age})
-            out.append({**row, "legs": legs, "last_seen": now, "last_check": now - min(l["quote_age_sec"] for l in legs),
+                trace = "|".join(leg[name] for name in ("source", "market_id", "selection_id"))
+                legs.append({**leg, "trace": trace, "expires": deadline, "quote_age_sec": round(age, 1),
+                             "quote_updated_at": now - age, "updated": now - age})
+            out.append({**row, "legs": legs, "canonical_market": row["market"], "expires_at": deadline,
+                        "actionable_until": deadline if row["actionable"] else None,
+                        "last_seen": now, "last_check": now - min(l["quote_age_sec"] for l in legs),
                         "checks": row["checks"] + int((now - self.t0) / 9)})
         return out
 
 
 def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> ThreadingHTTPServer:
-    if app.upstream and host != "127.0.0.1":
-        raise ValueError("Produkčný náhľad vyžaduje loopback.")
+    if not app.mock and host != "127.0.0.1":
+        raise ValueError("Osobný a read-only náhľad vyžadujú loopback.")
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = VERSION
@@ -219,7 +239,7 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 return None
-            if n > MAX_POST:
+            if not 0 <= n <= MAX_POST or self.headers.get("Transfer-Encoding"):
                 return None
             try:
                 data = json.loads(self.rfile.read(n) or b"{}")
@@ -256,7 +276,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     return self._json(404, {"error": "not_found"})
                 return self._send(200, f.read_bytes(), CONTENT_TYPES[f.suffix])
             if path == "/api/app/meta":
-                return self._json(200, {"mode": "upstream" if app.upstream else "mock", "upstream": bool(app.upstream), "logos": app.logos,
+                mode = "upstream" if app.upstream else "mock" if app.mock else "tracker"
+                return self._json(200, {"mode": mode, "upstream": bool(app.upstream), "logos": app.logos,
                                         "now": now, "version": VERSION, "scenario": app.scenario})
             if app.upstream:
                 if self.path == "/api/app/current" and self.command == "GET":
@@ -268,17 +289,20 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     return self._json(200, snapshot(data, time.time()))
                 code, body = app.upstream.get(self.path)
                 return self._send(code, body)
+            if path == "/api/app/current" and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                return self._json(403, {"error": "origin"})
+            if app.tracker is not None:
+                response = app.tracker.dispatch("GET", path, q, None)
+                if response is not None:
+                    return self._json(*response)
+            if not app.mock:
+                return self._json(404, {"error": "not_found"})
             if path == "/api/app/arb":
                 if self._scenario_gate(path):
                     return
                 rows = [] if app.scenario == "empty" else app.opportunities(now)
                 return self._json(200, {"mode": "mock", "now": now, "running": True, "opportunities": rows,
                                         "reported": len(app.review.keys())})
-            if path == "/api/app/balances":
-                snap = app.store.snapshot()
-                return self._json(200, {"balances": snap["balances"], "log": snap.get("log", [])})
-            if path == "/api/app/bets":
-                return self._json(200, {"bets": app.store.snapshot()["bets"]})
             if path == "/api/app/review":
                 return self._json(200, {"items": app.review.items, "mode": "preview"})
             if path == "/preview/bookmaker-page":
@@ -295,58 +319,46 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
 
         # ------------------------------------------------------------------ POST / PUT
         def _mutating(self):
+            self.close_connection = True
             if app.upstream:
-                self.close_connection = True
-                return None, self._json(403, {"error": "read_only"})
+                self._json(403, {"error": "read_only"})
+                return None
             if not self._host_ok():
-                return None, self._json(403, {"error": "host"})
+                self._json(403, {"error": "host"})
+                return None
             if not self._origin_ok():
-                return None, self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
+                self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
+                return None
             body = self._body()
             if body is None:
-                return None, self._json(400, {"error": "invalid_json"})
-            return body, None
+                self._json(400, {"error": "invalid_json"})
+            return body
 
         def do_PUT(self):
-            body, err = self._mutating()
+            body = self._mutating()
             if body is None:
                 return
             path = urlparse(self.path).path
-            if path.startswith("/api/app/balances/"):
-                try:
-                    app.store.set_available(path.rsplit("/", 1)[1], body.get("available_eur"), note=body.get("note"))
-                except BetError as e:
-                    return self._json(e.status, {"error": e.code, "message": str(e), **e.extra})
-                snap = app.store.snapshot()
-                return self._json(200, {"balances": snap["balances"], "log": snap.get("log", [])})
-            return self._json(404, {"error": "not_found"})
+            return self._json(*(app.tracker.dispatch("PUT", path, {}, body) or (404, {"error": "not_found"})))
 
         def do_POST(self):
-            body, err = self._mutating()
+            body = self._mutating()
             if body is None:
                 return
             path = urlparse(self.path).path
-            try:
-                if path == "/api/app/bets":
-                    bet, created = app.store.add_bet(body)
-                    return self._json(201 if created else 200, {"bet": bet, "balances": app.store.balances(), "duplicate": not created})
-                parts = path.strip("/").split("/")
-                if len(parts) == 5 and parts[:3] == ["api", "app", "bets"] and parts[4] in ("settle", "cancel"):
-                    if parts[4] == "settle":
-                        return self._json(200, {"bet": app.store.settle(parts[3], body.get("legs"), confirmed=body.get("confirmed") is True), "balances": app.store.balances()})
-                    return self._json(200, {"bet": app.store.cancel(parts[3], body.get("reason")), "balances": app.store.balances()})
-                if path == "/api/app/review/incorrect":
-                    key = str(body.get("key") or "")
-                    if not key or not any(r["key"] == key for r in app.base):
-                        return self._json(404, {"error": "opportunity_not_found"})
-                    item = app.review.add(key, {"reason": str(body.get("reason") or "").strip()[:500] or "operator_incorrect_match",
-                                                "episode": body.get("episode"), "snapshot": body.get("snapshot")})
-                    return self._json(200, {"ok": True, "item": item})
-                if path == "/__preview/reset-reports":
-                    app.review.clear()
-                    return self._json(200, {"ok": True})
-            except BetError as e:
-                return self._json(e.status, {"error": e.code, "message": str(e), **e.extra})
+            response = app.tracker.dispatch("POST", path, {}, body)
+            if response is not None:
+                return self._json(*response)
+            if app.mock and path == "/api/app/review/incorrect":
+                key = str(body.get("key") or "")
+                if not key or not any(r["key"] == key for r in app.base):
+                    return self._json(404, {"error": "opportunity_not_found"})
+                item = app.review.add(key, {"reason": str(body.get("reason") or "").strip()[:500] or "operator_incorrect_match",
+                                            "episode": body.get("episode"), "snapshot": body.get("snapshot")})
+                return self._json(200, {"ok": True, "item": item})
+            if app.mock and path == "/__preview/reset-reports":
+                app.review.clear()
+                return self._json(200, {"ok": True})
             return self._json(404, {"error": "not_found"})
 
     return ThreadingHTTPServer((host, port), Handler)
