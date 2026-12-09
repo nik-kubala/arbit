@@ -318,6 +318,36 @@ def _durable():
         assert store.snapshot() == after
         assert after["balances"]["fortuna"]["available_eur"] == 41.73
         assert after["balances"]["tipsport"]["available_eur"] == 0
+        # Chyby, ktoré nemenia celkové saldo, ale skreslia centy alebo históriu tiketu.
+        completed_legacy = {**after, "log": list(reversed(after["log"]))}
+        invalid_cases = (
+            ("subcent_balance", lambda data: data["balances"]["fortuna"].update(balance_eur=41.731)),
+            ("subcent_log", lambda data: data["log"][-1].update(delta_eur=-21.001)),
+            ("foreign_ticket", lambda data: data["log"][-1].update(bet_id="other-ticket")),
+            ("wrong_kind", lambda data: data["log"][-1].update(kind="cancel")),
+            ("wrong_stake_log", lambda data: (
+                data["log"][2].update(reserved_delta_eur=19),
+                data["log"][4].update(reserved_delta_eur=-19))),
+            ("wrong_payout", lambda data: (
+                data["bets"][0]["legs"][0].update(actual_payout_eur=41.74),
+                data["bets"][0].update(actual_profit_eur=0.74))),
+            ("relabelled_as_cancelled", lambda data: data["bets"][0].update(status="cancelled")),
+        )
+        audit_path = root / "audit.sqlite3"
+        for label, corrupt in invalid_cases:
+            data = copy.deepcopy(completed_legacy)
+            corrupt(data)
+            invalid_legacy.write_text(json.dumps(data))
+            try:
+                BetStore(audit_path, now=now, legacy_path=invalid_legacy)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"migrácia neodmietla poškodenie: {label}")
+        legacy_settled = root / "settled.json"
+        legacy_settled.write_text(json.dumps(completed_legacy))
+        assert BetStore(audit_path, now=now, legacy_path=legacy_settled).snapshot() == after
+
         _expect(lambda: imported.settle(bet["id"], [
             {"result": "refunded", "actual_payout_eur": 19.99}, "void"], True), "invalid_payload", 422)
         voided = imported.settle(bet["id"], [{"result": "refunded", "actual_payout_eur": 20}, "void"], True)

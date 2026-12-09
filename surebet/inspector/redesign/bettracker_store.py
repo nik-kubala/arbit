@@ -54,11 +54,20 @@ def _eur(cents: int) -> float:
     return cents / 100
 
 
-def _exact_cents(value) -> int:
+def _exact_cents(value, *, signed=False) -> int:
     cents = _cents(value)
-    if cents < 0 or Decimal(str(value)) != Decimal(cents).scaleb(-2):
-        raise _invalid("Suma musí byť nezáporná a uvedená v celých eurocentoch")
+    if (not signed and cents < 0) or Decimal(str(value)) != Decimal(cents).scaleb(-2):
+        requirement = "celé eurocenty" if signed else "nezáporné celé eurocenty"
+        raise _invalid(f"Suma musí byť uvedená ako {requirement}")
     return cents
+
+
+def _legacy_float(token: str) -> float:
+    value = float(token)
+    # Pôvodný writer zapisoval floaty; nepovoľ stratu presnosti ešte pred kontrolou centov.
+    if not math.isfinite(value) or Decimal(token) != Decimal(str(value)):
+        raise ValueError("Pôvodný JSON obsahuje číslo, ktoré nemožno načítať bez straty presnosti")
+    return value
 
 
 def _is_num(value) -> bool:
@@ -157,7 +166,7 @@ _APPLICATION_ID = {False: 0x42545452, True: 0x4254444D}  # BTTR / BTDM
 
 
 class BetStore:
-    """SQLite ledger. `resolve` číta necacheovaný finálny snapshot, nie históriu."""
+    """SQLite ledger. `resolve` pod write lockom číta iba ohraničený lokálny finálny snapshot."""
 
     def __init__(self, path, now=time.time, *, resolve=None, legacy_path=None, demo=False):
         self._path = Path(path)
@@ -185,7 +194,10 @@ class BetStore:
             if app_id != _APPLICATION_ID[demo]:
                 raise ValueError("Demo a osobná databáza BetTrackera sa nesmú zameniť")
             if legacy is not None:
-                self._import_json(db, legacy)
+                try:
+                    self._import_json(db, legacy)
+                except BetError as exc:
+                    raise ValueError(f"Neplatná suma v pôvodnom JSON BetTrackera: {exc.message}") from exc
 
     @contextmanager
     def _transaction(self, *, write=False):
@@ -208,7 +220,7 @@ class BetStore:
             return
         if db.execute("SELECT 1 FROM ledger_log UNION ALL SELECT 1 FROM bets LIMIT 1").fetchone():
             raise ValueError("JSON možno importovať iba do prázdneho BetTrackera")
-        data = json.loads(raw)
+        data = json.loads(raw, parse_float=_legacy_float)
         balances, bets, log = data["balances"], data["bets"], data["log"]
         if set(balances) != set(BOOK_KEYS) or not isinstance(bets, list) or not isinstance(log, list):
             raise ValueError("Neplatný formát pôvodného BetTrackera")
@@ -218,52 +230,87 @@ class BetStore:
         ):
             raise ValueError("Ukážkovú evidenciu možno importovať iba do demo databázy")
         reserved = dict.fromkeys(BOOK_KEYS, 0)
+        expected = {}
         for bet in bets:
-            if bet["status"] not in ("pending", "settled", "cancelled"):
+            bet_id, status = bet["id"], bet["status"]
+            if status not in ("pending", "settled", "cancelled"):
                 raise ValueError("Neznámy stav tiketu v pôvodnom JSON")
             by_leg = {}
+            net = {}
             for leg in bet["legs"]:
                 book = leg["book"]
                 stake = _exact_cents(leg["stake_eur"])
                 if book not in reserved or stake == 0:
                     raise ValueError("Neplatný vklad nohy v pôvodnom JSON")
                 by_leg[book] = by_leg.get(book, 0) + stake
-                _exact_cents(leg["payout_eur"])
-                if bet["status"] == "settled":
-                    if leg["result"] not in _RESULTS:
+                payout = _exact_cents(leg["payout_eur"])
+                result, actual = leg["result"], leg["actual_payout_eur"]
+                if status == "settled":
+                    if result not in _RESULTS:
                         raise ValueError("Neplatný výsledok nohy v pôvodnom JSON")
-                    _exact_cents(leg["actual_payout_eur"])
+                    actual = _exact_cents(actual)
+                    expected_payout = {"won": payout, "void": stake, "lost": 0}[result]
+                    if actual != expected_payout and not (
+                        result == "won" and leg.get("actual_payout_manual") is True
+                    ):
+                        raise ValueError("Skutočná výplata nezodpovedá výsledku nohy v pôvodnom JSON")
+                    net[book] = net.get(book, 0) + actual - stake
+                elif result is not None or actual is not None:
+                    raise ValueError("Nevyhodnotený tiket má výsledok nohy v pôvodnom JSON")
             if by_leg != {k: _exact_cents(v) for k, v in bet["reserved"].items()}:
                 raise ValueError("Rezervácia tiketu nezodpovedá vkladom v pôvodnom JSON")
-            if bet["status"] == "pending":
-                for book, stake in by_leg.items():
+            if not by_leg or sum(by_leg.values()) != _exact_cents(bet["total_stake_eur"]):
+                raise ValueError("Celkový vklad tiketu nezodpovedá nohám v pôvodnom JSON")
+            if status == "settled":
+                profit = sum(net.values())
+                result = ("void" if all(leg["result"] == "void" for leg in bet["legs"])
+                          else "won" if profit > 0 else "lost" if profit < 0 else "even")
+                if _exact_cents(bet["actual_profit_eur"], signed=True) != profit or bet["result"] != result:
+                    raise ValueError("Výsledok tiketu nezodpovedá nohám v pôvodnom JSON")
+            elif any(bet[name] is not None for name in ("settled_at", "actual_profit_eur", "result")):
+                raise ValueError("Nevyhodnotený tiket má výsledok v pôvodnom JSON")
+            for book, stake in by_leg.items():
+                expected[bet_id, book, "reserve"] = (0, stake, bet["created_at"])
+                if status == "pending":
                     reserved[book] += stake
+                elif status == "settled":
+                    expected[bet_id, book, "settle"] = (net[book], -stake, bet["settled_at"])
+                else:
+                    expected[bet_id, book, "cancel"] = (0, -stake, bet["cancelled_at"])
             self._insert_bet(db, bet, None)
+        totals = {}
         for book, bal in balances.items():
-            total = _cents(bal["balance_eur"])
-            held = _cents(bal["reserved_eur"])
-            if reserved[book] != held or total - held != _cents(bal["available_eur"]):
+            total = totals[book] = _exact_cents(bal["balance_eur"], signed=True)
+            held = _exact_cents(bal["reserved_eur"])
+            if reserved[book] != held or total - held != _exact_cents(bal["available_eur"], signed=True):
                 raise ValueError(f"Nesedia rezervácie v pôvodnom JSON: {book}")
             db.execute("UPDATE balances SET balance_cents=?, reserved_cents=?, updated_at=? WHERE book=?",
                        (total, held, bal["updated_at"], book))
         running = dict.fromkeys(BOOK_KEYS, 0)
         held_by_log = running.copy()
         for item in log:
-            book = item["book"]
+            book, kind, bet_id, ts = item["book"], item["kind"], item["bet_id"], item["ts"]
             if book not in running:
                 raise ValueError("Neznáma stávkovka v pôvodnom audite")
-            delta = _cents(item["delta_eur"])
-            held_delta = _cents(item["reserved_delta_eur"])
+            delta = _exact_cents(item["delta_eur"], signed=True)
+            held_delta = _exact_cents(item["reserved_delta_eur"], signed=True)
+            if kind == "manual":
+                if bet_id is not None or held_delta != 0:
+                    raise ValueError("Ručný pohyb v pôvodnom audite nesmie zasiahnuť rezerváciu")
+            elif ((kind != "reserve" and (bet_id, book, "reserve") in expected)
+                  or expected.pop((bet_id, book, kind), None) != (delta, held_delta, ts)):
+                raise ValueError(f"Pohyb v pôvodnom audite nezodpovedá tiketu: {bet_id}, {book}, {kind}")
             running[book] += delta
             held_by_log[book] += held_delta
-            if running[book] != _cents(item["balance_after"]) or held_by_log[book] < 0:
+            if running[book] != _exact_cents(item["balance_after"], signed=True) or held_by_log[book] < 0:
                 raise ValueError(f"Nesedí pôvodný audit zostatku: {book}")
             db.execute("""INSERT INTO ledger_log
                        (ts,book,kind,delta_cents,reserved_delta_cents,balance_after_cents,bet_id,note)
                        VALUES (?,?,?,?,?,?,?,?)""",
-                       (item["ts"], book, item["kind"], delta, held_delta, running[book],
-                        item["bet_id"], item["note"]))
-        if held_by_log != reserved or any(running[b] != _cents(balances[b]["balance_eur"]) for b in BOOK_KEYS):
+                       (ts, book, kind, delta, held_delta, running[book], bet_id, item["note"]))
+        if expected:
+            raise ValueError("V pôvodnom audite chýbajú pohyby tiketu")
+        if held_by_log != reserved or running != totals:
             raise ValueError("Saldo pôvodného auditu nesedí so zostatkami")
         db.execute("INSERT INTO migrations VALUES (?, ?)", (_MIGRATION, digest))
 
