@@ -446,9 +446,9 @@ function jsonBlock(title, data, note = "") {
 
 async function pageDiagnostika(ctx, feed) {
   const d = feed.data;
+  const live = ctx.shared?.get?.()?.meta?.mode === "upstream";
   let reviewEl;
   try {
-    const live = ctx.shared?.get?.()?.meta?.mode === "upstream";
     const review = await api.get(live ? "/api/review/queue" : "/api/app/review");
     const items = live ? review?.proposals : review?.items;
     if (!Array.isArray(items)) throw new Error("review_queue_unavailable");
@@ -476,9 +476,9 @@ async function pageDiagnostika(ctx, feed) {
     errorBanner(feed),
     h("section", { class: "card card-pad" },
       h("h3", "Pôvodné rozhranie Inspectora"),
-      h("p", { class: "muted" }, "Staré rozhranie ostáva dostupné na pôvodnom porte Inspectora (http://127.0.0.1:8790). Toto preview je len na čítanie a nič do produkcie nezapisuje.")),
+      h("p", { class: "muted" }, "Na export a import XLSX otvorte stránku Review v pôvodnom Inspectore cez svoje obvyklé pripojenie. Tento náhľad import nesprostredkuje.")),
     h("section", { class: "card card-pad" },
-      h("h3", "Review Queue"), h("p", { class: "sub" }, "Príležitosti označené ako „Toto nie je arbitráž“."),
+      h("h3", "Review Queue"), h("p", { class: "sub" }, live ? "Návrhy na kontrolu identity zápasov, klasifikácie trhov a podozrivých kurzov." : "Príležitosti označené ako „Toto nie je arbitráž“."),
       reviewEl),
     h("div", { class: "ad-diag-list" },
       sections.map(([title, data]) => detailSection(title, jsonBlock(title, data)))));
