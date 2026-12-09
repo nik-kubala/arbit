@@ -87,6 +87,11 @@ Prefix `surebet/inspector/redesign/` je pod povoleným koreňom `surebet/` (`web
 - Archív v `upstream` (`#/arbitraz/archiv`) je len na čítanie. `/api/arb/history/browse` filtruje a radí skupiny v backendovej snímke; `410` obnoví prvú stranu, `413` vyžiada užší filter, `503` zobrazí nedostupnosť. Detail a prechody používajú `/group?stable=1` a `/episode`; pokračovanie skupiny používa serverový `gep` kurzor bez `stable`. Vyžaduje integračný transport `f82cc66` alebo následníka.
 - Pri zápise sa ešte pred POST uloží nemenné telo a identifikátor požiadavky v `sessionStorage` (oddelený režim demo/osobný). Po neistej odpovedi sa ponúka výhradne totožný POST aj po zmene alebo expirácii karty a obnove tabu. Potvrdenie vypíše sumy z uloženého tiketu. Zavretie tabu môže vymazať nezodpovedaný zámer; vtedy najprv skontroluj evidenciu. `upstream` neponúka zápis ani ručné úpravy zostatkov.
 
+### Review Queue: XLSX v autorizovanom Inspectore
+
+- Pôvodný `surebet/inspector/static/review.js` naďalej obsluhuje `/#/review` cez `renderReviewView()`. Autorizovaná obrazovka na tom istom origine môže použiť ten istý skript (`/api/review/ui.js`): `const unmount = window.mountReviewView(host)`. Pri odchode zavolať `unmount()`; neskorá odpoveď starého náhľadu sa ignoruje, rozbehnutý serverový zápis sa tým neruší.
+- Náhľad nič nezapisuje. Explicitné potvrdenie posiela presne zobrazený súbor, autora, `confirm=1` a jeho `import_hash` ako `expected_hash`. Chýbajúci hash server odmietne (overené s `d9ef9bacc45d1882e0fa77c30685488e92669dfc`). Mount neudeľuje oprávnenia a nepatrí do `--upstream`: sprístupnenie v samostatnej administrácii vyžaduje autorizovanú same-origin integráciu, nie nový proxy zápis.
+
 ### BetTracker: kontrakt ledgeru a návrat
 
 - `BetStore(path, now=time.time, *, resolve=None, legacy_path=None, demo=False)`. Osobný a demo súbor musia mať rozličné cesty; databáza kontroluje režim pri otvorení. `seed_demo()` zapisuje len do prázdnej demo databázy.

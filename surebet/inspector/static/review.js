@@ -2,8 +2,17 @@
    Zobrazuje stavy mapovaní (VERIFIED, CANDIDATE, QUARANTINED, REJECTED/REVOKED),
    aktivitu učenia, 3-kategóriovú Review Queue (identity / market_classification / odds_anomaly)
    a bezpečný XLSX export + dvojstupňový preview → potvrdený import. */
-(function () {
-  "use strict";
+"use strict";
+
+window.mountReviewView = function mountReviewView(host) {
+  const view = document.createElement("section");
+  view.className = "arb";
+  view.innerHTML = '<div class="arb-in stack"><div class="boot">Načítavam Review Queue…</div></div>';
+  host.replaceChildren(view);
+  const root = view.firstElementChild;
+  const byId = (id) => root.querySelector(`#${id}`);
+  const attached = () => view.isConnected && view.parentNode === host;
+  const xlsxHeaders = { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" };
 
   const R = {
     cat: "",
@@ -13,10 +22,10 @@
     learning: null,
     err: null,
     preview: null,
-    fileBytes: null,
-    fileName: "",
+    busy: false,
     applyResult: null,
   };
+  let loadId = 0;
 
   function escHtml(v) {
     return String(v == null ? "" : v)
@@ -27,7 +36,7 @@
   }
 
   async function fetchJson(url, opts) {
-    const res = await fetch(url, opts);
+    const res = await fetch(url, { ...opts, mode: "same-origin", credentials: "same-origin", redirect: "error" });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -36,6 +45,7 @@
   }
 
   async function loadReviewData() {
+    const id = ++loadId;
     R.err = null;
     try {
       const qs = new URLSearchParams();
@@ -46,9 +56,11 @@
         fetchJson(`/api/review/queue?${qs.toString()}`),
         fetchJson("/api/identity/learning"),
       ]);
+      if (id !== loadId || !attached()) return;
       R.queue = q;
       R.learning = l;
     } catch (e) {
+      if (id !== loadId || !attached()) return;
       R.err = e.message || String(e);
     }
     renderReviewContent();
@@ -100,11 +112,11 @@
 
   function renderPreviewBox() {
     if (!R.preview) return "";
-    const p = R.preview;
+    const { data: p, name } = R.preview;
     const s = p.summary || {};
-    const canApply = (s.valid || 0) > 0 && !p.already_applied;
+    const canApply = !R.busy && (s.valid || 0) > 0 && !p.already_applied && /^[a-f0-9]{64}$/.test(p.import_hash);
     return `<div class="card" style="border-color:var(--accent,#3b82f6)">
-      <h3>Náhľad XLSX importu (${escHtml(R.fileName)}) — bez zápisu do databázy</h3>
+      <h3>Náhľad XLSX importu (${escHtml(name)}) — bez zápisu do databázy</h3>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
         <span class="tag ok">Platné zmeny: <b>${escHtml(s.valid || 0)}</b></span>
         <span class="tag bad">Konflikty: <b>${escHtml(s.conflicts || 0)}</b></span>
@@ -121,14 +133,13 @@
       <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
         <input id="rq-author" type="text" value="operator" placeholder="Autor rozhodnutia" style="padding:6px 8px">
         <button id="rq-apply" class="btn" type="button" ${canApply ? "" : "disabled"}>Potvrdiť a transakčne aplikovať (${escHtml(s.valid || 0)})</button>
-        <button id="rq-cancel-prev" class="btn" type="button">Zrušiť náhľad</button>
+        <button id="rq-cancel-prev" class="btn" type="button" ${R.busy ? "disabled" : ""}>Zrušiť náhľad</button>
       </div>
     </div>`;
   }
 
   function renderReviewContent() {
-    const root = document.getElementById("rq-root");
-    if (!root) return;
+    if (!attached()) return;
     const q = R.queue;
     const stats = (q && q.stats) || { total: 0, pending: 0, by_category: {} };
     const proposals = (q && q.proposals) || [];
@@ -166,8 +177,8 @@
           </label>
           <button id="rq-reload" class="btn" type="button">Obnoviť</button>
           <span class="spacer"></span>
-          <input id="rq-file" type="file" accept=".xlsx">
-          <button id="rq-preview-btn" class="btn" type="button">Náhľad importu XLSX</button>
+          <input id="rq-file" type="file" accept=".xlsx" aria-label="Súbor na import XLSX" ${R.busy ? "disabled" : ""}>
+          <button id="rq-preview-btn" class="btn" type="button" ${R.busy ? "disabled" : ""}>${R.busy ? "Spracúvam XLSX…" : "Náhľad importu XLSX"}</button>
         </div>
         ${renderPreviewBox()}
         ${proposals.length ? `<table class="tbl">
@@ -185,70 +196,75 @@
         </table>` : '<p class="note">Žiadne položky pre zvolený filter.</p>'}
       </div>`;
 
-    const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+    const bind = (id, ev, fn) => byId(id)?.addEventListener(ev, fn);
     bind("rq-cat", "change", (e) => { R.cat = e.target.value; loadReviewData(); });
     bind("rq-status", "change", (e) => { R.status = e.target.value; loadReviewData(); });
     bind("rq-reload", "click", () => {
-      const bk = document.getElementById("rq-book");
+      const bk = byId("rq-book");
       R.book = bk ? bk.value.trim() : "";
       loadReviewData();
     });
     bind("rq-preview-btn", "click", async () => {
-      const fi = document.getElementById("rq-file");
-      if (!fi || !fi.files || !fi.files[0]) {
+      if (R.busy || !attached()) return;
+      const file = byId("rq-file")?.files[0];
+      R.preview = null;
+      if (!file) {
         R.err = "Najprv vyberte vyplnený .xlsx súbor.";
         renderReviewContent();
         return;
       }
       R.err = null;
       R.applyResult = null;
-      R.fileName = fi.files[0].name;
-      R.fileBytes = await fi.files[0].arrayBuffer();
-      try {
-        R.preview = await fetchJson("/api/review/import/preview", {
-          method: "POST",
-          headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
-          body: R.fileBytes,
-        });
-      } catch (e) {
-        R.preview = null;
-        R.err = `Chyba náhľadu XLSX: ${e.message || e}`;
-      }
+      R.busy = true;
       renderReviewContent();
+      try {
+        const bytes = await file.arrayBuffer();
+        if (!attached()) return;
+        const data = await fetchJson("/api/review/import/preview", {
+          method: "POST", headers: xlsxHeaders, body: bytes,
+        });
+        if (attached()) R.preview = { data, name: file.name, bytes };
+      } catch (e) {
+        R.err = `Chyba náhľadu XLSX: ${e.message || e}`;
+      } finally {
+        R.busy = false;
+        renderReviewContent();
+      }
     });
     bind("rq-cancel-prev", "click", () => {
+      if (R.busy) return;
       R.preview = null;
-      R.fileBytes = null;
       renderReviewContent();
     });
     bind("rq-apply", "click", async () => {
-      if (!R.preview || !R.fileBytes) return;
-      const authorEl = document.getElementById("rq-author");
-      const author = (authorEl && authorEl.value.trim()) || "operator";
+      const preview = R.preview;
+      if (!attached() || R.busy || !preview || !(preview.data.summary?.valid > 0) ||
+          preview.data.already_applied || !/^[a-f0-9]{64}$/.test(preview.data.import_hash)) return;
+      const author = byId("rq-author")?.value.trim() || "operator";
+      R.busy = true;
+      renderReviewContent();
       try {
         R.err = null;
         R.applyResult = await fetchJson(
-          `/api/review/import/apply?confirm=1&author=${encodeURIComponent(author)}&expected_hash=${encodeURIComponent(R.preview.import_hash)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
-            body: R.fileBytes,
-          }
+          `/api/review/import/apply?confirm=1&author=${encodeURIComponent(author)}&expected_hash=${encodeURIComponent(preview.data.import_hash)}`,
+          { method: "POST", headers: xlsxHeaders, body: preview.bytes }
         );
         R.preview = null;
-        R.fileBytes = null;
         await loadReviewData();
       } catch (e) {
         R.err = `Chyba aplikovania XLSX: ${e.message || e}`;
+      } finally {
+        R.busy = false;
         renderReviewContent();
       }
     });
   }
 
-  window.renderReviewView = function renderReviewView() {
-    const app = document.getElementById("app");
-    if (!app) return;
-    app.innerHTML = '<div class="arb"><div class="arb-in stack" id="rq-root"><div class="boot">Načítavam Review Queue…</div></div></div>';
-    loadReviewData();
-  };
-})();
+  loadReviewData();
+  return () => { view.remove(); };
+};
+
+window.renderReviewView = function renderReviewView() {
+  const app = document.getElementById("app");
+  if (app) window.mountReviewView(app);
+};
