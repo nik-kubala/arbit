@@ -4,6 +4,8 @@ Len lokálne: `python -m surebet.inspector.redesign --port 18796 --upstream http
 
 V režime `--upstream` sa `--data-dir` nevytvorí a BetTracker ani lokálny Review Queue sa neotvoria. Príznak `--no-seed` nie je podmienkou tejto ochrany. Režim ukážky bez `--upstream` naopak používa vlastný zapisovateľný adresár.
 
+Pri `413 snapshot_too_large` zúžte výber skupín, napríklad na jediný šport. Zníženie `limit` mení len počet riadkov na stránku: server ešte pred stránkovaním zostavuje celú filtrovanú snímku. Hranica 16 MiB sa týka účtovanej veľkosti uložených kariet, nie celkovej pamäte procesu pri dekódovaní a triedení.
+
 `GET /api/app/meta` → `mode: upstream`. Žiadne SSE, odbery ani automatická revalidácia. Čítať iba viditeľnú obrazovku: aktuálny sken najviac raz za 10 s, prevádzkové metriky najviac raz za 30 s. 403 = cesta/metóda nepodporovaná; 502 = nedostupná/nadlimitná/neplatná upstream odpoveď. Nezamieňať za prázdny zoznam. Nikdy nedopĺňať mock; neaktívne ovládanie označiť ako nepodporované.
 
 | Presný GET | Natívny výsledok a význam |
