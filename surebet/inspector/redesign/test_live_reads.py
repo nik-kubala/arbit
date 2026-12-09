@@ -1,5 +1,6 @@
 """Offline: žiadne produkčné ani bookmaker požiadavky."""
 import http.client
+import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .server import AppState, make_server
+from .tests_event_projection import _event_payload, SECRET
 
 
 class LiveBoundary(unittest.TestCase):
@@ -26,11 +28,16 @@ class LiveBoundary(unittest.TestCase):
                 status = {"/api/ops": 302, "/api/arb/history/browse?cursor=gone": 410,
                           "/api/arb/history/" + continuation: 503,
                           "/api/arb/history/browse": 413}.get(self.path, 200)
+                body = b'{"now":123}'
+                if self.path.startswith("/api/event?"):
+                    status, payload = ((404, {"error": "unknown_event", "extra": SECRET})
+                                       if "fid=gone" in self.path else (200, _event_payload()))
+                    body = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header('Location', '/api/arb')
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
-                self.wfile.write(b'{"now":123}')
+                self.wfile.write(body)
 
         upstream = HTTPServer(('127.0.0.1', 0), Fake)
         self.addCleanup(upstream.server_close)
@@ -81,3 +88,17 @@ class LiveBoundary(unittest.TestCase):
             finally:
                 c.close()
         self.assertEqual(seen, ["/api/feed?bk=NikeSK&limit=200"] * 2)
+        for target, expected in [("/api/event?bk=FortunaSK&src=prematch&fid=42", 200),
+                                 ("/api/event?bk=FortunaSK&src=prematch&fid=gone", 404),
+                                 ("/api/raw?bk=FortunaSK&src=prematch&fid=42", 403)]:
+            c = http.client.HTTPConnection("127.0.0.1", preview.server_port, timeout=2)
+            try:
+                c.request("GET", target)
+                response = c.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, expected)
+                self.assertNotIn(SECRET.encode(), body)
+                if expected == 200:
+                    self.assertEqual(json.loads(body)["markets"][0]["selections"][0]["price"], 2.1)
+            finally:
+                c.close()

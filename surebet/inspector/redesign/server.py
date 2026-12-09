@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 from . import admin_mock, arb_mock
 from .bettracker_api import BetTrackerAPI, resolve_current, tracker_path
 from .bettracker_store import BetStore, seed_demo
+from .event_projection import project_event_read
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
@@ -103,6 +104,23 @@ def _feed_read(target: str) -> str | None:
     return path + "?" + urlencode(sorted(q.items()))
 
 
+def _event_read(target: str) -> str | None:
+    path, _, query = target.partition("?")
+    keys = {"/api/event": {"bk", "src", "fid"}, "/api/resolution": {"bk", "fid"}, "/api/diag": {"bk"}}.get(path)
+    if keys is None or len(target) > 2048:
+        return None
+    try:
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=len(keys), errors="strict")
+    except ValueError:
+        return None
+    q = dict(pairs)
+    if q.keys() != keys or q["bk"] not in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"):
+        return None
+    if any(not v or not v.isprintable() or len(v) > 256 for v in q.values()):
+        return None
+    return path + "?" + urlencode(sorted(q.items()))
+
+
 def _atomic_write(path: Path, data: object) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -150,7 +168,8 @@ class Upstream:
 
     def get(self, path_qs: str) -> tuple[int, bytes]:
         archive = _archive_read(path_qs)
-        dynamic = archive or _feed_read(path_qs)
+        event = _event_read(path_qs)
+        dynamic = archive or event or _feed_read(path_qs)
         if dynamic is None and path_qs not in LIVE_GET:
             return 403, b'{"error":"unsupported_read"}'
         path_qs = dynamic or path_qs
@@ -163,13 +182,23 @@ class Upstream:
             try:
                 conn.request("GET", path_qs)
                 res = conn.getresponse()
-                allowed_status = (200, 400, 404, 410, 413, 503) if archive else (200,)
+                allowed_status = (200, 400, 404, 410, 413, 503) if archive else (200, 404) if event else (200,)
                 if res.status not in allowed_status or res.getheader("Content-Type", "").split(";")[0] != "application/json":
                     raise ValueError("unexpected upstream response")
                 body = res.read(4_194_305)
-                if len(body) > 4_194_304 or not isinstance(json.loads(body), dict):
+                if len(body) > 4_194_304:
+                    raise ValueError("oversized payload")
+                data = json.loads(body)
+                if not isinstance(data, dict):
                     raise ValueError("invalid payload")
                 code = res.status
+                if event:
+                    if code == 404:
+                        if data.get("error") != "unknown_event":
+                            raise ValueError("unexpected event error")
+                        body = b'{"error":"unknown_event"}'
+                    else:
+                        body = json.dumps(project_event_read(event.partition("?")[0], data), allow_nan=False).encode()
             except (OSError, ValueError, http.client.HTTPException):
                 code, body = 502, b'{"error":"upstream_unavailable"}'
             finally:
