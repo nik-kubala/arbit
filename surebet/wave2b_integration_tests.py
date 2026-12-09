@@ -15,11 +15,13 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -537,6 +539,26 @@ def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
                     prev = json.loads(body_p)
                     assert prev["summary"]["valid"] >= 1
                     fhash = prev["import_hash"]
+                    def db_contents():
+                        snapshots = []
+                        for path in (os.path.join(td, "review.sqlite3"), reg_path):
+                            with closing(sqlite3.connect(path)) as con:
+                                snapshots.append(tuple(con.iterdump()))
+                        return snapshots
+
+                    apply_url = f"{base}/api/review/import/apply"
+                    before = db_contents()
+                    for query, workbook, reason in (
+                        ("confirm=1", edited_xlsx, "expected_hash_required"),
+                        ("confirm=1&expected_hash=", edited_xlsx, "expected_hash_required"),
+                        (f"expected_hash={fhash}", edited_xlsx, "confirm"),
+                        (f"confirm=0&expected_hash={fhash}", edited_xlsx, "confirm"),
+                        ("confirm=1&expected_hash=" + "0" * 64, edited_xlsx, "import_hash_mismatch"),
+                        (f"confirm=1&expected_hash={fhash}", xlsx_bytes, "import_hash_mismatch"),
+                    ):
+                        status, body, _ = _http_json(f"{apply_url}?{query}", method="POST", raw_bytes=workbook)
+                        assert status == 400 and reason in json.loads(body)["error"], (status, body)
+                        assert db_contents() == before, query
 
                     code_a, body_a, _ = _http_json(
                         f"{base}/api/review/import/apply?confirm=1&author=operator&expected_hash={fhash}",
@@ -546,6 +568,12 @@ def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
                     applied = json.loads(body_a)
                     assert applied["applied"] >= 1
                     assert len(rq.audit_log(limit=10)) >= 1
+                    after = db_contents()
+                    status, body, _ = _http_json(
+                        f"{apply_url}?confirm=1&expected_hash={fhash}", method="POST", raw_bytes=edited_xlsx)
+                    replay = json.loads(body)
+                    assert status == 200 and replay["idempotent_replay"] and replay["applied"] == 0, replay
+                    assert db_contents() == after
                 finally:
                     srv.shutdown()
                     hub.close()

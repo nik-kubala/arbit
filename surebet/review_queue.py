@@ -721,7 +721,9 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
     def _post_apply(raw_body, query, _headers=None):
         confirm = (query.get("confirm") or "0") in ("1", "true", "yes")
         author = query.get("author") or "operator"
-        expected_hash = query.get("expected_hash") or None
+        expected_hash = query.get("expected_hash")
+        if not expected_hash:
+            return 400, {"error": "expected_hash_required: použite import_hash z náhľadu"}
         try:
             return 200, queue.apply_import(
                 raw_body, author=author, confirm=confirm, expected_hash=expected_hash,
