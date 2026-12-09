@@ -79,6 +79,7 @@ OPERATOR_PAGE = """<!doctype html>
 <body data-operator-origin="__OPERATOR_ORIGIN__">
 <header class="top">
   <span class="brand">Inšpektor kurzov – operátor</span>
+  <a href="/#/proxy">Správa proxy</a>
 </header>
 <main>
   <section aria-label="Ovládanie hľadania"><div id="operator-arb"></div></section>
