@@ -20,9 +20,9 @@ downgraded below to UNPROVEN/not-executed everywhere; configured vs last-run wor
 `STOP prevádzkového zberu: MemAvailable 7.92 GiB < 8 GiB` (approval absent).
 systemd then stopped automat@prematch, browser@prematch, xvfb@prematch (15:24:09),
 scanner (15:24:25), fortuna/tipos/gateway (15:24:30–33). **No recovery attempted here.**
-Only two surebet PIDs remain live after 15:24: inspector + monitor (below).
+Pri inventúre o 15:26–15:30 CET bežali iba Inspector a monitor. Neskorší štart Scannera a stav zdrojov opisuje poznámka vyššie.
 
-## Running now (live PIDs + /proc environ)
+## Procesy bežiace pri inventúre o 15:26–15:30 CET
 
 | unit | PID | since | effective source |
 |---|---|---|---|
