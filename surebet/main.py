@@ -202,6 +202,7 @@ def _sb_dict(sb, first_seen: float | None = None) -> dict:
         "live": ev.live, "score": ev.score, "clock": ev.clock,
         "home": ev.home, "away": ev.away, "start": ev.start.isoformat(),
         "market": market_label(sb.market), "total_stake": sb.total_stake,
+        "canonical_market": sb.market,
         "klass": getattr(sb, "klass", "confirmed"),
         "reasons": [reason_sk(r) for r in (getattr(sb, "reasons", None) or [])],
         "settlement": getattr(sb, "settlement", "unverified"),
