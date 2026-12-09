@@ -84,20 +84,22 @@ MATRIX_JS = r"""
     }
   }
   try {
-    const histHtml = histTransitionsHtml({ transitions: [
-      { id: 1, at: 99, kind: "revalidated", state: "active", profit: 3, identity_verified: true, publication_verified: false,
-        revalidation: { status: "estimated", estimated_profit: 3, confirmed_profit: null, completed_at: 99 } },
-      { id: 2, at: 100, kind: "profit_changed", state: "active", profit: 4, identity_verified: true, publication_verified: false,
-        revalidation: { status: "detected" } },
-    ] });
+    const histGroup = { group_key: "g-smoke", state: "invalid", active: false, sport: "soccer", live: false, end_kind: "expired",
+      event: { home: "Domáci <b>X</b>", away: "Hostia", sport: "soccer", league: "Liga" }, label: "Víťaz", profit: 4,
+      last_seen: 100, identity_verified: true, publication_verified: true, economics: {basis:"allocation",total_stake:100,expected_profit_eur:4,worst_payout:104,profit_pct:4,preliminary:false,guarantee_safe:true,payout_basis:"market_outcomes",legs:[{outcome:"home",bookmaker:"FortunaSK",price:2.1,stake:50},{outcome:"away",bookmaker:"NikeSK",price:2.2,stake:50}]}, episodes: [{ id: 7, state: "invalid", last_seen: 100, end_kind: "expired", profit: 4, identity_verified: true, publication_verified: true, economics: {basis:"allocation",total_stake:100,expected_profit_eur:4,worst_payout:104,profit_pct:4,preliminary:false,guarantee_safe:true,payout_basis:"market_outcomes",legs:[{outcome:"home",bookmaker:"FortunaSK",price:2.1,stake:50},{outcome:"away",bookmaker:"NikeSK",price:2.2,stake:50}]},
+        latest: { event: { home: "Domáci <b>X</b>", away: "Hostia", sport: "soccer", league: "Liga" }, label: "Víťaz",
+          legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.1, stake: 50 }, { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 50 }] },
+        transitions: [] }] };
+    const histHtml = histCardHtml(histGroup);
     const htmp = document.createElement("div"); htmp.innerHTML = histHtml;
     const htext = htmp.textContent.replace(/\s+/g, " ").trim();
-    results.push({ kind: "history-estimated", ok: true, text: htext.slice(0, 400),
-      hasEstimatedOdhad: htext.includes("estimated (odhad)"),
-      hasOdhadProfit: htext.includes("3.00 % odhad"),
-      leaksConfirmed: htext.includes("confirmed_profit") });
+    results.push({ kind: "history-card", ok: true, text: htext.slice(0, 400),
+      hasCard: histHtml.includes("histgroup") && histHtml.includes("data-group-key=\"g-smoke\""),
+      hasMoney: htext.includes("4.00 %") && htext.includes("100.00 €") && htext.includes("Expirované") && htext.includes("očakávaný zisk") && htext.includes("4.00 €") && htext.includes("kryté"),
+      hasNoTimeline: !histHtml.includes("data-histtrans") && htmp.querySelectorAll("a,button").length === 0 && !histHtml.includes("<b>X</b>") && !histHtml.includes("expired"),
+      leaksConfirmed: histHtml.includes("data-histepisodes") || histHtml.includes("confirmed_profit") });
   } catch (e) {
-    results.push({ kind: "history-estimated", ok: false, error: String(e), stack: String(e.stack).split("\n").slice(0, 4) });
+    results.push({ kind: "history-card", ok: false, error: String(e), stack: String(e.stack).split("\n").slice(0, 4) });
   }
   // Všetkých 8 kariet naraz (jeden render) — zachytí prípadný pád na prvej akčnej karte.
   try {
@@ -143,7 +145,7 @@ def run(chrome: str, out_json: Path, out_png: Path) -> int:
     by_kind = {r.get("kind"): r for r in results}
     est_exact = by_kind.get("estimated-exact") or {}
     est_flip = by_kind.get("estimated-priceflip") or {}
-    hist_est = by_kind.get("history-estimated") or {}
+    hist_est = by_kind.get("history-card") or {}
     est_ok = (
         est_exact.get("hasEstimated") is True and est_exact.get("hasStake") is True
         and est_exact.get("hasBetslip") is False and est_exact.get("hasConfirmedWord") is False
@@ -151,7 +153,8 @@ def run(chrome: str, out_json: Path, out_png: Path) -> int:
         and est_flip.get("hasEstimated") is True and est_flip.get("hasStake") is False
         and est_flip.get("hasBetslip") is False and est_flip.get("hasConfirmedWord") is False
         and est_flip.get("hasDetectedWord") is False
-        and hist_est.get("hasEstimatedOdhad") is True and hist_est.get("hasOdhadProfit") is True
+        and hist_est.get("hasCard") is True and hist_est.get("hasMoney") is True
+        and hist_est.get("hasNoTimeline") is True and hist_est.get("leaksConfirmed") is False
     )
     report = {
         "matrix": results,
@@ -159,7 +162,7 @@ def run(chrome: str, out_json: Path, out_png: Path) -> int:
         "network_count": len(requests),
         "render_all_6": rendered_all,
         "estimated_ok": est_ok,
-        "passed": not fails and rendered_all.get("cards") == 8 and len(requests) == 0 and est_ok and all((r.get("hasBetslip") is True) == (r.get("kind") == "confirmed-actionable+dl") for r in results if r.get("kind") not in ("render-all-6", "history-estimated")),
+        "passed": not fails and rendered_all.get("cards") == 8 and len(requests) == 0 and est_ok and all((r.get("hasBetslip") is True) == (r.get("kind") == "confirmed-actionable+dl") for r in results if r.get("kind") not in ("render-all-6", "history-card")),
     }
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if report["passed"] else 1

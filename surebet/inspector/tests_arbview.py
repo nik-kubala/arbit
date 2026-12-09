@@ -14,12 +14,12 @@ HERE = Path(__file__).resolve().parent
 
 
 def run() -> None:
-    dom = HERE / "test_arbview_dom.mjs"
-    r = subprocess.run(["node", str(dom)], capture_output=True, text=True, timeout=120)
-    print(r.stdout, end="")
-    if r.returncode != 0:
-        print(r.stderr, file=sys.stderr)
-        raise AssertionError(f"arbview DOM test zlyhal (rc={r.returncode})")
+    for name in ("test_arbview_dom.mjs", "test_arbview_histfeed_dom.mjs"):
+        r = subprocess.run(["node", str(HERE / name)], capture_output=True, text=True, timeout=120)
+        print(r.stdout, end="")
+        if r.returncode != 0:
+            print(r.stderr, file=sys.stderr)
+            raise AssertionError(f"{name} zlyhal (rc={r.returncode})")
     print("arbview: OK")
 
 

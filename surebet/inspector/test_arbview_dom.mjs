@@ -143,13 +143,38 @@ function arbState(opps) {
     opportunities: opps };
 }
 function histGroups() {
-  return [{ group_key: "g1", key: "k1", state: "invalid", active: false, sport: "soccer", live: false,
-    event: { home: "Domáci", away: "Hostia", sport: "soccer", league: "Liga" }, market: "h2h_regtime", label: "Víťaz",
-    profit: 4, best_profit: 6, first_seen: NOW0 - 20000, last_seen: NOW0 - 10000, episode_count: 1, transitions_count: 1,
-    episodes: [{ id: 7, state: "invalid", since: NOW0 - 20000, ended_at: NOW0 - 10000, profit: 4, best_profit: 6, identity_verified: true, publication_verified: false,
-      origin: "live", first: { legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.0, stake: 50 }] },
-      latest: { legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.1, stake: 50 }] },
-      transitions: [{ id: 101, at: NOW0 - 10000, kind: "invalidated", state: "invalid", profit: 4, reason: "expired", revalidation: null, identity_verified: true, publication_verified: null }] }] }];
+  // Real compact shapes: Inspector expired (verified identity, published
+  // false → qualified stakes, no € without economics) + Scanner active
+  // unverified (live int, no label) + interrupted + rejected.
+  const econ = { basis: "allocation", total_stake: 100, expected_profit_eur: 4, worst_payout: 104, profit_pct: 4, preliminary: false, guarantee_safe: true, payout_basis: "market_outcomes", legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.1, stake: 50 }, { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 50 }] };
+  return [
+    { group_key: "g1", key: "k1", state: "invalid", active: false, sport: "soccer", live: false, end_kind: "expired",
+      identity_verified: true, publication_verified: false, economics: econ,
+      event: { home: "Domáci", away: "Hostia", sport: "soccer", league: "Liga" }, market: "h2h_regtime", label: "Víťaz",
+      profit: 4, best_profit: 6, first_seen: NOW0 - 20000, last_seen: NOW0 - 10000, episode_count: 1, transitions_count: 1,
+      episodes: [{ id: 7, state: "invalid", since: NOW0 - 20000, last_seen: NOW0 - 10000, ended_at: NOW0 - 10000, profit: 4, best_profit: 6, identity_verified: true, publication_verified: false,
+        origin: "live", end_kind: "expired", economics: econ,
+        first: { event: { home: "Domáci", away: "Hostia", sport: "soccer", league: "Liga" }, legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.0, stake: 50 }] },
+        latest: { event: { home: "Domáci", away: "Hostia", sport: "soccer", league: "Liga" }, label: "Víťaz", legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.1, stake: 50 }, { outcome: "away", bookmaker: "NikeSK", price: 2.2, stake: 50 }] },
+        transitions: [] }] },
+    { group_key: "g-scan", key: "s1", state: "active", active: true, sport: "soccer", live: 1,
+      identity_verified: false, publication_verified: null, economics: null,
+      event: { home: "ScanDom", away: "ScanHosť", sport: "soccer", league: "Scanner Liga" }, market: "winner", label: null,
+      profit: 3, first_seen: NOW0 - 5000, last_seen: NOW0 - 1000, episode_count: 1,
+      episodes: [{ id: 8, state: "active", since: NOW0 - 5000, last_seen: NOW0 - 1000, profit: 3, live: 1,
+        identity_verified: false, publication_verified: null, economics: null, origin: "live",
+        latest: { event: { home: "ScanDom", away: "ScanHosť", sport: "soccer", league: "Scanner Liga" }, market: "winner", live: 1,
+          legs: [{ outcome: "home", bookmaker: "Tipos", price: 2.0, stake: 50 }, { outcome: "away", bookmaker: "FortunaSK", price: 2.1, stake: 50 }] },
+        transitions: [] }] },
+    { group_key: "g-int", key: "k3", state: "interrupted", active: false, sport: "soccer", live: false,
+      identity_verified: true, publication_verified: true, economics: null,
+      event: { home: "IntDom", away: "IntHosť", sport: "soccer", league: "Liga" }, market: "winner", label: "Víťaz",
+      profit: 2, last_seen: NOW0 - 2000, episode_count: 1,
+      episodes: [{ id: 9, state: "interrupted", since: NOW0 - 9000, last_seen: NOW0 - 2000, profit: 2,
+        identity_verified: true, publication_verified: true, economics: null, origin: "live",
+        latest: { event: { home: "IntDom", away: "IntHosť", sport: "soccer", league: "Liga" }, label: "Víťaz",
+          legs: [{ outcome: "home", bookmaker: "FortunaSK", price: 2.0, stake: 40 }] }, transitions: [] }] },
+  ];
 }
 function histResp(rows, extra = {}) { return { enabled: true, rows, total: rows.length, next_cursor: null, next_before: null, ...extra }; }
 
@@ -286,26 +311,40 @@ async function main() {
   ok("out-of-order stale ignored", JSON.stringify(S(ctx2).arb.opportunities.map((o) => o.key)).includes("fresh-new")
      && !JSON.stringify(S(ctx2).arb.opportunities.map((o) => o.key)).includes("stale-old"));
 
-  // 7) História: skupiny + epizódy bez akcií
+  // 7) História: kompaktné read-only karty bez timeline, epizód ani akcií
   const ctx3sess = ctx;
-  S(ctx3sess).hist.groups = histGroups(); S(ctx3sess).hist.loaded = true; ctx3sess.renderHist();
+  S(ctx3sess).hist.groups = histGroups(); S(ctx3sess).hist.loaded = true; S(ctx3sess).hist.err = null; S(ctx3sess).hist.hasMore = false;
+  ctx3sess.renderArbHistory();
   const histHtml = rootEl("#histbody").innerHTML;
-  ok("history episodes", histHtml.includes("Epizóda") && histHtml.includes("#7"), histHtml.slice(0, 400));
-  ok("history no actions", !histHtml.includes("data-reval-opp") && !histHtml.includes('target="_blank"'));
-  // 8) Reload histórie z backend fixtúry: reset+load obnoví skupiny vrátane skrytej aktívnej sekcie
-  S(ctx3sess).hist.groups = []; S(ctx3sess).hist.loaded = false; ctx3sess.renderHist();
+  ok("history card teams league market", histHtml.includes("Domáci") && histHtml.includes("Hostia") && histHtml.includes("Liga") && histHtml.includes("Víťaz"), histHtml.slice(0, 400));
+  ok("history card ROI legs money status", histHtml.includes("4.00 %") && histHtml.includes("FortunaSK") && histHtml.includes("2.10") && histHtml.includes("50.00 €")
+    && histHtml.includes("vklad spolu (vtedy)") && histHtml.includes("100.00 €") && histHtml.includes("Expirované")
+    && histHtml.includes("očakávaný zisk") && histHtml.includes("4.00 €") && histHtml.includes("kryté")
+    && histHtml.includes("Aktívne (neoverené)") && histHtml.includes("Prerušené") && histHtml.includes("ScanDom")
+    && !histHtml.includes("expired") && !histHtml.includes("invalid"), histHtml.slice(0, 800));
+  ok("history card no timeline/actions", !histHtml.includes("Epizóda") && !histHtml.includes("data-histtrans") && !histHtml.includes("data-histepisodes")
+    && !histHtml.includes("data-reval-opp") && !histHtml.includes('target="_blank"') && !histHtml.includes("<a "), histHtml.slice(0, 400));
+  // 7b) Chýbajúce vklady: suma ani očakávaný zisk sa nedohadujú (len „–“ per-leg)
+  {
+    const g = histGroups(); delete g[0].episodes[0].latest.legs[1].stake; delete g[0].economics; delete g[0].episodes[0].economics;
+    S(ctx3sess).hist.groups = g; ctx3sess.renderArbHistory();
+    const partial = rootEl("#histbody").innerHTML;
+    ok("history partial stakes omit totals", partial.split("Prerušené")[0].includes("Prerušené") === false && !partial.includes("vklad spolu (vtedy) <b>100") && partial.includes("–"), partial.slice(0, 400));
+  }
+  // 8) Reload histórie z backend fixtúry (compact skupiny)
+  S(ctx3sess).hist.groups = []; S(ctx3sess).hist.loaded = false; ctx3sess.renderArbHistory();
   await ctx3sess.loadHist(true);
   const histHtml2 = rootEl("#histbody").innerHTML;
-  ok("history reload from backend", histHtml2.includes("Epizóda") && histHtml2.includes("#7"), histHtml2.slice(0, 300));
+  ok("history reload from backend", histHtml2.includes("Domáci") && histHtml2.includes("FortunaSK") && histHtml2.includes("histgroup"), histHtml2.slice(0, 300));
   ok("history pagination control", histHtml2.includes("data-histmore") || !histHtml2.includes("Načítať staršie"), histHtml2.slice(0, 300));
-  // 8b) Detail prechodov: epizóda s next_cursor ukazuje tlačidlo; fetch fixtúra bez /api/arb/history/episode nesmie padnúť
-  S(ctx3sess).hist.groups = histGroups();
-  S(ctx3sess).hist.groups[0].episodes[0].next_cursor = "[1,2]";
-  S(ctx3sess).hist.groups[0].episodes[0].transitions_total = 5;
-  ctx3sess.renderHist();
+  // 8b) hasMore: jediné tlačidlo v #histbody je Load More; detaily epizód už neexistujú
+  S(ctx3sess).hist.groups = histGroups(); S(ctx3sess).hist.loaded = true; S(ctx3sess).hist.hasMore = true; S(ctx3sess).hist.loading = false;
+  ctx3sess.renderArbHistory();
   const histHtml3 = rootEl("#histbody").innerHTML;
-  ok("history detail transitions button", histHtml3.includes("data-histtrans") && histHtml3.includes("Načítať detaily"), histHtml3.slice(0, 400));
-  ok("history tri-state episode badges", histHtml3.includes("identita overená") && histHtml3.includes("publikované neoverené"), histHtml3.slice(0, 500));
+  ok("history load-more only", histHtml3.includes("data-histmore") && histHtml3.includes("Načítať staršie príležitosti")
+    && !histHtml3.includes("data-histtrans") && !histHtml3.includes("Načítať detaily"), histHtml3.slice(0, 400));
+  ok("history no verify badges timeline", !histHtml3.includes("identita overená") && !histHtml3.includes("Zmeny:"), histHtml3.slice(0, 500));
+  S(ctx3sess).hist.hasMore = false;
 
   // 9) tick() prepočíta dynamický vek kurzov (now - confirmed_at), nie zmrazený quote_age_sec
   S(ctx).af.min = ""; S(ctx).af.mode = "all";
@@ -323,28 +362,11 @@ async function main() {
     ok("filters preserved in query", q.includes("sport=soccer") && q.includes("end_kind=expired") && q.includes("min_profit=3"), q);
   } catch (e) { ok("filters preserved in query", false, String(e)); }
 
-  // 11) Real click path: data-histtrans button -> episode detail first page replaces summaries (incl middle B snapshot)
-  { ctx.renderArbShell(); ctx.renderHist();
-    const btn = { disabled: false, textContent: "Načítať detaily", getAttribute: (k) => (k === "data-histtrans" ? "7" : k === "data-cursor" ? "" : null) };
-    const fakeEv = { target: { closest: (sel) => (sel.includes("histtrans") ? btn : null) } };
-    const allListeners = [];
-    const findById = (el, id) => { if (el.id === id) return el; for (const c of (el.children || [])) { const hit = findById(c, id); if (hit) return hit; } return null; };
-    let histEl = null;
-    for (const r of roots.values()) { histEl = findById(r, "histbody") || histEl; }
-    (rootEl("#histbody").listeners.click || []).forEach((f) => allListeners.push(f));
-    if (histEl && histEl !== rootEl("#histbody")) (histEl.listeners.click || []).forEach((f) => allListeners.push(f));
-    const listeners = allListeners.length ? [allListeners[allListeners.length - 1]] : [];
-    (documentMock._listeners && documentMock._listeners.click || []).forEach((f) => listeners.push(f));
-    ok("histbody click listener registered", listeners.length > 0, "listeners=" + listeners.length + " roots=" + [...roots.keys()].join(","));
-    const clickErrs = []; for (const fn of listeners) { try { await fn(fakeEv); } catch (e) { clickErrs.push(String(e && e.stack || e)); } }
-    await new Promise((r) => setTimeout(r, 30));
-    const afterClick = rootEl("#histbody").innerHTML;
-    const epNow = (S(ctx).hist.groups[0].episodes || []).find((x) => String(x.id) === "7");
-    ok("click handler no errors", clickErrs.length === 0, clickErrs.join(" | ").slice(0, 400));
-    ok("click fetched episode detail", epCalls.length > 0, "epCalls=" + JSON.stringify(epCalls) + " err=" + S(ctx).hist.err + " route=" + S(ctx).route.view);
-    ok("click loads detail snapshots incl middle", !!(epNow && epNow.detail_loaded && (epNow.transitions || []).some((t) => t.id === 101 && t.data && t.data.legs && t.data.legs[0].price === 2.1)), JSON.stringify(epNow && epNow.transitions));
-    ok("click renders middle snapshot", afterClick.includes("2.10") || afterClick.includes("price"), afterClick.slice(0, 400));
-    ok("click dedupe by id", !!(epNow && (epNow.transitions || []).filter((t) => t.id === 101).length === 1));
+  // 11) Karta nemá detail tlačidlá: klik mimo Load More nesmie sťahovať episode detail
+  { ctx.renderArbShell(); ctx.renderArbHistory();
+    const before = epCalls.length;
+    ok("history cards expose no detail buttons", !rootEl("#histbody").innerHTML.includes("data-histtrans") && !rootEl("#histbody").innerHTML.includes("data-histepisodes"), rootEl("#histbody").innerHTML.slice(0, 400));
+    ok("history detail never fetched by cards", epCalls.length === before, "epCalls=" + JSON.stringify(epCalls));
   }
 
 

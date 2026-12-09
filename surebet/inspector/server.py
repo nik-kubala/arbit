@@ -155,7 +155,8 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/arb/history":
                 if arb.history is None:
                     return self._json(200, {"enabled": False, "rows": [], "total": 0,
-                                            "next_cursor": None, "next_before": None})
+                                            "next_cursor": None, "next_before": None,
+                                            "rev_cursor": None, "removed": [], "reset": True})
                 # Jediný tvar (bez fallbackov): skupinové episodes() + filtre + cursor.
                 try:
                     res = arb.history.episodes(
@@ -173,6 +174,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                         min_profit=_num(q, "min_profit", None, float),
                         live=q.get("live") or None,
                         end_kind=(q.get("end_kind") or None) if (q.get("end_kind") or "all") != "all" else None,
+                        rev_cursor=(q.get("rev_cursor") or None),
+                        compact=(q.get("compact") or "") in ("1", "true"),
+                        episodes_limit=_num(q, "episodes_limit", 20),
                     )
                 except ValueError as e:
                     return self._json(400, {"error": str(e)})

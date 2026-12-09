@@ -268,6 +268,245 @@ def test_pagination_filters_and_legacy_apis() -> None:
         h.close()
 
 
+def test_history_rev_feed_lossless_delta() -> None:
+    """Lossless rev kontrakt: discovery poradie skupín, rev_cursor delta vrátane backdated/n rovnaké-last
+    zápisov, filter-exit → removed, burst pokračovanie bez resetu, clear → removed, prázdny poll bez countu."""
+    def rec_for(i, last, profit=None, state="active"):
+        legs = [{"bookmaker": f"Book{i}", "source": "prematch", "outcome": "home", "fixture": f"f{i}",
+                 "market_id": "m", "selection_id": "s", "price": 2.0, "stake": 50.0},
+                {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": "fx",
+                 "market_id": "m2", "selection_id": "s2", "price": 2.1, "stake": 47.6}]
+        return _rec(key=f"k{i}", since=100.0 + i, last=last, profit=(3.0 + i) if profit is None else profit,
+                    state=state, legs=legs, event={"id": f"ev{i}", "sport": "soccer", "league": "Liga",
+                                                  "home": f"Dom{i}", "away": "Beta", "start": 9999.0, "live": False})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        for i in range(5):
+            h.write([("A", "run1", rec_for(i, 200.0 + i), META)])
+        p1 = h.episodes(lane="A", limit=2, compact=True)
+        assert [g["key"] for g in p1["rows"]] == ["k4", "k3"] and p1["total"] == 5   # discovery DESC
+        assert p1["next_cursor"] and p1["rev_cursor"] and p1["removed"] == [] and "head_cursor" not in p1
+        for g in p1["rows"]:
+            assert len(g["episodes"]) == 1 and g["episodes"][0]["transitions"] == []
+            assert g["episodes"][0]["transitions_count"] == 1
+            assert g["episodes"][0]["latest"]["legs"] and "data" not in g["episodes"][0]
+        p2 = h.episodes(lane="A", limit=2, compact=True, cursor=p1["next_cursor"])
+        assert [g["key"] for g in p2["rows"]] == ["k2", "k1"]
+        # nový príjazd (aj keď ostatné majú novší last) + rovnako-časový terminálny prechod existujúcej
+        h.write([("A", "run1", rec_for(99, 300.0), META)])
+        h.write([("A", "run1", rec_for(0, 200.0, profit=9.0, state="invalid"), META)])
+        p2b = h.episodes(lane="A", limit=2, compact=True, cursor=p1["next_cursor"])
+        assert [g["key"] for g in p2b["rows"]] == ["k2", "k1"]      # staršia strana stabilná (discovery keyset)
+        d = h.episodes(lane="A", limit=20, compact=True, rev_cursor=p1["rev_cursor"])
+        assert [(g["key"], g["state"]) for g in d["rows"]] == [("k99", "active"), ("k0", "invalid")]
+        assert d["rows"][1]["profit"] == 9.0 and d["removed"] == [] and d["total"] is None
+        assert d["rev_cursor"] != p1["rev_cursor"] and not d.get("truncated")
+        # filter-exit pri rovnakom čase: groupe mimo filtrov patrí do removed, nie do rows
+        da = h.episodes(lane="A", state="active", limit=20, compact=True, rev_cursor=p1["rev_cursor"])
+        assert [g["key"] for g in da["rows"]] == ["k99"]
+        assert len(da["removed"]) == 1 and "Book0" in da["removed"][0]
+        # prázdny poll: rev_cursor nezmenený, žiadny count
+        dempty = h.episodes(lane="A", compact=True, rev_cursor=d["rev_cursor"])
+        assert dempty["rows"] == [] and dempty["removed"] == [] and dempty["total"] is None
+        assert dempty["rev_cursor"] == d["rev_cursor"]
+        # burst > limit: pokračovanie watermarkom, bez reloadu/resetu
+        cur, got = p1["rev_cursor"], []
+        for _ in range(10):
+            dd = h.episodes(lane="A", limit=1, compact=True, rev_cursor=cur)
+            got += [g["key"] for g in dd["rows"]]
+            cur = dd["rev_cursor"]
+            if not dd.get("truncated"):
+                break
+        assert got == ["k99", "k0"]
+        # clear (explicitný admin zásah): generácia sa zdvihne → poll so starým watermarkom = reset
+        pre = h.episodes(lane="A", limit=20, compact=True)
+        h.clear(["A"])
+        dc = h.episodes(lane="A", limit=20, compact=True, rev_cursor=pre["rev_cursor"])
+        assert dc.get("reset") is True and dc["rows"] == [] and dc["removed"] == []
+        dnew = h.episodes(lane="A", compact=True, rev_cursor=dc["rev_cursor"])
+        assert dnew["rows"] == [] and not dnew.get("reset")
+        # legacy noncompact (1615280): MAX(last) poradie, before/glast cursor, bez sort_key/rev
+        leg = h.episodes(lane="A", limit=2)
+        assert [g["last_seen"] for g in leg["rows"]] == [301.0, 300.0] or leg["total"] == 0
+        assert leg["rev_cursor"] is None and all("sort_key" not in g for g in leg["rows"])
+        if leg["next_cursor"]:
+            leg2 = h.episodes(lane="A", limit=2, cursor=leg["next_cursor"])
+            assert leg2["rows"] and leg2["rows"][0]["last_seen"] < leg["rows"][-1]["last_seen"]
+        legb = h.episodes(lane="A", before=250.0)
+        assert all(g["last_seen"] < 250.0 for g in legb["rows"])
+        for kw, msg in [(dict(cursor="x", compact=True), "cursor"), (dict(cursor="[1]", compact=True), "cursor"),
+                        (dict(cursor='[1.5, "k"]', compact=True), "cursor"),
+                        (dict(cursor='[true, "k"]', compact=True), "cursor"),
+                        (dict(cursor='[-1, "k"]', compact=True), "cursor"),
+                        (dict(cursor='[9223372036854775808, "k"]', compact=True), "cursor"),
+                        (dict(cursor='["1", "k"]', compact=True), "cursor"),
+                        (dict(rev_cursor="x"), "rev_cursor"), (dict(rev_cursor='["x", 1, 0]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", 1]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", 1, 0, 9]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", 1.5, 0]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", true, 0]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", -1, 0]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", 9223372036854775808, 0]'), "rev_cursor"),
+                        (dict(rev_cursor='["rev", 1, true]'), "rev_cursor"),
+                        (dict(before=250.0, compact=True), "before"),
+                        (dict(rev_cursor=p1["rev_cursor"], compact=False), "rev_cursor"),
+                        (dict(rev_cursor=p1["rev_cursor"], cursor=p1["next_cursor"]), "kombinovať")]:
+            try:
+                h.episodes(lane="A", **kw)
+                raise AssertionError(f"malo hodiť ValueError: {kw}")
+            except ValueError as e:
+                assert msg in str(e), (kw, e)
+        h.close()
+
+
+def test_history_compact_mixed_group_representative() -> None:
+    """PageReview: lane B terminálna epizóda s novším `last` a inou cenou nesmie v compact
+    karte zatieniť aktívnu lane A epizódu (reprezentant = aktívna, noncompact bez zmeny)."""
+    def legs(price):
+        return [{"bookmaker": "BookA", "source": "prematch", "outcome": "home", "fixture": "f1",
+                 "market_id": "m1", "selection_id": "s1", "price": price, "stake": 50.0},
+                {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": "f2",
+                 "market_id": "m2", "selection_id": "s2", "price": 2.1, "stake": 47.6}]
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        h.write([("A", "run1", _rec(key="ver:a", since=100.0, last=200.0, profit=5.0, legs=legs(2.0)), META)])
+        h.write([("B", "run1", _rec(key="ver:b", since=150.0, last=250.0, profit=3.0,
+                                   state="invalid", legs=legs(1.8)), META)])
+        g = h.episodes(compact=True)["rows"][0]
+        assert g["state"] == "active" and g["profit"] == 5.0 and g["latest_episode_id"] == 1, g
+        assert g["episodes"][0]["latest"]["legs"][0]["price"] == 2.0 and g["episode_count"] == 2
+        n = h.episodes(compact=False)["rows"][0]
+        assert n["latest_episode_id"] == 2 and len(n["episodes"]) == 2
+        h.close()
+
+
+def test_history_rev_feed_captures_foreign_writer() -> None:
+    """Starý Scanner proces píše rovnakou ArbHistory cestou (episode+transition v jednej
+    transakcii) – nový transition riadok je delta signál bez akejkoľvek novej schémy."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        h = ArbHistory(path, clock=_Clock())
+        h.write([("A", "run1", _rec(), META)])
+        base = h.episodes(lane="A", compact=True)["rev_cursor"]
+        h.close()
+        sca = ArbHistory(path, clock=_Clock(), producer="scanner")
+        sca.record("scanner", "scanner", "scan1", _rec(key="ver:scan1", legs=[
+            {"bookmaker": "Stake", "source": "prematch", "outcome": "home", "fixture": "fs1",
+             "market_id": "ms1", "selection_id": "ss1", "price": 2.0, "stake": 50.0},
+            {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": "f2",
+             "market_id": "m2", "selection_id": "s2", "price": 2.1, "stake": 47.6}]), META)
+        sca.close()
+        h2 = ArbHistory(path, clock=_Clock())
+        d = h2.episodes(producer="scanner", compact=True, rev_cursor=base)
+        assert [g["key"] for g in d["rows"]] == ["ver:scan1"]
+        assert d["rows"][0].get("sort_key") is not None
+        h2.close()
+
+
+def test_history_server_cursor_params() -> None:
+    """HTTP vrstva: compact/rev_cursor(3-prvkový)/removed a 400 na zlý kurzor; since_cursor parametre neexistujú."""
+    from .server import make_server
+    import threading
+    from .tests import _hub
+    from .devsource import DevSource
+    clock = _Clock()
+    hub, _ep = _hub(clock, DevSource(clock=clock))
+    from .arb import ArbSearch
+    arb = ArbSearch.__new__(ArbSearch)
+
+    class _FakeHist:
+        def episodes(self, **kw):
+            self.kw = kw
+            if "since_cursor" in kw:
+                raise AssertionError("server nesmie posielať since_cursor")
+            if kw.get("cursor") == "bad":
+                raise ValueError("cursor")
+            if kw.get("rev_cursor") is not None and len(json.loads(kw["rev_cursor"])) != 3:
+                raise ValueError("rev_cursor")
+            return {"rows": [], "total": 0, "next_cursor": None, "next_before": None,
+                    "rev_cursor": '["rev", 3, 0]', "removed": []}
+    arb.history = _FakeHist()
+    srv = make_server(hub, arb, "127.0.0.1", 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    import urllib.request
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(base + path) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+    try:
+        code, res = get("/api/arb/history?lane=A&limit=20&compact=1&rev_cursor=%5B%22rev%22%2C3%2C0%5D")
+        assert code == 200 and res["enabled"] is True and res["rev_cursor"] == '["rev", 3, 0]'
+        assert arb.history.kw["compact"] is True and arb.history.kw["rev_cursor"] == '["rev",3,0]'
+        assert "since_cursor" not in arb.history.kw and "head_cursor" not in res
+        code, res = get("/api/arb/history?since_cursor=%5B200.0%2C%22k%22%5D&compact=1&limit=20")
+        assert code == 200 and "since_cursor" not in arb.history.kw   # neznámy parameter sa ignoruje
+        code, res = get("/api/arb/history?cursor=bad")
+        assert code == 400 and res["error"] == "cursor"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_history_http_cursor_strictness() -> None:
+    """Izolovaný HTTP: disc/rev kurzory presný int64 (float/bool/overflow/str → 400),
+    compact+before → 400, rev v noncompact → 400, after_cursor alias neexistuje (ignorovaný)."""
+    from .server import make_server
+    import threading
+    import urllib.request
+    import urllib.error
+    from .tests import _hub
+    from .devsource import DevSource
+    from .arb import ArbSearch
+    clock = _Clock()
+    hub, _ep = _hub(clock, DevSource(clock=clock))
+    arb = ArbSearch.__new__(ArbSearch)
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = ArbHistory(_db(tmp), clock=clock)
+        hist.write([("A", "run1", _rec(), META)])
+        arb.history = hist
+        srv = make_server(hub, arb, "127.0.0.1", 0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def get(path):
+            try:
+                with urllib.request.urlopen(base + path) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        try:
+            assert get("/api/arb/history?compact=1&limit=20")[0] == 200
+            assert get("/api/arb/history?limit=20")[0] == 200
+            for path, err in [
+                ("/api/arb/history?compact=1&cursor=%5B1.5%2C%22k%22%5D", "cursor"),
+                ("/api/arb/history?compact=1&cursor=%5Btrue%2C%22k%22%5D", "cursor"),
+                ("/api/arb/history?compact=1&cursor=%5B9223372036854775808%2C%22k%22%5D", "cursor"),
+                ("/api/arb/history?compact=1&cursor=%5B%221%22%2C%22k%22%5D", "cursor"),
+                ("/api/arb/history?compact=1&rev_cursor=%5B%22rev%22%2C1.5%2C0%5D", "rev_cursor"),
+                ("/api/arb/history?compact=1&rev_cursor=%5B%22rev%22%2Ctrue%2C0%5D", "rev_cursor"),
+                ("/api/arb/history?compact=1&rev_cursor=%5B%22rev%22%2C9223372036854775808%2C0%5D", "rev_cursor"),
+                ("/api/arb/history?compact=1&rev_cursor=%5B%22rev%22%2C1%5D", "rev_cursor"),
+                ("/api/arb/history?compact=1&rev_cursor=%5B%22rev%22%2C1%2C0%2C9%5D", "rev_cursor"),
+                ("/api/arb/history?compact=1&before=250", "before"),
+            ]:
+                code, res = get(path)
+                assert code == 400 and res["error"] == err, (path, code, res)
+            code, res = get("/api/arb/history?compact=1&cursor=%5B9223372036854775807%2C%22k%22%5D")
+            assert code == 200, (code, res)
+            code, res = get("/api/arb/history?after_cursor=%5B1%2C%22k%22%5D&compact=1&limit=20")
+            assert code == 200, (code, res)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            hist.close()
+
+
 def test_write_error_propagates_and_rolls_back_batch() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = _db(tmp)
@@ -985,6 +1224,129 @@ def test_group_page_is_one_snapshot() -> None:
             writer.close()
             reader.close()
 
+def _econ_legs(p1, s1, p2, s2, tag=""):
+    return [{"bookmaker": "FortunaSK", "source": "prematch", "outcome": "home",
+             "fixture": f"f1{tag}", "market_id": f"m1{tag}", "selection_id": f"s1{tag}", "price": p1, "stake": s1},
+            {"bookmaker": "Tipos", "source": "prematch", "outcome": "away",
+             "fixture": f"f2{tag}", "market_id": f"m2{tag}", "selection_id": f"s2{tag}", "price": p2, "stake": s2}]
+
+
+def test_saved_economics_compact_positive_negative_missing() -> None:
+    """Main/CardReview: compact karta nesie SKUTOČNÚ € ekonomiku z archívnych
+    hodnôt. Každý case má vlastnú skupinu (event+legs odlišné). Inspector
+    valid allocation → verbatim; Scanner legs-only → preliminary vždy;
+    chýbajúce vklady → None; non-compact economics nenesie."""
+    from .arb_history import _saved_economics
+    def ev(i, sport="tennis"):
+        return {"id": f"ev{i}", "sport": sport, "league": "Liga",
+                "home": f"Dom{i}", "away": "Beta", "start": 9999.0, "live": False}
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        h.write([("A", "run1", _rec(key="ver:alloc", since=100.0, last=200.0, profit=4.0,
+                state="invalid", market="h2h", event=ev(1),
+                allocation={"valid": True, "total_stake": 100.0, "worst_payout": 104.0,
+                            "profit_eur": 4.0, "profit_pct": 4.0, "guarantee_safe": True,
+                            "preliminary": False, "payout_basis": "market_outcomes",
+                            "legs": [{"outcome": "home", "bookmaker": "FortunaSK", "price": 2.08, "stake": 50.0},
+                                     {"outcome": "away", "bookmaker": "Tipos", "price": 2.08, "stake": 50.0}]},
+                legs=_econ_legs(2.08, 50.0, 2.08, 50.0, "-alloc")), META)])
+        # revalidation allocation s INÝMI cenami než detection nohy → economics None
+        h.write([("A", "run1", _rec(key="ver:misalign", since=105.0, last=205.0, profit=4.0,
+                state="invalid", market="h2h", event=ev(7),
+                revalidation={"status": "confirmed", "allocation": {"valid": True, "total_stake": 100.0, "worst_payout": 104.0,
+                            "profit_eur": 4.0, "profit_pct": 4.0, "guarantee_safe": True,
+                            "preliminary": False, "payout_basis": "market_outcomes",
+                            "legs": [{"outcome": "home", "bookmaker": "FortunaSK", "price": 9.99, "stake": 50.0},
+                                     {"outcome": "away", "bookmaker": "Tipos", "price": 9.99, "stake": 50.0}]}},
+                legs=_econ_legs(2.08, 50.0, 2.08, 50.0, "-misalign")), META)])
+        h.write([("A", "run1", _rec(key="ver:scan", since=110.0, last=210.0, profit=2.42,
+                state="invalid", market="h2h", event=ev(2), legs=_econ_legs(2.0, 50.0, 2.1, 47.6, "-scan")), META)])
+        h.write([("A", "run1", _rec(key="ver:neg", since=120.0, last=220.0, profit=-24.0,
+                state="invalid", market="h2h", event=ev(3), legs=_econ_legs(1.5, 60.0, 1.9, 40.0, "-neg")), META)])
+        h.write([("A", "run1", _rec(key="ver:miss", since=130.0, last=230.0, profit=5.0,
+                state="invalid", market="h2h", event=ev(4), legs=_econ_legs(2.0, None, 2.1, None, "-miss")), META)])
+        h.write([("A", "run1", _rec(key="ver:rej", since=140.0, last=240.0, profit=3.0,
+                state="invalid", market="h2h", event=ev(5), end_kind="rejected",
+                legs=_econ_legs(2.0, 50.0, 2.1, 50.0, "-rej")), META)])
+        h.write([("A", "run1", _rec(key="ver:int", since=150.0, last=250.0, profit=3.0,
+                state="interrupted", market="h2h", event=ev(6),
+                legs=_econ_legs(2.0, 50.0, 2.1, 50.0, "-int")), META)])
+        rows = {r["key"]: r for r in h.episodes(limit=20, compact=True)["rows"]}
+        ea = rows["ver:alloc"]["economics"]
+        assert ea["basis"] == "allocation" and ea["expected_profit_eur"] == 4.0 \
+            and ea["total_stake"] == 100.0 and ea["preliminary"] is False \
+            and ea["guarantee_safe"] is True, ea
+        assert rows["ver:alloc"]["episodes"][0]["economics"] == ea
+        es = rows["ver:scan"]["economics"]
+        assert es["basis"] == "stakes" and es["expected_profit_eur"] == 2.36 \
+            and es["total_stake"] == 97.6 and es["preliminary"] is True \
+            and es["guarantee_safe"] is False, es
+        en = rows["ver:neg"]["economics"]
+        assert en["expected_profit_eur"] == -24.0 and en["total_stake"] == 100.0 \
+            and en["preliminary"] is True, en
+        assert rows["ver:miss"]["economics"] is None
+        assert rows["ver:miss"]["episodes"][0]["economics"] is None
+        assert rows["ver:rej"]["economics"] is not None
+        assert rows["ver:int"]["economics"] is not None
+        assert _saved_economics({"market": "winner",
+                "allocation": {"valid": False, "profit_eur": 9.0},
+                "legs": [{"outcome": "home", "price": 2.0, "stake": None}]}) is None
+        assert _saved_economics({"market": "winner", "legs": [
+                {"outcome": "home", "bookmaker": "A", "price": True, "stake": 50.0},
+                {"outcome": "away", "bookmaker": "B", "price": 2.1, "stake": 47.6}]}) is None
+        assert rows["ver:misalign"]["economics"] is None
+        # MoneyReview P1 priame prípady
+        assert _saved_economics({"market": "winner", "legs": [
+                {"outcome": "home", "bookmaker": "A", "price": 2.0, "stake": 50.0},
+                {"outcome": "away", "bookmaker": "B", "price": 2.1, "stake": 47.6}]}) is None
+        assert _saved_economics({"market": "h2h", "legs": [
+                {"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": 50.0},
+                {"outcome": "away", "bookmaker": "B", "price": 2.2, "stake": 50.0}]}) is None
+        et = _saved_economics({"market": "h2h", "sport": "tennis", "legs": [
+                {"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": 50.0},
+                {"outcome": "away", "bookmaker": "B", "price": 2.2, "stake": 50.0}]})
+        assert et["expected_profit_eur"] == 10.0 and et["preliminary"] is True and et["guarantee_safe"] is False, et
+        assert _saved_economics({"market": "h2h", "sport": "soccer", "legs": [
+                {"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": 50.0},
+                {"outcome": "away", "bookmaker": "B", "price": 2.2, "stake": 50.0}]}) is None
+        assert _saved_economics({"market": "crossot_home", "legs": [
+                {"outcome": "away", "bookmaker": "A", "price": 2.2, "stake": 50.0},
+                {"outcome": "X2", "bookmaker": "B", "price": 2.2, "stake": 50.0}]}) is None
+        assert _saved_economics({"market": "h2h", "sport": "tennis",
+                "revalidation": {"status": "invalidated", "allocation": {"valid": True, "total_stake": 100.0, "worst_payout": 104.0, "profit_eur": 4.0, "guarantee_safe": True, "preliminary": False, "payout_basis": "market_outcomes"}}, "legs": []}) is None
+        assert _saved_economics({"allocation": {"valid": True, "total_stake": 100.0, "profit_eur": 10.0, "worst_payout": 110.0, "payout_basis": "legs_only"}}) is None
+        assert _saved_economics({"allocation": {"valid": True, "total_stake": 100.0, "profit_eur": -100.0, "worst_payout": 0, "payout_basis": "full_win_floor"}}) is None
+        plain = {r["key"]: r for r in h.episodes(limit=20)["rows"]}
+        assert plain["ver:alloc"]["economics"] is None
+        h.close()
+
+
+def test_saved_economics_via_http_compact() -> None:
+    """HTTP→karta kontrakt: GET /api/arb/history?compact=1 nesie economics
+    len ako odvodené čísla (žiadny plný snapshot/allocation blob)."""
+    from .server import make_server
+    from .tests import _hub
+    from .devsource import DevSource
+    import threading, urllib.request
+    clock = _Clock()
+    hub, _ep = _hub(clock, DevSource(clock=clock))
+    from .arb import ArbSearch
+    arb = ArbSearch.__new__(ArbSearch)
+    arb.history = ArbHistory(_db(tempfile.mkdtemp()), clock=clock)
+    arb.history.write([("A", "run1", _rec(key="ver:http", since=100.0, last=200.0, profit=2.42,
+            state="invalid", market="h2h", event={"id":"evh","sport":"tennis","league":"Liga","home":"DomH","away":"Beta","start":9999.0,"live":False}, legs=_econ_legs(2.0, 50.0, 2.1, 47.6)), META)])
+    srv = make_server(hub, arb, "127.0.0.1", 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/arb/history?compact=1&limit=20") as r:
+            res = json.loads(r.read())
+        row = res["rows"][0]
+        assert row["economics"]["expected_profit_eur"] == 2.36 and row["economics"]["basis"] == "stakes", row
+        blob = json.dumps(row)
+        assert "allocation" not in blob and "deep_link" not in blob
+    finally:
+        srv.shutdown(); srv.server_close(); arb.history.close()
 
 def run() -> None:
     test_reopen_repairs_json_state_in_opps_and_runs()
@@ -995,6 +1357,11 @@ def run() -> None:
     test_group_key_complete_vs_fallback()
     test_no_pruning_legacy_import_once_and_producers_split()
     test_pagination_filters_and_legacy_apis()
+    test_history_rev_feed_lossless_delta()
+    test_history_rev_feed_captures_foreign_writer()
+    test_history_server_cursor_params()
+    test_history_http_cursor_strictness()
+    test_history_compact_mixed_group_representative()
     test_write_error_propagates_and_rolls_back_batch()
     test_record_producer_guard_and_disk_skip()
     test_active_filter_excludes_shadow_only_after_restart()
@@ -1022,6 +1389,8 @@ def run() -> None:
     test_archive_interrupted_not_rewritten_and_transitions_identity_backfill()
     test_archive_scanner_first_repairs_other_lane_blob_before_import()
     test_terminal_exists_exact_alias_and_rejections()
+    test_saved_economics_compact_positive_negative_missing()
+    test_saved_economics_via_http_compact()
     print("inspector arb_history: OK")
 
 

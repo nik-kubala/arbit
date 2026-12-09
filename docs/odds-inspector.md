@@ -139,6 +139,13 @@ flowchart LR
 
 ### História príležitostí
 
+Po otvorení záložky **Arbitráž** sa automaticky zobrazí 20 najnovších príležitostí.
+Tlačidlo **Načítať staršie príležitosti** pridá ďalšiu stranu; filtre hľadajú v celom
+archíve, nielen v načítaných kartách. Nové záznamy sa dopĺňajú bez ručnej obnovy.
+Karta ukazuje uložený zápas, súťaž, trh, kurzy, vklady a výsledok výpočtu, ak sú
+k dispozícii. Aj aktívny stav v histórii opisuje uložené pozorovanie, nie ponuku na
+stávku. Podrobný priebeh epizód zostáva uložený, ale nie je súčasťou zoznamu.
+
 Jedna kombinácia presných natívnych nôh môže mať viac epizód. Archív zachová prvý a posledný známy
 stav epizódy a prechody medzi stavmi; historický vklad nie je pokyn na stávku. Reštart producenta
 ukončí jeho nedokončené epizódy ako prerušené, nie ako potvrdené ani ako preukázateľne expirované.

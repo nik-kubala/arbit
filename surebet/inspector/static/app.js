@@ -181,8 +181,9 @@ const S = {
   right: "detail", diag: null,
   arb: null, arbReq: 0, arbMsg: "", arbNotice: "",
   af: { mode: "all", min: "", conf: arbConfidencePreference(), sort: "profit" },
-  hist: { groups: [], q: "", state: "all", endKind: "all", sport: "", bookmaker: "", min: "", live: "all", limit: 50,
-    before: null, beforeKey: null, hasMore: false, truncated: false, loading: false, req: 0, err: null, loaded: false },
+  hist: { groups: [], q: "", state: "all", endKind: "all", sport: "", bookmaker: "", min: "", live: "all", limit: 20,
+    hasMore: false, truncated: false, loading: false, loadingMore: false, req: 0, epoch: 0,
+    err: null, moreErr: null, loaded: false, nextCursor: null, tailCursor: null, headCursor: null, revCursor: null, total: null, lastDeltaAt: 0, deltaReq: 0, deltaInFlight: false },
   srv: null, ingest: false, odds: { bk: null, q: "", list: null, total: 0, res: null, resMissing: false },
   quality: { win: 60, sort: { key: "bookmaker", dir: 1 }, data: null, model: null,
     hist: null, histErr: null, histFor: null, histAt: 0, histLoading: false, histInflight: false,
@@ -345,6 +346,7 @@ function onRoute() {
     closeStream();
     renderArbShell();
     loadArb();
+    if (!S.hist.loaded && !S.hist.loading) loadHist(true);
     return;
   }
   if (prev.view !== "b" || prev.bk !== r.bk || !$(".ws")) {
@@ -2228,15 +2230,15 @@ function renderArbShell() {
         <label class="field">Stávkovka<input id="hfbook" type="text" value="${esc(S.hist.bookmaker)}" placeholder="napr. Fortuna"></label>
         <label class="field">Min. zisk % (história)<input id="hfmin" type="number" step="0.1" min="0" value="${esc(S.hist.min)}" placeholder="0"></label>
         <label class="field">Fáza<select class="sel" id="hflive"><option value="all">Všetky fázy</option><option value="prematch">PREMATCH</option><option value="live">LIVE</option></select></label>
-        <button class="btn primary" id="hfapply">Načítať históriu</button>
+        <button class="btn primary" id="hfapply">Použiť filtre</button>
         <button class="btn" id="hfclear">Vymazať filtre histórie</button>
       </div>
       <p class="note" style="margin:6px 0 0">História je <b>len na čítanie</b> – nikdy nezdieľa stav s aktívnymi príležitosťami. Akčná je len epizóda, ktorú server práve označil ako aktívnu a overenú v aktuálnom stave.</p>
     </div>
     <h3 style="margin:2px 0 0">Aktívne príležitosti</h3>
     <div id="arblist" style="display:flex;flex-direction:column;gap:10px"></div>
-    <h3 style="margin:10px 0 0">História epizód</h3>
-    <div id="histbody"><div class="card note">Históriu načítaj tlačidlom „Načítať históriu“ – filtre ju zúžia na serveri.</div></div>
+    <h3 style="margin:10px 0 0">História príležitostí</h3>
+    <div id="histbody"><div class="card"><div class="feed-foot">Načítavam históriu…</div></div></div>
   </div></div>`;
   segSet($("#afmode"), S.af.mode); $("#afsort").value = S.af.sort;
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
@@ -2289,73 +2291,12 @@ function renderArbShell() {
     $("#hfq").value = ""; $("#hfstate").value = "all"; $("#hfend").value = "all"; $("#hfsport").value = ""; $("#hfbook").value = ""; $("#hfmin").value = ""; $("#hflive").value = "all";
     histReload();
   });
-  $("#histbody").addEventListener("click", async (e) => {
+  $("#histbody").addEventListener("click", (e) => {
     const more = e.target.closest("button[data-histmore]");
-    if (more && !more.disabled) { loadHist(false, true); return; }
-    const trBtn = e.target.closest("button[data-histtrans]");
-    if (trBtn && !trBtn.disabled) {
-      const epid = trBtn.getAttribute("data-histtrans"), cur = trBtn.getAttribute("data-cursor") || "";
-      trBtn.disabled = true; trBtn.textContent = "Načítavam…";
-      const reqT = S.hist.req;
-      try {
-        const d = await api(`/api/arb/history/episode?id=${enc(epid)}&limit=200&before_cursor=${enc(cur)}`);
-        if (reqT !== S.hist.req || S.route.view !== "arb") return;
-        const det = d && d.transitions;
-        if (Array.isArray(det)) {
-          for (const g of S.hist.groups) {
-            const ep = (g.episodes || []).find((x) => String(x.id) === String(epid));
-            if (!ep) continue;
-            if (!cur) {
-              // Prvá strana detailu nahrádza list-súhrny plnými snapshotmi (vrátane stredných).
-              ep.transitions = det.slice();
-              if (d.first) ep.first = d.first;
-              if (d.latest) ep.latest = d.latest;
-            } else {
-              const seenT = new Set((ep.transitions || []).map((t) => t.id));
-              ep.transitions = (ep.transitions || []).concat(det.filter((t) => t.id == null || !seenT.has(t.id)));
-            }
-            ep.transitions_total = d.transitions_total != null ? d.transitions_total : ep.transitions_total;
-            ep.next_cursor = d.next_cursor || null;
-            ep.detail_loaded = true;
-            break;
-          }
-        }
-      } catch (err) { S.hist.err = err.message; }
-      finally { renderHist(); }
-      return;
-    }
-    const epBtn = e.target.closest("button[data-histepisodes]");
-    if (!epBtn || epBtn.disabled) return;
-    const gk = epBtn.getAttribute("data-histepisodes"), cur = epBtn.getAttribute("data-cursor");
-    epBtn.disabled = true; epBtn.textContent = "Načítavam…";
-    const req = S.hist.req;
-    try {
-      const h = S.hist, p = new URLSearchParams();
-      p.set("group_key", gk); p.set("limit", "20");
-      if (cur) p.set("cursor", cur);
-      if (h.q) p.set("q", h.q);
-      if (h.state && h.state !== "all") p.set("state", h.state);
-      if (h.endKind && h.endKind !== "all") p.set("end_kind", h.endKind);
-      if (h.sport) p.set("sport", h.sport);
-      if (h.bookmaker) p.set("bookmaker", h.bookmaker);
-      const mp = parseFloat(h.min); if (!isNaN(mp)) p.set("min_profit", String(mp));
-      if (h.live && h.live !== "all") p.set("live", h.live === "live" ? "1" : "0");
-      const d = await api(`/api/arb/history/group?${p.toString()}`);
-      if (req !== S.hist.req || S.route.view !== "arb") return;
-      const grp = S.hist.groups.find((x) => x.group_key === gk);
-      if (grp && Array.isArray(d.episodes)) {
-        const seen = new Set((grp.episodes || []).map((x) => x.id));
-        grp.episodes = (grp.episodes || []).concat(d.episodes.filter((x) => !seen.has(x.id)));
-        grp.episodes_next_cursor = d.next_cursor || null;
-        grp.episodes_total = d.total != null ? d.total : grp.episodes_total;
-        grp.episodes_truncated = !!grp.episodes_next_cursor;
-      }
-    } catch (err) {
-      if (req === S.hist.req) S.hist.err = err.message;
-    } finally { if (req === S.hist.req) renderHist(); }
+    if (more && !more.disabled) loadHistMore();
   });
   if (S.arb) renderArbBody();
-  if (S.hist.loaded) renderHist();
+  if (S.hist.loaded || S.hist.loading) renderArbHistory();
 }
 
 
@@ -2369,6 +2310,7 @@ async function loadArb() {
     S.arb = d;
     if (S.arbPollErr) { S.arbPollErr = false; if (S.arbMsg && S.arbMsg.startsWith("Aktualizácia zlyhala")) S.arbMsg = ""; }
     renderArbBody();
+    pollHistDelta();
   } catch (e) {
     if (req !== S.arbReq) return;
     const had = !!S.arb;
@@ -2565,7 +2507,8 @@ function allocLegFor(alloc, leg) {
   if (!alloc || !Array.isArray(alloc.legs)) return null;
   return alloc.legs.find((x) => legMatches(x, leg)) || null;
 }
-const numOrNull = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(+v) ? +v : null);
+const numOrNull = (v) => (typeof v === "number" && Number.isFinite(v) ? v
+  : (typeof v === "string" && v.trim() !== "" && Number.isFinite(+v) ? +v : null));
 function allocNumbers(alloc, o) {
   if (!alloc || alloc.valid !== true) return null;
   const legs = Array.isArray(alloc.legs) ? alloc.legs : [];
@@ -2786,10 +2729,18 @@ function oppCard(o, a, n, opened) {
 // Skupina = stabilná príležitosť (group_key). Epizódy sa nikdy nemiešajú s aktívnym stavom:
 // historická epizóda nemá akčné tlačidlá ani odkazy na stávky, aj keď bola kedysi potvrdená.
 function resetHistPage() {
-  Object.assign(S.hist, { groups: [], before: null, beforeKey: null, hasMore: false, truncated: false, loaded: false, err: null, nextCursor: null, nextBefore: null, total: null });
+  S.hist.req += 1; S.hist.epoch += 1; S.hist.deltaReq = (S.hist.deltaReq || 0) + 1; S.hist.deltaInFlight = false;
+  Object.assign(S.hist, { groups: [], nextCursor: null, tailCursor: null, headCursor: null, revCursor: null,
+    hasMore: false, truncated: false, loaded: false, err: null, moreErr: null, total: null,
+    loading: false, loadingMore: false, lastDeltaAt: 0 });
 }
-function histQuery(append) {
-  const h = S.hist, p = new URLSearchParams();
+const histKeyOf = (g) => (g && (g.group_key || g.key)) || null;
+function histFiltersKey(h) {
+  return [h.q || "", h.state || "all", h.endKind || "all", h.sport || "", h.bookmaker || "",
+    h.min || "", h.live || "all", h.limit || 20].join("|");
+}
+function histQuery(mode, snap) {
+  const h = snap || S.hist, p = new URLSearchParams();
   if (h.q) p.set("q", h.q);
   if (h.state && h.state !== "all") p.set("state", h.state);
   if (h.endKind && h.endKind !== "all") p.set("end_kind", h.endKind);
@@ -2797,123 +2748,403 @@ function histQuery(append) {
   if (h.bookmaker) p.set("bookmaker", h.bookmaker);
   const min = parseFloat(h.min); if (!isNaN(min)) p.set("min_profit", String(min));
   if (h.live && h.live !== "all") p.set("live", h.live === "live" ? "1" : "0");
-  p.set("limit", String(h.limit));
-  if (append) {
-    if (h.nextCursor) p.set("cursor", h.nextCursor);
-    else if (h.nextBefore != null) p.set("before", String(h.nextBefore));
-  }
+  p.set("limit", String(h.limit || 20));
+  p.set("compact", "1");
+  if (mode === "older") {
+    if (h._cursor) p.set("cursor", h._cursor);
+    else if (!snap && h.nextCursor) p.set("cursor", h.nextCursor);
+  } else if (mode === "delta" && h._revCursor) p.set("rev_cursor", h._revCursor);
   return p.toString();
+}
+function histSnapshot(mode) {
+  const h = S.hist;
+  return { q: h.q, state: h.state, endKind: h.endKind, sport: h.sport, bookmaker: h.bookmaker,
+    min: h.min, live: h.live, limit: h.limit || 20,
+    _cursor: mode === "older" ? h.nextCursor : null,
+    _revCursor: mode === "delta" ? h.revCursor : null,
+    _fk: histFiltersKey(h), _epoch: h.epoch, _req: h.req };
+}
+function histScroller(el) {
+  return (el && typeof el.closest === "function" && el.closest(".arb")) || null;
+}
+function histScrollAnchor() {
+  const el = $("#histbody"); if (!el || typeof el.querySelectorAll !== "function") return null;
+  const scroller = histScroller(el);
+  const topEdge = scroller && typeof scroller.getBoundingClientRect === "function"
+    ? scroller.getBoundingClientRect().top : 0;
+  // Používateľ nad históriou (scroller na vrchu / feed pod zlomom): nekotvi.
+  if (scroller && !(scroller.scrollTop > 0)) return null;
+  if (!scroller && typeof window !== "undefined" && !(window.scrollY > 0)) return null;
+  const anchors = [];
+  for (const c of el.querySelectorAll("[data-group-key]")) {
+    const r = typeof c.getBoundingClientRect === "function" ? c.getBoundingClientRect() : null;
+    if (r && r.bottom > topEdge) anchors.push({ key: histKeyOf({ group_key: c.getAttribute && c.getAttribute("data-group-key") }), top: r.top });
+  }
+  return anchors.length ? anchors : null;
+}
+function histRestoreScroll(anchor) {
+  if (!anchor || !(anchor.length || anchor.key)) return;
+  const el = $("#histbody"); if (!el || typeof el.querySelectorAll !== "function") return;
+  const list = Array.isArray(anchor) ? anchor : [anchor];
+  const scroller = histScroller(el);
+  for (const a of list) {
+    if (!a || !a.key) continue;
+    for (const c of el.querySelectorAll("[data-group-key]")) {
+      if (!(c.getAttribute && c.getAttribute("data-group-key") === a.key)) continue;
+      const r = typeof c.getBoundingClientRect === "function" ? c.getBoundingClientRect() : null;
+      if (!r) break;
+      if (scroller) scroller.scrollTop += r.top - a.top;
+      else if (typeof window !== "undefined" && typeof window.scrollBy === "function") window.scrollBy(0, r.top - a.top);
+      else if (typeof c.scrollIntoView === "function") c.scrollIntoView();
+      return;
+    }
+  }
+}
+let histRenderQueued = false;
+function histRenderSoon() {
+  if (histRenderQueued) return; histRenderQueued = true;
+  const flush = () => { histRenderQueued = false; if (S.route.view === "arb") renderArbHistory(); };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(flush); else flush();
+}
+function histSortKeyOf(g) {
+  const v = g && g.sort_key;
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+function histSortGroups(list) {
+  // Backend poradie je discovery sort_key DESC, group_key ASC. Sortuj len keď
+  // ho riadky nesú; inak zachovaj poradie strán (staršie fixtúry/testy).
+  if (!list.some((g) => histSortKeyOf(g) != null)) return list;
+  return list.slice().sort((a, b) => {
+    const ka = histSortKeyOf(a), kb = histSortKeyOf(b);
+    if (ka != null && kb != null && ka !== kb) return kb - ka;
+    if (ka != null && kb == null) return -1;
+    if (ka == null && kb != null) return 1;
+    const ka2 = String(histKeyOf(a) || ""), kb2 = String(histKeyOf(b) || "");
+    return ka2 < kb2 ? -1 : ka2 > kb2 ? 1 : 0;
+  });
+}
+function histTailBoundary() {
+  // Skutočný tail key poslednej načítanej strany (opaque [disc, group_key]),
+  // nikdy odvodený zo živých riadkov: removed hranicu nemenia.
+  const h = S.hist;
+  if (!h.hasMore || !h.tailCursor) return null;
+  try {
+    const c = JSON.parse(h.tailCursor);
+    if (Array.isArray(c) && typeof c[0] === "number" && typeof c[1] === "string")
+      return { disc: c[0], key: c[1] };
+  } catch { /* opaque kurzor staršej strany */ }
+  return null;
+}
+function histAboveBoundary(row, boundary) {
+  if (!boundary) return true;
+  const sk = histSortKeyOf(row);
+  if (sk == null) return true; // bez sort_key nevieme porovnávať: zachovaj vloženie
+  if (sk !== boundary.disc) return sk > boundary.disc;
+  // Rovnaké disc: loaded prefix je presný komplement SQL kurzora
+  // (disc < tail OR disc = tail AND key > tail patrí staršej strane),
+  // takže samotný tail riadok (<=) patrí do načítaného intervalu.
+  return String(histKeyOf(row) || "") <= boundary.key;
+}
+function histUpsertDelta(rows, removed) {
+  const h = S.hist;
+  const drop = new Set((removed || []).map(String));
+  let changed = false, membership = false;
+  if (drop.size) {
+    const before = h.groups.length;
+    h.groups = h.groups.filter((g) => !drop.has(String(histKeyOf(g))));
+    if (h.groups.length !== before) { changed = true; membership = true; }
+  }
+  const boundary = histTailBoundary();
+  const idx = new Map(h.groups.map((g, i) => [String(histKeyOf(g)), i]));
+  for (const row of rows || []) {
+    const k = histKeyOf(row); if (!k) continue;
+    const ks = String(k);
+    if (idx.has(ks)) { h.groups[idx.get(ks)] = row; changed = true; }
+    else if (histAboveBoundary(row, boundary)) {
+      idx.set(ks, h.groups.length); h.groups.push(row); changed = true; membership = true;
+    }
+    // Pod hranicou: skupina ešte nie je v loaded intervale; vloží ju Load More
+    // strana, inak by delta nafukovala zoznam pri každom obyčajnom update.
+  }
+  if (changed) h.groups = histSortGroups(h.groups);
+  // total po delta zmene radšej schovaj než hádaj (odstránené kľúče nemusia
+  // zodpovedať skutočne zahodeným skupinám); ďalšia initial/older strana ho vráti.
+  if (membership) h.total = null;
+  return changed;
+}
+function histAdoptPage(d, append) {
+  const h = S.hist, rows = Array.isArray(d.rows) ? d.rows : [];
+  if (append) {
+    const seen = new Set(h.groups.map((x) => String(histKeyOf(x))));
+    h.groups = h.groups.concat(rows.filter((x) => { const k = histKeyOf(x); return k && !seen.has(String(k)); }));
+    h.groups = histSortGroups(h.groups);
+  } else {
+    h.groups = histSortGroups(rows.slice());
+    // Watermark len z inicializačnej strany: staršia strana nesmie preskočiť
+    // príchody medzi initial a append ani regresovať po konkurenčnej delte.
+    if (d.head_cursor != null) h.headCursor = d.head_cursor;
+    if (d.rev_cursor != null) h.revCursor = d.rev_cursor;
+  }
+  if (d.total != null) h.total = d.total;
+  h.nextCursor = d.next_cursor || null;
+  h.hasMore = !!d.next_cursor;
+  // Tail hranica = posledný riadok strany, ktorá práve prišla (next_cursor je
+  // presne tento pár); bez next_cursor je interval úplný a hranica sa ruší.
+  h.tailCursor = h.hasMore ? h.nextCursor : null;
+  h.truncated = false; h.err = null; h.moreErr = null; h.loaded = true;
+}
+function histStale(snap) {
+  if (S.route.view !== "arb" || snap._epoch !== S.hist.epoch || snap._fk !== histFiltersKey(S.hist)) return true;
+  return snap._dreq != null ? snap._dreq !== (S.hist.deltaReq || 0) : snap._req !== S.hist.req;
 }
 async function loadHist(reset = false, append = false) {
   if (S.route.view !== "arb") return;
+  const mode = reset ? "initial" : append ? "older" : "initial";
+  if (mode === "older" && (S.hist.loading || S.hist.loadingMore)) return;
+  if (mode === "initial" && S.hist.loading && !reset) return;
+  S.hist.deltaReq = (S.hist.deltaReq || 0) + 1; S.hist.deltaInFlight = false; // page load ruší in-flight deltu
   const req = ++S.hist.req;
-  S.hist.loading = true; renderHist();
+  const snap = histSnapshot(mode); snap._req = req;
+  if (mode === "initial") { S.hist.loading = true; S.hist.loadingMore = false; S.hist.moreErr = null; }
+  else S.hist.loadingMore = true;
+  renderArbHistory();
   try {
-    const d = await api(`/api/arb/history?${histQuery(append && !reset)}`);
-    if (req !== S.hist.req || S.route.view !== "arb") return;
-    if (!d.enabled) { S.hist.groups = []; S.hist.err = "História nie je povolená na tomto serveri."; S.hist.loaded = true; return; }
-    const rows = Array.isArray(d.rows) ? d.rows : [];
-    if (append && !reset) {
-      const seenG = new Set(S.hist.groups.map((x) => x.group_key || x.key));
-      S.hist.groups = S.hist.groups.concat(rows.filter((x) => !seenG.has(x.group_key || x.key)));
-    } else S.hist.groups = rows;
-    if (d.total != null) S.hist.total = d.total;
-    S.hist.nextCursor = d.next_cursor || null;
-    S.hist.nextBefore = d.next_before != null ? d.next_before : null;
-    S.hist.hasMore = !!(d.next_cursor || d.next_before != null);
-    S.hist.truncated = !!d.truncated;
-    S.hist.err = null; S.hist.loaded = true;
+    const d = await api(`/api/arb/history?${histQuery(mode, snap)}`);
+    if (histStale(snap)) return;
+    if (!d.enabled) {
+      S.hist.groups = []; S.hist.err = "História nie je povolená na tomto serveri."; S.hist.moreErr = null;
+      S.hist.loaded = true; S.hist.hasMore = false; S.hist.nextCursor = null; S.hist.tailCursor = null;
+      S.hist.revCursor = d.rev_cursor != null ? d.rev_cursor : null; return;
+    }
+    histAdoptPage(d, mode === "older");
   } catch (e) {
-    if (req !== S.hist.req) return;
-    S.hist.err = e.message; S.hist.loaded = true;
+    if (histStale(snap)) return;
+    if (e && e.status === 400 && (mode === "older" || mode === "delta")) {
+      resetHistPage(); return loadHist(true);
+    }
+    if (mode === "older") S.hist.moreErr = e.message;
+    else if (mode === "initial") { S.hist.err = e.message; S.hist.loaded = false; }
+    else S.hist.err = e.message;
   } finally {
-    if (req === S.hist.req) { S.hist.loading = false; renderHist(); }
+    const own = snap._epoch === S.hist.epoch && snap._req === S.hist.req;
+    if (own) { S.hist.loading = false; S.hist.loadingMore = false; }
+    if (own && S.route.view === "arb" && !histStale(snap)) {
+      const anchor = mode === "initial" ? null : histScrollAnchor();
+      renderArbHistory(); histRestoreScroll(anchor);
+    }
   }
 }
-function histGroupLive(g) {
-  if (g.live !== undefined && g.live !== null) return !!g.live;
-  const ev = g.event || {};
-  if (ev.live !== undefined && ev.live !== null) return !!ev.live;
-  const eps = g.episodes || [];
-  return eps.some((e) => e.live === true || (e.latest && e.latest.live) || (e.first && e.first.live));
+function loadHistMore() {
+  const h = S.hist;
+  if (S.route.view !== "arb" || h.loading || h.loadingMore || !h.loaded || !h.hasMore) return;
+  if (!h.nextCursor) { h.hasMore = false; renderArbHistory(); return; }
+  return loadHist(false, true);
 }
-function histBadge(v, okLabel, badLabel) {
-  if (v === true) return `<span class="tag ok">${esc(okLabel)}</span>`;
-  if (v === false) return `<span class="tag bad">${esc(badLabel)}</span>`;
-  return `<span class="tag stale">neznáme</span>`;
+async function pollHistDelta() {
+  const h = S.hist;
+  if (S.route.view !== "arb" || !h.loaded || h.loading || h.loadingMore || h.deltaInFlight
+    || !h.revCursor || typeof document === "undefined" || document.hidden) return;
+  const tnow = Date.now();
+  if (h.lastDeltaAt && tnow - h.lastDeltaAt < 4000) return;
+  h.lastDeltaAt = tnow;
+  const startEpoch = h.epoch, startFk = histFiltersKey(h);
+  const req = (h.deltaReq = (h.deltaReq || 0) + 1);
+  h.deltaInFlight = true;
+  let batches = 0, changed = false;
+  const staleNow = () => histStale({ _epoch: startEpoch, _dreq: req, _fk: startFk });
+  try {
+    while (batches < 50) {
+      if (staleNow() || h.loading || h.loadingMore || (typeof document !== "undefined" && document.hidden)) break;
+      const snap = histSnapshot("delta"); snap._req = req; snap._dreq = req;
+      snap._epoch = startEpoch; snap._fk = startFk;
+      snap._revCursor = h.revCursor;
+      const d = await api(`/api/arb/history?${histQuery("delta", snap)}`);
+      if (staleNow()) return;
+      if (h.loading || h.loadingMore || (typeof document !== "undefined" && document.hidden)) break;
+      if (!d.enabled) break;
+      if (d.reset) { resetHistPage(); return loadHist(true); }
+      const rows = Array.isArray(d.rows) ? d.rows : [];
+      const removed = Array.isArray(d.removed) ? d.removed : [];
+      if (histUpsertDelta(rows, removed)) changed = true;
+      if (d.total != null) h.total = d.total;
+      if (d.rev_cursor != null) h.revCursor = d.rev_cursor;
+      batches += 1;
+      if (!d.truncated) break;
+      if (d.rev_cursor == null || d.rev_cursor === snap._revCursor) break;
+    }
+  } catch (e) {
+    if (staleNow()) return;
+    if (e && e.status === 400) { resetHistPage(); return loadHist(true); }
+    return;
+  } finally {
+    if (req === (h.deltaReq || 0)) h.deltaInFlight = false;
+    if (!staleNow() && S.route.view === "arb" && changed) {
+      const anchor = histScrollAnchor();
+      renderArbHistory(); histRestoreScroll(anchor);
+    }
+  }
 }
-function histVerifyBadges(row) {
-  const r = row || {};
-  return `${histBadge(r.identity_verified, "identita overená", "identita neoverená")} ${histBadge(r.publication_verified, "publikované overené", "publikované neoverené")}`;
+// Kompaktná read-only karta jednej historickej/prípadne aktívnej príležitosti.
+// Východiskom je skupinový riadok z GET /api/arb/history, v kompaktnom režime
+// s jedinou (najnovšou) epizódou a súhrnnými first/latest snapshotmi ({event,
+// legs:[{outcome,bookmaker,price,stake}], market, label, live}). € ekonomiku
+// nesie serverom odvodené `economics` ({basis,total_stake,
+// expected_profit_eur,worst_payout,profit_pct,preliminary,guarantee_safe,
+// payout_basis}|null) z reálnej perzistovanej alokácie; karta ju nikdy
+// neodvodzuje z percenta. Technické kódy (end_kind/end_cause/reason/state)
+// sa nevypisujú surové — mapujú sa na slovenské statusy. Žiadne prechody,
+// odkazy ani akčné ovládanie.
+function histLatestEp(g) {
+  const eps = g && Array.isArray(g.episodes) ? g.episodes.filter(Boolean) : [];
+  if (!eps.length) return null;
+  return eps.reduce((best, ep) => {
+    const bt = (best && (best.last_seen ?? best.since ?? best.started)) || 0;
+    const et = ep.last_seen ?? ep.since ?? ep.started ?? 0;
+    return !best || et > bt || (String(et) === String(bt) && (ep.id || 0) > (best.id || 0)) ? ep : best;
+  }, null);
 }
-function histTransitionsHtml(eps) {
-  const trs = (eps && eps.transitions) || [];
-  if (!trs.length) return '<span class="dim">bez zaznamenaných zmien</span>';
-  const kindSk = { appeared: "vznikla", profit_changed: "zmena zisku", revalidated: "revalidácia", invalidated: "zneplatnená", interrupted: "prerušená", state_changed: "zmena stavu", imported: "importovaná" };
-  const snapLegs = (t) => {
-    const snap = t.data || t.snapshot || null;
-    const legs = (snap && Array.isArray(snap.legs)) ? snap.legs : (Array.isArray(t.legs) ? t.legs : []);
-    if (!legs.length) return "";
-    return `<div class="dim mono">${legs.map((l) => `${esc(l.bookmaker || "?")}:${esc(l.outcome || "?")}@${price(l.price)} stake ${fmtMoney(l.stake)}`).join(" · ")}</div>`;
-  };
-  return `<table class="tbl"><tr><th>#</th><th>Kedy</th><th>Zmena</th><th>Stav</th><th class="num">Zisk %</th><th>Overenie</th><th>Dôvod / revalidácia / snapshot</th></tr>` +
-    trs.map((t) => {
-      const rv = t.revalidation || {};
-      const rvIsEst = rv.status === "estimated";
-      const rvTxt = rv.status ? `${rvIsEst ? "estimated (odhad)" : rv.status}${!rvIsEst && rv.confirmed_profit != null ? ` (${fmtN2(rv.confirmed_profit)} %)` : ""}${rvIsEst && rv.estimated_profit != null ? ` (${fmtN2(rv.estimated_profit)} % odhad)` : ""}${rv.completed_at ? ` · ${esc(fmtFull(+rv.completed_at))}` : ""}` : "";
-      return `<tr><td class="mono dim">${esc(t.id ?? "–")}</td><td>${esc(fmtFull(t.at))}</td><td>${esc(kindSk[t.kind] || t.kind || "–")}</td><td>${esc(t.state || "–")}</td><td class="num mono">${fmtN2(t.profit)}</td><td>${histVerifyBadges(t)}</td><td>${esc(t.reason || "")}${rvTxt ? `<div class="dim">${esc(rvTxt)}</div>` : ""}${snapLegs(t)}</td></tr>`;
-    }).join("") + "</table>";
+function histCardData(g) {
+  const row = g || {};
+  const ep = histLatestEp(row);
+  const latest = (ep && ep.latest) || {};
+  const first = (ep && ep.first) || {};
+  // Noha: aktuálny (latest) snapshot; fallback na prvý len keď latest nohy nemá.
+  const legs = Array.isArray(latest.legs) && latest.legs.length ? latest.legs
+    : Array.isArray(first.legs) && first.legs.length ? first.legs
+    : Array.isArray(row.legs) ? row.legs : [];
+  const ev = row.event || latest.event || first.event || ep?.event || {};
+  const home = ev.home ?? row.home ?? "";
+  const away = ev.away ?? row.away ?? "";
+  const league = ev.league ?? row.league ?? "";
+  const sport = ev.sport || row.sport || ep?.sport || latest.sport || first.sport || "";
+  const live = row.live ?? latest.live ?? first.live ?? ep?.live ?? ev.live;
+  const market = row.label || latest.label || first.label || row.market || latest.market || first.market || ep?.market || "";
+  // Status len z kanonických polí servera; surový end_cause/reason sa
+  // nevypisuje. end_kind ∈ {expired,ended,rejected}|null (null pri active/
+  // interrupted); group.state="active" ak má skupina aktívnu epizódu.
+  // Status len z kanonických polí servera; surový end_cause/reason sa
+  // nevypisuje. Historický „aktívny“ nie je dnešná akčná príležitosť —
+  // zelená len pri overenej identite+publikácii, inak neutrálny štítok.
+  const HIST_END_SK = { expired: "Expirované", ended: "Ukončené", rejected: "Zamietnuté" };
+  const endKind = row.end_kind ?? ep?.end_kind ?? null;
+  const statRaw = row.state || ep?.state || null;
+  const identityVerified = row.identity_verified ?? ep?.identity_verified ?? null;
+  const publicationVerified = row.publication_verified ?? ep?.publication_verified ?? null;
+  const histVerified = identityVerified === true && publicationVerified === true;
+  const statusKey = row.active === true || statRaw === "active" ? "active"
+    : statRaw === "interrupted" ? "interrupted"
+    : HIST_END_SK[endKind] ? endKind
+    : statRaw ? "ended" : "unknown";
+  const status = statusKey === "active" ? (histVerified ? "Aktívne (overené)" : "Aktívne (neoverené)")
+    : statusKey === "interrupted" ? "Prerušené"
+    : statusKey === "unknown" ? "Neznámy stav"
+    : HIST_END_SK[statusKey];
+  // Jediný zdroj € aj ROI percenta: server `economics` (epizóda → skupina)
+  // z compact API. Žiadny lokálny alokačný fallback, žiadne percento × suma.
+  // Economics nesie vlastnú sadu nôh; karta ju ukáže len keď presne sedí
+  // s list-nohami (bookmaker+outcome+cena+vklad, 1:1) — inak sa € aj ROI
+  // z ekonomiky vynechajú (ROI ostáva percentuálny zisk riadku).
+  const econRaw = (ep && ep.economics) || row.economics || null;
+  const shownLegs = legs.map((leg) => ({
+    outcome: leg.outcome ?? "",
+    bookmaker: leg.bookmaker ?? "",
+    price: leg.price,
+    stake: numOrNull(leg.stake),
+  }));
+  const econAligned = (() => {
+    if (!econRaw) return false;
+    const el2 = Array.isArray(econRaw.legs) ? econRaw.legs : null;
+    if (!el2 || el2.length !== shownLegs.length) return false;
+    const used = new Set();
+    return shownLegs.every((l) => {
+      const i = el2.findIndex((x, xi) => !used.has(xi) && x
+        && String(x.bookmaker ?? "") === String(l.bookmaker ?? "")
+        && String(x.outcome ?? "") === String(l.outcome ?? "")
+        && numOrNull(x.price) === numOrNull(l.price)
+        && numOrNull(x.stake) === l.stake);
+      if (i < 0) return false;
+      used.add(i);
+      return true;
+    });
+  })();
+  const econ = econAligned ? econRaw : null;
+  const roi = numOrNull(econ && econ.profit_pct) ?? numOrNull(row.profit) ?? numOrNull(ep?.profit);
+  const allStakes = shownLegs.length > 0 && shownLegs.every((l) => l.stake !== null);
+  // Zamietnuté/neoverené detection vklady sa nesčítavajú ako aktuálne €.
+  const qualifyStakes = statusKey === "rejected" || !histVerified;
+  const totalStake = numOrNull(econ && econ.total_stake)
+    ?? (!qualifyStakes && allStakes ? shownLegs.reduce((s, l) => s + l.stake, 0) : null);
+  const expectedProfit = numOrNull(econ && econ.expected_profit_eur);
+  const econPrelim = !!(econ && econ.preliminary === true);
+  const econGuaranteed = !!(econ && econ.guarantee_safe === true && !econPrelim);
+  const whenRaw = row.last_seen ?? ep?.last_seen ?? row.ended_at ?? ep?.ended_at ?? null;
+  const when = (typeof whenRaw === "number" && Number.isFinite(whenRaw) ? whenRaw : null);
+  return { home, away, league, sport, live: live === true || live === 1 || live === "1", market,
+    status, statusKey, roi, legs: shownLegs, totalStake, expectedProfit, econPrelim, econGuaranteed, qualifyStakes, when };
 }
-function histEpisodeHtml(ep) {
-  const first = ep.first || {}, latest = ep.latest || {};
-  const legsOf = (snap) => (snap && Array.isArray(snap.legs) ? snap.legs : []);
-  const legsHtml = (snap, label) => {
-    const legs = legsOf(snap);
-    if (!legs.length) return "";
-    return `<div class="dim" style="margin-top:6px">${label}</div><table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad vtedy</th></tr>` +
-      legs.map((l) => `<tr><td class="mono">${esc(l.outcome || "?")}</td><td>${esc(l.bookmaker || "?")}</td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("") + "</table>";
-  };
-  const stateSk = ep.state === "active" ? "aktívna (vtedy)" : ep.state === "interrupted" ? "prerušená" : "zaniknutá";
-  const trs = ep.transitions || [];
-  const trTotal = ep.transitions_total != null ? ep.transitions_total : (ep.transitions_count != null ? ep.transitions_count : trs.length);
-  const detailBtn = !ep.detail_loaded
-    ? `<div class="feed-foot"><button class="btn" data-histtrans="${esc(ep.id)}" data-cursor="">Načítať detaily (${esc(trs.length)} z ${esc(trTotal)} zmien)</button></div>`
-    : (ep.next_cursor ? `<div class="feed-foot"><button class="btn" data-histtrans="${esc(ep.id)}" data-cursor="${esc(ep.next_cursor)}">Načítať ďalšie zmeny (${esc(trs.length)} z ${esc(trTotal)})</button></div>` : "");
-  return `<div class="hist-ep">
-    <div><b>Epizóda</b> <span class="mono dim">#${esc(ep.id ?? "–")}</span> · ${esc(stateSk)} · ${esc(fmtFull(ep.since ?? ep.started))} → ${ep.ended_at ? esc(fmtFull(ep.ended_at)) : "ešte bežala pri poslednom zápise"} · zisk ${fmtN2(ep.profit ?? latest.profit)} % · najlepší ${fmtN2(ep.best_profit ?? latest.best_profit)} %${ep.origin === "legacy_import" ? ' · <span class="dim">importovaná zo staršej histórie (počiatočný stav je odhad)</span>' : ""}
-    <div style="margin-top:4px">${histVerifyBadges(ep)}</div>
-    ${ep.reason ? `<div class="dim">${esc(ep.reason)}</div>` : ""}</div>
-    ${legsHtml(first, "Prvý zaznamenaný stav (nemenný):")}
-    ${legsHtml(latest, "Posledný zaznamenaný stav:")}
-    <div class="dim" style="margin-top:6px">Zmeny:</div>${histTransitionsHtml(ep)}${detailBtn}
+function histCardHtml(g) {
+  const d = histCardData(g);
+  const title = (d.home || d.away) ? `${esc(d.home || "?")} – ${esc(d.away || "?")}` : "Neznámy zápas";
+  const subParts = [esc(sportName(d.sport))];
+  if (d.league) subParts.push(esc(d.league));
+  if (d.market) subParts.push(`trh <b>${esc(d.market)}</b>`);
+  const sub = subParts.join(" · ");
+  const legRows = d.legs.length
+    ? `<table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th></tr>${d.legs.map((l) =>
+      `<tr><td class="mono">${esc(l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("")}</table>`
+    : '<div class="note">Bez zaznamenaných nôh.</div>';
+  const money = [
+    d.totalStake !== null ? `<span>${d.qualifyStakes ? "vklad spolu (vtedy) " : "vklad spolu "}<b>${fmtMoney(d.totalStake)}</b></span>` : "",
+    d.expectedProfit !== null ? `<span>${d.econPrelim ? "podmienený zisk" : "očakávaný zisk"} <b>${fmtMoney(d.expectedProfit)}</b></span>` : "",
+    d.econGuaranteed ? `<span class="tag ok" title="Všetky stavy kryjú vklad aj minimálny zisk.">kryté</span>`
+      : (d.expectedProfit !== null && d.econPrelim ? `<span class="tag stale" title="Podmienená ekonomika z uložených vkladov/kurzov – bez garancie.">*</span>` : ""),
+  ].filter(Boolean).join("");
+  const statusCls = d.statusKey === "active" && d.status.includes("(overené)") ? "ok"
+    : d.statusKey === "interrupted" ? "warn" : "stale";
+  return `<div class="opp histgroup" data-group-key="${esc((g && (g.group_key || g.key)) || "")}">
+    <div class="opp-h"><span class="pct">${d.roi !== null ? `${fmtN2(d.roi)} %` : "–"}</span>
+      <div style="flex:1;min-width:220px"><div class="t">${d.live ? '<span class="live-b">LIVE</span> ' : ""}${title}</div>
+        <div class="s">${sub}</div></div>
+      <span class="tag ${statusCls}">${esc(d.status)}</span>
+      ${d.when != null ? `<span class="dim">${esc(fmtFull(d.when))}</span>` : ""}
+    </div>
+    ${money ? `<div class="alloc-line">${money}</div>` : ""}
+    <div style="padding:0 14px 10px">${legRows}</div>
   </div>`;
 }
-function renderHist() {
-  const el = $("#histbody"); if (!el) return;
+// Jediný volací tvar: bez argumentov číta S.hist → #histbody (head + karty +
+// Load More data-histmore). Volá ho výhradne loading vrstva.
+function renderArbHistory() {
+  const el = $("#histbody");
+  if (!el) return "";
   const h = S.hist;
-  if (h.loading && !h.groups.length) { el.innerHTML = '<div class="card"><div class="feed-foot">Načítavam históriu…</div></div>'; return; }
-  if (h.err) { el.innerHTML = `<div class="card"><div class="banner bad">${esc(h.err)}</div><p class="note">Server históriu nevrátil – aktívne príležitosti vyššie tým nie sú dotknuté.</p></div>`; return; }
-  if (!h.loaded) { el.innerHTML = '<div class="card note">Históriu načítaj tlačidlom „Načítať históriu“ – filtre ju zúžia na serveri.</div>'; return; }
-  if (!h.groups.length) { el.innerHTML = '<div class="card note">História pre zvolené filtre je prázdna.</div>'; return; }
-  const head = `<p class="note" style="margin:0 0 8px">Zobrazených <b>${h.groups.length}</b>${h.total != null ? ` z ${h.total}` : ""} skupín · epizódy z histórie · len na čítanie${h.truncated ? ' · <span class="warn">zoznam na serveri skrátený</span>' : ""}</p>`;
-  const body = h.groups.map((g) => {
-    const ev = g.event || {};
-    const live = histGroupLive(g);
-    const eps = (g.episodes || []).slice().sort((x, y) => (y.since || 0) - (x.since || 0));
-    const gState = g.active ? "aktívna epizóda" : (g.state === "interrupted" ? "prerušená" : "zaniknutá skupina");
-    return `<div class="opp histgroup">
-      <div class="opp-h"><span class="pct">${fmtN2(g.profit)} %</span>
-        <div style="flex:1;min-width:220px"><div class="t">${live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home || "?")} – ${esc(ev.away || "?")}</div>
-          <div class="s">${esc(sportName(ev.sport || g.sport))} · ${esc(ev.league || "")} · trh <b>${esc(g.label || g.market || "")}</b></div></div>
-        <span class="tag ${g.active ? "ok" : "stale"}">${esc(gState)}</span>
-        <span class="dim">${esc(g.episodes_total ?? g.episode_count ?? eps.length)} epizód${g.transitions_count ? ` · ${g.transitions_count} zmien` : ""}${g.episodes_truncated ? ' · <span class="warn">zobrazených len najnovších</span>' : ""}</span>
-        <span class="note">prvá ${g.first_seen ? esc(fmtFull(g.first_seen)) : "–"} · posledná ${g.last_seen ? esc(fmtFull(g.last_seen)) : "–"}${g.best_profit != null ? ` · najlepší zisk ${fmtN2(g.best_profit)} %` : ""}</span></div>
-      <div style="padding:0 14px 10px">${eps.map(histEpisodeHtml).join("") || '<span class="dim">bez epizód</span>'}
-      ${g.episodes_next_cursor ? `<div class="feed-foot"><button class="btn" data-histepisodes="${esc(g.group_key)}" data-cursor="${esc(g.episodes_next_cursor)}">Načítať staršie epizódy</button></div>` : ""}</div>
-    </div>`;
-  }).join("");
-  const more = h.hasMore ? `<div class="feed-foot"><button class="btn" data-histmore ${h.loading ? "disabled" : ""}>${h.loading ? "Načítavam…" : "Načítať staršie skupiny"}</button></div>` : "";
+  const list = Array.isArray(h.groups) ? h.groups : [];
+  if (h.loading && !list.length) {
+    el.innerHTML = '<div class="card"><div class="feed-foot">Načítavam históriu…</div></div>';
+    return el.innerHTML;
+  }
+  if (h.err) {
+    el.innerHTML = `<div class="card"><div class="banner bad">${esc(h.err)}</div><p class="note">Server históriu nevrátil – aktívne príležitosti vyššie tým nie sú dotknuté.</p></div>`;
+    return el.innerHTML;
+  }
+  if (!h.loaded) {
+    el.innerHTML = '<div class="card note">Históriu načítaj tlačidlom „Načítať históriu“ – filtre ju zúžia na serveri.</div>';
+    return el.innerHTML;
+  }
+  const busy = !!(h.loading || h.loadingMore);
+  const moreErr = h.moreErr ? `<div class="banner bad" style="margin-top:6px">${esc(h.moreErr)}</div>` : "";
+  const more = (h.hasMore || moreErr) ? `<div class="feed-foot">${h.hasMore ? `<button class="btn" data-histmore ${busy ? "disabled" : ""}>${busy ? "Načítavam…" : "Načítať staršie príležitosti"}</button>` : ""}${moreErr}</div>` : "";
+  if (!list.length) {
+    el.innerHTML = more
+      ? `<div class="card note">História pre zvolené filtre je prázdna.</div>` + more
+      : '<div class="card note">História pre zvolené filtre je prázdna.</div>';
+    return el.innerHTML;
+  }
+  const total = h.total != null ? h.total : null;
+  const head = `<p class="note" style="margin:0 0 8px">Zobrazených <b>${list.length}</b>${total != null ? ` z ${total}` : ""} príležitostí · história · len na čítanie${h.truncated ? ' · <span class="warn">zoznam na serveri skrátený</span>' : ""}</p>`;
+  const body = list.map(histCardHtml).join("");
   el.innerHTML = head + `<div style="display:flex;flex-direction:column;gap:10px">${body}</div>` + more;
+  return el.innerHTML;
 }
 
 
