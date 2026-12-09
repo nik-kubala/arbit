@@ -1,71 +1,71 @@
-# Production graph + agent docs — 2026-12-09
+# Produkčný graf + index pre agentov — 9. 12. 2026
 
-Canonical tree: runtime `2abee9d5` + docs-only correction `d28d5c5`
-(merge cf8aed4e inspector-live + 97023a90 automat-last-run; see
-`PRODUCTION_PINS.md`). Read-only evidence: no production operation, no
-bookmaker traffic, no UI change. Existing docs are preserved; this directory
-adds a verified code graph and a linked agent index.
+Kanonický strom: runtime `2abee9d5` + len-dokumentačná korekcia `d28d5c5`
+(merge cf8aed4e inspector-live + 97023a90 automat-last-run; viď
+`PRODUCTION_PINS.md`). Dôkaz len na čítanie: žiadna produkčná operácia,
+žiadna prevádzka u stávkoviek, žiadna zmena UI. Existujúce dokumenty ostávajú
+zachované; tento adresár pridáva overený kódový graf a prepojený index.
 
-## Start here
+## Začni tu
 
-| Need | Read |
+| Čo potrebuješ | Čítaj |
 |---|---|
-| Where things connect / what calls what | `graphify-out/graph.json` (query commands below) |
-| Whole-system map | [architecture.md](architecture.md) |
-| Entry points → runtime processes | [entry-points.md](entry-points.md) |
-| Shared contracts (`surebet-odds/1`, semantics, freshness) | [contracts.md](contracts.md) |
-| Data flow per leg | [flows.md](flows.md) |
-| Persistence / ops / testing | [persistence-operations-testing.md](persistence-operations-testing.md) |
-| Who owns what; production conflicts | [ownership-and-conflicts.md](ownership-and-conflicts.md) |
-| Rebuild + exclusions | [build_graph.py](build_graph.py) + section below |
+| Kde čo súvisí / čo čo volá | `graphify-out/graph.json` (príkazy nižšie) |
+| Mapa celého systému | [architecture.md](architecture.md) |
+| Vstupné body → runtime procesy | [entry-points.md](entry-points.md) |
+| Zdieľané kontrakty (`surebet-odds/1`, sémantika, čerstvosť) | [contracts.md](contracts.md) |
+| Tok dát po nohách | [flows.md](flows.md) |
+| Persistencia / prevádzka / testy | [persistence-operations-testing.md](persistence-operations-testing.md) |
+| Kto čo vlastní; produkčné konflikty | [ownership-and-conflicts.md](ownership-and-conflicts.md) |
+| Prestavba + vylúčenia | [build_graph.py](build_graph.py) + sekcia nižšie |
 
-Deep per-bookmaker evidence stays where it already lives:
+Hlboké dôkazy per stávkovka ostávajú tam, kde už sú:
 `surebet/bookmakers/<key>/{INTEGRATION,COVERAGE,VERIFICATION}.md`,
 `docs/remote-server-deployment.md`, `docs/odds-inspector.md`,
-`docs/ingestion-architecture.md`. This index links to them; it does not
-replace or move them.
+`docs/ingestion-architecture.md`. Tento index na ne odkazuje; nenahrádza ich
+ani nepresúva.
 
-## Graph artifacts (committed)
+## Artefakty grafu (commitované)
 
 ```
 docs/graph-production-20261209/
-├── README.md                     this index
-├── architecture.md               system map
-├── entry-points.md               processes, modules, ports, units
-├── contracts.md                  shared contracts and invariants
-├── flows.md                      prematch/live data flows per leg
+├── README.md                     tento index
+├── architecture.md               mapa systému
+├── entry-points.md               procesy, moduly, porty, unity
+├── contracts.md                  zdieľané kontrakty a invarianty
+├── flows.md                      prematch/live toky dát po nohách
 ├── persistence-operations-testing.md
-├── ownership-and-conflicts.md    owners + PRODUCTION_PINS conflicts
-├── verify_graph.py               offline traversal checks (exit 0/1)
-├── build_graph.py                deterministic rebuild
+├── ownership-and-conflicts.md    vlastníci + konflikty PRODUCTION_PINS
+├── verify_graph.py               offline kontroly traversálov (exit 0/1)
+├── build_graph.py                deterministická prestavba
 └── graphify-out/
-    ├── graph.json                17.8 MB — the graph (15,172 nodes · 48,229 edges)
-    └── GRAPH_REPORT.md           generated audit report (numbers verbatim)
+    ├── graph.json                17,8 MB — graf (15 172 uzlov · 48 229 hrán)
+    └── GRAPH_REPORT.md           generovaný audit report (čísla doslovne)
 ```
 
-`graph.json` is the deliverable. The 33 MB AST cache, analysis sidecars and
-the stale root `graphify-out/` (built from dirty `72cdd8e`) are **not**
-committed. Optional single-file compression: `xz -9 graph.json` ≈ 0.9 MB.
+`graph.json` je dodávaný artefakt. 33 MB AST cache, analysis sidecary
+a zastaraný root `graphify-out/` (postavený zo špinavého `72cdd8e`) **nie sú**
+commitované. Voliteľná kompresia jedného súboru: `xz -9 graph.json` ≈ 0,9 MB.
 
-## Rebuild (sanitized, deterministic, offline)
+## Prestavba (sanitizovaná, deterministická, offline)
 
 ```bash
-# interpreter that owns the `graphify` CLI (0.9.128):
+# interpreter, ktorý vlastní `graphify` CLI (0.9.128):
 PY=$(head -1 "$(which graphify)" | tr -d '#!')
 "$PY" docs/graph-production-20261209/build_graph.py
-# verify traversals:
+# over traversály:
 "$PY" docs/graph-production-20261209/verify_graph.py
 ```
 
-Code-only AST (no LLM, no network, no API keys, token cost 0). Excluded:
-`**/fixtures/**`, `**/testdata/**`, `*.gz`, affiliate zip, `.omp/**`,
-packaged extension copies (`tipsport_feed/`, `bet365/`, `fortuna_feed/`
-`chrome_extension/**`), `tools/bet365-cdp/shots/**`, this docs directory.
-Root `extension/` (live Bet365 extension) and `tools/bet365-cdp` stay in.
-Rebuild needs `force` semantics: the sanitized graph is legitimately smaller
-than the stale root graph, so the script writes with `force=True`.
+Iba AST nad kódom (žiadne LLM, žiadna sieť, žiadny API kľúč, token cost 0).
+Vylúčené: `**/fixtures/**`, `**/testdata/**`, `*.gz`, affiliate zip, `.omp/**`,
+balíkové kópie rozšírení (`tipsport_feed/`, `bet365/`, `fortuna_feed/`
+`chrome_extension/**`), `tools/bet365-cdp/shots/**`, tento docs adresár.
+Root `extension/` (živé rozšírenie Bet365) a `tools/bet365-cdp` ostávajú vnútri.
+Prestavba potrebuje sémantiku `force`: sanitizovaný graf je oprávnene menší
+než zastaraný root graf, preto skript zapisuje s `force=True`.
 
-## Query the graph
+## Dopytovanie grafu
 
 ```bash
 G=docs/graph-production-20261209/graphify-out/graph.json
@@ -77,16 +77,19 @@ graphify outline surebet/bookmakers/fortuna/adapter.py --graph $G
 graphify query "prematch adapters via cdp gateway to ingestion store" --graph $G
 ```
 
-Verified numbers: 15,172 nodes (11,575 code + 3,495 rationale + 102 concept),
-48,229 edges, 513 code files, 334 communities, 91% EXTRACTED / 9% INFERRED.
-Health: 0 missing-endpoint edges; 3,779 dangling-endpoint and 65 self-loop
-edges remain (see Limitations in architecture.md).
+Overené čísla: 15 172 uzlov (11 575 code + 3 495 rationale + 102 concept),
+48 229 hrán, 513 code súborov, 334 komunít, 91 % EXTRACTED / 9 % INFERRED.
+Zdravie: 0 missing-endpoint hrán; ostáva 3 779 dangling-endpoint a 65 self-loop
+hrán (viď Limity v architecture.md).
 
-## The six — wording
+## Formulácia „šesť“
 
-"Six" means **six authorized rate ceilings** 20/20/10/10/10/10
+„Šesť“ znamená **šesť autorizovaných rate stropov** 20/20/10/10/10/10
 (`surebet/source_budgets.json`, `surebet/rate_activation_tests.py:34`):
-Fortuna, Niké, Tipos, SYNOTtip, Stake, Tipsport. It does **not** mean six
-packages: the registry auto-discovers **eight** bookmaker packages
-(incl. DOXXbet, Bet365). Prematch runtime = 5 CDP sites (nike, doxxbet,
-tipsport, synottip, stake) + 2 natives (fortuna, tipos) + chance aux channel.
+Fortuna, Niké, Tipos, SYNOTtip, Stake, Tipsport. **Nie** šesť balíkov:
+register automaticky objaví **osem** balíkov stávkoviek (vrátane DOXXbet,
+Bet365). Šablóna prematch zahŕňa 5 CDP lokalít (nike, doxxbet, tipsport,
+synottip, stake) + 2 natívne (fortuna, tipos) + chance aux kanál — to je
+spôsobilosť kódu/plánu, nie aktívna prevádzka. Zamýšľaná prevádzka je šesť
+zdrojov; po guard STOPe 9. 12. 2026 boli všetky zberové unity zastavené.
+Podrobne: [flows.md](flows.md).

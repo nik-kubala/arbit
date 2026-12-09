@@ -1,86 +1,93 @@
-# Architecture — canonical production tree `d28d5c5` (runtime `2abee9d5`)
+# Architektúra — kanonický produkčný strom `d28d5c5` (runtime `2abee9d5`)
 
-Merge of inspector-live `cf8aed4e` + automat-last-run `97023a90`
-(merge-base `c476e06f`, disjoint files, no synthetic bytes — `PRODUCTION_PINS.md`).
-Correction `d28d5c5` is docs-only (pins wording). Diag88 binds target inactive
-roots (290a769d / e5ae4804) on no import path — proven **not executed**;
-gateway executed bd2dc7ed and automat executed 97023a90. Configured source
-equals last-run effective source for every unit; only ExecStart interpreter
-pins lag. See ownership doc.
+Merge inspector-live `cf8aed4e` + automat-last-run `97023a90`
+(merge-base `c476e06f`, disjunktné súbory, žiadne syntetické bajty —
+`PRODUCTION_PINS.md`). Korekcia `d28d5c5` je len dokumentačná (formulácia
+pins). Bindy diag88 mieria na neaktívne rooty (290a769d / e5ae4804) mimo
+akejkoľvek import cesty — preukázane **nevykonané**; brána vykonala bd2dc7ed
+a automat 97023a90. Konfigurovaný zdroj sa rovná last-run effective zdroju
+pre každú jednotku; meškajú len piny interpretr device ExecStart. Viď
+dokument o vlastníctve.
 
-## System map
+## Mapa systému
 
 ```
-PREMATCH collection (collect all, classify few)
-  natives (own processes, /odds/v1 export)
+PREMATCH zber (zbieraj všetko, klasifikuj málo)
+  natívne (vlastné procesy, export /odds/v1)
     Fortuna   surebet-server-fortuna  :8770  surebet.ingestion serve (BOOKMAKERS=fortuna)
     Tipos     surebet-server-tipos    :8772  surebet.ingestion serve (BOOKMAKERS=tipos)
-  CDP (browser automat → gateway :8780 → /odds/v1)
+  CDP (prehliadačový automat → brána :8780 → /odds/v1)
     automat@prematch  node tools/bet365-cdp/main.mjs (+stake.mjs, tipos.mjs, …)
     gateway           surebet.cdp_gateway serve   KNOWN_SITES=nike,doxxbet,tipsport,synottip,stake
-                      AUX chance.sk → chance channel of tipsport (not a site)
-    Tipsport LIVE     tipsport-receiver :8765 (surebet.tipsport_feed) — disabled at snapshot
+                      AUX chance.sk → chance kanál tipsportu (nie samostatná lokalita)
+    Tipsport LIVE     tipsport-receiver :8765 (surebet.tipsport_feed) — pri snapshot vypnutý
 
-Shared core (one contract, three independent stores)
-  surebet/ingestion/  contract.py surebet-odds/1 · store.OddsStore (continuity)
-                      bridge.py Semantics→markets keys · runtime.IngestProvider
-                      registry.py auto-discovers surebet/bookmakers/*
-  scanner process     OddStore (remote) → bridge.export → matcher.merge_sources
-                      → arbitrage.find_surebets → publication guard → Telegram/panel
-  inspector process   own OddsStore per lane (hub.Lane) → tracker/history SQLite
+Zdieľané jadro (jeden kontrakt, tri nezávislé store)
+  surebet/ingestion/  contract.py surebet-odds/1 · store.OddsStore (kontinuita)
+                      bridge.py Semantics→markets kľúče · runtime.IngestProvider
+                      registry.py auto-objavuje surebet/bookmakers/*
+  scanner proces      OddStore (remote) → bridge.export → matcher.merge_sources
+                      → arbitrage.find_surebets → publikačný guard → Telegram/panel
+  inspector proces    vlastný OddsStore per lane (hub.Lane) → tracker/history SQLite
                       → arb search (arb.py) → SSE UI :8790
-  gateway process     own OddsStore → /odds/v1/{snapshot,changes} for scanner+inspector
+  gateway proces      vlastný OddsStore → /odds/v1/{snapshot,changes} pre scanner+inspector
 
-Matching/arbitrage core
-  surebet/models.py Event/Quote · markets.py key grammar · ingestion/semantics.py SPORTS
+Jadro párovania/arbitráže
+  surebet/models.py Event/Quote · markets.py gramatika kľúčov · ingestion/semantics.py SPORTS
   surebet/matcher.py merge_sources/resolve · arbitrage.py find_surebets/family guard
-  surebet/identity*.py + match_store.py verified identity (no actionable tip without it)
+  surebet/identity*.py + match_store.py overená identita (bez nej žiadny akčný tip)
 ```
 
-Key invariant (AGENTS.md): each process ingests `/odds/v1/changes` into its
-**own** `OddsStore`; a store bug must be checked in gateway, scanner runtime
-and inspector hub — fixing one delta does not fix the other two.
+Šablóna prematch lokalít ≠ aktívna prevádzka: zamýšľaných je šesť zdrojov
+a po guard STOPe 9. 12. 2026 boli všetky zberové procesy zastavené (viď
+flows.md). Mapa vyššie opisuje spôsobilosť kódu, nie živý stav.
 
-## Graph evidence
+Kľúčový invariant (AGENTS.md): každý proces prijíma `/odds/v1/changes` do
+**vlastného** `OddsStore`; chybu store treba skontrolovať v bráne, scanner
+runtime aj inspector hube — oprava jednej delty neopraví ostatné dve.
 
-Built 2026-12-09 from commit `2abee9d5`, code-only AST, 513 code files:
-**15,172 nodes · 48,229 edges · 334 communities** (graph.json:
-`directed:false, multigraph:false`). Extraction 91% EXTRACTED / 9% INFERRED,
+## Dôkazy z grafu
+
+Postavené 9. 12. 2026 z commitu `2abee9d5`, len AST nad kódom, 513 code
+súborov: **15 172 uzlov · 48 229 hrán · 334 komunít** (graph.json:
+`directed:false, multigraph:false`). Extrakcia 91 % EXTRACTED / 9 % INFERRED,
 token cost 0. God nodes: `Event` 454, `Fixture` 276, `OddsStore` 259,
 `Quote` 249, `ArbHistory` 195, `run()` 163, `Health` 159, `MatchStore` 157.
 
-Per-package node counts (source_file prefix):
-fortuna 308/6 files, nike 306/7, tipos 380/6, synottip 395/13, stake 167/5,
+Počty uzlov per balík (prefix source_file):
+fortuna 308/6 súborov, nike 306/7, tipos 380/6, synottip 395/13, stake 167/5,
 tipsport 589/15, doxxbet 117/5, bet365 300/13; ingestion 902, inspector 2277,
 cdp_gateway 339, tools/bet365-cdp 1202, root extension/ 241.
 
-Representative verified traversals (see `verify_graph.py`):
+Reprezentatívne overené traversály (viď `verify_graph.py`):
 `def FortunaAdapter → surebet/bookmakers/fortuna/adapter.py:75`;
 `chain main.main → scan_once → classify_opportunities → find_surebets`;
-`callers merge_sources` (30+ sites incl. fortuna/nike tests);
-`importers surebet/ingestion/store.py` (all adapter test modules + hub_source);
-`explain OddsStore` (259 connections). Import cycles found: 4 (all length 2;
-e.g. `ingestion/coverage ↔ ingestion/store` — known, tolerated).
+`callers merge_sources` (30+ miest vrátane testov fortuna/nike);
+`importers surebet/ingestion/store.py` (všetky test moduly adaptérov + hub_source);
+`explain OddsStore` (259 spojení). Cykly importov: 4 (všetky dĺžky 2;
+napr. `ingestion/coverage ↔ ingestion/store` — známe, tolerované).
 
-## Limitations (read before citing the graph)
+## Limity (čítať pred citovaním grafu)
 
-- **Dynamic dispatch is not an AST edge.** `registry.py` imports adapters by
-  string (`importlib.import_module(f"{PACKAGE}.{mod.name}")`); gateway site
-  routing (`KNOWN_SITES`, `NATIVE`, `AUX`) and `deploy/automat/prematch.json`
-  site lists are strings/constants. "Which sites run under prematch" must be
-  cited from those lines, not from graph paths. `chain FortunaAdapter →
-  OddsStore` correctly returns *no path* (native adapter → store is via the
-  serve/batch contract, not a direct call).
-- **Markdown is not semantically extracted** (code-only build). Per-adapter
-  `INTEGRATION.md`/`COVERAGE.md` routing rationale lives outside the graph.
-- **systemd units are unclassified** by Graphify detect (`.service` ∉ code/doc
-  extensions). ExecStart module entry points are in the graph as `.py`; the
-  unit→module→sites linkage is documented in entry-points.md, not graphed.
-- **Health warnings:** 3,779 dangling-endpoint edges (callees with no node,
-  mostly stdlib/external), 65 self-loops, ~3.7k same-endpoint collapsed
-  edges (undirected storage merges parallel relations). `graph.json` is
-  post-build; raw producer loss is larger. Do not cite edge counts as call
-  counts.
-- **Excluded by design:** fixtures/testdata payloads, packaged extension
-  copies, `.omp` agent scaffolding, shots. Cited fixture evidence stays on
-  disk; the graph proves structure, not recorded prices.
+- **Dynamický dispatch nie je AST hrana.** `registry.py` importuje adaptéry
+  reťazcom (`importlib.import_module(f"{PACKAGE}.{mod.name}")`); smerovanie
+  lokalít brány (`KNOWN_SITES`, `NATIVE`, `AUX`) a zoznamy lokalít
+  `deploy/automat/prematch.json` sú reťazce/konštanty. „Ktoré lokality
+  bežia pod prematch“ treba citovať z týchto riadkov, nie z ciest grafu.
+  `chain FortunaAdapter → OddsStore` správne vracia *žiadnu cestu*
+  (natívny adaptér → store ide cez dávkový kontrakt serve, nie priamym
+  volaním).
+- **Markdown nie je sémanticky extrahovaný** (build len nad kódom).
+  Dôvodové smerovanie per adaptér v `INTEGRATION.md`/`COVERAGE.md` žije
+  mimo grafu.
+- **systemd unity Graphify detect neklasifikuje** (`.service` ∉ prípony
+  code/doc). Vstupné body modulov ExecStart sú v grafe ako `.py`;
+  spojenie unit→modul→lokality dokumentuje entry-points.md, nie graf.
+- **Zdravotné varovania:** 3 779 dangling-endpoint hrán (volaní bez uzla,
+  väčšinou stdlib/externé), 65 self-loopov, ~3,7 tis. same-endpoint
+  collapsed hrán (nepriame uloženie spája paralelné relácie). `graph.json`
+  je post-build; strata producenta v raw extrakcii je väčšia. Nepoužívaj
+  počty hrán ako počty volaní.
+- **Zámerne vylúčené:** payloady fixtures/testdata, balíkové kópie
+  rozšírení, `.omp` agent scaffolding, shots. Citovaný fixture dôkaz ostáva
+  na disku; graf dokazuje štruktúru, nie zaznamenané ceny.
