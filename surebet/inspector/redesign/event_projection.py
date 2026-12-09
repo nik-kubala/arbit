@@ -27,8 +27,13 @@ def _is_num(v: Any) -> bool:
 
 def _looks_sensitive(v: str) -> bool:
     low = v.lower()
-    return bool(v.strip()) and ("://" in v or "cookie" in low or "authorization" in low
-                                or "jsessionid" in low or "bearer " in low)
+    return bool(v.strip()) and ("://" in v or "www." in low or "cookie" in low
+                                or "authorization" in low or "jsessionid" in low
+                                or "sessionid" in low or "session_id" in low
+                                or "bearer " in low or "token=" in low
+                                or "api_key" in low or "apikey" in low
+                                or "password" in low or "passwd" in low
+                                or "secret=" in low)
 
 
 def _str_or_none(v: Any) -> str | None:
@@ -50,7 +55,10 @@ def _bool_or_none(v: Any) -> bool | None:
 
 
 def _str_list(v: Any, cap: int = 40) -> list[str]:
-    return [x for x in v if isinstance(x, str)][:cap] if isinstance(v, list) else []
+    if not isinstance(v, list):
+        return []
+    out = [x for x in (_str_or_none(i) for i in v) if x is not None]
+    return out[:cap]
 
 
 def _envelope(payload: Any, required: tuple[str, ...], path: str) -> dict:
@@ -65,7 +73,9 @@ def _envelope(payload: Any, required: tuple[str, ...], path: str) -> dict:
 def _required_str(payload: dict, key: str, path: str) -> str:
     v = payload.get(key)
     if not isinstance(v, str):
-        raise ValueError(f"{path}: {key!r} musí byť text")
+        raise ValueError(f"{path}: \'{key}\' musí byť text")
+    if _looks_sensitive(v):
+        raise ValueError(f"{path}: \'{key}\' nesmie obsahovať URL ani credential tvar")
     return v
 
 
@@ -83,11 +93,50 @@ def _required_list(payload: dict, key: str, path: str) -> list:
     return v
 
 
+_SAFE_COUNTER_KEYS = frozenset({
+    # report dôvody (bridge.describe / hub fixture+market rejections)
+    "identity_conflict", "live_elsewhere", "withdrawn_in_newer", "stale", "expired",
+    "suspended", "closed", "open", "unclassified", "unsupported", "role_less",
+    "no_semantics", "no_key", "dropped", "sealed", "unknown",
+    # transport / store countery (tracker + OddsStore)
+    "snapshots", "resyncs", "gaps", "deltas", "unreachable", "reachable",
+    "duplicates", "stale_snapshots", "dropped_in_gap", "rejected_batches",
+    "rejected_fixtures", "rejected_markets", "confirmed_unknown",
+    "batch", "fixture", "market", "source", "client",
+    # bridge fixture/market rejection dôvody (ingestion/bridge.py)
+    "invalid_start", "no_engine_markets", "source_unusable", "shadowed",
+    "sport_filtered", "clock_ahead", "combo_only", "no_offered_selection",
+    "no_participants", "no_start", "reschedule_pending", "sport_unmapped",
+    "srl_excluded", "started", "unconfirmed", "duplicate_key",
+    "engine_unsupported", "market_missing", "no_available_stream", "no_stream",
+    "selection_conflict", "semantics_conflict",
+    # store countery navyše
+    "market_confirmed", "market_confirmed_stale", "market_confirmed_unknown",
+    # coverage declared/pending kľúče
+    "sports", "competitions", "fixtures", "live", "markets",
+    "catalogue_entries", "sport_menu_entries", "without_native_pm",
+    # bridge dynamické dôvody fixture_<status> / market_<status>
+    "fixture_closed", "fixture_suspended", "fixture_open",
+    "market_closed", "market_suspended", "market_open",
+})
+
+
 def _counter_dict(v: Any, cap: int = 60) -> dict[str, int]:
     out: dict[str, int] = {}
     if isinstance(v, dict):
         for k, n in v.items():
-            if isinstance(k, str) and isinstance(n, int) and not isinstance(n, bool) and n >= 0:
+            if k in _SAFE_COUNTER_KEYS and isinstance(n, int) and not isinstance(n, bool) and n >= 0:
+                out[k] = n
+                if len(out) >= cap:
+                    break
+    return out
+
+
+def _num_counter_dict(v: Any, cap: int = 60) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(v, dict):
+        for k, n in v.items():
+            if k in _SAFE_COUNTER_KEYS and _is_num(n):
                 out[k] = n
                 if len(out) >= cap:
                     break
@@ -99,8 +148,11 @@ def _counter_dict(v: Any, cap: int = 60) -> dict[str, int]:
 def _semantics(v: Any, depth: int = 0) -> dict | None:
     if not isinstance(v, dict) or depth > 2:
         return None
-    family, way, period, scope = v.get("family"), v.get("way"), v.get("period"), v.get("scope")
-    if not isinstance(family, str) or not isinstance(period, str) or not isinstance(scope, str):
+    family = _str_or_none(v.get("family"))
+    period = _str_or_none(v.get("period"))
+    scope = _str_or_none(v.get("scope"))
+    way = v.get("way")
+    if family is None or period is None or scope is None:
         return None
     if not (isinstance(way, int) and not isinstance(way, bool)):
         return None
@@ -115,8 +167,8 @@ def _semantics(v: Any, depth: int = 0) -> dict | None:
 def _selection_row(s: Any) -> dict | None:
     if not isinstance(s, dict):
         return None
-    sid, name = s.get("id"), s.get("name")
-    if not isinstance(sid, str) or not isinstance(name, str):
+    sid, name = _str_or_none(s.get("id")), _str_or_none(s.get("name"))
+    if sid is None or name is None:
         return None
     move = s.get("move")
     move_out = None
@@ -131,8 +183,8 @@ def _selection_row(s: Any) -> dict | None:
 def _removed_selection_row(s: Any) -> dict | None:
     if not isinstance(s, dict):
         return None
-    sid, name = s.get("id"), s.get("name")
-    if not isinstance(sid, str) or not isinstance(name, str):
+    sid, name = _str_or_none(s.get("id")), _str_or_none(s.get("name"))
+    if sid is None or name is None:
         return None
     return {"id": sid, "name": name, "price": _num_or_none(s.get("price")),
             "removed_at": _num_or_none(s.get("removed_at"))}
@@ -141,8 +193,8 @@ def _removed_selection_row(s: Any) -> dict | None:
 def _market_row(m: Any) -> dict | None:
     if not isinstance(m, dict):
         return None
-    mid, name = m.get("id"), m.get("name")
-    if not isinstance(mid, str) or not isinstance(name, str):
+    mid, name = _str_or_none(m.get("id")), _str_or_none(m.get("name"))
+    if mid is None or name is None:
         return None
     sels = m.get("selections")
     removed = m.get("removed_selections")
@@ -170,25 +222,27 @@ def _status_change(v: Any) -> dict | None:
 def _gone_row(g: Any) -> dict | None:
     if not isinstance(g, dict):
         return None
-    gid, name = g.get("id"), g.get("name")
-    if not isinstance(gid, str) or not isinstance(name, str):
+    gid, name = _str_or_none(g.get("id")), _str_or_none(g.get("name"))
+    if gid is None or name is None:
         return None
     sels = g.get("selections")
     return {"id": gid, "name": name, "type_id": _str_or_none(g.get("type_id")),
             "status": _str_or_none(g.get("status")), "semantics": _semantics(g.get("semantics")),
             "removed_at": _num_or_none(g.get("removed_at")),
-            "selections": [{"id": s.get("id"), "name": s.get("name"),
+            "selections": [{"id": _str_or_none(s.get("id")), "name": _str_or_none(s.get("name")),
                              "price": _num_or_none(s.get("price")), "status": _str_or_none(s.get("status"))}
                             for s in sels if isinstance(s, dict)
-                            and isinstance(s.get("id"), str) and isinstance(s.get("name"), str)]
+                            and _str_or_none(s.get("id")) is not None
+                            and _str_or_none(s.get("name")) is not None]
             if isinstance(sels, list) else []}
 
 
 def _history_row(e: Any) -> dict | None:
     if not isinstance(e, dict):
         return None
-    q, t, k = e.get("q"), e.get("t"), e.get("k")
-    if not (isinstance(q, int) and not isinstance(q, bool)) or not _is_num(t) or not isinstance(k, str):
+    q, t = e.get("q"), e.get("t")
+    k = _str_or_none(e.get("k"))
+    if not (isinstance(q, int) and not isinstance(q, bool)) or not _is_num(t) or k is None:
         return None
     return {"q": q, "t": float(t), "k": k,
             "event": _str_or_none(e.get("e")) or _str_or_none(e.get("f")),
@@ -246,8 +300,8 @@ def _project_event(payload: Any) -> dict:
 def _carrier_row(c: Any) -> dict | None:
     if not isinstance(c, dict):
         return None
-    stream = c.get("stream")
-    if not isinstance(stream, str):
+    stream = _str_or_none(c.get("stream"))
+    if stream is None:
         return None
     return {"stream": stream,
             "available": bool(c.get("available")) if isinstance(c.get("available"), bool) else False,
@@ -262,8 +316,8 @@ def _carrier_row(c: Any) -> dict | None:
 def _res_market_row(m: Any) -> dict | None:
     if not isinstance(m, dict):
         return None
-    mid, name = m.get("id"), m.get("name")
-    if not isinstance(mid, str) or not isinstance(name, str):
+    mid, name = _str_or_none(m.get("id")), _str_or_none(m.get("name"))
+    if mid is None or name is None:
         return None
     sels = m.get("selections")
     return {"id": mid, "name": name, "status": _str_or_none(m.get("status")),
@@ -276,13 +330,12 @@ def _res_market_row(m: Any) -> dict | None:
 def _excluded_row(x: Any) -> dict | None:
     if not isinstance(x, dict):
         return None
-    xid = x.get("id")
-    if not isinstance(xid, str):
+    xid = _str_or_none(x.get("id"))
+    if xid is None:
         return None
-    detail = x.get("detail")
     return {"id": xid, "stream": _str_or_none(x.get("stream")),
             "reason": _str_or_none(x.get("reason")),
-            "detail": detail if isinstance(detail, str) else None,
+            "detail": _str_or_none(x.get("detail")),
             "copies": _str_list(x.get("copies"))}
 
 
@@ -331,7 +384,7 @@ def _diag_source_row(s: Any) -> dict | None:
     if not isinstance(s, dict):
         return None
     source = s.get("source")
-    if not isinstance(source, str) or not source:
+    if not isinstance(source, str) or not source or _looks_sensitive(source):
         return None
     got = s.get("collected") if isinstance(s.get("collected"), dict) else {}
     mk = s.get("markets") if isinstance(s.get("markets"), dict) else {}
@@ -349,29 +402,29 @@ def _diag_source_row(s: Any) -> dict | None:
                       "fixtures": _int_or_none(got.get("fixtures")), "live": _int_or_none(got.get("live")),
                       "markets": _int_or_none(got.get("markets")), "selections": _int_or_none(got.get("selections")),
                       "offered": _int_or_none(got.get("offered"))},
-        "declared": {k: v for k, v in declared.items() if isinstance(k, str) and _is_num(v)} if declared else None,
-        "pending": {k: v for k, v in pending.items() if isinstance(k, str) and _is_num(v)} if pending else None,
+        "declared": _num_counter_dict(declared) if declared else None,
+        "pending": _num_counter_dict(pending) if pending else None,
         "discovery_complete": _bool_or_none(s.get("discovery_complete")),
         "classified_markets": _int_or_none(s.get("classified_markets")),
         "partial_fixtures": _int_or_none(s.get("partial_fixtures")),
         "expired": _int_or_none(s.get("expired")),
         "confirmed_age": {"median": _num_or_none(age.get("median")), "max": _num_or_none(age.get("max"))}
         if age else None,
-        "market_shortfall": [{"fixture": x.get("fixture"), "declared": _int_or_none(x.get("declared")),
+        "market_shortfall": [{"fixture": _str_or_none(x.get("fixture")), "declared": _int_or_none(x.get("declared")),
                                "collected": _int_or_none(x.get("collected"))}
-                              for x in shortfall if isinstance(x, dict) and isinstance(x.get("fixture"), str)][:10]
+                              for x in shortfall if isinstance(x, dict) and _str_or_none(x.get("fixture")) is not None][:10]
         if isinstance(shortfall, list) else [],
         "problems": _str_list(s.get("problems")),
         "rejects": [r for r in (_reject_row(x) for x in s.get("rejects", [])) if r] if isinstance(s.get("rejects"), list) else [],
-        "store": {k: v for k, v in counters.items() if isinstance(k, str) and _is_num(v)},
+        "store": _num_counter_dict(counters),
         "markets": {"stale": _int_or_none(mk.get("stale")), "suspended": _int_or_none(mk.get("suspended")),
                     "closed": _int_or_none(mk.get("closed")), "unclassified": _int_or_none(mk.get("unclassified")),
                     "removed_recent": _int_or_none(mk.get("removed_recent"))},
-        "transport": {k: v for k, v in tr.items() if isinstance(k, str) and _is_num(v)},
+        "transport": _num_counter_dict(tr),
         "duplicate_fixture_count": _int_or_none(s.get("duplicate_fixture_count")),
-        "duplicate_fixtures": [{"key": x.get("key"), "ids": _str_list(x.get("ids"))}
+        "duplicate_fixtures": [{"key": _str_or_none(x.get("key")), "ids": _str_list(x.get("ids"))}
                                 for x in s.get("duplicate_fixtures", []) if isinstance(x, dict)
-                                and isinstance(x.get("key"), str)][:20]
+                                and _str_or_none(x.get("key")) is not None][:20]
         if isinstance(s.get("duplicate_fixtures"), list) else [],
     }
 

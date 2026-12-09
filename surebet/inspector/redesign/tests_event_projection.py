@@ -23,8 +23,8 @@ def _event_payload() -> dict:
         "extra": {"event_url": f"https://bookmaker.example/{SECRET}", "cookie": SECRET},
         "link": {"url": f"https://bookmaker.example/{SECRET}", "kind": "source", "note": SECRET},
         "fixture_rejection": None,
-        "source_state": {"usable": True, "state": "ok", "reasons": [], "deadline": NOW + 60, "session": SECRET},
-        "also_in": ["live"],
+        "source_state": {"usable": True, "state": "ok", "reasons": [f"https://x/{SECRET}", f"Bearer {SECRET}", "ok"], "deadline": NOW + 60, "session": SECRET},
+        "also_in": ["live", f"https://x/{SECRET}"],
         "markets": [{
             "id": "m1", "name": "1X2", "type_id": "t1", "status": "open",
             "semantics": {"family": "h2h", "way": 3, "period": "match", "scope": "regulation",
@@ -52,14 +52,14 @@ def _resolution_payload() -> dict:
         "now": NOW, "bookmaker": "NikeSK", "id": "7", "live": False, "header": "prematch",
         "reason": None, "detail": None, "fixture_rejection": None,
         "carriers": [{"stream": "prematch", "available": True, "why": [], "priority": 1,
-                      "live": False, "confirmed_at": NOW - 3, "complete": True, "markets": 2,
+                      "live": False, "confirmed_at": NOW - 3, "complete": True, "markets": 2, "why": [f"Bearer {SECRET}"],
                       "name": "A – B", "sport": "football", "home": "A", "away": "B",
                       "start": NOW + 60, "token": SECRET}],
         "markets": [{"id": "m1", "name": "1X2", "status": "open", "key": "h2h_3way", "why": None,
                      "detail": None, "stream": "prematch", "copies": ["prematch"], "confirmed_at": NOW - 3,
                      "selections": [{"id": "s1", "name": "A", "role": "home", "price": 1.9,
                                      "status": "open", "offered": True, "extra": {"x": SECRET}}]}],
-        "excluded_markets": [{"id": "m2", "stream": "live", "reason": "stale", "detail": None,
+        "excluded_markets": [{"id": "m2", "stream": "live", "reason": "stale", "detail": f"cookie={SECRET}",
                               "copies": ["live"], "note": SECRET}],
         "raw_dump": {"cookie": SECRET},
     }
@@ -69,19 +69,20 @@ def _diag_payload() -> dict:
     return {
         "now": NOW, "bookmaker": "Tipos", "unexpected": SECRET,
         "sources": [{
-            "source": "prematch", "usable": True, "state": "ok", "reasons": [], "epoch": "e1", "seq": 5,
+            "source": "prematch", "usable": True, "state": "ok", "reasons": [f"Bearer {SECRET}"], "epoch": "e1", "seq": 5,
             "collected": {"sports": 2, "competitions": 3, "fixtures": 10, "live": 1, "markets": 20,
                           "selections": 40, "offered": 38},
             "declared": {"fixtures": 10}, "pending": {}, "discovery_complete": True,
             "classified_markets": 18, "partial_fixtures": 0, "expired": 0,
             "confirmed_age": {"median": 12.5, "max": 40.0},
             "market_shortfall": [{"fixture": "9", "declared": 5, "collected": 3, "dbg": SECRET}],
-            "problems": [], "rejects": [[NOW, "batch", SECRET]],
+            "problems": [f"https://x/{SECRET}"], "rejects": [[NOW, "batch", SECRET]],
             "store": {"gaps": 0, "session": SECRET},
             "markets": {"stale": 0, "suspended": 1, "closed": 2, "unclassified": 2, "removed_recent": 1},
             "transport": {"snapshots": 3, "gaps": 0, "cookie": SECRET},
             "duplicate_fixture_count": 1,
             "duplicate_fixtures": [{"key": "football | a – b | 1700000000.0", "ids": ["9", "10"]}],
+            "store_dyn": {SECRET: 1},
             "by_sport": {"football": {"fixtures": 10, "secret": SECRET}},
             "headers": {"Set-Cookie": SECRET},
         }],
@@ -126,16 +127,21 @@ def run() -> None:
     assert ev["markets"][0]["semantics"]["family"] == "h2h"
     assert "link" not in ev and "extra" not in ev
     assert ev["history"][0]["market_name"] == "1X2"
+    assert ev["source_state"]["reasons"] == ["ok"]
+    assert ev["also_in"] == ["live"]
 
     res = project_event_read("/api/resolution", _resolution_payload())
     assert res["carriers"][0]["stream"] == "prematch"
     assert res["excluded_markets"][0] == {"id": "m2", "stream": "live", "reason": "stale",
                                           "detail": None, "copies": ["live"]}
+    assert res["carriers"][0]["why"] == []
 
     dg = project_event_read("/api/diag", _diag_payload())
     assert dg["sources"][0]["collected"]["fixtures"] == 10
     assert dg["sources"][0]["rejects"] == [[NOW, "batch"]]  # kategória áno, voľný dôvod nie
     assert dg["reports"]["prematch"]["fixture_rejections"] == {"identity_conflict": 1}
+    assert dg["sources"][0]["reasons"] == [] and dg["sources"][0]["problems"] == []
+    assert dg["sources"][0]["store"] == {"gaps": 0}
     assert dg["reports"]["live"] is None
     assert "path" not in json.dumps(dg["resources"])  # history.path (filesystem) sa nepreposiela
 
@@ -155,6 +161,51 @@ def run() -> None:
     p["history"] = [{"q": "nie"}, p["history"][0]]
     out = project_event_read("/api/event", p)
     assert len(out["markets"]) == 1 and len(out["history"]) == 1
+
+    # --- natívne ID s dvojbodkou (nie URL) prejde; envelope s URL id -> ValueError
+    p = _event_payload()
+    p["markets"][0]["selections"][0]["id"] = "sel:42:home"
+    assert project_event_read("/api/event", p)["markets"][0]["selections"][0]["id"] == "sel:42:home"
+    bad = _event_payload(); bad["id"] = f"https://x/{SECRET}"
+    _must_raise(lambda: project_event_read("/api/event", bad))
+
+    # --- reviewer probes: verbatim id/name/k/stream/family so secret tvarom -> riadok von
+    p = _event_payload()
+    p["markets"][0]["id"] = f"https://x/{SECRET}"
+    p["markets"][0]["name"] = f"cookie={SECRET}"
+    p["markets"][0]["selections"][0]["id"] = f"Bearer {SECRET}"
+    p["markets"][0]["semantics"]["family"] = f"www.evil.example/{SECRET}"
+    p["history"] = [{"q": 9, "t": NOW, "k": f"https://x/{SECRET}"}, p["history"][0]]
+    out = project_event_read("/api/event", p)
+    assert SECRET not in json.dumps(out, ensure_ascii=False)
+    assert out["markets"] == []  # market riadok zahodený celý
+    assert len(out["history"]) == 1 and out["history"][0]["q"] == 1
+
+    p = _resolution_payload()
+    p["carriers"][0]["stream"] = f"https://x/{SECRET}"
+    p["excluded_markets"][0]["id"] = f"sessionid={SECRET}"
+    out = project_event_read("/api/resolution", p)
+    assert SECRET not in json.dumps(out, ensure_ascii=False)
+    assert out["carriers"] == [] and out["excluded_markets"] == []
+
+    p = _diag_payload()
+    p["sources"][0]["market_shortfall"] = [{"fixture": f"https://x/{SECRET}", "declared": 5, "collected": 3}]
+    p["sources"][0]["duplicate_fixtures"] = [{"key": f"Bearer {SECRET}", "ids": ["9"]}]
+    out = project_event_read("/api/diag", p)
+    assert SECRET not in json.dumps(out, ensure_ascii=False)
+    assert out["sources"][0]["market_shortfall"] == []
+    assert out["sources"][0]["duplicate_fixtures"] == []
+
+    # --- reálne counter kľúče (bridge dynamika, declared markets) + typy bez float mutácie
+    p = _diag_payload()
+    p["reports"]["prematch"]["fixture_rejections"] = {"fixture_closed": 2, "started": 1, SECRET: 9}
+    p["reports"]["prematch"]["market_rejections"] = {"market_suspended": 3}
+    p["sources"][0]["declared"] = {"markets": 5, "fixtures": 1}
+    out = project_event_read("/api/diag", p)
+    assert out["reports"]["prematch"]["fixture_rejections"] == {"fixture_closed": 2, "started": 1}
+    assert out["reports"]["prematch"]["market_rejections"] == {"market_suspended": 3}
+    assert out["sources"][0]["declared"] == {"markets": 5, "fixtures": 1}
+    assert all(isinstance(v, int) for v in out["sources"][0]["declared"].values())
 
     # --- neplatný envelope -> ValueError
     _must_raise(lambda: project_event_read("/api/event", None))
