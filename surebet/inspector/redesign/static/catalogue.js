@@ -12,10 +12,12 @@ export function cataloguePath(bookmaker) {
 export function catalogueRows(data, search = "") {
   if (!Array.isArray(data?.events)) throw new TypeError("Missing catalogue events");
   const query = search.trim().toLocaleLowerCase("sk");
-  return data.events.filter((row) => row && typeof row.src === "string" && row.src
-    && typeof row.id === "string" && row.id
-    && (!query || [row.name, row.home, row.away, row.comp, row.sport, row.id]
-      .some((value) => typeof value === "string" && value.toLocaleLowerCase("sk").includes(query))));
+  return data.events.filter((row) => {
+    if (typeof row?.src !== "string" || !row.src || typeof row.id !== "string" || !row.id)
+      throw new TypeError("Missing catalogue event identity");
+    return !query || [row.name, row.home, row.away, row.comp, row.sport, row.id]
+      .some((value) => typeof value === "string" && value.toLocaleLowerCase("sk").includes(query));
+  });
 }
 
 export function mountCatalogue(root, { fetchGet = (path) => api.get(path), bookmaker = FEED_BOOKS[0] } = {}) {
