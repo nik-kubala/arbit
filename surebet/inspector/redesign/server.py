@@ -280,6 +280,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return self._json(200, {"mode": mode, "upstream": bool(app.upstream), "logos": app.logos,
                                         "now": now, "version": VERSION, "scenario": app.scenario})
             if app.upstream:
+                if tracker_path(path):
+                    return self._json(403, {"error": "read_only"})
                 if self.path == "/api/app/current" and self.command == "GET":
                     if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
                         return self._json(403, {"error": "origin"})
