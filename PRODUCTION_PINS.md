@@ -77,18 +77,23 @@ package and no .pth/sitecustomize).
    Canonical excludes them as never-executed older code; re-adding them would change behaviour.
 3. **diagnostics/5b0c8dd…/cdp_source.py** (`f117231f…`) = clean 5b0c8dd
    `surebet/bookmakers/tipsport/cdp_source.py`, but **no unit binds it** (grep /etc/systemd empty).
-   Dormant file; canonical uses cf8aed4/97023a90 versions (`e76b5155…` / `15041516…`).
+   Dormant file; canonical (f38b8d7) contains only the 97023a90 version (`15041516…`, 73879 B) —
+   the cf8aed4 version (`e76b5155…`) is superseded in the merge for this path.
 4. **65d0a4ef release dir is surebet/-only** (no REVISION, venv→d92c2319): a partial overlay
    release used only as fortuna's interpreter. Its surebet subtree `dd434358…` exists in exactly
    one commit (65d0a4ef itself). Not a source pin for imports (PYTHONPATH c476e06 wins).
-5. Remote inventory excluded (counted, not hashed): `.omp/**` (66 files/pin), `*.gz` fixtures,
-   `surebet-scanner-affiliate-updated.zip`, venv/, __pycache__. `REVISION`+`pip-freeze.txt` are
-   deploy-generated extras in every release dir (not in git). All inventoried text files of every
-   pin match their git blobs exactly (0 diffs except current/app.js above).
+5. Remote inventory excluded (counted, not hashed): `.omp/**` (18 tracked files/pin),
+   `*.gz` fixtures, `surebet-scanner-affiliate-updated.zip`, venv/, __pycache__ — 66 tracked files
+   per full release are absent from the source manifest (780 tracked cf8aed4 vs 716 inventoried:
+   .omp 18 + *.gz/zip/other-binary ≈48). `REVISION`+`pip-freeze.txt` are deploy-generated extras
+   in every release dir (not in git). All inventoried text files of every pin match their git blobs
+   exactly (0 diffs except current/app.js above).
 
 ## Ancestry (local git, all pins present as commits)
 
-- 53342a86 ≺ d92c2319 ≺ {65d0a4ef, 95ab32cb, 290a769d} ≺ {4d406aaa, e5ae4804} ≺ c476e06f
+- 53342a86 ≺ d92c2319 ≺ {65d0a4ef, 95ab32cb, 290a769d} and d92c2319 ≺ {4d406aaa, e5ae4804}:
+  65d0a4ef/95ab32cb/290a769d are **not** ancestors of 4d406aaa (verified) — three parallel chains
+  (65d0a4ef, 95ab32cb, 290a769d→e5ae4804, plus 4d406aaa) all converge in c476e06f.
 - c476e06f ≺ 28829c39 ≺ cf8aed4e (inspector/scanner line); c476e06f ≺ 22868aed ≺ bd2dc7ed ≺ 97023a90 (automat/gateway line)
 - cf8aed4e × 97023a90 **diverged at c476e06** (merge-base cf8aed4e,97023a90 = c476e06f);
   file sets disjoint (58 vs 24 files) → clean merge. **This is the canonical commit.**
@@ -132,11 +137,12 @@ Full sha256 per pin×path: evidence dir `conflicts.json` (`3e3abe5d…`) + `mani
   (inspector `48575415…` vs scanner `0d43a9c5…` vs gateway/automat/fortuna `9e2441b3…` vs guard `2a3f540e…`
   vs current-clean `9d57cd02…` vs current-actual `d4b2705f…`[18da13ee]),
   surebet/inspector/test_arbview_browser_smoke.py, test_arbview_dom.mjs, tests.py, tests_arb_history.py, tests_arbview.py.
-- **3-way docs**: docs/odds-inspector.md (5 versions), docs/remote-server-deployment.md (4),
+- **3-way docs**: docs/odds-inspector.md (5 versions), docs/remote-server-deployment.md (6 distinct
+  non-null versions across pins; canonical = gateway/automat),
   surebet/bookmaker_config.py + tipos/adapter etc. (guard older), deploy/bin/surebetctl (3).
-- **guard-only older / current-only older**: remaining ~116 files — canonical (=inspector line)
-  differs from guard(d92c2319) and/or current(53342a86) only; e.g. surebet/ingestion/{store,contract,adapter,wire}.py,
-  surebet/identity.py, surebet/inspector/{confidence,quality,rates}.py, tools/bet365-cdp/{cdp,nike,plan,proxy}.mjs …
-  (full list in conflicts.json). No path merged to a version belonging to no pin (merge-tree exit 0, no synthetic bytes).
+- **remaining 133** (=183−22−15−4−9): 66 files where canonical matches every pin except current
+  (current-only older) + 67 files where canonical matches the c476e06-line pins while guard
+  (d92c2319) and/or current (53342a86) are older (50+6+5+5+1 by merged_eq group; full list in
+  conflicts.json). No path merged to a version belonging to no pin (merge-tree exit 0, no synthetic bytes).
 
 No remote writes were made. Recovery (raising MemAvailable ≥8 GiB / removing STOP) is for the operator only.
