@@ -16,6 +16,7 @@ const PAGES = [
   ["stavkovky", "Stávkovky", "ticket"],
   ["kvalita", "Kvalita", "chart"],
   ["diagnostika", "Diagnostika", "search"],
+  ["katalog", "Katalóg zápasov", "search"],
   ["kanal", "Kanál zmien", "chart"],
 ];
 const COL = { fortuna: "var(--c1)", nike: "var(--c2)", tipos: "var(--c3)", synottip: "var(--c4)", stake: "var(--c5)", tipsport: "var(--c6)" };
@@ -532,6 +533,10 @@ export async function mount(root, ctx) {
   }
 
   renderNav();
+  if (ctx.route?.page === "katalog") {
+    const { mountCatalogue } = await import("./catalogue.js");
+    return mountCatalogue(body);
+  }
   if (ctx.route?.page === "kanal") return mountFeedBrowser(body);
   feed = new Feed(() => { if (!unmounted) { renderNav(); renderBody(); } });
   renderBody();

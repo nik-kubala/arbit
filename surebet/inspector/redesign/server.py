@@ -209,7 +209,7 @@ class Upstream:
                 code, body = 502, b'{"error":"upstream_unavailable"}'
             finally:
                 conn.close()
-            if not dynamic:
+            if not dynamic and not path_qs.startswith("/api/tree?"):
                 self.cache[path_qs] = (time.monotonic(), code, body)
             return code, body
 
