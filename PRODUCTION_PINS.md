@@ -1,10 +1,16 @@
 # Production pins — reconciled 2026-12-09 (proxmox2, read-only)
 
 Snapshot: 2026-12-09 ~15:26–15:30 CET. One reusable SSH master, source-only SHA-256 inventory
-(`/tmp/surebet-reconcile-20261209/manifest-remote.tsv`, 7,947 lines), no remote writes, no restart,
+(durable copy: `/Users/nkubala/Projekty/surebet-scanner-evidence/production-reconcile-20261209/`
+`manifest-remote.tsv` sha256 `c023484d…` 7,947 lines, `conflicts.json` `3e3abe5d…`,
+`units-effective.txt` `fe8f76e5…`, `PROVENANCE.md` `300c5f21…`), no remote writes, no restart,
 no new bookmaker traffic. Local dirty root `/Users/nkubala/Projekty/surebet-scanner`
 (`feat/tipsport-dashboard` @72cdd8e) untouched — verify: `git status --porcelain | sha256sum`
 must still be `cf1c03cd0c0754a6a09c6fe9d502675c59db5afab0fcf1e2f287a59b4fb1b67b`.
+Correction (ProdManifestProof): an earlier draft claimed the diag88 binds supplied the executed
+gateway/automat code. Proven false (mount targets are inactive roots, on no import path) —
+downgraded below to UNPROVEN/not-executed everywhere; configured vs last-run wording unified
+(they are equal; only ExecStart interpreter pins lag).
 
 ## STOPPED collection — do not mistake for deployed truth
 
@@ -21,38 +27,40 @@ Only two surebet PIDs remain live after 15:24: inspector + monitor (below).
 | surebet-server-inspector | 1017118 | 2026-12-09 11:10:22 | **cf8aed4e0248** (`PYTHONPATH` + ExecStart agree; `/proc/1017118/environ` confirms) |
 | surebet-server-monitor | 3789084 | 2026-12-03 19:03:12 | **current → 53342a86c523** (`PYTHONPATH=/opt/surebet-server/current`) |
 
-Inspector bind overlay: `99-review-xlsx-084a7e03.conf` binds
-`/opt/surebet-server/overlays/review-xlsx-084a7e03/review_xlsx.py` (sha256 `2f61f788…`, 20214 B)
-over `releases/c476e06…/surebet/review_xlsx.py` — but the *running* cf8aed4 tree already contains
-byte-identical `surebet/review_xlsx.py` (`2f61f788…`; cf8aed4 and 084a7e03 made the identical
-1-line patch vs merge-base fbd41283). Overlay is a no-op for the running inspector; it matters
-only for a reader who resolves the bind target path inside c476e06.
+Inspector bind overlay (configured; inert for the running process): `99-review-xlsx-084a7e03.conf`
+binds `/opt/surebet-server/overlays/review-xlsx-084a7e03/review_xlsx.py` (sha256 `2f61f788…`, 20214 B)
+over `releases/c476e06…/surebet/review_xlsx.py` (inactive root). The running inspector imports
+cf8aed4e's own `surebet/review_xlsx.py` — byte-identical (`2f61f788…`) via the independent identical
+1-line patch vs merge-base fbd41283 (084a7e03 ≡ cf8aed4e for this file). The bind did not supply the
+running file; content no-op either way.
 
 ## Last-run (inactive) — configured ≠ running
 
-All other units: `MainPID=0`, inactive/dead after the 15:24 guard stop. Their "last effective"
-below = the revision that actually executed today (ExecStart timestamp + journal file paths +
-drop-in mtime ≤ start), which for fortuna/tipos/gateway differs from today's configured
-`PYTHONPATH` tail. A restart tomorrow would use the configured column, not last-run.
+All other units: `MainPID=0`, inactive/dead after the 15:24 guard stop. Their "last-run effective
+source" below = source resolved at today's start (`PYTHONPATH`/`WorkingDirectory` + journal paths +
+import resolution). It **equals** today's configured source column for every unit (every tail drop-in
+predates its start; see below) — only the ExecStart *interpreter* pin lags, and those venvs carry no
+surebet package. A restart would reuse the configured column; no pending source change hides in drop-ins.
 
 | unit | last-run start (today) | last-run effective source | configured now (systemd show) | note |
 |---|---|---|---|---|
-| gateway | 06:01:26, pid 525316 | interpreter 290a769d, `PYTHONPATH` **bd2dc7ed**, journal `/…/bd2dc7ed…/cdp_gateway/gateway.py`; **BindReadOnly overlay** diag88 `gateway.py` (`90eb45f8…` = clean 88d970fd file) over the 290a769d copy | PYTHONPATH bd2dc7ed, ExecStart 290a769d | executed gateway.py = diag88 bytes, srcdir bd2dc7ed |
+| gateway | 06:01:26, pid 525316 | interpreter 290a769d, `PYTHONPATH` **bd2dc7ed** → executed **bd2dc7ed** (journal `_PID=525316`: sole executed path `/…/bd2dc7ed…/cdp_gateway/gateway.py`; `__main__.py` relative `from .gateway import`, no sys.path hook/.pth) | PYTHONPATH bd2dc7ed, ExecStart 290a769d | diag88 BindReadOnly → inactive 290a769d path: mounted but **never imported** (UNPROVEN/not-executed; evidence PROVENANCE.md) |
 | scanner | 05:59:54, pid 523714 | **28829c39** (ExecStart+PYTHONPATH+journal agree) | 28829c39 | clean |
 | fortuna | 05:43:16, pid 506644 | interpreter **65d0a4ef** (surebet/-only tree d92c… venv), `PYTHONPATH` **c476e06** | PYTHONPATH c476e06, ExecStart 65d0a4ef | PYTHONPATH wins imports; 65d0 is its own venv, no surebet in site-packages, cwd has no package → executed = c476e06 |
 | tipos | 05:44:23, pid 507307 | interpreter 4d406aaa, `PYTHONPATH` **c476e06** | PYTHONPATH c476e06, ExecStart 4d406aaa | executed = c476e06 |
-| automat@prematch | 06:02:00, pid 526228 | WorkingDirectory/PYTHONPATH **97023a90**; **BindReadOnly overlay** diag88 `tipos.mjs` (`05a0558b…` = clean 88d970fd) over `releases/e5ae4804/…/tipos.mjs` | 97023a90 | executed tipos.mjs = diag88 bytes; rest of tools/ = 97023a90 |
+| automat@prematch | 06:02:00, pid 526228 | WorkingDirectory/PYTHONPATH **97023a90** → executed **97023a90** (`main.mjs:16 from './tipos.mjs'` resolves in WorkingDirectory; journal 4,657 lines, 0 path hits) | 97023a90 | diag88 BindReadOnly → inactive e5ae4804 path: **never imported** (UNPROVEN/not-executed) |
 | browser@prematch | 06:01:59, pid 526079 | **95ab32cb** `deploy/bin/surebet-browser` | 95ab32cb | script is text-only launcher (chromium profile); no extension load for prematch |
 | collection-guard | 05:39:58, pid 505772 | **d92c2319** | d92c2319 | exited 1 at STOP (above) |
 | monitor (running) | 2026-12-03 | current→53342a86 (+1 mutated file, below) | current | — |
 | tipsport-receiver / bet365-receiver | never started today (ExecStart n/a) | — | current→53342a86 | disabled/inactive; ExecCondition pins b15871db only for the config check |
 | automat@bet365, browser@tipsport-live/@bet365, xvfb others | — | — | current | inactive |
 
-Drop-in mtimes confirm no tail drop-in changed after the morning starts except inspector/scanner
-(inspector compact-history 11:09:49 < start 11:10:22; scanner arb-history 05:58:53 < 05:59:54;
-gateway six-prematch 2026-12-08 15:18 < 06:01 start). Configured tail PYTHONPATHs
-(gateway bd2dc7ed, fortuna/tipos c476e06, automat 97023a90) were therefore already in force at
-last-run — ExecStart pins are stale interpreters, not stale code, for fortuna/tipos/gateway.
+Every tail drop-in predates its unit's last start (inspector compact-history 11:09:49 < 11:10:22;
+scanner arb-history 05:58:53 < 05:59:54; gateway six-prematch 2026-12-08 15:18 < 06:01;
+fortuna/tipos six-prematch 2026-12-08 01:03 < starts; automat six-prematch 2026-12-08 19:11 < 06:02).
+Configured column therefore equals last-run effective source for all units; lagging ExecStart pins
+(gateway 290a769d, fortuna 65d0a4ef, tipos 4d406aaa) are interpreter-only (venvs contain no surebet
+package and no .pth/sitecustomize).
 
 ## Anomalies (actual bytes checked)
 
@@ -61,11 +69,12 @@ last-run — ExecStart pins are stale interpreters, not stale code, for fortuna/
    = clean **18da13ee** version. Every other text file matches its commit (cf. inventory diff:
    0 diffs for all pins except this). Monitor/receivers running from current therefore serve the
    18da13ee `app.js` if they read it (monitor does not); do not treat current as clean 53342a86.
-2. **diag88 binds are old code**: `diagnostics/88d970fd…/gateway.py` (`90eb45f8…`) and
-   `tipos.mjs` (`05a0558b…`) are byte-identical to clean commit **88d970fd**. At last-run they
-   masked the 290a769d gateway copy / e5ae4804 tipos.mjs. They do *not* match bd2dc7ed/97023a90.
-   Canonical tree intentionally excludes them (see below) — re-applying production today would
-   need them back deliberately, not by accident.
+2. **diag88 binds are inert old code — proven NOT executed**: `diagnostics/88d970fd…/gateway.py`
+   (`90eb45f8…`) and `tipos.mjs` (`05a0558b…`) are byte-identical to clean commit **88d970fd**, but
+   their mount targets (290a769d gateway copy / e5ae4804 tipos.mjs) sit on no import path: gateway
+   imports relatively from PYTHONPATH bd2dc7ed (journal confirms that exact path) and automat ESM
+   `./tipos.mjs` resolves inside WorkingDirectory 97023a90. Full proof: evidence `PROVENANCE.md`.
+   Canonical excludes them as never-executed older code; re-adding them would change behaviour.
 3. **diagnostics/5b0c8dd…/cdp_source.py** (`f117231f…`) = clean 5b0c8dd
    `surebet/bookmakers/tipsport/cdp_source.py`, but **no unit binds it** (grep /etc/systemd empty).
    Dormant file; canonical uses cf8aed4/97023a90 versions (`e76b5155…` / `15041516…`).
@@ -92,14 +101,15 @@ Branch `reconciliation/production-20261209`, worktree `/tmp/surebet-production-c
 merge(cf8aed4e inspector-live, 97023a90 automat-last-run) → see commit message for hash.
 Rationale: newest running inspector + newest last-run automat/gateway superset
 (bd2dc7ed ⊂ 97023a90); scanner 28829c39 ⊂ cf8aed4e; fortuna/tipos effective c476e06 ⊂ both;
-browser 95ab32cb ⊂ both; guard d92c2319 ⊂ both. Excluded on purpose: diag88 binds,
-5b0c8dd dormant file, current's mutated app.js. Graphify/Opus should read this tree.
+browser 95ab32cb ⊂ both; guard d92c2319 ⊂ both. Excluded on purpose: diag88 binds (inert mounts
+over inactive roots, never executed — not production code), 5b0c8dd dormant file, current's mutated
+app.js. Graphify/Opus should read this tree.
 
 ## Conflicting shared modules (distinct versions kept distinct)
 
 183 paths differ across pins. Effective-source grouping (inspector / gateway / automat /
 scanner / fortuna+tipos-PYTHONPATH / guard / current); canonical (=merged) winner in last column.
-Full sha256 per pin×path: `/tmp/surebet-reconcile-20261209/conflicts.json` + `manifest-remote.tsv`.
+Full sha256 per pin×path: evidence dir `conflicts.json` (`3e3abe5d…`) + `manifest-remote.tsv` (`c023484d…`).
 
 - **canonical = inspector+scanner (cf8aed4/28829c3), gateway+automat older** (22 files):
   deploy/systemd/{inspector,scanner}.service, docs/arb-profile-comparison.md, surebet/arbitrage.py,
