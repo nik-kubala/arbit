@@ -60,14 +60,21 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 from ...ingestion.adapter import BatchBuilder, Item, Same, market_times
-from ...ingestion.contract import Batch, CLOSED, Coverage, Fixture, Health, OPEN, SUSPENDED
+from ...ingestion.contract import (Batch, CLOSED, Coverage, Fixture, Health, OPEN, SUSPENDED,
+                                   market_confirmed_at, market_min_multiple, selection_min_multiple)
+from ...ingestion.bridge import _fixture_reason, _rows as bridge_rows
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from . import INFO, mapping, native_detail
+from .structure_manifest import StructureManifest
 from .hub_source import HEALTH_TTL, PREMATCH_MAX_AGE_SEC
 
 SITE = "tipsport"
 HOSTS = ("tipsport.sk",)
 SOURCE = "prematch-cdp"
+# Opt-in perzistencie štrukturálneho manifestu: brána predáva `state_dir`/`generation` len stránkam
+# s touto vlajkou; bez nej dostáva zdroj presne starý konštruktor a žiadny súbor sa neotvorí.
+PERSIST_STRUCTURE = True
+
 
 ENVELOPE_SCHEMA = "tipsport-cdp-upload/1"
 
@@ -80,6 +87,9 @@ _PRUNE_AGE = 86400.0                        # zápasy so štartom viac než deň
 # Zmena hlavičky bez vplyvu na fázu (názov, súťaž, počet tabuliek…) prestaví zápas najviac raz
 # za minútu: každá prestavba znamená odoslanie celého zápasu, čo pri ~45 tis. trhoch zahltilo bránu.
 _CONTENT_COALESCE_SEC = 60.0
+# Horizont „blížiacej sa expirácie" pre plánovacie počty `dk`: obnova má dobehnúť skôr,
+# než kurz prekročí max_age; nie je to nová platnosť kurzu, len cieľový predstih plánovača.
+_PLAN_LEAD_SEC = 120.0
 _PRICE_FIELDS = ("price", "enabled", "winning", "date_closed")
 _IDENTITY_FIELDS = ("label", "name", "type")
 
@@ -405,12 +415,16 @@ class CaptureSource:
     info = INFO
 
     def __init__(self, clock: Callable[[], float] = time.time,
-                 freshness: PrematchFreshnessPolicy | None = None) -> None:
+                 freshness: PrematchFreshnessPolicy | None = None,
+                 *, state_dir: str | None = None, generation: int | None = None) -> None:
         self._clock = clock
         self._lock = threading.RLock()
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
         self._policy = freshness or DEFAULT_PREMATCH_POLICY
         self._ttl = self._policy.effective_candidate_max_age(PREMATCH_MAX_AGE_SEC)
+        # Hints-only manifest: len scheduling/diagnostika, nikdy emisia/klasifikácia/pečiatky.
+        # Bez state_dir+generation (denied stránky, testy, stará brána) je čisto in-memory.
+        self._manifest = StructureManifest(state_dir, generation)
         self._fixtures: dict[str, dict[str, Any]] = {}   # eid -> interný stav zápasu
         self._accepted = 0
         self._rejected: Counter[str] = Counter()
@@ -500,8 +514,14 @@ class CaptureSource:
             self._fixtures[eid] = state
         return state
 
-    def _apply_meta(self, state: dict, meta: dict, key: float, rank: int) -> None:
+    def _apply_meta(self, state: dict, meta: dict, key: float, rank: int, eid: str = "") -> None:
         """Bohatšia alebo novšia hlavička vyhráva; samotná hlavička nikdy nepotvrdzuje trhy."""
+        # Hlavička bez účastníkov neprebíja ich posledný dôkaz. Detail môže starú identitu odvolať.
+        teams = meta.pop("native_teams", None)
+        if (teams is not None or rank == 3) and (key, rank) >= state.get("teams_key", (-math.inf, 0)):
+            if teams != state.get("native_teams"):
+                state["dirty"] = state["urgent"] = state["content"] = True
+            state["teams_key"], state["native_teams"] = (key, rank), teams
         if state["meta"] is None:
             state["meta"], state["meta_key"], state["meta_rank"] = meta, key, rank
             state["urgent"] = True
@@ -520,10 +540,14 @@ class CaptureSource:
             state["content"] = True
         else:
             return
+        # Stráž identity manifestu: zmenená usporiadaná identita (matchId recycling, zamenení
+        # účastníci) zahodí záznamy zápasu. Neúplná aktuálna identita nič nezahodí ani nepotvrdí.
+        if eid and state["meta"] is not None and self._manifest.identity_status(eid, state["meta"]) == "mismatch":
+            self._manifest.drop_fixture(eid)
         state["dirty"] = True
 
     def _apply_cell(self, state: dict, cell: dict, *, started: float | None, captured: float,
-                    channel: str, view: str | None) -> None:
+                    channel: str, view: str | None, eid: str = "") -> None:
         opp_id = cell["opp_id"]
         # Tombstone: trh vypadol z novšieho autoritatívneho detailu – starší dôkaz ho nesmie vrátiť.
         stone = state["tombstones"].get(cell["event_id"])
@@ -561,6 +585,11 @@ class CaptureSource:
             state["content"] = True     # trh len z pohľadov berie názov a transport z najnovšej bunky
         state["dirty"] = True
         state["urgent"] = state["urgent"] or urgent
+        # Štrukturálna stráž manifestu len pre pohľadové kanály: detail je autorita, ktorá
+        # manifest sama učí (jej bunky nesmú protirečiť učeniu). Stráž nikdy nemení ceny,
+        # štruktúru ani emisiu – len tombstonuje pasívny hint.
+        if eid and channel != _CH_DETAIL:
+            self._manifest.note_cell(eid, cell, key)
 
     # ------------------------------------------------------------------------ detail
     def _detail(self, path: str, eid: str, data: dict, at: float, started: float | None) -> str | None:
@@ -592,6 +621,9 @@ class CaptureSource:
                      "table_id": market.get("table_id"), "box_id": market.get("box_id"),
                      "box_name": market.get("box_name"), "quarter_line": market.get("quarter_line"),
                      "count_active_opp": market.get("count_active_opp"),
+                     "event_stat_id": market.get("event_stat_id"), "event_note_id": market.get("event_note_id"),
+                     "box_name_position": market.get("box_name_position"),
+                     "box_name_visible": market.get("box_name_visible"),
                      "opps": [int(sel["opp_id"]) for sel in market.get("selections") or ()
                               if _num(sel.get("opp_id")) is not None]}
             structure[entry["event_id"]] = entry
@@ -600,20 +632,54 @@ class CaptureSource:
         with self._lock:
             state = self._fx(eid)
             for cell in cells.values():
-                self._apply_cell(state, cell, started=started, captured=at, channel=_CH_DETAIL, view=None)
-            self._apply_meta(state, meta, key, 3)
+                self._apply_cell(state, cell, started=started, captured=at, channel=_CH_DETAIL,
+                                 view=None, eid=eid)
+            self._apply_meta(state, meta, key, 3, eid)
             old_detail = state["detail"]
             if old_detail is None or key >= (old_detail["started"] if old_detail["started"] is not None
                                              else old_detail["captured"]):
+                # Zloženie čerstvého detailu pred union-merge so staršími bunkami: učenie manifestu
+                # smie vidieť len zloženie, ktoré tento detail skutočne dosvedčil.
+                fresh_opps = {event_id: list(entry["opps"]) for event_id, entry in structure.items()}
                 # Autorita rozsahu len pri prísne novšej (alebo prvej) štruktúre. Či už je detail
                 # úplný, alebo nie – jeho bunky sa zlúčili vyššie; tu sa rozhoduje len náhrada rozsahu.
                 self._replace_structure(state, structure, started=started, captured=at,
                                         complete=complete, reason=reason)
+                self._learn_structure(eid, state, meta, fresh_opps, key, complete)
             self._scopes[_CH_DETAIL] = {"op": _CH_DETAIL, "match_id": eid, "at": at}
             # Detail slúži aj aktívnej revalidácii: ide von hneď, aj keď len potvrdil ceny.
             state["dirty"] = state["urgent"] = True
+            # Zápis manifestu len pod zámkom (serializácia číta záznamy, ktoré iné vlákno môže
+            # práve meniť); throttle drží cenu zámku na milisekundách a len raz za okno.
+            self._manifest.flush(now=self._clock())
         self._accepted_at(at)
         return None
+
+    def _learn_structure(self, eid: str, state: dict, meta: dict, fresh_opps: dict,
+                         key: float, complete: bool) -> None:
+        """Učenie manifestu z čerstvo dosvedčeného detailu – len scheduling, nikdy emisia.
+
+        Splnenosť sa číta z dočasného exportu toho istého stavu cez zdieľaný `bridge_rows` –
+        žiadna druhá klasifikácia. Export sa zahodí; oficiálny token/prestavba sa nemení."""
+        if not fresh_opps and not complete:
+            return
+        probe = self._export_fixture(eid, state)
+        if probe is None:
+            return
+        rows_by_event: dict[int, bool] = {}
+        sport_ready = bool(probe.sport and probe.home and probe.away)
+        if sport_ready:
+            for market, key_, why, _detail in bridge_rows(probe):
+                structural = bool(key_ and not why and market.status == OPEN
+                                  and market_min_multiple(market) <= 1
+                                  and any(s.offered and s.role and selection_min_multiple(s) <= 1
+                                          for s in market.selections))
+                try:
+                    rows_by_event[int(market.id)] = structural
+                except ValueError:
+                    continue
+        self._manifest.learn(eid, meta, state["detail"]["structure"], fresh_opps,
+                             rows_by_event, key, complete)
 
     def _replace_structure(self, state: dict, structure: dict, *, started: float | None, captured: float,
                            complete: bool, reason: str | None) -> None:
@@ -686,7 +752,7 @@ class CaptureSource:
                     self._filtered_srl += 1
                     continue
                 state = self._fx(eid)
-                self._apply_meta(state, meta, key, rank)
+                self._apply_meta(state, meta, key, rank, eid)
                 for row in match.get("oppRows") or ():
                     if not isinstance(row, Mapping):
                         continue
@@ -699,7 +765,7 @@ class CaptureSource:
                         if cell is None:
                             continue
                         self._apply_cell(state, cell, started=started, captured=at,
-                                         channel=channel, view=view)
+                                         channel=channel, view=view, eid=eid)
             if scope:
                 # Natívne deklarované počty: matchesTotalCount videných supersportov + stránkovanie.
                 # Čestný denominator pokrytia – nič sa nedopočítava, len čo server sám tvrdí.
@@ -755,6 +821,10 @@ class CaptureSource:
                    "table_id": structured.get("table_id"), "box_id": structured.get("box_id"),
                    "box_name": structured.get("box_name"), "quarter_line": structured.get("quarter_line"),
                    "count_active_opp": structured.get("count_active_opp"),
+                   "event_stat_id": structured.get("event_stat_id"),
+                   "event_note_id": structured.get("event_note_id"),
+                   "box_name_position": structured.get("box_name_position"),
+                   "box_name_visible": structured.get("box_name_visible"),
                    "source": {"endpoint": _CH_DETAIL}}
             return raw, {ev["opp_id"]: ev for ev in cells}
         # Trh známy len z pohľadov: štruktúra = najnovšie dôkazy buniek, nič sa neodhaduje.
@@ -789,10 +859,13 @@ class CaptureSource:
             raws.append(raw)
             evidence[event_id] = cells
         row = dict(meta)
+        detail = state["detail"]
+        if state.get("native_teams") is not None:
+            row["native_teams"] = state["native_teams"]
         row["markets"] = raws
         confirmed = max((ev["started"] if ev["started"] is not None else ev["captured"])
                         for cells in evidence.values() for ev in cells.values()) if evidence else 0.0
-        detail = state["detail"]
+
         # `complete` = úplná štruktúra z autoritatívneho detailu a žiadne čerstvé protirečenie:
         # novšia bunka mimo štruktúry dokazuje, že zoznam trhov nie je (už) úplný.
         contradicted = any(
@@ -909,10 +982,12 @@ class CaptureSource:
             fixture = state["export"]
             if fixture is not None and fixture.start is not None and fixture.start < horizon:
                 del self._fixtures[eid]
+                self._manifest.drop_fixture(eid)       # skončený zápas: hint už nič neplánuje
 
     def collect(self) -> list[Batch]:
         with self._lock:
             now = self._clock()
+            self._manifest.flush(now=now)              # obohatenie/tombstony sa dopíšu len sem
             self._rebuild_due()
             self._prune()
             fixtures = [(eid, state["export"]) for eid, state in self._fixtures.items()]
@@ -951,25 +1026,165 @@ class CaptureSource:
         key = detail["started"] if detail["started"] is not None else detail["captured"]
         return key > now - self._ttl
 
-    def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict[str, list]:
+    def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict:
         """Zápasy bez čerstvej detailnej štruktúry, najskôr začínajúce (tvar číta `tipsport.mjs`).
 
         Bulk ceny poradie nemenia: pohľad obnovuje ceny, nie štruktúru trhov – detail treba bez ohľadu
         na čerstvosť cien. Zápasy v LIVE fáze nepatria do PREMATCH fronty (odoberie ich receiver).
+
+        Navyše fragment `scheduling` pre plánovač zberača (brána ho len ďalej posiela):
+        `rows[fid] = [ek, dk, bk, exp, dd, mk]` – `ek` počet štrukturálne použiteľných trhov (klasifikácia
+        výlučne zdieľaného `bridge_rows` vrátane `duplicate_key`/iných vyradení, žiadna druhá klasifikácia),
+        `dk` z nich počet expirovaných alebo do horizontu `_PLAN_LEAD_SEC`, `bk` koľko z `dk` potvrdzuje
+        výhradne bulk kanál (v2/v3 – cenu vie obnoviť pohľad bez detailu), `exp` epoch najbližšej expirácie
+        použiteľného kľúča, `dd` = `dk - bk` (len detailom obnoviteľné), `mk` = pasívny hint manifestu:
+        počet detailne dosvedčených použiteľných trhov, ktorých witness je novší než posledný detail
+        prečítaný v tomto procese (anti-loop: prvé detailne prečítanie – či už nájde čokoľvek – kľúče
+        miniem; nikdy neovplyvňuje poradie ani `wanted`). `views[matchView] =
+        [v3_bunky, v3_splatné, v2_bunky]` – v3 hodnoty sú zMERANÉ z posledných dôkazov, ktoré skutočne
+        prišli v3 fetchom toho pohľadu; v2 hodnoty sú len dôkaz prítomnosti v riadku zoznamu. Ani jedno
+        sa nikdy nedomýšľa pre pohľad bez pozorovania.
         """
         with self._lock:
             wanted = []
+            rows: dict[str, list] = {}
+            structure_stats: dict[str, dict] = {}
+            view3_cells: Counter[str] = Counter()
+            view3_due: Counter[str] = Counter()
+            view2_cells: Counter[str] = Counter()
             self._rebuild_due()
             for eid, state in self._fixtures.items():
-                if self._detail_fresh(state, now):
-                    continue
                 fixture = state["export"]
-                if fixture is not None and fixture.status == CLOSED:
-                    continue                               # začatý/skônčený: receiverova doména, nie náš plán
-                started = fixture.start if fixture is not None else None
-                wanted.append(((0, started) if started is not None else (1, math.inf), eid))
+                detail = state["detail"]
+                detail_key = (detail["started"] if detail["started"] is not None else detail["captured"]) \
+                    if detail else None
+                # mk = pasívny hint manifestu: koľko detailne dosvedčených použiteľných trhov čaká
+                # na prvé detailne prečítanie v tomto procese. Nikdy neubera z `wanted`, len čísla.
+                mk = self._manifest.missing_keys(eid, state["meta"], detail_key)
+                stats = self._manifest.fixture_stats(eid, state["meta"], detail_key)
+                if stats:
+                    structure_stats[eid] = stats
+                if not self._detail_fresh(state, now):
+                    if fixture is None or fixture.status != CLOSED:
+                        started = fixture.start if fixture is not None else None
+                        wanted.append(((0, started) if started is not None else (1, math.inf), eid))
+                if fixture is None or fixture.live or _fixture_reason(fixture, now):
+                    if mk and fixture is None:
+                        rows[eid] = [0, 0, 0, None, 0, mk]   # zápas bez exportu: prioritný signál prežije
+                    continue
+                elig = self._eligibility(state)
+                if elig is None:
+                    continue                            # bez exportu: splnenosť je neznáma, žiadna fikcia
+                structural = elig["structural"]
+                if not structural:
+                    rows[eid] = [0, 0, 0, None, 0, mk]  # meraná nula: žiadny použiteľný trh
+                    continue
+                entries = self._fixture_scheduling(fixture, state, structural)
+                ek = len(entries)
+                due = 0
+                bulk_due = 0
+                for expiry, bulk, v3_views, v2_views in entries:
+                    is_due = expiry is None or expiry <= now + _PLAN_LEAD_SEC
+                    if is_due:
+                        due += 1
+                        if bulk:
+                            bulk_due += 1
+                    for view, share in v3_views:
+                        view3_cells[view] += share
+                        if is_due:
+                            view3_due[view] += share
+                    for view, share in v2_views:
+                        view2_cells[view] += share
+                expirations = [expiry for expiry, _b, _v3, _v2 in entries if expiry is not None]
+                nearest = round(min(expirations), 1) if expirations else None
+                rows[eid] = [ek, due, bulk_due, nearest, due - bulk_due, mk]
             wanted.sort()
-            return {"wanted": [eid for _, eid in wanted]}
+            # `views`: [v3_bunky, v3_splatné, v2_bunky] – v3 hodnoty sú výnos zMERANÝ zo skutočných
+            # v3 fetchov; v2 hodnoty len svedectvo prítomnosti v riadkoch zoznamu (nikdy výnos v3).
+            names = sorted(set(view3_cells) | set(view2_cells))
+            views_out = {view: [round(view3_cells.get(view, 0.0), 2), round(view3_due.get(view, 0.0), 2),
+                                round(view2_cells.get(view, 0.0), 2)] for view in names}
+            return {"wanted": [eid for _, eid in wanted],
+                    "scheduling": {"rows": rows, "views": views_out},
+                    # Pasívna diagnostika manifestu (usable/recorded/tombstoned/identity): žiadne
+                    # ceny, sémantika ani poradie – len pravdivé počty pre plánovač a operátora.
+                    "structure": structure_stats}
+
+    # ---------------------------------------------------------------- plánovacia splnenosť
+    def _eligibility(self, state: dict) -> dict | None:
+        """Štrukturálna splnenosť trhov zápasu pre plánovanie, kešovaná podľa obsahového tokenu.
+
+        Klasifikácia je výlučne zdieľaný `bridge_rows` – rešpektuje sa celé rozhodnutie vrátane
+        vyradenia `duplicate_key`/`unclassified`/`engine_unsupported` (trh s `why` sa NIKDY neráta
+        ako použiteľný). Keš nesmie obsahovať nič časovo alebo kanálovo premenlivé: len index trhu,
+        `max_age` fallback a frozenset spôsobilých `opp_id` z významu trhu. Potvrdenia, expirácie
+        aj kanálová atribúcia sa čítajú pri každom pláne priamo z aktuálneho stavu buniek – preto
+        zmena kanálu (detail → pohľad) bez zmeny obsahu neurobí keš neplatnou: ona v nej jednoducho nie je.
+        """
+        export = state["export"]
+        if export is None or state["opps"] is None:
+            return None
+        token = state["token"]
+        cache = state.get("elig_cache")
+        if cache is not None and cache[0] is token:
+            return cache[1]
+        structural: list[tuple[int, float, frozenset]] = []
+        if export.sport and export.home and export.away:
+            rows = bridge_rows(export)
+            for idx, (market, key, why, _detail) in enumerate(rows):
+                if not key or why:
+                    continue                            # unclassified / engine_unsupported / duplicate_key
+                if market.status != OPEN or market_min_multiple(market) > 1:
+                    continue
+                qual = frozenset(
+                    int(s.id) for s in market.selections
+                    if s.offered and s.role and selection_min_multiple(s) <= 1)
+                if not qual:
+                    continue
+                structural.append((idx, float(market.max_age or self._ttl), qual))
+        result = {"structural": structural}
+        state["elig_cache"] = (token, result)
+        return result
+
+    def _fixture_scheduling(self, fixture: Fixture, state: dict, structural: list) -> list:
+        """Časovo aktuálne expirácie a MERANÁ kanálová atribúcia použiteľných trhov.
+
+        Pre každý štrukturálne použiteľný trh: (expiry, bulk, v3_views, v2_views) –
+        `bulk` len keď VŠETKY spôsobilé bunky potvrdzuje bulk kanál (v2/v3), `v3_views` pohľady,
+        z ktorých posledný dôkaz prišiel v3 fetchom (meraný výnos toho fatchu), `v2_views` len
+        v2 záznamy (dôkaz prítomnosti zápasu v riadku zoznamu, NIE dôkaz v3 výnosu).
+        """
+        cells = state["cells"]
+        entries = []
+        for idx, max_age, qual in structural:
+            opps = state["opps"][idx] if idx < len(state["opps"]) else ()
+            market = fixture.markets[idx]
+            at, _prov = market_confirmed_at(fixture, market)
+            expiry = (at + (market.max_age or max_age)) if at is not None else None
+            # Trhový timestamp drží minimum VŠETKÝCH buniek vrátane zamknutých. Ak niektorú
+            # zatiaľ priniesol len detail, samotným pohľadom nemožno sľúbiť obnovu celého trhu.
+            bulk = bool(opps) and all(opp in cells and cells[opp]["channel"] in (_CH_V2, _CH_BULK) for opp in opps)
+            hits = []
+            for opp in qual:
+                ev = cells.get(opp)
+                if ev is not None:
+                    hits.append((ev["channel"], ev["view"]))
+                if ev is None or ev["channel"] not in (_CH_V2, _CH_BULK):
+                    bulk = False
+            v3: Counter[str] = Counter()
+            v2: Counter[str] = Counter()
+            for ch, view in hits:
+                if not view:
+                    continue
+                if ch == _CH_BULK:
+                    v3[view] += 1
+                elif ch == _CH_V2:
+                    v2[view] += 1
+            denom = len(qual)
+            entries.append((expiry, bulk,
+                            [(view, count / denom) for view, count in v3.items()],
+                            [(view, count / denom) for view, count in v2.items()]))
+        return entries
 
 
     # ------------------------------------------------------------------------ review a telemetria
@@ -1064,4 +1279,5 @@ class CaptureSource:
                     "market_review": market_review,
                     "market_review_available": callable(helper),
                     "exports": dict(self._exports),
+                    "structure_manifest": self._manifest.stats(),
                     "telemetry": self._telemetry(now)}

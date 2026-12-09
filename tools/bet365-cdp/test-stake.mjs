@@ -930,6 +930,33 @@ const richFixture = (i, markets, opts = {}) => {
   assert.equal(c.pickJob(w.t), null, 'čerstvý turnaj nie je splatný ani pri najvyššej výťažnosti');
 }
 
+// Pri voľnej kapacite opätovne potvrď celú výnosnú stránku, ale nikdy nie na úkor splatného pozadia.
+{
+  const hi = 'soccer|cat/rich', lo = 'soccer|cat/sparse';
+  let rows = [richFixture(1, 200), richFixture(2, 200)];
+  const w = world((q, v) => isPass(q) && rows ? fxPage(v.tournament === 'rich' ? rows : [richFixture(3, 1)]) : null,
+    {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  seed(c, w, [hi, lo]);
+  await c.pass(hi);
+  w.t += 45;
+  assert.equal(c.pickJob(w.t)?.key, lo, 'najprv povinné pokrytie aj za jednu cenu');
+  await c.pass(lo);
+  assert.equal(c.pickJob(w.t, false), null, 'nepridávaj predčasnú prácu do plnej fronty');
+  assert.equal(c.pickJob(w.t)?.key, hi, 'voľnú požiadavku dostane stránka so 400 čerstvo doloženými trhmi');
+  await c.pass(hi);
+  assert.equal(c.pickJob(w.t), null, 'nepotvrdzuj duplicitne práve obnovenú stránku');
+  w.t += 45;
+  rows = null;
+  assert.equal(await c.pass(hi), false);
+  w.t += 6;
+  assert.equal(c.pickJob(w.t), null, 'chyba stránky nepovoľuje ďalší predčasný pokus ani po odstupe');
+  rows = [];
+  await c.pass(hi);
+  w.t += 45;
+  assert.equal(c.pickJob(w.t), null, 'starý inventár po prázdnej stránke nezakladá predčasný prechod');
+}
+
 // --- 42. Fast detail vlastného turnaja: ak je turnaj splatný, jednostránkový a viaczápasový,
 // vyhrá prechod (za cenu jednej požiadavky potvrdí viac trhov); inak detail; verify sa nemení
 {

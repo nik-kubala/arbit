@@ -869,6 +869,32 @@ def test_pending_verify_never_delivered_to_disabled_site() -> None:
             locks.release_all()
 
 
+def test_structure_grant_changes_before_first_sync() -> None:
+    clock = _Clock()
+    module = _fake_module()
+
+    class Remembered(module.CaptureSource):
+        def __init__(self, clock, state_dir=None, generation=None):
+            super().__init__(clock)
+            self.witness = None if state_dir is None else Path(state_dir) / f"witness-{generation}"
+
+    module.CaptureSource = Remembered
+    module.PERSIST_STRUCTURE = True
+    with tempfile.TemporaryDirectory() as tmp:
+        def restart():
+            return Gateway(["fakebook"], tmp, clock=clock, lock_dir="", modules={"fakebook": module})
+
+        old = restart()
+        old.sites["fakebook"].source.witness.touch()
+        new = restart()
+        assert new.sites["fakebook"].source.witness.is_file()
+        old.states.set("fakebook", "disabled", "test", "operator")
+        assert restart().sites["fakebook"].source.witness is None
+        old.states.set("fakebook", "enabled", None, "operator")
+        new.status()
+        assert not new.sites["fakebook"].source.witness.exists()
+
+
 def test_generation_fencing_and_reenable_invalidation() -> None:
     """Generácia rastie len pri prechode do enabled; capture zo zrevokovanej epizódy je stale_generation;
     pre-disable export sa po re-enable neoživí (drop_source) a položka bez generácie je legacy-akceptovaná."""
@@ -2365,6 +2391,7 @@ def run() -> None:
     test_verify_result_after_reenable_denied()
     test_pending_verify_never_delivered_to_disabled_site()
     test_generation_fencing_and_reenable_invalidation()
+    test_structure_grant_changes_before_first_sync()
     test_stake_requires_lease_and_preserves_query_start()
     test_lifecycle_relay_and_no_silent_stop()
     test_claim_generation_cas()

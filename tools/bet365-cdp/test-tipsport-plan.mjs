@@ -241,8 +241,12 @@ zeroV.declare('EMPTY_VIEW', [16], now - 400);
 zeroV.get('EMPTY_VIEW').refreshAt = now - 4000;     // zero kadencia je pomalá: musí byť dávno splatný
 zeroV.get('EMPTY_VIEW').state = 'zero';
 const workZ = planNext({now, matches: mb3, views: zeroV, discovery: {complete: true, finishedAt: now}, plan, cfg: {viewSec: 180}});
-assert.ok(workZ.viewJobs[0].score > workZ.viewJobs[1].score, 'pohľad s reálnym pokrytím overeného zápasu má vyššie skóre');
-assert.ok(workZ.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'pohľad pokrývajúci prekrytý zápas je prvý');
+assert.equal(workZ.viewJobs[0].view, 'EMPTY_VIEW', 'rezerva: nikdy nedokončený deklarovaný pohľad ide prvý raz');
+// po prvej dokončenej odpovedi (aj prázdnej) rezerva zaniká a súťaží len meraná hodnota
+zeroV.get('EMPTY_VIEW').completions = 1;
+const workZ2 = planNext({now, matches: mb3, views: zeroV, discovery: {complete: true, finishedAt: now}, plan, cfg: {viewSec: 180}});
+assert.ok(workZ2.viewJobs[0].score > workZ2.viewJobs[1].score, 'pohľad s reálnym pokrytím overeného zápasu má vyššie skóre');
+assert.ok(workZ2.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'po rezerve pokrývajúci pohľad vyhráva meraným dopytom');
 
 // --- nový zber s veľkým nečítaným zostatkom nesmie vyhladovať zmeškané blízke zápasy (prod 7. 12.: 3–12 h p50 1 809 s) ---
 {

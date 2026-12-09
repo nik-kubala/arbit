@@ -545,12 +545,20 @@ class Gateway:
             mod = (modules or {}).get(name) or importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
             if getattr(mod, "SITE", None) != name:
                 raise SystemExit(f"{name}: balík nemá cdp_source.SITE == {name!r}")
-            src = mod.CaptureSource(clock=clock)
+            src = self._new_source(mod)
             locks.hold(src.info.bookmaker, "prematch", lock_dir)
             self.sites[name] = _Site(name, mod, src)
+            if getattr(mod, "PERSIST_STRUCTURE", False):
+                self.sites[name].gen_seen = self.states.generation(name)
         for host, (aux, parent) in AUX.items():
             if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
+
+    def _new_source(self, mod: ModuleType) -> Any:
+        if getattr(mod, "PERSIST_STRUCTURE", False) and self.states.get(mod.SITE)["state"] == ENABLED:
+            return mod.CaptureSource(clock=self._clock, state_dir=self.states.path.parent,
+                                     generation=self.states.generation(mod.SITE))
+        return mod.CaptureSource(clock=self._clock)
 
     # ------------------------------------------------------------------ stav stránok
 
@@ -581,7 +589,7 @@ class Gateway:
         site.fresh_exp, site.fresh_smax = {}, 0.0      # čerstvosť novej epizódy sa dokazuje znova
         self.store.drop_source(site.source.info.bookmaker, site.module.SOURCE)
         try:
-            site.source = site.module.CaptureSource(clock=self._clock)
+            site.source = self._new_source(site.module)
         except Exception as e:      # konštruktor je triviálny; aj tak fail closed log, nie tiché staré dáta
             log.exception("%s: reinštalácia zdroja po re-enable zlyhala", site.name)
             site.error = f"{type(e).__name__}: {e}"

@@ -15,6 +15,7 @@ import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs'
 import {assertTipsportRoute, gatewayVerification} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {SynottipAuth401} from './synottip-auth401.mjs';
+import {observeSynottipDocument} from './synottip-document.mjs';
 import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
 import {createQueue} from './queue.mjs';
 import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
@@ -199,7 +200,7 @@ const {up, flush} = createQueue({api, now, say, sent: (items, sizeOf, wire, ok) 
   const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
   for (const i of items) {
     const m = METERS.get(markerSite(i.url, i.via));
-    if (m) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
+    if (m && (m.generation === undefined || m.generation === i.generation)) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
   }
 }});
 // Meranie prenosu vlastných kariet (traffic.mjs): jedno počítadlo na stránku, prežije výmenu karty, nový proces = nová epocha.
@@ -207,9 +208,11 @@ const METERS = new Map();
 const ORIGINS = {bet365: 'https://www.bet365.com', nike: NIKE_ORIGIN, doxxbet: DOXX_ORIGIN, fortuna: FORTUNA_ORIGIN, tipsport: TIPSPORT_ORIGIN,
   stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin};
 const BET365_TABS = new Set(['fast', 'lists', 'detail3', 'detail4']);
-async function metered(name, tab) {
+async function metered(name, tab, generation) {
   const site = BET365_TABS.has(name) ? 'bet365' : name;
-  if (!METERS.has(site)) METERS.set(site, createMeter({site, now}));
+  if (!METERS.has(site) || METERS.get(site).generation !== generation) {
+    METERS.set(site, {...createMeter({site, now}), generation});
+  }
   METERS.get(site).attach(tab.s);
   await tab.s.send('Network.enable', NETWORK_PARAMS).catch(() => {});
   return tab;
@@ -217,8 +220,9 @@ async function metered(name, tab) {
 const sendTraffic = () => {
   for (const [site, m] of METERS) if (ORIGINS[site]) {
     if (site === 'nike' && !Number.isSafeInteger(nike.generation)) continue;
+    if (site === 'stake' && (stakeLc.phase !== 'running' || stakeLc.lease()?.serverGen !== m.generation)) continue;
     upload({url: ORIGINS[site] + '/__surebet_traffic', body: null, data: m.snapshot(), captured_at: now(),
-      ...(site === 'nike' ? {generation: nike.generation} : {})});
+      ...(site === 'nike' ? {generation: nike.generation} : site === 'stake' ? {generation: m.generation} : {})});
   }
 };
 const LOG = path.join(DATA, 'visits.log');
@@ -911,10 +915,10 @@ const stakeLc = createStakeLifecycle({
   claimEpisode: stakeEpisodes.claimEpisode,
   revokeEpisode: stakeEpisodes.revokeEpisode,
   forfeitEpisode: stakeEpisodes.forfeitEpisode,
-  makeTab: async (session, proxy) => {
+  makeTab: async (session, proxy, grant) => {
     const tab = new Tab(session);
     await tab.prepare();
-    await metered('stake', tab);
+    await metered('stake', tab, grant);
     return tab;
   },
 });
@@ -1087,6 +1091,8 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       if (off(S.site) || d.paused()) continue;
       // Token relácie stránka pri zakázaných skriptoch sama nezíska – bootstrapuje ho lenive kolektor
       // vlastným fetchom GetLiveInitData (tipos.mjs _bootstrap) v tej istej stránke; žiadne čítanie prevádzky.
+      if (S.site === 'synottip') observeSynottipDocument(tab.s, ledger.mainFrameId, S.origin,
+        row => say('Synottip: main_document ' + JSON.stringify(row)));
       if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) continue;
       await checkLanding(tab, ledger);
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
@@ -1119,7 +1125,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
 const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
-SELF.push(path.join(HERE, 'synottip-auth401.mjs'));
+SELF.push(path.join(HERE, 'synottip-auth401.mjs'), path.join(HERE, 'synottip-document.mjs'));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
 // zmena rozpočtov/povolení v bookmakers.json alebo source_budgets.json teda nabehne bez zásahu človeka.

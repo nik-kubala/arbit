@@ -145,6 +145,7 @@ export class TipsportCollector {
     this.reqs = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', codes: {}};
     this.ops = {discovery: opStat(), view: opStat(), detail: opStat(), verify: opStat()};
+    Object.assign(this.ops.detail, {never_picks: 0, repeat_picks: 0, gap_picks: 0, view_covered_repeats: 0});
     this.srlFiltered = 0;
     this.wrongHost = 0; this.pageFail = 0;
     this.exit = null;
@@ -655,8 +656,14 @@ export class TipsportCollector {
       if (lane === 'view' && viewDue) return await execView(viewDue);
       if (lane === 'detail') {
         if (detailPick) {
-          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, far: detailPick.far});
+          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far, fifo: !!detailPick.fifo});
           if (this.detailHistory.length > 40) this.detailHistory.shift();
+          // Telemetria výberu (nie obsahu odpovede): prvé čítanie vs opakovanie, dôkazná medzera
+          // štruktúry z manifestu a mŕtva práca view-covered opakovaní – produkčne overiteľné čísla.
+          const dt = this.ops.detail;
+          dt[detailPick.never ? 'never_picks' : 'repeat_picks'] = (dt[detailPick.never ? 'never_picks' : 'repeat_picks'] || 0) + 1;
+          if (detailPick.mk > 0) dt.gap_picks = (dt.gap_picks || 0) + 1;
+          if (!detailPick.never && detailPick.viewCovered) dt.view_covered_repeats = (dt.view_covered_repeats || 0) + 1;
           return await this.execute('detail:' + detailPick.id, () => this.runDetail(detailPick.id), {kind: 'detail', fixtureId: detailPick.id});
         }
         if (viewForVerify) { markVerifyView(); return await execView(viewForVerify); }
@@ -742,6 +749,21 @@ export class TipsportCollector {
             age: ago(this.discovery.finishedAt)}},
         views: this.views.summary(n),
         verify: {...this.verifyReg.stats, pending: this.verifyReg.size},
+        // Plánovací signál brány z POSLEDNÉHO známeho plánu (menovatele explicitné): počty zápasov
+        // v riadkoch, súčty použiteľných/splatných kľúčov a pokryté pohľady. Bez fragmentu je signál
+        // neprítomný (`present:false`) – nula sa nikdy nehlási ako meraná hodnota.
+        scheduling: (() => {
+          const pl = this.d.plan && this.d.plan();
+          const sch = pl && pl.scheduling && pl.scheduling.tipsport;
+          if (!sch || typeof sch.rows !== 'object' || !sch.rows) return {present: false};
+          let ek = 0, dk = 0, dd = 0, rows = 0;
+          for (const r of Object.values(sch.rows)) {
+            if (!Array.isArray(r) || r.length < 5) continue;
+            rows++; ek += num(r[0]) || 0; dk += num(r[1]) || 0; dd += num(r[4]) || 0;
+          }
+          return {present: true, age: ago(pl.at), rows, eligible_keys: ek, due_keys: dk, detail_only_due: dd,
+            views_measured: sch.views && typeof sch.views === 'object' ? Object.keys(sch.views).length : 0};
+        })(),
         workload,
         wire_bytes: null,                          // upstream wire bajty tento transport nemeria; len dekódované v ops[].bytes
       }};
