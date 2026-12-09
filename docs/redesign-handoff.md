@@ -18,7 +18,7 @@ Kód: `surebet/inspector/redesign/` (vanilla ES moduly, žiadny build, žiadne C
 |---|---|---|
 | Výpočty vkladov, výplat, ROI | **skutočný** `surebet.arbitrage.allocation_presentation` (mock riadky ním prechádzajú) a JS optimalizátor krížovo overený proti nemu (`tests_redesign.py`) | |
 | Príležitosti (`/api/app/arb`) | **mock** `arb_mock.py` (28 riadkov, 2 aj 3 nohy, rôzne varovania) | tvar riadku = `Lane.view()` z `inspector/arb.py` + polia z tabuľky nižšie |
-| BetTracker + zostatky | **lokálny súborový obchod** `bettracker_store.py` v `--data-dir`; demo záznamy majú `source: "preview-demo"` a UI ich označuje „ukážka“ | atómové zápisy, nikdy nevolá stávkovku |
+| BetTracker + zostatky | `bettracker_store.py` poskytuje transakčný SQLite ledger; demo záznamy majú `source: "preview-demo"` | HTTP zapojenie a výber adresára vlastní integračná vetva. BetTracker nikdy nekontaktuje stávkovku. |
 | „Toto nie je arbitráž“ | lokálny `review.json` v `--data-dir` | skutočný Inspector má `POST /api/arb/incorrect-match` – pozri nižšie |
 | Administrácia | predvolene **mock** `admin_mock.py`; s `--upstream http://127.0.0.1:18790` **len GET** z read-only produkcie (cache 10 s) | overené proti tunelu 127.0.0.1:18790 |
 | Odkazy na stávkovky | `/preview/bookmaker-page?...` (lokálna ukážková stránka) | v produkcii sa ukáže iba `deep_link.event_url`, inak je tlačidlo vypnuté (nič sa nevymýšľa); neoverené príležitosti odkaz nedostanú |
@@ -39,11 +39,11 @@ Každý riadok `Lane.view()` má dnes nohy s `outcome, bookmaker, family, price,
 | `row.checks` | počet kontrol/revalidácií | do „Detaily“ |
 | `row.alternatives[]` | rovnaký trh/výber u iných stávkoviek: `{bookmaker, market_name, selection_name, price, confirmed_age_sec, compatible: bool, reason}` | **jediný skutočne nový a drahý kontrakt** (dopyt do store podľa kanonického trhu/výberu). `compatible` iba z kanonického mapovania (`markets.py`/`ingestion/semantics.py`), vek z `quote_updated_at`; v mocku je náhodná – nie dôkaz |
 | `POST /api/arb/evaluate` (voliteľné) | prepočet vkladov na serveri | UI používa lokálny optimalizátor; engine zostáva jediný zdroj pravdy pre garanciu – pri integrácii rozhodnúť, či ho volať |
-| BetTracker perzistencia | `/api/app/bets`, `/api/app/balances` | preview ich implementuje len lokálne; v produkcii je potrebný zápis do dát Inspectora (bezpečný pre reštarty) |
+| BetTracker perzistencia | `/api/app/bets`, `/api/app/balances` | HTTP integrácia používa lokálny SQLite ledger a vždy číta čerstvú serverovú autoritu pri prvom pridaní. |
 | Výsledky zápasov | žiadny spoľahlivý zdroj v repozitári | vyhodnotenie je **vždy ručné** s potvrdením, nič sa nehádže automaticky |
 | „Toto nie je arbitráž“ | použiť existujúci `POST /api/arb/incorrect-match {key, reason, author, report_id, attempt_id, episode_since}` | preview posiela rovnaký tvar aj s dôkazom (snapshot riadku); príležitosť sa ukončí, pravidlá sa nemenia, nič sa nemaže |
 
-Ochrany, ktoré UI zachováva (a ktoré preview server vynucuje aj pri priamom POST – `POST /api/app/bets` odmietne `identity_verified != true` (`not_actionable`) a `zisk ≤ 0` (`not_profitable`)): neoverená zhoda / nezhodné vyhodnotenie / neaktuálny kurz nikdy nevytvoria „použiteľnú“ príležitosť – predbežné sumy sa ukážu v neutrálnej (oranžovej) farbe s označením „Predbežné“ (nie „Zaručené“) a „Pridať do BetTrackera“ je vypnuté; odkaz na stávkovku sa berie výhradne z `deep_link.event_url` (nikdy zo staršieho `event_link`, ktorý produkcia pri neakčných riadkoch ponecháva); záporné ROI po zaokrúhlení sa nikdy neoznačí ako arbitráž; riadky s `settlement_status != compatible` majú varovanie.
+Ochrany: predbežná zhoda, nezlučiteľné vyhodnotenie ani neaktuálny kurz nesmú zapnúť „Pridať do BetTrackera“. Ledger podmienky overuje nezávisle od klienta. Odkaz na stávkovku sa berie výhradne z `deep_link.event_url`; staré `event_link` sa nepoužíva ako náhrada.
 
 ## Optimalizátor vkladov (`static/optimizer.js`)
 
@@ -81,10 +81,20 @@ Zastavenie: `Ctrl-C` (alebo `pkill -f surebet.inspector.redesign`). Porty 18790 
 
 Prefix `surebet/inspector/redesign/` je pod povoleným koreňom `surebet/` (`web.py` `UPDATE_ALLOWED_TOP`). Pri integrácii: Inspector servuje `static/` namiesto starého frontendu, `/api/app/arb` nahradí priamy `Lane.view()` s doplnenými poľami vyššie, BetTracker obchod sa presunie do perzistentných dát Inspectora. Frontend neobsahuje logiku konkrétnej stávkovky okrem farieb/názvov v `core.js` `BOOKS`.
 
+### BetTracker: kontrakt ledgeru a návrat
+
+- `BetStore(path, now=time.time, *, resolve=None, legacy_path=None, demo=False)`. Osobný a demo súbor musia mať rozličné cesty; databáza kontroluje režim pri otvorení. `seed_demo()` zapisuje len do prázdnej demo databázy.
+- `resolve(key, original_first_seen, now)` dodá jediný aktuálny riadok z **necacheovaného** serverového finálneho snapshotu. Chýbajúci/odvolaný/neskorý riadok → `422 not_actionable`. Identita tiketu je finálny `key` + pôvodný `first_seen` bez zaokrúhľovania. Ledger kontroluje čas po načítaní aj pred rezerváciou; Scanner a ledger nezdieľajú transakciu.
+- Klient posiela zobrazený `opportunity` vrátane `raw.legs` s presnými natívnymi identitami, kurzmi a poradím. Ide len o očakávania. Ledger archivuje serverový snapshot, nie klientsky. Výplatu pre zadané vklady určí existujúci `allocation_presentation`; potrebuje explicitný serverový `canonical_market` (nie preložený `market`, kľúč príležitosti ani Scanner `basis`). Podporuje iba dokázaný `market_outcomes` s garantovaným ziskom aspoň 0,01 €. Iný model → `422 unsupported_payout_basis`.
+- `add_bet(payload)` vracia `(bet, created)`. `client_request_id` identifikuje obsah celej požiadavky: rovnaký kľúč a rovnaké dáta vrátia pôvodný tiket v jeho aktuálnom stave bez čítania Scannera a bez nového účtovného pohybu; odlišný obsah → `409 idempotency_conflict`. Staré importované kľúče bez pôvodného obsahu nemožno bezpečne zopakovať; klient načíta históriu, nezakladá náhradný tiket. Osobný shortfall → `422 insufficient_balance` s `shortfalls`; prečerpanie je len demo.
+- Ručné vyhodnotenie vyžaduje `confirmed: true` a výsledky všetkých nôh v poradí tiketu. `won` použije uloženú výplatu; môže dostať explicitnú skutočnú hrubú sumu v `actual_payout_eur`. `lost` = 0 €; `void`/`refunded` = vklad. Explicitné sumy musia byť presné nezáporné eurocenty, rozporná suma odmietne celú dávku. Účtovný záznam zachová `payout_eur` a `actual_payout_eur` osobitne, `actual_payout_manual` odlíši ručný vstup. Opakovanie rovnakých efektívnych výsledkov a výplat nič znova nepripíše. Zrušenie čakajúceho tiketu iba uvoľní rezerváciu.
+- **Migrácia:** zastaviť starý JSON writer. Zálohovať pôvodný `tracker.json` a zvoliť režim databázy. Integračný proces jednorazovo otvorí nový `BetStore(..., legacy_path=...)`; import zostatkov, tiketov, pohybov a identifikátora `tracker-json-v0` s SHA-256 prebehne v jednej transakcii. Overiť zostatky, všetky čakajúce rezervácie a históriu. Zdrojový JSON sa nemení; zlyhaný import možno zopakovať po oprave príčiny, úspešný import s tým istým zdrojom nič nepridá. Nikdy nespúšťať starý a nový writer súčasne.
+- **Rollback:** vypnúť BetTracker/router a ponechať SQLite aj zálohy. Obnovenie modulu nad tou istou DB zachová nové zápisy. Historický JSON je stav pred migráciou, **nie bezstratový rollback po nových stávkach alebo zmenách zostatku**. Na návrat po zápisoch treba overený spätný export; tento ledger ho nerobí. Zálohovať cez SQLite backup API alebo kópiou DB pri zastavenom writeri.
+
 ## Známe limity (preview)
 
 - Skutočné logá stávkoviek v repozitári nie sú; štítky sú text vo farbách značky. Treba dodať licencované SVG/PNG (`static/logos/<kľúč>.svg`).
-- Zaokrúhlenie výplat v JS (`Math.round`) sa môže od `allocation_presentation` (Python `round`, half-even) a od `Decimal` v `bettracker_store.py` líšiť o 1 cent presne na polcentoch (napr. kurz 1,05 × 2,50 €). Znamienko zisku sa v kontrolnom skene nikdy neprehodilo; pri integrácii sjednotiť na jednu implementáciu (alebo volať engine cez `POST /api/arb/evaluate`).
+- Náhľad JS môže zaokrúhliť polcent inak než `allocation_presentation` (Python `round`). Evidencia používa výhradne serverový výpočet výplaty; klientsky prepočet je audit, nie autorita.
 - Poll príležitostí prepočíta návrhy vkladov pri zmene kurzov, ale zadané vklady používateľa nemení.
 - `GET /__preview/scenario` je len vývojová pomôcka preview (mení stav bez Origin kontroly) – do produkcie nepatrí.
 - Relácie ARCH (01a24330…) a Matcher (01a25006…) neboli pri odovzdaní dostupné cez `write agent://…` („is not running“); odovzdanie je preto tento dokument + vetva.

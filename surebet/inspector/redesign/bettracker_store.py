@@ -1,21 +1,23 @@
 """BetTracker: perzistentné úložisko stávok a ručných zostatkov (preview server).
 
-Účtovníctvo: pending záznam rezervuje vklady (zostatok klesá o rezerváciu),
-vyhodnotenie pripíše/odpíše skutočný rozdiel a rezerváciu uvoľní, zrušenie
-rezerváciu len uvoľní. Každá zmena sa zapisuje do logu. Zápis je atómový
-(dočasný súbor + os.replace), všetky operácie drží zámok vlákna.
+Účtovné zostatky a pohyby sú v eurocentoch. Rezervácia, tiket aj log
+sa zapisujú v jednej transakcii. Nevytvára ani neposiela skutočné stávky.
 """
 from __future__ import annotations
 
-import copy
+import hashlib
 import json
 import math
-import os
-import threading
+import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+
+from ...arbitrage import allocation_presentation
+from ...models import CONFIRMED
 
 BOOK_KEYS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport")
 
@@ -27,7 +29,7 @@ _BOOK_ALIASES = {
     "stake": "stake",
     "tipsport": "tipsport", "tipsportsk": "tipsport", "tipsportcz": "tipsport",
 }
-_CENT = Decimal("0.01")
+_MAX_EUR = 1_000_000_000
 _RESULTS = ("won", "lost", "void")
 
 
@@ -42,29 +44,67 @@ class BetError(Exception):
         self.extra = extra
 
 
-def _money(value) -> float:
-    """Zaokrúhlenie na centy (half-up, bez plávajúcich chýb pri súčtoch)."""
-    return float(Decimal(str(value)).quantize(_CENT, rounding=ROUND_HALF_UP))
+def _cents(value) -> int:
+    if not _is_num(value) or abs(value) > _MAX_EUR:
+        raise _invalid("Neplatná suma v EUR")
+    return int((Decimal(str(value)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _eur(cents: int) -> float:
+    return cents / 100
+
+
+def _exact_cents(value) -> int:
+    cents = _cents(value)
+    if cents < 0 or Decimal(str(value)) != Decimal(cents).scaleb(-2):
+        raise _invalid("Suma musí byť nezáporná a uvedená v celých eurocentoch")
+    return cents
 
 
 def _is_num(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _start_at(value):
+    if _is_num(value):
+        return value
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.utcoffset() is not None:
+                return dt.timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return None
 
 
 def _invalid(message: str) -> BetError:
     return BetError("invalid_payload", 422, message)
 
 
-def calc_market_outcomes(stakes_eur, prices) -> dict:
-    """Model market_outcomes: výplata nohy = stake × kurz (centy), najhoršia výplata − vklad."""
-    stakes = [_money(s) for s in stakes_eur]
-    payouts = [_money(s * p) for s, p in zip(stakes, prices)]
-    total = _money(sum(stakes))
-    worst = _money(min(payouts)) if payouts else 0.0
-    profit = _money(worst - total)
-    roi = round(profit / total * 100, 4) if total > 0 else 0.0
-    return {"basis": "market_outcomes", "payouts_eur": payouts, "total_eur": total,
-            "worst_eur": worst, "profit_eur": profit, "roi_pct": roi}
+def _json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _adjusted_calc(row: dict, stakes: list[int]) -> dict:
+    event = row.get("event") or row
+    market = row.get("canonical_market")
+    if not isinstance(market, str) or not market:
+        raise BetError("unsupported_payout_basis", 422, "Chýba serverom preukázaný kľúč trhu")
+    legs = [{**leg, "stake": _eur(stake)} for leg, stake in zip(row["legs"], stakes)]
+    allocation = allocation_presentation(
+        legs, total_stake=None, market=market, sport=event["sport"],
+        settlement=row["settlement"], klass=row["klass"],
+    )
+    if allocation["payout_basis"] != "market_outcomes":
+        raise BetError("unsupported_payout_basis", 422, "Výplatný model príležitosti nie je preukázaný alebo podporovaný")
+    if not allocation["guarantee_safe"]:
+        raise BetError("not_profitable", 422, "Pri týchto sumách nie je zaručený zisk aspoň jeden cent")
+    total = sum(stakes)
+    return {"basis": allocation["payout_basis"],
+            "payouts_eur": [leg["payout"] for leg in allocation["legs"]],
+            "total_eur": _eur(total), "worst_eur": allocation["worst_payout"],
+            "profit_eur": allocation["profit_eur"], "roi_pct": allocation["profit_pct"]}
 
 
 def _book_of(leg: dict):
@@ -95,297 +135,401 @@ def _check_ui_calc(ui, calc: dict) -> None:
     exceeds("roi_pct", calc["roi_pct"], 0.05)
 
 
+_SCHEMA = (
+    """CREATE TABLE balances (
+        book TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL,
+        reserved_cents INTEGER NOT NULL CHECK (reserved_cents >= 0), updated_at REAL NOT NULL)""",
+    """CREATE TABLE bets (
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+        request_id TEXT, request_hash TEXT, key TEXT NOT NULL, episode REAL,
+        data TEXT NOT NULL)""",
+    "CREATE INDEX bets_request ON bets(request_id)",
+    "CREATE INDEX bets_episode ON bets(key, episode)",
+    """CREATE TABLE ledger_log (
+        seq INTEGER PRIMARY KEY, ts REAL NOT NULL, book TEXT NOT NULL REFERENCES balances(book),
+        kind TEXT NOT NULL, delta_cents INTEGER NOT NULL, reserved_delta_cents INTEGER NOT NULL,
+        balance_after_cents INTEGER NOT NULL, bet_id TEXT, note TEXT)""",
+    "CREATE TABLE migrations (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL)",
+)
+_MIGRATION = "tracker-json-v0"
+_NATIVE_FIELDS = ("source", "fixture", "market_id", "selection_id", "trace")
+_APPLICATION_ID = {False: 0x42545452, True: 0x4254444D}  # BTTR / BTDM
+
+
 class BetStore:
-    """Súborové úložisko: zostatky, záznamy stávok a log zmien."""
+    """SQLite ledger. `resolve` číta necacheovaný finálny snapshot, nie históriu."""
 
-    def __init__(self, path, now=time.time):
+    def __init__(self, path, now=time.time, *, resolve=None, legacy_path=None, demo=False):
         self._path = Path(path)
+        if self._path.suffix == ".json":
+            raise ValueError("SQLite BetTrackera nesmie používať cestu pôvodného JSON")
+        legacy = Path(legacy_path) if legacy_path is not None else None
+        if legacy is not None and self._path.exists() and self._path.samefile(legacy):
+            raise ValueError("Zdrojový JSON a cieľová SQLite databáza musia byť odlišné súbory")
         self._now = now
-        self._lock = threading.RLock()
-        self._balances = {
-            key: {"balance_eur": 0.0, "reserved_eur": 0.0, "available_eur": 0.0,
-                  "updated_at": float(now())}
-            for key in BOOK_KEYS
-        }
-        self._bets: list[dict] = []
-        self._log: list[dict] = []
-        self._load()
-
-    # ------------------------------------------------------------------ perzistencia
-    def _load(self) -> None:
-        if not self._path.exists() or self._path.stat().st_size == 0:
-            return
-        data = json.loads(self._path.read_text(encoding="utf-8"))
-        for key, value in (data.get("balances") or {}).items():
-            if key in self._balances and isinstance(value, dict):
-                bal = dict(value)
-                bal["balance_eur"] = _money(bal.get("balance_eur", 0.0))
-                bal["reserved_eur"] = _money(bal.get("reserved_eur", 0.0))
-                self._balances[key] = bal
-                self._sync(key)
-        self._bets = list(data.get("bets") or [])
-        self._log = list(data.get("log") or [])
-
-    def _save(self) -> None:
+        self._resolve = resolve
+        self._demo = demo
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_name(f"{self._path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-        payload = {"balances": self._balances, "bets": self._bets, "log": self._log}
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self._path)
+        with self._transaction(write=True) as db:
+            version, = db.execute("PRAGMA user_version").fetchone()
+            if version == 0:
+                for sql in _SCHEMA:
+                    db.execute(sql)
+                db.executemany("INSERT INTO balances VALUES (?, 0, 0, ?)",
+                               ((key, now()) for key in BOOK_KEYS))
+                db.execute("PRAGMA user_version = 1")
+                db.execute(f"PRAGMA application_id = {_APPLICATION_ID[demo]}")
+            elif version != 1:
+                raise ValueError(f"Nepodporovaná verzia BetTrackera: {version}")
+            app_id, = db.execute("PRAGMA application_id").fetchone()
+            if app_id != _APPLICATION_ID[demo]:
+                raise ValueError("Demo a osobná databáza BetTrackera sa nesmú zameniť")
+            if legacy is not None:
+                self._import_json(db, legacy)
 
-    def _sync(self, book: str) -> None:
-        bal = self._balances[book]
-        bal["available_eur"] = _money(bal["balance_eur"] - bal["reserved_eur"])
+    @contextmanager
+    def _transaction(self, *, write=False):
+        db = sqlite3.connect(self._path, isolation_level=None, timeout=10)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+        finally:
+            db.close()
 
-    def _log_change(self, kind, book, delta_eur, reserved_delta_eur, bet_id, note, ts) -> None:
-        self._log.append({
-            "ts": float(ts), "book": book, "kind": kind,
-            "delta_eur": _money(delta_eur), "reserved_delta_eur": _money(reserved_delta_eur),
-            "balance_after": self._balances[book]["balance_eur"],
-            "bet_id": bet_id, "note": note,
-        })
+    def _import_json(self, db, path: Path) -> None:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        previous = db.execute("SELECT sha256 FROM migrations WHERE id = ?", (_MIGRATION,)).fetchone()
+        if previous is not None:
+            if previous[0] != digest:
+                raise ValueError("Zdrojový JSON BetTrackera sa po importe zmenil")
+            return
+        if db.execute("SELECT 1 FROM ledger_log UNION ALL SELECT 1 FROM bets LIMIT 1").fetchone():
+            raise ValueError("JSON možno importovať iba do prázdneho BetTrackera")
+        data = json.loads(raw)
+        balances, bets, log = data["balances"], data["bets"], data["log"]
+        if set(balances) != set(BOOK_KEYS) or not isinstance(bets, list) or not isinstance(log, list):
+            raise ValueError("Neplatný formát pôvodného BetTrackera")
+        if not self._demo and any(
+            bet.get("source") == "preview-demo" or (bet["opportunity"].get("raw") or {}).get("mock")
+            for bet in bets
+        ):
+            raise ValueError("Ukážkovú evidenciu možno importovať iba do demo databázy")
+        reserved = dict.fromkeys(BOOK_KEYS, 0)
+        for bet in bets:
+            if bet["status"] not in ("pending", "settled", "cancelled"):
+                raise ValueError("Neznámy stav tiketu v pôvodnom JSON")
+            by_leg = {}
+            for leg in bet["legs"]:
+                book = leg["book"]
+                stake = _exact_cents(leg["stake_eur"])
+                if book not in reserved or stake == 0:
+                    raise ValueError("Neplatný vklad nohy v pôvodnom JSON")
+                by_leg[book] = by_leg.get(book, 0) + stake
+                _exact_cents(leg["payout_eur"])
+                if bet["status"] == "settled":
+                    if leg["result"] not in _RESULTS:
+                        raise ValueError("Neplatný výsledok nohy v pôvodnom JSON")
+                    _exact_cents(leg["actual_payout_eur"])
+            if by_leg != {k: _exact_cents(v) for k, v in bet["reserved"].items()}:
+                raise ValueError("Rezervácia tiketu nezodpovedá vkladom v pôvodnom JSON")
+            if bet["status"] == "pending":
+                for book, stake in by_leg.items():
+                    reserved[book] += stake
+            self._insert_bet(db, bet, None)
+        for book, bal in balances.items():
+            total = _cents(bal["balance_eur"])
+            held = _cents(bal["reserved_eur"])
+            if reserved[book] != held or total - held != _cents(bal["available_eur"]):
+                raise ValueError(f"Nesedia rezervácie v pôvodnom JSON: {book}")
+            db.execute("UPDATE balances SET balance_cents=?, reserved_cents=?, updated_at=? WHERE book=?",
+                       (total, held, bal["updated_at"], book))
+        running = dict.fromkeys(BOOK_KEYS, 0)
+        held_by_log = running.copy()
+        for item in log:
+            book = item["book"]
+            if book not in running:
+                raise ValueError("Neznáma stávkovka v pôvodnom audite")
+            delta = _cents(item["delta_eur"])
+            held_delta = _cents(item["reserved_delta_eur"])
+            running[book] += delta
+            held_by_log[book] += held_delta
+            if running[book] != _cents(item["balance_after"]) or held_by_log[book] < 0:
+                raise ValueError(f"Nesedí pôvodný audit zostatku: {book}")
+            db.execute("""INSERT INTO ledger_log
+                       (ts,book,kind,delta_cents,reserved_delta_cents,balance_after_cents,bet_id,note)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                       (item["ts"], book, item["kind"], delta, held_delta, running[book],
+                        item["bet_id"], item["note"]))
+        if held_by_log != reserved or any(running[b] != _cents(balances[b]["balance_eur"]) for b in BOOK_KEYS):
+            raise ValueError("Saldo pôvodného auditu nesedí so zostatkami")
+        db.execute("INSERT INTO migrations VALUES (?, ?)", (_MIGRATION, digest))
 
-    # ------------------------------------------------------------------ pohľady
+    @staticmethod
+    def _balances_view(db) -> dict:
+        balances = {book: {"balance_eur": _eur(total), "reserved_eur": _eur(held),
+                           "available_eur": _eur(total - held), "updated_at": ts}
+                    for book, total, held, ts in db.execute("SELECT * FROM balances")}
+        log = [{"ts": ts, "book": book, "kind": kind, "delta_eur": _eur(delta),
+                "reserved_delta_eur": _eur(held), "balance_after": _eur(total),
+                "bet_id": bet_id, "note": note}
+               for ts, book, kind, delta, held, total, bet_id, note in db.execute("""
+                   SELECT ts,book,kind,delta_cents,reserved_delta_cents,balance_after_cents,bet_id,note
+                   FROM ledger_log ORDER BY seq DESC""")]
+        return {"balances": balances, "log": log}
+
     def balances(self) -> dict:
-        with self._lock:
-            return {"balances": copy.deepcopy(self._balances),
-                    "log": copy.deepcopy(list(reversed(self._log)))}
+        with self._transaction() as db:
+            return self._balances_view(db)
 
     def snapshot(self) -> dict:
-        with self._lock:
-            view = self.balances()
-            return {"balances": view["balances"], "log": view["log"],
-                    "bets": copy.deepcopy(list(reversed(self._bets)))}
+        with self._transaction() as db:
+            return {**self._balances_view(db),
+                    "bets": [json.loads(data) for data, in db.execute("SELECT data FROM bets ORDER BY seq DESC")]}
 
-    # ------------------------------------------------------------------ zostatky
+    @staticmethod
+    def _post(db, ts, book, kind, delta, reserved_delta, bet_id=None, note=None):
+        db.execute("""UPDATE balances SET balance_cents=balance_cents+?,
+                   reserved_cents=reserved_cents+?, updated_at=? WHERE book=?""",
+                   (delta, reserved_delta, ts, book))
+        db.execute("""INSERT INTO ledger_log
+                   (ts,book,kind,delta_cents,reserved_delta_cents,balance_after_cents,bet_id,note)
+                   SELECT ?,book,?,?,?,balance_cents,?,? FROM balances WHERE book=?""",
+                   (ts, kind, delta, reserved_delta, bet_id, note, book))
+
     def set_available(self, book: str, eur, note=None) -> dict:
-        with self._lock:
-            return self._set_available(book, eur, note, float(self._now()))
+        with self._transaction(write=True) as db:
+            self._set_available(db, book, eur, note, float(self._now()))
+            return self._balances_view(db)
 
-    def _set_available(self, book, eur, note, ts) -> dict:
+    def _set_available(self, db, book, eur, note, ts):
         if book not in BOOK_KEYS:
             raise _invalid(f"Neznáma stávkovka: {book!r}")
-        if not _is_num(eur) or float(eur) < 0:
-            raise _invalid("Dostupný zostatok musí byť nezáporné číslo")
-        bal = self._balances[book]
-        old = bal["balance_eur"]
-        # Používateľ vidí voľné eurá; skutočný zostatok = voľné + rezervované.
-        bal["balance_eur"] = _money(float(eur) + bal["reserved_eur"])
-        bal["updated_at"] = float(ts)
-        self._sync(book)
-        self._log_change("manual", book, bal["balance_eur"] - old, 0.0, None, note, ts)
-        self._save()
-        return self.balances()
+        cents = _exact_cents(eur)
+        if note is not None and not isinstance(note, str):
+            raise _invalid("Poznámka musí byť text")
+        available, = db.execute("SELECT balance_cents-reserved_cents FROM balances WHERE book=?",
+                                (book,)).fetchone()
+        self._post(db, ts, book, "manual", cents - available, 0, note=note)
 
-    # ------------------------------------------------------------------ nové záznamy
+    def _authority(self, expected: dict, key: str, episode) -> dict:
+        row = self._resolve(key, episode, float(self._now())) if self._resolve else None
+        now = float(self._now())
+        not_actionable = BetError("not_actionable", 422, "Aktuálna overená príležitosť nie je dostupná")
+        if not isinstance(row, dict):
+            raise not_actionable
+        event = row.get("event") or row
+        deadline = row.get("expires_at")
+        start = _start_at(event.get("start"))
+        if (row.get("key") != key or row.get("first_seen") != episode
+                or row.get("live") is not False or row.get("identity_verified") is not True
+                or row.get("klass") != CONFIRMED or row.get("settlement") != "verified"
+                or not _is_num(row.get("profit")) or row["profit"] <= 0
+                or not _is_num(deadline) or deadline <= now
+                or start is None or start <= now
+                or not event.get("sport") or not row.get("market")):
+            raise not_actionable
+        legs = row.get("legs")
+        if not isinstance(legs, list) or len(legs) < 2:
+            raise not_actionable
+        raw = expected.get("raw")
+        expected_legs = raw.get("legs") if isinstance(raw, dict) else None
+        visible_legs = expected.get("legs")
+        changed = BetError("opportunity_changed", 409, "Príležitosť sa zmenila. Obnov kurzy a potvrď vklady znova.")
+        if (not isinstance(expected_legs, list) or not isinstance(visible_legs, list)
+                or len(expected_legs) != len(legs) or len(visible_legs) != len(legs)
+                or raw.get("market") != row["market"] or expected.get("market") != row["market"]
+                or _start_at(expected.get("start")) != start):
+            raise changed
+        fields = (*_NATIVE_FIELDS, "bookmaker", "outcome", "price", "market")
+        seen_native = set()
+        for leg, old, visible in zip(legs, expected_legs, visible_legs):
+            if (not isinstance(leg, dict)
+                    or not all(isinstance(leg.get(name), str) and leg[name] for name in _NATIVE_FIELDS)
+                    or leg["trace"] != "|".join(leg[name] for name in ("source", "market_id", "selection_id"))
+                    or not _is_num(leg.get("expires")) or leg["expires"] <= now
+                    or not _is_num(leg.get("updated")) or not 0 < leg["updated"] <= now):
+                raise not_actionable
+            native = tuple(leg[name] for name in _NATIVE_FIELDS)
+            if native in seen_native:
+                raise not_actionable
+            seen_native.add(native)
+            if (not isinstance(old, dict) or not isinstance(visible, dict)
+                    or any(old.get(name) != leg.get(name) for name in fields)
+                    or any(visible.get(name) != leg.get(name) for name in ("bookmaker", "outcome", "price"))):
+                raise changed
+        return row
+
+    @staticmethod
+    def _insert_bet(db, bet, digest):
+        opp = bet["opportunity"]
+        db.execute("INSERT INTO bets (id,request_id,request_hash,key,episode,data) VALUES (?,?,?,?,?,?)",
+                   (bet["id"], bet.get("client_request_id"), digest, opp["key"], opp.get("episode"), _json(bet)))
+
     def add_bet(self, payload):
-        with self._lock:
-            return self._add(payload, source="preview", ts=float(self._now()))
+        with self._transaction(write=True) as db:
+            return self._add(db, payload)
 
-    def _add(self, payload, source: str, ts: float):
+    def _add(self, db, payload, *, demo_row=None, ts=None):
         if not isinstance(payload, dict):
             raise _invalid("Telo požiadavky musí byť objekt")
-        client_request_id = payload.get("client_request_id")
-        if client_request_id is not None and not isinstance(client_request_id, str):
-            raise _invalid("client_request_id musí byť text")
-        if client_request_id:
-            for bet in self._bets:
-                if bet.get("client_request_id") == client_request_id and bet.get("status") != "cancelled":
-                    if [leg["stake_eur"] for leg in bet["legs"]] != [_money(float(x)) if _is_num(x) else x for x in payload.get("stakes_eur") or []]:
-                        raise _invalid("client_request_id už patrí inému záznamu (iné vklady)")
-                    return copy.deepcopy(bet), False
-
-        opportunity = payload.get("opportunity")
-        if not isinstance(opportunity, dict):
+        request_id = payload.get("client_request_id")
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+            raise _invalid("client_request_id musí byť neprázdny text (najviac 256 znakov)")
+        try:
+            digest = hashlib.sha256(_json(payload).encode()).hexdigest()
+        except (ValueError, TypeError, UnicodeError):
+            raise _invalid("Neplatný JSON požiadavky") from None
+        hits = db.execute("SELECT request_hash,data FROM bets WHERE request_id=? LIMIT 2", (request_id,)).fetchall()
+        if hits:
+            if len(hits) != 1 or hits[0][0] != digest:
+                raise BetError("idempotency_conflict", 409, "Tento kľúč už patrí inej alebo historickej požiadavke")
+            return json.loads(hits[0][1]), False
+        if payload.get("currency", "EUR") != "EUR":
+            raise _invalid("BetTracker podporuje iba EUR")
+        if type(payload.get("allow_overdraw", False)) is not bool:
+            raise _invalid("allow_overdraw musí byť pravdivostná hodnota")
+        expected = payload.get("opportunity")
+        if not isinstance(expected, dict):
             raise _invalid("Chýba opportunity")
-        legs_in = opportunity.get("legs")
-        if not isinstance(legs_in, list) or len(legs_in) < 2:
-            raise _invalid("Príležitosť musí mať aspoň 2 nohy")
+        key, episode = expected.get("key"), expected.get("episode")
+        if not isinstance(key, str) or not key or not _is_num(episode) or not 0 < episode < 1e12:
+            raise _invalid("Chýba kľúč alebo pôvodný čas epizódy")
         stakes_in = payload.get("stakes_eur")
-        if not isinstance(stakes_in, list) or len(stakes_in) != len(legs_in):
+        if not isinstance(stakes_in, list) or len(stakes_in) < 2:
+            raise _invalid("Chýbajú vklady nôh")
+        stakes = [_exact_cents(s) for s in stakes_in]
+        if any(s == 0 for s in stakes):
+            raise _invalid("Vklady musia byť kladné")
+        row = demo_row if demo_row is not None else self._authority(expected, key, episode)
+        if len(stakes) != len(row["legs"]):
             raise _invalid("Počet vkladov nezodpovedá počtu nôh")
-        key = opportunity.get("key")
-        if not isinstance(key, str) or not key:
-            raise _invalid("Chýba kľúč príležitosti")
+        for data, in db.execute("SELECT data FROM bets WHERE key=? AND episode=?", (key, episode)):
+            prior = json.loads(data)
+            if prior["status"] != "cancelled":
+                raise BetError("already_tracked", 409, "Táto epizóda už je v BetTrackeri evidovaná", bet=prior)
 
+        needed: dict[str, int] = {}
         legs = []
-        for raw, stake in zip(legs_in, stakes_in):
-            if not isinstance(raw, dict):
-                raise _invalid("Nohy príležitosti musia byť objekty")
+        for raw, stake in zip(row["legs"], stakes):
             book = _book_of(raw)
             if book not in BOOK_KEYS:
                 raise _invalid(f"Neznáma stávkovka v nohe: {raw.get('book')!r}")
             price = raw.get("price")
-            if not _is_num(price) or float(price) <= 1:
+            if not _is_num(price) or price <= 1:
                 raise _invalid("Kurz nohy musí byť číslo väčšie než 1")
-            if not _is_num(stake) or float(stake) <= 0:
-                raise _invalid("Vklad nohy musí byť kladné číslo")
-            stake_eur = _money(float(stake))
-            if stake_eur <= 0:
-                raise _invalid("Vklad nohy musí byť aspoň 0,01 €")
-            price_f = float(price)
-            legs.append({
-                "book": book,
-                "bookmaker": raw.get("bookmaker") or book,
-                "outcome": raw.get("outcome"),
-                "selection_name": raw.get("selection_name"),
-                "market_name": raw.get("market_name"),
-                "event_name": raw.get("event_name")
-                or f"{raw.get('home') or ''} – {raw.get('away') or ''}".strip(" –"),
-                "price": price_f,
-                "stake_eur": stake_eur,
-                "payout_eur": _money(stake_eur * price_f),
-                "result": None,
-                "actual_payout_eur": None,
-            })
-
-        episode = opportunity.get("episode")
-        for bet in self._bets:
-            snap = bet.get("opportunity") or {}
-            if (bet.get("status") != "cancelled" and snap.get("key") == key
-                    and snap.get("episode") == episode):
-                raise BetError("already_tracked", 409,
-                               "Táto príležitosť (epizóda) už je v BetTrackeri evidovaná",
-                               bet=copy.deepcopy(bet))
-
-        calc = calc_market_outcomes([leg["stake_eur"] for leg in legs],
-                                     [leg["price"] for leg in legs])
+            needed[book] = needed.get(book, 0) + stake
+            legs.append({**raw, "book": book, "stake_eur": _eur(stake),
+                         "result": None, "actual_payout_eur": None})
+        calc = _adjusted_calc(row, stakes)
         _check_ui_calc(payload.get("calc"), calc)
-        if opportunity.get("identity_verified") is not True:
-            raise BetError("not_actionable", 422, "Zhoda zápasu nie je overená – do BetTrackera sa nezapisuje")
-        if calc["profit_eur"] <= 0:
-            raise BetError("not_profitable", 422, "Pri týchto sumách nie je zaručený zisk – nejde o arbitráž")
-
-        needed: dict[str, float] = {}
-        for leg in legs:
-            needed[leg["book"]] = _money(needed.get(leg["book"], 0.0) + leg["stake_eur"])
-        if not payload.get("allow_overdraw"):
+        for leg, payout in zip(legs, calc["payouts_eur"]):
+            _cents(payout)  # zaručí účtovateľnú výplatu aj pri budúcom vyhodnotení
+            leg["payout_eur"] = payout
+        if not (self._demo and payload.get("allow_overdraw")):
             shortfalls = []
             for book, need in needed.items():
-                available = self._balances[book]["available_eur"]
-                if need > available + 1e-9:
-                    shortfalls.append({"book": book, "needed_eur": need, "available_eur": available})
+                available, = db.execute("SELECT balance_cents-reserved_cents FROM balances WHERE book=?",
+                                        (book,)).fetchone()
+                if need > available:
+                    shortfalls.append({"book": book, "needed_eur": _eur(need), "available_eur": _eur(available)})
             if shortfalls:
-                raise BetError("insufficient_balance", 422,
-                               "Nedostatočný zostatok u stávkovky", shortfalls=shortfalls)
-
-        bet = {
-            "id": f"bt_{uuid.uuid4().hex[:12]}",
-            "status": "pending",
-            "created_at": float(ts),
-            "settled_at": None,
-            "opportunity": copy.deepcopy(opportunity),
-            "legs": legs,
-            "total_stake_eur": calc["total_eur"],
-            "worst_payout_eur": calc["worst_eur"],
-            "expected_profit_eur": calc["profit_eur"],
-            "expected_roi_pct": calc["roi_pct"],
-            "ui_calc": copy.deepcopy(payload.get("calc")) if isinstance(payload.get("calc"), dict) else None,
-            "actual_profit_eur": None,
-            "result": None,
-            "client_request_id": client_request_id,
-            "reserved": dict(needed),
-            "source": source,
-        }
+                raise BetError("insufficient_balance", 422, "Nedostatočný zostatok u stávkovky", shortfalls=shortfalls)
+        ts = float(self._now()) if ts is None else ts
+        if demo_row is None and (ts >= row["expires_at"] or ts >= _start_at((row.get("event") or row)["start"])
+                                 or any(ts >= leg["expires"] for leg in legs)):
+            raise BetError("not_actionable", 422, "Platnosť príležitosti uplynula pred rezerváciou")
+        event = row.get("event") or row
+        snapshot = {name: event.get(name) for name in ("sport", "league", "home", "away", "start")}
+        snapshot.update({"key": key, "episode": episode, "market": row["market"],
+                         "label": row.get("label") or row["market"], "first_seen": row["first_seen"],
+                         "profit_pct": row.get("profit"), "identity_verified": True,
+                         "settlement_status": row.get("settlement_status") or row["settlement"],
+                         "legs": row["legs"], "raw": row})
+        bet = {"id": f"bt_{uuid.uuid4().hex}", "status": "pending", "created_at": ts,
+               "settled_at": None, "opportunity": snapshot, "legs": legs, "currency": "EUR",
+               "total_stake_eur": calc["total_eur"], "worst_payout_eur": calc["worst_eur"],
+               "expected_profit_eur": calc["profit_eur"], "expected_roi_pct": calc["roi_pct"],
+               "ui_calc": payload.get("calc"), "actual_profit_eur": None, "result": None,
+               "client_request_id": request_id, "reserved": {bk: _eur(n) for bk, n in needed.items()},
+               "source": "preview-demo" if self._demo else "tracker"}
+        self._insert_bet(db, bet, digest)
         for book, amount in needed.items():
-            bal = self._balances[book]
-            bal["reserved_eur"] = _money(bal["reserved_eur"] + amount)
-            bal["updated_at"] = float(ts)
-            self._sync(book)
-            self._log_change("reserve", book, 0.0, amount, bet["id"], None, ts)
-        self._bets.append(bet)
-        self._save()
-        return copy.deepcopy(bet), True
+            self._post(db, ts, book, "reserve", 0, amount, bet["id"])
+        return bet, True
 
-    # ------------------------------------------------------------------ vyhodnotenie / zrušenie
+    @staticmethod
+    def _find(db, bet_id) -> dict:
+        row = db.execute("SELECT data FROM bets WHERE id=?", (bet_id,)).fetchone()
+        if row is None:
+            raise BetError("not_found", 404, "Záznam sa nenašiel")
+        return json.loads(row[0])
+
+    @staticmethod
+    def _update(db, bet):
+        db.execute("UPDATE bets SET data=? WHERE id=?", (_json(bet), bet["id"]))
+
     def settle(self, bet_id: str, legs, confirmed) -> dict:
-        with self._lock:
-            return self._settle(bet_id, legs, confirmed, float(self._now()))
+        with self._transaction(write=True) as db:
+            return self._settle(db, bet_id, legs, confirmed, float(self._now()))
 
-    def _find(self, bet_id) -> dict:
-        for bet in self._bets:
-            if bet.get("id") == bet_id:
-                return bet
-        raise BetError("not_found", 404, "Záznam sa nenašiel")
-
-    def _settle(self, bet_id, legs_in, confirmed, ts) -> dict:
+    def _settle(self, db, bet_id, legs_in, confirmed, ts):
         if confirmed is not True:
-            raise BetError("confirmation_required", 422,
-                           "Vyhodnotenie treba potvrdiť (confirmed=true)")
-        bet = self._find(bet_id)
-        if bet.get("status") != "pending":
-            raise BetError("already_settled", 409, "Záznam už bol vyhodnotený alebo zrušený")
+            raise BetError("confirmation_required", 422, "Vyhodnotenie treba potvrdiť (confirmed=true)")
+        bet = self._find(db, bet_id)
         if not isinstance(legs_in, list) or len(legs_in) != len(bet["legs"]):
             raise _invalid("Počet výsledkov nôh nezodpovedá počtu nôh záznamu")
-        results = []
-        for item in legs_in:
+        resolved = []
+        for leg, item in zip(bet["legs"], legs_in):
             result = item.get("result") if isinstance(item, dict) else item
+            if result == "refunded":
+                result = "void"
             if result not in _RESULTS:
-                raise _invalid("Výsledok nohy musí byť won, lost alebo void")
-            results.append(result)
-
-        deltas: dict[str, float] = {}
-        releases: dict[str, float] = {}
-        total_actual = 0.0
-        for leg, result in zip(bet["legs"], results):
-            if result == "won":
-                actual = leg["payout_eur"]
-            elif result == "void":
-                actual = leg["stake_eur"]
-            else:
-                actual = 0.0
-            leg["result"] = result
-            leg["actual_payout_eur"] = _money(actual)
-            total_actual += actual
-            deltas[leg["book"]] = _money(deltas.get(leg["book"], 0.0) + actual - leg["stake_eur"])
-            releases[leg["book"]] = _money(releases.get(leg["book"], 0.0) + leg["stake_eur"])
+                raise _invalid("Výsledok nohy musí byť won, lost, void alebo refunded")
+            stake = _cents(leg["stake_eur"])
+            expected = _cents(leg["payout_eur"]) if result == "won" else stake if result == "void" else 0
+            manual = isinstance(item, dict) and "actual_payout_eur" in item
+            actual = _exact_cents(item["actual_payout_eur"]) if manual else expected
+            if result != "won" and actual != expected:
+                raise _invalid("Prehra musí mať nulovú výplatu; pri vrátení musí výplata zodpovedať vkladu")
+            resolved.append((result, stake, actual, manual))
+        if bet["status"] != "pending":
+            if bet["status"] == "settled" and all(
+                result == leg["result"] and actual == _cents(leg["actual_payout_eur"])
+                for leg, (result, _, actual, _) in zip(bet["legs"], resolved)
+            ):
+                return bet
+            raise BetError("already_settled", 409, "Záznam už bol vyhodnotený inak alebo zrušený")
+        deltas: dict[str, int] = {}
+        for leg, (result, stake, actual, manual) in zip(bet["legs"], resolved):
+            leg.update(result=result, actual_payout_eur=_eur(actual), actual_payout_manual=manual)
+            deltas[leg["book"]] = deltas.get(leg["book"], 0) + actual - stake
         for book, delta in deltas.items():
-            bal = self._balances[book]
-            bal["balance_eur"] = _money(bal["balance_eur"] + delta)
-            bal["reserved_eur"] = _money(bal["reserved_eur"] - releases[book])
-            bal["updated_at"] = float(ts)
-            self._sync(book)
-            self._log_change("settle", book, delta, -releases[book], bet["id"], None, ts)
-
-        profit = _money(total_actual - bet["total_stake_eur"])
-        bet["actual_profit_eur"] = profit
-        if all(r == "void" for r in results):
-            bet["result"] = "void"
-        elif profit > 0:
-            bet["result"] = "won"
-        elif profit < 0:
-            bet["result"] = "lost"
-        else:
-            bet["result"] = "even"
-        bet["status"] = "settled"
-        bet["settled_at"] = float(ts)
-        self._save()
-        return copy.deepcopy(bet)
+            self._post(db, ts, book, "settle", delta, -_cents(bet["reserved"][book]), bet_id)
+        profit = sum(deltas.values())
+        result = ("void" if all(r == "void" for r, *_ in resolved)
+                  else "won" if profit > 0 else "lost" if profit < 0 else "even")
+        bet.update(status="settled", settled_at=ts, actual_profit_eur=_eur(profit), result=result)
+        self._update(db, bet)
+        return bet
 
     def cancel(self, bet_id: str, reason=None) -> dict:
-        with self._lock:
-            return self._cancel(bet_id, reason, float(self._now()))
-
-    def _cancel(self, bet_id, reason, ts) -> dict:
-        bet = self._find(bet_id)
-        if bet.get("status") != "pending":
-            raise BetError("not_pending", 409, "Zrušiť možno len čakajúci záznam")
-        for book, amount in (bet.get("reserved") or {}).items():
-            if book not in BOOK_KEYS:
-                continue
-            bal = self._balances[book]
-            bal["reserved_eur"] = _money(bal["reserved_eur"] - amount)
-            bal["updated_at"] = float(ts)
-            self._sync(book)
-            self._log_change("cancel", book, 0.0, -amount, bet["id"], reason, ts)
-        bet["status"] = "cancelled"
-        bet["cancelled_at"] = float(ts)
-        bet["cancel_reason"] = reason
-        self._save()
-        return copy.deepcopy(bet)
+        if reason is not None and not isinstance(reason, str):
+            raise _invalid("Dôvod zrušenia musí byť text")
+        with self._transaction(write=True) as db:
+            bet = self._find(db, bet_id)
+            if bet["status"] != "pending":
+                if bet["status"] == "cancelled" and bet.get("cancel_reason") == reason:
+                    return bet
+                raise BetError("not_pending", 409, "Zrušiť možno len čakajúci záznam")
+            ts = float(self._now())
+            for book, amount in bet["reserved"].items():
+                self._post(db, ts, book, "cancel", 0, -_cents(amount), bet_id, reason)
+            bet.update(status="cancelled", cancelled_at=ts, cancel_reason=reason)
+            self._update(db, bet)
+            return bet
 
 
 # ---------------------------------------------------------------------- demo dáta
@@ -402,7 +546,7 @@ _DEMO_ROWS = [
     (49, "tennis", "ATP Finals", "Carlos Alcaraz", "Jannik Sinner", "Víťaz zápasu", "Alcaraz", 2.15, 20, "Sinner", 1.98, "1W"),
     (46, "football", "Bundesliga", "Bayern Mníchov", "Borussia Dortmund", "Počet gólov – Over/Under 3.5", "Over 3.5", 2.25, 50, "Under 3.5", 1.85, "2W"),
     (43, "basketball", "Euroliga", "Real Madrid BC", "FC Barcelona", "Počet bodov – Over/Under 164.5", "Over 164.5", 2.05, 30, "Under 164.5", 2.05, "VOID2"),
-    (40, "football", "LaLiga", "Real Madrid", "FC Barcelona", "Víťaz zápasu (remíza bez stávky)", "Real Madrid", 2.15, 35, "FC Barcelona", 1.95, "1W"),
+    (40, "football", "LaLiga", "Real Madrid", "FC Barcelona", "Oba tímy dajú gól", "Áno", 2.15, 35, "Nie", 1.95, "1W"),
     (37, "hockey", "Tipsport extraliga", "HC Sparta Praha", "HC Oceláři Třinec", "Počet gólov – Over/Under 5.5", "Over 5.5", 2.10, 30, "Under 5.5", 2.00, "2W"),
     (34, "volleyball", "Majstrovstvá Európy", "Slovensko", "Česko", "Víťaz zápasu", "Slovensko", 2.10, 20, "Česko", 2.00, "1W"),
     (31, "football", "Serie A", "Inter Miláno", "Juventus Turín", "Počet gólov – Over/Under 2.5", "Over 2.5", 2.12, 45, "Under 2.5", 1.98, "1W2V"),
@@ -411,7 +555,7 @@ _DEMO_ROWS = [
     (24, "hockey", "SHL", "Färjestad BK", "Frölunda HC", "Víťaz zápasu", "Domáci", 1.90, 35, "Hostia", 2.25, "2W"),
     (21, "football", "Premier League", "Arsenal FC", "Chelsea FC", "Oba tímy dajú gól", "Áno", 1.95, 25, "Nie", 2.15, "2W"),
     (19, "basketball", "NBA", "Golden State Warriors", "Los Angeles Lakers", "Víťaz zápasu", "Warriors", 2.20, 40, "Lakers", 1.95, "1W"),
-    (16, "football", "Ekstraklasa", "Lech Poznaň", "Wisła Krakov", "Dvojitá šanca", "1X", 1.95, 30, "X2", 2.20, "VOID2"),
+    (16, "football", "Ekstraklasa", "Lech Poznaň", "Wisła Krakov", "Počet gólov – Over/Under 2.5", "Over 2.5", 1.95, 30, "Under 2.5", 2.20, "VOID2"),
     (14, "hockey", "Liiga", "Ilves Tampere", "Tappara Tampere", "Počet gólov – Over/Under 5.5", "Over 5.5", 2.18, 25, "Under 5.5", 1.92, "1W"),
     (11, "tennis", "ATP Paríž", "Taylor Fritz", "Alexander Zverev", "Počet gemov – Over/Under 22.5", "Over 22.5", 2.05, 15, "Under 22.5", 2.05, "ALLVOID"),
     (9, "football", "Primeira Liga", "FC Porto", "SL Benfica", "Počet gólov – Over/Under 2.5", "Over 2.5", 2.08, 55, "Under 2.5", 2.02, "1W"),
@@ -435,54 +579,54 @@ _DEMO_BALANCES = {"fortuna": 900.0, "nike": 650.0, "tipos": 500.0,
 
 
 def _demo_payload(index, row, start_ts, created_ts, pair):
-    (days, sport, league, home, away, market, sel1, price1, stake1, sel2, price2, *rest) = row
-    stake2 = _money(math.floor(stake1 * price1 / price2 * 2 + 0.5) / 2)
-    if stake2 <= 0:
-        stake2 = _money(stake1)
-    legs = []
-    for book, selection, price, stake in ((pair[0], sel1, price1, stake1), (pair[1], sel2, price2, stake2)):
-        legs.append({
-            "bookmaker": _BOOK_NAMES[book], "family": _BOOK_NAMES[book], "book": book,
-            "outcome": selection, "price": price,
-            "event_name": f"{home} – {away}", "home": home, "away": away,
-            "competition": league, "start_at": start_ts,
-            "market_name": market, "selection_name": selection, "url": None,
-        })
-    stakes = [stake1, stake2]
-    calc = calc_market_outcomes(stakes, [price1, price2])
-    opportunity = {
-        "key": f"preview-demo-{index:02d}", "episode": float(start_ts), "market": market,
-        "label": f"{home} – {away}", "sport": sport, "league": league,
-        "home": home, "away": away, "start": start_ts, "first_seen": created_ts,
-        "profit_pct": calc["roi_pct"], "identity_verified": True,
-        "settlement_status": "manual", "legs": legs, "raw": {"demo": True},
+    (_, sport, league, home, away, market, sel1, price1, stake1, sel2, price2, *_) = row
+    stake2 = math.floor(stake1 * price1 / price2 * 2 + 0.5) / 2
+    if sel1.startswith("Over "):
+        canonical, outcomes = f"totals_{sel1.split()[-1]}", ("over", "under")
+    elif sel1 == "Áno":
+        canonical, outcomes = "btts", ("yes", "no")
+    else:
+        canonical, outcomes = "h2h", ("home", "away")
+    legs = [
+        {"bookmaker": _BOOK_NAMES[book], "family": _BOOK_NAMES[book], "book": book,
+         "outcome": outcome, "price": price, "event_name": f"{home} – {away}",
+         "home": home, "away": away, "competition": league, "start_at": start_ts,
+         "market_name": market, "selection_name": selection, "url": None}
+        for book, outcome, selection, price in zip(pair, outcomes, (sel1, sel2), (price1, price2))
+    ]
+    key = f"preview-demo-{index:02d}"
+    demo_row = {
+        "key": key, "first_seen": created_ts, "market": market, "canonical_market": canonical,
+        "label": f"{home} – {away}", "sport": "soccer" if sport == "football" else sport,
+        "league": league, "home": home, "away": away, "start": start_ts,
+        "identity_verified": True, "settlement": "verified", "klass": CONFIRMED,
+        "legs": legs, "mock": True,
     }
-    return {"client_request_id": f"preview-demo-{index:02d}", "allow_overdraw": True,
-            "stakes_eur": stakes, "calc": calc, "opportunity": opportunity}
+    return {"client_request_id": key, "allow_overdraw": True, "stakes_eur": [stake1, stake2],
+            "opportunity": {"key": key, "episode": created_ts}}, demo_row
 
 
 def seed_demo(store: BetStore) -> int:
     """Deterministické ukážkové záznamy (source preview-demo) cez bežné účtovníctvo."""
-    with store._lock:
-        if store._bets:
+    if not store._demo:
+        raise ValueError("Ukážkové záznamy patria len do demo databázy")
+    with store._transaction(write=True) as db:
+        if db.execute("SELECT 1 FROM ledger_log UNION ALL SELECT 1 FROM bets LIMIT 1").fetchone():
             return 0
-        base = int(float(store._now()))
+        base = int(store._now())
         seed_ts = float(base - 60 * 86400)
         for book, eur in _DEMO_BALANCES.items():
-            store._set_available(book, eur, "Začiatočné demo zostatky", seed_ts)
-        count = 0
+            store._set_available(db, book, eur, "Začiatočné demo zostatky", seed_ts)
         for i, row in enumerate(_DEMO_ROWS):
             start_ts = float(base - row[0] * 86400 + (i % 5) * 3600)
             created_ts = start_ts - 5400
-            payload = _demo_payload(i + 1, row, start_ts, created_ts, _DEMO_PAIRS[i % len(_DEMO_PAIRS)])
-            bet, _created = store._add(payload, source="preview-demo", ts=created_ts)
-            store._settle(bet["id"], [{"result": r} for r in _DEMO_RESULTS[row[11]]],
-                          True, ts=start_ts + 10800)
-            count += 1
+            payload, authority = _demo_payload(i + 1, row, start_ts, created_ts, _DEMO_PAIRS[i % len(_DEMO_PAIRS)])
+            bet, _ = store._add(db, payload, demo_row=authority, ts=created_ts)
+            store._settle(db, bet["id"], _DEMO_RESULTS[row[11]], True, ts=start_ts + 10800)
         for j, row in enumerate(_DEMO_PENDING):
             start_ts = float(base + row[0] * 86400)
-            payload = _demo_payload(25 + j, (*row, "1W"), start_ts, float(base - 3600),
-                                    _DEMO_PAIRS[(j + 3) % len(_DEMO_PAIRS)])
-            store._add(payload, source="preview-demo", ts=float(base - 3600))
-            count += 1
-        return count
+            created_ts = float(base - 3600)
+            payload, authority = _demo_payload(25 + j, row, start_ts, created_ts,
+                                               _DEMO_PAIRS[(j + 3) % len(_DEMO_PAIRS)])
+            store._add(db, payload, demo_row=authority, ts=created_ts)
+        return len(_DEMO_ROWS) + len(_DEMO_PENDING)
