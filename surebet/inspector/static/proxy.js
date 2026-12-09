@@ -27,13 +27,18 @@
 
   // ------------------------------------------------------------------ Outage notifications (Inspector-only)
 
-  async function loadOutageBanner() {
-    const bar = document.getElementById("outage-bar");
+  async function loadOutageBanner(bar = document.getElementById("outage-bar")) {
     if (!bar) return;
     try {
       const r = await fetch("/api/outages", { cache: "no-store" });
       if (!r.ok) return;
-      const data = await r.json();
+      renderOutageBanner(bar, await r.json());
+    } catch (_) {
+      // Tiché preskočenie pri reštarte Inspectora
+    }
+  }
+
+  function renderOutageBanner(bar, data) {
       const visible = [
         ...(data.active_alerts || []),
         ...(data.notifications || []).filter(
@@ -55,23 +60,36 @@
         const detail = `začiatok ${fmtTs(inc.started_at)}${inc.recovered_at ? ` · obnova ${fmtTs(inc.recovered_at)}` : ""}${inc.reason ? ` · dôvod: ${inc.reason}` : ""}`;
         return `<div class="banner ${cls}" style="margin:6px 14px;display:flex;align-items:center;gap:10px;justify-content:space-between">
           <div><b>${escHtml(title)}</b> <span class="dim">${escHtml(detail)}</span></div>
-          ${inc.acknowledged ? "" : `<button class="btn" data-outage-ack="${escHtml(inc.id || inc.incident_id)}">Potvrdiť</button>`}
+          ${inc.acknowledged ? '<span class="dim">Potvrdené</span>' : `<button class="btn" data-outage-ack="${escHtml(inc.incident_id)}">Potvrdiť</button>`}
         </div>`;
       }).join("");
       bar.querySelectorAll("[data-outage-ack]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const id = btn.getAttribute("data-outage-ack");
-          await fetch("/api/outages/ack", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ incident_id: id }),
-          });
-          loadOutageBanner();
+          btn.disabled = true;
+          try {
+            const response = await fetch("/api/outages/ack", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ incident_id: id }),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const result = await response.json();
+            if (result.ok !== true) throw new Error("ACK nepotvrdené");
+            renderOutageBanner(bar, result.outages);
+          } catch (error) {
+            let message = btn.parentElement.querySelector('[role="alert"]');
+            if (!message) {
+              message = document.createElement("span");
+              message.setAttribute("role", "alert");
+              btn.after(message);
+            }
+            message.textContent = `Incident sa nepodarilo potvrdiť: ${error.message}`;
+            btn.disabled = false;
+            return;
+          }
         });
       });
-    } catch (_) {
-      // Tiché preskočenie pri reštarte Inspectora
-    }
   }
 
   // ------------------------------------------------------------------ Per-bookmaker Proxy UI
@@ -190,8 +208,14 @@
 
   window.renderProxyView = renderProxyView;
   window.loadOutageBanner = loadOutageBanner;
+  // Hostiteľ pri odchode zo stránky zavolá vrátený unmount.
+  window.mountOutageBanner = function (bar) {
+    loadOutageBanner(bar);
+    const timer = setInterval(() => loadOutageBanner(bar), 10000);
+    return () => clearInterval(timer);
+  };
   window.addEventListener("DOMContentLoaded", () => {
-    loadOutageBanner();
-    setInterval(loadOutageBanner, 10000);
+    const bar = document.getElementById("outage-bar");
+    if (bar) window.mountOutageBanner(bar);
   });
 })();
