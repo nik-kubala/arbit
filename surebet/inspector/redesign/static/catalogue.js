@@ -53,8 +53,13 @@ export function mountCatalogue(root, { fetchGet = (path) => api.get(path), bookm
     detail.hidden = false;
     render(detail, btn("Zavrieť detail", { onClick: close }), result);
     detail.querySelector("button").focus();
-    const content = await renderEventDiagnostic({ ...options, onRetry: () => open(row) });
-    if (request === selected) render(result, content);
+    try {
+      const content = await renderEventDiagnostic({ ...options, onRetry: () => open(row) });
+      if (request === selected) render(result, content);
+    } catch {
+      if (request === selected) render(result, h("p", { role: "alert" }, "Detail zápasu sa nepodarilo zobraziť."),
+        btn("Skúsiť znova", { onClick: () => open(row) }));
+    }
   }
   async function load() {
     const request = ++seq;
