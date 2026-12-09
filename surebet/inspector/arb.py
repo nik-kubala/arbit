@@ -973,6 +973,8 @@ class ArbSearch:
         self._incorrect_match_journal_path = str(self.registry_path) + ".incorrect-match-journal.sqlite3"
         self._incorrect_match_journal = incorrect_match_journal
         self._imj_drain_lock = threading.Lock()
+        self._im_review_inflight: set[str] = set()
+        self._im_review_lock = threading.Condition(threading.Lock())
         self.revalidator = revalidator if revalidator is not None else ArbRevalidator(
             hub, clock=clock, review_queue=review_queue, auto_enabled=True,
         )
@@ -2299,10 +2301,11 @@ class ArbSearch:
         if review_exc is None:
             try:
                 self._imj().update_phase(rid, review_done=True, review_id=review_id,
-                                         review_error=None, review_retryable=False)
+                                         review_error=None, review_retryable=False, review_claimed=False)
                 row["review_done"] = 1
                 row["review_id"] = review_id
                 row["review_error"] = None
+                row["review_claimed"] = 0
                 row["review_retryable"] = 0
                 return
             except Exception as e:
@@ -2318,11 +2321,12 @@ class ArbSearch:
         row["review_retryable"] = 1 if retryable else 0
         row["review_claimed"] = 0
 
-    def _im_drive(self, report_id: str, *, replayed: bool) -> dict:
+    def _im_drive(self, report_id: str, *, replayed: bool, background: bool = False) -> dict:
         """Replay/driver by report id. Phase A (override/lane/archive) runs atomically
         under _lock+admission (hierarchy Arb→writer); the review submit runs with NO
         Arb/writer lock held (queue IO may block on its DB), then only the journal
-        receipt is persisted. Never raises for handled partial phases."""
+        receipt is persisted. Never raises for handled partial phases.
+        Background ticks never wait for an in-flight manual submission."""
         cur = self._imj_read(report_id=report_id)
         if cur is None:
             raise KeyError("report_not_found")
@@ -2344,30 +2348,92 @@ class ArbSearch:
             cur["review_error"] = err
             cur["review_retryable"] = 1
             return self._im_result(cur, replayed=replayed)
-        # Claim before submit: a concurrent tick-drain must not re-enter the same
-        # blocked submit; another drive seeing review_claimed=1 skips this row.
-        if not cur.get("review_claimed"):
-            try:
-                self._imj().update_phase(report_id, review_claimed=True)
-                cur["review_claimed"] = 1
-            except Exception:
-                pass
-        kwargs = self._im_review_kwargs(cur)
-        # once=True ONLY here: dedup_key is the per-report receipt; a retry after a
-        # lost ACK returns the original row without bumping observation_count.
+        # Process-local in-flight fence, non-blocking per report id: the first
+        # drive leads the submit; a duplicate replayed (tick/drain) drive
+        # returns the truthful existing partial immediately — it must NEVER
+        # wait behind an in-flight manual submit (check-then-drive race), and
+        # no sqlite IO happens under the fence lock. A duplicate manual drive
+        # waits on the leader's notify (no timed polling), then reads the
+        # receipt outside the lock. The DB review_claimed marker is only an
+        # advisory hint — a stale 1 left by a dead process NEVER blocks retry
+        # (restart replay re-submits; ReviewQueue once=True returns the
+        # original proposal without bumping observation_count or evidence).
+        rlock = getattr(self, "_im_review_lock", None)
+        if rlock is None:
+            rlock = self._im_review_lock = threading.Condition(threading.Lock())
+            self._im_review_inflight = set()
+        leader = False
+        with rlock:
+            if report_id not in self._im_review_inflight:
+                self._im_review_inflight.add(report_id)
+                leader = True
+            elif not background:
+                while report_id in self._im_review_inflight:
+                    rlock.wait()
+        if not leader:
+            if background:
+                return self._im_result(cur, replayed=replayed)
+            fresh = self._imj_read(report_id=report_id) or cur
+            return self._im_result(fresh, replayed=replayed)
         try:
-            review_rec = self.review_queue.submit(once=True, **kwargs)
-            review_exc = None
-        except Exception as e:
-            review_rec = None
-            review_exc = e
-        self._im_record_review(cur, review_rec, review_exc)
-        return self._im_result(cur, replayed=replayed)
+            if not cur.get("review_claimed"):
+                try:
+                    self._imj().update_phase(report_id, review_claimed=True)
+                    cur["review_claimed"] = 1
+                except Exception:
+                    pass
+            kwargs = self._im_review_kwargs(cur)
+            # once=True ONLY here: dedup_key is the per-report receipt; a retry
+            # after a lost ACK (or a crash after the queue COMMIT) returns the
+            # original row without bumping observation_count or evidence.
+            try:
+                review_rec = self.review_queue.submit(once=True, **kwargs)
+                review_exc = None
+            except Exception as e:
+                review_rec = None
+                review_exc = e
+            self._im_record_review(cur, review_rec, review_exc)
+            return self._im_result(cur, replayed=replayed)
+        finally:
+            with rlock:
+                self._im_review_inflight.discard(report_id)
+                rlock.notify_all()
+
+    def _im_drain_cursor(self, name: str):
+        cursors = getattr(self, "_im_drain_cursors", None)
+        if cursors is None:
+            cursors = self._im_drain_cursors = {}
+        return cursors.get(name)
+
+    def _im_set_drain_cursor(self, name: str, cur) -> None:
+        cursors = getattr(self, "_im_drain_cursors", None)
+        if cursors is None:
+            cursors = self._im_drain_cursors = {}
+        if cur is None:
+            cursors.pop(name, None)
+        else:
+            cursors[name] = cur
+
+    @staticmethod
+    def _im_drain_next_page(list_fn, cur, limit):
+        rows = list_fn(limit=limit, after=cur)
+        if cur is not None and not rows:
+            rows = list_fn(limit=limit)          # tail exhausted: deterministic wraparound
+        if len(rows) < limit:
+            nxt = None
+        else:
+            last = rows[-1]
+            nxt = (last.get("created_at"), last.get("rowid"))
+            if nxt[0] is None or nxt[1] is None:
+                nxt = None
+        return rows, nxt
 
     def _im_drain_pending(self) -> None:
-        """Drive every incomplete journal row. Serialized by a non-blocking drain
-        lock (start/manual/replay-thread may call concurrently); never raises to
-        the caller. A RAM-blocked row stops only itself, not later rows."""
+        """Drive a bounded fair keyset page of incomplete journal rows each call.
+        Serialized by a non-blocking drain lock (start/manual/replay-thread may
+        call concurrently); never raises to the caller. A RAM-blocked or failing
+        row stops only itself, and the per-stream (created_at,rowid) cursor moves
+        past its page so later recoverable rows are reached deterministically."""
         lock = getattr(self, "_imj_drain_lock", None)
         if lock is None:
             lock = self._imj_drain_lock = threading.Lock()
@@ -2380,20 +2446,35 @@ class ArbSearch:
             try:
                 writer = getattr(self, "archive_writer", None)
                 held = bool(getattr(writer, "recovery_held", False)) if writer is not None else False
-                # Startup gate: unarchived intents first — 50 review-only/claimed
-                # rows must never starve the terminal holding recovery.
+                # Startup gate: unarchived intents first — a page of older
+                # review-only rows must never starve the terminal holding recovery.
                 if held:
-                    rows = j.list_unarchived(limit=50)
-                    seen = {r["report_id"] for r in rows}
-                    rows += [r for r in j.list_incomplete(limit=50) if r["report_id"] not in seen]
+                    urows, nxt_u = self._im_drain_next_page(
+                        j.list_unarchived, self._im_drain_cursor("unarchived"), 50)
+                    self._im_set_drain_cursor("unarchived", nxt_u)
+                    seen = {r["report_id"] for r in urows}
+                    irows, nxt_i = self._im_drain_next_page(
+                        j.list_incomplete, self._im_drain_cursor("incomplete"), 50)
+                    self._im_set_drain_cursor("incomplete", nxt_i)
+                    rows = urows + [r for r in irows if r["report_id"] not in seen]
                 else:
-                    rows = j.list_incomplete(limit=50)
+                    rows, nxt = self._im_drain_next_page(
+                        j.list_incomplete, self._im_drain_cursor("incomplete"), 50)
+                    self._im_set_drain_cursor("incomplete", nxt)
             except Exception:
                 log.warning("drain incorrect-match journal: zoznam zlyhal", exc_info=True)
                 return
             for row in rows:
                 try:
-                    if row.get("review_claimed") and row.get("archived") and not row.get("review_done"):
+                    # Skip only a review actually in flight in THIS process; a stale
+                    # DB review_claimed from a dead process must never block retry.
+                    inflight = getattr(self, "_im_review_inflight", None)
+                    rlock = getattr(self, "_im_review_lock", None)
+                    claimed_now = False
+                    if inflight is not None and rlock is not None:
+                        with rlock:
+                            claimed_now = row["report_id"] in inflight
+                    if claimed_now and row.get("archived") and not row.get("review_done"):
                         continue  # review in flight in another drive; tick must not re-enter
                     if not (row.get("override_done") and row.get("archived")):
                         try:
@@ -2404,7 +2485,7 @@ class ArbSearch:
                         except ArchiveMutationBlocked:
                             log.debug("drain incorrect-match %s: archív v RAM, preskakujem", row.get("report_id"))
                             continue
-                    self._im_drive(row["report_id"], replayed=True)
+                    self._im_drive(row["report_id"], replayed=True, background=True)
                 except Exception:
                     log.warning("drain incorrect-match journal %s zlyhal", row.get("report_id"), exc_info=True)
         finally:

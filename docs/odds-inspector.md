@@ -189,18 +189,52 @@ periodický replay len flushuje frontu; terminál ostáva v pending fronte aj
 pri dočasne nedostupnej histórii a operátorovo `rejected` nikdy neprepíše
 generické `interrupted`.
 Lokálny pending token v prehliadači (`localStorage`, len `{key, report_id, episode_since,
-attempt_id, label, since}` — bez natívnych eventov ani snímky príležitosti) sa uloží
-**pred prvým odoslaním** a prežije refresh, prune karty aj stratenú odpoveď: viaže retry
-na presnú epizódu (`episode_since` z karty + stabilné `attempt_id` zo zadania operátora).
-Server preposiela obe hodnoty do journalu; retry bez `report_id` ide cez
-`(key, episode_since)`/`attempt_id` lookup na pôvodný riadok — nikdy nevytvorí nový report
-pre nástupcu a nikdy neklesne na naked-key. Token sa odstráni podľa `attempt_id` až pri
-potvrdenom `200 complete` (aj keď odpoveď dodá nový `report_id`); `404` (riadok pre daný
-attempt/epizódu neexistuje) ho odstráni ako bez-efektny, zatiaľ čo `409` na replayi token
+attempt_id, reason, label, since}` — bez natívnych eventov ani snímky príležitosti)
+sa uloží **pred prvým odoslaním vrátane operátorovho dôvodu** (reason z promptu) a
+prežije refresh, prune karty aj stratenú odpoveď ešte pred vznikom journal riadku:
+viaže retry na presnú epizódu (`episode_since` z karty + stabilné `attempt_id` zo
+zadania operátora) a retry odošle ten istý dôvod znova. Server preposiela obe hodnoty
+do journalu; retry bez `report_id` ide cez `(key, episode_since)`/`attempt_id` lookup
+na pôvodný riadok — nikdy nevytvorí nový report pre nástupcu a nikdy neklesne na
+naked-key. Token sa odstráni podľa `attempt_id` až pri potvrdenom `200 complete`
+(aj keď odpoveď dodá nový `report_id`); `404` (riadok pre daný attempt/epizódu
+neexistuje) ho odstráni ako bez-efektný, zatiaľ čo `409` na replayi token
 **zachová** (journal mohol vzniknúť, dokázanie neprítomnosti riadka nemožno predpokladať).
+Serverová `400 episode_mismatch` (stale epizóda alebo nesúvisiaci
+`report_id`/`attempt_id` pre túto epizódu) je **terminálna**: server odmietol pred
+akýmkoľvek efektom — žiadny nový journal riadok, žiadna zmena nástupnika. UI vtedy
+odstráni len token tejto epizódy a v baneri pomenúva `HTTP 400: episode_mismatch`
+a to, že nástupca nebol dotknutý; token sa nesmie opakovane posielať. Rovnaký
+`report_id` dosiahnutý cez rôzne `attempt_id` je jeden report: tokeny sa zlúčia
+(zhoda podľa `report_id` má prednosť pred `attempt_id`) a úspech odstráni všetky
+jeho kópie; staré úložisko s duplicitnými tokenmi deduplikuje pri načítaní.
 `episode_since <= 0`, nečíselná/bool/nefinite hodnota je na serveri `400` — nikdy tichý
-fallback na naked key. Samotná periodická aktualizácia UI (`GET /api/arb`) nikdy
-nedokončuje ani nemaže pending hlásenie — dokončenie potvrdzuje len odpoveď POSTu.
+fallback na naked key. Ak je `localStorage` nedostupné (zablokované/kvóta), token
+žije len v pamäti stránky: baner a výsledné správy to hovoria poctivo
+(„token zostáva len v pamäti stránky (po obnovení stránky sa stratí)“) a po obnovení
+stránky token mizne; trvalé hlásenie potom treba zadať znova. Keď úložisko funguje,
+baner hovorí „token zostáva uložený“ a token prežije aj refresh. Samotná periodická
+aktualizácia UI (`GET /api/arb`) nikdy nedokončuje ani nemaže pending hlásenie —
+dokončenie potvrdzuje len odpoveď POSTu.
+
+Tabuľka výsledkov POSTu pre lokálny token (handler v `app.js`):
+
+| Odpoveď | Token | Správa operátorovi |
+|---|---|---|
+| `200` + `status=complete` | odstráni sa | „Nesprávna zhoda nahlásená“ / „Čakajúce hlásenie dokončené“ |
+| `400` `episode_mismatch` / `episode_since` / `key_required` | odstráni sa (terminálna validácia pred efektom; nástupca nedotknutý) | „HTTP 400: … server odmietol pred akýmkoľvek efektom … Nástupca nebol dotknutý“ |
+| iná `400` | **zachová sa** | „Hlásenie stále čaká“ — dá sa opakovať |
+| `404` report/opportunity | odstráni sa (riadok pre danú epizódu neexistuje) | „Hlásenie pre túto epizódu sa nenašlo … Nástupca nebol dotknutý“ |
+| `409` archive gate | zachová sa | „token zostáva uložený / len v pamäti stránky“ podľa stavu úložiska |
+| `502`/`503` retryable partial | zachová sa | confirm/spätná väzba rešpektuje volatilitu — pri nedostupnom úložisku nikdy nesľubuje prežitie refreshu |
+| sieťová chyba (fetch hodí) | zachová sa s dôvodom | „token (pred odoslaním) zostáva len v pamäti / uložený“ +
+
+Dočasné zlyhanie **čítania** `localStorage` (odlišné od zlyhania zápisu) tokeny
+nemaže: načítanie spadne späť na pamäťovú kópiu a označí stav dirty; po obnovení
+čítania sa disk a pamäť zlejú — tokeny vymazané v pamäti nevstanú z disku späť
+a tokeny existujúce len na disku sa nestratia (operátor ich môže zrušiť lokálne).
+Dirty ostáva, kým pamäť presne nezodpovedá disku po úspešnom zápise; dovtedy
+baner hovorí o pamäti stránky, nie o trvalom uložení.
 Počas zápisu čakajú aj zmeny stavu a zápisy archívu.
 Obnovte právo zápisu alebo voľné miesto. Po uložení zmien môžete hľadanie znova spustiť.
 Riadne ukončenie čaká na presun zmien z pamäte na disk; vynútené ukončenie túto ochranu obíde.

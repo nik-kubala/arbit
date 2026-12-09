@@ -1076,20 +1076,21 @@ def test_startup_helper_ordering_real_files() -> None:
         w = ArchiveWriter(h2, pending, clock=clock)
         calls = []
 
-        def fake_drain():
-            calls.append("drain")
+        def replay_if_admitted():
+            calls.append(w.ram_pending)
+            if not w.ram_pending and w.write([("A", "run1", term, META)], batch_id="term-1",
+                                            before_recovery=True):
+                journal.update_phase("rep1", archived=True)
 
         try:
-            _startup_archive_replay(w, journal_path, fake_drain)
-            assert calls == ["drain"]
+            h2.min_free_mb = 10**9
+            _startup_archive_replay(w, journal_path, replay_if_admitted)
+            assert calls == [1] and w.ram_pending == 1
             state = h2._con.execute("SELECT state FROM episodes WHERE key='ver:k1'").fetchone()[0]
             assert state == "active", state   # terminál ešte nedorazil → recovery nesmie uzavrieť ako interrupted
-            assert w.pending_count() == 1 and not w.health()["recovered"]   # len odložený startup marker
-            # Replay terminálu (ako _im_drive po štarte) + ďalší startup pass:
-            assert w.write([("A", "run1", term, META)], batch_id="term-1", before_recovery=True) is True
-            journal.update_phase("rep1", archived=True)
-            _startup_archive_replay(w, journal_path, fake_drain)
-            assert calls == ["drain", "drain"]
+            h2.min_free_mb = 0
+            _startup_archive_replay(w, journal_path, replay_if_admitted)
+            assert calls == [1, 0] and not w.recovery_held and not w.pending_count()
             state = h2._con.execute("SELECT state FROM episodes WHERE key='ver:k1'").fetchone()[0]
             assert state == "invalid", state                    # operátorovo rejected, nie interrupted
             assert h2._recovered is True
@@ -1107,8 +1108,10 @@ def test_startup_helper_ordering_real_files() -> None:
 
 def test_gate_new_write_queues_until_marker() -> None:
     """Bug 1 (deterministické preloženie): gated writer + nový obyčajný zápis
-    (worker tick počas startup gate) — zápis sa len zaradí (False), marker MUSÍ
-    prebehnúť pred ním aj po release. Prior zápis (pred gate) ide pred markerom."""
+    (worker tick počas startup gate) — zápis sa len zaradí durable do DB
+    sekvencie za markerom (False = neaplikovaný), marker MUSÍ prebehnúť pred
+    ním aj po release. Prior zápis (pred gate) ide pred markerom. Promocí
+    RAM→DB je gate-nezávislá (FIFO); fence je len aplikačná."""
     with tempfile.TemporaryDirectory() as tmp:
         hist = FakeHistory()
         pending = os.path.join(tmp, "pending.sqlite3")
@@ -1118,7 +1121,8 @@ def test_gate_new_write_queues_until_marker() -> None:
         hist.fail = False
         w.hold_recovery()
         try:
-            assert w.write([("A", "run1", _rec(key="ver:new"), META)]) is False      # nový: fail-closed queue
+            assert w.write([("A", "run1", _rec(key="ver:new"), META)]) is False      # nový: durable queued za markerom
+            assert w.ram_pending == 0                                                  # promovované do DB, nie RAM-only
             assert _kinds(hist) == ["write"], hist.applied                         # prior (pred gate) hneď, nový nie
             assert w.flush() is True
             assert _kinds(hist) == ["write"], hist.applied                         # len prior pred markerom
@@ -1131,6 +1135,71 @@ def test_gate_new_write_queues_until_marker() -> None:
             assert keys == ["ver:prior", "ver:new"]
         finally:
             w.close()
+
+
+def test_startup_marker_and_post_gate_ordinary_in_ram_before_journal() -> None:
+    """Main deadlock regresia: marker + post-gate obyčajná op v RAM PRED
+    journal admission (storage dole pri hold aj submit). Po návrate storage
+    held flush promovuje FIFO celú RAM do DB (marker, ordinary) — journal
+    admission (RAM prázdna) potom vpustí terminál; ordinary ostáva
+    NEAPLIKOVANÁ za gate (len durable queued), terminál ide pred markerom.
+    Restart nad tým istým pending súborom zachová origin/sekvenciu aj
+    receipt idempotenciu (žiadny duplicitný terminál)."""
+    from .__main__ import _startup_archive_replay
+    from .arb_history import ArbHistory
+    from .incorrect_match_journal import IncorrectMatchJournal
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "arb_history.sqlite3")
+        pending = os.path.join(tmp, "inspector-arb-pending.sqlite3")
+        jp = os.path.join(tmp, "journal.sqlite3")
+        clock = _Clock()
+        h1 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        assert h1.write([("A", "run1", _rec(), META)], batch_id="seed-1") is True
+        h1.close()
+        term = {**_rec(state="invalid", last=200.0), "reason": "operator rejected"}
+        journal = IncorrectMatchJournal(jp)
+        journal.create({"report_id": "rep1", "opp_key": "ver:k1", "episode_since": 100.0,
+                        "fingerprint": None, "pair_key": "pair1", "author": "op", "note": "test",
+                        "reported_at": 200.0, "created_at": 200.0, "updated_at": 200.0,
+                        "payload": {}, "finish_rows": [["A", term, "run1", META]],
+                        "archive_batch_id": "term-1"})
+        # Pending storage nedostupná od štartu writera: marker aj obyčajná
+        # post-gate op ostávajú len v RAM (žiadne DB spojenie).
+        os.mkdir(pending + ".dir")
+        h2 = ArbHistory(hist_path, clock=clock, defer_recovery=True)
+        w = ArchiveWriter(h2, pending + ".dir", clock=clock)
+        w.hold_recovery()
+        assert w.write([("A", "run1", _rec(key="ver:held-ordinary"), META)], batch_id="held-ord") is False
+        assert w.ram_pending == 2                     # startup marker + post-gate ordinary, obe RAM
+        # Storage sa vráti; startup helper: held flush promovuje RAM FIFO,
+        # až potom journal admission (RAM prázdna) vpustí terminál.
+        os.rmdir(pending + ".dir")
+        calls = []
+        def replay_if_admitted():
+            calls.append(w.ram_pending)
+            if not w.ram_pending and w.write([("A", "run1", term, META)], batch_id="term-1",
+                                            before_recovery=True):
+                journal.update_phase("rep1", archived=True)
+        try:
+            _startup_archive_replay(w, jp, replay_if_admitted)
+            assert calls == [0], calls                                   # RAM vyprázdnená pred admission
+            assert w.ram_pending == 0 and w.recovery_held is False
+            assert w.pending_count() == 0
+            state = h2._con.execute("SELECT state FROM episodes WHERE key='ver:k1'").fetchone()[0]
+            assert state == "invalid", state                             # terminál pred recovery
+            assert h2._recovered is True
+            held_states = h2._con.execute(
+                "SELECT state FROM episodes WHERE key='ver:held-ordinary'").fetchone()
+            assert held_states is not None and held_states[0] == "active", held_states  # aplikovaná až ZA markerom, zachovaná
+            # Restart: receipt term-1 idempotentný, žiadna duplicitná aplikácia.
+            w.close()
+            w2 = ArchiveWriter(h2, pending + ".dir", clock=clock)
+            assert w2.write([("A", "run1", term, META)], batch_id="term-1",
+                            before_recovery=True) is True
+            assert h2._con.execute("SELECT COUNT(*) FROM episodes WHERE key='ver:k1'").fetchone()[0] == 1
+            w2.close()
+        finally:
+            w.close(); h2.close()
 
 
 def test_gate_many_deferred_markers_no_starvation() -> None:
@@ -1191,6 +1260,89 @@ def test_startup_probe_review_only_no_redrain() -> None:
             assert calls == [1]                       # gate uvoľnená → žiadny re-drain
         finally:
             w.close(); h2.close()
+
+def test_gate_ram_marker_bypass_terminal_with_long_suffix() -> None:
+    """Confirmed: RAM startup marker (len RAM pri hold, storage dole) nesmie
+    terminálne blokovať _persist_ram_locked po návrate storage: marker sa
+    perzistuje do DB sekvencie (aplikáciu naďalej blokuje gate), terminál
+    zaradený ZA ním sa aplikuje pred markerom a >DRAIN_LIMIT obyčajných ops
+    za ním sa nestratí — po release idú v poradí až za markerom. ACK terminálu
+    True len preto, že bol skutočne aplikovaný v tejto drenáži."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3") + ".dir"
+        os.mkdir(pending)                       # pending DB nedostupná: len RAM
+        hist = FakeHistory()
+        w = ArchiveWriter(hist, pending, clock=_Clock())
+        w.hold_recovery()
+        try:
+            assert w._marker_op_id in w._ram                      # marker len v RAM
+            term_rows = [("A", "run1", _rec(key="ver:term", state="invalid", last=200.0), META)]
+            assert w.write(term_rows, batch_id="term-ram", before_recovery=True) is False
+            for i in range(10):                                   # > DRAIN_LIMIT suffix
+                assert w.write([("A", "run1", _rec(key=f"ver:s{i}"), META)],
+                               batch_id=f"suf-{i}") is False
+            assert hist.applied == [] and hist.recovered_count == 0
+            assert list(w._ram)[0] == w._marker_op_id             # FIFO: marker stále na čele RAM
+            # Storage sa vráti; resubmit terminálu musí prebiť marker v promocí
+            os.rmdir(pending)
+            assert w.write(term_rows, batch_id="term-ram", before_recovery=True) is True
+            assert _kinds(hist) == ["write"]                       # len terminál aplikovaný
+            assert hist.applied[0][1][0][2]["key"] == "ver:term"
+            assert hist.recovered_count == 0                       # reálne DB recovery ešte neprebehlo
+            assert w._marker_op_id not in w._ram                   # marker perzistovaný do DB sekvencie (gate ho ešte neaplikuje)
+            assert w.pending_count() == 11                         # marker + 10 suffix ops, nič stratené
+            assert w.ram_pending == 4                              # cap 8/volanie: marker+term+6 suffix promovovaných, 4 v RAM chvoste
+            w.flush()                                              # promuje chvost RAM→DB; aplikáciu za gate drží marker bariéra
+            assert w.ram_pending == 0 and w.pending_count() == 11  # všetko durable queued v DB sekvencii
+            assert _kinds(hist) == ["write"]
+            w.release_recovery()
+            for _ in range(20):
+                if w.flush():
+                    break
+            assert w.flush() is True
+            keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+            assert _kinds(hist) == ["write", "recover"] + ["write"] * 10, _kinds(hist)
+            assert keys == ["ver:term"] + [f"ver:s{i}" for i in range(10)], keys
+            assert hist.recovered_count == 1 and w.pending_count() == 0
+        finally:
+            w.close()
+
+
+def test_gate_lazy_boundary_preexisting_pending_with_no_con_at_hold() -> None:
+    """Boundary pri _con=None v hold_recovery: preexistujúce durable riadky
+    (prior proces) nie je možné klasifikovať cez max(seq) — po reconnente
+    sú prior (seq menší než budúci marker seq) a terminál za RAM markerom
+    sa aplikuje až za nimi; starý auto-marker v DB čaká na release."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pending = os.path.join(tmp, "pending.sqlite3")
+        hist1 = FakeHistory()
+        hist1.fail = True
+        w1 = ArchiveWriter(hist1, pending, clock=_Clock())
+        assert w1.write([("A", "run1", _rec(key="ver:prior1"), META)]) is False
+        assert w1.write([("A", "run1", _rec(key="ver:prior2"), META)]) is False
+        w1.close()                                      # durable: auto-marker + 2 writess
+        hist = FakeHistory(min_free_mb=1.0)
+        free = [0]                                      # rezerva: žiadne spojenie v konštruktore
+        with mock.patch("surebet.inspector.archive_writer.shutil.disk_usage", _usage(free)):
+            w = ArchiveWriter(hist, pending, clock=_Clock())
+            assert w._con is None
+            w.hold_recovery()                           # marker len v RAM, hranica lazy
+            assert w._gate_seq_lazy is True and w._marker_op_id in w._ram
+            free[0] = 1024**3                           # storage sa vráti
+            try:
+                term_rows = [("A", "run1", _rec(key="ver:term", state="invalid", last=200.0), META)]
+                assert w.write(term_rows, batch_id="term-lazy", before_recovery=True) is True
+                keys = [a[1][0][2]["key"] for a in hist.applied if a[0] == "write"]
+                assert keys == ["ver:prior1", "ver:prior2", "ver:term"], keys
+                assert hist.recovered_count == 0        # oba markery ešte pending
+                assert w.pending_count() == 2           # starý auto-marker (DB) + startup marker (DB po promocí, gate neaplikuje)
+                assert w._marker_op_id not in w._ram
+                w.release_recovery()
+                assert w.flush() is True
+                assert _kinds(hist) == ["write", "write", "write", "recover", "recover"], _kinds(hist)
+                assert hist.recovered_count == 2 and w.pending_count() == 0
+            finally:
+                w.close()
 
 def run() -> None:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

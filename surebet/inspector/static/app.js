@@ -29,17 +29,44 @@ function rememberArbConfidence(v) {
 }
 
 // Compact pending incorrect-match tokens: {key, report_id|null, episode_since,
-// attempt_id, label, since}. NO native_events/opp snapshot — server journal is
-// the evidence once a row exists. Token is persisted BEFORE the first fetch
-// (incl. reload / lost response): episode_since binds every retry to the exact
-// episode the operator saw, so a key-only retry can never ban a successor.
+// attempt_id, reason, label, since}. NO native_events/opp snapshot — server
+// journal is the evidence once a row exists. Token (incl. the operator's
+// reason) is persisted BEFORE the first fetch (incl. reload / lost response
+// before any journal row exists): episode_since binds every retry to the
+// exact episode the operator saw, so a key-only retry can never ban a successor.
 // report_id fills in from the first response that carries it; retries send
 // report_id when known, else (key, episode_since) — server replays that exact
 // journal row or rejects with no effects. Multiple tokens per key (different
-// episodes/attempts) coexist; no slicing. Removed only on HTTP 200 complete
-// (or 404 where server proved no row for that exact report/episode — see
-// handler). 409 refused-before-effects also removes only its own token.
+// episodes/attempts) coexist; no slicing. The same report_id reached via
+// different attempts is ONE report — such tokens merge and are removed together.
+// Removed only on HTTP 200 complete, on 404 where the server proved no row
+// for that exact report/episode, or on terminal 400 episode_mismatch (server
+// refused before effects; a successor episode was never touched — see
+// handlers). 409 refused-before-effects keeps only its own token.
+// If localStorage is unavailable (blocked/quota), tokens live only in page
+// memory; the banner says so honestly and never claims durable storage.
 const IM_PENDING_KEY = "surebet.inspector.arb.incorrect-match-pending";
+// Storage state machine (distinguishes failed READ from failed WRITE):
+// - imDiskKnown=true: last read parsed from storage; imMemTokens mirrors it
+//   (identical to disk while imDiskDirty=false).
+// - A failed read NEVER erases stored tokens: load falls back to memory and
+//   the next save retries the write; once a write succeeds the disk is
+//   authoritative again. A failed write marks dirty — memory stays the
+//   source of truth and the banner says volatile, never durable.
+// - A successful read after dirty memory MERGES: disk tokens not deleted in
+//   memory rejoin (identity = key+episode+attempt/report), so a temporary
+//   read failure can neither resurrect deleted tokens (memory removals are
+//   applied to the disk set) nor silently erase previously stored ones
+//   (tokens only known to disk are kept — the operator can dismiss them).
+let imMemTokens = [];        // in-page copy — source of truth while dirty/unreadable
+let imDiskKnown = false;     // true after one successful read or write
+let imDiskDirty = false;     // memory diverges from disk (failed write / unreadable)
+const imStorageVolatile = () => imDiskDirty;
+function imTokenStoredText() {
+  return imDiskDirty
+    ? "token zostáva len v pamäti stránky (po obnovení stránky sa stratí)"
+    : "token zostáva uložený";
+}
 function imEpisodeOf(o) {
   const v = o?.active_since ?? o?.first_seen;
   const n = Number(v);
@@ -49,27 +76,83 @@ function imOppFor(key) {
   return (S.arb?.opportunities || []).find(x => x.key === key)
       || (S.arb?.lanes?.B?.opportunities || []).find(x => x.key === key) || null;
 }
+function imSanitizeToken(x) {
+  return x && typeof x.key === "string" && x.key ? {
+    key: x.key,
+    report_id: typeof x.report_id === "string" && x.report_id ? x.report_id : null,
+    episode_since: Number.isFinite(+x.episode_since) && +x.episode_since > 0 ? +x.episode_since : null,
+    attempt_id: typeof x.attempt_id === "string" && x.attempt_id ? x.attempt_id : null,
+    reason: typeof x.reason === "string" ? x.reason : "",
+    label: typeof x.label === "string" ? x.label.slice(0, 120) : "",
+    since: +x.since || 0 } : null;
+}
+function imDedupeTokens(list) {
+  const out = [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!out.some(t => imSameToken(t, list[i]))) out.push(list[i]);
+  }
+  return out.reverse();
+}
 function imPendingLoad() {
+  let raw;
+  try { raw = localStorage.getItem(IM_PENDING_KEY); }
+  catch {
+    // Failed READ: never erase disk state or memory — serve memory, mark
+    // dirty so messaging stays honest and the next save retries the write.
+    imDiskDirty = true;
+    return imMemTokens.slice();
+  }
+  let disk = [];
   try {
-    const v = JSON.parse(localStorage.getItem(IM_PENDING_KEY) || "[]");
-    if (!Array.isArray(v)) return [];
-    return v.filter(x => x && typeof x.key === "string" && x.key).map(x => ({
-      key: x.key,
-      report_id: typeof x.report_id === "string" && x.report_id ? x.report_id : null,
-      episode_since: Number.isFinite(+x.episode_since) && +x.episode_since > 0 ? +x.episode_since : null,
-      attempt_id: typeof x.attempt_id === "string" && x.attempt_id ? x.attempt_id : null,
-      label: typeof x.label === "string" ? x.label.slice(0, 120) : "",
-      since: +x.since || 0 }));
-  } catch { return []; }
+    const v = JSON.parse(raw || "[]");
+    if (!Array.isArray(v)) throw new Error("pending tokens not an array");
+    disk = v.map(imSanitizeToken).filter(Boolean);
+  } catch {
+    // Corrupt stored value: keep memory (never silently erase it), dirty.
+    imDiskDirty = true;
+    return imMemTokens.slice();
+  }
+  disk = imDedupeTokens(disk);
+  if (imDiskDirty) {
+    // Read recovered after dirty memory: merge. Disk-only tokens rejoin,
+    // memory deletions win (a deleted disk token must not resurrect).
+    const merged = imMemTokens.slice();
+    for (const t of disk) {
+      if (!merged.some(m => imSameToken(m, t))) merged.push(t);
+    }
+    imMemTokens = imDedupeTokens(merged);
+  } else {
+    imMemTokens = disk;
+  }
+  imDiskKnown = true;
+  // A successful READ only proves the disk is readable — it does NOT prove
+  // the failed write landed. Clear dirty only when memory === disk;
+  // otherwise stay dirty (volatile wording) until a save succeeds.
+  imDiskDirty = JSON.stringify(imMemTokens) !== JSON.stringify(disk);
+  return imMemTokens.slice();
 }
 function imPendingSave(list) {
-  try { localStorage.setItem(IM_PENDING_KEY, JSON.stringify(list)); } catch { /* best effort */ }
+  imMemTokens = list.slice();
+  try {
+    localStorage.setItem(IM_PENDING_KEY, JSON.stringify(list));
+    imDiskKnown = true; imDiskDirty = false;
+  } catch {
+    // Failed WRITE (vs failed read): memory stays source of truth, dirty.
+    imDiskDirty = true;
+  }
 }
 function imTokenId(tok) { return tok.attempt_id || tok.report_id || (tok.key + "|" + (tok.episode_since || "")); }
 function imSameToken(x, y) {
+  // Distinct non-null report_ids are different reports — never merge them
+  // via the episode fallback below.
+  if (x.report_id && y.report_id && x.report_id !== y.report_id) return false;
+  if (x.report_id && y.report_id) return true;
+  // Same key + same episode identifies the token when at most one side
+  // carries a report_id — even if both sides carry different attempt_ids
+  // (a retry after reload mints a fresh attempt for the same episode).
+  if (x.key === y.key && !!x.episode_since && x.episode_since === y.episode_since) return true;
   if (x.attempt_id && y.attempt_id) return x.attempt_id === y.attempt_id;
-  if (x.report_id && y.report_id) return x.report_id === y.report_id;
-  return x.key === y.key && !!x.episode_since && x.episode_since === y.episode_since;
+  return false;
 }
 function imPendingUpsert(tok) {
   const list = imPendingLoad().filter(x => !imSameToken(x, tok));
@@ -2310,6 +2393,7 @@ function imBodyFor(tok) {
   if (tok.report_id) body.report_id = tok.report_id;
   if (tok.episode_since) body.episode_since = tok.episode_since;
   if (tok.attempt_id) body.attempt_id = tok.attempt_id;
+  if (tok.reason) body.reason = tok.reason;
   return body;
 }
 function imPendingBanner() {
@@ -2318,7 +2402,8 @@ function imPendingBanner() {
   const rows = list.map(t => `<div style="margin-top:6px">${I.warn}<div><b>Čakajúce hlásenie nesprávnej zhody:</b> ${esc(t.label || t.key)}
     <span class="mono">${esc(t.report_id || t.attempt_id || t.key)}</span>
     <button class="btn" data-im-retry="${esc(t.report_id || "")}" data-im-key="${esc(t.key)}" data-im-episode="${esc(t.episode_since || "")}" data-im-attempt="${esc(t.attempt_id || "")}" title="Znova poslať hlásenie z journalu pre presnú epizódu (idempotentné)">Skúsiť znova</button>
-    <button class="btn" data-im-dismiss="${esc(t.report_id || t.attempt_id || "")}" data-im-key="${esc(t.key)}" title="Odstrániť len tento lokálny token bez potvrdenia na serveri">Zrušiť lokálne</button></div></div>`).join("");
+    <button class="btn" data-im-dismiss="${esc(t.report_id || t.attempt_id || "")}" data-im-key="${esc(t.key)}" data-im-episode="${esc(t.episode_since || "")}" data-im-attempt="${esc(t.attempt_id || "")}" title="Odstrániť len tento lokálny token bez potvrdenia na serveri">Zrušiť lokálne</button>
+    <span class="note">${esc(imTokenStoredText())}${t.reason ? ` · „${esc(t.reason)}"` : ""}</span></div></div>`).join("");
   return `<div class="banner warn" style="margin-top:8px" data-im-pending>${rows}</div>`;
 }
 async function imRetryToken(tokIn, btn) {
@@ -2326,7 +2411,7 @@ async function imRetryToken(tokIn, btn) {
   if (btn) { btn.disabled = true; btn.textContent = "Posielam…"; }
   const tok = { key: tokIn.key, report_id: tokIn.report_id || null,
                 episode_since: tokIn.episode_since || null, attempt_id: tokIn.attempt_id || null,
-                label: tokIn.label || imLabelFor(tokIn.key), since: tokIn.since || Date.now() / 1000 };
+                reason: tokIn.reason || "", label: tokIn.label || imLabelFor(tokIn.key), since: tokIn.since || Date.now() / 1000 };
   try {
     const res = await post("/api/arb/incorrect-match", imBodyFor(tok));
     const d = res.data || {};
@@ -2334,13 +2419,19 @@ async function imRetryToken(tokIn, btn) {
       if (d.report_id) tok.report_id = d.report_id;
       imPendingRemove(tok, tok.key);
       S.arbMsg = ""; S.arbNotice = "Čakajúce hlásenie dokončené (rovnaké review_id).";
+    } else if (res.status === 400 && (d.error === "episode_mismatch" || d.error === "episode_since" || d.error === "key_required")) {
+      // Terminal validation (server ValueError→400): refused BEFORE effects
+      // for this exact episode — a successor was never touched, remove only
+      // this token. Other 400s fall through and keep the token.
+      imPendingRemove(tok, tok.key);
+      S.arbNotice = ""; S.arbMsg = `Hlásenie pre túto epizódu bolo odmietnuté (HTTP 400: ${d.error}) — server odmietol pred akýmkoľvek efektom, lokálny token odstránený. Nástupca nebol dotknutý.`;
     } else if (res.status === 404 && (d.error === "report_not_found" || d.error === "opportunity_not_found")) {
       imPendingRemove(tok, tok.key);
       S.arbNotice = ""; S.arbMsg = `Hlásenie pre túto epizódu sa nenašlo (HTTP 404: ${d.error}) — lokálny token odstránený. Nástupca nebol dotknutý.`;
     } else if (res.status === 409) {
       if (d.report_id) tok.report_id = d.report_id;
       imPendingUpsert(tok);
-      S.arbNotice = ""; S.arbMsg = `Hlásenie pozastavené archívnou bránou (HTTP 409): ${d.error || "archive_blocked"} — token zostáva uložený, skúste znova po obnovení zápisu.`;
+      S.arbNotice = ""; S.arbMsg = `Hlásenie pozastavené archívnou bránou (HTTP 409): ${d.error || "archive_blocked"} — ${imTokenStoredText()}, skúste znova po obnovení zápisu.`;
     } else {
       const parts = [];
       if (d.override_error) parts.push(`ban: ${d.override_error}`);
@@ -2353,7 +2444,7 @@ async function imRetryToken(tokIn, btn) {
     }
   } catch (err) {
     imPendingUpsert(tok);
-    S.arbNotice = ""; S.arbMsg = `Opakovanie sa nepodarilo odoslať: ${err.message} — token zostáva uložený.`;
+    S.arbNotice = ""; S.arbMsg = `Opakovanie sa nepodarilo odoslať: ${err.message} — ${imTokenStoredText()}.`;
   } finally {
     if (btn?.isConnected) { btn.disabled = false; btn.textContent = orig; }
     renderArbBody();
@@ -2871,11 +2962,14 @@ document.addEventListener("click", async e => {
   }
   const imRetryBtn = e.target.closest?.("[data-im-retry]");
   if (imRetryBtn) {
-    const tok = { key: imRetryBtn.getAttribute("data-im-key"),
-                  report_id: imRetryBtn.getAttribute("data-im-retry") || null,
-                  episode_since: imRetryBtn.getAttribute("data-im-episode") ? +imRetryBtn.getAttribute("data-im-episode") : null,
-                  attempt_id: imRetryBtn.getAttribute("data-im-attempt") || null,
-                  label: imLabelFor(imRetryBtn.getAttribute("data-im-key")), since: Date.now() / 1000 };
+    // Re-read the stored token (carries reason) instead of rebuilding a lossy
+    // copy from button attributes — the button cannot carry the reason.
+    const btnTok = { key: imRetryBtn.getAttribute("data-im-key"),
+                     report_id: imRetryBtn.getAttribute("data-im-retry") || null,
+                     episode_since: imRetryBtn.getAttribute("data-im-episode") ? +imRetryBtn.getAttribute("data-im-episode") : null,
+                     attempt_id: imRetryBtn.getAttribute("data-im-attempt") || null };
+    const stored = imPending().find(t => imSameToken(t, btnTok)) || null;
+    const tok = stored || { ...btnTok, reason: "", label: imLabelFor(btnTok.key), since: Date.now() / 1000 };
     if (!tok.report_id && !tok.episode_since && !tok.attempt_id) {
       S.arbNotice = ""; S.arbMsg = "Token bez report_id, epizódy ani attempt_id sa nedá bezpečne opakovať — naked-key retry je zakázaný (mohol by zasiahnuť nástupcu).";
       renderArbBody(); return;
@@ -2885,7 +2979,13 @@ document.addEventListener("click", async e => {
   const imDismissBtn = e.target.closest?.("[data-im-dismiss]");
   if (imDismissBtn) {
     if (!window.confirm("Odstrániť len tento lokálny pending token? Server journal sa tým nemení a hlásenie môže zostať nedokončené.")) return;
-    imPendingRemove(imDismissBtn.getAttribute("data-im-dismiss") || null, imDismissBtn.getAttribute("data-im-key"));
+    // Exact token (incl. attempt/episode), never a bare key/id sweep that
+    // could take a sibling token with the same key.
+    const btnTok = { key: imDismissBtn.getAttribute("data-im-key"),
+                     report_id: imDismissBtn.getAttribute("data-im-dismiss") || null,
+                     episode_since: imDismissBtn.getAttribute("data-im-episode") ? +imDismissBtn.getAttribute("data-im-episode") : null,
+                     attempt_id: imDismissBtn.getAttribute("data-im-attempt") || null };
+    imPendingRemove(btnTok, btnTok.key);
     renderArbBody(); return;
   }
   const badBtn = e.target.closest?.("[data-incorrect-match]");
@@ -2902,81 +3002,97 @@ document.addEventListener("click", async e => {
     const reason = reasonRaw || "";
     const origText = badBtn.textContent;
     const label = imLabelFor(key);
-    // Token BEFORE first fetch: survives reload/lost response; binds key+episode.
+    // Token BEFORE first fetch (incl. reason — a lost first response before
+    // any journal row must not lose the operator's reason): survives reload;
+    // binds key+episode+attempt.
     const tok = { key, report_id: null, episode_since: episodeSince,
                   attempt_id: "imtry_" + Math.random().toString(36).slice(2) + Date.now().toString(36),
-                  label, since: Date.now() / 1000 };
+                  reason, label, since: Date.now() / 1000 };
     imPendingUpsert(tok);
+    const storedNote = () => imTokenStoredText();
     badBtn.disabled = true;
     badBtn.textContent = "Nahlasujem…";
     const keep = () => imPendingUpsert(tok);
     const clearTok = () => imPendingRemove(tok, key);
-    const sendIncorrect = () => post("/api/arb/incorrect-match",
-      { ...imBodyFor(tok), reason });
+    const sendIncorrect = () => post("/api/arb/incorrect-match", imBodyFor(tok));
     const adopt = (d) => { if (d.report_id) tok.report_id = d.report_id; if (d.episode_since) tok.episode_since = d.episode_since; };
-    try {
-      let res = await sendIncorrect();
-      let d = res.data || {};
-      adopt(d);
+    // One outcome table for every send (first + immediate retry): terminal
+    // outcomes (200 complete, 404 row absent, 400 episode_mismatch refused
+    // before effects) remove only this token and never touch a successor;
+    // 409/archive gate and retryable partials keep it for "Skúsiť znova".
+    const applyResult = (res, d) => {
+      if (res.status === 400 && (d.error === "episode_mismatch" || d.error === "episode_since" || d.error === "key_required")) {
+        // Terminal validation (server ValueError→400): refused BEFORE effects
+        // for this exact episode — successor untouched, remove only this token.
+        clearTok();
+        { S.arbNotice = ""; S.arbMsg = `Hlásenie pre túto epizódu bolo odmietnuté (HTTP 400: ${d.error}) — server odmietol pred akýmkoľvek efektom, lokálny token odstránený. Nástupca nebol dotknutý.`; }
+        renderArbBody();
+        return "terminal-400";
+      }
       if (res.status === 200 && d.ok === true && d.status === "complete") {
         clearTok();
         { S.arbMsg = ""; S.arbNotice = d.replayed ? "Nahlásenie opakovane potvrdené (rovnaké review_id)." : "Nesprávna zhoda nahlásená."; }
         if (badBtn.isConnected) badBtn.remove();
         renderArbBody(); loadArb();
-      } else if (res.status === 404) {
+        return "complete";
+      }
+      if (res.status === 404) {
         // Contract: report_not_found (explicit id) or episode-bound miss
         // (no journal row for this episode, live mismatch/gone) proved no
         // insert for THIS episode. Remove only this token.
         clearTok();
         { S.arbNotice = ""; S.arbMsg = `Hlásenie pre túto epizódu nenájdené (HTTP 404: ${d.error || "not_found"}) — token odstránený, nástupca nedotknutý.`; }
         renderArbBody();
-      } else if (res.status === 409) {
+        return "gone-404";
+      }
+      if (res.status === 409) {
         keep();
-        { S.arbNotice = ""; S.arbMsg = `Nahlásenie pozastavené archívnou bránou (HTTP 409): ${d.error || "archive_blocked"} — token zostáva uložený (journal mohol vzniknúť), skúste tlačidlo „Skúsiť znova“ hore po obnovení zápisu.`; }
+        { S.arbNotice = ""; S.arbMsg = `Nahlásenie pozastavené archívnou bránou (HTTP 409): ${d.error || "archive_blocked"} — ${storedNote()} (journal mohol vzniknúť), skúste tlačidlo „Skúsiť znova“ hore po obnovení zápisu.`; }
         renderArbBody();
-      } else if (d.retryable || res.status === 503 || res.status === 502) {
+        return "blocked-409";
+      }
+      if (d.retryable || res.status === 503 || res.status === 502) {
         keep();
-        if (window.confirm(`Hlásenie je čiastočné (HTTP ${res.status}: ${d.error || d.review_error || d.archive_error || d.override_error || "retryable"}). Token (epizóda ${tok.episode_since}) je uložený pred odoslaním a tlačidlo „Skúsiť znova“ zostane dostupné aj po obnovení/prune karty. Chcete skúsiť znova hneď?`)) {
+        return "retryable";
+      }
+      if (res.status === 200 && d.state) {
+        clearTok();
+        S.arb = d.state; ++S.arbReq; { S.arbMsg = ""; S.arbNotice = "Nesprávna zhoda nahlásená."; } renderArbBody();
+        return "complete";
+      }
+      keep();
+      const parts = [];
+      if (d.override_error) parts.push(`ban: ${d.override_error}`);
+      if (d.archive_error) parts.push(`archív: ${d.archive_error}`);
+      if (d.review_error) parts.push(`review: ${d.review_error}`);
+      { S.arbNotice = ""; S.arbMsg = `Nahlásenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || parts.join("; ") || "neznáma chyba"}`; }
+      renderArbBody();
+      return "failed";
+    };
+    try {
+      let res = await sendIncorrect();
+      let d = res.data || {};
+      adopt(d);
+      const outcome = applyResult(res, d);
+      if (outcome === "retryable") {
+        keep();
+        if (window.confirm(`Hlásenie je čiastočné (HTTP ${res.status}: ${d.error || d.review_error || d.archive_error || d.override_error || "retryable"}). Token (epizóda ${tok.episode_since}) je uložený pred odoslaním — ${storedNote()} — a tlačidlo „Skúsiť znova“ zostane dostupné ${imStorageVolatile() ? "kým je otvorená táto stránka" : "aj po obnovení/prune karty"}. Chcete skúsiť znova hneď?`)) {
           res = await sendIncorrect();
           d = res.data || {};
           adopt(d);
-          if (res.status === 200 && d.ok === true && d.status === "complete") {
-            clearTok();
-            { S.arbMsg = ""; S.arbNotice = "Nahlásenie dokončené (rovnaké review_id)."; }
-            if (badBtn.isConnected) badBtn.remove();
-            renderArbBody(); loadArb();
-          } else if (res.status === 404) {
-            clearTok();
-            { S.arbNotice = ""; S.arbMsg = `Opakovanie nenájdené (HTTP 404: ${d.error || "not_found"}) — token odstránený, nástupca nedotknutý.`; }
-            renderArbBody();
-          } else if (res.status === 409) {
-            keep();
-            { S.arbNotice = ""; S.arbMsg = `Opakovanie pozastavené (HTTP 409) — token zostáva uložený.`; }
-            renderArbBody();
-          } else {
+          if (applyResult(res, d) === "retryable") {
             keep();
             { S.arbNotice = ""; S.arbMsg = `Hlásenie stále čaká — použite tlačidlo „Skúsiť znova“ v bani hore (HTTP ${res.status}).`; }
             renderArbBody();
           }
         } else {
-          { S.arbNotice = ""; S.arbMsg = `Hlásenie je uložené a čaká — tlačidlo „Skúsiť znova“ je v bani hore aj po obnovení stránky/prune karty.`; }
+          { S.arbNotice = ""; S.arbMsg = `Hlásenie je uložené a čaká — tlačidlo „Skúsiť znova“ je v bani hore ${imStorageVolatile() ? ` (${storedNote()})` : `aj po obnovení stránky/prune karty (${storedNote()})`}.`; }
           renderArbBody();
         }
-      } else if (res.status === 200 && d.state) {
-        clearTok();
-        S.arb = d.state; ++S.arbReq; { S.arbMsg = ""; S.arbNotice = "Nesprávna zhoda nahlásená."; } renderArbBody();
-      } else {
-        keep();
-        const parts = [];
-        if (d.override_error) parts.push(`ban: ${d.override_error}`);
-        if (d.archive_error) parts.push(`archív: ${d.archive_error}`);
-        if (d.review_error) parts.push(`review: ${d.review_error}`);
-        { S.arbNotice = ""; S.arbMsg = `Nahlásenie zlyhalo (HTTP ${res.status}): ${d.error || d.message || parts.join("; ") || "neznáma chyba"}`; }
-        renderArbBody();
       }
     } catch (err) {
       keep();
-      { S.arbNotice = ""; S.arbMsg = `Nahlásenie sa nepodarilo odoslať: ${err.message} — token (pred odoslaním) zostáva, skúste tlačidlo „Skúsiť znova“ hore.`; }
+      { S.arbNotice = ""; S.arbMsg = `Nahlásenie sa nepodarilo odoslať: ${err.message} — token (pred odoslaním) ${storedNote()}, skúste tlačidlo „Skúsiť znova“ hore.`; }
       renderArbBody();
     } finally {
       if (badBtn.isConnected) { badBtn.disabled = false; if (badBtn.textContent === "Nahlasujem…") badBtn.textContent = origText; }

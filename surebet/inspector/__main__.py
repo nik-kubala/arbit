@@ -55,26 +55,11 @@ def _startup_archive_replay(writer, journal_path, drain_pending) -> None:
     if not writer.recovery_held and getattr(writer, "_startup_gate_done", False):
         writer.flush()                       # gate už raz uvoľnená: len obyčajný replay, žiadny re-drain
         return
-    if writer.recovery_held:
-        # Opakovaný pass za gate: len journal drain + probe (žiadny re-hold).
-        try:
-            drain_pending()
-        except Exception:
-            log.exception("Štartový replay incorrect-match journalu zlyhal; journal ostáva pending.")
-        try:
-            blocked = IncorrectMatchJournal.has_unarchived_at_path(journal_path)
-        except Exception:
-            log.exception("Probe incorrect-match journalu zlyhal — recovery ostáva fail-closed odsunutá.")
-            blocked = True
-        if blocked:
-            log.error("Incorrect-match journal má nearchivovaný intent — interrupted recovery je "
-                      "odložená, kým sa terminál originálnej transakcie nezarchívuje.")
-            return
-        writer.release_recovery()
-        writer._startup_gate_done = True
-        writer.recover()
-        return
-    writer.hold_recovery()
+    if not writer.recovery_held:
+        writer.hold_recovery()
+    # Journal mutations require an empty RAM queue. Promote it while the
+    # interrupted marker is fenced; otherwise both gates wait on each other.
+    writer.flush()
     try:
         drain_pending()
     except Exception:

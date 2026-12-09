@@ -90,16 +90,22 @@ class IncorrectMatchJournal:
     def latest_for_key(self, key):
         return self._one('opp_key=? ORDER BY (override_done AND archived AND review_done), created_at DESC LIMIT 1', key)
 
-    def _list(self, predicate, limit):
+    def _list(self, predicate, limit, after=None):
+        clause = ' WHERE ' + predicate
+        params = []
+        if after is not None:
+            clause += ' AND (created_at, rowid) > (?, ?)'
+            params += [after[0], after[1]]
+        clause += ' ORDER BY created_at, rowid LIMIT ?'
+        params.append(limit)
         with closing(self._connect()) as db:
-            return [self._row(row) for row in db.execute('SELECT * FROM incorrect_match_reports WHERE ' + predicate +
-                    ' ORDER BY created_at, rowid LIMIT ?', (limit,))]
+            return [self._row(row) for row in db.execute('SELECT rowid, * FROM incorrect_match_reports' + clause, params)]
 
-    def list_incomplete(self, limit=50):
-        return self._list('NOT (override_done AND archived AND review_done)', limit)
+    def list_incomplete(self, limit=50, after=None):
+        return self._list('NOT (override_done AND archived AND review_done)', limit, after)
 
-    def list_unarchived(self, limit=50):
-        return self._list('NOT archived', limit)
+    def list_unarchived(self, limit=50, after=None):
+        return self._list('NOT archived', limit, after)
 
     def has_unarchived(self):
         with closing(self._connect()) as db:

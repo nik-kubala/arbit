@@ -469,6 +469,199 @@ async function main() {
     S(ctx).off = 0;
   }
 
+  // 19) Incorrect-match pending tokens: terminal 400 episode_mismatch removes
+  // only its own token; reason survives first-send loss; duplicate report_ids
+  // across attempts merge; unavailable storage stays honestly volatile.
+  {
+    const KEY = "surebet.inspector.arb.incorrect-match-pending";
+    const stored = () => JSON.parse(storage.get(KEY) || "[]");
+    S(ctx).af.min = ""; S(ctx).af.mode = "all"; S(ctx).off = 0;
+    S(ctx).arb = arbState([opp({ id: "imk1" })]); ctx.renderArbBody();
+    const posts = [];
+    let responder = async () => ({ status: 400, data: { error: "episode_mismatch" } });
+    ctx.fetch = async (url, opts) => {
+      posts.push(JSON.parse((opts && opts.body) || "{}"));
+      const r = await responder();
+      return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.data };
+    };
+
+    // 19a) Dedupe: same report_id via different attempts = one token (upsert
+    // and legacy-load paths), newest copy wins.
+    vm.runInContext(`imPendingSave([
+      {key:"imk1", report_id:"rep-dup", episode_since:100, attempt_id:"att-old", reason:"legacy reason", label:"A vs B", since:1},
+      {key:"imk1", report_id:"rep-dup", episode_since:100, attempt_id:"att-new", reason:"newer reason", label:"A vs B", since:2}]);`, ctx);
+    const loaded = vm.runInContext("imPendingLoad()", ctx);
+    ok("duplicate report_id deduped on load", loaded.length === 1 && loaded[0].attempt_id === "att-new", JSON.stringify(loaded));
+    vm.runInContext(`imPendingUpsert({key:"imk1", report_id:"rep-dup", episode_since:100, attempt_id:"att-third", reason:"third", label:"A vs B", since:3});`, ctx);
+    const afterUpsert = stored().filter((t) => t.report_id === "rep-dup");
+    ok("duplicate report_id merged on upsert", afterUpsert.length === 1 && afterUpsert[0].attempt_id === "att-third", JSON.stringify(stored()));
+    storage.clear(); vm.runInContext("imMemTokens = []; imDiskKnown = false; imDiskDirty = false; imPendingSave([]);", ctx);
+
+    // 19b) First-send terminal 400: real click handler, reason from prompt is
+    // kept in the persisted token and sent; 400 removes only this token and
+    // the banner names the error and the untouched successor.
+    ctx.window.prompt = () => "zlý pár (lokálny test)";
+    const badBtn = { disabled: false, textContent: "Incorrect match", isConnected: true,
+      getAttribute: (k) => (k === "data-incorrect-match" ? "imk1" : null) };
+    const fakeEv = { target: { closest: (sel) => (sel.includes("incorrect-match") ? badBtn : null) } };
+    const clickListeners = ((documentMock._listeners || {}).click || []).slice();
+    const cerrs = []; for (const fn of clickListeners) { try { await fn(fakeEv); } catch (e) { cerrs.push(String(e && e.stack || e)); } }
+    ok("first-send 400 no handler errors", cerrs.length === 0, cerrs.join(" | ").slice(0, 400));
+    ok("first-send sends reason", posts.length === 1 && posts[0].reason === "zlý pár (lokálny test)", JSON.stringify(posts));
+    ok("first-send 400 removes token", stored().length === 0, JSON.stringify(stored()));
+    const msg400 = S(ctx).arbMsg || "";
+    ok("first-send 400 banner names mismatch + untouched successor",
+      msg400.includes("400") && msg400.includes("episode_mismatch") && msg400.includes("Nástupca nebol dotknutý"), msg400);
+    ok("first-send 400 leaves no pending banner", !vm.runInContext("imPendingBanner()", ctx), vm.runInContext("imPendingBanner()", ctx));
+
+    // 19c) Lost first response (fetch throws before any journal row): token
+    // keeps reason+attempt+episode; banner shows durable wording; retry
+    // re-sends the same reason; success removes the token.
+    posts.length = 0;
+    responder = async () => { throw new Error("network down"); };
+    const badBtn2 = { disabled: false, textContent: "Incorrect match", isConnected: true,
+      getAttribute: (k) => (k === "data-incorrect-match" ? "imk1" : null) };
+    const ev2 = { target: { closest: (sel) => (sel.includes("incorrect-match") ? badBtn2 : null) } };
+    for (const fn of clickListeners) { try { await fn(ev2); } catch (e) { cerrs.push(String(e && e.stack || e)); } }
+    const kept = stored();
+    ok("lost first send keeps token", kept.length === 1 && kept[0].reason === "zlý pár (lokálny test)" && !!kept[0].attempt_id && kept[0].episode_since === NOW0 - 120, JSON.stringify(kept));
+    const banner = vm.runInContext("imPendingBanner()", ctx);
+    ok("banner durable wording honest", banner.includes("token zostáva uložený") && !banner.includes("len v pamäti stránky"), banner.slice(0, 400));
+
+    posts.length = 0;
+    responder = async () => ({ status: 200, data: { ok: true, status: "complete", report_id: "rep-19c", episode_since: NOW0 - 120 } });
+    await vm.runInContext("imRetryToken(imPendingLoad()[0], null)", ctx);
+    ok("retry resends preserved reason + attempt", posts.length === 1 && posts[0].reason === "zlý pár (lokálny test)" && posts[0].attempt_id === kept[0].attempt_id, JSON.stringify(posts));
+    ok("retry success removes merged token", stored().length === 0, JSON.stringify(stored()));
+
+    // 19d) Retry terminal 400: removes only this token, sibling token for the
+    // same key (successor episode) stays untouched.
+    vm.runInContext(`imPendingSave([
+      {key:"imk1", report_id:"rep-old", episode_since:${NOW0 - 120}, attempt_id:"att-old", reason:"stará epizóda", label:"A vs B", since:1},
+      {key:"imk1", report_id:null, episode_since:${NOW0 - 60}, attempt_id:"att-succ", reason:"nástupca", label:"A vs B", since:2}]);`, ctx);
+    posts.length = 0;
+    responder = async () => ({ status: 400, data: { error: "episode_mismatch" } });
+    await vm.runInContext("imRetryToken(imPendingLoad().find(t => t.attempt_id === 'att-old'), null)", ctx);
+    const left = stored();
+    ok("retry 400 removes only own token", left.length === 1 && left[0].attempt_id === "att-succ", JSON.stringify(left));
+    ok("retry 400 banner names mismatch", (S(ctx).arbMsg || "").includes("episode_mismatch") && (S(ctx).arbMsg || "").includes("400"), S(ctx).arbMsg);
+
+    // 19e) Unavailable storage: both read and write throw → tokens stay
+    // usable in memory (volatile), banner + messages stay honest.
+    const realSet = ctx.localStorage.setItem;
+    const realGet = ctx.localStorage.getItem;
+    ctx.localStorage.setItem = () => { throw new Error("QuotaExceededError"); };
+    ctx.localStorage.getItem = () => { throw new Error("SecurityError"); };
+    vm.runInContext(`imPendingUpsert({key:"imk2", report_id:null, episode_since:123, attempt_id:"att-vol", reason:"volatile dôvod", label:"C vs D", since:5});`, ctx);
+    const vol = vm.runInContext("imPendingLoad()", ctx);
+    const volTok = vol.find((t) => t.attempt_id === "att-vol");
+    ok("volatile token usable in memory", !!volTok && volTok.reason === "volatile dôvod", JSON.stringify(vol));
+    ok("volatile flag set", vm.runInContext("imStorageVolatile()", ctx) === true);
+    const vBanner = vm.runInContext("imPendingBanner()", ctx);
+    ok("volatile banner honest", vBanner.includes("len v pamäti stránky"), vBanner.slice(0, 500));
+    posts.length = 0;
+    responder = async () => ({ status: 400, data: { error: "episode_mismatch" } });
+    await vm.runInContext("imRetryToken(imPendingLoad().find(t => t.attempt_id === 'att-vol'), null)", ctx);
+    ok("volatile 400 removes in-memory token", !vm.runInContext("imPendingLoad()", ctx).some((t) => t.attempt_id === "att-vol"));
+    ok("volatile 400 msg names mismatch", (S(ctx).arbMsg || "").includes("episode_mismatch"), S(ctx).arbMsg);
+    ctx.localStorage.setItem = realSet; ctx.localStorage.getItem = realGet;
+
+    // 19f) Review fixes: full reason preserved; unequal attempt_ids with same
+    // key+episode merge when report_id absent on a side, but distinct
+    // non-null report_ids never merge; other 400s keep the token; a 400
+    // episode_since validation error is terminal like episode_mismatch.
+    {
+      const longReason = "Dôvod " + "x".repeat(650);
+      vm.runInContext(`imPendingSave([
+        {key:"imk1", report_id:null, episode_since:${NOW0 - 120}, attempt_id:"att-a", reason:${JSON.stringify(longReason)}, label:"A vs B", since:1},
+        {key:"imk1", report_id:null, episode_since:${NOW0 - 120}, attempt_id:"att-b", reason:"kratší", label:"A vs B", since:2}]);`, ctx);
+      const loadedLong = vm.runInContext("imPendingLoad()", ctx);
+      ok("same key+episode unequal attempts dedupe (one report absent)",
+        loadedLong.length === 1 && loadedLong[0].attempt_id === "att-b" && loadedLong[0].reason === "kratší", JSON.stringify(loadedLong).slice(0, 300));
+      vm.runInContext(`imPendingSave([
+        {key:"imk1", report_id:null, episode_since:${NOW0 - 120}, attempt_id:"att-a", reason:${JSON.stringify(longReason)}, label:"A vs B", since:1}]);`, ctx);
+      const full = vm.runInContext("imPendingLoad()", ctx);
+      ok("reason preserved in full on load", full.length === 1 && full[0].reason.length === 650 + "Dôvod ".length, String(full[0] && full[0].reason && full[0].reason.length));
+      // Distinct non-null report_ids on same key+episode: never merge.
+      vm.runInContext(`imPendingSave([
+        {key:"imk1", report_id:"rep-1", episode_since:${NOW0 - 120}, attempt_id:"att-1", reason:"r1", label:"A vs B", since:1},
+        {key:"imk1", report_id:"rep-2", episode_since:${NOW0 - 120}, attempt_id:"att-2", reason:"r2", label:"A vs B", since:2}]);`, ctx);
+      const distinct = vm.runInContext("imPendingLoad()", ctx);
+      ok("distinct report_ids never merge on episode fallback", distinct.length === 2, JSON.stringify(distinct));
+      // One-sided report_id + same key+episode: merges (newest wins).
+      vm.runInContext(`imPendingSave([
+        {key:"imk1", report_id:null, episode_since:${NOW0 - 120}, attempt_id:"att-pre", reason:"pre", label:"A vs B", since:1},
+        {key:"imk1", report_id:"rep-9", episode_since:${NOW0 - 120}, attempt_id:"att-post", reason:"post", label:"A vs B", since:2}]);`, ctx);
+      const oneSided = vm.runInContext("imPendingLoad()", ctx);
+      ok("one-sided report_id merges same episode", oneSided.length === 1 && oneSided[0].report_id === "rep-9", JSON.stringify(oneSided));
+      // Generic 400 (unknown error): token KEPT — only known validation
+      // errors are terminal.
+      posts.length = 0;
+      responder = async () => ({ status: 400, data: { error: "some_other_validation" } });
+      await vm.runInContext("imRetryToken(imPendingLoad()[0], null)", ctx);
+      ok("generic 400 keeps token", vm.runInContext("imPendingLoad()", ctx).length === 1 && (S(ctx).arbMsg || "").includes("400"), S(ctx).arbMsg);
+      // Known validation 400 episode_since: terminal removal.
+      responder = async () => ({ status: 400, data: { error: "episode_since" } });
+      await vm.runInContext("imRetryToken(imPendingLoad()[0], null)", ctx);
+      ok("400 episode_since terminal removes token",
+        vm.runInContext("imPendingLoad()", ctx).length === 0 && (S(ctx).arbMsg || "").includes("episode_since"), S(ctx).arbMsg);
+    }
+
+    // 19g) Temporary localStorage READ failure recovers without resurrecting
+    // deleted tokens or erasing stored ones; failed WRITE stays volatile.
+    {
+      storage.clear();
+      vm.runInContext(`imMemTokens = []; imDiskKnown = false; imDiskDirty = false;
+        imPendingSave([
+          {key:"imk1", report_id:"rep-disk-1", episode_since:111, attempt_id:"att-disk-1", reason:"disk jedna", label:"A vs B", since:1},
+          {key:"imk1", report_id:"rep-disk-2", episode_since:222, attempt_id:"att-disk-2", reason:"disk dva", label:"A vs B", since:2}]);`, ctx);
+      // Read fails temporarily: load serves memory + marks dirty; disk intact.
+      const realGet = ctx.localStorage.getItem;
+      ctx.localStorage.getItem = () => { throw new Error("SecurityError"); };
+      const duringFail = vm.runInContext("imPendingLoad()", ctx);
+      ok("failed read serves memory, marks volatile",
+        duringFail.length === 2 && vm.runInContext("imStorageVolatile()", ctx) === true, JSON.stringify(duringFail));
+      ok("failed read leaves stored tokens untouched",
+        JSON.parse(storage.get(KEY) || "[]").length === 2, storage.get(KEY));
+      // Operator deletes one token while reads fail (remove works on memory,
+      // persisted on next successful write).
+      vm.runInContext("imPendingRemove(imPendingLoad().find(t => t.attempt_id === 'att-disk-1'), 'imk1');", ctx);
+      ctx.localStorage.getItem = realGet;
+      const recovered = vm.runInContext("imPendingLoad()", ctx);
+      ok("read recovery does not resurrect deleted token",
+        recovered.length === 1 && recovered[0].attempt_id === "att-disk-2", JSON.stringify(recovered));
+      ok("read recovery clears volatile flag", vm.runInContext("imStorageVolatile()", ctx) === false);
+      // Next save persists merged memory to disk (deleted stays deleted).
+      vm.runInContext("imPendingSave(imPendingLoad());", ctx);
+      ok("recovery save persists merged state", JSON.parse(storage.get(KEY) || "[]").length === 1, storage.get(KEY));
+    }
+
+    // 19h) Volatile partial confirm must NOT promise availability "aj po
+    // obnovení" — capture the confirm text while storage is unavailable.
+    {
+      storage.clear();
+      vm.runInContext("imMemTokens = []; imDiskKnown = false; imDiskDirty = false;", ctx);
+      ctx.localStorage.setItem = () => { throw new Error("QuotaExceededError"); };
+      ctx.window.confirm = () => false;
+      let confirmText = "";
+      const prevConfirm = ctx.window.confirm;
+      ctx.window.confirm = (t) => { confirmText = String(t); return false; };
+      posts.length = 0;
+      responder = async () => ({ status: 503, data: { ok: false, status: "partial", retryable: true, error: "review_pending", report_id: "rep-vol-partial" } });
+      const btn = { disabled: false, textContent: "Incorrect match", isConnected: true,
+        getAttribute: (k) => (k === "data-incorrect-match" ? "imk1" : null) };
+      const ev = { target: { closest: (sel) => (sel.includes("incorrect-match") ? btn : null) } };
+      for (const fn of clickListeners) { try { await fn(ev); } catch (e) { cerrs.push(String(e && e.stack || e)); } }
+      ok("volatile partial confirm captured", confirmText.length > 0, confirmText.slice(0, 200));
+      ok("volatile confirm never promises reload survival",
+        !confirmText.includes("aj po obnovení") && confirmText.includes("kým je otvorená táto stránka"), confirmText.slice(0, 400));
+      ok("volatile partial msg honest",
+        !(S(ctx).arbMsg || "").includes("aj po obnovení stránky") && (S(ctx).arbMsg || "").includes("len v pamäti stránky"), S(ctx).arbMsg);
+      ctx.window.confirm = prevConfirm;
+      ctx.localStorage.setItem = realSet;
+    }
+  }
+
   console.log(results.join("\n"));
   console.log("arbview DOM: OK");
 }

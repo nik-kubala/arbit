@@ -548,6 +548,12 @@ def test_locked_review_queue_survives_tick_prune_and_restart():
             key, row = next(iter(arb.lanes["A"].opps.items()))
             legs = json.loads(json.dumps(row["legs"]))
             at = clock()
+            # Lost first POST, no journal: same key now belongs to a later episode.
+            code, mismatch = post({"key": key, "attempt_id": "previous-episode", "reason": "old reason",
+                                   "episode_since": row["active_since"] - 1})
+            assert code == 400 and mismatch["error"] == "episode_mismatch", (code, mismatch)
+            assert row["state"] == "active" and not terminal(key)
+            assert arb._imj_read_attempt("previous-episode") is None
             with closing(sqlite3.connect(root / "review.db")) as lock:
                 lock.execute("BEGIN IMMEDIATE")
                 code, partial = post({"key": key, "reason": "wrong participants", "author": "local-test"})
@@ -708,6 +714,308 @@ def test_held_drain_prioritizes_unarchived_over_review_only() -> None:
             writer.close()
             hist.close()
 
+def _crash_driver_main() -> None:
+    """Subprocess driver: real report_incorrect_match against a REAL ReviewQueue.
+    HARD-CRASHES (os._exit, no cleanup/flush — the closest deterministic
+    approximation of process death) either inside submit BEFORE the queue
+    COMMIT (mode=before: nothing persisted) or AFTER the real submit returned
+    its committed receipt but BEFORE _im_record_review can journal it
+    (mode=after: proposal durable, journal review_done still 0, DB marker
+    review_claimed=1 stale from the dead process). Parent then restarts a
+    fresh ArbSearch on the same dirs and lets the AUTOMATIC drain replay
+    (run_once/start tick — no manual _im_drive/report retry) complete it."""
+    import sys as _sys
+    mode = os.environ["IM_CRASH_MODE"]
+    root = Path(os.environ["IM_CRASH_ROOT"])
+    from ..review_queue import ReviewQueue
+    arb, _, _, hist, _, _, registry = _setup(_Clock(), str(root), block=False)
+    real = ReviewQueue(str(root / "review.db"), registry_path=registry)
+    if mode == "after":
+        def _crash_after_commit(**kw):
+            real.submit(**kw)
+            _sys.stdout.flush()
+            os._exit(3)
+        arb.review_queue = SimpleNamespace(submit=_crash_after_commit)
+    else:
+        def _crash_before_commit(**kw):
+            _sys.stdout.flush()
+            os._exit(4)
+        arb.review_queue = SimpleNamespace(submit=_crash_before_commit)
+    with patch.object(config, "MATCH_STORE_FILE", registry):
+        arb.run_once()
+        key = next(iter(arb.lanes["A"].opps))
+        print(f"KEY={key}", flush=True)
+        arb.report_incorrect_match(key, author="op", reason="crash-test")
+    print("UNREACHABLE", flush=True)
+    _sys.exit(9)
+
+
+def test_stale_review_claimed_recovers_after_hard_crash() -> None:
+    """Stale review_claimed after process death: hard-crash before/after the
+    real ReviewQueue COMMIT; automatic restart replay (fresh ArbSearch +
+    tick drain, NO manual drive) finishes the report exactly once —
+    original evidence + observation_count preserved (once=True)."""
+    import subprocess
+    import sys as _sys
+    from ..review_queue import ReviewQueue
+    from .incorrect_match_journal import IncorrectMatchJournal
+    legs_by_mode = {}
+    for mode, crash_code in (("before", 4), ("after", 3)):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            clock = _Clock()
+            env = dict(os.environ, IM_CRASH_MODE=mode, IM_CRASH_ROOT=d,
+                       PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+            proc = subprocess.run(
+                [_sys.executable, "-m", "surebet.inspector.tests_archive_mutations",
+                 "--im-crash-driver"],
+                cwd=str(root), env=env, capture_output=True, text=True, timeout=120)
+            assert proc.returncode == crash_code, (mode, proc.returncode, proc.stdout, proc.stderr)
+            key = next(ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("KEY="))
+            # Dead process left the stale DB marker claim behind.
+            jpath = root / "registry.sqlite3.incorrect-match-journal.sqlite3"
+            rows = []
+            with sqlite3.connect(str(jpath)) as db:
+                db.row_factory = sqlite3.Row
+                rows = [dict(r) for r in db.execute(
+                    "SELECT report_id,payload_json,override_done,archived,review_done,review_claimed "
+                    "FROM incorrect_match_reports")]
+            assert len(rows) == 1, rows
+            jrow = rows[0]
+            assert jrow["override_done"] and jrow["archived"] and not jrow["review_done"], jrow
+            assert jrow["review_claimed"] == 1, ("stale DB marker must be present pre-restart", jrow)
+            payload = json.loads(jrow["payload_json"])
+            legs_by_mode[mode] = json.loads(json.dumps(payload["opportunity"]["legs"]))
+            if mode == "after":
+                # Real queue COMMIT survived the crash; journal never got the receipt.
+                q = ReviewQueue(str(root / "review.db"))
+                props = q.list_proposals()
+                assert len(props) == 1 and props[0]["observation_count"] == 1, props
+            else:
+                q = ReviewQueue(str(root / "review.db"))
+                assert q.list_proposals() == [], "before-commit crash must persist nothing"
+            # Restart: fresh process-state ArbSearch over the SAME dirs; pull the
+            # automatic tick drain only (run_once) — never a manual drive/retry.
+            arb, _, _, hist, _, _, registry = _setup(clock, d, block=False)
+            arb.review_queue = ReviewQueue(str(root / "review.db"), registry_path=registry)
+            try:
+                with patch.object(config, "MATCH_STORE_FILE", registry):
+                    assert jrow["report_id"] not in getattr(arb, "_im_review_inflight", set())
+                    arb.run_once()
+                jr = IncorrectMatchJournal(str(jpath)).get(jrow["report_id"])
+                assert jr["review_done"] and jr["review_id"] and not jr["review_claimed"], jr
+                props = arb.review_queue.list_proposals()
+                assert len(props) == 1, props
+                prop = props[0]
+                assert prop["observation_count"] == 1, prop
+                assert prop["reason"].endswith("crash-test"), prop["reason"]
+                example, = prop["fixture_examples"]
+                assert example["opportunity"]["legs"] == legs_by_mode[mode], example
+                assert example["report_id"] == jrow["report_id"], example
+                assert example["reported_at"] == jr["reported_at"], example
+            finally:
+                hist.close()
+
+def test_drain_fair_bounded_keyset_over_permanent_failures() -> None:
+    """Fair bounded drain: >50 permanently failing rows must not starve a
+    later recoverable row; per-stream keyset cursor advances one bounded page
+    per tick (no O(N) re-scan of the failing head), wraps deterministically
+    after the tail, and preserves failed rows/receipts. Both normal and
+    held/prioritized (unarchived-first) modes."""
+    from .incorrect_match_journal import IncorrectMatchJournal
+
+    def _seed(jarn, clock_t, n_fail):
+        for i in range(n_fail):
+            rid = f"imr-fail-{i:02d}"
+            jarn.create({"report_id": rid, "opp_key": f"fail:{i}",
+                         "episode_since": clock_t - 1000 + i, "fingerprint": "x",
+                         "pair_key": f"fail:{i}", "author": "op", "note": "perm-fail",
+                         "reported_at": clock_t - 1000 + i, "created_at": clock_t - 1000 + i,
+                         "updated_at": clock_t - 1000 + i,
+                         "payload": {"opportunity": {"legs": [], "event": {}}, "native_events": []},
+                         "finish_rows": [], "archive_batch_id": f"im-fail-{i}", "attempt_id": None})
+            jarn.update_phase(rid, override_done=True, archived=True, review_done=False,
+                              review_error="perm-fail", review_retryable=True)
+        rid_ok = "imr-ok-late"
+        jarn.create({"report_id": rid_ok, "opp_key": "ok:late",
+                     "episode_since": clock_t - 900, "fingerprint": "x",
+                     "pair_key": "ok:late", "author": "op", "note": "recoverable",
+                     "reported_at": clock_t - 900, "created_at": clock_t - 900,
+                     "updated_at": clock_t - 900,
+                     "payload": {"opportunity": {"legs": [], "event": {}}, "native_events": []},
+                     "finish_rows": [], "archive_batch_id": "im-ok-late", "attempt_id": None})
+        jarn.update_phase(rid_ok, override_done=True, archived=True, review_done=False,
+                          review_error="pending", review_retryable=True)
+        return rid_ok
+
+    def _failing_queue():
+        class _Q:
+            def __init__(self):
+                self.calls = []
+            def submit(self, **kw):
+                self.calls.append(kw["dedup_key"])
+                if "imr-ok-late" in kw["dedup_key"]:
+                    return {"proposal_id": "rev-ok-late"}
+                raise RuntimeError("permanent review failure")
+        return _Q()
+
+    for held in (False, True):
+        clock = _Clock()
+        with tempfile.TemporaryDirectory() as d:
+            arb, _, _, hist, _, _, registry = _setup(clock, d, block=False)
+            arb.review_queue = _failing_queue()
+            j = IncorrectMatchJournal(registry + ".incorrect-match-journal.sqlite3")
+            rid_ok = _seed(j, clock.t, 55)
+            # Held/prioritized mode must keep its gate writer; empty finish_rows
+            # archives without touching it, so the run stays hermetic.
+            if held:
+                arb.archive_writer = SimpleNamespace(recovery_held=True)
+            try:
+                arb._im_drain_pending()   # tick 1: first bounded page only
+                assert not j.get(rid_ok)["review_done"], j.get(rid_ok)
+                assert j.get(rid_ok)["review_id"] is None, j.get(rid_ok)
+                assert len(arb.review_queue.calls) <= 50, arb.review_queue.calls
+                arb._im_drain_pending()   # tick 2: cursor page reaches the recoverable row
+                ok = j.get(rid_ok)
+                assert ok["review_done"] and ok["review_id"] == "rev-ok-late", ok
+                # Failed rows and their receipts are preserved verbatim.
+                for i in range(55):
+                    row = j.get(f"imr-fail-{i:02d}")
+                    assert row is not None and not row["review_done"], (i, row)
+                    assert row["review_error"], ("receipt lost", i, row)
+                # Wraparound determinism: next ticks still re-attempt failures
+                # (bounded, from the head again) and never lose the receipt.
+                before = len(arb.review_queue.calls)
+                arb._im_drain_pending()
+                assert len(arb.review_queue.calls) > before, arb.review_queue.calls
+                assert j.get(rid_ok)["review_id"] == "rev-ok-late"
+            finally:
+                hist.close()
+
+def test_tick_never_waits_behind_inflight_manual_review() -> None:
+    """Fence race (check-then-becomes-follower): a tick whose drain-check sees
+    the report FREE, then a manual drive starts and blocks in submit, then
+    the tick drives — the tick must return the truthful existing partial
+    immediately, never wait behind the manual submit, never re-enter it, and
+    never poll sqlite under the fence lock. A duplicate MANUAL drive waits
+    on the leader notify (no timed polling) and then reads the receipt."""
+    from .archive_writer import ArchiveWriter
+    from .incorrect_match_journal import IncorrectMatchJournal
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, _, _, hist, _, _, registry = _setup(clock, d, block=False)
+        writer = ArchiveWriter(hist, os.path.join(d, "pending-fence.sqlite3"), clock=clock)
+        assert writer.recover()
+        arb.archive_writer = writer
+        submitted = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        class BlockingQueue:
+            def submit(self, **kw):
+                calls.append(kw)
+                submitted.set()
+                assert release.wait(timeout=15), "fence test never released"
+                return {"proposal_id": "rev-fence"}
+
+        arb.review_queue = BlockingQueue()
+        try:
+            # Seed one archived-but-not-reviewed report straight in the journal
+            # so both drives target the review phase of the same id.
+            j = IncorrectMatchJournal(registry + ".incorrect-match-journal.sqlite3")
+            rid = "imr-fence-1"
+            j.create({"report_id": rid, "opp_key": "fence:key", "episode_since": clock.t,
+                      "fingerprint": "x", "pair_key": "fence:key", "author": "op",
+                      "note": "fence", "reported_at": clock.t, "created_at": clock.t,
+                      "updated_at": clock.t,
+                      "payload": {"opportunity": {"legs": [], "event": {}}, "native_events": []},
+                      "finish_rows": [], "archive_batch_id": "im-fence-1", "attempt_id": None})
+            j.update_phase(rid, override_done=True, archived=True)
+            # No sqlite IO under the fence: _imj_read explodes while held —
+            # proves tick/drain paths do zero timed reads under the lock, and
+            # the manual follower's receipt read happens outside it.
+            real_read = arb._imj_read
+            guard = {"on": False}
+
+            def guarded_read(*a, **kw):
+                if guard["on"]:
+                    raise AssertionError("sqlite read while fence held (timed polling)")
+                return real_read(*a, **kw)
+
+            arb._imj_read = guarded_read
+            manual = {}
+
+            def manual_drive():
+                try:
+                    manual["out"] = arb._im_drive(rid, replayed=False)
+                except BaseException as e:  # noqa: BLE001
+                    manual["error"] = e
+
+            follower = {}
+
+            def manual_follower():
+                try:
+                    follower["out"] = arb._im_drive(rid, replayed=True)
+                except BaseException as e:  # noqa: BLE001
+                    follower["error"] = e
+
+            tick_checked = threading.Event()
+            tick_continue = threading.Event()
+            real_drive = arb._im_drive
+            tick_results = []
+
+            def after_drain_check(report_id, **kwargs):
+                if kwargs.get("background"):
+                    tick_checked.set()
+                    assert tick_continue.wait(10)
+                result = real_drive(report_id, **kwargs)
+                if kwargs.get("background"):
+                    tick_results.append(result)
+                return result
+
+            arb._im_drive = after_drain_check
+            t_tick = threading.Thread(target=arb._im_drain_pending, daemon=True)
+            t_tick.start()
+            assert tick_checked.wait(10), "tick must pass the initial in-flight check"
+            t_manual = threading.Thread(target=manual_drive, daemon=True)
+            t_manual.start()
+            assert submitted.wait(timeout=15), "manual review submit never started"
+            assert rid in arb._im_review_inflight
+            # Duplicate manual drive: waits on notify, then reads receipt.
+            t_follower = threading.Thread(target=manual_follower, daemon=True)
+            t_follower.start()
+            t_follower.join(timeout=0.4)
+            assert t_follower.is_alive(), "manual follower must wait for the leader receipt"
+            # Now parked on the notify: prove no sqlite read happens under the
+            # fence by arming the guard and confirming the thread stays parked
+            # (a timed poll would trip the guard and die).
+            guard["on"] = True
+            t_follower.join(timeout=0.4)
+            assert t_follower.is_alive() and "error" not in follower, follower
+            guard["on"] = False
+            tick_continue.set()
+            t_tick.join(5)
+            assert not t_tick.is_alive(), "tick waited behind manual submission after its initial check"
+            assert len(tick_results) == 1 and not tick_results[0]["ok"], tick_results
+            assert len(calls) == 1, ("tick re-entered the manual submit", calls)
+            jrow = j.get(rid)
+            assert not jrow["review_done"] and jrow["review_claimed"], jrow
+            release.set()
+            t_manual.join(timeout=15)
+            t_follower.join(timeout=15)
+            t_tick.join(timeout=15)
+            assert not t_manual.is_alive() and not t_follower.is_alive(), "deadlock"
+            assert "error" not in manual and "error" not in follower, (manual, follower)
+            assert manual["out"]["ok"] and manual["out"]["review_id"] == "rev-fence", manual
+            assert follower["out"]["ok"] and follower["out"]["review_id"] == "rev-fence", follower
+            assert len(calls) == 1, ("duplicate manual re-submitted", calls)
+            assert j.get(rid)["review_done"]
+        finally:
+            release.set()
+            writer.close()
+            hist.close()
+
 
 def run() -> None:
     # Každý test si registráciu vytvára v TemporaryDirectory; config patch musí trvať
@@ -732,9 +1040,16 @@ def run() -> None:
         test_locked_review_queue_survives_tick_prune_and_restart()
         test_report_drive_releases_locks_during_review_submit()
         test_held_drain_prioritizes_unarchived_over_review_only()
+        test_stale_review_claimed_recovers_after_hard_crash()
+        test_drain_fair_bounded_keyset_over_permanent_failures()
+        test_tick_never_waits_behind_inflight_manual_review()
     _outer.cleanup()
 
 
 if __name__ == "__main__":
-    run()
-    print("archive mutations RAM admission tests OK")
+    import sys as _sys_main
+    if "--im-crash-driver" in _sys_main.argv:
+        _crash_driver_main()
+    else:
+        run()
+        print("archive mutations RAM admission tests OK")

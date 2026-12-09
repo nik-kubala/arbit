@@ -92,8 +92,10 @@ class ArchiveWriter:
         self._closed = False
         self._ram: dict = {}                          # op_id -> (kind, serialized_payload), poradie vloženia = FIFO
         self._marker_registered = False
+        self._marker_op_id: str | None = None          # startup marker z hold_recovery/_ensure_marker
         self._recovery_held = False                    # startup gate (pozri hold_recovery)
         self._gate_seq = 0                             # seq maximá pri gate: prior rady ≤ gate_seq
+        self._gate_seq_lazy = False                    # marker len v RAM pri gate: hranicu odvodiť z jeho seq po promocí
         self._gate_ram: frozenset = frozenset()         # op_ids prítomné v RAM pri gate (prior proces)
         self._before_recovery: set = set()              # op_ids terminálov originálnej transakcie (za gate)
         self._recovered = False
@@ -328,7 +330,11 @@ class ArchiveWriter:
             self._gate_ram = frozenset(self._ram)
             self._recovery_held = True
             self._marker_registered = True
-            self._enqueue_locked(uuid.uuid4().hex, "recover", _canonical({"at": self._clock()}))
+            marker_id = uuid.uuid4().hex
+            self._marker_op_id = marker_id
+            self._enqueue_locked(marker_id, "recover", _canonical({"at": self._clock()}))
+            if marker_id in self._ram:
+                self._gate_seq_lazy = True
 
     def release_recovery(self) -> None:
         """Uvoľní startup gate; ďalší flush/recover aplikuje v sekvencii:
@@ -336,6 +342,7 @@ class ArchiveWriter:
         with self._lock:
             self._recovery_held = False
             self._gate_seq = 0
+            self._gate_seq_lazy = False
             self._gate_ram = frozenset()
 
     @property
@@ -382,7 +389,9 @@ class ArchiveWriter:
     def _ensure_marker_locked(self) -> None:
         if not self._marker_registered:
             self._marker_registered = True
-            self._enqueue_locked(uuid.uuid4().hex, "recover", _canonical({"at": self._clock()}))
+            marker_id = uuid.uuid4().hex
+            self._marker_op_id = marker_id
+            self._enqueue_locked(marker_id, "recover", _canonical({"at": self._clock()}))
 
     def _submit(self, op_id: str, kind: str, payload_obj, *, before_recovery: bool = False) -> bool:
         canonical = _canonical(payload_obj)             # programátorská chyba: raise hneď, bez queue
@@ -479,7 +488,10 @@ class ArchiveWriter:
     def _persist_ram_locked(self, limit: int = DRAIN_LIMIT) -> bool:
         """Perzistuj RAM ops STRIKTNE FIFO, najviac `limit` na volanie; prvá chyba zastaví.
         True = RAM je vyprázdnená do DB. False s ešte neprázdnou RAM != chyba sama osebe
-        (cap), ale drain vtedy musí aplikovať už perzistovaný prefix pred novšími ops."""
+        (cap), ale drain vtedy musí aplikovať už perzistovaný prefix pred novšími ops.
+        Promocí je gate-nezávislá (inak RAM marker/post-gate op terminálne
+        blokuje flush aj pri zdravej DB a terminál za nimi nikdy nevstúpi do
+        sekvencie); startup gate fence-uje LEN aplikáciu v _drain_locked."""
         if not self._reserve_ok_locked():
             return False
         if self._con is None:
@@ -492,8 +504,6 @@ class ArchiveWriter:
                 return False
             op_id = next(iter(self._ram))
             kind, payload = self._ram[op_id]
-            if self._gated_skip_locked(10**18, op_id, kind):
-                return False                     # post-gate RAM admission čaká na marker (fail-closed, bez DB zápisu)
             try:
                 self._con.execute(
                     "INSERT INTO archive_pending (op_id, kind, payload, created_at) VALUES (?,?,?,?)",
@@ -506,6 +516,8 @@ class ArchiveWriter:
                 self._drop_con_locked()
                 return False
             del self._ram[op_id]
+            if self._gate_seq_lazy and op_id == self._marker_op_id:
+                self._derive_gate_seq_locked()
             promoted += 1
         return True
 
@@ -584,6 +596,22 @@ class ArchiveWriter:
                 break                            # len preskočené riadky: žiadny ďalší pokrok možný
         return False if (ram_blocked or self._is_any_pending_locked()) else not self._ram
 
+    def _derive_gate_seq_locked(self) -> None:
+        """Lazy hranica (marker len v RAM pri gate, DB nedohoditeľná):
+        po perzistovaní startup markeru je jeho seq nová prior hranica —
+        všetko s menším seq (vrátane preexistujúcich pending riadkov,
+        ktoré pri _con=None neboli klasifikovateľné) je prior."""
+        if not self._gate_seq_lazy or not self._marker_op_id or self._con is None:
+            return
+        try:
+            row = self._con.execute("SELECT seq FROM archive_pending WHERE op_id = ?",
+                                    (self._marker_op_id,)).fetchone()
+        except sqlite3.Error:
+            return
+        if row is not None:
+            self._gate_seq = int(row[0]) - 1
+            self._gate_seq_lazy = False
+
     def _gated_skip_locked(self, seq: int, op_id: str, kind: str) -> bool:
         """True = riadok sa počas startup gate NEaplikuje (ostáva v sekvencii).
         `before_recovery` terminály poznáme podľa `_before_recovery` množiny;
@@ -595,6 +623,13 @@ class ArchiveWriter:
         if op_id in getattr(self, "_before_recovery", frozenset()):
             return False
         if op_id in self._gate_ram:
+            return False
+        if self._gate_seq_lazy:
+            # Hranica ešte neukotvená (marker v RAM): DB riadok s seq menším
+            # než budúci marker seq je prior — ale bez marker seq nevieme;
+            # povolené RAM prior/terminály už zachytíme vyššie. DB riadky
+            # bez kotvy POVAŽUJEME za prior (sú preexistujúce, vznikli pred
+            # reconnectom — po perzistovaní markeru sa hranica derivuje).
             return False
         return seq > self._gate_seq
 
