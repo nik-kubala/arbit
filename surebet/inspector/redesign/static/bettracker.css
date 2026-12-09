@@ -1,0 +1,116 @@
+/* BetTracker – prefix bt-; tokeny z app.css. */
+.bt-page { display: flex; flex-direction: column; gap: 16px; }
+.bt-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.bt-head h2 { font-size: 24px; }
+.bt-head p { margin: 4px 0 0; }
+.bt-info { font-size: 13px; }
+.bt-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 14px; }
+.bt-cards { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+.bt-span8 { grid-column: span 8; }
+.bt-span4 { grid-column: span 4; }
+.bt-history { grid-column: 1 / -1; }
+.bt-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.bt-card-head h3 { font-size: 15px; }
+.bt-stat-top { display: flex; justify-content: space-between; align-items: center; color: var(--muted); margin-bottom: 8px; }
+.bt-stat-label { font-size: 12px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
+.bt-stat-value { font-size: 26px; font-weight: 750; letter-spacing: -.02em; line-height: 1.1; }
+.bt-stat-sub { font-size: 12.5px; margin-top: 6px; }
+.bt-nav { display: flex; align-items: center; gap: 6px; flex: none; }
+.bt-cal-title { font-weight: 650; min-width: 130px; text-align: center; }
+.bt-week-total { display: flex; justify-content: space-between; border-top: 1px solid var(--border); padding-top: 10px; margin-top: 4px; font-weight: 650; }
+.bt-donut-row { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.bt-legend { display: flex; flex-direction: column; gap: 7px; flex: 1; min-width: 170px; }
+.bt-legend-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.bt-swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.bt-mini-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.bt-mini-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.bt-mini-row .num { margin-left: auto; }
+
+/* kalendár */
+.bt-cal-dow, .bt-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.bt-cal-dow { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 6px; }
+.bt-cal-dow span { text-align: center; }
+.bt-cal-cell { min-height: 58px; border: 1px solid var(--border); border-radius: 10px; padding: 7px 8px; display: flex; flex-direction: column; gap: 2px; background: var(--surface-2); }
+.bt-cal-cell.bt-cal-empty { background: transparent; border-color: transparent; }
+.bt-cal-cell.bt-pos { background: #3ddc9718; border-color: #3ddc9755; }
+.bt-cal-cell.bt-neg { background: #ff5d6c18; border-color: #ff5d6c55; }
+.bt-cal-cell.bt-zero { background: var(--surface-3); }
+.bt-cal-day { font-size: 12px; color: var(--muted); font-weight: 650; }
+.bt-cal-val { font-size: 12.5px; font-weight: 700; }
+.bt-cal-foot { margin-top: 10px; font-size: 13px; }
+
+/* zostatky */
+.bt-balances { display: flex; flex-direction: column; gap: 8px; }
+.bt-balance-row { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface-2); }
+.bt-balance-nums { display: flex; flex-direction: column; gap: 1px; font-size: 12.5px; flex: 1; min-width: 0; }
+.bt-log-title { margin: 16px 0 8px; font-size: 13px; }
+.bt-log { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.bt-log-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border-radius: 8px; background: var(--surface-2); }
+
+/* história */
+.bt-history-head { flex-wrap: wrap; }
+.bt-history-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bt-search { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.bt-search .input { width: 260px; }
+.bt-filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.bt-table-wrap { overflow-x: auto; }
+.bt-table { min-width: 760px; }
+.bt-bet-row { cursor: pointer; }
+.bt-bet-title { font-weight: 650; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bt-bet-sub { font-size: 12.5px; margin-top: 2px; }
+.bt-bet-books { display: flex; flex-direction: column; gap: 4px; }
+.bt-bet-book { display: inline-flex; gap: 7px; align-items: center; font-size: 12.5px; }
+.bt-demo-pill { font-size: 10.5px; }
+.bt-demo-banner { font-size: 12px; }
+
+/* detail a vyhodnotenie */
+.bt-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.bt-detail-title { font-size: 18px; margin-bottom: 4px; }
+.bt-legs-head, .bt-leg { display: grid; grid-template-columns: 1.5fr 1.2fr .55fr .8fr .8fr .9fr; gap: 10px; align-items: center; }
+.bt-legs-head { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 8px 10px 4px; }
+.bt-legs-head .r, .bt-leg .r { text-align: right; }
+.bt-legs { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.bt-leg { padding: 9px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-size: 13px; }
+.bt-leg-book { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.bt-leg-name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bt-leg-market { font-size: 12.5px; }
+.bt-kv { margin-bottom: 12px; }
+.bt-snapshot pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; max-height: 300px; font-size: 12px; }
+.bt-settle .bt-legs-head, .bt-settle .bt-leg { grid-template-columns: 1.5fr 1.2fr .55fr .8fr .8fr 1fr; }
+.bt-detail .bt-head-settled { grid-template-columns: 1.5fr 1.2fr .55fr .8fr .8fr .8fr .8fr; }
+.bt-detail .bt-head-pending { grid-template-columns: 1.5fr 1.2fr .55fr .8fr .8fr; }
+.bt-result-select { padding: 7px 9px; }
+.bt-impact { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; background: var(--surface-2); margin-bottom: 12px; }
+.bt-impact-title { font-weight: 700; margin-bottom: 8px; }
+.bt-impact-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; font-size: 13px; }
+.bt-impact-row .num:last-child { margin-left: auto; font-weight: 700; }
+.bt-impact-total { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border); padding-top: 10px; margin-top: 8px; font-weight: 700; }
+.bt-impact-total .num { margin-left: auto; font-size: 16px; }
+.bt-confirm { display: flex; align-items: center; gap: 10px; font-weight: 650; cursor: pointer; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 10px; margin-bottom: 10px; }
+.bt-confirm input { width: 18px; height: 18px; accent-color: var(--accent); }
+.bt-confirm:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.bt-note { font-size: 12.5px; }
+.bt-edit-bal { display: flex; flex-direction: column; gap: 12px; }
+.bt-edit-head { display: flex; gap: 12px; align-items: center; }
+.bt-center { display: grid; place-items: center; padding: 12px; }
+
+@media (max-width: 1100px) {
+  .bt-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bt-span8, .bt-span4 { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .bt-page { padding: 12px; gap: 12px; }
+  .bt-page, .bt-grid, .bt-cards, .bt-history { min-width: 0; max-width: 100%; }
+  .bt-cal-cell { min-width: 0; overflow: hidden; }
+  .bt-cards { grid-template-columns: 1fr; }
+  .bt-grid { grid-template-columns: 1fr; gap: 12px; }
+  .bt-span8, .bt-span4 { grid-column: 1; }
+  .bt-search .input { width: 100%; }
+  .bt-search { flex: 1; }
+  .bt-legs-head { display: none; }
+  .bt-leg, .bt-settle .bt-leg { grid-template-columns: 1fr 1fr; }
+  .bt-cal-cell { min-height: 48px; padding: 6px; }
+  .bt-cal-val { font-size: 11px; }
+  .bt-cal-title { min-width: 110px; }
+  .bt-table { min-width: 640px; }
+}

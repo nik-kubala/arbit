@@ -558,6 +558,9 @@ def run():
     from .inspector.tests_restart_profit import run as run_inspector_restart_profit
     from .inspector.tests_revalidation_estimate import run as run_inspector_estimates
     from .inspector.tests_ui_replay import run as run_inspector_ui_replay
+    from .inspector.redesign.tests_admin_mock import run as run_redesign_admin
+    from .inspector.redesign.tests_bettracker import run as run_redesign_bettracker
+    from .inspector.redesign.tests_redesign import run as run_redesign
     from . import arbitrage_calc_tests
     from . import tests_scanner_arb_history, tests_scanner_spool
     from .ingestion.tests_publish import run as run_publish
@@ -593,6 +596,9 @@ def run():
     run_inspector_restart_profit()  # start() explicit->default: revalidator prah=MIN_PROFIT, repriced <min neconfirm
     run_inspector_estimates()
     run_inspector_ui_replay()         # producer frozen payloads (browser/node opt-in CLI)
+    run_redesign_bettracker()
+    run_redesign_admin()
+    run_redesign()                    # JS optimalizátor vs. allocation_presentation + JS testy modelov (node)
     arbitrage_calc_tests.test_presentation_profit_floor_and_guarantee()
     tests_scanner_arb_history.run()
     tests_scanner_spool.run()

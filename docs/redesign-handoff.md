@@ -1,0 +1,90 @@
+# Redesign aplikácie – odovzdanie pre ARCH
+
+Nová, samostatná dizajnová vetva `design/app-redesign-20261209` (worktree `/private/tmp/surebet-app-redesign-20261209`). Nahrádza zamietnutý terminálový dizajn. Nič z toho nie je nasadené ani zlúčené; schváliť ho musí vlastník projektu.
+
+## Štruktúra aplikácie
+
+| Oblasť | Hash cesta | Obsah |
+|---|---|---|
+| Arbitráž | `#/arbitraz` | filtre (6 stávkoviek, športy, ROI od/do, začiatok zápasu, zoradenie) · zoznam · detail vpravo (na mobile samostatná obrazovka) |
+| BetTracker | `#/bettracker` | súhrnné karty, vývoj zisku, podiel stávkoviek, šport/typ, týždeň, mesiace, kalendár, zostatky, história s filtrami |
+| Administrácia | `#/admin/{prehlad,prevadzka,stavkovky,kvalita,diagnostika}` | samostatný režim (tlačidlo „Administrácia“ v záhlaví, „Späť do aplikácie“) |
+
+Kód: `surebet/inspector/redesign/` (vanilla ES moduly, žiadny build, žiadne CDN). Admin číta tie isté cesty ako skutočný Inspector (`/api/books|ops|host|servers|quality/history|bandwidth`), takže pôvodné trasy a API ostávajú.
+
+## Skutočné vs. ukážkové dáta
+
+| Časť | Zdroj v preview | Poznámka |
+|---|---|---|
+| Výpočty vkladov, výplat, ROI | **skutočný** `surebet.arbitrage.allocation_presentation` (mock riadky ním prechádzajú) a JS optimalizátor krížovo overený proti nemu (`tests_redesign.py`) | |
+| Príležitosti (`/api/app/arb`) | **mock** `arb_mock.py` (28 riadkov, 2 aj 3 nohy, rôzne varovania) | tvar riadku = `Lane.view()` z `inspector/arb.py` + polia z tabuľky nižšie |
+| BetTracker + zostatky | **lokálny súborový obchod** `bettracker_store.py` v `--data-dir`; demo záznamy majú `source: "preview-demo"` a UI ich označuje „ukážka“ | atómové zápisy, nikdy nevolá stávkovku |
+| „Toto nie je arbitráž“ | lokálny `review.json` v `--data-dir` | skutočný Inspector má `POST /api/arb/incorrect-match` – pozri nižšie |
+| Administrácia | predvolene **mock** `admin_mock.py`; s `--upstream http://127.0.0.1:18790` **len GET** z read-only produkcie (cache 10 s) | overené proti tunelu 127.0.0.1:18790 |
+| Odkazy na stávkovky | `/preview/bookmaker-page?...` (lokálna ukážková stránka) | v produkcii sa ukáže iba `deep_link.event_url`, inak je tlačidlo vypnuté (nič sa nevymýšľa); neoverené príležitosti odkaz nedostanú |
+| Logá stávkoviek | **v repozitári neexistujú žiadne skutočné logá**; štítky sú text vo farbách značky (`core.js` `BOOKS`) | skutočné SVG/PNG stačí vložiť ako `static/logos/<kľúč>.svg` (meta ich zoznam ponúka, `setLogos` ich použije) |
+
+Preview sa nikdy nepripája na produkčný zápis, bookmakerov ani PulseScore. `/api/arb` produkcie sa neproxuje (nie je read-only).
+
+## Čo musí dodať backend (chýbajúce zmluvy)
+
+Každý riadok `Lane.view()` má dnes nohy s `outcome, bookmaker, family, price, stake, link, event_link, deep_link{…}, market_name, selection_name, event_name, quote_age_sec …`. UI potrebuje (v mocku sú pod týmito menami):
+
+| Pole | Význam | Poznámka |
+|---|---|---|
+| `leg.native_event{home,away,competition,start_at}` | presné názvy tímov/súťaže/čas **presne ako ich dodala stávkovka** | detail nikdy nenahrádza normalizovanými názvami |
+| `leg.name_similarity{home,away}` | podobnosť názvov (0–100) | spúšťa varovanie „Názvy tímov sa líšia viac ako zvyčajne“. Matcher má iba párové `match_confidence.pairs[].score`, preto stačí premietnuť ho (do oboch polí); nové per-tím čísla nevymýšľať |
+| `leg.fixture` | natívne ID zápasu | do „Detaily“; „overené/neoverené“ sa berie z `row.identity_verified` (overenie je vlastnosť párovania, nie nohy) |
+| `row.payout_basis` | báza výplaty (`market_outcomes` …) z `allocation_presentation` | UI optimalizuje **iba** pri explicitnom `market_outcomes`; chýbajúca báza = fail-closed (iba sumy z enginu) |
+| `row.checks` | počet kontrol/revalidácií | do „Detaily“ |
+| `row.alternatives[]` | rovnaký trh/výber u iných stávkoviek: `{bookmaker, market_name, selection_name, price, confirmed_age_sec, compatible: bool, reason}` | **jediný skutočne nový a drahý kontrakt** (dopyt do store podľa kanonického trhu/výberu). `compatible` iba z kanonického mapovania (`markets.py`/`ingestion/semantics.py`), vek z `quote_updated_at`; v mocku je náhodná – nie dôkaz |
+| `POST /api/arb/evaluate` (voliteľné) | prepočet vkladov na serveri | UI používa lokálny optimalizátor; engine zostáva jediný zdroj pravdy pre garanciu – pri integrácii rozhodnúť, či ho volať |
+| BetTracker perzistencia | `/api/app/bets`, `/api/app/balances` | preview ich implementuje len lokálne; v produkcii je potrebný zápis do dát Inspectora (bezpečný pre reštarty) |
+| Výsledky zápasov | žiadny spoľahlivý zdroj v repozitári | vyhodnotenie je **vždy ručné** s potvrdením, nič sa nehádže automaticky |
+| „Toto nie je arbitráž“ | použiť existujúci `POST /api/arb/incorrect-match {key, reason, author, report_id, attempt_id, episode_since}` | preview posiela rovnaký tvar aj s dôkazom (snapshot riadku); príležitosť sa ukončí, pravidlá sa nemenia, nič sa nemaže |
+
+Ochrany, ktoré UI zachováva (a ktoré preview server vynucuje aj pri priamom POST – `POST /api/app/bets` odmietne `identity_verified != true` (`not_actionable`) a `zisk ≤ 0` (`not_profitable`)): neoverená zhoda / nezhodné vyhodnotenie / neaktuálny kurz nikdy nevytvoria „použiteľnú“ príležitosť – predbežné sumy sa ukážu v neutrálnej (oranžovej) farbe s označením „Predbežné“ (nie „Zaručené“) a „Pridať do BetTrackera“ je vypnuté; odkaz na stávkovku sa berie výhradne z `deep_link.event_url` (nikdy zo staršieho `event_link`, ktorý produkcia pri neakčných riadkoch ponecháva); záporné ROI po zaokrúhlení sa nikdy neoznačí ako arbitráž; riadky s `settlement_status != compatible` majú varovanie.
+
+## Optimalizátor vkladov (`static/optimizer.js`)
+
+Peniaze v centoch. Výplata nohy = `round(stake·price, 2)` (ako engine), garantovaný výsledok = `min(výplaty) − súčet vkladov`. Podporuje 2 až 4 nohy (`MAX_LEGS`; reálne trhy majú 2–3) a iba bázu `market_outcomes` (iné bázy – draw+OT, dnb/dc, intervaly – sa neoptimalizujú, UI ukáže iba prepočet enginu).
+
+1. Zadaný vklad nohy sa drží ako kotva; ostatné nohy sa dopočítajú tak, aby sa výplaty vyrovnali, a potom sa pre každú sieť (÷10, ÷5, celé eurá) generujú susedné kombinácie (podlaha/strop každej nohy, nie nezávislé zaokrúhlenie).
+2. Poradie: (0) kombinácia, ktorá sa zmestí do zostatkov, (1) pokrýva každý výsledok (každý vklad > 0), (2) kladný garantovaný zisk, (3) skutočné ROI po zaokrúhlení (rozdiely do `ROI_TOLERANCE_PP = 0,1 p. b.` sa berú ako rovnaké; hodnotu určuje používateľov príklad 9,01 € → 9 €, ktorý stojí ~0,05 p. b.; rozdiel voči najlepšiemu ROI je pri každom návrhu viditeľný. Oracle odporúčal 0,02 p. b. – vtedy by príklad zlyhal, preto ponechané. Pri integrácii zvážiť absolútny strop straty v €), (4) čistota súm (÷10 > ÷5 > celé eurá > centy), (5) najmenšia odchýlka od zadaného vkladu/rozpočtu.
+3. Každý návrh nesie `profitable`; stratová kombinácia sa označí červene a nikdy sa nevolá arbitráž.
+4. Vzájomne prepojené polia: zmena jednej nohy dopočíta ostatné (`linkedStakes`), každé pole je editovateľné.
+
+Overené príklady (`optimizer.test.mjs` + `tests_redesign.py`): 9,01 € → protinoha 9 €; 17,25 € sa neprezentuje ako ideál, ale ako najbližšia čistá kombinácia; 20 € pri 2,10 / 2,05 ponúka kombinácie ÷10, ÷5 aj celé eurá s vypísanými výplatami; pri 2,02 / 2,03 (teoretické ROI ≈ 0,25 %) zaokrúhlenie ničiace zisk nikdy nie je „ziskové“; 36 kombinácií 6 prípadov (2 aj 3 nohy) sa zhoduje s `allocation_presentation` na 0,01 p. b.
+
+## Testy
+
+```
+python -m surebet.inspector.redesign.tests_redesign   # optimalizátor vs engine + JS testy (node)
+python -m surebet.inspector.redesign.tests_bettracker
+python -m surebet.inspector.redesign.tests_admin_mock
+python -m surebet.tests                               # zahŕňa všetky tri
+```
+
+JS testy: `static/{optimizer,arbitrage_model,admin_model,bettracker}.test.mjs` (`node <súbor>`). Overené Python 3.11 aj 3.14.
+
+## Spustenie a zastavenie preview
+
+```
+cd /private/tmp/surebet-app-redesign-20261209
+~/Projekty/surebet-scanner/venv/bin/python -m surebet.inspector.redesign --port 18795 --data-dir /tmp/surebet-redesign-data
+# voliteľne skutočná administrácia read-only cez tunel: --upstream http://127.0.0.1:18790
+```
+
+Zastavenie: `Ctrl-C` (alebo `pkill -f surebet.inspector.redesign`). Porty 18790 (tunel na produkciu) a 18793 (starý zamietnutý preview) sa nemenia. Scenáre na vizuálne testy: `GET /__preview/scenario?name=normal|empty|slow|error`.
+
+## Integrácia do aplikácie (návrh)
+
+Prefix `surebet/inspector/redesign/` je pod povoleným koreňom `surebet/` (`web.py` `UPDATE_ALLOWED_TOP`). Pri integrácii: Inspector servuje `static/` namiesto starého frontendu, `/api/app/arb` nahradí priamy `Lane.view()` s doplnenými poľami vyššie, BetTracker obchod sa presunie do perzistentných dát Inspectora. Frontend neobsahuje logiku konkrétnej stávkovky okrem farieb/názvov v `core.js` `BOOKS`.
+
+## Známe limity (preview)
+
+- Skutočné logá stávkoviek v repozitári nie sú; štítky sú text vo farbách značky. Treba dodať licencované SVG/PNG (`static/logos/<kľúč>.svg`).
+- Zaokrúhlenie výplat v JS (`Math.round`) sa môže od `allocation_presentation` (Python `round`, half-even) a od `Decimal` v `bettracker_store.py` líšiť o 1 cent presne na polcentoch (napr. kurz 1,05 × 2,50 €). Znamienko zisku sa v kontrolnom skene nikdy neprehodilo; pri integrácii sjednotiť na jednu implementáciu (alebo volať engine cez `POST /api/arb/evaluate`).
+- Poll príležitostí prepočíta návrhy vkladov pri zmene kurzov, ale zadané vklady používateľa nemení.
+- `GET /__preview/scenario` je len vývojová pomôcka preview (mení stav bez Origin kontroly) – do produkcie nepatrí.
+- Relácie ARCH (01a24330…) a Matcher (01a25006…) neboli pri odovzdaní dostupné cez `write agent://…` („is not running“); odovzdanie je preto tento dokument + vetva.
