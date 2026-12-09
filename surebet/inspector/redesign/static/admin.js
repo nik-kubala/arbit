@@ -535,7 +535,7 @@ export async function mount(root, ctx) {
   renderNav();
   if (ctx.route?.page === "katalog") {
     const { mountCatalogue } = await import("./catalogue.js");
-    return mountCatalogue(body);
+    return { unmount: mountCatalogue(body) };
   }
   if (ctx.route?.page === "kanal") return mountFeedBrowser(body);
   feed = new Feed(() => { if (!unmounted) { renderNav(); renderBody(); } });
