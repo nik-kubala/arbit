@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 import os
+import math
+import re
 import threading
 import time
-import urllib.error
-import urllib.request
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from . import admin_mock, arb_mock
 from .bettracker_store import BetError, BetStore, seed_demo
@@ -24,10 +25,50 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 MAX_POST = 2 * 1024 * 1024
 VERSION = "redesign-preview/1"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
-                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
+                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+                 ".ttf": "font/ttf", ".woff2": "font/woff2"}
 # Jediné cesty, ktoré sa smú preposlať na produkčný Inspector (čisté GET bez vedľajších účinkov).
 UPSTREAM_GET = ("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/quality/history", "/api/bandwidth")
+LIVE_GET = frozenset(("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/arb/history?limit=20",
+                      *(f"/api/quality/history?minutes={n}" for n in (15, 60, 360, 1440)),
+                      *(f"/api/bandwidth?range={r}" for r in ("1h", "6h", "24h", "7d", "30d")),
+                      *(f"/api/odds?bk={b}&limit=50" for b in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"))))
 SCENARIOS = ("normal", "empty", "slow", "error")
+
+
+def _archive_read(target: str) -> str | None:
+    path, _, query = target.partition("?")
+    fields = {
+        "/api/arb/history/browse": {"sports", "exclude_books", "min_profit", "max_profit", "state", "sort"},
+        "/api/arb/history/recent": set(),
+        "/api/arb/history/group": {"group_key", "stable"},
+        "/api/arb/history/episode": {"id", "before_cursor"},
+    }
+    if path not in fields or len(target) > 4096:
+        return None
+    try:
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - (fields[path] | {"cursor", "limit"}):
+            return None
+        if any(not v or not v.isprintable() or len(v) > 1024 for v in q.values()):
+            return None
+        if not 1 <= int(q.get("limit", 20)) <= 100:
+            return None
+        if path.endswith("/episode") and not re.fullmatch(r"[1-9][0-9]{0,17}", q.get("id", "")):
+            return None
+        if path.endswith("/group") and (not q.get("group_key") or q.get("stable") != "1"):
+            return None
+        if q.get("state", "all") not in ("all", "active", "ended") or q.get("sort", "roi") not in ("roi", "newest", "longest", "shortest", "start"):
+            return None
+        for k in ("sports", "exclude_books"):
+            if k in q and not re.fullmatch(r"[\w.-]{1,64}(?:,[\w.-]{1,64}){0,31}", q[k]):
+                return None
+        if any(not math.isfinite(float(q[k])) for k in ("min_profit", "max_profit") if k in q):
+            return None
+    except ValueError:
+        return None
+    return path + ("?" + urlencode(sorted(q.items())) if q else "")
 
 
 def _atomic_write(path: Path, data: object) -> None:
@@ -68,43 +109,59 @@ class Upstream:
     """Read-only proxy s krátkou cache (produkčný Inspector je CPU-vyťažený; panel nesmie spôsobiť záťaž)."""
 
     def __init__(self, base: str, ttl: float = 10.0):
-        self.base, self.ttl = base.rstrip("/"), ttl
+        u = urlparse(base)
+        if u.scheme != "http" or u.hostname != "127.0.0.1" or not u.port or u.username or u.password or u.path not in ("", "/") or u.query or u.fragment:
+            raise ValueError("Upstream musí byť lokálny SSH tunel na 127.0.0.1.")
+        self.port, self.ttl = u.port, ttl
         self.cache: dict[str, tuple[float, int, bytes]] = {}
         self.lock = threading.Lock()
 
     def get(self, path_qs: str) -> tuple[int, bytes]:
-        now = time.time()
+        archive = _archive_read(path_qs)
+        if archive is None and path_qs not in LIVE_GET:
+            return 403, b'{"error":"unsupported_read"}'
+        path_qs = archive or path_qs
         with self.lock:
+            now = time.monotonic()
             hit = self.cache.get(path_qs)
             if hit and now - hit[0] < self.ttl:
                 return hit[1], hit[2]
-        try:
-            with urllib.request.urlopen(urllib.request.Request(self.base + path_qs, method="GET"), timeout=20) as r:
-                code, body = r.status, r.read()
-        except urllib.error.HTTPError as e:
-            code, body = e.code, e.read()
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            code, body = 502, json.dumps({"error": "upstream_unreachable", "message": str(e)}).encode()
-        if code == 200:
-            with self.lock:
-                self.cache[path_qs] = (now, code, body)
-        return code, body
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=6)
+            try:
+                conn.request("GET", path_qs)
+                res = conn.getresponse()
+                allowed_status = (200, 400, 404, 410, 413) if archive else (200,)
+                if res.status not in allowed_status or res.getheader("Content-Type", "").split(";")[0] != "application/json":
+                    raise ValueError("unexpected upstream response")
+                body = res.read(4_194_305)
+                if len(body) > 4_194_304 or not isinstance(json.loads(body), dict):
+                    raise ValueError("invalid payload")
+                code = res.status
+            except (OSError, ValueError, http.client.HTTPException):
+                code, body = 502, b'{"error":"upstream_unavailable"}'
+            finally:
+                conn.close()
+            if not archive:
+                self.cache[path_qs] = (time.monotonic(), code, body)
+            return code, body
 
 
 class AppState:
     def __init__(self, data_dir: Path, upstream: str | None, seed: bool):
+        self.upstream = Upstream(upstream) if upstream else None
+        self.scenario = "normal"
+        self.logos = sorted(p.stem for p in (STATIC / "logos").glob("*.*")) if (STATIC / "logos").is_dir() else []
+        if self.upstream:
+            return
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir
         self.store = BetStore(data_dir / "tracker.json")
         if seed and not self.store.snapshot()["bets"]:
             seed_demo(self.store)
         self.review = ReviewQueue(data_dir / "review.json")
-        self.upstream = Upstream(upstream) if upstream else None
         self.admin = admin_mock.routes()
         self.t0 = time.time()
         self.base = arb_mock.build(self.t0)
-        self.scenario = "normal"
-        self.logos = sorted(p.stem for p in (STATIC / "logos").glob("*.*")) if (STATIC / "logos").is_dir() else []
 
     def opportunities(self, now: float) -> list[dict]:
         """Ceny sú pevné; vek kurzov sa simuluje (každých ~45 s sa kurz znovu potvrdí, okrem zámerne zastaraného riadku)."""
@@ -124,6 +181,8 @@ class AppState:
 
 
 def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> ThreadingHTTPServer:
+    if app.upstream and host != "127.0.0.1":
+        raise ValueError("Produkčný náhľad vyžaduje loopback.")
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = VERSION
@@ -199,6 +258,16 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             if path == "/api/app/meta":
                 return self._json(200, {"mode": "upstream" if app.upstream else "mock", "upstream": bool(app.upstream), "logos": app.logos,
                                         "now": now, "version": VERSION, "scenario": app.scenario})
+            if app.upstream:
+                if self.path == "/api/app/current" and self.command == "GET":
+                    if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                        return self._json(403, {"error": "origin"})
+                    from .current import snapshot
+                    from .snapshot_reader import read_current
+                    data = read_current()
+                    return self._json(200, snapshot(data, time.time()))
+                code, body = app.upstream.get(self.path)
+                return self._send(code, body)
             if path == "/api/app/arb":
                 if self._scenario_gate(path):
                     return
@@ -220,15 +289,15 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     app.scenario = name
                 return self._json(200, {"scenario": app.scenario, "available": SCENARIOS})
             if path in UPSTREAM_GET:
-                if app.upstream:
-                    code, body = app.upstream.get(self.path)
-                    return self._send(code, body)
                 fn = app.admin.get(path)
                 return self._json(200, fn(q)) if fn else self._json(404, {"error": "not_found"})
             return self._json(404, {"error": "not_found"})
 
         # ------------------------------------------------------------------ POST / PUT
         def _mutating(self):
+            if app.upstream:
+                self.close_connection = True
+                return None, self._json(403, {"error": "read_only"})
             if not self._host_ok():
                 return None, self._json(403, {"error": "host"})
             if not self._origin_ok():

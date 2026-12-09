@@ -1,0 +1,27 @@
+# Živý náhľad: kontrakt pre frontend
+
+Len lokálne: `python -m surebet.inspector.redesign --port 18796 --upstream http://127.0.0.1:18790 --data-dir /tmp/surebet-live-preview-18796 --no-seed`. `18790` je existujúci autentifikovaný SSH forward na loopback Inspectora `8790` na proxmox2. Klient používa len relatívne URL na **18796**, nie tunel. Žiadne API heslo v prehliadači, CORS ani externý bind. Iný lokálny proces toho istého stroja má prístup: nepoužiť na zdieľanom nedôveryhodnom hoste. Ukážkový server na 18795 je oddelený.
+
+V režime `--upstream` sa `--data-dir` nevytvorí a BetTracker ani lokálny Review Queue sa neotvoria. Príznak `--no-seed` nie je podmienkou tejto ochrany. Režim ukážky bez `--upstream` naopak používa vlastný zapisovateľný adresár.
+
+`GET /api/app/meta` → `mode: upstream`. Žiadne SSE, odbery ani automatická revalidácia. Čítať iba viditeľnú obrazovku: aktuálny sken najviac raz za 10 s, prevádzkové metriky najviac raz za 30 s. 403 = cesta/metóda nepodporovaná; 502 = nedostupná/nadlimitná/neplatná upstream odpoveď. Nezamieňať za prázdny zoznam. Nikdy nedopĺňať mock; neaktívne ovládanie označiť ako nepodporované.
+
+| Presný GET | Natívny výsledok a význam |
+|---|---|
+| `/api/arb/history?limit=20` | `enabled,rows,total,next_cursor,rev_cursor,reset,removed`. Prvá strana skupín od Inspectora/Scannera. `rows[].event,market,profit,producers,first_seen,last_seen,ended_at,publication_verified,identity_verified,episodes[]`. Historické epizódy; „active“ alebo overenie v minulosti **nie je aktuálna príležitosť**. `enabled=false` nie je žiadny nález. Ďalšie stránky zatiaľ nesprístupnené. |
+| `/api/books` | `now,books[],configured,ingest`. `books[].bookmaker,state,usable,sources[]`; `sources[].available,usable,reasons,age,epoch,seq`. Identita presne `FortunaSK,NikeSK,Tipos,Synottip,Stake,TipsportSK`. Stav knihy `ok,partial,degraded,unreachable,waiting` sa líši od administratívneho STOP. |
+| `/api/ops` | `now,bookmaker_states,modes,quality,collectors,ingestion,rates`. V `bookmaker_states` sú `enabled,state,access_state`; režim je zvlášť. `quality.at` je čas vzorky; počty retained alebo proces active nie sú dôkazom čerstvej ponuky. |
+| `/api/odds?bk=FortunaSK&limit=50` | Rovnaká cesta pre ostatné uvedené identity. `now,bookmaker,total,events[]` s ID a počtami trhov, nie s jednotlivými cenami. |
+| `/api/quality/history?minutes=15` | Hodnoty 15/60/360/1440. `started_at,points[],sample_sec,step_sec,samples,expected`; zobrazovať skutočný krok a medzery. |
+| `/api/bandwidth?range=6h` | 1h/6h/24h/7d/30d. `range,now,start,step,books,sources,series,cost`; rozlišovať bajty prenesené a dekódované. |
+| `/api/host`, `/api/servers` | `configured,host,error`; služby sú vo vnútri `host.units`. Servery: `now,servers[],ingest`. Chýbajúci údaj neprevádzať na nulu. |
+
+Časy `now`, `*_at`, `*_seen` sú unixové sekundy, vek je v sekundách. Čas prijatia/cache **neobnovuje potvrdenie** ceny. Pri chybe ponechať čas posledného úspechu, označiť údaj ako neaktuálny. Neinterpretovať čas dávky ako potvrdenie konkrétneho výberu.
+
+Inspector `GET /api/arb` spúšťa `ArbSearch.state()` s revalidáciou a zápisom histórie: zakázaný. Scanner nemá samostatné čítacie web API pre aktuálnu verifikovanú príležitosť. Gateway `GET /odds/v1/sources` a `/odds/v1/changes` poskytujú surové pozorovania (podľa nastavenia `X-Odds-Token`), nie verdikt publikácie. Nenahrádzať Scanner vlastným výpočtom. Bránu ani jej token neprepájať s prehliadačom. Bez POST/PUT, `boost`, `refresh`, reálnych stávok, účtov, Review zápisov, konfigurácie či prevádzkových príkazov.
+
+## Aktuálny publikovaný výsledok Scannera (lokálny kontrakt)
+
+`GET /api/app/current` nie je produkčné API Inspectora. Číta výhradne posledný PREMATCH `state.json` bežiaceho Scannera. Pole `surebets` vzniká až po poslednej publikačnej kontrole (`352fcb0`, `surebet/main.py:3436–3438,3472–3495`). Nie je dôkazom odoslania správy ani opätovného overenia v okamihu otvorenia náhľadu. Nikdy nepoužíva `provisional`, `live_state.json`, históriu ani čas zmeny súboru ako náhradu.
+
+Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `state=available|empty|unavailable`, `reason`, `expires_at`, `opportunities[]`. Len platná snímka so stavom `empty` a prázdnym poľom znamená nulový nález. Neisté, nečitateľné alebo príliš staré dáta patria do `unavailable`. Klient skryje kartu pri najskoršom termíne snímky, príležitosti, nohy, platnosti identity alebo začiatku zápasu aj medzi čítaniami. Keď vyprší posledná karta z neprázdnej snímky, ponuka je nedostupná, nie prázdna. `profit` je ROI v percentách; `legs[].updated` patrí k danej nohe. `first_seen` nie je čas potvrdenia ceny. Výstup Scannera sám nevystavuje `publication_verified` ani `sent_at`.

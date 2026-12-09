@@ -1,0 +1,65 @@
+"""Offline: žiadne produkčné ani bookmaker požiadavky."""
+import http.client
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .server import AppState, Upstream, make_server
+
+
+class LiveBoundary(unittest.TestCase):
+    def test_upstream_does_not_initialize_tracker_storage(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "personal"
+            AppState(path, "http://127.0.0.1:1", seed=True)
+            self.assertFalse(path.exists())
+
+    def test_only_exact_reads_cross_boundary(self):
+        seen = []
+
+        class Fake(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                status = {"/api/ops": 302, "/api/arb/history/browse?cursor=gone": 410,
+                          "/api/arb/history/browse": 413}.get(self.path, 200)
+                self.send_response(status)
+                self.send_header('Location', '/api/arb')
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"now":123}')
+
+        upstream = HTTPServer(('127.0.0.1', 0), Fake)
+        client = Upstream(f'http://127.0.0.1:{upstream.server_port}')
+        preview = make_server(SimpleNamespace(upstream=client), port=0)
+        for server in (upstream, preview):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        for method, path, status in [('GET', '/api/books', 200), ('GET', '/api/books', 200), ('GET', '/api/ops', 502), ('GET', '/api/arb', 403), ('GET', '/api/books?x=1', 403), ('GET', '/__preview/scenario?name=error', 403), ('POST', '/api/arb/start', 403), ('PUT', '/api/app/balances/x', 403)]:
+            with self.subTest(path=path, method=method):
+                c = http.client.HTTPConnection('127.0.0.1', preview.server_port, timeout=2)
+                try:
+                    c.request(method, path, body=b'{}' if method != 'GET' else None)
+                    r = c.getresponse()
+                    self.assertEqual(r.status, status)
+                    body = r.read()
+                    if status == 200:
+                        self.assertEqual(body, b'{"now":123}')
+                finally:
+                    c.close()
+        self.assertEqual(seen, ['/api/books', '/api/ops'])
+        for path, status in [("browse?cursor=gone", 410), ("browse", 413), ("group?stable=1&group_key=abc", 200),
+                             ("browse?sort=bad", 403), ("browse?limit=1&limit=2", 403), ("episode?id=-1", 403)]:
+            c = http.client.HTTPConnection('127.0.0.1', preview.server_port, timeout=2)
+            try:
+                c.request("GET", "/api/arb/history/" + path)
+                response = c.getresponse()
+                self.assertEqual(response.status, status)
+                response.read()
+            finally:
+                c.close()
+        self.assertEqual(seen[2:], ["/api/arb/history/browse?cursor=gone", "/api/arb/history/browse",
+                                    "/api/arb/history/group?group_key=abc&stable=1"])
