@@ -69,3 +69,15 @@ class LiveBoundary(unittest.TestCase):
         self.assertEqual(seen[2:], ["/api/arb/history/browse?cursor=gone", "/api/arb/history/browse",
                                     "/api/arb/history/group?group_key=abc&stable=1",
                                     "/api/arb/history/" + continuation, "/api/arb/history/episode?id=1&limit=200"])
+        seen.clear()
+        for query, status in [("limit=200&bk=NikeSK", 200), ("limit=200&bk=NikeSK", 200),
+                              ("limit=201&bk=NikeSK", 403), ("limit=1&bk=NikeSK&bk=Stake", 403)]:
+            c = http.client.HTTPConnection("127.0.0.1", preview.server_port, timeout=2)
+            try:
+                c.request("GET", "/api/feed?" + query)
+                response = c.getresponse()
+                self.assertEqual(response.status, status)
+                response.read()
+            finally:
+                c.close()
+        self.assertEqual(seen, ["/api/feed?bk=NikeSK&limit=200"] * 2)

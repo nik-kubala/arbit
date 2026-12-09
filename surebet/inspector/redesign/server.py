@@ -81,6 +81,28 @@ def _archive_read(target: str) -> str | None:
     return path + ("?" + urlencode(sorted(q.items())) if q else "")
 
 
+def _feed_read(target: str) -> str | None:
+    path, _, query = target.partition("?")
+    if path != "/api/feed" or len(target) > 2048:
+        return None
+    try:
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - {"bk", "limit", "before", "src", "sp", "fid", "kinds", "live"}:
+            return None
+        if q.get("bk") not in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"):
+            return None
+        if not re.fullmatch(r"[1-9][0-9]{0,2}", q.get("limit", "")) or int(q["limit"]) > 200:
+            return None
+        if "before" in q and not re.fullmatch(r"[1-9][0-9]{0,17}", q["before"]):
+            return None
+        if q.get("live", "0") not in ("0", "1") or any(not v or not v.isprintable() or len(v) > 256 for v in q.values()):
+            return None
+    except ValueError:
+        return None
+    return path + "?" + urlencode(sorted(q.items()))
+
+
 def _atomic_write(path: Path, data: object) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -128,9 +150,10 @@ class Upstream:
 
     def get(self, path_qs: str) -> tuple[int, bytes]:
         archive = _archive_read(path_qs)
-        if archive is None and path_qs not in LIVE_GET:
+        dynamic = archive or _feed_read(path_qs)
+        if dynamic is None and path_qs not in LIVE_GET:
             return 403, b'{"error":"unsupported_read"}'
-        path_qs = archive or path_qs
+        path_qs = dynamic or path_qs
         with self.lock:
             now = time.monotonic()
             hit = self.cache.get(path_qs)
@@ -151,7 +174,7 @@ class Upstream:
                 code, body = 502, b'{"error":"upstream_unavailable"}'
             finally:
                 conn.close()
-            if not archive:
+            if not dynamic:
                 self.cache[path_qs] = (time.monotonic(), code, body)
             return code, body
 
