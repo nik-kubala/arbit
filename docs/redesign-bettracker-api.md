@@ -8,6 +8,8 @@ BetTracker eviduje ručne prijaté stávky. Neodosiela stávky, nevolá stávkov
 - **Demo (`meta.mode = "mock"`)**: syntetické príležitosti a samostatná `tracker-demo.sqlite3`; simulačný `allow_overdraw` sa mimo dema neuplatní.
 - **`--upstream` (`meta.mode = "upstream"`)**: existujúci read-only náhľad. Nevytvorí ledger ani review súbor, BetTracker trasy a POST/PUT vrátia `403 read_only`. Zachovať existujúci allowlist a read-only `GET /api/app/current`; nikdy neproxyovať `GET /api/arb`.
 
+Osobný režim CLI: `python -m surebet.inspector.redesign --scanner-state-path /cesta/ku/state.json --data-dir /sukromny/adresar`. Nepoužíva `--upstream`, nevytvára demo tikety a neimportuje JSON automaticky. Bez výslovného adresára sa nespustí.
+
 Osobný `GET /api/app/current` a zápis zdieľajú Scanner-final validáciu. Pri prvom zápise musí kľúč označovať presne jeden riadok aj pred vyradením expirovaných kandidátov a musí súhlasiť pôvodný, nezaokrúhlený `first_seen`. `canonical_market` pochádza zo Scanneru, nie z titulku ani z odvodenia z kľúča. Server si sám overí termíny platnosti, verifikáciu zhody/vyhodnotenia, natívne výbery a presný kurz. Prijaté vklady prepočíta existujúcim enginom. UI nikdy nepoužíva archivovaný riadok ako dôkaz prvého zápisu.
 
 ## Trasy
