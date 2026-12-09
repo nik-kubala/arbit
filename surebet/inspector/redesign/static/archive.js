@@ -188,7 +188,9 @@ export function mountArchive(root) {
       })));
   }
 
-  function errBanner(e, onRetry) {
+  const focusFilters = () => minIn.focus();
+
+  function errBanner(e, onRetry, onNarrow) {
     const code = (e && e.body && e.body.error) || "";
     if (e && e.status === 503) return h("div", { class: "banner bad" }, ico("warn", { size: 16 }),
       h("div", h("b", "Archív je momentálne nedostupný (503 archive_unavailable)."),
@@ -196,8 +198,10 @@ export function mountArchive(root) {
       btn("Skúsiť znova", { icon: "refresh", cls: "sm", onClick: onRetry }));
     if (e && e.status === 413) return h("div", { class: "banner warn" }, ico("warn", { size: 16 }),
       h("div", h("b", "Príliš široký filter (413 snapshot_too_large)."),
-        h("div", "Výsledok sa nezmestí do zmrazenej snímky archívu — nejde o úplný ani prázdny výsledok. Zúžte filtre (šport, stav, ROI alebo vylúčené stávkovky) a skúste znova.")),
-      btn("Zrušiť všetky filtre", { icon: "x", cls: "sm", onClick: () => { resetFilters(); paintFilters(); loadFirst(); } }));
+        h("div", onNarrow
+          ? "Výsledok sa nezmestí do zmrazenej snímky archívu. Zúžte filtre; nový dotaz sa odošle až po zmene filtra."
+          : "Výsledok sa nezmestí do zmrazenej snímky archívu — nejde o úplný ani prázdny výsledok.")),
+      onNarrow ? btn("Zúžiť filtre", { cls: "sm", onClick: onNarrow }) : null);
     if (e && e.status === 400) return h("div", { class: "banner bad" }, ico("warn", { size: 16 }),
       h("div", h("b", "Server zamietol požiadavku (400)."), h("div", { class: "mono" }, code || "neplatné parametre")),
       btn("Skúsiť znova", { icon: "refresh", cls: "sm", onClick: onRetry }));
@@ -562,7 +566,7 @@ export function mountArchive(root) {
     // browse
     if (profitError()) return;
     if (S.loading) { listEl.append(skeleton(6)); return; }
-    if (S.err && !S.rows.length) { listEl.append(errBanner(S.err, () => loadFirst())); return; }
+    if (S.err && !S.rows.length) { listEl.append(errBanner(S.err, () => loadFirst(), focusFilters)); return; }
     if (S.enabled === false) {
       listEl.append(emptyState("Archív nie je zapnutý", "História arbitráží nie je v tomto behu dostupná.", "database"));
       return;
@@ -576,7 +580,7 @@ export function mountArchive(root) {
       }
       return;
     }
-    if (S.err) listEl.append(errBanner(S.err, () => loadFirst()));
+    if (S.err) listEl.append(errBanner(S.err, () => loadFirst(), focusFilters));
     S.rows.forEach((row) => listEl.append(browseRowEl(row)));
     if (S.nextCursor) {
       const more = btn(S.loadingMore ? "Načítavam…" : "Načítať ďalšie skupiny",
