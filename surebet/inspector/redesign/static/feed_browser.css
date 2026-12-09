@@ -1,0 +1,23 @@
+/* Historický kanál zmien (len čítanie). Triedy prefix fb-. */
+.fb { display: flex; flex-direction: column; gap: 12px; }
+.fb-tools { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px 14px; }
+.fb-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.fb-flabel { color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-size: 10.5px; }
+.fb-sel { max-width: 220px; }
+.fb-banner { align-items: flex-start; }
+.fb-banner-sub { opacity: .85; margin-top: 2px; }
+.fb-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius, 12px); overflow: hidden; background: var(--surface-1, transparent); }
+.fb-row { display: flex; gap: 10px; align-items: flex-start; padding: 8px 12px; border-bottom: 1px solid #ffffff08; cursor: default; }
+.fb-row:last-child { border-bottom: none; }
+.fb-row:hover { background: var(--surface-2); }
+.fb-t { color: var(--muted); font-size: 12px; white-space: nowrap; padding-top: 2px; }
+.fb-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.fb-ev { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13.5px; }
+.fb-mk { font-size: 12.5px; color: var(--fg-2); overflow-wrap: anywhere; }
+.fb-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+
+@media (max-width: 760px) {
+  .fb-sel { max-width: none; }
+  .fb-tools { align-items: stretch; }
+  .fb-field { flex: 1 1 44%; }
+}
