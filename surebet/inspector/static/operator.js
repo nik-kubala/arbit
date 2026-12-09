@@ -2,6 +2,7 @@
 // (nastavuje server z --operator-origin; nikdy sa neodvodzuje z query/Host).
 // Kontrola location.origin beží pred VŠETKÝMI hookmi.
 import { mountArbControls } from "/operator/arb_controls.js";
+import { mountOperatorStream } from "/operator/operator_stream.js";
 
 const ORIGIN = document.body.dataset.operatorOrigin;
 let unmounts = null;
@@ -25,6 +26,16 @@ function mountAll() {
   // má iné id, takže k dvojitému mountu nedôjde.
   if (typeof window.mountOutageBanner === "function")
     list.push(window.mountOutageBanner(outageRoot));
+  const picker = document.getElementById("operator-stream-book");
+  const streamRoot = document.getElementById("operator-stream");
+  let stopStream;
+  function selectBook() {
+    stopStream?.();
+    stopStream = picker.value ? mountOperatorStream(streamRoot, { bookmaker: picker.value, inspectorOrigin: ORIGIN }) : null;
+  }
+  picker.addEventListener("change", selectBook);
+  selectBook();
+  list.push(() => { picker.removeEventListener("change", selectBook); stopStream?.(); });
   unmounts = list;
 }
 

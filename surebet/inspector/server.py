@@ -63,6 +63,7 @@ REDESIGN_STATIC = Path(__file__).with_name("redesign") / "static"
 OPERATOR_FILES = {
     "/operator/operator.js": (STATIC / "operator.js", "text/javascript; charset=utf-8"),
     "/operator/arb_controls.js": (REDESIGN_STATIC / "arb_controls.js", "text/javascript; charset=utf-8"),
+    "/operator/operator_stream.js": (REDESIGN_STATIC / "operator_stream.js", "text/javascript; charset=utf-8"),
     "/operator/core.js": (REDESIGN_STATIC / "core.js", "text/javascript; charset=utf-8"),
     "/operator/icons.js": (REDESIGN_STATIC / "icons.js", "text/javascript; charset=utf-8"),
 }
@@ -83,6 +84,7 @@ OPERATOR_PAGE = """<!doctype html>
   <section aria-label="Ovládanie hľadania"><div id="operator-arb"></div></section>
   <section aria-label="Výpadky"><div id="operator-outage"></div></section>
   <section aria-label="Identita a Review Queue"><div id="operator-review"></div></section>
+  <section><label>Živý kanál zmien <select id="operator-stream-book"><option value="">Bez odberu</option><option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option><option value="Tipos">Tipos</option><option value="Synottip">SYNOTtip</option><option value="Stake">Stake</option><option value="TipsportSK">Tipsport</option></select></label><div id="operator-stream"></div></section>
 </main>
 <script src="/api/review/ui.js"></script>
 <script src="/proxy.js"></script>
