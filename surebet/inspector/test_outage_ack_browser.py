@@ -44,6 +44,30 @@ def run(chrome, output):
         assert response.request.post_data_json == {'incident_id': incident_id}
         return response.status
 
+    @contextmanager
+    def held_snapshot(page):
+        # Delay delivery of one real localhost response, not the snapshot taken by the monitor.
+        page.evaluate("""async () => {
+          const original = window.fetch;
+          let captured;
+          const ready = new Promise(resolve => { captured = resolve; });
+          const gate = new Promise(resolve => { window.releaseSnapshot = resolve; });
+          window.fetch = async (...args) => {
+            window.fetch = original;
+            const response = await original(...args);
+            await response.clone().text();
+            captured();
+            await gate;
+            return response;
+          };
+          window.delayed = loadOutageBanner(document.querySelector('#admin-incidents'));
+          await ready;
+        }""")
+        try:
+            yield
+        finally:
+            page.evaluate("releaseSnapshot(); window.delayed")
+
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory() as tmp, sync_playwright() as pw:
         state = Path(tmp) / 'outages.json'
@@ -67,8 +91,19 @@ def run(chrome, output):
             page.screenshot(path=str(output / 'ack-404.png'))
             page.clock.fast_forward(10_000)
             expect(page.locator('[data-outage-ack]')).to_have_attribute('data-outage-ack', current)
-            assert click(page, current) == 200
-            expect(page.locator('[data-outage-ack]')).to_have_count(0)
+            with held_snapshot(page):
+                page.evaluate("window.unmount()")
+                stop(monitor, access=False)
+                current = stop(monitor)
+                page.evaluate("window.unmount = mountOutageBanner(document.querySelector('#admin-incidents')); void 0")
+                expect(page.locator('[data-outage-ack]')).to_have_attribute('data-outage-ack', current)
+            remount_kept_id = page.locator('[data-outage-ack]').get_attribute('data-outage-ack') == current
+            page.evaluate("loadOutageBanner(document.querySelector('#admin-incidents'))")
+            with held_snapshot(page):
+                assert click(page, current) == 200
+                expect(page.locator('[data-outage-ack]')).to_have_count(0)
+            ack_kept = page.locator('[data-outage-ack]').count() == 0
+            assert remount_kept_id and ack_kept, (remount_kept_id, ack_kept)
             expect(page.locator('#admin-incidents')).to_contain_text('ACCESS-STOP')
             expect(page.locator('#admin-incidents')).to_contain_text('Potvrdené')
             page.evaluate("window.unmount()")
@@ -82,6 +117,7 @@ def run(chrome, output):
             assert (active['incident_id'], active['acknowledged'], active['state']) == (current, True, 'ACCESS_STOP')
             page.screenshot(path=str(output / 'ack-restarted.png'))
         report = json.dumps({'chromium': browser.version, 'stale_id': stale, 'stale_status': 404,
+                             'stale_get_after_remount_discarded': remount_kept_id, 'stale_get_after_ack_discarded': ack_kept,
                              'incident_id': current, 'status': 200, 'after_restart': active}, ensure_ascii=False)
         (output / 'ack-result.json').write_text(report + '\n', encoding='utf-8')
         print(report)

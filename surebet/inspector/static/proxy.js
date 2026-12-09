@@ -27,18 +27,26 @@
 
   // ------------------------------------------------------------------ Outage notifications (Inspector-only)
 
+  const bannerStates = new WeakMap();
+
   async function loadOutageBanner(bar = document.getElementById("outage-bar")) {
     if (!bar) return;
+    let state = bannerStates.get(bar);
+    if (!state) bannerStates.set(bar, state = { revision: 0 });
+    const revision = ++state.revision;
     try {
       const r = await fetch("/api/outages", { cache: "no-store" });
       if (!r.ok) return;
-      renderOutageBanner(bar, await r.json());
+      const data = await r.json();
+      if (bannerStates.get(bar) === state && state.revision === revision) {
+        renderOutageBanner(bar, data, state);
+      }
     } catch (_) {
       // Tiché preskočenie pri reštarte Inspectora
     }
   }
 
-  function renderOutageBanner(bar, data) {
+  function renderOutageBanner(bar, data, state) {
       const visible = [
         ...(data.active_alerts || []),
         ...(data.notifications || []).filter(
@@ -65,6 +73,7 @@
       }).join("");
       bar.querySelectorAll("[data-outage-ack]").forEach((btn) => {
         btn.addEventListener("click", async () => {
+          if (bannerStates.get(bar) !== state) return;
           const id = btn.getAttribute("data-outage-ack");
           btn.disabled = true;
           try {
@@ -76,8 +85,11 @@
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const result = await response.json();
             if (result.ok !== true) throw new Error("ACK nepotvrdené");
-            renderOutageBanner(bar, result.outages);
+            if (bannerStates.get(bar) !== state) return;
+            ++state.revision; // GET started before this ACK must not restore the button.
+            renderOutageBanner(bar, result.outages, state);
           } catch (error) {
+            if (bannerStates.get(bar) !== state || !bar.contains(btn)) return;
             let message = btn.parentElement.querySelector('[role="alert"]');
             if (!message) {
               message = document.createElement("span");
@@ -210,9 +222,16 @@
   window.loadOutageBanner = loadOutageBanner;
   // Hostiteľ pri odchode zo stránky zavolá vrátený unmount.
   window.mountOutageBanner = function (bar) {
+    const state = { revision: 0 };
+    bannerStates.set(bar, state);
     loadOutageBanner(bar);
-    const timer = setInterval(() => loadOutageBanner(bar), 10000);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (bannerStates.get(bar) === state) loadOutageBanner(bar);
+    }, 10000);
+    return () => {
+      clearInterval(timer);
+      if (bannerStates.get(bar) === state) bannerStates.delete(bar);
+    };
   };
   window.addEventListener("DOMContentLoaded", () => {
     const bar = document.getElementById("outage-bar");
