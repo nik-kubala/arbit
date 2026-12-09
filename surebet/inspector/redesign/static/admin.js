@@ -446,15 +446,17 @@ async function pageDiagnostika(ctx, feed) {
   const d = feed.data;
   let reviewEl;
   try {
-    const review = await api.get("/api/app/review");
-    const items = Array.isArray(review?.items) ? review.items : [];
+    const live = ctx.shared?.get?.()?.meta?.mode === "upstream";
+    const review = await api.get(live ? "/api/review/queue" : "/api/app/review");
+    const items = live ? review?.proposals : review?.items;
+    if (!Array.isArray(items)) throw new Error("review_queue_unavailable");
     reviewEl = h("div", null,
       items.length ? h("div", { class: "ad-review-list" }, items.slice(0, 50).map((it) =>
         h("div", { class: "ad-review-row" },
-          h("b", it.label || it.id || "?"),
-          h("span", { class: "muted" }, [it.sport, it.home && it.away ? `${it.home} – ${it.away}` : "", it.reason].filter(Boolean).join(" · ")),
-          h("span", { class: "muted num" }, isNum(it.ts) ? fmt.dateTime(it.ts) : ""),
-          h("span", { class: "muted" }, `${(it.legs || []).length} nohy`)))) : h("p", { class: "muted" }, "Review Queue je prázdna."));
+          h("b", live ? `${it.bookmaker} · ${it.category}` : it.label || it.id || "?"),
+          h("span", { class: "muted" }, [it.sport, live ? it.competition : it.home && it.away ? `${it.home} – ${it.away}` : "", it.reason].filter(Boolean).join(" · ")),
+          h("span", { class: "muted num" }, isNum(live ? it.created_at : it.ts) ? fmt.dateTime(live ? it.created_at : it.ts) : ""),
+          h("span", { class: "muted" }, live ? it.status : `${(it.legs || []).length} nohy`)))) : h("p", { class: "muted" }, "Review Queue je prázdna."));
   } catch {
     reviewEl = h("p", { class: "muted" }, "Review Queue nie je v tomto preview dostupná.");
   }
