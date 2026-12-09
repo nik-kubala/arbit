@@ -29,6 +29,8 @@ import copy
 import math
 from datetime import datetime
 
+
+from ...arbitrage import allocation_presentation
 SOURCE = "scanner.prematch"
 
 CLOCK_AHEAD_SEC = 5.0            # ingestion.contract.CLOCK_AHEAD_SEC
@@ -63,6 +65,26 @@ def _start_ts(value) -> float | None:
     if dt.utcoffset() is None or not math.isfinite(dt.timestamp()):
         return None
     return dt.timestamp()
+
+
+def _payout_basis(row) -> str | None:
+    """Engine proof for the payout optimizer, ledger semantics (bettracker_store._adjusted_calc).
+
+    Only an explicit non-empty ``canonical_market`` plus the engine verdict
+    ``market_outcomes`` counts; the display ``market`` label never proves it.
+    Returns None when unproven (the browser optimizer must stay fail-closed).
+    """
+    market = row.get("canonical_market")
+    legs = row.get("legs")
+    if not isinstance(market, str) or not market.strip() or not isinstance(legs, list):
+        return None
+    try:
+        alloc = allocation_presentation(
+            legs, total_stake=None, market=market, sport=row.get("sport"),
+            settlement=row.get("settlement"), klass=row.get("klass"))
+    except Exception:
+        return None
+    return alloc.get("payout_basis") if alloc.get("valid") and alloc.get("payout_basis") == "market_outcomes" else None
 
 
 def _row_deadline(row, updated: float, now: float) -> tuple[float | None, str | None]:
@@ -134,9 +156,14 @@ def snapshot(data, now) -> dict:
 
     Returns exactly ``{source, state, reason, as_of, expires_at,
     opportunities}``. ``as_of`` is the Scanner ``updated`` clock (never
-    ``now``); ``expires_at`` is the earliest surviving deadline, capped by
-    ``updated + 30s``. A well-formed but aged row is dropped from the list
-    (``ok_stale_dropped:N``); malformed input fails the whole snapshot closed.
+    ``now``). The envelope ``expires_at`` is always
+    ``updated + MAX_STATE_AGE_SEC`` for ``available``/``empty`` -- independent
+    of the earliest row. Row ``expires_at`` keeps its own publisher deadline
+    capped by the envelope deadline (ledger final gate: row expiry is
+    re-checked after allocation, inside the transaction, and the envelope
+    deadline must be visible on the row by then). A well-formed but aged
+    row is dropped from the list (``ok_stale_dropped:N``); malformed input
+    fails the whole snapshot closed. Unavailable stays distinct from empty.
     """
     if not _num(now):
         return _unavailable("invalid_now")
@@ -168,11 +195,12 @@ def snapshot(data, now) -> dict:
                 dropped += 1
                 continue
             return _unavailable(why, updated)
-        deadline = min(deadline, updated + MAX_STATE_AGE_SEC)
+        deadline = min(deadline, updated + MAX_STATE_AGE_SEC)  # row cap: ledger re-checks row expiry after allocation
         clean = copy.deepcopy(row)  # identity_verified preserved verbatim (strict True gate above)
         for leg in clean.get("legs") or []:
             leg.pop("slip", None)              # projection must not carry it; belt and braces
         clean["expires_at"] = deadline
+        clean["payout_basis"] = _payout_basis(clean)
         opportunities.append(clean)
         deadlines.append(deadline)
     if not opportunities:
@@ -180,4 +208,4 @@ def snapshot(data, now) -> dict:
         return _unavailable("all_rows_expired", updated)
     reason = "ok" if not dropped else f"ok_stale_dropped:{dropped}"
     return {"source": SOURCE, "state": "available", "reason": reason,
-            "count": len(opportunities), "as_of": updated, "expires_at": min(deadlines), "opportunities": opportunities}
+            "count": len(opportunities), "as_of": updated, "expires_at": updated + MAX_STATE_AGE_SEC, "opportunities": opportunities}

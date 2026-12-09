@@ -8,20 +8,22 @@ let seq = 0;            // ochrana pred dobehnutím starého importu po rýchlej
 
 const modules = {
   arbitraz: () => import("./arbitrage.js"),
+  archiv: () => import("./archive.js"),
   bettracker: () => import("./bettracker.js"),
   admin: () => import("./admin.js"),
 };
 
 function topbar(route, meta) {
   const inAdmin = route.area === "admin";
-  const mode = meta && (route.area !== "admin" || meta.mode === "mock")
-    ? h("span", { class: "mode-pill mock", title: "Údaje sú ukážkové a vygenerované. Nič sa nezapisuje do produkcie." }, h("span", { class: "long" }, "Ukážkové dáta"), h("span", { class: "short" }, "Mock"))
-    : meta ? h("span", { class: "mode-pill live", title: "Administrácia číta produkciu iba na čítanie." }, "Produkcia · len čítanie") : null;
+  const mode = meta?.mode === "mock"
+    ? h("span", { class: "mode-pill mock", title: "Údaje sú ukážkové. Nič sa nezapisuje do produkcie." }, "Ukážkové dáta")
+    : meta?.mode === "upstream" ? h("span", { class: "mode-pill live" }, "Len na čítanie")
+      : meta?.mode === "tracker" ? h("span", { class: "mode-pill live" }, "Osobný BetTracker") : null;
   return h("header", { class: "topbar" },
     h("a", { class: "brand", href: "#/arbitraz" }, h("span", { class: "mark" }, ico("trend", { size: 16 })), h("span", { class: "bn" }, "Surebet")),
     inAdmin ? h("span", { class: "pill info" }, ico("gear", { size: 13 }), "Administrácia") : h("nav", { class: "tabs", "aria-label": "Hlavná navigácia" },
       h("a", { class: `tab ${route.area === "arbitraz" ? "on" : ""}`, href: "#/arbitraz" }, ico("trend", { size: 16 }), "Arbitráž"),
-      h("a", { class: `tab ${route.area === "bettracker" ? "on" : ""}`, href: "#/bettracker" }, ico("ticket", { size: 16 }), "BetTracker")),
+      meta?.mode !== "upstream" ? h("a", { class: `tab ${route.area === "bettracker" ? "on" : ""}`, href: "#/bettracker" }, ico("ticket", { size: 16 }), "BetTracker") : null),
     h("div", { class: "top-spacer" }),
     mode,
     inAdmin
@@ -35,14 +37,25 @@ async function show() {
   current?.unmount?.();
   current = null;
   const meta = shared.get().meta;
+  const archive = route.area === "arbitraz" && route.page === "archiv" && meta?.mode === "upstream";
   const main = h("main", { class: `main ${route.area === "arbitraz" ? "fill" : ""}`, id: "main" });
-  render(app, h("div", { class: "shell" }, topbar(route, meta), main));
+  const views = route.area === "arbitraz" && meta?.mode === "upstream"
+    ? h("nav", { class: "tabs arb-tabs", "aria-label": "Zobrazenie arbitráže" },
+      h("a", { class: `tab ${archive ? "" : "on"}`, href: "#/arbitraz" }, "Aktuálne"),
+      h("a", { class: `tab ${archive ? "on" : ""}`, href: "#/arbitraz/archiv" }, "Archív")) : null;
+  render(app, h("div", { class: views ? "shell has-arb-tabs" : "shell" }, topbar(route, meta), views, main));
+  if (route.area === "bettracker" && meta?.mode === "upstream") {
+    main.append(emptyState("BetTracker nie je dostupný", "Tento panel má len prístup na čítanie. Záznamy sa vedú v osobnom BetTrackeri.", "shield"));
+    return;
+  }
   main.append(h("div", { class: "page" }, emptyState("Načítavam…", "", "refresh")));
   try {
-    const mod = await modules[route.area]();
+    const mod = await modules[archive ? "archiv" : route.area]();
     if (mine !== seq) return;
     main.replaceChildren();
-    current = (await mod.mount(main, { route, shared })) || null;
+    const mounted = archive ? { unmount: mod.mountArchive(main) } : await mod.mount(main, { route, shared });
+    if (mine !== seq) { mounted?.unmount?.(); return; }
+    current = mounted || null;
   } catch (e) {
     if (mine !== seq) return;
     console.error(e);

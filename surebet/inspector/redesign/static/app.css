@@ -43,6 +43,8 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
 
 /* ------------------------------------------------------------------ shell */
 .shell { display: grid; grid-template-rows: var(--top) 1fr; height: 100vh; min-height: 0; }
+.shell.has-arb-tabs { grid-template-rows: var(--top) auto minmax(0, 1fr); }
+.arb-tabs { padding: 6px clamp(8px, 2vw, 18px); border-bottom: 1px solid var(--border); }
 .topbar { display: flex; align-items: center; gap: 22px; padding: 0 18px; border-bottom: 1px solid var(--border); background: #0f1013f0; backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 30; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -.02em; color: var(--fg); }
 .brand:hover { text-decoration: none; }

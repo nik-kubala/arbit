@@ -6,9 +6,11 @@ import {
   SORTS, START_OPTIONS, DEFAULT_FILTERS, applyFilters, sortRows, pickInitial, sportCounts, marketTitle, warnings, minSimilarity,
   duration, parseEur, eurText,
 } from "./arbitrage_model.js";
+import { readCurrent } from "./current_model.js";
 
 const FILTER_KEY = "sb.arb.filters.v1";
 const BUDGET_KEY = "sb.arb.budget.v1";
+const PENDING_PREFIX = "sb.arb.pending-reservation.v1.";
 const BUDGETS = [50, 100, 200, 500];
 const POLL_MS = 5000;
 const NARROW = window.matchMedia("(max-width: 940px)");
@@ -16,21 +18,32 @@ const NARROW = window.matchMedia("(max-width: 940px)");
 const loadJson = (k, d) => { try { return { ...d, ...JSON.parse(localStorage.getItem(k) || "{}") }; } catch { return d; } };
 const rid = () => (crypto.randomUUID ? crypto.randomUUID() : `r${Date.now()}${Math.random().toString(16).slice(2)}`);
 
-export async function mount(root, ctx) {
-  // ------------------------------------------------------------------------------------------ stav
+export function mount(root, ctx) {
+  const mode = ctx.shared.get().meta?.mode;
+  const mock = mode === "mock";
+  const writable = mock || mode === "tracker";
+  const pendingKey = PENDING_PREFIX + mode;
+  let pending = null;
+  if (writable) {
+    try {
+      const saved = sessionStorage.getItem(pendingKey);
+      if (saved && JSON.parse(saved)?.opportunity?.key) pending = saved;
+    } catch { /* browser blocks storage or no valid local intent */ }
+  }
+  const episodeOf = (r) => `${r.key}:${r.first_seen}`;
   const S = {
-    rows: [], now: Date.now() / 1000, loading: true, error: null, mode: "mock", running: true,
+    rows: [], envelope: null, currentState: null, now: Date.now() / 1000, loading: true, error: null,
     filters: loadJson(FILTER_KEY, DEFAULT_FILTERS),
     selected: null,          // kľúč vybranej príležitosti
     picked: false,           // používateľ vybral ručne → automatika už nemení výber
     snapshots: new Map(),    // posledný známy riadok vybraných kľúčov (aj po zániku príležitosti)
-    stakes: new Map(),       // key → {eur:[text], anchor, sug, budget, rid}
+    stakes: new Map(),       // episode → {eur:[text], anchor, sug, budget}
     open: { alt: false, details: false },
     mobileDetail: false,
     tracked: new Set(),      // kľúče už evidované v BetTrackeri
     busy: false,
   };
-  let alive = true, timer = null, fetching = false;
+  let alive = true, timer = null, expiryTimer = null, fetching = false;
   const balances = () => shared.get().balances || {};
   const avail = (book) => balances()[book]?.available_eur;
 
@@ -38,7 +51,9 @@ export async function mount(root, ctx) {
   const listEl = h("div", { class: "arb-list", role: "listbox", "aria-label": "Zoznam príležitostí" });
   const filtersEl = h("div", { class: "arb-filters" });
   const detailEl = h("section", { class: "arb-detail card", "aria-label": "Detail príležitosti" });
+  const pendingEl = h("div", { class: "arb-reservation", hidden: true });
   const root2 = h("div", { class: "arb page fill" },
+    pendingEl,
     h("div", { class: "arb-grid" },
       h("section", { class: "arb-left" }, filtersEl, listEl),
       detailEl));
@@ -47,44 +62,94 @@ export async function mount(root, ctx) {
   // ------------------------------------------------------------------------------------------ dáta
   const unsub = shared.subscribe((s) => { if (alive && s.balances) paintCalcOnly(); });
 
+  function applyCurrent() {
+    S.now = Date.now() / 1000;
+    const { state, rows } = readCurrent(S.envelope, S.now);
+    S.currentState = state;
+    S.rows = rows;
+    scheduleExpiry();
+  }
+
+  function scheduleExpiry() {
+    clearTimeout(expiryTimer);
+    if (S.currentState === "unavailable") return;
+    const expiry = Math.min(S.envelope.expires_at, ...S.rows.map((r) => r.expires_at));
+    expiryTimer = setTimeout(onClock, Math.max(1, Math.ceil(expiry * 1000 - Date.now())));
+  }
+
+  function onClock() {
+    if (!alive || mock || S.loading) return;
+    S.now = Date.now() / 1000;
+    if (S.currentState === "unavailable") return;
+    const before = S.rows.length;
+    const stale = S.envelope.expires_at <= S.now;
+    S.rows = stale ? [] : S.rows.filter((r) => r.expires_at > S.now);
+    if (stale || (S.currentState === "available" && !S.rows.length)) S.currentState = "unavailable";
+    scheduleExpiry();
+    if (stale || before !== S.rows.length) repaint();
+  }
+
+  function repaint(initial = false) {
+    if (detailEl.contains(document.activeElement) && !current() && ended()) S.picked = true;
+    syncSelection();
+    paintFilters(initial);
+    paintList();
+    const active = document.activeElement;
+    const stakeIndex = ui.legs?.findIndex((l) => l.input === active) ?? -1;
+    const position = stakeIndex < 0 ? null : [active.selectionStart, active.selectionEnd];
+    const scroller = detailEl.querySelector(".det-scroll");
+    const scroll = scroller?.scrollTop ?? 0;
+    const same = ui.row && shown() && episodeOf(ui.row) === episodeOf(shown());
+    paintDetail();
+    if (same) {
+      const next = detailEl.querySelector(".det-scroll");
+      if (next) next.scrollTop = scroll;
+      const input = ui.legs?.[stakeIndex]?.input;
+      if (input && position) { input.focus({ preventScroll: true }); input.setSelectionRange(...position); }
+    }
+    applyMobile();
+  }
   async function loadArb(initial = false) {
     if (fetching) return;
     fetching = true;
     try {
-      const d = await api.get("/api/app/arb");
+      const d = await api.get(mock ? "/api/app/arb" : "/api/app/current");
       if (!alive) return;
-      S.rows = d.opportunities || [];
-      S.now = d.now ?? Date.now() / 1000;
-      S.running = d.running !== false;
-      S.mode = d.mode || "mock";
+      if (mock) {
+        S.rows = d.opportunities || [];
+        S.now = d.now ?? Date.now() / 1000;
+      } else {
+        S.envelope = d;
+        applyCurrent();
+      }
       S.error = null;
       for (const r of S.rows) if (S.snapshots.has(r.key) || r.key === S.selected) S.snapshots.set(r.key, r);
       refreshStaleSuggestions();
     } catch (e) {
       if (!alive) return;
       S.error = e;
+      if (!mock) { S.envelope = null; applyCurrent(); }
     } finally {
       fetching = false;
       S.loading = false;
     }
-    syncSelection();
-    paintFilters(initial);
-    paintList();
-    if (initial || !detailEl.contains(document.activeElement)) paintDetail();
+    if (alive) repaint(initial);
   }
 
   async function loadMoney() {
+    if (!writable) return;
     try {
       const [bal, bets] = await Promise.all([api.get("/api/app/balances"), api.get("/api/app/bets")]);
       if (!alive) return;
-      S.tracked = new Set((bets.bets || []).filter((b) => b.status !== "cancelled").map((b) => b.opportunity?.key));
+      S.tracked = new Set((bets.bets || []).filter((b) => b.status !== "cancelled" && b.opportunity).map((b) => episodeOf(b.opportunity)));
       shared.set({ balances: bal.balances, bets: bets.bets });
     } catch { /* zostatky sú voliteľné: bez nich sa kontrola zostatku nezobrazí */ }
   }
 
   // ------------------------------------------------------------------------------------------ výber
   const visible = () => sortRows(applyFilters(S.rows, S.filters, S.now), S.filters.sort, S.now);
-  const current = () => (S.selected ? S.rows.find((r) => r.key === S.selected) || null : null);
+  const current = () => (S.selected ? S.rows.find((r) => r.key === S.selected
+    && (mock || Math.min(r.expires_at, S.envelope?.expires_at) > Date.now() / 1000)) || null : null);
   const ended = () => !!S.selected && !current() && S.snapshots.has(S.selected);
   const shown = () => current() || (S.selected ? S.snapshots.get(S.selected) : null);
 
@@ -169,7 +234,8 @@ export async function mount(root, ctx) {
     const el = filtersEl.querySelector("#arb-count");
     if (!el) return;
     const n = visible().length, all = S.rows.length;
-    el.textContent = S.loading ? "Načítavam…" : n === all ? `${all} príležitostí` : `${n} z ${all} príležitostí`;
+    el.textContent = S.loading ? "Načítavam…" : !mock && S.currentState === "unavailable" ? "Údaje nie sú dostupné" :
+      n === all ? `${all} príležitostí` : `${n} z ${all} príležitostí`;
   }
 
   // ------------------------------------------------------------------------------------------ zoznam
@@ -194,7 +260,7 @@ export async function mount(root, ctx) {
           r.live ? h("span", { class: "pill bad" }, "LIVE") : null,
           h("span", { class: "row-age muted", title: "Čas od nájdenia príležitosti" }, `${fmt.age(duration(r, S.now))}`),
           w.length ? h("span", { class: `row-warn ${bad ? "bad" : "warn"}`, title: w.map((x) => x.text).join("\n") }, ico("warn", { size: 14 })) : null,
-          S.tracked.has(r.key) ? h("span", { class: "pill ok", title: "Už je v BetTrackeri" }, ico("check", { size: 12 }), "V trackeri") : null,
+          S.tracked.has(episodeOf(r)) ? h("span", { class: "pill ok", title: "Už je v BetTrackeri" }, ico("check", { size: 12 }), "V trackeri") : null,
           h("span", { class: "row-sport", title: si.label }, ico(si.icon, { size: 18 }))),
         h("div", { class: "row-teams" }, `${r.event.home} – ${r.event.away}`),
         h("div", { class: "row-market muted" }, marketTitle(r)),
@@ -208,6 +274,9 @@ export async function mount(root, ctx) {
     if (S.error && !S.rows.length) {
       return render(listEl, emptyState("Nepodarilo sa načítať príležitosti", S.error instanceof ApiError ? (S.error.body?.message || `Chyba servera (${S.error.status})`) : "Server neodpovedá.", "warn"),
         h("div", { class: "empty-act" }, btn("Skúsiť znova", { icon: "refresh", onClick: () => { S.loading = true; paintList(); loadArb(); } })));
+    }
+    if (!mock && S.currentState === "unavailable") {
+      return render(listEl, emptyState("Aktuálne údaje nie sú dostupné", "Platnosť údajov uplynula alebo Scanner neposlal použiteľnú snímku. Zoznam sa obnovuje sám.", "warn"));
     }
     const vis = visible();
     if (!S.rows.length) return render(listEl, emptyState("Zatiaľ žiadne príležitosti", "Scanner práve nenašiel žiadnu overenú arbitráž. Zoznam sa obnovuje sám.", "search"));
@@ -227,10 +296,11 @@ export async function mount(root, ctx) {
   const optimizable = (r) => supports(basisOf(r)) && validPrices(pricesOf(r));
 
   function stakeState(r) {
-    let st = S.stakes.get(r.key);
+    const episode = episodeOf(r);
+    let st = S.stakes.get(episode);
     if (!st) {
-      st = { eur: r.legs.map(() => ""), anchor: null, sug: null, budget: Number(localStorage.getItem(BUDGET_KEY)) || 100, rid: rid(), sig: pricesOf(r).join() };
-      S.stakes.set(r.key, st);
+      st = { eur: r.legs.map(() => ""), anchor: null, sug: null, budget: Number(localStorage.getItem(BUDGET_KEY)) || 100, sig: pricesOf(r).join() };
+      S.stakes.set(episode, st);
       if (optimizable(r)) applyBudget(r, st, st.budget);
     }
     return st;
@@ -239,7 +309,7 @@ export async function mount(root, ctx) {
   // Po zmene kurzov sa návrhy prepočítajú, inak by riadok návrhu tvrdil čísla zo starých kurzov
   function refreshStaleSuggestions() {
     for (const r of S.rows) {
-      const st = S.stakes.get(r.key);
+      const st = S.stakes.get(episodeOf(r));
       const sig = pricesOf(r).join();
       if (!st || st.sig === sig) continue;
       st.sig = sig;
@@ -255,10 +325,6 @@ export async function mount(root, ctx) {
     if (sug.ranked?.length) st.eur = sug.ranked[0].stakes.map((c) => eurText(fromCents(c)));
   }
 
-  function applyStakes(st, stakesC, keepSug = true) {
-    st.eur = stakesC.map((c) => eurText(fromCents(c)));
-    if (!keepSug) st.sug = null;
-  }
 
   function onStakeInput(r, st, i, text) {
     st.eur[i] = text;
@@ -271,7 +337,6 @@ export async function mount(root, ctx) {
         st.eur = res.keepAnchor.stakes.map((c, j) => (j === i ? text : eurText(fromCents(c))));
       }
     } else { st.sug = null; }
-    paintCalcOnly();
   }
 
   function calc(r, st) {
@@ -295,10 +360,11 @@ export async function mount(root, ctx) {
   function paintDetail() {
     ui = {};
     const r = shown();
+    ui.row = r;
     detailEl.classList.toggle("has-sel", !!r);
     if (S.loading) return render(detailEl, h("div", { class: "det-pad" }, skeleton(3, "tall")));
     if (!r) {
-      return render(detailEl, emptyState(S.rows.length ? "Vyber príležitosť" : "Žiadne príležitosti",
+      return render(detailEl, emptyState(S.rows.length ? "Vyber príležitosť" : S.currentState === "unavailable" ? "Údaje nie sú dostupné" : "Žiadne príležitosti",
         S.rows.length ? "Detail s vkladmi a kurzami sa zobrazí tu." : "Keď scanner nájde arbitráž, ukáže sa tu aj so sumami na vklad.", "trend"));
     }
     const st = stakeState(r);
@@ -337,8 +403,8 @@ export async function mount(root, ctx) {
           h("button", { class: `btn ${S.open.alt ? "on" : ""}`, type: "button", "aria-expanded": String(S.open.alt), onclick: () => { S.open.alt = !S.open.alt; paintPanels(r); } }, ico("swap", { size: 16 }), "Kurzy inde"),
           h("button", { class: `btn ${S.open.details ? "on" : ""}`, type: "button", "aria-expanded": String(S.open.details), onclick: () => { S.open.details = !S.open.details; paintPanels(r); } }, ico("list", { size: 16 }), "Detaily")),
         ui.alt, ui.det,
-        h("div", { class: "det-report" },
-          h("button", { class: "linklike", type: "button", disabled: gone, onclick: () => reportIncorrect(r) }, ico("flag", { size: 14 }), "Toto nie je arbitráž"))));
+        mock ? h("div", { class: "det-report" },
+          h("button", { class: "linklike", type: "button", disabled: gone, onclick: () => reportIncorrect(r) }, ico("flag", { size: 14 }), "Toto nie je arbitráž")) : null));
     paintCalc();
     paintPanels(r);
   }
@@ -346,10 +412,10 @@ export async function mount(root, ctx) {
   function legCard(r, st, l, i) {
     const b = bookInfo(l.book);
     const ne = l.native_event || {};
-    const url = l.deep_link?.event_url || null; // nikdy nie starší `event_link`: neakčné riadky ho nesmú sprístupniť
+    const url = ended() ? null : l.deep_link?.event_url || null;
     const input = h("input", {
       class: "input stake-in num", inputmode: "decimal", autocomplete: "off", "aria-label": `Vklad u ${b.name}`, value: st.eur[i], placeholder: "0",
-      oninput: (e) => onStakeInput(r, st, i, e.target.value),
+      oninput: (e) => { onStakeInput(r, st, i, e.target.value); paintCalcOnly(); },
     });
     const money = { payout: h("dd", { class: "num" }), profit: h("dd", { class: "num" }), need: h("dd", { class: "num" }) };
     const bal = balanceEditor(l);
@@ -357,12 +423,12 @@ export async function mount(root, ctx) {
     const el = h("article", { class: "leg", style: { "--bk-accent": b.accent } },
       h("header", { class: "leg-head" }, bookBadge(l.book, { size: "lg" }), h("div", { class: "leg-odds num", title: "Kurz" }, fmt.odds(l.price))),
       h("div", { class: "leg-names" },
-        h("div", { class: "leg-event", title: "Názov zápasu presne ako u stávkovky" }, l.event_name || `${ne.home ?? "?"} – ${ne.away ?? "?"}`),
+        h("div", { class: "leg-event" }, l.event_name || "Pôvodný názov zápasu neuvedený"),
         h("div", { class: "leg-comp muted", title: "Súťaž presne ako u stávkovky" }, ne.competition || "Súťaž neuvedená"),
         ne.start_at ? h("div", { class: "leg-start muted num" }, `Začiatok ${fmt.dayLabel(ne.start_at, S.now)} ${fmt.time(ne.start_at)}`) : null),
       h("div", { class: "leg-market" },
         h("div", { class: "lbl" }, "Trh"), h("div", { title: "Trh presne ako u stávkovky" }, l.market_name || "–"),
-        h("div", { class: "lbl" }, "Výber"), h("div", { class: "leg-sel", title: "Výber presne ako u stávkovky" }, l.selection_name || l.outcome)),
+        h("div", { class: "lbl" }, "Výber"), h("div", { class: "leg-sel" }, (mock ? l.selection_name : l.native_selection_name) || "Pôvodný výber neuvedený")),
       h("div", { class: "field leg-stake" }, h("label", { class: "lbl" }, "Vklad"), h("div", { class: "stake-wrap" }, input, h("span", { class: "stake-eur" }, "€"))),
       h("dl", { class: "leg-money" },
         h("dt", "Dostupné"), h("dd", { class: "bal-cell" }, bal),
@@ -373,11 +439,15 @@ export async function mount(root, ctx) {
       h("div", { class: "leg-links" },
         h("button", {
           class: "btn sm leg-open", type: "button", disabled: !url, title: url ? "Otvoriť zápas na stránke stávkovky (nový tab)" : l.deep_link?.limitations?.includes("unverified_or_not_actionable") ? "Odkaz sa sprístupní až po overení príležitosti" : "Zdroj nedodal presný odkaz na zápas – odkaz nevymýšľame",
-          onclick: () => window.open(url, "_blank", "noopener,noreferrer"),
+          onclick: () => { if (current() === r) window.open(url, "_blank", "noopener,noreferrer"); },
         }, ico("external", { size: 14 }), url ? `Otvoriť ${b.name}` : "Odkaz nie je k dispozícii"),
         h("button", {
           class: "icon-btn", type: "button", disabled: !url, title: "Kopírovať odkaz", "aria-label": "Kopírovať odkaz",
-          onclick: async () => { try { await navigator.clipboard.writeText(new URL(url, location.href).href); toast("Odkaz skopírovaný", "ok", 1800); } catch { toast("Kopírovanie nie je dostupné", "warn"); } },
+          onclick: async () => {
+            if (current() !== r) return;
+            try { await navigator.clipboard.writeText(new URL(url, location.href).href); toast("Odkaz skopírovaný", "ok", 1800); }
+            catch { toast("Kopírovanie nie je dostupné", "warn"); }
+          },
         }, ico("copy", { size: 15 }))));
     return { el, input, money, warn, bal };
   }
@@ -389,7 +459,7 @@ export async function mount(root, ctx) {
       const a = avail(l.book);
       render(wrap,
         h("span", { class: "num" }, isNum(a) ? fmt.eur(a) : "nezadané"),
-        h("button", { class: "icon-btn tiny", type: "button", title: `Upraviť dostupný zostatok u ${bookInfo(l.book).name}`, "aria-label": "Upraviť zostatok", onclick: edit }, ico("edit", { size: 13 })));
+        writable ? h("button", { class: "icon-btn tiny", type: "button", title: `Upraviť dostupný zostatok u ${bookInfo(l.book).name}`, "aria-label": "Upraviť zostatok", onclick: edit }, ico("edit", { size: 13 })) : null);
     };
     const edit = () => {
       const a = avail(l.book);
@@ -419,7 +489,7 @@ export async function mount(root, ctx) {
 
   function paintCalc() {
     const r = shown();
-    if (!r || !ui.sum) return;
+    if (!r || !ui.sum || episodeOf(r) !== episodeOf(ui.row) || r.legs.length !== ui.legs.length) return;
     const st = stakeState(r);
     const c = calc(r, st);
     const bals = balancesOf(r);
@@ -453,7 +523,7 @@ export async function mount(root, ctx) {
     } else if (!c.valid) {
       ui.sum.append(h("div", { class: "sum-empty muted" }, "Zadaj vklad pri jednej stávkovke alebo vyber rozpočet – ostatné sa dopočíta."));
     } else {
-      const ev = c.ev, prof = ev.profitable, pre = r.actionable === false;
+      const ev = c.ev, prof = ev.profitable, pre = ended() || r.actionable === false;
       const tone = (good) => (pre ? "" : good ? "pos" : "neg");
       ui.sum.append(
         h("div", { class: `sum-grid ${pre ? "prelim" : prof ? "ok" : "bad"}` },
@@ -470,7 +540,7 @@ export async function mount(root, ctx) {
     }
 
     paintSuggest(r, st, c);
-    paintAdd(r, st, c, short);
+    paintAdd(r, c, short);
   }
 
   const stat = (label, value, cls = "") => h("div", { class: "stat" }, h("div", { class: "lbl" }, label), h("div", { class: `stat-v num ${cls}` }, value));
@@ -511,62 +581,96 @@ export async function mount(root, ctx) {
       })));
   }
 
-  function paintAdd(r, st, c, short) {
+  function paintAdd(r, c, short) {
     clear(ui.add);
-    const tracked = S.tracked.has(r.key);
+    if (!writable) return;
+    const tracked = S.tracked.has(episodeOf(r));
     const reasons = [];
     if (ended()) reasons.push("príležitosť zanikla");
     else if (!r.actionable) reasons.push("príležitosť nie je overená ako použiteľná");
     if (!optimizable(r)) reasons.push("výpočet pre tento trh nie je v prehliadači podporený");
     else if (!c.valid) reasons.push("zadaj vklady");
     else if (!c.ev.profitable) reasons.push("pri týchto sumách nie je zaručený zisk");
-    const ok = !reasons.length && !tracked;
-    const btnEl = h("button", { class: "btn primary block add-btn", type: "button", disabled: !ok || S.busy, onclick: () => addToTracker(r, st, c, short) },
+    if (short && !mock) reasons.push("nedostatočný zostatok");
+    const ok = !reasons.length && !tracked && !pending;
+    const btnEl = h("button", { class: "btn primary block add-btn", type: "button", disabled: !ok || S.busy, onclick: () => addToTracker(r, c, short) },
       ico(tracked ? "check" : "plus", { size: 18 }), tracked ? "Už je v BetTrackeri" : "Pridať do BetTrackera");
     ui.add.append(btnEl,
       h("div", { class: "add-note muted" }, ico("shield", { size: 13 }),
         tracked ? h("span", "Záznam už existuje. ", h("a", { href: "#/bettracker" }, "Otvoriť BetTracker")) :
-          reasons.length ? `Nedostupné: ${reasons.join("; ")}.` : "Iba založí evidenčný záznam a rezervuje sumy na zostatkoch. Nič sa nesadzuje."));
+          reasons.length ? `Nedostupné: ${reasons.join("; ")}.` : pending ? "Najprv over výsledok predchádzajúceho zápisu." : "Iba založí evidenčný záznam a rezervuje sumy na zostatkoch. Nič sa nesadzuje."));
   }
 
-  async function addToTracker(r, st, c, short, allowOverdraw = false) {
-    if (S.busy) return;
+  function paintPending() {
+    pendingEl.hidden = !pending;
+    if (!pending) { clear(pendingEl); return; }
+    const { opportunity } = JSON.parse(pending);
+    render(pendingEl, h("div", { class: "banner warn" }, ico("warn", { size: 18 }),
+      h("div", h("b", S.busy ? "Overujem zápis…" : "Výsledok zápisu nie je potvrdený."),
+        h("p", `${opportunity.home} – ${opportunity.away}. Opakovanie odošle pôvodné vklady bez novej rezervácie, ak záznam už vznikol.`),
+        h("button", { class: "btn", type: "button", disabled: S.busy, onclick: submitPending }, "Zopakovať pôvodný zápis"))));
+  }
+
+  function addToTracker(r, c, short, allowOverdraw = false) {
+    if (!writable || S.busy || pending || current() !== r || !r.actionable || (!mock && short)) return;
     if (short && !allowOverdraw) {
       const m = openModal({
         title: "Vklad presahuje zostatok",
         body: h("p", "Niektorý vklad je vyšší než ručne zadaný dostupný zostatok. Záznam sa dá založiť aj tak (zostatok pôjde do mínusu), alebo si najprv uprav zostatky."),
-        actions: [btn("Zrušiť", { onClick: () => m.close() }), btn("Pridať aj tak", { cls: "primary", onClick: () => { m.close(); addToTracker(r, st, c, short, true); } })],
+        actions: [btn("Zrušiť", { onClick: () => m.close() }), btn("Pridať aj tak", { cls: "primary", onClick: () => { m.close(); addToTracker(r, c, short, true); } })],
       });
       return;
     }
-    S.busy = true; paintCalc();
     const stakes = c.ev.stakes.map((x) => x / 100);
     const body = {
-      client_request_id: `${st.rid}:${c.ev.stakes.join(",")}`, allow_overdraw: allowOverdraw, stakes_eur: stakes,
+      client_request_id: rid(), allow_overdraw: allowOverdraw, stakes_eur: stakes,
       calc: { basis: "market_outcomes", payouts_eur: c.ev.payouts.map((x) => x / 100), total_eur: c.ev.total / 100, worst_eur: c.ev.worst / 100, profit_eur: c.ev.profit / 100, roi_pct: c.ev.roi },
       opportunity: {
-        key: r.key, episode: r.active_since, market: r.market, label: marketTitle(r), sport: r.event.sport, league: r.event.league, home: r.event.home, away: r.event.away,
-        start: r.event.start, first_seen: r.first_seen, profit_pct: r.profit, identity_verified: r.identity_verified, settlement_status: r.settlement_status,
+        key: r.key, episode: r.first_seen, market: r.scannerRow?.market ?? r.market, label: marketTitle(r), sport: r.event.sport, league: r.event.league, home: r.event.home, away: r.event.away,
+        start: r.scannerRow?.start ?? r.event.start, first_seen: r.first_seen, profit_pct: r.profit, identity_verified: r.identity_verified, settlement_status: r.settlement_status,
         legs: r.legs.map((l) => ({
           bookmaker: l.bookmaker, family: l.family, book: l.book, outcome: l.outcome, price: l.price, event_name: l.event_name,
           home: l.native_event?.home, away: l.native_event?.away, competition: l.native_event?.competition, start_at: l.native_event?.start_at,
-          market_name: l.market_name, selection_name: l.selection_name, url: l.deep_link?.event_url || null,
+          market_name: l.market_name, selection_name: mock ? l.selection_name : l.native_selection_name, url: l.deep_link?.event_url || null,
         })),
-        raw: r,
+        raw: r.scannerRow ?? r,
       },
+    };
+    const serialized = JSON.stringify(body);
+    try { sessionStorage.setItem(pendingKey, serialized); }
+    catch { toast("Prehliadač nedovolil uložiť požiadavku na bezpečné zopakovanie. Zápis sa neodoslal.", "error"); return; }
+    pending = serialized;
+    submitPending();
+  }
+
+  async function submitPending() {
+    if (!writable || S.busy || !pending) return;
+    const body = JSON.parse(pending);
+    S.busy = true; paintPending(); paintCalc();
+    const clearPending = () => { sessionStorage.removeItem(pendingKey); pending = null; };
+    const showSaved = (bet, duplicate) => {
+      S.tracked.add(episodeOf(bet.opportunity));
+      toast(`${duplicate ? "Záznam už existuje" : "Pridané do BetTrackera"} · vklad ${fmt.eur(bet.total_stake_eur)}, očakávaný zisk ${fmt.eur(bet.expected_profit_eur)}.`, "ok");
+      loadMoney();
     };
     try {
       const res = await api.post("/api/app/bets", body);
-      S.tracked.add(r.key);
-      if (res.balances) shared.set({ balances: res.balances.balances ?? res.balances });
-      toast(res.duplicate ? "Záznam už existoval – nič sa nezmenilo" : "Pridané do BetTrackera. Nič sa nesadzuje, ide len o evidenciu.", "ok");
-      loadMoney();
+      if (!res?.bet?.id || !res.bet.opportunity || res.bet.client_request_id !== body.client_request_id) throw new Error("Nepotvrdená odpoveď");
+      clearPending();
+      if (res.balances) shared.set({ balances: res.balances });
+      showSaved(res.bet, res.duplicate);
     } catch (e) {
       const code = e.body?.error;
-      if (code === "already_tracked") { S.tracked.add(r.key); toast("Táto príležitosť už v BetTrackeri je", "warn"); }
-      else if (code === "insufficient_balance") toast("Nedostatočný zostatok – uprav zostatky alebo vklady", "error");
-      else toast(e.body?.message || "Záznam sa nepodarilo vytvoriť", "error");
-    } finally { S.busy = false; paintCalc(); paintList(); }
+      const rejected = new Set(["idempotency_conflict", "already_tracked", "opportunity_changed", "not_actionable",
+        "invalid_payload", "invalid_json", "unsupported_payout_basis", "not_profitable", "insufficient_balance", "read_only", "origin", "host"]);
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && rejected.has(code)) {
+        clearPending();
+        if (code === "already_tracked" && e.body.bet?.opportunity) showSaved(e.body.bet, true);
+        else toast(e.body.message || "Záznam nebol vytvorený.", "error");
+      } else {
+        toast("Výsledok zápisu nepoznáme. Zopakuj pôvodný zápis.", "warn");
+      }
+    } finally { S.busy = false; if (alive) { paintPending(); paintCalc(); } }
   }
 
   // ------------------------------------------------------------------------------------------ Kurzy inde + Detaily
@@ -603,7 +707,7 @@ export async function mount(root, ctx) {
   function paintDetails(r) {
     clear(ui.det);
     const sim = minSimilarity(r);
-    const pathOf = (l) => (l.path?.length ? l.path.join(" › ") : [l.market_name, l.selection_name].filter(Boolean).join(" › "));
+    const pathOf = (l) => l.path?.join(" › ") || "–";
     const row = (k, v) => [h("dt", k), h("dd", v)];
     ui.det.append(h("h4", "Detaily"), h("dl", { class: "kv det-kv" },
       row("Nájdená", `${fmt.dateTime(r.first_seen)} (${fmt.ago(duration(r, S.now))})`),
@@ -655,12 +759,19 @@ export async function mount(root, ctx) {
   paintFilters(true);
   paintList();
   paintDetail();
-  await Promise.all([loadArb(true), loadMoney()]);
+  paintPending();
+  loadArb(true);
+  loadMoney();
+  const onVisible = () => { if (!document.hidden) { onClock(); loadArb(); } };
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("focus", onClock);
   timer = setInterval(() => { if (!document.hidden) loadArb(); }, POLL_MS);
 
   return {
     unmount() {
-      alive = false; clearInterval(timer); unsub(); NARROW.removeEventListener("change", onMq);
+      alive = false; clearInterval(timer); clearTimeout(expiryTimer); unsub(); NARROW.removeEventListener("change", onMq);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onClock);
     },
   };
 }

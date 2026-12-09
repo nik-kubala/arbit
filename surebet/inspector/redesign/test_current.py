@@ -41,7 +41,7 @@ class CurrentSnapshot(unittest.TestCase):
         self.assertEqual(out["reason"], "ok")
         self.assertEqual(out["source"], "scanner.prematch")
         self.assertEqual(out["as_of"], T - 5)
-        self.assertEqual(out["expires_at"], T + 25)  # leg.updated + 30s publication limit
+        self.assertEqual(out["expires_at"], T + 25)  # envelope: updated+30, not earliest leg deadline
         opp = out["opportunities"][0]
         self.assertEqual(opp["expires_at"], T + 25)
         self.assertIs(opp["identity_verified"], True)  # preserved verbatim, strict gate
@@ -51,6 +51,28 @@ class CurrentSnapshot(unittest.TestCase):
         self.assertEqual(opp["legs"][0]["price"], 2.0)
         self.assertNotIn("slip", opp["legs"][0])
         self.assertEqual(opp["first_seen"], T - 100)  # first_seen is not detection
+
+    def test_two_rows_envelope_independent_row_deadlines(self):
+        early = row(key="early")
+        late = row(key="late")
+        late["legs"] = [leg(updated=T - 1, expires=T + 900),
+                        leg(updated=T - 1, price=2.1, fixture="fx2", market="m2", selection="s2", expires=T + 900)]
+        out = snapshot(data([early, late], updated=T - 5), T)
+        self.assertEqual(out["state"], "available")
+        self.assertEqual(out["expires_at"], T + 25)  # updated+30, never min(row deadlines)
+        by_key = {o["key"]: o for o in out["opportunities"]}
+        self.assertEqual(by_key["early"]["expires_at"], T + 25)   # own leg.updated+30
+        self.assertEqual(by_key["late"]["expires_at"], T + 25)    # capped by envelope (ledger gate)
+
+    def test_payout_basis_engine_proof_only(self):
+        legs = [leg(), leg(price=2.1, fixture="fx2", market="m2", selection="s2")]
+        legs[0]["outcome"], legs[1]["outcome"] = "home", "away"
+        proven = row(sport="tennis", canonical_market="h2h", market="Víťaz zápasu", legs=legs)
+        out = snapshot(data([proven]), T)
+        self.assertEqual(out["opportunities"][0]["payout_basis"], "market_outcomes")
+        unproven = row(sport="tennis", market="Víťaz zápasu", legs=legs)  # display label alone never proves
+        out2 = snapshot(data([unproven]), T)
+        self.assertIsNone(out2["opportunities"][0]["payout_basis"])
 
     def test_empty_only_for_valid_zero_count(self):
         out = snapshot({"updated": T - 5, "surebets_count": 0, "surebets": []}, T)

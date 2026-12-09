@@ -81,6 +81,12 @@ Zastavenie: `Ctrl-C` (alebo `pkill -f surebet.inspector.redesign`). Porty 18790 
 
 Prefix `surebet/inspector/redesign/` je pod povoleným koreňom `surebet/` (`web.py` `UPDATE_ALLOWED_TOP`). Pri integrácii: Inspector servuje `static/` namiesto starého frontendu, `/api/app/arb` nahradí priamy `Lane.view()` s doplnenými poľami vyššie, BetTracker obchod sa presunie do perzistentných dát Inspectora. Frontend neobsahuje logiku konkrétnej stávkovky okrem farieb/názvov v `core.js` `BOOKS`.
 
+### Aktuálne príležitosti a archív
+
+- `tracker` a `upstream` čítajú aktuálnu PRE-MATCH ponuku len z `/api/app/current`; demo ostáva na `/api/app/arb`. Obálka vyprší 30 s po `as_of`, každý riadok aj skôr podľa vlastných termínov. Nedostupná snímka alebo expirácia všetkých riadkov nie je prázdna ponuka. Bez natívnych názvov alebo validovaného `deep_link` zo zdroja UI tieto údaje nedoplní z normalizovaných údajov alebo surového `link`.
+- Archív v `upstream` (`#/arbitraz/archiv`) je len na čítanie. `/api/arb/history/browse` filtruje a radí skupiny v backendovej snímke; `410` obnoví prvú stranu, `413` vyžiada užší filter, `503` zobrazí nedostupnosť. Detail a prechody používajú `/group?stable=1` a `/episode`; pokračovanie skupiny používa serverový `gep` kurzor bez `stable`. Vyžaduje integračný transport `f82cc66` alebo následníka.
+- Pri zápise sa ešte pred POST uloží nemenné telo a identifikátor požiadavky v `sessionStorage` (oddelený režim demo/osobný). Po neistej odpovedi sa ponúka výhradne totožný POST aj po zmene alebo expirácii karty a obnove tabu. Potvrdenie vypíše sumy z uloženého tiketu. Zavretie tabu môže vymazať nezodpovedaný zámer; vtedy najprv skontroluj evidenciu. `upstream` neponúka zápis ani ručné úpravy zostatkov.
+
 ### BetTracker: kontrakt ledgeru a návrat
 
 - `BetStore(path, now=time.time, *, resolve=None, legacy_path=None, demo=False)`. Osobný a demo súbor musia mať rozličné cesty; databáza kontroluje režim pri otvorení. `seed_demo()` zapisuje len do prázdnej demo databázy.

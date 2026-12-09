@@ -201,7 +201,8 @@ export const ADMIN_PAGES = ["prehlad", "prevadzka", "stavkovky", "kvalita", "dia
 export function parseRoute(hash = location.hash) {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   const area = ROUTES.includes(parts[0]) ? parts[0] : "arbitraz";
-  const page = area === "admin" ? (ADMIN_PAGES.includes(parts[1]) ? parts[1] : "prehlad") : null;
+  const page = area === "admin" ? (ADMIN_PAGES.includes(parts[1]) ? parts[1] : "prehlad")
+    : area === "arbitraz" && parts[1] === "archiv" ? "archiv" : null;
   return { area, page };
 }
 export const go = (path) => { location.hash = `#/${path}`; };

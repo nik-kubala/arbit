@@ -57,7 +57,8 @@ def run() -> None:
             # Návrh označený ako ziskový nesmie byť u enginu stratový
             assert cand["profitable"] == (pres["profit_pct"] > 0 and cand["profit"] > 0), (cand, pres["profit_pct"])
             checked += 1
-    for name in ("optimizer.test.mjs", "arbitrage_model.test.mjs", "admin_model.test.mjs", "bettracker.test.mjs"):
+    for name in ("optimizer.test.mjs", "arbitrage_model.test.mjs", "current_model.test.mjs",
+                 "archive_model.test.mjs", "admin_model.test.mjs", "bettracker.test.mjs"):
         r = subprocess.run([node, str(STATIC / name)], capture_output=True, text=True)
         assert r.returncode == 0, f"{name}: {r.stdout}{r.stderr}"
     print(f"redesign testy prešli ✅ ({checked} kombinácií skontrolovaných proti allocation_presentation)")
