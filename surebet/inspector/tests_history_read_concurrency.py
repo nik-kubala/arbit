@@ -164,8 +164,10 @@ def test_memory_isolation_unchanged() -> None:
 
 
 def test_payload_not_decoded_under_writer_lock() -> None:
-    """Decompression happens outside `_lock`: while a reader builds a page,
-    the writer lock must be free (lock acquire must not block)."""
+    """Public behavior proof (no private lock internals): while a reader is
+    paused inside group building (decompress/econ), a writer on the SAME
+    instance must complete. If building held the writer lock, the write
+    would block until the reader is released."""
     with tempfile.TemporaryDirectory() as tmp:
         h = ArbHistory(os.path.join(tmp, "h.db"), clock=_Clock())
         for gi in range(10):
@@ -175,20 +177,66 @@ def test_payload_not_decoded_under_writer_lock() -> None:
             h.write([("A", "run1", _rec(key=f"big{gi}", since=100.0 + gi, last=200.0 + gi,
                                         legs=big_legs), META)])
         orig = h._group_row
-        seen_locked: list[bool] = []
+        inside = threading.Event()
+        release = threading.Event()
+        calls = [0]
 
         def spy(gk, disc, raw):  # noqa: ANN001
-            seen_locked.append(h._lock.locked())
+            calls[0] += 1
+            if calls[0] == 1:
+                inside.set()
+                assert release.wait(timeout=10), "test harness deadlock"
             return orig(gk, disc, raw)
 
+        reader_done = threading.Event()
+        reader_err: list[str] = []
+        writer_done = threading.Event()
+        writer_err: list[str] = []
+
+        def reader() -> None:
+            try:
+                h.episodes(lane="A", limit=10, compact=True)
+            except BaseException as e:  # noqa: BLE001
+                reader_err.append(repr(e))
+            finally:
+                reader_done.set()
+
+        def writer() -> None:
+            try:
+                h.write([("A", "run1", _rec(key="ver:late", since=900.0, last=900.0,
+                                             legs=[{"bookmaker": "Late", "source": "prematch",
+                                                    "outcome": "home", "fixture": "flate",
+                                                    "market_id": "m", "selection_id": "s",
+                                                    "price": 2.0, "stake": 50.0},
+                                                   {"bookmaker": "Tipos", "source": "prematch",
+                                                    "outcome": "away", "fixture": "fx",
+                                                    "market_id": "m2", "selection_id": "s2",
+                                                    "price": 2.1, "stake": 47.6}]), META)])
+            except BaseException as e:  # noqa: BLE001
+                writer_err.append(repr(e))
+            finally:
+                writer_done.set()
+
         h._group_row = spy  # type: ignore[method-assign]
+        rt = wt = None
         try:
-            page = h.episodes(lane="A", limit=10, compact=True)
-            assert len(page["rows"]) == 10
-            assert seen_locked and not any(seen_locked), seen_locked
-            print(f"[no-lock-decode] group builds={len(seen_locked)} locked-under-build={sum(seen_locked)}")
+            rt = threading.Thread(target=reader, daemon=True)
+            rt.start()
+            assert inside.wait(timeout=10), "reader never reached group building"
+            wt = threading.Thread(target=writer, daemon=True)
+            wt.start()
+            assert writer_done.wait(timeout=10), "writer blocked while reader was building (lock held?)"
+            assert not writer_err, writer_err
+            release.set()
+            assert reader_done.wait(timeout=10), "reader never finished"
+            assert not reader_err, reader_err
+            print("[no-lock-decode] writer completed while reader paused in build")
         finally:
+            release.set()
             h._group_row = orig  # type: ignore[method-assign]
+            for t in (wt, rt):
+                if t is not None:
+                    t.join(timeout=10)
             h.close()
 
 
