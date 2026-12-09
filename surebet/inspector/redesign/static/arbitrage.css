@@ -204,6 +204,9 @@
   .ref-row .row-line { grid-template-columns: 57px minmax(0, 1.8fr) minmax(0, 1fr) 64px 38px; gap: 0 7px; }
 }
 @media (max-width: 640px) {
+  .arb .arb-list, .ax .ax-list { padding-inline: 0 4px; }
+  /* Archív má o 8 px širší okraj stránky; vyrovnaj iba zoznam kariet. */
+  .ax .ax-list { margin-inline: -8px; }
   .arb-row.ref-row { grid-template-columns: 64px minmax(0, 1fr); min-height: 100px; font-size: 14px; margin-bottom: 10px; }
   .ref-row .row-roi { font-size: 1.05rem; padding-left: 8px; }
   .ref-row .row-main { display: grid; grid-template-columns: minmax(0, 1fr) 58px 40px; gap: 3px 6px; align-items: center; }
