@@ -11,6 +11,7 @@ zachované; tento adresár pridáva overený kódový graf a prepojený index.
 | Čo potrebuješ | Čítaj |
 |---|---|
 | Kde čo súvisí / čo čo volá | `graphify-out/graph.json` (príkazy nižšie) |
+| Prečo Scanner po 16:32 CET vrátil nulový export | Graf sa vzťahuje na predchádzajúcu revíziu. Podľa [produkčných pinov](../../PRODUCTION_PINS.md) otvor `surebet/ingestion/am01.py` v `352fcb08` a porovnaj `read.end`/`apply.end` s termínom **tej istej dávky**. Pre riadené zastavenie tejto revízie použi `deploy/scanner-quiesce-runbook.md`. |
 | Mapa celého systému | [architecture.md](architecture.md) |
 | Vstupné body → runtime procesy | [entry-points.md](entry-points.md) |
 | Zdieľané kontrakty (`surebet-odds/1`, sémantika, čerstvosť) | [contracts.md](contracts.md) |
