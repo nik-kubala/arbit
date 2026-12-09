@@ -36,7 +36,7 @@ from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
 from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
 from .ops import OpsMonitor, parse_ops, parse_ops_files, redact_url
-from .server import RouteRegistry, make_server
+from .server import RouteRegistry, make_server, validate_operator_origin
 
 def _interrupt(*_):
     raise KeyboardInterrupt
@@ -198,7 +198,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="SQLite databáza pre jednotnú 3-kategóriovú Review Queue")
     ap.add_argument("--proxies-file", default=None, metavar="SÚBOR",
                     help="centrálny súbor per-bookmaker proxy konfigurácie (predvolene --history-dir/proxies.json)")
+    ap.add_argument("--operator-origin", default=None, metavar="ORIGIN",
+                    help="presný lokálny pôvod operátorskej stránky (napr. http://127.0.0.1:8790); "
+                         "predvolene vypnutá")
     a = ap.parse_args(args)
+    try:
+        operator_origin = validate_operator_origin(a.operator_origin) if a.operator_origin is not None else None
+    except ValueError as e:
+        ap.error(f"--operator-origin: {e}")
     if a.only_export:
         endpoints = [Endpoint(u.rstrip("/"), "--export", config.INGEST_REMOTE_TOKEN) for u in dict.fromkeys(a.export)]
         enabled = enabled_from_config(central_only=True)
@@ -242,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     register_outage_routes(routes, outage_mon)
     if a.collection_socket:
         register_collection_routes(routes, a.collection_socket, hub.ops_view)
-    server = make_server(hub, arb, a.host, a.port, routes=routes)
+    server = make_server(hub, arb, a.host, a.port, routes=routes, operator_origin=operator_origin)
     ingest = None
     if not a.no_ingest:
         pf = ProducersFile(a.producers)

@@ -6,8 +6,9 @@ vyžaduje rovnaký Origin.
 """
 from __future__ import annotations
 
-import json
+import html
 import logging
+import json
 import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,66 @@ FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", 
          "/proxy.js": ("proxy.js", "text/javascript; charset=utf-8"),
          "/app.css": ("app.css", "text/css; charset=utf-8")}
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+_LOCAL_NAMES = frozenset(h.strip("[]") for h in LOCAL_HOSTS)
+def validate_operator_origin(value: str) -> str:
+    """Kanonický lokálny pôvod alebo ValueError.
+
+    Iba existujúce lokálne hostname (`LOCAL_HOSTS` bez zátvoriek), schéma http/https.
+    Kanonický tvar `schéma://host[:port]`: bez cesty/query/fragmentu/userinfo a bez
+    explicitného predvoleného portu. Pôvod sa nikdy neodvodzuje z Host/Origin/query.
+    """
+    p = urlparse(value) if isinstance(value, str) else None
+    if p is None or p.scheme not in ("http", "https") or p.hostname not in _LOCAL_NAMES \
+            or p.username or p.password or p.path or p.query or p.fragment:
+        raise ValueError(f"neplatný operator pôvod: {value!r}")
+    try:
+        port = p.port
+    except ValueError:
+        raise ValueError(f"neplatný operator pôvod: {value!r}") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"neplatný operator pôvod: {value!r}")
+    if port == (80 if p.scheme == "http" else 443):
+        raise ValueError(f"explicitný predvolený port nie je kanonický pôvod: {value!r}")
+    host_part = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+    canonical = f"{p.scheme}://{host_part}" + (f":{port}" if port is not None else "")
+    if canonical != value:
+        raise ValueError(f"operator pôvod nie je kanonický: {value!r} (očakávané {canonical!r})")
+    return value
+
+
+REDESIGN_STATIC = Path(__file__).with_name("redesign") / "static"
+# review.js/proxy.js sa načítajú z pôvodných ciest (/api/review/ui.js, /proxy.js) –
+# žiadne aliasy pod /operator/*.
+OPERATOR_FILES = {
+    "/operator/operator.js": (STATIC / "operator.js", "text/javascript; charset=utf-8"),
+    "/operator/arb_controls.js": (REDESIGN_STATIC / "arb_controls.js", "text/javascript; charset=utf-8"),
+    "/operator/core.js": (REDESIGN_STATIC / "core.js", "text/javascript; charset=utf-8"),
+    "/operator/icons.js": (REDESIGN_STATIC / "icons.js", "text/javascript; charset=utf-8"),
+}
+OPERATOR_PAGE = """<!doctype html>
+<html lang="sk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Operátor – Inšpektor kurzov</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body data-operator-origin="__OPERATOR_ORIGIN__">
+<header class="top">
+  <span class="brand">Inšpektor kurzov – operátor</span>
+</header>
+<main>
+  <section aria-label="Ovládanie hľadania"><div id="operator-arb"></div></section>
+  <section aria-label="Výpadky"><div id="operator-outage"></div></section>
+  <section aria-label="Identita a Review Queue"><div id="operator-review"></div></section>
+</main>
+<script src="/api/review/ui.js"></script>
+<script src="/proxy.js"></script>
+<script type="module" src="/operator/operator.js"></script>
+</body>
+</html>
+"""
 SSE_WAIT_SEC = 15.0
 SSE_BATCH = 500
 SSE_CATCHUP = 2000
@@ -76,7 +137,9 @@ class RouteRegistry:
 
 
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
-                routes: RouteRegistry | None = None) -> ThreadingHTTPServer:
+                routes: RouteRegistry | None = None, operator_origin: str | None = None) -> ThreadingHTTPServer:
+    operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
+    operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
     browse = ArchiveBrowse()
 
     class Handler(BaseHTTPRequestHandler):
@@ -88,6 +151,18 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
         def _host_ok(self) -> bool:
             name = (self.headers.get("Host") or "").rsplit(":", 1)[0]
             return name in LOCAL_HOSTS
+
+        def _operator_ok(self) -> bool:
+            # Presná zhoda s dôveryhodne nakonfigurovaným pôvodom: Host==netloc
+            # pôvodu (host+port vrátane vynechania predvoleného portu) a Origin,
+            # ak je prítomný, == pôvod. Hlavičky X-Forwarded-* sa nikdy nečítajú.
+            if operator_origin is None:
+                return False
+            if (self.headers.get("Host") or "") != operator_netloc:
+                return False
+            origin = self.headers.get("Origin")
+            return origin is None or origin == operator_origin
+
 
         def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8",
                   cache: str = "no-store", extra_headers: dict[str, str] | None = None) -> None:
@@ -119,6 +194,21 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path in FILES:
                 name, ctype = FILES[path]
                 return self._send(200, (STATIC / name).read_bytes(), ctype)
+            if path == "/operator" or path.startswith("/operator/"):
+                if operator_origin is None:
+                    return self._json(404, {"error": "not_found"})
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                if path == "/operator":
+                    page = OPERATOR_PAGE.replace("__OPERATOR_ORIGIN__",
+                        html.escape(operator_origin, quote=True))
+                    return self._send(200, page.encode(), "text/html; charset=utf-8",
+                                      extra_headers={"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
+                entry = OPERATOR_FILES.get(path)
+                if entry is None:
+                    return self._json(404, {"error": "not_found"})
+                fpath, ctype = entry
+                return self._send(200, fpath.read_bytes(), ctype)
             if path == "/api/books":
                 return self._json(200, hub.books())
             if path == "/api/tree":
