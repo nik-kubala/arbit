@@ -187,7 +187,7 @@ def snapshot(data, now) -> dict:
     if count == 0:
         return {"source": SOURCE, "state": "empty", "reason": "no_opportunities",
                 "count": 0, "as_of": updated, "expires_at": updated + MAX_STATE_AGE_SEC, "opportunities": []}
-    opportunities, deadlines, dropped = [], [], 0
+    opportunities, dropped = [], 0
     for row in rows:
         deadline, why = _row_deadline(row, updated, now)
         if why is not None:
@@ -202,7 +202,6 @@ def snapshot(data, now) -> dict:
         clean["expires_at"] = deadline
         clean["payout_basis"] = _payout_basis(clean)
         opportunities.append(clean)
-        deadlines.append(deadline)
     if not opportunities:
         # count > 0 but every well-formed row aged out: unavailable, never "empty".
         return _unavailable("all_rows_expired", updated)
