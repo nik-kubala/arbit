@@ -28,17 +28,20 @@ export const bookInfo = (nameOrKey) => BOOKS[bookKey(nameOrKey)] || {
 
 let LOGOS = new Set();
 export const setLogos = (keys) => { LOGOS = new Set(keys || []); };
+const REFERENCE_LOGOS = new Set(["fortuna", "nike", "tipos", "synottip", "tipsport"]);
+export const referenceBookBadge = (name, options) => bookBadge(name, { ...options, reference: true });
 
 /** Značka stávkovky: skutočné logo, ak je k dispozícii, inak textová značka vo farbe stávkovky. */
-export function bookBadge(nameOrKey, { size = "md", tag = "span" } = {}) {
+export function bookBadge(nameOrKey, { size = "md", tag = "span", reference = false } = {}) {
   const b = bookInfo(nameOrKey);
   const el = h(tag, { class: `bk-badge bk-${size}`, title: b.name, "data-book": b.key || "" });
   el.style.setProperty("--bk-bg", b.bg);
   el.style.setProperty("--bk-ink", b.ink);
   if (b.ring) el.style.setProperty("--bk-ring", b.ring);
-  if (b.key && LOGOS.has(b.key)) {
+  if (reference ? REFERENCE_LOGOS.has(b.key) : LOGOS.has(b.key)) {
     el.classList.add("has-logo");
-    el.append(h("img", { src: `/static/logos/${b.key}.svg`, alt: b.name }));
+    const src = reference ? `/static/ref/logos/${b.key}.png` : `/static/logos/${b.key}.svg`;
+    el.append(h("img", { src, alt: b.name, draggable: "false" }));
   } else {
     const w = h("span", { class: "bk-word" }, b.word);
     w.style.fontWeight = b.weight || 700;

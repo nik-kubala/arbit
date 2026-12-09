@@ -181,3 +181,44 @@
 .row-roi.prelim, .det-roi.prelim { color: var(--warning); }
 .arb-detail[data-prelim] .pos { color: var(--warning); }
 .sum-grid.prelim { border-color: #f5b84a55; }
+
+/* Referenčný riadok je spoločný pre Aktuálne aj Archív. */
+.arb-row.ref-row { display: grid; grid-template-columns: 134px minmax(0, 1fr) 92px; align-items: center; text-align: left; width: calc(100% - 8px); margin: 0 4px 16px; padding: 8px 4px; min-height: 108px; background: #222; border: 3px solid transparent; border-radius: 17px; color: #fff; font: 400 17px / 1.25 var(--font); }
+.arb-row.ref-row:hover { background: #272727; }
+.arb-row.ref-row.sel { border-color: #fff; }
+.ref-row .row-roi { font-size: 29px; padding-left: 32px; white-space: nowrap; }
+.ref-row .row-main { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.ref-row .row-line { display: grid; grid-template-columns: 65px minmax(0, 1.9fr) minmax(0, 1fr) 78px 46px; gap: 0 10px; align-items: center; min-height: 25px; }
+.ref-row .c-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ref-row :is(.c-teams,.c-market,.c-sel) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.ref-row :is(.c-market,.c-sel,.vs) { color: #9c9c9c; }
+.ref-row .c-sel { text-align: right; }
+.ref-row .c-age { flex: none; font-size: .8em; }
+.ref-row .c-logo .bk-badge { width: 100%; }
+.ref-row .when-inline { display: none; }
+.ref-row .row-sport { display: grid; place-items: center; }
+.ref-row .row-badge { flex: none; font-size: .68rem; padding: 1px 5px; border-radius: 999px; background: #ffffff14; }
+@media (max-width: 1240px) {
+  .arb-row.ref-row { grid-template-columns: 92px minmax(0, 1fr) 50px; font-size: 15px; }
+  .ref-row .row-roi { font-size: 24px; padding-left: 13px; }
+  .ref-row .row-line { grid-template-columns: 57px minmax(0, 1.8fr) minmax(0, 1fr) 64px 38px; gap: 0 7px; }
+}
+@media (max-width: 640px) {
+  .arb-row.ref-row { grid-template-columns: 64px minmax(0, 1fr); min-height: 100px; font-size: 14px; margin-bottom: 10px; }
+  .ref-row .row-roi { font-size: 1.05rem; padding-left: 8px; }
+  .ref-row .row-main { display: grid; grid-template-columns: minmax(0, 1fr) 58px 40px; gap: 3px 6px; align-items: center; }
+  .ref-row .row-line { display: contents; }
+  .ref-row :is(.row-sport,.c-when,.lx .c-info) { display: none; }
+  .ref-row .c-info { grid-column: 1 / -1; flex-wrap: wrap; gap: 2px 6px; }
+  .ref-row .l2 .c-info { grid-row: 2; }
+  .ref-row .when-inline { display: block; width: 100%; }
+  .ref-row .c-teams { white-space: normal; overflow-wrap: anywhere; }
+  .ref-row .c-sel { text-align: left; }
+}
+
+/* Detail sa otvára zo zvolenej karty, nezaberá pravý stĺpec zoznamu. */
+.arb .arb-grid, .ax .ax-grid { grid-template-columns: minmax(0, 1fr); }
+.arb:not(.show-detail) .arb-detail, .arb.show-detail .arb-left,
+.ax:not(.ax-open) .ax-detail, .ax.ax-open .ax-left { display: none; }
+.arb.show-detail .arb-detail, .ax.ax-open .ax-detail,
+.arb.show-detail .det-back, .ax.ax-open .ax-back { display: block; }

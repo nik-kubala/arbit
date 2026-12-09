@@ -1,6 +1,7 @@
 // Arbitráž: vľavo filtre + zoznam, vpravo detail vybranej príležitosti (vklady, zostatky, Kurzy inde, Detaily).
 // Nikdy nesadzuje: „Pridať do BetTrackera“ iba založí evidenčný záznam (POST /api/app/bets).
-import { h, api, ApiError, shared, fmt, isNum, ico, btn, bookBadge, bookInfo, sportInfo, emptyState, skeleton, toast, openModal, render, clear } from "./core.js";
+import { h, api, ApiError, shared, fmt, isNum, ico, btn, referenceBookBadge as bookBadge, bookInfo, sportInfo, emptyState, skeleton, toast, openModal, render, clear } from "./core.js";
+import { rowCells, rowBadge } from "./row_ui.js";
 import { suggest, linkedStakes, evaluate, supports, toCents, fromCents, validPrices, TIER_LABEL } from "./optimizer.js";
 import {
   SORTS, START_OPTIONS, DEFAULT_FILTERS, applyFilters, sortRows, pickInitial, sportCounts, marketTitle, warnings, minSimilarity,
@@ -239,33 +240,19 @@ export function mount(root, ctx) {
   }
 
   // ------------------------------------------------------------------------------------------ zoznam
-  function legCell(l) {
-    return h("div", { class: "row-leg", style: { "--bk-accent": bookInfo(l.book).accent } },
-      bookBadge(l.book, { size: "sm" }),
-      h("b", { class: "row-odds num" }, fmt.odds(l.price)),
-      h("span", { class: "row-sel", title: l.selection_name }, l.selection_name || l.outcome));
-  }
 
   function rowEl(r) {
-    const roi = r.profit;
-    const si = sportInfo(r.event.sport);
-    const w = warnings(r, S.now).filter((x) => x.level !== "info");
     const sel = r.key === S.selected;
-    const bad = w.some((x) => x.level === "bad");
-    const el = h("button", { class: `arb-row ${sel ? "sel" : ""}`, type: "button", role: "option", "aria-selected": String(sel), "data-key": r.key, onclick: () => select(r.key) },
-      h("div", { class: `row-roi num ${r.actionable === false ? "prelim" : roi > 0 ? "pos" : "neg"}`, title: r.actionable === false ? "Predbežné ROI – zhoda zápasu nie je overená, nejde o zaručený zisk" : "ROI z aktuálnych kurzov" }, h("b", fmt.roi(roi)), h("span", "ROI")),
-      h("div", { class: "row-main" },
-        h("div", { class: "row-top" },
-          h("span", { class: "row-when" }, h("b", fmt.dayLabel(r.event.start, S.now)), " ", fmt.time(r.event.start)),
-          r.live ? h("span", { class: "pill bad" }, "LIVE") : null,
-          h("span", { class: "row-age muted", title: "Čas od nájdenia príležitosti" }, `${fmt.age(duration(r, S.now))}`),
-          w.length ? h("span", { class: `row-warn ${bad ? "bad" : "warn"}`, title: w.map((x) => x.text).join("\n") }, ico("warn", { size: 14 })) : null,
-          S.tracked.has(episodeOf(r)) ? h("span", { class: "pill ok", title: "Už je v BetTrackeri" }, ico("check", { size: 12 }), "V trackeri") : null,
-          h("span", { class: "row-sport", title: si.label }, ico(si.icon, { size: 18 }))),
-        h("div", { class: "row-teams" }, `${r.event.home} – ${r.event.away}`),
-        h("div", { class: "row-market muted" }, marketTitle(r)),
-        h("div", { class: "row-legs" }, r.legs.map(legCell))));
-    return el;
+    const flags = warnings(r, S.now).filter((x) => x.level !== "info");
+    const badges = [
+      r.live && rowBadge("LIVE", "bad"),
+      flags.length > 0 && rowBadge("Pozor", "warn", flags.map((x) => x.text).join("\n")),
+      S.tracked.has(episodeOf(r)) && rowBadge("V trackeri", "ok"),
+    ].filter(Boolean);
+    return h("button", { class: `arb-row ref-row ${sel ? "sel" : ""}`, type: "button", role: "option", "aria-selected": String(sel), "data-key": r.key, onclick: () => select(r.key) },
+      rowCells(r, { now: S.now, ageText: fmt.age(duration(r, S.now)), ageTitle: "Čas od nájdenia príležitosti",
+        badges, market: marketTitle(r), roiCls: r.actionable === false ? "prelim" : "",
+        roiTitle: r.actionable === false ? "Predbežné ROI – nejde o zaručený zisk" : "ROI z aktuálnych kurzov" }));
   }
 
   function paintList() {
@@ -750,7 +737,7 @@ export function mount(root, ctx) {
 
   // ------------------------------------------------------------------------------------------ mobil
   function applyMobile() {
-    root2.classList.toggle("show-detail", NARROW.matches && S.mobileDetail && !!shown());
+    root2.classList.toggle("show-detail", S.mobileDetail && !!shown());
   }
   const onMq = () => applyMobile();
   NARROW.addEventListener("change", onMq);

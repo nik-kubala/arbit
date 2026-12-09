@@ -2,7 +2,8 @@
 // detail skupiny (/group?stable=1) a epizódy (/episode). Iba čítanie — žiadne odkazy ani akcie
 // na vklad; `active` tu znamená otvorenú epizódu v archíve, nie aktuálnu ponuku.
 // API: mountArchive(root) → unmount(). Štýly: archive.css (triedy ax-*), ostatné z core/app.css.
-import { h, api, ApiError, fmt, isNum, ico, btn, bookBadge, bookInfo, sportInfo, emptyState, skeleton, openModal, render, clear } from "./core.js";
+import { h, api, ApiError, fmt, isNum, ico, btn, referenceBookBadge as bookBadge, bookInfo, sportInfo, emptyState, skeleton, openModal, render, clear } from "./core.js";
+import { rowCells, rowBadge } from "./row_ui.js";
 import {
   DEFAULT_FILTERS, SORTS, STATES, LIMITS, NATIVE_BOOKS, parseProfit, browseUrl, recentUrl,
   groupUrl, episodeUrl, facetList, stateLabel, statePill, kindLabel, endKindLabel,
@@ -214,29 +215,17 @@ export function mountArchive(root) {
   function browseRowEl(row) {
     const ev = eventOf(row);
     const dur = durationSec(row, S.asOf);
-    const start = ev.start;
-    const chips = [
-      statePillEl(row.state),
-      isNum(row.episodes_total) ? h("span", { class: "pill" }, `epizód: ${fmt.num(row.episodes_total)}`) : null,
-      isNum(row.best_profit) ? h("span", { class: "pill" }, `najlepšie ROI ${fmt.roi(row.best_profit)}`) : null,
-      dur !== null ? h("span", { class: "pill", title: "Trvanie skupiny (prvý výskyt → posledný koniec; otvorená do času snímky)" }, `trvanie ${fmt.age(dur)}`) : null,
-      verChip("Identita", row.identity_verified), verChip("Publikácia", row.publication_verified),
-    ].filter(Boolean);
     return h("button", {
-      class: `ax-row ${S.detail?.groupKey === row.group_key ? "sel" : ""}`, type: "button",
+      class: `arb-row ref-row ${S.detail?.groupKey === row.group_key ? "sel" : ""}`, type: "button",
       "aria-label": `Detail skupiny ${eventTitle(ev, row.label || row.key)}`,
       onclick: () => openGroup(row),
     },
-      h("div", { class: "ax-roi" }, h("b", { class: "num" }, fmt.roi(row.profit)), h("span", "ROI")),
-      h("div", { class: "ax-main" },
-        h("div", { class: "ax-top" },
-          ico(sportInfo(row.sport).icon, { size: 14 }), sportInfo(row.sport).label,
-          isNum(start) ? h("span", { class: "muted" }, ` · štart ${fmt.dateTime(start)}`) : null,
-          h("span", { class: "ax-age muted" }, isNum(row.since) ? `od ${fmt.dateTime(row.since)}` : "")),
-        h("div", { class: "ax-teams" }, eventTitle(ev, row.label || row.key)),
-        h("div", { class: "ax-market muted" }, marketText(row) || row.sport || ""),
-        chips.length ? h("div", { class: "ax-chips" }, chips) : null,
-        legsMini(legsOf(row))));
+      rowCells({ ...row, event: { ...ev, sport: ev.sport || row.sport, home: ev.home || eventTitle(ev, row.label || row.key) },
+        legs: legsOf(row).map((leg) => ({ ...leg, book: leg.bookmaker })) }, {
+        now: S.asOf, ageText: dur === null ? "—" : fmt.age(dur), ageTitle: "Trvanie zaznamenanej skupiny",
+        badges: [rowBadge("História", "warn"), statePillEl(row.state)], market: marketText(row) || row.sport || "",
+        roiTitle: "Historické ROI, nie aktuálny kurz",
+      }));
   }
 
   function applyPage(d, first) {
