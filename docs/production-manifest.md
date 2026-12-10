@@ -19,7 +19,7 @@ xvfb/browser/automat@prematch, scanner `352fcb08…` PID 3357799) a starších m
 | collection guard | `surebet-server-collection-guard` | `d92c2319832380c4dddc34cca5c19be5692f28ba` | commit | identical |
 | monitor | `surebet-server-monitor` | `53342a86c523…` cez `current` + patch 10.12. 20:06 | commit | synced (patchovaná verzia) |
 | inspector/API/UI + identity | `surebet-server-inspector` | `cf8aed4e0248…` + patch 10.12. 20:07 (10 súborov) | commit | synced; `arb_history.py` z cf8a |
-| gateway (nike/doxxbet/tipsport/synottip/stake) | `surebet-server-gateway` | PYTHONPATH `bd2dc7edfe85…`, venv `290a769d…` | commit | identical ku bd2d |
+| gateway (nike/doxxbet/tipsport/synottip/stake) | `surebet-server-gateway` | PYTHONPATH `5c504a2b0026-synottip-mc` (= bd2d + Synottip hotfix `5c504a2b`, od 11. 12. 00:40), venv `290a769d…` | commit | identical (bd2d + 5c504a2b) |
 | scanner/arb (`surebet.main`) | `surebet-server-scanner` | `352fcb08d35c…` (+contract patch) | commit, nie predok bázy | synced (novšia zdieľaná verzia) |
 | fortuna PREMATCH | `surebet-server-fortuna` | PYTHONPATH `c476e06f…`, venv `65d0a4ef…` | commit | bookmaker identical; ingestion novšia |
 | tipos PREMATCH | `surebet-server-tipos` | PYTHONPATH `c476e06f…`, venv `4d406aaa…` | commit | bookmaker identical; ingestion novšia |
