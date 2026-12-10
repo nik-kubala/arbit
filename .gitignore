@@ -66,4 +66,8 @@ match_registry.sqlite3*
 *_overrides.json
 
 # Graphify (generovaný graf, prestavať: graphify update .)
-graphify-out/
+/graphify-out/
+# commitovaný produkčný graf: iba graph.json + GRAPH_REPORT.md, nie AST cache a sidecary
+docs/graph-production-*/graphify-out/*
+!docs/graph-production-*/graphify-out/graph.json
+!docs/graph-production-*/graphify-out/GRAPH_REPORT.md

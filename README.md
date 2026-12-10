@@ -49,6 +49,7 @@ Scanner aj Inspector vyžadujú [overenú identitu zápasu](docs/verified-event-
 inicializovaného registra a dostatočných dôkazov zbierajú dáta ďalej, ale nevytvárajú akčné tipy.
 Čo presne bráni falošnej zhode Niké/Fortuna a kedy zanikne povolenie použiť konkrétny kurz, ukazuje [regresia publikačnej brány](docs/identity-validation-report.md).
 Produkčný architektonický graf a index pre agentov (kanonický `2abee9d5` + `d28d5c5`, sanitizovaný Graphify len nad kódom, mapa vlastníctva/konfliktov): [docs/graph-production-20261209/README.md](docs/graph-production-20261209/README.md).
+Aktuálny graf zo synchronizovaného produkčného stromu (11. 12. 2026, 15 375 uzlov / 48 824 hrán) a manifest nasadených revízií: [docs/graph-production-20261211/README.md](docs/graph-production-20261211/README.md), [docs/production-manifest.md](docs/production-manifest.md).
 
 ## Telegram bot
 
