@@ -52,7 +52,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, Mapping
 
 from ...bookmaker_config import load_bookmaker_config
-from ...ingestion.adapter import BatchBuilder, Item
+from ...ingestion.adapter import BatchBuilder, Item, market_times
 from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ..tipos.api import MAX_GAME_ID, ApiError, available, decode, walk
@@ -198,7 +198,7 @@ class CaptureSource:
         self._adv_games: dict[str, list[int]] = {}            # CategoryID -> AvailableGames (dôkaz ponuky športu)
         self._extra_games: dict[str, tuple[int, ...]] = {}    # CategoryID -> ponúkané typy, o ktoré nežiadame
         self._held: dict[str, set[str]] = {}                  # zápas -> trhy z detailu, ktoré zoznam nepotvrdil
-        self._tokens: dict[str, tuple[Fixture, Fixture]] = {}  # zápas -> (Fixture, token bez časov) pre BatchBuilder
+        self._tokens: dict[str, tuple[Fixture, Fixture, tuple[tuple[str, float], ...]]] = {}  # zápas -> (Fixture, token bez časov, časy trhov)
         self._complete_at: dict[str, float] = {}              # zápas -> capture posledného ÚPLNÉHO pozorovania
         self._tombstones: dict[str, float] = {}               # zápas -> capture odstránenia/odchodu do LIVE
         self._live_invalidated: Counter[str] = Counter()      # dôvod -> koľko zápasov zneplatnil dôkaz IsLive
@@ -598,10 +598,13 @@ class CaptureSource:
         for fx in self._fixtures.values():
             cached = self._tokens.get(fx.id)
             if cached is None or cached[0] is not fx:    # token sa skladá len pre zmenený zápas (pump beží každú sekundu)
+                # Časy potvrdenia trhov idú cez `market_confirmed` (čitatelia mc=1), nie celým zápasom:
+                # pri ~2 400 zápasoch by každé kolo zoznamu poslalo 60–120 MB a dávky by nestíhali health TTL.
                 cached = (fx, replace(fx, confirmed_at=0.0, observed_at=0.0,
-                                      markets=tuple(replace(m, observed_at=0.0) for m in fx.markets)))
+                                      markets=tuple(replace(m, observed_at=0.0, confirmed_at=0.0) for m in fx.markets)),
+                          market_times(fx))
                 self._tokens[fx.id] = cached
-            items.append(Item(fx.id, cached[1], fx.confirmed_at, lambda fx=fx: fx))
+            items.append(Item(fx.id, cached[1], fx.confirmed_at, lambda fx=fx: fx, cached[2]))
         for fid in [fid for fid in self._tokens if fid not in self._fixtures]:
             del self._tokens[fid]
         health = Health(bool(self._fixtures), "ok" if self._fixtures else "syncing",

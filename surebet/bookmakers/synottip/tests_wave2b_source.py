@@ -586,6 +586,21 @@ def test_targeted_detail_cannot_confirm_or_remove_another_event():
     assert before == after
 
 
+def test_wave2b_reconfirmation_sends_market_confirmed_not_fixture():
+    """Rovnaký detail neskôr = len posun potvrdenia: delta nenesie celý zápas (pri ~2 400 zápasoch
+    dávky 60–120 MB nestíhali health TTL a Scanner zdroj zahodil), ale `confirmed` + `market_confirmed`."""
+    src = _fresh_src(T0)
+    assert src.accept(_full_detail_item(T0)) is None
+    first, = src.collect()[0].fixtures
+    assert src.accept(_full_detail_item(T0 + 10)) is None
+    batch = src.collect()[0]
+    assert not batch.fixtures, "samotné potvrdenie nesmie poslať celý zápas"
+    assert batch.confirmed == ((first.id, T0 + 10),)
+    assert {(f, m) for f, m, _ in batch.market_confirmed} == {(first.id, m.id) for m in first.markets}
+    assert all(t == T0 + 10 for _, _, t in batch.market_confirmed)
+
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

@@ -601,7 +601,7 @@ def test_cdp_source_paged_pass_completes_and_removes_missing():
     assert src.accept(page_item(list_page([101], 1), skip=0, top=2, page=0, pass_=8, at=t + 10)) is None
     delta, = src.collect()
     assert delta.kind == "delta" and sorted(delta.removed) == ["102", "103"]
-    assert [f.id for f in delta.fixtures] == ["101"]  # wave2b: 101 ide telom – re-observácia posúva per-market časy
+    assert not delta.fixtures and delta.confirmed == (("101", t + 10),)  # re-observácia: len posun časov (market_confirmed)
     assert src.status()["fixtures"] == 1 and "101" in src._fixtures
     # ukončenie podľa deklarovaného počtu (Skip dosiahol UnpaginatedEventCount) – nie je to krátka stránka
     assert src.accept(page_item(list_page([101, 102], 2), skip=0, top=2, page=0, pass_=9, at=t + 20)) is None
@@ -901,12 +901,11 @@ def test_cdp_source_list_never_drops_detail_markets():
     # rovnaký užší zoznam znova: obsah sa nezmenil -> fixture sa neposiela znova, len sa potvrdí
     assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=2, at=t + 60, games=[19])) is None
     delta, = src.collect()
-    # wave2b: per-market časy sú obsah (BatchBuilder vyníma z tokenu len Fixture.confirmed_at): re-observácia
-    # trhu musí propagovať čerstvejší čas k consumerom (bridge expiruje per-market), takže sa posiela telo.
-    redelivered, = delta.fixtures
-    assert redelivered.confirmed_at == t + 60
-    assert next(m for m in redelivered.markets if m.id == overlap.id).confirmed_at == t + 60
-    assert next(m for m in redelivered.markets if m.id == outside.id).confirmed_at == t  # mimo filtra sa neobnovilo
+    # per-market čas ide čitateľom cez `market_confirmed` (bridge expiruje per-market), telo zápasu nie
+    assert not delta.fixtures and delta.confirmed == (("3925289", t + 60),)
+    moved = {m: at for _, m, at in delta.market_confirmed}
+    assert moved.get(overlap.id) == t + 60
+    assert outside.id not in moved                    # mimo filtra sa neobnovilo
     # Úplný, cenovo nezmenený detail po dvoch zoznamoch musí potvrdiť aj dlho držaný trh.
     assert src.accept(_item(ext, {"EventID": 3925289}, rec["response"]["ReturnValue"], at=t + 90)) is None
     delta, = src.collect()
@@ -1001,9 +1000,9 @@ def test_cdp_source_full_list_proves_complete_and_replaces_markets():
     assert src.accept(page_item(list_page([], 1, bodies=[_declare(without, 194 - len(gone))]), skip=0, top=4,
                                 page=0, pass_=4, at=t + 90, games=[19])) is None
     delta, = src.collect()
-    # wave2b: rovnaké kurzy, ale novšia re-observácia posúva per-market časy -> telo zápasu, nie len potvrdenie
-    redelivered2, = delta.fixtures
-    assert redelivered2.confirmed_at == t + 90
+    # novšia re-observácia posúva per-market časy cez `market_confirmed`, telo zápasu sa neposiela
+    assert not delta.fixtures and delta.confirmed == (("3925289", t + 90),)
+    assert {m for _, m, at in delta.market_confirmed if at == t + 90} == {m.id for m in fx.markets}
 
 
 def test_cdp_source_running_pass_keeps_last_complete_coverage():
