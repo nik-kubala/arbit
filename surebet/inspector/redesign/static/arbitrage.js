@@ -22,7 +22,7 @@ const rid = () => (crypto.randomUUID ? crypto.randomUUID() : `r${Date.now()}${Ma
 export function mount(root, ctx) {
   const mode = ctx.shared.get().meta?.mode;
   const mock = mode === "mock";
-  const writable = mock || mode === "tracker";
+  const writable = mock || mode === "tracker" || mode === "production";
   const pendingKey = PENDING_PREFIX + mode;
   let pending = null;
   if (writable) {

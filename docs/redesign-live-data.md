@@ -35,7 +35,16 @@ Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `stat
 
 ## Podmienky vedľajšieho nasadenia
 
-`--upstream` je režim na čítanie; `--scanner-state-path` je samostatný osobný tracker s vlastným `--data-dir`. CLI tieto voľby nepovoľuje naraz. Spustenie jedného režimu preto nedokazuje úplnú náhradu Inspectora. Pre porovnanie ponechať pôvodný Inspector aj jeho databázy nedotknuté; náhľad nesmie spustiť druhý Scanner, `ArbSearch` ani zber.
+`--upstream` bez `--production` je režim na čítanie a zostáva nedotknutý; `--scanner-state-path` bez `--production` je osobný tracker a zostáva nedotknutý. Explicitný integrovaný režim sa zapína iba voľbou `--production` a vyžaduje súčasne `--upstream`, `--scanner-state-path`, `--data-dir`, loopback `127.0.0.1` a bez `--no-seed`:
+
+```
+python -m surebet.inspector.redesign --production --port 18796 \
+  --upstream http://127.0.0.1:18790 \
+  --scanner-state-path /cesta/k/lokalnomu/state.json \
+  --data-dir /cesta/k/osobnemu-ledgeru
+```
+
+V produkčnom režime `GET /api/app/meta` vracia `mode: "production"` a `production: true`. Archív a administrácia sa čítajú výhradne cez existujúci allowlist pôvodného Inspectora (iba GET; `/api/arb` zostáva zakázaný, lebo na starom backendom revaliduje a zapisuje históriu). Aktuálne príležitosti a dôkaz pri rezervácii sa čítajú výhradne z explicitného lokálneho `--scanner-state-path` (bounded, `O_NOFOLLOW`, allowlist projekcia; nikdy zo `snapshot_reader.read_current()`, nikdy z upstream `/api/arb`, nikdy z mocku). Zápisy sú povolené len na osobné ledger cesty (`/api/app/bets*`, `/api/app/balances/*`) do lokálneho SQLite súboru v `--data-dir`; všetky ostatné mutácie vrátane `/__preview/scenario` vracajú `403 read_only`, a nič sa nepreposiela na pôvodný Inspector. `--data-dir` nesmie byť vnútri balíka redesignu, Scanner súbor nesmie byť vnútri `--data-dir` a voliteľný `--legacy-path` (jednorazový import `tracker.json`) musí byť vnútri `--data-dir`. Pôvodný osobný CLI (`--scanner-state-path` bez `--production`) a upstream-only preview (`--upstream` bez `--production`) ostávajú nezmenené.
 
 Operátorské zápisy cez náhľad nepreposielajte. Voliteľná [stránka `/operator` pôvodného Inspectora](odds-inspector.md#ovládanie-hľadania-na-pôvodnom-inspectore) používa jeho existujúce API. Potvrdenie incidentu neobnovuje zber.
 

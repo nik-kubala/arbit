@@ -17,6 +17,7 @@ function topbar(route, meta) {
   const inAdmin = route.area === "admin";
   const mode = meta?.mode === "mock"
     ? h("span", { class: "mode-pill mock", title: "Údaje sú ukážkové. Nič sa nezapisuje do produkcie." }, "Ukážkové dáta")
+    : meta?.mode === "production" ? h("span", { class: "mode-pill live", title: "Archív a administrácia len na čítanie; zápisy iba do osobného ledgeru." }, "Produkcia")
     : meta?.mode === "upstream" ? h("span", { class: "mode-pill live" }, "Len na čítanie")
       : meta?.mode === "tracker" ? h("span", { class: "mode-pill live" }, "Osobný BetTracker") : null;
   return h("header", { class: "topbar" },
@@ -37,9 +38,9 @@ async function show() {
   current?.unmount?.();
   current = null;
   const meta = shared.get().meta;
-  const archive = route.area === "arbitraz" && route.page === "archiv" && meta?.mode === "upstream";
+  const archive = route.area === "arbitraz" && route.page === "archiv" && (meta?.mode === "upstream" || meta?.mode === "production");
   const main = h("main", { class: `main ${route.area === "arbitraz" ? "fill" : ""}`, id: "main" });
-  const views = route.area === "arbitraz" && meta?.mode === "upstream"
+  const views = route.area === "arbitraz" && (meta?.mode === "upstream" || meta?.mode === "production")
     ? h("nav", { class: "tabs arb-tabs", "aria-label": "Zobrazenie arbitráže" },
       h("a", { class: `tab ${archive ? "" : "on"}`, href: "#/arbitraz" }, "Aktuálne"),
       h("a", { class: `tab ${archive ? "on" : ""}`, href: "#/arbitraz/archiv" }, "Archív")) : null;

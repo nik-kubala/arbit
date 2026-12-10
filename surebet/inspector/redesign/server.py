@@ -1,8 +1,11 @@
-"""Samostatný preview server redizajnu (Arbitráž | BetTracker | Administrácia).
+"""Samostatný server redizajnu (Arbitráž | BetTracker | Administrácia).
 
-`--upstream` je len na čítanie, bez lokálneho ledgeru a bez revalidácie.
-Osobný BetTracker potrebuje explicitný nekachovaný Scanner-final reader.
-Iba demo používa ukážkové príležitosti a samostatnú databázu v `--data-dir`.
+Režimy: `mock` (ukážkové dáta), `tracker` (osobný ledger + lokálny Scanner súbor),
+`upstream` (read-only prepojenie s pôvodným Inspectorom) a explicitný `production`
+(upstream len GET + lokálny ledger + lokálny bounded Scanner súbor).
+Produkčný režim je opt-in; nikdy sa neodvodzuje z prítomnosti upstreamu.
+Osobné zápisy idú výhradne do lokálneho SQLite ledgeru; nič sa nepreposiela
+na produkčný Inspector okrem allowlistovaných GET.
 """
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ from .event_projection import project_event_read
 STATIC = Path(__file__).resolve().parent / "static"
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 MAX_POST = 2 * 1024 * 1024
-VERSION = "redesign-preview/1"
+VERSION = "redesign-preview/2"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
                  ".ttf": "font/ttf", ".woff2": "font/woff2"}
@@ -216,13 +219,28 @@ class Upstream:
 
 class AppState:
     def __init__(self, data_dir: Path, upstream: str | None, seed: bool, *, scanner_state_path: Path | None = None,
-                 legacy_path: Path | None = None):
+                 legacy_path: Path | None = None, production: bool = False):
+        self.production = production
+        self.scanner_state_path = scanner_state_path
+        data_dir = Path(data_dir)
+        if production:
+            if upstream is None or scanner_state_path is None or seed:
+                raise ValueError("Produkčný režim vyžaduje upstream, scanner_state_path a seed=False.")
+            package = Path(__file__).resolve().parent
+            if data_dir.resolve().is_relative_to(package):
+                raise ValueError("Produkčný --data-dir nesmie byť vnútri balíka redesignu.")
+            if scanner_state_path.resolve().is_relative_to(data_dir.resolve()):
+                raise ValueError("Scanner súbor nesmie byť vnútri --data-dir.")
+            if legacy_path is not None and not Path(legacy_path).resolve().is_relative_to(data_dir.resolve()):
+                raise ValueError("Legacy tracker.json musí byť vnútri --data-dir.")
+        elif upstream is not None and scanner_state_path is not None:
+            raise ValueError("Spojenie upstream + scanner_state_path vyžaduje explicitný production=True.")
         self.upstream = Upstream(upstream) if upstream else None
-        self.mock = self.upstream is None and scanner_state_path is None
+        self.mock = self.upstream is None and scanner_state_path is None and not production
         self.tracker = None
         self.scenario = "normal"
         self.logos = sorted(p.stem for p in (STATIC / "logos").glob("*.*")) if (STATIC / "logos").is_dir() else []
-        if self.upstream is not None:
+        if self.upstream is not None and not production:
             return
         if self.mock:
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -236,6 +254,14 @@ class AppState:
         if self.mock and seed:
             seed_demo(store)
         self.tracker = BetTrackerAPI(store, scanner_state_path=scanner_state_path)
+
+    @property
+    def mode(self) -> str:
+        if self.production:
+            return "production"
+        if self.upstream is not None:
+            return "upstream"
+        return "mock" if self.mock else "tracker"
 
     def _resolve_demo(self, key, first_seen, now):
         if self.scenario in ("empty", "error"):
@@ -268,7 +294,7 @@ class AppState:
 
 def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> ThreadingHTTPServer:
     if not app.mock and host != "127.0.0.1":
-        raise ValueError("Osobný a read-only náhľad vyžadujú loopback.")
+        raise ValueError("Osobný, produkčný a read-only režim vyžadujú loopback.")
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = VERSION
@@ -342,9 +368,23 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     return self._json(404, {"error": "not_found"})
                 return self._send(200, f.read_bytes(), CONTENT_TYPES[f.suffix])
             if path == "/api/app/meta":
-                mode = "upstream" if app.upstream else "mock" if app.mock else "tracker"
-                return self._json(200, {"mode": mode, "upstream": bool(app.upstream), "logos": app.logos,
-                                        "now": now, "version": VERSION, "scenario": app.scenario})
+                return self._json(200, {"mode": app.mode, "upstream": bool(app.upstream),
+                                        "production": app.production, "logos": app.logos,
+                                        "now": now, "version": VERSION,
+                                        "scenario": None if app.production else app.scenario})
+            if app.production:
+                if path == "/__preview/scenario":
+                    return self._json(403, {"error": "read_only"})
+                if path == "/api/app/current" and self.command == "GET":
+                    if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                        return self._json(403, {"error": "origin"})
+                    response = app.tracker.dispatch("GET", path, q, None)
+                    return self._json(*response) if response is not None else self._json(404, {"error": "not_found"})
+                if tracker_path(path):
+                    response = app.tracker.dispatch(self.command, path, q, None)
+                    return self._json(*response) if response is not None else self._json(404, {"error": "not_found"})
+                code, body = app.upstream.get(self.path)
+                return self._send(code, body)
             if app.upstream:
                 if tracker_path(path):
                     return self._json(403, {"error": "read_only"})
@@ -386,9 +426,12 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             return self._json(404, {"error": "not_found"})
 
         # ------------------------------------------------------------------ POST / PUT
-        def _mutating(self):
+        def _mutating(self, path: str):
             self.close_connection = True
-            if app.upstream:
+            if app.production and not (tracker_path(path) and self.command in ("PUT", "POST")):
+                self._json(403, {"error": "read_only"})
+                return None
+            if app.upstream and not app.production:
                 self._json(403, {"error": "read_only"})
                 return None
             if not self._host_ok():
@@ -403,17 +446,17 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             return body
 
         def do_PUT(self):
-            body = self._mutating()
+            path = urlparse(self.path).path
+            body = self._mutating(path)
             if body is None:
                 return
-            path = urlparse(self.path).path
             return self._json(*(app.tracker.dispatch("PUT", path, {}, body) or (404, {"error": "not_found"})))
 
         def do_POST(self):
-            body = self._mutating()
+            path = urlparse(self.path).path
+            body = self._mutating(path)
             if body is None:
                 return
-            path = urlparse(self.path).path
             response = app.tracker.dispatch("POST", path, {}, body)
             if response is not None:
                 return self._json(*response)

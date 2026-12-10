@@ -85,7 +85,7 @@ class Feed {
 // ------------------------------------------------------------------ stránky
 function headerBlock(ctx, feed, title, sub) {
   const meta = ctx.shared?.get?.()?.meta || null;
-  const mode = meta?.mode === "mock" ? "Ukážkové dáta" : meta?.mode === "upstream" ? "Produkcia · len čítanie" : "Dáta";
+  const mode = meta?.mode === "mock" ? "Ukážkové dáta" : meta?.mode === "production" ? "Produkcia · archív/admin len čítanie" : meta?.mode === "upstream" ? "Produkcia · len čítanie" : "Dáta";
   const errCount = Object.keys(feed.errors).length;
   return h("div", { class: "ad-head" },
     h("div", null,
@@ -447,7 +447,7 @@ function jsonBlock(title, data, note = "") {
 
 async function pageDiagnostika(ctx, feed) {
   const d = feed.data;
-  const live = ctx.shared?.get?.()?.meta?.mode === "upstream";
+  const live = ctx.shared?.get?.()?.meta?.mode === "upstream" || ctx.shared?.get?.()?.meta?.mode === "production";
   let reviewEl;
   try {
     const review = await api.get(live ? "/api/review/queue" : "/api/app/review");
