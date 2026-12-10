@@ -61,8 +61,11 @@ class HistorySink:
         self.recovered = False
         self._disk_free = disk_free or (lambda d: shutil.disk_usage(d).free)
         self.lost_batches = self.lost_rows = 0
-        self._volatile = []            # [(batch, payload, n_rows)] FIFO: prijaté, ešte nie trvalé
+        self._forced_close = False
+        self._drained_through = None   # (volatile, spool_queue_id, lost): silný dôkaz posledného drain() bez práce
         self._last_error = None
+        self._volatile = []            # [(batch, payload, n_rows)] FIFO: prijaté, ešte nie trvalé
+        self._proof_invalidated = False
         self._lock = threading.RLock()
         self._closed = False
 
@@ -137,6 +140,89 @@ class HistorySink:
                 self._last_error = str(exc)
             return not self._volatile
 
+    def _invalidate_proof_locked(self):
+        self._drained_through = None
+        self._proof_invalidated = True
+
+    def _proof_locked(self):
+        # queue id zámene po close neruší: podstata je volatile/strata/force.
+        return (len(self._volatile), self.lost_batches, self.lost_rows, self._forced_close)
+
+    def _proven_empty_locked(self):
+        """Dokázane prázdny sink pre drain(): žiadne volatile, dokázane prázdny spool,
+        žiadna karanténa, žiadna známa strata, recovery hotová. Neznámy spool = False."""
+        if self._volatile or self.lost_batches or not self.recovered:
+            return False
+        if not self._spool_proven_empty_locked():
+            return False
+        if self.queue is not None:
+            try:
+                return self.queue.execute("SELECT 1 FROM quarantine LIMIT 1").fetchone() is None
+            except sqlite3.Error:
+                return False
+        if self.spool.exists():
+            return False
+        return True
+
+    def drain(self, deadline=None):
+        """Proven-drain handshake pre shutdown: volaj LEN po join oboch producentov.
+        Vracia True iba ak je sink dokázane prázdny a bez straty (volatile 0, spool
+        dokázane prázdny, karanténa 0, recovered, lost 0, neforced). Úspešný dôkaz
+        prežije idempotentné volania; akýkoľvek zápis/strata/force ho ruší a ďalší
+        drain musí všetko dokázať znova. Neznámy backlog = False, nikdy True.
+        Žiadne zvyšné riziko: po True je prázdny stav rovnaký pri opakovanom volaní."""
+        # deadline (monotonic): po ňom žiadna ďalšia dávka backlogged — False, operátor retry-uje.
+        with self._lock:
+            if self._forced_close:
+                return False
+            if self.lost_batches:
+                return False
+            if self._closed:
+                # Zatvorený sink: True len s platným dôkazom z drain() pred close.
+                return self._drained_through is not None and self._drained_through == self._proof_locked()
+            if not self._proof_invalidated and self._drained_through is not None \
+                    and self._drained_through == self._proof_locked() and self._proven_empty_locked():
+                return True
+            try:
+                previous_pending = None
+                while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        self._invalidate_proof_locked()
+                        return False
+                    self._drain_locked()
+                    if self._volatile:
+                        self._invalidate_proof_locked()
+                        return False
+                    if self.queue is None and not self.spool.exists():
+                        break
+                    if self._spool_proven_empty_locked():
+                        break
+                    pending = self._pending_count_locked()
+                    if pending < 0:
+                        self._invalidate_proof_locked()
+                        return False
+                    if previous_pending is not None and pending >= previous_pending:
+                        # Zero progress (napr. SQLite RAISE(IGNORE) na DELETE): nikdy spin.
+                        self._last_error = f"drain: zero progress, pending={pending} sa nemení"
+                        self._invalidate_proof_locked()
+                        return False
+                    previous_pending = pending
+            except (sqlite3.Error, OSError, ValueError, RecursionError) as exc:
+                self._last_error = str(exc)
+                self._invalidate_proof_locked()
+                return False
+            if not self._proven_empty_locked() or self.lost_batches or self._forced_close:
+                self._invalidate_proof_locked()
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                # Posledná dávka pretekla cez deadline počas SQLite zápisu: exspirvaný request nesmie dostať success.
+                self._last_error = "drain: deadline pretečený po poslednej dávke"
+                self._invalidate_proof_locked()
+                return False
+            self._drained_through = self._proof_locked()
+            self._proof_invalidated = False
+            return True
+
     def health(self):
         """Read-only: žiadne init, žiadne zápisy. Spool stav je trojhodnotový:
         0 = dokázane prázdny (súbor neexistuje alebo queue hlási 0), >0 = backlog,
@@ -187,6 +273,7 @@ class HistorySink:
                 except (sqlite3.Error, OSError, ValueError):
                     pass
                 return
+            self._invalidate_proof_locked()
             batch = uuid.uuid4().hex
             try:
                 # JSON escapes keep malformed Unicode representable in SQLite TEXT quarantine.
@@ -402,11 +489,18 @@ class HistorySink:
     _quarantine = _quarantine_locked
 
     def close(self, *, force=False):
-        """Bez force zatvorí iba po potvrdení prázdnej RAM aj spoolu.
-        Nútené ukončenie vyčísli stratu RAM; trvalý backlog ponechá na replay."""
+        """Bez force zatvorí iba po dokázane prázdnom a bezstratovom stave
+        (rovnaká laťka ako drain(): volatile 0, spool dokázane prázdny,
+        karanténa 0, recovered, lost 0). Nútené ukončenie vyčísli stratu RAM;
+        trvalý backlog ponechá na replay. Po forced close repeat close() vracia
+        False — nikdy bezpodmienečné True."""
         with self._lock:
             if self._closed:
-                return True
+                return not self._forced_close and not self.lost_batches and self._drained_through is not None \
+                    and self._drained_through == self._proof_locked()
+            if force:
+                self._forced_close = True
+                self._invalidate_proof_locked()
             try:
                 self._drain_locked()
             except (sqlite3.Error, OSError, ValueError, RecursionError) as exc:
@@ -429,6 +523,29 @@ class HistorySink:
                     "HISTÓRIA NEZAPÍSANÁ: close(force) ukončuje sink s %d dávkami (%d zmien) len v RAM — "
                     "známa strata pri vypnutí: %s; known_lost=%d dávok/%d zmien",
                     n_batches, n_rows, ids, self.lost_batches, self.lost_rows)
+            # Non-forced close musí dokázať durable empty (rovnaká laťka ako drain()):
+            # karanténa, známa strata alebo zlyhaná recovery = odmietnutie, sink ostáva otvorený.
+            if not force:
+                if self.lost_batches or not self.recovered or self._volatile \
+                        or not self._spool_proven_empty_locked():
+                    logging.getLogger(__name__).critical(
+                        "HISTÓRIA NEZAPÍSANÁ: close odmietnutý, sink neni dokázane prázdny/bezstraty "
+                        "(lost=%s, recovered=%s, volatile=%s, spool_proven_empty=%s)",
+                        self.lost_batches, self.recovered, len(self._volatile),
+                        self._spool_proven_empty_locked())
+                    return False
+                quarantined = False
+                if self.queue is not None:
+                    try:
+                        quarantined = self.queue.execute("SELECT 1 FROM quarantine LIMIT 1").fetchone() is not None
+                    except sqlite3.Error:
+                        quarantined = True
+                if quarantined:
+                    logging.getLogger(__name__).critical(
+                        "HISTÓRIA NEZAPÍSANÁ: close odmietnutý, karanténa nie je prázdna")
+                    return False
+                self._drained_through = self._proof_locked()
+                self._proof_invalidated = False
             self._closed = True
             db, queue = self.db, self.queue
             self.db = self.queue = None
@@ -536,6 +653,8 @@ class ScannerHistory:
             self.rows[live] = current
 
     def can_admit_scan(self):
+        if _quiesced.is_set():   # shutdown handshake: po quiesce už žiadny nový sken
+            return False
         admit = getattr(self.history, 'can_admit_scan', None)
         return admit() if admit is not None else True
 
@@ -543,6 +662,11 @@ class ScannerHistory:
         health = getattr(self.history, 'health', None)
         return health() if health is not None else None
 
+    def drain(self, deadline=None):
+        """Proven drain pre shutdown cez ScannerHistory. Bez drain podpory v history
+        vracia None (neznámy stav) — nikdy falošné True."""
+        drain = getattr(self.history, 'drain', None)
+        return drain(deadline) if drain is not None else None
     def detected(self, live, confirmed, provisional, at):
         self._apply(live, confirmed, provisional, at, False)
 
@@ -552,11 +676,20 @@ class ScannerHistory:
 
 _instance = None
 _init_lock = threading.Lock()
+_quiesced = threading.Event()   # shutdown handshake: po begin_quiesce() scan_admissible() nikdy True
+
+def quiesced() -> bool:
+    """True po begin_quiesce(): admisja skenov je v tomto procese trvale zamrznutá."""
+    return _quiesced.is_set()
 
 def _close_instance():
     # atexit: proces končí, normálne odmietnutie by bolo falošné. Najprv presná správa
     # o stave (vrátane spool backlogu), až potom force — nikdy netvrdiť riadny shutdown
-    # pri zahodení obnoviteľných dát.
+    # pri zahodení obnoviteľných dát. Čistý, dokázane drainovaný sink sa cez atexit
+    # NEzatvára force: jeho dôkaz zostáva platný (close() bez force je idempotentný).
+    # Ak normálny close odmietne (karanténa/strata/failed recovery/unknown spool),
+    # pri exite je force jediný skutočný close; normálna (nie-exit) close cesta
+    # zostáva retryable a odmietnutie sa tak nikdy nemení na ACK ani bez force.
     if _instance is not None:
         with _instance.lock:
             sink = _instance.history
@@ -565,7 +698,12 @@ def _close_instance():
                 logging.getLogger(__name__).critical(
                     "HISTÓRIA NEZAPÍSANÁ: atexit force-close so stavom %s; "
                     "spool backlog je obnoviteľný po reštarte, RAM-only časť je známa strata", health)
-            sink.close(force=True)
+                sink.close(force=True)
+            elif sink.close() is False:
+                logging.getLogger(__name__).critical(
+                    "HISTÓRIA NEZAPÍSANÁ: atexit normálny close odmietnutý so stavom %s; "
+                    "force-close pri exite, nikdy žiadne ACK riadneho shutdownu", health)
+                sink.close(force=True)
 
 
 def _recorder():
@@ -580,9 +718,30 @@ def _recorder():
     return _instance
 
 
+def begin_quiesce():
+    """Trvale zastaví admisju nových skenov v tomto procese (shutdown handshake).
+    Volaj PRED joinom producentov a drain_history(): už prijatý sken producent ešte
+    dokončí a zapíše, nový sken scan_admissible() odmietne — drain tak nikdy nepotvrdí
+    prázdnotu, kým aktívny producent ešte môže písať."""
+    _quiesced.set()
+
+
+def quiesce_and_drain(threads=()):
+    """Plný handshake: najprv begin_quiesce() (žiadny nový sken), potom join všetkých
+    producentov (aktívna prijatá práca dobehne), až potom drain_history().
+    Vracia jeho tri-štátny výsledok (True/False/None); úspešné potvrdenie je iba True."""
+    begin_quiesce()
+    for t in threads:
+        t.join()
+    return drain_history()
+
+
 def scan_admissible() -> bool:
     """Brána pred novým skenom: skúsi ohraničenú obnovu; ak ostane čokoľvek v RAM, False.
-    Bez nakonfigurovanej histórie (SUREBET_ARB_HISTORY_DB) vždy True."""
+    Bez nakonfigurovanej histórie (SUREBET_ARB_HISTORY_DB) vždy True — okrem quiesce:
+    po begin_quiesce() vždy False, aby producenti dobehli pred drainom."""
+    if _quiesced.is_set():
+        return False
     inst = _recorder()
     return True if inst is None else inst.can_admit_scan()
 
@@ -593,6 +752,22 @@ def history_health():
     if _instance is None:
         return None
     return _instance.health()
+
+
+def drain_history(deadline=None):
+    """Module-level proven-drain handshake pre shutdown (volaj po join producentov).
+    Truthful: bez nakonfigurovanej histórie (žiadne env, žiadna inštancia) vracia
+    None (neznámy stav), nikdy True. S env ale ešte nevytvorenou inštanciou ju
+    vytvorí cez _recorder() a drainuje pod Recorder lockom — rovnaký handshake
+    ako priamy sink.drain(), jej deadline (monotonic) pretiahne cez celý backlog:
+    po deadline drain vráti False (žiadne ďalšie dávky), operátor retry-uje.
+    Plnú postupnosť quiesce → join → drain robí quiesce_and_drain()."""
+    inst = _recorder()
+    if inst is None:
+        return None
+    with inst.lock:
+        drain = getattr(inst.history, 'drain', None)
+        return drain(deadline) if drain is not None else None
 
 
 def detected(live, confirmed, provisional):

@@ -1,0 +1,52 @@
+[Unit]
+Description=surebet-ro read-only data broker (one request)
+Documentation=file:/usr/local/share/doc/surebet-ro/README.md
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/surebet-ro/ro-broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Data owner, so the 0600 production files are readable; everything below keeps it read-only and isolated.
+User=surebet-server
+Group=surebet-server
+SupplementaryGroups=systemd-journal
+RuntimeMaxSec=300
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+PrivatePIDs=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+TemporaryFileSystem=/var/lib/surebet-server:ro
+BindReadOnlyPaths=-/var/lib/surebet-server/scanner -/var/lib/surebet-server/monitor -/var/lib/surebet-server/fortuna -/var/lib/surebet-server/tipos -/var/lib/surebet-server/gateway -/var/lib/surebet-server/identity -/var/lib/surebet-server/inspector/history -/var/lib/surebet-server/automat/prematch -/var/lib/surebet-server/automat/bet365
+InaccessiblePaths=-/etc/surebet-server -/etc/surebet-ro -/etc/ssh -/etc/pve -/root -/run/sbstart-base150 -/run/tailscale -/opt/surebet-server
+MemoryMax=768M
+CPUQuota=100%
+TasksMax=16
+CPUWeight=20
+IOWeight=10
+IOSchedulingClass=idle
+Nice=10

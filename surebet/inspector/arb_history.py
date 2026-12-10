@@ -407,12 +407,30 @@ def _econ_legs_align(econ: dict | None, legs) -> bool:
 
 
 def _list_summary(rec: dict) -> dict:
-    """Odľahčený list-view snapshot: udalosť + nohy (outcome/bookmaker/kurz/vklad) – bez plných dát."""
+    """Odľahčený list-view snapshot: udalosť + nohy s presným popisom stávky.
+
+    Natívne `market_name`/`selection_name` (Inspector) majú prednosť; scanner
+    ich nemá, tak sa popis odvodí z kanonického trhu cez notifier._label
+    (napr. „Handicap v zápase: Domáci +29.5“) – história musí ukázať, na čo
+    presne sa stavovalo, nie len `home`/`away`. Len chýbajúce polia sa plnia.
+    """
     ev = _event_view(rec)
+    market = _market(rec) or rec.get("market") or ""
     legs = []
     for leg in rec.get("legs") or ():
+        mn = leg.get("market_name")
+        sn = leg.get("selection_name")
+        if not mn and not sn:
+            try:
+                from ..notifier import _label
+                sn = _label(market, leg.get("outcome") or "", str(ev.get("sport") or ""),
+                            str(ev.get("home") or ""), str(ev.get("away") or ""))
+            except Exception:
+                sn = None
+        bet_label = " › ".join(x for x in (mn, sn) if x) or leg.get("outcome")
         legs.append({"outcome": leg.get("outcome"), "bookmaker": leg.get("bookmaker"),
-                     "price": leg.get("price"), "stake": leg.get("stake")})
+                     "price": leg.get("price"), "stake": leg.get("stake"),
+                     "market_name": mn, "selection_name": sn, "bet_label": bet_label})
     return {"event": dict(ev), "legs": legs, "market": rec.get("market"), "label": rec.get("label"),
             "live": rec.get("live") if rec.get("live") is not None else ev.get("live")}
 
@@ -1404,10 +1422,10 @@ class ArbHistory:
                  live=None, end_kind: str | None = None, episodes_limit: int = 20,
                  compact: bool = False, rev_cursor: str | None = None) -> dict:
         """Režimy strany:
-        compact (nový UI feed): poradie podľa globálneho discovery disc = MIN(episodes.id) bez
-          filtrov (prvé archivovanie skupiny; pre live epizódy = poradie detekcie/zápisu, pre
-          legacy_import = poradie jednorazového importu – since môže byť nemonotónne voči id a
-          keyset by sa rozbil, preto id zostáva); kurzory [disc:int64, group_key] presný int;
+        compact (nový UI feed): poradie podľa globálneho discovery disc = MAX(episodes.id) bez
+          filtrov (posledné archivovanie skupiny = najnovšia aktivita; pre live epizódy = poradie
+          detekcie/zápisu, pre legacy_import = poradie jednorazového importu – since môže byť
+          nemonotónne voči id a keyset by sa rozbil, preto id zostáva); kurzory [disc:int64, group_key] presný int;
           `before` odmietnuté (400); rev delta nad transitions.id, rows nesú sort_key=disc.
         noncompact (legacy 1615280): presná pôvodná cesta MAX(last) DESC, group_key ASC;
           kurzor [glast, group_key]; `before` = glast < before; rev_cursor je 400.
@@ -1505,10 +1523,9 @@ class ArbHistory:
                 raw = self._compact_fetch(con, [gk for gk, _d in order], kw)
                 built = ("delta", snap, order, raw)
             else:
-                # Jeden MATERIALIZED príkaz: filtrované CTE sa postaví raz a slúži
-                # COUNT (total) aj keyset strane. disc = MIN(id) cez VŠETKY riadky
+                # COUNT (total) aj keyset strane. disc = MAX(id) cez VŠETKY riadky
                 # skupiny (globálne, ako delta) – kurzor drží aj pod filtrami.
-                disc_all = "SELECT group_key, MIN(id) AS disc FROM episodes GROUP BY group_key"
+                disc_all = "SELECT group_key, MAX(id) AS disc FROM episodes GROUP BY group_key"
                 disc_sql = (f"SELECT gf.group_key, d.disc, gf.glast FROM"
                             f" (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key) gf"
                             f" JOIN ({disc_all}) d USING (group_key)")
@@ -1577,7 +1594,7 @@ class ArbHistory:
                 seen.append(gk)
         new_rev = int(consumed[-1][0])
         ph = ",".join("?" * len(seen))
-        match_sql = (f"WITH d AS (SELECT group_key, MIN(id) AS disc FROM episodes"
+        match_sql = (f"WITH d AS (SELECT group_key, MAX(id) AS disc FROM episodes"
                      f" WHERE group_key IN ({ph}) GROUP BY group_key),"
                      f" gf AS (SELECT group_key, MAX(last) AS glast FROM episodes"
                      f" WHERE group_key IN ({ph}) AND ({base}) GROUP BY group_key),"
@@ -1608,6 +1625,22 @@ class ArbHistory:
             market, market_key = latest.get("market") or first.get("market"), _market(latest or first)
         else:
             first_sum, latest_sum = _safe_decode(row[20]), _safe_decode(row[21])
+            # Read-time enrichment: staré summary bez bet_label (scanner záznam)
+            # doplníme z market+event; nové už bet_label nesú. Nikdy sa nezapisuje.
+            for _sm in (first_sum, latest_sum):
+                if isinstance(_sm, dict) and _sm.get("legs"):
+                    for _leg in _sm["legs"]:
+                        if isinstance(_leg, dict) and not _leg.get("bet_label"):
+                            _ev = _sm.get("event") or {}
+                            try:
+                                from ..notifier import _label
+                                _derived = _label(str(_sm.get("market") or ""), _leg.get("outcome") or "",
+                                                  str(_ev.get("sport") or ""), str(_ev.get("home") or ""), str(_ev.get("away") or ""))
+                            except Exception:
+                                _derived = None
+                            _leg["market_name"] = _leg.get("market_name")
+                            _leg["selection_name"] = _leg.get("selection_name") or _derived
+                            _leg["bet_label"] = " › ".join(x for x in (_leg.get("market_name"), _leg.get("selection_name")) if x) or _leg.get("outcome")
             extras = {"first": first_sum, "latest": latest_sum}
             market = latest_sum.get("market") or first_sum.get("market")
             market_key = str(market or "")

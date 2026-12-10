@@ -51,17 +51,18 @@ class RouteRegistry:
 
     def __init__(self) -> None:
         self._get: dict[str, Any] = {}
-        self._post: dict[str, tuple[Any, bool]] = {}
+        self._post: dict[str, tuple[Any, bool, int, Any]] = {}
 
     def add_get(self, path: str, handler) -> None:
         if not path.startswith("/api/"):
             raise ValueError(f"cesta musí začínať na /api/: {path!r}")
         self._get[path] = handler
 
-    def add_post(self, path: str, handler, *, raw_body: bool = False) -> None:
+    def add_post(self, path: str, handler, *, raw_body: bool = False,
+                 max_bytes: int = MAX_PLUGIN_POST_BYTES, preflight=None) -> None:
         if not path.startswith("/api/"):
             raise ValueError(f"cesta musí začínať na /api/: {path!r}")
-        self._post[path] = (handler, bool(raw_body))
+        self._post[path] = (handler, bool(raw_body), max_bytes, preflight)
 
     def get_handler(self, path: str):
         return self._get.get(path)
@@ -267,12 +268,20 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             url = urlparse(self.path)
             path = url.path
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True
+                return self._json(400, {"error": "size"})
             if routes is not None:
                 entry = routes.post_handler(path)
                 if entry is not None:
-                    fn, is_raw = entry
-                    if length < 0 or length > MAX_PLUGIN_POST_BYTES:
+                    fn, is_raw, max_bytes, preflight = entry
+                    if preflight is not None and (failure := preflight(q, self.headers)) is not None:
+                        self.close_connection = True
+                        return self._reply_plugin(failure)
+                    if length < 0 or length > max_bytes:
+                        self.close_connection = True
                         return self._json(413, {"error": "size"})
                     raw_bytes = self.rfile.read(length) if length else b""
                     if is_raw:

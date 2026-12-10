@@ -1,0 +1,12 @@
+[Unit]
+Description=Surebet upratovanie (každú hodinu)
+PartOf=surebet-server.target
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+Persistent=true
+Unit=surebet-server-housekeeping.service
+
+[Install]
+WantedBy=surebet-server.target

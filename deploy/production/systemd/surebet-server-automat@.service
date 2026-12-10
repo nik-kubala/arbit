@@ -1,0 +1,44 @@
+[Unit]
+Description=Surebet CDP automat %i (node tools/bet365-cdp/main.mjs)
+PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
+# Wants (nie Requires): pád prehliadača/brány automat nezastaví – Requires by ho zastavil a po ich reštarte by
+# ostal dole (overené na serveri). Automat sa ku Chromiu/bráne sám znova pripája; Upholds drží prehliadač
+# v behu, kým automat beží (aj keď Chromium skončí kódom 0).
+Wants=surebet-server-browser@%i.service surebet-server-gateway.service
+Upholds=surebet-server-browser@%i.service
+After=surebet-server-browser@%i.service surebet-server-gateway.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+EnvironmentFile=/etc/surebet-server/automat-%i.env
+EnvironmentFile=/etc/surebet-server/secrets.env
+WorkingDirectory=/opt/surebet-server/current/tools/bet365-cdp
+ExecStartPre=/opt/surebet-server/current/venv/bin/python -c "import json,os; assert os.environ.get('SUREBET_REQUIRE_PLAN')=='1', 'SUREBET_REQUIRE_PLAN=1 chýba (automat nesmie zbierať bez plánu brány)'; c=json.load(open(os.environ['SUREBET_CONFIG'])); s=c.get('sites'); assert isinstance(s,list) and s and all(isinstance(x,str) and x for x in s), 'config.json: sites musí byť neprázdny zoznam'; assert os.environ.get('SUREBET_TOKEN'), 'SUREBET_TOKEN chýba (secrets.env)'"
+ExecStart=/opt/surebet-server/node/current/bin/node main.mjs
+# exit 75 = nová verzia programu, 76 = prehliadač nedostupný → reštart; exit 0 (stop.txt) ostane zastavené.
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=0
+KillSignal=SIGINT
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/surebet-server/automat/%i
+MemorySwapMax=0
+CPUWeight=20
+TasksMax=256
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+[Install]
+WantedBy=surebet-server.target

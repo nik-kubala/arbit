@@ -27,6 +27,8 @@ Použitie: surebetctl PRÍKAZ
   core on|off                    monitor + Inspector + upratovanie
   scanner on|off                 scanner (python -m surebet.main)
   collection on|off|check        schváliť/zastaviť zber a scanner alebo len overiť zdroje hostiteľa
+  prematch-start ZDROJ...        štart schválených PREMATCH zdrojov, bez odblokovania
+  prematch-stop [ZDROJ]          pauza jedného alebo stop všetkých PREMATCH zberačov
   start|stop|restart             celý surebet-server.target (len zapnuté jednotky)
   vnc INŠTANCIA on|off           bet365 | prematch | tipsport-live (len 127.0.0.1, cez SSH tunel)
   logs [JEDNOTKA] [RIADKY]       journalctl
@@ -56,8 +58,15 @@ gw_cli() {
   local unit="${P}gateway.service" pid py rel="" entry
   pid=$(systemctl show -p MainPID --value "$unit") || return 1
   if [ "$pid" = 0 ]; then
-    # Prvý apply nastavuje sites.json ešte pred spustením brány. Použi vlastný overený zapisovač.
-    rel="$RELEASE"; py="$PY"
+    # Pred studeným štartom zapisuj schémou vydania, ktoré systemd skutočne načíta.
+    rel=$(systemctl show -p Environment --value "$unit" | "$PY" -c '
+import shlex, sys
+value = [x.removeprefix("PYTHONPATH=") for x in shlex.split(sys.stdin.read()) if x.startswith("PYTHONPATH=")]
+if len(value) != 1:
+    raise SystemExit("Brána nemá jednoznačné PYTHONPATH")
+print(value[0])') || return 1
+    rel=$(readlink -f "$rel") || return 1
+    py="$rel/venv/bin/python"
   else
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     IFS= read -r -d '' py < "/proc/$pid/cmdline" || return 1
@@ -255,6 +264,90 @@ collection() {
   esac
 }
 
+prematch_source() { case "$1" in fortuna|tipos|nike|synottip|stake|tipsport) return 0;; esac; return 1; }
+
+prematch_start() {
+  local s list rows state foreign=0 cold=0
+  local want_browser=() units=()
+  [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD" || return 3
+  # Zopakuj čítanie ochrán až pod zámkom surebetctl, nie zo starej webovej vzorky.
+  list=$(PYTHONPATH="$RELEASE" "$PY" -c '
+import sys
+from surebet.server.collection_ops import Host
+s = Host(None).status()
+if s["other_browser_sites"]:
+    print("other_browser_sites")
+if s["guard"] != {"state": "active", "approved": True}:
+    raise SystemExit("Guard počas kontroly nie je aktívny a schválený")
+for name in sys.argv[1:]:
+    row = s["sources"][name]
+    if row["enabled"] and not row["restriction"]:
+        print(name)
+' "$@") || return 1
+  [ -n "$list" ] || return 3
+  while IFS= read -r s; do
+    case "$s" in
+      other_browser_sites) foreign=1 ;;
+      fortuna|tipos) units+=("${P}$s.service") ;;
+      *) want_browser+=("$s") ;;
+    esac
+  done <<< "$list"
+  [ "${#units[@]}" -ne 0 ] || [ "${#want_browser[@]}" -ne 0 ] || return 3
+  [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD" || return 3
+  if [ "${#units[@]}" -ne 0 ]; then systemctl start "${units[@]}" || return 1; fi
+  if [ "${#want_browser[@]}" -eq 0 ]; then return 0; fi
+    # Použi efektívny zapisovač, aj keď už brána beží. Do odmietnutia nezasahujeme.
+    rows=$(gw_cli list) || return 1
+    if ! systemctl is-active --quiet "${P}automat@prematch.service"; then
+      cold=1
+      if [ "$foreign" = 1 ]; then
+        echo "Studený štart by zapol stránku mimo panela; uprav jej konfiguráciu samostatne." >&2
+        return 3
+      fi
+      # Na studenom štarte spoločný automat nesmie otvoriť nevybrané stránky.
+      for s in nike synottip stake tipsport; do
+        case " ${want_browser[*]} " in *" $s "*) continue;; esac
+        state=$(awk -v s="$s" '$1==s {print $2}' <<< "$rows")
+        case "$state" in
+          enabled) gw_cli disable "$s" --reason "mimo vybraných PREMATCH zdrojov" >/dev/null || return 1 ;;
+          disabled|denied|auth_required|rate_limited|challenge) ;;
+          *) return 1 ;;
+        esac
+      done
+    fi
+    for s in "${want_browser[@]}"; do
+      state=$(awk -v s="$s" '$1==s {print $2}' <<< "$rows")
+      case "$state" in
+        enabled) ;;
+        disabled) gw_cli enable "$s" >/dev/null || return 1 ;;
+        *) return 3 ;;
+      esac
+    done
+    if [ "$cold" = 1 ]; then
+      [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD" || return 3
+      systemctl start "${P}automat@prematch.service" || return 1
+    fi
+  [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD" || return 3
+}
+
+prematch_stop() {
+  local state
+  case "${1:-}" in
+    '')
+      # Automat musí skončiť pred prehliadačom (Upholds); guard, LIVE a core nemeníme.
+      systemctl stop "${P}automat@prematch.service" "${P}fortuna.service" "${P}tipos.service" || return 1
+      systemctl stop "${P}browser@prematch.service" "${P}xvfb@prematch.service" ;;
+    fortuna|tipos) systemctl stop "${P}$1.service" ;;
+    *)
+      state=$(gw_state "$1") || return 1
+      case "$state" in
+        enabled) gw_cli disable "$1" --reason "pauza PREMATCH operátorom" >/dev/null ;;
+        disabled|denied|auth_required|rate_limited|challenge) ;;
+        *) return 1 ;;
+      esac ;;
+  esac
+}
+
 vnc() {
   local inst="$1" onoff="$2" port
   case "$inst" in bet365|prematch|tipsport-live) ;; *) echo "Neznáma inštancia $inst" >&2; exit 2 ;; esac
@@ -335,6 +428,14 @@ case "$cmd" in
   core) case "${1:-}" in on) systemctl enable --now $CORE_UNITS ;; off) systemctl disable --now $CORE_UNITS ;; *) usage ;; esac ;;
   scanner) case "${1:-}" in on) systemctl enable --now "${P}scanner.service" ;; off) systemctl disable --now "${P}scanner.service" ;; *) usage ;; esac ;;
   collection) mutate collection "${1:-}" ;;
+  prematch-start)
+    [ "$#" -gt 0 ] || usage
+    for s in "$@"; do prematch_source "$s" || usage; done
+    mutate prematch_start "$@" ;;
+  prematch-stop)
+    [ "$#" -le 1 ] || usage
+    if [ "$#" = 1 ]; then prematch_source "$1" || usage; fi
+    mutate prematch_stop "$@" ;;
   start) systemctl start surebet-server.target ;;
   stop) systemctl stop surebet-server.target ;;
   restart) systemctl restart surebet-server.target ;;

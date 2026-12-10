@@ -1,0 +1,591 @@
+#!/usr/bin/python3 -I
+"""surebet-ro data broker: one validated JSON request per socket connection (systemd Accept=yes).
+
+Runs as the production data owner inside a sandbox where /var/lib/surebet-server contains only read-only bind
+mounts of the approved subtrees (see surebet-ro-broker@.service), without network or capabilities. This file is
+the trust boundary for runtime data: every request field is validated here, independent of ro-shell.
+
+Response: one JSON header line ({"ok": true} or {"ok": false, "error": ..., "code": ...}) followed by the payload.
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import csv
+import datetime
+import fnmatch
+import io
+import json
+import os
+import re
+import resource
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/surebet-ro")
+from rolib import scrub  # noqa: E402
+
+DATA_ROOT = "/var/lib/surebet-server"
+SUBTREES = ("scanner", "monitor", "fortuna", "tipos", "gateway", "identity", "inspector/history",
+            "automat/prematch", "automat/bet365")
+DENY_GLOBS = ("*.sqlite", "*.sqlite3", "*.sqlite-*", "*.sqlite3-*", "*.db", "*.db-*", "*.lock", "*.xauth",
+              "*passwd*", "*.pem", "*.key", "*secret*", "*token*", "*cookie*", ".*", "profiles", "vnc", "x11",
+              "locks", "*.backup-*", "*.har")
+JOURNALCTL = "/usr/bin/journalctl"
+MAX_REQ = 65536
+MAX_OUT = 256 << 20
+PRIORITY_RE = re.compile(r"^(?:emerg|alert|crit|err|warning|notice|info|debug|[0-7])"
+                         r"(?:\.\.(?:emerg|alert|crit|err|warning|notice|info|debug|[0-7]))?$")
+UNIT_GLOB_RE = re.compile(r"^surebet[A-Za-z0-9@._*\-]{0,120}$")
+TIME_RE = re.compile(r"^[0-9A-Za-z:+\-. ]{1,40}$")
+CURSOR_RE = re.compile(r"^[0-9a-zA-Z=;]{1,256}$")
+SQL_HEAD_RE = re.compile(r"^\s*\(*\s*(select|with|values|pragma|explain)\b", re.I)
+INFO_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"}
+VALUE_PRAGMAS = {"page_count", "page_size", "freelist_count", "user_version", "schema_version", "data_version",
+                 "application_id", "journal_mode", "encoding", "compile_options", "table_list", "collation_list",
+                 "function_list", "max_page_count"}
+DENY_FUNCS = {"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer", "zipfile", "sqlar_compress",
+              "sqlar_uncompress", "unzlib_file"}
+
+
+class Fail(Exception):
+    def __init__(self, msg: str, code: int = 2):
+        super().__init__(msg)
+        self.code = code
+
+
+def send_ok(payload: bytes) -> None:
+    out = sys.stdout.buffer
+    out.write(b'{"ok":true}\n')
+    out.write(payload)
+    out.flush()
+
+
+def send_err(msg: str, code: int) -> None:
+    sys.stdout.buffer.write(json.dumps({"ok": False, "error": msg, "code": code}).encode() + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def s_arg(req: dict, key: str, default="", maxlen: int = 1024) -> str:
+    v = req.get(key, default)
+    if v is None:
+        v = default
+    if not isinstance(v, str) or len(v) > maxlen or "\x00" in v:
+        raise Fail(f"invalid {key}")
+    return v
+
+
+def i_arg(req: dict, key: str, default: int, lo: int, hi: int) -> int:
+    v = req.get(key, default)
+    if v is None:
+        v = default
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise Fail(f"invalid {key}")
+    return max(lo, min(hi, v))
+
+
+def b_arg(req: dict, key: str) -> bool:
+    v = req.get(key, False)
+    if not isinstance(v, bool):
+        raise Fail(f"invalid {key}")
+    return v
+
+
+# ------------------------------------------------------------------------------------------------ data view
+
+
+def denied(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, g) for g in DENY_GLOBS)
+
+
+def resolve(vpath: str) -> tuple[str, str, str]:
+    """Return (real path, real subtree base, subtree name) inside an approved subtree, else Fail."""
+    parts = [p for p in vpath.strip().strip("/").split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise Fail("'..' is not allowed")
+    for sub in SUBTREES:
+        sp = sub.split("/")
+        if parts[: len(sp)] == sp:
+            rest = parts[len(sp):]
+            break
+    else:
+        raise Fail("path outside the approved data view; subtrees: " + ", ".join(SUBTREES))
+    if any(denied(p) for p in rest):
+        raise Fail("path component is excluded from the data view")
+    base = os.path.realpath(os.path.join(DATA_ROOT, sub))
+    real = os.path.realpath(os.path.join(DATA_ROOT, sub, *rest))
+    if real != base and not real.startswith(base + "/"):
+        raise Fail("path escapes the approved data view")
+    rel = os.path.relpath(real, base)
+    if rel != "." and any(denied(c) for c in rel.split(os.sep)):
+        raise Fail("path resolves into an excluded location")
+    if not os.path.exists(real):
+        raise Fail("no such file or directory", 3)
+    return real, base, sub
+
+
+def virt(real: str, base: str, sub: str) -> str:
+    rel = os.path.relpath(real, base)
+    return sub if rel == "." else f"{sub}/{rel}"
+
+
+def walk(real: str, base: str):
+    if os.path.isfile(real) and not os.path.islink(real):
+        yield real
+        return
+    for dp, dns, fns in os.walk(real, followlinks=False):
+        dns[:] = sorted(d for d in dns if not denied(d) and not os.path.islink(os.path.join(dp, d)))
+        for fn in sorted(fns):
+            p = os.path.join(dp, fn)
+            if not denied(fn) and not os.path.islink(p) and os.path.isfile(p):
+                yield p
+
+
+def op_data_ls(req: dict) -> bytes:
+    path = s_arg(req, "path")
+    rows = []
+    if not path.strip("/ "):
+        for sub in SUBTREES:
+            p = os.path.join(DATA_ROOT, sub)
+            rows.append({"name": sub, "type": "dir", "available": os.path.isdir(p)})
+    else:
+        real, base, sub = resolve(path)
+        if not os.path.isdir(real):
+            st = os.stat(real)
+            rows.append({"name": virt(real, base, sub), "type": "file", "size": st.st_size, "mtime": st.st_mtime})
+        else:
+            for n in sorted(os.listdir(real)):
+                if denied(n):
+                    continue
+                p = os.path.join(real, n)
+                if os.path.islink(p):
+                    continue
+                st = os.stat(p)
+                rows.append({"name": n, "type": "dir" if os.path.isdir(p) else "file", "size": st.st_size,
+                             "mtime": st.st_mtime})
+    return (json.dumps(rows, indent=1) + "\n").encode()
+
+
+def _regular(path: str) -> str:
+    real, _, _ = resolve(path)
+    if not os.path.isfile(real):
+        raise Fail("not a regular file")
+    return real
+
+
+def op_data_cat(req: dict) -> bytes:
+    real = _regular(s_arg(req, "path"))
+    offset = i_arg(req, "offset", 0, 0, 1 << 40)
+    limit = i_arg(req, "limit", 4 << 20, 1, 32 << 20)
+    with open(real, "rb") as fh:
+        if offset:                       # window is widened to whole lines so redaction never sees a fragment
+            fh.seek(offset - 1)
+            if fh.read(1) != b"\n":
+                fh.readline()
+        data = fh.read(limit)
+        if data and not data.endswith(b"\n"):
+            data += fh.readline(1 << 20)
+    return scrub(data.decode("utf-8", "replace")).encode()
+
+
+def op_data_tail(req: dict) -> bytes:
+    real = _regular(s_arg(req, "path"))
+    n = i_arg(req, "lines", 200, 1, 20000)
+    with open(real, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        end = pos = fh.tell()
+        buf = b""
+        while pos > 0 and buf.count(b"\n") <= n and end - pos < (64 << 20):
+            step = min(1 << 20, pos)
+            pos -= step
+            fh.seek(pos)
+            buf = fh.read(step) + buf
+    lines = buf.splitlines()[-n:]
+    return "".join(scrub(ln.decode("utf-8", "replace")) + "\n" for ln in lines).encode()
+
+
+def op_data_find(req: dict) -> bytes:
+    path = s_arg(req, "path")
+    name = s_arg(req, "name", "", 256)
+    cap = i_arg(req, "max", 2000, 1, 20000)
+    targets = [resolve(path)] if path.strip("/ ") else [
+        (os.path.realpath(os.path.join(DATA_ROOT, s)), os.path.realpath(os.path.join(DATA_ROOT, s)), s)
+        for s in SUBTREES if os.path.isdir(os.path.join(DATA_ROOT, s))]
+    out, n = [], 0
+    for real, base, sub in targets:
+        for p in walk(real, base):
+            if name and not fnmatch.fnmatch(os.path.basename(p), name):
+                continue
+            st = os.stat(p)
+            out.append(f"{virt(p, base, sub)}\t{st.st_size}\t{int(st.st_mtime)}\n")
+            n += 1
+            if n >= cap:
+                return "".join(out).encode()
+    return "".join(out).encode()
+
+
+def op_data_grep(req: dict) -> bytes:
+    real, base, sub = resolve(s_arg(req, "path"))
+    pattern = s_arg(req, "pattern", maxlen=512)
+    if not pattern:
+        raise Fail("empty pattern")
+    flags = re.I if b_arg(req, "ignore_case") else 0
+    try:
+        rx = re.compile(pattern if b_arg(req, "regex") else re.escape(pattern), flags)
+    except re.error as e:
+        raise Fail(f"invalid regex: {e}")
+    cap = i_arg(req, "max", 500, 1, 10000)
+    out, n = [], 0
+    for p in walk(real, base):
+        if os.path.getsize(p) > (512 << 20):
+            continue
+        with open(p, "rb") as fh:
+            for i, raw in enumerate(fh, 1):
+                line = scrub(raw.decode("utf-8", "replace").rstrip("\n"))
+                if rx.search(line):
+                    out.append(f"{virt(p, base, sub)}:{i}:{line[:2000]}\n")
+                    n += 1
+                    if n >= cap:
+                        return "".join(out).encode()
+    return "".join(out).encode()
+
+
+# ------------------------------------------------------------------------------------------------ databases
+
+
+def catalog() -> dict[str, str]:
+    dbs = {}
+    hist = os.path.join(DATA_ROOT, "inspector/history")
+    if os.path.isdir(hist):
+        for fn in sorted(os.listdir(hist)):
+            p = os.path.join(hist, fn)
+            if fn == "arb_history.sqlite3":
+                dbs["arb"] = p
+            elif fn == "collection-quality.sqlite":
+                dbs["quality"] = p
+            elif fn.endswith(".sqlite") and re.fullmatch(r"[A-Za-z0-9_]+\.sqlite", fn):
+                dbs["odds/" + fn[:-7]] = p
+    reg = os.path.join(DATA_ROOT, "identity/match_registry.sqlite3")
+    if os.path.isfile(reg):
+        dbs["identity"] = reg
+    return dbs
+
+
+def db_path(req: dict) -> tuple[str, str]:
+    name = s_arg(req, "db", maxlen=64)
+    dbs = catalog()
+    if name not in dbs:
+        raise Fail(f"unknown database {name!r}; available: " + ", ".join(sorted(dbs)))
+    return name, dbs[name]
+
+
+def _wal(path: str) -> bool:
+    with open(path, "rb") as fh:
+        head = fh.read(20)
+    return len(head) == 20 and head[18] == 2
+
+
+def open_ro(path: str) -> sqlite3.Connection:
+    uri = "file:" + path + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None, check_same_thread=False)
+    if not _wal(path):
+        # rollback-journal DB (quality): its writer waits only 0.2 s, so copy to memory with a millisecond read lock
+        mem = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        con.backup(mem)
+        con.close()
+        con = mem
+    con.execute("PRAGMA query_only=1")
+    con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA cache_size=-65536")
+    con.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+    con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 << 20)
+    con.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 100_000)
+    return con
+
+
+def authorizer(action, arg1, arg2, dbname, source):
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        return sqlite3.SQLITE_DENY if (arg2 or "").lower() in DENY_FUNCS else sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = (arg1 or "").lower()
+        if name in INFO_PRAGMAS or (name in VALUE_PRAGMAS and arg2 is None):
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def add_functions(con: sqlite3.Connection, path: str) -> None:
+    helper, cache = None, {}
+
+    def entry_json(j, z):
+        nonlocal helper
+        if j is None or z is None:
+            return j if not isinstance(j, bytes) else j.decode("utf-8", "replace")
+        zd = cache.get(z)
+        if zd is None:
+            if helper is None:
+                helper = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=2)
+            row = helper.execute("SELECT d FROM dicts WHERE id = ?", (z,)).fetchone()
+            if row is None:
+                return None
+            zd = cache[z] = row[0]
+        return zlib.decompressobj(-15, zd).decompress(j).decode("utf-8", "replace")
+
+    def unzlib(b):
+        if b is None or not isinstance(b, bytes):
+            return b
+        return zlib.decompress(b).decode("utf-8", "replace")
+
+    con.create_function("entry_json", 2, entry_json, deterministic=True)
+    con.create_function("unzlib", 1, unzlib, deterministic=True)
+
+
+def op_db_list(req: dict) -> bytes:
+    rows = []
+    for name, p in catalog().items():
+        st = os.stat(p)
+        wal = p + "-wal"
+        con = open_ro(p) if name == "quality" else sqlite3.connect("file:" + p + "?mode=ro", uri=True, timeout=2)
+        try:
+            tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        finally:
+            con.close()
+        rows.append({"db": name, "file": os.path.relpath(p, DATA_ROOT), "size": st.st_size, "mtime": st.st_mtime,
+                     "wal_size": os.path.getsize(wal) if os.path.exists(wal) else 0, "journal": "wal" if _wal(p) else "rollback",
+                     "tables": tables})
+    note = ("odds/*: entries(q seq, t unix time, k kind, s source, f fixture id, sp sport, l live, j payload, z dict id);"
+            " decode payload with entry_json(j, z). arb.opps.data / quality.samples.payload: unzlib(blob).")
+    return (json.dumps({"databases": rows, "helpers": note}, indent=1) + "\n").encode()
+
+
+def op_db_schema(req: dict) -> bytes:
+    name, p = db_path(req)
+    con = open_ro(p)
+    try:
+        rows = con.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name").fetchall()
+    finally:
+        con.close()
+    return ("".join(f"-- {t} {n}\n{s};\n\n" for t, n, s in rows)).encode()
+
+
+def _cell(v, fmt: str):
+    if isinstance(v, bytes):
+        b64 = base64.b64encode(v).decode()
+        return {"$b64": b64} if fmt == "jsonl" else "b64:" + b64
+    if isinstance(v, str):
+        return scrub(v)
+    return v
+
+
+def op_sql(req: dict) -> bytes:
+    name, p = db_path(req)
+    query = s_arg(req, "query", maxlen=100_000)
+    fmt = s_arg(req, "format", "jsonl", 8)
+    if fmt not in ("jsonl", "tsv", "csv"):
+        raise Fail("format must be jsonl, tsv or csv")
+    max_rows = i_arg(req, "max_rows", 1000, 1, 100_000)
+    timeout = i_arg(req, "timeout", 20, 1, 60)
+    if not SQL_HEAD_RE.match(query):
+        raise Fail("only a single read-only SELECT / WITH / VALUES / PRAGMA / EXPLAIN statement is allowed")
+    con = open_ro(p)
+    add_functions(con, p)
+    deadline = time.monotonic() + timeout
+    con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 20000)
+    con.set_authorizer(authorizer)
+    started = time.monotonic()
+    buf, size, n, truncated = [], 0, 0, False
+    try:
+        cur = con.execute(query)
+        cols = [d[0] for d in (cur.description or [])]
+        if fmt == "jsonl":
+            head = json.dumps({"columns": cols}, ensure_ascii=False) + "\n"
+        else:
+            sio = io.StringIO()
+            csv.writer(sio, delimiter="\t" if fmt == "tsv" else ",", lineterminator="\n").writerow(cols)
+            head = sio.getvalue()
+        while True:
+            row = cur.fetchone()
+            if row is None:
+                break
+            if n >= max_rows:
+                truncated = True
+                break
+            vals = [_cell(v, fmt) for v in row]
+            if fmt == "jsonl":
+                line = json.dumps(vals, ensure_ascii=False, default=str) + "\n"
+            else:
+                sio = io.StringIO()
+                csv.writer(sio, delimiter="\t" if fmt == "tsv" else ",", lineterminator="\n").writerow(vals)
+                line = sio.getvalue()
+            size += len(line)
+            if size > MAX_OUT:
+                truncated = True
+                break
+            buf.append(line)
+            n += 1
+        cur.close()           # end the read transaction before the (possibly slow) client receives the result
+    except sqlite3.DatabaseError as e:
+        msg = str(e)
+        if msg == "interrupted":
+            msg = f"query exceeded {timeout} s"
+        elif "not authorized" in msg or "prohibited" in msg:
+            msg = "statement not allowed (read-only, SELECT only): " + msg
+        raise Fail(msg)
+    except sqlite3.Warning as e:
+        raise Fail(str(e))
+    finally:
+        con.close()
+    summary = {"rows": n, "truncated": truncated, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+               "db": name}
+    tail = (json.dumps({"summary": summary}) + "\n") if fmt == "jsonl" else ""
+    if fmt != "jsonl" and truncated:
+        sys.stderr.write("# truncated\n")
+    return (head + "".join(buf) + tail).encode()
+
+
+# ------------------------------------------------------------------------------------------------ journal
+
+
+def _msg(v) -> str:
+    if isinstance(v, list):
+        try:
+            return bytes(v).decode("utf-8", "replace")
+        except (TypeError, ValueError):
+            return ""
+    return v if isinstance(v, str) else ""
+
+
+def op_logs(req: dict) -> bytes:
+    units = req.get("units")
+    if not units:
+        units = ["surebet-[!r]*"]       # default: every project unit except this read-only access (surebet-ro-*)
+    elif not isinstance(units, list) or len(units) > 16 or not all(isinstance(u, str) and UNIT_GLOB_RE.match(u) for u in units):
+        raise Fail("units must be surebet* unit names or globs")
+    elif any(u.lower().startswith("surebet-ro") for u in units):
+        raise Fail("logs of the read-only access itself (surebet-ro-*) are not exposed")
+    argv = [JOURNALCTL, "--no-pager", "-o", "json",
+            "--output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,_PID,UNIT"]
+    for u in units:
+        argv += ["-u", u]
+    since, until = s_arg(req, "since", "", 40), s_arg(req, "until", "", 40)
+    for key, val in (("since", since), ("until", until)):
+        if val:
+            if not TIME_RE.match(val):
+                raise Fail(f"invalid {key}")
+            argv.append(f"--{key}={val}")
+    cursor = s_arg(req, "after_cursor", "", 256)
+    if cursor:
+        if not CURSOR_RE.match(cursor):
+            raise Fail("invalid cursor")
+        argv.append(f"--after-cursor={cursor}")
+    prio = s_arg(req, "priority", "", 20)
+    if prio:
+        if not PRIORITY_RE.match(prio):
+            raise Fail("invalid priority")
+        argv.append(f"--priority={prio}")
+    lines = i_arg(req, "lines", 300, 1, 20000)
+    pattern = s_arg(req, "grep", "", 512)
+    rx = None
+    if pattern:
+        try:
+            rx = re.compile(pattern if b_arg(req, "regex") else re.escape(pattern), re.I if b_arg(req, "ignore_case") else 0)
+        except re.error as e:
+            raise Fail(f"invalid regex: {e}")
+        if not since and not cursor:
+            argv.append("--since=-24h")
+    else:
+        argv.append(f"--lines={lines}")
+    fmt = s_arg(req, "format", "text", 8)
+    if fmt not in ("text", "jsonl"):
+        raise Fail("format must be text or jsonl")
+    keep: collections.deque = collections.deque(maxlen=lines)
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "SYSTEMD_COLORS": "0"})
+    try:
+        for raw in proc.stdout:
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            # never expose this access's own logs (auth fingerprints, source IPs), whatever glob matched them
+            if any(str(e.get(f) or "").startswith("surebet-ro") for f in ("_SYSTEMD_UNIT", "UNIT", "SYSLOG_IDENTIFIER")):
+                continue
+            msg = scrub(_msg(e.get("MESSAGE")))[:16384]
+            if rx is not None and not rx.search(msg):
+                continue
+            keep.append((e, msg))
+        err = proc.stderr.read().decode("utf-8", "replace").strip()
+        rc = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if rc not in (0, 1) and not keep:
+        raise Fail("journalctl failed: " + err[:300], 3)
+    out = []
+    for e, msg in keep:
+        ts = int(e.get("__REALTIME_TIMESTAMP", "0")) / 1e6
+        unit = e.get("_SYSTEMD_UNIT") or e.get("UNIT") or ""
+        ident = e.get("SYSLOG_IDENTIFIER") or ""
+        if fmt == "jsonl":
+            out.append(json.dumps({"ts": ts, "unit": unit, "ident": ident, "pid": e.get("_PID"),
+                                   "priority": e.get("PRIORITY"), "message": msg, "cursor": e.get("__CURSOR")},
+                                  ensure_ascii=False) + "\n")
+        else:
+            stamp = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="milliseconds")
+            out.append(f"{stamp} {unit or ident}[{e.get('_PID', '')}] p{e.get('PRIORITY', '?')}: {msg}\n")
+    if fmt == "text" and keep:
+        out.append(f"# last cursor: {keep[-1][0].get('__CURSOR', '')}\n")
+    return "".join(out).encode()
+
+
+OPS = {"data_ls": op_data_ls, "data_cat": op_data_cat, "data_tail": op_data_tail, "data_find": op_data_find,
+       "data_grep": op_data_grep, "db_list": op_db_list, "db_schema": op_db_schema, "sql": op_sql, "logs": op_logs,
+       "ping": lambda req: b"pong\n"}
+
+
+def main() -> int:
+    # PrivatePIDs= makes this process PID 1 of its namespace, which ignores SIG_DFL signals: install real handlers.
+    for sig in (signal.SIGALRM, signal.SIGXCPU, signal.SIGTERM):
+        signal.signal(sig, lambda *_: os._exit(124))
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))      # the broker never writes regular files
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_CPU, (150, 155))
+    os.umask(0o077)
+    signal.alarm(10)
+    line = sys.stdin.buffer.readline(MAX_REQ + 1)
+    signal.alarm(240)
+    try:
+        if len(line) > MAX_REQ:
+            raise Fail("request too large")
+        try:
+            req = json.loads(line)
+        except ValueError:
+            raise Fail("request must be one JSON object line")
+        if not isinstance(req, dict):
+            raise Fail("request must be a JSON object")
+        fn = OPS.get(req.get("op"))
+        if fn is None:
+            raise Fail("unknown op")
+        payload = fn(req)
+    except Fail as e:
+        send_err(str(e), e.code)
+        return 0
+    except (OSError, sqlite3.Error, zlib.error, UnicodeError) as e:
+        send_err(f"{type(e).__name__}: {e}", 3)
+        return 0
+    send_ok(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os._exit(0)

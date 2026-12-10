@@ -6,8 +6,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from .monitor import (HISTORY_MAX_SAMPLES, build_status, collect_once, load_history,
-                      parse_systemctl_show, save_history)
+from .monitor import (HISTORY_MAX_BYTES, HISTORY_MAX_SAMPLES, PROCESS_MAX_PER_UNIT,
+                      PROCESS_MAX_ROWS, build_status, collect_once, load_history,
+                      parse_systemctl_show, read_memory_events, read_psi, read_vmstat,
+                      save_history, scan_processes, state_sizes)
 
 FAKE_SHOW = """MemoryCurrent=52428800
 MemoryPeak=62914560
@@ -146,10 +148,131 @@ def test_native_access_stop() -> None:
                 assert make(live, "prematch").get("/").error == "blocked" and live.calls == 0
 
 
+def _fake_proc(tmp: str) -> Path:
+    """Mini /proc: dve jednotky, 3 procesy, 1 nečitateľný smaps, 1 symlink-escape."""
+    root = Path(tmp) / "proc"
+    (root / "pressure").mkdir(parents=True)
+    (root / "pressure" / "cpu").write_text(
+        "some avg10=12.50 avg60=9.00 avg300=1.00 total=1000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+    (root / "pressure" / "memory").write_text(
+        "some avg10=3.25 avg60=2.00 avg300=0.50 total=2000\nfull avg10=1.50 avg60=0.00 avg300=0.00 total=10\n")
+    (root / "vmstat").write_text("pswpin 100\npswpout 250\n")
+    units = {
+        "surebet-server-gateway.service": (101, "chrome", 2048 * 1024, 1024 * 1024),
+        "surebet-server-inspector.service": (202, "python3", 4096 * 1024, 3072 * 1024),
+    }
+    for unit, (pid, comm, rss_kb, pss_kb) in units.items():
+        pdir = root / str(pid)
+        (pdir / "cgroup").parent.mkdir(parents=True, exist_ok=True)
+        (pdir / "cgroup").write_text(f"0::/system.slice/{unit}\n")
+        (pdir / "comm").write_text(f"{comm}\n")
+        cgdir = Path(tmp) / "sys" / "fs" / "cgroup" / "system.slice" / unit
+        cgdir.mkdir(parents=True, exist_ok=True)
+        (cgdir / "memory.events").write_text("low 0\nhigh 2\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n")
+        (cgdir / "cgroup.procs").write_text(f"{pid}\n")
+        (pdir / "smaps_rollup").write_text(f"Rss: {rss_kb} kB\nPss: {pss_kb} kB\n")
+    # tretí proces: smaps nečitateľný (iný užívateľ) — riadok s null, nie pád ani vynechanie
+    pdir = root / "303"
+    (pdir / "cgroup").parent.mkdir(parents=True, exist_ok=True)
+    (pdir / "cgroup").write_text("0::/system.slice/surebet-server-gateway.service\n")
+    (pdir / "comm").write_text("chrome\n")
+    gdir = Path(tmp) / "sys" / "fs" / "cgroup" / "system.slice" / "surebet-server-gateway.service"
+    (gdir / "cgroup.procs").write_text("101\n303\n")
+    # (303 nemá smaps_rollup ⇒ cesta null hodnôt)
+    return root
+
+
+def test_memory_metrics() -> None:
+    """PSI/vmstat/events parsers + bounded sken + delty + sizes. Deterministické, offline."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _fake_proc(tmp)
+        psi = read_psi(str(root))
+        assert psi == {"cpu": {"some": 12.5, "full": 0.0}, "memory": {"some": 3.25, "full": 1.5}}, psi
+        assert read_psi(str(Path(tmp) / "chýba")) == {"cpu": None, "memory": None}
+        assert read_vmstat(str(root)) == (100, 250)
+        ev = read_memory_events(str(root), "surebet-server-gateway.service")
+        assert ev == {"low": 0, "high": 2, "max": 3, "oom": 1, "oom_kill": 1, "oom_group_kill": 0}, ev
+        assert read_memory_events(str(root), "nope.service") is None
+
+        rows, at, truncated = scan_processes(str(root), ["surebet-server-gateway.service",
+                                              "surebet-server-inspector.service"], now=5000.0)
+        assert truncated is False, truncated
+        assert at == 5000.0, at
+        by_pid = {r["pid"]: r for r in rows}
+        assert set(by_pid) == {101, 202, 303}, rows
+        assert by_pid[101] == {"unit": "surebet-server-gateway.service", "pid": 101, "name": "chrome",
+                               "rss_mb": 2048.0, "pss_mb": 1024.0}, by_pid[101]
+        assert by_pid[202]["rss_mb"] == 4096.0 and by_pid[202]["pss_mb"] == 3072.0, by_pid[202]
+        assert by_pid[303]["rss_mb"] is None and by_pid[303]["pss_mb"] is None, by_pid[303]
+        assert len(rows) <= PROCESS_MAX_ROWS
+
+        # sizes: pevné cesty, WAL+SHM, null pri chýbajúcom, symlink-escape = null
+        state = Path(tmp) / "state"
+        (state / "identity").mkdir(parents=True)
+        (state / "arb-history").mkdir(parents=True, exist_ok=True)
+        (state / "inspector" / "history").mkdir(parents=True, exist_ok=True)
+        reg = state / "identity" / "match_registry.sqlite3"
+        reg.write_bytes(b"x" * 100)
+        (state / "identity" / "match_registry.sqlite3-wal").write_bytes(b"y" * 23)
+        wave = state / "identity" / "match_registry.wave2b.sqlite3"
+        wave.write_bytes(b"z" * 7)
+        arb = state / "arb-history" / "arb_history.sqlite3"
+        arb.write_bytes(b"a" * 50)
+        (state / "inspector" / "history" / "collection-quality.sqlite").write_bytes(b"q" * 10)
+        (state / "inspector" / "history" / "FortunaSK.sqlite").write_bytes(b"f" * 11)
+        sizes = {s["label"]: s["bytes"] for s in state_sizes(str(state))}
+        assert sizes["match_registry"] == 123, sizes
+        assert sizes["match_registry_wave2b"] == 7, sizes
+        assert sizes["arb_history"] == 50 and sizes["collection_quality"] == 10, sizes
+        assert sizes["FortunaSK"] == 11 and sizes["NikeSK"] is None, sizes
+        # escape: symlink z identity von
+        outside = Path(tmp) / "outside.sqlite3"
+        outside.write_bytes(b"o" * 999)
+        esc = state / "identity" / "match_registry.wave2b.sqlite3"
+        esc.unlink()
+        esc.symlink_to(outside)
+        sizes2 = {s["label"]: s["bytes"] for s in state_sizes(str(state))}
+        assert sizes2["match_registry_wave2b"] is None, sizes2
+
+
+def test_memory_deltas_and_throttle() -> None:
+    """Swap reset = interval null (kumulatívne ostávajú); rast len pri kontinuite."""
+    meminfo = {"MemTotal": 16000, "MemAvailable": 8000, "SwapTotal": 0, "SwapFree": 0}
+    disk = {"total_mb": 1000.0, "free_mb": 900.0, "used_pct": 10.0}
+    hist: dict = {"samples": [], "swap": {"in": 100, "out": 250}, "swap_at": 1000.0,
+                  "processes": [], "processes_at": None}
+    raw = {"u.service": {**parse_systemctl_show(FAKE_SHOW), "MemoryCurrent": 104857600}}
+    status, _ = build_status(1015.0, raw, hist, meminfo=meminfo, load=[0, 0, 0], disk=disk,
+                             psi={"cpu": {"some": 12.5, "full": 0.0}, "memory": {"some": 3.25, "full": 1.5}},
+                             swap_counters=(130, 400),
+                             processes=[{"unit": "u.service", "pid": 7, "name": "python3",
+                                         "rss_mb": 100.0, "pss_mb": 90.0}], processes_at=1015.0)
+    mem = status["memory"]
+    assert mem["psi"]["cpu"] == {"some": 12.5, "full": 0.0}, mem
+    assert mem["swap"]["in_pages"] == 130 and mem["swap"]["out_pages"] == 400, mem
+    assert mem["swap"]["interval_in_pages"] == 30 and mem["swap"]["interval_out_pages"] == 150, mem
+    assert mem["swap"]["interval_s"] == 15.0, mem
+    assert mem["processes"][0]["name"] == "python3" and mem["processes_at"] == 1015.0, mem
+    assert hist["swap"] == {"in": 130, "out": 400}, hist
+    # --- reset (reboot): interval neznámy, absolútne hodnoty platia ---
+    status2, _ = build_status(1030.0, raw, hist, meminfo=meminfo, load=[0, 0, 0], disk=disk,
+                              psi={"cpu": None, "memory": None}, swap_counters=(5, 9),
+                              processes=[], processes_at=None)
+    m2 = status2["memory"]
+    assert m2["swap"]["in_pages"] == 5 and m2["swap"]["interval_in_pages"] is None, m2
+    assert m2["swap"]["interval_s"] is None and m2["psi"] == {"cpu": None, "memory": None}, m2
+    # kontinuita procesov: prázdny zoznam pri throttle = držíme posledné známe
+    assert m2["processes"] == mem["processes"] and m2["processes_at"] == 1015.0, m2
+    assert hist["samples"][-1]["units_mb"] == {"u.service": 100.0}, hist
+    assert m2["growth"] == [], m2
+
+
 
 def run() -> None:
     test_collection_headroom()
     test_native_access_stop()
+    test_memory_metrics()
+    test_memory_deltas_and_throttle()
     props = parse_systemctl_show(FAKE_SHOW)
     assert props["MemoryCurrent"] == 52428800 and props["ActiveState"] == "active", props
     assert parse_systemctl_show("MemoryCurrent=infinity\n")["MemoryCurrent"] is None

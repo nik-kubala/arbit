@@ -1,0 +1,28 @@
+[Unit]
+Description=Surebet monitor hostiteľa a jednotiek (CPU/RAM/disk/reštarty → surebet-host-status/1)
+PartOf=surebet-server.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/surebet-server/monitor.env
+WorkingDirectory=/var/lib/surebet-server/monitor
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.server.monitor --out /var/lib/surebet-server/monitor/status.json --history /var/lib/surebet-server/monitor/history.json --interval 15 --unit-prefix surebet-server- --disk-path /var/lib/surebet-server
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/surebet-server/monitor
+MemorySwapMax=0
+CPUWeight=20
+
+[Install]
+WantedBy=surebet-server.target

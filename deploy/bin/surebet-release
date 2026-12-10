@@ -223,7 +223,7 @@ activate() {
   cur=$(readlink "$ROOT/current" 2>/dev/null || true)
   if [ "$offline" = 1 ]; then offline_preflight; fi
   # 1) systemd jednotky tejto verzie; zastarané surebet-server-* preč; drop-iny operátora (override.conf) ostávajú
-  for f in "$UNITDIR"/surebet-server*.service "$UNITDIR"/surebet-server*.timer "$UNITDIR"/surebet-server*.target; do
+  for f in "$UNITDIR"/surebet-server*.service "$UNITDIR"/surebet-server*.timer "$UNITDIR"/surebet-server*.target "$UNITDIR"/surebet-server*.socket; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     name=$(basename "$f")
     if [ ! -e "$dest/deploy/systemd/$name" ]; then
@@ -232,7 +232,8 @@ activate() {
     fi
   done
   rm -f "$UNITDIR"/surebet-server*.d/50-surebet-*.conf
-  for f in "$dest"/deploy/systemd/*.service "$dest"/deploy/systemd/*.timer "$dest"/deploy/systemd/*.target; do
+  for f in "$dest"/deploy/systemd/*.service "$dest"/deploy/systemd/*.timer "$dest"/deploy/systemd/*.target "$dest"/deploy/systemd/*.socket; do
+    [ -f "$f" ] || continue
     install -m 0644 -o root -g root "$f" "$UNITDIR/$(basename "$f")"
   done
   for d in "$dest"/deploy/systemd/*.d; do

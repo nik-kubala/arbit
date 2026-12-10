@@ -1,0 +1,813 @@
+#!/usr/bin/python3 -I
+"""surebet-ro: read-only diagnostic interface for the surebet-scanner production host.
+
+Runs as the unprivileged `surebet-ro` user, both as the sshd ForceCommand and as the account's login shell.
+No shell is ever invoked: the client command is split with shlex and dispatched to fixed Python handlers or to
+fixed absolute executables with validated arguments. Data owned by the production service user is read only
+through the separate broker (unix socket), the Inspector only through the read-only proxy on 127.0.0.1:8795.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import http.client
+import json
+import os
+import re
+import resource
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # root-owned lib dir (python3 -I drops it)
+from rolib import scrub  # noqa: E402
+
+VERSION = "1.0"
+SELF = "/usr/local/lib/surebet-ro/ro-shell"
+BROKER = "/run/surebet-ro/broker.sock"
+PROXY_HOST, PROXY_PORT = "127.0.0.1", 8795
+EXPORT_CONFIG = "/var/lib/surebet-ro/export/config.json"
+OPT = "/opt/surebet-server"
+SYSTEMCTL = "/usr/bin/systemctl"
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0", "SYSTEMD_LESS": ""}
+UNIT_RE = re.compile(r"^surebet[A-Za-z0-9@._\\-]{0,120}\.(service|timer|target|path|socket)$")
+UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/system",
+             "/run/systemd/transient")
+RELEASE_RE = re.compile(r"/opt/surebet-server/releases/([0-9a-f]{7,40})")
+SRC_ROOTS = {"current": OPT + "/current", "releases": OPT + "/releases", "extensions": OPT + "/extensions"}
+EXCLUDED_NAMES = {"venv", ".venv", "__pycache__", ".git", "node_modules", ".cache", ".env", ".netrc", ".ssh"}
+EXCLUDED_GLOBS = ("*.pyc", "*.zip", "*.pem", "*.key", "*.p12", "*.pfx", "*.har", "*.sqlite", "*.sqlite3", "*.db",
+                  "id_rsa*", "id_ed25519*", "id_ecdsa*", "*cookies*")
+MAX_CMD = 8192
+# any Environment= line naming a secret-like variable is redacted completely (it may hold several assignments)
+SECRET_LINE = re.compile(r"(?i)^(\s*Environment\s*=).*(?:TOKEN|SECRET|PASSW|PWD|API_?KEY|COOKIE|PRIVATE_?KEY|CREDENTIAL|"
+                         r"SESSION|CSRF|XSRF).*$")
+STATUS_PROPS = ("Id", "Description", "LoadState", "ActiveState", "SubState", "UnitFileState", "Result", "MainPID",
+                "ExecMainStartTimestamp", "ActiveEnterTimestamp", "InactiveEnterTimestamp", "NRestarts",
+                "MemoryCurrent", "MemoryPeak", "CPUUsageNSec", "TasksCurrent", "IOReadBytes", "IOWriteBytes",
+                "IPIngressBytes", "IPEgressBytes", "FragmentPath", "DropInPaths", "User", "Triggers", "TriggeredBy")
+
+
+class Fail(Exception):
+    def __init__(self, msg: str, code: int = 2):
+        super().__init__(msg)
+        self.code = code
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fail(f"{self.prog}: {message}")
+
+    def exit(self, status=0, message=None):
+        if message:
+            sys.stderr.write(message)
+        raise SystemExit(status)
+
+
+def out(text: str) -> None:
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+
+
+def jout(obj) -> None:
+    out(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+
+
+def run(argv: list[str], timeout: int = 30) -> str:
+    p = subprocess.run(argv, env=ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, text=True)
+    if p.returncode != 0:
+        raise Fail(f"{os.path.basename(argv[0])} failed ({p.returncode}): {p.stderr.strip()[:300]}", 3)
+    return p.stdout
+
+
+# ------------------------------------------------------------------------------------------------ systemd
+
+
+def surebet_units() -> list[str]:
+    text = run([SYSTEMCTL, "list-units", "--all", "--plain", "--no-legend", "--no-pager", "--", "surebet*"])
+    units = []
+    for line in text.splitlines():
+        name = line.split(None, 1)[0] if line.strip() else ""
+        if UNIT_RE.match(name):
+            units.append(name)
+    return sorted(set(units))
+
+
+def show(units: list[str], props) -> list[dict]:
+    if not units:
+        return []
+    args = [SYSTEMCTL, "show", "--no-pager"]
+    for p in props:
+        args += ["-p", p]
+    text = run(args + ["--"] + units)
+    blocks, cur = [], {}
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        k, _, v = line.partition("=")
+        cur[k] = v
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+def _num(v: str):
+    if v in ("", "[not set]", "18446744073709551615", "infinity"):
+        return None
+    return int(v) if v.isdigit() else v
+
+
+def cmd_status(a) -> int:
+    units = a.unit or surebet_units()
+    for u in units:
+        if not UNIT_RE.match(u):
+            raise Fail(f"unit not allowed: {u!r} (only surebet* units)")
+    rows = []
+    for b in show(units, STATUS_PROPS):
+        row = {k: _num(v) if k in ("MainPID", "NRestarts", "MemoryCurrent", "MemoryPeak", "CPUUsageNSec",
+                                     "TasksCurrent", "IOReadBytes", "IOWriteBytes", "IPIngressBytes",
+                                     "IPEgressBytes") else v for k, v in b.items()}
+        row["DropInPaths"] = b.get("DropInPaths", "").split()
+        rows.append(row)
+    jout({"generated_at": time.time(), "units": rows})
+    return 0
+
+
+def cmd_unit_files(a) -> int:
+    if not UNIT_RE.match(a.unit):
+        raise Fail("unit not allowed (only surebet* units)")
+    b = show([a.unit], ("FragmentPath", "DropInPaths"))[0]
+    paths = [b.get("FragmentPath", "")] + b.get("DropInPaths", "").split()
+    for p in filter(None, paths):
+        real = os.path.realpath(p)
+        if not any(real.startswith(d + "/") for d in UNIT_DIRS) or "surebet" not in real:
+            out(f"# {p}: skipped (outside unit directories)")
+            continue
+        out(f"# {real}")
+        with open(real, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                out(scrub(SECRET_LINE.sub(r"\1<redacted>", line.rstrip("\n"))))
+    return 0
+
+
+def cmd_revisions(a) -> int:
+    cur = os.path.realpath(OPT + "/current")
+    units = surebet_units()
+    per_unit = {}
+    for b in show(units, ("Id", "ActiveState", "Environment", "ExecStart", "DropInPaths")):
+        # Only release identifiers are extracted; raw Environment/ExecStart values are never printed.
+        env_rel = RELEASE_RE.findall(b.get("Environment", ""))
+        exec_rel = RELEASE_RE.findall(b.get("ExecStart", ""))
+        uses_current = "/opt/surebet-server/current" in (b.get("Environment", "") + b.get("ExecStart", ""))
+        per_unit[b.get("Id")] = {
+            "active": b.get("ActiveState"),
+            "pythonpath_release": env_rel[0] if env_rel else None,
+            "exec_release": exec_rel[0] if exec_rel else None,
+            "uses_current_link": uses_current,
+            "dropins": [os.path.basename(p) for p in b.get("DropInPaths", "").split()],
+        }
+    jout({"current": {"path": cur, "revision": _read_small(cur + "/REVISION")},
+          "previous": _read_small(OPT + "/previous"), "units": per_unit,
+          "note": "Server releases are source snapshots named by git commit; branch names are not recorded on the server."})
+    return 0
+
+
+def _read_small(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return re.sub(r"[^0-9A-Za-z._/-]", "", fh.read(200).strip()) or None
+    except OSError:
+        return None
+
+
+def cmd_releases(a) -> int:
+    rows = []
+    base = OPT + "/releases"
+    cur = os.path.basename(os.path.realpath(OPT + "/current"))
+    for name in sorted(os.listdir(base)):
+        p = os.path.join(base, name)
+        if not os.path.isdir(p) or os.path.islink(p):
+            continue
+        st = os.stat(p)
+        rows.append({"release": name, "revision": _read_small(p + "/REVISION"), "mtime": st.st_mtime,
+                     "is_current": name == cur})
+    rows.sort(key=lambda r: r["mtime"])
+    jout({"releases": rows, "previous": _read_small(OPT + "/previous")})
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ metrics
+
+
+def _kv_file(path: str) -> dict:
+    out_ = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    out_[parts[0].rstrip(":")] = int(parts[1]) if parts[1].isdigit() else parts[1]
+    except OSError:
+        pass
+    return out_
+
+
+def _pressure(kind: str) -> dict:
+    res = {}
+    try:
+        with open(f"/proc/pressure/{kind}") as fh:
+            for line in fh:
+                head, *fields = line.split()
+                res[head] = {k: float(v) for k, v in (f.split("=") for f in fields)}
+    except OSError:
+        pass
+    return res
+
+
+def _cgroup_units() -> dict:
+    found = {}
+    root = "/sys/fs/cgroup/system.slice"
+    for dp, dns, _ in os.walk(root):
+        depth = dp[len(root):].count("/")
+        for d in list(dns):
+            if d.startswith("surebet") and d.endswith(".service"):
+                found[d] = os.path.join(dp, d)
+        dns[:] = [d for d in dns if d.endswith(".slice")] if depth < 1 else []
+    res = {}
+    for unit, path in sorted(found.items()):
+        cpu = _kv_file(path + "/cpu.stat")
+        mem = _read_int(path + "/memory.current")
+        io = {}
+        try:
+            with open(path + "/io.stat") as fh:
+                for line in fh:
+                    for f in line.split()[1:]:
+                        k, _, v = f.partition("=")
+                        if k in ("rbytes", "wbytes", "rios", "wios"):
+                            io[k] = io.get(k, 0) + int(v)
+        except OSError:
+            pass
+        res[unit] = {"cpu_usage_usec": cpu.get("usage_usec"), "cpu_throttled_usec": cpu.get("throttled_usec"),
+                     "memory_current": mem, "memory_peak": _read_int(path + "/memory.peak"),
+                     "pids_current": _read_int(path + "/pids.current"), "io": io,
+                     "cpu_pressure": _pressure_file(path + "/cpu.pressure"),
+                     "memory_pressure": _pressure_file(path + "/memory.pressure")}
+    return res
+
+
+def _pressure_file(path: str) -> dict:
+    res = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                head, *fields = line.split()
+                res[head] = {k: float(v) for k, v in (f.split("=") for f in fields)}
+    except OSError:
+        pass
+    return res
+
+
+def _read_int(path: str):
+    try:
+        with open(path) as fh:
+            v = fh.read().strip()
+        return int(v) if v.isdigit() else v
+    except OSError:
+        return None
+
+
+def cmd_metrics(a) -> int:
+    with open("/proc/loadavg") as fh:
+        load = fh.read().split()
+    with open("/proc/uptime") as fh:
+        uptime = float(fh.read().split()[0])
+    with open("/proc/stat") as fh:
+        cpu_line = fh.readline().split()
+    cpu_keys = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+    mem = _kv_file("/proc/meminfo")
+    keep = ("MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "SwapTotal", "SwapFree", "Shmem",
+            "Dirty", "Writeback", "AnonPages", "Slab")
+    net = {}
+    with open("/proc/net/dev") as fh:
+        for line in fh.readlines()[2:]:
+            name, _, rest = line.partition(":")
+            f = [int(x) for x in rest.split()]
+            net[name.strip()] = {"rx_bytes": f[0], "rx_packets": f[1], "rx_errs": f[2], "rx_drop": f[3],
+                                 "tx_bytes": f[8], "tx_packets": f[9], "tx_errs": f[10], "tx_drop": f[11]}
+    disk = {}
+    for p in ("/", "/var/lib/surebet-server", "/opt/surebet-server"):
+        try:
+            s = os.statvfs(p)
+            disk[p] = {"total": s.f_blocks * s.f_frsize, "free": s.f_bfree * s.f_frsize,
+                       "avail": s.f_bavail * s.f_frsize}
+        except OSError as e:
+            disk[p] = {"error": e.strerror}
+    jout({"time": time.time(), "uptime_s": uptime, "cpus": os.cpu_count(),
+          "loadavg": [float(x) for x in load[:3]],
+          "cpu_jiffies": dict(zip(cpu_keys, (int(x) for x in cpu_line[1:9]))),
+          "memory_kb": {k: mem.get(k) for k in keep},
+          "pressure": {k: _pressure(k) for k in ("cpu", "memory", "io")},
+          "net": net, "disk": disk, "units": _cgroup_units(),
+          "note": "Counters are cumulative; sample twice and diff for rates. Historical host samples: "
+                  "`data cat monitor/history.json`, `sql quality ...`."})
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ source view
+
+
+def excluded(name: str) -> bool:
+    if name in EXCLUDED_NAMES or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    return any(fnmatch.fnmatch(name, g) for g in EXCLUDED_GLOBS)
+
+
+def _within(path: str, base: str) -> bool:
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def src_resolve(vpath: str) -> tuple[str, str, str]:
+    """Return (real path, real base, normalized virtual path); raise Fail outside the approved view."""
+    if "\x00" in vpath or len(vpath) > 1024:
+        raise Fail("invalid path")
+    parts = [p for p in vpath.strip().strip("/").split("/") if p not in ("", ".")]
+    if not parts:
+        raise Fail("path required; roots: " + ", ".join(sorted(SRC_ROOTS)))
+    if any(p == ".." for p in parts):
+        raise Fail("'..' is not allowed")
+    if parts[0] not in SRC_ROOTS:
+        raise Fail(f"unknown root {parts[0]!r}; roots: " + ", ".join(sorted(SRC_ROOTS)))
+    for p in parts[1:]:
+        if excluded(p):
+            raise Fail(f"excluded path component: {p!r}")
+    base = os.path.realpath(SRC_ROOTS[parts[0]])
+    real = os.path.realpath(os.path.join(SRC_ROOTS[parts[0]], *parts[1:]))
+    if not _within(real, base):
+        raise Fail("path escapes the approved view")
+    rel = os.path.relpath(real, base)
+    if rel != "." and any(excluded(c) for c in rel.split(os.sep)):
+        raise Fail("path resolves into an excluded location")
+    if not os.path.exists(real):
+        raise Fail("no such file or directory", 3)
+    return real, base, "/".join(parts)
+
+
+def _virtual(real: str, base: str, vroot: str) -> str:
+    rel = os.path.relpath(real, base)
+    return vroot if rel == "." else f"{vroot}/{rel}"
+
+
+def walk_files(real: str, base: str):
+    """Yield regular files under `real` (no symlinks, excluded names pruned, never leaving `base`)."""
+    if os.path.isfile(real) and not os.path.islink(real):
+        yield real
+        return
+    for dp, dns, fns in os.walk(real, followlinks=False):
+        dns[:] = sorted(d for d in dns if not excluded(d) and not os.path.islink(os.path.join(dp, d)))
+        for fn in sorted(fns):
+            p = os.path.join(dp, fn)
+            if excluded(fn) or os.path.islink(p) or not _within(p, base):
+                continue
+            yield p
+
+
+def cmd_src_ls(a) -> int:
+    if a.path.strip("/ ") == "":
+        rows = [{"name": k, "type": "dir"} for k in sorted(SRC_ROOTS)]
+    else:
+        real, base, vp = src_resolve(a.path)
+        names = [os.path.basename(real)] if not os.path.isdir(real) else sorted(os.listdir(real))
+        parent = real if os.path.isdir(real) else os.path.dirname(real)
+        rows = []
+        for n in names:
+            if excluded(n):
+                continue
+            p = os.path.join(parent, n)
+            st = os.lstat(p)
+            kind = "dir" if stat.S_ISDIR(st.st_mode) else "symlink" if stat.S_ISLNK(st.st_mode) else "file"
+            row = {"name": n, "type": kind, "size": st.st_size, "mtime": st.st_mtime}
+            if kind == "symlink":
+                t = os.path.realpath(p)
+                row["target"] = _virtual(t, base, vp.split("/")[0]) if _within(t, base) else "(outside view)"
+            rows.append(row)
+    if a.json:
+        jout(rows)
+    else:
+        for r in rows:
+            out(f"{r['type']:7} {r.get('size', 0):>10} {time.strftime('%Y-%m-%dT%H:%M', time.localtime(r.get('mtime', 0)))} "
+                f"{r['name']}" + (f" -> {r['target']}" if "target" in r else ""))
+    return 0
+
+
+def cmd_src_cat(a) -> int:
+    real, _, _ = src_resolve(a.path)
+    if not os.path.isfile(real):
+        raise Fail("not a regular file")
+    limit = min(a.limit, 32 << 20)
+    with open(real, "rb") as fh:
+        fh.seek(max(0, a.offset))
+        data = fh.read(limit)
+    sys.stdout.buffer.write(data)
+    return 0
+
+
+def cmd_src_find(a) -> int:
+    real, base, vp = src_resolve(a.path)
+    vroot, n = vp.split("/")[0], 0
+    cap = min(a.max, 20000)
+    for p in ([real] if os.path.isfile(real) else []) or _walk_all(real, base, a.type):
+        if a.name and not fnmatch.fnmatch(os.path.basename(p), a.name):
+            continue
+        out(_virtual(p, base, vroot))
+        n += 1
+        if n >= cap:
+            sys.stderr.write(f"# truncated at {cap} entries\n")
+            break
+    return 0
+
+
+def _walk_all(real: str, base: str, kind: str):
+    for dp, dns, fns in os.walk(real, followlinks=False):
+        dns[:] = sorted(d for d in dns if not excluded(d) and not os.path.islink(os.path.join(dp, d)))
+        if kind in ("d", "any"):
+            for d in dns:
+                yield os.path.join(dp, d)
+        if kind in ("f", "any"):
+            for fn in sorted(fns):
+                p = os.path.join(dp, fn)
+                if not excluded(fn) and not os.path.islink(p):
+                    yield p
+
+
+def cmd_src_grep(a) -> int:
+    real, base, vp = src_resolve(a.path)
+    flags = re.IGNORECASE if a.ignore_case else 0
+    rx = re.compile(a.pattern if a.regex else re.escape(a.pattern), flags)
+    vroot, n, cap = vp.split("/")[0], 0, min(a.max, 10000)
+    for p in walk_files(real, base):
+        if a.name and not fnmatch.fnmatch(os.path.basename(p), a.name):
+            continue
+        try:
+            if os.path.getsize(p) > 8 << 20:
+                continue
+            with open(p, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if b"\x00" in data[:8192]:
+            continue
+        for i, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+            if rx.search(line):
+                out(f"{_virtual(p, base, vroot)}:{i}:{line[:500]}")
+                n += 1
+                if n >= cap:
+                    sys.stderr.write(f"# truncated at {cap} matches\n")
+                    return 0
+    return 0 if n else 1
+
+
+def cmd_src_tar(a) -> int:
+    real, base, vp = src_resolve(a.path)
+    vroot, total, cap = vp.split("/")[0], 0, 768 << 20
+    if sys.stdout.isatty():
+        raise Fail("refusing to write a tar stream to a terminal; redirect stdout to a file")
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as tar:
+        for p in walk_files(real, base):
+            st = os.lstat(p)
+            total += st.st_size
+            if total > cap:
+                raise Fail("tar stream exceeds 768 MiB; choose a narrower path")
+            info = tarfile.TarInfo(_virtual(p, base, vroot))
+            info.size, info.mtime, info.mode = st.st_size, int(st.st_mtime), 0o644
+            with open(p, "rb") as fh:
+                tar.addfile(info, fh)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ broker, proxy
+
+
+def broker(req: dict, timeout: float = 180) -> int:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(BROKER)
+    except OSError as e:
+        raise Fail(f"data broker unavailable: {e.strerror}", 3)
+    with s:
+        s.sendall(json.dumps(req).encode() + b"\n")
+        f = s.makefile("rb")
+        head = f.readline(65536)
+        try:
+            h = json.loads(head)
+        except ValueError:
+            raise Fail("data broker returned no response (limit or timeout)", 3)
+        if not h.get("ok"):
+            raise Fail(h.get("error", "broker error"), int(h.get("code", 2)))
+        while chunk := f.read1(1 << 16) if hasattr(f, "read1") else f.read(1 << 16):
+            sys.stdout.buffer.write(chunk)
+    return 0
+
+
+def cmd_data(a) -> int:
+    req = {"op": "data_" + a.data_cmd, "path": a.path}
+    for k in ("offset", "limit", "lines", "pattern", "regex", "ignore_case", "max", "name"):
+        if hasattr(a, k):
+            req[k] = getattr(a, k)
+    return broker(req)
+
+
+def cmd_db(a) -> int:
+    return broker({"op": "db_" + a.db_cmd, **({"db": a.db} if getattr(a, "db", None) else {})})
+
+
+def cmd_sql(a) -> int:
+    query = a.query
+    if query == "-":  # SQL from stdin: avoids double quoting through ssh
+        query = sys.stdin.read(100_001)
+        if len(query) > 100_000:
+            raise Fail("query too long (max 100000 chars)")
+    return broker({"op": "sql", "db": a.db, "query": query, "format": a.format, "max_rows": a.max_rows,
+                   "timeout": a.timeout}, timeout=a.timeout + 60)
+
+
+def cmd_logs(a) -> int:
+    return broker({"op": "logs", "units": a.unit or [], "since": a.since, "until": a.until, "lines": a.lines,
+                   "grep": a.grep, "regex": a.regex, "ignore_case": a.ignore_case, "priority": a.priority,
+                   "after_cursor": a.after_cursor, "format": a.format}, timeout=240)
+
+
+def cmd_config(a) -> int:
+    try:
+        with open(EXPORT_CONFIG, encoding="utf-8") as fh:
+            sys.stdout.write(fh.read())
+    except OSError as e:
+        raise Fail(f"sanitized config export not available: {e.strerror}", 3)
+    return 0
+
+
+def cmd_api(a) -> int:
+    path = a.path
+    if not path.startswith("/") or len(path) > 2048 or re.search(r"[\s\x00-\x1f\x7f]", path):
+        raise Fail("api path must start with '/' and contain no whitespace or control characters")
+    seconds = max(1, min(a.seconds, 600))
+    deadline = time.monotonic() + seconds
+    conn = http.client.HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=min(seconds, 120))
+    try:
+        conn.request("GET", path, headers={"Host": f"{PROXY_HOST}:{PROXY_PORT}", "Accept": "*/*",
+                                           "User-Agent": "surebet-ro-shell/" + VERSION})
+        resp = conn.getresponse()
+    except OSError as e:
+        raise Fail(f"read-only Inspector proxy unavailable: {e}", 3)
+    total, cap = 0, min(a.max_bytes, 256 << 20)
+    while time.monotonic() < deadline and total < cap:
+        chunk = resp.read1(1 << 16)
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk[: cap - total])
+        sys.stdout.buffer.flush()
+        total += len(chunk)
+    conn.close()
+    if resp.status != 200:
+        sys.stderr.write(f"# HTTP {resp.status}\n")
+        return 4
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ help
+
+
+COMMANDS = [
+    ("help [--json]", "this overview"),
+    ("whoami", "identity, limits and boundaries of this account"),
+    ("status [UNIT ...]", "systemd state, restarts, memory, CPU of surebet* units (JSON)"),
+    ("unit-files UNIT", "unit file + drop-ins of one surebet* unit (secret-like Environment values redacted)"),
+    ("revisions", "current/previous release and effective release per unit (JSON)"),
+    ("releases", "deployed release directories (JSON)"),
+    ("metrics", "host CPU/RAM/PSI/disk/network counters + per-unit cgroup stats (JSON)"),
+    ("config", "sanitized /etc/surebet-server configuration export (JSON, secrets as set/unset only)"),
+    ("src ls|cat|find|grep|tar PATH", "deployed source; roots: current/, releases/<rev>/, extensions/"),
+    ("data ls|cat|tail|find|grep PATH", "sanitized runtime state under /var/lib/surebet-server (approved subtrees)"),
+    ("db list | db schema DB", "read-only SQLite databases (odds history, arb history, quality, identity)"),
+    ("sql DB 'SELECT ...'|- [--format jsonl|tsv|csv] [--max-rows N<=100000] [--timeout S<=60]",
+     "read-only SQL on the live DBs (one statement, SELECT/WITH/VALUES/PRAGMA info only); '-' reads SQL from stdin"),
+    ("logs [--unit U] [--since=T] [--until=T] [--lines N] [--grep S [--regex] [-i]] [--priority P] "
+     "[--after-cursor C] [--format text|jsonl]",
+     "journal of project units (default all surebet* except surebet-ro-*), redacted; relative times need '=' "
+     "(--since=-1h); --grep without --since searches the last 24 h"),
+    ("api PATH [--seconds N]", "GET through the read-only Inspector proxy, e.g. api /api/ops"),
+]
+
+
+def cmd_help(a) -> int:
+    if a.json:
+        jout({"version": VERSION, "commands": [{"usage": u, "summary": s} for u, s in COMMANDS],
+              "examples": EXAMPLES})
+        return 0
+    out(f"surebet-ro {VERSION}: read-only diagnostics for surebet-scanner production\n")
+    out("Usage: ssh surebet-ro '<command> [args]'   (no shell; quoting follows POSIX shlex)\n")
+    for u, s in COMMANDS:
+        out(f"  {u}\n      {s}")
+    out("\nExamples:")
+    for e in EXAMPLES:
+        out(f"  {e}")
+    out("\nEvery command accepts --help. Exit codes: 0 ok, 1 no match, 2 denied/invalid, 3 unavailable, 4 HTTP error.")
+    return 0
+
+
+EXAMPLES = [
+    "status",
+    "logs --unit surebet-server-fortuna.service --since=-1h --lines 200",
+    "data cat fortuna/native_rate.json",
+    "db list",
+    "sql odds/NikeSK \"SELECT q, datetime(t,'unixepoch') AS ts, k, f, entry_json(j, z) FROM entries ORDER BY q DESC LIMIT 5\"",
+    "sql arb \"SELECT lane, state, profile, since, ended FROM opps ORDER BY since DESC LIMIT 20\"",
+    "src grep 'def merge_sources' current/surebet",
+    "src tar current > surebet-src.tgz",
+    "api /api/ops",
+]
+
+
+def cmd_whoami(a) -> int:
+    jout({"account": "surebet-ro", "version": VERSION, "read_only": True,
+          "allowed": ["commands listed by `help`", "local forward to 127.0.0.1:8795 (read-only Inspector proxy)"],
+          "denied": ["shell, scp/sftp, file writes, service control, sudo", "remote/dynamic/unix-socket forwarding",
+                     "secrets, browser profiles, VNC/X11 data, unrelated host data"],
+          "limits": {"cpu_seconds_per_command": 120, "sql_timeout_max_s": 60, "sql_rows_max": 100000,
+                     "concurrent_sessions_per_connection": 4}})
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ main
+
+
+def build_parser() -> Parser:
+    p = Parser(prog="surebet-ro", add_help=False, allow_abbrev=False)
+    sub = p.add_subparsers(dest="cmd", parser_class=Parser)
+    h = sub.add_parser("help", allow_abbrev=False)
+    h.add_argument("--json", action="store_true")
+    h.set_defaults(fn=cmd_help)
+    sub.add_parser("whoami", allow_abbrev=False).set_defaults(fn=cmd_whoami)
+    s = sub.add_parser("status", allow_abbrev=False)
+    s.add_argument("unit", nargs="*")
+    s.set_defaults(fn=cmd_status)
+    u = sub.add_parser("unit-files", allow_abbrev=False)
+    u.add_argument("unit")
+    u.set_defaults(fn=cmd_unit_files)
+    sub.add_parser("revisions", allow_abbrev=False).set_defaults(fn=cmd_revisions)
+    sub.add_parser("releases", allow_abbrev=False).set_defaults(fn=cmd_releases)
+    sub.add_parser("metrics", allow_abbrev=False).set_defaults(fn=cmd_metrics)
+    sub.add_parser("config", allow_abbrev=False).set_defaults(fn=cmd_config)
+
+    src = sub.add_parser("src", allow_abbrev=False)
+    ss = src.add_subparsers(dest="src_cmd", required=True, parser_class=Parser)
+    x = ss.add_parser("ls", allow_abbrev=False)
+    x.add_argument("path", nargs="?", default="")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_src_ls)
+    x = ss.add_parser("cat", allow_abbrev=False)
+    x.add_argument("path")
+    x.add_argument("--offset", type=int, default=0)
+    x.add_argument("--limit", type=int, default=4 << 20)
+    x.set_defaults(fn=cmd_src_cat)
+    x = ss.add_parser("find", allow_abbrev=False)
+    x.add_argument("path")
+    x.add_argument("--name")
+    x.add_argument("--type", choices=("f", "d", "any"), default="f")
+    x.add_argument("--max", type=int, default=2000)
+    x.set_defaults(fn=cmd_src_find)
+    x = ss.add_parser("grep", allow_abbrev=False)
+    x.add_argument("pattern")
+    x.add_argument("path")
+    x.add_argument("--regex", action="store_true")
+    x.add_argument("-i", "--ignore-case", action="store_true")
+    x.add_argument("--name")
+    x.add_argument("--max", type=int, default=500)
+    x.set_defaults(fn=cmd_src_grep)
+    x = ss.add_parser("tar", allow_abbrev=False)
+    x.add_argument("path")
+    x.set_defaults(fn=cmd_src_tar)
+
+    data = sub.add_parser("data", allow_abbrev=False)
+    ds = data.add_subparsers(dest="data_cmd", required=True, parser_class=Parser)
+    x = ds.add_parser("ls", allow_abbrev=False)
+    x.add_argument("path", nargs="?", default="")
+    x = ds.add_parser("cat", allow_abbrev=False)
+    x.add_argument("path")
+    x.add_argument("--offset", type=int, default=0)
+    x.add_argument("--limit", type=int, default=4 << 20)
+    x = ds.add_parser("tail", allow_abbrev=False)
+    x.add_argument("path")
+    x.add_argument("-n", "--lines", type=int, default=200)
+    x = ds.add_parser("find", allow_abbrev=False)
+    x.add_argument("path", nargs="?", default="")
+    x.add_argument("--name")
+    x.add_argument("--max", type=int, default=2000)
+    x = ds.add_parser("grep", allow_abbrev=False)
+    x.add_argument("pattern")
+    x.add_argument("path")
+    x.add_argument("--regex", action="store_true")
+    x.add_argument("-i", "--ignore-case", action="store_true")
+    x.add_argument("--max", type=int, default=500)
+    for parser in ds.choices.values():
+        parser.set_defaults(fn=cmd_data)
+
+    db = sub.add_parser("db", allow_abbrev=False)
+    dbs = db.add_subparsers(dest="db_cmd", required=True, parser_class=Parser)
+    dbs.add_parser("list", allow_abbrev=False).set_defaults(fn=cmd_db)
+    x = dbs.add_parser("schema", allow_abbrev=False)
+    x.add_argument("db")
+    x.set_defaults(fn=cmd_db)
+
+    q = sub.add_parser("sql", allow_abbrev=False)
+    q.add_argument("db")
+    q.add_argument("query")
+    q.add_argument("--format", choices=("jsonl", "tsv", "csv"), default="jsonl")
+    q.add_argument("--max-rows", type=int, default=1000)
+    q.add_argument("--timeout", type=int, default=20)
+    q.set_defaults(fn=cmd_sql)
+
+    lg = sub.add_parser("logs", allow_abbrev=False)
+    lg.add_argument("--unit", action="append")
+    lg.add_argument("--since")
+    lg.add_argument("--until")
+    lg.add_argument("--lines", type=int, default=300)
+    lg.add_argument("--grep")
+    lg.add_argument("--regex", action="store_true")
+    lg.add_argument("-i", "--ignore-case", action="store_true")
+    lg.add_argument("--priority")
+    lg.add_argument("--after-cursor")
+    lg.add_argument("--format", choices=("text", "jsonl"), default="text")
+    lg.set_defaults(fn=cmd_logs)
+
+    api = sub.add_parser("api", allow_abbrev=False)
+    api.add_argument("path")
+    api.add_argument("--seconds", type=int, default=60)
+    api.add_argument("--max-bytes", type=int, default=64 << 20)
+    api.set_defaults(fn=cmd_api)
+    return p
+
+
+def command_line(argv: list[str]) -> str:
+    original = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if original is not None:
+        return original
+    if len(argv) >= 3 and argv[1] == "-c":
+        return "" if argv[2].strip() == SELF else argv[2]
+    return ""
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CPU, (120, 125))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))          # this process never writes regular files
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.alarm(900)
+    try:
+        os.chdir("/")
+    except OSError:
+        pass
+    line = command_line(argv)
+    try:
+        if len(line) > MAX_CMD or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", line):
+            raise Fail("command too long or contains control characters")
+        try:
+            words = shlex.split(line, comments=False, posix=True)
+        except ValueError as e:
+            raise Fail(f"cannot parse command: {e}")
+        if not words:
+            words = ["help"]
+        if words[0] in ("--help", "-h"):
+            words = ["help"]
+        a = build_parser().parse_args(words)
+        if not getattr(a, "fn", None):
+            raise Fail("unknown command; run `help`")
+        return a.fn(a)
+    except Fail as e:
+        sys.stderr.write(f"surebet-ro: {e}\n")
+        return e.code
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("surebet-ro: helper timed out\n")
+        return 3
+    except BrokenPipeError:
+        return 0
+    except OSError as e:
+        sys.stderr.write(f"surebet-ro: {e.strerror or e}\n")
+        return 3
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        code = 0
+    os._exit(code)

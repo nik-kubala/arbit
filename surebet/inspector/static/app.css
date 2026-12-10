@@ -395,3 +395,15 @@ ul.plain li { margin: 2px 0; }
   .bw-head .seg:first-of-type { margin-left: 0; }
   .bw-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.ops-auth-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ops-auth-row input { flex: 1; min-width: 200px; background: var(--bg); border: 1px solid var(--line2); border-radius: 7px; padding: 6px 8px; }
+.ops-glob { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
+.ops-guard { margin-block: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.ops-scroll { margin-top: 8px; max-width: 100%; overflow-x: auto; }
+.ops-scroll > .tbl { min-width: 36rem; }
+.ops-card .kv div b { word-break: normal; overflow-wrap: anywhere; }
+.ops-ev { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+.ops-ev input { background: var(--bg); border: 1px solid var(--line2); border-radius: 7px; padding: 4px 8px; min-width: 180px; }
+.ops-ev-form { display: flex; flex-direction: column; gap: 8px; max-width: 620px; }
+.ops-ev-form input, .ops-ev-form textarea { background: var(--bg); border: 1px solid var(--line2); border-radius: 7px; padding: 6px 8px; width: 100%; }
+.ops-ev-form textarea { resize: vertical; }

@@ -8,22 +8,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
+                             guard_info, read_guard_journal)
+
 SCHEMA = "surebet-host-status/1"
 HISTORY_MAX_BYTES = 256 * 1024
 HISTORY_MAX_SAMPLES = 200
 DISK_FREE_ALERT_MB = 1024.0
 MEM_ALERT_RATIO = 0.90
+PROCESS_SCAN_SEC = 60.0        # smaps_rollup najviac raz za minútu
+PROCESS_MAX_PER_UNIT = 40
+PROCESS_MAX_ROWS = 240
+PROCESS_WALK_MAX = 4000        # strop fallback prechodu /proc
+PROCESS_CANDIDATE_MAX = 200    # strop cgroup.procs na jednotku
+GROWTH_MAX_GAP_SEC = 120.0     # väčšia medzera = žiadny growth (nie prerušenie, nie leak)
+GROWTH_MIN_SEC = 5.0
+MEMORY_GUARD_UNIT = "surebet-server-collection-guard.service"
+MEMORY_APPROVAL_PATH = "/run/surebet-server/live-approved"
+MEMORY_JOURNAL_CHECK_SEC = 300.0   # žurnál guardu sa pýta najviac raz za 5 minút — monitor je unprivileged, nečitateľný žurnál ostáva unknown
+MEMORY_STATUS_SAMPLES = 80        # riadky memory.samples v statusovom súbore (~20 min pri 15 s); plná história ostáva v history.json
 
 _SYSTEMCTL_PROPS = ("MemoryCurrent", "MemoryPeak", "MemoryMax", "CPUUsageNSec",
-                    "NRestarts", "ActiveState", "SubState", "MainPID",
+                    "NRestarts", "ActiveState", "SubState", "MainPID", "ControlGroup",
                     "ActiveEnterTimestamp", "TasksCurrent")
 
 
@@ -50,6 +66,311 @@ def read_loadavg(path: str = "/proc/loadavg") -> list[float]:
         return [float(v) for v in vals]
     except (OSError, ValueError):
         return [0.0, 0.0, 0.0]
+
+
+def _read_lines(path: Path) -> list[str] | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
+def read_psi(proc_root: str = "/proc") -> dict[str, Any]:
+    """PSI avg10 some/full v %; chýbajúce = None (nikdy nie vymyslená nula)."""
+    out: dict[str, Any] = {}
+    for resource in ("cpu", "memory"):
+        vals: dict[str, float] = {}
+        for line in _read_lines(Path(proc_root) / "pressure" / resource) or []:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ("some", "full"):
+                for tok in parts[1:]:
+                    if tok.startswith("avg10="):
+                        try:
+                            v = float(tok[6:])
+                        except ValueError:
+                            continue
+                        if math.isfinite(v) and v >= 0:
+                            vals[parts[0]] = round(v, 2)
+        out[resource] = {"some": vals.get("some"), "full": vals.get("full")} if vals else None
+    return out
+
+
+def read_vmstat(proc_root: str = "/proc") -> tuple[int | None, int | None]:
+    """(pswpin, pswpout) kumulatívne stránky od bootu; chýbajúce = None."""
+    found: dict[str, int] = {}
+    for line in _read_lines(Path(proc_root) / "vmstat") or []:
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in ("pswpin", "pswpout"):
+            try:
+                v = int(parts[1])
+            except ValueError:
+                continue
+            if v >= 0:
+                found[parts[0]] = v
+    return found.get("pswpin"), found.get("pswpout")
+
+
+_UNIT_SAFE = re.compile(r"[A-Za-z0-9_.@-]+\Z")
+_MEMORY_EVENT_KEYS = ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
+
+
+def _cg_rel(control_group: Any, unit: str) -> str | None:
+    """Relatívna cgroup cesta z ControlGroup; neplatná = fallback system.slice/<unit>."""
+    if isinstance(control_group, str) and control_group.strip():
+        rel = control_group.strip().strip("/")
+        if rel and all(seg not in ("", ".", "..") for seg in rel.split("/")):
+            return rel
+    if unit and _UNIT_SAFE.match(unit):
+        return f"system.slice/{unit}"
+    return None
+
+
+def _cgroup_dir(proc_root: str, rel: str) -> Path | None:
+    base = Path("/sys/fs/cgroup") if proc_root == "/proc" else Path(proc_root).parent / "sys/fs/cgroup"
+    try:
+        cand = (base / rel).resolve()
+        if cand.is_relative_to(base.resolve()):
+            return cand
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def read_memory_events(proc_root: str, unit: str, control_group: Any = None) -> dict[str, int] | None:
+    """memory.events danej jednotky; nečitateľné/chýbajúce = None."""
+    rel = _cg_rel(control_group, unit)
+    d = _cgroup_dir(proc_root, rel) if rel else None
+    if d is None:
+        return None
+    out: dict[str, int] = {}
+    for line in _read_lines(d / "memory.events") or []:
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in _MEMORY_EVENT_KEYS:
+            try:
+                v = int(parts[1])
+            except ValueError:
+                continue
+            if v >= 0:
+                out[parts[0]] = v
+    return out or None
+
+
+def _smaps_mb(path: Path) -> tuple[float | None, float | None]:
+    """(Rus, PSS) z smaps_rollup v MB; nečitateľné = (None, None). Číta len súhrn, nie raw mapy."""
+    rss: float | None = None
+    pss: float | None = None
+    for line in _read_lines(path) or []:
+        if line.startswith(("Rss:", "Pss:")):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    kb = int(parts[1])
+                except ValueError:
+                    continue
+                if kb >= 0:
+                    if parts[0] == "Rss:":
+                        rss = round(kb / 1024.0, 1)
+                    else:
+                        pss = round(kb / 1024.0, 1)
+    return rss, pss
+
+
+def _status_rss(path: Path) -> float | None:
+    for line in _read_lines(path) or ():
+        if line.startswith("VmRSS:"):
+            raw = line.split()
+            if len(raw) >= 2 and raw[1].isdigit():
+                return round(int(raw[1]) / 1024.0, 1)
+    return None
+
+
+def _comm(path: Path) -> str:
+    lines = _read_lines(path)
+    name = lines[0].strip()[:64] if lines else ""
+    return name or "unknown"
+
+
+def _cgroup_paths(proc_root: Path, pid: int) -> list[str] | None:
+    lines = _read_lines(proc_root / str(pid) / "cgroup")
+    if lines is None:
+        return None
+    return [p for p in (line.rsplit(":", 1)[-1].strip().rstrip("/") for line in lines) if p]
+
+
+def _pid_matches(paths: list[str] | None, unit: str, rel: str) -> bool:
+    target = "/" + rel
+    return bool(paths and any(p == target or p.startswith(target + "/") for p in paths))
+
+
+def _unit_pids(proc_root: Path, unit: str, rel: str) -> list[int]:
+    d = _cgroup_dir(str(proc_root), rel)
+    if d is not None:
+        lines = _read_lines(d / "cgroup.procs")
+        if lines is not None:
+            pids = []
+            for line in lines[:PROCESS_CANDIDATE_MAX]:
+                try:
+                    pid = int(line.strip())
+                except ValueError:
+                    continue
+                if pid > 0 and _pid_matches(_cgroup_paths(proc_root, pid), unit, rel):
+                    pids.append(pid)
+            return pids
+    # fallback: ohraničený prechod /proc podľa cgroup členstva
+    try:
+        names = sorted(e.name for e in proc_root.iterdir() if e.name.isdigit())
+    except OSError:
+        return []
+    pids = []
+    for name in names[:PROCESS_WALK_MAX]:
+        paths = _cgroup_paths(proc_root, int(name))
+        if paths and _pid_matches(paths, unit, rel):
+            pids.append(int(name))
+    return pids[:PROCESS_CANDIDATE_MAX]
+
+
+def scan_processes(proc_root: str, units: list[str], now: float,
+                   control_groups: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], float | None, bool]:
+    """PID z cgroup.procs queried jednotiek + smaps_rollup; volá collect_once najviac 1×/minútu.
+    Nečitateľný proces = riadok s null hodnotami (permission explicit), nie vynechanie.
+    Tretia hodnota = či bol zoznam orezaný stropmi (unknown/truncated explicit).
+    Bez /proc vracia ([], None, False). Čísla sú snímka, nie dôkaz úniku pamäte."""
+    root = Path(proc_root)
+    if not root.is_dir():
+        return [], None, False
+    rows: list[dict[str, Any]] = []
+    truncated = False
+    for unit in sorted(set(units)):
+        rel = _cg_rel((control_groups or {}).get(unit), unit)
+        if rel is None:
+            continue
+        pids = _unit_pids(root, unit, rel)
+        if len(pids) > PROCESS_MAX_PER_UNIT:
+            truncated = True
+        unit_rows: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for pid in pids:
+            if pid in seen:
+                continue
+            seen.add(pid)
+            rss, pss = _smaps_mb(root / str(pid) / "smaps_rollup")
+            if rss is None:
+                rss = _status_rss(root / str(pid) / "status")
+            if not _pid_matches(_cgroup_paths(root, pid), unit, rel):
+                continue
+            unit_rows.append({"unit": unit, "pid": pid, "name": _comm(root / str(pid) / "comm"),
+                              "rss_mb": rss, "pss_mb": pss})
+        unit_rows.sort(key=lambda r: (r["pss_mb"] is None, -(r["pss_mb"] or 0.0), r["pid"]))
+        if len(unit_rows) > PROCESS_MAX_PER_UNIT:
+            truncated = True
+        rows.extend(unit_rows[:PROCESS_MAX_PER_UNIT])
+    if len(rows) > PROCESS_MAX_ROWS:
+        truncated = True
+    return rows[:PROCESS_MAX_ROWS], float(now), truncated
+
+
+_BOOK_HISTORY = ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK")
+_FIXED_STATE_FILES = (
+    ("match_registry", "identity/match_registry.sqlite3"),
+    ("match_registry_wave2b", "identity/match_registry.wave2b.sqlite3"),
+    ("arb_history", "arb-history/arb_history.sqlite3"),
+    ("collection_quality", "inspector/history/collection-quality.sqlite"),
+) + tuple((b, f"inspector/history/{b}.sqlite") for b in _BOOK_HISTORY)
+
+
+def _contained(base: Path, rel: str) -> Path | None:
+    try:
+        base_r = base.resolve()
+        cand = (base_r / rel).resolve()
+    except (OSError, RuntimeError):
+        return None
+    return cand if cand.is_relative_to(base_r) else None
+
+
+def _db_size(base: Path, rel: str) -> int | None:
+    main = _contained(base, rel)
+    if main is None or not main.is_file():
+        return None
+    try:
+        total = main.stat().st_size
+    except OSError:
+        return None
+    for suffix in ("-wal", "-shm"):
+        side_rel = rel + suffix
+        side = _contained(base, side_rel)
+        if side is None:
+            if os.path.lexists(base / side_rel):   # symlink von = neznáme
+                return None
+            continue
+        if side.is_file():
+            try:
+                total += side.stat().st_size
+            except OSError:
+                return None
+    return total
+
+
+def state_sizes(state_dir: str) -> list[dict[str, Any]]:
+    """Pevné súbory stavu (hlavný + WAL/SHM); žiadny crawl, symlink von z state_dir = null.
+    Riadok wave2b len keď súbor existuje (vedľa generického match_registry)."""
+    base = Path(state_dir) if state_dir else Path("/var/lib/surebet-server")
+    out: list[dict[str, Any]] = []
+    for label, rel in _FIXED_STATE_FILES:
+        if label == "match_registry_wave2b" and not os.path.lexists(base / rel):
+            continue
+        out.append({"label": label, "bytes": _db_size(base, rel)})
+    return out
+
+
+def _num_or_none(v: Any, ndigits: int) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+        return None
+    return round(float(v), ndigits)
+
+
+def _psi_entry(v: Any) -> dict[str, Any] | None:
+    if not isinstance(v, dict):
+        return None
+    out = {"some": _num_or_none(v.get("some"), 2), "full": _num_or_none(v.get("full"), 2)}
+    return out if (out["some"] is not None or out["full"] is not None) else None
+
+
+def _clean_processes(rows: Any) -> tuple[list[dict[str, Any]], bool]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(rows, list):
+        return out, False
+    truncated = len(rows) > PROCESS_MAX_ROWS
+    for r in rows[:PROCESS_MAX_ROWS]:
+        if not isinstance(r, dict):
+            continue
+        pid = r.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            continue
+        out.append({"unit": str(r.get("unit") or ""), "pid": pid,
+                    "name": str(r.get("name") or "unknown")[:64],
+                    "rss_mb": _num_or_none(r.get("rss_mb"), 1), "pss_mb": _num_or_none(r.get("pss_mb"), 1)})
+    return out, truncated
+
+
+def _clean_events(v: Any) -> dict[str, int] | None:
+    if not isinstance(v, dict):
+        return None
+    out = {k: v[k] for k in _MEMORY_EVENT_KEYS
+           if isinstance(v.get(k), int) and not isinstance(v.get(k), bool) and v[k] >= 0}
+    return out or None
+
+
+def _clean_sizes(v: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(v, list):
+        return out
+    for s in v:
+        if not isinstance(s, dict) or not isinstance(s.get("label"), str):
+            continue
+        b = s.get("bytes")
+        out.append({"label": s["label"][:64],
+                    "bytes": b if isinstance(b, int) and not isinstance(b, bool) and b >= 0 else None})
+    return out
 
 
 def statvfs_mb(path: str) -> dict[str, Any]:
@@ -157,8 +478,12 @@ def save_history(path: str, history: dict[str, Any]) -> None:
     samples = history.get("samples") or []
     while len(samples) > HISTORY_MAX_SAMPLES:
         samples.pop(0)
+    extra = {k: history[k] for k in ("swap", "swap_at", "processes", "processes_at",
+                                    "processes_truncated", "sizes", "guard_state",
+                                    "guard_approved", "guard_stop_at", "guard_stop_reason",
+                                    "guard_checked_at") if k in history}
     while True:
-        text = json.dumps({"samples": samples})
+        text = json.dumps({"samples": samples, **extra})
         if len(text.encode()) <= HISTORY_MAX_BYTES or not samples:
             break
         samples.pop(0)
@@ -176,19 +501,32 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
                  history: dict[str, Any], disk_path: str = "/var/lib/surebet-server",
                  meminfo: dict[str, int] | None = None,
                  load: list[float] | None = None,
-                 disk: dict[str, float] | None = None) -> tuple[dict[str, Any], list[str]]:
-    """Čistá funkcia bez I/O — testy dodajú meminfo/load/disk/units ručne."""
+                 disk: dict[str, float] | None = None,
+                 psi: dict[str, Any] | None = None,
+                 swap_counters: tuple[int | None, int | None] | None = None,
+                 memory_events: dict[str, Any] | None = None,
+                 processes: list[dict[str, Any]] | None = None,
+                 processes_at: float | None = None,
+                 processes_truncated: bool = False,
+                 sizes: list[dict[str, Any]] | None = None,
+                 state_dir: str | None = None,
+                 guard: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
+    """Čistá funkcia bez I/O okrem voliteľných čítaní; testy dodajú vstupy ručne.
+    Growth = udržaný rast RSS jedného PID (nie tvrdenie o úniku pamäte)."""
     samples = history.get("samples") or []
     prev = samples[-1] if samples else None
     prev_cpu: dict[str, Any] = prev.get("cpu") if isinstance(prev, dict) else {}
     prev_at = prev.get("at") if isinstance(prev, dict) else None
     prev_restarts: dict[str, Any] = prev.get("restarts") if isinstance(prev, dict) else {}
+    prev_units_mb: dict[str, Any] = prev.get("units_mb") if isinstance(prev, dict) else {}
+    prev_enter: dict[str, Any] = prev.get("enter") if isinstance(prev, dict) else {}
     meminfo = meminfo if meminfo is not None else read_meminfo()
     load = load if load is not None else read_loadavg()
     disk = disk if disk is not None else statvfs_mb(disk_path)
     units: dict[str, Any] = {}
     alerts: list[str] = []
     cpu_count = os.cpu_count() or 1
+    events_in = memory_events if isinstance(memory_events, dict) else {}
     for name, props in sorted(units_raw.items()):
         entry = unit_entry(props, prev_cpu.get(name) if isinstance(prev_cpu, dict) else None,
                            prev_at, now)
@@ -200,10 +538,83 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
         prev_n = prev_restarts.get(name) if isinstance(prev_restarts, dict) else None
         if isinstance(prev_n, int) and entry["restarts"] > prev_n:
             alerts.append(f"{name}: reštartov {prev_n} → {entry['restarts']}")
+        ev = _clean_events(events_in.get(name))
+        if ev is not None:
+            entry["memory_events"] = ev
     if disk.get("error") or disk.get("free_mb") is None:
         alerts.append(f"disk {disk_path}: stav sa nedá zistiť ({disk.get('error') or 'bez údajov'})")
     elif disk["free_mb"] < DISK_FREE_ALERT_MB:          # aj 0 MB = plný disk
         alerts.append(f"disk {disk_path}: voľných {disk['free_mb']:.0f} MB < {DISK_FREE_ALERT_MB:.0f} MB")
+    # ---- memory: PSI, swap delty, procesy (throttle drží posledné), sizes, growth ----
+    psi_now = psi if isinstance(psi, dict) else read_psi()
+    psi_out = {"cpu": _psi_entry(psi_now.get("cpu")), "memory": _psi_entry(psi_now.get("memory"))}
+    in_pages, out_pages = swap_counters if swap_counters is not None else read_vmstat()
+    prev_swap = history.get("swap") if isinstance(history.get("swap"), dict) else {}
+    prev_swap_at = history.get("swap_at")
+    gap_swap = float(now) - float(prev_swap_at) if isinstance(prev_swap_at, (int, float)) and not isinstance(prev_swap_at, bool) else None
+    interval_sec = round(gap_swap, 1) if gap_swap is not None and 0 < gap_swap <= GROWTH_MAX_GAP_SEC else None
+    def _page_delta(cur: Any, old: Any) -> int | None:
+        if not (isinstance(cur, int) and not isinstance(cur, bool) and cur >= 0
+                and isinstance(old, int) and not isinstance(old, bool) and old >= 0):
+            return None
+        return cur - old if cur >= old else None      # reset/reboot = neznáme, nie zápor
+    d_in = _page_delta(in_pages, prev_swap.get("in"))
+    d_out = _page_delta(out_pages, prev_swap.get("out"))
+    def _pages(v: Any) -> int | None:
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    interval_ok = interval_sec is not None and d_in is not None and d_out is not None
+    swap_out_block = {
+        "in_pages": _pages(in_pages),
+        "out_pages": _pages(out_pages),
+        "interval_in_pages": d_in if interval_ok else None,
+        "interval_out_pages": d_out if interval_ok else None,
+        "interval_s": interval_sec if interval_ok else None,
+    }
+    if isinstance(in_pages, int) and isinstance(out_pages, int):
+        history["swap"] = {"in": in_pages, "out": out_pages}
+        history["swap_at"] = float(now)
+    fresh_rows, fresh_trunc = _clean_processes(processes)
+    scanned = isinstance(processes_at, (int, float)) and not isinstance(processes_at, bool)
+    if scanned:
+        history["processes"] = fresh_rows
+        history["processes_at"] = float(processes_at)
+        history["processes_truncated"] = bool(processes_truncated or fresh_trunc)
+    held_rows, held_trunc = _clean_processes(history.get("processes"))
+    proc_rows = fresh_rows if scanned else held_rows
+    proc_truncated = bool(fresh_trunc or processes_truncated) if scanned else bool(
+        history.get("processes_truncated") or held_trunc)
+    proc_at = history.get("processes_at")
+    proc_at_val = float(proc_at) if isinstance(proc_at, (int, float)) and not isinstance(proc_at, bool) else None
+    sizes_now = _clean_sizes(sizes) if sizes is not None else state_sizes(state_dir or disk_path)
+    if sizes_now:
+        history["sizes"] = sizes_now
+    # Opakované zobrazenie poslednej snímky nie je nové meranie pre trend.
+    rss_now = {f"{r['unit']}#{r['pid']}": r["rss_mb"] for r in proc_rows if r["rss_mb"] is not None} if scanned else None
+    trend_series = [s for s in samples if isinstance(s, dict) and isinstance(s.get("rss"), dict)]
+    if scanned:
+        trend_series.append({"at": float(now), "rss": rss_now})
+    growth = _sustained_growth(trend_series)
+    avail_val = _num_or_none(meminfo.get("MemAvailable"), 1) if isinstance(meminfo, dict) else None
+    cur_units_mb = {k: units[k]["memory_mb"] for k in sorted(units)}
+    status_samples = [{"at": float(s["at"]), "available_mb": _num_or_none(s.get("available_mb"), 1),
+                       "units": s.get("units_mb") or {}, "swap_in_pages": s.get("swap_in"),
+                       "swap_out_pages": s.get("swap_out")}
+                      for s in samples
+                      if isinstance(s, dict) and isinstance(s.get("at"), (int, float))]
+    status_samples.append({"at": float(now), "available_mb": avail_val, "units": cur_units_mb,
+                           "swap_in_pages": _pages(in_pages), "swap_out_pages": _pages(out_pages)})
+    status_samples = status_samples[-MEMORY_STATUS_SAMPLES:]
+    guard_in = guard if isinstance(guard, dict) else {}
+    guard_state = str(guard_in.get("state") or history.get("guard_state") or "unknown")
+    guard_approved = guard_in.get("approved") if "approved" in guard_in else history.get("guard_approved")
+    if not isinstance(guard_approved, bool):
+        guard_approved = None
+    guard_stop_at = guard_in.get("last_stop_at") if guard_in.get("last_stop_at") is not None else history.get("guard_stop_at")
+    guard_stop_reason = guard_in.get("last_stop_reason") or history.get("guard_stop_reason")
+    if isinstance(guard_stop_at, (int, float)) and not isinstance(guard_stop_at, bool):
+        history["guard_stop_at"] = float(guard_stop_at)
+    if guard_stop_reason:
+        history["guard_stop_reason"] = str(guard_stop_reason)[:240]
     status = {
         "schema": SCHEMA,
         "at": now,
@@ -217,9 +628,27 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             "disks": [{"path": disk_path, **disk}],
         },
         "units": units,
+        "memory": {
+            "processes": proc_rows,
+            "processes_truncated": proc_truncated,
+            "processes_at": proc_at_val,
+            "growth": growth,
+            "psi": psi_out,
+            "samples": status_samples,
+            "available_mb": avail_val,
+            "swap": swap_out_block,
+            "guard": {"state": guard_state, "approved": guard_approved,
+                      "last_stop_at": guard_stop_at, "last_stop_reason": guard_stop_reason},
+            "events": {k: units[k].get("memory_events") for k in units
+                       if "memory_events" in units[k]},
+            "sizes": sizes_now,
+        },
         "alerts": alerts,
     }
-    sample = {"at": now,
+    sample = {"at": now, "available_mb": avail_val,
+              "units_mb": {k: units[k]["memory_mb"] for k in sorted(units)},
+              "rss": rss_now, "swap_in": _pages(in_pages), "swap_out": _pages(out_pages),
+              "enter": {k: str(units_raw.get(k, {}).get("ActiveEnterTimestamp") or "") for k in units},
               "cpu": {k: (v.get("CPUUsageNSec") if isinstance(v, dict) else None) for k, v in units_raw.items()},
               "restarts": {k: units[k]["restarts"] for k in units}}
     history.setdefault("samples", []).append(sample)
@@ -228,13 +657,47 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
 
 def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str = "surebet-server-",
                  units: list[str] | None = None, disk_path: str = "/var/lib/surebet-server",
-                 runner: Callable[[list[str]], str] | None = None) -> dict[str, Any]:
+                 runner: Callable[[list[str]], str] | None = None,
+                 proc_root: str = "/proc", state_dir: str | None = None,
+                 approval_path: str = MEMORY_APPROVAL_PATH,
+                 journal_runner: Callable[[list[str]], str] | None = None) -> dict[str, Any]:
     history = load_history(history_path)
     names = units if units is not None else (list_units(unit_prefix, runner) or
                                              [unit_prefix + n for n in
                                               ("gateway.service", "scanner.service", "inspector.service")])
     raw = query_units(names, runner)
-    status, _ = build_status(now, raw, history, disk_path=disk_path)
+    last_at = history.get("processes_at")
+    due = not (isinstance(last_at, (int, float)) and not isinstance(last_at, bool)
+               and 0 <= float(now) - float(last_at) < PROCESS_SCAN_SEC)
+    fresh: list[dict[str, Any]] = []
+    fresh_at: float | None = None
+    fresh_trunc = False
+    if due:
+        cgroups = {u: (raw.get(u) or {}).get("ControlGroup") for u in names}
+        fresh, fresh_at, fresh_trunc = scan_processes(proc_root, names, float(now), cgroups)
+    events = {u: read_memory_events(proc_root, u, (raw.get(u) or {}).get("ControlGroup")) for u in names}
+    checked_at = history.get("guard_checked_at")
+    journal_due = not (isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool)
+                       and 0 <= float(now) - float(checked_at) < MEMORY_JOURNAL_CHECK_SEC)
+    stop_at = history.get("guard_stop_at") if isinstance(history.get("guard_stop_at"), (int, float)) else None
+    stop_reason = history.get("guard_stop_reason") if isinstance(history.get("guard_stop_reason"), str) else None
+    if journal_due:
+        found_at, found_reason = read_guard_journal(journal_runner)
+        if found_reason:
+            stop_at, stop_reason = found_at, found_reason
+        history["guard_checked_at"] = float(now)
+    guard = guard_info(raw, approval_path=approval_path,
+                       last_stop_at=stop_at, last_stop_reason=stop_reason)
+    history["guard_state"] = guard["state"]
+    history["guard_approved"] = guard["approved"]
+    status, _ = build_status(now, raw, history, disk_path=disk_path,
+                             meminfo=read_meminfo(str(Path(proc_root) / "meminfo")),
+                             psi=read_psi(proc_root), swap_counters=read_vmstat(proc_root),
+                             memory_events=events,
+                             processes=fresh if fresh_at is not None else None,
+                             processes_at=fresh_at,
+                             processes_truncated=fresh_trunc,
+                             state_dir=state_dir or disk_path, guard=guard)
     save_history(history_path, history)
     p = Path(out_path)
     try:
@@ -255,10 +718,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval", type=float, default=15.0, help="sekundy medzi zápismi (0 = raz)")
     ap.add_argument("--unit-prefix", default="surebet-server-")
     ap.add_argument("--disk-path", default="/var/lib/surebet-server")
+    ap.add_argument("--proc-root", default="/proc")
     a = ap.parse_args(argv)
     interval = max(0.0, a.interval)
     while True:
-        collect_once(time.time(), a.out, a.history, a.unit_prefix, disk_path=a.disk_path)
+        collect_once(time.time(), a.out, a.history, a.unit_prefix, disk_path=a.disk_path,
+                     proc_root=a.proc_root)
         if interval <= 0:
             break
         time.sleep(interval)

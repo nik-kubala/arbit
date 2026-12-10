@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+"""surebet-ro config export: sanitized JSON view of /etc/surebet-server for the read-only account.
+
+Runs as root (owner of the 0600 env files) in a sandbox without capabilities or network that may write only to
+/var/lib/surebet-ro. Secret-named keys are reported as {"set": true|false} only; every other value passes the
+shared redaction. Output: /var/lib/surebet-ro/export/config.json (atomic replace, mode 0640 root:surebet-ro).
+"""
+from __future__ import annotations
+
+import grp
+import json
+import os
+import pwd
+import re
+import stat
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/surebet-ro")
+from rolib import redact, secret_key  # noqa: E402
+
+SRC = "/etc/surebet-server"
+OUT_DIR = "/var/lib/surebet-ro/export"
+OUT = OUT_DIR + "/config.json"
+ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+OPAQUE = re.compile(r"^[A-Za-z0-9+/_=.-]{32,}$")
+
+
+def unquote(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+
+def clean_value(key: str, value: str):
+    if secret_key(key):
+        return {"set": bool(value)}
+    if OPAQUE.match(value) and not re.search(r"[/.]", value[:1]):
+        return {"redacted": "opaque-token-like value", "length": len(value)}
+    return redact(value)
+
+
+def clean_json(obj, key: str = ""):
+    if isinstance(obj, dict):
+        return {k: ({"set": bool(v)} if secret_key(k) and not isinstance(v, (dict, list)) else clean_json(v, k))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [clean_json(v, key) for v in obj]
+    if isinstance(obj, str):
+        return clean_value(key, obj)
+    return obj
+
+
+def describe(path: str) -> dict:
+    st = os.lstat(path)
+    try:
+        owner = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        owner = str(st.st_uid)
+    try:
+        group = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        group = str(st.st_gid)
+    info = {"mode": stat.filemode(st.st_mode), "owner": f"{owner}:{group}", "size": st.st_size,
+            "mtime": st.st_mtime}
+    if not stat.S_ISREG(st.st_mode):
+        info["skipped"] = "not a regular file"
+        return info
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text = fh.read(1 << 20)
+    if path.endswith(".json"):
+        try:
+            info["json"] = clean_json(json.loads(text))
+            return info
+        except ValueError:
+            pass
+    entries, other = [], []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = ENV_LINE.match(line)
+        if m:
+            entries.append({"line": n, "key": m.group(1), "value": clean_value(m.group(1), unquote(m.group(2)))})
+        else:
+            other.append({"line": n, "text": redact(line)[:2000]})
+    if entries:
+        info["env"] = entries
+    if other:
+        info["lines"] = other
+    return info
+
+
+def main() -> int:
+    files = {}
+    for name in sorted(os.listdir(SRC)):
+        files[name] = describe(os.path.join(SRC, name))
+    doc = {"generated_at": time.time(), "source": SRC,
+           "policy": "secret-named keys are shown as set/unset only; other values pass pattern redaction",
+           "files": files}
+    os.makedirs(OUT_DIR, exist_ok=True)
+    tmp = OUT + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(tmp, 0o640)          # group surebet-ro comes from the unit's Group= (no CAP_CHOWN needed)
+    os.replace(tmp, OUT)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

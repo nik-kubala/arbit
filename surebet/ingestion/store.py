@@ -142,6 +142,7 @@ class SourceView:
     seq: int
     deadline: float | None = None   # dokedy je zdroj použiteľný bez ďalšej dávky (prijatie + health.ttl)
     fixture_tokens: dict[str, tuple[str, int, int]] | None = None
+    batch_at: float | None = None   # čas producenta; na rozdiel od received sa neorezáva hodinami čitateľa
 
 
 class OddsStore:
@@ -483,7 +484,8 @@ class OddsStore:
                     tuple(src.rejects), src.epoch, src.seq,
                     src.received + src.health.ttl if src.received else None,
                     {fid: self._token(src, entry) for fid, entry in src.entries.items()}
-                    if fixtures and self._identity is not None and usable else None))
+                    if fixtures and self._identity is not None and usable else None,
+                    src.at if src.received else None))
             return out
 
     def needs_snapshot(self, bookmaker: str, source: str) -> bool:

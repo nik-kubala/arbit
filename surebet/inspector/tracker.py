@@ -378,8 +378,11 @@ class Tracker:
                 continue
             if (o.semantics, o.type_id, o.name) != (m.semantics, m.type_id, m.name):
                 # iný význam pod tým istým ID = iný trh; kurzy sa neporovnávajú (nie je to pohyb ceny)
-                for sid in [k for k in tr.moves if k[0] == m.id]:
-                    del tr.moves[sid]
+                tr.mstat.pop(m.id, None)
+                for selection in o.selections:
+                    key = (m.id, selection.id)
+                    tr.moves.pop(key, None)
+                    tr.sseen.pop(key, None)
                 tr.mseen[m.id] = m.observed_at or t
                 if advancing:
                     confirmed += sum(s.offered for s in m.selections)
@@ -399,6 +402,11 @@ class Tracker:
             if mid not in seen:
                 tr.gone[mid] = (o, t)
                 tr.mseen.pop(mid, None)
+                tr.mstat.pop(mid, None)
+                for selection in o.selections:
+                    key = (mid, selection.id)
+                    tr.moves.pop(key, None)
+                    tr.sseen.pop(key, None)
                 emit("market_removed", o, msg=f"{len(o.selections)} výberov")
         while len(tr.gone) > GONE_MAX:
             tr.gone.pop(next(iter(tr.gone)))
@@ -448,6 +456,8 @@ class Tracker:
         for sid, p in os_.items():
             if sid not in seen:
                 tr.sgone[(m.id, sid)] = (p, t)
+                tr.moves.pop((m.id, sid), None)
+                tr.sseen.pop((m.id, sid), None)
                 emit("sel_removed", m, p, o=p.price)
         while len(tr.sgone) > GONE_MAX:
             tr.sgone.pop(next(iter(tr.sgone)))

@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
+from . import am01
 from .adapter import Adapter, BookmakerInfo
 from .contract import CLOCK_AHEAD_SEC, SNAPSHOT, Batch, ContractError, Health, from_json, iter_json, to_json
 from .refresh import (RefreshRequest, RefreshResult, STATUS_ERROR, STATUS_SOURCE_UNAVAILABLE,
@@ -313,7 +314,23 @@ class RemoteAdapter(Adapter):
 
     def _batch(self, base: str, name: str, params: dict) -> Batch:
         if self._http is requests or isinstance(self._http, requests.Session):
-            b, _ = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout)
+            trace = am01.active(self.info.bookmaker, name)
+            if trace:
+                start = time.time()
+                am01.emit('begin', params['epoch'], None if params['after'] == '' else params['after'],
+                          None, start=start)
+            try:
+                b, size = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout)
+            except Exception as exc:
+                if trace:
+                    error = ('timeout' if isinstance(exc, requests.Timeout) else
+                             'transport' if isinstance(exc, requests.RequestException) else
+                             'decode' if isinstance(exc, (ValueError, ContractError)) else 'other')
+                    am01.emit('read', params['epoch'], None, None, start=start, end=time.time(), error=error)
+                raise
+            if trace:
+                am01.emit('read', b.epoch, b.seq, b.at, start=start, end=time.time(), after=b.after,
+                          size=size, ttl=b.health.ttl, usable=b.health.usable)
             return b
         return from_json(self._get(base, PREFIX + "changes", **params))
 

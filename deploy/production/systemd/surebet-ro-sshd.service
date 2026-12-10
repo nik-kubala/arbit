@@ -1,0 +1,52 @@
+[Unit]
+Description=surebet-ro read-only SSH endpoint (Tailscale 100.88.165.59:2222)
+Documentation=file:/usr/local/share/doc/surebet-ro/README.md
+After=network-online.target tailscaled.service surebet-ro-nft.service
+Wants=network-online.target
+Requires=surebet-ro-nft.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /run/sshd
+ExecStartPre=/usr/sbin/sshd -t -f /etc/surebet-ro/sshd_config
+ExecStart=/usr/sbin/sshd -D -e -f /etc/surebet-ro/sshd_config
+# The listen address belongs to tailscale0, which may appear after boot: keep retrying.
+Restart=always
+RestartSec=10
+# Stopping/restarting this unit also ends every open read-only session (used for revocation).
+KillMode=control-group
+
+# Sandbox shared by sshd and every session process of the read-only account.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_KILL
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TemporaryFileSystem=/var/lib:ro
+BindReadOnlyPaths=/var/lib/surebet-ro
+InaccessiblePaths=-/etc/surebet-server -/etc/pve -/var/log -/var/backups -/var/spool -/var/mail -/var/cache -/root -/run/tailscale -/run/user
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=100.64.0.0/10 fd7a:115c:a1e0::/48 localhost
+TasksMax=64
+MemoryMax=1G
+CPUQuota=150%
+CPUWeight=20
+IOWeight=20
+
+[Install]
+WantedBy=multi-user.target

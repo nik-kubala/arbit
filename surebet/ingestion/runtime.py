@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ..bookmaker_config import load_bookmaker_config
 from .. import providers as _providers   # legacy UNMAPPED počítadlá do ingest_status.json (WP3.4/K6)
-from . import bridge, coverage, locks, registry
+from . import am01, bridge, coverage, locks, registry
 from .adapter import Adapter
 from .refresh import (
     RefreshCoordinator,
@@ -26,7 +26,7 @@ from .refresh import (
     STATUS_REFRESHED,
     call_adapter_refresh,
 )
-from .store import OddsStore
+from .store import APPLIED, OddsStore
 
 log = logging.getLogger("surebet.ingestion")
 STATUS_FILE = Path("ingest_status.json")    # stav zberu, pokrytie a dôvody vyradenia – číta panel a `status`
@@ -67,6 +67,9 @@ class Runner:
                     stream = getattr(self.adapter, "stream", None)
                     for b in (stream() if stream else self.adapter.collect()):
                         res = self.store.apply(b)   # vzdialený adaptér dávky vydáva priebežne, ako prúdy dorazia
+                        if am01.active(b.bookmaker, b.source):
+                            am01.emit('apply', b.epoch, b.seq, b.at, end=time.time(), accepted=res.status == APPLIED,
+                                      status=res.status, usable=b.health.usable, state=am01.state(b.health.state))
                         if res.resync:
                             log.warning("%s/%s: %s (%s) – žiadam snapshot", b.bookmaker, b.source, res.status,
                                         res.detail)

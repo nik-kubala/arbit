@@ -1,0 +1,19 @@
+[Unit]
+Description=Surebet stráž zdrojov a schválenia zberu
+PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+
+[Service]
+Type=notify
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.server.collection_guard
+ExecStopPost=/usr/bin/rm -f /run/surebet-server/live-approved
+TimeoutStartSec=10s
+WatchdogSec=15s
+Restart=no
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/surebet-server
+PrivateDevices=yes
+MemorySwapMax=0

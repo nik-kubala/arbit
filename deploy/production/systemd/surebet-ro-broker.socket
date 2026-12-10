@@ -1,0 +1,16 @@
+[Unit]
+Description=surebet-ro read-only data broker socket
+Documentation=file:/usr/local/share/doc/surebet-ro/README.md
+
+[Socket]
+ListenStream=/run/surebet-ro/broker.sock
+SocketUser=root
+SocketGroup=surebet-ro
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

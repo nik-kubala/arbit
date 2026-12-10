@@ -192,6 +192,83 @@ def test_changes_and_lifecycle() -> None:
     assert "market_redefined" in k and "price_up" not in k, k
 
 
+def test_removed_odds_do_not_keep_previous_state() -> None:
+    clock = _Clock()
+    dev = DevSource(clock)
+    hub, ep = _hub(clock, dev)
+    initial = _x12(2.0, 3.0, 4.0)
+    repriced = _x12(2.2, 3.0, 4.0)
+
+    def publish(*markets):
+        clock.t += 1
+        dev.publish("BookA", "prematch", [_fx("a1", markets, clock())])
+        hub.poll(ep)
+        return hub.event("BookA", "prematch", "a1")["markets"]
+
+    publish(initial)
+    assert publish(repriced)[0]["selections"][0]["move"][:2] == [2.0, 2.2]
+    publish(replace(repriced, selections=repriced.selections[1:]))
+    assert publish(repriced)[0]["selections"][0]["move"] is None
+    publish(replace(repriced, status=SUSPENDED))
+    reopened = publish(initial)[0]
+    assert reopened["status_change"]["from"] == "suspended"
+    assert reopened["selections"][0]["move"][:2] == [2.2, 2.0]
+    publish()
+    returned = publish(repriced)[0]
+    assert returned["status_change"] is None and returned["selections"][0]["move"] is None
+    assert {"sel_removed", "market_removed", "price_up", "price_down"} <= set(_kinds(hub))
+
+
+def test_long_pull_outage_reclaims_only_stale_prematch() -> None:
+    clock = _Clock()
+    dev = DevSource(clock)
+    healthy = DevSource(clock)
+    healthy_ep = Endpoint("http://healthy.test", "test")
+    ep = Endpoint(DEV, "test")
+    http = _HTTP({DEV: dev, healthy_ep.url: healthy})
+    hub = _mkhub([ep, healthy_ep], {}, clock=clock, http=http)
+
+    def publish(dev, book, source, fid, price):
+        dev.publish(book, source, [_fx(fid, [_x12(price, 3.0, 4.0)], clock(), live=source == "live")])
+
+    publish(dev, "BookA", "prematch", "a1", 2.0)
+    publish(dev, "BookB", "live", "b1", 2.0)
+    publish(dev, "BookB", "prematch-cdp", "b2", 2.0)
+    publish(healthy, "BookC", "prematch", "c1", 2.0)
+    hub.poll(ep)
+    hub.poll(healthy_ep)
+    clock.t += 1
+    publish(dev, "BookA", "prematch", "a1", 2.2)
+    hub.poll(ep)
+    del http.devs[DEV]
+    hub.poll(ep)
+    clock.t += 60
+    hub._expire_pull()
+    assert hub.event("BookA", "prematch", "a1") is not None
+    assert not hub.export("BookA", False, clock())[0]
+
+    clock.t += 3601
+    publish(healthy, "BookC", "prematch", "c1", 2.2)
+    hub.poll(healthy_ep)
+    hub._expire_pull()
+    assert hub.event("BookA", "prematch", "a1") is None
+    assert {"price_up", "src_forgotten"} <= set(_kinds(hub))
+    assert hub.event("BookB", "live", "b1") is not None
+    assert hub.event("BookB", "prematch-cdp", "b2") is None
+    assert hub.export("BookC", False, clock())[0]
+
+    # Obnovený export má tú istú epochu: bez novej celej snímky by krátka delta zápas nevrátila.
+    http.devs[DEV] = dev
+    hub.poll(ep)
+    assert hub.event("BookA", "prematch", "a1") is not None
+    assert hub.event("BookB", "prematch-cdp", "b2") is not None
+    assert _kinds(hub)[-1] == "src_snapshot"
+    publish(dev, "BookA", "prematch", "a1", 2.4)
+    hub.poll(ep)
+    (ev,) = hub.export("BookA", False, clock())[0]
+    assert ev.markets["h2h"]["home"][0].price == 2.4
+
+
 def test_restart_and_gap() -> None:
     clock = _Clock()
     dev = DevSource(clock)
@@ -1454,6 +1531,8 @@ def run() -> None:
     try:
         test_books_discovery()
         test_changes_and_lifecycle()
+        test_removed_odds_do_not_keep_previous_state()
+        test_long_pull_outage_reclaims_only_stale_prematch()
         test_restart_and_gap()
         test_history()
         test_history_storage()

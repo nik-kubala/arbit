@@ -23,6 +23,7 @@ import itertools
 import math
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Mapping
 
 from ..identity import SquadClass, UNKNOWN
@@ -412,6 +413,14 @@ def batch_problems(b: Batch) -> list[str]:
     return out
 
 
+_REPEATED_TEXT = frozenset(("name", "type_id", "status", "note", "transport", "role",
+                            "family", "period", "scope", "unit", "side"))
+
+
+@lru_cache(maxsize=4096)
+def _shared_text(value: str) -> str:
+    return value
+
 # ------------------------------------------------------------------ JSON (prenos medzi procesmi a strojmi)
 
 def _sem_out(s: Semantics | None) -> dict | None:
@@ -488,7 +497,8 @@ def _pick(cls, data: Mapping, **override):
         raise ContractError(f"{cls.__name__}: očakávaný objekt")
     names = cls.__dataclass_fields__
     try:
-        return cls(**{k: v for k, v in data.items() if k in names and k not in override}, **override)
+        return cls(**{k: _shared_text(v) if k in _REPEATED_TEXT and type(v) is str and len(v) <= 96 else v
+                     for k, v in data.items() if k in names and k not in override}, **override)
     except TypeError as e:
         raise ContractError(f"{cls.__name__}: {e}") from None
 

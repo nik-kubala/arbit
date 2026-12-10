@@ -1,0 +1,14 @@
+[Unit]
+Description=surebet-ro outbound network policy (nft table inet surebet_ro)
+Documentation=file:/usr/local/share/doc/surebet-ro/README.md
+After=nftables.service
+Before=surebet-ro-sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/surebet-ro/nft.conf
+ExecStop=/usr/sbin/nft delete table inet surebet_ro
+
+[Install]
+WantedBy=multi-user.target

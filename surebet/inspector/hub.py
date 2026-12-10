@@ -50,6 +50,7 @@ POLL_SEC = 1.0                  # zdroj bez zmien
 FAST_SEC = 0.2                  # krátko po dávke so zmenami (lokálne, stávkovku to nezaťaží)
 FAST_HOLD_SEC = 5.0             # ako dlho po poslednej zmene sa číta rýchlo (živý zdroj mení kurzy priebežne)
 PUSH_ROOM_SEC = 10.0            # push: spätný tlak histórie čaká kratšie než timeout publishera (30 s)
+PULL_FORGET_SEC = 3600          # krátky výpadok zachová diagnostiku; TTL použiteľnosti sa nemení
 NEW_SEC = 120.0                 # „Nové“ trvá dve minúty od pozorovania (posiela sa čas, odpočet robí prehliadač)
 TRANSPORT_KINDS = {"src_snapshot", "src_resync", "src_gap", "src_error", "src_unreachable", "src_reachable",
                    "src_usable", "src_unusable", "src_forgotten"}
@@ -400,6 +401,7 @@ class Hub:
 
     def _maintain(self) -> None:
         while not self._stop.wait(30):
+            self._expire_pull()
             for ln in self.lanes():
                 ln.tracker.prune()
             if self.fleet is not None:
@@ -407,6 +409,37 @@ class Hub:
                     self.fleet.maintain()
                 except Exception:  # noqa: BLE001 – údržba nesmie zastaviť čistenie histórie
                     log.exception("údržba producentov zlyhala")
+
+    def _expire_pull(self) -> None:
+        now = self._clock()
+        for ep in self.endpoints:
+            for pair in tuple(ep.cursor):
+                if pair[1] not in ("prematch", "prematch-cdp") or (ep.reachable and pair in ep.listed):
+                    continue
+                lock = self._pull_lock(ep, pair)
+                if not lock.acquire(blocking=False):
+                    continue                              # počas sieťového čítania počkáme na ďalšiu údržbu
+                try:
+                    if ep.reachable and pair in ep.listed:
+                        continue
+                    ln = self.lane(pair[0], create=False)
+                    if ln is None or now - ln.last_at.get(pair[1], now) < PULL_FORGET_SEC:
+                        continue
+                    with ln.tracker.lock:
+                        view = next((v for v in ln.store.sources(pair[0], now, fixtures=False)
+                                     if v.source == pair[1]), None)
+                        if view is None or view.usable:
+                            continue
+                        # Uchovaj aj nedostupné LIVE zápasy: môžu vetovať zápas z iného prúdu.
+                        if any(tr.fx.live for (_, source, _), tr in ln.tracker.tracks.items() if source == pair[1]):
+                            continue
+                        self.forget(*pair, f"PREMATCH export bez dát najmenej {PULL_FORGET_SEC} s")
+                    ep.cursor.pop(pair, None)            # aj tá istá epocha musí začať plnou snímkou
+                    with ln.rlock:
+                        ln.memo.clear()
+                        ln.static.clear()
+                finally:
+                    lock.release()
 
     def _session(self):
         if self._http is not None:
@@ -555,7 +588,7 @@ class Hub:
         nesmú čítať ten istý kurzor súčasne, inak starší delta apply vytvorí GAP alebo kurzor
         vráti dozadu (pozri baseline-review #3)."""
         with self._pull_lock(ep, pair):
-            return bool(self._pull_locked(ep, pair))
+            return pair in ep.listed and bool(self._pull_locked(ep, pair))
 
     def _pull_locked(self, ep: Endpoint, pair: tuple[str, str]) -> bool:
         epoch, after = ep.cursor.get(pair) or (None, None)

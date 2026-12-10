@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from ..models import Event, Quote
+from . import am01
 from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, is_srl_fixture,
                        market_confirmed_at, market_min_multiple, selection_min_multiple)
 from .semantics import engine_market
@@ -252,8 +253,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     return ev
 
 
-def _chosen(store: OddsStore, bookmaker: str, now: float,
-            rep: Report | None = None) -> dict[str, tuple[Fixture, str, float | None, tuple[str, int, int] | None]]:
+def _chosen(views, rep: Report | None = None) -> dict[str, tuple[Fixture, str, float | None, tuple[str, int, int] | None]]:
     """Jeden stav na zápas -> (zápas, zdroj, dokedy zdroj platí, token spojitosti): ak ho nesie viac
     použiteľných zdrojov, vyhrá LIVE a potom novšie potvrdenie.
 
@@ -261,7 +261,7 @@ def _chosen(store: OddsStore, bookmaker: str, now: float,
     (medzera, ticho), prematch stav toho istého zápasu sa neoživí – vykáže sa `live_elsewhere`."""
     chosen: dict[str, tuple[Fixture, str, float | None, tuple[str, int, int] | None]] = {}
     gone_live: set[str] = set()
-    for v in store.sources(bookmaker, now):
+    for v in views:
         if rep is not None:
             rep.sources.append({"source": v.source, "usable": v.usable, "state": v.state, "reasons": list(v.reasons),
                                 "age": None if v.age is None else round(v.age, 1), "fixtures": len(v.fixtures)})
@@ -296,7 +296,8 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
     events = []
     old, memo = _STATIC.get((bookmaker, live), {}), {}
     cache = old, memo
-    for fx, source, deadline, token in _chosen(store, bookmaker, now, rep).values():
+    views = store.sources(bookmaker, now)
+    for fx, source, deadline, token in _chosen(views, rep).values():
         if fx.live != live:
             continue
         rep.fixtures += 1
@@ -309,12 +310,18 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
             events.append(ev)
     _STATIC[(bookmaker, live)] = memo      # zaniknuté zápasy z pamäte vypadnú samy
     rep.events = len(events)
+    if not live and am01.active(bookmaker, 'prematch'):
+        v = next((v for v in views if v.source == 'prematch'), None)
+        am01.emit('export', v.epoch if v else None, v.seq if v else None, v.batch_at if v else None,
+                  check=now, deadline=v.deadline if v else None, usable=bool(v and v.usable),
+                  state=am01.state(v.state) if v else 'missing', fixtures=len(v.fixtures) if v else 0,
+                  events=rep.events)
     return events, rep
 
 
 def one(store: OddsStore, bookmaker: str, fixture_id: str, live: bool, now: float) -> Event | None:
     """Aktuálny stav jedného zápasu pre scanner (po Adapter.refresh pred odoslaním upozornenia)."""
-    fx, source, deadline, token = _chosen(store, bookmaker, now).get(fixture_id) or (None, "", None, None)
+    fx, source, deadline, token = _chosen(store.sources(bookmaker, now)).get(fixture_id) or (None, "", None, None)
     if fx is None or fx.live != live:       # prematch zápas medzitým prešiel do LIVE = prematch kurzy neplatia
         return None
     return _event(fx, source, bookmaker, now, Report(bookmaker, live, now), deadline=deadline, token=token)
@@ -327,7 +334,7 @@ def describe(fx: Fixture, now: float) -> tuple[str | None, list[tuple[Market, st
 
 def explain(store: OddsStore, bookmaker: str, fixture_id: str, now: float) -> dict | None:
     """Prečo sa zápas / jeho trhy (ne)dostali do arbitráže – na ladenie jedného prípadu."""
-    hit = _chosen(store, bookmaker, now).get(fixture_id)
+    hit = _chosen(store.sources(bookmaker, now)).get(fixture_id)
     if hit is None:
         return None
     fx, source, _deadline, _token = hit

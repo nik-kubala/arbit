@@ -1,0 +1,37 @@
+[Unit]
+Description=Surebet Tipsport LIVE receiver 127.0.0.1:8765 (rozšírenie profilu tipsport-live)
+PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/surebet-server/tipsport-receiver.env
+EnvironmentFile=/etc/surebet-server/extensions.env
+WorkingDirectory=/var/lib/surebet-server/receivers/tipsport
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.tipsport_feed.receiver --host 127.0.0.1 --port 8765 --extension-id ${TIPSPORT_EXT_ID} --status-every 60
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait http http://127.0.0.1:8765/status 30
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/surebet-server/receivers/tipsport /var/lib/surebet-server/locks
+MemorySwapMax=0
+CPUWeight=20
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+[Install]
+WantedBy=surebet-server.target

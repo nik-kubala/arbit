@@ -26,6 +26,7 @@ from ..review_queue import ReviewQueue, register_review_routes
 from .arb import ArbSearch
 from .arb_history import ArbHistory
 from .archive_writer import ArchiveWriter
+from .collection_routes import register_collection_routes
 from .outages import OutageMonitor, register_outage_routes
 from .overlap_export import OverlapProducer, register_overlap_route
 from .revalidator import ArbRevalidator
@@ -180,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="viaže metriky --ops-file na konkrétny kurzový export; dá sa opakovať")
     ap.add_argument("--host-status", default=None, metavar="SÚBOR",
                     help="súbor host monitora (schéma surebet-host-status/1)")
+    ap.add_argument("--collection-socket", default=os.environ.get("SUREBET_COLLECTION_SOCKET"),
+                    metavar="SOCKET", help="root broker produkčného ovládania PREMATCH (predvolene vypnutý)")
     ap.add_argument("--ingest-host", default="127.0.0.1",
                     help="adresa príjmu; mimo 127.0.0.1 len s --tls-cert/--tls-key (odporúčané: SSH tunel)")
     ap.add_argument("--ingest-port", type=int, default=8791)
@@ -237,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     register_review_routes(routes, review_q, registry_path=config.MATCH_STORE_FILE)
     register_proxy_routes(routes, proxy_store)
     register_outage_routes(routes, outage_mon)
+    if a.collection_socket:
+        register_collection_routes(routes, a.collection_socket, hub.ops_view)
     server = make_server(hub, arb, a.host, a.port, routes=routes)
     ingest = None
     if not a.no_ingest:

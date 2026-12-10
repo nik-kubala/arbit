@@ -1,0 +1,16 @@
+{
+  "_keys": [
+    "schema",
+    "bookmakers"
+  ],
+  "bookmakers_type": "dict",
+  "bookmakers_keys": [
+    "fortuna",
+    "nike",
+    "tipos",
+    "stake",
+    "synottip",
+    "tipsport"
+  ],
+  "schema": "surebet-bookmakers-config/1"
+}

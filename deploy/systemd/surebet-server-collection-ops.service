@@ -1,0 +1,21 @@
+[Unit]
+Description=Surebet PREMATCH administrácia (pevné povolené akcie)
+Requires=surebet-server-collection-ops.socket
+After=surebet-server-collection-ops.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.server.collection_ops
+StateDirectory=surebet-server/collection-ops
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

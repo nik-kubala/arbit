@@ -506,7 +506,10 @@ async function loadOps() {
   if (S.route.view !== "ops") return;
   try {
     const d = await api("/api/ops");
+    S.opsData = d;
+    wireOpsControls();
     renderOpsBody(d);
+    loadCollection();
   } catch (e) {
     const el = $("#opsbody"); if (el) el.innerHTML = `<div class="banner bad">Prevádzku sa nepodarilo načítať: ${esc(e.message)}</div>`;
   }
@@ -587,7 +590,330 @@ function renderOpsBody(d) {
     ${freshLine}
     <table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div>
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
-    <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>`;
+    <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>
+    ${collHtml(d)}
+    ${memCardHtml(d.host && d.host.host && d.host.host.memory)}`;
+  wireOpsControls();
+}
+
+/* Ovládanie zberu (/api/collection) + podrobné merania pamäte hosta.
+   Token ostáva len v pamäti stránky (opsToken) – nikdy cookie/localStorage/URL.
+   GET ({guard,sources,audit}) je samostatný Bearer dotaz; POST nesie presné
+   kľúče {action,confirm:true} (+source len start/stop/review, +incident/evidence
+   len review) a hlavičku X-Surebet-Operator: 1. Úspech = HTTP 200 {ok,message};
+   stav sa po akcii vždy znovu načíta, nikdy optimisticky. */
+let opsToken = "";
+let opsDraft = "";
+const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport"];
+const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK" };
+const OPS = { data: null, err: null, errStatus: null, fetchedAt: 0, inflight: false, pending: null, confirmKey: null, reviewFor: null, evidence: {}, incident: {}, msg: "", ok: true };
+const opsNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+function opsTime(v) {
+  if (v == null || v === "") return "–";
+  if (typeof v === "number" && Number.isFinite(v)) return fmtFull(v);
+  const t = Date.parse(String(v));
+  return Number.isNaN(t) ? esc(v) : fmtFull(t / 1000);
+}
+const opsAgo = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? agoEl(v, "") : esc(opsTime(v)));
+function opsActionLabel(act, src) {
+  return { start_all: "Spustenie všetkých zdrojov", stop_all: "Zastavenie všetkých zdrojov",
+    approve_guard: "Schválenie guardu", start: `Spustenie zdroja ${src || ""}`,
+    stop: `Zastavenie zdroja ${src || ""}`, review: `Review zdroja ${src || ""}` }[act] || act;
+}
+function opsAllowed(act) {
+  if (!OPS.data) return false;
+  if (Array.isArray(OPS.data.allowed_actions)) return OPS.data.allowed_actions.includes(act);
+  return true; // server zatiaľ allowed_actions neposiela – akcie odvodíme z kontraktu/stavu
+}
+function opsStaleText() {
+  if (!OPS.data) return "";
+  const age = Math.max(0, Math.round(now() - OPS.fetchedAt));
+  return age > 20 ? ` <span class="warn">Údaje môžu byť zastarané (posledný úspešný dotaz pred ${age} s).</span>` : "";
+}
+function opsConfirmHtml() {
+  const c = OPS.confirmKey;
+  if (!c) return "";
+  const texts = {
+    approve_guard: "Schváliť collection guard? Toto je samostatné povolenie — samo nespustí zber (štart je osobitná akcia).",
+    start_all: "Naozaj spustiť všetky zdroje zberu?", stop_all: "Naozaj zastaviť všetky zdroje zberu?",
+    start: `Naozaj spustiť zdroj ${c.source}?`, stop: `Naozaj zastaviť zdroj ${c.source}?`,
+    review: `Odoslať review pre ${c.source}? Zaznamená sa len dokumentovaný dôkaz + incident do auditu — marker sa neodstráni a site sa nereštartuje.`,
+  };
+  const dis = OPS.pending ? " disabled" : "";
+  return `<div class="banner warn" style="margin-top:8px" role="alertdialog"><div><b>${esc(opsActionLabel(c.action, c.source))}:</b> ${esc(texts[c.action] || "Potvrdiť akciu?")}</div><div class="ops-glob"><button class="btn danger" type="button" data-opsconfirm${dis}>Potvrdiť</button><button class="btn" type="button" data-opscancel${dis}>Zrušiť</button></div></div>`;
+}
+function collHtml(d) {
+  const stale = opsStaleText();
+  const form = `<form id="opsauth" autocomplete="off"><div class="field"><label for="opstok">Operátorské heslo</label>
+    <div class="ops-auth-row"><input id="opstok" type="password" autocomplete="new-password" value="${esc(opsDraft)}" placeholder="vlož heslo a potvrď" aria-describedby="opsauth-note">
+    <button class="btn primary" type="submit" data-opssubmit>Načítať stav zberu</button></div></div>
+    <p class="note" id="opsauth-note">Heslo ostáva len v pamäti tejto stránky – neukladá sa do cookie, localStorage ani URL a po obnovení stránky ho treba vložiť znova. GET nič nespúšťa ani nezastavuje.</p></form>`;
+  let body = "";
+  if (OPS.errStatus === 404) {
+    body = `<div class="banner warn">Endpoint <span class="mono">/api/collection</span> nie je na tomto serveri dostupný (HTTP 404) – ovládanie zberu nie je zapnuté, žiadne akcie sa neponúkajú.${stale}</div>`;
+  } else if (OPS.errStatus === 401) {
+    body = `<div class="banner bad">Neautorizované (HTTP 401) – zadaj správne operátorské heslo a klikni znova.${stale}</div>${form}`;
+  } else if (OPS.errStatus === 403) {
+    body = `<div class="banner bad">Prístup zamietnutý (HTTP 403).${stale}</div>${form}`;
+  } else if (OPS.data) {
+    const g = OPS.data.guard && typeof OPS.data.guard === "object" ? OPS.data.guard : {};
+    const guardReady = g.state === "active" && g.approved === true;
+    const srcs = OPS.data.sources && typeof OPS.data.sources === "object" ? OPS.data.sources : {};
+    const keys = [...OPS_SOURCES.filter((k) => srcs[k]), ...Object.keys(srcs).filter((k) => !OPS_SOURCES.includes(k))];
+    const dis = OPS.pending ? " disabled" : "";
+    const rows = keys.map((src) => {
+      const s = srcs[src] && typeof srcs[src] === "object" ? srcs[src] : {};
+      const h = s.health && typeof s.health === "object" ? s.health : {};
+      const r = s.restriction && typeof s.restriction === "object" ? s.restriction : null;
+      const restr = !r ? '<span class="dim">—</span>'
+        : `<b>${esc(r.state || "obmedzenie")}</b>${r.reason ? ` · ${esc(r.reason)}` : ""}`
+          + `<div class="dim">${r.since != null ? `od ${esc(opsTime(r.since))}` : ""}${r.until != null ? ` · do ${esc(opsTime(r.until))}` : ""}${r.by ? ` · ${esc(r.by)}` : ""}${r.incident ? ` · incident ${esc(r.incident)}` : ""}${r.recovery === "review" ? " · vyžaduje preskúmanie" : ""}</div>`;
+      const canReview = !!(r && r.recovery === "review");
+      let review = "";
+      if (OPS.reviewFor === src) {
+        const ev = OPS.evidence[src] || "";
+        review = `<div style="margin-top:8px"><div class="ops-ev-form">`
+          + `<label class="field">Incident (viazané na obmedzenie)<input type="text" data-opsincident="${esc(src)}" maxlength="200" placeholder="incident z obmedzenia"></label>`
+          + `<label class="field">Dôkaz (povinný, 12–500 znakov)<textarea rows="4" maxlength="500" data-opsevidence="${esc(src)}" placeholder="Čo si skontroloval, kedy a s akým výsledkom…"></textarea></label>`
+          + `<div class="note"><span data-ev-count>${ev.trim().length} / 500 znakov (min. 12)</span> · Review len zdokumentuje dôkaz + incident. Marker neodstráni ani site nereštartuje — prípadný manuálny ďalší krok vráti server v odpovedi.</div>`
+          + `<div class="ops-glob"><button class="btn danger" type="button" data-opsact="review-submit" data-src="${esc(src)}"${dis}>Odoslať review…</button><button class="btn" type="button" data-opsact="review-close"${dis}>Zavrieť</button></div></div></div>`;
+      }
+      const run = s.running == null ? "–" : (s.running ? '<span class="tag ok">beží</span>' : '<span class="tag bad">nebeží</span>');
+      const en = s.enabled == null ? "–" : (s.enabled ? '<span class="tag ok">zapnutý</span>' : '<span class="tag">vypnutý</span>');
+      const acts = [];
+      if (guardReady && s.enabled === true && !r && s.running !== true && opsAllowed("start")) acts.push(`<button class="btn" type="button" data-opsact="start" data-src="${esc(src)}"${dis}>Spustiť</button>`);
+      if (opsAllowed("stop") && s.running !== false) acts.push(`<button class="btn danger" type="button" data-opsact="stop" data-src="${esc(src)}"${dis}>Zastaviť</button>`);
+      if (canReview && opsAllowed("review")) acts.push(`<button class="btn" type="button" data-opsact="review-open" data-src="${esc(src)}"${dis}>Review…</button>`);
+      return `<tr><td><b>${esc(s.bookmaker || OPS_BOOK[src] || src)}</b><div class="dim mono">${esc(src)}${s.generation != null ? ` · generation ${esc(s.generation)}` : ""}</div></td>`
+        + `<td><span class="mono dim">${esc(s.unit_state || "")}</span><div>${run} ${en}${s.paused ? ` <span class="tag warn">pauza</span>` : ""}</div></td>`
+        + `<td>${h.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div class="dim">posledné ${esc(opsAgo(h.last_batch ?? h.last_at))}</div></td>`
+        + `<td>${restr}</td>`
+        + `<td><span class="ops-glob">${acts.join("") || '<span class="dim">–</span>'}</span>${review}</td></tr>`;
+    }).join("");
+    const audit = (Array.isArray(OPS.data.audit) ? OPS.data.audit : []).slice(0, 8).map((a) => {
+      if (!a || typeof a !== "object") return "";
+      return `<tr><td class="mono">${esc(opsTime(a.at))}</td><td>${esc(a.actor || "")}</td><td class="mono">${esc(a.action || "")}</td><td>${esc(a.source || "")}</td><td>${esc(a.result == null ? "" : String(a.result))}</td></tr>`;
+    }).join("");
+    const glob = [];
+    if (guardReady && keys.some(k => srcs[k].enabled && !srcs[k].restriction) && opsAllowed("start_all")) glob.push(`<button class="btn primary" type="button" data-opsact="start_all"${dis}>Spustiť dostupné zdroje</button>`);
+    if (opsAllowed("stop_all")) glob.push(`<button class="btn danger" type="button" data-opsact="stop_all"${dis}>Zastaviť všetko</button>`);
+    if (!guardReady && opsAllowed("approve_guard")) glob.push(`<button class="btn" type="button" data-opsact="approve_guard"${dis}>Schváliť guard</button>`);
+    body = `${OPS.err ? `<div class="banner warn" style="margin-top:8px">${esc(OPS.err)}</div>` : ""}`
+      + `<div class="ops-guard"><b>Guard:</b> ${esc(g.state || "–")} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "–"}${g.last_stop_at != null ? ` · STOP ${esc(opsTime(g.last_stop_at))}` : ""}${g.last_stop_reason ? ` (${esc(g.last_stop_reason)})` : ""}</div>${stale}`
+      + (OPS.data.other_browser_sites?.length && keys.every(k => srcs[k].unit_state !== "active" || k === "fortuna" || k === "tipos")
+        ? `<div class="banner warn">Studený štart prehliadačových zdrojov je blokovaný: spoločný automat má aj stránky mimo panela (${esc(OPS.data.other_browser_sites.join(", "))}).</div>` : "")
+      + `${OPS.msg && !OPS.pending ? `<div class="banner ${OPS.ok ? "info" : "bad"}" style="margin-top:8px" role="status"><div>${esc(OPS.msg)}</div></div>` : ""}`
+      + `${OPS.pending ? `<div class="banner info" style="margin-top:8px" role="status">Prebieha: <b>${esc(OPS.pending)}</b> — čakám na potvrdený stav zo servera (bez optimistickej zmeny zobrazenia).</div>` : ""}`
+      + `${glob.length ? `<div class="ops-glob">${glob.join("")}</div>` : ""}`
+      + opsConfirmHtml()
+      + `<div class="ops-scroll" tabindex="0" role="region" aria-label="Stav stávkoviek"><table class="tbl"><tr><th>Zdroj</th><th>Jednotka</th><th>Zdravie</th><th>Obmedzenie</th><th>Akcie</th></tr>${rows || '<tr><td colspan="5" class="dim">žiadny zdroj</td></tr>'}</table></div>`
+      + `<p class="note">Odhlásiť heslo z pamäti stránky: <button class="btn" type="button" data-opslogout>Odhlásiť</button></p>`
+      + (audit ? `<h4>Posledné záznamy auditu</h4><div class="ops-scroll" tabindex="0" role="region" aria-label="Audit"><table class="tbl"><tr><th>Kedy</th><th>Operátor</th><th>Akcia</th><th>Zdroj</th><th>Výsledok</th></tr>${audit}</table></div>` : "");
+  } else if (OPS.err) {
+    body = `<div class="banner bad" role="alert">Stav zberu sa nepodarilo načítať${OPS.errStatus ? ` (HTTP ${esc(OPS.errStatus)})` : ""}: ${esc(OPS.err)}${stale}</div><p class="note">Opakovaný pokus: <button class="btn" type="button" data-opsretry>Skúsiť znova</button></p>${form}`;
+  } else {
+    body = `<p class="note">Stav zberu nie je načítaný.</p>${form}`;
+  }
+  return `<div class="card"><h3>Ovládanie PREMATCH zberu</h3>
+    <p class="note">Zastavenie zberu nemení konfiguráciu zdrojov ani stav ACCESS-STOP.</p>
+    ${body}</div>`;
+}
+async function loadCollection() {
+  if (S.route.view !== "ops" || !opsToken || OPS.inflight || OPS.pending) return;
+  OPS.inflight = true;
+  try {
+    const r = await fetch("/api/collection", { method: "GET", cache: "no-store", headers: { Authorization: `Bearer ${opsToken}` } });
+    let data = null;
+    try { data = await r.json(); } catch { data = null; }
+    if (S.route.view !== "ops") return;
+    if (r.status === 200 && data && typeof data === "object" && data.sources && typeof data.sources === "object") {
+      OPS.data = data; OPS.err = null; OPS.errStatus = null; OPS.fetchedAt = now();
+    } else if (r.status === 401) {
+      opsToken = ""; opsDraft = ""; OPS.data = null; OPS.confirmKey = null; OPS.reviewFor = null;
+      OPS.err = "Neautorizované (401) — zadaj správne operátorské heslo."; OPS.errStatus = 401;
+    } else if (r.status === 404) {
+      OPS.data = null; OPS.errStatus = 404; OPS.err = "not_configured";
+    } else if (r.status === 403) {
+      OPS.err = "Prístup zamietnutý (403)."; OPS.errStatus = 403;
+    } else {
+      OPS.err = (data && (data.message || data.error)) || `HTTP ${r.status}`; OPS.errStatus = r.status;
+    }
+  } catch (e) {
+    if (S.route.view === "ops") { OPS.err = e.message || String(e); OPS.errStatus = null; }
+  } finally {
+    OPS.inflight = false;
+    if (S.route.view === "ops") renderOpsBody(S.opsData || {});
+  }
+}
+async function opsPost(body, label) {
+  if (OPS.pending) return;
+  OPS.pending = label; OPS.msg = ""; OPS.ok = true; OPS.confirmKey = null;
+  if (S.route.view === "ops") renderOpsBody(S.opsData || {});
+  let status = 0, data = null;
+  try {
+    const headers = { "Content-Type": "application/json", "X-Surebet-Operator": "1" };
+    if (opsToken) headers.Authorization = `Bearer ${opsToken}`;
+    const r = await fetch("/api/collection", { method: "POST", cache: "no-store", headers, body: JSON.stringify(body) });
+    status = r.status;
+    try { data = await r.json(); } catch { data = null; }
+  } catch (e) {
+    OPS.pending = null;
+    OPS.msg = `Akcia ${label} zlyhala: ${e.message || String(e)}`;
+    OPS.ok = false;
+    if (S.route.view === "ops") renderOpsBody(S.opsData || {});
+    return;
+  }
+  OPS.pending = null;
+  const okRes = status === 200 && !!data && data.ok === true;
+  OPS.ok = okRes;
+  OPS.msg = okRes ? (data.message || `Akcia ${label} bola potvrdená serverom.`)
+    : (status === 401 ? "Neautorizované (401) — skontroluj operátorské heslo."
+      : (data && (data.message || data.error)) || `Akcia ${label} bola odmietnutá (${status}).`);
+  if (status === 401) { opsToken = ""; opsDraft = ""; OPS.data = null; OPS.errStatus = 401; OPS.err = "unauthorized"; OPS.msg = ""; }
+  if (okRes && body.action === "review") {
+    OPS.evidence[body.source] = "";
+    if (OPS.reviewFor === body.source) OPS.reviewFor = null;
+    OPS.incident[body.source] = "";
+  }
+  if (S.route.view === "ops") renderOpsBody(S.opsData || {});
+  await loadCollection(); // čerstvý pozorovaný stav, nikdy optimistická zmena
+}
+function opsSubmitAction() {
+  const c = OPS.confirmKey;
+  if (!c || OPS.pending) return;
+  if (!opsToken.trim()) { OPS.msg = "Najprv zadaj operátorské heslo."; OPS.ok = false; renderOpsBody(S.opsData || {}); return; }
+  const body = { action: c.action, confirm: true };
+  if (c.source) body.source = c.source;
+  if (c.action === "review") {
+    const ev = (OPS.evidence[c.source] || "").trim();
+    if (ev.length < 12 || ev.length > 500) {
+      OPS.msg = `Dôkaz pre review musí mať 12–500 znakov (teraz ${ev.length}).`;
+      OPS.ok = false; renderOpsBody(S.opsData || {}); return;
+    }
+    const restr = OPS.data && OPS.data.sources && OPS.data.sources[c.source] && OPS.data.sources[c.source].restriction;
+    const inc = (OPS.incident[c.source] || "").trim() || (restr && restr.incident) || "";
+    if (!inc) { OPS.msg = "Review vyžaduje incident viazaný na obmedzenie tohto zdroja."; OPS.ok = false; renderOpsBody(S.opsData || {}); return; }
+    body.incident = inc;
+    body.evidence = ev;
+  }
+  opsPost(body, opsActionLabel(c.action, c.source));
+}
+function wireOpsControls() {
+  const el = $("#opsbody");
+  if (!el || el._opsWired) return;
+  el._opsWired = true;
+  el.addEventListener("submit", (e) => {
+    const f = e.target.closest ? e.target.closest("#opsauth") : null;
+    if (!f) return;
+    e.preventDefault();
+    const inp = $("#opstok");
+    const tok = ((inp && inp.value) || opsDraft || "").trim();
+    if (!tok) return;
+    opsToken = tok; opsDraft = ""; OPS.data = null; OPS.err = null; OPS.errStatus = null;
+    OPS.msg = ""; OPS.ok = true; OPS.confirmKey = null; OPS.pending = null; OPS.reviewFor = null;
+    renderOpsBody(S.opsData || {});
+    loadCollection();
+  });
+  el.addEventListener("input", (e) => {
+    const t = e.target;
+    if (!t) return;
+    if (t.id === "opstok") { opsDraft = t.value; return; }
+    const ds = t.dataset || {};
+    if (ds.opsevidence != null) {
+      OPS.evidence[ds.opsevidence] = t.value;
+      const wrap = t.closest && t.closest(".ops-ev-form");
+      const cnt = wrap && wrap.querySelector("[data-ev-count]");
+      if (cnt) cnt.textContent = `${t.value.trim().length} / 500 znakov (min. 12)`;
+    } else if (ds.opsincident != null) {
+      OPS.incident[ds.opsincident] = t.value;
+    }
+  });
+  el.addEventListener("click", (e) => {
+    const closest = (s2) => (e.target && e.target.closest ? e.target.closest(s2) : null);
+    if (closest("[data-opslogout]")) {
+      opsToken = ""; opsDraft = ""; OPS.confirmKey = null; OPS.reviewFor = null;
+      OPS.data = null; OPS.err = null; OPS.errStatus = null; OPS.msg = ""; OPS.ok = true;
+      renderOpsBody(S.opsData || {});
+      return;
+    }
+    const actBtn = closest("[data-opsact]");
+    if (actBtn) {
+      if (OPS.pending || actBtn.disabled) return;
+      const act = actBtn.dataset.opsact, src = actBtn.dataset.src || null;
+      if (act === "review-open") {
+        OPS.reviewFor = OPS.reviewFor === src ? null : src;
+        if (OPS.reviewFor && OPS.incident[src] == null) {
+          const r = OPS.data && OPS.data.sources && OPS.data.sources[src] && OPS.data.sources[src].restriction;
+          OPS.incident[src] = (r && r.incident) || "";
+        }
+        renderOpsBody(S.opsData || {});
+        return;
+      }
+      if (act === "review-close") { OPS.reviewFor = null; renderOpsBody(S.opsData || {}); return; }
+      if (act === "review-submit") {
+        OPS.confirmKey = { action: "review", source: src };
+        OPS.msg = ""; OPS.ok = true;
+        renderOpsBody(S.opsData || {});
+        return;
+      }
+      const global = act === "start_all" || act === "stop_all" || act === "approve_guard";
+      OPS.confirmKey = { action: act, source: global ? null : src };
+      OPS.msg = ""; OPS.ok = true;
+      renderOpsBody(S.opsData || {});
+      return;
+    }
+    if (closest("[data-opscancel]")) {
+      if (OPS.pending) return;
+      OPS.confirmKey = null;
+      renderOpsBody(S.opsData || {});
+      return;
+    }
+    if (closest("[data-opsconfirm]")) { opsSubmitAction(); return; }
+    if (closest("[data-opsretry]")) loadCollection();
+  });
+}
+function memNumText(v, unit = "", d = 1) {
+  const n = opsNum(v);
+  return n == null ? "neznáme" : `${qnum(n, d).replace(/\u00a0/g, " ")}${unit ? " " + unit : ""}`;
+}
+function memCardHtml(mem) {
+  if (!mem || typeof mem !== "object") {
+    return `<div class="card"><h3>Pamäť hosta a procesy</h3><p class="note">Podrobné merania pamäte hosta (RSS/PSS procesov, história dostupnosti, rast jednotiek, PSI, swap, veľkosti DB) tu server neposiela – zobrazuje sa len aktuálny stav z karty Host vyššie.</p></div>`;
+  }
+  const procRows = (Array.isArray(mem.processes) ? mem.processes : []).map((p) => {
+    if (!p || typeof p !== "object") return "";
+    return `<tr><td class="mono">${esc(p.unit || "–")}${p.name ? `<div class="dim">${esc(p.name)}${p.pid != null ? ` · PID ${esc(p.pid)}` : ""}</div>` : (p.pid != null ? `<div class="dim">PID ${esc(p.pid)}</div>` : "")}</td><td class="num mono">${memNumText(p.rss_mb, "MB")}</td><td class="num mono">${memNumText(p.pss_mb, "MB")}</td></tr>`;
+  }).join("");
+  const samples = Array.isArray(mem.samples) ? mem.samples : [];
+  const histRows = samples.map((r) => {
+    const units = Object.entries(r.units || {}).map(([k, v]) => `${k}: ${memNumText(v, "MiB")}`).join(" · ");
+    const at = opsNum(r.at) != null ? fmtFull(r.at) : "–";
+    return `<tr><td class="mono">${esc(at)}</td><td class="num mono">${memNumText(r.available_mb, "MB")}</td><td class="mono">${esc(units)}</td></tr>`;
+  }).join("");
+  const growthRows = (Array.isArray(mem.growth) ? mem.growth : []).map((r) => {
+    if (!r || typeof r !== "object") return "";
+    const delta = r.to_mb - r.from_mb;
+    return `<tr><td class="mono">${esc(r.unit)} <span class="dim">· PID ${esc(r.pid)}</span></td><td class="num mono">+${qnum(delta, 1)} MiB</td><td class="num mono">od ${esc(fmtFull(r.since))}</td><td><span class="tag stale">rastie</span></td></tr>`;
+  }).join("");
+  const psiText = (p) => p ? `some ${memNumText(p.some, "%", 2)} · full ${memNumText(p.full, "%", 2)}` : "neznáme";
+  const sw = mem.swap && typeof mem.swap === "object" ? mem.swap : null;
+  const swapText = sw ? `in ${esc(sw.in_pages ?? "neznáme")} · out ${esc(sw.out_pages ?? "neznáme")} stránok${opsNum(sw.interval_s) != null ? ` · interval +${esc(sw.interval_in_pages ?? "–")} in / +${esc(sw.interval_out_pages ?? "–")} out za ${esc(qnum(opsNum(sw.interval_s), 0))} s` : ""}` : "neznáme";
+  const sizeRows = (Array.isArray(mem.sizes) ? mem.sizes : []).map((s) => {
+    if (!s || typeof s !== "object") return "";
+    const b = opsNum(s.bytes);
+    return `<tr><td class="mono">${esc(s.label)}</td><td class="num mono">${b == null ? "neznáme" : esc(bytes(b) + " (" + qnum(b, 0) + " B)")}</td></tr>`;
+  }).join("");
+  const procAt = opsNum(mem.processes_at) != null ? fmtFull(mem.processes_at) : "–";
+  const g = OPS.data?.guard && now() - OPS.fetchedAt <= 20 ? OPS.data.guard : mem.guard;
+  const guardHtml = g ? `<p class="ops-guard"><b>Guard:</b> ${esc(g.state || "–")} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "–"}${g.last_stop_at != null ? ` · posledný STOP ${esc(fmtFull(g.last_stop_at))}` : ""}${g.last_stop_reason ? ` (${esc(g.last_stop_reason)})` : ""}</p>` : "";
+  const first = samples[0], last = samples.at(-1);
+  const trendHtml = samples.length >= 2 ? `<p class="note">Dostupná RAM v okne ${esc(fmtFull(first.at))} – ${esc(fmtFull(last.at))}: <b>${memNumText(first.available_mb, "MiB")}</b> → <b>${memNumText(last.available_mb, "MiB")}</b> · ${samples.length} vzoriek.</p>` : "";
+  return `<div class="card ops-card"><h3>Pamäť hosta a procesy</h3>
+    <div class="kv"><div><span>Vzorka procesov</span><b>${esc(procAt)}${mem.processes_truncated ? " · neúplná" : ""}</b></div><div><span>PSI CPU (10 s)</span><b>${psiText(mem.psi?.cpu)}</b></div><div><span>PSI pamäte (10 s)</span><b>${psiText(mem.psi?.memory)}</b></div><div><span>Swap aktivita</span><b>${swapText}</b></div><div><span>Dostupná RAM</span><b>${memNumText(mem.available_mb, "MiB")}</b></div></div>${guardHtml}${trendHtml}
+    <table class="tbl" style="margin-top:10px"><tr><th>Jednotka / proces</th><th class="num">RSS</th><th class="num">PSS</th></tr>${procRows || '<tr><td colspan="3" class="dim">procesy nie sú dostupné</td></tr>'}</table>
+    <h3 style="margin-top:14px">Dostupná pamäť – história</h3><table class="tbl"><tr><th>Čas</th><th class="num">Dostupné</th><th>Jednotky MB</th></tr>${histRows || '<tr><td colspan="3" class="dim">história nie je dostupná</td></tr>'}</table>
+    <h3 style="margin-top:14px">Rast pamäte jednotiek</h3><p class="note">Rast RSS/PSS sám osebe nie je dôkaz úniku pamäte („leak“) – môže ísť o cache, fronty či záťaž. Slúži len ako upozornenie na ďalšiu kontrolu.</p><table class="tbl"><tr><th>Jednotka</th><th class="num">Δ za obdobie</th><th class="num">Obdobie</th><th>Signál</th></tr>${growthRows || '<tr><td colspan="4" class="dim">rast nie je dostupný</td></tr>'}</table>
+    <h3 style="margin-top:14px">Veľkosti DB/súborov</h3><table class="tbl"><tr><th>Súbor</th><th class="num">Veľkosť</th></tr>${sizeRows || '<tr><td colspan="2" class="dim">veľkosti nie sú dostupné</td></tr>'}</table></div>`;
 }
 
 // ------------------------------------------------------------------ kvalita zberu
@@ -3045,12 +3371,16 @@ function histCardData(g) {
   // s list-nohami (bookmaker+outcome+cena+vklad, 1:1) — inak sa € aj ROI
   // z ekonomiky vynechajú (ROI ostáva percentuálny zisk riadku).
   const econRaw = (ep && ep.economics) || row.economics || null;
-  const shownLegs = legs.map((leg) => ({
-    outcome: leg.outcome ?? "",
-    bookmaker: leg.bookmaker ?? "",
-    price: leg.price,
-    stake: numOrNull(leg.stake),
-  }));
+  const shownLegs = legs.map((leg) => {
+    const mn = leg.market_name || "", sn = leg.selection_name || "";
+    return {
+      outcome: leg.outcome ?? "",
+      betLabel: leg.bet_label || ([mn, sn].filter(Boolean).join(" › ") || (leg.outcome != null ? String(leg.outcome) : "")),
+      bookmaker: leg.bookmaker ?? "",
+      price: leg.price,
+      stake: numOrNull(leg.stake),
+    };
+  });
   // Stale/konfliktný payload nesmie ukázať € ani „kryté": economics z
   // epizódy, ktorej skupina/riadok hlási neplatnú identitu (v akomkoľvek
   // stave, aj active), zneplatnenú revalidáciu alebo nekompatibilné
@@ -3112,8 +3442,8 @@ function histCardHtml(g) {
   if (d.market) subParts.push(`trh <b>${esc(d.market)}</b>`);
   const sub = subParts.join(" · ");
   const legRows = d.legs.length
-    ? `<table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th></tr>${d.legs.map((l) =>
-      `<tr><td class="mono">${esc(l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("")}</table>`
+    ? `<table class="tbl"><tr><th>Stávka</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th></tr>${d.legs.map((l) =>
+      `<tr><td>${esc(l.betLabel || l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("")}</table>`
     : '<div class="note">Bez zaznamenaných nôh.</div>';
   const money = [
     d.totalStake !== null ? `<span>${d.qualifyStakes ? "vklad spolu (vtedy) " : "vklad spolu "}<b>${fmtMoney(d.totalStake)}</b></span>` : "",

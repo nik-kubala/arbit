@@ -1,0 +1,328 @@
+#!/usr/bin/python3 -I
+"""surebet-ro Inspector proxy: read-only allowlist in front of the production Inspector.
+
+Listens on 127.0.0.1:8795 and forwards only explicitly approved GET routes with validated, re-encoded query
+parameters to the fixed upstream 127.0.0.1:8790. Everything else is rejected: other methods, unknown paths,
+the ingest receiver (8791), unknown or duplicate parameters, absolute-form URLs and non-loopback Host headers.
+GET /api/arb is allowed but single-flight and cached for 5 s (ROUTES): Inspector re-validates active opportunities on
+every read (marks stale ones invalid and appends that to arb history), so the friend adds at most one such read per
+5 s, fewer than the owner's own open tab (2 s polling).
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/surebet-ro")
+from rolib import scrub  # noqa: E402
+
+LISTEN = ("127.0.0.1", 8795)
+UPSTREAM = ("127.0.0.1", 8790)
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+DIGITS = re.compile(r"^[0-9]{1,15}$")
+NUMBER = re.compile(r"^[0-9]{1,15}(\.[0-9]{1,9})?$")
+TEXT = re.compile(r"^[^\x00-\x1f\x7f]{0,256}$")
+ENUMS = {"live": {"0", "1"}, "lane": {"A", "B"}, "kind": {"match", "opp"}, "minutes": {"15", "60", "360", "1440"}}
+NUMERIC = {"before", "version", "after", "limit"}
+CAPS = {("/api/feed", "limit"): 1000, ("/api/odds", "limit"): 1000, ("/api/arb/history", "limit"): 200,
+        ("/api/arb/runs", "limit"): 50}
+ROUTES: dict[str, tuple[frozenset, float]] = {    # path -> (allowed params, cache TTL seconds)
+    "/": (frozenset(), 30), "/app.js": (frozenset(), 30), "/app.css": (frozenset(), 30),
+    "/api/books": (frozenset(), 2), "/api/servers": (frozenset(), 2), "/api/ops": (frozenset(), 2),
+    "/api/host": (frozenset(), 2), "/api/tree": (frozenset({"bk", "version"}), 2),
+    "/api/event": (frozenset({"bk", "src", "fid"}), 2), "/api/raw": (frozenset({"bk", "src", "fid"}), 2),
+    "/api/feed": (frozenset({"bk", "before", "limit", "kinds", "fid", "sp", "live", "src"}), 1),
+    "/api/diag": (frozenset({"bk"}), 10), "/api/odds": (frozenset({"bk", "q", "limit"}), 3),
+    "/api/resolution": (frozenset({"bk", "fid"}), 3),
+    "/api/arb/history": (frozenset({"lane", "limit", "before", "run"}), 5),
+    "/api/arb/runs": (frozenset({"limit"}), 5), "/api/arb/explain": (frozenset({"kind", "a", "b", "sig"}), 5),
+    "/api/arb/promote": (frozenset(), 5), "/api/quality/history": (frozenset({"minutes"}), 15),
+    "/api/stream": (frozenset({"bk", "epoch", "after"}), 0), "/api/arb": (frozenset(), 5),
+}
+ARB_SLOT = threading.BoundedSemaphore(1)
+MAX_BODY = 64 << 20
+STREAM_MAX_SEC = 3600
+UPSTREAM_SLOTS = threading.BoundedSemaphore(6)
+DIAG_SLOT = threading.BoundedSemaphore(1)
+STREAM_SLOTS = threading.BoundedSemaphore(4)
+CONN_SLOTS = threading.BoundedSemaphore(48)
+_cache: dict[str, tuple[float, int, str, bytes]] = {}
+_cache_lock = threading.Lock()
+
+
+class Bucket:
+    def __init__(self, rate: float, burst: float):
+        self.rate, self.burst, self.tokens, self.at, self.lock = rate, burst, burst, time.monotonic(), threading.Lock()
+
+    def take(self) -> bool:
+        with self.lock:
+            now = time.monotonic()
+            self.tokens = min(self.burst, self.tokens + (now - self.at) * self.rate)
+            self.at = now
+            if self.tokens >= 1:
+                self.tokens -= 1
+                return True
+            return False
+
+
+BUCKET = Bucket(20, 60)
+
+
+class Reject(Exception):
+    def __init__(self, status: int, error: str, detail: str = ""):
+        super().__init__(error)
+        self.status, self.error, self.detail = status, error, detail
+
+
+def validate(raw_path: str) -> tuple[str, str, float]:
+    """Return (path, normalized upstream target, cache TTL) or raise Reject."""
+    if not raw_path.startswith("/") or raw_path.startswith("//") or len(raw_path) > 4096:
+        raise Reject(400, "bad_target")
+    parts = urlsplit(raw_path)
+    path = parts.path
+    if path not in ROUTES:
+        raise Reject(404, "not_allowed_by_readonly_proxy")
+    allowed, ttl = ROUTES[path]
+    try:
+        pairs = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query), max_num_fields=16)
+    except ValueError:
+        raise Reject(400, "bad_query")
+    seen = set()
+    for k, v in pairs:
+        if k not in allowed or k in seen:
+            raise Reject(400, "parameter_not_allowed", k[:64])
+        seen.add(k)
+        if not TEXT.match(v):
+            raise Reject(400, "bad_parameter_value", k)
+        if k in ENUMS and v not in ENUMS[k]:
+            raise Reject(400, "bad_parameter_value", k)
+        if k in NUMERIC and v != "":
+            if not (NUMBER if (path, k) == ("/api/arb/history", "before") else DIGITS).match(v):
+                raise Reject(400, "bad_parameter_value", k)
+            cap = CAPS.get((path, k))
+            if cap is not None and int(v) > cap:
+                raise Reject(400, "limit_too_high", f"{k} <= {cap}")
+    target = path + ("?" + urlencode(pairs) if pairs else "")
+    return path, target, ttl
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "surebet-ro-proxy"
+    sys_version = ""
+    timeout = 30
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, status: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._safety_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _safety_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Surebet-Readonly", "1")
+
+    def _reject(self, status: int, error: str, detail: str = "") -> None:
+        body = json.dumps({"error": error, "detail": detail, "readonly_proxy": True}).encode()
+        self._send(status, body)
+
+    def _deny_method(self):
+        self.close_connection = True
+        self._reject(405, "method_not_allowed", "read-only proxy: GET only")
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = do_CONNECT = do_HEAD = _deny_method
+
+    def do_GET(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        if host not in LOCAL_HOSTS:
+            return self._reject(403, "host_not_allowed")
+        if self.headers.get("Upgrade"):
+            self.close_connection = True
+            return self._reject(400, "upgrade_not_allowed")
+        try:
+            path, target, ttl = validate(self.path)
+        except Reject as e:
+            return self._reject(e.status, e.error, e.detail)
+        if not BUCKET.take():
+            return self._reject(429, "rate_limited", "max 20 requests/s")
+        if path == "/api/stream":
+            # Inspector keeps a stream for an unknown bookmaker open forever: it would park a slot for an hour
+            if dict(parse_qsl(urlsplit(target).query, keep_blank_values=True)).get("bk") not in self._books():
+                return self._reject(400, "unknown_bookmaker", "bk must be a bookmaker listed by /api/books")
+            return self._stream(target)
+        now = time.monotonic()
+        with _cache_lock:
+            hit = _cache.get(target)
+        if hit and hit[0] > now:
+            return self._send(hit[1], hit[3], hit[2])
+        slot = DIAG_SLOT if path == "/api/diag" else ARB_SLOT if path == "/api/arb" else UPSTREAM_SLOTS
+        if not slot.acquire(timeout=10 if path != "/api/arb" else 30):
+            return self._reject(503, "busy", "too many concurrent requests")
+        with _cache_lock:                # another request may have refreshed it while we waited (single-flight)
+            hit = _cache.get(target)
+        if hit and hit[0] > time.monotonic():
+            slot.release()
+            return self._send(hit[1], hit[3], hit[2])
+        try:
+            status, ctype, body = self._fetch(target, 120 if path == "/api/diag" else 60)
+        except Reject as e:
+            return self._reject(e.status, e.error, e.detail)
+        finally:
+            slot.release()
+        if status == 200 and ttl:
+            with _cache_lock:
+                if len(_cache) > 512:
+                    _cache.clear()
+                _cache[target] = (time.monotonic() + ttl, status, ctype, body)
+        self._send(status, body, ctype)
+
+    def _fetch(self, target: str, timeout: float) -> tuple[int, str, bytes]:
+        conn = http.client.HTTPConnection(*UPSTREAM, timeout=timeout)
+        try:
+            conn.request("GET", target, headers={"Host": "%s:%d" % UPSTREAM, "Accept": "*/*",
+                                                 "User-Agent": "surebet-ro-proxy"})
+            r = conn.getresponse()
+            body = r.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                raise Reject(502, "upstream_response_too_large")
+            ctype = r.getheader("Content-Type", "application/octet-stream")
+            if ctype.startswith(("application/json", "text/")):
+                body = scrub(body.decode("utf-8", "replace")).encode()
+            return r.status, ctype, body
+        except OSError as e:
+            raise Reject(502, "upstream_unavailable", type(e).__name__)
+        finally:
+            conn.close()
+
+    def _books(self) -> set:
+        with _cache_lock:
+            hit = _cache.get("/api/books")
+        if hit and hit[0] > time.monotonic():
+            body = hit[3]
+        else:
+            try:
+                status, ctype, body = self._fetch("/api/books", 30)
+            except Reject:
+                return set()
+            if status != 200:
+                return set()
+            with _cache_lock:
+                _cache["/api/books"] = (time.monotonic() + ROUTES["/api/books"][1], status, ctype, body)
+        try:
+            return {b.get("bookmaker") for b in json.loads(body).get("books", [])}
+        except (ValueError, AttributeError):
+            return set()
+
+    def _stream(self, target: str) -> None:
+        if not STREAM_SLOTS.acquire(blocking=False):
+            return self._reject(503, "too_many_streams", "max 4 concurrent streams")
+        self.close_connection = True
+        conn = None
+        try:
+            headers = {"Host": "%s:%d" % UPSTREAM, "Accept": "text/event-stream", "User-Agent": "surebet-ro-proxy"}
+            last = self.headers.get("Last-Event-ID")
+            if last and DIGITS.match(last):
+                headers["Last-Event-ID"] = last
+            conn = http.client.HTTPConnection(*UPSTREAM, timeout=45)
+            try:
+                conn.request("GET", target, headers=headers)
+                r = conn.getresponse()
+            except OSError as e:
+                return self._reject(502, "upstream_unavailable", type(e).__name__)
+            if r.status != 200:
+                return self._send(r.status, scrub(r.read(1 << 20).decode("utf-8", "replace")).encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self._safety_headers()
+            self.end_headers()
+            self.wfile.flush()
+            deadline, pending = time.monotonic() + STREAM_MAX_SEC, b""
+            while time.monotonic() < deadline:
+                chunk = r.read1(1 << 16)
+                if not chunk:
+                    break
+                pending += chunk
+                cut = pending.rfind(b"\n") + 1
+                if cut:              # forward only complete lines so redaction never sees a split value
+                    self.wfile.write(scrub(pending[:cut].decode("utf-8", "replace")).encode())
+                    self.wfile.flush()
+                    pending = pending[cut:]
+                if len(pending) > (8 << 20):
+                    break
+        except OSError:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+            STREAM_SLOTS.release()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def process_request(self, request, client_address):
+        if not CONN_SLOTS.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            CONN_SLOTS.release()
+
+
+def _self_test() -> None:
+    ok = ["/", "/app.js", "/api/books", "/api/feed?bk=NikeSK&limit=300", "/api/odds?bk=Tipos&q=&limit=500",
+          "/api/arb/history?lane=A&limit=50", "/api/arb/history?lane=B&before=1764547200.25",
+          "/api/quality/history?minutes=60", "/api/stream?bk=NikeSK&epoch=&after=12",
+          "/api/arb/explain?kind=opp&sig=abc%7Cdef", "/api/arb/promote", "/api/feed?bk=a&kinds=x,y&live=1", "/api/arb"]
+    for p in ok:
+        validate(p)
+    bad = {"/api/arb?x=1": 400, "/api/arb/start": 404, "/ingest/v1/batches": 404, "/api/feed?bk=a&bk=b": 400,
+           "/api/feed?bk=a&x=1": 400, "/api/feed?limit=5000": 400, "/api/quality/history?minutes=7": 400,
+           "http://127.0.0.1:8790/api/books": 400, "//evil/api/books": 400, "/api/feed?live=2": 400,
+           "/api/feed?bk=%0aX": 400, "/api/books/../arb": 404, "/api/arb/history?lane=C": 400,
+           "/api/tree?version=1e9": 400, "/api/books;x": 404, "/api/books%2F": 404}
+    for p, status in bad.items():
+        try:
+            validate(p)
+        except Reject as e:
+            assert e.status == status, (p, e.status)
+        else:
+            raise AssertionError(p)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--self-test"]:
+        _self_test()
+        print("ro-proxy self-test ok")
+        return
+    srv = Server(LISTEN, Handler)
+    sys.stderr.write("surebet-ro-proxy listening on %s:%d -> %s:%d (read-only allowlist)\n" % (LISTEN + UPSTREAM))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

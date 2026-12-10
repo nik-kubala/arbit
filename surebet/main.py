@@ -23,7 +23,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
-from .scanner_arb_history import detected, decided, scan_admissible
+from .scanner_arb_history import begin_quiesce, detected, decided, drain_history, quiesced, scan_admissible
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
 from .match_store import evidence_snapshot, note_candidate
 from .publication import delivery_id, native_fields, validate_current
@@ -44,6 +44,10 @@ TRACKER = TipTracker()                     # ako dlho odoslané tipy ešte plati
 MATCH_STORE = None            # trvalý register párovania (WP2.B1/B2); None = vypnutý
 _STORE_WARNED = [False]      # chorý register: upozornenie operátorovi LEN RAZ
 _ARB_ENGINES: dict[bool, ArbMemo] = {}   # inkrementálna arbitráž: jedna pamäť na vlákno skenu (prematch / LIVE)
+_QUIESCE = threading.Event()          # pre-stop handshake: po nastavení producenti dobehnú aktívny sken a nový už neadmitujú
+_LOOP_WAKE = threading.Event()       # preruší prematch pacing/idle sleep; feed.wait rieši feed.wake()
+_PREMATCH_QUIESCED = threading.Event()  # main thread opustil prematch slučku a parkuje (živý PID)
+_PARK = threading.Event()            # nikdy nenastavená: park main threadu do normálneho SIGINT/SIGTERM
 _MATCH_MEMO: list[MatchMemo] = []       # inkrementálne párovanie prematch (vlákno prematch skenu)
 
 
@@ -299,9 +303,10 @@ def _diag_tick(now: float | None = None) -> bool:
 
 def diag_loop() -> None:
     log.info("Diagnostiky na vlastnom vlákne (raz za %.0f s)", config.DIAG_INTERVAL_SEC)
-    while True:
-        time.sleep(2)
-        _diag_tick()
+    while not _QUIESCE.is_set():
+        _QUIESCE.wait(2)
+        if not _QUIESCE.is_set():
+            _diag_tick()
 
 def build_providers(demo: bool, once: bool = False):
     if demo:
@@ -487,16 +492,42 @@ def build_live_providers(once: bool = False):
     return providers
 
 
+def _quiesce_and_drain(timeout):
+    """Handshake v živom PID: zamrzne admisju, prebudí idle slučky, počká na dobeh
+    producentov (prematch park + LIVE join) a až potom drainuje históriu. Chyba =
+    (False, reason, extra), proces ostáva živý a quiesced — retry bez znovuadmisie."""
+    deadline = time.monotonic() + timeout
+    begin_quiesce()
+    _QUIESCE.set()
+    _LOOP_WAKE.set()
+    if _FEED is not None:
+        _FEED.wake()
+    extra = {"prematch_quiesced": _PREMATCH_QUIESCED.is_set()}
+    if not _PREMATCH_QUIESCED.wait(max(0.0, deadline - time.monotonic())):
+        return False, "producer_timeout", {**extra, "prematch_quiesced": False}
+    extra["prematch_quiesced"] = True
+    live_thread = globals().get("_LIVE_THREAD")
+    if live_thread is not None and live_thread.is_alive():
+        live_thread.join(max(0.0, deadline - time.monotonic()))
+        if live_thread.is_alive():
+            return False, "producer_timeout", {**extra, "live_alive": True}
+    extra["live_alive"] = live_thread.is_alive() if live_thread is not None else False
+    drained = drain_history(deadline)
+    if drained is True:
+        return True, None, extra
+    return False, ("history_unconfigured" if drained is None else "drain_failed"), extra
+
+
 def live_loop(providers, notifier, sent) -> None:
     first_seen: dict[str, float] = {}
     log.info("LIVE scanner spustený (každých %d s): %s", config.LIVE_INTERVAL_SEC, ", ".join(config.LIVE_SPORTS))
-    while True:
+    while not _QUIESCE.is_set():
         started = time.time()
         try:
             scan_once(providers, notifier, sent, first_seen, live=True)
         except Exception:
             log.exception("LIVE skenovanie zlyhalo")
-        time.sleep(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
+        _QUIESCE.wait(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
 def _calc_register(notifier, res, parts, best, live: bool = False, silent: bool = False) -> None:
@@ -554,7 +585,9 @@ class BackgroundFeed:
     def __init__(self, providers):
         self.providers = providers
         self.results: list = [[] for _ in providers]
-        self.changed = threading.Event()
+        self._cond = threading.Condition()
+        self._changed = False
+        self._woken = False
         groups: dict[str, list[int]] = {}
         for i, p in enumerate(providers):
             groups.setdefault(getattr(p, "group", str(i)), []).append(i)
@@ -569,7 +602,21 @@ class BackgroundFeed:
     def _publish(self, i, events):
         if events is not self.results[i]:
             self.results[i] = events
-            self.changed.set()
+            with self._cond:
+                self._changed = True
+                self._cond.notify_all()
+
+    def wake(self):
+        """Prebudí wait()/fetch_all() okamžite (quiesce handshake nesmie visieť na idle)."""
+        with self._cond:
+            self._woken = True
+            self._cond.notify_all()
+
+    def signal_changed(self):
+        """Externý signál 'čerstvý kurz' (b365 verify): prebudí wait() ako _publish."""
+        with self._cond:
+            self._changed = True
+            self._cond.notify_all()
 
     def _run(self, g, indices):
         while True:
@@ -580,6 +627,8 @@ class BackgroundFeed:
                 except Exception:
                     log.exception("Zdroj %s zlyhal", getattr(self.providers[i], "name", i))
             self._done[g].set()
+            with self._cond:
+                self._cond.notify_all()
             # Throttled si interval stráži sám; ostatné zdroje max. raz za INTERVAL_SEC
             throttled = all(type(self.providers[i]).__name__ == "Throttled" for i in indices)
             time.sleep(2 if throttled else max(5, config.INTERVAL_SEC - (time.time() - started)))
@@ -589,15 +638,19 @@ class BackgroundFeed:
         # zdroje (Bet365 detail ~67 líg = niekoľko minút) sa doplnia v ďalších skenoch priebežne
         own = [g for g in self._done if str(g).startswith("ext-")]
         for g, ev in self._done.items():
-            # keď bežia vlastné zberače (ext-…), na ostatné zdroje sa čaká len krátko – doplnia sa v ďalších skenoch
             limit = FIRST_SCAN_WAIT_OTHER if own and g not in own else FIRST_SCAN_WAIT
-            ev.wait(timeout=max(0, self._born + limit - time.time()))
-        self.changed.clear()
+            deadline = self._born + limit
+            with self._cond:
+                self._cond.wait_for(lambda ev=ev: ev.is_set() or self._woken,
+                                    timeout=max(0, deadline - time.time()))
+        with self._cond:
+            self._changed = False
         return list(self.results)
 
     def wait(self, timeout: float) -> None:
-        """Počká na nové dáta (najviac timeout sekúnd)."""
-        self.changed.wait(timeout)
+        """Počká na nové dáta (najviac timeout sekúnd); wake() ho preruší okamžite."""
+        with self._cond:
+            self._cond.wait_for(lambda: self._changed or self._woken, timeout=timeout)
 
 
 _sent_lock = threading.Lock()
@@ -803,7 +856,7 @@ def _b365_near_loop() -> None:
             if _b365_verifier.get(todo[0], todo[1], config.BET365_NEAR_REFRESH_SEC, kind="near") is not None:
                 _B365_NEAR["n"] += 1
                 if _FEED is not None:
-                    _FEED.changed.set()        # čerstvý kurz -> sken hneď
+                    _FEED.signal_changed()        # čerstvý kurz -> sken hneď
         except Exception:  # noqa: BLE001
             log.exception("Predstih Bet365 zlyhal")
             time.sleep(10)
@@ -835,7 +888,7 @@ def _start_b365_workers(n: int = 2) -> None:
                 with _b365_lock:
                     _b365_pending.discard((sport, fi))
                 if _FEED is not None:
-                    _FEED.changed.set()        # nový čerstvý kurz -> sken hneď
+                    _FEED.signal_changed()        # nový čerstvý kurz -> sken hneď
     for i in range(n):
         threading.Thread(target=work, daemon=True, name=f"b365-verify-{i}").start()
 
@@ -2986,6 +3039,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     store_diag: dict = {}
     native_bet365 = _ingest_owned("Bet365")
     sources = feed.fetch_all() if feed else fetch_all(providers)
+    if _QUIESCE.is_set():
+        return 0   # skoré prebudenie počas FIRST_SCAN_WAIT: žiadny čiastočný/prázdny sken
     t_fetch = time.time()
     from . import identity_recorder
     identity_recorder.capture(sources, "live" if live else "prematch")   # WP0.7: už stiahnuté dáta, žiadny request
@@ -3496,22 +3551,27 @@ def main():
 
     live = [] if (args.demo or args.once) else build_live_providers()
     if live:
-        threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,
-                         name="live").start()
+        live_thread = threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,
+                                       name="live")
+        live_thread.start()
+        globals()["_LIVE_THREAD"] = live_thread
     if config.DIAG_INTERVAL_SEC:
         threading.Thread(target=diag_loop, daemon=True, name="diag").start()  # WP4.2: diagnostiky mimo skenovacieho vlákna
     if config.INGEST_SERVE and config.BOOKMAKERS and not (args.demo or args.once):
         from .ingestion import runtime, wire     # ladenie (`python -m surebet.ingestion explain`) a ďalší čitatelia
         wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN,
                    boost=runtime.boost_local)
-
     global _FEED
     feed = None if args.once else BackgroundFeed(providers)
     _FEED = feed
+    if os.environ.get("SUREBET_CONTROL_SOCKET") and not (args.once or args.live_once):
+        import atexit as _atexit
+        from .scanner_control import ControlServer
+        _atexit.register(ControlServer(os.environ["SUREBET_CONTROL_SOCKET"], _quiesce_and_drain).start().close)
     if config.GC_FULL_SEC:
         gc.set_threshold(*gc.get_threshold()[:2], 1_000_000)   # gen2 automaticky prakticky nikdy, ručne nižšie
     last_gc = time.monotonic()
-    while True:
+    while not _QUIESCE.is_set():
         started = time.time()
         try:
             n_scan = globals().get("_N_SCAN", 0) + 1
@@ -3535,13 +3595,20 @@ def main():
             break
         elapsed = time.time() - started
         (log.warning if elapsed > 60 else log.debug)("Sken trval %.1f s", elapsed)
+        if _QUIESCE.is_set():
+            break
         if config.GC_FULL_SEC and time.monotonic() - last_gc >= config.GC_FULL_SEC:
             t0 = time.perf_counter()
             found = gc.collect()
             last_gc = time.monotonic()
             log.info("Úplný GC: %d nedosiahnuteľných objektov, %.2f s", found, time.perf_counter() - t0)
-        time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
+        _LOOP_WAKE.wait(max(0.0, 3 - elapsed))           # najviac 1 sken za 3 s (cbbf015 pacing, bez +1 s); quiesce preruší
+        if _QUIESCE.is_set():
+            break
         feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď
+    if _QUIESCE.is_set():
+        _PREMATCH_QUIESCED.set()   # LEN normálne dokončenie slučky; prerušený sken (SIGINT) sem nikdy nepríde
+        _PARK.wait()   # živý PID: normálne zastavenie príde až SIGINT/SIGTERM (atexit close)
     if args.once:
         _diag_tick()   # jednorazový beh: diagnostiky hneď (trvalý režim: vlastné vlákno, WP4.2)
     store_close()   # jednorazový beh: register sa korektne zavrie (flush WAL)

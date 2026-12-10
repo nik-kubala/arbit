@@ -760,6 +760,22 @@ def run():
     test_close_retry_after_dropped_queue()
     test_volatile_bytes_measured_not_capped()
     test_malformed_volatile_head_preserved_without_blocking_admission()
+    test_drain_proven_after_producers_join_and_reopen()
+    test_drain_fails_closed_on_locked_db_and_unknown_spool()
+    test_drain_replays_more_than_eight_spool_batches()
+    test_drain_failed_attempt_never_bequeaths_success_and_write_invalidates()
+    test_drain_waits_for_concurrent_producer_and_rechecks()
+    test_drain_unknown_history_and_forced_close_fail_closed()
+    test_close_nonforced_fails_closed_on_quarantine_loss_and_failed_recovery()
+    test_module_drain_history_lock_init_and_atexit_clean()
+    test_atexit_hidden_refusal_force_close_subprocess()
+    test_drain_zero_progress_raise_ignore_returns_failure()
+    test_quiesce_handshake_locked_spool_retry_and_identity()
+    test_quiesce_producer_timeout_and_retry_joins_both_loops()
+    test_control_boundaries_fail_closed()
+    test_invocation_id_disposable_server_matrix_no_side_effects()
+    test_target_identity_proc_environ_empty_normalizes()
+    test_sigint_during_inflight_scan_never_parks_or_acks()
 
 
 
@@ -1042,7 +1058,8 @@ def test_close_retained_ram_is_explicit_known_loss():
         assert any('close(force)' in m and '2 dávkami' in m and '2 zmien' in m for m in crit), crit
         assert sink.lost_batches == 2 and sink.lost_rows == 2
         assert sink.volatile_count == 0
-        assert sink.close() is True   # idempotent, no double count
+        assert sink.close() is False   # po forced close žiadne bezpodmienečné True
+        assert sink.drain() is False   # forced close nikdy nie je proven drain
         assert sink.lost_batches == 2
 
 
@@ -1180,7 +1197,8 @@ def test_malformed_volatile_head_preserved_without_blocking_admission():
             expected = [(batch, payload) for batch, payload, _ in sink._volatile]
             sink.min_free_mb = 0
             assert sink.can_admit_scan() is True
-            assert sink.close()
+            assert sink.close() is False  # karanténa → non-forced close fail-closed
+            sink.close(force=True)
         with sqlite3.connect(spool) as q, sqlite3.connect(db) as archive:
             rows = q.execute('SELECT batch,payload,reason FROM quarantine ORDER BY rowid').fetchall()
             assert [(batch, payload) for batch, payload, _ in rows] == expected[:-1]
@@ -1204,6 +1222,719 @@ def test_volatile_bytes_measured_not_capped():
         assert h['volatile_batches'] == 1 and h['volatile_bytes'] > 5000, h
         assert sink.lost_batches == 0
         sink.close(force=True)
+
+
+def test_drain_proven_after_producers_join_and_reopen():
+    """drain(): po join producentov dokáže prázdnosť (volatile+spool+recovery),
+    idempotentne opakuje True a po reopen novej inštancie potvrdí rovnaký archív."""
+    from .scanner_arb_history import HistorySink, ScannerHistory
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        recorder = ScannerHistory(sink, 'r')
+        threads = [threading.Thread(target=recorder.detected, args=(False, [], [_sb(f'd{tid}')], 100. + tid))
+                   for tid in range(2)]
+        for t in threads: t.start()
+        for t in threads: t.join(10)
+        assert not any(t.is_alive() for t in threads)
+        assert sink.drain() is True
+        assert sink.drain() is True      # idempotentný dôkaz, bez práce
+        assert sink.close() is True
+        assert sink.drain() is True      # dôkaz prežije čisté close
+        # Obe nohy sú identické -> jeden group_key, jedna epizóda (drain ju dokázal).
+        episodes = _episodes(db)
+        assert len(episodes) == 1 and episodes[0][1:] == ('active', 'scanner'), episodes
+        reopened = HistorySink(db, spool, 'r2')
+        with sqlite3.connect(db) as con:
+            assert con.execute("SELECT count(*) FROM episodes").fetchone()[0] == 1
+        assert reopened.drain() is True
+        reopened.close()
+
+
+def test_drain_fails_closed_on_locked_db_and_unknown_spool():
+    """Zamknutá archívna DB (osobitné spojenie BEGIN EXCLUSIVE): drain False,
+    žiadny falošný úspech — dávka je trvalo v spoole (pending 1), nie v RAM.
+    Neznámy spool (queue dole, súbor existuje) je tiež False.
+    Po uvoľnení locku drain dokáže prázdnosť a zapíše odloženú dávku."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        holder = sqlite3.connect(db, isolation_level=None)
+        try:
+            holder.execute("BEGIN EXCLUSIVE")
+            holder.execute("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)")
+            with _captured_logs():
+                sink.write([_batch('held', run='r')])
+                assert sink.drain() is False       # locked archive: fail closed
+                assert sink.volatile_count == 0    # priamy zápis zlyhal → spool, nie RAM
+                assert sink.health()['spool_pending_batches'] == 1
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        assert sink.drain() is True                # lock preč: dôkaz prejde
+        assert _episodes(db) == [('held', 'active', 'scanner')]
+        _seed(sink, 'unknown', json.dumps([list(_batch('unknown', run='r'))]))
+        # Neznámy spool: queue dole AND súbor nečitateľný ako DB → nikdy True.
+        sink._drop_queue_locked()
+        spool.write_bytes(b'not a sqlite spool')
+        assert sink.drain() is False
+        # Obnoviteľný backlog (queue dole, platný spool) drain naopak reopenne a prehraje.
+        spool.unlink()
+        _seed(sink, 'recoverable', json.dumps([list(_batch('unknown', run='r'))]))
+        sink._drop_queue_locked()
+        assert sink.drain() is True
+        with _captured_logs():
+            sink.close()
+        assert sorted(k for k, *_ in _episodes(db)) == ['held', 'unknown']
+
+
+def test_drain_replays_more_than_eight_spool_batches():
+    """Spool limit 8 na _drain_locked volanie nesmie stačiť na falošný True:
+    drain() opakuje replay, kým spool nie je dokázane prázdny."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        for i in range(10):
+            _seed(sink, f'b{i}', json.dumps([list(_batch(f'k{i}', run='r', since=float(i)))]))
+        assert sink.drain() is True
+        assert [k for k, *_ in _episodes(db)] == [f'k{i}' for i in range(1, 10)]  # k0: recovery/interrupted
+        # k0 uzavrie recovery ako interrupted (existujúce správanie); drain prehraje všetkých 10.
+        assert sink.health()['spool_pending_batches'] == 0
+        sink.close()
+
+
+def test_drain_failed_attempt_never_bequeaths_success_and_write_invalidates():
+    """Zlyhaný drain (RAM-only pod rezervou) nezanechá dôkaz; nový zápis po
+    úspešnom draine dôkaz ruší — ďalší drain musí dokázať novú dávku znova."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=10**9)
+        with _captured_logs():
+            sink.write([_batch('held', run='r')])
+            assert sink.drain() is False
+        sink.min_free_mb = 0.0
+        assert sink.drain() is True
+        proof = sink._drained_through
+        assert proof is not None
+        assert sink.drain() is True and sink._drained_through == proof   # rovnaký dôkaz
+        with _captured_logs():
+            sink.write([_batch('after', run='r')])
+        assert sink._drained_through is None         # zápis dôkaz zrušil
+        assert sink.drain() is True                  # nová dávka dokázaná znova
+        assert _episodes(db) == [('after', 'active', 'scanner'), ('held', 'active', 'scanner')]
+        sink.close()
+
+
+def test_drain_waits_for_concurrent_producer_and_rechecks():
+    """Race: drain() počas aktívneho zápisu producenta čaká na zámku a po
+    uvoľnení rozhoduje o stave po zápise — nikdy o stave pred ním."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        entered, release = threading.Event(), threading.Event()
+        original = sink.db.write
+
+        def blocking(rows, batch_id=None):
+            entered.set()
+            release.wait(10)
+            return original(rows, batch_id=batch_id)
+
+        sink.db.write = blocking
+        results = {}
+        writer = threading.Thread(target=lambda: (sink.write([_batch('race', run='r')]),
+                                                  results.__setitem__('w', 'done')))
+        writer.start()
+        assert entered.wait(5), 'zápis sa nespustil'
+        drainer = threading.Thread(target=lambda: results.__setitem__('d', sink.drain()))
+        drainer.start()
+        time.sleep(0.3)
+        assert drainer.is_alive(), 'drain() prebehol počas aktívneho zápisu'
+        release.set()
+        writer.join(10)
+        drainer.join(10)
+        assert not writer.is_alive() and not drainer.is_alive()
+        assert results == {'w': 'done', 'd': True}, results
+        sink.db.write = original
+        assert _episodes(db) == [('race', 'active', 'scanner')]
+        sink.close()
+
+
+def test_drain_unknown_history_and_forced_close_fail_closed():
+    """ScannerHistory bez drain podpory (holý ArbHistory) → None, nikdy True;
+    forced close po úspešnom draine dôkaz ruší a drain/close zostávajú False."""
+    from .scanner_arb_history import HistorySink, ScannerHistory
+    from .inspector.arb_history import ArbHistory
+    with tempfile.TemporaryDirectory() as d:
+        plain = ScannerHistory(ArbHistory(str(Path(d) / 'plain.db'), producer='scanner'))
+        assert plain.drain() is None
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([_batch('x', run='r')])
+        assert sink.drain() is True
+        assert sink.close(force=True) is True        # force na prázdnom sinku zavrie…
+        assert sink.close() is False                 # …ale opakované close už netvrdí čistý stav
+        assert sink.drain() is False                 # forced close nie je proven drain
+
+
+def test_close_nonforced_fails_closed_on_quarantine_loss_and_failed_recovery():
+    """Non-forced close nesmie tvrdiť čistý stav pri karanténe, known-loss ani
+    zlyhanej recovery — a jediný close(force=True) po takejto histórii už nesmie
+    'prepísať' dôkaz čistej cesty. Po odmietnutom close sink funguje normálne."""
+    from .scanner_arb_history import HistorySink
+    # karanténa
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        _seed(sink, 'poison', 'not-json')
+        with _captured_logs():
+            assert sink.drain() is False
+            assert _quarantine_rows(sink)
+            assert sink.close() is False          # karanténa = fail-closed
+        assert sink.drain() is False
+        sink.close(force=True)
+        assert sink.close() is False              # force nikdy nezíska dôkaz čistej cesty
+    # known-loss: volatile FIFO plná → odmietnutá dávka je známa strata; ani po
+    # uvoľnení rezervy drain/close nesmú tvrdiť čistý stav.
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=10**9)
+        with _captured_logs():
+            for i in range(66):
+                sink.write([_batch(f'f{i}', run='r')])
+            assert sink.lost_batches >= 1          # overflow nad 64 = known loss
+            assert sink.drain() is False
+        sink.min_free_mb = 0.0
+        assert sink.drain() is False              # strata pretrváva; drain nikdy True
+        assert sink.close() is False             # potrebný force; repeat close zostáva False
+        sink.close(force=True)
+        assert sink.close() is False
+    # failed recovery: archív pod rezervou počas drain
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=10**9)
+        with _captured_logs():
+            sink.write([_batch('held', run='r')])
+            assert sink.drain() is False
+            assert sink.close() is False          # recovery zlyhala (rezerva) → fail-closed
+            assert not sink._closed
+        sink.min_free_mb = 0.0
+        assert sink.drain() is True               # po uvoľnení rezervy sa recovery dokončí
+        assert sink.close() is True
+
+
+def test_module_drain_history_lock_init_and_atexit_clean():
+    """drain_history(): bez env → None (truthful uninitialized); s env ale ešte
+    nevytvorenou inštanciou → vytvorí ju a drainuje pod Recorder lockom.
+    atexit po čistom close() už dôkaz neruší."""
+    import surebet.scanner_arb_history as sage
+    old_env, old_inst, old_cwd = os.environ.pop('SUREBET_ARB_HISTORY_DB', None), sage._instance, os.getcwd()
+    try:
+        sage._instance = None
+        assert sage.drain_history() is None       # nenakonfigurované → neznámy stav, nie True
+        with tempfile.TemporaryDirectory() as d:
+            os.environ['SUREBET_ARB_HISTORY_DB'] = str(Path(d) / 'archive.db')
+            os.chdir(d)
+            sage._instance = None
+            assert sage.drain_history() is True   # nakonfigurované: init + proven drain
+            rec = sage._instance
+            assert rec is not None
+            assert sage.drain_history() is True   # idempotentné
+            assert rec.can_admit_scan() is True
+            sink = rec.history
+            assert sink.close() is True
+            # atexit po čistom close: dôkaz zostáva, _close_instance nesmie volať force
+            sage._close_instance()
+            assert sink.drain() is True
+            assert sink.close() is True
+    finally:
+        if old_env is None:
+            os.environ.pop('SUREBET_ARB_HISTORY_DB', None)
+        else:
+            os.environ['SUREBET_ARB_HISTORY_DB'] = old_env
+        sage._instance = old_inst
+        os.chdir(old_cwd)
+
+def test_atexit_hidden_refusal_force_close_subprocess():
+    """Observe the registered exit handler, not a direct call to close()."""
+    import subprocess
+    import sys
+    code = """
+import atexit, json, sys
+import surebet.scanner_arb_history as history
+
+@atexit.register
+def observe():
+    print(json.dumps([sink._closed, sink.db is None, sink.queue is None, sink.drain()]))
+
+sink = history._recorder().history  # registers the actual handler after observe
+sink.min_free_mb = 0
+assert sink.drain()
+if sys.argv[1] == "quarantine":
+    sink._queue().execute("INSERT INTO quarantine(batch,payload,reason) VALUES ('bad','?','test')")
+    assert sink.close() is False and not sink._closed
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+           "SUREBET_ARB_HISTORY_DB": "archive.db"}
+    for mode in ("quarantine", "clean"):
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run([sys.executable, "-c", code, mode], cwd=d, env=env,
+                               capture_output=True, text=True, timeout=30)
+            assert p.returncode == 0, p.stderr
+            assert json.loads(p.stdout) == [True, True, True, mode == "clean"], (p.stdout, p.stderr)
+            if mode == "quarantine":
+                with sqlite3.connect(Path(d) / "arb-history-pending.sqlite3") as db:
+                    assert db.execute("SELECT batch FROM quarantine").fetchall() == [("bad",)]
+
+
+def test_drain_zero_progress_raise_ignore_returns_failure():
+    """SQLite RAISE(IGNORE) na DELETE/INSERT v replayi: riadok ostane, drain musí
+    vrátiť False (žiadny spin) a doubled pokus nesmie byť True. Po odstránení
+    triggera ten istý sink drainuje normálne."""
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        _seed(sink, 'stuck', json.dumps([list(_batch('stuck', run='r'))]))
+        q = sink._queue()
+        q.execute("CREATE TRIGGER block_del BEFORE DELETE ON pending BEGIN SELECT RAISE(IGNORE); END")
+        with _captured_logs():
+            assert sink.drain() is False          # zero progress → failure, nie spin
+            assert sink.drain() is False
+        assert sink.lost_batches == 0             # nič sa nestratilo
+        q.execute("DROP TRIGGER block_del")
+        assert sink.drain() is True
+        assert _episodes(db) == [('stuck', 'active', 'scanner')]
+        sink.close()
+
+
+def test_quiesce_handshake_locked_spool_retry_and_identity():
+    """Pre-stop handshake v živom PID: identita zlyhá bez quiesce; so zamknutým
+    archívom+spoolom drain zlyhá, proces ostáva živý/quiesced bez ack; retry po
+    odomknutí drainuje tú istú dávku bez znovuadmisie skenu."""
+    import surebet.scanner_arb_history as sage
+    from .scanner_arb_history import HistorySink, ScannerHistory
+    from .scanner_control import ControlServer, process_starttime
+    old_env, old_inst = os.environ.get('SUREBET_ARB_HISTORY_DB'), sage._instance
+    sage._instance = None
+    srv = None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            db, spool, cwd = Path(d) / 'archive.db', Path(d) / 'pending.db', os.getcwd()
+            os.chdir(d)
+            os.environ['SUREBET_ARB_HISTORY_DB'] = str(db)
+            sink = HistorySink(db, spool, 'r', min_free_mb=0)
+            sink.write([])
+            rec = ScannerHistory(sink, 'r')
+            sage._instance = sage._instance or rec
+            holder = sqlite3.connect(db, isolation_level=None)
+            spool_holder = sqlite3.connect(spool, isolation_level=None)
+            try:
+                holder.execute("BEGIN EXCLUSIVE")
+                holder.execute("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)")
+                if not spool.exists():
+                    sink._queue()
+                spool_holder.execute("BEGIN EXCLUSIVE")
+                spool_holder.execute("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)")
+                with _captured_logs():
+                    sink.write([_batch('held', run='r')])
+                    assert sink.volatile_count == 1   # obe DB zamknuté -> pozorovanie ostáva v RAM
+                    assert sage.scan_admissible() is False
+                sock = str(Path(d) / 'ctl.sock')
+                srv = ControlServer(sock, lambda to: (sage.begin_quiesce(), (sage.drain_history() is True, None, {}))[1])
+                srv.start()
+                import socket as _s, secrets as _sec
+                def raw_req(payload):
+                    with _s.socket(_s.AF_UNIX, _s.SOCK_STREAM) as c:
+                        c.settimeout(10); c.connect(sock)
+                        c.sendall((json.dumps(payload) + "\n").encode())
+                        data = b""
+                        while b"\n" not in data:
+                            chunk = c.recv(8192)
+                            if not chunk: break
+                            data += chunk
+                    return json.loads(data.splitlines()[0]) if data.strip() else {}
+                good = {"version": 1, "op": "quiesce_drain", "pid": os.getpid(),
+                        "starttime": process_starttime(), "invocation_id": os.environ.get("INVOCATION_ID") or None,
+                        "nonce": _sec.token_hex(16), "timeout_sec": 5.0}
+                bad = raw_req({**good, "pid": os.getpid() + 999})
+                assert bad["ok"] is False and bad["reason"] == "identity_mismatch"
+                assert not sage._quiesced.is_set()          # misdirect nikdy nezamrzne nový proces
+                assert os.getpid() > 0                       # živý PID
+                resp = raw_req(good)
+                assert resp["ok"] is False and resp["drained"] is False   # locked -> žiadne ack
+                assert resp["pid"] == os.getpid() and resp["nonce"] == good["nonce"]
+                assert sage._quiesced.is_set()               # zostáva quiesced
+                assert sink.volatile_count == 1 and sink.health()["volatile_batches"] == 1   # v RAM, nie spool-only
+            finally:
+                holder.execute("ROLLBACK"); holder.close()
+                spool_holder.execute("ROLLBACK"); spool_holder.close()
+            with _captured_logs():
+                retry = raw_req({**good, "nonce": _sec.token_hex(16)})
+            assert retry["ok"] is True and retry["drained"] is True
+            assert _episodes(db) == [('held', 'active', 'scanner')]
+            assert sink.volatile_count == 0 and sink.health()["volatile_batches"] == 0   # tá istá RAM dávka perzistovaná pri retry
+            assert sage.scan_admissible() is False           # bez znovuadmisie
+            srv.close(); srv = None
+            os.chdir(cwd)
+    finally:
+        if srv is not None:
+            try: srv.close()
+            except Exception: pass
+        if old_env is None:
+            os.environ.pop('SUREBET_ARB_HISTORY_DB', None)
+        else:
+            os.environ['SUREBET_ARB_HISTORY_DB'] = old_env
+        sage._instance = old_inst
+        sage._quiesced.clear()
+        try:
+            os.chdir(cwd)
+        except Exception:
+            pass
+
+
+def test_quiesce_producer_timeout_and_retry_joins_both_loops():
+    """Súbežné PREMATCH+LIVE: producenti vrátane gate medzi detected/decided;
+    handshake s krátkym timeoutom = producer_timeout bez ack (živý, quiesced);
+    po uvoľnení retry perzistuje obe epizódy, žiadny nový sken po quiesce."""
+    from . import main as mp
+    import surebet.scanner_arb_history as sage
+    from .scanner_arb_history import HistorySink, ScannerHistory
+    old_env, old_inst = os.environ.get('SUREBET_ARB_HISTORY_DB'), sage._instance
+    old_q, old_pq, old_lw, old_feed, old_live = (mp._QUIESCE, mp._PREMATCH_QUIESCED,
+                                                 mp._LOOP_WAKE, mp._FEED, globals().get('_LIVE_THREAD'))
+    mp._QUIESCE, mp._PREMATCH_QUIESCED, mp._LOOP_WAKE = threading.Event(), threading.Event(), threading.Event()
+    mp._FEED = None
+    sage._instance = None
+    threads = []
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+            sink = HistorySink(db, spool, 'r', min_free_mb=0)
+            sink.write([])
+            rec = ScannerHistory(sink, 'r')
+            sage._instance = rec
+            gate, inside = threading.Event(), threading.Barrier(3)
+            def fake_scan(live, key):
+                def _scan_once(*a, **k):
+                    rec.detected(live, [], [_sb(key)], 100.0)
+                    inside.wait(timeout=10)
+                    gate.wait(15)
+                    rec.decided(live, [], [_sb(key)], 101.0)
+                    return 0
+                return _scan_once
+            orig = mp.scan_once
+            mp.scan_once = fake_scan(False, 'pre1')
+            prematch = threading.Thread(target=lambda: (mp.scan_once([], None, {}), mp._PREMATCH_QUIESCED.set()), daemon=True)
+            prematch.start(); threads.append(prematch)
+            mp.scan_once = fake_scan(True, 'live1')
+            live_t = threading.Thread(target=mp.live_loop, args=([], None, {}), daemon=True)
+            globals()['_LIVE_THREAD'] = live_t
+            mp.__dict__['_LIVE_THREAD'] = live_t
+            live_t.start(); threads.append(live_t)
+            inside.wait(timeout=10)   # obaja vnútri skenu medzi detected/decided
+            result = []
+            def hs():
+                result.append(mp._quiesce_and_drain(0.5))
+            h = threading.Thread(target=hs, daemon=True); h.start()
+            h.join(10)
+            assert not h.is_alive()
+            ok, reason, _extra = result[0]
+            assert ok is False and reason == 'producer_timeout', result
+            assert mp._QUIESCE.is_set() and sage.quiesced()
+            assert sage.scan_admissible() is False
+            gate.set()
+            mp.scan_once = orig
+            ok2, reason2, _e2 = mp._quiesce_and_drain(10.0)
+            assert ok2 is True and reason2 is None
+            prematch.join(10); live_t.join(10)
+            assert not prematch.is_alive() and not live_t.is_alive()
+            assert len(_episodes(db)) == 1 and sink.health()['volatile_batches'] == 0   # obe decided epizódy (zdieľaný group_key) trvalo zapísané
+            assert sage.scan_admissible() is False
+    finally:
+        gate.set() if 'gate' in locals() else None
+        mp.scan_once = orig if 'orig' in locals() else mp.scan_once
+        (mp._QUIESCE, mp._PREMATCH_QUIESCED, mp._LOOP_WAKE, mp._FEED) = (old_q, old_pq, old_lw, old_feed)
+        if old_live is None:
+            mp.__dict__.pop('_LIVE_THREAD', None)
+        else:
+            mp.__dict__['_LIVE_THREAD'] = old_live
+        if old_env is None:
+            os.environ.pop('SUREBET_ARB_HISTORY_DB', None)
+        else:
+            os.environ['SUREBET_ARB_HISTORY_DB'] = old_env
+        sage._instance = old_inst
+        sage._quiesced.clear()
+
+
+def test_sigint_during_inflight_scan_never_parks_or_acks():
+    """Skutočný podproces `surebet.main --demo` v izolovanom tmpdir: test-bootstrap
+    blokuje BackgroundFeed.fetch_all v hlavnom vlákne (signal.pause) vnútri
+    skutočného scan_once a značí vstup do skutočného _PREMATCH_QUIESCED.wait()
+    v handshake; rodič najprv čaká na scan flag (hlavné vlákno už je vnútri
+    scan_once — rýchly callback ho už nemôže quiescnúť pred vstupom), až potom
+    cez skutočné connect+send spustí handshake a čaká na quiesce flag
+    (žiadne sleep-dôkazy), assertne živý pending handshake bez odpovede
+    a až potom pošle skutočný SIGINT — proces skončí prvým signálom bez
+    parkovania, klient dostane EOF/ConnectionError (žiadne ACK), socket
+    súbor po exit-e zmizne (atexit close). Zámky archive+spool sú držané
+    od PRED Popen, drain nikdy nepotvrdí falošne. Exit cez KeyboardInterrupt,
+    očakávaný rc je -SIGINT alebo 130."""
+    import subprocess as _sp
+    import signal as _sig
+    import sys
+    root = str(Path(__file__).resolve().parents[1])
+    with tempfile.TemporaryDirectory(prefix="surebet-sigint-") as d:
+        tmp = Path(d)
+        db, sock = str(tmp / "arb_history.sqlite3"), str(tmp / "ctl.sock")
+        scan_flag, quiesce_flag = str(tmp / "scan-inflight.flag"), str(tmp / "quiesce-accepted.flag")
+        inv = "siginttestinv00112233"
+        env = {**os.environ, "PYTHONPATH": root,
+               "SUREBET_ARB_HISTORY_DB": db, "SUREBET_CONTROL_SOCKET": sock,
+               "INVOCATION_ID": inv, "INTERVAL_SEC": "60", "DIAG_INTERVAL_SEC": "0",
+               "LIVE_ENABLED": "0", "PULSESCORE_OFF": "1", "PULSESCORE_KEY": "",
+               "TELEGRAM_TOKEN": "", "TELEGRAM_CHAT_ID": "",
+               "TELEGRAM_LIVE_TOKEN": "", "TELEGRAM_LIVE_CHAT_ID": "",
+               "SIGINT_SCAN_FLAG": scan_flag, "SIGINT_QUIESCE_FLAG": quiesce_flag,
+               "PYTHONUNBUFFERED": "1"}
+        # Zámky PRED Popen: žiadne okno, kde by prvý zápis mohol prejsť.
+        holder = sqlite3.connect(db, isolation_level=None)
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)")
+        spool_holder = sqlite3.connect(str(tmp / "arb-history-pending.sqlite3"), isolation_level=None)
+        spool_holder.execute("BEGIN EXCLUSIVE")
+        spool_holder.execute("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)")
+        bootstrap = "\n".join([
+            "import os, signal",
+            # Runner môže dediť SIGINT ako SIG_IGN; dieťa testu musí mať
+            # explicitný default_int_handler, inak by signál ignoroval.
+            "if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:",
+            "    signal.signal(signal.SIGINT, signal.default_int_handler)",
+            "import surebet.main as mp",
+            "def _blocking_fetch_all(self):",
+            "    open(os.environ['SIGINT_SCAN_FLAG'], 'w').close()",
+            "    while True:",
+            "        signal.pause()",
+            "mp.BackgroundFeed.fetch_all = _blocking_fetch_all",
+            # Prijať-proof: flag až na vstupe do skutočného _PREMATCH_QUIESCED.wait(),
+            # t.j. keď _quiesce_and_drain už vykonal begin_quiesce()+wake a ide čakať
+            # na producenta — nie pred begin_quiesce vo wrapperi.
+            "_ev = mp._PREMATCH_QUIESCED",
+            "_orig_wait = _ev.wait",
+            "def _wait_flagged(timeout=None):",
+            "    open(os.environ['SIGINT_QUIESCE_FLAG'], 'w').close()",
+            "    return _orig_wait(timeout)",
+            "_ev.wait = _wait_flagged",
+            "mp.main()",
+        ])
+        proc = _sp.Popen([sys.executable, "-c", bootstrap, "--demo"], cwd=d, env=env,
+                         stdout=_sp.PIPE, stderr=_sp.STDOUT, text=True)
+        out = []
+        def _drain_out():
+            for line in proc.stdout:
+                out.append(line)
+        threading.Thread(target=_drain_out, daemon=True).start()
+        try:
+            # (1) Najprv scan flag: hlavné vlákno už visí vnútri scan_once.
+            # ControlServer.listen je synchrónny pred slučkou, takže keď
+            # scan flag svieti, socket už počúva — probe netreba.
+            for _ in range(480):
+                if proc.poll() is not None:
+                    raise AssertionError(f"demo skončil skôr rc={proc.returncode}\n{''.join(out[-40:])}")
+                if os.path.exists(scan_flag):
+                    break
+                time.sleep(0.25)
+            else:
+                raise AssertionError(f"scan flag sa neobjavil\n{''.join(out[-40:])}")
+            # (2) Až teraz handshake cez skutočné connect+send (vo vlákne klienta).
+            from .scanner_control import request_quiesce
+            result = {}
+            def _pending():
+                try:
+                    result['r'] = request_quiesce(sock, target_pid=proc.pid, timeout=20.0, invocation_id=inv)
+                except Exception as exc:
+                    result['e'] = exc
+            t = threading.Thread(target=_pending, daemon=True)
+            t.start()
+            # (3) Prijať-proof: flag na vstupe do _PREMATCH_QUIESCED.wait().
+            for _ in range(480):
+                if proc.poll() is not None:
+                    raise AssertionError(f"demo skončil skôr rc={proc.returncode}\n{''.join(out[-40:])}")
+                if os.path.exists(quiesce_flag):
+                    break
+                time.sleep(0.25)
+            else:
+                raise AssertionError(f"quiesce flag sa neobjavil\n{''.join(out[-40:])}")
+            # Bezprostredne pred signálom: handshake pending, žiadna odpoveď, proces živý.
+            assert t.is_alive(), f"handshake dobehol pred SIGINT: {result}"
+            assert not result, result
+            assert proc.poll() is None
+            proc.send_signal(_sig.SIGINT)
+            # Krátka wait slučka: `signal.pause()` dieťa je spoľahlivo
+            # prerušiteľné aj na macOS; rc cez KeyboardInterrupt exit je
+            # -SIGINT (signálom zabitý) alebo 130 (shell-style).
+            rc = None
+            for _ in range(150):
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                time.sleep(0.1)
+            assert rc is not None, f"dieťa po SIGINT do 15 s neskončilo\n{''.join(out[-40:])}"
+            assert rc in (-_sig.SIGINT, 130), f"SIGINT počas skenu: rc={rc}, očakával sa -{_sig.SIGINT}/130\n{''.join(out[-40:])}"
+            assert not os.path.exists(sock), "socket po exit-e musí zmiznúť (atexit close)"
+            t.join(timeout=10)
+            assert not t.is_alive(), result
+            assert 'r' not in result, result
+            assert isinstance(result.get('e'), ConnectionError), result
+        finally:
+            if proc.poll() is None:
+                proc.kill(); proc.wait(timeout=10)
+            for con in (holder, spool_holder):
+                try: con.execute("ROLLBACK"); con.close()
+                except Exception: pass
+
+
+def test_control_boundaries_fail_closed():
+    """Hranice fail-closed: non-dict/oversize request nezabije serial slučku;
+    Linux starttime=null nikdy neprejde; chmod chyba abortne bind; _identity
+    nikdy nevyhodí na non-dict."""
+    import surebet.scanner_control as ctl
+    assert ctl._identity("nope")["nonce"] is None
+    assert ctl._identity([1, 2])["nonce"] is None
+    assert ctl._identity(None)["nonce"] is None
+    base = {"version": 1, "op": "quiesce_drain", "pid": os.getpid(),
+            "starttime": ctl.process_starttime(), "invocation_id": os.environ.get("INVOCATION_ID") or None,
+            "nonce": "a" * 32, "timeout_sec": 5.0}
+    assert ctl._valid(base) is True
+    if os.path.isdir("/proc"):
+        assert ctl._valid({**base, "starttime": None}) is False   # Linux: null nikdy neprejde
+    else:
+        assert ctl._valid(base) is True   # macOS dev: /proc niet, starttime=None je jediný tvar
+    assert ctl._valid({**base, "starttime": -999}) is False
+    assert ctl._valid({**base, "starttime": -1}) is False   # shared failure sentinel nikdy neprejde
+    _orig = ctl.process_starttime
+    try:
+        ctl.process_starttime = lambda pid=None: -1
+        assert ctl._valid({**base, "starttime": -1}) is False
+        ctl.process_starttime = lambda pid=None: None
+        assert ctl._valid({**base, "starttime": -1}) is False
+        assert ctl._valid({**base, "starttime": None}) is (False if os.path.isdir("/proc") else True)
+    finally:
+        ctl.process_starttime = _orig
+    assert ctl._valid("nope") is False and ctl._valid(None) is False and ctl._valid([1]) is False
+    calls = []
+    srv = None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            sock = str(Path(d) / 'ctl.sock')
+            srv = ctl.ControlServer(sock, lambda to: calls.append(to) or (True, None, {}))
+            srv.start()
+            import socket as _s
+            def send_raw(data):
+                with _s.socket(_s.AF_UNIX, _s.SOCK_STREAM) as c:
+                    c.settimeout(5); c.connect(sock); c.sendall(data)
+                    out = b""
+                    while b"\n" not in out:
+                        chunk = c.recv(8192)
+                        if not chunk: break
+                        out += chunk
+                return json.loads(out.splitlines()[0]) if out.strip() else {}
+            r1 = send_raw(b'"just-a-string"\n')
+            assert r1["ok"] is False and r1["reason"] == "bad_request", r1
+            r2 = send_raw(b'[1,2,3]\n')
+            assert r2["ok"] is False and r2["reason"] == "bad_request", r2
+            r3 = send_raw(b'x' * (ctl._MAX_REQ + 100) + b'\n')
+            assert r3.get("ok") is False, r3
+            assert calls == []
+            good = send_raw((json.dumps(base) + "\n").encode())
+            assert good["ok"] is True and good["drained"] is True, good
+            assert len(calls) == 1
+            srv.close(); srv = None
+            orig = os.chmod
+            try:
+                os.chmod = lambda *a, **k: (_ for _ in ()).throw(OSError("denied"))
+                try:
+                    ctl.ControlServer(sock, lambda to: (True, None, {})).start()
+                    raise AssertionError('chmod chyba mala abortovať bind')
+                except SystemExit:
+                    pass
+            finally:
+                os.chmod = orig
+    finally:
+        if srv is not None:
+            try: srv.close()
+            except Exception: pass
+
+def test_invocation_id_disposable_server_matrix_no_side_effects():
+    """Finding 2: jedna matica cez živý disposable ControlServer (raw _req +
+    request_quiesce pozitívny prípad). Zlé/falsy tvrdenia nikdy nezavolajú
+    quiesce callback; explicitné "" cez klienta fail-closed pred quiesce."""
+    import surebet.scanner_control as ctl
+    from .tests_scanner_control_smoke import _req
+    saved, calls, srv = os.environ.get("INVOCATION_ID"), [], None
+    def env(v):
+        if v is None:
+            os.environ.pop("INVOCATION_ID", None)
+        else:
+            os.environ["INVOCATION_ID"] = v
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            sock = str(Path(d) / 'ctl.sock')
+            srv = ctl.ControlServer(sock, lambda to: calls.append(to) or (True, None, {})); srv.start()
+            def raw(inv):
+                return _req(sock, {"version": 1, "op": "quiesce_drain", "pid": os.getpid(),
+                            "starttime": ctl.process_starttime(), "invocation_id": inv,
+                            "nonce": "a" * 32, "timeout_sec": 5.0}, timeout=5.0)
+            for own, bads, good in ((None, ("", 0, False, [], "x"), None),
+                                    ("", ("", 0, False, []), None),
+                                    ("inv-xyz", (None, "", 0, False, [], "inv-other"), "inv-xyz")):
+                env(own); calls.clear()
+                for bad in bads:
+                    r = raw(bad)
+                    assert r["ok"] is False and r["reason"] == "identity_mismatch"
+                    assert r["quiesced"] is False and r["drained"] is False, r
+                assert calls == [], calls
+                # Linux /proc reflects the exec environment, not this test's os.environ edits.
+                resp = raw(good) if good is None else ctl.request_quiesce(
+                    sock, target_pid=os.getpid(), timeout=5.0, invocation_id=good)
+                assert resp["ok"] is True and resp["drained"] is True, resp
+                assert resp["invocation_id"] == (own or None) and calls == [5.0], (resp, calls)
+            env(None); calls.clear()
+            try:
+                ctl.request_quiesce(sock, target_pid=os.getpid(), timeout=5.0, invocation_id="")
+                raise AssertionError('invocation_id="" mala fail-closed')
+            except ConnectionError:
+                pass
+            assert calls == [], calls
+    finally:
+        if srv is not None:
+            srv.close()
+        env(saved)
+
+
+def test_target_identity_proc_environ_empty_normalizes():
+    """Only an empty value discovered in the target process normalizes to None."""
+    import subprocess
+    import sys
+    import surebet.scanner_control as ctl
+    assert ctl.target_identity(os.getpid(), "")["invocation_id"] == ""
+    if not os.path.isdir("/proc"):
+        return
+    for initial, expected in (("", None), ("test-service", "test-service")):
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+                              env={**os.environ, "INVOCATION_ID": initial}) as child:
+            try:
+                assert ctl.target_identity(child.pid)["invocation_id"] == expected
+            finally:
+                child.communicate(b"\n", timeout=5)
 
 
 if __name__ == '__main__':
