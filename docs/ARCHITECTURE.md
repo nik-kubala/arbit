@@ -1,0 +1,207 @@
+# Architektúra surebet-scanner — aktuálny stav a cieľový inkrementálny základ
+
+**Dátum:** 2026-12-05  
+**Stav dokumentu:** Aktualizované po dokončení **Vlny 2A (Shared Core Integration)** — všetky štyri workstreamy Vlny 1 (`Matching & Arbitrage`, `Fortuna`, `Nike`, `Tipos`) sú zlúčené, prepojené cez zdieľané kontrakty a otestované offline na jednej integračnej vetve.  
+**Zdroje pravdy:**
+- Produkčný server `proxmox2` (read-only audit 2026-12-04/05 — produkcia ostala **nedotknutá**, `ACCESS-STOP` Tiposu nedotknutý).
+- Zjednotený Git základ: `integration/unified-baseline-2026-12` @ `f7d4a0a397c46cf84692ece9e0dee552eee94121` (`f7d4a0a`).
+- Zdieľané kontrakty Vlny 0: `feat/shared-core-contracts` @ `5b377907e7624d69e6031f7f9f26220c5308bc7f` (`5b37790`).
+- **Integrovaná vetva Vlny 2A:** `integration/wave2a-shared-core` @ **`6c7f0aa11bffbd9064e8b395cbc32c4b1376c145`** (`6c7f0aa`, worktree `/tmp/surebet-wave2a`), obsahujúca všetky štyri commity Vlny 1 (`f9eeb6e`, `e754789`, `03d434d`, `aea91c5`).
+- Porovnávacie audity a implementačné reporty v `/Users/nkubala/Projekty/surebet docs/{Matching,Fortuna,Nike,Tipos}/`.
+
+---
+
+## 1. Legenda stavu komponentov
+
+V celom dokumente rozlišujeme šesť stavov, aby lokálne integrované ani plánované časti nikdy nevyzerali ako už nasadené v produkcii:
+
+| Značka | Význam |
+|---|---|
+| **[NASADENÉ]** | Reálne beží alebo je nakonfigurované v produkcii na `proxmox2` (k 2026-12-05; nebolo menené). |
+| **[INTEGROVANÉ VO VLNE 2A]** | Implementované vo Vlne 0/1, zlúčené a krížovo prepojené na `integration/wave2a-shared-core` (`6c7f0aa`), otestované offline (Python 3.11, Python 3.14, Node 22); **zatiaľ nenasadené v produkcii**, predvolene zachováva legacy správanie. |
+| **[NEAKTÍVNE V KÓDE]** | Existuje v repozitári alebo na produkcii, ale je vypnuté konfiguráciou (`legacy` TTL, `MATCH_STORE=0`, prázdny register) alebo `ACCESS-STOP`. |
+| **[NAVRHOVANÉ — VLNA 2B]** | Zostávajúca zdieľaná funkcionalita (fail-closed proxy transport, 10-min outage alerting, Inspector tlačidlo na nahlásenie zlého párovania, zobrazenie neistého settlementu, ROI ≥ 20 % review flag, `surebetctl config`, plná C12 telemetria) plánovaná na Vlnu 2B pred priamym nasadením vo Vlne 3. |
+| **[VLNA 3 — NASADENIE]** | Nasadenie jedného čistého releasu na `proxmox2` a priame praktické testovanie v produkčnom Inspectore (samostatná Vlna 2C bola zrušená). |
+| **[ODLOŽENÉ]** | Zmysluplné zjednotenie odložené na budúci veľký refaktoring (zvyšných 6 stávkoviek, plný SDK, prepis JS↔Python). |
+---
+
+## 2. Aktuálna architektúra (realita produkcie k 2026-12-05)
+
+### 2.1 Produkčný dátový tok a procesy (`proxmox2`)
+
+Systém je rozdelený na štyri samostatné vrstvy komunikujúce cez lokálne HTTP rozhrania (`127.0.0.1`):
+
+```mermaid
+flowchart LR
+  subgraph Native["Natívne Python kolektory"]
+    F["surebet-server-fortuna :8770<br/>(venv 6c70d51 + kód ebca280)<br/>[NASADENÉ]"]
+    T["surebet-server-tipos :8772<br/>(6c70d51) — ACCESS-STOP<br/>[NASADENÉ / STOPNUTÉ]"]
+  end
+
+  subgraph Browser["Browser / CDP zber"]
+    XVFB["Xvfb :92 + Chromium :9223<br/>[NASADENÉ]"]
+    AUTO["automat@prematch (Node 22)<br/>tools/bet365-cdp @ 8055adb<br/>[NASADENÉ]"]
+    GW["surebet-server-gateway :8780<br/>(venv 94223a5 + kód 8055adb)<br/>OddsStore + sites.json<br/>[NASADENÉ]"]
+    XVFB --> AUTO
+    AUTO -->|POST /api/ingest gzip<br/>GET /api/ingest-wanted| GW
+  end
+
+  subgraph Consumers["Spracovanie a kontrola"]
+    SCAN["surebet-server-scanner<br/>(6776d71) RemoteAdapter + OddsStore<br/>Telegram OFF, MATCH_STORE=0<br/>[NASADENÉ]"]
+    INSP["surebet-server-inspector :8790/:8791<br/>(6776d71) Hub + 8× OddsStore + SQLite<br/>ArbSearch A/B + Kvalita + Prenos<br/>[NASADENÉ / AKTÍVNE]"]
+    MON["surebet-server-monitor<br/>(53342a8) cgroup + PSI -> status.json<br/>[NASADENÉ / AKTÍVNE]"]
+    GUARD["collection-guard (53342a8)<br/>CPU PSI ≥20 % = STOP<br/>[FAILED 4.12. 21:57]"]
+  end
+
+  F -->|GET /odds/v1/changes| SCAN
+  T -.->|GET /odds/v1/changes| SCAN
+  GW -->|GET /odds/v1/changes| SCAN
+  F -->|GET /odds/v1/changes| INSP
+  GW -->|GET /odds/v1/changes| INSP
+  MON -->|status.json| INSP
+  GUARD -.->|BindsTo + live-approved| F
+  GUARD -.->|BindsTo + live-approved| AUTO
+  GUARD -.->|BindsTo + live-approved| GW
+  GUARD -.->|BindsTo + live-approved| SCAN
+```
+
+### 2.2 Skutočný stav nasadenia a zjednotenie Git rodokmeňa
+
+Produkcia na `proxmox2` dnes **nebeží z jedného commitu**, ale zo skladačky systemd drop-in súborov (až 7 vrstiev na službu). Lokálny hlavný checkout `/Users/nkubala/Projekty/surebet-scanner` ostáva nedotknutý na vetve `feat/tipsport-dashboard` (`72cdd8e`).
+
+| Služba na `proxmox2` | Efektívna binárka (venv) | Efektívny kód (`PYTHONPATH` / `WorkingDirectory`) | Stav k 2026-12-05 (bez zmeny) |
+|---|---|---|---|
+| `surebet-server-collection-guard` | `current` (`53342a8`) | `current` (`53342a8`) | **failed** od 4.12. 21:57:48 CET (`CPU PSI some avg10 25,24 % ≥ 20 %`) |
+| `surebet-server-fortuna` | `6c70d5184ddc` | `fortuna-prematch-ebca28049a42` (+ `FORTUNA_PREMATCH_MAX_RPS=10`) | inactive/dead (zastavené guardom) |
+| `surebet-server-tipos` | `6c70d5184ddc` | `6c70d5184ddc` | inactive/dead + trvalý **`ACCESS-STOP`** (`302 → offline.etipos.sk`, nedotknuté) |
+| `surebet-server-gateway` | `94223a52ead0` | `8055adb783da` | inactive/dead (zastavené guardom); `sites.json`: chance `denied`, tipsport `rate_limited`, doxxbet/stake `disabled` |
+| `surebet-server-automat@prematch` | Node 22 | `8055adb783da/tools/bet365-cdp` | inactive/dead (zastavené guardom) |
+| `surebet-server-scanner` | `6776d710485e` | `6776d710485e` | inactive/dead (zastavené guardom) |
+| `surebet-server-inspector` | `6776d710485e` | `6776d710485e` | **active/running** (`:8790` UI/API, `:8791` push ingest; 4 GB RSS) |
+| `surebet-server-monitor` | `current` (`53342a8`) | `current` (`53342a8`) | **active/running** (`surebet-host-status/1`) |
+
+**Zjednotený integračný stav (hotové po Vlne 2A):**
+- Vetva `integration/unified-baseline-2026-12` (`f7d4a0a`) spája všetky produkčné opravy (`8055adb` + `d92968c` + `7187405` + `3abdcd2` + `e588cf5` + `ebca280`).
+- Vetva `feat/shared-core-contracts` (`5b37790`) doplnila kontrakty Vlny 0 (C1–C7, C13, `RouteRegistry`, JS foundation).
+- **Integračná vetva `integration/wave2a-shared-core` (`6c7f0aa`, `/tmp/surebet-wave2a`)** čistým `--no-ff` zlúčením bez jediného konfliktu spája všetky 4 vetvy Vlny 1 (`feat/matching-identity-review` @ `f9eeb6e`, `feat/fortuna-v2-acquisition` @ `e754789`, `feat/nike-v2-acquisition` @ `03d434d`, `feat/tipos-v2-offline` @ `aea91c5`) a rieši všetky integračné CR závislosti.
+
+---
+
+## 3. Inventár duplikácií a stav po Vlne 2A
+
+| Oblasť | Stav v produkcii (`proxmox2`) | Stav na `integration/wave2a-shared-core` (`6c7f0aa`) | Čo ostáva na Vlnu 2B / Vlnu 3 |
+|---|---|---|---|
+| **Kontinuita, `CLOCK_AHEAD_SEC`, `esport_game`** | `CLOCK_AHEAD_SEC` v 3 súboroch; `esport_game` bez kanonického prenosu | **[INTEGROVANÉ VO VLNE 2A]** `contract.py` + optimalizované `_as_map()` / `_availability_at()` v `bridge.py`; `Event.esport_game` kanonicky tečie z Fortuny/Niké cez `bridge.py` do `matcher.py` / `confidence.py` / `match_store.py`; SRL filter v adaptéroch aj bridge | Nasadenie vo Vlne 3 |
+| **PREMATCH TTL (`max_age`)** | 7 rôznych TTL (120 s / 300 s / 360 s / 600 s / >2000 s) | **[INTEGROVANÉ VO VLNE 2A]** `PrematchFreshnessPolicy` (300 s / `legacy` default) napojené vo Fortune, Niké, Tipose aj `publication.py` | Aktivácia `unified_300s` až po nasadení a schválení vo Vlne 3 |
+| **Boost a revalidácia (C4)** | Gateway bez `/odds/v1/boost`; `/api/ingest-verify` stub | **[INTEGROVANÉ VO VLNE 2A]** Natívne `refresh()` (Fortuna/Tipos), Gateway `/odds/v1/{boost,refresh}` + `/api/ingest-verify`, `main.mjs` → `NikeCollector.attachVerifyPoller(api)`, Scanner `_verify_ingest()` s `force_fresh` | Kalibrácia timeoutov na produkcii vo Vlne 3 |
+| **Overlap prioritizácia (C3)** | Žiadny signál z Matchingu do kolektorov | **[INTEGROVANÉ VO VLNE 2A]** Producent `inspector/overlap_export.py` (`GET /api/overlap/v1` + atomický JSON) ↔ `OverlapConsumer` (súbor aj loopback HTTP URL cez `default_overlap_consumer()`) zapojený v Gateway, Fortune, Niké a Tipose | Zapnutie `--overlap-file`/`--overlap-url` v systemd jednotkách vo Vlne 3 |
+| **Worker pool a blokácie (C5)** | Sériové slučky, 5× duplikovaný `blockedUntil` | **[INTEGROVANÉ VO VLNE 2A]** `PacedWorkerPool` (Python), `pool.mjs` (`K <= 8` v Niké), `blocked.mjs` s jednotnými numerickými HTTP kódmi (`401`/`403`/`407`/`429`) a `'challenge'` | Aktivácia `K > 1` po overení CPU PSI vo Vlne 3 |
+| **Adaptívne tempo a konfigurácia (C6–C7)** | 6 fragmentovaných vrstiev + 7 systemd drop-inov | **[INTEGROVANÉ VO VLNE 2A]** `bookmaker_config.py`, `source_budgets.json` (vrátane operátorom atestovanej proxy autorizácie Tiposu), propagácia `authorization_kind`/`operator_desired_max_rps`/`technical_max_rps` cez `PoliteHTTP` → `AdaptiveRate`, Tipos `capabilities_override` (`fast_cycle_sec`, `page`, `exclude_srl`) | `surebetctl config` a konsolidácia systemd drop-inov vo Vlne 2B/3 |
+| **Matching, Review Queue, `staleSister`, Deep Links** | Prázdny register (`recall 0 %`), 6 FP dier, bez Review Queue | **[INTEGROVANÉ VO VLNE 2A]** `wave1` profil, Sportradar kotvy, adaptívne učenie + karanténa, `sister_feeds.py`, `consistency.py` (20 pp), `review_queue.py` + `review_xlsx.py` + `Adapter.review_evidence()` + `submit_adapter_review_evidence()`, `/review.js` + `/api/review/*`, Deep Links L1 (Fortuna/Niké/Tipos) + Inspector UI | **Vlna 2B:** tlačidlo „Nahlásiť zlé párovanie“ v Inspectore, zobrazenie neistého settlementu s varovaním (teoretický ROI), ROI ≥ 20 % review flag |
+| **Proxy (C8) a 10-min Outage Alerting (C11)** | Chýba proxy transport aj outage alerting | **[NEAKTÍVNE / PRIPRAVENÉ ROZHRANIE]** Konfiguračná schéma a fail-closed validácia tajomstiev v `bookmaker_config.py`; Tipos proxy autorizácia zaznamenaná (`operator_attested_proxy_authorized`), `ACCESS-STOP` zachovaný | **Vlna 2B:** plný fail-closed proxy transport (Python `PoliteHTTP` + izolácia browser/CDP), centrálny 10-min outage detektor (bez Telegramu) |
+---
+
+## 4. Cieľová inkrementálna architektúra
+
+### 4.1 Princípy a rozsah prvej iterácie
+
+1. **Prvá iterácia migruje výhradne 3 stávkovky: Fortuna, Niké a Tipos (Tipos 100 % offline).** Ostatné stávkovky (SynotTip, Tipsport, Chance, Stake, DOXXbet, Bet365) si v tejto iterácii zachovávajú doterajšie správanie bez redizajnu; architektúra ostáva otvorená ich migrácii v ďalšej iterácii.
+2. **Zachovať `Collect all, classify few`** — zbierame všetky športy, zápasy, trhy a výbery; klasifikujeme len doložené trhy.
+3. **Schválená výnimka SRL:** udalosti *Simulated Reality League* sa nezbierajú a na hranici kontraktu sú vyradené (`srl_excluded`).
+4. **Žiadna migrácia jazyka ani plný SDK teraz:** Python a Node/JS ostávajú; v rámci runtimu zdieľame kód priamo, naprieč runtimami zdieľame presné kontrakty, schémy a offline konformančné testy.
+5. **Čo ostáva bookmaker-špecifické:** endpointy, akvizičná stratégia, transportná špecifika, natívny parser a ID, klasifikácia trhov a settlement sémantika, zdrojové schopnosti a generovanie deep linkov.
+
+### 4.2 Cieľový tok (zdieľané kontrakty nad existujúcou infraštruktúrou)
+
+```mermaid
+flowchart TB
+  CFG["Centralizovaná konfigurácia<br/>bookmakers.json + source_budgets.json<br/>(vrátane Tipos operator_attested_proxy_authorized)<br/>[INTEGROVANÉ VO VLNE 2A — legacy default]"]
+  CFG -.-> COL_PY
+  CFG -.-> GW
+  CFG -.-> SCAN
+  CFG -.-> INSP
+
+  subgraph Acquisition["Zber dát (1 rozpočet + AdaptiveRate + PacedWorkerPool / pool.mjs)"]
+    COL_PY["Natívne adaptéry: Fortuna v2 + Tipos v2 (offline)<br/>PoliteHTTP (rate metadata) + PacedWorkerPool + refresh()<br/>+ OverlapConsumer + Adapter.review_evidence() + Deep Links L1<br/>[INTEGROVANÉ VO VLNE 2A; Tipos ACCESS-STOP zachovaný]"]
+    AUTO_JS["CDP Automat: Niké v2 (ostatní bezo zmeny)<br/>adaptive-rate.mjs + pool.mjs (K<=8) + blocked.mjs (numeric HTTP)<br/>+ main.mjs -> attachVerifyPoller(api)<br/>[INTEGROVANÉ VO VLNE 2A]"]
+    GW["CDP Gateway :8780<br/>OddsStore + /odds/v1/{boost,refresh} + /api/ingest-verify<br/>+ /api/ingest-wanted (OverlapConsumer file/URL)<br/>[INTEGROVANÉ VO VLNE 2A]"]
+    AUTO_JS <-->|ingest + wanted + verify| GW
+  end
+
+  subgraph Core["Matching, Arbitráž, Review Queue a Deep Links"]
+    SCAN["Scanner<br/>OddsStore (per-market TTL 300s / legacy) -> bridge (Event.esport_game)<br/>-> wave1 Matching (kotvy + učenie + karanténa) -> Arbitráž<br/>-> 20pp anomália + staleSister -> Revalidácia (C4) -> publication.validate()<br/>[INTEGROVANÉ VO VLNE 2A]"]
+    INSP["Inspector :8790 (RouteRegistry + /review.js)<br/>Kvalita + Prenos + Review Queue (3 kategórie) + XLSX<br/>+ Deep Links UI + Overlap Export (/api/overlap/v1)<br/>[INTEGROVANÉ VO VLNE 2A]<br/>---<br/>Vlna 2B: Nahlásiť zlé párovanie + Neistý settlement UI +<br/>ROI ≥20% flag + 10-min Outage Alerting + Proxy C8"]
+  end
+
+  COL_PY -->|GET /odds/v1/changes| SCAN
+  GW -->|GET /odds/v1/changes| SCAN
+  COL_PY -->|GET /odds/v1/changes| INSP
+  GW -->|GET /odds/v1/changes| INSP
+
+  SCAN -->|POST /odds/v1/refresh & /boost<br/>(v rámci toho istého rate rozpočtu)| COL_PY
+  SCAN -->|POST /odds/v1/refresh & /boost| GW
+
+  INSP -->|surebet-overlap/1 (JSON / loopback HTTP)| COL_PY
+  INSP -->|surebet-overlap/1 (JSON / loopback HTTP)| GW
+```
+
+### 4.3 Kľúčové architektonické rozhodnutia (vrátane schválených úprav)
+
+1. **Jednotné PREMATCH TTL = 300 s s trojstupňovou čerstvosťou `[IMPLEMENTOVANÉ VO VLNE 0 — režim legacy default]`:**
+   - **Candidate freshness TTL (`300 s`):** maximálny vek per-market potvrdenia pre generovanie kandidátov.
+   - **Collection refresh targets (`<< 300 s`):** horizontové ciele zberu chápané ako **kapacitne závislé ciele**, nie nepodmienené záruky (plánovač chráni background pred hladovaním, hlási zmeškané ciele a `capacity_insufficient`, nikdy neporušuje rate rozpočet).
+   - **Publication verification freshness:** konfigurovateľné počiatočné hodnoty (`15 s` bez revalidácie, `30 s` max vek po revalidácii, `15 s` pre vysoko ziskových kandidátov, `4 000 ms` počiatočný refresh timeout — vyžaduje kalibráciu podľa architektúry zdroja).
+   - **Prísna sémantika `confirmed_at`:** trh bez vlastného `confirmed_at` **nesmie automaticky zdediť `fixture.confirmed_at`**, pokiaľ nie je doložené, že dané pozorovanie tento trh skutočne potvrdilo (`header_only_confirm=True` blokuje dedenie; nepotvrdený trh nemôže byť publikovaný ako `VERIFIED`).
+   - **Rekalkulácia z čerstvých dát:** samotný stav `status="refreshed"` nestačí; odpoveď musí obsahovať potvrdenie žiadaných trhov/výberov a Scanner vždy prepočíta arbitráž z aktualizovaných pozorovaní.
+
+2. **Cenové anomálie, 3-stavový settlement a ručné opravy párovania `[INTEGROVANÉ VO VLNE 2B]`:**
+   - **Nesúhlas favorita (`favourite_disagreement_pp = 20.0`):** konfigurovateľný signál anomálie, **nie trvalé zamietnutie** — príležitosť ostáva viditeľná v Inspectore, vyvolá čerstvú revalidáciu (`force_fresh=True`) a nevyriešené prípady idú do `odds_anomaly` Review Queue.
+   - **ROI ≥ 20 % (`high_roi_review_threshold_pct = 20.0`):** samostatný príznak `"high_roi_review"` (oddelený od 20 p. b. nesúhlasu favorita a od 10 % `high_profit_recheck`). Príležitosť ostáva viditeľná s odznakom, automaticky sa zapíše do Review Queue (`category="odds_anomaly"`) a vynúti čerstvú revalidáciu (`force_fresh=True`). **Stále neexistuje žiadny maximálny povolený ROI limit.**
+   - **3-stavová kompatibilita vyhodnotenia (`settlement_status`):** `compatible` (overená), `unknown` (zostáva viditeľná s výrazným upozornením **„Potentially incompatible settlement rules“** a konkrétnym dôvodom; `actionable=False`) a `incompatible` (nikdy nie je akčný surebet; `actionable=False`).
+   - **Ručné nahlásenie zlého párovania („Incorrect match“):** tlačidlo na každej karte príležitosti v Inspectore (`POST /api/arb/incorrect-match`) uloží celý prípad do `ReviewQueue`, zapíše `pair` override `verdict="different"` do `MatchStore` (blokuje okamžité znovuvytvorenie auto-učením v `observe_cross_book_events` bez zneplatnenia nesúvisiacich mapovaní) a okamžite zneplatní príležitosť.
+   - **End-to-end revalidácia kurzov (`ArbRevalidator` + `Hub.refresh_market` + `Runner.refresh`):** pri objavení príležitosti (alebo po kliku „Overiť kurzy“) vyžiada cielený refresh postihnutých trhov cez `POST /odds/v1/refresh`, po potvrdení stiahne čerstvé kurzy, prepočíta profit a v UI jasne rozlišuje stavy `detected` → `refreshing` → `confirmed` / `invalidated` (s deduplikáciou, `fresh_enough` skratkou a 15 s ochranou pred slučkami).
+
+3. **Zdieľaný 5-vrstvový model tempa a autorizácie `[INTEGROVANÉ VO VLNE 2A]`:**
+   - Prísne oddeľujeme: (1) **autorizáciu zdroja** (Fortuna a Niké: `operator_attested_unrestricted`; Tipos: `offline_bulk_restricted` + **`proxy_authorization_kind: "operator_attested_proxy_authorized"`** na základe e-mailového súhlasu operátora, s aktívnym `ACCESS-STOP` zachovaným do Vlny 3), (2) **operátorský cieľový strop** (`desired_max_rps`: Fortuna/Niké `20.0`, Tipos `2.0`), (3) **technický strop** (`technical_max_rps`), (4) **naučené adaptívne tempo** (`current_rps` z `AdaptiveRate`) a (5) **skutočne namerané tempo** (`observed_rps`).
+   - Žiadne vyššie tempo ani proxy sa neaktivuje v produkcii počas Vlny 2A; `AdaptiveRate`, pacing, backoff, `Retry-After`, `ACCESS-STOP` a host ochrany ostávajú povinné.
+4. **Zdieľané bookmaker deep linky (3-úrovňový kontrakt `surebet-deeplink/1`) `[IMPLEMENTOVANÉ VO VLNE 0]`:**
+   - Jednotný kontrakt (`surebet/ingestion/deeplink.py`) recyklujúci `Fixture.url` a natívne ID (`fixture_id`, `market_id`, `selection_id`) v troch úrovniach:
+     - **Úroveň 1 — Odkaz na zápas (primárna požiadavka):** priame otvorenie zápasu v Inspectore bez ručného hľadania.
+     - **Úroveň 2 — Odkaz na trh/výber:** kde ho stávkovka preukázateľne podporuje.
+     - **Úroveň 3 — Predvyplnený tiket (betslip prefill):** nižšia priorita, iba kde existuje legitímny mechanizmus; **nikdy** nepodáva ani nepotvrdzuje stávku, nikdy neautomatizuje prihlásenie, nikdy nie je aktívny pre neoverenú arbitráž.
+   - Povinná validácia HTTPS schémy, povolených domén stávkovky a odstránenie/zamietnutie akýchkoľvek tokenov, session ID či prihlasovacích údajov. Žiadne hádané URL; nepodporované úrovne sú explicitne označené.
+   - Prvá iterácia: **Fortuna, Niké, Tipos (len offline z uchovaných dôkazov)**; Tipsport je mimo rozsahu počas obmedzenia prístupu. Generovanie vlastnia adaptéry, zdieľané vykreslenie v Inspectore vlastní Matching & Arbitrage.
+
+5. **Overlap signál, Refresh/Boost, `staleSister`, Review Queue + XLSX, Proxy a Outage Alerting `[INTEGROVANÉ VO VLNE 2B]`:**
+   - **Overlap (`surebet-overlap/1`):** producent v Inspectore (`overlap_export.py`, opravený Wave 1 defekt `comp.sbs`/`p.groups` v `arb.py`) ↔ konzumenty vo Fortune, Tipose a Gateway (`overlap.py` súbor + loopback HTTP, `overlap.mjs`).
+   - **Refresh/Boost (`/odds/v1/boost`, `/odds/v1/refresh`, `/api/ingest-verify`):** plne prepojené z Inspectora (`ArbRevalidator` → `Hub.refresh_market`), Scannera (`main._verify_ingest` → `Runner.refresh`), Gateway a zberačov (Fortuna, Niké, Tipos).
+   - **`staleSister` (C9) & Review Queue + XLSX (C10):** `ReviewQueue` prijíma hlásenia „Incorrect match“, vysoké ROI ≥ 20 % aj `market_review` dôkazy z Fortuny, Niké a Tiposu (`sync_ops_review_evidence`, `POST /api/review/ingest-evidence`); XLSX export/import s náhľadom, validáciou, ochranou proti vzorcom a audit logom.
+   - **Per-bookmaker fail-closed proxy (C8):** centrálne uložené v `proxies.json` (0644) + `proxy_secrets.json` (0600, redigované vo všetkých logoch a API), konfigurovateľné v Inspectore pod kartou **`#/proxy`** (`GET /api/proxies`, `POST /api/proxies/save`, `POST /api/proxies/test`), vynútené fail-closed v `PoliteHTTP` (`trust_env=False`) aj v Node/CDP (`Target.createBrowserContext` + `Fetch.authRequired`). Tipos má zaznamenané operátorom poskytnuté e-mailové oprávnenie na proxy (`operator_attested_proxy_authorized`) pri zachovaní `ACCESS-STOP`.
+   - **Centrálne notifikácie výpadkov iba v Inspectore (C11):** `OutageMonitor` (`surebet/inspector/outages.py`, `/api/outages`, `/api/outages/ack`, horná lišta `#outage-bar`) — 10-minútový prah (600 s), deduplikácia, trvalý `ACCESS-STOP` bez spamu, notifikácia obnovy s trvaním, **žiadny Telegram**.
+---
+
+## 5. Klasifikácia inkrementality a aktuálny stav komponentov
+
+| Komponent | Klasifikácia | Stav po Vlne 2A |
+|---|---|---|
+| Zjednotený základ (`integration/unified-baseline-2026-12` @ `f7d4a0a`) | **Zlúčenie existujúcich opráv** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`) |
+| `surebet-odds/1` (`contract.py`, `store.py`, `bridge.py` + `Event.esport_game` + `_as_map()` optimalizácia) | **Rozšíriť existujúce** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`) |
+| `PrematchFreshnessPolicy` (`freshness.py`) + napojenie v Fortune, Niké, Tipose, `publication.py` | **Extrahovať malý komponent** | **[INTEGROVANÉ VO VLNE 2A]** (`legacy` default) |
+| Centralizovaná konfigurácia (`bookmaker_config.py`, `source_budgets.json`, `bookmaker-config.mjs`) + `PoliteHTTP` rate metadata + Tipos proxy autorizácia | **Migrovať postupne** | **[INTEGROVANÉ VO VLNE 2A]** (legacy fallback default) |
+| Overlap producent (`overlap_export.py`) ↔ konzument (`overlap.py` file + loopback HTTP, `overlap.mjs`) | **Extrahovať malý komponent** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`) |
+| Refresh & Boost (`refresh.py`, `wire.py`, `cdp_gateway`, `main.mjs` → `NikeCollector.attachVerifyPoller`, Fortuna/Tipos `refresh()`) | **Rozšíriť existujúce** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`) |
+| Worker pool & blokácie (`transport/pool.py`, `pool.mjs`, `blocked.mjs` numerické HTTP kódy) | **Extrahovať malý komponent** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`) |
+| Matching `wave1`, Sportradar kotvy, adaptívne učenie/karanténa, `staleSister`, 20 pp anomaly, Review Queue + XLSX + `Adapter.review_evidence()`, `/review.js`, Deep Links L1 + UI | **Rozšíriť / extrahovať** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`) |
+| Fortuna v2, Niké v2, Tipos v2 (offline) akvizičné vylepšenia | **Rozšíriť adaptéry** | **[INTEGROVANÉ VO VLNE 2A]** (`6c7f0aa`; Tipos 100 % offline) |
+| **Vlna 2B:** E2E revalidácia (`revalidator.py`, `Hub.refresh_market`, `Runner.refresh`), „Incorrect match“ + Review Queue sync (`fortuna`/`nike`/`tipos`), 3-stavový settlement + ROI ≥ 20 % review, stupňovaná Niké 1X2/DC konzistencia, fail-closed per-bookmaker proxy (`proxy.py`, `proxy.mjs`, `#/proxy`), Inspector-only 10-min outage alerting (`outages.py`, `#outage-bar`) | **Rozšíriť (Vlna 2B)** | **[INTEGROVANÉ VO VLNE 2B]** (`integration/wave2b-shared-core`) |
+| **Vlna 3:** Jeden čistý release na `proxmox2` a priame praktické testovanie v produkčnom Inspectore | **Nasadenie** | **[PRIPRAVENÉ NA VLNU 3]** (po schválení operátorom) |
+| Migrácia zvyšných 6 stávkoviek (SynotTip, Tipsport, Chance, Stake, DOXXbet, Bet365), `surebetctl config` CLI, plná C12 telemetria, prepis JS↔Python, odstránenie legacy `providers/` | **Odložiť na neskôr** | **[ODLOŽENÉ]** |
+---
+
+## 6. Čo úmyselne NEZAVÁDZAME (ochrana proti over-engineeringu)
+
+- **Žiadny nový message broker (Redis/Kafka/RabbitMQ) ani nová mikroslužba.**
+- **Žiadny prepis Node/CDP do Pythonu ani naopak** a **žiadny redizajn zvyšných 6 stávkoviek** v tejto iterácii.
+- **Žiadny maximálny povolený ROI limit ani slepé zahadzovanie pri nesúhlase favorita.**
+- **Žiadne automatické podávanie stávok, prihlasovanie ani hádané deep-link URL.**
+- **Žiadne automatické obnovenie `ACCESS-STOP`, žiadna zmena produkcie, žiadne živé požiadavky na stávkovky a žiadna aktivácia 300 s TTL ani 20 RPS v produkcii.**

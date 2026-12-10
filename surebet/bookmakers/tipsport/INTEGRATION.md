@@ -38,10 +38,6 @@ Zvolený je **D**: jediný klient pre inicializáciu aj API, reláciu spravuje p
 
 Discovery a plný detail sú úplná zberová vrstva; filtrovaný pohľad je aditívna rýchla vrstva. Nenájdený výber v pohľade sa nemaže. Čas štartu požiadavky určuje poradie pretekajúcich odpovedí; čas prijatia platí iba pre explicitne doručené údaje. PREMATCH kandidát má TTL 300 s, nie automatické 300-sekundové povolenie na publikáciu.
 
-**Priorita cien.** Balík Tipsportu posiela v existujúcom pláne Gateway voliteľný `scheduling` fragment. Počíta iba ponúkané výbery, ktorých trh prešiel spoločnou klasifikáciou pre jednotlivé stávky; neznamená to zhodu zápasu ani povolenie na publikovanie. Rozlišuje posledný doklad z v2 a z konkrétneho pohľadu v3. Úplnosť trhu sa neopiera iba o vrátené bunky: čas trhu určuje aj jeho najstaršia bunka. Nový termín v poradí nikdy nemení `confirmed_at`.
-
-V detailnej fronte majú prednosť overené zápasy s vhodnými trhmi, ostatné overené zápasy a potom vhodné trhy s menej ako 120 s do expirácie alebo už po nej. Pri splatnom trhu nepokrytom hromadnými odpoveďami nemusí detail čakať 600–3 600 s na obnovu štruktúry; tá istá žiadosť sa nespúšťa v slučke. Ostávajú rezervy na nové zápasy, neklasifikovanú ponuku a vzdialené štarty. Poradie deklarovaných pohľadov vychádza z doloženého pokrytia; nový pohľad dostane prvú skúšku. Žiadny obsah plánu nezvyšuje povolené tempo, nepotvrdzuje absentujúci kurz ani nezakladá overenú identitu.
-
 ## Prečo táto stratégia
 
 Prevádzkové meranie referencie potvrdzuje, že jeden pohľad môže obslúžiť viac zápasov. Nepotvrdzuje, že lacnejšie nahradí každý detail, ani úplnosť výsledku pre všetky požadované športy. Preto má detail vlastnú kapacitu aj po získaní cien cez pohľad. Dve hráčske rodiny s opakovaným nulovým počtom mapovaných riadkov nie sú dôkaz neexistencie týchto trhov. Na diagnostiku patrí surová odpoveď a dôvod odmietnutia, nie zvyšovanie tempa.
@@ -53,10 +49,6 @@ Prevádzkové meranie referencie potvrdzuje, že jeden pohľad môže obslúži�
 ## Mapovanie na kontrakt
 
 Natívna identita je `(matchId, eventId, oppId)`; `oppNumber` je označenie výsledku, nie identifikátor. Natívny typ, pohľad, tabuľka, box a jeho podmienky sa nesmú zamieňať za dobu hry alebo settlement. Zachovávajú sa natívne ceny aj pri pozastavení; neprístupný alebo neidentifikovateľný výber nesmie overiť tip. Dôkaz významu je v `mapping.py` a v archivovaných vstupoch, nie v samotnom názve pohľadu. Nejasný rozsah, účastník, jednotka či push znamená bez výpočtu; spoločná kontrola nevydá neoverené pravidlá za kompatibilné.
-
-Účastnícke ID z `homeParticipants` / `visitingParticipants` sú lokálne pre Tipsport. O ich poradí rozhoduje začiatok požiadavky obsahujúcej tento dôkaz, nie príchod poslednej hlavičky zápasu. Zoznam bez údajov o tímoch nemení predchádzajúci dôkaz; novší detail bez tímov ruší staré ID. Výmena alebo strata ID je obsahová zmena, nie cenové potvrdenie.
-
-V produkčnej vzorke 8. 12. mali Genk – OH Leuven (`8319350`) aj Coventry – Aston Villa (`8285862`) identifikátory tímov, súťaže a ročníka, no prázdne externé `refs`. Smer, súťaž a čas zodpovedali [rozpisu Pro League](https://www.proleague.be/wedstrijden/seizoen-2026-2027-jupiler-pro-league-14-krc-genk-vs-oh-leuven-716) a [rozpisu Premier League](https://www.premierleague.com/en/news/4743152/fixture-amendments-for-premier-league-matches-in-december/). Ani jedna stránka nepriraďuje obe natívne ID stávkových zdrojov k spoločnému ID. Dôkazy sú v existujúcich návrhoch Review Queue `rq_dfe0cd12cee00e02` a `rq_21135c50934b49aa`; oba ostali `pending`, nie automaticky overené.
 
 ## Konfigurácia, spustenie, testy
 
@@ -112,20 +104,6 @@ Prevádzkové signály: v `automat.log` riadky `Tipsport: relácia pripravená�
 Prvú opravu `5b0c8dd` nahradilo v `2afa641` potvrdenie jednotlivého trhu v spoločnom kontrakte (`mc=1`). Samotný posun času ide pri najbližšom zbere dávky; cena, dostupnosť a zmena množiny trhov/výberov idú celým zápasom. Čas trhu je minimum z časov jeho vlastných buniek. Zmeny pomocných údajov v hlavičke môžu počkať 60 s. Diagnostické `extra` u čitateľa pochádza z posledného prenosu obsahu; nepoužíva sa ako dôkaz posledného kanála ani individuálneho potvrdenia.
 
 `surebetctl`: oprava `df4ed90` zachovala generácie, ale pri oddelenom Pythone a `PYTHONPATH` vybrala starý zapisovač z venv. Od 7. 12. 22:02 je nainštalovaný `70e3848450543d8b42140c30f333d0a403a1ee1c`. Berie interpreter a modul osobitne z bežiaceho procesu; pri inom pripojenom zapisovači alebo nekompatibilnej schéme zápis odmietne. `SiteStates` upravuje pôvodný dokument pod `sites.lock` a nahrádza ho atómovo. Záloha odkazu pred touto výmenou: `/root/backup-surebetctl-split-zliXPFT3/surebetctl.link`. Návrat samotného odkazu nevyžaduje reštart; so starým odkazom nepoužívať mutácie. Pri návrate nikdy neobnovovať starú kópiu produkčného `sites.json`.
-
-## Prvý detail po reštarte
-
-Gateway si v `tipsport-structure.json` pri `sites.json` pamätá, ktoré zápasy mali v plnom detaile použiteľné trhy. Súbor je viazaný na generáciu zdroja, schému a verziu klasifikátora; najviac 1 200 zápasov a 1 MiB. Prvé nasadenie začína bez súboru. Poškodený alebo nečitateľný súbor nesmie zablokovať príjem.
-
-Šiesty prvok `scheduling.tipsport.rows[matchId]` je počet známych trhov čakajúcich na detail. Slúži výlučne na poradie požiadaviek. Do OddsStore z neho neprejde cena, dostupnosť, klasifikácia ani potvrdenie. Rovnaké `eventId` a `oppId` nevylučujú zmenu periódy či vyhodnotenia. Na návrat detailovej klasifikácie treba nový detail; opakovanie detailu len kvôli bunkám obnoviteľným pohľadom nemá jeho prioritu. Rozpočet, rezerva pozadia a pravidlá presnej revalidácie sa nemenia.
-
-Ak Gateway nedáva silnejší signál a na rade je rezervovaný prvý detail, zberač preferuje zápas s vyšším natívnym `countEventTables`. Splatný kurz obnoviteľný pohľadom nie je dôvod minúť tento slot. V okne 20 detailov s aspoň štyrmi prvými čítaniami dostane pri ďalšom rezervovanom výbere prednosť najdlhšie čakajúci známy zápas, ak také čítanie v okne ešte nebolo. Počet tabuliek nehovorí nič o použiteľnosti ani o vyhodnotení trhu.
-
-Pri najmenej 20 neprečítaných splatných zápasoch so známym kladným počtom tabuliek môže plánovač venovať prvému čítaniu až 80 % detailov. Podiel klesá s radom; pri vyššej overenej priorite ostáva základná rezerva.
-
-Po reštarte automatu zápas nečerpá rezervu na prvé čítanie, ak čerstvý plán Gateway uvádza `identity: "ok"` a `detail_since_restart: true`. Stále sa môže dostať na rad ako bežný detail. Samotné čerstvé kurzy z pohľadu (`ek`, `exp`) čítanie detailu nedokazujú.
-
-`ops.detail.{never_picks,repeat_picks,gap_picks,view_covered_repeats}` meria výber práce, nie úspech na zdroji. Účinok overuj oproti rovnakým pôvodným kľúčom a podľa vlastných potvrdení trhov; samotný počet obnovených záznamov na disku nie je pokrytie.
 
 ## Známe obmedzenia
 

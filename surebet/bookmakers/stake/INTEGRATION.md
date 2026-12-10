@@ -44,8 +44,6 @@ Preskúmané bez kontaktu so stávkovkou: syntetická fixture `fixtures/prematch
 
 Dotazy sa nezmenili. Mapujeme už získavané `tournament.id`; pre ďalšie identifikačné polia nemáme doloženú schému ani odpoveď.
 
-[Dokumentácia samostatného Stake Odds Data API](https://docs-odds-data.stake.com/) ukazuje v REST dátach dvojicu `provider` a `extId` (napr. `oddin`, `od:match:457818`) aj identitu súťaže a športu. Toto rozhranie používa API kľúč. Príklad nedokladá rovnaké polia v prehliadačovom GraphQL ani väzbu na konkrétne UUID v našej ponuke. Bez sanitized odpovede s preukázaným menným priestorom a väzbou ich nepridávať do registra. Nejednoznačné páry zostávajú v spoločnom review; názvy, čas a slug nie sú overená identita.
-
 **Čo stačí na overenie páru.** UUID sú lokálne pre Stake. Spoločný register potrebuje buď zhodný identifikátor zápasu v auditovanom externom mennom priestore, alebo nezávisle overené väzby súťaže a oboch účastníkov. Zdrojové ID účastníka nie je nutné: overená väzba môže priradiť aj presný názov účastníka v danom zdroji a športe ku kanonickému účastníkovi (`identity.py`, `_derive_fixture`). Podobnosť mien, rovnaký čas ani samotné UUID súťaže takú väzbu nevytvoria.
 
 ## Konfigurácia, spustenie, testy
@@ -57,8 +55,6 @@ V `bookmakers.stake` centrálneho súboru `SUREBET_BOOKMAKERS_CONFIG`: `enabled:
 Discovery hľadá turnaje; nepotvrdzuje tým ich trhy. Prechod turnaja môže jednou odpoveďou potvrdiť viac zápasov, ale vždy len skutočne vrátené trhy. Ak je turnaj splatný, posledný prechod mal jednu stránku a obsahuje viac zápasov, plánovač použije prechod namiesto rýchleho detailu jedného zápasu. Výslovná požiadavka Scanneru na konkrétny výber má naďalej vlastné overenie. Neúspešný prvý list má prestávku 5 až 60 s; nejde o nové potvrdenie.
 
 Pri nedostatku rozpočtu rozhoduje aj počet naposledy vrátených otvorených trhov s použiteľným kurzom na stránku. Je to pomocný odhad, nie filter ponuky: zostáva rotácia športov, rezerva pre pozadie aj priorita zhody s inými zdrojmi. Hodnotiť počet rôznych zápasov a trhov potvrdených za posledných 300 s aj podiel do 30 s; samotný počet požiadaviek, rýchlosť prehľadávania katalógu ani jedno úspešné meranie na archíve nedokazujú lepšiu produkčnú čerstvosť.
-
-Ak nie je splatná žiadna bežná práca, voľný worker bez fronty môže obnoviť výnosnú stránku skôr. Použije len počet otvorených trhov s aktívnou cenou z posledného **úplného jednostránkového** prechodu budúcich udalostí. Pri 16 trhoch je predčasný interval 180 s; štvornásobná výťažnosť ho skracuje na polovicu, nikdy pod 30 s. Chybný, prázdny alebo viacstránkový prechod odhad vynuluje. Počítadlo `collector_state.lanes.spare` eviduje dokončené predčasné prechody, nie počet potvrdených trhov. Nejde o nový rozpočet, vyšší hard limit ani o skrátenie povinného intervalu ostatných turnajov.
 
 ## Ladenie
 

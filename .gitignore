@@ -64,3 +64,6 @@ ingest_status.json
 # trvalý register párovania (WP2.B1): súbor, denné zálohy, zrkadlo override, poškodené kópie
 match_registry.sqlite3*
 *_overrides.json
+
+# Graphify (generovaný graf, prestavať: graphify update .)
+graphify-out/

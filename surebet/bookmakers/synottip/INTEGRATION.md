@@ -1,12 +1,8 @@
 # Synottip – integrácia
 
 Adaptér: `surebet/bookmakers/synottip/` · identita `Synottip` (rodina `Synottip`) · web https://sport.synottip.sk/
-Stav k 8. 12. 2026: po obnovení príjmu skončila prvá navigácia nového automatu o 01:31:47 CET odpoveďou HTTP 302 na `GET https://sport.synottip.sk/`. Gateway zachoval `denied/redirect`, generáciu 2; v okne 401 bolo 0/10. Nešlo o odpoveď API. Uložená diagnostika neobsahovala `Location` ani MIME, takže cieľ a dôvod presmerovania nepoznáme.
+Stav k 5. 12. 2026: brána na `proxmox2` pozná SYNOTtip, ale produkčný automat má aktívnu iba Niké. SYNOTtip nie je v zbere; nulové počty nevyjadrujú veľkosť ponuky.
 Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný stav ich nenahrádza).
-
-Pri neznámom presmerovaní neskúšať inú URL či trasu a neodstraňovať zákaz kvôli meraniu. Staršia už otvorená karta na `/sk/najtipovanejsie` nie je dôkazom cieľa tejto 302. Až doložený podporovaný vstup umožňuje rozhodnúť o zmene navigácie; samotná zhoda domény nestačí.
-
-`tools/bet365-cdp/synottip-document.mjs` je zdrojová diagnostika pre koordinované zapojenie do automatu pred prvou navigáciou. Číta odpoveď hlavného rámca, nič neposiela a nepovoľuje presmerovanie. Zaznamená stav, bezpečnú časť rozpoznanej verejnej URL, vzťah k originu, MIME a viditeľnosť hlavičiek; neukladá hodnoty cookies, neznáme cesty, query, fragment ani telo. `*_seen=false` znamená len „CDP hlavičku neukázalo“. Produkčné vydanie `c4e55c6` tento záznam nevytváralo.
 
 ## Čo adaptér zbiera
 
