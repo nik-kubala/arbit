@@ -597,13 +597,11 @@ function renderOpsBody(d) {
 }
 
 /* Ovládanie zberu (/api/collection) + podrobné merania pamäte hosta.
-   Token ostáva len v pamäti stránky (opsToken) – nikdy cookie/localStorage/URL.
-   GET ({guard,sources,audit}) je samostatný Bearer dotaz; POST nesie presné
-   kľúče {action,confirm:true} (+source len start/stop/review, +incident/evidence
-   len review) a hlavičku X-Surebet-Operator: 1. Úspech = HTTP 200 {ok,message};
-   stav sa po akcii vždy znovu načíta, nikdy optimisticky. */
-let opsToken = "";
-let opsDraft = "";
+   Panel beží len na loopbacku (dosah cez autentifikovaný SSH tunel); broker
+   overuje peer proces Inspectora cez SO_PEERCRED, heslo sa ne zadáva.
+   POST nesie presné kľúče {action,confirm:true} (+source len start/stop/review,
+   +incident/evidence len review) a hlavičku X-Surebet-Operator: 1.
+   Úspech = HTTP 200 {ok,message}; stav sa po akcii vždy znovu načíta, nikdy optimisticky. */
 const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport"];
 const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK" };
 const OPS = { data: null, err: null, errStatus: null, fetchedAt: 0, inflight: false, pending: null, confirmKey: null, reviewFor: null, evidence: {}, incident: {}, msg: "", ok: true };
@@ -617,7 +615,7 @@ function opsTime(v) {
 const opsAgo = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? agoEl(v, "") : esc(opsTime(v)));
 function opsActionLabel(act, src) {
   return { start_all: "Spustenie všetkých zdrojov", stop_all: "Zastavenie všetkých zdrojov",
-    approve_guard: "Schválenie guardu", start: `Spustenie zdroja ${src || ""}`,
+    start: `Spustenie zdroja ${src || ""}`,
     stop: `Zastavenie zdroja ${src || ""}`, review: `Review zdroja ${src || ""}` }[act] || act;
 }
 function opsAllowed(act) {
@@ -634,7 +632,6 @@ function opsConfirmHtml() {
   const c = OPS.confirmKey;
   if (!c) return "";
   const texts = {
-    approve_guard: "Schváliť collection guard? Toto je samostatné povolenie — samo nespustí zber (štart je osobitná akcia).",
     start_all: "Naozaj spustiť všetky zdroje zberu?", stop_all: "Naozaj zastaviť všetky zdroje zberu?",
     start: `Naozaj spustiť zdroj ${c.source}?`, stop: `Naozaj zastaviť zdroj ${c.source}?`,
     review: `Odoslať review pre ${c.source}? Zaznamená sa len dokumentovaný dôkaz + incident do auditu — marker sa neodstráni a site sa nereštartuje.`,
@@ -644,17 +641,12 @@ function opsConfirmHtml() {
 }
 function collHtml(d) {
   const stale = opsStaleText();
-  const form = `<form id="opsauth" autocomplete="off"><div class="field"><label for="opstok">Operátorské heslo</label>
-    <div class="ops-auth-row"><input id="opstok" type="password" autocomplete="new-password" value="${esc(opsDraft)}" placeholder="vlož heslo a potvrď" aria-describedby="opsauth-note">
-    <button class="btn primary" type="submit" data-opssubmit>Načítať stav zberu</button></div></div>
-    <p class="note" id="opsauth-note">Heslo ostáva len v pamäti tejto stránky – neukladá sa do cookie, localStorage ani URL a po obnovení stránky ho treba vložiť znova. GET nič nespúšťa ani nezastavuje.</p></form>`;
+  const retry = `<p class="note">Obnovenie po STOP guardu: cez SSH \`surebetctl collection on\` (po diagnostike príčiny). <button class="btn" type="button" data-opsretry>Obnoviť stav</button></p>`;
   let body = "";
   if (OPS.errStatus === 404) {
     body = `<div class="banner warn">Endpoint <span class="mono">/api/collection</span> nie je na tomto serveri dostupný (HTTP 404) – ovládanie zberu nie je zapnuté, žiadne akcie sa neponúkajú.${stale}</div>`;
-  } else if (OPS.errStatus === 401) {
-    body = `<div class="banner bad">Neautorizované (HTTP 401) – zadaj správne operátorské heslo a klikni znova.${stale}</div>${form}`;
   } else if (OPS.errStatus === 403) {
-    body = `<div class="banner bad">Prístup zamietnutý (HTTP 403).${stale}</div>${form}`;
+    body = `<div class="banner bad">Prístup zamietnutý (HTTP 403) – broker očakáva proces Inspectora (uid surebet-server).${stale}</div>${retry}`;
   } else if (OPS.data) {
     const g = OPS.data.guard && typeof OPS.data.guard === "object" ? OPS.data.guard : {};
     const guardReady = g.state === "active" && g.approved === true;
@@ -697,7 +689,6 @@ function collHtml(d) {
     const glob = [];
     if (guardReady && keys.some(k => srcs[k].enabled && !srcs[k].restriction) && opsAllowed("start_all")) glob.push(`<button class="btn primary" type="button" data-opsact="start_all"${dis}>Spustiť dostupné zdroje</button>`);
     if (opsAllowed("stop_all")) glob.push(`<button class="btn danger" type="button" data-opsact="stop_all"${dis}>Zastaviť všetko</button>`);
-    if (!guardReady && opsAllowed("approve_guard")) glob.push(`<button class="btn" type="button" data-opsact="approve_guard"${dis}>Schváliť guard</button>`);
     body = `${OPS.err ? `<div class="banner warn" style="margin-top:8px">${esc(OPS.err)}</div>` : ""}`
       + `<div class="ops-guard"><b>Guard:</b> ${esc(g.state || "–")} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "–"}${g.last_stop_at != null ? ` · STOP ${esc(opsTime(g.last_stop_at))}` : ""}${g.last_stop_reason ? ` (${esc(g.last_stop_reason)})` : ""}</div>${stale}`
       + (OPS.data.other_browser_sites?.length && keys.every(k => srcs[k].unit_state !== "active" || k === "fortuna" || k === "tipos")
@@ -707,34 +698,32 @@ function collHtml(d) {
       + `${glob.length ? `<div class="ops-glob">${glob.join("")}</div>` : ""}`
       + opsConfirmHtml()
       + `<div class="ops-scroll" tabindex="0" role="region" aria-label="Stav stávkoviek"><table class="tbl"><tr><th>Zdroj</th><th>Jednotka</th><th>Zdravie</th><th>Obmedzenie</th><th>Akcie</th></tr>${rows || '<tr><td colspan="5" class="dim">žiadny zdroj</td></tr>'}</table></div>`
-      + `<p class="note">Odhlásiť heslo z pamäti stránky: <button class="btn" type="button" data-opslogout>Odhlásiť</button></p>`
+      + `<p class="note">Obnovenie po STOP guardu: cez SSH \`surebetctl collection on\` (po diagnostike príčiny).</p>`
       + (audit ? `<h4>Posledné záznamy auditu</h4><div class="ops-scroll" tabindex="0" role="region" aria-label="Audit"><table class="tbl"><tr><th>Kedy</th><th>Operátor</th><th>Akcia</th><th>Zdroj</th><th>Výsledok</th></tr>${audit}</table></div>` : "");
   } else if (OPS.err) {
-    body = `<div class="banner bad" role="alert">Stav zberu sa nepodarilo načítať${OPS.errStatus ? ` (HTTP ${esc(OPS.errStatus)})` : ""}: ${esc(OPS.err)}${stale}</div><p class="note">Opakovaný pokus: <button class="btn" type="button" data-opsretry>Skúsiť znova</button></p>${form}`;
+    body = `<div class="banner bad" role="alert">Stav zberu sa nepodarilo načítať${OPS.errStatus ? ` (HTTP ${esc(OPS.errStatus)})` : ""}: ${esc(OPS.err)}${stale}</div>${retry}`;
   } else {
-    body = `<p class="note">Stav zberu nie je načítaný.</p>${form}`;
+    body = `<p class="note">Stav zberu sa načítava…</p>${retry}`;
   }
   return `<div class="card"><h3>Ovládanie PREMATCH zberu</h3>
     <p class="note">Zastavenie zberu nemení konfiguráciu zdrojov ani stav ACCESS-STOP.</p>
     ${body}</div>`;
 }
 async function loadCollection() {
-  if (S.route.view !== "ops" || !opsToken || OPS.inflight || OPS.pending) return;
+  if (S.route.view !== "ops" || OPS.inflight || OPS.pending) return;
   OPS.inflight = true;
   try {
-    const r = await fetch("/api/collection", { method: "GET", cache: "no-store", headers: { Authorization: `Bearer ${opsToken}` } });
+    const r = await fetch("/api/collection", { method: "GET", cache: "no-store" });
     let data = null;
     try { data = await r.json(); } catch { data = null; }
     if (S.route.view !== "ops") return;
     if (r.status === 200 && data && typeof data === "object" && data.sources && typeof data.sources === "object") {
       OPS.data = data; OPS.err = null; OPS.errStatus = null; OPS.fetchedAt = now();
-    } else if (r.status === 401) {
-      opsToken = ""; opsDraft = ""; OPS.data = null; OPS.confirmKey = null; OPS.reviewFor = null;
-      OPS.err = "Neautorizované (401) — zadaj správne operátorské heslo."; OPS.errStatus = 401;
+    } else if (r.status === 401 || r.status === 403) {
+      OPS.data = null; OPS.confirmKey = null; OPS.reviewFor = null;
+      OPS.err = "Prístup zamietnutý — broker očakáva proces Inspectora (uid surebet-server)."; OPS.errStatus = 403;
     } else if (r.status === 404) {
       OPS.data = null; OPS.errStatus = 404; OPS.err = "not_configured";
-    } else if (r.status === 403) {
-      OPS.err = "Prístup zamietnutý (403)."; OPS.errStatus = 403;
     } else {
       OPS.err = (data && (data.message || data.error)) || `HTTP ${r.status}`; OPS.errStatus = r.status;
     }
@@ -752,7 +741,6 @@ async function opsPost(body, label) {
   let status = 0, data = null;
   try {
     const headers = { "Content-Type": "application/json", "X-Surebet-Operator": "1" };
-    if (opsToken) headers.Authorization = `Bearer ${opsToken}`;
     const r = await fetch("/api/collection", { method: "POST", cache: "no-store", headers, body: JSON.stringify(body) });
     status = r.status;
     try { data = await r.json(); } catch { data = null; }
@@ -767,9 +755,9 @@ async function opsPost(body, label) {
   const okRes = status === 200 && !!data && data.ok === true;
   OPS.ok = okRes;
   OPS.msg = okRes ? (data.message || `Akcia ${label} bola potvrdená serverom.`)
-    : (status === 401 ? "Neautorizované (401) — skontroluj operátorské heslo."
+    : (status === 403 ? "Prístup zamietnutý (403) — broker očakáva proces Inspectora (uid surebet-server)."
       : (data && (data.message || data.error)) || `Akcia ${label} bola odmietnutá (${status}).`);
-  if (status === 401) { opsToken = ""; opsDraft = ""; OPS.data = null; OPS.errStatus = 401; OPS.err = "unauthorized"; OPS.msg = ""; }
+  if (status === 403) { OPS.data = null; OPS.errStatus = 403; OPS.err = "forbidden"; OPS.msg = ""; }
   if (okRes && body.action === "review") {
     OPS.evidence[body.source] = "";
     if (OPS.reviewFor === body.source) OPS.reviewFor = null;
@@ -781,7 +769,6 @@ async function opsPost(body, label) {
 function opsSubmitAction() {
   const c = OPS.confirmKey;
   if (!c || OPS.pending) return;
-  if (!opsToken.trim()) { OPS.msg = "Najprv zadaj operátorské heslo."; OPS.ok = false; renderOpsBody(S.opsData || {}); return; }
   const body = { action: c.action, confirm: true };
   if (c.source) body.source = c.source;
   if (c.action === "review") {
@@ -802,22 +789,9 @@ function wireOpsControls() {
   const el = $("#opsbody");
   if (!el || el._opsWired) return;
   el._opsWired = true;
-  el.addEventListener("submit", (e) => {
-    const f = e.target.closest ? e.target.closest("#opsauth") : null;
-    if (!f) return;
-    e.preventDefault();
-    const inp = $("#opstok");
-    const tok = ((inp && inp.value) || opsDraft || "").trim();
-    if (!tok) return;
-    opsToken = tok; opsDraft = ""; OPS.data = null; OPS.err = null; OPS.errStatus = null;
-    OPS.msg = ""; OPS.ok = true; OPS.confirmKey = null; OPS.pending = null; OPS.reviewFor = null;
-    renderOpsBody(S.opsData || {});
-    loadCollection();
-  });
   el.addEventListener("input", (e) => {
     const t = e.target;
     if (!t) return;
-    if (t.id === "opstok") { opsDraft = t.value; return; }
     const ds = t.dataset || {};
     if (ds.opsevidence != null) {
       OPS.evidence[ds.opsevidence] = t.value;
@@ -830,12 +804,6 @@ function wireOpsControls() {
   });
   el.addEventListener("click", (e) => {
     const closest = (s2) => (e.target && e.target.closest ? e.target.closest(s2) : null);
-    if (closest("[data-opslogout]")) {
-      opsToken = ""; opsDraft = ""; OPS.confirmKey = null; OPS.reviewFor = null;
-      OPS.data = null; OPS.err = null; OPS.errStatus = null; OPS.msg = ""; OPS.ok = true;
-      renderOpsBody(S.opsData || {});
-      return;
-    }
     const actBtn = closest("[data-opsact]");
     if (actBtn) {
       if (OPS.pending || actBtn.disabled) return;
@@ -856,7 +824,7 @@ function wireOpsControls() {
         renderOpsBody(S.opsData || {});
         return;
       }
-      const global = act === "start_all" || act === "stop_all" || act === "approve_guard";
+      const global = act === "start_all" || act === "stop_all";
       OPS.confirmKey = { action: act, source: global ? null : src };
       OPS.msg = ""; OPS.ok = true;
       renderOpsBody(S.opsData || {});

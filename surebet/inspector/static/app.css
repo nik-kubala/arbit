@@ -395,8 +395,6 @@ ul.plain li { margin: 2px 0; }
   .bw-head .seg:first-of-type { margin-left: 0; }
   .bw-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-.ops-auth-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.ops-auth-row input { flex: 1; min-width: 200px; background: var(--bg); border: 1px solid var(--line2); border-radius: 7px; padding: 6px 8px; }
 .ops-glob { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
 .ops-guard { margin-block: 8px; font-size: 13px; overflow-wrap: anywhere; }
 .ops-scroll { margin-top: 8px; max-width: 100%; overflow-x: auto; }

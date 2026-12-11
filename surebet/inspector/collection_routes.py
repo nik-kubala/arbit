@@ -1,8 +1,7 @@
-"""Autentifikované loopback rozhranie k privilegovanému brokeru PREMATCH."""
+"""Loopback rozhranie k privilegovanému brokeru PREMATCH (peer identita procesu)."""
 from __future__ import annotations
 
 import json
-import re
 import socket
 
 from ..server.collection_ops import MAX_REQUEST, MAX_RESPONSE
@@ -12,10 +11,7 @@ def register_collection_routes(routes, path: str, ops_view) -> None:
     route = "/api/collection"
 
     def request(payload, headers):
-        auth = headers.get_all("Authorization", [])
-        if len(auth) != 1 or not re.fullmatch(r"Bearer [A-Za-z0-9_-]{32,128}", auth[0]):
-            return 401, {"message": "Zadaj operátorský kľúč."}
-        wire = json.dumps({"token": auth[0][7:], "data": payload}, ensure_ascii=False).encode() + b"\n"
+        wire = json.dumps({"data": payload}, ensure_ascii=False).encode() + b"\n"
         if len(wire) > MAX_REQUEST:
             return 413, {"message": "Požiadavka je príliš veľká."}
         try:

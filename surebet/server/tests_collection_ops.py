@@ -1,6 +1,7 @@
 """Offline kontrola mutácií a ochranných predpokladov PREMATCH."""
 from __future__ import annotations
 
+import socket
 from tempfile import TemporaryDirectory
 import json
 from pathlib import Path
@@ -19,9 +20,6 @@ class Host:
     def status(self):
         return {"guard": self.guard, "sources": self.rows}
 
-    def guard_status(self):
-        return self.guard.copy()
-
     def last_stop(self):
         return {"last_stop_at": 100, "last_stop_reason": "MemAvailable 7.98 GiB < 8 GiB"}
 
@@ -30,9 +28,6 @@ class Host:
 
     def stop(self, name):
         self.calls.append(("stop", name))
-
-    def approve(self):
-        self.calls.append(("approve_guard",))
 
 
 def test_scoped_restrictions():
@@ -56,6 +51,7 @@ def test_scoped_restrictions():
 def run():
     test_scoped_restrictions()
     test_cold_automat_with_other_sites()
+    test_peer_cred()
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "audit.sqlite3"
         host = Host()
@@ -73,19 +69,16 @@ def run():
         assert set(host.calls[-1][1]) == {"fortuna", "nike", "stake", "synottip"}
         host.guard["approved"] = False
         assert act("start_all")[0] == 409 and len(host.calls) == 1
-        assert act("approve_guard")[0] == 200 and host.calls[-1] == ("approve_guard",)
+        assert act("approve_guard")[0] == 400 and len(host.calls) == 1
         assert act("stop_all")[0] == 200 and host.calls[-1] == ("stop", None)
         assert act("review", source="tipsport", incident="stale", evidence="Overené u prevádzkovateľa")[0] == 409
         assert act("review", source="tipsport", incident="a", evidence="Overené u prevádzkovateľa")[0] == 200
-        assert host.rows["tipsport"]["restriction"] == stop and len(host.calls) == 3
+        assert host.rows["tipsport"]["restriction"] == stop and len(host.calls) == 2
         audit = app.handle("maria", {})[1]["audit"]
         assert audit[0]["actor"] == "maria" and audit[0]["action"] == "review"
         assert audit[0]["incident"] == "a" and audit[0]["reason"] == "HTTP 401"
-        approval = next(row for row in audit if row["action"] == "approve_guard" and row["result"] == "requested")
-        assert approval["guard"]["approved"] is False
-        assert approval["guard"]["last_stop_reason"] == "MemAvailable 7.98 GiB < 8 GiB"
         with patch.object(app, "_audit", side_effect=OSError):
-            assert act("stop", source="fortuna")[0] == 503 and len(host.calls) == 3
+            assert act("stop", source="fortuna")[0] == 503 and len(host.calls) == 2
     print("collection_ops: OK")
 
 
@@ -100,6 +93,30 @@ def test_cold_automat_with_other_sites():
             code, result = app.handle("maria", {"action": "start_all", "confirm": True})
         assert code == 200 and "chance" in result["message"], result
         assert host.calls == [("start", ("fortuna", "tipos"))], host.calls
+
+
+def test_peer_cred():
+    import os
+    with TemporaryDirectory() as tmp:
+        host = Host()
+        app = ops.Actions(host, Path(tmp) / "audit.sqlite3")
+        uid = os.getuid()
+
+        def send(expected_uid):
+            a, b = socket.socketpair()
+            with a, b:
+                a.sendall(b'{"data": {"action": "stop_all", "confirm": true}}\n')
+                ops._handle_conn(b, app, expected_uid=expected_uid)
+                return json.loads(a.recv(65536))
+
+        # cudzí uid → 403, žiadny host call
+        assert send(uid + 99999)[0] == 403 and not host.calls, host.calls
+        if not hasattr(socket, "SO_PEERCRED"):  # macOS: SO_PEERCRED neexistuje, broker beží len na Linuxe
+            assert send(uid)[0] == 403 and not host.calls
+            return
+        assert send(uid)[0] == 200 and host.calls == [("stop", None)], host.calls
+        actor = app.handle("x", {})[1]["audit"][0]["actor"]
+        assert actor == f"inspector-panel pid={os.getpid()} uid={uid}", actor
 
 
 if __name__ == "__main__":

@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import logging
 import os
+import pwd
 from pathlib import Path
-import re
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import time
 
@@ -187,9 +187,6 @@ class Host:
                     sites.get(name, {}).get("state") not in ("disabled", *DENIALS))]
         return {"guard": _guard(states.get(GUARD)), "sources": sources, "other_browser_sites": foreign}
 
-    def guard_status(self):
-        return _guard(_unit_states(GUARD).get(GUARD))
-
     def last_stop(self):
         checked, at, reason = self._journal
         now = time.monotonic()
@@ -205,9 +202,6 @@ class Host:
 
     def stop(self, name):
         _command(self.ctl, "prematch-stop", *([name] if name else []))
-
-    def approve(self):
-        _command(self.ctl, "collection", "on")
 
 
 class Actions:
@@ -240,7 +234,7 @@ class Actions:
         allowed = {"action", "confirm"} | ({"source"} if single else set())
         if action == "review":
             allowed |= {"incident", "evidence"}
-        if (action not in ("start", "stop", "review", "start_all", "stop_all", "approve_guard") or
+        if (action not in ("start", "stop", "review", "start_all", "stop_all") or
                 data.keys() != allowed or data.get("confirm") is not True or
                 (single and (not isinstance(name, str) or name not in BOOKS))):
             return 400, {"ok": False, "message": "Neplatná alebo nepotvrdená akcia."}
@@ -279,9 +273,6 @@ class Actions:
             skipped = set(wanted) - set(eligible)
             if skipped:
                 message += " Preskočené: " + ", ".join(sorted(skipped)) + "."
-        elif action == "approve_guard":
-            entry["guard"] = {**self.host.guard_status(), **self.host.last_stop()}
-            perform = self.host.approve
         else:
             perform = lambda: self.host.stop(name)
         self._audit({**entry, "at": time.time(), "result": "requested"})
@@ -294,16 +285,47 @@ class Actions:
         return 200, {"ok": True, "message": message}
 
 
-def _operator(token):
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+def _peer(conn, expected_uid=None):
+    """Identita peer procesu zo SO_PEERCRED; None = neplatné alebo cudzí uid.
+
+    Vracia (pid, uid). expected_uid možno injektovať v testoch; predvolene
+    uid systémového používateľa surebet-server."""
+    if expected_uid is None:
+        try:
+            expected_uid = pwd.getpwnam("surebet-server").pw_uid
+        except KeyError:
+            return None
+    try:
+        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    except (AttributeError, OSError, struct.error):
         return None
-    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-    users = _object(ETC / "collection-operators.json")
-    for user, expected in users.items():
-        if (re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", user) and isinstance(expected, str) and
-                re.fullmatch(r"[0-9a-f]{64}", expected) and hmac.compare_digest(digest, expected)):
-            return user
-    return None
+    if uid != expected_uid or pid <= 0:
+        return None
+    return pid, uid
+
+
+def _handle_conn(conn, actions, expected_uid=None):
+    with conn.makefile("rb") as reader:
+        try:
+            raw = reader.readline(MAX_REQUEST + 1)
+            if len(raw) > MAX_REQUEST or not raw.endswith(b"\n"):
+                return
+            req = json.loads(raw)
+            if not isinstance(req, dict) or set(req) != {"data"} or not isinstance(req.get("data"), dict):
+                return
+            peer = _peer(conn, expected_uid)
+            if peer is None:
+                reply = 403, {"message": "Prístup zamietnutý."}
+            else:
+                pid, uid = peer
+                actor = f"inspector-panel pid={pid} uid={uid}"
+                reply = actions.handle(actor, req["data"])
+        except (OSError, ValueError):
+            reply = 503, {"message": "Ovládanie nie je dostupné."}
+        try:
+            conn.sendall(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
+        except OSError:
+            pass
 
 
 def main():
@@ -314,23 +336,9 @@ def main():
     with socket.socket(fileno=3) as listener:
         while True:
             conn, _ = listener.accept()
-            with conn, conn.makefile("rb") as reader:
+            with conn:
                 conn.settimeout(3)
-                try:
-                    raw = reader.readline(MAX_REQUEST + 1)
-                    if len(raw) > MAX_REQUEST or not raw.endswith(b"\n"):
-                        continue
-                    req = json.loads(raw)
-                    if not isinstance(req, dict) or not isinstance(req.get("data"), dict):
-                        continue
-                    user = _operator(req.get("token"))
-                    reply = actions.handle(user, req["data"]) if user else (401, {"message": "Neplatný operátorský kľúč."})
-                except (OSError, ValueError):
-                    reply = 503, {"message": "Ovládanie nie je dostupné."}
-                try:
-                    conn.sendall(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
-                except OSError:
-                    pass
+                _handle_conn(conn, actions)
 
 
 if __name__ == "__main__":
