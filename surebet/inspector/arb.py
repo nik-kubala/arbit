@@ -2750,7 +2750,7 @@ class ArbSearch:
                             "market": rec.get("market"), "label": market_label(rec.get("market") or ""),
                             "event": ev, "legs": out_legs, "identity_verified": bool(rec.get("identity_verified")),
                             "settlement": rec.get("settlement"), "klass": rec.get("klass"),
-                            "publication_verified": rec.get("publication_verified")})
+                            "publication_verified": False})     # čakajúci nikdy nie overený, nech zapísal čokoľvek
                 shown.add(row["group_key"])        # rows: najnovší `last` prvý → jedna karta na skupinu
         return out
 

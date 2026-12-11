@@ -77,6 +77,13 @@ def test_active_unverified_candidate_is_pending_not_actionable():
         assert p["event"]["home"] == "Alfa" and [l["price"] for l in p["legs"]] == [2.0, 2.1]
         assert all(l["confirmed_at"] == T - 10 for l in p["legs"])
         assert "stake" not in p["legs"][0]               # žiadne vklady – nie je to akčná arbitráž
+        # historické príznaky záznamu nesmú čakajúceho povýšiť na overený/akčný
+        flagged = {**rec, "actionable": True, "publication_verified": True, "identity_verified": True,
+                   "settlement": "verified", "state": "active"}
+        q = ArbSearch._pending(_search(ins, _Hub(rec["legs"])), T, [],
+                               ([{"rec": flagged, "group_key": "gx", "episode_id": 9, "since": T, "last_seen": T}], set()))
+        assert len(q) == 1 and q[0]["actionable"] is False and q[0]["verification"] == "pending"
+        assert q[0]["publication_verified"] is False
         sca.close(); ins.close()
 
 
