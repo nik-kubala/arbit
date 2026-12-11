@@ -315,6 +315,7 @@ def _handle_conn(conn, actions, expected_uid=None):
                 return
             peer = _peer(conn, expected_uid)
             if peer is None:
+                LOG.warning("Broker odmietol peer bez platnej identity surebet-server (SO_PEERCRED)")
                 reply = 403, {"message": "Prístup zamietnutý."}
             else:
                 pid, uid = peer
