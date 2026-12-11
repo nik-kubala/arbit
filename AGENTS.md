@@ -563,6 +563,13 @@ Scanner, Inspector, scheduler, configuration, and deployment changes. -
 Assign one integration/deployment owner for a coordinated production
 release. - Do not deploy an older branch over a newer production hotfix.
 
+To coordinate with an existing bookmaker specialist session, message the
+live session directly in its own chat (find its Rex pane with
+`rex block ls` / `rex capture`, then `rex send --submit -b <block>`). Do
+not consult it through a `seance` subagent: that creates a detached copy
+and the specialist session loses the conversation history and context.
+Ask the specialist to write its reply to a file in the evidence directory.
+
 Do not assume that push equals deployment or that systemd active equals
 successful collection.
 
