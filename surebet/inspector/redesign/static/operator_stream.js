@@ -4,7 +4,7 @@ let closeCurrent;
 const seq = q => Number.isSafeInteger(q) && q >= 0;
 
 // Only the trusted /operator host mounts this module. The read-only proxy does not import it.
-export function mountOperatorStream(root, { bookmaker, inspectorOrigin } = {}) {
+export function mountOperatorStream(root, { bookmaker, inspectorOrigin, redesignOperator = false } = {}) {
   closeCurrent?.();
   const status = h('p', { role: 'status' }, 'Pripájanie…');
   const note = h('p', { role: 'note' });
@@ -23,8 +23,11 @@ export function mountOperatorStream(root, { bookmaker, inspectorOrigin } = {}) {
   }
   closeCurrent = unmount;
   window.addEventListener('pagehide', unmount);
-  if (location.pathname !== '/operator' || !['https:', 'http:'].includes(location.protocol) ||
-      inspectorOrigin !== location.origin || inspectorOrigin !== document.body.dataset.operatorOrigin ||
+  const authorized = location.pathname === '/operator' && inspectorOrigin === document.body.dataset.operatorOrigin
+    || redesignOperator && location.pathname === '/operator/redesign/' &&
+       document.querySelector('meta[name="surebet-operator"]')?.content === "enabled";
+  if (!authorized || !['https:', 'http:'].includes(location.protocol) ||
+      inspectorOrigin !== location.origin ||
       typeof bookmaker !== 'string' || !bookmaker.trim()) {
     status.textContent = 'Kanál je dostupný iba v operátorskom rozhraní pre vybranú stávkovku.';
     return unmount;

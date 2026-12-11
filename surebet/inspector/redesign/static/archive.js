@@ -23,7 +23,8 @@ export function mountArchive(root) {
     detail: null,   // {groupKey, row, episodes, total, nextCursor, loading, loadingMore, err}
   };
   let alive = true;
-  const isDefault = (f) => !f.sports.length && !f.excludeBooks.length && !f.minProfit && !f.maxProfit
+  const isDefault = (f) => !f.q.trim() && !f.sports.length && !f.excludeBooks.length && !f.minProfit && !f.maxProfit
+    && f.live === "all" && f.endKind === "all" && !f.bookmaker
     && f.state === DEFAULT_FILTERS.state && f.sort === DEFAULT_FILTERS.sort;
   const resetFilters = () => {
     S.filters = { ...DEFAULT_FILTERS, sports: [], excludeBooks: [] };
@@ -35,22 +36,36 @@ export function mountArchive(root) {
   const booksEl = h("div", { class: "ax-books" });
   const minIn = h("input", { class: "input", id: "axMin", type: "text", inputmode: "decimal", placeholder: "napr. 2,5" });
   const maxIn = h("input", { class: "input", id: "axMax", type: "text", inputmode: "decimal", placeholder: "napr. 10" });
+  const searchIn = h("input", { class: "input", type: "search", maxlength: 160, placeholder: "Zápas alebo súťaž" });
   const profitErrEl = h("div", { class: "ax-profit-err", hidden: true });
   const stateSel = h("select", { class: "select", id: "axState", "aria-label": "Stav" },
-    STATES.map(([v, l]) => h("option", { value: v }, l)));
+    [...STATES, ["invalid", "Ukončené epizódy"], ["interrupted", "Prerušené"]].map(([v, l]) => h("option", { value: v }, l)));
   const sortSel = h("select", { class: "select", id: "axSort", "aria-label": "Zoradiť" },
     SORTS.map(([v, l]) => h("option", { value: v }, l)));
   const limitSel = h("select", { class: "select", id: "axLimit", "aria-label": "Počet na stranu" },
     LIMITS.map((v) => h("option", { value: String(v) }, fmt.num(v))));
+  const extraFilters = [
+    ["live", "Režim", [["all", "Všetky"], ["prematch", "Pred zápasom"], ["live", "Naživo"]]],
+    ["endKind", "Výsledok epizódy", [["all", "Všetky"], ["expired", "Expirovala"], ["ended", "Ukončená"],
+      ["rejected", "Zamietnutá"], ["active", "Otvorená"], ["interrupted", "Prerušená"]]],
+    ["bookmaker", "Obsahuje stávkovku", [["", "Všetky"], ...NATIVE_BOOKS.map(([key, native]) => [native, bookInfo(key).name])]],
+  ].map(([key, label, options]) => {
+    const select = h("select", { class: "select", "aria-label": label },
+      options.map(([value, name]) => h("option", { value }, name)));
+    select.onchange = () => { S.filters[key] = select.value; loadFirst(); };
+    return { key, select, field: h("label", { class: "field" }, h("span", { class: "lbl" }, label), select) };
+  });
   const footEl = h("div", { class: "ax-foot" });
   const filterToggle = h("button", { class: "btn small ax-filter-toggle", type: "button", "aria-expanded": "false", "aria-controls": "ax-filter-fields" });
   const filterFields = h("div", { class: "ax-filter-fields", id: "ax-filter-fields" },
     h("div", { class: "field" }, h("span", { class: "lbl" }, "Športy"), sportsEl),
     h("div", { class: "field" }, h("span", { class: "lbl" }, "Vylúčiť stávkovky"),
       h("div", { class: "ax-hint" }, "Skryje skupiny, ktorých niektorá noha patrí vylúčenej stávkovke."), booksEl),
+    h("label", { class: "field" }, h("span", { class: "lbl" }, "Hľadať v archíve"), searchIn),
     h("div", { class: "ax-row2" },
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Min. ROI %"), minIn),
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Max. ROI %"), maxIn),
+      extraFilters.map(({ field }) => field),
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Stav"), stateSel),
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Zoradiť"), sortSel),
       h("label", { class: "field" }, h("span", { class: "lbl" }, "Na stranu"), limitSel)),
@@ -80,9 +95,9 @@ export function mountArchive(root) {
     if (lo !== null && hi !== null && lo > hi) return "Minimálne ROI nesmie presiahnuť maximálne.";
     return null;
   }
-  [minIn, maxIn].forEach((inp) => inp.addEventListener("input", () => {
+  [minIn, maxIn, searchIn].forEach((inp) => inp.addEventListener("input", () => {
     clearTimeout(filterTimer);
-    S.filters[inp === minIn ? "minProfit" : "maxProfit"] = inp.value;
+    S.filters[inp === searchIn ? "q" : inp === minIn ? "minProfit" : "maxProfit"] = inp.value;
     const err = profitError();
     profitErrEl.hidden = !err; profitErrEl.textContent = err || "";
     invalidateBrowse();
@@ -140,7 +155,9 @@ export function mountArchive(root) {
   }
   function paintFilters() {
     minIn.value = S.filters.minProfit; maxIn.value = S.filters.maxProfit;
+    searchIn.value = S.filters.q;
     stateSel.value = S.filters.state; sortSel.value = S.filters.sort;
+    for (const { key, select } of extraFilters) select.value = S.filters[key];
     limitSel.value = String(S.filters.limit || 20);
     const err = profitError(); profitErrEl.hidden = !err; profitErrEl.textContent = err || "";
     paintSports(); paintBooks(); paintFoot();

@@ -31,11 +31,13 @@ export const NATIVE_BOOKS = [
 export const nativeBookId = (keyName) => (NATIVE_BOOKS.find(([k]) => k === keyName) || [])[1] || keyName;
 
 export const DEFAULT_FILTERS = {
+  q: "",
   sports: [],        // vybrané športy (kľúče facetov zo servera)
   excludeBooks: [],  // core kľúče stávkoviek na vylúčenie
   minProfit: "",     // text ROI % (rozlišuje bodku/čiarku pred odoslaním)
   maxProfit: "",
   state: "ended",    // /browse: skupina bez aktívnej epizódy, vrátane prerušených
+  live: "all", endKind: "all", bookmaker: "",
   sort: "roi",
   limit: 20,
 };
@@ -51,6 +53,7 @@ export function parseProfit(text) {
 /** Parametre pre GET /browse. cursor sa posiela bez úpravy spolu s rovnakými filtrami. */
 export function browseParams(f, cursor = null) {
   const p = {};
+  if (f.q?.trim()) p.q = f.q.trim();
   const sports = [...(f.sports || [])].filter(Boolean).sort();
   if (sports.length) p.sports = sports.join(",");
   const books = [...(f.excludeBooks || [])].map(nativeBookId).filter(Boolean).sort();
@@ -60,6 +63,9 @@ export function browseParams(f, cursor = null) {
   if (max !== null && !Number.isNaN(max)) p.max_profit = String(max);
   if (f.state && f.state !== "all") p.state = f.state;
   else p.state = "all";
+  if (f.live && f.live !== "all") p.live = f.live;
+  if (f.endKind && f.endKind !== "all") p.end_kind = f.endKind;
+  if (f.bookmaker) p.bookmaker = f.bookmaker;
   if (f.sort) p.sort = f.sort;
   p.limit = String(f.limit || 20);
   if (cursor) p.cursor = cursor;

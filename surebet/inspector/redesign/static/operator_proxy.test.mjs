@@ -1,0 +1,31 @@
+// Node test čistej payload/logiky operator_proxy (bez DOM/siete). Spustenie:
+//   node surebet/inspector/redesign/static/operator_proxy.test.mjs
+import assert from "node:assert/strict";
+import { buildProxyPayload, formatTestResult, proxyErrorText, proxyRows } from "./operator_proxy.js";
+
+// 1) payload: prázdne heslo sa neposiela (ponechať uložené), clear len po začiarknutí
+assert.deepEqual(
+  buildProxyPayload(" Fortuna ", { enabled: true, protocol: "socks5h", host: " 127.0.0.1 ", port: "3128", username: "" }),
+  { bookmaker: "fortuna", enabled: true, protocol: "socks5h", host: "127.0.0.1", port: 3128, username: null });
+assert.deepEqual(
+  buildProxyPayload("nike", { enabled: false, protocol: "http", host: "", port: "", username: " u ", password: "secret", clearCredentials: true }),
+  { bookmaker: "nike", enabled: false, protocol: "http", host: "", port: null, username: "u", password: "secret", clear_credentials: true });
+assert.throws(() => buildProxyPayload("bad key!", {}), TypeError);
+assert.throws(() => buildProxyPayload("x", {}), TypeError);
+
+// 2) GET validácia: len identita riadka je povinná
+const rows = [
+  { bookmaker: "fortuna", enabled: true, protocol: "http", host: "127.0.0.1", port: 3128, has_credentials: true, effective_route: "http://127.0.0.1:3128" },
+  { bookmaker: "tipos", enabled: false, protocol: "direct", has_credentials: false, effective_route: "blocked:proxy_required" },
+];
+assert.deepEqual(proxyRows({ bookmakers: rows }), rows);
+assert.throws(() => proxyRows({}), TypeError);
+assert.throws(() => proxyRows({ bookmakers: [{ protocol: "http" }] }), TypeError);
+
+// 3) formátovanie testu a chýb
+assert.equal(formatTestResult(null), "zatiaľ netestované");
+assert.match(formatTestResult({ ok: true, latency_ms: 12, tested_at: 1700000000 }), /^OK \(12 ms\)/);
+assert.match(formatTestResult({ ok: false, error: "timeout" }), /^Zlyhalo timeout$/);
+assert.equal(proxyErrorText({ error: "proxy_host_required" }, 400), "proxy_host_required");
+assert.equal(proxyErrorText(null, 503), "HTTP 503");
+console.log("operator_proxy.test.mjs OK");

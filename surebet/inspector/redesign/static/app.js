@@ -2,9 +2,13 @@
 // Modul stránky: `export async function mount(root, ctx)` → `{ unmount?() }`. ctx = { route, shared }.
 import { h, api, shared, parseRoute, go, setLogos, toast, emptyState, ico, render } from "./core.js";
 
+const operator = document.querySelector('meta[name="surebet-operator"]')?.content === "enabled";
+
 const app = document.getElementById("app");
 let current = null;     // {unmount}
 let seq = 0;            // ochrana pred dobehnutím starého importu po rýchlej zmene stránky
+const outageHost = operator ? h("div", { class: "operator-outages" }) : null;
+let stopOutages;
 
 const modules = {
   arbitraz: () => import("./arbitrage.js"),
@@ -15,7 +19,7 @@ const modules = {
 
 function topbar(route, meta) {
   const inAdmin = route.area === "admin";
-  const mode = meta?.mode === "mock"
+  const mode = operator ? h("span", { class: "mode-pill live" }, "Operátorský režim") : meta?.mode === "mock"
     ? h("span", { class: "mode-pill mock", title: "Údaje sú ukážkové. Nič sa nezapisuje do produkcie." }, "Ukážkové dáta")
     : meta?.mode === "production" ? h("span", { class: "mode-pill live", title: "Archív a administrácia len na čítanie; zápisy iba do osobného ledgeru." }, "Produkcia")
     : meta?.mode === "upstream" ? h("span", { class: "mode-pill live" }, "Len na čítanie")
@@ -24,7 +28,7 @@ function topbar(route, meta) {
     h("a", { class: "brand", href: "#/arbitraz" }, h("span", { class: "mark" }, ico("trend", { size: 16 })), h("span", { class: "bn" }, "Surebet")),
     inAdmin ? h("span", { class: "pill info" }, ico("gear", { size: 13 }), "Administrácia") : h("nav", { class: "tabs", "aria-label": "Hlavná navigácia" },
       h("a", { class: `tab ${route.area === "arbitraz" ? "on" : ""}`, href: "#/arbitraz" }, ico("trend", { size: 16 }), "Arbitráž"),
-      meta?.mode !== "upstream" ? h("a", { class: `tab ${route.area === "bettracker" ? "on" : ""}`, href: "#/bettracker" }, ico("ticket", { size: 16 }), "BetTracker") : null),
+      !operator && meta?.mode !== "upstream" ? h("a", { class: `tab ${route.area === "bettracker" ? "on" : ""}`, href: "#/bettracker" }, ico("ticket", { size: 16 }), "BetTracker") : null),
     h("div", { class: "top-spacer" }),
     mode,
     inAdmin
@@ -38,15 +42,17 @@ async function show() {
   current?.unmount?.();
   current = null;
   const meta = shared.get().meta;
-  const archive = route.area === "arbitraz" && route.page === "archiv" && (meta?.mode === "upstream" || meta?.mode === "production");
+  const withArchive = operator || meta?.mode === "upstream" || meta?.mode === "production";
+  const archive = route.area === "arbitraz" && route.page === "archiv" && withArchive;
   const main = h("main", { class: `main ${route.area === "arbitraz" ? "fill" : ""}`, id: "main" });
-  const views = route.area === "arbitraz" && (meta?.mode === "upstream" || meta?.mode === "production")
+  const views = route.area === "arbitraz" && withArchive
     ? h("nav", { class: "tabs arb-tabs", "aria-label": "Zobrazenie arbitráže" },
       h("a", { class: `tab ${archive ? "" : "on"}`, href: "#/arbitraz" }, "Aktuálne"),
       h("a", { class: `tab ${archive ? "on" : ""}`, href: "#/arbitraz/archiv" }, "Archív")) : null;
-  render(app, h("div", { class: views ? "shell has-arb-tabs" : "shell" }, topbar(route, meta), views, main));
-  if (route.area === "bettracker" && meta?.mode === "upstream") {
-    main.append(emptyState("BetTracker nie je dostupný", "Tento panel má len prístup na čítanie. Záznamy sa vedú v osobnom BetTrackeri.", "shield"));
+  render(app, h("div", { class: `shell${views ? " has-arb-tabs" : ""}${operator ? " operator-shell" : ""}` },
+    topbar(route, meta), outageHost, views, main));
+  if (route.area === "bettracker" && (operator || meta?.mode === "upstream")) {
+    main.append(emptyState("BetTracker nie je dostupný", "Záznamy sa vedú v osobnom BetTrackeri.", "shield"));
     return;
   }
   main.append(h("div", { class: "page" }, emptyState("Načítavam…", "", "refresh")));
@@ -54,7 +60,7 @@ async function show() {
     const mod = await modules[archive ? "archiv" : route.area]();
     if (mine !== seq) return;
     main.replaceChildren();
-    const mounted = archive ? { unmount: mod.mountArchive(main) } : await mod.mount(main, { route, shared });
+    const mounted = archive ? { unmount: mod.mountArchive(main) } : await mod.mount(main, { route, shared, operator });
     if (mine !== seq) { mounted?.unmount?.(); return; }
     current = mounted || null;
   } catch (e) {
@@ -73,6 +79,14 @@ async function boot() {
     toast("Server nie je dostupný", "error");
   }
   window.addEventListener("hashchange", show);
+  if (outageHost) {
+    const script = h("script", { src: "/proxy.js" });
+    const mountOutages = () => { stopOutages ??= window.mountOutageBanner?.(outageHost); };
+    script.onload = mountOutages;
+    document.head.append(script);
+    window.addEventListener("pagehide", () => { stopOutages?.(); stopOutages = null; });
+    window.addEventListener("pageshow", () => { if (window.mountOutageBanner) mountOutages(); });
+  }
   if (!location.hash) go("arbitraz");
   show();
 }

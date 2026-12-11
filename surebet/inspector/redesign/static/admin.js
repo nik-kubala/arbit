@@ -19,6 +19,16 @@ const PAGES = [
   ["katalog", "Katalóg zápasov", "search"],
   ["kanal", "Kanál zmien", "chart"],
 ];
+let reviewScript;
+function loadReview() {
+  if (window.mountReviewView) return Promise.resolve();
+  return reviewScript ??= new Promise((resolve, reject) => {
+    const script = h("script", { src: "/api/review/ui.js" });
+    script.onload = resolve;
+    script.onerror = () => { script.remove(); reviewScript = null; reject(new Error("Review Queue nie je dostupná.")); };
+    document.head.append(script);
+  });
+}
 const COL = { fortuna: "var(--c1)", nike: "var(--c2)", tipos: "var(--c3)", synottip: "var(--c4)", stake: "var(--c5)", tipsport: "var(--c6)" };
 const num = (v, d = 0) => fmt.dec(v, d);
 const stPill = (level) => {
@@ -502,7 +512,9 @@ export async function mount(root, ctx) {
     const page = ctx.route?.page || "prehlad";
     clear(nav);
     nav.append(h("div", { class: "ad-nav-title" }, "Administrácia"));
-    for (const [id, label, ic] of PAGES) {
+    const pages = ctx.operator ? [...PAGES, ["review", "Review Queue", "list"], ["proxy", "Proxy", "gear"],
+      ["zber", "Ovládanie zberu", "server"], ["porovnanie", "Porovnanie A/B", "chart"]] : PAGES;
+    for (const [id, label, ic] of pages) {
       nav.append(h("a", { href: `#/admin/${id}`, class: page === id ? "on" : "", "aria-current": page === id ? "page" : null }, ico(ic, { size: 17 }), label));
     }
 
@@ -533,11 +545,29 @@ export async function mount(root, ctx) {
   }
 
   renderNav();
+  if (ctx.operator && ctx.route?.page === "review") {
+    const host = h("section", { class: "ad-page" });
+    body.append(host);
+    await loadReview();
+    return { unmount: window.mountReviewView(host) };
+  }
+  if (ctx.operator && ctx.route?.page === "proxy") {
+    const { mountOperatorProxy } = await import("./operator_proxy.js");
+    return { unmount: mountOperatorProxy(body, { operator: true }) };
+  }
+  if (ctx.operator && ctx.route?.page === "zber") {
+    const { mountOperatorCollection } = await import("./operator_collection.js");
+    return { unmount: mountOperatorCollection(body, { operator: true }) };
+  }
+  if (ctx.operator && ctx.route?.page === "porovnanie") {
+    const { mountOperatorArb } = await import("./operator_arb.js");
+    return { unmount: mountOperatorArb(body, { operator: true }) };
+  }
   if (ctx.route?.page === "katalog") {
     const { mountCatalogue } = await import("./catalogue.js");
-    return { unmount: mountCatalogue(body) };
+    return { unmount: mountCatalogue(body, { operator: ctx.operator }) };
   }
-  if (ctx.route?.page === "kanal") return mountFeedBrowser(body);
+  if (ctx.route?.page === "kanal") return mountFeedBrowser(body, { operator: ctx.operator });
   feed = new Feed(() => { if (!unmounted) { renderNav(); renderBody(); } });
   renderBody();
   feed.load();

@@ -10,6 +10,7 @@
 //   pageFeed(ctx, root) { mountFeedBrowser(root, {}); }  – viď transport na konci súboru.
 import { h, api, fmt, isNum, bookInfo, sportInfo, ico, btn, emptyState, skeleton, render, clear } from "./core.js";
 import { renderEventDiagnostic } from "./event_diag.js";
+import { mountOperatorStream } from "./operator_stream.js";
 
 // Wire mená stávkoviek (parameter bk); názvy na zobrazenie rieši core.bookInfo.
 export const FEED_BOOKS = ["FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"];
@@ -187,6 +188,12 @@ export function mountFeedBrowser(root, opts = {}) {
   const pager = createFeedPager(fetchPage);
   let filters = { bk: FEED_BOOKS[0], src: "", sp: "", fid: "", kinds: [], live: null, group: "all" };
   let unmounted = false;
+  let stopStream;
+  const liveHost = h("div");
+  function stopLive() {
+    stopStream?.();
+    stopStream = null;
+  }
 
   const sel = (label, value, options, onChange) => {
     const s = h("select", { class: "select fb-sel", "aria-label": label },
@@ -209,7 +216,7 @@ export function mountFeedBrowser(root, opts = {}) {
     const kids = [];
     kids.push(h("div", { class: "fb-tools" },
       sel("Stávkovka", filters.bk, FEED_BOOKS.map((b) => [b, bookInfo(b).name]),
-        (v) => { filters = { ...filters, bk: v }; refresh(true); }),
+        (v) => { stopLive(); filters = { ...filters, bk: v }; refresh(true); }),
       sel("Režim", filters.live === null ? "all" : filters.live ? "live" : "prematch",
         [["all", "Všetko"], ["live", "LIVE"], ["prematch", "Prematch"]],
         (v) => { filters = { ...filters, live: v === "all" ? null : v === "live" }; refresh(true); }),
@@ -236,6 +243,17 @@ export function mountFeedBrowser(root, opts = {}) {
           return inp;
         })()),
       btn("Obnoviť", { icon: "refresh", cls: "ghost sm", disabled: st.loading, onClick: () => refresh(true) })));
+    if (opts.operator && typeof EventSource === "function") {
+      kids.push(h("section", { class: "card card-pad" }, h("h2", "Živé zmeny stávkovky"),
+        h("p", { class: "muted" }, "Samostatný prúd od zapnutia, bez filtrov histórie."),
+        btn(stopStream ? "Zastaviť živý kanál" : "Zapnúť živý kanál", { onClick: () => {
+          if (stopStream) stopLive();
+          else stopStream = mountOperatorStream(liveHost, {
+            bookmaker: filters.bk, inspectorOrigin: location.origin, redesignOperator: true,
+          });
+          paint();
+        } }), liveHost));
+    }
 
     if (st.error) {
       const status = st.error?.status;
@@ -277,7 +295,7 @@ export function mountFeedBrowser(root, opts = {}) {
   refresh(true);
 
   return {
-    unmount() { unmounted = true; pager.invalidate(); clear(root); },
+    unmount() { unmounted = true; stopLive(); pager.invalidate(); clear(root); },
     refresh: () => refresh(true),
   };
 }

@@ -35,7 +35,7 @@ export const selectionLabel = (outcome, canonicalMarket) => {
 const DOMAINS = { fortuna: "ifortuna.sk", nike: "nike.sk", tipos: "etipos.sk",
   synottip: "synottip.sk", stake: "stake.com", tipsport: "tipsport.sk" };
 const SECRET_PARAMS = new Set("token access_token auth authorization sid session sessionid session_id jsessionid phpsessid cookie jwt apikey api_key password passwd pwd secret csrf xsrf".split(" "));
-const validEventUrl = (v, book) => {
+export const validEventUrl = (v, book) => {
   const domain = DOMAINS[book];
   if (!domain || !isStr(v) || /[\s\\\x00-\x1f]/.test(v)) return false;
   try {
@@ -97,6 +97,36 @@ function adaptLeg(leg, row) {
     },
     path: [leg.market_name, leg.selection_name].filter(Boolean),
   };
+}
+
+export function readOperatorCurrent(payload, now) {
+  const unavailable = { state: "unavailable", rows: [], expires_at: now };
+  if (!isNum(payload?.now) || !Array.isArray(payload.opportunities)) return unavailable;
+  const expires_at = now + MAX_STATE_AGE_SEC;
+  const preliminary = [];
+  const rows = payload.opportunities.flatMap((r) => {
+    if (r?.state !== "active" || r.lane !== "A" || !isStr(r.key) || !isStr(r.event?.sport)
+        || !Array.isArray(r.legs) || r.legs.length < 2
+        || r.legs.some((l) => !isStr(l?.bookmaker) || !isNum(l?.price) || l.price <= 1)) return [];
+    if (payload.running !== true || r.actionable !== true || r.identity_verified !== true || r.settlement_status !== "compatible"
+        || !isNum(r.actionable_until) || r.actionable_until <= payload.now
+        || r.legs.some((l) => !bookKey(l.bookmaker))
+        || !isNum(r.first_seen) || !isNum(r.profit)) {
+      preliminary.push({ key: r.key, event: r.event, live: r.live, profit: r.profit, market: r.market,
+        label: r.label, active_since: r.active_since, match_confidence: r.match_confidence,
+        identity_verified: r.identity_verified, identity_valid_until: r.identity_valid_until,
+        warning: r.settlement_warning_reason || r.settlement_warning,
+        legs: r.legs.map((l) => ({ book: bookKey(l.bookmaker) || l.bookmaker,
+          selection_name: l.selection_name || selectionLabel(l.outcome, r.market),
+          price: l.price, quote_age_sec: l.quote_age_sec })),
+      });
+      return [];
+    }
+    return [{ ...r, expires_at: Math.min(expires_at, now + r.actionable_until - payload.now),
+      legs: r.legs.map((l) => ({ ...adaptLeg(l, { canonical_market: r.market }),
+        quote_age_sec: l.quote_age_sec, quote_updated_at: l.quote_updated_at })) }];
+  });
+  return { state: rows.length ? "available" : "empty", rows, expires_at, preliminary };
 }
 
 function adaptRow(raw, startTs) {

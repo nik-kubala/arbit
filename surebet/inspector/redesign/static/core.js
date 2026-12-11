@@ -40,7 +40,7 @@ export function bookBadge(nameOrKey, { size = "md", tag = "span", reference = fa
   if (b.ring) el.style.setProperty("--bk-ring", b.ring);
   if (reference ? REFERENCE_LOGOS.has(b.key) : LOGOS.has(b.key)) {
     el.classList.add("has-logo");
-    const src = reference ? `/static/ref/logos/${b.key}.png` : `/static/logos/${b.key}.svg`;
+    const src = reference ? `./static/ref/logos/${b.key}.png` : `./static/logos/${b.key}.svg`;
     el.append(h("img", { src, alt: b.name, draggable: "false" }));
   } else {
     const w = h("span", { class: "bk-word" }, b.word);
@@ -200,7 +200,7 @@ export const skeleton = (n = 3, cls = "") => h("div", { class: `skeleton-list ${
 // ---------------------------------------------------------------------------------------------- smerovanie
 // #/arbitraz, #/bettracker, #/admin/<stránka>
 export const ROUTES = ["arbitraz", "bettracker", "admin"];
-export const ADMIN_PAGES = ["prehlad", "prevadzka", "stavkovky", "kvalita", "diagnostika", "katalog", "kanal"];
+export const ADMIN_PAGES = ["prehlad", "prevadzka", "stavkovky", "kvalita", "diagnostika", "katalog", "kanal", "review", "proxy", "zber", "porovnanie"];
 export function parseRoute(hash = location.hash) {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   const area = ROUTES.includes(parts[0]) ? parts[0] : "arbitraz";

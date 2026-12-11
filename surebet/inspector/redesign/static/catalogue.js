@@ -20,7 +20,7 @@ export function catalogueRows(data, search = "") {
   });
 }
 
-export function mountCatalogue(root, { fetchGet = (path) => api.get(path), bookmaker = FEED_BOOKS[0] } = {}) {
+export function mountCatalogue(root, { fetchGet = (path) => api.get(path), bookmaker = FEED_BOOKS[0], operator = false } = {}) {
   const book = h("select", { class: "select", "aria-label": "Stávkovka" },
     FEED_BOOKS.map((key) => h("option", { value: key }, bookInfo(key).name)));
   book.value = FEED_BOOKS.includes(bookmaker) ? bookmaker : FEED_BOOKS[0];
@@ -50,7 +50,7 @@ export function mountCatalogue(root, { fetchGet = (path) => api.get(path), bookm
   }
   async function open(row) {
     const request = ++selected;
-    const options = { bookmaker: book.value, source: row.src, fixtureId: row.id, get: fetchGet };
+    const options = { bookmaker: book.value, source: row.src, fixtureId: row.id, get: fetchGet, operator };
     const result = h("div", { role: "status" }, "Načítavam detail…");
     detail.hidden = false;
     render(detail, btn("Zavrieť detail", { onClick: close }), result);

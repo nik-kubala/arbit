@@ -19,6 +19,10 @@ import {
   assert.equal(browseParams({ ...DEFAULT_FILTERS, minProfit: "abc" }).min_profit, undefined);
   assert.equal(new URL(browseUrl(DEFAULT_FILTERS), "http://localhost").searchParams.get("state"), "ended");
   assert.equal(browseParams(DEFAULT_FILTERS).sports, undefined);
+  const search = new URL(browseUrl({ ...DEFAULT_FILTERS, q: "  Žilina %_  " }, "cursor"), "http://localhost").searchParams;
+  assert.equal(search.get("q"), "Žilina %_");
+  assert.equal(search.get("cursor"), "cursor");
+  assert.equal(browseParams({ ...DEFAULT_FILTERS, q: " " }).q, undefined);
 }
 
 // 2) kurzory sa posielajú bez úpravy; group detail štartuje stable=1, pokračovanie bez neho

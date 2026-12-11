@@ -8,7 +8,8 @@
 // opt-in (includeNative) a filtrovaná sanitizeExtra aj na klientovi (backend
 // projekcia je stále vyžadovaná – klient len bráni nehode).
 // Všetok text zo zdroja ide cez h() ako textový uzol – žiadne innerHTML.
-import { h, api, fmt, isNum, btn, ico } from "./core.js";
+import { h, api, fmt, isNum, btn, ico, bookKey } from "./core.js";
+import { validEventUrl } from "./current_model.js";
 
 const enc = encodeURIComponent;
 export const eventPath = (bk, src, fid) =>
@@ -251,7 +252,7 @@ function historyList(rows) {
  *   -> Promise<HTMLElement>  (mapuje na existujúce .card/.banner/.kv/.tbl/.ad-json triedy)
  * includeNative=false (default): natívny extra sa ani nenačíta ani nevykreslí.
  */
-export async function renderEventDiagnostic({ bookmaker, source, fixtureId, includeNative = false, onRetry = null, get } = {}) {
+export async function renderEventDiagnostic({ bookmaker, source, fixtureId, includeNative = false, operator = false, onRetry = null, get } = {}) {
   const root = h("div", { class: "ad-diag-list" });
   if (!bookmaker || !source || !fixtureId) {
     root.append(banner("warn", "Chýba stávkovka, zdroj alebo ID zápasu – diagnostiku nie je možné načítať."));
@@ -271,7 +272,11 @@ export async function renderEventDiagnostic({ bookmaker, source, fixtureId, incl
   const ev = eventSummary(loaded.event);
   if (ev) {
     for (const b of ev.banners) kids.push(banner(b.kind, b.text));
-    kids.push(section("Zápas", kvTable(ev.kv)));
+    const raw = loaded.event;
+    const url = operator && raw.bookmaker === bookmaker && raw.source === source && raw.id === fixtureId
+      && !raw.removed_at && validEventUrl(raw.event_url, bookKey(bookmaker)) ? raw.event_url : null;
+    kids.push(section("Zápas", kvTable(ev.kv),
+      url ? h("a", { class: "btn", href: url, target: "_blank", rel: "noopener noreferrer" }, "Otvoriť zápas u stávkovky") : null));
     kids.push(section(`Trhy (${ev.markets.length})${ev.goneCount ? ` · odstránených: ${ev.goneCount}` : ""}`,
       marketsTable(ev.markets)));
     kids.push(section("Zmeny zápasu", historyList(ev.history)));

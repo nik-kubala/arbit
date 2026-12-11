@@ -7,7 +7,7 @@ import {
   SORTS, START_OPTIONS, DEFAULT_FILTERS, applyFilters, sortRows, pickInitial, sportCounts, marketTitle, warnings, minSimilarity,
   duration, parseEur, eurText,
 } from "./arbitrage_model.js";
-import { readCurrent, selectionLabel } from "./current_model.js";
+import { readCurrent, readOperatorCurrent, selectionLabel } from "./current_model.js";
 
 const FILTER_KEY = "sb.arb.filters.v1";
 const BUDGET_KEY = "sb.arb.budget.v1";
@@ -22,8 +22,9 @@ const rid = () => (crypto.randomUUID ? crypto.randomUUID() : `r${Date.now()}${Ma
 export function mount(root, ctx) {
   const mode = ctx.shared.get().meta?.mode;
   const mock = mode === "mock";
-  const withCandidates = mode === "production" || mode === "upstream";
-  const writable = mock || mode === "tracker" || mode === "production";
+  const operator = ctx.operator === true;
+  const withCandidates = operator || mode === "production" || mode === "upstream";
+  const writable = !operator && (mock || mode === "tracker" || mode === "production");
   const pendingKey = PENDING_PREFIX + mode;
   let pending = null;
   if (writable) {
@@ -36,6 +37,7 @@ export function mount(root, ctx) {
   const S = {
     rows: [], envelope: null, currentState: null, now: Date.now() / 1000, loading: true, error: null,
     candidates: [], candidatesState: "loading",
+    preliminary: [],
     filters: loadJson(FILTER_KEY, DEFAULT_FILTERS),
     selected: null,          // kľúč vybranej príležitosti
     picked: false,           // používateľ vybral ručne → automatika už nemení výber
@@ -54,7 +56,9 @@ export function mount(root, ctx) {
   const listEl = h("div", { class: "arb-list" });
   const currentEl = h("div", { class: "arb-current", role: "listbox", "aria-label": "Zoznam príležitostí" });
   const candidatesEl = h("section", { class: "arb-candidates", "aria-labelledby": "arb-candidates-title" });
+  const preliminaryEl = h("section", { class: "arb-candidates", hidden: true });
   listEl.append(currentEl);
+  if (operator) listEl.append(preliminaryEl);
   if (withCandidates) listEl.append(candidatesEl);
   const filtersEl = h("div", { class: "arb-filters" });
   const publicationEl = h("p", { class: "arb-publication muted small", hidden: true });
@@ -125,11 +129,20 @@ export function mount(root, ctx) {
     if (fetching) return;
     fetching = true;
     try {
-      const d = await api.get(mock ? "/api/app/arb" : "/api/app/current");
+      const requestedAt = Date.now() / 1000;
+      const d = await api.get(operator ? "/api/arb" : mock ? "/api/app/arb" : "/api/app/current");
       if (!alive) return;
       if (mock) {
         S.rows = d.opportunities || [];
         S.now = d.now ?? Date.now() / 1000;
+      } else if (operator) {
+        const view = readOperatorCurrent(d, requestedAt);
+        S.envelope = { expires_at: view.expires_at };
+        S.now = Date.now() / 1000;
+        S.rows = view.rows.filter((r) => r.expires_at > S.now);
+        S.preliminary = view.preliminary || [];
+        S.currentState = view.state;
+        scheduleExpiry();
       } else {
         S.envelope = d;
         applyCurrent();
@@ -186,7 +199,20 @@ export function mount(root, ctx) {
   }
 
   // ------------------------------------------------------------------------------------------ výber
-  const visible = () => sortRows(applyFilters(S.rows, S.filters, S.now), S.filters.sort, S.now);
+  const score = (r) => {
+    const n = r.match_confidence?.score;
+    return isNum(n) && (n !== 100 || (r.identity_verified && r.identity_valid_until > S.now)) ? n : null;
+  };
+  const filtered = (rows, pending = false) => {
+    const f = S.filters;
+    const view = applyFilters(rows, f, S.now).filter((r) =>
+      (!operator || !f.mode || f.mode === "all" || (f.mode === "live" ? r.live === true : r.live !== true)) &&
+      (!operator || pending || !f.confidence || (score(r) ?? -1) >= Number(f.confidence.replace(",", "."))));
+    const ordered = sortRows(view, f.sort === "confidence" ? "roi" : f.sort, S.now);
+    return operator && !pending && f.sort === "confidence"
+      ? ordered.sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1)) : ordered;
+  };
+  const visible = () => filtered(S.rows);
   const current = () => (S.selected ? S.rows.find((r) => r.key === S.selected
     && (mock || Math.min(r.expires_at, S.envelope?.expires_at) > Date.now() / 1000)) || null : null);
   const ended = () => !!S.selected && !current() && S.snapshots.has(S.selected);
@@ -229,7 +255,7 @@ export function mount(root, ctx) {
         b.style.setProperty("--bk-accent", bookInfo(k).accent);
         return b;
       }));
-    const counts = sportCounts([...S.rows, ...S.candidates]);
+    const counts = sportCounts([...S.rows, ...S.preliminary, ...S.candidates]);
     const sports = h("div", { class: "flt-sports", role: "group", "aria-label": "Športy" },
       h("button", { class: `chip ${f.sports.length ? "" : "on"}`, type: "button", onclick: () => { f.sports = []; refilter(); } }, "Všetky"),
       counts.map(([sp, n]) => {
@@ -247,7 +273,8 @@ export function mount(root, ctx) {
     const startSel = h("select", { class: "select", "aria-label": "Začiatok zápasu", onchange: (e) => { f.start = e.target.value; refilter(); } },
       START_OPTIONS.map((o) => h("option", { value: o.key, selected: f.start === o.key }, o.label)));
     const sortSel = h("select", { class: "select", "aria-label": "Zoradenie", onchange: (e) => { f.sort = e.target.value; refilter(); } },
-      SORTS.map((o) => h("option", { value: o.key, selected: f.sort === o.key }, o.label)));
+      [...SORTS, ...(operator ? [{ key: "confidence", label: "Najvyššia istota párovania" }] : [])]
+        .map((o) => h("option", { value: o.key, selected: f.sort === o.key }, o.label)));
     const active = JSON.stringify(f) !== JSON.stringify(DEFAULT_FILTERS);
     const keep = document.activeElement;
     const focusedRoi = filtersEl.contains(keep) && keep.tagName === "INPUT";
@@ -260,6 +287,12 @@ export function mount(root, ctx) {
         num("roiMax", "ROI do (%)", "napr. 5"),
         h("label", { class: "field flt-start" }, h("span", { class: "lbl" }, "Začiatok zápasu"), startSel),
         h("label", { class: "field flt-sort" }, h("span", { class: "lbl" }, "Zoradiť"), sortSel)),
+      operator ? h("div", { class: "flt-row" },
+        h("label", { class: "field" }, h("span", { class: "lbl" }, "Režim"),
+          h("select", { class: "select", "aria-label": "Režim", onchange: (e) => { f.mode = e.target.value; refilter(); } },
+            [["all", "Všetky"], ["prematch", "Pred zápasom"], ["live", "Naživo (LIVE)"]].map(([value, label]) =>
+              h("option", { value, selected: (f.mode || "all") === value }, label)))),
+        num("confidence", "Min. istota párovania (%)", "0–100")) : null,
       f.start === "custom" ? h("div", { class: "flt-row" },
         h("label", { class: "field" }, h("span", { class: "lbl" }, "Od"), h("input", { class: "input", type: "datetime-local", value: f.from, onchange: (e) => { f.from = e.target.value; refilter(); } })),
         h("label", { class: "field" }, h("span", { class: "lbl" }, "Do"), h("input", { class: "input", type: "datetime-local", value: f.to, onchange: (e) => { f.to = e.target.value; refilter(); } }))) : null,
@@ -296,6 +329,16 @@ export function mount(root, ctx) {
   function paintList() {
     const top = listEl.scrollTop;
     paintCandidates();
+    if (operator) {
+      const prelim = S.envelope?.expires_at > Date.now() / 1000 ? filtered(S.preliminary) : [];
+      preliminaryEl.hidden = !prelim.length;
+      render(preliminaryEl, h("h2", "Aktuálne · Predbežné"), prelim.map((r) =>
+        h("article", { class: "arb-row ref-row candidate-row" }, rowCells(r, {
+          now: S.now, ageText: fmt.age(duration(r, S.now)), ageTitle: "Čas od nájdenia",
+          badges: [rowBadge("Predbežné · Neoverené", "warn"), ...(r.warning ? [rowBadge(r.warning, "warn")] : [])],
+          market: marketTitle(r), roiCls: "prelim", roiTitle: "Predbežné ROI – nejde o zaručený zisk",
+        }))));
+    }
     if (S.loading) return render(currentEl, skeleton(6));
     if (S.error && !S.rows.length) {
       return render(currentEl, emptyState("Nepodarilo sa načítať príležitosti", S.error instanceof ApiError ? (S.error.body?.message || `Chyba servera (${S.error.status})`) : "Server neodpovedá.", "warn"),
@@ -317,7 +360,9 @@ export function mount(root, ctx) {
 
   function paintCandidates() {
     if (!withCandidates) return;
-    const rows = sortRows(applyFilters(S.candidates, S.filters, S.now), S.filters.sort, S.now);
+    candidatesEl.hidden = operator && S.filters.mode === "live";
+    if (candidatesEl.hidden) return;
+    const rows = filtered(S.candidates, true);
     const status = S.candidatesState;
     const note = status === "loading" ? "Načítavam kandidátov…" : status === "unavailable" ? "Údaje o kandidátoch nie sú dostupné."
       : S.candidates.length ? "Žiadny kandidát nevyhovuje filtrom." : "Žiadni čakajúci kandidáti.";
@@ -447,7 +492,7 @@ export function mount(root, ctx) {
           h("button", { class: `btn ${S.open.alt ? "on" : ""}`, type: "button", "aria-expanded": String(S.open.alt), onclick: () => { S.open.alt = !S.open.alt; paintPanels(r); } }, ico("swap", { size: 16 }), "Kurzy inde"),
           h("button", { class: `btn ${S.open.details ? "on" : ""}`, type: "button", "aria-expanded": String(S.open.details), onclick: () => { S.open.details = !S.open.details; paintPanels(r); } }, ico("list", { size: 16 }), "Detaily")),
         ui.alt, ui.det,
-        mock ? h("div", { class: "det-report" },
+        (mock || (operator && r.active_since > 0)) ? h("div", { class: "det-report" },
           h("button", { class: "linklike", type: "button", disabled: gone, onclick: () => reportIncorrect(r) }, ico("flag", { size: 14 }), "Toto nie je arbitráž")) : null));
     paintCalc();
     paintPanels(r);
@@ -770,6 +815,8 @@ export function mount(root, ctx) {
 
   // ------------------------------------------------------------------------------------------ nahlásenie
   function reportIncorrect(r) {
+    const attempt_id = rid();
+    let sending = false;
     const reason = h("textarea", { class: "input", rows: 3, placeholder: "Čo je zlé? (voliteľné) – napr. iný zápas, iný trh, iné pravidlá vyhodnotenia", maxlength: 500 });
     const m = openModal({
       title: "Toto nie je arbitráž",
@@ -779,14 +826,24 @@ export function mount(root, ctx) {
         h("label", { class: "field" }, h("span", { class: "lbl" }, "Dôvod"), reason)),
       actions: [btn("Zrušiť", { onClick: () => m.close() }), btn("Odoslať na kontrolu", {
         cls: "danger", icon: "flag", onClick: async () => {
+          if (sending) return;
+          sending = true;
           try {
-            await api.post("/api/app/review/incorrect", { key: r.key, reason: reason.value.trim(), episode: r.active_since, snapshot: r });
+            if (operator) {
+              const out = await api.post("/api/arb/incorrect-match", {
+                key: r.key, reason: reason.value.trim(), episode_since: r.active_since, attempt_id,
+              });
+              if (!out.ok) throw new Error("Report nebol potvrdený");
+            } else {
+              await api.post("/api/app/review/incorrect", { key: r.key, reason: reason.value.trim(), episode: r.active_since, snapshot: r });
+            }
             m.close();
             toast("Odoslané do Review Queue", "ok");
             S.picked = false; S.snapshots.delete(r.key);
             S.rows = S.rows.filter((x) => x.key !== r.key);
             S.selected = null; syncSelection(); paintFilters(false); paintList(); paintDetail();
           } catch (e) { toast(e.body?.message || "Odoslanie zlyhalo", "error"); }
+          finally { sending = false; }
         },
       })],
     });
