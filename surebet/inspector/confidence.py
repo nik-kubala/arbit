@@ -689,10 +689,10 @@ def native_valid(sb, native, now, max_age, current, checked) -> bool:
         return False
     for leg in sb.legs:
         q = leg.quote
+        # Čerstvosť len z aktuálneho zdroja nižšie (deadline, potvrdenie trhu, _decide); zamrznuté
+        # q.expires/q.updated nesú lehotu zdroja z času exportu a výpočet trvá desiatky sekúnd.
         if (q is None or not q.ref or q.bookmaker != leg.bookmaker or q.price != leg.price
-                or q.continuity is None or q.updated is None or not math.isfinite(q.updated)
-                or (q.expires is not None and (not math.isfinite(q.expires) or now > q.expires))
-                or (max_age is not None and now - q.updated > max_age)):
+                or q.continuity is None or q.updated is None or not math.isfinite(q.updated)):
             return False
         raw = (q.trace or "").split("|")
         if len(raw) != 3 or not all(raw):

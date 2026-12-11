@@ -155,11 +155,12 @@ class Host:
             state = states.get(unit)
             effective = config.bookmakers.get(name)
             enabled = name in configured and effective is not None and effective.enabled
-            stop, generation, paused, grant, local_until = None, None, False, None, None
+            stop, generation, paused, grant, local_until, cas = None, None, False, None, None, None
             if name in NATIVE:
                 try:
                     marker, st = _file(LIB / name / "ACCESS-STOP", 4096)
                     stop = _restriction(name, "access_stop", marker.decode(errors="replace"), st.st_mtime, "zberač")
+                    cas = ("--expect-sha256", hashlib.sha256(marker).hexdigest())
                 except FileNotFoundError:
                     pass
                 except (OSError, ValueError):
@@ -187,6 +188,8 @@ class Host:
                         stop = scoped
                     elif row.get("state") in DENIALS:
                         stop = _restriction(name, row["state"], row.get("reason"), row.get("since"), row.get("by"), generation)
+                        if generation is not None:
+                            cas = ("--expect-row", json.dumps(row, ensure_ascii=False), "--expect-generation", str(generation))
                     elif local:
                         stop = _restriction(name, "local_stop", local.get("status"), local.get("at"), "automat", generation)
                     paused = row.get("state") == "disabled"
@@ -200,7 +203,7 @@ class Host:
             sources[name] = {"bookmaker": label, "enabled": enabled, "unit_state": state,
                              "running": running if state else None, "paused": paused,
                              "health": {}, "restriction": stop, "generation": generation,
-                             "grant": grant, "local_until": local_until}
+                             "grant": grant, "local_until": local_until, "cas": cas}
         foreign = [name for name in ("doxxbet", "chance") if name in (browser_sites or ())
                    and config.permits(name) and isinstance(sites, dict) and
                    (not isinstance(sites.get(name, {}), dict) or
@@ -223,9 +226,10 @@ class Host:
     def stop(self, name):
         _command(self.ctl, "prematch-stop", *([name] if name else []))
 
-    def resume(self, name):
+    def resume(self, name, cas):
         # Jediná zdokumentovaná cesta z odmietnutia; marker Fortuny/Tiposu sa archivuje, nemaže.
-        _command(self.ctl, "resume", name)
+        # `cas` = očakávaný stav overený v paneli; surebetctl ho porovná pod zámkom a pri zmene skončí kódom 4.
+        _command(self.ctl, "resume", name, *cas)
 
 
 MANUAL = {
@@ -341,16 +345,20 @@ class Actions:
                 return 409, {"ok": False, "message": "Incident sa zmenil alebo už nie je aktívny."}
             if not rec.get("allowed"):
                 return 409, {"ok": False, "message": "Obnovu nemožno spustiť: " + " ".join(rec.get("blockers") or ())}
+            if not row.get("cas"):
+                return 409, {"ok": False, "message": "Stav ochrany nemá overiteľnú generáciu; obnova len cez SSH."}
             entry.update(incident=stop["incident"], state=stop["state"], reason=stop.get("reason"),
                          since=stop.get("since"), generation_before=row.get("generation"), started=time.time())
             self._audit({**entry, "at": entry["started"], "result": "requested"})
-            # druhé čítanie tesne pred zmenou: incident sa medzičasom nesmel zmeniť (inak by resume zrušil nerevidovaný)
-            fresh = self.host.status()["sources"][name].get("restriction")
-            if not fresh or fresh.get("incident") != stop["incident"]:
-                self._audit({**entry, "at": time.time(), "result": "incident_changed"})
-                return 409, {"ok": False, "message": "Incident sa zmenil alebo už nie je aktívny."}
             try:
-                self.host.resume(name)
+                # CAS: ten istý riadok/generácia (resp. obsah ACCESS-STOP), z ktorého vznikol overený incident
+                self.host.resume(name, row["cas"])
+            except subprocess.CalledProcessError as e:
+                if e.returncode == 4:
+                    self._audit({**entry, "at": time.time(), "result": "incident_changed"})
+                    return 409, {"ok": False, "message": "Incident sa zmenil alebo už nie je aktívny."}
+                self._audit({**entry, "at": time.time(), "result": "unconfirmed"})
+                raise
             except (OSError, subprocess.SubprocessError):
                 self._audit({**entry, "at": time.time(), "result": "unconfirmed"})
                 raise

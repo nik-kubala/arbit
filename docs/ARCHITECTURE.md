@@ -151,6 +151,7 @@ flowchart TB
    - **Candidate freshness TTL (`300 s`):** maximálny vek per-market potvrdenia pre generovanie kandidátov.
    - **Collection refresh targets (`<< 300 s`):** horizontové ciele zberu chápané ako **kapacitne závislé ciele**, nie nepodmienené záruky (plánovač chráni background pred hladovaním, hlási zmeškané ciele a `capacity_insufficient`, nikdy neporušuje rate rozpočet).
    - **Publication verification freshness:** konfigurovateľné počiatočné hodnoty (`15 s` bez revalidácie, `30 s` max vek po revalidácii, `15 s` pre vysoko ziskových kandidátov, `4 000 ms` počiatočný refresh timeout — vyžaduje kalibráciu podľa architektúry zdroja).
+     Vek nohy sa pri publikácii aj revalidácii počíta z aktuálneho potvrdenia trhu v OddsStore (`market.confirmed_at`, kontinuita, deadline zdroja), nie zo zamrznutého `quote.updated`/`expires` z času výpočtu kandidáta; offline validácia bez `current` ostáva na zamrznutých hodnotách.
    - **Prísna sémantika `confirmed_at`:** trh bez vlastného `confirmed_at` **nesmie automaticky zdediť `fixture.confirmed_at`**, pokiaľ nie je doložené, že dané pozorovanie tento trh skutočne potvrdilo (`header_only_confirm=True` blokuje dedenie; nepotvrdený trh nemôže byť publikovaný ako `VERIFIED`).
    - **Rekalkulácia z čerstvých dát:** samotný stav `status="refreshed"` nestačí; odpoveď musí obsahovať potvrdenie žiadaných trhov/výberov a Scanner vždy prepočíta arbitráž z aktualizovaných pozorovaní.
 

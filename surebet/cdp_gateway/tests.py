@@ -326,6 +326,33 @@ def test_operator_cli_semantics() -> None:
         assert rc == 2 and "poškodený" in err, (rc, err)
 
 
+def test_resume_cas() -> None:
+    """Panelová obnova: `resume` s očakávaným riadkom a generáciou zmení stav iba ak sa od overenia nič nezmenilo."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d, path = ("--state-dir", tmp), Path(tmp, "sites.json")
+        row = {"state": "denied", "reason": "zberač hlási denied", "by": "automat:prematch", "since": 100.0}
+        path.write_text(json.dumps({"version": 1, "sites": {"synottip": row}, "generations": {"synottip": 4}}))
+        cas = ("--expect-row", json.dumps(row), "--expect-generation", "4")
+        # medzitým nové odmietnutie (iný riadok) -> 4, nič sa nezmení
+        newer = {**row, "since": 200.0}
+        path.write_text(json.dumps({"version": 1, "sites": {"synottip": newer}, "generations": {"synottip": 4}}))
+        rc, err = _cli("resume", "synottip", *d, *cas)
+        assert rc == 4 and "zmenili" in err, (rc, err)
+        assert json.loads(path.read_text())["sites"]["synottip"] == newer
+        # rovnaký riadok, ale generácia posunutá (nový claim/grant) -> 4
+        path.write_text(json.dumps({"version": 1, "sites": {"synottip": row}, "generations": {"synottip": 5}}))
+        assert _cli("resume", "synottip", *d, *cas)[0] == 4
+        # nezmenený stav -> resume prejde a generácia sa zvýši
+        path.write_text(json.dumps({"version": 1, "sites": {"synottip": row}, "generations": {"synottip": 4}}))
+        rc, err = _cli("resume", "synottip", *d, *cas)
+        saved = json.loads(path.read_text())
+        assert rc == 0 and "synottip" not in saved["sites"], (rc, err, saved)     # enabled = bez riadku
+        assert saved["generations"]["synottip"] == 5, saved
+        # opakovanie s tým istým (už neplatným) očakávaním -> 4, žiadny druhý posun
+        assert _cli("resume", "synottip", *d, *cas)[0] == 4
+        assert json.loads(path.read_text())["generations"]["synottip"] == 5
+
+
 def test_corrupt_runtime_holds_denial() -> None:
     """sites.json sa pokazí za behu: odmietnutie sa nezapíše, ale stránka aj tak ostane zastavená."""
     clock = _Clock()
@@ -2376,6 +2403,7 @@ def run() -> None:
     test_chance_aux()
     test_lock_prevents_second_producer()
     test_operator_cli_semantics()
+    test_resume_cas()
     test_corrupt_runtime_holds_denial()
     test_unsaved_denial_survives_file_restore()
     test_site_state_writes_preserve_other_sites_and_generations()

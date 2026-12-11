@@ -399,27 +399,46 @@ do_disable() {
   return "$rc"
 }
 
-do_resume() {
-  local s="$1"
+do_resume() {  # do_resume STRÁNKA [--expect-sha256 HEX | --expect-row JSON --expect-generation N]
+  local s="$1"; shift
+  local sha="" erow="" egen=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --expect-sha256) sha="${2:?}"; shift 2 ;;
+      --expect-row) erow="${2:?}"; shift 2 ;;
+      --expect-generation) egen="${2:?}"; shift 2 ;;
+      *) echo "Neznámy argument resume: $1" >&2; exit 2 ;;
+    esac
+  done
   case "$s" in
     fortuna|tipos)
       # ACCESS-STOP zberača: marker sa nemaže, presunie sa do histórie incidentov; reštart len pri schválenom guarde.
       enabled "$s" || { echo "Zdroj $s nie je zapnutý (surebetctl enable $s)." >&2; exit 2; }
-      local m="$LIB/$s/ACCESS-STOP" h="$LIB/$s/access-stop-history"
+      local m="$LIB/$s/ACCESS-STOP" h="$LIB/$s/access-stop-history" a
       [ -f "$m" ] || { echo "Zdroj $s nemá ACCESS-STOP." >&2; exit 3; }
       install -d -o "$APP" -g "$APP" -m 0700 "$h"
-      mv -n "$m" "$h/ACCESS-STOP.$(date +%Y%m%d-%H%M%S.%N)"
-      [ ! -e "$m" ] || { echo "ACCESS-STOP sa nepodarilo archivovať." >&2; exit 1; }
+      a="$h/ACCESS-STOP.$(date +%Y%m%d-%H%M%S.%N)"
+      mv -n "$m" "$a"
+      [ -f "$a" ] || { echo "ACCESS-STOP sa nepodarilo archivovať." >&2; exit 1; }
+      # CAS: overuje sa práve archivovaný súbor; iný obsah sa vráti na miesto (ak medzitým vznikol ešte novší
+      # marker, mv -n ho neprepíše a archív ostane v histórii) a obnova sa nevykoná
+      if [ -n "$sha" ] && [ "$(sha256sum < "$a" | cut -d' ' -f1)" != "$sha" ]; then
+        mv -n "$a" "$m"
+        echo "ACCESS-STOP $s sa od overenia zmenil – vrátený, nič neobnovujem." >&2; exit 4
+      fi
       if [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD"; then systemctl restart "${P}$s.service"; fi
       return 0 ;;
   esac
   has_state "$s" || { echo "resume platí pre stránky brány ($GATEWAY_SOURCES), bet365, fortuna a tipos" >&2; exit 2; }
   enabled "$s" || { echo "Zdroj $s nie je zapnutý (surebetctl enable $s)." >&2; exit 2; }
-  local src=0
-  gw_cli resume "$s" || src=$?
+  local src=0 cas=()
+  [ -z "$erow" ] || cas+=(--expect-row "$erow")
+  [ -z "$egen" ] || cas+=(--expect-generation "$egen")
+  gw_cli resume "$s" "${cas[@]}" || src=$?
   case "$src" in
     0) ;;
     3) echo "Stránka $s je vypnutá operátorom (disabled) – použi surebetctl enable $s." >&2; exit 3 ;;
+    4) echo "Odmietnutie $s sa od overenia zmenilo (riadok alebo generácia) – nič som nezmenil." >&2; exit 4 ;;
     *) echo "Bránu sa nepodarilo nastaviť pre $s (kód $src)." >&2; exit 1 ;;
   esac
   # automat Bet365 po zastavení čaká na človeka; nový beh až po povolení
@@ -434,7 +453,7 @@ case "$cmd" in
     [ "$#" -gt 0 ] || usage
     for s in "$@"; do known "$s" || { echo "Neznámy zdroj $s" >&2; exit 2; }; done
     if [ "$cmd" = enable ]; then mutate do_enable "$@"; else mutate do_disable "$@"; fi ;;
-  resume) mutate do_resume "${1:?stránka}" ;;
+  resume) [ "$#" -gt 0 ] || usage; mutate do_resume "$@" ;;
   apply) mutate apply ;;
   # shellcheck disable=SC2086
   core) case "${1:-}" in on) systemctl enable --now $CORE_UNITS ;; off) systemctl disable --now $CORE_UNITS ;; *) usage ;; esac ;;

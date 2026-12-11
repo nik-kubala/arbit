@@ -29,12 +29,18 @@ class Host:
     def stop(self, name):
         self.calls.append(("stop", name))
 
-    def resume(self, name):
-        self.calls.append(("resume", name))
+    def resume(self, name, cas):
         row = self.rows[name]
-        row.update(restriction=None, generation=(row.get("generation") or 0) + 1)
+        self.calls.append(("resume", name))
+        if cas != ("--expect-incident", row["restriction"]["incident"]):   # surebetctl CAS pod zámkom -> kód 4
+            raise ops.subprocess.CalledProcessError(4, "surebetctl")
+        row.update(restriction=None, generation=(row.get("generation") or 0) + 1, cas=None)
         if name in ops.STRICT:
             row["grant"] = True
+
+
+def _deny(row, restriction):
+    row.update(restriction=restriction, cas=("--expect-incident", restriction["incident"]))
 
 
 def test_recover():
@@ -43,8 +49,10 @@ def test_recover():
         app = ops.Actions(host, Path(tmp) / "audit.sqlite3")
         denial = {"state": "denied", "kind": "upstream", "reason": "zberač hlási denied", "since": now - 100,
                   "incident": "i1", "recovery": "review"}
-        host.rows["synottip"].update(restriction=dict(denial), generation=4)
-        host.rows["stake"].update(restriction={**denial, "incident": "s1"}, generation=3, grant=False)
+        _deny(host.rows["synottip"], dict(denial))
+        host.rows["synottip"]["generation"] = 4
+        _deny(host.rows["stake"], {**denial, "incident": "s1"})
+        host.rows["stake"].update(generation=3, grant=False)
 
         def act(action, **fields):
             with patch.object(ops.time, "time", return_value=now):
@@ -67,12 +75,23 @@ def test_recover():
         host.guard["approved"] = False
         assert act("recover", source="synottip", incident="i1")[0] == 409 and not host.calls
         host.guard["approved"] = True
-        # incident sa zmení medzi kontrolou a resume -> 409, nič sa nevykoná
-        real = host.status
-        snaps = iter([real(), {**real(), "sources": {**real()["sources"], "synottip": {
-            **host.rows["synottip"], "restriction": {**denial, "incident": "i9"}}}}])
-        with patch.object(host, "status", side_effect=lambda: next(snaps)):
-            assert act("recover", source="synottip", incident="i1")[0] == 409 and not host.calls
+        # nový incident medzi overením v brokeri a zápisom (CAS v surebetctl) -> 409 incident_changed, žiadny štart
+        def race(name, cas):
+            _deny(host.rows[name], {**denial, "incident": "i9"})
+            Host.resume(host, name, cas)
+        with patch.object(host, "resume", side_effect=race):
+            assert act("recover", source="synottip", incident="i1")[0] == 409
+        assert host.calls == [("resume", "synottip")], host.calls                  # žiadny štart po CAS zlyhaní
+        host.calls.clear()
+        assert app.handle("maria", {})[1]["audit"][0]["result"] == "incident_changed"
+        assert host.rows["synottip"]["restriction"]["incident"] == "i9"           # nový incident ostal
+        assert act("recover", source="synottip", incident="i9")[0] == 409          # nový incident nemá review
+        _deny(host.rows["synottip"], dict(denial))
+        host.calls.clear()
+        # bez overiteľnej generácie (cas) sa obnova z panelu nespustí
+        host.rows["synottip"]["cas"] = None
+        assert act("recover", source="synottip", incident="i1")[0] == 409 and not host.calls
+        _deny(host.rows["synottip"], dict(denial))
         assert act("recover", source="synottip", incident="i1")[0] == 200
         assert host.calls == [("resume", "synottip"), ("start", ("synottip",))], host.calls   # ostatné zdroje nedotknuté
         done = app.handle("maria", {})[1]["audit"][0]
@@ -98,7 +117,8 @@ def test_recover():
         done = app.handle("maria", {})[1]["audit"][0]
         assert (done["generation_after"], done["grant"]) == (4, True), done
         # štart po resume zlyhá: zrušenie odmietnutia ostane zapísané ako command_completed
-        host.rows["tipsport"].update(restriction={**denial, "incident": "t1"}, generation=7)
+        _deny(host.rows["tipsport"], {**denial, "incident": "t1"})
+        host.rows["tipsport"]["generation"] = 7
         act("review", source="tipsport", incident="t1", evidence="Prístup overený ručne")
         with patch.object(host, "start", side_effect=OSError):
             assert act("recover", source="tipsport", incident="t1")[0] == 503

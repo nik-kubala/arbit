@@ -937,6 +937,7 @@ class Hub:
                 total = Counter()
                 sports = set()
                 market_age = Counter()
+                confirmed = None        # najnovšie potvrdenie trhu ≠ príjem dávky (last_batch) ≠ čas dávky producenta
                 matched = [c for c in collectors if not c.get("aux") and c.get("bookmaker") == book
                            and (c.get("source") or {}).get("name") == source]
                 collector = matched[0] if len(matched) == 1 else None
@@ -963,6 +964,8 @@ class Hub:
                         m = freshness["market"]
                         market_age.update(m["bands"])
                         market_age.update(expired=m["expired"], unknown=m["unknown"])
+                        if m["newest_at"] is not None and (confirmed is None or m["newest_at"] > confirmed):
+                            confirmed = m["newest_at"]
                         fresh_collector = (collector if collector and collector["reachable"] and
                                            rate and not rate.get("stale") else None)
                         cov = quality.coverage_fields(v, cov, mode, report, fresh_collector,
@@ -995,7 +998,9 @@ class Hub:
                               "selections": total["selections"], "odds_freshness": dict.fromkeys(
                                   (*quality.BAND_KEYS, "expired", "unknown"), 0) | dict(market_age),
                               "ingesting": bool(st.available and total["priced"]), "eligible": total["eligible"],
-                              "last_batch": ln.last_at.get(source)}
+                              "last_batch": ln.last_at.get(source),
+                              "collected_at": v.batch_at or None,
+                              "market_confirmed_at": confirmed}
                 per_src[key] = {k: modes[key][k] for k in (
                     "bookmaker", "source", "last_batch", "fixtures", "markets", "selections")}
                 per_src[key].update(sports=sorted(sports), **{

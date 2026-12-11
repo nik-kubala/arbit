@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from . import arbitrage, config, main, matcher, publication
 from .ingestion import bridge, runtime
-from .ingestion.contract import SNAPSHOT, Batch, Health
+from .ingestion.contract import DELTA, SNAPSHOT, Batch, Health
 from .ingestion.freshness import PrematchFreshnessPolicy
 from .ingestion.store import OddsStore
 from .match_store import MatchStore
@@ -129,10 +129,10 @@ def _guard_publish_path():
             sb, = arbitrage.find_surebets(groups, 100, 1, now=NOW)
             assert allowed(sb), "čerstvý tip má prejsť publikačnou bránou"
 
-            # 1) Noha stará 31 s: ani bez config max_age sa tip nepublikuje (politika 30 s).
-            for q in [leg.quote for leg in sb.legs if leg.bookmaker == "AlphaSK"]:
-                q.updated = NOW - 31.0
-            assert not allowed(sb), "31 s noha nemá prejsť publikačnou bránou"
+            # 1) Trh v store potvrdený pred 31 s: ani bez config max_age sa tip nepublikuje (politika 30 s).
+            #    Rozhoduje posledné potvrdenie trhu v store, nie čas zamrznutý v kurze tipu.
+            with patch("time.time", return_value=NOW + 31.0):
+                assert not allowed(sb), "31 s noha nemá prejsť publikačnou bránou"
             _age_quotes(sb, 5.0, book="AlphaSK")
 
             # 2) ROI ≥ 20 %: vynútená revalidácia je trvalá, kým nohy neobstoja po detekcii.
@@ -153,6 +153,19 @@ def _guard_publish_path():
                 updated_groups = matcher.resolve_verified(updated_sources, evidence=evidence).confirmed
                 updated, = arbitrage.find_surebets(updated_groups, 100, 1, now=NOW + 2.0)
                 assert allowed(replace(updated, profit_pct=22.0)), "po potvrdení oboch trhov smie prejsť aj 22 %"
+            # 3) Regresia (aktívne → história po ~30 s): kurz tipu nesie čas exportu a lehotu zdroja z času
+            #    výpočtu. Ak zdroj ten istý trh s rovnakou cenou znova potvrdil (delta, súvislý stav),
+            #    brána rozhoduje podľa tohto potvrdenia v store, nie podľa zamrznutého `q.updated`/`q.expires`.
+            with patch("time.time", return_value=NOW + 45.0):
+                assert not allowed(updated), "bez nového potvrdenia trhu je 44 s noha stále stará"
+                for book, fx in fixtures.items():
+                    fx = replace(fx, markets=tuple(replace(m, confirmed_at=NOW + 25.0) for m in fx.markets))
+                    odds.apply(Batch(book, SOURCE, "epoch", 2, DELTA, NOW + 25.0, Health(True, "up"), after=1,
+                                     fixtures=(fx,)))
+                assert all(leg.quote.updated == NOW + 1.0 for leg in updated.legs)
+                assert allowed(updated), "znova potvrdený trh s rovnakou cenou smie prejsť aj so starším tipom"
+            with patch("time.time", return_value=NOW + 56.0):
+                assert not allowed(updated), "31 s od posledného potvrdenia trhu už neprejde"
             main._prune_anomaly_recheck(NOW + 90000)
             assert key not in main._ANOMALY_RECHECK, "prepoliatovaná revalidácia má zanechať pamäť"
             print("freshness: scanner brána pri odoslaní (30 s, ROI ≥ 20 % revalidácia) OK")
@@ -227,10 +240,9 @@ def _telegram_actionable():
                                         policy=publication.prematch_policy()) is None
             tip = {"parts": {"best": sb, "others": [], "alts": []}, "chat": "1", "mid": 1}
             assert telegram_calc._current_tip(tip), "čerstvý tip má obstáť v akčnej revalidácii"
-            for leg in sb.legs:
-                leg.quote.updated = NOW - 31.0
-                leg.updated = NOW - 31.0
-            assert not telegram_calc._current_tip(tip), "31 s nohy nemajú obstáť v akčnej revalidácii"
+            # potvrdenie trhu v store staršie než 30 s (rozhoduje store, nie zamrznutý čas kurzu tipu)
+            with patch("time.time", return_value=NOW + 31.0):
+                assert not telegram_calc._current_tip(tip), "31 s nohy nemajú obstáť v akčnej revalidácii"
             _age_quotes(sb, 5.0)
             assert telegram_calc._current_tip(tip)
             # zdieľaná pamäť revalidácií: tip s ROI ≥ 20 % potvrdením pred detekciou neobstojí

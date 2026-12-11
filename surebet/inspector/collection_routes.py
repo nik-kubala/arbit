@@ -41,17 +41,19 @@ def register_collection_routes(routes, path: str, ops_view) -> None:
                 # Tipsport PREMATCH ingestuje cez CDP režim "prematch-cdp", ostatné cez "prematch".
                 found = [modes.get(f'{row["bookmaker"]}/{mode}', {}) for mode in ("prematch", "prematch-cdp")]
                 m = next((x for x in found if x.get("ingesting")), found[0])
-                row["health"] = {k: m[k] for k in ("ingesting", "state", "last_batch", "age", "prematch", "eligible") if k in m}
+                # last_batch = príjem dávky Inspectorom, collected_at = čas dávky u producenta,
+                # market_confirmed_at = najnovšie potvrdenie ponúkaného trhu (jediný dôkaz čerstvých kurzov)
+                row["health"] = {k: m[k] for k in ("ingesting", "state", "last_batch", "collected_at",
+                                                   "market_confirmed_at", "age", "prematch", "eligible") if k in m}
                 if row["running"] is None and m.get("ingesting") is True:
                     row["running"] = True
                 rec, stop = row.get("recovery"), row.get("restriction")
                 if rec and rec.get("last"):
-                    # shortcut: last_batch je čas príjmu dávky, nie zachytenia; dávka z fronty pred obnovou môže overiť skôr
-                    at, batch = rec["last"].get("started") or 0, row["health"].get("last_batch")
-                    # Zdravý až po novej dávke po obnove (a s grantom pri striktných zdrojoch); nový STOP = zlyhanie.
+                    at, confirmed = rec["last"].get("started") or 0, row["health"].get("market_confirmed_at")
+                    # Zdravý až keď zdroj po obnove potvrdil trh (čas potvrdenia, nie príjmu dávky); nový STOP = zlyhanie.
                     if stop and (stop.get("since") or 0) >= at:
                         rec["verification"] = "failed"
-                    elif (not stop and m.get("ingesting") is True and isinstance(batch, (int, float)) and batch > at
+                    elif (not stop and m.get("ingesting") is True and isinstance(confirmed, (int, float)) and confirmed > at
                           and row.get("grant") is not False):
                         rec["verification"] = "verified"
                     else:

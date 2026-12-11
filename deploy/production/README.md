@@ -36,17 +36,21 @@ prehliadač (loopback, SSH tunel)
 
 - Žiadne heslo ani token v prehliadači, cookies, localStorage ani URL. `collection-operators.json` sa už nepoužíva.
 - Štart vyžaduje aktívny a schválený guard; zdroje so STOP/ACCESS-STOP/denied sa nespustia („Spustiť dostupné zdroje“ ich preskočí).
-- Riadok zdroja ukazuje jednotku, beží/nebeží, pauzu operátorom, ingestion (Inspector `/api/ops`), poslednú dávku,
-  generáciu brány a grant (Niké/Stake: CAS claim aktuálnej generácie) a obmedzenie s druhom:
+- Riadok zdroja ukazuje jednotku, beží/nebeží, pauzu operátorom, ingestion (Inspector `/api/ops`), čas posledného
+  potvrdenia trhu (`market_confirmed_at` – jediný dôkaz čerstvých kurzov), čas dávky u producenta (`collected_at`)
+  a jej príjem Inspectorom (`last_batch`), generáciu brány a grant (Niké/Stake: CAS claim aktuálnej generácie) a obmedzenie s druhom:
   upstream odmietnutie, dočasná pauza zberača, zastaraný miestny záznam automatu, centrálny zákaz.
 - **Obnova…** zobrazí incident, príčinu, review a čo obnovu blokuje. „Pokus o obnovu…“ (`recover`) je povolený len keď:
   stav je odmietnutie brány (`denied`/`auth_required`/`rate_limited`/`challenge`) alebo natívny `access_stop`;
   guard je aktívny a schválený; zdroj je zapnutý; pre tento incident je review s dôkazom; vlastný zákaz zberača
   (`blockedUntil`) uplynul; odmietnutie sa nevrátilo do hodiny po predošlej obnove. Inak 409 s dôvodom.
-- `recover` volá `surebetctl resume ZDROJ` (brána: denied→enabled a nová generácia; Fortuna/Tipos: `ACCESS-STOP` sa
-  presunie do `<lib>/<zdroj>/access-stop-history/`, nemaže sa) a potom `prematch-start ZDROJ`. Audit `requested` →
-  `command_completed` s `generation_before/after` a `grant`. Panel hlási „obnova overená“ až po novej dávke po
-  obnove; nové odmietnutie = „obnova zlyhala“ a nový incident.
+- `recover` volá `surebetctl resume ZDROJ` s očakávaným stavom, ktorý broker overil (brána: `--expect-row` riadok
+  `sites.json` + `--expect-generation`; Fortuna/Tipos: `--expect-sha256` obsahu `ACCESS-STOP`). Brána ho porovná pod
+  zámkom `sites.lock` (`SiteStates.set`), Fortuna/Tipos po presune markeru; zmena medzi overením a zápisom = kód 4,
+  nič sa nezmení (marker sa vráti), audit `incident_changed`, 409. Úspech: brána denied→enabled a nová generácia;
+  Fortuna/Tipos: `ACCESS-STOP` sa presunie do `<lib>/<zdroj>/access-stop-history/`, nemaže sa; potom `prematch-start ZDROJ`.
+  Audit `requested` → `command_completed` s `generation_before/after` a `grant`. Panel hlási „obnova overená“ až keď zdroj
+  po obnove potvrdil trh (`market_confirmed_at` > začiatok obnovy, nie len prijatá dávka); nové odmietnutie = „obnova zlyhala“ a nový incident.
 - Z panelu sa neobnovuje: prah HTTP 401 SYNOTtipu (`scoped_access_stop`), centrálny zákaz, neznámy stav. Tie ostávajú na SSH postup.
 - Obnova po STOP guardu ostáva iba cez SSH: `surebetctl collection on` (po diagnostike príčiny).
 - Audit: `/var/lib/surebet-server/collection-ops/audit.sqlite3`, aktér `inspector-panel pid=… uid=…`. Odmietnutý peer sa zapíše do journalu jednotky `surebet-server-collection-ops`.

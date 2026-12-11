@@ -131,14 +131,12 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
     leg_ages: list[float] = []
     leg_confirmed: list[float] = []
     for leg in sb.legs:
-        why, more = _leg(sb, leg, native_map, evidence, now, effective_max_age, current, decisions, contexts)
+        why, more, confirmed = _leg(sb, leg, native_map, evidence, now, effective_max_age, current, decisions, contexts)
         if why:
             return why
         limits.extend(more)
-        q = leg.quote
-        if q is not None and isinstance(q.updated, (int, float)) and math.isfinite(q.updated):
-            leg_ages.append(now - float(q.updated))
-            leg_confirmed.append(float(q.updated))
+        leg_ages.append(now - confirmed)
+        leg_confirmed.append(confirmed)
     if not all(math.isfinite(x) for x in limits):
         return "event_invalid"
     if limits and min(limits) <= now:
@@ -184,98 +182,99 @@ def _registry_until(proof) -> float | None:
 
 
 def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, current, decisions: dict, contexts):
-    """(dôvod odmietnutia | None, limity platnosti)."""
+    """(dôvod odmietnutia | None, limity platnosti, čas posledného potvrdenia trhu nohy)."""
     q = leg.quote
     if q is None:
-        return "leg_unquoted", ()
+        return "leg_unquoted", (), None
     raw = (q.trace or "").split("|")
     if len(raw) != 3 or not all(raw) or not q.ref:
-        return "quote_provenance", ()
+        return "quote_provenance", (), None
     src, market_id, selection_id = raw
     if (not valid_price(q.price) or not math.isfinite(q.price)
             or leg.bookmaker != q.bookmaker or leg.price != q.price):
-        return "leg_mismatch", ()
+        return "leg_mismatch", (), None
     if not (isinstance(leg.stake, (int, float)) and math.isfinite(leg.stake)):
-        return "leg_mismatch", ()
+        return "leg_mismatch", (), None
     if not (isinstance(q.updated, (int, float)) and math.isfinite(q.updated)):
-        return "quote_undated", ()
-    if q.expires is not None and (not math.isfinite(q.expires) or now > q.expires):
-        return "quote_stale", ()
-    if max_age is not None and now - q.updated > max_age:
-        return "quote_stale", ()
+        return "quote_undated", (), None
+    # So zdrojom (`current`) rozhoduje aktuálny stav: rovnaký token spojitosti a cena + novšie potvrdenie
+    # toho istého trhu. Zamrznuté q.expires/q.updated nesú lehotu zdroja z času exportu a výpočet ~30 s.
+    if current is None and q.expires is not None and (not math.isfinite(q.expires) or now > q.expires):
+        return "quote_stale", (), None
+    if current is None and max_age is not None and now - q.updated > max_age:
+        return "quote_stale", (), None
     key = leg_market(sb.market, leg.outcome)          # trh zlúčeného zápasu, v ktorom noha leží
     if not any(x is q for x in sb.event.markets.get(key, {}).get(leg.outcome, ())):
-        return "quote_not_merged", ()
+        return "quote_not_merged", (), None
     native = native_map.get(f"{q.bookmaker}:{q.ref}")
     if native is None:
-        return "native_missing", ()
+        return "native_missing", (), None
     if native.identity_conflict:
-        return "native_conflict", ()
+        return "native_conflict", (), None
     if native.identity_source != (q.bookmaker, src) and current is None:
-        return "native_provenance", ()
+        return "native_provenance", (), None
     orientation = matcher.verified_orientation(sb.event, native, evidence)
     if orientation is None:
-        return "orientation_unverified", ()
+        return "orientation_unverified", (), None
     nkey, nout = key, leg.outcome
     if orientation == "swapped":
         nkey, nout = swapped_key(nkey), swapped_outcome(key, leg.outcome)
-    limits = [] if q.expires is None else [q.expires]
-    if max_age is not None:
-        limits.append(q.updated + max_age)
     if native.markets:                               # snímka, z ktorej tip vznikol: presný objekt kurzu
         if not any(x is q for x in native.markets.get(nkey, {}).get(nout, ())):
-            return "native_provenance", ()
+            return "native_provenance", (), None
     elif current is None:
-        return "native_missing", ()                  # dôkaz bez kurzov nemá čím dosvedčiť pôvod
-    if current is not None:
-        why, more = _current(native, q, src, market_id, selection_id, key, leg.outcome,
+        return "native_missing", (), None            # dôkaz bez kurzov nemá čím dosvedčiť pôvod
+    if current is None:
+        limits = [] if q.expires is None else [q.expires]
+        if max_age is not None:
+            limits.append(q.updated + max_age)
+        return None, tuple(limits), float(q.updated)
+    why, more, at = _current(native, q, src, market_id, selection_id, key, leg.outcome,
                              orientation, contexts, evidence, now, max_age, current, decisions)
-        if why:
-            return why, ()
-        limits.extend(more)
-    return None, tuple(limits)
+    return (why, (), None) if why else (None, more, at)
 
 
 def _current(native, q, src, market_id, selection_id, key, outcome, orientation, contexts, evidence,
              now: float, max_age: float | None, current, decisions: dict):
-    """Aktuálny stav zdroja: hlavička, spojitosť, trh a výber v poradí strán aktuálneho zápasu."""
+    """Aktuálny stav zdroja: hlavička, spojitosť, trh a výber v poradí strán aktuálneho zápasu.
+    -> (dôvod | None, limity platnosti, aktuálne potvrdenie trhu)."""
     hit = current(q.bookmaker, src, q.ref, now, market_id=market_id)
     if not hit:
-        return "native_unavailable", ()
+        return "native_unavailable", (), None
     fx, deadline = hit[0], hit[1]
     token = hit[2] if len(hit) > 2 else None
     if token is None or q.continuity is None:
         # shortcut: bez tokenu spojitosti nevieme odlíšiť ten istý stav od re-addu s rovnakými kurzami
-        return "continuity_unverified", ()
+        return "continuity_unverified", (), None
     if token != q.continuity:
-        return "continuity_changed", ()
+        return "continuity_changed", (), None
     limits: list[float] = []
     if deadline is not None:
         if not math.isfinite(deadline) or now > deadline:
-            return "native_stale", ()
+            return "native_stale", (), None
         limits.append(deadline)
     why = bridge._fixture_reason(fx, now)
     if why:
-        return f"native_{why}", ()
+        return f"native_{why}", (), None
     head = bridge.native_event(fx, q.bookmaker, src)
     if head is None or head.identity_conflict:
-        return "native_header", ()
+        return "native_header", (), None
     if fx.id != q.ref or fx.live != native.live or fx.sport != native.sport:
-        return "native_header", ()
+        return "native_header", (), None
     original = identity.fixture_evidence(native, evidence)
     present = identity.fixture_evidence(head, evidence)
     if original is None or present is None:
-        return "native_header", ()
+        return "native_header", (), None
     rel = matcher._verified_orientation(original, present)
     if (rel is None or (present.competition and original.competition and present.competition != original.competition)
             or any(dict(original.refs).get(ns, ref) != ref for ns, ref in present.refs)):
-        return "native_header", ()
+        return "native_header", (), None
     score = matcher._norm_score(head.score)
     if head.live and score is not None and (score[::-1] if rel == "swapped" else score) != matcher._norm_score(native.score):
-        return "native_header", ()
+        return "native_header", (), None
     contexts.intersection_update(present.contexts)
     if not contexts:
-        return "carrier_unverified", ()
+        return "carrier_unverified", (), None
     limits.extend(record.valid_until for record in present.records if record.valid_until is not None)
     flip = rel != orientation                        # skupina -> natívny člen -> aktuálny stav
     ckey, cout = (swapped_key(key), swapped_outcome(key, outcome)) if flip else (key, outcome)
@@ -284,27 +283,27 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
         rows = decisions[(q.bookmaker, src, q.ref)] = {r[0].id: r for r in bridge._decide(fx, now)}
     row = rows.get(market_id)
     if row is None:
-        return "native_missing", ()
+        return "native_missing", (), None
     if row[2]:
-        return f"native_{row[2]}", ()
+        return f"native_{row[2]}", (), None
     if row[1] != ckey:
-        return "native_semantics", ()
+        return "native_semantics", (), None
     market = row[0]
     selection = next((s for s in market.selections if s.id == selection_id), None)
     if selection is None:
-        return "native_missing", ()
+        return "native_missing", (), None
     if selection.status != OPEN or selection.role != cout:
-        return "native_semantics", ()
+        return "native_semantics", (), None
     if selection.price is None or not valid_price(selection.price) or selection.price != q.price:
-        return "native_price", ()
+        return "native_price", (), None
     at = market.confirmed_at or fx.confirmed_at
     if not math.isfinite(at):
-        return "native_invalid", ()
+        return "native_invalid", (), None
     if not fx.live and at < q.updated:
-        return "native_confirmation_older", ()
+        return "native_confirmation_older", (), None
     if max_age is not None:
         if now - at > max_age:
-            return "native_stale", ()
+            return "native_stale", (), None
         limits.append(at + max_age)
     limits.append(at + (market.max_age or fx.max_age))
-    return None, tuple(limits)
+    return None, tuple(limits), float(at)

@@ -93,6 +93,7 @@ class Scope:
     fixture_age: Ages = field(default_factory=Ages)
     market_age: Ages = field(default_factory=Ages)
     selection_age: Ages = field(default_factory=Ages)
+    newest_at: float | None = None       # najnovšie potvrdenie ponúkaného trhu (nie príjem dávky)
 
     def add(self, f, now, validate_eligible, cache, rejected_markets, passive):
         self.fixtures += 1
@@ -142,6 +143,8 @@ class Scope:
                 unknown = True
                 continue
             oldest = age if oldest is None else max(oldest, age)
+            if self.newest_at is None or stamp > self.newest_at:
+                self.newest_at = stamp
             expired |= late
             if late and m.semantics is not None:
                 self.expired_classified += 1
@@ -159,7 +162,8 @@ class Scope:
                              "competitions": len(self.competitions), "markets": self.markets,
                              "selections": self.selections},
                 "freshness": {"fixture": self.fixture_age.view(),
-                              "market": {**self.market_age.view(), "expired_classified": self.expired_classified},
+                              "market": {**self.market_age.view(), "expired_classified": self.expired_classified,
+                                         "newest_at": self.newest_at},
                               "selection": self.selection_age.view()},
                 "priced": self.priced, "eligible": self.eligible, "mapped_sports": sorted(self.mapped_sports)}
 

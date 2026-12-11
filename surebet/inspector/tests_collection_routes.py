@@ -21,7 +21,7 @@ def run():
             broker.listen(1)
 
             def serve():
-                for _ in range(2):
+                for _ in range(3):
                     conn, _ = broker.accept()
                     with conn, conn.makefile("rb") as f:
                         data = json.loads(f.readline())
@@ -32,7 +32,8 @@ def run():
             threading.Thread(target=serve, daemon=True).start()
             routes = RouteRegistry()
             modes = {"TipsportSK/prematch": {"ingesting": False},
-                     "TipsportSK/prematch-cdp": {"ingesting": True, "state": "ok", "last_batch": 5.0}}
+                     "TipsportSK/prematch-cdp": {"ingesting": True, "state": "ok", "last_batch": 5.0,
+                                                 "collected_at": 4.8, "market_confirmed_at": 3.0}}
             register_collection_routes(routes, str(path), lambda: {"modes": modes})
             with make_server(None, None, port=0, routes=routes) as http:
                 threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -59,11 +60,16 @@ def run():
                     code, status = call("GET", {})
                     tipsport = status["sources"]["tipsport"]
                     assert code == 200 and tipsport["running"] is True, status
-                    assert tipsport["health"] == {"ingesting": True, "state": "ok", "last_batch": 5.0}, tipsport
-                    # dávka po obnove (5.0 > 4.0), bez nového STOP -> obnova overená skutočným príjmom
+                    assert tipsport["health"] == {"ingesting": True, "state": "ok", "last_batch": 5.0,
+                                                  "collected_at": 4.8, "market_confirmed_at": 3.0}, tipsport
+                    # dávka prijatá po obnove (5.0 > 4.0), ale kurzy v nej potvrdené pred obnovou -> nie je dôkaz
+                    assert tipsport["recovery"]["verification"] == "pending", tipsport
+                    modes["TipsportSK/prematch-cdp"]["market_confirmed_at"] = 4.5
+                    tipsport = call("GET", {})[1]["sources"]["tipsport"]
+                    # trh potvrdený po obnove (4.5 > 4.0), bez nového STOP -> obnova overená skutočným príjmom
                     assert tipsport["recovery"]["verification"] == "verified", tipsport
                     assert call("POST", valid, json.dumps(cmd))[0] == 200
-                    assert received == [{"data": {}}, {"data": cmd}]
+                    assert received == [{"data": {}}, {"data": {}}, {"data": cmd}]
                 finally:
                     http.shutdown()
     print("collection_routes: OK")

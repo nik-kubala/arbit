@@ -37,6 +37,9 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("site", nargs="?")
     t.add_argument("--reason", default="vypnuté operátorom")
     t.add_argument("--state-dir", required=True)
+    # CAS pre resume z panelu: zmena riadku odmietnutia alebo generácie (aj grant ju posúva) od overenia = kód 4
+    t.add_argument("--expect-row", type=json.loads, default=None, help="JSON riadok sites.json overený operátorom")
+    t.add_argument("--expect-generation", type=int, default=None)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -65,7 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             state, reason, allowed = DISABLED, a.reason, (ENABLED, DISABLED)
         try:
-            changed = st.set(a.site, state, reason, "operator", allowed_from=allowed)
+            changed = st.set(a.site, state, reason, "operator", allowed_from=allowed,
+                             expected_row=a.expect_row, expected_generation=a.expect_generation)
         except StatesCorrupt as e:
             print(f"{st.path}: poškodený súbor stavov ({e}) – nič som nezmenil; oprav ho alebo zmaž",
                   file=sys.stderr)
@@ -73,6 +77,9 @@ def main(argv: list[str] | None = None) -> int:
         cur = st.get(a.site)
         print(json.dumps({a.site: cur}, ensure_ascii=False))
         if not changed:
+            if a.expect_row is not None or a.expect_generation is not None:
+                print(f"{a.site}: stav alebo generácia sa od overenia zmenili – nič som nezmenil.", file=sys.stderr)
+                return 4
             if a.action == "disable":       # odmietnutie ostáva; stránka je aj tak zastavená
                 print(f"{a.site}: ponechávam stav {cur['state']} ({cur['reason'] or '-'}); po vyriešení "
                       f"použi `resume`.", file=sys.stderr)
