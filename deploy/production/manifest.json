@@ -84,7 +84,7 @@
   {
    "component": "Inspector + API + panel",
    "unit": "surebet-server-inspector",
-   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_ops.py, app.css = 37c8918; publication.py, inspector/{confidence,quality}.py = 31378eb; inspector/{hub,collection_routes}.py, static/app.js = 270824a)",
+   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_ops.py, app.css = 37c8918; publication.py, inspector/{confidence,quality}.py = 31378eb; inspector/{hub,collection_routes}.py, static/app.js = 270824a; inspector/arb_history.py = 429d8de)",
    "interpreter": "cf8aed4e…/venv",
    "source_paths": "surebet/inspector/",
    "sync_status": "identical okrem surebet/inspector/tests.py (repo novší); compare_replay.py a 2 browser smoke testy zámerne neobnovené"
