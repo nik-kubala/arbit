@@ -1,0 +1,223 @@
+"""Aktívna záložka: kandidáti Scannera čakajúci na overenie Inspectorom (`ArbSearch._pending`)
+a oddelenie Histórie (`episodes(state="terminated")`) od práve aktívnych skupín."""
+from __future__ import annotations
+
+import tempfile
+from types import SimpleNamespace as NS
+
+from .arb import ArbSearch
+from .arb_history import ArbHistory, group_key
+from .tests_arb_history import META, _Clock, _db, _rec
+
+T = 1_700_000_000.0
+
+
+class _Hub:
+    """Minimálny hub: prúd `prematch` pre každú stávkovku, trackované zápasy z nôh _rec()."""
+
+    def __init__(self, legs):
+        self.available = {l["bookmaker"]: True for l in legs}
+        self.tracks, self.unknown, self.not_authority = {}, set(), set()
+        for l in legs:
+            sel = NS(id=l["selection_id"], status="open", offered=True, price=l["price"])
+            m = NS(id=l["market_id"], status="open", confirmed_at=T - 10, max_age=300.0, selections=[sel])
+            fx = NS(live=False, confirmed_at=T - 10, max_age=300.0, markets=[m])
+            self.tracks[(l["bookmaker"], l["source"], l["fixture"])] = NS(removed_at=None, fx=fx)
+
+    def streams(self, bk, now):
+        return [NS(id="prematch", available=self.available.get(bk, False))]
+
+    def family(self, bk):
+        return {"family": None if bk in self.unknown else bk}
+
+    def track(self, key):
+        return self.tracks.get(key)
+
+    def current_fixture(self, bk, source, fixture, now, *, market_id=None):
+        t = self.tracks.get((bk, source, fixture))
+        return None if t is None or (bk, fixture) in self.not_authority else (t.fx, now + 60, "tok")
+
+    def sel(self, bk, fixture):
+        return next(t.fx.markets[0] for k, t in self.tracks.items() if k[0] == bk and k[2] == fixture)
+
+
+def _search(hist, hub):
+    s = NS(history=hist, hub=hub)
+    s._why_cause = lambda opp, now: ArbSearch._why_cause(s, opp, now)
+    s._pending_rows = lambda now: ArbSearch._pending_rows(s, now)
+    return s
+
+
+def _pending(s, lane_opps=()):
+    return ArbSearch._pending(s, T, list(lane_opps))
+
+
+def _scan(h, **kw):
+    kw.setdefault("since", T - 60)
+    kw.setdefault("last", T - 5)
+    h.record("scanner", "scanner", "scan1", _rec(key=kw.pop("key", "ver:s1"), **kw), META)
+
+
+def _setup(tmp):
+    path = _db(tmp)
+    clock = _Clock(T)
+    return ArbHistory(path, clock=clock, producer="scanner"), ArbHistory(path, clock=clock, producer="inspector")
+
+
+def test_active_unverified_candidate_is_pending_not_actionable():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        rec = _rec()
+        out = _pending(_search(ins, _Hub(rec["legs"])))
+        assert len(out) == 1, out
+        p = out[0]
+        assert p["verification"] == "pending" and p["actionable"] is False and p["producer"] == "scanner"
+        assert p["group_key"] == group_key(rec) and p["profit"] == 4.0
+        assert p["event"]["home"] == "Alfa" and [l["price"] for l in p["legs"]] == [2.0, 2.1]
+        assert all(l["confirmed_at"] == T - 10 for l in p["legs"])
+        assert "stake" not in p["legs"][0]               # žiadne vklady – nie je to akčná arbitráž
+        sca.close(); ins.close()
+
+
+def test_transition_to_verified_and_inspector_rejection_hide_pending():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        s = _search(ins, _Hub(_rec()["legs"]))
+        verified = _rec(key="ver:a1")                    # Inspector lane A pozná rovnaké nohy
+        assert _pending(s, [verified]) == []             # overená sekcia, nie duplicitne
+        assert _pending(s, [_rec(key="ver:a1", state="invalid")]) == []   # Inspector zamietol
+        assert len(_pending(s)) == 1                     # Inspector ju zabudol → znovu čaká
+        sca.close(); ins.close()
+
+
+def test_inspector_history_unknown_family_and_lost_authority_hide_pending():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        legs = _rec()["legs"]
+        hub = _Hub(legs)
+        s = _search(ins, hub)
+        assert len(_pending(s)) == 1
+        hub.unknown.add(legs[0]["bookmaker"])            # neznáma rodina → Lane A by ju vyradila
+        assert _pending(s) == []
+        hub.unknown.clear()
+        hub.not_authority.add((legs[1]["bookmaker"], legs[1]["fixture"]))   # prúd už nie je autorita trhu
+        assert _pending(s) == []
+        hub.not_authority.clear()
+        # Inspector skupinu zamietol a RAM ju už orezala: história ju stále pozná → nie čakajúca
+        ins.record("inspector", "A", "run1", _rec(key="ver:a1", state="invalid", last=T - 30), META)
+        assert _pending(s) == []
+        # riadok bez stávkovky v nohe nesmie zhodiť /api/arb
+        bad = _rec(key="ver:s2")
+        bad["legs"][0].pop("bookmaker")
+        assert ArbSearch._pending(s, T, [], ([{"rec": bad, "group_key": "g", "episode_id": 1,
+                                               "since": T, "last_seen": T}], set())) == []
+        sca.close(); ins.close()
+
+
+def test_rejected_or_ended_scanner_candidate_not_pending():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        _scan(sca, state="invalid", end_kind="rejected", last=T - 2)
+        assert _pending(_search(ins, _Hub(_rec()["legs"]))) == []
+        sca.close(); ins.close()
+
+
+def test_expired_candidate_and_stale_or_changed_legs():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca, since=T - 900, last=T - 301)          # Scanner ho > TTL nepotvrdil (napr. spadol)
+        hub = _Hub(_rec()["legs"])
+        assert _pending(_search(ins, hub)) == []
+        _scan(sca, last=T - 5)
+        assert len(_pending(_search(ins, hub))) == 1
+        hub.sel("Tipos", "f2").confirmed_at = T - 400    # trh po TTL
+        assert _pending(_search(ins, hub)) == []
+        hub.sel("Tipos", "f2").confirmed_at = T - 10
+        hub.sel("Tipos", "f2").selections[0].price = 1.9   # kurz sa zmenil
+        assert _pending(_search(ins, hub)) == []
+        sca.close(); ins.close()
+
+
+def test_source_interruption_hides_then_recovers_without_terminal_record():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        hub = _Hub(_rec()["legs"])
+        s = _search(ins, hub)
+        eid = _pending(s)[0]["episode_id"]
+        hub.available["Tipos"] = False
+        assert _pending(s) == []                          # výpadok: nezobrazuj ako aktuálne
+        assert ins.episodes(state="terminated")["total"] == 0   # ale ani nevznikol historický koniec
+        assert ins.episodes(state="active")["total"] == 1
+        hub.available["Tipos"] = True
+        assert [p["episode_id"] for p in _pending(s)] == [eid]  # tá istá epizóda
+        sca.close(); ins.close()
+
+
+def test_duplicate_discovery_one_card_per_group():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca, key="ver:s1", last=T - 20)
+        _scan(sca, key="ev:x|1x2|legs", last=T - 5)       # iný kľúč, rovnaké nohy
+        out = _pending(_search(ins, _Hub(_rec()["legs"])))
+        assert len(out) == 1 and out[0]["key"] == "ev:x|1x2|legs"   # najnovší zápis
+        sca.close(); ins.close()
+
+
+def test_live_candidate_excluded():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca, live=True)
+        assert _pending(_search(ins, _Hub(_rec()["legs"]))) == []
+        sca.close(); ins.close()
+
+
+def _legs(i):
+    return [{"bookmaker": "FortunaSK", "source": "prematch", "outcome": "home", "fixture": f"f{i}",
+             "market_id": f"m{i}", "selection_id": f"s{i}", "price": 2.0, "stake": 50.0},
+            {"bookmaker": "Tipos", "source": "prematch", "outcome": "away", "fixture": f"g{i}",
+             "market_id": f"n{i}", "selection_id": f"t{i}", "price": 2.1, "stake": 47.6}]
+
+
+def test_history_terminated_separates_active_and_paginates():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        for i in range(4):                                # 4 ukončené skupiny Inspectora
+            ins.write([("A", "run1", _rec(key=f"ver:k{i}", legs=_legs(i), since=100.0 + i, last=100.0 + i,
+                                          profit=3.0 + i), META)])
+            ins.write([("A", "run1", _rec(key=f"ver:k{i}", legs=_legs(i), since=100.0 + i, last=150.0 + i,
+                                          profit=3.0 + i, state="invalid", end_kind="expired"), META)])
+        _scan(sca, legs=_legs(9))                         # práve aktívny kandidát Scannera
+        ins.write([("A", "run1", _rec(key="ver:k0", legs=_legs(0), since=200.0, last=200.0), META)])  # k0 znovu aktívna
+        assert ins.episodes()["total"] == 5
+        term = ins.episodes(state="terminated", limit=2)
+        assert term["total"] == 3 and len(term["rows"]) == 2 and term["next_cursor"]
+        rest = ins.episodes(state="terminated", limit=2, cursor=term["next_cursor"])
+        keys = [g["group_key"] for g in term["rows"] + rest["rows"]]
+        assert sorted(keys) == sorted(group_key(_rec(legs=_legs(i))) for i in (1, 2, 3)) and rest["next_cursor"] is None
+        assert ins.episodes(state="terminated", min_profit=5.5)["total"] == 1     # filter + stav spolu
+        assert ins.episodes(state="active")["total"] == 2
+        _scan(sca, legs=_legs(9), state="invalid", end_kind="expired", last=T - 1)   # skutočný koniec
+        assert ins.episodes(state="terminated")["total"] == 4
+        sca.close(); ins.close()
+
+
+def run() -> None:
+    test_active_unverified_candidate_is_pending_not_actionable()
+    test_transition_to_verified_and_inspector_rejection_hide_pending()
+    test_inspector_history_unknown_family_and_lost_authority_hide_pending()
+    test_rejected_or_ended_scanner_candidate_not_pending()
+    test_expired_candidate_and_stale_or_changed_legs()
+    test_source_interruption_hides_then_recovers_without_terminal_record()
+    test_duplicate_discovery_one_card_per_group()
+    test_live_candidate_excluded()
+    test_history_terminated_separates_active_and_paginates()
+    print("inspector pending-active: OK")
+
+
+if __name__ == "__main__":
+    run()

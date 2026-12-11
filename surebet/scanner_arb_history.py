@@ -638,14 +638,17 @@ class ScannerHistory:
             for key, prior in previous.items():
                 if key in rows:
                     continue
-                if prior['state'] == 'active':
-                    reason = ('Po overení a publikačnej kontrole nebola kombinácia potvrdená.' if final
-                              else 'Scanner už kombináciu v tomto skene nenašiel.')
-                    # Odmietnutie pri final mení iba publication verdikt; pozitívny dôkaz
-                    # identity/settlement z predošlého skenu prežíva (prior polia zostávajú).
-                    prior = {**prior, 'state': 'invalid', 'invalid_at': at, 'last_seen': at, 'reason': reason,
-                             'end_kind': 'rejected' if final else 'ended', 'actionable': False,
-                             'publication_verified': False if final else prior.get('publication_verified')}
+                if prior['state'] == 'active' and final:
+                    # Tento sken ho našiel (detected), len overenie/publikačná kontrola ho zatiaľ
+                    # nepotvrdila → kandidát ostáva aktívny „čaká na overenie", nie je to koniec.
+                    # Skutočný koniec príde, keď ho ďalší sken nenájde (detected → 'ended').
+                    prior = {**prior, 'last_seen': at, 'actionable': False, 'publication_verified': False,
+                             'reason': 'Čaká na overenie: overenie a publikačná kontrola ho zatiaľ nepotvrdili.'}
+                    changes.append(prior)
+                elif prior['state'] == 'active':
+                    prior = {**prior, 'state': 'invalid', 'invalid_at': at, 'last_seen': at,
+                             'reason': 'Scanner už kombináciu v tomto skene nenašiel.',
+                             'end_kind': 'ended', 'actionable': False}
                     changes.append(prior)
                 if final:
                     current[key] = prior

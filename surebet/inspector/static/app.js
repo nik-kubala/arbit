@@ -181,7 +181,7 @@ const S = {
   right: "detail", diag: null,
   arb: null, arbReq: 0, arbMsg: "", arbNotice: "",
   af: { mode: "all", min: "", conf: arbConfidencePreference(), sort: "profit" },
-  hist: { groups: [], q: "", state: "all", endKind: "all", sport: "", bookmaker: "", min: "", live: "all", limit: 20,
+  hist: { groups: [], q: "", state: "terminated", endKind: "all", sport: "", bookmaker: "", min: "", live: "all", limit: 20,
     hasMore: false, truncated: false, loading: false, loadingMore: false, req: 0, epoch: 0,
     err: null, moreErr: null, loaded: false, nextCursor: null, tailCursor: null, headCursor: null, revCursor: null, total: null, lastDeltaAt: 0, deltaReq: 0, deltaInFlight: false },
   srv: null, ingest: false, odds: { bk: null, q: "", list: null, total: 0, res: null, resMissing: false },
@@ -2539,7 +2539,7 @@ function renderArbShell() {
       </div>
       <div class="ctl" style="margin-top:8px">
         <label class="field">Hľadať v histórii<input id="hfq" type="search" value="${esc(S.hist.q)}" placeholder="zápas, liga, stávkovka, trh…"></label>
-        <label class="field">Stav epizód<select class="sel" id="hfstate"><option value="all">Všetky epizódy</option><option value="active">Len aktívne</option><option value="invalid">Zaniknuté</option><option value="interrupted">Prerušené</option></select></label>
+        <label class="field">Stav epizód<select class="sel" id="hfstate"><option value="terminated">Ukončené (bez aktívnych)</option><option value="all">Všetky epizódy</option><option value="active">Len aktívne</option><option value="invalid">Zaniknuté</option><option value="interrupted">Prerušené</option></select></label>
         <label class="field">Dôvod konca<select class="sel" id="hfend"><option value="all">Všetky konce</option><option value="expired">Expirované</option><option value="ended">Ukončené</option><option value="rejected">Zamietnuté</option><option value="active">Aktívne</option><option value="interrupted">Prerušené</option></select></label>
         <label class="field">Šport<input id="hfsport" type="text" value="${esc(S.hist.sport)}" placeholder="napr. soccer"></label>
         <label class="field">Stávkovka<input id="hfbook" type="text" value="${esc(S.hist.bookmaker)}" placeholder="napr. Fortuna"></label>
@@ -2602,8 +2602,8 @@ function renderArbShell() {
     histReload();
   });
   $("#hfclear").addEventListener("click", () => {
-    Object.assign(S.hist, { q: "", state: "all", endKind: "all", sport: "", bookmaker: "", min: "", live: "all" });
-    $("#hfq").value = ""; $("#hfstate").value = "all"; $("#hfend").value = "all"; $("#hfsport").value = ""; $("#hfbook").value = ""; $("#hfmin").value = ""; $("#hflive").value = "all";
+    Object.assign(S.hist, { q: "", state: "terminated", endKind: "all", sport: "", bookmaker: "", min: "", live: "all" });
+    $("#hfq").value = ""; $("#hfstate").value = "terminated"; $("#hfend").value = "all"; $("#hfsport").value = ""; $("#hfbook").value = ""; $("#hfmin").value = ""; $("#hflive").value = "all";
     histReload();
   });
   $("#histbody").addEventListener("click", (e) => {
@@ -2897,10 +2897,41 @@ function renderArbList() {
   const opened = new Set($$("#arblist details.conf-d[open]").map(d => d.closest(".opp").dataset.oppKey));
   const allActive = (a.opportunities || []).filter((o) => o.state === "active");
   const list = arbFiltered(a.opportunities, a, n);
-  const cnt = $("#afcount"); if (cnt) cnt.textContent = `${list.length} z ${allActive.length} aktívnych`;
-  el.innerHTML = list.length
+  const pend = arbPendingFiltered(a.pending);
+  const cnt = $("#afcount");
+  if (cnt) cnt.textContent = `${list.length} z ${allActive.length} aktívnych` + (pend.length ? ` · ${pend.length} čaká na overenie` : "");
+  const verified = list.length
     ? list.map((o) => oppCard(o, a, n, opened)).join("")
     : `<div class="card note">${a.runs ? (allActive.length ? "Filter neponecháva žiadnu aktívnu príležitosť." : "Žiadna aktívna arbitráž medzi použiteľnými zdrojmi.") : "Po spustení sa tu zobrazia nájdené príležitosti."}</div>`;
+  el.innerHTML = verified + (pend.length
+    ? `<h4 style="margin:8px 0 0">Čaká na overenie Inspectorom (${pend.length})</h4>` + pend.map((p) => pendingCard(p, n)).join("")
+    : "");
+}
+
+// Kandidáti Scannera (server: `pending`): kurzy nôh sú práve v ponuke, ale Inspector ich neoveril.
+// Nikdy nie akčné – žiadne vklady, tlačidlá ani odkazy na stávky.
+function arbPendingFiltered(rows) {
+  if (S.af.mode === "live") return [];
+  const min = parseFloat(S.af.min);
+  // filter istoty párovania (predvolene 80) sa na čakajúce nevzťahuje: skóre nemajú a inak by boli predvolene skryté;
+  // neoverené párovanie nesú výslovne ako tag na karte
+  const list = (rows || []).filter((p) => isNaN(min) || (p.profit ?? -Infinity) >= min);
+  const fresh = (p) => Math.min(...(p.legs || []).map((l) => l.confirmed_at || 0));
+  const by = { profit: (p) => p.profit || 0, fresh, new: (p) => p.since || 0 }[S.af.sort] || ((p) => p.profit || 0);
+  return list.sort((x, y) => by(y) - by(x));
+}
+function pendingCard(p, n) {
+  const ev = p.event || {};
+  const title = `${esc(ev.home || "?")} – ${esc(ev.away || "?")}`;
+  const legs = (p.legs || []).map((l) => `<tr><td>${esc(l.outcome || "")}</td><td><b>${esc(l.bookmaker || "")}</b></td>`
+    + `<td class="mono">${l.price != null ? fmtN2(+l.price) : "–"}</td><td class="dim">kurz potvrdený ${l.confirmed_at ? `pred ${Math.max(0, Math.round(n - l.confirmed_at))} s` : "–"}</td></tr>`).join("");
+  return `<div class="opp pending" data-pending-key="${esc(p.group_key || p.key || "")}">
+    <div class="opp-h"><span class="pct">${p.profit != null ? `${fmtN2(+p.profit)} %` : "–"}</span>
+      <div style="flex:1;min-width:220px"><div class="t">${title}</div>
+        <div class="s">${esc(ev.sport || "")}${ev.league ? ` · ${esc(ev.league)}` : ""} · trh <b>${esc(p.label || p.market || "")}</b>${ev.start ? ` · začiatok ${esc(fmtFull(+ev.start))}` : ""}</div></div>
+      <span class="tag warn" title="Scanner kombináciu našiel, Inspector ju zatiaľ neoveril. Nie je to overená ani akčná arbitráž.">Neoverené · čaká na overenie</span>${p.settlement !== "verified" ? '<span class="tag bad">potenciálne nekompatibilné pravidlá vyhodnotenia</span>' : ""}${p.identity_verified ? "" : '<span class="tag bad">párovanie zápasu neoverené</span>'}</div>
+    <table class="tbl"><thead><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th></tr></thead><tbody>${legs}</tbody></table>
+    <div class="opp-f">aktívne od ${esc(fmtFull(+p.since))} · zdroj Scanner · nie je to overená ani akčná arbitráž</div></div>`;
 }
 
 

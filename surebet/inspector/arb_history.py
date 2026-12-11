@@ -1365,6 +1365,26 @@ class ArbHistory:
                                      (max(1, min(limit, 200)),)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def active_records(self, producer: str, lane: str, *, since_last: float) -> list[dict]:
+        """Aktívne epizódy producenta s `last >= since_last` (index producer/lane/state/last), najnovší záznam."""
+        with self._read_snapshot() as con:
+            rows = con.execute(
+                "SELECT id, group_key, since, last, latest_data FROM episodes"
+                " WHERE producer = ? AND lane = ? AND state = 'active' AND last >= ? ORDER BY last DESC LIMIT 200",
+                (producer, lane, since_last)).fetchall()
+        out = []
+        for eid, gk, since, last, blob in rows:
+            rec = _safe_decode(blob)
+            if rec:
+                out.append({"episode_id": eid, "group_key": gk, "since": since, "last_seen": last, "rec": rec})
+        return out
+
+    def recent_groups(self, producer: str, *, since_last: float) -> set[str]:
+        """Skupiny, ktoré producent zaznamenal s `last >= since_last` (v akomkoľvek stave)."""
+        with self._read_snapshot() as con:
+            return {gk for (gk,) in con.execute(
+                "SELECT DISTINCT group_key FROM episodes WHERE producer = ? AND last >= ?", (producer, since_last))}
+
     # ------------------------------------------------------------------ nové skupinové API
 
     def _filters(self, prefix: str, *, producer, lane, q, sport, bookmaker, run, group_key_, live, min_profit):
@@ -1466,6 +1486,8 @@ class ArbHistory:
                       f" AND e2.state = 'active')")
             if state == "active":
                 state_sql, state_args = f" AND {active}", list(base2_args)
+            elif state == "terminated":       # História: skupiny bez práve aktívnej epizódy (aj prerušené)
+                state_sql, state_args = f" AND NOT {active}", list(base2_args)
             else:
                 state_sql = (f" AND NOT {active} AND (SELECT e2.state FROM episodes e2"
                              f" WHERE e2.group_key = g.group_key AND ({base2})"

@@ -2694,6 +2694,66 @@ class ArbSearch:
                 return "over_age"
         return "below_threshold"
 
+    def _pending_rows(self, now: float) -> tuple[list[dict], set]:
+        """I/O pre `_pending` mimo `_lock`: aktívne epizódy Scannera v TTL a skupiny, ktoré Inspector
+        v rovnakom okne sám zaznamenal (overené aj zamietnuté – po orezaní RAM ich nesmie ukázať ako čakajúce)."""
+        if self.history is None:
+            return [], set()
+        since = now - (config.MAX_ODDS_AGE_MIN * 60 or 300.0)   # 0 = bez limitu kurzov; kandidát má vždy TTL 300 s
+        try:
+            return (self.history.active_records("scanner", "scanner", since_last=since),
+                    self.history.recent_groups("inspector", since_last=since))
+        except Exception:
+            log.warning("arb: čítanie kandidátov Scannera zlyhalo", exc_info=True)
+            return [], set()
+
+    def _pending(self, now: float, lane_opps, loaded=None) -> list[dict]:
+        """Kandidáti Scannera, ktoré Inspector ešte neoveril: aktívna epizóda producenta `scanner`
+        (posledný zápis ≤ TTL kandidáta – mŕtvy Scanner neostane navždy) a KAŽDÁ noha je práve teraz
+        autoritatívne v natívnej ponuke za rovnaký kurz v TTL (`_why_cause` + `current_fixture`). Nikdy nie akčné."""
+        max_age = config.MAX_ODDS_AGE_MIN * 60 or 300.0
+        rows, known = loaded if loaded is not None else self._pending_rows(now)
+        from .arb_history import group_key as _gk
+        # Inspector skupinu pozná (aktívna = overená sekcia, inak ju zamietol) → nie je „čakajúca"
+        shown = {_gk(o) for o in lane_opps} | known
+        families, out = {}, []
+        for row in rows:
+            rec = row["rec"]
+            legs = rec.get("legs") or []
+            ev = rec.get("event") or {}
+            if (row["group_key"] in shown or ev.get("live") or not legs
+                    or not all(l.get("bookmaker") and l.get("source") and l.get("fixture") and l.get("market_id")
+                               and l.get("selection_id") for l in legs)):
+                continue
+            for l in legs:
+                if l["bookmaker"] not in families:
+                    families[l["bookmaker"]] = self.hub.family(l["bookmaker"])["family"]
+            if any(families[l["bookmaker"]] is None for l in legs):    # neznáma/konfliktná rodina: Lane A ju vyraďuje
+                continue
+            probe = {"live": False, "max_age": max_age,
+                     "legs": [{**l, "family": families[l["bookmaker"]]} for l in legs]}
+            if self._why_cause(probe, now) != "below_threshold":   # niektorá noha už nie je aktuálna
+                continue
+            out_legs = []
+            for l in legs:
+                cur = self.hub.current_fixture(l["bookmaker"], l["source"], l["fixture"], now, market_id=l["market_id"])
+                m = cur and next((x for x in cur[0].markets if x.id == l["market_id"]), None)
+                if m is None:                      # prúd už nie je autorita trhu alebo trh medzitým zmizol
+                    break
+                out_legs.append({"bookmaker": l["bookmaker"], "outcome": l.get("outcome"), "price": l.get("price"),
+                                 "source": l["source"], "fixture": l["fixture"], "market_id": l["market_id"],
+                                 "selection_id": l["selection_id"], "confirmed_at": m.confirmed_at or cur[0].confirmed_at})
+            else:
+                out.append({"key": rec.get("key"), "group_key": row["group_key"], "episode_id": row["episode_id"],
+                            "producer": "scanner", "verification": "pending", "actionable": False, "live": False,
+                            "since": row["since"], "last_seen": row["last_seen"], "profit": rec.get("profit"),
+                            "market": rec.get("market"), "label": market_label(rec.get("market") or ""),
+                            "event": ev, "legs": out_legs, "identity_verified": bool(rec.get("identity_verified")),
+                            "settlement": rec.get("settlement"), "klass": rec.get("klass"),
+                            "publication_verified": rec.get("publication_verified")})
+                shown.add(row["group_key"])        # rows: najnovší `last` prvý → jedna karta na skupinu
+        return out
+
     # ------------------------------------------------------------------ stav pre API
 
     def state(self) -> dict:
@@ -2702,11 +2762,12 @@ class ArbSearch:
                 generation = self.runs
             now = self._clock()
             evidence = evidence_snapshot(now=now)             # I/O registra: nikdy pod zámkom
+            pending_rows = self._pending_rows(now)            # SQLite + zlib: nikdy pod zámkom
             with self._lock:
                 if generation == self.runs:
-                    return self._state(now, evidence)
+                    return self._state(now, evidence, pending_rows)
 
-    def _state(self, now, evidence) -> dict:
+    def _state(self, now, evidence, pending_rows=None) -> dict:
         changes = []
         with self.hub.snapshot(now) as snapshot:
             el = self.eligibility()
@@ -2722,6 +2783,8 @@ class ArbSearch:
             for key, lane in self.lanes.items():
                 if not self._archive_ram_blocked():
                     changes += [(key, o) for o in lane.revalidate(now, evidence, family, stamps_for)]
+            # v tej istej snímke: prúdy z jej cache, nie nové skladanie pri každej nohe
+            pending = self._pending(now, list(self.lanes["A"].opps.values()), pending_rows)
         self._finish(changes, None)
         lane_a, lane_b = self.lanes["A"], self.lanes.get("B")
         state = self.profiles.snapshot()
@@ -2732,6 +2795,7 @@ class ArbSearch:
                 "started_at": self.started_at, "stopped_at": self.stopped_at, "last_run": lane_a.last_run,
                 "runs": lane_a.runs, "error": self.error or lane_a.error, "counts": lane_a.last_counts,
                 "eligibility": el, "opportunities": lane_a.view(self.running),
+                "pending": pending,
                 "lanes": {key: {"profile": lane.profile, "last_run": lane.last_run, "runs": lane.runs,
                                 "error": lane.error, "counts": lane.last_counts, "last_input": lane.last_input,
                                 "opportunities": lane.view(self.running) if key == "B" else None}

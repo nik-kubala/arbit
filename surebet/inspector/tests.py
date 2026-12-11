@@ -1555,6 +1555,8 @@ def run() -> None:
         from .tests_archive_mutations import run as run_archive_mutations
         run_archive_mutations()         # RAM admission mutácií archívu (profile/compare/promote/rollback/incorrect-match)
         tests_history_economic.run()
+        from .tests_pending_active import run as run_pending_active
+        run_pending_active()            # Aktívne: kandidáti Scannera čakajúci na overenie; História = ukončené
         tests_history_migration.run()
         tests_history_migration_interrupted.run()
         from .tests_history_read_concurrency import run as run_read_concurrency

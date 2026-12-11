@@ -48,21 +48,23 @@ def run():
             assert snapshots[-1]["state"] == "invalid" and snapshots[-1]["end_kind"] == "ended"
             previous = _decode(con.execute("select latest_data from episodes where since=100").fetchone()[0])
             assert previous["publication_verified"] is False
-            # Uzavretá epizóda 100 je nemenná: neskoršie skeny 102/103 ju nerezapisujú.
-            assert con.execute("select last,ended,seen_count from episodes where since=100").fetchone() == (101., 101., 2)
-            assert [k for (k,) in con.execute("select transitions.kind from transitions join episodes on episodes.id=episode_id where episodes.since=100 order by transitions.id")] == ['appeared', 'invalidated']
+            # Nepotvrdený kandidát ostáva aktívny (čaká na overenie) až do skenu 104, ktorý ho nenašiel.
+            assert con.execute("select last,ended from episodes where since=100").fetchone() == (104., 104.)
+            kinds = [k for (k,) in con.execute("select transitions.kind from transitions join episodes on episodes.id=episode_id where episodes.since=100 order by transitions.id")]
+            assert kinds[0] == 'appeared' and kinds[-1] == 'invalidated' and kinds.count('invalidated') == 1, kinds
+            assert previous["end_kind"] == "ended"
             assert con.execute("select best from episodes where since=200").fetchone() == (5.,)
-        assert len(eps)==3 and len({e[0] for e in eps})==1 and [e[1:] for e in eps]==[(100.,'invalid'),(102.,'invalid'),(200.,'invalid')], eps
+        assert len(eps)==2 and len({e[0] for e in eps})==1 and [e[1:] for e in eps]==[(100.,'invalid'),(200.,'invalid')], eps
         counts=[]
         for _ in range(2):
             ArbHistory(str(db), producer='scanner').close()
             with sqlite3.connect(db) as con:
                 counts.append(con.execute('select count(*), sum(seen_count) from episodes').fetchone())
-        assert counts[0]==counts[1] and counts[0][0]==3
+        assert counts[0]==counts[1] and counts[0][0]==2
     test_queue_restart()
     test_storage_errors()
     test_closed_immutable_and_rediscovery()
-    test_rejected_preserves_identity()
+    test_pending_preserves_identity()
     test_final_provisional_preserves_identity()
     test_detected_dedup_identity_settlement()
     test_fallback_keys_and_defaults()
@@ -87,30 +89,30 @@ def test_closed_immutable_and_rediscovery():
     sb = _arc_sb(ev)
     with tempfile.TemporaryDirectory() as d:
         db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
-        r.detected(False, [], [sb], 100.); r.decided(False, [], [], 101.)          # ep1 rejected
-        sb.profit_pct = 7.                               # zmena ceny/zisku pred bránou
-        r.detected(False, [], [sb], 102.)                # nesmie prepísať ep1; nový výskyt
-        r.decided(False, [], [], 103.)                   # opäť odmietnuté -> ep2 rejected
-        r.detected(False, [], [sb], 200.)                # tretí výskyt, crash pred bránou
+        r.detected(False, [], [sb], 100.); r.decided(False, [], [], 101.)          # brána nepotvrdila: čaká, nie koniec
+        r.detected(False, [], [], 102.)                  # sken ho už nenašiel -> ep1 skutočne ukončená
+        sb.profit_pct = 7.
+        r.detected(False, [], [sb], 103.)                # nesmie prepísať ep1; nový výskyt
+        r.decided(False, [], [], 104.)                   # opäť nepotvrdené -> ep2 ostáva aktívna (čaká)
+        r.detected(False, [], [sb], 200.)                # stále nájdený, crash pred bránou
         h.close()
         with sqlite3.connect(db) as con:
-            rows = con.execute('select since,last,ended,seen_count,profit,best,state from episodes order by since').fetchall()
-            assert rows == [(100., 101., 101., 2, 5., 5., 'invalid'),
-                            (102., 103., 103., 2, 7., 7., 'invalid'),
-                            (200., 200., None, 1, 7., 7., 'active')], rows
+            rows = con.execute('select since,last,ended,profit,best,state from episodes order by since').fetchall()
+            assert rows == [(100., 102., 102., 5., 5., 'invalid'),
+                            (103., 104., None, 7., 7., 'active')], rows
             kinds = [k for (k,) in con.execute('select kind from transitions join episodes on episodes.id=episode_id where episodes.since=100 order by transitions.id')]
-            assert kinds == ['appeared', 'invalidated'], kinds
+            assert kinds[0] == 'appeared' and kinds[-1] == 'invalidated' and 'invalidated' not in kinds[:-1], kinds
             snap = _decode(con.execute('select latest_data from episodes where since=100').fetchone()[0])
-            assert snap['profit'] == 5. and snap['publication_verified'] is False
-        # Reštart so scanner recovery: iba otvorený tretí výskyt sa preruší.
+            assert snap['profit'] == 5. and snap['publication_verified'] is False and snap['end_kind'] == 'ended'
+        # Reštart so scanner recovery: iba otvorený druhý výskyt sa preruší.
         h2 = ArbHistory(db, producer='scanner')
         with sqlite3.connect(db) as con:
             assert con.execute("select since,state from episodes order by since").fetchall() == [
-                (100., 'invalid'), (102., 'invalid'), (200., 'interrupted')]
+                (100., 'invalid'), (103., 'interrupted')]
         h2.close()
 
 
-def test_rejected_preserves_identity():
+def test_pending_preserves_identity():
     import sqlite3
     from .scanner_arb_history import ScannerHistory
     from .inspector.arb_history import ArbHistory, _decode
@@ -120,20 +122,21 @@ def test_rejected_preserves_identity():
     with tempfile.TemporaryDirectory() as d:
         db = str(Path(d)/'h.db'); h = ArbHistory(db, producer='scanner'); r = ScannerHistory(h)
         r.detected(False, [sb], [], 100.)                 # confirmed vstup, identity True
-        r.decided(False, [], [], 101.)                    # brána nepotvrdila -> rejected
-        # Odmietnutie mení publication verdikt, nie pozitívny dôkaz identity/settlement.
+        r.decided(False, [], [], 101.)                    # brána nepotvrdila -> čaká na overenie (aktívny)
+        # Nepotvrdenie mení publication verdikt, nie pozitívny dôkaz identity/settlement.
         sb.identity_verified = False
-        r.decided(False, [], [sb], 102.)                  # nový výskyt po uzavretí, provisional False
+        r.decided(False, [], [sb], 102.)                  # tá istá epizóda, provisional False
         h.close()
         with sqlite3.connect(db) as con:
+            assert con.execute('select since,state,last from episodes').fetchall() == [(100., 'active', 102.)]
             snaps = [_decode(row[0]) for row in con.execute(
                 'select transitions.data from transitions join episodes on episodes.id=episode_id '
                 'where episodes.since=100 order by transitions.id')]
-            assert [(s['identity_verified'], s['identity_provisional'], s['publication_verified'], s['settlement']) for s in snaps] == [
+            assert [(s['identity_verified'], s['identity_provisional'], s['publication_verified'], s['settlement']) for s in snaps][:2] == [
                 (True, False, None, 'verified'), (True, False, False, 'verified')], snaps
-            assert snaps[-1]['state'] == 'invalid' and snaps[-1]['end_kind'] == 'rejected'
-            ep2 = _decode(con.execute('select latest_data from episodes where since=102').fetchone()[0])
-            assert (ep2['identity_verified'], ep2['publication_verified'], ep2['state']) == (False, False, 'active')
+            assert all(s['state'] == 'active' and not s.get('end_kind') for s in snaps), snaps
+            ep = _decode(con.execute('select latest_data from episodes').fetchone()[0])
+            assert (ep['identity_verified'], ep['state']) == (True, 'active')
 
 
 def test_final_provisional_preserves_identity():

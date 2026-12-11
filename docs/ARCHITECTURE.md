@@ -197,6 +197,14 @@ flowchart TB
 | **Vlna 2B:** E2E revalidácia (`revalidator.py`, `Hub.refresh_market`, `Runner.refresh`), „Incorrect match“ + Review Queue sync (`fortuna`/`nike`/`tipos`), 3-stavový settlement + ROI ≥ 20 % review, stupňovaná Niké 1X2/DC konzistencia, fail-closed per-bookmaker proxy (`proxy.py`, `proxy.mjs`, `#/proxy`), Inspector-only 10-min outage alerting (`outages.py`, `#outage-bar`) | **Rozšíriť (Vlna 2B)** | **[INTEGROVANÉ VO VLNE 2B]** (`integration/wave2b-shared-core`) |
 | **Vlna 3:** Jeden čistý release na `proxmox2` a priame praktické testovanie v produkčnom Inspectore | **Nasadenie** | **[PRIPRAVENÉ NA VLNU 3]** (po schválení operátorom) |
 | Migrácia zvyšných 6 stávkoviek (SynotTip, Tipsport, Chance, Stake, DOXXbet, Bet365), `surebetctl config` CLI, plná C12 telemetria, prepis JS↔Python, odstránenie legacy `providers/` | **Odložiť na neskôr** | **[ODLOŽENÉ]** |
+
+### 5.1 Aktívne arbitráže vs. História (Inspector, záložka Arbitráž)
+
+- **Overené:** príležitosti dráhy A Inspectora (`/api/arb` → `opportunities`), so stavom overenia, vkladmi a akciami ako doteraz.
+- **Čaká na overenie:** `/api/arb` → `pending` (`ArbSearch._pending`). Zdroj: aktívne epizódy producenta `scanner` v zdieľanej `arb_history.sqlite3` (`ArbHistory.active_records`), posledný zápis ≤ TTL kandidáta (`MAX_ODDS_AGE_MIN`, inak 300 s). Zobrazí sa iba, ak Inspector skupinu (`group_key`) nepozná v žiadnom stave a každá noha je práve teraz v natívnej ponuke za rovnaký kurz v TTL (`_why_cause == below_threshold`); LIVE sa vynecháva. Nikdy nie je akčná (bez vkladov a tlačidiel), nesie varovanie o neoverenom párovaní/settlemente.
+- **Scanner životný cyklus** (`surebet/scanner_arb_history.py` `_apply`): kandidát, ktorého sken našiel, ale overenie/publikačná kontrola ho zatiaľ nepotvrdila, ostáva **aktívny** (`publication_verified=false`, dôvod „Čaká na overenie…“), nie `rejected`. Koniec (`ended`) nastane až keď ho ďalší sken nenájde; reštart Scannera ho uzavrie ako `interrupted`. Publikačné rozhodnutia Scannera sa nemenia.
+- **História:** predvolený filter `state=terminated` = skupiny bez práve aktívnej epizódy (ukončené aj prerušené). Ostatné filtre (`all`, `active`, `invalid`, `interrupted`) ostávajú.
+
 ---
 
 ## 6. Čo úmyselne NEZAVÁDZAME (ochrana proti over-engineeringu)

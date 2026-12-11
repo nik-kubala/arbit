@@ -298,6 +298,8 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
 .opp { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .opp.invalid { opacity: .6; }
 .opp.invalid .pct { color: var(--dim); text-decoration: line-through; }
+.opp.pending { border-style: dashed; border-color: rgba(242,179,61,.45); }
+.opp.pending .pct { color: var(--warn); }
 .opp-h { display: flex; align-items: center; gap: 12px; padding: 10px 14px; flex-wrap: wrap; }
 .opp-h .pct { font: 700 22px var(--mono); color: var(--up); min-width: 90px; }
 .opp-h .t { font-weight: 600; font-size: 14px; }
