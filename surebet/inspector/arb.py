@@ -2754,6 +2754,15 @@ class ArbSearch:
                 shown.add(row["group_key"])        # rows: najnovší `last` prvý → jedna karta na skupinu
         return out
 
+    def pending_view(self) -> dict:
+        """Read-only `/api/arb/pending`: bez revalidácie, bez zápisu histórie (na rozdiel od `state()`)."""
+        now = self._clock()
+        rows = self._pending_rows(now)
+        with self._lock:
+            lane_opps = list(self.lanes["A"].opps.values())
+        with self.hub.snapshot(now):
+            return {"now": now, "running": self.running, "pending": self._pending(now, lane_opps, rows)}
+
     # ------------------------------------------------------------------ stav pre API
 
     def state(self) -> dict:

@@ -87,6 +87,25 @@ def test_active_unverified_candidate_is_pending_not_actionable():
         sca.close(); ins.close()
 
 
+def test_pending_view_is_read_only():
+    import contextlib, threading
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        hub = _Hub(_rec()["legs"])
+        hub.snapshot = lambda now: contextlib.nullcontext()
+
+        def boom(*a, **k):
+            raise AssertionError("pending_view nesmie revalidovať")
+        s = _search(ins, hub)
+        s._pending = lambda now, opps, rows: ArbSearch._pending(s, now, opps, rows)
+        s.__dict__.update(_clock=lambda: T, _lock=threading.Lock(), running=False,
+                          lanes={"A": NS(opps={}, revalidate=boom)})
+        v = ArbSearch.pending_view(s)
+        assert v["now"] == T and len(v["pending"]) == 1 and v["pending"][0]["actionable"] is False
+        sca.close(); ins.close()
+
+
 def test_transition_to_verified_and_inspector_rejection_hide_pending():
     with tempfile.TemporaryDirectory() as tmp:
         sca, ins = _setup(tmp)
@@ -215,6 +234,7 @@ def test_history_terminated_separates_active_and_paginates():
 
 def run() -> None:
     test_active_unverified_candidate_is_pending_not_actionable()
+    test_pending_view_is_read_only()
     test_transition_to_verified_and_inspector_rejection_hide_pending()
     test_inspector_history_unknown_family_and_lost_authority_hide_pending()
     test_rejected_or_ended_scanner_candidate_not_pending()

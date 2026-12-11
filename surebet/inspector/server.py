@@ -153,6 +153,8 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/arb":
                 return self._json(200, arb.state())
+            if path == "/api/arb/pending":           # read-only: bez revalidácie a zápisu (GET /api/arb nie je)
+                return self._json(200, arb.pending_view())
             if path == "/api/arb/history":
                 if arb.history is None:
                     return self._json(200, {"enabled": False, "rows": [], "total": 0,
