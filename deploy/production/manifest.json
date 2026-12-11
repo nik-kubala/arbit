@@ -36,7 +36,7 @@
   {
    "component": "gateway + ingestion (Niké, SYNOTtip, Stake, Tipsport PREMATCH cez CDP)",
    "unit": "surebet-server-gateway",
-   "deployed_rev": "5c504a2b0026-synottip-mc (= bd2dc7ed + 5c504a2 synottip fix)",
+   "deployed_rev": "5c504a2b0026-synottip-mc (= bd2dc7ed + 5c504a2 synottip fix; cdp_gateway/__main__.py = 31378eb CAS resume CLI)",
    "interpreter": "/opt/surebet-server/releases/290a769d…/venv",
    "source_paths": "surebet/cdp_gateway/, surebet/ingestion/, surebet/bookmakers/{nike,synottip,stake,tipsport}/",
    "sync_status": "adapters identical; surebet/ingestion/{wire,bridge,runtime,store}.py v repe = novšia verzia skenera 352fcb08 (brána beží staršiu bd2dc7ed); synottip testy v repe novšie (5c504a2)"
@@ -44,7 +44,7 @@
   {
    "component": "scanner / arbitráž / matcher",
    "unit": "surebet-server-scanner",
-   "deployed_rev": "352fcb08d35c08c98a738b13da4e2753b7f0816d",
+   "deployed_rev": "352fcb08d35c08c98a738b13da4e2753b7f0816d + hot-patch (publication.py = 31378eb)",
    "interpreter": "352fcb08…/venv",
    "source_paths": "surebet/main.py, arbitrage.py, matcher.py, identity.py, scanner_arb_history.py, ingestion/",
    "sync_status": "identical (5/5 + ingestion)"
@@ -84,7 +84,7 @@
   {
    "component": "Inspector + API + panel",
    "unit": "surebet-server-inspector",
-   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_ops.py, app.css = 37c8918; collection_routes.py = 15a429a; app.js = dfc0b27)",
+   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_ops.py, app.css = 37c8918; publication.py, inspector/{confidence,quality}.py = 31378eb; inspector/{hub,collection_routes}.py, static/app.js = 270824a)",
    "interpreter": "cf8aed4e…/venv",
    "source_paths": "surebet/inspector/",
    "sync_status": "identical okrem surebet/inspector/tests.py (repo novší); compare_replay.py a 2 browser smoke testy zámerne neobnovené"
@@ -92,7 +92,7 @@
   {
    "component": "PREMATCH broker (panel bez hesla)",
    "unit": "surebet-server-collection-ops.socket/.service",
-   "deployed_rev": "15a429a-collection-ops (collection_ops.py + deploy/bin/surebetctl z 15a429a; drop-in 50-release.conf)",
+   "deployed_rev": "15a429a-collection-ops (collection_ops.py + deploy/bin/surebetctl z 31378eb; drop-in 50-release.conf)",
    "interpreter": "cf8aed4e…/venv (symlink)",
    "source_paths": "surebet/server/collection_ops.py, deploy/systemd/surebet-server-collection-ops.*",
    "sync_status": "identical"

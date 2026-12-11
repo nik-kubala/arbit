@@ -78,6 +78,28 @@ def test_late_write_rejected_both_projections_and_restart_uses_canonical() -> No
         h2.close()
 
 
+def test_late_terminal_closes_active_episode_at_its_last() -> None:
+    """Produkcia 11. 12.: revalidácia pri čítaní posunula `last` (130), koniec z behu dráhy nesie čas
+    začiatku výpočtu (125). Koniec sa nesmie zahodiť (epizóda by ostala navždy „aktívna“ v Histórii,
+    hoci v Aktívnych už nie je); uzavrie sa v 130 bez regresie času. Aktívny oneskorený zápis ostáva ignorovaný."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        h.write([("A", "run1", _rec(since=100.0, last=130.0, profit=6.0), META)])
+        h.write([("A", "run1", _rec(since=100.0, last=125.0, profit=5.0), META)])            # late active
+        assert _eps(h) == [(100.0, 130.0, 6.0, 6.0, "active")]
+        h.write([("A", "run1", _rec(since=100.0, last=125.0, profit=6.0, state="invalid"), META)])
+        assert _eps(h) == [(100.0, 130.0, 6.0, 6.0, "invalid")]
+        assert _opps(h) == [(100.0, 130.0, 6.0, 6.0, "invalid")]
+        ep = h.episodes()["rows"][0]["episodes"][0]
+        assert ep["state"] == "invalid" and ep["transitions"][-1]["kind"] == "invalidated", ep
+        h.write([("A", "run1", _rec(since=140.0, last=150.0, profit=7.0), META)])             # nový výskyt
+        # cudzí oneskorený terminál (iný since, bez aliasu) nesmie uzavrieť ani prepísať bežiaci výskyt
+        h.write([("A", "run1", _rec(since=90.0, last=95.0, profit=9.0, state="invalid"), META)])
+        h.write([("A", "run1", _rec(since=135.0, last=145.0, profit=9.0, state="invalid"), META)])
+        assert _eps(h) == [(100.0, 130.0, 6.0, 6.0, "invalid"), (140.0, 150.0, 7.0, 7.0, "active")], _eps(h)
+        h.close()
+
+
 def test_canonical_json_since_and_pk() -> None:
     """JSON v `opps` (a latest snapshot epizódy) nesie kanonický since adoptovanej epizódy, nie prichádzajúci."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -304,6 +326,7 @@ def run() -> None:
     test_parent_vector_single_canonical_row_both_projections()
     test_shifted_repeated_since_then_terminal_duplicate_retry()
     test_late_write_rejected_both_projections_and_restart_uses_canonical()
+    test_late_terminal_closes_active_episode_at_its_last()
     test_canonical_json_since_and_pk()
     test_no_false_reactivation_of_old_closed_episode()
     test_overlapping_late_interval_does_not_create_active_episode()

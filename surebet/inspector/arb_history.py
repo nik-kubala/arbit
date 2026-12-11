@@ -1119,7 +1119,16 @@ class ArbHistory:
                     if target is not None and target[4] != "active":
                         continue      # uzavretý cieľ je nemenný: žiadne neskoršie ceny ani posteriorné potvrdenie
                     if target is not None and last < target[2]:
-                        continue      # oneskorené/replay: ani opps, ani epizóda sa nesmie regresovať
+                        own = target[1] == since or self._con.execute(
+                            "SELECT 1 FROM episode_aliases WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
+                            " AND alias_since = ? AND episode_id = ?",
+                            (self.producer, lane, run, rec["key"], since, target[0])).fetchone() is not None
+                        if state == "active" or not own:
+                            continue      # oneskorené/replay alebo cudzí výskyt: nič sa nesmie regresovať
+                        # Koniec vlastného výskytu sa nezahodí: dráha počíta čas od začiatku výpočtu a revalidácia
+                        # pri čítaní mohla epizódu medzitým posunúť. Uzavri ju v jej poslednom čase (bez regresie).
+                        last = target[2]
+                        rec = {**rec, "last_seen": last, "invalid_at": last}
                     if target is None and since > last:
                         continue      # malformed: since po last bez adoptovateľného cieľa nemôže začať epizódu
                     ep_best = target[3] if target is not None else None
