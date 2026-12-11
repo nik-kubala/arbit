@@ -95,8 +95,8 @@ class OddsPapi:
     # ---------- hlavné načítanie ----------
     def fetch(self) -> list[Event]:
         if not self.cache["markets"]:
-            log.warning("OddsPapi: chýba cache – spusti najprv "
-                        "'./venv/bin/python -m surebet.oddspapi_tools setup'")
+            log.warning("OddsPapi: chýba cache trhov (nástroj oddspapi_tools bol odstránený; "
+                        "obnov ho z gitu pred 5853d61, ak OddsPapi treba)")
             return []
         if not self.tournament_ids:
             log.warning("OddsPapi: nie sú zadané ODDSPAPI_TOURNAMENTS")

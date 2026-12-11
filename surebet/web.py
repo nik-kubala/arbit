@@ -289,7 +289,7 @@ def _mask(v: str) -> str:
 def create_app() -> Flask:
     env = envfile.read()
     if not env.get("WEB_PASSWORD_HASH"):
-        raise SystemExit("Panel nemá heslo. Spusti: ./venv/bin/python -m surebet.web_setup")
+        raise SystemExit("Panel nemá heslo. Nastav WEB_PASSWORD_HASH v .env (hodnota zo surebet.web.hash_password).")
     app = Flask(__name__)
     app.secret_key = env.get("WEB_SECRET") or secrets.token_hex(32)
     app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",

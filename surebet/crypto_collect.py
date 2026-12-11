@@ -54,7 +54,7 @@ def snapshot(events, names) -> dict:
 def run(scan_every: float = 5, snap_every: float = 900) -> None:
     from .providers.pulsescore import BOOK_NAMES, PulseScoreBook
     if not config.PULSESCORE_KEY:
-        raise SystemExit("Chýba PULSESCORE_KEY v .env (spusti krypto-zber.command – opýta sa).")
+        raise SystemExit("Chýba PULSESCORE_KEY v .env.")
     books = _books()
     names = [config.CRYPTO_MATCH.get(b, BOOK_NAMES.get(b, b)).lower() for b in books]
     min_p = max(config.CRYPTO_MIN_PROFIT, config.SEND_MIN_PROFIT)
