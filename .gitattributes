@@ -1,1 +1,6 @@
 graphify-out/graph.json merge=graphify
+# Nasadzuje sa git archive: dokumentácia a inštrukcie pre agentov na server nepatria (vlastník: MacBook).
+*.md export-ignore
+docs/ export-ignore
+.omp/ export-ignore
+graphify-out/ export-ignore

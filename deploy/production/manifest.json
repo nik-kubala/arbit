@@ -1,63 +1,127 @@
 {
-  "generated_at": "2026-12-11",
-  "host": "proxmox2 (read-only inventory; no restart/deploy/write on server)",
-  "base_branch": "reconciliation/production-20261209 (14c9ef4a49fe544cd94dd91e2fce80adf7631ea4)",
-  "sync_branch": "sync/production-20261211",
-  "current_symlink": "/opt/surebet-server/releases/53342a86c5230f126e6cd07e265ec3462d2ff71b",
-  "staged_release": {
-    "rev": "344b762ebf07ec58c0882862e9463852e808ec07",
-    "local_git_type": "tree (NOT a commit; git cat-file -t = tree). No local commit object with this SHA exists in /Users/nkubala/Projekty/surebet-scanner. Its tree content was pulled from the server release dir and overlaid (non-.md).",
-    "referenced_by_systemd": false,
-    "note": "344b is a superset staging tree (prematch-ops package, 2026-12-10 19:27 extraction + REVISION/pip-freeze 20:02). It is NOT referenced by any live unit PYTHONPATH/ExecStart. Live units still run older pins; selected 344b files were adopted only where they match the in-place patched executed files (see conflicts)."
+ "generated_at": "2026-12-11T14:20+01:00",
+ "host": "proxmox2",
+ "branch": "sync/production-20261211",
+ "ownership": {
+  "production_runtime_code": "Bežiace jednotky na proxmox2 (efektívny PYTHONPATH/ExecStart v effective.tsv). Repo musí obsahovať tie isté súbory; overenie hashmi nižšie.",
+  "instructions_and_docs": "MacBook (AGENTS.md, .omp/skills, docs/, README.md, PRODUCTION_PINS.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .omp/, graphify-out/.",
+  "secrets": "Iba server (/etc/surebet-server/*.env, collection-operators.json už nepotrebný, proxy, cookies). Do repa iba *.env.example s <redacted>.",
+  "generated": "graphify-out/, __pycache__, runtime JSON/JSONL stav, systemd snímok (deploy/production/pull.sh) – reprodukovať, nesynchronizovať.",
+  "runtime_data": "Iba server: /var/lib/surebet-server (DB, história, generácie, AdaptiveRate, Review Queue). Nikdy na Mac."
+ },
+ "server_layout": {
+  "/opt/surebet-server/releases": "27 vydaní: efektívne piny + venv cieľe + current/previous + rollback bd2dc7ed",
+  "/opt/surebet-server/backups": "collection-peer-20261211-140958, synottip-mc-20261211-004024, histbet-20261210-123120, historder-20261210-160440, prematch-ops-20261210-200643",
+  "/opt/surebet-attic-20261211": "presunuté staré vydania/retesty/diagnostiky + release-md*.tar.zst (MOVED.txt)",
+  "/root/attic-20261211": "presunuté pracovné adresáre /root (MOVED.txt)",
+  "/root/quarantine-20261211": "systemd záloha, 71 odstránených prekrytých drop-inov, tmp diagnostika"
+ },
+ "components": [
+  {
+   "component": "collection guard",
+   "unit": "surebet-server-collection-guard",
+   "deployed_rev": "d92c2319832380c4dddc34cca5c19be5692f28ba",
+   "interpreter": "/opt/surebet-server/releases/d92c2319…/venv",
+   "source_paths": "surebet/server/collection_guard.py",
+   "sync_status": "identical (1/1)"
   },
-  "in_place_patches_2026-12-10_2006": {
-    "53342a86c523/current": ["surebet/server/monitor.py", "surebet/server/memory_monitor.py"],
-    "cf8aed4e0248/inspector": ["surebet/ingestion/contract.py", "surebet/server/collection_ops.py", "surebet/server/memory_monitor.py", "surebet/inspector/__main__.py", "surebet/inspector/hub.py", "surebet/inspector/server.py", "surebet/inspector/tracker.py", "surebet/inspector/collection_routes.py", "surebet/inspector/static/app.js", "surebet/inspector/static/app.css"],
-    "bd2dc7edfe85/gateway-PYTHONPATH": ["surebet/ingestion/contract.py"],
-    "352fcb08d35c/scanner": ["surebet/ingestion/contract.py"]
+  {
+   "component": "monitor + memory monitor",
+   "unit": "surebet-server-monitor",
+   "deployed_rev": "53342a86c5230f126e6cd07e265ec3462d2ff71b (current)",
+   "interpreter": "current/venv",
+   "source_paths": "surebet/server/monitor.py, memory_monitor.py",
+   "sync_status": "identical (2/2)"
   },
-  "components": [
-    {"component": "collection-guard", "unit": "surebet-server-collection-guard.service", "deployed_rev": "d92c2319832380c4dddc34cca5c19be5692f28ba", "git_present": "commit", "runtime_path": "PYTHONPATH=/opt/surebet-server/releases/d92c2319832380c4dddc34cca5c19be5692f28ba; ExecStart same venv -m surebet.server.collection_guard; User=(root/default, no User=)", "source_paths": ["surebet/server/collection_guard.py"], "overlays": [], "config_files": [], "sync_status": "identical (344b/worktree collection_guard.py == d92c tree; hash-verified)"},
-    {"component": "monitor", "unit": "surebet-server-monitor.service", "deployed_rev": "53342a86c5230f126e6cd07e265ec3462d2ff71b via /opt/surebet-server/current", "git_present": "commit", "runtime_path": "PYTHONPATH=/opt/surebet-server/current; ExecStart current/venv -m surebet.server.monitor; WorkingDirectory=/var/lib/surebet-server/monitor; User=surebet-server", "source_paths": ["surebet/server/monitor.py", "surebet/server/memory_monitor.py", "surebet/server/tests.py", "surebet/server/tests_memory_monitor.py"], "overlays": ["in-place patched 2026-12-10 20:06 inside current tree (monitor.py c44bbecc…, memory_monitor.py 390c5035…); 344b carries identical monitor.py/memory_monitor.py"], "config_files": ["/etc/surebet-server/monitor.env (keys only -> deploy/production/etc-surebet-server/monitor.env.example absent? see manifest note)"], "sync_status": "conflict-resolved: took patched current/344b version (newest); base reconciliation had older monitor.py"},
-    {"component": "inspector (+API+static UI, matcher/identity, collection_ops broker client)", "unit": "surebet-server-inspector.service", "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c (+ in-place patches 2026-12-10 20:07)", "git_present": "commit (cf8a pristine tree differs from executed tree by the 10 patched files)", "runtime_path": "PYTHONPATH=cf8a…; ExecStart cf8a/venv -m surebet.inspector --host 127.0.0.1 --port 8790 --only-export …; WorkingDirectory=/var/lib/surebet-server/inspector; User=surebet-server", "source_paths": ["surebet/inspector/__main__.py", "surebet/inspector/hub.py", "surebet/inspector/server.py", "surebet/inspector/tracker.py", "surebet/inspector/collection_routes.py", "surebet/inspector/static/app.js", "surebet/inspector/static/app.css", "surebet/inspector/arb_history.py", "surebet/inspector/tests.py", "surebet/inspector/tests_collection_routes.py", "surebet/server/collection_ops.py", "surebet/review_xlsx.py"], "overlays": ["BindReadOnlyPaths review-xlsx-084a7e03/review_xlsx.py -> releases/c476e06…/surebet/review_xlsx.py (INACTIVE root; running inspector imports cf8a's own file; overlay hash 2f61f788… == cf8a == worktree, content no-op)", "in-place patches listed above; new files collection_routes.py, tests_collection_routes.py, server/collection_ops.py"], "config_files": ["/etc/surebet-server/inspector.env", "/etc/surebet-server/scanner-sources.env", "/etc/surebet-server/odds-export.env", "/etc/surebet-server/wave2b-bookmakers.json (structure only)"], "sync_status": "synced (patched executed files); arb_history.py conflict-resolved to cf8a patched version (see conflicts)"},
-    {"component": "gateway + ingestion (nike, doxxbet, tipsport PREMATCH, synottip, stake via CDP)", "unit": "surebet-server-gateway.service", "deployed_rev": "PYTHONPATH /opt/surebet-server/releases/5c504a2b0026-synottip-mc since 2026-12-11 00:40 (= bd2dc7edfe85d4ddc38cc43de717fbf2d3bb879b + surebet/bookmakers/synottip/cdp_source.py from commit 5c504a2b0026ffb1fc89a67ed2bcf06f56cd0b20, sha256 3f0c0a45…; drop-in zzzzzzzzzzzzzzzzzzzzzzz-synottip-market-confirm.conf; rollback /opt/surebet-server/backups/synottip-mc-20261211-004024/rollback.sh); ExecStart interpreter 290a769d4dabc050ca2e9458404cef578f5d0f26 (venv only, no package)", "git_present": "commit (both)", "runtime_path": "Ignored interpreter pin mismatch is inert; executed code = bd2d tree + contract patch. WorkingDirectory=/var/lib/surebet-server/gateway; User=surebet-server; --sites nike,doxxbet,tipsport,synottip,stake (from gateway.env GATEWAY_SITES, value redacted in templates)", "source_paths": ["surebet/cdp_gateway/gateway.py", "surebet/cdp_gateway/__main__.py", "surebet/bookmakers/** (bd2d bookmakers == 344b except synottip/tests_revalidation_replay.py test file)"], "overlays": ["BindReadOnlyPaths diagnostics/88d970…/gateway.py -> releases/290a769…/surebet/cdp_gateway/gateway.py (INACTIVE root, not on import path; hash 90eb45f8… != executed 15dabd06…; NOT overlaid into tree)", "contract.py patched to be8e5cc5… (== cf8a/bd2d/352f/344b)"], "config_files": ["/etc/surebet-server/gateway.env", "/etc/surebet-server/secrets.env (keys only)", "/etc/surebet-server/wave2b-bookmakers.json"], "sync_status": "identical for gateway code (bd2d == 344b); conflict-resolved for shared ingestion (see conflicts)"},
-    {"component": "scanner / arb engine (surebet.main)", "unit": "surebet-server-scanner.service", "deployed_rev": "352fcb08d35c08c98a738b13da4e2753b7f0816d (+ contract patch)", "git_present": "commit; NOT ancestor of base reconciliation (merge-base 28829c39…)", "runtime_path": "PYTHONPATH=352fcb…; ExecStart 352fcb/venv -m surebet.main; WorkingDirectory=/var/lib/surebet-server/scanner; User=surebet-server", "source_paths": ["surebet/main.py", "surebet/ingestion/bridge.py", "surebet/ingestion/runtime.py", "surebet/ingestion/store.py", "surebet/ingestion/wire.py", "surebet/ingestion/am01.py (new in 352f)", "surebet/ingestion/contract.py"], "overlays": ["contract.py patched to be8e5cc5…"], "config_files": ["/etc/surebet-server/scanner.env", "/etc/surebet-server/scanner-sources.env", "/etc/surebet-server/odds-export.env"], "sync_status": "conflict-resolved: took 352f versions for shared main/ingestion (newest by commit date 2026-12-09 15:52 and SUREBET_AM01_UNTIL env); differs from 344b/inspector copies — recorded, not silent"},
-    {"component": "fortuna (PREMATCH native)", "unit": "surebet-server-fortuna.service", "deployed_rev": "PYTHONPATH c476e06f6cb9f419b7d6d2696f2ee08b2aeecace; ExecStart interpreter 65d0a4efc8ed3d271658fb628ca4c63da0af551d (venv only)", "git_present": "commit (both)", "runtime_path": "ExecStart 65d0a4/venv -c runpy surebet.ingestion serve --port 8770; WorkingDirectory=/var/lib/surebet-server/fortuna; User=surebet-server", "source_paths": ["surebet/bookmakers/fortuna/**", "surebet/ingestion/** (fortuna runs c476 ingestion/runtime/contract, older than scanner's)"], "overlays": [], "config_files": ["/etc/surebet-server/fortuna.env", "/etc/surebet-server/odds-export.env"], "sync_status": "identical for fortuna bookmaker dir (c476/65d0a4 == 344b); shared ingestion conflict-resolved to newest (see conflicts) — fortuna's older runtime.py/contract.py NOT kept"},
-    {"component": "nike/doxxbet/synottip/stake (via gateway+automat)", "unit": "surebet-server-gateway.service + surebet-server-automat@prematch.service", "deployed_rev": "gateway bd2dc7ed…; automat WorkingDirectory 97023a901356d18e7e943c6242cf7ac9a5ab6f38/tools/bet365-cdp", "git_present": "commit (both)", "runtime_path": "automat: node /opt/surebet-server/node/current/bin/node (v22.21.1) main.mjs in 97023…/tools/bet365-cdp; User=surebet-server", "source_paths": ["tools/bet365-cdp/*.mjs (97023 == 344b for all runtime files, hash-verified)", "surebet/bookmakers/nike/**, doxxbet/**, synottip/**, stake/** (via bd2d gateway tree)"], "overlays": ["BindReadOnlyPaths diagnostics/88d970…/tipos.mjs -> releases/e5ae4804…/tools/bet365-cdp/tipos.mjs (INACTIVE root; executed 97023 tipos.mjs 8a0c6048… != diag 05a0558b… != e5ae f8a89541…; NOT overlaid)"], "config_files": ["/etc/surebet-server/automat-prematch.env", "/etc/surebet-server/wave2b-automat.env", "/etc/surebet-server/secrets.env", "/etc/surebet-server/wave2b-bookmakers.json"], "sync_status": "identical (97023 automat tools == 344b/worktree)"},
-    {"component": "tipos (PREMATCH native)", "unit": "surebet-server-tipos.service", "deployed_rev": "PYTHONPATH c476e06f6cb9f419b7d6d2696f2ee08b2aeecace; ExecStart interpreter 4d406aaaa91e24919550d236666d8d1d447c592a (venv only)", "git_present": "commit (both)", "runtime_path": "ExecStart 4d406a/venv -m surebet.ingestion serve --port 8772; WorkingDirectory=/var/lib/surebet-server/tipos; User=surebet-server", "source_paths": ["surebet/bookmakers/tipos/**"], "overlays": [], "config_files": ["/etc/surebet-server/tipos.env", "/etc/surebet-server/odds-export.env"], "sync_status": "identical for tipos bookmaker dir; shared ingestion conflict-resolved to newest"},
-    {"component": "tipsport PREMATCH (gateway side)", "unit": "surebet-server-gateway.service (--sites …tipsport…)", "deployed_rev": "bd2dc7ed… (PYTHONPATH)", "git_present": "commit", "runtime_path": "see gateway", "source_paths": ["surebet/bookmakers/tipsport/** (bd2d == 344b; 344b adds structure_*.py? only-344b list truncated in inventory — worktree took 344b version)", "tools/bet365-cdp/tipsport*.mjs"], "overlays": [], "config_files": ["/etc/surebet-server/gateway.env"], "sync_status": "synced (344b staging tree adopted for tipsport files; bd2d executed files identical except tests_cdp_source/cdp_source which are staging-newer — see conflicts note)"},
-    {"component": "tipsport LIVE receiver + bet365 receiver (extension ingest)", "unit": "surebet-server-tipsport-receiver.service; surebet-server-bet365-receiver.service (disabled)", "deployed_rev": "53342a86c523 via /opt/surebet-server/current", "git_present": "commit", "runtime_path": "PYTHONPATH=/opt/surebet-server/current; tipsport_feed.receiver :8765, bet365.receiver :8771; User=surebet-server", "source_paths": ["surebet/tipsport_feed/receiver.py", "surebet/bookmakers/bet365/receiver.py", "extension/**"], "overlays": [], "config_files": ["/etc/surebet-server/tipsport-receiver.env", "/etc/surebet-server/bet365-receiver.env", "/etc/surebet-server/extensions.env"], "sync_status": "identical (current53342 == 344b for both receivers, hash-verified)"},
-    {"component": "automat PREMATCH (node tools, shared)", "unit": "surebet-server-automat@prematch.service", "deployed_rev": "97023a901356d18e7e943c6242cf7ac9a5ab6f38", "git_present": "commit", "runtime_path": "WorkingDirectory=97023…/tools/bet365-cdp; ExecStartPre asserts SUREBET_REQUIRE_PLAN=1 + sites + SUREBET_TOKEN (names only)", "source_paths": ["tools/bet365-cdp/main.mjs and all *.mjs"], "overlays": ["diag88 tipos.mjs bind to inactive e5ae root — inert, not executed"], "config_files": ["/etc/surebet-server/automat-prematch.env", "/etc/surebet-server/wave2b-automat.env"], "sync_status": "identical"},
-    {"component": "browser/xvfb/vnc prematch (+tipsport-live, bet365 profiles)", "unit": "surebet-server-browser@prematch.service; surebet-server-xvfb@prematch.service; surebet-server-vnc@prematch.service (+ @tipsport-live, @bet365 drop-ins)", "deployed_rev": "browser ExecStart 95ab32cbb80e4e863b628a7d0f0277a0e780f1fc/deploy/bin/surebet-browser; xvfb/vnc via current (53342a86…)", "git_present": "commit (95ab32cb…)", "runtime_path": "User=surebet-server; surebet-browser script hash 23f40205… identical in 95ab32cb and 344b (current differs bc940e29… — older)", "source_paths": ["deploy/bin/surebet-browser", "deploy/bin/surebet-display", "deploy/bin/surebet-vnc", "deploy/bin/surebet-wait"], "overlays": [], "config_files": ["/etc/surebet-server/browser-prematch.env", "/etc/surebet-server/browser-tipsport-live.env", "/etc/surebet-server/browser-bet365.env"], "sync_status": "synced (worktree has 344b surebet-browser == 95ab executed; display/vnc/wait identical current==344b)"},
-    {"component": "housekeeping", "unit": "surebet-server-housekeeping.service + .timer", "deployed_rev": "53342a86… via current", "git_present": "commit", "runtime_path": "ExecStart=current/deploy/housekeeping.sh; User=surebet-server", "source_paths": ["deploy/housekeeping.sh"], "overlays": [], "config_files": [], "sync_status": "identical"},
-    {"component": "collection_ops broker (server side)", "unit": "NOT INSTALLED as a unit on proxmox2 (no surebet-server-collection-ops.service in list-unit-files; only staged files in 344b deploy/systemd/)", "deployed_rev": "344b762e… staging only; inspector drop-in zzzz…-prematch-ops.conf sets SUREBET_COLLECTION_SOCKET=/run/surebet-server/collection-ops.sock", "git_present": "tree only (344b)", "runtime_path": "No listener found (ss -x collection empty at inventory). Inspector patched code references socket; broker process not present.", "source_paths": ["surebet/server/collection_ops.py", "deploy/systemd/surebet-server-collection-ops.service", "deploy/systemd/surebet-server-collection-ops.socket"], "overlays": [], "config_files": [], "sync_status": "synced as files (staged, not running); status flagged in manifest/Slovak doc"},
-    {"component": "surebetctl / surebet-release deploy scripts", "unit": "n/a (CLI symlinks /usr/local/sbin/)", "deployed_rev": "surebetctl -> releases/c476e06…/deploy/bin/surebetctl (sha256 9431e340…); surebet-release -> current/deploy/bin/surebet-release (sha256 835f737b…)", "git_present": "commit (c476…, 53342…); 344b deploy/bin versions differ (staging-newer) — worktree runtime tree took 344b versions; production copies saved separately", "runtime_path": "/usr/local/sbin/surebetctl, /usr/local/sbin/surebet-release", "source_paths": ["deploy/bin/surebetctl", "deploy/bin/surebetctl (worktree)", "deploy/production/surebetctl (exact deployed copy)", "deploy/production/surebet-release (exact deployed copy)"], "overlays": [], "config_files": ["/etc/surebet-server/sources.conf (names only)"], "sync_status": "conflict-resolved: worktree deploy/bin = 344b staged (newest); deploy/production/ copies = exact executed symlinks"},
-    {"component": "systemd units + drop-ins", "unit": "all surebet-server-* and surebet-ro-* (137 files captured)", "deployed_rev": "n/a (/etc/systemd/system as found 2026-12-11)", "git_present": "n/a", "runtime_path": "FragmentPath /etc/systemd/system/*.service + *.service.d/*.conf; effective values in inventory", "source_paths": ["deploy/production/systemd/** (secrets redacted)"], "overlays": ["BindReadOnlyPaths binds listed per-component above"], "config_files": ["EnvironmentFile names only in units; values in etc-surebet-server/*.example redacted"], "sync_status": "synced (redacted copies); deploy/systemd in-tree units taken from 344b (adds collection-ops.service/socket)"},
-    {"component": "ro-access tooling (/usr/local/lib/surebet-ro)", "unit": "surebet-ro-broker@.service/.socket, surebet-ro-export.service/.timer, surebet-ro-proxy.service, surebet-ro-sshd.service, surebet-ro-nft.service", "deployed_rev": "installed files 2026-12-01 (no git rev; hashes in Slovak doc)", "git_present": "n/a (not in repo; copied to deploy/production/surebet-ro/)", "runtime_path": "ro-broker User=surebet-server; ro-export User=root; ro-proxy User=surebet-ro-proxy; sshd /usr/sbin/sshd -f /etc/surebet-ro/sshd_config Port 2222", "source_paths": ["deploy/production/surebet-ro/ro-broker", "deploy/production/surebet-ro/ro-export", "deploy/production/surebet-ro/ro-proxy", "deploy/production/surebet-ro/ro-shell", "deploy/production/surebet-ro/rolib.py", "deploy/production/surebet-ro/nft.conf", "deploy/production/surebet-ro/sshd_config.example (keyword lines only)"], "overlays": [], "config_files": ["/etc/surebet-ro/nft.conf", "/etc/surebet-ro/sshd_config (only grep keyword lines synced; authorized_keys/host key NOT synced)"], "sync_status": "synced (code verbatim; secrets/keys excluded)"},
-    {"component": "firewall", "unit": "surebet-server-firewall.service (disabled)", "deployed_rev": "/etc/surebet-server/firewall.nft (not pulled; unit disabled)", "git_present": "n/a", "runtime_path": "ExecStart=/usr/sbin/nft -f /etc/surebet-server/firewall.nft", "source_paths": ["deploy/production/systemd/surebet-server-firewall.service"], "overlays": [], "config_files": ["/etc/surebet-server/firewall.nft (not synced — disabled unit, out of runtime set)"], "sync_status": "not-synced: disabled firewall rules file excluded (noted)"}
-  ],
-  "conflicts": [
-    {"file": "surebet/ingestion/contract.py", "versions": {"cf8a/bd2d/352f/344b patched": "be8e5cc523a6d453…", "current53342": "b20fb0484281d147…", "c476 (fortuna/tipos PYTHONPATH)": "c48c731ff16430a5…", "d92c": "1ac09f1fba8b8e40…"}, "resolution": "Took be8e… (patched 2026-12-10 20:07 in cf8a+bd2d+352f and present in 344b staging). Fortuna/tipos still execute c476 contract on server — local tree is therefore NEWER than fortuna/tipos pinned contract. Recorded explicitly; do not claim fortuna/tipos run be8e…."},
-    {"file": "surebet/ingestion/runtime.py (+ bridge/store/wire + main.py)", "versions": {"scanner 352f": "runtime c867bf0e…, main b16994c9…, bridge cb50f40c…, store e9a1e0a4…, wire 1b16f54d… + new am01.py 44b9fff9…", "344b/inspector cf8a": "runtime 1dd3c3c1…, main 58ba5b1a…", "gateway bd2d": "runtime differs again (bd2d vs 344b diff list)"}, "resolution": "Took scanner 352f versions (newest commit 2026-12-09 15:52, owns surebet.main + AM01 env SUREBET_AM01_UNTIL). Inspector imports ingestion.transport.proxy (unchanged hash-newest) — [INFERENCE] risk: inspector cf8a was tested against cf8a runtime, not 352f runtime; offline tests will show if incompatible. Gateway/fortuna pinned older runtimes remain diverged on server."},
-    {"file": "surebet/inspector/arb_history.py", "versions": {"inspector cf8a patched": "75442a7367efcd2c…", "344b staging": "ca64c1ee35d2…"}, "resolution": "Took cf8a executed version (inspector owner). 344b arb_history is staging-different and was NOT adopted."},
-    {"file": "surebet/server/monitor.py", "versions": {"current53342 patched + 344b": "c44bbecc36c57369…", "all other releases": "5e0f3b459680c65c…"}, "resolution": "Took patched c44b… (monitor owner, running process)."},
-    {"file": "deploy/bin/surebetctl + surebet-release", "versions": {"executed": "surebetctl c476… 9431e340…, surebet-release current 835f737b…", "344b staging": "different (newer)"}, "resolution": "Worktree deploy/bin = 344b staged; exact executed copies preserved in deploy/production/surebetctl and deploy/production/surebet-release. Both recorded."},
-    {"file": "surebet/bookmakers/tipsport/cdp_source.py + tests", "versions": {"344b staging": "structure_*.py only in 344b + cdp_source differs from cf8a/bd2d"}, "resolution": "Kept 344b (staging-newest, prematch-ops package). Gateway executed bd2d cdp_source is older — flagged, not claimed executed."},
-    {"file": "diag88 binds (gateway.py, tipos.mjs)", "versions": {"diag88": "gateway 90eb45f8…, tipos.mjs 05a0558b…"}, "resolution": "NOT overlaid: bind targets are inactive roots (290a769…, e5ae4804…) not on any import path (per PRODUCTION_PINS.md correction + hash check). Executed files remain bd2d gateway.py 15dabd06… and 97023 tipos.mjs 8a0c6048…. Recorded as inert configured binds."}
-  ],
-  "not_synced": [
-    {"item": "*.md (110 files in 344b tree incl. PRODUCTION_PINS.md, docs/**, AGENTS.md/CLAUDE.md updates)", "reason": "Hard constraint: never overwrite/delete any Markdown in local project. Listed here as 'not synced: markdown'. New Slovak summary is docs/production-manifest.md (new file, allowed)."},
-    {"item": "venv/, __pycache__/, *.pyc, REVISION, pip-freeze.txt", "reason": "Runtime venvs are interpreter pins only (no surebet package). REVISION/pip-freeze.txt are generated by deploy/bin/surebet-release per release dir (344b staging values); removed from repo root 2026-12-11, copies in surebet-scanner-quarantine/20261211/removed-files/."},
-    {"item": ".omp/skills/** copies in 344b, surebet-scanner-affiliate-updated.zip", "reason": "Not runtime; zip removed 2026-12-11 (0 references), copy in quarantine removed-files/."},
-    {"item": "bet365_pulsescore.py, config.py (repo root), surebet/bet365_pulsescore.py", "reason": "Present in every release dir (old 'Add files via upload' commits) but never imported: all imports resolve to surebet.providers.bet365_pulsescore and relative surebet.config. Removed 2026-12-11; copies in quarantine removed-files/."},
-    {"item": "surebet/tipsport_dashboard/**, surebet/tipsport_feed/{sub_manager,collector,coverage*,capacity_*,lifecycle,odds_history,rate_governor,...}.py, surebet/providers/tipsport_sk_coverage.py", "reason": "Tipsport LIVE dashboard dev work from branch feat/tipsport-dashboard (72cdd8e); not present in any production release dir. Not part of the production tree; preserved on feat/tipsport-dashboard and wip/main-checkout-20261211 (996db06)."},
-    {"item": "/etc/surebet-server/*.env values, secrets.env values, wave2b-bookmakers.json values, sources.conf values, authorized_keys, ssh host key, DB/state/logs, browser profiles", "reason": "Secrets/state excluded; only key names / structure in deploy/production/etc-surebet-server/*.example."},
-    {"item": "/etc/surebet-server/firewall.nft", "reason": "Firewall unit disabled; file not in executed runtime set."},
-    {"item": "deploy/systemd collection-ops units installed on server", "reason": "Files exist only in 344b staging deploy/systemd/; no such unit-file on server (/etc/systemd/system has no collection-ops). Synced as staged files, flagged not-running."}
-  ],
-  "verification": "Hash checks in docs/production-manifest.md. Tests: Python 3.11 PASS (Všetky testy prešli, EXIT 0, 169s) and Python 3.14 PASS (EXIT 0, 165s) via uv run --no-project --with-requirements requirements.txt python -m surebet.tests in worktree. Note: coherent tree required scanner-owner files from 352fcb08 (scanner_control.py, scanner_arb_history.py, tests_scanner_spool.py 352f version, tests_scanner_control_smoke.py, ingestion/am01.py) — 344b staging alone fails ImportError (begin_quiesce / scanner_control missing). This is recorded as part of conflict #2 resolution.",
-  "notes": [
-    "Monitor.env.example: /etc/surebet-server/monitor.env exists? Inventory listed monitor.env in EnvironmentFiles (ignore_errors=yes). Env-key extraction included all regular files in /etc/surebet-server except dot-bookmaker-cutover temps; monitor.env.example present iff file existed at capture (check deploy/production/etc-surebet-server/).",
-    "collection-guard and most collectors were inactive/dead at inventory (guard STOP); monitor+inspector running, gateway/fortuna/tipos restarted during inventory window by parent (PIDs seen). 'Deployed rev' = configured effective PYTHONPATH/WorkingDirectory at capture, verified via /proc/<pid>/environ for running processes."
-  ]
+  {
+   "component": "gateway + ingestion (Niké, SYNOTtip, Stake, Tipsport PREMATCH cez CDP)",
+   "unit": "surebet-server-gateway",
+   "deployed_rev": "5c504a2b0026-synottip-mc (= bd2dc7ed + 5c504a2 synottip fix)",
+   "interpreter": "/opt/surebet-server/releases/290a769d…/venv",
+   "source_paths": "surebet/cdp_gateway/, surebet/ingestion/, surebet/bookmakers/{nike,synottip,stake,tipsport}/",
+   "sync_status": "adapters identical; surebet/ingestion/{wire,bridge,runtime,store}.py v repe = novšia verzia skenera 352fcb08 (brána beží staršiu bd2dc7ed); synottip testy v repe novšie (5c504a2)"
+  },
+  {
+   "component": "scanner / arbitráž / matcher",
+   "unit": "surebet-server-scanner",
+   "deployed_rev": "352fcb08d35c08c98a738b13da4e2753b7f0816d",
+   "interpreter": "352fcb08…/venv",
+   "source_paths": "surebet/main.py, arbitrage.py, matcher.py, identity.py, scanner_arb_history.py, ingestion/",
+   "sync_status": "identical (5/5 + ingestion)"
+  },
+  {
+   "component": "Fortuna (natívny HTTP)",
+   "unit": "surebet-server-fortuna",
+   "deployed_rev": "c476e06f6cb9f419b7d6d2696f2ee08b2aeecace",
+   "interpreter": "/opt/surebet-server/releases/65d0a4ef…/venv",
+   "source_paths": "surebet/bookmakers/fortuna/",
+   "sync_status": "identical"
+  },
+  {
+   "component": "Tipos (natívny HTTP, proxy)",
+   "unit": "surebet-server-tipos",
+   "deployed_rev": "c476e06f6cb9f419b7d6d2696f2ee08b2aeecace",
+   "interpreter": "/opt/surebet-server/releases/4d406aaa…/venv",
+   "source_paths": "surebet/bookmakers/tipos/",
+   "sync_status": "identical"
+  },
+  {
+   "component": "PREMATCH automat (Node/CDP)",
+   "unit": "surebet-server-automat@prematch",
+   "deployed_rev": "97023a901356d18e7e943c6242cf7ac9a5ab6f38 (WorkingDirectory tools/bet365-cdp)",
+   "interpreter": "node/current",
+   "source_paths": "tools/bet365-cdp/",
+   "sync_status": "identical (72/72)"
+  },
+  {
+   "component": "prehliadač PREMATCH",
+   "unit": "surebet-server-browser@prematch, xvfb@prematch",
+   "deployed_rev": "95ab32cbb80e4e863b628a7d0f0277a0e780f1fc (surebet-browser), current (surebet-display)",
+   "interpreter": "-",
+   "source_paths": "deploy/bin/surebet-browser, deploy/bin/surebet-display",
+   "sync_status": "identical"
+  },
+  {
+   "component": "Inspector + API + panel",
+   "unit": "surebet-server-inspector",
+   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_routes.py, collection_ops.py, app.js, app.css = 37c8918)",
+   "interpreter": "cf8aed4e…/venv",
+   "source_paths": "surebet/inspector/",
+   "sync_status": "identical okrem surebet/inspector/tests.py (repo novší); compare_replay.py a 2 browser smoke testy zámerne neobnovené"
+  },
+  {
+   "component": "PREMATCH broker (panel bez hesla)",
+   "unit": "surebet-server-collection-ops.socket/.service",
+   "deployed_rev": "2ed94aa5102342905ac3a1a01e82da5e21d551fb-collection-ops (drop-in 50-release.conf)",
+   "interpreter": "cf8aed4e…/venv (symlink)",
+   "source_paths": "surebet/server/collection_ops.py, deploy/systemd/surebet-server-collection-ops.*",
+   "sync_status": "identical"
+  },
+  {
+   "component": "receivers LIVE (bet365, Tipsport LIVE), housekeeping",
+   "unit": "surebet-server-{bet365,tipsport}-receiver, housekeeping.timer",
+   "deployed_rev": "current 53342a86 (receivers inactive, ExecCondition z b15871db)",
+   "interpreter": "current/venv",
+   "source_paths": "surebet/tipsport_feed/, surebet/bet365_receiver*, deploy/housekeeping.sh",
+   "sync_status": "identical / mimo PREMATCH"
+  },
+  {
+   "component": "CLI surebetctl / surebet-release",
+   "unit": "/usr/local/sbin",
+   "deployed_rev": "surebetctl → c476e06f/deploy/bin (sha256 9431e340…), surebet-release → 53342a86/deploy/bin (sha256 835f737b…)",
+   "interpreter": "-",
+   "source_paths": "deploy/bin/ (novšia nadmnožina: prematch-start/stop, stage, publish-inspector-app)",
+   "sync_status": "prod verzie reprodukovateľné: git show c476e06f:deploy/bin/surebetctl, git show 53342a86:deploy/bin/surebet-release"
+  },
+  {
+   "component": "RO prístup pre kamaráta",
+   "unit": "surebet-ro-*",
+   "deployed_rev": "inštalované 2026-12-01 (bez git rev)",
+   "interpreter": "/usr/local/lib/surebet-ro",
+   "source_paths": "deploy/production/surebet-ro/",
+   "sync_status": "kópia bez kľúčov"
+  }
+ ],
+ "verification": "Hash porovnanie per komponent (vlastné súbory) proti pracovnému stromu 37c8918: všetky bežiace komponenty identical okrem uvedených výnimiek. Všetky cesty referencované jednotkami existujú; žiadna failed jednotka.",
+ "snapshot": "deploy/production/systemd/ + effective.tsv obnoví deploy/production/pull.sh (iba jednotky a drop-iny, odmietne tajomstvá)."
 }
