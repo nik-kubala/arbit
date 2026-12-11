@@ -1,7 +1,15 @@
 {
  "generated_at": "2026-12-11T14:20+01:00",
  "host": "proxmox2",
- "branch": "sync/production-20261211",
+ "branch": "integ/prod-pending-20261211",
+ "pending_cutover": {
+  "deployed_rev": "1e195e955383f49bccefc911be40e147765d6b3f",
+  "runtime_path": "/opt/surebet-server/releases/1e195e955383f49bccefc911be40e147765d6b3f-pending",
+  "archive_sha256": "7034f982edc85948e0452252f2107f7dea0c06eb346d5625f519fa38c6b857bb",
+  "backup": "/opt/surebet-server/backups/pending-deploy-20261211-195622",
+  "rollback": "/opt/surebet-server/backups/pending-deploy-20261211-195622/rollback.sh scanner|inspector",
+  "verified": "Piny oboch bežiacich procesov a kľúčové runtime súbory; všetkých šesť PREMATCH zdrojov v Scanneri. Nový ExecStop overený v izolovanej systemd jednotke."
+ },
  "ownership": {
   "production_runtime_code": "Bežiace jednotky na proxmox2 (efektívny PYTHONPATH/ExecStart v effective.tsv). Repo musí obsahovať tie isté súbory; overenie hashmi nižšie.",
   "instructions_and_docs": "MacBook (AGENTS.md, .omp/skills, docs/, README.md, PRODUCTION_PINS.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .omp/, graphify-out/.",
@@ -44,10 +52,10 @@
   {
    "component": "scanner / arbitráž / matcher",
    "unit": "surebet-server-scanner",
-   "deployed_rev": "352fcb08d35c08c98a738b13da4e2753b7f0816d + hot-patch (publication.py = 31378eb)",
+   "deployed_rev": "1e195e955383f49bccefc911be40e147765d6b3f (pozri pending_cutover)",
    "interpreter": "352fcb08…/venv",
    "source_paths": "surebet/main.py, arbitrage.py, matcher.py, identity.py, scanner_arb_history.py, ingestion/",
-   "sync_status": "identical (5/5 + ingestion)"
+   "sync_status": "Kľúčové runtime súbory porovnané cez /proc/PID/root pri nasadení 1e195e9."
   },
   {
    "component": "Fortuna (natívny HTTP)",
@@ -84,10 +92,10 @@
   {
    "component": "Inspector + API + panel",
    "unit": "surebet-server-inspector",
-   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_ops.py, app.css = 37c8918; publication.py, inspector/{confidence,quality}.py = 31378eb; inspector/{hub,collection_routes}.py, static/app.js = 270824a; inspector/arb_history.py = 429d8de)",
+   "deployed_rev": "1e195e955383f49bccefc911be40e147765d6b3f (pozri pending_cutover)",
    "interpreter": "cf8aed4e…/venv",
    "source_paths": "surebet/inspector/",
-   "sync_status": "identical okrem surebet/inspector/tests.py (repo novší); compare_replay.py a 2 browser smoke testy zámerne neobnovené"
+   "sync_status": "Kľúčové runtime súbory porovnané cez /proc/PID/root pri nasadení 1e195e9."
   },
   {
    "component": "PREMATCH broker (panel bez hesla)",
@@ -122,6 +130,6 @@
    "sync_status": "kópia bez kľúčov"
   }
  ],
- "verification": "Hash porovnanie per komponent (vlastné súbory) proti pracovnému stromu 37c8918: všetky bežiace komponenty identical okrem uvedených výnimiek. Všetky cesty referencované jednotkami existujú; žiadna failed jednotka.",
- "snapshot": "deploy/production/systemd/ + effective.tsv obnoví deploy/production/pull.sh (iba jednotky a drop-iny, odmietne tajomstvá)."
+ "verification": "Pôvodná inventúra porovnávala komponenty s 37c8918. Scanner a Inspector boli neskôr overené pri nasadení opísanom v pending_cutover.",
+ "snapshot": "deploy/production/systemd/ + effective.tsv sú historický snímok pred pending_cutover; obnoví ich deploy/production/pull.sh (iba jednotky a drop-iny, odmietne tajomstvá)."
 }
