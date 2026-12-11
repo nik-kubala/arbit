@@ -198,6 +198,22 @@ assert.ok(w.sent.at(-1).url.startsWith('https://sport.synottip.sk/WebServices/')
 assert.equal(c.state().site, 'synottip');
 assert.ok(fetchExpression('X', {}, SITES.synottip.host).includes('sport\\.synottip\\.sk') && fetchExpression('X', {}).includes('tipkurz\\.etipos\\.sk'));
 
+for (const result of [0, 3, 2, 99]) {
+  const mock = world((ep, body, w) => ep === INIT_API
+    ? {...ok(ep, body), Token: `token-${w.boots.length}`}
+    : result === 0 && w.calls.length === 2 ? ok(ep, body) : {Result: result, Token: 'secret'});
+  mock.d.site = SITES.synottip;
+  const collector = new TiposCollector(mock.d);
+  const rv = await collector.get('GetWebStandardEvents', {CategoryID: 28});
+  assert.equal(rv, result === 0 ? listRv(91) : null);
+  assert.deepEqual(mock.calls.map(x => x.body.Token), result === 0 || result === 3 ? ['token-1', 'token-2'] : ['token-1']);
+  const requests = [...mock.boots, ...mock.calls].sort((a, b) => a.t - b.t);
+  assert.ok(requests.slice(1).every((x, i) => x.t - requests[i].t >= 0.999));
+  assert.equal(collector.blocked(), result === 3 || result === 99);
+  assert.equal(mock.sent.some(x => JSON.stringify(x).includes('secret')), false);
+  if (result === 3 || result === 99) assert.ok(mock.said.some(s => s.includes(`Result=${result}`)));
+}
+
 // ---- stránkovanie SynotTipu (SYNTETICKÉ odpovede: obal aj počty sú vymyslené, schéma je z app.min.js) ----
 const vint = n => { const a = []; do { let b = n & 127; n = Math.floor(n / 128); if (n) b |= 128; a.push(b); } while (n); return Buffer.from(a); };
 const pb = (f, p) => Buffer.isBuffer(p) ? Buffer.concat([vint(f * 8 + 2), vint(p.length), p]) : Buffer.concat([vint(f * 8), vint(p)]);

@@ -478,6 +478,7 @@ export class TiposCollector {
       // vydanie tokenu ani reinicializácia relácie. 'denied' = trvalý zákaz do obnovy operátorom (brána).
       out.settle('invalid');
       this.stat.fail++; this.stat.lastFail = this.d.now();
+      if (this.paged) this.d.say?.(`Synottip: bootstrap denied; Result=${Number.isSafeInteger(j?.Result) ? j.Result : 'unknown'}`);
       await this.restrict(startedAt0, kind, 'denied', 0);
       return null;
     }
@@ -487,21 +488,27 @@ export class TiposCollector {
     this.session = {tok: j.Token, lang: 17};
     return this.session;
   }
-  async get(ep, body, mode = null) {
+  async get(ep, body, mode = null, renewed = false) {
     if (this.blocked()) return null;
     const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
     const t = await this._bootstrap(kind);      // relácia sa vydáva v triede prvej skutočnej požiadavky
     if (!t) return null;
     const out = await this._issue(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, kind, this.pressure(), mode);
-    if (!out || !out.j) return null;
+    if (!out) return null;
     const j = out.j;
-    if (j.Result !== 1 || typeof j.ReturnValue !== 'string' || !j.ReturnValue) {
-      // API odpovedalo, ale kľúč neprijalo. Bez VÝSLOVNÉHO dokumentovaného expiračného kontraktu je to
-      // nepriehľadné odmietnutie prístupu – STOP cez rovnakú terminálnu cestu ako 401/403/429: žiadna
-      // obnova relácie, žiadna nová poverenka. Obnovu povoľuje operátor po overení prístupu.
+    if (this.paged && j?.Result === 2) {
+      out.settle('other');
+      return null;  // Bez payloadu neobnovuj čerstvosť ani úplnosť stránky.
+    }
+    if (j?.Result !== 1 || typeof j.ReturnValue !== 'string' || !j.ReturnValue) {
       out.settle('invalid');
       this.stat.fail++; this.stat.lastFail = this.d.now();
       this.session = null;
+      if (this.paged && !renewed && (j?.Result === 0 || j?.Result === 3)) {
+        this.bootAt = -Infinity;  // Jedna obnova existujúcej relácie; _issue stále drží pacing a STOP.
+        return this.get(ep, body, mode, true);
+      }
+      if (this.paged) this.d.say?.(`Synottip: API envelope denied; Result=${Number.isSafeInteger(j?.Result) ? j.Result : 'unknown'}`);
       await this.restrict(this.d.now(), kind, 'denied', 0);
       return null;
     }
