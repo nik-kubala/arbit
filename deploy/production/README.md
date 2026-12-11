@@ -37,8 +37,8 @@ prehliadač (loopback, SSH tunel)
 - Žiadne heslo ani token v prehliadači, cookies, localStorage ani URL. `collection-operators.json` sa už nepoužíva.
 - Štart vyžaduje aktívny a schválený guard; zdroje so STOP/ACCESS-STOP/denied sa nespustia („Spustiť dostupné zdroje“ ich preskočí).
 - Riadok zdroja ukazuje jednotku, beží/nebeží, pauzu operátorom, ingestion (Inspector `/api/ops`), čas posledného
-  potvrdenia trhu (`market_confirmed_at` – jediný dôkaz čerstvých kurzov), čas dávky u producenta (`collected_at`)
-  a jej príjem Inspectorom (`last_batch`), generáciu brány a grant (Niké/Stake: CAS claim aktuálnej generácie) a obmedzenie s druhom:
+  potvrdenia trhu (`market_confirmed_at` – jediný dôkaz čerstvých kurzov) oddelene od príjmu dávky Inspectorom
+  (`last_batch`), generáciu brány a grant (Niké/Stake: CAS claim aktuálnej generácie) a obmedzenie s druhom:
   upstream odmietnutie, dočasná pauza zberača, zastaraný miestny záznam automatu, centrálny zákaz.
 - **Obnova…** zobrazí incident, príčinu, review a čo obnovu blokuje. „Pokus o obnovu…“ (`recover`) je povolený len keď:
   stav je odmietnutie brány (`denied`/`auth_required`/`rate_limited`/`challenge`) alebo natívny `access_stop`;

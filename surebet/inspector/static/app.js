@@ -694,7 +694,7 @@ function collHtml(d) {
       const verify = rec && rec.verification ? `<div>${OPS_VERIFY[rec.verification] || esc(rec.verification)}</div>` : "";
       return `<tr><td><b>${esc(s.bookmaker || OPS_BOOK[src] || src)}</b><div class="dim mono">${esc(src)}${s.generation != null ? ` · generation ${esc(s.generation)}` : ""}${s.grant === true ? " · grant ok" : s.grant === false ? ' · <span class="warn">bez grantu</span>' : ""}</div></td>`
         + `<td><span class="mono dim">${esc(s.unit_state || "")}</span><div>${run} ${en}${s.paused ? ` <span class="tag warn">pauza operátorom</span>` : ""}</div></td>`
-        + `<td>${h.ingesting && !(rec && rec.verification === "pending") ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${verify}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div>kurz potvrdený ${opsAgo(h.market_confirmed_at)}</div><div class="dim">dávka zozbieraná ${opsAgo(h.collected_at)} · prijatá ${opsAgo(h.last_batch ?? h.last_at)}</div></td>`
+        + `<td>${h.ingesting && !(rec && rec.verification === "pending") ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${verify}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div>kurz potvrdený ${opsAgo(h.market_confirmed_at)}</div><div class="dim">dávka prijatá ${opsAgo(h.last_batch ?? h.last_at)}</div></td>`
         + `<td>${restr}</td>`
         + `<td><span class="ops-glob">${acts.join("") || '<span class="dim">–</span>'}</span>${review}</td></tr>`;
     }).join("");

@@ -32,8 +32,8 @@ def run():
             threading.Thread(target=serve, daemon=True).start()
             routes = RouteRegistry()
             modes = {"TipsportSK/prematch": {"ingesting": False},
-                     "TipsportSK/prematch-cdp": {"ingesting": True, "state": "ok", "last_batch": 5.0,
-                                                 "collected_at": 4.8, "market_confirmed_at": 3.0}}
+                    "TipsportSK/prematch-cdp": {"ingesting": True, "state": "ok", "last_batch": 5.0,
+                                                "market_confirmed_at": 3.0}}
             register_collection_routes(routes, str(path), lambda: {"modes": modes})
             with make_server(None, None, port=0, routes=routes) as http:
                 threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -61,7 +61,7 @@ def run():
                     tipsport = status["sources"]["tipsport"]
                     assert code == 200 and tipsport["running"] is True, status
                     assert tipsport["health"] == {"ingesting": True, "state": "ok", "last_batch": 5.0,
-                                                  "collected_at": 4.8, "market_confirmed_at": 3.0}, tipsport
+                                                  "market_confirmed_at": 3.0}, tipsport
                     # dávka prijatá po obnove (5.0 > 4.0), ale kurzy v nej potvrdené pred obnovou -> nie je dôkaz
                     assert tipsport["recovery"]["verification"] == "pending", tipsport
                     modes["TipsportSK/prematch-cdp"]["market_confirmed_at"] = 4.5

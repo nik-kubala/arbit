@@ -999,7 +999,6 @@ class Hub:
                                   (*quality.BAND_KEYS, "expired", "unknown"), 0) | dict(market_age),
                               "ingesting": bool(st.available and total["priced"]), "eligible": total["eligible"],
                               "last_batch": ln.last_at.get(source),
-                              "collected_at": v.batch_at or None,
                               "market_confirmed_at": confirmed}
                 per_src[key] = {k: modes[key][k] for k in (
                     "bookmaker", "source", "last_batch", "fixtures", "markets", "selections")}

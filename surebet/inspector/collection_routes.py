@@ -41,9 +41,9 @@ def register_collection_routes(routes, path: str, ops_view) -> None:
                 # Tipsport PREMATCH ingestuje cez CDP režim "prematch-cdp", ostatné cez "prematch".
                 found = [modes.get(f'{row["bookmaker"]}/{mode}', {}) for mode in ("prematch", "prematch-cdp")]
                 m = next((x for x in found if x.get("ingesting")), found[0])
-                # last_batch = príjem dávky Inspectorom, collected_at = čas dávky u producenta,
+                # last_batch = príjem dávky Inspectorom (nie čerstvosť kurzov),
                 # market_confirmed_at = najnovšie potvrdenie ponúkaného trhu (jediný dôkaz čerstvých kurzov)
-                row["health"] = {k: m[k] for k in ("ingesting", "state", "last_batch", "collected_at",
+                row["health"] = {k: m[k] for k in ("ingesting", "state", "last_batch",
                                                    "market_confirmed_at", "age", "prematch", "eligible") if k in m}
                 if row["running"] is None and m.get("ingesting") is True:
                     row["running"] = True
