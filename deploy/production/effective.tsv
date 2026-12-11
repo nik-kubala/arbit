@@ -4,12 +4,12 @@ surebet-ro-export.timer	active
 surebet-ro-nft.service	active		/usr/sbin/nft
 surebet-ro-proxy.service	inactive		/usr/local/lib/surebet-ro/ro-proxy
 surebet-ro-sshd.service	active		/usr/sbin/sshd
-surebet-server-automat@prematch.service	active	/opt/surebet-server/releases/97023a901356d18e7e943c6242cf7ac9a5ab6f38	/opt/surebet-server/node/current/bin/node
+surebet-server-automat@prematch.service	active	/opt/surebet-server/releases/97023a90-synottip-env-07c8cdd	/opt/surebet-server/node/current/bin/node
 surebet-server-bet365-receiver.service	inactive	/opt/surebet-server/current	/opt/surebet-server/current/venv/bin/python
 surebet-server-browser@prematch.service	active		/opt/surebet-server/releases/95ab32cbb80e4e863b628a7d0f0277a0e780f1fc/deploy/bin/surebet-browser
 surebet-server-browser@tipsport-live.service	inactive		/opt/surebet-server/current/deploy/bin/surebet-browser
 surebet-server-collection-guard.service	active	/opt/surebet-server/releases/d92c2319832380c4dddc34cca5c19be5692f28ba	/opt/surebet-server/releases/d92c2319832380c4dddc34cca5c19be5692f28ba/venv/bin/python
-surebet-server-collection-ops.service	active	/opt/surebet-server/releases/2ed94aa5102342905ac3a1a01e82da5e21d551fb-collection-ops	/opt/surebet-server/releases/2ed94aa5102342905ac3a1a01e82da5e21d551fb-collection-ops/venv/bin/python
+surebet-server-collection-ops.service	active	/opt/surebet-server/releases/15a429a-collection-ops	/opt/surebet-server/releases/15a429a-collection-ops/venv/bin/python
 surebet-server-collection-ops.socket	active		
 surebet-server-fortuna.service	active	/opt/surebet-server/releases/c476e06f6cb9f419b7d6d2696f2ee08b2aeecace	/opt/surebet-server/releases/65d0a4efc8ed3d271658fb628ca4c63da0af551d/venv/bin/python
 surebet-server-gateway.service	active	/opt/surebet-server/releases/5c504a2b0026-synottip-mc	/opt/surebet-server/releases/290a769d4dabc050ca2e9458404cef578f5d0f26/venv/bin/python

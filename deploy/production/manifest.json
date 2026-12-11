@@ -68,7 +68,7 @@
   {
    "component": "PREMATCH automat (Node/CDP)",
    "unit": "surebet-server-automat@prematch",
-   "deployed_rev": "97023a901356d18e7e943c6242cf7ac9a5ab6f38 (WorkingDirectory tools/bet365-cdp)",
+   "deployed_rev": "97023a901356d18e7e943c6242cf7ac9a5ab6f38 + tipos.mjs z 07c8cdd (release 97023a90-synottip-env-07c8cdd, drop-in zzzzzzzzzzzzzzzzzzzzzzz-synottip-envelope.conf; WorkingDirectory tools/bet365-cdp)",
    "interpreter": "node/current",
    "source_paths": "tools/bet365-cdp/",
    "sync_status": "identical (72/72)"
@@ -84,7 +84,7 @@
   {
    "component": "Inspector + API + panel",
    "unit": "surebet-server-inspector",
-   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_routes.py, collection_ops.py, app.js, app.css = 37c8918)",
+   "deployed_rev": "cf8aed4e02483979dd0161990050a87bc5f8b88c + hot-patch (collection_ops.py, app.css = 37c8918; collection_routes.py = 15a429a; app.js = dfc0b27)",
    "interpreter": "cf8aed4e…/venv",
    "source_paths": "surebet/inspector/",
    "sync_status": "identical okrem surebet/inspector/tests.py (repo novší); compare_replay.py a 2 browser smoke testy zámerne neobnovené"
@@ -92,7 +92,7 @@
   {
    "component": "PREMATCH broker (panel bez hesla)",
    "unit": "surebet-server-collection-ops.socket/.service",
-   "deployed_rev": "2ed94aa5102342905ac3a1a01e82da5e21d551fb-collection-ops (drop-in 50-release.conf)",
+   "deployed_rev": "15a429a-collection-ops (collection_ops.py + deploy/bin/surebetctl z 15a429a; drop-in 50-release.conf)",
    "interpreter": "cf8aed4e…/venv (symlink)",
    "source_paths": "surebet/server/collection_ops.py, deploy/systemd/surebet-server-collection-ops.*",
    "sync_status": "identical"
