@@ -36,6 +36,7 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
 # Jediné cesty, ktoré sa smú preposlať na produkčný Inspector (čisté GET bez vedľajších účinkov).
 UPSTREAM_GET = ("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/quality/history", "/api/bandwidth")
 LIVE_GET = frozenset(("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/arb/history?limit=20",
+                      "/api/arb/pending",
                       "/api/review/queue",
                       *(f"/api/tree?bk={b}" for b in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK")),
                       *(f"/api/quality/history?minutes={n}" for n in (15, 60, 360, 1440)),

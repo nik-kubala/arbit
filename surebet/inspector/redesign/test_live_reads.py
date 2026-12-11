@@ -63,6 +63,21 @@ class LiveBoundary(unittest.TestCase):
                 finally:
                     c.close()
         self.assertEqual(seen, ['/api/books', '/api/ops'])
+        for method, path, status in (
+                ("GET", "/api/arb/pending", 200),
+                ("GET", "/api/arb/pending?live=1", 403),
+                ("POST", "/api/arb/pending", 403)):
+            with self.subTest(path=path, method=method):
+                c = http.client.HTTPConnection("127.0.0.1", preview.server_port, timeout=2)
+                try:
+                    c.request(method, path, body=b"{}" if method == "POST" else None)
+                    response = c.getresponse()
+                    self.assertEqual(response.status, status)
+                    response.read()
+                finally:
+                    c.close()
+        self.assertEqual(seen[2:], ["/api/arb/pending"])
+        seen[2:] = []
         for path, status in [("browse?cursor=gone", 410), ("browse", 413), ("group?stable=1&group_key=abc", 200),
                              (continuation, 503), ("group?cursor=bad&group_key=abc", 403),
                              ("episode?id=1&limit=200", 200), ("recent?limit=1001", 403),

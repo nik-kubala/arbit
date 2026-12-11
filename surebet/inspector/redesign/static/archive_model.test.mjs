@@ -17,7 +17,7 @@ import {
     min_profit: "2.5", max_profit: "10", state: "ended", sort: "newest", limit: "50",
   });
   assert.equal(browseParams({ ...DEFAULT_FILTERS, minProfit: "abc" }).min_profit, undefined);
-  assert.equal(browseParams(DEFAULT_FILTERS).state, "all");
+  assert.equal(new URL(browseUrl(DEFAULT_FILTERS), "http://localhost").searchParams.get("state"), "ended");
   assert.equal(browseParams(DEFAULT_FILTERS).sports, undefined);
 }
 

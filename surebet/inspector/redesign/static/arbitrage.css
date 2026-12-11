@@ -7,6 +7,12 @@
 .arb-detail > .empty { margin: auto; }
 .det-pad { padding: 18px; }
 .skeleton-list.tall .skeleton { height: 160px; }
+.arb-current { display: flex; flex-direction: column; gap: inherit; }
+.arb-candidates { border-top: 1px solid var(--border); }
+.arb-candidates h2 { margin: 12px 4px; font-size: 1rem; }
+.arb-candidates .candidate-note { margin: 0 4px 12px; }
+.arb-row.ref-row.candidate-row { background: var(--surface); border: 1px dashed var(--border-strong); cursor: default; }
+.candidate-row .row-badge { color: var(--warning); }
 .empty-act { display: flex; justify-content: center; margin-top: -24px; padding-bottom: 24px; }
 .small { font-size: 12px; }
 

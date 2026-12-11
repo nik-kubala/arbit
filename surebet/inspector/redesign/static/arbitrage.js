@@ -1,13 +1,13 @@
 // Arbitráž: vľavo filtre + zoznam, vpravo detail vybranej príležitosti (vklady, zostatky, Kurzy inde, Detaily).
 // Nikdy nesadzuje: „Pridať do BetTrackera“ iba založí evidenčný záznam (POST /api/app/bets).
-import { h, api, ApiError, shared, fmt, isNum, ico, btn, referenceBookBadge as bookBadge, bookInfo, sportInfo, emptyState, skeleton, toast, openModal, render, clear } from "./core.js";
+import { h, api, ApiError, shared, fmt, isNum, ico, btn, referenceBookBadge as bookBadge, bookKey, bookInfo, sportInfo, emptyState, skeleton, toast, openModal, render, clear } from "./core.js";
 import { rowCells, rowBadge } from "./row_ui.js";
 import { suggest, linkedStakes, evaluate, supports, toCents, fromCents, validPrices, TIER_LABEL } from "./optimizer.js";
 import {
   SORTS, START_OPTIONS, DEFAULT_FILTERS, applyFilters, sortRows, pickInitial, sportCounts, marketTitle, warnings, minSimilarity,
   duration, parseEur, eurText,
 } from "./arbitrage_model.js";
-import { readCurrent } from "./current_model.js";
+import { readCurrent, selectionLabel } from "./current_model.js";
 
 const FILTER_KEY = "sb.arb.filters.v1";
 const BUDGET_KEY = "sb.arb.budget.v1";
@@ -22,6 +22,7 @@ const rid = () => (crypto.randomUUID ? crypto.randomUUID() : `r${Date.now()}${Ma
 export function mount(root, ctx) {
   const mode = ctx.shared.get().meta?.mode;
   const mock = mode === "mock";
+  const withCandidates = mode === "production" || mode === "upstream";
   const writable = mock || mode === "tracker" || mode === "production";
   const pendingKey = PENDING_PREFIX + mode;
   let pending = null;
@@ -34,6 +35,7 @@ export function mount(root, ctx) {
   const episodeOf = (r) => `${r.key}:${r.first_seen}`;
   const S = {
     rows: [], envelope: null, currentState: null, now: Date.now() / 1000, loading: true, error: null,
+    candidates: [], candidatesState: "loading",
     filters: loadJson(FILTER_KEY, DEFAULT_FILTERS),
     selected: null,          // kľúč vybranej príležitosti
     picked: false,           // používateľ vybral ručne → automatika už nemení výber
@@ -44,12 +46,16 @@ export function mount(root, ctx) {
     tracked: new Set(),      // kľúče už evidované v BetTrackeri
     busy: false,
   };
-  let alive = true, timer = null, expiryTimer = null, fetching = false;
+  let alive = true, timer = null, expiryTimer = null, fetching = false, fetchingCandidates = false;
   const balances = () => shared.get().balances || {};
   const avail = (book) => balances()[book]?.available_eur;
 
   // ------------------------------------------------------------------------------------------ kostra
-  const listEl = h("div", { class: "arb-list", role: "listbox", "aria-label": "Zoznam príležitostí" });
+  const listEl = h("div", { class: "arb-list" });
+  const currentEl = h("div", { class: "arb-current", role: "listbox", "aria-label": "Zoznam príležitostí" });
+  const candidatesEl = h("section", { class: "arb-candidates", "aria-labelledby": "arb-candidates-title" });
+  listEl.append(currentEl);
+  if (withCandidates) listEl.append(candidatesEl);
   const filtersEl = h("div", { class: "arb-filters" });
   const publicationEl = h("p", { class: "arb-publication muted small", hidden: true });
   const detailEl = h("section", { class: "arb-detail card", "aria-label": "Detail príležitosti" });
@@ -142,6 +148,32 @@ export function mount(root, ctx) {
     if (alive) repaint(initial);
   }
 
+  async function loadCandidates() {
+    if (!withCandidates || fetchingCandidates) return;
+    fetchingCandidates = true;
+    try {
+      const { pending, now } = await api.get("/api/arb/pending");
+      if (!alive) return;
+      if (!Array.isArray(pending) || !isNum(now)) throw new Error("invalid pending response");
+      // Iba údaje na zobrazenie; príznaky publikácie, akcie ani URL sa sem neprenášajú.
+      S.candidates = pending.flatMap((r) => {
+        if (r?.live !== false || r.event?.live === true || !r.event?.sport || !Array.isArray(r.legs)) return [];
+        const legs = r.legs.map((l) => ({
+          book: bookKey(l?.bookmaker), selection_name: selectionLabel(l?.outcome, r.market), price: l?.price,
+          quote_age_sec: isNum(l?.confirmed_at) ? Math.max(0, now - l.confirmed_at) : null,
+        }));
+        if (legs.length < 2 || legs.some((l) => !l.book || !isNum(l.price) || l.price <= 1)) return [];
+        return [{ key: r.key, event: r.event, legs, profit: r.profit, active_since: r.since, market: r.market, label: r.label }];
+      });
+      S.candidatesState = "available";
+    } catch {
+      if (!alive) return;
+      S.candidates = [];
+      S.candidatesState = "unavailable";
+    } finally { fetchingCandidates = false; }
+    if (alive) { paintFilters(false); paintCandidates(); }
+  }
+
   async function loadMoney() {
     if (!writable) return;
     try {
@@ -196,7 +228,7 @@ export function mount(root, ctx) {
         b.style.setProperty("--bk-accent", bookInfo(k).accent);
         return b;
       }));
-    const counts = sportCounts(S.rows);
+    const counts = sportCounts([...S.rows, ...S.candidates]);
     const sports = h("div", { class: "flt-sports", role: "group", "aria-label": "Športy" },
       h("button", { class: `chip ${f.sports.length ? "" : "on"}`, type: "button", onclick: () => { f.sports = []; refilter(); } }, "Všetky"),
       counts.map(([sp, n]) => {
@@ -262,23 +294,39 @@ export function mount(root, ctx) {
 
   function paintList() {
     const top = listEl.scrollTop;
-    if (S.loading) return render(listEl, skeleton(6));
+    paintCandidates();
+    if (S.loading) return render(currentEl, skeleton(6));
     if (S.error && !S.rows.length) {
-      return render(listEl, emptyState("Nepodarilo sa načítať príležitosti", S.error instanceof ApiError ? (S.error.body?.message || `Chyba servera (${S.error.status})`) : "Server neodpovedá.", "warn"),
+      return render(currentEl, emptyState("Nepodarilo sa načítať príležitosti", S.error instanceof ApiError ? (S.error.body?.message || `Chyba servera (${S.error.status})`) : "Server neodpovedá.", "warn"),
         h("div", { class: "empty-act" }, btn("Skúsiť znova", { icon: "refresh", onClick: () => { S.loading = true; paintList(); loadArb(); } })));
     }
     if (!mock && S.currentState === "unavailable") {
-      return render(listEl, emptyState("Aktuálne údaje nie sú dostupné", "Platnosť údajov uplynula alebo Scanner neposlal použiteľnú snímku. Zoznam sa obnovuje sám.", "warn"));
+      return render(currentEl, emptyState("Aktuálne údaje nie sú dostupné", "Platnosť údajov uplynula alebo Scanner neposlal použiteľnú snímku. Zoznam sa obnovuje sám.", "warn"));
     }
     const vis = visible();
-    if (!S.rows.length) return render(listEl, emptyState("Zatiaľ žiadne príležitosti", "Scanner práve nenašiel žiadnu overenú arbitráž. Zoznam sa obnovuje sám.", "search"));
+    if (!S.rows.length) return render(currentEl, emptyState("Zatiaľ žiadne príležitosti", "Scanner práve nenašiel žiadnu overenú arbitráž. Zoznam sa obnovuje sám.", "search"));
     if (!vis.length) {
-      return render(listEl, emptyState("Filtre nezodpovedajú žiadnej príležitosti", `V ponuke je ${S.rows.length} príležitostí, ale žiadna nevyhovuje zvoleným filtrom.`, "filter"),
+      return render(currentEl, emptyState("Filtre nezodpovedajú žiadnej príležitosti", `V ponuke je ${S.rows.length} príležitostí, ale žiadna nevyhovuje zvoleným filtrom.`, "filter"),
         h("div", { class: "empty-act" }, btn("Zrušiť filtre", { icon: "x", onClick: () => { S.filters = { ...DEFAULT_FILTERS }; refilter(); } })));
     }
-    render(listEl, vis.map(rowEl));
+    render(currentEl, vis.map(rowEl));
     listEl.scrollTop = top;
     updateCount();
+  }
+
+  function paintCandidates() {
+    if (!withCandidates) return;
+    const rows = sortRows(applyFilters(S.candidates, S.filters, S.now), S.filters.sort, S.now);
+    const status = S.candidatesState;
+    const note = status === "loading" ? "Načítavam kandidátov…" : status === "unavailable" ? "Údaje o kandidátoch nie sú dostupné."
+      : S.candidates.length ? "Žiadny kandidát nevyhovuje filtrom." : "Žiadni čakajúci kandidáti.";
+    render(candidatesEl,
+      h("h2", { id: "arb-candidates-title" }, `Čaká na overenie Inspectorom${status === "available" ? ` (${rows.length})` : ""}`),
+      rows.length ? rows.map((r) => h("article", { class: "arb-row ref-row candidate-row" },
+        rowCells(r, { now: S.now, ageText: fmt.age(duration(r, S.now)), ageTitle: "Čas od nájdenia kandidáta",
+          badges: [rowBadge("Neoverené", "warn")], market: marketTitle(r),
+          roiCls: "prelim", roiTitle: "Predbežné ROI – nejde o zaručený zisk" })))
+        : h("p", { class: "muted small candidate-note" }, note));
   }
 
   // ------------------------------------------------------------------------------------------ vklady a výpočet
@@ -753,11 +801,13 @@ export function mount(root, ctx) {
   paintDetail();
   paintPending();
   loadArb(true);
+  loadCandidates();
   loadMoney();
-  const onVisible = () => { if (!document.hidden) { onClock(); loadArb(); } };
+  const refresh = () => { loadArb(); loadCandidates(); };
+  const onVisible = () => { if (!document.hidden) { onClock(); refresh(); } };
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("focus", onClock);
-  timer = setInterval(() => { if (!document.hidden) loadArb(); }, POLL_MS);
+  timer = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
 
   return {
     unmount() {

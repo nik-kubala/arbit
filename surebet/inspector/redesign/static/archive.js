@@ -24,7 +24,7 @@ export function mountArchive(root) {
   };
   let alive = true;
   const isDefault = (f) => !f.sports.length && !f.excludeBooks.length && !f.minProfit && !f.maxProfit
-    && f.state === "all" && f.sort === "roi";
+    && f.state === DEFAULT_FILTERS.state && f.sort === DEFAULT_FILTERS.sort;
   const resetFilters = () => {
     S.filters = { ...DEFAULT_FILTERS, sports: [], excludeBooks: [] };
   };
@@ -133,7 +133,7 @@ export function mountArchive(root) {
     clear(footEl);
     footEl.append(
       isDefault(S.filters)
-        ? h("span", { class: "muted small" }, "Bez filtrov — celá história.")
+        ? h("span", { class: "muted small" }, "Predvolene: skupiny bez aktívnej epizódy.")
         : btn("Zrušiť filtre", { icon: "x", cls: "ghost sm", onClick: () => { resetFilters(); paintFilters(); loadFirst(); } }),
       h("span", { class: "spacer" }),
       h("span", { class: "muted small" }, S.mode === "recent" ? "Filter platí len pre skupiny." : ""));
@@ -573,9 +573,11 @@ export function mountArchive(root) {
       return;
     }
     if (!S.rows.length && !S.loading) {
-      listEl.append(emptyState("Žiadne skupiny nevyhovujú filtrom",
-        "Rozšírte filtre (ROI, šport, stav) alebo ich zrušte.", "search"));
-      if (!isDefault(S.filters)) {
+      const defaults = isDefault(S.filters);
+      listEl.append(defaults
+        ? emptyState("Žiadne skupiny bez aktívnej epizódy", "Pre celú históriu vyberte v poli Stav možnosť Všetky stavy.", "search")
+        : emptyState("Žiadne skupiny nevyhovujú filtrom", "Rozšírte filtre (ROI, šport, stav) alebo ich zrušte.", "search"));
+      if (!defaults) {
         listEl.append(h("div", { class: "ax-foot" },
           btn("Zrušiť filtre", { icon: "x", onClick: () => { resetFilters(); paintFilters(); loadFirst(); } })));
       }

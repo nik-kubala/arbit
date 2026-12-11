@@ -13,7 +13,7 @@ export const SORTS = [
 export const STATES = [
   ["all", "Všetky stavy"],
   ["active", "Otvorené epizódy"],
-  ["ended", "Ukončené"],
+  ["ended", "Ukončené (bez aktívnej)"],
 ];
 
 export const LIMITS = [20, 50, 100];
@@ -35,7 +35,7 @@ export const DEFAULT_FILTERS = {
   excludeBooks: [],  // core kľúče stávkoviek na vylúčenie
   minProfit: "",     // text ROI % (rozlišuje bodku/čiarku pred odoslaním)
   maxProfit: "",
-  state: "all",
+  state: "ended",    // /browse: skupina bez aktívnej epizódy, vrátane prerušených
   sort: "roi",
   limit: 20,
 };

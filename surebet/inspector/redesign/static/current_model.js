@@ -18,7 +18,7 @@ const BOOK_ALIASES = {
 const bookKey = (name) => BOOK_ALIASES[String(name ?? "").toLowerCase().replace(/[^a-z]/g, "")] || null;
 const TEAM_MARKET = /^(?:.*_)?(?:h2h|btts|dnb|dc|eh)(?:_.+)?$/;
 const OUTCOME_FALLBACK = "Pôvodný výber neuvedený";
-const selectionLabel = (outcome, canonicalMarket) => {
+export const selectionLabel = (outcome, canonicalMarket) => {
   if (!isStr(outcome)) return null;
   if (canonicalMarket === "btts") return outcome === "yes" ? "Áno" : outcome === "no" ? "Nie" : outcome;
   if (outcome === "home") return "Domáci";
