@@ -351,9 +351,6 @@ def test_queue_restart():
         archive.close()
 
 
-if __name__=='__main__':
-    run()
-
 
 def test_graceful_shutdown_interrupts_only_own_run():
     """Riadny quiesce uzavrie čakajúce epizódy vlastného behu ako interrupted; novší beh
@@ -375,7 +372,7 @@ def test_graceful_shutdown_interrupts_only_own_run():
         ra.detected(False, [], [_arc_sb(ev)], 100.)
         ra.decided(False, [], [], 101.)                       # čaká na overenie → aktívna
         assert rows()['run-a'][0] == 'active'
-        old.drain = lambda *a: False                           # nedokázaný drain
+        # Bez predchádzajúceho úspešného drainu nesmie interrupt ani sám drainovať.
         try:
             old.interrupt_run(_SHUTDOWN_REASON)
         except RuntimeError:
@@ -383,12 +380,12 @@ def test_graceful_shutdown_interrupts_only_own_run():
         else:
             raise AssertionError('bez dokázaného drainu sa nesmie prerušiť')
         assert rows()['run-a'][0] == 'active'
-        del old.drain
         new = HistorySink(db, str(Path(d)/'b.db'), 'run-b'); rb = ScannerHistory(new)
         rb.detected(False, [], [_arc_sb(ev)], 200.)
         rb.decided(False, [], [], 201.)                       # štartová recovery run-b prerušila run-a
         assert rows()['run-a'][0] == 'interrupted'
         assert rows()['run-b'][0] == 'active'
+        assert old.drain() is True and new.drain() is True
         old.interrupt_run(_SHUTDOWN_REASON)                    # starý proces končí neskôr: novší beh nedotknutý
         assert rows()['run-b'][0] == 'active'
         new.interrupt_run(_SHUTDOWN_REASON)
@@ -397,3 +394,7 @@ def test_graceful_shutdown_interrupts_only_own_run():
         new.interrupt_run(_SHUTDOWN_REASON)                    # idempotentné
         assert ntrans() == before and len(rows()) == 2
         old.close(); new.close()
+
+
+if __name__ == '__main__':
+    run()

@@ -227,7 +227,8 @@ class HistorySink:
         """Shutdown: aktívne epizódy tohto behu → interrupted. Len po dokázanom draine:
         dávka čakajúca v RAM/spoole by po replayi prerušený výskyt znovu oživila."""
         with self._lock:
-            if self.drain() is not True:
+            if (self._closed or self._forced_close or self._proof_invalidated
+                    or self._drained_through != self._proof_locked() or not self._proven_empty_locked()):
                 raise RuntimeError("interrupt_run: história nie je dokázane drainovaná")
             if not self._history_reserve_ok():
                 raise OSError("disk_paused: prerušenie behu odložené, kým je disk pod rezervou")

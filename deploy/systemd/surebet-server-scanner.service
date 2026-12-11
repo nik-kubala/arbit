@@ -23,15 +23,13 @@ EnvironmentFile=-/etc/surebet-server/scanner-sources.env
 EnvironmentFile=-/etc/surebet-server/odds-export.env
 WorkingDirectory=/var/lib/surebet-server/scanner
 ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.main
-# Riadne zastavenie: quiesce cez control socket (dobeh skenu, dokázaný drain histórie, aktívne
-# epizódy VLASTNÉHO behu → interrupted), potom KillSignal. Chýbajúci/starý socket alebo
-# MAINPID (proces už skončil) = preskočiť; '-' = zlyhanie nikdy nezablokuje stop.
-# Pád/SIGKILL ExecStop nespasí: epizódy uzavrie štartová recovery ďalšieho behu.
+# Riadny stop: quiesce a drain histórie pred SIGINT. Chýbajúci PID/socket sa preskočí;
+# odmietnutý handshake je v journale a stop pokračuje. Pád rieši zotavenie po štarte.
 Environment=SUREBET_CONTROL_SOCKET=/run/surebet-server/scanner/control.sock
 RuntimeDirectory=surebet-server/scanner
 RuntimeDirectoryMode=0700
 # 80 s: produkčný sken trvá ~35–40 s a quiesce čaká na jeho dobeh + drain histórie.
-ExecStop=-/bin/sh -c '[ -n "$$MAINPID" ] && [ -S "$$SUREBET_CONTROL_SOCKET" ] || exit 0; exec /opt/surebet-server/current/venv/bin/python -m surebet.scanner_control --target-pid="$$MAINPID" 80'
+ExecStop=-/bin/sh -c '[ -n "$$MAINPID" ] && [ "$$MAINPID" != 0 ] && [ -S "$$SUREBET_CONTROL_SOCKET" ] || exit 0; exec /usr/bin/timeout --kill-after=2s 90s /opt/surebet-server/current/venv/bin/python -m surebet.scanner_control --target-pid="$$MAINPID" 80'
 Restart=on-failure
 RestartSec=15s
 KillSignal=SIGINT

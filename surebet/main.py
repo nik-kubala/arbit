@@ -517,7 +517,10 @@ def _quiesce_and_drain(timeout):
     drained = drain_history(deadline)
     if drained is True:
         try:   # riadne zastavenie: aktívne (aj čakajúce) epizódy tohto behu → interrupted
-            interrupt_run_history()
+            if time.monotonic() >= deadline or interrupt_run_history() is not True:
+                return False, "interrupt_failed", extra
+            if time.monotonic() >= deadline:
+                return False, "interrupt_timeout", extra
         except Exception as exc:
             log.exception("HISTÓRIA: prerušenie aktívnych epizód pri quiesce zlyhalo")
             return False, "interrupt_failed", {**extra, "error": str(exc)}
