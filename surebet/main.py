@@ -23,7 +23,8 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
-from .scanner_arb_history import begin_quiesce, detected, decided, drain_history, quiesced, scan_admissible
+from .scanner_arb_history import (begin_quiesce, detected, decided, drain_history, interrupt_run_history, quiesced,
+                                  scan_admissible)
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
 from .match_store import evidence_snapshot, note_candidate
 from .publication import delivery_id, native_fields, validate_current
@@ -515,6 +516,11 @@ def _quiesce_and_drain(timeout):
     extra["live_alive"] = live_thread.is_alive() if live_thread is not None else False
     drained = drain_history(deadline)
     if drained is True:
+        try:   # riadne zastavenie: aktívne (aj čakajúce) epizódy tohto behu → interrupted
+            interrupt_run_history()
+        except Exception as exc:
+            log.exception("HISTÓRIA: prerušenie aktívnych epizód pri quiesce zlyhalo")
+            return False, "interrupt_failed", {**extra, "error": str(exc)}
         return True, None, extra
     return False, ("history_unconfigured" if drained is None else "drain_failed"), extra
 

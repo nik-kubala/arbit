@@ -223,6 +223,16 @@ class HistorySink:
             self._proof_invalidated = False
             return True
 
+    def interrupt_run(self, reason):
+        """Shutdown: aktívne epizódy tohto behu → interrupted. Len po dokázanom draine:
+        dávka čakajúca v RAM/spoole by po replayi prerušený výskyt znovu oživila."""
+        with self._lock:
+            if self.drain() is not True:
+                raise RuntimeError("interrupt_run: história nie je dokázane drainovaná")
+            if not self._history_reserve_ok():
+                raise OSError("disk_paused: prerušenie behu odložené, kým je disk pod rezervou")
+            self._ensure_db_locked().interrupt_run(self.run, reason)
+
     def health(self):
         """Read-only: žiadne init, žiadne zápisy. Spool stav je trojhodnotový:
         0 = dokázane prázdny (súbor neexistuje alebo queue hlási 0), >0 = backlog,
@@ -772,6 +782,24 @@ def drain_history(deadline=None):
     with inst.lock:
         drain = getattr(inst.history, 'drain', None)
         return drain(deadline) if drain is not None else None
+
+def interrupt_run_history():
+    """Riadne zastavenie: po dokázanom draine (drain_history() is True) uzavrie aktívne
+    epizódy TOHTO behu ako interrupted. Iné behy nedotknuté, opakovanie je no-op.
+    None bez nakonfigurovanej histórie; chyba úložiska = výnimka (volajúci retry-uje)."""
+    inst = _recorder()
+    if inst is None:
+        return None
+    with inst.lock:
+        finish = getattr(inst.history, 'interrupt_run', None)
+        if finish is None:
+            return None
+        finish(_SHUTDOWN_REASON)
+        return True
+
+
+_SHUTDOWN_REASON = "Scanner bol riadne zastavený počas aktívneho výskytu"
+
 
 
 def detected(live, confirmed, provisional):

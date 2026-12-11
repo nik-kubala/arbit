@@ -69,6 +69,7 @@ def run():
     test_detected_dedup_identity_settlement()
     test_fallback_keys_and_defaults()
     test_run_inheritance_and_wrapper_failsafe()
+    test_graceful_shutdown_interrupts_only_own_run()
 
 
 def _arc_sb(ev, *, key='k', profit=5., verified=False, settlement='unverified', price=2.1, trace=True):
@@ -352,3 +353,47 @@ def test_queue_restart():
 
 if __name__=='__main__':
     run()
+
+
+def test_graceful_shutdown_interrupts_only_own_run():
+    """Riadny quiesce uzavrie čakajúce epizódy vlastného behu ako interrupted; novší beh
+    nechá aktívny, opakovanie je no-op a bez dokázaného drainu sa nič neprepíše."""
+    import sqlite3
+    from .scanner_arb_history import ScannerHistory, HistorySink, _SHUTDOWN_REASON
+    from .models import Event
+    ev = Event('f:1', 'soccer', 'L', 'A', 'B', datetime.now(timezone.utc))
+    with tempfile.TemporaryDirectory() as d:
+        db = str(Path(d)/'h.db')
+        def rows():
+            with sqlite3.connect(db) as con:
+                return {r: (s, e, why) for r, s, e, why in con.execute(
+                    "select run, state, ended, reason from episodes")}
+        def ntrans():
+            with sqlite3.connect(db) as con:
+                return con.execute("select count(*) from transitions").fetchone()[0]
+        old = HistorySink(db, str(Path(d)/'a.db'), 'run-a'); ra = ScannerHistory(old)
+        ra.detected(False, [], [_arc_sb(ev)], 100.)
+        ra.decided(False, [], [], 101.)                       # čaká na overenie → aktívna
+        assert rows()['run-a'][0] == 'active'
+        old.drain = lambda *a: False                           # nedokázaný drain
+        try:
+            old.interrupt_run(_SHUTDOWN_REASON)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('bez dokázaného drainu sa nesmie prerušiť')
+        assert rows()['run-a'][0] == 'active'
+        del old.drain
+        new = HistorySink(db, str(Path(d)/'b.db'), 'run-b'); rb = ScannerHistory(new)
+        rb.detected(False, [], [_arc_sb(ev)], 200.)
+        rb.decided(False, [], [], 201.)                       # štartová recovery run-b prerušila run-a
+        assert rows()['run-a'][0] == 'interrupted'
+        assert rows()['run-b'][0] == 'active'
+        old.interrupt_run(_SHUTDOWN_REASON)                    # starý proces končí neskôr: novší beh nedotknutý
+        assert rows()['run-b'][0] == 'active'
+        new.interrupt_run(_SHUTDOWN_REASON)
+        assert rows()['run-b'] == ('interrupted', 201., _SHUTDOWN_REASON), rows()
+        before = ntrans()
+        new.interrupt_run(_SHUTDOWN_REASON)                    # idempotentné
+        assert ntrans() == before and len(rows()) == 2
+        old.close(); new.close()

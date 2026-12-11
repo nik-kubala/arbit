@@ -900,20 +900,30 @@ class ArbHistory:
             # forced marker pod disk-guardom nesmie prerušiť epizódy: signalizuj retry,
             # aby outbox marker ostal pending a uplatnil sa až po uvoľnení miesta.
             raise _DiskGuardRetry("disk guard: forced recovery odložená")
+        self._interrupt(None, _REASONS.get(self.producer, f"Producent {self.producer} sa reštartoval počas aktívneho výskytu"))
+        self._recovered = True        # až po COMMITe; BUSY predtým = retry na tom istom objekte
+
+    def interrupt_run(self, run: str, reason: str) -> None:
+        """Riadne zastavenie producenta: aktívne výskyty IBA behu `run` → interrupted (ended = last).
+        Iné behy (aj novší proces) ostávajú nedotknuté; opakovanie = no-op (berie len state 'active').
+        Volať až po dokázanom draine, inak by replay spoolu prerušený výskyt znovu oživil."""
+        self._interrupt(run, reason)
+
+    def _interrupt(self, only_run: str | None, reason: str) -> None:
         lanes = self._lanes()
-        reason = _REASONS.get(self.producer, f"Producent {self.producer} sa reštartoval počas aktívneho výskytu")
         ph = ",".join("?" * len(lanes))
+        run_sql_f, run_args = (" AND run = ?", [only_run]) if only_run is not None else ("", [])
         try:
             with self._transaction():
                 repaired: dict[tuple, bytes] = {}
                 sweep_key = f"json_repaired:{self.producer}"   # per-producer: scanner sweep nesmie umlčať inspector
-                sweep = not self._con.execute(
+                sweep = only_run is None and not self._con.execute(
                     "SELECT 1 FROM history_meta WHERE key = ?", (sweep_key,)).fetchone()
                 states = ("active", "interrupted", "invalid") if sweep else ("active",)
                 if sweep:
                     self._con.execute(
                         "INSERT OR IGNORE INTO history_meta (key, value) VALUES (?, '1')", (sweep_key,))
-                if self.producer == "inspector":
+                if self.producer == "inspector" and only_run is None:
                     run_sql = ("SELECT id, ended, updated, data FROM runs" if sweep
                                else "SELECT id, ended, updated, data FROM runs WHERE ended IS NULL")
                     for rid, ended, updated, data in self._con.execute(run_sql).fetchall():
@@ -930,8 +940,8 @@ class ArbHistory:
                 run_states = ",".join("?" * len(states))
                 for lane, run_id, key, since, last, ended, state, col_reason, data in self._con.execute(
                         f"SELECT lane, run, key, since, last, ended, state, reason, data FROM opps "
-                        f"WHERE lane IN ({ph}) AND state IN ({run_states})",
-                        list(lanes) + list(states)).fetchall():
+                        f"WHERE lane IN ({ph}) AND state IN ({run_states}){run_sql_f}",
+                        list(lanes) + list(states) + run_args).fetchall():
                     rec = _safe_decode(data)
                     if not rec:
                         continue
@@ -956,7 +966,7 @@ class ArbHistory:
                         repaired[(lane, run_id, key, since)] = blob
                 for (eid, lane, run_id, key, since, last, ep_gk, latest_blob) in self._con.execute(
                         "SELECT id, lane, run, key, since, last, group_key, latest_data FROM episodes "
-                        "WHERE producer = ? AND state = 'active'", (self.producer,)).fetchall():
+                        f"WHERE producer = ? AND state = 'active'{run_sql_f}", [self.producer] + run_args).fetchall():
                     blob = repaired.get((lane, run_id, key, since))
                     if blob is None:
                         rec = _interrupted_rec(_safe_decode(latest_blob), last, reason)
@@ -982,8 +992,8 @@ class ArbHistory:
                         (eid, self.producer, lane, ep_gk, key, last, "interrupted", m[0], m[1], m[2],
                          int(m[3]), int(m[4]), int(m[5]), m[6], m[7], m[8], None, None, m[11],
                          (None if m[12] is None else int(m[12])), int(m[4]), blob))
-                self._import_legacy()
-            self._recovered = True        # až po COMMITe; BUSY predtým = retry na tom istom objekte
+                if only_run is None:
+                    self._import_legacy()
         except sqlite3.Error as e:
             self.last_error = str(e)
             self.errors += 1
