@@ -44,6 +44,18 @@ def register_collection_routes(routes, path: str, ops_view) -> None:
                 row["health"] = {k: m[k] for k in ("ingesting", "state", "last_batch", "age", "prematch", "eligible") if k in m}
                 if row["running"] is None and m.get("ingesting") is True:
                     row["running"] = True
+                rec, stop = row.get("recovery"), row.get("restriction")
+                if rec and rec.get("last"):
+                    # shortcut: last_batch je čas príjmu dávky, nie zachytenia; dávka z fronty pred obnovou môže overiť skôr
+                    at, batch = rec["last"].get("started") or 0, row["health"].get("last_batch")
+                    # Zdravý až po novej dávke po obnove (a s grantom pri striktných zdrojoch); nový STOP = zlyhanie.
+                    if stop and (stop.get("since") or 0) >= at:
+                        rec["verification"] = "failed"
+                    elif (not stop and m.get("ingesting") is True and isinstance(batch, (int, float)) and batch > at
+                          and row.get("grant") is not False):
+                        rec["verification"] = "verified"
+                    else:
+                        rec["verification"] = "pending"
         return code, data
 
     def preflight(q, headers):

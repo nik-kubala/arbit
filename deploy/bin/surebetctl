@@ -22,7 +22,7 @@ Použitie: surebetctl PRÍKAZ
   sources                        zapnuté zdroje (sources.conf)
   enable|disable ZDROJ...        fortuna tipos bet365 tipsport-live nike doxxbet tipsport synottip stake chance
                                  (enable nemení odmietnutie stránky; disable ho ponechá)
-  resume STRÁNKA                 jediná cesta z odmietnutia (403/429/prihlásenie/výzva); len vedomé rozhodnutie
+  resume STRÁNKA                 jediná cesta z odmietnutia (403/429/prihlásenie/výzva, ACCESS-STOP fortuna/tipos); len vedomé rozhodnutie
   apply                          zosúladí jednotky, bránu a scanner-sources.env so sources.conf
   core on|off                    monitor + Inspector + upratovanie
   scanner on|off                 scanner (python -m surebet.main)
@@ -401,7 +401,19 @@ do_disable() {
 
 do_resume() {
   local s="$1"
-  has_state "$s" || { echo "resume platí pre stránky brány ($GATEWAY_SOURCES) a bet365" >&2; exit 2; }
+  case "$s" in
+    fortuna|tipos)
+      # ACCESS-STOP zberača: marker sa nemaže, presunie sa do histórie incidentov; reštart len pri schválenom guarde.
+      enabled "$s" || { echo "Zdroj $s nie je zapnutý (surebetctl enable $s)." >&2; exit 2; }
+      local m="$LIB/$s/ACCESS-STOP" h="$LIB/$s/access-stop-history"
+      [ -f "$m" ] || { echo "Zdroj $s nemá ACCESS-STOP." >&2; exit 3; }
+      install -d -o "$APP" -g "$APP" -m 0700 "$h"
+      mv -n "$m" "$h/ACCESS-STOP.$(date +%Y%m%d-%H%M%S.%N)"
+      [ ! -e "$m" ] || { echo "ACCESS-STOP sa nepodarilo archivovať." >&2; exit 1; }
+      if [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD"; then systemctl restart "${P}$s.service"; fi
+      return 0 ;;
+  esac
+  has_state "$s" || { echo "resume platí pre stránky brány ($GATEWAY_SOURCES), bet365, fortuna a tipos" >&2; exit 2; }
   enabled "$s" || { echo "Zdroj $s nie je zapnutý (surebetctl enable $s)." >&2; exit 2; }
   local src=0
   gw_cli resume "$s" || src=$?

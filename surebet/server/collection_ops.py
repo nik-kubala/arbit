@@ -23,6 +23,13 @@ BOOKS = {"fortuna": "FortunaSK", "tipos": "Tipos", "nike": "NikeSK",
 NATIVE = ("fortuna", "tipos")
 BROWSER = tuple(k for k in BOOKS if k not in NATIVE)
 DENIALS = ("denied", "auth_required", "rate_limited", "challenge")
+STRICT = ("nike", "stake")          # zberač musí mať grant (CAS claim) aktuálnej generácie
+# Z panelu sa obnovuje iba to, čo má zdokumentovanú cestu `surebetctl resume` (odmietnutie brány, ACCESS-STOP).
+RECOVERABLE = (*DENIALS, "access_stop")
+KINDS = {**dict.fromkeys(RECOVERABLE, "upstream"), "scoped_access_stop": "upstream",
+         "retry_pause": "upstream_pause", "local_stop": "local_marker",
+         "central_access_stop": "config", "unknown": "unknown"}
+REPEAT_HOLD = 3600                  # odmietnutie do hodiny po obnove = upstream stále odmieta
 GUARD = PREFIX + "collection-guard.service"
 AUTOMAT = PREFIX + "automat@prematch.service"
 RUN = Path("/run/surebet-server")
@@ -70,7 +77,7 @@ def _restriction(name, state, reason, since=None, by=None, generation=None):
     reason, by = _text(reason), _text(by, 60)
     since = _time(since)
     key = hashlib.sha256(json.dumps((name, state, reason, since, by, generation)).encode()).hexdigest()[:24]
-    return {"state": state, "reason": reason, "since": since, "by": by,
+    return {"state": state, "kind": KINDS.get(state, "unknown"), "reason": reason, "since": since, "by": by,
             "incident": key, "recovery": "review" if state not in ("unknown", "retry_pause") else "manual"}
 
 def _synottip_stop(data: Path, generation):
@@ -136,18 +143,19 @@ class Host:
         try:
             site_file = _object(LIB / "gateway/sites.json")
             sites, generations = site_file["sites"], site_file.get("generations", {})
-            if site_file.get("version") != 1 or not all(isinstance(row, dict) for row in (sites, generations)):
+            claims = site_file.get("claims", {})
+            if site_file.get("version") != 1 or not all(isinstance(row, dict) for row in (sites, generations, claims)):
                 raise ValueError("Stav brány má neznámu schému")
             denied = _object(automat / "denied.json", {})
         except (OSError, ValueError, KeyError):
-            sites = generations = denied = None
+            sites = generations = claims = denied = None
         sources = {}
         for name, label in BOOKS.items():
             unit = units.get(name, AUTOMAT)
             state = states.get(unit)
             effective = config.bookmakers.get(name)
             enabled = name in configured and effective is not None and effective.enabled
-            stop, generation, paused = None, None, False
+            stop, generation, paused, grant, local_until = None, None, False, None, None
             if name in NATIVE:
                 try:
                     marker, st = _file(LIB / name / "ACCESS-STOP", 4096)
@@ -166,13 +174,24 @@ class Host:
                 else:
                     g = generations.get(name)
                     generation = g if type(g) is int and g >= 0 else None
-                    if row.get("state") in DENIALS:
+                    if name in STRICT:
+                        claim = claims.get(name)
+                        grant = isinstance(claim, dict) and generation is not None and claim.get("generation") == generation
+                    try:
+                        local_until = _time(_object(automat / f"{name}-state.json", {}).get("blockedUntil"))
+                    except (OSError, ValueError):
+                        local_until = None
+                    scoped = _synottip_stop(automat, generation) if name == "synottip" else None
+                    if scoped and scoped["state"] == "scoped_access_stop":
+                        # prah 401 nahlási bráne auth_required; skutočný stav je STOP po prahu a ten sa z panelu neobnovuje
+                        stop = scoped
+                    elif row.get("state") in DENIALS:
                         stop = _restriction(name, row["state"], row.get("reason"), row.get("since"), row.get("by"), generation)
                     elif local:
                         stop = _restriction(name, "local_stop", local.get("status"), local.get("at"), "automat", generation)
                     paused = row.get("state") == "disabled"
-                    if not stop and name == "synottip":
-                        stop = _synottip_stop(automat, generation)
+                    if not stop and scoped:
+                        stop = scoped
                     if not stop and browser_sites is None:
                         stop = _restriction(name, "unknown", "Konfiguráciu PREMATCH automatu nemožno overiť")
             if not stop and effective is not None and effective.source_authorization.active_restriction:
@@ -180,7 +199,8 @@ class Host:
             running = (not paused and not stop and state == "active") if name in NATIVE or stop or paused or state != "active" else None
             sources[name] = {"bookmaker": label, "enabled": enabled, "unit_state": state,
                              "running": running if state else None, "paused": paused,
-                             "health": {}, "restriction": stop, "generation": generation}
+                             "health": {}, "restriction": stop, "generation": generation,
+                             "grant": grant, "local_until": local_until}
         foreign = [name for name in ("doxxbet", "chance") if name in (browser_sites or ())
                    and config.permits(name) and isinstance(sites, dict) and
                    (not isinstance(sites.get(name, {}), dict) or
@@ -203,19 +223,79 @@ class Host:
     def stop(self, name):
         _command(self.ctl, "prematch-stop", *([name] if name else []))
 
+    def resume(self, name):
+        # Jediná zdokumentovaná cesta z odmietnutia; marker Fortuny/Tiposu sa archivuje, nemaže.
+        _command(self.ctl, "resume", name)
+
+
+MANUAL = {
+    "scoped_access_stop": "STOP po prahu HTTP 401 SYNOTtipu sa obnovuje len postupom cez SSH, nie z panelu.",
+    "local_stop": "Zastaraný miestny záznam automatu bez odmietnutia v bráne; automat ho zruší podľa plánu brány. "
+                  "Ak pretrváva, zdroj zastav a spusti.",
+    "retry_pause": "Dočasná pauza po HTTP 401 skončí sama.",
+    "central_access_stop": "Zákaz je v centrálnej konfigurácii; zmení ho len doložená zmena oprávnenia.",
+    "unknown": "Stav ochrany nie je bezpečne čitateľný; over ho na serveri.",
+}
+
+
+def _recovery(row, guard, reviewed, last, now):
+    """Predpoklady obnovy jedného zdroja z panelu; blockers = čo konkrétne bráni pokusu."""
+    stop = row.get("restriction")
+    if not stop:
+        return {"last": last} if last else None
+    since = stop.get("since")
+    # porovnáva sa so začiatkom obnovy: odmietnutie počas príkazov obnovy je tiež opakované
+    repeated = bool(last and since and last["started"] <= since)
+    blockers = []
+    if stop["state"] not in RECOVERABLE:
+        blockers.append(MANUAL.get(stop["state"], MANUAL["unknown"]))
+    if guard.get("state") != "active" or guard.get("approved") is not True:
+        blockers.append("Globálny guard nie je aktívny a schválený; obnova zdroja ho neobchádza.")
+    if not row.get("enabled"):
+        blockers.append("Zdroj je vypnutý v konfigurácii.")
+    if not reviewed:
+        blockers.append("Chýba review tohto incidentu: zapíš zistenú príčinu a dôkaz, že prístup je opäť legitímny.")
+    until = row.get("local_until")
+    if until and until > now:
+        blockers.append("Zberač drží vlastný zákaz do " + time.strftime("%d.%m. %H:%M:%S", time.localtime(until)) + ".")
+    if repeated and since - last["started"] < REPEAT_HOLD and now < since + REPEAT_HOLD:
+        blockers.append("Odmietnutie sa vrátilo po poslednej obnove; upstream stále odmieta. Ďalší pokus najskôr o "
+                        + time.strftime("%H:%M", time.localtime(since + REPEAT_HOLD)) + " a s novou zistenou príčinou.")
+    return {"reviewed": reviewed, "repeated": repeated, "last": last, "allowed": not blockers, "blockers": blockers}
+
 
 class Actions:
     def __init__(self, host, path: Path):
         self.host = host
         self.path = path
 
-    def _audit(self, row=None):
+    def _audit(self, row=None, limit=20):
         with sqlite3.connect(self.path, timeout=3) as db:
             db.execute("CREATE TABLE IF NOT EXISTS audit (event TEXT NOT NULL)")
             if row is not None:
                 db.execute("INSERT INTO audit VALUES (?)", (json.dumps(row, ensure_ascii=False),))
                 return
-            return [json.loads(event) for event, in db.execute("SELECT event FROM audit ORDER BY rowid DESC LIMIT 20")]
+            return [json.loads(event) for event, in db.execute("SELECT event FROM audit ORDER BY rowid DESC LIMIT ?", (limit,))]
+
+    def _latest(self, source, action, result, incident=None):
+        """Najnovší záznam auditu daného zdroja (nie len okno posledných udalostí)."""
+        with sqlite3.connect(self.path, timeout=3) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS audit (event TEXT NOT NULL)")
+            row = db.execute(
+                "SELECT event FROM audit WHERE json_extract(event, '$.source') = ? AND json_extract(event, '$.action') = ?"
+                " AND json_extract(event, '$.result') = ? AND (? IS NULL OR json_extract(event, '$.incident') = ?)"
+                " ORDER BY rowid DESC LIMIT 1", (source, action, result, incident, incident)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _status(self):
+        status = self.host.status()
+        now = time.time()
+        for name, row in status["sources"].items():
+            stop = row.get("restriction")
+            reviewed = bool(stop and self._latest(name, "review", "reviewed", stop["incident"]))
+            last = self._latest(name, "recover", "command_completed")
+            row["recovery"] = _recovery(row, status["guard"], reviewed, last, now)
+        return status
 
     def handle(self, actor, data):
         try:
@@ -226,15 +306,17 @@ class Actions:
 
     def _handle(self, actor, data):
         if data == {}:
-            status = self.host.status()
+            status = self._status()
             status["guard"] = {**status["guard"], **self.host.last_stop()}
             return 200, {**status, "audit": self._audit()}
         action, name = data.get("action"), data.get("source")
-        single = action in ("start", "stop", "review")
+        single = action in ("start", "stop", "review", "recover")
         allowed = {"action", "confirm"} | ({"source"} if single else set())
         if action == "review":
             allowed |= {"incident", "evidence"}
-        if (action not in ("start", "stop", "review", "start_all", "stop_all") or
+        if action == "recover":
+            allowed |= {"incident"}
+        if (action not in ("start", "stop", "review", "recover", "start_all", "stop_all") or
                 data.keys() != allowed or data.get("confirm") is not True or
                 (single and (not isinstance(name, str) or name not in BOOKS))):
             return 400, {"ok": False, "message": "Neplatná alebo nepotvrdená akcia."}
@@ -251,7 +333,38 @@ class Actions:
             entry.update(incident=stop["incident"], reason=stop.get("reason"), since=stop.get("since"),
                          generation=row.get("generation"), evidence=evidence)
             self._audit({**entry, "at": time.time(), "result": "reviewed"})
-            return 200, {"ok": True, "message": "Preskúmanie je uložené. STOP ostáva; obnova podľa postupu zdroja."}
+            return 200, {"ok": True, "message": "Preskúmanie je uložené. STOP ostáva, kým nespustíš obnovu (ak ju zdroj povoľuje)."}
+        if action == "recover":
+            row = self._status()["sources"][name]
+            stop, rec = row.get("restriction"), row.get("recovery") or {}
+            if not stop or data.get("incident") != stop["incident"]:
+                return 409, {"ok": False, "message": "Incident sa zmenil alebo už nie je aktívny."}
+            if not rec.get("allowed"):
+                return 409, {"ok": False, "message": "Obnovu nemožno spustiť: " + " ".join(rec.get("blockers") or ())}
+            entry.update(incident=stop["incident"], state=stop["state"], reason=stop.get("reason"),
+                         since=stop.get("since"), generation_before=row.get("generation"), started=time.time())
+            self._audit({**entry, "at": entry["started"], "result": "requested"})
+            # druhé čítanie tesne pred zmenou: incident sa medzičasom nesmel zmeniť (inak by resume zrušil nerevidovaný)
+            fresh = self.host.status()["sources"][name].get("restriction")
+            if not fresh or fresh.get("incident") != stop["incident"]:
+                self._audit({**entry, "at": time.time(), "result": "incident_changed"})
+                return 409, {"ok": False, "message": "Incident sa zmenil alebo už nie je aktívny."}
+            try:
+                self.host.resume(name)
+            except (OSError, subprocess.SubprocessError):
+                self._audit({**entry, "at": time.time(), "result": "unconfirmed"})
+                raise
+            # odmietnutie je zrušené → command_completed hneď, aby opakovanie a overenie platili aj keď štart zlyhá
+            after = self.host.status()["sources"][name]
+            entry.update(generation_after=after.get("generation"), grant=after.get("grant"))
+            self._audit({**entry, "at": time.time(), "result": "command_completed"})
+            try:
+                self.host.start([name])
+            except (OSError, subprocess.SubprocessError):
+                self._audit({**entry, "action": "start", "at": time.time(), "result": "unconfirmed"})
+                raise
+            return 200, {"ok": True, "message": "Obnova odoslaná. Zdroj je zdravý až po overenej inicializácii "
+                                                "a novej dávke dát; ak upstream znovu odmietne, vznikne nový incident."}
         if action in ("start", "start_all"):
             current = self.host.status()
             sources, guard = current["sources"], current["guard"]

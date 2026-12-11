@@ -29,6 +29,88 @@ class Host:
     def stop(self, name):
         self.calls.append(("stop", name))
 
+    def resume(self, name):
+        self.calls.append(("resume", name))
+        row = self.rows[name]
+        row.update(restriction=None, generation=(row.get("generation") or 0) + 1)
+        if name in ops.STRICT:
+            row["grant"] = True
+
+
+def test_recover():
+    with TemporaryDirectory() as tmp:
+        host, now = Host(), 10_000.
+        app = ops.Actions(host, Path(tmp) / "audit.sqlite3")
+        denial = {"state": "denied", "kind": "upstream", "reason": "zberač hlási denied", "since": now - 100,
+                  "incident": "i1", "recovery": "review"}
+        host.rows["synottip"].update(restriction=dict(denial), generation=4)
+        host.rows["stake"].update(restriction={**denial, "incident": "s1"}, generation=3, grant=False)
+
+        def act(action, **fields):
+            with patch.object(ops.time, "time", return_value=now):
+                return app.handle("maria", {"action": action, "confirm": True, **fields})
+
+        def rec(name):
+            with patch.object(ops.time, "time", return_value=now):
+                return app.handle("maria", {})[1]["sources"][name]["recovery"]
+
+        # bez review žiadna obnova; zlý incident 409; nič sa nespustí
+        assert not rec("synottip")["allowed"] and act("recover", source="synottip", incident="i1")[0] == 409
+        assert act("review", source="synottip", incident="i1", evidence="Opravená klasifikácia Result 0/3")[0] == 200
+        assert act("recover", source="synottip", incident="x")[0] == 409
+        assert act("recover", source="synottip", incident="i1", evidence="x")[0] == 400 and not host.calls
+        # zberač drží vlastný zákaz -> blokované
+        host.rows["synottip"]["local_until"] = now + 60
+        assert act("recover", source="synottip", incident="i1")[0] == 409 and not host.calls
+        host.rows["synottip"]["local_until"] = now - 1
+        # guard STOP sa neobchádza
+        host.guard["approved"] = False
+        assert act("recover", source="synottip", incident="i1")[0] == 409 and not host.calls
+        host.guard["approved"] = True
+        # incident sa zmení medzi kontrolou a resume -> 409, nič sa nevykoná
+        real = host.status
+        snaps = iter([real(), {**real(), "sources": {**real()["sources"], "synottip": {
+            **host.rows["synottip"], "restriction": {**denial, "incident": "i9"}}}}])
+        with patch.object(host, "status", side_effect=lambda: next(snaps)):
+            assert act("recover", source="synottip", incident="i1")[0] == 409 and not host.calls
+        assert act("recover", source="synottip", incident="i1")[0] == 200
+        assert host.calls == [("resume", "synottip"), ("start", ("synottip",))], host.calls   # ostatné zdroje nedotknuté
+        done = app.handle("maria", {})[1]["audit"][0]
+        assert (done["result"], done["incident"], done["generation_before"], done["generation_after"]) == (
+            "command_completed", "i1", 4, 5), done
+        assert rec("synottip")["last"]["started"] == now
+        # odmietnutie už počas príkazov obnovy (since == začiatok) sa počíta ako opakované
+        host.rows["synottip"]["restriction"] = {**denial, "incident": "i2", "since": now}
+        assert rec("synottip")["repeated"]
+        # upstream znova odmietne krátko po obnove -> opakované, ďalší pokus blokovaný aj s novým review
+        host.rows["synottip"]["restriction"] = {**denial, "incident": "i2", "since": now + 30}
+        now += 40
+        assert act("review", source="synottip", incident="i2", evidence="Druhý pokus, stále odmieta")[0] == 200
+        r = rec("synottip")
+        assert r["repeated"] and not r["allowed"] and any("upstream stále odmieta" in b for b in r["blockers"]), r
+        assert act("recover", source="synottip", incident="i2")[0] == 409 and len(host.calls) == 2
+        # po hodine a s review je pokus znova možný
+        now += ops.REPEAT_HOLD
+        assert rec("synottip")["allowed"]
+        # striktný zdroj: obnova vráti novú generáciu aj grant
+        assert act("review", source="stake", incident="s1", evidence="Prístup overený, nový claim")[0] == 200
+        assert act("recover", source="stake", incident="s1")[0] == 200
+        done = app.handle("maria", {})[1]["audit"][0]
+        assert (done["generation_after"], done["grant"]) == (4, True), done
+        # štart po resume zlyhá: zrušenie odmietnutia ostane zapísané ako command_completed
+        host.rows["tipsport"].update(restriction={**denial, "incident": "t1"}, generation=7)
+        act("review", source="tipsport", incident="t1", evidence="Prístup overený ručne")
+        with patch.object(host, "start", side_effect=OSError):
+            assert act("recover", source="tipsport", incident="t1")[0] == 503
+        assert rec("tipsport")["last"]["generation_after"] == 8
+        assert app.handle("maria", {})[1]["audit"][0]["result"] == "unconfirmed"
+        # neobnoviteľné stavy (prah 401, centrálny zákaz) panel neobnoví
+        host.rows["nike"]["restriction"] = {**denial, "state": "scoped_access_stop", "incident": "n1"}
+        act("review", source="nike", incident="n1", evidence="Prah HTTP 401 dosiahnutý")
+        r = rec("nike")
+        assert not r["allowed"] and any("SSH" in b for b in r["blockers"]), r
+        assert act("recover", source="nike", incident="n1")[0] == 409
+
 
 def test_scoped_restrictions():
     with TemporaryDirectory() as tmp:
@@ -50,6 +132,7 @@ def test_scoped_restrictions():
 
 def run():
     test_scoped_restrictions()
+    test_recover()
     test_cold_automat_with_other_sites()
     test_peer_cred()
     with TemporaryDirectory() as tmp:

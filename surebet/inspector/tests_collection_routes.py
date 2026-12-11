@@ -26,7 +26,8 @@ def run():
                     with conn, conn.makefile("rb") as f:
                         data = json.loads(f.readline())
                         received.append(data)
-                        conn.sendall(b'[200,{"sources":{"tipsport":{"bookmaker":"TipsportSK","running":null}},"ok":true}]\n')
+                        conn.sendall(b'[200,{"sources":{"tipsport":{"bookmaker":"TipsportSK","running":null,'
+                                     b'"recovery":{"last":{"started":4.0}}}},"ok":true}]\n')
 
             threading.Thread(target=serve, daemon=True).start()
             routes = RouteRegistry()
@@ -59,6 +60,8 @@ def run():
                     tipsport = status["sources"]["tipsport"]
                     assert code == 200 and tipsport["running"] is True, status
                     assert tipsport["health"] == {"ingesting": True, "state": "ok", "last_batch": 5.0}, tipsport
+                    # dávka po obnove (5.0 > 4.0), bez nového STOP -> obnova overená skutočným príjmom
+                    assert tipsport["recovery"]["verification"] == "verified", tipsport
                     assert call("POST", valid, json.dumps(cmd))[0] == 200
                     assert received == [{"data": {}}, {"data": cmd}]
                 finally:

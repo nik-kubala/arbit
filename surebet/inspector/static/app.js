@@ -615,9 +615,14 @@ function opsTime(v) {
 const opsAgo = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? agoEl(v, "") : esc(opsTime(v)));
 function opsActionLabel(act, src) {
   return { start_all: "Spustenie všetkých zdrojov", stop_all: "Zastavenie všetkých zdrojov",
-    start: `Spustenie zdroja ${src || ""}`,
+    start: `Spustenie zdroja ${src || ""}`, recover: `Obnova zdroja ${src || ""}`,
     stop: `Zastavenie zdroja ${src || ""}`, review: `Review zdroja ${src || ""}` }[act] || act;
 }
+const OPS_KIND = { upstream: "upstream odmietnutie hlásené zberačom", upstream_pause: "dočasná pauza zberača",
+  local_marker: "zastaraný miestny záznam automatu", config: "zákaz v centrálnej konfigurácii", unknown: "neznámy stav ochrany" };
+const OPS_VERIFY = { verified: '<span class="tag ok">obnova overená</span>',
+  pending: '<span class="tag warn">obnova: čaká na inicializáciu a novú dávku</span>',
+  failed: '<span class="tag bad">obnova zlyhala – nové odmietnutie</span>' };
 function opsAllowed(act) {
   if (!OPS.data) return false;
   if (Array.isArray(OPS.data.allowed_actions)) return OPS.data.allowed_actions.includes(act);
@@ -635,6 +640,7 @@ function opsConfirmHtml() {
     start_all: "Naozaj spustiť všetky zdroje zberu?", stop_all: "Naozaj zastaviť všetky zdroje zberu?",
     start: `Naozaj spustiť zdroj ${c.source}?`, stop: `Naozaj zastaviť zdroj ${c.source}?`,
     review: `Odoslať review pre ${c.source}? Zaznamená sa len dokumentovaný dôkaz + incident do auditu — marker sa neodstráni a site sa nereštartuje.`,
+    recover: `Spustiť obnovu ${c.source}? Server použije surebetctl resume (nová generácia brány / archivácia ACCESS-STOP) a zdroj spustí. Ak upstream znovu odmietne, vznikne nový incident.`,
   };
   const dis = OPS.pending ? " disabled" : "";
   return `<div class="banner warn" style="margin-top:8px" role="alertdialog"><div><b>${esc(opsActionLabel(c.action, c.source))}:</b> ${esc(texts[c.action] || "Potvrdiť akciu?")}</div><div class="ops-glob"><button class="btn danger" type="button" data-opsconfirm${dis}>Potvrdiť</button><button class="btn" type="button" data-opscancel${dis}>Zrušiť</button></div></div>`;
@@ -657,28 +663,38 @@ function collHtml(d) {
       const s = srcs[src] && typeof srcs[src] === "object" ? srcs[src] : {};
       const h = s.health && typeof s.health === "object" ? s.health : {};
       const r = s.restriction && typeof s.restriction === "object" ? s.restriction : null;
+      const rec = s.recovery && typeof s.recovery === "object" ? s.recovery : null;
       const restr = !r ? '<span class="dim">—</span>'
         : `<b>${esc(r.state || "obmedzenie")}</b>${r.reason ? ` · ${esc(r.reason)}` : ""}`
-          + `<div class="dim">${r.since != null ? `od ${esc(opsTime(r.since))}` : ""}${r.until != null ? ` · do ${esc(opsTime(r.until))}` : ""}${r.by ? ` · ${esc(r.by)}` : ""}${r.incident ? ` · incident ${esc(r.incident)}` : ""}${r.recovery === "review" ? " · vyžaduje preskúmanie" : ""}</div>`;
+          + `<div class="dim">${esc(OPS_KIND[r.kind] || r.kind || "")}${rec && rec.repeated ? " · opakované po obnove" : ""}</div>`
+          + `<div class="dim">${r.since != null ? `od ${esc(opsTime(r.since))}` : ""}${r.until != null ? ` · do ${esc(opsTime(r.until))}` : ""}${r.by ? ` · ${esc(r.by)}` : ""}${r.incident ? ` · incident ${esc(r.incident)}` : ""}</div>`;
       const canReview = !!(r && r.recovery === "review");
       let review = "";
-      if (OPS.reviewFor === src) {
+      if (OPS.reviewFor === src && r) {
         const ev = OPS.evidence[src] || "";
+        const blockers = rec && Array.isArray(rec.blockers) ? rec.blockers : [];
         review = `<div style="margin-top:8px"><div class="ops-ev-form">`
-          + `<label class="field">Incident (viazané na obmedzenie)<input type="text" data-opsincident="${esc(src)}" maxlength="200" placeholder="incident z obmedzenia"></label>`
-          + `<label class="field">Dôkaz (povinný, 12–500 znakov)<textarea rows="4" maxlength="500" data-opsevidence="${esc(src)}" placeholder="Čo si skontroloval, kedy a s akým výsledkom…"></textarea></label>`
-          + `<div class="note"><span data-ev-count>${ev.trim().length} / 500 znakov (min. 12)</span> · Review len zdokumentuje dôkaz + incident. Marker neodstráni ani site nereštartuje — prípadný manuálny ďalší krok vráti server v odpovedi.</div>`
-          + `<div class="ops-glob"><button class="btn danger" type="button" data-opsact="review-submit" data-src="${esc(src)}"${dis}>Odoslať review…</button><button class="btn" type="button" data-opsact="review-close"${dis}>Zavrieť</button></div></div></div>`;
+          + `<div class="note"><b>Incident ${esc(r.incident || "")}</b>: ${esc(r.reason || r.state || "")} (${esc(OPS_KIND[r.kind] || r.kind || "")})${r.since != null ? `, od ${esc(opsTime(r.since))}` : ""}.</div>`
+          + `<div class="note">Review: ${rec && rec.reviewed ? '<span class="tag ok">zaznamenané</span>' : '<span class="tag warn">chýba</span>'}</div>`
+          + (blockers.length ? `<div class="banner warn"><div><b>Obnovu blokuje:</b><ul>${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div></div>` : "")
+          + (canReview && !(rec && rec.reviewed) ? `<label class="field">Incident (viazané na obmedzenie)<input type="text" data-opsincident="${esc(src)}" maxlength="200" placeholder="incident z obmedzenia"></label>`
+          + `<label class="field">Zistená príčina a dôkaz (povinné, 12–500 znakov)<textarea rows="4" maxlength="500" data-opsevidence="${esc(src)}" placeholder="Čo si skontroloval, kedy a s akým výsledkom…"></textarea></label>`
+          + `<div class="note"><span data-ev-count>${ev.trim().length} / 500 znakov (min. 12)</span> · Review len zapíše dôkaz do auditu; marker ostáva.</div>` : "")
+          + `<div class="ops-glob">`
+          + (canReview && !(rec && rec.reviewed) ? `<button class="btn" type="button" data-opsact="review-submit" data-src="${esc(src)}"${dis}>Odoslať review…</button>` : "")
+          + (rec && rec.allowed ? `<button class="btn danger" type="button" data-opsact="recover" data-src="${esc(src)}"${dis}>Pokus o obnovu…</button>` : "")
+          + `<button class="btn" type="button" data-opsact="review-close"${dis}>Zavrieť</button></div></div></div>`;
       }
       const run = s.running == null ? "–" : (s.running ? '<span class="tag ok">beží</span>' : '<span class="tag bad">nebeží</span>');
       const en = s.enabled == null ? "–" : (s.enabled ? '<span class="tag ok">zapnutý</span>' : '<span class="tag">vypnutý</span>');
       const acts = [];
       if (guardReady && s.enabled === true && !r && s.running !== true && opsAllowed("start")) acts.push(`<button class="btn" type="button" data-opsact="start" data-src="${esc(src)}"${dis}>Spustiť</button>`);
       if (opsAllowed("stop") && s.running !== false) acts.push(`<button class="btn danger" type="button" data-opsact="stop" data-src="${esc(src)}"${dis}>Zastaviť</button>`);
-      if (canReview && opsAllowed("review")) acts.push(`<button class="btn" type="button" data-opsact="review-open" data-src="${esc(src)}"${dis}>Review…</button>`);
-      return `<tr><td><b>${esc(s.bookmaker || OPS_BOOK[src] || src)}</b><div class="dim mono">${esc(src)}${s.generation != null ? ` · generation ${esc(s.generation)}` : ""}</div></td>`
-        + `<td><span class="mono dim">${esc(s.unit_state || "")}</span><div>${run} ${en}${s.paused ? ` <span class="tag warn">pauza</span>` : ""}</div></td>`
-        + `<td>${h.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div class="dim">posledné ${opsAgo(h.last_batch ?? h.last_at)}</div></td>`
+      if (r) acts.push(`<button class="btn" type="button" data-opsact="review-open" data-src="${esc(src)}"${dis}>Obnova…</button>`);
+      const verify = rec && rec.verification ? `<div>${OPS_VERIFY[rec.verification] || esc(rec.verification)}</div>` : "";
+      return `<tr><td><b>${esc(s.bookmaker || OPS_BOOK[src] || src)}</b><div class="dim mono">${esc(src)}${s.generation != null ? ` · generation ${esc(s.generation)}` : ""}${s.grant === true ? " · grant ok" : s.grant === false ? ' · <span class="warn">bez grantu</span>' : ""}</div></td>`
+        + `<td><span class="mono dim">${esc(s.unit_state || "")}</span><div>${run} ${en}${s.paused ? ` <span class="tag warn">pauza operátorom</span>` : ""}</div></td>`
+        + `<td>${h.ingesting && !(rec && rec.verification === "pending") ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${verify}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div class="dim">posledná dávka ${opsAgo(h.last_batch ?? h.last_at)}</div></td>`
         + `<td>${restr}</td>`
         + `<td><span class="ops-glob">${acts.join("") || '<span class="dim">–</span>'}</span>${review}</td></tr>`;
     }).join("");
@@ -782,6 +798,11 @@ function opsSubmitAction() {
     if (!inc) { OPS.msg = "Review vyžaduje incident viazaný na obmedzenie tohto zdroja."; OPS.ok = false; renderOpsBody(S.opsData || {}); return; }
     body.incident = inc;
     body.evidence = ev;
+  }
+  if (c.action === "recover") {
+    const restr = OPS.data && OPS.data.sources && OPS.data.sources[c.source] && OPS.data.sources[c.source].restriction;
+    if (!restr || !restr.incident) { OPS.msg = "Obnova vyžaduje aktívny incident tohto zdroja."; OPS.ok = false; renderOpsBody(S.opsData || {}); return; }
+    body.incident = restr.incident;
   }
   opsPost(body, opsActionLabel(c.action, c.source));
 }

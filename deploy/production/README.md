@@ -31,11 +31,23 @@ prehliadač (loopback, SSH tunel)
   → Inspector :8790  (Host loopback, POST: Origin == Host + X-Surebet-Operator: 1 + JSON)
   → /run/surebet-server/collection-ops.sock  (0660 root:surebet-server)
   → broker (root, socket-activated) overí SO_PEERCRED uid == surebet-server
-  → pevné akcie start/stop/start_all/stop_all/review s confirm:true → surebetctl prematch-start|prematch-stop
+  → pevné akcie start/stop/start_all/stop_all/review/recover s confirm:true → surebetctl prematch-start|prematch-stop|resume
 ```
 
 - Žiadne heslo ani token v prehliadači, cookies, localStorage ani URL. `collection-operators.json` sa už nepoužíva.
-- Štart vyžaduje aktívny a schválený guard; zdroje so STOP/ACCESS-STOP/denied sa nespustia (len „Review…“ so zápisom do auditu).
+- Štart vyžaduje aktívny a schválený guard; zdroje so STOP/ACCESS-STOP/denied sa nespustia („Spustiť dostupné zdroje“ ich preskočí).
+- Riadok zdroja ukazuje jednotku, beží/nebeží, pauzu operátorom, ingestion (Inspector `/api/ops`), poslednú dávku,
+  generáciu brány a grant (Niké/Stake: CAS claim aktuálnej generácie) a obmedzenie s druhom:
+  upstream odmietnutie, dočasná pauza zberača, zastaraný miestny záznam automatu, centrálny zákaz.
+- **Obnova…** zobrazí incident, príčinu, review a čo obnovu blokuje. „Pokus o obnovu…“ (`recover`) je povolený len keď:
+  stav je odmietnutie brány (`denied`/`auth_required`/`rate_limited`/`challenge`) alebo natívny `access_stop`;
+  guard je aktívny a schválený; zdroj je zapnutý; pre tento incident je review s dôkazom; vlastný zákaz zberača
+  (`blockedUntil`) uplynul; odmietnutie sa nevrátilo do hodiny po predošlej obnove. Inak 409 s dôvodom.
+- `recover` volá `surebetctl resume ZDROJ` (brána: denied→enabled a nová generácia; Fortuna/Tipos: `ACCESS-STOP` sa
+  presunie do `<lib>/<zdroj>/access-stop-history/`, nemaže sa) a potom `prematch-start ZDROJ`. Audit `requested` →
+  `command_completed` s `generation_before/after` a `grant`. Panel hlási „obnova overená“ až po novej dávke po
+  obnove; nové odmietnutie = „obnova zlyhala“ a nový incident.
+- Z panelu sa neobnovuje: prah HTTP 401 SYNOTtipu (`scoped_access_stop`), centrálny zákaz, neznámy stav. Tie ostávajú na SSH postup.
 - Obnova po STOP guardu ostáva iba cez SSH: `surebetctl collection on` (po diagnostike príčiny).
 - Audit: `/var/lib/surebet-server/collection-ops/audit.sqlite3`, aktér `inspector-panel pid=… uid=…`. Odmietnutý peer sa zapíše do journalu jednotky `surebet-server-collection-ops`.
 - Vedomé zvyškové riziko: lokálny proces bežiaci ako `surebet-server` môže volať panel API rovnako ako už dnes `/api/arb/start`. Kamarátov RO prístup (`ro-proxy` :8795) `/api/collection` nepúšťa.
