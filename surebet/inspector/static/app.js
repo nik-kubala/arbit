@@ -688,7 +688,7 @@ function collHtml(d) {
       const run = s.running == null ? "–" : (s.running ? '<span class="tag ok">beží</span>' : '<span class="tag bad">nebeží</span>');
       const en = s.enabled == null ? "–" : (s.enabled ? '<span class="tag ok">zapnutý</span>' : '<span class="tag">vypnutý</span>');
       const acts = [];
-      if (guardReady && s.enabled === true && !r && s.running !== true && opsAllowed("start")) acts.push(`<button class="btn" type="button" data-opsact="start" data-src="${esc(src)}"${dis}>Spustiť</button>`);
+      if (guardReady && s.enabled === true && !r && s.running === false && opsAllowed("start")) acts.push(`<button class="btn" type="button" data-opsact="start" data-src="${esc(src)}"${dis}>Spustiť</button>`);
       if (opsAllowed("stop") && s.running !== false) acts.push(`<button class="btn danger" type="button" data-opsact="stop" data-src="${esc(src)}"${dis}>Zastaviť</button>`);
       if (r) acts.push(`<button class="btn" type="button" data-opsact="review-open" data-src="${esc(src)}"${dis}>Obnova…</button>`);
       const verify = rec && rec.verification ? `<div>${OPS_VERIFY[rec.verification] || esc(rec.verification)}</div>` : "";
