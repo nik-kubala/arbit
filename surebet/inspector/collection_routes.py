@@ -38,7 +38,9 @@ def register_collection_routes(routes, path: str, ops_view) -> None:
             ops = ops_view()
             modes = ops.get("modes", {})
             for row in data["sources"].values():
-                m = modes.get(row["bookmaker"] + "/prematch", {})
+                # Tipsport PREMATCH ingestuje cez CDP režim "prematch-cdp", ostatné cez "prematch".
+                found = [modes.get(f'{row["bookmaker"]}/{mode}', {}) for mode in ("prematch", "prematch-cdp")]
+                m = next((x for x in found if x.get("ingesting")), found[0])
                 row["health"] = {k: m[k] for k in ("ingesting", "state", "last_batch", "age", "prematch", "eligible") if k in m}
                 if row["running"] is None and m.get("ingesting") is True:
                     row["running"] = True

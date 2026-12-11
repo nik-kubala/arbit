@@ -26,11 +26,13 @@ def run():
                     with conn, conn.makefile("rb") as f:
                         data = json.loads(f.readline())
                         received.append(data)
-                        conn.sendall(b'[200,{"sources":{},"ok":true}]\n')
+                        conn.sendall(b'[200,{"sources":{"tipsport":{"bookmaker":"TipsportSK","running":null}},"ok":true}]\n')
 
             threading.Thread(target=serve, daemon=True).start()
             routes = RouteRegistry()
-            register_collection_routes(routes, str(path), lambda: {})
+            modes = {"TipsportSK/prematch": {"ingesting": False},
+                     "TipsportSK/prematch-cdp": {"ingesting": True, "state": "ok", "last_batch": 5.0}}
+            register_collection_routes(routes, str(path), lambda: {"modes": modes})
             with make_server(None, None, port=0, routes=routes) as http:
                 threading.Thread(target=http.serve_forever, daemon=True).start()
                 port = http.server_address[1]
@@ -53,7 +55,10 @@ def run():
                     assert call("POST", valid, "{} ")[0] == 400
                     assert call("POST", valid, " " * 3000)[0] == 413
                     assert not received
-                    assert call("GET", {})[0] == 200
+                    code, status = call("GET", {})
+                    tipsport = status["sources"]["tipsport"]
+                    assert code == 200 and tipsport["running"] is True, status
+                    assert tipsport["health"] == {"ingesting": True, "state": "ok", "last_batch": 5.0}, tipsport
                     assert call("POST", valid, json.dumps(cmd))[0] == 200
                     assert received == [{"data": {}}, {"data": cmd}]
                 finally:

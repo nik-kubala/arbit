@@ -678,7 +678,7 @@ function collHtml(d) {
       if (canReview && opsAllowed("review")) acts.push(`<button class="btn" type="button" data-opsact="review-open" data-src="${esc(src)}"${dis}>Review…</button>`);
       return `<tr><td><b>${esc(s.bookmaker || OPS_BOOK[src] || src)}</b><div class="dim mono">${esc(src)}${s.generation != null ? ` · generation ${esc(s.generation)}` : ""}</div></td>`
         + `<td><span class="mono dim">${esc(s.unit_state || "")}</span><div>${run} ${en}${s.paused ? ` <span class="tag warn">pauza</span>` : ""}</div></td>`
-        + `<td>${h.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div class="dim">posledné ${esc(opsAgo(h.last_batch ?? h.last_at))}</div></td>`
+        + `<td>${h.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${h.reason ? `<div class="dim">${esc(h.reason)}</div>` : ""}${h.state ? `<div class="dim">${esc(h.state)}</div>` : ""}<div class="dim">posledné ${opsAgo(h.last_batch ?? h.last_at)}</div></td>`
         + `<td>${restr}</td>`
         + `<td><span class="ops-glob">${acts.join("") || '<span class="dim">–</span>'}</span>${review}</td></tr>`;
     }).join("");
