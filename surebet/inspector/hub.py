@@ -1336,7 +1336,7 @@ class Hub:
             from ..bookmakers.tipos.mapping import resolve_event_link
             url = resolve_event_link(fx).event_url
             link = {"url": url, "kind": "source" if url else None,
-                    "note": "Cesta podľa natívneho ID zápasu a kategórie; otvorenie neoverené."
+                    "note": "Odkaz na zápas od zdroja (natívne ID); otvorenie neoverené."
                             if url else "Zdroj nedodal cestu zhodnú s identitou zápasu."}
         elif fx.url:
             link = {"url": fx.url, "kind": "source", "note": "odkaz na zápas dodal zdroj (Fixture.url)"}
