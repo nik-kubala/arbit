@@ -163,7 +163,8 @@ export function mount(root, ctx) {
           quote_age_sec: isNum(l?.confirmed_at) ? Math.max(0, now - l.confirmed_at) : null,
         }));
         if (legs.length < 2 || legs.some((l) => !l.book || !isNum(l.price) || l.price <= 1)) return [];
-        return [{ key: r.key, event: r.event, legs, profit: r.profit, active_since: r.since, market: r.market, label: r.label }];
+        return [{ key: r.key, event: r.event, legs, profit: r.profit, active_since: r.since, market: r.market, label: r.label,
+          settlement: r.settlement, identity_verified: r.identity_verified === true }];
       });
       S.candidatesState = "available";
     } catch {
@@ -324,7 +325,10 @@ export function mount(root, ctx) {
       h("h2", { id: "arb-candidates-title" }, `Čaká na overenie Inspectorom${status === "available" ? ` (${rows.length})` : ""}`),
       rows.length ? rows.map((r) => h("article", { class: "arb-row ref-row candidate-row" },
         rowCells(r, { now: S.now, ageText: fmt.age(duration(r, S.now)), ageTitle: "Čas od nájdenia kandidáta",
-          badges: [rowBadge("Neoverené", "warn")], market: marketTitle(r),
+          badges: [rowBadge("Neoverené", "warn"),
+            ...(r.settlement !== "verified" ? [rowBadge("potenciálne nekompatibilné pravidlá vyhodnotenia", "warn")] : []),
+            ...(!r.identity_verified ? [rowBadge("párovanie zápasu neoverené", "warn")] : [])],
+          market: marketTitle(r),
           roiCls: "prelim", roiTitle: "Predbežné ROI – nejde o zaručený zisk" })))
         : h("p", { class: "muted small candidate-note" }, note));
   }
