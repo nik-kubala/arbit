@@ -113,6 +113,12 @@ function leg(bookmaker, outcome, price, stake, updated, extra = {}) {
     market_id: "m1", selection_id: `s-${outcome}`, market_name: "1X2", selection_name: outcome,
     deep_link: { betslip_url: null, market_url: null }, link: null, ...extra };
 }
+const offer = "https://www.ifortuna.sk/stavkovanie/futbal/international-13/liga-narodov/turecko-belgicko?filter=all&tab=offer";
+function eventLink(l, event_url = offer) {
+  return { schema: "surebet-deeplink/1", bookmaker: l.bookmaker, native_event_id: l.fixture,
+    native_market_id: l.market_id, native_selection_id: l.selection_id, event_url,
+    capabilities: { event_link: true }, limitations: [], best_navigation_url: "https://evil.example/market" };
+}
 function alloc(preliminary) {
   const base = { valid: true, guarantee_safe: !preliminary, preliminary: !!preliminary,
     total_stake: 100, worst_payout: 104, profit_eur: 4, profit_pct: 4,
@@ -260,7 +266,7 @@ async function main() {
   const liveGHtml = rootEl("#arblist").innerHTML;
   ok("LIVE genuine stakes", liveGHtml.includes("50.00 €") && liveGHtml.includes("zisk krytý vo všetkých stavoch"), liveGHtml.slice(0, 500));
   ok("LIVE genuine no Verify", !liveGHtml.includes("data-reval-opp"));
-  ok("LIVE genuine deep-link", liveGHtml.includes("example.test/live"));
+  ok("no unverified slip action", !liveGHtml.includes("example.test/live"));
 
   // 3) Confirmed + guarantee_safe: akčné vklady a odkazy povolené (deep_link je null => nedostupné, ale bez garancie nie)
   const conf = opp({ id: "conf1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
@@ -268,7 +274,7 @@ async function main() {
   S(ctx).arb = arbState([conf]); ctx.renderArbBody();
   const confHtml = rootEl("#arblist").innerHTML;
   ok("confirmed guarantee label", confHtml.includes("zisk krytý vo všetkých stavoch"), confHtml.slice(0, 500));
-  ok("confirmed deep-link", confHtml.includes("example.test/bet"));
+  ok("no unsupported betslip", !confHtml.includes("example.test/bet"));
 
   // 4) Nedostatočná sémantika/kurz: preliminary chýba/valid=false => žiadne vklady, žiadne výplaty
   const bad = opp({ id: "bad1", preliminary_allocation: { valid: false, preliminary: true, legs: [] }, revalidation: { status: "detected" } });
@@ -444,12 +450,29 @@ async function main() {
   // 13) Review #3 actionable event_url used, raw l.link never used when deep_link present
   {
     const confE = opp({ id: "ev1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
-    confE.legs[0].deep_link = { betslip_url: null, market_url: null, event_url: "https://www.fortuna.sk/event/9", best_navigation_url: null, limitations: [] };
+    confE.legs[0].deep_link = eventLink(confE.legs[0]);
     confE.legs[0].link = "https://evil.example/raw";
     S(ctx).arb = arbState([confE]); ctx.renderArbBody();
     const hE = rootEl("#arblist").innerHTML;
-    ok("event_url validated link used", hE.includes("fortuna.sk/event/9") && hE.includes("Zápas"), hE.slice(0, 500));
-    ok("raw l.link never rendered", !hE.includes("evil.example"));
+    ok("exact event only in isolated tab", hE.includes("turecko-belgicko?filter=all&amp;tab=offer")
+       && hE.includes('target="_blank" rel="noopener noreferrer"') && !hE.includes("evil.example"));
+    const render = (over = {}) => ctx.oppCard({ ...confE, ...over }, arbState([]), NOW0, new Set());
+    for (const over of [{ identity_verified: false }, { identity_provisional: true }, { identity_valid_until: NOW0 },
+      { actionable_until: NOW0 }, { settlement_status: "unknown" }, { state: "invalid" }, { pending_recheck: true }]) {
+      ok("blocked action: " + JSON.stringify(over), !render(over).includes('target="_blank"'));
+    }
+    ok("pending has no event action", !ctx.pendingCard(confE, NOW0).includes('target="_blank"'));
+    const l = confE.legs[0];
+    for (const bad of [{ native_event_id: "other" }, { native_market_id: "other" }, { native_selection_id: "other" },
+      { bookmaker: "Stake" }, { event_url: "https://evil.example/" }, { event_url: offer + "&legs=1" },
+      { event_url: null }, { capabilities: { event_link: false } }]) {
+      const fallback = render({ legs: [{ ...l, deep_link: { ...l.deep_link, ...bad } }] });
+      ok("reject " + JSON.stringify(bad), !fallback.includes('target="_blank"') && !fallback.includes("event-note"));
+    }
+    const second = { ...l, selection_id: "s-draw", outcome: "draw", selection_name: "Remíza" };
+    second.deep_link = eventLink(second);
+    const multi = render({ legs: [second, l, confE.legs[1]] });
+    ok("two selections on one fixture", multi.split('target="_blank"').length === 3 && multi.includes("Remíza"));
   }
   // 14) Review #5/#6/#8: invalidated+preliminary hidden; confirmed unguaranteed shows bez garancie + rounded roi; LIVE expired badge
   {
@@ -523,19 +546,20 @@ async function main() {
   {
     S(ctx).af.min = ""; S(ctx).af.mode = "all"; S(ctx).off = 0;
     const confA = opp({ id: "au1", revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
-    confA.legs[0].deep_link = { betslip_url: "https://example.test/au", market_url: null, event_url: null, limitations: [] };
+    confA.legs[0].deep_link = eventLink(confA.legs[0]);
     confA.actionable_until = NOW0 + 130; // n at render = NOW0+100 (S.off=0? now()=real now) -> use relative below
     // Render s now() založeným na S.off: nastav off tak aby now == NOW0+100
     S(ctx).off = (NOW0 + 100) - Date.now() / 1000;
     S(ctx).arb = arbState([confA]); ctx.renderArbBody();
     const hBefore = rootEl("#arblist").innerHTML;
-    ok("actionable before deadline shows money+link", hBefore.includes("50.00 €") && hBefore.includes("example.test/au"), hBefore.slice(0, 400));
+    ok("actionable before deadline shows money+link", hBefore.includes("50.00 €") && hBefore.includes('target="_blank"'));
     // Bez pollu prekroč deadline o 1 s a zavolaj tick() — karta musí prerenderovať bez akcií
     S(ctx).off = (NOW0 + 131) - Date.now() / 1000;
     let tickErr = null; try { ctx.tick(); } catch (e) { tickErr = e; }
     ok("tick no error on action expiry", tickErr === null, String(tickErr));
     const hAfter = rootEl("#arblist").innerHTML;
     ok("action expiry hides money without poll", !hAfter.includes("50.00 €") && (hAfter.includes("expirovaná") || hAfter.includes("zamietnuté")), hAfter.slice(0, 3000));
+    ok("expired action removed", !hAfter.includes('target="_blank"'));
     // null deadline na projected actionable riadku = reject aj keď identity platí
     const confNull = opp({ id: "au2", actionable_until: null, revalidation: { status: "confirmed", confirmed_profit: 4, allocation: alloc(false), legs: [] } });
     S(ctx).off = (NOW0 + 100) - Date.now() / 1000;

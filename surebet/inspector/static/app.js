@@ -2935,6 +2935,29 @@ function pendingCard(p, n) {
 }
 
 
+const eventSites = {
+  FortunaSK: ["Fortuna", /^https:\/\/www\.ifortuna\.sk\/stavkovanie\/(?:[a-z0-9-]+\/){3}[a-z0-9-]+\?filter=all&tab=offer$/],
+  NikeSK: ["Niké", /^https:\/\/www\.nike\.sk\/tipovanie\/zapas\/([1-9]\d*)$/],
+  Tipos: ["Tipos", /^https:\/\/tipkurz\.etipos\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
+  Synottip: ["SYNOTtip", /^https:\/\/sport\.synottip\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
+  Stake: ["Stake", /^https:\/\/stake\.com\/sports\/(?:[a-z0-9_-]+\/){3}[a-z0-9_-]+$/],
+  TipsportSK: ["Tipsport", /^https:\/\/www\.tipsport\.sk\/kurzy\/zapas\/[a-z0-9-]+\/([1-9]\d*)$/],
+};
+function eventAction(l) {
+  const dl = l.deep_link;
+  const site = Object.hasOwn(eventSites, l.bookmaker) && eventSites[l.bookmaker];
+  const route = site && typeof dl?.event_url === "string" && site[1].exec(dl.event_url);
+  if (!route || (route[1] && route[1] !== l.fixture) || dl.schema !== "surebet-deeplink/1"
+      || dl.capabilities?.event_link !== true || dl.bookmaker !== l.bookmaker
+      || !l.fixture || dl.native_event_id !== l.fixture || !l.market_id || dl.native_market_id !== l.market_id
+      || !l.selection_id || dl.native_selection_id !== l.selection_id
+      || dl.limitations?.includes("unverified_or_not_actionable")) {
+    return null;
+  }
+  const label = `Otvoriť ${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id} (nová karta)`;
+  return `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(label)}" title="${esc(label)}">${I.ext} Otvoriť ${site[0]}</a>`;
+}
+
 function oppCard(o, a, n, opened) {
   const ev = o.event || {};
   const stale = !a.running && o.state === "active";
@@ -3020,21 +3043,18 @@ function oppCard(o, a, n, opened) {
     ? `<details class="conf-d"><summary>Výplaty podľa výsledkov (${nums.states.length})</summary>
       <table class="tbl"><tr><th>Výsledok</th><th class="num">Výplata</th><th class="num">Zisk €</th><th class="num">Zisk %</th></tr>
       ${nums.states.map((s) => `<tr><td class="mono">${esc(s.state)}</td><td class="num mono">${fmtMoney(s.payout)}</td><td class="num mono">${fmtMoney(s.profit_eur)}</td><td class="num mono">${fmtN2(s.profit_pct)} %</td></tr>`).join("")}</table></details>` : "";
+  const canNavigate = actionable && o.actionable === true && o.identity_verified === true
+    && !isLive && !o.pending_recheck && settStatus === "compatible" && !nums.preliminary;
+  let hasEventLink = false;
   const legRows = (o.legs || []).map((l, i) => {
     const al = allocLegFor(alloc, l);
     const rl = rvLegFor(l, i);
     const legPriceEarly = (al && al.price != null ? al.price : l.price);
     const stake = showStakes && al ? numOrNull(al.stake) : null;
     const payout = showStakes && al ? (numOrNull(al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(legPriceEarly) !== null ? Math.round(stake * numOrNull(legPriceEarly) * 100) / 100 : null)) : null;
-    const dl = l.deep_link || null;
-    const rawDl = dl ? (dl.betslip_url || dl.market_url || dl.best_navigation_url || dl.event_url || null) : null;
-    const dlUrl = actionable && rawDl ? httpUrl(rawDl) : null;
-    const dlLabel = dl && dl.betslip_url ? "Tiket" : dl && (dl.market_url || dl.best_navigation_url) ? "Trh" : "Zápas";
-    const dlLim = (dl && Array.isArray(dl.limitations) && dl.limitations.length) ? dl.limitations.join(", ") : "deep_link_unavailable";
-    const legAction = !actionable ? "–"
-      : dlUrl ? `<a class="btn" href="${esc(dlUrl)}" target="_blank" rel="noopener noreferrer" title="Overený deep-link (${esc(dlLabel)}): len navigácia, bez automatickej stávky.">${I.ext} ${dlLabel}</a>`
-      : dl ? `<span class="dim" title="${esc(dlLim)}">nedostupné</span>`
-      : `<span class="dim" title="${esc(dlLim)}">nedostupné</span>`;
+    const link = canNavigate && eventAction(l);
+    if (link) hasEventLink = true;
+    const legAction = !canNavigate ? "–" : link || '<span class="note">Bez priameho odkazu. Zápas vyhľadaj podľa tímov a času.</span>';
     const legPrice = legPriceEarly;
     const age = quoteAgeHtml(legQuoteTs(l, rl, al), n);
     return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
@@ -3059,7 +3079,8 @@ function oppCard(o, a, n, opened) {
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
       ${settBanner}
       ${allocSummary}
-      <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
+      <table class="tbl arb-legs"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
+      ${hasEventLink ? '<div class="note event-note">Odkaz otvorí zápas v novej karte. Trh a tip vyber ručne a skontroluj kurz.</div>' : ""}
       ${statesTable}
       ${mcf ? `<details class="conf-d"${opened.has(o.key) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
         <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
@@ -3529,10 +3550,14 @@ function setConn(cls, text) {
 }
 
 // Aj pri uspatom časovači rozhoduje o kliku aktuálny deadline, nie posledné vykreslenie.
+function checkEventExpiry(e) {
+  const link = e.target.closest?.("#arblist a.event-action");
+  if (!link) return;
+  const row = link.closest("[data-proof-until]");
+  if (!(+row?.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); }
+}
+for (const type of ["click", "auxclick", "contextmenu"]) document.addEventListener(type, checkEventExpiry, true);
 document.addEventListener("click", async e => {
-  const row = e.target.closest?.("#arblist a.btn[target='_blank']")?.closest("[data-proof-until]");
-  const rowActionUntil = row ? (row.dataset.actionUntil !== "" && row.dataset.actionUntil != null ? +row.dataset.actionUntil : +row.dataset.proofUntil) : null;
-  if (row && !(rowActionUntil > now())) { e.preventDefault(); renderArbList(); return; }
   const revalBtn = e.target.closest?.("[data-reval-opp]");
   if (revalBtn) {
     const key = revalBtn.getAttribute("data-reval-opp");
@@ -3704,7 +3729,7 @@ document.addEventListener("click", async e => {
 }, true);
 function tick() {
   const n = now();
-  if ($$("[data-proof-until]").some(el => { const au = el.dataset.actionUntil !== "" && el.dataset.actionUntil != null ? +el.dataset.actionUntil : +el.dataset.proofUntil; return !(au > n); })) renderArbList();
+  if ($$("[data-proof-until]").some(el => !(+el.dataset.proofUntil > n))) renderArbList();
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-quote-ts]")) el.textContent = ago(Math.max(0, n - +el.dataset.quoteTs)); // dynamický vek: now − confirmed_at
   for (const el of $$("[data-until]")) if (n > +el.dataset.until) el.remove();

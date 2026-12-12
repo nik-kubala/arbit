@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -27,7 +28,7 @@ from itertools import combinations
 
 from .. import config, consistency, match_profiles, settlement
 from ..arbitrage import classify_opportunities
-from ..bookmakers.tipos.mapping import resolve_event_link as tipos_event_link
+from ..ingestion.contract import Fixture, OPEN
 from ..ingestion import deeplink, freshness
 from ..ingestion.contract import market_confirmed_at
 from ..incremental_match import MatchMemo
@@ -51,6 +52,51 @@ PROMOTE_MIN_INPUTS = 20
 PROMOTE_MIN_COVERAGE = 0.5
 STORE_KEY = {"A": "production", "B": "shadow"}
 _MISSING = object()
+
+
+def _prematch_event_url(book: str, fx: Fixture) -> str | None:
+    """Iba trasy doložené v SK klientoch, nikdy názvy z párovania ani ID štatistík."""
+    if fx.live or fx.identity_conflict or fx.status != OPEN or not fx.sport_raw:
+        return None
+    fid = fx.id
+    url = fx.url or fx.extra.get("event_url") or ""
+    if not isinstance(url, str) or not isinstance(fid, str):
+        return None
+    if book == "FortunaSK":
+        if (fx.extra.get("kind") == "PREMATCH" and re.fullmatch(r"ufo:mtch:[\w-]+", fid)
+                and re.fullmatch(r"https://www\.ifortuna\.sk/stavkovanie/(?:[a-z0-9][a-z0-9-]*/){3}"
+                                 r"[a-z0-9][a-z0-9-]*(?:\?filter=all&tab=offer)?", url)):
+            return url.partition("?")[0] + "?filter=all&tab=offer"
+        return None
+    if book == "Stake":
+        path, slug = fx.extra.get("tournament_path"), fx.refs.get("stake-slug")
+        if (path and slug and fx.competition_id and fx.competition_id == fx.extra.get("tournament_id")
+                and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", fid)
+                and re.fullmatch(r"https://stake\.com/sports/(?:[a-z0-9_-]+/){3}[a-z0-9_-]+", url)
+                and url == f"https://stake.com/sports/{fx.sport_raw}/{path}/{slug}"):
+            return url
+        return None
+    if not re.fullmatch(r"[1-9][0-9]*", fid):
+        return None
+    if book == "TipsportSK":
+        match = re.fullmatch(r"https://www\.tipsport\.sk/kurzy/zapas/[a-z0-9][a-z0-9-]*/([0-9]+)", url)
+        return url if match and match[1] == fid else None
+    if book == "NikeSK":
+        target = f"https://www.nike.sk/tipovanie/zapas/{fid}"
+        # Starší adaptér dodáva iba sekciu športu, nie zápas.
+        if not url or url == target or re.fullmatch(r"https://www\.nike\.sk/tipovanie/[a-z0-9-]+", url):
+            return target
+    if book in ("Tipos", "Synottip"):
+        # Klient číta CategoryId priamo zo zápasu; competition_id patrí uzlu stromu.
+        category = fx.extra.get("category_id")
+        if not isinstance(category, str) or not re.fullmatch(r"xx[0-9]+", category):
+            return None
+        host = "tipkurz.etipos.sk" if book == "Tipos" else "sport.synottip.sk"
+        base = f"https://{host}/zapas/{fid}"
+        target = f"{base}c{category}"
+        if not url or url in (base, target):
+            return target
+    return None
 
 
 def _num(v):
@@ -1966,12 +2012,21 @@ class ArbSearch:
             fx = current[0] if current else None
             m = next((x for x in fx.markets if x.id == mid), None) if fx else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
-            if fx is not None:
-                if leg.bookmaker == "Tipos" and not fx.live:
-                    dl_obj = tipos_event_link(fx, market=m, selection=s, verified=is_verified)
-                else:
-                    dl_obj = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s, verified=is_verified)
-                dl = dl_obj.as_dict()
+            if fx is not None and not live and leg.bookmaker in (
+                    "FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"):
+                # Kontrakt len pre túto natívnu nohu, nie plošné povolenie odkazov z katalógu.
+                book = leg.bookmaker
+                target = (_prematch_event_url(book, fx)
+                          if is_verified and fx.id == fid and m and m.status == OPEN and s and s.offered else None)
+                caps = deeplink.DeepLinkCapabilities(
+                    book, deeplink.DEFAULT_CAPABILITIES[book].allowed_domains, event_link=bool(target),
+                    limitations=("market_link_unverified", "prefill_betslip_unverified"))
+                dl = deeplink.DeepLinkTarget(
+                    book, fid, mid, sid, event_url=target, capabilities=caps,
+                    limitations=caps.limitations if target else ("event_url_unavailable",)).as_dict()
+            elif fx is not None:
+                dl = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s,
+                                                verified=is_verified).as_dict()
             else:
                 dl = {
                     "schema": deeplink.SCHEMA,

@@ -171,7 +171,19 @@ flowchart TB
      - **Úroveň 2 — Odkaz na trh/výber:** kde ho stávkovka preukázateľne podporuje.
      - **Úroveň 3 — Predvyplnený tiket (betslip prefill):** nižšia priorita, iba kde existuje legitímny mechanizmus; **nikdy** nepodáva ani nepotvrdzuje stávku, nikdy neautomatizuje prihlásenie, nikdy nie je aktívny pre neoverenú arbitráž.
    - Povinná validácia HTTPS schémy, povolených domén stávkovky a odstránenie/zamietnutie akýchkoľvek tokenov, session ID či prihlasovacích údajov. Žiadne hádané URL; nepodporované úrovne sú explicitne označené.
-   - Prvá iterácia: **Fortuna, Niké, Tipos (len offline z uchovaných dôkazov)**; Tipsport je mimo rozsahu počas obmedzenia prístupu. Generovanie vlastnia adaptéry, zdieľané vykreslenie v Inspectore vlastní Matching & Arbitrage.
+   - **Klasický Inspector (`/#/arb`, PREMATCH):** `ArbSearch._record` číta aktuálnu natívnu udalosť podľa stávkovky, zdroja, zápasu a trhu. `deep_link.event_url` patrí iba konkrétnemu výberu v tomto trhu. `Lane.view` odkaz odoberie pri strate akčnosti. Karta kontroluje aj zhodu všetkých ID, potvrdenie, kompatibilitu vyhodnotenia a platnosť kurzu i identity pri kliknutí. Bez spoľahlivej trasy odporučí ručné hľadanie podľa tímov a času.
+   - **Rozsah overenia (12. 12. 2026):** uložené oficiálne klienty, záznamy a údaje adaptérov. Dostupnosť cieľov zo SR ani správanie tiketu po navigácii a prihlásení neboli overené na živých stránkach. Používateľ ručne vyberie trh a tip a skontroluje kurz.
+
+   | Stávkovka | Priamy zápas | Presný trh | Predvyplnenie | Prihlásenie |
+   |---|---|---|---|---|
+   | Fortuna | Natívna SEO cesta so štyrmi časťami a `?filter=all&tab=offer` | Neoverené | `legs` môže zmeniť existujúci tiket | Nutné na podanie |
+   | Niké | `/tipovanie/zapas/{sportEventId}`, nie sekcia športu | Neoverené | Import môže nahradiť výbery | Nutné na podanie |
+   | Tipos | `/zapas/{Id}c{CategoryId}` priamo zo zápasu, nie z uzla stromu | Neoverené | Verejný import nedoložený | Nutné na podanie |
+   | SYNOTtip | `/zapas/{Id}c{CategoryId}` priamo zo zápasu, nie z uzla stromu | Neoverené | Verejný import nedoložený | Nutné na podanie |
+   | Stake | Šport, kategória, turnaj a slug toho istého UUID | Neoverené | Nedoložené | Neoverené |
+   | Tipsport | `match.url` s koncovým `matchId` | Neoverené | Nedoložené | Neoverené |
+
+   Úrovne 2 a 3 nie sú zapnuté. Ani požiadavka na prihlásenie pri podaní nedokazuje, že anonymný import funguje.
 
 5. **Overlap signál, Refresh/Boost, `staleSister`, Review Queue + XLSX, Proxy a Outage Alerting `[INTEGROVANÉ VO VLNE 2B]`:**
    - **Overlap (`surebet-overlap/1`):** producent v Inspectore (`overlap_export.py`, opravený Wave 1 defekt `comp.sbs`/`p.groups` v `arb.py`) ↔ konzumenty vo Fortune, Tipose a Gateway (`overlap.py` súbor + loopback HTTP, `overlap.mjs`).
