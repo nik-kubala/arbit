@@ -473,6 +473,47 @@ async function main() {
     second.deep_link = eventLink(second);
     const multi = render({ legs: [second, l, confE.legs[1]] });
     ok("two selections on one fixture", multi.split('target="_blank"').length === 3 && multi.includes("Remíza"));
+    const nike = { ...l, bookmaker: "NikeSK", fixture: "1016735749", market_id: "966738787", selection_id: "49" };
+    const event = "https://www.nike.sk/tipovanie/zapas/1016735749";
+    const slip = event + "?betId=966738787&selectionCode=49";
+    const slipLeg = (url) => ({ ...nike, deep_link: { ...eventLink(nike, event),
+      capabilities: { event_link: true, prefill_betslip: true }, betslip_url: url } });
+    const imported = render({ legs: [slipLeg(slip)] });
+    ok("opt-in slip separate from plain event", imported.includes(`href="${event}"`)
+      && imported.includes(`data-slip="${slip.replace("&", "&amp;")}"`) && !imported.includes(`href="${event}?`));
+    for (const bad of [slip + "&stake=5", slip.replace("=49", "=50"), slip.replace("nike.sk", "evil.test")]) {
+      ok("reject mismatched slip " + bad, !render({ legs: [slipLeg(bad)] }).includes("data-slip="));
+    }
+    for (const over of [{ actionable_until: NOW0 }, { live: true }, { pending_recheck: true }]) {
+      ok("no stale slip " + JSON.stringify(over), !render({ ...over, legs: [slipLeg(slip)] }).includes("data-slip="));
+    }
+    const fortuna = { ...l, fixture: "ufo:mtch:1yi-0ba", market_id: "ufo:mkt:1yi-0ba-01b",
+      selection_id: "ufo:opt:1yi-0ba-01b-00" };
+    const product = offer + "&productSelections=PREMATCH-ufo%3Aopt%3A1yi-0ba-01b-00";
+    fortuna.deep_link = { ...eventLink(fortuna), capabilities: { event_link: true, prefill_betslip: true },
+      betslip_url: product };
+    ok("Fortuna imports one PREMATCH option", render({ legs: [fortuna] }).includes("data-slip="));
+    const deadline = vm.runInContext("now()", ctx) + 60;
+    const row = { dataset: { proofUntil: deadline } };
+    const button = { dataset: { slip: product, pick: "Fortuna" }, isConnected: true, closest: () => row };
+    const click = async () => {
+      for (const fn of documentMock._listeners.click)
+        await fn({ target: { closest: sel => sel.includes("[data-slip]") ? button : null } });
+    };
+    const opened = [];
+    ctx.window.open = (...args) => opened.push(args);
+    ctx.confirm = () => false;
+    await click();
+    ctx.confirm = () => { row.dataset.proofUntil = 0; return true; };
+    await click();
+    ok("cancel and expiry during confirmation never navigate", opened.length === 0);
+    row.dataset.proofUntil = deadline;
+    ctx.confirm = () => true;
+    await click();
+    ok("confirmed pick opens once without opener or referrer",
+      JSON.stringify(opened) === JSON.stringify([[product, "_blank", "noopener,noreferrer"]]));
+    delete ctx.window.open;
+    delete ctx.confirm;
   }
   // 14) Review #5/#6/#8: invalidated+preliminary hidden; confirmed unguaranteed shows bez garancie + rounded roi; LIVE expired badge
   {

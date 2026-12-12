@@ -2943,6 +2943,17 @@ const eventSites = {
   Stake: ["Stake", /^https:\/\/stake\.com\/sports\/(?:[a-z0-9_-]+\/){3}[a-z0-9_-]+$/],
   TipsportSK: ["Tipsport", /^https:\/\/www\.tipsport\.sk\/kurzy\/zapas\/[a-z0-9-]+\/([1-9]\d*)$/],
 };
+function validSlip(l, dl) {
+  if (dl.capabilities.prefill_betslip !== true || !dl.betslip_url) return false;
+  if (l.bookmaker === "FortunaSK") {
+    const opt = /^ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+$/.exec(l.selection_id);
+    return opt && l.fixture === `ufo:mtch:${opt[1]}` && l.market_id === `ufo:mkt:${opt[1]}-${opt[2]}`
+      && dl.betslip_url === `${dl.event_url}&productSelections=PREMATCH-${encodeURIComponent(l.selection_id)}`;
+  }
+  return l.bookmaker === "NikeSK" && [l.fixture, l.market_id, l.selection_id].every(
+    id => typeof id === "string" && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)))
+    && dl.betslip_url === `${dl.event_url}?betId=${l.market_id}&selectionCode=${l.selection_id}`;
+}
 function eventAction(l) {
   const dl = l.deep_link;
   const site = Object.hasOwn(eventSites, l.bookmaker) && eventSites[l.bookmaker];
@@ -2954,8 +2965,11 @@ function eventAction(l) {
       || dl.limitations?.includes("unverified_or_not_actionable")) {
     return null;
   }
-  const label = `Otvoriť ${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id} (nová karta)`;
-  return `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(label)}" title="${esc(label)}">${I.ext} Otvoriť ${site[0]}</a>`;
+  const pick = `${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id}`;
+  const label = esc(`Otvoriť ${pick} (nová karta)`);
+  const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť ${site[0]}</a>`;
+  if (!validSlip(l, dl)) return event;
+  return `<div class="leg-actions">${event}<button type="button" class="btn event-action" data-slip="${esc(dl.betslip_url)}" data-pick="${esc(pick)}" aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť tiket</button></div>`;
 }
 
 function oppCard(o, a, n, opened) {
@@ -3080,7 +3094,7 @@ function oppCard(o, a, n, opened) {
       ${settBanner}
       ${allocSummary}
       <table class="tbl arb-legs"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
-      ${hasEventLink ? '<div class="note event-note">Odkaz otvorí zápas v novej karte. Trh a tip vyber ručne a skontroluj kurz.</div>' : ""}
+      ${hasEventLink ? '<div class="note event-note">„Otvoriť“ zobrazí iba zápas. Pred podaním skontroluj výber, kurz a vklad aj po prihlásení.</div>' : ""}
       ${statesTable}
       ${mcf ? `<details class="conf-d"${opened.has(o.key) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
         <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
@@ -3558,6 +3572,15 @@ function checkEventExpiry(e) {
 }
 for (const type of ["click", "auxclick", "contextmenu"]) document.addEventListener(type, checkEventExpiry, true);
 document.addEventListener("click", async e => {
+  const slip = e.target.closest?.("#arblist button[data-slip]");
+  if (slip) {
+    const row = slip.closest("[data-proof-until]");
+    if (!(+row?.dataset.proofUntil > now())) return renderArbList();
+    if (!confirm(`${slip.dataset.pick}\n\nPredvyplnenie môže zmeniť alebo nahradiť existujúci tiket. Pokračuj len s prázdnym tiketom. Stávku tým nepodáš.\n\nOtvoriť predvyplnený tiket v novej karte?`)) return;
+    if (!slip.isConnected || !(+row.dataset.proofUntil > now())) return renderArbList();
+    window.open(slip.dataset.slip, "_blank", "noopener,noreferrer");
+    return;
+  }
   const revalBtn = e.target.closest?.("[data-reval-opp]");
   if (revalBtn) {
     const key = revalBtn.getAttribute("data-reval-opp");

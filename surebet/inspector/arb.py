@@ -25,6 +25,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
+from urllib.parse import urlencode
 
 from .. import config, consistency, match_profiles, settlement
 from ..arbitrage import classify_opportunities
@@ -97,6 +98,28 @@ def _prematch_event_url(book: str, fx: Fixture) -> str | None:
         if not url or url in (base, target):
             return target
     return None
+
+
+def _prematch_link(book, fid, mid, sid, target, *, actionable=False):
+    """Import jedného výberu iba z overeného cieľa; bežná navigácia nemení tiket."""
+    params = {}
+    if actionable and target and book == "FortunaSK":
+        option = re.fullmatch(r"ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+", sid)
+        if option and fid == f"ufo:mtch:{option[1]}" and mid == f"ufo:mkt:{option[1]}-{option[2]}":
+            params = {"productSelections": "PREMATCH-" + sid}
+    elif (actionable and target and book == "NikeSK"
+          and all(re.fullmatch(r"[1-9][0-9]{0,15}", x) and int(x) < 2**53 for x in (fid, mid, sid))):
+        # Pri duplicitnom tipe má ID lokálnu príponu „/index“, nie jednoznačný selectionCode.
+        params = {"betId": mid, "selectionCode": sid}
+    slip = target + ("&" if "?" in target else "?") + urlencode(params) if params else None
+    caps = deeplink.DeepLinkCapabilities(
+        book, deeplink.DEFAULT_CAPABILITIES[book].allowed_domains, event_link=bool(target),
+        prefill_betslip=bool(params), required_params=tuple(params),
+        limitations=("market_link_unverified", "check_existing_slip") if params else
+                    ("market_link_unverified", "prefill_betslip_unverified"))
+    return deeplink.DeepLinkTarget(
+        book, fid, mid, sid, event_url=target, betslip_url=slip, prefill_params=params, capabilities=caps,
+        limitations=caps.limitations if target else ("event_url_unavailable",)).as_dict()
 
 
 def _num(v):
@@ -911,6 +934,11 @@ class Lane:
                     a = by_key.get((leg.get("bookmaker"), leg.get("fixture"), leg.get("market_id"),
                                     leg.get("selection_id"))) or {}
                     m = dict(leg)
+                    # Import patrí len do potvrdeného pohľadu, nikdy do archívneho záznamu.
+                    target = (leg.get("deep_link") or {}).get("event_url")
+                    if a and not row.get("live") and target and leg["bookmaker"] in ("FortunaSK", "NikeSK"):
+                        m["deep_link"] = _prematch_link(leg["bookmaker"], leg["fixture"], leg["market_id"],
+                                                        leg["selection_id"], target, actionable=True)
                     if a.get("stake") is not None:
                         m["stake"] = a["stake"]
                     if a.get("payout") is not None:
@@ -2018,12 +2046,7 @@ class ArbSearch:
                 book = leg.bookmaker
                 target = (_prematch_event_url(book, fx)
                           if is_verified and fx.id == fid and m and m.status == OPEN and s and s.offered else None)
-                caps = deeplink.DeepLinkCapabilities(
-                    book, deeplink.DEFAULT_CAPABILITIES[book].allowed_domains, event_link=bool(target),
-                    limitations=("market_link_unverified", "prefill_betslip_unverified"))
-                dl = deeplink.DeepLinkTarget(
-                    book, fid, mid, sid, event_url=target, capabilities=caps,
-                    limitations=caps.limitations if target else ("event_url_unavailable",)).as_dict()
+                dl = _prematch_link(book, fid, mid, sid, target)
             elif fx is not None:
                 dl = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s,
                                                 verified=is_verified).as_dict()

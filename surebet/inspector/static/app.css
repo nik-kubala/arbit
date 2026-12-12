@@ -306,6 +306,7 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
 .opp-h .s { color: var(--muted); font-size: 12px; }
 .opp .tbl td, .opp .tbl th { padding-left: 14px; }
 .event-action { color: var(--accent); min-height: 34px; text-decoration: none; }
+.leg-actions { display: grid; gap: 5px; }
 .event-note { padding: 8px 14px; }
 @media (max-width: 900px) {
   .arb-legs, .arb-legs tbody { display: block; }
