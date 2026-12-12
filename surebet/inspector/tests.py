@@ -693,6 +693,9 @@ def test_diagnostic_arbitrage() -> None:
                 hub.poll(ep)
                 arb.run_once()
                 assert arb.state()["opportunities"][0]["state"] == "active"
+                # Jedna aktívna príležitosť nesmie pripútať kurzy celej fázy až do ďalšieho výpočtu.
+                ((sb, _, native),) = arb.lanes["A"]._active.values()
+                assert set(native) == set(sb.event.members) == {f"{A}:left", f"{B}:right"}
                 # Zmena registra medzi cyklami zneplatní aj nezmenené kurzy.
                 store.record_verified_binding("competition", A, "prematch", "soccer", "liga", "liga",
                                               provenance="Offline fixture", author="test")

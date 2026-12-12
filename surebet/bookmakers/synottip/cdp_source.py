@@ -158,16 +158,31 @@ def _merged(base: Fixture, overlay: Fixture, after: float | None = None) -> tupl
     aj so svojimi časmi (staré ceny sa novým časom nepotvrdzujú). `after` obmedzí `overlay` na trhy
     potvrdené neskôr než `after` (novší zoznam obnovil len svoje trhy, zvyšok je z detailu).
     -> (trhy, id trhov `base`, ktoré overlay nepotvrdil)."""
-    over = {m.id: m for m in overlay.markets
-            if after is None or (m.confirmed_at if m.confirmed_at is not None else overlay.confirmed_at) > after}
+    over = {m.id: m for m in overlay.markets}
+    newer = None if after is None else {
+        m.id for m in overlay.markets
+        if (m.confirmed_at if m.confirmed_at is not None else overlay.confirmed_at) > after}
     kept: set[str] = set()
     out: list[Market] = []
     for m in base.markets:
         nxt = over.pop(m.id, None)
-        out.append(nxt if nxt is not None else m)
         if nxt is None:
             kept.add(m.id)
-    return tuple(out) + tuple(over.values()), kept
+            out.append(m)
+            continue
+        if newer is not None and m.id in newer:
+            out.append(nxt)
+            continue
+        if newer is not None:
+            kept.add(m.id)
+        old, fresh = (m, nxt) if after is None else (nxt, m)
+        # Pri potvrdení OddsStore ponechá pôvodné výbery. Porovnanie Selection vynecháva extra.
+        if fresh.selections == old.selections and all(
+                a.extra == b.extra for a, b in zip(fresh.selections, old.selections)):
+            fresh = replace(fresh, selections=old.selections)
+        out.append(fresh)
+    out.extend(m for m in over.values() if newer is None or m.id in newer)
+    return tuple(out), kept
 
 
 class CaptureSource:

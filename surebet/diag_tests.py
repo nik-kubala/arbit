@@ -1,6 +1,7 @@
 """Testy diagnostík mimo skenovacieho vlákna (WP4.2, plán 10.3 bod 4): sken uverejní len snapshot,
 výpočty bežia na vlastnom timere (DIAG_INTERVAL_SEC) a do state.json sa pripájajú zámkom – nikdy
 nesmú spomaliť sken, ani sa navzájom vymazať so zápisom skenu. Beží: python -m surebet.tests."""
+import weakref
 import json
 import tempfile
 import time
@@ -83,9 +84,18 @@ def run():
         assert stubs["_research"]["n"] == 0, "LIVE research nepatrí do prematch behu"
         # 3) interval: ten istý snapshot dvakrát nie; nový až po DIAG_INTERVAL_SEC
         assert main._diag_tick() is False, "už prebratý snapshot sa nesmie počítať znova"
-        main._diag_publish([_event()])
+        consumed = _event()
+        ref = weakref.ref(consumed)
+        main._diag_publish([consumed], [[consumed]], continuous=True)
+        del consumed
+        assert ref() is None, "medzi intervalmi netreba držať starú ponuku trvalého skenera"
+        queued = _event()
+        ref = weakref.ref(queued)
+        main._diag_publish([queued])
+        del queued
         assert main._diag_tick(now=time.time() + 100) is False, "pred uplynutím intervalu nič"
         assert main._diag_tick(now=time.time() + 301) is True, "nový snapshot po intervale prebehnúť má"
+        assert ref() is None, "po prebratí nesmie diagnostika vlastniť celý sken"
         # 4) LIVE snapshot: _research beží v timeri (nie v skene)
         assert main._diag_publish([_event("l")], live=True) is None
         assert main._diag_tick(now=time.time() + 999) is True

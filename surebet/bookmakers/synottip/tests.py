@@ -1005,6 +1005,30 @@ def test_cdp_source_full_list_proves_complete_and_replaces_markets():
     assert {m for _, m, at in delta.market_confirmed if at == t + 90} == {m.id for m in fx.markets}
 
 
+def test_refresh_does_not_duplicate_native_inventory():
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    store = OddsStore(lambda: t)
+    page = list_page([101, 102], 2)
+    for i in range(5):
+        t += 1
+        assert src.accept(page_item(page, skip=0, top=3, pass_=i + 1, at=t)) is None
+        batch, = src.collect()
+        assert store.apply(batch).status == "applied"
+        for fx in store.sources(batch.bookmaker, t)[0].fixtures:
+            for m, current in zip(fx.markets, src._fixtures[fx.id].markets, strict=True):
+                assert m.confirmed_at == current.confirmed_at == t
+                assert m.selections is current.selections, "rovnaké kurzy ostali v adaptéri aj v store dvakrát"
+
+    # Dataclass porovnanie ignoruje extra. Aj pri nezmenenom kurze musí adaptér zachovať nové metadáta.
+    fx = src._fixtures["101"]
+    m = fx.markets[0]
+    changed = replace(m.selections[0], extra={"state": 9})
+    updated = replace(m, selections=(changed, *m.selections[1:]), confirmed_at=t + 1)
+    src._apply(replace(fx, markets=(updated,), complete=False, confirmed_at=t + 1), "")
+    assert src._fixtures["101"].markets[0].selections[0].extra == {"state": 9}
+
+
 def test_cdp_source_running_pass_keeps_last_complete_coverage():
     """Zber beží nepretržite (24 športov, futbal 4 strany), takže dávka nejakého športu takmer vždy beží.
     Bežiaca bezchybná dávka po úplnej predošlej nesmie hlásiť neúplné pokrytie ani čakajúce zápasy; neukončená

@@ -1928,7 +1928,9 @@ class ArbSearch:
             rating = confidence.for_legs(pairs_by_event[sb.event.id], selected)
             if rating is not None:
                 score, pairs = rating
-                yield sb, {"score": score, "pairs": [asdict(p) for p in pairs]}, native
+                # _active potrebuje pôvodné objekty členov, nie kurzy všetkých zápasov fázy.
+                members = {mid: native[mid] for mid in sb.event.members}
+                yield sb, {"score": score, "pairs": [asdict(p) for p in pairs]}, members
 
     @staticmethod
     def _verified_confidence(sb):

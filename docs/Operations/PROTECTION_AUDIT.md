@@ -1,5 +1,15 @@
 # Audit ochrán produkčného zberu na proxmox2
 
+## Pamäť PREMATCH — 12. 12. 2026
+
+Pri poklese `MemAvailable` rozlišuj živé objekty, voľné bloky v arénach a zdieľané stránky. Súčet RSS Chrome ani historické maximá rôznych procesov neurčujú príčinu STOP. Prah ostáva 8 GiB; po STOP sa zber neobnovuje automaticky.
+
+- Scanner pri trvalom zbere odovzdá diagnostike až sken po uplynutí intervalu. Po prevzatí uvoľní slot; jednorazový sken a samostatný interval LIVE ostávajú zachované.
+- Inspector pri diagnostickej príležitosti drží pôvodné objekty všetkých členov zápasu, nie export celej fázy. Kontrola konkurentov párovania, identity a natívnych cien ostáva povinná.
+- Gateway pri obnove ponuky SYNOTtipu zdieľa nezmenené výbery vrátane kontroly `extra`. Nový čas patrí iba pozorovanému trhu. `denied` a generácie nie sú súčasťou opravy.
+
+Offline replay na Pythone 3.13 pri rovnakých vstupoch: po odpojení zdroja v Scanneri ostalo 0 namiesto 8 275 objektov `Quote` (šesť cyklov). V Inspectore po stiahnutí 200 nesúvisiacich zápasov ostalo 6 namiesto 606 kurzov (40 cyklov). V Gatewayi postupná obnova 24 zápasov zvýšila počet `Selection` z 18 096 na 36 192; po oprave ostalo 18 096 aj po 400 krokoch. Ide o zbytočné kópie a dlhšiu životnosť, nie dôkaz neobmedzeného rastu alebo vysvetlenie celej historickej spotreby hostiteľa.
+
 ## Nasadenie zmien — 5. 12. 2026, 22:21 CET
 
 **Zber ostal zastavený.** Globálne schválenie `/run/surebet-server/live-approved` chýba, `surebet-server.target` je neaktívny. Fortuna, Tipos, Gateway, PREMATCH Node/Chrome/Xvfb a Scanner majú PID 0 a nezmenený čas posledného štartu. Pri nasadení neodišla žiadna požiadavka do stávkovej kancelárie.

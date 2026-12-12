@@ -254,13 +254,19 @@ def _state_write(path: Path, payload: dict) -> None:
         _write_json_atomic(path, current)
 
 
-def _diag_publish(events: list, pair_sources: list | None = None, live: bool = False) -> None:
+def _diag_publish(events: list, pair_sources: list | None = None, live: bool = False, *,
+                  continuous: bool = False) -> None:
     """Sken odovzdá výsledok diagnostikám (WP4.2) – len odkazy (kontrakt scanneru: zdroje ani
     spárované zápasy sa po skene nijako nemenia, kurzy sú immutable objekty)."""
     if not config.DIAG_INTERVAL_SEC:
         return
     with _DIAG_LOCK:
-        _DIAG["snaps"]["live" if live else "pre"] = (time.time(), pair_sources, events, live)
+        kind = "live" if live else "pre"
+        now = time.time()
+        # Trvalý skener dodá čerstvý sken po intervale; medzičasom netreba držať celú ponuku.
+        if continuous and now - _DIAG[f"last_{kind}"] < config.DIAG_INTERVAL_SEC:
+            return
+        _DIAG["snaps"][kind] = (now, pair_sources, events, live)
 
 
 def _diag_run(snapshot) -> dict:
@@ -293,6 +299,7 @@ def _diag_tick(now: float | None = None) -> bool:
                     or now - _DIAG[f"last_{kind}"] < config.DIAG_INTERVAL_SEC):
                 continue
             _DIAG[f"last_{kind}"] = now     # nárok sa berie pred behom: po chybe sa kolo nezacyklí
+            _DIAG["snaps"][kind] = None
         ran = True
         try:
             patch = _diag_run(snap)
@@ -3521,7 +3528,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     except OSError:
         log.exception("Zápis stavu zlyhal")
     if not live:
-        _diag_publish(events, pair_sources)   # WP4.2: diagnostiky spočíta vlastné vlákno z tohto snapshotu
+        _diag_publish(events, pair_sources, continuous=feed is not None)
     return new
 
 
