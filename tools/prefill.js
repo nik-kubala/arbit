@@ -12,23 +12,97 @@ leg => {
       if (fiber.memoizedProps?.[field] != null) return fiber.memoizedProps;
     }
   }
+  const observed = text => {
+    const price = Number(text?.replace(',', '.'));
+    return /^\d+[.,]\d{2}$/.test(text) && price > 1 ? {price} : false;
+  };
+  const clickPrice = button => {
+    if (!button?.checkVisibility() || button.matches(':disabled,.disabled') ||
+        button.closest('form,[inert],[aria-disabled=true]')) return false;
+    button.scrollIntoView({block:'center', behavior:'instant'});
+    const r = button.getBoundingClientRect();
+    if (!button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) ||
+        !(Date.now() < Math.min(leg.until, leg.native_start) * 1000)) return false;
+    if (leg.mode !== 'select') return leg.mode === 'preview';
+    button.click();
+    return 'clicked';
+  };
+  const lines = document.body.innerText.split('\n');
+  if (top !== window || document.visibilityState !== 'visible') return false;
+  if (leg.bookmaker === 'NikeSK' || leg.bookmaker === 'FortunaSK') {
+    if (location.href !== leg.deep_link.event_url) return false;
+    const price = leg.price.toFixed(2);
+    if (leg.bookmaker === 'NikeSK') {
+      const teams = leg.event_name.replace(' – ', ' - ');
+      if (!lines.includes('Prihlásiť sa') || Date.parse(leg.expiration) !== leg.native_start*1000) return false;
+      if (leg.verify) {
+        const row = one(document,'[data-atid=ts-pick-view]');
+        const field = one(document,'input[data-atid=te-simple-stake-input]');
+        const parts = row?.innerText.split('\n');
+        const date = new Intl.DateTimeFormat('sk-SK', {timeZone:'Europe/Bratislava',day:'2-digit',
+          month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+          .format(new Date(leg.native_start*1000)).replace(/\.\s+/g,'.').replace(',', '');
+        return !!(field?.checkVisibility() && field.matches(':read-write:enabled') && row?.checkVisibility() &&
+          parts.length === 5 && parts[0] === teams.replace(' - ','vs') && parts[1] === `Zápas${leg.selection_name}` &&
+          parts[2].replace(/^\d+ /,'') === leg.native_competition && parts[3] === date && parts[4] === price);
+      }
+      const empty = one(document,'.te-empty .te-empty-text');
+      if (!empty?.checkVisibility() || empty.innerText.trim() !== 'Váš tiket je prázdny' ||
+          document.querySelector('[data-atid=ts-pick-view]')) return false;
+      const selector = `[data-atid=bet-group-view][data-match-id="${CSS.escape(leg.fixture)}"] `+
+        `[data-game-state=PREMATCH][title$="Bet ID: ${CSS.escape(leg.market_id)}"] a[data-atid=n1-bet-box][href=""]`;
+      const cells = [...document.querySelectorAll(selector)].filter(a=>{
+        const group = a.closest('[data-match-id]').dataset;
+        return group.participants === teams && group.tournament === leg.native_competition &&
+          a.closest('[data-game-state]').title.includes('\nZápas | ') && a.querySelector('.bet-left')?.title === leg.selection_name;
+      });
+      if (cells.length !== 1) return false;
+      const quote = observed(one(cells[0],'[data-atid=n1-bet-odd]')?.innerText);
+      if (!quote || quote.price !== leg.native_price) return false;
+      return leg.mode === 'quote' ? quote : quote.price === leg.price && clickPrice(cells[0]);
+    }
+    const ids = /^ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+$/.exec(leg.selection_id);
+    if (!ids || leg.fixture !== `ufo:mtch:${ids[1]}` || leg.market_id !== `ufo:mkt:${ids[1]}-${ids[2]}` ||
+        !leg.selection_long || !leg.event_name.split(' - ').every(team=>lines.includes(team))) return false;
+    if (leg.verify) {
+      const text = lines.slice(lines.indexOf('SOLO'));
+      return lines.filter(x=>x==='SOLO').length === 1 && [leg.event_name,leg.market_name,leg.selection_long,price]
+        .every(x=>text.includes(x));
+    }
+    const b = one(document, `button.odds-button[data-id="${CSS.escape(leg.selection_id)}"]`);
+    if (!b || !lines.includes('Tiket je prázdny') || b.matches('[aria-pressed=true]') ||
+        one(b.closest('div:has(h2)') || document,'h2')?.innerText.trim() !== leg.market_name) return false;
+    const o = JSON.parse(b.dataset.outcome || 'null');
+    const [label,value,...rest] = b.innerText.trim().split('\n');
+    const quote = observed(value);
+    if (rest.length || !quote || ![leg.selection_long,leg.selection_name].includes(label) ||
+        o?.id !== leg.selection_id || o.marketId !== leg.market_id || o.name !== leg.selection_name ||
+        o.longName !== leg.selection_long || o.displayType !== 'OPEN' || o.odds !== quote.price) return false;
+    return leg.mode === 'quote' ? quote : quote.price === leg.price && clickPrice(b);
+  }
   if (leg.bookmaker === 'Stake' || leg.bookmaker === 'TipsportSK') {
     const stake = leg.bookmaker === 'Stake';
-    const url = leg.deep_link.event_url + (stake ? '' : '/co-sa-tipuje');
-    const lines = document.body.innerText.split('\n');
-    if (top !== window || document.visibilityState !== 'visible' || location.href !== url ||
-        !lines.includes(stake ? 'Sign In' : 'Prihlásiť')) return false;
+    const half = ({75:'1st Half',95:'2nd Half'})[leg.type_id];
+    const suffix = half ? '/markets/1st2ndhalfmarkets' : leg.type_id === '419' ? '/markets/all' : '';
+    const url = leg.deep_link.event_url + (stake ? suffix : '/co-sa-tipuje');
+    if (location.href !== url || !lines.includes(stake ? 'Sign In' : 'Prihlásiť')) return false;
     const price = leg.price.toFixed(2);
     if (Number(price) !== leg.price) return false;
     const key = `${leg.selection_id}||${leg.market_id}||${price}||${leg.fixture}`;
     const row = stake ? '[data-testid=betslip-odds-payout]' : '[data-atid^="oppRow||"]';
+    const heading = ({WINNER_WHOLE_MATCH:'Výsledok zápasu', WINNER_FIRST_GAME_PART:'Výsledok 1. tretiny',
+      WINNER_FINAL_DECISION:'Víťaz zápasu do rozhodnutia', DRAW_NO_BET:'Výsledok zápasu bez remízy',
+      ASIAN_TOTAL_15_FIRST_GAME_PART:'Počet gólov v 1. tretine', ASIAN_TOTAL_55:'Počet gólov v zápase'})[leg.type_id];
+    const title = leg.type_id === 'WINNER_WHOLE_MATCH' && ['10','02'].includes(leg.selection_name)
+      ? 'Výsledok zápasu - Dvojtip' : heading;
     if (leg.verify) {
       const field = one(document, stake ? 'input[aria-label=Stake][type=number]' : 'input[data-atid=txtAmountPaid]');
       const ticket = one(document, row);
       if (!ticket?.checkVisibility() || !field?.checkVisibility() || !field.matches(':read-write:enabled') ||
           field.closest('[inert],[aria-disabled=true]')) return false;
       if (!stake) return ticket.dataset.atid === 'oppRow||' + key &&
-        ticket.innerText.split('\n').includes(leg.event_name) && ticket.innerText.split('\n').at(-1) === price;
+        ticket.innerText.split('\n').includes(leg.event_name) && ticket.innerText.split('\n').at(-1) === price &&
+        (!title || ticket.innerText.split('\n').includes(`${title}: ${leg.label}`));
       const text = ticket.parentElement?.parentElement?.parentElement?.parentElement?.parentElement?.innerText;
       return one(document, '[data-testid=neo-betslip-count]')?.innerText === '1' &&
         text?.split('\n').filter(Boolean).join('\n') === [leg.event_name, leg.label, leg.market_name, price].join('\n');
@@ -43,36 +117,50 @@ leg => {
         if (b.getAttribute('aria-label') !== leg.label) return false;
         const group = b.parentElement?.parentElement?.parentElement?.parentElement;
         const header = leg.type_id === '412' ? group?.parentElement : group;
+        if (half) {
+          const active = one(b.parentElement.parentElement,'button[aria-pressed=true]');
+          return header?.firstElementChild?.innerText.split('\n')[0] === 'Half - Both Teams to Score' &&
+            active?.innerText === half;
+        }
         return header?.firstElementChild?.innerText.split('\n')[0] === leg.market_name;
       });
       if (candidates.length !== 1) return false;
       button = candidates[0];
       const label = leg.type_id === '412' ? leg.label.split(' ')[1] : leg.label;
+      if (leg.mode === 'quote') {
+        const [name, value, ...rest] = button.innerText.split('\n');
+        return !rest.length && name === label && observed(value);
+      }
       if (button.innerText !== `${label}\n${price}`) return false;
     } else {
       if (!lines.includes('Tiket je prázdny.')) return false;
-      button = one(document, `[data-atid="content||ODD||${key}"]`);
-      if (button?.dataset.id !== leg.selection_id || button.dataset.eventId !== leg.market_id ||
-          button.innerText !== `${leg.label}\n${price}`) return false;
+      button = one(document, `[data-id="${leg.selection_id}"][data-event-id="${leg.market_id}"]`);
+      if (!button || (heading && button.parentElement?.parentElement?.parentElement?.parentElement?.parentElement
+          ?.innerText.split('\n')[0] !== heading)) return false;
+      const [name, value, ...rest] = button.innerText.split('\n');
+      if (rest.length || name !== leg.label ||
+          button.dataset.atid !== `content||ODD||${leg.selection_id}||${leg.market_id}||${value}||${leg.fixture}`) return false;
+      if (leg.mode === 'quote') return observed(value);
+      if (value !== price) return false;
     }
-    if (button.matches(':disabled') || button.closest('form,a,[inert],[aria-disabled=true]')) return false;
-    button.scrollIntoView({block:'center', behavior:'instant'});
-    const r = button.getBoundingClientRect();
-    if (!button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) ||
-        Date.now() >= Math.min(leg.until, leg.native_start) * 1000) return false;
-    if (leg.mode !== 'select') return leg.mode === 'preview';
-    button.click();
-    return 'clicked';
+    return !button.closest('a') && clickPrice(button);
   }
-  if (top !== window || document.visibilityState !== 'visible' || location.href !== leg.deep_link.event_url ||
-      Date.now() >= leg.native_start * 1000) return 'target';
+  if (!['Tipos','Synottip'].includes(leg.bookmaker) || location.href !== leg.deep_link.event_url ||
+      Date.now() >= leg.native_start * 1000) return false;
   const slip = one(document, '.ticket-main-wrapper');
-  if (!slip?.offsetWidth || !slip.innerText.trim().endsWith('Váš tiket neobsahuje žiadne tipy.')) return 'not-empty';
+  const teams = leg.event_name.split(' - ');
+  const index = ['1', 'X', '2'].indexOf(leg.selection_name);
+  const names = [teams[0], 'Remíza', teams[1]];
+  if (leg.verify) {
+    const text = slip?.innerText.split('\n') || [];
+    return ['Počet tipov: 1', leg.event_name, 'Zápas', 'Tip: '+names[index], leg.price.toFixed(2).replace('.',',')]
+      .every(x=>text.includes(x));
+  }
+  if (!slip?.offsetWidth || !slip.innerText.trim().endsWith('Váš tiket neobsahuje žiadne tipy.')) return false;
   const wrapper = props(slip, 'ticketWrapper')?.ticketWrapper;
   if (!wrapper?.tickets?.length || wrapper.activeTicketIndex !== 0 || !wrapper.tickets.every(x =>
-      x.isLoggedUser === false && x.isOTBSettingSet === false && x.selections?.length === 0)) return 'guest';
+      x.isLoggedUser === false && x.isOTBSettingSet === false && x.selections?.length === 0)) return false;
   const page = one(document, '.event-detail-page');
-  const teams = leg.event_name.split(' - ');
   const league = leg.native_competition.split(' / ').at(-1);
   const parts = Object.fromEntries(new Intl.DateTimeFormat('sk-SK', {timeZone:'Europe/Bratislava',
     day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'})
@@ -80,23 +168,22 @@ leg => {
   const start = `${parts.day}.${parts.month}.${parts.year} ${parts.hour}:${parts.minute}`;
   if (!page || teams.length !== 2 || !league || one(page, '.event-detail-title')?.innerText.trim() !== leg.event_name ||
       !page.innerText.split('\n').slice(0, 6).includes(start) ||
-      !page.innerText.split('\n').slice(0, 6).includes(`Futbal - ${league}`)) return 'event';
+      !page.innerText.split('\n').slice(0, 6).includes(`Futbal - ${league}`)) return false;
   const labels = [...page.querySelectorAll('.event-detail-content .game-label-wrapper')]
     .filter(x => x.innerText.trim() === 'Zápas');
-  if (labels.length !== 1) return 'market';
+  if (labels.length !== 1) return false;
   const buttons = labels[0].parentElement.querySelectorAll('div.rate-btn[data-test-role="rate"]');
-  const index = ['1', 'X', '2'].indexOf(leg.selection_name);
-  const names = [teams[0], 'Remíza', teams[1]];
-  if (index < 0 || buttons.length !== 3 || ![...buttons].every((b,i) => b.innerText.split('\n')[0] === names[i])) return 'market';
+  if (index < 0 || buttons.length !== 3 || ![...buttons].every((b,i) => b.innerText.split('\n')[0] === names[i])) return false;
   const button = buttons[index];
   const key = `${leg.fixture}-0-19d${leg.market_id}-${leg.market_id}_${leg.selection_id}`;
   if (leg.bookmaker === 'Tipos') {
-    if (!one(button, `#tooltip_eventDetail_${key}`)) return 'identity';
+    if (!one(button, `#tooltip_eventDetail_${key}`)) return false;
   } else {
     const field = ['odd1','oddX','odd2'][index];
     const odd = props(button, field)?.[field];
-    if (props(button, 'oddKey')?.oddKey !== key || odd?.key !== key || odd.isSuspended !== false || odd.name !== names[index]) return 'identity';
+    if (props(button, 'oddKey')?.oddKey !== key || odd?.key !== key || odd.isSuspended !== false || odd.name !== names[index]) return false;
   }
+  if (leg.mode === 'quote') return observed(button.innerText.split('\n')[1]);
   if (button.innerText !== `${names[index]}\n${leg.price.toFixed(2).replace('.', ',')}`) return 'price';
   const r = button.getBoundingClientRect();
   if (!button.matches('.selectable') || button.closest('form,a,button,[aria-disabled="true"],[inert]') ||

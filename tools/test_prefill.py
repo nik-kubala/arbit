@@ -6,6 +6,54 @@ from prefill import checked_pick, open_pick, guest_target
 
 
 class PrefillTest(unittest.TestCase):
+    def test_archive_uses_exact_snapshot_not_new_episode_or_client_url(self):
+        from prefill import attempt_leg
+        saved = dict(bookmaker='NikeSK', source='prematch', fixture='11', market_id='12',
+                     selection_id='49', price=2.1, outcome='home', native_start=time.time()+3600,
+                     event_name='A – B', selection_name='A', market_name='Zápas', type_id='361')
+        ep = dict(id=7, last_seen=31, latest=dict(legs=[saved]), live=False)
+        req = dict(leg=dict(bookmaker='NikeSK', outcome='home', price=2.1, event_url='https://invalid/'),
+                   archive=dict(id=7, last=31, index=0), live=False, pick=True)
+        current = dict(saved, price=1.85, event_url='https://www.nike.sk/tipovanie/zapas/11')
+        with patch('prefill.inspector_get', side_effect=[ep, current]):
+            leg = attempt_leg(req)
+            self.assertEqual(leg['price'], 1.85)
+            self.assertTrue(leg['pick'])
+            self.assertEqual(leg['deep_link']['event_url'], current['event_url'])
+        for change in (dict(selection_name='B'), dict(native_start=0), dict(price=None)):
+            with patch('prefill.inspector_get', side_effect=[ep, dict(current, **change)]):
+                target = attempt_leg(req)
+                self.assertFalse(target['pick'])
+                self.assertEqual(target['deep_link']['event_url'], current['event_url'])
+        with patch('prefill.inspector_get', return_value=dict(ep, last_seen=32)):
+            self.assertFalse(attempt_leg(req)['pick'])
+
+    def test_stake_total_requires_original_line_not_just_over_id(self):
+        from prefill import attempt_leg
+        leg = dict(bookmaker='Stake', source='prematch', fixture='f', market_id='f:mkt412',
+                   selection_id='12', price=1.98, outcome='over')
+        current = dict(type_id='412', selection_name='Over 6.5', native_start=time.time()+3600,
+                       price=2.1, event_url='https://stake.com/sports/ice-hockey/usa/nhl/game')
+        with patch('prefill.inspector_get', return_value=current):
+            for name in (None, 'Over 5.5', 'Over 6.5'):
+                target = attempt_leg(dict(leg=dict(leg, selection_name=name), live=False, pick=True))
+                self.assertEqual(target['pick'], name == 'Over 6.5')
+
+    def test_extended_market_side_and_period(self):
+        fid = '975302be-281d-4249-a82f-646fc7716065'
+        leg = dict(bookmaker='Stake', fixture=fid, market_id=fid+':mkt75', type_id='75',
+                   market_name='1st Half - Both Teams to Score', selection_id='74',
+                   event_name='A - B', selection_name='Yes', native_start=1797170400,
+                   deep_link=dict(event_url='https://stake.com/sports/soccer/england/league/1797170400000-a-b'))
+        self.assertEqual(guest_target(leg), 'Yes')
+        for change in (dict(market_name='Both Teams to Score'), dict(selection_id='76')):
+            with self.assertRaises(ValueError):
+                guest_target(dict(leg, **change))
+        leg.update(bookmaker='TipsportSK', fixture='11', market_id='12', selection_id='13',
+                   selection_name='02', type_id='WINNER_WHOLE_MATCH',
+                   deep_link=dict(event_url='https://www.tipsport.sk/kurzy/zapas/a-b/11'))
+        self.assertEqual(guest_target(leg), 'Neprehra B')
+
     def test_guest_target_binds_market_side_and_event(self):
         fid = '30b3177a-f5dd-47cf-b769-26fd6320489d'
         url = 'https://stake.com/sports/ice-hockey/usa/nhl/1797120000000-chicago-utah'

@@ -2890,6 +2890,34 @@ class ArbSearch:
                 shown.add(row["group_key"])        # rows: najnovší `last` prvý → jedna karta na skupinu
         return out
 
+    def leg_view(self, book, source, fid, mid, sid):
+        """Native navigation evidence only. Never run a lane or confirm an opportunity."""
+        if not fid or source not in ("prematch", "prematch-cdp"):
+            return {}
+        now = self._clock()
+        with self.hub.snapshot(now):
+            current = mid and self.hub.current_fixture(book, source, fid, now, market_id=mid)
+            row = current or self.hub.current_fixture(book, source, fid, now)
+            if not row:
+                return {}
+            fx, deadline, _ = row
+            url = _prematch_event_url(book, fx)
+            if not url or fx.id != fid:
+                return {}
+            result = dict(event_url=url, event_name=fx.name, native_start=fx.start, sport=fx.sport,
+                          native_competition=fx.competition, competition_id=fx.competition_id)
+            if current and (deadline or 0) > now and sid and fx.start and fx.start > now:
+                pairs = [(m, s) for m in fx.markets if m.id == mid and m.status == OPEN
+                         for s in m.selections if s.id == sid and s.offered]
+                if len(pairs) == 1:
+                    m, s = pairs[0]
+                    if book == "Stake" and (m.extra.get("conflicting_instances") or
+                            (m.type_id in {"10", "29", "75", "95", "419"} and m.extra.get("specifiers") != "")):
+                        return result
+                    result.update(market_name=m.name, selection_name=s.name, type_id=m.type_id,
+                                  price=s.price, selection_long=s.extra.get("long_name"), role=s.role)
+            return result
+
     def pending_view(self) -> dict:
         """Read-only `/api/arb/pending`: bez revalidácie, bez zápisu histórie (na rozdiel od `state()`)."""
         now = self._clock()

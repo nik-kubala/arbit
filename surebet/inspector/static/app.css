@@ -307,6 +307,7 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
 .opp .tbl td, .opp .tbl th { padding-left: 14px; }
 .event-action { color: var(--accent); min-height: 34px; text-decoration: none; }
 .leg-actions { display: grid; gap: 5px; }
+.leg-actions .btn { white-space: normal; }
 .event-note { padding: 8px 14px; }
 @media (max-width: 900px) {
   .arb-legs, .arb-legs tbody { display: block; }
@@ -320,6 +321,10 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
   .arb-legs td:nth-child(6)::before { content: "Výplata"; }
   .arb-legs td:nth-child(7)::before { content: "Vek kurzu"; }
   .arb-legs td::before { display: block; color: var(--muted); font: 11px system-ui, sans-serif; }
+  .reference td:nth-child(3), .reference td:nth-child(4) { grid-column: span 2; }
+  .reference td:nth-child(3)::before { content: "Kurz"; }
+  .reference td:nth-child(4)::before { content: "Vklad"; }
+  .pending .reference td:nth-child(4)::before, .reference td:last-child::before { content: none; }
   .event-action { min-height: 44px; width: 100%; justify-content: center; }
 }
 .opp-f { padding: 8px 14px; border-top: 1px solid var(--line); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }

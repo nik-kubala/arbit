@@ -108,10 +108,38 @@ def test_slip_only_in_confirmed_view() -> None:
     assert lane.view(True)[0]["legs"][0]["deep_link"]["betslip_url"] is None
 
 
+def test_read_only_leg() -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from ..ingestion.contract import Fixture, Market, Selection
+    from .arb import ArbSearch
+
+    fixture = Fixture("11", "A - B", "soccer", 100, 120, start=300, markets=(
+        Market("12", "Zápas", (Selection("13", "1", 1.85), Selection("14", "2", None))),
+        Market("15", "Iný", (Selection("13", "1", 3.2),))))
+    def current(book, src, fid, now, market_id=None):
+        if market_id in ("12", None):
+            return fixture, 220, "token"
+    # No lane, revalidator or archive writer: a single native read must suffice.
+    search = SimpleNamespace(_clock=lambda: 110, hub=SimpleNamespace(
+        snapshot=lambda now: nullcontext(), current_fixture=current))
+    def read(mid, sid):
+        return ArbSearch.leg_view(search, "NikeSK", "prematch", "11", mid, sid)
+    leg = read("12", "13")
+    assert leg["price"] == 1.85 and leg["selection_name"] == "1"
+    assert leg["event_url"] == "https://www.nike.sk/tipovanie/zapas/11"
+    for pair in (("12", "14"), ("12", ""), ("15", "13"), ("", "")):
+        fallback = read(*pair)
+        assert fallback["event_url"] == leg["event_url"] and "price" not in fallback
+    search.hub.current_fixture = lambda *a, **kw: (fixture, None, "token")
+    assert "price" not in read("12", "13")
+
+
 def run() -> None:
     test_native_event_urls()
     test_native_slip_targets()
     test_slip_only_in_confirmed_view()
+    test_read_only_leg()
     for name in ("test_arbview_dom.mjs", "test_arbview_histfeed_dom.mjs"):
         r = subprocess.run(["node", str(HERE / name)], capture_output=True, text=True, timeout=120)
         print(r.stdout, end="")

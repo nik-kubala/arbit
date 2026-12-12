@@ -2909,7 +2909,7 @@ function renderArbList() {
 }
 
 // Kandidáti Scannera (server: `pending`): kurzy nôh sú práve v ponuke, ale Inspector ich neoveril.
-// Nikdy nie akčné – žiadne vklady, tlačidlá ani odkazy na stávky.
+// Neakčné: bez vkladov a revalidácie, iba samostatná kontrola ponuky.
 function arbPendingFiltered(rows) {
   if (S.af.mode === "live") return [];
   const min = parseFloat(S.af.min);
@@ -2924,13 +2924,14 @@ function pendingCard(p, n) {
   const ev = p.event || {};
   const title = `${esc(ev.home || "?")} – ${esc(ev.away || "?")}`;
   const legs = (p.legs || []).map((l) => `<tr><td>${esc(l.outcome || "")}</td><td><b>${esc(l.bookmaker || "")}</b></td>`
-    + `<td class="mono">${l.price != null ? fmtN2(+l.price) : "–"}</td><td class="dim">kurz potvrdený ${l.confirmed_at ? `pred ${Math.max(0, Math.round(n - l.confirmed_at))} s` : "–"}</td></tr>`).join("");
+    + `<td class="mono">${l.price != null ? fmtN2(+l.price) : "–"}</td><td class="dim">kurz potvrdený ${l.confirmed_at ? `pred ${Math.max(0, Math.round(n - l.confirmed_at))} s` : "–"}</td>`
+    + `<td>${attemptActions(l, ev, "Neoverené: zhoda zápasu alebo pravidlá vyhodnotenia nemusia sedieť.", null, null, p.live)}</td></tr>`).join("");
   return `<div class="opp pending" data-pending-key="${esc(p.group_key || p.key || "")}">
     <div class="opp-h"><span class="pct">${p.profit != null ? `${fmtN2(+p.profit)} %` : "–"}</span>
       <div style="flex:1;min-width:220px"><div class="t">${title}</div>
         <div class="s">${esc(ev.sport || "")}${ev.league ? ` · ${esc(ev.league)}` : ""} · trh <b>${esc(p.label || p.market || "")}</b>${ev.start ? ` · začiatok ${esc(fmtFull(+ev.start))}` : ""}</div></div>
       <span class="tag warn" title="Scanner kombináciu našiel, Inspector ju zatiaľ neoveril. Nie je to overená ani akčná arbitráž.">Neoverené · čaká na overenie</span>${p.settlement !== "verified" ? '<span class="tag bad">potenciálne nekompatibilné pravidlá vyhodnotenia</span>' : ""}${p.identity_verified ? "" : '<span class="tag bad">párovanie zápasu neoverené</span>'}</div>
-    <table class="tbl"><thead><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th></tr></thead><tbody>${legs}</tbody></table>
+    <table class="tbl arb-legs reference"><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th><th>Akcia</th></tr>${legs}</table>
     <div class="opp-f">aktívne od ${esc(fmtFull(+p.since))} · zdroj Scanner · nie je to overená ani akčná arbitráž</div></div>`;
 }
 
@@ -2984,7 +2985,7 @@ function eventAction(l, o, index, n) {
   }
   const pick = `${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id}`;
   const label = esc(`Otvoriť ${pick} (nová karta)`);
-  const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť ${site[0]}</a>`;
+  const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`;
   if (!Number.isFinite(l.native_start) || l.native_start <= n) return event;
   const nativePick = ["Tipos", "Synottip"].includes(l.bookmaker) && o.event?.sport === "soccer"
     && l.type_id === "19" && l.market_name === "Zápas" && ["1","X","2"].includes(l.selection_name)
@@ -2996,6 +2997,28 @@ function eventAction(l, o, index, n) {
     legs: o.legs.map(x => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price,
       x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) };
   return `<div class="leg-actions">${event}<button type="button" class="btn event-action" data-slip="${esc(JSON.stringify(request))}" data-pick="${esc(pick)} · ${price(l.price)}" aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť tiket</button></div>`;
+}
+
+function attemptActions(l, ev, warning, link, archive, live) {
+  const {bookmaker, source, fixture, market_id, selection_id, outcome, price, event_name,
+    market_name, selection_name, type_id, native_start, native_competition} = l;
+  const leg = {bookmaker, source, fixture, market_id, selection_id, outcome, price, event_name,
+    market_name, selection_name, type_id, native_start, native_competition};
+  const title = [bookmaker, event_name || [ev.home, ev.away].filter(Boolean).join(" – "),
+    l.betLabel || [market_name, selection_name || outcome].filter(Boolean).join(" › ")].filter(Boolean).join(" · ");
+  const payload = {leg, archive, live: !!live, title, warning};
+  return `<div class="leg-actions" data-reference="${esc(JSON.stringify(payload))}">
+    ${link || `<button type="button" class="btn event-action" data-attempt="open">${live ? "Otvoriť ponuku" : "Otvoriť zápas"}</button>`}
+    <button type="button" class="btn event-action" data-attempt="pick">Skúsiť predvyplniť tiket</button></div>`;
+}
+
+function attemptResult(original, result) {
+  const yes = x => x === true ? "áno" : x === false ? "nie" : "nepotvrdené";
+  const odds = x => Number.isFinite(x) ? x.toFixed(2) : "nezistený";
+  const changed = Number.isFinite(original) && Number.isFinite(result.price) && original !== result.price;
+  return [result.message, `${changed ? "Kurz sa zmenil. " : ""}Inspector → stávkovka: ${odds(original)} → ${odds(result.price)}`,
+    `Zhoda zápasu: ${yes(result.event)} · trhu: ${yes(result.market)} · výberu: ${yes(result.selection)}`,
+    `Pridané na tiket: ${yes(result.added)}`, "Pôvodný výpočet nie je zárukou zisku. Skontroluj tiket. Stávka nebola podaná."].join("\n");
 }
 
 function oppCard(o, a, n, opened) {
@@ -3094,7 +3117,9 @@ function oppCard(o, a, n, opened) {
     const payout = showStakes && al ? (numOrNull(al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(legPriceEarly) !== null ? Math.round(stake * numOrNull(legPriceEarly) * 100) / 100 : null)) : null;
     const link = canNavigate && eventAction(l, o, i, n);
     if (link) hasEventLink = true;
-    const legAction = !canNavigate ? "–" : link || '<span class="note">Bez priameho odkazu. Zápas vyhľadaj podľa tímov a času.</span>';
+    const warning = (actionUntil && actionUntil <= n) || o.state === "expired" ? "Pôvodný kurz už nie je aktuálny."
+      : canNavigate ? "Tento pokus neoveruje ostatné kurzy." : "Neoverené: zápas, pravidlá alebo kurz nemusia sedieť.";
+    const legAction = attemptActions({...l, price:legPriceEarly}, ev, [warning, o.reason || o.revalidation?.reason].filter(Boolean).join(" "), link, null, isLive);
     const legPrice = legPriceEarly;
     const age = quoteAgeHtml(legQuoteTs(l, rl, al), n);
     return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
@@ -3398,9 +3423,8 @@ async function pollHistDelta() {
 // nesie serverom odvodené `economics` ({basis,total_stake,
 // expected_profit_eur,worst_payout,profit_pct,preliminary,guarantee_safe,
 // payout_basis}|null) z reálnej perzistovanej alokácie; karta ju nikdy
-// neodvodzuje z percenta. Technické kódy (end_kind/end_cause/reason/state)
-// sa nevypisujú surové — mapujú sa na slovenské statusy. Žiadne prechody,
-// odkazy ani akčné ovládanie.
+// neodvodzuje z percenta. Pri zamietnutí sa zachová dôvod. Otvorenie ponuky
+// a pokus o výber sú oddelené od overenia aj od zápisu histórie.
 function histLatestEp(g) {
   const eps = g && Array.isArray(g.episodes) ? g.episodes.filter(Boolean) : [];
   if (!eps.length) return null;
@@ -3426,11 +3450,7 @@ function histCardData(g) {
   const sport = ev.sport || row.sport || ep?.sport || latest.sport || first.sport || "";
   const live = row.live ?? latest.live ?? first.live ?? ep?.live ?? ev.live;
   const market = row.label || latest.label || first.label || row.market || latest.market || first.market || ep?.market || "";
-  // Status len z kanonických polí servera; surový end_cause/reason sa
-  // nevypisuje. end_kind ∈ {expired,ended,rejected}|null (null pri active/
-  // interrupted); group.state="active" ak má skupina aktívnu epizódu.
-  // Status len z kanonických polí servera; surový end_cause/reason sa
-  // nevypisuje. Historický „aktívny“ nie je dnešná akčná príležitosť —
+  // Status len z kanonických polí servera. Historický „aktívny“ nie je dnešná akčná príležitosť —
   // zelená len pri overenej identite+publikácii, inak neutrálny štítok.
   const HIST_END_SK = { expired: "Expirované", ended: "Ukončené", rejected: "Zamietnuté" };
   const endKind = row.end_kind ?? ep?.end_kind ?? null;
@@ -3455,6 +3475,7 @@ function histCardData(g) {
   const shownLegs = legs.map((leg) => {
     const mn = leg.market_name || "", sn = leg.selection_name || "";
     return {
+      ...leg,
       outcome: leg.outcome ?? "",
       betLabel: leg.bet_label || ([mn, sn].filter(Boolean).join(" › ") || (leg.outcome != null ? String(leg.outcome) : "")),
       bookmaker: leg.bookmaker ?? "",
@@ -3522,9 +3543,13 @@ function histCardHtml(g) {
   if (d.league) subParts.push(esc(d.league));
   if (d.market) subParts.push(`trh <b>${esc(d.market)}</b>`);
   const sub = subParts.join(" · ");
+  const ep = histLatestEp(g);
+  const reason = ep?.reason || ep?.end_cause || g.reason || g.end_cause || "";
+  const warning = `História · ${d.status}. ${reason} ${d.statusKey === "expired" ? "Pôvodný kurz je zastaraný. " : ""}Trh alebo kurz už nemusia existovať.`;
   const legRows = d.legs.length
-    ? `<table class="tbl"><tr><th>Stávka</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th></tr>${d.legs.map((l) =>
-      `<tr><td>${esc(l.betLabel || l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("")}</table>`
+    ? `<table class="tbl arb-legs reference"><tr><th>Stávka</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Akcia</th></tr>${d.legs.map((l,i) =>
+      `<tr><td>${esc(l.betLabel || l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td>
+       <td>${attemptActions(l, d, warning, null, ep?.id ? {id:ep.id, last:ep.last_seen, index:i} : null, d.live)}</td></tr>`).join("")}</table>`
     : '<div class="note">Bez zaznamenaných nôh.</div>';
   const money = [
     d.totalStake !== null ? `<span>${d.qualifyStakes ? "vklad spolu (vtedy) " : "vklad spolu "}<b>${fmtMoney(d.totalStake)}</b></span>` : "",
@@ -3539,6 +3564,7 @@ function histCardHtml(g) {
       <div style="flex:1;min-width:220px"><div class="t">${d.live ? '<span class="live-b">LIVE</span> ' : ""}${title}</div>
         <div class="s">${sub}</div></div>
       <span class="tag ${statusCls}">${esc(d.status)}</span>
+      ${reason && d.statusKey === "rejected" ? `<span class="tag warn">${esc(reason)}</span>` : ""}
       ${d.when != null ? `<span class="dim">${esc(fmtFull(d.when))}</span>` : ""}
     </div>
     ${money ? `<div class="alloc-line">${money}</div>` : ""}
@@ -3599,6 +3625,31 @@ function checkEventExpiry(e) {
 for (const type of ["click", "auxclick", "contextmenu"]) document.addEventListener(type, checkEventExpiry, true);
 let slipBusy = false;
 document.addEventListener("click", async e => {
+  const attempt = e.target.closest?.("button[data-attempt]");
+  if (attempt) {
+    if (slipBusy) return alert("Prebieha kontrola iného tiketu.");
+    const {leg, archive, live, title, warning} = JSON.parse(attempt.closest("[data-reference]").dataset.reference);
+    const pick = attempt.dataset.attempt === "pick";
+    const operation = live ? "Pri LIVE sa otvorí iba ponuka na ručné vyhľadanie. Výber sa nepridá."
+      : pick ? "Do prázdneho tiketu možno pridať presne ten istý výber aj pri zmenenom kurze. Bez podania."
+      : "Iba otvorenie zápasu alebo ponuky.";
+    if (!confirm(`${title} · Inspector ${price(leg.price)}\n\n${warning}\nTento pokus nepotvrdí arbitráž. ${operation}\n\n${attempt.textContent}?`)) return;
+    slipBusy = true;
+    const label = attempt.textContent;
+    attempt.disabled = true;
+    attempt.textContent = "Kontrolujem…";
+    try {
+      const {data} = await post("http://127.0.0.1:18791/attempt", {leg, archive, live, pick});
+      alert(`${title}\n${attemptResult(leg.price, data)}`);
+    } catch {
+      alert("Výsledok nie je známy. Skontroluj okno a lokálny pomocník (python3 tools/prefill.py).");
+    } finally {
+      attempt.textContent = label;
+      attempt.disabled = false;
+      slipBusy = false;
+    }
+    return;
+  }
   const slip = e.target.closest?.("#arblist button[data-slip]");
   if (slip) {
     const row = slip.closest("[data-proof-until]");

@@ -457,6 +457,15 @@ async function main() {
     ok("exact event only in isolated tab", hE.includes("turecko-belgicko?filter=all&amp;tab=offer")
        && hE.includes('target="_blank" rel="noopener noreferrer"') && !hE.includes("evil.example"));
     const render = (over = {}) => ctx.oppCard({ ...confE, ...over }, arbState([]), NOW0, new Set());
+    const archived = ctx.histCardHtml({state:"interrupted", episodes:[{id:12, latest:confE}]});
+    for (const html of [hE, render({actionable_until: NOW0}), ctx.pendingCard(confE, NOW0), archived]) {
+      ok("attempt for every displayed leg", html.split("Skúsiť predvyplniť tiket").length === confE.legs.length + 1);
+      ok("ordinary navigation remains separate", html.includes("Otvoriť zápas"));
+    }
+    ok("no verification from archive", !archived.includes("data-slip=") && !archived.includes("data-reval-opp"));
+    const rejected = ctx.histCardHtml({end_kind:"rejected", episodes:[{id:13, latest:confE, reason:"blocked:native_invalid"}]});
+    ok("rejection reason preserved", rejected.includes("blocked:native_invalid"));
+    ok("changed odds invalidate calculation", ctx.attemptResult(2.1, {price:1.85, added:true}).includes("2.10 → 1.85"));
     for (const over of [{ identity_verified: false }, { identity_provisional: true }, { identity_valid_until: NOW0 },
       { actionable_until: NOW0 }, { settlement_status: "unknown" }, { state: "invalid" }, { pending_recheck: true }]) {
       ok("blocked action: " + JSON.stringify(over), !render(over).includes('target="_blank"'));
