@@ -38,7 +38,7 @@ export function lineChart(series, { height = 220, xFmt = String, yFmt = String, 
   const wrap = h("div", { class: "chart-wrap", style: { height: `${height}px` } });
   if (!pts.length) { wrap.append(h("div", { class: "chart-empty" }, "Zatiaľ bez dát")); return wrap; }
   let ylo = yMin ?? Math.min(...pts.map((p) => p[1])), yhi = yMax ?? Math.max(...pts.map((p) => p[1]));
-  if (zero) { ylo = Math.min(ylo, 0); yhi = Math.max(yhi, 0); }
+  if (zero) { ylo = Math.min(ylo, 0); yhi = Math.max(yhi, 0); if (ylo === yhi) yhi = 1; }
   const yr = yMin != null && yMax != null ? { lo: yMin, hi: yMax, ticks: niceRange(yMin, yMax).ticks } : niceRange(ylo, yhi);
   const xs = pts.map((p) => p[0]), xlo = Math.min(...xs), xhi = Math.max(...xs);
   const X = (x) => m.l + (xhi === xlo ? 0.5 : (x - xlo) / (xhi - xlo)) * (W - m.l - m.r);
@@ -56,7 +56,14 @@ export function lineChart(series, { height = 220, xFmt = String, yFmt = String, 
   for (const s of series) {
     const p = s.points.filter(([, y]) => isNum(y));
     if (!p.length) continue;
-    const d = p.map(([x, y], i) => `${i ? "L" : "M"}${X(x).toFixed(1)} ${Y(y).toFixed(1)}`).join(" ");
+    let prev = null;
+    const d = s.points.map(([x, y]) => {
+      if (!isNum(y)) { prev = null; return ""; }
+      const move = prev == null || x - prev > s.gapLimit;
+      prev = x;
+      const pt = `${X(x).toFixed(1)} ${Y(y).toFixed(1)}`;
+      return move ? `M${pt}L${pt}` : `L${pt}`;
+    }).join(" ");
     if (s.area) svg.append(svgEl("path", { d: `${d} L${X(p.at(-1)[0]).toFixed(1)} ${Y(Math.max(yr.lo, 0)).toFixed(1)} L${X(p[0][0]).toFixed(1)} ${Y(Math.max(yr.lo, 0)).toFixed(1)}Z`, fill: s.color, opacity: ".14" }));
     svg.append(svgEl("path", { d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
   }

@@ -106,15 +106,15 @@ export function buildCollectionBody(confirm, ctx = {}) {
     const ev = String(ctx.evidence ?? "").trim();
     if (ev.length < 12 || ev.length > 500)
       return { error: `Dôkaz pre review musí mať 12–500 znakov (teraz ${ev.length}).` };
-    const inc = String(ctx.incident ?? "").trim() || obj(ctx.restriction)?.incident || "";
-    if (!inc) return { error: "Review vyžaduje incident viazaný na obmedzenie tohto zdroja." };
-    body.incident = inc;
+    const entered = String(ctx.incident ?? "").trim();
+    if (entered && entered !== confirm.incident)
+      return { error: "Zadaný incident nezodpovedá vybranému obmedzeniu." };
     body.evidence = ev;
   }
-  if (confirm.action === "recover") {
-    const restr = obj(ctx.restriction);
-    if (!restr?.incident) return { error: "Obnova vyžaduje aktívny incident tohto zdroja." };
-    body.incident = restr.incident;
+  if (confirm.action === "review" || confirm.action === "recover") {
+    if (!confirm.incident || confirm.incident !== ctx.restriction?.incident)
+      return { error: "Pôvodný incident už nie je aktuálny. Skontrolujte obmedzenie znova." };
+    body.incident = confirm.incident;
   }
   return { body };
 }
@@ -256,13 +256,13 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
     if (canReview && !reviewed) {
       actions.append(btn("Odoslať review…", {
         icon: "check", disabled: dis,
-        onClick: () => { confirmKey = { action: "review", source: src }; msg = ""; ok = true; render(); },
+        onClick: () => { confirmKey = { action: "review", source: src, incident: r.incident }; msg = ""; ok = true; render(); },
       }));
     }
     if (rec && rec.allowed) {
       actions.append(btn("Pokus o obnovu…", {
         cls: "danger", icon: "refresh", disabled: dis,
-        onClick: () => { confirmKey = { action: "recover", source: src }; msg = ""; ok = true; render(); },
+        onClick: () => { confirmKey = { action: "recover", source: src, incident: r.incident }; msg = ""; ok = true; render(); },
       }));
     }
     actions.append(btn("Zavrieť", { disabled: dis, onClick: () => { reviewFor = null; render(); } }));
@@ -492,6 +492,18 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
     inflight = false;
     if (unmounted) return;
     if (status === 200 && body && typeof body === "object" && obj(body.sources)) {
+      for (const src of Object.keys(incident)) {
+        if (data?.sources?.[src]?.restriction?.incident !== body.sources[src]?.restriction?.incident) {
+          delete incident[src];
+          delete evidence[src];
+          if (reviewFor === src) reviewFor = null;
+          if (confirmKey?.source === src && confirmKey.incident) {
+            confirmKey = null;
+            ok = false;
+            msg = `Incident zdroja ${src} sa zmenil. Skontrolujte nové obmedzenie.`;
+          }
+        }
+      }
       data = body; err = null; errStatus = null; fetchedAt = Date.now() / 1000;
     } else if (status === 401 || status === 403) {
       data = null; confirmKey = null; reviewFor = null;

@@ -98,6 +98,7 @@ export function mount(root, ctx) {
     const before = S.rows.length;
     const stale = S.envelope.expires_at <= S.now;
     S.rows = stale ? [] : S.rows.filter((r) => r.expires_at > S.now);
+    if (stale) S.preliminary = [];
     let changed = stale || before !== S.rows.length;
     for (const r of S.preliminary) {
       if (r.identity_verified && r.identity_valid_until <= S.now) {
@@ -162,7 +163,7 @@ export function mount(root, ctx) {
     } catch (e) {
       if (!alive) return;
       S.error = e;
-      if (!mock) { S.envelope = null; applyCurrent(); }
+      if (!mock) { S.envelope = null; S.preliminary = []; applyCurrent(); }
     } finally {
       fetching = false;
       S.loading = false;
@@ -212,10 +213,12 @@ export function mount(root, ctx) {
     const n = r.match_confidence?.score;
     return isNum(n) && (n !== 100 || (r.identity_verified && r.identity_valid_until > S.now)) ? n : null;
   };
+  const inMode = (r) => !operator || !S.filters.mode || S.filters.mode === "all" ||
+    (S.filters.mode === "live" ? r.live === true : r.live !== true);
   const filtered = (rows, pending = false) => {
     const f = S.filters;
     const view = applyFilters(rows, f, S.now).filter((r) =>
-      (!operator || !f.mode || f.mode === "all" || (f.mode === "live" ? r.live === true : r.live !== true)) &&
+      inMode(r) &&
       (!operator || pending || !f.confidence || (score(r) ?? -1) >= Number(f.confidence.replace(",", "."))));
     const ordered = sortRows(view, f.sort === "confidence" ? "roi" : f.sort, S.now);
     return operator && !pending && f.sort === "confidence"
@@ -264,7 +267,7 @@ export function mount(root, ctx) {
         b.style.setProperty("--bk-accent", bookInfo(k).accent);
         return b;
       }));
-    const counts = sportCounts([...S.rows, ...S.preliminary, ...S.candidates]);
+    const counts = sportCounts([...S.rows, ...S.preliminary, ...S.candidates].filter(inMode));
     const sports = h("div", { class: "flt-sports", role: "group", "aria-label": "Športy" },
       h("button", { class: `chip ${f.sports.length ? "" : "on"}`, type: "button", onclick: () => { f.sports = []; refilter(); } }, "Všetky"),
       counts.map(([sp, n]) => {
@@ -316,6 +319,7 @@ export function mount(root, ctx) {
     if (!el) return;
     const n = visible().length, all = S.rows.length;
     el.textContent = S.loading ? "Načítavam…" : !mock && S.currentState === "unavailable" ? "Údaje nie sú dostupné" :
+      operator ? `Overené: ${n} z ${all} · Predbežné: ${filtered(S.preliminary).length} z ${S.preliminary.length}` :
       n === all ? `${all} príležitostí` : `${n} z ${all} príležitostí`;
   }
 
@@ -354,10 +358,10 @@ export function mount(root, ctx) {
         h("div", { class: "empty-act" }, btn("Skúsiť znova", { icon: "refresh", onClick: () => { S.loading = true; paintList(); loadArb(); } })));
     }
     if (!mock && S.currentState === "unavailable") {
-      return render(currentEl, emptyState("Aktuálne údaje nie sú dostupné", "Platnosť údajov uplynula alebo Scanner neposlal použiteľnú snímku. Zoznam sa obnovuje sám.", "warn"));
+      return render(currentEl, emptyState("Aktuálne údaje nie sú dostupné", "Chýbajú platné údaje. Zoznam sa obnovuje sám.", "warn"));
     }
     const vis = visible();
-    if (!S.rows.length) return render(currentEl, emptyState("Zatiaľ žiadne príležitosti", "Scanner práve nenašiel žiadnu overenú arbitráž. Zoznam sa obnovuje sám.", "search"));
+    if (!S.rows.length) return render(currentEl, emptyState("Zatiaľ žiadne overené príležitosti", "Zoznam sa obnovuje sám.", "search"));
     if (!vis.length) {
       return render(currentEl, emptyState("Filtre nezodpovedajú žiadnej príležitosti", `V ponuke je ${S.rows.length} príležitostí, ale žiadna nevyhovuje zvoleným filtrom.`, "filter"),
         h("div", { class: "empty-act" }, btn("Zrušiť filtre", { icon: "x", onClick: () => { S.filters = { ...DEFAULT_FILTERS }; refilter(); } })));
@@ -462,8 +466,8 @@ export function mount(root, ctx) {
     detailEl.classList.toggle("has-sel", !!r);
     if (S.loading) return render(detailEl, h("div", { class: "det-pad" }, skeleton(3, "tall")));
     if (!r) {
-      return render(detailEl, emptyState(S.rows.length ? "Vyber príležitosť" : S.currentState === "unavailable" ? "Údaje nie sú dostupné" : "Žiadne príležitosti",
-        S.rows.length ? "Detail s vkladmi a kurzami sa zobrazí tu." : "Keď scanner nájde arbitráž, ukáže sa tu aj so sumami na vklad.", "trend"));
+      return render(detailEl, emptyState(S.rows.length ? "Vyber príležitosť" : S.currentState === "unavailable" ? "Údaje nie sú dostupné" : "Žiadne overené príležitosti",
+        "Tu sa zobrazí detail overenej príležitosti s vkladmi a kurzami.", "trend"));
     }
     const st = stakeState(r);
     const gone = ended();

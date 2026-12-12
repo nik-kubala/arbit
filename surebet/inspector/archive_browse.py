@@ -10,6 +10,11 @@ import time
 
 from .arb_history import _safe_decode
 
+MAX_SEARCH_LEN = 160
+STATES = ('all', 'active', 'ended', 'invalid', 'interrupted')
+PHASES = ('all', 'prematch', 'live')
+END_KINDS = ('all', 'expired', 'ended', 'rejected', 'active', 'interrupted')
+
 
 class CursorExpired(ValueError):
     pass
@@ -71,7 +76,8 @@ class ArchiveBrowse:
         self._snapshots = OrderedDict()
 
     def page(self, history, q):
-        unknown = set(q) - {'sports','exclude_books','state','min_profit','max_profit','sort','cursor','limit'}
+        unknown = set(q) - {'sports','exclude_books','state','min_profit','max_profit','sort','cursor','limit','q',
+                            'live','end_kind','bookmaker'}
         if unknown:
             raise ValueError('unknown_parameter')
         try:
@@ -81,13 +87,22 @@ class ArchiveBrowse:
         if not 1 <= limit <= 100:
             raise ValueError('limit')
         state, sort = q.get('state','all'), q.get('sort','roi')
-        if state not in ('all','active','ended') or sort not in ('roi','newest','longest','shortest','start'):
+        if state not in STATES or sort not in ('roi','newest','longest','shortest','start'):
             raise ValueError('state_or_sort')
+        phase, kind = q.get('live', 'all'), q.get('end_kind', 'all')
+        bookmaker = q.get('bookmaker', '')
+        if phase not in PHASES or kind not in END_KINDS:
+            raise ValueError('live_or_end_kind')
+        if bookmaker and not re.fullmatch(r'[\w.-]{1,64}', bookmaker):
+            raise ValueError('bookmaker')
         sports, excluded = _csv(q,'sports'), _csv(q,'exclude_books')
         low, high = _pct(q,'min_profit'), _pct(q,'max_profit')
         if low is not None and high is not None and low > high:
             raise ValueError('profit_range')
-        spec = (state, sort, sports, excluded, low, high)
+        search = q.get('q', '').strip()
+        if len(search) > MAX_SEARCH_LEN or (search and not search.isprintable()):
+            raise ValueError('q')
+        spec = (state, sort, sports, excluded, low, high, search.lower(), phase, kind, bookmaker)
         if 'cursor' in q:
             match = re.fullmatch(r'([a-f0-9]{32})\.([1-9][0-9]{0,9})', q['cursor'])
             if not match:
@@ -132,10 +147,20 @@ class ArchiveBrowse:
                 'as_of': at, 'sports': facets, 'next_cursor': f'{key}.{end}' if end < len(rows) else None}
 
     def _collect(self, history, spec, at):
-        state,sort,sports,excluded,low,high = spec
+        state,sort,sports,excluded,low,high,search,phase,kind,bookmaker = spec
         sql, args = _GROUPS, []
-        if state != 'all':
-            sql += " AND (e.state='active')=?"; args.append(state=='active')
+        if state == 'ended':
+            sql += " AND e.state!='active'"
+        elif state != 'all':
+            sql += ' AND e.state=?'; args.append(state)
+        if phase != 'all':
+            sql += ' AND e.live=?'; args.append(phase == 'live')
+        if kind in ('active', 'interrupted'):
+            sql += ' AND e.state=?'; args.append(kind)
+        elif kind != 'all':
+            sql += " AND e.state NOT IN ('active', 'interrupted') AND e.end_kind=?"; args.append(kind)
+        if bookmaker:
+            sql += ' AND instr(e.books,?)>0'; args.append(f'|{bookmaker}|')
         for bk in excluded:
             sql += ' AND instr(e.books,?)=0'; args.append(f'|{bk}|')
         if low is not None or high is not None:
@@ -145,6 +170,10 @@ class ArchiveBrowse:
             sql += ' AND e.profit>=?'; args.append(low)
         if high is not None:
             sql += ' AND e.profit<=?'; args.append(high)
+        if search:
+            sql += (" AND e.group_key IN (SELECT group_key FROM episodes"
+                    " WHERE instr(lower(group_key), ?) OR instr(lower(key), ?) OR instr(search, ?))")
+            args.extend((search, search, search))
         found, counts, size = [], Counter(), 0
         with history._read_snapshot() as con:
             generation = history._history_gen(con)

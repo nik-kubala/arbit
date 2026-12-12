@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
+from ..archive_browse import END_KINDS, MAX_SEARCH_LEN, PHASES, STATES
 from . import admin_mock, arb_mock
 from .bettracker_api import BetTrackerAPI, resolve_current, tracker_path
 from .bettracker_store import BetStore, seed_demo
@@ -48,7 +49,8 @@ SCENARIOS = ("normal", "empty", "slow", "error")
 def _archive_read(target: str) -> str | None:
     path, _, query = target.partition("?")
     fields = {
-        "/api/arb/history/browse": {"sports", "exclude_books", "min_profit", "max_profit", "state", "sort"},
+        "/api/arb/history/browse": {"sports", "exclude_books", "min_profit", "max_profit", "state", "sort", "q",
+                                    "live", "end_kind", "bookmaker"},
         "/api/arb/history/recent": set(),
         "/api/arb/history/group": {"group_key", "stable"},
         "/api/arb/history/episode": {"id", "before_cursor"},
@@ -56,11 +58,13 @@ def _archive_read(target: str) -> str | None:
     if path not in fields or len(target) > 4096:
         return None
     try:
-        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=12, errors="strict")
         q = dict(pairs)
         if len(q) != len(pairs) or q.keys() - (fields[path] | {"cursor", "limit"}):
             return None
         if any(not v or not v.isprintable() or len(v) > 1024 for v in q.values()):
+            return None
+        if len(q.get("q", "")) > MAX_SEARCH_LEN:
             return None
         page_max = 1000 if path.endswith(("/episode", "/recent")) else 100
         if not 1 <= int(q.get("limit", 20)) <= page_max:
@@ -75,7 +79,11 @@ def _archive_read(target: str) -> str | None:
                 if not (isinstance(cursor, list) and len(cursor) == 3 and cursor[0] == "gep"
                         and all(type(n) is int and n > 0 for n in cursor[1:])):
                     return None
-        if q.get("state", "all") not in ("all", "active", "ended") or q.get("sort", "roi") not in ("roi", "newest", "longest", "shortest", "start"):
+        if q.get("state", "all") not in STATES or q.get("sort", "roi") not in ("roi", "newest", "longest", "shortest", "start"):
+            return None
+        if q.get("live", "all") not in PHASES or q.get("end_kind", "all") not in END_KINDS:
+            return None
+        if "bookmaker" in q and not re.fullmatch(r"[\w.-]{1,64}", q["bookmaker"]):
             return None
         for k in ("sports", "exclude_books"):
             if k in q and not re.fullmatch(r"[\w.-]{1,64}(?:,[\w.-]{1,64}){0,31}", q[k]):

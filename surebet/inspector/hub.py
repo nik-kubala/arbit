@@ -32,7 +32,7 @@ import requests
 from .. import config
 from ..bookmaker_config import load_bookmaker_config
 from ..arbitrage import BOOK_FAMILY
-from ..ingestion import bridge, coverage, registry
+from ..ingestion import bridge, coverage, deeplink, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
 from ..ingestion.store import DUPLICATE, REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
@@ -1334,17 +1334,25 @@ class Hub:
             (i for i in registry.infos().values() if i.bookmaker == bookmaker), None)
         if bookmaker == "Tipos" and not fx.live:
             from ..bookmakers.tipos.mapping import resolve_event_link
-            url = resolve_event_link(fx).event_url
-            link = {"url": url, "kind": "source" if url else None,
+            event_url = resolve_event_link(fx).event_url
+            link = {"url": event_url, "kind": "source" if event_url else None,
                     "note": "Odkaz na zápas od zdroja (natívne ID); otvorenie neoverené."
-                            if url else "Zdroj nedodal cestu zhodnú s identitou zápasu."}
-        elif fx.url:
-            link = {"url": fx.url, "kind": "source", "note": "odkaz na zápas dodal zdroj (Fixture.url)"}
-        elif info and info.site:
-            link = {"url": info.site, "kind": "site", "note": "zdroj priamy odkaz na zápas nedodal; overená je len "
-                                                              "hlavná stránka stávkovky (BookmakerInfo.site)"}
+                            if event_url else "Zdroj nedodal cestu zhodnú s identitou zápasu."}
         else:
-            link = {"url": None, "kind": None, "note": "zdroj nedodal odkaz na zápas a adresa stávkovky nie je známa"}
+            # Diagnostika môže otvoriť adresu priamo zo zdroja aj bez podpory arbitrážnych odkazov.
+            caps = deeplink.DEFAULT_CAPABILITIES.get(bookmaker)
+            if caps and not caps.event_link:
+                event_url = fx.url.strip() if deeplink.validate_bookmaker_url(fx.url, caps.allowed_domains)[0] else None
+            else:
+                event_url = deeplink.resolve_deep_link(fx, bookmaker).event_url
+            if fx.url:
+                link = {"url": fx.url, "kind": "source", "note": "odkaz na zápas dodal zdroj (Fixture.url)"}
+            elif info and info.site:
+                link = {"url": info.site, "kind": "site",
+                        "note": "zdroj priamy odkaz na zápas nedodal; overená je len "
+                                "hlavná stránka stávkovky (BookmakerInfo.site)"}
+            else:
+                link = {"url": None, "kind": None, "note": "zdroj nedodal odkaz na zápas a adresa stávkovky nie je známa"}
         also = [s for (bk, s, f), t in ln.tracker.of(bookmaker) if f == fid and s != source and t.removed_at is None]
         return {
             "now": now, "bookmaker": bookmaker, "source": source, "id": fid, "name": fx.name, "home": fx.home,
@@ -1354,6 +1362,7 @@ class Hub:
             "observed_at": fx.observed_at, "source_ts": fx.source_ts, "confirmed_at": fx.confirmed_at,
             "max_age": fx.max_age, "received_at": tr.raw_at, "first_seen": tr.first_seen,
             "removed_at": tr.removed_at, "removed_why": tr.removed_why, "extra": dict(fx.extra), "link": link,
+            "event_url": event_url,
             "source_state": {"usable": view.usable, "state": view.state, "reasons": list(view.reasons),
                              "deadline": view.deadline} if view else None,
             "fixture_rejection": reason, "also_in": also, "markets": markets, "gone": gone,

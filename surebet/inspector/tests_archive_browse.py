@@ -59,6 +59,58 @@ def run():
         h.close()
     test_representative_filters_and_sort_clocks()
     test_unknown_numbers_and_missing_archive()
+    test_search_across_episodes_before_pagination()
+    test_phase_end_kind_and_bookmaker()
+
+
+def test_search_across_episodes_before_pagination():
+    from .archive_browse import ArchiveBrowse
+    with tempfile.TemporaryDirectory() as tmp:
+        db = ArbHistory(_db(tmp))
+        old = _rec(key='first', market='A', state='invalid', since=10, last=12, profit=50)
+        current = _rec(key='first', market='A', since=20, last=22, profit=3)
+        second = _rec(key='second', market='B', state='invalid', since=20, last=22, profit=2)
+        other = _rec(key='other', market='C', since=20, last=22, profit=99)
+        old['event']['league'] = second['event']['league'] = 'Žilina 100% CUP'
+        db.write([('A', 'r', r, META) for r in (old, current, second, other)])
+        browser = ArchiveBrowse()
+        q = {'q': ' ŽILINA 100% ', 'limit': '1'}
+        first = browser.page(db, q)
+        assert first['total'] == 2
+        assert [(r['key'], r['state'], r['profit']) for r in first['rows']] == [('first', 'active', 3)]
+        cursor = first['next_cursor']
+        assert [r['key'] for r in browser.page(db, {**q, 'cursor': cursor})['rows']] == ['second']
+        assert browser.page(db, {'q': 'žilina 100_'})['total'] == 0
+        try:
+            browser.page(db, {**q, 'cursor': cursor, 'q': 'other'})
+        except ValueError as exc:
+            assert str(exc) == 'cursor'
+        else:
+            raise AssertionError('cursor accepted with different search')
+        db.close()
+
+
+def test_phase_end_kind_and_bookmaker():
+    from .archive_browse import ArchiveBrowse
+    with tempfile.TemporaryDirectory() as tmp:
+        db = ArbHistory(_db(tmp))
+        rows = [
+            _rec(key='expired', market='A', state='invalid', end_kind='expired'),
+            _rec(key='live', market='B', state='interrupted', live=True),
+            _rec(key='active', market='C'),
+        ]
+        db.write([('A', 'r', r, META) for r in rows])
+        browser = ArchiveBrowse()
+        def ids(**q):
+            return [r['key'] for r in browser.page(db, q)['rows']]
+        assert ids(state='ended', live='prematch', end_kind='expired', bookmaker='FortunaSK') == ['expired']
+        assert ids(state='interrupted', live='live') == ['live']
+        assert ids(state='invalid') == ['expired']
+        assert ids(end_kind='interrupted') == ['live']
+        assert ids(end_kind='active') == ['active']
+        assert ids(state='ended', bookmaker='NikeSK') == []
+        assert ids(state='ended', live='live', end_kind='expired') == []
+        db.close()
 
 
 def test_representative_filters_and_sort_clocks():

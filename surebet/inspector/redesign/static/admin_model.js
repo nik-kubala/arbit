@@ -33,17 +33,17 @@ export function qualityOf(quality, bookmaker) {
   const rows = quality?.rows;
   if (!Array.isArray(rows)) return null;
   const key = bKey(bookmaker);
-  const mine = rows.filter((r) => bKey(r?.bookmaker) === key || r?.bookmaker === bookmaker);
+  const mine = rows.filter((r) => (key && bKey(r?.bookmaker) === key) || r?.bookmaker === bookmaker);
   if (!mine.length) return null;
   return mine.find((r) => /prematch/i.test(String(r?.source ?? ""))) || mine[0];
 }
 
 /** Posledný quality riadok pre stávkovku z histórie bodov. */
 export function lastQualityPoint(points, key) {
-  if (!Array.isArray(points) || !points.length) return null;
+  if (!key || !Array.isArray(points) || !points.length) return null;
   for (let i = points.length - 1; i >= 0; i--) {
     const rows = points[i]?.rows || [];
-    const row = rows.find((r) => bKey(r?.bookmaker) === (key || bKey(r?.bookmaker)));
+    const row = rows.find((r) => bKey(r?.bookmaker) === key);
     if (row) return row;
   }
   return null;
@@ -52,7 +52,7 @@ export function lastQualityPoint(points, key) {
 /** Normalizuje quality riadok (plochý z histórie aj bohatý z ops.quality) na jednotný tvar. */
 export function normQuality(row) {
   if (!row) return null;
-  const fm = row.freshness?.market || row.freshness?.fixture || {};
+  const fm = row.freshness?.selection || {};
   const rate = row.rate || {};
   return {
     ...row,
@@ -215,11 +215,12 @@ export function bandwidthBooks(bw) {
   const books = Array.isArray(bw?.books) ? bw.books : [];
   return books.map((b) => {
     const tot = b?.totals || {};
-    const bytes = isNum(tot.rx) ? tot.rx + (isNum(tot.tx) ? tot.tx : 0) : null;
+    const bytes = isNum(tot.rx) || isNum(tot.ws_rx) ? (tot.rx || 0) + (tot.ws_rx || 0) : null;
     return {
       bookmaker: b?.bookmaker || "?", key: bKey(b?.bookmaker),
       bytes_mb: isNum(bytes) ? bytes / 1e6 : null,
-      body_mb: isNum(tot.body_wire) ? tot.body_wire / 1e6 : isNum(tot.body) ? tot.body / 1e6 : null,
+      body_mb: isNum(tot.body) ? tot.body / 1e6 : null,
+      selections: isNum(b.selections) ? b.selections : null,
       requests: isNum(tot.requests) ? tot.requests : null,
       failed: isNum(tot.failed) ? tot.failed : null,
       rate_bps: isNum(b?.rate) ? b.rate : null,
@@ -232,16 +233,14 @@ export function bandwidthBooks(bw) {
   }).sort((a, b) => (b.bytes_mb ?? -1) - (a.bytes_mb ?? -1));
 }
 
-/** Séria prenosu [[t, MB/h], …] na stávkovku z bw.series (net+tx za dur). */
-export function bandwidthSeries(bw, bookmaker) {
+/** MB za uzavretý interval. Chýbajúce meranie nie je nula. */
+export function bandwidthSeries(bw, bookmaker, metric = "net") {
   const series = Array.isArray(bw?.series) ? bw.series : [];
   const out = [];
   for (const p of series) {
     const b = p?.books?.[bookmaker];
-    if (!b || !isNum(p?.t)) continue;
-    const dur = isNum(p.dur) && p.dur > 0 ? p.dur : (bw.step || 300);
-    const bytes = (isNum(b.net) ? b.net : 0) + (isNum(b.tx) ? b.tx : 0);
-    out.push([p.t, bytes / dur * 3600 / 1e6]);
+    if (!isNum(p?.t) || p.dur < bw.step - 1) continue;
+    out.push([p.t, isNum(b?.[metric]) ? b[metric] / 1e6 : null]);
   }
   return out;
 }

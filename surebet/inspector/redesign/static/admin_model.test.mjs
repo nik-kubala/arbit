@@ -1,7 +1,7 @@
 // Node test čistej logiky admin.pdf Spustenie: node static/admin_model.test.mjs
 import assert from "node:assert/strict";
 import {
-  bKey, bookStatus, qualityOf, seriesFor, overallVerdict, bandwidthBooks,
+  bKey, bookStatus, qualityOf, normQuality, seriesFor, overallVerdict, bandwidthBooks,
   bandwidthSeries, unitRows, hostInfo, ingestionRows, collectorRows, rateRows, bookModes, formatSince, unitStateLabel,
 } from "./admin_model.js";
 
@@ -32,6 +32,11 @@ const points = [
 assert.equal(qualityOf(points[0], "FortunaSK").p50, 100);
 assert.equal(qualityOf({ rows: [] }, "FortunaSK"), null);
 assert.equal(qualityOf(null, "FortunaSK"), null);
+const ages = { selection: { p95: 71, expired_pct: 28 }, market: { p95: 4, expired_pct: 0 } };
+assert.equal(normQuality({ freshness: ages }).p95, 71);
+assert.equal(normQuality({ freshness: ages }).expired_pct, 28);
+assert.equal(normQuality({ freshness: { market: ages.market } }).p95, null);
+assert.equal(qualityOf({ rows: [{ bookmaker: "DemoA" }] }, "DemoB"), null);
 assert.deepEqual(seriesFor(points, "fortuna", "p50"), [[100, 100], [160, 120]]);
 assert.deepEqual(seriesFor(points, "tipos", "p50"), [[100, null], [160, null]]);
 assert.deepEqual(seriesFor(null, "fortuna", "p50"), []);
@@ -59,14 +64,18 @@ assert.equal(verdictOk.level, "ok");
 assert.equal(verdictOk.title, "Všetko v poriadku");
 
 const bw = {
-  books: [{ bookmaker: "FortunaSK", totals: { rx: 2e6, tx: 1e6, requests: 100, failed: 2 }, rate: 3000, coverage: 1, fixtures: 10, markets: 100, states: ["active"] }],
-  series: [{ t: 100, dur: 300, books: { FortunaSK: { net: 3e6, tx: 0 } } }, { t: 400, dur: 300, books: {} }],
+  step: 300,
+  books: [{ bookmaker: "FortunaSK", totals: { rx: 2e6, ws_rx: 4e6, tx: 1e6, body_wire: 1e6, body: 9e6, requests: 100, failed: 2 }, rate: 3000, coverage: 1, fixtures: 10, markets: 100, states: ["active"] }],
+  series: [{ t: 100, dur: 300, books: { FortunaSK: { net: 6e6, body: 9e6, tx: 1e6 } } },
+    { t: 400, dur: 300, books: {} }, { t: 700, dur: 30, books: { FortunaSK: { net: 100 } } }],
 };
 const bb = bandwidthBooks(bw);
 assert.equal(bb.length, 1);
-assert.equal(bb[0].bytes_mb, 3);
+assert.equal(bb[0].bytes_mb, 6);
+assert.equal(bb[0].body_mb, 9);
 assert.equal(bb[0].failed, 2);
-assert.deepEqual(bandwidthSeries(bw, "FortunaSK"), [[100, 36]]); // 3e6/300*3600/1e6 = 36 MB/h
+assert.deepEqual(bandwidthSeries(bw, "FortunaSK"), [[100, 6], [400, null]]);
+assert.deepEqual(bandwidthSeries(bw, "FortunaSK", "body"), [[100, 9], [400, null]]);
 
 const host = { configured: true, host: { host: { hostname: "h", cpu_count: 4, load: [1, 2], mem_total_mb: 1000, mem_available_mb: 250, disks: [] },
   units: { "surebet-server-gateway.service": { active: "active", sub: "running", restarts: 1, memory_mb: 100, cpu_pct: 5 } }, alerts: ["x"] } };

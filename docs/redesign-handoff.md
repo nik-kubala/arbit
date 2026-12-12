@@ -1,5 +1,39 @@
 # Redesign aplikácie – odovzdanie pre ARCH
 
+## Inspector – kandidát na schválenie, 12. 12. 2026
+
+Vetva `feat/inspector-full-parity-20261211` vychádza z `4d37062` (nasadený kód `1e195e9` a záznam o nasadení). **Tento kandidát nie je nasadený.** Klasická stránka `/` ostáva dostupná. Nasledujúca matica platí pre operátorskú stránku `/operator/redesign/`, nie pre samostatný náhľad.
+
+| Oblasť pôvodného Inspectora | Stav v RC | Dôkaz z izolovaného overenia |
+|---|---|---|
+| Aktuálne, filtre, prepočet vkladov, overenie | Implementované | Lane A z `/api/arb`; overená trojcestná kombinácia s prepočtom, predbežná karta bez garancie oddelene. Neúspešná revalidácia nepridelila overenie. |
+| Kandidáti Scannera | Implementované | Výhradne `GET /api/arb/pending`. Dve neoverené karty, upozornenia na identitu a pravidlá, žiadne tlačidlá, vklady ani odkazy. V LIVE zmizli aj z počtov športov. |
+| Archív, detail, epizódy | Implementované | Predvolené `state=ended` vylučuje skupiny s aktívnou epizódou. Stránky po 20, kurzor viazaný na filtre. `šAĽA 129` našlo jedinú skupinu zo 130 aj mimo načítaných strán. Text sa hľadá aj v starších epizódach, ďalšie filtre hodnotia reprezentanta skupiny. |
+| Stávkovky a odkazy | Implementované | Natívny názov, trh, výber a ID. Zachytené ciele Fortuna/Niké bez otvorenia webov. V diagnostike možno zobraziť validovanú zdrojovú URL aj bez možnosti predvyplniť tiket; cudzia doména, token a neplatná URL neprešli. |
+| Katalóg, vyhľadávanie, diagnostika a kanál zmien | Implementované | Replay Fortuna/Niké, natívny strom aj zjednotené kurzy, vyradenia, potvrdenia, SSE, stránkovanie zmien a raw detail na vyžiadanie. `ufo:opt:1xn-014-002-02` → domáci 3,50. |
+| Proxy a výpadky | Implementované | Uloženie a test na loopback, návrat do DIRECT; API nevrátilo heslo. Hlásenia a potvrdenie výpadku používa pôvodný modul `/proxy.js`. |
+| Identita, opravy a Review Queue | Implementované | Hlásenie nesprávnej zhody → `rejected` a návrh `identity` s dôkazmi. Pôvodný modul Review: export XLSX, náhľad bez zápisu, potvrdenie rovnakých bajtov s hashom. Testovací riadok `defer` → revízia 2, dôkazy ostali. |
+| Hľadanie a porovnanie A/B | Implementované | Profily, štart/stop, porovnanie, vysvetlenie rozdielu a kontrola pred povýšením. Šesť spoločných vstupov, jedna spoločná príležitosť; rozdiel prahu istoty 0/90. Bez povýšenia produkčného profilu. |
+| Prevádzka, guard, ovládanie a obnova | Implementované | `GET/POST /api/collection` cez UNIX socket a `Actions` s testovacím hostiteľom. Individuálny štart, hromadný štart/stop, review a samostatná obnova 4 → 5. Zmena incidentu pri otvorenom potvrdení zrušila akciu bez POST. Nová generácia bez potvrdeného trhu nie je zdravý zber. |
+| Kvalita a prenosy | Implementované | Zoradenie zdrojov, detail, percentily výberov, pokrytie, požiadavky, zmeny a výkon. Prenos `rx + ws_rx` oddelený od tela odpovede (2,60 vs. 8,00 MB v teste). Medzery v meraní nie sú nuly. |
+| BetTracker | Mimo zadania | Operátorský režim ho nepripája; nemení úložisko ani účtovanie. |
+
+### Rozhodnutia a hranice overenia
+
+- **Oracle:** nepridávať zápisy do sprostredkovateľa náhľadu. Celý operátorský dizajn poskytuje samotný Inspector s existujúcimi kontrolami Host/Origin a CSP. Meta značka riadi zobrazenie, nie oprávnenia. `GET /api/arb` môže revalidovať a zapisovať históriu; nepatrí do read-only proxy.
+- **Review:** opravené opakovanie hlásenia po strate odpovede (pôvodný pokus a epizóda 11, nie nástupca 22), platnosť identity pri posune hodín o hodinu a overené natívne odkazy v diagnostike Tipsport/SYNOTtip. Druhá nezávislá kontrola hranice API sa nespustila pre nedostupné konto poskytovateľa. Integrátor skontroloval obmedzenia trás a testy 403/404, neplatné cesty aj väzbu kurzora na filtre.
+- **Testy:** `python -m surebet.tests` z oddeleného pracovného adresára na Pythone 3.11 a 3.14; po integrácii cielené testy Inspectora, obnovy a CAS na oboch verziách. `node --test surebet/inspector/redesign/static/*.test.mjs surebet/inspector/test_arbview*.mjs` – 15/15. Chromium 1440 a 390 px cez lokálny Inspector. Pri jednom rýchlom opätovnom načítaní sa prerušilo spojenie pri sťahovaní modulov; ďalšie načítanie a kontroly prešli.
+- Replay používal aktualizované časy potvrdenia. Overená kombinácia, incident, archív, register, systémová telemetria a údaje XLSX boli lokálne testovacie dáta. Test nedokazuje živú čerstvosť, oprávnenia produkčného systemd ani dostupnosť webov stávkoviek.
+
+### Aktivácia a návrat až po schválení
+
+1. Pred zmenou zaznamenať efektívny `ExecStart`, cesty k vydaniu, drop-iny, stav hľadania, vklad a konfiguráciu socketu. Overiť guard, rezervu pamäte a zálohu. Použiť iba schválený commit RC pre Inspector, nie celý server. Žiadna migrácia DB.
+2. Zachovať všetky pôvodné argumenty a `SUREBET_COLLECTION_SOCKET` alebo `--collection-socket`. Pridať `--operator-origin http://127.0.0.1:18790`, ak operátor používa SSH tunel `-L 18790:127.0.0.1:8790`. Musí sedieť presný pôvod v prehliadači. Bez konfigurácie je nová cesta 404.
+3. Reštartovať iba Inspector. Overiť pin procesu, klasickú stránku, `/operator/redesign/`, archív, pending a stav brokera. Ak predtým bežalo hľadanie, obnoviť ho s pôvodným vkladom. Neobnovovať zdroje ani guard.
+4. **Návrat:** na okamžitý návrat použiť `/`. Pri regresii servera obnoviť uložený pin Inspectora a jeho pôvodné argumenty a drop-iny, načítať konfiguráciu systemd a reštartovať iba Inspector. Zopakovať kontrolu hľadania a dát. Nevracať databázy, rozhodnutia Review, generácie ani naučený stav na staršiu verziu.
+
+## Pôvodný návrh samostatného náhľadu (historický záznam)
+
 Nová, samostatná dizajnová vetva `design/app-redesign-20261209` (worktree `/private/tmp/surebet-app-redesign-20261209`). Nahrádza zamietnutý terminálový dizajn. Nič z toho nie je nasadené ani zlúčené; schváliť ho musí vlastník projektu.
 
 ## Štruktúra aplikácie

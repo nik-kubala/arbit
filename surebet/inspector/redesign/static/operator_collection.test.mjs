@@ -93,12 +93,12 @@ assert.deepEqual(buildCollectionBody({ action: "start", source: "fortuna" }).bod
 assert.deepEqual(buildCollectionBody({ action: "stop_all", source: null }).body,
   { action: "stop_all", confirm: true });
 assert.deepEqual(
-  buildCollectionBody({ action: "review", source: "nike" },
-    { evidence: "  skontrolované cez SSH, prístup OK  ", incident: "inc-9" }).body,
+  buildCollectionBody({ action: "review", source: "nike", incident: "inc-9" },
+    { evidence: "  skontrolované cez SSH, prístup OK  ", incident: "inc-9", restriction: { incident: "inc-9" } }).body,
   { action: "review", source: "nike", confirm: true, incident: "inc-9", evidence: "skontrolované cez SSH, prístup OK" });
 // incident sa doplní z obmedzenia, keď ho operátor nezmenil (klasika).
 assert.deepEqual(
-  buildCollectionBody({ action: "review", source: "stake" },
+  buildCollectionBody({ action: "review", source: "stake", incident: "inc-7" },
     { evidence: "dôkaz s dĺžkou nad dvanásť", restriction: { incident: "inc-7" } }).body.incident,
   "inc-7");
 
@@ -109,8 +109,17 @@ assert.match(buildCollectionBody({ action: "review", source: "nike" },
   { evidence: "dosť dlhý dôkaz tu", incident: "" }).error, /incident/);
 assert.match(buildCollectionBody({ action: "recover", source: "nike" }, {}).error, /incident/);
 assert.deepEqual(
-  buildCollectionBody({ action: "recover", source: "nike" },
+  buildCollectionBody({ action: "recover", source: "nike", incident: "inc-3" },
     { restriction: { incident: "inc-3" } }).body,
   { action: "recover", source: "nike", confirm: true, incident: "inc-3" });
+
+// Obnova stavu medzi otvorením a potvrdením nesmie prehodiť súhlas na iný incident.
+for (const action of ["recover", "review"]) {
+  const pending = { action, source: "nike", incident: "old" };
+  for (const restriction of [null, { incident: "new" }]) {
+    const result = buildCollectionBody(pending, { restriction, evidence: "Overené pre pôvodný incident" });
+    assert.ok(result.error && !result.body);
+  }
+}
 
 console.log("operator_collection.test.mjs OK");

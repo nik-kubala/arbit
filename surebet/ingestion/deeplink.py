@@ -170,7 +170,10 @@ def validate_bookmaker_url(url: str | None, allowed_domains: tuple[str, ...]) ->
     raw = url.strip()
     if any(ch.isspace() or ord(ch) < 32 for ch in raw):
         return False, "invalid_characters"
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False, "invalid_url"
     if parsed.scheme.lower() != "https":
         return False, f"disallowed_scheme:{parsed.scheme or 'none'}"
     if parsed.username is not None or parsed.password is not None:

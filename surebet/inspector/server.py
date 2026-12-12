@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import logging
 import json
+import re
 import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,6 +59,11 @@ def validate_operator_origin(value: str) -> str:
 
 
 REDESIGN_STATIC = Path(__file__).with_name("redesign") / "static"
+REDESIGN_PATH = "/operator/redesign/"
+REDESIGN_ASSET = re.compile(r"(?:[a-z][a-z0-9_]*\.(?:js|css)|logos/[a-z][a-z0-9_-]*\.svg|ref/logos/[a-z][a-z0-9_-]*\.png)")
+REDESIGN_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                  ".png": "image/png", ".svg": "image/svg+xml"}
+OPERATOR_CSP = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"}
 # review.js/proxy.js sa načítajú z pôvodných ciest (/api/review/ui.js, /proxy.js) –
 # žiadne aliasy pod /operator/*.
 OPERATOR_FILES = {
@@ -205,13 +211,33 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if path == "/operator":
                     page = OPERATOR_PAGE.replace("__OPERATOR_ORIGIN__",
                         html.escape(operator_origin, quote=True))
-                    return self._send(200, page.encode(), "text/html; charset=utf-8",
-                                      extra_headers={"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
+                    return self._send(200, page.encode(), "text/html; charset=utf-8", extra_headers=OPERATOR_CSP)
+                if path == REDESIGN_PATH[:-1]:
+                    return self._send(308, b"", extra_headers={"Location": REDESIGN_PATH})
+                if path == REDESIGN_PATH:
+                    page = (REDESIGN_STATIC / "index.html").read_bytes().replace(
+                        b"</head>", b'<meta name="surebet-operator" content="enabled">\n</head>', 1)
+                    return self._send(200, page, "text/html; charset=utf-8", extra_headers=OPERATOR_CSP)
+                if path.startswith(REDESIGN_PATH + "static/"):
+                    name = path.removeprefix(REDESIGN_PATH + "static/")
+                    if REDESIGN_ASSET.fullmatch(name):
+                        asset = REDESIGN_STATIC / name
+                        if asset.is_file():
+                            return self._send(200, asset.read_bytes(), REDESIGN_TYPES[asset.suffix])
+                    return self._json(404, {"error": "not_found"})
                 entry = OPERATOR_FILES.get(path)
                 if entry is None:
                     return self._json(404, {"error": "not_found"})
                 fpath, ctype = entry
                 return self._send(200, fpath.read_bytes(), ctype)
+            if path == "/api/app/meta":
+                if operator_origin is None:
+                    return self._json(404, {"error": "not_found"})
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                logos = sorted(p.stem for p in (REDESIGN_STATIC / "logos").glob("*.svg"))
+                return self._json(200, {"mode": "operator", "upstream": True, "production": False,
+                                        "now": time.time(), "logos": logos})
             if path == "/api/books":
                 return self._json(200, hub.books())
             if path == "/api/tree":

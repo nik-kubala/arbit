@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -705,6 +706,42 @@ def test_diagnostic_arbitrage() -> None:
 
 
 
+def test_catalogue_event_link_authority() -> None:
+    clock = _Clock()
+    dev = DevSource(clock)
+    urls = {
+        "exact": "https://www.ifortuna.sk/stavkovanie/futbal/zapas-42",
+        "foreign": "https://elsewhere.invalid/match-42",
+        "credential": "https://www.ifortuna.sk/stavkovanie/futbal/zapas-42?token=synthetic",
+        "malformed": "https://[",
+        "missing": None,
+    }
+    dev.publish("FortunaSK", "prematch", [
+        _fx(fid, [_x12(2.0, 3.0, 4.0)], clock(), url=url) for fid, url in urls.items()
+    ])
+    dev.publish("FortunaSK", "mirror", [
+        _fx("exact", [_x12(2.0, 3.0, 4.0)], clock(), url=urls["foreign"]),
+    ])
+    native = {"TipsportSK": "https://www.tipsport.sk/zapas/42",
+              "Synottip": "https://sport.synottip.sk/live/42"}
+    for book, url in native.items():
+        dev.publish(book, "native", [
+            _fx("exact", [_x12(2.0, 3.0, 4.0)], clock(), url=url),
+            _fx("other", [_x12(2.0, 3.0, 4.0)], clock(), url=urls["exact"]),
+            _fx("unsafe", [_x12(2.0, 3.0, 4.0)], clock(), url=url + "?token=test"),
+        ])
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    assert hub.event("FortunaSK", "prematch", "exact")["event_url"] == urls["exact"]
+    for fid in ("foreign", "credential", "malformed", "missing"):
+        assert hub.event("FortunaSK", "prematch", fid)["event_url"] is None
+    assert hub.event("FortunaSK", "mirror", "exact")["event_url"] is None
+    for book, url in native.items():
+        assert hub.event(book, "native", "exact")["event_url"] == url
+        assert hub.event(book, "native", "other")["event_url"] is None
+        assert hub.event(book, "native", "unsafe")["event_url"] is None
+
+
 def test_server_access() -> None:
     clock = _Clock()
     dev = DevSource(clock)
@@ -808,6 +845,53 @@ def test_server_access() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_redesign_operator_shell() -> None:
+    origin = "http://127.0.0.1:18791"
+    prefix = "/operator/redesign/"
+    marker = b'<meta name="surebet-operator" content="enabled">'
+    for configured in (None, origin):
+        with make_server(None, None, port=0, operator_origin=configured) as srv:
+            worker = threading.Thread(target=srv.serve_forever)
+            worker.start()
+            try:
+                def get(path, **headers):
+                    with closing(http.client.HTTPConnection(*srv.server_address, timeout=5)) as c:
+                        c.request("GET", path, headers={"Host": "127.0.0.1:18791", **headers})
+                        response = c.getresponse()
+                        return response.status, response.read()
+
+                assert marker not in get("/")[1]
+                if configured is None:
+                    assert get(prefix)[0] == get(prefix + "static/app.js")[0] == 404
+                    assert get("/api/app/meta")[0] == 404
+                    continue
+                assert get(prefix, Origin="http://127.0.0.1:18792")[0] == 403
+                assert get("/api/app/meta", Origin="http://127.0.0.1:18792")[0] == 403
+                code, payload = get("/api/app/meta")
+                meta = json.loads(payload)
+                assert code == 200 and meta["mode"] == "operator" and meta["production"] is False
+                assert get(prefix + "static/app.js", Host="localhost:18791")[0] == 403
+                code, page = get(prefix)
+                assert code == 200 and marker in page and b'./static/app.js' in page
+                assert get(prefix + "static/app.js")[0] == 200
+                assert get(prefix + "static/ref/logos/fortuna.png")[0] == 200
+                assert get(prefix + "static/../index.html")[0] == 404
+                assert get(prefix + "static/%2e%2e/index.html")[0] == 404
+                assert get(prefix + "static/archive_model.test.mjs")[0] == 404
+            finally:
+                srv.shutdown()
+                worker.join()
+
+
+def test_redesign_read_only_archive_query() -> None:
+    from .redesign.server import _archive_read
+
+    assert _archive_read("/api/arb/history/browse?q=%C5%BEilina&limit=5") == \
+        "/api/arb/history/browse?limit=5&q=%C5%BEilina"
+    assert _archive_read("/api/arb/history/browse?q=" + "a" * 161) is None
+    assert _archive_read("/api/arb/history/recent?q=abc") is None
 
 
 def test_remote_split() -> None:
@@ -1569,7 +1653,10 @@ def run() -> None:
         run_bandwidth()                 # prenos dát zberačov
         from .tests_arbview import run as run_arbview
         run_arbview()                   # karta Arbitráž: LIVE bez Overiť, alokácia, história
+        test_catalogue_event_link_authority()
         test_server_access()
+        test_redesign_operator_shell()
+        test_redesign_read_only_archive_query()
         test_passive_rate_rows_from_exports()
         test_remote_split()
         test_producer_conflicts()

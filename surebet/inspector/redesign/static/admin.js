@@ -3,10 +3,11 @@
 // Dáta len GET: /api/books, /api/ops, /api/host, /api/servers, /api/quality/history, /api/bandwidth.
 import { h, api, fmt, isNum, bookBadge, bookInfo, BOOK_ORDER, ico, btn, toast, emptyState, skeleton, render, clear } from "./core.js";
 import { mountFeedBrowser } from "./feed_browser.js";
+import { qualityTable, qualityTrends, bandwidthDetail } from "./quality_detail.js";
 import { lineChart, barChart, sparkline } from "./charts.js";
 import {
   bKey, bookStatus, qualityOf, normQuality, lastQualityPoint, seriesFor, resourceSeries, bookReasons,
-  overallVerdict, bookModes, bandwidthBooks, bandwidthSeries, unitRows, hostInfo,
+  overallVerdict, bookModes, bandwidthBooks, unitRows, hostInfo,
   ingestionRows, collectorRows, rateRows, diagText, formatSince, unitStateLabel,
 } from "./admin_model.js";
 
@@ -68,10 +69,13 @@ class Feed {
     this.data = {}; this.errors = {}; this.loadedAt = null; this.busy = false;
     this.onChange = onChange; this.unmounted = false;
     this.qualityMinutes = 60; this.bwRange = "6h";
+    this.sort = 0; this.direction = 1; this.metric = "net"; this.hidden = new Set();
+    this.expanded = new Set();
   }
   async load() {
     if (this.busy || this.unmounted) return;
     this.busy = true;
+    const minutes = this.qualityMinutes, range = this.bwRange;
     const jobs = [
       ["books", "/api/books"], ["ops", "/api/ops"], ["host", "/api/host"],
       ["servers", "/api/servers"],
@@ -80,6 +84,10 @@ class Feed {
     ];
     const settled = await Promise.allSettled(jobs.map(async ([key, path]) => [key, await api.get(path)]));
     if (this.unmounted) return;
+    if (minutes !== this.qualityMinutes || range !== this.bwRange) {
+      this.busy = false;
+      return this.load();
+    }
     let anyOk = false;
     settled.forEach((r, i) => {
       const key = jobs[i][0];
@@ -153,8 +161,8 @@ function bookCard(book, ops, qualityPoints) {
     reasons.length ? h("div", { class: "ad-book-reason warn" }, reasons[0]) : null,
     h("div", { class: "ad-book-stats" },
       stat("Zápasov", fmt.num(book.fixtures)),
-      stat("Čerstvosť p50", isNum(q?.p50) ? fmt.age(q.p50) : "–"),
-      stat("Čerstvosť p95", isNum(q?.p95) ? fmt.age(q.p95) : "–"),
+      stat("Vek výberov p50", isNum(q?.p50) ? fmt.age(q.p50) : "–"),
+      stat("Vek výberov p95", isNum(q?.p95) ? fmt.age(q.p95) : "–"),
       stat("Expirované", isNum(q?.expired_pct) ? fmt.pct(q.expired_pct, 1) : "–"),
       stat("Požiadavky", isNum(q?.observed_rps) && q.observed_rps > 0 ? `${num(q.observed_rps, 2)} req/s` : "–",
         isNum(q?.current_rps) ? `limit ${num(q.current_rps, 2)}` : "")),
@@ -366,7 +374,7 @@ function pageStavkovky(ctx, feed) {
       h("div", { class: "ad-book-stats" },
         stat("Zápasov", fmt.num(book.fixtures)),
         stat("Trhov", fmt.num(cov.markets || mode?.markets)),
-        stat("Čerstvosť p50 / p95", `${isNum(q?.p50) ? fmt.age(q.p50) : "–"} / ${isNum(q?.p95) ? fmt.age(q.p95) : "–"}`),
+        stat("Vek výberov p50 / p95", `${isNum(q?.p50) ? fmt.age(q.p50) : "–"} / ${isNum(q?.p95) ? fmt.age(q.p95) : "–"}`),
         stat("Expirované", isNum(q?.expired_pct) ? fmt.pct(q.expired_pct, 1) : "–"),
         stat("Požiadavky", isNum(rate?.observed_rps ?? q?.observed_rps) && (rate?.observed_rps ?? q.observed_rps) > 0 ? `${num(rate?.observed_rps ?? q.observed_rps, 2)} req/s` : "–"),
         stat("Prenos", bw ? `${num(bw.bytes_mb, 1)} MB` : "–", bw?.requests != null ? `${fmt.num(bw.requests)} požiadaviek` : "")),
@@ -389,13 +397,14 @@ function pageStavkovky(ctx, feed) {
     cards.length ? h("div", { class: "ad-grid-detail" }, ...cards) : emptyState("Zatiaľ bez stávkoviek", "Údaje o stávkovkách sa nepodarilo načítať.", "ticket"));
 }
 
-function pageKvalita(ctx, feed, setRange) {
+function pageKvalita(ctx, feed) {
   const d = feed.data;
   const points = d.quality?.points || [];
   const ranges = [[15, "15 min"], [60, "1 h"], [360, "6 h"], [1440, "24 h"]];
   const picker = h("div", { class: "ad-ranges", role: "group", "aria-label": "Rozsah histórie" },
     ranges.map(([m, label]) => h("button", {
-      type: "button", class: `chip ${feed.qualityMinutes === m ? "on" : ""}`, onclick: () => setRange(m),
+      type: "button", class: `chip ${feed.qualityMinutes === m ? "on" : ""}`,
+      onclick: () => { feed.qualityMinutes = m; delete d.quality; feed.onChange(); feed.load(); },
     }, label)));
   const last = points.length ? points[points.length - 1] : null;
   const rows = last?.rows || [];
@@ -403,8 +412,7 @@ function pageKvalita(ctx, feed, setRange) {
   const cards = BOOK_ORDER.map((key) => {
     const row = rows.find((r) => bKey(r.bookmaker) === key);
     const expiredSeries = seriesFor(points, key, "expired_pct");
-    const lastExpired = [...expiredSeries].reverse().find(([, v]) => isNum(v))?.[1];
-    const effExpired = isNum(row?.expired_pct) ? row.expired_pct : isNum(lastExpired) ? lastExpired : null;
+    const effExpired = row?.expired_pct;
     const bookLevel = bookBy[key] ? bookStatus(bookBy[key]).level : "unknown";
     const info = bookInfo(key);
     return h("section", { class: "card card-pad ad-qcard" },
@@ -420,25 +428,19 @@ function pageKvalita(ctx, feed, setRange) {
         stat("Po meškaní", isNum(row?.overdue) ? fmt.num(row.overdue) : "–")),
       expiredSeries.some(([, v]) => isNum(v))
         ? h("div", { class: "ad-chartbox" }, lineChart([
-          { name: "% expirovaných", color: info.accent, points: expiredSeries },
-        ], { height: 150, yFmt: (v) => `${num(v, 0)} %`, xFmt: (t) => fmt.time(t), zero: true, label: `% expirovaných – ${info.name}` }))
+          { name: "% expirovaných", color: info.accent, points: expiredSeries, gapLimit: d.quality.step_sec * 1.5 },
+        ], { height: 150, yFmt: (v) => `${num(v, 1)} %`, xFmt: fmt.time, zero: true, label: `% expirovaných – ${info.name}` }))
         : h("p", { class: "muted" }, "Bez série – zdroj nevykazuje použiteľné dáta."));
   });
-  const compareExpired = BOOK_ORDER.map((k) => ({ name: bookInfo(k).name, color: COL[k], points: seriesFor(points, k, "expired_pct") }))
-    .filter((s) => s.points.some(([, v]) => isNum(v)));
-  const compareP95 = BOOK_ORDER.map((k) => ({ name: bookInfo(k).name, color: COL[k], points: seriesFor(points, k, "p95") }))
-    .filter((s) => s.points.some(([, v]) => isNum(v)));
   return h("div", { class: "ad-page" },
     headerBlock(ctx, feed, "Kvalita", "Čerstvosť a expirácia kurzov v čase podľa stávkovky."),
     errorBanner(feed),
+    qualityTable(feed),
     h("div", { class: "ad-quality-bar" }, picker,
       h("span", { class: "muted num" }, points.length ? `${points.length} bodov · krok ${fmt.num(d.quality?.step_sec)} s` : "bez bodov")),
     h("div", { class: "ad-grid-q" }, ...cards),
-    h("div", { class: "ad-grid-2" },
-      chartCard("Expirované – porovnanie stávkoviek", "% trhov po exspirze v čase.",
-        compareExpired.length ? lineChart(compareExpired, { height: 220, yFmt: (v) => `${num(v, 0)} %`, xFmt: (t) => fmt.time(t), zero: true, label: "Expirované %" }) : emptyState("Bez údajov", "Séria expirácie nie je dostupná.", "chart")),
-      chartCard("p95 veku kurzov – porovnanie", "95-percentilný vek potvrdenia v sekundách.",
-        compareP95.length ? lineChart(compareP95, { height: 220, yFmt: (v) => fmt.age(v), xFmt: (t) => fmt.time(t), zero: true, label: "p95 vek" }) : emptyState("Bez údajov", "Séria p95 nie je dostupná.", "clock"))));
+    qualityTrends(feed),
+    bandwidthDetail(feed));
 }
 
 function jsonBlock(title, data, note = "") {
@@ -456,8 +458,8 @@ function jsonBlock(title, data, note = "") {
 }
 
 async function pageDiagnostika(ctx, feed) {
+  const live = ctx.operator || ["upstream", "production"].includes(ctx.shared?.get?.()?.meta?.mode);
   const d = feed.data;
-  const live = ctx.shared?.get?.()?.meta?.mode === "upstream" || ctx.shared?.get?.()?.meta?.mode === "production";
   let reviewEl;
   try {
     const review = await api.get(live ? "/api/review/queue" : "/api/app/review");
@@ -471,11 +473,11 @@ async function pageDiagnostika(ctx, feed) {
           h("span", { class: "muted num" }, isNum(live ? it.created_at : it.ts) ? fmt.dateTime(live ? it.created_at : it.ts) : ""),
           h("span", { class: "muted" }, live ? it.status : `${(it.legs || []).length} nohy`)))) : h("p", { class: "muted" }, "Review Queue je prázdna."));
   } catch {
-    reviewEl = h("p", { class: "muted" }, "Review Queue nie je v tomto preview dostupná.");
+    reviewEl = h("p", { class: "muted" }, "Review Queue nie je dostupná.");
   }
   const sections = [
     ["Súhrn prevádzky (ops)", { now: d.ops?.now, ops: d.ops?.ops, collectors: collectorRows(d.ops), conflicts: d.ops?.conflicts, rates: rateRows(d.ops) }],
-    ["Stavy stávkovkách (ops)", d.ops?.bookmaker_states],
+    ["Stavy stávkoviek (ops)", d.ops?.bookmaker_states],
     ["Režimy (ops.modes)", d.ops?.modes],
     ["Ingestia (ops.ingestion)", d.ops?.ingestion],
     ["Kvalita – posledné riadky", d.ops?.quality?.rows],
@@ -485,7 +487,7 @@ async function pageDiagnostika(ctx, feed) {
   return h("div", { class: "ad-page" },
     headerBlock(ctx, feed, "Diagnostika", "Surové stavy pre odborný pohľad. Normálna prevádzka ich nepotrebuje."),
     errorBanner(feed),
-    h("section", { class: "card card-pad" },
+    ctx.operator ? h("a", { href: "#/admin/review" }, "Review Queue · export a import XLSX") : h("section", { class: "card card-pad" },
       h("h3", "Pôvodné rozhranie Inspectora"),
       h("p", { class: "muted" }, "Na export a import XLSX otvorte stránku Review v pôvodnom Inspectore cez svoje obvyklé pripojenie. Tento náhľad import nesprostredkuje.")),
     h("section", { class: "card card-pad" },
@@ -533,7 +535,7 @@ export async function mount(root, ctx) {
     try {
       if (page === "prevadzka") body.append(pagePrevadzka(ctx, feed));
       else if (page === "stavkovky") body.append(pageStavkovky(ctx, feed));
-      else if (page === "kvalita") body.append(pageKvalita(ctx, feed, (m) => { feed.qualityMinutes = m; renderBody(); feed.load(); }));
+      else if (page === "kvalita") body.append(pageKvalita(ctx, feed));
       else if (page === "diagnostika") {
         body.append(h("div", { class: "ad-page" }, h("p", { class: "muted" }, "Načítavam diagnostiku…")));
         pageDiagnostika(ctx, feed).then((el) => { if (!unmounted) render(body, el); });
