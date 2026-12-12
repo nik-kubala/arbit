@@ -1,0 +1,55 @@
+// Executed once, in a new guest context. Only an unobscured price control may be clicked.
+leg => {
+  const one = (root, selector) => {
+    const nodes = root.querySelectorAll(selector);
+    return nodes.length === 1 ? nodes[0] : null;
+  };
+  // SYNOTtip renders the native odd key on the component, not in the DOM.
+  function props(node, field) {
+    const key = Object.keys(node).find(k => /^__react(Fiber|InternalInstance)\$/.test(k));
+    let fiber = key && node[key];
+    for (let i = 0; fiber && i < 16; i++, fiber = fiber.return) {
+      if (fiber.memoizedProps?.[field] != null) return fiber.memoizedProps;
+    }
+  }
+  if (top !== window || document.visibilityState !== 'visible' || location.href !== leg.deep_link.event_url ||
+      Date.now() >= leg.native_start * 1000) return 'target';
+  const slip = one(document, '.ticket-main-wrapper');
+  if (!slip?.offsetWidth || !slip.innerText.trim().endsWith('Váš tiket neobsahuje žiadne tipy.')) return 'not-empty';
+  const wrapper = props(slip, 'ticketWrapper')?.ticketWrapper;
+  if (!wrapper?.tickets?.length || wrapper.activeTicketIndex !== 0 || !wrapper.tickets.every(x =>
+      x.isLoggedUser === false && x.isOTBSettingSet === false && x.selections?.length === 0)) return 'guest';
+  const page = one(document, '.event-detail-page');
+  const teams = leg.event_name.split(' - ');
+  const league = leg.native_competition.split(' / ').at(-1);
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('sk-SK', {timeZone:'Europe/Bratislava',
+    day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'})
+    .formatToParts(new Date(leg.native_start * 1000)).map(p => [p.type, p.value]));
+  const start = `${parts.day}.${parts.month}.${parts.year} ${parts.hour}:${parts.minute}`;
+  if (!page || teams.length !== 2 || !league || one(page, '.event-detail-title')?.innerText.trim() !== leg.event_name ||
+      !page.innerText.split('\n').slice(0, 6).includes(start) ||
+      !page.innerText.split('\n').slice(0, 6).includes(`Futbal - ${league}`)) return 'event';
+  const labels = [...page.querySelectorAll('.event-detail-content .game-label-wrapper')]
+    .filter(x => x.innerText.trim() === 'Zápas');
+  if (labels.length !== 1) return 'market';
+  const buttons = labels[0].parentElement.querySelectorAll('div.rate-btn[data-test-role="rate"]');
+  const index = ['1', 'X', '2'].indexOf(leg.selection_name);
+  const names = [teams[0], 'Remíza', teams[1]];
+  if (index < 0 || buttons.length !== 3 || ![...buttons].every((b,i) => b.innerText.split('\n')[0] === names[i])) return 'market';
+  const button = buttons[index];
+  const key = `${leg.fixture}-0-19d${leg.market_id}-${leg.market_id}_${leg.selection_id}`;
+  if (leg.bookmaker === 'Tipos') {
+    if (!one(button, `#tooltip_eventDetail_${key}`)) return 'identity';
+  } else {
+    const field = ['odd1','oddX','odd2'][index];
+    const odd = props(button, field)?.[field];
+    if (props(button, 'oddKey')?.oddKey !== key || odd?.key !== key || odd.isSuspended !== false || odd.name !== names[index]) return 'identity';
+  }
+  if (button.innerText !== `${names[index]}\n${leg.price.toFixed(2).replace('.', ',')}`) return 'price';
+  const r = button.getBoundingClientRect();
+  if (!button.matches('.selectable') || button.closest('form,a,button,[aria-disabled="true"],[inert]') ||
+      !button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) return 'blocked';
+  if (Date.now() >= leg.until * 1000) return 'expired';
+  button.click();
+  return 'clicked';
+}

@@ -2954,7 +2954,7 @@ function validSlip(l, dl) {
     id => typeof id === "string" && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)))
     && dl.betslip_url === `${dl.event_url}?betId=${l.market_id}&selectionCode=${l.selection_id}`;
 }
-function eventAction(l) {
+function eventAction(l, o, index, n) {
   const dl = l.deep_link;
   const site = Object.hasOwn(eventSites, l.bookmaker) && eventSites[l.bookmaker];
   const route = site && typeof dl?.event_url === "string" && site[1].exec(dl.event_url);
@@ -2968,8 +2968,17 @@ function eventAction(l) {
   const pick = `${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id}`;
   const label = esc(`Otvoriť ${pick} (nová karta)`);
   const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť ${site[0]}</a>`;
-  if (!validSlip(l, dl)) return event;
-  return `<div class="leg-actions">${event}<button type="button" class="btn event-action" data-slip="${esc(dl.betslip_url)}" data-pick="${esc(pick)}" aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť tiket</button></div>`;
+  if (!Number.isFinite(l.native_start) || l.native_start <= n) return event;
+  const nativePick = ["Tipos", "Synottip"].includes(l.bookmaker) && o.event?.sport === "soccer"
+    && l.type_id === "19" && l.market_name === "Zápas" && ["1","X","2"].includes(l.selection_name)
+    && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id));
+  const episode = imEpisodeOf(o);
+  if (!episode || (!nativePick && !validSlip(l, dl))) return event;
+  // Po potvrdení dostane lokálny Chrome iba identitu, nie importnú URL z DOM.
+  const request = { key: o.key, episode, index, until: Math.min(o.actionable_until, o.identity_valid_until, l.native_start),
+    legs: o.legs.map(x => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price,
+      x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) };
+  return `<div class="leg-actions">${event}<button type="button" class="btn event-action" data-slip="${esc(JSON.stringify(request))}" data-pick="${esc(pick)} · ${price(l.price)}" aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť tiket</button></div>`;
 }
 
 function oppCard(o, a, n, opened) {
@@ -3066,7 +3075,7 @@ function oppCard(o, a, n, opened) {
     const legPriceEarly = (al && al.price != null ? al.price : l.price);
     const stake = showStakes && al ? numOrNull(al.stake) : null;
     const payout = showStakes && al ? (numOrNull(al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(legPriceEarly) !== null ? Math.round(stake * numOrNull(legPriceEarly) * 100) / 100 : null)) : null;
-    const link = canNavigate && eventAction(l);
+    const link = canNavigate && eventAction(l, o, i, n);
     if (link) hasEventLink = true;
     const legAction = !canNavigate ? "–" : link || '<span class="note">Bez priameho odkazu. Zápas vyhľadaj podľa tímov a času.</span>';
     const legPrice = legPriceEarly;
@@ -3571,14 +3580,28 @@ function checkEventExpiry(e) {
   if (!(+row?.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); }
 }
 for (const type of ["click", "auxclick", "contextmenu"]) document.addEventListener(type, checkEventExpiry, true);
+let slipBusy = false;
 document.addEventListener("click", async e => {
   const slip = e.target.closest?.("#arblist button[data-slip]");
   if (slip) {
     const row = slip.closest("[data-proof-until]");
     if (!(+row?.dataset.proofUntil > now())) return renderArbList();
-    if (!confirm(`${slip.dataset.pick}\n\nPredvyplnenie môže zmeniť alebo nahradiť existujúci tiket. Pokračuj len s prázdnym tiketom. Stávku tým nepodáš.\n\nOtvoriť predvyplnený tiket v novej karte?`)) return;
+    if (slipBusy || !confirm(`${slip.dataset.pick}\n\nImport môže nahradiť existujúci výber. Preto sa po overení kurzov otvorí samostatné okno Chrome s prázdnym tiketom. Skontroluj výber aj kurz. Stávku tým nepodáš.\n\nPredvyplniť tiket?`)) return;
     if (!slip.isConnected || !(+row.dataset.proofUntil > now())) return renderArbList();
-    window.open(slip.dataset.slip, "_blank", "noopener,noreferrer");
+    slipBusy = true;
+    slip.disabled = true;
+    slip.textContent = "Overujem…";
+    try {
+      const {status, data} = await post("http://127.0.0.1:18791/prefill", JSON.parse(slip.dataset.slip));
+      S.arbNotice = status === 200 ? data.message : "";
+      S.arbMsg = status === 200 ? "" : data.message;
+    } catch {
+      S.arbNotice = "";
+      S.arbMsg = "Tiket sa nepodarilo overiť. Skontroluj otvorené okná a lokálny pomocník (python3 tools/prefill.py).";
+    } finally {
+      slipBusy = false;
+      renderArbBody();
+    }
     return;
   }
   const revalBtn = e.target.closest?.("[data-reval-opp]");

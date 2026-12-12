@@ -2072,6 +2072,7 @@ class ArbSearch:
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl,
                          **fields,
+                         "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
                          "semantics": asdict(m.semantics) if m is not None and m.semantics else None})

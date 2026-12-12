@@ -172,18 +172,21 @@ flowchart TB
      - **Úroveň 3 — Predvyplnený tiket (betslip prefill):** nižšia priorita, iba kde existuje legitímny mechanizmus; **nikdy** nepodáva ani nepotvrdzuje stávku, nikdy neautomatizuje prihlásenie, nikdy nie je aktívny pre neoverenú arbitráž.
    - Povinná validácia HTTPS schémy, povolených domén stávkovky a odstránenie/zamietnutie akýchkoľvek tokenov, session ID či prihlasovacích údajov. Žiadne hádané URL; nepodporované úrovne sú explicitne označené.
    - **Klasický Inspector (`/#/arb`, PREMATCH):** `ArbSearch._record` číta aktuálnu natívnu udalosť podľa stávkovky, zdroja, zápasu a trhu. `deep_link.event_url` patrí iba konkrétnemu výberu v tomto trhu. `Lane.view` odkaz odoberie pri strate akčnosti. Karta kontroluje aj zhodu všetkých ID, potvrdenie, kompatibilitu vyhodnotenia a platnosť kurzu i identity pri kliknutí. Bez spoľahlivej trasy odporučí ručné hľadanie podľa tímov a času.
-   - **Predvyplniť tiket** je samostatná akcia iba pre Fortunu a Niké. `Lane.view` zostaví import iba pre potvrdený výber so zhodnou alokáciou, nie do archívu. Použiť len s prázdnym tiketom: nová karta môže zdieľať reláciu a import môže bez otázky nahradiť tip. Po potvrdení sa znova kontroluje platnosť. Inspector neposiela sumu, neprihlasuje ani nepodáva stávku. Skontrolujte zápas, trh, tip, aktuálny kurz a vklad aj po prihlásení.
+   - **Predvyplniť tiket** je samostatná akcia. Na Macu musí bežať SSH tunel `127.0.0.1:18790 → 127.0.0.1:8790` a `python3 tools/prefill.py` (lokálny Python s balíkom `playwright` a nainštalovaný Google Chrome). Otvorte `http://127.0.0.1:18790/#/arb`. Pomocník počúva iba na `127.0.0.1:18791`, prijíma požiadavky z uvedeného pôvodu. Nie je súčasťou servera. Bez neho fungujú samostatné odkazy na zápasy, nie import.
+   - Po súhlase pomocník vyžiada `POST /api/arb/revalidate` s `force=true`. Porovná epizódu, generáciu overenia, identitu a kurzy všetkých nôh s potvrdenou alokáciou. Pri zmene alebo expirácii obnovte zoznam. Každý import otvorí čisté okno Chrome bez zdieľania bežného tiketu. Naraz môže byť otvorené jedno také okno na stávkovku. Na Tipose a SYNOTtipe vykoná najviac jeden klik na presný kurz po kontrole prázdneho anonymného tiketu. Neopakuje ho. Pri zmene stránky alebo nejasnej odpovedi skontrolujte otvorené okno.
+   - Pomocník **nezadáva vklad, neprihlasuje ani nepodáva stávku**. Skontrolujte výber a kurz aj po prípadnom ručnom prihlásení. Zatvorením okna zanikne dočasná relácia. Pred ukončením pomocníka zatvorte jeho okná. Testovací režim `TIPOS_TEST_CONNECT_PORT` prijíma iba číslo portu samostatného lokálneho CONNECT proxy pre čisté okno Tiposu (bez priamej zálohy); inak Chrome používa bežnú sieť. Konfigurácia produkčných zberačov sa nepoužíva.
+   - Spúšťajte iba na dôveryhodnom Macu. Kontrola pôvodu chráni pred inými webmi, neoveruje identitu lokálnych procesov.
 
    | Stávkovka | Priamy zápas | Trh na stránke | Predvyplnenie | Anonymný test 12. 12. 2026 |
    |---|---|---|---|---|
    | Fortuna | SEO cesta + `?filter=all&tab=offer` | Výsledok 1. polčasu | `productSelections=PREMATCH-{selection.id}` | Arsenal 2,04 v novom slote, dva pôvodné ostali |
    | Niké | `/tipovanie/zapas/{sportEventId}` | Zápas | `betId={betId}&selectionCode={tip}` | Crystal Palace 3,15; iný formát importu nahradil remízu |
-   | Tipos | `/zapas/{Id}c{CategoryId}` | Neoverené | Neoverené | Dve presmerovania na blog o údržbe, test zastavený |
-   | SYNOTtip | `/zapas/{Id}c{CategoryId}` | Zápas | Bez doloženého importu | Ručný tip Coventry 3,64 ostal aj po navigácii |
-   | Stake | Šport, kategória, turnaj a slug toho istého UUID | 1x2 Full Time | Bez doloženého importu | Po kliknutí počet 1, riadok nedočítaný |
-   | Tipsport | `match.url` → `/co-sa-tipuje` | Výsledok zápasu | Neoverené | Prázdny tiket, `ticket-builder` HTTP 403, test zastavený |
+   | Tipos | `/zapas/{Id}c{CategoryId}` | Futbal – Zápas (19) | Natívny výber podľa ID v DOM | Cez testovaciu proxy Coventry 3,61, ostal aj po navigácii; predtým doma údržba |
+   | SYNOTtip | `/zapas/{Id}c{CategoryId}` | Futbal – Zápas (19) | Natívny výber podľa `oddKey` | Coventry 3,64, ostal aj po navigácii |
+   | Stake | Šport, kategória, turnaj a slug toho istého UUID | 1x2 Full Time | Nie | Počet 1 bez riadka; pri ďalšom otvorení GraphQL 403 |
+   | Tipsport | `match.url` | Výsledok zápasu pri skoršom teste | Nie | `ticket-builder` a neskôr samotný dokument HTTP 403 |
 
-   Priamy odkaz na samostatný trh nie je zapnutý. Viditeľný trh nie je dôkazom importu. Zachovanie výberov po prihlásení ani správanie plných tiketov nebolo overené.
+   Presmerovanie na samostatný trh nie je zapnuté. Na Fortune a Niké overte výsledok importu v okne; samotné otvorenie nie je potvrdenie obsahu. Nové načítanie Fortuny zastavili HTTP 401/429 ešte pred opakovaním importu. Zachovanie výberov po prihlásení nie je overené.
 
 5. **Overlap signál, Refresh/Boost, `staleSister`, Review Queue + XLSX, Proxy a Outage Alerting `[INTEGROVANÉ VO VLNE 2B]`:**
    - **Overlap (`surebet-overlap/1`):** producent v Inspectore (`overlap_export.py`, opravený Wave 1 defekt `comp.sbs`/`p.groups` v `arb.py`) ↔ konzumenty vo Fortune, Tipose a Gateway (`overlap.py` súbor + loopback HTTP, `overlap.mjs`).

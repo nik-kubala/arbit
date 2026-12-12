@@ -473,21 +473,35 @@ async function main() {
     second.deep_link = eventLink(second);
     const multi = render({ legs: [second, l, confE.legs[1]] });
     ok("two selections on one fixture", multi.split('target="_blank"').length === 3 && multi.includes("Remíza"));
-    const nike = { ...l, bookmaker: "NikeSK", fixture: "1016735749", market_id: "966738787", selection_id: "49" };
+    const nike = { ...l, bookmaker: "NikeSK", fixture: "1016735749", market_id: "966738787", selection_id: "49",
+      native_start: NOW0 + 300 };
     const event = "https://www.nike.sk/tipovanie/zapas/1016735749";
     const slip = event + "?betId=966738787&selectionCode=49";
     const slipLeg = (url) => ({ ...nike, deep_link: { ...eventLink(nike, event),
       capabilities: { event_link: true, prefill_betslip: true }, betslip_url: url } });
-    const imported = render({ legs: [slipLeg(slip)] });
-    ok("opt-in slip separate from plain event", imported.includes(`href="${event}"`)
-      && imported.includes(`data-slip="${slip.replace("&", "&amp;")}"`) && !imported.includes(`href="${event}?`));
+    const imported = render({ legs: [slipLeg(slip)], active_since: NOW0 - 20 });
+    ok("isolated slip separate from plain event", imported.includes(`href="${event}"`)
+      && imported.includes("data-slip=") && !imported.includes("selectionCode="));
+    for (const native_start of [null, NOW0]) {
+      const card = render({ legs: [{ ...slipLeg(slip), native_start }], active_since: NOW0 - 20 });
+      ok("no import without a future native start", !card.includes("data-slip=") && card.includes(`href="${event}"`));
+    }
+    for (const bookmaker of ["Tipos", "Synottip"]) {
+      const host = bookmaker === "Tipos" ? "tipkurz.etipos.sk" : "sport.synottip.sk";
+      const leg = { ...nike, bookmaker, type_id: "19", market_name: "Zápas", selection_name: "1",
+        native_start: NOW0 + 300, native_competition: "Premier League" };
+      leg.deep_link = eventLink(leg, `https://${host}/zapas/${leg.fixture}cxx89`);
+      const show = changes => render({ legs: [{ ...leg, ...changes }], event: {sport:"soccer"}, active_since: NOW0 - 20 });
+      ok(bookmaker + " only proven market", show({}).includes("data-slip=")
+        && !show({type_id:"20"}).includes("data-slip=") && !show({native_start:NOW0}).includes("data-slip="));
+    }
     for (const bad of [slip + "&stake=5", slip.replace("=49", "=50"), slip.replace("nike.sk", "evil.test")]) {
       ok("reject mismatched slip " + bad, !render({ legs: [slipLeg(bad)] }).includes("data-slip="));
     }
     for (const over of [{ actionable_until: NOW0 }, { live: true }, { pending_recheck: true }]) {
       ok("no stale slip " + JSON.stringify(over), !render({ ...over, legs: [slipLeg(slip)] }).includes("data-slip="));
     }
-    const fortuna = { ...l, fixture: "ufo:mtch:1yi-0ba", market_id: "ufo:mkt:1yi-0ba-01b",
+    const fortuna = { ...l, native_start: NOW0 + 300, fixture: "ufo:mtch:1yi-0ba", market_id: "ufo:mkt:1yi-0ba-01b",
       selection_id: "ufo:opt:1yi-0ba-01b-00" };
     const product = offer + "&productSelections=PREMATCH-ufo%3Aopt%3A1yi-0ba-01b-00";
     fortuna.deep_link = { ...eventLink(fortuna), capabilities: { event_link: true, prefill_betslip: true },
@@ -495,13 +509,19 @@ async function main() {
     ok("Fortuna imports one PREMATCH option", render({ legs: [fortuna] }).includes("data-slip="));
     const deadline = vm.runInContext("now()", ctx) + 60;
     const row = { dataset: { proofUntil: deadline } };
-    const button = { dataset: { slip: product, pick: "Fortuna" }, isConnected: true, closest: () => row };
+    const request = {key:"k", episode:1, index:0, legs:[], until:deadline};
+    const button = { dataset: { slip: JSON.stringify(request), pick: "Fortuna" }, isConnected: true, closest: () => row };
     const click = async () => {
       for (const fn of documentMock._listeners.click)
         await fn({ target: { closest: sel => sel.includes("[data-slip]") ? button : null } });
     };
     const opened = [];
-    ctx.window.open = (...args) => opened.push(args);
+    const savedFetch = ctx.fetch;
+    ctx.fetch = async (url, opts) => {
+      opened.push([url, JSON.parse(opts.body)]);
+      return { status: 200, json: async () => ({message:"ok"}) };
+    };
+    ctx.window.open = () => { throw Error("unsafe shared profile"); };
     ctx.confirm = () => false;
     await click();
     ctx.confirm = () => { row.dataset.proofUntil = 0; return true; };
@@ -510,8 +530,9 @@ async function main() {
     row.dataset.proofUntil = deadline;
     ctx.confirm = () => true;
     await click();
-    ok("confirmed pick opens once without opener or referrer",
-      JSON.stringify(opened) === JSON.stringify([[product, "_blank", "noopener,noreferrer"]]));
+    ok("one local request only after confirmation",
+      JSON.stringify(opened) === JSON.stringify([["http://127.0.0.1:18791/prefill", request]]));
+    ctx.fetch = savedFetch;
     delete ctx.window.open;
     delete ctx.confirm;
   }
