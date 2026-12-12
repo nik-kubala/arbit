@@ -99,22 +99,28 @@ function adaptLeg(leg, row) {
   };
 }
 
-export function readOperatorCurrent(payload, now) {
+export function readOperatorCurrent(payload, now, received = now) {
   const unavailable = { state: "unavailable", rows: [], expires_at: now };
   if (!isNum(payload?.now) || !Array.isArray(payload.opportunities)) return unavailable;
   const expires_at = now + MAX_STATE_AGE_SEC;
+  if (expires_at <= received) return unavailable;
+  // Odpočítaj aj cestu odpovede: zostávajúca platnosť plynie od začiatku požiadavky.
+  const deadline = (ts) => isNum(ts) ? now + (ts - payload.now) : null;
   const preliminary = [];
   const rows = payload.opportunities.flatMap((r) => {
     if (r?.state !== "active" || r.lane !== "A" || !isStr(r.key) || !isStr(r.event?.sport)
         || !Array.isArray(r.legs) || r.legs.length < 2
         || r.legs.some((l) => !isStr(l?.bookmaker) || !isNum(l?.price) || l.price <= 1)) return [];
-    if (payload.running !== true || r.actionable !== true || r.identity_verified !== true || r.settlement_status !== "compatible"
-        || !isNum(r.actionable_until) || r.actionable_until <= payload.now
+    const identity_valid_until = deadline(r.identity_valid_until);
+    const identity_verified = r.identity_verified === true && identity_valid_until > received;
+    const actionable_until = deadline(r.actionable_until);
+    if (payload.running !== true || r.actionable !== true || !identity_verified || r.settlement_status !== "compatible"
+        || actionable_until <= received
         || r.legs.some((l) => !bookKey(l.bookmaker))
         || !isNum(r.first_seen) || !isNum(r.profit)) {
       preliminary.push({ key: r.key, event: r.event, live: r.live, profit: r.profit, market: r.market,
         label: r.label, active_since: r.active_since, match_confidence: r.match_confidence,
-        identity_verified: r.identity_verified, identity_valid_until: r.identity_valid_until,
+        identity_verified, identity_valid_until,
         warning: r.settlement_warning_reason || r.settlement_warning,
         legs: r.legs.map((l) => ({ book: bookKey(l.bookmaker) || l.bookmaker,
           selection_name: l.selection_name || selectionLabel(l.outcome, r.market),
@@ -122,7 +128,8 @@ export function readOperatorCurrent(payload, now) {
       });
       return [];
     }
-    return [{ ...r, expires_at: Math.min(expires_at, now + r.actionable_until - payload.now),
+    return [{ ...r, identity_valid_until, actionable_until,
+      expires_at: Math.min(expires_at, actionable_until, identity_valid_until),
       legs: r.legs.map((l) => ({ ...adaptLeg(l, { canonical_market: r.market }),
         quote_age_sec: l.quote_age_sec, quote_updated_at: l.quote_updated_at })) }];
   });

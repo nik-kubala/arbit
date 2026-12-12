@@ -8,6 +8,7 @@ import {
   duration, parseEur, eurText,
 } from "./arbitrage_model.js";
 import { readCurrent, readOperatorCurrent, selectionLabel } from "./current_model.js";
+import { pendingReports, sendReport, dismissReport } from "./operator_reports.js";
 
 const FILTER_KEY = "sb.arb.filters.v1";
 const BUDGET_KEY = "sb.arb.budget.v1";
@@ -85,7 +86,8 @@ export function mount(root, ctx) {
   function scheduleExpiry() {
     clearTimeout(expiryTimer);
     if (S.currentState === "unavailable") return;
-    const expiry = Math.min(S.envelope.expires_at, ...S.rows.map((r) => r.expires_at));
+    const expiry = Math.min(S.envelope.expires_at, ...S.rows.map((r) => r.expires_at),
+      ...S.preliminary.filter(r => r.identity_verified).map(r => r.identity_valid_until));
     expiryTimer = setTimeout(onClock, Math.max(1, Math.ceil(expiry * 1000 - Date.now())));
   }
 
@@ -96,9 +98,16 @@ export function mount(root, ctx) {
     const before = S.rows.length;
     const stale = S.envelope.expires_at <= S.now;
     S.rows = stale ? [] : S.rows.filter((r) => r.expires_at > S.now);
-    if (stale || (S.currentState === "available" && !S.rows.length)) S.currentState = "unavailable";
+    let changed = stale || before !== S.rows.length;
+    for (const r of S.preliminary) {
+      if (r.identity_verified && r.identity_valid_until <= S.now) {
+        r.identity_verified = false;
+        changed = true;
+      }
+    }
+    if (stale || (S.currentState === "available" && !S.rows.length && !S.preliminary.length)) S.currentState = "unavailable";
     scheduleExpiry();
-    if (stale || before !== S.rows.length) repaint();
+    if (changed) repaint();
   }
 
   function repaint(initial = false) {
@@ -136,10 +145,10 @@ export function mount(root, ctx) {
         S.rows = d.opportunities || [];
         S.now = d.now ?? Date.now() / 1000;
       } else if (operator) {
-        const view = readOperatorCurrent(d, requestedAt);
-        S.envelope = { expires_at: view.expires_at };
         S.now = Date.now() / 1000;
-        S.rows = view.rows.filter((r) => r.expires_at > S.now);
+        const view = readOperatorCurrent(d, requestedAt, S.now);
+        S.envelope = { expires_at: view.expires_at };
+        S.rows = view.rows;
         S.preliminary = view.preliminary || [];
         S.currentState = view.state;
         scheduleExpiry();
@@ -691,6 +700,7 @@ export function mount(root, ctx) {
   }
 
   function paintPending() {
+    if (operator) return paintReports();
     pendingEl.hidden = !pending;
     if (!pending) { clear(pendingEl); return; }
     const { opportunity } = JSON.parse(pending);
@@ -814,6 +824,46 @@ export function mount(root, ctx) {
   }
 
   // ------------------------------------------------------------------------------------------ nahlásenie
+  let reporting = false;
+  function paintReports() {
+    try {
+      const tokens = pendingReports();
+      pendingEl.hidden = !tokens.length;
+      render(pendingEl, tokens.map(t => h("div", { class: "banner warn", "data-im-pending": "" },
+        h("div", h("b", "Čakajúce hlásenie nesprávnej zhody"),
+          h("p", `${t.key} · ${fmt.dateTime(t.episode_since)} · ${t.report_id || t.attempt_id} · ${t.reason}`),
+          btn("Skúsiť znova", { disabled: reporting, onClick: () => submitReport(t) }),
+          btn("Zrušiť lokálne", { disabled: reporting, onClick: () => {
+            if (reporting) return;
+            try { dismissReport(t); paintReports(); }
+            catch { toast("Hlásenie sa nepodarilo odstrániť z úložiska.", "error"); }
+          } })))));
+    } catch {
+      pendingEl.hidden = false;
+      render(pendingEl, h("div", { class: "banner warn" }, "Uložené hlásenia sa nedajú načítať."));
+    }
+  }
+
+  async function submitReport(token) {
+    if (reporting) return;
+    reporting = true;
+    try {
+      const result = sendReport(token, api.post);
+      paintReports();
+      await result;
+      if (!alive) return;
+      toast("Odoslané do Review Queue", "ok");
+      S.rows = S.rows.filter(r => r.key !== token.key || r.active_since !== token.episode_since);
+      if (S.snapshots.get(token.key)?.active_since === token.episode_since) S.snapshots.delete(token.key);
+      repaint();
+    } catch (e) {
+      if (alive) toast(`Odoslanie zlyhalo: ${e.body?.error || e.message || "bez potvrdenia"}`, "error");
+    } finally {
+      reporting = false;
+      if (alive) paintReports();
+    }
+  }
+
   function reportIncorrect(r) {
     const attempt_id = rid();
     let sending = false;
@@ -830,13 +880,15 @@ export function mount(root, ctx) {
           sending = true;
           try {
             if (operator) {
-              const out = await api.post("/api/arb/incorrect-match", {
-                key: r.key, reason: reason.value.trim(), episode_since: r.active_since, attempt_id,
-              });
-              if (!out.ok) throw new Error("Report nebol potvrdený");
-            } else {
-              await api.post("/api/app/review/incorrect", { key: r.key, reason: reason.value.trim(), episode: r.active_since, snapshot: r });
+              const prior = pendingReports().find(t => t.key === r.key && t.episode_since === r.active_since);
+              m.close();
+              if (prior || reporting) {
+                paintReports();
+                return toast("Najprv dokončite čakajúce hlásenie.", "warn");
+              }
+              return submitReport({ key: r.key, reason: reason.value.trim(), episode_since: r.active_since, attempt_id });
             }
+            await api.post("/api/app/review/incorrect", { key: r.key, reason: reason.value.trim(), episode: r.active_since, snapshot: r });
             m.close();
             toast("Odoslané do Review Queue", "ok");
             S.picked = false; S.snapshots.delete(r.key);

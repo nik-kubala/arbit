@@ -1,6 +1,6 @@
 // node surebet/inspector/redesign/static/current_model.test.mjs
 import assert from "node:assert/strict";
-import { readCurrent } from "./current_model.js";
+import { readCurrent, readOperatorCurrent } from "./current_model.js";
 
 const T = 1_800_000_000;
 const startIso = new Date((T + 3600) * 1000).toISOString();
@@ -22,6 +22,22 @@ const envelope = (rows, o = {}) => ({
   source: "scanner.prematch", state: "available", reason: "ok", count: rows.length,
   as_of: T - 5, expires_at: T + 25, opportunities: rows, ...o,
 });
+
+// Server a prehliadač nemusia mať zhodné hodiny. Prenos nesmie predĺžiť dôkaz.
+for (const requested of [T - 3600, T + 3600]) {
+  const active = row({ state: "active", lane: "A", event: { sport: "tennis" },
+    actionable: true, settlement_status: "compatible", actionable_until: T + 15,
+    identity_valid_until: T + 4, match_confidence: { score: 100 } });
+  const payload = { now: T, running: true, opportunities: [active, { ...active, key: "p", actionable: false }] };
+  const view = readOperatorCurrent(payload, requested, requested + 1);
+  assert.equal(view.rows[0].identity_valid_until, requested + 4);
+  assert.equal(view.rows[0].expires_at, requested + 4);
+  assert.equal(view.preliminary[0].identity_valid_until, requested + 4);
+  const delayed = readOperatorCurrent(payload, requested, requested + 4);
+  assert.equal(delayed.rows.length, 0);
+  assert.ok(delayed.preliminary.every((r) => !r.identity_verified));
+  assert.equal(readOperatorCurrent(payload, requested, requested + 30).state, "unavailable");
+}
 
 // available: adaptácia na pohľad arbitrage.js, first_seen a surový riadok zachované
 {
