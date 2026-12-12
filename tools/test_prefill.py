@@ -2,10 +2,29 @@ import time
 import unittest
 from copy import deepcopy
 from unittest.mock import Mock, patch
-from prefill import checked_pick, open_pick
+from prefill import checked_pick, open_pick, guest_target
 
 
 class PrefillTest(unittest.TestCase):
+    def test_guest_target_binds_market_side_and_event(self):
+        fid = '30b3177a-f5dd-47cf-b769-26fd6320489d'
+        url = 'https://stake.com/sports/ice-hockey/usa/nhl/1797120000000-chicago-utah'
+        leg = dict(bookmaker='Stake', fixture=fid, market_id=fid+':mkt406', type_id='406',
+                   market_name='Winner (Incl. Overtime and Penalties)', selection_id='4',
+                   event_name='Chicago - Utah', selection_name='Chicago', native_start=1797120000,
+                   deep_link=dict(event_url=url))
+        self.assertEqual(guest_target(leg), 'Chicago')
+        for change in (dict(selection_id='5'), dict(type_id='1'), dict(market_id=fid+':mkt1'),
+                       dict(native_start=1797120001), dict(deep_link=dict(event_url=url+'?bet=1'))):
+            with self.assertRaises(ValueError):
+                guest_target(dict(leg, **change))
+        leg.update(bookmaker='TipsportSK', fixture='8404731', market_id='2310678482',
+                   selection_id='2804492286', selection_name='1', type_id='WINNER_WHOLE_MATCH',
+                   deep_link=dict(event_url='https://www.tipsport.sk/kurzy/zapas/hokej-chicago-utah/8404731'))
+        self.assertEqual(guest_target(leg), 'Chicago')
+        with self.assertRaises(ValueError):
+            guest_target(dict(leg, fixture='8404732'))
+
     def test_import_must_land_on_event_before_expiry(self):
         event = 'https://www.nike.sk/tipovanie/zapas/11'
         leg = dict(bookmaker='NikeSK', until=100,

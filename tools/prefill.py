@@ -4,7 +4,11 @@ import json
 import math
 import os
 import re
+import socket
+import subprocess
+import tempfile
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -16,7 +20,8 @@ HOST = '127.0.0.1:18791'
 PICK = Path(__file__).with_suffix('.js').read_text(encoding='utf-8')
 BUSY = Lock()
 # Allow the other legs of the opportunity, but never stack windows for one bookmaker.
-WINDOWS = {book: Lock() for book in ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip')}
+GUEST = ('Stake', 'TipsportSK')
+WINDOWS = {book: Lock() for book in ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip', *GUEST)}
 FIELDS = ('bookmaker', 'source', 'fixture', 'market_id', 'selection_id', 'outcome', 'price',
           'event_name', 'market_name', 'selection_name', 'native_start', 'native_competition')
 
@@ -36,6 +41,35 @@ def revalidate(key):
         return json.load(response)
     finally:
         conn.close()
+
+
+def guest_target(leg):
+    fid, mid, sid = (leg[k] for k in ('fixture', 'market_id', 'selection_id'))
+    url = leg['deep_link']['event_url']
+    home, away = leg['event_name'].split(' - ')
+    kind, name = leg['type_id'], leg['selection_name']
+    require(home and away and home != away and name)
+    if leg['bookmaker'] == 'TipsportSK':
+        require(all(re.fullmatch('[1-9][0-9]*', x) for x in (fid, mid, sid)))
+        require(re.fullmatch(r'https://www\.tipsport\.sk/kurzy/zapas/[a-z0-9-]+/' + fid, url))
+        if kind == 'WINNER_WHOLE_MATCH':
+            require(name in ('1', '0', '2'))
+            return {'1': home, '0': 'Remíza', '2': away}[name]
+        # Other markets must show the exact native selection label beside the native IDs.
+        return name
+    require(leg['bookmaker'] == 'Stake' and re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', fid))
+    require(re.fullmatch(r'https://stake\.com/sports/(?:[a-z0-9_-]+/){3}'
+                         + str(int(leg['native_start'] * 1000)) + r'-[a-z0-9_-]+', url))
+    require(mid == f'{fid}:mkt{kind}')
+    if kind == '412':
+        require(leg['market_name'] == 'Total (Incl. Overtime and Penalties)'
+                and re.fullmatch(r'(Over|Under) [0-9]+(?:\.[0-9]+)?', name)
+                and sid == ('12' if name.startswith('Over ') else '13'))
+    else:
+        require((kind, leg['market_name']) in (('406', 'Winner (Incl. Overtime and Penalties)'), ('1', '1x2')))
+        sides = {'4': home, '5': away} if kind == '406' else {'1': home, '2': 'Draw', '3': away}
+        require(sides.get(sid) == name)
+    return name
 
 
 def checked_pick(request, result):
@@ -71,7 +105,9 @@ def checked_pick(request, result):
     book, fid, mid, sid = (leg[k] for k in ('bookmaker', 'fixture', 'market_id', 'selection_id'))
     require((book, fid, mid, sid) == tuple(link[k] for k in ('bookmaker', 'native_event_id', 'native_market_id', 'native_selection_id')))
     require(leg['source'] in ('prematch', 'prematch-cdp') and leg['price'] > 1)
-    if book in ('Tipos', 'Synottip'):
+    if book in GUEST:
+        guest_target(leg)
+    elif book in ('Tipos', 'Synottip'):
         host = 'tipkurz.etipos.sk' if book == 'Tipos' else 'sport.synottip.sk'
         require(all(re.fullmatch('[1-9][0-9]*', x) for x in (fid, mid, sid)))
         require(re.fullmatch(re.escape(f'https://{host}/zapas/{fid}') + 'cxx[0-9]+', link['event_url']))
@@ -102,12 +138,116 @@ def chrome_args(book):
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
 
 
+@contextmanager
+def guest_page(pw, book):
+    if book not in GUEST:
+        browser = pw.chromium.launch(channel='chrome', headless=False, args=chrome_args(book))
+        yield browser.new_page(viewport={'width': 1550, 'height': 940})
+        return
+    exe = os.environ.get('CHROME_FOR_TESTING')
+    require(exe and Path(exe).is_absolute() and Path(exe).is_file())
+    with tempfile.TemporaryDirectory(prefix='classic-guest-') as profile:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        chrome = subprocess.Popen([exe, '--user-data-dir=' + profile, f'--remote-debugging-port={port}',
+                                   '--remote-debugging-address=127.0.0.1',
+                                   '--no-first-run', '--window-size=1200,940', 'about:blank'],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            # Never attach to a pre-existing window, even if another process took the port.
+            for _ in range(40):
+                require(chrome.poll() is None)
+                if subprocess.run(['/usr/sbin/lsof', '-anP', '-p', str(chrome.pid),
+                                   f'-iTCP@127.0.0.1:{port}', '-sTCP:LISTEN'],
+                                  stdout=subprocess.DEVNULL).returncode == 0:
+                    break
+                time.sleep(.1)
+            else:
+                raise ValueError('Chrome startup')
+            browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{port}', timeout=5000)
+            context, = browser.contexts
+            page, = context.pages
+            require(page.url == 'about:blank')
+            yield page
+        finally:
+            if chrome.poll() is None:
+                chrome.terminate()
+                try:
+                    chrome.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    chrome.kill()
+                    chrome.wait()
+
+
+def open_guest(page, leg, denied):
+    stake = leg['bookmaker'] == 'Stake'
+    url = leg['deep_link']['event_url']
+    label = guest_target(leg)
+    home, _ = leg['event_name'].split(' - ')
+    page.set_default_timeout(6000)
+
+    def ready():
+        require(not denied and time.time() < leg['until'])
+
+    def navigate(control):
+        control.wait_for()
+        ready()
+        control.click()
+
+    ready()
+    root = 'https://stake.com/' if stake else 'https://www.tipsport.sk/'
+    response = page.goto(root, wait_until='domcontentloaded', timeout=15000)
+    require(response and response.status == 200 and not response.request.redirected_from and page.url == root)
+    if stake:
+        path = url[len(root)-1:]
+        navigate(page.get_by_test_id('neo-menu-item-sports'))
+        navigate(page.get_by_test_id('neo-menu-item-sport-' + path.split('/')[2]))
+        navigate(page.locator(f'aside a[href="{path.rsplit("/", 1)[0]}"]'))
+        navigate(page.locator(f'a[href="{path}"]').filter(has_text=re.compile('^' + re.escape(home) + '$')))
+        page.wait_for_url(url)
+    else:
+        navigate(page.get_by_text('Odmietnuť všetko', exact=True))
+        navigate(page.get_by_text('NEMÁM ZÁUJEM', exact=True))
+        navigate(page.get_by_text('Hľadať', exact=True))
+        search = page.get_by_placeholder('Hľadať v ponuke', exact=True)
+        ready()
+        search.fill(home)
+        choices = page.locator('[class*=SearchSuggestions-styled__SuggestionItem]').filter(
+            has_text=leg['event_name'])
+        navigate(choices.get_by_text(home, exact=True))
+        page.wait_for_url(url + '/co-sa-tipuje')
+        page.get_by_text('Tiket je prázdny.', exact=True).wait_for()
+        page.locator(f'[data-id="{leg["selection_id"]}"][data-event-id="{leg["market_id"]}"]').first.wait_for()
+    ready()
+    target = dict(leg, label=label, verify=False)
+    if stake:
+        # The URL changes while the league's old outcome buttons are still mounted.
+        page.wait_for_function(PICK, arg=dict(target, mode='preview'), polling=150)
+        ready()
+    require(page.evaluate(PICK, dict(target, mode='select')) == 'clicked')
+    page.wait_for_function(PICK, arg=dict(target, verify=True), timeout=5000)
+    ready()
+    return f'Tiket: {label} · {leg["price"]:.2f}. Skontroluj kurz aj predvolený vklad.'
+
+
 def open_pick(page, leg):
     link = leg['deep_link']
+    denied = []
+    def observe(response):
+        if response.status not in (401, 403, 407, 429):
+            return
+        # A broken promotional image is not a ticket-builder response.
+        if (leg['bookmaker'] == 'TipsportSK' and response.status == 403
+                and response.request.resource_type == 'image'
+                and response.url.startswith('https://www.tipsport.sk/imgproxy/')):
+            return
+        denied.append(response.status)
+    page.on('response', observe)
+    if leg['bookmaker'] in GUEST:
+        return open_guest(page, leg, denied)
     native = leg['bookmaker'] in ('Tipos', 'Synottip')
     url = link['event_url'] if native else link['betslip_url']
-    denied = []
-    page.on('response', lambda r: denied.append(r.status) if r.status in (401, 403, 407, 429) else None)
     require(time.time() < leg['until'])
     response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
     require(response and response.status == 200 and not denied)
@@ -168,9 +308,7 @@ class Handler(BaseHTTPRequestHandler):
             if not slot.acquire(False):
                 return self.reply(409, 'Najprv skontroluj a zatvor predchádzajúce okno tejto stávkovky.')
             window = slot
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch(channel='chrome', headless=False, args=chrome_args(leg['bookmaker']))
-                page = browser.new_page(viewport={'width': 1550, 'height': 940})
+            with sync_playwright() as pw, guest_page(pw, leg['bookmaker']) as page:
                 try:
                     message = open_pick(page, leg)
                 except (Error, ValueError):
@@ -180,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
                 locked = False
                 BUSY.release()
                 # Keep only this temporary context alive until the user closes it.
-                while browser.is_connected() and page.context.pages:
+                while page.context.browser.is_connected() and page.context.pages:
                     page.context.pages[0].wait_for_timeout(1000)
         except (Error, OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
             if locked:

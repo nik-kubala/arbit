@@ -2954,6 +2954,23 @@ function validSlip(l, dl) {
     id => typeof id === "string" && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)))
     && dl.betslip_url === `${dl.event_url}?betId=${l.market_id}&selectionCode=${l.selection_id}`;
 }
+function guestPick(l, url) {
+  const teams = l.event_name?.split(" - ");
+  if (!l.selection_name || teams?.length !== 2 || !teams.every(Boolean) || teams[0] === teams[1]) return false;
+  if (l.bookmaker === "TipsportSK") {
+    return [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id))
+      && (l.type_id !== "WINNER_WHOLE_MATCH" || ["1", "0", "2"].includes(l.selection_name));
+  }
+  if (l.bookmaker !== "Stake" || l.market_id !== `${l.fixture}:mkt${l.type_id}` ||
+      !url.split("/").at(-1).startsWith(`${l.native_start * 1000}-`)) return false;
+  if (l.type_id === "412") return l.market_name === "Total (Incl. Overtime and Penalties)"
+    && /^(Over|Under) \d+(\.\d+)?$/.test(l.selection_name)
+    && l.selection_id === (l.selection_name.startsWith("Over ") ? "12" : "13");
+  if (l.type_id === "406" && l.market_name === "Winner (Incl. Overtime and Penalties)")
+    return ({"4":teams[0], "5":teams[1]})[l.selection_id] === l.selection_name;
+  return l.type_id === "1" && l.market_name === "1x2"
+    && ({"1":teams[0], "2":"Draw", "3":teams[1]})[l.selection_id] === l.selection_name;
+}
 function eventAction(l, o, index, n) {
   const dl = l.deep_link;
   const site = Object.hasOwn(eventSites, l.bookmaker) && eventSites[l.bookmaker];
@@ -2973,7 +2990,7 @@ function eventAction(l, o, index, n) {
     && l.type_id === "19" && l.market_name === "Zápas" && ["1","X","2"].includes(l.selection_name)
     && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id));
   const episode = imEpisodeOf(o);
-  if (!episode || (!nativePick && !validSlip(l, dl))) return event;
+  if (!episode || (!nativePick && !guestPick(l, dl.event_url) && !validSlip(l, dl))) return event;
   // Po potvrdení dostane lokálny Chrome iba identitu, nie importnú URL z DOM.
   const request = { key: o.key, episode, index, until: Math.min(o.actionable_until, o.identity_valid_until, l.native_start),
     legs: o.legs.map(x => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price,

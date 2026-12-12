@@ -12,6 +12,58 @@ leg => {
       if (fiber.memoizedProps?.[field] != null) return fiber.memoizedProps;
     }
   }
+  if (leg.bookmaker === 'Stake' || leg.bookmaker === 'TipsportSK') {
+    const stake = leg.bookmaker === 'Stake';
+    const url = leg.deep_link.event_url + (stake ? '' : '/co-sa-tipuje');
+    const lines = document.body.innerText.split('\n');
+    if (top !== window || document.visibilityState !== 'visible' || location.href !== url ||
+        !lines.includes(stake ? 'Sign In' : 'Prihlásiť')) return false;
+    const price = leg.price.toFixed(2);
+    if (Number(price) !== leg.price) return false;
+    const key = `${leg.selection_id}||${leg.market_id}||${price}||${leg.fixture}`;
+    const row = stake ? '[data-testid=betslip-odds-payout]' : '[data-atid^="oppRow||"]';
+    if (leg.verify) {
+      const field = one(document, stake ? 'input[aria-label=Stake][type=number]' : 'input[data-atid=txtAmountPaid]');
+      const ticket = one(document, row);
+      if (!ticket?.checkVisibility() || !field?.checkVisibility() || !field.matches(':read-write:enabled') ||
+          field.closest('[inert],[aria-disabled=true]')) return false;
+      if (!stake) return ticket.dataset.atid === 'oppRow||' + key &&
+        ticket.innerText.split('\n').includes(leg.event_name) && ticket.innerText.split('\n').at(-1) === price;
+      const text = ticket.parentElement?.parentElement?.parentElement?.parentElement?.parentElement?.innerText;
+      return one(document, '[data-testid=neo-betslip-count]')?.innerText === '1' &&
+        text?.split('\n').filter(Boolean).join('\n') === [leg.event_name, leg.label, leg.market_name, price].join('\n');
+    }
+    if (document.querySelector(row)) return false;
+    let button;
+    if (stake) {
+      const slip = one(document, '[data-testid=neo-mobile-betslip][aria-label="Bet Slip"]');
+      if (slip?.textContent.trim() !== '' || document.querySelector('[data-testid=neo-betslip-count],[data-testid=betslip-bet-remove]') ||
+          !lines.some(line => line.endsWith(`: ${leg.event_name} | Sports Betting`))) return false;
+      const candidates = [...document.querySelectorAll('button[data-testid=fixture-outcome]')].filter(b => {
+        if (b.getAttribute('aria-label') !== leg.label) return false;
+        const group = b.parentElement?.parentElement?.parentElement?.parentElement;
+        const header = leg.type_id === '412' ? group?.parentElement : group;
+        return header?.firstElementChild?.innerText.split('\n')[0] === leg.market_name;
+      });
+      if (candidates.length !== 1) return false;
+      button = candidates[0];
+      const label = leg.type_id === '412' ? leg.label.split(' ')[1] : leg.label;
+      if (button.innerText !== `${label}\n${price}`) return false;
+    } else {
+      if (!lines.includes('Tiket je prázdny.')) return false;
+      button = one(document, `[data-atid="content||ODD||${key}"]`);
+      if (button?.dataset.id !== leg.selection_id || button.dataset.eventId !== leg.market_id ||
+          button.innerText !== `${leg.label}\n${price}`) return false;
+    }
+    if (button.matches(':disabled') || button.closest('form,a,[inert],[aria-disabled=true]')) return false;
+    button.scrollIntoView({block:'center', behavior:'instant'});
+    const r = button.getBoundingClientRect();
+    if (!button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) ||
+        Date.now() >= Math.min(leg.until, leg.native_start) * 1000) return false;
+    if (leg.mode !== 'select') return leg.mode === 'preview';
+    button.click();
+    return 'clicked';
+  }
   if (top !== window || document.visibilityState !== 'visible' || location.href !== leg.deep_link.event_url ||
       Date.now() >= leg.native_start * 1000) return 'target';
   const slip = one(document, '.ticket-main-wrapper');

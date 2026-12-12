@@ -495,6 +495,18 @@ async function main() {
       ok(bookmaker + " only proven market", show({}).includes("data-slip=")
         && !show({type_id:"20"}).includes("data-slip=") && !show({native_start:NOW0}).includes("data-slip="));
     }
+    for (const [bookmaker, fixture, market_id, selection_id, type_id, market_name, selection_name, url] of [
+      ["Stake", "30b3177a-f5dd-47cf-b769-26fd6320489d", "30b3177a-f5dd-47cf-b769-26fd6320489d:mkt406",
+        "4", "406", "Winner (Incl. Overtime and Penalties)", "Chicago", `https://stake.com/sports/ice-hockey/usa/nhl/${(NOW0+300)*1000}-chicago-utah`],
+      ["TipsportSK", "8404731", "2310678482", "2804492286", "WINNER_WHOLE_MATCH",
+        "WINNER_WHOLE_MATCH", "1", "https://www.tipsport.sk/kurzy/zapas/hokej-chicago-utah/8404731"],
+    ]) {
+      const leg = {...nike, bookmaker, fixture, market_id, selection_id, type_id, market_name, selection_name, event_name:"Chicago - Utah"};
+      leg.deep_link = eventLink(leg, url);
+      const card = patch => render({ legs:[{...leg, ...patch}], active_since:NOW0-20 });
+      ok(bookmaker + " guest pick only with proven identity", card({}).includes("data-slip=")
+        && !card({selection_name:""}).includes("data-slip=") && !card({native_start:NOW0}).includes("data-slip="));
+    }
     for (const bad of [slip + "&stake=5", slip.replace("=49", "=50"), slip.replace("nike.sk", "evil.test")]) {
       ok("reject mismatched slip " + bad, !render({ legs: [slipLeg(bad)] }).includes("data-slip="));
     }
