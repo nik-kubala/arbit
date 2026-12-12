@@ -2,7 +2,7 @@ import time
 import unittest
 from copy import deepcopy
 from unittest.mock import Mock, patch
-from prefill import checked_pick, open_pick, guest_target
+from prefill import checked_pick, select_once, guest_target
 
 
 class PrefillTest(unittest.TestCase):
@@ -28,6 +28,15 @@ class PrefillTest(unittest.TestCase):
         with patch('prefill.inspector_get', return_value=dict(ep, last_seen=32)):
             self.assertFalse(attempt_leg(req)['pick'])
 
+    def test_redirect_is_not_an_opened_event_or_an_added_pick(self):
+        from prefill import inspect_attempt
+        page = Mock(url='https://blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/')
+        result = inspect_attempt(page, dict(bookmaker='Tipos', pick=True,
+                                 deep_link=dict(event_url='https://tipkurz.etipos.sk/zapas/123cxx4')))
+        self.assertIs(result['event'], False)
+        self.assertIs(result['added'], False)
+        page.evaluate.assert_not_called()
+
     def test_stake_total_requires_original_line_not_just_over_id(self):
         from prefill import attempt_leg
         leg = dict(bookmaker='Stake', source='prematch', fixture='f', market_id='f:mkt412',
@@ -38,6 +47,17 @@ class PrefillTest(unittest.TestCase):
             for name in (None, 'Over 5.5', 'Over 6.5'):
                 target = attempt_leg(dict(leg=dict(leg, selection_name=name), live=False, pick=True))
                 self.assertEqual(target['pick'], name == 'Over 6.5')
+
+    def test_stake_sets_are_not_points_or_a_different_line(self):
+        fid = '1d423790-4c31-44a3-bad5-cda79f2cf867'
+        leg = dict(bookmaker='Stake', fixture=fid, market_id=fid+':mkt314', type_id='314',
+                   market_name='Total Sets', selection_id='13', selection_name='Under 4.5',
+                   event_name='A - B', native_start=1797111000,
+                   deep_link=dict(event_url='https://stake.com/sports/volleyball/brazil/superliga/1797111000000-a-b'))
+        self.assertEqual(guest_target(leg), 'Under 4.5')
+        for change in (dict(market_name='Total Points'), dict(selection_id='12'), dict(selection_name='Under')):
+            with self.assertRaises(ValueError):
+                guest_target(dict(leg, **change))
 
     def test_extended_market_side_and_period(self):
         fid = '975302be-281d-4249-a82f-646fc7716065'
@@ -73,15 +93,14 @@ class PrefillTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest_target(dict(leg, fixture='8404732'))
 
-    def test_import_must_land_on_event_before_expiry(self):
-        event = 'https://www.nike.sk/tipovanie/zapas/11'
-        leg = dict(bookmaker='NikeSK', until=100,
-                   deep_link=dict(event_url=event, betslip_url=event+'?betId=12&selectionCode=49'))
+    def test_verified_quote_change_never_selects(self):
         page = Mock()
-        page.goto.return_value.status = 200
-        for page.url, arrival in [(event, 100), (event + '1', 99)]:
-            with patch('prefill.time.time', side_effect=[98, arrival]), self.assertRaises(ValueError):
-                open_pick(page, leg)
+        page.wait_for_function.return_value.json_value.return_value = {'price': 1.91}
+        result = {'added': False}
+        select_once(page, dict(price=1.92, verified=True), result, [])
+        self.assertEqual(result['price'], 1.91)
+        self.assertFalse(result['added'])
+        page.evaluate.assert_not_called()
 
     def test_exact_episode_and_all_legs(self):
         now = time.time()
@@ -104,6 +123,11 @@ class PrefillTest(unittest.TestCase):
             ['Tipos','prematch','11','12','13','home',2.1,'A - B','Zápas','1',now+3600,'Liga'],
             ['Synottip','prematch','11','12','14','away',2.1,'A - B','Zápas','1',now+3600,'Liga']])
         self.assertEqual(checked_pick(request, result)['selection_id'], '13')
+        row['event']['sport'] = 'tennis'
+        with self.assertRaises(ValueError):
+            checked_pick(request, result)
+        row['event']['sport'] = 'handball'
+        self.assertEqual(checked_pick(request, result)['sport'], 'handball')
         for obj, change in [(row, dict(active_since=now)), (row, dict(state='ended')), (row, dict(live=True)),
                             (row, dict(pending_recheck=True)), (row, dict(actionable_until=now)),
                             (request, dict(until=now)), (other, dict(price=2.2)), (leg, dict(selection_id='14')),

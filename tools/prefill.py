@@ -22,6 +22,7 @@ PICK = Path(__file__).with_suffix('.js').read_text(encoding='utf-8')
 BUSY = Lock()
 # Allow the other legs of the opportunity, but never stack windows for one bookmaker.
 GUEST = ('Stake', 'TipsportSK')
+MATCH_SPORTS = {'soccer': 'Futbal', 'basketball': 'Basketbal', 'handball': 'Hádzaná', 'icehockey': 'Hokej'}
 WINDOWS = {book: Lock() for book in ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip', *GUEST)}
 HOME = {'FortunaSK': 'https://www.ifortuna.sk/', 'NikeSK': 'https://www.nike.sk/tipovanie',
         'Tipos': 'https://tipkurz.etipos.sk/', 'Synottip': 'https://sport.synottip.sk/',
@@ -73,7 +74,8 @@ def attempt_leg(request):
         index = archive['index']
         if (ep.get('live') or ep.get('id') != archive['id'] or ep.get('last_seen') != archive['last']
                 or type(index) is not int or not 0 <= index < len(legs)
-                or any(legs[index].get(k) != snapshot.get(k) for k in ('bookmaker', 'outcome', 'price'))):
+                or any(legs[index].get(k) != snapshot.get(k) for k in ('bookmaker', 'outcome', 'price'))
+                or any(snapshot.get(k) and snapshot[k] != legs[index].get(k) for k in FIELDS[1:5])):
             return fallback
         snapshot = legs[index]
     ids = {k: snapshot.get(k) or '' for k in FIELDS[:5]}
@@ -86,7 +88,7 @@ def attempt_leg(request):
     mismatch = any(snapshot.get(k) and snapshot[k] != current.get(k)
                    for k in ('event_name', 'native_start', 'native_competition'))
     # Stake reuses 12/13 across totals. The snapshot must also identify the original line.
-    needs_line = book == 'Stake' and current.get('type_id') == '412'
+    needs_line = book == 'Stake' and current.get('type_id') in ('412', '314')
     pick = (not mismatch and request['pick'] is True and all(ids.values()) and (current.get('price') or 0) > 1
             and (current.get('native_start') or 0) > time.time()
             and (not needs_line or bool(snapshot.get('selection_name')))
@@ -114,8 +116,10 @@ def guest_target(leg):
     require(re.fullmatch(r'https://stake\.com/sports/(?:[a-z0-9_-]+/){3}'
                          + str(int(leg['native_start'] * 1000)) + r'-[a-z0-9_-]+', url))
     require(mid == f'{fid}:mkt{kind}')
-    if kind == '412':
-        require(leg['market_name'] == 'Total (Incl. Overtime and Penalties)'
+    if kind in ('412', '314'):
+        if kind == '314':
+            require('/sports/volleyball/' in url)
+        require(leg['market_name'] == ('Total Sets' if kind == '314' else 'Total (Incl. Overtime and Penalties)')
                 and re.fullmatch(r'(Over|Under) [0-9]+(?:\.[0-9]+)?', name)
                 and sid == ('12' if name.startswith('Over ') else '13'))
     else:
@@ -177,8 +181,9 @@ def checked_pick(request, result):
         host = 'tipkurz.etipos.sk' if book == 'Tipos' else 'sport.synottip.sk'
         require(all(re.fullmatch('[1-9][0-9]*', x) for x in (fid, mid, sid)))
         require(re.fullmatch(re.escape(f'https://{host}/zapas/{fid}') + 'cxx[0-9]+', link['event_url']))
-        require(row['event']['sport'] == 'soccer' and leg['type_id'] == '19'
-                and leg['market_name'] == 'Zápas' and leg['selection_name'] in ('1', 'X', '2'))
+        require(leg['type_id'] == '19' and leg['market_name'] == 'Zápas'
+                and row['event']['sport'] in MATCH_SPORTS
+                and leg['selection_name'] in ('1', 'X', '0', '2'))
     else:
         require(book in ('FortunaSK', 'NikeSK') and link['capabilities']['prefill_betslip'] is True)
         if book == 'NikeSK':
@@ -190,7 +195,7 @@ def checked_pick(request, result):
             require(option and fid == 'ufo:mtch:' + option[1] and mid == f'ufo:mkt:{option[1]}-{option[2]}')
             require(re.fullmatch(r'https://www\.ifortuna\.sk/stavkovanie/[a-z0-9/-]+\?filter=all&tab=offer', link['event_url']))
             require(link['betslip_url'] == link['event_url'] + '&productSelections=PREMATCH-' + sid.replace(':', '%3A'))
-    return dict(leg, until=deadline)
+    return dict(leg, until=deadline, pick=True, verified=True, sport=row['event']['sport'])
 
 
 def chrome_args(book):
@@ -206,12 +211,16 @@ def chrome_args(book):
 
 @contextmanager
 def guest_page(pw, book):
-    if book not in GUEST:
-        browser = pw.chromium.launch(channel='chrome', headless=False, args=chrome_args(book))
-        yield browser.new_page(viewport={'width': 1550, 'height': 940})
-        return
     exe = os.environ.get('CHROME_FOR_TESTING')
     require(exe and Path(exe).is_absolute() and Path(exe).is_file())
+    if book not in GUEST:
+        browser = pw.chromium.launch(executable_path=exe, headless=False,
+                                     args=['--window-size=1200,940', *chrome_args(book)])
+        try:
+            yield browser.new_page(no_viewport=True)
+        finally:
+            browser.close()
+        return
     with tempfile.TemporaryDirectory(prefix='classic-guest-') as profile:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
@@ -246,11 +255,10 @@ def guest_page(pw, book):
                     chrome.wait()
 
 
-def open_guest(page, leg, denied, result=None):
+def open_guest(page, leg, denied, result):
     stake = leg['bookmaker'] == 'Stake'
     url = leg['deep_link']['event_url']
-    selecting = result is None or leg['pick']
-    home, _ = leg['event_name'].split(' - ')
+    home, away = leg['event_name'].split(' - ')
     page.set_default_timeout(6000)
 
     def ready():
@@ -267,14 +275,21 @@ def open_guest(page, leg, denied, result=None):
     require(response and response.status == 200 and not response.request.redirected_from and page.url == root)
     if stake:
         path = url[len(root)-1:]
-        navigate(page.get_by_test_id('neo-menu-item-sports'))
-        navigate(page.get_by_test_id('neo-menu-item-sport-' + path.split('/')[2]))
-        navigate(page.locator(f'aside a[href="{path.rsplit("/", 1)[0]}"]'))
-        navigate(page.locator(f'a[href="{path}"]').filter(has_text=re.compile('^' + re.escape(home) + '$')))
+        # Search includes competitions missing from the Top Sports sidebar.
+        page.get_by_test_id('search').wait_for()
+        ready()
+        page.keyboard.press('Meta+k')
+        navigate(page.get_by_text('Sportsbook', exact=True).first)
+        ready()
+        page.get_by_test_id('search').first.fill(home)
+        links = page.locator(f'a[href="{path}"]')
+        links.filter(has_text=re.compile('^' + re.escape(leg['event_name']) + '$')).wait_for()
+        team = links.filter(has_text=re.compile('^(?:' + re.escape(home) + '|' + re.escape(away) + ')$'))
+        navigate(team.first)
         page.wait_for_url(url)
-        if result is not None:
-            result['event'] = True
-        if not selecting:
+        page.get_by_text(re.compile(': ' + re.escape(leg['event_name']) + r' \| Sports Betting$')).first.wait_for(state='attached')
+        result['event'] = True
+        if not leg['pick']:
             return
         if leg['type_id'] == '419':
             navigate(page.get_by_test_id('tab-all'))
@@ -305,26 +320,15 @@ def open_guest(page, leg, denied, result=None):
         else:
             navigate(choices.get_by_text(home, exact=True))
         page.wait_for_url(url + '/co-sa-tipuje')
-        if result is not None:
-            result['event'] = True
-        if not selecting:
+        result['event'] = True
+        if not leg['pick']:
             return
         page.get_by_text('Tiket je prázdny.', exact=True).wait_for()
         page.locator(f'[data-id="{leg["selection_id"]}"][data-event-id="{leg["market_id"]}"]').first.wait_for()
     ready()
     label = guest_target(leg)
     target = dict(leg, label=label, verify=False)
-    if result is not None:
-        select_once(page, target, result, denied)
-        return
-    if stake:
-        # The URL changes while the league's old outcome buttons are still mounted.
-        page.wait_for_function(PICK, arg=dict(target, mode='preview'), polling=150)
-        ready()
-    require(page.evaluate(PICK, dict(target, mode='select')) == 'clicked')
-    page.wait_for_function(PICK, arg=dict(target, verify=True), timeout=5000)
-    ready()
-    return f'Tiket: {label} · {leg["price"]:.2f}. Skontroluj kurz aj predvolený vklad.'
+    select_once(page, target, result, denied)
 
 
 def watch_access(page, leg):
@@ -340,7 +344,12 @@ def watch_access(page, leg):
                 and response.request.resource_type == 'image'
                 and response.url.startswith('https://www.tipsport.sk/imgproxy/')):
             return
-        denied.append(response.status)
+        u = urlsplit(response.url)
+        # The signed-out Fortuna page probes the account even with a usable public offer.
+        if (leg['bookmaker'] == 'FortunaSK' and response.status == 401 and u.netloc == 'api.ifortuna.sk'
+                and u.path in ('/v1/_validate-login-session', '/pams/api/v2/player/details')):
+            return
+        denied.append(f'{response.status} · {response.request.resource_type} · {u.hostname}')
     page.on('response', observe)
     return denied
 
@@ -351,15 +360,24 @@ def select_once(page, target, result, denied):
     quote = page.wait_for_function(PICK, arg=preview, polling=200, timeout=10000).json_value()
     require(not denied and isinstance(quote, dict) and quote['price'] > 1)
     result.update(event=True, market=True, selection=True, price=quote['price'])
+    if target.get('verified') and quote['price'] != target['price']:
+        result['message'] = 'Kurz sa zmenil. Nič som nepridal.'
+        return
     target = dict(target, price=quote['price'], mode='select')
+    page.wait_for_function(PICK, arg=dict(target, mode='preview'), polling=150, timeout=4000)
+    require(not denied)
     result['added'] = None
     if page.evaluate(PICK, target) != 'clicked':
         result.update(added=False, message='Výber je prekrytý, zmenil sa kurz alebo uplynul čas. Nič som nepridal.')
         return
     require(not denied)
-    page.wait_for_function(PICK, arg=dict(target, verify=True), timeout=6000)
-    require(not denied)
-    result.update(added=True, message='Výber bol úspešne predvyplnený. Skontroluj aj predvolený vklad.')
+    proof = dict(target, verify=True)
+    page.wait_for_function(PICK, arg=proof, timeout=8000)
+    page.wait_for_timeout(300)
+    require(not denied and page.evaluate(PICK, proof) is True and not denied)
+    result.update(added=True, editable=True, message=f"Tiket: {target['market_name']} · "
+                  f"{target.get('label') or target['selection_name']} · {quote['price']:.2f}. "
+                  "Výber je na tikete, vklad je upraviteľný. Skontroluj predvolenú sumu.")
 
 
 def nike_detail(response, leg):
@@ -367,15 +385,41 @@ def nike_detail(response, leg):
     event, = [e for e in data['sportEvents'] if e['sportEventId'] == leg['fixture']]
     bet, = [b for b in data['bets'] if b['betId'] == leg['market_id']]
     require(event['isLive'] is False and event['tournamentId'] == leg['competition_id']
-            and event['tournamentName'] == leg['native_competition']
+            and event['tournamentName'].strip() == leg['native_competition']
             and ' - '.join(event['participants']) == leg['event_name'].replace(' – ', ' - ')
-            and bet['sportEventId'] == leg['fixture'] and str(bet['marketId']) == leg['type_id'] == '361'
+            and bet['sportEventId'] == leg['fixture'] and str(bet['marketId']) == leg['type_id']
             and bet['header'] == leg['market_name'] == 'Zápas' and bet['game'] == 'Prematch'
-            and bet['bettingState'] == 'RUNNING' and leg['selection_id'] in ('49', '88', '50'))
+            and bet['bettingState'] == 'RUNNING' and leg['selection_id'] in ('49', '88', '50', '51', '52', '53'))
     cell, = [c for row in bet['selectionGrid'] for c in row
              if c['type'] == 'selection' and str(c['tip']) == leg['selection_id']]
     require(cell['name'] == leg['selection_name'] and cell['enabled'] is True and cell['locked'] is False)
     return dict(expiration=event['expiration'], native_price=cell['odds'])
+
+
+def decline_optional(page, book, denied):
+    if book == 'Synottip':
+        customize = page.locator('#CybotCookiebotDialogBodyLevelButtonCustomize')
+        refuse = page.locator('#CybotCookiebotDialogBodyButtonDecline')
+    else:
+        customize = None
+        refuse = page.locator('button.uc-deny-button').filter(has_text=re.compile('odmietnuť|len nevyhnutné', re.I))
+    try:
+        (customize or refuse).wait_for(timeout=2500)
+    except BrowserTimeout:
+        return
+    require(not denied)
+    if customize and not refuse.is_visible():
+        customize.click(timeout=2500)
+        prefix = 'CybotCookiebotDialogBodyLevelButton'
+        for category in ('Preferences', 'Statistics', 'Marketing'):
+            control = page.locator('#' + prefix + category + 'Inline')
+            if control.is_checked():
+                require(not denied)
+                control.uncheck(timeout=2500)
+        require(not page.locator('#CybotCookiebotDialog input:enabled:checked').count())
+    require(not denied)
+    refuse.click(timeout=2500)
+    refuse.wait_for(state='hidden', timeout=2500)
 
 
 def inspect_attempt(page, leg):
@@ -400,27 +444,25 @@ def inspect_attempt(page, leg):
             if book == 'NikeSK':
                 page.on('response', observe)
             response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
+            if response and (page.url != url or response.request.redirected_from):
+                result.update(event=False, message='Presmerovanie mimo pôvodného detailu. Tiket som nezmenil.')
             require(response and response.ok and not denied and page.url == url and not response.request.redirected_from)
             if book == 'NikeSK':
-                page.locator('[data-atid=bet-group-view] .bet-left').first.wait_for(timeout=8000)
-                refuse = page.locator('button.uc-deny-button').filter(has_text='Odmietnuť')
-                try:
-                    refuse.wait_for(timeout=2500)
-                except BrowserTimeout:
-                    pass  # The consent panel is optional; the hit test still has to pass.
-                if not denied and refuse.count() == 1:
-                    refuse.click(timeout=2000)
-                    refuse.wait_for(state='hidden', timeout=2000)
+                page.locator('[data-atid=bet-group-view] .bet-left').first.wait_for(timeout=10000)
+                decline_optional(page, book, denied)
                 result['event'] = page.locator(f'[data-match-id="{leg["fixture"]}"]').count() > 0
             elif book in ('Tipos', 'Synottip'):
                 page.locator('.event-detail-title').wait_for(timeout=8000)
                 result['event'] = page.locator('.event-detail-title').inner_text().strip() == leg['event_name']
+                if book == 'Synottip':
+                    decline_optional(page, book, denied)
             elif book == 'FortunaSK':
                 teams = leg['event_name'].split(' - ')
                 require(len(teams) == 2)
                 page.wait_for_function(r"""teams => teams.every(t => document.body.innerText.split('\n').includes(t))""",
                                        arg=teams, timeout=8000)
                 result['event'] = page.url == url
+                decline_optional(page, book, denied)
             if leg['pick']:
                 target = dict(leg, verify=False)
                 if book == 'NikeSK':
@@ -428,7 +470,11 @@ def inspect_attempt(page, leg):
                     require(details and not denied)
                     target.update(nike_detail(details[-1], leg))
                 elif book in ('Tipos', 'Synottip'):
-                    require(result['event'] and leg['sport'] == 'soccer' and leg['type_id'] == '19' and leg['market_name'] == 'Zápas'
+                    if leg.get('sport') not in MATCH_SPORTS:
+                        result['message'] = 'Šport nemá overené označenie trhu. Tiket som nezmenil.'
+                        return result
+                    target['sport_label'] = MATCH_SPORTS[leg['sport']]
+                    require(result['event'] and leg['type_id'] == '19' and leg['market_name'] == 'Zápas'
                             and all(re.fullmatch('[1-9][0-9]*', leg[k]) for k in ('fixture','market_id','selection_id')))
                     if leg['selection_name'] == '0' and leg['role'] == 'draw':
                         target['selection_name'] = 'X'
@@ -451,31 +497,13 @@ def inspect_attempt(page, leg):
 
 
 def open_pick(page, leg):
-    link = leg['deep_link']
-    denied = watch_access(page, leg)
-    if leg['bookmaker'] in GUEST:
-        return open_guest(page, leg, denied)
-    native = leg['bookmaker'] in ('Tipos', 'Synottip')
-    url = link['event_url'] if native else link['betslip_url']
     require(time.time() < leg['until'])
-    response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
-    require(response and response.status == 200 and not denied)
-    if not native:
-        require(time.time() < leg['until'] and page.url in (url, link['event_url']))
-        return 'Odkaz otvorený v čistom Chrome. Obsah tiketu nie je overený. Skontroluj výber a kurz.'
-    require(page.url == url and not response.request.redirected_from)
-    page.locator('.event-detail-content .rate-btn.selectable').first.wait_for(timeout=8000)
-    page.locator('.ticket-main-wrapper').get_by_text('Váš tiket neobsahuje žiadne tipy.', exact=True).wait_for(timeout=5000)
-    require(not denied and page.evaluate(PICK, leg) == 'clicked')
-    home, away = leg['event_name'].split(' - ')
-    name = {'1': home, 'X': 'Remíza', '2': away}[leg['selection_name']]
-    odds = f"{leg['price']:.2f}".replace('.', ',')
-    page.wait_for_function('''expected => {
-      const lines = document.querySelector('.ticket-main-wrapper')?.innerText.split('\\n') || [];
-      return expected.every(text => lines.includes(text));
-    }''', arg=['Počet tipov: 1', leg['event_name'], 'Zápas', 'Tip: ' + name, odds], timeout=5000)
-    require(not denied and page.url == url)
-    return f'Tiket obsahuje jeden tip: {name} · {odds}. Pred podaním ho skontroluj.'
+    if leg['bookmaker'] in ('FortunaSK', 'NikeSK', 'Synottip', 'Tipos'):
+        current = inspector_get('/api/arb/leg', **{k: leg[k] for k in FIELDS[:5]})
+        require(current.get('event_url') == leg['deep_link']['event_url'] and current.get('price') == leg['price']
+                and all(current.get(k) == leg[k] for k in FIELDS[7:] + ('type_id',)))
+        leg = dict(leg, **current)
+    return inspect_attempt(page, leg)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -527,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (Error, ValueError):
                     self.reply(409, 'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
                 else:
-                    self.reply(200, message)
+                    self.reply(200 if attempt or message.get('added') is True else 409, message)
                 locked = False
                 BUSY.release()
                 # Keep only this temporary context alive until the user closes it.
