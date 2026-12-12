@@ -72,6 +72,11 @@ stránkovaním `fixtureList`, Niké objavuje menu z `init-data/portal` (rotácia
 `limit=100`, strop 40 strán), Tipsport voliteľne číta bulk pohľady `POST /rest/offer/v3/offer` (jeden pohľad pre
 všetky športy). Starý panel dostáva presne pôvodné požiadavky.
 
+SYNOTtip: pri presmerovaní úvodného dokumentu čítaj v `Synottip: main_document` polia `relation`
+a `target_kind`. Kategória opisuje tvar cieľa, nie príčinu presmerovania. `live_route` ani `event_route`
+neobsahujú identifikátor; `other` znamená neznámu cestu, `external` iný pôvod. Pri chýbajúcom, neplatnom
+alebo viacnásobnom `Location` rozhoduje iba `relation`. Každé 3xx zastaví zber pred inicializáciou API.
+
 Nové:
 
 - `collect_all: true` (predvolene `false`) – zberače posielajú SUROVÉ odpovede API (tabuľka nižšie). Tempo,

@@ -1,7 +1,19 @@
 import {retryAfter} from './adaptive-rate.mjs';
 
 // Location môže obsahovať jednorazový kľúč aj v ceste, subdoméne alebo userinfo.
-const publicPath = /^\/(?:sk|en|login|prihlasenie|maintenance|udrzba|offline|challenge|najtipovanejsie)?(?:\/(?:login|prihlasenie|maintenance|udrzba|offline|challenge|najtipovanejsie))?\/?$/;
+// Kategória opisuje len tvar trasy, nie dôvod odpovede ani povolenie pokračovať.
+function targetKind(path) {
+  if (/^\/(?:sk|en)?\/?$/.test(path)) return 'landing';
+  if (/^\/live\/[^/]+\/\d+\/?$/.test(path)) return 'live_route';
+  if (/^\/zapas\/[^/]+\/?$/.test(path)) return 'event_route';
+  const route = path.replace(/^\/(?:sk|en)\//, '/').replace(/\/$/, '');
+  if (route === '/login' || route === '/prihlasenie') return 'login';
+  if (['/maintenance','/udrzba','/offline'].includes(route)) return 'maintenance';
+  if (route === '/challenge') return 'challenge';
+  if (route === '/najtipovanejsie') return 'offer';
+  return 'other';
+}
+
 function destination(values, origin) {
   if (!values.length) return {relation:'absent', location:null, redacted:false};
   if (values.length !== 1) return {relation:'ambiguous', location:null, redacted:true};
@@ -10,10 +22,11 @@ function destination(values, origin) {
     const u = new URL(values[0], origin + '/');
     if (!['http:', 'https:'].includes(u.protocol)) throw Error();
     const same = u.origin === origin;
-    const authority = same ? origin : ['synottip.sk','www.synottip.sk'].includes(u.hostname) ? u.origin : null;
-    const known = publicPath.test(u.pathname);
-    return {relation:same ? 'same-origin' : 'cross-origin', location:authority && authority + (known ? u.pathname : '/<redacted>'),
-      redacted:!authority || !known || !!(u.username || u.password || u.search || u.hash)};
+    if (!same) return {relation:'cross-origin', target_kind:'external', location:null, redacted:true};
+    const kind = targetKind(u.pathname);
+    const known = ['landing','login','maintenance','challenge','offer'].includes(kind);
+    return {relation:'same-origin', target_kind:kind, location:origin + (known ? u.pathname : '/<redacted>'),
+      redacted:!known || !!(u.username || u.password || u.search || u.hash)};
   } catch { return {relation:'invalid', location:null, redacted:true}; }
 }
 
