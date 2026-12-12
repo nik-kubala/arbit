@@ -3,9 +3,11 @@
 // Čisté funkcie + loadEventDiagnostic s injektovaným fake `get`.
 import assert from "node:assert/strict";
 import {
-  eventPath, resolutionPath, diagPath, isUnknownEvent,
+  eventPath, resolutionPath, diagPath, rawPath, feedPath, isUnknownEvent,
   sanitizeExtra, nativeProjection, eventSummary, resolutionSummary,
-  diagSummary, loadEventDiagnostic,
+  diagSummary, loadEventDiagnostic, rawAllowed, normalizeQuery, marketMatches,
+  MK_FILTERS, filterMarkets, marketCounts, semanticsText, mergeOlderHistory,
+  loadOlderHistory, loadRawEvent, validateRawIdentity,
 } from "./event_diag.js";
 
 const NOW = 1_700_000_000;
@@ -131,6 +133,130 @@ assert.deepEqual(sanitizeExtra(null), { safe: {}, dropped: [] });
   assert.equal(ok.resolution, null);
   assert.equal(ok.resolutionUnknown, false);
   assert.equal(ok.resolutionError.status, 502);
+}
+
+// raw/feed cesty: presné bk/src/fid escapované
+assert.equal(rawPath("NikeSK", "live", "a/b"), "/api/raw?bk=NikeSK&src=live&fid=a%2Fb");
+assert.equal(feedPath("FortunaSK", "prematch", "42", 99), "/api/feed?bk=FortunaSK&fid=42&src=prematch&before=99&limit=200");
+
+// rawAllowed: len operator===true + same-origin http(s) + neprázdne presné trio
+assert.equal(rawAllowed({ operator: true, metaOperator: true, inspectorOrigin: "https://panel.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "42" },
+  { protocol: "https:", origin: "https://panel.example" }), true);
+assert.equal(rawAllowed({ operator: true, inspectorOrigin: "https://evil.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "42" },
+  { protocol: "https:", origin: "https://panel.example" }), false);
+assert.equal(rawAllowed({ operator: "true", inspectorOrigin: "https://panel.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "42" },
+  { protocol: "https:", origin: "https://panel.example" }), false);
+assert.equal(rawAllowed({ operator: true, inspectorOrigin: "https://panel.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "  " },
+  { protocol: "https:", origin: "https://panel.example" }), false);
+assert.equal(rawAllowed({ operator: true, inspectorOrigin: "https://panel.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "42" },
+  { protocol: "javascript:", origin: "null" }), false);
+
+// loadRawEvent: explicitne, GET presnej cesty, text (žiadne linky), cudzí origin odmietnutý pred fetchom
+{
+  const calls = [];
+  const got = await loadRawEvent({ bookmaker: "NikeSK", source: "live", fixtureId: "7", operator: true, metaOperator: true,
+    inspectorOrigin: "https://panel.example", locationLike: { protocol: "https:", origin: "https://panel.example" },
+    get: async (p) => { calls.push(p); return { id: "7", link: { url: "https://x.example/" } }; } });
+  assert.deepEqual(calls, ["/api/raw?bk=NikeSK&src=live&fid=7"]);
+  assert.equal(got.id, "7");
+  await assert.rejects(loadRawEvent({ bookmaker: "NikeSK", source: "live", fixtureId: "7", operator: false,
+    inspectorOrigin: "https://panel.example", locationLike: { protocol: "https:", origin: "https://panel.example" },
+    get: async () => { throw new Error("must not fetch"); } }), /operátor|same-origin/i);
+}
+// Main priority: production UI navyše vyžaduje server meta surebet-operator=enabled;
+// hub.raw identity sa validuje, keď je prítomná (asdict fx nesie bookmaker/source/id).
+assert.equal(rawAllowed({ operator: true, metaOperator: true, inspectorOrigin: "https://panel.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "42" },
+  { protocol: "https:", origin: "https://panel.example" }), true);
+assert.equal(rawAllowed({ operator: true, metaOperator: false, inspectorOrigin: "https://panel.example", bookmaker: "FortunaSK", source: "prematch", fixtureId: "42" },
+  { protocol: "https:", origin: "https://panel.example" }), false);
+assert.deepEqual(validateRawIdentity({ bookmaker: "FortunaSK", source: "prematch", id: "42" }, "FortunaSK", "prematch", "42"), { ok: true });
+assert.equal(validateRawIdentity({ bookmaker: "Tipos", source: "prematch", id: "42" }, "FortunaSK", "prematch", "42").ok, false);
+assert.equal(validateRawIdentity({ id: "999" }, "FortunaSK", "prematch", "42").ok, false);
+assert.deepEqual(validateRawIdentity({ extra: { x: 1 } }, "FortunaSK", "prematch", "42"), { ok: true }); // chýbajúca identita = nevalidovať
+{
+  await assert.rejects(loadRawEvent({ bookmaker: "NikeSK", source: "live", fixtureId: "7", operator: true, metaOperator: true,
+    inspectorOrigin: "https://panel.example", locationLike: { protocol: "https:", origin: "https://panel.example" },
+    get: async () => ({ bookmaker: "Stake", source: "live", id: "7" }) }), /identit/i);
+}
+
+// classic MK_FILTERS + search name/type/ID/selection + filter + counts (vrátane gone)
+assert.deepEqual(MK_FILTERS.map(([v]) => v), ["all", "arb", "out", "lock", "new", "gone"]);
+assert.equal(normalizeQuery("  ŽLUTÝ  Kôň "), "zluty kon");
+{
+  const markets = [
+    { id: "m1", name: "1X2", type_id: "h2h", status: "open", key: "h2h", new_at: NOW - 10, selections: [{ id: "s1", name: "Slavia Praha" }] },
+    { id: "m2", name: "Počet gólov", type_id: "totals25", status: "suspended", key: null, selections: [{ id: "sel-unique", name: "Viac 2,5" }] },
+    { id: "m3", name: "Postup", type_id: "t3", status: "open", key: null, new_at: NOW - 99999, selections: [{ id: "s3", name: "Domáci" }] },
+  ];
+  const gone = [{ id: "g1", name: "1X2 starý", type_id: "h2h", selections: [{ id: "gs1", name: "Slavia" }] }];
+  assert.equal(marketMatches(markets[0], "slavia"), true);
+  assert.equal(marketMatches(markets[0], "H2H"), true);
+  assert.equal(marketMatches(markets[0], "m1"), true);
+  assert.equal(marketMatches(markets[1], "totals25"), true);
+  assert.equal(marketMatches(markets[1], "sel-unique"), true); // ID výberu sa hľadá, distinct od type_id substringu
+  assert.equal(marketMatches(markets[1], "unique"), true);
+  assert.equal(marketMatches(markets[2], "postup"), true);
+  assert.equal(marketMatches(markets[2], "zzz"), false);
+  assert.deepEqual(marketCounts(markets, gone, NOW, 300), { all: 3, arb: 1, out: 2, lock: 1, new: 1, gone: 1 });
+  assert.deepEqual(filterMarkets(markets, gone, { q: "", f: "arb", now: NOW, newSec: 300 }).map((m) => m.id), ["m1"]);
+  assert.deepEqual(filterMarkets(markets, gone, { q: "", f: "out", now: NOW, newSec: 300 }).map((m) => m.id), ["m2", "m3"]);
+  assert.deepEqual(filterMarkets(markets, gone, { q: "", f: "lock", now: NOW, newSec: 300 }).map((m) => m.id), ["m2"]);
+  assert.deepEqual(filterMarkets(markets, gone, { q: "", f: "new", now: NOW, newSec: 300 }).map((m) => m.id), ["m1"]);
+  assert.deepEqual(filterMarkets(markets, gone, { q: "slavia", f: "all", now: NOW, newSec: 300 }).map((m) => m.id), ["m1", "g1"]);
+  assert.deepEqual(filterMarkets(markets, gone, { q: "slavia", f: "gone", now: NOW, newSec: 300 }).map((m) => m.id), ["g1"]);
+  assert.deepEqual(filterMarkets(markets, gone, { q: "slavia", f: "arb", now: NOW, newSec: 300 }).map((m) => m.id), ["m1"]);
+}
+
+// eventSummary nesie confirmation/identity časy + selection ID + semantics + removed selections
+{
+  const ev = eventSummary({
+    now: NOW, bookmaker: "FortunaSK", source: "prematch", id: "42", sport: "soccer", sport_raw: "Football",
+    competition: "Liga", competition_id: "c1", start: NOW + 3600, live: true, status: "open", complete: true,
+    declared_markets: 1, confirmed_at: NOW - 10, max_age: 120, source_ts: NOW - 20, received_at: NOW - 5,
+    removed_at: null, source_state: { usable: true, state: "ok", reasons: [] }, also_in: [],
+    markets: [{ id: "m1", name: "1X2", type_id: "h2h", status: "open", key: "h2h", expires: NOW + 110, observed_at: NOW - 20,
+      confirmed_at: NOW - 10, source_ts: NOW - 30, transport: "ws", max_age: 120, new_at: NOW - 5,
+      semantics: { family: "winner", way: 3, period: "full", scope: "match", unit: null, line: null, side: null },
+      selections: [{ id: "s1", name: "A", role: "home", price: 2.1, status: "open", offered: true, move: [2.0, 2.1, NOW - 3], new_at: NOW - 5 }],
+      removed_selections: [{ id: "s9", name: "Starý", price: 1.5, removed_at: NOW - 60 }] }],
+    gone: [], history: [],
+  });
+  const m = ev.markets[0];
+  assert.equal(m.confirmed_at, NOW - 10);
+  assert.equal(m.observed_at, NOW - 20);
+  assert.equal(m.source_ts, NOW - 30);
+  assert.equal(m.transport, "ws");
+  assert.equal(m.semantics.family, "winner");
+  assert.equal(m.selections[0].id, "s1");
+  assert.equal(m.removedSelections[0].id, "s9");
+  assert.equal(semanticsText(m.semantics), "Víťaz / 1X2 (3-cestný) · full · match");
+  assert.equal(semanticsText(null), "—");
+}
+
+// resolutionSummary: excluded nesú copies
+{
+  const r = resolutionSummary({ now: NOW, markets: [], carriers: [],
+    excluded_markets: [{ id: "m2", reason: "stale", copies: ["prematch", "live"], detail: "x" }] });
+  assert.deepEqual(r.excluded[0].copies, ["prematch", "live"]);
+  assert.equal(r.excluded[0].reason, "stale");
+}
+
+// older history paging + odds-row hook
+{
+  const merged = mergeOlderHistory([{ q: 10 }, { q: 9 }], [{ q: 9 }, { q: 8 }, { q: 7 }]);
+  assert.deepEqual(merged.map((e) => e.q), [10, 9, 8, 7]);
+  const calls = [];
+  const page = await loadOlderHistory({ bookmaker: "FortunaSK", source: "prematch", fixtureId: "42", before: 9,
+    get: async (p) => { calls.push(p); return { entries: [{ q: 8 }] }; } });
+  assert.deepEqual(calls, ["/api/feed?bk=FortunaSK&fid=42&src=prematch&before=9&limit=200"]);
+  assert.deepEqual(page, [{ q: 8 }]);
+  // skipResolution: žiadny GET /api/resolution (unified view ho už zobrazuje)
+  const calls2 = [];
+  const skipped = await loadEventDiagnostic({ bookmaker: "FortunaSK", source: "prematch", fixtureId: "42", skipResolution: true,
+    get: async (p) => { calls2.push(p); return p.startsWith("/api/event") ? { id: "42" } : { sources: [] }; } });
+  assert.ok(!calls2.some((p) => p.startsWith("/api/resolution")), calls2.join(","));
+  assert.equal(skipped.resolution, null);
+  assert.equal(skipped.resolutionError, null);
 }
 
 console.log("event_diag.test.mjs OK");
