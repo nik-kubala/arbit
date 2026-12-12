@@ -54,6 +54,7 @@ prehliadač (loopback, SSH tunel)
 - Z panelu sa neobnovuje: prah HTTP 401 SYNOTtipu (`scoped_access_stop`), centrálny zákaz, neznámy stav. Tie ostávajú na SSH postup.
 - Obnova po STOP guardu ostáva iba cez SSH: `surebetctl collection on` (po diagnostike príčiny).
 - Audit: `/var/lib/surebet-server/collection-ops/audit.sqlite3`, aktér `inspector-panel pid=… uid=…`. Odmietnutý peer sa zapíše do journalu jednotky `surebet-server-collection-ops`.
+- Broker beží ako predvolený root systémovej jednotky. Na systemd 257.13 s touto izoláciou explicitné `User=root` odobralo `CAP_SETUID`: `runuser` nedokázal prepnúť na `surebet-server` a panel vrátil 503. Pred nasadením spusti ako root `bash deploy/test-collection-ops.sh` (dočasná jednotka, iba kontrola UID). Nevypínaj `NoNewPrivileges` ani nespúšťaj zapisovač brány ako root.
 - Vedomé zvyškové riziko: lokálny proces bežiaci ako `surebet-server` môže volať panel API rovnako ako už dnes `/api/arb/start`. Kamarátov RO prístup (`ro-proxy` :8795) `/api/collection` nepúšťa.
 
 ## Upratanie servera 11. 12. 2026

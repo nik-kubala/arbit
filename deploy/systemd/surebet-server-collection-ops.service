@@ -5,7 +5,7 @@ After=surebet-server-collection-ops.socket
 
 [Service]
 Type=simple
-User=root
+# System unit defaults to root. Explicit User=root strips CAP_SETUID on systemd 257 with this sandbox; runuser needs it to drop privileges.
 Group=root
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONDONTWRITEBYTECODE=1
 ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.server.collection_ops
