@@ -1,0 +1,328 @@
+"""Isolated offline DOM harness for the real tools/prefill.js (plan §15.9).
+
+Executes the production PICK function in Chromium against six synthetic
+static pages (NikeSK, FortunaSK, Stake, TipsportSK, Tipos, Synottip).
+Every request is fulfilled from an in-memory mock or aborted by the route
+handler; nothing is ever continued to the network, and the browser is
+launched with a reject-all resolver as a second wall. Submission controls
+are click traps only: a click on a trap (or any form submit) fails loudly.
+No provider requests, no real profiles, no live data.
+"""
+import html as _html
+import json
+import os
+import shutil
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from playwright.sync_api import sync_playwright
+
+PICK = Path(__file__).with_name('prefill.js').read_text(encoding='utf-8')
+PRICE, CHANGED = 2.10, 1.95
+# Minute-aligned future start; the Tipos/Synottip branch formats it for the page.
+START = (int(time.time()) // 60) * 60 + 86400
+UNTIL = int(time.time()) + 1800
+EVENT = 'Alpha - Beta'
+TRAPS = (
+    '<form id="trap-form" onsubmit="window.__submits.push(\'trap-form\');return false">'
+    '<button type="submit" id="trap-submit" data-harness-trap="submit">PODAŤ</button></form>'
+    '<button type="button" id="trap-place" data-harness-trap="place">Place bet</button>'
+)
+CSS = ('<style>body{font-family:sans-serif}.blk{display:block}'
+       '.rate-btn,button,a[data-atid=n1-bet-box]{display:block;padding:10px;margin:4px}'
+       '.ticket-main-wrapper{padding:8px}.selectable{cursor:pointer}</style>')
+INIT_SCRIPT = """
+window.__clicks = []; window.__submits = [];
+const describe = t => ({tag: t.tagName || '', id: t.id || '',
+  testid: (t.getAttribute && t.getAttribute('data-testid')) || '',
+  price: ((t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
+  trap: !!(t.closest && t.closest('[data-harness-trap]')),
+  text: (((t.innerText || t.textContent) || '') + '').trim().slice(0, 60)});
+document.addEventListener('click', e => {
+  if (e.target.closest && e.target.closest('a[data-atid="n1-bet-box"]')) e.preventDefault();
+  window.__clicks.push(describe(e.target));
+}, true);
+document.addEventListener('submit', e => { e.preventDefault(); window.__submits.push(e.target.id || 'form'); }, true);
+"""
+
+
+def page(body):
+    return ('<!doctype html><html><head><meta charset="utf-8"><title>synthetic</title>'
+            + CSS + '</head><body>' + body + TRAPS + '</body></html>')
+
+
+def base(book):
+    return dict(bookmaker=book, source='prematch', event_name=EVENT, market_name='Zápas',
+                selection_name='1', native_start=START, native_competition='Liga X',
+                price=PRICE, mode='select', verify=False, until=UNTIL)
+
+
+def nike(variant):
+    url = 'https://www.nike.sk/tipovanie/zapas/12345'
+    leg = dict(base('NikeSK'), fixture='12345', market_id='678', selection_id='49',
+               selection_name='Alpha', outcome='home', native_price=PRICE,
+               event_name='Alpha \u2013 Beta',
+               expiration=datetime.fromtimestamp(START, timezone.utc).isoformat(),
+               deep_link={'event_url': url})
+    odds = CHANGED if variant == 'changed' else PRICE
+    foreign = '<div data-atid="ts-pick-view">cudzí tip</div>' if variant == 'foreign' else ''
+    body = (
+        '<div>Prihlásiť sa</div>'
+        '<div class="te-empty"><div class="te-empty-text">Váš tiket je prázdny</div></div>' + foreign +
+        '<div data-atid="bet-group-view" data-match-id="12345" data-participants="Alpha - Beta" '
+        'data-tournament="Liga X"><div data-game-state="PREMATCH" '
+        'title="Zápas | Alpha - Beta | Bet ID: 678">'
+        f'<a data-atid="n1-bet-box" href="" data-harness-price="correct">'
+        f'<span class="bet-left" title="Alpha">Alpha</span>'
+        f'<span data-atid="n1-bet-odd">{odds:.2f}</span></a>'
+        '<a data-atid="n1-bet-box" href="" data-harness-price="other">'
+        '<span class="bet-left" title="Beta">Beta</span>'
+        '<span data-atid="n1-bet-odd">3.40</span></a>'
+        '</div></div>')
+    return leg, page(body), url
+
+
+def fortuna(variant):
+    sid = 'ufo:opt:abcd1234-ef56-mkt9-s1'
+    url = 'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta?filter=all&tab=offer'
+    leg = dict(base('FortunaSK'), fixture='ufo:mtch:abcd1234-ef56',
+               market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=sid,
+               selection_name='Alpha', selection_long='Výhra Alpha', outcome='home',
+               deep_link={'event_url': url})
+    shown = CHANGED if variant == 'changed' else PRICE
+    outcome = json.dumps(dict(id=sid, marketId=leg['market_id'], name='Alpha',
+                              longName='Výhra Alpha', displayType='OPEN', odds=shown))
+    pressed = ' aria-pressed="true"' if variant == 'foreign' else ''
+    body = (
+        '<div>Alpha</div><div>Beta</div><div>Liga X</div><div>PRIHLÁSIŤ</div>'
+        '<div>Tiket je prázdny</div>'
+        '<div><h2>Zápas</h2>'
+        f'<button type="button" class="odds-button" data-id="{sid}"{pressed} '
+        f'data-harness-price="correct" data-outcome="{_html.escape(outcome, quote=True)}">'
+        f'<span class="blk">Výhra Alpha</span><span class="blk">{shown:.2f}</span></button>'
+        '</div>')
+    return leg, page(body), url
+
+
+def stake(variant):
+    fid = '123e4567-e89b-12d3-a456-426614174000'
+    url = f'https://stake.com/sports/soccer/alpha-beta/{START*1000}-alpha-vs-beta'
+    leg = dict(base('Stake'), fixture=fid, market_id=f'{fid}:mkt1', selection_id='1',
+               selection_name='Alpha', market_name='1x2', type_id='1', label='Alpha',
+               outcome='home', deep_link={'event_url': url})
+    shown = CHANGED if variant == 'changed' else PRICE
+    slip = ('<div data-testid="neo-mobile-betslip" aria-label="Bet Slip">cudzí tip</div>'
+            '<span data-testid="neo-betslip-count">1</span>') if variant == 'foreign' else \
+           '<div data-testid="neo-mobile-betslip" aria-label="Bet Slip"></div>'
+    body = (
+        '<div>Sign In</div><div>Soccer: Alpha - Beta | Sports Betting</div>' + slip +
+        '<div><div>1x2</div><div><div><div>'
+        f'<button type="button" data-testid="fixture-outcome" aria-label="Alpha" '
+        f'data-harness-price="correct"><span class="blk">Alpha</span>'
+        f'<span class="blk">{shown:.2f}</span></button>'
+        '</div></div></div></div>')
+    return leg, page(body), url
+
+
+def tipsport(variant):
+    base_url = 'https://www.tipsport.sk/kurzy/zapas/alpha-beta/8424987'
+    url = base_url + '/co-sa-tipuje'
+    leg = dict(base('TipsportSK'), fixture='8424987', market_id='111', selection_id='222',
+               selection_name='1', type_id='WINNER_WHOLE_MATCH', label='Alpha',
+               outcome='home', deep_link={'event_url': base_url})
+    shown = CHANGED if variant == 'changed' else PRICE
+    foreign = ('<div data-atid="oppRow||222||111||2.10||8424987">cudzí tip</div>'
+               if variant == 'foreign' else '')
+    body = (
+        '<div>Prihlásiť</div><div>Tiket je prázdny.</div>' + foreign +
+        '<div><div>Výsledok zápasu</div><div><div><div><div>'
+        f'<button type="button" data-id="222" data-event-id="111" data-harness-price="correct" '
+        f'data-atid="content||ODD||222||111||{shown:.2f}||8424987">'
+        f'<span class="blk">Alpha</span><span class="blk">{shown:.2f}</span></button>'
+        '</div></div></div></div></div>')
+    return leg, page(body), url
+
+
+def _slip_wrapper(variant):
+    # props() returns memoizedProps; .ticketWrapper on it is this wrapper object.
+    sels = '[{id: 1}]' if variant == 'foreign' else '[]'
+    return ('{tickets: [{isLoggedUser: false, isOTBSettingSet: false, '
+            'selections: ' + sels + '}], activeTicketIndex: 0}')
+
+
+def tipos_like(book, variant):
+    host = 'tipkurz.etipos.sk' if book == 'Tipos' else 'sport.synottip.sk'
+    url = f'https://{host}/zapas/555cxx123'
+    leg = dict(base(book), fixture='555', market_id='777', selection_id='1',
+               selection_name='1', outcome='home', sport_label='Futbal',
+               native_competition='Liga / Liga X', deep_link={'event_url': url})
+    key = '555-0-19d777-777_1'
+    start = datetime.fromtimestamp(START, ZoneInfo('Europe/Bratislava')).strftime('%d.%m.%y %H:%M')
+    changed = variant == 'changed'
+    p1 = '1,95' if changed else '2,10'
+    buttons = ''.join(
+        f'<div class="rate-btn selectable" data-test-role="rate" data-harness-price="{m}">'
+        f'<div>{n}</div><div>{p}</div><div id="tooltip_eventDetail_{key}"></div></div>'
+        if (i == 0 and book == 'Tipos') else
+        f'<div class="rate-btn selectable" data-test-role="rate" data-harness-price="{m}">'
+        f'<div>{n}</div><div>{p}</div></div>'
+        for i, (n, p, m) in enumerate([('Alpha', p1, 'correct'), ('Rem\u00edza', '3,20', 'other'),
+                                       ('Beta', '3,40', 'other')]))
+    slip_text = ('<div>Cudzí tip</div>' if variant == 'foreign' else '') + \
+        '<div>Váš tiket neobsahuje žiadne tipy.</div>'
+    slip_script = ('<script>document.querySelector(".ticket-main-wrapper").__reactFiber$syn='
+                   '{memoizedProps:{ticketWrapper:' + _slip_wrapper(variant) +
+                   '}};</script>')
+    syn_script = ''
+    if book == 'Synottip':
+        syn_script = (
+            "<script>document.querySelectorAll('.rate-btn').forEach(function(b,i){"
+            "var names=['Alpha','Rem\u00edza','Beta'],fields=['odd1','oddX','odd2'],f=fields[i];"
+            "var mp={oddKey:'" + key + "'};"
+            "mp[f]={key:'" + key + "',isSuspended:false,name:names[i]};"
+            "b.__reactFiber$syn={memoizedProps:mp};});</script>")
+    body = (
+        f'<div class="ticket-main-wrapper">{slip_text}</div>{slip_script}'
+        '<div class="event-detail-page">'
+        '<div class="event-detail-title">Alpha - Beta</div>'
+        f'<div>{start}</div><div>Futbal - Liga X</div>'
+        f'<div class="event-detail-content"><div><div class="game-label-wrapper">Z\u00e1pas</div>'
+        f'{buttons}</div></div></div>{syn_script}')
+    return leg, page(body), url
+
+
+BUILDERS = {
+    'NikeSK': nike, 'FortunaSK': fortuna, 'Stake': stake, 'TipsportSK': tipsport,
+    'Tipos': lambda v: tipos_like('Tipos', v), 'Synottip': lambda v: tipos_like('Synottip', v),
+}
+# The URL in location must equal deep_link.event_url (+ Tipsport suffix inside JS).
+URLS = {book: BUILDERS[book]('correct')[2] for book in BUILDERS}
+
+
+def chromium_exe(pw):
+    env = os.environ.get('CHROME_FOR_TESTING')
+    candidates = [env, pw.chromium.executable_path,
+                  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+                  shutil.which('google-chrome'), shutil.which('chromium'),
+                  shutil.which('chromium-browser')]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    raise RuntimeError('No Chromium found: install Playwright Chromium or set CHROME_FOR_TESTING')
+
+
+class PrefillDomTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._pw = sync_playwright().start()
+        try:
+            cls._browser = cls._pw.chromium.launch(
+                executable_path=chromium_exe(cls._pw), headless=True,
+                args=['--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'])
+            cls._context = cls._browser.new_context(viewport={'width': 1280, 'height': 900})
+            cls._page = cls._context.new_page()
+            cls._routes, cls._requests = {}, []
+
+            def handler(route):
+                url = route.request.url
+                if url in cls._routes:
+                    status, body = cls._routes[url]
+                    cls._requests.append((url, 'fulfill'))
+                    route.fulfill(status=status, content_type='text/html; charset=utf-8', body=body)
+                else:
+                    cls._requests.append((url, 'abort'))
+                    route.abort()
+
+            cls._context.route('**/*', handler)
+            cls._page.add_init_script(INIT_SCRIPT)
+        except Exception:
+            cls._pw.stop()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._browser.close()
+        cls._pw.stop()
+
+    def _run(self, book, variant='correct', status=200, **leg_overrides):
+        leg, body, url = BUILDERS[book](variant)
+        leg = dict(leg, **leg_overrides)
+        self._routes.clear(); self._routes[url] = (status, page('<div>Forbidden</div>') if status == 403 else body)
+        self._requests.clear()
+        response = self._page.goto(url, wait_until='domcontentloaded')
+        result = self._page.evaluate(PICK, leg)
+        clicks = self._page.evaluate('window.__clicks')
+        submits = self._page.evaluate('window.__submits')
+        self.assertEqual({a for _, a in self._requests} - {'fulfill', 'abort'}, set())
+        self.assertEqual([u for u, a in self._requests if a == 'fulfill'], [url])
+        self.assertEqual(response.status if response else None, status)
+        return result, clicks, submits, leg
+
+    @staticmethod
+    def _assert_no_trap(case, clicks, submits):
+        case.assertEqual(submits, [], 'a form was submitted')
+        case.assertEqual([c for c in clicks if c.get('trap')], [], 'a submission trap was clicked')
+
+    def test_correct_selection_clicked_once_per_bookmaker(self):
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                result, clicks, submits, leg = self._run(book, 'correct', mode='quote')
+                self.assertEqual(result, {'price': PRICE})
+                result, clicks, submits, leg = self._run(book, 'correct', mode='preview')
+                self.assertIs(result, True)
+                self.assertEqual(clicks, [], 'preview must not click')
+                result, clicks, submits, leg = self._run(book, 'correct')
+                self.assertEqual(result, 'clicked')
+                self.assertEqual(len(clicks), 1, clicks)
+                self.assertEqual(clicks[0].get('price'), 'correct', clicks)
+                self._assert_no_trap(self, clicks, submits)
+
+    def test_changed_price_never_clicks(self):
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                result, clicks, submits, _ = self._run(book, 'changed')
+                self.assertIs(result, False)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+
+    def test_foreign_ticket_never_clicks(self):
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                result, clicks, submits, _ = self._run(book, 'foreign')
+                self.assertIs(result, False)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+
+    def test_403_page_never_clicks(self):
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                result, clicks, submits, _ = self._run(book, 'correct', status=403)
+                self.assertIs(result, False)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+
+    def test_interruption_expired_leg_never_clicks(self):
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                result, clicks, submits, _ = self._run(
+                    book, 'correct', until=int(time.time()) - 60)
+                self.assertIs(result, False)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+
+    def test_no_external_request_was_continued(self):
+        self.assertTrue(self._requests)
+        self.assertEqual({a for _, a in self._requests} - {'fulfill', 'abort'}, set())
+
+
+def run():
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PrefillDomTest)
+    return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
+
+
+if __name__ == '__main__':
+    if not run():
+        raise SystemExit(1)

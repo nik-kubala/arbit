@@ -1,7 +1,7 @@
 """Mac-only Classic companion. One temporary guest Chrome per confirmed request."""
 import http.client
 import json
-import math
+import sys
 import os
 import re
 import socket
@@ -15,6 +15,8 @@ from threading import Lock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from surebet.inspector.betproof import BetproofError, FIELDS, checked_row
 
 ORIGIN = 'http://127.0.0.1:18790'
 HOST = '127.0.0.1:18791'
@@ -27,8 +29,6 @@ WINDOWS = {book: Lock() for book in ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip',
 HOME = {'FortunaSK': 'https://www.ifortuna.sk/', 'NikeSK': 'https://www.nike.sk/tipovanie',
         'Tipos': 'https://tipkurz.etipos.sk/', 'Synottip': 'https://sport.synottip.sk/',
         'Stake': 'https://stake.com/', 'TipsportSK': 'https://www.tipsport.sk/'}
-FIELDS = ('bookmaker', 'source', 'fixture', 'market_id', 'selection_id', 'outcome', 'price',
-          'event_name', 'market_name', 'selection_name', 'native_start', 'native_competition')
 
 
 def require(condition):
@@ -144,33 +144,16 @@ def guest_target(leg):
 
 def checked_pick(request, result):
     """Never navigate to a caller-provided URL. Bind consent to the whole production episode."""
-    state = result['state']
-    key = request['key']
-    proof = result['revalidation']
-    require(result['ok'] is True and result['key'] == key and proof['status'] == 'confirmed')
-    require(proof['force_fresh'] is True and proof['guarantee_verified'] is True
-            and proof['quotes_fresh'] is True and proof['episode_since'] == request['episode'])
-    require(state['running'] and state['eligibility']['ok'] and not state.get('error'))
-    row, = [o for o in state['opportunities'] if o['key'] == key]
-    require(row['state'] == 'active' and not row['live'] and row['actionable'] is True
-            and row['identity_verified'] is True and not row.get('identity_provisional')
-            and not row.get('pending_recheck') and row['settlement_status'] == 'compatible'
-            and row['revalidation']['status'] == 'confirmed'
-            and row['revalidation']['generation'] == proof['generation']
-            and row['active_since'] == request['episode'] > 0)
-    legs = row['legs']
-    require([[leg.get(k) for k in FIELDS] for leg in legs] == request['legs'])
-    allocation = row['allocation']
-    require(allocation['valid'] and allocation['guarantee_safe'] and not allocation.get('preliminary'))
-    def identities(items):
-        return sorted(tuple(item[k] for k in ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price'))
-                      for item in items)
-    require(identities(legs) == identities(allocation['legs']))
+    try:
+        checked = checked_row(request, result, time.time())
+    except (BetproofError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError('unconfirmed') from exc
+    row, legs = checked['row'], checked['row']['legs']
     index = request['index']
     require(type(index) is int and 0 <= index < len(legs))
     leg = legs[index]
-    deadline = min(request['until'], row['identity_valid_until'], row['actionable_until'], leg['native_start'])
-    require(math.isfinite(deadline) and deadline > max(time.time(), state.get('now', 0)))
+    # checked_row deadline cez všetky nohy je tvrdejší než pôvodný per-leg termín.
+    deadline = checked['deadline']
     link = leg['deep_link']
     book, fid, mid, sid = (leg[k] for k in ('bookmaker', 'fixture', 'market_id', 'selection_id'))
     require((book, fid, mid, sid) == tuple(link[k] for k in ('bookmaker', 'native_event_id', 'native_market_id', 'native_selection_id')))
