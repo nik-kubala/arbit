@@ -216,6 +216,20 @@ flowchart TB
 | **Vlna 3:** Jeden čistý release na `proxmox2` a priame praktické testovanie v produkčnom Inspectore | **Nasadenie** | **[PRIPRAVENÉ NA VLNU 3]** (po schválení operátorom) |
 | Migrácia zvyšných 6 stávkoviek (SynotTip, Tipsport, Chance, Stake, DOXXbet, Bet365), `surebetctl config` CLI, plná C12 telemetria, prepis JS↔Python, odstránenie legacy `providers/` | **Odložiť na neskôr** | **[ODLOŽENÉ]** |
 
+### R4 — opakované čítanie PREMATCH
+
+Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri exporte
+nezmeneného natívneho obsahu `bridge` môže znova použiť klasifikáciu a štruktúru
+kurzov. Pri zmene času vytvára aktuálne kurzy; spotrebiteľ nesmie upravovať
+surový export na mieste. Poradie, dostupnosť, expirácia a kontinuita ostávajú
+súčasťou kontroly. Prenos, úplná synchronizácia a história zmien sú samostatné.
+
+Pre každú dráhu Inspectora `ArbMemo` porovnáva obsah a aktuálnu platnosť
+kurzov, nie samotný posun času potvrdenia. Výsledok vždy viaže na aktuálne
+nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kurzami
+sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostávajú.
+`modes.last_batch` používa čas z aktívnej dráhy, nie staršiu vzorku kvality.
+
 ### 5.1 Aktívne arbitráže vs. História (Inspector, záložka Arbitráž)
 
 - **Overené:** príležitosti dráhy A Inspectora (`/api/arb` → `opportunities`), so stavom overenia, vkladmi a akciami ako doteraz.

@@ -2,9 +2,10 @@
 // čas začiatku odpovede voči registrácii, prijatá snímka brány pred úspechom, prehodnotená lehota,
 // čiastočný detail nikdy neodstraňuje. Bez siete a bez Chrome.
 import assert from 'node:assert/strict';
-import {scanForConfirmation as scanAt, detailScan, detailCompleteness} from './tipsport-cells.mjs';
+import {scanForConfirmation as scanAt, listScan, detailScan, detailCompleteness} from './tipsport-cells.mjs';
 const clock = Date.parse('2026-12-05T00:00:00Z') / 1000;
-const scanForConfirmation = (...args) => scanAt(...args, clock);
+const scanForConfirmation = (data, kind, ...args) =>
+  scanAt(kind === 'detail' ? detailScan(data) : listScan(data).matches, kind, ...args, clock);
 import {VerifyRegistry, parseVerifyRow} from './tipsport-verify.mjs';
 import {TipsportCollector, fetchExpression, TIPSPORT_ORIGIN, VIEW_PATH} from './tipsport.mjs';
 
@@ -121,7 +122,7 @@ function world(handler, extra = {}) {
       w.calls.push({path, body: reqBody, t: w.t});
       w.t += 0.12;
       const r = await handler(path, reqBody, w);
-      return JSON.stringify(typeof r === 'number' ? {s: r} : {s: 200, t: JSON.stringify(r)});
+      return typeof r === 'number' ? {s: r} : {s: 200, t: JSON.stringify(r)};
     }, ...extra.d};
   return w;
 }
@@ -210,6 +211,20 @@ const verifyRow = (over = {}) => ({request_id: 'v1', fixture_id: '101', market_i
     {fixtureId: '101', eventId: 5009, oppId: null},
   ], 'len bunky požadovaného pohľadu, vrátane trhu bez výberu');
   assert.ok(!rec[0].entries.some(e => e.fixtureId === '102'), 'cudzia záložka sa nezapisuje');
+  // Jeden zápas v dvoch záložkách má protichodné ceny. Druhý má jednoznačný cieľ.
+  const tabs = viewData.offerSuperSports[0].tabs;
+  const second = tabs[1].offerCompetitionAnnuals[0].matches;
+  second[0].inLive = false;
+  const duplicate = structuredClone(tabs[0].offerCompetitionAnnuals[0].matches[0]);
+  duplicate.oppRows[0].oppsTab[0].odd = 2.4;
+  second.push(duplicate);
+  c.verifyReg.sync([verifyRow(), verifyRow({request_id: 'v2', fixture_id: '102', market_ids: ['5002'],
+    selection_ids: ['1002']}), verifyRow({request_id: 'v3', fixture_id: '103'})], w.t);
+  const replies = [];
+  w.d.uploadVerified = async () => true;
+  w.d.verifyResult = async (id, ok) => { replies.push([id, ok]); return true; };
+  await c.runView('V1', [20]);
+  assert.deepEqual(replies, [['v2', true]], 'neprítomnosť ani konflikt v inej záložke nie sú potvrdením');
 }
 
 // --- protirečivý dôkaz (rovnaké oppId, iný trh/kurz) = žiadny verdikt ---

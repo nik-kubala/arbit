@@ -5,18 +5,20 @@
 // Pri 401/403/407/429/challenge sa zber zastaví a hlási bráne; trvalý zákaz vlastní brána (plan.disabled).
 // Výnimky s doloženým významom (6.12.2026): 401 SESSION_DOES_NOT_EXIST po platnej relácii = vypršaná relácia
 // (nová karta /kurzy), 429 API_RATE_LIMIT_REACHED = pauza + naučený nižší strop; tretí taký limit za hodinu zastaví.
+// blockedUntil ukazuje neskorší koniec zákazu alebo adaptívnej pauzy; do stavu zákazu patrí len deniedUntil.
 //
 // Vrstvy:
 //   objavovanie: POST /rest/offer/v2/offer?limit=3000 – široký zoznam bez filtra športu, stránkovanie
 //     podľa pagination.nextPage tela; čiastkový alebo opakovaný pass NIKDY nie je úplný.
 //   v3 pohľady:  POST /rest/offer/v3/offer?limit=3000 – jeden matchView pre viac športov naraz; vyberajú
 //     sa len pohľady deklarované katalógom (+ operátorom povolená diagnostická sonda), podľa dopytu
-//     prioritných zápasov; zero/unsupported/unavailable sú oddelené diagnózy.
+//     prioritných zápasov. Každé šieste bežné opakovanie bez meraného výnosu dá priestor najstaršiemu
+//     aktívnemu pohľadu po pomalej perióde (štandardne 6 × 180 s). Exact a prvé čítania majú prednosť.
 //   detail:      GET /rest/offer/v3/matches/ID?fromResults=false – plná štruktúra zápasu; cielený fallback
 //     pre čakajúce verify žiadosti (C4), zlúčený podľa zápasu (jedna požiadavka, žiadna druhá fronta).
 import {siteOff, looksHtml} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
-import {listScan, detailScan, scanForConfirmation, catalogueOf} from './tipsport-cells.mjs';
+import {listScan, detailScan, scanForConfirmation} from './tipsport-cells.mjs';
 import {MatchBook, ViewBook, planNext, pickDetail, pickLane, ingestList, ingestDetail, targetFor, reconcileViews, DEFAULT_DETAIL_TARGETS} from './tipsport-plan.mjs';
 import {VerifyRegistry} from './tipsport-verify.mjs';
 
@@ -48,12 +50,12 @@ export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss
 // ktorej reláciu (JSESSIONID z /kurzy) spravuje sám prehliadač. Pri odmietnutí sa vracia len bezpečná
 // diagnostika: status, typ obsahu, cf-ray a aplikačný kód chyby z krátkeho JSON tela (errorCode Tipsportu).
 export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) => `(async () => { try {
-  if (location.origin !== ${JSON.stringify(TIPSPORT_ORIGIN)}) return JSON.stringify({s: -2, h: location.hostname});
+  if (location.origin !== ${JSON.stringify(TIPSPORT_ORIGIN)}) return {s: -2, h: location.hostname};
   const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
-  if (r.type === 'opaqueredirect') return JSON.stringify({s: 'redirect'});
+  if (r.type === 'opaqueredirect') return {s: 'redirect'};
   const diag = {http_status: r.status, retry: r.headers.get('Retry-After'), content_type: (r.headers.get('Content-Type') || '').split(';')[0].trim().slice(0, 80) || null,
     cf_ray: /^[0-9a-f]{16}-[A-Z]{3}$/.test(r.headers.get('cf-ray') || '') ? r.headers.get('cf-ray') : null};
-  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', ...diag});
+  if (r.headers.get('cf-mitigated') === 'challenge') return {s: 'challenge', ...diag};
   if (!r.ok) {
     let error_code = null;
     if (/json/i.test(diag.content_type || '')) try {
@@ -61,11 +63,11 @@ export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) 
       const c = j && (j.errorCode || (Array.isArray(j.errors) && j.errors[0] && j.errors[0].code));
       if (typeof c === 'string' && /^[A-Z0-9_]{1,64}$/.test(c)) error_code = c;
     } catch (_) {}
-    return JSON.stringify({s: r.status, ...diag, error_code});
+    return {s: r.status, ...diag, error_code};
   }
   const t = await r.text();
-  return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t, retry: diag.retry});
-} catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
+  return t.length > ${maxLen} ? {s: -3} : {s: 200, t, retry: diag.retry};
+} catch (e) { return {s: 0, e: String(e && e.name || e).slice(0, 40)}; } })()`;
 
 const num = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
 const cfgNum = (cfg, key, fallback) => {
@@ -126,7 +128,7 @@ export class TipsportCollector {
       detailTargets: DEFAULT_DETAIL_TARGETS,
     };
     const st = (d.load && d.load()) || {};
-    this.blockedUntil = Number(st.blockedUntil) || 0;
+    this.deniedUntil = Number(st.blockedUntil) || 0;
     // Explicitné 429 API_RATE_LIMIT_REACHED za poslednú hodinu (epochy prijatia); prežijú novú reláciu.
     this.rateLimits = Array.isArray(st.rate_limits) ? st.rate_limits.filter(Number.isFinite) : [];
     this.matches = new MatchBook();
@@ -136,6 +138,7 @@ export class TipsportCollector {
     this.busy = new Map();                        // kľúč úlohy -> {kind, startedAt} (in-flight dedup, žiadna druhá fronta)
     this.detailHistory = [];                      // posledné detailné voľby pre férové rezervy
     this.laneHistory = [];                        // posledné zvolené lane-y pre férové rezervy (discovery/backfill)
+    this.viewRepeats = 0;
     this.verifyViewTried = new Set();             // zápasy, pre ktoré už raz skúsil potvrdzujúci pohľad
     this.fails = new Map();                       // zápas -> chyby detailu za sebou; pauza medzi pokusmi rastie
     this.failAt = new Map();
@@ -152,7 +155,8 @@ export class TipsportCollector {
   }
   get rate() { return this.adaptive.current; }
   get cap() { return this.rate; }
-  blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, 'tipsport'); }
+  get blockedUntil() { return Math.max(this.deniedUntil, this.adaptive.backoff); }
+  blocked() { return this.adaptive.paused() || this.d.now() < this.deniedUntil || siteOff(this.d, 'tipsport'); }
   // Pozadie vlastnej stránky čerpá ten istý rozpočet: main.mjs ho volá z traffic flush.
   observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
 
@@ -178,7 +182,10 @@ export class TipsportCollector {
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, !!this.refreshPressure, retry);
     let r;
     try {
-      r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen)));
+      // Runtime.evaluate už prenáša objekt hodnotou; ďalšia JSON obálka by znova escapovala celé telo.
+      r = await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen));
+      if ((!Number.isInteger(r?.s) && r?.s !== 'redirect' && r?.s !== 'challenge') ||
+          (r.s === 200 && typeof r.t !== 'string')) throw Error('Neplatná odpoveď CDP');
     }
     catch (e) {
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
@@ -237,15 +244,15 @@ export class TipsportCollector {
       }
     }
     if (restrictedStatus(r.s) || r.s === 'redirect') {
-      this.blockedUntil = Math.max(this.blockedUntil, capturedAt + Math.max(1800, retry));
-      this.adaptive.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
+      this.deniedUntil = Math.max(this.deniedUntil, capturedAt + Math.max(1800, retry));
+      this.adaptive.restrict(startedAt, kind, Math.max(0.2, this.rate * 0.75), this.deniedUntil);
       // Ukladaj dôkaz vedľa zákazu, nie telo, query, proxy ani autorizačné hlavičky.
       this.d.save?.({last_denial: {received_at: capturedAt, operation,
         method: body ? 'POST' : 'GET', path: path.split('?')[0], status: r.s,
         retry_after_sec: r.retry ? retry : null,
         ...(r.http_status === undefined ? {} : {http_status: r.http_status, content_type: r.content_type,
           request_started_at: startedAt, ...(r.cf_ray ? {cf_ray: r.cf_ray} : {}), ...(r.error_code ? {error_code: r.error_code} : {})}), ...evidence}});
-      await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
+      await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.deniedUntil * 1000}});
       op.denied++;
       return {outcome: 'denied', startedAt, capturedAt, status: r.s};
     }
@@ -271,15 +278,24 @@ export class TipsportCollector {
 
   // Sken odpovede voči čakajúcim verify riadkom; vráti zoznamy na potvrdenie/zamietnutie.
   // startedAt = kedy odpoveď začala (request_started_at); riadok vyhodnotí len odpoveď začatá po registrácii.
-  scanVerify(data, kind, startedAt = null) {
+  scanVerify(source, kind, startedAt = null) {
     const out = {confirmed: [], negative: [], fixtures: new Set()};
     const pending = this.verifyReg.pendingFixtures();
     if (!pending.size) return out;
+    // Uchovaj všetky výskyty v rôznych záložkách: protichodné ceny nedávajú verdikt.
+    const byId = new Map();
+    if (kind === 'list') for (const m of source.matches) {
+      if (!pending.has(m.id)) continue;
+      if (!byId.has(m.id)) byId.set(m.id, []);
+      byId.get(m.id).push(m);
+    }
     for (const [fixtureId, rows] of pending) {
+      const evidence = kind === 'list' ? byId.get(fixtureId) : source;
+      if (!evidence || (kind === 'detail' && source.id !== fixtureId)) continue;
       const oppIds = [...new Set(rows.flatMap(r => r.selectionIds))];
       const eventIds = [...new Set(rows.flatMap(r => r.marketIds))];
       if (!oppIds.length && !eventIds.length) continue;
-      const scan = scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, this.d.now());
+      const scan = scanForConfirmation(evidence, kind, fixtureId, oppIds, eventIds, this.d.now());
       if (!scan.found) {
         // bez verdiktu by verify lane opakoval detail každým krokom až do lehoty brány
         if (scan.notPrematch) for (const row of rows) {
@@ -362,7 +378,7 @@ export class TipsportCollector {
       if (!set) pass.seenBySport.set(m.sportId, set = new Set());
       set.add(m.id);
     }
-    for (const [sid, s] of catalogueOf(r.data)) {
+    for (const [sid, s] of scan.sports) {
       pass.seenSports.add(sid);
       if (s.declaredTotal !== null) pass.declared.set(sid, Math.max(pass.declared.get(sid) || 0, s.declaredTotal));
     }
@@ -381,11 +397,11 @@ export class TipsportCollector {
       {op: 'v2/offer', type: null, id: null, page: pass.page, limit: 3000, continuation: isContinuation},
       body, r.data, r.startedAt, r.capturedAt);
     // verify scan (zoznam nie je autoritatívna absencia, ale pozitívna zhoda potvrdí)
-    const vs = this.scanVerify(r.data, 'list', r.startedAt);
+    const vs = this.scanVerify(scan, 'list', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
     if (!settled) await this.d.upload(makeItem());
     // katalóg a registry zápasov (čiastková stránka nikdy nekompletuje pass)
-    const ing = ingestList(r.data, r.capturedAt, this.matches, this.views, this.catalogue, {complete: false});
+    const ing = ingestList(scan, r.capturedAt, this.matches, this.views, this.catalogue, {complete: false});
     this.srlFiltered += ing.stats.srl;
     // rozhodnutie o pokračovaní passu
     if (repeated) {
@@ -509,11 +525,11 @@ export class TipsportCollector {
     const makeItem = () => this.item(TIPSPORT_ORIGIN + VIEW_PATH, 'view',
       {op: 'v3/offer', match_view: view, super_sport_ids: sportIds.map(Number)},
       body, r.data, r.startedAt, r.capturedAt);
-    const vs = this.scanVerify(r.data, 'list', r.startedAt);
+    const vs = this.scanVerify(scan, 'list', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
     if (!settled) await this.d.upload(makeItem());
     // zápasy z odpovede sú platné katalógové pozorovania (štart, url, počet tabuliek) – deklarácie nie
-    ingestList(r.data, r.capturedAt, this.matches, this.views, {sports: new Map()}, {complete: false});
+    ingestList(scan, r.capturedAt, this.matches, this.views, {sports: new Map()}, {complete: false});
     return r;
   }
 
@@ -561,10 +577,10 @@ export class TipsportCollector {
     op.open_cells += scan.cells.filter(c => c.open).length;
     const makeItem = () => this.item(TIPSPORT_ORIGIN + detailPath(id).split('?')[0], 'detail',
       {op: 'v3/matches', match_id: id}, null, r.data, r.startedAt, r.capturedAt);
-    const vs = this.scanVerify(r.data, 'detail', r.startedAt);
+    const vs = this.scanVerify(scan, 'detail', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
     if (!settled) await this.d.upload(makeItem());
-    ingestDetail(r.data, r.capturedAt, this.matches);
+    ingestDetail(scan, r.capturedAt, this.matches);
     return r;
   }
 
@@ -653,7 +669,24 @@ export class TipsportCollector {
         return await this.execute('detail:' + fid, () => this.runDetail(fid), {kind: 'verify', fixtureId: fid});
       }
       if ((lane === 'verify' || lane === 'view') && viewForVerify) { markVerifyView(); return await execView(viewForVerify); }
-      if (lane === 'view' && viewDue) return await execView(viewDue);
+      if (lane === 'view' && viewDue) {
+        // Vek pridáva skóre najviac 1, preto trvalý dopyt dokáže úplne vytlačiť staršie pohľady.
+        if (viewDue.verify.length || viewDue.unprobed || viewDue.measured) return await execView(viewDue);
+        this.viewRepeats++;
+        if (this.viewRepeats % 6 === 0) {
+          let oldest;
+          let cutoff = now - Math.max(30, this.cfgPlan.viewSec) * this.views.slowFactor;
+          for (const job of work.viewJobs) {
+            if (job.verify.length || !job.declared.size || !job.openCells) continue;
+            const v = this.views.get(job.view);
+            if (v.state !== 'active' || v.refreshAt > cutoff || this.busy.has('view:' + job.view)) continue;
+            oldest = job;
+            cutoff = v.refreshAt;
+          }
+          if (oldest) return await execView(oldest);
+        }
+        return await execView(viewDue);
+      }
       if (lane === 'detail') {
         if (detailPick) {
           this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far, fifo: !!detailPick.fifo});
@@ -769,6 +802,36 @@ export class TipsportCollector {
       }};
   }
 
+  // Gateway._bounded zahodí nad 16 384 znakov celý stav vrátane tempa. Python pridáva medzery
+  // za oddeľovačmi; rátame ich aj v reťazcoch a nechávame rezervu na zápis čísel a značku.
+  heartbeat() {
+    const state = this.state(), t = state.telemetry;
+    const size = value => JSON.stringify(value).replace(/[:,]/g, '$& ').length;
+    let excess = size(state) - (16384 - 64);
+    if (excess <= 0) return state;
+    t.truncated = {};
+    excess += 256;
+    const trim = (owner, key, label) => {
+      if (excess <= 0) return;
+      const rows = owner[key], keys = Object.keys(rows);
+      if (!keys.length) return;
+      // codes sú zdieľané so živými počítadlami; meníme iba odosielanú kópiu.
+      if (key === 'codes') owner[key] = {...rows};
+      const total = keys.length;
+      while (keys.length && excess > 0) {
+        const id = keys.pop();
+        excess -= size({[id]: rows[id]}) - 2;
+        delete owner[key][id];
+      }
+      t.truncated[label] = total - keys.length;
+    };
+    trim(t, 'views', 'views');
+    trim(t.coverage, 'sports', 'sports');
+    for (const [op, stats] of Object.entries(t.ops)) trim(stats, 'codes', `ops.${op}.codes`);
+    trim(state, 'codes', 'codes');
+    return state;
+  }
+
   async run(stopped) {
     // Férové klesanie: worker 0 hlási stav; každý worker len opakuje step(). Rebrík kariet/pád stránky
     // ukončí celý beh (wrongHost/pageFail), presne ako predtým.
@@ -779,7 +842,7 @@ export class TipsportCollector {
         if (this.wrongHost >= 3 || this.pageFail >= 8) { this.exit = 'page'; return; }
         if (report) {
           const n = this.d.now();
-          if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+          if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.heartbeat()}); } catch (_) {} }
         }
         if (this.blocked() || !(await this.step())) await this.d.sleep(500);
       }

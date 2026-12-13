@@ -1,8 +1,9 @@
 """Zrkadlo prijatých dávok jednej stávkovky: z po sebe idúcich stavov zápasu odvodí kanál zmien, pohyby kurzov,
 nové a odstránené trhy.
 
-Kontrakt `surebet-odds/1` je stavový (delta nesie celý zmenený zápas), preto sa tu porovnáva starý a nový
-stav. Medziľahlé tiky medzi dvoma stiahnutiami sa zlejú do jednej zmeny – inšpektor nevidí viac, než
+Porovnávame validované stavy zo store, aj keď delta nesie iba potvrdenia jednotlivých trhov.
+Pri nezmenenej ponuke otvoreného zápasu počítame potvrdené výbery bez stavby indexu výberov.
+Medziľahlé tiky medzi dvoma stiahnutiami sa zlejú do jednej zmeny – inšpektor nevidí viac, než
 koľko zberač exportuje. Každý záznam sa serializuje raz: ide do pamäťového okna RECENT_MAX (rýchle SSE)
 a do trvalej histórie stávkovky (history.History). Odstránené trhy a zápasy drží GONE_SEC (max. GONE_MAX
 trhov na zápas).
@@ -352,11 +353,10 @@ class Tracker:
             return
         unchanged = confirmed = 0
         complete_refresh = complete and new.status == OPEN
+        # Po validácii v store sú ID jedinečné. Po pop ostanú iba odstránené položky.
         om = {m.id: m for m in old.markets}
-        seen = set()
         for m in new.markets:
-            seen.add(m.id)
-            o = om.get(m.id)
+            o = om.pop(m.id, None)
             advancing = (q is not None and new.status == OPEN and m.status == OPEN and
                          0 < market_time(new, m) <= t + CLOCK_AHEAD_SEC and
                          (tr.quality_complete if o is None else market_time(new, m) > market_time(old, o)))
@@ -369,7 +369,11 @@ class Tracker:
                     confirmed += sum(s.offered for s in m.selections)
                 emit("market_new", m, msg=f"{len(m.selections)} výberov")
                 continue
-            if o is m or o == m:
+            # Nový čas potvrdenia nie je zmena ponuky. Pri znovuotvorení zápasu
+            # ponechaj pôvodné rozlíšenie úplnej zhody trhu a zmeneného trhu.
+            if o is m or (o == m if old.status != OPEN else
+                          o.status == m.status and o.type_id == m.type_id and o.name == m.name and
+                          o.semantics == m.semantics and o.selections == m.selections):
                 if advancing:
                     n = sum(s.offered for s in m.selections)
                     confirmed += n
@@ -399,15 +403,14 @@ class Tracker:
             unchanged += u
             confirmed += c
         for mid, o in om.items():
-            if mid not in seen:
-                tr.gone[mid] = (o, t)
-                tr.mseen.pop(mid, None)
-                tr.mstat.pop(mid, None)
-                for selection in o.selections:
-                    key = (mid, selection.id)
-                    tr.moves.pop(key, None)
-                    tr.sseen.pop(key, None)
-                emit("market_removed", o, msg=f"{len(o.selections)} výberov")
+            tr.gone[mid] = (o, t)
+            tr.mseen.pop(mid, None)
+            tr.mstat.pop(mid, None)
+            for selection in o.selections:
+                key = (mid, selection.id)
+                tr.moves.pop(key, None)
+                tr.sseen.pop(key, None)
+            emit("market_removed", o, msg=f"{len(o.selections)} výberov")
         while len(tr.gone) > GONE_MAX:
             tr.gone.pop(next(iter(tr.gone)))
         if q is not None:
@@ -420,10 +423,8 @@ class Tracker:
     def _diff_selections(tr: Track, o: Market, m: Market, t: float, emit, advancing: bool) -> tuple[int, int, int]:
         unchanged = confirmed = price = 0
         os_ = {s.id: s for s in o.selections}
-        seen = set()
         for s in m.selections:
-            seen.add(s.id)
-            p = os_.get(s.id)
+            p = os_.pop(s.id, None)
             k = (m.id, s.id)
             if advancing and s.offered and (p is not None or tr.quality_complete):
                 confirmed += 1
@@ -454,11 +455,10 @@ class Tracker:
                     tr.moves.pop(k, None)
                     emit("price_withdrawn", m, s, o=p.price)
         for sid, p in os_.items():
-            if sid not in seen:
-                tr.sgone[(m.id, sid)] = (p, t)
-                tr.moves.pop((m.id, sid), None)
-                tr.sseen.pop((m.id, sid), None)
-                emit("sel_removed", m, p, o=p.price)
+            tr.sgone[(m.id, sid)] = (p, t)
+            tr.moves.pop((m.id, sid), None)
+            tr.sseen.pop((m.id, sid), None)
+            emit("sel_removed", m, p, o=p.price)
         while len(tr.sgone) > GONE_MAX:
             tr.sgone.pop(next(iter(tr.sgone)))
         return unchanged, confirmed, price

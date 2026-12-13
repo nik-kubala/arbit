@@ -2,7 +2,7 @@
 význam len tam, kde je doložený legacy tabuľkou (NEOVERENÉ u stávkovky).
 
 Vstup = natívny wire tvar zberača `tools/bet365-cdp/stake.mjs` (`native=true`): sledované GraphQL
-objekty zápasu `{id, slug, name, status, data{__typename,startTime,isOutright,teams,competitors},
+objekty zápasu `{id, slug, name, status, provider, extId, data{__typename,startTime,isOutright,teams,competitors},
 group:[{name, templates:[{extId,name,markets:[{extId,status,specifiers,outcomes:[{extId,name,odds,active}]}]}]}]}`.
 Identita je bezstratová natívna: zápas = natívne `id` (naživo opaque UUID, pozorované 7. 12. 2026;
 slug je len referencia, obsahuje kickoff ms a mení sa pri preložení), súťaž = natívne `tournament.id`
@@ -386,6 +386,18 @@ def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, An
     return tuple(out)
 
 
+def betradar_id(sport: str, row: Mapping[str, Any]) -> str | None:
+    """Pozorovaná kotva aj pri pozastavení; na pozitívnu identitu treba navyše aktívne strany."""
+    data, ref = row.get("data"), row.get("extId")
+    if (sport not in ("soccer", "basketball")
+            or row.get("provider") != "betradar" or not isinstance(ref, str)
+            or not re.fullmatch(r"sr:match:[1-9][0-9]*", ref)
+            or not isinstance(data, Mapping) or data.get("__typename") != "SportFixtureDataMatch"
+            or data.get("isOutright") is not False):
+        return None
+    return ref.removeprefix("sr:match:")
+
+
 def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *,
                    tournament: Mapping[str, Any] | None, confirmed_at: float, max_age: float,
                    transport: str) -> Fixture:
@@ -453,6 +465,9 @@ def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *
     if esport_game:
         extra["esport_game"] = esport_game
     refs = {"stake-slug": slug} if slug else {}
+    if (fx_raw.get("status") == "active" and orientation == "qualifier" and len(teams) == 2
+            and (ref := betradar_id(sport, fx_raw))):
+        refs["stake-betradar"] = ref
     return Fixture(id=fid, name=str(fx_raw.get("name") or f"{home} - {away}"), sport_raw=sport,
                    confirmed_at=confirmed_at, max_age=max_age, sport=scanner, competition=competition,
                    competition_id=str(tour_id) if tour_id is not None else None,

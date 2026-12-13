@@ -1,5 +1,17 @@
 # Technické zdieľané kontrakty (`SHARED_CONTRACTS.md`)
 
+## PREMATCH – výpočet a história R5
+
+V druhom behu Scannera s `exclude=SILENT_BOOKS` sa využíva iba `confirmed`. Preto sa tu nepočítajú provizórne skupiny ani diagnostika `stale`. Vlastná kontrola platnosti a veku každej ceny v hľadaní zostáva aktívna, vrátane overenia po zmene ceny počas skenu. Prvý beh počíta celú diagnostiku.
+
+Inspector pri nezmenenom otvorenom trhu počíta potvrdenia bez druhej mapy výberov. Skratka platí len po validácii jedinečných ID a zhode stavu a výberov. Zmeny, pozastavenie a návrat trhu naďalej posudzuje história osobitne.
+
+## PREMATCH – prenos zmien R5
+
+`GET /odds/v1/changes` zachováva JSON aj pôvodný NDJSON. Pri `Accept: application/vnd.surebet.odds-stream+ndjson` môže čítač pridať `X-Odds-Vector: scanner:-` alebo `inspector:-`. Producent podporujúci vektory odpovie typom `application/vnd.surebet.market-vector-v1+ndjson` a hlavičkou `X-Odds-Vector: základ:nový_token`. Token z poslednej úplnej odpovede nahradí v ďalšej požiadavke `-` len pre tú istú adresu, zdroj, epochu a kurzor.
+
+Základ je posledný prenesený zápis zápasu v poradí na drôte, **nie** stav po validácii v OddsStore. Potvrdenia ho nemenia. Zoznam trhov je úplný: každý prvok je celý trh alebo `[index_v_základe, observed_at, confirmed_at, transport]`. Pri zmene iných polí vrátane vnorených `extra` ide celý trh. Vymazanie ruší základ zápasu, snímka všetky základy zdroja. Pri nezhode tokenu producent posiela celé zmenené zápasy, pri medzere kurzora zostáva autoritatívna snímka. Bez koncového `null` sa dávka neprijme. História, validácia, TTL a kontinuita sa počítajú až po rekonštrukcii. Tracker pri samotnom potvrdení otvoreného trhu bez zmeny výberov nebuduje pomocné indexy, naďalej však započíta skutočné potvrdenia.
+
 **Verzia dokumentu:** 1.2 — aktualizované po dokončení **Vlny 2A (Shared Core Integration)** (2026-12-05)  
 **Účel:** Záväzná technická špecifikácia zdieľaných rozhraní pre integrovaný základ (`Shared Core`, `Matching & Arbitrage`, `Fortuna`, `Nike`, `Tipos`).  
 **Testovaný základ repozitára (po Vlne 2A):**
@@ -84,6 +96,10 @@ Jednotný dátový a životný kontrakt pre vstup všetkých stávkoviek do `Odd
 
 ### 7. Požiadavky na kompatibilitu
 - 100 % spätnokompatibilné so všetkými existujúcimi adaptérmi a `surebet-odds/1` serializáciou (všetky nové kľúče sú voliteľné v `extra`).
+- `GET /odds/v1/changes` s `Accept: application/vnd.surebet.odds-stream+ndjson` môže pri dávke so zápasmi poslať hlavičku, jeden celý zápas na riadok a záverečné `null`. Bez ukončenia nie je dávka platná. Bežný JSON aj dávka bez zápasov zostávajú v pôvodnom tvare.
+- Iba v tomto prúde sa môžu vynechať predvolené hodnoty. Pre `Selection` aj `Market` sú to `status="open"` a prázdne `extra={}`, ďalej `Selection.role=null` a `Market.type_id`, `semantics`, `note`, `source_ts`, `confirmed_at`, `max_age` s hodnotou `null`. Pre `Semantics` vrátane častí kombinácie ide o `period="match"`, `scope="regulation"` a `unit`, `line`, `side` s hodnotou `null`.
+- Čitateľ doplní predvolené hodnoty kontraktu aj pri kombinácii starého a nového procesu. Chýbajúci čas alebo TTL trhu teda naďalej znamená prevzatie zo zápasu, nie nové potvrdenie. `price` sa posiela aj pri `null`; pozastavenia, uzavretia, neprázdne `extra` a vlastné časy trhu zostávajú explicitné.
+- Pri čítaní môžu `Market.extra` a `Selection.extra` v jednom zápase zdieľať rovnaké krátke reťazce (do 96 znakov, pomocný slovník najviac 4 096 hodnôt). Po naplnení limitu zostávajú ďalšie údaje bez tejto optimalizácie. Slovník zaniká po načítaní zápasu; nejde o cache kurzov ani potvrdení.
 - Každý proces (`Gateway`, `Scanner`, `Inspector`) musí používať tú istú verziu `OddsStore` s opravou `6776d71`.
 
 ### 8. Vlastník implementácie
@@ -183,6 +199,9 @@ Jednosmerný, ohraničený, verzionovaný signál z Matching vrstvy do zberačov
 ### 2. Producent a konzument
 - **Producent:** Matching & Arbitrage (v Inspectore `surebet/inspector/arb.py` alebo v Scanneri `surebet/main.py` — jedna autoritatívna rola podľa konfigurácie; v prvej fáze Inspector, ktorý už beží nepretržite a drží všetky zdroje).
 - **Konzumenti:** Natívne adaptéry cez `GET <overlap_url>` alebo lokálny atomický súbor (`surebet/ingestion/overlap.py` `[NOVÉ]`); CDP Gateway (`surebet/cdp_gateway/gateway.py` číta ten istý signál a premieta priority do `/api/ingest-wanted` pre JS kolektory).
+- **Dôkaz identity:** MonacoBetSK PREMATCH môže použiť spoločné ID Sportradar iba pri kladnom celočíselnom `brMatchId` a zhodnom `sourceId=BR_<id>`. Rozhodujú aj ostatné kontroly resolvera. Lokálny slug ani UUID Stake nie sú spoločné ID. Identita udalosti sama nepotvrdzuje zhodné vyhodnotenie trhu.
+- **Fortuna:** Počas kola kontroluje nový signál každých 10 s. Prehľad má najviac 200 ID, PREMATCH ponúka Brotli s podporovaným dekodérom, inak gzip. Rýchle obnovy (detail od 5 s, prehľad od 7 s) vyžadujú úspešnosťou doloženú kapacitu na 2,5 kola za TTL podľa posledných 120 s. Pre pozadie ostáva kapacita na 1,5 kola za TTL. Aktívne detaily majú limit aj za 5 s. Pri zostávajúcich 35 s do termínu bežného detailu sa bonusy zastavia; pozadie a prehľad po 404 nemajú tento termín. Pokus spotrebuje rezervu aj pri chybe; potvrdí sa len prijatý trh.
+- **Vzdialení čitatelia:** Pri pôvodnom prahu 700 používa Inspector s `--only-export` prah 150 000 a Scanner s `INGEST_REQUIRE_REMOTE=1` a zapnutým `GC_FULL_SEC` prah 500 000 pre mladú generáciu. Krátkodobé objekty veľkých dávok tak môžu zaniknúť pred zberom. Scanner ponecháva ručný úplný zber. Inspector má iba automatický zber, preto používa nižší prah. Sledovať RSS aj medzi úplnými zbermi: cykly sa môžu uvoľniť neskôr. Prahy ochrany hostiteľa sa nemenia.
 
 ### 3. Rozhranie a dátová schéma `[NOVÉ]`
 - **Transport:** Atomicky zapisovaný JSON súbor (`/var/lib/surebet-server/identity/overlap_priority.json`, alebo loopback `GET http://127.0.0.1:8790/api/overlap/v1` s `If-None-Match` / `version`). Žiadny nový server ani broker.
@@ -477,10 +496,9 @@ Jednotný behaviorálny kontrakt pre Python (`surebet/ingestion/transport/rate.p
 Päťstupňové oddelenie autorizácie, konfigurácie a naučeného stavu (`surebet/source_budgets.json` + `surebet/bookmaker_config.py` + `surebet/ingestion/transport/rate.py` + `tools/bet365-cdp/bookmaker-config.mjs`):
 1. **Autorizácia zdroja (`source_budgets.json`):**
    - **Fortuna (`fortuna`) a Niké (`nike`):** `authorization_kind = "operator_attested_unrestricted"` (`authorized_budget_rps = null` — operátor potvrdil e-mailovú autorizáciu bez objemového limitu; v kóde aj dokumentácii je to zaznamenané ako *operátorom atestovaná autorizácia*, nie nezávisle overený e-mailový dôkaz).
-   - **Tipos (`tipos`):** `authorization_kind = "offline_bulk_restricted"`, `authorized_budget_rps = 1.0`, `active_restriction = "ACCESS-STOP"` (302 → `offline.etipos.sk`). Ostáva striktne offline.
-   - **Zvyšné zdroje (SynotTip, Tipsport, Chance, Stake, DOXXbet, Bet365):** zachované nezmenené v `source_budgets.json` pre neskoršiu iteráciu.
-2. **Operátorský cieľový strop (`operator_desired_max_rps` z `bookmakers.json`):** Fortuna `20.0`, Niké `20.0`, Tipos `2.0` (samostatne odôvodnený strop pre veľké bulk odpovede).
-3. **Technický strop (`technical_max_rps` v `source_budgets.json`):** Fortuna `20.0`, Niké `20.0`, Tipos `2.0`. Efektívny strop: `effective_ceiling_rps = min(authorized_budget_rps or inf, operator_desired_max_rps, technical_max_rps)`.
+   - Rozpočet určuje záznam každého zdroja v `source_budgets.json`. Aktuálna blokácia zdroja má vždy prednosť. Chýbajúci číselný limit autorizácie neruší ostatné stropy.
+2. **Operátorský strop:** `desired_max_rps` centrálnej konfigurácie nie je vynútené tempo.
+3. **Technický strop (`technical_max_rps`):** Fortuna a Niké 20, Tipos, SYNOTtip, Stake a Tipsport 10, MonacoBet 1 požiadavka/s. Platí najnižší z dostupných stropov vrátane operátorského a autorizačného.
 4. **Naučené adaptívne tempo (`AdaptiveRate.current` v `rate_state.json`):** regulátor sám hľadá udržateľný pracovný bod a nikdy nevynucuje okamžitý beh na 20 req/s (štartuje na `initial_rps`, zachováva pacing, backoff, `Retry-After`, `ACCESS-STOP` a host safety).
 5. **Skutočne namerané tempo (`observed_rps` v telemetrii):** merané v oknách `AdaptiveRate.stats()`.
 - **Upozornenie pre Vlnu 0 a Vlnu 1:** Žiadne vyššie tempo sa **neaktivuje** v produkcii ani v živých testoch; aktívne obmedzenia prístupu (napr. Tipos `ACCESS-STOP`, Tipsport 429, Chance 403) majú vždy absolútnu prednosť pred autorizáciou.
@@ -490,6 +508,8 @@ Päťstupňové oddelenie autorizácie, konfigurácie a naučeného stavu (`sure
 - **Jediný limiter v `PoliteHTTP`:** Odstrániť paralelné zdvojovanie starého `RateLimiter` + `PoliteHTTP.adaptive` vedľa `AdaptiveRate`. `PoliteHTTP` deleguje všetko tempo aj backoff na `AdaptiveRate`.
 - **Rast:** Okno `window_sec` (900 s), ≥ 20 vzoriek, `success >= 0.98`, `utilization >= 0.80`, `pressure_ratio >= 0.50` v 2 po sebe nasledujúcich oknách → krok `min(effective_ceiling_rps, current * 1.15, current + 0.5)`. Bez autorizovaného priestoru nad `initial_rps` tempo nikdy nerastie.
 - **Brzda:** `streak >= 3` transient chýb alebo `transient_ratio >= 0.05` alebo `p95 > max(baseline * 1.8, baseline + 150 ms)` → `current = max(floor_rps, current * 0.75)`, exponenciálny backoff `min(300, 5 * 2^(strikes - 1))` (max 8 strikes).
+- **Učenie na minime:** Pri pomalom okne so 100 % úspešnosťou a `p95_ms * current_rps <= 1000` aktualizuje CDP a natívny Tipos PREMATCH referenciu `0,8 × baseline + 0,2 × p95`. V tomto okne tempo nerastie. CDP dokončí bežnú pauzu a nasledujúce okno počíta až od jej konca; Tipos pri tejto latencii zachováva pôvodné tempo bez pauzy. Chyby, odmietnutie a `Retry-After` majú prednosť.
+- **Meranie:** Latencia požiadavky používa presný p50/p95 z aktuálneho okna (poradie `ceil(p × počet vzoriek)`, od 1). Histogram ostáva iba pre čakanie vo fronte. Pauza sa nepočíta do využitia. Predĺženie pauzy transportom zachová počet chýb aj merania. Na minime Tipos PREMATCH pri p95 nad intervalom požiadaviek brzdí aj bez predchádzajúcej referencie.
 - **`Retry-After`:** Hlavička (sekundy aj HTTP-date) má vždy prednosť pred lokálnym backoffom.
 - **Browser background traffic:** JS `traffic.mjs` (CDP `Network.requestWillBeSent`) účtuje aj požiadavky vygenerované samotnou stránkou proti tej istej doméne do metriky `background_rps`; ak `background_rps > 0.2 * effective_ceiling_rps`, `AdaptiveRate` zníži dostupnú kvótu pre aktívny zber (`effective_collector_rps = max(floor_rps, effective_ceiling_rps - background_rps)`).
 

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
+import {runInNewContext} from 'node:vm';
 import {NikeCollector, trimNike, listPath, listMultiPath, detailPath, days, fetchExpression, menuSlugs, cataloguePath, PAGE_LIMIT,
   MAX_PAGES, MENUS, PRE_MAX_AGE, UNIFIED_MAX_AGE, NIKE_ORIGIN} from './nike.mjs';
 
@@ -38,6 +39,83 @@ const page = (n, more, order) => ({hasMoreBets: more, maxBoxOrder: order, extra:
   sportEvents: Array.from({length: n}, (_, i) => ({sportEventId: 's' + i, participants: ['A', 'B'], expiration: 1, isLive: false, sportId: 1, tournamentName: 'L', junk: 1})),
   markets: [{marketId: 1, name: 'Zápas', z: 1}, {marketId: 2, name: 'Presný výsledok'}],
   bets: [{betId: 'b1', marketId: 1, sportEventId: 's0', header: [], selectionGrid: [], junk: 1}, {betId: 'b2', marketId: 2, sportEventId: 's0'}]});
+
+// CDP vracia hodnotu priamo. Aj netypické znaky a neznáme polia musia dôjsť až do uploadu.
+{
+  const raw = {...FIX.details[0], note: '"\\\nŽ'};
+  const w = world(() => null);
+  const c = new NikeCollector({...w.d, networkPaced: true, cfg: {collect_all: true},
+    evalAsync: expr => runInNewContext(expr, {location: {hostname: 'www.nike.sk'}, AbortSignal,
+      fetch: async () => new Response(JSON.stringify(raw))})});
+  await c.detail('full');
+  assert.deepEqual(w.sent[0]?.data, raw, 'CDP zachová celý obsah detailu');
+}
+
+// Veľký detail musí prejsť aj cez komprimovaný kanál vrátane neznámych polí.
+{
+  const raw = {...FIX.details[0], note: 'Ž😀"\\'.repeat(10000)};
+  const w = world(() => null);
+  let bytes;
+  const c = new NikeCollector({...w.d, networkPaced: true, cfg: {collect_all: true},
+    evalAsync: async expr => {
+      const payload = await runInNewContext(expr, {location: {hostname: 'www.nike.sk'},
+        AbortSignal, Response, CompressionStream, Blob, btoa,
+        fetch: async () => new Response(JSON.stringify(raw))});
+      bytes = JSON.stringify(payload).length;
+      return payload;
+    }});
+  await c.detail('long');
+  assert.deepEqual(w.sent[0]?.data, raw, 'kompresia nesmie zmeniť text ani odstrániť polia');
+  assert.ok(bytes < JSON.stringify(raw).length / 2);
+}
+
+// Extra detail patrí až za všetky splatné vrátane pozadia. Zastaraný alebo fuzzy signál nestačí.
+{
+  const w = world(() => null);
+  const c = new NikeCollector(w.d);
+  const row = (id, age, keys = 1) => [id, 0, 1, w.t + 1200, 0, w.t - age, 0, 0, keys];
+  const entry = {bookmaker_count: 2, compatible_market_families: 1, identity_provenance: 'verified_anchor'};
+  const snap = {fixtures: {a: entry, fuzzy: {...entry, identity_provenance: 'diagnostic_high'}}};
+  w.plan.overlap = {nike: snap};
+  w.plan.detail = {nike: [row('a', 8), row('fuzzy', 12), row('bg', 250, 0)]};
+  assert.equal(c.nextPriority(c.rows(), w.t)[0].id, 'bg');
+  const tried = new Set(['bg']);
+  assert.equal(c.nextPriority(c.rows(), w.t, tried)?.[0].id, 'a');
+  snap.stale = true;
+  assert.equal(c.nextPriority(c.rows(), w.t, tried), null);
+  snap.stale = false;
+  entry.compatible_market_families = 0;
+  assert.equal(c.nextPriority(c.rows(), w.t, tried), null);
+}
+
+// Pri plnej dávke drží tempo sieťový permit. Prázdne kolo musí naopak uspať slučku.
+{
+  const w = world((_, w) => { w.t += 0.1; return page(1, false, 1); });
+  const c = new NikeCollector({...w.d, networkPaced: true});
+  c.listAt = w.t;
+  w.plan.detail = {nike: Array.from({length: c.batch + 1}, (_, i) =>
+    [`due${i}`, 0, 1, w.t + 3600, 5, w.t - 400, 0, 0, 5])};
+  await c.run(() => c.stat.rounds >= 3);
+  assert.equal(w.calls.length, c.batch + 1);
+  assert.ok(w.calls[c.batch].t - w.calls[c.batch - 1].t < 0.2, 'splatný detail nečaká jednu sekundu navyše');
+  assert.ok(w.t - w.calls.at(-1).t >= 2, 'neúplná a prázdna dávka zachovajú spánok');
+}
+
+{
+  const w = world(() => null, {cfg: {freshness_mode: 'unified_300s'}});
+  const c = new NikeCollector(w.d);
+  const row = (id, age, keys) => [id, 0, 1, w.t + 90000, 0, w.t - age, 0, 0, keys];
+  w.plan.detail = {nike: [row('thin', 140, 1), row('rich', 130, 45), row('fresh', 20, 60)]};
+  c.turn = 2;
+  assert.equal(c.nextPriority(c.rows(), w.t)[0].id, 'rich', 'počet použiteľných kľúčov rozhoduje aj pred expiráciou');
+  w.plan.detail = {nike: [row('thin', 270, 1), row('rich', 125, 45)]};
+  assert.equal(c.nextPriority(c.rows(), w.t)[0].id, 'thin', 'starý detail dobehne bohatý ešte pred TTL');
+  c.turn = 0;
+  w.plan.detail = {nike: [row('old', 190, 1), row('rich', 135, 45)]};
+  const [picked, lane] = c.nextPriority(c.rows(), w.t);
+  assert.equal(picked.id, 'old');
+  assert.equal(lane, 'fair');
+}
 
 // orezanie: len sledované trhy a polia
 let t = trimNike(page(2, true, 7));

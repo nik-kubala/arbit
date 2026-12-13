@@ -11,6 +11,7 @@ Návod: docs/unified-odds-dashboard.md, docs/odds-inspector.md.
 from __future__ import annotations
 
 import argparse
+import gc
 import logging
 import os
 import shutil
@@ -269,6 +270,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         ap.error(f"--operator-origin: {e}")
     if a.only_export:
+        if gc.get_threshold()[0] == 700:
+            # Zriediť prechody pri dekódovaní dávok, všetky generácie ostávajú automatické.
+            gc.set_threshold(150_000, *gc.get_threshold()[1:])
         endpoints = [Endpoint(u.rstrip("/"), "--export", config.INGEST_REMOTE_TOKEN) for u in dict.fromkeys(a.export)]
         enabled = enabled_from_config(central_only=True)
     else:

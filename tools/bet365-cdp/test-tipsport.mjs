@@ -14,7 +14,7 @@ let saved = {};
 const d = {now: () => at, sleep: async ms => { at += ms / 1000; }, plan: () => ({disabled: []}),
   off: () => false, load: () => saved, save: patch => Object.assign(saved, patch), cfg: {},
   bookConfig: {effective_ceiling_rps: 10, initial_rps: .5, workers: 1},
-  evalAsync: async () => { attempts++; return JSON.stringify({s: 429, retry: '3600'}); },
+  evalAsync: async () => { attempts++; return {s: 429, retry: '3600'}; },
   upload: async item => markers.push(item)};
 const col = new TipsportCollector(d);
 await col.runDiscovery();
@@ -37,7 +37,7 @@ console.log('Tipsport: vrstvy zdieľajú zákaz aj rozpočet.');
   const d2 = {now: () => at2, sleep: async ms => { at2 += ms / 1000; }, plan: () => ({disabled: []}),
     off: () => false, load: () => saved2, save: patch => Object.assign(saved2, patch), cfg: {},
     bookConfig: {effective_ceiling_rps: 10, initial_rps: .5, workers: 1},
-    evalAsync: async () => JSON.stringify({s: 'redirect'}),
+    evalAsync: async () => ({s: 'redirect'}),
     upload: async item => markers2.push(item)};
   const col2 = new TipsportCollector(d2);
   const r = await col2.runDiscovery();
@@ -56,7 +56,7 @@ console.log('Tipsport: vrstvy zdieľajú zákaz aj rozpočet.');
   const inPage = async (status, headers, body) => {
     globalThis.location = {origin: TIPSPORT_ORIGIN, hostname: 'www.tipsport.sk'};
     globalThis.fetch = async () => new Response(body, {status, headers});
-    try { return JSON.parse(await (0, eval)(fetchExpression('/rest/offer/v2/offer?limit=3000', {limit: 1}))); }
+    try { return await (0, eval)(fetchExpression('/rest/offer/v2/offer?limit=3000', {limit: 1})); }
     finally { globalThis.fetch = real.fetch; globalThis.location = real.location; }
   };
   const json = {'Content-Type': 'application/json;charset=UTF-8'};
@@ -91,10 +91,26 @@ function world(reply) {
   w.d = {now: () => w.at, sleep: async ms => { w.at += ms / 1000; }, plan: () => ({disabled: []}),
     off: () => false, load: () => w.saved, save: p => Object.assign(w.saved, p), cfg: {}, networkPaced: true,
     bookConfig: {effective_ceiling_rps: 10, initial_rps: 1, workers: 1},
-    evalAsync: async () => { w.sent++; return JSON.stringify(await reply()); },
+    evalAsync: async () => { w.sent++; return reply(); },
     upload: async item => w.markers.push(item)};
   w.blocks = () => w.markers.filter(m => m.url.endsWith('/__surebet_blocked'));
   return w;
+}
+// CDP vráti hodnotu priamo. Ani chybný výsledok Runtime.evaluate nesmie potvrdiť dáta.
+for (const reply of [() => { throw Error('child exception'); }, () => null, () => undefined,
+  () => 'bad', () => ({}), () => ({s: 200, t: v2page()}), () => ({s: '200', t: '{}'})]) {
+  const w = world(reply);
+  const c = new TipsportCollector(w.d);
+  assert.equal((await c.runDiscovery()).outcome, 'transport');
+  assert.equal(c.stat.ok, 0);
+  assert.deepEqual(w.markers, []);
+}
+for (const [t, outcome] of [['{', 'invalid'], ['<html>challenge</html>', 'denied']]) {
+  const w = world(() => ({s: 200, t}));
+  const c = new TipsportCollector(w.d);
+  assert.equal((await c.runDiscovery()).outcome, outcome);
+  assert.equal(c.stat.ok, 0);
+  assert.equal(w.blocks().length, outcome === 'denied' ? 1 : 0);
 }
 {
   const replies = [OK(), EXPIRED];

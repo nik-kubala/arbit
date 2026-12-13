@@ -37,9 +37,9 @@ function world(handler, extra = {}) {
       const body = b ? JSON.parse(JSON.parse(b[1])) : null;
       w.calls.push({path, body, t: w.t});
       const r = w.handler(path, body, w);
-      if (typeof r === 'number') return JSON.stringify({s: r});
-      if (!r) return JSON.stringify({s: 503});
-      return JSON.stringify({s: 200, t: JSON.stringify(r)});
+      if (typeof r === 'number') return {s: r};
+      if (!r) return {s: 503};
+      return {s: 200, t: JSON.stringify(r)};
     }};
   return w;
 }
@@ -59,6 +59,23 @@ function world(handler, extra = {}) {
   assert.equal(none.hardRps, 0, 'bez bookConfig sa zber nespustí (žiadny 1/s fallback)');
   assert.ok(none.blocked());
   assert.equal(new TipsportCollector(world(() => 404, {bookConfig: {effective_ceiling_rps: 2, workers: 9}}).d).workers, 4, 'workeri ohraničení');
+}
+
+{
+  const w = world(() => 503);
+  const saved = {blockedUntil: w.t + 30, adaptive_rate: {backoff: w.t + 300}};
+  w.d.load = () => saved;
+  const c = new TipsportCollector(w.d);
+  assert.equal(c.state().blocked_for, 300, 'odpočet zahŕňa dlhšiu adaptívnu pauzu');
+  w.t += 299;
+  await c.step();
+  assert.equal(w.calls.length, 0);
+  assert.equal(c.blockedUntil - w.t, 1);
+  w.t++;
+  assert.equal(c.blocked(), false);
+  assert.equal(c.state().blocked_for, 0);
+  saved.blockedUntil = w.t + 1800;
+  assert.equal(new TipsportCollector(w.d).state().blocked_for, 1800, 'kratšia pauza neskráti zákaz');
 }
 
 // --- 2. úplnosť discovery: stránka vyčerpaná ≠ globálne úplný pass ---
@@ -282,6 +299,35 @@ const verifyRows = now => ({by_site: {tipsport: [{request_id: 'r1', fixture_id: 
   const work = planNext({now, matches: new MatchBook(), views: vb, discovery: {complete: true, finishedAt: now}, plan: planS, cfg: {}});
   assert.equal(work.viewJobs[0].view, 'B', 'meraný použiteľný výnos poráža vysoký surový natívny výnos');
   assert.ok(work.viewJobs[0].score > work.viewJobs[1].score);
+}
+
+// Slabý meraný výnos (0,6) neporazí hot dopyt (4), ale nesmie vylúčiť najstarší pohľad z rezervy.
+for (const oldest of ['older', 'lowMeasured']) {
+  const w = world(() => listPage([]));
+  w.t = w.plan.at = 4000;
+  w.plan.hot.tipsport = ['101'];
+  const c = new TipsportCollector(w.d);
+  c.discovery.complete = true; c.discovery.finishedAt = w.t;
+  const seed = (name, at) => {
+    c.views.declare(name, [20], at);
+    return c.views.finish(name, 'ok', at, {rows: 40, cells: 120, openCells: 120});
+  };
+  for (let i = 0; i < 6; i++) seed('hot' + i, 3700).coveredMatches.add('101');
+  seed('old', 1500);
+  seed(oldest, 1200);
+  seed('busy', 800);
+  c.busy.set('view:busy', {kind: 'view'});
+  seed('failed', 500);
+  c.views.finish('failed', 'unavailable', 600);
+  for (let i = 0; i < 5; i++) await c.step();
+  c.views.declare('new', [20], w.t);
+  await c.step();
+  seed('measured', 3700);
+  w.plan.scheduling = {tipsport: {views: {measured: [80, 10, 0], lowMeasured: [1, 0, 0]}}};
+  await c.step();
+  await c.step();
+  assert.deepEqual(w.calls.map(r => r.body.matchViewFilters[0].matchView),
+    ['hot0', 'hot1', 'hot2', 'hot3', 'hot4', 'new', 'measured', oldest]);
 }
 
 // --- 9. zdieľaný multiplier: skracuje cieľ detailu a váži reálne pokrytie pohľadu ---

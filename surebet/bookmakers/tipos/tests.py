@@ -158,7 +158,7 @@ class FakeClient:
         return copy.deepcopy({"EventTree": _tree(page), "AvailableGames": available,
                               "UnpaginatedEventCount": self.declared.get(category, len(rows))}), self.clock()
 
-    def event(self, event_id):
+    def event(self, event_id, *, retry_session=True):
         self._check("event", event_id)
         if event_id in self.details:
             return copy.deepcopy(self.details[event_id]), self.clock()
@@ -978,8 +978,131 @@ def test_paging_and_new_market_types():
     client.calls.clear()
     adapter.cycle()
     pages = [c for c in client.calls if c[0] == "events"]
-    assert [c[4] for c in pages] == [0, 7, 14, 0, 7, 14] and pages[3][2] == known + 1, pages
+    assert [c[4] for c in pages] == [0, 0, 7, 14] and pages[1][2] == known + 1, pages
     assert len(adapter.collect()) == 1                                       # LIVE vypnuté = jedna dávka
+
+
+def test_shrinking_page_count_stops_without_removal():
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, page=7, live_sec=0)
+    adapter.cycle()
+    adapter.collect()
+    events = client.events
+
+    def shrinking(category, games, top, skip):
+        if skip == 14:
+            client.rows[category].pop()
+        return events(category, games, top, skip)
+
+    client.calls.clear()
+    client.events = shrinking
+    clock.t += 60
+    adapter.cycle()
+    batch = adapter.collect()[0]
+    assert not batch.removed and not batch.coverage.complete and batch.coverage.pending["fixtures"] == 1
+    assert [c[4] for c in client.calls if c[0] == "events"] == [0, 7, 14]
+
+
+def test_late_missing_page_keeps_only_real_confirmations():
+    from ...ingestion.contract import market_confirmed_at
+
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31", "41"), clock, live=None)
+    adapter = adapter_for(client, clock, page=7, live_sec=0)
+    store = OddsStore(clock=clock)
+    orig = client.events
+    ids = [str(e["Id"]) for _, e in client.rows["31"]]
+
+    def broken(category, games, top, skip):
+        if category == "31" and skip == 14:
+            raise api.ApiError("events: chýba snímka zápasov")
+        return orig(category, games, top, skip)
+
+    client.events = broken
+    adapter.cycle()
+    pre, applied = _pump(adapter, store)["prematch"]
+    assert applied.status == APPLIED and pre.health.usable and pre.health.reasons
+    assert pre.coverage.pending["fixtures"] == 6 and not pre.coverage.complete
+    assert {f.id for f in pre.fixtures if f.sport_raw == "31"} == set(ids[:14])
+    client.events = orig
+    clock.t += 60
+    adapter.cycle()
+    assert _pump(adapter, store)["prematch"][0].coverage.complete
+    client.events = broken
+    clock.t += 60
+    adapter.cycle()
+    pre, applied = _pump(adapter, store)["prematch"]
+    assert applied.status == APPLIED and not pre.removed and not pre.coverage.complete
+    hockey = {f.id: f for f in store.changes("Tipos", "prematch").fixtures if f.sport_raw == "31"}
+    assert set(hockey) == set(ids)
+    for fid, fx in hockey.items():
+        expected = clock.t if fid in ids[:14] else clock.t - 60
+        assert {market_confirmed_at(fx, m, strict=True)[0] for m in fx.markets} == {expected}
+
+
+def test_incomplete_sport_preserves_missing_market_until_complete():
+    from ...ingestion.contract import market_confirmed_at
+
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    ad = adapter_for(client, clock, page=7, live_sec=0)
+    store = OddsStore(clock=clock)
+    ad.cycle()
+    _pump(ad, store)
+    event = client.rows["31"][0][1]
+    fid = str(event["Id"])
+    previous = ad._prematch_state[fid].obs
+    missing = next(iter(previous))
+    for group in event["GameGroups"]:
+        for game in group["Games"]:
+            game["Details"] = [d for d in game.get("Details", []) if str(d["ID"]) != missing]
+    event["DetailCount"] = len(previous) - 1
+    orig = client.events
+
+    def broken(category, games, top, skip):
+        if skip == 14:
+            raise api.ApiError("events: chýba snímka zápasov")
+        return orig(category, games, top, skip)
+
+    clock.t += 60
+    client.events = broken
+    ad.cycle()
+    pre, applied = _pump(ad, store)["prematch"]
+    assert applied.status == APPLIED and not pre.coverage.complete and pre.health.usable
+    fx = next(f for f in store.changes("Tipos", "prematch").fixtures if f.id == fid)
+    assert {m.id: market_confirmed_at(fx, m, strict=True)[0] for m in fx.markets} == {
+        mid: CAPTURE_AT if mid == missing else clock.t for mid in previous}
+    client.events = orig
+    clock.t += 60
+    event["DetailCount"] += 1
+    ad.cycle()
+    assert not _pump(ad, store)["prematch"][0].coverage.complete
+    assert missing in ad._prematch_state[fid].obs
+    event["DetailCount"] -= 1
+    clock.t += 60
+    ad.cycle()
+    assert _pump(ad, store)["prematch"][0].coverage.complete
+    assert missing not in ad._prematch_state[fid].obs
+
+
+def test_priority_fast_stops_after_target_without_narrowing_catalogue():
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31", "41"), clock, live=None)
+    ad = adapter_for(client, clock, page=7, live_sec=0)
+    ad.cycle()
+    target = str(client.rows["41"][8][1]["Id"])
+    ad.boost([target])
+    client.calls.clear()
+    clock.t += 45
+    ad.fast_cycle()
+    assert [(c[1], c[4]) for c in client.calls if c[0] == "events"] == [("41", 0), ("41", 7)]
+    assert ad._items["prematch"][target].confirmed_at == clock.t
+    client.calls.clear()
+    clock.t += 135
+    ad.cycle()
+    assert [c[1] for c in client.calls if c[0] == "events"] == ["41"] * 3 + ["31"] * 3
+    assert ad.collect()[0].coverage.complete and len(ad._items["prematch"]) == 40
 
 
 def test_parallel_prematch_exports_same_sports_as_serial():
@@ -995,6 +1118,26 @@ def test_parallel_prematch_exports_same_sports_as_serial():
         assert adapter.collect()[0].health.usable
         prices.append(testkit.prices(store, "Tipos", False, clock.t))
     assert prices[0] and prices[0] == prices[1]
+
+
+def test_catalogue_failure_until_recovery():
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("41",), clock, live=None)
+    adapter = adapter_for(client, clock, live_sec=0)
+    adapter.cycle()
+    before = adapter.collect()[0]
+    client.fail = api.ApiError("categories: proxy_error")
+    with patch.object(adapter._stop, "wait", return_value=True):
+        adapter._prematch_loop()
+        assert adapter.status()["operational_state"] == "DEGRADED"
+        assert adapter.status()["operational_reason"] == "categories: proxy_error"
+        batch = adapter.collect()[0]
+        assert before.fixtures and batch.health.usable and not batch.removed
+        clock.t += adapter.prematch_max_age + 1
+        assert adapter.status()["operational_state"] == "STALE"
+        client.fail = None
+        adapter._prematch_loop()
+        assert adapter.status()["operational_state"] == "HEALTHY"
 
 
 def test_failing_sport_does_not_abort_pass():
@@ -1184,7 +1327,8 @@ def test_repeated_page_without_count_marks_sport_incomplete():
     assert pre.coverage.pending.get("fixtures", 0) >= 1 and not pre.coverage.complete, pre.coverage
     assert applied.status == APPLIED and pre.removed == ()          # neúplný šport sa neodstraňuje
     kept = {fid: it.confirmed_at for fid, it in adapter._items["prematch"].items() if it.token[0] == "31"}
-    assert kept == before                               # zápasy neúplného športu sa držia (dobehnú cez max_age)
+    first = {str(e["Id"]) for _, e in client.rows["31"][:7]}
+    assert kept == {fid: clock.t if fid in first else at for fid, at in before.items()}
     other = {it.confirmed_at for it in adapter._items["prematch"].values() if it.token[0] == "41"}
     assert other and other == {clock.t}                 # prechod pokračoval ďalším športom
 
@@ -1402,6 +1546,30 @@ def test_client_protocol_and_http_post():
                 assert e.blocked and s.calls == [], s.calls
 
     cats = _load("categories")["response"]
+    c, s = client([Resp(200, {"Result": 1, "Token": "t"}), Resp(200, {"Result": 3}),
+                   Resp(200, {"Result": 1, "Token": "new"}), Resp(200, cats)])
+    try:
+        c.event(HOCKEY_MATCH, retry_session=False)
+        raise AssertionError("expirovaná relácia")
+    except api.ApiError:
+        assert len(s.calls) == 2
+    assert len(c.categories()[0]) == 38 and len(s.calls) == 4
+    for bad in ({"Result": api.NO_CHANGE}, {"Result": 1}, {"Result": 1, "ReturnValue": ""},
+                {"Result": 1, "ReturnValue": "CgA="}):  # prázdny vnorený strom bez počtu
+        for catalog in (True, False):
+            c, s = client([Resp(200, {"Result": 1, "Token": "t"}), Resp(200, bad), Resp(200, cats)])
+            try:
+                if catalog:
+                    c.categories()
+                else:
+                    c.events("41", None, 100, 0)
+                raise AssertionError("bez snímky nemožno stiahnuť ponuku")
+            except api.ApiError as e:
+                assert not e.paused and not e.blocked and len(s.calls) == 2
+            assert len(c.categories()[0]) == 38 and len(s.calls) == 3
+    c, _ = client([Resp(200, {"Result": 1, "Token": "t"}), Resp(200, {"Result": 1, "ReturnValue": "GAA="})])
+    assert c.events("41", None, 100, 0)[0]["UnpaginatedEventCount"] == 0
+
     c, s = client([Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, dict(cats)),
                    Resp(200, {"Result": 3}), Resp(200, {"Result": 1, "Token": "t2"}), Resp(200, dict(cats))])
     assert len(c.categories()[0]) == 38 and len(c.categories()[0]) == 38
@@ -2027,8 +2195,160 @@ def test_equivalence_with_legacy_source():
     assert (compared, keys) == (68, 846), (compared, keys)
 
 
+def test_short_detail_ext_repair():
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    ad = adapter_for(client, clock, fast_cycle_sec=0, live_sec=0)
+    ad.cycle()
+    _, event = next(row for row in client.rows["31"] if str(row[1]["Id"]) == HOCKEY_MATCH)
+    missing = event["GameGroups"][0]["Games"][0]["Details"].pop()
+    ext = decoded(f"event_{HOCKEY_MATCH}")
+    client.details[HOCKEY_MATCH] = ext
+    (path, full), = api.walk(ext["Event"]["EventTree"])
+    parent = path[-1]["Id"]
+    path[-1]["Id"] = "other"
+    clock.t += 2
+    ad.cycle()
+    assert not ad._prematch_coverage().complete
+    assert ad.status()["last_repair"]["reason"] == "path"
+    path[-1]["Id"] = parent
+    details = next(g["Details"] for group in full["GameGroups"] for g in group["Games"]
+                   if len(g["Details"]) >= 2)
+    removed = details.pop()
+    details.extend([details[0], {}])
+    clock.t += 2
+    ad.cycle()
+    result = ad.status()["last_repair"]
+    assert result["reason"] == "detail_count" and result["without_id"] == 1
+    assert result["rows"] == result["unique"] + 2 and not ad._prematch_coverage().complete
+    for reason in ("paused", "blocked"):
+        error = api.ApiError("event", **{reason: True})
+        with patch.object(client, "event", side_effect=error):
+            try:
+                ad.cycle()
+            except api.ApiError as exc:
+                assert exc is error
+            else:
+                raise AssertionError("Ext nezachoval STOP/pauzu")
+        assert ad.status()["last_repair"]["reason"] == reason
+        assert not ad._prematch_coverage().complete
+    details[-2:] = [removed]
+    for _ in range(2):
+        clock.t += 2
+        with patch.object(client, "event", side_effect=api.ApiError("proxy_error")) as call:
+            ad.cycle()
+            assert call.call_count == 1
+        assert ad._prematch_coverage().pending["markets"] == 1
+        assert ad.status()["repair_error"] and not ad._pass_errors
+        assert ad.status()["last_repair"]["reason"] == "api_error"
+    clock.t += 2
+    with patch.object(client, "event", return_value=(ext, clock.t - 1)):
+        ad.cycle()
+    assert not ad._prematch_coverage().complete
+    assert ad.status()["last_repair"]["reason"] == "timing"
+    clock.t += 2
+    ad.cycle()
+    assert ad._prematch_coverage().complete
+    assert ad.status()["last_repair"]["reason"] == "applied"
+    state = ad._prematch_state[HOCKEY_MATCH]
+    assert state.last_auth_at == clock.t and str(missing["ID"]) in state.obs
+    full["GameGroups"][0]["Games"][0]["Details"].pop()
+    full["DetailCount"] -= 1
+    clock.t += 2
+    ad.cycle()
+    assert ad._prematch_coverage().complete
+    assert str(missing["ID"]) not in ad._prematch_state[HOCKEY_MATCH].obs
+    event["GameGroups"] = []
+    clock.t += 2
+    ad.cycle()
+    assert ad._prematch_coverage().complete
+    assert ad._prematch_state[HOCKEY_MATCH].last_auth_at == clock.t
+    full["Date"]["Value"] = None
+    clock.t += 2
+    ad.cycle()
+    assert not ad._prematch_coverage().complete
+    assert ad.status()["last_repair"]["reason"] == "start"
+
+
+def test_full_scheduler_priority_deadline():
+    from ...ingestion.overlap import OverlapConsumer
+
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("41",), clock, live=None)
+    ad = adapter_for(client, clock, cycle_sec=180, fast_cycle_sec=0, live_sec=0)
+    ad._overlap = OverlapConsumer(clock=clock)
+    fid = str(client.rows["41"][0][1]["Id"])
+
+    def wait_after_pass():
+        with patch.object(ad._stop, "wait", return_value=True) as wait:
+            ad._prematch_loop()
+        return wait.call_args.args[0]
+
+    assert wait_after_pass() == 180
+    for version, provenance in enumerate(("diagnostic_high", "verified_anchor"), 1):
+        assert ad._overlap.apply({
+            "schema": "surebet-overlap/1", "version": version, "generated_at": clock.t,
+            "ttl_sec": 300, "producer": "test", "books": {"Tipos": {fid: {
+                "bookmaker_count": 3, "identity_confidence": 0.99,
+                "identity_provenance": provenance, "compatible_market_families": 6,
+                "active_arb_candidate": False,
+            }}},
+        })
+        if version == 1:
+            assert wait_after_pass() == 180
+            cap = ad.status()["capacity"]
+            assert cap["overlap_matches"] == 1 and cap["priority_candidates"] == cap["priority_sports"] == 0
+    clock.t += 120
+    assert wait_after_pass() == 90
+    cap = ad.status()["capacity"]
+    assert cap["overlap_available"] and cap["priority_candidates"] == cap["priority_open"] == 1
+    details = client.rows["41"][0][1]["GameGroups"][0]["Games"][0]["Details"]
+    missing = details.pop()
+    before = clock.t
+    clock.t += 1
+    assert ad.status()["capacity"]["priority_sports"] == 1
+    assert wait_after_pass() == 90
+    coverage = ad._prematch_coverage()
+    assert not coverage.complete and coverage.pending == {"sports": 0, "markets": 1}
+    assert ad.status()["short_details"]["41"][fid]["skip"] == 0
+    repair = ad.status()["last_repair"]
+    assert repair["reason"] == "detail_count" and repair["fixture"] == fid
+    assert repair["unique"] == repair["declared"] - 1
+    assert repair["bulk_at"] == clock.t and repair["pass"] == ad.status()["passes"]
+    assert ad._prematch_state[fid].obs[str(missing["ID"])].market.confirmed_at == before
+    with patch.object(client, "event", side_effect=api.ApiError("proxy_error")):
+        assert wait_after_pass() == 180
+    client.declared["41"] = len(client.rows["41"]) + 1
+    assert wait_after_pass() == 180
+    assert not ad.status()["short_details"]
+    client.declared.clear()
+    details.append(missing)
+    assert wait_after_pass() == 90
+    assert ad._prematch_coverage().complete and not ad.status()["short_details"]
+    categories = client.categories
+
+    def slow_categories():
+        clock.t += 120
+        return categories()
+
+    client.categories = slow_categories
+    assert wait_after_pass() == 0  # termín sa počíta od začiatku, nie konca prechodu
+    client.categories = categories
+    client.declared["41"] = len(client.rows["41"]) + 1
+    assert wait_after_pass() == 180
+    client.declared.clear()
+    assert wait_after_pass() == 90
+    client.fail = api.ApiError("categories: proxy_error")
+    assert wait_after_pass() == 180
+    client.fail = None
+    clock.t += 61
+    assert wait_after_pass() == 180
+    cap = ad.status()["capacity"]
+    assert not cap["overlap_available"] and cap["overlap_age_sec"] > 300 and not cap["overlap_matches"]
+
+
 def test_native_rate_demand_and_split():
-    """PREMATCH dávka a LIVE zoznam hlásia tlak len pri skutočnom prekročení svojho intervalu."""
+    """PREMATCH reaguje aj na zmeškaný prioritný cieľ, LIVE len na vlastný interval."""
     clock = Clock(CAPTURE_AT)
     client = FakeClient(clock=clock)
 
@@ -2040,9 +2360,24 @@ def test_native_rate_demand_and_split():
             self.flags.append((flag, pending, overdue))
 
     client.http, client.live_http = Recorder(), Recorder()
-    adapter = adapter_for(client, clock, cycle_sec=180, live_sec=3)
+    adapter = adapter_for(client, clock, cycle_sec=180, fast_cycle_sec=0, live_sec=3)
     adapter.cycle()
     assert len(client.http.flags) == 1 and client.http.flags[0][0] is False and client.http.flags[0][2] == 0
+    adapter.boost([str(client.rows["41"][0][1]["Id"])])
+    clock.t += 91  # prioritný cieľ 90 s, celý katalóg sa stále zmestí do 180 s
+    adapter.cycle()
+    assert client.http.flags[-1] == (True, 0, 0)
+    adapter.cycle()
+    assert client.http.flags[-1] == (False, 0, 0)
+    # Ani chýbajúci riadok, ani starý prioritný zápas bez ponúkaných kurzov nie sú backlog obnovy.
+    client.declared["41"] = len(client.rows["41"]) + 1
+    for group in client.rows["41"][0][1]["GameGroups"]:
+        for game in group["Games"]:
+            game["State"] = 3
+    adapter.cycle()
+    clock.t += 91
+    adapter.cycle()
+    assert client.http.flags[-1] == (False, 1, 0)
     categories = client.categories
 
     def slow_categories():
@@ -2163,6 +2498,73 @@ def test_build_live_proxy_fail_closed():
             assert ap.client.live_http.rate.hard <= 5.0
     finally:
         config.TIPOS_LIVE_SEC = saved_live
+
+
+def test_partial_confirmation_delta_and_removed_market_race():
+    from dataclasses import asdict
+
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("28",), clock, live=None)
+    ad = adapter_for(client, clock, live_sec=0, fast_cycle_sec=0)
+    store = OddsStore(clock=clock)
+    ad.cycle()
+    _pump(ad, store)
+    fid = "2973805"
+    path, event = next((p, e) for p, e in client.rows["28"] if str(e["Id"]) == fid)
+    narrow = copy.deepcopy(event)
+    for group in narrow["GameGroups"]:
+        group["Games"] = [g for g in group["Games"] if mapping.type_of(g) == "19"]
+
+    def send(row, *, full=False, started=None, received=None):
+        clock.t += 8
+        ad._put_prematch(fid, "28", path, row, received or clock.t, req_started=started or clock.t,
+                         authoritative=full, transport="rest:events", overview_request_id=str(clock.t))
+        batch, result = _pump(ad, store)["prematch"]
+        assert result.status == APPLIED
+        actual = next(f for f in store.changes("Tipos", "prematch").fixtures if f.id == fid)
+        assert asdict(actual) == asdict(ad._items["prematch"][fid].make())
+        return batch
+
+    first, = send(narrow).fixtures
+    market, = (m for m in first.markets if m.type_id == "19")
+    delta = send(narrow)
+    assert not delta.fixtures and delta.market_confirmed == ((fid, market.id, clock.t),)
+    assert delta.confirmed == ((fid, clock.t),)
+    current = ad._items["prematch"][fid].make()
+    assert asdict(current) == asdict(replace(first, confirmed_at=clock.t, markets=tuple(
+        replace(m, confirmed_at=clock.t) if m.id == market.id else m for m in first.markets)))
+    changed = copy.deepcopy(narrow)
+    detail(changed, "19")["LineNumber"] = 777
+    late = send(changed, started=clock.t - 1)
+    assert not (late.fixtures or late.confirmed or late.market_confirmed)
+    updated, = send(changed).fixtures
+    assert next(m for m in updated.markets if m.id == market.id).extra["line_number"] == 777
+    missing = copy.deepcopy(event)
+    for group in missing["GameGroups"]:
+        group["Games"] = [g for g in group["Games"] if mapping.type_of(g) != "19"]
+    removed, = send(missing, full=True).fixtures
+    assert market.id not in {m.id for m in removed.markets}
+    stale = send(narrow, started=clock.t - 1)
+    assert not (stale.fixtures or stale.confirmed or stale.market_confirmed)
+    restored, = send(narrow).fixtures
+    assert next(m for m in restored.markets if m.id == market.id).confirmed_at == clock.t
+    anchored, = send(dict(narrow, StatisticsExternalId=987654321)).fixtures
+    assert anchored.refs == {"sportradar": "987654321"}
+    assert anchored.extra["statistics_id"] == 987654321
+    newer = clock.t
+    mixed, = send(dict(event, StatisticsExternalId=123), started=newer - 1).fixtures
+    assert mixed.refs == anchored.refs and mixed.extra == anchored.extra
+    assert next(m for m in mixed.markets if m.id == market.id).confirmed_at == newer
+    assert any(m.confirmed_at == clock.t for m in mixed.markets if m.id != market.id)
+    older, = send(dict(event, StatisticsExternalId=123), full=True, started=newer - 0.5, received=newer + 1).fixtures
+    assert older.confirmed_at == mixed.confirmed_at
+    assert older.refs == anchored.refs and older.extra["statistics_id"] == 987654321
+    assert older.complete and older.extra["header_only_confirm"] and "partial_overview" not in older.extra
+    assert next(m for m in older.markets if m.id == market.id).confirmed_at == newer
+    send(dict(event, StatisticsExternalId=123), full=True)
+    reanchored, = send(dict(event, StatisticsExternalId=456), full=True).fixtures
+    assert reanchored.refs == {"sportradar": "456"}
+    assert reanchored.extra["statistics_id"] == 456
 
 
 def test_wave1_dynamic_fast_layer_and_per_market_timestamps():

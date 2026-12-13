@@ -98,3 +98,17 @@ Rollback na `proxmox2`: odstrániť iba drop-in `99-zzzz-nike-freshness.conf` v 
 - **CR-2 (`tools/bet365-cdp/blocked.mjs`):** zjednotiť typ `status` v `reportBlocked()` (číslo vs. reťazec voči `test-flush.mjs:197` a `test-nike.mjs:261`).
 - **CR-3 (proxy transport):** pri aktivácii per-bookmaker proxy riešiť Chrome proxy profil na strane Shared Core / systemd (zberač ide cez CDP kartu).
 - **Dotknuté služby pri budúcej integrácii:** `surebet-server-gateway.service` (Python `surebet/bookmakers/nike/`), `surebet-server-automat@prematch.service` (`tools/bet365-cdp/nike.mjs`). Žiadna migrácia SQLite/stavu; spätná kompatibilita `plan.detail` (6-prvkové aj 8-prvkové riadky) aj `legacy` 120 s TTL zachovaná. Rollback = odstránenie release drop-inu + `daemon-reload` + reštart iba týchto dvoch jednotiek. Pred zvýšením `hard_max_rps` z 10 na 20 req/s postupne sledovať CPU PSI na `proxmox2` (modelový nárast prenosu ~3,25×).
+
+## Niké PREMATCH: plán detailov a prenos CDP (13. 12. 2026, kandidát)
+
+`NikeCollector` používa pri zápasoch s použiteľným kľúčom ciele 30 s do hodiny, 60 s do šiestich hodín a 120 s neskôr. Bez kľúča ostáva cieľ 240 s. Overené prekrytie a požiadavky na presné overenie majú naďalej vlastné zvýhodnenie. Pri výbere splatného detailu rozhoduje aj počet použiteľných kľúčov, nielen počet práve expirujúcich. Váha veku rastie s druhou mocninou pomeru veku k polovici TTL. Každý piaty slot je pre najstarší splatný detail od polovice TTL alebo opakovaný neúplný detail po odstupe. Rezerva pre prvé detaily ostáva.
+
+Po plnej úspešnej dávke v režime `networkPaced` riadi ďalší štart sieťový rozpočet bez ďalšej sekundovej prestávky. Neúplné a prázdne kolá čakajú. CDP vracia objekt s pôvodným textom odpovede cez `returnByValue`, nie druhý JSON reťazec. Úspora sa týka spojenia Chrome → Node, nie HTTP od Niké. Pravidlá potvrdenia jednotlivých trhov, limity, STOP ani publikácia sa nemenia.
+
+`node tools/bet365-cdp/test-nike.mjs` overí spracovanie odpovede, prestávky a priority. Pri nasadení porovnať rovnaké horizonty, overené prekrytia a pozadie oddelene. Viac využitých slotov môže zvýšiť celkový objem dát aj CPU, hoci spracovanie jednej odpovede zlacnie.
+
+### R2: prenos veľkých tiel a voľné miesto po riadnom priechode
+
+Od 32 768 jednotiek UTF-16 sa stránka pokúsi preniesť telo cez CDP ako gzip v Base64. Ak by to nebolo menšie, pri nepodporovanej kompresii alebo chybe balenia vráti pôvodný text bez nového `fetch`. Node rozbalí dáta pred kontrolou odpovede. Nejde o nový formát pre Gateway ani o zmenu HTTP od Niké.
+
+Len ak v danom výbere nečaká žiadny splatný detail ani prvé načítanie, môže Niké obnoviť použiteľný zápas s čerstvým signálom kompatibilných rodín: overené prekrytie do hodiny pred štartom alebo aktívny signál arbitráže. Platí spoločný rozpočet, minimálny odstup 5 s a bežné obmedzenia. Pri vyťažení na túto vrstvu nemusí ostať žiadna kapacita. Nejde o garanciu päťsekundovej čerstvosti ani potvrdenie kompatibility vyhodnotenia.

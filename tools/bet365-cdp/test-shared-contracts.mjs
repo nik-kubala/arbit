@@ -77,6 +77,7 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
         synottip: {enabled: true, mode: 'cdp'},
         stake: {enabled: false, mode: 'cdp'},
         tipos: {enabled: true, mode: 'native'},
+        monacobet: {enabled: true, desired_max_rps: 10},
       },
     }));
     const loaded = loadBookmakerConfig({configPath: cfgFile});
@@ -88,7 +89,8 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     assert.equal(toAdaptiveCfg(loaded.bookmakers.nike).nike_hard_max_rps, 20);
     assert.equal(toAdaptiveCfg(loaded.bookmakers.nike).nike_adaptive_ceiling_rps, 20);
     assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'tipos'], true), ['nike', 'synottip']);
-    assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'synottip'], false), ['synottip']);
+    assert.equal(loaded.bookmakers.monacobet.effective_ceiling_rps, 1);
+    assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'synottip', 'monacobet'], false), ['synottip']);
 
     // Stake: autorizovaný strop 10/s (interný rozpočtový cieľ rovný technickému); efektívny strop
     // pri želaných 10 je min(authorized 10, desired 10, technical 10) = 10. Konzervatívny initial 2 ostáva.

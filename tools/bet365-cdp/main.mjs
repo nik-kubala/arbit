@@ -1085,8 +1085,13 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         }
         continue;
       }
-      const lost = () => off(S.site) || d.paused() || d.auth401?.stopped || col.disposed || !tab || tab.closed || !!ledger.incomplete;
-      tab = await ownTab(S.site, createBudgetPermit({col, lost, ledger}), ledger, S.origin);
+      const lost = () => off(S.site) || d.auth401?.stopped || col.disposed || !tab || tab.closed || !!ledger.incomplete;
+      const permit = createBudgetPermit({col, lost: () => lost() || d.paused(), ledger});
+      tab = await ownTab(S.site, S.site !== 'synottip' ? permit : async () => {
+        const granted = await permit();
+        if (!granted) col.refused++;
+        return granted;
+      }, ledger, S.origin);
       // zákaz alebo pauza (30 min stop / Retry-After) mohli prísť počas otvárania karty: nič neotvárať
       if (off(S.site) || d.paused()) continue;
       // Token relácie stránka pri zakázaných skriptoch sama nezíska – bootstrapuje ho lenive kolektor
@@ -1188,14 +1193,22 @@ async function main() {
     // admittuje cez ten istý regulátor, preto ide o čistú telemetriu – žiadny druhý odhad v rozpočte.
     for (const holder of [nike, fortuna, doxx, tipsport, tipos, synottip, stake]) if (holder.collector) feedBackground(holder, holder.collector, now);
     const bg = x => Number.isFinite(x && x.backgroundRps) ? ' · pozadie ' + x.backgroundRps.toFixed(2) + '/s' + (Number.isFinite(x.actualRps) ? ' z ' + x.actualRps.toFixed(2) + '/s' : '') : '';
-    for (const oc of [tipos.collector, synottip.collector]) if (oc) say(`${oc.S.label}: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
+    const oc = tipos.collector;
+    if (oc) say(`${oc.S.label}: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
       ` · tempo ${oc.rate.toFixed(1)}/s` + (oc.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((oc.blockedUntil - now()) / 60)) + ' min' : '') + (oc.stat.err ? ' · ' + oc.stat.err : '') + bg(oc));
+    const sy = synottip.collector;
+    if (sy) {
+      const s = sy.stat, left = Math.ceil(Math.max(sy.blockedUntil, sy.limiter.backoff) - now());
+      const pause = !sy.blocked() ? '' : left > 0 ? ` · stojí ešte ${left} s` : ' · zber zastavený';
+      say(`${sy.S.label}: požiadaviek ${s.requests} API · úspešné ${s.ok} (zoznamy ${s.lists}, detaily ${s.details}) · zápasov v zoznamoch ${sy.events} · chyby ${s.fail + s.timeout}` +
+        ` · tempo ${sy.rate.toFixed(2)}/s` + pause + (s.err ? ' · ' + s.err : '') + bg(sy));
+    }
     const sk = stake.collector;
     // Vzorka zdrojov vlastného targetu (renderer vlákno + JS heap, nie OS CPU/RSS): len keď karta žije.
     if (stakeLc.lease() && !stakeLc.lease().session.closed) {
       stakeRes.sample(stakeLc.lease().session).then(m => { stakeResLast = m; }).catch(() => { stakeResLast = null; });
     } else stakeResLast = null;
-    if (sk) say(`Stake: požiadaviek ${sk.stat.ok} (prehľady ${sk.stat.lists ?? sk.stat.discoveries ?? 0}, kurzy turnajov ${sk.stat.details ?? sk.stat.passes ?? 0}) · turnajov v pláne ${typeof sk.wanted === 'function' ? sk.wanted().length : 0} · chyby ${sk.stat.fail + sk.stat.timeout}` +
+    if (sk) say(`Stake: požiadaviek ${sk.stat.requests} (OK ${sk.stat.ok}, prehľady ${sk.stat.discoveries}, dokončené prechody ${sk.stat.passes}, detaily ${sk.stat.details}) · turnajov v pláne ${sk.tours.size} · chyby ${sk.stat.fail + sk.stat.timeout} (GraphQL ${sk.stat.gql_errors}, neplatné ${sk.stat.invalid}, timeout ${sk.stat.timeout})` +
       ` · tempo ${sk.rate.toFixed(1)}/s` + (sk.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((sk.blockedUntil - now()) / 60)) + ' min' : '') + (sk.stat.err ? ' · ' + sk.stat.err : '') +
       (stakeResLast && stakeResLast.js_heap_bytes != null ? ' · heap ' + Math.round(stakeResLast.js_heap_bytes / 1048576) + ' MB' : '') + bg(sk));
     if (fc) say(`Fortuna: požiadaviek ${fc.stat.ok} (zoznamy ${fc.stat.lists}, detaily ${fc.stat.details}) · zápasov ${fc.stat.events} · chyby ${fc.stat.fail + fc.stat.timeout}` +

@@ -201,7 +201,8 @@ class TiposClient:
             self._tokens[app] = token
         return token
 
-    def call(self, path: str, body: dict, endpoint: str, app: int = PREMATCH_APP) -> tuple[dict, float]:
+    def call(self, path: str, body: dict, endpoint: str, app: int = PREMATCH_APP, *,
+             retry_session: bool = True) -> tuple[dict, float]:
         """-> (obálka odpovede, čas prijatia). Vypršaná (Result 3) alebo odmietnutá (Result 0) session sa raz
         obnoví novým tokenom, aby token nemusel čakať na reštart procesu."""
         for attempt in (0, 1):
@@ -214,7 +215,8 @@ class TiposClient:
                 with self._lock:
                     if self._tokens.get(app) == token:
                         del self._tokens[app]
-                continue
+                if retry_session:
+                    continue
             if result not in (SUCCESS, NO_CHANGE):
                 raise ApiError(f"{endpoint}: Result {result!r}")
             self._tls.started_at = getattr(r, "started_at", r.finished_at)
@@ -231,7 +233,12 @@ class TiposClient:
         data, at = self.call(CATEGORIES, {}, "categories")
         decoded, size = decode_with_size(data, "Cats")
         self._record_decoded("categories", size)
-        return ((decoded or {}).get("Categories") or {}).get("Categories", []), at
+        categories = ((decoded or {}).get("Categories") or {}).get("Categories", [])
+        # Bez snímky by cycle() odstránil aj zápasy z posledného úspešného prechodu.
+        if data["Result"] != SUCCESS or not any(not c.get("IsVirtual") and (c.get("Base") or {}).get("Id")
+                                                for c in categories):
+            raise ApiError("categories: chýba snímka športov")
+        return categories, at
 
     def events(self, category: str, games: list[int] | None, top: int, skip: int,
                *, endpoint: str = "events") -> tuple[dict, float]:
@@ -241,10 +248,16 @@ class TiposClient:
         data, at = self.call(EVENTS, body, endpoint)
         decoded, size = decode_with_size(data, "Events")
         self._record_decoded(endpoint, size)
-        return decoded or {}, at
+        if data["Result"] != SUCCESS or not decoded or (
+                not decoded.get("EventTree") and decoded.get("UnpaginatedEventCount") != 0):
+            raise ApiError(f"{endpoint}: chýba snímka zápasov")
+        return decoded, at
 
-    def event(self, event_id: str) -> tuple[dict, float]:
-        data, at = self.call(EVENT, {"EventID": int(event_id), "UseLongPolling": False, "TimeStamp": 0}, "event")
+    def event(self, event_id: str, *, retry_session: bool = True) -> tuple[dict, float]:
+        data, at = self.call(EVENT, {"EventID": int(event_id), "UseLongPolling": False, "TimeStamp": 0},
+                             "event", retry_session=retry_session)
+        if data["Result"] != SUCCESS:
+            raise ApiError("event: chýba snímka zápasu")
         decoded, size = decode_with_size(data, "Ext")
         self._record_decoded("event", size)
         return decoded or {}, at

@@ -158,7 +158,7 @@ export function detailScan(data) {
   const tables = (match.eventTables || []).filter(t => t && typeof t === 'object');
   const comp = detailCompleteness(match);
   return {id: str(match.id) ?? (num(match.id) !== null ? String(num(match.id)) : null),
-    cells, tables: tables.length, completeTables: comp.complete, completeReason: comp.reason,
+    match, cells, tables: tables.length, completeTables: comp.complete, completeReason: comp.reason,
     superSportId: num(match.superSportId), competitionId: num(match.competitionId),
     name: str(match.nameFull), url: str(match.url), start: parseStart(str(match.dateClosed)),
     ...matchFlags(match), srl: looksSrl(str(match.nameFull), str(match.competition), str(match.superSport))};
@@ -169,7 +169,7 @@ export function listScan(data) {
   const matches = [...listMatches(data)];
   let cells = 0, openCells = 0;
   for (const m of matches) for (const c of m.cells) { cells++; if (c.open) openCells++; }
-  return {matches, cells, openCells,
+  return {matches, cells, openCells, sports: catalogueOf(data),
     pagination: paginationOf(data),
     incrementalOffer: data && data.incrementalOffer === true};
 }
@@ -184,7 +184,7 @@ export function listScan(data) {
 // neprítomnosť v ňom je záporný dôkaz; čiastkový detail ani fragment zoznamu/pohľadu nič nedokazuje.
 // `cellEvents` mapuje oppId -> eventId bunky, aby `evaluate` vedel viazať výber na žiadaný trh (presná
 // trojica zápas/trh/výber).
-export function scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, now) {
+export function scanForConfirmation(source, kind, fixtureId, oppIds, eventIds, now) {
   const future = date => typeof date === 'string' && /(?:Z|[+-]\d{2}:?\d{2})$/.test(date) &&
     Date.parse(date) / 1000 > now;
   const out = {found: false, selections: new Map(), markets: new Map(), cellEvents: new Map(),
@@ -193,10 +193,10 @@ export function scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, now
   for (const id of eventIds) out.markets.set(String(id), 'absent');
   let cells = null;
   if (kind === 'detail') {
-    const scan = detailScan(data);
+    const scan = source;
     if (!scan || scan.id !== String(fixtureId)) return out;
     // Ten istý zápas, ale už nie PREMATCH: PREMATCH výber sa ním potvrdiť nedá (verdikt dá scanVerify).
-    if (scan.srl || scan.postponed || scan.ended || data.match.inLive !== false || !future(data.match.dateClosed)) {
+    if (scan.srl || scan.postponed || scan.ended || scan.match.inLive !== false || !future(scan.match.dateClosed)) {
       out.notPrematch = true;
       return out;
     }
@@ -204,12 +204,13 @@ export function scanForConfirmation(data, kind, fixtureId, oppIds, eventIds, now
     out.authoritativeAbsence = scan.completeTables === true;   // čiastkový/tvarovo zlý detail nikdy neodstraňuje
     cells = scan.cells;
   } else {
-    for (const m of listMatches(data)) {
+    for (const m of source) {
       if (m.id !== String(fixtureId)) continue;
       // Fragment, ktorý je SRL alebo nesie natívny príznak odloženého/dohraného/hraného stavu, nepotvrdzuje.
       if (looksSrl(m.competition, m.match?.nameFull) || m.postponed || m.ended || m.match?.inLive !== false || !future(m.match?.dateClosed)) continue;
       out.found = true;
-      cells = [...(cells || []), ...m.cells];
+      if (!cells) cells = [];
+      for (const c of m.cells) cells.push(c);
     }
     if (!out.found) return out;
   }

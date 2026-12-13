@@ -1,6 +1,16 @@
 # Fortuna PREMATCH
 
-**Aktuálne nasadenie, 6. 12. 2026 13:55 CET:** `surebet-server-fortuna.service` na proxmox2 beží na `65d0a4efc8ed3d271658fb628ca4c63da0af551d` (vetva `perf/fortuna-sustainable-prematch`). Oproti `9f07d0b` typovaná dávka môže prijať aj zápas so splatným detailom, bez dvojitého pridelenia. GC má iba v procese Fortuny prah 10 000/10/10. Politika `unified_300s`, 8 workerov, pôvodný štart 4 req/s, už naučené tempo sa pri reštarte zachováva; povolené aj technické maximum 20 req/s. Rozhoduje `/etc/surebet-server/wave2b-bookmakers.json`; historické limity 4/10 nižšie nie sú aktuálnym povolením. Regulácia, Retry-After, prístupové ochrany a pravidlá publikácie bez zmeny. LIVE vypnutý.
+## Rozpor v katalógu (13. 12. 2026, lokálna zmena, nenasadená)
+
+`DEGRADED` nemusí znamenať zastavenie zberu. Pri rozpore súpisov zostáva `discovery_complete=false`; tok ostatných trhov kontroluj cez ich vlastné potvrdenia, nie čas poslednej dávky.
+
+- Pri prvej 404 `tournaments` v sérii skontroluj `/sports` najskôr 60 s od jeho posledného úspechu. Ak už čas uplynul, kontrola môže nasledovať hneď. Samotná 404 neodoberie šport. Ďalšie 404 tej istej série neskracujú interval `/sports`.
+- Pri prvej 404 `matches` pre čisto zápasový turnaj s kladným počtom naplánuj jednu kontrolu `tournaments` po 60 s (pri kratšom TTL zápasov už po ňom). Zdieľa ju šport. Ak rodič turnaj drží, opýtaj sa znova na `matches`, nie však okamžite po chybe. Prázdna vetva prestane poskytovať zápasy, ale rozpor nie je dôkaz definitívneho vyradenia. Úplnosť sa posúdi z ďalšej odpovede.
+- Skoré kontroly neodkladajú pôvodnú obnovu. Platia rovnaké limity a odklad po chybe. Neobnovujú čas kurzov. V hodinovej simulácii s jedným trvalým rozporom pribudlo buď jedno `/sports` (12 → 13), alebo jedna dvojica `tournaments` a `matches` (20/16 → 21/17). Nie je to limit pri viacerých nezávislých rozporoch.
+
+## História nasadení
+
+**Nasadenie 6. 12. 2026 13:55 CET:** `surebet-server-fortuna.service` na proxmox2 bežala na `65d0a4efc8ed3d271658fb628ca4c63da0af551d` (vetva `perf/fortuna-sustainable-prematch`). Oproti `9f07d0b` typovaná dávka môže prijať aj zápas so splatným detailom, bez dvojitého pridelenia. GC má iba v procese Fortuny prah 10 000/10/10. Politika `unified_300s`, 8 workerov, pôvodný štart 4 req/s, už naučené tempo sa pri reštarte zachováva; povolené aj technické maximum 20 req/s. Rozhoduje `/etc/surebet-server/wave2b-bookmakers.json`; historické limity 4/10 nižšie nie sú aktuálnym povolením. Regulácia, Retry-After, prístupové ochrany a pravidlá publikácie bez zmeny. LIVE vypnutý.
 
 **Výsledok posledného 96-minútového behu:** v zahriatom okne 9,02 požiadavky/s, 8,22 plného detailu/s, 6 070 skutočných potvrdení z typovaných dávok/min. Regulátor skončil na 10,375 req/s; posledná minúta 9,883 req/s. Medián expirácie klasifikovaných trhov klesol z 4,05 % na 0,02 % (maximum 0,05 %); na overenom prekryve 0 expirácií v 20 snímkach s dostupným signálom. Na konci 1 647/1 647 známych PREMATCH zápasov malo detail. To nie je nezávislý dôkaz celej ponuky: zdroj ešte hlásil chybu vedľajšej vetvy a nekonzistentné počty jednej súťaže. Ponechať automatické tempo, nie pevné maximum. [Výsledky, kohorty, zdroje a kontrolovaný rollback](</tmp/fortuna-prod-freshness-20261206/surebet/bookmakers/fortuna/VERIFICATION.md#rozhodnutie-ponechať-q--96-minút-bez-profilera>).
 

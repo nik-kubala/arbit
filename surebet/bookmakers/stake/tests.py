@@ -249,6 +249,231 @@ def test_competition_id_is_scoped_tournament_id_not_slug_path():
         assert fx.extra.get("tournament_path") == fx.url.split("/sports/", 1)[1].split("/", 1)[1].rsplit("/", 1)[0]
 
 
+def test_betradar_only_from_explicit_match_header():
+    row = _full_rows(AB)
+    row.update(provider="betradar", extId="sr:match:72221482")
+
+    def header(sport="soccer", **fields):
+        return mapping.fixture_header(AB, sport, "england/premier-league", {**row, **fields},
+                                      tournament=None, confirmed_at=FULL_AT, max_age=120, transport="cdp:graphql")
+
+    for sport in ("soccer", "basketball"):
+        assert header(sport).refs == {"stake-slug": row["slug"], "stake-betradar": "72221482"}
+    for bad in (None, 72221482, "72221482", "sr:match:0", "sr:match:01", "sr:match:١",
+                "sr:match:1\n", " sr:match:1", "sr:season:1", "SR:match:1", "sr:match:1:x"):
+        assert "stake-betradar" not in header(extId=bad).refs
+    for fields in ({"provider": None}, {"provider": "Betradar"}, {"provider": "other"},
+                   {"sport": "tennis"}, {"status": "live"},
+                   {"data": dict(row["data"], isOutright=True)}, {"data": dict(row["data"], isOutright=None)},
+                   {"data": dict(row["data"], teams=[])}, {"data": dict(row["data"], __typename="Other")}):
+        assert "stake-betradar" not in header(**fields).refs
+
+
+def test_betradar_refresh_and_conflicting_ids():
+    src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+    full = _item(fid=AB)
+    _feed(src, full)
+    before = _fixtures(src)[AB]
+    detail = _item(fid=AB, detail=True)
+    row, = detail["data"]["fx"]
+    row.update(provider="betradar", extId="sr:match:72221482", group=[])
+    _feed(src, detail)
+    added = _fixtures(src)[AB]
+    assert added.refs["stake-betradar"] == "72221482" and not added.identity_conflict
+    assert added.markets == before.markets
+    _feed(src, dict(full, started_at=FULL_AT-2))
+    src.resync(SOURCE)
+    assert _fixtures(src)[AB].refs == added.refs
+    row.pop("provider")
+    _feed(src, dict(detail, started_at=DETAIL_AT+1, captured_at=DETAIL_AT+2))
+    assert "stake-betradar" not in _fixtures(src)[AB].refs
+    row.update(provider="betradar", extId="sr:match:72221483")
+    _feed(src, dict(detail, started_at=DETAIL_AT+3, captured_at=DETAIL_AT+4))
+    changed = _fixtures(src)[AB]
+    assert changed.identity_conflict and not changed.markets
+    assert {r[2] for r in changed.identity_extra_refs} == {"72221482", "72221483"}
+    assert "stake-betradar" not in changed.refs
+
+
+def test_betradar_delayed_foreign_markets_do_not_attach():
+    src = CaptureSource(clock=lambda: DETAIL_AT)
+    detail = _item(fid=AB, detail=True)
+    detail["data"]["fx"][0].update(provider="betradar", extId="sr:match:72221482")
+    _feed(src, detail)
+    first = _fixtures(src)[AB]
+    full = _item(fid=AB)
+    row = next(r for r in full["data"]["fx"] if str(r["id"]) == AB)
+    row.update(provider="betradar", extId="sr:match:72221483")
+    _feed(src, full)
+    conflict = _fixtures(src)[AB]
+    assert conflict.identity_conflict and "stake-betradar" not in conflict.refs
+    assert {r[2] for r in conflict.identity_extra_refs} == {"72221482", "72221483"}
+    assert conflict.markets == first.markets and conflict.confirmed_at == first.confirmed_at
+    src = CaptureSource(clock=lambda: DETAIL_AT)
+    _feed(src, detail)
+    row["extId"] = "sr:match:72221482"
+    _feed(src, full)
+    merged = _fixtures(src)[AB]
+    assert merged.refs == first.refs and {m.id for m in merged.markets} > {m.id for m in first.markets}
+
+
+def test_betradar_same_page_conflict_is_order_independent():
+    for providers in (("other", "betradar"), ("betradar", "other"), ("betradar", "betradar")):
+        item = _item(fid=AB, detail=True)
+        row, = item["data"]["fx"]
+        row.update(provider=providers[0], extId="sr:match:72221482")
+        duplicate = dict(row, provider=providers[1], extId="sr:match:72221483", group=[],
+                         slug="rejected", status="live")
+        item["data"].update({"rows": 2, "fx": [row, duplicate], "page": 0, "pass": 1, "more": False,
+                             "detail": False})
+        for rows in ([row, duplicate], [duplicate, row]):
+            src = CaptureSource(clock=lambda: DETAIL_AT)
+            item["data"]["fx"] = rows
+            _feed(src, item)
+            fx = _fixtures(src)[AB]
+            assert fx.identity_conflict and "stake-betradar" not in fx.refs
+            assert fx.refs["stake-slug"] == row["slug"] and not fx.markets
+            assert {r[2] for r in fx.identity_extra_refs} == {
+                ref for provider, ref in zip(providers, ("72221482", "72221483")) if provider == "betradar"}
+
+
+def test_betradar_live_collision_is_not_a_clean_exit_or_a_permanent_id_change():
+    for reverse in (True, False):
+        src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+        item = _anchor()
+        row, = item["data"]["fx"]
+        rows = [row, dict(row, status="live", group=[])]
+        item["data"].update(fx=rows[::-1] if reverse else rows, rows=2)
+        _feed(src, item)
+        held = _fixtures(src)[AB]
+        assert held.identity_conflict and not held.markets and "stake-betradar" not in held.refs
+        _feed(src, _anchor(offset=1))
+        clean = _fixtures(src)[AB]
+        assert not clean.identity_conflict and clean.refs["stake-betradar"] == "72221482" and clean.markets
+
+
+def test_betradar_delayed_live_cannot_end_or_silently_change_newer_prematch():
+    for fields in ({"extId": "sr:match:72221483"}, {"provider": "other", "extId": "other:9"}):
+        src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+        _feed(src, _anchor(offset=2))
+        clean = _fixtures(src)[AB]
+        _feed(src, _anchor(offset=1, status="live", **fields))
+        held = _fixtures(src)[AB]
+        assert held.identity_conflict and held.markets == clean.markets and held.confirmed_at == clean.confirmed_at
+        assert "stake-betradar" not in held.refs and "72221482" in {r[2] for r in held.identity_extra_refs}
+
+
+def test_betradar_late_conflict_does_not_mix_markets_across_missing_headers():
+    src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+    full = _item(fid=AB)
+    row = next(r for r in full["data"]["fx"] if str(r["id"]) == AB)
+    row.update(provider="other", extId="other:999")
+    missing = _anchor(offset=2, provider=None, extId=None)
+    _feed(src, full, missing)
+    assert len(_fixtures(src)[AB].markets) > 1
+    _feed(src, _anchor(offset=1))
+    held = _fixtures(src)[AB]
+    assert held.identity_conflict and len(held.markets) == 1
+    _feed(src, _anchor(offset=3, provider=None, extId=None, group=[]))
+    assert not _fixtures(src)[AB].markets
+
+
+def _anchor(fid=AB, offset=0, **fields):
+    item = _item(fid=AB, detail=True)
+    item.update(started_at=DETAIL_AT + offset, captured_at=DETAIL_AT + 20)
+    row, = item["data"]["fx"]
+    row.update(id=fid, provider="betradar", extId="sr:match:72221482")
+    row.update(fields)
+    return item
+
+
+def test_betradar_ineligible_witness_vetoes_peer_in_both_orders():
+    data = _full_rows(AB)["data"]
+    for fields in ({"status": "suspended"}, {"data": dict(data, teams=[])},
+                   {"data": dict(data, teams=[{"name": "A"}, {"name": "B"}])}):
+        a, b = _anchor(**fields), _anchor(GD)
+        for pair in ((a, b), (b, a)):
+            src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+            _feed(src, *pair)
+            both = _fixtures(src)
+            assert "stake-betradar" not in both[AB].refs
+            assert all(both[fid].identity_conflict for fid in (AB, GD))
+
+
+def test_betradar_duplicate_veto_lasts_until_uuid_exit():
+    from ...ingestion.contract import from_json, to_json
+
+    now = DETAIL_AT + 20
+    src = CaptureSource(clock=lambda: now)
+    store = OddsStore(clock=lambda: now, identity_index=True)
+
+    def update(item):
+        _feed(src, item)
+        for batch in src.collect():
+            store.apply(from_json(to_json(batch)))
+        return {f.id: f for s in store.sources(INFO.bookmaker, now) for f in s.fixtures}
+
+    original = update(_anchor(GD))[GD]
+    assert not original.identity_conflict
+    assert update(_anchor())[GD].identity_conflict
+    missing = _anchor(offset=2)
+    missing["data"]["fx"][0].pop("provider")
+    for item in (_anchor(offset=1, status="suspended"), missing, _anchor(offset=3, provider=None, extId=None)):
+        both = update(item)
+        assert "stake-betradar" not in both[AB].refs
+        assert both[GD].identity_conflict and both[AB].identity_conflict
+        assert "stake-betradar" not in both[GD].refs
+        assert both[GD].identity_extra_refs == (("soccer", "stake-betradar", "72221482"),)
+        assert both[AB].identity_extra_refs == (("soccer", "stake-betradar", "72221482"),)
+        by_ref = store.identity_candidates("soccer", False, 0, ["72221482"], now)
+        assert {fx.id for _, _, fx in by_ref} == {AB, GD}
+    moved = _anchor(offset=4, provider=None, extId=None)
+    moved["data"]["path"] = "england/other"
+    assert update(moved)[GD].identity_conflict
+    after = update(_anchor(offset=5, status="live"))
+    assert AB not in after and after[GD] == original
+    restored = update(_anchor(offset=6, extId="sr:match:72221483"))
+    assert not restored[AB].identity_conflict and not restored[GD].identity_conflict
+
+
+def test_betradar_foreign_provider_and_id_veto_in_both_orders():
+    for fields in ({"provider": "other", "extId": "other:999"}, {"extId": "sr:match:72221483"},
+                   {"extId": "sr:season:1"}):
+        for early, late in ((_anchor(), _anchor(offset=2, **fields)),
+                            (_anchor(**fields), _anchor(offset=2))):
+            for first, last in ((early, late), (late, early)):
+                src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+                _feed(src, first, _anchor(offset=1, provider=None, extId=None), last, _anchor(GD))
+                both = _fixtures(src)
+                assert both[AB].identity_conflict and both[GD].identity_conflict
+                assert "stake-betradar" not in both[AB].refs
+                assert "72221482" in {r[2] for r in both[AB].identity_extra_refs}
+
+
+def test_betradar_absence_or_status_alone_is_not_a_provider_switch():
+    for fields in ({"status": "suspended"}, {"provider": None}, {"provider": None, "extId": None}):
+        src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+        _feed(src, _anchor(), _anchor(**fields), _anchor(offset=1))
+        fx = _fixtures(src)[AB]
+        assert not fx.identity_conflict and fx.refs["stake-betradar"] == "72221482"
+    src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+    _feed(src, _anchor(), _item(fid=AB))
+    fx = _fixtures(src)[AB]
+    assert not fx.identity_conflict and fx.refs["stake-betradar"] == "72221482"
+    assert {m.id for m in fx.markets} == {m.id for m in prematch_fixture(skip_detail=True).markets}
+
+
+def test_betradar_authoritative_exit_fences_old_era_after_reappearance():
+    src = CaptureSource(clock=lambda: DETAIL_AT + 20)
+    empty = _item(fid=AB)
+    empty.update(started_at=DETAIL_AT + 1, captured_at=DETAIL_AT + 2)
+    empty["data"].update(fx=[], rows=0)
+    empty["data"]["tournament"]["fixtureCount"] = 0
+    _feed(src, _anchor(), empty, _anchor(offset=2, extId="sr:match:72221483"), _anchor())
+    fx = _fixtures(src)[AB]
+    assert not fx.identity_conflict and fx.refs["stake-betradar"] == "72221483"
+
+
 def test_competition_id_is_none_without_tournament_id():
     """Bez natívneho tournament.id sa competition_id nevymýšľa zo slug cesty – žiadne miešanie
     menných priestorov v scoped registri; navigácia ostáva len v extra."""

@@ -128,7 +128,7 @@ export function loadBookmakerConfig({
       authoritative_source: 'bookmakers.json',
       // Obmedzenie zdroja (ACCESS-STOP/429/403) je nezávislé veto – explicitné enabled ho neprebije.
       enabled: Boolean(entry.enabled ?? Object.hasOwn(books, key)) && !auth.active_restriction,
-      mode: String(entry.mode || (key === 'fortuna' || key === 'tipos' ? 'native' : 'cdp')),
+      mode: String(entry.mode || (['fortuna', 'tipos', 'monacobet'].includes(key) ? 'native' : 'cdp')),
       authorization_kind: auth.authorization_kind,
       authorized_max_rps: auth.authorized_max_rps,
       operator_desired_max_rps: desired,

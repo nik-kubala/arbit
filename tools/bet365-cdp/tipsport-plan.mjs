@@ -1,7 +1,7 @@
 // Plánovací stav Tipsportu: dynamický katalóg (športy, deklarované pohľady, zápasy), registry
 // v3 pohľadov a výber ďalšej práce. Žiadne pevné zoznamy športov ani pohľadov – všetko sa učí
 // zo zoznamových odpovedí; operátor vie povoliť diagnostickú sondu nedeklarovaného pohľadu.
-import {parseStart, catalogueOf, listScan, detailScan, looksSrl} from './tipsport-cells.mjs';
+import {parseStart, looksSrl} from './tipsport-cells.mjs';
 import {overlapFactor, overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
 
 const num = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -435,12 +435,10 @@ export function pickLane(avail, history, {discoveryShare = 0.2, backfillShare = 
 
 // Registrácia pozorovania zoznamu do katalógu; vráti štatistiku pre telemetriu.
 // complete: či pass skončil s nextPage=false. Neúplný pass NIKDY neodstráni zápasy.
-export function ingestList(data, now, matches, views, catalogue, {complete}) {
-  const scan = listScan(data);
-  const cat = catalogueOf(data);
+export function ingestList(scan, now, matches, views, catalogue, {complete}) {
   const stats = {sports: 0, matchesNew: 0, matches: 0, srl: 0, viewsDeclared: 0};
   const declaredByView = new Map();
-  for (const [sid, s] of cat) {
+  for (const [sid, s] of scan.sports) {
     stats.sports++;
     catalogue.sports.set(sid, {id: sid, name: s.name, declaredTotal: s.declaredTotal, at: now});
     for (const view of s.views) {
@@ -473,8 +471,7 @@ export function ingestList(data, now, matches, views, catalogue, {complete}) {
 }
 
 // Pozorovanie detailu: aktualizuje vek a štruktúru zápasu v katalógu.
-export function ingestDetail(data, now, matches) {
-  const scan = detailScan(data);
+export function ingestDetail(scan, now, matches) {
   if (!scan || scan.id === null) return null;
   matches.observe(scan.id, {
     detailAt: now, countTables: scan.tables || undefined, superSportId: scan.superSportId ?? undefined,

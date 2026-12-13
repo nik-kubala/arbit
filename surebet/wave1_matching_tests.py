@@ -225,6 +225,27 @@ def test_p2_sportradar_anchor_bridge_and_three_state_dt() -> None:
     assert len(v_w1) == 1
     assert len(v_w1[0].members) == 3
     assert v_w1[0].identity_proof.anchor_bridge is True
+    # Zhodný BR identifikátor smie urýchliť iba auditovaný prúd, nie LIVE ani cudzí namespace.
+    for origin, namespace, expected in (("prematch", "sportradar", True),
+                                         ("live", "sportradar", False),
+                                         ("prematch", "sourceId", False)):
+        perix = _ev("MonacoBetSK", "soccer", "Premier League", "Arsenal", "Chelsea",
+                    eid="513778659", origin=origin, ext_refs={namespace: "74000001"})
+        groups = _verified(matcher.resolve_verified([[e_f], [perix]], evidence=ev_snap, anchor_bridge=True))
+        snapshot = overlap_export.OverlapProducer().build_and_publish(verified_events=groups)
+        hints = overlap_contract.parse_overlap_snapshot(snapshot).books.get("MonacoBetSK", {})
+        assert ("513778659" in hints) == expected
+        if expected:
+            assert hints["513778659"].priority_multiplier() < 1
+    for origin, namespace, expected in (("prematch", "stake-betradar", True),
+                                         ("live", "stake-betradar", False),
+                                         ("prematch", "stake-slug", False)):
+        stake = _ev("Stake", "soccer", "Premier League", "Arsenal FC", "Chelsea FC",
+                    eid="fixture-uuid", origin=origin, ext_refs={namespace: "74000001"})
+        groups = _verified(matcher.resolve_verified([[e_f], [stake]], evidence=ev_snap, anchor_bridge=False))
+        snapshot = overlap_export.OverlapProducer().build_and_publish(verified_events=groups)
+        hints = overlap_contract.parse_overlap_snapshot(snapshot).books.get("Stake", {})
+        assert ("fixture-uuid" in hints) == expected
 
     # 2) Prehodená orientácia sa správne odhalí a opraví aj pri odlišných názvoch
     e_n_swap = _ev("NikeSK", "soccer", "Anglicko 1", "FC Chelsea", "Arsenal",

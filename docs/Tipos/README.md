@@ -40,10 +40,7 @@ Dátum: 5. 12. 2026 · Stav: **offline implementácia pripravená na integráciu
 
 ## 3. Požiadavky na zmeny u vlastníkov zdieľaných vrstiev (Contract Change Requests)
 
-1. **Shared Core — `surebet/ingestion/store.py` (optimalizácia delty pre per-market potvrdenia):**
-   - *Pozorovanie:* `OddsStore.apply()` pri `Batch.confirmed` posúva iba `Fixture.confirmed_at`, nie `Market.confirmed_at`.
-   - *Aktuálne bezpečné riešenie v Tipos adaptéri:* rýchla vrstva po aditívnom zlúčení emituje aktualizovaný `Fixture` v `Batch.fixtures`, aby mal každý potvrdený trh presný `m.confirmed_at` a ostatné trhy ostali nedotknuté.
-   - *Požadovaná zmena do budúcna:* voliteľné pole `market_confirmed: tuple[tuple[str, tuple[str, ...], float], ...]` v `Batch` na zníženie veľkosti delty pri nezmenených kurzoch rýchlej vrstvy.
+1. **Shared Core — potvrdenia jednotlivých trhov (R3):** Pri nezmenenom obsahu posiela adaptér v `Batch.market_confirmed` identitu zápasu, trhu a čas pozorovania. Zmena obsahu alebo identity vyžaduje celý zápas. Platí aj pre neúplné stránky pri vypnutom `fast_cycle`. Ak úplný detail dorazí po novšej čiastočnej odpovedi, zlúčený zápas už nemá príznak `partial_overview`. Čas hlavičky neklesá a nepotvrdzuje ostatné trhy.
 2. **Shared Core — `surebet/bookmaker_config.py` & `surebet/config.py` (konfigurácia a reálny proxy transport):**
    - Vystaviť v centrálnej schéme voliteľné parametre pre Tipos: `fast_cycle_sec` (predvolene `0` v legacy, odporúčané `45.0` po aktivácii), `page` (predvolene `100`, testovateľné `200`), `exclude_srl` (predvolene `True`), `freshness_mode` (`legacy` | `unified_300s`).
    - Napojiť `ProxySpec` priamo do `PoliteHTTP` transportu (v adaptéri je aktuálne pripravený fail-closed guard: ne-direct proxy bez transportu vráti `blocked`/0 volaní a nikdy nespadne na direct).
@@ -104,3 +101,29 @@ Tento záznam nahrádza staršie prevádzkové inštrukcie §5; historické expe
 Po oprave: 146 pozorovaní externých TCP spojení procesu za 170 s, všetky na nakonfigurovanú proxy (vzorkovanie, nie záznam každého paketu). Neskorší stav: 2 úplné prechody, 123 začatých požiadaviek, 122 úspešných výsledkov, 1 bez výsledku v snímke; 1 914 zápasov, 133 820 trhov, 578 817 výberov, 77 423 klasifikovaných trhov. Scanner aj Inspector prijali PREMATCH; v Inspectore p50/p95 veku trhov približne 131/151 s. Cieľ a tvrdý strop 10 req/s, naučené tempo aj adaptívny strop 1 req/s. Interval zahŕňajúci pauzu medzi dávkami: 2 štarty / 120,3 s; nie ustálená priepustnosť. V tejto snímke `fast_passes=0`: nejde o dôkaz samostatného rýchleho cyklu.
 
 Jednotlivé pripnutia a návrat bez zásahu do Fortuny alebo guardu: `docs/remote-server-deployment.md`, časť „Overenie zberu po d92c231“ na vetve `hotfix/collector-activation-d92c231`.
+
+## 8. Neúplná odpoveď PREMATCH (lokálna oprava 13. 12. 2026)
+
+`NoChange` ani chýbajúca snímka nie sú pokyn na vymazanie ponuky. Katalóg musí obsahovať aspoň jeden nevirtuálny šport s ID. Stránka bez stromu potrebuje explicitný nulový počet zápasov. Pri chybe stránky zostáva šport nedokončený, ostatné pokračujú. Pri chybe katalógu po úspešnom prechode hlási `adapter.operational_state` stav `DEGRADED` s dôvodom, po uplynutí platnosti `STALE`. Staré potvrdenia sa neposúvajú. Ďalší úspešný prechod odstráni chybu.
+
+`proxy_error` označuje chybu proxy vrstvy, HTTP 407 autentifikáciu proxy. Samotný `timeout` neurčuje vinníka. `invalid_json` ani chyba protobuf nie sú úspech zberu. Pri `ACCESS-STOP` sa nepokračuje ani nemení trasa; bežná obnova rešpektuje pôvodné tempo a pauzy.
+
+## 9. Potvrdenia po stránkach a priority PREMATCH (lokálne, 13. 12. 2026)
+
+Platné stránky sa uplatnia priebežne. Ak v zápase chýba predtým známy trh, rozhodnutie o jeho odobratí čaká na koniec športu. Pri chybe ďalšej stránky, opakovanom ID, zmene počtu alebo nedostatku detailov zostane šport neúplný. Spracujú sa len prijaté trhy; chýbajúcim zostane pôvodný čas aj expirácia. `partial_markets_confirmed` odlišuje takéto prírastkové potvrdenia od rýchlej vrstvy. Bez deklarovaného počtu naďalej určuje koniec krátka stránka. Pri nových typoch sa úzky prechod preruší a šport sa raz prejde so širším `GameIds`.
+
+Plný prechod uprednostní športy so zhodnými zápasmi alebo `boost`, žiadny nevynechá. Rýchly prechod pri známych cieľoch číta len ich športy po stránku s posledným cieľom, inak prechádza klasifikované športy. Nenahrádza presné overenie výberu. Pri `fast_cycle_sec=0` sa samostatne nespúšťa. `workers` je horná hranica: pri intervale HTTP 4 s sa o rozpočet uchádzajú najviac dvaja pracovníci športov naraz. Tempo, trasa, pauzy a `ACCESS-STOP` sa nemenia.
+
+Pri poklese `UnpaginatedEventCount` (napr. 413 → 412) sa stránkovanie zastaví na aktuálnej hranici. Rozpor zostáva dôvodom neúplnosti: žiadne odoberanie podľa neprítomnosti.
+
+Pre `AdaptiveRate` je dopytom prekročený čas prechodu alebo zmeškaný cieľ priority pri plánovaní. Ten je polovica `max(15 s, fast_cycle_sec alebo cycle_sec)`. Rozhoduje najstaršie platné potvrdenie otvoreného klasifikovaného trhu s ponukou na budúcom prioritnom zápase, nie vek hlavičky, iného zápasu či samotné `pending`. Dopyt nie je príkaz zvýšiť tempo: zostáva vyhodnotenie využitia, latencie a chýb spoločným regulátorom.
+
+Pri vypnutej rýchlej vrstve a platnej priorite sa ďalší **celý** prechod plánuje už na jej termín od začiatku prechodu (pri 180 s po 90 s). Ak zber trval dlhšie, ďalší začne bez dodatočného čakania, stále cez ten istý HTTP rozpočet. Po chybe alebo neúplnej stránke zostáva pôvodný interval a platia všetky pauzy. `capacity.shortest_target_sec` je cieľ pri plánovaní, nie nameraný vek ani príkaz na zrýchlenie.
+
+R5: Ak všetky stránky sedia, ale `DetailCount` prevyšuje počet rôznych ID trhov, chýbajú **trhy**, nie zápas. `short_details` uvádza šport, zápas, `skip`, čas, očakávaný a prijatý počet. `pending.markets` bráni `discovery_complete`, nie prioritnému budeniu. Po stabilnom stránkovaní sú úplní susedia autoritatívni; krátky zápas iba pridáva skutočne prijaté trhy s vlastným časom.
+
+Po plnom prechode bez chyby a bez medzier stránok sa striedavo preverí najviac jeden taký zápas cez `GetWebStandardEventExt` v tom istom rozpočte, bez opakovania pri expirácii session. Iba zhodný aktuálny PREMATCH detail s vlastným úplným počtom môže nahradiť ponuku a uzavrieť medzeru. Pri chybe ostáva medzera, pri chybe prenosu aj pôvodný interval. C4 overenia sú nezávislé.
+
+`adapter.last_repair` drží posledný výsledok aj medzi prechodmi. Páruj `pass`, `fixture` a `bulk_at` s prechodom a stránkou; `reason` je prvá neúspešná kontrola alebo `applied`. Pri `detail_count` porovnaj `unique` s `declared` v Ext, počet duplicít je `rows − without_id − unique`. `repair_error=null` neznamená úspech. `capacity.priority_sports` je počet športov s použiteľnou prioritou pri plánovaní, nie počet všetkých zhôd v Inspectore.
+
+Pri prerušení môže `pass` označovať nedokončený pokus. V `capacity` porovnaj `planned_at`, dostupnosť a vek C3 (`overlap_available`, `overlap_age_sec`, `overlap_error`), počet zhôd `overlap_matches`, kandidátov vrátane boostu `priority_candidates`, otvorených budúcich z nich `priority_open` a až potom `priority_sports` po kontrole trhu a TTL.

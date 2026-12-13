@@ -357,7 +357,7 @@ def load_bookmaker_config(path: str | Path | None = None, *,
                 key=key,
                 bookmaker=auth.bookmaker,
                 enabled=auth.active_restriction is None,
-                mode="native" if key in ("fortuna", "tipos") else "cdp",
+                mode="native" if key in ("fortuna", "tipos", "monacobet") else "cdp",
                 authoritative_source="legacy_fallback",
                 source_authorization=auth,
                 operator_desired_max_rps=eff,
@@ -436,7 +436,7 @@ def load_bookmaker_config(path: str | Path | None = None, *,
         if not isinstance(explicit_enabled, bool):
             raise ConfigError(f"bookmakers.{key}.enabled musí byť boolean")
         enabled = explicit_enabled and auth.active_restriction is None
-        mode = str(entry_raw.get("mode") or ("native" if key in ("fortuna", "tipos") else "cdp"))
+        mode = str(entry_raw.get("mode") or ("native" if key in ("fortuna", "tipos", "monacobet") else "cdp"))
         desired = _num(entry_raw.get("desired_max_rps", auth.legacy_operating_rps),
                        f"bookmakers.{key}.desired_max_rps", allow_none=True, min_val=0.05)
         eff_ceiling = _compute_effective_ceiling(auth, desired)

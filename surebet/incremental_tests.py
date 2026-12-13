@@ -551,6 +551,31 @@ def _edges() -> None:
         assert got == _rows(arbitrage.find_surebets(events, now=NOW, **kw)), kw
         return got
 
+    # Jediná kniha nestačí, no chýbajúci vek sa počíta aj pri nej. Pridanie druhej nesmie minúť tip.
+    solo, memo = btts(), ArbMemo()
+    no = solo.markets["btts"].pop("no")
+    assert memo.undated([solo], 30, None, None, NOW) == 1
+    solo.markets["btts"]["yes"][0] = Quote("A", 2.2, updated=NOW)
+    memo.sweep()
+    assert memo.undated([solo], 30, None, None, NOW) == 0
+    assert not same(memo, [solo], max_age_sec=30)
+    memo.sweep()
+    assert not memo.sigs
+    solo.markets["btts"]["no"] = no
+    assert same(memo, [solo])
+
+    # Potvrdenie mení nohu, nie výsledok výpočtu. Expirácia a zmena rodiny ho musia zrušiť.
+    a, memo, families = btts(), ArbMemo(), {"A": "A", "B": "B"}
+    for offset in (-2, -1):
+        for qs in a.markets["btts"].values():
+            qs[0] = replace(qs[0], updated=NOW + offset, expires=NOW + 1)
+        assert same(memo, [a], family=families.__getitem__, max_age_sec=30)
+    assert memo.sig_misses == 1 and memo.hits == 1
+    assert not memo.find_surebets([a], family=families.__getitem__, max_age_sec=30, now=NOW + 2)
+    assert same(memo, [a], family=families.__getitem__, max_age_sec=30)
+    families["B"] = "A"
+    assert not same(memo, [a], family=families.__getitem__, max_age_sec=30)
+
     # prestavaný kurz s rovnakou hodnotou iného typu: Decimal nie je platná cena
     a, memo = btts(), ArbMemo()
     assert same(memo, [a])
@@ -564,6 +589,16 @@ def _edges() -> None:
     with patch("time.time", side_effect=[NOW, NOW + 1]):
         got = arbitrage.classify_opportunities([], pgs, confirmed_raw=[], engine=ArbMemo())
     assert len(ref.provisional) == 1 and _rows(got) == _rows(ref)
+    # Druhý beh berie len confirmed. Vynechanie cenzu nesmie predĺžiť TTL ani zmeniť vylúčenie.
+    quiet, memo = btts("A:3", NOW + .5), ArbMemo()
+    for qs in quiet.markets["btts"].values():
+        qs[0] = replace(qs[0], updated=NOW)
+    for at, excluded in ((NOW, ["c"]), (NOW + .5, ["c"]), (NOW + 1, ["c"]), (NOW, ["a"])):
+        args = dict(now=at, max_age_sec=30, exclude=excluded)
+        full = arbitrage.classify_opportunities([quiet], pgs, **args)
+        fast = arbitrage.classify_opportunities([quiet], engine=memo, count_stale=False, **args)
+        assert _rows(fast.confirmed) == _rows(full.confirmed)
+        assert bool(fast.confirmed) == (at <= NOW + .5 and "a" not in excluded)
     # vlastná funkcia rodín (mapovanie sa mení), nehashovateľný callable, zmena BOOK_FAMILY za behu
     a, memo, aliases = btts(), ArbMemo(), {}
     assert same(memo, [a], family=lambda b: aliases.get(b, b))

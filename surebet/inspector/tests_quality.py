@@ -85,6 +85,31 @@ def test_catalogue_price_after_detail_expiry():
         history.close()
 
 
+def test_confirmation_then_redefinition():
+    import json
+
+    now = [1000.]
+    clock = lambda: now[0]
+    store = OddsStore(clock)
+    with TemporaryDirectory() as tmp:
+        history = History(str(Path(tmp) / "events.sqlite"), clock=clock, min_free_mb=0)
+        tracker = Tracker(history, clock)
+        market = Market("a", "A", (Selection("x", "X", 2.), Selection("y", "Y", None)), confirmed_at=1000.)
+        for seq, m in enumerate((market, replace(market, confirmed_at=1021.),
+                                 replace(market, name="B", confirmed_at=1022.)), 1):
+            now[0] = m.confirmed_at
+            fx = Fixture("f", "Fixture", "1", 1000., 60., markets=(m,))
+            batch = Batch("book", "feed", "e", seq, SNAPSHOT if seq == 1 else DELTA, now[0],
+                          Health(True, "ok", ttl=600.), after=None if seq == 1 else seq - 1, fixtures=(fx,))
+            validated = {}
+            applied = store.apply(batch, validated=validated)
+            tracker.ingest(batch, applied.status, validated)
+        counts = tracker.quality_view("book", "feed", False, 1080.)[0]["1"]
+        assert counts["unchanged"] == 1 and counts["confirmed_selections"] == 2
+        assert [json.loads(row)["k"] for row in tracker.since(0)[0]] == ["src_snapshot", "market_redefined"]
+        history.close()
+
+
 def run():
     f = Fixture("f", "Fixture", "1", 995, 20, markets=(
         Market("a", "A", (Selection("1", "A", 2), Selection("2", "B", 3))),
@@ -112,6 +137,7 @@ def run():
     assert [percentiles[k] for k in ("p50", "p90", "p95", "p99")] == [19, 35, 37, 39]
     test_throughput()
     test_catalogue_price_after_detail_expiry()
+    test_confirmation_then_redefinition()
     efficiency = {}
     request_yield((60, 100, 0, {"price": 2}), (120, 115, 0, {"price": 5}), efficiency)
     assert efficiency["changes_per_request"] == .2

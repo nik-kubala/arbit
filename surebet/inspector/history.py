@@ -279,7 +279,8 @@ class History:
 
     def _bounds(self) -> tuple[int | None, int | None]:
         with self._rl:
-            return self._r.execute("SELECT min(q), max(q) FROM entries").fetchone()
+            # Samostatné agregácie použijú oba konce PRIMARY KEY namiesto prechodu celej histórie.
+            return self._r.execute("SELECT (SELECT min(q) FROM entries), (SELECT max(q) FROM entries)").fetchone()
 
     def _delete_before(self, cutoff: int) -> int:
         total = 0

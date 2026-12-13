@@ -19,11 +19,12 @@ Pri spoločnom vydaní vložiť pod **`bookmakers.stake`** existujúcej centrál
 }
 ```
 
-`desired_max_rps` je požiadavka operátora, nie povolenie ani cieľ, ktorý sa musí dosiahnuť. Zdrojový rozpočet v tejto vetve zachováva schválený strop 1/s a technický 5/s: aj po samostatnom povolení zberu je efektívny strop `min(10, 1, 5) = 1/s`. Dva workery nezískavajú dva rozpočty. Zvýšenie skutočného stropu vyžaduje samostatné rozhodnutie a dôkaz. Zmena proxy nesmie slúžiť na obnovu odmietnutého prístupu.
+`desired_max_rps` nie je cieľ, ktorý sa musí dosiahnuť. Rozhoduje spoločný rozpočet, jeho autorizovaný a technický strop a aktuálna hodnota `AdaptiveRate`. Bez čitateľného centrálneho rozpočtu zberač používa bezpečný strop 1/s. Workery nemajú samostatné rozpočty. Zmena proxy nesmie slúžiť na obnovu odmietnutého prístupu.
 
 ## Zber a overenie tipu
 
 * **Pozadie:** sedem doložených bežných športov a dynamické ešporty → `slugSport.tournamentList` → stránky po 50 zápasoch → všetky vrátené skupiny, šablóny, trhy aj výsledky, nielen víťaz. SRL/simulácie sú vylúčené. Limity strán a vnorených polí sú medzery pokrytia; bez deklarovaného celkového počtu nejde o 100 %. Čiastočný detail nesmie zmazať súrodencov.
+* **Interval pozadia v `unified_300s`:** pri úplnom jednostránkovom prechode bez overeného prekrytia alebo boostu môže počet otvorených trhov s aktívnou cenou skrátiť cieľ: 1–16 trhov → 120 s, 64 → 60 s, od 114 → 45 s. Kratší cieľ podľa štartu má prednosť (do hodiny 30 s). Ide o plánovanie, nie záruku veku ani predĺženie platnosti. Neúplný prechod, nulová výťažnosť alebo chýbajúci čas celého turnaja tento prepočet nezapnú.
 * **Rýchla vrstva:** spoločný signál prekrytia a príležitostí podľa natívnych ID, vek pozorovania a rezerva pre zápasy mimo prekrytia. Rovnaký pool a `AdaptiveRate` obsluhujú aj `slugFixture(fixture:$f)`: jeden zápas podľa uloženého slugu, nie celý turnaj. Užší serverový dotaz na jeden kurz nie je doložený.
 * **Publikovanie:** `fixture.id → market.extId → outcome.extId` musí zodpovedať otvorenej ponuke; podobná cena nestačí. Nová hlavička neobnovuje trhy. TTL 300 s slúži na nájdenie kandidáta; Inspector znovu skontroluje presný výber, podmienky publikovania, high-ROI pravidlo a prepočíta zisk. Samotné HTTP 200 ani potvrdenie prijatia zberačom nie sú cenovým dôkazom.
 * **Význam:** archivované mapy rozlišujú napr. futbalový výsledok/DC, BTTS, polčas, hokej s OT/bez OT a vybrané setové trhy. Neznámy špecifikátor, neurčitá orientácia, celé alebo štvrťové čiary nepridávajú nový dôkaz settlementu. Natívny trh je viditeľný aj bez klasifikácie; nejednoznačnosti patria do Review Queue/XLSX. Bez kurzových pravidiel Stake zostáva varovanie pri porovnaní. Inspector ponúka len odkaz na doložený zápas, nie trh ani vyplnený tiket.

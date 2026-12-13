@@ -3137,8 +3137,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if config.SILENT_BOOKS:
             # quiet beh si prepočítava sám: confirmed_raw z find_split je BEZ exclude (WP4.3)
             kw.pop("confirmed_raw", None)
-            quiet = classify_opportunities(pair_events, groups, config.TOTAL_STAKE,
-                                           exclude=config.SILENT_BOOKS, engine=engine, **kw)
+            # Z druhého PREMATCH behu čítame len confirmed. Samotné hľadanie vždy znova overí vek.
+            quiet = classify_opportunities(pair_events, groups if live else None, config.TOTAL_STAKE,
+                                           exclude=config.SILENT_BOOKS, engine=engine, count_stale=live, **kw)
             # Opportunities je (zmrazená) dataclass – nový objekt cez replace, žiadne priradenie atribútu
             ops = replace(ops, confirmed=quiet.confirmed + [x for x in ops.confirmed if _is_silent(x)])
         if count:
@@ -3537,8 +3538,11 @@ def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="ukážkové dáta, bez API")
     ap.add_argument("--once", action="store_true", help="jedno skenovanie a koniec")
+    ap.add_argument("--profile-scan", action="store_true", help="CPU profil jedného skenu (iba --demo --once)")
     mode.add_argument("--live-once", action="store_true", help="jeden LIVE sken a koniec")
     args = ap.parse_args()
+    if args.profile_scan and not (args.demo and args.once):
+        ap.error("--profile-scan vyžaduje --demo --once")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     demo_dir = None
@@ -3587,23 +3591,28 @@ def main():
         _atexit.register(ControlServer(os.environ["SUREBET_CONTROL_SOCKET"], _quiesce_and_drain).start().close)
     if config.GC_FULL_SEC:
         gc.set_threshold(*gc.get_threshold()[:2], 1_000_000)   # gen2 automaticky prakticky nikdy, ručne nižšie
+        if config.INGEST_REQUIRE_REMOTE and gc.get_threshold()[0] == 700:
+            # Krátkodobé objekty dekodéra nechaj zaniknúť pred prechodom mladej generácie.
+            gc.set_threshold(500_000, *gc.get_threshold()[1:])
     last_gc = time.monotonic()
     while not _QUIESCE.is_set():
         started = time.time()
         try:
-            n_scan = globals().get("_N_SCAN", 0) + 1
-            globals()["_N_SCAN"] = n_scan
-            if n_scan % 100 == 20:               # občas profil jedného skenu (panel: /api/profile)
+            # Na Pythone 3.13 cProfile spomaľuje aj súbežné čítanie dávok v iných vláknach.
+            if args.profile_scan:
                 import cProfile
                 import io
                 import pstats
-                pr = cProfile.Profile()
-                pr.enable()
-                scan_once(providers, notifier, sent, first_seen, feed=feed)
-                pr.disable()
+                log.info("Profilujem jednorazový demo sken (cProfile)")
+                with cProfile.Profile() as pr:
+                    scan_once(providers, notifier, sent, first_seen, feed=feed)
                 buf = io.StringIO()
                 pstats.Stats(pr, stream=buf).sort_stats("cumulative").print_stats(45)
-                Path("scan_profile.txt").write_text(buf.getvalue(), encoding="utf-8")
+                profile = Path("scan_profile.txt")
+                tmp = profile.with_suffix(".tmp")
+                tmp.write_text(buf.getvalue(), encoding="utf-8")
+                tmp.replace(profile)
+                log.info("Profil skenu uložený do %s", profile)
             else:
                 scan_once(providers, notifier, sent, first_seen, feed=feed)
         except Exception:

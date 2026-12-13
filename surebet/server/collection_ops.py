@@ -19,8 +19,9 @@ from .memory_monitor import read_guard_journal
 
 PREFIX = "surebet-server-"
 BOOKS = {"fortuna": "FortunaSK", "tipos": "Tipos", "nike": "NikeSK",
-         "synottip": "Synottip", "stake": "Stake", "tipsport": "TipsportSK"}
-NATIVE = ("fortuna", "tipos")
+         "synottip": "Synottip", "stake": "Stake", "tipsport": "TipsportSK",
+         "monacobet": "MonacoBetSK"}
+NATIVE = ("fortuna", "tipos", "monacobet")
 BROWSER = tuple(k for k in BOOKS if k not in NATIVE)
 DENIALS = ("denied", "auth_required", "rate_limited", "challenge")
 STRICT = ("nike", "stake")          # zberač musí mať grant (CAS claim) aktuálnej generácie

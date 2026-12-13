@@ -183,14 +183,23 @@ assert.equal(trimFixture({id: 'uuid-1', slug: 'a-b', group: [{name: 'main', temp
   const w = world((q) => (isDisc(q) ? discPage([trow('cat', 't')]) : resp()));
   const c = new StakeCollector(w.d);
   await c.discover('soccer');
+  const lastOk = c.stat.lastOk;
   await c.pass('soccer|cat/t');
   assert.equal(posts(w).length, 0, 'chýbajúci fixtureList by s rows: 0 zmazal kurzy turnaja');
   assert.equal(c.stat.invalid, 1);
+  assert.deepEqual([c.stat.ok, c.stat.fail, c.stat.lastOk], [1, 1, lastOk]);
+  resp = () => ({data: {slugTournament: null}});
+  assert.equal(await c.pass('soccer|cat/t'), false);
+  assert.deepEqual([c.stat.ok, c.stat.fail, c.stat.invalid, c.stat.lastOk], [1, 2, 2, lastOk]);
+  assert.equal(c.tours.get('soccer|cat/t').passFail, 2);
+  assert.equal(c.blocked(), false);
   resp = () => fxPage([]);                            // prázdny (ale platný) zoznam sa posiela – turnaj nemá zápasy
   await c.pass('soccer|cat/t');
   assert.equal(posts(w).length, 1);
   assert.equal(posts(w)[0].data.rows, 0);
   assert.deepEqual(posts(w)[0].data.fx, []);
+  assert.equal(c.tours.get('soccer|cat/t').passFail, 0);
+  assert.deepEqual([c.stat.ok, c.stat.fail], [2, 2]);
 }
 
 // --- 9. Panel bez plánu brány: jedna požiadavka, bez stránkovacích polí (dnešný tvar pre starý panel)
@@ -258,6 +267,30 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   assert.equal(out.errors.length, 1, 'errors sa vrátia ako signál, nie ticho prázdny zoznam');
   assert.equal(c.stat.gql_errors, 1);
   assert.equal(c.stat.ok, 0);
+}
+{
+  const w = world(() => ({errors: [{message: 'Please try again in a few minutes.'}]}));
+  const c = new StakeCollector(w.d);
+  assert.equal(await c.discover('soccer'), false);
+  assert.deepEqual([c.stat.gql_errors, c.stat.invalid, c.stat.ok, c.stat.fail], [1, 0, 0, 1]);
+  assert.equal(c.blocked(), false);
+}
+{
+  let status = 0;
+  const w = world(() => ({__raw: {s: status, t: '{"data":null}'}}));
+  const c = new StakeCollector(w.d);
+  for (let i = 0; i < 7; i++) {
+    await c.gql(Q_ESPORTS, {}, 'discovery');
+    w.t = Math.max(w.t, c.adaptive.backoff);
+    w.plan.at = w.t;
+  }
+  assert.equal(c.pageFail, 7);
+  status = 200;
+  await c.gql(Q_ESPORTS, {}, 'discovery');
+  status = 0;
+  await c.gql(Q_ESPORTS, {}, 'discovery');
+  assert.equal(c.pageFail, 1, 'odpoveď bez data prerušila sériu výpadkov karty');
+  assert.deepEqual([c.stat.invalid, c.stat.ok, c.stat.fail], [1, 0, 9]);
 }
 {
   const w = world(() => -3);
@@ -930,6 +963,55 @@ const richFixture = (i, markets, opts = {}) => {
   assert.equal(c.pickJob(w.t), null, 'čerstvý turnaj nie je splatný ani pri najvyššej výťažnosti');
 }
 
+// Nečakaj tri minúty na vzdialenú, ale otvorenú ponuku.
+{
+  const key = 'soccer|cat/future';
+  const w = world(() => fxPage([richFixture(1, 16)]), {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  seed(c, w, [key]);
+  await c.pass(key);
+  w.t += 119;
+  assert.equal(c.pickJob(w.t, false), null);
+  w.t += 1;
+  assert.equal(c.pickJob(w.t, false)?.key, key, 'aj stredne veľký turnaj má dostať pravidelný slot');
+}
+
+// Aj riedky blízky turnaj si zachová 30 s cieľ; hustý vzdialený nemusí čakať na voľný slot.
+{
+  const thin = 'soccer|cat/thin', rich = 'soccer|cat/rich';
+  const w = world((_, v) => {
+    const f = v.tournament === 'thin' ? richFixture(1, 1) : richFixture(2, 150);
+    if (v.tournament === 'thin') f.data.startTime = new Date((w.t + 900) * 1000).toISOString();
+    return fxPage([f]);
+  }, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  seed(c, w, [thin, rich]);
+  await c.pass(thin);
+  await c.pass(rich);
+  w.t += 30;
+  assert.equal(c.pickJob(w.t, false)?.key, thin);
+  await c.pass(thin);
+  w.t += 15;
+  assert.equal(c.pickJob(w.t, false)?.key, rich);
+}
+
+// Spusti výraz prehliadača aj dekóder vrátane znakov vyžadujúcich escapovanie a chyby v HTTP 200.
+{
+  const key = 'soccer|cat/escaped';
+  const row = fixture(1, true, {name: 'A "B"\\C\nD'});
+  let reply = fxPage([row]);
+  const w = world(() => null);
+  const c = new StakeCollector(w.d);
+  seed(c, w, [key]);
+  w.d.evalAsync = expr => Function('location', 'fetch', `return ${expr}`)(
+    {hostname: 'stake.com'}, async () => new Response(JSON.stringify(reply)));
+  assert.equal(await c.pass(key), true);
+  assert.equal(posts(w)[0].data.fx[0].name, row.name);
+  reply = {errors: [{extensions: {code: 'FORBIDDEN'}}]};
+  assert.equal(await c.pass(key), false);
+  assert.equal(c.blocked(), true);
+}
+
 // Pri voľnej kapacite opätovne potvrď celú výnosnú stránku, ale nikdy nie na úkor splatného pozadia.
 {
   const hi = 'soccer|cat/rich', lo = 'soccer|cat/sparse';
@@ -939,7 +1021,7 @@ const richFixture = (i, markets, opts = {}) => {
   const c = new StakeCollector(w.d);
   seed(c, w, [hi, lo]);
   await c.pass(hi);
-  w.t += 45;
+  w.t += 37;
   assert.equal(c.pickJob(w.t)?.key, lo, 'najprv povinné pokrytie aj za jednu cenu');
   await c.pass(lo);
   assert.equal(c.pickJob(w.t, false), null, 'nepridávaj predčasnú prácu do plnej fronty');

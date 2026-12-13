@@ -2114,6 +2114,46 @@ def test_nike_lifecycle_health_and_staleness() -> None:
             locks.release_all()
 
 
+def test_nike_real_confirmation_survives_watermark_shrink() -> None:
+    from ..bookmakers.nike.tests import AT, _detail, load, page
+
+    a, b = load()["details"][:2]
+    clock = _Clock(AT)
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["nike"], tmp, clock=clock, lock_dir="")
+        assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+
+        def pump(*items):
+            payload = [dict(item, generation=1) for item in items]
+            assert gw.ingest(payload, "prematch")["accepted"] == len(items)
+            gw.pump()
+            return gw.store.sources("NikeSK")[0]
+
+        initial = pump(_detail(a, AT))
+        fx, = initial.fixtures
+        ttl = fx.max_age
+        assert initial.usable
+        clock.t = AT + ttl - 20
+        renewed = pump(_detail(a, clock.t))
+        assert renewed.usable and renewed.counters["market_confirmed"] == len(fx.markets)
+        clock.t += 5
+        assert len(pump(page(b, at=clock.t, pid="1000", end="done"), _detail(b, clock.t)).fixtures) == 2
+        clock.t = AT + ttl + 1
+        empty = {"sportEvents": [], "bets": [], "hasMoreBets": False}
+        remaining = pump(page(empty, at=clock.t, pid="2000", started=clock.t - 1, end="done"))
+        survivor, = remaining.fixtures
+        assert survivor.id == fx.id and remaining.usable, remaining.reasons
+        assert gw.sites["nike"].fresh_smax == AT + 2 * ttl - 20
+
+        clock.t = AT + 400
+        recovered = pump(_detail(a, clock.t))
+        assert recovered.usable and recovered.fixtures[0].confirmed_at == clock.t
+        assert gw.sites["nike"].fresh_smax == clock.t + ttl
+        clock.t += ttl + 1
+        silent = pump(_nike_state({"nike_lifecycle": "ingesting"}, clock.t))
+        assert not silent.usable and silent.state == "stale"
+
+
 def test_nike_last_accepted_capture_timestamp() -> None:
     """Produkčná observabilita: status nesie čas capture poslednej prijatej položky Niké
     (odozva capture->brána vrátane fronty uploadu); je to len telemetria, nie zdravie."""
@@ -2435,6 +2475,7 @@ def run() -> None:
     test_nike_marker_fencing_and_denial_fail_closed()
     test_nike_late_arrivals_after_rotation()
     test_nike_lifecycle_health_and_staleness()
+    test_nike_real_confirmation_survives_watermark_shrink()
     test_nike_last_accepted_capture_timestamp()
     test_nike_unclaimed_generation_is_rejected()
     test_nike_verify_result_fencing()

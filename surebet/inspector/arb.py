@@ -32,6 +32,7 @@ from ..arbitrage import classify_opportunities
 from ..ingestion.contract import Fixture, OPEN
 from ..ingestion import deeplink, freshness
 from ..ingestion.contract import market_confirmed_at
+from ..incremental import ArbMemo
 from ..incremental_match import MatchMemo
 from ..matcher import current_cohort, resolve_verified
 from ..match_store import MatchStore, evidence_snapshot
@@ -281,6 +282,7 @@ class Lane:
         self._active: dict = {}
         self._candidates = confidence.CandidateMemo()
         self._match = {False: MatchMemo(), True: MatchMemo()}
+        self._prematch = ArbMemo()
         self._diagnostic_stamps: dict = {}
         self._diagnostic_revision = None
         self._diagnostic_family = None
@@ -305,7 +307,8 @@ class Lane:
                                         anchor_bridge=self.params.get("anchor_bridge", False))
             comp.resolved[live] = resolved
             counts["identity_decisions"][phase] = resolved.decisions[:200]
-            ops = classify_opportunities(resolved.confirmed, **ph.options)
+            options = ph.options if live else dict(ph.options, engine=self._prematch)
+            ops = classify_opportunities(resolved.confirmed, **options)
             comp.found += [(sb, live, ph.max_age, None) for sb in ops.confirmed + ops.provisional]
             if not self.params["diagnostic"]:
                 continue
@@ -318,7 +321,7 @@ class Lane:
                                                       stamp_changed=0, native_invalid=0, below_threshold=0)
             if plan.groups:
                 before = len(comp.found)
-                for sb, rating, native in ArbSearch._diagnostic_opps(ph.exports, resolved, plan, ph.options):
+                for sb, rating, native in ArbSearch._diagnostic_opps(ph.exports, resolved, plan, options):
                     if rating["score"] < self.params["min_confidence"]:
                         diag["below_threshold"] += 1
                         comp.sigs[sb_sig(sb)] = {"stage": "below_threshold", "verified": False,
@@ -326,6 +329,7 @@ class Lane:
                         continue
                     comp.found.append((sb, live, ph.max_age, (rating, native)))
                 diag["candidates"] = len(comp.found) - before   # matematicky ziskové nad min. maržou a prahom
+        self._prematch.sweep()
         return comp
 
     # ------------------------------------------------------------------ kontrola a životný cyklus (pod zámkom)

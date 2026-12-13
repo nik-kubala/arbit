@@ -56,9 +56,9 @@ export class AdaptiveRate {
     this.reset(d.now());
   }
   reset(now) {
-    this.since = now;
+    this.since = Math.max(now, this.backoff);
     this.n = this.ok = this.transient = this.pressure = this.discovery = this.refresh = 0;
-    this.hist = BUCKETS.map(() => 0);
+    this.latencies = [];
     this.waitHist = BUCKETS.map(() => 0);
     this.timed = this.waitCount = 0;
   }
@@ -87,7 +87,7 @@ export class AdaptiveRate {
   useTransportTiming() { this.transportTimed = true; }
   recordTransportTiming(queueWaitMs, requestLatencyMs) {
     if (!this.transportTimed || !Number.isFinite(requestLatencyMs) || requestLatencyMs < 0) return;
-    addSample(this.hist, requestLatencyMs);
+    this.latencies.push(requestLatencyMs);
     this.timed++;
     if (Number.isFinite(queueWaitMs) && queueWaitMs >= 0) {
       addSample(this.waitHist, queueWaitMs);
@@ -105,7 +105,7 @@ export class AdaptiveRate {
     if (outcome === 'ok') {
       this.ok++;
       if (!this.transportTimed && Number.isFinite(startedAt)) {
-        addSample(this.hist, Math.max(0, (now - startedAt) * 1000));
+        this.latencies.push(Math.max(0, (now - startedAt) * 1000));
         this.timed++;
       }
     }
@@ -128,8 +128,12 @@ export class AdaptiveRate {
       const m = this.lastWindow = this.stats(now);
       const timingReady = !this.transportTimed || this.timed >= 20;
       if (this.n >= 20 && this.transient / this.n >= 0.05) this.brake(now, 'transient_errors');
-      else if (timingReady && this.n >= 20 && this.baseline && m.latency_ms.p95 > Math.max(this.baseline * 1.8, this.baseline + 150)) this.brake(now, 'latency');
-      else if (timingReady && this.n >= 20 && m.latency_ms.p95 !== null && m.success_rate >= 0.98) {
+      else if (timingReady && this.n >= 20 && this.baseline && m.latency_ms.p95 > Math.max(this.baseline * 1.8, this.baseline + 150)) {
+        // Na minime sa tempo už nezníži. Uč sa aj tu, len ak všetko uspelo v rámci rozpočtu p95.
+        if (this.current === this.floor && this.ok === this.n && m.latency_ms.p95 * this.current <= 1000)
+          this.baseline = 0.8 * this.baseline + 0.2 * m.latency_ms.p95;
+        this.brake(now, 'latency');
+      } else if (timingReady && this.n >= 20 && m.latency_ms.p95 !== null && m.success_rate >= 0.98) {
         const p95 = m.latency_ms.p95;
         this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * p95 : p95;
         this.strikes = 0;
@@ -144,7 +148,7 @@ export class AdaptiveRate {
           this.change(now, next, Math.max(this.ceiling, next), 'freshness_pressure');
         } else this.save();
       } else this.pressureWindows = 0;
-      this.reset(now);
+      if (!this.paused()) this.reset(now);
     }
   }
   top() { return this.limit === null ? this.hard : Math.min(this.hard, this.limit); }
@@ -190,7 +194,9 @@ export class AdaptiveRate {
     this.reset(until);
   }
   stats(now) {
-    const latency = {p50: quantile(this.hist, this.timed, 0.5), p95: quantile(this.hist, this.timed, 0.95)};
+    const samples = this.latencies.sort((a, b) => a - b);
+    const latency = {p50: samples[Math.ceil(this.timed * 0.5) - 1] ?? null,
+      p95: samples[Math.ceil(this.timed * 0.95) - 1] ?? null};
     const observed = this.n / Math.max(1, now - this.since);
     return {sample_count: this.n, sample_sec: Math.max(0, now - this.since), observed_rps: round(observed),
       utilization: this.current ? round(Math.min(1, observed * this.margin / this.current)) : null, success_rate: this.n ? this.ok / this.n : null,

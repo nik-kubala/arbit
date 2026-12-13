@@ -194,7 +194,7 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   const healthy = samples(7860, 140);
   assert.equal(healthy.sample_count, 60);
   assert.equal(healthy.request_latency_ms.count, 60);
-  assert.equal(healthy.request_latency_ms.p95, 175);
+  assert.equal(healthy.request_latency_ms.p95, 140);
   assert.equal(healthy.queue_wait_ms.p50, 10000);
   assert.equal(healthy.backoff_until, null);
   const missing = samples(null, null);

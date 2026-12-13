@@ -1,13 +1,34 @@
 # Produkcia proxmox2 – vlastníctvo a synchronizácia
 
-Strojový manifest: `manifest.json` (komponenty, revízie, interpretery, stav hashov).
-Snímok jednotiek: `systemd/` a `effective.tsv`, obnova `./pull.sh`.
+## Kontrolný bod R5 (13. 12. 2026)
+
+`manifest.json` zachytáva zdrojové súbory podľa služby. `deployed_rev` pomenúva posledný nasadený balík, nie spoločný Git základ. `systemd/` a `effective.tsv` sú historické. Nepoužívať ich na obnovu bežiacich služieb.
+
+Pre každú službu vytvor samostatný adresár z `git archive HEAD` tohto kontrolného bodu. V úplnom klone nahraď každý súbor z `overrides` výstupom `git show <revízia>:<cesta>` z uvedeného predka. Ostatné súbory zo `source_paths` sa berú z kontrolného bodu. V adresári služby over `sha256` ako SHA-256 výstupu `sha256sum` pre všetky cesty zo `source_paths` v uvedenom poradí, bez prefixu `./`. Rozdiel znamená STOP. Príklad overenia bez zásahu do služieb, z koreňa čistého klonu:
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess
+
+for c in json.loads(pathlib.Path("deploy/production/manifest.json").read_text())["components"]:
+    digest = hashlib.sha256()
+    for path in c["source_paths"]:
+        ref = c["overrides"].get(path, "HEAD")
+        data = subprocess.check_output(["git", "show", f"{ref}:{path}"])
+        digest.update(f"{hashlib.sha256(data).hexdigest()}  {path}\n".encode())
+    if digest.hexdigest() != c["sha256"]:
+        raise SystemExit("STOP: " + c["unit"])
+    print(c["unit"], len(c["source_paths"]), "OK")
+PY
+```
+
+Ide o kód, nie o obraz servera. Zber a čítače používajú Python 3.13.5, requests 2.34.2 a orjson 3.13.0; iba vydanie Fortuny má navyše Brotli 1.2.1 na `PYTHONPATH` a `FORTUNA_SIDE_BATCH=200`. Automat používa Node 22.21.1. Zachovaj samostatné rozpočty, proxy, stav, ručné potvrdenie BetTrackera, nastavenia prístupu a guard na serveri. Pri aktívnom Stake nevracaj staršiu identitu.
 
 ## Kto vlastní čo
 
 | Oblasť | Zdroj pravdy | Pravidlo |
 |---|---|---|
-| Bežiaci kód služieb | proxmox2: efektívny `PYTHONPATH`/`ExecStart` (`effective.tsv`) | Repo musí niesť tie isté súbory; rozdiel rieši hash porovnanie, nie najnovšia vetva. |
+| Bežiaci kód služieb | proxmox2: efektívny `PYTHONPATH`/`ExecStart` a `/proc/PID/root` | Porovnaj súbory podľa služby, nie podľa najnovšej vetvy. |
 | AGENTS.md, `.omp/`, `docs/`, ostatné `*.md` | MacBook | Na server nepatria. `.gitattributes` ich vylučuje z `git archive` (`export-ignore`). |
 | Tajomstvá (`/etc/surebet-server/*.env`, proxy, cookies) | iba server | Do repa iba `*.env.example` s `<redacted>`. |
 | Runtime dáta (`/var/lib/surebet-server`) | iba server | DB, história, generácie, AdaptiveRate, Review Queue sa nesťahujú. |
@@ -20,6 +41,22 @@ Snímok jednotiek: `systemd/` a `effective.tsv`, obnova `./pull.sh`.
 3. Pin jednou drop-in konfiguráciou (`PYTHONPATH`, prípadne `ExecStart`), záloha + `rollback.sh` v `/opt/surebet-server/backups/<účel>-<čas>/`.
 4. Reštart iba dotknutej jednotky. Po reštarte Inspectora obnov hľadanie arbitráží: loopback `POST /api/arb/start` s pôvodným vkladom (aktuálne 100).
 5. `./pull.sh` a aktualizuj `manifest.json`.
+
+## MonacoBet PREMATCH
+
+`surebet-server-monacobet` je samostatný natívny producent na `127.0.0.1:8773`,
+nie karta automatu. Vyžaduje aktívny guard, schválenie a `monacobet` v centrálnej
+konfigurácii aj v `sources.conf`. DIRECT, jeden worker, spoločný strop 1 požiadavka/s
+pre katalóg, detaily aj presné overenie. `monacobet.env`: `BOOKMAKERS=monacobet`,
+prázdne `INGEST_REMOTE`, rovnaký `INGEST_LOCK_DIR` a `SUREBET_OVERLAP_URL` ako Tipos.
+Pracovný adresár `/var/lib/surebet-server/monacobet` vlastní aj `ACCESS-STOP`.
+
+Scanner a Inspector potrebujú adresu v `INGEST_REMOTE`, Inspector aj `--export`,
+`--ops-export` a `--ops-file`. Všetky tri služby musia mať rovnaký neprázdny
+`INGEST_REMOTE_TOKEN` z `odds-export.env`. Overiť cez `POST /odds/v1/refresh`
+a následný odber presného výberu s novým potvrdením. `GET /healthz` nestačí.
+Samostatná pauza: `surebetctl prematch-stop monacobet`. Nepoužívať globálne
+`apply` na zmenu jediného zdroja, môže spustiť aj starý LIVE prijímač.
 
 ## PREMATCH panel bez hesla
 

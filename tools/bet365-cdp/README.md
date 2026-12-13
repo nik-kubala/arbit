@@ -107,8 +107,19 @@ Zberače čítajú:
 | Stake | `overlap.stake`, `boost.stake` | natívne ID zápasov zo zdieľaného C3/C4 |
 
 Stake používa plné stránky turnajov pre pozadie a `slugFixture(fixture:)` pre konkrétny zápas.
+Každý turnaj sa načítava samostatne. Zlučovanie turnajov cez GraphQL aliasy nie je aktívne.
 `generation.stake` viaže odovzdané ceny na aktuálne povolenie brány. Deklarovaný počet zápasov,
 neprerušené stránkovanie a vek vlastného potvrdenia trhu sú rôzne dôkazy.
+V logu Stake sú dokončené prechody turnajov oddelené od individuálnych detailov.
+HTTP odpoveď preruší sériu výpadkov karty, ale `errors` aj bez `data` patria do `gql_errors`.
+Chýbajúce `data`, turnaj alebo `fixtureList` pri prechode zvyšujú `invalid`, nie `ok`.
+Taká stránka sa neodošle a nepotvrdzuje odstránenie; platné `fixtureList: []` sa odošle.
+
+Pri futbale a basketbale môže brána použiť `SportFixture.extId` v tvare `sr:match:<id>` od
+`betradar` ako dôkaz identity. UUID ani slug nie sú spoločné ID. Worker odovzdá aj druhú
+hlavičku s rozporným stavom alebo druhom. Brána pri kolízii dvoch UUID odoberie obom kladný
+odkaz a cez `identity_extra_refs` zachová dôkaz proti spárovaniu. Oneskorený rozporný LIVE
+riadok môže spárovanie zakázať, ale nepridá cenu. Worker a bránu treba aktualizovať spoločne.
 Konfigurácia, limity, vypnutie a podmienky vydania: [integrácia Stake](../../surebet/bookmakers/stake/INTEGRATION.md).
 
 `hot` sa použije len keď je plán čerstvý (`at` do 60 s). `disabled` (napr. `["nike","stake"]`) = stránka je

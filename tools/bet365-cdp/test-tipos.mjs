@@ -428,6 +428,101 @@ const n503 = w.calls.length; w.t += 10;
 assert.equal(await c.step(), false); assert.equal(w.calls.length, n503, 'počas pauzy žiadna požiadavka');
 w.t = pauseUntil + 1; assert.equal(await c.step(), true, 'po pauze sa pokračuje');
 
+// SYNOTtip: iba celé úspešné okno na minime preučí latenciu. Pauza nepatrí do ďalšieho okna.
+{
+  const seed = {strikes: 8, baseline: 782, current: 0.25, ceiling: 1};
+  const sim = world(ok, {cfg: {synottip_initial_rps: 1}, state: {adaptive_rate: seed}});
+  const col = new TiposCollector({...sim.d, site: SITES.synottip, paused: () => sim.t < sim.state.adaptive_rate.backoff});
+  const rate = col.limiter, start = sim.t, brakes = [];
+  rate.useTransportTiming();
+  sim.t += 4;
+  col.step = async () => {
+    rate.recordTransportTiming(0, 1450);
+    rate.observe(sim.t - 1.45, 'ok', 'discovery', true);
+    if (rate.paused()) brakes.push([sim.t - start, rate.backoff - sim.t]);
+    else sim.t += 1 / col.rate;
+    return true;
+  };
+  await col.run(() => sim.t > start + 2096);
+  assert.deepEqual(brakes, [[900,300]]);
+  assert.equal(rate.current, seed.current);
+  assert.ok(rate.baseline > seed.baseline);
+  await col.run(() => sim.t > start + 2110);
+  assert.ok(rate.current > seed.current);
+  assert.equal(rate.strikes, 0);
+}
+
+// Súbežný detail: 503 počas latency môže predĺžiť backoff bez zmeny posledného dôvodu v AdaptiveRate.
+for (const seconds of [2, 420]) {
+  const sim = world(apiOnly(() => {
+    col.limiter.brake(sim.t, 'latency');
+    return {s: 503, retry: String(seconds)};
+  }));
+  const col = new TiposCollector({...sim.d, site: SITES.synottip, paused: () => sim.t < sim.state.adaptive_rate.backoff});
+  await col.detail(123);
+  const at = sim.t;
+  await col.run(() => sim.t > at);
+  assert.equal(sim.t, at, 'Retry-After ukončí kartu aj pri súbehu s latency');
+  assert.equal(sim.state.adaptive_rate.backoff, at + Math.max(5, seconds));
+}
+
+// Odobratie plánu počas brzdy: ani nový pokus, ani nové meracie okno.
+{
+  const sim = world(ok, {state: {adaptive_rate: {strikes: 7}}});
+  const col = new TiposCollector({...sim.d, site: SITES.synottip, paused: () => sim.t < sim.state.adaptive_rate.backoff});
+  const at = sim.t;
+  col.limiter.brake(at, 'latency');
+  assert.equal(await col.run(() => sim.t >= at + 3), 'stopped');
+  assert.equal(sim.t, at + 3);
+  assert.equal(col.limiter.since, at + 300);
+  assert.deepEqual(sim.boots, []);
+  assert.deepEqual(sim.calls, []);
+  assert.deepEqual(sim.sent, [], 'počas brzdy nesimulovať kontakt so zdrojom');
+}
+
+// Lokálne zrušený detail nesmie skrátiť prah troch skutočných chýb po návrate.
+{
+  const sim = world(apiOnly(() => {
+    if (!col.refused) {
+      col.limiter.brake(sim.t, 'latency');
+      col.refused = 1;
+      return 0;
+    }
+    col.admitted++;
+    return 503;
+  }));
+  const col = new TiposCollector({...sim.d, site: SITES.synottip, networkPaced: true,
+    paused: () => sim.t < sim.state.adaptive_rate?.backoff});
+  col.admitted = 1;
+  await col.detail(123);
+  let attempts = 0;
+  col.step = async () => {
+    await col.detail(124 + attempts++);
+    assert.equal(col.limiter.paused(), attempts === 3);
+    return true;
+  };
+  await col.run(() => attempts === 3);
+  assert.equal(col.stat.fail, 3);
+  assert.equal(col.stat.requests, 4);
+  assert.equal(col.limiter.adjustments.at(-1).reason, 'transient_errors');
+}
+
+// Odoslanú požiadavku bez odpovede nesmie zatieniť odmietnutie iného permitu.
+{
+  const sim = world(apiOnly(() => {
+    col.admitted++;
+    col.limiter.brake(sim.t, 'latency');
+    col.refused = 1;
+    return 0;
+  }));
+  const col = new TiposCollector({...sim.d, site: SITES.synottip, networkPaced: true});
+  col.admitted = 1;
+  await col.detail(123);
+  assert.equal(col.stat.fail, 1);
+  assert.equal(col.pageFail, 1);
+  assert.equal(col.limiter.streak, 1);
+}
+
 // tri prechodné chyby za sebou = pruh sa spomalí aj bez Retry-After
 w = world(apiOnly(() => 500), {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
 for (let i = 0; i < 3; i++) { await c.step(); w.t += 11; }          // zoznam športu je splatný po listSec
@@ -908,6 +1003,55 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.deepEqual(pres, {polled: true, handled: 1});
   assert.deepEqual(posted, [{request_id: 'r9', ok: true}]);
   assert.deepEqual(order, ['upload:GetWebStandardEventExt', 'result'], 'capture detailu predchádza verify-result');
+
+  const priority = world(apiOnly((ep, b) => ({Result: 1, ReturnValue: listPage(1, 1, {ids: [Number(b.CategoryID)]})})),
+    {cfg: {synottip_sports: [28, 31], synottip_f2_sports: [28, 31]}});
+  priority.d.site = SITES.synottip;
+  const race = new TiposCollector(priority.d);
+  await race.list(28); await race.list(31); priority.t += 20;
+  const hint = {stale: true, fixtures: {'931': {identity_provenance: 'verified_anchor', multiplier: 0.35}}};
+  priority.plan.overlap = {synottip: hint};
+  assert.deepEqual(race.next(), ['list', 28]);
+  hint.stale = false;
+  assert.deepEqual(race.next(), ['list', 31], 'overený prekryv môže predbehnúť podobne starú dávku');
+  await race.step(); priority.t += 20;
+  assert.deepEqual(race.next(), ['list', 28], 'prekryv nevytlačí starú dávku');
+
+  // Tri lístky v jednom GET existovali pred capture. Druhý GET potrebuje nový dôkaz aj pri rovnakom zápase.
+  const grouped = verifyWorld(det), results = [];
+  grouped.d.api = async (path, opts) => {
+    if (opts.method === 'GET') return {ok: true, text: async () => JSON.stringify({by_site: {synottip:
+      [['111', '1'], ['111', 'over'], ['222', 'over']].map(([m, s], i) => ({
+        ...item, request_id: 'ticket' + i, market_ids: [m], selection_ids: [s], force_fresh: i !== 0,
+        deadline_at: grouped.t + 15}))}})};
+    results.push(JSON.parse(opts.body).ok);
+    return {ok: true};
+  };
+  const groupCollector = new TiposCollector(grouped.d);
+  for (let i = 0; i < 2; i++) {
+    await groupCollector.pollVerify();
+    assert.equal(grouped.calls.length, i + 1);
+  }
+  assert.deepEqual(results, [true, false, true, true, false, true]);
+
+  // Lístok dorazil počas prvej stránky; nečaká na poslednú. Všetky stránky sa odošlú.
+  const paged = world(apiOnly((ep, b) => ({Result: 1, ReturnValue: b.EventID ? det : listPage(1, 4, {ids: [10 + b.Skip]})})),
+    {cfg: {synottip_sports: [28], synottip_page_size: 1}});
+  paged.d.site = SITES.synottip;
+  const polls = [], replies = [];
+  paged.d.api = async (path, opts) => {
+    if (opts.method === 'POST') { replies.push(JSON.parse(opts.body)); return {ok: true}; }
+    polls.push(paged.calls.filter(x => x.ep === 'GetWebStandardEvents').length);
+    return {ok: true, text: async () => JSON.stringify({items: polls.length === 2 ?
+      [{...item, site: 'synottip', deadline_at: paged.t + 10}] : []})};
+  };
+  const bulk = new TiposCollector(paged.d);
+  await bulk.run(() => paged.sent.filter(x => x.url.endsWith('/GetWebStandardEvents')).length >= 4);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(polls.slice(0, 2), [0, 1]);
+  assert.deepEqual(replies, [{request_id: item.request_id, ok: true}]);
+  assert.deepEqual(paged.calls.filter(x => !x.body.EventID).map(x => x.body.Skip), [0, 1, 2, 3]);
+  assert.ok(paged.calls.findIndex(x => x.body.EventID === 4321) < 3);
   // po termíne položky sa poller ani nesnaží
   vbody.by_site.synottip[0].deadline_at = wx6.t - 1; posted.length = 0;
   const skip = await cx6.verifyPoller.pollOnce();

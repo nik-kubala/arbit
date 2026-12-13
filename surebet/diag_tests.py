@@ -3,6 +3,8 @@ výpočty bežia na vlastnom timere (DIAG_INTERVAL_SEC) a do state.json sa prip�
 nesmú spomaliť sken, ani sa navzájom vymazať so zápisom skenu. Beží: python -m surebet.tests."""
 import weakref
 import json
+import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -34,7 +36,63 @@ def _event(id_="e1"):
     return e
 
 
+def _scanner_profile():
+    # Samostatný proces: cProfile na 3.13 zasahuje aj iné vlákna a main mení globálny stav.
+    env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1]), "DIAG_INTERVAL_SEC": "0"}
+    with tempfile.TemporaryDirectory() as tmp:
+        def cli(code, *flags):
+            return subprocess.run([sys.executable, "-c", code, "--demo", *flags],
+                                  cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
+
+        profile = Path(tmp) / "scan_profile.txt"
+        loop = cli("""
+from types import SimpleNamespace
+from surebet import main
+main.BackgroundFeed = lambda providers: SimpleNamespace(wait=lambda timeout: None)
+main._LOOP_WAKE.set()
+main._PARK.set()
+calls = 0
+def scan(*args, **kwargs):
+    global calls
+    calls += 1
+    if calls == 221:
+        main._QUIESCE.set()
+main.scan_once = scan
+main.main()
+assert calls == 221
+""")
+        assert loop.returncode == 0, loop.stderr
+        assert not profile.exists(), "Trvalý skener nesmie automaticky profilovať ani pri dlhom behu"
+        rejected = cli("from surebet import main; main.main()", "--profile-scan")
+        assert rejected.returncode == 2, rejected.stderr
+        once = cli("from surebet import main; main.main()", "--once", "--profile-scan")
+        assert once.returncode == 0, once.stderr
+        saved = profile.read_bytes()
+        assert b"scan_once" in saved
+        failed = cli("""
+import sys
+from surebet import main
+def active():
+    if hasattr(sys, "monitoring"):
+        return sys.monitoring.get_tool(sys.monitoring.PROFILER_ID) is not None
+    return sys.getprofile() is not None
+def fail(*args, **kwargs):
+    assert active()
+    raise KeyboardInterrupt
+main.scan_once = fail
+try:
+    main.main()
+except KeyboardInterrupt:
+    assert not active()
+else:
+    raise AssertionError("Prerušenie skenu sa stratilo")
+""", "--once", "--profile-scan")
+        assert failed.returncode == 0, failed.stderr
+        assert profile.read_bytes() == saved
+
+
 def run():
+    _scanner_profile()
     diag_saved = main._DIAG, main.STATE_FILE, main._NEAR, main._MDIFF
     cfg_saved = config.DIAG_INTERVAL_SEC, config.SEEN_LOG, config.CRYPTO_BOOKS
     d = Path(tempfile.mkdtemp())

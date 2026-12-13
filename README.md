@@ -40,6 +40,13 @@ node tools/bet365-cdp/test-tipos.mjs        # testy automatu
 
 Podporované Pythony: 3.11 a 3.14. Tajomstvá (`.env`, proxy, cookies) nikdy necommituj; vzor je `.env.example`.
 
+Scanner v bežnej prevádzke nezapína `cProfile`: na Pythone 3.13 spomaľuje aj súbežné čítanie dávok.
+Časy pomalých skenov a ich fáz zostávajú v logu. Na jednorazové profilovanie spusti v prázdnom
+dočasnom adresári s nastaveným `PYTHONPATH` a izolovanou konfiguráciou
+`python -m surebet.main --demo --once --profile-scan`. Iné kombinácie s `--profile-scan` nie sú povolené.
+Panel `/api/profile` číta posledný uložený `scan_profile.txt` zo svojho pracovného adresára,
+nie aktuálny profil produkcie. Demo nemení produkčný súbor, ak beží v oddelenom adresári.
+
 ## Prevádzka
 
 Produkcia beží na proxmox2 ako systemd jednotky `surebet-server-*` ovládané cez `surebetctl` (root).

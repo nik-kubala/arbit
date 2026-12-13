@@ -145,7 +145,9 @@ def test_recorded_identity_survives_export_and_conflict_delta():
     assert changed.confirmed_at == fx.confirmed_at
     assert from_json(to_json(delta)).fixtures[0].identity_extra_refs == (("soccer", "nike-betradar", "76511415"),)
     assert src.accept(dict(item, captured_at=AT + 3)) is None
-    (after,) = src.collect()[0].fixtures
+    assert store.apply(from_json(to_json(src.collect()[0]))).status == "applied"
+    (after,) = store.sources()[0].fixtures
+    assert after.confirmed_at == AT + 3
     assert after.identity_conflict and after.identity_extra_refs == changed.identity_extra_refs
 
     shifted = deepcopy(disputed)
@@ -686,6 +688,54 @@ def test_incomplete_detail_never_rewrites_a_different_definition():
     assert next(m for m in fx.markets if m.id == str(bet["betId"])).confirmed_at == AT
 
 
+def test_unchanged_detail_confirms_markets_but_metadata_change_replaces_content():
+    src = CaptureSource(clock=lambda: AT + 40)
+    detail = load()["details"][0]
+    assert src.accept(_detail(detail, AT)) is None
+    snapshot, = src.collect()
+    fx, = snapshot.fixtures
+    store = OddsStore(clock=lambda: AT + 40)
+    assert store.apply(snapshot).status == "applied"
+    initial = store.changes(INFO.bookmaker, "prematch")
+
+    assert src.accept(_detail(detail, AT + 30)) is None
+    delta, = src.collect()
+    assert not delta.fixtures, "rovnaký detail nevyžaduje prenos celého zápasu"
+    assert store.apply(delta).status == "applied"
+    cursor = INFO.bookmaker, "prematch", initial.epoch, initial.seq
+    compact = from_json(to_json(store.changes(*cursor, market_level=True)))
+    assert not compact.fixtures and not compact.removed
+    assert compact.confirmed == ((fx.id, AT + 30),)
+    assert set(compact.market_confirmed) == {(fx.id, m.id, AT + 30) for m in fx.markets}
+    legacy, = store.changes(*cursor).fixtures
+    assert all(m.confirmed_at == AT + 30 for m in legacy.markets)
+
+    bet = detail["bets"][0]
+    bet["betNumber"] = "999999"
+    assert src.accept(_detail(detail, AT + 40)) is None
+    updated, = src.collect()[0].fixtures
+    assert next(m for m in updated.markets if m.id == str(bet["betId"])).extra["bet_number"] == "999999"
+
+
+def test_repeated_overview_only_confirms_returned_markets():
+    src = CaptureSource(clock=lambda: AT + 30)
+    detail = load()["details"][0]
+    bet = next(b for b in detail["bets"] if str(b["marketId"]) == "361")
+    one = {"sportEvents": detail["sportEvents"], "bets": [bet]}
+    assert src.accept(page(detail, at=AT - 1)) is None
+    assert src.accept(_detail(detail, AT)) is None
+    assert src.accept(page(one, at=AT + 10)) is None
+    fx, = src.collect()[0].fixtures
+    assert src.accept(page(one, at=AT + 30)) is None
+    delta, = src.collect()
+    assert not delta.fixtures and not delta.confirmed
+    assert set(delta.market_confirmed) == {(fx.id, bet["betId"] + suffix, AT + 30)
+                                           for suffix in ("", "/double")}
+    assert src.accept(page(one, at=AT + 20)) is None
+    late, = src.collect()
+    assert not late.fixtures and not late.market_confirmed and not late.confirmed
+
+
 def test_list_page_keeps_markets_it_does_not_repeat():
     """Zoznam skladá trhy po jednom: stránka, ktorá trh nepriniesla, mu nesmie prepísať čas –
     inak by stará cena vyzerala ako potvrdená novšou stránkou."""
@@ -694,14 +744,19 @@ def test_list_page_keeps_markets_it_does_not_repeat():
     first = {"url": LIST, "host": "nike.sk", "body": None,
              "data": {"sportEvents": detail["sportEvents"], "bets": detail["bets"]}, "captured_at": AT, "via": None}
     assert src.accept(first) is None
-    ids = {m.id for m in src.collect()[0].fixtures[0].markets}
+    store = OddsStore(clock=lambda: AT + 30)
+    snapshot, = src.collect()
+    assert store.apply(snapshot).status == "applied"
+    ids = {m.id for m in snapshot.fixtures[0].markets}
     assert ids == {str(b["betId"]) for b in detail["bets"]}
 
     page2 = deepcopy(first)
     page2["data"]["bets"] = detail["bets"][:2]
     page2["captured_at"] = AT + 30
     assert src.accept(page2) is None
-    fx, = [f for batch in src.collect() for f in batch.fixtures]
+    delta, = src.collect()
+    assert store.apply(from_json(to_json(delta))).status == "applied"
+    fx, = store.sources()[0].fixtures
     by_id = {m.id: m for m in fx.markets}
     assert set(by_id) == ids, "stránka bez trhu ho nesmie zmazať"
     assert by_id[str(detail["bets"][2]["betId"])].confirmed_at == AT, "neprítomný trh si drží pôvodný čas"
@@ -1835,6 +1890,8 @@ def run():
     test_plan_skips_fixtures_too_close_to_start()
     test_incomplete_detail_preserves_markets_with_their_own_freshness()
     test_incomplete_detail_never_rewrites_a_different_definition()
+    test_unchanged_detail_confirms_markets_but_metadata_change_replaces_content()
+    test_repeated_overview_only_confirms_returned_markets()
     test_list_page_keeps_markets_it_does_not_repeat()
     test_first_partial_detail_keeps_listed_markets_and_old_times()
     test_list_after_complete_detail_adds_and_reprices_catalogue_markets()

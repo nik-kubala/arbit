@@ -2,6 +2,16 @@
   "schema": "surebet-source-budgets/1",
   "note": "Oddelené od operátorskej konfigurácie. Zmeny vyžadujú revíziu v Gite; neaktivuje vyššie tempo v produkcii bez nasadenia a schválenia.",
   "sources": {
+    "monacobet": {
+      "bookmaker": "MonacoBetSK",
+      "migration_scope": "prematch",
+      "authorization_kind": "documented_internal_budget",
+      "authorization_note": "13.12.2026: interný limit najviac 1 požiadavka/s spolu pre PREMATCH katalóg, detaily aj revalidáciu, bez automatického navýšenia.",
+      "authorized_max_rps": 1.0,
+      "technical_max_rps": 1.0,
+      "legacy_operating_rps": 1.0,
+      "active_restriction": null
+    },
     "fortuna": {
       "bookmaker": "FortunaSK",
       "migration_scope": "wave1",

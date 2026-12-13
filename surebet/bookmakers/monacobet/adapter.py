@@ -1,0 +1,349 @@
+"""Jeden sériový PREMATCH zberač: katalóg → športy → dávky detailov."""
+from collections import Counter
+from concurrent.futures import Future
+from dataclasses import replace
+from pathlib import Path
+import threading
+import time
+from urllib.parse import quote
+
+from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
+from ...ingestion.contract import OPEN, Coverage, Health
+from ...ingestion.transport.http import PoliteHTTP
+from ...ingestion.transport.pool import SourceCapabilities
+from . import INFO, mapping
+
+BASE = "https://ibet-monaco.dualsoft.bet/restapi/offer/sk"
+# 400 futbalových detailov malo 16 438 180 B pri limite 16 MiB. Menšie dávky uvoľnia slot pre C4.
+BATCH = 160
+REFRESH_BATCH = 64
+HOT_BATCH = 96
+
+
+class MonacoBet(Adapter):
+    info = INFO
+
+    def __init__(self, client, clock=time.time, stop_file=Path("ACCESS-STOP"), *,
+                 overlap=None, revalidation=True):
+        self.client, self.clock, self.stop_file = client, clock, stop_file
+        self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, name=INFO.key, daemon=True)
+        self.items = {}
+        self.health = Health(False, "syncing")
+        self.coverage = Coverage(complete=False)
+        self.finished = False
+        self.overlap, self.revalidation = overlap, revalidation
+        self.labels = None
+        self.label_version = 0
+        self.boosted = {}
+        self.last_attempt = {}
+        self.waiting = {}
+        self.next_priority = 0.
+        self.next_overlap = 0.
+
+    def capabilities(self):
+        return SourceCapabilities("native_http", ("full_catalog", "priority", "detail"),
+                                  supports_single_fixture_refresh=self.revalidation)
+
+    def _blocked(self):
+        return (self.stop_file.exists() or Path("monacobet.ACCESS-STOP").exists()
+                or self.health.state == "blocked")
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.done.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=20)
+        self.health = Health(False, "stopped")
+
+    def ready(self, live):
+        return live or self.finished
+
+    def status(self):
+        return {**self.client.stats(), "access_stop": self._blocked(), "stopped": self.done.is_set(),
+                "revalidation_enabled": self.revalidation, "pending_refresh": len(self.waiting)}
+
+    def boost(self, fixture_ids):
+        until = self.clock() + 120
+        with self.lock:
+            self.boosted.update((k, until) for k in fixture_ids if k in self.items)
+
+    def refresh(self, fixture_id, *, market_ids=None, deadline_ms=None, force_fresh=False):
+        """C4 kontroluje požadované trhy a výbery až po pump() nad novým detailom."""
+        timeout = (4000 if deadline_ms is None else deadline_ms) / 1000
+        if timeout <= 0 or not self.revalidation or self.done.is_set() or self._blocked():
+            return False
+        with self.lock:
+            if not self.health.usable or fixture_id not in self.items or not self.thread.is_alive():
+                return False
+            if fixture_id not in self.waiting:
+                self.waiting[fixture_id] = Future()
+            future = self.waiting[fixture_id]
+        try:
+            return future.result(timeout) and not self._blocked() and not self.done.is_set()
+        except TimeoutError:
+            return False
+
+    def _last_turn(self, key):
+        return max(self.items[key].confirmed_at, self.last_attempt.get(key, 0.))
+
+    def _priority(self):
+        now = self.clock()
+        with self.lock:
+            requests = {k: self.waiting.pop(k) for k in list(self.waiting)[:REFRESH_BATCH]}
+        if requests:
+            updated = {}
+            try:
+                updated = self._details([k for k in requests if k in self.items], "refresh")
+            finally:
+                for k, future in requests.items():
+                    fx = updated[k].make() if k in updated else None
+                    future.set_result(bool(fx and fx.status == OPEN and fx.start > self.clock()))
+            return
+        if now < self.next_priority or not self.health.usable or self._blocked():
+            return
+        if self.overlap and now >= self.next_overlap:
+            self.overlap.reload()
+            self.next_overlap = now + 5
+        with self.lock:
+            self.boosted = {k: t for k, t in self.boosted.items() if t > now and k in self.items}
+            priorities = dict.fromkeys(self.boosted, 0.)
+        snap = self.overlap.active_snapshot(now) if self.overlap else None
+        if snap:
+            for k, entry in snap.books.get(INFO.bookmaker, {}).items():
+                multiplier = entry.priority_multiplier()
+                if multiplier < 1 and k in self.items:
+                    priorities.setdefault(k, multiplier)
+        due = [k for k in priorities if now - self.items[k].confirmed_at >= 1.5
+               and self.items[k].make().start > now]
+        # Samotné nedávno vynechané ID nemá otvárať novú požiadavku.
+        if any(self.last_attempt.get(k, 0.) <= self.items[k].confirmed_at
+               or now - self.last_attempt[k] >= 5 for k in due):
+            due.sort(key=lambda k: self._last_turn(k) + 5 * priorities[k])
+            batch = due[:HOT_BATCH]
+            # V tej istej odpovedi sa zmestia aj staré detaily; bez dodatočného HTTP.
+            cold = [k for k, item in self.items.items() if k not in priorities
+                    and now - item.confirmed_at >= 12 and item.make().start > now]
+            cold.sort(key=self._last_turn)
+            batch.extend(cold[:BATCH-len(batch)])
+            self.last_attempt.update(dict.fromkeys(batch, now))
+            self._details(batch, "priority")
+            self.next_priority = now + 1.5
+
+    def resync(self, source):
+        with self.lock:
+            self.builder.reset()
+
+    def collect(self):
+        with self.lock:
+            health = self.health
+            if self._blocked():
+                health = Health(False, "blocked")
+            if health.usable and (self.done.is_set() or (self.thread.ident and not self.thread.is_alive())):
+                health = Health(False, "stopped")
+            if health.usable and not any(it.confirmed_at + mapping.MAX_AGE >= self.clock()
+                                         for it in self.items.values()):
+                health = Health(False, "stale")
+            return [self.builder.build(self._identity_items(), health, self.coverage)]
+
+    def _identity_items(self):
+        # Kolízia môže pribudnúť v inej dávke. Veto mení export oboch, nie čas ich cien.
+        counts = Counter(item.make().refs.get("sportradar") for item in self.items.values())
+        for item in self.items.values():
+            fx = item.make()
+            ref = fx.refs.get("sportradar")
+            if ref and counts[ref] > 1:
+                yield replace(item, token=("duplicate", item.token),
+                              make=lambda fx=fx: replace(fx, identity_conflict=True))
+            else:
+                yield item
+
+    def _get(self, path, endpoint, **params):
+        if self.done.is_set():
+            raise InterruptedError
+        if self._blocked():
+            self.health = Health(False, "blocked")
+            raise InterruptedError
+        result = self.client.get(path, params, endpoint)
+        if not result.ok:
+            reason = f"{endpoint}: HTTP {result.status} {result.error}"
+            if (result.status in (401, 403, 407, 429) or 300 <= (result.status or 0) < 400
+                    or result.error in ("invalid_json", "blocked", "challenge")):
+                self.health = Health(False, "blocked", (reason,))
+                if not self.stop_file.exists():
+                    self.stop_file.write_text(reason + "\n", encoding="utf-8")
+                raise InterruptedError
+            raise ConnectionError(reason)
+        return result.data, result.finished_at
+
+    def _run(self):
+        try:
+            if self._blocked():
+                self.health = Health(False, "blocked", (self.stop_file.name,))
+                return
+            backoff = self.stop_file.with_suffix(".backoff")
+            if backoff.exists():
+                delay = float(backoff.read_text(encoding="ascii")) - self.clock()
+                if delay > 0:
+                    self.health = Health(False, "stale", ("backoff",))
+                    if self.done.wait(delay):
+                        return
+                backoff.unlink()
+            while not self.done.is_set():
+                try:
+                    self._cycle()
+                except ConnectionError as exc:
+                    self.health = Health(False, "stale", (str(exc),))
+                    until = max(self.clock() + 30, self.client.paused_until)
+                    temp = backoff.with_suffix(".backoff.tmp")
+                    temp.write_text(str(until), encoding="ascii")
+                    temp.replace(backoff)
+                    if self.done.wait(until - self.clock()):
+                        return
+                    backoff.unlink()
+        except InterruptedError:
+            pass
+        except OSError as exc:
+            self.health = Health(False, "state_error", (type(exc).__name__,))
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            self.health = Health(False, "invalid_payload", (type(exc).__name__,))
+        finally:
+            with self.lock:
+                for future in self.waiting.values():
+                    future.set_result(False)
+                self.waiting.clear()
+            self.client.session.close()
+
+    def _detail_item(self, row, at, previous):
+        # Porovnávame aj stav a natívne metadáta, nielen cenu či tmstmp.
+        token = (self.label_version, row)
+        if previous and previous.token == token:
+            old = previous.make()
+            fx = replace(old, confirmed_at=at,
+                         markets=tuple(replace(m, confirmed_at=at) for m in old.markets))
+            token = previous.token
+        else:
+            fx = mapping.fixture(row, self.labels, at, True)
+        return Item(fx.id, token, at, lambda: fx, market_times(fx))
+
+    def _details(self, ids, endpoint, overview=None, overview_at=None):
+        if not ids:
+            return {}
+        data, at = self._get("/matches/by-ids", endpoint, annex=4, matchIdsToken=",".join(ids))
+        details = {str(r["id"]): r for r in data}
+        if len(details) != len(data) or not details.keys() <= set(ids):
+            raise ValueError("nejednoznačná dávka detailov")
+        updates = {}
+        for key in ids:
+            previous = self.items.get(key)
+            old = previous.make() if previous else None
+            row = details.get(key)
+            if row is not None:
+                code = overview[key]["sport"] if overview and key in overview else old.sport_raw
+                if row["sport"] != code:
+                    raise ValueError("nesprávny šport v detaile")
+                if old and (row["tmstmp"] / 1000 < old.source_ts or at < old.confirmed_at):
+                    continue
+                updates[key] = self._detail_item(row, at, previous)
+            elif overview and key in overview:
+                fx = mapping.fixture(overview[key], self.labels, overview_at, False)
+                if old and (fx.source_ts < old.source_ts or overview_at < old.confirmed_at):
+                    continue
+                if old and (old.sport_raw, old.home, old.away, old.start) == (
+                        fx.sport_raw, fx.home, fx.away, fx.start):
+                    present = {m.id for m in fx.markets}
+                    retained = tuple(m for m in old.markets if m.id not in present
+                                     and m.confirmed_at + mapping.MAX_AGE >= overview_at)
+                    fx = replace(fx, markets=fx.markets + retained)
+                updates[key] = Item.of(fx)
+        with self.lock:
+            self.items.update(updates)
+        return updates
+
+    def _cycle(self):
+        self._priority()
+        labels, _ = self._get("/ttg_lang", "labels")
+        self._priority()
+        root, _ = self._get("/categories/s", "sports", annex=4)
+        sports = root["categories"]
+        if not sports or not labels["betPickMap"] or not labels["betMap"]:
+            raise ValueError("prázdny katalóg")
+        if self.labels != labels:
+            self.labels = labels
+            self.label_version += 1
+        declared = {"sports": len(sports), "fixtures": sum(s["count"] for s in sports)}
+        seen = set()
+        gaps = []
+        confirmed = 0
+        incomplete = set()
+        # Voľné miesta v dávkach využijú najstaršie detaily z iných športov.
+        for sport in sports:
+            code = sport["id"]
+            self._priority()
+            page, at = self._get(f"/sport/{quote(code, safe='')}/desk", "sport", annex=4)
+            rows = {str(r["id"]): r for r in page["esMatches"]}
+            if any(row["sport"] != code for row in rows.values()):
+                raise ValueError("nesprávny šport v prehľade")
+            if page["id"] != code or len(rows) != len(page["esMatches"]) or seen.intersection(rows):
+                raise ValueError("nejednoznačný šport alebo zápas")
+            if len(rows) != sport["count"]:
+                incomplete.add(code)
+                gaps.append(f"{code}: {len(rows)}/{sport['count']}")
+            seen.update(rows)
+            ids = list(rows)
+            for i in range(0, len(ids), BATCH):
+                self._priority()
+                chunk = ids[i:i+BATCH]
+                if len(chunk) < BATCH and self.finished:
+                    now = self.clock()
+                    due = (k for k, item in self.items.items()
+                           if now - self._last_turn(k) >= 5 and item.make().start > now
+                           and item.make().sport_raw != code)
+                    extra = sorted(due, key=self._last_turn)[:BATCH-len(chunk)]
+                    self.last_attempt.update(dict.fromkeys(extra, now))
+                else:
+                    extra = []
+                updates = self._details(chunk + extra, "details", rows, at)
+                confirmed += sum(updates[k].make().complete for k in chunk if k in updates)
+                with self.lock:
+                    self.coverage = Coverage(declared, {"fixtures": max(0, declared["fixtures"] - confirmed)},
+                                             False, tuple(gaps))
+                    if confirmed:
+                        self.health = Health(True, "connected")
+        if confirmed != len(seen):
+            gaps.append(f"chýbajúce alebo staršie detaily: {len(seen) - confirmed}")
+        with self.lock:
+            self.items = {k: item for k, item in self.items.items()
+                          if k in seen or (item.make().sport_raw in incomplete
+                                           and item.confirmed_at + mapping.MAX_AGE >= self.clock())}
+            self.last_attempt = {k: t for k, t in self.last_attempt.items() if k in self.items}
+            self.coverage = Coverage(declared, {"fixtures": max(0, declared["fixtures"] - confirmed)},
+                                     not gaps, tuple(gaps + ["počet trhov neoverený; LIVE sa nezbiera"]))
+            self.health = Health(bool(confirmed), "connected" if confirmed else "stale")
+            self.finished = True
+
+
+def build():
+    from ...bookmaker_config import load_bookmaker_config
+    from ...ingestion.overlap import default_overlap_consumer
+    from ...ingestion.transport.proxy import resolve_proxy_for_bookmaker
+
+    cfg = load_bookmaker_config()
+    eff = cfg.get(INFO.key)
+    if not cfg.permits(INFO.key) or eff.mode != "native":
+        raise ValueError("monacobet: vyžaduje povolený native PREMATCH zdroj")
+    ceiling = min(1., eff.effective_ceiling_rps or 1., eff.initial_rps or 1.)
+    client = PoliteHTTP(
+        BASE, {"Accept": "application/json"}, INFO.key, min_interval=1 / ceiling,
+        max_in_flight=1, redirects=False, proxy=resolve_proxy_for_bookmaker(INFO.key, bookmaker_cfg=eff),
+        rate_initial_rps=ceiling, rate_adaptive_ceiling_rps=ceiling, rate_hard_max_rps=ceiling,
+        rate_state="native_rate.json", rate_window_sec=eff.adaptive_window_sec,
+        rate_authorization_kind=eff.source_authorization.authorization_kind,
+        rate_operator_desired_max_rps=eff.operator_desired_max_rps, rate_technical_max_rps=1.)
+    return MonacoBet(client, stop_file=client._stop_file or Path("ACCESS-STOP"),
+                     overlap=default_overlap_consumer() if eff.overlap_enabled else None,
+                     revalidation=eff.revalidation_enabled)

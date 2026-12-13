@@ -176,10 +176,10 @@ class AdaptiveRate:
 
     # ---------------------------------------------------------------- stav
     def _reset(self, now: float) -> None:
-        self.since = now
+        self.since = max(now, self.backoff)
         self.n = self.ok = self.transient = self.pressure = self.discovery = self.refresh = 0
         self.streak = 0
-        self._hist = [0] * len(BUCKETS)
+        self._latencies: list[float] = []
         self._wait_hist = [0] * len(BUCKETS)
         self.timed = self.wait_count = 0
 
@@ -194,7 +194,7 @@ class AdaptiveRate:
         with self._lock:
             if not self._transport_timed or not math.isfinite(request_latency_ms) or request_latency_ms < 0:
                 return
-            self._hist[self._bucket(request_latency_ms)] += 1
+            self._latencies.append(request_latency_ms)
             self.timed += 1
             if math.isfinite(queue_wait_ms) and queue_wait_ms >= 0:
                 self._wait_hist[self._bucket(queue_wait_ms)] += 1
@@ -224,7 +224,10 @@ class AdaptiveRate:
 
     def note_pause(self, until: float) -> None:
         with self._lock:
-            if until > self.backoff:
+            now = self.clock()
+            if until > max(now, self.backoff):
+                # Exclude only the extra idle interval; keep the 429/503 streak.
+                self.since += until - max(now, self.backoff)
                 self.backoff = until
                 self._save()
 
@@ -246,7 +249,7 @@ class AdaptiveRate:
                 self.ok += 1
             if outcome == "ok" and not self._transport_timed:
                 ms = max(0.0, (now - started_at) * 1000.0)
-                self._hist[self._bucket(ms)] += 1
+                self._latencies.append(ms)
                 self.timed += 1
             if outcome == "transient":
                 self.streak += 1
@@ -266,12 +269,16 @@ class AdaptiveRate:
                 timing_ready = not self._transport_timed or self.timed >= 20
                 if self.authorized and self.n >= 20 and self.transient / self.n >= 0.05:
                     self.brake("transient_errors")
-                elif (timing_ready and self.n >= 20 and self.baseline
-                      and m["latency_ms"]["p95"] is not None
-                      and m["latency_ms"]["p95"] > max(self.baseline * 1.8, self.baseline + 150)):
+                elif timing_ready and self.n >= 20 and m["latency_ms"]["p95"] is not None and (
+                    (self.baseline and m["latency_ms"]["p95"] > max(self.baseline * 1.8, self.baseline + 150))
+                    or (self.source == "tipos" and self.lane == "prematch" and self.current == self.floor
+                        and m["latency_ms"]["p95"] * self.current > 1000)
+                ):
+                    p95 = m["latency_ms"]["p95"]
                     if (self.source == "tipos" and self.lane == "prematch"
-                            and self.current == self.floor and self.ok == self.n):
-                        # Pomalé úspešné okno na minime: ponechaj p95, nezrýchľuj ani nepreruš zber.
+                            and self.current == self.floor and self.ok == self.n and p95 * self.current <= 1000):
+                        self.baseline = 0.8 * self.baseline + 0.2 * p95
+                        self._save()
                         self._pressure_windows = 0
                     else:
                         self.brake("latency")
@@ -297,7 +304,8 @@ class AdaptiveRate:
                             self._save()
                 else:
                     self._pressure_windows = 0
-                self._reset(now)
+                if not self.paused():
+                    self._reset(now)
 
     def brake(self, reason: str, retry: float = 0.0) -> float:
         """Zníži tempo o 25 % a vráti dĺžku pauzy (s); volať pod zámkom alebo z observe."""
@@ -338,7 +346,10 @@ class AdaptiveRate:
         with self._lock:
             n, ok = self.n, self.ok
             observed = n / max(1.0, now - self.since)
-            latency = {"p50": self._quantile(0.50), "p95": self._quantile(0.95)}
+            samples = self._latencies
+            samples.sort()
+            latency = {"p50": samples[math.ceil(len(samples) * .50) - 1] if samples else None,
+                       "p95": samples[math.ceil(len(samples) * .95) - 1] if samples else None}
             return {
                 "sample_count": n, "sample_sec": max(0.0, now - self.since),
                 "observed_rps": round(observed, 3),
@@ -353,9 +364,7 @@ class AdaptiveRate:
                 "allocation": {"discovery": self.discovery, "refresh": self.refresh},
             }
 
-    def _quantile(self, q: float, hist: list | None = None, n: int | None = None) -> int | None:
-        hist = self._hist if hist is None else hist
-        n = self.timed if n is None else n
+    def _quantile(self, q: float, hist: list, n: int) -> int | None:
         if not n:
             return None
         target = max(1, int(-(-n * q // 1)))           # ceil(n*q)

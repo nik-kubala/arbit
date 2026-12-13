@@ -1181,6 +1181,7 @@ def classify_opportunities(
     engine=None,                                  # incremental.ArbMemo: rovnaký výsledok bez prepočtu nezmenených
     *,
     family=book_family,                           # rozlíšenie rodín stávkoviek; Inspector má vlastnú autoritu
+    count_stale: bool = True,                     # iba diagnostika, nie filter veku v hľadaní
 ) -> Opportunities:
     """Tri triedy prilezitosti (D2, plan 8.3).
 
@@ -1204,7 +1205,7 @@ def classify_opportunities(
             # zamrznutý čas: signatúry raz pre _undated aj hľadanie; bez neho si každé volanie vezme
             # vlastný čas ako plný výpočet (kurz expirovaný počas skenu sa nesmie použiť)
             sigs = engine.signatures(confirmed_events, now, max_age_sec)
-    if max_age_sec:
+    if max_age_sec and count_stale:
         invalid["stale"] = (_undated(confirmed_events, max_age_sec, books, exclude, now) if engine is None
                             else engine.undated(confirmed_events, max_age_sec, books, exclude, now, sigs))
     if engine is not None and engine.revision != revision:

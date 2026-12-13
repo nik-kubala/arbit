@@ -5,7 +5,8 @@ import {parseStart, listScan, detailScan, scanForConfirmation as scanAt, catalog
 import {MatchBook, ViewBook, planNext, pickDetail, ingestList, ingestDetail, reconcileViews, targetFor} from './tipsport-plan.mjs';
 import {VerifyRegistry, parseVerifyRow} from './tipsport-verify.mjs';
 // scanForConfirmation teraz vyžaduje epoch; test pracuje s pevným fiktívnym časom
-const scanForConfirmation = (...args) => scanAt(...args, 100);
+const scanForConfirmation = (data, kind, ...args) =>
+  scanAt(kind === 'detail' ? detailScan(data) : listScan(data).matches, kind, ...args, 100);
 
 // --- tvorcovia realistických odpovedí (štruktúra z archívnych v2/offer a v3/matches záznamov) ---
 const cell = (id, eventId, odd, enabled = true) => ({id, eventId, label: 'X', type: '1', odd, bettingEnabled: enabled, dateClosed: '2026-12-06T18:00:00.000+01:00'});
@@ -142,7 +143,7 @@ assert.equal(vb.get('GONE').state, 'unsupported');
 const mb = new MatchBook();
 const views = new ViewBook({});
 const catalogue = {sports: new Map()};
-const ing = ingestList(page1, 1000, mb, views, catalogue, {complete: false});
+const ing = ingestList(scan, 1000, mb, views, catalogue, {complete: false});
 assert.equal(ing.stats.matches, 2);
 assert.equal(ing.stats.matchesNew, 2);
 assert.equal(mb.get('101').start, Date.UTC(2026, 11, 6, 17, 0, 0) / 1000, '18:00+01:00 v zime? december je zima: UTC+1');
@@ -150,11 +151,11 @@ assert.equal(mb.get('101').countTables, 12);
 assert.ok(views.get('WINNER_WHOLE_MATCH').declaredSports.has(20));
 assert.ok(catalogue.sports.get(20).declaredTotal === 21);
 // detail zápasu aktualizuje vek
-ingestDetail(detailBody(101, [detailTable('T', [dCell(1, 2, 2)])]), 1100, mb);
+ingestDetail(detailScan(detailBody(101, [detailTable('T', [dCell(1, 2, 2)])])), 1100, mb);
 assert.equal(mb.get('101').detailAt, 1100);
 // reappear po absencii ju zruší
 mb.observe('101', {absent: true}, 1200);
-ingestList(page1, 1300, mb, views, catalogue, {complete: false});
+ingestList(scan, 1300, mb, views, catalogue, {complete: false});
 assert.equal(mb.get('101').absent, false);
 
 // --- planNext priority ---

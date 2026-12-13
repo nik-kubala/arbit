@@ -22,7 +22,7 @@ const d = {now: () => Date.now()/1000, plan: () => plan, verify: () => verify, c
   evalAsync: async expr => {
     assert.ok(expr.includes(`/matches/${req.fixture_id}?fromResults=false`));
     ++requests;
-    return JSON.stringify({s: 200, t: detail});
+    return {s: 200, t: detail};
   }, ...ack,
   verifyResult: async (...args) => { replied = await ack.verifyResult(...args); return replied; }};
 const collector = new TipsportCollector(d);

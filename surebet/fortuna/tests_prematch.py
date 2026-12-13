@@ -348,6 +348,52 @@ def test_discovery_and_coverage():
     assert eng.status(clock.t + 700)["coverage"]["discovery_complete"] is False
 
 
+def test_mixed_outrights_echo_excludes_only_observed_live_matches():
+    clock = Clock()
+    features = ("MATCHES", "OUTRIGHTS")
+    a, b, outright = "ufo:mtch:a", "ufo:mtch:b", "ufo:otrt:c"
+    future = int((T0 + 7200) * 1000)
+    rows = [_fixture(a, "A - B", "A", "B", future, AHL),
+            _fixture(b, "C - D", "C", "D", int(T0 * 1000), AHL, kind="LIVE")]
+    winner = _fixture(outright, "Víťaz", None, None, future, AHL)
+    winner.pop("participants")
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Liga", 3, features, HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows, 3, features)},
+                       detail={fid: [_market("m" + fid, fid)] for fid in (a, outright)})
+    fake.outrights = {AHL: _matches_payload(AHL, [winner], 2, features)}
+    eng = engine_for(fake, clock, PrematchConfig(workers=1))
+    try:
+        assert eng.run_cycle(clock.t + 100)["complete"], eng.status()["reasons"]
+        assert {v.fixture.id for v in eng.views()} == {a, outright}
+        # Rovnaký súčet 3/3 bez dôkazu LIVE zostáva konfliktom, aj keď štart už uplynul.
+        rows[1]["kind"] = "PREMATCH"
+        clock.tick(901)
+        assert not eng.run_cycle(clock.t + 100)["complete"]
+        rows[1]["kind"] = "LIVE"
+        fake.outrights[AHL]["pagingInfo"] = {"hasNext": True}
+        clock.tick(901)
+        assert not eng.run_cycle(clock.t + 100)["complete"]
+        assert {v.fixture.id for v in eng.views()} == {a, outright}
+        fake.outrights[AHL].pop("pagingInfo")
+        clock.tick(901)
+        assert eng.run_cycle(clock.t + 100)["complete"], eng.status()["reasons"]
+        # Nové matches so starým echo z outrights nesmú zahodiť predošlú ponuku.
+        new = "ufo:mtch:new"
+        rows[0] = _fixture(new, "E - F", "E", "F", future, AHL)
+        fake.detail[new] = [_market("m" + new, new)]
+        fake.outrights[AHL]["pagingInfo"] = {"hasNext": True}
+        clock.tick(901)
+        assert not eng.run_cycle(clock.t + 100)["complete"]
+        assert {v.fixture.id for v in eng.views()} == {a, new, outright}
+        fake.outrights[AHL].pop("pagingInfo")
+        clock.tick(901)
+        assert eng.run_cycle(clock.t + 100)["complete"]
+        assert {v.fixture.id for v in eng.views()} == {new, outright}
+    finally:
+        eng.close()
+
+
 def test_non_match_catalogue_uses_independent_authoritative_lists():
     from ..bookmakers.fortuna.adapter import FortunaAdapter
 
@@ -469,9 +515,15 @@ def test_failed_tournaments_incomplete():
     assert len(fake.calls) == before
     clock.tick(61)
     eng.run_cycle(clock.t + 3_000)
-    attempts = [p for p in fake.paths() if p.endswith("/matches")]
-    # štruktúra beží paralelne (workers) – poradie štartov v rámci kola nie je dané
-    assert sorted(attempts[-3:]) == [f"/structure/api/v1_0/tournament/{tid}/matches" for tid in failing]
+    retries = fake.paths()[before:]
+    for tid in failing:
+        assert retries.count(f"/structure/api/v1_0/tournament/{tid}/matches") == 1
+    # Súbežné 404 iných turnajov zdieľajú jedinú kontrolu športu, nie slučku každú minútu.
+    assert sum(p.endswith("/tournaments") for p in retries) == 1
+    before = len(fake.calls)
+    clock.tick(61)
+    eng.run_cycle(clock.t + 3_000)
+    assert not any(p.endswith("/tournaments") for p in fake.paths()[before:])
     assert status["fixtures"]["prematch"] == eng.status()["fixtures"]["prematch"]
     _check_status(eng.status())
 
@@ -971,6 +1023,75 @@ def test_timeout_keeps_old_markets():
     _check_status(status)
 
 
+def test_missing_tournaments_recheck_sports_without_assuming_removal():
+    fake = FakeFortuna(sports=_sports_only_hockey(2), tournaments={HOCKEY: _tournaments({AHL})},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    assert eng.run_cycle(clock.t + 10)["state"] == "OK"
+    ids = {v.fixture.id for v in eng.views()}
+    fake.tournaments[HOCKEY] = 404
+    clock.tick(181)
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    assert fake.paths().count(SPORTS_PATH) == 2  # rodič stále hlási hokej
+    assert {v.fixture.id for v in eng.views()} == ids
+    clock.tick(60)
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    assert fake.paths().count(SPORTS_PATH) == 2  # ďalšia 404 nezrýchľuje /sports
+    fake.sports = _sports_only_hockey(0)
+    clock.tick(59)  # pôvodná obnova /sports v čase 300, nie až 481
+    assert eng.run_cycle(clock.t + 10)["state"] == "OK"
+    assert not eng.views()
+
+
+def test_missing_matches_recheck_parent_without_immediate_child_retry():
+    fake = FakeFortuna(sports=_sports_only_hockey(2), tournaments={HOCKEY: _tournaments({AHL})},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, matches_ttl=90))
+    assert eng.run_cycle(clock.t + 10)["state"] == "OK"
+    ids = {v.fixture.id for v in eng.views()}
+    fake.matches[AHL] = 404
+    clock.tick(91)
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    fake.matches[AHL] = _matches_all()[AHL]
+    clock.tick(59)
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    clock.tick(1)
+    assert eng.run_cycle(clock.t + 10)["state"] == "OK"
+    assert {v.fixture.id for v in eng.views()} == ids
+
+
+def test_withdrawn_shell_reconciled_before_child_retry():
+    fake = FakeFortuna(sports=_sports_only_hockey(2), tournaments={HOCKEY: _tournaments({AHL})},
+                       matches={AHL: 404})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    fake.tournaments[HOCKEY] = _tournaments(set())
+    clock.tick(6)
+    assert eng.run_cycle(clock.t + 10)["state"] == "OK"
+    assert sum(p.endswith("/matches") for p in fake.paths()) == 1
+    eng.close()
+
+
+def test_early_recheck_does_not_delay_regular_catalogue():
+    fake = FakeFortuna(sports=_sports_only_hockey(2), tournaments={HOCKEY: _tournaments({AHL})},
+                       matches={AHL: 404})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    clock.tick(60)
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    assert not eng.status()["coverage"]["discovery_complete"]
+    clock.tick(60)
+    assert eng.run_cycle(clock.t + 10)["state"] == "DEGRADED"
+    assert sum(p.endswith("/matches") for p in fake.paths()) == 2
+    fake.tournaments[HOCKEY] = _tournaments(set())
+    clock.tick(60)
+    assert eng.run_cycle(clock.t + 10)["state"] == "OK"
+
+
 def test_positive_tournament_rechecks_empty_matches_on_parent_refresh():
     matches = _matches_all()
     expected = {f["id"] for f in matches[AHL]["fixtures"]}
@@ -984,10 +1105,10 @@ def test_positive_tournament_rechecks_empty_matches_on_parent_refresh():
     assert not eng.views()
     assert not eng.status()["coverage"]["discovery_complete"]
     fake.matches[AHL] = original
-    clock.tick(61)
+    clock.tick(59)
     eng.run_cycle(clock.t + 10_000)
     assert not eng.views()
-    clock.tick(140)
+    clock.tick(1)
     eng.run_cycle(clock.t + 10_000)
     assert {v.fixture.id for v in eng.views()} == expected, "pozitívny turnaj zostal prázdny po obnove rodiča"
 
@@ -1432,6 +1553,50 @@ def test_detail_mode_with_batched_overview_side_channel():
     assert eng2.status()["coverage"]["with_detail"] == 12
 
 
+def test_large_typed_batch_falls_back_after_uri_limit():
+    ids = [f"ufo:mtch:test-{i:03d}" for i in range(200)]
+    rows = [_fixture(f, "A - B", "A", "B", int((T0 + 100000) * 1000), AHL) for f in ids]
+    markets = {f: [_market("m" + f, f)] for f in ids}
+    fake = FakeFortuna(sports=_sports_only_hockey(200),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Liga", 200, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)}, detail=markets, overview=markets)
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(workers=1))
+    try:
+        eng.run_cycle(clock.t + 1000)
+        batches = fake.params_for(OVERVIEW_PATH)
+        assert len(batches) == 1 and set(batches[0]["fixtureIds"].split(",")) == set(ids)
+        fake.http_codes[OVERVIEW_PATH] = (414, {})
+        clock.tick(700)
+        eng.run_cycle(clock.t + 1000)
+        assert all(v.overview_at == T0 for v in eng.views())
+        fake.http_codes.clear()
+        clock.tick(61)
+        before = len(fake.calls)
+        eng.run_cycle(clock.t + 1000)
+        assert [len(q["fixtureIds"].split(",")) for p, q in fake.calls[before:] if p == OVERVIEW_PATH] == [50] * 4
+        assert all(v.overview_at == clock.t for v in eng.views())
+    finally:
+        eng.close()
+
+    # Úspešná, ale orezaná odpoveď: ostatných 199 ID ostane v typovaných dávkach.
+    fake.calls.clear()
+    fake.overview_batch_first_only = True
+    eng = engine_for(fake, clock, PrematchConfig(workers=1))
+    try:
+        def after_first_batch():
+            if fake.params_for(OVERVIEW_PATH):
+                fake.overview_batch_first_only = False
+
+        fake.clock, fake.tick = clock, 1
+        eng.run_cycle(clock.t + 1000, on_progress=after_first_batch)
+        batches = fake.params_for(OVERVIEW_PATH)
+        assert all(q.get("marketTypeIds") for q in batches)
+        assert [len(q["fixtureIds"].split(",")) for q in batches] == [200, 50, 50, 50, 49]
+    finally:
+        eng.close()
+
+
 def test_side_batch_type_union_cap_and_unioned_sports():
     """marketTypeIds = zoradená únia typov športov dávky; zápas, ktorého šport by cap prekročil, sa do dávky
     nepridá (jeho detail beží ďalej) a ani iná dávka ho nevezme, kým je únia nad capom."""
@@ -1449,6 +1614,7 @@ def test_side_batch_type_union_cap_and_unioned_sports():
                        tournaments={HOCKEY: _tournaments_payload([(tid, "Test U", 3, ("MATCHES",), HOCKEY)]),
                                     sport2: _tournaments_payload([(tid, "Test U", 3, ("MATCHES",), HOCKEY)])},
                        matches={tid: _matches_payload(tid, fx)},
+                       overview={fid: [] for fid in fids},
                        detail={fid: [_market(f"ufo:mkt:{fid}-01", fid)] for fid in fids})
     fake.codebook = {HOCKEY: types1, sport2: types2}
     clock = Clock()
@@ -2190,6 +2356,110 @@ def test_fallback_promotes_and_detail_only_confirmation_drives_queue_order():
     assert task.kind == "detail" and task.fixtures == (b,)
 
 
+def test_unified_spare_detail_yields_to_catalogue_and_due_work():
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+
+    a, b, c = ("ufo:mtch:" + s for s in ("due", "spare", "background"))
+    clock = Clock()
+    rows = [_fixture(fid, "A - B", "A", "B", int((T0 + 100000) * 1000), AHL) for fid in (a, b, c)]
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Liga", 3, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)},
+                       detail={fid: [_market("m" + fid, fid)] for fid in (a, b, c)})
+    cfg = PrematchConfig(workers=1, overview_refresh=False, freshness=PrematchFreshnessPolicy(mode="unified_300s"))
+    eng = engine_for(fake, clock, cfg, priority=lambda fx, ms: (
+        "unsupported_sport" if fx.id == c else "relevant", None))
+    try:
+        eng.run_cycle(clock.t + 100)
+        first = eng.view(c).detail_at
+        clock.tick(170)
+        assert eng.refresh_fixture(b)
+        clock.tick(121)
+        # A je splatný. Po katalógu čaká C dlhšie na voľný slot než predčasná obnova B.
+        eng._structure_tokens = 0
+        eng._structure_tokens_at = clock.t
+        tasks = eng._take_tasks(clock.t, 4)
+        assert [(t.kind, t.fixtures) for t in tasks] == [
+            ("detail", (a,)), ("tournaments", ()), ("detail", (c,)), ("detail", (b,))]
+        assert eng.view(c).detail_at == first
+    finally:
+        eng.close()
+
+
+def test_verified_overlap_spare_batch_and_active_detail():
+    from ..ingestion.freshness import PrematchFreshnessPolicy
+    from ..ingestion.overlap import OverlapConsumer
+
+    active, shared, fuzzy, unrelated = ids = ["ufo:mtch:test-" + s for s in ("arb", "pair", "diag", "other")]
+    clock = Clock()
+    first = clock.t
+    snapshot = {"schema": "surebet-overlap/1", "version": 1, "generated_at": first,
+                   "ttl_sec": 60, "books": {"FortunaSK": {
+                       f: {"bookmaker_count": 2, "identity_confidence": 1, "active_arb_candidate": f == active,
+                           "compatible_market_families": int(f != unrelated),
+                           "identity_provenance": "diagnostic_high" if f == fuzzy else "verified_anchor"}
+                       for f in ids}}}
+
+    class DelayedSignal(OverlapConsumer):
+        def reload(self):
+            return clock.t > first and self.apply(snapshot)
+
+    overlap = DelayedSignal(clock=clock)
+    rows = [_fixture(f, "A - B", "A", "B", int((clock.t + 100000) * 1000), AHL) for f in ids]
+    markets = {f: [_market("m" + f, f)] for f in ids}
+    fake = FakeFortuna(sports=_sports_only_hockey(4),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Liga", 4, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)}, detail=markets, overview=markets)
+    cfg = PrematchConfig(workers=1, freshness=PrematchFreshnessPolicy(mode="unified_300s"))
+    eng = engine_for(fake, clock, cfg, priority=lambda fx, ms: ("relevant", None), overlap=overlap)
+    try:
+        # Signál prišiel až po prvých detailoch, nie až v ďalšom 120 s cykle.
+        def publish():
+            if clock.t == first and all(eng.view(f).detail_at == first for f in ids):
+                clock.tick(11)
+
+        eng.run_cycle(first + 120, on_progress=publish)
+        assert clock.t == first + 11
+        assert eng.view(active).detail_at == clock.t
+        assert eng.view(shared).overview_at == clock.t and eng.view(shared).detail_at == first
+        assert all(eng.view(f).overview_at != clock.t and eng.view(f).detail_at == first for f in (fuzzy, unrelated))
+        clock.tick(31)
+        eng.run_cycle(clock.t + 10)
+        assert eng.view(shared).detail_at == first
+        clock.tick(14)
+        eng.run_cycle(clock.t + 10)
+        assert eng.view(shared).detail_at == clock.t
+        assert eng.view(fuzzy).detail_at == eng.view(unrelated).detail_at == first
+        clock.tick(10)
+        assert not eng._take_tasks(clock.t, 4)
+        # Ani vysoký limit nesmie povoliť bonus po výpadku reálnych potvrdení.
+        clock.tick(160)
+        snapshot.update(version=2, generated_at=clock.t)
+        overlap.apply(snapshot)
+        assert eng._fast_overlap(eng._fixtures[active], clock.t) is None
+        # Staré pozadie a prechod na overview po 404 nemajú termín detailu 300 s.
+        bg, fallback = eng._fixtures[fuzzy], eng._fixtures[unrelated]
+        bg.priority = "unsupported_markets"
+        fallback.prefer_overview_until = clock.t + 600
+        bg.detail_at = fallback.detail_at = clock.t - 301
+        eng._market_ok.extend([clock.t] * 120)
+        eng._round_robin = (clock.t, 140)
+        eng._rebuild_rank(clock.t)
+        arb = eng._fixtures[active]
+        arb.detail_at = arb.overview_at = clock.t - 10
+        assert eng._main_prio(arb, clock.t)[:2] == (3, 0)
+        eng._active_sent.extend([clock.t] * 2)
+        assert eng._main_prio(arb, clock.t) is None
+        assert eng._side_prio(arb, clock.t)[1][:2] == (3, 1)
+        clock.tick(5)
+        assert eng._main_prio(arb, clock.t)[:2] == (3, 0)
+        fallback.prefer_overview_until = 0
+        eng._rebuild_rank(clock.t)
+        assert eng._fast_overlap(arb, clock.t) is None
+    finally:
+        eng.close()
+
+
 def test_unified_policy_drives_real_detail_queue():
     from ..bookmakers.fortuna.mapping import prematch_priority
     from ..ingestion.freshness import PrematchFreshnessPolicy
@@ -2579,6 +2849,7 @@ def test_c3_overlap_boost_and_c4_singleflight_refresh():
 
 def run():
     tests = [test_discovery_and_coverage, test_failed_tournaments_incomplete, test_other_sports_incomplete,
+             test_mixed_outrights_echo_excludes_only_observed_live_matches,
              test_non_match_catalogue_uses_independent_authoritative_lists,
              test_fixture_fields_dedupe_ehokej, test_other_kinds_counted_not_scheduled,
              test_market_counts_and_issues, test_detail_success_and_authoritative_replace,
@@ -2588,6 +2859,10 @@ def run():
              test_out_of_order_guard, test_overview_drops_vanished_overview_markets,
              test_removal_only_after_successful_relist,
              test_timeout_keeps_old_markets, test_matches_refetch_on_count_change,
+             test_missing_tournaments_recheck_sports_without_assuming_removal,
+             test_missing_matches_recheck_parent_without_immediate_child_retry,
+             test_withdrawn_shell_reconciled_before_child_retry,
+             test_early_recheck_does_not_delay_regular_catalogue,
              test_positive_tournament_rechecks_empty_matches_on_parent_refresh,
              test_positive_parent_rechecks_short_matches_without_removing_known_fixtures,
              test_config_filters, test_fit_scales_detail_tiers_to_budget, test_fit_scale_accounts_for_detail_cap,
@@ -2596,12 +2871,14 @@ def run():
              test_deadline_and_resume, test_pause_429_and_403,
              test_views_thread_safety_and_progress, test_pipeline_bounded_concurrency_without_barrier,
              test_detail_mode_with_batched_overview_side_channel,
+             test_large_typed_batch_falls_back_after_uri_limit,
              test_side_batch_type_union_cap_and_unioned_sports, test_side_codebook_failure_keeps_detail_only,
              test_adapter_overview_market_time_and_max_age, test_untyped_overview_still_deletes_missing_markets,
              test_hot_boost_shortens_interval,
              test_boost_bounded_share_of_capacity, test_close_returns_pending_cycle_immediately,
              test_detail_validity_fixed_at_confirmation, test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail,
              test_overview_role_from_request_time, test_fit_counts_hot_overview_fallbacks,
+             test_verified_overlap_spare_batch_and_active_detail,
              test_stale_detail_does_not_override_newer_overview, test_late_detail_only_keeps_newer_typed_overview_markets,
              test_fallback_does_not_revive_untouched_side_market, test_older_detail_404_does_not_override_newer_success,
              test_prematch_reports_freshness_pressure, test_incomplete_listing_preserves_omitted_fixture,
@@ -2610,6 +2887,7 @@ def run():
              test_reopened_outright_requires_new_confirmation,
              test_priority_follows_market_capability_not_quote_availability, test_cutoff_and_reschedule_require_new_detail,
              test_fallback_promotes_and_detail_only_confirmation_drives_queue_order,
+             test_unified_spare_detail_yields_to_catalogue_and_due_work,
              test_unified_policy_drives_real_detail_queue,
              test_unified_saturated_queue_serves_first_detail_and_due_batch,
              test_unified_overdue_detail_does_not_collapse_typed_side_channel,

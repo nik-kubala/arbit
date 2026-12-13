@@ -169,6 +169,7 @@ def test_quality_window_after_silent_producer() -> None:
     following = _batch(dev, "BookA", "pre", (dev.store.id, 1))
     following["health"]["ttl"] = 300
     assert fleet.receive("srvA", _env(batches=[following]))[1]["results"][0]["status"] == "applied"
+    assert hub.ops_view()["modes"]["BookA/srvA/main/pre"]["last_batch"] == clock()
     tracker = hub.lane("BookA").tracker
     assert tracker.quality_view("BookA", "srvA/main/pre", False, clock())[0]["1"] is None
     assert tracker.quality_view("BookA", "srvA/main/pre", False, clock())[1][1].get("price", 0) == 0

@@ -7,7 +7,7 @@ RELEASE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
 PY="$RELEASE/venv/bin/python"
 SOURCES="$ETC/sources.conf"
 P=surebet-server-
-UNIT_SOURCES="fortuna tipos bet365 tipsport-live"
+UNIT_SOURCES="fortuna tipos monacobet bet365 tipsport-live"
 GATEWAY_SOURCES="nike doxxbet tipsport synottip stake chance"   # chance = pomocný kanál Tipsportu, nie stávkovka
 PREMATCH_UNITS="${P}xvfb@prematch.service ${P}browser@prematch.service ${P}automat@prematch.service"
 CORE_UNITS="${P}monitor.service ${P}inspector.service ${P}housekeeping.timer"
@@ -20,9 +20,9 @@ usage() {
 Použitie: surebetctl PRÍKAZ
   status                         jednotky, zdroje, stav brány a Inspector (ingesting/freshness)
   sources                        zapnuté zdroje (sources.conf)
-  enable|disable ZDROJ...        fortuna tipos bet365 tipsport-live nike doxxbet tipsport synottip stake chance
+  enable|disable ZDROJ...        fortuna tipos monacobet bet365 tipsport-live nike doxxbet tipsport synottip stake chance
                                  (enable nemení odmietnutie stránky; disable ho ponechá)
-  resume STRÁNKA                 jediná cesta z odmietnutia (403/429/prihlásenie/výzva, ACCESS-STOP fortuna/tipos); len vedomé rozhodnutie
+  resume STRÁNKA                 jediná cesta z odmietnutia (403/429/prihlásenie/výzva, ACCESS-STOP fortuna/tipos/monacobet); len vedomé rozhodnutie
   apply                          zosúladí jednotky, bránu a scanner-sources.env so sources.conf
   core on|off                    monitor + Inspector + upratovanie
   scanner on|off                 scanner (python -m surebet.main)
@@ -48,6 +48,7 @@ enabled() { [ -f "$SOURCES" ] && grep -qx "$1" "$SOURCES" && central_config "$1"
 units_of() {
   case "$1" in
     fortuna) echo "${P}fortuna.service" ;;
+    monacobet) echo "${P}monacobet.service" ;;
     tipos) echo "${P}tipos.service" ;;
     bet365) echo "${P}xvfb@bet365.service ${P}browser@bet365.service ${P}bet365-receiver.service ${P}automat@bet365.service" ;;
     tipsport-live) echo "${P}xvfb@tipsport-live.service ${P}browser@tipsport-live.service ${P}tipsport-receiver.service" ;;
@@ -124,6 +125,7 @@ write_scanner_sources() {  # 0 = zmenené, 10 = bez zmeny, iné = chyba (starý 
   local books=() remote=() tip=() s
   enabled fortuna && books+=(fortuna) && remote+=("fortuna=http://127.0.0.1:8770")
   enabled tipos && books+=(tipos) && remote+=("tipos=http://127.0.0.1:8772")
+  enabled monacobet && books+=(monacobet) && remote+=("monacobet=http://127.0.0.1:8773")
   enabled bet365 && books+=(bet365) && remote+=("bet365=http://127.0.0.1:8771")
   enabled tipsport-live && tip+=("http://127.0.0.1:8765")
   enabled tipsport && tip+=("http://127.0.0.1:8780")
@@ -264,7 +266,7 @@ collection() {
   esac
 }
 
-prematch_source() { case "$1" in fortuna|tipos|nike|synottip|stake|tipsport) return 0;; esac; return 1; }
+prematch_source() { case "$1" in fortuna|tipos|monacobet|nike|synottip|stake|tipsport) return 0;; esac; return 1; }
 
 prematch_start() {
   local s list rows state foreign=0 cold=0
@@ -288,7 +290,7 @@ for name in sys.argv[1:]:
   while IFS= read -r s; do
     case "$s" in
       other_browser_sites) foreign=1 ;;
-      fortuna|tipos) units+=("${P}$s.service") ;;
+      fortuna|tipos|monacobet) units+=("${P}$s.service") ;;
       *) want_browser+=("$s") ;;
     esac
   done <<< "$list"
@@ -335,9 +337,9 @@ prematch_stop() {
   case "${1:-}" in
     '')
       # Automat musí skončiť pred prehliadačom (Upholds); guard, LIVE a core nemeníme.
-      systemctl stop "${P}automat@prematch.service" "${P}fortuna.service" "${P}tipos.service" || return 1
+      systemctl stop "${P}automat@prematch.service" "${P}fortuna.service" "${P}tipos.service" "${P}monacobet.service" || return 1
       systemctl stop "${P}browser@prematch.service" "${P}xvfb@prematch.service" ;;
-    fortuna|tipos) systemctl stop "${P}$1.service" ;;
+    fortuna|tipos|monacobet) systemctl stop "${P}$1.service" ;;
     *)
       state=$(gw_state "$1") || return 1
       case "$state" in
@@ -411,7 +413,7 @@ do_resume() {  # do_resume STRÁNKA [--expect-sha256 HEX | --expect-row JSON --e
     esac
   done
   case "$s" in
-    fortuna|tipos)
+    fortuna|tipos|monacobet)
       # ACCESS-STOP zberača: marker sa nemaže, presunie sa do histórie incidentov; reštart len pri schválenom guarde.
       enabled "$s" || { echo "Zdroj $s nie je zapnutý (surebetctl enable $s)." >&2; exit 2; }
       local m="$LIB/$s/ACCESS-STOP" h="$LIB/$s/access-stop-history" a
@@ -429,7 +431,7 @@ do_resume() {  # do_resume STRÁNKA [--expect-sha256 HEX | --expect-row JSON --e
       if [ -f "$APPROVAL" ] && systemctl is-active --quiet "$GUARD"; then systemctl restart "${P}$s.service"; fi
       return 0 ;;
   esac
-  has_state "$s" || { echo "resume platí pre stránky brány ($GATEWAY_SOURCES), bet365, fortuna a tipos" >&2; exit 2; }
+  has_state "$s" || { echo "resume platí pre stránky brány ($GATEWAY_SOURCES), bet365, fortuna, tipos a monacobet" >&2; exit 2; }
   enabled "$s" || { echo "Zdroj $s nie je zapnutý (surebetctl enable $s)." >&2; exit 2; }
   local src=0 cas=()
   [ -z "$erow" ] || cas+=(--expect-row "$erow")

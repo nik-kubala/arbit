@@ -741,7 +741,7 @@ def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], det
     }
     if partial:
         extra["confirmed_by_fixture"] = False
-        extra["partial_source"] = "fast_classified"
+        extra["partial_source"] = "partial_catalogue" if transport == "rest:events" else "fast_classified"
         if overview_request_id:
             extra["overview_request_id"] = overview_request_id
     status = _status(game.get("State"), detail.get("State"), 3 if detail.get("Suspended") else 0)

@@ -317,6 +317,10 @@ _AUDITED_EXTERNAL_NS: dict[tuple[str, str, str], str] = {
     ("FortunaSK", "browser-live", "sportradar"): "sportradar",
     ("Tipos", "prematch", "sportradar"): "sportradar",
     ("Tipos", "live", "sportradar"): "sportradar",
+    # PERIX: iba kladný brMatchId s totožným sourceId BR_<id> z natívneho PREMATCH adaptéra.
+    ("MonacoBetSK", "prematch", "sportradar"): "sportradar",
+    # SportFixture: provider=betradar a extId=sr:match:<id>, nie UUID ani slug.
+    ("Stake", "prematch", "stake-betradar"): "sportradar",
     ("NikeSK", "prematch", "nike-betradar"): "sportradar",
     ("NikeSK", "browser-prematch", "nike-betradar"): "sportradar",
     ("NikeSK", "prematch", "nike-statistics"): "sportradar",

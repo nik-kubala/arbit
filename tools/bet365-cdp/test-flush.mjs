@@ -234,7 +234,7 @@ const tpRaw = JSON.stringify({offerSuperSports: [{id: 16, extra: 'raw-ss', tabs:
 const td = {now: () => tw.t, sleep: async ms => { tw.t += ms / 1000; tw.duringWait?.(); }, upload: async item => tw.sent.push(item), plan: () => tw.plan,
   verify: () => ({}), say: (...a) => tw.said.push(a.join(' ')), cfg: {}, load: () => ({}), save: () => {},
   bookConfig: {operator_desired_max_rps: 10, technical_max_rps: 10, effective_ceiling_rps: 10, initial_rps: 0.5},
-  evalAsync: async () => JSON.stringify({s: 200, t: tpRaw})};
+  evalAsync: async () => ({s: 200, t: tpRaw})};
 const tc = new TipsportCollector(td);
 assert.ok(tc.blocked(), 'Tipsport podľa plan.disabled stojí');
 assert.equal((await tc.runDiscovery()).outcome, 'no_request');

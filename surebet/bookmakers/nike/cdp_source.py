@@ -22,6 +22,8 @@ potom sa diagnostika ani odstraňovanie nedeje.
 Zoznam objaví zápas (bez sémantiky – čiastočný detail), detail ho zaplatí cenami so sémantikou
 podľa dôkazov v `mapping.py`. `confirmed_at = captured_at` odpovede, `max_age = mapping.PRE_MAX_AGE`
 (z natívnej vetvy, ten istý API povrch).
+Nezmenený obsah posiela iba `confirmed` a `market_confirmed`. V store tak `observed_at` ostáva
+časom prijatia obsahu, nie časom posledného potvrdenia. Zmena transportu alebo `extra` je obsah.
 """
 from __future__ import annotations
 
@@ -31,13 +33,14 @@ import threading
 import time
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from operator import attrgetter
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from ...bookmaker_config import load_bookmaker_config
-from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import CLOSED, INTERVAL, Coverage, Fixture, Health
+from ...ingestion.adapter import BatchBuilder, Item, market_times
+from ...ingestion.contract import CLOSED, INTERVAL, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ...ingestion.semantics import engine_market
 from . import INFO
@@ -99,6 +102,24 @@ def _valid_price_payload(data: object) -> dict | None:
             return None
         return parsed if isinstance(parsed, dict) else None
     return None
+
+
+# Dataclass rovnosť ignoruje extra (napr. min_multiple), ale porovnáva oba lokálne časy.
+_header = attrgetter(*(f.name for f in fields(Fixture) if f.name not in {"observed_at", "confirmed_at", "markets"}))
+_market = attrgetter(*(f.name for f in fields(Market) if f.name not in {"observed_at", "confirmed_at"}))
+
+
+def _same_content(a: Fixture, b: Fixture) -> bool:
+    if _header(a) != _header(b) or len(a.markets) != len(b.markets):
+        return False
+    for old, new in zip(a.markets, b.markets):
+        if old is new:
+            continue
+        if (old.confirmed_at is None) != (new.confirmed_at is None) or _market(old) != _market(new):
+            return False
+        if any(x.extra != y.extra for x, y in zip(old.selections, new.selections)):
+            return False
+    return True
 
 
 @dataclass(slots=True)
@@ -253,6 +274,7 @@ class CaptureSource:
         self._freshness = freshness_policy
         self._lock = threading.Lock()
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
+        self._items: dict[str, tuple[Fixture, Item]] = {}
         self._listed: dict[str, _Listing] = {}
         self._details: dict[str, _Detail] = {}
         self._accepted = 0
@@ -718,6 +740,13 @@ class CaptureSource:
         gaps.append("LIVE sa nezameriava (INFO.live=False)")
         return tuple(gaps)
 
+    def _item(self, fx: Fixture) -> tuple[Fixture, Item]:
+        previous = self._items.get(fx.id)
+        if previous and previous[0] is fx:
+            return previous
+        token = previous[1].token if previous and _same_content(previous[0], fx) else object()
+        return fx, Item(fx.id, token, fx.confirmed_at, lambda: fx, market_times(fx))
+
     def collect(self) -> list:
         with self._lock:
             now = self._clock()
@@ -738,8 +767,8 @@ class CaptureSource:
                         "fixtures": len(fixtures),
                         "markets": sum(fx.declared_markets or 0 for fx in listed)}
             coverage = Coverage(declared, {"fixtures": pending}, False, self._gaps())
-            items = [Item(eid, (fx, fx.extra["unassigned_participant_ids"]), fx.confirmed_at, lambda fx=fx: fx)
-                     for eid, fx in fixtures.items()]
+            self._items = {eid: self._item(fx) for eid, fx in fixtures.items()}
+            items = (item for _, item in self._items.values())
             batch = self._builder.build(items, Health(True, "ok", (), 60.0), coverage)
             self._exported = True
             return [batch]

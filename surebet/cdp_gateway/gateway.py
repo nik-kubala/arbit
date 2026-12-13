@@ -90,7 +90,7 @@ def _generation_fenced(mod: ModuleType) -> bool:
     return bool(getattr(mod, "GENERATION_FENCED_MARKERS", False))
 
 
-def _fixture_market_expiry(fx: Any, now: float) -> float:
+def _fixture_market_expiry(fx: Any, now: float, moves: dict[str, float] | None = None) -> float:
     """Najneskoršia expirácia čerstvého ponúkaného trhu zápasu (0 = žiadny použiteľný dôkaz).
     Len predzápasové otvorené zápasy a len skutočné pečiatky trhov: kurzy začatého/zatvoreného
     zápasu prematch zdroj neozdravujú, expirácia je capovaná štartom udalosti."""
@@ -100,7 +100,13 @@ def _fixture_market_expiry(fx: Any, now: float) -> float:
     for m in fx.markets:
         if m.status != "open" or not any(s.offered for s in m.selections):
             continue
-        at, _prov = market_confirmed_at(fx, m)
+        at, _prov = market_confirmed_at(fx, m, strict=True)
+        if moves is not None:
+            # Ako OddsStore: iba vopred známy trh s vlastnou pečiatkou a posun dopredu.
+            stamp = moves.get(m.id)
+            if stamp is None or m.confirmed_at is None or at is None or stamp <= at:
+                continue
+            at = stamp
         if at is not None and at <= now + CLOCK_AHEAD_SEC:
             expiry = max(expiry, at + (m.max_age if m.max_age is not None else fx.max_age))
     if expiry and fx.start is not None:
@@ -457,6 +463,7 @@ class _Site:
     collector_state_gen: int | None = None  # root generácia uploadu posledného prijatého __surebet_state
     last_accepted_capture_at: float | None = None  # captured_at poslednej prijatej položky (len telemetria)
     fresh_exp: dict = field(default_factory=dict)      # fixture_id -> najneskoršia expirácia čerstvého trhu
+    fresh_fixtures: dict = field(default_factory=dict)  # Niké: odkazy na validované zápasy aj počas pauzy
     fresh_smax: float = 0.0                            # max(fresh_exp.values()) – strop čerstvosti zdroja
     traffic: dict = field(default_factory=dict)     # automat -> (captured_at, surebet-traffic/1)
     error: str | None = None
@@ -587,6 +594,7 @@ class Gateway:
 
     def _invalidate_site(self, site: _Site) -> None:
         site.fresh_exp, site.fresh_smax = {}, 0.0      # čerstvosť novej epizódy sa dokazuje znova
+        site.fresh_fixtures.clear()
         self.store.drop_source(site.source.info.bookmaker, site.module.SOURCE)
         try:
             site.source = self._new_source(site.module)
@@ -902,11 +910,24 @@ class Gateway:
         je sám dôkazom). Snapshot nahrádza známy stav; delta ho upravuje; `removed` maže presne."""
         if batch.kind == SNAPSHOT:
             site.fresh_exp, site.fresh_smax = {}, 0.0
+            site.fresh_fixtures.clear()
         exp, smax = site.fresh_exp, site.fresh_smax
         shrink = False
         for fid in batch.removed:
+            site.fresh_fixtures.pop(fid, None)
             if exp.pop(fid, None) == smax:
                 shrink = True
+        # Pred apply musí byť známe zdravie. Bodové store.fixture() počas pauzy nevracia nič.
+        moves: dict[str, dict[str, float]] = {}
+        for fid, mid, at in batch.market_confirmed:
+            moves.setdefault(fid, {})[mid] = at
+        for fid, times in moves.items():
+            fx = site.fresh_fixtures.get(fid)
+            if fx is not None:
+                expiry = _fixture_market_expiry(fx, now, times)
+                if expiry > exp.get(fid, 0.0):
+                    exp[fid] = expiry
+                    smax = max(smax, expiry)
         for fx in batch.fixtures:
             expiry = _fixture_market_expiry(fx, now)
             old = exp.get(fx.id)
@@ -944,8 +965,11 @@ class Gateway:
                                     why, detail = verdict
                                     b = replace(b, health=Health(False, why, (f"{why}: {detail}",),
                                                                  b.health.ttl))
-                            if self.store.apply(b).resync:
+                            validated = {} if nike_health else None
+                            if self.store.apply(b, validated=validated).resync:
                                 lost.append(b.source)
+                            elif nike_health:
+                                site.fresh_fixtures.update(validated)
                         if not lost:
                             break
                         for s in lost:

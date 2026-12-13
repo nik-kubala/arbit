@@ -69,6 +69,7 @@ class Endpoint:
     dupes: set = field(default_factory=set)         # zdroje ponúkané aj iným exportom (duplicate_producer; číta prvý vlastník)
     workers: dict = field(default_factory=dict)     # (bookmaker, source) -> vlákno čítania
     pull_locks: dict = field(default_factory=dict)  # (bookmaker, source) -> zámok serializácie _pull
+    vectors: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -601,7 +602,8 @@ class Hub:
             http = self._session()
             if isinstance(http, requests.Session):
                 headers = {TOKEN_HEADER: ep.token} if ep.token else {}
-                b, size = read_changes(http, ep.url + path, params, headers, self.timeout)
+                b, size = read_changes(http, ep.url + path, params, headers, self.timeout,
+                                       reader="inspector", cache=ep.vectors)
             else:
                 data, size = self._get(ep, path, **params)
                 b = from_json(data)
@@ -1180,8 +1182,9 @@ class Hub:
                     "rates": rate_metrics.collect(self.ops.snapshot() if self.ops is not None else [], now),
                     "bookmakers": [], "conflicts": [], "ops": [], "ingestion": {"now": now, "per_source": {}}}
         report = self._quality_sample
-        live = {(s.view.bookmaker, s.view.source): s for ln in self.lanes()
-                for s in self.streams(ln.bookmaker, now, fixtures=False)}
+        lanes = {ln.bookmaker: ln for ln in self.lanes()}
+        live = {(bk, s.view.source): s for bk in lanes
+                for s in self.streams(bk, now, fixtures=False)}
         modes, active, passive = {}, set(), []
         for key, row in report["modes"].items():
             if not row.get("source"):
@@ -1190,14 +1193,16 @@ class Hub:
             st = live.get(pair)
             usable, available = (st.view.usable, st.available) if st else (False, False)
             ingesting = available and row["ingesting"]
+            last_batch = lanes[pair[0]].last_at.get(pair[1]) if st else None
             modes[key] = {**row, "usable": usable, "available": available, "ingesting": ingesting,
+                          "last_batch": last_batch,
                           "state": st.view.state if st else "missing",
                           "reasons": list(st.why) if st else ["source_missing"],
                           "age": st.view.age if st else None}
             if ingesting:
                 active.update((pair[0], phase) for phase in ("prematch", "live") if row[phase])
             if quality.passive_source(*pair):
-                passive.append((*pair, row["last_batch"]))
+                passive.append((*pair, last_batch))
         for key, row in report["modes"].items():
             if not row.get("source"):
                 modes[key] = {**row, "ingesting": (row["bookmaker"], row["mode"]) in active}

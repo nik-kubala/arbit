@@ -21,6 +21,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -32,7 +33,12 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from . import am01
+try:
+    import orjson
+except ImportError:
+    orjson = None
+
+from . import am01, vectors
 from .adapter import Adapter, BookmakerInfo
 from .contract import CLOCK_AHEAD_SEC, SNAPSHOT, Batch, ContractError, Health, from_json, iter_json, to_json
 from .refresh import (RefreshRequest, RefreshResult, STATUS_ERROR, STATUS_SOURCE_UNAVAILABLE,
@@ -161,7 +167,12 @@ def _write_response(handler: BaseHTTPRequestHandler, code: int, data: object) ->
 
 def respond_http(handler: BaseHTTPRequestHandler, store: OddsStore, path: str, query: dict[str, str]) -> None:
     """HTTP export /odds/v1; overenie prístupu rieši volajúci pred odoslaním hlavičiek."""
-    _write_response(handler, *_response(store, path, query))
+    code, data = _response(store, path, query)
+    if isinstance(data, Batch) and handler.headers.get("Accept") == STREAM_MEDIA:
+        reader, _, ack = handler.headers.get(vectors.HEADER, "").partition(":")
+        if reader in ("inspector", "scanner"):
+            return vectors.send(handler, data, reader, ack)
+    _write_response(handler, code, data)
 
 
 def _lines(chunks) -> Iterator[bytes]:
@@ -179,8 +190,26 @@ def _lines(chunks) -> Iterator[bytes]:
         pending += chunk[pos:]
 
 
-def decode_changes(response: requests.Response) -> tuple[Batch, int]:
-    if response.headers.get("Content-Type", "").split(";", 1)[0] != STREAM_MEDIA:
+# orjson môže celé číslo mimo 64 bitov zmeniť na float. Pri 19+ čísliciach
+# za sebou (aj v texte) použijeme pôvodný dekodér vrátane jeho limitu dĺžky.
+_DIGITS = bytes.maketrans(b"0123456789", b"0" * 10)
+
+
+def _load_fixture(line: bytes):
+    # orjson 3.13 si dočasne alokuje ~12× veľkosť riadka navyše; veľké detaily necháme stdlib.
+    if len(line) <= 512 * 1024 and b"0" * 19 not in line.translate(_DIGITS):
+        try:
+            return orjson.loads(line)
+        except orjson.JSONDecodeError:
+            pass
+    return json.loads(line)
+
+
+def decode_changes(response: requests.Response, *, basis=None) -> tuple[Batch, int]:
+    media = response.headers.get("Content-Type", "").split(";", 1)[0]
+    if media == vectors.MEDIA and basis is None:
+        raise ContractError("Neočakávaný vektor trhov")
+    if media not in (STREAM_MEDIA, vectors.MEDIA):
         body = response.content
         return from_json(json.loads(body)), len(body)
     lines = _lines(response.iter_content(chunk_size=64 * 1024))
@@ -189,22 +218,46 @@ def decode_changes(response: requests.Response) -> tuple[Batch, int]:
 
     def fixtures():
         nonlocal size
+        # Na 3.11 vie orjson prijať aj vnorenie, ktoré pôvodný čitateľ ani export nezvládnu.
+        load = _load_fixture if orjson is not None and sys.version_info >= (3, 12) else json.loads
         for line in lines:
             size += len(line) + 1
             if line == b"null" and next(lines, None) is None:
                 return
-            yield json.loads(line)
+            yield load(line)
         raise ContractError("Neúplná dávka /odds/v1/changes")
 
-    batch = from_json(json.loads(header), fixture_stream=fixtures())
+    if media == vectors.MEDIA:
+        batch = vectors.decode(json.loads(header), fixtures(), basis)
+    else:
+        batch = from_json(json.loads(header), fixture_stream=fixtures())
     return batch, size
 
 
-def read_changes(http, url: str, params: dict, headers: dict, timeout) -> tuple[Batch, int]:
-    with http.get(url, params=params, headers={**headers, "Accept": STREAM_MEDIA},
+def read_changes(http, url: str, params: dict, headers: dict, timeout, *, reader="", cache=None) -> tuple[Batch, int]:
+    request_headers = {**headers, "Accept": STREAM_MEDIA}
+    if cache is not None:
+        pair = params["bookmaker"], params["source"]
+        last = cache.pop(pair, None)
+        if last and last[:3] != (url, params["epoch"], params["after"]):
+            last = None
+        request_headers[vectors.HEADER] = reader + ":" + (last[3] if last else "-")
+    with http.get(url, params=params, headers=request_headers,
                   timeout=timeout, stream=True) as response:
         response.raise_for_status()
-        return decode_changes(response)
+        if cache is None or response.headers.get("Content-Type") != vectors.MEDIA:
+            return decode_changes(response)
+        base, _, token = response.headers.get(vectors.HEADER, "").partition(":")
+        if (len(token) != 32 or not all(ch in "0123456789abcdef" for ch in token)
+                or (base != "-" and (not last or last[3] != base))):
+            raise ContractError("Chýba základ vektora trhov")
+        basis = {} if base == "-" else last[4]
+        b, size = decode_changes(response, basis=basis)
+        if ((b.bookmaker, b.source) != pair or (b.kind == SNAPSHOT and base != "-")
+                or (b.kind != SNAPSHOT and (b.epoch, b.after) != (params["epoch"], params["after"]))):
+            raise ContractError("Nesúhlasí kurzor vektora trhov")
+        cache[pair] = (url, b.epoch, b.seq, token, basis)
+        return b, size
 
 
 def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: str = "",
@@ -289,6 +342,7 @@ class RemoteAdapter(Adapter):
         self.info, self.url, self._clock, self._http, self._timeout = info, "|".join(self.urls), clock, http, timeout
         self._headers = {TOKEN_HEADER: token} if token else {}
         self._cursor: dict[str, tuple[str, int] | None] = {}
+        self._vectors = {}
         self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
         self._owners: dict[str, tuple[str, ...]] = {}
         self._error: str | None = None
@@ -320,7 +374,8 @@ class RemoteAdapter(Adapter):
                 am01.emit('begin', params['epoch'], None if params['after'] == '' else params['after'],
                           None, start=start)
             try:
-                b, size = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout)
+                b, size = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout,
+                                       reader="scanner", cache=self._vectors)
             except Exception as exc:
                 if trace:
                     error = ('timeout' if isinstance(exc, requests.Timeout) else
@@ -370,6 +425,7 @@ class RemoteAdapter(Adapter):
             if old == new:
                 continue
             self._cursor.pop(name, None)
+            self._vectors.pop((self.info.bookmaker, name), None)
             reason = ("duplicate_producer" if len(new) > 1 else
                       "producer_changed" if new else "source_removed")
             yield Batch(self.info.bookmaker, name, "remote:" + reason, 0, SNAPSHOT, self._clock(),
@@ -402,6 +458,8 @@ class RemoteAdapter(Adapter):
             b = fut.result()
         except (requests.RequestException, ContractError, ValueError, KeyError, TypeError) as e:
             errors.append(f"{base}: {type(e).__name__}: {e}")
+            if isinstance(e, ContractError):
+                self._cursor[name] = None
             if dup:     # duplicita z /sources platí hneď, aj keď /changes neodpovedá: zdroj sa vyprázdni
                 self._cursor[name] = None
                 return Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),

@@ -1,0 +1,43 @@
+[Unit]
+Description=Surebet MonacoBet PREMATCH ingestion 127.0.0.1:8773
+PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecCondition=/opt/surebet-server/current/venv/bin/python -m surebet.bookmaker_config /etc/surebet-server/wave2b-bookmakers.json monacobet
+User=surebet-server
+Group=surebet-server
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=SUREBET_BOOKMAKERS_CONFIG=/etc/surebet-server/wave2b-bookmakers.json
+Environment=SUREBET_NATIVE_STOP_FILE=/var/lib/surebet-server/monacobet/ACCESS-STOP
+EnvironmentFile=/etc/surebet-server/monacobet.env
+EnvironmentFile=-/etc/surebet-server/odds-export.env
+WorkingDirectory=/var/lib/surebet-server/monacobet
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.ingestion serve --host 127.0.0.1 --port 8773
+# /healthz je neautentifikovaný (pripravenosť procesu); /odds/v1 by s INGEST_REMOTE_TOKEN vrátil 403.
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait http http://127.0.0.1:8773/healthz 60
+Restart=on-failure
+RestartSec=15s
+KillSignal=SIGINT
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/surebet-server/monacobet /var/lib/surebet-server/locks
+MemorySwapMax=0
+CPUWeight=20
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+[Install]
+WantedBy=surebet-server.target

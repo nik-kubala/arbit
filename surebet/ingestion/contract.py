@@ -421,30 +421,78 @@ _REPEATED_TEXT = frozenset(("name", "type_id", "status", "note", "transport", "r
 def _shared_text(value: str) -> str:
     return value
 
+
+def _text(value):
+    return _shared_text(value) if type(value) is str and len(value) <= 96 else value
+
+
 # ------------------------------------------------------------------ JSON (prenos medzi procesmi a strojmi)
 
-def _sem_out(s: Semantics | None) -> dict | None:
-    return None if s is None else {"family": s.family, "way": s.way, "period": s.period, "scope": s.scope,
-                                   "unit": s.unit, "line": s.line, "side": s.side,
-                                   **({"parts": [_sem_out(p) for p in s.parts]} if s.parts else {})}
+def _sem_out(s: Semantics | None, compact: bool = False) -> dict | None:
+    if s is None:
+        return None
+    out = {"family": s.family, "way": s.way}
+    if not compact or s.period != MATCH:
+        out["period"] = s.period
+    if not compact or s.scope != REGULATION:
+        out["scope"] = s.scope
+    if not compact or s.unit is not None:
+        out["unit"] = s.unit
+    if not compact or s.line is not None:
+        out["line"] = s.line
+    if not compact or s.side is not None:
+        out["side"] = s.side
+    if s.parts:
+        out["parts"] = [_sem_out(p, compact) for p in s.parts]
+    return out
 
 
 def _sem_in(d: Mapping) -> Semantics:
-    parts = d.get("parts") if isinstance(d, Mapping) else None
+    if type(d) is dict and "parts" not in d and "family" in d and "way" in d:
+        return Semantics(_text(d["family"]), d["way"], _text(d.get("period", MATCH)),
+                         _text(d.get("scope", REGULATION)), _text(d.get("unit")), d.get("line"), _text(d.get("side")))
+    parts = d.get("parts") if _as_map(d) is not None else None
     if parts is not None and not isinstance(parts, list):
         raise ContractError("Semantics: parts musí byť zoznam")
     return _pick(Semantics, d, parts=tuple(_sem_in(p) for p in parts or ()))
 
 
-def _market_out(m: Market) -> dict:
-    return {"id": m.id, "name": m.name, "type_id": m.type_id, "status": m.status, "semantics": _sem_out(m.semantics),
-            "note": m.note, "observed_at": m.observed_at, "source_ts": m.source_ts, "transport": m.transport,
-            "confirmed_at": m.confirmed_at, "max_age": m.max_age, "extra": dict(m.extra),
-            "selections": [{"id": s.id, "name": s.name, "price": s.price, "status": s.status, "role": s.role,
-                            "extra": dict(s.extra)} for s in m.selections]}
+def _market_out(m: Market, compact: bool) -> dict:
+    # Len dohodnutý NDJSON: chýbajúce voliteľné polia číta aj starý _pick cez defaulty kontraktu.
+    selections = []
+    for s in m.selections:
+        item = {"id": s.id, "name": s.name, "price": s.price}
+        if not compact or s.status != OPEN:
+            item["status"] = s.status
+        if not compact or s.role is not None:
+            item["role"] = s.role
+        if not compact or type(s.extra) is not dict or s.extra:
+            item["extra"] = s.extra if compact and type(s.extra) is dict else dict(s.extra)
+        selections.append(item)
+    out = {"id": m.id, "name": m.name}
+    if not compact or m.type_id is not None:
+        out["type_id"] = m.type_id
+    if not compact or m.status != OPEN:
+        out["status"] = m.status
+    if not compact or m.semantics is not None:
+        out["semantics"] = _sem_out(m.semantics, compact)
+    if not compact or m.note is not None:
+        out["note"] = m.note
+    out["observed_at"] = m.observed_at
+    if not compact or m.source_ts is not None:
+        out["source_ts"] = m.source_ts
+    out["transport"] = m.transport
+    if not compact or m.confirmed_at is not None:
+        out["confirmed_at"] = m.confirmed_at
+    if not compact or m.max_age is not None:
+        out["max_age"] = m.max_age
+    if not compact or type(m.extra) is not dict or m.extra:
+        out["extra"] = m.extra if compact and type(m.extra) is dict else dict(m.extra)
+    out["selections"] = selections
+    return out
 
 
-def _fixture_out(f: Fixture) -> dict:
+def _fixture_out(f: Fixture, *, compact: bool = False) -> dict:
     return {"id": f.id, "name": f.name, "sport_raw": f.sport_raw, "sport": f.sport, "competition": f.competition,
             "competition_id": f.competition_id, "home": f.home, "away": f.away, "start": f.start, "live": f.live,
             "status": f.status, "complete": f.complete, "declared_markets": f.declared_markets,
@@ -457,7 +505,7 @@ def _fixture_out(f: Fixture) -> dict:
                if f.identity_extra_refs else {}),
             **({"identity_extra_headers": [list(row) for row in f.identity_extra_headers]}
                if f.identity_extra_headers else {}),
-            "markets": [_market_out(m) for m in f.markets]}
+            "markets": [_market_out(m, compact) for m in f.markets]}
 
 
 def _batch_out(b: Batch) -> dict:
@@ -486,32 +534,56 @@ def iter_json(b: Batch, *, framed: bool = False):
     yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
     sep = ""
     for f in b.fixtures:
-        yield (sep + encode(_fixture_out(f)) + ("\n" if framed else "")).encode()
+        yield (sep + encode(_fixture_out(f, compact=framed)) + ("\n" if framed else "")).encode()
         sep = "" if framed else ","
     yield b"null\n" if framed else b"]}"
 
 
 def _pick(cls, data: Mapping, **override):
     """Známe polia triedy z JSON objektu; neznáme kľúče sa ignorujú (dopredná kompatibilita v rámci majoru)."""
-    if not isinstance(data, Mapping):
+    if _as_map(data) is None:
         raise ContractError(f"{cls.__name__}: očakávaný objekt")
     names = cls.__dataclass_fields__
     try:
-        return cls(**{k: _shared_text(v) if k in _REPEATED_TEXT and type(v) is str and len(v) <= 96 else v
+        return cls(**{k: _text(v) if k in _REPEATED_TEXT else v
                      for k, v in data.items() if k in names and k not in override}, **override)
     except TypeError as e:
         raise ContractError(f"{cls.__name__}: {e}") from None
 
 
-def _market_in(d: Mapping) -> Market:
-    sem = d.get("semantics") if isinstance(d, Mapping) else None
-    sels = d.get("selections") if isinstance(d, Mapping) else None
+def _extra_in(extra, texts: dict[str, str]):
+    # Zdieľame iba krátke reťazce jedného zápasu, nie slovníky, ceny či vnorené objekty.
+    if type(extra) is not dict or not extra or len(texts) + len(extra) > 4096:
+        return extra
+    return {k: texts.setdefault(v, v) if type(v) is str and len(v) <= 96 else v for k, v in extra.items()}
+
+
+def _selection_in(s: Mapping, texts: dict[str, str]) -> Selection:
+    if type(s) is not dict:
+        return _pick(Selection, s)
+    try:
+        return Selection(s["id"], _text(s["name"]), s["price"], _text(s.get("status", OPEN)),
+                         _text(s.get("role")), _extra_in(s["extra"], texts) if "extra" in s else {})
+    except KeyError:
+        return _pick(Selection, s)
+
+
+def _market_in(d: Mapping, texts: dict[str, str]) -> Market:
+    sels = d.get("selections") if _as_map(d) is not None else None
     if not isinstance(sels, list):
         raise ContractError("Market: chýba selections")
     if isinstance(d.get("id"), (list, dict)):
         raise ContractError("Market: ID nesmie byť zložená hodnota")
-    return _pick(Market, d, semantics=None if sem is None else _sem_in(sem),
-                 selections=tuple(_pick(Selection, s) for s in sels))
+    sem = d.get("semantics")
+    semantics = None if sem is None else _sem_in(sem)
+    selections = tuple(_selection_in(s, texts) for s in sels)
+    if type(d) is not dict or "id" not in d or "name" not in d:
+        return _pick(Market, d, semantics=semantics, selections=selections)
+    return Market(d["id"], _text(d["name"]), selections, type_id=_text(d.get("type_id")),
+                  status=_text(d.get("status", OPEN)), semantics=semantics, note=_text(d.get("note")),
+                  observed_at=d.get("observed_at", 0.0), source_ts=d.get("source_ts"),
+                  transport=_text(d.get("transport", "")), confirmed_at=d.get("confirmed_at"),
+                  max_age=d.get("max_age"), extra=_extra_in(d["extra"], texts) if "extra" in d else {})
 
 
 def _fixture_in(f: Mapping) -> Fixture:
@@ -525,7 +597,8 @@ def _fixture_in(f: Mapping) -> Fixture:
         raise ContractError("Fixture: refs musí byť objekt")
     if raw_squad is not None and not isinstance(raw_squad, Mapping):
         raise ContractError("Fixture: squad musí byť objekt")
-    return _pick(Fixture, f, markets=tuple(_market_in(m) for m in markets), refs=raw_refs or {},
+    texts = {}
+    return _pick(Fixture, f, markets=tuple(_market_in(m, texts) for m in markets), refs=raw_refs or {},
                  squad=_squad_in(raw_squad))
 
 

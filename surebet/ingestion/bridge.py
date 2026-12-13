@@ -17,7 +17,7 @@ u stávkovky); arbitráž expirovaný kurz nepoužije ani keď event ostane v ca
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from ..models import Event, Quote
@@ -101,7 +101,7 @@ def _availability_at(fx: Fixture, m: Market, now: float) -> tuple[str | None, fl
     for s in m.selections:
         if s.offered and s.role:
             has_offered = True
-            if selection_min_multiple(s) <= 1:
+            if not s.extra or selection_min_multiple(s) <= 1:
                 has_single = True
                 break
     if not has_offered:
@@ -137,24 +137,39 @@ def _decide(fx: Fixture, now: float) -> list[tuple[Market, str | None, str | Non
 
 @dataclass(slots=True)
 class _Static:
-    """Časovo nezávislá časť rozhodnutia o zápase. Zápas môže mať tisíce trhov a export beží každé
-    2 s, preto sa význam trhov počíta len pri zmene obsahu (`markets`/`sport` sú tie isté objekty)."""
-    markets: tuple
+    """Výsledky _classify a kontroly duplicít podľa pozície, nie staré ceny či potvrdenia."""
+    markets: tuple[Market, ...]
     sport: str | None
-    supported: tuple[tuple[Market, str], ...]
+    supported: tuple[tuple[int, str], ...]
     rejections: Counter
     unclassified: Counter
     unsupported: Counter
 
 
+def _same_classification(before: tuple[Market, ...], after: tuple[Market, ...]) -> bool:
+    if len(before) != len(after):
+        return False
+    for a, b in zip(before, after):
+        if a is b:
+            continue
+        if a.semantics is not b.semantics:
+            return False
+        if a.semantics is None and (a.type_id is not b.type_id or a.name is not b.name or a.note is not b.note):
+            return False
+    return True
+
+
 def _static(fx: Fixture, old: _Static | None = None) -> _Static:
-    if old is not None and old.markets is fx.markets and old.sport == fx.sport:
-        return old
+    if old is not None and old.sport == fx.sport:
+        if old.markets is fx.markets:
+            return old
+        if _same_classification(old.markets, fx.markets):
+            return _Static(fx.markets, fx.sport, old.supported, old.rejections, old.unclassified, old.unsupported)
     st = _Static(fx.markets, fx.sport, (), Counter(), Counter(), Counter())
     supported = []
-    for m, key, why, detail in _rows(fx):
+    for i, (_, key, why, detail) in enumerate(_rows(fx)):
         if key:
-            supported.append((m, key))
+            supported.append((i, key))
             continue
         st.rejections[why] += 1
         if why == "unclassified":
@@ -193,10 +208,53 @@ def native_event(fx: Fixture, bookmaker: str, source: str) -> Event | None:
                  esport_game=egame)
 
 
+@dataclass(slots=True)
+class _Export:
+    static: _Static
+    bookmaker: str
+    fixture: Fixture
+    source: str
+    token: tuple[str, int, int]
+    at: float
+    deadline: float | None
+    markets: dict
+    # Nekrátená platnosť: aj po heartbeate ju treba znovu ohraničiť aktuálnym deadline.
+    expiry: dict[str, float]
+    until: float
+    rejections: Counter
+    role_less: Counter
+    exported: int
+    quotes: int
+
+
+_Memo = dict[str, _Static | _Export]
+
+
+def _retime(old: _Export, deadline: float | None) -> _Export:
+    if old.deadline == deadline:
+        return old
+    markets = old.markets
+    for key, end in old.expiry.items():
+        # Ak ani jeden deadline neskrátil vlastnú platnosť, netreba čítať ani prvú cenu.
+        if (old.deadline is None or end <= old.deadline) and (deadline is None or end <= deadline):
+            continue
+        if deadline is not None and end > deadline:
+            end = deadline
+        if markets is old.markets:
+            markets = markets.copy()
+        markets[key] = {
+            role: [Quote(q.bookmaker, q.price, q.link, q.updated, expires=end, ref=q.ref,
+                         trace=q.trace, continuity=q.continuity) for q in qs]
+            for role, qs in old.markets[key].items()}
+    if markets is old.markets:
+        return old
+    return replace(old, deadline=deadline, markets=markets)
+
+
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
            deadline: float | None = None, origin: dict[str, tuple] | None = None,
            *, token: tuple[str, int, int] | None = None,
-           cache: tuple[dict[str, _Static], dict[str, _Static]] | None = None) -> Event | None:
+           cache: tuple[_Memo, _Memo] | None = None) -> Event | None:
     """`deadline` = dokedy je použiteľný samotný zdroj. Kurz v zozname, ktorý si scanner drží v cache,
     nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy).
     `origin` (dashboard: zápas zložený z viacerých prúdov) = trh -> (prúd, jeho deadline[, token spojitosti]);
@@ -208,11 +266,11 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         if why == "sport_unmapped":
             rep.unmapped_sports[fx.sport_raw] += 1
         return None
-    if cache is None:
-        st = _static(fx)
-    else:
-        old, memo = cache
-        st = memo[fx.id] = _static(fx, old.get(fx.id))
+    previous = cache[0].get(fx.id) if cache else None
+    old = previous if isinstance(previous, _Export) else None
+    st = _static(fx, old.static if old else previous)
+    if cache:
+        cache[1][fx.id] = st  # aj neexportovateľné zápasy si ponechajú klasifikáciu
     rep.market_rejections.update(st.rejections)
     rep.unclassified.update(st.unclassified)
     rep.unsupported.update(st.unsupported)
@@ -220,36 +278,69 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     if ev is None:
         rep.fixture_rejections["invalid_start"] += 1
         return None
-    for m, key in st.supported:
+    # Store nahrádza nemenné Fixture aj pri obyčajnom confirmed. Zložené zápasy
+    # majú viac nezávislých deadline a tokenov, preto vždy prejdú celou cestou.
+    if (old and old.fixture is fx and not origin and old.bookmaker == bookmaker
+            and old.source == source and old.token == token and old.at <= now <= old.until):
+        hit = cache[1][fx.id] = _retime(old, deadline)
+        rep.market_rejections.update(hit.rejections)
+        rep.role_less.update(hit.role_less)
+        rep.markets_exported += hit.exported
+        rep.quotes += hit.quotes
+        ev.markets = hit.markets
+        return ev
+    expiry = {}
+    rejections, role_less = Counter(), Counter()
+    before, count = rep.markets_exported, rep.quotes
+    reusable = cache is not None and token is not None and not fx.live and not origin
+    for i, key in st.supported:
+        m = fx.markets[i]
         why, at = _availability_at(fx, m, now)
         if why:
-            rep.market_rejections[why] += 1
+            rejections[why] += 1
+            # Aj pri rovnakých dátach sa môže zmeniť dôvod zamietnutia.
+            if why in ("clock_ahead", "no_offered_selection", "combo_only"):
+                reusable = False
             continue
         assert at is not None
         expires = at + (m.max_age or fx.max_age)
-        src, dl, *more = origin.get(m.id) if origin and m.id in origin else (source, deadline)
+        if key in expiry and expiry[key] != expires:  # zlúčené intervaly s rôznym TTL
+            reusable = False
+        expiry[key] = expires
+        src, dl, continuity = source, deadline, token
+        if origin and m.id in origin:
+            row = origin[m.id]
+            src, dl = row[0], row[1]
+            if len(row) > 2:
+                continuity = row[2]
         if dl is not None:
             expires = min(expires, dl)
-        continuity = more[0] if more else token
+        outcomes = ev.markets.setdefault(key, {})
         for s in m.selections:
-            if not s.offered or selection_min_multiple(s) > 1:
+            if not s.offered or (s.extra and selection_min_multiple(s) > 1):
                 continue
             if not s.role:                  # K6 (WP3.4): ponúkaný výber bez roly = nezistený význam; spočíta sa, nezmizne
-                rep.role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1
+                role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1
                 continue
-            ev.add_quote(key, s.role, Quote(bookmaker, s.price, link=fx.url, updated=at, ref=fx.id,
-                                            expires=expires, trace=f"{src}|{m.id}|{s.id}",
-                                            continuity=continuity))
+            outcomes.setdefault(s.role, []).append(Quote(
+                bookmaker, s.price, link=fx.url, updated=at, ref=fx.id, expires=expires,
+                trace=f"{src}|{m.id}|{s.id}", continuity=continuity))
             rep.quotes += 1
         rep.markets_exported += 1
-    for key in {key for m, key in st.supported if m.semantics.family in INTERVAL} & ev.markets.keys():
+    for key in {key for i, key in st.supported if fx.markets[i].semantics.family in INTERVAL} & ev.markets.keys():
         for qs in ev.markets[key].values():         # spoločný interval dvoch trhov: jeden kurz, ten vyšší
             if len(qs) > 1:
                 rep.quotes -= len(qs) - 1
                 qs[:] = [max(qs, key=lambda q: q.price)]
+    rep.market_rejections.update(rejections)
+    rep.role_less.update(role_less)
     if not ev.markets:
         rep.fixture_rejections["no_engine_markets"] += 1
         return None
+    if reusable:
+        cache[1][fx.id] = _Export(st, bookmaker, fx, source, token, now, deadline, ev.markets, expiry,
+                                  min(expiry.values()), rejections, role_less,
+                                  rep.markets_exported - before, rep.quotes - count)
     return ev
 
 
@@ -285,13 +376,14 @@ def _chosen(views, rep: Report | None = None) -> dict[str, tuple[Fixture, str, f
     return chosen
 
 
-_STATIC: dict[tuple[str, bool], dict[str, _Static]] = {}
+_STATIC: dict[tuple[str, bool], _Memo] = {}
 
 
 def export(store: OddsStore, bookmaker: str, live: bool, now: float,
            sports: frozenset[str] | None = None) -> tuple[list[Event], Report]:
     """`sports` = športy, ktoré scanner v tomto režime chce (None = všetky); ostatné sa vykážu ako
-    `sport_filtered`. Zber sa tým neobmedzuje – filter platí až pre arbitráž."""
+    `sport_filtered`. Zber sa tým neobmedzuje – filter platí až pre arbitráž.
+    Surové PREMATCH markets a Quote sú zdieľané iba na čítanie. Pred úpravou ich skopíruj."""
     rep = Report(bookmaker, live, now)
     events = []
     old, memo = _STATIC.get((bookmaker, live), {}), {}

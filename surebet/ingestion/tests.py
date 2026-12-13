@@ -722,6 +722,115 @@ def test_market_confirmed() -> None:
 
 
 # ---------------------------------------------------------------------------------------------- bridge
+def test_bridge_event_refresh() -> None:
+    clock = Clock(1000.)
+    store = OddsStore(clock, identity_index=True)
+    m = winner3("w", 2., 3., 4., confirmed_at=1000.)
+    other = two("b", Semantics(BTTS, 2), 1.8, 1.9, confirmed_at=1000., max_age=5.)
+    fx = fix("f", [m, other], clock())
+
+    def export(at, batch=None):
+        clock.t = at
+        if batch:
+            assert store.apply(batch).status == APPLIED
+        events, report = bridge.export(store, "BookA", False, at)
+        assert report.quotes == sum(len(qs) for ev in events for outs in ev.markets.values() for qs in outs.values())
+        return events
+
+    def home(ev):
+        return ev.markets["h2h"]["home"][0]
+
+    [a] = export(1000., snap([fx], 1000.))
+    [same] = export(1001.)
+    assert a == same
+    [b] = export(1002., delta(1002., 2, 1))
+    assert home(a).updated == home(b).updated == 1000.
+    assert home(a).expires == 1030. and home(b).expires == 1032.
+    [c] = export(1005., delta(1005., 3, 2, market_confirmed=(("f", "w", 1005.),)))
+    assert home(c).updated == 1005. and home(b).updated == 1000. and len(c.markets) == 2
+    [d] = export(1005.1)
+    assert set(d.markets) == {"h2h"} and len(c.markets) == 2
+    [e] = export(1006., delta(1006., 4, 3, [replace(fx, home="Iný tím")]))
+    assert e.home == "Iný tím" and d.home == a.home
+    assert not export(1007., delta(1007., 5, 4, removed=("f",)))
+    [f] = export(1008., delta(1008., 6, 5, [fx]))
+    assert home(f).continuity != home(a).continuity
+    [g] = export(1009., snap([fx], 1009., seq=7))
+    assert home(g).continuity != home(f).continuity
+    assert not export(1040.)
+
+
+def test_bridge_empty_roles() -> None:
+    m = winner3("w", 2., 3., 4., confirmed_at=1000.)
+    b = two("b", Semantics(BTTS, 2), 1.8, 1.9, confirmed_at=1000.)
+    no_roles = replace(b, selections=tuple(replace(s, role=None) for s in b.selections))
+    fx = fix("f", [m, no_roles], 1000.)
+    report = bridge.Report("BookA", False, 1000.)
+    ev = bridge._event(fx, "prematch", "BookA", 1000., report)
+    assert set(ev.markets) == {"h2h"} and report.market_rejections == {"no_offered_selection": 1}
+
+    # Aj riedky export bez prvej roly/ceny musí aktualizovať ostatné trhy bez zmeny originálu.
+    memo = {}
+    ev = bridge._event(replace(fx, markets=(m, b)), "prematch", "BookA", 1000.,
+                       bridge.Report("BookA", False, 1000.), 1030., token=("test", 1, 1), cache=({}, memo))
+    for empty in ({}, {"yes": []}):
+        old = replace(memo["f"], markets={**ev.markets, "btts": empty})
+        fresh = bridge._retime(old, 1032.)
+        assert fresh.markets["btts"] == empty and fresh.markets["h2h"]["home"][0].expires == 1032.
+        assert old.markets["h2h"]["home"][0].expires == 1030.
+
+
+def test_bridge_clock_and_price() -> None:
+    now = 1000.
+    store = OddsStore(Clock(now), identity_index=True)
+    m = winner3("w", 2., 3., 4., confirmed_at=now)
+    future = two("b", Semantics(BTTS, 2), 1.8, 1.9, confirmed_at=now + bridge.CLOCK_AHEAD_SEC + 1.)
+    fx = fix("f", [m, future], now)
+    assert store.apply(snap([fx], now)).status == APPLIED
+    [a], report = bridge.export(store, "BookA", False, now)
+    assert report.market_rejections == {"clock_ahead": 1}
+    [b], report = bridge.export(store, "BookA", False, now + 1.)
+    assert not report.market_rejections and len(b.markets) == 2
+    [rewound], report = bridge.export(store, "BookA", False, now)
+    assert rewound == a and report.market_rejections == {"clock_ahead": 1}
+    changed = winner3("w", 2.3, 3., 4., confirmed_at=now)
+    assert store.apply(delta(now, 2, 1, [replace(fx, markets=(changed, future))])).status == APPLIED
+    [c], _ = bridge.export(store, "BookA", False, now)
+    assert c.markets["h2h"]["home"][0].price == 2.3 and a.markets["h2h"]["home"][0].price == 2.
+
+
+def test_bridge_incremental_market_updates() -> None:
+    """Rovnaký význam trhu ešte neznamená rovnaké ceny, obmedzenia, zdroj ani platnosť."""
+    at = 1000.0
+    clock = Clock(at)
+    store = OddsStore(clock)
+    m = winner3("w", 2.0, 3.5, 4.0, confirmed_at=at, max_age=5.0)
+    fx = fix("f", [m, Market("x", "Typ A", ())], at)
+    assert store.apply(snap([fx], at)).status == APPLIED
+    [original], _ = bridge.export(store, "BookA", False, at)
+    clock.t += 7
+    assert store.apply(delta(clock.t, 2, 1, market_confirmed=(("f", "w", clock.t),))).status == APPLIED
+    [renewed], _ = bridge.export(store, "BookA", False, clock.t)
+    assert renewed.markets["h2h"]["home"][0].expires == clock.t + 5
+    assert original.markets["h2h"]["home"][0].expires == at + 5
+    home, draw, away = m.selections
+    changed = replace(m, confirmed_at=clock.t, selections=(
+        replace(home, extra={"min_multiple": 2}), replace(draw, price=3.8), replace(away, status=SUSPENDED)))
+    assert store.apply(delta(clock.t, 3, 2, [replace(fx, markets=(changed, fx.markets[1]))])).status == APPLIED
+    [updated], report = bridge.export(store, "BookA", False, clock.t)
+    assert set(updated.markets["h2h"]) == {"draw"} and report.quotes == 1
+    assert updated.markets["h2h"]["draw"][0].price == 3.8
+    assert renewed.markets["h2h"]["draw"][0].price == 3.5
+    renamed = replace(fx.markets[1], name="Typ B", note="neoverený", type_id="12")
+    assert store.apply(delta(clock.t, 4, 3, [replace(fx, markets=(changed, renamed))])).status == APPLIED
+    _, report = bridge.export(store, "BookA", False, clock.t)
+    assert report.unclassified == {"12 | Typ B | neoverený": 1}
+    duplicate = replace(changed, id="w2")
+    assert store.apply(delta(clock.t, 5, 4, [replace(fx, markets=(changed, duplicate))])).status == APPLIED
+    events, report = bridge.export(store, "BookA", False, clock.t)
+    assert not events and report.market_rejections == {"duplicate_key": 2}
+
+
 def test_bridge_rejections() -> None:
     now = 1000.0
     store = OddsStore(Clock(now))
@@ -1487,6 +1596,58 @@ def test_wire_boost_feedback() -> None:
             s.server_close()
 
 
+def test_wire_market_vector() -> None:
+    """Oba čítače majú vlastný kurzor. Potvrdenie v store nesmie posunúť základ drôtu."""
+    far = OddsStore(lambda: 100.)
+    a = replace(winner3("a", 2., 3., 4.), confirmed_at=100., extra={"nested": [True]})
+    b = replace(a, id="b")
+    f = fix("f", [a, b], 100.)
+    try:
+        wire.vectors.decode(wire.to_json(snap([f], 100.)), (), {})
+    except ContractError:
+        pass
+    else:
+        raise AssertionError("Vektor zahodil zápasy z hlavičky snímky")
+    assert far.apply(snap([f], 100.)).status == APPLIED
+    server = wire.serve(far, port=0)
+    url = f"http://127.0.0.1:{server.server_port}/odds/v1/changes"
+    cursors = {}
+    caches = {"scanner": {}, "inspector": {}}
+
+    def pull(reader):
+        epoch, after = cursors.get(reader, ("", ""))
+        params = dict(bookmaker="BookA", source="prematch", epoch=epoch, after=after, mc="1")
+        result, size = wire.read_changes(requests, url, params, {}, 5, reader=reader, cache=caches[reader])
+        expected, full = wire.read_changes(requests, url, params, {}, 5)
+        assert list(iter_json(result, framed=True)) == list(iter_json(expected, framed=True))
+        if expected.market_confirmed:
+            assert result.market_confirmed == (("f", "a", 101.),)
+        cursors[reader] = result.epoch, result.seq
+        return full - size
+
+    try:
+        pull("scanner")
+        pull("inspector")
+        assert far.apply(delta(101., 2, 1, market_confirmed=(("f", "a", 101.),))).status == APPLIED
+        pull("scanner")
+        changed = replace(b, extra={"nested": [1]})
+        moved = replace(a, observed_at=102., confirmed_at=102., transport="rest")
+        assert far.apply(delta(102., 3, 2, [replace(f, markets=(changed, moved))])).status == APPLIED
+        for reader in caches:
+            assert pull(reader) > 0
+        s = replace(moved.selections[0], extra={"long_name": "zmena"})
+        updated = replace(moved, selections=(s, *moved.selections[1:]))
+        assert far.apply(delta(103., 4, 3, [replace(f, markets=(updated,))])).status == APPLIED
+        pull("scanner")
+        assert far.apply(delta(104., 5, 4, removed=("f",))).status == APPLIED
+        assert far.apply(delta(105., 6, 5, [f])).status == APPLIED
+        for reader in caches:
+            assert pull(reader) <= 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_wire_streams_snapshot_before_later_fixture_is_encoded() -> None:
     """Pomalý zápas nesmie zdržať doručenie už dostupného začiatku snímky."""
     import threading
@@ -1529,6 +1690,60 @@ def test_wire_streams_snapshot_before_later_fixture_is_encoded() -> None:
         client.close()
         server.shutdown()
         server.server_close()
+
+
+def test_wire_compact_stream_preserves_native_data() -> None:
+    """Úspora na opakovaných poliach nesmie meniť pozastavenie, čas, rolu ani natívne extra."""
+    offered = tuple(sel(str(i), 2.15) for i in range(40))
+    absent = Selection("x", "Nedostupný", None, SUSPENDED, extra={"rate": 0, "locked": False})
+    markets = [Market("a", "Skóre", (*offered, absent), extra={"unconfirmed": True}),
+               winner3("b", 2.1, 3.4, 3.6, status=CLOSED, confirmed_at=990.0, max_age=15.0,
+                       note="", source_ts=0.0, type_id="0", transport="rest")]
+    b = snap([fix("f", markets, 1000.0)], 1000.0)
+    legacy = b"".join(iter_json(b))
+    header, row, end = b"".join(iter_json(b, framed=True)).splitlines()
+    assert end == b"null"
+    restored = from_json(json.loads(header), fixture_stream=[json.loads(row)])
+    # extra má compare=False, samotná rovnosť dávok by jeho stratu neodhalila.
+    assert to_json(restored) == json.loads(legacy) == to_json(b)
+    assert len(header) + len(row) + len(end) + 3 < len(legacy) * 0.85
+
+
+def test_wire_nested_semantics_and_native_extras() -> None:
+    """Kompaktný prúd nezmení čas, presnosť, význam častí ani pôvodné údaje výberov."""
+    line = Semantics(TOTALS, 2, period="half1", scope=OVERTIME, unit="goals", line=0.5, side="away")
+    combo = Semantics("combo", 6, parts=(W3, replace(line, side=None)))
+    at = 1797160100.1234567
+    extra = {"label": "Víťaz zápasu", "nested": [2**80 + 17, False, None, -0.0]}
+    a = Selection("0001", "Áno", 1.0000000000000002, role="yes", extra=extra)
+    b = Selection("0002", "Nie", None, CLOSED, extra={"label": extra["label"], "raw": 0})
+    markets = [winner3(str(i), 2.0, 3.0, 4.0) for i in range(24)]
+    markets.extend([Market("c", "Spolu", (a, b), semantics=combo, observed_at=at, confirmed_at=at,
+                           source_ts=at - 0.01, max_age=13.75, extra=extra), two("d", line, 2.35, 3.6)])
+    batch = snap([fix("f", markets, at)], at)
+    plain = b"".join(iter_json(batch))
+    head, row, end = iter_json(batch, framed=True)
+    restored = from_json(json.loads(head), fixture_stream=[json.loads(row)])
+    assert b"".join(iter_json(restored)) == plain
+    assert to_json(restored) == to_json(batch)
+    assert len(head + row + end) < len(plain) * 0.65
+
+
+def test_wire_exact_native_numbers() -> None:
+    """Široké natívne ID nie je float; hraničné ceny ani časy sa nesmú zaokrúhliť."""
+    now = 1797160100.1234567
+    m = winner3("w", 1.0000000000000002, 3.4, 4.5, confirmed_at=now)
+    rows = [fix("a", [m], now, extra={"raw": [-0.0, 5e-324, None, 10**18 - 1, -(10**18 - 1)]}),
+            fix("b", [m], now, extra={"raw": -(2**63) - 1}),
+            fix("c", [m], now, extra={"raw": [2**64, 2**80 + 17, False]})]
+    b = snap(rows, now)
+    response = requests.Response()
+    response.headers["Content-Type"] = wire.STREAM_MEDIA
+    response._content = b"".join(iter_json(b, framed=True))
+    response._content_consumed = True
+    restored, size = wire.decode_changes(response)
+    assert size == len(response.content)
+    assert b"".join(iter_json(restored)) == b"".join(iter_json(b))
 
 
 def test_wire_negotiated_snapshot_and_incomplete_body() -> None:
@@ -2005,7 +2220,7 @@ def test_http_adaptive_latency_brake() -> None:
                    rate_wait=lambda *_: None, rate_initial_rps=2, rate_adaptive_ceiling_rps=3,
                    rate_hard_max_rps=3, rate_window_sec=60)
     _paced(h, clock, session, 120, 0.5)
-    assert h.stats()["adaptive_rate"]["latency_ms"]["p95"] == 25
+    assert abs(h.stats()["adaptive_rate"]["latency_ms"]["p95"] - 1) < .001
     session.latency = 0.2
     _paced(h, clock, session, 120, 0.5)
     rate = h.stats()["adaptive_rate"]
@@ -2096,7 +2311,7 @@ def test_http_transport_timing_separates_queue_wait_from_ttfb() -> None:
                    rate_hard_max_rps=3, rate_window_sec=60)
     _paced(h, clock, session, 120, 0.5)
     rate = h.stats()["adaptive_rate"]
-    assert rate["latency_ms"]["p95"] == 25, rate["latency_ms"]          # TTFB 10 ms, nie čakanie 500 ms
+    assert abs(rate["latency_ms"]["p95"] - 10) < .001, rate["latency_ms"]
     assert rate["latency_ms"]["p95"] == rate["request_latency_ms"]["p95"]
     assert rate["request_latency_ms"]["count"] == rate["sample_count"]
     assert rate["queue_wait_ms"]["p50"] == 500 and rate["queue_wait_ms"]["count"] >= 20, rate["queue_wait_ms"]
@@ -2209,7 +2424,7 @@ def test_http_adaptive_timing_gate_without_samples() -> None:
     snap = rate.snapshot()
     assert snap["request_latency_ms"]["count"] == 0 and snap["latency_ms"]["p95"] is None
     assert snap["current_rps"] == 2.0, snap               # žiadny rast ani brzda bez meraných vzoriek
-    for _ in range(120):                                  # pomalý zdroj: TTFB 1200 ms pri rovnakom okne
+    for _ in range(60):                                   # jedno celé pomalé okno; počas pauzy sa neposiela
         started = clock.t
         clock.t += 1.0
         rate.record_transport_timing(0.0, 1200.0)
@@ -2232,7 +2447,7 @@ def test_http_adaptive_legacy_latency_fallback_without_transport() -> None:
         rate.observe(started, "ok", "refresh", True)
         clock.t += 1.0                                   # medzera do ďalšej požiadavky
     snap = rate.snapshot()
-    assert snap["latency_ms"]["p50"] == 25 and snap["latency_ms"]["p50"] == snap["request_latency_ms"]["p50"]
+    assert abs(snap["latency_ms"]["p50"] - 1) < .001 and snap["latency_ms"] == {k: snap["request_latency_ms"][k] for k in ("p50", "p95")}
     assert snap["request_latency_ms"]["count"] >= 20, snap["request_latency_ms"]
     assert snap["queue_wait_ms"]["count"] == 0 and snap["queue_wait_ms"]["p50"] is None
     for _ in range(120):                                 # skok latencie bez transportu = brzda ako doteraz

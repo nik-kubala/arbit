@@ -169,7 +169,7 @@ def run():
         assert act("start", source="tipsport")[0] == 409 and not host.calls
         assert act("start", source="/usr/bin/systemctl")[0] == 400 and not host.calls
         assert act("start_all")[0] == 200
-        assert set(host.calls[-1][1]) == {"fortuna", "nike", "stake", "synottip"}
+        assert set(host.calls[-1][1]) == {"fortuna", "nike", "stake", "synottip", "monacobet"}
         host.guard["approved"] = False
         assert act("start_all")[0] == 409 and len(host.calls) == 1
         assert act("approve_guard")[0] == 400 and len(host.calls) == 1
@@ -195,7 +195,7 @@ def test_cold_automat_with_other_sites():
             assert app.handle("maria", {"action": "start", "confirm": True, "source": "nike"})[0] == 409
             code, result = app.handle("maria", {"action": "start_all", "confirm": True})
         assert code == 200 and "chance" in result["message"], result
-        assert host.calls == [("start", ("fortuna", "tipos"))], host.calls
+        assert host.calls == [("start", ("fortuna", "tipos", "monacobet"))], host.calls
 
 
 def test_peer_cred():

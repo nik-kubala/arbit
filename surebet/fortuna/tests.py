@@ -9,14 +9,17 @@ prepísané na adaptér zbernej vrstvy: `surebet/bookmakers/fortuna/tests.py`.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import format_datetime
+from io import BytesIO
 from pathlib import Path
 
 import requests
+from urllib3.response import HTTPResponse
 
 from ..ingestion.transport.http import retry_after
 from .api import FortunaHTTP
@@ -397,6 +400,30 @@ def test_http_transport() -> None:
     assert peak[0] == 2 and h.in_flight == 0 and h.total == 6
 
 
+def _response(encoding, body):
+    r = requests.Response()
+    r.status_code = 200
+    r.headers["Content-Encoding"] = encoding
+    r.raw = HTTPResponse(body=BytesIO(body), headers=r.headers, preload_content=False)
+    return r
+
+
+def test_brotli_fallback():
+    session = FakeSession([_response("br", bytes.fromhex("0b03805b312c322c335d03")),
+                           _response("br", b"invalid-brotli-data"),
+                           _response("gzip", gzip.compress(b"[4]"))])
+    http = FortunaHTTP(session=session, rate_wait=lambda *_: None)
+    if "br" in HTTPResponse.CONTENT_DECODERS:
+        assert "br" in session.headers["Accept-Encoding"]
+        assert http.get("/a").data == [1, 2, 3]
+    else:
+        assert session.headers["Accept-Encoding"] == "gzip"
+        assert not http.get("/a").ok
+    assert not http.get("/b").ok and len(session.calls) == 2
+    assert session.headers["Accept-Encoding"] == "gzip"
+    assert http.get("/c").data == [4]
+
+
 def run() -> None:
     test_parser_full_detail()
     test_parser_robustness()
@@ -406,6 +433,7 @@ def run() -> None:
     test_normalize_prematch_overview_and_legacy()
     test_http_client()
     test_http_transport()
+    test_brotli_fallback()
     print("Fortuna parser/normalizácia/HTTP: testy prešli – OK")
 
 

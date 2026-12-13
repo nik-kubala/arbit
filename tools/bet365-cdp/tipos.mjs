@@ -108,10 +108,12 @@ export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async
   return t.length > 16e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
+// SYNOTtip číta z tej istej stránky počty, strom aj ponuku typov. Dekóduj ju iba raz.
+const bytes = value => Buffer.isBuffer(value) ? value : Buffer.from(value, 'base64');
 // Počet zápasov v zozname: pole 3 (UnpaginatedEventCount) na vrchu odpovede – ostatné polia sa preskočia.
 export function eventCount(b64, missing = 0) {
   try {
-    const b = Buffer.from(b64, 'base64');
+    const b = bytes(b64);
     let p = 0;
     const vi = () => { let r = 0, s = 1, x; do { x = b[p++]; r += (x & 127) * s; s *= 128; } while (x & 128); return r; };
     while (p < b.length) {
@@ -162,7 +164,7 @@ function treeEvents(tree) {
 }
 function pageEventList(b64) {
   try {
-    const tree = kids(fields(Buffer.from(b64, 'base64')), 1)[0];
+    const tree = kids(fields(bytes(b64)), 1)[0];
     if (!Buffer.isBuffer(tree)) return null;
     return treeEvents(tree);
   } catch (_) { return null; }
@@ -223,9 +225,12 @@ function pageEventIds(events, from, to) {
 // Typy trhov, ktoré zápasy stránky naozaj nesú: Event pole 6 GameGroups -> pole 3 Games -> pole 1 ID („19d…“, typ pred „d“).
 // Hlavný typ športu (napr. 19 „Zápas“) v AvailableGames nie je; zoznam bez GameIds ho vráti a tu sa naučí.
 export function pageGames(b64) {
+  return gamesIn(pageEventList(b64));
+}
+function gamesIn(events) {
   const out = new Set();
   try {
-    for (const ev of pageEventList(b64) || []) for (const group of kids(fields(ev), 6)) for (const game of kids(fields(group), 3)) {
+    for (const ev of events || []) for (const group of kids(fields(ev), 6)) for (const game of kids(fields(group), 3)) {
       const id = kids(fields(game), 1)[0];
       const head = Buffer.isBuffer(id) ? Number(id.toString('utf8').split('d', 1)[0]) : NaN;
       if (Number.isInteger(head) && head > 0 && head <= MAX_GAME_ID) out.add(head);
@@ -255,7 +260,7 @@ export function catalogueSports(b64) {
 export function availableGames(b64) {
   try {
     const out = new Set();
-    for (const [f, item] of fields(Buffer.from(b64, 'base64'))) {
+    for (const [f, item] of fields(bytes(b64))) {
       if (f !== 2 || !Buffer.isBuffer(item)) continue;
       const id = fields(item).find(x => x[0] === 1);
       if (id && typeof id[1] === 'number' && id[1] > 0 && id[1] <= MAX_GAME_ID) out.add(id[1]);
@@ -357,10 +362,12 @@ export class TiposCollector {
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
     this.detailInflight = new Map();               // EventID -> zdieľaná upstream požiadavka (dedup verify/bežného detailu)
     this.verifyCache = new Map();                  // EventID -> {at, detailContents} posledného čerstvého detailu
-    this.verifyPolling = false;
     this.verifyPoller = this.S.site === 'synottip' && d.api ? this.attachVerifyPoller() : null;
     this.counts = {}; this.denied = 0; this.session = null; this.bootAt = 0;
-    if (this.S.site === 'synottip') this.lastSuccess = new Map();
+    if (this.S.site === 'synottip') {
+      this.lastSuccess = new Map();
+      this.refused = 0;
+    }
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0,
       requests: 0, verifyOk: 0, verifyFail: 0};
     this.wrongHost = 0; this.pageFail = 0;
@@ -400,6 +407,7 @@ export class TiposCollector {
     if (policy && (this.blocked() || policy.held(ep, body))) return null;
     if (!this.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;
     const startedAt = this.d.now();
+    const admitted = this.admitted, refused = this.refused;
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
     let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, body, this.S.host))); }
@@ -409,11 +417,16 @@ export class TiposCollector {
       this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++;
       return null;
     }
+    // Fetch.failRequest aj strata spojenia vracajú s:0. Ak medzitým prešiel čo i len jeden
+    // permit, výsledok môže patriť odoslanej požiadavke a nesmieme ho potlačiť.
+    if (r.s === 0 && this.networkPaced && this.refused > refused && this.admitted === admitted) return null;
     this.last = this.d.now();
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
     this.stat.requests++;      // požiadavka skutočne odišla zo stránky (rovnaké počítanie ako nike/stake/tipsport)
     const retry = retryAfter(r.retry, this.d.now());
+    // Súbežný Retry-After počas brzdy nemení dôvod poslednej úpravy v AdaptiveRate.
+    if (this.S.site === 'synottip' && retry > 0 && this.limiter.paused()) this.retryDuringPause = true;
     const meta = this.lastSuccess && {at: this.last, endpoint: apiPath(ep), operation: ep.split('/').pop(),
       method: 'POST', category: /^\d{1,10}$/.test(String(body.CategoryID)) ? Number(body.CategoryID) : null,
       skip: Number.isSafeInteger(body.Skip) ? body.Skip : null, top: Number.isSafeInteger(body.Top) ? body.Top : null,
@@ -521,12 +534,12 @@ export class TiposCollector {
   // AvailableGames = dôkaz, ktoré typy trhov šport naozaj ponúka. Synottip ďalšou dávkou žiada GAME_IDS ∪ posledné
   // AvailableGames ∪ hlavné typy športu (typy v zápasoch, ktoré AvailableGames nemá – napr. 19 „Zápas“); dávka žiada
   // počas všetkých strán tie isté typy. Tipos žiada len GAME_IDS a nový typ raz ohlási.
-  noteGames(id, adv, rv) {
+  noteGames(id, adv, events) {
     this.available.set(id, adv.length);
     const known = this.games.get(id) || [];
     if (this.paged) {
       const mains = this.mains.get(id) || new Set();
-      for (const g of pageGames(rv)) if (!adv.includes(g)) mains.add(g);
+      for (const g of gamesIn(events)) if (!adv.includes(g)) mains.add(g);
       this.mains.set(id, mains);
       const next = [...new Set([...(GAME_IDS[id] || []), ...adv, ...mains])].sort((a, b) => a - b);
       if (next.join() === known.join()) return;
@@ -650,12 +663,14 @@ export class TiposCollector {
         if (scoped) this._f2Count(id, 'response_abort');
         return null;
       }
+      const captured = this.d.now();
+      const data = this.paged ? bytes(rv) : rv;
+      const events = this.paged ? pageEventList(data) : null, n = events?.length ?? -1;
       if (!page) {
         this.stat.lists++;
-        if (!scoped) this.noteGames(id, availableGames(rv), rv);
+        if (!scoped) this.noteGames(id, availableGames(data), events);
       }
-      const events = this.paged ? pageEventList(rv) : null, n = events?.length ?? -1;
-      const total = eventCount(rv, enabled ? -1 : 0);
+      const total = eventCount(data, enabled ? -1 : 0);
       const done = n < this.pageSize || (total > 0 && skip + n >= total);
       if (seen) {
         const ids = events && pageEventIds(events, pass, end);
@@ -685,11 +700,13 @@ export class TiposCollector {
       const meta = {CategoryID: body.CategoryID};
       if (this.paged) Object.assign(meta, {Skip: skip, Top: this.pageSize, GameIds: body.GameIds},
         scoped ? {From: body.From, To: body.To, full_pass: String(base.pass)} : {page, pass});
-      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(),
+      // Lístky C4 vybavuj aj medzi stránkami, nie až po celom športe. Upload nečaká na poll.
+      if (this.paged && !done) this.pollVerify();
+      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.paged ? captured : this.d.now(),
         data: {ReturnValue: rv}, body: JSON.stringify(meta)});
       if (!this.paged || done) {
         if (seen && !scoped && consistent && n >= 0) {
-          const sample = {start, pass, pages: page + 1, duration: this.d.now() - start};
+          const sample = {start, pass, pages: page + 1, duration: this.d.now() - start, seen};
           this.f2Timing.set(id, sample);
           if (enabled) this.f2Last.set(id, sample);
           this.f2FullDue.delete(id);
@@ -737,7 +754,7 @@ export class TiposCollector {
   // Cielené overenie / revalidácia jedného zápasu pred publikáciou (C4 verify hook): detail cez ten istý
   // sériový rozpočet. ok = čerstvé pozorovanie obsahuje žiadané trhy a výbery konkrétne tohto zápasu;
   // dôveryhodnosť, stavy a TTL posudzuje brána z odovzdaného detailu (rovnaká cesta ako bežný zber).
-  async verifyFixture(item) {
+  async verifyFixture(item, batch = null) {
     const id = String(item && item.fixture_id != null ? item.fixture_id : '');
     const fail = status => { this.stat.verifyFail++; return {ok: false, status, deduplicated: false}; };
     if (!/^\d+$/.test(id)) return fail('invalid_request');
@@ -761,22 +778,28 @@ export class TiposCollector {
       }
       return true;
     };
-    if (!(item && item.force_fresh)) {
+    if (!batch && !(item && item.force_fresh)) {
       const prev = this.lastDetail.get(id) || 0, cached = this.verifyCache.get(id);
       if (prev && now - prev <= maxAge && cached && now - cached.at <= maxAge && cached.contents.eventId === Number(id) && covers(cached.contents)) {
         this.stat.verifyOk++;
         return {ok: true, status: 'fresh_enough', confirmed_at: prev, deduplicated: false};
       }
     }
-    const dedup = this.detailInflight.has(id);
-    const out = await this.detail(id).catch(() => null);
+    // Gateway vyžaduje capture po dispatchi. Len lístky v tom istom GET môžu zdieľať nový detail.
+    const dedup = this.detailInflight.has(id) || !!batch?.has(id);
+    let out = batch?.get(id);
+    if (out === undefined || (out && now - out.at > maxAge)) {
+      out = await this.detail(id).catch(() => null);
+      if (batch) batch.set(id, out && {at: out.at, contents: out.contents});
+    }
     const fin = (ok, status) => {
       if (ok) this.stat.verifyOk++; else this.stat.verifyFail++;
-      return {ok, status, confirmed_at: this.lastDetail.get(id) || null, deduplicated: dedup};
+      return {ok, status, confirmed_at: out?.at ?? null, deduplicated: dedup};
     };
     if (this.blocked()) return fin(false, 'source_unavailable');
     if (!out) return fin(false, this.d.now() >= deadline ? 'timeout' : 'fetch_failed');
     if (this.d.now() >= deadline) return fin(false, 'timeout');
+    if (this.d.now() - out.at > maxAge) return fin(false, 'timeout');
     const contents = out.contents;
     if (!contents || contents.eventId !== Number(id)) return fin(false, 'mismatched_fixture');
     if (!covers(contents)) return fin(false, 'missing_markets');
@@ -786,11 +809,18 @@ export class TiposCollector {
   attachVerifyPoller() {
     this.verifyPoller = createVerifyPoller({
       api: this.d.api, site: this.S.site,
-      onVerify: async item => (await this.verifyFixture(item)).ok,
-      isOff: () => this.blocked(),
+      onVerify: async item => (await this.verifyFixture(item, this.verifyBatch)).ok,
+      isOff: () => this.disposed || this.blocked(),
       now: () => this.d.now(),
     });
     return this.verifyPoller;
+  }
+  async pollVerify() {
+    if (!this.verifyPoller || this.verifyBatch) return;
+    this.verifyBatch = new Map();
+    try { await this.verifyPoller.pollOnce(); }
+    catch { /* Nedostupná brána nesmie prerušiť stránkovanie. */ }
+    finally { this.verifyBatch = null; }
   }
   ids(kind) {
     const p = this.d.plan() || {};
@@ -819,7 +849,19 @@ export class TiposCollector {
     if (dueId) return ['list', dueId];
     let best = null;
     if (this.paged && n - this.catAt >= CATALOGUE_SEC) return ['cats'];
-    for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
+    const snap = this.paged && overlapSnapshot(this.d.plan(), this.S.site);
+    for (const id of this.sports) {
+      const age = n - (this.listAt.get(id) || 0);
+      if (age < this.listSec) continue;
+      // Len preusporiadať splatné dávky v rámci jedného intervalu. Plný termín F2 vyššie má prednosť.
+      let factor = 1;
+      const sample = snap && this.f2Timing.get(id);
+      if (sample && n - sample.start < F2_TTL && (!snap.stale || snap.boostSet.size)) {
+        for (const fid of sample.seen) factor = Math.min(factor, overlapFactor(snap, fid));
+      }
+      const score = age + Math.min(this.listSec, 10) * (1 - factor);
+      if (!best || score > best[1]) best = [id, score];
+    }
     if (best) return ['list', best[0]];
     if (!this.details) return null;                 // plné zoznamy: detaily netreba
     const hot = this.ids('hot'), hs = new Set(hot);
@@ -865,9 +907,17 @@ export class TiposCollector {
       requests: s.requests, verify_ok: s.verifyOk, verify_fail: s.verifyFail};
   }
   async run(stopped) {
-    let stateAt = 0;
+    let stateAt = 0, waitedForLatency = false;
     for (;;) {
-      if (stopped()) return 'stopped';
+      if (stopped() || this.retryDuringPause) return 'stopped';
+      // Iba SYNOTtip prečká latenčnú brzdu v tej istej karte. Sieťový permit ostáva zatvorený.
+      if (this.d.paused?.()) {
+        if (this.S.site !== 'synottip' || this.d.now() < this.blockedUntil ||
+            this.limiter.adjustments.at(-1)?.reason !== 'latency') return 'stopped';
+        waitedForLatency = true;
+        await this.d.sleep(1000);
+        continue;
+      }
       if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
       const n = this.d.now();
       if (this.denied >= 3) {          // tri odmietnutia kľúča za sebou (bootstrap aj vypršanie) -> epizóda končí
@@ -877,13 +927,15 @@ export class TiposCollector {
       if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.S.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
       // Blok (miestny zákaz, 30 min stop, pauza z Retry-After): čakať a nič nežiadať; kartu NEotvárať znova.
       if (this.blocked()) { await this.d.sleep(Math.min(30, Math.max(1, this.blockedUntil - n)) * 1000); continue; }
+      // Ako pri novej karte: meraj celé aktívne okno, nie čas čakania. Učenie ani tempo sa nemenia.
+      if (waitedForLatency) {
+        this.limiter.reset(this.d.now());
+        waitedForLatency = false;
+      }
       // Token relácie bootstrapuje get() lenivosťou (_bootstrap); žiadne čakanie na prevádzku stránky.
       // Verify poller beží mimo step(): obslúži položky brány bez blokovania bežného zberu; dedup detailov
       // zaručuje najviac jednu upstream požiadavku na zápas a obe cesty čakajú v tej istej sérii tempa.
-      if (this.verifyPoller && !this.verifyPolling) {
-        this.verifyPolling = true;
-        this.verifyPoller.pollOnce().catch(() => {}).finally(() => { this.verifyPolling = false; });
-      }
+      if (this.verifyPoller) this.pollVerify();
       if (!(await this.step())) await this.d.sleep(500);
     }
   }
