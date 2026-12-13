@@ -2,12 +2,16 @@
 
 Účtovné zostatky a pohyby sú v eurocentoch. Rezervácia, tiket aj log
 sa zapisujú v jednej transakcii. Nevytvára ani neposiela skutočné stávky.
+
+BetStore (v1) a Ledger (v2) zdieľajú transakciu, nikdy nie databázu.
+V2 otvára len existujúcu súkromnú knihu po úspešnej migrácii.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import time
 import uuid
@@ -15,6 +19,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from urllib.parse import quote
 
 from ...arbitrage import allocation_presentation
 from ...models import CONFIRMED
@@ -94,6 +99,106 @@ def _invalid(message: str) -> BetError:
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
+def _uri(path: Path, mode: str) -> str:
+    return f"file:{quote(str(path), safe='/')}?mode={mode}"
+
+
+def _check_private(path: Path, *, is_dir: bool) -> None:
+    st = path.stat()
+    if st.st_uid != os.getuid():
+        raise BetError("invalid_path", 422, f"Vlastník cesty BetTrackera {path} musí byť aktuálny používateľ")
+    mode = st.st_mode
+    if is_dir:
+        if mode & 0o777 != 0o700:
+            raise BetError("invalid_path", 422, f"Adresár BetTrackera {path} musí mať práva presne 0700")
+    elif mode & 0o777 != 0o600:
+        raise BetError("invalid_path", 422, f"Súbor BetTrackera {path} musí mať práva presne 0600")
+
+
+def check_writer_path(path) -> Path:
+    """Kontrola cesty, vlastníka a presných práv PRED otvorením DB/lock súboru (v2).
+
+    Bez symlinkov, súkromný adresár 0700 a súbor 0600 vo vlastníctve
+    procesu. Nič nevytvára. Volá sa pred flock.
+    """
+    target = Path(path).absolute()
+    parts = [target]
+    cur = target.parent
+    while True:
+        parts.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for component in reversed(parts):
+        if component.is_symlink() and component != Path("/tmp"):
+            raise BetError("invalid_path", 422, f"Komponent cesty BetTrackera {component} nesmie byť symlink")
+    parent = target.parent
+    if not parent.is_dir():
+        raise BetError("invalid_path", 422, "Adresár BetTrackera musí existovať")
+    _check_private(parent, is_dir=True)
+    if target.exists():
+        if not target.is_file():
+            raise BetError("invalid_path", 422, "Cesta BetTrackera musí byť regulárny súbor")
+        _check_private(target, is_dir=False)
+    return target
+
+
+def _connect_rw(target: Path, *, timeout=2, check_same_thread=True) -> sqlite3.Connection:
+    db = sqlite3.connect(_uri(Path(target), "rw"), uri=True, isolation_level=None,
+                         timeout=timeout, check_same_thread=check_same_thread)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def open_writer(path) -> sqlite3.Connection:
+    """Jediný writer v2: WAL, FULL, FK, timeout 2 s; nikdy nevytvára DB.
+
+    Vyžaduje existujúci súbor (mode=rw) s právami 0600 v adresári 0700
+    (pozri ``check_writer_path`` — volať pred flock/open). Spojenie má
+    ``check_same_thread=False``; volajúci (Ledger) serializuje prístup
+    vlastným RLock. Nikdy neinicializuje v1.
+    """
+    target = check_writer_path(path)
+    if not target.exists():
+        raise BetError("not_found", 404, f"Databáza BetTrackera sa nenašla: {target.name}")
+    db = _connect_rw(target, timeout=2, check_same_thread=False)
+    try:
+        from .bettracker_schema import _read_v2_receipt
+        # Aj PRAGMA journal_mode mení súbor. Over verziu ešte pred zápisom.
+        if _read_v2_receipt(db) is None:
+            raise BetError("unavailable", 503, "Chýba platný záznam migrácie v2")
+        db.execute("PRAGMA busy_timeout = 2000")
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = FULL")
+        db.execute("PRAGMA foreign_keys = ON")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+@contextmanager
+def transaction(db):
+    """BEGIN IMMEDIATE nad existujúcim writer spojením; rollback pri chybe.
+
+    Rollback sa vydá len keď je transakcia skutočne otvorená, aby
+    zlyhanie COMMIT-u nenechalo spojenie v neznámom stave.
+    """
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield db
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    else:
+        try:
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
 
 def _adjusted_calc(row: dict, stakes: list[int]) -> dict:
     event = row.get("event") or row
@@ -170,6 +275,8 @@ class BetStore:
 
     def __init__(self, path, now=time.time, *, resolve=None, legacy_path=None, demo=False):
         self._path = Path(path)
+        if self._path.is_symlink():
+            raise ValueError("BetTracker nesmie používať symlinkovú cestu")
         if self._path.suffix == ".json":
             raise ValueError("SQLite BetTrackera nesmie používať cestu pôvodného JSON")
         legacy = Path(legacy_path) if legacy_path is not None else None
@@ -179,8 +286,12 @@ class BetStore:
         self._resolve = resolve
         self._demo = demo
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        if self._path.is_symlink():
+            raise ValueError("BetTracker nesmie používať symlinkovú cestu")
         with self._transaction(write=True) as db:
             version, = db.execute("PRAGMA user_version").fetchone()
+            if version == 2:
+                raise ValueError("Databázu BetTrackera v2 tento store neotvára")
             if version == 0:
                 for sql in _SCHEMA:
                     db.execute(sql)
@@ -201,12 +312,29 @@ class BetStore:
 
     @contextmanager
     def _transaction(self, *, write=False):
-        db = sqlite3.connect(self._path, isolation_level=None, timeout=10)
+        # Zdieľané s v2 cez `transaction()` nad existujúcim spojením;
+        # v1 si drží vlastné spojenie (timeout 10 s, bez WAL prepisu).
+        if self._path.exists():
+            db = _connect_rw(self._path, timeout=10)
+        else:
+            db = sqlite3.connect(self._path, isolation_level=None, timeout=10)
+            db.row_factory = None
         try:
             db.execute("PRAGMA foreign_keys = ON")
-            with db:
-                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                yield db
+            if write:
+                with transaction(db):
+                    yield db
+            else:
+                db.execute("BEGIN")
+                try:
+                    yield db
+                except BaseException:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise
+                else:
+                    if db.in_transaction:
+                        db.execute("COMMIT")
         finally:
             db.close()
 
