@@ -18,7 +18,7 @@ import signal
 import sys
 import threading
 import time
-
+from pathlib import Path
 from .. import config
 from ..ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigStore, register_proxy_routes
 from ..match_profiles import ProfileStore
@@ -37,6 +37,59 @@ from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
 from .ops import OpsMonitor, parse_ops, parse_ops_files, redact_url
 from .server import RouteRegistry, make_server, validate_operator_origin
+
+def _loopback_host(value: str) -> bool:
+    return value in ("127.0.0.1", "localhost", "::1")
+
+
+def _setup_bettracker(args, routes, operator_origin, host, log, arb):
+    """Nepovinný BetTracker v2 (§11/§13). Vracia (coordinator | None, enabled).
+
+    Samostatný zápis je povolený, ale žiadna nová expozícia bez dennej zálohy:
+    bez --bettracker-backups zostáva karta „nedostupná na novú expozíciu“ —
+    rozhoduje o tom Mainov koordinátor (3 príznaky povoľujú len evidenciu
+    známych faktov). Zlyhanie štartu = finančný modul nedostupný, Classic beží.
+    """
+
+    bt_db = Path(args.bettracker_db) if args.bettracker_db else None
+    bt_state = Path(args.bettracker_scanner_state) if args.bettracker_scanner_state else None
+    bt_auth = Path(args.bettracker_auth_file) if args.bettracker_auth_file else None
+    bt_backups = Path(args.bettracker_backups) if args.bettracker_backups else None
+    supplied = (bt_db, bt_state, bt_auth)
+    if any(p is not None for p in (*supplied, bt_backups)) and not all(p is not None for p in supplied):
+        raise ValueError("--bettracker-db, --bettracker-scanner-state a "
+                         "--bettracker-auth-file musia ísť vždy spolu")
+    if bt_db is None:
+        return None, False
+    from .bettracker import Coordinator
+    from .bettracker_http import register_bettracker_routes
+    from .redesign.bettracker_store import Ledger
+
+    if not operator_origin:
+        raise ValueError("BetTracker vyžaduje --operator-origin")
+    if not _loopback_host(host):
+        raise ValueError("BetTracker vyžaduje loopback bind (--host)")
+    store = None
+    coordinator = None
+    try:
+        store = Ledger(bt_db, backup_dir=bt_backups)
+        guard = lambda: routes.get_handler("/api/collection")({}, {})
+        coordinator = Coordinator(store, arb, bt_state, guard, time.time)
+        coordinator.start()
+    except Exception as e:
+        log.warning("BetTracker nedostupný (%s)", type(e).__name__)
+        for obj in (coordinator, store):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        return None, False
+    register_bettracker_routes(routes, coordinator, operator_origin, bt_auth)
+    log.info("BetTracker v2: MANUAL, zálohy %s", "nastavené" if bt_backups else "vypnuté (len evidencia faktov)")
+    return coordinator, True
+
+
 
 def _interrupt(*_):
     raise KeyboardInterrupt
@@ -201,6 +254,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--operator-origin", default=None, metavar="ORIGIN",
                     help="presný lokálny pôvod operátorskej stránky (napr. http://127.0.0.1:8790); "
                          "predvolene vypnutá")
+    ap.add_argument("--bettracker-db", default=None, metavar="SÚBOR",
+                    help="SQLite kniha BetTrackera v2 (MANUAL); vyžaduje súčasne "
+                         "--bettracker-scanner-state a --bettracker-auth-file")
+    ap.add_argument("--bettracker-scanner-state", default=None, metavar="SÚBOR",
+                    help="lokálny finálny stav Scannera pre dvojitú bránu BetTrackera")
+    ap.add_argument("--bettracker-auth-file", default=None, metavar="SÚBOR",
+                    help="súbor 0600 len s SHA-256 hex kľúča vlastníka (nikdy samotný kľúč)")
+    ap.add_argument("--bettracker-backups", default=None, metavar="ADRESÁR",
+                    help="súkromný adresár pre zálohy BetTrackera (napr. šifrovaný mount mimo disku); "
+                         "bez neho BetTracker povoľuje len evidenciu známych faktov, nie novú expozíciu")
     a = ap.parse_args(args)
     try:
         operator_origin = validate_operator_origin(a.operator_origin) if a.operator_origin is not None else None
@@ -249,7 +312,15 @@ def main(argv: list[str] | None = None) -> int:
     register_outage_routes(routes, outage_mon)
     if a.collection_socket:
         register_collection_routes(routes, a.collection_socket, hub.ops_view)
-    server = make_server(hub, arb, a.host, a.port, routes=routes, operator_origin=operator_origin)
+    log = logging.getLogger("surebet.inspector")
+    try:
+        bettracker, bettracker_enabled = _setup_bettracker(a, routes, operator_origin,
+                                                           a.host, log, arb)
+    except ValueError as e:
+        ap.error(str(e))
+    server = make_server(hub, arb, a.host, a.port, routes=routes,
+                         operator_origin=operator_origin,
+                         bettracker_enabled=bettracker_enabled)
     ingest = None
     if not a.no_ingest:
         pf = ProducersFile(a.producers)
@@ -258,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
         ingest = make_ingest_server(fleet, a.ingest_host, a.ingest_port, a.tls_cert, a.tls_key,
                                     int(a.max_body_mb * 1024 * 1024))
         threading.Thread(target=ingest.serve_forever, daemon=True, name="inspector-ingest").start()
-    log = logging.getLogger("surebet.inspector")
+    # `log` je už nastavený vyššie (setup BetTrackera).
     ops.start()
     hub.start()
     log.info("Prevádzkový monitoring: ops %s; ops-file %s; host-status %s; export timeout %gs",
@@ -292,6 +363,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        server.server_close()            # najprv prestať prijímať príkazy (§13.1)
+        if bettracker is not None:
+            try:
+                bettracker.close()       # dokončí transakcie, zastaví údržbu, uvoľní zámok
+            except Exception as e:
+                log.error("BetTracker sa nezatvoril čisto (%s)", type(e).__name__)
         if ingest is not None:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte

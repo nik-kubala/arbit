@@ -392,7 +392,9 @@ function renderTabs() {
   const v = S.route.view;
   const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["review", "Identita & Review"], ["proxy", "Proxy"]]
     .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
-  const html = fixed + S.books.map((b) => {
+  const btAvail = (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })();
+  const btTab = btAvail ? `<a class="tab fixed" href="/operator/bettracker/" title="BetTracker – ručná evidencia (MANUAL)">BetTracker</a>` : "";
+  const html = fixed + btTab + S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
     const tip = `${b.bookmaker} – ${BOOK_STATE[b.state] || b.state}${b.enabled ? "" : " (objavená v exporte, nie je v BOOKMAKERS)"}`;
     return `<button class="tab${on ? " on" : ""}" role="tab" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
@@ -402,7 +404,7 @@ function renderTabs() {
 }
 $("#tabs").addEventListener("click", (e) => {
   const t = e.target.closest(".tab");
-  if (!t) return;
+  if (!t || t.matches("a[href]")) return;
   if (t.dataset.arb) location.hash = "#/arb";
   else if (t.dataset.view === "odds") location.hash = `#/odds/${enc(S.odds.bk || (S.books[0] || {}).bookmaker || "")}`;
   else if (t.dataset.view) location.hash = `#/${t.dataset.view}`;
@@ -3154,6 +3156,7 @@ function oppCard(o, a, n, opened) {
         <span class="tag ${settStatus === "compatible" ? "ok" : settStatus === "incompatible" ? "bad" : "warn"}">${settStatus === "compatible" ? "vyhodnotenie overené" : settStatus === "incompatible" ? "vyhodnotenie nekompatibilné" : "vyhodnotenie neoverené"}</span>
         ${rv.completed_at ? `<span class="dim">${estimated ? "odhad z" : "overené"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
         <span class="spacer"></span>
+        ${(!isLive && actionable && (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })()) ? `<a class="btn primary" href="/operator/bettracker/#bt=${enc(JSON.stringify({ key: o.key, inspector_since: imEpisodeOf(o) ?? o.first_seen ?? null, legs: (o.legs || []).map((x) => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price, x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) }))}" title="Prenesie verejnú ponuku ako nedôveryhodný návrh do BetTrackera. Nič sa ešte nevyhodnotí ani nezapíše.">Skontrolovať vklady</a>` : ""}
         ${isLive ? "" : `<button class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}
         <button class="btn" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Incorrect match</button></div></div>`;
 }

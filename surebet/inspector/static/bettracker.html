@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="sk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>BetTracker – ručná evidencia</title>
+<link rel="stylesheet" href="/operator/bettracker/bettracker.css">
+</head>
+<body>
+<a class="skip" href="#view">Preskočiť na obsah</a>
+<p id="live" class="sr-only" role="status" aria-live="polite"></p>
+
+<header class="top">
+  <a class="brand" href="/#/arb">← Inšpektor / Arbitráž</a>
+  <h1>BetTracker</h1>
+  <span class="tag rs" id="mode-badge" title="Jediný dostupný režim. Automatické podávanie neexistuje.">Režim: Ručné</span>
+  <span class="tag" id="stop-badge">STOP: stav sa načítava…</span>
+  <span class="spacer"></span>
+  <button type="button" class="btn danger" id="stop-btn" data-action="stop" disabled>Zastaviť BetTracker (STOP)</button>
+  <button type="button" class="btn" id="lock-btn" disabled>Zamknúť</button>
+</header>
+
+<section id="lockscreen" aria-labelledby="lock-h">
+  <form id="unlock-form" autocomplete="off">
+    <h2 id="lock-h">Odomknutie BetTrackera</h2>
+    <p class="muted">Zadaj kľúč vlastníka (64 hex znakov). Kľúč zostane len v pamäti tejto karty,
+    po 10 minútach nečinnosti alebo zavretí karty sa vymaže. Nikam sa neukladá.</p>
+    <label for="key-input">Kľúč vlastníka</label>
+    <input id="key-input" name="key" type="password" required autocomplete="off"
+           pattern="[0-9a-fA-F]{64}" minlength="64" maxlength="64" spellcheck="false"
+           aria-describedby="key-hint">
+    <p id="key-hint" class="hint">Presne 64 hex znakov, bez medzier. Enter odošle formulár a pole sa ihneď vyčistí.</p>
+    <p id="lock-error" class="err" role="alert" hidden></p>
+    <button type="submit" class="btn primary">Odomknúť</button>
+  </form>
+  <div id="intake-note" hidden></div>
+</section>
+
+<div id="appshell" hidden>
+  <nav id="mainnav" aria-label="Pohľady BetTrackera">
+    <button type="button" data-view="overview" aria-current="page">Prehľad</button>
+    <button type="button" data-view="accounts">Kontá a pravidlá</button>
+    <button type="button" data-view="operations">Operácie</button>
+    <button type="button" data-view="tickets">Tikety</button>
+    <button type="button" data-view="report">Výkazy</button>
+    <button type="button" data-view="audit">Audit</button>
+  </nav>
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <main id="view" tabindex="-1" aria-label="Obsah pohľadu"></main>
+</div>
+
+<div id="confirm-overlay" hidden>
+  <div class="confirm-box" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Potvrdenie</h2>
+    <div id="confirm-body"></div>
+    <label class="check"><input type="checkbox" id="confirm-check"> Potvrdzujem, že údaje vyššie sedia s dokladom
+      v účte stávkovky (účet, suma, kurz, čas a referencia).</label>
+    <div class="row">
+      <button type="button" class="btn primary" id="confirm-ok" disabled>Potvrdiť a zapísať</button>
+      <button type="button" class="btn" id="confirm-cancel">Zrušiť bez zápisu</button>
+    </div>
+    <p class="hint">Potvrdenie je len zápis do knihy BetTrackera. Nič sa neodošle stávkovke.</p>
+  </div>
+</div>
+
+<script src="/operator/bettracker/bettracker.js"></script>
+</body>
+</html>

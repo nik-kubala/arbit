@@ -58,6 +58,9 @@ def validate_operator_origin(value: str) -> str:
     return value
 
 
+GUEST_ORIGIN = "http://127.0.0.1:18791"
+
+
 REDESIGN_STATIC = Path(__file__).with_name("redesign") / "static"
 REDESIGN_PATH = "/operator/redesign/"
 REDESIGN_ASSET = re.compile(r"(?:[a-z][a-z0-9_]*\.(?:js|css)|logos/[a-z][a-z0-9_-]*\.svg|ref/logos/[a-z][a-z0-9_-]*\.png)")
@@ -146,10 +149,25 @@ class RouteRegistry:
 
 
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
-                routes: RouteRegistry | None = None, operator_origin: str | None = None) -> ThreadingHTTPServer:
+                routes: RouteRegistry | None = None, operator_origin: str | None = None,
+                bettracker_enabled: bool = False,
+                bettracker_guest_origin: str = GUEST_ORIGIN) -> ThreadingHTTPServer:
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
+    bettracker_guest_origin = validate_operator_origin(bettracker_guest_origin)
     browse = ArchiveBrowse()
+    # Trasa je zapnutá len súčasne s registraciou v2 (`bettracker_enabled` z CLI);
+    # CSP pre nový dokument (§13) sa nesmie zdieľať s OPERATOR_CSP.
+    bettracker_csp = {"Content-Security-Policy":
+                      "default-src 'none'; script-src 'self'; style-src 'self'; "
+                      "connect-src 'self' " + bettracker_guest_origin + "; base-uri 'none'; "
+                      "frame-ancestors 'none'; form-action 'none'",
+                      "Referrer-Policy": "no-referrer"}
+    bettracker_page = (STATIC / "bettracker.html") if bettracker_enabled else None
+    bettracker_files = {"/operator/bettracker/bettracker.js": (STATIC / "bettracker.js",
+                           "text/javascript; charset=utf-8"),
+                        "/operator/bettracker/bettracker.css": (STATIC / "bettracker.css",
+                           "text/css; charset=utf-8")} if bettracker_enabled else {}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -202,7 +220,11 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             path = url.path
             if path in FILES:
                 name, ctype = FILES[path]
-                return self._send(200, (STATIC / name).read_bytes(), ctype)
+                body = (STATIC / name).read_bytes()
+                if path == "/" and bettracker_enabled and self._operator_ok():
+                    body = body.replace(b"</head>",
+                        b'<meta name="surebet-bettracker" content="enabled">\n</head>', 1)
+                return self._send(200, body, ctype)
             if path == "/operator" or path.startswith("/operator/"):
                 if operator_origin is None:
                     return self._json(404, {"error": "not_found"})
@@ -225,6 +247,14 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                         if asset.is_file():
                             return self._send(200, asset.read_bytes(), REDESIGN_TYPES[asset.suffix])
                     return self._json(404, {"error": "not_found"})
+                if bettracker_page is not None and path == "/operator/bettracker":
+                    return self._send(308, b"", extra_headers={"Location": "/operator/bettracker/"})
+                if bettracker_page is not None and path == "/operator/bettracker/":
+                    return self._send(200, bettracker_page.read_bytes(),
+                                      "text/html; charset=utf-8", extra_headers=bettracker_csp)
+                if path in bettracker_files:
+                    fpath, ctype = bettracker_files[path]
+                    return self._send(200, fpath.read_bytes(), ctype)
                 entry = OPERATOR_FILES.get(path)
                 if entry is None:
                     return self._json(404, {"error": "not_found"})
@@ -429,9 +459,13 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             origin = self.headers.get("Origin")
             host = self.headers.get("Host") or ""
             if not self._host_ok() or (origin is not None and urlparse(origin).netloc != host):
+                self.close_connection = True
                 return self._json(403, {"error": "origin"})
             url = urlparse(self.path)
             path = url.path
+            if path == "/api/bettracker/v2/command" and url.query:
+                self.close_connection = True
+                return self._json(400, {"error": "invalid_request"})
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             try:
                 length = int(self.headers.get("Content-Length") or 0)
