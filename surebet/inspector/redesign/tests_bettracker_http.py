@@ -56,7 +56,7 @@ def scanner_state(now):
 def run():
     with TemporaryDirectory() as tmp:
         data = Path(tmp)
-        published = scanner_state(time.time() - 0.1)
+        published = scanner_state(int(time.time()))  # first_seen po zaokrúhlení určite nie je rovnaký
         final_file = data / "state.json"
 
         def publish():

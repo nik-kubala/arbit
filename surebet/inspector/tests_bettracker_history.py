@@ -146,6 +146,7 @@ def test_v1_settled_win_migration(tmp: Path):
             assert a["held"] == 0 and a["open_cost"] == 0, (book, a)
         # denný report pred legacy_confirm: turnover/settled/pnl = 0
         rep = ledger.read("report", {"period": "month"})
+        assert rep["incomplete"] is True
         tot = rep["totals_by_currency"][0]
         assert tot["turnover"] == 0 and tot["settled_cost"] == 0 and tot["pnl"] == 0, tot
 
@@ -273,6 +274,7 @@ def test_integrated_book_direct(tmp: Path):
         pin_before = rep_before["as_of_seq"]
         tot_before = rep_before["totals_by_currency"][0]
         assert tot_before["turnover"] == 0 and tot_before["pnl"] == 0, tot_before
+        assert tot_before["unknown_count"] == 1
 
         # skutočné prijatie 18 € pri inom kurze (plán 20 € @2.20 -> 18 € @2.00)
         now[0] += 5_000_000
@@ -314,6 +316,9 @@ def test_integrated_book_direct(tmp: Path):
             "result": "refunded", "decided_us": dec1_us, "cost_minor": 800,
             "evidence": ev("hist-dec1"),
         }, op=op_id, ticket=tid)["detail"]
+        # Nepotvrdená vratka 8 € a zatiaľ nerozhodnutých 10 € sú obe stále v riziku.
+        exp = _ticket_detail(ledger, op_id)['exposure']
+        assert exp['open_stake_minor'] == 1800 and exp['worst_minor'] == -1800, exp
         now[0] += 1_000_000
         cred1_us = now[0]
         c1 = _cmd(ledger, "credit", {
@@ -348,6 +353,7 @@ def test_integrated_book_direct(tmp: Path):
         assert rep_mid["as_of_seq"] > pin_before
 
         # correct druhého kreditu: P 700 -> 800 (fee ostáva 100, netto 700)
+        now[0] += 1
         corr = _cmd_correct(ledger, c2["seq"], ev("hist-correct"),
                             {"op": op_id, "ticket": tid, "decision_seq": d2["seq"],
                              "cost_minor": 1000, "gross_minor": 800, "fee_minor": 100,
@@ -363,12 +369,23 @@ def test_integrated_book_direct(tmp: Path):
         rep_after = ledger.read("report", {"period": "month"})
         tot_after = rep_after["totals_by_currency"][0]
         assert tot_after["pnl"] == -300 and tot_after["turnover"] == 1800, tot_after
-
+        assert (tot_after["accepted"], tot_after["unknown_count"]) == (1, 0)
+        assert ledger.read("report", {"period": "month", "as_of_seq": pin_before})["totals_by_currency"][0] == tot_before
         # pin pred opravou ostáva nezmenený (historický pohľad)
         rep_pinned = ledger.read("report", {"period": "month", "as_of_seq": pin_mid})
         tot_pinned = rep_pinned["totals_by_currency"][0]
         assert rep_pinned["as_of_seq"] == pin_mid
         assert tot_pinned["pnl"] == -400 and tot_pinned["turnover"] == 1800, tot_pinned
+        old = ledger.report({"period": "month"}, as_of_us=cred2_us)
+        assert old["as_of_seq"] == pin_mid and old["totals_by_currency"][0]["pnl"] == -400
+        for status in ("rejected", "unknown"):
+            _cmd(ledger, "record_external", dict(account=acc, submission=status,
+                 snapshot={"sport": "football", "home": "A", "away": "B", "canonical_market": "1x2"},
+                 native={"bookmaker": "fortuna", "outcome": "2", "description": status},
+                 details=dict(reason=status, effective_us=now[0], evidence=ev(status))))
+        now[0] += 7 * 86400 * 1_000_000
+        health = A()["health"]["weeks"][0]
+        assert [health[k] for k in ("samples", "accepted", "rejected", "unknown")] == [3, 1, 1, 1], health
     finally:
         ledger.close()
 
@@ -376,8 +393,8 @@ def test_integrated_book_direct(tmp: Path):
 def run():
     # samostatné adresáre (migrate má rád existujúci 0700 adresár)
     def _case(fn, name):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
-            base = Path(tmp) / name
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve() / name
             base.mkdir(mode=0o700)
             fn(base)
         print(f"OK {name}")

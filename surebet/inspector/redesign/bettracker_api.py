@@ -20,6 +20,10 @@ def tracker_path(path: str) -> bool:
     return path in (BETS, BALANCES) or path.startswith((BETS + "/", BALANCES + "/"))
 
 
+def _stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def _read_final(path):
     from .snapshot_reader import project
 
@@ -29,24 +33,29 @@ def _read_final(path):
         with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as file:
             info = os.fstat(file.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SCANNER_BYTES:
-                return None
+                return None, None
             raw = file.read(_MAX_SCANNER_BYTES + 1)
-        return project(json.loads(raw)) if len(raw) <= _MAX_SCANNER_BYTES else None
+            stamp = _stamp(info)
+            if len(raw) != info.st_size or stamp != _stamp(os.fstat(file.fileno())):
+                return None, None
+        return project(json.loads(raw)), stamp
     except (OSError, ValueError, OverflowError, RecursionError):
-        return None
+        return None, None
 
 
-def _current_snapshot(data):
+def _current_snapshot(data, now):
     from .current import snapshot
 
-    return snapshot(data, time.time())
+    return snapshot(data, now)
 
 
-def resolve_current(scanner_state_path, key, original_first_seen, now):
+def resolve_current(scanner_state_path, key, original_first_seen, now, *, classic=False):
     """Nekachovaný Scanner-final dôkaz; pri replays ho ledger vôbec nezavolá."""
-    data = _read_final(scanner_state_path)
-    view = _current_snapshot(data)
+    data, stamp = _read_final(scanner_state_path)
+    view = _current_snapshot(data, now)
     if view["source"] != "scanner.prematch" or view["state"] != "available" or view["expires_at"] <= now:
+        if classic:
+            raise BetError("unavailable", 503, "Scanner nemá aktuálnu ponuku.")
         return None
     # Expirácia nesmie skryť druhý riadok s tým istým kľúčom.
     if sum(row.get("key") == key for row in data["surebets"]) != 1:
@@ -56,11 +65,15 @@ def resolve_current(scanner_state_path, key, original_first_seen, now):
         return None
     row, = matches
     first_seen, market = row.get("first_seen"), row.get("canonical_market")
+    # Len prvý výber v Classic môže zistiť epizódu zo súboru namiesto klienta.
+    if classic and original_first_seen is None:
+        original_first_seen = first_seen
     if (type(first_seen) not in (int, float) or not 0 < first_seen <= view["as_of"]
             or first_seen != original_first_seen or row["expires_at"] <= now
             or not isinstance(market, str) or not market.strip()):
         return None
-    return {**row, "expires_at": min(row["expires_at"], view["expires_at"])}
+    current = {**row, "expires_at": min(row["expires_at"], view["expires_at"])}
+    return (current, stamp) if classic else current
 
 
 def _history(bets, query):
@@ -140,7 +153,8 @@ class BetTrackerAPI:
 
     def dispatch(self, method, path, query, body):
         if self.scanner_state_path is not None and path == "/api/app/current" and method == "GET":
-            return 200, _current_snapshot(_read_final(self.scanner_state_path))
+            data, _ = _read_final(self.scanner_state_path)
+            return 200, _current_snapshot(data, time.time())
         if not tracker_path(path):
             return None
         store = self.store

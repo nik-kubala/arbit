@@ -14,16 +14,17 @@ import sqlite3
 import uuid
 from decimal import Decimal, InvalidOperation
 
-from .bettracker_reports import boundaries as _boundaries, completed_weeks as _completed_weeks
+from .bettracker_reports import boundaries as _boundaries, completed_weeks as _completed_weeks, verdict_metrics
 from .bettracker_store import BOOK_KEYS, BetError, _json
 
 
 _STATUSES = ("active", "paused", "restricted", "reconcile", "closed")
 _CASH_KINDS = ("opening", "deposit", "withdrawal")
 _HEALTH_ACTIONS = ("report", "review", "pause")
-_MONEY_POS = ("turnover_day", "turnover_week", "stake_min", "stake_max", "step",
-              "preferred_step", "exposure_max", "budget_day", "budget_week")
-_MONEY_NONNEG = ("cash_floor", "reserve_buffer", "partial_loss_max", "profit_threshold")
+_MONEY_POS = ("step", "preferred_step", "stake_min")
+_MONEY_NONNEG = ("cash_floor", "reserve_buffer", "partial_loss_max", "profit_threshold",
+                 "turnover_day", "turnover_week", "stake_max",
+                 "exposure_max", "budget_day", "budget_week")
 _RULE_KEYS = frozenset(_MONEY_POS + _MONEY_NONNEG + (
     "op_bankroll_bp", "odds_min", "odds_max", "max_balance_age_s", "min_roi_bp",
     "health_weeks", "health_action", "payout_verified"))
@@ -86,17 +87,70 @@ def _sums(db, account, *, since=None, until=None, op=None):
         params += [op, op]
     return dict(db.execute(sql, params).fetchone())
 
+def _held_by_kind(db, account):
+    rows = db.execute(
+        "SELECT h.kind, COALESCE(SUM(h.amount),0) amt FROM holds h"
+        " JOIN tickets t ON t.id=h.ticket WHERE t.account=? GROUP BY h.kind",
+        (account,)).fetchall()
+    return {r["kind"]: r["amt"] for r in rows}
+
+
+
+def _active_us(db, account, start, end):
+    """Measured recorded-active time in [start,end); None if unmeasured."""
+    rows = db.execute(
+        f"SELECT e.effective_us, json_extract(e.data,'$.status') st FROM events e"
+        f" WHERE e.account=? AND e.kind='account_status' AND {_EFFECTIVE}"
+        " ORDER BY e.effective_us, e.seq", (account,)).fetchall()
+    if not rows:
+        return None
+    total = 0
+    for i, r in enumerate(rows):
+        if r["st"] != "active":
+            continue
+        seg_end = rows[i + 1]["effective_us"] if i + 1 < len(rows) else end
+        lo, hi = max(r["effective_us"], start), min(seg_end, end)
+        if hi > lo:
+            total += hi - lo
+    return total
+
+def _diag(db, account, start, end):
+    """§7 weekly/monthly samples (ledger-based), measured active time, changes."""
+    s = _sums(db, account, since=start, until=end)
+    def _cnt(sql, params):
+        return db.execute(sql, params).fetchone()[0] or 0
+    events = db.execute(
+        f"SELECT e.kind, e.ticket, e.effective_us, e.data FROM events e WHERE e.account=?"
+        f" AND e.ticket IS NOT NULL AND {_EFFECTIVE} AND e.effective_us>=? AND e.effective_us<?"
+        " AND e.kind IN ('record_external','accept','legacy_confirm','reject','unknown','not_submitted')"
+        " ORDER BY e.seq", (account, start, end))
+    verdicts = verdict_metrics((dict(e, data=json.loads(e['data'])) for e in events), start, end)
+    accepted, rejected, unknown = verdicts['accepted'], verdicts['rejected'], verdicts['unknown_count']
+    pol = _cnt("SELECT COUNT(*) FROM policies WHERE account=? AND effective_us>=?"
+               " AND effective_us<?", (account, start, end))
+    stc = _cnt(f"SELECT COUNT(*) FROM events e WHERE e.account=? AND e.kind='account_status'"
+               " AND e.effective_us>=? AND e.effective_us<?", (account, start, end))
+    return {
+        "from": start, "to": end, "pnl": s["pnl"],
+        "settled_cost": s["settled_cost"], "turnover": s["turnover"],
+        "roi_bp": (s["pnl"] * 10000 // s["settled_cost"]) if s["settled_cost"] > 0 else None,
+        "samples": accepted + rejected + unknown,
+        "accepted": accepted, "rejected": rejected, "unknown": unknown,
+        "active_us": _active_us(db, account, start, end),
+        "policy_changes": pol, "status_changes": stc,
+    }
+
 
 def _health(db, account, rules, rev, now_us):
     """Completed-week performance per §7; threshold breach triggers action."""
-    empty = {"weeks": [], "needs_review": False, "blocked": False,
+    empty = {"weeks": [], "month": None, "needs_review": False, "blocked": False,
              "action": None, "triggered": False}
     if not rules:
         return empty, None
     action = rules["health_action"]
     weeks = []
     for start, end in _completed_weeks(now_us, rules["health_weeks"]):
-        s = _sums(db, account, since=start, until=end)
+        w = _diag(db, account, start, end)
         seqs = db.execute(
             f"SELECT x.seq, x.pnl, x.settled_cost FROM entries x JOIN events e"
             f" ON e.seq=x.seq WHERE x.account=? AND {_EFFECTIVE}"
@@ -107,15 +161,10 @@ def _health(db, account, rules, rev, now_us):
             "threshold": rules["profit_threshold"],
             "rows": [[r["seq"], r["pnl"], r["settled_cost"]] for r in seqs],
         }).encode()).hexdigest()[:16]
-        triggered = s["pnl"] >= rules["profit_threshold"] and rules["profit_threshold"] >= 0 \
-            and s["pnl"] > 0
-        weeks.append({
-            "from": start, "to": end, "pnl": s["pnl"],
-            "settled_cost": s["settled_cost"], "turnover": s["turnover"],
-            "roi_bp": (s["pnl"] * 10000 // s["settled_cost"]) if s["settled_cost"] > 0 else None,
-            "triggered": triggered,
-            "review": f"health:{rev}:{start}:{digest}" if triggered else None,
-        })
+        triggered = w["pnl"] > 0 and w["pnl"] >= rules["profit_threshold"] >= 0
+        w["triggered"] = triggered
+        w["review"] = f"health:{rev}:{start}:{digest}" if triggered else None
+        weeks.append(w)
     trig = [w for w in weeks if w["triggered"]]
     health_review = None
     needs_review = False
@@ -128,10 +177,13 @@ def _health(db, account, rules, rev, now_us):
             health_review = w["review"]
     if action == "review":
         needs_review = any(not w.get("resolved") for w in trig)
+    cur_m, _ = _boundaries(now_us, "month")
+    prev_m, _ = _boundaries(cur_m - 1, "month")
     return {
         "weeks": weeks, "action": action, "triggered": bool(trig),
         "needs_review": needs_review,
         "blocked": bool(trig) if action == "pause" else False,
+        "month": _diag(db, account, prev_m, cur_m),
     }, health_review
 
 
@@ -242,6 +294,8 @@ def accounts(db, now_us, *, exclude_op=None):
             "version": acc["version"], "status": acc["status"],
             "rules": rules, "rev": rev, "reconciled_us": acc["reconciled_us"],
             "cash": total["cash"], "held": total["held"],
+            "held_by_kind": _held_by_kind(db, acc["id"]),
+            "turnover_day": today["turnover"], "turnover_week": week["turnover"],
             "open_cost": total["open_cost"],
             "available": total["cash"] - total["held"],
             "binding": binding, "limits": limits,
@@ -278,7 +332,7 @@ def _validate_rules(rules):
         raise _invalid("Neplatná health_action")
     if type(rules["payout_verified"]) is not bool:
         raise _invalid("payout_verified musí byť boolean")
-    if rules["stake_min"] > rules["stake_max"]:
+    if rules["stake_max"] > 0 and rules["stake_min"] > rules["stake_max"]:
         raise _invalid("stake_min nesmie presiahnuť stake_max")
     odds = {}
     for k in ("odds_min", "odds_max"):

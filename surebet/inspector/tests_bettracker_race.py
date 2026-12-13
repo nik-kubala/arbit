@@ -4,7 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from . import tests_betproof as feed
-from .bettracker_http import register_bettracker_routes
+from .bettracker import register_bettracker_routes
 from .bettracker_test_server import _guard
 from .redesign.bettracker_store import BetError, Ledger
 from .server import RouteRegistry

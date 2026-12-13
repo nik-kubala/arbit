@@ -61,8 +61,7 @@ def _setup_bettracker(args, routes, operator_origin, host, log, arb):
                          "--bettracker-auth-file musia ísť vždy spolu")
     if bt_db is None:
         return None, False
-    from .bettracker import Coordinator
-    from .bettracker_http import register_bettracker_routes
+    from .bettracker import Coordinator, register_bettracker_routes
     from .redesign.bettracker_store import Ledger
 
     if not operator_origin:

@@ -25,7 +25,6 @@ log = logging.getLogger("surebet.inspector.bettracker")
 PREFIX = "/api/bettracker/v2"
 _GUEST_ORIGIN = "http://127.0.0.1:18790"
 MAX_BODY = 64 * 1024
-_RESOURCES = ("overview", "operations", "tickets", "report", "audit", "command")
 _KEY_RE = re.compile(r"[0-9a-f]{64}")
 _HASH_RE = re.compile(r"([0-9a-f]{64})\n")
 _RID_RE = re.compile(r"[0-9a-f-]{36}")
@@ -128,9 +127,8 @@ def _parse(raw: bytes) -> dict:
     return command
 
 
-def register_bettracker_routes(routes, coordinator, operator_origin: str,
-                               auth_file: str | os.PathLike) -> None:
-    """Registruje v2 trasy na existujúci RouteRegistry (žiadny nový HTTP server)."""
+def handlers(coordinator, operator_origin: str, auth_file: str | os.PathLike):
+    """Obsluhy viazané na presný pôvod a aktuálny kľúč vlastníka."""
     if coordinator is None:
         raise ValueError("BetTracker koordinátor je povinný")
     origin = validate_operator_origin(operator_origin)
@@ -209,7 +207,4 @@ def register_bettracker_routes(routes, coordinator, operator_origin: str,
         log.info("bettracker command %s ok", _rid(command))
         return 200, result
 
-    for resource in _RESOURCES:
-        routes.add_get(f"{PREFIX}/{resource}", make_get(resource))
-    routes.add_post(f"{PREFIX}/command", post, raw_body=True,
-                    max_bytes=MAX_BODY, preflight=preflight)
+    return make_get, post, preflight

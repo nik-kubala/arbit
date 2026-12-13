@@ -12,6 +12,7 @@ import uuid
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 
+from ...server.collection_ops import BOOKS
 from .bettracker_store import BetError, _json
 
 __all__ = ["apply", "effective_decisions"]
@@ -925,35 +926,22 @@ def _new_external_ticket(tx, op_id, account, native, snapshot):
     return _ticket_fresh(tx, tid)
 
 
-def _validate_native_attach(tx, ticket, native):
-    if not native:
-        raise _invalid("Pripojenie vyžaduje natívnu identitu")
-    _nop = native
-    try:
-        stored = _json_decode(ticket.get("native") or "{}")
-    except Exception:
-        stored = {}
-    _matched = False
-    for k in ("bookmaker", "market_id", "selection_id", "fixture", "source"):
-        if native.get(k) is not None and stored.get(k) is not None:
-            if str(native[k]) != str(stored[k]):
-                raise _conflict("Natívna identita nesedí s pripojeným tiketom",
-                                ticket=ticket["id"])
-            _matched = True
-    if stored.get("market_id") is not None and native.get("market_id") is None:
-        raise _conflict("Chýba market_id pripojenia", ticket=ticket["id"])
-    if stored.get("selection_id") is not None and native.get("selection_id") is None:
-        raise _conflict("Chýba selection_id pripojenia", ticket=ticket["id"])
-    if native.get("outcome") is not None and stored.get("outcome") is not None \
-            and str(native["outcome"]) != str(stored["outcome"]):
-        raise _conflict("Outcome nesedí s pripojeným tiketom", ticket=ticket["id"])
+def _validate_native_attach(ticket, native):
+    stored = _json_decode(ticket["native"])
+    for key in ("bookmaker", "source", "fixture", "market_id", "selection_id", "outcome"):
+        if not stored.get(key) or stored[key] != native.get(key):
+            raise _conflict("Neúplná alebo odlišná identita tiketu", ticket=ticket["id"])
 
 
 def _action_record_external(tx, data):
     acct = data.get("account") or tx.account
     if not acct:
         raise _invalid("Chýba account")
-    tx.get("accounts", acct)
+    book = tx.get("accounts", acct)["book"]
+    native = data["native"]
+    if native.get("bookmaker") not in (book, BOOKS[book]):
+        raise _invalid("Stávkovka na doklade nezodpovedá účtu")
+    native = dict(native, bookmaker=BOOKS[book])
     submission = data.get("submission")
     if submission not in ("accepted", "rejected", "unknown"):
         raise _invalid("Neplatné submission pre record_external")
@@ -966,7 +954,7 @@ def _action_record_external(tx, data):
         ticket = tx.get("tickets", tid_in)
         if ticket["account"] != acct:
             raise _invalid("Tiket patrí inému účtu, než je uvedené")
-        _validate_native_attach(tx, ticket, data.get("native"))
+        _validate_native_attach(ticket, native)
         op_id = op_id or ticket["op"]
         if ticket["op"] != op_id:
             raise _invalid("op nesedí s tiketom")
@@ -977,8 +965,7 @@ def _action_record_external(tx, data):
         if parent:
             tx.get("operations", parent)
         op_id = _new_external_op(tx, acct, data.get("snapshot"), parent=parent)
-        ticket = _new_external_ticket(tx, op_id, acct, data.get("native"),
-                                      data.get("snapshot"))
+        ticket = _new_external_ticket(tx, op_id, acct, native, data["snapshot"])
     fields = dict(details)
     fields.pop("evidence", None)
     # event kind = record_external; účtovné efekty podľa submission

@@ -522,6 +522,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers['Content-Length'])
             require(0 < size <= 16384)
             request = json.loads(self.rfile.read(size))
+            require(isinstance(request, dict) and request.get('mode', 'MANUAL') == 'MANUAL')
             attempt = self.path == '/attempt'
             if attempt:
                 leg = attempt_leg(request)

@@ -266,7 +266,7 @@ def _leg_stats(entry: dict):
                        and s["decided_us"] >= s["submitted_us"])
         if diffs:
             p95 = diffs[math.ceil(0.95 * len(diffs)) - 1]
-    if changes is None and samples:
+    if changes is None and "price_changes" not in entry and samples:
         changes = sum(1 for s in samples if isinstance(s, dict) and s.get("price_changed"))
     return fail_fr, p95, changes, free
 
@@ -748,7 +748,9 @@ def exposure(tickets, outcomes=None):
         if open_stake is None:
             settled = _int(t.get("settled_cost_minor")) or 0
             open_stake = max(0, (stake_all or 0) - settled)
-        open_stake = max(open_stake, pending)
+        else:
+            # open_minor excludes decided parts; a verdict alone is not a payment.
+            open_stake += pending
         if pnl is None and _int(t.get("settled_cost_minor")):
             realized -= _int(t.get("settled_cost_minor")) or 0
         if open_stake > 0:

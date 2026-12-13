@@ -206,7 +206,11 @@ def _pending_case(tmp):
     assert created and bet["status"] == "pending"
     before = _sha(src)
     target = tmp / "v2.sqlite3"
-    report = schema.migrate(src, target, now=NOW_US)
+    snapshot = tmp / "before-migration.sqlite3"
+    receipt = schema.backup(src, snapshot)
+    assert receipt["user_version"] == 1 and receipt["last_seq"] == 4
+    assert receipt["sha256"] == _sha(snapshot)
+    report = schema.migrate(snapshot, target, now=NOW_US)
     assert _sha(src) == before, "zdroj sa nesmie zmeniť"
     assert report["source_kind"] == "sqlite" and len(report["source_sha256"]) == 64
     assert report["totals"]["bets"] == 1 and report["totals"]["legs"] == 2
@@ -238,8 +242,6 @@ def _pending_case(tmp):
         assert db.execute("SELECT COUNT(*) FROM legacy_ledger_log").fetchone()[0] == 4
         assert db.execute("SELECT COUNT(*) FROM events WHERE kind='legacy_opening'").fetchone()[0] == 6
         assert db.execute("SELECT COUNT(*) FROM events WHERE kind='legacy_import'").fetchone()[0] == 2
-        ev = db.execute("SELECT data FROM events WHERE kind='legacy_import' ORDER BY seq LIMIT 1").fetchone()
-        assert json.loads(ev[0])["effective_us"] if "effective_us" in json.loads(ev[0]) else True
         eff, = db.execute("SELECT MIN(effective_us) FROM events WHERE kind='legacy_import'").fetchone()
         assert eff == 1_700_000_000_000_000  # round(created_at 1700000000.0 * 1e6)
     finally:
@@ -568,9 +570,11 @@ def _backup_restore(tmp):
     _expect(lambda: schema.restore(trunc, tmp / "nr4.sqlite3"))
     assert not (tmp / "nr4.sqlite3").exists()
 
-    # záloha v1 súboru sa odmietne
-    _expect(lambda: schema.backup(src, tmp / "v1bak.sqlite3"))
-    assert not (tmp / "v1bak.sqlite3").exists()
+    # Záloha v1 musí ísť cez migráciu; sama nie je obnoviteľnou v2.
+    before = tmp / "v1bak.sqlite3"
+    schema.backup(src, before)
+    _expect(lambda: schema.restore(before, tmp / "wrong-version.sqlite3"))
+    assert not (tmp / "wrong-version.sqlite3").exists()
     leaked = [str(x) for x in tmp.rglob(".bt-migrate-*.partial*")]
     assert leaked == [], leaked
     # restore bez now (default time.time_ns) a nesprávny now typ

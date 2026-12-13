@@ -37,7 +37,7 @@ from pathlib import Path
 
 from ..ingestion.adapter import BookmakerInfo
 from . import bettracker_http
-from .bettracker_http import register_bettracker_routes
+from .bettracker import register_bettracker_routes
 from .hub import Hub
 from .server import RouteRegistry, make_server
 from .tests_betproof import (

@@ -105,7 +105,10 @@ def _quote(tx, proof, selected, rules, stats):
         block('budget_minor', 'search_limit')
     if not result['variants']:
         block('allocation', 'infeasible', result['reasons'])
-    rules.update(threshold_bp=result['threshold_bp'])
+    fields = ('attempts', 'verdict_samples', 'p95_verdict_us', 'preparations', 'prepared',
+              'prep_p95_us', 'price_changes', 'failure_rate', 'free_limit_minor')
+    rules.update(threshold_bp=result['threshold_bp'],
+                 history=[{k: stats[aid][k] for k in fields} for aid in rules['accounts']])
     first = tx.db.execute('SELECT COALESCE(MAX(rev),0)+1 FROM plans WHERE op=?', (tx.op,)).fetchone()[0]
     tx.event('risk_passed', dict(rules=rules, proof=_audit(proof)), op=tx.op)
     for rev, variant in enumerate(result['variants'], first):
@@ -199,11 +202,13 @@ def _step(tx, op, plan, proof, fixed, data):
                                      index=t['ordinal'], until=deadline/1e6)
     elif tx.action == 'ready':
         checks = {x['ticket']: x for x in data['checks']}
-        conflict(len(data['checks']) == len(checks) == len(ts))
         for t in ts:
             c = checks.get(t['id'])
-            conflict(c and t['submission'] == 'prepared' and c['account'] == t['account'] and
-                     c['stake_minor'] == t['planned_minor'] and c['odds'] == t['planned_odds'])
+            if not (c and t['submission'] == 'prepared' and c['account'] == t['account'] and
+                    c['stake_minor'] == t['planned_minor'] and c['odds'] == t['planned_odds']):
+                block('checks', reasons=[dict(field='checks', ticket=t['id'])])
+        if len(data['checks']) != len(ts):
+            block('checks')
         tx.db.execute("UPDATE tickets SET submission='awaiting_manual' WHERE op=?", (tx.op,))
         for t in ts:
             tx.touch('tickets', t['id'])
@@ -278,4 +283,10 @@ def failure(tx, data, exc):
     elif tx.op and tx.action in ('continuation', 'intent', 'prepare', 'ready'):
         op = operation(tx.db, tx.op, tx.now)
         waiting = [op['tickets'][i] for i in op['plans'][0]['sequence'] if op['tickets'][i]['submission'] != 'accepted']
-        revoke(tx, tx.op, exc.code, tx.ticket or waiting[0]['id'])
+        ticket = tx.ticket or waiting[0]['id']
+        if tx.action == 'ready':
+            for reason in exc.extra.get('reasons', []):
+                if reason.get('field') == 'checks' and 'ticket' in reason:
+                    ticket = reason['ticket']
+                    break
+        revoke(tx, tx.op, exc.code, ticket)

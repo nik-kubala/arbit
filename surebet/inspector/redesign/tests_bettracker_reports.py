@@ -153,7 +153,7 @@ def test_boundaries_dst():
     s, e = R.boundaries(local_us(2026, 12, 20, 12), "month")
     assert datetime.fromtimestamp(e / 1e6, TZ).strftime("%Y-%m-%d") == "2027-01-01"
     weeks = R.completed_weeks(local_us(2026, 12, 14, 12), 2)
-    assert len(weeks) == 2 and weeks[0][1] == weeks[1][0] == s_new - 7 * 86400 * 1000 * 1000 or True
+    assert len(weeks) == 2 and weeks[0][1] == weeks[1][0]
     assert weeks[-1][1] == local_us(2026, 12, 14, 0)
 
 
@@ -278,12 +278,13 @@ def test_rejected_unknown_kpis():
     fx.account()
     fx.op()
     fx.ticket()
+    fx.ticket('t2', ordinal=1)
     t = local_us(2026, 3, 29, 10)
     fx.event("cash", local_us(2026, 3, 28, 8), data={"kind": "opening", "amount_minor": 10000},
              entries=[{"kind": "cash", "cash": 10000}])
     fx.event("reject", t, ticket="t1", op="op1", data={"attempted_minor": 2000},
              entries=[{"kind": "reject", "held": -2000}])
-    fx.event("unknown", t + 1000, ticket="t1", op="op1", data={"upper_minor": 2500},
+    fx.event("unknown", t + 1000, ticket="t2", op="op1", data={"upper_minor": 2500},
              entries=[{"kind": "unknown", "held": 2500}])
     rep = R.report(fx.db, {"period": "day", "from": "2026-03-29", "to": "2026-03-30"}, t + 2000)
     row = rep["buckets"][0]["accounts"][0]
@@ -424,10 +425,10 @@ def test_reopen_partial_and_pin():
 
 def test_arbitrary_period_alignment():
     fx = Fx(); fx.basic()
-    # week from-only: aligned to Monday start containing the given date.
+    # Explicit start is inclusive even when the week is clipped on Sunday.
     r = R.report(fx.db, {"period": "week", "from": "2026-03-29"}, local_us(2026, 4, 1, 12))
-    assert r["from"] == "2026-03-23" and r["to"] == "2026-03-30", (r["from"], r["to"])
-    assert r["buckets"][0]["from"] == "2026-03-23"
+    assert r["from"] == "2026-03-29" and r["to"] == "2026-03-30"
+    assert r["buckets"][0]["accounts"][0]["turnover"] == 1800
     # month to-only: first of previous month..to.
     r2 = R.report(fx.db, {"period": "month", "to": "2026-04-01"}, local_us(2026, 4, 1, 12))
     assert r2["from"] == "2026-03-01" and r2["to"] == "2026-04-01"
@@ -739,9 +740,8 @@ def test_operations_filters_and_pin_no_leak():
     assert R.listing(fx.db, "operations", {"result": "won"}, local_us(2026, 4, 1))["items"]
     # Pin before accept: ticket detail must not leak later accepted fields from row projection.
     ids_pin = fx.db.execute("SELECT MIN(seq) FROM events WHERE kind='accept'").fetchone()[0]
-    before = R.listing(fx.db, "tickets", {"id": "t1", "as_of_seq": ids_pin - 1}, local_us(2026, 4, 1))["items"][0]
-    assert before["accepted_minor"] in (0, None) and before["submission"] != "accepted", before
-    assert before["external_id"] in (None, "") or before.get("_pinned_external") is None
+    assert R.listing(fx.db, "tickets", {"id": "t1", "as_of_seq": ids_pin - 1},
+                     local_us(2026, 4, 1))["items"] == []
 
 
 def test_incomplete_accept_not_real_and_malformed_no_crash():
@@ -756,7 +756,7 @@ def test_incomplete_accept_not_real_and_malformed_no_crash():
              entries=[{"kind": "unknown_upper", "held": 1500}])
     rep = R.report(fx.db, {"period": "day", "from": "2026-03-29", "to": "2026-03-30"}, t1 + 1000)
     row = rep["buckets"][0]["accounts"][0]
-    assert row["accepted"] == 0 and row["turnover"] == 0, row
+    assert row["accepted"] == 0 and row["turnover"] == 0 and row["unknown_count"] == 1, row
     item = R.listing(fx.db, "tickets", {"id": "t1"}, t1 + 1000)["items"][0]
     assert item["submission"] == "unknown", item
     # Malformed filters must raise BetError(400) or return empty, never crash with other types.
@@ -941,11 +941,13 @@ def test_legacy_import_hold_and_exclude():
              data={"kind": "legacy_import", "legacy_status": "pending"},
              entries=[{"kind": "legacy_unknown", "held": 3000}])
     item = R.listing(fx.db, "tickets", {"id": "t1"}, t1 + 10**9)["items"][0]
-    assert item["hold_minor"] == 3000, item
+    assert item["hold_minor"] == 3000 and item["submission"] == "unknown", item
+    assert item["legacy_status"] == "unreviewed"
     fx.event("legacy_exclude", t1 + 5000, ticket="t1", op="op1",
              data={"reason": "x"}, entries=[{"kind": "legacy_exclude", "held": -3000}])
     item = R.listing(fx.db, "tickets", {"id": "t1"}, t1 + 10**9)["items"][0]
     assert item["hold_minor"] == 0 and item["submission"] == "not_submitted", item
+    assert item["legacy_status"] == "excluded"
 
 
 def test_reopened_lost_decision_superseded_and_mixed():
@@ -978,6 +980,9 @@ def test_reopened_lost_decision_superseded_and_mixed():
     assert rep["buckets"][0]["accounts"][0]["credits_count"] == 1
     rep_all = R.report(fx.db, {"period": "day", "from": "2026-03-28", "to": "2026-04-01"}, t3 + 1000)
     assert rep_all["totals_by_currency"][0]["credits_count"] == 0, rep_all["totals_by_currency"]
+    reopened = R.listing(fx.db, "tickets", {"from": "2026-03-31", "to": "2026-04-01",
+                         "basis": "credited"}, t3 + 1000)["items"]
+    assert [(i["id"], i["period_pnl_minor"]) for i in reopened] == [("t1", 1000)]
     # Mixed: two effective decisions won+lost -> result mixed (once credited).
     fx.ticket("tm", ordinal=1)
     fx.event("accept", t1, ticket="tm", op="op1",
@@ -1008,6 +1013,177 @@ def test_history_not_submitted_attempt_not_rejected():
     h = R.history(fx.db, [{"id": "a1", "book": "fortuna"}],
                   {"snapshot": {"sport": "football"}}, local_us(2026, 4, 15, 12))["a1"]
     assert h["rejected"] == 0 and h["verdict_samples"] == 0 and h["attempts"] == 0, h
+
+
+
+def test_history_preparations_separate_from_clicks():
+    fx = Fx()
+    fx.account(); fx.op(); fx.ticket()
+    now = local_us(2026, 4, 15, 12)
+    t_prep = local_us(2026, 4, 10, 10)
+    # prepare (request_id = prepare_id in data) -> prepared 90s later, price changed vs planned 2.00.
+    fx.event("prepare", t_prep, ticket="t1", op="op1",
+             data={"prepare_id": "prep-1", "method": "manual"}, recorded=t_prep)
+    fx.event("prepared", t_prep + 90 * 1_000_000, ticket="t1", op="op1",
+             data={"prepare_id": "prep-1", "observed_odds": "2.10"},
+             recorded=t_prep + 90 * 1_000_000)
+    # second prepare -> prepare_failed (no price): count preparation, not prepared, no price sample.
+    fx.event("prepare", t_prep + 2000, ticket="t1", op="op1",
+             data={"prepare_id": "prep-2", "method": "guest"}, recorded=t_prep + 2000)
+    fx.event("prepare_failed", t_prep + 2000 + 30 * 1_000_000, ticket="t1", op="op1",
+             data={"prepare_id": "prep-2", "reason": "gone"},
+             recorded=t_prep + 2000 + 30 * 1_000_000)
+    # A declined declared-vs-planned change on a click must NOT count as price change.
+    fx.db.execute("INSERT INTO attempts VALUES ('ac','t1',?,?,1800,'1.80',1800,NULL,1800,?, 'h','accepted')",
+                  (t_prep + 100 * 1_000_000, t_prep + 100 * 1_000_000,
+                   t_prep + 100 * 1_000_000 + 60 * 1_000_000))
+    fx.event("accept", t_prep + 100 * 1_000_000, ticket="t1", op="op1",
+             data={"external_id": "hp1", "accepted_minor": 1800, "accepted_odds": "1.80",
+                   "accepted_us": t_prep + 100 * 1_000_000},
+             entries=[{"kind": "accept", "cash": -1800, "open_cost": 1800, "turnover": 1800}])
+    h = R.history(fx.db, [{"id": "a1", "book": "fortuna", "max_minor": 4321}],
+                  {"snapshot": {"sport": "football", "canonical_market": "1x2"}}, now)["a1"]
+    assert h["preparations"] == 2 and h["prepared"] == 1, h
+    assert h["prep_p95_us"] == 90 * 1_000_000, h
+    # price_changes: from observed_odds vs planned (2.10 vs 2.00 fixture planned) = 1; declared 1.80 ignored.
+    assert h["price_changes"] == 1, h["samples"]
+    assert h["attempts"] == 1 and h["accepted"] == 1 and h["verdict_samples"] == 1
+    assert h["free_limit_minor"] == 4321, h  # supplied remaining max wins verbatim
+    # No-observation account: price_changes must be None, prep_p95 None.
+    fx2 = Fx(); fx2.account(); fx2.op(); fx2.ticket()
+    h2 = R.history(fx2.db, [{"id": "a1", "book": "fortuna"}],
+                   {"snapshot": {"sport": "football", "canonical_market": "1x2"}}, now)["a1"]
+    assert h2["preparations"] == 0 and h2["prepared"] == 0
+    assert h2["prep_p95_us"] is None and h2["price_changes"] is None, h2
+
+
+def test_history_verdict_requires_family_and_proven_timing():
+    fx = Fx()
+    fx.account(); fx.op(); fx.ticket()
+    now = local_us(2026, 4, 15, 12)
+    # Attempt without decided_us and provider_state accepted: timing unproven -> not a verdict sample.
+    fx.db.execute("INSERT INTO attempts VALUES ('ax','t1',?,?,1000,'2.00',1000,NULL,1000,NULL,'h','accepted')",
+                  (local_us(2026, 4, 10, 10), local_us(2026, 4, 10, 10)))
+    h = R.history(fx.db, [{"id": "a1", "book": "fortuna"}],
+                  {"snapshot": {"sport": "football", "canonical_market": "1x2"}}, now)["a1"]
+    assert h["verdict_samples"] == 0 and h["p95_verdict_us"] is None, h
+    # Negative duration (decided before submitted) must be excluded.
+    fx2 = Fx(); fx2.account(); fx2.op(); fx2.ticket()
+    fx2.db.execute("INSERT INTO attempts VALUES ('an','t1',?,?,1000,'2.00',1000,NULL,1000,?, 'h','rejected')",
+                   (local_us(2026, 4, 10, 10), local_us(2026, 4, 10, 10),
+                    local_us(2026, 4, 10, 10) - 5 * 1_000_000))
+    h2 = R.history(fx2.db, [{"id": "a1", "book": "fortuna"}],
+                   {"snapshot": {"sport": "football", "canonical_market": "1x2"}}, now)["a1"]
+    assert h2["verdict_samples"] == 0, h2
+
+
+
+def test_history_segment_missing_market_and_failed_price():
+    fx = Fx()
+    fx.account()
+    fx.op(snapshot={"sport": "football", "home": "A", "away": "B", "legs": []})  # no canonical_market
+    fx.ticket()
+    now = local_us(2026, 4, 15, 12)
+    t = local_us(2026, 4, 10, 10)
+    fx.db.execute("INSERT INTO attempts VALUES ('am','t1',?,?,1000,'2.00',1000,NULL,1000,?, 'h','accepted')",
+                  (t, t, t + 60 * 1_000_000))
+    fx.event("prepare", t, ticket="t1", op="op1", data={"prepare_id": "pf1"}, recorded=t)
+    fx.event("prepare_failed", t + 10 * 1_000_000, ticket="t1", op="op1",
+             data={"prepare_id": "pf1", "observed_odds": "2.50"}, recorded=t + 10 * 1_000_000)
+    # market_want set but snapshot market missing -> NOT matched anywhere.
+    h = R.history(fx.db, [{"id": "a1", "book": "fortuna"}],
+                  {"snapshot": {"sport": "football", "canonical_market": "1x2"}}, now)["a1"]
+    assert h["attempts"] == 0 and h["preparations"] == 0 and h["price_changes"] is None, h
+    # Without market_want, prepare_failed observed price counts as price change.
+    h2 = R.history(fx.db, [{"id": "a1", "book": "fortuna"}],
+                   {"snapshot": {"sport": "football"}}, now)["a1"]
+    assert h2["preparations"] == 1 and h2["prepared"] == 0, h2
+    assert h2["price_changes"] == 1, h2
+
+
+
+def test_listing_op_filter_period_sums_and_day_split():
+    fx = Fx()
+    fx.account(); fx.op(); fx.ticket()
+    fx.op("op2")
+    fx.ticket("t2", oid="op2", ordinal=0)
+    t0 = local_us(2026, 3, 28, 8)
+    fx.event("cash", t0, data={"kind": "opening", "amount_minor": 10000},
+             entries=[{"kind": "cash", "cash": 10000}])
+    # t1 accepted 29 Mar, credited 30 Mar; t2 accepted+lost-credited 30 Mar.
+    ta = local_us(2026, 3, 29, 10)
+    fx.event("accept", ta, ticket="t1", op="op1",
+             data={"external_id": "d1", "accepted_minor": 1800, "accepted_odds": "2.00", "accepted_us": ta},
+             entries=[{"kind": "accept", "cash": -1800, "open_cost": 1800, "turnover": 1800}])
+    tb = local_us(2026, 3, 30, 10)
+    dec = fx.event("decision", tb, ticket="t1", op="op1",
+                   data={"result": "won", "decided_us": tb, "cost_minor": 1800})
+    fx.event("credit", tb + 1000, ticket="t1", op="op1",
+             data={"decision_seq": dec, "cost_minor": 1800, "gross_minor": 3600, "fee_minor": 0, "credited_us": tb + 1000},
+             entries=[{"kind": "credit", "cash": 3600, "open_cost": -1800, "settled_cost": 1800, "pnl": 1800}])
+    fx.event("accept", tb, ticket="t2", op="op2",
+             data={"external_id": "d2", "accepted_minor": 500, "accepted_odds": "2.00", "accepted_us": tb},
+             entries=[{"kind": "accept", "cash": -500, "open_cost": 500, "turnover": 500}])
+    fx.event("decision", tb + 2000, ticket="t2", op="op2",
+             data={"result": "lost", "decided_us": tb + 2000, "cost_minor": 500},
+             entries=[{"kind": "credit", "cash": 0, "open_cost": -500, "settled_cost": 500, "pnl": -500}])
+    pin_now = tb + 3000
+    only = R.listing(fx.db, "tickets", {"op": "op1"}, pin_now)
+    assert [i["id"] for i in only["items"]] == ["t1"], only
+    # Period sums exact [from,to) and match report buckets for same interval.
+    day30 = R.listing(fx.db, "tickets",
+                      {"from": "2026-03-30", "to": "2026-03-31", "basis": "credited", "limit": 50}, pin_now)
+    by_id = {i["id"]: i for i in day30["items"]}
+    assert set(by_id) >= {"t1", "t2"}, by_id  # lost decision-credit is a credited movement too
+    rep = R.report(fx.db, {"period": "day", "from": "2026-03-30", "to": "2026-03-31"}, pin_now)
+    rep_row = rep["buckets"][0]["accounts"][0]
+    assert sum(i["period_pnl_minor"] for i in by_id.values()) == rep_row["pnl"], (by_id, rep_row)
+    assert sum(i["period_settled_minor"] for i in by_id.values()) == rep_row["settled_cost"]
+    assert by_id["t1"]["period_turnover_minor"] == 0 and by_id["t1"]["period_pnl_minor"] == 1800
+    assert by_id["t2"]["period_turnover_minor"] == 500 and by_id["t2"]["period_pnl_minor"] == -500
+    dec30 = R.listing(fx.db, "tickets",
+                      {"from": "2026-03-30", "to": "2026-03-31", "basis": "decision", "limit": 50}, pin_now)
+    assert {i["id"] for i in dec30["items"]} >= {"t1", "t2"}
+
+
+def test_listing_pin_no_new_tickets_or_future_state():
+    fx = Fx()
+    fx.account(); fx.op(); fx.ticket()
+    t0 = local_us(2026, 3, 28, 8)
+    fx.event("cash", t0, data={"kind": "opening", "amount_minor": 10000},
+             entries=[{"kind": "cash", "cash": 10000}])
+    fx.event("reserve", t0 + 1000, ticket="t1", op="op1", data={"amount": 1800},
+             entries=[{"kind": "reserve", "held": 1800}])
+    pin_seq = fx.db.execute("SELECT MAX(seq) FROM events").fetchone()[0]
+    # Ticket + prepare + attempt created AFTER the pin must not leak into pinned listing.
+    fx.db.execute("INSERT INTO attempts VALUES ('future','t1',?,NULL,1800,'2.00',1800,NULL,NULL,NULL,'h',NULL)",
+                  (t0 + 999999,))
+    fx.db.execute("INSERT INTO holds VALUES ('t1','reserved',1800,?,NULL)", (t0 + 1000,))
+    fx.db.execute("INSERT INTO reviews VALUES ('r-future','op1','t1','a1','x',?,NULL,NULL)", (pin_seq + 5,))
+    fx.ticket("tnew", ordinal=1)
+    fx.event("prepare", t0 + 2000, ticket="t1", op="op1", data={"prepare_id": "pp1"}, recorded=t0 + 2000)
+    item = R.listing(fx.db, "tickets", {"id": "t1", "as_of_seq": pin_seq}, t0 + 9999)["items"][0]
+    assert item["submission"] == "planned" and item["attempts"] == [] and item["holds"] and item["holds"][0]["amount"] == 1800, item  # hold synthesized at pin, future row not leaked
+    assert item["reviews"] == [], item
+    names = [i["id"] for i in R.listing(fx.db, "tickets", {"as_of_seq": pin_seq}, t0 + 9999)["items"]]
+    assert "tnew" not in names, names
+    # At current pin, preparing state derives from the prepare event.
+    cur = R.listing(fx.db, "tickets", {"id": "t1"}, t0 + 9999)["items"][0]
+    assert cur["submission"] == "preparing" and cur["prepare_id"] == "pp1", cur
+
+
+def test_clipped_month_drilldown():
+    fx = Fx(); fx.basic()
+    now = local_us(2026, 4, 1, 12)
+    opts = {"period": "month", "from": "2026-03-30", "to": "2026-04-01"}
+    bucket, = R.report(fx.db, opts, now)["buckets"]
+    for basis, field, key in (("accepted", "period_turnover_minor", "turnover"),
+                              ("credited", "period_pnl_minor", "pnl")):
+        filt = {"basis": basis, "from": bucket["from"], "to": bucket["to"]}
+        detail = R.listing(fx.db, "tickets", filt, now)["items"]
+        assert sum(t[field] for t in detail) == bucket["accounts"][0][key], (basis, bucket)
+    # The first available statement is on March 28, not March 1.
+    assert R.report(fx.db, {"from": "2026-03-01", "to": "2026-04-01"}, now)["incomplete"]
 
 
 def run():

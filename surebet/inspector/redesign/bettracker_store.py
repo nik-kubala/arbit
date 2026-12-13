@@ -874,12 +874,17 @@ class Ledger:
             except (sqlite3.Error, OSError, OverflowError) as e:
                 raise unavailable() from e
 
+    @staticmethod
+    def _backup_stamp(target):
+        # Zmena súboru alebo sprievodného digestu ruší dôkaz obnoviteľnosti.
+        return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                     for s in (target.lstat(), target.with_name(target.name + '.sha256').lstat()))
+
     def backed_up(self, now):
         from .bettracker_reports import boundaries
         try:
             return (self._day == boundaries(now, 'day')[0] and self._backup is not None
-                    and self._backup.is_file() and not self._backup.is_symlink()
-                    and self._backup.stat().st_size == self._size)
+                    and self._backup_stamp(self._backup) == self._stamp)
         except OSError:
             return False
 
@@ -898,14 +903,25 @@ class Ledger:
                 return
             target = dest / f'bettracker-{day}-{uuid.uuid4()}.sqlite'
             report = backup(self.path, target)
-            self._backup, self._size, self._day = target, report['size'], day
+            if report['user_version'] != 2:
+                return
+            self._stamp = self._backup_stamp(target)
+            self._backup, self._day = target, day
             self._retry_after = 0
         except (BetError, OSError, sqlite3.Error, ValueError):
             # Neistá záloha blokuje nové riziko, nie príjem dokladov.
             return
 
+    def report(self, filters: dict, *, as_of_us: int) -> dict:
+        from .bettracker_reports import report
+        with self.locked() as db, db:
+            db.execute('BEGIN')
+            return report(db, filters, as_of_us)
+
     def read(self, resource, filters=None):
         from .bettracker_views import read
+        if resource == 'report':
+            return self.report(filters or {}, as_of_us=self.now())
         with self.locked() as db:
             now = self.now()
             return read(db, resource, filters or {}, now, self.backed_up(now))

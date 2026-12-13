@@ -17,7 +17,7 @@ from threading import Thread
 from types import SimpleNamespace
 
 from . import server as srv_mod
-from .bettracker_http import register_bettracker_routes
+from .bettracker import register_bettracker_routes
 from .redesign.bettracker_store import BetError
 from .server import RouteRegistry, make_server
 

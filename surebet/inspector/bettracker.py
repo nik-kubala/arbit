@@ -14,6 +14,15 @@ from .redesign.bettracker_store import BetError
 from .redesign.bettracker_views import operation
 
 
+def register_bettracker_routes(routes, coordinator, operator_origin, auth_file) -> None:
+    from . import bettracker_http as http
+    make_get, post, preflight = http.handlers(coordinator, operator_origin, auth_file)
+    for resource in ('overview', 'operations', 'tickets', 'report', 'audit', 'command'):
+        routes.add_get(f'{http.PREFIX}/{resource}', make_get(resource))
+    routes.add_post(f'{http.PREFIX}/command', post, raw_body=True,
+                    max_bytes=http.MAX_BODY, preflight=preflight)
+
+
 def _gate(handler, books):
     try:
         status, response = handler()

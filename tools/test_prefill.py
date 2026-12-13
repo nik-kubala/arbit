@@ -1,11 +1,45 @@
 import time
 import unittest
 from copy import deepcopy
+from http.client import HTTPMessage
+from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from prefill import checked_pick, select_once, guest_target
+from prefill import Handler, checked_pick, select_once, guest_target
 
 
 class PrefillTest(unittest.TestCase):
+    def test_guest_requires_single_fixed_local_origin_and_host(self):
+        host, origin = '127.0.0.1:18791', 'http://127.0.0.1:18790'
+        for hosts, origins, allowed in (([host], [origin], True), ([], [origin], False),
+                                        ([host], [], False), ([host], ['null'], False),
+                                        (['localhost:18791'], [origin], False),
+                                        ([host], [origin + '.invalid'], False),
+                                        ([host], ['http://127.0.0.1:19876'], False),
+                                        ([host, host], [origin], False),
+                                        ([host], [origin, origin], False)):
+            headers = HTTPMessage()
+            for h in hosts:
+                headers['Host'] = h
+            for o in origins:
+                headers['Origin'] = o
+            self.assertEqual(Handler.allowed(SimpleNamespace(path='/prefill', headers=headers)), allowed)
+
+    def test_auto_denied_before_any_revalidation_or_guest_navigation(self):
+        body = b'{"mode":"AUTO","key":"demo","until":9999999999}'
+        handler = object.__new__(Handler)
+        handler.path, handler.headers = '/prefill', HTTPMessage()
+        handler.headers['Host'] = '127.0.0.1:18791'
+        handler.headers['Origin'] = 'http://127.0.0.1:18790'
+        handler.headers['Content-Type'] = 'application/json'
+        handler.headers['Content-Length'] = str(len(body))
+        handler.rfile, handler.connection, handler.reply = BytesIO(body), Mock(), Mock()
+        with patch('prefill.revalidate') as refresh, patch('prefill.sync_playwright') as browser:
+            handler.do_POST()
+            refresh.assert_not_called()
+            browser.assert_not_called()
+        self.assertEqual(handler.reply.call_args.args[0], 409)
+
     def test_archive_uses_exact_snapshot_not_new_episode_or_client_url(self):
         from prefill import attempt_leg
         saved = dict(bookmaker='NikeSK', source='prematch', fixture='11', market_id='12',

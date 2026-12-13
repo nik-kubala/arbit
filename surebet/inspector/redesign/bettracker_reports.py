@@ -10,16 +10,12 @@ import base64
 import binascii
 import json
 import math
-import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
-try:
-    from .bettracker_store import BetError
-except ImportError:  # pragma: no cover
-    from surebet.inspector.redesign.bettracker_store import BetError
+from .bettracker_store import BetError
 
 TZ = ZoneInfo("Europe/Bratislava")
 US = 1_000_000
@@ -93,7 +89,7 @@ def _safe_int(value, name="filter") -> int:
 def _pin_seq(db, filters: dict, as_of_us) -> int:
     if filters and filters.get("as_of_seq") is not None:
         v = _safe_int(filters["as_of_seq"], "as_of_seq")
-        if v < 0:
+        if not 0 <= v <= _last_seq(db):
             raise _invalid("Neplatný as_of_seq")
         return v
     last = _last_seq(db)
@@ -147,15 +143,13 @@ def _range_us(filters: dict, as_of_us, period: str) -> tuple[int, int]:
     if has_from and has_to:
         start, end = _parse_when(filters["from"]), _parse_when(filters["to"])
     elif has_from:
-        start = boundaries(_parse_when(filters["from"]), period)[0]
+        start = _parse_when(filters["from"])
         _, end = boundaries(start, period)
-        if end <= start:
-            end = start
     elif has_to:
         end = _parse_when(filters["to"])
         start, _ = boundaries(end - 1, period)
     else:
-        start, end = boundaries(int(as_of_us), period)
+        start, end = boundaries(int(as_of_us), "month")
     if end < start:
         raise _invalid("Rozsah výkazu je obrátený")
     return start, end
@@ -165,18 +159,8 @@ def _bucket_bounds(start: int, end: int, period: str) -> list[tuple[int, int, st
     out = []
     cur = start
     while cur < end:
-        d = _local_date(cur)
-        if period == "day":
-            nxt, label = _midnight_us(d + timedelta(days=1)), d.isoformat()
-        elif period == "week":
-            monday = d - timedelta(days=d.weekday())
-            nxt, label = _midnight_us(monday + timedelta(days=7)), monday.isoformat()
-        else:
-            first = d.replace(day=1)
-            nxt, label = _midnight_us(_next_month(first)), first.isoformat()
-        if nxt <= cur:  # unaligned start: jump to next period boundary
-            nxt = end
-        out.append((cur, min(nxt, end), label))
+        _, nxt = boundaries(cur, period)
+        out.append((cur, min(nxt, end), _local_date(cur).isoformat()))
         cur = nxt
     return out
 
@@ -203,11 +187,6 @@ def _limit(filters: dict) -> int:
     return max(1, min(200, v))
 
 
-def _has_table(db, name: str) -> bool:
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                      (name,)).fetchone() is not None
-
-
 def _active_events(db, pin: int):
     """(events, entries_by_seq) active at pin; entries joined in seq order."""
     rows = db.execute(
@@ -218,11 +197,10 @@ def _active_events(db, pin: int):
         ev["data"] = _load(ev["data"]) or {}
         ev["evidence"] = _load(ev["evidence"])
     by_seq: dict[int, list[dict]] = defaultdict(list)
-    if events:
-        marks = ",".join("?" * len(events))
-        for r in db.execute(f"SELECT * FROM entries WHERE seq IN ({marks}) ORDER BY seq, line",
-                            [e["seq"] for e in events]):
-            by_seq[int(r["seq"])].append(dict(r))
+    for r in db.execute(
+            f"SELECT x.* FROM entries x JOIN events e ON e.seq=x.seq WHERE e.seq<=? AND {_ACTIVE}"
+            " ORDER BY x.seq,x.line", (pin, pin)):
+        by_seq[r["seq"]].append(dict(r))
     return events, by_seq
 
 
@@ -261,6 +239,47 @@ def _empty_bucket(acc: dict) -> dict:
             "avg_stake_minor": None, "credits_count": 0}
 
 
+def _verdict(kind, data):
+    if kind in ("accept", "legacy_confirm", "record_external"):
+        if data.get("incomplete") or data.get("legacy_internal") or data.get("identity_unverified"):
+            return "unknown"
+        return data.get("submission") if kind == "record_external" else "accepted"
+    return {"reject": "rejected", "unknown": "unknown", "not_submitted": "not_submitted"}.get(kind)
+
+
+def verdict_metrics(events, start, end):
+    """One effective verdict per ticket in a Bratislava period, in audit order."""
+    final, attempted = {}, {}
+    for ev in events:
+        tid = ev["ticket"]
+        if not tid:
+            continue
+        data = ev["data"]
+        if ev["kind"] == "submitted" and data.get("attempted_minor") is not None:
+            attempted[tid] = data["attempted_minor"]
+        if not start <= ev["effective_us"] < end:
+            continue
+        status = _verdict(ev["kind"], data)
+        if status == "accepted" and data.get("accepted_minor") is None:
+            status = "unknown"
+        if status:
+            amount = attempted.get(tid, data.get("attempted_minor"))
+            if status == "unknown":
+                amount = data.get("upper_minor") or amount
+            final[tid] = status, amount or 0
+    totals = dict(accepted=0, rejected=0, rejected_volume_minor=0, unknown_count=0, unknown_volume_minor=0)
+    for status, amount in final.values():
+        if status == "accepted":
+            totals["accepted"] += 1
+        elif status == "rejected":
+            totals["rejected"] += 1
+            totals["rejected_volume_minor"] += amount
+        elif status == "unknown":
+            totals["unknown_count"] += 1
+            totals["unknown_volume_minor"] += amount
+    return totals
+
+
 def report(db, filters: dict | None = None, as_of_us=None) -> dict:
     if filters is None:
         filters = {}
@@ -274,7 +293,7 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
     if filters.get("period") not in (None, "day", "week", "month"):
         raise _invalid("Neplatné obdobie výkazu")
     period = filters.get("period") or "month"
-    if as_of_us is None and filters.get("as_of_seq") is None:
+    if as_of_us is None:
         as_of_us = _last_seq(db) and db.execute(
             "SELECT recorded_us FROM events ORDER BY seq DESC LIMIT 1").fetchone()[0] or 0
     pin = _pin_seq(db, filters, as_of_us)
@@ -285,7 +304,10 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
 
     # Per-account chronological entry stream (active facts only).
     entries_by_acc: dict[str, list[tuple[int, dict, dict]]] = defaultdict(list)
+    events_by_acc = defaultdict(list)
     for ev in events:
+        if ev["ticket"]:
+            events_by_acc[ev["account"]].append(ev)
         for en in by_seq.get(ev["seq"], []):
             entries_by_acc[en["account"]].append((ev["effective_us"], ev, en))
     for _acc in entries_by_acc:
@@ -304,8 +326,12 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
                        for ev in events if ev["kind"] == "decision" and ev["seq"] not in reopened_decision}
 
     buckets = []
-    period_rows: dict[str, dict] = {}
-    incomplete = False
+    period_rows = {}
+    scope = {a["id"] for a in accounts}
+    resolved = {e["ticket"] for e in events if e["kind"] in ("legacy_confirm", "legacy_exclude")}
+    incomplete = any(e["account"] in scope and e["kind"] == "legacy_import"
+                     and e["data"].get("legacy_status") != "cancelled" and e["ticket"] not in resolved
+                     for e in events)
     for bstart, bend, label in bounds:
         rows = []
         for acc in accounts:
@@ -313,7 +339,9 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
             if not stream:
                 incomplete = True
                 continue
-            first_us = min(eff for eff, _, _ in stream)
+            first_us = stream[0][0]
+            if _local_date(first_us) > _local_date(start):
+                incomplete = True
             if bend <= first_us:
                 continue  # zero days only from account opening
             row = _empty_bucket(acc)
@@ -328,7 +356,7 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
                 row["settled_cost"] += en["settled_cost"]
                 row["pnl"] += en["pnl"]
                 _dk = (ev["data"] or {}).get("kind")
-                if ev["kind"] == "cash" and _dk == "opening":
+                if ev["kind"] == "legacy_opening" or (ev["kind"] == "cash" and _dk == "opening"):
                     row["opening_minor"] += en["cash"]
                 elif ev["kind"] in ("cash", "adjust"):
                     row["net_deposits_minor"] += en["cash"]
@@ -350,46 +378,7 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
                         row["refunds_count"] += 1; row["refunds_cost_minor"] += cost
                     elif result in ("void", "voided"):
                         row["voids_count"] += 1; row["voids_cost_minor"] += cost
-            def _is_accept(ev):
-                if (ev["data"] or {}).get("incomplete") or (ev["data"] or {}).get("legacy_internal") \
-                        or (ev["data"] or {}).get("identity_unverified"):
-                    return False
-                if ev["kind"] == "record_external":
-                    return (ev["data"] or {}).get("submission") == "accepted"
-                return ev["kind"] in ("accept", "legacy_confirm")
-            accepted_tickets = {ev["ticket"] for ev in events
-                                if _is_accept(ev)
-                                and (ev["data"] or {}).get("accepted_minor") is not None
-                                and ev["account"] == acc["id"]
-                                and bstart <= ev["effective_us"] < bend}
-            row["accepted"] = len(accepted_tickets)
-            for ev in events:
-                if ev["account"] != acc["id"] or not (bstart <= ev["effective_us"] < bend):
-                    continue
-                _sub = (ev["data"] or {}).get("submission") if ev["kind"] == "record_external" else None
-                if ev["kind"] == "reject" or _sub == "rejected":
-                    row["rejected"] += 1
-                    vol = None
-                    if ev.get("ticket"):
-                        prior = [e2 for e2 in events if e2.get("ticket") == ev["ticket"]
-                                 and e2["seq"] < ev["seq"] and e2["kind"] == "submitted"
-                                 and (e2["data"] or {}).get("attempted_minor") is not None]
-                        if prior:
-                            vol = prior[-1]["data"]["attempted_minor"]
-                    if vol is None:
-                        vol = ev["data"].get("attempted_minor")
-                        prior = [e2 for e2 in events if e2.get("ticket") == ev["ticket"]
-                                 and e2["seq"] < ev["seq"] and e2["kind"] == "submitted"
-                                 and (e2["data"] or {}).get("attempted_minor") is not None]
-                        if prior:
-                            vol = prior[-1]["data"]["attempted_minor"]
-                    if vol is None:
-                        vol = ev["data"].get("declared_minor")
-                    row["rejected_volume_minor"] += int(vol or 0)
-                elif ev["kind"] == "unknown" or _sub == "unknown":
-                    row["unknown_count"] += 1
-                    vol = ev["data"].get("upper_minor", ev["data"].get("attempted_minor"))
-                    row["unknown_volume_minor"] += int(vol or 0)
+            row.update(verdict_metrics(events_by_acc[acc['id']], bstart, bend))
             row["cash"], row["capital"] = cash, cash + capital_open
             row["gross_turnover"] = row["turnover"]
             row["net_turnover"] = (row["turnover"] - row["refunds_cost_minor"]
@@ -448,27 +437,25 @@ def _ticket_state(db, pin: int):
     st: dict[str, dict] = {}
     for ev in events:
         tid = ev.get("ticket")
+        if ev["kind"] == "ready":
+            for check in ev["data"]["checks"]:
+                st[check["ticket"]]["lifecycle"].append(ev)
+            continue
         if not tid:
             continue
         s = st.setdefault(tid, {"accepts": [], "rejects": [], "unknowns": [],
                                 "decisions": [], "credits": [], "not_submitted": [],
-                                "holds": []})
-        if ((ev["data"] or {}).get("incomplete") or (ev["data"] or {}).get("legacy_internal")
-                or (ev["data"] or {}).get("identity_unverified")) and ev["kind"] in ("accept", "legacy_confirm", "record_external"):
-            kind = "unknowns"
-        elif ev["kind"] == "record_external":
-            _sub = (ev["data"] or {}).get("submission")
-            kind = {"accepted": "accepts", "rejected": "rejects",
-                    "unknown": "unknowns"}.get(_sub)
-        elif ev["kind"] == "not_submitted":
-            kind = "not_submitted"
-        elif ev["kind"] in ("reserve", "legacy_import", "legacy_exclude"):
+                                "holds": [], "lifecycle": []})
+        if ev["kind"] in ("prepare", "prepared", "prepare_failed", "expired", "intent", "submitted"):
+            s["lifecycle"].append(ev)
+            continue
+        if ev["kind"] in ("reserve", "legacy_import", "legacy_exclude"):
             kind = "holds"
+        elif ev["kind"] in ("decision", "legacy_decision", "credit"):
+            kind = "credits" if ev["kind"] == "credit" else "decisions"
         else:
-            kind = {"accept": "accepts", "legacy_confirm": "accepts",
-                    "reject": "rejects",
-                    "unknown": "unknowns", "decision": "decisions",
-                    "legacy_decision": "decisions", "credit": "credits"}.get(ev["kind"])
+            kind = {"accepted": "accepts", "rejected": "rejects", "unknown": "unknowns",
+                    "not_submitted": "not_submitted"}.get(_verdict(ev["kind"], ev["data"]))
         if kind:
             s[kind].append(ev)
     return st, by_seq
@@ -490,7 +477,7 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     turnover = settled = pnl = held = 0
     for ev in s["accepts"]:
         d = ev["data"]
-        accepted_minor = int(d.get("accepted_minor") or trow.get("accepted_minor") or 0)
+        accepted_minor = int(d.get("accepted_minor") or 0)
         accepted_us = int(d.get("accepted_us") or ev["effective_us"])
         item["external_id"] = d.get("external_id", item.get("external_id"))
         item["accepted_odds"] = d.get("accepted_odds", item.get("accepted_odds"))
@@ -528,8 +515,7 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     entry_settled = sum(en["settled_cost"] for ev in s["credits"] for en in by_seq.get(ev["seq"], []))
     entry_pnl = sum(en["pnl"] for ev in s["credits"] + s["decisions"]
                     for en in by_seq.get(ev["seq"], [])
-                    if en["kind"] in ("credit", "correction_reversal") and (
-                        ev["kind"] != "credit" or True))
+                    if en["kind"] in ("credit", "correction_reversal"))
     rev_settled = sum(en["settled_cost"] for ev in s["decisions"] for en in by_seq.get(ev["seq"], [])
                       if en["kind"] == "correction_reversal")
     if entry_settled or rev_settled:
@@ -555,7 +541,6 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     # reopen stays a dispute; original remains effective). Pending/open derive only from these.
     live_decisions = [d for d in decisions if not d["superseded"] and not d["unverified"]
                       and not d.get("reopen_pending")]
-    decided_cost = sum(int(d["cost_minor"] or 0) for d in live_decisions)
     pending_cost = sum(int(d["cost_minor"] or 0) for d in live_decisions if not d["credited"])
     if s["accepts"]:
         item["submission"] = "accepted"; item["accepted_minor"] = accepted_minor
@@ -568,12 +553,25 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
         item["submission"] = "not_submitted"
     elif s["unknowns"]:
         item["submission"] = "unknown"
-    elif s.get("holds"):
-        item["submission"] = "planned"
-        if any(ev["kind"] == "legacy_exclude" for ev in s["holds"]):
-            item["submission"] = "not_submitted"
-        elif any(ev["kind"] == "legacy_import" for ev in s["holds"]):
-            item["submission"] = "legacy_unverified"
+    elif s.get("lifecycle"):
+        _lc = s["lifecycle"][-1]["kind"]
+        item["submission"] = {"prepare": "preparing", "prepared": "prepared",
+                              "prepare_failed": "prepare_failed", "ready": "awaiting_manual",
+                              "intent": "intent_recorded", "submitted": "attempted",
+                              "expired": "prepared"}.get(_lc, "planned")
+        if _lc == "prepare":
+            item["prepare_id"] = (s["lifecycle"][-1]["data"] or {}).get("prepare_id") \
+                or s["lifecycle"][-1].get("request_id")
+    legacy = next((e["data"].get("legacy_status") for e in s["holds"] if e["kind"] == "legacy_import"), None)
+    if legacy:
+        excluded = legacy == "cancelled" or any(e["kind"] == "legacy_exclude" for e in s["holds"])
+        if excluded:
+            item["submission"], item["legacy_status"] = "not_submitted", "excluded"
+        elif s["accepts"]:
+            item["legacy_status"] = "confirmed"
+        else:
+            item["submission"] = "unknown" if legacy == "pending" else "legacy_unverified"
+            item["legacy_status"] = "unreviewed"
     if live_decisions:
         _results = {d["result"] for d in live_decisions if d.get("result")}
         item["result"] = "mixed" if len(_results) > 1 else live_decisions[-1]["result"]
@@ -600,48 +598,60 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     item["open_minor"] = max(0, accepted_minor - settled - pending_cost) if s["accepts"] else 0  # Receipts: S - settled - pending
     item["pending_cost_minor"] = pending_cost
     item["credit_pending"] = pending_cost > 0 or any(not d["credited"] for d in live_decisions)
-    upper = 0
-    for ev in s["unknowns"]:
-        upper = int(ev["data"].get("upper_minor") or upper)
-    if _has_table(db, "attempts"):
-        item["attempts"] = [dict(r) for r in db.execute(
-            "SELECT * FROM attempts WHERE ticket = ? ORDER BY intent_us", (trow["id"],))]
-        for a in item["attempts"]:
-            if a.get("upper_minor"):
-                upper = max(upper, int(a["upper_minor"]))
-            if not s["accepts"] and a.get("submitted_us"):
-                pass
-    else:
-        item["attempts"] = []
-    item["upper_minor"] = upper
-    item["hold_minor"] = sum(en["held"] for _k in ("accepts", "rejects", "unknowns", "not_submitted", "holds")
-                             for ev in s.get(_k, []) for en in by_seq.get(ev["seq"], []))
-    if _has_table(db, "holds"):
-        item["holds"] = [dict(r) for r in db.execute(
-            "SELECT * FROM holds WHERE ticket = ? ORDER BY created_us", (trow["id"],))]
-    else:
-        item["holds"] = []
-    if _has_table(db, "reviews"):
-        item["reviews"] = [dict(r) for r in db.execute(
-            "SELECT * FROM reviews WHERE ticket = ? AND opened_seq <= ? ORDER BY opened_seq",
-            (trow["id"], pin))]
-    else:
-        item["reviews"] = []
+    # Attempts, holds and review resolutions are mutable. A report links to its
+    # own ledger sequence, never to the current contents of those projections.
+    lifecycle = s.get("lifecycle", [])
+    intent = next((e for e in lifecycle if e["kind"] == "intent"), None)
+    submitted = next((e for e in lifecycle if e["kind"] == "submitted"), None)
+    verdicts = sorted(s["accepts"] + s["rejects"] + s["unknowns"], key=lambda e: e["seq"])
+    verdict = verdicts[-1] if verdicts else None
+    facts = [e["data"] for e in (submitted, verdict) if e]
+    item["submitted_us"] = next((d["submitted_us"] for d in facts if d.get("submitted_us") is not None), None)
+    item["upper_minor"] = max((e["data"].get("upper_minor") or 0 for e in s["unknowns"]), default=0)
+    item["attempts"] = []
+    if intent or submitted or verdict:
+        item["attempts"].append({
+            "ticket": trow["id"], "intent_us": intent and intent["recorded_us"],
+            "declared_minor": intent and intent["data"].get("declared_minor"),
+            "declared_odds": intent and intent["data"].get("declared_odds"),
+            "submitted_us": item["submitted_us"], "upper_minor": item["upper_minor"],
+            "attempted_minor": next((d["attempted_minor"] for d in facts if d.get("attempted_minor") is not None), None),
+            "provider_state": verdict and item["submission"],
+            "decided_us": verdict and verdict["effective_us"],
+        })
+    movements = [(ev, en) for kind in ("accepts", "rejects", "unknowns", "not_submitted", "holds", "credits", "decisions")
+                 for ev in s[kind] for en in by_seq.get(ev["seq"], ()) if en["ticket"] == trow["id"]]
+    item["_settlement_times"] = [ev["effective_us"] for ev, en in movements
+                                 if en["kind"] == "credit" or en["settled_cost"] or en["pnl"]]
+    item["hold_minor"] = sum(en["held"] for ev, en in movements)
+    item["holds"] = []
+    if item["hold_minor"]:
+        kind = "unknown" if item["submission"] == "unknown" else "intent" if intent else "reserved"
+        if item.get("legacy_status") == "unreviewed":
+            kind = "legacy_unknown"
+        item["holds"].append({"ticket": trow["id"], "kind": kind, "amount": item["hold_minor"],
+                              "created_us": min(ev["effective_us"] for ev, en in movements if en["held"])})
+    item["reviews"] = [dict(r) for r in db.execute(
+        "SELECT * FROM reviews WHERE ticket=? AND opened_seq<=? ORDER BY opened_seq", (trow["id"], pin))]
+    for review in item["reviews"]:
+        if (review["resolved_seq"] or 0) > pin:
+            review["resolved_seq"] = None
     return item
 
 
-def _basis_time(item: dict, basis: str | None):
+def _basis_times(item: dict, basis: str | None) -> list[int]:
+    """All movement times for a basis (any in interval counts, not just latest)."""
     if basis == "accepted":
-        return item.get("accepted_us")
+        return [item["accepted_us"]] if item.get("accepted_us") else []
     if basis == "rejected":
-        return item.get("_reject_us")
+        return [item["_reject_us"]] if item.get("_reject_us") else []
     if basis == "decision":
-        live = [d for d in item["decisions"] if not d.get("superseded")]
-        return live[-1]["decided_us"] if live else None
+        return [d["decided_us"] for d in item["decisions"]
+                if not d.get("superseded") and not d.get("unverified") and not d.get("reopen_pending")
+                and d.get("decided_us") is not None]
     if basis == "credited":
-        live = [c for c in item["credits"] if not c.get("superseded") and not c.get("unverified")]
-        return live[-1]["credited_us"] if live else None
-    return item.get("_sort_us")
+        return item["_settlement_times"]
+    return [item["_sort_us"]] if item.get("_sort_us") else []
 
 
 def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
@@ -654,6 +664,8 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
     for o in ops.values():
         o["_snapshot"] = _load(o.get("snapshot")) or {}
     rows = [dict(r) for r in db.execute("SELECT * FROM tickets ORDER BY id")]
+    if pin < _last_seq(db):
+        rows = [r for r in rows if r["id"] in st]
     frm = _parse_when(filters["from"]) if filters.get("from") is not None else None
     to = _parse_when(filters["to"]) if filters.get("to") is not None else None
     basis = filters.get("basis")
@@ -666,6 +678,8 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
         snap = op.get("_snapshot") or {}
         if filters.get("id") and trow["id"] != filters["id"]:
             continue
+        if filters.get("op") and trow["op"] != filters["op"]:
+            continue
         if filters.get("account") and trow["account"] != filters["account"]:
             continue
         if filters.get("book") and acc.get("book") != filters["book"]:
@@ -673,6 +687,7 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
         if filters.get("sport") and snap.get("sport") != filters["sport"]:
             continue
         item = _ticket_item(db, trow, st, by_seq, pin)
+        item["op_version"] = op.get("version")
         s = st.get(trow["id"], {})
         item["_reject_us"] = s["rejects"][-1]["effective_us"] if s.get("rejects") else None
         att = item.get("attempts") or []
@@ -682,19 +697,34 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
         ev_times = [ev["effective_us"] for k in ("accepts", "rejects", "unknowns", "decisions", "credits")
                     for ev in s.get(k, [])]
         item["_sort_us"] = (item.get("accepted_us") or attempt_us
-                            or (min(ev_times) if ev_times else trow.get("submitted_us") or 0))
+                            or (min(ev_times) if ev_times else op.get("created_us") or 0))
         if filters.get("state") and item.get("submission") != filters["state"] \
                 and item.get("result") != filters["state"]:
             continue
         if filters.get("result") and item.get("result") != filters["result"]:
             continue
-        when = _basis_time(item, basis)
-        if basis and when is None:
+        # Period sums from pinned entries for this ticket in [frm,to).
+        _pt = _ps = _pp = 0
+        for _k in ("accepts", "rejects", "unknowns", "not_submitted", "holds", "decisions", "credits"):
+            for _ev in s.get(_k, []):
+                if not (frm is None or _ev["effective_us"] >= frm):
+                    continue
+                if to is not None and _ev["effective_us"] >= to:
+                    continue
+                for _en in by_seq.get(_ev["seq"], []):
+                    if _en.get("ticket") in (None, trow["id"]):
+                        _pt += _en["turnover"]; _ps += _en["settled_cost"]; _pp += _en["pnl"]
+        item["period_turnover_minor"] = _pt
+        item["period_settled_minor"] = _ps
+        item["period_pnl_minor"] = _pp
+        _times = _basis_times(item, basis)
+        if basis and not _times:
             continue
-        if frm is not None and (when is None or when < frm):
+        in_range = [t for t in _times if (frm is None or t >= frm) and (to is None or t < to)]
+        if not in_range and (frm is not None or to is not None):
             continue
-        if to is not None and (when is None or when >= to):
-            continue
+        when = max(in_range, default=0)
+        del item["_settlement_times"]
         if filters.get("credit_pending") is not None:
             want = str(filters["credit_pending"]) in ("1", "true", "True")
             if bool(item["credit_pending"]) != want:
@@ -721,9 +751,8 @@ def _listing_operations(db, filters: dict, as_of_us, pin: int) -> dict:
     frm = _parse_when(filters["from"]) if filters.get("from") is not None else None
     to = _parse_when(filters["to"]) if filters.get("to") is not None else None
     result_by_op = {}
-    if _has_table(db, "tickets"):
-        for _tr in db.execute("SELECT op, result FROM tickets"):
-            result_by_op.setdefault(_tr["op"], set()).add(_tr["result"])
+    for _tr in db.execute("SELECT op, result FROM tickets"):
+        result_by_op.setdefault(_tr["op"], set()).add(_tr["result"])
     items = []
     for r in rows:
         snap = _load(r.get("snapshot")) or {}
@@ -843,6 +872,18 @@ def _row_segment(row: dict) -> tuple[str | None, str | None]:
     return sport, market
 
 
+def _segment_match(snap: dict, sport_want, market_want) -> bool:
+    if sport_want and snap.get("sport") != sport_want:
+        return False
+    if market_want:
+        market = snap.get("canonical_market")
+        if not market:
+            return False
+        if market != market_want and str(market).split("_")[0] != str(market_want).split("_")[0]:
+            return False
+    return True
+
+
 def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
     """Last-30-local-days per-account verdict history for Allocation (SS8.3).
 
@@ -868,9 +909,8 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
     for r in db.execute("SELECT * FROM operations"):
         ops[r["id"]] = _load(r["snapshot"]) or {}
     attempts_by_ticket = {}
-    if _has_table(db, "attempts"):
-        for r in db.execute("SELECT * FROM attempts ORDER BY submitted_us"):
-            attempts_by_ticket.setdefault(r["ticket"], []).append(dict(r))
+    for r in db.execute("SELECT * FROM attempts ORDER BY submitted_us"):
+        attempts_by_ticket.setdefault(r["ticket"], []).append(dict(r))
     # Free limit from pinned entry sums.
     sums: dict[str, dict] = defaultdict(lambda: {"cash": 0, "held": 0})
     for ev in events:
@@ -890,10 +930,7 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
                 continue
             snap = ops.get(t["op"]) or {}
             market = snap.get("canonical_market")
-            if sport_want and snap.get("sport") != sport_want:
-                continue
-            if market_want and market and market != market_want \
-                    and str(market).split("_")[0] != str(market_want).split("_")[0]:
+            if not _segment_match(snap, sport_want, market_want):
                 continue
             for a in atts:
                 sub = a.get("submitted_us")
@@ -923,8 +960,7 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
                     "attempted_minor": a.get("attempted_minor"),
                     "upper_minor": a.get("upper_minor"),
                     "observed_odds": a.get("declared_odds"),
-                    "price_changed": bool(a.get("declared_odds") and t.get("planned_odds")
-                                          and str(a["declared_odds"]) != str(t["planned_odds"])),
+                    "price_changed": False,
                 })
         # Unknowns without attempt row: segment-filtered, submitted_us stays None (no click).
         known = {s["ticket"] for s in samples}
@@ -936,10 +972,7 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
                 continue
             snap = ops.get(t["op"]) or {}
             market = snap.get("canonical_market")
-            if sport_want and snap.get("sport") != sport_want:
-                continue
-            if market_want and market and market != market_want \
-                    and str(market).split("_")[0] != str(market_want).split("_")[0]:
+            if not _segment_match(snap, sport_want, market_want):
                 continue
             samples.append({"ticket": tid, "attempt": None,
                             "book": (acc.get("book") if isinstance(acc, dict) else None),
@@ -951,9 +984,57 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
                             "observed_odds": ev["data"].get("observed_odds") or ev["data"].get("observed"),
                             "price_changed": False})
         samples.sort(key=lambda s: s["submitted_us"] or 0)
+        # Preparations (SS8): prepare->prepared/prepare_failed pairs by prepare_id, recorded_us.
+        prep_by_id = {}
+        done_by_pid = {}
+        for ev in events:
+            _pid = (ev["data"] or {}).get("prepare_id") if ev.get("ticket") else None
+            if ev["kind"] == "prepare" and ev.get("ticket"):
+                pid = _pid or ev.get("request_id")
+                if pid:
+                    prep_by_id[pid] = ev
+            elif ev["kind"] in ("prepared", "prepare_failed") and _pid and _pid not in done_by_pid:
+                done_by_pid[_pid] = ev
+        preparations = prepared_ok = 0
+        prep_durations = []
+        price_changes = None
+        for pid, pev in prep_by_id.items():
+            t = tickets.get(pev.get("ticket"))
+            if not t or t["account"] != aid:
+                continue
+            snap = ops.get(t["op"]) or {}
+            market = snap.get("canonical_market")
+            if not _segment_match(snap, sport_want, market_want):
+                continue
+            if not (start <= pev["recorded_us"] < end):
+                continue
+            preparations += 1
+            done = done_by_pid.get(pid)
+            if done is not None and (done.get("ticket") != pev.get("ticket") or done["seq"] <= pev["seq"]):
+                done = None
+            if done is None:
+                continue
+            dur = done["recorded_us"] - pev["recorded_us"]
+            if dur >= 0:
+                prep_durations.append(dur)
+            if done["kind"] == "prepared":
+                prepared_ok += 1
+            if True:
+                obs = (done["data"] or {}).get("observed_odds")
+                if obs is not None and t.get("planned_odds") is not None:
+                    if price_changes is None:
+                        price_changes = 0
+                    if str(obs) != str(t["planned_odds"]):
+                        price_changes += 1
+                        for smp in samples:
+                            if smp["ticket"] == pev.get("ticket"):
+                                smp["price_changed"] = True
+        prep_durations.sort()
+        prep_p95 = prep_durations[max(0, math.ceil(0.95 * len(prep_durations)) - 1)] if prep_durations else None
         durations = sorted(s["decided_us"] - s["submitted_us"] for s in samples
                            if s["decided_us"] is not None and s["submitted_us"] is not None
-                           and s["verdict"] in ("accepted", "rejected"))
+                           and s["verdict"] in ("accepted", "rejected")
+                           and s["decided_us"] >= s["submitted_us"])
         p95 = None
         if durations:
             idx = max(0, math.ceil(0.95 * len(durations)) - 1)
@@ -965,6 +1046,7 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
         rules = (acc.get("rules") if isinstance(acc, dict) else None) or {}
         if isinstance(rules, dict):
             free -= int(rules.get("cash_floor") or 0) + int(rules.get("reserve_buffer") or 0)
+        _supplied_max = (acc.get("max_minor") if isinstance(acc, dict) else None)
         out[aid] = {
             "account": aid, "book": (acc.get("book") if isinstance(acc, dict) else None),
             "from_us": start, "to_us": end,
@@ -973,10 +1055,12 @@ def history(db, accounts: list[dict], row: dict, now_us: int) -> dict:
             "rejected": sum(1 for s in samples if s["verdict"] == "rejected"),
             "unknown": sum(1 for s in samples if s["verdict"] == "unknown"),
             "unclicked_unknown": sum(1 for s in samples if s["verdict"] == "unknown" and s["submitted_us"] is None),
+            "preparations": preparations, "prepared": prepared_ok, "prep_p95_us": prep_p95,
             "verdict_samples": len(durations), "p95_verdict_us": p95,
             "failure_rate": (fails / len(clicked)) if clicked else None,
-            "price_changes": sum(1 for s in samples if s["price_changed"]),
-            "free_limit_minor": max(0, free) if (sm["cash"] or sm["held"]) else None,
+            "price_changes": price_changes,
+            "free_limit_minor": (_supplied_max if isinstance(_supplied_max, int) and not isinstance(_supplied_max, bool)
+                                 else (max(0, free) if (sm["cash"] or sm["held"]) else None)),
             "samples": samples,
         }
     return out

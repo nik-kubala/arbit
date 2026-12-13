@@ -934,7 +934,7 @@ def _write_sidecar(backup_file, report):
 
 
 def backup(source: Path, target: Path) -> dict:
-    """Konzistentná v2 záloha cez SQLite backup API + sidecar digest.
+    """Konzistentná osobná záloha v1 pred migráciou alebo denná v2 + digest.
 
     Cieľ zvolí operátor mimo repozitára; funkcia sama nič neplánuje.
     Vracia report so sha256, last_seq a veľkosťou; sidecar `<target>.sha256`
@@ -956,17 +956,24 @@ def backup(source: Path, target: Path) -> dict:
         dst_db.execute("PRAGMA synchronous = FULL")
         dst_db.execute("PRAGMA foreign_keys = ON")
         src_db.backup(dst_db)
+        version = dst_db.execute("PRAGMA user_version").fetchone()[0]
         _checkpoint_truncate(dst_db)
         dst_db.close()
         dst_db = None
         src_db.close()
         src_db = None
-        info = _verify_v2_file(tmp_path)
+        if version == 1:
+            # Overiť aj v1 vrátane súm a väzieb, nie iba SQLite hlavičku.
+            _, _, _, payload = _load_source(tmp_path)
+            ledger_log = payload[2]
+            last_seq = ledger_log[-1][0] if ledger_log else 0
+        else:
+            last_seq = _verify_v2_file(tmp_path)["last_seq"]
         sha = _file_sha(tmp_path)
         _fsync_file(tmp_path)
         _publish_no_clobber(tmp_path, target)
-        report = {"sha256": sha, "last_seq": info["last_seq"],
-                  "size": target.stat().st_size, "user_version": 2,
+        report = {"sha256": sha, "last_seq": last_seq,
+                  "size": target.stat().st_size, "user_version": version,
                   "application_id": APP_ID}
         _write_sidecar(target, report)
         return report

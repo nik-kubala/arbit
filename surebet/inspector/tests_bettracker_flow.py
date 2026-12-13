@@ -1,4 +1,5 @@
 """Riadený čas, dva zdroje, skutočné SQLite transakcie, nijaké externé weby."""
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,7 +70,7 @@ class Flow:
         self.act('reserve', rev=plan['rev'], consent_hash=self.consent)
         assert self.detail()['state'] == 'reserved'
 
-    def ready(self, *, intent=True):
+    def prepare_all(self):
         self.reserve()
         checks = []
         for i, t in enumerate(self.detail()['tickets']):
@@ -83,6 +84,10 @@ class Flow:
             self.act('prepared', i, prepare_id=result['prepare_id'], observed_odds=t['planned_odds'], selection_checked=True)
             checks.append(dict(ticket=t['id'], account=t['account'], stake_minor=t['planned_minor'],
                                odds=t['planned_odds'], identity_checked=True))
+        return checks
+
+    def ready(self, *, intent=True):
+        checks = self.prepare_all()
         self.refresh(18)
         self.act('ready', checks=checks, consent_hash=self.consent)
         if not intent:
@@ -100,10 +105,19 @@ class Flow:
 
 def changed_public_odds(f):
     f.ready()
+    pin = f.co.read('overview', {})['last_seq']
     f.accept(0, 4760, '2.2')
+    old = f.co.read('tickets', {'op': f.op, 'as_of_seq': pin})['items']
+    a, b = sorted(old, key=lambda x: x['ordinal'])
+    assert a['submission'] == 'intent_recorded' and a['attempts'][0]['provider_state'] is None
+    assert a['attempts'][0]['submitted_us'] is None and a['accepted_us'] is None
+    assert b['submission'] == 'awaiting_manual' and b['hold_minor'] == 5236
     op = f.detail()
     assert op['state'] == 'partially_submitted', op['reviews']
     assert (op['exposure']['worst_minor'], op['exposure']['best_minor']) == (-4760, 5712)
+    alerts = f.co.read('overview', {})['alerts']
+    assert {(a.get('ticket'), a.get('risk_minor')) for a in alerts} >= {
+        (op['tickets'][0]['id'], 4760), (op['tickets'][1]['id'], 5236)}
     f.refresh(12, prices={0: 2.14})
     result = f.act('continuation')
     assert result['scenarios']['worst_minor'] == 476
@@ -123,6 +137,42 @@ def changed_public_odds(f):
     f.act('reject', 1, reason='neprijaté', effective_us=f.clock.us(), evidence=f.evidence('refused'))
     assert f.detail()['exposure']['worst_minor'] == -4760
     assert sum(a['cash'] for a in f.co.read('overview', {})['accounts']) == 15240
+
+
+def blocked_continuation(f, cause):
+    f.ready()
+    f.accept(0, 4760, '2.2')
+    f.refresh(12)
+    if cause == 'truncated':
+        state = json.loads(f.path.read_bytes())
+        first = state['surebets'][0]
+        state['surebets'].extend(dict(first, key=f'other-{i}') for i in range(199))
+        state['surebets_count'] = 201
+        f.path.write_text(json.dumps(state))
+    elif cause == 'stale':
+        f.refresh(scanner_kw={'updated_age': 31})
+    elif cause == 'accepted_proof_missing':
+        f.arb.proof['legs'].pop(0)
+    elif cause == 'remaining_price':
+        f.refresh(prices={0: 2.14, 1: 2.01})
+    elif cause == 'neighbour':
+        f.arb.proof['legs'][1]['selection_id'] = 'another'
+    elif cause == 'broker':
+        f.co.guard = lambda: (503, {})
+    else:
+        raise AssertionError(cause)
+    try:
+        f.act('continuation')
+    except BetError as exc:
+        assert exc.status in (409, 422, 503), (cause, exc)
+    else:
+        raise AssertionError(f'Povolené pokračovanie: {cause}')
+    op = f.detail()
+    assert 'intent' not in op['allowed_actions'] and not op.get('continuation')
+    assert op['tickets'][0]['open_minor'] == 4760
+    assert op['tickets'][0]['accepted_odds'] == '2.2'
+    f.act('not_submitted', 1, reason='nekliknuté', effective_us=f.clock.us(), evidence=f.evidence('R1'))
+    assert f.detail()['tickets'][1]['hold_minor'] == 0
 
 
 def external_overlap(f):
@@ -199,18 +249,79 @@ def missing_backup(f):
     f.co.recover(f.clock.us(), startup=False)
     assert not f.co.read('overview', {})['backup_verified']
     (f.base / 'offline').rename(f.backups)
+    previous = set(f.backups.iterdir())
     f.clock.advance(61)
     f.co.recover(f.clock.us(), startup=False)
     assert f.co.read('overview', {})['backup_verified']
+    for suffix in ('.sha256', '.sqlite'):
+        current = set(f.backups.iterdir())
+        path, = (p for p in current - previous if p.suffix == suffix)
+        previous = current
+        blob = path.read_bytes()
+        path.write_bytes(bytes([blob[0] ^ 1]) + blob[1:])
+        assert not f.co.read('overview', {})['backup_verified']
+        f.clock.advance(61)
+        f.co.recover(f.clock.us(), startup=False)
+        assert f.co.read('overview', {})['backup_verified']
+
+
+def exact_attachment(f):
+    fields = f.selection['legs'][0]
+    native = dict(zip(('bookmaker','source','fixture','market_id','selection_id','outcome'), fields), description='A')
+    data = dict(account=f.accounts[0], snapshot=dict(sport='soccer', home='X', away='Y', canonical_market='other'),
+                submission='accepted', details=dict(external_id='E1', accepted_minor=100, accepted_odds='2.2',
+                accepted_us=f.clock.us(), evidence=f.evidence('R1')))
+    _expect(lambda: f.act('record_external', native=dict(native, bookmaker='Stake'), **data), 'invalid_request')
+    f.reserve()
+    for key in ('source', 'fixture'):
+        partial = {k: v for k, v in native.items() if k != key}
+        _expect(lambda: f.act('record_external', 0, native=partial, **data), 'external_conflict')
+    assert f.detail()['tickets'][0]['hold_minor'] == 4760
+
+
+def zero_cap_bankroll(f):
+    extra = configure(f.co.store, 'fortuna', f.clock.us())
+    a = next(a for a in f.co.read('overview', {})['accounts'] if a['id'] == extra)
+    f.act('policy', account=extra, rules=dict(a['rules'], stake_max=0))
+    f.reserve()
+    assert f.detail()['plans'][0]['rules']['bankroll_minor'] == 30000
+
+
+def wrong_ready(f):
+    checks = f.prepare_all()
+    bad = [checks[0], checks[0]]
+    cmd = f.cmd('ready', checks=bad, consent_hash=f.consent)
+    for _ in range(2):
+        _expect(lambda: f.co.command(cmd), 'not_actionable')
+    op = f.detail()
+    assert len(op['reviews']) == 1 and op['reviews'][0]['ticket'] == checks[1]['ticket']
+    assert op['revoked'] and not {'intent', 'ready'}.intersection(op['allowed_actions'])
+    assert [t['hold_minor'] for t in op['tickets']] == [4760, 5236]
+    assert all(t['submission'] == 'prepared' for t in op['tickets'])
+
+
+def late_preparation(f):
+    f.reserve()
+    grant = f.act('prepare', 0, method='guest')
+    f.refresh(31)
+    step = f.act('prepared', 0, prepare_id=grant['prepare_id'], observed_odds='2.2', selection_checked=True)
+    assert step['prepared'] is False
+    op = f.detail()
+    assert op['tickets'][0]['submission'] == 'prepare_failed'
+    assert op['revoked'] and 'ready' not in op['allowed_actions'] and 'prepare' not in op['allowed_actions']
 
 
 def run():
-    for test in (external_overlap, changed_public_odds, correction_below_pending,
-                 stop_before_prepare, stop_visible, missing_backup):
+    cases = ['truncated', 'stale', 'accepted_proof_missing', 'remaining_price', 'neighbour', 'broker']
+    for test in (exact_attachment, external_overlap, changed_public_odds, correction_below_pending,
+                 stop_before_prepare, stop_visible, missing_backup, late_preparation, wrong_ready, zero_cap_bankroll, *cases):
         with tempfile.TemporaryDirectory() as tmp:
             f = Flow(tmp)
             try:
-                test(f)
+                if isinstance(test, str):
+                    blocked_continuation(f, test)
+                else:
+                    test(f)
             finally:
                 f.co.close()
 

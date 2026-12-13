@@ -179,11 +179,33 @@ def stale_version_refused(f):
     _refused(lambda: f.intent_next(2, "0" * 64))
 
 
+def corrected_a_after_proposal(f):
+    f.ready()
+    accepted = f.accept(0)
+    t, b, _ = f.detail()['tickets']
+    cont = f.cont()
+    stale = f.cmd('intent', 1, consent_hash=f.consent, continuation_hash=cont['continuation_hash'],
+                  declared_minor=b['planned_minor'], declared_odds=b['planned_odds'])
+    f.act('correct', 0, target_seq=accepted['seq'], reason='oprava dokladu', evidence=f.evidence('R0-new'),
+          replacement=dict(external_id='EXT0-new', accepted_minor=t['accepted_minor'],
+                           accepted_odds=t['accepted_odds'], accepted_us=t['accepted_us']))
+    try:
+        f.co.command(stale)
+    except BetError as exc:
+        assert exc.status == 409 and exc.code == 'stale_version'
+    else:
+        raise AssertionError('Zmena prijatého dokladu nezneplatnila pôvodný súhlas.')
+    _refused(lambda: f.intent_next(1, cont['continuation_hash']))
+    op = f.detail()
+    assert op['tickets'][0]['external_id'] == 'EXT0-new'
+    assert all(t['submission'] == 'awaiting_manual' for t in op['tickets'][1:])
+
+
 def run():
     for test in (three_base, a_accept_b_rejected_no_c_intent,
                  a_accept_b_unknown_no_c_intent, a_accept_b_changed_price_no_c,
                  a_accept_b_higher_amount_no_c, a_b_exact_then_continuation_c,
-                 stale_version_refused):
+                 stale_version_refused, corrected_a_after_proposal):
         with tempfile.TemporaryDirectory() as tmp:
             f = Three(tmp)
             try:

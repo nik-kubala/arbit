@@ -107,13 +107,13 @@ def _brute(prices, steps, mins, maxs, budget, threshold_bp, partial_limit=None, 
 
 def test_bruteforce_small_grids():
     import time as _time
-    # Pozitívne prípady (q<1): 2, 3 aj 4 nohy, rôzne kroky/limity. Štvrtý prípad
-    # (4 výsledky) nemá engine market_outcomes podporu — porovnáva sa len _solve_grid.
+    # Malé mriežky pre úplný prechod, vrátane uskutočniteľných troch výsledkov.
     positive = [
         # prices, steps, mins, maxs, budget, thr_bp, partial_limit, forced, engine_ok
-        ((2.20, 2.00), (1, 1), (100, 100), (600, 600), 1000, 100, None, None, True),
-        ((2.20, 2.00), (1, 1), (100, 100), (600, 600), 1000, 100, 450, [1, 0], True),
-        ((2.20, 2.00), (1, 1), (100, 100), (600, 600), 1000, 100, 450, [0, 1], True),
+        ((2.20, 2.00), (1, 1), (100, 100), (160, 160), 280, 100, None, None, True),
+        ((2.20, 2.00), (1, 1), (100, 100), (160, 160), 280, 100, 125, [1, 0], True),
+        ((2.20, 2.00), (1, 1), (100, 100), (160, 160), 280, 100, 125, [0, 1], True),
+        ((3.50, 3.40, 3.20), (3, 5, 7), (90, 90, 98), (150, 155, 161), 413, 100, 245, [2, 0, 1], True),
         ((1.85, 2.10, 3.40), (7, 7, 25), (50, 70, 100), (260, 260, 300), 700, 150, None, None, True),
         ((1.85, 2.10, 3.40), (7, 11, 25), (50, 70, 100), (260, 260, 300), 700, 150, 280, [2, 0, 1], True),
         ((2.50, 1.60), (13, 1), (130, 37), (390, 390), 700, 80, 350, None, True),
@@ -145,18 +145,16 @@ def test_bruteforce_small_grids():
                 assert v is not None and v["worst_minor"] == brute[1], (prices, res, brute)
     # Negatívne prípady (q>=1): žiadny kladný vektor nikde.
     for prices in [(2.00, 2.00), (1.80, 2.20), (2.80, 2.80, 1.60)]:
-        assert _brute(prices, (1,) * len(prices), (50,) * len(prices), (300,) * len(prices),
-                      800, 0, None) is None
+        assert _brute(prices, (1,) * len(prices), (50,) * len(prices), (66,) * len(prices),
+                      185, 0, None) is None
     # Štyri nohy bez podpory enginu: len _solve_grid vs brute (žiadne fejkové market_outcomes).
-    prices4 = (3.10, 2.90, 1.75, 2.20)
-    brute4 = _brute(prices4, (1, 3, 1, 11), (40, 60, 35, 110), (200, 200, 200, 200), 700, 50, None, [3, 1, 0, 2])
-    best4, err4 = al._solve_grid([_F(str(p)) for p in prices4], [1, 3, 1, 11],
-                                 [40, 60, 35, 110], [200, 200, 200, 200], 700, 50, None,
-                                 [3, 1, 0, 2], _time.monotonic() + 30)
+    prices4 = (4.10, 4.90, 4.75, 4.20)
+    grid = ([1, 3, 2, 11], [108, 90, 94, 110], [123, 123, 124, 132], 461, 50, 332, [3, 1, 0, 2])
+    brute4 = _brute(prices4, *grid)
+    assert brute4 is not None
+    best4, err4 = al._solve_grid([_F(str(p)) for p in prices4], *grid, _time.monotonic() + 30)
     assert err4 is None
-    assert (best4 is None) == (brute4 is None)
-    if brute4 is not None:
-        assert best4[1] == brute4[0] and best4[2] == brute4[1], (best4, brute4)
+    assert best4 is not None and best4[1] == brute4[0] and best4[2] == brute4[1], (best4, brute4)
     # allocate() na 4 nohách bez engine podpory nesmie vydať variant.
     res4 = al.allocate(_row(prices4, ("home", "draw", "away", "x"), ("B0", "B1", "B2", "B3")),
                        [_acc(i) for i in range(4)], 700, 1000)

@@ -23,7 +23,6 @@ _TICKET_FIELDS = ("id", "op", "ordinal", "account", "plan_rev", "native", "plann
                   "submitted_us", "accepted_us", "accepted_minor", "accepted_odds",
                   "decided_us", "version")
 _NATIVE_TICKET = ("bookmaker", "outcome", "source", "fixture", "market_id", "selection_id", "trace")
-_MAX_SCANNER_BYTES = 16 * 1024 * 1024
 
 
 class BetproofError(ValueError):
@@ -275,47 +274,16 @@ def checked_row(request: dict, result: dict, now: float) -> dict:
 
 
 def _read_scanner(path, key, original_first_seen, now):
-    """Premietnutý Scanner-final dôkaz z jedného deskriptora; vracia (row, stat, view_expires)."""
-    from .redesign.current import snapshot
-    from .redesign.snapshot_reader import project
+    from .redesign.bettracker_api import resolve_current
+    from .redesign.bettracker_store import BetError
 
-    flags = os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as fh:
-            before = os.fstat(fh.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_SCANNER_BYTES:
-                _fail("Scanner stav nie je dostupný", "unavailable", 503)
-            raw = fh.read(_MAX_SCANNER_BYTES + 1)
-            after = os.fstat(fh.fileno())
-    except BetproofError:
-        raise
-    except (OSError, ValueError, OverflowError):
-        _fail("Scanner stav nie je dostupný", "unavailable", 503)
-    stat_tuple = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-    if stat_tuple != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) \
-            or len(raw) > _MAX_SCANNER_BYTES:
-        _fail("Scanner súbor sa počas čítania zmenil", "opportunity_changed", 409)
-    try:
-        data = project(json.loads(raw))
-    except (ValueError, OverflowError, RecursionError):
-        data = None
-    if data is None:
-        _fail("Scanner stav nie je čitateľný", "unavailable", 503)
-    view = snapshot(data, now)
-    if view["source"] != "scanner.prematch" or view["state"] != "available" or view["expires_at"] <= now:
-        _fail("Scanner nemá aktuálnu ponuku", "unavailable", 503)
-    if sum(1 for r in data["surebets"] if r.get("key") == key) != 1:
-        _fail("Kľúč nie je v Scanneri jednoznačný", "opportunity_changed", 409)
-    matches = [r for r in view["opportunities"] if r.get("key") == key]
-    if len(matches) != 1:
-        _fail("Scanner nemá platný riadok pre kľúč", "opportunity_changed", 409)
-    row = matches[0]
-    first_seen = row.get("first_seen")
-    if type(first_seen) not in (int, float) or isinstance(first_seen, bool) \
-            or not 0 < first_seen <= view["as_of"] or row["expires_at"] <= now \
-            or (original_first_seen is not None and first_seen != original_first_seen):
-        _fail("Epizóda Scannera sa zmenila", "opportunity_changed", 409)
-    return row, stat_tuple, float(view["expires_at"]), float(first_seen)
+        result = resolve_current(path, key, original_first_seen, now, classic=True)
+    except BetError as exc:
+        _fail(exc.message, exc.code, exc.status)
+    if result is None:
+        _fail("Chýba jednoznačná aktuálna epizóda Scannera", "opportunity_changed", 409)
+    return result
 
 
 def _semantics_ok(sport, leg: dict, canonical):
@@ -391,7 +359,7 @@ def prove(arb, scanner_state_path, selection: dict, tickets: list, now) -> dict:
     for tkn in ordered:
         if tkn["submission"] == "accepted" and tkn["accepted_us"] > now_us:
             _fail("Čas prijatia je v budúcnosti")
-    srow, stat_tuple, view_expires, _fs = _read_scanner(
+    srow, stat_tuple = _read_scanner(
         scanner_state_path, sel["key"], original_first_seen, now_s)
     if srow.get("klass") != "confirmed" or srow.get("settlement") != "verified" \
             or srow.get("live") is not False:
@@ -592,7 +560,7 @@ def prove(arb, scanner_state_path, selection: dict, tickets: list, now) -> dict:
         _q = pl.get("quote_updated_at")
         if _num(_q) and float(_q) < float(pl["confirmed_at"]):
             age_ends.append(float(_q) + limit)
-    deadline_s = min(checked["deadline"], view_expires, kickoff_s,
+    deadline_s = min(checked["deadline"], kickoff_s,
                      float(srow["identity_valid_until"]), float(srow["expires_at"]),
                      *(float(_match_leg(s_by, f, "Scanner")["expires"]) for f in legs),
                      *age_ends)

@@ -208,8 +208,6 @@ def test_account_and_policy():
                                {"account": acc, "rules": rules(odds_min="2.0", odds_max="2")}))
     expect_error(lambda: apply(FakeTx(db), "policy",
                                {"account": acc, "rules": rules(health_action="ignore")}))
-    expect_error(lambda: apply(FakeTx(db), "policy",
-                               {"account": acc, "rules": rules(turnover_day=0)}))
     assert one(db)["rev"] == 2  # failed policies wrote nothing
 
 
@@ -562,6 +560,49 @@ def test_matched_reconcile_closes_prior_mismatch():
                           (review_id,)).fetchone()[0]
     assert resolved is not None
 
+def test_health_diagnostics_and_zero_cap():
+    """§7 diagnostics per week/month + zero cap representable and blocking."""
+    db = fresh()
+    acc = make_account(db, policy=rules(health_action="report"), status="active")
+    apply(FakeTx(db), "reconcile", {"account": acc, "statement_minor": 50000,
+                                    "observed_us": NOW, "evidence": ev("st-1"), "reason": "v"})
+    # previous completed week (Dec 7-14): accepted credit + turnover
+    seed_entry(db, acc, effective_us=PREV_THU, kind="credit", pnl=6000,
+               settled_cost=10000, turnover=20000, cash=6000)
+    seed_entry(db, acc, effective_us=TODAY, kind="accept", turnover=5000, open_cost=5000)
+    row = one(db)
+    assert row["turnover_day"] == 5000 and row["turnover_week"] == 5000, row
+    assert isinstance(row["held_by_kind"], dict)
+    h = row["health"]
+    assert "month" in h and h["month"]["from"] < h["month"]["to"]
+    w = h["weeks"][0]
+    for k in ("samples", "accepted", "rejected", "unknown", "active_us",
+              "policy_changes", "status_changes"):
+        assert k in w, (k, w)
+    assert w["samples"] == w["accepted"] + w["rejected"] + w["unknown"]
+    assert w["active_us"] is None or w["active_us"] >= 0
+    m = h["month"]
+    for k in ("samples", "accepted", "rejected", "unknown", "active_us",
+              "policy_changes", "status_changes", "turnover", "settled_cost", "pnl", "roi_bp"):
+        assert k in m, (k, m)
+    assert m["turnover"] >= 0 and m["from"] < us(2026, 12, 1)  # last completed month = November
+    assert w["turnover"] >= 20000 and w["pnl"] >= 6000
+    # zero financial cap: representable policy, account blocked
+    apply(FakeTx(db), "policy", {"account": acc, "rules": rules(stake_max=0)})
+    row0 = one(db)
+    assert row0["max_minor"] == 0 and row0["eligible"] is False
+    expect_error(lambda: apply(FakeTx(db), "policy",
+                               {"account": acc, "rules": rules(stake_min=0)}))
+    # measured active duration: status active from TODAY, still active at NOW
+    db2 = fresh()
+    acc2 = make_account(db2, policy=rules(health_action="report"), status=None)
+    apply(FakeTx(db2), "account_status", {"account": acc2, "status": "paused",
+                                          "reason": "x", "evidence": ev("pa")})
+    row2 = one(db2)
+    w2 = row2["health"]["weeks"][0]
+    assert w2["active_us"] == 0, w2
+    assert row0["binding"] == "stake_max" and {r["field"] for r in row0["reasons"]} == {"stake_max"}
+
 def run():
     test_account_and_policy()
     test_cash_reconcile_adjust()
@@ -575,6 +616,7 @@ def run():
     test_budget_full_reopen_not_double_loss()
     test_budget_reopen_losing_decision_excluded()
     test_matched_reconcile_closes_prior_mismatch()
+    test_health_diagnostics_and_zero_cap()
     test_validation_strict()
     print("tests_bettracker_accounts OK")
 

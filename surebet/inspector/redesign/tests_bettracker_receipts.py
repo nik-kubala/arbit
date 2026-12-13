@@ -518,10 +518,12 @@ def test_record_external_new_accepted():
 def test_record_external_attached_releases_hold():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="awaiting_manual", hold=2000,
-                  native={"bookmaker": "fortuna", "market_id": "M1", "selection_id": "S1"})
+                  native={"bookmaker": "FortunaSK", "market_id": "M1", "selection_id": "S1",
+                          "source": "prematch", "fixture": "F1", "outcome": "home"})
     apply(tx, "record_external",
           {"account": acct, "op": op, "ticket": tid, "snapshot": {},
-           "native": {"bookmaker": "fortuna", "market_id": "M1", "selection_id": "S1"},
+           "native": {"bookmaker": "fortuna", "market_id": "M1", "selection_id": "S1",
+                      "source": "prematch", "fixture": "F1", "outcome": "home"},
            "submission": "accepted",
            "details": {"external_id": "EXT-A", "accepted_minor": 2000,
                        "accepted_odds": "2.10", "accepted_us": NOW + 4000,
@@ -533,7 +535,7 @@ def test_record_external_attached_releases_hold():
 def test_record_external_unknown_unbounded():
     db, tx, acct, op = _setup()
     detail = apply(tx, "record_external",
-                   {"account": acct, "snapshot": {}, "native": {}, "submission": "unknown",
+                   {"account": acct, "snapshot": {}, "native": {"bookmaker": "fortuna"}, "submission": "unknown",
                     "details": {"reason": "vraj podané", "effective_us": NOW + 1000,
                                 "evidence": _ev(typ="operator_attestation")}})
     assert detail["unbounded"] is True

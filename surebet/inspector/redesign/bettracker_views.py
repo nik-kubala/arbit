@@ -140,16 +140,23 @@ def overview(db, now, backed_up):
     alerts = [dict(r) for r in db.execute('''SELECT r.*,o.state FROM reviews r LEFT JOIN operations o ON o.id=r.op
         WHERE r.resolved_seq IS NULL ORDER BY CASE o.state WHEN 'submission_unknown' THEN 0
         WHEN 'partially_submitted' THEN 1 ELSE 2 END,r.due_us,r.opened_seq''')]
-    alerts.extend(dict(r) for r in db.execute('''SELECT o.id op, o.state reason FROM operations o
-        WHERE o.closed_us IS NULL AND o.state IN ('submitting','submission_unknown','partially_submitted',
-        'recovery_required','partially_refunded') AND NOT EXISTS(SELECT 1 FROM reviews r WHERE r.op=o.id
-        AND r.resolved_seq IS NULL) ORDER BY o.created_us'''))
+    attention = {r['ticket']: r for r in alerts if r['ticket']}
+    for t in db.execute("""SELECT t.id ticket,t.op,t.account,t.submission,o.state,
+            COALESCE(h.amount,0) + COALESCE(SUM(i.open_cost),0) risk_minor FROM tickets t
+            JOIN operations o ON t.op=o.id LEFT JOIN holds h ON h.ticket=t.id
+            LEFT JOIN entries i ON i.ticket=t.id WHERE o.closed_us IS NULL GROUP BY t.id"""):
+        if t['ticket'] in attention:
+            attention[t['ticket']].update(account=t['account'], risk_minor=t['risk_minor'])
+        elif t['submission'] in ('preparing','prepared','awaiting_manual','intent_recorded','attempted','unknown') or (
+                t['risk_minor'] and t['state'] in ('partially_submitted','recovery_required','partially_refunded')):
+            alerts.append(dict(t, reason=t['submission'] if t['submission'] != 'accepted' else t['state']))
     from .bettracker_receipts import effective_decisions
     for t in db.execute("SELECT id,op,account FROM tickets WHERE submission='accepted' AND decided_us IS NOT NULL"):
         pending = sum(d['cost_minor'] for d in effective_decisions(db, t['id']) if not d['credited'])
         if pending:
             alerts.append(dict(reason='credit_pending', op=t['op'], ticket=t['id'],
                                account=t['account'], pending_cost_minor=pending))
+    alerts.sort(key=lambda r: r.get('state') != 'submission_unknown')
     if not backed_up:
         alerts.append({'reason': 'backup_required'})
     return dict(as_of_us=now, mode='MANUAL', control=control['version'], stopped=bool(control['stopped']),
@@ -172,7 +179,7 @@ def replay(db, request_id, digest=None):
 
 
 def read(db, resource, filters, now, backed_up):
-    from .bettracker_reports import listing, report
+    from .bettracker_reports import listing
     if resource == 'overview':
         require(not filters)
         return overview(db, now, backed_up)
@@ -183,8 +190,6 @@ def read(db, resource, filters, now, backed_up):
         if result is None:
             raise BetError('not_found', 404, 'Príkaz sa nenašiel.')
         return result
-    if resource == 'report':
-        return report(db, filters, now)
     require(resource in ('operations', 'tickets', 'audit'))
     result = listing(db, resource, filters, now)
     if resource == 'operations' and filters.get('id') and result['items']:

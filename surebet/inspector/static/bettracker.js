@@ -26,8 +26,8 @@ const S = {
   key: null, view: "overview", overview: null, accounts: new Map(),
   op: null, opId: null, ticket: null, audit: null, report: null,
   versions: { control: 0, op: null, ticket: null, accounts: {} },
-  pendingSelect: readFragmentIntake(), prefillUsed: new Set(), prefillPair: null,
-  pollTimer: null, idleTimer: null, stale: false, busy: false,
+  pendingSelect: readFragmentIntake(), prefillPair: null,
+  pollTimer: null, idleTimer: null, pollStale: false, generation: 0, busy: false,
 };
 
 /* ---------- fragment z Classic karty: len návrh, hneď zmazať ---------- */
@@ -173,16 +173,22 @@ document.addEventListener("submit", e => {
 }, true);
 function countdown(untilUs) {
   if (!Number.isSafeInteger(untilUs)) return "";
-  const leftMs = Math.floor((untilUs - Date.now() * 1000) / 1000);
-  const left = Math.round(leftMs / 1000);
+  const left = Math.floor((untilUs - Date.now() * 1000) / 1e6);
   if (left <= 0) return "platnosť vypršala";
   const m = Math.floor(left / 60), s = left % 60;
   return m > 0 ? `platí ešte ${m} min ${s} s` : `platí ešte ${s} s`;
 }
+function deadline(us) {
+  return `<span data-until="${us}">${countdown(us)}</span>`;
+}
+function clearIntent() {
+  if ($("#banner").dataset.intent) banner("");
+}
 function announce(msg) { const el = $("#live"); if (el) el.textContent = msg; }
 function banner(msg, cls = "") {
   const b = $("#banner"); if (!b) return;
-  if (!msg) { b.hidden = true; b.textContent = ""; return; }
+  delete b.dataset.intent;
+  if (!msg) { b.hidden = true; b.textContent = ""; announce(""); return; }
   b.hidden = false; b.className = "banner " + cls; b.textContent = msg; announce(msg);
 }
 
@@ -193,6 +199,7 @@ async function apiGet(path, { query = {}, timeoutMs = 10000 } = {}) {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
   const url = V2 + path + (qs.toString() ? "?" + qs.toString() : "");
+  const generation = S.generation;
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -201,12 +208,14 @@ async function apiGet(path, { query = {}, timeoutMs = 10000 } = {}) {
       headers: { "Authorization": "Bearer " + S.key, "Accept": "application/json" }, signal: ctl.signal });
     let data = null;
     try { data = await r.json(); } catch { /* ne-JSON odpoveď */ }
+    if (!S.key || generation !== S.generation) throw new Error("Zamknuté");
     if (r.status === 401 || r.status === 403) handle403();
     if (!r.ok) { const e = new Error((data && (data.error || data.message)) || ("HTTP " + r.status)); e.status = r.status; e.data = data; throw e; }
     return data;
   } finally { clearTimeout(to); }
 }
 async function apiPost(path, body, { timeoutMs = 30000 } = {}) {
+  const generation = S.generation;
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -216,6 +225,7 @@ async function apiPost(path, body, { timeoutMs = 30000 } = {}) {
       body: JSON.stringify(body), signal: ctl.signal });
     let data = null;
     try { data = await r.json(); } catch { /* */ }
+    if (!S.key || generation !== S.generation) throw new Error("Zamknuté");
     if (r.status === 401 || r.status === 403) handle403();
     return { status: r.status, data };
   } finally { clearTimeout(to); }
@@ -377,10 +387,10 @@ const AUTHORITY_ACTIONS = new Set(["select","quote","reserve","prepare","ready",
 async function sendCommand(action, data, { title, summaryRows, accounts, expectedOverride = null, extraHtml = "", extraValid = null, applyExtra = null, untilUs = null } = {}) {
   const optsUntilUs = untilUs;
   if (!S.key || S.busy) return null;
-  if (S.compareBlocked && ["quote","reserve","prepare","prepared","prepare_failed","ready","continuation","intent","submitted","accept","reject","unknown","not_submitted","decision","credit","close","resolve_review"].includes(action)) {
-    banner("Najprv porovnaj nový stav operácie (tlačidlo v bannere). Odošle sa až po obnovení aktuálnych verzií.", "bad");
-    return null;
-  }
+  if (S.view === "operation" && S.compareBlocked && action !== "stop") return showCompare();
+  if (S.pollStale && AUTHORITY_ACTIONS.has(action)) return banner("Pred pokračovaním obnov stav operácie.", "bad");
+  const generation = S.generation;
+  clearIntent();
   S.busy = true;
   // #1: expected sa SNÍMKA pred potvrdením — presne verzie ukázané v dialógu (applyExtra nesmie meniť expected identity;
   // pri stop/resume applyExtra nastaví len reason, expected ostáva správny).
@@ -400,10 +410,10 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
   let postOpts = {};
   if (Number.isSafeInteger(optsUntilUs)) { const leftMs = Math.floor((optsUntilUs - Date.now() * 1000) / 1000); if (leftMs <= 0) { S.busy = false; banner("Platnosť dôkazu vypršala — pokyn sa neodošle. Vyžiadaj nový dôkaz.", "bad"); return null; } postOpts.timeoutMs = Math.min(30000, leftMs); }
   try { res = await apiPost("/command", payload, postOpts); } catch (e) { netErr = e; }
+  if (generation !== S.generation) return null;
   S.busy = false;
   if (res && res.status === 200 && res.data) {
     noteVersions(res.data.versions);
-    if (res.data.state) { /* verzia stavu príde cez detail */ }
     announce("Zapísané.");
     return res.data;
   }
@@ -445,7 +455,7 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
 /* ---------- draft zachovanie pri stale/reload ---------- */
 function captureDraft() {
   const draft = {};
-  $$("#view input, #view select, #view textarea").forEach((el) => {
+  $$("#view [data-edited]").forEach((el) => {
     if (el.id && el.type !== "password") draft[el.id] = el.type === "checkbox" ? el.checked : el.value;
   });
   return draft;
@@ -454,6 +464,7 @@ function restoreDraft(draft) {
   for (const [id, v] of Object.entries(draft || {})) {
     const el = document.getElementById(id); if (!el) continue;
     if (el.type === "checkbox") el.checked = !!v; else if (el.value !== v) el.value = v;
+    el.dataset.edited = "1";
   }
 }
 async function reloadPreservingDraft() {
@@ -464,19 +475,19 @@ async function reloadPreservingDraft() {
 
 /* ---------- zamknutie / odomknutie ---------- */
 function wipeFinancialState() {
+  S.generation++;
   stopPolling();
   clearTimeout(S.idleTimer); S.idleTimer = null;
-  if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
   S.pollInFlight = false; S.pollStale = false;
   S.overview = null; S.accounts = new Map();
   S.op = null; S.opId = null; S.ticket = null; S.audit = null; S.report = null;
   S.versions = { control: 0, op: null, ticket: null, accounts: {} };
-  S.prefillPair = null; S.prefillUsed = new Set(); S.pendingSelect = null;
+  S.prefillPair = null; S.pendingSelect = null;
   S.ticketItems = null; S.ticketCursor = null; S.ticketAsOf = null;
   S.opsItems = null; S.opsCursor = null; S.opsAsOf = null;
   S.auditItems = null; S.auditCursor = null; S.auditAsOf = null;
   S.reportQuery = null; S.busy = false;
-  S.lastUnknown = null; S.compareBlocked = false; S.pollPendingVersion = null; S.pollStale = false;
+  S.lastUnknown = null; S.compareBlocked = false; S.pollStale = false;
   const v = $("#view"); if (v) v.innerHTML = "";
   const b = $("#banner"); if (b) { b.hidden = true; b.textContent = ""; }
   const ov = $("#confirm-overlay"); if (ov && !ov.hidden) closeConfirm(false);
@@ -523,7 +534,6 @@ $("#unlock-form").addEventListener("submit", async (e) => {
       ? "Kľúč bol odmietnutý." : "BetTracker sa nepodarilo odomknúť: " + err.message;
     return;
   }
-  candidate.length; // kľúč ostáva len v S.key (pamäť karty)
   $("#lockscreen").hidden = true; $("#appshell").hidden = false;
   $("#lock-btn").disabled = false;
   armIdle();
@@ -634,9 +644,11 @@ function healthHtml(a) {
   const h = a.health;
   if (!h) return `<span class="dim">bez vyhodnotenia zdravia</span>`;
   const bits = [];
-  if (Array.isArray(h.weeks)) for (const w of h.weeks) {
-    bits.push(`${w.from ? fmtUs(w.from) : ""} → ${w.to ? fmtUs(w.to) : ""}: P/L ${fmtMinor(w.pnl, a.currency, a.scale)}` +
-      `${w.roi_bp != null ? " · ROI " + (w.roi_bp / 100).toFixed(2) + " %" : ""}${w.triggered ? " · <b>spustený prah</b>" : ""}`);
+  const money = n => fmtMinor(n, a.currency, a.scale);
+  for (const w of [...(h.weeks || []), h.month].filter(Boolean)) {
+    const active = w.active_us == null ? "nemerané" : `${(w.active_us / 3.6e9).toFixed(1)} h`;
+    bits.push(`<b>${w === h.month ? "Mesiac" : "Týždeň"} od ${fmtUs(w.from).slice(0,10)}</b> · obrat ${money(w.turnover)}, P/L ${money(w.pnl)}, ROI ${w.roi_bp == null ? "—" : (w.roi_bp / 100).toFixed(2) + " %"}` +
+      `<br>Vzorka ${w.samples}: prijaté ${w.accepted}, zamietnuté ${w.rejected}, neisté ${w.unknown}. Aktívne: ${active}. Zmeny pravidiel: ${w.policy_changes}, stavu: ${w.status_changes}.${w.triggered ? " <b>Dosiahnutý prah.</b>" : ""}`);
   }
   if (h.action) bits.push(`akcia: ${esc(h.action)}`);
   if (h.triggered) bits.push("prah zdravia spustený");
@@ -657,10 +669,11 @@ const viewEl = () => $("#view");
 async function renderView(force = false) {
   if (!S.key) return;
   const mySeq = ++S.renderSeq;
+  clearIntent();
   stopPolling();
   try { await loadOverview(); } catch (e) { if (e.status === 401 || e.status === 403) return lock("Oprávnenie bolo odmietnuté. Zadaj kľúč znova."); throw e; }
   const v = S.view;
-  if (v !== "operation") { S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; }
+  if (v !== "operation") { S.compareBlocked = S.pollStale = false; S.prefillPair = S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; }
   if (mySeq !== S.renderSeq) return;
   if (v === "overview") await renderOverview();
   else if (v === "accounts") renderAccounts();
@@ -792,7 +805,13 @@ function renderAccounts() {
       ${a.rules && a.rules.payout_verified === true ? '<span class="tag ok">vyplácanie overené</span>' : '<span class="tag bad">vyplácanie neoverené</span>'}${balanceAgeWarn(a)}</h2>
     <dl class="kv">
       <dt>C hotovosť</dt><dd class="mono">${fmtMinor(a.cash, a.currency, a.scale)}</dd>
-      <dt>H viazané</dt><dd class="mono">${fmtMinor(a.held, a.currency, a.scale)}</dd>
+      <dt>H viazané</dt><dd class="mono">${fmtMinor(a.held, a.currency, a.scale)}${Object.entries(a.held_by_kind).map(([k,v]) => `<br>${esc(k)}: ${fmtMinor(v, a.currency, a.scale)}`).join("")}</dd>
+      <dt>Obrat deň / týždeň</dt><dd>${fmtMinor(a.turnover_day,a.currency,a.scale)} / ${fmtMinor(a.turnover_week,a.currency,a.scale)}</dd>
+      ${a.rules ? `<dt>Minimum + rezerva</dt><dd>${fmtMinor(a.rules.cash_floor,a.currency,a.scale)} + ${fmtMinor(a.rules.reserve_buffer,a.currency,a.scale)}</dd>` : ""}
+      <dt>Zostáva po rezerváciách</dt><dd>${a.limits.map(l => {
+        const name = {turnover_day:"Obrat dnes", turnover_week:"Obrat tento týždeň", budget_day:"Denný rozpočet", budget_week:"Týždenný rozpočet", stake_max:"Jeden tiket", available_after_floor:"Nad rezervou", exposure_max:"Otvorené riziko"}[l.field];
+        return `${esc(name || l.field)}: ${fmtMinor(l.remaining,a.currency,a.scale)}${l.binding ? " (viažuci limit)" : ""}`;
+      }).join("<br>") || "—"}</dd>
       <dt>O otvorené</dt><dd class="mono">${fmtMinor(a.open_cost, a.currency, a.scale)}</dd>
       <dt>Dostupné</dt><dd class="mono">${fmtMinor(a.available, a.currency, a.scale)}</dd>
       <dt>Možné nové maximum</dt><dd class="mono">${fmtMinor(a.max_minor, a.currency, a.scale)}</dd>
@@ -1102,68 +1121,60 @@ async function fetchOperation(id) {
 async function loadOperation(id) {
   const item = await fetchOperation(id);
   if (!S.key) throw new Error("Zamknuté"); // neskorá odpoveď po zamknutí nikdy nenapíše stav
+  S.pollStale = S.compareBlocked = false;
   S.op = item; S.opId = id;
   S.versions.op = Number.isSafeInteger(item.version) ? item.version : S.versions.op;
   return item;
 }
-function stopPolling() { if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; } }
+function stopPolling() {
+  clearInterval(S.pollTimer);
+  clearInterval(S.countdownTimer);
+}
+function updateDeadlines() {
+  for (const el of $$("#view [data-until]")) el.textContent = countdown(Number(el.dataset.until));
+  const until = Number($("#banner").dataset.intent);
+  if (until && until <= Date.now() * 1000) banner("Pokyn vypršal. Nepodávaj znova, skontroluj účet.", "bad");
+}
 function startPolling() {
   stopPolling();
-  S.pollInFlight = false;
-  S.pollTimer = setInterval(async () => {
-    if (document.hidden || !S.key || S.view !== "operation" || !S.opId || S.pollInFlight) return;
-    if (!$("#confirm-overlay")?.hidden) return;
-    const active = document.activeElement;
-    const drafting = !!(active && $("#view")?.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName || ""));
-    S.pollInFlight = true;
-    try {
-      const prevVer = S.op && S.op.version;
-      const opBefore = S.opId;
-      const fetched = await fetchOperation(S.opId);
-      if (!S.key || opBefore !== S.opId || S.view !== "operation") return;
-      S.pollStale = false;
-      if (fetched && fetched.version !== prevVer) {
-        const gated = drafting || !$("#confirm-overlay")?.hidden;
-        if (gated) {
-          // NEPREPISUJ S.op/S.versions.op — porovnávacia brána ukáže nový stav až po explicitnom obnovení.
-          S.pollPendingVersion = fetched.version;
-          S.compareBlocked = true;
-          banner("Stav operácie sa zmenil v inom okne (verzia " + prevVer + " → " + fetched.version + "). Tvoj rozpracovaný vstup aj potvrdenie ostávajú nedotknuté a odoslanie je zablokované, kým ho neporovnáš.", "");
-          const b2 = $("#banner");
-          if (b2) b2.innerHTML = esc(b2.textContent) + ` <button type="button" class="btn" data-action="op-compare-refresh">Porovnať a obnoviť aktuálny stav</button>`;
-          return;
-        }
-        S.op = fetched; S.versions.op = Number.isSafeInteger(fetched.version) ? fetched.version : S.versions.op;
-        renderOperationDetail(true);
-        return;
-      }
-    } catch (e) {
-      if (e.status === 401 || e.status === 403) return;
-      if (!S.pollStale) { S.pollStale = true; banner("Údaje môžu byť neaktuálne — kontrola stavu zlyhala. Nič sa neodošle, kým sa stav nepotvrdí.", "bad"); }
-    } finally { S.pollInFlight = false; }
-  }, 5000);
+  S.pollTimer = setInterval(pollOperation, 5000);
+  S.countdownTimer = setInterval(updateDeadlines, 1000);
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && S.key && S.view === "operation" && S.opId) {
-    const prevVer = S.op && S.op.version;
-    const opBefore = S.opId;
-    fetchOperation(S.opId).then((fetched) => {
-      if (!S.key || opBefore !== S.opId || S.view !== "operation") return;
-      if (fetched.version === prevVer) return;
-      const active = document.activeElement;
-      const drafting = !!(active && $("#view")?.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName || ""));
-      if (drafting || !$("#confirm-overlay")?.hidden) {
-        S.pollPendingVersion = fetched.version; S.compareBlocked = true;
-        banner("Stav operácie sa zmenil (verzia " + prevVer + " → " + fetched.version + "). Rozpracovaný vstup aj otvorené potvrdenie ostávajú nedotknuté, kým nový stav neporovnáš.", "");
-        const b2 = $("#banner");
-        if (b2) b2.innerHTML = esc(b2.textContent) + ` <button type="button" class="btn" data-action="op-compare-refresh">Porovnať a obnoviť aktuálny stav</button>`;
-        return;
-      }
-      S.op = fetched; S.versions.op = Number.isSafeInteger(fetched.version) ? fetched.version : S.versions.op;
-      renderOperationDetail(true);
-    }).catch(() => {});
-  }
+  if (!document.hidden) { updateDeadlines(); pollOperation(); }
 });
+for (const event of ["input", "change"]) {
+  document.addEventListener(event, e => {
+    if (e.target.matches("#view input, #view select, #view textarea")) e.target.dataset.edited = "1";
+  });
+}
+async function pollOperation() {
+  if (document.hidden || !S.key || S.view !== "operation" || !S.opId || S.pollInFlight || S.busy) return;
+  const current = S.op;
+  S.pollInFlight = true;
+  try {
+    const fetched = await fetchOperation(current.id);
+    if (!S.key || current !== S.op || S.view !== "operation" || S.busy) return;
+    S.pollStale = false;
+    if (fetched.version === current.version) return;
+    if ($("#view [data-edited]") || !$("#confirm-overlay").hidden) {
+      S.compareBlocked = true;
+      showCompare();
+      return;
+    }
+    S.op = fetched;
+    S.versions.op = fetched.version;
+    renderOperationDetail();
+  } catch (e) {
+    if (!S.key || current !== S.op || S.view !== "operation") return;
+    S.pollStale = true;
+    banner("Stav nemožno overiť. Pred ďalším pokynom obnov údaje.", "bad");
+  } finally { S.pollInFlight = false; }
+}
+function showCompare() {
+  banner("Operácia sa zmenila. Pred zápisom porovnaj vstup s novým stavom.", "bad");
+  $("#banner").insertAdjacentHTML("beforeend", ` <button type="button" class="btn" data-action="op-compare-refresh">Porovnať a obnoviť aktuálny stav</button>`);
+}
 function legLabel(l, i) {
   const s = (S.op && S.op.snapshot) || {};
   const legs = (s.legs || []);
@@ -1178,9 +1189,10 @@ function planStake(plan, i) {
   return null;
 }
 function renderOperationDetail(restore = false) {
+  clearIntent();
   const o = S.op; if (!o) return;
   const snap = o.snapshot || {};
-  const legs = snap.legs || [];
+  const legs = snap.legs?.length ? snap.legs : o.tickets.map(t => t.native);
   const plans = o.plans || [];
   const tickets = o.tickets || [];
   const reviews = o.reviews || [];
@@ -1188,11 +1200,12 @@ function renderOperationDetail(restore = false) {
   const ticketByOrdinal = new Map(tickets.map((t) => [Number(t.ordinal), t])); // presné riadky tickets + attempts/hold/decisions z views.tickets
 
   const planCards = plans.map((p) => {
+    const v = p.allocation, firstOrder = v.orders[0];
     const orders = ((p.allocation && p.allocation.orders) || []).map((od) => {
       const seq = od.order || od.sequence || [];
-      return `<li>Poradie: ${seq.map((i) => esc(legLabel(null, i))).join(" → ")} ·
-        max. strata prefixu ${od.max_partial_loss_minor != null ? fmtMinor(od.max_partial_loss_minor, (acctOf(p.rules?.accounts?.[0]) || {}).currency, (acctOf(p.rules?.accounts?.[0]) || {}).scale) : "—"}
-        ${od.admissible === false ? '<span class="tag bad">neprípustné</span>' : '<span class="tag ok">prípustné</span>'}</li>`;
+      return `<li>${seq.map(i => esc(legs[i].bookmaker)).join(" → ")}: straty pri nedokončení po jednotlivých krokoch ${od.prefix_losses_minor.map(eur).join(" / ")};
+        najväčšia strata ${eur(od.max_partial_loss_minor)} (rozdiel ${eur(od.max_partial_loss_minor - firstOrder.max_partial_loss_minor)}).
+        ${od.score == null ? "Čas do verdiktu: bez merania." : `Vážené riziko: ${esc(od.score)} cent·µs.`}</li>`;
     }).join("");
     const stakes = legs.map((l, i) => {
       const st = planStake(p, i);
@@ -1202,9 +1215,17 @@ function renderOperationDetail(restore = false) {
         <td class="num mono">${st != null && a ? fmtMinor(st, a.currency, a.scale) : (st != null ? esc(st) : "—")}</td>
         <td class="mono">${esc(l.price ?? l.actual_price ?? "—")}</td></tr>`;
     }).join("");
-    return `<section class="card"><h3>Variant rev ${esc(p.rev)}</h3>
+    return `<section class="card"><h3>Variant ${esc(p.rev)} · ${eur(v.total_minor)}</h3>
+      <p>Minimum pri dokončení <b>${eur(v.worst_minor)}</b> · ROI ${(Number(v.roi_bp)/100).toFixed(4)} %.
+        Len prvý tiket: možná strata ${eur(firstOrder.prefix_losses_minor[0])}. Pri jednostrannom void minimum ${eur(firstOrder.void_worst_minor)}.</p>
+      <p>Poradie: ${p.sequence.map(i => esc(legs[i].bookmaker)).join(" → ")}. Kroky: ${v.grids.map(eur).join(" / ")}. Strop ${eur(p.rules.cap_minor)} (${p.rules.binding === "budget" ? "rozpočet" : "kapitál"}).</p>
       <table class="tbl"><tr><th>Noha</th><th>Konto</th><th class="num">Plánovaný vklad</th><th>Kurz (plán)</th></tr>${stakes}</table>
-      ${orders ? `<details><summary>Poradia a následky (§8)</summary><ul>${orders}</ul></details>` : ""}
+      <details><summary>Poradia a riziká · 30 dní</summary><ul>${orders}</ul>
+        <p>Maximálny vklad na trhu nepoznáme. Limit účtu nezaručuje prijatie.</p>
+        ${(p.rules.history || []).map((s, i) => {
+          const time = us => us == null ? "nemerané" : `${(us / 1e6).toFixed(2)} s`;
+          return `<p><b>${esc(legs[i].bookmaker)}</b> · voľný limit ${eur(s.free_limit_minor)}. Prípravy ${s.prepared}/${s.preparations}, p95 ${time(s.prep_p95_us)}. Pokusy ${s.attempts}, zamietnuté alebo neznáme ${s.failure_rate == null ? "—" : (100*s.failure_rate).toFixed(1)+" %"}, zmeny ceny ${s.price_changes ?? "nemerané"}. Čas do verdiktu p95 ${time(s.p95_verdict_us)} (${s.verdict_samples} meraní).</p>`;
+        }).join("")}</details>
       <div class="row"><label class="check"><input type="radio" name="plan-rev" value="${esc(p.rev)}" data-consent="${esc(p.consent_hash || "")}" ${p.rev === o.approved_plan ? "checked" : ""}>
         Vybrať variant ${esc(p.rev)}${p.rev === o.approved_plan ? " (schválený)" : ""}</label></div>
       ${p.consent_hash ? "" : '<p class="hint">Server k tomuto variantu neposlal consent_hash — rezervácia je zablokovaná.</p>'}
@@ -1226,9 +1247,9 @@ function renderOperationDetail(restore = false) {
 
   const cont = o.continuation; // dict {continuation_hash, until_us, version, accepted, remaining, scenarios, next_ticket} alebo null
   const contHtml = cont ? `<section class="card"><h2>Pokračovanie z prijatého</h2>
-    <p class="mono">continuation_hash: ${esc(cont.continuation_hash || "—")} · ${cont.until_us ? countdown(cont.until_us) : ""}</p>
+    <p>${deadline(cont.until_us)}</p>
     <p>Ďalšia noha: <b>${esc(cont.next_ticket || "—")}</b></p>
-    ${recoverySimulatorHtml(cont)}
+    ${kvHtml(riskRows(cont))}
   </section>` : "";
 
   viewEl().innerHTML = `
@@ -1236,21 +1257,21 @@ function renderOperationDetail(restore = false) {
     <dl class="kv"><dt>Stav</dt><dd><b>${esc(o.state || "?")}</b></dd>
     <dt>Udalosť</dt><dd>${esc(snap.home || "")} – ${esc(snap.away || "")} · ${esc(snap.sport || "")} · ${esc(snap.canonical_market || "")}</dd>
     <dt>Povolené kroky</dt><dd>${allowed.length ? allowed.map((a) => `<span class="tag">${esc(a)}</span>`).join(" ") : "—"}</dd>
-    ${o.exposure ? `<dt>Expozícia / scenáre</dt><dd><pre class="codebox">${esc(JSON.stringify(o.exposure, null, 1))}</pre></dd>` : ""}</dl>
+    ${exposureHtml(o)}</dl>
     ${nextStepHint(o)}
     <div class="row">
       <button type="button" class="btn" data-action="refresh-operation">Načítať znova</button>
-      ${o.state === "partially_submitted" ? `<button type="button" class="btn primary" data-action="continuation" ${disAttr("continuation")}>Prepočítať z prijatého tiketu</button>` : ""}
+      ${allowed.includes("continuation") ? `<button type="button" class="btn primary" data-action="continuation" ${disAttr("continuation")}>Prepočítať z prijatého tiketu</button>` : ""}
       <button type="button" class="btn" data-action="open-audit-op" data-op="${esc(o.id)}">Audit operácie</button>
       <button type="button" class="btn danger" data-action="close-op" ${disAttr("close")} data-op="${esc(o.id)}">Uzavrieť operáciu</button>
     </div></section>
 
-  <section class="card"><h2>Skontrolovať vklady (nový výpočet)</h2>
+  ${allowed.includes("quote") ? `<section class="card"><h2>Skontrolovať vklady</h2>
     <form class="fin" id="form-quote">
       <p class="hint">Pre každú nohu vyber konto; nepripravené konto ukáže dôvod a nedá sa vybrať na novú expozíciu.</p>
       ${legs.map((l, i) => {
         const cands = [...S.accounts.values()].filter((a) => bookKeyOf(a.book) === bookKeyOf(l.bookmaker) || !l.bookmaker);
-        const list = cands.length ? cands : [...S.accounts.values()];
+        const list = cands;
         const opts = list.map((a) => {
           const bad = [];
           if (a.status && a.status !== "active") bad.push(a.status);
@@ -1259,14 +1280,14 @@ function renderOperationDetail(restore = false) {
           return `<option value="${esc(a.id)}" ${bad.length ? "disabled" : ""}>${esc(acctLabel(a.id))}${bad.length ? " — nedostupné: " + esc(bad.join("; ")) : ""}</option>`;
         }).join("");
         return `<div class="field"><label for="q-acct-${i}">${esc(legLabel(l, i))} — konto</label>
-          <select id="q-acct-${i}" name="acct-${i}" data-leg-account>${opts}</select></div>
+          <select id="q-acct-${i}" name="acct-${i}" data-leg-account>${list.length === 1 ? "" : '<option value="">Vyber konto</option>'}${opts}</select></div>
         <div class="field"><label for="q-stake-${i}">Vklad nohy ${i + 1} (nepovinné prepísanie)</label>
           <input id="q-stake-${i}" name="stake-${i}" type="text" inputmode="decimal" autocomplete="off" placeholder="prázdne = nechá server">
           <span class="hint">V mene zvoleného konta. Zvyčajne nechaj prázdne – server navrhne všetky varianty.</span></div>`;
       }).join("")}
-      ${moneyGroup("q-budget", "Celkový rozpočet operácie", "EUR (ak sú kontá v iných menách, server rozpočet odmietne/zohľadní svoje pravidlá)")}
+      ${moneyGroup("q-budget", "Celkový rozpočet operácie", "EUR")}
       <div class="field"><label for="q-order">Poradie (nepovinné)</label>
-        <select id="q-order" name="order"><option value="">podľa najlepšieho hodnotenia servera (§8)</option>
+        <select id="q-order" name="order"><option value="">podľa rizika a dostupných meraní</option>
         ${orderOptions(legs.length)}</select></div>
       <div class="row"><button type="submit" class="btn primary" ${disAttr("quote")} data-action="quote">Skontrolovať vklady</button></div>
       <p class="hint">Výber variantu nie je záväzok. Záväzok je až samostatné potvrdenie rezervácie nižšie.</p>
@@ -1277,9 +1298,11 @@ function renderOperationDetail(restore = false) {
   <section class="card" id="reserve-slot"><h2>Rezervovať zvolený variant</h2>
     ${plans.length ? `<p>Zvolený variant vyššie sa rezervuje samostatným potvrdením (sumy, kontá a poradie sa ukážu v dialógu).</p>
     <div class="row"><button type="button" class="btn primary" data-action="reserve" ${disAttr("reserve")}>Rezervovať podľa zvoleného variantu</button></div>`
-      : `<p class="muted">Najprv vyber variant.</p>`}</section>
+      : `<p class="muted">Najprv vyber variant.</p>`}</section>` : ""}
 
   ${contHtml}
+  ${o.approved_plan ? `<details><summary>Schválený plán a pôvodné riziká</summary>${planCards}</details>` : ""}
+  ${recoverySimulatorHtml(o)}
   ${ticketSections}
   ${reviewHtml}
   <section class="card"><h2>Externý tiket pripojený k operácii</h2><div id="external-form-slot"></div>
@@ -1298,8 +1321,14 @@ function orderOptions(n) {
 function nextStepHint(o) {
   const t = (o.tickets || []);
   const firstOpen = t.find((x) => ["planned", "preparing", "prepared", "awaiting_manual", "intent_recorded", "attempted", "unknown"].includes(x.submission || x.state || ""));
-  if (o.state === "partially_submitted") return `<p><b>Ďalší krok:</b> najprv „Prepočítať z prijatého tiketu“ a až potom samostatné potvrdenie ďalšieho kroku. Samotný prepočet pokyn nevydáva.</p>`;
-  if (firstOpen) return `<p><b>Jediný ďalší krok:</b> dolaď prípravu nohy nižšie (pripraviť výber → potvrdiť riadok). Nič iné teraz nepodávaj.</p>`;
+  if (t.some(x => ["unknown", "intent_recorded", "attempted"].includes(x.submission))) return `<p class="warn">Neopakuj pokus. Skontroluj históriu účtu a zaeviduj skutočný výsledok.</p>`;
+  if (o.revoked || o.reviews?.length) return `<p class="warn">Pokračovanie je zablokované. Over tikety a zostatky. Samotné uzavretie kontroly neobnoví súhlas.</p>`;
+  if (o.continuation) return `<p>Skontroluj nový výpočet a osobitne potvrď riziko ďalšej nohy.</p>`;
+  if (o.allowed_actions.includes("continuation")) return `<p>Najprv prepočítaj riziko z dokladu. Ďalší krok vyžaduje samostatný súhlas.</p>`;
+  if (o.origin !== "scanner" || t.length && !firstOpen) return `<p>Zaznamenaj výsledok a každú platbu podľa dokladu.</p>`;
+  if (o.allowed_actions.includes("intent")) return `<p>Skontroluj najbližší tiket a potvrď zámer pre jednu nohu.</p>`;
+  if (o.allowed_actions.includes("ready")) return `<p>Over totožnosť, kurz a sumu všetkých pripravených riadkov.</p>`;
+  if (firstOpen) return `<p>Priprav ďalší výber a skontroluj riadok. Zatiaľ nič nepodávaj.</p>`;
   if ((o.plans || []).length && !t.length) return `<p><b>Ďalší krok:</b> vyber variant a potvrď rezerváciu.</p>`;
   if (!(o.plans || []).length) return `<p><b>Ďalší krok:</b> „Skontrolovať vklady“ vyššie.</p>`;
   return `<p>Postupuj podľa povolených krokov vyššie.</p>`;
@@ -1331,7 +1360,9 @@ function ticketSectionHtml(l, i, t, o) {
     }
     return false;
   })();
-  const prepHtml = t ? `
+  const pair = S.prefillPair;
+  const current = t && pair?.ticket === tid && validPair(pair, o);
+  const prepHtml = t && o.origin === "scanner" && ["planned", "preparing"].includes(sub) ? `
     <details ${isNext ? "open" : ""}><summary>Príprava nohy ${i + 1} (len príprava, nie podanie)</summary>
       <form class="fin" data-form="prepare" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">
         <div class="field"><label for="prep-method-${esc(tid)}">Spôsob prípravy</label>
@@ -1339,20 +1370,20 @@ function ticketSectionHtml(l, i, t, o) {
         <div class="row"><button type="submit" class="btn" ${disAttr("prepare")} data-action="prepare" data-ticket="${esc(tid)}" data-op="${esc(o.id)}" ${sub === "planned" && (o.allowed_actions || []).includes("prepare") ? "" : "disabled"}>Pripraviť výber</button></div>
         <p class="hint">Pomocník nikdy nedostane prístup k účtu. Hosťovský riadok nie je prihlásený tiket; sumu v prihlásenom účte vyplníš sám.</p>
       </form>
-      <div class="row"><button type="button" class="btn" data-action="helper-open" data-ticket="${esc(tid)}" ${S.prefillPair && S.prefillPair.ticket === tid ? "" : "disabled"}>Otvoriť hosťovský výber pomocníkom (jednorazovo)</button></div>
+      <div class="row"><button type="button" class="btn" data-action="helper-open" data-ticket="${esc(tid)}" ${current && pair.prefill && !pair.used ? "" : "disabled"}>Otvoriť hosťovský výber pomocníkom (jednorazovo)</button></div>
       <form class="fin" data-form="prepared" data-ticket="${esc(tid)}" data-op="${esc(o.id)}" ${((o.allowed_actions || []).includes("prepared") && (t.submission === "preparing")) ? "" : "hidden"}>
         <div class="field"><label for="prep-odds-${esc(tid)}">Kurz, ktorý si videl na tikete</label>
           <input id="prep-odds-${esc(tid)}" type="text" inputmode="decimal" autocomplete="off" placeholder="napr. 2,20"></div>
         <div class="field"><label for="prep-id-${esc(tid)}">prepare_id z prípravy</label>
           <input id="prep-id-${esc(tid)}" type="text" autocomplete="off" maxlength="80" value="${esc(t.prepare_id || (S.prefillPair && S.prefillPair.ticket === tid ? S.prefillPair.prepare_id : ""))}"></div>
         <label class="check"><input type="checkbox" id="prep-checked-${esc(tid)}"> Výber som skontroloval: správny účet, udalosť, obdobie/čiara, voľba, kurz, mena, suma a tiket neobsahuje nič iné.</label>
-        <div class="row"><button type="submit" class="btn" ${disAttr("prepared")} data-action="prepared" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">Potvrdzujem kontrolu riadku</button></div>
+        <div class="row"><button type="submit" class="btn" ${current && pair.checked ? "" : "disabled"} data-action="prepared" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">Potvrdzujem kontrolu riadku</button></div>
       </form>
       <form class="fin" data-form="prepare_failed" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">
         <div class="field"><label for="pf-reason-${esc(tid)}">Prečo príprava zlyhala</label><input id="pf-reason-${esc(tid)}" type="text" required maxlength="300"></div>
         <div class="field"><label for="pf-id-${esc(tid)}">prepare_id</label><input id="pf-id-${esc(tid)}" type="text" autocomplete="off" maxlength="80" value="${esc(t.prepare_id || (S.prefillPair && S.prefillPair.ticket === tid ? S.prefillPair.prepare_id : ""))}"></div>
         <div class="row"><button type="submit" class="btn danger" ${disAttr("prepare_failed")} data-action="prepare-failed">Príprava zlyhala</button></div>
-      </form></details>` : `<p class="muted">Bez tiketu (bez rezervácie) príprava nie je možná.</p>`;
+      </form></details>` : "";
 
   const readyChecks = (o.tickets || []).filter((x) => (x.submission || x.state) === "prepared").map((x) => {
     const xa = acctOf(x.account);
@@ -1362,8 +1393,8 @@ function ticketSectionHtml(l, i, t, o) {
       <td><input type="checkbox" id="ready-id-${esc(x.id)}" aria-label="Identita skontrolovaná ${esc(x.id)}"></td></tr>`;
   }).join("");
 
-  const verdictVisible = t && ["intent_recorded", "attempted", "unknown"].includes(t.submission || t.state || "");
-  const showNotSubmittedStandalone = t && !verdictVisible && ((o.allowed_actions || []).includes("not_submitted") || (Number.isSafeInteger(t.hold_minor) && t.hold_minor > 0));
+  const verdictVisible = t && t.legacy_status !== "unreviewed" && ["intent_recorded", "attempted", "unknown"].includes(sub);
+  const showNotSubmittedStandalone = t && !verdictVisible && t.hold_minor > 0 && o.allowed_actions.includes("not_submitted");
   const verdictHtml = verdictVisible ? `
     <details open><summary>Verdikt po pokuse – zaznamenaj skutočnosť (nie „Hotovo“)</summary>
       <form class="fin" data-form="accept" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">
@@ -1408,6 +1439,7 @@ function ticketSectionHtml(l, i, t, o) {
 
   return `<section class="card" data-ticket-card="${esc(tid || i)}" aria-labelledby="tk-h-${i}">
     <h2 id="tk-h-${i}">Noha ${i + 1}: ${esc(legLabel(l, i))}</h2>
+    <p class="hint">${esc(receiptChecks[bookKeyOf(l.bookmaker)])} Storno nepotvrdené.</p>
     <dl class="kv">
       <dt>Plán</dt><dd>${t && plannedMinor != null ? fmtMinor(plannedMinor, cur, sc) : "—"} @ ${esc(t ? (t.planned_odds || "—") : "—")} ${t && t.account ? "· " + esc(acctLabel(t.account)) : ""}</dd>
       <dt>Skutočnosť</dt><dd>${t && t.accepted_minor != null ? fmtMinor(t.accepted_minor, cur, sc) + " @ " + esc(t.accepted_odds || "?") + " · " + esc(t.external_id || "") : "—"}</dd>
@@ -1425,7 +1457,7 @@ function ticketSectionHtml(l, i, t, o) {
         <p class="hint">Každý riadok musí mať kurz a čiastku presne podľa plánu a zakliknutú identitu. Samostatné potvrdenie v dialógu.</p>
       </form></details>` : ""}
     ${t && (t.submission || t.state) === "awaiting_manual" && isNext && (o.allowed_actions || []).includes("intent") ? intentFormHtml(t, o, cur, sc) : ""}
-    ${t && (t.submission || t.state) === "intent_recorded" ? `<p class="hint">Pokyn platí do ${t.intent_until_us ? fmtUs(t.intent_until_us) + " (" + countdown(t.intent_until_us) + ")" : "—"}. Teraz klikneš ty na stránke stávkovky; UI nič neodosiela.</p>
+    ${t && (t.submission || t.state) === "intent_recorded" ? `<p class="hint">Pokyn platí do ${t.intent_until_us ? fmtUs(t.intent_until_us) + " (" + deadline(t.intent_until_us) + ")" : "—"}. Obnovený záznam nie je výzva na kliknutie. Pri neistote skontroluj účet.</p>
       <form class="fin" data-form="submitted" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">
         ${datetimeField("sub-at-" + tid, "Skutočný čas tvojho kliku")}
         <div class="row"><button type="submit" class="btn" ${disAttr("submitted")} data-action="submitted" data-ticket="${esc(tid)}" data-op="${esc(o.id)}">Zaznamenať klik (submitted)</button></div>
@@ -1613,75 +1645,96 @@ function guardCorrectReplacement(kind, rep) {
   return "";
 }
 
-function recoverySimulatorHtml(cont) {
-  const acc = cont.accepted || [];
-  const rem = cont.remaining || [];
-  const rows = [
-    ...acc.map((x, i) => `<tr><td>${esc(x.ticket || x.id || ("prijatá " + (i + 1)))}</td>
-      <td><input id="sim-odds-acc-${i}" type="text" inputmode="decimal" value="${esc(x.accepted_odds || x.odds || "")}" aria-label="Kurz prijatého tiketu ${i + 1}"></td>
-      <td><input id="sim-stake-acc-${i}" type="text" inputmode="decimal" value="${x.accepted_minor != null ? String(x.accepted_minor / 100) : ""}" aria-label="Platná čiastka prijatého tiketu ${i + 1} (EUR orientačne)"></td></tr>`),
-    ...rem.map((x, i) => `<tr><td>${esc(x.ticket || x.id || ("zostávajúca " + (i + 1)))}</td>
-      <td><input id="sim-odds-rem-${i}" type="text" inputmode="decimal" value="${esc(x.odds || x.planned_odds || "")}" aria-label="Nový kurz zostávajúcej nohy ${i + 1}"></td>
-      <td><input id="sim-stake-rem-${i}" type="text" inputmode="decimal" value="${x.planned_minor != null ? String(x.planned_minor / 100) : ""}" aria-label="Čiastka zostávajúcej nohy ${i + 1} (EUR orientačne)"></td></tr>`),
-  ].join("");
-  return `<details><summary>Obnova po prvej nohe: §9 možnosti a simulácia (len výpočet, nezapisuje)</summary>
-    <div class="kv">
-      <div><b>1. Ponechať otvorené</b></div><div>Pokračovať podľa <span class="mono">continuation</span> po novom potvrdení; riziko = simulácia nižšie (min pri dokončení, rozsah pri nedokončení).</div>
-      <div><b>2. Preveriť storno</b></div><div>Storno <b>nikdy nevykonáva</b> BetTracker ani pomocník. Do dokladu o konečnom zrušenom stave na tej istej referencii riziko ostáva nezmenené. <b>Plná potvrdená vratka bez poplatku</b> by dala výsledok 0 pre túto nohu — bez dokladu sa nikdy nepočítaj.</div>
-      <div><b>3. Ponúkaný odkup (cash-out)</b></div><div>Len ak je ponuka reálna a doložená uzavretým tiketom + transakciou. Príklad: 43 € za tiket za 47,60 € → −4,60 € pred poplatkom. Zadaj odkup nižšie a simulácia ho vyčísli.</div>
-      <div><b>4. Simulovať zvyšok</b></div><div>Uprav kurzy/čiastky zostávajúcich nôh a spočítaj scenáre. Výpočet nič nezapisuje ani nepodáva; záväzné čísla dodá server cez <span class="mono">continuation</span>.</div>
-      <div><b>5. Zastaviť / neistota</b></div><div>Ak je výsledok pokusu nepoznám, ďalší krok = evidencia <b>unknown</b> (nie nový pokus). Ak nie je doklad, otvorí sa revízia; prijatie a jeho účinky ostávajú.</div>
-    </div>
-    <p class="hint">Pri mimoriadnom vyhodnotení (napr. zrušený zápas) znovu prepočítaj aj otvorené protistrany — simulácia ukazuje všetky nohy, nie len prvú.</p>
-    <table class="tbl"><tr><th>Noha</th><th>Kurz (upraviteľné)</th><th>Čiastka € (orientačne)</th></tr>${rows}</table>
-    <div class="row2">
-      <div class="field"><label for="sim-cashout">Ponúknutý odkup prijatého tiketu (€, nepovinné)</label><input id="sim-cashout" type="text" inputmode="decimal" placeholder="napr. 43,00"></div>
-      <div class="field"><label for="sim-cancel">Storno potvrdené dokladom: plná vratka bez poplatku (0 € pre prvú nohu)</label><select id="sim-cancel"><option value="0">nie / bez dokladu</option><option value="1">áno – doklad existuje</option></select></div>
-    </div>
-    <div class="field"><label for="sim-stop">Rozsah simulácie</label><select id="sim-stop"><option value="0">dokončiť zvyšok pri nových kurzoch</option><option value="1">len prijaté (nedokončiť)</option><option value="2">obe vetvy naraz</option></select></div>
-    <div class="row"><button type="button" class="btn" data-action="sim-run">Spočítaj scenáre</button>
-      <button type="button" class="btn" data-action="sim-example">Načítať príklad §8 (47,60 @ 2,20 + 52,36 @ 2,00)</button></div>
-    <div id="sim-out" aria-live="polite"></div>
-  </details>`;
+const receiptChecks = {
+  fortuna: "V časti Tikety skontroluj ID a konečný stav elektronického tiketu.",
+  nike: "Na správnom konte otvor detail podaného tiketu. Počkaj na konečný verdikt, nie stav čakania.",
+  tipos: "Porovnaj číslo a stav e-tiketu v hráčskom účte. Po zrušení over aj samostatný kredit.",
+  synottip: "Skontroluj históriu alebo potvrdenie podpory s číslom. Dostupné pravidlá storna si odporujú.",
+  stake: "Over kód prijatej transakcie, peňaženku, menu a jurisdikciu. Zásah poskytovateľa nie je tvojím právom storna.",
+  tipsport: "Over číslo prijatého slovenského internetového tiketu. Označený výber nie je prijatie."
+};
+function eur(n) { return fmtMinor(n, "EUR", 2); }
+function riskRows(cont) {
+  const s = cont.scenarios;
+  return [...cont.accepted.map(t => ["Prijaté · " + t.external_id, `${eur(t.accepted_minor)} @ ${esc(t.accepted_odds)}`]),
+    ...cont.remaining.map(t => ["Zostáva · " + t.native.bookmaker, `${eur(t.planned_minor)} @ ${esc(t.planned_odds)}`]),
+    ["Pri dokončení", `${eur(s.worst_minor)} až ${eur(s.best_minor)}`],
+    ["Ak nepokračuješ", `${eur(s.incomplete_worst_minor)} až ${eur(s.incomplete_best_minor)}`],
+    ["Minimum po jednostrannom void pri dokončení", eur(s.partial.void_worst_minor)]];
+}
+function exposureHtml(o) {
+  const e = o.exposure;
+  if (!e) return "";
+  const a = acctOf(o.tickets[0].account);
+  const fmt = n => fmtMinor(n, a?.currency, a?.scale);
+  const range = r => `${fmt(r.worst_minor)} až ${fmt(r.best_minor)}`;
+  const unknown = o.tickets.some(t => t.submission === "unknown");
+  return `<dt>Ak nepokračuješ</dt><dd><b>${e.unbounded ? esc(e.note) : range(e)}</b>
+    ${unknown ? `<p>Neznámy výsledok: skontroluj históriu alebo podporu. Nepodávaj znova. Držba ${fmt(e.hold_minor)}. Bez ďalšieho prijatia je minimum ${fmt(e.known_worst_minor)}.</p>` : ""}
+    <details><summary>Výsledky podľa výberu</summary>${e.scenarios.map(r => `<p>${esc(r.outcome)}: ${range(r)}</p>`).join("")}
+    Minimum pri jednostrannom void: ${fmt(e.void_worst_minor)}. Realizované: ${fmt(e.realized_minor)}.</details></dd>`;
+}
+function recoverySimulatorHtml(o) {
+  const accepted = o.tickets.filter(t => t.submission === "accepted" && t.open_minor > 0);
+  if (!accepted.length) return "";
+  const plan = o.plans.find(p => p.rev === o.approved_plan);
+  const rem = o.tickets.filter(t => t.submission !== "accepted");
+  const canSimulate = plan && rem.length && rem.every(t => ["awaiting_manual", "not_submitted", "rejected"].includes(t.submission)) &&
+    o.tickets.every(t => t.submission !== "accepted" || t.open_minor === t.accepted_minor);
+  return `<section class="card"><h2>Otvorená pozícia</h2>
+    <p>Pri neistote nepodávaj znova. Over u poskytovateľa stav tej istej referencie, čas, sumu, menu a aktuálne podmienky. Storno nie je potvrdený nárok. Riziko sa nemení, kým nemáš doklad. Plná pripísaná vratka bez poplatku dáva na danom tikete nulu.</p>
+    <details><summary>Simulovať odkup${canSimulate ? " a dokončenie" : ""} bez zápisu</summary>
+    ${accepted.map((t, i) => {
+      const a = acctOf(t.account);
+      return `<label>${esc(t.native.bookmaker)} · ${esc(t.external_id)} · otvorené ${fmtMinor(t.open_minor,a?.currency,a?.scale)} @ ${esc(t.accepted_odds)}.
+        Ponúknutý odkup otvorenej časti pred poplatkom (ak existuje)
+        <input id="sim-cashout${i || ""}" inputmode="decimal"></label>`;
+    }).join("")}
+    ${canSimulate ? `<p>Čo ak by sa zvyšné výbery prijali? Rozpočtový strop ${eur(plan.rules.cap_minor)}. Toto nie je pokyn ani nové overenie.</p>
+      ${rem.map((t,i) => `<p>${esc(t.native.bookmaker)} · ${esc(t.native.outcome)}</p>
+        <label>Kurz <input id="sim-odds-rem-${i}" maxlength="24" inputmode="decimal" value="${esc(t.planned_odds)}"></label>
+        <label>Vklad v EUR <input id="sim-stake-rem-${i}" inputmode="decimal" value="${t.planned_minor / 100}"></label>`).join("")}` : ""}
+    <button class="btn" type="button" data-action="sim-run">Spočítať scenáre</button>
+    <div id="sim-out" aria-live="polite"></div></details></section>`;
 }
 function runSimulator() {
-  const out = $("#sim-out"); if (!out) return;
-  const cont = (S.op && S.op.continuation) || {};
-  const accLegs = [];
-  (cont.accepted || []).forEach((x, i) => {
-    const odds = parseFloat(String($("#sim-odds-acc-" + i)?.value || "").replace(",", "."));
-    const stake = parseMinor(String($("#sim-stake-acc-" + i)?.value || ""), 2);
-    if (Number.isFinite(odds) && odds > 1 && stake != null && stake > 0) accLegs.push({ odds, stakeMinor: stake, accepted: true, label: "prijatá " + (i + 1) });
-  });
-  const remLegs = [];
-  (cont.remaining || []).forEach((x, i) => {
-    const odds = parseFloat(String($("#sim-odds-rem-" + i)?.value || "").replace(",", "."));
-    const stake = parseMinor(String($("#sim-stake-rem-" + i)?.value || ""), 2);
-    if (Number.isFinite(odds) && odds > 1 && stake != null && stake > 0) remLegs.push({ odds, stakeMinor: stake, accepted: false, label: "zostávajúca " + (i + 1) });
-  });
-  const mode = $("#sim-stop")?.value || "0";
-  const cashoutMinor = parseMinor(($("#sim-cashout")?.value || ""), 2);
-  const cancelConfirmed = $("#sim-cancel")?.value === "1";
-  if (!accLegs.length && !remLegs.length) { out.innerHTML = `<p class="warn">Zadaj platné kurzy a čiastky.</p>`; return; }
-  const fmt = (m) => fmtMinor(m, "EUR", 2);
-  const scenario = (legs, title) => {
-    if (!legs.length) return "";
-    const total = legs.reduce((s2, l) => s2 + l.stakeMinor, 0);
-    // 2-cestný model: práve jedna noha vyhráva (štandard pre tento príklad); zvyšné kombinácie len hrubý rozsah
-    const oneWinner = legs.map((l) => Math.floor(l.stakeMinor * l.odds) - total);
-    const min = Math.min(...oneWinner), max = Math.max(...oneWinner);
-    return `<li><b>${esc(title)}</b>: celkový vklad ${fmt(total)}, výsledok pri výhre jednej nohy <b class="mono">${fmt(min)} … ${fmt(max)}</b>
-      <ul>${oneWinner.map((pv, i) => `<li>${esc(legs[i].label)} vyhrá: <span class="mono">${fmt(pv)}</span></li>`).join("")}</ul></li>`;
-  };
-  const accStake = accLegs.reduce((s2, l) => s2 + l.stakeMinor, 0);
-  let html = `<ul>`;
-  if (mode === "0" || mode === "2") html += scenario([...accLegs, ...remLegs], "Dokončenie pri nových kurzoch");
-  if (mode === "1" || mode === "2") html += scenario(accLegs, "Nedokončiť — len prijaté");
-  if (cashoutMinor != null) html += `<li><b>Ponúkaný odkup</b>: ${fmt(cashoutMinor - accStake)} pred poplatkom (odkup − prijaté stake ${fmt(accStake)}), ak zvyšok nepodáš a odkup je doložený.</li>`;
-  if (cancelConfirmed) html += `<li><b>Storno s dokladom</b>: plná vratka bez poplatku → výsledok prvej nohy 0 €. Bez dokladu sa storno do výpočtu nezapočítava.</li>`;
-  else html += `<li><b>Storno bez dokladu</b>: riziko sa nemení (0 € sa nezapočítava).</li>`;
-  html += `</ul><p class="hint">Len orientačný výpočet na obrazovke — nič sa nezapisuje ani nepodáva. Záväzné čísla dodá server v continuation; storno/kash-out bez dokladu sú len otázka na poskytovateľa.</p>`;
-  out.innerHTML = html;
+  const o = S.op, e = o.exposure, out = $("#sim-out");
+  const first = acctOf(o.tickets[0].account);
+  const lines = [`Ak nepokračuješ: ${e.unbounded ? esc(e.note) : [e.worst_minor, e.best_minor].map(n => fmtMinor(n, first?.currency, first?.scale)).join(" až ")}.`];
+  const simulateLegs = !!$("#sim-odds-rem-0");
+  let i = 0, j = 0, total = 0;
+  const payouts = [];
+  for (const t of o.tickets) {
+    let stake = t.accepted_minor, odds = t.accepted_odds;
+    if (t.submission === "accepted") {
+      if (!t.open_minor) continue;
+      const raw = $("#sim-cashout" + (i++ || "")).value.trim();
+      if (raw) {
+        const a = acctOf(t.account), offer = parseMinor(raw, a?.scale ?? 2);
+        if (offer == null) { out.textContent = "Neplatná suma odkupu."; return; }
+        lines.push(`Odkup ${esc(t.external_id)} pred poplatkom: ${fmtMinor(offer - t.open_minor, a?.currency, a?.scale)}. Ostatné tikety ostávajú otvorené.`);
+      }
+    } else {
+      if (!simulateLegs) continue;
+      odds = canonOdds($("#sim-odds-rem-" + j).value);
+      stake = parseMinor($("#sim-stake-rem-" + j++).value, 2);
+    }
+    if (!simulateLegs) continue;
+    if (!odds || !stake) { out.textContent = "Zadaj kurz nad 1 a kladný vklad s najviac dvoma desatinnými miestami."; return; }
+    const [whole, frac = ""] = odds.split(".");
+    const gross = BigInt(stake) * BigInt(whole + frac) / (10n ** BigInt(frac.length));
+    total += stake;
+    if (gross > SAFE_MAX || !Number.isSafeInteger(total)) { out.textContent = "Suma je príliš vysoká."; return; }
+    payouts.push(Number(gross));
+  }
+  if (payouts.length) {
+    const plan = o.plans.find(p => p.rev === o.approved_plan);
+    const min = Math.min(...payouts) - total;
+    const blocked = total > plan.rules.cap_minor || min < 1 || BigInt(min) * 10000n < BigInt(total) * BigInt(plan.rules.threshold_bp);
+    lines.push(`Pri dokončení: vklad ${eur(total)}, výsledok ${eur(min)} až ${eur(Math.max(...payouts) - total)}. ` +
+      (blocked ? "Nezodpovedá stropu alebo prahu – neprípustné." : "Ostatné limity a aktuálne kurzy neboli overené."));
+  }
+  out.innerHTML = lines.map(x => `<p>${x}</p>`).join("");
 }
 
 function bindOperationForms(o) {
@@ -1764,34 +1817,30 @@ async function onTicketForm(e) {
     const method = document.getElementById("prep-method-" + tid).value;
     const r = await sendCommand("prepare", { op: oid, ticket: tid, method }, {
       title: "Pripraviť výber", summaryRows: [["Tiket", esc(tid)], ["Metóda", method === "guest" ? "hosťovský riadok" : "ručne bez CDP"]], accounts: t?.account ? [t.account] : [] });
-    if (r) {
-      const prefill = (r.detail && r.detail.prefill) || null;
-      if (prefill && prefill.key && Array.isArray(prefill.legs)) {
-        S.prefillPair = { ticket: tid, prepare_id: r.request_id, prefill };
-        const pidEl = document.getElementById("prep-id-" + tid); if (pidEl) pidEl.value = r.request_id;
-        const pfEl = document.getElementById("pf-id-" + tid); if (pfEl) pfEl.value = r.request_id;
-        banner("Príprava je vystavená. Hosťovský výber otvorí až tvoje samostatné tlačidlo nižšie.", "ok");
-      }
+    if (r && !r.duplicate) {
+      S.prefillPair = {ticket: tid, prepare_id: r.request_id, version: r.versions.op,
+        prefill: r.detail.prefill, checked: method === "manual", used: false};
       await afterOpCommand(oid);
-      // po re-renderi obnov pair tlačidlo
-      if (S.prefillPair) { const b = document.querySelector(`[data-action="helper-open"][data-ticket="${CSS.escape(tid)}"]`); if (b) b.disabled = false; }
+      if (method === "guest") banner("Otvor hosťovský výber a skontroluj riadok.", "ok");
     }
   } else if (kind === "prepared") {
     const odds = canonOdds(txt("prep-odds-" + tid));
     if (!odds) return banner("Zadaj kurz z tiketu ako desatinný reťazec (napr. 2,20).", "bad");
     if (!document.getElementById("prep-checked-" + tid).checked) return banner("Zaklikni kontrolu riadku.", "bad");
     const pid = txt("prep-id-" + tid) || (t && t.prepare_id) || (S.prefillPair && S.prefillPair.ticket === tid ? S.prefillPair.prepare_id : "");
-    if (!pid) return banner("Chýba prepare_id.", "bad");
+    const pair = S.prefillPair;
+    if (!pid || !pair?.checked || pair.ticket !== tid || pid !== pair.prepare_id || !validPair(pair, S.op))
+      return banner("Príprava nie je potvrdená alebo už neplatí. Nepokračuj.", "bad");
     const r = await sendCommand("prepared", { op: oid, ticket: tid, prepare_id: pid, observed_odds: odds, selection_checked: true }, {
       title: "Potvrdiť kontrolu riadku", summaryRows: [["Tiket", esc(tid)], ["Kurz na tikete", esc(odds)], ["Kontrola", "účet, udalosť, čiara, voľba, kurz, mena, suma; tiket bez iného obsahu"]], accounts: t?.account ? [t.account] : [] });
-    if (r) { S.prefillUsed.add(tid + "|" + pid); await afterOpCommand(oid); }
+    if (r) { S.prefillPair = null; await afterOpCommand(oid); }
   } else if (kind === "prepare_failed") {
     const pid = txt("pf-id-" + tid) || (t && t.prepare_id) || (S.prefillPair && S.prefillPair.ticket === tid ? S.prefillPair.prepare_id : "");
     const reason = txt("pf-reason-" + tid);
     if (!pid || !reason) return banner("Zadaj prepare_id a dôvod.", "bad");
     const r = await sendCommand("prepare_failed", { op: oid, ticket: tid, prepare_id: pid, reason }, {
       title: "Príprava zlyhala", summaryRows: [["Tiket", esc(tid)], ["Dôvod", esc(reason)]] });
-    if (r) await afterOpCommand(oid);
+    if (r) { S.prefillPair = null; await afterOpCommand(oid); }
   } else if (kind === "intent") {
     const declared_minor = money("int-minor-" + tid);
     const declared_odds = canonOdds(txt("int-odds-" + tid));
@@ -1809,20 +1858,22 @@ async function onTicketForm(e) {
     const intentUntilUs = (S.op && S.op.continuation && Number.isSafeInteger(S.op.continuation.until_us)) ? S.op.continuation.until_us
       : (t && Number.isSafeInteger(t.deadline_us) ? t.deadline_us : null);
     const r = await sendCommand("intent", data, {
-      title: "Idem podať ručne (intent)", summaryRows: [["Tiket", esc(tid)], ["Čiastka", fmtMinor(declared_minor, cur, sc)], ["Kurz", esc(declared_odds)],
-        ...(data.continuation_hash ? [["continuation_hash", esc(data.continuation_hash)]] : [])], accounts: t?.account ? [t.account] : [], untilUs: intentUntilUs });
+      title: afterFirst ? "Súhlasím s novým rizikom – idem podať ručne" : "Idem podať ručne", summaryRows: [["Tiket", esc(tid)], ["Čiastka", fmtMinor(declared_minor, cur, sc)], ["Kurz", esc(declared_odds)],
+        ...(data.continuation_hash ? riskRows(S.op.continuation) : [])], accounts: t?.account ? [t.account] : [], untilUs: intentUntilUs });
     if (r && !r.duplicate) {
       try {
-        const fresh = await fetchOperation(oid);
-        const ft = (fresh.tickets || []).find((x) => String(x.id) === String(tid));
-        const untilOk = ft && Number.isSafeInteger(ft.intent_until_us) && ft.intent_until_us > Date.now() * 1000;
-        if (ft && (ft.submission || ft.state) === "intent_recorded" && untilOk) {
-          await afterOpCommand(oid);
-          banner("Intent je zapísaný (potvrdená pôvodná odpoveď, aktuálny stav intent_recorded do " + fmtUs(ft.intent_until_us) + "). Teraz ty klikneš na stránke stávkovky — len do zobrazeného času. UI nič neodosiela.", "ok");
-        } else {
-          await afterOpCommand(oid);
-          banner("Pokyn už neplatí. Neklikaj podľa starého pokynu. Skontroluj stav operácie.", "bad");
-        }
+        const fresh = await loadOperation(oid);
+        if (S.view !== "operation" || S.opId !== oid) return;
+        renderOperationDetail();
+        if (document.hidden) return;
+        const ft = fresh.tickets.find(x => x.id === tid);
+        if (fresh.version === r.versions.op && !fresh.revoked && ft?.submission === "intent_recorded" &&
+            ft.intent_until_us === r.detail.until_us && ft.intent_until_us > Date.now() * 1000) {
+          banner("Intent je zapísaný. Len tento tiket: " + acctLabel(ft.account) + ", " +
+            fmtMinor(ft.planned_minor, cur, sc) + " @ " + ft.planned_odds + ". Platnosť do " +
+            fmtUs(ft.intent_until_us) + ". BetTracker nič nepodáva. Klik neopakuj.", "ok");
+          $("#banner").dataset.intent = String(ft.intent_until_us);
+        } else banner("Pokyn už neplatí. Skontroluj stav operácie.", "bad");
       } catch { banner("Stav pokynu sa nepodarilo overiť. Neklikaj podľa starého pokynu. Skontroluj stav operácie.", "bad"); }
     }
   } else if (kind === "submitted") {
@@ -2055,9 +2106,9 @@ function bindExternalForm(opts = {}) {
     const sc = a.scale ?? 2;
     const submission = $("#ext-sub").value;
     const bookKey = $("#ext-book").value; if (!bookKey) return banner("Vyber stávkovku.", "bad");
-    const book = bookLabel(bookKey); // native.bookmaker = zobrazované meno (exact na tiketoch)
+    if (a.book !== bookKey) return banner("Stávkovka sa nezhoduje s kontom.", "bad");
     const hasNative = ["ext-fid", "ext-mid", "ext-sid"].some((id) => document.getElementById(id).value.trim());
-    const native = { bookmaker: book, outcome: $("#ext-outcome").value.trim(), description: $("#ext-desc").value.trim() };
+    const native = { bookmaker: bookKey, outcome: $("#ext-outcome").value.trim(), description: $("#ext-desc").value.trim() };
     const putNative = (key, id) => { const v = document.getElementById(id)?.value.trim(); if (v) native[key] = v; };
     putNative("source", "ext-source"); putNative("fixture", "ext-fid"); putNative("market_id", "ext-mid");
     putNative("selection_id", "ext-sid"); putNative("trace", "ext-trace"); putNative("market_name", "ext-mname");
@@ -2142,7 +2193,7 @@ async function renderTickets(more = false) {
       <td>${t.op ? `<a href="#" data-open-op="${esc(t.op)}">operácia</a>` : "—"}</td></tr>`;
   }).join("");
   const allTicketItems = S.ticketItems || items;
-  const legacyTickets = allTicketItems.filter((t) => t.legacy_status === "unreviewed" || t.legacy_status != null);
+  const legacyTickets = allTicketItems.filter((t) => t.legacy_status === "unreviewed");
   viewEl().innerHTML = `
   <section class="card"><h2>Tikety</h2>
     <form class="filters" id="ticket-filters">
@@ -2165,7 +2216,7 @@ async function renderTickets(more = false) {
     <section id="external-slot" hidden><h3>Externý tiket</h3><div id="external-form-slot"></div></section>
   </section>
   <section class="card" id="ticket-detail-slot"><h2>Detail tiketu</h2><p class="muted">Klikni na riadok.</p></section>
-  ${legacyTickets.length ? `<section class="card"><h2>Legacy tikety (§15 migrácia)</h2><div id="legacy-slot"></div></section>` : ""}`;
+  ${legacyTickets.length ? `<section class="card"><h2>Tikety na overenie po migrácii</h2><div id="legacy-slot"></div></section>` : ""}`;
   $("#ticket-filters").addEventListener("submit", (e) => { e.preventDefault(); renderTickets(); });
   if (legacyTickets.length) renderLegacyForms(legacyTickets);
 }
@@ -2173,7 +2224,7 @@ async function renderTickets(more = false) {
 function renderLegacyForms(legacyTickets) {
   const slot = $("#legacy-slot"); if (!slot) return;
   slot.innerHTML = legacyTickets.map((t) => `
-    <details><summary>Tiket ${esc(t.id)} — potvrdiť alebo vylúčiť</summary>
+    <details><summary>${esc(acctLabel(t.account))} · tiket ${esc(t.id)} — potvrdiť alebo vylúčiť</summary>
       <form class="fin" data-form="legacy_confirm" data-ticket="${esc(t.id)}">
         <h3>Potvrdiť skutočnosť (legacy_confirm)</h3>
         <div class="field"><label for="lg-ext-${esc(t.id)}">Externé ID</label><input id="lg-ext-${esc(t.id)}" type="text" maxlength="120"></div>
@@ -2208,7 +2259,7 @@ function renderLegacyForms(legacyTickets) {
       const tid = addC.dataset.ticket; const box = slot.querySelector(`[data-lg-credits="${CSS.escape(tid)}"]`);
       const idx = box.querySelectorAll("[data-lgc-cost]").length;
       box.insertAdjacentHTML("beforeend", `<div class="row2">
-        <div class="field"><label>Index rozhodnutia pre platbu ${idx + 1}</label><input data-lgc-dec="${idx}" type="number" min="0" step="1" value="0"></div>
+        <div class="field"><label>Číslo rozhodnutia pre platbu ${idx + 1}<input data-lgc-dec="${idx}" type="number" min="1" step="1" required value="1"></label></div>
         <div class="field"><label>K platby ${idx + 1}</label><input data-lgc-cost="${idx}" type="text" inputmode="decimal"></div></div>
         <div class="row2">
         <div class="field"><label>Hrubá suma P ${idx + 1}</label><input data-lgc-gross="${idx}" type="text" inputmode="decimal"></div>
@@ -2245,28 +2296,16 @@ function renderLegacyForms(legacyTickets) {
       const f2 = inp.closest("[data-form='legacy_confirm']");
       if (!f2 || f2.dataset.ticket !== tid) return;
       const idx = inp.dataset.lgcCost;
-      credits.push({ decision_index: Number(form.querySelector(`[data-lgc-dec="${idx}"]`).value || 0),
+      credits.push({ decision_index: Number(form.querySelector(`[data-lgc-dec="${idx}"]`).value) - 1,
         cost_minor: parseMinor(inp.value || "", sc), gross_minor: parseMinor(form.querySelector(`[data-lgc-gross="${idx}"]`).value || "", sc),
         fee_minor: parseMinor(form.querySelector(`[data-lgc-fee="${idx}"]`).value || "", sc) ?? 0,
         credited_us: dt("lgc-at-" + tid + "-" + idx), evidence: readEvidence("lgc-ev-" + tid + "-" + idx) });
     });
-    // op,ticket sa vo vnútorných objektoch nikdy neposielajú (strip na serveri aj tu)
-    let legacyExp = null;
-    try {
-      let tv = null, ov = null;
-      const d2 = await apiGet("/tickets", { query: { id: tid } });
-      const tt = (d2.items || [])[0] || d2.ticket;
-      if (tt && Number.isSafeInteger(tt.version)) tv = tt.version;
-      const opId2 = (tt && tt.op) || t?.op;
-      if (opId2) { const d3 = await apiGet("/operations", { query: { id: opId2 } }); const oo = (d3.items || [])[0]; if (oo && Number.isSafeInteger(oo.version)) ov = oo.version; }
-      legacyExp = {};
-      if (ov != null) legacyExp.op = ov;
-      if (tv != null) legacyExp.ticket = tv;
-      if (!Object.keys(legacyExp).length) legacyExp = null;
-    } catch { /* ponechaj expectedFor */ }
     const r = await sendCommand("legacy_confirm", { ticket: tid, accept, decisions, credits }, {
-      title: "Potvrdiť legacy tiket", summaryRows: [["Tiket", esc(tid)], ["Prijatie", ext ? esc(ext) : "—"], ["Rozhodnutia", String(decisions.length)], ["Platby", String(credits.length)], ["Doklad", evSummary(evd)]],
-      accounts: t?.account ? [t.account] : [], expectedOverride: legacyExp });
+      title: "Potvrdiť pôvodný tiket", summaryRows: [["Tiket", esc(tid)], ["Prijatie", esc(ext)],
+        ["Vklad a kurz", `${fmtMinor(minor, a.currency, sc)} @ ${esc(odds)}`],
+        ["Rozhodnutia a platby", `<pre class="codebox">${esc(JSON.stringify({decisions, credits}, null, 1))}</pre>`], ["Doklad", evSummary(evd)]],
+      accounts: [t.account], expectedOverride: {op: t.op_version, ticket: t.version} });
     if (r) await renderTickets();
   }));
   slot.querySelectorAll("[data-form='legacy_exclude']").forEach((form) => form.addEventListener("submit", async (e) => {
@@ -2274,24 +2313,10 @@ function renderLegacyForms(legacyTickets) {
     const tid = form.dataset.ticket;
     const reason = document.getElementById("lx-reason-" + tid).value.trim();
     const evd = readEvidence("lx-ev-" + tid);
-    let legacyExp2 = null;
-    let tRow = legacyTickets.find((x) => String(x.id) === String(tid));
-    try {
-      let tv = null, ov = null;
-      const d2 = await apiGet("/tickets", { query: { id: tid } });
-      const tt = (d2.items || [])[0] || d2.ticket;
-      if (tt) tRow = tt;
-      if (tt && Number.isSafeInteger(tt.version)) tv = tt.version;
-      const opId2 = (tt && tt.op) || tRow?.op;
-      if (opId2) { const d3 = await apiGet("/operations", { query: { id: opId2 } }); const oo = (d3.items || [])[0]; if (oo && Number.isSafeInteger(oo.version)) ov = oo.version; }
-      legacyExp2 = {};
-      if (ov != null) legacyExp2.op = ov;
-      if (tv != null) legacyExp2.ticket = tv;
-      if (!Object.keys(legacyExp2).length) legacyExp2 = null;
-    } catch { /* ponechaj expectedFor */ }
+    const tRow = legacyTickets.find((t) => t.id === tid);
     const r = await sendCommand("legacy_exclude", { ticket: tid, reason, evidence: evd }, {
       title: "Vylúčiť legacy tiket", summaryRows: [["Tiket", esc(tid)], ["Dôvod", esc(reason)], ["Doklad", evSummary(evd)]],
-      accounts: tRow?.account ? [tRow.account] : [], expectedOverride: legacyExp2 });
+      accounts: [tRow.account], expectedOverride: {op: tRow.op_version, ticket: tRow.version} });
     if (r) await renderTickets();
   }));
 }
@@ -2370,9 +2395,7 @@ async function showTicketDetail(tid) {
 /* ---------- výkazy ---------- */
 async function renderReport() {
   const saved = S.reportQuery || {};
-  const today = new Date();
-  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const firstOfMonth = iso(new Date(today.getFullYear(), today.getMonth(), 1));
+  const firstOfMonth = localInputValue().slice(0, 7) + "-01";
   const period = saved.period || "month";
   const from = saved.from || firstOfMonth;
   const q = { period, from: saved.from || from };
@@ -2420,15 +2443,17 @@ async function renderReport() {
   };
   const bucketCard = (b) => {
     const totals = bucketTotals(b);
-    const accts = (b.accounts || []).map((a) => `<tr><td>${esc(acctLabel(a.account))}</td>
-      <td class="num mono">${esc(a.currency || "")}</td><td class="num mono">${a.cash != null ? fmtMinor(a.cash, a.currency, a.scale) : "—"}</td>
-      <td class="num mono">${a.capital != null ? fmtMinor(a.capital, a.currency, a.scale) : "—"}</td>
-      <td class="num mono">${a.gross_turnover ?? a.turnover != null ? fmtMinor(a.gross_turnover ?? a.turnover, a.currency, a.scale) : "—"}</td>
-      <td class="num mono">${a.net_turnover != null ? fmtMinor(a.net_turnover, a.currency, a.scale) : "—"}</td>
-      <td class="num mono">${a.settled_cost != null ? fmtMinor(a.settled_cost, a.currency, a.scale) : "—"}</td>
-      <td class="num mono">${a.pnl != null ? fmtMinor(a.pnl, a.currency, a.scale) : "—"}</td>
-      <td class="num mono">${pct(a.roi)}</td>
-      <td><button type="button" class="btn" data-action="report-drill" data-basis="accepted" data-from="${esc(b.from)}" data-to="${esc(b.to)}" data-account="${esc(a.account || "")}" data-currency="${esc(a.currency || "")}" data-period="${esc(period)}">Príspevky tiketov</button></td></tr>`).join("")
+    const accts = b.accounts.map(a => {
+      const money = n => fmtMinor(n, a.currency, a.scale);
+      const drill = (basis, n) => `<button type="button" class="btn" data-action="report-drill" data-basis="${basis}" data-from="${esc(b.from)}" data-to="${esc(b.to)}" data-account="${esc(a.account)}">${money(n)}</button>`;
+      return `<tr><td>${esc(acctLabel(a.account))}</td><td>${esc(a.currency)}</td>
+        <td class="num">${money(a.cash)}</td><td class="num">${money(a.capital)}</td>
+        <td class="num">${drill("accepted", a.gross_turnover)}</td><td class="num">${money(a.net_turnover)}</td>
+        <td class="num">${drill("credited", a.settled_cost)}</td><td class="num">${drill("credited", a.pnl)}</td>
+        <td class="num">${pct(a.roi)}</td><td>Čisté vklady a úpravy: ${money(a.net_deposits_minor)}</td></tr>
+        <tr><td colspan="10">Priemer ${money(a.avg_stake_minor)} · poplatky ${money(a.fees_minor)} · odmietnuté ${a.rejected} (${money(a.rejected_volume_minor)}) · neznáme ${a.unknown_count} (${money(a.unknown_volume_minor)})<br>
+        Vratky ${a.refunds_count} (${money(a.refunds_cost_minor)}) · storná ${a.cancelled_count} (${money(a.cancelled_cost_minor)}) · void ${a.voids_count} (${money(a.voids_cost_minor)}) · odkupy ${a.cashouts_count} (${money(a.cashout_gross_minor)})</td></tr>`;
+    }).join("");
     return `<section class="card"><h3>${esc(b.from)} → ${esc(b.to)}</h3>
       <table class="tbl"><tr><th>Mena</th><th class="num">Hotovosť</th><th class="num">Kapitál</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Vyrovnaná istina</th><th class="num">P/L</th><th class="num">ROI</th><th class="num">Prijaté</th><th class="num">Odmietnuté</th></tr>${totals || '<tr><td colspan="10">—</td></tr>'}</table>
       ${accts ? `<details><summary>Kontá v tomto období</summary><table class="tbl"><tr><th>Konto</th><th>Mena</th><th class="num">Hotovosť</th><th class="num">Kapitál</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Vyrovnaná istina</th><th class="num">P/L</th><th class="num">ROI</th><th></th></tr>${accts}</table></details>` : ""}
@@ -2464,24 +2489,25 @@ async function reportDrilldown(btn) {
   const card = btn.closest("section.card");
   const slot = card && card.querySelector("[data-drill-slot]");
   if (!slot) return;
-  const basis = btn.dataset.basis || "accepted";
-  const asOf = S.report && Number.isSafeInteger(S.report.as_of_seq) ? S.report.as_of_seq : null;
-  const q = { from: btn.dataset.from, to: btn.dataset.to, limit: 100, basis };
-  if (asOf != null) q.as_of_seq = asOf;
-  if (btn.dataset.account) q.account = btn.dataset.account;
-  // rovnaký účtovný základ: presný interval + basis + pin as_of_seq výkazu
+  const {basis, account, from, to} = btn.dataset;
+  const pin = S.report.as_of_seq;
+  const a = acctOf(account);
+  const money = n => fmtMinor(n, a.currency, a.scale);
+  const q = {from, to, account, basis, limit: 100, as_of_seq: pin};
+  const request = uuidv4();
+  slot.dataset.request = request;
   try {
-    const d = await apiGet("/tickets", { query: q });
-    const items = d.items || [];
-    const a = acctOf(btn.dataset.account);
-    const cur = btn.dataset.currency || (a && a.currency);
-    const sc = a ? a.scale : 2;
-    const rows = items.map((t) => `<tr><td class="mono">${esc(t.id)}</td><td>${esc(t.submission || "")} / ${esc(t.result || "")}</td>
-      <td class="num mono">${t.accepted_minor != null ? fmtMinor(t.accepted_minor, cur, sc) : "—"}</td>
-      <td class="num mono">${t.pnl != null ? fmtMinor(t.pnl, cur, sc) : "—"}</td>
-      <td><a href="#" data-open-ticket="${esc(t.id)}">detail</a></td></tr>`).join("");
-    slot.innerHTML = `<h3>Príspevky tiketov (${esc(btn.dataset.from)} → ${esc(btn.dataset.to)}) · základ ${esc(basis)}${asOf != null ? ` · k seq ${esc(asOf)}` : ""}</h3>
-      ${rows ? `<table class="tbl"><tr><th>Tiket</th><th>Stav</th><th class="num">Prijaté</th><th class="num">P/L</th><th></th></tr>${rows}</table>` : `<p class="muted">Žiadne tikety v tomto základe.</p>`}`;
+    const rows = [];
+    do {
+      const d = await apiGet("/tickets", {query: q});
+      if (slot.dataset.request !== request || !slot.isConnected || S.report?.as_of_seq !== pin) return;
+      for (const t of d.items) rows.push(`<tr><td><a href="#" data-open-ticket="${esc(t.id)}">${esc(t.id)}</a></td>
+        <td>${esc(t.submission)} / ${esc(t.result)}</td>
+        ${basis === "accepted" ? `<td>${money(t.period_turnover_minor)}</td>` : `<td>${money(t.period_settled_minor)}</td><td>${money(t.period_pnl_minor)}</td>`}</tr>`);
+      q.cursor = d.next_cursor;
+    } while (q.cursor);
+    slot.innerHTML = `<h3>${esc(acctLabel(account))}: ${esc(from)} → ${esc(to)} · k seq ${pin}</h3>
+      ${rows.length ? `<table class="tbl"><tr><th>Tiket</th><th>Stav</th>${basis === "accepted" ? "<th>Prijaté</th>" : "<th>Istina</th><th>P/L</th>"}</tr>${rows.join("")}</table>` : `<p class="muted">Žiadne tikety v tomto období.</p>`}`;
   } catch (e) { slot.innerHTML = `<p class="err">Detail sa nenačítal: ${esc(e.message)}</p>`; }
 }
 
@@ -2536,47 +2562,35 @@ async function renderAudit(prefill = {}) {
 }
 
 /* ---------- pomocník: jedno volanie na explicitné kliknutie ---------- */
-let _helperInFlight = false;
+function validPair(pair, op) {
+  const t = op?.tickets.find(x => x.id === pair.ticket);
+  return S.key && S.prefillPair === pair && S.opId === op?.id && !op.revoked &&
+    op.version === pair.version && t?.submission === "preparing" && t.prepare_id === pair.prepare_id &&
+    t.deadline_us > Date.now() * 1000 && op.allowed_actions.includes("prepared");
+}
 async function helperOpen(ticketId) {
-  if (_helperInFlight) return banner("Pomocník sa už volá — počkaj na výsledok.", "bad");
   const pair = S.prefillPair;
-  if (!pair || pair.ticket !== ticketId) return banner("Najprv vystav prípravu tlačidlom „Pripraviť výber“.", "bad");
-  const pairKey = ticketId + "|" + pair.prepare_id;
-  if (S.prefillUsed.has(pairKey)) return banner("Toto prepare_id už bolo použité. Vystav novú prípravu.", "bad");
-  _helperInFlight = true;
+  if (!pair?.prefill || pair.ticket !== ticketId || pair.used || !validPair(pair, S.op)) return;
+  pair.used = true;
+  const button = $(`[data-action="helper-open"][data-ticket="${CSS.escape(ticketId)}"]`);
+  if (button) button.disabled = true;
+  const failed = reason => {
+    if (S.key && pair === S.prefillPair) banner(reason + " Nepokračuj. Skontroluj stav a zaznamenaj zlyhanie prípravy.", "bad");
+  };
   try {
-    const cur = await apiGet("/operations", { query: { id: S.opId } });
-    const item = (cur.items || [])[0];
-    const t = item && (item.tickets || []).find((x) => String(x.id) === String(ticketId));
-    // prepare_id žije len v prefill páre tohto okna; server po spotrebe ID vracia preparing->prepared/failed.
-    // Neskorá odpoveď z inej karty/reloadu nikdy neotvorí okno: vyžadujeme aktuálny stav preparing.
-    if (!t || !["preparing"].includes(t.submission || "") || String(t.prepare_id || "") !== String(pair.prepare_id || "")) { _helperInFlight = false; return banner("Stav tiketu už nie je „preparing“ s týmto prepare_id – pomocníka neotvárame. Vystav novú prípravu, ak treba.", "bad"); }
-  } catch (e) { _helperInFlight = false; if (e.status === 401 || e.status === 403) return; return banner("Aktuálny stav sa nepodarilo overiť – pomocníka neotvárame.", "bad"); }
-  // Lock/recheck PO await: neskorá odpoveď po zamknutí nikdy neotvorí pomocníka.
-  if (!S.key || S.prefillPair !== pair || S.prefillUsed.has(pairKey)) { _helperInFlight = false; return; }
-  const prefill = pair.prefill;
-  const until = Number(prefill.until);
-  if (Number.isFinite(until) && until <= Date.now() / 1000) { _helperInFlight = false; return banner("Platnosť prípravy vypršala. Vystav novú prípravu.", "bad"); }
-  // Spotreba sa nastaví PRED volaním: každé zlyhanie (sieť, non-200, added!==true) prepare_id navždy spotrebuje.
-  S.prefillUsed.add(pairKey);
-  const hctl = new AbortController();
-  const htimer = setTimeout(() => hctl.abort(), 60000);
-  try {
+    if (!validPair(pair, await fetchOperation(S.opId))) return failed("Príprava už neplatí.");
+    const left = Math.floor(pair.prefill.until * 1000 - Date.now());
+    if (!(left > 0)) return failed("Platnosť prípravy vypršala.");
     const r = await fetch(HELPER, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(prefill),
-      credentials: "omit", redirect: "error", cache: "no-store", signal: hctl.signal });
-    let data = null; try { data = await r.json(); } catch { /* */ }
-    if (r.status === 200 && data && data.added === true) {
-      banner("Pomocník pridal výber na hosťovský tiket. Teraz ho skontroluj a potvrď riadok vyššie.", "ok");
-    } else {
-      banner("Pomocník výber nepridal (" + ((data && data.message) || ("HTTP " + r.status)) + "). Toto prepare_id je spotrebované — vystav novú prípravu.", "bad");
-    }
-  } catch {
-    banner("Pomocník neodpovedal (alebo uplynul 60s limit). Toto prepare_id je spotrebované a nesmie sa použiť znova — vystav novú prípravu, keď bude pomocník dostupný.", "bad");
-  } finally { clearTimeout(htimer); _helperInFlight = false; }
-  S.prefillPair = null;
-  const hb = document.querySelector('[data-action="helper-open"][data-ticket="' + CSS.escape(ticketId) + '"]');
-  if (hb) hb.disabled = true;
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pair.prefill),
+      credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(Math.min(left, 60000)) });
+    if (r.status !== 200 || (await r.json()).added !== true) return failed(`Pomocník nepotvrdil výber (HTTP ${r.status}).`);
+    if (!validPair(pair, await fetchOperation(S.opId))) return failed("Stav sa zmenil alebo dôkaz vypršal.");
+    pair.checked = true;
+    const confirm = $(`[data-action="prepared"][data-ticket="${CSS.escape(ticketId)}"]`);
+    if (confirm) confirm.disabled = false;
+    banner("Výber je na hosťovskom tikete. Pred potvrdením skontroluj riadok.", "ok");
+  } catch { failed("Odpoveď chýba alebo sa nedá overiť."); }
 }
 
 /* ---------- navigácia a globálne akcie ---------- */
@@ -2599,7 +2613,7 @@ document.addEventListener("click", async (e) => {
   const openTk = e.target.closest("a[data-open-ticket], tr[data-open-ticket]");
   if (openTk) {
     e.preventDefault();
-    if (S.view !== "tickets") { S.view = "tickets"; await renderTickets(); }
+    if (S.view !== "tickets") { S.view = "tickets"; await renderView(); }
     await showTicketDetail(openTk.dataset.openTicket);
     const slot = $("#ticket-detail-slot"); if (slot) slot.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
@@ -2648,7 +2662,9 @@ document.addEventListener("click", async (e) => {
     const rows = [["Variant rev", String(rev)], ...legs.map((l, i) => {
       const st = plan ? planStake(plan, i) : null; const a = acctOf(accts[i]);
       return [`Noha ${i + 1} (${esc(legLabel(l, i))})`, `${accts[i] ? esc(acctLabel(accts[i])) : "—"} · ${st != null && a ? fmtMinor(st, a.currency, a.scale) : "—"}`];
-    })];
+    }), ["Poradie", plan.sequence.map(i => esc(legs[i].bookmaker)).join(" → ")],
+      ["Najväčšia strata pri nedokončení", eur(plan.scenarios.partial.max_partial_loss_minor)],
+      ["Minimum pri dokončení", eur(plan.scenarios.worst_minor)]];
     const r = await sendCommand("reserve", { op: S.opId, rev, consent_hash: consent }, {
       title: "Rezervovať variant (reserve)", summaryRows: rows, accounts: accts });
     if (r) await afterOpCommand(S.opId);
@@ -2660,17 +2676,10 @@ document.addEventListener("click", async (e) => {
   } else if (act === "helper-open") {
     await helperOpen(btn.dataset.ticket);
   } else if (act === "sim-run") { runSimulator(); }
-  else if (act === "sim-example") {
-    const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-    set("sim-odds-acc-0", "2,20"); set("sim-stake-acc-0", "47,60");
-    set("sim-odds-rem-0", "2,00"); set("sim-stake-rem-0", "52,36");
-    const m = document.getElementById("sim-stop"); if (m) m.value = "2";
-    runSimulator();
-  } else if (act === "report-drill") { await reportDrilldown(btn); }
+  else if (act === "report-drill") { await reportDrilldown(btn); }
   else if (act === "op-compare-refresh") {
-    S.compareBlocked = false; S.pollPendingVersion = null;
     const draft = captureDraft();
-    try { await loadOperation(S.opId); renderOperationDetail(true); restoreDraft(draft); banner("Aktuálny stav je obnovený. Skontroluj rozpracovaný vstup voči novému stavu pred odoslaním.", "ok"); }
+    try { await loadOverview(); await loadOperation(S.opId); renderOperationDetail(true); restoreDraft(draft); banner("Aktuálny stav je obnovený. Skontroluj rozpracovaný vstup voči novému stavu pred odoslaním.", "ok"); }
     catch (e) { banner("Obnovenie zlyhalo: " + e.message, "bad"); }
   } else if (act === "unknown-retry") {
     const u = S.lastUnknown; if (!u || !S.key || S.busy) return;

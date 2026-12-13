@@ -1,4 +1,168 @@
-# BetTracker: HTTP kontrakt pre ARCH a Opus
+# BetTracker v2 v Classic Inspectore
+
+**Výlučne ručný režim.** Záložka **BetTracker** vedie na `/operator/bettracker/`.
+Na aktívnej karte A otvorí **Skontrolovať vklady** návrh, nie tiket. Hosťovský
+pomocník len vyberie riadok. Nevypĺňa osobné údaje, nepodáva stávku a jeho
+odpoveď nie je dokladom o prijatí. Tento postup nemení zber ani pravidlá Scannera.
+
+## Pred prvým zapnutím
+
+1. Vlastník určí jedinú autoritatívnu knihu, výpisy ku dňu prechodu, súkromné
+   úložisko a nezávislé šifrované miesto záloh. Zastav pôvodný osobný writer
+   aj všetky jeho kópie. Nezlučuj v1, JSON a demo. Nepoužívaj produkčné súbory na test.
+2. Použi lokálny súborový systém so zámkami a hardlinkami, SQLite ≥ 3.37 so STRICT,
+   `umask 077`, existujúce adresáre 0700 a súbory 0600 pod UID služby, bez symlinkov.
+   DB, WAL, SHM, zálohy i kľúč patria mimo Git, webroot, synchronizáciu a logy.
+   Iný proces pod tým istým UID nie je bezpečnostne izolovaný. Over dôveryhodnosť
+   celého pôvodu Inspectora; finančné trasy nesprístupňuj cez čítaciu proxy.
+3. Vlastník si mimo aplikácie uloží náhodných 32 bajtov v podobe 64 malých hex
+   znakov. Súbor `--bettracker-auth-file` obsahuje iba **SHA-256 z ASCII týchto
+   znakov**, 64 malých hex znakov a jeden LF. Výmena odtlačku odvolá starý kľúč.
+   Nepoužívaj heslo do stávkovky. Kľúč zadávaj iba do odomknutia; nezadávaj ho do URL.
+4. Pred navádzaným postupom dolož použiteľnosť časových okien na autorizovaných
+   časových vzorkách oboch zdrojov. Over trh, pravidlá účtu, rozsah platnosti,
+   možné zrážky a zaokrúhľovanie výplaty. Bez preukázateľnej čistej dolnej hranice
+   nenastavuj `payout_verified`. Výsledky syntetických testov na uvoľnenie nestačia.
+
+### Offline prevod a obnova (Python)
+
+Príklad rozhrania pre odstavenú **SQLite v1**; `povodna`, `zaloha_v1`, `nova`
+sú operátorom zvolené absolútne `pathlib.Path`. Ciele musia byť nové.
+
+```python
+from time import time_ns
+from surebet.inspector.redesign import bettracker_schema as schema
+
+kontrola = schema.backup(povodna, zaloha_v1)
+prevod = schema.migrate(povodna, nova, now=time_ns() // 1000)
+```
+
+Pre pôvodný JSON najskôr samostatne archivuj a over presné bajty, potom ho odovzdaj
+`migrate` namiesto SQLite. `None` znamená výslovne odsúhlasený prázdny začiatok,
+nie chýbajúci súbor. Over digest zdroja, počty, zostatky a nevyriešené položky.
+Rovnaký vstup a cieľ vrátia uložený protokol; odlišný vstup cieľ neprepíše.
+`migration_receipt`, `legacy_*` a `legacy_map` zachovajú pôvod a väzby. Starý
+pending blokuje peniaze bez obratu. Každú nohu dolož alebo výslovne vylúč;
+starú výplatu už zahrnutú v hotovosti nepripisuj opäť. Nepotvrdená história
+znamená neúplný výkaz.
+
+Classic Inspector spúšťaj s jeho existujúcimi nastaveniami a týmito argumentmi:
+
+```text
+--host 127.0.0.1 --operator-origin http://127.0.0.1:18790
+--bettracker-db CESTA_K_V2 --bettracker-scanner-state CESTA_K_FINALNEMU_STATE
+--bettracker-auth-file CESTA_K_ODTLACKU --bettracker-backups ADRESAR_ZALOH
+```
+
+Pôvod je miestny koniec operátorského tunela, nie verejná adresa. Hosťovská príprava
+vyžaduje presne tento pôvod a miestny pomocník `127.0.0.1:18791`. Nové riziko
+vyžaduje tiež existujúci `--collection-socket`, zdravý zber, aktuálnu akčnú
+ponuku PREMATCH A a finálny Scanner. Bez prvej trojice `--bettracker-*` nie sú
+trasy; neúplná konfigurácia je chyba. Pri nedostupnej DB sa nevytvorí náhradná.
+Bez overenej dennej zálohy sú nové záväzky blokované, doklady možno evidovať.
+Cieľ záloh nesmie byť adresár DB. Operátor overuje pripojenie, šifrovanie a fyzické
+oddelenie disku. Nezálohuj samotný otvorený súbor SQLite kopírovaním.
+
+## Kontá a účtovanie
+
+Pre Fortuna (`fortuna`), Niké (`nike`), Tipos (`tipos`), SYNOTtip (`synottip`),
+Stake (`stake`) a Tipsport (`tipsport`) použi samostatné konto, pseudonym, menu,
+mierku a revíziu pravidiel. Dolož počiatočný zostatok, porovnaj výpis a až potom
+uvoľni účet. `accounts`, `policies` a `control` sú verziované. Nastav denný a
+týždenný obrat **oddelene** od rozpočtov straty, limit tiketu, súbežné riziko,
+minimum a rezervu hotovosti, vek výpisu, čiastočnú stratu, podiel kapitálu,
+rozsah kurzov, prah výnosu, minimum a kroky vkladov. Sleduj vzorku, zmeny a
+týždne s prekročením prahu (`report`, `review`, `pause`). Nepreberaj čísla z testov.
+Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
+
+- C = hotovosť, H = viazané, O = nevyrovnaná istina. Disponibilné C − H nie je
+  limit nového tiketu. Kapitál je C + O. Rezervácia ani zamietnutie nie sú obrat.
+- `operations`, `plans`, `tickets`, `holds` a `attempts` oddeľujú zámer, jednu
+  externú transakciu a jej výsledok. Skutočné prijatie s referenciou odpíše
+  prijatú sumu a vytvorí obrat. Rozhodnutie a pripísanie platby sú rôzne udalosti.
+- `payments`, `reviews`, `commands`, `events` a `entries` uchovávajú platby,
+  kontroly, výsledky príkazov a audit. Oprava potrebuje pôvodné `seq`, dôvod,
+  doklad a náhradu; reverz nemení pôvodnú udalosť. Nevkladaj osobné doklady,
+  cookies ani odkazy na reláciu, len typ, referenciu a čas dôkazu.
+- Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
+  Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
+  vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×
+  súčet P/L / súčet vyrovnanej istiny. Pri nulovom menovateli ROI chýba.
+  Výber ani vklad nie je herný výsledok. Rozklik výkazu zachová `as_of_seq`.
+
+## Ručný postup a neistý výsledok
+
+Vyhodnoť kartu, zvoľ kontá a rozpočet, skontroluj poradie, viažuce limity,
+minimum pri dokončení a stratu po každej čiastočnej kombinácii. Rezerváciu
+potvrď samostatne. Každý pripravený riadok over podľa účtu, zápasu, trhu,
+výberu, kurzu a vkladu. `intent` uloží jednorazový zámer; **iba vlastník**
+môže na stránke stávkovky vykonať finančný úkon. Zaznamenaj klik a skutočný
+verdikt oddelene. Pri chýbajúcom dôkaze zvoľ **Výsledok nepoznám**, skontroluj
+históriu stávkovky a výpis. Pokus neopakuj. Po páde pokračuj z Operácií.
+
+Prijatý kurz ani suma sa nepreceňujú. Každá ďalšia noha potrebuje čerstvý
+Scanner aj Inspector, presnú identitu a pravidlá, aktuálne limity, nový výpočet
+s prijatými sumami a samostatný súhlas. Pri strate dôkazu zostáva riziko, nie
+povolenie. Simulátor nemení financie. Žiadna zo šiestich stávkoviek nemá
+predpokladané právo na storno, refund ani odkup. Zaeviduj len skutočný výsledok
+a zvlášť zaplatenú časť. Externý doklad možno doplniť aj pri zastavenom zbere.
+
+## HTTP v2
+
+Všetky cesty pod `/api/bettracker/v2` vyžadujú presný Host a jeden
+`Authorization: Bearer …`. POST navyše rovnaký Origin, `application/json`,
+jednu dĺžku, najviac 64 KiB, bez query. GET nič nespúšťa.
+
+| Cesta | Účel |
+|---|---|
+| `GET /overview` | Kontá, limity, brzda, nevyriešené riziká, `last_seq` |
+| `GET /operations`, `GET /tickets` | Detail `id` alebo strany `limit` (50, max. 200), `cursor`, `as_of_seq`; tikety aj `basis=accepted/rejected/decision/credited` a `credit_pending` |
+| `GET /report` | `period=day/week/month`, `from`, `to`, `account`, `book`, `currency` |
+| `GET /audit` | Udalosti a položky, filter `op` alebo `ticket` |
+| `GET /command?request_id=…` | Zistenie výsledku po strate odpovede; nevydáva nový pokyn |
+| `POST /command` | Jediný zápis: `request_id` (UUIDv4), `action`, `confirmed:true`, `expected`, `data` |
+
+`expected` obsahuje revíziu `control` a podľa akcie `op`, `ticket`, `accounts`
+(mapa ID na verzie). Sumy sú celé najmenšie jednotky, časy UTC v mikrosekundách,
+kurzy desatinné reťazce. Uzavretý slovník akcií a dát je v
+`surebet/inspector/redesign/bettracker_commands.py`. Rovnaké ID a telo vrátia
+uložený výsledok, zmenené telo alebo neaktuálna verzia znamená konflikt 409.
+Pri výpadku over príkaz cez GET a stav knihy; neopakuj okno ani podanie.
+
+## STOP, obnova a návrat verzie
+
+`stop` ruší oprávnenia, nie otvorené tikety, držby ani okná stávkoviek. Nezávisí
+od guardu. Po reštarte sa neukončený zámer/pokus označí ako neznámy. Skontroluj
+aj odkryté riadky. Jediný writer drží `flock`; ďalší ani poškodená kniha nesmú
+založiť novú evidenciu. Záloha vzniká cez SQLite backup so súborom `.sha256`.
+
+Pri strate knihy odstav writer. Použi `schema.restore(zaloha_v2, novy_ciel)`
+s pôvodným sprievodným súborom; kontroluje sa integrita, väzby, digest aj `last_seq`.
+Obnova začína `stopped=1`, `restore_pending=1`. Všetky účty znovu porovnaj
+s výpismi od posledného overeného času, doplň chýbajúce fakty a uzavri rozdiely
+aj neisté podania. Denná záloha negarantuje posledné zápisy. `resume` vyžaduje
+samostatné rozhodnutie s dôvodom; neobnovuje staré pokyny. Pri návrate na starý
+Inspector vypni finančné trasy a zachovaj celú v2 aj s novými faktmi. **Neotváraj
+v1 ako aktuálnu osobnú knihu.**
+
+### Hranica budúceho AUTO (nie je implementované ani zapínateľné)
+
+Budúci oddelený vykonávateľ by musel garantovať `submit_once(intent_id, signed_permit)`
+s výsledkom `accepted/rejected/unknown` a `lookup(intent_id)` s výsledkom
+`definitive_receipt/pending/unknown`. Žiadne napojenie na hosťovský Chrome. Nutný
+je nový mandát, bezpečnostná revízia, podpora idempotencie a dohľadania podľa ID
+u poskytovateľa, kontrola oprávnenosti účtu a podmienok. Jednorazový podpísaný
+súhlas musí viazať účet, operáciu, plán, poradie, čas, maximum vkladu a straty,
+minimum kurzu a ID. Pred každou nohou overiť odvolanie, STOP, limity a dôkazy.
+Jediný vykonávateľ by ukladal zámer pred pokusom a auditoval rozhodnutie aj
+výsledok. Zmena parametrov, nejasnosť, prevzatie vlastníkom či STOP rušia nevykonané
+povolenia. Náhrada, storno, refund, odkup a navýšenie sumy vyžadujú nový súhlas.
+Po páde len dohľadať. Po obnove zmeniť generáciu podpisu mimo DB;
+staré oprávnenia zostanú neplatné. V MANUAL žiadny taký kľúč ani prepínač nie je.
+
+---
+
+# Pôvodný kontrakt v1 (redesign, len pred prechodom)
 
 BetTracker eviduje ručne prijaté stávky. Neodosiela stávky, nevolá stávkovky a nevyhodnocuje výsledky automaticky.
 

@@ -150,17 +150,15 @@ class RouteRegistry:
 
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
                 routes: RouteRegistry | None = None, operator_origin: str | None = None,
-                bettracker_enabled: bool = False,
-                bettracker_guest_origin: str = GUEST_ORIGIN) -> ThreadingHTTPServer:
+                bettracker_enabled: bool = False) -> ThreadingHTTPServer:
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
-    bettracker_guest_origin = validate_operator_origin(bettracker_guest_origin)
     browse = ArchiveBrowse()
     # Trasa je zapnutá len súčasne s registraciou v2 (`bettracker_enabled` z CLI);
     # CSP pre nový dokument (§13) sa nesmie zdieľať s OPERATOR_CSP.
     bettracker_csp = {"Content-Security-Policy":
                       "default-src 'none'; script-src 'self'; style-src 'self'; "
-                      "connect-src 'self' " + bettracker_guest_origin + "; base-uri 'none'; "
+                      "connect-src 'self' " + GUEST_ORIGIN + "; base-uri 'none'; "
                       "frame-ancestors 'none'; form-action 'none'",
                       "Referrer-Policy": "no-referrer"}
     bettracker_page = (STATIC / "bettracker.html") if bettracker_enabled else None
