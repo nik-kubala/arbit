@@ -136,10 +136,12 @@ def check_writer_path(path) -> Path:
     if not parent.is_dir():
         raise BetError("invalid_path", 422, "Adresár BetTrackera musí existovať")
     _check_private(parent, is_dir=True)
-    if target.exists():
-        if not target.is_file():
-            raise BetError("invalid_path", 422, "Cesta BetTrackera musí byť regulárny súbor")
-        _check_private(target, is_dir=False)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        part = Path(str(target) + suffix)
+        if part.is_symlink() or part.exists() and not part.is_file():
+            raise BetError("invalid_path", 422, "Databáza aj pomocné súbory musia byť regulárne súbory")
+        if part.exists():
+            _check_private(part, is_dir=False)
     return target
 
 
@@ -805,3 +807,209 @@ def seed_demo(store: BetStore) -> int:
                                                _DEMO_PAIRS[(j + 3) % len(_DEMO_PAIRS)])
             store._add(db, payload, demo_row=authority, ts=created_ts)
         return len(_DEMO_ROWS) + len(_DEMO_PENDING)
+
+
+class Ledger:
+    """Osobná v2. Jediný writer, krátke transakcie bez prístupu k zberačom."""
+
+    def __init__(self, path, *, now=lambda: time.time_ns() // 1000, backup_dir=None):
+        import fcntl
+        import stat
+        import threading
+        from .bettracker_journal import unavailable, verify
+
+        self._lock = threading.RLock()
+        self._file = self._db = None
+        self.now = now
+        self.path = Path(path).absolute()
+        self.backup_dir = Path(backup_dir) if backup_dir else None
+        self._day = None
+        self._retry_after = 0
+        self._backup = None
+        try:
+            check_writer_path(self.path)
+            fd = os.open(str(self.path) + '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            self._file = os.fdopen(fd, 'rb+')
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise unavailable()
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._db = open_writer(self.path)
+            verify(self._db)
+        except BaseException as exc:
+            self.close()
+            if isinstance(exc, Exception):
+                raise unavailable() from exc
+            raise
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._db is not None:
+                    self._db.close()
+            finally:
+                self._db = None
+                if self._file is not None:
+                    self._file.close()
+                    self._file = None
+
+    @contextmanager
+    def locked(self, *, write=False):
+        from .bettracker_journal import unavailable
+        with self._lock:
+            db = self._db
+            if db is None:
+                raise unavailable()
+            try:
+                if write:
+                    with transaction(db):
+                        db.execute('PRAGMA defer_foreign_keys=ON')
+                        yield db
+                else:
+                    yield db
+            except sqlite3.IntegrityError as e:
+                if e.sqlite_errorname == 'SQLITE_CONSTRAINT_UNIQUE':
+                    raise BetError('external_conflict', 409, 'Záznam už existuje.') from e
+                raise unavailable() from e
+            except (sqlite3.Error, OSError, OverflowError) as e:
+                raise unavailable() from e
+
+    def backed_up(self, now):
+        from .bettracker_reports import boundaries
+        try:
+            return (self._day == boundaries(now, 'day')[0] and self._backup is not None
+                    and self._backup.is_file() and not self._backup.is_symlink()
+                    and self._backup.stat().st_size == self._size)
+        except OSError:
+            return False
+
+    def daily_backup(self, now):
+        import os
+        from .bettracker_reports import boundaries
+        from .bettracker_schema import backup
+        day = boundaries(now, 'day')[0]
+        dest = self.backup_dir
+        if not dest or self.backed_up(now) or now < self._retry_after:
+            return
+        self._retry_after = now + 60_000_000
+        try:
+            if (not dest.is_dir() or dest.is_symlink() or dest.stat().st_uid != os.geteuid()
+                    or dest.stat().st_mode & 0o777 != 0o700 or dest.samefile(self.path.parent)):
+                return
+            target = dest / f'bettracker-{day}-{uuid.uuid4()}.sqlite'
+            report = backup(self.path, target)
+            self._backup, self._size, self._day = target, report['size'], day
+            self._retry_after = 0
+        except (BetError, OSError, sqlite3.Error, ValueError):
+            # Neistá záloha blokuje nové riziko, nie príjem dokladov.
+            return
+
+    def read(self, resource, filters=None):
+        from .bettracker_views import read
+        with self.locked() as db:
+            now = self.now()
+            return read(db, resource, filters or {}, now, self.backed_up(now))
+
+    def lookup(self, actor, command):
+        from .bettracker_commands import validate
+        from .bettracker_views import replay
+        digest = validate(actor, command, self.now())
+        with self.locked() as db:
+            return digest, replay(db, command['request_id'], digest)
+
+    def apply(self, actor: str, command: dict, *, proof: dict | None = None) -> dict:
+        from .bettracker_commands import ACCOUNT, AUTHORITY, FACT
+        from .bettracker_journal import Transaction, conflict
+        from .bettracker_views import replay
+        from . import bettracker_recovery as recovery
+
+        digest, result = self.lookup(actor, command)
+        if result is not None:
+            return result
+        action, data = command['action'], command['data']
+        proof = proof or {}
+        error = None
+        with self.locked(write=True) as db:
+            authorize = proof.get('authorize')
+            if authorize:
+                authorize()
+            result = replay(db, command['request_id'], digest)
+            if result is not None:
+                return result
+            tx = Transaction(db, actor, command, self.now())
+            tx.preflight(data)
+            if action in AUTHORITY:
+                from .bettracker_guided import guided, failure, check_deadline
+                conflict(proof.get('request') == digest and proof.get('op') == tx.op)
+                conflict(not tx.get('control', 1)['stopped'], 'stale_version')
+                db.execute('SAVEPOINT authorization')
+                try:
+                    if not self.backed_up(tx.now):
+                        raise BetError('not_actionable', 422, 'Chýba záloha.', reasons=[{'field': 'backup'}])
+                    if 'error' in proof:
+                        raise proof['error']
+                    check_deadline(proof, tx.now)
+                    detail = guided(tx, data, proof)
+                    tx.finish()
+                    result = self._reply(tx, detail)
+                    check_deadline(proof, self.now())
+                except BetError as exc:
+                    db.execute('ROLLBACK TO authorization')
+                    tx = Transaction(db, actor, command, tx.now)
+                    tx.preflight(data)
+                    failure(tx, data, exc)
+                    tx.finish()
+                    result = {'error': exc.code, 'status': exc.status, 'extra': exc.extra}
+                    error = exc
+                db.execute('RELEASE authorization')
+            else:
+                if action in ACCOUNT:
+                    from .bettracker_accounts import apply
+                    detail = apply(tx, action, data)
+                elif action in FACT:
+                    from .bettracker_receipts import apply
+                    detail = apply(tx, action, data)
+                    if tx.op and action in ('unknown', 'reject', 'not_submitted', 'correct', 'record_external', 'decision', 'accept'):
+                        op = tx.get('operations', tx.op)
+                        if op['origin'] == 'scanner' and (action != 'accept' or db.execute(
+                              "SELECT 1 FROM tickets WHERE op=? AND submission='accepted' AND "
+                              '(accepted_odds<>planned_odds OR accepted_minor<>planned_minor)', (tx.op,)).fetchone()):
+                            recovery.revoke(tx, tx.op, action)
+                elif action in ('stop', 'resume'):
+                    detail = recovery.control(tx, data)
+                elif action == 'resolve_review':
+                    detail = recovery.resolve(tx, data)
+                elif action == 'close':
+                    detail = recovery.close(tx)
+                else:
+                    from .bettracker_guided import prepared
+                    detail = prepared(tx, data)
+                tx.finish()
+                result = self._reply(tx, detail)
+            db.execute('INSERT INTO commands VALUES(?,?,?,?,?)', (tx.request_id, actor, digest, tx.now, _json(result)))
+            if authorize:
+                authorize()
+        if error:
+            raise error
+        return result
+
+    def _reply(self, tx, detail):
+        from .bettracker_views import operation, last_seq
+        ctl = tx.get('control', 1)
+        versions = {'control': ctl['version'], 'accounts': {}}
+        detail = dict(detail or {})
+        for name, table, ident in [('op', 'operations', tx.op), ('ticket', 'tickets', tx.ticket), ('account', 'accounts', tx.account)]:
+            if ident:
+                detail[name] = ident
+                if name != 'account':
+                    versions[name] = tx.get(table, ident)['version']
+        for acc in tx.touched['accounts'] | ({tx.account} if tx.account else set()):
+            versions['accounts'][acc] = tx.get('accounts', acc)['version']
+        summary = {'last_seq': last_seq(tx.db)}
+        state, actions = None, []
+        if tx.op:
+            op = operation(tx.db, tx.op, tx.now, ctl['stopped'] or not self.backed_up(tx.now))
+            state, actions = op['state'], op['allowed_actions']
+            summary.update(exposure=op['exposure'], reviews=op['reviews'])
+        return dict(request_id=tx.request_id, duplicate=False, versions=versions, state=state,
+                    allowed_actions=actions, summary=summary, detail=detail)

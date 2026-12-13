@@ -288,6 +288,12 @@ def _settled_cancelled(tmp):
             "SELECT data FROM events WHERE kind='legacy_import' AND ticket IN (SELECT id FROM tickets WHERE submission='legacy_unverified') ORDER BY seq")]
         assert [r["actual_payout_minor"] for r in rows] == [4200, 0]
         assert db.execute("SELECT COUNT(*) FROM holds").fetchone()[0] == 0
+        # cancelled v1 nohy sú excluded (neblokujú účet ako unreviewed)
+        lm = [tuple(r) for r in db.execute(
+            "SELECT lm.status,t.submission FROM legacy_map lm JOIN tickets t ON t.id=lm.ticket"
+            " ORDER BY lm.bet_id,lm.ordinal")]
+        assert ("excluded", "not_submitted") in lm, lm
+        assert ("unreviewed", "legacy_unverified") in lm, lm
     finally:
         db.close()
 
@@ -305,6 +311,23 @@ def _negative_and_broken(tmp):
     schema.migrate(src, target, now=NOW_US)
     _acc, (cash, held, *_rest), _h = _sums(target, "fortuna")
     assert cash == -500 and held == 1000 and cash - held == -1500
+
+    # porušený stĺpec bets.key (data JSON nezmenený) musí konverziu zablokovať
+    src_k = tmp / "badkey.sqlite3"
+    _raw_v1(src_k, {"fortuna": (-500, 1000, 1700000000.0), "tipsport": (0, 1000, 1700000000.0)},
+            [_pending_bet("bt_badkey")],
+            [(1700000000.0, "fortuna", "manual", -500, 0, -500, None, None),
+             (1700000000.0, "fortuna", "reserve", 0, 1000, -500, "bt_badkey", None),
+             (1700000000.0, "tipsport", "reserve", 0, 1000, 0, "bt_badkey", None)])
+    con = sqlite3.connect(src_k)
+    try:
+        with con:
+            con.execute("UPDATE bets SET key='other-key' WHERE id='bt_badkey'")
+    finally:
+        con.close()
+    out_k = tmp / "badkey2.sqlite3"
+    _expect(lambda: schema.migrate(src_k, out_k, now=NOW_US), "invalid_payload", 422)
+    assert not out_k.exists()
 
     # porušený ledger_log.bet_id bez porušenia FK musí konverziu zablokovať
     bet2 = _pending_bet("bt_bad")
@@ -396,13 +419,13 @@ def _conflicts(tmp):
     # iný vstup na existujúci cieľ → konflikt, cieľ nedotknutý
     _expect(lambda: schema.migrate(None, tgt, now=NOW_US), "migration_conflict", 409)
     assert _sha(tgt) == digest
-    # poškodený report hash
-    db = _writer(tgt)
-    try:
-        with transaction(db):
-            db.execute("UPDATE migration_receipt SET report=report || ' '")
-    finally:
-        db.close()
+    # poškodený report hash: receipt je insert-only, preto poškodenie priamo v súbore
+    raw = bytearray(tgt.read_bytes())
+    idx = raw.find(b'"source_kind"')
+    assert idx > 0
+    raw[idx + 3] ^= 0x01
+    tgt.write_bytes(bytes(raw))
+    os.chmod(tgt, 0o600)
     digest = _sha(tgt)
     _expect(lambda: schema.migrate(srcp, tgt, now=NOW_US), "migration_conflict", 409)
     assert _sha(tgt) == digest
@@ -477,7 +500,8 @@ def _backup_restore(tmp):
 
     # obnova šťastná cesta
     restored = tmp / "restored.sqlite3"
-    rreport = schema.restore(bak, restored)
+    RESTORE_NOW = NOW_US + 777_000_000
+    rreport = schema.restore(bak, restored, now=RESTORE_NOW)
     assert rreport["sha256"] == report["sha256"] and rreport["backup_last_seq"] == last_seq
     assert rreport["last_seq"] == last_seq + 1  # restore marker
     assert rreport["restore_pending"] is True and rreport["stopped"] is True
@@ -487,8 +511,13 @@ def _backup_restore(tmp):
     try:
         assert tuple(db.execute("SELECT stopped,version,restore_pending FROM control").fetchone()) == (1, 1, 1)
         assert db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0] == last_seq + 1
-        marker = db.execute("SELECT kind,actor,data FROM events WHERE seq=?", (last_seq + 1,)).fetchone()
+        marker = db.execute("SELECT kind,actor,data,recorded_us,effective_us FROM events WHERE seq=?", (last_seq + 1,)).fetchone()
         assert marker[0] == "restore" and marker[1] == "system"
+        assert marker[3] == RESTORE_NOW and marker[4] == RESTORE_NOW, marker
+        committed, = db.execute(
+            "SELECT committed_us FROM commands WHERE request_id IN"
+            " (SELECT request_id FROM events WHERE seq=?)", (last_seq + 1,)).fetchone()
+        assert committed == RESTORE_NOW, committed
         mdata = json.loads(marker[2])
         assert mdata["backup_sha256"] == report["sha256"] and mdata["backup_last_seq"] == last_seq
         cmd = db.execute("SELECT request_id FROM commands WHERE request_id IN (SELECT request_id FROM events WHERE seq=?)",
@@ -542,6 +571,14 @@ def _backup_restore(tmp):
     # záloha v1 súboru sa odmietne
     _expect(lambda: schema.backup(src, tmp / "v1bak.sqlite3"))
     assert not (tmp / "v1bak.sqlite3").exists()
+    leaked = [str(x) for x in tmp.rglob(".bt-migrate-*.partial*")]
+    assert leaked == [], leaked
+    # restore bez now (default time.time_ns) a nesprávny now typ
+    restored2 = tmp / "restored2.sqlite3"
+    r2 = schema.restore(bak, restored2)
+    assert r2["last_seq"] == last_seq + 1
+    _expect(lambda: schema.restore(bak, tmp / "nr5.sqlite3", now=True))
+    assert not (tmp / "nr5.sqlite3").exists()
 
 
 def _strict_and_writer(tmp):
@@ -569,6 +606,14 @@ def _strict_and_writer(tmp):
         os.chmod(loose, 0o644)
         _expect(lambda: check_writer_path(loose), "invalid_path", 422)
         os.chmod(loose, 0o600)
+        wal = Path(str(loose) + "-wal")
+        wal.symlink_to(missing)
+        _expect(lambda: check_writer_path(loose), "invalid_path", 422)
+        wal.unlink()
+        shm = Path(str(loose) + "-shm")
+        shm.touch()
+        shm.chmod(0o644)
+        _expect(lambda: check_writer_path(loose), "invalid_path", 422)
         # nové CHECK hodnoty sú povolené (mixed / visible / intent / unknown)
         with transaction(db):
             db.execute("INSERT INTO accounts VALUES ('acc-mixed','fortuna','mixedchk','EUR',2,'reconcile',0,NULL)")
@@ -589,13 +634,55 @@ def _strict_and_writer(tmp):
             db.execute("DELETE FROM operations WHERE id='op-mixed'")
             db.execute("DELETE FROM accounts WHERE id='acc-mixed'")
         # Odložený FK dovoľuje vložiť výsledok príkazu až na konci transakcie.
+        # (Insert-only triggery: riadky ostávajú; kontrola len commit bez porušenia FK.)
         with transaction(db):
             db.execute("""INSERT INTO events (event_id,request_id,n,kind,actor,effective_us,recorded_us,evidence,data)
                        VALUES ('ev-defer','req-defer',0,'restore','system',1,1,'{}','{}')""")
             db.execute("INSERT INTO commands VALUES ('req-defer','system',?,1,'{}')",
                        ("0" * 64,))
-            db.execute("DELETE FROM events WHERE event_id='ev-defer'")
-            db.execute("DELETE FROM commands WHERE request_id='req-defer'")
+            db.execute("INSERT INTO legacy_bets(id,key,data) VALUES ('x','op','{}')")
+        # Insert-only triggery: UPDATE/DELETE na denníku a legacy tabuľkách zlyhá.
+        for sql in (
+            "UPDATE commands SET actor='x' WHERE request_id='req-defer'",
+            "DELETE FROM commands WHERE request_id='req-defer'",
+            "UPDATE events SET kind='x' WHERE event_id='ev-defer'",
+            "DELETE FROM events WHERE event_id='ev-defer'",
+            "UPDATE migration_receipt SET report='{}'",
+            "DELETE FROM migration_receipt WHERE id=1",
+            "DELETE FROM legacy_balances WHERE book='fortuna'",
+            "UPDATE legacy_bets SET data='changed' WHERE id='x'",
+        ):
+            try:
+                with transaction(db):
+                    db.execute(sql)
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                raise AssertionError(f"insert-only trigger malo odmietnuť: {sql}")
+        # entries/policies/plans triggery existujú (prázdne tabuľky: DELETE bez riadkov nevadí,
+        # ale UPDATE cez trigger na neexistujúcom riadku tiež prejde; over trigger existenciu)
+        trig = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'")}
+        for name in ("commands_no_update", "events_no_delete", "entries_no_update",
+                     "policies_no_delete", "plans_no_update", "migration_receipt_no_delete",
+                     "legacy_balances_no_update", "legacy_bets_no_delete",
+                     "legacy_map_no_delete", "legacy_map_no_mutate"):
+            assert name in trig, (name, sorted(trig))
+        # legacy_map: status smie meniť, kľúčové stĺpce nie
+        with transaction(db):
+            db.execute("INSERT INTO accounts VALUES ('acc-lm','fortuna','lmchk','EUR',2,'reconcile',0,NULL)")
+            db.execute("INSERT INTO operations VALUES ('op-lm','external',NULL,NULL,NULL,NULL,NULL,'selected',0,1,NULL,'{}',NULL)")
+            db.execute("INSERT INTO tickets (id,op,account,ordinal,native,submission,result,version) "
+                       "VALUES ('t-lm','op-lm','acc-lm',0,'{}','not_submitted','none',0)")
+            db.execute("INSERT INTO legacy_map VALUES ('bt-lm',0,'t-lm','unreviewed')")
+            db.execute("UPDATE legacy_map SET status='confirmed' WHERE ticket='t-lm'")
+        try:
+            with transaction(db):
+                db.execute("UPDATE legacy_map SET ticket='t-other' WHERE ticket='t-lm'")
+        except sqlite3.IntegrityError:
+            pass
+        else:
+            raise AssertionError("legacy_map kľúč/ticket nesmie meniť")
         # prievlak z iného vlákna: spojenie vytvorené tu sa použije v thread cez nový writer
         errs = []
         def _touch():

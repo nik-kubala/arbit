@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -175,6 +176,27 @@ _LEGACY_INDEXES = _DDL[18:20]
 _V2_DDL = _DDL[:14]
 _INDEX_DDL = _DDL[20:]
 
+# Insert-only denník (§4): žiadny UPDATE/DELETE na commitnutých riadkoch.
+# legacy_map.status smie Main meniť (unreviewed->confirmed/excluded), preto
+# pre legacy_map platia triggery len na DELETE a UPDATE okrem statusu.
+_IMMUTABLE_TABLES = ("commands", "events", "entries", "policies", "plans",
+                     "migration_receipt", "legacy_balances", "legacy_bets",
+                     "legacy_ledger_log", "legacy_migrations")
+_TRIGGER_DDL = tuple(
+    stmt for table in _IMMUTABLE_TABLES for stmt in (
+        f"CREATE TRIGGER {table}_no_update BEFORE UPDATE ON {table} "
+        f"BEGIN SELECT RAISE(ABORT, '{table} je insert-only'); END",
+        f"CREATE TRIGGER {table}_no_delete BEFORE DELETE ON {table} "
+        f"BEGIN SELECT RAISE(ABORT, '{table} je insert-only'); END",
+    )) + (
+    "CREATE TRIGGER legacy_map_no_delete BEFORE DELETE ON legacy_map "
+    "BEGIN SELECT RAISE(ABORT, 'legacy_map je insert-only'); END",
+    "CREATE TRIGGER legacy_map_no_mutate BEFORE UPDATE ON legacy_map "
+    "WHEN NEW.bet_id IS NOT OLD.bet_id OR NEW.ordinal IS NOT OLD.ordinal "
+    "OR NEW.ticket IS NOT OLD.ticket "
+    "BEGIN SELECT RAISE(ABORT, 'legacy_map je insert-only okrem statusu'); END",
+)
+
 
 def _check_sqlite():
     version = tuple(int(p) for p in sqlite3.sqlite_version.split(".")[:3])
@@ -187,6 +209,12 @@ def _check_sqlite():
         raise BetError("unavailable", 503, "SQLite bez podpory STRICT/JSON") from exc
     finally:
         probe.close()
+
+def _checkpoint_truncate(db) -> None:
+    """Explicitný WAL checkpoint pred publikovaním; busy alebo nedočiarknutie = chyba."""
+    busy, log, checkpointed = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy or log != checkpointed:
+        raise _invalid(f"WAL checkpoint zlyhal (busy={busy}, log={log}, checkpointed={checkpointed})")
 
 
 def _fsync_file(path):
@@ -458,8 +486,14 @@ def _rows_from_sqlite(db):
         balances[book] = {"balance_cents": total, "reserved_cents": held,
                           "_available_cents": total - held, "updated_at": updated}
     bets = []
-    for (data_text,) in db.execute("SELECT data FROM bets ORDER BY seq"):
+    for bet_id_col, request_col, key_col, episode_col, data_text in db.execute(
+            "SELECT id,request_id,key,episode,data FROM bets ORDER BY seq"):
         bet = json.loads(data_text)
+        opp = bet.get("opportunity") or {}
+        if (bet_id_col != bet.get("id") or key_col != opp.get("key")
+                or episode_col != opp.get("episode")
+                or (request_col is not None and request_col != bet.get("client_request_id"))):
+            raise _invalid("Stĺpce bets(id,key,episode) nesedia s data JSON")
         bets.append(_normalize_bet(bet))
     log = [{"ts": ts, "book": book, "kind": kind, "delta_cents": delta,
             "reserved_delta_cents": held_delta, "balance_after_cents": after,
@@ -509,10 +543,20 @@ def _load_source(source):
             raise _invalid(f"Neplatný JSON vstup migrácie: {exc}") from exc
         rows = _rows_from_json(data)
         _validate_legacy(rows)
-        # kontrolovaný import raz do dočasnej v1 (dôkaz parity s BetStore)
+        # kontrolovaný import raz do dočasnej v1 (dôkaz parity s BetStore);
+        # digest overíme priamo z dočasnej DB, nie druhým čítaním zdroja.
         with tempfile.TemporaryDirectory() as td:
-            BetStore(Path(td) / "v1.sqlite3", now=lambda: 0.0, legacy_path=source)
-        return "json", digest, rows, None
+            tmp_v1 = Path(td) / "v1.sqlite3"
+            BetStore(tmp_v1, now=lambda: 0.0, legacy_path=source)
+            chk = sqlite3.connect(_uri(tmp_v1, "ro"), uri=True, timeout=2)
+            try:
+                mig = chk.execute(
+                    "SELECT sha256 FROM migrations WHERE id=?", (_MIGRATION,)).fetchone()
+            finally:
+                chk.close()
+            if mig is None or mig[0] != digest:
+                raise _invalid("Dočasný v1 import nesedí s digestom JSON vstupu")
+        return "json", digest, rows, (raw, data)
     # SQLite cesta: otvorenie iba na čítanie, overenie identity a integrity
     try:
         db = sqlite3.connect(_uri(Path(source), "ro"), uri=True, timeout=2)
@@ -535,8 +579,12 @@ def _load_source(source):
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"balances", "bets", "ledger_log", "migrations"} <= tables:
             raise _invalid("Vstupnej databáze chýbajú tabuľky v1")
-        sha, balances_raw, bets_raw, log_raw, migrations_raw = _source_sha_sqlite(db)
-        rows = _rows_from_sqlite(db)
+        db.execute("BEGIN")
+        try:
+            sha, balances_raw, bets_raw, log_raw, migrations_raw = _source_sha_sqlite(db)
+            rows = _rows_from_sqlite(db)
+        finally:
+            db.execute("ROLLBACK")
     finally:
         db.close()
     _validate_legacy(rows)
@@ -550,9 +598,8 @@ def _insert_legacy(db, kind, rows, legacy_payload, source):
             db.execute("INSERT INTO legacy_balances VALUES (?,?,?,?)", (book, 0, 0, 0.0))
         return
     if kind == "json":
-        raw = source.read_bytes()
+        raw, data = legacy_payload
         digest = hashlib.sha256(raw).hexdigest()
-        data = json.loads(raw, parse_float=_legacy_float)
         for book in BOOK_KEYS:
             bal = data["balances"][book]
             db.execute("INSERT INTO legacy_balances VALUES (?,?,?,?)",
@@ -701,7 +748,8 @@ def _convert(db, kind, rows, now):
                         None if status == "settled" else stake, odds,
                         submission, "none", 1))
             db.execute("INSERT INTO legacy_map VALUES (?,?,?,?)",
-                       (bet["id"], ordinal, ticket_id, "unreviewed"))
+                       (bet["id"], ordinal, ticket_id,
+                        "excluded" if status == "cancelled" else "unreviewed"))
             leg_data = {"bet_id": bet["id"], "ordinal": ordinal, "book": leg["book"],
                         "stake_minor": stake, "odds": odds, "created_us": created_us,
                         "effective_us": eff_us, "legacy_status": status,
@@ -738,6 +786,18 @@ def _verify_db(db):
         raise _invalid("Databáza nesplní integrita po migrácii")
     if db.execute("PRAGMA foreign_key_check").fetchall():
         raise _invalid("Databáza porušuje cudzie kľúče po migrácii")
+    # Post-conversion parity: C, H a C-H z entries musia sedieť s legacy účtami.
+    for book, balance, reserved in db.execute(
+            "SELECT book,balance_cents,reserved_cents FROM legacy_balances"):
+        acc = db.execute(
+            "SELECT id FROM accounts WHERE book=? AND alias='legacy'", (book,)).fetchone()
+        if acc is None:
+            continue  # genuinely empty v2: žiadne legacy účty
+        cash, held = db.execute(
+            "SELECT COALESCE(SUM(cash),0), COALESCE(SUM(held),0) FROM entries WHERE account=?",
+            (acc[0],)).fetchone()
+        if cash != balance or cash - held != balance - reserved:
+            raise _invalid(f"Nesedí parita C-H po migrácii: {book}")
 
 
 def _publish_no_clobber(tmp_path, target):
@@ -786,9 +846,12 @@ def migrate(source: Path | None, target: Path, *, now: int) -> dict:
                         hashlib.sha256(report_text.encode()).hexdigest()))
             for sql in _INDEX_DDL:
                 db.execute(sql)
+            for sql in _TRIGGER_DDL:
+                db.execute(sql)
             db.execute("PRAGMA user_version = 2")
             db.execute(f"PRAGMA application_id = {APP_ID}")
             _verify_db(db)
+        _checkpoint_truncate(db)
         db.close()
         db = None
         _fsync_file(tmp_path)
@@ -893,6 +956,7 @@ def backup(source: Path, target: Path) -> dict:
         dst_db.execute("PRAGMA synchronous = FULL")
         dst_db.execute("PRAGMA foreign_keys = ON")
         src_db.backup(dst_db)
+        _checkpoint_truncate(dst_db)
         dst_db.close()
         dst_db = None
         src_db.close()
@@ -901,7 +965,6 @@ def backup(source: Path, target: Path) -> dict:
         sha = _file_sha(tmp_path)
         _fsync_file(tmp_path)
         _publish_no_clobber(tmp_path, target)
-        tmp_path = None
         report = {"sha256": sha, "last_seq": info["last_seq"],
                   "size": target.stat().st_size, "user_version": 2,
                   "application_id": APP_ID}
@@ -920,7 +983,7 @@ def backup(source: Path, target: Path) -> dict:
                     pass
 
 
-def restore(source: Path, target: Path) -> dict:
+def restore(source: Path, target: Path, now: int | None = None) -> dict:
     """Overená offline obnova zálohy do nového súboru (restore_pending=1).
 
     Vyžaduje sidecar `<source>.sha256` so sha256, last_seq a veľkosťou
@@ -929,6 +992,10 @@ def restore(source: Path, target: Path) -> dict:
     control.version +1) nič nemení, aby Ledger mohol porovnať účty k tomuto
     bodu. ``last_seq`` v reporte = sidecar.last_seq + 1.
     """
+    if now is None:
+        now = time.time_ns() // 1000
+    if type(now) is not int or now < 0:
+        raise _invalid("Čas obnovy musí byť nezáporný integer (µs)")
     source, target = Path(source), Path(target)
     if target.is_symlink() or source.is_symlink():
         raise _conflict("Obnova ani záloha nesmú byť symlink")
@@ -973,16 +1040,12 @@ def restore(source: Path, target: Path) -> dict:
             marker_data = {"kind": "restore", "backup_sha256": sha,
                            "backup_last_seq": backup_seq,
                            "control_version_before": base_version}
+            # Insert-only commands: finálny committed_us poznáme pred INSERTom.
             request_id = _system_command(
                 dst_db, namespace=uuid.NAMESPACE_URL,
                 name=f"restore:{sha}:{backup_seq}:{base_version}",
-                data=marker_data, committed_us=0)
-            # committed_us markeru = recorded_us udalosti; nastav podľa DB času nie je
-            # k dispozícii offline — použijeme max recorded_us zálohy (deterministické).
-            marker_us, = dst_db.execute(
-                "SELECT COALESCE(MAX(recorded_us), 0) FROM events").fetchone()
-            dst_db.execute("UPDATE commands SET committed_us=? WHERE request_id=?",
-                           (marker_us, request_id))
+                data=marker_data, committed_us=now)
+            marker_us = now
             dst_db.execute("""INSERT INTO events
                            (seq,event_id,request_id,n,kind,actor,op,ticket,account,
                             effective_us,recorded_us,evidence,data,reverses)
@@ -997,6 +1060,7 @@ def restore(source: Path, target: Path) -> dict:
             if seq != backup_seq + 1:
                 raise _conflict("Restore marker nemá očakávané seq")
             dst_db.execute("UPDATE control SET stopped=1, restore_pending=1, version=version+1 WHERE id=1")
+        _checkpoint_truncate(dst_db)
         dst_db.close()
         dst_db = None
         src_db.close()
@@ -1007,7 +1071,6 @@ def restore(source: Path, target: Path) -> dict:
             raise _conflict("Obnovená databáza nemá platný restore marker")
         _fsync_file(tmp_path)
         _publish_no_clobber(tmp_path, target)
-        tmp_path = None
         return {"sha256": sha, "backup_last_seq": backup_seq,
                 "last_seq": info["last_seq"], "control_version": info["control_version"],
                 "size": Path(target).stat().st_size, "user_version": 2,

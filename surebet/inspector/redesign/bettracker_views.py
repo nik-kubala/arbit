@@ -1,0 +1,193 @@
+"""Čítacie projekcie v rámci jednej snímky. Žiadne overenie ponuky ani mutácie."""
+import json
+from collections import defaultdict
+
+from .bettracker_commands import require, check_id
+from .bettracker_store import BetError
+
+
+def decoded(row, *columns):
+    out = dict(row)
+    for key in columns:
+        if isinstance(out.get(key), str):
+            out[key] = json.loads(out[key])
+    return out
+
+
+def one(db, sql, args=()):
+    row = db.execute(sql, args).fetchone()
+    if row is None:
+        raise BetError('not_found', 404, 'Záznam neexistuje.')
+    return row
+
+
+def last_seq(db):
+    return db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+
+
+def last_data(db, op, kind):
+    r = db.execute('SELECT data FROM events WHERE op=? AND kind=? ORDER BY seq DESC LIMIT 1', (op, kind)).fetchone()
+    return json.loads(r[0]) if r else None
+
+
+def tickets(db, op):
+    rows = db.execute('''SELECT t.*, a.id AS attempt_id,a.upper_minor,a.attempted_minor,a.declared_minor,a.declared_odds,
+          a.intent_until_us,a.decided_us AS verdict_us,h.kind AS hold_kind,h.deadline_us,
+          COALESCE(h.amount,0) AS hold_minor,COALESCE(SUM(i.open_cost),0) AS outstanding,
+          COALESCE(SUM(i.pnl),0) AS pnl, l.status AS legacy_status FROM tickets t
+          LEFT JOIN attempts a ON t.id=a.ticket LEFT JOIN holds h ON t.id=h.ticket
+          LEFT JOIN entries i ON t.id=i.ticket LEFT JOIN legacy_map l ON l.ticket=t.id
+          WHERE t.op=? GROUP BY t.id ORDER BY t.ordinal''', (op,))
+    result = []
+    for row in rows:
+        t = decoded(row, 'native')
+        from .bettracker_receipts import effective_decisions
+        t['decisions'] = [dict(d['event']['_data'], seq=d['seq'], credited=d['credited'],
+                               credit_seq=d['credit_seq']) for d in effective_decisions(db, t['id'])]
+        t['pending_cost_minor'] = sum(d['cost_minor'] for d in t['decisions'] if not d['credited'])
+        t['open_minor'] = t.pop('outstanding') - t['pending_cost_minor']
+        if t['submission'] == 'unknown':
+            fact = db.execute("SELECT data FROM events WHERE ticket=? AND kind='unknown' ORDER BY seq DESC LIMIT 1", (t['id'],)).fetchone()
+            obs = json.loads(fact[0]).get('observed', {}) if fact else {}
+            t.update(observed_minor=obs.get('accepted_minor'), observed_odds=obs.get('accepted_odds'))
+        result.append(t)
+    return result
+
+
+def plans(db, op):
+    if op['approved_plan']:
+        low = high = op['approved_plan']
+    elif op['state'] == 'allocated':
+        q = last_data(db, op['id'], 'quote')
+        low, high = q['first_rev'], q['last_rev']
+    else:
+        return []
+    return [decoded(p, 'rules', 'sequence', 'allocation', 'scenarios') for p in db.execute(
+        'SELECT * FROM plans WHERE op=? AND rev BETWEEN ? AND ? ORDER BY rev', (op['id'], low, high))]
+
+
+def actions(op, stopped):
+    if op['closed_us'] is not None:
+        return []
+    ts = op['tickets']
+    result = set()
+    for t in ts:
+        sub = t['submission']
+        if t.get('legacy_status') == 'unreviewed':
+            result.update(('legacy_confirm', 'legacy_exclude'))
+        elif sub == 'accepted':
+            if t['open_minor']:
+                result.add('decision')
+            if t['pending_cost_minor']:
+                result.add('credit')
+        elif sub in ('unknown', 'attempted', 'intent_recorded'):
+            result.update(('accept', 'reject', 'not_submitted'))
+            if sub != 'unknown':
+                result.add('unknown')
+            if not t['submitted_us']:
+                result.add('submitted')
+        elif t['hold_minor']:
+            result.add('not_submitted')
+            if sub != 'planned':
+                result.add('unknown')
+            if sub == 'preparing' and t['prepare_id']:
+                result.update(('prepared', 'prepare_failed'))
+    if op['reviews']:
+        result.add('resolve_review')
+    if ts and not op['reviews'] and all(t['submission'] in ('accepted','not_submitted','rejected') and
+            not (t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']) for t in ts):
+        result.add('close')
+    if not stopped and op['origin'] == 'scanner' and not op['reviews'] and not op['revoked']:
+        result.update({'selected': ['quote'], 'allocated': ['quote', 'reserve'], 'reserved': ['prepare'],
+                       'preparing': [] if any(t['submission'] == 'preparing' for t in ts) else ['prepare'],
+                       'all_prepared': ['ready'], 'awaiting_manual': ['intent'],
+                       'partially_submitted': ['continuation'] + (['intent'] if op['continuation'] else [])}.get(op['state'], []))
+    return sorted(result)
+
+
+def operation(db, id, now, stopped=False):
+    from ..allocation import exposure
+    op = decoded(one(db, 'SELECT * FROM operations WHERE id=?', (id,)), 'snapshot')
+    op['plans'] = plans(db, op)
+    op['tickets'] = tickets(db, id)
+    op['reviews'] = [dict(r) for r in db.execute('SELECT * FROM reviews WHERE op=? AND resolved_seq IS NULL', (id,))]
+    for t in op['tickets']:
+        t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
+    op['revoked'] = bool(last_data(db, id, 'revoked'))
+    cont = last_data(db, id, 'continuation')
+    if stopped or not cont or cont['version'] != op['version'] or cont['until_us'] <= now:
+        cont = None
+    op['continuation'] = cont
+    op['continuation_hash'] = cont and cont['continuation_hash']
+    outcomes = [leg['outcome'] for leg in op['snapshot']['legs']] if op['origin'] == 'scanner' else None
+    op['exposure'] = exposure(op['tickets'], outcomes) if op['tickets'] else None
+    op['allowed_actions'] = actions(op, stopped)
+    return op
+
+
+def overview(db, now, backed_up):
+    from .bettracker_accounts import accounts
+    rows = accounts(db, now)
+    totals = defaultdict(lambda: defaultdict(int))
+    for a in rows:
+        a['cancellation'] = 'unconfirmed'
+        a['auto_blockers'] = ['manual_only', 'no_provider_permit', 'no_idempotency', 'no_receipt_lookup']
+        for k in ('cash', 'held', 'available', 'open_cost'):
+            totals[a['currency'], a['scale']][k] += a[k]
+    by_currency = [dict(values, currency=c, scale=s, capital=values['cash']+values['open_cost'])
+                   for (c, s), values in sorted(totals.items())]
+    control = one(db, 'SELECT * FROM control')
+    alerts = [dict(r) for r in db.execute('''SELECT r.*,o.state FROM reviews r LEFT JOIN operations o ON o.id=r.op
+        WHERE r.resolved_seq IS NULL ORDER BY CASE o.state WHEN 'submission_unknown' THEN 0
+        WHEN 'partially_submitted' THEN 1 ELSE 2 END,r.due_us,r.opened_seq''')]
+    alerts.extend(dict(r) for r in db.execute('''SELECT o.id op, o.state reason FROM operations o
+        WHERE o.closed_us IS NULL AND o.state IN ('submitting','submission_unknown','partially_submitted',
+        'recovery_required','partially_refunded') AND NOT EXISTS(SELECT 1 FROM reviews r WHERE r.op=o.id
+        AND r.resolved_seq IS NULL) ORDER BY o.created_us'''))
+    from .bettracker_receipts import effective_decisions
+    for t in db.execute("SELECT id,op,account FROM tickets WHERE submission='accepted' AND decided_us IS NOT NULL"):
+        pending = sum(d['cost_minor'] for d in effective_decisions(db, t['id']) if not d['credited'])
+        if pending:
+            alerts.append(dict(reason='credit_pending', op=t['op'], ticket=t['id'],
+                               account=t['account'], pending_cost_minor=pending))
+    if not backed_up:
+        alerts.append({'reason': 'backup_required'})
+    return dict(as_of_us=now, mode='MANUAL', control=control['version'], stopped=bool(control['stopped']),
+                restore_pending=bool(control['restore_pending']), backup_verified=backed_up, accounts=rows,
+                totals_by_currency=by_currency, alerts=alerts, last_seq=last_seq(db))
+
+
+def replay(db, request_id, digest=None):
+    row = db.execute('SELECT digest,reply FROM commands WHERE request_id=?', (request_id,)).fetchone()
+    if not row:
+        return None
+    if digest and digest != row[0]:
+        raise BetError('idempotency_conflict', 409, 'Toto ID už patrí inému príkazu.')
+    reply = json.loads(row[1])
+    if 'error' in reply:
+        raise BetError(reply['error'], reply['status'], 'Nepovolený krok.', **reply['extra'])
+    for key in ('prefill', 'until_us', 'continuation_hash'):
+        reply['detail'].pop(key, None)
+    return dict(reply, duplicate=True, allowed_actions=[])
+
+
+def read(db, resource, filters, now, backed_up):
+    from .bettracker_reports import listing, report
+    if resource == 'overview':
+        require(not filters)
+        return overview(db, now, backed_up)
+    if resource == 'command':
+        require(set(filters) == {'request_id'})
+        check_id(filters['request_id'])
+        result = replay(db, filters['request_id'])
+        if result is None:
+            raise BetError('not_found', 404, 'Príkaz sa nenašiel.')
+        return result
+    if resource == 'report':
+        return report(db, filters, now)
+    require(resource in ('operations', 'tickets', 'audit'))
+    result = listing(db, resource, filters, now)
+    if resource == 'operations' and filters.get('id') and result['items']:
+        stopped = not backed_up or one(db, 'SELECT stopped FROM control')[0]
+        result['items'] = [operation(db, item['id'], now, stopped) for item in result['items']]
+    return result
