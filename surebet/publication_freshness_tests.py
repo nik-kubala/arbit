@@ -133,17 +133,24 @@ def _guard_publish_path():
             #    Rozhoduje posledné potvrdenie trhu v store, nie čas zamrznutý v kurze tipu.
             with patch("time.time", return_value=NOW + 31.0):
                 assert not allowed(sb), "31 s noha nemá prejsť publikačnou bránou"
-            _age_quotes(sb, 5.0, book="AlphaSK")
 
             # 2) ROI ≥ 20 %: vynútená revalidácia je trvalá, kým nohy neobstoja po detekcii.
             rich = replace(sb, profit_pct=22.0)
             assert not allowed(rich), "ROI ≥ 20 % bez čerstvého potvrdenia sa nesmie publikovať"
             key = f"{sb.event.id}|{sb.market}"
-            # ani pri 3 s nohách z času PRED detekciou tip neprejde – potvrdenie musí byť novšie
+            # Potvrdenie najneskôr v okamihu detekcie nestačí.
             assert not allowed(rich), "nohy potvrdené pred detekciou nespĺňajú revalidáciu"
             # nohy potvrdené po detekcii: revalidácia obstála, publikácia prejde (bez ROI stropu)
             with patch("time.time", return_value=NOW + 2.0):
-                _age_quotes(rich, -1.0)
+                # Zmeň iba kópiu tipu, nie nemenný export ani stav zdroja.
+                rich.event.detach_markets()
+                for leg in rich.legs:
+                    old = leg.quote
+                    leg.updated = NOW + 1.0
+                    leg.quote = replace(old, updated=leg.updated)
+                    quotes = rich.event.markets[rich.market][leg.outcome]
+                    i, = (i for i, quote in enumerate(quotes) if quote is old)
+                    quotes[i] = leg.quote
                 assert not allowed(rich), "novší čas tipu bez potvrdenia presných trhov nesmie stačiť"
                 for book, fx in fixtures.items():
                     # Obnov iba presný trh, hlavička zápasu ostáva na pôvodnom čase.
@@ -243,7 +250,6 @@ def _telegram_actionable():
             # potvrdenie trhu v store staršie než 30 s (rozhoduje store, nie zamrznutý čas kurzu tipu)
             with patch("time.time", return_value=NOW + 31.0):
                 assert not telegram_calc._current_tip(tip), "31 s nohy nemajú obstáť v akčnej revalidácii"
-            _age_quotes(sb, 5.0)
             assert telegram_calc._current_tip(tip)
             # zdieľaná pamäť revalidácií: tip s ROI ≥ 20 % potvrdením pred detekciou neobstojí
             rich = replace(sb, profit_pct=22.0)
