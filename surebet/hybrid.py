@@ -139,6 +139,7 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
     for ev in events:
         if ev.live:
             continue
+        ev.detach_markets()
         for outcomes in ev.markets.values():
             for outcome, quotes in outcomes.items():
                 outcomes[outcome] = clean_quotes(quotes, now)

@@ -112,6 +112,12 @@ def run():
     g = matcher._copy(b, snapshot=True)
     _replace_quotes(g, None, 'BookA')
     assert not g.markets['h2h']['home'] and b.markets['h2h']['home'][0] is q
+    # Hybridný tieň si skladá vlastné skupiny mimo ostrého skenu.
+    from .hybrid import apply
+    [shadow] = matcher.merge_sources([[b], []])
+    apply([shadow], now=clock(), dry=True, requests=False)
+    shadow.markets['h2h']['home'].clear()
+    assert b.markets['h2h']['home'][0] is q
 
     from .publication_tests import _duo, _case, NOW
     from .match_store import EvidenceSnapshot
