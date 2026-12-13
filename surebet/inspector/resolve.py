@@ -108,15 +108,22 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
     nezmení, kým sa niečo nezmení – vyradenie trvá dlhšie, nikdy kratšie."""
     if len(entries) > 1:
         entries = sorted(entries, key=lambda e: e[0].id)
-    key = tuple((s.id, id(fx), s.available, s.why, s.priority) for s, fx in entries)
+    key = tuple((s.id, (getattr(s.view, "fixture_revisions", None) or {}).get(fid), s.available, s.why, s.priority)
+                for s, _ in entries)
     hit = memo.get(fid) if memo is not None else None
-    if hit is not None and hit[0] == key:       # Resolution drží zápasy -> id() z kľúča ostanú platné
+    if hit is not None and hit[0] == key and all(
+            old is fx for (_, old), (_, fx) in zip(hit[1].entries, entries)):
+        # Staršie čítanie nesmie dostať nový deadline. Bez revízií ostáva pôvodný mutable režim.
         res = hit[1]
-        res.entries = entries
-        if res.header is not None:              # deadline sa posúva s každou dávkou (aj prázdnou) – obnoviť
+        if any(row[1] is not None for row in key):
+            res = replace(res, entries=entries)
+        else:
+            res.entries = entries
+        if res.header is not None:
             dl = {s.id: s.view.deadline for s, _fx in entries}
             res.deadline = dl[res.header]
             res.origin = {mid: (sid, dl[sid]) for mid, (sid, _d) in res.origin.items()}
+        memo[fid] = (key, res)  # staré entries držia celý SourceView
         return res
     res = _resolve(fid, entries, gone)
     if memo is not None:
@@ -242,10 +249,13 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        tokens = {stream.id: (stream.view.fixture_tokens or {}).get(r.fid) for stream, _ in r.entries}
+        tokens = {stream.id: (getattr(stream.view, "fixture_tokens", None) or {}).get(r.fid)
+                  for stream, _ in r.entries}
         origins = {mid: (source, deadline, tokens[source]) for mid, (source, deadline) in r.origin.items()}
+        revision = next(((getattr(s.view, "fixture_revisions", None) or {}).get(r.fid)
+                         for s, _ in r.entries if s.id == r.header), None)
         ev = bridge._event(fx, r.header, bookmaker, now, rep, r.deadline, origin=origins,
-                           token=tokens.get(r.header), cache=cache)
+                           token=tokens.get(r.header), revision=revision, cache=cache)
         if ev is not None:
             events.append(ev)
     if static is not None:

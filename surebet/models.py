@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import count
+from threading import RLock
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -26,6 +30,123 @@ class Quote:
     continuity: tuple[str, int, int] | None = None   # token spojitosti: (store, prúd, zápas) – removal/re-add, medzera, epócha
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _SnapshotQuote:
+    """Nemenný PREMATCH výber. Ostatné polia Quote most nikdy nenapĺňa."""
+    bookmaker: str
+    price: float
+    link: str | None
+    updated: float
+    ref: str
+    expires: float
+    trace: str
+    continuity: tuple[str, int, int]
+    slip = where = origin = None
+
+    def __repr__(self):
+        return repr(Quote(self.bookmaker, self.price, self.link, self.updated, ref=self.ref,
+                          expires=self.expires, trace=self.trace, continuity=self.continuity))
+
+
+_projections = count(1)
+_materialize = RLock()
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class SnapshotMarkets(Mapping):
+    """Ceny a ich pôvod sa nemenia po heartbeate. Deadline patrí konkrétnemu pohľadu.
+
+    Každá nová projekcia (aj po vypršaní časti trhov) má vlastné poradové číslo.
+    Skupina odkazuje na natívne pohľady v poradí zlúčenia, nikdy nekopíruje Quote.
+    """
+    revision: tuple
+    deadlines: tuple
+    expiries: tuple
+    updates: tuple
+    _data: Mapping | None
+    _parts: tuple = ()
+    _view: Mapping | None = field(default=None, init=False)
+
+    @classmethod
+    def native(cls, data, deadline, revision, expiries, updates):
+        rows = MappingProxyType({m: tuple(qs) for m, qs in data.items()})
+        return cls((next(_projections), revision), (deadline,), tuple(expiries), tuple(updates), rows)
+
+    @property
+    def single(self):
+        return self._data is not None
+
+    def retime(self, deadline):
+        assert self.single
+        return SnapshotMarkets(self.revision, (deadline,), self.expiries, self.updates, self._data)
+
+    def join(self, member, swapped):
+        parts = self._parts or ((self, False),)
+        return SnapshotMarkets((self.revision, member.revision, swapped), self.deadlines + member.deadlines,
+                               self.expiries + member.expiries, self.updates + member.updates,
+                               None, parts + ((member, swapped),))
+
+    def _build(self):
+        markets = {}
+        if self.single:
+            dl = self.deadlines[0]
+            for key, rows in self._data.items():
+                outs = {}
+                for role, book, price, link, at, fid, end, trace, token in rows:
+                    q = _SnapshotQuote(book, price, link, at, fid, end if dl is None or end <= dl else dl,
+                                       trace, token)
+                    outs.setdefault(role, []).append(q)
+                markets[key] = MappingProxyType({o: tuple(qs) for o, qs in outs.items()})
+        else:
+            from .markets import swapped_key, swapped_outcome
+            for i, (src, swapped) in enumerate(self._parts):
+                part = src._read()
+                if swapped:
+                    part = {swapped_key(m): {swapped_outcome(m, o): qs for o, qs in outs.items()}
+                            for m, outs in part.items()}
+                for m, outs in part.items():
+                    if not i or (m not in markets and outs):
+                        markets[m] = outs if not swapped else MappingProxyType(outs)
+                    elif outs:
+                        joined = dict(markets[m])
+                        for o, qs in outs.items():
+                            joined[o] = joined.get(o, ()) + qs
+                        markets[m] = MappingProxyType(joined)
+        return MappingProxyType(markets)
+
+    def _read(self):
+        # Publikácia vyžaduje `leg.quote is native_quote`, aj pri súbežnom prvom čítaní.
+        if self._view is None:
+            with _materialize:
+                if self._view is None:
+                    object.__setattr__(self, '_view', self._build())
+        return self._view
+
+    def __getitem__(self, key):
+        return self._read()[key]
+
+    def __iter__(self):
+        return iter(self._data if self.single else self._read())
+
+    def __len__(self):
+        return len(self._data if self.single else self._read())
+
+    def values(self):
+        return self._read().values()
+
+    def items(self):
+        return self._read().items()
+
+    def mutable(self):
+        return {m: {o: list(qs) for o, qs in outs.items()} for m, outs in self.items()}
+
+    def __repr__(self):
+        return repr(self.mutable())
+
+    def __deepcopy__(self, memo):
+        return self
+
+
 @dataclass
 class Event:
     """Zápas so všetkými kurzami zo všetkých stávkoviek.
@@ -41,7 +162,7 @@ class Event:
     home: str
     away: str
     start: datetime
-    markets: dict[str, dict[str, list[Quote]]] = field(default_factory=dict)
+    markets: dict[str, dict[str, list[Quote]]] | SnapshotMarkets = field(default_factory=dict)
     live: bool = False
     score: str | None = None      # "1-0" (futbal, esporty) – kontrola, že obe stávkovky majú rovnaký stav
     clock: str | None = None      # napr. "67'" alebo "3. mapa"
@@ -60,8 +181,14 @@ class Event:
     identity_extra_headers: tuple[tuple[str, float, str, str, str], ...] = ()
     native_start: float | None = None  # presný Unix čas zo zdroja, datetime má iba mikrosekundy
     esport_game: str | None = None     # kanonický herný titul pre sport=="esports" (napr. "cs", "lol", "dota")
+    registry_revision: str | None = field(default=None, repr=False, compare=False)
+
+    def detach_markets(self) -> None:
+        if isinstance(self.markets, SnapshotMarkets):
+            self.markets = self.markets.mutable()
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:
+        self.detach_markets()
         self.markets.setdefault(market, {}).setdefault(outcome, []).append(quote)
 
 

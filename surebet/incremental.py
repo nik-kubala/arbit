@@ -19,6 +19,8 @@ Mimo pamäte zostáva všetko, čo nie je funkciou častí zápasu: zoradenie, t
 iba pri zápasoch s tipom, párovanie. SILENT_BOOKS je samostatná sada parametrov (exclude). Počítadlá
 lievika (`stats`) a neznáme funkcie `family` idú plným výpočtom. Pre Inspector kľúč zahŕňa snímku
 rodín z daného cyklu. `check_every` > 0 porovná s plným prepočtom.
+Pri nemenných PREMATCH trhoch stačí na opätovné použitie signatúr zhodná revízia
+a rovnaká platnosť všetkých hraníc. Čiastočná zmena stále využije pamäť po trhoch.
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ from collections import Counter
 from types import BuiltinMethodType
 
 from . import arbitrage
-from .models import Event, Leg, Surebet
+from .models import Event, Leg, SnapshotMarkets, Surebet
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +93,15 @@ def _unchanged(prev, outs, now, max_age_sec):
                 return False
             i += 4
     return True
+
+
+def _snapshot_key(snap: SnapshotMarkets, registry, now: float, max_age_sec) -> tuple:
+    # Rovnosť platí. Oddelené predikáty zachovajú aj druhú expiráciu, posun deadline
+    # bez zmeny ceny a návrat hodín; vek počítaj odčítaním ako v _bits.
+    return (snap.revision, registry, max_age_sec,
+            tuple(d is None or now <= d for d in snap.deadlines),
+            tuple(now <= e for e in snap.expiries),
+            tuple(now - u <= max_age_sec for u in snap.updates) if max_age_sec else ())
 
 
 def signature(ev: Event, now: float, max_age_sec: float | None) -> dict[str, tuple]:
@@ -168,7 +179,7 @@ class ArbMemo:
 
     def __init__(self, check_every: int = 0, max_entries: int = 4_000_000):
         self.memo: dict = {}
-        self.sigs: dict = {}               # (ev.id, *členovia) -> [generácia, {trh: plochá signatúra}]
+        self.sigs: dict = {}               # (ev.id, *členovia) -> [generácia, signatúry, kľúč snímky]
         self.size = 0                      # uložené hodnoty vo všetkých kľúčoch (strop pamäte spolu s len(sigs))
         self.fam: tuple | None = None      # BOOK_FAMILY, s ktorým pamäť vznikla
         self.gen = 0
@@ -194,31 +205,40 @@ class ArbMemo:
             return None
 
     def _signatures(self, events: list[Event], now: float, max_age_sec: float | None) -> list:
-        """Aj pri nových Quote porovnaj obsah a aktuálnu platnosť. Členovia rozlišujú skupiny s rovnakým id."""
+        """Členovia rozlišujú skupiny s rovnakým id. Každý natívny snapshot je z jednej knihy a datovaný."""
         if len(events) > self.max_entries:
             self._overflow()
         cache, gen = self.sigs, self.gen
         hits = misses = 0
         out = []
         for ev in events:
-            if _dated_single(ev):
+            mk = ev.markets
+            snap = type(mk) is SnapshotMarkets
+            dated_single = mk.single if snap else _dated_single(ev)
+            if dated_single:
                 out.append(None)
                 continue
             ekey = (ev.id, *ev.members)
             old = cache.get(ekey)
             if old is None:
                 self._reserve()
-            old = old[1] if old is not None else {}
+            oldsig = old[1] if old is not None else {}
+            key = _snapshot_key(mk, ev.registry_revision, now, max_age_sec) if snap else None
+            if snap and old is not None and old[2] == key:
+                old[0] = gen
+                hits += len(oldsig)
+                out.append(oldsig)
+                continue
             sig = {}
-            for m, outs in ev.markets.items():
-                prev = old.get(m)
+            for m, outs in mk.items():
+                prev = oldsig.get(m)
                 if prev is not None and _unchanged(prev, outs, now, max_age_sec):
                     hits += 1
                     sig[m] = prev
                 else:
                     misses += 1
                     sig[m] = market_signature(m, outs, now, max_age_sec)
-            cache[ekey] = [gen, sig]
+            cache[ekey] = [gen, sig, key]
             out.append(sig)
         self.sig_hits += hits
         self.sig_misses += misses
@@ -325,7 +345,7 @@ class ArbMemo:
                 proof.instance, tuple(proof.signatures.items()), tuple(ev.orient.items()),
                 tuple((mid, n.score, n.league) for mid, n in proof.native.items()))
             # Číselné jednotky nižšie sú bez identity, ale výsledok zápasu ňou nesmie prežiť.
-            slot = self._slot(("event", ev.sport, identity_key, *sig.values()))
+            slot = self._slot(("event", ev.sport, identity_key, ev.registry_revision, *sig.values()))
             rows = slot.get(pk) if slot is not None else None
             if rows is not None:
                 self.hits += 1
@@ -441,7 +461,7 @@ class ArbMemo:
         for ev, sig in zip(events, sigs):
             if sig is None:
                 continue
-            slot = self._slot(("event", ev.sport, *sig.values()))
+            slot = self._slot(("event", ev.sport, ev.registry_revision, *sig.values()))
             k = slot.get(pk) if slot is not None else None
             if k is None:
                 k = arbitrage._undated([ev], max_age_sec, books, exclude, now)

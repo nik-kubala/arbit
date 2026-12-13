@@ -769,15 +769,18 @@ def test_bridge_empty_roles() -> None:
     ev = bridge._event(fx, "prematch", "BookA", 1000., report)
     assert set(ev.markets) == {"h2h"} and report.market_rejections == {"no_offered_selection": 1}
 
-    # Aj riedky export bez prvej roly/ceny musí aktualizovať ostatné trhy bez zmeny originálu.
-    memo = {}
-    ev = bridge._event(replace(fx, markets=(m, b)), "prematch", "BookA", 1000.,
-                       bridge.Report("BookA", False, 1000.), 1030., token=("test", 1, 1), cache=({}, memo))
-    for empty in ({}, {"yes": []}):
-        old = replace(memo["f"], markets={**ev.markets, "btts": empty})
-        fresh = bridge._retime(old, 1032.)
-        assert fresh.markets["btts"] == empty and fresh.markets["h2h"]["home"][0].expires == 1032.
-        assert old.markets["h2h"]["home"][0].expires == 1030.
+    # Krátky trh pri posune deadline zanikne, dlhý si zachová vlastný vek.
+    clock = Clock(1000.)
+    store = OddsStore(clock, identity_index=True)
+    mixed = replace(fx, markets=(m, replace(b, max_age=1.)))
+    assert store.apply(snap([mixed], clock())).status == APPLIED
+    [original], _ = bridge.export(store, 'BookA', False, clock())
+    clock.t = 1002.
+    assert store.apply(delta(clock(), 2, 1)).status == APPLIED
+    [new], _ = bridge.export(store, 'BookA', False, clock())
+    assert 'btts' not in new.markets and 'btts' in original.markets
+    assert new.markets['h2h']['home'][0].expires == 1032.
+    assert original.markets['h2h']['home'][0].expires == 1030.
 
 
 def test_bridge_clock_and_price() -> None:

@@ -1,0 +1,135 @@
+"""PREMATCH: zdieľané ceny bez zdieľaných mutácií; súčasné čítanie cez dve projekcie."""
+import json
+import math
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
+
+from . import arbitrage, matcher, publication
+from .incremental import ArbMemo, signature
+from .ingestion import bridge, vectors
+from .ingestion.tests import APPLIED, Clock, OddsStore, delta, fix, snap, winner3
+from .inspector.resolve import Stream, resolve_fixture
+
+
+def _boundaries(group, sources, now):
+    """Tá istá cena; čas môže prekročiť ľubovoľný počet hraníc aj ísť späť."""
+    memo = ArbMemo()
+    a, b = [events[0].markets for events in sources]
+    for left, right in ((10., 20.), (50., 70.), (None, None), (1., 10.)):
+        group.markets = a.retime(None if left is None else now + left).join(
+            b.retime(None if right is None else now + right), False)
+        for age in (None, 0., 15., 25.):
+            for dt in (0., 1., 10., 20., 50., 70., 595., 700., 10., 0.):
+                for t in (now + dt, math.nextafter(now + dt, math.inf)):
+                    sigs = memo.signatures([group], t, age)
+                    assert sigs == [signature(group, t, age)]
+                    kw = dict(now=t, max_age_sec=age)
+                    assert memo.find_surebets([group], **kw) == arbitrage.find_surebets([group], **kw)
+            memo.sweep()
+    assert not memo.failures
+
+
+def run():
+    clock = Clock(1000.)
+    store = OddsStore(clock, identity_index=True)
+    memo = {}
+    sent, received = {}, {}
+
+    def read(b):
+        header, *rows = [json.loads(chunk) for chunk in vectors.encode(b, sent)]
+        b = vectors.decode(header, rows, received)
+        clock.t = b.at
+        assert store.apply(b).status == APPLIED
+        [s] = store.sources('BookA')
+        r = resolve_fixture('f', [(Stream(s, True, ()), s.fixtures[0])], memo)
+        [e], _ = bridge.export(store, 'BookA', False, b.at)
+        return e, r, s.fixture_revisions['f']
+
+    m0 = winner3('w', 2., 3., 4., confirmed_at=1000., type_id='native', note='unchanged',
+                 observed_at=999., source_ts=998., transport='wire', max_age=60.,
+                 extra={'native': ['x', {'value': 2.5}]})
+    fx = fix('f', [m0], 1000.)
+    a, r, v = read(snap([fx], 1000.))
+    b, s, w = read(delta(1002., 2, 1))
+    assert (r.deadline, s.deadline) == (1030., 1032.) and v == w
+    assert a.markets.revision == b.markets.revision
+    m = b.markets.join(a.markets, True)
+    barrier = Barrier(8)
+
+    def access(i):
+        barrier.wait()
+        return (b.markets if i % 2 else m)['h2h']['home'][0]
+
+    with ThreadPoolExecutor(8) as pool:
+        quotes = list(pool.map(access, range(8)))
+    q = quotes[0]
+    assert all(x is q for x in quotes) and q.expires == 1032.
+    assert m['h2h']['home'][1] is a.markets['h2h']['away'][0]
+    assert m['h2h']['home'][1].expires == 1030.
+    try:
+        q.price = 9.
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError('mutated shared price')
+    try:
+        m['h2h']['home'] = ()
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('mutated shared outcomes')
+    # Dva natívne trhy, rovnaký kanonický kľúč, rôzne TTL. Prvý nesmie prežiť v pamäti.
+    from .ingestion.tests import RANGE, Market, Semantics, sel
+    goals = Semantics(RANGE, 1, unit="goals")
+    early = Market("mg", "Multigóly", (sel("a", 9.5, "0:0"),), semantics=goals, max_age=5.)
+    late = Market("ex", "Presne", (sel("b", 9., "0:0"), sel("c", 4., "1:1")), semantics=goals)
+    collision = OddsStore(clock, identity_index=True)
+    assert collision.apply(snap([replace(fx, markets=(early, late))], 1000.)).status == APPLIED
+    [original], _ = bridge.export(collision, 'BookA', False, clock())
+    assert original.markets['range']['0:0'][0].price == 9.5
+    joined = replace(original, markets=original.markets.join(a.markets, False))
+    cache = ArbMemo()
+    for t in (1005., 1005.01, 1005., 1006.):
+        assert cache.signatures([joined], t, None) == [signature(joined, t, None)]
+    [later], _ = bridge.export(collision, 'BookA', False, 1006.)
+    assert later.markets['range']['0:0'][0].price == 9.
+    c, rc, z = read(delta(1003., 3, 2, market_confirmed=(('f', 'w', 1003.),)))
+    [market] = rc.fixture.markets
+    expected = replace(m0, confirmed_at=1003.)
+    assert market == expected and market.extra == expected.extra
+    assert r.fixture.markets[0].confirmed_at == 1000.
+    assert z > w and b.markets.revision != c.markets.revision
+    assert c.markets['h2h']['home'][0].updated == 1003. and q.updated == 1000.
+    refreshed = replace(fx, markets=(replace(fx.markets[0], confirmed_at=1004.),))
+    d, _, k = read(delta(1004., 4, 3, fixtures=[refreshed]))
+    assert k > z and k[1:] == ('e1', 4)
+    assert d.markets['h2h']['home'][0].updated == 1004. and q.updated == 1000.
+    e, _, j = read(snap([fx], 1005., epoch='e2'))
+    assert j > k and j[1:] == ('e2', 1)
+    assert e.markets['h2h']['home'][0].continuity != q.continuity
+    from .main import _replace_quotes
+    g = matcher._copy(b, snapshot=True)
+    _replace_quotes(g, None, 'BookA')
+    assert not g.markets['h2h']['home'] and b.markets['h2h']['home'][0] is q
+
+    from .publication_tests import _duo, _case, NOW
+    from .match_store import EvidenceSnapshot
+    fixtures, evidence, *_ = _case(_duo())
+    sources = []
+    for book, fx in fixtures.items():
+        lane = OddsStore(Clock(NOW), identity_index=True)
+        assert lane.apply(snap([fx], NOW, book=book)).status == APPLIED
+        sources.append(bridge.export(lane, book, False, NOW)[0])
+    assert all(events[0].markets.single for events in sources)
+    engine = ArbMemo()
+    changed = EvidenceSnapshot(NOW, True, evidence.records, evidence.denied | {'unrelated-pair'})
+    assert changed.revision != evidence.revision
+    for registry in (evidence, evidence, changed):
+        [group] = matcher.resolve_verified(sources, evidence=registry).confirmed
+        assert group.registry_revision == registry.revision
+        [tip] = engine.find_surebets([group], now=NOW)
+        assert publication.validate(tip, registry, NOW) is None
+    assert engine.hits == 1 and engine.misses == 2
+    _boundaries(group, sources, NOW)
+    print('Snapshot, heartbeat, concurrent identity, registry and publication OK')

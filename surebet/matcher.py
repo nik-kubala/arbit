@@ -31,7 +31,7 @@ from itertools import combinations
 
 from . import identity as _identity
 from .markets import side_free, swapped_key, swapped_outcome
-from .models import Event, ProvisionalGroup, Resolution, canonical_event_id
+from .models import Event, ProvisionalGroup, Resolution, SnapshotMarkets, canonical_event_id
 
 STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
              "sv", "ssc", "us", "ud", "cd", "sd", "ca", "rc", "rcd", "calcio", "club", "esports", "team",
@@ -870,9 +870,11 @@ def _expand_abbr(short: list[str], full: list[str]) -> list[str]:
     return out
 
 
-def _copy(ev: Event) -> Event:
-    """Kópia so samostatnými zoznamami kurzov – zdroje si dáta cachujú, nesmú sa meniť."""
+def _copy(ev: Event, *, snapshot: bool = False) -> Event:
+    """Zdieľaj len nemenný snapshot pri skladaní skupiny; na úpravy vždy vlastné zoznamy."""
     out = copy.copy(ev)
+    if snapshot and type(ev.markets) is SnapshotMarkets:
+        return out
     out.markets = {m: {o: list(q) for o, q in outs.items()} for m, outs in ev.markets.items()}
     return out
 
@@ -881,6 +883,7 @@ def _swap_sides(ev: Event) -> None:
     ev.home, ev.away = ev.away, ev.home
     if ev.participant_ids:
         ev.participant_ids = ev.participant_ids[::-1]
+    ev.detach_markets()
     ev.markets = {swapped_key(key): {swapped_outcome(key, o): qs for o, qs in out.items()}
                   for key, out in ev.markets.items()}
 
@@ -1478,13 +1481,18 @@ def _join(target: Event, ev: Event, rel: str) -> None:
     Člen sa nekopíruje: zoznamy kurzov sa pridávajú do vlastných zoznamov skupiny (extend),
     prázdny zoznam trh/výsledok nevytvorí – rovnako ako add_quote po jednom kurze."""
     markets = ev.markets
-    if rel == "swapped":     # ako _swap_sides: rovnaké kľúče (pri kolízii vyhrá neskorší)
-        markets = {swapped_key(key): {swapped_outcome(key, o): qs for o, qs in out.items()}
-                   for key, out in markets.items()}
+    swapped = rel == "swapped"
     target.orient[ev.id] = rel
     target.members = sorted(target.members + [ev.id])
     target.canonical_id = canonical_event_id(target.members)
     target.orient_sig = {**getattr(target, "orient_sig", {}), ev.id: (ev.home, ev.away)}   # členov vlastný zápis strán, pred prehodením
+    if type(target.markets) is SnapshotMarkets and type(markets) is SnapshotMarkets:
+        target.markets = target.markets.join(markets, swapped)
+        return
+    target.detach_markets()
+    if swapped:     # ako _swap_sides: rovnaké kľúče (pri kolízii vyhrá neskorší)
+        markets = {swapped_key(key): {swapped_outcome(key, o): qs for o, qs in out.items()}
+                   for key, out in markets.items()}
     own = target.markets
     for market, outcomes in markets.items():
         for outcome, quotes in outcomes.items():
@@ -1524,7 +1532,7 @@ def merge_sources(
 
     def _prom(ev0: Event, si: int, pre: frozenset) -> Event:
         """Nová samostatná skupina + registrácia do indexu (zdieľaná cesta)."""
-        ev = _copy(ev0)
+        ev = _copy(ev0, snapshot=True)
         _promote(ev, si)
         merged.append(ev)
         used[id(ev)] = {si}
@@ -2828,7 +2836,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
         if len(proven) < len(items):
             decision(members, "identity_partial_cohort_unverified_member")
         founder, sig = proven[0]
-        g = _copy(founder)
+        g = _copy(founder, snapshot=True)
         _promote(g, 0)
         for ev, member in proven[1:]:
             _join(g, ev, _verified_orientation(sig, member))
@@ -2875,7 +2883,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 continue
             founder_id = mids[0]
             founder, fsig = by_id[founder_id], sigs[founder_id]
-            g = _copy(founder)
+            g = _copy(founder, snapshot=True)
             _promote(g, 0)
             for mid in mids[1:]:
                 _join(g, by_id[mid], orients[mid])
@@ -2908,9 +2916,11 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
             decision(pending, "identity_unverified_candidate")
     for ev in events:
         if ev.id not in grouped:
-            solo = _copy(ev)
+            solo = _copy(ev, snapshot=True)
             _promote(solo, 0)
             solo.identity_proof = None
             confirmed.append(solo)
+    for group in confirmed:
+        group.registry_revision = evidence.revision
     return Resolution(sorted(confirmed, key=lambda ev: ev.id), decisions=sorted(
         decisions, key=lambda d: (d["members"], d["reasons"])))

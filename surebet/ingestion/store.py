@@ -21,7 +21,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, replace
 
 from ..identity import exact_name, participant_parts
-from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health,
+from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Market,
                        bad_markets, batch_problems, fixture_problems, market_confirmed_at)
 
 APPLIED, DUPLICATE, GAP, REJECTED = "applied", "duplicate", "gap", "rejected"
@@ -100,6 +100,7 @@ class _Entry:
     rev: int        # revízia poslednej zmeny obsahu
     crev: int       # revízia posledného potvrdenia (>= rev)
     continuity: int  # revízia vstupu tejto inštancie do súvislého použiteľného stavu
+    revision: tuple[int, str, int]  # posledný zápis, epocha a seq producenta, nie heartbeat
     mrev: int = 0   # revízia posledného potvrdenia jednotlivého trhu (`market_confirmed`)
     mconf: dict[str, int] | None = None   # ID trhu -> revízia jeho posledného potvrdenia
 
@@ -143,6 +144,7 @@ class SourceView:
     deadline: float | None = None   # dokedy je zdroj použiteľný bez ďalšej dávky (prijatie + health.ttl)
     fixture_tokens: dict[str, tuple[str, int, int]] | None = None
     batch_at: float | None = None   # čas producenta; na rozdiel od received sa neorezáva hodinami čitateľa
+    fixture_revisions: dict[str, tuple[int, str, int]] | None = None
 
 
 class OddsStore:
@@ -219,10 +221,11 @@ class OddsStore:
                             self._tomb(src, fid)
                             e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
                         e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
+                        e.revision = (e.crev, b.epoch, b.seq)
                 if b.market_confirmed:
-                    self._market_confirmed(src, b.market_confirmed, now, validated)
+                    self._market_confirmed(src, b, now, validated)
             for fx in b.fixtures:
-                stored = self._upsert(src, fx, now)
+                stored = self._upsert(src, fx, now, b)
                 if validated is not None and isinstance(fx.id, str):
                     validated[fx.id] = stored
             if not was_usable or b.epoch != src.epoch or (b.kind == SNAPSHOT and had_entries):
@@ -239,10 +242,10 @@ class OddsStore:
                 src.coverage = b.coverage
             return Applied(APPLIED)
 
-    def _market_confirmed(self, src: _Source, triples, now: float, validated: dict | None) -> None:
+    def _market_confirmed(self, src: _Source, batch: Batch, now: float, validated: dict | None) -> None:
         """Posun času potvrdenia jednotlivých trhov; obsah ani ostatné trhy zápasu sa nemenia."""
         by_fixture: dict[str, list[tuple[str, float]]] = {}
-        for fid, mid, at in triples:
+        for fid, mid, at in batch.market_confirmed:
             by_fixture.setdefault(fid, []).append((mid, at))
         for fid, moves in by_fixture.items():
             e = src.entries.get(fid)
@@ -258,7 +261,11 @@ class OddsStore:
                 if current is None:      # neznámy trh alebo trh bez vlastného času: nič sa nedomýšľa
                     src.counters["market_confirmed_unknown"] += 1
                 elif at > current:
-                    markets[i] = replace(markets[i], confirmed_at=at)
+                    # Aj 50-tisíc potvrdení v jednej dávke. Neskúmaj polia dataclass pre každý trh.
+                    m = markets[i]
+                    markets[i] = (Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics,
+                                         m.note, m.observed_at, m.source_ts, m.transport, at, m.max_age, m.extra)
+                                  if type(m) is Market else replace(m, confirmed_at=at))
                     moved.append(mid)
                 else:
                     src.counters["market_confirmed_stale"] += 1
@@ -269,6 +276,7 @@ class OddsStore:
                 e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
             rev = self._bump()
             e.fixture, e.mrev = replace(e.fixture, markets=tuple(markets)), rev
+            e.revision = (rev, batch.epoch, batch.seq)
             if e.mconf is None:
                 e.mconf = {}
             for mid in moved:
@@ -325,7 +333,7 @@ class OddsStore:
         self._index_fixture(src, entry.fixture, False)
         self._tomb(src, fid)
 
-    def _upsert(self, src: _Source, fx: Fixture, now: float) -> Fixture | None:
+    def _upsert(self, src: _Source, fx: Fixture, now: float, batch: Batch) -> Fixture | None:
         bad = fixture_problems(fx)
         if bad:
             src.counters["rejected_fixtures"] += 1
@@ -365,7 +373,7 @@ class OddsStore:
                 continuity = old.continuity
             else:
                 self._tomb(src, fx.id)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte
-        src.entries[fx.id] = _Entry(fx, rev, rev, continuity)
+        src.entries[fx.id] = _Entry(fx, rev, rev, continuity, (rev, batch.epoch, batch.seq))
         # Tomb po odstránení ostáva aj po opätovnom pridaní: delta ho pošle ako `removed` a čitateľ
         # zápas pridá nanovo (reset spojitosti). Starý producent ho mazal, takže re-add splynul s updatom.
         return fx
@@ -485,7 +493,9 @@ class OddsStore:
                     src.received + src.health.ttl if src.received else None,
                     {fid: self._token(src, entry) for fid, entry in src.entries.items()}
                     if fixtures and self._identity is not None and usable else None,
-                    src.at if src.received else None))
+                    src.at if src.received else None,
+                    {fid: entry.revision for fid, entry in src.entries.items()}
+                    if fixtures and self._identity is not None and usable else None))
             return out
 
     def needs_snapshot(self, bookmaker: str, source: str) -> bool:

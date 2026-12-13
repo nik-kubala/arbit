@@ -359,8 +359,8 @@ def _fallback() -> None:
     got = eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
     assert eng.failures == 1 and _rows(got) == _rows(ref) and not eng.memo, "výnimka musí vrátiť plný prepočet"
     eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
-    for k, (gen, ms) in eng.sigs.items():                # pokazená pamäť signatúr: classify ide ďalej bez nich
-        eng.sigs[k] = [gen, {m: ("zlá",) for m in ms}]
+    for entry in eng.sigs.values():                # pokazená pamäť signatúr: classify ide ďalej bez nich
+        entry[1] = {m: ("zlá",) for m in entry[1]}
     kw = dict(total_stake=100.0, min_profit=-1.5, max_age_sec=600, now=world.now)
     a = arbitrage.classify_opportunities(res.confirmed, res.provisional, **kw)
     b = arbitrage.classify_opportunities(res.confirmed, res.provisional, engine=eng, **kw)

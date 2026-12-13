@@ -27,6 +27,7 @@ from .scanner_arb_history import (begin_quiesce, detected, decided, drain_histor
                                   scan_admissible)
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
 from .match_store import evidence_snapshot, note_candidate
+from .models import SnapshotMarkets
 from .publication import delivery_id, native_fields, validate_current
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk, send_checked
 from .tracker import TipTracker
@@ -765,6 +766,7 @@ def _apply_b365(ev, fresh, partial: bool = False) -> None:
     fresh = _copy(fresh)
     if similarity(fresh.home, ev.away) > similarity(fresh.home, ev.home):
         _swap_sides(fresh)
+    ev.detach_markets()
     for key, outs in ev.markets.items():
         if partial and key not in fresh.markets:
             continue
@@ -919,6 +921,7 @@ def _replace_quotes(ev, fresh, bookmaker: str) -> None:
     #2 (11. 11.): ak zdroj v čerstvom výpise vymenil poradie účastníkov, uložená orientácia
     už neplatí – kurzy so stranami sa zahodia (zostanú len bezstranné), kým párovanie nerozhodne znova."""
     from .matcher import _copy, _swap_sides
+    ev.detach_markets()
     for outs in ev.markets.values():
         for o in list(outs):
             outs[o] = [q for q in outs[o] if q.bookmaker != bookmaker]
@@ -1360,6 +1363,7 @@ def _verify_books(surebets: list, recompute) -> list:
     for (ev, book, _ref), fresh in zip(todo, fresh_list):
         if fresh is False:
             continue
+        ev.detach_markets()
         for outs in ev.markets.values():           # žiadny detail (zápas zrušený/začal) = kurz preč
             for o in list(outs):
                 outs[o] = [q for q in outs[o] if q.bookmaker != book]
@@ -2155,6 +2159,8 @@ def _tipsport_prefer_web(events: list) -> None:
     """Zápas, ktorý má Tipsport priamo z tipsport.sk (samostatný zberač, origin chrome), nepoužije kurzy Tipsportu
     z PulseScore – jedna stávkovka = jeden zdroj, starý kurz z PulseScore nesmie prebiť čerstvý z webu."""
     for ev in events:
+        if type(ev.markets) is SnapshotMarkets:   # PREMATCH bridge nikdy neposiela origin=chrome
+            continue
         if not any(q.bookmaker == "TipsportCZ" and q.origin == "chrome"
                    for outs in ev.markets.values() for qs in outs.values() for q in qs):
             continue
@@ -2208,6 +2214,7 @@ def _tipsport_overlay(events: list) -> None:
         if side is None:                     # nejasné poradie strán -> čerstvé kurzy nepoužiť (radšej žiadne ako prehodené)
             continue
         swapped = side == "swapped"
+        ev.detach_markets()
         for key, outs in ev.markets.items():
             for o, qs in outs.items():
                 for i, q in enumerate(qs):
@@ -3103,6 +3110,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         from . import regional
         market_events = events
         events = regional.strip_market_only(events)
+    if b365_lists or (not live and (config.HYBRID_ENABLED or
+                                    (config.BET365_CHROME_HYBRID and not native_bet365))):
+        for ev in events:
+            ev.detach_markets()
     if b365_lists:
         from .bet365_chrome import prefer_lists
         prefer_lists(events)                     # v 1/X/2 ostane jeden zdroj Bet365 (čerstvé PS, inak novší)

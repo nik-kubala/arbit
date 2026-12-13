@@ -216,13 +216,20 @@ flowchart TB
 | **Vlna 3:** Jeden čistý release na `proxmox2` a priame praktické testovanie v produkčnom Inspectore | **Nasadenie** | **[PRIPRAVENÉ NA VLNU 3]** (po schválení operátorom) |
 | Migrácia zvyšných 6 stávkoviek (SynotTip, Tipsport, Chance, Stake, DOXXbet, Bet365), `surebetctl config` CLI, plná C12 telemetria, prepis JS↔Python, odstránenie legacy `providers/` | **Odložiť na neskôr** | **[ODLOŽENÉ]** |
 
-### R4 — opakované čítanie PREMATCH
+### Opakované čítanie PREMATCH
 
-Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri exporte
-nezmeneného natívneho obsahu `bridge` môže znova použiť klasifikáciu a štruktúru
-kurzov. Pri zmene času vytvára aktuálne kurzy; spotrebiteľ nesmie upravovať
-surový export na mieste. Poradie, dostupnosť, expirácia a kontinuita ostávajú
-súčasťou kontroly. Prenos, úplná synchronizácia a história zmien sú samostatné.
+Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri prijatí obsahu
+`OddsStore` priradí zápasu lokálnu revíziu spolu s epochou a poradím dávky
+producenta (rovnako po vektorovom prenose). Potvrdenie ju mení, prázdny heartbeat
+nie. `bridge` oddelí nemenné riadky cien od času, dokedy zdroj smie mlčať.
+Zmena tejto hranice nemení pôvodný pohľad ani neobnovuje potvrdenie trhov.
+Zlúčená skupina číta tie isté objekty kurzov ako pôvodné zdroje, pri úprave
+zoznamov sa od nich oddelí. Zmiešané alebo meniteľné dáta idú plným porovnaním.
+
+Pri nezmenenej projekcii `ArbMemo` kontroluje poradie a orientáciu zdrojov,
+revíziu registra, hranicu každého zdroja, každú expiráciu aj každý vekový limit.
+Rovnosť je ešte platná. Prechod jednej hranice ani krok času späť nesmie zakryť
+zmenu ďalšej. Nová projekcia má vlastné číslo aj po čiastočnom vypršaní ponuky.
 
 Pre každú dráhu Inspectora `ArbMemo` porovnáva obsah a aktuálnu platnosť
 kurzov, nie samotný posun času potvrdenia. Výsledok vždy viaže na aktuálne

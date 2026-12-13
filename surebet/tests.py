@@ -1408,6 +1408,8 @@ def run():
     # Inkrementálna arbitráž: diferenciálne porovnanie s plným prepočtom po každom prechode stavu
     from .incremental_tests import run as run_incremental
     run_incremental()
+    from .tests_snapshot import run as run_snapshot
+    run_snapshot()
     # Popisy trhov (A3/WP3.2): labely cez markets.parse musia ostať bytovo rovnaké
     from .label_tests import run as run_labels
     run_labels()

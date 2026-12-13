@@ -20,7 +20,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
-from ..models import Event, Quote
+from ..models import Event, Quote, SnapshotMarkets
 from . import am01
 from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, is_srl_fixture,
                        market_confirmed_at, market_min_multiple, selection_min_multiple)
@@ -217,9 +217,8 @@ class _Export:
     token: tuple[str, int, int]
     at: float
     deadline: float | None
-    markets: dict
-    # Nekrátená platnosť: aj po heartbeate ju treba znovu ohraničiť aktuálnym deadline.
-    expiry: dict[str, float]
+    revision: tuple
+    markets: SnapshotMarkets
     until: float
     rejections: Counter
     role_less: Counter
@@ -233,27 +232,13 @@ _Memo = dict[str, _Static | _Export]
 def _retime(old: _Export, deadline: float | None) -> _Export:
     if old.deadline == deadline:
         return old
-    markets = old.markets
-    for key, end in old.expiry.items():
-        # Ak ani jeden deadline neskrátil vlastnú platnosť, netreba čítať ani prvú cenu.
-        if (old.deadline is None or end <= old.deadline) and (deadline is None or end <= deadline):
-            continue
-        if deadline is not None and end > deadline:
-            end = deadline
-        if markets is old.markets:
-            markets = markets.copy()
-        markets[key] = {
-            role: [Quote(q.bookmaker, q.price, q.link, q.updated, expires=end, ref=q.ref,
-                         trace=q.trace, continuity=q.continuity) for q in qs]
-            for role, qs in old.markets[key].items()}
-    if markets is old.markets:
-        return old
-    return replace(old, deadline=deadline, markets=markets)
+    return replace(old, deadline=deadline, markets=old.markets.retime(deadline))
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
            deadline: float | None = None, origin: dict[str, tuple] | None = None,
            *, token: tuple[str, int, int] | None = None,
+           revision: tuple | None = None,
            cache: tuple[_Memo, _Memo] | None = None) -> Event | None:
     """`deadline` = dokedy je použiteľný samotný zdroj. Kurz v zozname, ktorý si scanner drží v cache,
     nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy).
@@ -281,7 +266,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     # Store nahrádza nemenné Fixture aj pri obyčajnom confirmed. Zložené zápasy
     # majú viac nezávislých deadline a tokenov, preto vždy prejdú celou cestou.
     if (old and old.fixture is fx and not origin and old.bookmaker == bookmaker
-            and old.source == source and old.token == token and old.at <= now <= old.until):
+            and old.source == source and old.token == token and old.revision == revision and old.at <= now <= old.until):
         hit = cache[1][fx.id] = _retime(old, deadline)
         rep.market_rejections.update(hit.rejections)
         rep.role_less.update(hit.role_less)
@@ -289,10 +274,13 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         rep.quotes += hit.quotes
         ev.markets = hit.markets
         return ev
-    expiry = {}
+    keys, ends = set(), set()
     rejections, role_less = Counter(), Counter()
     before, count = rep.markets_exported, rep.quotes
-    reusable = cache is not None and token is not None and not fx.live and not origin
+    compact = cache is not None and revision is not None and token is not None and not fx.live and not origin
+    reusable = compact
+    rows = {} if compact else None
+    updates = set()
     for i, key in st.supported:
         m = fx.markets[i]
         why, at = _availability_at(fx, m, now)
@@ -304,42 +292,61 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
             continue
         assert at is not None
         expires = at + (m.max_age or fx.max_age)
-        if key in expiry and expiry[key] != expires:  # zlúčené intervaly s rôznym TTL
-            reusable = False
-        expiry[key] = expires
+        keys.add(key)
+        ends.add(expires)  # aj rovnaký kľúč môže mať rôzne TTL
         src, dl, continuity = source, deadline, token
         if origin and m.id in origin:
             row = origin[m.id]
             src, dl = row[0], row[1]
             if len(row) > 2:
                 continuity = row[2]
-        if dl is not None:
-            expires = min(expires, dl)
-        outcomes = ev.markets.setdefault(key, {})
+        if compact:
+            updates.add(at)
+            outcomes = rows.setdefault(key, [])
+        else:
+            if dl is not None:
+                expires = min(expires, dl)
+            outcomes = ev.markets.setdefault(key, {})
         for s in m.selections:
             if not s.offered or (s.extra and selection_min_multiple(s) > 1):
                 continue
             if not s.role:                  # K6 (WP3.4): ponúkaný výber bez roly = nezistený význam; spočíta sa, nezmizne
                 role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1
                 continue
-            outcomes.setdefault(s.role, []).append(Quote(
-                bookmaker, s.price, link=fx.url, updated=at, ref=fx.id, expires=expires,
-                trace=f"{src}|{m.id}|{s.id}", continuity=continuity))
+            trace = f"{src}|{m.id}|{s.id}"
+            if compact:
+                outcomes.append((s.role, bookmaker, s.price, fx.url, at, fx.id, expires, trace, continuity))
+            else:
+                outcomes.setdefault(s.role, []).append(Quote(
+                    bookmaker, s.price, link=fx.url, updated=at, ref=fx.id, expires=expires,
+                    trace=trace, continuity=continuity))
             rep.quotes += 1
         rep.markets_exported += 1
-    for key in {key for i, key in st.supported if fx.markets[i].semantics.family in INTERVAL} & ev.markets.keys():
+    for key in {key for i, key in st.supported if fx.markets[i].semantics.family in INTERVAL} & keys:
+        if compact:
+            best = {}
+            for row in rows[key]:
+                role = row[0]
+                if role not in best or row[2] > best[role][2]:
+                    best[role] = row
+            rep.quotes -= len(rows[key]) - len(best)
+            rows[key] = best.values()
+            continue
         for qs in ev.markets[key].values():         # spoločný interval dvoch trhov: jeden kurz, ten vyšší
             if len(qs) > 1:
                 rep.quotes -= len(qs) - 1
                 qs[:] = [max(qs, key=lambda q: q.price)]
     rep.market_rejections.update(rejections)
     rep.role_less.update(role_less)
+    if compact:
+        ev.markets = SnapshotMarkets.native(rows, deadline, (bookmaker, source, fx.id, token, revision),
+                                           sorted(ends), sorted(updates))
     if not ev.markets:
         rep.fixture_rejections["no_engine_markets"] += 1
         return None
     if reusable:
-        cache[1][fx.id] = _Export(st, bookmaker, fx, source, token, now, deadline, ev.markets, expiry,
-                                  min(expiry.values()), rejections, role_less,
+        cache[1][fx.id] = _Export(st, bookmaker, fx, source, token, now, deadline, revision, ev.markets,
+                                  min(ends), rejections, role_less,
                                   rep.markets_exported - before, rep.quotes - count)
     return ev
 
@@ -389,6 +396,7 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
     old, memo = _STATIC.get((bookmaker, live), {}), {}
     cache = old, memo
     views = store.sources(bookmaker, now)
+    revisions = {v.source: v.fixture_revisions or {} for v in views}
     for fx, source, deadline, token in _chosen(views, rep).values():
         if fx.live != live:
             continue
@@ -397,7 +405,8 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        ev = _event(fx, source, bookmaker, now, rep, deadline, token=token, cache=cache)
+        ev = _event(fx, source, bookmaker, now, rep, deadline, token=token,
+                    revision=revisions[source].get(fx.id), cache=cache)
         if ev is not None:
             events.append(ev)
     _STATIC[(bookmaker, live)] = memo      # zaniknuté zápasy z pamäte vypadnú samy
