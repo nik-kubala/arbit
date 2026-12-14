@@ -109,17 +109,19 @@ def _native_signatures(mk, now, max_age_sec):
     """Prepočet po zmene člena bez materializácie celej skupiny. Poradie ako v SnapshotMarkets._build."""
     if any(swapped or not src.single for src, swapped in mk._parts):
         return None
-    sources = [(src._data, src.deadlines[0]) for src, _ in mk._parts]
-    result = dict.fromkeys(m for data, _ in sources for m in data)
+    sources = [src for src, _ in mk._parts]
+    result = dict.fromkeys(m for src in sources for m in src._data)
     for m in result:
         outs = {}
-        for data, deadline in sources:
-            rows = data.get(m)
+        for src in sources:
+            rows = src._data.get(m)
             if rows is None:
                 continue
             if not rows:
                 return None
-            for role, book, price, _, at, _, end, _, token in rows:
+            deadline = src.deadlines[0]
+            for role, book, price, _, slot, _, _, token in rows:
+                at, end = src._slot_updates[slot], src._slot_expiries[slot]
                 expires = end if deadline is None or end <= deadline else deadline
                 bits = _price_bits(price, expires, at, now, max_age_sec)
                 outs.setdefault(role, []).extend((book, price if bits else None, bits, token))

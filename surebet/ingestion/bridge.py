@@ -23,7 +23,7 @@ from math import inf
 
 from ..models import Event, Quote, SnapshotMarkets
 from . import am01
-from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, is_srl_fixture,
+from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, Selection, is_srl_fixture,
                        market_confirmed_at, market_min_multiple, selection_min_multiple)
 from .semantics import engine_market
 from .store import OddsStore
@@ -225,6 +225,7 @@ class _Export:
     role_less: Counter
     exported: int
     quotes: int
+    combo_filtered: bool
 
 
 _Memo = dict[str, _Static | _Export]
@@ -234,6 +235,35 @@ def _retime(old: _Export, deadline: float | None) -> _Export:
     if old.deadline == deadline:
         return old
     return replace(old, deadline=deadline, markets=old.markets.retime(deadline))
+
+
+def _reconfirm(old: _Export, fx: Fixture, st: _Static, now: float, deadline, revision) -> _Export | None:
+    # Iba úplný blok. Po vynechaní trhu by jeho index nemusel zodpovedať starému riadku.
+    if (old.rejections or old.role_less or old.combo_filtered or old.fixture.url != fx.url
+            or old.static.supported is not st.supported):
+        return None
+    updates, ends = [], []
+    for i, _ in st.supported:
+        before, m = old.fixture.markets[i], fx.markets[i]
+        if (type(m.selections) is not tuple or before.selections is not m.selections
+                or before.id != m.id or m.status != OPEN or market_min_multiple(m) > 1):
+            return None
+        # Obsah extra nie je zmrazený spolu s výberom.
+        for s in m.selections:
+            if type(s) is not Selection or (s.extra and selection_min_multiple(s) > 1):
+                return None
+        at, _ = market_confirmed_at(fx, m)
+        if at is None or at > now + CLOCK_AHEAD_SEC:
+            return None
+        end = at + (m.max_age or fx.max_age)
+        if now > end:
+            return None
+        updates.append(at)
+        ends.append(end)
+    key = (old.bookmaker, old.source, fx.id, old.token, revision)
+    view = old.markets.reconfirm(deadline, key, ends, updates)
+    return replace(old, static=st, fixture=fx, at=now, deadline=deadline, revision=revision,
+                   markets=view, until=min(ends))
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
@@ -266,23 +296,29 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         return None
     # Store nahrádza nemenné Fixture aj pri obyčajnom confirmed. Zložené zápasy
     # majú viac nezávislých deadline a tokenov, preto vždy prejdú celou cestou.
-    if (old and old.fixture is fx and not origin and old.bookmaker == bookmaker
-            and old.source == source and old.token == token and old.revision == revision and old.at <= now <= old.until):
-        hit = cache[1][fx.id] = _retime(old, deadline)
+    compact = cache is not None and revision is not None and token is not None and not fx.live and not origin
+    hit = None
+    if compact and old and old.bookmaker == bookmaker and old.source == source and old.token == token:
+        if old.fixture is fx and old.revision == revision and old.at <= now <= old.until:
+            hit = _retime(old, deadline)
+        elif old.revision != revision:
+            hit = _reconfirm(old, fx, st, now, deadline, revision)
+    if hit:
+        cache[1][fx.id] = hit
         rep.market_rejections.update(hit.rejections)
         rep.role_less.update(hit.role_less)
         rep.markets_exported += hit.exported
         rep.quotes += hit.quotes
         ev.markets = hit.markets
         return ev
-    keys, ends = set(), set()
+    keys, ends = set(), []
     rejections, role_less = Counter(), Counter()
     before, count = rep.markets_exported, rep.quotes
-    compact = cache is not None and revision is not None and token is not None and not fx.live and not origin
+    combo_filtered = False
     reusable = compact
     rejected_until = inf
     rows = {} if compact else None
-    updates = set()
+    updates = []
     for i, key in st.supported:
         m = fx.markets[i]
         why, at = _availability_at(fx, m, now)
@@ -298,7 +334,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         assert at is not None
         expires = at + (m.max_age or fx.max_age)
         keys.add(key)
-        ends.add(expires)  # aj rovnaký kľúč môže mať rôzne TTL
+        ends.append(expires)  # aj rovnaký kľúč môže mať rôzne TTL
         src, dl, continuity = source, deadline, token
         if origin and m.id in origin:
             row = origin[m.id]
@@ -306,21 +342,25 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
             if len(row) > 2:
                 continuity = row[2]
         if compact:
-            updates.add(at)
+            slot = len(updates)
+            updates.append(at)
             outcomes = rows.setdefault(key, [])
         else:
             if dl is not None:
                 expires = min(expires, dl)
             outcomes = ev.markets.setdefault(key, {})
         for s in m.selections:
-            if not s.offered or (s.extra and selection_min_multiple(s) > 1):
+            if not s.offered:
+                continue
+            if s.extra and selection_min_multiple(s) > 1:
+                combo_filtered = True
                 continue
             if not s.role:                  # K6 (WP3.4): ponúkaný výber bez roly = nezistený význam; spočíta sa, nezmizne
                 role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1
                 continue
             trace = f"{src}|{m.id}|{s.id}"
             if compact:
-                outcomes.append((s.role, bookmaker, s.price, fx.url, at, fx.id, expires, trace, continuity))
+                outcomes.append((s.role, bookmaker, s.price, fx.url, slot, fx.id, trace, continuity))
             else:
                 outcomes.setdefault(s.role, []).append(Quote(
                     bookmaker, s.price, link=fx.url, updated=at, ref=fx.id, expires=expires,
@@ -345,14 +385,14 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     rep.role_less.update(role_less)
     if compact:
         ev.markets = SnapshotMarkets.native(rows, deadline, (bookmaker, source, fx.id, token, revision),
-                                           sorted(ends), sorted(updates))
+                                           ends, updates)
     if not ev.markets:
         rep.fixture_rejections["no_engine_markets"] += 1
         return None
     if reusable:
         cache[1][fx.id] = _Export(st, bookmaker, fx, source, token, now, deadline, revision, ev.markets,
                                   min(min(ends), rejected_until), rejections, role_less,
-                                  rep.markets_exported - before, rep.quotes - count)
+                                  rep.markets_exported - before, rep.quotes - count, combo_filtered)
     return ev
 
 

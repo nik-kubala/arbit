@@ -61,16 +61,29 @@ class SnapshotMarkets(Mapping):
     """
     revision: tuple
     deadlines: tuple
+    # Pre kľúč skupiny stačia rôzne časové hranice, nie čas každého trhu.
     expiries: tuple
     updates: tuple
     _data: Mapping | None
     _parts: tuple = ()
+    _slot_expiries: tuple = ()
+    _slot_updates: tuple = ()
     _view: Mapping | None = field(default=None, init=False)
 
     @classmethod
     def native(cls, data, deadline, revision, expiries, updates):
         rows = MappingProxyType({m: tuple(qs) for m, qs in data.items()})
-        return cls((next(_projections), revision), (deadline,), tuple(expiries), tuple(updates), rows)
+        return cls._timed(rows, deadline, revision, expiries, updates)
+
+    @classmethod
+    def _timed(cls, rows, deadline, revision, expiries, updates):
+        ends, times = tuple(expiries), tuple(updates)
+        return cls((next(_projections), revision), (deadline,), tuple(sorted(set(ends))),
+                   tuple(sorted(set(times))), rows, (), ends, times)
+
+    def reconfirm(self, deadline, revision, expiries, updates):
+        assert self.single and len(updates) == len(expiries) == len(self._slot_updates)
+        return self._timed(self._data, deadline, revision, expiries, updates)
 
     @property
     def single(self):
@@ -78,7 +91,8 @@ class SnapshotMarkets(Mapping):
 
     def retime(self, deadline):
         assert self.single
-        return SnapshotMarkets(self.revision, (deadline,), self.expiries, self.updates, self._data)
+        return SnapshotMarkets(self.revision, (deadline,), self.expiries, self.updates, self._data,
+                               (), self._slot_expiries, self._slot_updates)
 
     def join(self, member, swapped):
         parts = self._parts or ((self, False),)
@@ -104,8 +118,8 @@ class SnapshotMarkets(Mapping):
                 if values is None:
                     values = ages[book] = []
                 for row in rows:
-                    if row[4]:
-                        values.append(now - row[4])
+                    if at := src._slot_updates[row[4]]:
+                        values.append(now - at)
         return True
 
     def _build(self):
@@ -114,7 +128,8 @@ class SnapshotMarkets(Mapping):
             dl = self.deadlines[0]
             for key, rows in self._data.items():
                 outs = {}
-                for role, book, price, link, at, fid, end, trace, token in rows:
+                for role, book, price, link, slot, fid, trace, token in rows:
+                    at, end = self._slot_updates[slot], self._slot_expiries[slot]
                     q = _SnapshotQuote(book, price, link, at, fid, end if dl is None or end <= dl else dl,
                                        trace, token)
                     outs.setdefault(role, []).append(q)

@@ -165,6 +165,22 @@ def run():
     assert r.fixture.markets[0].confirmed_at == 1000.
     assert z > w and b.markets.revision != c.markets.revision
     assert c.markets['h2h']['home'][0].updated == 1003. and q.updated == 1000.
+    # Obnova jedného z dvoch trhov toho istého kľúča nesmie predĺžiť život druhého.
+    stagger = OddsStore(clock, identity_index=True)
+    pair = (replace(early, confirmed_at=1000.), replace(late, confirmed_at=1000., max_age=7.))
+    assert stagger.apply(snap([replace(fx, markets=pair)], 1000.)).status == APPLIED
+    [base], _ = bridge.export(stagger, 'BookA', False, 1000.)
+    assert stagger.apply(delta(1003., 2, 1, market_confirmed=(('f', 'mg', 1003.),))).status == APPLIED
+    [renewed], _ = bridge.export(stagger, 'BookA', False, 1003.)
+    assert renewed.markets._data is base.markets._data
+    before = base.markets['range']['0:0'][0]
+    after = renewed.markets['range']
+    assert (before.updated, before.expires) == (1000., 1005.)
+    assert (after['0:0'][0].updated, after['0:0'][0].expires) == (1003., 1008.)
+    assert (after['1:1'][0].updated, after['1:1'][0].expires) == (1000., 1007.)
+    _boundaries(replace(renewed), [[renewed], [b]], 1000.)
+    [expired], _ = bridge.export(stagger, 'BookA', False, math.nextafter(1007., math.inf))
+    assert '1:1' not in expired.markets['range']
     refreshed = replace(fx, markets=(replace(fx.markets[0], confirmed_at=1004.),))
     d, _, k = read(delta(1004., 4, 3, fixtures=[refreshed]))
     assert k > z and k[1:] == ('e1', 4)

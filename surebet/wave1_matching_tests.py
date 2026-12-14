@@ -643,8 +643,8 @@ def test_c3_overlap_producer_and_consumer_contract() -> None:
         from .models import SnapshotMarkets
 
         def part(book, line):
-            row = ("over", book, 2.0, "", now, book, now + 60, "", (book, 1, 1))
-            return SnapshotMarkets.native({line: (row,), "h2h": ()}, None, 1, (), ())
+            row = ("over", book, 2.0, "", 0, book, "", (book, 1, 1))
+            return SnapshotMarkets.native({line: (row,), "h2h": ()}, None, 1, (now + 60,), (now,))
 
         ev = verified_evs[0]
         siblings = part("TipsportSK", "totals_2.5").join(part("Chance", "totals_3.5"), False)
