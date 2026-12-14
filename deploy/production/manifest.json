@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T01:47:17+01:00",
+  "generated_at": "2026-12-14T02:07:24+01:00",
   "host": "proxmox2",
   "branch": "release/proxmox2-r6-20261214",
   "ownership": {
@@ -103,6 +103,7 @@
         "surebet/web.py"
       ],
       "overrides": {
+        "surebet/ingestion/bridge.py": "8c5035cf2f3dc804fc7c63e080d07be0006a6554",
         "surebet/ingestion/deeplink.py": "ff98cbcedc514d3cf3de164defaea8af46bad85e",
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce"
       },
@@ -111,8 +112,8 @@
     {
       "component": "Inspector Classic + Redesign, API a BetTracker (ručná evidencia)",
       "unit": "surebet-server-inspector",
-      "deployed_rev": "1aa9eeca14650cd8432c1c3d96fe8b4af1f522a6",
-      "runtime_path": "/opt/surebet-server/releases/r6-1214-1aa9eeca1465-inspector",
+      "deployed_rev": "b18b9db85e6a984c11fc716dfa156111f56223aa",
+      "runtime_path": "/opt/surebet-server/releases/r6-1214-b18b9db85e6a-inspector",
       "interpreter": "/opt/surebet-server/releases/cf8aed4e02483979dd0161990050a87bc5f8b88c/venv/bin/python",
       "source_paths": [
         "surebet/__init__.py",
@@ -303,7 +304,7 @@
         "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f",
         "surebet/models.py": "9a023843b55004851f82ac709534d153ce1dc5e4"
       },
-      "sha256": "b170e1a699d1b8a904cb499d74f719bec24c51d01c1a1e699ffbadbd51e9fb1c"
+      "sha256": "716434182a5a2aaa7e7884c1d39790af883497963ff4d551a95d4c04e4a0f067"
     },
     {
       "component": "gateway + ingestion (Niké, SYNOTtip, Stake, Tipsport PREMATCH cez CDP)",
