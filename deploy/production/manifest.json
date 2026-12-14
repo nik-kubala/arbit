@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:07:24+01:00",
+  "generated_at": "2026-12-14T02:31:53+01:00",
   "host": "proxmox2",
   "branch": "release/proxmox2-r6-20261214",
   "ownership": {
@@ -104,16 +104,18 @@
       ],
       "overrides": {
         "surebet/ingestion/bridge.py": "8c5035cf2f3dc804fc7c63e080d07be0006a6554",
+        "surebet/ingestion/contract.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
         "surebet/ingestion/deeplink.py": "ff98cbcedc514d3cf3de164defaea8af46bad85e",
-        "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce"
+        "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
+        "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7"
       },
       "sha256": "e30f0a812814a9f7ea9f3958e87a74ea16430137548eb3c668d96394ca5970a0"
     },
     {
       "component": "Inspector Classic + Redesign, API a BetTracker (ručná evidencia)",
       "unit": "surebet-server-inspector",
-      "deployed_rev": "b18b9db85e6a984c11fc716dfa156111f56223aa",
-      "runtime_path": "/opt/surebet-server/releases/r6-1214-b18b9db85e6a-inspector",
+      "deployed_rev": "c1e8cd540330cf30c10725446489bbc44d3ba418",
+      "runtime_path": "/opt/surebet-server/releases/r6-1214-c1e8cd540330-inspector",
       "interpreter": "/opt/surebet-server/releases/cf8aed4e02483979dd0161990050a87bc5f8b88c/venv/bin/python",
       "source_paths": [
         "surebet/__init__.py",
@@ -304,7 +306,7 @@
         "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f",
         "surebet/models.py": "9a023843b55004851f82ac709534d153ce1dc5e4"
       },
-      "sha256": "716434182a5a2aaa7e7884c1d39790af883497963ff4d551a95d4c04e4a0f067"
+      "sha256": "1c3cee367d279f12b160656df0c4951115d880f598e3a0a7519c088081d844ee"
     },
     {
       "component": "gateway + ingestion (Niké, SYNOTtip, Stake, Tipsport PREMATCH cez CDP)",
@@ -386,6 +388,7 @@
         "surebet/ingestion/runtime.py": "4d406aaaa91e24919550d236666d8d1d447c592a",
         "surebet/ingestion/store.py": "81b9738c017a46e9299f907acb087e5c19b49863",
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
+        "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
         "surebet/matcher.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a",
         "surebet/models.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a"
       },
@@ -565,6 +568,7 @@
         "surebet/ingestion/deeplink.py": "ff98cbcedc514d3cf3de164defaea8af46bad85e",
         "surebet/ingestion/runtime.py": "4d406aaaa91e24919550d236666d8d1d447c592a",
         "surebet/ingestion/store.py": "81b9738c017a46e9299f907acb087e5c19b49863",
+        "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
         "surebet/matcher.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a",
         "surebet/models.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a"
       },

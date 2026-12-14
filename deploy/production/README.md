@@ -6,6 +6,8 @@
 
 R6 mení iba čítače Scanner a Inspector. Diagnostika veku kurzov bez tvorby `Quote` patrí iba Scanneru. Inspector má preto v `overrides` aj skoršiu verziu `surebet/models.py`. Vektorový prenos R5, producenti a prahy GC ostávajú bez zmeny.
 
+R6D (`c1e8cd540330`) mení len Inspector. Pri čítaní JSON a NDJSON nahrádza riadky `market_confirmed` v súkromnej hlavičke postupne nemennými trojicami. Vektor, vstupy zdieľané s volajúcim a `OddsStore` sa nemenia. Scanner má v `overrides` aj predchádzajúce `contract.py` a `wire.py`. Pri návrate začni `/opt/surebet-server/backups/r6-1214-c1e8cd540330/rollback.py --check`, potom rovnaký skript s argumentom `inspector`. Pred ďalším krokom over príjem všetkých zdrojov a beh vyhľadávania.
+
 R6C (`b18b9db85e6a`) mení len Inspector: počítanie spoločných rodín bez vytvárania kurzov a opätovné použitie prehľadu po hranicu platnosti zamietnutých trhov. Scanner má preto aj `bridge.py` z R6B v `overrides`. Pred návratom starších vrstiev najskôr over `/opt/surebet-server/backups/r6-1214-b18b9db85e6a/rollback.py --check` a použi ten istý skript s argumentom `inspector`. Po zahriatí skontroluj príjem všetkých zdrojov a beh vyhľadávania.
 
 R6B (`1aa9eeca1465`) v oboch čítačoch zdieľa jednoduché významy trhov a počíta podpisy priamo z nemenných riadkov. Inspector používa tieto pohľady aj pre diagnostiku bez povýšenia na overenú identitu. Ostatné služby používajú pôvodný `contract.py` podľa manifestu. Návrat iba čítačov: `/opt/surebet-server/backups/r6-1214-1aa9eeca1465/rollback.py --check`, potom po jednej službe `inspector` a `scanner`. Register pri tomto návrate nemeníš.
