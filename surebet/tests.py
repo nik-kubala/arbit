@@ -1410,6 +1410,8 @@ def run():
     run_incremental()
     from .tests_snapshot import run as run_snapshot
     run_snapshot()
+    from .fixture_proof_tests import run as run_fixture_proof
+    run_fixture_proof()
     # Popisy trhov (A3/WP3.2): labely cez markets.parse musia ostať bytovo rovnaké
     from .label_tests import run as run_labels
     run_labels()

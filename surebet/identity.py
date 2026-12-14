@@ -15,11 +15,15 @@ tímových zápasov v záznamoch má značku žien LEN v názve súťaže, plán
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
+from urllib.parse import quote, unquote
 
 UNKNOWN = "unknown"
 
@@ -284,6 +288,51 @@ def exact_name(name: str) -> str:
     return " ".join(unicodedata.normalize("NFC", name).lower().split())
 
 
+FIXTURE_PROOF_PREFIX = "fxv1|"
+
+
+def _fixture_proof_fingerprint(*, sport, league, competition_id, refs, participant_ids):
+    payload = {"v": 1, "live": False, "sport": sport, "league": exact_name(league or ""),
+               "competition_id": competition_id or "",
+               "refs": sorted((str(k), str(v)) for k, v in dict(refs or {}).items()),
+               "participant_ids": list(participant_ids) if participant_ids is not None else None}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def fixture_proof_native(role, *, fixture_id, start, home, away, sport, league="",
+                         competition_id=None, refs=None, participant_ids=None):
+    """Natívny kľúč fx riadku: presná hlavička vrátane participant_ids (aj None)."""
+    if role not in ("home", "away", "comp"):
+        raise ValueError(f"neplatná fx rola: {role!r}")
+    if not fixture_id or not isinstance(fixture_id, str):
+        raise ValueError("fx fixture_id musí byť neprázdny text")
+    start = float(start)
+    if not math.isfinite(start):
+        raise ValueError("fx start musí byť konečné číslo")
+    fp = _fixture_proof_fingerprint(sport=sport, league=league, competition_id=competition_id,
+                                    refs=refs, participant_ids=participant_ids)
+    return "|".join((FIXTURE_PROOF_PREFIX + role, quote(fixture_id, safe=""), repr(start),
+                     quote(exact_name(home), safe=""), quote(exact_name(away), safe=""), fp))
+
+
+def parse_fixture_proof_native(native):
+    """(rola, fixture_id, start, domáce meno, hosťujúce meno, fingerprint) alebo None."""
+    if not isinstance(native, str) or not native.startswith(FIXTURE_PROOF_PREFIX):
+        return None
+    parts = native.removeprefix(FIXTURE_PROOF_PREFIX).split("|")
+    if len(parts) != 6 or parts[0] not in ("home", "away", "comp"):
+        return None
+    try:
+        start = float(parts[2])
+    except ValueError:
+        return None
+    if not math.isfinite(start):
+        return None
+    return (parts[0], unquote(parts[1]), start,
+            unquote(parts[3]), unquote(parts[4]), parts[5])
+
+
 @dataclass(frozen=True, slots=True)
 class FixtureEvidence:
     scope: tuple[str, str]
@@ -386,10 +435,33 @@ def candidate_names(signature, registry):
     return registry.participant_names(signature.instance[0], person[1]) if person[0] == "mapped" else ()
 
 
+def fixture_proof_lineage(sig):
+    """Spoločné (file, proposal) z JSON provenance všetkých fx records podpisu.
+
+    None, ak podpis nemá fx records alebo sa odlišujú. Provenance formát:
+    json.dumps({"file": "sha256:...", "proposal": "rq_..."}) – rovnaká
+    schválená dávka musí niesť rovnaký pár na každom fx riadku skupiny."""
+    pairs = set()
+    for record in getattr(sig, "records", ()) or ():
+        if not str(getattr(record, "native", "")).startswith(FIXTURE_PROOF_PREFIX):
+            continue
+        try:
+            prov = json.loads(record.provenance or "")
+        except (TypeError, ValueError):
+            return None
+        pair = (prov.get("file"), prov.get("proposal")) if isinstance(prov, dict) else None
+        if not pair or not all(isinstance(v, str) and v for v in pair):
+            return None
+        pairs.add(pair)
+    return pairs.pop() if len(pairs) == 1 else None
+
+
 def header_instances(scope, live, headers, registry):
     for sport, start, home, away, league in headers:
         derive = registry.bindings(*scope, sport).derive
-        sig = derive(scope, sport, live, start, home, away, league, None, None, (), None, True, False)
+        # Fx nikdy pre extra hlavičky: bez fixture_id/comp/refs by kľúč nesedel.
+        sig = derive(scope, sport, live, start, home, away, league, None, None, (), None,
+                     True, False, None, False)
         if sig is not None:
             yield sig.instance
 
@@ -402,10 +474,13 @@ def conflicting_instances(event, registry):
         yield from fixture_evidence(event, registry, observed=True, alternatives=True) or ()
 
 
-def fixture_evidence(event, registry, *, observed: bool = False, alternatives: bool = False):
-    """Číta len hlavičku natívneho zápasu a nezávislé, explicitne overené väzby."""
-    import math
+def fixture_evidence(event, registry, *, observed: bool = False, alternatives: bool = False,
+                     fixture_proof: bool = False):
+    """Číta len hlavičku natívneho zápasu a nezávislé, explicitne overené väzby.
 
+    `fixture_proof=True` navyše aditívne dopĺňa strany/súťaž z kompletného
+    aktívneho fxv1 tripletu tohto zápasu (matcher Pass 2); bez neho je fx
+    úplne inertný a výsledok je bitovo legacy."""
     scope = event.identity_source
     if (not registry.available or not scope or not all(scope) or (event.identity_conflict and not observed)
             or not event.id.startswith(scope[0] + ":") or not event.id[len(scope[0]) + 1:]
@@ -425,17 +500,21 @@ def fixture_evidence(event, registry, *, observed: bool = False, alternatives: b
     if not math.isfinite(start):
         return None
     derive = registry.bindings(*scope, event.sport).derive
+    fixture_id = event.id[len(scope[0]) + 1:] if fixture_proof else None
     return derive(scope, event.sport, event.live, start, event.home, event.away, event.league,
                   event.competition_id, event.squad, tuple(sorted(event.refs.items())) if event.refs else (),
-                  event.participant_ids, observed, alternatives)
+                  event.participant_ids, observed, alternatives, fixture_id, fixture_proof)
 
 
 def _derive_fixture(lookup, scope, sport, live, start, home_name, away_name, league, comp_id, squad,
-                    native_refs, participant_ids, observed, alternatives):
+                    native_refs, participant_ids, observed, alternatives, fixture_id=None,
+                    fixture_proof=False):
     """Kľúč obsahuje iba nemenné vstupy: nikdy Event, kurzy, skupinu ani oprávnenie publikovať."""
     records = []
 
     def binding(kind, native):
+        if native.startswith(FIXTURE_PROOF_PREFIX):
+            return None        # rezervovaný fxv1| priestor nikdy nie je všeobecné meno/ID
         record = lookup((kind, native))
         if record is not None:
             records.append(record)
@@ -480,6 +559,35 @@ def _derive_fixture(lookup, scope, sport, live, start, home_name, away_name, lea
                 choices.append((person_key,))
             resolved.append(person_key)
         home, away = resolved
+    trio_comp = None
+    if fixture_proof and fixture_id and not live and not alternatives \
+            and home[0] != "pair" and away[0] != "pair":
+        # Aditívne: kompletný aktívny triplet dopĺňa len nezamapované strany a
+        # chýbajúcu súťaž. Neúplný/neaktívny/driftovaný fx je inertný – legacy
+        # derivácia vyššie ostáva nedotknutá vrátane jej veto pravidiel.
+        kw = dict(fixture_id=fixture_id, start=start, home=home_name, away=away_name,
+                  sport=sport, league=league, competition_id=comp_id,
+                  refs=dict(native_refs), participant_ids=participant_ids)
+        trio = []
+        for role, kind in (("home", "participant"), ("away", "participant"),
+                           ("comp", "competition")):
+            rec = lookup((kind, fixture_proof_native(role, **kw)))
+            trio.append(rec)
+        if all(r is not None and (observed or r.active) for r in trio) \
+                and trio[0].canonical != trio[1].canonical:
+            # Explicitný nesúlad už mapovaných strán/súťaže s tripletom vetuje
+            # LEN fx cestu (legacy derivácia bez fixture_proof ostáva platná).
+            if not observed and ((home[0] == "mapped" and home[1] != trio[0].canonical)
+                                 or (away[0] == "mapped" and away[1] != trio[1].canonical)):
+                return None
+            home = ("mapped", trio[0].canonical)
+            away = ("mapped", trio[1].canonical)
+            trio_comp = trio[2].canonical
+            for rec in trio:
+                if rec not in records:
+                    records.append(rec)
+            if home == away:
+                return None
     if not ambiguous and home == away:
         return None
     if (home[0] == "pair") != (away[0] == "pair"):
@@ -511,6 +619,11 @@ def _derive_fixture(lookup, scope, sport, live, start, home_name, away_name, lea
         refs[key] = str(rid)
         anchors.update(trusted)
     competition = binding("competition", comp_id or "name:" + exact_name(league))
+    if fixture_proof and not live and not observed and trio_comp is not None:
+        if competition is not None and competition != trio_comp:
+            return None        # nesúlad všeobecnej súťaže s tripletom: len fx cesta mizne
+        if competition is None:
+            competition = trio_comp
     if not observed and any(not r.active for r in records):
         return None
     return FixtureEvidence(scope, (sport, live, start, tuple(sorted(sides))), sides,

@@ -2331,6 +2331,7 @@ class EventIdentityProof:
     contexts: tuple
     anchor_bridge: bool = False
     anchor_dt_sec: float = 0.0
+    fixture_scoped: bool = False
 
 
 def _verified_orientation(a, b) -> str | None:
@@ -2424,12 +2425,16 @@ def _anchor_bridge_orientation(ev_a: Event, sig_a: _identity.FixtureEvidence,
     return None, 0, 0, dt
 
 def verified_orientation(event: Event, native: Event, evidence) -> str | None:
-    a = _identity.fixture_evidence(event, evidence)
-    b = _identity.fixture_evidence(native, evidence)
+    fx = bool(getattr(event.identity_proof, "fixture_scoped", False))
+    a = _identity.fixture_evidence(event, evidence, fixture_proof=fx)
+    b = _identity.fixture_evidence(native, evidence, fixture_proof=fx)
     if a is None or b is None:
         return None
+    if fx and (not _identity.fixture_proof_lineage(a)
+               or _identity.fixture_proof_lineage(a) != _identity.fixture_proof_lineage(b)):
+        return None
     rel = _verified_orientation(a, b)
-    if rel is not None:
+    if rel is not None or fx:
         return rel
     proof = event.identity_proof
     if isinstance(proof, EventIdentityProof) and proof.anchor_bridge:
@@ -2496,6 +2501,24 @@ def _instance_id(signature: _identity.FixtureEvidence) -> str:
     return canonical_event_id([repr(signature.instance)]).replace("ev:", "verified-event:", 1)
 
 
+def _fixture_scoped_group_ok(items, proof, evidence) -> bool:
+    """Fx skupina: aspoň jeden TipsportSK, každý člen s fx záznamom a rovnaké
+    schválené (file, proposal) z JSON provenance naprieč celou skupinou."""
+    if not any(sig.scope == ("TipsportSK", "prematch-cdp") and ev.participant_ids
+               and len(ev.participant_ids) == 2 and all(ev.participant_ids)
+               for ev, sig in items):
+        return False
+    lineages = set()
+    for _ev, sig in items:
+        if not any(str(r.native).startswith(_identity.FIXTURE_PROOF_PREFIX) for r in sig.records):
+            return False
+        lineage = _identity.fixture_proof_lineage(sig)
+        if lineage is None:
+            return False
+        lineages.add(lineage)
+    return len(lineages) == 1 and evidence.fixture_members.get(lineages.pop()) == proof.native.keys()
+
+
 def verify_event_group(event: Event, evidence) -> bool:
     """Publikačný invariant sa znovu odvodí z natívnych zápasov a čerstvého registra."""
     proof = event.identity_proof
@@ -2507,7 +2530,10 @@ def verify_event_group(event: Event, evidence) -> bool:
         return False
     if _denied_members(sorted(proof.native), evidence.denied):
         return False
-    founder = _identity.fixture_evidence(event, evidence)
+    fx = bool(proof.fixture_scoped)
+    if fx and proof.anchor_bridge:
+        return False
+    founder = _identity.fixture_evidence(event, evidence, fixture_proof=fx)
     if founder is None or not founder.contexts or proof.instance != _instance_id(founder):
         return False
     items = []
@@ -2515,7 +2541,7 @@ def verify_event_group(event: Event, evidence) -> bool:
         # P2: Overená skupina premostená spoločnou auditovanou externou kotvou (trojstavové dt + orientácia).
         shared_anchors = set(founder.anchors)
         for mid, native in proof.native.items():
-            sig = _identity.fixture_evidence(native, evidence)
+            sig = _identity.fixture_evidence(native, evidence, fixture_proof=fx)
             if sig is None or not sig.anchors or sig != proof.signatures[mid] or mid != native.id:
                 return False
             shared_anchors &= sig.anchors
@@ -2534,11 +2560,14 @@ def verify_event_group(event: Event, evidence) -> bool:
         shared = tuple(sorted(shared_anchors))
         return bool(shared and proof.contexts and set(proof.contexts) <= set(shared))
     for mid, native in proof.native.items():
-        sig = _identity.fixture_evidence(native, evidence)
+        sig = _identity.fixture_evidence(native, evidence, fixture_proof=fx)
         if (sig is None or not sig.contexts or sig != proof.signatures[mid] or mid != native.id
                 or event.orient.get(mid) != _verified_orientation(founder, sig)):
             return False
         items.append((native, sig))
+    if fx:
+        return bool(proof.contexts and proof.contexts == _cohort_evidence(items)
+                    and _fixture_scoped_group_ok(items, proof, evidence))
     return bool(proof.contexts and proof.contexts == _cohort_evidence(items))
 
 def cohort_compatible(event: Event, evidence, candidates) -> bool:
@@ -2548,15 +2577,18 @@ def cohort_compatible(event: Event, evidence, candidates) -> bool:
         return False
     if any(not sig.contexts for sig in proof.signatures.values()):
         return False
+    fx = bool(proof.fixture_scoped)
     first = next(iter(proof.signatures.values()))
     refs = {ref for sig in proof.signatures.values() for ref in sig.anchors}
     items = [(ev, proof.signatures[mid]) for mid, ev in proof.native.items()]
     mirrors, outside = [], set()
     observed = set()
     for native in candidates:
-        sig = _identity.fixture_evidence(native, evidence)
+        sig = _identity.fixture_evidence(native, evidence, fixture_proof=fx)
         if native.id in proof.native:
             orig = proof.signatures[native.id]
+            if fx and sig != orig:
+                return False
             if sig is None or sig.sides != orig.sides or sig.instance != orig.instance:
                 return False
             mirrors.append((native, sig))
@@ -2564,8 +2596,8 @@ def cohort_compatible(event: Event, evidence, candidates) -> bool:
             if sig == orig:
                 observed.add(native.id)
             continue
-        if sig is None:
-            observed_sig = _identity.fixture_evidence(native, evidence, observed=True)
+        if sig is None or (fx and native.id in evidence.fixture_ids):
+            observed_sig = _identity.fixture_evidence(native, evidence, observed=True, fixture_proof=fx)
             if observed_sig is not None and observed_sig.instance == first.instance:
                 return False
             if first.instance in _identity.conflicting_instances(native, evidence):
@@ -2592,6 +2624,8 @@ def current_cohort(event: Event, evidence, now: float, lookup) -> bool:
     proof = event.identity_proof
     if not isinstance(proof, EventIdentityProof):
         return False
+    if proof.fixture_scoped and any(now >= sig.instance[2] for sig in proof.signatures.values()):
+        return False
     anchors = {ref for sig in proof.signatures.values() for ref in sig.anchors}
     ids = {(sig.scope[0], mid[len(sig.scope[0]) + 1:]) for mid, sig in proof.signatures.items()}
     first = next(iter(proof.signatures.values()))
@@ -2613,7 +2647,8 @@ def current_cohort(event: Event, evidence, now: float, lookup) -> bool:
                 incomplete.append((book, source, fx))
                 continue
             candidates.append(native)
-            sig = _identity.fixture_evidence(native, evidence, observed=True)
+            sig = _identity.fixture_evidence(native, evidence, observed=True,
+                                             fixture_proof=bool(proof.fixture_scoped))
             if sig is not None and sig.instance == instance:
                 anchors.update(sig.anchors)
     def values():
@@ -2904,6 +2939,117 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
             grouped.update(mids)
         if replaced_idxs:
             confirmed = [g for idx, g in enumerate(confirmed) if idx not in replaced_idxs]
+    # Pass 2 (aditívny fxv1): len udalosti mimo legacy skupín; celú legacy
+    # skupinu môže nahradiť len úplný schválený fx dôkaz vrátane každého jej
+    # člena, so zhodnou orientáciou, pridaní len zo singletonov.
+    fx_ids = getattr(evidence, "fixture_ids", ()) if getattr(evidence, "available", False) else ()
+    if fx_ids:
+        fx_sigs = {}
+        fx_conflicts = set()
+        for ev in flat:
+            if ev.id not in fx_ids:
+                continue
+            if ev.id in duplicates or ev.identity_conflict:
+                observed = _identity.fixture_evidence(ev, evidence, observed=True, fixture_proof=True)
+                if observed:
+                    fx_conflicts.add(observed.instance)
+                continue
+            sig = _identity.fixture_evidence(ev, evidence, fixture_proof=True)
+            if sig is not None and any(str(r.native).startswith(_identity.FIXTURE_PROOF_PREFIX)
+                                       for r in sig.records):
+                fx_sigs[ev.id] = sig
+            else:
+                observed = _identity.fixture_evidence(ev, evidence, observed=True, fixture_proof=True)
+                if observed:
+                    fx_conflicts.add(observed.instance)
+        if fx_sigs:
+            from collections import defaultdict as _dd
+            fx_by_instance = _dd(list)
+            for mid, sig in fx_sigs.items():
+                fx_by_instance[sig.instance].append(mid)
+            legacy_groups = []
+            for grp in confirmed:
+                if getattr(grp, "identity_proof", None) is not None and len(grp.members) >= 2:
+                    legacy_groups.append(grp)
+            legacy_of = {}
+            for gi, grp in enumerate(legacy_groups):
+                for mid in grp.members:
+                    legacy_of[mid] = gi
+            fx_taken = set()
+            fx_new_groups = []
+            fx_replaced = set()
+            for inst in sorted(fx_by_instance, key=repr):
+                mids = sorted(fx_by_instance[inst])
+                if inst in fx_conflicts or any(
+                        peer not in mids for m in mids for ref in fx_sigs[m].anchors
+                        for peer in anchors.get((False, *ref), ())):
+                    continue
+                if len(mids) < 2 or set(instances.get(inst, ())) - set(mids):
+                    continue
+                if any(m in blocked or m in fx_taken for m in mids):
+                    continue
+                if inst in blocked_instances:
+                    continue
+                if len({fx_sigs[m].scope[0].lower() for m in mids}) != len(mids):
+                    continue
+                if not any(by_id[m].identity_source[0] == "TipsportSK" for m in mids):
+                    continue
+                items = [(by_id[m], fx_sigs[m]) for m in mids]
+                contexts = _cohort_evidence(items)
+                if not contexts:
+                    continue
+                proof_holder = EventIdentityProof({m: by_id[m] for m in mids},
+                                                  {m: fx_sigs[m] for m in mids},
+                                                  _instance_id(fx_sigs[mids[0]]), contexts,
+                                                  fixture_scoped=True)
+                if not _fixture_scoped_group_ok(items, proof_holder, evidence):
+                    continue
+                gis = {legacy_of[m] for m in mids if m in legacy_of}
+                if len(gis) > 1:
+                    continue
+                founder_id = mids[0]
+                founder_ev, founder_sig = by_id[founder_id], fx_sigs[founder_id]
+                orients = {}
+                ok = True
+                for m in mids:
+                    rel = _verified_orientation(founder_sig, fx_sigs[m])
+                    if rel is None:
+                        ok = False
+                        break
+                    orients[m] = rel
+                if not ok:
+                    continue
+                upgrade_idx = None
+                if gis:
+                    upgrade_idx = next(iter(gis))
+                    legacy_grp = legacy_groups[upgrade_idx]
+                    if not set(legacy_grp.members) < set(mids):
+                        continue
+                    if any(m in legacy_of and legacy_of[m] != upgrade_idx for m in mids):
+                        continue
+                    if any(legacy_grp.orient.get(m) != orients[m] for m in legacy_grp.members):
+                        continue
+                    if upgrade_idx in fx_replaced:
+                        continue
+                if _denied_members(mids, distinct):
+                    continue
+                g = _copy(founder_ev, snapshot=True)
+                _promote(g, 0)
+                for m in mids[1:]:
+                    _join(g, by_id[m], orients[m])
+                g.identity_proof = proof_holder
+                fx_new_groups.append((g, upgrade_idx))
+                fx_taken.update(mids)
+                if upgrade_idx is not None:
+                    fx_replaced.add(upgrade_idx)
+            for g, upgrade_idx in fx_new_groups:
+                if upgrade_idx is not None:
+                    old = legacy_groups[upgrade_idx]
+                    confirmed = [x for x in confirmed if x is not old]
+                    grouped.difference_update(old.members)
+                confirmed.append(g)
+                grouped.update(g.members)
+
     if memo is not None:
         memo.sweep_verified(instances)
     seen = {tuple(d["members"]) for d in decisions}

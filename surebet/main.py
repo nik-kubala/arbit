@@ -932,7 +932,7 @@ def _replace_quotes(ev, fresh, bookmaker: str) -> None:
     proof = ev.identity_proof
     if proof is not None:
         from .identity import fixture_evidence
-        sig = fixture_evidence(fresh, evidence_snapshot())
+        sig = fixture_evidence(fresh, evidence_snapshot(), fixture_proof=proof.fixture_scoped)
         if sig is None or proof.signatures.get(fresh.id) != sig:
             ev.identity_proof = None
             return

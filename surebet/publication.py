@@ -230,12 +230,13 @@ def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, curre
             limits.append(q.updated + max_age)
         return None, tuple(limits), float(q.updated)
     why, more, at = _current(native, q, src, market_id, selection_id, key, leg.outcome,
-                             orientation, contexts, evidence, now, max_age, current, decisions)
+                             orientation, contexts, evidence, now, max_age, current, decisions,
+                             bool(getattr(sb.event.identity_proof, "fixture_scoped", False)))
     return (why, (), None) if why else (None, more, at)
 
 
 def _current(native, q, src, market_id, selection_id, key, outcome, orientation, contexts, evidence,
-             now: float, max_age: float | None, current, decisions: dict):
+             now: float, max_age: float | None, current, decisions: dict, _fx_flag: bool = False):
     """Aktuálny stav zdroja: hlavička, spojitosť, trh a výber v poradí strán aktuálneho zápasu.
     -> (dôvod | None, limity platnosti, aktuálne potvrdenie trhu)."""
     hit = current(q.bookmaker, src, q.ref, now, market_id=market_id)
@@ -261,9 +262,9 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
         return "native_header", (), None
     if fx.id != q.ref or fx.live != native.live or fx.sport != native.sport:
         return "native_header", (), None
-    original = identity.fixture_evidence(native, evidence)
-    present = identity.fixture_evidence(head, evidence)
-    if original is None or present is None:
+    original = identity.fixture_evidence(native, evidence, fixture_proof=_fx_flag)
+    present = identity.fixture_evidence(head, evidence, fixture_proof=_fx_flag)
+    if original is None or present is None or (_fx_flag and original != present):
         return "native_header", (), None
     rel = matcher._verified_orientation(original, present)
     if (rel is None or (present.competition and original.competition and present.competition != original.competition)

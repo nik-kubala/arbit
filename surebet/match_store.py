@@ -279,7 +279,8 @@ class EvidenceSnapshot:
     zákazy párov (scope 'pair', verdikt 'different'), aby ich rechecky videli aj
     pri MATCH_STORE=0. Pri `available=False` je register nečitateľný/novší/poškodený
     – volajúci nesmie prázdne `denied` čítať ako 'žiadne zákazy' (fail closed)."""
-    __slots__ = ("at", "available", "records", "denied", "revision", "_index", "_external", "_participants")
+    __slots__ = ("at", "available", "records", "denied", "revision", "_index", "_external", "_participants",
+                 "fixture_members", "fixture_ids")
 
     def __init__(self, at: float, available: bool, records: tuple[EvidenceRecord, ...],
                  denied: frozenset[str], previous=None):
@@ -297,11 +298,30 @@ class EvidenceSnapshot:
             # Nezmenená autorita prúdu si ponechá memo aj po zmene iného prúdu alebo zákazu páru.
             self._index[key] = old if old is not None and old.rows == rows else _ScopeBindings(rows)
         self._participants = {}
+        self.fixture_members = {}
+        self.fixture_ids = set()
         self._external: dict[str, set[str]] = {}
         for r in records:
             if r.kind == "external" and ":" in r.native:
                 self._external.setdefault(r.canonical, set()).add(r.native.partition(":")[2])
             if r.kind in ("participant", "participant_id"):
+                parsed = _identity.parse_fixture_proof_native(r.native) \
+                    if r.kind == "participant" else None
+                if parsed is not None:
+                    mid = f"{r.bookmaker}:{parsed[1]}"
+                    self.fixture_ids.add(mid)
+                    if _fx_prov_ok(r.provenance):
+                        prov = json.loads(r.provenance)
+                        self.fixture_members.setdefault((prov["file"], prov["proposal"]), set()).add(mid)
+                    # Fx riadok inverzne registrujeme vloženým natívnym menom, nie
+                    # surovým fxv1| kľúčom: candidate_index_keys tak nájde všetky
+                    # zápasy (aj konkurenčné/revokované) cez ("participant", meno).
+                    embedded = parsed[3] if parsed[0] == "home" else parsed[4] \
+                        if parsed[0] == "away" else None
+                    if embedded:
+                        self._participants.setdefault((r.sport, r.canonical), set()) \
+                            .add(("participant", embedded))
+                    continue
                 self._participants.setdefault((r.sport, r.canonical), set()).add((r.kind, r.native))
 
     def participant_names(self, sport, canonical):
@@ -504,6 +524,35 @@ def _reject_candidate_store(path: str, stamp: tuple) -> None:
         _CAND_REJECT.pop(next(iter(_CAND_REJECT)))
 
 
+def _fx_proof_key(kind: str, native: str):
+    """(rola, fixture_id, start, domáce, hosťujúce, fingerprint) pre fxv1| riadok;
+    ValueError pri neplatnom formáte alebo nesúlade kind/rola."""
+    parsed = _identity.parse_fixture_proof_native(native)
+    if parsed is None:
+        raise ValueError(f"neplatný fixture-scoped kľúč fxv1: {native!r}")
+    role, fid, start, home, away, fp = parsed
+    if (role == "comp") != (kind == "competition") or kind not in ("participant", "competition"):
+        raise ValueError(f"fxv1 rola {role!r} nesedí s druhom {kind!r}")
+    if not fid or not home or not away or len(fp) != 64:
+        raise ValueError(f"neúplný fixture-scoped kľúč fxv1: {native!r}")
+    return parsed
+
+
+def _fx_prov_ok(provenance) -> bool:
+    """JSON provenance fx riadku musí niesť rovnakú schválenú dávku:
+    {"file": "sha256:...", "proposal": "rq_..."}. Lineage (v EvidenceRecord
+    nie je) sa pri importe vyžaduje samostatne ako obvykle."""
+    try:
+        prov = json.loads(provenance or "")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(prov, dict) or set(prov) != {"file", "proposal"}:
+        return False
+    return (provenance == json.dumps(prov, sort_keys=True)
+            and isinstance(prov["file"], str) and prov["file"].startswith("sha256:")
+            and isinstance(prov["proposal"], str) and bool(prov["proposal"].strip()))
+
+
 def _validate_binding(kind: str, *parts: str) -> None:
     if kind not in VERIFIED_KINDS:
         raise ValueError(f"neplatný druh identity: {kind!r}")
@@ -633,8 +682,16 @@ def _binding_entry(kind: str, bookmaker: str, source: str, sport: str, native: s
                    canonical: str, *, provenance: str, author: str, confidence: float = 1.0,
                    valid_until: float | None = None, lineage: dict | None = None) -> dict:
     """Overí a normalizuje jedno viazanie. `valid_until` musí byť konečné číslo
-    (NaN/inf sa v SQLite viaže ako NULL = večná platnosť, preto sa odmieta)."""
+    (NaN/inf sa v SQLite viaže ako NULL = večná platnosť, preto sa odmieta).
+    Fx riadok: platný fxv1| formát, valid_until == presný výkop z kľúča a JSON
+    provenance {file: sha256:..., proposal: ...}."""
     _validate_binding(kind, bookmaker, source, sport, native, canonical)
+    if native.startswith(_identity.FIXTURE_PROOF_PREFIX):
+        _role, _fid, fx_start, _h, _a, _fp = _fx_proof_key(kind, native)
+        if valid_until is None or float(valid_until) != fx_start:
+            raise ValueError("fx riadok musí mať valid_until == presný výkop z kľúča")
+        if not _fx_prov_ok(provenance):
+            raise ValueError('fx provenance musí byť JSON {"file": "sha256:...", "proposal": "..."}')
     if not isinstance(provenance, str) or not provenance.strip():
         raise ValueError("provenance overeného viazania musí byť neprázdna")
     if not isinstance(author, str) or not author.strip():
@@ -684,6 +741,44 @@ def _prepare_binding(entry, *, author: str, provenance_default: str | None = Non
     return p
 
 
+def _fx_import_groups(prepared):
+    """Príprava fx tripletov v importe: kompletný {home, away, comp} na
+    (kniha, zdroj, šport, zápas), rovnaký štart/fingerprint/vložené mená,
+    rôzne kanonické strany. Vracia dict kľúča skupiny -> (start, canon_pár)."""
+    groups = {}
+    for p in prepared:
+        if not p["native"].startswith(_identity.FIXTURE_PROOF_PREFIX):
+            continue
+        role, fid, start, home, away, fp = _fx_proof_key(p["kind"], p["native"])
+        if p["valid_until"] != start or not _fx_prov_ok(p["provenance"]):
+            raise ValueError("fx riadok: valid_until == výkop a JSON provenance povinné")
+        key = (p["bookmaker"], p["source"], p["sport"], fid)
+        trio = groups.setdefault(key, {})
+        if role in trio:
+            raise ValueError(f"duplicitná fx rola {role} pre {key}")
+        trio[role] = (p, start, fp, home, away)
+    out = {}
+    for key, trio in groups.items():
+        if set(trio) != {"home", "away", "comp"}:
+            raise ValueError(f"neúplný fx triplet pre {key}")
+        starts = {v[1] for v in trio.values()}
+        fps = {v[2] for v in trio.values()}
+        pairs = {(v[3], v[4]) for v in trio.values()}
+        if len({v[0]["provenance"] for v in trio.values()}) != 1:
+            raise ValueError(f"rôzny pôvod fx tripletu pre {key}")
+        canon_h, canon_a = trio["home"][0]["canonical"], trio["away"][0]["canonical"]
+        if len(starts) != 1 or len(fps) != 1 or len(pairs) != 1 or canon_h == canon_a:
+            raise ValueError(f"nezhodný fx triplet pre {key}")
+        out[key] = (starts.pop(), (canon_h, canon_a))
+    seen = {}
+    for (book, source, sport, fid), (start, pair) in out.items():
+        token = (book.lower(), sport, start, tuple(sorted(pair)))
+        if token in seen and seen[token] != (source, fid):
+            raise ValueError("fx triplet duplikuje kanonický pár iného zápasu tej istej knihy")
+        seen[token] = (source, fid)
+    return out
+
+
 def _bindings_transaction(c: sqlite3.Connection, entries: list[dict], *, replace: bool = False,
                           revive: bool = False, dry_run: bool = False,
                           strict: bool = False) -> dict:
@@ -691,6 +786,11 @@ def _bindings_transaction(c: sqlite3.Connection, entries: list[dict], *, replace
     zruší celú dávku; dry_run len vráti plán bez zápisu (ani audit)."""
     try:
         c.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        old = None
+        if any(p["native"].startswith(_identity.FIXTURE_PROOF_PREFIX) for p in entries):
+            old = {_binding_key(r): r for r in c.execute(
+                "SELECT * FROM verified_binding WHERE native LIKE 'fxv1|%'")}
+            _fx_import_groups(entries)
         plans: list[tuple[dict, sqlite3.Row | None, str]] = []
         conflicts: list[dict] = []
         for p in entries:
@@ -699,10 +799,31 @@ def _bindings_transaction(c: sqlite3.Connection, entries: list[dict], *, replace
                             _binding_key(p)).fetchone()
             action, reason = _plan_binding(row, p, replace=replace, revive=revive,
                                            strict=strict)
-            plans.append((p, row, action))
             if action in ("conflict", "revoked"):
                 conflicts.append({"key": "/".join(_binding_key(p)), "action": action,
                                   "reason": reason})
+            if action not in ("conflict", "revoked") \
+                    and p["native"].startswith(_identity.FIXTURE_PROOF_PREFIX):
+                # Prefix jedinečnosti: ten istý (scope, rola, fixture) s iným
+                # kľúčom (tweaked fingerprint) nesmie obísť PK ani revokáciu.
+                role, fid, *_rest = _fx_proof_key(p["kind"], p["native"])
+                prefix = f"{_identity.FIXTURE_PROOF_PREFIX}{role}|"
+                for other in c.execute(
+                        "SELECT native FROM verified_binding WHERE kind=? AND bookmaker=? "
+                        "AND source=? AND sport=? AND native LIKE ?",
+                        (p["kind"], p["bookmaker"], p["source"], p["sport"], prefix + "%")):
+                    parsed = _identity.parse_fixture_proof_native(other["native"])
+                    if parsed is not None and parsed[1] == fid \
+                            and other["native"] != p["native"]:
+                        action = "conflict"
+                        conflicts.append({
+                            "key": "/".join(_binding_key(p)), "action": "conflict",
+                            "reason": "iný fxv1 kľúč pre ten istý zápas a rolu"})
+                        break
+            plans.append((p, row, action))
+        if old is not None and not conflicts:
+            old.update((_binding_key(p), p) for p in entries)
+            _fx_import_groups(old.values())
         actions = [{"key": "/".join(_binding_key(p)), "action": a} for p, _, a in plans]
         if dry_run:
             c.execute("ROLLBACK")
@@ -827,10 +948,8 @@ def preview_verified_binding(path, kind: str, bookmaker: str, source: str, sport
                            valid_until=valid_until, lineage=lineage)
     c = _open_registry(path, readonly=True)
     try:
-        row = c.execute("SELECT * FROM verified_binding WHERE kind=? AND bookmaker=? AND "
-                        "source=? AND sport=? AND native=?",
-                        _binding_key(entry)).fetchone()
-        return _plan_binding(row, entry, replace=replace, revive=revive, strict=False)[0]
+        plan = _bindings_transaction(c, [entry], replace=replace, revive=revive, dry_run=True)
+        return plan["actions"][0]["action"]
     except sqlite3.Error as e:
         raise ValueError(f"register sa nedá prečítať: {e}") from e
     finally:
