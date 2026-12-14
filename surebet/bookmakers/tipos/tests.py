@@ -1486,6 +1486,102 @@ def test_refresh_before_alert():
     assert adapter.refresh(live_id) is False                                # zápas z LIVE zmizol
 
 
+def test_refresh_preempts_pending_page_without_extra_budget():
+    """Aj pri jednom HTTP slote musí ďalší voľný štart dostať C4, nie čakajúca stránka."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    sent = []
+    entered, release = threading.Event(), threading.Event()
+    ext = load(f"event_{HOCKEY_MATCH}")["response"]
+
+    def post(url, **kwargs):
+        sent.append((url.removeprefix(api.BASE), time.monotonic()))
+        if url.endswith("/first"):
+            entered.set()
+            assert release.wait(5)
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: ext)
+
+    http = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="tipos-test-priority", min_interval=0.05,
+                                       session=SimpleNamespace(headers={}, post=post), max_in_flight=1)
+    client = api.TiposClient(http)
+    client._tokens[api.PREMATCH_APP] = "offline"
+    adapter = TiposAdapter(client, live_sec=0, threads=False)
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(http.post, "/first", {})
+        assert entered.wait(5)
+        try:
+            page = pool.submit(http.post, "/page", {})
+            with http._turn:
+                assert http._turn.wait_for(lambda: http._pages, 2)
+            assert not adapter.refresh(HOCKEY_MATCH, force_fresh=True, deadline_ms=10)
+            urgent = pool.submit(adapter.refresh, HOCKEY_MATCH, force_fresh=True, deadline_ms=4000)
+            with http._turn:
+                assert http._turn.wait_for(lambda: http._urgent, 2)
+        finally:
+            release.set()
+        assert first.result().ok and urgent.result() and page.result().ok
+    assert [path for path, _ in sent] == ["/first", api.EVENT, "/page"]
+    assert all(b[1] - a[1] >= 0.045 for a, b in zip(sent, sent[1:]))
+    assert http.total == 3 and adapter.status()["c4"]["expired"] == 1
+
+
+def test_refresh_overtakes_already_pacing_page_and_bounds_burst():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    waiting, release = threading.Event(), threading.Event()
+    third, resume = threading.Event(), threading.Event()
+    sent = []
+
+    def pace(key, interval):
+        if not waiting.is_set():
+            waiting.set()
+            assert release.wait(5)
+
+    def post(url, **kwargs):
+        sent.append(url.removeprefix(api.BASE))
+        if url.endswith("/c4-2"):
+            third.set()
+            assert resume.wait(5)
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: {})
+
+    http = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="tipos-test-burst", min_interval=0.01,
+                                       session=SimpleNamespace(headers={}, post=post), max_in_flight=1)
+
+    def urgent(path):
+        with http.priority(4000):
+            return http.post(path, {})
+
+    with patch.object(tipos_adapter.RateLimiter, "wait", side_effect=pace) as limiter, ThreadPoolExecutor(4) as pool:
+        page = pool.submit(http.post, "/page", {})
+        assert waiting.wait(2)
+        try:
+            burst = []
+            for n in (1, 2):
+                burst.append(pool.submit(urgent, f"/c4-{n}"))
+                with http._turn:
+                    assert http._turn.wait_for(lambda: len(http._urgent) == n, 2)
+            try:
+                urgent("/excess")
+                assert False, "ďalšie C4 nesmie pri čakajúcej stránke predĺžiť sériu"
+            except api.ApiError:
+                pass
+        finally:
+            release.set()
+        assert third.wait(3)
+        try:
+            later = pool.submit(urgent, "/later")
+            with http._turn:
+                assert http._turn.wait_for(lambda: http._waiting, 2)
+        finally:
+            resume.set()
+        assert page.result().ok and all(f.result().ok for f in burst) and later.result().ok
+        assert limiter.call_count == len(sent) == 4
+    assert sent == ["/c4-1", "/c4-2", "/page", "/later"]
+    assert http.c4_stats()["rejected"] == 1
+
+
 def test_client_protocol_and_http_post():
     """TiposClient cez PoliteHTTP.post: token zo session, `Verify` hlavička pre LIVE, obnova vypršanej session
     (Result 3) aj odmietnutého tokenu (Result 0) raz, `paused` pri 429, 403 = blokované bez ďalšieho requestu."""

@@ -25,6 +25,7 @@ import logging
 import math
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, NamedTuple
 
@@ -35,6 +36,7 @@ from ...ingestion.overlap import OverlapConsumer, ScheduledTask, select_capacity
 from ...ingestion.transport.http import PoliteHTTP
 from ...ingestion.transport.pool import (MarketObservation, PacedWorkerPool, SourceCapabilities,
                                          merge_partial_and_authoritative)
+from ...providers import RateLimiter
 from . import INFO, api, mapping, signalr
 log = logging.getLogger("surebet.bookmakers.tipos")
 
@@ -113,6 +115,137 @@ def _odds(event: dict) -> dict:
                 for group in event.get("GameGroups") or () for game in group.get("Games") or ()
                 for d in game.get("Details") or ()})
     return out
+
+
+class _YieldPage(Exception):
+    """Stránka uvoľní slot ešte pred odoslaním, termín prevezme C4."""
+
+
+class _PrematchHTTP(PoliteHTTP):
+    """Vyber ďalší POST pred obsadením HTTP slotu. Tempo naďalej vynucuje spoločný limiter."""
+
+    _C4_LIMIT = 2  # naraz čakajúce POSTy aj najdlhšia séria pri čakajúcej stránke
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, rate_wait=self._pace, **kwargs)
+        self._turn = threading.Condition()
+        self._urgent, self._pages = collections.deque(), collections.deque()
+        self._waiting = collections.deque()
+        self._active = 0
+        self._local = threading.local()
+        self._dispatch = None
+        self._paid = False
+        self._burst = 0
+        self._last = -math.inf
+        self._stats = collections.Counter()
+
+    @contextmanager
+    def priority(self, deadline_ms):
+        self._local.deadline = time.monotonic() + (deadline_ms if deadline_ms is not None else 10000) / 1000
+        try:
+            yield
+        finally:
+            del self._local.deadline
+
+    def _pace(self, key, interval):
+        if not self._paid:
+            RateLimiter.wait(key, interval)
+        with self._turn:
+            self._paid = False
+            now = time.monotonic()
+            self._check_deadline(now)
+            if self._urgent and self._dispatch is not self._urgent[0]:
+                self._paid = True  # odovzdaj jeden termín, nie druhý rozpočet
+                self._stats["preempted"] += 1
+                raise _YieldPage
+            self._active += 1
+            self._last = now
+            if self._urgent:
+                self._urgent.popleft()
+                self._stats["queue_ms"] += round((self._local.head - self._local.start) * 1000)
+                self._stats["budget_ms"] += round((now - self._local.head) * 1000)
+                self._stats["admitted"] += 1
+            else:
+                self._pages.popleft()
+                self._stats["background_admitted"] += 1
+                self._urgent.extend(self._waiting)
+                self._waiting.clear()
+                self._burst = len(self._urgent) if self._pages else 0
+            self._dispatch = None
+            self._turn.notify_all()
+
+    def _check_deadline(self, now):
+        if now >= getattr(self._local, "deadline", math.inf):
+            self._stats["expired"] += 1
+            raise api.ApiError("C4: vypršal čas pred odoslaním")
+
+    def post(self, path, body, endpoint="other", headers=None):
+        self._local.start = time.monotonic()
+        self._local.head = None
+        deadline = getattr(self._local, "deadline", math.inf)
+        urgent = deadline != math.inf
+        queue = self._urgent if urgent else self._pages
+        ticket = object()
+        with self._turn:
+            if urgent and len(self._urgent) + len(self._waiting) >= self._C4_LIMIT:
+                self._stats["rejected"] += 1
+                raise api.ApiError("C4: plný rad")
+            if urgent and self._pages:
+                if self._burst >= self._C4_LIMIT:
+                    queue = self._waiting
+                    self._stats["deferred"] += 1
+                else:
+                    self._burst += 1
+            elif not urgent and not self._pages:
+                self._burst = len(self._urgent)
+            queue.append(ticket)
+            self._turn.notify_all()
+        try:
+            while True:
+                with self._turn:
+                    while True:
+                        now = time.monotonic()
+                        self._check_deadline(now)
+                        wait = deadline - now
+                        if (self._dispatch is None and self._active < self.max_in_flight
+                                and (self._urgent or self._pages)[0] is ticket):
+                            if self._local.head is None:
+                                self._local.head = now
+                            delay = self._last + self.interval - now
+                            if delay <= 0:
+                                self._dispatch = ticket
+                                break
+                            wait = min(wait, delay)
+                        self._turn.wait(None if wait == math.inf else wait)
+                try:
+                    result = super().post(path, body, endpoint, headers)
+                except _YieldPage:
+                    with self._turn:
+                        self._dispatch = None
+                        self._turn.notify_all()
+                    continue
+                if urgent:
+                    with self._turn:
+                        self._stats["http_ms"] += round(result.elapsed * 1000)
+                return result
+        finally:
+            with self._turn:
+                if self._dispatch is ticket:
+                    self._dispatch = None
+                for pending in (self._urgent, self._waiting, self._pages):
+                    if ticket in pending:
+                        pending.remove(ticket)
+                        break
+                else:
+                    self._active -= 1
+                if not self._pages and self._waiting:
+                    self._urgent.extend(self._waiting)
+                    self._waiting.clear()
+                self._turn.notify_all()
+
+    def c4_stats(self):
+        with self._turn:
+            return dict(self._stats, pending=len(self._urgent), waiting=len(self._waiting), background=len(self._pages))
 
 
 class TiposAdapter(Adapter):
@@ -1277,7 +1410,9 @@ class TiposAdapter(Adapter):
             if not known and not (force_fresh and str(fixture_id).isdigit()):
                 return False
             before = self.clock()
-            data, at = self.client.event(fixture_id)
+            http = getattr(self.client, "http", None)
+            with http.priority(deadline_ms) if isinstance(http, _PrematchHTTP) else nullcontext():
+                data, at = self.client.event(fixture_id)
             getter = getattr(self.client, "last_request_started_at", None)
             req_started = getter() if callable(getter) else None
             if req_started is None or req_started > at:
@@ -1348,7 +1483,9 @@ class TiposAdapter(Adapter):
                 proxy_info = self._proxy.redacted_dict()
             else:
                 proxy_info = {"mode": "direct", "telemetry_label": "direct"}
+            http = getattr(self.client, "http", None)
             return {
+                "c4": http.c4_stats() if isinstance(http, _PrematchHTTP) else None,
                 "passes": self._passes, "last_pass_at": self._pass_at or None,
                 "fast_passes": self._fast_passes, "last_fast_pass_at": self._fast_pass_at or None,
                 "fast_cycle_sec": self.fast_cycle_sec, "page": self.page, "workers": self._workers_count,
@@ -1501,7 +1638,8 @@ def build(*, overlap_path: str | None = None) -> TiposAdapter:
         if use_central and live and eff.effective_ceiling_rps is not None:
             live_hard = (min(live_hard, eff.effective_ceiling_rps) if live_hard is not None
                          else eff.effective_ceiling_rps)
-        return PoliteHTTP(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
+        transport = PoliteHTTP if live else _PrematchHTTP
+        return transport(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
                           timeout=timeout, max_in_flight=1 if live else max(1, min(MAX_WORKERS_TECHNICAL, workers)),
                           redirects=False,   # 3xx = brána prístupu, fail closed
                           rate_initial_rps=(config.TIPOS_LIVE_INITIAL_RPS if live else prematch_initial),
