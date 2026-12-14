@@ -1582,6 +1582,104 @@ def test_refresh_overtakes_already_pacing_page_and_bounds_burst():
     assert http.c4_stats()["rejected"] == 1
 
 
+def test_c4_paid_deadline_and_interval_growth():
+    from types import SimpleNamespace
+
+    sent = []
+    def post(url, **kwargs):
+        sent.append(url)
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: {})
+
+    h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="paid", min_interval=.01,
+                                    session=SimpleNamespace(headers={}, post=post))
+    def expire(*args):
+        h._local.deadline = 0
+
+    with patch.object(tipos_adapter.RateLimiter, "wait", side_effect=expire) as limiter:
+        with h.priority(500):
+            try:
+                h.post("/expired", {})
+                assert False
+            except api.ApiError:
+                pass
+        limiter.side_effect = None
+        assert h.post("/page", {}).ok
+        assert len(sent) == limiter.call_count == 1
+
+
+def test_c4_interval_grows_before_dispatch():
+    h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="growth", min_interval=.01)
+    h._last = time.monotonic() - .02
+    with patch.object(h, "_rate_wait", side_effect=lambda key, interval: h._pace(key, 8)), \
+            patch.object(tipos_adapter.RateLimiter, "wait", side_effect=AssertionError("unbounded wait")), \
+            h.priority(30):
+        try:
+            h.post("/expired", {})
+            assert False
+        except api.ApiError:
+            assert h.total == 0 and h.c4_stats()["expired"] == 1
+
+
+def test_c4_abort_queue():
+    from concurrent.futures import ThreadPoolExecutor
+
+    for reason in ("blocked", "paused", "shutdown"):
+        h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="abort", min_interval=8)
+        h._last = time.monotonic()
+        with ThreadPoolExecutor(1) as pool:
+            page = pool.submit(h.post, "/page", {})
+            try:
+                with h._turn:
+                    assert h._turn.wait_for(lambda: h._pages, 1)
+                    if reason == "blocked":
+                        h._terminal = True
+                    elif reason == "paused":
+                        h.paused_until = h.clock() + 30
+                    else:
+                        TiposAdapter(api.TiposClient(h), live_sec=0, threads=False).stop()
+                    if reason != "shutdown":
+                        h._turn.notify_all()
+                expected = "paused" if reason == "paused" else "blocked"
+                with h.priority(30):
+                    assert h.post("/c4", {}).error == expected
+                assert page.result(timeout=1).error == expected and not h.total
+            finally:
+                with h._turn:
+                    h._terminal = True
+                    h._last = -float("inf")
+                    h._turn.notify_all()
+
+
+def test_c4_expired_does_not_spend_burst():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    sent = []
+    def post(url, **kwargs):
+        sent.append(url.removeprefix(api.BASE))
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: {})
+
+    h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="expiry", min_interval=.01,
+                                    session=SimpleNamespace(headers={}, post=post))
+    h._last = time.monotonic() + 5
+    with ThreadPoolExecutor(1) as pool:
+        page = pool.submit(h.post, "/page", {})
+        with h._turn:
+            assert h._turn.wait_for(lambda: h._pages, 1)
+        for _ in range(2):
+            with h.priority(10):
+                try:
+                    h.post("/expired", {})
+                    assert False
+                except api.ApiError:
+                    pass
+        with h._turn, h.priority(1000):
+            h._last = -float("inf")
+            assert h.post("/valid", {}).ok
+        assert page.result().ok
+    assert sent == ["/valid", "/page"] and h.total == 2
+
+
 def test_client_protocol_and_http_post():
     """TiposClient cez PoliteHTTP.post: token zo session, `Verify` hlavička pre LIVE, obnova vypršanej session
     (Result 3) aj odmietnutého tokenu (Result 0) raz, `paused` pri 429, 403 = blokované bez ďalšieho requestu."""

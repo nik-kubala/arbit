@@ -33,7 +33,7 @@ from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
 from ...ingestion.contract import OPEN, Batch, Coverage, Fixture, Health, Market, market_confirmed_at
 from ...ingestion.freshness import LEGACY_MODE, PrematchFreshnessPolicy
 from ...ingestion.overlap import OverlapConsumer, ScheduledTask, select_capacity_aware_batch
-from ...ingestion.transport.http import PoliteHTTP
+from ...ingestion.transport.http import PoliteHTTP, Result
 from ...ingestion.transport.pool import (MarketObservation, PacedWorkerPool, SourceCapabilities,
                                          merge_partial_and_authoritative)
 from ...providers import RateLimiter
@@ -128,6 +128,7 @@ class _PrematchHTTP(PoliteHTTP):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, rate_wait=self._pace, **kwargs)
+        self._closing = False
         self._turn = threading.Condition()
         self._urgent, self._pages = collections.deque(), collections.deque()
         self._waiting = collections.deque()
@@ -147,17 +148,39 @@ class _PrematchHTTP(PoliteHTTP):
         finally:
             del self._local.deadline
 
+    def close_queue(self):
+        with self._turn:
+            self._closing = True
+            self._turn.notify_all()
+
+    def _access_stopped(self):
+        return self._closing or super()._access_stopped()
+
+    def _unavailable(self, endpoint):
+        now = self.clock()
+        if self._access_stopped():
+            return Result(False, error="blocked", started_at=now, finished_at=now)
+        if now < self.paused_until or self.rate.paused():
+            return self._paused(endpoint, now)
+        return None
+
     def _pace(self, key, interval):
+        # Pri zmene intervalu vráť čakanie do prerušiteľného radu pred slotom.
+        with self._turn:
+            now = time.monotonic()
+            self._check_deadline(max(now, self._last + interval))
+            if self._last + interval > now:
+                raise _YieldPage
         if not self._paid:
             RateLimiter.wait(key, interval)
         with self._turn:
-            self._paid = False
+            self._paid = True  # aj expirácia po wait odovzdá termín ďalšiemu
             now = time.monotonic()
             self._check_deadline(now)
             if self._urgent and self._dispatch is not self._urgent[0]:
-                self._paid = True  # odovzdaj jeden termín, nie druhý rozpočet
                 self._stats["preempted"] += 1
                 raise _YieldPage
+            self._paid = False
             self._active += 1
             self._last = now
             if self._urgent:
@@ -180,6 +203,8 @@ class _PrematchHTTP(PoliteHTTP):
             raise api.ApiError("C4: vypršal čas pred odoslaním")
 
     def post(self, path, body, endpoint="other", headers=None):
+        if self._proxy_error is not None:
+            return super().post(path, body, endpoint, headers)
         self._local.start = time.monotonic()
         self._local.head = None
         deadline = getattr(self._local, "deadline", math.inf)
@@ -187,6 +212,9 @@ class _PrematchHTTP(PoliteHTTP):
         queue = self._urgent if urgent else self._pages
         ticket = object()
         with self._turn:
+            unavailable = self._unavailable(endpoint)
+            if unavailable is not None:
+                return unavailable
             if urgent and len(self._urgent) + len(self._waiting) >= self._C4_LIMIT:
                 self._stats["rejected"] += 1
                 raise api.ApiError("C4: plný rad")
@@ -204,6 +232,9 @@ class _PrematchHTTP(PoliteHTTP):
             while True:
                 with self._turn:
                     while True:
+                        unavailable = self._unavailable(endpoint)
+                        if unavailable is not None:
+                            return unavailable
                         now = time.monotonic()
                         self._check_deadline(now)
                         wait = deadline - now
@@ -216,7 +247,9 @@ class _PrematchHTTP(PoliteHTTP):
                                 self._dispatch = ticket
                                 break
                             wait = min(wait, delay)
-                        self._turn.wait(None if wait == math.inf else wait)
+                        # Externý ACCESS-STOP môže vzniknúť aj bez notify od HTTP vlákna.
+                        self._turn.wait(min(wait, .25) if self._stop_file is not None else
+                                        (None if wait == math.inf else wait))
                 try:
                     result = super().post(path, body, endpoint, headers)
                 except _YieldPage:
@@ -235,6 +268,12 @@ class _PrematchHTTP(PoliteHTTP):
                 for pending in (self._urgent, self._waiting, self._pages):
                     if ticket in pending:
                         pending.remove(ticket)
+                        if pending is self._urgent and self._pages:
+                            # Uvoľnenú rezerváciu má prvý čakajúci C4, nie novší príchod.
+                            if self._waiting:
+                                self._urgent.append(self._waiting.popleft())
+                            else:
+                                self._burst -= 1
                         break
                 else:
                     self._active -= 1
@@ -361,6 +400,9 @@ class TiposAdapter(Adapter):
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        http = getattr(self.client, "http", None)
+        if isinstance(http, _PrematchHTTP):
+            http.close_queue()
         for t in self._workers:
             t.join(timeout=5.0)
 
