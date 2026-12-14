@@ -405,6 +405,14 @@ def test_revalidation_callback_fenced_by_fingerprint():
     ok = {**stale, "fingerprint": fp2, "completed_at": now + 7}
     arb._on_revalidation_transition(ok)
     assert len(written) == 1 and written[0][2]["revalidation"]["fingerprint"] == fp2, written
+    # Cached scan still shows generation 1 while the authoritative result is already 2.
+    lane.opps["opp-cb"]["revalidation"] = ok
+    newer = {**ok, "generation": 2, "completed_at": now + 9}
+    arb.revalidator.state_for = lambda key: newer
+    arb._on_revalidation_transition(newer)
+    arb._on_revalidation_transition({**ok, "completed_at": now + 10})
+    assert [row[2]["revalidation"]["generation"] for row in written] == [1, 2]
+
 
 def _barrier_harness(clock, *, mutate):
     """Deterministic _lane_run barrier: history.write blocks; the test thread
@@ -450,8 +458,10 @@ def test_dispatch_positive_control_and_inplace_invalidation():
     (b) in-place invalidation under _lock during barrier (same row object,
     same prices, state->invalid + _active pop): must NOT dispatch."""
     clock = _Clock(); now = clock.t
-    def _noop(lane, sb, arb): pass
-    trig, lane, sb = _barrier_harness(clock, mutate=_noop)
+    def _delay(lane, sb, arb):
+        clock.t += 7
+    trig, lane, sb = _barrier_harness(clock, mutate=_delay)
+    assert trig[0][2] == clock.t
     assert len(trig) == 1, trig
     assert trig[0][0]["legs"][0]["price"] == 2.20 and trig[0][0]["active_since"] == now, trig[0][0]
     clock2 = _Clock()

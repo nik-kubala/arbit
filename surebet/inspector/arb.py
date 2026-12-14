@@ -1372,10 +1372,13 @@ class ArbSearch:
                 if ep_tag is not None and ep_cur is not None and ep_tag != ep_cur:
                     return
                 gen = reval.get("generation")
-                cur_reval = cur.get("revalidation") if isinstance(cur.get("revalidation"), dict) else {}
-                if fp and isinstance(gen, (int, float)) and isinstance(cur_reval.get("generation"), (int, float)) \
-                        and cur_reval.get("generation") != gen:
-                    return
+                if fp and isinstance(gen, (int, float)):
+                    # The scan's adopted result can lag a manual or background refresh.
+                    current = self.revalidator.state_for(key) if self.revalidator is not None else {}
+                    if current.get("generation") is None:
+                        current = cur.get("revalidation") or {}
+                    if current.get("generation") is not None and current["generation"] != gen:
+                        return
                 if self._reval_last.get(key) == sig:
                     return
                 admitted_run = claim[1] or (getattr(self, "_reval_runs", {}) or {}).get(key) \
@@ -1949,7 +1952,7 @@ class ArbSearch:
                         if not hasattr(self, "_reval_runs"):
                             self._reval_runs = {}
                         self._reval_runs[opp_row.get("key")] = _run_id
-                        self.revalidator.trigger(opp_row, ci[0], now=t_now,
+                        self.revalidator.trigger(opp_row, ci[0], now=max(t_now, self._clock()),
                                                  run_id=_run_id,
                                                  worker_id=int(getattr(self, "_worker_id", 0) or 0))
                 except Exception:

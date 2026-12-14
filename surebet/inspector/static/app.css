@@ -324,7 +324,7 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
   .reference td:nth-child(3), .reference td:nth-child(4) { grid-column: span 2; }
   .reference td:nth-child(3)::before { content: "Kurz"; }
   .reference td:nth-child(4)::before { content: "Vklad"; }
-  .pending .reference td:nth-child(4)::before, .reference td:last-child::before { content: none; }
+  .pending .reference td:nth-child(4)::before, .reference td:nth-child(5)::before { content: none; }
   .event-action { min-height: 44px; width: 100%; justify-content: center; }
 }
 .opp-f { padding: 8px 14px; border-top: 1px solid var(--line); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }

@@ -27,10 +27,11 @@ BUSY = Lock()
 # Allow the other legs of the opportunity, but never stack windows for one bookmaker.
 GUEST = ('Stake', 'TipsportSK')
 MATCH_SPORTS = {'soccer': 'Futbal', 'basketball': 'Basketbal', 'handball': 'Hádzaná', 'icehockey': 'Hokej'}
-WINDOWS = {book: Lock() for book in ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip', *GUEST)}
 HOME = {'FortunaSK': 'https://www.ifortuna.sk/', 'NikeSK': 'https://www.nike.sk/tipovanie',
         'Tipos': 'https://tipkurz.etipos.sk/', 'Synottip': 'https://sport.synottip.sk/',
         'Stake': 'https://stake.com/', 'TipsportSK': 'https://www.tipsport.sk/'}
+WINDOWS = {book: Lock() for book in HOME}
+PREVIEW = Lock()
 
 
 def require(condition):
@@ -65,21 +66,9 @@ def attempt_leg(request):
     snapshot = request['leg']
     book = snapshot['bookmaker']
     fallback = dict(bookmaker=book, pick=False, deep_link={'event_url': HOME[book]})
+    require(request.get('archive') is None)
     if request['live'] is not False:
         return fallback
-    archive = request.get('archive')
-    if archive is not None:
-        if type(archive.get('id')) is not int:
-            return fallback
-        ep = inspector_get('/api/arb/history/episode', id=archive['id'], limit=1)
-        legs = (ep.get('latest') or {}).get('legs') or (ep.get('first') or {}).get('legs') or []
-        index = archive['index']
-        if (ep.get('live') or ep.get('id') != archive['id'] or ep.get('last_seen') != archive['last']
-                or type(index) is not int or not 0 <= index < len(legs)
-                or any(legs[index].get(k) != snapshot.get(k) for k in ('bookmaker', 'outcome', 'price'))
-                or any(snapshot.get(k) and snapshot[k] != legs[index].get(k) for k in FIELDS[1:5])):
-            return fallback
-        snapshot = legs[index]
     ids = {k: snapshot.get(k) or '' for k in FIELDS[:5]}
     if not ids['fixture'] or ids['source'] not in ('prematch', 'prematch-cdp'):
         return fallback
@@ -596,6 +585,22 @@ def open_pick(page, leg):
     return inspect_attempt(page, leg)
 
 
+@contextmanager
+def preview_page(pw, book):
+    with pw.chromium.launch(channel='chrome', headless=False, timeout=12000) as browser:
+        yield browser.new_page(offline=True)
+
+
+def preview_card(page):
+    page.set_content('<html lang="sk"><title>Ukážka HUD</title><body style="font:18px system-ui;margin:5%">'
+                     '<h1>Ukážka HUD</h1><p>Vymyslený zápas bez spojenia so stávkovkou.</p>'
+                     '<p>V karte vľavo dole otvor ručný záznam v BetTrackeri. Formulár sa nedá odoslať.</p></body></html>')
+    leg = dict(demo=True, routes=['about:blank'], bookmaker='Tipos', event_name='Modrí - Bieli',
+               market_name='Víťaz', selection_name='Modrí', price=2.1, stake=50)
+    other = dict(bookmaker='Niké', market_name='Víťaz', selection_name='Bieli', price=2.1, stake=50)
+    return install_card(page, (leg, [other], ORIGIN + '/operator/bettracker/#hud-demo'))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -612,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def allowed(self):
-        return (self.path in ('/prefill', '/attempt', '/hud') and self.headers.get_all('Host') == [HOST]
+        return (self.path in ('/prefill', '/attempt', '/hud', '/profile', '/preview') and self.headers.get_all('Host') == [HOST]
                 and self.headers.get_all('Origin') == [ORIGIN])
 
     def do_OPTIONS(self):
@@ -633,20 +638,37 @@ class Handler(BaseHTTPRequestHandler):
             require(isinstance(request, dict) and request.get('mode', 'MANUAL') == 'MANUAL')
             attempt = self.path == '/attempt'
             private = self.path == '/hud'
+            preview = self.path == '/preview'
+            profile = self.path == '/profile'
             tick = None
-            if attempt:
-                leg = attempt_leg(request)
+            if preview:
+                require(request == {})
+                book, slot, launch = None, PREVIEW, preview_page
+            elif profile:
+                book = request['bookmaker']
+                require(set(request) == {'bookmaker'} and book in HOME)
+                slot, launch = WINDOWS[book], private_page
             else:
-                require(isinstance(request['key'], str) and request['key'] and request['until'] > time.time())
-                leg, card = checked_pick(request, revalidate(request['key']), with_card=True)
-            slot = WINDOWS[leg['bookmaker']]
+                if attempt:
+                    leg = attempt_leg(request)
+                else:
+                    require(isinstance(request['key'], str) and request['key'] and request['until'] > time.time())
+                    leg, card = checked_pick(request, revalidate(request['key']), with_card=True)
+                book = leg['bookmaker']
+                slot, launch = WINDOWS[book], private_page if private else guest_page
             if not slot.acquire(False):
                 return self.reply(409, 'Najprv skontroluj a zatvor predchádzajúce okno tejto stávkovky.')
             window = slot
-            launch = private_page if private else guest_page
-            with sync_playwright() as pw, launch(pw, leg['bookmaker']) as page:
+            with sync_playwright() as pw, launch(pw, book) as page:
                 try:
-                    if private:
+                    if preview:
+                        tick = preview_card(page)
+                        message = 'Ukážka je otvorená v Chrome. Zatvor ju po skončení testu.'
+                    elif profile:
+                        response = page.goto(HOME[book], wait_until='domcontentloaded', timeout=15000)
+                        require(response and response.ok)
+                        message = f'{book}: prihlás sa ručne. Pred kontrolou tiketu zatvor okno profilu.'
+                    elif private:
                         denied = watch_access(page, leg)
                         require(time.time() < leg['until'])
                         response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=15000)
@@ -658,9 +680,10 @@ class Handler(BaseHTTPRequestHandler):
                         if not attempt and message.get('added'):
                             tick = install_card(page, card)
                 except (Error, ValueError):
-                    self.reply(409, 'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
+                    self.reply(409, 'Načítanie sa nepodarilo. Skontroluj okno Chrome.' if preview or profile else
+                               'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
                 else:
-                    self.reply(200 if private or attempt or message.get('added') is True else 409, message)
+                    self.reply(200 if preview or profile or private or attempt or message.get('added') is True else 409, message)
                 locked = False
                 BUSY.release()
                 while page.context.pages:

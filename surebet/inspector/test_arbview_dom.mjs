@@ -189,7 +189,7 @@ async function boot(fetchImpl) {
   for (const k of [...roots.keys()]) if (!["#conn", "#tabs", "#clock", "#outage-bar"].includes(k)) roots.delete(k);
   const src = await readFile(APP_JS, "utf8");
   const ctx = {
-    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    console, AbortSignal, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
     Date, Math, JSON, Number, String, Boolean, Array, Object, Set, Map, Promise, URLSearchParams, URL,
     encodeURIComponent, decodeURIComponent, parseInt, parseFloat, isFinite, isNaN,
     document: documentMock, window: windowMock, location: windowMock.location, navigator: {},
@@ -304,15 +304,13 @@ async function main() {
     return { ok: true, status: 200, json: async () => arbState([opp({ id: "fresh-new", preliminary_allocation: alloc(true) })]) };
   };
   const ctx2 = await boot(fetchSlow);
-  try { ctx2.onRoute(); } catch {}
   // boot už spustil loadBooks->onRoute->loadArb (pomalý volanie #1); nechaj ho dobehnúť do await slow
   await new Promise((r) => setTimeout(r, 20));
-  const p1 = ctx2.loadArb();   // toto je rýchle volanie #2 (fresh-new)
-  await p1;
-  const p2 = p1;
-  ok("out-of-order fresh wins", S(ctx2).arb && JSON.stringify(S(ctx2).arb.opportunities.map((o) => o.key)).includes("fresh-new"));
+  await ctx2.loadArb();
+  ok("slow poll not superseded by timer", call === 1);
+  await ctx2.loadArb(true); // refresh after a report without a state payload
+  ok("post-action poll supersedes timer", call === 2 && S(ctx2).arb.opportunities[0].key.includes("fresh-new"));
   slow.resolve();
-  await p1;
   await new Promise((r) => setTimeout(r, 50));
   ok("out-of-order stale ignored", JSON.stringify(S(ctx2).arb.opportunities.map((o) => o.key)).includes("fresh-new")
      && !JSON.stringify(S(ctx2).arb.opportunities.map((o) => o.key)).includes("stale-old"));
@@ -458,11 +456,11 @@ async function main() {
        && hE.includes('target="_blank" rel="noopener noreferrer"') && !hE.includes("evil.example"));
     const render = (over = {}) => ctx.oppCard({ ...confE, ...over }, arbState([]), NOW0, new Set());
     const archived = ctx.histCardHtml({state:"interrupted", episodes:[{id:12, latest:confE}]});
-    for (const html of [hE, render({actionable_until: NOW0}), ctx.pendingCard(confE, NOW0), archived]) {
+    for (const html of [hE, render({actionable_until: NOW0}), ctx.pendingCard(confE, NOW0)]) {
       ok("attempt for every displayed leg", html.split("Skúsiť predvyplniť tiket").length === confE.legs.length + 1);
       ok("ordinary navigation remains separate", html.includes("Otvoriť zápas"));
     }
-    ok("no verification from archive", !archived.includes("data-slip=") && !archived.includes("data-reval-opp"));
+    ok("no verification from archive", !archived.includes("data-attempt=") && !archived.includes("data-slip=") && !archived.includes("data-reval-opp"));
     const rejected = ctx.histCardHtml({end_kind:"rejected", episodes:[{id:13, latest:confE, reason:"blocked:native_invalid"}]});
     ok("rejection reason preserved", rejected.includes("blocked:native_invalid"));
     ok("changed odds invalidate calculation", ctx.attemptResult(2.1, {price:1.85, added:true}).includes("2.10 → 1.85"));

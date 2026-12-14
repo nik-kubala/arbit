@@ -11,7 +11,7 @@
   };
   const panel = node(root, 'section', '', 'all:initial;display:block;position:fixed;left:16px;bottom:16px;z-index:2147483647;width:min(318px,90vw);font:14px/1.45 system-ui;color:#17233b;background:white;box-shadow:0 6px 32px #07163844;border:1px solid #8591aa;border-radius:12px;overflow:auto;max-height:70vh');
   const top = node(panel, 'header', '', 'display:flex;align-items:center;padding:8px 12px;gap:6px;background:#102441;color:white');
-  const title = node(top, 'b', 'Kontrola · ' + leg.bookmaker, 'flex:1');
+  const title = node(top, 'b', (leg.demo ? 'Ukážka · ' : 'Kontrola · ') + leg.bookmaker, 'flex:1');
   const toggle = node(top, 'button', 'Zbaliť', 'border:0;background:#ffffff1a;color:white;padding:6px;cursor:pointer');
   const close = node(top, 'button', '×', 'font-size:20px;border:0;background:none;color:white;cursor:pointer');
   close.setAttribute('aria-label','Zavrieť kontrolu');
@@ -24,9 +24,14 @@
   const stake = node(body, 'b', '', 'font-size:17px');
   for (const l of others) node(body, 'div', `${l.bookmaker} · ${pick(l)} · ${amount(l)}`, 'margin:8px 0;color:#435575');
   const record = node(body, 'button', 'Ručný záznam v BetTrackeri', 'width:100%;padding:10px;color:white;background:#19499b;border:0;border-radius:6px;font-weight:600;cursor:pointer');
-  node(body, 'small', 'Nič nepodáva ani neukladá. Over prijatie v stávkovke.', 'display:block;margin-top:8px');
+  node(body, 'small', leg.demo ? 'Otvorí len ukážku formulára bez možnosti uloženia.' : 'Nič nepodáva ani neukladá. Over prijatie v stávkovke.', 'display:block;margin-top:8px');
   let requested = false;
   const update = () => {
+    if (leg.demo) {
+      quote.textContent = 'Ukážkové kurzy · bez skutočného tiketu';
+      stake.textContent = `Príklad vkladu: ${amount(leg)}`;
+      return;
+    }
     const expired = Date.now() >= leg.until * 1000;
     const r = leg.routes.includes(location.href) ? probe(leg) : {state:'unknown'};
     const mismatch = r.state !== 'match' || r.price !== leg.price;

@@ -23,7 +23,8 @@ class PrefillTest(unittest.TestCase):
                 headers['Host'] = h
             for o in origins:
                 headers['Origin'] = o
-            self.assertEqual(Handler.allowed(SimpleNamespace(path='/prefill', headers=headers)), allowed)
+            for path in ('/prefill', '/profile', '/preview'):
+                self.assertEqual(Handler.allowed(SimpleNamespace(path=path, headers=headers)), allowed)
 
     def test_auto_denied_before_any_revalidation_or_guest_navigation(self):
         body = b'{"mode":"AUTO","key":"demo","until":9999999999}'
@@ -40,27 +41,22 @@ class PrefillTest(unittest.TestCase):
             browser.assert_not_called()
         self.assertEqual(handler.reply.call_args.args[0], 409)
 
-    def test_archive_uses_exact_snapshot_not_new_episode_or_client_url(self):
+    def test_refuse_archive_and_ignore_client_url_for_current_attempt(self):
         from prefill import attempt_leg
-        saved = dict(bookmaker='NikeSK', source='prematch', fixture='11', market_id='12',
-                     selection_id='49', price=2.1, outcome='home', native_start=time.time()+3600,
-                     event_name='A – B', selection_name='A', market_name='Zápas', type_id='361')
-        ep = dict(id=7, last_seen=31, latest=dict(legs=[saved]), live=False)
-        req = dict(leg=dict(bookmaker='NikeSK', outcome='home', price=2.1, event_url='https://invalid/'),
-                   archive=dict(id=7, last=31, index=0), live=False, pick=True)
-        current = dict(saved, price=1.85, event_url='https://www.nike.sk/tipovanie/zapas/11')
-        with patch('prefill.inspector_get', side_effect=[ep, current]):
-            leg = attempt_leg(req)
-            self.assertEqual(leg['price'], 1.85)
-            self.assertTrue(leg['pick'])
-            self.assertEqual(leg['deep_link']['event_url'], current['event_url'])
-        for change in (dict(selection_name='B'), dict(native_start=0), dict(price=None)):
-            with patch('prefill.inspector_get', side_effect=[ep, dict(current, **change)]):
+        leg = dict(bookmaker='NikeSK', source='prematch', fixture='11', market_id='12',
+                   selection_id='49', price=2.1, outcome='home', native_start=time.time()+3600,
+                   event_name='A – B', selection_name='A', market_name='Zápas', type_id='361')
+        req = dict(leg=dict(leg, event_url='https://invalid/'), live=False, pick=True)
+        with patch('prefill.inspector_get') as get:
+            with self.assertRaises(ValueError):
+                attempt_leg(dict(req, archive=dict(id=7, last=31, index=0)))
+            get.assert_not_called()
+        current = dict(leg, price=1.85, event_url='https://www.nike.sk/tipovanie/zapas/11')
+        for change in ({}, dict(selection_name='B'), dict(native_start=0), dict(price=None)):
+            with patch('prefill.inspector_get', return_value=dict(current, **change)):
                 target = attempt_leg(req)
-                self.assertFalse(target['pick'])
+                self.assertEqual(target['pick'], not change)
                 self.assertEqual(target['deep_link']['event_url'], current['event_url'])
-        with patch('prefill.inspector_get', return_value=dict(ep, last_seen=32)):
-            self.assertFalse(attempt_leg(req)['pick'])
 
     def test_redirect_is_not_an_opened_event_or_an_added_pick(self):
         from prefill import inspect_attempt

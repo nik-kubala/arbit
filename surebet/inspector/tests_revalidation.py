@@ -154,6 +154,22 @@ def test_stale_15_30s_leg_forces_refresh_and_newer_proof():
     rev.close(wait=False)
 
 
+def test_previous_episode_quote_needs_new_proof():
+    clock = _Clock()
+    hub = _setup(clock)
+    old = clock.t - 9
+    hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+        "f1", [_market("m1", "s1", 2.20, old, confirmed_at=old)], clock.t)
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False)
+    opp = dict(_opp(clock.t), identity_verified=True, active_since=clock.t)
+    try:
+        result = rev.revalidate_sync(opp, now=clock.t, force=False)
+        assert [req.bookmaker for req in hub.refresh_calls] == ["BookA"], result
+        assert result["status"] == "invalidated" and "stale_after_refresh" in result["reason"]
+    finally:
+        rev.close()
+
+
 def test_matched_flags_required_for_refreshed():
     clock = _Clock()
     now = clock.t
@@ -451,6 +467,7 @@ def run() -> None:
     test_live_manual_revalidation_never_invalidates()
     test_nike_warning_leg_forces_fresh_refresh()
     test_stale_15_30s_leg_forces_refresh_and_newer_proof()
+    test_previous_episode_quote_needs_new_proof()
     test_matched_flags_required_for_refreshed()
     test_background_manual_race_preserves_manual_result()
     test_close_drains_without_false_confirmation()

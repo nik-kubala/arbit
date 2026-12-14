@@ -290,8 +290,8 @@ const I = {
 
 // ------------------------------------------------------------------ API
 
-async function api(path) {
-  const r = await fetch(path, { cache: "no-store" });
+async function api(path, signal) {
+  const r = await fetch(path, { cache: "no-store", signal });
   if (!r.ok) {
     const err = new Error(`${r.status} ${path}`);
     err.status = r.status;
@@ -345,7 +345,7 @@ function onRoute() {
   if (r.view === "arb") {
     closeStream();
     renderArbShell();
-    loadArb();
+    loadArb(true);
     if (!S.hist.loaded && !S.hist.loading) loadHist(true);
     return;
   }
@@ -2529,6 +2529,16 @@ function renderDiag() {
 function renderArbShell() {
   $("#app").innerHTML = `<div class="arb"><div class="arb-in">
     <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
+    <div class="card ctl" id="profile-tools">
+      <label class="field">Profil Chrome<select id="profile-book">
+        <option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option>
+        <option>Tipos</option><option value="Synottip">SYNOTtip</option>
+        <option>Stake</option><option value="TipsportSK">Tipsport</option>
+      </select></label>
+      <button type="button" class="btn" data-tool="profile">Otvoriť profil</button>
+      <button type="button" class="btn" data-tool="preview">Test HUD (ukážka)</button>
+      <span class="note" role="status">Prihlásenie je ručné. Ukážka nepoužíva účet ani živé kurzy.</span>
+    </div>
     <div class="card" id="arbfilters">
       <div class="ctl" id="arbflt">
         <div class="seg" id="afmode"><button data-v="all">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
@@ -2559,6 +2569,23 @@ function renderArbShell() {
   </div></div>`;
   segSet($("#afmode"), S.af.mode); $("#afsort").value = S.af.sort;
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
+  $("#profile-tools").addEventListener("click", async e => {
+    const button = e.target.closest("button[data-tool]");
+    if (!button || button.disabled) return;
+    const bar = e.currentTarget, status = bar.querySelector('[role="status"]');
+    const tool = button.dataset.tool;
+    const payload = tool === "profile" ? {bookmaker: $("#profile-book").value} : {};
+    bar.querySelectorAll("button, select").forEach(el => el.disabled = true);
+    status.textContent = "Otváram Chrome…";
+    try {
+      const {data} = await post(`http://127.0.0.1:18791/${tool}`, payload);
+      status.textContent = data.message;
+    } catch {
+      status.textContent = "Skontroluj Chrome a lokálneho pomocníka (tools/prefill.py).";
+    } finally {
+      bar.querySelectorAll("button, select").forEach(el => el.disabled = false);
+    }
+  });
   const applyActive = () => renderArbList();
   $("#afmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.af.mode = b.dataset.v; segSet(e.currentTarget, b.dataset.v); applyActive(); });
   let afDeb = null;
@@ -2617,11 +2644,13 @@ function renderArbShell() {
 }
 
 
-async function loadArb() {
-  if (S.route.view !== "arb") return;
+let arbPolling = 0;
+async function loadArb(force = false) {
+  if (S.route.view !== "arb" || (arbPolling && !force)) return;
   const req = ++S.arbReq;
+  arbPolling = req;
   try {
-    const d = await api("/api/arb");
+    const d = await api("/api/arb", AbortSignal.timeout(15000));
     if (req !== S.arbReq || S.route.view !== "arb") return;
     S.off = d.now - Date.now() / 1000;
     S.arb = d;
@@ -2641,6 +2670,8 @@ async function loadArb() {
       S.arbMsg = `Aktualizácia zlyhala, zobrazujem posledný stav: ${e.message}`;
       if (S.route.view === "arb") renderArbBody();
     }
+  } finally {
+    if (arbPolling === req) arbPolling = 0;
   }
 }
 function imLabelFor(key) {
@@ -2927,7 +2958,7 @@ function pendingCard(p, n) {
   const title = `${esc(ev.home || "?")} – ${esc(ev.away || "?")}`;
   const legs = (p.legs || []).map((l) => `<tr><td>${esc(l.outcome || "")}</td><td><b>${esc(l.bookmaker || "")}</b></td>`
     + `<td class="mono">${l.price != null ? fmtN2(+l.price) : "–"}</td><td class="dim">kurz potvrdený ${l.confirmed_at ? `pred ${Math.max(0, Math.round(n - l.confirmed_at))} s` : "–"}</td>`
-    + `<td>${attemptActions(l, ev, "Neoverené: zhoda zápasu alebo pravidlá vyhodnotenia nemusia sedieť.", null, null, p.live)}</td></tr>`).join("");
+    + `<td>${attemptActions(l, ev, "Neoverené: zhoda zápasu alebo pravidlá vyhodnotenia nemusia sedieť.", null, p.live)}</td></tr>`).join("");
   return `<div class="opp pending" data-pending-key="${esc(p.group_key || p.key || "")}">
     <div class="opp-h"><span class="pct">${p.profit != null ? `${fmtN2(+p.profit)} %` : "–"}</span>
       <div style="flex:1;min-width:220px"><div class="t">${title}</div>
@@ -3005,14 +3036,14 @@ function eventAction(l, o, index, n) {
     <button type="button" class="btn event-action" ${attrs} aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť ako hosť</button></div>`;
 }
 
-function attemptActions(l, ev, warning, link, archive, live) {
+function attemptActions(l, ev, warning, link, live) {
   const {bookmaker, source, fixture, market_id, selection_id, outcome, price, event_name,
     market_name, selection_name, type_id, native_start, native_competition} = l;
   const leg = {bookmaker, source, fixture, market_id, selection_id, outcome, price, event_name,
     market_name, selection_name, type_id, native_start, native_competition};
   const title = [bookmaker, event_name || [ev.home, ev.away].filter(Boolean).join(" – "),
     l.betLabel || [market_name, selection_name || outcome].filter(Boolean).join(" › ")].filter(Boolean).join(" · ");
-  const payload = {leg, archive, live: !!live, title, warning};
+  const payload = {leg, live: !!live, title, warning};
   return `<div class="leg-actions" data-reference="${esc(JSON.stringify(payload))}">
     ${link || `<button type="button" class="btn event-action" data-attempt="open">${live ? "Otvoriť ponuku" : "Otvoriť zápas"}</button>`}
     <button type="button" class="btn event-action" data-attempt="pick">Skúsiť predvyplniť tiket</button></div>`;
@@ -3125,7 +3156,7 @@ function oppCard(o, a, n, opened) {
     if (link) hasEventLink = true;
     const warning = (actionUntil && actionUntil <= n) || o.state === "expired" ? "Pôvodný kurz už nie je aktuálny."
       : canNavigate ? "Tento pokus neoveruje ostatné kurzy." : "Neoverené: zápas, pravidlá alebo kurz nemusia sedieť.";
-    const legAction = attemptActions({...l, price:legPriceEarly}, ev, [warning, o.reason || o.revalidation?.reason].filter(Boolean).join(" "), link, null, isLive);
+    const legAction = attemptActions({...l, price:legPriceEarly}, ev, [warning, o.reason || o.revalidation?.reason].filter(Boolean).join(" "), link, isLive);
     const legPrice = legPriceEarly;
     const age = quoteAgeHtml(legQuoteTs(l, rl, al), n);
     return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
@@ -3146,7 +3177,7 @@ function oppCard(o, a, n, opened) {
         ${stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
         ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
         ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
-        ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reason_codes || []).join(", "))}">${o.pending_recheck ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
+        ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
       ${settBanner}
       ${allocSummary}
@@ -3552,11 +3583,9 @@ function histCardHtml(g) {
   const sub = subParts.join(" · ");
   const ep = histLatestEp(g);
   const reason = ep?.reason || ep?.end_cause || g.reason || g.end_cause || "";
-  const warning = `História · ${d.status}. ${reason} ${d.statusKey === "expired" ? "Pôvodný kurz je zastaraný. " : ""}Trh alebo kurz už nemusia existovať.`;
   const legRows = d.legs.length
-    ? `<table class="tbl arb-legs reference"><tr><th>Stávka</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Akcia</th></tr>${d.legs.map((l,i) =>
-      `<tr><td>${esc(l.betLabel || l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td>
-       <td>${attemptActions(l, d, warning, null, ep?.id ? {id:ep.id, last:ep.last_seen, index:i} : null, d.live)}</td></tr>`).join("")}</table>`
+    ? `<table class="tbl arb-legs reference"><tr><th>Stávka</th><th>Stávkovka</th><th class="num">Kurz</th><th class="num">Vklad</th></tr>${d.legs.map(l =>
+      `<tr><td>${esc(l.betLabel || l.outcome || "?")}</td><td><b>${esc(l.bookmaker || "?")}</b></td><td class="num mono">${price(l.price)}</td><td class="num mono">${fmtMoney(l.stake)}</td></tr>`).join("")}</table>`
     : '<div class="note">Bez zaznamenaných nôh.</div>';
   const money = [
     d.totalStake !== null ? `<span>${d.qualifyStakes ? "vklad spolu (vtedy) " : "vklad spolu "}<b>${fmtMoney(d.totalStake)}</b></span>` : "",
@@ -3570,7 +3599,7 @@ function histCardHtml(g) {
     <div class="opp-h"><span class="pct">${d.roi !== null ? `${fmtN2(d.roi)} %` : "–"}</span>
       <div style="flex:1;min-width:220px"><div class="t">${d.live ? '<span class="live-b">LIVE</span> ' : ""}${title}</div>
         <div class="s">${sub}</div></div>
-      <span class="tag ${statusCls}">${esc(d.status)}</span>
+      <span class="tag ${statusCls}">${esc(d.status)} · len na čítanie</span>
       ${reason && d.statusKey === "rejected" ? `<span class="tag warn">${esc(reason)}</span>` : ""}
       ${d.when != null ? `<span class="dim">${esc(fmtFull(d.when))}</span>` : ""}
     </div>
@@ -3635,7 +3664,7 @@ document.addEventListener("click", async e => {
   const attempt = e.target.closest?.("button[data-attempt]");
   if (attempt) {
     if (slipBusy) return alert("Prebieha kontrola iného tiketu.");
-    const {leg, archive, live, title, warning} = JSON.parse(attempt.closest("[data-reference]").dataset.reference);
+    const {leg, live, title, warning} = JSON.parse(attempt.closest("[data-reference]").dataset.reference);
     const pick = attempt.dataset.attempt === "pick";
     const operation = live ? "Pri LIVE sa otvorí iba ponuka na ručné vyhľadanie. Výber sa nepridá."
       : pick ? "Do prázdneho tiketu možno pridať presne ten istý výber aj pri zmenenom kurze. Bez podania."
@@ -3646,7 +3675,7 @@ document.addEventListener("click", async e => {
     attempt.disabled = true;
     attempt.textContent = "Kontrolujem…";
     try {
-      const {data} = await post("http://127.0.0.1:18791/attempt", {leg, archive, live, pick});
+      const {data} = await post("http://127.0.0.1:18791/attempt", {leg, live, pick});
       alert(`${title}\n${attemptResult(leg.price, data)}`);
     } catch {
       alert("Výsledok nie je známy. Skontroluj okno a lokálny pomocník (python3 tools/prefill.py).");
@@ -3785,7 +3814,7 @@ document.addEventListener("click", async e => {
         clearTok();
         { S.arbMsg = ""; S.arbNotice = d.replayed ? "Nahlásenie opakovane potvrdené (rovnaké review_id)." : "Nesprávna zhoda nahlásená."; }
         if (badBtn.isConnected) badBtn.remove();
-        renderArbBody(); loadArb();
+        renderArbBody(); loadArb(true);
         return "complete";
       }
       if (res.status === 404) {

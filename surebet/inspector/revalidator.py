@@ -197,7 +197,7 @@ class ArbRevalidator:
                     del self._records[k]
                     self._generations.pop(k, None)   # #9 bounded: generácie len pre tracked kľúče
 
-    def _needs_leg_revalidation(self, leg: dict[str, Any], now: float) -> bool:
+    def _needs_leg_revalidation(self, leg: dict[str, Any], now: float, episode: float | None = None) -> bool:
         """Skontroluje, či má noha Nike `needs_revalidation`/`dc_1x2_warning` alebo chýba čerstvosť."""
         bk, src, fid, mid = leg.get("bookmaker"), leg.get("source"), leg.get("fixture"), leg.get("market_id")
         cur = self.hub.current_fixture(bk, src, fid, now, market_id=mid) if (bk and src and fid) else None
@@ -213,6 +213,9 @@ class ArbRevalidator:
         if m.status != contract.OPEN:
             return True
         cat, _ = contract.market_confirmed_at(fx, m, strict=True)
+        # A shortcut cannot prove a quote that Lane refuses as pre-episode.
+        if episode is not None and cat is not None and cat < episode - self.policy.clock_ahead_sec:
+            return True
         return self.policy.requires_fresh_confirmation(now - cat if cat is not None else None)
 
     def _enqueue_high_roi_review(self, opp_rec: dict[str, Any], anom: consistency.PriceAnomalyReport, now: float) -> str | None:
@@ -582,7 +585,8 @@ class ArbRevalidator:
             mandatory: dict[tuple, bool] = {}
             to_refresh: list[dict[str, Any]] = []
             for leg in legs:
-                needs = global_force or self._needs_leg_revalidation(leg, started_at)
+                needs = global_force or self._needs_leg_revalidation(
+                    leg, started_at, rec.episode_since if opp_rec.get("identity_verified") else None)
                 mandatory[(str(leg.get("bookmaker") or ""), str(leg.get("source") or ""),
                            str(leg.get("fixture") or ""), leg.get("market_id"), leg.get("selection_id"))] = bool(needs)
                 if needs:

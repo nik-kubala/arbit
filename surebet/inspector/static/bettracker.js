@@ -21,12 +21,13 @@ function bookLabel(key) { return BOOK_KEY_LABEL[key] || key || ""; }
 const TZ = "Europe/Bratislava";
 const SAFE_MAX = 9007199254740991n;
 
+const hudDemo = location.hash === "#hud-demo";
 const S = {
   renderSeq: 0,
   key: null, view: "overview", overview: null, accounts: new Map(),
   op: null, opId: null, ticket: null, audit: null, report: null,
   versions: { control: 0, op: null, ticket: null, accounts: {} },
-  pendingSelect: readFragmentIntake(), prefillPair: null,
+  pendingSelect: hudDemo ? null : readFragmentIntake(), prefillPair: null,
   pollTimer: null, idleTimer: null, pollStale: false, generation: 0, busy: false,
 };
 
@@ -521,7 +522,7 @@ function armIdle() {
   S.idleTimer = setTimeout(() => lock("Relácia sa po 10 minútach nečinnosti zamkla. Zadaj kľúč znova."), 10 * 60 * 1000);
 }
 ["pointerdown", "keydown"].forEach((t) => document.addEventListener(t, () => { if (S.key) armIdle(); }, { passive: true }));
-window.addEventListener("pagehide", () => lock());
+if (!hudDemo) window.addEventListener("pagehide", () => lock());
 $("#lock-btn").addEventListener("click", () => lock("Zamknuté."));
 
 $("#unlock-form").addEventListener("submit", async (e) => {
@@ -1160,7 +1161,7 @@ function startPolling() {
   S.pollTimer = setInterval(pollOperation, 5000);
   S.countdownTimer = setInterval(updateDeadlines, 1000);
 }
-document.addEventListener("visibilitychange", () => {
+if (!hudDemo) document.addEventListener("visibilitychange", () => {
   if (!document.hidden) { updateDeadlines(); pollOperation(); }
 });
 for (const event of ["input", "change"]) {
@@ -2901,4 +2902,13 @@ if (S.pendingSelect && S.pendingSelect.invalid) {
   note.hidden = false;
   note.innerHTML = `<p role="alert">Podklad z Classic karty sa nepodaril rozpoznať, nič sa nevyhodnocovalo. Po odomknutí sa otvorí prehľad s vysvetlením.</p>`;
 }
-$("#key-input").focus();
+if (hudDemo) {
+  // No unlock, account lookup or submit handler in the local HUD walkthrough.
+  const leg = ["Tipos", "prematch", "", "", "", "home", null, "Modrí - Bieli", "Víťaz", "Modrí"];
+  document.body.innerHTML = `<main class="card"><a href="/#/arb">← Arbitráže</a>
+    <h1>BetTracker · ukážka ručného záznamu</h1>
+    <p>Vymyslený zápas. Formulár je len na čítanie, nič sa neuloží.</p>
+    <fieldset disabled>${externalFormHtml({leg})}</fieldset></main>`;
+} else {
+  $("#key-input").focus();
+}

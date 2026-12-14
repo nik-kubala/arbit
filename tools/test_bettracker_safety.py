@@ -246,6 +246,14 @@ class OperatorSafety(unittest.TestCase):
         payload = {"key": "k-test", "inspector_since": since, "legs": legs, "index": index}
         return "/operator/bettracker/#bt=" + _url.quote(_json.dumps(payload), safe="")
 
+    def test_preview_has_no_account_or_submission_path(self):
+        page = self.context.new_page()
+        page.goto(self.base + '/operator/bettracker/#hud-demo')
+        self.assertEqual(page.locator('#key-input').count(), 0)
+        self.assertEqual(page.locator('#ext-book').input_value(), 'tipos')
+        self.assertEqual(page.locator('#form-external :enabled').count(), 0)
+        self.assertEqual(self.posts, [])
+
     def test_hud_handoff_opens_only_explicit_manual_form_with_selected_leg(self):
         page = self.context.new_page()
         page.set_default_timeout(12000)
