@@ -1,0 +1,81 @@
+# Odložené úlohy PREMATCH
+
+R6 uzavreté 14. 12. 2026 na `release/proxmox2-r6-20261214` (`aab943ca08a13e397d63be1ad3fbba9d5967f6e3`). Čísla sú historické merania, nie aktuálny stav. Tento zoznam nie je súhlas s nasadením.
+
+Ďalšie položky dopĺňaj ako **ID · oblasť · názov — stav**, potom dôkaz a dôvod odkladu, ďalší krok a zdroj. `HOLD` = neaktivovať bez vyriešenia prekážky. `OVERIŤ` = chýba meranie. `NÁPAD` = nevyskúšané.
+
+Lokálne dôkazy sú mimo Gitu v `/Users/nkubala/Projekty/surebet-scanner-evidence/`. Skratky priečinkov: `R2/` = `r2-1213-1804/`, `R3/` = `r3-1213-1929/`, `R4/` = `r4-1213-2149/`, `R5/` = `r5-1213-2259/`, `R6/` = `r6-1214-0015/`, `R7/` = `r7-1214-1030/`. Staršie patche sú podklady, nie vydania pripravené na nasadenie.
+
+## Výkon a pamäť
+
+### I01 · Inspector · Dlhé pauzy GC — HOLD
+R6G: GC 24,82 % vzoriek s držaným GIL, 7 sérií nad 500 ms za 90 s, max. 1 192 ms. R6M znížil počet sledovaných objektov z 1 283 745 na 697 023, ale porušil zdieľanie metadát pri kopírovaní. V teplom replayi ostalo 11 plných GC.
+
+**Ďalej:** až v samostatnom kole vyskúšať offline natívne nemenné bloky mimo Python GC. Overiť `min_multiple`, kópie, cykly, všetky hranice TTL a zhodu histórie, identity a arbitráží. Merať aj RSS a pauzy, nie iba počet objektov. Oddelenie výpočtu do procesu je samostatný nevyskúšaný variant s nákladmi na RAM a prenos. Bez zmeny prahov GC. `R6/resources-g-live.json`, `R6/scalar-M-hold.json`.
+
+### I02 · Inspector / Scanner · Opätovné použitie projekcie v bridge.py — OVERIŤ
+V R6B malo všetkých 255 nových projekcií z 822 kľúčov odmietnutie `no_offered_selection`. **Inspector už od R6C** obmedzuje platnosť projekcie cez `_Export.until` aj podľa odmietnutých trhov. Scanner zostal na R6B; neprenášať celý súbor naslepo.
+
+**Ďalej:** zmerať zvyšné prepočty v oboch čítačoch. Na presnej verzii Scannera porovnať ohraničené použitie projekcie pre `no_offered_selection` aj `combo_only`; pri rovnosti TTL pôvodný dôvod, až potom `stale`. Skontrolovať revalidáciu aj staré snímky. `R6/resources-b.md`, `R6/resources-c.md`, `R6/slot-G2.json`.
+
+### G01 · Gateway · Rast RSS a CPU — NASADENÉ R7, dlhodobý trend OVERIŤ
+Pred reštartom 5 028 MiB RSS, z toho 3 398 MiB voľných v 47 arénach glibc. Osem základov vektorov nie je neobmedzená história epoch. R7 `4ee9eac2dc97` obmedzuje iba Gateway na dve arény a skracuje výpočet stavu pod zámkom. Replay zachoval export aj 7 309 záznamov. CPU výpočtu prehľadu 16 → 10 ms nie je CPU celej služby.
+
+**Ďalej:** pri dlhom behu nech vlastník porovná trend RSS, `MemAvailable`, p95, GC a zaťaženie pri podobnom inventári. Po reštarte sa detail Tipsportu dopĺňa postupne, stav `healthy` sám neznamená úplný návrat. Ďalšie zmeny dekódovania a GC nie sú schválené. `R7/resources.md`, `R7/resources-gates.json`.
+
+## Čerstvosť overených trhov
+
+### P2-01 · Niké / Stake · Priorita prekrytia — HOLD
+Offline R7: Niké pri 9,543/s zlepšilo p95 overených 98,10 → 93,47 s, ale celá ponuka 190,85 → 203,61 s. Pri 5/s overené 196,87 → 259,19 s. Stake pri 2 117 slotoch zlepšil overené 73,33 → 61,41 s za cenu 9 → 159 prekročení TTL mimo overenej kohorty. Ani jeden patch nie je súčasťou R7. GraphQL batching zostáva vypnutý.
+
+**Ďalej:** Niké oddeliť `incDue` od ochrany hranice 270 s, otestovať neúplné odpovede a udržať prioritu `active_arb`. Stake najskôr zmerať úplnosť stránok a latenciu. Podmienka zostáva nulový nárast expirácií nad 300 s aj pri zníženej rýchlosti. `R7/nike.md`, `R7/stake.md`.
+
+### T01 · Tipsport · Vedľajšie trhy a TTL — HOLD
+Za 313 s vypadlo na TTL 450/2 611 výberov: `1h_dc` 111, `2h_dc` 102, `2h_h2h` 102, `dc` 135. Hlavný `h2h` nestratil nič. Obnovilo sa 36/36 verified výberov, iba 6 bolo na konci do 30 s. R4b meralo interval požiadaviek, nie vek cien.
+
+**Ďalej:** porovnať pomer prehľadov a detailov na reálnom pláne vrátane chýbajúcich športov. Počítať aj vypadnuté kľúče, nie iba p95 preživších. `R6/tipsport-post.md`, `R4/tipsport.md`, `R4/tipsport.patch`.
+
+### T02 · Tipsport · REST + Socket.IO — OVERIŤ
+Archív ukázal 215/215 zhodných zmien, ale len päť rámcov jedného zápasu. Čakanie na REST nie je dôkaz náskoku ani úplnosti push dát.
+
+**Ďalej:** porovnať presné ID a časy na viacerých zápasoch vrátane suspendovania, odstránenia a obnovy spojenia. Zmerať, koľko zmien príde pred REST; pri medzere vyžadovať úplnú synchronizáciu. `R3/tipsport.md`.
+
+### T03 · Tipsport / identita · Tri neoverené skupiny — OVERIŤ
+Z piatich skupín prešli dve. `8290483`, `8290484`, `8388738` zostali diagnostické. Prekážky: ďalšie referencie Stake a rozdelenie do starších skupín. Nejde o chybu importu 69 rozhodnutí a 149 väzieb.
+
+**Ďalej:** pre každý zápas porovnať celú skupinu, identifikátory, orientáciu a výkop s nezávislým zdrojom. Konflikty vrátiť do Review Queue; neopakovať import, nevytvárať globálne aliasy ani neobnovovať expirované dôkazy. `R6/tipsport-post.md`, `R6/tipsport-proof.json`, `R6/fx-local.json`.
+
+## Staršie experimenty a nápady
+
+### S01 · Stake · Ohraničené dávky GraphQL — HOLD
+Oracle R2: (1) pomalé dávky môžu opakovane zabrzdiť celý zdroj, (2) nové discovery môže zneplatniť pripravenú dávku, (3) `useful` ráta aj neklasifikované trhy. Váženie iba klasifikovaných v modeli zhoršilo p95 a zvýšilo počet POST zo 133 na 268.
+
+**Ďalej:** porovnať samostatné požiadavky s dvojicami FULL. Otestovať latenciu a pauzy, výmenu člena počas letu, čiastočné odpovede a výnos pre verified aj pozadie. Nezapínať bez vyriešenia všetkých troch rizík a nového Oracle aj nezávislého review. `R2/stake-oracle.md`, `R2/stake.md`.
+
+### F01 · Fortuna · Overenie STOMP push — OVERIŤ
+Štyri spojenia s HTTP 101 a témy v klientovi, ale žiadna prijatá trhová delta. Globálne správy o zápasoch nepotvrdzujú ceny.
+
+**Ďalej:** v podporovanej PREMATCH relácii porovnať zmeny konkrétneho trhu s REST vrátane DELETE, verzií a obnovy po výpadku. Bez dôkazu úplnosti ponechať REST. `R2/fortuna.md`.
+
+### TP01 · Tipos · Rozpor poskytovateľa 229/230 — OVERIŤ
+Zápas `3042148`: stránka opakovane vrátila 229 unikátnych ID pri deklarovaných 230. Nie je dokázané, že aj Ext vrátil 229 alebo že trh `440302047` zanikol. HTTP úspech opravu nepotvrdzuje.
+
+**Ďalej:** pri ďalšom výskyte spojiť `last_repair` s rovnakým zápasom a časom stránky. Porovnať počty a množiny ID bulk/Ext, duplicity, chýbajúce ID a dôvod odmietnutia. Nedopĺňať chýbajúcu cenu starým kurzom. `R5/tipos.md`, `R5/tipos2.md`, `R5/tipos2.patch`.
+
+### SY01 · SYNOTtip · Zlučovanie zoznamov Top150 — HOLD
+Model znížil počet zoznamov z 33 na 30, ale podiel verified do 30 s klesol zo 17,04 % na 16,95 %. Menej volaní samo osebe nestačí.
+
+**Ďalej:** pri zmene ponuky porovnať úplnosť stránok a vek na rovnakom inventári pri nezmenenom rozpočte. `R2/synottip.md`.
+
+### M01 · MonacoBet · Hlavičky zmien ako podnet na detail — NÁPAD
+Klient pozná PREMATCH hlavičky `matchId/tmstmp`, nie potvrdenie ceny. Skúšaná cesta SSE vrátila HTML namiesto streamu. LIVE kanál nie je náhrada.
+
+**Ďalej:** najprv doložiť podporovaný PREMATCH endpoint. Až potom offline porovnať radenie detailov podľa signálu s bežnou rotáciou pri rovnakom rozpočte. Samotná hlavička nesmie obnoviť TTL. `R2/monacobet.md`.
+
+## Lokálna obsluha a upozornenia
+
+### B01 · Ručná kontrola a BetTracker — HOTOVO R7, prihlásené relácie OVERIŤ
+Izolovaný trvalý profil Google Chrome, HUD a prenos do formulára bez zápisu prešli lokálne. Na verejných stránkach Stake a Tipsport dokument HTTP 200, ale následné požiadavky 403. Bez obchádzania; prístup v účte musí overiť vlastník podporovaným spôsobom. Pre MonacoBet chýba doložená trasa a identita tiketu; len ručné hľadanie. `R7/mac-tests.json`.
+
+### N01 · Telegram PREMATCH — PRIPRAVENÉ R7, aktivácia vlastníkom
+Overenie, epizóda, časy a deduplikácia sú otestované bez reálneho tokenu. Token a ID súkromného chatu zadá iba vlastník. Po zmene IP služby znova over TLS, lokálnu mapu a pravidlo iba pre Inspector. LIVE ani výpadky sa neposielajú. `R7/tg-final-7-gate.json`, `R7/telegram-tls-gate.json`.

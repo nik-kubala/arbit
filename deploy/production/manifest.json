@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-14T03:22:16+01:00",
+  "generated_at": "2026-12-14T11:20:36+01:00",
   "host": "proxmox2",
-  "branch": "release/proxmox2-r6-20261214",
+  "branch": "release/proxmox2-r7-20261214",
   "ownership": {
     "production_runtime_code": "/proc/PID/root, PYTHONPATH a spúšťač bežiacich procesov. Kód komponentu má prednosť pred neaktívnymi kópiami iných balíkov.",
     "instructions_and_docs": "MacBook (AGENTS.md, .omp/skills, docs/, README.md, PRODUCTION_PINS.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .omp/, graphify-out/.",
@@ -116,8 +116,8 @@
     {
       "component": "Inspector Classic + Redesign, API a BetTracker (ručná evidencia)",
       "unit": "surebet-server-inspector",
-      "deployed_rev": "0d0eef79d392a64abbb19878369b6416e3a8021a",
-      "runtime_path": "/opt/surebet-server/releases/r6-1214-0d0eef79d392-inspector",
+      "deployed_rev": "4dce6c10caf27ea76b3fbe00a025fe86141ff498",
+      "runtime_path": "/opt/surebet-server/releases/r7-1214-4dce6c10caf2-inspector",
       "interpreter": "/opt/surebet-server/releases/cf8aed4e02483979dd0161990050a87bc5f8b88c/venv/bin/python",
       "source_paths": [
         "surebet/__init__.py",
@@ -267,6 +267,7 @@
         "surebet/inspector/static/operator.js",
         "surebet/inspector/static/proxy.js",
         "surebet/inspector/static/review.js",
+        "surebet/inspector/telegram_alerts.py",
         "surebet/inspector/tracker.py",
         "surebet/label_golden.py",
         "surebet/live_analysis.py",
@@ -307,13 +308,13 @@
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
         "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f"
       },
-      "sha256": "96ea677685c3e3277b160268df1a51c764c43f123387cf909664957f2e319392"
+      "sha256": "89b6c9afb99d04c688614da594ad0d5eaba350cfb5961b8600cc07d51e7d6f9a"
     },
     {
       "component": "gateway + ingestion (Niké, SYNOTtip, Stake, Tipsport PREMATCH cez CDP)",
       "unit": "surebet-server-gateway",
-      "deployed_rev": "618721dc49d8045cba4e3cde490bfe511b3e471d",
-      "runtime_path": "/opt/surebet-server/releases/r5-1213-618721dc49d8-gateway",
+      "deployed_rev": "4ee9eac2dc97a46c5fba041b1c4ddcdfc81f662e",
+      "runtime_path": "/opt/surebet-server/releases/r7-1214-4ee9eac2dc97-gateway",
       "interpreter": "/opt/surebet-server/releases/290a769d4dabc050ca2e9458404cef578f5d0f26/venv/bin/python",
       "source_paths": [
         "surebet/__init__.py",
@@ -393,7 +394,7 @@
         "surebet/matcher.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a",
         "surebet/models.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a"
       },
-      "sha256": "54330204135bb113087019dfefad338d0be2cbb650a2f2bb239c9547c8101e08"
+      "sha256": "d56b035a90c754844153a30f0bef47247500769a0d103678437751bea7fdaa3a"
     },
     {
       "component": "PREMATCH automat (Node/CDP)",

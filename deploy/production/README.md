@@ -1,5 +1,28 @@
 # Produkcia proxmox2 – vlastníctvo a synchronizácia
 
+## Kontrolný bod R7 (14. 12. 2026)
+
+Východisko `release/proxmox2-r6-20261214` (`aab943ca08a13e397d63be1ad3fbba9d5967f6e3`). `manifest.json` je aktuálny. Neaplikuj historické šablóny systemd na produkciu.
+
+- Gateway `4ee9eac2dc97`: zmena `surebet/cdp_gateway/gateway.py` a samostatný drop-in `[Service]` s `Environment=MALLOC_ARENA_MAX=2`. Iba Gateway. Po reštarte treba počkať na opätovné naplnenie detailov, hlavne Tipsportu. Úspech služby nie je dôkaz úplnosti pokrytia.
+- Inspector `4dce6c10caf2`: ručná kontrola v Chrome, BetTracker a upozornenia. Pre Mac pozri [ARCHITECTURE.md](../../docs/ARCHITECTURE.md). Kolektory, Scanner, prahy guardu, LIVE a zdieľané identity ostávajú bez zmeny.
+- Pred návratom iba dotknutej služby ako root: `/opt/surebet-server/backups/r7-1214-4ee9eac2dc97/rollback.py --check` alebo `/opt/surebet-server/backups/r7-1214-4dce6c10caf2/rollback.py --check`. Ak kontrola prejde, rovnaký skript s `gateway` alebo `inspector` namiesto `--check`. Návrat pôvodného pinu zruší aj príslušné drop-iny. Pri zmene ochrany či blokovaných zdrojov zastav postup. Po návrate over stav zdrojov aj pôvodné vyhľadávanie. Neodstraňuj súkromné súbory pred návratom.
+
+### Telegram iba pre overené PREMATCH
+
+Odosielateľ beží v Inspectore, nie v Scannere. Iba produkčná dráha A po potvrdení revalidátorom a prijatí prechodu históriou. Pred POST znova kontroluje akčnosť, epizódu, identitu, čas zápasu, vyhodnotenie, kurzy, všetky nohy a alokáciu z Inspectora. Platí limit 30 s, od 10 % 15 s, od 20 % nové potvrdenie; príznak anomálie vyžaduje vynútenú revalidáciu každej nohy. Žiadne LIVE, neoverené tipy, signály o výpadkoch ani prijímanie pokynov z chatu. Po úspechu hodina na kombináciu kľúča a natívnych nôh, pri chybe HTTP minúta. Pamäť je procesná, po reštarte sa maže. Čas platnosti v správe neznamená, že sa kurz dovtedy nezmení.
+
+1. V Telegrame vytvor súkromného bota cez `@BotFather` (`/newbot`), otvor jeho chat, stlač **Start** a pošli mu správu. Potrebuješ token bota a číselné ID svojho súkromného chatu. ID zisti z `message.chat.id` vo vlastnom `getUpdates` bez zverejnenia tokenu alebo odpovedí. Na serveri ako root otvor `nano /etc/surebet-server/inspector-telegram.env`, doplň **iba** `TELEGRAM_BOT_TOKEN=` a `TELEGRAM_CHAT_ID=`. Súbor musí zostať root:root 0600. Žiadne hodnoty do Gitu, príkazov ani chatu. Nie je to `TELEGRAM_TOKEN` v Scannere.
+2. Otestuj raz z účtu root týmto príkazom. Bez oboch hodnôt skončí s kódom 1 a nič nepošle. Pri úspechu skontroluj správu v telefóne.
+
+```sh
+systemd-run --quiet --wait --pipe --collect -p User=surebet-server -p Group=surebet-server -p IPAddressDeny=any -p IPAddressAllow=localhost -p IPAddressAllow=149.154.166.110/32 -p BindReadOnlyPaths=/etc/surebet-server/inspector-telegram.hosts:/etc/hosts -p EnvironmentFile=/etc/surebet-server/inspector-telegram.env -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateDevices=yes -p WorkingDirectory=/var/lib/surebet-server/inspector -p Environment=PYTHONPATH=/opt/surebet-server/releases/r7-1214-4dce6c10caf2-inspector -- /opt/surebet-server/releases/cf8aed4e02483979dd0161990050a87bc5f8b88c/venv/bin/python -B -m surebet.inspector.telegram_alerts --test
+```
+
+3. V Inspectore si poznač minimálny zisk a vklad. `systemctl restart surebet-server-inspector.service` načíta súbor bez reštartu zberačov. Ak vyhľadávanie nebeží, v `http://127.0.0.1:18790/#/arb` nastav pôvodné hodnoty a spusti ho. Odkazy s `127.0.0.1` fungujú na Macu s tunelom, nie priamo na telefóne. Vypnutie: zmaž hodnoty v uvedenom súbore, nechaj oba riadky prázdne za `=` a zopakuj krok 3.
+
+Sieťová výnimka `149.154.166.110/32` patrí iba Inspectoru. Je to výnimka podľa IP, nie obmedzenie na konkrétny port. PID 1 pripojí read-only kópiu serverového `/etc/hosts` doplnenú o `api.telegram.org` z `/etc/surebet-server/inspector-telegram.hosts`; globálne DNS a súbor hostiteľa sa nemenia. Pri zmene IP alebo hostiteľských záznamov najprv over DNS a certifikát pre názov, potom synchronizuj kópiu, výnimku aj testovací príkaz. Nevypínaj overenie TLS ani `IPAddressDeny=any`.
+
 ## Kontrolný bod R6 (14. 12. 2026)
 
 `manifest.json` zachytáva zdrojové súbory podľa služby. `deployed_rev` pomenúva posledný nasadený balík, nie spoločný Git základ. `systemd/` a `effective.tsv` sú historické. Nepoužívať ich na obnovu bežiacich služieb.
