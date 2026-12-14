@@ -36,6 +36,102 @@ leg => {
     button.click();
     return 'clicked';
   };
+  // HUD: pure slip observation. Never clicks, scrolls or reads account/session
+  // state; only this leg is judged, no other slip data is ever returned.
+  function hudObs() {
+    const unknown = {state: 'unknown'};
+    try {
+      if (top !== window || document.visibilityState !== 'visible') return unknown;
+      if (leg.bookmaker === 'NikeSK') {
+        const rows = [...document.querySelectorAll('[data-atid=ts-pick-view]')];
+        if (rows.length !== 1) return unknown;
+        const row = rows[0];
+        if (row.id !== `te-pick-simple-${leg.market_id}-${leg.selection_id}`)
+          return /^te-pick-simple-\d+-\d+$/.test(row.id) ? {state: 'mismatch'} : unknown;
+        const parts = row.innerText.split('\n');
+        const quote = parts.length === 5 ? observed(parts[4]) : false;
+        const teams = leg.event_name.replace(' – ', ' - ');
+        return parts.length === 5 && parts[0] === teams.replace(' - ', 'vs') &&
+          parts[1] === `Zápas${leg.selection_name}` &&
+          parts[2].replace(/^\d+ /, '').trim() === leg.native_competition && quote
+          ? {state: 'match', price: quote.price} : unknown;
+      }
+      if (leg.bookmaker === 'FortunaSK') {
+        const ids = /^ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+$/.exec(leg.selection_id);
+        if (!ids || leg.fixture !== `ufo:mtch:${ids[1]}` || leg.market_id !== `ufo:mkt:${ids[1]}-${ids[2]}` ||
+            !leg.selection_long) return unknown;
+        const tickets = [...document.querySelectorAll('[data-test="betslip-leg"]')];
+        if (tickets.length !== 1) return unknown;
+        const sel = one(tickets[0], '[data-selection-id]')?.dataset.selectionId;
+        if (!sel) return unknown;
+        if (sel !== leg.selection_id) return {state: 'mismatch'};
+        const heading = leg.market_name.replace(/ [+-]?\d+(?:\.\d+)?$/, suffix =>
+          leg.selection_long.endsWith(suffix) ? '' : suffix);
+        const parts = tickets[0].innerText.split('\n').map(s => s.trim());
+        if (!parts.includes(leg.event_name) ||
+            ![leg.market_name, heading].some(m => parts.includes(`${m} : ${leg.selection_long}`))) return unknown;
+        const prices = [...new Set(parts.map(x => observed(x)).filter(Boolean).map(x => x.price))];
+        return prices.length === 1 ? {state: 'match', price: prices[0]} : unknown;
+      }
+      if (leg.bookmaker === 'Stake') {
+        const rows = [...document.querySelectorAll('[data-testid=betslip-odds-payout]')];
+        if (rows.length !== 1) return unknown;
+        const item = rows[0].parentElement?.parentElement?.parentElement?.parentElement?.parentElement;
+        if (!item) return unknown;
+        const [event, ...pick] = item.innerText.split('\n').filter(Boolean);
+        if (!event || !pick.length) return unknown;
+        const link = one(item, 'a[href]');
+        const eventOk = event === leg.event_name ||
+          (link?.href === leg.deep_link.event_url && link.innerText === event);
+        if (!eventOk || pick[0] !== leg.label || (pick[1] !== undefined && pick[1] !== leg.market_name))
+          return {state: 'mismatch'};
+        const quote = pick.length === 3 ? observed(pick[2]) : false;
+        return pick[1] !== undefined &&
+          one(document, '[data-testid=neo-betslip-count]')?.innerText === '1' && quote
+          ? {state: 'match', price: quote.price} : unknown;
+      }
+      if (leg.bookmaker === 'TipsportSK') {
+        const heading = ({WINNER_WHOLE_MATCH:'Výsledok zápasu', WINNER_FIRST_GAME_PART:'Výsledok 1. tretiny',
+          WINNER_FINAL_DECISION:'Víťaz zápasu do rozhodnutia', DRAW_NO_BET:'Výsledok zápasu bez remízy',
+          ASIAN_TOTAL_15_FIRST_GAME_PART:'Počet gólov v 1. tretine', ASIAN_TOTAL_55:'Počet gólov v zápase'})[leg.type_id];
+        const title = leg.type_id === 'WINNER_WHOLE_MATCH' && ['10','02'].includes(leg.selection_name)
+          ? 'Výsledok zápasu - Dvojtip' : heading;
+        const rows = [...document.querySelectorAll('[data-atid^="oppRow||"]')];
+        if (rows.length !== 1) return unknown;
+        const seg = rows[0].dataset.atid.split('||');
+        if (seg.length !== 5 || seg[0] !== 'oppRow') return unknown;
+        if (seg[1] !== leg.selection_id || seg[2] !== leg.market_id || seg[4] !== leg.fixture)
+          return {state: 'mismatch'};
+        const lines2 = rows[0].innerText.split('\n');
+        const quote = observed(seg[3]);
+        return quote && lines2.includes(leg.event_name) && lines2.at(-1) === seg[3] &&
+          lines2.includes(`${title || leg.market_name}: ${leg.label}`)
+          ? {state: 'match', price: quote.price} : unknown;
+      }
+      if (leg.bookmaker === 'Tipos' || leg.bookmaker === 'Synottip') {
+        const slip = one(document, '.ticket-main-wrapper');
+        const rows = slip ? [...slip.querySelectorAll('[data-test-role="tips__item"]')] : [];
+        if (rows.length !== 1) return unknown;
+        const row = rows[0];
+        if (row.querySelector('.live-selection-flag,.tip-error')) return unknown;
+        const teams = leg.event_name.split(' - ');
+        const index = ['1', 'X', '2'].indexOf(leg.selection_name);
+        const names = [teams[0], 'Remíza', teams[1]];
+        const eventEl = one(row, '.event-name');
+        const gameEl = one(row, '.game-name');
+        if (teams.length !== 2 || index < 0 || !eventEl || !gameEl) return unknown;
+        if (eventEl.innerText.trim() !== leg.event_name ||
+            gameEl.innerText.split('\n').map(x => x.trim()).join('|') !== 'Zápas|Tip: ' + names[index])
+          return {state: 'mismatch'};
+        const quote = observed(one(row, 'div.tip-rate')?.innerText.trim());
+        return quote ? {state: 'match', price: quote.price} : unknown;
+      }
+      return unknown;
+    } catch {
+      return unknown;
+    }
+  }
+  if (leg?.mode === 'hud') return hudObs();
   const lines = document.body.innerText.split('\n');
   if (top !== window || document.visibilityState !== 'visible') return false;
   if (leg.bookmaker === 'NikeSK' || leg.bookmaker === 'FortunaSK') {

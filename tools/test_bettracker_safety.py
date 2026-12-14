@@ -236,6 +236,55 @@ class OperatorSafety(unittest.TestCase):
             expect(page.locator('#key-input')).to_have_value('')
         self.assertEqual(self.posts, [])
 
+    def _hud_fragment(self, *, since=1700000000.0, index=1):
+        import json as _json, urllib.parse as _url
+        start = (since + 3600) if since else 1700003600.0
+        legs = [
+            ["Tipos", "prematch", "11", "12", "13", "home", 2.2, "A - B", "Zápas", "1", start, "Liga"],
+            ["Synottip", "prematch", "21", "22", "23", "away", 2.0, "A – B", "Zápas", "2", start, "Liga"],
+        ]
+        payload = {"key": "k-test", "inspector_since": since, "legs": legs, "index": index}
+        return "/operator/bettracker/#bt=" + _url.quote(_json.dumps(payload), safe="")
+
+    def test_hud_handoff_opens_only_explicit_manual_form_with_selected_leg(self):
+        page = self.context.new_page()
+        page.set_default_timeout(12000)
+        page.goto(self.base + self._hud_fragment())
+        page.locator('#key-input').fill(self.server.key)
+        page.locator('#unlock-form button').click()
+        expect(page.locator('#appshell')).to_be_visible()
+        self.assertNotIn('#bt=', page.url)
+        expect(page.locator('[aria-current="true"]', has_text='Synottip')).to_be_visible()
+        expect(page.locator('[data-action="hud-open-external"]')).to_be_enabled()
+        self.assertEqual(self.posts, [])
+        page.locator('[data-action="hud-open-external"]').click()
+        expect(page.locator('#form-external')).to_be_visible()
+        self.assertEqual(page.locator('#ext-book').input_value(), 'synottip')
+        self.assertEqual(page.locator('#ext-fid').input_value(), '21')
+        self.assertEqual(page.locator('#ext-mid').input_value(), '22')
+        self.assertEqual(page.locator('#ext-sid').input_value(), '23')
+        self.assertEqual(page.locator('#ext-outcome').input_value(), 'away')
+        self.assertEqual(page.locator('#ext-evname').input_value(), 'A – B')
+        self.assertEqual(page.locator('#ext-home').input_value(), 'A')
+        self.assertEqual(page.locator('#ext-away').input_value(), 'B')
+        self.assertEqual(page.locator('#ext-comp').input_value(), 'Liga')
+        self.assertEqual(page.locator('#ext-minor').input_value(), '')
+        self.assertEqual(page.locator('#ext-odds').input_value(), '')
+        self.assertEqual(page.locator('#ext-mode').input_value(), 'standalone')
+        self.assertEqual(self.posts, [])
+
+    def test_hud_handoff_stale_is_readonly_context_without_evaluate(self):
+        page = self.context.new_page()
+        page.set_default_timeout(12000)
+        page.goto(self.base + self._hud_fragment(since=None))
+        page.locator('#key-input').fill(self.server.key)
+        page.locator('#unlock-form button').click()
+        expect(page.locator('#appshell')).to_be_visible()
+        expect(page.locator('[aria-labelledby=hud-h] [role=alert]')).to_be_visible()
+        expect(page.locator('[data-action="hud-open-external"]')).to_be_disabled()
+        expect(page.locator('[data-action="intake-evaluate"]')).to_be_disabled()
+        self.assertEqual(self.posts, [])
+
 
 if __name__ == '__main__':
     unittest.main()

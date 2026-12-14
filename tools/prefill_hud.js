@@ -1,0 +1,55 @@
+// Runs in a CDP isolated world. No DOM bridge, network, URLs or account data.
+(leg, others, probe) => {
+  const host = document.createElement('aside');
+  const root = host.attachShadow({mode:'closed'});
+  const node = (parent, tag, text, css) => {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    el.style.cssText = css || '';
+    parent.append(el);
+    return el;
+  };
+  const panel = node(root, 'section', '', 'all:initial;display:block;position:fixed;left:16px;bottom:16px;z-index:2147483647;width:min(318px,90vw);font:14px/1.45 system-ui;color:#17233b;background:white;box-shadow:0 6px 32px #07163844;border:1px solid #8591aa;border-radius:12px;overflow:auto;max-height:70vh');
+  const top = node(panel, 'header', '', 'display:flex;align-items:center;padding:8px 12px;gap:6px;background:#102441;color:white');
+  const title = node(top, 'b', 'Kontrola · ' + leg.bookmaker, 'flex:1');
+  const toggle = node(top, 'button', 'Zbaliť', 'border:0;background:#ffffff1a;color:white;padding:6px;cursor:pointer');
+  const close = node(top, 'button', '×', 'font-size:20px;border:0;background:none;color:white;cursor:pointer');
+  close.setAttribute('aria-label','Zavrieť kontrolu');
+  const body = node(panel, 'div', '', 'padding:14px;overflow-wrap:anywhere');
+  node(body, 'strong', leg.event_name, 'font-size:16px');
+  const pick = l => `${l.market_name} › ${l.selection_name} · ${l.price}`;
+  node(body, 'div', pick(leg));
+  const quote = node(body, 'div', '', 'margin:10px 0;padding:9px;font-weight:650;border-radius:6px');
+  const amount = l => l.stake.toFixed(2).replace('.', ',') + ' €';
+  const stake = node(body, 'b', '', 'font-size:17px');
+  for (const l of others) node(body, 'div', `${l.bookmaker} · ${pick(l)} · ${amount(l)}`, 'margin:8px 0;color:#435575');
+  const record = node(body, 'button', 'Ručný záznam v BetTrackeri', 'width:100%;padding:10px;color:white;background:#19499b;border:0;border-radius:6px;font-weight:600;cursor:pointer');
+  node(body, 'small', 'Nič nepodáva ani neukladá. Over prijatie v stávkovke.', 'display:block;margin-top:8px');
+  let requested = false;
+  const update = () => {
+    const expired = Date.now() >= leg.until * 1000;
+    const r = leg.routes.includes(location.href) ? probe(leg) : {state:'unknown'};
+    const mismatch = r.state !== 'match' || r.price !== leg.price;
+    const label = r.state === 'mismatch' ? 'Iný výber' : r.state !== 'match' ? 'Tiket neoverený' : mismatch ? 'Kurz sa zmenil' : 'Kurz sa zhoduje';
+    const text = `Inspector ${leg.price} · tiket ${r.price ?? '—'}\n${expired ? 'Platnosť vypršala · ' : ''}${label}`;
+    if (quote.textContent !== text) {
+      quote.textContent = text;
+      quote.style.whiteSpace = 'pre-line';
+      quote.style.background = expired || mismatch ? '#fee2df' : '#dcf6e8';
+      quote.style.color = expired || mismatch ? '#971b16' : '#065a3a';
+      stake.textContent = `${expired || mismatch ? 'Pôvodný návrh' : 'Odporúčaný vklad'}: ${amount(leg)}`;
+      title.textContent = expired ? 'Platnosť vypršala' : mismatch ? label : 'Kontrola · ' + leg.bookmaker;
+    }
+  };
+  toggle.onclick = () => { body.hidden = !body.hidden; toggle.textContent = body.hidden ? 'Rozbaliť' : 'Zbaliť'; };
+  close.onclick = () => host.remove();
+  record.onclick = e => { if (e.isTrusted && navigator.userActivation.isActive) requested = true; };
+  document.documentElement.append(host);
+  update();
+  return () => {
+    if (!host.isConnected) return 'closed';
+    update();
+    if (requested) { requested = false; return 'record'; }
+    return 'watch';
+  };
+}

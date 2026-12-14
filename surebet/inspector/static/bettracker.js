@@ -30,7 +30,7 @@ const S = {
   pollTimer: null, idleTimer: null, pollStale: false, generation: 0, busy: false,
 };
 
-/* ---------- fragment z Classic karty: len návrh, hneď zmazať ---------- */
+/* ---------- fragment z Classic/HUD karty: len návrh, hneď zmazať ---------- */
 function readFragmentIntake() {
   try {
     let frag = location.hash || "";
@@ -47,8 +47,16 @@ function readFragmentIntake() {
     }).filter((l) => Array.isArray(l) && l.length === FIELDS.length);
     if (!legs.length) return { invalid: true };
     const since = obj.inspector_since ?? obj.active_since ?? obj.episode;
-    return { key: obj.key, inspector_since: Number.isFinite(+since) ? +since : null, legs };
+    // HUD: index je 0-based; neplatný/mimo rozsahu ignorujeme (Classic index neposiela).
+    const index = Number.isInteger(obj.index) && obj.index >= 0 && obj.index < legs.length ? obj.index : null;
+    return { key: obj.key, inspector_since: Number.isFinite(+since) && +since > 0 ? +since : null, legs, index };
   } catch { return { invalid: true }; }
+}
+function hudLeg(p) { return p && Number.isInteger(p.index) && p.legs && p.legs[p.index] ? p.legs[p.index] : null; }
+function hudStale(p) { return !p || p.invalid || p.inspector_since == null; }
+function legText(l, i) {
+  const name = l[9] || l[5] || ("noha " + (i + 1));
+  return `${l[0] || "?"} · ${l[7] || ""} › ${l[8] || ""} › ${name}${typeof l[6] === "number" ? " @ " + l[6] : ""}`;
 }
 
 /* ---------- formátovanie a parsovanie (presné celé čísla) ---------- */
@@ -617,8 +625,8 @@ function accountSelect(id, label, { preselect = "", anyBook = true } = {}) {
     .map((a) => `<option value="${esc(a.id)}"${String(a.id) === String(preselect) ? " selected" : ""}>${esc(acctLabel(a.id))}${a.status && a.status !== "active" ? " — " + esc(a.status) : ""}</option>`).join("");
   return `<div class="field"><label for="${id}">${label}</label><select id="${id}" name="${id}" data-account-version>${opts || '<option value="">(žiadne konto)</option>'}</select></div>`;
 }
-function bookSelect(id, label) {
-  return `<div class="field"><label for="${id}">${label}</label><select id="${id}" name="${id}">${BOOKS.map((k) => `<option value="${esc(k)}">${esc(bookLabel(k))}</option>`).join("")}<option value="">Iná…</option></select></div>`;
+function bookSelect(id, label, preselect = "") {
+  return `<div class="field"><label for="${id}">${label}</label><select id="${id}" name="${id}">${BOOKS.map((k) => `<option value="${esc(k)}"${k === preselect ? " selected" : ""}>${esc(bookLabel(k))}</option>`).join("")}<option value="">Iná…</option></select></div>`;
 }
 
 /* ---------- AUTO blokátory a zdravie účtu (§9–10: pomocník UI, nie garancia) ---------- */
@@ -771,17 +779,29 @@ function renderOverview() {
 }
 
 function intakeLegsOk(p) {
-  if (!p || p.invalid || !Array.isArray(p.legs) || p.legs.length < 2 || p.legs.length > 4) return false;
+  if (!p || p.invalid || !hudLeg(p) && p.index != null) return false;
+  if (!Array.isArray(p.legs) || p.legs.length < 2 || p.legs.length > 4) return false;
   return p.legs.every((l) => Array.isArray(l) && l.length === 12 && (typeof l[6] === "number" && l[6] > 1));
 }
 function intakeHtml() {
   const p = S.pendingSelect;
   const evNames = [...new Set(p.legs.map((l) => l[7]).filter(Boolean))];
   const books = [...new Set(p.legs.map((l) => l[0]).filter(Boolean))];
-  return `<section class="card" aria-labelledby="intake-h"><h2 id="intake-h">Podklad z Classic karty (návrh, nedôveryhodný)</h2>
+  const leg = hudLeg(p);
+  const rows = p.legs.map((l, i) => `<tr${i === p.index ? ' aria-current="true" style="background:var(--raise)"' : ""}><td>${i + 1}</td><td>${esc(legText(l, i))}</td><td>${i === p.index ? '<span class="tag rs">vybraná noha</span>' : ""}</td></tr>`).join("");
+  const stale = hudStale(p);
+  const selected = leg ? `<section class="card" aria-labelledby="hud-h"><h2 id="hud-h">Vybraná noha z HUD (${p.index + 1}/${p.legs.length})</h2>
+    <p><b>${esc(legText(leg, p.index))}</b></p>
+    ${stale ? `<p class="warn" role="alert">Podklad je starý alebo bez času epizódy Inspectora — ber ho len ako neoverený kontext, nie ako aktuálnu overenú ponuku. Nič z neho sa automaticky nepodáva ani nezapisuje.</p>` : ""}
+    <p class="muted">Nohy: ${esc(books.join(", "))} · ${p.legs.length} nohy.</p>
+    <table class="tbl"><tr><th>#</th><th>Noha</th><th></th></tr>${rows}</table>
+    <div class="row"><button type="button" class="btn primary" data-action="hud-open-external" ${stale ? "disabled" : ""}>Zaevidovať vybranú nohu ručne…</button>
+    <button type="button" class="btn" data-action="intake-dismiss">Zavrieť bez vyhodnotenia</button></div>
+    <p class="hint">Otvorí len formulár manuálnej evidencie s predvyplnenými nefinančnými údajmi vybranej nohy. Prijatá suma ani prijatý kurz sa z podkladu nepreberajú; nič sa nezapíše bez tvojho potvrdenia.</p></section>` : "";
+  return `${selected}<section class="card" aria-labelledby="intake-h"><h2 id="intake-h">Podklad z Classic karty (návrh, nedôveryhodný)</h2>
     <p>Rozpoznaná udalosť: <b>${esc(evNames.join(" · ") || p.key)}</b> · stávkovky: ${esc(books.join(", "))} · ${p.legs.length} nohy.</p>
-    <p class="muted">Samotné otvorenie stránky nič nevyhodnocuje a nezapisuje. Až tlačidlo „Vyhodnotiť“ pošle návrh na server.</p>
-    <div class="row"><button type="button" class="btn primary" data-action="intake-evaluate" ${intakeLegsOk(S.pendingSelect) ? "" : "disabled"}>Vyhodnotiť</button>
+    <p class="muted">Samotné otvorenie stránky nič nevyhodnocuje a nezapisuje. Až tlačidlo „Vyhodnotiť“ pošle návrh na server.${stale && !leg ? " Podklad nemá platný čas epizódy — vyhodnotenie je vypnuté." : ""}</p>
+    <div class="row"><button type="button" class="btn primary" data-action="intake-evaluate" ${intakeLegsOk(S.pendingSelect) && !stale ? "" : "disabled"}>Vyhodnotiť</button>
     <button type="button" class="btn" data-action="intake-dismiss">Zavrieť bez vyhodnotenia</button></div></section>`;
 }
 
@@ -1368,7 +1388,7 @@ function ticketSectionHtml(l, i, t, o) {
         <div class="field"><label for="prep-method-${esc(tid)}">Spôsob prípravy</label>
           <select id="prep-method-${esc(tid)}"><option value="guest">Hosťovský riadok cez pomocníka (bez prihlásenia)</option><option value="manual">Ručne v mojom prehliadači bez CDP</option></select></div>
         <div class="row"><button type="submit" class="btn" ${disAttr("prepare")} data-action="prepare" data-ticket="${esc(tid)}" data-op="${esc(o.id)}" ${sub === "planned" && (o.allowed_actions || []).includes("prepare") ? "" : "disabled"}>Pripraviť výber</button></div>
-        <p class="hint">Pomocník nikdy nedostane prístup k účtu. Hosťovský riadok nie je prihlásený tiket; sumu v prihlásenom účte vyplníš sám.</p>
+        <p class="hint">Pomocník beží v samostatnom súkromnom hosťovskom profile — nikdy nedostane prístup k tvojmu účtu ani tvojmu profilu a nedotýka sa tvojho prihláseného tiketu. Hosťovský riadok nie je prihlásený tiket; sumu v prihlásenom účte vyplníš sám. Samotné otvorenie hosťovského výberu nič nezmení na tvojom účte.</p>
       </form>
       <div class="row"><button type="button" class="btn" data-action="helper-open" data-ticket="${esc(tid)}" ${current && pair.prefill && !pair.used ? "" : "disabled"}>Otvoriť hosťovský výber pomocníkom (jednorazovo)</button></div>
       <form class="fin" data-form="prepared" data-ticket="${esc(tid)}" data-op="${esc(o.id)}" ${((o.allowed_actions || []).includes("prepared") && (t.submission === "preparing")) ? "" : "hidden"}>
@@ -2013,17 +2033,23 @@ async function onTicketForm(e) {
 }
 
 /* ---------- externý tiket ---------- */
-function externalFormHtml({ opId = "", ticketId = "" } = {}) {
-  const n = "ext";
+function externalFormHtml({ opId = "", ticketId = "", leg = null } = {}) {
+  const bookKey = leg ? bookKeyOf(leg[0]) : "";
+  const accts = leg ? [...S.accounts.values()].filter((a) => bookKeyOf(a.book) === bookKey) : [];
+  const onlyAcct = accts.length === 1 ? accts[0].id : "";
+  const evParts = leg && leg[7] ? String(leg[7]).split(/\s+[-–]\s+/) : [];
+  const startVal = leg && Number.isFinite(+leg[10]) && +leg[10] > 0 ? localInputValue(+leg[10] * 1000000) : "";
+  const v = (x) => esc(x ?? "");
   return `<form class="fin" id="form-external">
-    ${accountSelect("ext-account", "Konto")}
+    ${leg ? `<p class="hint" role="status">Predvyplnené len nefinančné údaje vybranej nohy z HUD: <b>${esc(legText(leg, 0))}</b>. Prijatú sumu ani kurz sem neprepisujeme — vyplň ich podľa dokladu, alebo nechaj skutočnosť inú. Režim pripojenia a konto vyber sám; predvolene nič nezapisujeme a nevytvárame samostatnú operáciu automaticky.</p>` : ""}
+    ${accountSelect("ext-account", "Konto", { preselect: onlyAcct })}
     <div class="field"><label for="ext-mode">Pripojiť</label>
       <select id="ext-mode">
         <option value="standalone">samostatne (nová operácia)</option>
         <option value="parent">k existujúcej operácii ako rodič (parent)</option>
         <option value="op" ${opId ? "selected" : ""}>k existujúcej nohe (op + ticket)</option>
       </select>
-      <span class="hint">Server odmietne súčasne parent aj op. Pre „op+ticket“ musia natívne údaje sadnúť na cieľovú nohu.</span></div>
+      <span class="hint">Server odmietne súčasne parent aj op. Pre „op+ticket“ musia natívne údaje sadnúť na cieľovú nohu. Ak už máš operáciu pre túto príležitosť, zvoľ jej režim namiesto samostatného zápisu.</span></div>
     <div class="field"><label for="ext-parent">Rodičovská operácia (parent, len v móde rodič)</label><input id="ext-parent" type="text" maxlength="80" autocomplete="off"></div>
     <div class="row2">
       <div class="field"><label for="ext-op">Operácia (len mód op+ticket)</label><input id="ext-op" type="text" value="${esc(opId)}" maxlength="80"></div>
@@ -2035,30 +2061,30 @@ function externalFormHtml({ opId = "", ticketId = "" } = {}) {
       <div class="field"><label for="ext-market">Kanonický trh</label><input id="ext-market" type="text" maxlength="80"></div>
     </div>
     <div class="row2">
-      <div class="field"><label for="ext-home">Domáci</label><input id="ext-home" type="text" maxlength="120"></div>
-      <div class="field"><label for="ext-away">Hostia</label><input id="ext-away" type="text" maxlength="120"></div>
+      <div class="field"><label for="ext-home">Domáci</label><input id="ext-home" type="text" value="${v(evParts[0])}" maxlength="120"></div>
+      <div class="field"><label for="ext-away">Hostia</label><input id="ext-away" type="text" value="${v(evParts[1])}" maxlength="120"></div>
     </div>
-    ${datetimeField("ext-start", "Štart zápasu (nepovinné, sekundy)", { optional: true })}
+    ${datetimeField("ext-start", "Štart zápasu (nepovinné, sekundy)", { optional: true }).replace('value=""', `value="${esc(startVal)}"`)}
     <h3>Údaje z tiketu stávkovky</h3>
-    ${bookSelect("ext-book", "Stávkovka")}
-    <div class="field"><label for="ext-outcome">Výsledok/výber (outcome)</label><input id="ext-outcome" type="text" maxlength="120"></div>
-    <div class="field"><label for="ext-desc">Popis tiketu</label><input id="ext-desc" type="text" maxlength="300"></div>
+    ${bookSelect("ext-book", "Stávkovka", bookKey)}
+    <div class="field"><label for="ext-outcome">Výsledok/výber (outcome)</label><input id="ext-outcome" type="text" value="${v(leg?.[5])}" maxlength="120"></div>
+    <div class="field"><label for="ext-desc">Popis tiketu</label><input id="ext-desc" type="text" value="${v(leg ? (leg[9] || leg[5]) : "")}" maxlength="300"></div>
     <div class="row2">
-      <div class="field"><label for="ext-fid">Natívne ID zápasu (nepovinné)</label><input id="ext-fid" type="text" maxlength="80"></div>
-      <div class="field"><label for="ext-mid">Natívne ID trhu (nepovinné)</label><input id="ext-mid" type="text" maxlength="80"></div>
+      <div class="field"><label for="ext-fid">Natívne ID zápasu (nepovinné)</label><input id="ext-fid" type="text" value="${v(leg?.[2])}" maxlength="80"></div>
+      <div class="field"><label for="ext-mid">Natívne ID trhu (nepovinné)</label><input id="ext-mid" type="text" value="${v(leg?.[3])}" maxlength="80"></div>
     </div>
-    <div class="field"><label for="ext-sid">Natívne ID výberu (nepovinné)</label><input id="ext-sid" type="text" maxlength="80">
+    <div class="field"><label for="ext-sid">Natívne ID výberu (nepovinné)</label><input id="ext-sid" type="text" value="${v(leg?.[4])}" maxlength="80">
       <span class="hint">Bez natívnych ID sa záznam označí ako identity_unverified.</span></div>
     <div class="row2">
-      <div class="field"><label for="ext-source">Zdroj (source, nepovinné)</label><input id="ext-source" type="text" maxlength="80"></div>
+      <div class="field"><label for="ext-source">Zdroj (source, nepovinné)</label><input id="ext-source" type="text" value="${v(leg?.[1])}" maxlength="80"></div>
       <div class="field"><label for="ext-trace">Trace (nepovinné)</label><input id="ext-trace" type="text" maxlength="120"></div>
     </div>
     <div class="row2">
-      <div class="field"><label for="ext-evname">Názov udalosti (event_name)</label><input id="ext-evname" type="text" maxlength="200"></div>
-      <div class="field"><label for="ext-mname">Názov trhu (market_name)</label><input id="ext-mname" type="text" maxlength="200"></div>
+      <div class="field"><label for="ext-evname">Názov udalosti (event_name)</label><input id="ext-evname" type="text" value="${v(leg?.[7])}" maxlength="200"></div>
+      <div class="field"><label for="ext-mname">Názov trhu (market_name)</label><input id="ext-mname" type="text" value="${v(leg?.[8])}" maxlength="200"></div>
     </div>
     <div class="row2">
-      <div class="field"><label for="ext-sname">Názov výberu (selection_name)</label><input id="ext-sname" type="text" maxlength="200"></div>
+      <div class="field"><label for="ext-sname">Názov výberu (selection_name)</label><input id="ext-sname" type="text" value="${v(leg?.[9])}" maxlength="200"></div>
       <div class="field"><label for="ext-period">Obdobie (period)</label><input id="ext-period" type="text" maxlength="80"></div>
     </div>
     <div class="row2">
@@ -2070,7 +2096,7 @@ function externalFormHtml({ opId = "", ticketId = "" } = {}) {
       <div class="field"><label for="ext-cond">Podmienky (conditions)</label><input id="ext-cond" type="text" maxlength="300"></div>
     </div>
     <div class="row2">
-      <div class="field"><label for="ext-comp">Súťaž (competition, snapshot)</label><input id="ext-comp" type="text" maxlength="200"></div>
+      <div class="field"><label for="ext-comp">Súťaž (competition, snapshot)</label><input id="ext-comp" type="text" value="${v(leg?.[11])}" maxlength="200"></div>
       <div class="field"><label for="ext-evid">ID udalosti (event_id, snapshot)</label><input id="ext-evid" type="text" maxlength="80"></div>
       <p class="hint">Otvorený tiket bez ID udalosti alebo trhu blokuje ďalšie návrhy vkladov. Bez týchto údajov sa nedá overiť celkový limit pre zápas a trh.</p>
     </div>
@@ -2626,7 +2652,7 @@ document.addEventListener("click", async (e) => {
     else await renderView(true);
   } else if (act === "intake-dismiss") { S.pendingSelect = null; renderOverview(); }
   else if (act === "intake-evaluate") {
-    const p = S.pendingSelect; if (!p || p.invalid || !intakeLegsOk(p)) return banner("Podklad nie je platný na vyhodnotenie (2–4 nohy po 12 polí, kurz > 1).", "bad");
+    const p = S.pendingSelect; if (!p || p.invalid || hudStale(p) || !intakeLegsOk(p)) return banner("Podklad nie je platný na vyhodnotenie (2–4 nohy po 12 polí, kurz > 1, platný čas epizódy).", "bad");
     const data = { key: p.key, legs: p.legs };
     if (p.inspector_since != null) data.inspector_since = p.inspector_since;
     const r = await sendCommand("select", data, {
@@ -2638,6 +2664,11 @@ document.addEventListener("click", async (e) => {
       if (opId) { try { await loadOperation(opId); S.view = "operation"; renderOperationDetail(); startPolling(); return; } catch { /* */ } }
       await renderView(true);
     }
+  } else if (act === "hud-open-external") {
+    const p = S.pendingSelect; const leg = hudLeg(p);
+    if (!leg || hudStale(p)) return banner("Vybraná noha nie je platný aktuálny podklad. Otvorený je len prehľad; nič sa nezapisuje.", "bad");
+    const slot = $("#external-slot"); if (slot) { slot.hidden = false; bindExternalForm({ leg }); slot.scrollIntoView({ behavior: "smooth" }); }
+    const first = $("#ext-account"); if (first) first.focus();
   } else if (act === "open-external" || act === "open-external-tickets") {
     const slot = $("#external-slot"); if (slot) { slot.hidden = false; bindExternalForm(); slot.scrollIntoView({ behavior: "smooth" }); }
   } else if (act === "open-external-op") {

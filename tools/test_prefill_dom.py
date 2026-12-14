@@ -69,6 +69,17 @@ def nike(variant):
                deep_link={'event_url': url})
     odds = CHANGED if variant == 'changed' else PRICE
     foreign = '<div data-atid="ts-pick-view">cudzí tip</div>' if variant == 'foreign' else ''
+    if variant.startswith('hud'):
+        shown = CHANGED if variant == 'hud_changed' else PRICE
+        rid = 'te-pick-simple-999-999' if variant == 'hud_foreign' else 'te-pick-simple-678-49'
+        ev = 'Gamma vsDelta' if variant == 'hud_foreign' else 'AlphavsBeta'
+        pk = 'ZápasBeta' if variant == 'hud_foreign' else 'ZápasAlpha'
+        lines_html = f'<span class="blk">{ev}</span><span class="blk">{pk}</span>' \
+            f'<span class="blk">Liga X</span><span class="blk">poznámka</span>' \
+            f'<span class="blk">{shown:.2f}</span>'
+        body = ('<div>Prihlásiť sa</div>'
+                f'<div data-atid="ts-pick-view" id="{rid}">{lines_html}</div>')
+        return leg, page(body), url
     body = (
         '<div>Prihlásiť sa</div>'
         '<div class="te-empty"><div class="te-empty-text">Váš tiket je prázdny</div></div>' + foreign +
@@ -92,6 +103,13 @@ def fortuna(variant):
                market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=sid,
                selection_name='Alpha', selection_long='Výhra Alpha', outcome='home',
                deep_link={'event_url': url})
+    if variant.startswith('hud'):
+        shown = CHANGED if variant == 'hud_changed' else PRICE
+        sid2 = 'ufo:opt:abcd1234-ef56-mkt9-x9' if variant == 'hud_foreign' else sid
+        body = ('<div>Alpha</div><div>Beta</div><div>Liga X</div><div>PRIHLÁSIŤ</div>'
+                f'<div data-test="betslip-leg"><span data-selection-id="{sid2}"></span>'
+                f'<div>Alpha - Beta</div><div>Zápas : Výhra Alpha</div><div>{shown:.2f}</div></div>')
+        return leg, page(body), url
     shown = CHANGED if variant == 'changed' else PRICE
     outcome = json.dumps(dict(id=sid, marketId=leg['market_id'], name='Alpha',
                               longName='Výhra Alpha', displayType='OPEN', odds=shown))
@@ -109,10 +127,20 @@ def fortuna(variant):
 
 def stake(variant):
     fid = '123e4567-e89b-12d3-a456-426614174000'
-    url = f'https://stake.com/sports/soccer/alpha-beta/{START*1000}-alpha-vs-beta'
+    url = f'https://stake.com/sports/soccer/league/alpha-beta/{START*1000}-alpha-vs-beta'
     leg = dict(base('Stake'), fixture=fid, market_id=f'{fid}:mkt1', selection_id='1',
                selection_name='Alpha', market_name='1x2', type_id='1', label='Alpha',
                outcome='home', deep_link={'event_url': url})
+    if variant.startswith('hud'):
+        shown = CHANGED if variant == 'hud_changed' else PRICE
+        label = 'Beta' if variant == 'hud_foreign' else 'Alpha'
+        body = ('<div>Sign In</div><div>Soccer: Alpha - Beta | Sports Betting</div>'
+                '<span data-testid="neo-betslip-count">1</span>'
+                '<div><div><div><div><div>'
+                f'<div>Alpha - Beta</div><div>{label}</div><div>1x2</div>'
+                f'<div data-testid="betslip-odds-payout">{shown:.2f}</div>'
+                '</div></div></div></div></div>')
+        return leg, page(body), url
     shown = CHANGED if variant == 'changed' else PRICE
     slip = ('<div data-testid="neo-mobile-betslip" aria-label="Bet Slip">cudzí tip</div>'
             '<span data-testid="neo-betslip-count">1</span>') if variant == 'foreign' else \
@@ -133,6 +161,14 @@ def tipsport(variant):
     leg = dict(base('TipsportSK'), fixture='8424987', market_id='111', selection_id='222',
                selection_name='1', type_id='WINNER_WHOLE_MATCH', label='Alpha',
                outcome='home', deep_link={'event_url': base_url})
+    if variant.startswith('hud'):
+        shown = CHANGED if variant == 'hud_changed' else PRICE
+        fg = '999' if variant == 'hud_foreign' else '8424987'
+        label = 'Beta' if variant == 'hud_foreign' else 'Alpha'
+        body = ('<div>Prihlásiť</div>'
+                f'<div data-atid="oppRow||222||111||{shown:.2f}||{fg}">'
+                f'<div>Alpha - Beta</div><div>Výsledok zápasu: {label}</div><div>{shown:.2f}</div></div>')
+        return leg, page(body), url
     shown = CHANGED if variant == 'changed' else PRICE
     foreign = ('<div data-atid="oppRow||222||111||2.10||8424987">cudzí tip</div>'
                if variant == 'foreign' else '')
@@ -159,6 +195,16 @@ def tipos_like(book, variant):
     leg = dict(base(book), fixture='555', market_id='777', selection_id='1',
                selection_name='1', outcome='home', sport_label='Futbal',
                native_competition='Liga / Liga X', deep_link={'event_url': url})
+    if variant.startswith('hud'):
+        shown = CHANGED if variant == 'hud_changed' else PRICE
+        shown_txt = f'{shown:.2f}'.replace('.', ',')
+        pick_txt = 'Beta' if variant == 'hud_foreign' else 'Alpha'
+        body = ('<div class="ticket-main-wrapper"><div data-test-role="tips__item">'
+                '<div class="event-name">Alpha - Beta</div>'
+                f'<div class="game-name"><span class="blk">Zápas</span>'
+                f'<span class="blk">Tip: {pick_txt}</span></div>'
+                f'<div class="tip-rate">{shown_txt}</div></div></div>')
+        return leg, page(body), url
     key = '555-0-19d777-777_1'
     start = datetime.fromtimestamp(START, ZoneInfo('Europe/Bratislava')).strftime('%d.%m.%y %H:%M')
     changed = variant == 'changed'
@@ -310,6 +356,52 @@ class PrefillDomTest(unittest.TestCase):
                 result, clicks, submits, _ = self._run(
                     book, 'correct', until=int(time.time()) - 60)
                 self.assertIs(result, False)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+    def test_isolated_card_matches_native_detail(self):
+        import prefill
+        from unittest.mock import patch
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                _, _, _, leg = self._run(book, 'hud')
+                for field in ('outcome', 'type_id'):
+                    leg.setdefault(field, 'home' if field == 'outcome' else '19')
+                current = dict(leg, event_url=leg['deep_link']['event_url'])
+                leg.pop('selection_long', None)
+                other = dict(leg, bookmaker='Other')
+                row = dict(key='k', legs=[leg, other], allocation=dict(legs=[dict(leg, stake=35), dict(other, stake=65)]))
+                with patch('prefill.inspector_get', return_value=current):
+                    card = prefill.card_data(dict(index=0, episode=1), row, leg)
+                tick = prefill.install_card(self._page, card)
+                self.assertTrue(tick())
+                cdp = self._page.context.new_cdp_session(self._page)
+                tree = cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True})
+                self.assertTrue('Kurz sa zhoduje' in str(tree))
+                self.assertEqual(self._page.evaluate('window.__clicks'), [])
+                cdp.detach()
+
+    def test_hud_mode_pure_observation(self):
+        unknown = {'state': 'unknown'}
+        for book in BUILDERS:
+            with self.subTest(book=book, case='match'):
+                result, clicks, submits, _ = self._run(book, 'hud', mode='hud')
+                self.assertEqual(result, {'state': 'match', 'price': PRICE})
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+            with self.subTest(book=book, case='changed_price'):
+                result, clicks, submits, _ = self._run(book, 'hud_changed', mode='hud')
+                self.assertEqual(result, {'state': 'match', 'price': CHANGED})
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+            with self.subTest(book=book, case='foreign'):
+                result, clicks, submits, _ = self._run(book, 'hud_foreign', mode='hud')
+                self.assertIn(result, ({'state': 'mismatch'}, unknown))
+                self.assertNotIn('price', result)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+            with self.subTest(book=book, case='empty_slip_is_unknown'):
+                result, clicks, submits, _ = self._run(book, 'correct', mode='hud')
+                self.assertEqual(result, unknown)
                 self.assertEqual(clicks, [])
                 self._assert_no_trap(self, clicks, submits)
 

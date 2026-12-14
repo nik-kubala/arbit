@@ -1,4 +1,5 @@
-"""Mac-only Classic companion. One temporary guest Chrome per confirmed request."""
+"""Mac-only: isolated guest picks or observation in a dedicated local profile."""
+import stat
 import http.client
 import json
 import sys
@@ -12,7 +13,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,6 +22,7 @@ from surebet.inspector.betproof import BetproofError, FIELDS, checked_row
 ORIGIN = 'http://127.0.0.1:18790'
 HOST = '127.0.0.1:18791'
 PICK = Path(__file__).with_suffix('.js').read_text(encoding='utf-8')
+HUD = Path(__file__).with_name('prefill_hud.js').read_text(encoding='utf-8')
 BUSY = Lock()
 # Allow the other legs of the opportunity, but never stack windows for one bookmaker.
 GUEST = ('Stake', 'TipsportSK')
@@ -142,7 +144,7 @@ def guest_target(leg):
     return name
 
 
-def checked_pick(request, result):
+def checked_pick(request, result, *, with_card=False):
     """Never navigate to a caller-provided URL. Bind consent to the whole production episode."""
     try:
         checked = checked_row(request, result, time.time())
@@ -178,7 +180,62 @@ def checked_pick(request, result):
             require(option and fid == 'ufo:mtch:' + option[1] and mid == f'ufo:mkt:{option[1]}-{option[2]}')
             require(re.fullmatch(r'https://www\.ifortuna\.sk/stavkovanie/[a-z0-9/-]+\?filter=all&tab=offer', link['event_url']))
             require(link['betslip_url'] == link['event_url'] + '&productSelections=PREMATCH-' + sid.replace(':', '%3A'))
-    return dict(leg, until=deadline, pick=True, verified=True, sport=row['event']['sport'])
+    target = dict(leg, until=deadline, pick=True, verified=True, sport=row['event']['sport'])
+    return (target, card_data(request, row, target)) if with_card else target
+
+
+def card_data(request, row, leg):
+    fields = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
+    others = []
+    url = leg['deep_link']['event_url']
+    target = dict(leg, mode='hud', routes=[url])
+    book = leg['bookmaker']
+    if book in GUEST:
+        target['label'] = guest_target(leg)
+        suffix = '/co-sa-tipuje' if book == 'TipsportSK' else {
+            '419': '/markets/all', '75': '/markets/1st2ndhalfmarkets', '95': '/markets/1st2ndhalfmarkets',
+        }.get(leg['type_id'])
+        if suffix:
+            target['routes'].append(url + suffix)
+    elif book == 'FortunaSK':
+        target['selection_long'] = current_leg(leg).get('selection_long')
+    elif book == 'Synottip' and leg['selection_name'] == '0' and leg.get('outcome') == 'draw':
+        target['selection_name'] = 'X'
+    for i, current in enumerate(row['legs']):
+        item, = [a for a in row['allocation']['legs'] if all(a[k] == current[k] for k in fields)]
+        stake = item['stake']
+        require(type(stake) in (float, int) and 0 < stake < float('inf'))
+        if i == request['index']:
+            target['stake'] = stake
+        else:
+            others.append(dict(bookmaker=current['bookmaker'], price=current['price'],
+                               market_name=current['market_name'], selection_name=current['selection_name'], stake=stake))
+    require(others and 'stake' in target)
+    data = dict(key=row['key'], inspector_since=request['episode'], index=request['index'],
+                legs=[[l.get(k) for k in FIELDS] for l in row['legs']])
+    return target, others, ORIGIN + '/operator/bettracker/#bt=' + quote(json.dumps(data), safe='')
+
+
+def install_card(page, card):
+    leg, others, url = card
+    require(page.url in leg['routes'])
+    cdp = page.context.new_cdp_session(page)
+    frame = cdp.send('Page.getFrameTree')['frameTree']['frame']['id']
+    world = cdp.send('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'manual-check'})
+    expr = f'({HUD})({json.dumps(leg)}, {json.dumps(others)}, ({PICK}))'
+    result = cdp.send('Runtime.evaluate', {'expression': expr, 'contextId': world['executionContextId']})
+    require('exceptionDetails' not in result)
+    poll = dict(objectId=result['result']['objectId'], functionDeclaration='function(){ return this(); }')
+
+    def tick():
+        try:
+            state = cdp.send('Runtime.callFunctionOn', poll)['result'].get('value')
+        except Error:
+            return False  # navigation destroys the isolated world
+        if state == 'record':
+            subprocess.run(['/usr/bin/open', url], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return state in ('watch', 'record')
+    return tick
 
 
 def chrome_args(book):
@@ -192,10 +249,56 @@ def chrome_args(book):
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
 
 
+ROOT = Path.home() / '.config/surebet-private/prefill'
+DEFAULT_CHROME = ROOT / '159.0.8154.59/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+
+
+def proxy_args(path, book):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return []
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0)
+    ports = json.loads(path.read_text())
+    require(isinstance(ports, dict) and all(k in WINDOWS and type(v) is int and 0 < v <= 65535
+                                            for k, v in ports.items()))
+    if book not in ports:
+        return []
+    return [f'--proxy-server=http://127.0.0.1:{ports[book]}', '--proxy-bypass-list=<-loopback>',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-quic',
+            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
+
+
+@contextmanager
+def private_page(pw, book):
+    require(book in WINDOWS)
+    profile = ROOT / book
+    for folder in (ROOT.parent, ROOT, profile):
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        info = folder.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    # Dedicated browser process; no TCP debugger on the owner's authenticated profile.
+    args = [f'--user-data-dir={profile}', '--remote-debugging-pipe', '--no-first-run',
+            '--no-default-browser-check', '--window-size=1280,920', *proxy_args(ROOT / 'proxy.json', book), 'about:blank']
+    context = pw.chromium.launch_persistent_context(profile, executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless=False,
+        no_viewport=True, ignore_default_args=True, args=args, timeout=12000)
+    try:
+        page, = context.pages
+        require(page.url == 'about:blank')
+        yield page
+    finally:
+        context.close()
+
+
+def executable():
+    exe = os.environ.get('CHROME_FOR_TESTING', str(DEFAULT_CHROME))
+    require(Path(exe).is_absolute() and Path(exe).is_file())
+    return exe
+
+
 @contextmanager
 def guest_page(pw, book):
-    exe = os.environ.get('CHROME_FOR_TESTING')
-    require(exe and Path(exe).is_absolute() and Path(exe).is_file())
+    exe = executable()
     if book not in GUEST:
         browser = pw.chromium.launch(executable_path=exe, headless=False,
                                      args=['--window-size=1200,940', *chrome_args(book)])
@@ -479,13 +582,17 @@ def inspect_attempt(page, leg):
     return result
 
 
+def current_leg(leg):
+    current = inspector_get('/api/arb/leg', **{k: leg[k] for k in FIELDS[:5]})
+    require(current.get('event_url') == leg['deep_link']['event_url'] and current.get('price') == leg['price']
+            and all(current.get(k) == leg[k] for k in FIELDS[7:] + ('type_id',)))
+    return current
+
+
 def open_pick(page, leg):
     require(time.time() < leg['until'])
     if leg['bookmaker'] in ('FortunaSK', 'NikeSK', 'Synottip', 'Tipos'):
-        current = inspector_get('/api/arb/leg', **{k: leg[k] for k in FIELDS[:5]})
-        require(current.get('event_url') == leg['deep_link']['event_url'] and current.get('price') == leg['price']
-                and all(current.get(k) == leg[k] for k in FIELDS[7:] + ('type_id',)))
-        leg = dict(leg, **current)
+        leg = dict(leg, **current_leg(leg))
     return inspect_attempt(page, leg)
 
 
@@ -505,7 +612,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def allowed(self):
-        return self.path in ('/prefill', '/attempt') and self.headers.get_all('Host') == [HOST] and self.headers.get_all('Origin') == [ORIGIN]
+        return (self.path in ('/prefill', '/attempt', '/hud') and self.headers.get_all('Host') == [HOST]
+                and self.headers.get_all('Origin') == [ORIGIN])
 
     def do_OPTIONS(self):
         self.reply(200 if self.allowed() else 403, '')
@@ -524,27 +632,41 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(size))
             require(isinstance(request, dict) and request.get('mode', 'MANUAL') == 'MANUAL')
             attempt = self.path == '/attempt'
+            private = self.path == '/hud'
+            tick = None
             if attempt:
                 leg = attempt_leg(request)
             else:
                 require(isinstance(request['key'], str) and request['key'] and request['until'] > time.time())
-                leg = checked_pick(request, revalidate(request['key']))
+                leg, card = checked_pick(request, revalidate(request['key']), with_card=True)
             slot = WINDOWS[leg['bookmaker']]
             if not slot.acquire(False):
                 return self.reply(409, 'Najprv skontroluj a zatvor predchádzajúce okno tejto stávkovky.')
             window = slot
-            with sync_playwright() as pw, guest_page(pw, leg['bookmaker']) as page:
+            launch = private_page if private else guest_page
+            with sync_playwright() as pw, launch(pw, leg['bookmaker']) as page:
                 try:
-                    message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
+                    if private:
+                        denied = watch_access(page, leg)
+                        require(time.time() < leg['until'])
+                        response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=15000)
+                        require(response and response.ok and not response.request.redirected_from and not denied)
+                        tick = install_card(page, card)
+                        message = 'Kontrola v súkromnom profile. Výber aj podanie sú ručné.'
+                    else:
+                        message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
+                        if not attempt and message.get('added'):
+                            tick = install_card(page, card)
                 except (Error, ValueError):
                     self.reply(409, 'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
                 else:
-                    self.reply(200 if attempt or message.get('added') is True else 409, message)
+                    self.reply(200 if private or attempt or message.get('added') is True else 409, message)
                 locked = False
                 BUSY.release()
-                # Keep only this temporary context alive until the user closes it.
-                while page.context.browser.is_connected() and page.context.pages:
-                    page.context.pages[0].wait_for_timeout(1000)
+                while page.context.pages:
+                    page.context.pages[0].wait_for_timeout(400)
+                    if tick and not tick():
+                        tick = None
         except (Error, OSError, http.client.HTTPException, KeyError, TypeError, ValueError, AttributeError):
             if locked:
                 self.reply(409, 'Nepotvrdená príležitosť alebo nedostupný Chrome. Obnov zoznam.')

@@ -2990,7 +2990,8 @@ function eventAction(l, o, index, n) {
   const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`;
   if (!Number.isFinite(l.native_start) || l.native_start <= n) return event;
   const nativePick = ["Tipos", "Synottip"].includes(l.bookmaker) && o.event?.sport === "soccer"
-    && l.type_id === "19" && l.market_name === "Zápas" && ["1","X","2"].includes(l.selection_name)
+    && l.type_id === "19" && l.market_name === "Zápas" && (["1","X","2"].includes(l.selection_name)
+      || (l.bookmaker === "Synottip" && l.selection_name === "0" && l.outcome === "draw"))
     && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id));
   const episode = imEpisodeOf(o);
   if (!episode || (!nativePick && !guestPick(l, dl.event_url) && !validSlip(l, dl))) return event;
@@ -2998,7 +2999,10 @@ function eventAction(l, o, index, n) {
   const request = { key: o.key, episode, index, until: Math.min(o.actionable_until, o.identity_valid_until, l.native_start),
     legs: o.legs.map(x => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price,
       x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) };
-  return `<div class="leg-actions">${event}<button type="button" class="btn event-action" data-slip="${esc(JSON.stringify(request))}" data-pick="${esc(pick)} · ${price(l.price)}" aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť tiket</button></div>`;
+  const attrs = `data-slip="${esc(JSON.stringify(request))}" data-pick="${esc(pick)} · ${price(l.price)}"`;
+  return `<div class="leg-actions">${event}
+    <button type="button" class="btn event-action" ${attrs} data-hud aria-label="Ručná kontrola: ${esc(pick)}">Kontrola v profile</button>
+    <button type="button" class="btn event-action" ${attrs} aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť ako hosť</button></div>`;
 }
 
 function attemptActions(l, ev, warning, link, archive, live) {
@@ -3657,13 +3661,16 @@ document.addEventListener("click", async e => {
   if (slip) {
     const row = slip.closest("[data-proof-until]");
     if (!(+row?.dataset.proofUntil > now())) return renderArbList();
-    if (slipBusy || !confirm(`${slip.dataset.pick}\n\nImport môže nahradiť existujúci výber. Preto sa po overení kurzov otvorí samostatné okno Chrome s prázdnym tiketom. Skontroluj výber aj kurz. Stávku tým nepodáš.\n\nPredvyplniť tiket?`)) return;
+    const hud = slip.dataset.hud !== undefined;
+    const note = hud ? 'Otvoriť zápas a kontrolnú kartu v samostatnom trvalom profile? Výber aj podanie sú ručné. Existujúci tiket sa nezmení.'
+      : 'Po overení kurzov sa otvorí samostatné hosťovské okno s prázdnym tiketom. Skontroluj výber aj kurz. Stávku tým nepodáš. Predvyplniť tiket?';
+    if (slipBusy || !confirm(`${slip.dataset.pick}\n\n${note}`)) return;
     if (!slip.isConnected || !(+row.dataset.proofUntil > now())) return renderArbList();
     slipBusy = true;
     slip.disabled = true;
     slip.textContent = "Overujem…";
     try {
-      const {status, data} = await post("http://127.0.0.1:18791/prefill", JSON.parse(slip.dataset.slip));
+      const {status, data} = await post(`http://127.0.0.1:18791/${hud ? "hud" : "prefill"}`, JSON.parse(slip.dataset.slip));
       S.arbNotice = status === 200 ? data.message : "";
       S.arbMsg = status === 200 ? "" : data.message;
     } catch {

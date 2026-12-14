@@ -136,6 +136,21 @@ class PrefillTest(unittest.TestCase):
         self.assertFalse(result['added'])
         page.evaluate.assert_not_called()
 
+    def test_local_proxy_must_be_explicit_loopback(self):
+        import tempfile
+        from pathlib import Path
+        from prefill import proxy_args
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'proxy.json'
+            self.assertEqual(proxy_args(path, 'Stake'), [])
+            path.write_text('{"Stake": 8909}')
+            path.chmod(0o600)
+            self.assertIn('--proxy-server=http://127.0.0.1:8909', proxy_args(path, 'Stake'))
+            for bad in ('{"Stake": true}', '{"stake": 9000}', '{"Stake": 0}'):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    proxy_args(path, 'Stake')
+
     def test_exact_episode_and_all_legs(self):
         now = time.time()
         leg = dict(bookmaker='Tipos', fixture='11', market_id='12', selection_id='13', price=2.1,
