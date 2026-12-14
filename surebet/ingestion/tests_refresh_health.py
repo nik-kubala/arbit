@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from . import runtime
-from .refresh import RefreshRequest, STATUS_SOURCE_UNAVAILABLE, STATUS_UNSUPPORTED
+from .refresh import RefreshRequest, STATUS_SOURCE_UNAVAILABLE, STATUS_ERROR
 from .store import SourceView
 
 
@@ -18,7 +18,7 @@ def run():
             view = SourceView('Tipos', 'prematch', usable, state, (), 0., (), None, {}, (), 'test', 1)
             runner.store.sources.return_value = (view,)
             result = runtime.refresh_local(RefreshRequest(bookmaker='Tipos', fixture_id=state, force_fresh=True))
-            assert result.status == (STATUS_UNSUPPORTED if usable else STATUS_SOURCE_UNAVAILABLE), result
+            assert result.status == (STATUS_ERROR if usable else STATUS_SOURCE_UNAVAILABLE), result
             assert result.source_state == label and adapter.refresh.call_count == int(usable)
         from dataclasses import replace
         runner.store.sources.return_value = (replace(view, fixtures=(SimpleNamespace(id='held'),)), replace(view, source='live', usable=True, state='ok'))

@@ -2696,6 +2696,31 @@ def test_http_traffic_counts_socket_bytes() -> None:
     assert PoliteHTTP("http://x", {}, "e").traffic()["epoch"] != dead.traffic()["epoch"]
 
 
+def test_forced_tipos_cannot_borrow_earlier_request():
+    from .refresh import RefreshCoordinator, RefreshRequest, STATUS_NOT_FOUND
+    coordinator = RefreshCoordinator()
+    def run(refresh):
+        return coordinator.execute(RefreshRequest('Tipos', '3028563', force_fresh=True, deadline_ms=20),
+                                   get_current=lambda: None, get_source_state=lambda: ('HEALTHY', True),
+                                   perform_refresh=refresh)
+    def earlier(req):
+        later = run(lambda r: (STATUS_NOT_FOUND, None, 'missing'))
+        assert later.status == STATUS_NOT_FOUND and not later.deduplicated
+        return STATUS_NOT_FOUND, None, 'missing'
+    assert run(earlier).status == STATUS_NOT_FOUND
+
+
+def test_local_adapter_refusal_is_not_unsupported():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from .refresh import RefreshRequest, STATUS_ERROR
+    adapter = SimpleNamespace(info=SimpleNamespace(bookmaker='Tipos'), refresh=lambda *a, **k: False)
+    store = SimpleNamespace(sources=lambda *a: [SimpleNamespace(usable=True, fixtures=())])
+    with patch.dict(runtime._RUNNERS, {'test': SimpleNamespace(adapter=adapter, store=store)}, clear=True):
+        result = runtime.refresh_local(RefreshRequest('Tipos', '3028563', force_fresh=True))
+        assert (result.status, result.error) == (STATUS_ERROR, 'adapter_refresh_failed')
+
+
 def run() -> None:
     status_file = runtime.STATUS_FILE
     with tempfile.TemporaryDirectory() as tmp:

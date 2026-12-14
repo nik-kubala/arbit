@@ -1486,6 +1486,116 @@ def test_refresh_before_alert():
     assert adapter.refresh(live_id) is False                                # zápas z LIVE zmizol
 
 
+def test_c4_fixture_flight_only_before_send():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from ...ingestion.refresh import RefreshRequest, RefreshCoordinator, call_adapter_refresh
+
+    sent, release = threading.Event(), threading.Event()
+    ext = load(f"event_{HOCKEY_MATCH}")["response"]
+
+    def post(url, **kwargs):
+        assert url.endswith(api.EVENT)
+        sent.set()
+        assert release.wait(5)
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: ext)
+
+    h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="flight", min_interval=.01,
+                                    session=SimpleNamespace(headers={}, post=post), max_in_flight=1)
+    client = api.TiposClient(h)
+    client._tokens[api.PREMATCH_APP] = "offline"
+    ad = TiposAdapter(client, live_sec=0, threads=False)
+    coord = RefreshCoordinator()
+
+    def perform(req):
+        if not call_adapter_refresh(ad, req):
+            return "error", None, "failed"
+        return "refreshed", ad._items["prematch"][HOCKEY_MATCH].make(), None
+
+    def run(mid, sid):
+        req = RefreshRequest("Tipos", HOCKEY_MATCH, market_ids=(mid,), selection_ids=(sid,),
+                             deadline_ms=4000, force_fresh=True)
+        return coord.execute(req, get_current=lambda: None, get_source_state=lambda: ("HEALTHY", True),
+                             perform_refresh=perform)
+
+    with ThreadPoolExecutor(5) as pool:
+        first = pool.submit(run, "429529976", "1162719895")
+        assert sent.wait(2)
+        try:
+            later = [pool.submit(run, *pair) for pair in (
+                ("429529976", "1162719896"), ("429529976", "1162719897"),
+                ("429530662", "1162721346"), ("429530662", "1162719895"))]
+            with h._turn:
+                assert h._turn.wait_for(lambda: h.c4_stats().get("joined", 0) == 3, 1)
+            assert not ad.refresh(HOCKEY_MATCH, deadline_ms=10, force_fresh=True)
+            assert h.total == 1
+        finally:
+            release.set()
+        early = first.result()
+        results = [f.result() for f in later]
+    assert early.ok and [r.status for r in results] == ["refreshed"] * 3 + ["not_found"]
+    assert results[0].fixture_confirmed_at > early.fixture_confirmed_at
+    assert h.total == 2 and h.c4_stats().get("rejected", 0) == 0
+
+    def other_fixture():
+        with h.priority(2000):
+            return h.post(api.EVENT, {"EventID": 42}, "event")
+
+    pending_at_cancel = []
+    with ThreadPoolExecutor(3) as pool:
+        h._last = time.monotonic() + .3
+        short = pool.submit(ad.refresh, HOCKEY_MATCH, deadline_ms=100, force_fresh=True)
+        with h._turn:
+            assert h._turn.wait_for(lambda: h._urgent, 1)
+            h._flights[HOCKEY_MATCH].add_done_callback(
+                lambda f: pending_at_cancel.append(h.c4_stats()["pending"]) if f.cancelled() else None)
+        other = pool.submit(other_fixture)
+        survivor = pool.submit(ad.refresh, HOCKEY_MATCH, deadline_ms=2000, force_fresh=True)
+        with h._turn:
+            assert h._turn.wait_for(lambda: len(h._urgent) == 2 and h.c4_stats()["joined"] == 5, 1)
+        assert not short.result() and survivor.result() and other.result().ok
+    assert pending_at_cancel == [1], pending_at_cancel
+    assert h.total == 4 and h.c4_stats().get("rejected", 0) == 0
+
+
+def test_c4_withdrawn_market_pumps_removal():
+    from ...ingestion.runtime import Runner
+    from ...ingestion.refresh import RefreshRequest
+
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    ad = adapter_for(client, clock, live_sec=0)
+    ad.cycle()
+    store = OddsStore(clock=clock)
+    runner = Runner(ad, store)
+    runner.pump()
+    def markets():
+        return {m.id for v in store.sources("Tipos", clock()) for f in v.fixtures
+                if f.id == HOCKEY_MATCH for m in f.markets}
+    assert "429529976" in markets()
+    ext = decoded(f"event_{HOCKEY_MATCH}")
+    (_, event), = api.walk(ext["Event"]["EventTree"])
+    for group in event["GameGroups"]:
+        for game in group["Games"]:
+            game["Details"] = [d for d in game["Details"] if d["ID"] != 429529976]
+    client.details[HOCKEY_MATCH] = ext
+    clock.t += 1
+    missing = runner.refresh(RefreshRequest("Tipos", HOCKEY_MATCH, market_ids=("429529976",), force_fresh=True))
+    assert missing.status == "not_found" and not missing.matched_requested_markets, missing
+    assert "429529976" not in markets() and "429530662" in markets()
+
+
+def test_c4_stale_ext_cannot_confirm_stored_market():
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    ad = adapter_for(client, clock, live_sec=0)
+    mid = ("429529976",)
+    assert ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
+    clock.t -= 1
+    assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
+    assert ad._items["prematch"][HOCKEY_MATCH].confirmed_at == CAPTURE_AT
+
+
 def test_refresh_preempts_pending_page_without_extra_budget():
     """Aj pri jednom HTTP slote musí ďalší voľný štart dostať C4, nie čakajúca stránka."""
     from concurrent.futures import ThreadPoolExecutor
@@ -3043,6 +3153,7 @@ def test_wave1_shared_contracts_ttl_overlap_refresh_access_stop_proxy_deeplink_r
     from ...ingestion.refresh import (RefreshCoordinator, RefreshRequest,
                                       STATUS_REFRESHED, STATUS_SOURCE_UNAVAILABLE,
                                       STATUS_UNSUPPORTED, call_adapter_refresh)
+    clock.t += 1  # Nové potvrdenie musí byť odlíšiteľné od predchádzajúceho prechodu.
     assert ad.refresh(HOCKEY_MATCH, deadline_ms=5000, force_fresh=True) is True
     coord = RefreshCoordinator(clock=clock)
     store = OddsStore(clock=clock)
@@ -3054,6 +3165,7 @@ def test_wave1_shared_contracts_ttl_overlap_refresh_access_stop_proxy_deeplink_r
                 if fx.id == fid:
                     return fx
         return None
+    clock.t += 1
     r_ok = coord.execute(
         RefreshRequest(bookmaker="Tipos", fixture_id=HOCKEY_MATCH, force_fresh=True, deadline_ms=5000),
         get_current=lambda: _pump_and_get(HOCKEY_MATCH),

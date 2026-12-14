@@ -25,13 +25,15 @@ import logging
 import math
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from concurrent.futures import CancelledError, Future
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, NamedTuple
 
 from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
 from ...ingestion.contract import OPEN, Batch, Coverage, Fixture, Health, Market, market_confirmed_at
 from ...ingestion.freshness import LEGACY_MODE, PrematchFreshnessPolicy
+from ...ingestion.refresh import RefreshResult, STATUS_NOT_FOUND
 from ...ingestion.overlap import OverlapConsumer, ScheduledTask, select_capacity_aware_batch
 from ...ingestion.transport.http import PoliteHTTP, Result
 from ...ingestion.transport.pool import (MarketObservation, PacedWorkerPool, SourceCapabilities,
@@ -139,6 +141,54 @@ class _PrematchHTTP(PoliteHTTP):
         self._burst = 0
         self._last = -math.inf
         self._stats = collections.Counter()
+        self._flights: dict[str, Future] = {}
+
+    def detail(self, fid, deadline_ms, fetch):
+        """Zdieľaj iba ešte neodoslaný Ext. Každý čakateľ overuje vlastný trh."""
+        with self.priority(deadline_ms):
+            while not self.paused() and time.monotonic() < self._local.deadline:
+                try:
+                    return self._detail_turn(fid, fetch)
+                except CancelledError:
+                    continue
+            return None
+
+    def _detail_turn(self, fid, fetch):
+        with self._turn:
+            flight = self._flights.get(fid)
+            owner = flight is None
+            if owner:
+                flight = self._flights[fid] = Future()
+            else:
+                self._stats["joined"] += 1
+                self._turn.notify_all()
+        if owner:
+            self._local.flight = (fid, flight)
+            state = None
+            try:
+                state = fetch(fid)
+            finally:
+                with self._turn:
+                    self._seal()
+                del self._local.flight
+                if not flight.cancelled():
+                    flight.set_result(state)
+        while not self.paused():
+            remaining = self._local.deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                result = flight.result(timeout=min(.25, remaining))
+            except TimeoutError:
+                continue
+            return result if time.monotonic() < self._local.deadline and not self.paused() else None
+        return None
+
+    def _seal(self):
+        if hasattr(self._local, "flight"):
+            fid, flight = self._local.flight
+            if self._flights.get(fid) is flight:
+                del self._flights[fid]
 
     @contextmanager
     def priority(self, deadline_ms):
@@ -184,6 +234,8 @@ class _PrematchHTTP(PoliteHTTP):
             self._active += 1
             self._last = now
             if self._urgent:
+                if self._local.endpoint == "event":
+                    self._seal()
                 self._urgent.popleft()
                 self._stats["queue_ms"] += round((self._local.head - self._local.start) * 1000)
                 self._stats["budget_ms"] += round((now - self._local.head) * 1000)
@@ -200,13 +252,16 @@ class _PrematchHTTP(PoliteHTTP):
     def _check_deadline(self, now):
         if now >= getattr(self._local, "deadline", math.inf):
             self._stats["expired"] += 1
+            self._local.expired = True
             raise api.ApiError("C4: vypršal čas pred odoslaním")
 
     def post(self, path, body, endpoint="other", headers=None):
         if self._proxy_error is not None:
             return super().post(path, body, endpoint, headers)
         self._local.start = time.monotonic()
+        self._local.endpoint = endpoint
         self._local.head = None
+        self._local.expired = False
         deadline = getattr(self._local, "deadline", math.inf)
         urgent = deadline != math.inf
         queue = self._urgent if urgent else self._pages
@@ -280,6 +335,12 @@ class _PrematchHTTP(PoliteHTTP):
                 if not self._pages and self._waiting:
                     self._urgent.extend(self._waiting)
                     self._waiting.clear()
+                if self._local.expired and hasattr(self._local, "flight"):
+                    fid, flight = self._local.flight
+                    if self._flights.get(fid) is flight:
+                        # Prebuď náhradníka až po vrátení slotu aj rezervácie priority.
+                        self._seal()
+                        flight.cancel()
                 self._turn.notify_all()
 
     def c4_stats(self):
@@ -1436,7 +1497,7 @@ class TiposAdapter(Adapter):
         """Spoločné rozhranie `Adapter.review_evidence()` pre C10 Review Queue."""
         return self.market_review_evidence(max_groups=limit)
     def refresh(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
-                deadline_ms: int | None = None, force_fresh: bool = False) -> bool:
+                deadline_ms: int | None = None, force_fresh: bool = False) -> bool | RefreshResult:
         """C4 overenie jedného zápasu pred upozornením: fail-closed pri ACCESS-STOP/blokovaní/pauze,
         LIVE = nová LIVE odpoveď, PRE-MATCH = `GetWebStandardEventExt`."""
         if self._blocked or self._is_access_stopped() or self._is_paused():
@@ -1451,23 +1512,39 @@ class TiposAdapter(Adapter):
                 known = fixture_id in self._items["prematch"]
             if not known and not (force_fresh and str(fixture_id).isdigit()):
                 return False
-            before = self.clock()
             http = getattr(self.client, "http", None)
-            with http.priority(deadline_ms) if isinstance(http, _PrematchHTTP) else nullcontext():
-                data, at = self.client.event(fixture_id)
-            getter = getattr(self.client, "last_request_started_at", None)
-            req_started = getter() if callable(getter) else None
-            if req_started is None or req_started > at:
-                req_started = min(before, at)
+            if isinstance(http, _PrematchHTTP):
+                state = http.detail(fixture_id, deadline_ms, self._refresh_detail)
+            else:
+                state = self._refresh_detail(fixture_id)
+            if not state or self._blocked or self._stop.is_set():
+                return False
+            for mid in market_ids or ():
+                obs = state.obs.get(mid)
+                if obs is None:
+                    return RefreshResult("", None, INFO.bookmaker, fixture_id, STATUS_NOT_FOUND,
+                                         error="requested_market_missing")
+                if (not obs.authoritative or obs.request_started_at != state.last_auth_started_at
+                        or market_confirmed_at(state.fixture, obs.market)[0] != state.last_auth_at):
+                    return False
+            return True
         except api.ApiError as e:
             if e.blocked:
                 self._blocked = str(e)
             log.warning("Tipos refresh %s: %s", fixture_id, e)
             return False
+
+    def _refresh_detail(self, fixture_id: str) -> _PrematchState | None:
+        before = self.clock()
+        data, at = self.client.event(fixture_id)
+        getter = getattr(self.client, "last_request_started_at", None)
+        req_started = getter() if callable(getter) else None
+        if req_started is None or req_started > at:
+            req_started = min(before, at)
         hits = [(path, event) for path, event in api.walk((data.get("Event") or {}).get("EventTree"))
                 if str(event.get("Id")) == fixture_id]
         if len(hits) != 1:                      # zápas už beží (IsLiveAvailable) alebo zmizol z ponuky
-            return False
+            return None
         path, event = hits[0]
         if self.exclude_srl and mapping.is_srl_event(event, path):
             with self._lock:
@@ -1476,15 +1553,19 @@ class TiposAdapter(Adapter):
                     del self._items["prematch"][fixture_id]
                     self._prematch_state.pop(fixture_id, None)
                     self._scheduler_stats["srl_withdrawn"] += 1
-            return False
+            return None
         with self._lock:
             old = self._items["prematch"].get(fixture_id)
             sport = old.token[0] if old is not None else (str((path[0].get("Id") or "")) if path else "")
             if not sport:
-                return False
+                return None
+            previous = self._prematch_state.get(fixture_id)
             self._put_prematch(fixture_id, sport, path, event, at,
                                req_started=float(req_started), authoritative=True, transport="rest:event")
-        return True
+            state = self._prematch_state[fixture_id]
+            if state is previous or state.last_auth_started_at != req_started or state.last_auth_at != at:
+                return None
+            return state
 
     def _operational_state(self, now: float) -> tuple[str, str | None]:
         """Štandardizovaný stav zdroja pre C4/C11 (ACCESS-STOP a blokovanie sú vždy nadradené)."""

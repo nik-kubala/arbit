@@ -20,4 +20,6 @@ podobné prihlasovacím údajom.
 | `hub_stream.json.gz` | `webapi/GetLiveEventsWL` + SignalR `livehub` | 17. 11. 2026 14:54:25–14:55:24 SEČ: LIVE zoznam (59 zápasov), 8 odoslaných volaní (`subscribeToLiveEventsCount`, 5× `subscribeToEventDetail` – futbal 3007974, hokej 3021842, tenis 3023135, basketbal 3025507, volejbal 2956538 –, odber PRE-MATCH 2969936 = `null`, `unsubscribeFromEventDetail`) a 41 prijatých rámcov (úplné `R`, 16× `eventDetailChanged`, `liveEventsCountChanged`, keepalive `{}` každých 10 s). Formát `{"list", "sent": [[t, json]], "frames": [[t, raw]]}`; anonymný token relácie v argumentoch volaní aj `G` (groups token) nahradený `null` |
 
 Záznamy sú výrez (Top 20 na šport, 5 LIVE detailov), nie celá ponuka – celá PRE-MATCH ponuka má ~1 800 zápasov a ~40 MB.
+
+Pri teste C4 `test_c4_fixture_flight_only_before_send` slúži detail 2968621 ako odpoveď pre súbežné overenia rôznych výberov. Zdieľa sa len čakajúci POST toho istého zápasu, nie už odoslaná požiadavka ani staré potvrdenie. `adapter.c4.joined` počíta pripojenia, nie úspechy. Adaptér kontroluje prijatý trh a jeho čas; `RefreshCoordinator` overuje každý natívny výber osobitne.
 Čísla živého behu sú v `../COVERAGE.md`.

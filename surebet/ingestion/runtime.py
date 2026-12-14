@@ -329,7 +329,9 @@ def refresh_local(req):
             target.pump()
             return res.status, _current(), res.error
         if not res:
-            return STATUS_UNSUPPORTED, _current(), "adapter_refresh_false"
+            if not callable(getattr(target.adapter, "refresh", None)):
+                return STATUS_UNSUPPORTED, _current(), "refresh_not_supported"
+            return STATUS_ERROR, _current(), "adapter_refresh_failed"
         target.pump()
         fx = _current()
         if fx is None:
