@@ -127,6 +127,10 @@ def test_nike_warning_leg_forces_fresh_refresh():
     assert all(c.force_fresh for c in hub.refresh_calls), hub.refresh_calls
     assert res["status"] == "confirmed", res
     assert res["allocation"] and res["allocation"].get("valid"), res
+    # Rovnaké ceny a epizóda po zmene rozpočtu nesmú zdediť starú alokáciu.
+    for stake in (65, 50):
+        updated = rev.revalidate_sync(dict(_opp(now, profit=3.0), stake=stake), now=now, force=False)
+        assert updated["allocation"]["total_stake"] == stake, updated
     rev.close(wait=False)
 
 

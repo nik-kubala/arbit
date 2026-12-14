@@ -168,6 +168,28 @@ def test_compact_summary_settlement_identity() -> None:
         assert ep2["identity_verified"] is True
         h2.close()
 
+def test_scanner_outcome_causes_read():
+    """R10: price_moved/stale/timeout mapujú kind; scanner absent read prekladá unknown."""
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock(), producer="scanner")
+        moved = _term("ver:moved", end_kind=None, end_cause="price_moved_unprofitable", reason="Po úspešnom refreshi cena klesla a kombinácia už nie je profitable.",
+                      revalidation={"status": "invalidated", "cause": "price_moved_unprofitable", "completed_at": 100.0})
+        h.record("scanner", "scanner", "run1", moved, META)
+        stale = _term("ver:stale", end_kind=None, end_cause="revalidation_stale", reason="Refresh vrátil už expirované potvrdenie; kurz nie je čerstvo potvrdený.",
+                      revalidation={"status": "invalidated", "cause": "revalidation_stale", "completed_at": 100.0})
+        h.record("scanner", "scanner", "run1", stale, META)
+        timeout = _term("ver:timeout", end_kind=None, end_cause="revalidation_timeout", reason="Cielené obnovenie kurzov vypršalo pred potvrdením.",
+                        revalidation={"status": "invalidated", "cause": "revalidation_timeout", "completed_at": 100.0})
+        h.record("scanner", "scanner", "run1", timeout, META)
+        rows = {r[0]: r for r in h._con.execute("SELECT key, end_kind, end_cause FROM episodes")}
+        assert rows["ver:moved"][1:] == ("ended", "price_moved_unprofitable"), rows
+        assert rows["ver:stale"][1:] == ("expired", "revalidation_stale"), rows
+        assert rows["ver:timeout"][1:] == ("ended", "revalidation_timeout"), rows
+        eps = {e["key"]: e for g in h.episodes()["rows"] for e in g["episodes"]}
+        assert eps["ver:moved"]["end_cause"] == "price_moved_unprofitable"
+        assert eps["ver:stale"]["end_kind"] == "expired"
+        h.close()
+
 
 def run() -> None:
     test_scan_absent_backfill_exact_and_nonmatching()
@@ -176,6 +198,7 @@ def run() -> None:
     test_interrupted_reason_on_new_writes()
     test_episode_by_key_since_exact_alias_none()
     test_compact_summary_settlement_identity()
+    test_scanner_outcome_causes_read()
     print("end_reasons: OK")
 
 

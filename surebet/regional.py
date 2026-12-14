@@ -67,7 +67,7 @@ def _notifier(mid: str, fallback):
     return _NOTIFIERS[mid]
 
 
-def scan(events: list, notifier, sent: dict, lock, *, publication_guard) -> int:
+def scan(events: list, notifier, sent: dict, lock, *, publication_guard, budget: float) -> int:
     from .arbitrage import classify_opportunities
     from .publication import delivery_id, native_fields
     from .notifier import format_message, format_others, send_checked
@@ -78,7 +78,7 @@ def scan(events: list, notifier, sent: dict, lock, *, publication_guard) -> int:
         sports = config.MARKET_SPORT_KEYS
         sub = [e for e in _keep(events, lambda b, n=names: b in n) if not sports or e.sport in sports]
         age = config.MARKET_MAX_AGE_MIN * 60 or None
-        ops = classify_opportunities(sub, total_stake=config.TOTAL_STAKE, min_profit=min_p,
+        ops = classify_opportunities(sub, total_stake=budget, min_profit=min_p,
                                      max_profit=config.MAX_PROFIT, max_age_sec=age, round_to=config.STAKE_ROUND)
         _, allowed = publication_guard(age)
         found = [sb for sb in ops.confirmed if allowed(sb)]

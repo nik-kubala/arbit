@@ -607,7 +607,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     stake = None if body.get("stake") in (None, "") else float(body["stake"])
                 except (TypeError, ValueError):
                     return self._json(400, {"error": "parametre"})
-                if stake is not None and not 0 < stake <= 1e6:
+                if stake is not None and not 1 <= stake <= 1e6:
                     return self._json(400, {"error": "vklad"})
                 ok, msg = arb.start(mp, stake)
                 return self._json(200 if ok else 409, {"ok": ok, "message": msg, "state": arb.state()})

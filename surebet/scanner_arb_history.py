@@ -577,7 +577,40 @@ class ScannerHistory:
         self.rows = {False: {}, True: {}}          # live -> group_key -> posledný záznam epizódy
         self.lock = threading.Lock()
 
-    def _apply(self, live, confirmed, provisional, at, final):
+    @staticmethod
+    def _outcome(rec, outcomes, at):
+        # Rovnaký dôkaz patrí aj ďalším kombináciám s tým istým natívnym výberom.
+        from .arbitrage import allocation_presentation
+        legs = []
+        for leg in rec['legs']:
+            key = (leg['bookmaker'], leg.get('fixture'), leg.get('trace'))
+            reply = outcomes.get(key, {})
+            updated = reply.get('updated')
+            legs.append({**{k: leg.get(k) for k in ('bookmaker', 'outcome', 'fixture', 'market_id', 'selection_id')},
+                         **reply, 'price': reply.get('price'), 'updated': updated,
+                         'age_sec': at - updated if updated is not None else None})
+        attempts = [x for x in legs if 'status' in x]
+        if not attempts:
+            return None
+        statuses = {x['status'] for x in attempts}
+        complete = all(x['price'] is not None for x in legs)
+        rv = dict(status='invalidated' if statuses != {'refreshed'} else 'confirmed' if complete else 'partial',
+                  started_at=min(x['started_at'] for x in attempts), completed_at=max(x['completed_at'] for x in attempts),
+                  post_refresh_legs=legs)
+        if 'timeout' in statuses:
+            rv['cause'] = 'revalidation_timeout'
+        elif 'stale' in statuses:
+            rv['cause'] = 'revalidation_stale'
+        elif complete and any(a['price'] != b['price'] for a, b in zip(legs, rec['legs'])):
+            result = allocation_presentation(legs, rec['stake'], market=rec['market'], sport=rec['event']['sport'],
+                                             settlement=rec['settlement'], klass=rec['klass'])
+            if result['valid'] and result['payout_basis'] != 'legs_only':
+                rv['post_refresh_profit'] = result['profit_pct']
+                if result['profit_pct'] <= 0:
+                    rv.update(status='invalidated', cause='price_moved_unprofitable')
+        return rv
+
+    def _apply(self, live, confirmed, provisional, at, final, outcomes=None):
         rows = {}
         for bets in (provisional, confirmed):
             for sb in bets:
@@ -644,23 +677,50 @@ class ScannerHistory:
                 rec.update(active_since=since, first_seen=since, last_seen=at, state='active')
                 rec['best_profit'] = (max(rec['profit'], prior['best_profit'])
                                       if prior is not None and since == prior['active_since'] else rec['profit'])
+                if final:
+                    rv = self._outcome(rec, outcomes, at) if outcomes else None
+                    if not rv and prior and unchanged(prior, rec):
+                        old = prior.get('revalidation')
+                        if old and old['status'] == 'confirmed' and all(
+                                a['updated'] == b['updated'] and a['price'] == b['price']
+                                and a['bookmaker'] == b['bookmaker'] and a['outcome'] == b['outcome']
+                                for a, b in zip(old['post_refresh_legs'], rec['legs'], strict=True)):
+                            rv = old
+                    if rv and rv['status'] != 'invalidated':
+                        rec['revalidation'] = rv
                 current[key] = rec
                 changes.append(rec)
             for key, prior in previous.items():
                 if key in rows:
                     continue
-                if prior['state'] == 'active' and final:
+                rv = prior.get('revalidation')
+                if final:
+                    rv = self._outcome(prior, outcomes, at) if outcomes else None
+                ec = rv.get('cause') if rv else None
+                if prior['state'] == 'active' and ec and (not final or ec == 'price_moved_unprofitable'):
+                    ek = 'expired' if ec == 'revalidation_stale' else 'ended'
+                    why = {'price_moved_unprofitable': 'Po potvrdení nových kurzov už kombinácia nie je zisková.',
+                           'revalidation_timeout': 'Vypršal čas na overenie výberu.',
+                           'revalidation_stale': 'Potvrdenie výberu predchádza požiadavke.'}[ec]
+                    prior = {**prior, 'state': 'invalid', 'invalid_at': at, 'last_seen': at,
+                             'reason': why, 'end_kind': ek, 'end_cause': ec,
+                             'publication_verified': bool(prior.get('publication_verified')),
+                             'revalidation': rv, 'actionable': False}
+                    changes.append(prior)
+                elif prior['state'] == 'active' and final:
                     # Tento sken ho našiel (detected), len overenie/publikačná kontrola ho zatiaľ
                     # nepotvrdila → kandidát ostáva aktívny „čaká na overenie", nie je to koniec.
                     # Skutočný koniec príde, keď ho ďalší sken nenájde (detected → 'ended').
                     prior = {**prior, 'last_seen': at, 'actionable': False, 'publication_verified': False,
                              'reason': 'Čaká na overenie: overenie a publikačná kontrola ho zatiaľ nepotvrdili.'}
+                    if rv:
+                        prior['revalidation'] = rv
                     changes.append(prior)
                 elif prior['state'] == 'active':
                     prior = {**prior, 'state': 'invalid', 'invalid_at': at, 'last_seen': at,
                              'reason': ('Scanner už kombináciu v tomto skene nenašiel; '
                                         'bez priameho merania ceny/zisku príčina nie je známa.'),
-                             'end_kind': 'ended', 'end_cause': 'unknown', 'actionable': False}
+                             'end_kind': 'ended', 'end_cause': 'scan_combination_absent', 'actionable': False}
                     changes.append(prior)
                 if final:
                     current[key] = prior
@@ -685,8 +745,8 @@ class ScannerHistory:
     def detected(self, live, confirmed, provisional, at):
         self._apply(live, confirmed, provisional, at, False)
 
-    def decided(self, live, confirmed, provisional, at):
-        self._apply(live, confirmed, provisional, at, True)
+    def decided(self, live, confirmed, provisional, at, outcomes=None):
+        self._apply(live, confirmed, provisional, at, True, outcomes=outcomes)
 
 
 _instance = None
@@ -813,9 +873,9 @@ def detected(live, confirmed, provisional):
         logging.getLogger(__name__).exception("HISTÓRIA NEZAPÍSANÁ: detected() zlyhalo; sken pokračuje")
 
 
-def decided(live, confirmed, provisional):
+def decided(live, confirmed, provisional, *, outcomes=None):
     try:
         if rec := _recorder():
-            rec.decided(live, confirmed, provisional, time.time())
+            rec.decided(live, confirmed, provisional, time.time(), outcomes=outcomes)
     except Exception:
         logging.getLogger(__name__).exception("HISTÓRIA NEZAPÍSANÁ: decided() zlyhalo; sken pokračuje")

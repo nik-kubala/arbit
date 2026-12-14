@@ -28,6 +28,7 @@ from itertools import combinations
 from urllib.parse import urlencode
 
 from .. import config, consistency, match_profiles, settlement
+from ..owner_stake import total_stake
 from ..arbitrage import classify_opportunities
 from ..ingestion.contract import Fixture, OPEN
 from ..ingestion import deeplink, freshness
@@ -378,6 +379,8 @@ class Lane:
                               "members": members}
             counts["live" if live else "prematch"] += 1
             rec = search._record(sb, live, max_age, now, family, rating, diagnostic is not None)
+            if not live and False in inp.phases:
+                rec["budget"] = inp.phases[False].options["total_stake"]
             old = self.opps.get(rec["key"])
             if old is not None and old["state"] == "active":
                 rec["first_seen"] = old["first_seen"]
@@ -603,6 +606,12 @@ class Lane:
             return None
         deadline = min(ident, min(ups) + max_age)
         return deadline if deadline > now else None
+    def _current_budget(self, row, reval):
+        stake = (getattr(self.search, "params", None) or {}).get("stake")
+        if stake is not None and row.get("budget", row.get("stake")) != stake:
+            return False
+        return not reval.get("fingerprint") or reval["fingerprint"] == _opp_fingerprint(row)
+
     def _current_proof(self, row: dict, reval: dict | None, alloc: dict | None,
                        now=_MISSING, live_deadline=_MISSING) -> bool:
         """Genuine current proof: PREMATCH len potvrdená revalidation s presne
@@ -618,7 +627,7 @@ class Lane:
                         and live_deadline is not None)
         if not (isinstance(alloc, dict) and alloc.get("valid") and alloc.get("guarantee_safe") is True):
             return False
-        if not reval or reval.get("status") != "confirmed":
+        if not reval or reval.get("status") != "confirmed" or not self._current_budget(row, reval):
             return False
         sets = _exact_leg_sets(row["legs"], reval.get("legs") or (), alloc.get("legs") or ())
         if sets is None:
@@ -680,7 +689,7 @@ class Lane:
                         row_now: float | None) -> bool:
         """Genuine-current odhad: exact bijekcia row/reval/alloc + čerstvostný
         čas čítania (cat aj completed_at) + episode/identity brány. Inak False."""
-        if not reval or reval.get("status") != "estimated" or not running \
+        if not reval or reval.get("status") != "estimated" or not running or not self._current_budget(row, reval) \
                 or row.get("state") != "active" or row_now is None:
             return False
         if (row.get("live") or row.get("settlement") == "incompatible"
@@ -1031,7 +1040,9 @@ class Lane:
             source = [{"outcome": l.get("outcome"), "bookmaker": l.get("bookmaker"), "price": l.get("price"),
                        "market": (leg_market(opp_market, str(l.get("outcome") or "")) if opp_market else l.get("market"))}
                       for l in row["legs"]]
-            total = row.get("stake")
+            if not row.get("live") and not self._current_budget(row, {}):
+                return None
+            total = row.get("budget", row.get("stake"))
             if not (isinstance(total, (int, float)) and total > 0):
                 total = None
             _sr = getattr(self.search.revalidator, "_stake_round", None) if self.search.revalidator is not None else None
@@ -1163,7 +1174,11 @@ class ArbSearch:
         self._worker_owner: threading.Thread | None = None
         self._worker_seq = 0
         self.running = False
-        self.params: dict = {}
+        try:
+            stake = total_stake()
+        except (ValueError, OSError):
+            stake = None  # iba explicitný štart s platným vkladom opraví nastavenie
+        self.params: dict = {"stake": stake}
         self.profiles = profiles if profiles is not None else match_profiles.ProfileStore(None, clock)
         self.history = history
         self.archive_writer = archive_writer
@@ -1713,15 +1728,18 @@ class ArbSearch:
                 return False, "arb worker sa ešte zastavuje — štart odmietnutý, kým nedobehne"
             if self._archive_ram_blocked():
                 return False, "archív len v RAM (dvojitá porucha) — štart odmietnutý, kým sa RAM nedrainuje/perzistuje"
-            self.params = {"min_profit": min_profit, "stake": stake or config.TOTAL_STAKE}
+            try:
+                stake = total_stake(stake)
+            except (ValueError, OSError):
+                return False, "Spoločný vklad sa nepodarilo načítať alebo uložiť."
+            self.params = {"min_profit": min_profit, "stake": stake}
             if self.revalidator is not None:      # #8: revalidation musí poznať lovný prah a stake
                 # PREMATCH prah revalidátora vždy = efektívny prah tejto jazdy:
                 # explicitný (vrátane 0.0) alebo config.MIN_PROFIT pri None — nikdy
                 # pozostatok z predchádzajúcej explicitnej jazdy. LIVE má vlastný
                 # fallback v _input/_preliminary_allocation, revalidátor je PREMATCH.
                 self.revalidator.min_profit_pct = float(min_profit) if min_profit is not None else float(config.MIN_PROFIT)
-                if stake is not None:
-                    self.revalidator._total_stake = float(stake)
+                self.revalidator._total_stake = stake
             now = self._clock()
             self._end_run(now)           # nové parametre výpočtu = nový beh štatistík
             self.running, self.started_at, self.stopped_at, self.error = True, now, None, None
@@ -1885,12 +1903,16 @@ class ArbSearch:
 
     # ------------------------------------------------------------------ výpočet
 
-    def _input(self) -> Input:
+    def _input(self, mark=None) -> Input:
         now = self._clock()
         evidence = evidence_snapshot(now=now)                 # I/O registra: nikdy pod zámkom
+        if mark:
+            mark("registry")
         self._seq += 1
         phases, events, witnesses = {}, {}, {}
         with self.hub.snapshot(now) as snapshot:              # jeden lokálny okamih pre celý výpočet
+            if mark:
+                mark("snapshot")
             el = self.eligibility()
             family = {bk: fam for fam, members in el["families"].items() for bk in members}   # raz za cyklus
             if el["ok"]:
@@ -1910,7 +1932,7 @@ class ArbSearch:
                     if min_p is None:
                         min_p = config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT
                     max_age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
-                    options = dict(total_stake=self.params.get("stake") or config.TOTAL_STAKE, min_profit=min_p,
+                    options = dict(total_stake=config.TOTAL_STAKE if live else self.params["stake"], min_profit=min_p,
                                    max_profit=config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
                                    max_age_sec=max_age, round_to=config.STAKE_ROUND, family=family.__getitem__,
                                    now=now)
@@ -1949,16 +1971,24 @@ class ArbSearch:
         except Exception:
             log.warning("Návrhy identity: zápis odložený do ďalšej minúty", exc_info=True)
 
-    def _lane_run(self, lane: Lane, inp: Input, check: Check | None, run_id: str | None) -> tuple:
+    def _lane_run(self, lane: Lane, inp: Input, check: Check | None, run_id: str | None, mark=None) -> tuple:
         started, cpu, rss = time.perf_counter(), time.thread_time(), current_rss_mb()
         comp = lane.compute(inp)
+        if mark:
+            mark("compute")
         if check is None:
             check = self._check(inp)
+        if mark:
+            mark("native_snapshot")
         with self._lock, self.hub.snapshot(reuse=check.snapshot):
+            if mark:
+                mark("lock")
             changes = lane.apply(comp, inp, check)
             active = len(lane._active)
             pending = list(getattr(lane, "_pending_triggers", []) or [])
             lane._pending_triggers = []
+        if mark:
+            mark("apply")
         rss_after = current_rss_mb()
         metrics = {"seconds": time.perf_counter() - started, "cpu": time.thread_time() - cpu,
                    "done_at": self._clock(), "rss": rss_after,
@@ -2008,24 +2038,41 @@ class ArbSearch:
 
     def run_once(self) -> float:
         """Jeden vstup: A vždy, potom B (ak je zapnuté a stráž dovolí). Vráti čas strávený tieňom."""
-        inp = self._input()
+        # I/O údržby nesmie spotrebovať platnosť ešte nespracovanej snímky.
+        last = time.perf_counter(), time.thread_time()
+        phases = {}
+
+        def mark(name):
+            nonlocal last
+            end = time.perf_counter(), time.thread_time()
+            phases[name] = tuple(round((b - a) * 1000, 1) for a, b in zip(last, end))
+            last = end
+
         # Tick driver for journal partials: a row that became completable while
         # running (review/archive recovered) drains here, not only at start.
         try:
             self._im_drain_pending()
         except Exception:
             log.debug("tick drain incorrect-match journal zlyhal", exc_info=True)
-        if self.review_queue is not None and (inp.now - self._last_ops_review_sync) >= 60.0:
-            self._last_ops_review_sync = inp.now
+        mark("journal")
+        now = self._clock()
+        if self.review_queue is not None and (now - self._last_ops_review_sync) >= 60.0:
+            self._last_ops_review_sync = now
             try:
                 from ..review_queue import sync_ops_review_evidence
-                sync_ops_review_evidence(self.hub.ops_view(), self.review_queue, now=inp.now)
+                sync_ops_review_evidence(self.hub.ops_view(), self.review_queue, now=now)
             except Exception:
                 log.debug("synchronizácia review_evidence z ops zlyhala", exc_info=True)
+        mark("ops")
+        inp = self._input(mark)
+        mark("export")
         if self.compare.run is None:           # run_once bez start() (testy, offline replay) má tiež štatistiky
             self._begin_run(self.profiles.snapshot(), inp.now)
         run_id = self.compare.run["id"]        # vstup rozpracovaný cez hranicu behu sa nezapočíta
-        check, summary_a, metrics_a = self._lane_run(self.lanes["A"], inp, None, run_id)
+        check, summary_a, metrics_a = self._lane_run(self.lanes["A"], inp, None, run_id, mark)
+        mark("commit_and_review")
+        if inp.seq <= 12 or check.at - inp.now >= 5 or phases["journal"][0] + phases["ops"][0] >= 1000:
+            log.info("Arb seq=%d check_ms=%.1f wall/cpu_ms=%s", inp.seq, (check.at - inp.now) * 1000, phases)
         lane_b = self.lanes.get("B")
         if lane_b is None:
             return 0.0
@@ -3066,10 +3113,12 @@ class ArbSearch:
                              "shadow_running": lane_b is not None and self.running},
                 "guard": self.guard.view(),
                 "revalidator": self.revalidator.stats() if self.revalidator is not None else None,
+                "telegram": (self.telegram_alerter.stats_snapshot()
+                             if hasattr(getattr(self, "telegram_alerter", None), "stats_snapshot") else None),
                 "history": _hist_stats,
                 "archive_writer": _archive_view,
                 "config": {"min_profit": config.MIN_PROFIT, "live_min_profit": config.LIVE_MIN_PROFIT,
-                           "stake": config.TOTAL_STAKE, "round_to": config.STAKE_ROUND,
+                           "stake": self.params["stake"], "round_to": config.STAKE_ROUND,
                            "max_age_prematch_sec": config.MAX_ODDS_AGE_MIN * 60 or None,
                            "max_age_live_sec": config.LIVE_MAX_AGE_SEC or None,
                            "live_sports": list(config.LIVE_SPORTS)}}

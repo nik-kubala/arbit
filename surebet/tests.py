@@ -563,7 +563,7 @@ def run():
     from .inspector.redesign.tests_redesign import run as run_redesign
     from .inspector.redesign.tests_production_mode import run as run_redesign_production
     from . import arbitrage_calc_tests
-    from . import tests_scanner_arb_history, tests_scanner_spool
+    from . import tests_scanner_arb_history, tests_scanner_spool, tests_scanner_outcomes
     from .ingestion.tests_publish import run as run_publish
     from .release_tests import run as run_release
     from .eval_tests import run as run_eval
@@ -603,6 +603,7 @@ def run():
     run_redesign()                    # JS optimalizátor vs. allocation_presentation + JS testy modelov (node)
     arbitrage_calc_tests.test_presentation_profit_floor_and_guarantee()
     tests_scanner_arb_history.run()
+    tests_scanner_outcomes.run()
     tests_scanner_spool.run()
     from .inspector import tests_archive_worker
     tests_archive_worker.run()
@@ -800,7 +801,7 @@ def run():
     _send5 = _c5.CRYPTO_SEND; _c5.CRYPTO_SEND = True
     _m5._CRYPTO_OBS[:] = [__import__("surebet.crypto_backtest", fromlist=["Observer"]).Observer(_P(_tf4.mkdtemp()) / "c5.jsonl")]
     try:
-        assert _m5._crypto_scan([c2], s5, {}, {}) == 0 and not s5.msgs, s5.msgs
+        assert _m5._crypto_scan([c2], s5, {}, {}, 50) == 0 and not s5.msgs, s5.msgs
     finally:
         _c5.CRYPTO_SEND = _send5
         _m5._CRYPTO_OBS.clear()

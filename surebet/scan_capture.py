@@ -58,7 +58,7 @@ def _policy() -> dict:
             "round_to": config.STAKE_ROUND, "books": config.MY_BOOKS or None}
 
 
-def capture(sources: list[list[Event]], at: float, *, root: Path = ROOT) -> bool:
+def capture(sources: list[list[Event]], at: float, *, root: Path = ROOT, budget: float | None = None) -> bool:
     """Operátor vytvorí prázdny request. Jeden cyklus ho spotrebuje; nad limitom nevznikne nič."""
     request, output = root / "request", root / FILE
     candidate = None
@@ -90,7 +90,7 @@ def capture(sources: list[list[Event]], at: float, *, root: Path = ROOT) -> bool
                     raise ValueError("prekročený limit veľkosti alebo času")
                 fh.write(raw)
 
-            emit({"schema": SCHEMA, "at": at, "sources": len(sources), "policy": _policy()})
+            emit({"schema": SCHEMA, "at": at, "sources": len(sources), "policy": _policy() if budget is None else {**_policy(), "total_stake": budget}})
             for index, source in enumerate(sources):
                 for event in source:
                     emit(_row(index, event))

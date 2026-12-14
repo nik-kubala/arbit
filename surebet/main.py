@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, match_profiles, publication
+from .owner_stake import total_stake
 from .hybrid import stats as hybrid_stats
 from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_tennis_comps
 from dataclasses import replace
@@ -1239,7 +1240,7 @@ def _refresh_proven(sb, proofs):
     return True
 
 
-def _verify_ingest(surebets: list, recompute, refresh_proofs=None) -> list:
+def _verify_ingest(surebets: list, recompute, refresh_proofs=None, outcomes=None) -> list:
     """Prematch, stávkovky z BOOKMAKERS: vzdialené zápasy adaptér obnovuje zriedka. Zápasy so surebetom na chvíľu
     uprednostní (boost). Pred odoslaním surebetu vyhodnotí cenové anomálie (vrátane ROI >= 20 %) a politiku
     čerstvosti, vyžiada cielené potvrdenie cez C4 `runner.refresh(RefreshRequest)` (deduplikované, bez
@@ -1304,7 +1305,11 @@ def _verify_ingest(surebets: list, recompute, refresh_proofs=None) -> list:
                              anomaly_reasons=tuple(anomaly_reasons))
         started = time.time()
         res = runner.refresh(req)
-        if (res.request_id, res.bookmaker, res.fixture_id) != (req.request_id, book, fid):
+        matched = (res.request_id, res.bookmaker, res.fixture_id) == (req.request_id, book, fid)
+        if outcomes is not None:
+            outcomes[key] = dict(started_at=started, completed_at=time.time(),
+                                 status=res.status if matched else 'response_mismatch')
+        if not matched:
             continue
         if res.status not in (STATUS_REFRESHED, STATUS_NOT_FOUND):
             continue
@@ -1313,12 +1318,17 @@ def _verify_ingest(surebets: list, recompute, refresh_proofs=None) -> list:
         market = res.markets.get(mid, {})
         prices = market.get("prices")
         at, price = market.get("confirmed_at"), prices.get(sid) if isinstance(prices, dict) else None
-        if (res.status == STATUS_REFRESHED and res.matched_requested_markets and res.matched_requested_selections
-                and market.get("confirmation_trusted") is True and market.get("status") == "open" and valid_price(price)
-                and isinstance(at, (int, float)) and started <= at <= time.time()):
+        trusted = (res.status == STATUS_REFRESHED and res.matched_requested_markets
+                   and res.matched_requested_selections and market.get("confirmation_trusted") is True
+                   and market.get("status") == "open" and valid_price(price) and type(at) in (int, float))
+        if trusted and started <= at <= time.time():
             proofs[key] = (at, price)
             _INGEST_VERIFY_COOLDOWN[key] = (now, at)
             changed += 1
+            if outcomes is not None:
+                outcomes[key].update(updated=at, price=price)
+        elif outcomes is not None and res.status == STATUS_REFRESHED:
+            outcomes[key]['status'] = 'stale' if trusted and at < started else 'proof_invalid'
     if todo:
         log.info("Overenie adaptérov: %d/%d potvrdených výberov", changed, len(todo))
     # prepočet aj po neúspešných pokusoch: overovanie trvá a kurz medzitým mohol prekročiť svoju platnosť
@@ -2354,7 +2364,7 @@ def _with_leg_prices(best):
     return replace(best, event=e2)
 
 
-def _extras_data(best, live: bool) -> list:
+def _extras_data(best, live: bool, budget: float) -> list:
     """Záložná kombinácia a lepší surebet mimo mojich stávkoviek (MY_BOOKS) – doplnok k správe, ako dáta [(nadpis, surebet)]."""
     out = []
     best = _with_leg_prices(best)
@@ -2362,7 +2372,7 @@ def _extras_data(best, live: bool) -> list:
     my = config.MY_BOOKS or None
     try:
         if config.SHOW_BACKUP:
-            alt = alternative(best, config.TOTAL_STAKE, age, config.STAKE_ROUND, my)
+            alt = alternative(best, budget, age, config.STAKE_ROUND, my)
             if alt and config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in alt.legs):
                 alt = None                     # záloha so "silent" stávkovkou nejde do Telegramu
             if alt:
@@ -2370,7 +2380,7 @@ def _extras_data(best, live: bool) -> list:
                 out.extend(("🔁 Záloha", sb) for sb in ok)
         if my:
             better = [x for x in classify_opportunities(
-                [best.event], total_stake=config.TOTAL_STAKE, min_profit=best.profit_pct + 0.2,
+                [best.event], total_stake=budget, min_profit=best.profit_pct + 0.2,
                 max_profit=config.MAX_PROFIT, max_age_sec=age, round_to=config.STAKE_ROUND).confirmed
                       if any(not book_ok(l.bookmaker, my) for l in x.legs)
                       and not (config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in x.legs))]
@@ -2497,7 +2507,7 @@ def _crypto_notifier(fallback):
     return _CRYPTO_NOTIFIER[0]
 
 
-def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
+def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict, budget: float) -> int:
     """KRYPTO režim: surebety len medzi CRYPTO_BOOKS (Stake, BC.Game, Melbet, Thunderpick…), vlastný kanál 🪙.
     Filtre Bet365/Tipsport sa tu nepoužijú; vek kurzu stráži CRYPTO_MAX_AGE_MIN."""
     min_p = max(config.CRYPTO_MIN_PROFIT, config.SEND_MIN_PROFIT)
@@ -2512,7 +2522,7 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     if not config.CRYPTO_SEND:
         return 0
     age = config.CRYPTO_MAX_AGE_MIN * 60 or None
-    ops = classify_opportunities(events, total_stake=config.TOTAL_STAKE, min_profit=min_p,
+    ops = classify_opportunities(events, total_stake=budget, min_profit=min_p,
                                  max_profit=config.MAX_PROFIT, max_age_sec=age,
                                  round_to=config.STAKE_ROUND, books=config.CRYPTO_NAMES)
     allowed = _publication_guard(age)
@@ -2555,13 +2565,13 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     return new
 
 
-def _hybrid_shadow_run(events, pair_sources, shadow_events) -> None:
+def _hybrid_shadow_run(events, pair_sources, shadow_events, budget) -> None:
     """Porovná ostrý sken s hybridom spočítaným z rovnakých dát (nič sa neposiela)."""
     from . import hybrid_shadow
 
     def find(evs):
         return _with_silent(lambda **kw: find_surebets(
-            evs, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+            evs, budget, config.MIN_PROFIT, config.MAX_PROFIT,
             max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
             books=config.MY_BOOKS or None, **kw))
     row = hybrid_shadow.run(events, pair_sources, shadow_events, find, priority=_closeness)
@@ -3057,6 +3067,7 @@ def _close_stale_sent(sent: dict, notifier, live: bool, active_keys: set | None 
 
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
+    budget = config.TOTAL_STAKE if live else total_stake()
     if not scan_admissible():
         log.warning("Sken odložený: predchádzajúca dávka histórie ešte nie je trvalo uložená.")
         return 0
@@ -3092,7 +3103,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             log.exception("Bet365 zoznamy z Chrome zlyhali")
     if not live:
         from . import scan_capture
-        scan_capture.capture(pair_sources, time.time())   # len po jednorazovej lokálnej žiadosti operátora
+        scan_capture.capture(pair_sources, time.time(), budget=budget)   # len po jednorazovej lokálnej žiadosti operátora
     _PROV_EVENTS.clear()
     for src in pair_sources:
         for e in src:
@@ -3104,6 +3115,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     resolution = _resolve(pair_sources, live, ov, evidence)
     age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
     refresh_proofs = {}
+    outcomes = {}
     publishable = _publication_guard(age, refresh_proofs)
     events, prov_groups = resolution.confirmed, resolution.provisional
     _tipsport_prefer_web(events)
@@ -3135,7 +3147,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         events = [e for e in events if e.start > now_dt and (horizon is None or e.start <= horizon)]
     if shadow_events is not None:
         try:
-            _hybrid_shadow_run(events, pair_sources, shadow_events)
+            _hybrid_shadow_run(events, pair_sources, shadow_events, budget)
         except Exception:  # noqa: BLE001 – tieň nesmie zhodiť ostrý sken
             log.exception("Hybrid tieň zlyhal")
     invalid_counts: dict[str, int] = {}
@@ -3146,12 +3158,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         dve behy – bez SILENT_BOOKS (do Telegramu) + plný (z neho len varianty so silent stávkovkou).
         count=True len pri prvom (hlavnom) behu skenu – prepočty počas overovania (compute) nesmú
         počítadlá INVALID sčítať viackrát."""
-        ops = classify_opportunities(pair_events, groups, config.TOTAL_STAKE, engine=engine, **kw)
+        ops = classify_opportunities(pair_events, groups, budget, engine=engine, **kw)
         if config.SILENT_BOOKS:
             # quiet beh si prepočítava sám: confirmed_raw z find_split je BEZ exclude (WP4.3)
             kw.pop("confirmed_raw", None)
             # Z druhého PREMATCH behu čítame len confirmed. Samotné hľadanie vždy znova overí vek.
-            quiet = classify_opportunities(pair_events, groups if live else None, config.TOTAL_STAKE,
+            quiet = classify_opportunities(pair_events, groups if live else None, budget,
                                            exclude=config.SILENT_BOOKS, engine=engine, count_stale=live, **kw)
             # Opportunities je (zmrazená) dataclass – nový objekt cez replace, žiadne priradenie atribútu
             ops = replace(ops, confirmed=quiet.confirmed + [x for x in ops.confirmed if _is_silent(x)])
@@ -3194,7 +3206,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
 
         # WP4.3: jeden priechod hľadania pre hlavné aj takmer-surebety (BET365_VERIFY_NEAR);
         # klasifikácia preberá hotový main, near ide len na overenie Bet365
-        found_main, near = find_split(events, config.TOTAL_STAKE, config.MIN_PROFIT,
+        found_main, near = find_split(events, budget, config.MIN_PROFIT,
                                       config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
                                       config.MAX_ODDS_AGE_MIN * 60 or None, config.STAKE_ROUND,
                                       config.MY_BOOKS or None, engine=engine)
@@ -3223,7 +3235,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 except Exception:  # noqa: BLE001
                     log.exception("Tipsport near zlyhal")
         if surebets:                           # stávkovky z BOOKMAKERS (aj pri --once): čerstvý stav priamo z adaptéra
-            surebets = _verify_ingest(surebets, lambda: compute(), refresh_proofs)
+            surebets = _verify_ingest(surebets, lambda: compute(), refresh_proofs, outcomes)
         _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
         store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
         ops.provisional[:] = [sb for sb in ops.provisional if publishable(sb)]
@@ -3231,7 +3243,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if engine is not None:
         engine.sweep()                         # zápasy, ktoré tento sken nepoužil, z pamäte von
     surebets = [sb for sb in surebets if publishable(sb)]
-    decided(live, surebets, ops.provisional)
+    decided(live, surebets, ops.provisional, outcomes=(outcomes if not live else None))
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -3373,7 +3385,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                              best.profit_pct, best.event.home, best.event.away, ", ".join(stale))
                 continue
         notes = verify_note + b365_note + b365_web
-        alts = _extras_data(best, live)
+        alts = _extras_data(best, live, budget)
         if not publishable(best):
             active_ekeys.discard(ekey)
             continue
@@ -3443,13 +3455,13 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         log.exception("Zatváranie odoslaných tipov zlyhalo")
     if not live and config.CRYPTO_BOOKS:
         try:
-            new += _crypto_scan(events, notifier, sent, first_seen)
+            new += _crypto_scan(events, notifier, sent, first_seen, budget)
         except Exception:  # noqa: BLE001 – krypto doplnok nesmie zastaviť hlavný sken
             log.exception("Krypto sken zlyhal")
     if market_events is not None:
         try:
             from . import regional
-            new += regional.scan(market_events, notifier, sent, _sent_lock, publication_guard=_publication_guard)
+            new += regional.scan(market_events, notifier, sent, _sent_lock, publication_guard=_publication_guard, budget=budget)
         except Exception:  # noqa: BLE001 – trhy nesmú zastaviť hlavný sken
             log.exception("Sken regionálnych trhov zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
@@ -3529,7 +3541,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "ambiguous_counts": {k: v for k, v in invalid_counts.items() if k.startswith("ambiguous")},
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
                          "max_profit": None,          # bez stropu (inf nie je platné JSON)
-                         "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,
+                         "total_stake": budget, "currency": config.CURRENCY,
                          "live_max_age": config.LIVE_MAX_AGE_SEC},
             # pre kontrolu v paneli: čo scanner naozaj používa a aké čerstvé má kurzy jednotlivých stávkoviek
             "effective": {"silent_books": config.SILENT_BOOKS, "my_books": config.MY_BOOKS,

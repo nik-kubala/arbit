@@ -89,6 +89,14 @@ def test_actionable_api_matrix():
     assert v["actionable"] is True and v["allocation"] is not None, v
     assert [l["stake"] for l in v["legs"]] == [50.0, 50.0], v["legs"]
     assert all(l.get("quote_age_sec") == 0.0 for l in v["legs"]), v["legs"]
+    from .revalidator import _opp_fingerprint
+    inflight = dict(rv, fingerprint=_opp_fingerprint(row))
+    lane = _lane_with(clock, dict(row), inflight)
+    lane.search.params = {"stake": 50.0}
+    for budget in (100.0, 50.0):  # pred prvým tickom a po ňom, pred novým výsledkom
+        lane.opps[row["key"]]["budget"] = budget
+        changed = lane.view(True)[0]
+        assert not changed["actionable"] and changed["allocation"] is None
     # subsequent price change in row -> inherited proof false
     row2 = _row(clock, price_b=2.60)
     v2 = _lane_with(clock, row2, rv).view(True)[0]

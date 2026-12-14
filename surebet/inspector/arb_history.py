@@ -109,6 +109,13 @@ def _fingerprint(rec: dict) -> str:
                "alloc": rec.get("allocation")}
     if rec.get("settlement") is not None or rec.get("settlement_status") is not None:
         payload["settlement"] = [rec.get("settlement"), rec.get("settlement_status")]
+    rv = rec.get("revalidation")
+    if isinstance(rv, dict) and rv.get("post_refresh_legs"):
+        payload["verdict"] = [rv.get("status"), rv.get("cause")]
+        payload["post_refresh"] = sorted(
+            ([str(l.get(f) or "") for f in _LEG_FIELDS] + [l.get("price"), l.get("updated"), l.get("status")]
+             for l in rv["post_refresh_legs"] if isinstance(l, dict)),
+            key=lambda x: json.dumps(x, default=str))
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
@@ -136,8 +143,17 @@ END_KINDS = ("expired", "ended", "rejected")
 _SCAN_ABSENT_REASON = ("kombinácia už nie je v aktuálnom skene; "
                        "bez priameho merania zisku/ceny príčina nie je známa")
 SCAN_ABSENT_CAUSE = "scan_combination_absent"
-_END_EXPIRED = {"identity_expired", "quote_stale", "native_stale", "started", "quote_expired", "over_age"}
-_END_ENDED = {"native_unavailable"}
+# R10 (prod #4354-57): presné Scanner outcome príčiny po refreshi. Producer
+# (scanner_arb_history) ich píše priamo ako end_cause; archív ich mapuje na
+# kind rovnako ako Inspector cesty — stale → expired, ostatné → ended.
+PRICE_MOVED_CAUSE = "price_moved_unprofitable"
+REVALIDATION_STALE_CAUSE = "revalidation_stale"
+REVALIDATION_TIMEOUT_CAUSE = "revalidation_timeout"
+_SCANNER_ABSENT_REASON = ("Scanner už kombináciu v tomto skene nenašiel; "
+                          "bez priameho merania ceny/zisku príčina nie je známa.")
+_END_EXPIRED = {"identity_expired", "quote_stale", "native_stale", "started", "quote_expired", "over_age",
+                REVALIDATION_STALE_CAUSE}
+_END_ENDED = {"native_unavailable", PRICE_MOVED_CAUSE, REVALIDATION_TIMEOUT_CAUSE, SCAN_ABSENT_CAUSE}
 
 
 def _interrupted_rec(rec: dict, last, reason: str) -> dict:
@@ -158,9 +174,10 @@ def _canon_read(state, rec: dict) -> dict:
     return rec
 
 def _scan_absent(ec, reason, kind) -> bool:
-    """Presný R8 znak (pozorovaný fakt neprítomnosti v skene): stĺpcový dôvod 'unknown'
-    + kind 'ended' + presný fallback TEXT. Inak False — nikdy hádanie z textu."""
-    return ec == "unknown" and kind == "ended" and reason == _SCAN_ABSENT_REASON
+    """Presný R8/R10 znak (pozorovaný fakt neprítomnosti v skene): stĺpcový dôvod 'unknown'
+    + kind 'ended' + presný fallback TEXT (Inspector alebo Scanner znenie). Inak False —
+    nikdy hádanie z textu."""
+    return ec == "unknown" and kind == "ended" and reason in (_SCAN_ABSENT_REASON, _SCANNER_ABSENT_REASON)
 
 
 def _read_cause(ec, reason, kind):
@@ -464,6 +481,13 @@ def _list_summary(rec: dict) -> dict:
            "settlement": rec.get("settlement") or "unknown"}
     if rec.get("identity_verified") is not None:
         out["identity_verified"] = bool(rec.get("identity_verified"))
+    # R10: Scanner revalidation outcome v summary (compact cesty bez blobu).
+    # Staré summary bez tohto poľa ostávajú platné; čitateľ vidí len skutočne uložený verdikt.
+    rv = rec.get("revalidation")
+    if isinstance(rv, dict) and rv.get("status") is not None:
+        out["revalidation"] = {"status": rv.get("status"), "cause": rv.get("cause"),
+                               "completed_at": rv.get("completed_at"),
+                               "post_refresh_legs": rv.get("post_refresh_legs")}
     return out
 
 

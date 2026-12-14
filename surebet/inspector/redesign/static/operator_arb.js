@@ -210,7 +210,7 @@ export function mountOperatorArb(root, opts = {}) {
   const statusKv = h("dl", { class: "kv" });
   const minProfitInput = h("input", { class: "input", type: "number", step: "0.1", min: "0",
     "aria-label": "Minimálny zisk (%) pre spustenie hľadania", placeholder: "min. zisk %" });
-  const stakeInput = h("input", { class: "input", type: "number", step: "1", min: "0",
+  const stakeInput = h("input", { class: "input", type: "number", step: "1", min: "1",
     "aria-label": "Celkový vklad (€) pre spustenie hľadania", placeholder: "vklad €" });
 
   const loadBtn = btn("Načítať stav", { icon: "refresh", onClick: () => act("load") });
@@ -560,8 +560,8 @@ export function mountOperatorArb(root, opts = {}) {
           setMsg("Skontrolujte min. zisk a vklad – musia byť čísla.", "bad");
           return;
         }
-        if (!st.empty && !(st.value > 0 && st.value <= 1e6)) {
-          setMsg("Vklad musí byť väčší než 0 a najviac 1 000 000 €.", "bad");
+        if (!st.empty && !(st.value >= 1 && st.value <= 1e6)) {
+          setMsg("Vklad musí byť aspoň 1 € a najviac 1 000 000 €.", "bad");
           return;
         }
         if (!mp.empty) body.min_profit = mp.value;

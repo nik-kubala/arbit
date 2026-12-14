@@ -89,7 +89,7 @@ class RevalidationRecord:
 
 
 def _opp_fingerprint(opp_rec: dict[str, Any]) -> str:
-    parts = [str(opp_rec.get("key") or "")]
+    parts = [str(opp_rec.get("key") or ""), str(opp_rec.get("budget", opp_rec.get("stake")))]
     for leg in opp_rec.get("legs") or ():
         parts.append(
             f"{leg.get('bookmaker')}:{leg.get('fixture')}:{leg.get('market_id')}:"
@@ -822,7 +822,7 @@ class ArbRevalidator:
             allocation: dict[str, Any] | None = None
             estimate_only = False
             if failure_reason is None and len(refreshed_prices) == len(legs) and len(refreshed_prices) >= 2:
-                allocation = self._publish_allocation(leg_statuses, opp_rec.get("stake"), opp_rec=opp_rec)
+                allocation = self._publish_allocation(leg_statuses, opp_rec.get("budget", opp_rec.get("stake")), opp_rec=opp_rec)
                 if allocation is not None:
                     confirmed_profit = round(float(allocation.get("profit_pct")), 3)
                 else:

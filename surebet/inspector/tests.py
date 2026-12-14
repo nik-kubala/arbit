@@ -570,6 +570,53 @@ def test_persistent_restart() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_journal_before_snapshot() -> None:
+    now = [time.time()]
+    dev = DevSource()
+    pump(dev, [Demo(port=0, events=20)], now=now[0])
+    hub, ep = _hub(lambda: now[0], dev, families={A: A, B: B})
+    hub.poll(ep)
+    arb = ArbSearch(hub, clock=lambda: now[0])
+    def drain():
+        now[0] += 20.624
+    arb._im_drain_pending = drain
+    arb.run_once()
+    assert arb.lanes["A"].last_input["at"] == now[0]
+
+
+def test_owner_stake_restart() -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+    import os
+    import json
+    dev = DevSource()
+    pump(dev, [Demo(port=0, events=20)], now=time.time())
+    hub, ep = _hub(time.time, dev, families={A: A, B: B})
+    hub.poll(ep)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'stake.json'
+        path.write_text('{"total_stake":50}')
+        with patch.dict(os.environ, SUREBET_OWNER_STAKE_FILE=str(path)):
+            first = ArbSearch(hub)
+            assert first.start(stake=65)[0]
+            first.stop()
+            assert json.loads(path.read_text()) == {'total_stake': 65}
+            second = ArbSearch(hub)
+            assert second.start()[0]
+            try:
+                assert second.state()['params']['stake'] == second.revalidator._total_stake == 65
+                assert second._input().phases[False].options['total_stake'] == 65
+            finally:
+                second.stop()
+            path.write_text('{"total_stake":false}')
+            third = ArbSearch(hub)
+            assert not third.start()[0]
+            assert not third.start(stake=0.01)[0]
+            assert third.start(stake=50)[0]
+            third.stop()
+            assert json.loads(path.read_text()) == {'total_stake': 50}
+
+
 def test_arbitrage() -> None:
     # dve technické identity tej istej rodiny nie sú dve nezávislé stávkovky
     dev = DevSource()
@@ -1626,6 +1673,8 @@ def run() -> None:
         test_history_queue_cap_with_flush_in_flight()
         test_lane_isolation()
         test_persistent_restart()
+        test_owner_stake_restart()
+        test_journal_before_snapshot()
         test_arbitrage()
         test_diagnostic_arbitrage()
         from .tests_confidence import run as run_confidence
@@ -1657,7 +1706,9 @@ def run() -> None:
         from .tests_arbview import run as run_arbview
         run_arbview()                   # karta Arbitráž: LIVE bez Overiť, alokácia, história
         from .tests_telegram_alerts import run as run_telegram_alerts
-        run_telegram_alerts()           # R7: Telegram len pre overené PREMATCH (mock HTTP)
+        run_telegram_alerts()
+        from .tests_telegram_roi_jump import run as run_telegram_jump
+        run_telegram_jump()
         from .tests_arb_feedback import run as run_arb_feedback
         run_arb_feedback()               # owner feedback: append audit, rules/match dimenzie, striktný POST/GET
         from .tests_end_reasons import run as run_end_reasons

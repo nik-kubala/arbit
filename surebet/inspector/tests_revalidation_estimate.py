@@ -16,8 +16,8 @@ def _opp_est(now, *, settlement="unverified", klass="confirmed", refreshed=2.30)
     o = _opp(now, profit=3.0)
     o["settlement"] = settlement
     o["klass"] = klass
-    o["legs"][0]["price"] = refreshed
-    o["legs"][1]["price"] = refreshed
+    for leg in o["legs"]:
+        leg.update(price=refreshed, updated=now - 1)
     return o
 
 
