@@ -77,8 +77,8 @@ Klient pozná PREMATCH hlavičky `matchId/tmstmp`, nie potvrdenie ceny. Skúšan
 ### B01 · Ručná kontrola a BetTracker — HOTOVO R7, prihlásené relácie OVERIŤ
 Izolovaný trvalý profil Google Chrome, HUD a prenos do formulára bez zápisu prešli lokálne. Na verejných stránkach Stake a Tipsport dokument HTTP 200, ale následné požiadavky 403. Bez obchádzania; prístup v účte musí overiť vlastník podporovaným spôsobom. Pre MonacoBet chýba doložená trasa a identita tiketu; len ručné hľadanie. `R7/mac-tests.json`.
 
-### N01 · Telegram PREMATCH — AKTÍVNE R9, doručenie OVERIŤ
-Vlastník aktivoval Telegram. R9 rozlišuje overenú príležitosť a ručnú kontrolu pravidiel alebo zápasu. Deduplikuje 60 minút. LIVE a výpadky neposiela. Prvé prirodzené doručenie overiť bez skúšobného spamu. `r9-1214-1240/alerts2-gate.json`.
+### N01 · Telegram PREMATCH — AKTÍVNE R10, doručenie OVERIŤ
+Vlastník aktivoval Telegram. R9 rozlišuje overenú príležitosť a ručnú kontrolu pravidiel alebo zápasu. Deduplikuje 60 minút; výnimka len pre nové potvrdenie všetkých nôh a plne overený rast aspoň o 3 percentuálne body od poslednej úspešnej správy. LIVE a výpadky neposiela. Prvé prirodzené doručenie overiť bez skúšobného spamu. `r9-1214-1240/alerts2-gate.json`.
 
 ### B02 · Dva profily a lokálna proxy — HOTOVO R9, súkromné nastavenie vlastníkom
 Dve okná s HUD a studený štart Chrome overené s lokálnou autentifikačnou proxy bez finančných zápisov. Po nastavení súkromného `proxy.json` vypnúť FoxyProxy. Platí obmedzenie B01. `r9-1214-1240/proxy6-gate.json`.
@@ -88,3 +88,11 @@ Ani pre jednu z 316 epizód nie je preukázaná úplná zhoda pravidiel. Doloži
 
 ### TP02 · Tipos · Stav po vypnutí — OVERIŤ
 Priorita revalidácie nasadená. Po `stop()` môže adaptér v pamäti hlásiť ACCESS-STOP namiesto STOPPED. Nezapisuje zákaz na disk. Pred použitím stavu po ukončení pracovníkov oddeliť príznak zatvárania. `r9-1214-1240/tipos-reval.md`.
+
+## R10 · 14. 12. 2026 · kontrola po nasadení
+
+- **Niké a Stake — overiť pri ďalšom prirodzenom výpadku.** Gateway skracuje čakanie plánu za radom uploadov. Nezvyšovať lehoty platnosti plánu. Párovať BrokenPipe, odvolanie generácie, prvý nový export a nuly v Scanneri. Niké čaká na potvrdenie konkrétneho detailu po prijatí bránou. Neúplný priechod nesmie hromadne vymazať udalosti. Úplná absencia pozastaví export, ďalšie overenie nesmie predĺžiť čas starej ceny. Kontrola pôvodného Saratova po nasadení nebola možná.
+- **SYNOTtip — otvorené.** 167 núl nastalo po dvoch skutočných päťminútových pauzách. Oprava F2 pri zmene typov hier nie je opravou latencie. Pri ďalšej brzde uložiť dôvod, p95 a skladbu stránok. Pri futbale merať objem a trvanie po stranách; nezmeniť ochranu ani nepoužiť umelé potvrdenia.
+- **Tipos — C4.** Spoločný dopyt iba pred odoslaním, dôkaz musí sedieť pre každý výber. Na inom basketbalovom zápase prešli štyri súbežné overenia polčasu a štvrtiny. Sledovať obsadenosť a dôvody odmietnutia, nie rozširovať pravidlá vyhodnotenia.
+- **Scanner — nové epizódy.** `revalidation.post_refresh_legs` je posledné meranie s časom, nie záruka trvania ceny. Neziskovosť uzavrie epizódu až po úplnom prepočte. Timeout a starý dôkaz ponechajú kandidáta čakajúceho, kým nezmizne. `scan_combination_absent` bez dôkazu o konkrétnej príčine. Staré karty sa nemenia.
+- **Inspector — otvorené.** Údržba je pred odberom vstupu. Prvý studený prepočet po reštarte dosiahol 16,575 s do kontroly, z toho výpočet 12,031 s. Sledovať pomalé `Arb seq=` v journale; v ďalšom kole rozdeliť výpočet a export od GC. Z historickej dvojice časov 16:41 sa nedajú spätne určiť jednotlivé podiely.
