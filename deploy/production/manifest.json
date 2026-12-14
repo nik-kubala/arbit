@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:31:53+01:00",
+  "generated_at": "2026-12-14T03:22:16+01:00",
   "host": "proxmox2",
   "branch": "release/proxmox2-r6-20261214",
   "ownership": {
@@ -103,19 +103,21 @@
         "surebet/web.py"
       ],
       "overrides": {
+        "surebet/incremental.py": "6471cb186bcfe2d3192bb6d77aeaebe765734cce",
         "surebet/ingestion/bridge.py": "8c5035cf2f3dc804fc7c63e080d07be0006a6554",
         "surebet/ingestion/contract.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
         "surebet/ingestion/deeplink.py": "ff98cbcedc514d3cf3de164defaea8af46bad85e",
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
-        "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7"
+        "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
+        "surebet/models.py": "6471cb186bcfe2d3192bb6d77aeaebe765734cce"
       },
       "sha256": "e30f0a812814a9f7ea9f3958e87a74ea16430137548eb3c668d96394ca5970a0"
     },
     {
       "component": "Inspector Classic + Redesign, API a BetTracker (ručná evidencia)",
       "unit": "surebet-server-inspector",
-      "deployed_rev": "c1e8cd540330cf30c10725446489bbc44d3ba418",
-      "runtime_path": "/opt/surebet-server/releases/r6-1214-c1e8cd540330-inspector",
+      "deployed_rev": "0d0eef79d392a64abbb19878369b6416e3a8021a",
+      "runtime_path": "/opt/surebet-server/releases/r6-1214-0d0eef79d392-inspector",
       "interpreter": "/opt/surebet-server/releases/cf8aed4e02483979dd0161990050a87bc5f8b88c/venv/bin/python",
       "source_paths": [
         "surebet/__init__.py",
@@ -303,10 +305,9 @@
       "overrides": {
         "surebet/arbitrage.py": "747f4401ac0ea60e0744995c852935dc36168dce",
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
-        "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f",
-        "surebet/models.py": "9a023843b55004851f82ac709534d153ce1dc5e4"
+        "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f"
       },
-      "sha256": "1c3cee367d279f12b160656df0c4951115d880f598e3a0a7519c088081d844ee"
+      "sha256": "96ea677685c3e3277b160268df1a51c764c43f123387cf909664957f2e319392"
     },
     {
       "component": "gateway + ingestion (Niké, SYNOTtip, Stake, Tipsport PREMATCH cez CDP)",

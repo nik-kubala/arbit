@@ -4,7 +4,11 @@
 
 `manifest.json` zachytáva zdrojové súbory podľa služby. `deployed_rev` pomenúva posledný nasadený balík, nie spoločný Git základ. `systemd/` a `effective.tsv` sú historické. Nepoužívať ich na obnovu bežiacich služieb.
 
-R6 mení iba čítače Scanner a Inspector. Diagnostika veku kurzov bez tvorby `Quote` patrí iba Scanneru. Inspector má preto v `overrides` aj skoršiu verziu `surebet/models.py`. Vektorový prenos R5, producenti a prahy GC ostávajú bez zmeny.
+R6 mení iba čítače Scanner a Inspector. Vektorový prenos R5, producenti a prahy GC ostávajú bez zmeny.
+
+R6G (`0d0eef79d392`) mení len Inspector. Pri novom potvrdení úplnej ponuky používa rovnaké nemenné riadky cien a nové časy po jednotlivých trhoch. Skupina sleduje iba rôzne časové hranice. `models.py`, `ingestion/bridge.py` a `incremental.py` tvoria v jednom procese nedeliteľnú trojicu; Scanner má vlastné verzie v `overrides`. Nespúšťaj Scanner z adresára Inspectora: jeho neaktívny `main.py` nevie prepísať nemenné kurzy pri revalidácii.
+
+Návrat R6G: `/opt/surebet-server/backups/r6-1214-0d0eef79d392/rollback.py --check`, potom rovnaký skript s argumentom `inspector`. Pred návratom R6D over príjem všetkých zdrojov a beh vyhľadávania. Tieto kroky nemenia register ani Review Queue.
 
 R6D (`c1e8cd540330`) mení len Inspector. Pri čítaní JSON a NDJSON nahrádza riadky `market_confirmed` v súkromnej hlavičke postupne nemennými trojicami. Vektor, vstupy zdieľané s volajúcim a `OddsStore` sa nemenia. Scanner má v `overrides` aj predchádzajúce `contract.py` a `wire.py`. Pri návrate začni `/opt/surebet-server/backups/r6-1214-c1e8cd540330/rollback.py --check`, potom rovnaký skript s argumentom `inspector`. Pred ďalším krokom over príjem všetkých zdrojov a beh vyhľadávania.
 
