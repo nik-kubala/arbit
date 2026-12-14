@@ -166,6 +166,10 @@ def test_previous_episode_quote_needs_new_proof():
         result = rev.revalidate_sync(opp, now=clock.t, force=False)
         assert [req.bookmaker for req in hub.refresh_calls] == ["BookA"], result
         assert result["status"] == "invalidated" and "stale_after_refresh" in result["reason"]
+        hub.refresh_calls.clear()
+        opp.update(identity_verified=False, identity_provisional=True, klass='provisional', key='diagnostic')
+        result = rev.revalidate_sync(opp, now=clock.t, force=False)
+        assert [req.bookmaker for req in hub.refresh_calls] == ['BookA'], result
     finally:
         rev.close()
 
@@ -461,6 +465,277 @@ def test_failed_pool_submit_preserves_concurrent_manual_record():
     stats = rev.stats()
     assert stats["triggered"] == 2 and stats["by_status"]["confirmed"] == 1, stats
     rev.close(wait=False)
+def test_timings_sync_roundtrip_total_and_no_refresh_leg():
+    """Sync: two refreshed legs run SEQUENTIALLY, so record collector_roundtrip_ms =
+    SUM of leg roundtrips (1 s + 2 s), queue_wait=0. Per-leg queue_wait_ms carries the
+    prior sequential wait (leg B waited 1 s behind leg A). refresh_elapsed_ms keeps the
+    collector/coordinator-reported value distinct from Inspector wall time."""
+    mono = [0.0]
+    clock = _Clock()
+    now = clock.t
+    hub = FakeHub(clock)
+    hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+        "f1", [_market("m1", "s1", 2.20, now - 20, confirmed_at=now - 20)], now)
+    hub.fixtures[("BookB", "prematch", "f2")] = _fx(
+        "f2", [_market("m2", "s2", 2.20, now - 20, confirmed_at=now - 20)], now)
+    delays = {"BookA": 1.0, "BookB": 2.0}
+
+    def slower(req):
+        clock.t = clock.t + delays[req.bookmaker]
+        mono[0] += delays[req.bookmaker]
+        t = clock.t
+        key = (req.bookmaker, "prematch", req.fixture_id)
+        m = hub.fixtures[key].markets[0]
+        hub.fixtures[key] = _fx(req.fixture_id,
+                                [_market(m.id, m.selections[0].id, 2.20, t, confirmed_at=t)], t)
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                         req.fixture_id, refresh_mod.STATUS_REFRESHED,
+                                         elapsed_ms=2500, matched_requested_markets=True,
+                                         matched_requested_selections=True)
+    hub.on_refresh = slower
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False,
+                         monotonic=lambda: mono[0])
+    res = rev.revalidate_sync(_opp(now), None, now=now, force=True)
+    assert res["status"] == "confirmed", res
+    tm = res["timings"]
+    assert tm["queue_wait_ms"] == 0.0, tm
+    assert tm["collector_roundtrip_ms"] == 3000.0, tm
+    assert tm["total_ms"] == 3000.0, tm
+    leg_a, leg_b = res["legs"]
+    assert leg_a["bookmaker"] == "BookA", leg_a
+    assert leg_a["queue_wait_ms"] == 0.0, leg_a
+    assert leg_a["collector_roundtrip_ms"] == 1000.0, leg_a
+    assert leg_a["refresh_elapsed_ms"] == 2500, leg_a
+    assert leg_a["deduplicated"] is False, leg_a
+    assert leg_a["total_ms"] == 1000.0, leg_a
+    assert leg_b["queue_wait_ms"] == 1000.0, leg_b
+    assert leg_b["collector_roundtrip_ms"] == 2000.0, leg_b
+    assert leg_b["total_ms"] == 3000.0, leg_b
+    rev.close(wait=False)
+
+
+def test_timings_async_pool_queue_wait():
+    """Async: single-worker pool busy with opp1; opp2 requested at mono 3 but only picked
+    up at mono 8 -> record queue_wait 5000 ms on top of its own sequential roundtrips
+    (2 x 1 s). Per-leg queue_wait adds the pool wait to each leg's sequential wait, so
+    leg totals (6000/7000) include both."""
+    mono = [0.0]
+    clock = _Clock()
+    now = clock.t
+    hub = _setup(clock)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def handler(req):
+        if req.candidate_id == "opp1" and not entered.is_set():
+            entered.set()
+            assert gate.wait(timeout=10), "opp1 gate never released"
+        if req.candidate_id == "opp2":
+            mono[0] += 1.0
+            clock.t = clock.t + 1.0
+        t = clock.t
+        key = (req.bookmaker, "prematch", req.fixture_id)
+        m = hub.fixtures[key].markets[0]
+        hub.fixtures[key] = _fx(req.fixture_id,
+                                [_market(m.id, m.selections[0].id, 2.20, t, confirmed_at=t)], t)
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                         req.fixture_id, refresh_mod.STATUS_REFRESHED,
+                                         elapsed_ms=900, matched_requested_markets=True,
+                                         matched_requested_selections=True)
+    hub.on_refresh = handler
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=True, max_workers=1,
+                         monotonic=lambda: mono[0])
+    rev.trigger(_opp(now), None, now=now, force=True)
+    assert entered.wait(timeout=5), "opp1 never entered hub"
+    mono[0] = 3.0
+    rev.trigger(dict(_opp(now), key="opp2"), None, now=now, force=True)
+    mono[0] = 8.0
+    gate.set()
+    st = {}
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        st = rev.state_for("opp2")
+        if st["status"] in ("confirmed", "invalidated"):
+            break
+        time.sleep(0.02)
+    assert st["status"] == "confirmed", st
+    tm = st["timings"]
+    assert tm["queue_wait_ms"] == 5000.0, tm
+    assert tm["collector_roundtrip_ms"] == 2000.0, tm
+    assert tm["total_ms"] == 7000.0, tm
+    legs = {l["bookmaker"]: l for l in st["legs"]}
+    assert legs["BookA"]["queue_wait_ms"] == 5000.0, legs["BookA"]
+    assert legs["BookA"]["collector_roundtrip_ms"] == 1000.0, legs["BookA"]
+    assert legs["BookA"]["refresh_elapsed_ms"] == 900, legs["BookA"]
+    assert legs["BookA"]["total_ms"] == 6000.0, legs["BookA"]
+    assert legs["BookB"]["queue_wait_ms"] == 6000.0, legs["BookB"]
+    assert legs["BookB"]["total_ms"] == 7000.0, legs["BookB"]
+    rev.close(wait=False)
+
+
+def test_timings_dedup_follower_leg():
+    """Deduped follower: Inspector time waiting on the leader counts as queue_wait, NOT
+    collector roundtrip (upstream counted once, on the leader). refresh_elapsed_ms keeps
+    the leader's collector-reported 1234 ms; deduplicated=True marks the share."""
+    mono = [0.0]
+    clock = _Clock()
+    now = clock.t
+    hub = FakeHub(clock)
+    hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+        "f1", [_market("m1", "s1", 2.20, now, confirmed_at=now)], now)
+    hub.fixtures[("BookB", "prematch", "f2")] = _fx(
+        "f2", [_market("m2", "s2", 2.20, now, confirmed_at=now)], now)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def handler(req):
+        if req.bookmaker == "BookA" and not entered.is_set():
+            entered.set()
+            assert gate.wait(timeout=10), "leader gate never released"
+        t = clock.t
+        key = (req.bookmaker, "prematch", req.fixture_id)
+        m = hub.fixtures[key].markets[0]
+        hub.fixtures[key] = _fx(req.fixture_id,
+                                [_market(m.id, m.selections[0].id, 2.20, t, confirmed_at=t)], t)
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                         req.fixture_id, refresh_mod.STATUS_REFRESHED,
+                                         elapsed_ms=1234, matched_requested_markets=True,
+                                         matched_requested_selections=True)
+    hub.on_refresh = handler
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False,
+                         monotonic=lambda: mono[0])
+    results = {}
+
+    def run(name, opp):
+        try:
+            results[name] = rev.revalidate_sync(opp, None, now=now, force=True)
+        except BaseException as e:  # noqa: BLE001
+            results[name + "_err"] = e
+    th1 = threading.Thread(target=run, args=("one", _opp(now)))
+    th1.start()
+    assert entered.wait(timeout=5), "leader never entered hub"
+    th2 = threading.Thread(target=run, args=("two", dict(_opp(now), key="opp2")))
+    th2.start()
+    deadline = time.monotonic() + 5.0
+    with rev._lock:
+        while rev._stats["deduped_leg"] < 1:
+            left = deadline - time.monotonic()
+            assert left > 0, "follower never joined leader"
+            rev._lock.wait(timeout=min(0.05, left))
+    mono[0] = 4.0
+    gate.set()
+    th1.join(timeout=10)
+    th2.join(timeout=10)
+    assert not th1.is_alive() and not th2.is_alive(), results
+    assert "one_err" not in results and "two_err" not in results, results
+    assert results["one"]["status"] == "confirmed", results["one"]
+    assert results["two"]["status"] == "confirmed", results["two"]
+    leg_a1 = next(l for l in results["one"]["legs"] if l["bookmaker"] == "BookA")
+    assert leg_a1["queue_wait_ms"] == 0.0, leg_a1
+    assert leg_a1["collector_roundtrip_ms"] == 4000.0, leg_a1
+    assert leg_a1["refresh_elapsed_ms"] == 1234, leg_a1
+    leg_a2 = next(l for l in results["two"]["legs"] if l["bookmaker"] == "BookA")
+    assert leg_a2["deduplicated"] is True, leg_a2
+    assert leg_a2["queue_wait_ms"] == 4000.0, leg_a2
+    assert leg_a2["collector_roundtrip_ms"] is None, leg_a2
+    assert leg_a2["refresh_elapsed_ms"] == 1234, leg_a2
+    assert results["two"]["timings"]["queue_wait_ms"] == 0.0, results["two"]["timings"]
+    assert results["two"]["timings"]["total_ms"] == 4000.0, results["two"]["timings"]
+    rev.close(wait=False)
+
+
+def test_timings_timeout_leg_records_roundtrip():
+    """Timeout leg: hub-synthesized timeout carries elapsed_ms=0, but the Inspector-measured
+    sequential roundtrip (10 s monotonic) and record sum/total must still be recorded."""
+    mono = [0.0]
+    clock = _Clock()
+    now = clock.t
+    hub = FakeHub(clock)
+    hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+        "f1", [_market("m1", "s1", 2.20, now - 20, confirmed_at=now - 20)], now)
+    hub.fixtures[("BookB", "prematch", "f2")] = _fx(
+        "f2", [_market("m2", "s2", 2.20, now, confirmed_at=now)], now)
+
+    def handler(req):
+        if req.bookmaker == "BookA":
+            mono[0] += 10.0
+            return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                             req.fixture_id, refresh_mod.STATUS_TIMEOUT,
+                                             elapsed_ms=0, error="http_timeout")
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                         req.fixture_id, refresh_mod.STATUS_REFRESHED,
+                                         matched_requested_markets=True,
+                                         matched_requested_selections=True)
+    hub.on_refresh = handler
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False,
+                         monotonic=lambda: mono[0])
+    res = rev.revalidate_sync(_opp(now), None, now=now, force=False)
+    assert res["status"] == "invalidated", res
+    leg_a = next(l for l in res["legs"] if l["bookmaker"] == "BookA")
+    assert leg_a["status"] == "timeout", leg_a
+    assert leg_a["collector_roundtrip_ms"] == 10000.0, leg_a
+    assert leg_a["refresh_elapsed_ms"] == 0, leg_a
+    assert leg_a["total_ms"] == 10000.0, leg_a
+    assert res["timings"]["collector_roundtrip_ms"] == 10000.0, res["timings"]
+    assert res["timings"]["total_ms"] == 10000.0, res["timings"]
+    rev.close(wait=False)
+
+
+def test_timings_missing_ids_have_no_collector_leg():
+    """Early refuse (missing native ids): no collector dispatch anywhere, but queue/total
+    timings still present on record and every leg (collector None per leg, 0.0 sum)."""
+    clock = _Clock()
+    hub = _setup(clock)
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False, monotonic=lambda: 0.0)
+    opp = _opp(clock.t)
+    opp["legs"][0] = {**opp["legs"][0], "selection_id": None}
+    res = rev.revalidate_sync(opp, None, now=clock.t, force=True)
+    assert res["status"] == "invalidated", res
+    assert hub.refresh_calls == [], res
+    assert res["timings"]["queue_wait_ms"] == 0.0, res["timings"]
+    assert res["timings"]["collector_roundtrip_ms"] == 0.0, res["timings"]
+    assert res["timings"]["total_ms"] == 0.0, res["timings"]
+    assert all(l["collector_roundtrip_ms"] is None and l["refresh_elapsed_ms"] is None
+               and l["deduplicated"] is False for l in res["legs"]), res["legs"]
+    rev.close(wait=False)
+
+def test_estimate_high_roi_gates_match_confirmed():
+    """Estimate path (provisional verified, Main's manual-review contract) must run the
+    SAME repriced gates as confirmed: >=20 % requires review enqueue + post-request
+    confirmation. B fresh at start (12 s) but pre-request at completion (age 14) at
+    ~26.9 % estimated profit -> invalidated (never estimated), review queued, with
+    estimated_profit preserved for the manual-review view. Mirrors the confirmed
+    test_post_reprice_high_roi_requires_post_request_confirmation shape."""
+    clock = _Clock()
+    now = clock.t
+    hub = FakeHub(clock)
+    hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+        "f1", [_market("m1", "s1", 3.0, now - 20, confirmed_at=now - 20)], now)
+    hub.fixtures[("BookB", "prematch", "f2")] = _fx(
+        "f2", [_market("m2", "s2", 2.20, now - 12, confirmed_at=now - 12)], now)
+
+    def newer(req):
+        t = now + 2.0
+        clock.t = t
+        if req.fixture_id == "f1":
+            hub.fixtures[("BookA", "prematch", "f1")] = _fx(
+                "f1", [_market("m1", "s1", 3.0, t, confirmed_at=t)], t)
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                         req.fixture_id, refresh_mod.STATUS_REFRESHED,
+                                         matched_requested_markets=True,
+                                         matched_requested_selections=True)
+    hub.on_refresh = newer
+    q = _ReviewQ()
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False, review_queue=q)
+    opp = dict(_opp(now, profit=3.0), settlement="verified", klass="provisional")
+    res = rev.revalidate_sync(opp, None, now=now, force=False)
+    assert res["status"] == "invalidated", res
+    assert "stale_after_refresh" in (res["reason"] or ""), res
+    assert res["estimated_profit"] is not None and res["estimated_profit"] >= 20.0, res
+    assert res["confirmed_profit"] is None, res
+    assert q.submitted, ">=20 % estimate must enqueue high-ROI review like confirmed"
+    rev.close(wait=False)
+
 
 def run() -> None:
     test_missing_native_ids_refused_without_refresh()
@@ -478,6 +753,12 @@ def run() -> None:
     test_post_reprice_mid_tier_keeps_existing_gate()
     test_replaced_leader_survives_old_leader_completion_third_joins()
     test_failed_pool_submit_preserves_concurrent_manual_record()
+    test_timings_sync_roundtrip_total_and_no_refresh_leg()
+    test_timings_async_pool_queue_wait()
+    test_timings_dedup_follower_leg()
+    test_timings_timeout_leg_records_roundtrip()
+    test_timings_missing_ids_have_no_collector_leg()
+    test_estimate_high_roi_gates_match_confirmed()
     print("inspector revalidation tests: OK")
 
 

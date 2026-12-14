@@ -1658,6 +1658,10 @@ def run() -> None:
         run_arbview()                   # karta Arbitráž: LIVE bez Overiť, alokácia, história
         from .tests_telegram_alerts import run as run_telegram_alerts
         run_telegram_alerts()           # R7: Telegram len pre overené PREMATCH (mock HTTP)
+        from .tests_arb_feedback import run as run_arb_feedback
+        run_arb_feedback()               # owner feedback: append audit, rules/match dimenzie, striktný POST/GET
+        from .tests_end_reasons import run as run_end_reasons
+        run_end_reasons()                # R8: scan-absent backfill, read-cause, interrupted reason
         test_catalogue_event_link_authority()
         test_server_access()
         test_redesign_operator_shell()

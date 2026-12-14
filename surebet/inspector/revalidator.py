@@ -56,6 +56,10 @@ class RevalidationRecord:
     generation: int = 0
     run_id: str | None = None
     worker_id: int | None = None
+    timings: dict[str, Any] | None = None
+    requested_mono: float | None = None
+    dispatched_mono: float | None = None
+    dispatched_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +84,7 @@ class RevalidationRecord:
             "worker_id": self.worker_id,
             "legs": list(self.legs),
             "allocation": self.allocation,
+            "timings": self.timings,
         }
 
 
@@ -110,9 +115,11 @@ class ArbRevalidator:
         auto_enabled: bool = True,
         total_stake: float | None = None,
         stake_round: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ):
         self.hub = hub
         self._clock = clock
+        self._monotonic = monotonic
         self.policy = policy if policy is not None else freshness.PrematchFreshnessPolicy()
         self.review_queue = review_queue
         self.cooldown_sec = max(1.0, float(cooldown_sec))
@@ -313,6 +320,7 @@ class ArbRevalidator:
                 run_id=run_id,
                 worker_id=worker_id,
                 legs=list(prev.legs) if prev is not None else [],
+                requested_mono=self._monotonic(),
             )
             self._records[opp_key] = rec
             self._inflight_opps[opp_key] = self._inflight_opps.get(opp_key, 0) + 1
@@ -374,6 +382,7 @@ class ArbRevalidator:
                 run_id=run_id,
                 worker_id=worker_id,
                 legs=list(prev.legs) if prev is not None else [],
+                requested_mono=self._monotonic(),
             )
             self._records[opp_key] = rec
             self._inflight_opps[opp_key] = self._inflight_opps.get(opp_key, 0) + 1
@@ -437,6 +446,18 @@ class ArbRevalidator:
                     self._inflight_legs.pop(key, None)
             ev.set()
 
+
+    def _call_leg_refresh_timed(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest,
+                                started_at: float | None = None) -> tuple[refresh_mod.RefreshResult, float | None, float]:
+        """Timed wrapper: returns (result, collector_roundtrip_ms, leg_wait_ms).
+        Leader: roundtrip = Inspector-measured hub call. Follower (deduplicated):
+        roundtrip=None (upstream counted once on leader), wait = time on leader event."""
+        t0 = self._monotonic()
+        res = self._call_leg_refresh(bookmaker, source, req, started_at=started_at)
+        ms = (self._monotonic() - t0) * 1000.0
+        if res.deduplicated:
+            return res, None, ms
+        return res, ms, 0.0
     def _publish_allocation(self, leg_statuses: list[dict[str, Any]], total_stake: float | None = None,
                             opp_rec: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Allokácia výlučne z novo spočítaného kandidáta (čerstvé ceny z konzumentného store).
@@ -516,6 +537,7 @@ class ArbRevalidator:
             rec.allocation = allocation if status in (STATE_CONFIRMED, STATE_ESTIMATED) else None
             rec.status = status
             rec.reason = reason
+            self._stamp_timings(rec, leg_statuses)
             if status == STATE_CONFIRMED:
                 if fresh_enough:
                     self._stats["fresh_enough"] += 1
@@ -528,6 +550,55 @@ class ArbRevalidator:
         self._emit_transition(rec)
         return result
 
+    def _stamp_timings(self, rec: RevalidationRecord, leg_statuses: list[dict[str, Any]]) -> None:
+        """Record timings from monotonic stamps + per-leg fields (already stamped).
+        queue_wait = pool pickup - request; collector = SUM of leader leg roundtrips
+        (legs dispatch sequentially); total = completion - request. Per-leg queue_wait
+        already includes pool+sequential+dedup wait so legs decompose against total."""
+        now_m = self._monotonic()
+        req_m = rec.requested_mono
+        pool_wait = 0.0
+        if req_m is not None and rec.dispatched_mono is not None:
+            pool_wait = max(0.0, (rec.dispatched_mono - req_m) * 1000.0)
+        collector = 0.0
+        for ls in leg_statuses:
+            v = ls.get("collector_roundtrip_ms")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                collector += float(v)
+        total = None
+        if req_m is not None:
+            total = max(0.0, (now_m - req_m) * 1000.0)
+        rec.timings = {
+            "queue_wait_ms": round(pool_wait, 3) if req_m is not None else None,
+            "collector_roundtrip_ms": round(collector, 3),
+            "total_ms": round(total, 3) if total is not None else None,
+            "requested_at": rec.requested_at,
+            "dispatched_at": rec.dispatched_at,
+            "completed_at": rec.completed_at,
+        }
+
+    def _repriced_roi_gate(self, profit_pct: float, leg_statuses: list[dict[str, Any]],
+                           opp_rec: dict[str, Any], started_at: float, now_done: float,
+                           review_id: str | None) -> tuple[bool, str | None]:
+        """Post-reprice ROI gates shared by confirmed AND estimated paths: >=10 % ->
+        high-profit publish window (15 s); >=20 % -> high-ROI review enqueue AND
+        post-request confirmation (cat >= started_at). Returns (stale, review_id).
+        Fail closed: missing age/cat stamps are stale, never fabricated."""
+        high_roi = self.policy.requires_high_roi_review(profit_pct)
+        if high_roi:
+            extra_anom = self._anom_from_rec({**opp_rec, "profit": profit_pct})
+            review_id = self._enqueue_high_roi_review(opp_rec, extra_anom, now_done) or review_id
+        if profit_pct < self.policy.high_profit_threshold_pct:
+            return False, review_id
+        hp_limit = self.policy.publish_age_limit(profit_pct)
+        for ls in leg_statuses:
+            age = ls.get("quote_age_sec")
+            cat = ls.get("confirmed_at")
+            if (age is None or age > hp_limit
+                    or (high_roi and (cat is None or cat < started_at))):
+                return True, review_id
+        return False, review_id
+
     def _run_job(self, opp_rec: dict[str, Any], sb, started_at: float, force: bool,
                  generation: int | None = None, rec: RevalidationRecord | None = None) -> dict[str, Any]:
         opp_key = str(opp_rec.get("key") or "")
@@ -537,6 +608,16 @@ class ArbRevalidator:
         if rec is None:
             with self._lock:
                 rec = self._records.get(opp_key) or RevalidationRecord(opp_key=opp_key, generation=generation)
+        # Pool pickup: queue_wait = dispatched_mono - requested_mono (Inspector side).
+        _dispatch_mono = self._monotonic()
+        if rec.requested_mono is None:
+            rec.requested_mono = _dispatch_mono
+        if rec.dispatched_mono is None:
+            rec.dispatched_mono = _dispatch_mono
+            rec.dispatched_at = self._clock()
+        _pool_wait_ms = max(0.0, (rec.dispatched_mono - rec.requested_mono) * 1000.0)
+        _seq_t0 = _dispatch_mono
+        _leg_timing: dict[tuple, dict[str, Any]] = {}
 
         def _release_inflight():
             with self._lock:
@@ -563,7 +644,12 @@ class ArbRevalidator:
                                  "status": "invalid_legs" if one_leg else "missing_native_ids",
                                  "price": l.get("price"),
                                  "quote_age_sec": None, "quote_updated_at": l.get("updated"),
-                                 "confirmed_at": None} for l in legs]
+                                 "confirmed_at": None,
+                                 "queue_wait_ms": round(_pool_wait_ms, 3),
+                                 "collector_roundtrip_ms": None,
+                                 "refresh_elapsed_ms": None,
+                                 "deduplicated": False,
+                                 "total_ms": round(_pool_wait_ms, 3)} for l in legs]
                 return self._finish_record(
                     rec, generation, status=STATE_INVALIDATED,
                     reason="invalid_legs:<2" if one_leg
@@ -586,7 +672,7 @@ class ArbRevalidator:
             to_refresh: list[dict[str, Any]] = []
             for leg in legs:
                 needs = global_force or self._needs_leg_revalidation(
-                    leg, started_at, rec.episode_since if opp_rec.get("identity_verified") else None)
+                    leg, started_at, rec.episode_since)
                 mandatory[(str(leg.get("bookmaker") or ""), str(leg.get("source") or ""),
                            str(leg.get("fixture") or ""), leg.get("market_id"), leg.get("selection_id"))] = bool(needs)
                 if needs:
@@ -613,7 +699,16 @@ class ArbRevalidator:
                     force_fresh=True,
                     anomaly_reasons=tuple(anom.reasons) if anom else (),
                 )
-                refresh_results[(bk, src, fid, mid, sid)] = self._call_leg_refresh(bk, src, req, started_at=started_at)
+                _rres, _rt_ms, _wait_ms = self._call_leg_refresh_timed(bk, src, req, started_at=started_at)
+                _leg_timing[(bk, src, fid, mid, sid)] = {
+                    "queue_wait_ms": round(_pool_wait_ms + max(0.0, (_seq_t0 - _dispatch_mono) * 1000.0) + _wait_ms, 3),
+                    "collector_roundtrip_ms": round(_rt_ms, 3) if _rt_ms is not None else None,
+                    "refresh_elapsed_ms": int(getattr(_rres, "elapsed_ms", 0) or 0),
+                    "deduplicated": bool(getattr(_rres, "deduplicated", False)),
+                    "total_ms": round(_pool_wait_ms + max(0.0, (_seq_t0 - _dispatch_mono) * 1000.0) + _wait_ms + (_rt_ms or 0.0), 3),
+                }
+                _seq_t0 = self._monotonic()
+                refresh_results[(bk, src, fid, mid, sid)] = _rres
 
             # 3. Dôkaz z konzumentného store (Hub), nie z ACK: presný zápas/trh/výber,
             # OPEN, cena > 1, dôveryhodné confirmed_at v publish okne; pri povinnej nohe
@@ -634,6 +729,13 @@ class ArbRevalidator:
                 base = {"bookmaker": bk, "source": src, "fixture_id": fid, "market_id": mid,
                         "selection_id": sid, "outcome": leg.get("outcome"),
                         "quote_updated_at": leg.get("updated")}
+                _tm = _leg_timing.get(key)
+                if _tm is None:
+                    _tm = {"queue_wait_ms": round(_pool_wait_ms, 3), "collector_roundtrip_ms": None,
+                           "refresh_elapsed_ms": None, "deduplicated": False,
+                           "total_ms": round(max(0.0, (self._monotonic() - rec.requested_mono) * 1000.0), 3)
+                           if rec.requested_mono is not None else round(_pool_wait_ms, 3)}
+                base = {**base, **_tm}
                 if rres is not None and not rres.ok:
                     # Timeout/chyba nesmie prepísať predchádzajúcu pečiatku dôkazu.
                     # Plná natívna identita (#5), nie iba selection_id (kolízie naprieč bookmakerami).
@@ -744,44 +846,20 @@ class ArbRevalidator:
                 else:
                     # Post-reprice escalation (#3): review enqueue AND the stricter
                     # freshness gate are independent — >=20 % must not skip the
-                    # high-profit age check via elif chaining.
-                    high_roi = self.policy.requires_high_roi_review(confirmed_profit)
-                    if high_roi:
-                        extra_anom = self._anom_from_rec({**opp_rec, "profit": confirmed_profit})
-                        review_id = self._enqueue_high_roi_review(opp_rec, extra_anom, now_done) or review_id
-                    if confirmed_profit >= self.policy.high_profit_threshold_pct:
-                        # #8: non-refreshed legs older than the high-profit window must
-                        # not pass under the normal 30s window. At >=20 % additionally
-                        # require actual post-request confirmation (cat >= started_at,
-                        # same rule as mandatory legs above): a merely fresh-at-start
-                        # quote is not exact confirmation of the repriced candidate.
-                        # Missing stamps fail closed — never fabricate evidence.
-                        hp_limit = self.policy.publish_age_limit(confirmed_profit)
-                        for ls in leg_statuses:
-                            age = ls.get("quote_age_sec")
-                            cat = ls.get("confirmed_at")
-                            if (age is None or age > hp_limit
-                                    or (high_roi and (cat is None or cat < started_at))):
-                                failure_reason = f"{ls.get('bookmaker') or ''}:stale_after_refresh"
-                                allocation = None
-                                break
+                    # high-profit age check via elif chaining. Same gate as estimate.
+                    _stale, review_id = self._repriced_roi_gate(
+                        confirmed_profit, leg_statuses, opp_rec, started_at, now_done, review_id)
+                    if _stale:
+                        failure_reason = f"{legs[0].get('bookmaker') or ''}:stale_after_refresh"
+                        allocation = None
             if failure_reason is None and estimate_only and allocation is not None and estimated_profit is not None:
-                # Rovnaká high-profit čerstvostná brána ako pri garancii: odhad
-                # z repricovaných cien nesmie prejsť starší než povolený limit.
-                high_roi = self.policy.requires_high_roi_review(estimated_profit)
-                if high_roi:
-                    extra_anom = self._anom_from_rec({**opp_rec, "profit": estimated_profit})
-                    review_id = self._enqueue_high_roi_review(opp_rec, extra_anom, now_done) or review_id
-                if estimated_profit >= self.policy.high_profit_threshold_pct:
-                    hp_limit = self.policy.publish_age_limit(estimated_profit)
-                    for ls in leg_statuses:
-                        age = ls.get("quote_age_sec")
-                        cat = ls.get("confirmed_at")
-                        if (age is None or age > hp_limit
-                                or (high_roi and (cat is None or cat < started_at))):
-                            failure_reason = f"{ls.get('bookmaker') or ''}:stale_after_refresh"
-                            allocation = None
-                            break
+                # Rovnaká repriced brána ako pri garancii (provisional estimate aj
+                # unverified settlement): >=10 % okno 15 s, >=20 % review + post-request.
+                _stale, review_id = self._repriced_roi_gate(
+                    estimated_profit, leg_statuses, opp_rec, started_at, now_done, review_id)
+                if _stale:
+                    failure_reason = f"{legs[0].get('bookmaker') or ''}:stale_after_refresh"
+                    allocation = None
             if failure_reason is None and estimate_only and allocation is not None:
                 return self._finish_record(
                     rec, generation, status=STATE_ESTIMATED,

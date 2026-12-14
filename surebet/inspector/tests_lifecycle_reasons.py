@@ -126,13 +126,13 @@ def test_terminal_reason_2669_fixture_removed_is_fixture_not_observed():
     assert kind == "ended" and stored == "ended", (reason, cause, kind, stored)
 
 
-def test_terminal_reason_2652_fallback_is_unknown_not_below_threshold():
+def test_terminal_reason_2652_fallback_is_scan_absent_not_below_threshold():
     # #2652: vsetky kontrolovatelne stavy noh sedia (cena/status/age), ale opportunity
     # nie je v current. Stary fallback tvrdi ROI/priklad bez priameho merania.
     now = 1_000_000.0
     fx = _fx("f1", [_market()], now)
     reason, cause, kind, stored = _run_case(
-        "fallback", fx=fx, now=now, expect_cause="unknown")
+        "fallback", fx=fx, now=now, expect_cause="scan_combination_absent")
     assert "marza pod minimom" not in reason and "pod minimom" not in reason, reason
     assert kind == "ended" and stored == "ended", (reason, cause, kind, stored)
 
@@ -254,25 +254,25 @@ def _family():
     return {"BookA": "BookA", "BookB": "BookB"}
 
 
-def test_terminal_reason_unconfirmed_market_is_unknown_not_expired():
+def test_terminal_reason_unconfirmed_market_has_no_confirmation_not_expired():
     # Explicitne neovereny trh (confirmed_at=None + confirmed_by_fixture=False):
     # stary kod by spadol alebo vydal expiracny dovod. Dokaz o expiracii neexistuje.
     now = 1_000_000.0
     fx = _fx("f1", [_market(confirmed_at=None, extra={"confirmed_by_fixture": False})], now - 10_000)
     reason, cause, kind, stored = _run_case(
-        "unconfirmed", fx=fx, now=now, expect_cause="unknown")
+        "unconfirmed", fx=fx, now=now, expect_cause="confirmation_time_unavailable")
     assert "expiroval" not in reason, reason
     assert kind == "ended" and stored == "ended", (reason, cause, kind, stored)
 
 
-def test_terminal_reason_missing_confirmed_at_is_unknown_not_expired():
+def test_terminal_reason_missing_confirmed_at_has_no_confirmation_not_expired():
     now = 1_000_000.0
     fx = _fx("f1", [_market(confirmed_at=None)], now - 10_000)
     fx = SimpleNamespace(**{**fx.__dict__}) if False else fx
     # Fixture bez finite confirmed_at: nesmieme tvrdit expiraciu.
     bad = _fx("f1", [_market(confirmed_at=None)], float("nan"))
     reason, cause, kind, stored = _run_case(
-        "missing-confirmed", fx=bad, now=now, expect_cause="unknown")
+        "missing-confirmed", fx=bad, now=now, expect_cause="confirmation_time_unavailable")
     assert "expiroval" not in reason, reason
     assert kind == "ended" and stored == "ended", (reason, cause, kind, stored)
 
@@ -411,11 +411,11 @@ def run() -> None:
     test_native_unavailable_maps_to_ended_not_rejected()
     test_terminal_reason_2669_stream_gone_is_stream_unavailable()
     test_terminal_reason_2669_fixture_removed_is_fixture_not_observed()
-    test_terminal_reason_2652_fallback_is_unknown_not_below_threshold()
+    test_terminal_reason_2652_fallback_is_scan_absent_not_below_threshold()
     test_terminal_reason_price_change_is_genuinely_observed()
     test_revalidate_same_fixture_price_change_2645()
-    test_terminal_reason_unconfirmed_market_is_unknown_not_expired()
-    test_terminal_reason_missing_confirmed_at_is_unknown_not_expired()
+    test_terminal_reason_unconfirmed_market_has_no_confirmation_not_expired()
+    test_terminal_reason_missing_confirmed_at_has_no_confirmation_not_expired()
     test_terminal_reason_genuine_expiry_preserved()
     test_revalidate_started_preserves_exact_code_expired()
     test_block_reason_uses_stable_causes_not_slovak()

@@ -154,6 +154,7 @@ def test_stale_mandatory_refresh_stays_invalidated():
 
 
 def _lane_with(clock, row, reval):
+    from ..ingestion.freshness import PrematchFreshnessPolicy
     lane = Lane.__new__(Lane)
     lane.opps = {row["key"]: row}
     lane._active = {row["key"]: (object(), 300.0, None)}
@@ -162,9 +163,7 @@ def _lane_with(clock, row, reval):
     search = ArbSearch.__new__(ArbSearch)
     search._clock = clock
     search.revalidator = type("R", (), {"state_for": staticmethod(lambda k: reval),
-                                        "policy": type("P", (), {
-                                            "publish_age_limit": staticmethod(lambda p: 30.0),
-                                            "clock_ahead_sec": 5.0})()})()
+                                        "policy": PrematchFreshnessPolicy()})()
     search.params = {"min_profit": 0.0}
     lane.search = search
     return lane
@@ -251,6 +250,44 @@ def _assert_no_estimate_money(v, *, label):
         and v["actionable"] is False, (label, v)
     assert all(l.get("quote_updated_at") is None and l.get("quote_age_sec") is None
                for l in v["legs"]), (label, v["legs"])
+
+
+def test_manual_review_deadline():
+    clock = _Clock()
+    row = dict(_row_base(clock), identity_verified=False, identity_valid_until=None,
+               identity_provisional=True, klass="provisional", match_confidence={"score": 52})
+    rev = ArbRevalidator(_setup_refreshed(clock), clock=clock, auto_enabled=False)
+    try:
+        result = rev.revalidate_sync(row, None, now=clock.t, force=True)
+    finally:
+        rev.close(wait=False)
+    assert result["status"] == "estimated"
+    def view(**patch):
+        return _lane_with(clock, row, {**result, **patch}).view(True)[0]
+    current = view()
+    assert current["manual_review_until"] == clock.t + 15
+    from .telegram_alerts import alertable, format_alert
+    current.update(event=dict(home="X", away="Y", start=clock.t+600, live=False), settlement_status="unknown")
+    current["legs"][0]["event_name"] = "X FC – Y FC"
+    current["legs"][1]["event_name"] = "X – Y"
+    assert alertable(current, clock.t)
+    text = format_alert(current)
+    assert "RUČNÁ KONTROLA ZÁPASU" in text and "RUČNÁ KONTROLA PRAVIDIEL" in text
+    assert "X FC – Y FC" in text and "52 %" in text and "PLNE OVERENÁ" not in text
+    assert not current["actionable"] and not current["identity_verified"] and not current["allocation"]
+    assert current["revalidation"]["quotes_fresh"] and current["preliminary_allocation"]["preliminary"]
+    row['legs'][0]['source'] = 'prematch-cdp'
+    assert not view()['manual_review_until']
+    result['legs'][0]['source'] = 'prematch-cdp'
+    assert view()['manual_review_until']
+    clock.t += 7
+    assert view(completed_at=clock.t)['manual_review_until']
+    clock.t -= 7
+    assert not view(episode_since=None)["manual_review_until"]
+    assert not view(fingerprint="changed")["manual_review_until"]
+    assert not view(legs=[dict(result["legs"][0], outcome="away"), result["legs"][1]])["manual_review_until"]
+    clock.t += 15
+    assert not view()["manual_review_until"]
 
 
 def test_lane_view_estimated_safety_gaps():
@@ -388,6 +425,7 @@ def run() -> None:
     test_stale_mandatory_refresh_stays_invalidated()
     test_missing_settlement_klass_not_estimate()
     test_rounding_edge_meets_min_profit_false_not_estimate()
+    test_manual_review_deadline()
     test_lane_view_estimated_safety_gaps()
     test_lane_view_estimated_is_preliminary_never_actionable()
     test_manual_api_success_and_midrefresh_invalidation()

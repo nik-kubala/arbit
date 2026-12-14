@@ -298,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     review_q = ReviewQueue(review_db, registry_path=config.MATCH_STORE_FILE)
     revalidator = ArbRevalidator(hub, review_queue=review_q)
     from .telegram_alerts import TelegramAlerter
-    _tg = TelegramAlerter.from_env(clock=time.time)   # jediný env-pôvod; bez env disabled no-op
+    _tg = TelegramAlerter.from_env(clock=time.time, policy=revalidator.policy)   # jediný env-pôvod; bez env disabled no-op
     arb = ArbSearch(hub, profiles=profiles, history=arb_history, archive_writer=archive_writer, overlap_producer=None,
                     revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE,
                     telegram_alerter=_tg if _tg.enabled else None)

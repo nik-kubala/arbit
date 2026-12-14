@@ -43,7 +43,7 @@ from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
 from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
-from .arb_history import _fingerprint as _archive_fingerprint
+from .arb_history import SCAN_ABSENT_CAUSE, _fingerprint as _archive_fingerprint
 from .revalidator import ArbRevalidator, _opp_fingerprint
 log = logging.getLogger("surebet.inspector")
 SCAN_SEC = 2.0
@@ -171,7 +171,7 @@ _END_REJECTED = {"now_invalid", "identity_unverified", "identity_group_unverifie
 _END_ENDED = {"native_unavailable", "stream_unavailable", "fixture_not_observed",
               "fixture_removed", "market_not_observed", "market_removed",
               "selection_not_observed", "selection_removed", "market_suspended",
-              "selection_suspended", "unknown", "below_threshold", "eligibility",
+              "selection_suspended", "confirmation_time_unavailable", SCAN_ABSENT_CAUSE, "below_threshold", "eligibility",
               "censored_close", "closed", "disappeared", "price_changed",
               "quote_price_changed"}
 # Skutočné identity veto/expirácia: terminálny riadok vtedy identity_verified=False.
@@ -563,7 +563,7 @@ class Lane:
                 why, cause = "zápas sa začal", "started"
             elif not confidence.native_valid(sb, native, now, max_age, search.hub.current_fixture, checked):
                 detail_reason, detail_cause = search._terminal_reason(self.opps[key], now)
-                if detail_cause != "unknown":
+                if detail_cause != SCAN_ABSENT_CAUSE:
                     why, cause = detail_reason, detail_cause
                 else:
                     why, cause = ("natívnu cenu/autoritu už aktuálny pohľad nepotvrdzuje",
@@ -571,7 +571,7 @@ class Lane:
             else:
                 why = None
             if why is not None:
-                wcause = cause or "unknown"
+                wcause = cause or "native_invalid"
                 fields = {"state": "invalid", "invalid_at": now, "reason": why,
                           "last_seen": max(float(self.opps[key].get("last_seen") or 0.0), float(now)),
                           "end_cause": wcause, "end_kind": _end_kind_for_cause(wcause)}
@@ -683,11 +683,14 @@ class Lane:
         if not reval or reval.get("status") != "estimated" or not running \
                 or row.get("state") != "active" or row_now is None:
             return False
-        if row.get("settlement") == "incompatible" or row.get("settlement_status") == "incompatible" \
-                or not row.get("identity_verified"):
+        if (row.get("live") or row.get("settlement") == "incompatible"
+                or row.get("settlement_status") == "incompatible"):
             return False
-        _ident = _num(row.get("identity_valid_until"))
-        if _ident is None or _ident <= row_now:
+        if row.get("identity_verified"):
+            if (_num(row.get("identity_valid_until")) or 0) <= row_now:
+                return False
+        elif not (row.get("identity_provisional") is True and row.get("klass") == "provisional"
+                  and row.get("identity_verified") is False and row.get("identity_valid_until") is None):
             return False
         _alloc = reval.get("allocation") if isinstance(reval.get("allocation"), dict) else None
         if not _alloc or not _alloc.get("valid") or _alloc.get("guarantee_safe") is True \
@@ -729,7 +732,7 @@ class Lane:
                 return False
             _cat = _num(_rl.get("confirmed_at"))
             if _cat is None or _cat <= 0 or _cat > row_now + _clock_ahead \
-                    or row_now - _cat > _age_limit or _cat < _completed - _clock_ahead:
+                    or row_now - _cat > _age_limit:
                 return False
             if _ep_start is not None and _cat < _ep_start:
                 return False
@@ -740,6 +743,39 @@ class Lane:
                         or (row_now - _upd_f > _age_limit and _upd_f < _cat):
                     return False
         return True
+
+    def _manual_deadline(self, row, rv, now):
+        """Only after _estimated_live. A quote proof, never an identity or payout guarantee."""
+        episode = _num(row.get("active_since"))
+        profit = _num(rv.get("estimated_profit"))
+        alloc = rv["allocation"]
+        if (episode is None or episode != rv.get("episode_since") or rv.get("fingerprint") != _opp_fingerprint(row)
+                or profit is None or profit <= 0 or alloc.get("meets_min_profit") is not True
+                or alloc.get("profitable") is not True or rv.get("quotes_fresh") is not True
+                or row.get("settlement") not in ("verified", "unverified", "unknown")
+                or (row.get("identity_verified") and row.get("klass") != "confirmed")):
+            return None
+        policy = getattr(self.search.revalidator, "policy", None) or freshness.PrematchFreshnessPolicy()
+        limit = policy.publish_age_limit(profit)
+        until = rv["completed_at"] + limit
+        if row.get("identity_verified"):
+            until = min(until, row["identity_valid_until"])
+        by_key = {_leg_key(l, "fixture"): l for l in row["legs"]}
+        for leg in rv["legs"]:
+            original = by_key[_leg_key(leg, "fixture_id")]
+            cat = leg["confirmed_at"]
+            updated = _num(leg.get("quote_updated_at"))
+            if (updated is None or leg.get("status") not in ("fresh_enough", "refreshed")
+                    or leg.get("source") not in ("prematch", "prematch-cdp")
+                    or leg.get("source") != original.get("source")
+                    or leg.get("outcome") != original.get("outcome")
+                    or (row.get("pending_recheck") and (rv.get("force_fresh") is not True
+                        or _num(rv.get("requested_at")) is None or cat < rv["requested_at"]))
+                    or (policy.requires_high_roi_review(profit) and (
+                        _num(rv.get("requested_at")) is None or cat < rv["requested_at"]))):
+                return None
+            until = min(until, min(cat, updated) + limit)
+        return until if until > now else None
 
     def _sanitize_reval(self, row: dict, reval: dict, *, running: bool,
                           row_now: float | None, proved: bool) -> dict:
@@ -844,14 +880,14 @@ class Lane:
             # revalidation.allocation/confirmed_profit do UI (app.js fallback).
             # Raw status/reason/legs ostávajú pre badge; money/profit sa potlačí.
             proof_ok = bool(guarantee_safe or (row.get("live") and proved))
-            view_reval = reval
-            _est_live = bool(reval is not None and reval_status == "estimated"
-                             and self._estimated_live(row, reval, running=running, row_now=row_now))
+            view["manual_review_until"] = None
             if reval is not None:
                 view_reval = self._sanitize_reval(row, reval, running=running,
                                                   row_now=row_now, proved=proved)
-            if reval is not None:
                 view["revalidation"] = view_reval
+                _est_live = reval_status == "estimated" and view_reval.get("quotes_fresh")
+                if _est_live:
+                    view["manual_review_until"] = self._manual_deadline(row, reval, row_now)
                 if proof_ok and reval.get("confirmed_profit") is not None:
                     view["confirmed_profit"] = reval["confirmed_profit"]
                 else:
@@ -1142,7 +1178,7 @@ class ArbSearch:
         self._sync(self.profiles.snapshot(), self._clock())
 
     def _alert(self, key: str, episode=None) -> None:
-        """Telegram len pre akčnú overenú PREMATCH príležitosť. Volá sa VÝLUČNE mimo
+        """Telegram pre aktuálne preverené PREMATCH kurzy. Volá sa VÝLUČNE mimo
         _lock (kandidátska epizóda zachytená pod zámkom); refresh pod vlastným
         zámkom v alerter workeri. Bez injektovaného alertera no-op."""
         alerter = getattr(self, "telegram_alerter", None)
@@ -1161,6 +1197,11 @@ class ArbSearch:
                 alerter.notify(refresh(key), refresh=refresh, episode=episode)
         except Exception as exc:  # noqa: BLE001
             log.warning("Telegram alert zlyhal: %s", type(exc).__name__)
+
+    def opportunity_snapshot(self, key: str) -> dict | None:
+        with self._lock:
+            row = self.opps.get(key)
+            return copy.deepcopy(row) if row and row.get("state") == "active" else None
 
     # spätná kompatibilita: produkčná dráha A
 
@@ -1417,7 +1458,8 @@ class ArbSearch:
                         self.running = False
                     return
                 self._reval_last[key] = sig          # až po admission ACK
-                if _proved and reval.get("status") == "confirmed" and not opp.get("live"):
+                if not opp.get("live") and ((_proved and reval.get("status") == "confirmed")
+                        or (clean.get("status") == "estimated" and clean.get("quotes_fresh"))):
                     _alert_key = key                   # len kandidát; _alert až mimo zámku
                     _alert_episode = ep_cur
         except Exception as e:  # noqa: BLE001 - fence/snapshot errors outside the write: visible, never silent
@@ -2080,13 +2122,14 @@ class ArbSearch:
             fx = current[0] if current else None
             m = next((x for x in fx.markets if x.id == mid), None) if fx else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
+            target = None
             if fx is not None and not live and leg.bookmaker in (
                     "FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"):
                 # Kontrakt len pre túto natívnu nohu, nie plošné povolenie odkazov z katalógu.
                 book = leg.bookmaker
                 target = (_prematch_event_url(book, fx)
-                          if is_verified and fx.id == fid and m and m.status == OPEN and s and s.offered else None)
-                dl = _prematch_link(book, fid, mid, sid, target)
+                          if fx.id == fid and m and m.status == OPEN and s and s.offered else None)
+                dl = _prematch_link(book, fid, mid, sid, target if is_verified else None)
             elif fx is not None:
                 dl = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s,
                                                 verified=is_verified).as_dict()
@@ -2110,7 +2153,7 @@ class ArbSearch:
                          "link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else leg.link,
                          "updated": leg.updated,
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
-                         "deep_link": dl,
+                         "deep_link": dl, "hud_event_url": target,
                          **fields,
                          "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
@@ -2812,11 +2855,11 @@ class ArbSearch:
         pozorované: stream/zápas/trh/výber, ktorý v aktuálnom pohľade nie je,
         je pozitívne lokálne pozorovaný fakt s vlastným kódom (*_not_observed);
         čo pohľad nedokazuje (upstream stiahnutie, ROI, exspirácia bez času
-        potvrdenia), sa netvrdí. Fallback ``unknown`` len keď žiadna kontrola
+        potvrdenia), sa netvrdí. Fallback ``scan_combination_absent`` len keď žiadna kontrola
         nedala dôkaz (všetky nohy sedia, kombinácia nie je v skene)."""
         return self._leg_terminal(opp, now) or (
             "kombinácia už nie je v aktuálnom skene; "
-            "bez priameho merania zisku/ceny príčina nie je známa", "unknown")
+            "bez priameho merania zisku/ceny príčina nie je známa", SCAN_ABSENT_CAUSE)
 
     def _leg_terminal(self, opp: dict, now: float) -> tuple[str, str] | None:
         """Prvý pozorovaný dôvod, prečo niektorá noha nie je aktuálna; None = všetky nohy sedia."""
@@ -2861,7 +2904,7 @@ class ArbSearch:
             confirmed, _prov = market_confirmed_at(fx, m, strict=True)
             if confirmed is None or not math.isfinite(confirmed):
                 return (f"{who}: trh nemá overiteľný potvrdený čas; "
-                        "expirácia týmto pohľadom nie je dokázaná", "unknown")
+                        "expirácia týmto pohľadom nie je dokázaná", "confirmation_time_unavailable")
             ttl = m.max_age or fx.max_age
             if ttl is not None and math.isfinite(ttl) and ttl > 0 and now > confirmed + ttl:
                 return (f"{who}: kurz expiroval (overiteľne potvrdený pred {now - confirmed:.0f} s)",

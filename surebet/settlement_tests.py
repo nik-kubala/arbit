@@ -249,6 +249,25 @@ def test_production_default_no_enforcement() -> None:
     assert st == settlement.UNVERIFIED and risks, (st, risks)
 
 
+def test_asymmetric_void_windows_not_verified() -> None:
+    # Zhodná hranica a čas hry nestačia: pri odklade môže zostať platná len jedna noha.
+    # Fortuna 14.1 (polnoc D+1), TIPOS 14/9 (D+2), Niké 14.1/1 (24 h),
+    # PERIX 7.1 a Tipsport 14.1 (12 h), SYNOTtip 13.1 f vs 14.1 (D+1 vs 48 h).
+    for sport, market, books in (
+        ("handball", "rt_totals_62.5", ("Fortuna", "Tipos")),
+        ("handball", "away_rt_totals_34.5", ("Nike", "Tipos")),
+        ("basketball", "pts_ah_-8.5", ("Nike", "Tipos")),
+        ("basketball", "pts_totals_177.5", ("Fortuna", "Nike")),
+        ("basketball", "pts_totals_178.5", ("PERIX", "Fortuna")),
+        ("basketball", "1h_pts_totals_90.5", ("PERIX", "Nike")),
+        ("soccer", "totals_4.25~totals_4.5", ("Synottip", "Nike")),
+        ("soccer", "h2h", ("Stake", "Tipsport", "Tipsport")),
+        ("handball", "h2h_regtime", ("Tipsport", "Tipos", "Nike")),
+    ):
+        status, _ = settlement.settlement_status(market, sport, books)
+        assert status in (settlement.UNVERIFIED, settlement.INCOMPATIBLE), (sport, market, books, status)
+
+
 def run() -> None:
     test_profiles_cite_evidence()
     test_derived_table_deterministic()
@@ -258,6 +277,7 @@ def run() -> None:
     test_stage3_outside_scopes_unchanged()
     test_scope_without_signoff_refused()
     test_production_default_no_enforcement()
+    test_asymmetric_void_windows_not_verified()
     print("settlement_tests: OK")
 
 

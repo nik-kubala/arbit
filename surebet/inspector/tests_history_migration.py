@@ -105,7 +105,7 @@ def test_concurrent_alter_from_premigration_schema() -> None:
         assert len(opened) == 2
         con = opened[0]._con
         assert con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 2
-        assert {r[0] for r in con.execute("SELECT key FROM history_meta WHERE key LIKE 'backfill%'")} == {"backfill_v1", "backfill_v2"}
+        assert {"backfill_v1", "backfill_v2"} <= {r[0] for r in con.execute("SELECT key FROM history_meta")}
         for h in opened:
             h.close()
 

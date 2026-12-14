@@ -14,6 +14,7 @@ import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from .. import match_profiles
@@ -22,6 +23,7 @@ from .arb import ArbSearch
 from .archive_browse import ArchiveBrowse, BrowseCapacity, CursorExpired
 from .archive_writer import ArchiveMutationBlocked
 from .hub import Hub
+from .arb_feedback import ArbFeedback, FeedbackError, FeedbackValidationError, parse_feedback_body, resolve_snapshot
 
 log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
@@ -114,6 +116,22 @@ def _num(q: dict, key: str, default=None, cast=int):
         return default
 
 MAX_PLUGIN_POST_BYTES = 16 * 1024 * 1024
+MAX_FEEDBACK_POST_BYTES = 16 * 1024
+MAX_FEEDBACK_BATCH = 100
+
+
+def _strict_json_object(raw: bytes):
+    """Objekt JSON bez duplicitných kľúčov a NaN/Infinity (fail closed)."""
+    def _object(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError("duplicate_key")
+            out[k] = v
+        return out
+    def _bad_constant(c):
+        raise ValueError(c)
+    return json.loads(raw, object_pairs_hook=_object, parse_constant=_bad_constant)
 
 
 class RouteRegistry:
@@ -154,6 +172,24 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
     browse = ArchiveBrowse()
+    # Owner feedback: lazy append store vedľa arb_history.sqlite3 (žiadne
+    # nové konfigurácie). Bez histórie/zlyhaný init → endpointy fail closed.
+    _feedback_cache: dict = {}
+    _feedback_lock = threading.Lock()
+
+    def _feedback_store():
+        hist = getattr(arb, "history", None)
+        hist_path = getattr(hist, "path", None) if hist is not None else None
+        if not hist_path or hist_path == ":memory:":
+            return None
+        with _feedback_lock:
+            if "store" not in _feedback_cache:
+                try:
+                    from .arb_feedback import feedback_path_for
+                    _feedback_cache["store"] = ArbFeedback(feedback_path_for(str(hist_path)))
+                except Exception:
+                    _feedback_cache["store"] = None
+            return _feedback_cache["store"]
     # Trasa je zapnutá len súčasne s registraciou v2 (`bettracker_enabled` z CLI);
     # CSP pre nový dokument (§13) sa nesmie zdieľať s OPERATOR_CSP.
     bettracker_csp = {"Content-Security-Policy":
@@ -421,6 +457,44 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/arb/runs":
                 runs = arb.history.runs(_num(q, "limit", 20)) if arb.history is not None else []
                 return self._json(200, {"enabled": arb.history is not None, "runs": runs})
+            if path == "/api/arb/feedback":
+                store = _feedback_store()
+                if store is None:
+                    return self._json(200, {"enabled": False, "feedback": []})
+                params = parse_qs(url.query, keep_blank_values=True, max_num_fields=4096)
+                keys, sinces, episode_ids = params.get("key", []), params.get("since", []), params.get("episode_id", [])
+                allowed = set(params) - {"key", "since", "episode_id"}
+                if allowed or len(keys) != len(sinces) or (not keys and not episode_ids) \
+                        or len(keys) + len(episode_ids) > MAX_FEEDBACK_BATCH:
+                    return self._json(400, {"error": "parameters"})
+                identities = []
+                try:
+                    hist = getattr(arb, "history", None)
+                    for raw_key, raw_since in zip(keys, sinces):
+                        from .arb_feedback import clean_key, clean_since
+                        identities.append({"key": clean_key(raw_key),
+                                           "episode_since": clean_since(float(raw_since)),
+                                           "episode_id": None})
+                    for raw_id in episode_ids:
+                        from .arb_feedback import clean_episode_id
+                        eid = clean_episode_id(int(raw_id))
+                        ident = {"key": None, "episode_since": None, "episode_id": eid,
+                                 "_history": hist}
+                        # Len metadáta (key/since/lane) bez BLOB dekódu;
+                        # lane B nikdy neutečie do odpovede.
+                        meta = hist.episode_meta(eid) if hist is not None and callable(getattr(hist, "episode_meta", None)) else None
+                        if meta is not None and str(meta[2]) == "B":
+                            continue
+                        if meta is not None:
+                            ident["key"] = str(meta[0]); ident["episode_since"] = float(meta[1])
+                        identities.append(ident)
+                    rows = store.latest(identities)
+                    rows = [r for r in rows if r["rules"] is not None or r["match"] is not None]
+                except (FeedbackError, ValueError, TypeError, OverflowError):
+                    return self._json(400, {"error": "parameters"})
+                except sqlite3.Error:
+                    return self._json(503, {"error": "feedback_unavailable"})
+                return self._json(200, {"enabled": True, "feedback": rows})
             if path == "/api/arb/explain":
                 kind = q.get("kind")
                 key = (q.get("a", ""), q.get("b", "")) if kind == "match" else q.get("sig", "")
@@ -470,6 +544,41 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             except ValueError:
                 self.close_connection = True
                 return self._json(400, {"error": "size"})
+            if path == "/api/arb/feedback":
+                # Vlastná vetva pred generickým telom: povinný Origin,
+                # strop 16 KiB a striktný JSON (čítanie tela presne raz).
+                if origin is None or urlparse(origin).netloc != host:
+                    self.close_connection = True
+                    return self._json(403, {"error": "origin"})
+                if url.query:
+                    self.close_connection = True
+                    return self._json(400, {"error": "parameters"})
+                if length < 0 or length > MAX_FEEDBACK_POST_BYTES:
+                    self.close_connection = True
+                    return self._json(413, {"error": "size"})
+                try:
+                    payload = _strict_json_object(self.rfile.read(length) if length else b"")
+                except ValueError:
+                    return self._json(400, {"error": "json"})
+                store = _feedback_store()
+                if store is None:
+                    return self._json(503, {"error": "feedback_unavailable"})
+                try:
+                    req = parse_feedback_body(payload)
+                    snap = resolve_snapshot(arb, key=req["key"],
+                                            episode_since=req["episode_since"],
+                                            episode_id=req["episode_id"])
+                    row = store.append({"key": snap["key"], "episode_since": snap["episode_since"],
+                                        "episode_id": snap["episode_id"],
+                                        "dimension": req["dimension"], "decision": req["decision"],
+                                        "note": req["note"], "snapshot": snap})
+                except FeedbackValidationError as e:
+                    return self._json(400, {"error": e.code})
+                except FeedbackError as e:
+                    return self._json(e.status, {"error": e.code})
+                except sqlite3.Error:
+                    return self._json(503, {"error": "feedback_unavailable"})
+                return self._json(200, {"ok": True, "feedback": row})
             if routes is not None:
                 entry = routes.post_handler(path)
                 if entry is not None:

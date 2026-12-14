@@ -102,7 +102,7 @@ def test_send_format_and_links() -> None:
     assert url.endswith("/sendMessage") and TOKEN in url
     text = body["text"]
     assert TOKEN not in text and body["chat_id"] == "42" and body["parse_mode"] == "HTML"
-    for must in ("Overená arbitráž", "Domáci FC", "Hostia United", "Futbal", tg.ARB_URL, tg.BETTRACKER_URL,
+    for must in ("PLNE OVERENÁ ARBITRÁŽ", "Domáci FC", "Hostia United", "Futbal", tg.ARB_URL, tg.BETTRACKER_URL,
                  "BookA", "2.20", "45.45", "10.00"):
         assert must in text, (must, text)
 
@@ -478,6 +478,146 @@ def test_sync_hook_no_deadlock_and_pending_recheck() -> None:
     arb.telegram_alerter.close()
     rev.close(wait=False)
 
+def _manual_row(now=NOW, **over):
+    row = _row(now)
+    alloc_legs = [
+        {"bookmaker": "BookA", "fixture": "f1", "market_id": "m1", "selection_id": "s1",
+         "price": 2.20, "stake": 45.45},
+        {"bookmaker": "BookB", "fixture": "f2", "market_id": "m2", "selection_id": "s2",
+         "price": 2.20, "stake": 45.45},
+    ]
+    row["actionable"] = False
+    row["actionable_until"] = None
+    row["manual_review_until"] = now + 25
+    row["allocation"] = None
+    row["stake"] = None
+    row["legs"] = [{**alloc_legs[0], "outcome": "home", "market_name": "1X2", "selection_name": "Domáci", "stake": None},
+                   {**alloc_legs[1], "outcome": "away", "market_name": "1X2", "selection_name": "Hostia", "stake": None}]
+    row["revalidation"] = {
+        "status": "estimated", "guarantee_verified": False, "quotes_fresh": True,
+        "force_fresh": True, "episode_since": now - 60,
+        "confirmed_profit": None, "estimated_profit": 10.0, "requested_at": now - 5, "completed_at": now - 4,
+        "legs": [
+            {"bookmaker": "BookA", "fixture_id": "f1", "market_id": "m1", "selection_id": "s1",
+             "price": 2.20, "confirmed_at": now - 2, "quote_updated_at": now - 100},
+            {"bookmaker": "BookB", "fixture_id": "f2", "market_id": "m2", "selection_id": "s2",
+             "price": 2.20, "confirmed_at": now - 2, "quote_updated_at": now - 2},
+        ],
+        "allocation": {"valid": True, "preliminary": True, "guarantee_safe": False,
+                       "payout_basis": "market_outcomes", "states": [{"k": 1}], "profit_pct": 10.0,
+                       "total_stake": 90.90, "legs": [dict(l) for l in alloc_legs]},
+    }
+    row.update(over)
+    return row
+
+
+def test_manual_review_accepts_each_unverified_axis() -> None:
+    # pravidlá neoverené, identita overená
+    r = _manual_row(settlement="unverified", settlement_status="unknown")
+    assert alertable(r, NOW) is True
+    assert alertable(r, NOW, manual_review=False) is False
+    text = format_alert(r)
+    assert "RUČNÁ KONTROLA PRAVIDIEL" in text and "PLNE OVERENÁ" not in text
+    assert "RUČNÁ KONTROLA ZÁPASU" not in text
+    assert "Domáci FC" in text and "Hostia United" in text and "45.45" in text
+    # identita diagnostická (nízke skóre), pravidlá overené
+    d = _manual_row(identity_verified=False, identity_provisional=True, klass="provisional",
+                    identity_valid_until=None, match_confidence={"score": 42, "pairs": []})
+    assert alertable(d, NOW) is True
+    text = format_alert(d)
+    assert "RUČNÁ KONTROLA ZÁPASU" in text and "42 %" in text
+    assert "RUČNÁ KONTROLA PRAVIDIEL" not in text
+    assert "Domáci FC" in text and "Hostia United" in text
+    # overená cesta rozlíši hlavičku
+    assert "PLNE OVERENÁ ARBITRÁŽ" in format_alert(_row())
+    assert "RUČNÁ KONTROLA" not in format_alert(_row())
+
+
+def test_manual_review_rejects_closed_gates() -> None:
+    def mut(**kw):
+        r = _manual_row(settlement="unverified", settlement_status="unknown")
+        for k, v in kw.items():
+            if k == "reval":
+                r["revalidation"].update(v)
+            elif k == "alloc":
+                r["revalidation"]["allocation"].update(v)
+            elif k == "cat":
+                for l in r["revalidation"]["legs"]:
+                    l["confirmed_at"] = NOW + v
+            elif k == "event":
+                r["event"].update(v)
+            else:
+                r[k] = v
+        if "profit" in kw:
+            r["revalidation"]["estimated_profit"] = kw["profit"]
+            r["revalidation"]["allocation"]["profit_pct"] = kw["profit"]
+        return r
+    bad = [
+        mut(manual_review_until=None), mut(manual_review_until=NOW - 1),
+        mut(settlement_status="incompatible"), mut(settlement="incompatible"),
+        mut(settlement_status="compatible"), mut(klass="provisional"),
+        mut(identity_verified=False, identity_provisional=True),
+        mut(reval={"status": "invalidated"}), mut(reval={"status": "confirmed"}),
+        mut(reval={"status": "refreshing"}), mut(reval={"status": "detected"}),
+        mut(reval={"guarantee_verified": True}), mut(reval={"quotes_fresh": False}),
+        mut(reval={"episode_since": NOW - 999}),
+        mut(alloc={"preliminary": False}), mut(alloc={"guarantee_safe": True}),
+        mut(alloc={"valid": False}), mut(alloc={"payout_basis": "legs_only"}),
+        mut(alloc={"states": []}), mut(alloc={"profit_pct": 9.0}),
+        mut(live=True), mut(event={"live": True}), mut(event={"start": NOW - 10}),
+        mut(cat=-40), mut(profit=25.0, cat=-8),
+        mut(pending_recheck=True, reval={"force_fresh": False}),
+        mut(pending_recheck=True, cat=-8),
+    ]
+    for r in bad:
+        assert alertable(r, NOW) is False
+    # both-verified estimated: žiadna garancia → odmietni
+    both = _manual_row()
+    assert alertable(both, NOW) is False
+    # >=20 % s potvrdením po požiadavke prejde
+    assert alertable(mut(profit=25.0), NOW) is True
+    # diagnostika bez skóre/tímov → odmietni
+    diag = _manual_row(identity_verified=False, identity_provisional=True, klass="provisional",
+                       identity_valid_until=None, match_confidence={"score": None, "pairs": []})
+    assert alertable(diag, NOW) is False
+    diag2 = _manual_row(identity_verified=False, identity_provisional=True, klass="provisional",
+                        identity_valid_until=None, match_confidence={"score": 80, "pairs": []},
+                        event={"sport": "soccer", "league": "Liga", "home": "", "away": "",
+                               "start": NOW + 86400, "live": False})
+    assert alertable(diag2, NOW) is False
+
+
+def test_manual_review_strict_flag_and_env() -> None:
+    http = _FakeHTTP()
+    clock = [NOW]
+    strict = TelegramAlerter(TOKEN, "42", clock=lambda: clock[0], opener=http,
+                             background=False, manual_review=False)
+    assert strict.notify(_manual_row(settlement="unverified", settlement_status="unknown"),
+                         _manual_row(settlement="unverified", settlement_status="unknown")) is False
+    assert strict.notify(_row(), _row()) is True
+    assert len(http.calls) == 1
+    with patch.dict(os.environ, {"TELEGRAM_MANUAL_REVIEW": "0"}):
+        env_off = TelegramAlerter.from_env(opener=_FakeHTTP(), background=False)
+        assert env_off.manual_review is False
+    with patch.dict(os.environ, {"TELEGRAM_MANUAL_REVIEW": "1"}):
+        env_on = TelegramAlerter.from_env(opener=_FakeHTTP(), background=False)
+        assert env_on.manual_review is True
+
+
+def test_manual_review_dedup_and_send_time_freshness() -> None:
+    http = _FakeHTTP()
+    a = _alerter([NOW], http)
+    r = _manual_row(settlement="unverified", settlement_status="unknown")
+    assert a.notify(r, r) is True
+    assert a.notify(r, r) is False               # 60 min cooldown na key+native nohy
+    assert len(http.calls) == 1
+    stale = _manual_row(settlement="unverified", settlement_status="unknown", manual_review_until=NOW - 1)
+    b = _alerter([NOW], _FakeHTTP())
+    assert b.notify(stale, stale) is False
+    ghost = _manual_row(settlement="unverified", settlement_status="unknown", state="invalid")
+    assert alertable(ghost, NOW) is False
+
+
 def run() -> None:
     test_send_format_and_links()
     test_disabled_no_network()
@@ -490,6 +630,10 @@ def run() -> None:
     test_format_direct()
     test_real_lane_view_and_revalidator_integration()
     test_sync_hook_no_deadlock_and_pending_recheck()
+    test_manual_review_accepts_each_unverified_axis()
+    test_manual_review_rejects_closed_gates()
+    test_manual_review_strict_flag_and_env()
+    test_manual_review_dedup_and_send_time_freshness()
     print("telegram_alerts: OK")
 
 
