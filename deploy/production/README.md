@@ -6,6 +6,8 @@
 
 R6 mení iba čítače Scanner a Inspector. Diagnostika veku kurzov bez tvorby `Quote` patrí iba Scanneru. Inspector má preto v `overrides` aj skoršiu verziu `surebet/models.py`. Vektorový prenos R5, producenti a prahy GC ostávajú bez zmeny.
 
+R6B (`1aa9eeca1465`) v oboch čítačoch zdieľa jednoduché významy trhov a počíta podpisy priamo z nemenných riadkov. Inspector používa tieto pohľady aj pre diagnostiku bez povýšenia na overenú identitu. Ostatné služby používajú pôvodný `contract.py` podľa manifestu. Návrat iba čítačov: `/opt/surebet-server/backups/r6-1214-1aa9eeca1465/rollback.py --check`, potom po jednej službe `inspector` a `scanner`. Register pri tomto návrate nemeníš.
+
 Rozhodnutia Review Queue ani register nie sú v Gite. `event_match` nie je globálny alias. Pri `fxv1` musí súhlasiť celá schválená skupina, natívne identifikátory a presný výkop. Dôkaz platí iba pred výkopom a nenahrádza potvrdenie kurzov ani pravidlá vyhodnotenia stávky. Pri návrate dát over kontrolu zálohy pre každú vrstvu zvlášť, od najnovšej: dôkazy zápasov, trvalé väzby, rozhodnutia. Pri rozdiele stavu zastav obnovu. Neimportuj lokálne ID návrhov.
 
 Pre každú službu vytvor samostatný adresár z `git archive HEAD` tohto kontrolného bodu. V úplnom klone nahraď každý súbor z `overrides` výstupom `git show <revízia>:<cesta>` z uvedeného predka. Ostatné súbory zo `source_paths` sa berú z kontrolného bodu. V adresári služby over `sha256` ako SHA-256 výstupu `sha256sum` pre všetky cesty zo `source_paths` v uvedenom poradí, bez prefixu `./`. Rozdiel znamená STOP. Príklad overenia bez zásahu do služieb, z koreňa čistého klonu:
