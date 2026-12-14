@@ -1,8 +1,8 @@
 """Offline testy ROI-jump bypassu Telegram alertov: mockovaná HTTP, žiadna sieť/token.
 
 Pokrýva: +3,0 pb default (env `TELEGRAM_ROI_JUMP_DELTA_PCT`), bypass 60 min cooldownu
-len pre čerstvý overený (confirmed) proof s rovnakým kľúčom a natívnymi nohami,
-presnú hlavičku, zamietnutia pre manual/replayed/expired/fake proof a anonymné
+pre čerstvý potvrdený aj ručný odhad s rovnakým kľúčom a natívnymi nohami,
+presnú hlavičku, zamietnutia pre opakovaný, starý či neplatný dôkaz a anonymné
 thread-safe countery (`stats_snapshot()`).
 """
 from __future__ import annotations
@@ -198,18 +198,51 @@ def test_jump_replayed_and_older_proof_rejected() -> None:
     assert snap["cooldown"] == 2
 
 
-def test_jump_manual_path_never_bypasses() -> None:
+def test_manual_jump() -> None:
+    def candidate(roi):
+        row = _manual_row(clock[0], roi=roi)
+        row.update(budget=50.0, identity_verified=False, identity_provisional=True,
+                   identity_valid_until=None, klass="provisional", match_confidence={"score": 92})
+        proof = row["revalidation"]
+        proof["allocation"]["total_stake"] = 50.0
+        for leg, checked, allocated in zip(row["legs"], proof["legs"], proof["allocation"]["legs"]):
+            allocated["stake"] = 25.0
+            leg["price"] = checked["price"] = allocated["price"] = 2 * (1 + roi / 100)
+        return row
+
     clock, http = [NOW], _FakeHTTP()
-    a = _alerter(clock, http)
-    m1 = _manual_row(NOW, roi=10.0)
-    assert a.notify(m1, m1) is True and len(http.calls) == 1
-    clock[0] = NOW + 120
-    m2 = _manual_row(NOW + 120, roi=16.0)                # estimated +6 pb: žiadny bypass
-    assert a.notify(m2, m2) is False and len(http.calls) == 1
-    snap = a.stats_snapshot()
-    assert snap["gate_rejections"].get("roi_jump_manual_path") == 1, snap
-    assert snap["cooldown"] == 1 and snap["successes"] == 1
-    assert all("📈" not in c[1]["text"] for c in http.calls)
+    a = _alerter(clock, http, manual_review=True)
+    assert a.notify(candidate(6.96))
+    clock[0] += 10
+    assert not a.notify(candidate(9.95))
+    reused = candidate(18.42)
+    reused["revalidation"]["legs"][0]["confirmed_at"] = NOW
+    assert not a.notify(candidate(18.42), refresh=lambda _: reused)
+    assert a.notify(candidate(9.96))
+    clock[0] += 10
+    assert not a.notify(candidate(12.95))
+    bad = candidate(18.42)
+    bad["revalidation"]["allocation"]["legs"][0]["stake"] = 1.0
+    assert not a.notify(bad)
+    assert not a.notify(dict(candidate(18.42), budget=100.0))
+    assert not a.notify(dict(candidate(18.42), settlement_status="incompatible"))
+    high = candidate(20.0)
+    high["revalidation"]["legs"][0]["confirmed_at"] = clock[0] - 6
+    assert not a.notify(high)
+    assert a.notify(candidate(18.42))
+    clock[0] += 10
+    assert a.notify(candidate(21.42))
+    assert len(http.calls) == 4
+    for _, payload in http.calls[1:]:
+        text = payload["text"]
+        assert text.startswith("📈 ZVÝŠENIE ROI:") and "PLNE OVERENÁ" not in text
+        assert "RUČNÁ KONTROLA PRAVIDIEL" in text and "RUČNÁ KONTROLA ZÁPASU" in text
+        assert "Odhad bez garancie" in text
+    assert "+9.96 % → +18.42 %" in http.calls[2][1]["text"]
+    assert a.stats_snapshot()["gate_rejections"] == {
+        "roi_jump_below_threshold": 2, "roi_jump_reused_leg": 1, "stake_invalid": 2,
+        "manual_axes": 1, "high_roi_unconfirmed": 1}
+    assert not _alerter(clock, http, manual_review=False).notify(candidate(24.42))
 
 
 def test_jump_expired_proof_and_window_rejected() -> None:
@@ -427,7 +460,7 @@ def run() -> None:
     test_jump_bypass_heading_and_stats()
     test_jump_threshold_boundary_and_custom_delta()
     test_jump_replayed_and_older_proof_rejected()
-    test_jump_manual_path_never_bypasses()
+    test_manual_jump()
     test_jump_expired_proof_and_window_rejected()
     test_jump_high_roi_gate_still_applies()
     test_jump_fake_proof_rejected()

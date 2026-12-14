@@ -10,7 +10,7 @@ pripúšťa estimated revalidation s preliminary alokáciou, keď je aspoň jedn
 nikdy incompatible/neznáme, vždy s `manual_review_until` a čerstvými repricovanými
 cenami. Token výlučne z prostredia; arb.py token nikdy nečíta (injekcia z
 produkčného `__main__`), bez env úplná no-op bez siete aj vlákien. Opakovaný alert
-v rámci 60 min cooldownu povoľuje len čerstvý overený (confirmed) proof, ktorého ROI
+v rámci 60 min cooldownu vyžaduje nové potvrdenie každej nohy aj pri ručnom odhade. ROI
 stúplo oproti poslednému doručenému alertu aspoň o `TELEGRAM_ROI_JUMP_DELTA_PCT`
 (default +3,0 pb; neplatná hodnota = jumpy vypnuté) — hlavička `📈 ZVÝŠENIE ROI`.
 Anonymné countery doručenia/gate zamietnutí: `TelegramAlerter.stats_snapshot()`.
@@ -58,8 +58,10 @@ def _roi_jump_delta_env() -> float:
 
 
 def alertable_roi(row: dict) -> float | None:
-    """ROI (% body) overenej cesty: confirmed_profit, inak profit_pct alokácie."""
+    """ROI z prepočtu po obnove, nikdy z pôvodnej detekcie."""
     rv = row.get("revalidation") if isinstance(row.get("revalidation"), dict) else {}
+    if rv.get("status") == "estimated":
+        return _num(rv.get("estimated_profit"))
     if rv.get("status") != "confirmed":
         return None
     v = _num(rv.get("confirmed_profit"))
@@ -237,7 +239,7 @@ def _alertable_reason(row: dict, now: float, policy=None, *, manual_review: bool
         # publish_age_limit, 20 % vyžaduje potvrdenie až po požiadavke).
         if row.get("pending_recheck") and (reval.get("force_fresh") is not True or cat < req_at):
             return "high_roi_unconfirmed"
-        if high_roi and cat < req_at:                 # >=20 % ROI: potvrdenie až po požiadavke
+        if high_roi and (cat < req_at or cat <= ep_raw):
             return "high_roi_unconfirmed"
         upd = _num(rl.get("quote_updated_at"))
         # Starý immutable kurz s čerstvým confirmed_at je v poriadku: rozhoduje
@@ -296,14 +298,15 @@ def format_alert(row: dict, *, roi_from: float | None = None) -> str:
     amap = {_leg_key(l, "fixture"): l for l in (alloc.get("legs") or ())}
     if roi_from is not None:
         head = [f"📈 ZVÝŠENIE ROI: +{float(roi_from):.2f} % → +{profit:.2f} %"]
-    elif rules_warn or ident_warn:
+    else:
         head = []
+    if manual:
         if rules_warn:
             head.append("⚠️ <b>RUČNÁ KONTROLA PRAVIDIEL</b>")
         if ident_warn:
             head.append("⚠️ <b>RUČNÁ KONTROLA ZÁPASU</b>")
-    else:
-        head = ["✅ <b>PLNE OVERENÁ ARBITRÁŽ</b>"]
+    elif roi_from is None:
+        head.append("✅ <b>PLNE OVERENÁ ARBITRÁŽ</b>")
     lines = [
         *head,
         f"<b>Odhad bez garancie:</b> {profit:.2f} %" if manual else f"<b>Zisk:</b> {profit:.2f} %",
@@ -409,8 +412,8 @@ class TelegramAlerter:
         """Rezervuj len rozpracovanie; do _sent patrí až úspešné doručenie.
 
         `jump` = ROI (%) posledného úspešného alertu, ktorého prekročenie o
-        `roi_jump_delta` obchádza 60 min cooldown (len pre overený confirmed
-        proof, novo overený neskôr než posledný alert); None = normálny claim."""
+        `roi_jump_delta` obchádza 60 min cooldown až po novom potvrdení
+        všetkých nôh; None = normálny claim."""
         with self._lock:
             if key in self._active:
                 self._stats["cooldown"] += 1
@@ -455,8 +458,12 @@ class TelegramAlerter:
         if self.roi_jump_delta <= 0:
             return "roi_jump_disabled"
         rv = row.get("revalidation") if isinstance(row.get("revalidation"), dict) else {}
-        if rv.get("status") != "confirmed":
-            return "roi_jump_manual_path"
+        if rv["status"] == "estimated":
+            alloc = rv["allocation"]
+            budget = _num(row.get("budget"))
+            if (budget is None or budget <= 0 or _num(alloc.get("total_stake")) != budget
+                    or abs(math.fsum(leg["stake"] for leg in alloc["legs"]) - budget) > 1e-6):
+                return "stake_invalid"
         cur = alertable_roi(row)
         if cur is None or last_roi is None or cur - last_roi < self.roi_jump_delta - _ROI_JUMP_EPS:
             return "roi_jump_below_threshold"
@@ -515,10 +522,12 @@ class TelegramAlerter:
             except Exception:
                 self._inflight.release()
                 self._release(key, success=False, now=now)
+                self._record_gate("submit_error")
                 return False
             return True
         except Exception as ex:
             log.warning("Telegram alert zlyhal: %s", type(ex).__name__)
+            self._record_gate("notify_error")
             return False
 
     def _deliver(self, row, key, refresh=None, episode=None):

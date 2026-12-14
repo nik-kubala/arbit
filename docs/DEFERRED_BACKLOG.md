@@ -77,8 +77,8 @@ Klient pozná PREMATCH hlavičky `matchId/tmstmp`, nie potvrdenie ceny. Skúšan
 ### B01 · Ručná kontrola a BetTracker — HOTOVO R7, prihlásené relácie OVERIŤ
 Izolovaný trvalý profil Google Chrome, HUD a prenos do formulára bez zápisu prešli lokálne. Na verejných stránkach Stake a Tipsport dokument HTTP 200, ale následné požiadavky 403. Bez obchádzania; prístup v účte musí overiť vlastník podporovaným spôsobom. Pre MonacoBet chýba doložená trasa a identita tiketu; len ručné hľadanie. `R7/mac-tests.json`.
 
-### N01 · Telegram PREMATCH — AKTÍVNE R10, doručenie OVERIŤ
-Vlastník aktivoval Telegram. R9 rozlišuje overenú príležitosť a ručnú kontrolu pravidiel alebo zápasu. Deduplikuje 60 minút; výnimka len pre nové potvrdenie všetkých nôh a plne overený rast aspoň o 3 percentuálne body od poslednej úspešnej správy. LIVE a výpadky neposiela. Prvé prirodzené doručenie overiť bez skúšobného spamu. `r9-1214-1240/alerts2-gate.json`.
+### N01 · Telegram PREMATCH — AKTÍVNE R11, doručenie OVERIŤ
+Vlastník aktivoval Telegram. R9 rozlišuje overenú príležitosť a ručnú kontrolu pravidiel alebo zápasu. Deduplikuje 60 minút; výnimka vyžaduje nové potvrdenie všetkých nôh po poslednej úspešnej správe a rast prepočítanej ROI aspoň o 3 percentuálne body. Platí aj pre ručnú kontrolu s platným rozdelením aktuálneho vkladu a výslovnými varovaniami. LIVE a výpadky neposiela. Prvé prirodzené doručenie overiť bez skúšobného spamu. `r9-1214-1240/alerts2-gate.json`.
 
 ### B02 · Dva profily a lokálna proxy — HOTOVO R9, súkromné nastavenie vlastníkom
 Dve okná s HUD a studený štart Chrome overené s lokálnou autentifikačnou proxy bez finančných zápisov. Po nastavení súkromného `proxy.json` vypnúť FoxyProxy. Platí obmedzenie B01. `r9-1214-1240/proxy6-gate.json`.
