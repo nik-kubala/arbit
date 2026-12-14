@@ -11,6 +11,19 @@ import zlib from 'node:zlib';
 export function createQueue({api, now, say = () => {}, keep = 300, size = 30, bytes = 64 * 1024 * 1024, sent = () => {}}) {
   const up = {queue: null, busy: false, last: 0, errors: 0, error: '', dropped: 0, bytes: 0};
   const sizes = new WeakMap();
+  const receipts = new WeakMap();
+  function receipt(item) {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => receipts.get(item)?.(false), 15000);
+      receipts.set(item, ok => {
+        clearTimeout(timer);
+        receipts.delete(item);
+        resolve(ok);
+      });
+      up.queue.push(item);
+      void flush();
+    });
+  }
   const sizeOf = item => {
     let b = sizes.get(item);
     if (b === undefined) { b = Buffer.byteLength(JSON.stringify(item)); sizes.set(item, b); }
@@ -26,12 +39,14 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
       let dropped = 0;
       for (const item of items) {
         const b = sizeOf(item);
-        if (b > bytes) { dropped++; continue; }
+        if (b > bytes) { receipts.get(item)?.(false); dropped++; continue; }
         up.bytes += b;
         super.push(item);
       }
       while (this.length > keep || up.bytes > bytes) {
-        up.bytes -= sizeOf(this.shift());
+        const item = this.shift();
+        up.bytes -= sizeOf(item);
+        receipts.get(item)?.(false);
         dropped++;
       }
       if (dropped) {
@@ -52,7 +67,18 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
     catch (e) { sent(items, sizeOf, body.length, false); unsent.push(...items); throw e; }
     sent(items, sizeOf, body.length, r.ok);
     if (!r.ok && r.status !== 413) { unsent.push(...items); throw new Error('HTTP ' + r.status); }
-    if (r.status !== 413) return;
+    if (r.status !== 413) {
+      if (items.some(item => receipts.has(item))) {
+        let reply;
+        try { reply = await r.json(); } catch { /* nečitateľný príjem nie je potvrdenie */ }
+        const rejected = reply?.rejected_indices ?? [];
+        const valid = reply?.ok === true && Array.isArray(rejected) &&
+          rejected.every(i => Number.isInteger(i) && i >= 0 && i < items.length) &&
+          reply.accepted === items.length - new Set(rejected).size;
+        items.forEach((item, i) => receipts.get(item)?.(valid && !rejected.includes(i)));
+      }
+      return;
+    }
     if (items.length === 1) { dropped.push(items[0]); return; }      // príliš veľká aj samotná položka
     const half = Math.ceil(items.length / 2);
     try { await deliver(items.slice(0, half), dropped, unsent); }
@@ -71,6 +97,7 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
     } catch (e) {
       up.errors++; up.error = /^HTTP [1-5]\d\d$/.test(e.message) ? e.message : 'network';
     } finally {
+      for (const item of items) receipts.get(item)?.(false);
       up.dropped += dropped.length;
       if (unsent.length) {      // výpadok servera (napr. aktualizácia) – skúsiť znova, najnovšie ostávajú
         const rest = unsent.concat(up.queue);
@@ -81,5 +108,5 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
       up.busy = false;
     }
   }
-  return {up, flush};
+  return {up, flush, receipt};
 }

@@ -124,6 +124,26 @@ assert.equal(w.calls[0].items.length, 1, 'na /api/ingest ide dávka v gzip obale
   assert.equal(up.dropped, 1);
 }
 
+// Receipt follows its own leaf of a split batch, not the busy flusher or another item's status.
+{
+  let release;
+  const replies = [new Promise(resolve => { release = resolve; }), {status: 413},
+    {ok: true, json: async () => ({ok: true, accepted: 1, rejected_indices: [0]})}, {status: 413}];
+  const q = createQueue({api: async () => replies.shift(), now: Date.now});
+  q.up.queue.push({n: 0});
+  const running = q.flush();
+  let settled = 0;
+  const pending = [1, 2, 3].map(n => q.receipt({n}).then(ok => { settled++; return ok; }));
+  release({ok: true});
+  await running;
+  assert.equal(settled, 0);
+  await q.flush();
+  assert.deepEqual(await Promise.all(pending), [false, true, false]);
+  const q2 = createQueue({api: async () => ({status: 503}), now: Date.now});
+  assert.equal(await q2.receipt({}), false);
+  assert.equal(q2.up.queue.length, 1);
+}
+
 // --- spoločný svet zberača Niké (všetko okolie cez `d`, bez Chrome)
 const rawList = JSON.stringify({hasMoreBets: false, maxBoxOrder: '', sportEvents: [{sportEventId: '77', sportId: 1, participants: 'A - B'}],
   markets: [{marketId: 9, name: 'Neznámy trh'}], bets: [{betId: 'b1', marketId: 9, sportEventId: '77', selectionGrid: []}], extra: 'raw'});

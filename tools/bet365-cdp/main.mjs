@@ -196,7 +196,7 @@ async function api(pathname, init = {}) {
 }
 // Fronta odosielania je v queue.mjs (rovnaké pravidlá pre všetky odpovede servera, vrátane 413 = príliš veľká dávka sa rozdelí).
 // Interný prenos na bránu sa pripíše stránke položky (podiel gzip tela podľa veľkosti JSON položky).
-const {up, flush} = createQueue({api, now, say, sent: (items, sizeOf, wire, ok) => {
+const {up, flush, receipt} = createQueue({api, now, say, sent: (items, sizeOf, wire, ok) => {
   const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
   for (const i of items) {
     const m = METERS.get(markerSite(i.url, i.via));
@@ -271,9 +271,14 @@ if (REC.sec) setInterval(recDump, REC.sec * 1000);
 // Hlásenia blokácie majú vlastnú cestu s potvrdením (plan.mjs): vo fronte s kurzami sa ich prijatie nedozvie.
 // Zároveň zakladajú miestny zákaz, aby sa stránka nezbierala ani po reštarte.
 const POSTER = createMarkerPoster({api, now, say, onok: item => { const s = markerSite(item.url, item.via); if (s) DENY.confirm(s); }});
-const upload = async item => {
+const upload = async (item, waitForReceipt = false) => {
   const url = String(item.url || '');
-  if (!url.endsWith('/__surebet_blocked')) { recKeep(item); up.queue.push(item); return flush(); }
+  if (!url.endsWith('/__surebet_blocked')) {
+    recKeep(item);
+    if (waitForReceipt === true) return receipt(item);
+    up.queue.push(item);
+    return flush();
+  }
   const site = markerSite(item.url, item.via);
   if (site) DENY.ban(site, (item.data || {}).status, item.url, item.via, item.generation);
   // Starý panel nepotvrdzuje prevzatie zákazu; miestny zákaz sa preto v tomto režime sám neuvoľní.
@@ -616,7 +621,8 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
         generation = await claimNikeEpisode(pendingClaim);
         pendingClaim = null;
         ownedGeneration = box.generation = generation;
-        report = item => upload({...item, captured_at: item.captured_at ?? now(), generation});
+        report = item => upload({...item, captured_at: item.captured_at ?? now(), generation},
+          item.url.includes('/boxes/extended/sport-event-id?'));
         await report({url: NIKE_ORIGIN + '/__surebet_state', data: {nike_lifecycle: 'reconnecting'}});
       }
       ledger = new ResourceLedger();

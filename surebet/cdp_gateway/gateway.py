@@ -526,6 +526,9 @@ class Gateway:
         self.store = OddsStore(clock)
         self.states = SiteStates(Path(state_dir) / "sites.json", clock)
         self._lock = threading.RLock()
+        # Pred plánom smie na spoločný zámok čakať len jedna drahá operácia, nie celý rad uploadov.
+        self._data_gate = threading.Lock()
+        self._automats_lock = threading.Lock()  # touch pri verify nesmie čakať na accept/collect
         self._plan_lock = threading.Lock()        # skladanie plánu: peers mimo zámku brány
         self.sites: dict[str, _Site] = {}
         self.aux: dict[str, _Aux] = {}              # chance: kontakt a stav pomocného kanála
@@ -702,22 +705,29 @@ class Gateway:
     # ------------------------------------------------------------------ príjem
 
     def ingest(self, items: list, automat: str = "unknown") -> dict:
-        now = self._clock()
-        out: Counter = Counter()
-        with self._lock:
-            self._sync_states()
+        with self._automats_lock:
+            now = self._clock()
             a = self.automats.setdefault(automat, _Automat())
             a.last_contact_at = a.last_upload_at = now
             a.uploads += 1
             a.items += len(items)
-            for raw in items:
+        out: Counter = Counter()
+        with self._data_gate, self._lock:
+            self._sync_states()
+            rejected_indices = []
+            for i, raw in enumerate(items):
                 try:
                     code = self._route(raw, now, automat)
                 except Exception:       # jedna chybná položka nesmie prerušiť zvyšok uploadu
                     log.exception("chybná položka uploadu")
                     code = "bad_item"
+                if code:
+                    rejected_indices.append(i)
                 out[code or "accepted"] += 1
-        return {"ok": True, "accepted": out.pop("accepted", 0), "rejected": dict(out)}
+        reply = {"ok": True, "accepted": out.pop("accepted", 0), "rejected": dict(out)}
+        if rejected_indices:
+            reply["rejected_indices"] = rejected_indices
+        return reply
 
     def _route(self, raw: Any, now: float, automat: str) -> str | None:
         if not isinstance(raw, dict) or not isinstance(raw.get("url"), str):
@@ -875,7 +885,7 @@ class Gateway:
 
 
     def heartbeat(self, automat: str, data: Any) -> None:
-        with self._lock:
+        with self._automats_lock:
             a = self.automats.setdefault(automat, _Automat())
             a.last_contact_at = self._clock()
             a.heartbeat = _bounded(data)
@@ -883,7 +893,7 @@ class Gateway:
                 a.version = data["version"][:40]
 
     def touch(self, automat: str) -> None:
-        with self._lock:
+        with self._automats_lock:
             self.automats.setdefault(automat, _Automat()).last_contact_at = self._clock()
 
 
@@ -944,7 +954,7 @@ class Gateway:
 
     def pump(self) -> None:
         """Zozbiera dávky balíkov do store; nepovolenej/mlčiacej stránke prekryje zdravie nepoužiteľným."""
-        with self._lock:
+        with self._data_gate, self._lock:
             self._sync_states()
             now = self._clock()
             for name, site in self.sites.items():
@@ -1313,7 +1323,7 @@ class Gateway:
 
     def status(self) -> dict:
         now = self._clock()
-        with self._lock:
+        with self._data_gate, self._lock:
             self._sync_states()
             views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
             sites = {}
@@ -1350,8 +1360,10 @@ class Gateway:
                              "since": st["since"], "contact_at": a.contact_at, "items": a.items,
                              "rejected": dict(a.rejected), "collector_state": a.collector_state,
                              "collector_state_at": a.collector_state_at, "traffic": _traffic_view(a.traffic)}
+            with self._automats_lock:
+                automats = {k: vars(a).copy() for k, a in self.automats.items()}
             return {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
-                    "automats": {k: vars(a).copy() for k, a in self.automats.items()},
+                    "automats": automats,
                     "sites": sites, "aux": aux, "disabled": self.disabled(),
                     "telemetry": {k: {**{f: v for f, v in t.items() if f != "traffic"},
                                       "traffic": _traffic_view(t.get("traffic") or {}),

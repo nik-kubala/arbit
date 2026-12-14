@@ -15,7 +15,7 @@ const catOf = slots => ({menu: {items: slots.map(([slug, sportId]) => ({slug, sp
 function world(handler, extra = {}) {
   const w = {t: 1000, sent: [], calls: [], saved: null, plan: {at: 1000, wanted: {nike: []}, hot: {nike: []}}};
   w.d = {now: () => w.t, sleep: ms => new Promise(resolve => setImmediate(() => { w.t += ms / 1000; resolve(); })),
-    upload: async item => { w.sent.push(item); }, plan: () => w.plan, say: () => {},
+    upload: async item => { w.sent.push(item); return true; }, plan: () => w.plan, say: () => {},
     cfg: {nike_rps: 5, nike_round_sec: 20, nike_list_mode: 'date', ...extra.cfg}, load: () => extra.state || {}, save: o => { w.saved = o; },
     evalAsync: async expr => {
       const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
@@ -731,7 +731,7 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
 }
 
 {
-  // 7) Cielený publish-verify hook (C4): fresh_enough, force_fresh, timeout, blocked, createVerifyPoller
+  // Gateway už rozhodol o potrebe potvrdenia po dispatchi, aj bez force_fresh.
   const w = world(() => page(1, false, 0), {cfg: {nike_rps: 5, freshness_mode: 'unified_300s'}});
   const c = new NikeCollector({...w.d, generation: 4});
   assert.equal(c.candidateTtlSec, UNIFIED_MAX_AGE, 'unified_300s nastaví TTL 300 s');
@@ -739,8 +739,38 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   assert.equal(r1.ok, true); assert.equal(r1.status, 'refreshed');
   const callsBefore = w.calls.length;
   const r2 = await c.verifyFixture({fixture_id: 'v1', force_fresh: false, max_confirmed_age_sec: 15, deadline_at: w.t + 10});
-  assert.equal(r2.ok, true); assert.equal(r2.status, 'fresh_enough');
-  assert.equal(w.calls.length, callsBefore, 'čerstvé potvrdenie nevyvolá zbytočnú požiadavku');
+  assert.equal(r2.ok, true); assert.equal(r2.status, 'refreshed');
+  assert.equal(w.calls.length, callsBefore + 1);
+  const reject = new NikeCollector({...w.d, upload: async () => false});
+  assert.equal((await reject.verifyFixture({fixture_id: 'v1', force_fresh: true})).ok, false);
+  assert.equal(reject.lastDetail.has('v1'), false);
+  const missing = new NikeCollector({...w.d, upload: async () => undefined});
+  assert.equal((await missing.verifyFixture({fixture_id: 'v1', force_fresh: true})).ok, false);
+  assert.equal(missing.lastDetail.has('v1'), false);
+  const late = new NikeCollector({...w.d, upload: async () => { w.t += 11; return true; }});
+  assert.equal((await late.verifyFixture({fixture_id: 'v1', deadline_at: w.t + 10})).status, 'timeout');
+  // Bežná odpoveď už prišla, čaká iba na prijatie bránou. Čas ACK nie je čas capture.
+  const pending = world(() => page(1, false, 0));
+  let release, captured;
+  const started = new Promise(resolve => { captured = resolve; });
+  const firstReceipt = new Promise(resolve => { release = resolve; });
+  const captures = [];
+  const race = new NikeCollector({...pending.d, upload: item => {
+    captures.push(item.captured_at);
+    captured();
+    return captures.length === 1 ? firstReceipt : true;
+  }});
+  const ordinary = race.detail('s0');
+  await started;
+  pending.t += 2;
+  const proof = race.verifyFixture({fixture_id: 's0', force_fresh: true, deadline_at: pending.t + 10});
+  await new Promise(resolve => setImmediate(resolve));
+  release(true);
+  await ordinary;
+  const verified = await proof;
+  assert.equal(verified.ok, true);
+  assert.equal(captures.length, 2);
+  assert.ok(captures[1] > captures[0] && verified.confirmed_at === captures[1]);
   const r3 = await c.verifyFixture({fixture_id: 'v2', force_fresh: true, deadline_at: w.t - 1});
   assert.equal(r3.ok, false); assert.equal(r3.status, 'timeout');
   // Poller integrácia s mock gateway API (Wave 0 createVerifyPoller: fetch-style api(path, opts) + pollOnce())

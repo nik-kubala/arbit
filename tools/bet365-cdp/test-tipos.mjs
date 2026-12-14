@@ -666,6 +666,20 @@ for (const s of [403, 407, 429, 'challenge']) {
   }
   const sent = w => w.sent.filter(x => x.url.endsWith('/GetWebStandardEvents')).map(x => JSON.parse(x.body));
 
+  // Po zmene ponuky musí nové GameIds najprv potvrdiť plné kolo, až potom môže nasledovať F2.
+  const [changed, growing] = football();
+  growing.games.set(28, [...GAME_IDS[28], 99999]);
+  await growing.list(28);
+  changed.t += 47;
+  await growing.list(28);
+  changed.t += 47;
+  await growing.list(28);
+  const scopes = sent(changed);
+  assert.notDeepEqual(scopes[0].GameIds, scopes[2].GameIds);
+  assert.deepEqual(scopes.map(p => !!p.From), [false, false, false, false, true, true]);
+  assert.deepEqual(scopes[4].GameIds, scopes[2].GameIds);
+  assert.equal(scopes[4].full_pass, String(scopes[2].pass));
+
   // Okno prechádza jarnou zmenou času v Bratislave. Každá strana má rovnaké epochové medze.
   const [steady, normal] = football();
   steady.t = Date.parse('2026-03-28T12:00:00Z') / 1000;

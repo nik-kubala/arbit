@@ -476,6 +476,45 @@ def test_plan_peers_are_foreign_fixtures_only() -> None:
         assert {k: v for k, v in gw.plan().items() if k != "at"} == {k: v for k, v in plan.items() if k != "at"}
 
 
+def test_verify_poll_during_upload() -> None:
+    """Čítanie pending vrátane touch nemusí čakať na accept, plán zdroja naďalej musí."""
+    clock = _Clock()
+    entered, release = threading.Event(), threading.Event()
+    fake = _fake_module()
+    accept = fake.CaptureSource.accept
+
+    def slow_accept(self, item):
+        entered.set()
+        release.wait(10)
+        return accept(self, item)
+
+    fake.CaptureSource.accept = slow_accept
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["fakebook"], tmp, clock=clock, lock_dir="", modules={"fakebook": fake})
+        upload = threading.Thread(target=gw.ingest, args=([_item(at=clock.t)], "worker"))
+        done = threading.Event()
+
+        def poll():
+            gw.touch("worker")
+            gw.pending_verifications()
+            done.set()
+
+        reader = threading.Thread(target=poll)
+        upload.start()
+        try:
+            assert entered.wait(5)
+            clock.t += 1
+            reader.start()
+            assert done.wait(2), "poll čaká za uploadom"
+        finally:
+            release.set()
+            upload.join(5)
+            if reader.ident is not None:
+                reader.join(5)
+        worker = gw.status()["automats"]["worker"]
+        assert worker["last_contact_at"] == clock.t and worker["uploads"] == 1
+
+
 def test_source_plan_is_serialized_with_ingest() -> None:
     """`source.plan` beží pod zámkom brány ako accept: balíky bez vlastného zámku (doxxbet, synottip)
     iterujú svoj stav v pláne a súbežný accept by ho menil („dictionary changed size during iteration“)."""
@@ -614,6 +653,9 @@ def test_http() -> None:
             ra = RemoteAdapter(INFO, base, clock=clock)
             (b,) = ra.collect()
             assert b.health.usable and [f.id for f in b.fixtures] == ["e1"], b
+            mixed = requests.post(base + "/api/ingest", headers=hdr,
+                                  json={"items": [None, _item("other", at=clock.t), {}]}).json()
+            assert mixed["accepted"] == 1 and mixed["rejected_indices"] == [0, 2]
         finally:
             srv.shutdown()
             srv.server_close()
@@ -2141,13 +2183,21 @@ def test_nike_real_confirmation_survives_watermark_shrink() -> None:
         clock.t = AT + ttl + 1
         empty = {"sportEvents": [], "bets": [], "hasMoreBets": False}
         remaining = pump(page(empty, at=clock.t, pid="2000", started=clock.t - 1, end="done"))
-        survivor, = remaining.fixtures
-        assert survivor.id == fx.id and remaining.usable, remaining.reasons
+        bid = str(b["sportEvents"][0]["sportEventId"])
+        statuses = {f.id: f.status for f in remaining.fixtures}
+        assert statuses == {fx.id: "open", bid: "suspended"} and remaining.usable, remaining.reasons
         assert gw.sites["nike"].fresh_smax == AT + 2 * ttl - 20
+        stale = pump(_detail(b, clock.t - 2))
+        assert next(f for f in stale.fixtures if f.id == bid).status == "suspended"
+        assert bid not in gw.sites["nike"].fresh_exp
+        clock.t += 1
+        reopened = pump(_detail(b, clock.t))
+        assert next(f for f in reopened.fixtures if f.id == bid).status == "open"
+        assert gw.sites["nike"].fresh_smax == clock.t + ttl
 
         clock.t = AT + 400
         recovered = pump(_detail(a, clock.t))
-        assert recovered.usable and recovered.fixtures[0].confirmed_at == clock.t
+        assert recovered.usable and next(f for f in recovered.fixtures if f.id == fx.id).confirmed_at == clock.t
         assert gw.sites["nike"].fresh_smax == clock.t + ttl
         clock.t += ttl + 1
         silent = pump(_nike_state({"nike_lifecycle": "ingesting"}, clock.t))
@@ -2449,6 +2499,7 @@ def run() -> None:
     test_site_state_writes_preserve_other_sites_and_generations()
     test_plan_disabled_is_fresh_and_complete()
     test_plan_peers_are_foreign_fixtures_only()
+    test_verify_poll_during_upload()
     test_source_plan_is_serialized_with_ingest()
     test_ingest_during_plan_build_refreshes_plan()
     test_denial_during_plan_build_applies_to_same_response()

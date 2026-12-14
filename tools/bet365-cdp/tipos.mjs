@@ -708,7 +708,8 @@ export class TiposCollector {
         if (seen && !scoped && consistent && n >= 0) {
           const sample = {start, pass, pages: page + 1, duration: this.d.now() - start, seen};
           this.f2Timing.set(id, sample);
-          if (enabled) this.f2Last.set(id, sample);
+          // noteGames nahrádza pole pri zmene rozsahu. Brána uzná F2 len pre GameIds potvrdeného kola.
+          if (enabled && games === this.games.get(id)) this.f2Last.set(id, sample);
           this.f2FullDue.delete(id);
         }
         return rv;

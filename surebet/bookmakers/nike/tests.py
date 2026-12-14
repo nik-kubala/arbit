@@ -1043,7 +1043,15 @@ def test_missing_native_end_cannot_remove_a_valid_event():
     del missing_markets["data"]["markets"]
     assert src.accept(missing_markets) is None
     assert not src.collect()[0].removed
+    eid = str(original["sportEvents"][0]["sportEventId"])
+    assert src.accept(page(terminal, at=AT + 14, pid="1300", chains=2, end="done")) is None
+    batch = src.collect()[0]
+    assert not batch.removed and not batch.fixtures and not batch.market_confirmed
+    assert src._fixture(eid).status == "open" and src._fixture(eid).confirmed_at == AT + 1
     assert src.accept(page(terminal, at=AT + 15, pid="2000", end="done")) is None
+    batch = src.collect()[0]
+    assert not batch.removed and batch.fixtures[0].status == "suspended"
+    assert src.accept(page(terminal, at=AT + 400, pid="3000", end="done")) is None
     assert src.collect()[0].removed == (str(original["sportEvents"][0]["sportEventId"]),)
 
 
@@ -1098,7 +1106,19 @@ def test_catalogue_keeps_detail_captured_during_pass_before_first_page():
     (delta,) = src.collect()
     assert not delta.removed and any(fx.id == eid and fx.confirmed_at == AT + 8 for fx in delta.fixtures)
     assert src.accept(page(two, at=AT + 15, pid="1002", end="done", started=AT + 13)) is None
-    assert src.collect()[0].removed == (eid,)
+    batch = src.collect()[0]
+    assert not batch.removed
+    held = next(f for f in batch.fixtures if f.id == eid)
+    assert held.status == "suspended" and held.confirmed_at == AT + 8
+    assert eid in src.plan(AT + 16, [])["wanted"]
+    assert not src.collect()[0].removed
+    # Ani oneskorený detail ani novší neúplný detail nesmú vrátiť ceny do výpočtu.
+    for data, at in ((one, AT + 14), ({**one, "bets": []}, AT + 16)):
+        assert src.accept(_detail(data, at)) is None
+        assert src._fixture(eid).status == "suspended"
+    assert src.accept(_detail(one, AT + 17)) is None
+    restored = next(f for f in src.collect()[0].fixtures if f.id == eid)
+    assert restored.status == "open" and restored.confirmed_at == AT + 17
 
 
 def test_unknown_sport_collected():

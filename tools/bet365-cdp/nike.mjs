@@ -309,7 +309,12 @@ export class NikeCollector {
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
     const out = this.collectAll ? data : this.trim(path, data);
     // `note(out)` = diagnostické značky pre bránu (pass/strana/počet reťazcov/koniec); do požiadavky nejdú
-    await this.d.upload({url: this.full(path) + (note ? note(out) : ''), body: this.body(path), data: out, captured_at: capturedAt});
+    const delivered = await this.d.upload({url: this.full(path) + (note ? note(out) : ''), body: this.body(path), data: out, captured_at: capturedAt});
+    if (this.site === 'nike' && kind === 'refresh') {
+      if (delivered !== true) return null;
+      this.captureTimes ??= new WeakMap();
+      this.captureTimes.set(out, capturedAt);
+    }
     return out;
   }
   async pool(items, fn, k) {
@@ -458,7 +463,13 @@ export class NikeCollector {
       this.attempt.set(id, this.d.now());
       return true;
     }))
-      .then(data => { if (data) { this.lastDetail.set(id, this.d.now()); this.stat.details++; } return data; })
+      .then(data => {
+        if (data) {
+          this.lastDetail.set(id, this.captureTimes?.get(data) ?? this.d.now());
+          this.stat.details++;
+        }
+        return data;
+      })
       .finally(() => this.pending.delete(id));
     this.pending.set(id, task);
     return task;
@@ -663,21 +674,22 @@ export class NikeCollector {
     const now = this.d.now();
     const deadline = Number.isFinite(item?.deadline_at) ? item.deadline_at : Infinity;
     if (now >= deadline) return {ok: false, status: 'timeout', deduplicated: false};
-    const maxAge = Number.isFinite(item?.max_confirmed_age_sec) ? item.max_confirmed_age_sec : 15;
-    const prev = this.lastDetail.get(id) || 0;
-    if (!item?.force_fresh && prev && now - prev <= maxAge) {
-      this.stat.verifyOk++;
-      return {ok: true, status: 'fresh_enough', confirmed_at: prev, deduplicated: false};
-    }
+    // Gateway už vylúčil lokálny shortcut. Aj neforcerovaný lístok potrebuje capture po dispatchi.
     const pool = this.ensurePool();
-    const sub = pool.submit('detail:' + id, () => this.detail(id, () => !this.blocked() && this.d.now() < deadline), {
+    const submit = () => pool.submit('detail:' + id, () => this.detail(id,
+      () => !this.disposed && !this.blocked() && this.d.now() < deadline), {
       layer: 'publish_verify', priority: 1, deadline: Number.isFinite(deadline) ? deadline : null,
     });
+    const sub = submit();
     const dedup = sub.deduplicated || this.pending.has(id);
-    const data = await sub.promise.catch(() => null);
+    let data = await sub.promise.catch(() => null);
+    // Bežný detail ešte čakal na receipt, ale jeho capture predchádzal lístku.
+    if (data && this.captureTimes?.get(data) < now && !this.disposed && !this.blocked() && this.d.now() < deadline) {
+      data = await submit().promise.catch(() => null);
+    }
     if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: dedup}; }
-    if (this.d.now() >= deadline && !data) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: dedup}; }
-    if (data) {
+    if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: dedup}; }
+    if (!this.disposed && data && this.captureTimes?.get(data) >= now) {
       this.stat.verifyOk++;
       return {ok: true, status: 'refreshed', confirmed_at: this.lastDetail.get(id) || this.d.now(), deduplicated: dedup};
     }
@@ -790,6 +802,25 @@ export class NikeCollector {
   }
   // Hlavná slučka; skončí, keď `stopped()` alebo keď stránka prestane odpovedať (volajúci kartu otvorí znova).
   async run(stopped) {
+    if (!this.verifyPoller) return this.runRounds(stopped);
+    // Kolo 60 detailov môže trvať dlhšie než celý deadline overenia.
+    let busy = false;
+    const poll = async () => {
+      if (busy || stopped() || this.disposed || this.blocked()) return;
+      busy = true;
+      try { await this.verifyPoller.pollOnce(); }
+      catch { /* nedostupná brána: lístok ostáva pod vlastným deadlinom */ }
+      finally { busy = false; }
+    };
+    const timer = setInterval(poll, 1000);
+    try {
+      void poll();
+      return await this.runRounds(stopped);
+    } finally {
+      clearInterval(timer);
+    }
+  }
+  async runRounds(stopped) {
     let stateAt = 0, hotBusy = false, previousPhase;
     for (;;) {
       if (stopped()) return 'stopped';
@@ -810,7 +841,6 @@ export class NikeCollector {
         try { await this.d.upload({url: this.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {}
       }
       if (!this.blocked()) {
-        if (this.verifyPoller) this.verifyPoller.pollOnce().catch(() => {});
         if (!hotBusy) { hotBusy = true; this.hotOnce().catch(() => {}).finally(() => { hotBusy = false; }); }
         const before = this.stat.details;
         await this.round();

@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item, market_times
-from ...ingestion.contract import CLOSED, INTERVAL, Coverage, Fixture, Health, Market
+from ...ingestion.contract import CLOSED, INTERVAL, SUSPENDED, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ...ingestion.semantics import engine_market
 from . import INFO
@@ -137,6 +137,7 @@ class _Detail:
     complete_at: float
     schedule_pending: bool = False
     closed_at: float = 0.0
+    missing_at: float = 0.0
     _schedule: tuple[Fixture, float | None, list[float]] | None = None
 
     def timing(self) -> tuple[float | None, list[float]]:
@@ -514,6 +515,7 @@ class CaptureSource:
                 current = self._pass = {"id": pid, "start": at, "declared_start": declared_start,
                                         "total": total, "chains": {}, "menus": Counter(), "seen": set(),
                                         "ends": Counter(), "broken": False}
+            current["last_at"] = max(current.get("last_at", at), at)
             if (total != current["total"] or declared_start != current["declared_start"] or
                     declared_start is not None and not 0 < declared_start <= at):
                 current["broken"] = True
@@ -609,7 +611,11 @@ class CaptureSource:
                 # starší detail (requeue): smie doplniť len trhy, ktoré novší záznam nemá
                 merged = merge_incomplete(fresh, previous.fixture)
                 fixture = previous.fixture if merged.markets == previous.fixture.markets else merged
-            if complete and fixture is fresh:
+            missing_at = previous.missing_at if previous else 0.0
+            accepted_complete = complete and fixture is fresh
+            if accepted_complete:
+                if at > missing_at and event.get("isLive") is False:
+                    missing_at = 0.0
                 complete_at = at
                 schedule_pending = False
                 # Úplný detail rozhoduje len k svojmu capture času; novší zoznam nesmie cúvnuť.
@@ -625,12 +631,12 @@ class CaptureSource:
                 fixture = _with_conflict(_with_conflict(fixture, previous.fixture), fresh)
             if listed is not None:
                 fixture = _with_header(fixture, listed.fixture)
-            if complete and fixture is fresh:
+            if accepted_complete:
                 self._incomplete_attempts.pop(eid, None)
             elif not complete and not stale:
                 prev_cnt, prev_at = self._incomplete_attempts.get(eid, (0, 0.0))
                 self._incomplete_attempts[eid] = (prev_cnt + 1, max(prev_at, at))
-            self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at)
+            self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at, missing_at)
             if listed is not None and listed.fixture.markets and not _schedule_differs(fixture, listed.fixture):
                 listed.fixture = replace(listed.fixture, markets=())
         return self._ok(at)
@@ -644,6 +650,8 @@ class CaptureSource:
         head = listed.fixture if listed is not None else None
         if max(detail.closed_at, listed.closed_at if listed is not None else 0.0) > detail.complete_at:
             fx = replace(fx, status=CLOSED)
+        elif detail.missing_at:
+            fx = replace(fx, status=SUSPENDED)
         if (head is not None and head.confirmed_at >= detail.complete_at and _schedule_differs(fx, head)):
             # Zoznam vie zápas uzavrieť, nie posunúť platnosť starého detailu na neskorší štart.
             starts = [at for at in (fx.start, head.start) if at is not None]
@@ -682,12 +690,10 @@ class CaptureSource:
         return {slug: p["start"] for slug in p["menus"]}
 
     def _settle(self) -> None:
-        """Zápas, ktorý v úplne prejdenom okne (menu × dni alebo bez-date reťazec) posledného prechodu nebol,
-        zdroj v ňom neponúka.
+        """Neúplný prechod nič nemaže. Absencia v dokončenom prehľade sama nevyvracia detail.
 
-        Mazanie je fail closed: neúplný prechod (chýbajúci/chybový koniec, iný počet reťazcov,
-        menu bez reťazca) nemení nič. Čerstvý detail z toho istého prechodu znamená, že zápas
-        existuje (len nebol v tejto strane) – taký sa tiež nemaže.
+        Po prvom výpadku detail pozastavíme bez obnovy cien. Odstránenie vyžaduje ďalší
+        úplný prechod po TTL; obnoviť ponuku môže iba novší úplný PREMATCH detail.
         """
         swept = self._swept()
         if not swept:
@@ -695,6 +701,7 @@ class CaptureSource:
         seen = self._pass["seen"]
         chains = self._pass["chains"]
         all_date_slugs = {s for (_, d), ch in chains.items() if d == "" for s in ch.get("slugs", ())}
+        ttl = self._ttl()
         for eid, listed in list(self._listed.items()):
             in_date_chain = (listed.slug, listed.day) in chains
             in_all_chain = listed.slug in all_date_slugs
@@ -704,8 +711,17 @@ class CaptureSource:
             if start is None or listed.fixture.confirmed_at >= start or eid in seen:
                 continue
             detail = self._details.get(eid)
-            if detail is not None and detail.fixture.confirmed_at >= start:
-                continue
+            if detail is not None:
+                if detail.complete_at >= start:
+                    continue
+                if detail.complete_at:
+                    if not detail.missing_at:
+                        detail.missing_at = self._pass["last_at"]
+                        continue
+                    if start < detail.missing_at + ttl:
+                        continue
+                elif detail.fixture.confirmed_at >= start:
+                    continue
             del self._listed[eid]
             self._details.pop(eid, None)
             self._incomplete_attempts.pop(eid, None)
@@ -841,11 +857,12 @@ class CaptureSource:
                          start if start is not None else math.inf, eid)
                 edge = start if start is not None else math.inf
                 inc_count = self._incomplete_attempts.get(eid, (0, 0.0))[0]
-                single_ok = self._single_market_list_ok(detail, listed, now, ttl)
+                recheck = detail is not None and bool(detail.missing_at)
+                single_ok = not recheck and self._single_market_list_ok(detail, listed, now, ttl)
                 if single_ok:
                     single_ok_count += 1
-                if detail is None:
-                    last, keys, detail_at, eligible_keys = None, None, 0.0, 0
+                if detail is None or recheck:
+                    last, keys, detail_at, eligible_keys = None, None, detail.fixture.confirmed_at if detail else 0.0, 0
                 else:
                     last, deadlines = detail.timing()
                     keys = 0 if single_ok else (
