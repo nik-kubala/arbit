@@ -41,7 +41,10 @@ export class TransportTimer {
     }
     if (p.type !== 'XHR' && p.type !== 'Fetch') return;
     if (!HTTP_RE.test((p.request && p.request.url) || '') || !Number.isFinite(p.timestamp)) return;
-    this.requests.set(p.requestId, {timestamp: p.timestamp, redirect: false});
+    const entry = {timestamp: p.timestamp, redirect: false};
+    // Uchovávaj iba triedu, nikdy URL, telo ani kľúč relácie. Súbežné odpovede môžu prísť naopak.
+    if (this.classify) entry.latencyClass = this.classify(p.request);
+    this.requests.set(p.requestId, entry);
     if (this.requests.size > MAX_PENDING) this.requests.delete(this.requests.keys().next().value);
   }
 
@@ -73,7 +76,7 @@ export class TransportTimer {
     if (!(latencyMs >= 0) || !(queueWaitMs >= 0)) return;   // nekonzistentné časovanie = neznáme
     this.measurements++;
     if (this.onMeasurement) {
-      try { this.onMeasurement(queueWaitMs, latencyMs); } catch (_) {}
+      try { this.onMeasurement(queueWaitMs, latencyMs, e.latencyClass); } catch (_) {}
     }
   }
 }
@@ -88,8 +91,9 @@ export function wireTransportTiming({session, col} = {}) {
   if (!rate || typeof rate.useTransportTiming !== 'function') return null;
   rate.useTransportTiming();
   const timer = new TransportTimer();
-  timer.onMeasurement = (queueWaitMs, requestLatencyMs) => {
-    try { rate.recordTransportTiming(queueWaitMs, requestLatencyMs); } catch (_) {}
+  if (rate.latencyClass) timer.classify = request => rate.latencyClass(request);
+  timer.onMeasurement = (queueWaitMs, requestLatencyMs, latencyClass) => {
+    try { rate.recordTransportTiming(queueWaitMs, requestLatencyMs, latencyClass); } catch (_) {}
     if (typeof col.recordRtt === 'function') {
       try { col.recordRtt(requestLatencyMs / 1000); } catch (_) {}
     }

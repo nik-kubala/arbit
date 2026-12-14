@@ -286,6 +286,70 @@ const F2_HOURS = 72;              // hodiny UTC, nie lokálne kalendárne dni
 const F2_TTL = 300;               // kandidátsky TTL PREMATCH (C2 unified_300s), nezvyšovať kvôli F2
 // Každá povolená kategória začína plným kolom; zúžené kolo musí potvrdiť brána.
 
+// R10: p95 zoznamov 28 / ostatných 1517 / 120 ms. Spoločná EWMA závisí od podielu
+// futbalu, nie iba od spomalenia. Mení sa len test latencie, nie rozpočet ani surové RTT.
+class SynottipRate extends AdaptiveRate {
+  constructor(...args) {
+    super(...args);
+    const saved = this.d.load?.()?.synottip_latency;
+    this.references = {football: 1500, lists: 120, detail: this.baseline || 120};
+    for (const key of Object.keys(this.references)) {
+      const ms = saved?.[key];
+      if (Number.isFinite(ms) && ms > 0 && ms <= FETCH_TIMEOUT * 1000) this.references[key] = ms;
+    }
+  }
+  reset(now) {
+    super.reset(now);
+    this.samples = {football: [], lists: [], detail: [], unknown: []};
+  }
+  latencyClass(request) {
+    const prefix = SITES.synottip.origin + API;
+    if (request.method !== 'POST') return;
+    if (request.url === prefix + 'GetWebStandardEventExt') return 'detail';
+    if (request.url !== prefix + 'GetWebStandardEvents' || !request.postData) return;
+    try {
+      const id = Number(JSON.parse(request.postData).CategoryID);
+      if (Number.isSafeInteger(id) && id > 0) return id === 28 ? 'football' : 'lists';
+    } catch { /* Neúplný POST: pôvodný prah. */ }
+  }
+  recordTransportTiming(queue, ms, key = 'unknown') {
+    const before = this.timed;
+    super.recordTransportTiming(queue, ms);
+    if (this.timed > before) this.samples[key].push(ms);
+  }
+  latencyExceeded(p95) {
+    if (!this.transportTimed || this.samples.unknown.length === this.timed) return super.latencyExceeded(p95);
+    let slow = 0;
+    for (const [key, values] of Object.entries(this.samples)) {
+      const n = values.length, base = this.references[key] ?? this.baseline;
+      if (!n || !base) continue;
+      const threshold = Math.max(1.8 * base, base + 150);
+      let over = 0;
+      for (const ms of values) if (ms > threshold) over++;
+      // Menšinová trieda sa nesmie stratiť pod 5 % celku. Nestačí jediná odľahlá vzorka.
+      if (key !== 'unknown' && over >= 2 && over * 20 > n) return true;
+      slow += over;
+    }
+    // p95(latencia / vlastný prah) > 1, bez prepisu meraní pre Inspector a F2.
+    return slow * 20 > this.timed;
+  }
+  learnLatency(p95, braked) {
+    super.learnLatency(p95);
+    const next = {...this.references};
+    for (const key of Object.keys(next)) {
+      const values = this.samples[key];
+      if (values.length < 20) continue;
+      const tail = values.sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1];
+      // Na minime musí do rozpočtu vojsť aj samotná menšinová trieda.
+      if (!braked || tail * this.current <= 1000) next[key] = 0.8 * next[key] + 0.2 * tail;
+    }
+    this.references = next;
+  }
+  save(extra) {
+    super.save({...extra, synottip_latency: this.references});
+  }
+}
+
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted,
   //     say(...), cfg, load(), save(obj), api?}; load/save sú merge (main.mjs `collectorState`) a kľúč relácie v nich nikdy nie je.
@@ -313,7 +377,8 @@ export class TiposCollector {
     // Preto sa regulátor dostáva s kópiou cfg, kde chýbajúci `${site}_hard_max_rps` doplní hardLimit.
     const rateCfg = {...c};
     if (!Number.isFinite(Number(rateCfg[k + '_hard_max_rps']))) rateCfg[k + '_hard_max_rps'] = hardLimit;
-    this.limiter = new AdaptiveRate({...d, cfg: rateCfg}, k, this.rpsMax, 1, hardLimit, false, 0.2);
+    const Rate = k === 'synottip' ? SynottipRate : AdaptiveRate;
+    this.limiter = new Rate({...d, cfg: rateCfg}, k, this.rpsMax, 1, hardLimit, false, 0.2);
     this.listSec = Math.max(5, Number(c[k + '_list_sec']) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c[k + '_hours']) || 32));
     const st = (d.load && d.load()) || {};

@@ -94,6 +94,12 @@ export class AdaptiveRate {
       this.waitCount++;
     }
   }
+  latencyExceeded(p95) {
+    return this.baseline && p95 > Math.max(this.baseline * 1.8, this.baseline + 150);
+  }
+  learnLatency(p95) {
+    this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * p95 : p95;
+  }
   observe(startedAt, outcome, kind, demand = false, retry = 0) {
     if (outcome === 'no_request') return;
     const now = this.d.now();
@@ -128,14 +134,13 @@ export class AdaptiveRate {
       const m = this.lastWindow = this.stats(now);
       const timingReady = !this.transportTimed || this.timed >= 20;
       if (this.n >= 20 && this.transient / this.n >= 0.05) this.brake(now, 'transient_errors');
-      else if (timingReady && this.n >= 20 && this.baseline && m.latency_ms.p95 > Math.max(this.baseline * 1.8, this.baseline + 150)) {
+      else if (timingReady && this.n >= 20 && this.latencyExceeded(m.latency_ms.p95)) {
         // Na minime sa tempo už nezníži. Uč sa aj tu, len ak všetko uspelo v rámci rozpočtu p95.
         if (this.current === this.floor && this.ok === this.n && m.latency_ms.p95 * this.current <= 1000)
-          this.baseline = 0.8 * this.baseline + 0.2 * m.latency_ms.p95;
+          this.learnLatency(m.latency_ms.p95, true);
         this.brake(now, 'latency');
       } else if (timingReady && this.n >= 20 && m.latency_ms.p95 !== null && m.success_rate >= 0.98) {
-        const p95 = m.latency_ms.p95;
-        this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * p95 : p95;
+        this.learnLatency(m.latency_ms.p95, false);
         this.strikes = 0;
         // Naučený limit sa uvoľňuje pomaly: +5 % za každé 2 h bez nového limitu.
         if (this.limit !== null && now - this.limitAt >= 7200) { this.limit = Math.min(this.hard, this.limit * 1.05); this.limitAt = now; }
