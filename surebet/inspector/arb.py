@@ -47,6 +47,11 @@ from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
 from .arb_history import SCAN_ABSENT_CAUSE, _fingerprint as _archive_fingerprint
 from .revalidator import ArbRevalidator, _opp_fingerprint
 log = logging.getLogger("surebet.inspector")
+_timing = log.getChild("timing")
+if not _timing.hasHandlers():
+    _timing.addHandler(logging.StreamHandler())
+    _timing.setLevel(logging.INFO)
+    _timing.propagate = False
 SCAN_SEC = 2.0
 KEEP_INVALID_SEC = 600.0
 KEEP_INVALID_MAX = 200
@@ -2072,7 +2077,7 @@ class ArbSearch:
         check, summary_a, metrics_a = self._lane_run(self.lanes["A"], inp, None, run_id, mark)
         mark("commit_and_review")
         if inp.seq <= 12 or check.at - inp.now >= 5 or phases["journal"][0] + phases["ops"][0] >= 1000:
-            log.info("Arb seq=%d check_ms=%.1f wall/cpu_ms=%s", inp.seq, (check.at - inp.now) * 1000, phases)
+            _timing.info("Arb seq=%d check_ms=%.1f wall/cpu_ms=%s", inp.seq, (check.at - inp.now) * 1000, phases)
         lane_b = self.lanes.get("B")
         if lane_b is None:
             return 0.0
