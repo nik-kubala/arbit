@@ -447,10 +447,22 @@ def _sem_out(s: Semantics | None, compact: bool = False) -> dict | None:
     return out
 
 
+# Iba nemenné skalárne významy. Ceny, čas, ID ani natívne extra sem nepatria.
+_shared_semantics = lru_cache(maxsize=2048, typed=True)(Semantics)
+
+
 def _sem_in(d: Mapping) -> Semantics:
     if type(d) is dict and "parts" not in d and "family" in d and "way" in d:
-        return Semantics(_text(d["family"]), d["way"], _text(d.get("period", MATCH)),
-                         _text(d.get("scope", REGULATION)), _text(d.get("unit")), d.get("line"), _text(d.get("side")))
+        family, way = d["family"], d["way"]
+        period, scope = d.get("period", MATCH), d.get("scope", REGULATION)
+        unit, line, side = d.get("unit"), d.get("line"), d.get("side")
+        # -0.0 a +0.0 majú rovnaký kľúč, ale rozdielny zápis na drôte.
+        if (type(way) is int and way in (2, 3)
+                and (line is None or type(line) is float and line != 0 and math.isfinite(line))
+                and all(v is None or type(v) is str and len(v) <= 96
+                        for v in (family, period, scope, unit, side))):
+            return _shared_semantics(family, way, period, scope, unit, line, side)
+        return Semantics(_text(family), way, _text(period), _text(scope), _text(unit), line, _text(side))
     parts = d.get("parts") if _as_map(d) is not None else None
     if parts is not None and not isinstance(parts, list):
         raise ContractError("Semantics: parts musí byť zoznam")

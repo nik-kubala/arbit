@@ -236,6 +236,15 @@ revíziu registra, hranicu každého zdroja, každú expiráciu aj každý vekov
 Rovnosť je ešte platná. Prechod jednej hranice ani krok času späť nesmie zakryť
 zmenu ďalšej. Nová projekcia má vlastné číslo aj po čiastočnom vypršaní ponuky.
 
+Po zmene člena jednoduchej skupiny sa podpisy čítajú priamo z riadkov cien
+v poradí zdrojov. Výmena strán, vnorené pohľady a prázdne riadky vyžadujú
+zlúčený pohľad. Čítače zdieľajú najviac 2 048 nemenných jednoduchých významov
+trhov, nie ich identifikátory, kurzy ani časy potvrdenia.
+
+Pri diagnostických skupinách Inspectora platia rovnaké pravidlá prepočtu.
+Zdieľajú nemenné ceny, nie dôkaz identity. Diagnostika zostáva neoverená
+aj pri zásahu do pamäte a nohy odkazujú na kurzy aktuálneho pohľadu.
+
 Pre každú dráhu Inspectora `ArbMemo` porovnáva obsah a aktuálnu platnosť
 kurzov, nie samotný posun času potvrdenia. Výsledok vždy viaže na aktuálne
 nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kurzami

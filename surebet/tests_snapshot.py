@@ -30,6 +30,51 @@ def _boundaries(group, sources, now):
     assert not memo.failures
 
 
+def _diagnostic(now):
+    from itertools import combinations
+    from .inspector import arb, confidence
+    from .models import Resolution
+    from .publication_tests import _duo, _fixture
+
+    left, right = _duo().values()
+    m = left.markets[0]
+    left = replace(left, markets=(replace(m, max_age=10.),))
+    memo = ArbMemo()
+
+    def export(fx, book):
+        store = OddsStore(Clock(now), identity_index=True)
+        assert store.apply(snap([fx], now, book=book)).status == APPLIED
+        [ev], _ = bridge.export(store, book, False, now)
+        return ev
+
+    a, b = export(left, 'AlphaSK'), export(right, 'BetaSK')
+    c = export(_fixture('GammaSK', '3', 'Alpha One', 'Alpha Two', 2.1, 1.8), 'GammaSK')
+    ids = a.id, b.id, c.id
+    previous = a.markets['h2h']['home'][0]
+    # Duplicitná cena: Gamma nahradí Alphu až PO hraničnom čase.
+    for t, rel in ((0., 'same'), (5., 'same'), (5.01, 'same'), (6., 'swapped'),
+                   (6., 'same'), (31., 'same'), (0., 'same')):
+        pairs = tuple(confidence.Pair(x, y, 90, rel if b.id in (x, y) else 'same', 100, 100, 0, (), ())
+                      for x, y in combinations(ids, 2))
+        plan = confidence.Candidates([(ids, pairs)], {})
+        options = dict(now=now + t, engine=memo)
+        results = list(arb.ArbSearch._diagnostic_opps([[a], [b], [c]], Resolution([]), plan, options, 'v1'))
+        if rel == 'swapped' or t == 31.:
+            assert not results
+            continue
+        [(tip, rating, native)] = results
+        assert tip.klass == 'provisional' and not tip.identity_verified and not tip.event.identity_proof
+        assert tip.event.registry_revision == 'v1' and rating['score'] == 90
+        winner = c if t > 5. else a
+        leg = next(l for l in tip.legs if l.outcome == 'home')
+        assert leg.quote is native[winner.id].markets['h2h']['home'][0]
+    a = export(left, 'AlphaSK')
+    [(tip, _, _)] = arb.ArbSearch._diagnostic_opps([[a], [b], [c]], Resolution([]), plan, options, 'v2')
+    q = next(l.quote for l in tip.legs if l.bookmaker == 'AlphaSK')
+    assert q is a.markets['h2h']['home'][0] and q.continuity != previous.continuity
+    assert tip.event.registry_revision == 'v2' and not memo.failures
+
+
 def run():
     clock = Clock(1000.)
     store = OddsStore(clock, identity_index=True)
@@ -104,6 +149,13 @@ def run():
     cache = ArbMemo()
     for t in (1005., 1005.01, 1005., 1006.):
         assert cache.signatures([joined], t, None) == [signature(joined, t, None)]
+    # Rovnaký výsledok z dvoch natívnych trhov v dvoch pohľadoch. Poradie určuje index nohy.
+    for left, right in ((1005., 1006.), (1007., 1005.), (1004., 1008.)):
+        left_view = original.markets.retime(left)
+        right_view = original.markets.retime(right)
+        paired = replace(original, markets=left_view.join(right_view, False))
+        assert cache.signatures([paired], 1005., 5.) == [signature(paired, 1005., 5.)]
+    assert not cache.failures
     [later], _ = bridge.export(collision, 'BookA', False, 1006.)
     assert later.markets['range']['0:0'][0].price == 9.
     c, rc, z = read(delta(1003., 3, 2, market_confirmed=(('f', 'w', 1003.),)))
@@ -150,4 +202,5 @@ def run():
         assert publication.validate(tip, registry, NOW) is None
     assert engine.hits == 1 and engine.misses == 2
     _boundaries(group, sources, NOW)
+    _diagnostic(NOW)
     print('Snapshot, heartbeat, concurrent identity, registry and publication OK')

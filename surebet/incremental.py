@@ -53,14 +53,15 @@ def market_signature(m: str, outs: dict, now: float, max_age_sec: float | None) 
 
 
 def _bits(q, now, max_age_sec):
-    p = q.price
+    return _price_bits(q.price, q.expires, q.updated, now, max_age_sec)
+
+
+def _price_bits(p, expires, updated, now, max_age_sec):
     if not ((1 < p < _INF) if type(p) in (float, int) else arbitrage.valid_price(p)):
         return 0  # neplatná cena: _fresh ani _undated nečítajú čas
-    bits = 3 if q.expires is None or now <= q.expires else 1
-    if max_age_sec:
-        u = q.updated
-        if isinstance(u, (int, float)) and math.isfinite(u):
-            bits |= 12 if now - u <= max_age_sec else 4
+    bits = 3 if expires is None or now <= expires else 1
+    if max_age_sec and isinstance(updated, (int, float)) and math.isfinite(updated):
+        bits |= 12 if now - updated <= max_age_sec else 4
     return bits
 
 
@@ -102,6 +103,32 @@ def _snapshot_key(snap: SnapshotMarkets, registry, now: float, max_age_sec) -> t
             tuple(d is None or now <= d for d in snap.deadlines),
             tuple(now <= e for e in snap.expiries),
             tuple(now - u <= max_age_sec for u in snap.updates) if max_age_sec else ())
+
+
+def _native_signatures(mk, now, max_age_sec):
+    """Prepočet po zmene člena bez materializácie celej skupiny. Poradie ako v SnapshotMarkets._build."""
+    if any(swapped or not src.single for src, swapped in mk._parts):
+        return None
+    sources = [(src._data, src.deadlines[0]) for src, _ in mk._parts]
+    result = dict.fromkeys(m for data, _ in sources for m in data)
+    for m in result:
+        outs = {}
+        for data, deadline in sources:
+            rows = data.get(m)
+            if rows is None:
+                continue
+            if not rows:
+                return None
+            for role, book, price, _, at, _, end, _, token in rows:
+                expires = end if deadline is None or end <= deadline else deadline
+                bits = _price_bits(price, expires, at, now, max_age_sec)
+                outs.setdefault(role, []).extend((book, price if bits else None, bits, token))
+        row = [m, len(outs)]
+        for role, values in outs.items():
+            row.extend((role, len(values) // 4))
+            row.extend(values)
+        result[m] = tuple(row)
+    return result
 
 
 def signature(ev: Event, now: float, max_age_sec: float | None) -> dict[str, tuple]:
@@ -229,15 +256,24 @@ class ArbMemo:
                 hits += len(oldsig)
                 out.append(oldsig)
                 continue
-            sig = {}
-            for m, outs in mk.items():
-                prev = oldsig.get(m)
-                if prev is not None and _unchanged(prev, outs, now, max_age_sec):
-                    hits += 1
-                    sig[m] = prev
-                else:
-                    misses += 1
-                    sig[m] = market_signature(m, outs, now, max_age_sec)
+            sig = _native_signatures(mk, now, max_age_sec) if snap and old is not None else None
+            if sig is not None:
+                for m, row in sig.items():
+                    if oldsig.get(m) == row:
+                        hits += 1
+                        sig[m] = oldsig[m]
+                    else:
+                        misses += 1
+            else:
+                sig = {}
+                for m, outs in mk.items():
+                    prev = oldsig.get(m)
+                    if prev is not None and _unchanged(prev, outs, now, max_age_sec):
+                        hits += 1
+                        sig[m] = prev
+                    else:
+                        misses += 1
+                        sig[m] = market_signature(m, outs, now, max_age_sec)
             cache[ekey] = [gen, sig, key]
             out.append(sig)
         self.sig_hits += hits

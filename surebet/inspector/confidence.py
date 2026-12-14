@@ -596,7 +596,7 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
 
 
 def merge(members: tuple[str, ...], pairs: tuple[Pair, ...], native: dict[str, Event]) -> Event:
-    event = matcher._copy(native[members[0]])
+    event = matcher._copy(native[members[0]], snapshot=True)
     matcher._promote(event, 0)
     event.identity_proof = None
     orientation = {p.b: p.orientation for p in pairs if p.a == members[0]}

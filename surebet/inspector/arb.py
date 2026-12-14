@@ -321,7 +321,8 @@ class Lane:
                                                       stamp_changed=0, native_invalid=0, below_threshold=0)
             if plan.groups:
                 before = len(comp.found)
-                for sb, rating, native in ArbSearch._diagnostic_opps(ph.exports, resolved, plan, options):
+                for sb, rating, native in ArbSearch._diagnostic_opps(
+                        ph.exports, resolved, plan, options, inp.evidence.revision):
                     if rating["score"] < self.params["min_confidence"]:
                         diag["below_threshold"] += 1
                         comp.sigs[sb_sig(sb)] = {"stage": "below_threshold", "verified": False,
@@ -1984,7 +1985,7 @@ class ArbSearch:
         return metrics_b["seconds"]
 
     @staticmethod
-    def _diagnostic_opps(exports, resolved, plan, options):
+    def _diagnostic_opps(exports, resolved, plan, options, registry_revision):
         native = {event.id: event for events in exports for event in events}
         proven = {mid: frozenset(ev.members) for ev in resolved.confirmed if ev.identity_proof for mid in ev.members}
         pairs_by_event = {}
@@ -1993,6 +1994,7 @@ class ArbSearch:
             if sum(bool(native[mid].markets) for mid in members) < 2:
                 continue
             ev = confidence.merge(members, pairs, native)
+            ev.registry_revision = registry_revision
             groups.append(ProvisionalGroup(ev, ["identity_unverified"], list(members)))
             pairs_by_event[ev.id] = pairs
         if not groups:

@@ -1732,6 +1732,14 @@ def test_wire_nested_semantics_and_native_extras() -> None:
     assert len(head + row + end) < len(plain) * 0.65
 
 
+def test_wire_distinguishes_numeric_lines() -> None:
+    # Rovnosť Pythonu nerozlišuje 1 od 1.0 ani zápornú nulu od kladnej.
+    markets = [two(str(i), Semantics(TOTALS, 2, unit="goals", line=line), 2., 2.)
+               for i, line in enumerate((1, 1., 0., -0., 1.0000000000000002, -1.))]
+    batch = snap([fix("f", markets, 1000.)], 1000.)
+    assert b"".join(iter_json(from_json(to_json(batch)))) == b"".join(iter_json(batch))
+
+
 def test_wire_exact_native_numbers() -> None:
     """Široké natívne ID nie je float; hraničné ceny ani časy sa nesmú zaokrúhliť."""
     now = 1797160100.1234567
