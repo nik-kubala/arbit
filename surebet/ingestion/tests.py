@@ -783,6 +783,37 @@ def test_bridge_empty_roles() -> None:
     assert original.markets['h2h']['home'][0].expires == 1030.
 
 
+def test_bridge_rejected_market_expiry() -> None:
+    winner = winner3("w", 2., 3., 4., confirmed_at=1000.)
+    b = two("b", Semantics(BTTS, 2), 1.8, 1.9, confirmed_at=1006., max_age=2.)
+    for rejected, reason in (
+        (replace(b, selections=tuple(replace(s, status=SUSPENDED) for s in b.selections)), "no_offered_selection"),
+        (replace(b, selections=tuple(replace(s, extra={"min_multiple": 2}) for s in b.selections)), "combo_only"),
+        (replace(b, extra={"min_multiple": 2}), "combo_only"),
+    ):
+        store = OddsStore(Clock(1000.), identity_index=True)
+        assert store.apply(snap([fix("f", [winner, rejected], 1000.)], 1000.)).status == APPLIED
+
+        def export(at, why):
+            [ev], report = bridge.export(store, "BookA", False, at)
+            assert report.market_rejections == {why: 1}
+            assert report.quotes == 3 and set(ev.markets) == {"h2h"}
+            assert ev.markets["h2h"]["home"][0].expires == 1030.
+            return ev.markets
+
+        original = export(1001., reason)
+        assert export(1008., reason) is original
+        # Zákaz na úrovni trhu predchádza kontrole času, na úrovni výberu až po nej.
+        if rejected.extra:
+            assert export(1009., reason) is original
+        else:
+            export(1008.01, "stale")
+            export(1008., reason)
+            future = export(1000., "clock_ahead")
+            assert export(1000.5, "clock_ahead") is not future
+            export(1001., reason)
+
+
 def test_bridge_clock_and_price() -> None:
     now = 1000.
     store = OddsStore(Clock(now), identity_index=True)

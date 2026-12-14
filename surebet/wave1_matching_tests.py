@@ -640,6 +640,22 @@ def test_c3_overlap_producer_and_consumer_contract() -> None:
         assert snap.books["NikeSK"]["n10"].identity_provenance in overlap_contract.PROVENANCE_VERIFIED
         assert snap.books["FortunaSK"]["f10"].priority_multiplier() < 1.0
 
+        from .models import SnapshotMarkets
+
+        def part(book, line):
+            row = ("over", book, 2.0, "", now, book, now + 60, "", (book, 1, 1))
+            return SnapshotMarkets.native({line: (row,), "h2h": ()}, None, 1, (), ())
+
+        ev = verified_evs[0]
+        siblings = part("TipsportSK", "totals_2.5").join(part("Chance", "totals_3.5"), False)
+        ev.markets = siblings
+        assert overlap_export._compatible_market_families(ev) == 0
+        ev.markets = siblings.join(part("NikeSK", "totals_4.5"), False)
+        assert overlap_export._compatible_market_families(ev) == 1
+        assert ev.markets._view is None  # čítanie priorít nesmie zostrojiť kurzy celého zápasu
+        ev.markets = ev.markets.mutable()
+        assert overlap_export._compatible_market_families(ev) == 1
+
         # Revokácia zmiznutých zápasov
         payload2 = prod.build_and_publish(verified_events=[], now=now + 10.0)
         assert payload2["version"] == payload["version"] + 1

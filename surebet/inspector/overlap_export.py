@@ -33,7 +33,7 @@ from ..ingestion.overlap import (
     parse_overlap_snapshot,
 )
 from ..markets import parse as parse_market
-from ..models import Event, Surebet
+from ..models import Event, SnapshotMarkets, Surebet
 
 
 def _parse_member(member_id: str) -> tuple[str, str] | None:
@@ -48,11 +48,24 @@ def _parse_member(member_id: str) -> tuple[str, str] | None:
 def _compatible_market_families(event: Event) -> int:
     """Počet kanonických rodín trhov, na ktorých sa prekrývajú aspoň 2 rôzne rodiny stávkoviek."""
     fams_books: dict[str, set[str]] = {}
-    for mkey, outcomes in (event.markets or {}).items():
+    markets = event.markets
+    if isinstance(markets, SnapshotMarkets) and all(
+        not swapped and src.single for src, swapped in markets._parts
+    ):
+        # Bez zámeny strán je zlúčenie iba zjednotením kníh. Deadline nemení príslušnosť k rodine.
+        for src, _ in markets._parts or ((markets, False),):
+            for mkey, rows in src._data.items():
+                if not rows:
+                    continue
+                books = fams_books.setdefault(parse_market(mkey).family, set())
+                for row in rows:
+                    if row[1]:
+                        books.add(book_family(row[1]))
+        return sum(len(books) >= 2 for books in fams_books.values())
+    for mkey, outcomes in (markets or {}).items():
         if not outcomes:
             continue
-        mfam = parse_market(mkey).family
-        bset = fams_books.setdefault(mfam, set())
+        bset = fams_books.setdefault(parse_market(mkey).family, set())
         for quotes in outcomes.values():
             for q in quotes:
                 if q.bookmaker:

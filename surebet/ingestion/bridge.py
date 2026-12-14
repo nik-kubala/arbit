@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from math import inf
 
 from ..models import Event, Quote, SnapshotMarkets
 from . import am01
@@ -105,9 +106,9 @@ def _availability_at(fx: Fixture, m: Market, now: float) -> tuple[str | None, fl
                 has_single = True
                 break
     if not has_offered:
-        return "no_offered_selection", None
+        return "no_offered_selection", at
     if not has_single:
-        return "combo_only", None
+        return "combo_only", at
     return None, at
 
 
@@ -279,6 +280,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     before, count = rep.markets_exported, rep.quotes
     compact = cache is not None and revision is not None and token is not None and not fx.live and not origin
     reusable = compact
+    rejected_until = inf
     rows = {} if compact else None
     updates = set()
     for i, key in st.supported:
@@ -286,8 +288,11 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         why, at = _availability_at(fx, m, now)
         if why:
             rejections[why] += 1
-            # Aj pri rovnakých dátach sa môže zmeniť dôvod zamietnutia.
-            if why in ("clock_ahead", "no_offered_selection", "combo_only"):
+            # Len zamietnutie po kontrole času prejde na stale. Jeho TTL patrí
+            # do platnosti reportu, nie do expirácie exportovaných kurzov.
+            if at is not None:
+                rejected_until = min(rejected_until, at + (m.max_age or fx.max_age))
+            elif why == "clock_ahead":
                 reusable = False
             continue
         assert at is not None
@@ -346,7 +351,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         return None
     if reusable:
         cache[1][fx.id] = _Export(st, bookmaker, fx, source, token, now, deadline, revision, ev.markets,
-                                  min(ends), rejections, role_less,
+                                  min(min(ends), rejected_until), rejections, role_less,
                                   rep.markets_exported - before, rep.quotes - count)
     return ev
 

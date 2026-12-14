@@ -245,6 +245,13 @@ Pri diagnostických skupinách Inspectora platia rovnaké pravidlá prepočtu.
 Zdieľajú nemenné ceny, nie dôkaz identity. Diagnostika zostáva neoverená
 aj pri zásahu do pamäte a nohy odkazujú na kurzy aktuálneho pohľadu.
 
+Pri výpočte počtu spoločných rodín trhov číta Inspector knihy priamo
+z natívnych riadkov. Pri výmene strán alebo vnorených skupinách používa
+zlúčený pohľad. Výsledok určuje prioritu, nie platnosť kurzu.
+Pri `no_offered_selection` a `combo_only` po kontrole času môže `bridge`
+znovu použiť prehľad len do najbližšej expirácie vrátane zamietnutých trhov.
+Táto hranica neskracuje platnosť iných kurzov. `clock_ahead` sa prepočíta vždy.
+
 Pre každú dráhu Inspectora `ArbMemo` porovnáva obsah a aktuálnu platnosť
 kurzov, nie samotný posun času potvrdenia. Výsledok vždy viaže na aktuálne
 nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kurzami
