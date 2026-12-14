@@ -13,6 +13,8 @@ Type=simple
 User=surebet-server
 Group=surebet-server
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# glibc: obmedz počet arén krátko žijúcich HTTP vlákien iba v bráne.
+Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/etc/surebet-server/gateway.env
 EnvironmentFile=/etc/surebet-server/secrets.env
 WorkingDirectory=/var/lib/surebet-server/gateway

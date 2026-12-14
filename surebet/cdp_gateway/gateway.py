@@ -1325,9 +1325,6 @@ class Gateway:
                     pkg = site.source.status()
                 except Exception as e:
                     pkg = {"error": f"{type(e).__name__}: {e}"}
-                bounded = _bounded(pkg)
-                if bounded == {"_truncated": True} and isinstance(pkg, dict) and pkg.get("market_review"):
-                    bounded = _bounded({"_truncated": True, "market_review": pkg["market_review"]})
                 sites[name] = {
                     "bookmaker": site.source.info.bookmaker, "state": state, "reason": reason,
                     "since": st["since"], "by": st["by"],
@@ -1378,10 +1375,12 @@ def _source_summary(name: str, v, now: float) -> dict:
         newest = f.confirmed_at if newest is None else max(newest, f.confirmed_at)
         if f.confirmed_at + f.max_age >= now:
             fresh += 1
+        markets += len(f.markets)
         for m in f.markets:
-            markets += 1
             selections += len(m.selections)
-            priced += sum(1 for s in m.selections if s.offered)
+            for selection in m.selections:
+                if selection.offered:
+                    priced += 1
     return {"name": name, "usable": v.usable, "state": v.state, "reasons": list(v.reasons),
             "age": None if v.age is None else round(v.age, 1), "fixtures": len(v.fixtures), "fresh_fixtures": fresh,
             "markets": markets, "selections": selections, "priced": priced, "newest_confirmed_at": newest,
