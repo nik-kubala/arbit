@@ -1098,13 +1098,14 @@ def _im_retryable(e: BaseException) -> bool:
 class ArbSearch:
     def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None,
                  overlap_producer=None, revalidator=None, review_queue=None, registry_path: str | None = None,
-                 archive_writer=None, incorrect_match_journal=None):
+                 archive_writer=None, incorrect_match_journal=None, telegram_alerter=None):
         self.hub, self._clock, self.interval = hub, clock, interval
         self.overlap_producer = overlap_producer
         self.review_queue = review_queue
         self.registry_path = registry_path or config.MATCH_STORE_FILE
         self._incorrect_match_journal_path = str(self.registry_path) + ".incorrect-match-journal.sqlite3"
         self._incorrect_match_journal = incorrect_match_journal
+        self.telegram_alerter = telegram_alerter
         self._imj_drain_lock = threading.Lock()
         self._im_review_inflight: set[str] = set()
         self._im_review_lock = threading.Condition(threading.Lock())
@@ -1140,7 +1141,29 @@ class ArbSearch:
         self.lanes: dict[str, Lane] = {}
         self._sync(self.profiles.snapshot(), self._clock())
 
+    def _alert(self, key: str, episode=None) -> None:
+        """Telegram len pre akčnú overenú PREMATCH príležitosť. Volá sa VÝLUČNE mimo
+        _lock (kandidátska epizóda zachytená pod zámkom); refresh pod vlastným
+        zámkom v alerter workeri. Bez injektovaného alertera no-op."""
+        alerter = getattr(self, "telegram_alerter", None)
+        if alerter is None or not getattr(alerter, "enabled", False):
+            return
+
+        def refresh(_):
+            with self._lock:
+                lane = self.lanes.get("A")
+                if lane is None:
+                    return None
+                return next((v for v in lane.view(self.running) if v.get("key") == key), None)
+
+        try:
+            if episode is not None:
+                alerter.notify(refresh(key), refresh=refresh, episode=episode)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Telegram alert zlyhal: %s", type(exc).__name__)
+
     # spätná kompatibilita: produkčná dráha A
+
     @property
     def opps(self) -> dict:
         return self.lanes["A"].opps
@@ -1322,6 +1345,8 @@ class ArbSearch:
         compare.end() patrí pôvodnému behu). Dedup sig sa registruje až po
         admission ACK — výnimka pred ACK retry toho istého sig povolí."""
         claim: tuple[int, str] | None = None
+        _alert_key: str | None = None
+        _alert_episode = None
         try:
             key = str(reval.get("opp_key") or reval.get("key") or "")
             if not key or (self.history is None and getattr(self, "archive_writer", None) is None):
@@ -1389,6 +1414,9 @@ class ArbSearch:
                         self.running = False
                     return
                 self._reval_last[key] = sig          # až po admission ACK
+                if _proved and reval.get("status") == "confirmed" and not opp.get("live"):
+                    _alert_key = key                   # len kandidát; _alert až mimo zámku
+                    _alert_episode = ep_cur
         except Exception as e:  # noqa: BLE001 - fence/snapshot errors outside the write: visible, never silent
             log.error("zápis revalidation prechodu do histórie zlyhal: %s: %s", type(e).__name__, e, exc_info=True)
             with self._lock:
@@ -1399,6 +1427,9 @@ class ArbSearch:
                     self.error = f"{type(e).__name__}: {e}"
                     self.running = False
                     self._wake.set()
+        if _alert_key is not None:
+            self._alert(_alert_key, episode=_alert_episode)
+
     @property
     def runs(self) -> int:
         return self.lanes["A"].runs

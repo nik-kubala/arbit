@@ -1656,6 +1656,8 @@ def run() -> None:
         run_bandwidth()                 # prenos dát zberačov
         from .tests_arbview import run as run_arbview
         run_arbview()                   # karta Arbitráž: LIVE bez Overiť, alokácia, história
+        from .tests_telegram_alerts import run as run_telegram_alerts
+        run_telegram_alerts()           # R7: Telegram len pre overené PREMATCH (mock HTTP)
         test_catalogue_event_link_authority()
         test_server_access()
         test_redesign_operator_shell()

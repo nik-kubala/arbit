@@ -297,8 +297,11 @@ def main(argv: list[str] | None = None) -> int:
     review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
     review_q = ReviewQueue(review_db, registry_path=config.MATCH_STORE_FILE)
     revalidator = ArbRevalidator(hub, review_queue=review_q)
+    from .telegram_alerts import TelegramAlerter
+    _tg = TelegramAlerter.from_env(clock=time.time)   # jediný env-pôvod; bez env disabled no-op
     arb = ArbSearch(hub, profiles=profiles, history=arb_history, archive_writer=archive_writer, overlap_producer=None,
-                    revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE)
+                    revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE,
+                    telegram_alerter=_tg if _tg.enabled else None)
     journal_path = str(config.MATCH_STORE_FILE) + ".incorrect-match-journal.sqlite3"
     _startup_archive_replay(archive_writer, journal_path, arb._im_drain_pending)
     overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
@@ -375,8 +378,11 @@ def main(argv: list[str] | None = None) -> int:
         if ingest is not None:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
-        if arb.stop():
+        stopped = arb.stop()
+        if stopped:
             revalidator.close()
+        _tg.close()
+        if stopped:
             replay_stop.set()
             replay.join(timeout=5)
             if replay.is_alive():
