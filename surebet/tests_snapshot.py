@@ -54,6 +54,18 @@ def run():
     b, s, w = read(delta(1002., 2, 1))
     assert (r.deadline, s.deadline) == (1030., 1032.) and v == w
     assert a.markets.revision == b.markets.revision
+    # Vek vážime každým kurzom vrátane rovnakých časov, nie množinou `updates`.
+    from unittest.mock import patch
+    from .main import _book_stats
+    from .models import Quote
+    mixed = replace(a, markets={'h2h': {'home': [Quote('BookA', 2., updated=970.),
+                                                Quote('BookB', 2.)]}})
+    both = replace(a, markets=b.markets.join(a.markets, False))
+    with patch('surebet.main.time.time', return_value=1010.):
+        assert _book_stats([mixed, both, b]) == {
+            'BookA': {'quotes': 10, 'age_med': 10, 'age_p90': 40},
+            'BookB': {'quotes': 1, 'age_med': None, 'age_p90': None},
+        }
     m = b.markets.join(a.markets, True)
     barrier = Barrier(8)
 

@@ -226,6 +226,11 @@ Zmena tejto hranice nemení pôvodný pohľad ani neobnovuje potvrdenie trhov.
 Zlúčená skupina číta tie isté objekty kurzov ako pôvodné zdroje, pri úprave
 zoznamov sa od nich oddelí. Zmiešané alebo meniteľné dáta idú plným porovnaním.
 
+Scanner počíta `books` z konečných riadkov kurzov bez tvorby objektov `Quote`.
+Každý kurz má vlastnú váhu aj pri rovnakom čase. Pri výmene strán, vnorenej
+skupine alebo prvej knihe v skupine použije zlúčený pohľad, aby zachoval
+poradie kníh aj prípadné kolízie pri prevode kľúčov.
+
 Pri nezmenenej projekcii `ArbMemo` kontroluje poradie a orientáciu zdrojov,
 revíziu registra, hranicu každého zdroja, každú expiráciu aj každý vekový limit.
 Rovnosť je ešte platná. Prechod jednej hranice ani krok času späť nesmie zakryť

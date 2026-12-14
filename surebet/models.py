@@ -86,6 +86,28 @@ class SnapshotMarkets(Mapping):
                                self.expiries + member.expiries, self.updates + member.updates,
                                None, parts + ((member, swapped),))
 
+    def collect_book_ages(self, now, counts, ages) -> bool:
+        """Diagnostika bez tvorby Quote. Pri premapovaní alebo novom poradí kníh použi zlúčený pohľad."""
+        for src, swapped in self._parts:
+            if swapped or not src.single:
+                return False
+            # Prvý výskyt knihy určuje poradie na paneli podľa trhu, nie podľa zdroja.
+            if next((rows[0][1] for rows in src._data.values() if rows), None) not in counts:
+                return False
+        for src, _ in self._parts or ((self, False),):
+            for rows in src._data.values():
+                if not rows:
+                    continue
+                book = rows[0][1]  # natívna projekcia patrí jednej stávkovke
+                counts[book] = counts.get(book, 0) + len(rows)
+                values = ages.get(book)
+                if values is None:
+                    values = ages[book] = []
+                for row in rows:
+                    if row[4]:
+                        values.append(now - row[4])
+        return True
+
     def _build(self):
         markets = {}
         if self.single:

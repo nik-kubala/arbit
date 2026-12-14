@@ -1461,6 +1461,8 @@ def _book_stats(events: list) -> dict:
     """Počet kurzov a vek (medián, 90 %) podľa stávkovky – na kontrolu, či zdroje idú a sú čerstvé."""
     now, ages, cnt = time.time(), {}, {}
     for ev in events:
+        if type(ev.markets) is SnapshotMarkets and ev.markets.collect_book_ages(now, cnt, ages):
+            continue
         for outs in ev.markets.values():
             for qs in outs.values():
                 for q in qs:
