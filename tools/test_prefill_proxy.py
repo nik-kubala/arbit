@@ -1,0 +1,821 @@
+"""Offline tests for tools/prefill_proxy.py relay() contract.
+
+Local mock authenticating upstream proxy + local origin/echo servers only.
+No real providers, no configuration tests (Main owns those).
+"""
+import base64
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from prefill_proxy import relay
+
+
+def basic(user, password):
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+class Buffered:
+    """Socket wrapper keeping bytes past a header block intact."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+
+    def read_until(self, sep=b"\r\n\r\n", limit=65536):
+        while sep not in self.buf:
+            chunk = self.sock.recv(16384)
+            if not chunk:
+                break
+            self.buf += chunk
+            if len(self.buf) > limit:
+                break
+        idx = self.buf.find(sep)
+        if idx < 0:
+            out, self.buf = self.buf, b""
+            return out, b""
+        head = self.buf[: idx + len(sep)]
+        rest = self.buf[idx + len(sep) :]
+        self.buf = b""
+        return head, rest
+
+    def read_exact(self, n):
+        out = self.buf
+        self.buf = b""
+        while len(out) < n:
+            chunk = self.sock.recv(min(16384, n - len(out)))
+            if not chunk:
+                break
+            out += chunk
+        if len(out) > n:
+            self.buf, out = out[n:], out[:n]
+        return out
+
+    def read_some_more(self, first=b""):
+        out = first + self.buf
+        self.buf = b""
+        return out
+
+
+def splice(a_sock, a_leftover, b_sock):
+    """Bidirectional pump. Caller joins threads, then closes BOTH sockets.
+
+    Each pump half-closes the peer write side on EOF/error and then closes
+    its source socket: closing the source unblocks the sibling pump parked
+    in recv() on it, so the pair always terminates once either side ends.
+    Join-then-close in the caller (see MockProxy) avoids closing a socket
+    out from under a pump that has not started yet.
+    """
+    def pump(src, src_leftover, dst):
+        try:
+            if src_leftover:
+                dst.sendall(src_leftover)
+            while True:
+                data = src.recv(16384)
+                if not data:
+                    break
+                dst.sendall(data)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            for fn in (lambda: dst.shutdown(socket.SHUT_WR),
+                       lambda: src.shutdown(socket.SHUT_RDWR),
+                       src.close):
+                try:
+                    fn()
+                except (OSError, ssl.SSLError):
+                    pass
+
+    threads = [
+        threading.Thread(target=pump, args=(a_sock, a_leftover, b_sock), daemon=True),
+        threading.Thread(target=pump, args=(b_sock, b"", a_sock), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def close_quietly(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, ssl.SSLError):
+        pass
+    try:
+        sock.close()
+    except (OSError, ssl.SSLError):
+        pass
+
+
+def parse_head(head):
+    lines = head.decode("iso-8859-1").split("\r\n")
+    start = lines[0] if lines else ""
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return start, headers
+
+
+class OriginHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _record(self, body=b""):
+        lowered = {k.lower(): v for k, v in self.headers.items()}
+        self.server.records.append(
+            (self.command, self.path, lowered, body)
+        )
+
+    def do_GET(self):
+        self._record()
+        body = f"get-ok:{self.path}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        self._record(body)
+        out = b"post-echo:" + body
+        self.send_response(201)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("X-Echo-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+class EchoServer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.conns.append(conn)
+            threading.Thread(target=self._echo, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _echo(conn):
+        try:
+            while True:
+                data = conn.recv(16384)
+                if not data:
+                    break
+                conn.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        close_quietly(self.sock)
+        for c in self.conns:
+            close_quietly(c)
+
+
+class MockProxy(threading.Thread):
+    """Authenticating HTTP proxy. 407 body deliberately leaks what it saw."""
+
+    MARKER = b"UPSTREAM-407-SENSITIVE-MARKER"
+
+    def __init__(self, username, password, tls_context=None, barrier=None, gate=None):
+        super().__init__(daemon=True)
+        self.expected = basic(username, password)
+        self.barrier = barrier
+        # gate: optional (entered, release) Events; handler pauses after
+        # recording/authenticating but before answering, so tests can shut
+        # the relay down with a request genuinely in flight upstream.
+        # release is awaited with a bounded timeout so a buggy relay can
+        # never wedge the mock forever.
+        self.gate = gate
+        self.tls_context = tls_context
+        self.records = []  # (start_line, headers, body)
+        self.client_conns = []
+        self._stopped = threading.Event()
+        raw = socket.socket()
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        raw.bind(("127.0.0.1", 0))
+        raw.listen(16)
+        raw.settimeout(0.2)
+        self.sock = raw
+        self.port = raw.getsockname()[1]
+
+    def run(self):
+        while not self._stopped.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._stopped.is_set():
+                    return
+                continue
+            if self.tls_context is not None:
+                try:
+                    conn = self.tls_context.wrap_socket(conn, server_side=True)
+                except (OSError, ssl.SSLError):
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
+            self.client_conns.append(conn)
+            threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
+
+    def _serve_client(self, conn):
+        dest = None
+        threads = ()
+        try:
+            reader = Buffered(conn)
+            head, rest = reader.read_until()
+            if not head:
+                return
+            start, headers = parse_head(head)
+            parts = start.split(" ")
+            method = parts[0] if parts else ""
+            target = parts[1] if len(parts) > 1 else ""
+            body = rest
+            if method not in ("CONNECT", "GET"):
+                n = int(headers.get("content-length") or 0)
+                if n > len(body):
+                    body += reader.read_exact(n - len(body))
+                body = body[:n]
+            self.records.append((start, headers, body))
+            if headers.get("proxy-authorization") != self.expected:
+                seen = headers.get("proxy-authorization", "<none>").encode()
+                payload = self.MARKER + b" saw=" + seen
+                conn.sendall(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                    b'Proxy-Authenticate: Basic realm="mock"\r\n'
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+                )
+                return
+            if self.barrier is not None:
+                try:
+                    self.barrier.wait(timeout=5)
+                except threading.BrokenBarrierError:
+                    pass
+            if self.gate is not None:
+                entered, release = self.gate
+                entered.set()
+                release.wait(timeout=10)
+            if method == "CONNECT":
+                host, _, port_s = target.rpartition(":")
+                dest = socket.create_connection((host.strip("[]"), int(port_s)), timeout=5)
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                threads = splice(conn, rest, dest)
+                for t in threads:
+                    t.join(timeout=30)
+                return
+            # Absolute-form: http://host:port/path...
+            from urllib.parse import urlsplit
+
+            u = urlsplit(target)
+            dest = socket.create_connection((u.hostname, u.port or 80), timeout=5)
+            path = u.path or "/"
+            if u.query:
+                path += "?" + u.query
+            fwd_headers = {k: v for k, v in headers.items()
+                           if k != "proxy-authorization"}
+            fwd_headers["connection"] = "close"
+            lines = [f"{method} {path} HTTP/1.1", f"Host: {u.netloc}"]
+            for k, v in fwd_headers.items():
+                if k == "host":
+                    continue
+                lines.append(f"{k}: {v}")
+            dest.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+            while True:
+                data = dest.recv(16384)
+                if not data:
+                    break
+                conn.sendall(data)
+        except (OSError, ssl.SSLError, ValueError):
+            pass
+        finally:
+            for t in threads:
+                t.join(timeout=5)
+            if dest is not None:
+                close_quietly(dest)
+            close_quietly(conn)
+
+    def close(self):
+        self._stopped.set()
+        if self.gate is not None:
+            self.gate[1].set()
+        close_quietly(self.sock)
+        for c in self.client_conns:
+            close_quietly(c)
+
+
+class RelayProxyTest(unittest.TestCase):
+    USER = "alice-upstream"
+    PASSWORD = "s3cret-pw-A"
+    CLIENT_BAD = "Basic " + base64.b64encode(b"client-bogus:badpw").decode()
+
+    def setUp(self):
+        self.origin = ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
+        self.origin.records = []
+        self.origin_port = self.origin.server_address[1]
+        threading.Thread(target=self.origin.serve_forever, daemon=True).start()
+        self.echo = EchoServer()
+        self.echo.start()
+        self._cleanup = []
+
+    def tearDown(self):
+        for fn in reversed(self._cleanup):
+            try:
+                fn()
+            except Exception:
+                pass
+        self.origin.shutdown()
+        self.origin.server_close()
+        self.echo.close()
+
+    # -- helpers ---------------------------------------------------------
+    def mock_proxy(self, user=None, password=None, **kw):
+        p = MockProxy(user or self.USER, password or self.PASSWORD, **kw)
+        p.start()
+        self._cleanup.append(p.close)
+        return p
+
+    def enter_relay(self, cm):
+        """Enter a manually-built relay cm and register it for cleanup."""
+        r = cm.__enter__()
+        self._cleanup.append(lambda cm=cm: cm.__exit__(None, None, None))
+        return r
+
+    def use_relay(self, scheme="http", host="127.0.0.1", port=None,
+                  user=None, password=None):
+        return self.enter_relay(relay(scheme, host, port, user, password))
+
+    def assert_no_secrets(self, raw, *extra_secrets):
+        secrets = [self.PASSWORD.encode(), self.CLIENT_BAD.encode(),
+                   b"badpw", b"client-bogus", MockProxy.MARKER,
+                   basic(self.USER, self.PASSWORD).encode()]
+        for s in extra_secrets:
+            secrets.append(s.encode() if isinstance(s, str) else s)
+        for secret in secrets:
+            if secret:
+                self.assertNotIn(secret, raw)
+
+    def read_response(self, sock, timeout=5):
+        sock.settimeout(timeout)
+        reader = Buffered(sock)
+        head, rest = reader.read_until()
+        if not head:
+            return 0, {}, b"", b""
+        start, headers = parse_head(head)
+        body = rest
+        if "content-length" in headers:
+            n = int(headers["content-length"])
+            if len(body) < n:
+                body += reader.read_exact(n - len(body))
+            body = body[:n]
+        status = int(start.split(" ")[1]) if len(start.split(" ")) > 1 else 0
+        return status, headers, body, head
+
+    def read_raw_until_eof_or_timeout(self, sock, timeout=3):
+        sock.settimeout(timeout)
+        chunks = []
+        try:
+            while True:
+                data = sock.recv(16384)
+                if not data:
+                    break
+                chunks.append(data)
+        except (socket.timeout, TimeoutError):
+            pass
+        return b"".join(chunks)
+
+    def http_via_relay(self, relay_port, method, path, body=b"", extra=b""):
+        url = f"http://127.0.0.1:{self.origin_port}{path}".encode()
+        req = method + b" " + url + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        req += b"Proxy-Authorization: " + self.CLIENT_BAD.encode() + b"\r\n"
+        req += b"X-Client-Mark: yes\r\nConnection: close\r\n"
+        if body or method == b"POST":
+            req += b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+        req += extra + b"\r\n" + body
+        with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as s:
+            s.sendall(req)
+            return self.read_response(s)
+
+    def connect_via_relay(self, relay_port, echo_port=None):
+        """Open socket, send CONNECT, consume 200 head; return (sock, reader, rest)."""
+        s = socket.create_connection(("127.0.0.1", relay_port), timeout=5)
+        self._cleanup.append(lambda s=s: close_quietly(s))
+        s.sendall(
+            f"CONNECT 127.0.0.1:{echo_port or self.echo.port} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n\r\n".encode())
+        s.settimeout(5)
+        reader = Buffered(s)
+        head, rest = reader.read_until()
+        self.assertIn(b" 200 ", b" " + head.split(b"\r\n")[0] + b" ")
+        self.assert_no_secrets(head)
+        return s, reader, rest
+
+    def assert_duplex(self, sock, reader, rest=b""):
+        """Prove simultaneous bidirectional flow, not ping-pong.
+
+        Payload A is sent, then payload B is sent BEFORE A's echo is read.
+        A recv loop (via the Buffered reader, so any bytes already buffered
+        past the CONNECT head are not lost) must then yield A+B in order,
+        then a third round-trip C. A relay that serializes directions or
+        closes one side after the first reply fails the A+B-before-read or
+        the C round-trip.
+        """
+        a = b"duplex-A\x00\xff" * 64
+        b = b"duplex-B-simultaneous" * 64
+        c = b"duplex-C-third-round"
+        sock.sendall(a)
+        sock.sendall(b)  # both in flight before any read: truly simultaneous
+        want = a + b
+        got = rest
+        rest = b""
+        while len(got) < len(want):
+            chunk = reader.sock.recv(16384)
+            self.assertTrue(chunk, "tunnel closed mid-duplex-exchange")
+            got += chunk
+        self.assertEqual(got[: len(want)], want)
+        self.assertEqual(got[len(want):], b"")
+        sock.sendall(c)
+        got_c = b""
+        while len(got_c) < len(c):
+            chunk = sock.recv(16384)
+            self.assertTrue(chunk, "tunnel closed before third round-trip")
+            got_c += chunk
+        self.assertEqual(got_c[: len(c)], c)
+
+    def exit_relay(self, cm, timeout=5):
+        """Exit context in a thread; fail (not hang) if shutdown stalls."""
+        done = threading.Event()
+
+        def _exit():
+            try:
+                cm.__exit__(None, None, None)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_exit, daemon=True)
+        t.start()
+        self.assertTrue(done.wait(timeout), "relay shutdown hung")
+        t.join(timeout)
+
+    def assert_upstream_closed(self, proxy, timeout=5):
+        """Mock-held upstream conn(s) must observe EOF/reset within timeout.
+
+        A timeout is a failure (socket still open), never swallowed. Filenos
+        already closed by the mock's own handler finally count as closed.
+        """
+        self.assertTrue(proxy.client_conns, "mock never saw an upstream connection")
+        for conn in proxy.client_conns:
+            if conn.fileno() == -1:
+                continue
+            conn.settimeout(timeout)
+            try:
+                data = conn.recv(16384)
+            except (ConnectionResetError, ssl.SSLError):
+                data = b""
+            self.assertEqual(data, b"", "upstream socket still open after shutdown")
+
+    # -- plain HTTP ------------------------------------------------------
+    def test_http_get_auth_injected_client_auth_replaced(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+        status, headers, body, head = self.http_via_relay(r.port, b"GET", "/hello?q=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"get-ok:/hello?q=1")
+        self.assert_no_secrets(head + body)
+        self.assertEqual(len(proxy.records), 1)
+        _, ph, _ = proxy.records[0]
+        self.assertEqual(ph.get("proxy-authorization"), basic(self.USER, self.PASSWORD))
+        self.assertNotEqual(ph.get("proxy-authorization"), self.CLIENT_BAD)
+        # Origin saw the request, never the (client or upstream) proxy auth.
+        self.assertEqual(len(self.origin.records), 1)
+        _, opath, oh, _ = self.origin.records[0]
+        self.assertEqual(opath, "/hello?q=1")
+        self.assertEqual(oh.get("x-client-mark"), "yes")
+        self.assertNotIn("proxy-authorization", oh)
+        self.assertFalse(r.failed.is_set())
+
+    def test_http_post_body_forwarded_intact(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+        payload = bytes(range(256)) * 4 + b"\x00binary\r\n\r\nnot-headers"
+        status, headers, body, head = self.http_via_relay(
+            r.port, b"POST", "/submit", body=payload)
+        self.assertEqual(status, 201)
+        self.assertEqual(body, b"post-echo:" + payload)
+        self.assert_no_secrets(head + body)
+        self.assertEqual(len(self.origin.records), 1)
+        _, opath, oh, obody = self.origin.records[0]
+        self.assertEqual(opath, "/submit")
+        self.assertEqual(obody, payload)
+        self.assertEqual(proxy.records[0][2], payload)
+        self.assertFalse(r.failed.is_set())
+
+    def test_http_no_credentials_when_none_configured(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=None, password=None)
+        # Mock requires auth, so with no upstream creds the relay must fail
+        # cleanly (failed set, nothing sensitive reflected) -- not succeed.
+        status, headers, body, head = self.http_via_relay(r.port, b"GET", "/nope")
+        self.assert_no_secrets(head + body)
+        self.assertNotEqual(status, 200)
+        self.assertTrue(r.failed.wait(3))
+
+    # -- CONNECT ---------------------------------------------------------
+    def test_connect_duplex_simultaneous_both_directions(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+        s, reader, rest = self.connect_via_relay(r.port)
+        try:
+            self.assert_duplex(s, reader, rest)
+            self.assertEqual(
+                proxy.records[0][1].get("proxy-authorization"),
+                basic(self.USER, self.PASSWORD))
+            self.assertFalse(r.failed.is_set())
+        finally:
+            close_quietly(s)
+
+    # -- failures --------------------------------------------------------
+    def test_wrong_auth_407_sanitized_and_failed_set(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password="wrong-pw-B")
+        status, headers, body, head = self.http_via_relay(r.port, b"GET", "/secret")
+        raw = head + body
+        self.assert_no_secrets(raw, "wrong-pw-B", basic(self.USER, "wrong-pw-B").encode())
+        self.assertNotIn(MockProxy.MARKER, raw)
+        self.assertEqual(status, 502, "upstream 407 must become sanitized 502")
+        self.assertEqual(body, b"Bad Gateway\n")
+        self.assertNotIn("proxy-authenticate", headers)
+
+    def test_connect_wrong_auth_sanitized_and_failed_set(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user="bob", password="nope-pw-C")
+        with socket.create_connection(("127.0.0.1", r.port), timeout=5) as s:
+            s.sendall(f"CONNECT 127.0.0.1:{self.echo.port} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            raw = self.read_raw_until_eof_or_timeout(s)
+        self.assert_no_secrets(raw, "nope-pw-C", basic("bob", "nope-pw-C").encode())
+        self.assertNotIn(b"200", raw.split(b"\r\n")[0] if raw else b"")
+        self.assertTrue(r.failed.wait(3))
+
+    def test_unreachable_upstream_fails_cleanly(self):
+        dead = socket.socket()
+        dead.bind(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()  # nothing listens now
+        r = self.use_relay(port=dead_port, user=self.USER, password=self.PASSWORD)
+        status, headers, body, head = self.http_via_relay(r.port, b"GET", "/x")
+        self.assert_no_secrets(head + body)
+        self.assertEqual(status, 502)
+        self.assertEqual(body, b"Bad Gateway\n")
+        self.assertTrue(r.failed.wait(3), "unreachable upstream must set .failed")
+        self.assertEqual(self.origin.records, [])
+
+    # -- concurrency: different credentials per relay --------------------
+    def test_concurrent_relays_use_their_own_credentials(self):
+        barrier = threading.Barrier(2)
+        p1 = self.mock_proxy("user-one", "pw-one-D", barrier=barrier)
+        p2 = self.mock_proxy("user-two", "pw-two-E", barrier=barrier)
+        r1 = self.use_relay(port=p1.port, user="user-one", password="pw-one-D")
+        r2 = self.use_relay(port=p2.port, user="user-two", password="pw-two-E")
+        results = {}
+
+        def fetch(name, rport, path):
+            try:
+                results[name] = self.http_via_relay(rport, b"GET", path)
+            except Exception as exc:  # surfaced by assertions below
+                results[name] = exc
+
+        threads = [
+            threading.Thread(target=fetch, args=("one", r1.port, "/one")),
+            threading.Thread(target=fetch, args=("two", r2.port, "/two")),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        for name, expect in (("one", b"get-ok:/one"), ("two", b"get-ok:/two")):
+            res = results.get(name)
+            self.assertIsInstance(res, tuple, f"{name}: {res!r}")
+            self.assertEqual(res[0], 200)
+            self.assertEqual(res[2], expect)
+        auth1 = [h.get("proxy-authorization") for _, h, _ in p1.records]
+        auth2 = [h.get("proxy-authorization") for _, h, _ in p2.records]
+        self.assertEqual(auth1, [basic("user-one", "pw-one-D")])
+        self.assertEqual(auth2, [basic("user-two", "pw-two-E")])
+        self.assertFalse(r1.failed.is_set())
+        self.assertFalse(r2.failed.is_set())
+
+    # -- shutdown --------------------------------------------------------
+    def _shutdown_live_tunnel(self, scheme, tls_context=None):
+        """CONNECT tunnel live; exit must close client AND upstream sockets."""
+        baseline = threading.active_count()
+        proxy = self.mock_proxy(tls_context=tls_context)
+        cm = relay(scheme, "127.0.0.1", proxy.port, self.USER, self.PASSWORD)
+        r = self.enter_relay(cm)
+        tunnel, reader, rest = self.connect_via_relay(r.port)
+        idle = socket.create_connection(("127.0.0.1", r.port), timeout=5)
+        try:
+            self.assert_duplex(tunnel, reader, rest)
+            self.assertTrue(proxy.client_conns, "mock should hold upstream conn")
+            self.exit_relay(cm)
+            # Client side of the tunnel is closed by the relay...
+            tunnel.settimeout(3)
+            try:
+                self.assertEqual(tunnel.recv(64), b"",
+                                 "open tunnel socket not closed on shutdown")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            # ...and so is the relay's upstream socket (P1-1 regression:
+            # detached raw socket never shut the live SSLSocket down).
+            self.assert_upstream_closed(proxy)
+            deadline = time.time() + 4
+            while time.time() < deadline and threading.active_count() > baseline + 1:
+                time.sleep(0.05)
+            self.assertLessEqual(
+                threading.active_count(), baseline + 1,
+                "relay/mock threads leaked after shutdown")
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.1", r.port), timeout=2)
+        finally:
+            close_quietly(tunnel)
+            close_quietly(idle)
+
+    def test_shutdown_closes_live_tunnel_and_upstream(self):
+        self._shutdown_live_tunnel("http")
+
+    def test_shutdown_inflight_request_upstream_closed(self):
+        """Relay exit while a plain-HTTP request is parked upstream.
+
+        The gated mock has recorded+authenticated the request but not yet
+        answered; relay close() must force-close the upstream socket (mock
+        sees EOF) and return promptly, not wait out the 60s upstream timeout.
+        """
+        entered, release = threading.Event(), threading.Event()
+        proxy = self.mock_proxy(gate=(entered, release))
+        cm = relay("http", "127.0.0.1", proxy.port, self.USER, self.PASSWORD)
+        r = self.enter_relay(cm)
+        outcome = {}
+
+        def fetch():
+            try:
+                outcome["res"] = self.http_via_relay(r.port, b"GET", "/inflight")
+            except Exception as exc:
+                outcome["err"] = exc
+
+        t = threading.Thread(target=fetch, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5), "mock never saw the in-flight request")
+            self.exit_relay(cm)
+            self.assert_upstream_closed(proxy)
+            t.join(5)
+            self.assertFalse(t.is_alive(), "client fetch hung after shutdown")
+            raw = repr(outcome.get("err", "")).encode()
+            res = outcome.get("res")
+            if res:
+                raw += res[2] + res[3]
+            self.assert_no_secrets(raw)
+        finally:
+            release.set()
+            if proxy.client_conns:
+                close_quietly(proxy.client_conns[0])
+
+    def test_shutdown_closes_speculative_idle_client_socket(self):
+        """Chrome-style idle socket connected but never sent anything (P1-3)."""
+        proxy = self.mock_proxy()
+        cm = relay("http", "127.0.0.1", proxy.port, self.USER, self.PASSWORD)
+        r = self.enter_relay(cm)
+        idle = socket.create_connection(("127.0.0.1", r.port), timeout=5)
+        try:
+            time.sleep(0.2)  # allow relay accept/thread spawn to settle
+            self.exit_relay(cm)
+            idle.settimeout(3)
+            try:
+                self.assertEqual(idle.recv(64), b"",
+                                 "idle accepted socket not closed on shutdown")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            self.assertEqual(proxy.records, [], "idle socket must not reach upstream")
+        finally:
+            close_quietly(idle)
+
+    # -- TLS upstream ------------------------------------------------------
+    def _tls_material(self, td):
+        """Generate a local self-signed cert for 127.0.0.1 via openssl CLI."""
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("openssl unavailable for local self-signed cert")
+        cert, key = Path(td) / "cert.pem", Path(td) / "key.pem"
+        proc = subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key),
+             "-out", str(cert), "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+             "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"],
+            capture_output=True, timeout=30)
+        if proc.returncode != 0:
+            self.skipTest(f"openssl certgen failed: {proc.stderr[:200]!r}")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert), str(key))
+        return cert, ctx
+
+    def test_tls_upstream_selfsigned_rejected_without_env(self):
+        """Without SSL_CERT_FILE trust, self-signed upstream fails closed."""
+        if not hasattr(ssl, "PROTOCOL_TLS_SERVER"):
+            self.skipTest("no TLS server support")
+        with tempfile.TemporaryDirectory() as td:
+            _cert, ctx = self._tls_material(td)
+            proxy = self.mock_proxy(tls_context=ctx)
+            saved = os.environ.pop("SSL_CERT_FILE", None)
+            try:
+                r = self.use_relay(scheme="https", port=proxy.port,
+                                   user=self.USER, password=self.PASSWORD)
+            finally:
+                if saved is not None:
+                    os.environ["SSL_CERT_FILE"] = saved
+            status, headers, body, head = self.http_via_relay(r.port, b"GET", "/tls")
+            self.assertEqual(status, 502)
+            self.assertEqual(body, b"Bad Gateway\n")
+            self.assert_no_secrets(head + body)
+            self.assertTrue(r.failed.is_set())
+            self.assertEqual(proxy.records, [])
+
+    def test_tls_upstream_verified_via_ssl_cert_file(self):
+        """Positive verified-TLS path.
+
+        SSL_CERT_FILE is set (test process only, via patch.dict) BEFORE the
+        relay context is created, so ssl.create_default_context() in the
+        relay (W9) trusts our local self-signed cert. The env var never
+        leaks to other tests (patch.dict restores). Proves: TLS handshake +
+        auth injection over TLS (GET), simultaneous duplex CONNECT over the
+        TLS hop (P1-2 regression surface), and prompt live-tunnel shutdown
+        closing the SSLSocket upstream side (P1-1 regression).
+        """
+        if not hasattr(ssl, "PROTOCOL_TLS_SERVER"):
+            self.skipTest("no TLS server support")
+        with tempfile.TemporaryDirectory() as td:
+            cert, ctx = self._tls_material(td)
+            proxy = self.mock_proxy(tls_context=ctx)
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}):
+                cm = relay("https", "127.0.0.1", proxy.port,
+                           self.USER, self.PASSWORD)
+                r = self.enter_relay(cm)
+                try:
+                    status, headers, body, head = self.http_via_relay(
+                        r.port, b"GET", "/tls-ok")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body, b"get-ok:/tls-ok")
+                    self.assert_no_secrets(head + body)
+                    self.assertEqual(
+                        proxy.records[-1][1].get("proxy-authorization"),
+                        basic(self.USER, self.PASSWORD))
+                    self.assertFalse(r.failed.is_set())
+                    tunnel, reader, rest = self.connect_via_relay(r.port)
+                    try:
+                        self.assert_duplex(tunnel, reader, rest)
+                    finally:
+                        tunnel_open = tunnel
+                    self.assertFalse(r.failed.is_set())
+                    # Live TLS tunnel shutdown closes the live SSLSocket.
+                    self.exit_relay(cm)
+                    close_quietly(tunnel_open)
+                    self.assert_upstream_closed(proxy)
+                except Exception:
+                    try:
+                        cm.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    raise
+
+
+if __name__ == "__main__":
+    unittest.main()

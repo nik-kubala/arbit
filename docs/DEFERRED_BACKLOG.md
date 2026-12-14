@@ -77,5 +77,14 @@ Klient pozná PREMATCH hlavičky `matchId/tmstmp`, nie potvrdenie ceny. Skúšan
 ### B01 · Ručná kontrola a BetTracker — HOTOVO R7, prihlásené relácie OVERIŤ
 Izolovaný trvalý profil Google Chrome, HUD a prenos do formulára bez zápisu prešli lokálne. Na verejných stránkach Stake a Tipsport dokument HTTP 200, ale následné požiadavky 403. Bez obchádzania; prístup v účte musí overiť vlastník podporovaným spôsobom. Pre MonacoBet chýba doložená trasa a identita tiketu; len ručné hľadanie. `R7/mac-tests.json`.
 
-### N01 · Telegram PREMATCH — PRIPRAVENÉ R7, aktivácia vlastníkom
-Overenie, epizóda, časy a deduplikácia sú otestované bez reálneho tokenu. Token a ID súkromného chatu zadá iba vlastník. Po zmene IP služby znova over TLS, lokálnu mapu a pravidlo iba pre Inspector. LIVE ani výpadky sa neposielajú. `R7/tg-final-7-gate.json`, `R7/telegram-tls-gate.json`.
+### N01 · Telegram PREMATCH — AKTÍVNE R9, doručenie OVERIŤ
+Vlastník aktivoval Telegram. R9 rozlišuje overenú príležitosť a ručnú kontrolu pravidiel alebo zápasu. Deduplikuje 60 minút. LIVE a výpadky neposiela. Prvé prirodzené doručenie overiť bez skúšobného spamu. `r9-1214-1240/alerts2-gate.json`.
+
+### B02 · Dva profily a lokálna proxy — HOTOVO R9, súkromné nastavenie vlastníkom
+Dve okná s HUD a studený štart Chrome overené s lokálnou autentifikačnou proxy bez finančných zápisov. Po nastavení súkromného `proxy.json` vypnúť FoxyProxy. Platí obmedzenie B01. `r9-1214-1240/proxy6-gate.json`.
+
+### V01 · Pravidlá vyhodnotenia — HOLD
+Ani pre jednu z 316 epizód nie je preukázaná úplná zhoda pravidiel. Doložiť zhodu aj pre odklad, prerušenie a vrátenie vkladu pre konkrétny šport a trh. Hodnotenia z `arb_feedback.sqlite3` sú podklad na kontrolu, nie zmeny pravidiel. `r9-1214-1240/settlement.md`.
+
+### TP02 · Tipos · Stav po vypnutí — OVERIŤ
+Priorita revalidácie nasadená. Po `stop()` môže adaptér v pamäti hlásiť ACCESS-STOP namiesto STOPPED. Nezapisuje zákaz na disk. Pred použitím stavu po ukončení pracovníkov oddeliť príznak zatvárania. `r9-1214-1240/tipos-reval.md`.

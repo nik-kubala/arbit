@@ -9,11 +9,11 @@ import socket
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from threading import Event, Lock, Thread
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -31,7 +31,6 @@ HOME = {'FortunaSK': 'https://www.ifortuna.sk/', 'NikeSK': 'https://www.nike.sk/
         'Tipos': 'https://tipkurz.etipos.sk/', 'Synottip': 'https://sport.synottip.sk/',
         'Stake': 'https://stake.com/', 'TipsportSK': 'https://www.tipsport.sk/'}
 WINDOWS = {book: Lock() for book in HOME}
-PREVIEW = Lock()
 
 
 def require(condition):
@@ -173,6 +172,245 @@ def checked_pick(request, result, *, with_card=False):
     return (target, card_data(request, row, target)) if with_card else target
 
 
+def _num(v):
+    return type(v) in (int, float) and v == v and abs(v) != float('inf')
+
+
+def _alloc_stakes(legs, alloc):
+    keys = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
+    require(isinstance(alloc, dict) and alloc.get('valid') is True)
+    items = alloc.get('legs') or ()
+    require(isinstance(items, (list, tuple)) and len(items) == len(legs))
+    def ident(item):
+        return tuple(item[k] for k in keys)
+    require(sorted(map(ident, items), key=str) == sorted(map(ident, legs), key=str))
+    stakes = {}
+    for item in items:
+        stake = item.get('stake')
+        require(_num(stake) and 0 < stake < float('inf'))
+        stakes[ident(item)] = stake
+    return [stakes[ident(leg)] for leg in legs]
+
+
+
+def _native_key(leg, fixture_key):
+    return (leg.get('bookmaker'), leg.get(fixture_key) or leg.get('fixture_id') or leg.get('fixture'),
+            leg.get('market_id'), leg.get('selection_id'))
+
+
+def _proof_maps(legs, proof_legs, alloc_legs):
+    """Exact bijection row legs <-> proof legs (fixture_id) <-> allocation legs."""
+    require(isinstance(proof_legs, list) and isinstance(alloc_legs, (list, tuple))
+            and len(proof_legs) == len(legs) and len(alloc_legs) == len(legs))
+    rk = [_native_key(l, 'fixture') for l in legs]
+    require(len(set(rk)) == len(rk) and all(all(k) for k in rk))
+    rmap = {}
+    for l in proof_legs:
+        k = _native_key(l, 'fixture_id')
+        require(k not in rmap)
+        rmap[k] = l
+    amap = {}
+    for l in alloc_legs:
+        k = _native_key(l, 'fixture')
+        require(k not in amap)
+        amap[k] = l
+    require(set(rmap) == set(rk) and set(amap) == set(rk))
+    return rmap, amap
+
+
+def _pending_ok(row, proof, rmap, legs):
+    """pending_recheck anomaly may survive a successful force revalidation:
+    allowed only with force_fresh and every leg confirmed after requested_at."""
+    if not row.get('pending_recheck'):
+        return True
+    if proof.get('force_fresh') is not True:
+        return False
+    req_at = proof.get('requested_at')
+    if not _num(req_at):
+        return False
+    return all(_num(rmap[_native_key(leg, 'fixture')].get('confirmed_at'))
+               and rmap[_native_key(leg, 'fixture')]['confirmed_at'] >= req_at
+               for leg in legs)
+
+
+def _fresh_proof(legs):
+    """Every proof leg fresh: confirmed_at + quote_updated_at present, positive,
+    sane. Age windows stay with the producer (Lane view already sanitized);
+    here we bind identity/price/completion to the current row."""
+    for rl, leg in legs:
+        cat = rl.get('confirmed_at')
+        require(_num(cat) and cat > 0)
+        upd = rl.get('quote_updated_at')
+        require(upd is None or (_num(upd) and upd > 0))
+        require(rl.get('price') == leg.get('price'))
+
+
+def _manual_axes(row):
+    st, ss = row.get('settlement'), row.get('settlement_status')
+    if st == 'verified' and ss == 'compatible':
+        rules = True
+    elif ss == 'unknown' and st in ('unverified', 'unknown', None):
+        rules = False
+    else:
+        return None
+    if (row.get('identity_verified') is True and row.get('identity_provisional') in (False, None)
+            and row.get('klass') == 'confirmed'):
+        ident = True
+    elif (row.get('identity_verified') is False and row.get('identity_provisional') is True
+            and row.get('klass') == 'provisional'):
+        ident = False
+    else:
+        return None
+    return rules, ident
+
+def _pair_card(request, row, legs, stakes, i, deadline, manual):
+    """Per-leg HUD card prep as in checked_pick/card_data. None = unsupported leg."""
+    leg = legs[i]
+    link = dict(leg['deep_link'])
+    book, fid, mid, sid = (leg[k] for k in ('bookmaker', 'fixture', 'market_id', 'selection_id'))
+    # Manual rows carry a blank deep_link (not actionable); hud_event_url is the
+    # producer-supplied navigation URL. Never trust caller URLs.
+    if not link.get('event_url') and leg.get('hud_event_url'):
+        link['event_url'] = leg['hud_event_url']
+    leg = dict(leg, deep_link=link)
+    require(book in HOME and (book, fid, mid, sid) == tuple(link[k] for k in ('bookmaker', 'native_event_id', 'native_market_id', 'native_selection_id')))
+    require(leg['source'] in ('prematch', 'prematch-cdp') and leg['price'] > 1)
+    if book in GUEST:
+        guest_target(leg)
+    elif book in ('Tipos', 'Synottip'):
+        host = 'tipkurz.etipos.sk' if book == 'Tipos' else 'sport.synottip.sk'
+        require(all(re.fullmatch('[1-9][0-9]*', x) for x in (fid, mid, sid)))
+        require(re.fullmatch(re.escape(f'https://{host}/zapas/{fid}') + 'cxx[0-9]+', link['event_url']))
+    elif book == 'NikeSK':
+        require(re.fullmatch('[1-9][0-9]*', fid))
+        require(link['event_url'] == f'https://www.nike.sk/tipovanie/zapas/{fid}')
+    else:
+        require(book == 'FortunaSK' and re.fullmatch(
+            r'https://www\.ifortuna\.sk/stavkovanie/(?:[a-z0-9-]+/){3}[a-z0-9-]+\?filter=all&tab=offer', link['event_url']))
+    target = dict(leg, until=deadline, pick=False, verified=not manual, manual_review=manual,
+                  stake=stakes[i], sport=row['event']['sport'])
+    fields = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
+    others = []
+    url = leg['deep_link']['event_url']
+    hud = dict(target, mode='hud', routes=[url])
+    if book in GUEST:
+        hud['label'] = guest_target(leg)
+        suffix = '/co-sa-tipuje' if book == 'TipsportSK' else {
+            '419': '/markets/all', '75': '/markets/1st2ndhalfmarkets', '95': '/markets/1st2ndhalfmarkets',
+        }.get(leg['type_id'])
+        if suffix:
+            hud['routes'].append(url + suffix)
+    elif book == 'FortunaSK':
+        hud['selection_long'] = current_leg(leg).get('selection_long')
+    elif book == 'Synottip' and leg['selection_name'] == '0' and leg.get('outcome') == 'draw':
+        hud['selection_name'] = 'X'
+    for j, other_leg in enumerate(legs):
+        if j != i:
+            others.append(dict(bookmaker=other_leg['bookmaker'], price=other_leg['price'],
+                               market_name=other_leg['market_name'], selection_name=other_leg['selection_name'], stake=stakes[j]))
+    require(others and 'stake' in hud)
+    data = dict(key=row['key'], inspector_since=request['episode'], index=i,
+                legs=[[l.get(k) for k in FIELDS] for l in legs])
+    return hud, others, ORIGIN + '/operator/bettracker/#bt=' + quote(json.dumps(data), safe='')
+
+
+def checked_pair(request, state):
+    """Exact current pair from one GET /api/arb click. No revalidation, no retry.
+
+    Real producer shapes (Lane.view): revalidation.legs carry fixture_id +
+    confirmed_at/quote_updated_at/requested_at (no FIELDS names); allocation
+    legs carry fixture. Estimated is manual review with at least one unverified
+    axis: verified identity + unverified settlement, OR provisional identity
+    + verified/unverified settlement. pending_recheck survives only with
+    force_fresh + all legs confirmed after requested_at.
+    """
+    now = time.time()
+    require(isinstance(request, dict) and isinstance(state, dict))
+    require(request.get('mode', 'MANUAL') == 'MANUAL' and 'index' not in request and 'archive' not in request)
+    key, episode, req_legs = request.get('key'), request.get('episode'), request.get('legs')
+    require(isinstance(key, str) and key and _num(episode) and episode > 0)
+    require(isinstance(req_legs, list) and len(req_legs) == 2
+            and all(isinstance(l, list) and len(l) == len(FIELDS) for l in req_legs))
+    require(state.get('running') is True and (state.get('eligibility') or {}).get('ok') is True and not state.get('error'))
+    rows = [o for o in state.get('opportunities') or [] if isinstance(o, dict) and o.get('key') == key]
+    require(len(rows) == 1)
+    row = rows[0]
+    legs = row.get('legs')
+    require(isinstance(legs, list) and len(legs) == 2
+            and [[leg.get(k) for k in FIELDS] for leg in legs] == [list(l) for l in req_legs])
+    require(row.get('state') == 'active' and row.get('live') is False
+            and row.get('active_since') == episode
+            and row.get('settlement') != 'incompatible' and row.get('settlement_status') != 'incompatible')
+    proof = row.get('revalidation') or {}
+    # No blanket force_fresh requirement: a fresh PREMATCH server-revalidated
+    # current positive valid allocation passes without it. pending_recheck is
+    # the exception (below): it needs force_fresh + post-request confirmations.
+    require(_num(proof.get('episode_since')) and proof.get('episode_since') == episode)
+    manual = False
+    if proof.get('status') == 'confirmed':
+        require(row.get('actionable') is True and row.get('identity_verified') is True
+                and not row.get('identity_provisional') and proof.get('guarantee_verified') is True
+                and proof.get('quotes_fresh') is True
+                and row.get('settlement_status') == 'compatible' and row.get('settlement') == 'verified')
+        alloc = row.get('allocation')
+        require(isinstance(alloc, dict) and alloc.get('guarantee_safe') is True and not alloc.get('preliminary'))
+        stakes = _alloc_stakes(legs, alloc)
+        rmap, amap = _proof_maps(legs, proof.get('legs') or (), alloc.get('legs') or ())
+        require(_pending_ok(row, proof, rmap, legs))
+        require(all(amap[_native_key(leg, 'fixture')].get('price') == leg.get('price') for leg in legs))
+        _fresh_proof([(rmap[_native_key(leg, 'fixture')], leg) for leg in legs])
+        terms = [request.get('until'), row.get('identity_valid_until'), row.get('actionable_until')]
+    elif proof.get('status') == 'estimated':
+        manual = True
+        axes = _manual_axes(row)
+        require(axes is not None)
+        rules_ok, ident_ok = axes
+        require(not (rules_ok and ident_ok))  # exactly one axis unverified
+        require(row.get('actionable') is not True and proof.get('quotes_fresh') is True
+                and proof.get('guarantee_verified') is not True)
+        alloc = proof.get('allocation')
+        require(isinstance(alloc, dict) and alloc.get('valid') is True
+                and alloc.get('preliminary') is True
+                and alloc.get('guarantee_safe') is not True and alloc.get('payout_basis') != 'legs_only'
+                and alloc.get('states') and _num(alloc.get('profit_pct')) and alloc.get('profit_pct') > 0
+                and _num(proof.get('estimated_profit')) and proof.get('estimated_profit') > 0
+                and abs(float(proof['estimated_profit']) - float(alloc['profit_pct'])) < 0.01)
+        stakes = _alloc_stakes(legs, alloc)
+        rmap, _amap = _proof_maps(legs, proof.get('legs') or (), alloc.get('legs') or ())
+        require(_pending_ok(row, proof, rmap, legs))
+        _fresh_proof([(rmap[_native_key(leg, 'fixture')], leg) for leg in legs])
+        if ident_ok:
+            require(_num(row.get('identity_valid_until')) and row['identity_valid_until'] > now)
+        prelim = row.get('preliminary_allocation')
+        if isinstance(prelim, dict):
+            require(_alloc_stakes(legs, prelim) == stakes)
+        terms = [request.get('until'), row.get('manual_review_until')]
+    else:
+        raise ValueError('unconfirmed')
+    terms += [leg.get('native_start') for leg in legs]
+    require(all(_num(v) for v in terms))
+    deadline = min(float(v) for v in terms)
+    require(deadline > now)
+    items, seen = [], set()
+    for i, leg in enumerate(legs):
+        book = leg['bookmaker']
+        stake = stakes[i]
+        try:
+            require(book not in seen)
+            card = _pair_card(request, row, legs, stakes, i, deadline, manual)
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+            card = None
+        if card is None:
+            notice = (f'{book}: {leg.get("market_name")} › {leg.get("selection_name") or leg.get("outcome")} — '
+                      f'bez overenej trasy pomocníka, otvor zápas ručne a skontroluj tiket. '
+                      f'Kurz {leg.get("price")} · navrhovaný vklad {stake:.2f} €'
+                      + (' · manuálna kontrola zhody/pravidiel, over ručne.' if manual else ''))
+            target = dict(leg, until=deadline, pick=False, verified=not manual, manual_review=manual, stake=stake)
+        else:
+            notice, target = None, card[0]
+        seen.add(book)
+        items.append(dict(leg=target, card=card, notice=notice, status='supported' if card else 'unsupported'))
+    return dict(legs=items, manual_review=manual, deadline=deadline, row=row, proof=proof)
 def card_data(request, row, leg):
     fields = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
     others = []
@@ -242,24 +480,85 @@ ROOT = Path.home() / '.config/surebet-private/prefill'
 DEFAULT_CHROME = ROOT / '159.0.8154.59/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
 
 
-def proxy_args(path, book):
+def _unique_keys(items):
+    obj = dict(items)
+    require(len(obj) == len(items))
+    return obj
+
+
+def _proxy(value):
+    if value is None or value == 'direct':
+        return None
+    if type(value) is int:
+        require(0 < value <= 65535)
+        return value
+    if isinstance(value, str):
+        require(not re.search(r'[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})', value))
+        parsed = urlsplit(value)
+        require(parsed.path in ('', '/') and not parsed.query and not parsed.fragment)
+        scheme, host, port = parsed.scheme, parsed.hostname, parsed.port
+        user, password = (unquote(x, errors='strict') if x is not None else None
+                          for x in (parsed.username, parsed.password))
+    else:
+        require(isinstance(value, dict) and set(value) <= {'type','host','port','username','password'})
+        scheme, host, port = value['type'], value['host'], value['port']
+        user, password = value.get('username'), value.get('password')
+    require(scheme in ('http', 'https') and type(port) is int and 0 < port <= 65535)
+    require(isinstance(host, str) and re.fullmatch(r'[a-zA-Z0-9._:-]+', host))
+    if user is not None or password is not None:
+        require(isinstance(user, str) and user and ':' not in user and isinstance(password, str)
+                and not re.search(r'[\x00-\x1f]', user + password))
+    return scheme, host, port, user, password
+
+
+def proxy_config(path, book):
     try:
-        info = path.lstat()
-    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, 'rb') as f:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 65536)
+            data = json.load(f, object_pairs_hook=_unique_keys)
+        require(isinstance(data, dict) and not ('default' in data and '_default' in data))
+        require(book in WINDOWS and set(data) <= WINDOWS.keys() | {'default','_default'})
+        routes = {k: _proxy(v) for k, v in data.items()}
+        return routes.get(book, routes.get('default', routes.get('_default')))
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        raise ProxyFailure('Skontroluj proxy.json a práva 0600.') from None
+
+
+@contextmanager
+def _proxy_port(route):
+    if route is None or isinstance(route, int):
+        yield route
+        return
+    from prefill_proxy import relay
+    with ExitStack() as stack:
+        try:
+            proxy = stack.enter_context(relay(*route))
+        except Exception:
+            raise ProxyFailure('Lokálne proxy sa nespustilo.') from None
+        try:
+            yield proxy.port
+        except (Error, OSError, ValueError):
+            if proxy.failed.is_set():
+                raise ProxyFailure('Proxy je nedostupné alebo odmietlo prihlásenie.') from None
+            raise
+
+
+def proxy_args(port):
+    if port is None:
         return []
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0)
-    ports = json.loads(path.read_text())
-    require(isinstance(ports, dict) and all(k in WINDOWS and type(v) is int and 0 < v <= 65535
-                                            for k, v in ports.items()))
-    if book not in ports:
-        return []
-    return [f'--proxy-server=http://127.0.0.1:{ports[book]}', '--proxy-bypass-list=<-loopback>',
+    require(type(port) is int and 0 < port <= 65535)
+    return [f'--proxy-server=http://127.0.0.1:{port}', '--proxy-bypass-list=<-loopback>',
             '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-quic',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
 
 
-@contextmanager
-def private_page(pw, book):
+def _private_context(pw, book, port):
     require(book in WINDOWS)
     profile = ROOT / book
     for folder in (ROOT.parent, ROOT, profile):
@@ -268,15 +567,21 @@ def private_page(pw, book):
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
     # Dedicated browser process; no TCP debugger on the owner's authenticated profile.
     args = [f'--user-data-dir={profile}', '--remote-debugging-pipe', '--no-first-run',
-            '--no-default-browser-check', '--window-size=1280,920', *proxy_args(ROOT / 'proxy.json', book), 'about:blank']
-    context = pw.chromium.launch_persistent_context(profile, executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless=False,
+            '--no-default-browser-check', '--window-size=1280,920', '--disable-extensions', *proxy_args(port), 'about:blank']
+    return pw.chromium.launch_persistent_context(profile, executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless=False,
         no_viewport=True, ignore_default_args=True, args=args, timeout=12000)
-    try:
-        page, = context.pages
-        require(page.url == 'about:blank')
-        yield page
-    finally:
-        context.close()
+
+
+@contextmanager
+def private_page(pw, book):
+    with _proxy_port(proxy_config(ROOT / 'proxy.json', book)) as port:
+        context = _private_context(pw, book, port)
+        try:
+            page, = context.pages
+            require(page.url == 'about:blank')
+            yield page
+        finally:
+            context.close()
 
 
 def executable():
@@ -585,20 +890,130 @@ def open_pick(page, leg):
     return inspect_attempt(page, leg)
 
 
-@contextmanager
-def preview_page(pw, book):
-    with pw.chromium.launch(channel='chrome', headless=False, timeout=12000) as browser:
-        yield browser.new_page(offline=True)
+class ProfileBusy(Exception):
+    pass
 
 
-def preview_card(page):
-    page.set_content('<html lang="sk"><title>Ukážka HUD</title><body style="font:18px system-ui;margin:5%">'
-                     '<h1>Ukážka HUD</h1><p>Vymyslený zápas bez spojenia so stávkovkou.</p>'
-                     '<p>V karte vľavo dole otvor ručný záznam v BetTrackeri. Formulár sa nedá odoslať.</p></body></html>')
-    leg = dict(demo=True, routes=['about:blank'], bookmaker='Tipos', event_name='Modrí - Bieli',
-               market_name='Víťaz', selection_name='Modrí', price=2.1, stake=50)
-    other = dict(bookmaker='Niké', market_name='Víťaz', selection_name='Bieli', price=2.1, stake=50)
-    return install_card(page, (leg, [other], ORIGIN + '/operator/bettracker/#hud-demo'))
+class ProxyFailure(ValueError):
+    """Proxy config/connection failure. Workers show only the fixed safe text."""
+    pass
+
+
+PROXY_FAIL_MESSAGE = 'Proxy zlyhalo, skontroluj proxy.json a prihlásenie; bez priameho spojenia.'
+
+
+def open_cards(items):
+    """Start one thread per supported leg; each owns its Playwright + context.
+
+    Returns (results, threads). Threads run concurrently (leg 2 never waits
+    for leg 1's page.goto) and keep their window open independently until the
+    user closes it or dismisses the HUD. Partial success is reported per leg;
+    a failed leg never claims 'launched' for the pair.
+    """
+    results = [None] * len(items)
+    threads = []
+    seen = set()
+    for idx, item in enumerate(items):
+        leg, card = item['leg'], item.get('card')
+        book = leg['bookmaker']
+        if card is None:
+            results[idx] = dict(bookmaker=book, status='unsupported',
+                                message=item.get('notice') or f'{book}: bez overenej trasy pomocníka, otvor zápas ručne.')
+            seen.add(book)
+            continue
+        if book in seen:
+            results[idx] = dict(bookmaker=book, status='unsupported',
+                                message=f'{book}: druhý tiket tej istej stávkovky v jednom profile neotvárame, skontroluj ručne.')
+            continue
+        seen.add(book)
+        results[idx] = dict(bookmaker=book, status='failed',
+                            message=f'{book}: okno sa nepodarilo otvoriť, skontroluj Chrome.')
+        if leg.get('demo'):
+            item = dict(item, slot=Lock())
+        done = Event()
+        thread = Thread(target=_card_worker, args=(idx, item, results, done), daemon=True,
+                        name=f'prefill-{book}')
+        thread._done = done
+        threads.append(thread)
+    for thread in threads:
+        thread.start()
+    return results, threads
+
+
+def _card_worker(idx, item, results, done):
+    leg, card = item['leg'], item.get('card')
+    book = leg['bookmaker']
+    slot = item.get('slot') if leg.get('demo') else WINDOWS.get(book)
+    if slot is None or not slot.acquire(False):
+        results[idx] = dict(bookmaker=book, status='unsupported',
+                            message=f'{book}: profil už používa iné okno, zatvor ho a otvor ručne.')
+        done.set()
+        return
+    tick = None
+    try:
+        with sync_playwright() as pw:
+            if leg.get('demo'):
+                with tempfile.TemporaryDirectory(prefix='prefill-preview-') as profile:
+                    context = pw.chromium.launch_persistent_context(
+                        profile, executable_path=executable(), headless=False,
+                        args=['--no-first-run', '--window-size=1200,940'], timeout=12000)
+                    try:
+                        page = context.pages[0]
+                        page.context.set_offline(True)
+                        page.set_content('<html lang="sk"><title>Ukážka HUD</title><body style="font:18px system-ui;margin:5%">'
+                                         '<h1>Ukážka HUD</h1><p>Vymyslený zápas bez spojenia so stávkovkou.</p>'
+                                         '<p>V karte vľavo dole otvor ručný záznam v BetTrackeri. Formulár sa nedá odoslať.</p></body></html>')
+                        tick = install_card(page, card)
+                        results[idx] = dict(bookmaker=book, status='launched',
+                                            message='Ukážka HUD: kontrola otvorená, výber aj podanie sú ručné.')
+                        done.set()
+                        _watch(tick)
+                    finally:
+                        context.close()
+            else:
+                with private_page(pw, book) as page:
+                    denied = watch_access(page, leg)
+                    require(time.time() < leg['until'])
+                    response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=15000)
+                    require(response and response.ok and not response.request.redirected_from and not denied)
+                    tick = install_card(page, card)
+                    results[idx] = dict(bookmaker=book, status='launched',
+                                        message=f'{book}: kontrola otvorená, výber aj podanie sú ručné.')
+                    done.set()
+                    _watch(tick)
+    except ProxyFailure:
+        results[idx] = dict(bookmaker=book, status='failed', message=PROXY_FAIL_MESSAGE)
+    except ProfileBusy:
+        results[idx] = dict(bookmaker=book, status='unsupported',
+                            message=f'{book}: profil už používa iné okno, zatvor ho a otvor ručne.')
+    except Exception:
+        # Generic only: never leak exception text (URLs, proxy, account data).
+        if results[idx].get('status') != 'launched':
+            results[idx] = dict(bookmaker=book, status='failed',
+                                message=f'{book}: okno sa nepodarilo otvoriť, skontroluj Chrome.')
+    finally:
+        done.set()
+        slot.release()
+
+
+def _watch(tick):
+    """Keep the window open until the user closes it / dismisses the HUD.
+
+    HUD expiry alone does NOT close a visible profile: tick() returns
+    'watch' while the panel exists (expired state is shown inside the HUD);
+    only 'closed'/'record' or a destroyed world ends the watch.
+    """
+    while tick and tick():
+        time.sleep(0.4)
+
+def preview_items():
+    def card(book, other_book, me, other):
+        leg = dict(demo=True, routes=['about:blank'], bookmaker=book, event_name='Modrí - Bieli',
+                   market_name='Víťaz', selection_name=me, price=2.1, stake=50.0, until=time.time()+600)
+        other_leg = dict(bookmaker=other_book, market_name='Víťaz', selection_name=other, price=2.1, stake=50.0)
+        return dict(leg=dict(leg), card=(leg, [other_leg], ORIGIN + '/operator/bettracker/#hud-demo'), notice=None)
+    return [card('Tipos', 'Niké', 'Modrí', 'Bieli'), card('NikeSK', 'Tipos', 'Bieli', 'Modrí')]
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -617,7 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def allowed(self):
-        return (self.path in ('/prefill', '/attempt', '/hud', '/profile', '/preview') and self.headers.get_all('Host') == [HOST]
+        return (self.path in ('/prefill', '/attempt', '/hud', '/profile', '/preview', '/hud-pair') and self.headers.get_all('Host') == [HOST]
                 and self.headers.get_all('Origin') == [ORIGIN])
 
     def do_OPTIONS(self):
@@ -641,9 +1056,33 @@ class Handler(BaseHTTPRequestHandler):
             preview = self.path == '/preview'
             profile = self.path == '/profile'
             tick = None
-            if preview:
-                require(request == {})
-                book, slot, launch = None, PREVIEW, preview_page
+            pair = self.path == '/hud-pair'
+            if pair or preview:
+                if pair:
+                    require(isinstance(request.get('key'), str) and request['key']
+                            and _num(request.get('until')))
+                    items = checked_pair(request, inspector_get('/api/arb'))['legs']
+                else:
+                    require(request == {})
+                    items = preview_items()
+                # Per-window threads own Playwright+context and run in parallel;
+                # reply waits only for each thread's launch outcome, never for
+                # the other leg's page load, and only claims launched legs.
+                results, threads = open_cards(items)
+                end = time.time() + 30
+                for thread in threads:
+                    thread._done.wait(timeout=max(0.0, end - time.time()))
+                launched = [r for r in results if r and r.get('status') == 'launched']
+                notes = ' '.join(r['message'] for r in results if r and r.get('status') != 'launched')
+                if pair:
+                    message = (f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}. '
+                               'Výber aj podanie sú ručné.' + (f' {notes}' if notes else '')
+                               if launched else notes)
+                else:
+                    message = (f'Ukážka HUD otvorená pre: {", ".join(r["bookmaker"] for r in launched)}.'
+                               + (f' {notes}' if notes else '') if launched else 'Ukážku sa nepodarilo otvoriť.')
+                self.reply(200 if launched else 409, dict(message=message, legs=results))
+                return
             elif profile:
                 book = request['bookmaker']
                 require(set(request) == {'bookmaker'} and book in HOME)
@@ -661,10 +1100,7 @@ class Handler(BaseHTTPRequestHandler):
             window = slot
             with sync_playwright() as pw, launch(pw, book) as page:
                 try:
-                    if preview:
-                        tick = preview_card(page)
-                        message = 'Ukážka je otvorená v Chrome. Zatvor ju po skončení testu.'
-                    elif profile:
+                    if profile:
                         response = page.goto(HOME[book], wait_until='domcontentloaded', timeout=15000)
                         require(response and response.ok)
                         message = f'{book}: prihlás sa ručne. Pred kontrolou tiketu zatvor okno profilu.'
@@ -680,16 +1116,21 @@ class Handler(BaseHTTPRequestHandler):
                         if not attempt and message.get('added'):
                             tick = install_card(page, card)
                 except (Error, ValueError):
-                    self.reply(409, 'Načítanie sa nepodarilo. Skontroluj okno Chrome.' if preview or profile else
+                    if private or profile:
+                        raise
+                    self.reply(409, 'Načítanie sa nepodarilo. Skontroluj okno Chrome.' if profile else
                                'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
                 else:
-                    self.reply(200 if preview or profile or private or attempt or message.get('added') is True else 409, message)
+                    self.reply(200 if profile or private or attempt or message.get('added') is True else 409, message)
                 locked = False
                 BUSY.release()
                 while page.context.pages:
                     page.context.pages[0].wait_for_timeout(400)
                     if tick and not tick():
                         tick = None
+        except ProxyFailure:
+            if locked:
+                self.reply(409, 'Chyba proxy. Skontroluj proxy.json, práva 0600 a prihlásenie. Bez priameho spojenia.')
         except (Error, OSError, http.client.HTTPException, KeyError, TypeError, ValueError, AttributeError):
             if locked:
                 self.reply(409, 'Nepotvrdená príležitosť alebo nedostupný Chrome. Obnov zoznam.')

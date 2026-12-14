@@ -132,20 +132,47 @@ class PrefillTest(unittest.TestCase):
         self.assertFalse(result['added'])
         page.evaluate.assert_not_called()
 
+    def test_private_proxy_policy(self):
+        import tempfile, json
+        from pathlib import Path
+        from prefill import proxy_config, ProxyFailure
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'proxy.json'
+            host = {'type':'https', 'host':'localhost', 'port':8080, 'username':'a', 'password':'p@ss'}
+            path.write_text(json.dumps({'default':'https://a:p%40ss@localhost:8080', 'Tipos':host,
+                                        'Stake':'direct', 'Synottip':None, 'TipsportSK':8899}))
+            path.chmod(0o600)
+            for k in ('FortunaSK','Tipos','NikeSK'):
+                self.assertEqual(proxy_config(path,k), ('https','localhost',8080,'a','p@ss'))
+            self.assertIsNone(proxy_config(path,'Stake'))
+            self.assertIsNone(proxy_config(path,'Synottip'))
+            self.assertEqual(proxy_config(path,'TipsportSK'),8899)
+            path.chmod(0o644)
+            with self.assertRaises(ProxyFailure):
+                proxy_config(path,'Tipos')
+            path.chmod(0o600)
+            for bad in ('{"default":9000,"default":null}', '{"default":9000,"_default":null}',
+                        '{"Tipos":"http://a:sensitive@localhost:bad"}', '{"Tipos":"socks://localhost:80"}',
+                        '{"_default": 8888,"Stake":{"port":8080}}', 'null','{'):
+                path.write_text(bad)
+                with self.assertRaises(ProxyFailure) as exc:
+                    proxy_config(path,'NikeSK')
+                self.assertNotIn('sensitive',str(exc.exception))
+
     def test_local_proxy_must_be_explicit_loopback(self):
         import tempfile
         from pathlib import Path
-        from prefill import proxy_args
+        from prefill import proxy_args, proxy_config
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'proxy.json'
-            self.assertEqual(proxy_args(path, 'Stake'), [])
+            self.assertEqual(proxy_args(proxy_config(path, 'Stake')), [])
             path.write_text('{"Stake": 8909}')
             path.chmod(0o600)
-            self.assertIn('--proxy-server=http://127.0.0.1:8909', proxy_args(path, 'Stake'))
+            self.assertIn('--proxy-server=http://127.0.0.1:8909', proxy_args(proxy_config(path, 'Stake')))
             for bad in ('{"Stake": true}', '{"stake": 9000}', '{"Stake": 0}'):
                 path.write_text(bad)
                 with self.assertRaises(ValueError):
-                    proxy_args(path, 'Stake')
+                    proxy_args(proxy_config(path, 'Stake'))
 
     def test_exact_episode_and_all_legs(self):
         now = time.time()
@@ -189,6 +216,326 @@ class PrefillTest(unittest.TestCase):
                 obj.clear()
                 obj.update(original)
 
+
+    def _pair_state(self, estimated=False, settlement_status='compatible'):
+        now = time.time()
+        leg = dict(bookmaker='Tipos', fixture='11', market_id='12', selection_id='13', price=2.1,
+                   outcome='home', source='prematch', type_id='19', market_name='Zápas', selection_name='1',
+                   native_start=now+3600, event_name='A - B', native_competition='Liga',
+                   deep_link=dict(event_url='https://tipkurz.etipos.sk/zapas/11cxx299', bookmaker='Tipos',
+                                  native_event_id='11', native_market_id='12', native_selection_id='13'))
+        monaco = dict(leg, bookmaker='MonacoBetSK', outcome='away', selection_id='14',
+                      deep_link=dict(event_url='https://kurzy.monacobet.sk/kurzy', bookmaker='MonacoBetSK',
+                                     native_event_id='11', native_market_id='12', native_selection_id='14'))
+        legs = [leg, monaco]
+        alloc_legs = [dict(l, stake=50.0) for l in legs]
+        request = dict(key='k', episode=now-20, until=now+15, legs=[
+            ['Tipos','prematch','11','12','13','home',2.1,'A - B','Zápas','1',now+3600,'Liga'],
+            ['MonacoBetSK','prematch','11','12','14','away',2.1,'A - B','Zápas','1',now+3600,'Liga']])
+        def proof_legs():
+            # Real revalidator shape: fixture_id, no FIELDS names, timestamps.
+            out = []
+            for l in legs:
+                out.append(dict(bookmaker=l['bookmaker'], source=l['source'], fixture_id=l['fixture'],
+                                market_id=l['market_id'], selection_id=l['selection_id'], outcome=l['outcome'],
+                                price=l['price'], status='refreshed', confirmed_at=now-4,
+                                quote_updated_at=now-4, quote_age_sec=4.0))
+            return out
+        if estimated:
+            alloc = dict(valid=True, preliminary=True, guarantee_safe=False, payout_basis='full_win',
+                         states=['home','away'], profit_pct=12.0, legs=alloc_legs)
+            proof = dict(status='estimated', force_fresh=True, guarantee_verified=False, quotes_fresh=True,
+                         episode_since=now-20, generation=4, estimated_profit=12.0, completed_at=now-5,
+                         requested_at=now-10, allocation=alloc, legs=proof_legs())
+            row = dict(key='k', active_since=now-20, state='active', identity_verified=False,
+                       identity_provisional=True, klass='provisional', settlement='verified',
+                       settlement_status=settlement_status, manual_review_until=now+15,
+                       identity_valid_until=None, live=False, actionable=False, actionable_until=None,
+                       pending_recheck=False, event={'sport':'soccer'}, revalidation=proof, legs=legs,
+                       allocation=None, preliminary_allocation=alloc)
+        else:
+            proof = dict(status='confirmed', force_fresh=True, guarantee_verified=True, quotes_fresh=True,
+                         episode_since=now-20, generation=4, requested_at=now-10, completed_at=now-5,
+                         confirmed_profit=12.0, legs=proof_legs())
+            alloc = dict(valid=True, guarantee_safe=True, preliminary=False, legs=alloc_legs)
+            row = dict(key='k', active_since=now-20, state='active', identity_verified=True,
+                       identity_provisional=False, klass='confirmed', settlement='verified',
+                       settlement_status='compatible', identity_valid_until=now+20,
+                       live=False, actionable=True, actionable_until=now+15, pending_recheck=False,
+                       event={'sport':'soccer'}, revalidation=proof, legs=legs, allocation=alloc)
+            request['until'] = now+15
+        state = dict(running=True, eligibility={'ok':True}, opportunities=[row], now=now)
+        return request, state, row
+
+    def test_manual_hud_non_winner_and_nike_no_import(self):
+        from prefill import checked_pair, FIELDS
+        req, state, row = self._pair_state(True, 'unknown')
+        row['settlement'] = 'unverified'
+        for i, (book,url) in enumerate([('Tipos','https://tipkurz.etipos.sk/zapas/11cxx299'),
+                                       ('NikeSK','https://www.nike.sk/tipovanie/zapas/11')]):
+            leg = row['legs'][i]
+            leg.update(bookmaker=book, market_name='Počet bodov', type_id='68', hud_event_url=url)
+            leg['deep_link'].update(bookmaker=book, event_url=None, capabilities=None)
+            for group in (row['revalidation']['legs'], row['revalidation']['allocation']['legs']):
+                group[i]['bookmaker'] = book
+            req['legs'][i] = [leg.get(k) for k in FIELDS]
+        pair = checked_pair(req, state)
+        for item, leg in zip(pair['legs'], row['legs']):
+            self.assertEqual(item['card'][0]['routes'], [leg['hud_event_url']])
+            self.assertFalse(item['card'][0]['pick'])
+
+    def test_pair_confirmed_and_manual_estimated_validate_exact_pair(self):
+        from prefill import checked_pair
+        for estimated, manual in ((False, False), (True, True)):
+            request, state, row = self._pair_state(estimated)
+            pair = checked_pair(request, state)
+            self.assertEqual(pair['manual_review'], manual)
+            self.assertEqual([l['status'] for l in pair['legs']], ['supported', 'unsupported'])
+            self.assertEqual(pair['legs'][0]['card'][0]['stake'], 50.0)
+            self.assertEqual(pair['legs'][0]['card'][1][0]['bookmaker'], 'MonacoBetSK')
+            self.assertEqual(pair['legs'][0]['card'][1][0]['stake'], 50.0)
+            self.assertIn('MonacoBetSK', pair['legs'][1]['notice'])
+            self.assertGreater(pair['deadline'], time.time())
+        # manual aj s neovereným (unknown) vyhodnotením, nie len compatible
+        request, state, row = self._pair_state(True, settlement_status='unknown')
+        row.update(settlement='unverified')
+        self.assertTrue(checked_pair(request, state)['manual_review'])
+        # druhá os: verified identita + unverified pravidlá (klass confirmed)
+        request, state, row = self._pair_state(True, settlement_status='unknown')
+        row.update(identity_verified=True, identity_provisional=False, klass='confirmed',
+                   settlement='unverified', identity_valid_until=time.time()+600)
+        self.assertTrue(checked_pair(request, state)['manual_review'])
+        # obe overené bez confirmed garancie nikdy nie je manual cesta
+        request, state, row = self._pair_state(True)
+        row.update(identity_verified=True, identity_provisional=False, klass='confirmed',
+                   settlement='verified', settlement_status='compatible',
+                   identity_valid_until=time.time()+600)
+        with self.assertRaises(ValueError):
+            checked_pair(request, state)
+        # pending_recheck prežije len s force_fresh + potvrdeniami po požiadavke
+        request, state, row = self._pair_state(True)
+        row.update(pending_recheck=True)
+        self.assertTrue(checked_pair(request, state)['manual_review'])
+        state['opportunities'][0]['revalidation']['legs'][0].update(confirmed_at=time.time()-100)
+        with self.assertRaises(ValueError):
+            checked_pair(request, state)
+        request, state, row = self._pair_state(True)
+        row.update(pending_recheck=True)
+        state['opportunities'][0]['revalidation'].update(force_fresh=False)
+        with self.assertRaises(ValueError):
+            checked_pair(request, state)
+        # confirmed bez force_fresh prejde (žiadny blanket force_fresh), ale nie s pending_recheck bez neho
+        request, state, row = self._pair_state(False)
+        state['opportunities'][0]['revalidation'].update(force_fresh=False)
+        self.assertFalse(checked_pair(request, state)['manual_review'])
+        row.update(pending_recheck=True)
+        with self.assertRaises(ValueError):
+            checked_pair(request, state)
+
+    def test_pair_manual_requires_exact_manual_review_until(self):
+        from prefill import checked_pair
+        for change in (dict(manual_review_until=None), dict(manual_review_until=time.time()-1),
+                       dict(identity_provisional=False), dict(actionable=True)):
+            request, state, row = self._pair_state(True)
+            row.update(change)
+            with self.assertRaises(ValueError):
+                checked_pair(request, state)
+        request, state, row = self._pair_state(True)
+        del row['manual_review_until']
+        with self.assertRaises(ValueError):
+            checked_pair(request, state)
+
+    def test_pair_rejects_stale_forged_or_mixed(self):
+        from prefill import checked_pair
+        def fresh():
+            req, st, rw = self._pair_state(True)
+            return req, st, rw, st['opportunities'][0]['revalidation']
+        cases = [
+            lambda q, rr, rw, pf: q.update(until=time.time()-1),
+            lambda q, rr, rw, pf: q['legs'][1].__setitem__(6, 2.2),
+            lambda q, rr, rw, pf: q.update(episode=123.0),
+            lambda q, rr, rw, pf: q.update(legs=q['legs'][:1]),
+            lambda q, rr, rw, pf: q.update(index=0),
+            lambda q, rr, rw, pf: rw.update(state='invalid'),
+            lambda q, rr, rw, pf: (rw.update(pending_recheck=True), pf.update(force_fresh=False)),
+            lambda q, rr, rw, pf: rw.update(settlement_status='incompatible'),
+            lambda q, rr, rw, pf: rw.update(settlement='incompatible'),
+            lambda q, rr, rw, pf: pf.update(quotes_fresh=False),
+            lambda q, rr, rw, pf: pf['allocation'].update(payout_basis='legs_only'),
+            lambda q, rr, rw, pf: pf['allocation'].update(valid=False),
+            lambda q, rr, rw, pf: pf['allocation']['legs'][0].update(price=2.2),
+            lambda q, rr, rw, pf: pf['allocation']['legs'][1].update(stake=0),
+            lambda q, rr, rw, pf: rr.update(opportunities=[]),
+            lambda q, rr, rw, pf: rr.update(running=False),
+        ]
+        for mutate in cases:
+            q, rr, rw, pf = fresh()
+            mutate(q, rr, rw, pf)
+            with self.assertRaises(ValueError):
+                checked_pair(q, rr)
+        q, rr, rw, pf = fresh()
+        rw['allocation'] = None
+        pf.update(status='confirmed', guarantee_verified=True, allocation=None)
+        rw.pop('preliminary_allocation', None)
+        with self.assertRaises(ValueError):
+            checked_pair(q, rr)
+
+    def test_pair_confirmed_rejects_unactionable_or_unsafe_allocation(self):
+        from prefill import checked_pair
+        for mutate in (lambda rw: rw.update(actionable=False),
+                       lambda rw: rw.update(identity_valid_until=time.time()-1),
+                       lambda rw: rw.update(actionable_until=time.time()-1),
+                       lambda rw: rw['allocation'].update(guarantee_safe=False),
+                       lambda rw: rw['revalidation'].update(guarantee_verified=False),
+                       lambda rw: rw['revalidation'].update(quotes_fresh=False),
+                       lambda rw: rw['revalidation']['legs'][0].update(fixture_id='99'),
+                       lambda rw: rw['revalidation']['legs'][0].update(price=2.2),
+                       lambda rw: rw['revalidation']['legs'][0].update(confirmed_at=None)):
+            request, state, row = self._pair_state(False)
+            mutate(row)
+            with self.assertRaises(ValueError):
+                checked_pair(request, state)
+
+    def test_open_cards_parallel_barrier_and_failures(self):
+        # Barrier proof through the REAL _card_worker: each thread must reach
+        # its page.goto concurrently; a sequential launcher would break the
+        # barrier. Fakes sit at Playwright/private_page boundary only.
+        import threading
+        from contextlib import contextmanager
+        from prefill import ProxyFailure, open_cards
+        barrier = threading.Barrier(4)
+        started = []
+        class FakeResponse:
+            ok = True
+            request = SimpleNamespace(redirected_from=None)
+        class FakePage:
+            def __init__(self, book):
+                self.book = book
+            def goto(self, url, **kw):
+                started.append(self.book)
+                barrier.wait(timeout=10)
+                if self.book == 'Synottip':
+                    raise ProxyFailure('secret-proxy-detail-must-not-leak')
+                if self.book == 'FortunaSK':
+                    raise RuntimeError('secret-boom-must-not-leak')
+                return FakeResponse()
+        @contextmanager
+        def fake_private_page(pw, book):
+            yield FakePage(book)
+        class FakePW:
+            pass
+        @contextmanager
+        def fake_playwright():
+            yield FakePW()
+        def fake_install(page, card):
+            return lambda: True  # watch forever; thread is daemon, test ends anyway
+        def item(book, card=True):
+            return dict(leg=dict(bookmaker=book, until=time.time()+60), card=(dict(routes=['about:blank']), [], 'x') if card else None,
+                        notice=None if card else f'{book}: bez podpory')
+        with patch('prefill.sync_playwright', fake_playwright), \
+             patch('prefill.private_page', fake_private_page), \
+             patch('prefill.install_card', fake_install), \
+             patch('prefill.watch_access', return_value=[]):
+            out, threads = open_cards([item('Tipos'), item('Synottip'), item('FortunaSK'),
+                                       item('MonacoBetSK', False), item('Tipos'), item('NikeSK')])
+            for t in threads:
+                t._done.wait(timeout=15)
+        self.assertEqual(len(threads), 4)
+        self.assertEqual(sorted(started), ['FortunaSK', 'NikeSK', 'Synottip', 'Tipos'])
+        self.assertEqual(out[0]['status'], 'launched')
+        self.assertEqual(out[3]['status'], 'unsupported')
+        self.assertEqual(out[4]['status'], 'unsupported')
+        self.assertEqual(out[5]['status'], 'launched')
+        self.assertEqual(out[1]['status'], 'failed')
+        self.assertEqual(out[1]['message'],
+                         'Proxy zlyhalo, skontroluj proxy.json a prihlásenie; bez priameho spojenia.')
+        self.assertNotIn('secret', out[1]['message'])
+        self.assertEqual(out[2]['status'], 'failed')
+        self.assertNotIn('secret', out[2]['message'])
+        for t in threads:
+            t.join(timeout=2)
+
+    def test_open_cards_busy_profile_is_unsupported_not_failed(self):
+        from prefill import open_cards
+        import prefill as P
+        P.WINDOWS['Tipos'].acquire()
+        try:
+            out, threads = open_cards([dict(leg=dict(bookmaker='Tipos', until=time.time()+60),
+                                             card=(dict(routes=['about:blank']), [], 'x'), notice=None)])
+            for t in threads:
+                t._done.wait(timeout=10)
+            self.assertEqual(out[0]['status'], 'unsupported')
+        finally:
+            P.WINDOWS['Tipos'].release()
+
+    def test_hud_pair_allowed_only_exact_host_origin(self):
+        host, origin = '127.0.0.1:18791', 'http://127.0.0.1:18790'
+        headers = HTTPMessage()
+        headers['Host'], headers['Origin'] = host, origin
+        self.assertTrue(Handler.allowed(SimpleNamespace(path='/hud-pair', headers=headers)))
+        bad = HTTPMessage()
+        bad['Host'], bad['Origin'] = host, 'http://evil.test'
+        self.assertFalse(Handler.allowed(SimpleNamespace(path='/hud-pair', headers=bad)))
+
+    def _handler(self, path, body):
+        handler = object.__new__(Handler)
+        handler.path, handler.headers = path, HTTPMessage()
+        handler.headers['Host'] = '127.0.0.1:18791'
+        handler.headers['Origin'] = 'http://127.0.0.1:18790'
+        handler.headers['Content-Type'] = 'application/json'
+        handler.headers['Content-Length'] = str(len(body))
+        handler.rfile, handler.connection, handler.reply = BytesIO(body), Mock(), Mock()
+        return handler
+
+    def test_hud_pair_forged_opens_nothing_and_never_revalidates(self):
+        import json as _json
+        request, state, row = self._pair_state(True)
+        body = _json.dumps(request).encode()
+        handler = self._handler('/hud-pair', body)
+        with patch('prefill.inspector_get', return_value=dict(state, opportunities=[])) as get, \
+             patch('prefill.open_cards') as opened, patch('prefill.sync_playwright') as browser, \
+             patch('prefill.revalidate') as refresh:
+            handler.do_POST()
+            self.assertEqual(get.call_args.args[0], '/api/arb')
+            opened.assert_not_called()
+            browser.assert_not_called()
+            refresh.assert_not_called()
+        self.assertEqual(handler.reply.call_args.args[0], 409)
+
+    def test_hud_pair_valid_launches_through_open_cards(self):
+        import json as _json
+        request, state, row = self._pair_state(True)
+        handler = self._handler('/hud-pair', _json.dumps(request).encode())
+        captured = {}
+        def fake_open(items):
+            captured['items'] = items
+            import threading as _t
+            th = _t.Thread(target=lambda: None); th._done = _t.Event(); th._done.set()
+            return ([dict(bookmaker=i['leg']['bookmaker'],
+                          status='unsupported' if i['card'] is None else 'launched',
+                          message=i.get('notice') or 'ok') for i in items], [th])
+        with patch('prefill.inspector_get', return_value=state), patch('prefill.open_cards', fake_open):
+            handler.do_POST()
+        self.assertEqual([i['leg']['bookmaker'] for i in captured['items']], ['Tipos', 'MonacoBetSK'])
+        self.assertIsNone(captured['items'][1]['card'])
+        self.assertEqual(handler.reply.call_args.args[0], 200)
+        payload = handler.reply.call_args.args[1]
+        self.assertEqual([l['status'] for l in payload['legs']], ['launched', 'unsupported'])
+        self.assertIn('MonacoBetSK', payload['message'])
+
+    def test_preview_builds_two_demo_items(self):
+        handler = self._handler('/preview', b'{}')
+        captured = {}
+        def fake_open(items):
+            captured['items'] = items
+            import threading as _t
+            th = _t.Thread(target=lambda: None); th._done = _t.Event(); th._done.set()
+            return ([dict(bookmaker=i['leg']['bookmaker'], status='launched', message='ok') for i in items], [th])
+        with patch('prefill.open_cards', fake_open):
+            handler.do_POST()
+        self.assertEqual(len(captured['items']), 2)
+        self.assertTrue(all(i['leg'].get('demo') for i in captured['items']))
+        self.assertEqual(handler.reply.call_args.args[0], 200)
 
 if __name__ == '__main__':
     unittest.main()
