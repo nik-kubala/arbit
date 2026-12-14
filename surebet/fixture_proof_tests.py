@@ -6,14 +6,10 @@ Legacy cesta (`fixture_proof=False`) fx riadky nikdy nečíta: skupina A+B ostá
 v lige. Fx sa uplatní len medzi udalosťami mimo legacy skupín; celú legacy
 skupinu môže nahradiť len úplný fx dôkaz vrátane každého jej člena.
 
-Beží offline (dočasný register, žiadna sieť). Registrácia v surebet/tests.py je
-na integrátorovi (mimo povolených súborov tejto zmeny).
+Beží offline s dočasným registrom cez python -m surebet.tests.
 """
 from __future__ import annotations
-import hashlib
 import json
-import math
-
 import tempfile
 from contextlib import contextmanager
 from dataclasses import replace
@@ -21,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import identity, matcher
-from .match_store import MatchStore, RegistryConflict, evidence_snapshot, import_verified_bindings
+from .match_store import MatchStore, evidence_snapshot, import_verified_bindings
 from .models import Event
 
 START = 1_900_000_000.0
@@ -29,7 +25,7 @@ NOW = START - 3600.0
 CANON_H = "tipsport:team:111"
 CANON_A = "tipsport:team:222"
 CANON_C = "tipsport:comp:9001"
-FILE_SHA = "sha256:c99e4b183d2965f097fe985824d5c90f93ce31d98de097130f2990dbf2892b08"
+FILE_SHA = "sha256:" + "a" * 64
 LINEAGE = {"authority": "owner checklist", "source_record": FILE_SHA + "#rq_x",
            "origins": ["owner-provided event list", "native header capture"],
            "attested_by": "test", "subject": "fixture_proof_tests"}
@@ -449,8 +445,24 @@ def reserved_namespace_is_closed() -> None:
             store.close()
 
 
+def incomplete_proposal_cannot_replace_or_revalidate() -> None:
+    rows = _tips_rows() + _tips_fx_rows() + _fx_rows()
+    with _reg(rows) as (snap, path):
+        tips, peer = _tips(), _peer()
+        group = _group(_resolve([tips, peer], snap))
+        assert matcher.verify_event_group(group, snap)
+        assert all(g.identity_proof is None for g in _resolve([tips], snap).confirmed)
+        assert not matcher.current_cohort(group, snap, START, None)
+        other = _fx_rows(book="BookC", fid="c1")
+        import_verified_bindings(path, [_entry(r) for r in other], author="test")
+        newer = evidence_snapshot(path, now=NOW)
+        assert not matcher.verify_event_group(group, newer)
+        assert not _groups(_resolve([tips, peer], newer))
+
+
 def run() -> None:
     fx_join_and_verify()
+    incomplete_proposal_cannot_replace_or_revalidate()
     fx_requires_tipsport_participant_ids()
     legacy_group_upgraded_only_by_complete_fx_proof()
     legacy_group_kept_when_fx_missing_on_one_member()
