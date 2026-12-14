@@ -1787,6 +1787,26 @@ def test_wire_exact_native_numbers() -> None:
     assert size == len(response.content)
     assert b"".join(iter_json(restored)) == b"".join(iter_json(b))
 
+    changes = delta(now, 2, 1, market_confirmed=(("a", "m", now), ("a", "n", now - 1)))
+    header = json.loads(next(iter(iter_json(changes, framed=True))))
+    original = json.dumps(header)
+    assert from_json(header, fixture_stream=()).market_confirmed == changes.market_confirmed
+    assert json.dumps(header) == original
+    response.headers["Content-Type"] = "application/json"
+    response._content = original.encode()
+    assert wire.decode_changes(response)[0].market_confirmed == changes.market_confirmed
+    response.headers["Content-Type"] = wire.STREAM_MEDIA
+    response._content = original.encode() + b"\nnull\n"
+    assert wire.decode_changes(response)[0].market_confirmed == changes.market_confirmed
+    header["market_confirmed"][-1].pop()
+    response._content = json.dumps(header).encode() + b"\nnull\n"
+    try:
+        wire.decode_changes(response)
+    except ContractError:
+        pass
+    else:
+        raise AssertionError("neúplná trojica po platnom potvrdení")
+
 
 def test_wire_negotiated_snapshot_and_incomplete_body() -> None:
     """Starý klient číta pôvodný JSON; nový smie použiť len kompletnú snímku."""

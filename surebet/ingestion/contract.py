@@ -614,7 +614,7 @@ def _fixture_in(f: Mapping) -> Fixture:
                  squad=_squad_in(raw_squad))
 
 
-def from_json(d: Mapping, *, fixture_stream=None) -> Batch:
+def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batch:
     """JSON -> Batch. ContractError pri nekompatibilnej schéme alebo chýbajúcej povinnej časti obálky."""
     if not isinstance(d, Mapping) or not compatible(d.get("schema")):
         raise ContractError(f"nepodporovaná schéma {d.get('schema') if isinstance(d, Mapping) else d!r}")
@@ -628,7 +628,13 @@ def from_json(d: Mapping, *, fixture_stream=None) -> Batch:
         raise ContractError("Batch: fixtures/removed/confirmed/market_confirmed musia byť zoznamy")
     try:
         pairs = tuple((str(i), float(t)) for i, t in confirmed)
-        triples = tuple((str(f), str(m), float(t)) for f, m, t in market_confirmed)
+        if _consume_header:
+            # Len súkromná hlavička čítača: uvoľni riadok JSON hneď pri tvorbe trojice.
+            for idx, (f, m, t) in enumerate(market_confirmed):
+                market_confirmed[idx] = (str(f), str(m), float(t))
+            triples = tuple(market_confirmed)
+        else:
+            triples = tuple((str(f), str(m), float(t)) for f, m, t in market_confirmed)
     except (TypeError, ValueError):
         raise ContractError("Batch: neplatné confirmed/market_confirmed") from None
     out = tuple(_fixture_in(f) for f in (fixtures if fixture_stream is None else fixture_stream))

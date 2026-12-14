@@ -211,7 +211,7 @@ def decode_changes(response: requests.Response, *, basis=None) -> tuple[Batch, i
         raise ContractError("Neočakávaný vektor trhov")
     if media not in (STREAM_MEDIA, vectors.MEDIA):
         body = response.content
-        return from_json(json.loads(body)), len(body)
+        return from_json(json.loads(body), _consume_header=True), len(body)
     lines = _lines(response.iter_content(chunk_size=64 * 1024))
     header = next(lines, b"")
     size = len(header) + 1
@@ -230,7 +230,7 @@ def decode_changes(response: requests.Response, *, basis=None) -> tuple[Batch, i
     if media == vectors.MEDIA:
         batch = vectors.decode(json.loads(header), fixtures(), basis)
     else:
-        batch = from_json(json.loads(header), fixture_stream=fixtures())
+        batch = from_json(json.loads(header), fixture_stream=fixtures(), _consume_header=True)
     return batch, size
 
 
