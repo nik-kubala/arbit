@@ -2560,7 +2560,7 @@ function renderArbShell() {
         <button class="btn primary" id="hfapply">Použiť filtre</button>
         <button class="btn" id="hfclear">Vymazať filtre histórie</button>
       </div>
-      <p class="note" style="margin:6px 0 0">História je <b>len na čítanie</b> – nikdy nezdieľa stav s aktívnymi príležitosťami. Akčná je len epizóda, ktorú server práve označil ako aktívnu a overenú v aktuálnom stave.</p>
+      <p class="note" style="margin:6px 0 0">V histórii môžete hodnotiť pravidlá aj zhodu zápasu. Hodnotenie nemení pravidlá ani aktívne príležitosti.</p>
     </div>
     <h3 style="margin:2px 0 0">Aktívne príležitosti</h3>
     <div id="arblist" style="display:flex;flex-direction:column;gap:10px"></div>
@@ -2754,7 +2754,7 @@ function renderArbBody() {
   const stakev = $("#arbstake") ? $("#arbstake").value : (a.params.stake ?? "");
   el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
       <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
-        <p class="note" style="margin:0">Akčná je len príležitosť potvrdená čerstvou revalidáciou s presnou alokáciou. Zisk sa počíta z výplat po zaokrúhlení; bez potvrdenia ide o diagnostický odhad, nie garanciu. Inspector nič neodosiela.</p>
+        <p class="note" style="margin:0">Akčná je len príležitosť potvrdená čerstvou revalidáciou s presnou alokáciou. Zisk sa počíta z výplat po zaokrúhlení; bez potvrdenia ide o diagnostický odhad, nie garanciu. Telegram môže upozorniť aj na ručnú kontrolu. Stávku vždy potvrdzujete sami.</p>
         <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
         ${(el2.excluded || []).length ? `<div class="fams">${el2.excluded.map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo arbitráže: ${esc(x.reason)}</span>`).join("")}</div>` : ""}
         ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason || "Hľadanie nie je povolené.")}</div></div>` : ""}
@@ -3675,7 +3675,7 @@ function histCardHtml(g) {
     <div class="opp-h"><span class="pct">${d.roi !== null ? `${fmtN2(d.roi)} %` : "–"}</span>
       <div style="flex:1;min-width:220px"><div class="t">${d.live ? '<span class="live-b">LIVE</span> ' : ""}${title}</div>
         <div class="s">${sub}</div></div>
-      <span class="tag ${statusCls}">${esc(d.status)} · len na čítanie</span>
+      <span class="tag ${statusCls}">${esc(d.status)} · archív</span>
       ${proofBadges(ep?.latest || {}, ep?.latest?.identity_verified ?? ep?.identity_verified)}
       ${reason && d.statusKey === "rejected" ? `<span class="tag warn">${esc(reason)}</span>` : ""}
       ${d.when != null ? `<span class="dim">${esc(fmtFull(d.when))}</span>` : ""}
@@ -3714,7 +3714,7 @@ function renderArbHistory() {
     return el.innerHTML;
   }
   const total = h.total != null ? h.total : null;
-  const head = `<p class="note" style="margin:0 0 8px">Zobrazených <b>${list.length}</b>${total != null ? ` z ${total}` : ""} príležitostí · história · len na čítanie${h.truncated ? ' · <span class="warn">zoznam na serveri skrátený</span>' : ""}</p>`;
+  const head = `<p class="note" style="margin:0 0 8px">Zobrazených <b>${list.length}</b>${total != null ? ` z ${total}` : ""} príležitostí · história${h.truncated ? ' · <span class="warn">zoznam na serveri skrátený</span>' : ""}</p>`;
   const body = list.map(histCardHtml).join("");
   el.innerHTML = head + `<div style="display:flex;flex-direction:column;gap:10px">${body}</div>` + more;
   loadVotes(el);
