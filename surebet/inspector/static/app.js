@@ -3185,7 +3185,7 @@ function oppCard(o, a, n, opened) {
   const rvLegFor = (l, i) => rvLegs.find((x) => legMatches(x, l)) || null;
   const expiredCard = actionExpired || (!(o.state === "active" && verified) && (o.state !== "active" || rvStatus === "invalidated" || (o.identity_valid_until && o.identity_valid_until <= n)));
   const rvTag = expiredCard
-      ? `<span class="tag bad" title="Platnosť vypršala alebo bola zneplatnená – bez akcie, len záznam.">expirovaná</span>`
+      ? `<span class="tag bad" title="Platnosť vypršala alebo bola zneplatnená – bez akcie, len záznam.">expirovaná${rvStatus === "invalidated" && rv.reason ? ` · ${esc(rv.reason)}` : ""}</span>`
       : isLive
         ? (rvStatus === "confirmed" ? (actionLive(o, n) ? `<span class="tag ok" title="Manuálne overenie pre LIVE sa neponúka; stav nižšie je posledné potvrdenie servera.">potvrdená</span>` : `<span class="tag stale" title="Akčná platnosť vypršala alebo chýba – bez akcií.">potvrdenie zamietnuté</span>`) : rvStatus === "invalidated" ? `<span class="tag bad" title="Revalidácia neprešla: ${esc(rv.reason || "invalidated")}">zneplatnená</span>` : "")
         : estimated
@@ -3264,7 +3264,7 @@ function oppCard(o, a, n, opened) {
         ${rv.timings?.total_ms != null ? `<span class="dim">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : ""}
         <div class="opp-f">
         ${!isLive && (manual || actionable) && o.legs.length === 2 && imEpisodeOf(o) ? `<button class="btn primary" data-pair="${esc(JSON.stringify({mode:"MANUAL",key:o.key,episode:imEpisodeOf(o),until:proofUntil,legs:pairLegs(o)}))}" title="Iba okná s kontrolnými kartami, bez zmeny tiketu a bez podania">Otvoriť obe nohy naraz</button>` : ""}
-        ${rv.completed_at ? `<span class="dim">${estimated ? "odhad z" : "overené"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
+        ${rv.completed_at ? `<span class="dim">${rvStatus === "invalidated" ? "overenie zlyhalo" : estimated ? "odhad z" : rvStatus === "confirmed" ? "overené" : "pokus o overenie"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
         <span class="spacer"></span>
         ${(!isLive && actionable && (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })()) ? `<a class="btn primary" href="/operator/bettracker/#bt=${enc(JSON.stringify({ key: o.key, inspector_since: imEpisodeOf(o) ?? o.first_seen ?? null, legs: (o.legs || []).map((x) => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price, x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) }))}" title="Prenesie verejnú ponuku ako nedôveryhodný návrh do BetTrackera. Nič sa ešte nevyhodnotí ani nezapíše.">Skontrolovať vklady</a>` : ""}
         ${isLive ? "" : `<button class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}

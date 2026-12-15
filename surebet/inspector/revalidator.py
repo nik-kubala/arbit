@@ -740,15 +740,17 @@ class ArbRevalidator:
                     # Timeout/chyba nesmie prepísať predchádzajúcu pečiatku dôkazu.
                     # Plná natívna identita (#5), nie iba selection_id (kolízie naprieč bookmakerami).
                     prev_leg = next((pl for pl in (rec.legs or ())
-                                     if pl.get("bookmaker") == bk and pl.get("fixture_id") == fid
+                                     if pl.get("bookmaker") == bk and pl.get("source") == src and pl.get("fixture_id") == fid
                                      and pl.get("market_id") == mid and pl.get("selection_id") == sid), None)
-                    prior = {}
                     if prev_leg:
-                        prior = {k: prev_leg.get(k) for k in ("confirmed_at", "quote_age_sec", "quote_updated_at")}
-                        if prior == {"confirmed_at": None, "quote_age_sec": None, "quote_updated_at": None}:
-                            prior = {}
+                        base["confirmed_at"] = prev_leg.get("confirmed_at")
+                        base["quote_updated_at"] = prev_leg.get("quote_updated_at")
+                    stamp = base["quote_updated_at"]
+                    base["quote_age_sec"] = (round(now_done - stamp, 3)
+                                             if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                                             and 0 < stamp <= now_done else None)
                     failure_reason = failure_reason or f"{bk}:{rres.status}"
-                    leg_statuses.append({**base, **prior, "status": rres.status, "error": rres.error,
+                    leg_statuses.append({**base, "status": rres.status, "error": rres.error,
                                          "price": leg.get("price")})
                     continue
                 if rres is not None and rres.status == refresh_mod.STATUS_REFRESHED:

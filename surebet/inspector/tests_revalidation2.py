@@ -274,6 +274,8 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                     assert timed["status"] == "invalidated" and "timeout" in timed["reason"], timed
                     preserved = next((l for l in timed["legs"] if l["selection_id"] == legs[0]["selection_id"]), None)
                     assert preserved is not None and preserved.get("confirmed_at") == prior_stamp, (preserved, prior_stamp)
+                    assert preserved["quote_updated_at"] == legs[0]["quote_updated_at"]
+                    assert preserved["quote_age_sec"] == round(clock.t - legs[0]["quote_updated_at"], 3), preserved
                     # Restore: provisional lane (unknown settlement) -> fresh estimate,
                     # never guarantee; verified path is covered by wave2b E2E.
                     mode[0] = "confirm"
