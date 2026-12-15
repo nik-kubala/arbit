@@ -69,27 +69,30 @@ def _minor_to_cents(minor, scale):
 
 
 
-def _placed_and_turnover(db, now, exclude_op=0, *, ledger=None):
+def _placed_and_turnover(db, now, exclude_op=0, *, ledger=None, exclude_op_from_counts=True):
     """Prijaté tikety dnes, EUR centy obratu dnes, posledné prijatie aj cez polnoc.
     Turnover = entries.turnover s effective dnes len na EUR účtoch (mena sa nikdy nemieša:
     ne-EUR účty policy strop nikdy neovplyvnia). Holds/rezervácie sa do turnover nikdy
-    nepridávajú a moja op je vylúčená celá — žiadne dvojité započítanie vlastných rezervácií."""
+    nepridávajú; `exclude_op` sa vždy vynechá zo spacingu (`last`), a z denného počtu/obratu
+    len ak `exclude_op_from_counts=True` (pred rozdelením accepted vs remaining nôh)."""
     day_s, day_e = boundaries(now, "day")
     events, by_seq = ledger or _active_events(db, _pin_seq(db, {}, now))
     eur_scale = {r[0]: r[1] for r in db.execute("SELECT id, scale FROM accounts WHERE currency='EUR'")}
     cents, last = 0, None
-    if exclude_op:
-        events = [ev for ev in events if ev.get("op") != exclude_op]
-    for ev in events:
+    count_events = [
+        ev for ev in events
+        if not exclude_op or not exclude_op_from_counts or ev.get("op") != exclude_op
+    ]
+    for ev in count_events:
         accepted = _verdict(ev["kind"], ev["data"]) == "accepted"
-        if accepted:
+        if accepted and (not exclude_op or ev.get("op") != exclude_op):
             last = ev["effective_us"] if last is None else max(last, ev["effective_us"])
         if not (day_s <= ev["effective_us"] < day_e):
             continue
         for en in by_seq.get(ev["seq"], []):
             if en["account"] in eur_scale and en["turnover"]:
                 cents += _minor_to_cents(en["turnover"], eur_scale[en["account"]])
-    return verdict_metrics(events, day_s, day_e)["accepted"], cents, last
+    return verdict_metrics(count_events, day_s, day_e)["accepted"], cents, last
 
 
 def direction(semantics, outcome=None):
@@ -164,7 +167,7 @@ def _in_hours(now, start_hm, end_hm):
     return hm >= start_hm or hm < end_hm, hm
 
 
-def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None):
+def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, accepted_legs=None):
     """(blocks, warnings) pre prospektívnu prípravu. Fail-closed cez _load_policy.
     stakes_cents: skutočné vklady per noha v EUR centoch (rovnaké poradie ako row['legs']);
     None = neznáme skutočné vklady -> len budget strop sa skontroluje cez volajúceho (tu block
@@ -186,8 +189,25 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None):
             or any(not isinstance(s, int) or isinstance(s, bool) or s < 0 for s in stakes_cents):
         blocks.append(dict(field="policy_stake_unknown"))
         return blocks, warnings
+    if accepted_legs is not None:
+        accepted_set = {
+            i for i in accepted_legs
+            if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(legs)
+        }
+    elif exclude_op:
+        accepted_set = {
+            r[0] for r in db.execute(
+                "SELECT ordinal FROM tickets WHERE op=? AND submission='accepted'", (exclude_op,))
+            if isinstance(r[0], int) and not isinstance(r[0], bool) and 0 <= r[0] < len(legs)
+        }
+    else:
+        accepted_set = set()
+    remaining_indices = [i for i in range(len(legs)) if i not in accepted_set]
+    remaining_count = len(remaining_indices)
+    remaining_cents = sum(stakes_cents[i] for i in remaining_indices)
     if leg_cap > 0:
-        for i, s in enumerate(stakes_cents):
+        for i in remaining_indices:
+            s = stakes_cents[i]
             if s > leg_cap:
                 blocks.append(dict(field="policy_leg_limit", required_cents=leg_cap, remaining_cents=s, leg=i))
     if total_cap > 0 and sum(stakes_cents) > total_cap:
@@ -198,11 +218,13 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None):
         inside, hm = _in_hours(now, start_hm, end_hm)
         if not inside:
             blocks.append(dict(field="policy_hours", required=f"{start_hm}-{end_hm}", remaining=hm))
-    placed, turnover_cents, last_any = _placed_and_turnover(db, now, exclude_op or 0)
+    placed, turnover_cents, last_any = _placed_and_turnover(
+        db, now, exclude_op or 0, exclude_op_from_counts=not accepted_set)
     daily_limit = p.get("daily_limit")
     if isinstance(daily_limit, int) and not isinstance(daily_limit, bool) and daily_limit > 0 \
-            and placed + len(legs) > daily_limit:
-        blocks.append(dict(field="policy_daily_limit", required=len(legs), remaining=max(0, daily_limit - placed)))
+            and placed + remaining_count > daily_limit:
+        blocks.append(dict(field="policy_daily_limit", required=remaining_count,
+                           remaining=max(0, daily_limit - placed)))
     spacing = p.get("spacing")
     if isinstance(spacing, int) and not isinstance(spacing, bool) and spacing > 0:
         if last_any is not None and now - last_any < spacing * 60 * 1_000_000:
@@ -211,9 +233,9 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None):
     daily_cap = _eur_cents(p.get("daily_cap"))
     if daily_cap is None:
         blocks.append(dict(field="policy_invalid"))
-    elif daily_cap > 0 and turnover_cents + sum(stakes_cents) > daily_cap:
+    elif daily_cap > 0 and turnover_cents + remaining_cents > daily_cap:
         blocks.append(dict(field="policy_daily_cap", required_cents=daily_cap,
-                           remaining_cents=turnover_cents + sum(stakes_cents),
+                           remaining_cents=turnover_cents + remaining_cents,
                            turnover_cents=turnover_cents))
     # Smer: LEN nohy tej istej stávkovky na prísne identickej udalosti.
     # Opačné strany v rámci jednej arbitráže (rôzne bookmakery) sa nikdy neporovnávajú.

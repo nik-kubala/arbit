@@ -14,8 +14,8 @@ from .tests_bettracker_v2 import configure, request
 
 
 class Flow:
-    def __init__(self, path):
-        self.clock = feed.MutableClock()
+    def __init__(self, path, t0=None):
+        self.clock = feed.MutableClock(t0)
         self.base = Path(path)
         self.db = self.base / 'v2.db'
         self.path = self.base / 'scanner.json'
@@ -112,6 +112,12 @@ def changed_public_odds(f):
     assert a['submission'] == 'intent_recorded' and a['attempts'][0]['provider_state'] is None
     assert a['attempts'][0]['submitted_us'] is None and a['accepted_us'] is None
     assert b['submission'] == 'awaiting_manual' and b['hold_minor'] == 5236
+    # P2: operations čítanie s as_of_seq pinom nesmie prezradiť novšiu operáciu ani novší stav/tiket
+    old_op = f.co.read('operations', {'id': f.op, 'as_of_seq': pin})
+    assert old_op['as_of_seq'] == pin and len(old_op['items']) == 1
+    assert old_op['items'][0]['state'] == 'submitting', old_op['items'][0]
+    assert old_op['items'][0]['tickets'][0]['submission'] == 'intent_recorded', old_op['items'][0]['tickets'][0]
+    assert f.co.read('operations', {'as_of_seq': 1})['items'] == []
     op = f.detail()
     assert op['state'] == 'partially_submitted', op['reviews']
     assert (op['exposure']['worst_minor'], op['exposure']['best_minor']) == (-4760, 5712)
@@ -311,6 +317,169 @@ def late_preparation(f):
     assert op['revoked'] and 'ready' not in op['allowed_actions'] and 'prepare' not in op['allowed_actions']
 
 
+def midnight_continuation_policy(tmp_path):
+    """P1: 2-leg mid-arb continuation cez bratislavskú polnoc s aktívnou policy nesmie revokovať nohu 1."""
+    import os
+    from datetime import datetime
+    from unittest.mock import patch
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo('Europe/Bratislava')
+    t_start = int(datetime(2026, 12, 14, 23, 58, 40, tzinfo=tz).timestamp())
+    policy_path = Path(tmp_path) / 'stake.json'
+    policy_path.write_text(json.dumps({
+        'total_stake': 200,
+        'execution': {
+            'leg_limit': 100, 'daily_limit': 2, 'daily_cap': 100,
+            'start': '23:00', 'end': '01:00', 'spacing': 0, 'two_only': True,
+        },
+    }))
+
+    with patch.dict(os.environ, {'SUREBET_OWNER_STAKE_FILE': str(policy_path)}):
+        f = Flow(tmp_path, t0=t_start)
+        try:
+            # Extra účet pre externý tiket po polnoci
+            extra_acc = configure(f.co.store, 'fortuna', f.clock.us())
+            # Noha 0 prijatá pred polnocou (~23:59:52)
+            f.ready()
+            f.accept(0, 4760, '2.2')
+            # Posun cez polnoc na 2026-12-15 00:00:02 (v rámci deadline_us!) a externý tiket za 4700
+            # (zostáva 1 slot v daily_limit=2 a 5300 v daily_cap=100; noha 1 = 5236!)
+            t_day2 = int(datetime(2026, 12, 15, 0, 0, 2, tzinfo=tz).timestamp())
+            f.clock.t = float(t_day2)
+            f.refresh(0)
+            ov = f.co.read('overview', {})
+            ext_acc = next(a for a in ov['accounts'] if a['id'] == extra_acc)
+            f.co.command(request('record_external', dict(
+                account=extra_acc,
+                snapshot=dict(sport='soccer', home='X', away='Y', event_id='ext-midnight', canonical_market='other'),
+                native=dict(bookmaker='fortuna', source='prematch', fixture='fx-ext-mid',
+                            market_id='m-ext', selection_id='s-ext', outcome='home', description='Externý tiket'),
+                submission='accepted',
+                details=dict(external_id='EXT-DAY2', accepted_minor=4700, accepted_odds='2',
+                             accepted_us=f.clock.us(), evidence=f.evidence('R-EXT2')),
+            ), control=ov['control'], accounts={extra_acc: ext_acc['version']}))
+            f.refresh(2)
+            cont = f.act('continuation')
+            assert cont['continuation_hash']
+            f.act('intent', 1, consent_hash=f.consent, declared_minor=5236, declared_odds='2',
+                  continuation_hash=cont['continuation_hash'])
+            f.accept(1, 5236, '2')
+            op = f.detail()
+            assert op['state'] == 'all_accepted', op
+            assert op['revoked'] is False
+        finally:
+            f.co.close()
+
+
+def quote_daily_cap_exhaustion_without_stakes(tmp_path):
+    """P2: quote bez stakes_minor pri vyčerpanom daily_cap musí vrátiť policy_daily_cap, nie allocation."""
+    import os
+    from datetime import datetime
+    from unittest.mock import patch
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo('Europe/Bratislava')
+    t0 = int(datetime(2026, 12, 15, 10, 0, 0, tzinfo=tz).timestamp())
+    policy_path = Path(tmp_path) / 'stake.json'
+    policy_path.write_text(json.dumps({
+        'total_stake': 200,
+        'execution': {
+            'leg_limit': 100, 'daily_limit': 10, 'daily_cap': 100,
+            'start': '00:00', 'end': '23:59', 'spacing': 0, 'two_only': True,
+        },
+    }))
+
+    with patch.dict(os.environ, {'SUREBET_OWNER_STAKE_FILE': str(policy_path)}):
+        f = Flow(tmp_path, t0=t0)
+        try:
+            extra_acc = configure(f.co.store, 'fortuna', f.clock.us())
+            # 1) Úplne vyčerpaný daily_cap (100 EUR = 10000 centov, _rem == 0)
+            ov = f.co.read('overview', {})
+            ext_acc = next(a for a in ov['accounts'] if a['id'] == extra_acc)
+            f.co.command(request('record_external', dict(
+                account=extra_acc,
+                snapshot=dict(sport='soccer', home='X', away='Y', event_id='ext-cap-1', canonical_market='other'),
+                native=dict(bookmaker='fortuna', source='prematch', fixture='fx-cap-1',
+                            market_id='m-cap', selection_id='s-cap', outcome='home', description='Cap 1'),
+                submission='accepted',
+                details=dict(external_id='EXT-CAP-1', accepted_minor=10000, accepted_odds='2',
+                             accepted_us=f.clock.us(), evidence=f.evidence('R-CAP1')),
+            ), control=ov['control'], accounts={extra_acc: ext_acc['version']}))
+            f.refresh(1)
+            f.op = f.act('select', **f.selection)['op']
+            try:
+                f.act('quote', accounts=f.accounts, budget_minor=10000)
+                raise AssertionError('quote bez stakes_minor mal zlyhať na policy_daily_cap')
+            except BetError as exc:
+                fields = [r.get('field') for r in exc.extra.get('reasons', [])]
+                assert fields == ['policy_daily_cap'], exc.extra
+        finally:
+            f.co.close()
+
+    # 2) Zostatok pod sum(stake_min) (_rem = 50 < 200) -> tiež policy_daily_cap
+    sub2 = Path(tmp_path) / 'case2'
+    sub2.mkdir(mode=0o700)
+    with patch.dict(os.environ, {'SUREBET_OWNER_STAKE_FILE': str(policy_path)}):
+        f2 = Flow(sub2, t0=t0)
+        try:
+            extra_acc = configure(f2.co.store, 'fortuna', f2.clock.us())
+            ov = f2.co.read('overview', {})
+            ext_acc = next(a for a in ov['accounts'] if a['id'] == extra_acc)
+            f2.co.command(request('record_external', dict(
+                account=extra_acc,
+                snapshot=dict(sport='soccer', home='X', away='Y', event_id='ext-cap-2', canonical_market='other'),
+                native=dict(bookmaker='fortuna', source='prematch', fixture='fx-cap-2',
+                            market_id='m-cap2', selection_id='s-cap2', outcome='home', description='Cap 2'),
+                submission='accepted',
+                details=dict(external_id='EXT-CAP-2', accepted_minor=9950, accepted_odds='2',
+                             accepted_us=f2.clock.us(), evidence=f2.evidence('R-CAP2')),
+            ), control=ov['control'], accounts={extra_acc: ext_acc['version']}))
+            f2.refresh(1)
+            f2.op = f2.act('select', **f2.selection)['op']
+            try:
+                f2.act('quote', accounts=f2.accounts, budget_minor=10000)
+                raise AssertionError('quote s _rem < sum(stake_min) mal zlyhať na policy_daily_cap')
+            except BetError as exc:
+                fields = [r.get('field') for r in exc.extra.get('reasons', [])]
+                assert fields == ['policy_daily_cap'], exc.extra
+        finally:
+            f2.co.close()
+
+    # 3) Zostatok 200 (>= sum(stake_min)=200), ale step=500 -> nemožný krok kvôli daily_cap -> policy_daily_cap
+    sub3 = Path(tmp_path) / 'case3'
+    sub3.mkdir(mode=0o700)
+    with patch.dict(os.environ, {'SUREBET_OWNER_STAKE_FILE': str(policy_path)}):
+        f3 = Flow(sub3, t0=t0)
+        try:
+            for aid in f3.accounts:
+                ov = f3.co.read('overview', {})
+                acc_row = next(a for a in ov['accounts'] if a['id'] == aid)
+                f3.act('policy', account=aid, rules=dict(acc_row['rules'], step=500, stake_min=500))
+            extra_acc = configure(f3.co.store, 'fortuna', f3.clock.us())
+            ov = f3.co.read('overview', {})
+            ext_acc = next(a for a in ov['accounts'] if a['id'] == extra_acc)
+            f3.co.command(request('record_external', dict(
+                account=extra_acc,
+                snapshot=dict(sport='soccer', home='X', away='Y', event_id='ext-cap-3', canonical_market='other'),
+                native=dict(bookmaker='fortuna', source='prematch', fixture='fx-cap-3',
+                            market_id='m-cap3', selection_id='s-cap3', outcome='home', description='Cap 3'),
+                submission='accepted',
+                details=dict(external_id='EXT-CAP-3', accepted_minor=9800, accepted_odds='2',
+                             accepted_us=f3.clock.us(), evidence=f3.evidence('R-CAP3')),
+            ), control=ov['control'], accounts={extra_acc: ext_acc['version']}))
+            f3.refresh(1)
+            f3.op = f3.act('select', **f3.selection)['op']
+            try:
+                f3.act('quote', accounts=f3.accounts, budget_minor=10000)
+                raise AssertionError('quote s _rem < aligned_min mal zlyhať na policy_daily_cap')
+            except BetError as exc:
+                fields = [r.get('field') for r in exc.extra.get('reasons', [])]
+                assert fields == ['policy_daily_cap'], exc.extra
+        finally:
+            f3.co.close()
+
+
 def run():
     cases = ['truncated', 'stale', 'accepted_proof_missing', 'remaining_price', 'neighbour', 'broker']
     for test in (exact_attachment, external_overlap, changed_public_odds, correction_below_pending,
@@ -324,6 +493,10 @@ def run():
                     test(f)
             finally:
                 f.co.close()
+    with tempfile.TemporaryDirectory() as tmp:
+        midnight_continuation_policy(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        quote_daily_cap_exhaustion_without_stakes(tmp)
 
 
 if __name__ == '__main__':

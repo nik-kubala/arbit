@@ -584,6 +584,50 @@ def _backup_restore(tmp):
     _expect(lambda: schema.restore(bak, tmp / "nr5.sqlite3", now=True))
     assert not (tmp / "nr5.sqlite3").exists()
 
+    # Overenie P1: neoverený -wal / -shm / -journal vedľa zálohy nesmie prejsť cez restore/_verify_v2_file
+    tamper_dir = tmp / "tamper_sidecar"
+    tamper_dir.mkdir(mode=0o700)
+    tampered_bak = tamper_dir / "bak.sqlite3"
+    tampered_bak.write_bytes(bak.read_bytes())
+    tampered_bak.chmod(0o600)
+    tampered_bak.with_name(tampered_bak.name + ".sha256").write_text(
+        sidecar.read_text(encoding="utf-8"), encoding="utf-8")
+    # Vytvoríme -wal/-shm s necheckpointnutou zmenou účtu na kópii DB pri zachovaní rovnakého hlavného súboru
+    stage = tamper_dir / "stage.sqlite3"
+    stage.write_bytes(bak.read_bytes())
+    stage.chmod(0o600)
+    sconn = sqlite3.connect(str(stage))
+    try:
+        sconn.execute("PRAGMA journal_mode = WAL")
+        sconn.execute("PRAGMA wal_autocheckpoint = 0")
+        sconn.execute("UPDATE accounts SET alias = 'TAMPERED'")
+        sconn.commit()
+        assert Path(str(stage) + "-wal").exists() and Path(str(stage) + "-wal").stat().st_size > 0
+        Path(str(tampered_bak) + "-wal").write_bytes(Path(str(stage) + "-wal").read_bytes())
+        if Path(str(stage) + "-shm").exists():
+            Path(str(tampered_bak) + "-shm").write_bytes(Path(str(stage) + "-shm").read_bytes())
+    finally:
+        sconn.close()
+    assert _sha(tampered_bak) == report["sha256"]
+    wal_out = tamper_dir / "wal-restored.sqlite3"
+    _expect(lambda: schema.restore(tampered_bak, wal_out), "migration_conflict", 409)
+    assert not wal_out.exists()
+    _expect(lambda: schema._verify_v2_file(tampered_bak), "migration_conflict", 409)
+    for suf in ("-wal", "-shm"):
+        Path(str(tampered_bak) + suf).unlink(missing_ok=True)
+    # Rovnako aj samostatný -shm alebo -journal alebo symlinkovaný -wal vedľa zálohy
+    for suf in ("-shm", "-journal"):
+        side = Path(str(tampered_bak) + suf)
+        side.write_bytes(b"unverified")
+        _expect(lambda: schema.restore(tampered_bak, wal_out), "migration_conflict", 409)
+        assert not wal_out.exists()
+        side.unlink()
+    wal_link = Path(str(tampered_bak) + "-wal")
+    wal_link.symlink_to(tamper_dir / "missing-wal")
+    _expect(lambda: schema.restore(tampered_bak, wal_out), "migration_conflict", 409)
+    assert not wal_out.exists()
+    wal_link.unlink()
+
 
 def _strict_and_writer(tmp):
     old = tmp / "wrong-version.sqlite3"

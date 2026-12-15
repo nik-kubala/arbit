@@ -125,6 +125,60 @@ def operation(db, id, now, stopped=False):
     return op
 
 
+def operation_at_seq(db, op_item, now, pin, stopped=False):
+    from ..allocation import exposure
+    from .bettracker_reports import listing
+    op = dict(op_item)
+    if isinstance(op.get('snapshot'), str):
+        op['snapshot'] = json.loads(op['snapshot'])
+    if op.get('approved_plan') is not None:
+        op['plans'] = [decoded(p, 'rules', 'sequence', 'allocation', 'scenarios') for p in db.execute(
+            'SELECT * FROM plans WHERE op=? AND rev=?', (op['id'], op['approved_plan']))]
+    elif op.get('state') == 'allocated':
+        r = db.execute(
+            "SELECT data FROM events WHERE op=? AND kind='quote' AND seq<=? ORDER BY seq DESC LIMIT 1",
+            (op['id'], pin)).fetchone()
+        if r:
+            q = json.loads(r[0])
+            op['plans'] = [decoded(p, 'rules', 'sequence', 'allocation', 'scenarios') for p in db.execute(
+                'SELECT * FROM plans WHERE op=? AND rev BETWEEN ? AND ? ORDER BY rev',
+                (op['id'], q['first_rev'], q['last_rev']))]
+        else:
+            op['plans'] = []
+    else:
+        op['plans'] = []
+    t_res = listing(db, 'tickets', {'op': op['id'], 'as_of_seq': pin}, now)
+    tks = sorted(t_res['items'], key=lambda t: (t.get('ordinal', 0), t['id']))
+    for t in tks:
+        if t.get('submission') == 'unknown':
+            fact = db.execute(
+                "SELECT data FROM events WHERE ticket=? AND kind='unknown' AND seq<=? ORDER BY seq DESC LIMIT 1",
+                (t['id'], pin)).fetchone()
+            obs = json.loads(fact[0]).get('observed', {}) if fact else {}
+            t.update(observed_minor=obs.get('accepted_minor'), observed_odds=obs.get('accepted_odds'))
+    op['tickets'] = tks
+    op['reviews'] = [r for r in (
+        dict(row, resolved_seq=None if (row['resolved_seq'] or 0) > pin else row['resolved_seq'])
+        for row in db.execute('SELECT * FROM reviews WHERE op=? AND opened_seq<=? ORDER BY opened_seq', (op['id'], pin))
+    ) if r['resolved_seq'] is None]
+    for t in op['tickets']:
+        t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
+    op['revoked'] = bool(db.execute(
+        "SELECT 1 FROM events WHERE op=? AND kind='revoked' AND seq<=? LIMIT 1", (op['id'], pin)).fetchone())
+    c_row = db.execute(
+        "SELECT data FROM events WHERE op=? AND kind='continuation' AND seq<=? ORDER BY seq DESC LIMIT 1",
+        (op['id'], pin)).fetchone()
+    cont = json.loads(c_row[0]) if c_row else None
+    if stopped or not cont or cont['version'] != op['version'] or cont['until_us'] <= now:
+        cont = None
+    op['continuation'] = cont
+    op['continuation_hash'] = cont and cont['continuation_hash']
+    outcomes = [leg['outcome'] for leg in op['snapshot']['legs']] if op['origin'] == 'scanner' else None
+    op['exposure'] = exposure(op['tickets'], outcomes) if op['tickets'] else None
+    op['allowed_actions'] = []
+    return op
+
+
 def overview(db, now, backed_up):
     from .bettracker_accounts import accounts
     rows = accounts(db, now)
@@ -200,5 +254,8 @@ def read(db, resource, filters, now, backed_up):
     result = listing(db, resource, filters, now)
     if resource == 'operations' and filters.get('id') and result['items']:
         stopped = not backed_up or one(db, 'SELECT stopped FROM control')[0]
-        result['items'] = [operation(db, item['id'], now, stopped) for item in result['items']]
+        if result['as_of_seq'] == last_seq(db):
+            result['items'] = [operation(db, item['id'], now, stopped) for item in result['items']]
+        else:
+            result['items'] = [operation_at_seq(db, item, now, result['as_of_seq'], stopped) for item in result['items']]
     return result

@@ -114,15 +114,14 @@ def _parse_when(value) -> int:
     s = value.strip()
     if not s or any(c in s for c in "<>\"'"):
         raise _invalid("Neplatný časový filter")
-    is_dt = ("T" in s) or (" " in s)
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return _midnight_us(date.fromisoformat(s))
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
     except ValueError:
         raise _invalid("Neplatný časový filter") from None
-    if not is_dt:
-        if dt.tzinfo is not None:
-            raise _invalid("Neplatný časový filter")
-        return _midnight_us(dt.date())
     if dt.tzinfo is not None:
         return _us(dt)
     # Naive local wall time: round-trip through UTC must reproduce the wall time.
@@ -743,16 +742,133 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
     return {"items": page, "next_cursor": nxt, "as_of_seq": pin}
 
 
+_OP_LIFECYCLE_KINDS = ("select", "quote", "reserve", "state", "close", "record_external", "legacy_import")
+
+
+def _pinned_operation_fields(db, rows: list[dict], pin: int) -> dict[str, dict]:
+    """Reconstruct pinned (state, closed_us, approved_plan, version) for operations at seq <= pin."""
+    all_ev = [
+        dict(r) for r in db.execute(
+            "SELECT seq, kind, op, ticket, recorded_us, data FROM events ORDER BY seq")
+    ]
+    has_lifecycle = set()
+    for ev in all_ev:
+        d = _load(ev["data"]) or {}
+        if ev["op"] and (
+                ev["kind"] in _OP_LIFECYCLE_KINDS
+                or (ev["kind"] == "expired" and not ev["ticket"] and "submission" not in d)
+                or (ev["kind"] == "denied" and d.get("action") == "quote")):
+            has_lifecycle.add(ev["op"])
+        elif ev["kind"] == "versions":
+            has_lifecycle.update((d.get("changes") or {}).get("operations") or {})
+
+    out = {}
+    pinned_ev = [ev for ev in all_ev if ev["seq"] <= pin]
+    versions_at_pin = {}
+    ev_by_op = {}
+    for ev in pinned_ev:
+        if ev["op"]:
+            ev_by_op.setdefault(ev["op"], []).append(ev)
+        if ev["kind"] == "versions":
+            d = _load(ev["data"]) or {}
+            for oid, pair in ((d.get("changes") or {}).get("operations") or {}).items():
+                if isinstance(pair, list) and len(pair) == 2:
+                    versions_at_pin[oid] = pair[1]
+
+    for r in rows:
+        oid = r["id"]
+        if oid not in has_lifecycle:
+            continue
+        origin = r.get("origin")
+        if origin == "scanner":
+            state, approved_plan, closed_us, version = "selected", None, None, 0
+        elif origin == "external":
+            state, approved_plan, closed_us, version = "partially_submitted", None, None, 0
+        else:
+            state, approved_plan, closed_us, version = r["state"], None, None, 1
+        for ev in ev_by_op.get(oid, ()):
+            kind = ev["kind"]
+            d = _load(ev["data"]) or {}
+            if kind == "legacy_import":
+                lstat = d.get("legacy_status")
+                if lstat == "pending":
+                    state, closed_us = "submission_unknown", None
+                elif lstat == "settled":
+                    state, closed_us = "recovery_required", None
+                elif lstat == "cancelled":
+                    state, closed_us = "abandoned", r["created_us"]
+            elif kind == "select":
+                state, closed_us = "selected", None
+            elif kind == "quote":
+                state = "allocated"
+            elif kind == "denied" and d.get("action") == "quote" and approved_plan is None:
+                state = "selected"
+            elif kind == "reserve":
+                if d.get("rev") is not None:
+                    approved_plan = d["rev"]
+            elif kind == "expired" and not ev.get("ticket") and "submission" not in d:
+                state, closed_us = "abandoned", ev["recorded_us"]
+            elif kind == "state":
+                state = d.get("after", state)
+                closed_us = ev["recorded_us"] if state == "abandoned" else None
+            elif kind == "close":
+                state, closed_us = "closed", ev["recorded_us"]
+        if oid in versions_at_pin:
+            version = versions_at_pin[oid]
+        out[oid] = {
+            "state": state,
+            "approved_plan": approved_plan,
+            "closed_us": closed_us,
+            "version": version,
+        }
+    return out
+
+
 def _listing_operations(db, filters: dict, as_of_us, pin: int) -> dict:
     for _k in ("id", "op", "account", "book", "sport", "state", "result"):
         if filters.get(_k) is not None and not isinstance(filters[_k], str):
             raise _invalid("Neplatný filter")
+    last = _last_seq(db)
+    pinned = pin < last or filters.get("as_of_seq") == 0
     rows = [dict(r) for r in db.execute("SELECT * FROM operations ORDER BY created_us DESC, id DESC")]
     frm = _parse_when(filters["from"]) if filters.get("from") is not None else None
     to = _parse_when(filters["to"]) if filters.get("to") is not None else None
     result_by_op = {}
-    for _tr in db.execute("SELECT op, result FROM tickets"):
-        result_by_op.setdefault(_tr["op"], set()).add(_tr["result"])
+    accounts_by_op = {}
+    books_by_op = {}
+    ticket_ids_by_op = {}
+    if pinned:
+        st, by_seq = _ticket_state(db, pin)
+        accounts = {a["id"]: a for a in _scoped_accounts(db, {})}
+        for trow in db.execute("SELECT * FROM tickets ORDER BY ordinal, id"):
+            tr = dict(trow)
+            if tr["id"] not in st:
+                continue
+            oid = tr["op"]
+            titem = _ticket_item(db, tr, st, by_seq, pin)
+            result_by_op.setdefault(oid, set()).add(titem["result"])
+            accounts_by_op.setdefault(oid, set()).add(tr["account"])
+            book = (accounts.get(tr["account"]) or {}).get("book")
+            if book:
+                books_by_op.setdefault(oid, set()).add(book)
+            ticket_ids_by_op.setdefault(oid, []).append(tr["id"])
+        op_ids_at_pin = {
+            r[0] for r in db.execute(
+                "SELECT DISTINCT op FROM events WHERE op IS NOT NULL AND seq <= ?", (pin,))
+        } | set(ticket_ids_by_op)
+        rows = [r for r in rows if r["id"] in op_ids_at_pin]
+        op_overrides = _pinned_operation_fields(db, rows, pin)
+        for r in rows:
+            if r["id"] in op_overrides:
+                r.update(op_overrides[r["id"]])
+    else:
+        for _tr in db.execute("SELECT op, result FROM tickets"):
+            result_by_op.setdefault(_tr["op"], set()).add(_tr["result"])
+        for _tr in db.execute("SELECT t.id, t.op, t.account, a.book FROM tickets t JOIN accounts a ON a.id=t.account ORDER BY t.ordinal, t.id"):
+            accounts_by_op.setdefault(_tr["op"], set()).add(_tr["account"])
+            books_by_op.setdefault(_tr["op"], set()).add(_tr["book"])
+            ticket_ids_by_op.setdefault(_tr["op"], []).append(_tr["id"])
+
     items = []
     for r in rows:
         snap = _load(r.get("snapshot")) or {}
@@ -760,22 +876,16 @@ def _listing_operations(db, filters: dict, as_of_us, pin: int) -> dict:
             continue
         if filters.get("op") and r["id"] != filters["op"]:
             continue
-        if filters.get("account"):
-            _accts = {x[0] for x in db.execute("SELECT account FROM tickets WHERE op=?", (r["id"],))}
-            if filters["account"] not in _accts:
-                continue
+        if filters.get("account") and filters["account"] not in accounts_by_op.get(r["id"], set()):
+            continue
         if filters.get("result") and filters["result"] not in result_by_op.get(r["id"], set()):
             continue
         if filters.get("state") and r["state"] != filters["state"]:
             continue
         if filters.get("sport") and snap.get("sport") != filters["sport"]:
             continue
-        if filters.get("book"):
-            books = {a["book"] for a in db.execute(
-                "SELECT a.book FROM tickets t JOIN accounts a ON a.id=t.account WHERE t.op=?",
-                (r["id"],))}
-            if filters["book"] not in books:
-                continue
+        if filters.get("book") and filters["book"] not in books_by_op.get(r["id"], set()):
+            continue
         if frm is not None and r["created_us"] < frm:
             continue
         if to is not None and r["created_us"] >= to:
@@ -789,8 +899,7 @@ def _listing_operations(db, filters: dict, as_of_us, pin: int) -> dict:
     page, rest = items[:limit], items[limit:]
     nxt = _cursor_encode(page[-1]["created_us"], page[-1]["id"]) if rest and page else None
     for i in page:
-        i["ticket_ids"] = [r[0] for r in db.execute(
-            "SELECT id FROM tickets WHERE op = ? ORDER BY ordinal", (i["id"],))]
+        i["ticket_ids"] = list(ticket_ids_by_op.get(i["id"], []))
     return {"items": page, "next_cursor": nxt, "as_of_seq": pin}
 
 

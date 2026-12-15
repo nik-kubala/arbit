@@ -879,8 +879,20 @@ def migrate(source: Path | None, target: Path, *, now: int) -> dict:
 
 
 # ------------------------------------------------------------------ záloha v2
+def _reject_sidecar_files(path: Path) -> None:
+    """Nepovoliť neoverené SQLite sidecar súbory (-wal/-shm/-journal) vedľa zálohy."""
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = Path(str(path) + suffix)
+        if side.exists() or side.is_symlink():
+            raise _conflict(f"Vedľa súboru {path.name} existuje neoverený sidecar {side.name}")
+
+
 def _verify_v2_file(path, *, expected_sha=None, expected_seq=None):
-    db = sqlite3.connect(_uri(Path(path), "ro"), uri=True, timeout=2)
+    path = Path(path)
+    _reject_sidecar_files(path)
+    if expected_sha is not None and _file_sha(path) != expected_sha:
+        raise _conflict("Digest súboru nesedí s očakávaným SHA-256")
+    db = sqlite3.connect(f"{_uri(path, 'ro')}&immutable=1", uri=True, timeout=2)
     try:
         db.row_factory = sqlite3.Row
         try:
@@ -900,6 +912,8 @@ def _verify_v2_file(path, *, expected_sha=None, expected_seq=None):
             raise _conflict(f"Súbor nie je platná databáza v2: {exc}") from exc
         if control is None:
             raise _conflict("Súbor nemá control riadok")
+        if expected_seq is not None and last_seq != expected_seq:
+            raise _conflict("last_seq súboru nesedí s očakávaným stavom")
         return {"last_seq": last_seq, "stopped": bool(control[0]),
                 "control_version": control[1], "restore_pending": bool(control[2])}
     finally:
@@ -1011,6 +1025,7 @@ def restore(source: Path, target: Path, now: int | None = None) -> dict:
     if target.exists():
         raise _conflict("Cieľ obnovy už existuje; nič neprepisujem")
     _check_target_path(target)
+    _reject_sidecar_files(source)
     sidecar = _sidecar_path(source)
     if not sidecar.exists() or sidecar.is_symlink():
         raise _conflict("Zálohe chýba sidecar digest (<záloha>.sha256)")
@@ -1029,13 +1044,11 @@ def restore(source: Path, target: Path, now: int | None = None) -> dict:
         raise _conflict("Veľkosť zálohy nesedí so sidecarom; obnova zastavená")
     if expected.get("user_version") != 2 or expected.get("application_id") != APP_ID:
         raise _conflict("Sidecar nepochádza zo zálohy BetTrackera v2")
-    info = _verify_v2_file(source)
-    if expected.get("last_seq") != info["last_seq"]:
-        raise _conflict("last_seq zálohy nesedí so sidecarom; obnova zastavená")
+    info = _verify_v2_file(source, expected_sha=sha, expected_seq=expected.get("last_seq"))
     backup_seq = info["last_seq"]
     base_version = info["control_version"]
     tmp_path = _private_tmp(target.parent)
-    src_db = sqlite3.connect(_uri(Path(source), "ro"), uri=True, timeout=2)
+    src_db = sqlite3.connect(f"{_uri(source, 'ro')}&immutable=1", uri=True, timeout=2)
     dst_db = _connect_rw(tmp_path, timeout=2)
     try:
         dst_db.execute("PRAGMA busy_timeout = 2000")

@@ -392,6 +392,178 @@ def test_gate_regressions():
             assert out2["same_direction_unknown_count"] == 1, out2
 
 
+def test_midnight_continuation_no_double_count():
+    """P1: 2-leg mid-arb continuation cez bratislavskú polnoc nesmie dvojito započítať leg 0."""
+    fx = Fx()
+    # Vytvoríme op1 s 2 nohami (a1=fortuna EUR, a3=nike EUR)
+    fx.db.execute(
+        "INSERT INTO accounts(id,book,alias,currency,scale,status,version,reconciled_us) "
+        "VALUES('a3','nike','A3','EUR',2,'active',1,NULL)"
+    )
+    snap = {"sport": "football", "home": "A", "away": "B", "canonical_market": "1x2",
+            "event_id": "evM", "start": 300, "legs": []}
+    t_day1 = us(2026, 12, 14, 23, 58)
+    fx.db.execute(
+        "INSERT INTO operations(id,origin,key,state,version,created_us,approved_plan,snapshot,closed_us) "
+        "VALUES('op1','scanner','kM','partially_submitted',4,?,1,?,NULL)",
+        (t_day1 - 60_000_000, json.dumps(snap))
+    )
+    nat0 = {"bookmaker": "fortuna", "outcome": "home", "source": "prematch", "fixture": "fxM1",
+            "market_id": "m1", "selection_id": "s1", "trace": "prematch|m1|s1",
+            "semantics": {"family": "winner", "way": 2}}
+    nat1 = {"bookmaker": "nike", "outcome": "away", "source": "prematch", "fixture": "fxM2",
+            "market_id": "m2", "selection_id": "s2", "trace": "prematch|m2|s2",
+            "semantics": {"family": "winner", "way": 2}}
+    fx.db.execute(
+        "INSERT INTO tickets(id,op,ordinal,account,plan_rev,native,planned_minor,planned_odds,submission,result,external_id,accepted_us,accepted_minor,accepted_odds,version) "
+        "VALUES('t1','op1',0,'a1',NULL,?,8000,'2.00','accepted','open','ext-1',?,8000,'2.00',2)",
+        (json.dumps(nat0), t_day1)
+    )
+    fx.db.execute(
+        "INSERT INTO tickets(id,op,ordinal,account,plan_rev,native,planned_minor,planned_odds,submission,result,external_id,accepted_us,accepted_minor,accepted_odds,version) "
+        "VALUES('t2','op1',1,'a3',NULL,?,7000,'2.00','awaiting_manual','none',NULL,NULL,NULL,NULL,1)",
+        (json.dumps(nat1),)
+    )
+    fx.event("accept", t_day1, account="a1", ticket="t1", op="op1",
+             data={"external_id": "ext-1", "accepted_minor": 8000, "accepted_odds": "2.00", "accepted_us": t_day1},
+             entries=[{"kind": "accept", "cash": -8000, "open_cost": 8000, "turnover": 8000}])
+
+    # Deň 2 00:01: externý tiket za 7500 na inom účte (a4)
+    fx.db.execute(
+        "INSERT INTO accounts(id,book,alias,currency,scale,status,version,reconciled_us) "
+        "VALUES('a4','tipos','A4','EUR',2,'active',1,NULL)"
+    )
+    t_day2_ext = us(2026, 12, 15, 0, 1)
+    fx.op_ticket("opExt", "tExt", snap={"sport": "tennis", "home": "X", "away": "Y", "canonical_market": "winner",
+                                        "event_id": "evOther", "start": 999, "legs": []},
+                 closed=False, account="a4", accepted_us=t_day2_ext)
+    fx.event("accept", t_day2_ext, account="a4", ticket="tExt", op="opExt",
+             data={"external_id": "ext-2", "accepted_minor": 7500, "accepted_odds": "2.00", "accepted_us": t_day2_ext},
+             entries=[{"kind": "accept", "cash": -7500, "open_cost": 7500, "turnover": 7500}])
+
+    row = {"event_id": "evM", "canonical_market": "1x2", "sport": "football", "home": "A", "away": "B", "start": 300,
+           "legs": [LEG("fortuna", "home", "fxM1"), LEG("nike", "away", "fxM2")]}
+    with tempfile.TemporaryDirectory() as tmp:
+        def _pol_env(fname="stake.json", **over):
+            p = Path(tmp) / fname
+            rules = dict(leg_limit=100, daily_limit=2, daily_cap=150, start="00:00", end="23:59",
+                         spacing=0, two_only=True)
+            rules.update(over)
+            p.write_text(json.dumps({"total_stake": 200, "execution": rules}))
+            return {"SUREBET_OWNER_STAKE_FILE": str(p)}
+
+        env = _pol_env()
+        with patch.dict(os.environ, env):
+            t_day2_cont = us(2026, 12, 15, 0, 2)
+            ds = P.daily_summary(fx.db, {}, t_day2_cont)["placed_vs_limit"]
+            assert ds["count"] == 1 and ds["remaining"] == 1 and ds["turnover_cents"] == 7500, ds
+            # Deň 2: 1 externý + 1 zostávajúca noha = 2 <= 2; obrat 75 + 70 = 145 <= 150 -> POVOLENÉ
+            blocks, _ = P.policy_check(fx.db, row, t_day2_cont, stakes_cents=[8000, 7000], exclude_op="op1")
+            assert not blocks, blocks
+        env_sp = _pol_env("stake_sp.json", spacing=60)
+        with patch.dict(os.environ, env_sp):
+            # Vlastná leg 0 (23:58) nesmie spustiť spacing voči svojej leg 1 (00:02)
+            fx_sp = Fx()
+            fx_sp.db.execute(
+                "INSERT INTO accounts(id,book,alias,currency,scale,status,version,reconciled_us) "
+                "VALUES('a3','nike','A3','EUR',2,'active',1,NULL)"
+            )
+            fx_sp.db.execute(
+                "INSERT INTO operations(id,origin,key,state,version,created_us,approved_plan,snapshot,closed_us) "
+                "VALUES('op1','scanner','kM','partially_submitted',4,?,1,?,NULL)",
+                (t_day1 - 60_000_000, json.dumps(snap))
+            )
+            fx_sp.db.execute(
+                "INSERT INTO tickets(id,op,ordinal,account,plan_rev,native,planned_minor,planned_odds,submission,result,external_id,accepted_us,accepted_minor,accepted_odds,version) "
+                "VALUES('t1','op1',0,'a1',NULL,?,8000,'2.00','accepted','open','ext-1',?,8000,'2.00',2)",
+                (json.dumps(nat0), t_day1)
+            )
+            fx_sp.db.execute(
+                "INSERT INTO tickets(id,op,ordinal,account,plan_rev,native,planned_minor,planned_odds,submission,result,external_id,accepted_us,accepted_minor,accepted_odds,version) "
+                "VALUES('t2','op1',1,'a3',NULL,?,7000,'2.00','awaiting_manual','none',NULL,NULL,NULL,NULL,1)",
+                (json.dumps(nat1),)
+            )
+            fx_sp.event("accept", t_day1, account="a1", ticket="t1", op="op1",
+                        data={"external_id": "ext-1", "accepted_minor": 8000, "accepted_odds": "2.00", "accepted_us": t_day1},
+                        entries=[{"kind": "accept", "cash": -8000, "open_cost": 8000, "turnover": 8000}])
+            b_sp, _ = P.policy_check(fx_sp.db, row, t_day2_cont, stakes_cents=[8000, 7000], exclude_op="op1")
+            assert not b_sp, b_sp
+        # Rovnaký deň (Deň 1 23:59) S externým tiketom (23:57): leg 0 (8000) + ext (7500) + leg 1 (7000) -> 3 > 2 aj 225 > 150 -> BLOK
+        fx.op_ticket("opExt1", "tExt1", snap={"sport": "tennis", "home": "X", "away": "Y", "canonical_market": "winner",
+                                              "event_id": "evOther1", "start": 999, "legs": []},
+                     closed=False, account="a4", accepted_us=us(2026, 12, 14, 23, 57))
+        fx.event("accept", us(2026, 14 if False else 12, 14, 23, 57), account="a4", ticket="tExt1", op="opExt1",
+                 data={"external_id": "ext-1b", "accepted_minor": 7500, "accepted_odds": "2.00",
+                       "accepted_us": us(2026, 12, 14, 23, 57)},
+                 entries=[{"kind": "accept", "cash": -7500, "open_cost": 7500, "turnover": 7500}])
+        with patch.dict(os.environ, env):
+            b_same, _ = P.policy_check(fx.db, row, us(2026, 12, 14, 23, 59), stakes_cents=[8000, 7000], exclude_op="op1")
+            assert any(b["field"] == "policy_daily_limit" for b in b_same), b_same
+            assert any(b["field"] == "policy_daily_cap" for b in b_same), b_same
+            # Ak na Deň 2 pridáme ďalší externý za 1000 (spolu 8500 na Deň 2), 8500 + 7000 = 15500 > 15000 -> BLOK daily_cap
+            fx.op_ticket("opExt2", "tExt2", snap={"sport": "tennis", "home": "X", "away": "Y", "canonical_market": "winner",
+                                                  "event_id": "evOther2", "start": 999, "legs": []},
+                         closed=False, account="a4", accepted_us=t_day2_ext + 1000)
+            fx.event("accept", t_day2_ext + 1000, account="a4", ticket="tExt2", op="opExt2",
+                     data={"external_id": "ext-2b", "accepted_minor": 1000, "accepted_odds": "2.00",
+                           "accepted_us": t_day2_ext + 1000},
+                     entries=[{"kind": "accept", "cash": -1000, "open_cost": 1000, "turnover": 1000}])
+            b_cap, _ = P.policy_check(fx.db, row, t_day2_cont, stakes_cents=[8000, 7000], exclude_op="op1")
+            assert any(b["field"] == "policy_daily_cap" for b in b_cap), b_cap
+            assert any(b["field"] == "policy_daily_limit" for b in b_cap), b_cap
+
+
+def test_risk_without_stakes_enforces_eur_and_daily_cap():
+    """P2: risk() bez stakes_minor nesmie prepustiť ne-EUR účet ani vyčerpaný daily_cap."""
+    from surebet.inspector.redesign import bettracker_guided as G
+    from surebet.inspector.redesign.bettracker_store import BetError
+
+    fx, t0 = seeded()
+    now = us(2026, 12, 15, 12)
+    leg1 = {**LEG("FortunaSK", "home", "fxR1"), "market_id": "m1", "selection_id": "s1"}
+    leg2 = {**LEG("NikeSK", "away", "fxR2"), "market_id": "m2", "selection_id": "s2"}
+    row_eur = {
+        "event_id": "evR", "canonical_market": "h2h", "sport": "tennis",
+        "home": "H", "away": "A", "start": 500,
+        "legs": [leg1, leg2],
+    }
+    proof = {"row": row_eur, "accepted": []}
+    fake_eur1 = {"id": "a1", "book": "fortuna", "currency": "EUR", "scale": 2, "rev": 1,
+                 "cash": 10000, "open_cost": 0, "reasons": [], "binding": "stake_max",
+                 "rules": {"op_bankroll_bp": 10000, "step": 1, "stake_min": 100},
+                 "limits": {"stake_min": 100}}
+    fake_usd2 = {"id": "a2", "book": "nike", "currency": "USD", "scale": 2, "rev": 1,
+                 "cash": 10000, "open_cost": 0, "reasons": [], "binding": "stake_max",
+                 "rules": {"op_bankroll_bp": 10000, "step": 1, "stake_min": 100},
+                 "limits": {"stake_min": 100}}
+    fake_eur2 = {"id": "a3", "book": "nike", "currency": "EUR", "scale": 2, "rev": 1,
+                 "cash": 10000, "open_cost": 0, "reasons": [], "binding": "stake_max",
+                 "rules": {"op_bankroll_bp": 10000, "step": 1, "stake_min": 100},
+                 "limits": {"stake_min": 100}}
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "stake.json"
+        p.write_text(json.dumps({
+            "total_stake": 200,
+            "execution": {"leg_limit": 100, "daily_limit": 10, "daily_cap": 25,
+                          "start": "00:00", "end": "23:59", "spacing": 0, "two_only": True},
+        }))
+        with patch.dict(os.environ, {"SUREBET_OWNER_STAKE_FILE": str(p)}):
+            # 1) Ne-EUR účet bez stakes_minor -> policy_stake_unknown
+            with patch.object(G, "accounts", return_value=[dict(fake_eur1), dict(fake_usd2)]):
+                try:
+                    G.risk(fx.db, now, "opR", proof, {"accounts": ["a1", "a2"], "budget_minor": 5000})
+                    raise AssertionError("ne-EUR účet bez stakes_minor nesmie prejsť")
+                except BetError as exc:
+                    assert [r["field"] for r in exc.extra["reasons"]] == ["policy_stake_unknown"], exc.extra
+            # 2) EUR účty a daily_cap=25 už vyčerpaný (seeded turnover=2500) -> policy_daily_cap
+            with patch.object(G, "accounts", return_value=[dict(fake_eur1), dict(fake_eur2)]):
+                try:
+                    G.risk(fx.db, now, "opR", proof, {"accounts": ["a1", "a3"], "budget_minor": 5000})
+                    raise AssertionError("vyčerpaný daily_cap bez stakes_minor musí zlyhať")
+                except BetError as exc:
+                    assert [r["field"] for r in exc.extra["reasons"]] == ["policy_daily_cap"], exc.extra
+
+
 def run():
     test_daily_summary()
     test_leg_and_total_eur()
@@ -402,6 +574,8 @@ def run():
     test_variant_filter_13_12_vs_20_5()
     test_legacy_no_owner_file_inactive()
     test_gate_regressions()
+    test_midnight_continuation_no_double_count()
+    test_risk_without_stakes_enforces_eur_and_daily_cap()
     print("bettracker daily/policy: OK")
 
 

@@ -505,7 +505,8 @@ def test_parse_when_strict_dst_and_malformed():
     # ISO dates allowed (local midnight).
     assert R._parse_when("2026-10-25") == local_us(2026, 10, 25)
     # Ambiguous local time without offset (02:30 on 25 Oct occurs twice) -> 400.
-    for bad in ("2026-10-25T02:30:00", "2026-10-25 02:30:00", "2026-13-40", "garbage", "25.10.2026"):
+    for bad in ("2026-10-25T02:30:00", "2026-10-25t02:30:00", "2026-10-25 02:30:00",
+                "2026-13-40", "garbage", "25.10.2026"):
         try:
             R._parse_when(bad)
             raise AssertionError(f"accepted {bad!r}")
@@ -516,14 +517,19 @@ def test_parse_when_strict_dst_and_malformed():
     b = R._parse_when("2026-10-25T02:30:00+01:00")
     assert a != b and b - a == 3600 * 1_000_000
     assert R._parse_when("2026-10-25T00:30:00Z") == a  # 02:30+02:00 == 00:30Z
+    assert R._parse_when("2026-10-25t02:30:00+02:00") == a
+    assert R._parse_when("2026-10-25t02:30:00+01:00") == b
+    assert R._parse_when("2026-10-25t00:30:00z") == a
     # Naive non-ambiguous datetime is treated as local wall time.
     assert R._parse_when("2026-03-28T12:00:00") == local_us(2026, 3, 28, 12)
+    assert R._parse_when("2026-03-28t12:00:00") == local_us(2026, 3, 28, 12)
     # Nonexistent wall time (spring forward gap 02:30 on 29 Mar) -> 400.
-    try:
-        R._parse_when("2026-03-29T02:30:00")
-        raise AssertionError("accepted nonexistent wall time")
-    except BetError as e:
-        assert e.status == 400
+    for bad_gap in ("2026-03-29T02:30:00", "2026-03-29t02:30:00"):
+        try:
+            R._parse_when(bad_gap)
+            raise AssertionError(f"accepted nonexistent wall time {bad_gap!r}")
+        except BetError as e:
+            assert e.status == 400
 
 
 def test_unverified_and_reopen_pending_not_pending():
@@ -1170,6 +1176,85 @@ def test_listing_pin_no_new_tickets_or_future_state():
     # At current pin, preparing state derives from the prepare event.
     cur = R.listing(fx.db, "tickets", {"id": "t1"}, t0 + 9999)["items"][0]
     assert cur["submission"] == "preparing" and cur["prepare_id"] == "pp1", cur
+
+
+def test_operations_listing_pin_no_future_leak():
+    """P2: _listing_operations musí rešpektovať as_of_seq pin na operations aj tickets."""
+    fx = Fx()
+    fx.account()
+    t0 = local_us(2026, 3, 28, 8)
+    s_open = fx.event("cash", t0, data={"kind": "opening", "amount_minor": 10000},
+                      entries=[{"kind": "cash", "cash": 10000}])
+    # Pred vytvorením op1 musí byť zoznam operácií k as_of_seq=s_open prázdny.
+    fx.op("op1", created=t0 + 1000, state="closed")
+    fx.ticket("t1", oid="op1", account="a1", ordinal=0)
+    fx.event("select", t0 + 1000, op="op1", data={})
+    s_sel = fx.event("versions", t0 + 1000, data={"changes": {"operations": {"op1": [0, 1]}}, "control": 0})
+    fx.event("reserve", t0 + 2000, ticket="t1", op="op1", data={"rev": 1, "amount": 1800},
+             entries=[{"kind": "reserve", "held": 1800}])
+    fx.event("state", t0 + 2000, op="op1", data={"before": "selected", "after": "reserved"})
+    s_res = fx.event("versions", t0 + 2000, data={"changes": {"operations": {"op1": [1, 2]}}, "control": 0})
+    fx.event("accept", t0 + 3000, ticket="t1", op="op1",
+             data={"external_id": "e1", "accepted_minor": 1800, "accepted_odds": "2.00", "accepted_us": t0 + 3000},
+             entries=[{"kind": "accept", "cash": -1800, "held": -1800, "open_cost": 1800, "turnover": 1800}])
+    s_acc = fx.event("state", t0 + 3000, op="op1", data={"before": "reserved", "after": "all_accepted"})
+    s_dec = fx.event("decision", t0 + 4000, ticket="t1", op="op1",
+                     data={"result": "won", "decided_us": t0 + 4000, "cost_minor": 1800})
+    fx.event("close", t0 + 5000, op="op1", data={}, recorded=t0 + 5000)
+
+    before = R.listing(fx.db, "operations", {"as_of_seq": s_open}, t0 + 9999)
+    assert before["as_of_seq"] == s_open and before["items"] == [], before
+
+    at_sel = R.listing(fx.db, "operations", {"as_of_seq": s_sel}, t0 + 9999)
+    assert len(at_sel["items"]) == 1
+    assert at_sel["items"][0]["state"] == "selected"
+    assert at_sel["items"][0]["ticket_ids"] == []
+    assert R.listing(fx.db, "operations", {"account": "a1", "as_of_seq": s_sel}, t0 + 9999)["items"] == []
+    assert R.listing(fx.db, "operations", {"book": "fortuna", "as_of_seq": s_sel}, t0 + 9999)["items"] == []
+
+    at_res = R.listing(fx.db, "operations", {"as_of_seq": s_res}, t0 + 9999)
+    assert at_res["items"][0]["state"] == "reserved"
+    assert at_res["items"][0]["ticket_ids"] == ["t1"]
+    assert R.listing(fx.db, "operations", {"state": "closed", "as_of_seq": s_res}, t0 + 9999)["items"] == []
+    assert R.listing(fx.db, "operations", {"result": "won", "as_of_seq": s_res}, t0 + 9999)["items"] == []
+
+    at_acc = R.listing(fx.db, "operations", {"as_of_seq": s_acc}, t0 + 9999)
+    assert R.listing(fx.db, "operations", {"result": "open", "as_of_seq": s_acc}, t0 + 9999)["items"]
+    assert R.listing(fx.db, "operations", {"result": "won", "as_of_seq": s_acc}, t0 + 9999)["items"] == []
+    assert at_acc["items"][0]["closed_us"] is None
+
+    at_dec = R.listing(fx.db, "operations", {"as_of_seq": s_dec, "result": "won"}, t0 + 9999)
+    assert len(at_dec["items"]) == 1
+
+    # Op-level expired (ticket=None) musí vrátiť state='abandoned' a closed_us=recorded_us;
+    # ticket-level expired (ticket!=None, submission in data) nesmie zmeniť stav operácie na abandoned.
+    # Quote failure (denied action='quote') musí vrátiť state='selected' pri approved_plan=None.
+    fx.op("op2", created=t0 + 6000, state="abandoned")
+    fx.event("select", t0 + 6000, op="op2", data={})
+    s_q1 = fx.event("quote", t0 + 6100, op="op2", data={"first_rev": 1, "last_rev": 1})
+    s_den = fx.event("denied", t0 + 6200, op="op2", data={"action": "quote", "error": "infeasible"},
+                     recorded=t0 + 6200)
+    s_q2 = fx.event("quote", t0 + 6300, op="op2", data={"first_rev": 2, "last_rev": 2})
+    s_exp = fx.event("expired", t0 + 6400, op="op2", data={}, recorded=t0 + 6400)
+    fx.event("versions", t0 + 6400, data={"changes": {"operations": {"op2": [0, 1]}}, "control": 0})
+    assert R.listing(fx.db, "operations", {"id": "op2", "as_of_seq": s_q1}, t0 + 9999)["items"][0]["state"] == "allocated"
+    assert R.listing(fx.db, "operations", {"id": "op2", "as_of_seq": s_den}, t0 + 9999)["items"][0]["state"] == "selected"
+    assert R.listing(fx.db, "operations", {"id": "op2", "as_of_seq": s_q2}, t0 + 9999)["items"][0]["state"] == "allocated"
+    exp_item = R.listing(fx.db, "operations", {"id": "op2", "as_of_seq": s_exp}, t0 + 9999)["items"][0]
+    assert exp_item["state"] == "abandoned" and exp_item["closed_us"] == t0 + 6400, exp_item
+
+    # Ticket-level expired na op3 nesmie označiť operáciu ako abandoned.
+    fx.op("op3", created=t0 + 7000, state="recovery_required")
+    fx.ticket("t3", oid="op3", account="a1", ordinal=0)
+    fx.event("select", t0 + 7000, op="op3", data={})
+    fx.event("reserve", t0 + 7100, ticket="t3", op="op3", data={"rev": 1, "amount": 1800},
+             entries=[{"kind": "reserve", "held": 1800}])
+    fx.event("state", t0 + 7100, op="op3", data={"before": "allocated", "after": "reserved"})
+    s_texp = fx.event("expired", t0 + 7200, ticket="t3", op="op3",
+                      data={"submission": "awaiting_manual"}, recorded=t0 + 7200)
+    fx.event("state", t0 + 7200, op="op3", data={"before": "reserved", "after": "recovery_required"})
+    texp_item = R.listing(fx.db, "operations", {"id": "op3", "as_of_seq": s_texp}, t0 + 9999)["items"][0]
+    assert texp_item["state"] == "reserved" and texp_item["closed_us"] is None, texp_item
 
 
 def test_clipped_month_drilldown():

@@ -61,6 +61,22 @@ def _overlap(db, op, row):
     return other
 
 
+def _min_leg_cents(a, minor_to_cents):
+    rules = a.get('rules') if isinstance(a.get('rules'), dict) else {}
+    limits = a.get('limits') if isinstance(a.get('limits'), dict) else {}
+    step = rules.get('step')
+    smin = rules.get('stake_min') if rules.get('stake_min') is not None else limits.get('stake_min')
+    if isinstance(step, int) and not isinstance(step, bool) and step > 0 \
+            and isinstance(smin, int) and not isinstance(smin, bool) and smin >= 0:
+        minor = max(step, -(-smin // step) * step) if smin > 0 else step
+    elif isinstance(smin, int) and not isinstance(smin, bool) and smin > 0:
+        minor = smin
+    else:
+        minor = 1
+    cents = minor_to_cents(minor, a.get('scale', 2))
+    return max(1, cents if cents is not None else 1)
+
+
 def risk(db, now, op, proof, data):
     row, ids = proof['row'], data['accounts']
     require(len(ids) == len(set(ids)) == len(row['legs']))
@@ -84,9 +100,9 @@ def risk(db, now, op, proof, data):
     if failures:
         block('account', 'infeasible', failures)
     from .bettracker_policy import policy_check, _minor_to_cents
-    # Bez ručných súm overíme sumy až po alokácii na každom variante.
+    # Bez ručných súm vyžadujeme EUR účty a overíme aspoň minimálne vklady;
+    # skutočné sumy každého variantu následne overí filter_variants() v _quote().
     _raw = data.get('stakes_minor')
-    _cents = [0] * len(ids)
     if _raw is not None:
         _cents = None
         if isinstance(_raw, (list, tuple)) and len(_raw) == len(ids) and all(
@@ -98,7 +114,12 @@ def risk(db, now, op, proof, data):
                     _cents = None
                     break
                 _cents.append(_minor_to_cents(_raw[_i], _acc.get('scale', 2)))
-    _blocks, _warnings = policy_check(db, row, now, stakes_cents=_cents, exclude_op=op)
+    elif all((by_id.get(_aid) or {}).get('currency') == 'EUR' for _aid in ids):
+        _cents = [_min_leg_cents(by_id[_aid], _minor_to_cents) for _aid in ids]
+    else:
+        _cents = None
+    _blocks, _warnings = policy_check(db, row, now, stakes_cents=_cents, exclude_op=op,
+                                      accepted_legs=proof.get('accepted'))
     if _blocks:
         block('policy', 'infeasible', _blocks)
     other = _overlap(db, op, row)

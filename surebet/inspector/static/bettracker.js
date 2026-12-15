@@ -24,7 +24,7 @@ const SAFE_MAX = 9007199254740991n;
 const hudDemo = location.hash === "#hud-demo";
 const S = {
   renderSeq: 0,
-  key: null, view: "overview", overview: null, accounts: new Map(),
+  key: null, view: "overview", overview: null, accounts: new Map(), reconcileResults: new Map(),
   op: null, opId: null, ticket: null, audit: null, report: null, daily: null, dailyError: null, policyWarnings: null, policyBlocks: null,
   versions: { control: 0, op: null, ticket: null, accounts: {} },
   pendingSelect: hudDemo ? null : readFragmentIntake(), prefillPair: null,
@@ -496,7 +496,7 @@ function wipeFinancialState() {
   stopPolling();
   clearTimeout(S.idleTimer); S.idleTimer = null;
   S.pollInFlight = false; S.pollStale = false;
-  S.overview = null; S.accounts = new Map();
+  S.overview = null; S.accounts = new Map(); S.reconcileResults.clear();
   S.op = null; S.opId = null; S.ticket = null; S.audit = null; S.report = null; S.daily = null; S.dailyError = null; S.policyWarnings = null; S.policyBlocks = null;
   S.versions = { control: 0, op: null, ticket: null, accounts: {} };
   S.prefillPair = null; S.pendingSelect = null;
@@ -916,6 +916,40 @@ function intakeHtml() {
     <button type="button" class="btn" data-action="intake-dismiss">Zavrieť bez vyhodnotenia</button></div></section>`;
 }
 
+function reconcileBannerHtml(a, rec) {
+  if (!rec) return "";
+  const sc = Number.isInteger(a.scale) ? a.scale : 2;
+  return `<div class="banner ${rec.difference_minor ? "warn" : "ok"}" role="status">
+    <b>Porovnanie zapísané.</b> Výpis ${fmtMinor(rec.statement_minor, a.currency, sc)} · evidovaná C ${fmtMinor(rec.bookC, a.currency, sc)} ·
+    rozdiel ${rec.difference_minor != null ? fmtMinor(rec.difference_minor, a.currency, sc) : "—"} ·
+    review <span class="mono">${esc(rec.rev || "—")}</span>${rec.rev ? ` · <button type="button" class="btn" data-action="adj-prefill" data-account="${esc(a.id)}" data-review="${esc(rec.rev)}" data-difference="${esc(rec.difference_minor ?? "")}">Vyplniť opravu</button>` : ""}</div>`;
+}
+function applyReconcileUi(a, rec) {
+  if (!a || !rec) return;
+  const acctId = a.id;
+  const sc = Number.isInteger(a.scale) ? a.scale : 2;
+  const slot = document.querySelector(`[data-reconcile-slot="${CSS.escape(acctId)}"]`);
+  if (slot) slot.innerHTML = reconcileBannerHtml(a, rec);
+  if (rec.rev) {
+    const adj = document.getElementById("adj-review-" + acctId);
+    if (adj) adj.value = String(rec.rev);
+    const df = document.getElementById("adj-diff-" + acctId);
+    if (df && rec.difference_minor != null) df.value = String(rec.difference_minor / (10 ** sc));
+  }
+  const pf = slot && slot.querySelector('[data-action="adj-prefill"]');
+  if (pf) pf.addEventListener("click", () => {
+    const rEl = document.getElementById("adj-review-" + acctId);
+    const dEl = document.getElementById("adj-diff-" + acctId);
+    if (rEl) rEl.value = pf.dataset.review || "";
+    if (dEl && pf.dataset.difference !== undefined && pf.dataset.difference !== "") {
+      dEl.value = String(Number(pf.dataset.difference) / (10 ** sc));
+    }
+    const det = rEl && rEl.closest("details");
+    if (det) det.open = true;
+    if (rEl) rEl.focus();
+  });
+}
+
 function renderAccounts() {
   const ovAlerts = (S.overview && S.overview.alerts) || [];
   const alertsFor = (accId) => ovAlerts.filter((x) => x && String(x.account) === String(accId) && !x.op && !x.ticket);
@@ -962,7 +996,7 @@ function renderAccounts() {
         ${evidenceFields("cash-ev-" + a.id)}
         <div class="row"><button type="submit" class="btn primary" ${disAttr("cash")}>Zapísať pohyb</button></div>
       </form></details>
-    <details><summary>Porovnanie s výpisom (reconcile) a prípadná oprava</summary>
+    <details${S.reconcileResults.get(a.id)?.rev ? " open" : ""}><summary>Porovnanie s výpisom (reconcile) a prípadná oprava</summary>
       <form class="fin" data-form="reconcile" data-account="${esc(a.id)}">
         ${moneyGroup("rec-stmt-" + a.id, "Zostatok podľa výpisu", a.currency + ", záporný povolený", { })}
         ${datetimeField("rec-at-" + a.id, "Čas, ku ktorému výpis platí")}
@@ -1018,6 +1052,7 @@ function renderAccounts() {
   });
 
   $$("#view [data-form]").forEach((form) => form.addEventListener("submit", onAccountForm));
+  for (const a of S.accounts.values()) applyReconcileUi(a, S.reconcileResults.get(a.id));
   $$("#view [data-action='resolve-review-acct']").forEach((btn) => btn.addEventListener("click", () => {
     const accId = btn.dataset.account;
     const revId = btn.dataset.review;
@@ -1036,7 +1071,10 @@ function renderAccounts() {
       const r = await sendCommand("resolve_review", { review: revId, reason, evidence: evd }, {
         title: "Vyriešiť revíziu účtu",
         summaryRows: [["Review", esc(revId)], ["Konto", esc(acctLabel(accId))], ["Dôvod", esc(reason)], ["Doklad", evSummary(evd)]] });
-      if (r) await renderView(true);
+      if (r) {
+        if (S.reconcileResults.get(accId)?.rev === revId) S.reconcileResults.delete(accId);
+        await renderView(true);
+      }
     });
   }));
 }
@@ -1150,27 +1188,9 @@ async function onAccountForm(e) {
         : (Number.isSafeInteger(statement_minor) && Number.isSafeInteger(d.difference_minor)
           ? statement_minor - d.difference_minor : a.cash);
       const difference_minor = Number.isSafeInteger(d.difference_minor) ? d.difference_minor : diffC;
-      const slot = document.querySelector(`[data-reconcile-slot="${CSS.escape(acctId)}"]`);
-      if (slot) slot.innerHTML = `<div class="banner ${difference_minor ? "warn" : "ok"}" role="status">
-        <b>Porovnanie zapísané.</b> Výpis ${fmtMinor(statement_minor, a.currency, sc)} · evidovaná C ${fmtMinor(bookC, a.currency, sc)} ·
-        rozdiel ${difference_minor != null ? fmtMinor(difference_minor, a.currency, sc) : "—"} ·
-        review <span class="mono">${esc(rev || "—")}</span>${rev ? ` · <button type="button" class="btn" data-action="adj-prefill" data-review="${esc(rev)}" data-difference="${esc(difference_minor ?? "")}">Vyplniť opravu</button>` : ""}</div>`;
-      if (rev) {
-        const adj = document.getElementById("adj-review-" + acctId);
-        if (adj) adj.value = String(rev);
-        const df = document.getElementById("adj-diff-" + acctId);
-        if (df && difference_minor != null) df.value = String(difference_minor / (10 ** sc));
-      }
-      const pf = slot && slot.querySelector('[data-action="adj-prefill"]');
-      if (pf) pf.addEventListener("click", () => {
-        const rEl = document.getElementById("adj-review-" + acctId);
-        const dEl = document.getElementById("adj-diff-" + acctId);
-        if (rEl) rEl.value = pf.dataset.review || "";
-        if (dEl && pf.dataset.difference) dEl.value = String(Number(pf.dataset.difference) / (10 ** sc));
-        const det = rEl && rEl.closest("details");
-        if (det) det.open = true;
-        if (rEl) rEl.focus();
-      });
+      const rec = { statement_minor, bookC, difference_minor, rev };
+      S.reconcileResults.set(acctId, rec);
+      applyReconcileUi(a, rec);
       banner("Porovnanie zapísané. Po porovnaní nastav konto statusom „aktívny“, ak je všetko v poriadku.", "ok");
       await renderView(true);
     }
@@ -1182,7 +1202,7 @@ async function onAccountForm(e) {
     if (difference_minor == null || !review || !reason) return banner("Zadaj review, rozdiel a dôvod.", "bad");
     const r = await sendCommand("adjust", { account: acctId, difference_minor, review, reason, evidence: evd }, {
       title: "Zaúčtovať rozdiel výpisu", summaryRows: [["Konto", esc(acctLabel(acctId))], ["Rozdiel", fmtMinor(difference_minor, a.currency, sc)], ["Dôvod", esc(reason)], ["Doklad", evSummary(evd)]] });
-    if (r) await renderView(true);
+    if (r) { S.reconcileResults.delete(acctId); await renderView(true); }
   } else if (kind === "policy") {
     const got = readRules(a, form); if (!got) return;
     const rows = [["Konto", esc(acctLabel(acctId))], ...got.diff];
