@@ -298,6 +298,24 @@ def live_server(*, with_backup: bool = True):
                              "evidence": {"type": "operator_receipt", "reference": f"ev-amb-{idx}", "at_us": amb_us},
                          })
 
+                # --- Non-EUR (USD) account + accepted ticket for P1-3 non-EUR statement confirm regression ---
+                usd_acc = _cmd(co, "account", book="stake", alias="usd-main", currency="USD", scale=2)["detail"]["account"]
+                _cmd(co, "cash", account=usd_acc, kind="opening", amount_minor=50000,
+                     effective_us=clock.us(),
+                     evidence={"type": "account_statement", "reference": "ev-usd-open", "at_us": clock.us()})
+                usd_ts = clock.us()
+                _cmd(co, "record_external", account=usd_acc,
+                     snapshot={"sport": "tennis", "canonical_market": "winner",
+                               "home": "PlayerA", "away": "PlayerB"},
+                     native={"bookmaker": "stake", "outcome": "home",
+                             "description": "PlayerA - PlayerB"},
+                     submission="accepted",
+                     details={
+                         "external_id": "STAKE-USD-101", "accepted_minor": 3500, "accepted_odds": "1.95",
+                         "accepted_us": usd_ts,
+                         "evidence": {"type": "operator_receipt", "reference": "ev-usd-t1", "at_us": usd_ts},
+                     })
+
                 clock.advance(400)
                 # Real verified daily backup AFTER Ledger's daily backup (keeps Ledger.backed_up=True)
                 time.sleep(0.05)
@@ -307,6 +325,7 @@ def live_server(*, with_backup: bool = True):
                 meta = {
                     "op_settled": op1, "op_unsettled": op2,
                     "tipos_acc": tipos_acc, "syn_acc": syn_acc, "extra_acc": extra_acc,
+                    "usd_acc": usd_acc, "usd_ts": usd_ts,
                     "op1_acc_us": op1_acc_us, "op2_acc_us": op2_acc_us, "amb_us": amb_us,
                     "op2_stake_minor": op2_tks[0]["planned_minor"],
                     "backup_filename": bk_res["filename"],
@@ -591,6 +610,71 @@ class BetTrackerProLiveE2ETest(unittest.TestCase):
                     self.assertEqual(page_errors, [], f"Page errors ({tag}): {page_errors}")
                     self.assertEqual(bad_http, [], f"HTTP >=400 ({tag}): {bad_http}")
                     self.assertEqual(external, [], f"External requests ({tag}): {external}")
+
+    def test_non_eur_usd_statement_preview_and_confirm_live(self):
+        """Regression P1-3: Non-EUR (USD) statement preview -> confirm preserves currency (200, never 409)."""
+        with live_server(with_backup=True) as srv:
+            meta = srv["meta"]
+            with self._browser.new_context(viewport=VIEWPORTS[0], service_workers="block") as ctx:
+                page = ctx.new_page()
+                page.set_default_timeout(10000)
+                console_errors, page_errors, bad_http, external = [], [], [], []
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("response", lambda r: bad_http.append((r.status, r.url)) if r.status >= 400 else None)
+
+                def guard(r):
+                    if r.request.url.startswith(srv["base"] + "/") and srv["key"] not in r.request.url:
+                        r.continue_()
+                    else:
+                        external.append(r.request.url)
+                        r.abort()
+
+                ctx.route("**/*", guard)
+                page.goto(srv["base"] + "/operator/bettracker/")
+                page.locator("#key-input").fill(srv["key"])
+                page.locator("#unlock-form button").click()
+                expect(page.locator("#appshell")).to_be_visible()
+
+                page.locator('[data-view="statements"]').click()
+                page.locator("#stmt-book").select_option("stake")
+                page.locator("#stmt-account").select_option(meta["usd_acc"])
+                page.locator("#stmt-currency").fill("USD")
+
+                usd_ts_str = datetime.fromtimestamp(meta["usd_ts"] / 1_000_000, TZ).strftime("%Y-%m-%d %H:%M:%S")
+                usd_csv = (
+                    "ticket_id,timestamp,type,stake,odds,status,currency,balance\n"
+                    f"STAKE-USD-101,{usd_ts_str},bet,35.00,1.95,open,USD,\n"
+                    f",{usd_ts_str},balance,,,,USD,465.00\n"
+                ).encode("utf-8")
+                page.locator("#stmt-file").set_input_files({
+                    "name": "stake_usd_statement.csv",
+                    "mimeType": "text/csv",
+                    "buffer": usd_csv,
+                })
+                with page.expect_response("**/v2/statements/preview") as prev_resp:
+                    page.locator("#stmt-preview-btn").click()
+                self.assertEqual(prev_resp.value.status, 200, prev_resp.value.text())
+                prev_json = prev_resp.value.json()
+                self.assertEqual(prev_json["currency"], "USD")
+                self.assertEqual(prev_json["summary"]["exact_match"], 1, prev_json["summary"])
+                self.assertEqual(prev_json["summary"]["balance_only_row"], 1, prev_json["summary"])
+
+                page.locator('[data-action="stmt-confirm"]').click()
+                expect(page.locator("#confirm-overlay")).to_be_visible()
+                expect(page.locator("#confirm-body")).to_contain_text("USD")
+                page.locator("#confirm-check").check()
+                with page.expect_response("**/v2/statements/confirm") as conf_resp:
+                    page.locator("#confirm-ok").click()
+                self.assertEqual(conf_resp.value.status, 200, conf_resp.value.text())
+                sent = conf_resp.value.request.post_data_json
+                self.assertEqual(sent.get("currency"), "USD")
+                conf_json = conf_resp.value.json()
+                self.assertEqual(conf_json["applied"]["acknowledged"], 1)
+                self.assertEqual(conf_json["applied"]["ignored"], 1)
+                expect(page.locator("#stmt-confirm-result")).to_be_visible()
+                expect(page.locator("#stmt-confirm-result")).to_contain_text("Potvrdenie výpisu zapísané")
+                self.assertEqual((console_errors, page_errors, bad_http, external), ([], [], [], []))
 
 
 if __name__ == "__main__":

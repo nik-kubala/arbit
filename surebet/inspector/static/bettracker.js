@@ -3741,9 +3741,11 @@ async function onStatementConfirmClick() {
     counts[action] = (counts[action] || 0) + 1;
     selections.push({ row_id: row.row_id, action, ticket_id: action === "ignore" ? null : ticket_id, note: (sel.note || "").trim() });
   }
+  const confirmCur = fMeta.currency || prev.currency || "EUR";
   const ok = await askConfirm("Potvrdiť párovanie výpisu", kvHtml([
     ["Súbor", esc(prev.filename || "")],
     ["Stávkovka", esc(bookLabel(fMeta.bookmaker))],
+    ["Mena", esc(confirmCur)],
     ["preview_id", `<span class="mono">${esc(prev.preview_id || "")}</span>`],
     ["Pripojiť externé ID", String(counts.attach_external_id)],
     ["Otvoriť revíziu", String(counts.flag_review)],
@@ -3757,6 +3759,7 @@ async function onStatementConfirmClick() {
     const body = {
       request_id: uuidv4(), confirmed: true, preview_id: prev.preview_id,
       bookmaker: fMeta.bookmaker, account: fMeta.account || null,
+      currency: confirmCur,
       filename: fMeta.filename, content_base64: fMeta.content_base64,
       selections,
     };

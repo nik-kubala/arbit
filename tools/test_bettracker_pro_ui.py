@@ -852,6 +852,7 @@ class BetTrackerProUiTest(unittest.TestCase):
                 self.assertEqual(len(confirm_posts), 1)
                 cbody = confirm_posts[0]
                 self.assertTrue(cbody["confirmed"])
+                self.assertEqual(cbody["currency"], "EUR")
                 self.assertEqual(base64.b64decode(cbody["content_base64"]), csv_bytes)
                 by_row = {s["row_id"]: s for s in cbody["selections"]}
                 self.assertEqual(by_row["r-3"]["action"], "attach_external_id")
