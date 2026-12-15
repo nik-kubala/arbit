@@ -22,6 +22,7 @@ import selectors
 import socket
 import ssl
 import threading
+import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -32,6 +33,7 @@ _MAX_LINE = 8192
 _MAX_HEADERS = 100
 _BLOCK = 65536
 _MAX_INTERIM = 5
+_CONNECT_TIMEOUT = 7
 _TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -74,9 +76,10 @@ def _force_close(*socks):
 class _Reader:
     """Buffered socket reader; leftover bytes stay for body/tunnel stage."""
 
-    __slots__ = ("sock", "role", "buf")
+    __slots__ = ("sock", "role", "buf", "deadline")
 
-    def __init__(self, sock, role):
+    def __init__(self, sock, role, deadline=None):
+        self.deadline = deadline
         self.sock = sock
         self.role = role
         self.buf = bytearray()
@@ -86,6 +89,8 @@ class _Reader:
 
     def _recv(self, n):
         try:
+            if self.deadline is not None:
+                self.sock.settimeout(max(0, self.deadline - time.monotonic()))
             return self.sock.recv(n)
         except Exception:
             self.fail("recv failed")
@@ -470,10 +475,10 @@ class _Relay:
             pass
 
     # -- upstream ----------------------------------------------------------
-    def _open_upstream(self):
+    def _open_upstream(self, deadline=None):
         """Return the live upstream socket (the SSLSocket itself when TLS)."""
         try:
-            raw = socket.create_connection((self._host, self._up_port), timeout=10)
+            raw = socket.create_connection((self._host, self._up_port), timeout=_CONNECT_TIMEOUT)
         except Exception:
             raise _UpstreamError("upstream connect failed") from None
         sock = None
@@ -484,7 +489,7 @@ class _Relay:
                 _force_close(raw)
                 raise
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            raw.settimeout(60)
+            raw.settimeout(60 if deadline is None else max(0, deadline - time.monotonic()))
             if self._tls is not None:
                 # do_handshake_on_connect=False: swap raw->sock in the
                 # registry BEFORE any blocking handshake, so close() can
@@ -497,7 +502,7 @@ class _Relay:
                         _force_close(sock)
                         raise _UpstreamError("relay closed")
                     self._sockets.add(sock)
-                sock.settimeout(60)
+                sock.settimeout(60 if deadline is None else max(0, deadline - time.monotonic()))
                 sock.do_handshake()
                 return sock
             return raw
@@ -650,9 +655,11 @@ class _Relay:
         if _parse_framing(headers, conn.reader) != ("none", 0) \
                 or _values(headers, "expect"):
             raise _ClientError("CONNECT must not carry a body")
-        sock = self._open_upstream()
+        # One budget for TCP, proxy TLS and CONNECT (including trickled headers).
+        deadline = time.monotonic() + _CONNECT_TIMEOUT
+        sock = self._open_upstream(deadline)
         conn.upstream_started = True
-        ureader = _Reader(sock, "upstream")
+        ureader = _Reader(sock, "upstream", deadline)
         try:
             pairs = [("Host", authority)] + self._auth_pair() \
                 + [("Proxy-Connection", "close")]

@@ -23,8 +23,8 @@
   const amount = l => l.stake.toFixed(2).replace('.', ',') + ' €';
   const stake = node(body, 'b', '', 'font-size:17px');
   for (const l of others) node(body, 'div', `${l.bookmaker} · ${pick(l)} · ${amount(l)}`, 'margin:8px 0;color:#435575');
-  const record = node(body, 'button', 'Ručný záznam v BetTrackeri', 'width:100%;padding:10px;color:white;background:#19499b;border:0;border-radius:6px;font-weight:600;cursor:pointer');
-  node(body, 'small', leg.demo ? 'Otvorí len ukážku formulára bez možnosti uloženia.' : 'Nič nepodáva ani neukladá. Over prijatie v stávkovke.', 'display:block;margin-top:8px');
+  const record = others.length && node(body, 'button', 'Ručný záznam v BetTrackeri', 'width:100%;padding:10px;color:white;background:#19499b;border:0;border-radius:6px;font-weight:600;cursor:pointer');
+  node(body, 'small', leg.demo ? 'Otvorí len ukážku formulára bez možnosti uloženia.' : 'Nič nepodáva ani neukladá. Skontroluj tiket.', 'display:block;margin-top:8px');
   let requested = false;
   const update = () => {
     if (leg.demo) {
@@ -33,7 +33,8 @@
       return;
     }
     const expired = Date.now() >= leg.until * 1000;
-    const r = leg.routes.includes(location.href) ? probe(leg) : {state:'unknown'};
+    const route = leg.bookmaker === 'Tipos' ? location.href.replace(/\?gameGroup=\d+$/, '') : location.href;
+    const r = leg.routes.includes(route) ? probe(leg) : {state:'unknown'};
     const mismatch = r.state !== 'match' || r.price !== leg.price;
     const label = r.state === 'page' ? (r.price === leg.price ? 'Tiket nepotvrdený' :
       'Kurz sa zmenil · tiket nepotvrdený') : r.state === 'mismatch' ? 'Iný výber' :
@@ -46,13 +47,13 @@
       quote.style.whiteSpace = 'pre-line';
       quote.style.background = expired || mismatch ? '#fee2df' : '#dcf6e8';
       quote.style.color = expired || mismatch ? '#971b16' : '#065a3a';
-      stake.textContent = `${expired || mismatch ? 'Pôvodný návrh' : 'Odporúčaný vklad'}: ${amount(leg)}`;
+      if (Number.isFinite(leg.stake)) stake.textContent = `${expired || mismatch ? 'Pôvodný návrh' : 'Odporúčaný vklad'}: ${amount(leg)}`;
       title.textContent = expired ? 'Návrh vypršal' : mismatch ? label : 'Kontrola · ' + leg.bookmaker;
     }
   };
   toggle.onclick = () => { body.hidden = !body.hidden; toggle.textContent = body.hidden ? 'Rozbaliť' : 'Zbaliť'; };
   close.onclick = () => host.remove();
-  record.onclick = e => { if (e.isTrusted && navigator.userActivation.isActive) requested = true; };
+  if (record) record.onclick = e => { if (e.isTrusted && navigator.userActivation.isActive) requested = true; };
   document.documentElement.append(host);
   update();
   return () => {

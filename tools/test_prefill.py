@@ -58,6 +58,15 @@ class PrefillTest(unittest.TestCase):
                 self.assertEqual(target['pick'], not change)
                 self.assertEqual(target['deep_link']['event_url'], current['event_url'])
 
+    def test_navigation_timeout_reports_failure_instead_of_waiting_for_ticket(self):
+        from prefill import BrowserTimeout, inspect_attempt
+        page = Mock(url='about:blank')
+        page.goto.side_effect = BrowserTimeout('navigation')
+        result = inspect_attempt(page, dict(bookmaker='Tipos', pick=True,
+                                 deep_link=dict(event_url='https://tipkurz.etipos.sk/zapas/3059335cxx1350')))
+        self.assertEqual(result.get('error'), 'navigation_timeout')
+        self.assertIs(result['added'], False)
+
     def test_redirect_is_not_an_opened_event_or_an_added_pick(self):
         from prefill import inspect_attempt
         page = Mock(url='https://blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/')
@@ -486,6 +495,58 @@ class PrefillTest(unittest.TestCase):
         handler.headers['Content-Length'] = str(len(body))
         handler.rfile, handler.connection, handler.reply = BytesIO(body), Mock(), Mock()
         return handler
+
+    def test_lost_hud_context_does_not_invalidate_confirmed_slip(self):
+        import json
+        from contextlib import nullcontext
+        from prefill import Error
+        ref = dict(bookmaker='NikeSK', source='prematch', fixture='11', market_id='12',
+                   selection_id='49', price=2.1, selection_name='A', market_name='Zápas')
+        current = dict(event_url='https://www.nike.sk/tipovanie/zapas/11', price=2.1,
+                       native_start=time.time()+3600, selection_name='A', market_name='Zápas')
+        handler = self._handler('/attempt', json.dumps(dict(leg=ref, live=False, pick=True)).encode())
+        page = Mock(url=current['event_url'])
+        page.context.pages = []
+        page.context.new_cdp_session.side_effect = Error('Target closed')
+        with patch('prefill.inspector_get', return_value=current), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.guest_page', return_value=nullcontext(page)), \
+             patch('prefill.inspect_attempt', return_value=dict(added=True, message='Tiket', price=2.1)):
+            handler.do_POST()
+        status, result = handler.reply.call_args.args
+        self.assertEqual(status, 200)
+        self.assertIs(result['added'], True)
+        self.assertEqual(result['price'], 2.1)
+        self.assertIn('HUD', result['message'])
+
+
+    def test_event_without_a_supported_market_keeps_manual_window(self):
+        import json
+        from contextlib import nullcontext
+        fid = '32147a07-c264-4692-a159-4d60a5808910'
+        start = int(time.time()) + 3600
+        event = dict(event_name='A - B', native_start=start,
+                     event_url=f'https://stake.com/sports/soccer/sk/liga/{start}000-a-b')
+        ref = dict(bookmaker='Stake', source='prematch-cdp', fixture=fid,
+                   market_id=f'{fid}:mkt555', selection_id='12', price=2.15)
+        for current in (event, dict(event, type_id='555', market_name='Total', selection_name='Over 3.5', price=2.15)):
+            with self.subTest(current=current):
+                request = dict(leg=ref, live=False, pick=False)
+                handler = self._handler('/attempt', json.dumps(request).encode())
+                page = Mock(url=event['event_url'])
+                page.context.pages = [page]
+                page.wait_for_timeout.side_effect = lambda _: page.context.pages.clear()
+                with patch('prefill.inspector_get', return_value=current), \
+                     patch('prefill.sync_playwright', return_value=nullcontext()), \
+                     patch('prefill.guest_page', return_value=nullcontext(page)), \
+                     patch('prefill.open_guest', side_effect=lambda *a: a[-1].update(event=True)):
+                    handler.do_POST()
+                status, result = handler.reply.call_args.args
+                self.assertEqual(status, 200)
+                self.assertIs(result['event'], True)
+                self.assertIs(result['added'], False)
+                self.assertFalse(page.context.pages)
+
 
     def test_hud_pair_forged_opens_nothing_and_never_revalidates(self):
         import json as _json

@@ -78,13 +78,15 @@ def attempt_leg(request):
     mismatch = any(snapshot.get(k) and snapshot[k] != current.get(k)
                    for k in ('event_name', 'native_start', 'native_competition'))
     # Stake reuses 12/13 across totals. The snapshot must also identify the original line.
-    needs_line = book == 'Stake' and current.get('type_id') in ('412', '314')
+    needs_line = ((book == 'Stake' and current.get('type_id') in ('412', '314')) or
+                  (book in ('NikeSK', 'Tipos') and current.get('market_name') != 'Zápas'))
     pick = (not mismatch and request['pick'] is True and all(ids.values()) and (current.get('price') or 0) > 1
             and (current.get('native_start') or 0) > time.time()
-            and (not needs_line or bool(snapshot.get('selection_name')))
+            and (not needs_line or (snapshot.get('selection_name') and
+                                    (book == 'Stake' or snapshot.get('market_name'))))
             and all(not snapshot.get(k) or snapshot[k] == current.get(k)
                     for k in ('market_name', 'type_id', 'selection_name')))
-    return dict(current, **ids, pick=pick, mismatch=mismatch, deep_link={'event_url': url}, until=time.time()+45)
+    return dict(current, **ids, pick=bool(pick), mismatch=mismatch, deep_link={'event_url': url}, until=time.time()+45)
 
 
 def guest_target(leg):
@@ -290,21 +292,8 @@ def _pair_card(request, row, legs, stakes, i, deadline, manual):
             r'https://www\.ifortuna\.sk/stavkovanie/(?:[a-z0-9-]+/){3}[a-z0-9-]+\?filter=all&tab=offer', link['event_url']))
     target = dict(leg, until=deadline, pick=False, verified=not manual, manual_review=manual,
                   stake=stakes[i], sport=row['event']['sport'])
-    fields = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
     others = []
-    url = leg['deep_link']['event_url']
-    hud = dict(target, mode='hud', routes=[url])
-    if book in GUEST:
-        hud['label'] = guest_target(leg)
-        suffix = '/co-sa-tipuje' if book == 'TipsportSK' else {
-            '419': '/markets/all', '75': '/markets/1st2ndhalfmarkets', '95': '/markets/1st2ndhalfmarkets',
-        }.get(leg['type_id'])
-        if suffix:
-            hud['routes'].append(url + suffix)
-    elif book == 'FortunaSK':
-        hud['selection_long'] = current_leg(leg).get('selection_long')
-    elif book == 'Synottip' and leg['selection_name'] == '0' and leg.get('outcome') == 'draw':
-        hud['selection_name'] = 'X'
+    hud = hud_leg(target)
     for j, other_leg in enumerate(legs):
         if j != i:
             others.append(dict(bookmaker=other_leg['bookmaker'], price=other_leg['price'],
@@ -412,9 +401,9 @@ def checked_pair(request, state):
         seen.add(book)
         items.append(dict(leg=target, card=card, notice=notice, status='supported' if card else 'unsupported'))
     return dict(legs=items, manual_review=manual, deadline=deadline, row=row, proof=proof)
-def card_data(request, row, leg):
-    fields = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
-    others = []
+
+
+def hud_leg(leg):
     url = leg['deep_link']['event_url']
     target = dict(leg, mode='hud', routes=[url])
     book = leg['bookmaker']
@@ -425,10 +414,17 @@ def card_data(request, row, leg):
         }.get(leg['type_id'])
         if suffix:
             target['routes'].append(url + suffix)
-    elif book == 'FortunaSK':
+    elif book == 'FortunaSK' and 'selection_long' not in leg:
         target['selection_long'] = current_leg(leg).get('selection_long')
-    elif book == 'Synottip' and leg['selection_name'] == '0' and leg.get('outcome') == 'draw':
+    elif book == 'Synottip' and leg['selection_name'] == '0' and (leg.get('outcome') or leg.get('role')) == 'draw':
         target['selection_name'] = 'X'
+    return target
+
+
+def card_data(request, row, leg):
+    fields = ('bookmaker', 'fixture', 'market_id', 'selection_id', 'outcome', 'price')
+    others = []
+    target = hud_leg(leg)
     for i, current in enumerate(row['legs']):
         item, = [a for a in row['allocation']['legs'] if all(a[k] == current[k] for k in fields)]
         stake = item['stake']
@@ -444,9 +440,15 @@ def card_data(request, row, leg):
     return target, others, ORIGIN + '/operator/bettracker/#bt=' + quote(json.dumps(data), safe='')
 
 
+def card_route(url, leg):
+    if leg['bookmaker'] == 'Tipos':
+        url = re.sub(r'\?gameGroup=\d+$', '', url)
+    return url in leg['routes']
+
+
 def install_card(page, card):
     leg, others, url = card
-    require(page.url in leg['routes'])
+    require(card_route(page.url, leg))
     cdp = page.context.new_cdp_session(page)
     frame = cdp.send('Page.getFrameTree')['frameTree']['frame']['id']
     world = cdp.send('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'manual-check'})
@@ -460,21 +462,10 @@ def install_card(page, card):
             state = cdp.send('Runtime.callFunctionOn', poll)['result'].get('value')
         except Error:
             return False  # navigation destroys the isolated world
-        if state == 'record':
+        if state == 'record' and url:
             subprocess.run(['/usr/bin/open', url], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return state in ('watch', 'record')
     return tick
-
-
-def chrome_args(book):
-    # Optional test-only CONNECT listener. Never pass upstream credentials to Chrome.
-    port = os.getenv('TIPOS_TEST_CONNECT_PORT')
-    if book != 'Tipos' or port is None:
-        return []
-    require(port.isascii() and port.isdecimal() and 0 < int(port) <= 65535)
-    return [f'--proxy-server=http://127.0.0.1:{port}', '--proxy-bypass-list=<-loopback>',
-            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-quic',
-            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
 
 
 ROOT = Path.home() / '.config/surebet-private/prefill'
@@ -593,10 +584,21 @@ def executable():
 
 @contextmanager
 def guest_page(pw, book):
+    route = proxy_config(ROOT / 'proxy.json', book)
+    if book == 'Tipos' and route is None and 'TIPOS_TEST_CONNECT_PORT' in os.environ:
+        port = os.environ['TIPOS_TEST_CONNECT_PORT']
+        require(port.isascii() and port.isdecimal())
+        route = int(port)
+    with _proxy_port(route) as port, _guest_browser(pw, book, proxy_args(port)) as page:
+        yield page
+
+
+@contextmanager
+def _guest_browser(pw, book, args):
     exe = executable()
     if book not in GUEST:
         browser = pw.chromium.launch(executable_path=exe, headless=False,
-                                     args=['--window-size=1200,940', *chrome_args(book)])
+                                     args=['--window-size=1200,940', *args], timeout=12000)
         try:
             yield browser.new_page(no_viewport=True)
         finally:
@@ -608,7 +610,7 @@ def guest_page(pw, book):
             port = sock.getsockname()[1]
         chrome = subprocess.Popen([exe, '--user-data-dir=' + profile, f'--remote-debugging-port={port}',
                                    '--remote-debugging-address=127.0.0.1',
-                                   '--no-first-run', '--window-size=1200,940', 'about:blank'],
+                                   '--no-first-run', '--window-size=1200,940', *args, 'about:blank'],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             # Never attach to a pre-existing window, even if another process took the port.
@@ -616,7 +618,7 @@ def guest_page(pw, book):
                 require(chrome.poll() is None)
                 if subprocess.run(['/usr/sbin/lsof', '-anP', '-p', str(chrome.pid),
                                    f'-iTCP@127.0.0.1:{port}', '-sTCP:LISTEN'],
-                                  stdout=subprocess.DEVNULL).returncode == 0:
+                                  stdout=subprocess.DEVNULL, timeout=2).returncode == 0:
                     break
                 time.sleep(.1)
             else:
@@ -769,8 +771,15 @@ def nike_detail(response, leg):
             and event['tournamentName'].strip() == leg['native_competition']
             and ' - '.join(event['participants']) == leg['event_name'].replace(' – ', ' - ')
             and bet['sportEventId'] == leg['fixture'] and str(bet['marketId']) == leg['type_id']
-            and bet['header'] == leg['market_name'] == 'Zápas' and bet['game'] == 'Prematch'
-            and bet['bettingState'] == 'RUNNING' and leg['selection_id'] in ('49', '88', '50', '51', '52', '53'))
+            and bet['header'] == leg['market_name'] and bet['game'] == 'Prematch'
+            and bet['bettingState'] == 'RUNNING')
+    if bet['header'] == 'Zápas':
+        require(leg['selection_id'] in ('49', '88', '50', '51', '52', '53'))
+    else:
+        require(leg['selection_id'] in ('49', '50') and re.search(r' [+-]?\d+(?:[.,]\d+)?$', leg['selection_name']))
+        teams = ' - '.join(event['participants'])
+        header = bet['header'].removeprefix(teams + ' ')
+        require(header == 'Handicap' or header.startswith('Počet '))
     cell, = [c for row in bet['selectionGrid'] for c in row
              if c['type'] == 'selection' and str(c['tip']) == leg['selection_id']]
     require(cell['name'] == leg['selection_name'] and cell['enabled'] is True and cell['locked'] is False)
@@ -781,6 +790,9 @@ def decline_optional(page, book, denied):
     if book == 'Synottip':
         customize = page.locator('#CybotCookiebotDialogBodyLevelButtonCustomize')
         refuse = page.locator('#CybotCookiebotDialogBodyButtonDecline')
+    elif book == 'Tipos':
+        customize = None
+        refuse = page.locator('#CybotCookiebotDialogBodyButtonDecline').filter(has_text=re.compile(r'^\s*Odmietnuť\s*$', re.I))
     else:
         customize = None
         refuse = page.locator('button.uc-deny-button').filter(has_text=re.compile('odmietnuť|len nevyhnutné', re.I))
@@ -808,9 +820,10 @@ def inspect_attempt(page, leg):
     url = leg['deep_link']['event_url']
     result = dict(added=False, message='Zápas alebo pôvodný výber sa nepodarilo jednoznačne potvrdiť.')
     denied = watch_access(page, leg)
+    response = None
     try:
         if url == HOME[book]:
-            response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
+            response = page.goto(url, wait_until='domcontentloaded', timeout=12000)
             require(response and response.ok and not denied)
             result['message'] = 'Zápas sa nedá potvrdiť. Otvorená ponuka na ručné vyhľadanie.'
         elif book in GUEST:
@@ -824,7 +837,7 @@ def inspect_attempt(page, leg):
                     details.append(response)
             if book == 'NikeSK':
                 page.on('response', observe)
-            response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
+            response = page.goto(url, wait_until='domcontentloaded', timeout=12000)
             if response and (page.url != url or response.request.redirected_from):
                 result.update(event=False, message='Presmerovanie mimo pôvodného detailu. Tiket som nezmenil.')
             require(response and response.ok and not denied and page.url == url and not response.request.redirected_from)
@@ -835,8 +848,7 @@ def inspect_attempt(page, leg):
             elif book in ('Tipos', 'Synottip'):
                 page.locator('.event-detail-title').wait_for(timeout=8000)
                 result['event'] = page.locator('.event-detail-title').inner_text().strip() == leg['event_name']
-                if book == 'Synottip':
-                    decline_optional(page, book, denied)
+                decline_optional(page, book, denied)
             elif book == 'FortunaSK':
                 teams = leg['event_name'].split(' - ')
                 require(len(teams) == 2)
@@ -845,7 +857,21 @@ def inspect_attempt(page, leg):
                 result['event'] = page.url == url
                 decline_optional(page, book, denied)
             if leg['pick']:
+                if book == 'Tipos' and leg['market_name'] != 'Zápas':
+                    require(result['event'] and not denied and time.time() < leg['until'])
+                    tab = 'Handicap' if leg['market_name'].startswith('Handicap') else {
+                        'Celkový počet gólov': 'Góly', 'Počet gólov': 'Góly',
+                        'Celkový počet bodov': 'Body', 'Počet bodov': 'Body',
+                    }.get(leg['market_name'])
+                    if tab and not page.evaluate(PICK, dict(leg, mode='page')):
+                        tabs = page.locator('.event-detail-tabs div[data-test-role="game-group-tabs__item"]')
+                        control = tabs.filter(has_text=re.compile(r'^\s*' + tab + r'\s*$'))
+                        if control.count() == 1:
+                            require(not denied and time.time() < leg['until'] and
+                                    not control.evaluate('e => !!e.closest("form,button,a,[inert],[aria-disabled=true]")'))
+                            control.click(timeout=2500)
                 if book in ('NikeSK', 'Tipos') and leg['market_name'] != 'Zápas':
+                    # No click on an unsupported or unbound line; the HUD can still compare the offer.
                     require(result['event'] and not denied)
                     quote = page.wait_for_function(PICK, arg=dict(leg, mode='page'),
                                                    polling=200, timeout=8000).json_value()
@@ -853,11 +879,13 @@ def inspect_attempt(page, leg):
                     result.update(market=True, selection=True, price=quote['price'])
                     if time.time() >= leg['until']:
                         result['message'] = 'Návrh Inspectora vypršal. Obnov zoznam.'
-                    elif quote['price'] != leg['price']:
+                        return result
+                    if quote['price'] != leg['price']:
                         result['message'] = f"Kurz sa zmenil na {quote['price']:.2f}. Tiket sa nezmenil."
-                    else:
+                        return result
+                    if not (details if book == 'NikeSK' else tab):
                         result.update(page_only=True, message=f"Kurz na stránke: {quote['price']:.2f}. Tiket sa nezmenil.")
-                    return result
+                        return result
                 target = dict(leg, verify=False)
                 if book == 'NikeSK':
                     require(result['event'])
@@ -868,17 +896,27 @@ def inspect_attempt(page, leg):
                         result['message'] = 'Šport nemá overené označenie trhu. Tiket som nezmenil.'
                         return result
                     target['sport_label'] = MATCH_SPORTS[leg['sport']]
-                    require(result['event'] and leg['type_id'] == '19' and leg['market_name'] == 'Zápas'
-                            and all(re.fullmatch('[1-9][0-9]*', leg[k]) for k in ('fixture','market_id','selection_id')))
+                    require(result['event'] and all(re.fullmatch('[1-9][0-9]*', leg[k])
+                                                    for k in ('fixture','market_id','selection_id')))
+                    if leg['market_name'] == 'Zápas':
+                        require(leg['type_id'] == '19')
+                    else:
+                        require(book == 'Tipos' and re.search(r'\d', leg['selection_name']) and
+                                re.fullmatch('[1-9][0-9]*', leg['type_id']) and leg['type_id'] != '19')
                     if leg['selection_name'] == '0' and leg['role'] == 'draw':
                         target['selection_name'] = 'X'
                 require(not denied)
                 select_once(page, target, result, denied)
         if result.get('event') and not leg['pick']:
             result['message'] = 'Zápas otvorený. Pôvodný výber nie je potvrdený, tiket sa nezmenil.'
-    except (Error, ValueError, TypeError, KeyError, IndexError, AttributeError):
+    except (Error, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
         if result['added'] is None:
             result['message'] = 'Obsah tiketu nepotvrdený. Skontroluj okno, klik sa nezopakuje.'
+        elif response is None and book not in GUEST and isinstance(exc, Error):
+            if isinstance(exc, BrowserTimeout):
+                result.update(error='navigation_timeout', message='Stránka sa nenačítala do 12 s. Skontroluj sieť a proxy.')
+            else:
+                result.update(error='navigation_failed', message='Načítanie stránky zlyhalo. Skontroluj pripojenie a proxy.')
         elif result.get('event'):
             result['message'] = 'Zápas otvorený, trh alebo výber sa nepodarilo jednoznačne identifikovať.'
     if leg.get('mismatch'):
@@ -988,13 +1026,15 @@ def _card_worker(idx, item, results, done):
                 with private_page(pw, book) as page:
                     denied = watch_access(page, leg)
                     require(time.time() < leg['until'])
-                    response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=15000)
+                    response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=12000)
                     require(response and response.ok and not response.request.redirected_from and not denied)
                     tick = install_card(page, card)
                     results[idx] = dict(bookmaker=book, status='launched',
                                         message=f'{book}: kontrola otvorená, výber aj podanie sú ručné.')
                     done.set()
                     _watch(tick)
+    except BrowserTimeout:
+        results[idx] = dict(bookmaker=book, status='failed', message=f'{book}: vypršal čas otvorenia. Skontroluj Chrome a proxy.')
     except ProxyFailure:
         results[idx] = dict(bookmaker=book, status='failed', message=PROXY_FAIL_MESSAGE)
     except ProfileBusy:
@@ -1109,6 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if attempt:
                     leg = attempt_leg(request)
+                    card = None
                 else:
                     require(isinstance(request['key'], str) and request['key'] and request['until'] > time.time())
                     leg, card = checked_pick(request, revalidate(request['key']), with_card=True)
@@ -1120,20 +1161,28 @@ class Handler(BaseHTTPRequestHandler):
             with sync_playwright() as pw, launch(pw, book) as page:
                 try:
                     if profile:
-                        response = page.goto(HOME[book], wait_until='domcontentloaded', timeout=15000)
+                        response = page.goto(HOME[book], wait_until='domcontentloaded', timeout=12000)
                         require(response and response.ok)
                         message = f'{book}: prihlás sa ručne. Pred kontrolou tiketu zatvor okno profilu.'
                     elif private:
                         denied = watch_access(page, leg)
                         require(time.time() < leg['until'])
-                        response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=15000)
+                        response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=12000)
                         require(response and response.ok and not response.request.redirected_from and not denied)
                         tick = install_card(page, card)
                         message = 'Kontrola v súkromnom profile. Výber aj podanie sú ručné.'
                     else:
                         message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
-                        if not attempt and (message.get('added') or message.get('page_only')):
-                            tick = install_card(page, card)
+                        # Losing a page context or an unsupported HUD cannot undo a slip click.
+                        try:
+                            if attempt and leg.get('until') and not leg.get('mismatch') and leg.get('market_name'):
+                                expected = request['leg'].get('price')
+                                if _num(expected) and expected > 1:
+                                    card = hud_leg(dict(leg, price=expected)), [], None
+                            if card and not message.get('error') and card_route(page.url, card[0]):
+                                tick = install_card(page, card)
+                        except (Error, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+                            message['message'] += ' HUD nie je dostupný. Skontroluj tiket v okne.'
                 except (Error, ValueError):
                     if private or profile:
                         raise
@@ -1142,12 +1191,17 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok = profile or private or attempt or message.get('added') is True or message.get('page_only')
                     self.reply(200 if ok else 409, message)
+                    if isinstance(message, dict) and message.get('error'):
+                        return  # Do not keep a stalled navigation or its window lock alive.
                 locked = False
                 BUSY.release()
                 while page.context.pages:
                     page.context.pages[0].wait_for_timeout(400)
                     if tick and not tick():
                         tick = None
+        except BrowserTimeout:
+            if locked:
+                self.reply(409, 'Vypršal čas otvorenia. Skontroluj Chrome a proxy.')
         except ProxyFailure:
             if locked:
                 self.reply(409, 'Chyba proxy. Skontroluj proxy.json, práva 0600 a prihlásenie. Bez priameho spojenia.')

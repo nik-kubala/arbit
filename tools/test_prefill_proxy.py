@@ -553,6 +553,28 @@ class RelayProxyTest(unittest.TestCase):
         self.assertTrue(r.failed.wait(3))
 
     # -- CONNECT ---------------------------------------------------------
+    def test_silent_connect_fails_before_navigation_and_never_tunnels(self):
+        entered, release = threading.Event(), threading.Event()
+        proxy = self.mock_proxy(gate=(entered, release))
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+        with patch('prefill_proxy._CONNECT_TIMEOUT', .25, create=True), \
+                socket.create_connection(('127.0.0.1', r.port), timeout=2) as client:
+            client.sendall(b'CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n')
+            self.assertTrue(entered.wait(1))
+            status, _, body, head = self.read_response(client, timeout=2)
+            self.assertEqual(status, 502)
+            self.assertTrue(r.failed.is_set())
+            self.assert_no_secrets(head + body)
+
+    def test_connect_preserves_http2_preface_and_binary_frames(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+        client, reader, rest = self.connect_via_relay(r.port)
+        with client:
+            stream = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + bytes.fromhex('000000040000000000')
+            client.sendall(stream)
+            self.assertEqual(rest + reader.read_exact(len(stream) - len(rest)), stream)
+
     def test_connect_duplex_simultaneous_both_directions(self):
         proxy = self.mock_proxy()
         r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)

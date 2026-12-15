@@ -372,6 +372,53 @@ class PrefillDomTest(unittest.TestCase):
             self.assertEqual(self._page.evaluate(PICK, leg), dict(state='unknown'))
             self.assertEqual(self._page.evaluate('window.__clicks'), [])
 
+    def test_exact_handicap_and_total_only_one_empty_slip_click(self):
+        for book, kind, market, name in (
+            ('NikeSK', '458', 'Handicap', 'Alpha -3.5'),
+            ('NikeSK', '3675', 'Alpha - Beta Počet gólov', 'menej ako 2.5'),
+            ('Tipos', '22', 'Handicap 0:3', 'Tím 1(0:3)'),
+            ('Tipos', '25', 'Celkový počet gólov', 'Pod (2.5)'),
+        ):
+            with self.subTest(book=book, market=market):
+                leg, html, url = BUILDERS[book]('correct')
+                leg.update(market_name=market, selection_name=name, type_id=kind)
+                html = html.replace('Zápas', market).replace('>Alpha<', f'>{name}<')
+                if book == 'NikeSK':
+                    html = html.replace('title="Alpha"', f'title="{name}"')
+                else:
+                    game = '22d777' if kind == '22' else '25'
+                    html = html.replace('id="tooltip_eventDetail_555-0-19d777-777_1"', '')
+                    html += ('<script>document.querySelector(".rate-btn").__reactFiber$test='
+                             '{memoizedProps:{oddKey:"555-0-' + game + '-777_1"}}</script>')
+                self._routes[url] = (200, html)
+                p = self._page
+                p.goto(url)
+                for change in (dict(market_id='998'), dict(selection_name=name + '0'),
+                               dict(price=CHANGED), dict(until=time.time()-1)):
+                    self.assertFalse(p.evaluate(PICK, dict(leg, **change)))
+                button = p.locator('[data-harness-price=correct]')
+                for attr in ('hidden', 'aria-disabled', 'inert'):
+                    button.evaluate('(b, a) => b.setAttribute(a, "true")', attr)
+                    self.assertFalse(p.evaluate(PICK, leg))
+                    button.evaluate('(b, a) => b.removeAttribute(a)', attr)
+                p.evaluate("""() => {const t = document.createElement('div'); t.id = 'foreign';
+                    t.dataset.atid = 'ts-pick-view'; t.dataset.testRole = 'tips__item';
+                    (document.querySelector('.ticket-main-wrapper') || document.body).prepend(t)}""")
+                self.assertFalse(p.evaluate(PICK, leg))
+                p.locator('#foreign').evaluate('t => t.remove()')
+                self.assertEqual(p.evaluate(PICK, dict(leg, mode='quote')), {'price': PRICE})
+                self.assertTrue(p.evaluate(PICK, dict(leg, mode='preview')))
+                self.assertEqual(p.evaluate('window.__clicks'), [])
+                self.assertEqual(p.evaluate(PICK, leg), 'clicked')
+                self.assertEqual([x['price'] for x in p.evaluate('window.__clicks')], ['correct'])
+                self._assert_no_trap(self, p.evaluate('window.__clicks'), p.evaluate('window.__submits'))
+                _, slip, _ = BUILDERS[book]('hud_changed')
+                title = 'Počet gólov v zápase' if kind == '3675' else market
+                self._routes[url] = (200, slip.replace('Zápas', title).replace('Alpha</span>', name + '</span>'))
+                p.goto(url)
+                self.assertEqual(p.evaluate(PICK, dict(leg, mode='hud')), dict(state='match', price=CHANGED))
+                self.assertNotEqual(p.evaluate(PICK, dict(leg, mode='hud', selection_name=name + '0'))['state'], 'match')
+
     def test_correct_selection_clicked_once_per_bookmaker(self):
         for book in BUILDERS:
             with self.subTest(book=book):
@@ -437,6 +484,22 @@ class PrefillDomTest(unittest.TestCase):
                 cdp = self._page.context.new_cdp_session(self._page)
                 tree = cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True})
                 self.assertTrue('Kurz sa zhoduje' in str(tree))
+                self.assertEqual(self._page.evaluate('window.__clicks'), [])
+                cdp.detach()
+
+    def test_reference_hud_without_allocation_shows_expected_and_tracks_real_slip(self):
+        import prefill
+        for book in BUILDERS:
+            with self.subTest(book=book):
+                _, _, _, leg = self._run(book, 'hud_changed')
+                card = prefill.hud_leg(leg), [], None
+                tick = prefill.install_card(self._page, card)
+                self.assertTrue(tick())
+                cdp = self._page.context.new_cdp_session(self._page)
+                tree = str(cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True}))
+                self.assertIn('Inspector 2.1 · tiket 1.95', tree)
+                self.assertNotIn('BetTracker', tree)
+                self.assertNotIn('Odporúčaný vklad', tree)
                 self.assertEqual(self._page.evaluate('window.__clicks'), [])
                 cdp.detach()
 
