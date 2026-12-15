@@ -17,6 +17,61 @@ const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g,
 const httpUrl = (u) => { try { const x = new URL(String(u ?? ""), location.href); return /^https?:$/.test(x.protocol) ? x.href : null; } catch { return null; } };
 
 const ARB_CONF_PREF = "surebet.inspector.arb.min-confidence";
+const UI_THEME_PREF = "surebet.ui.theme";
+function readThemePref() {
+  try {
+    const v = localStorage.getItem(UI_THEME_PREF);
+    if (v === "dark" || v === "light") return v;
+  } catch { /* Inspector funguje aj bez úložiska prehliadača. */ }
+  return "";
+}
+function effectiveTheme(pref = readThemePref()) {
+  if (pref === "dark" || pref === "light") return pref;
+  try {
+    return window.matchMedia?.("(prefers-color-scheme: light)")?.matches ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+function syncThemeButton(mode = effectiveTheme()) {
+  const btn = $("#theme-toggle");
+  if (!btn) return;
+  const isLight = mode === "light";
+  const nextLabel = isLight ? "Tmavý" : "Svetlý";
+  const actionTitle = isLight ? "Prepnúť na tmavý režim" : "Prepnúť na svetlý režim";
+  const icon = isLight
+    ? '<svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+    : '<svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  btn.innerHTML = `${icon}<span class="theme-toggle-label">${nextLabel}</span>`;
+  btn.setAttribute?.("aria-pressed", isLight ? "true" : "false");
+  btn.setAttribute?.("aria-label", actionTitle);
+  btn.setAttribute?.("title", actionTitle);
+}
+function applyTheme(pref) {
+  if (pref === "dark" || pref === "light") {
+    document.documentElement?.setAttribute?.("data-theme", pref);
+  } else {
+    document.documentElement?.removeAttribute?.("data-theme");
+  }
+  syncThemeButton(effectiveTheme(pref));
+}
+function initTheme() {
+  applyTheme(readThemePref());
+  const btn = $("#theme-toggle");
+  if (btn && typeof btn.addEventListener === "function") {
+    btn.addEventListener("click", () => {
+      const next = effectiveTheme() === "light" ? "dark" : "light";
+      try { localStorage.setItem(UI_THEME_PREF, next); } catch { /* iba preferencia */ }
+      applyTheme(next);
+    });
+  }
+  try {
+    const mq = window.matchMedia?.("(prefers-color-scheme: light)");
+    mq?.addEventListener?.("change", () => {
+      if (!readThemePref()) syncThemeButton(effectiveTheme(""));
+    });
+  } catch { /* voliteľné */ }
+}
 function arbConfidencePreference() {
   try {
     const v = localStorage.getItem(ARB_CONF_PREF);
@@ -312,7 +367,8 @@ async function post(path, body) {
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   if (p[0] === "analytics") return { view: "analytics", bk: p[1] || null, src: null, fid: null };
-  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review" || p[0] === "proxy") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "bandwidth") return { view: "quality", bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "bettracker" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review" || p[0] === "proxy") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
@@ -323,7 +379,7 @@ function onRoute() {
   const r = parseHash();
   if (!r.view) {
     if (!S.booksLoaded) return;
-    if (S.books.length || S.ingest) return location.replace("#/books");
+    if (S.books.length || S.ingest) return location.replace("#/arb");
     S.route = r;
     closeStream();
     renderTabs();
@@ -332,16 +388,26 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "analytics" || r.view === "review" || r.view === "proxy") {
+  if (r.view === "bettracker" || r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "analytics" || r.view === "review" || r.view === "proxy") {
     closeStream();
-    if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
+    if (r.view === "bettracker") renderBetTrackerView();
+    else if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
     else if (r.view === "ops") renderOpsView();
     else if (r.view === "quality") renderQualityView();
     else if (r.view === "analytics") renderAnalyticsPage(r.bk);
-    else if (r.view === "review") { if (typeof window.renderReviewView === "function") window.renderReviewView(); }
-    else if (r.view === "proxy") { if (typeof window.renderProxyView === "function") window.renderProxyView(); }
-    else {
+    else if (r.view === "review") {
+      $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("review")}<div id="review-host" class="ws-host"></div></div>`;
+      const host = $("#review-host");
+      if (host && typeof window.mountReviewView === "function") window.mountReviewView(host);
+      else if (typeof window.renderReviewView === "function") window.renderReviewView();
+    } else if (r.view === "proxy") {
+      $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("proxy")}<div id="proxy-host" class="ws-host"></div></div>`;
+      const host = $("#proxy-host");
+      if (typeof window.renderProxyView === "function") window.renderProxyView(host || undefined);
+    } else {
+      if (!r.bk && S.books.length) return location.replace(`#/odds/${enc(S.books[0].bookmaker)}`);
+      if (prev.view !== "odds" || prev.bk !== r.bk || !$("#oddslist")) renderOddsShell();
       if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
       loadOdds();
     }
@@ -354,7 +420,7 @@ function onRoute() {
     if (!S.hist.loaded && !S.hist.loading) loadHist(true);
     return;
   }
-  if (prev.view !== "b" || prev.bk !== r.bk || !$(".ws")) {
+  if (prev.view !== "b" || prev.bk !== r.bk || !$(".ws") || !$("#tree")) {
     buildWorkspace(r.bk);
   }
   if (prev.fid !== r.fid || prev.src !== r.src || prev.bk !== r.bk) {
@@ -384,6 +450,7 @@ async function loadBooks() {
     else if (S.route.view === "b") renderWsBar();
     else if (S.route.view === "arb" && !S.arb) renderArbBody();
     else if (S.route.view === "books") renderBooksView();
+    else if (S.route.view === "odds") syncOddsBookSelect();
     if (S.route.view === "" && !S.books.length) renderEmpty();
   } catch (e) {
     setConn("bad", "inšpektor nedostupný");
@@ -392,29 +459,136 @@ async function loadBooks() {
 
 function bookState(b) { return b ? b.state : "waiting"; }
 
-function renderTabs() {
-  const el = $("#tabs");
-  const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["analytics", "Analytika"], ["review", "Identita & Review"], ["proxy", "Proxy"]]
-    .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
-  const btAvail = (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })();
-  const btTab = btAvail ? `<a class="tab fixed" href="/operator/bettracker/" title="BetTracker – ručná evidencia (MANUAL)">BetTracker</a>` : "";
-  const html = fixed + btTab + S.books.map((b) => {
+const SOURCES_VIEWS = new Set(["books", "odds", "quality", "servers", "b"]);
+const ADMIN_VIEWS = new Set(["ops", "proxy", "review"]);
+
+function isBetTrackerEnabled() {
+  try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; }
+  catch { return false; }
+}
+
+function sourcesSubnavBooksHtml() {
+  if (!S.books.length) return "";
+  return S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
     const tip = `${b.bookmaker} – ${BOOK_STATE[b.state] || b.state}${b.enabled ? "" : " (objavená v exporte, nie je v BOOKMAKERS)"}`;
-    return `<button class="tab${on ? " on" : ""}" role="tab" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
-      <i class="dot ${esc(b.state)}"></i>${esc(b.name)}<span class="cnt">${b.fixtures}</span></button>`;
-  }).join("") + `<button class="tab arb${S.route.view === "arb" ? " on" : ""}" role="tab" data-arb="1">${I.bolt}Arbitráž</button>`;
+    return `<a class="sub-bk${on ? " on" : ""}" href="#/b/${enc(b.bookmaker)}" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
+      <i class="dot ${esc(b.state)}"></i><span>${esc(b.name)}</span><span class="cnt">${b.fixtures}</span></a>`;
+  }).join("");
+}
+
+function syncSourcesSubnavBooks() {
+  if (!SOURCES_VIEWS.has(S.route.view)) return;
+  const el = $("#ws-subnav-books");
+  if (!el) return;
+  const html = sourcesSubnavBooksHtml();
   if (el.innerHTML !== html) el.innerHTML = html;
+  const sep = $("#ws-subnav-sep");
+  if (sep) sep.className = html ? "ws-subnav-sep" : "ws-subnav-sep hidden";
+}
+
+function sourcesSubnavHtml(active) {
+  const oddsBk = S.odds.bk || S.route.bk || (S.books[0] || {}).bookmaker || "";
+  const links = [
+    ["books", "#/books", "Stávkovky"],
+    ["odds", oddsBk ? `#/odds/${enc(oddsBk)}` : "#/odds", "Kurzy"],
+    ["quality", "#/quality", "Kvalita zberu"],
+    ["servers", "#/servers", "Servery"],
+  ].map(([k, href, label]) =>
+    `<a class="sub-link${active === k ? " on" : ""}" href="${href}" data-view="${k}"${active === k ? ' aria-current="page"' : ""}>${label}</a>`
+  ).join("");
+  const booksHtml = sourcesSubnavBooksHtml();
+  return `<nav class="ws-subnav" aria-label="Podsekcie Zdroje">
+    <div class="ws-subnav-links">${links}</div>
+    <span class="ws-subnav-sep${booksHtml ? "" : " hidden"}" id="ws-subnav-sep" aria-hidden="true"></span>
+    <div class="ws-subnav-books" id="ws-subnav-books">${booksHtml}</div>
+  </nav>`;
+}
+
+function adminSubnavHtml(active) {
+  const links = [
+    ["ops", "#/ops", "Prevádzka"],
+    ["proxy", "#/proxy", "Proxy"],
+    ["review", "#/review", "Identita &amp; Review"],
+  ].map(([k, href, label]) =>
+    `<a class="sub-link${active === k ? " on" : ""}" href="${href}" data-view="${k}"${active === k ? ' aria-current="page"' : ""}>${label}</a>`
+  ).join("");
+  return `<nav class="ws-subnav" aria-label="Podsekcie Správa"><div class="ws-subnav-links">${links}</div></nav>`;
+}
+
+function renderTabs() {
+  const el = $("#tabs");
+  if (!el) return;
+  const v = S.route.view;
+  const onArb = v === "arb";
+  const onBt = v === "bettracker";
+  const onAn = v === "analytics";
+  const onSrc = SOURCES_VIEWS.has(v);
+  const onAdm = ADMIN_VIEWS.has(v);
+  const html = [
+    `<button type="button" class="tab arb${onArb ? " on" : ""}" role="tab" aria-selected="${onArb}" data-arb="1" data-view="arb">${I.bolt}<span>Arbitráž</span></button>`,
+    `<button type="button" class="tab${onBt ? " on" : ""}" role="tab" aria-selected="${onBt}" data-view="bettracker"><span>BetTracker</span></button>`,
+    `<button type="button" class="tab${onAn ? " on" : ""}" role="tab" aria-selected="${onAn}" data-view="analytics"><span>Analytika</span></button>`,
+    `<button type="button" class="tab${onSrc ? " on" : ""}" role="tab" aria-selected="${onSrc}" data-view="books"><span>Zdroje</span>${S.books.length ? `<span class="cnt">${S.books.length}</span>` : ""}</button>`,
+    `<button type="button" class="tab${onAdm ? " on" : ""}" role="tab" aria-selected="${onAdm}" data-view="ops"><span>Správa</span></button>`,
+  ].join("");
+  if (el.innerHTML !== html) el.innerHTML = html;
+  syncSourcesSubnavBooks();
 }
 $("#tabs").addEventListener("click", (e) => {
   const t = e.target.closest(".tab");
-  if (!t || t.matches("a[href]")) return;
-  if (t.dataset.arb) location.hash = "#/arb";
-  else if (t.dataset.view === "odds") location.hash = `#/odds/${enc(S.odds.bk || (S.books[0] || {}).bookmaker || "")}`;
-  else if (t.dataset.view) location.hash = `#/${t.dataset.view}`;
-  else go(t.dataset.bk);
+  if (!t || t.matches?.("a[href]")) return;
+  if (t.dataset?.arb || t.dataset?.view === "arb") location.hash = "#/arb";
+  else if (t.dataset?.view === "odds") location.hash = `#/odds/${enc(S.odds.bk || (S.books[0] || {}).bookmaker || "")}`;
+  else if (t.dataset?.view) location.hash = `#/${t.dataset.view}`;
+  else if (t.dataset?.bk) go(t.dataset.bk);
 });
+
+function renderBetTrackerView() {
+  const btEnabled = isBetTrackerEnabled();
+  $("#app").innerHTML = `<div class="arb"><div class="arb-in">
+    <div class="card">
+      <div class="bt-launch-hero">
+        <div>
+          <h2>BetTracker Pro — ručná evidencia a kontrola bankrollu</h2>
+          <p class="note">Samostatné chránené pracovisko pre evidenciu tiketov, zostatkov, výpisov a dennej expozície. Inšpektor kurzov nikdy nenačítava ani nezobrazuje súkromné účty, zostatky ani realizované P/L.</p>
+          <div class="bt-launch-pills">
+            <span class="tag ok">Režim MANUAL · ručná evidencia</span>
+            <span class="tag">Automatické podávanie: vypnuté</span>
+            ${btEnabled
+              ? '<span class="tag ok">BetTracker dostupný na tomto pôvode</span>'
+              : '<span class="tag warn">Vyžaduje operátorský pôvod (--bettracker-db)</span>'}
+          </div>
+        </div>
+        <div class="bt-launch-actions">
+          <a class="btn primary" href="/operator/bettracker/">Otvoriť BetTracker Pro</a>
+          <a class="btn" href="#/arb">Späť na Arbitráž</a>
+        </div>
+      </div>
+    </div>
+    <div class="bt-launch-grid">
+      <div class="card">
+        <h3>Izolácia súkromných zostatkov</h3>
+        <p class="note">Aby sa citlivé finančné dáta nikdy nedostali do verejnej plochy Inšpektora ani do webového úložiska prehliadača:</p>
+        <ul class="bt-check-list">
+          <li>Všetky zostatky, účty, tikety a výkazy sú prístupné výhradne na <code>/operator/bettracker/</code> po odomknutí kľúčom operátora.</li>
+          <li>BetTracker nepoužíva <code>localStorage</code> ani <code>sessionStorage</code>; po uzamknutí alebo opustení karty sa DOM okamžite vyčistí.</li>
+          <li>Prenos ponuky z karty Arbitráž (<code>Skontrolovať vklady</code>) posiela iba verejnú ponuku ako nedôveryhodný návrh — nič sa automaticky nepodáva ani nezapisuje.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Kontrolný zoznam dennej zálohy</h3>
+        <p class="note">Pred otvorením novej expozície skontroluj stav zálohovania priamo v hlavičke a v Centre pripravenosti BetTrackera:</p>
+        <ul class="bt-check-list">
+          <li>Over zelený štítok <code>Záloha: overená</code> a poradové číslo <code>seq</code> v hornej lište BetTrackera.</li>
+          <li>Skontroluj, či na serveri beží časovač <code>surebet-server-bettracker-backup.timer</code> bez chýb.</li>
+          <li>Ak je záloha neoverená alebo chýba, spusti <code>surebet-bettracker-backup backup</code> a potvrď integritu príkazom <code>surebet-bettracker-backup verify-latest</code>.</li>
+          <li>Nikdy nekopíruj živú SQLite databázu ručne bez uzatvorenia <code>-wal</code> / <code>-shm</code> — používaj výhradne overený backup skript.</li>
+        </ul>
+      </div>
+    </div>
+  </div></div>`;
+}
 
 function renderEmpty() {
   const eps = S.endpoints.map((e) => `<tr><td class="mono">${esc(e.url)}</td><td>${esc(e.origin)}</td><td>${e.reachable === true ? '<span class="up">dostupný</span>' : e.reachable === false ? `<span class="down">nedostupný</span> <span class="muted">${esc(e.error || "")}</span>` : "čaká sa"}</td></tr>`).join("");
@@ -451,7 +625,7 @@ function familyText(b) {
 }
 
 function renderServersShell() {
-  $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div id="srvhead"></div><div id="srvlist" class="stack"><div class="feed-foot">Načítavam…</div></div></div></div>`;
+  $("#app").innerHTML = `<div class="ws">${sourcesSubnavHtml("servers")}<div class="arb"><div class="arb-in"><div id="srvhead"></div><div id="srvlist" class="stack"><div class="feed-foot">Načítavam…</div></div></div></div></div>`;
 }
 async function loadServers() {
   if (S.route.view !== "servers") return;
@@ -504,7 +678,7 @@ function renderServers() {
       </div>
       ${r.reasons && r.reasons.length ? `<div class="why">${esc(r.reasons.join(" · "))}</div>` : ""}
       ${r.problems && r.problems.length ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${r.problems.map(esc).join("<br>")}</div></div>` : ""}
-      ${streams ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Dostupnosť</th><th class="num">Zápasy</th><th>Epocha · seq</th><th>Posledná dávka</th><th>Vek</th><th></th></tr>${streams}</table>` : ""}
+      ${streams ? `<div class="an-scroll" style="margin-top:8px"><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Dostupnosť</th><th class="num">Zápasy</th><th>Epocha · seq</th><th>Posledná dávka</th><th>Vek</th><th></th></tr>${streams}</table></div>` : ""}
     </div>`;
   }).join("");
 }
@@ -523,7 +697,7 @@ async function loadOps() {
 }
 function renderOpsView() {
   if (S.route.view !== "ops") return;
-  if (!$("#opsbody")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div id="opsbody" class="stack"><div class="feed-foot">Načítavam...</div></div></div></div>`;
+  if (!$("#opsbody")) $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("ops")}<div class="arb"><div class="arb-in"><div id="opsbody" class="stack"><div class="feed-foot">Načítavam...</div></div></div></div></div>`;
   loadOps();
 }
 function renderOpsBody(d) {
@@ -590,12 +764,12 @@ function renderOpsBody(d) {
   const fr = (d.rates && d.rates.freshness) || {};
   const freshLine = fr.total == null ? "" : `<p class="note">Hlásenia tempa: ${esc(fr.total)} · ${esc(fr.fresh ?? 0)} fresh · ${esc(fr.stale ?? 0)} stale · ${esc(fr.unknown ?? 0)} bez času (stale po ${esc(fr.stale_after ?? "–")} s). Vek: ${(fr.buckets || []).map((b) => `${esc(b.lt != null ? `<${b.lt}` : `≥${b.gte}`)} s: ${esc(b.n)}`).join(" · ")}${d.rates && d.rates.truncated ? " · zoznam je skrátený" : ""}</p>`;
   el.innerHTML = `${states ? `<div class="card"><h3>Stav stávkoviek</h3>${states}</div>` : ""}<div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">Prevádzka (statusové endpointy --ops)<span class="spacer"></span><a class="btn" href="#/quality">Kvalita zberu</a></h3>${apps || '<p class="note">Žiadny --ops endpoint nakonfigurovaný.</p>'}
-    ${d.ops && d.ops.length ? `<table class="tbl" style="margin-top:8px"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table>` : ""}</div>
-    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Príjem dávky<br><span class="dim">kurz potvrdený</span></th><th class="num">Vek otvorených trhov<br>&lt;30 / 30–119 / 120–599 / ≥600 s</th></tr>${srcRows || '<tr><td colspan="7" class="dim">žiadny zdroj</td></tr>'}</table>
-    ${counts ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table>` : ""}</div>
+    ${d.ops && d.ops.length ? `<div class="an-scroll" style="margin-top:8px"><table class="tbl"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table></div>` : ""}</div>
+    <div class="card"><h3>Zdroje (príjem kurzov)</h3><div class="an-scroll"><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Príjem dávky<br><span class="dim">kurz potvrdený</span></th><th class="num">Vek otvorených trhov<br>&lt;30 / 30–119 / 120–599 / ≥600 s</th></tr>${srcRows || '<tr><td colspan="7" class="dim">žiadny zdroj</td></tr>'}</table></div>
+    ${counts ? `<div class="an-scroll" style="margin-top:8px"><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table></div>` : ""}</div>
     <div class="card"><h3>Tempo zberu (adaptívne / pasívne)</h3><p class="note">Údaje pochádzajú z hlásení zberačov; pasívny režim nemá učenie tempa, preto sú adaptívne polia N/A. Stale = hlásenie staršie než ${esc((d.rates && d.rates.freshness && d.rates.freshness.stale_after) ?? "–")} s.</p>
     ${freshLine}
-    <table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div>
+    <div class="an-scroll"><table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div></div>
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
     <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>
     ${collHtml(d)}
@@ -609,8 +783,8 @@ function renderOpsBody(d) {
    POST nesie presné kľúče {action,confirm:true} (+source len start/stop/review,
    +incident/evidence len review) a hlavičku X-Surebet-Operator: 1.
    Úspech = HTTP 200 {ok,message}; stav sa po akcii vždy znovu načíta, nikdy optimisticky. */
-const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport"];
-const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK" };
+const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport", "monacobet"];
+const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK", monacobet: "MonacoBetSK" };
 const OPS = { data: null, err: null, errStatus: null, fetchedAt: 0, inflight: false, pending: null, confirmKey: null, reviewFor: null, evidence: {}, incident: {}, msg: "", ok: true };
 const opsNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 function opsTime(v) {
@@ -906,10 +1080,10 @@ function memCardHtml(mem) {
   const trendHtml = samples.length >= 2 ? `<p class="note">Dostupná RAM v okne ${esc(fmtFull(first.at))} – ${esc(fmtFull(last.at))}: <b>${memNumText(first.available_mb, "MiB")}</b> → <b>${memNumText(last.available_mb, "MiB")}</b> · ${samples.length} vzoriek.</p>` : "";
   return `<div class="card ops-card"><h3>Pamäť hosta a procesy</h3>
     <div class="kv"><div><span>Vzorka procesov</span><b>${esc(procAt)}${mem.processes_truncated ? " · neúplná" : ""}</b></div><div><span>PSI CPU (10 s)</span><b>${psiText(mem.psi?.cpu)}</b></div><div><span>PSI pamäte (10 s)</span><b>${psiText(mem.psi?.memory)}</b></div><div><span>Swap aktivita</span><b>${swapText}</b></div><div><span>Dostupná RAM</span><b>${memNumText(mem.available_mb, "MiB")}</b></div></div>${guardHtml}${trendHtml}
-    <table class="tbl" style="margin-top:10px"><tr><th>Jednotka / proces</th><th class="num">RSS</th><th class="num">PSS</th></tr>${procRows || '<tr><td colspan="3" class="dim">procesy nie sú dostupné</td></tr>'}</table>
-    <h3 style="margin-top:14px">Dostupná pamäť – história</h3><table class="tbl"><tr><th>Čas</th><th class="num">Dostupné</th><th>Jednotky MB</th></tr>${histRows || '<tr><td colspan="3" class="dim">história nie je dostupná</td></tr>'}</table>
-    <h3 style="margin-top:14px">Rast pamäte jednotiek</h3><p class="note">Rast RSS/PSS sám osebe nie je dôkaz úniku pamäte („leak“) – môže ísť o cache, fronty či záťaž. Slúži len ako upozornenie na ďalšiu kontrolu.</p><table class="tbl"><tr><th>Jednotka</th><th class="num">Δ za obdobie</th><th class="num">Obdobie</th><th>Signál</th></tr>${growthRows || '<tr><td colspan="4" class="dim">rast nie je dostupný</td></tr>'}</table>
-    <h3 style="margin-top:14px">Veľkosti DB/súborov</h3><table class="tbl"><tr><th>Súbor</th><th class="num">Veľkosť</th></tr>${sizeRows || '<tr><td colspan="2" class="dim">veľkosti nie sú dostupné</td></tr>'}</table></div>`;
+    <div class="an-scroll" style="margin-top:10px"><table class="tbl"><tr><th>Jednotka / proces</th><th class="num">RSS</th><th class="num">PSS</th></tr>${procRows || '<tr><td colspan="3" class="dim">procesy nie sú dostupné</td></tr>'}</table></div>
+    <h3 style="margin-top:14px">Dostupná pamäť – história</h3><div class="an-scroll"><table class="tbl"><tr><th>Čas</th><th class="num">Dostupné</th><th>Jednotky MB</th></tr>${histRows || '<tr><td colspan="3" class="dim">história nie je dostupná</td></tr>'}</table></div>
+    <h3 style="margin-top:14px">Rast pamäte jednotiek</h3><p class="note">Rast RSS/PSS sám osebe nie je dôkaz úniku pamäte („leak“) – môže ísť o cache, fronty či záťaž. Slúži len ako upozornenie na ďalšiu kontrolu.</p><div class="an-scroll"><table class="tbl"><tr><th>Jednotka</th><th class="num">Δ za obdobie</th><th class="num">Obdobie</th><th>Signál</th></tr>${growthRows || '<tr><td colspan="4" class="dim">rast nie je dostupný</td></tr>'}</table></div>
+    <h3 style="margin-top:14px">Veľkosti DB/súborov</h3><div class="an-scroll"><table class="tbl"><tr><th>Súbor</th><th class="num">Veľkosť</th></tr>${sizeRows || '<tr><td colspan="2" class="dim">veľkosti nie sú dostupné</td></tr>'}</table></div></div>`;
 }
 
 // ------------------------------------------------------------------ kvalita zberu
@@ -1106,15 +1280,15 @@ async function loadQualityHistory(force = false) {
 function renderQualityView() {
   if (S.route.view !== "quality") return;
   if (!$("#qbody")) {
-    $("#app").innerHTML = `<div class="arb"><div class="arb-in stack" id="qbody">
+    $("#app").innerHTML = `<div class="ws">${sourcesSubnavHtml("quality")}<div class="arb"><div class="arb-in stack" id="qbody">
       <div class="card"><h3>Kvalita zberu</h3><div id="qhead" class="note">Načítavam…</div></div>
-      <div class="card" style="padding:0"><div style="overflow-x:auto" id="qov"><div class="feed-foot">Načítavam…</div></div></div>
+      <div class="card card-flush"><div class="an-scroll" id="qov"><div class="feed-foot">Načítavam…</div></div></div>
       <div class="card"><h3>Zdroje a prostredie</h3><div id="qres"></div></div>
       <div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">História kvality
         <span class="seg" id="qwin"></span><span class="note" style="margin-left:auto">15 min – 24 h · medzery sa nespájajú</span></h3>
         <div id="qhist"></div></div>
       ${bwSection()}
-    </div></div>`;
+    </div></div></div>`;
     $("#qbody").addEventListener("click", (e) => {
       const th = e.target.closest("[data-qsort]");
       if (th) {
@@ -1215,7 +1389,7 @@ const Q_COLS = [
       if (allocBits || wlBits) lines.push(`<span class="dim">${[allocBits, wlBits].filter(Boolean).join(" · ")}</span>`);
       if (rt.backoff_until) lines.push(`<span class="dim">⛔ backoff do ${esc(fmtT(qn(rt.backoff_until)))}</span>`);
       const changes = Array.isArray(rt.adjustments) ? rt.adjustments : [];
-      if (changes.length) lines.push(`<details><summary>Úpravy tempa (${changes.length})</summary>${changes.map((a) =>
+      if (changes.length) lines.push(`<details data-q-details="${esc(qRowKey(r))}"><summary>Úpravy tempa (${changes.length})</summary>${changes.map((a) =>
         `<div class="dim">${esc(fmtT(qn(a.at)))} · ${qnum(qn(a.from), 2)} → ${qnum(qn(a.to), 2)}/s · ${esc(a.reason ?? "–")}</div>`
       ).join("")}</details>`);
       return lines.join("");
@@ -1282,6 +1456,14 @@ function renderQualityOverview(m) {
     el.innerHTML = '<div class="feed-foot">Žiadne riadky kvality (zdroje zatiaľ nehlásia).</div>';
     return;
   }
+  const openDetails = new Set();
+  if (typeof el.querySelectorAll === "function") {
+    for (const d of el.querySelectorAll("details[open]")) {
+      const k = d.getAttribute?.("data-q-details") ?? d.dataset?.qDetails;
+      if (k) openDetails.add(k);
+    }
+  }
+  const prevScrollLeft = el.scrollLeft || 0;
   const rows = m.rows.slice();
   const sort = S.quality.sort;
   const col = Q_COLS.find((c) => c.key === sort.key) || Q_COLS[0];
@@ -1299,7 +1481,17 @@ function renderQualityOverview(m) {
   const head = Q_COLS.map((c) => `<th class="${c.text ? "" : "num"}"><button type="button" data-qsort="${c.key}"
     style="background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer">${esc(c.label)}${sort.key === c.key ? (sort.dir < 0 ? " ▼" : " ▲") : ""}</button></th>`).join("");
   const body = rows.map((r) => `<tr>${Q_COLS.map((c) => `<td>${c.cell(r)}</td>`).join("")}</tr>`).join("");
-  el.innerHTML = `<table class="tbl" style="min-width:1180px"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const html = `<table class="tbl" style="min-width:1180px"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  if (el.innerHTML !== html) {
+    el.innerHTML = html;
+    if (openDetails.size && typeof el.querySelectorAll === "function") {
+      for (const d of el.querySelectorAll("details[data-q-details]")) {
+        const k = d.getAttribute?.("data-q-details") ?? d.dataset?.qDetails;
+        if (k && openDetails.has(k)) d.open = true;
+      }
+    }
+    if (prevScrollLeft) el.scrollLeft = prevScrollLeft;
+  }
 }
 
 // fallback z --host-status, keď d.quality.resources chýba: host bez meraní = null, nie 0
@@ -1385,12 +1577,12 @@ function renderQualityResources(d, m) {
     kvc("Zdroj prostredia", esc(host.source || "–") + (qn(host.age) != null ? ` <span class="dim">· ${ago(qn(host.age))}</span>` : "")),
   ].join("");
   const disks = Array.isArray(host.disks) && host.disks.length
-    ? `<table class="tbl" style="margin-top:10px"><tr><th>Disk</th><th>Voľné</th><th>Celkom</th><th class="num">Použité</th></tr>${host.disks.map((x) => {
+    ? `<div class="an-scroll" style="margin-top:10px"><table class="tbl"><tr><th>Disk</th><th>Voľné</th><th>Celkom</th><th class="num">Použité</th></tr>${host.disks.map((x) => {
       if (!x || typeof x !== "object") return "";
       return `<tr><td class="mono">${esc(x.path ?? "–")}</td><td class="mono">${x.free_mb == null ? qUnknown : `${qnum(qn(x.free_mb), 1)} MB`}</td>
         <td class="mono">${x.total_mb == null ? qUnknown : `${qnum(qn(x.total_mb), 1)} MB`}</td>
         <td class="num mono">${x.used_pct == null ? qUnknown : `${qnum(qn(x.used_pct), 1)} %`}${x.error ? ` <span class="down">${esc(x.error)}</span>` : ""}</td></tr>`;
-    }).join("")}</table>` : "";
+    }).join("")}</table></div>` : "";
   const units = qUnits(res);
   const shared = (u) => {
     if (u.shared === true) return true;
@@ -1398,7 +1590,7 @@ function renderQualityResources(d, m) {
     return ["shared", "browser", "gateway", "inspector", "scanner"].includes(raw);
   };
   const unitsTable = units.length
-    ? `<table class="tbl" style="margin-top:12px"><tr><th>Jednotka / zdieľané</th><th>Stav</th><th class="num">CPU</th><th class="num">Pamäť</th><th class="num">Špička / limit</th><th class="num">CPU čas</th><th class="num">Úlohy</th><th>Reštarty</th><th>Zdroje</th></tr>${units.map((u) => {
+    ? `<div class="an-scroll" style="margin-top:12px"><table class="tbl"><tr><th>Jednotka / zdieľané</th><th>Stav</th><th class="num">CPU</th><th class="num">Pamäť</th><th class="num">Špička / limit</th><th class="num">CPU čas</th><th class="num">Úlohy</th><th>Reštarty</th><th>Zdroje</th></tr>${units.map((u) => {
       const srcs = Array.isArray(u.sources) ? u.sources : Array.isArray(u.bookmakers) ? u.bookmakers : null;
       return `<tr><td class="mono">${esc(u.label ?? u.name ?? "–")}${shared(u) ? ' <span class="tag rs">zdieľané</span>' : ""}${u.name && u.label && u.name !== u.label ? `<div class="dim">${esc(u.name)}</div>` : ""}</td>
         <td>${esc(u.active ?? "–")} ${u.sub ? `<span class="dim">${esc(u.sub)}</span>` : ""}</td>
@@ -1409,7 +1601,7 @@ function renderQualityResources(d, m) {
         <td class="num mono">${qnum(qn(u.tasks))}</td>
         <td class="mono">${qnum(qn(u.restarts))}</td>
         <td class="dim">${srcs && srcs.length ? esc(srcs.join(", ")) : "–"}</td></tr>`;
-    }).join("")}</table>`
+    }).join("")}</table></div>`
     : '<p class="note" style="margin-top:10px">Jednotky hosta nie sú dostupné.</p>';
   let histTable = "";
   if (res.history && typeof res.history === "object") {
@@ -1417,7 +1609,7 @@ function renderQualityResources(d, m) {
     const rows = entries.filter(([, v]) => v && typeof v === "object")
       .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${qPairs(v)}</td></tr>`).join("");
     if (rows) histTable = `<div class="col-title" style="margin-top:12px">História (per stávkovka)</div>
-      <table class="tbl"><tr><th>Kanál</th><th>Polia</th></tr>${rows}</table>`;
+      <div class="an-scroll"><table class="tbl"><tr><th>Kanál</th><th>Polia</th></tr>${rows}</table></div>`;
   }
   let procTable = "";
   if (res.processing && typeof res.processing === "object") {
@@ -1425,7 +1617,7 @@ function renderQualityResources(d, m) {
     const entries = nested ? Object.entries(res.processing).filter(([, v]) => v && typeof v === "object") : [["spolu", res.processing]];
     const rows = entries.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${qPairs(v)}</td></tr>`).join("");
     if (rows) procTable = `<div class="col-title" style="margin-top:12px">Spracovanie</div>
-      <table class="tbl"><tr><th>Kanál / fáza</th><th>Polia</th></tr>${rows}</table>`;
+      <div class="an-scroll"><table class="tbl"><tr><th>Kanál / fáza</th><th>Polia</th></tr>${rows}</table></div>`;
   }
   const alerts = Array.isArray(host.alerts) && host.alerts.length
     ? `<div class="banner warn" style="margin-top:10px">${esc(host.alerts.join(" · "))}</div>` : "";
@@ -1561,10 +1753,21 @@ function renderQualityHistory(m) {
 
 function renderBooksView() {
   if (S.route.view !== "books") return;
-  if (!$("#booklist")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
+  if (!$("#booklist")) $("#app").innerHTML = `<div class="ws">${sourcesSubnavHtml("books")}<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
     <b>Prijaté</b> = čo dashboard naozaj má (zjednotené cez všetky prúdy). <b>Úplnosť ponuky stávkovky sa neoveruje</b>: pri prúde je len zhoda s rozsahom,
     ktorý sám deklaroval. Rodina pre arbitráž platí len z registra, <span class="mono">--family</span> alebo súboru producentov; deklarácia servera sa len zobrazuje.</p></div>
-    <div class="card" style="padding:0"><table class="tbl" id="booklist"></table></div></div></div>`;
+    <div class="card card-flush"><div class="an-scroll" id="booklist-wrap"><table class="tbl" id="booklist"></table></div></div></div></div></div>`;
+  const el = $("#booklist");
+  if (!el) return;
+  const wrap = $("#booklist-wrap");
+  const prevScrollLeft = wrap ? wrap.scrollLeft : 0;
+  const openDetails = new Set();
+  if (typeof el.querySelectorAll === "function") {
+    for (const d of el.querySelectorAll("details[open]")) {
+      const k = d.getAttribute?.("data-bk-details") ?? d.dataset?.bkDetails;
+      if (k) openDetails.add(k);
+    }
+  }
   const rows = S.books.map((b) => {
     const c = b.coverage || {}, f = b.family_info || {};
     const claims = Object.entries(f.claims || {}).map(([k, v]) => `${v} (${FAM_ORIGIN[k] || k})`).join(", ");
@@ -1582,19 +1785,37 @@ function renderBooksView() {
   }).join("");
   const html = `<tr><th>Stávkovka</th><th>Stav</th><th>Rodina (arbitráž)</th><th>Prúdy · rozsah zdroja</th><th class="num">Zápasy</th><th class="num">Trhy</th><th class="num">Vyradené z./trhy</th><th></th></tr>${rows ||
     '<tr><td colspan="8" class="note">Žiadna stávkovka – pripojte server alebo export.</td></tr>'}`;
-  const el = $("#booklist");
-  if (el.innerHTML !== html) el.innerHTML = html;
+  if (el.innerHTML !== html) {
+    el.innerHTML = html;
+    if (openDetails.size && typeof el.querySelectorAll === "function") {
+      for (const d of el.querySelectorAll("details[data-bk-details]")) {
+        const k = d.getAttribute?.("data-bk-details") ?? d.dataset?.bkDetails;
+        if (k && openDetails.has(k)) d.open = true;
+      }
+    }
+    if (wrap && prevScrollLeft) wrap.scrollLeft = prevScrollLeft;
+  }
+}
+
+function syncOddsBookSelect() {
+  const sel = $("#oddsbk");
+  if (!sel) return;
+  const bk = S.route.bk;
+  const opts = (bk ? "" : "<option>–</option>")
+    + S.books.map((b) => `<option value="${esc(b.bookmaker)}"${b.bookmaker === bk ? " selected" : ""}>${esc(b.name)}</option>`).join("");
+  if (sel.innerHTML !== opts) sel.innerHTML = opts;
 }
 
 function renderOddsShell() {
   const bk = S.route.bk;
   if (S.odds.bk !== bk) S.odds = { bk, q: "", list: null, total: 0, res: null, resMissing: false };
   const opts = S.books.map((b) => `<option value="${esc(b.bookmaker)}"${b.bookmaker === bk ? " selected" : ""}>${esc(b.name)}</option>`).join("");
-  $("#app").innerHTML = `<section class="ws"><div class="ws-bar"><h1>Zjednotené kurzy</h1>
+  $("#app").innerHTML = `<section class="ws">${sourcesSubnavHtml("odds")}<div class="ws-bar"><h1>Zjednotené kurzy</h1>
       <select class="sel" id="oddsbk">${bk ? "" : "<option>–</option>"}${opts}</select>
+      ${bk ? `<span class="chip mono">${esc(bk)}</span>` : ""}
       <label class="search" style="max-width:340px">${I.search}<input id="oddsq" placeholder="Hľadať zápas, tím, súťaž, ID…" autocomplete="off"></label>
       <span class="muted" id="oddscount"></span><span class="spacer"></span>
-      <span class="note">trh vyberá najčerstejší dostupný prúd; priorita servera rozhoduje len pri rovnakom čase</span></div>
+      <span class="note">trh vyberá najčerstvejší dostupný prúd; priorita servera rozhoduje len pri rovnakom čase</span></div>
     <div class="cols odds"><aside class="col"><div class="scroll"><div id="oddslist"><div class="feed-foot">Načítavam…</div></div></div></aside>
       <section class="col"><div class="scroll"><div id="oddsres" class="detail-body"></div></div></section></div></section>`;
   $("#oddsq").value = S.odds.q;
@@ -1658,8 +1879,8 @@ function renderOddsRes() {
       <div class="meta"><span class="mono">${esc(d.bookmaker)} · ${esc(d.id)}</span>${d.header ? `<span>hlavička z <b class="mono">${esc(d.header)}</b></span>` : ""}</div></div>
     ${d.reason ? `<div class="banner bad">${I.warn}<div><b>${esc(RES_WHY[d.reason] || d.reason)}</b> – zápas sa do arbitráže nepoužije.<div class="dim">${esc(d.detail || "")}</div></div></div>` : ""}
     ${d.fixture_rejection ? `<div class="banner warn">${I.warn}<div>${esc(FIXTURE_WHY[d.fixture_rejection] || d.fixture_rejection)}</div></div>` : ""}
-    <div><div class="col-title">Prúdy so zápasom</div><table class="tbl"><tr><th>Prúd (server/inštancia/zdroj)</th><th>Dostupnosť</th><th></th><th>Potvrdené</th><th class="num">Trhy</th><th class="num">Priorita</th><th></th></tr>${carriers}</table></div>
-    ${excl ? `<div><div class="col-title">Vyradené trhy</div><table class="tbl"><tr><th>Trh</th><th>Dôvod</th><th>Kópie</th></tr>${excl}</table></div>` : ""}
+    <div><div class="col-title">Prúdy so zápasom</div><div class="an-scroll"><table class="tbl"><tr><th>Prúd (server/inštancia/zdroj)</th><th>Dostupnosť</th><th></th><th>Potvrdené</th><th class="num">Trhy</th><th class="num">Priorita</th><th></th></tr>${carriers}</table></div></div>
+    ${excl ? `<div><div class="col-title">Vyradené trhy</div><div class="an-scroll"><table class="tbl"><tr><th>Trh</th><th>Dôvod</th><th>Kópie</th></tr>${excl}</table></div></div>` : ""}
     <div><div class="col-title">Zjednotené trhy (${d.markets.length})</div><div class="grp open"><div class="grp-b" style="border:0">${markets || '<div class="mk note">žiadny trh</div>'}</div></div></div>`;
 }
 
@@ -1679,6 +1900,7 @@ function buildWorkspace(bk) {
   S.ff = c ? c.ff : { sport: "", mode: "all", group: "", onlyEv: false };
   S.diag = null; domQ = []; domFull = false;
   $("#app").innerHTML = `<section class="ws">
+    ${sourcesSubnavHtml("b")}
     <div class="ws-bar" id="wsbar"></div>
     <div class="cols" id="cols" data-pane="${S.pane}">
       <aside class="col nav">
@@ -4616,5 +4838,6 @@ setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds();
 setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
 setInterval(() => { if (S.route.view === "quality" && !document.hidden) loadQuality(); }, 60000);
 globalThis.__InspectorUI = { now, getArb: () => S.arb, oppAllocation, allocLegFor, actionLive, imEpisodeOf, pairLegs, eventSites };
+initTheme();
 globalThis.PrepPanel?.init?.();
 loadBooks();

@@ -3,21 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <title>Inšpektor kurzov</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 17l5-6 4 3 5-8 4 5' fill='none' stroke='%235b9cff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 17l5-6 4 3 5-8 4 5' fill='none' stroke='%234f9cff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#/">
+  <a class="brand" href="#/arb">
     <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 17l5-6 4 3 5-8 4 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     <span>Inšpektor kurzov</span>
   </a>
-  <nav id="tabs" class="tabs" role="tablist" aria-label="Stávkovky"></nav>
+  <nav id="tabs" class="tabs" role="tablist" aria-label="Pracovné sekcie"></nav>
   <div class="top-right">
     <button type="button" id="helper-health-badge" class="helper-badge offline" title="Pasívny stav lokálneho pomocníka, matica podpory a telemetria" aria-label="Stav lokálneho pomocníka">
       <i class="dot waiting"></i><span class="helper-badge-text">Pomocník: nedostupný</span>
+    </button>
+    <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Prepnúť svetlý a tmavý režim" aria-pressed="false" title="Prepnúť vzhľad (Tmavý / Svetlý)">
+      <svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      <span class="theme-toggle-label">Svetlý</span>
     </button>
     <span id="conn" class="conn" title="Spojenie s inšpektorom"><i></i><span>pripája sa…</span></span>
     <span id="clock" class="mono muted"></span>
