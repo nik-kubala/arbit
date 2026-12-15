@@ -297,8 +297,36 @@ def main(argv: list[str] | None = None) -> int:
     review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
     review_q = ReviewQueue(review_db, registry_path=config.MATCH_STORE_FILE)
     revalidator = ArbRevalidator(hub, review_queue=review_q)
-    from .telegram_alerts import TelegramAlerter
-    _tg = TelegramAlerter.from_env(clock=time.time, policy=revalidator.policy)   # jediný env-pôvod; bez env disabled no-op
+    from .telegram_alerts import TelegramAlerter, _roi_jump_delta_env
+    from .telegram_digest import TelegramDigestScheduler, read_bettracker_daily_status
+    from .telegram_policy import DEFAULT_TELEGRAM_CONFIG, TelegramConfigStore
+    from .telegram_routes import register_telegram_routes
+    _tg_env_defaults = dict(DEFAULT_TELEGRAM_CONFIG)
+    _tg_env_defaults["manual_review"] = (
+        os.environ.get("TELEGRAM_MANUAL_REVIEW", "").strip().lower() not in ("0", "false", "no", "off")
+    )
+    _tg_env_defaults["roi_jump_delta_pct"] = min(50.0, max(0.0, float(_roi_jump_delta_env())))
+    tg_config_store = TelegramConfigStore(
+        os.path.join(a.history_dir, "telegram_config.json"),
+        env_defaults=_tg_env_defaults,
+    )
+    _tg_bt_ref: list = [None]
+    _tg_digest_ref: list = [None]
+
+    def _tg_daily_limit_status():
+        return read_bettracker_daily_status(_tg_bt_ref[0])
+
+    def _tg_digest_status():
+        dig = _tg_digest_ref[0]
+        return dig.telemetry_snapshot() if dig is not None else None
+
+    _tg = TelegramAlerter.from_env(
+        clock=time.time,
+        policy=revalidator.policy,
+        config=tg_config_store.get(),
+        daily_limit_provider=_tg_daily_limit_status,
+        digest_status_fn=_tg_digest_status,
+    )   # jediný env-pôvod; bez env disabled no-op
     arb = ArbSearch(hub, profiles=profiles, history=arb_history, archive_writer=archive_writer, overlap_producer=None,
                     revalidator=revalidator, review_queue=review_q, registry_path=config.MATCH_STORE_FILE,
                     telegram_alerter=_tg if _tg.enabled else None)
@@ -324,6 +352,26 @@ def main(argv: list[str] | None = None) -> int:
                                                            a.host, log, arb)
     except ValueError as e:
         ap.error(str(e))
+    _tg_bt_ref[0] = bettracker
+    tg_digest = TelegramDigestScheduler(
+        sender=_tg,
+        hub=hub,
+        arb=arb,
+        state_path=os.path.join(a.history_dir, "telegram_digest_state.json"),
+        config=tg_config_store.get(),
+        bettracker_reader=bettracker,
+        backup_source=bettracker,
+        backup_dir=a.bettracker_backups,
+        clock=time.time,
+    ) if _tg.enabled else None
+    _tg_digest_ref[0] = tg_digest
+    register_telegram_routes(
+        routes,
+        tg_config_store,
+        alerter=_tg,
+        digest=tg_digest,
+        operator_origin=operator_origin,
+    )
     server = make_server(hub, arb, a.host, a.port, routes=routes,
                          operator_origin=operator_origin,
                          bettracker_enabled=bettracker_enabled)
@@ -338,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
     # `log` je už nastavený vyššie (setup BetTrackera).
     ops.start()
     hub.start()
+    if tg_digest is not None:
+        tg_digest.start()
     log.info("Prevádzkový monitoring: ops %s; ops-file %s; host-status %s; export timeout %gs",
              [f"{n}={redact_url(u)}" for n, u in pairs] or "vypnutý",
              [f"{n}={p}" for n, p in file_pairs] or "vypnutý", a.host_status or "vypnutý", a.export_timeout)
@@ -370,6 +420,11 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()            # najprv prestať prijímať príkazy (§13.1)
+        if tg_digest is not None:
+            try:
+                tg_digest.stop(wait=True, timeout=5.0)
+            except Exception as e:
+                log.error("Telegram digest sa nezastavil čisto (%s)", type(e).__name__)
         if bettracker is not None:
             try:
                 bettracker.close()       # dokončí transakcie, zastaví údržbu, uvoľní zámok
