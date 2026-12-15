@@ -216,6 +216,8 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             ".requestSubmit(",
             "dispatchEvent(",
             "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-web-security",
             "Input.dispatch",
             "Input.insertText",
             "Runtime.evaluate",
@@ -243,6 +245,8 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             self.assertNotIn(wildcard_ip, content, f"Wildcard bind found in {path}")
             self.assertNotIn("-nopw", content, f"Passwordless VNC flag found in {path}")
             self.assertNotIn("--no-sandbox", content, f"Chromium sandbox-disabling flag found in {path}")
+            self.assertNotIn("--disable-setuid-sandbox", content, f"Chromium setuid sandbox flag found in {path}")
+            self.assertNotIn("--disable-web-security", content, f"Chromium web-security disabling flag found in {path}")
 
     def test_no_secrets_or_forbidden_file_suffixes_committed(self) -> None:
         secret_patterns = (
@@ -405,6 +409,14 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
             "PREFILL_PROXY_RELAY_HOST=127.0.0.1",
         ):
             self.assertIn(lock, post_env_file, f"Lock {lock} must appear AFTER EnvironmentFile=")
+
+        # Verify writable HOME/XDG_* under /var/lib/surebet-phase-b/tmp for Chromium under ProtectSystem=strict.
+        all_envs = set(svc.get("Environment", []))
+        self.assertIn("HOME=/var/lib/surebet-phase-b/tmp", all_envs)
+        self.assertIn("XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config", all_envs)
+        self.assertIn("XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache", all_envs)
+        rw_paths = " ".join(svc.get("ReadWritePaths", []))
+        self.assertIn("/var/lib/surebet-phase-b/tmp", rw_paths)
 
         # Chromium sandbox requirements: NoNewPrivileges/PrivateTmp/ProtectSystem/ProtectHome ON,
         # MemoryDenyWriteExecute and RestrictNamespaces OMITTED (V8 JIT + Chromium userns sandbox).
@@ -690,13 +702,29 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.assertNotEqual(r5.returncode, 0)
         self.assertIn("PREFILL_PROXY_FAIL_CLOSED", r5.stderr)
 
-        # 6. Production CDP port 9223 or display :92 -> FAIL CLOSED.
-        r6 = run_probe(
-            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--cdp-port", "9223", "--dry-run-preflight"],
-            self.base_env,
-        )
-        self.assertNotEqual(r6.returncode, 0)
-        self.assertIn("CDP port", r6.stderr)
+        # 6. Production CDP ports {9222, 9223} or display :92 -> FAIL CLOSED.
+        for bad_cdp_port in ("9222", "9223"):
+            r6 = run_probe(
+                ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--cdp-port", bad_cdp_port, "--dry-run-preflight"],
+                self.base_env,
+            )
+            self.assertNotEqual(r6.returncode, 0, f"Should reject reserved CDP port {bad_cdp_port}")
+            self.assertIn("CDP port", r6.stderr)
+
+        # Occupied loopback CDP port on non-dry-run -> FAIL CLOSED (never attach to/close pre-existing listener).
+        occupied_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            occupied_srv.bind(("127.0.0.1", 0))
+            occupied_srv.listen(1)
+            occ_port = occupied_srv.getsockname()[1]
+            r_occ = run_probe(
+                ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--cdp-port", str(occ_port)],
+                self.base_env,
+            )
+            self.assertEqual(r_occ.returncode, 10, r_occ.stderr)
+            self.assertIn("occupied", r_occ.stderr.lower())
+        finally:
+            occupied_srv.close()
 
         env_disp92 = dict(self.base_env, DISPLAY=":92")
         r7 = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"], env_disp92)
@@ -834,6 +862,51 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         r_dup = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(dup_alias), "--dry-run-preflight"], self.base_env)
         self.assertNotEqual(r_dup.returncode, 0)
         self.assertIn("Duplicate", r_dup.stderr)
+
+        # 6b. Wildcard keys 'default' and '_default' -> FAIL CLOSED.
+        for bad_key in ("default", "_default"):
+            wild_cfg = self.tmp_dir / f"wild_{bad_key}.json"
+            wild_cfg.write_text(
+                json.dumps({bad_key: f"http://127.0.0.1:{self.proxy_port}"}),
+                encoding="utf-8",
+            )
+            os.chmod(wild_cfg, 0o600)
+            r_wild = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(wild_cfg), "--dry-run-preflight"], self.base_env)
+            self.assertNotEqual(r_wild.returncode, 0, f"Should reject wildcard key {bad_key!r}")
+            self.assertIn("wildcard", r_wild.stderr.lower())
+
+        # 6c. Unsupported scheme (socks5) fails closed cleanly (tools/prefill_proxy.py only supports http/https).
+        socks_cfg = self.tmp_dir / "socks5.json"
+        socks_cfg.write_text(
+            json.dumps({"FortunaSK": f"socks5://127.0.0.1:{self.proxy_port}"}),
+            encoding="utf-8",
+        )
+        os.chmod(socks_cfg, 0o600)
+        r_socks = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(socks_cfg), "--dry-run-preflight"], self.base_env)
+        self.assertNotEqual(r_socks.returncode, 0)
+
+        # 6d. Parity check: both dict (type or scheme, optional mode="proxy") and string proxy URLs pass without leaking secrets.
+        auth_url = "http://" + "ro_str_user" + ":" + self.secret_pw + f"@127.0.0.1:{self.proxy_port}"
+        mixed_cfg = self.tmp_dir / "mixed_parity.json"
+        mixed_cfg.write_text(
+            json.dumps(
+                {
+                    "FortunaSK": auth_url,
+                    "NikeSK": f"http://127.0.0.1:{self.proxy_port}",
+                    "Tipos": {"scheme": "http", "host": "127.0.0.1", "port": self.proxy_port, "username": "u_t", "password": self.secret_pw},
+                    "MonacoBetSK": {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port},
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(mixed_cfg, 0o600)
+        for bk, expect_auth in (("FortunaSK", True), ("NikeSK", False), ("Tipos", True), ("MonacoBetSK", False)):
+            r_mix = run_probe(["--bookmaker", bk, "--proxy-config", str(mixed_cfg), "--dry-run-preflight"], self.base_env)
+            self.assertEqual(r_mix.returncode, 0, f"Mixed parity config failed for {bk}: {r_mix.stderr}")
+            self.assertNotIn(self.secret_pw, r_mix.stdout + r_mix.stderr)
+            self.assertNotIn("ro_str_user", r_mix.stdout + r_mix.stderr)
+            parsed_out = json.loads(r_mix.stdout)
+            self.assertEqual(parsed_out["proxy"]["has_auth"], expect_auth)
 
         # 7. Unreachable closed 127.0.0.1 port -> FAIL CLOSED (ZERO fallback to direct!).
         closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

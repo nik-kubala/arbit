@@ -31,6 +31,10 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=DISPLAY=:99
 Environment=XAUTHORITY=/var/lib/surebet-phase-b/x11/phase-b-ro.xauth
+# Writable tmp-scoped HOME/XDG dirs so Linux Chromium writes .pki/.config/.cache cleanly under ProtectSystem=strict.
+Environment=HOME=/var/lib/surebet-phase-b/tmp
+Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
+Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
 EnvironmentFile=/etc/surebet-phase-b/readonly-pilot.env
 
 # Immutable fail-closed safety locks (placed AFTER EnvironmentFile so config cannot weaken them).

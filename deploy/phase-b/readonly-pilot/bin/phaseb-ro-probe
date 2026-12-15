@@ -688,6 +688,19 @@ def _validate_cdp_port(cdp_port_raw: str) -> int:
     return cdp_port
 
 
+def _verify_cdp_port_free(cdp_port: int) -> None:
+    """Fail closed if a pre-existing listener already occupies 127.0.0.1:<cdp_port>."""
+    try:
+        with socket.create_connection(("127.0.0.1", cdp_port), timeout=0.25):
+            pass
+    except OSError:
+        return
+    raise PreflightFailure(
+        f"CDP port 127.0.0.1:{cdp_port} is already occupied by a pre-existing listener — refusing to launch or attach.",
+        exit_code=10,
+    )
+
+
 def _validate_user_data_dir(raw_dir: str) -> str:
     if not raw_dir:
         return ""
@@ -855,6 +868,8 @@ def main(argv: list[str] | None = None) -> int:
         bookmaker = normalize_bookmaker(args.bookmaker)
         target_url = _validate_target_url(args.url or DEFAULT_BOOKMAKER_URLS[bookmaker], args.offline_fixture)
         cdp_port = _validate_cdp_port(args.cdp_port)
+        if not args.dry_run_preflight and args.backend == "cdp":
+            _verify_cdp_port_free(cdp_port)
         user_data_dir = _validate_user_data_dir(args.user_data_dir)
 
         # 3. Host MemAvailable >= 11 GiB & CPU PSI some avg10 < 25.0 checks.
