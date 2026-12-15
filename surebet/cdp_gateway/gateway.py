@@ -32,7 +32,7 @@ import threading
 import time
 import zlib
 from collections import Counter
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -518,6 +518,19 @@ def _lifecycle_report(site: str, data: Any, now: float) -> dict | None:
     return out
 
 
+@dataclass(slots=True)
+class _RefreshBudget:
+    end: float
+    phase: str = "gateway"
+
+    def remaining(self) -> float:
+        return max(0.0, self.end - time.monotonic())
+
+    def wait_inflight(self, event: threading.Event) -> bool:
+        self.phase = "inflight"
+        return event.wait(self.remaining())
+
+
 class Gateway:
     def __init__(self, sites: Iterable[str], state_dir: str | Path, clock: Callable[[], float] = time.time,
                  lock_dir: str | None = None, modules: dict[str, ModuleType] | None = None,
@@ -566,6 +579,10 @@ class Gateway:
         for host, (aux, parent) in AUX.items():
             if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
+        # Len pump môže dobehnúť po odpovedi: najviac jeden beží a jeden čaká na neskoršie ACK.
+        self._refresh_workers = ThreadPoolExecutor(1, thread_name_prefix="cdp-refresh")
+        self._pump_lock = threading.Lock()
+        self._refresh_pump: Future[None] | None = None
 
     def _new_source(self, mod: ModuleType) -> Any:
         if getattr(mod, "PERSIST_STRUCTURE", False) and self.states.get(mod.SITE)["state"] == ENABLED:
@@ -1228,8 +1245,32 @@ class Gateway:
             return True
 
 
-    def request_refresh(self, req: RefreshRequest) -> RefreshResult:
-        site_name = self.site_for_bookmaker(req.bookmaker)
+    def request_refresh(self, req: RefreshRequest, *, received_at: float | None = None) -> RefreshResult:
+        """Jeden termín vrátane čakania na zámky, koalescencie a exportu po ACK."""
+        start = time.monotonic() if received_at is None else received_at
+        budget = _RefreshBudget(start + req.deadline_ms / 1000)
+        result = self._refresh(req, budget)
+        if budget.remaining() or result.status == STATUS_TIMEOUT:
+            return replace(result, elapsed_ms=int((time.monotonic() - start) * 1000))
+        return RefreshResult(
+            request_id=req.request_id, candidate_id=req.candidate_id,
+            bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+            status=STATUS_TIMEOUT, source_state=result.source_state, error=f"{budget.phase}_deadline_exceeded",
+            deduplicated=result.deduplicated,
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+        )
+
+    def _refresh(self, req: RefreshRequest, budget: _RefreshBudget) -> RefreshResult:
+        if not self._lock.acquire(timeout=budget.remaining()):
+            return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+                                 STATUS_TIMEOUT, source_state="UNKNOWN", error="gateway_deadline_exceeded")
+        try:
+            site_name = self.site_for_bookmaker(req.bookmaker)
+        finally:
+            self._lock.release()
+        if not budget.remaining():
+            return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+                                 STATUS_TIMEOUT, source_state="UNKNOWN", error="gateway_deadline_exceeded")
         if site_name is None:
             return RefreshResult(
                 request_id=req.request_id, candidate_id=req.candidate_id,
@@ -1254,25 +1295,32 @@ class Gateway:
             return "HEALTHY", True
 
         def _perform(r_req: RefreshRequest):
-            started_at = self._clock()          # čas dispatchu; dôkaz potvrdenia musí byť z capture až po ňom
-            rec = {
-                "site": site_name,
-                "req": r_req,
-                "generation": self.states.generation(site_name),
-                "deadline_at": started_at + (r_req.deadline_ms / 1000.0),
-                "done": False,
-                "status": STATUS_TIMEOUT,
-                "error": "deadline_exceeded",
-            }
-            with self._verify_cond:
+            budget.phase = "gateway"
+            if not self._verify_cond.acquire(timeout=budget.remaining()):
+                return None
+            try:
+                generation = self.states.generation(site_name)
+                started_at = self._clock()     # dôkaz až od dispatchu, nie od začiatku čakania na zámok
+                remaining = budget.remaining()
+                if not remaining:
+                    return None
+                budget.phase = "verify"
+                rec = {
+                    "site": site_name,
+                    "req": r_req,
+                    "generation": generation,
+                    "deadline_at": started_at + remaining,
+                    "done": False,
+                    "status": STATUS_TIMEOUT,
+                    "error": "deadline_exceeded",
+                }
                 self._pending_verifies[r_req.request_id] = rec
-                end = time.monotonic() + (r_req.deadline_ms / 1000.0)
                 disabled_wakes = 0
                 while not rec["done"]:
-                    rem = end - time.monotonic()
+                    rem = budget.remaining()
                     if rem <= 0:
                         self._pending_verifies.pop(r_req.request_id, None)
-                        return STATUS_TIMEOUT, _current(), "verify_deadline_exceeded"
+                        return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
                     self._verify_cond.wait(timeout=min(0.2, rem))
                     if rec["done"]:
                         break
@@ -1290,7 +1338,20 @@ class Gateway:
                             return STATUS_ERROR, None, "site_disabled_during_verify"
                     else:
                         disabled_wakes = 0
-            self.pump()
+            finally:
+                self._verify_cond.release()
+            if rec["status"] == STATUS_TIMEOUT:
+                return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
+            budget.phase = "pump"
+            with self._pump_lock:
+                pump = self._refresh_pump
+                # Rozbehnutý pump už mohol prejsť tento zdroj pred prijatím uploadu.
+                if pump is None or pump.running() or pump.done():
+                    pump = self._refresh_pump = self._refresh_workers.submit(self.pump)
+            done, _ = wait([pump], timeout=budget.remaining())
+            if not done or not budget.remaining():
+                return STATUS_TIMEOUT, None, "pump_deadline_exceeded"
+            pump.result()
             fx = _current()
             if rec["status"] != STATUS_REFRESHED:
                 return rec["status"], fx, rec["error"]
@@ -1309,10 +1370,15 @@ class Gateway:
                 return (STATUS_NOT_FOUND if missing else STATUS_ERROR), None, bad
             return STATUS_REFRESHED, fx, None
 
-
-        return self._refresh_coordinator.execute(
-            req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
-        )
+        while True:
+            result = self._refresh_coordinator.execute(
+                req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
+                wait_inflight=budget.wait_inflight,
+            )
+            # Vlastníkovi vypršal čas pred odoslaním lístka. Pre čakateľa ešte neprebehol žiaden zber.
+            if not (result.deduplicated and result.status == STATUS_TIMEOUT
+                    and result.error == "gateway_deadline_exceeded" and budget.remaining()):
+                return result
 
     def _build_plan(self, now: float, peers: dict[str, list]) -> dict[str, Any]:
         """Pod zámkom brány: aj zdroje bez vlastného zámku musia byť serializované s accept/collect."""
@@ -1469,6 +1535,9 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
 
         def _send(self, code: int, data: Any) -> None:
             body = json.dumps(data, ensure_ascii=False, default=str).encode()
+            self._write_response(code, body)
+
+        def _write_response(self, code: int, body: bytes) -> None:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1505,6 +1574,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             wire.respond_http(self, gw.store, url.path, q)
 
         def do_POST(self):
+            received_at = time.monotonic()
             path = urlparse(self.path).path
             if path in (wire.PREFIX + "boost", wire.PREFIX + "refresh"):
                 if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
@@ -1531,8 +1601,15 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     req = RefreshRequest.from_json(body)
                 except ValueError:
                     return self._send(400, {"error": "bad_request"})
-                res = gw.request_refresh(req)
-                return self._send(200, res.to_json())
+                res = gw.request_refresh(req, received_at=received_at)
+                payload = json.dumps(res.to_json(), ensure_ascii=False, default=str).encode()
+                try:
+                    return self._write_response(200, payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    log.warning("refresh_client_disconnected port=%d status=%s elapsed_ms=%d",
+                                self.client_address[1], res.status, res.elapsed_ms)
+                    return
             if path in ("/api/ingest-nike-generation", "/api/ingest-stake-generation"):
                 stake = path == "/api/ingest-stake-generation"
                 if not self._collector():

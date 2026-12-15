@@ -858,6 +858,182 @@ def _refresh_req(fid: str, markets=("1x2",), selections=("1",), **kw):
                           selection_ids=tuple(selections), deadline_ms=kw.pop("deadline_ms", 2000), **kw)
 
 
+def test_refresh_budget_includes_routing_and_keeps_dispatch_floor() -> None:
+    """Čakanie na smerovanie ukrojí z termínu, ale potvrdenie musí byť až po dispatchi."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            req = _refresh_req("late", deadline_ms=1500, force_fresh=True)
+            received = clock.t
+            results = []
+            with gw._lock:
+                th = threading.Thread(target=lambda: results.append(gw.request_refresh(req)), daemon=True)
+                th.start()
+                time.sleep(0.25)
+                clock.t += 0.25
+            row, = _collector_cycle(gw, "late")
+            data = {"id": "late", "capture_at": received + 0.1}
+            assert gw.ingest([_item("late", at=clock.t, data=data)])["accepted"] == 1
+            assert gw.submit_verify_result(row["request_id"], ok_flag=True)
+            th.join(2)
+            assert results[0].error == "verify_proof_not_fresh", results
+            assert row["deadline_at"] <= received + 1.6, row
+            assert results[0].elapsed_ms >= 150
+        finally:
+            locks.release_all()
+
+
+def test_refresh_timeout_does_not_cancel_accepted_capture() -> None:
+    """Aj keď pump čaká za uploadom, volajúci dostane timeout bez dôkazu a dávka sa nestratí."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            req = _refresh_req("slow", deadline_ms=400, candidate_id="c", force_fresh=True)
+            results = []
+            th = threading.Thread(target=lambda: results.append(gw.request_refresh(req)), daemon=True)
+            th.start()
+            row, = _collector_cycle(gw, "slow")
+            clock.t += 0.1
+            assert gw.ingest([_item("slow", at=clock.t, data={"id": "slow"})])["accepted"] == 1
+            with gw._data_gate:
+                assert gw.submit_verify_result(row["request_id"], ok_flag=True)
+                th.join(0.85)
+                assert results, "odpoveď ostala za zámkom aj po termíne"
+                res, = results
+                assert res.status == "timeout" and not res.markets and not res.ok, res
+                assert res.request_id == req.request_id and res.candidate_id == "c"
+                assert res.error == "pump_deadline_exceeded" and res.elapsed_ms >= 400, res
+            end = time.monotonic() + 2.0
+            while not (stored := gw.store.fixture("FakeBook", "prematch", "slow", clock.t)):
+                assert time.monotonic() < end, "prijatá dávka nedobehla"
+                time.sleep(0.01)
+            assert stored[0].confirmed_at == clock.t
+        finally:
+            locks.release_all()
+
+
+def test_refresh_short_joiner_keeps_owner_and_timing() -> None:
+    """Čakateľ má svoj termín a nie je druhý zber ani pri vypršaní termínu."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            owner = _refresh_req("shared", force_fresh=True)
+            joiner = _refresh_req("shared", force_fresh=True, deadline_ms=150)
+            results = []
+            th = threading.Thread(target=lambda: results.append(gw.request_refresh(owner)), daemon=True)
+            th.start()
+            row, = _collector_cycle(gw, "shared")
+            res = gw.request_refresh(joiner)
+            assert _collector_cycle(gw, "shared") == [row]
+            clock.t += 0.2
+            assert gw.ingest([_item("shared", at=clock.t, data={"id": "shared"})])["accepted"] == 1
+            assert gw.submit_verify_result(owner.request_id, ok_flag=True)
+            th.join(2)
+            assert results[0].ok and results[0].request_id == owner.request_id
+            assert res.status == "timeout" and res.deduplicated and res.request_id == joiner.request_id, res
+            assert res.error == "inflight_deadline_exceeded" and not res.markets
+        finally:
+            locks.release_all()
+
+
+def test_refresh_expiry_before_dispatch_does_not_spend_cooldown() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        try:
+            results = []
+            with gw._verify_cond:
+                req = _refresh_req("busy", deadline_ms=150)
+                th = threading.Thread(target=lambda: results.append(gw.request_refresh(req)), daemon=True)
+                th.start()
+                th.join(0.7)
+                expired, = results
+                assert expired.status == "timeout" and not expired.markets
+                assert expired.error == "gateway_deadline_exceeded"
+
+            def finish(rid):
+                clock.t += 0.1
+                assert gw.ingest([_item("busy", at=clock.t, data={"id": "busy"})])["accepted"] == 1
+                assert gw.submit_verify_result(rid, ok_flag=True)
+
+            result = _complete_verify(gw, _refresh_req("busy"), finish)
+            assert result.ok and result.matched_requested_selections, result
+        finally:
+            locks.release_all()
+
+
+def test_slow_verifies_leave_fresh_and_other_book_available() -> None:
+    """Čakajúce lístky jedného zdroja neblokujú čerstvú cenu ani iného zberača."""
+    from dataclasses import replace
+
+    clock = _Clock()
+    other = BookmakerInfo("other", "Other", "Other", "https://other.example/", True, False)
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["fakebook", "other"], tmp, clock=clock, lock_dir="", modules={
+            "fakebook": _verify_module(), "other": _verify_module("other", ("other.example",), other)})
+        threads = []
+        try:
+            assert gw.ingest([_item("ready", at=clock.t, data={"id": "ready"})])["accepted"] == 1
+            gw.pump()
+            for i in range(10):
+                req = _refresh_req(f"slow{i}", force_fresh=True, deadline_ms=3000)
+                th = threading.Thread(target=gw.request_refresh, args=(req,), daemon=True)
+                th.start()
+                threads.append(th)
+            end = time.monotonic() + 1
+            while len(gw._pending_verifies) < len(threads):
+                assert time.monotonic() < end
+                time.sleep(0.005)
+            cached = gw.request_refresh(_refresh_req("ready", deadline_ms=300))
+            second = replace(_refresh_req("another", deadline_ms=300), bookmaker="Other")
+            answer = _complete_verify(gw, second, lambda rid: gw.submit_verify_result(
+                rid, ok_flag=False, error="other_replied"))
+            assert (cached.status, answer.error) == ("fresh_enough", "other_replied"), (cached, answer)
+        finally:
+            for rid in list(gw._pending_verifies):
+                gw.submit_verify_result(rid, ok_flag=False)
+            for th in threads:
+                th.join(1)
+            locks.release_all()
+
+
+def test_joiner_after_undispatched_refresh_can_still_verify() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _vgw(tmp, clock)
+        results = {}
+
+        def run(req):
+            results[req.request_id] = gw.request_refresh(req)
+
+        try:
+            first = _refresh_req("waiting", deadline_ms=350)
+            second = _refresh_req("waiting", deadline_ms=1800)
+            with gw._verify_cond:
+                a = threading.Thread(target=run, args=(first,), daemon=True)
+                a.start()
+                end = time.monotonic() + 0.25
+                while not gw._refresh_coordinator._inflight:
+                    assert time.monotonic() < end
+                    time.sleep(0.005)
+                b = threading.Thread(target=run, args=(second,), daemon=True)
+                b.start()
+                a.join(0.8)
+                assert results[first.request_id].error == "gateway_deadline_exceeded"
+            rows = _collector_cycle(gw, "waiting", timeout=0.6)
+            assert [r["request_id"] for r in rows] == [second.request_id], results
+            clock.t += 0.1
+            assert gw.ingest([_item("waiting", at=clock.t, data={"id": "waiting"})])["accepted"] == 1
+            assert gw.submit_verify_result(second.request_id, ok_flag=True)
+            b.join(1.0)
+            assert results[second.request_id].ok
+        finally:
+            locks.release_all()
+
+
 def test_verify_end_to_end_store_proof() -> None:
     """request_refresh → pending → upload → store → dôkaz: refreshed len pri presnom a čerstvom potvrdení;
     chýbajúci trh/výber, cena-lookalike v inom trhu ani stale capture nikdy nepotvrdia."""
@@ -2534,6 +2710,12 @@ def run() -> None:
     test_bad_urls_do_not_break_upload()
     test_http()
     test_http_limits_and_denial_persistence()
+    test_refresh_budget_includes_routing_and_keeps_dispatch_floor()
+    test_refresh_timeout_does_not_cancel_accepted_capture()
+    test_refresh_short_joiner_keeps_owner_and_timing()
+    test_refresh_expiry_before_dispatch_does_not_spend_cooldown()
+    test_slow_verifies_leave_fresh_and_other_book_available()
+    test_joiner_after_undispatched_refresh_can_still_verify()
     test_verify_end_to_end_store_proof()
     test_verify_result_after_reenable_denied()
     test_pending_verify_never_delivered_to_disabled_site()

@@ -345,11 +345,13 @@ class RefreshCoordinator:
     def execute(self, req: RefreshRequest, *,
                 get_current: Callable[[], Fixture | None],
                 get_source_state: Callable[[], tuple[str, bool]],
-                perform_refresh: Callable[[RefreshRequest], tuple[str, Fixture | None, str | None]]) -> RefreshResult:
+                perform_refresh: Callable[[RefreshRequest], tuple[str, Fixture | None, str | None] | None],
+                wait_inflight: Callable[[threading.Event], bool] | None = None) -> RefreshResult:
         """Vykoná revalidáciu so zárukami C4.
 
         `get_source_state()` -> `(canonical_state, available_for_refresh)`.
-        `perform_refresh(req)` -> `(status, updated_fixture, error)`.
+        `perform_refresh(req)` -> `(status, updated_fixture, error)` alebo `None` pri vypršaní pred dispatchom.
+        `wait_inflight(event)` čaká iba do vlastného termínu volajúceho, nie do termínu vlastníka.
         """
         t0 = self._clock()
         source_state, available = get_source_state()
@@ -384,10 +386,6 @@ class RefreshCoordinator:
         key = (req.bookmaker, req.fixture_id)
         proof_key = (key, tuple(sorted(req.market_ids)), tuple(sorted(req.selection_ids)),
                      req.requires_new_source_confirmation, req.max_confirmed_age_sec)
-        # A forced Tipos request must reach the adapter: only the paid-turn queue
-        # knows whether a shared Ext request is still waiting or already sent.
-        if req.bookmaker == "Tipos" and req.requires_new_source_confirmation:
-            proof_key += (object(),)
         wait_pair: tuple[threading.Event, list[RefreshResult | None]] | None = None
         is_owner = False
         with self._lock:
@@ -414,7 +412,7 @@ class RefreshCoordinator:
 
         if not is_owner:
             ev, box = wait_pair
-            done = ev.wait(timeout=req.deadline_ms / 1000.0)
+            done = wait_inflight(ev) if wait_inflight else ev.wait(timeout=req.deadline_ms / 1000.0)
             elapsed = int((self._clock() - t0) * 1000)
             if not done or box[0] is None:
                 return RefreshResult(
@@ -437,8 +435,14 @@ class RefreshCoordinator:
             )
 
         ev, box = wait_pair
+        dispatched = True
         try:
-            status, updated_fx, err = perform_refresh(req)
+            outcome = perform_refresh(req)
+            if outcome is None:
+                dispatched = False
+                status, updated_fx, err = STATUS_TIMEOUT, None, "gateway_deadline_exceeded"
+            else:
+                status, updated_fx, err = outcome
             m_map, ok_m, ok_s = extract_market_confirmations(
                 updated_fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
             if status == STATUS_REFRESHED and (not ok_m or not ok_s):
@@ -465,6 +469,7 @@ class RefreshCoordinator:
             with self._lock:
                 box[0] = result
                 self._inflight.pop(proof_key, None)
-                self._last_done[key] = self._clock()
+                if dispatched:
+                    self._last_done[key] = self._clock()
                 ev.set()
         return result

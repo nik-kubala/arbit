@@ -367,8 +367,11 @@ Ohraničená žiadosť o potvrdenie kurzov pred publikáciou (`surebet/ingestion
 ```
 
 #### 3c. Gateway → JS Automat mostík (`/api/ingest-verify` + `/api/ingest-verify-result`) `[IMPLEMENTOVANÉ VO VLNE 0]`
-- `GET /api/ingest-verify` (`surebet/cdp_gateway/gateway.py`) vracia čakajúce revalidačné požiadavky pre povolené stránky vrátane `request_id`, `fixture_id`, `market_ids`, `selection_ids`, `force_fresh`, `anomaly_reasons`, `deadline_at` (max 5 na stránku).
-- `POST /api/ingest-verify-result` prijíma dokončenie z JS polleru (`tools/bet365-cdp/plan.mjs` `createVerifyPoller()`) a okamžite budí čakajúci `threading.Event` v `Gateway.request_refresh()`.
+- `GET /api/ingest-verify` (`surebet/cdp_gateway/gateway.py`) vracia najviac 5 lístkov na povolenú stránku. Obsahujú `request_id`, `fixture_id`, `market_ids`, `selection_ids`, `force_fresh`, `deadline_at` a pri Niké aj `generation`.
+- `POST /api/ingest-verify-result` prijíma výsledok z `createVerifyPoller()` a budí čakajúcu bránu. Kladný ACK sám osebe nie je dôkaz: stále sa vyžaduje správna generácia a presný trh a výber z pozorovania od odoslania lístka.
+- V CDP Gateway plynie `deadline_ms` od vstupu do obsluhy POST. Čakanie na zámky, rovnakú rozbehnutú požiadavku aj prenos do OddsStore sa počíta do `elapsed_ms`. Čas čakania sa nepripočíta k `deadline_at`. Ak prvý volajúci nestihol odoslať lístok, čakateľ s vlastným zvyšným rozpočtom môže overenie prevziať.
+- Pri vypršaní termínu vracia brána HTTP 200 so `status=timeout` bez potvrdených trhov. Pole `error` rozlišuje `gateway_deadline_exceeded` (pred odoslaním), `inflight_deadline_exceeded` (čakanie na rovnaký dôkaz), `verify_deadline_exceeded` (čakanie na zberač) a `pump_deadline_exceeded` (spracovanie po ACK). Vypršanie pred odoslaním nespustí cooldown. Prijaté dáta sa spracujú aj po odpovedi, ale spätne ju nemenia. Zastavenie celého procesu napríklad pri GC môže oneskoriť aj odoslanie timeoutu.
+- Ak sa klient odpojí pri zápise hotovej odpovede POST refresh (`BrokenPipeError`, `ConnectionResetError`), brána zapíše `refresh_client_disconnected` s portom klienta, stavom revalidácie a `elapsed_ms`. Stav popisuje výsledok práce, nie doručenie odpovede. Odpojenie nespúšťa ďalšie overenie.
 
 ### 4. Sémantika polí a tok revalidácie
 ```text
