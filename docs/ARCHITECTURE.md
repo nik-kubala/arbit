@@ -299,9 +299,9 @@ sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostáva
 
 ## R16 · Ručná príprava tiketu
 
-Scanner aj Inspector čítajú `total_stake` z toho istého `SUREBET_OWNER_STAKE_FILE`. Vlastník v Inspectore uloží cez `POST /api/arb/start` vklad a celé `execution` naraz. Zmena samotného vkladu zachová pravidlá. Počiatočné nastavenie: 25 € spolu, 15 € na nohu, 4 operácie denne, 08:00–22:00 Europe/Bratislava, bez denného stropu v EUR a odstupu (0), iba dve nohy. Vypnutie filtra ukáže aj trojice. Reštart nie je reset.
+Scanner aj Inspector čítajú `total_stake` z toho istého `SUREBET_OWNER_STAKE_FILE`. Vlastník v Inspectore uloží cez `POST /api/arb/start` vklad a celé `execution` naraz. Zmena samotného vkladu zachová pravidlá. Počiatočné nastavenie: 25 € spolu, 15 € na nohu, 4 prijaté tikety denne, 08:00–22:00 Europe/Bratislava, bez denného stropu v EUR a odstupu (0), iba dve nohy. Vypnutie filtra ukáže aj trojice. Reštart nie je reset.
 
-V BetTrackeri sa jedna prijatá operácia počíta raz, obrat podľa prijatých vkladov, nie rezervácií. Čas posledného prijatia sa nepreruší polnocou. Na tom istom zápase sa porovnáva smer na tej istej stávkovke. Opačný smer blokuje prípravu, neporovnateľný vyžaduje kontrolu. Bez sprístupnenej účtovnej knihy nemožno overiť osobné čerpanie ani vystavenie. `--bettracker-backups` zostáva podmienkou ostrého zápisu.
+V BetTrackeri sa každý prijatý tiket počíta raz. Dvojica potrebuje dve voľné miesta. Denný, obrat podľa prijatých vkladov, nie rezervácií. Čas posledného prijatia sa nepreruší polnocou. Na tom istom zápase sa porovnáva smer na tej istej stávkovke. Opačný smer blokuje prípravu, neporovnateľný vyžaduje kontrolu. Bez sprístupnenej účtovnej knihy nemožno overiť osobné čerpanie ani vystavenie. `--bettracker-backups` zostáva podmienkou ostrého zápisu.
 
 Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie podľa `static/assisted.js` vyjadruje podmienky storna, nie záruku. `static/execution.js` je spoločná kalkulačka pre Inspector a lokálny HUD. Strop 4,13 € dovolí navrhnúť najviac 4 celé eurá. Už prijatú sumu nemení. Pri zmene kurzu skontroluj oba scenáre vrátane najhoršieho výsledku. Záporný alebo nulový výsledok nie je surebet. Podanie, overenie prijatia a prípadné storno robí človek.
 

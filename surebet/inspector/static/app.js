@@ -2805,7 +2805,7 @@ function renderArbBody() {
   if (!a || !el) return;
   const form = $('#plan-rules');
   if (form && a.execution && !form.childElementCount) {
-    const labels = {leg_limit:'Max. na nohu €',daily_cap:'Denne €',daily_limit:'Denne príležitostí',spacing:'Odstup (min)',start:'Od',end:'Do'};
+    const labels = {leg_limit:'Max. na nohu €',daily_cap:'Denne €',daily_limit:'Denne tiketov',spacing:'Odstup (min)',start:'Od',end:'Do'};
     form.innerHTML = Object.entries(labels).map(([k,label]) => `<label class="field">${label}<input required name="${k}" value="${esc(a.execution[k])}" type="${['start','end'].includes(k)?'time':'number'}" min="${k==='daily_limit'?1:0}" step="${['daily_cap','leg_limit'].includes(k)?0.01:1}"></label>`).join('') +
       `<label><input name="two_only" type="checkbox" ${a.execution.two_only?'checked':''}> Iba dve nohy</label><button class="btn primary">Uložiť aj vklad a spustiť hľadanie</button>`;
     $('#rules-panel').hidden = false;

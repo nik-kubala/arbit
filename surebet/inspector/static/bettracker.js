@@ -708,7 +708,7 @@ const POLICY_TEXT = {
   policy_stake_unknown: "Vklad nemožno overiť v eurách.",
   same_direction_disjoint_books: "Rovnaký zápas v inej kancelárii — over súbeh smerov.",
   policy_hours: "Mimo povolených hodín (okno start–end).",
-  policy_daily_limit: "Denný limit asistovaných operácií je vyčerpaný.",
+  policy_daily_limit: "Pre všetky nohy nezostáva dosť tiketov v dennom limite.",
   policy_daily_cap: "Prekročený denný obrat.",
   policy_spacing: "Príliš skoro po poslednej asistovanej operácii (odstup).",
   same_direction_opposite: "Blokované: opačný smer na tej istej udalosti.",
@@ -773,7 +773,7 @@ function dailyHtml() {
   return `<section class="card daily-card" aria-labelledby="daily-h"><h2 id="daily-h">Dnes — ${esc(d.date || "")}</h2>
     <p class="hint">Deň ${esc(d.timezone || TZ)} · platné do ${until} · k seq ${esc(d.as_of_seq ?? "—")} · denná záloha ${d.backup_verified ? "overená" : "chýba/neoverená"}${d.stopped ? " · <span class=\"warn\">STOP</span>" : ""}</p>
     ${eurLine}<p>Očakávané ROI podľa najhoršieho výsledku schválených EUR plánov: ${d.expected_roi_pct == null ? '—' : esc(d.expected_roi_pct)+' %'} (n=${esc(d.expected_n ?? 0)}). Realizované ROI je z vyúčtovaných vkladov.</p>
-    <p>Asistované operácie ${esc(placed)}${pv.exceeded ? ' · <span class="tag bad">vyčerpané</span>' : ""} · denný strop ${esc(cap)} · vklad ${stakeVal == null ? "—" : esc(eurFmt(stakeVal))} · na nohu ${pol.leg_limit ? esc(eurFmt(pol.leg_limit)) : "bez limitu"} · len dvojnohé ${pol.two_only ? "áno" : "nie"} · hodiny ${esc(pol.start || "—")}–${esc(pol.end || "—")}</p>
+    <p>Prijaté tikety ${esc(placed)}${pv.exceeded ? ' · <span class="tag bad">vyčerpané</span>' : ""} · denný strop ${esc(cap)} · vklad ${stakeVal == null ? "—" : esc(eurFmt(stakeVal))} · na nohu ${pol.leg_limit ? esc(eurFmt(pol.leg_limit)) : "bez limitu"} · len dvojnohé ${pol.two_only ? "áno" : "nie"} · hodiny ${esc(pol.start || "—")}–${esc(pol.end || "—")}</p>
     ${unknown}
     ${rows ? `<table class="tbl"><tr><th>Mena</th><th class="num">P/L</th><th class="num">ROI</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Priem. vklad</th><th class="num">Prijaté</th><th class="num">Zamietnuté</th><th class="num">Storná</th><th class="num">Neznáme</th><th class="num">Otvorené</th><th class="num">Otvorená expozícia</th></tr>${rows}</table>` : ""}
     <p class="hint">Limity meníš v Classicu (Arbitráž → vklad / serverové nastavenia), nie tu. Položky v tabuľke sú za zvolený deň; otvorená expozícia je aktuálny stav.</p>

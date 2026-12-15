@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from ...execution_policy import policy as _policy_record
-from .bettracker_reports import TZ, boundaries, _local_date, _pin_seq, _active_events, _verdict, report
+from .bettracker_reports import TZ, boundaries, _local_date, _pin_seq, _active_events, _verdict, report, verdict_metrics
 from .bettracker_store import BetError
 
 
@@ -70,28 +70,26 @@ def _minor_to_cents(minor, scale):
 
 
 def _placed_and_turnover(db, now, exclude_op=0, *, ledger=None):
-    """Distinct accepted ops dnes, EUR centy turnover dnes, posledné prijatie aj cez polnoc.
+    """Prijaté tikety dnes, EUR centy obratu dnes, posledné prijatie aj cez polnoc.
     Turnover = entries.turnover s effective dnes len na EUR účtoch (mena sa nikdy nemieša:
     ne-EUR účty policy strop nikdy neovplyvnia). Holds/rezervácie sa do turnover nikdy
     nepridávajú a moja op je vylúčená celá — žiadne dvojité započítanie vlastných rezervácií."""
     day_s, day_e = boundaries(now, "day")
     events, by_seq = ledger or _active_events(db, _pin_seq(db, {}, now))
     eur_scale = {r[0]: r[1] for r in db.execute("SELECT id, scale FROM accounts WHERE currency='EUR'")}
-    ops, cents, last = set(), 0, None
+    cents, last = 0, None
+    if exclude_op:
+        events = [ev for ev in events if ev.get("op") != exclude_op]
     for ev in events:
-        if (ev.get("op") or "") == (exclude_op or ""):
-            continue
         accepted = _verdict(ev["kind"], ev["data"]) == "accepted"
         if accepted:
             last = ev["effective_us"] if last is None else max(last, ev["effective_us"])
         if not (day_s <= ev["effective_us"] < day_e):
             continue
-        if accepted and ev.get("op"):
-            ops.add(ev["op"])
         for en in by_seq.get(ev["seq"], []):
             if en["account"] in eur_scale and en["turnover"]:
                 cents += _minor_to_cents(en["turnover"], eur_scale[en["account"]])
-    return len(ops), cents, last
+    return verdict_metrics(events, day_s, day_e)["accepted"], cents, last
 
 
 def direction(semantics, outcome=None):
@@ -203,8 +201,8 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None):
     placed, turnover_cents, last_any = _placed_and_turnover(db, now, exclude_op or 0)
     daily_limit = p.get("daily_limit")
     if isinstance(daily_limit, int) and not isinstance(daily_limit, bool) and daily_limit > 0 \
-            and placed >= daily_limit:
-        blocks.append(dict(field="policy_daily_limit", required=daily_limit, remaining=placed))
+            and placed + len(legs) > daily_limit:
+        blocks.append(dict(field="policy_daily_limit", required=len(legs), remaining=max(0, daily_limit - placed)))
     spacing = p.get("spacing")
     if isinstance(spacing, int) and not isinstance(spacing, bool) and spacing > 0:
         if last_any is not None and now - last_any < spacing * 60 * 1_000_000:
@@ -373,7 +371,7 @@ def daily_summary(db, filters=None, now=None):
                        "uncertain_count": t.get("unknown_count", 0),
                        "pnl_minor": t.get("pnl", 0), "turnover_minor": t.get("turnover", 0),
                        "settled_cost_minor": t.get("settled_cost", 0), "roi_pct": t.get("roi")})
-    # placed vs limit: distinct accepted ops + EUR turnover (via _placed_and_turnover cez pin reportu)
+    # Rovnaké verdikty a pin ako v dennom reporte.
     placed, turnover_cents, _ = _placed_and_turnover(db, now, ledger=(events, by_seq))
     p = _load_policy() or {}
     daily_limit = p.get("daily_limit") if isinstance(p.get("daily_limit"), int) and not isinstance(p.get("daily_limit"), bool) else None

@@ -203,6 +203,16 @@ def test_hours_overnight_and_two_only():
 def test_daily_limit_turnover_spacing_midnight():
     fx, t0 = seeded()  # accept dnes 09:00 EUR turnover 25.00
     row = {"legs": [LEG(), LEG("nike", "away")]}
+    fx.op_ticket('op2', 't2')
+    fx.db.execute("UPDATE tickets SET op='op1',ordinal=1 WHERE id='t2'")
+    fx.event('accept', t0, ticket='t2', op='op1', data={'accepted_minor': 1000})
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.dict(os.environ, owner_policy(tmp, daily_limit=4)):
+            assert P.daily_summary(fx.db, {}, t0+100)['placed_vs_limit']['count'] == 2
+            assert not P.policy_check(fx.db, row, t0+100, stakes_cents=[1000, 1000])[0]
+        with patch.dict(os.environ, owner_policy(tmp, daily_limit=3)):
+            blocks, _ = P.policy_check(fx.db, row, t0+100, stakes_cents=[1000, 1000])
+            assert any(b['field'] == 'policy_daily_limit' for b in blocks), blocks
     # daily_limit=1 už splnený (denné okno 08-22, t0 je 09:00 vnútri)
     with tempfile.TemporaryDirectory() as tmp:
         env = owner_policy(tmp, daily_limit=1, daily_cap=0, spacing=0, two_only=True)
