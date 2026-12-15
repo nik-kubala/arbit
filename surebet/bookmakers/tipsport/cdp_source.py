@@ -374,11 +374,17 @@ def _start_ts(meta: Mapping[str, Any]) -> float | None:
         return None
 
 
-def _content(fx: Fixture) -> Fixture:
-    """Porovnávaný obsah zápasu bez časov potvrdenia (tie idú cez `market_confirmed`); trh bez vlastného
-    času (dedí čas zápasu) sa od trhu s vlastným časom stále líši."""
-    return replace(fx, confirmed_at=0.0, markets=tuple(
-        m if m.confirmed_at is None else replace(m, confirmed_at=0.0) for m in fx.markets))
+def _same_content(old: Fixture, new: Fixture) -> bool:
+    """Časy potvrdenia idú zvlášť. Nealokuj dve kópie každého nezmeneného trhu."""
+    if len(old.markets) != len(new.markets) or replace(
+            old, confirmed_at=new.confirmed_at, markets=new.markets) != new:
+        return False
+    for a, b in zip(old.markets, new.markets):
+        if a is b or a == b:
+            continue
+        if a.confirmed_at is None or b.confirmed_at is None or replace(a, confirmed_at=b.confirmed_at) != b:
+            return False
+    return True
 
 
 def _phase(meta: Mapping[str, Any], now: float) -> tuple[str, str]:
@@ -580,6 +586,18 @@ class CaptureSource:
         event = state["events"].setdefault(ev["event_id"], {"view_opps": set(), "extra_opps": set()})
         event["view_opps"].add(opp_id)
         detail = state["detail"]
+        # Od posledného úplného mapovania vrátane kompaktných potvrdení (_patch nemení extra).
+        # Zmena mien/kódov môže zmeniť aj roly INÉHO trhu cez mapping.fixture(known).
+        touched = state.get("touched")
+        if touched is not None:
+            if (old is None or old_id is None or channel == _CH_DETAIL
+                    or any((old_id[k] or old[k]) != (state["identity"][opp_id][k] or ev[k])
+                           for k in ("label", "name"))
+                    or (not (detail and ev["event_id"] in detail["structure"])
+                        and (old["channel"], old["view"]) != (channel, view))):
+                state["touched"] = None
+            else:
+                touched.add(ev["event_id"])
         if (old is not None and (old["channel"], old["view"]) != (ev["channel"], ev["view"])
                 and not (detail and ev["event_id"] in detail["structure"])):
             state["content"] = True     # trh len z pohľadov berie názov a transport z najnovšej bunky
@@ -659,11 +677,12 @@ class CaptureSource:
                          key: float, complete: bool) -> None:
         """Učenie manifestu z čerstvo dosvedčeného detailu – len scheduling, nikdy emisia.
 
-        Splnenosť sa číta z dočasného exportu toho istého stavu cez zdieľaný `bridge_rows` –
-        žiadna druhá klasifikácia. Export sa zahodí; oficiálny token/prestavba sa nemení."""
+        Splnenosť sa číta z dočasného exportu toho istého stavu cez zdieľaný `bridge_rows`.
+        Trhy možno znova použiť do najbližšej prestavby; token ani čas emisie sa tu nemení."""
         if not fresh_opps and not complete:
             return
-        probe = self._export_fixture(eid, state)
+        opps = []
+        probe = self._export_fixture(eid, state, opps)
         if probe is None:
             return
         rows_by_event: dict[int, bool] = {}
@@ -680,10 +699,14 @@ class CaptureSource:
                     continue
         self._manifest.learn(eid, meta, state["detail"]["structure"], fresh_opps,
                              rows_by_event, key, complete)
+        state["probe"] = (probe, opps)
+        state["touched"] = set()
 
     def _replace_structure(self, state: dict, structure: dict, *, started: float | None, captured: float,
                            complete: bool, reason: str | None) -> None:
         """Detail nahrádza štruktúru vo svojom rozsahu; nič nemaže mimo neho a nie bez dôkazu úplnosti."""
+        state["touched"] = None
+        state.pop("probe", None)
         key = started if started is not None else captured
         if not complete and state["detail"]:
             previous = state["detail"]["structure"]
@@ -845,13 +868,14 @@ class CaptureSource:
                "selections": raw_cells, "source": {"endpoint": newest["channel"]}}
         return raw, {ev["opp_id"]: ev for ev in cells}
 
-    def _export_fixture(self, eid: str, state: dict, opps: list | None = None) -> Fixture | None:
-        """Celý zápas cez `mapping`; `opps` (ak je zadaný) dostane bunky každého exportovaného trhu."""
+    def _export_fixture(self, eid: str, state: dict, opps: list | None = None,
+                        subset: set | None = None) -> Fixture | None:
+        """Mapovanie celého zápasu alebo dotknutých trhov; `opps` dostane ich bunky v poradí exportu."""
         meta = state["meta"]
         if meta is None:
             return None
         raws, evidence = [], {}
-        for event_id in sorted(state["events"]):
+        for event_id in sorted(state["events"] if subset is None else subset):
             built = self._market_raw(state, event_id)
             if built is None:
                 continue
@@ -917,14 +941,56 @@ class CaptureSource:
                           extra={**fixture.extra, "phase_evidence": reason})
         return fixture
 
+    def _sparse_export(self, eid: str, state: dict) -> Fixture | None:
+        """Len ceny/dostupnosť pri stabilnej klasifikácii. Hlavičku a fázu vždy načítaj nanovo."""
+        touched = state.get("touched")
+        if touched is None or state["identity_conflicts"]:
+            return None
+        base, groups = state.get("probe", (state["export"], state["opps"]))
+        if base is None or len(touched) >= len(base.markets):
+            return None
+        part = self._export_fixture(eid, state, subset=touched)
+        if part is None or part.sport != base.sport or len(part.markets) != len(touched):
+            return None
+        if not touched:
+            return replace(part, markets=base.markets, complete=base.complete,
+                           confirmed_at=base.confirmed_at, observed_at=base.observed_at)
+        updates = {m.id: m for m in part.markets}
+        markets = []
+        top = 0.0
+        for old, ids in zip(base.markets, groups):
+            new = updates.pop(old.id, old)
+            if new is not old:
+                # NAMED môže pri mapovaní podmnožiny stratiť doklad z iného trhu.
+                if (new.type_id != old.type_id or new.name != old.name or new.note != old.note
+                        or new.semantics != old.semantics or len(new.selections) != len(old.selections)
+                        or any(a.id != b.id or a.role != b.role or a.name != b.name
+                               for a, b in zip(new.selections, old.selections))):
+                    return None
+            markets.append(new)
+            for oid in ids:
+                ev = state["cells"][oid]
+                top = max(top, _order_key(ev))
+        if updates:
+            return None
+        return replace(part, markets=tuple(markets), complete=base.complete, confirmed_at=top,
+                       observed_at=max(m.observed_at for m in markets))
+
     def _rebuild(self, eid: str, state: dict, now: float) -> None:
-        opps: list[tuple[int, ...]] = []
-        old, export = state["export"], self._export_fixture(eid, state, opps)
+        old = state["export"]
+        export = self._sparse_export(eid, state)
+        if export is None:
+            opps = []
+            export = self._export_fixture(eid, state, opps)
+        else:
+            opps = state["probe"][1] if "probe" in state else state["opps"]
+        state.pop("probe", None)
+        state["touched"] = set()
         state["export"], state["opps"], state["built_at"] = export, opps, now
         # Nový token (= celý zápas na drôte) len pri zmene porovnávaného obsahu; prestavba, ktorá zmení iba
         # časy potvrdenia alebo diagnostiku `extra` (pohľad po detaile nenesie winning/dateClosed bunky),
         # ide ako `market_confirmed`.
-        if state["token"] is None or old is None or export is None or _content(old) != _content(export):
+        if state["token"] is None or old is None or export is None or not _same_content(old, export):
             state["token"] = Same((export,))
         state["mtimes"] = None if export is None else market_times(export)
         state["dirty"] = state["urgent"] = state["content"] = False

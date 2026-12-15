@@ -801,6 +801,39 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
     assert src.plan(n+200)["scheduling"]["rows"][EID][2] == 1
 
 
+def test_sparse_rebuild_preserves_untouched_markets_and_refreshes_cell_evidence():
+    now = CAPTURE_AT
+    src = CaptureSource(clock=_clock(now))
+    start = now + 3600
+    assert src.accept(_detail(now-100, started=now-101, start=start)) is None
+    before = _fx(src)
+    assert src.accept(_bulk(now-30, started=now-31, start=start, odd_over=2.8)) is None
+    after = _fx(src)
+    assert _market(after, WIN_EVENT) is _market(before, WIN_EVENT)
+    assert _sel(_market(after, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 2.8
+    # Samotné potvrdenie prejde cez _patch; ďalšia prestavba musí obnoviť aj jeho diagnostiku.
+    assert src.accept(_bulk(now-20, started=now-21, start=start, odd_over=2.8)) is None
+    src.status()
+    assert src.accept(_bulk(now-10, started=now-11, start=start, odd_over=3.0, include_under=False)) is None
+    last = _fx(src)
+    total = _market(last, TOTAL_EVENT)
+    assert total.confirmed_at == now-21 and _sel(total, TOTAL_OPPS["over"]).price == 3.0
+    assert _evidence(_sel(total, TOTAL_OPPS["under"]))["confirmed_at"] == now-21
+
+
+def test_detail_rebuild_rechecks_phase_and_intervening_prices():
+    now = CAPTURE_AT
+    clock = [now]
+    src = CaptureSource(clock=lambda: clock[0])
+    assert src.accept(_detail(now-1, started=now-2, start=now+5)) is None
+    clock[0] += 10
+    assert _fx(src).status == "closed"
+    assert src.accept(_detail(now+10, started=now+9, start=now+500)) is None
+    assert src.accept(_bulk(now+10, started=now+10, start=now+500, odd_over=3.1)) is None
+    fx = _fx(src)
+    assert fx.status == OPEN and _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 3.1
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for fn in tests:
