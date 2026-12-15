@@ -1,10 +1,7 @@
-"""Wave 2B offline testy synottip mappingu: produkčné záznamy probe 29. 11. 2026,
-bezpečné odmietnutie nedoložených trhov a emisia dôkazov do zdieľanej Review Queue (C10).
-
-Bez siete, hodín a produkcie. Pravidlo Wave 2B: žiadne nové sémantiky bez písomného pravidla
-vyhodnotenia v hernom pláne SYNOTtip 2026 – cenová konzistencia ani zhoda názvov s inou
-stávkovkou nie sú dôkaz vyhodnotenia. Nedoložené trhy musia ostať v kontrakte so
-`semantics=None` a viditeľným dôvodom, nie zmiznúť.
+"""Wave 2B / R19 offline testy synottip mappingu: produkčné záznamy probe 29. 11. 2026,
+dvojúrovňová politika R19 (kanonická sémantika len pre jednoznačné rodiny; vyhodnotenie riadneho
+dohrania ostáva v `settlement_tiers.py` neoverené bez písomného pravidla HP), bezpečné odmietnutie
+skutočne nejednoznačných trhov a emisia dôkazov do zdieľanej Review Queue (C10).
 """
 from __future__ import annotations
 
@@ -96,37 +93,38 @@ def test_proven_rules_hold_on_production_probes():
     assert m64.semantics == Semantics("winner", 3, "half1", REGULATION)
     m89 = next(m for m in _typed(futbal, "89") if m.semantics)
     assert (m89.semantics.period, m89.semantics.family) == ("half2", "totals")
+    # R19: HP-doložené (futbal 46, hokej 27/28) a jednoznačné sondové rodiny sa klasifikujú naprieč 4 športmi
+    assert _typed(futbal, "46")[0].semantics == Semantics(
+        "combo", 9, parts=(Semantics("winner", 3, "half1", REGULATION), Semantics("winner", 3, "match", REGULATION)))
+    assert all(m.semantics is not None and m.semantics.side == "home" for m in _typed(hokej, "27"))
+    assert all(m.semantics is not None and m.semantics.side == "away" for m in _typed(hokej, "28"))
+    for sport, tids in (
+        ("Futbal", ("20", "21", "36", "66", "67", "82", "83")),
+        ("Hokej", ("20", "21", "23", "36", "44", "105", "107", "108", "109", "110",
+                   "112", "113", "114", "115", "117", "430", "431", "438", "439", "441", "442")),
+        ("Basketbal", ("64", "67", "68", "69", "70", "71", "183", "184", "185",
+                       "187", "188", "189", "194", "195", "243")),
+        ("Tenis", ("3", "4", "6", "170", "171", "350")),
+    ):
+        fx = probe_fixture(sport)
+        for tid in tids:
+            ms = _typed(fx, tid)
+            assert ms and all(m.semantics is not None for m in ms), (sport, tid)
 
 
 def test_unproven_families_stay_unclassified_on_probes():
-    """Nedoložené rodiny (bez písomného pravidla HP) ostanú na produkčných záznamoch bez sémantiky.
-    Ich ceny a názvy sedia na známe významy, ale cena/názov nie je dôkaz vyhodnotenia (rozhodnutie Wave 2B)."""
+    """Skutočne nejednoznačné alebo nekompatibilné rodiny ostávajú na sondách striktne bez sémantiky
+    (hokej OT+SO 102, basketbal 2. polčas 81/83/85/89, Safebet 2629, bez stávky na tím 478/479,
+    presný výsledok 45/5, nepár/pár 33/73/93/116/174/186/193)."""
     checks = [
-        # dvojtip/stávka bez remízy – HP vyhodnotenie nedefinuje (ani v častiach zápasu)
-        ("Futbal", "20"), ("Futbal", "21"), ("Futbal", "66"), ("Futbal", "67"),
-        ("Hokej", "20"), ("Hokej", "21"), ("Hokej", "112"), ("Hokej", "117"),
-        ("Basketbal", "67"), ("Basketbal", "83"), ("Basketbal", "188"),
-        # obaja dajú gól – HP nedefinuje
-        ("Futbal", "36"), ("Hokej", "36"), ("Hokej", "110"),
-        # hokej vrátane nájazdov – či sa nájazdový gól počíta do počtu/handicapu HP nedoložuje
+        # Safebet 2+ a bez stávky na tím – nekompatibilné / nedefinované
+        ("Futbal", "2629"), ("Futbal", "478"), ("Futbal", "479"),
+        # hokej vrátane nájazdov – či sa nájazdový gól počíta do počtu HP nedoložuje
         ("Hokej", "102"),
-        # hokej tretiny a basketbal štvrtiny/polčasy – HP čl. 8 písm. I.d nedoložený pre tieto časti
-        ("Hokej", "105"), ("Hokej", "107"), ("Hokej", "108"), ("Hokej", "109"),
-        ("Hokej", "113"), ("Hokej", "114"), ("Hokej", "115"),
-        ("Hokej", "430"), ("Hokej", "431"), ("Hokej", "438"), ("Hokej", "441"),
-        ("Basketbal", "187"), ("Basketbal", "243"), ("Basketbal", "189"),
-        ("Basketbal", "64"), ("Basketbal", "69"), ("Basketbal", "68"),
-        ("Basketbal", "81"), ("Basketbal", "89"), ("Basketbal", "85"),
-        # basketbal vrátane predĺženia počty – rozsah v názve, ale počítanie bodov do týchto trhov HP nedoložuje
-        ("Basketbal", "183"), ("Basketbal", "184"), ("Basketbal", "185"),
-        # tímové polčasové počty basketbalu – rovnako nedoložené (časť + rozsah)
-        ("Basketbal", "70"), ("Basketbal", "71"),
-        # tenis gemy/sety – presné mená a čiary doložené, vyhodnotenie nie
-        ("Tenis", "3"), ("Tenis", "4"), ("Tenis", "6"),
-        # intervalový rozdiel – klauzula HP o rozdielových trhoch nedoložená
-        ("Hokej", "23"),
-        # kombinácie s nedoloženými časťami (dvojtip, BTTS, rozsah počtu)
-        ("Hokej", "44"),
+        # basketbal 2. polčas – nejednoznačné započítanie predĺženia (OT ambiguity!)
+        ("Basketbal", "81"), ("Basketbal", "83"), ("Basketbal", "85"), ("Basketbal", "89"),
+        # presný výsledok a ostatné nepodporované trhy
+        ("Futbal", "45"), ("Hokej", "5"), ("Tenis", "5"), ("Tenis", "12"),
     ]
     for sport, tid in checks:
         fx = probe_fixture(sport)
@@ -135,10 +133,10 @@ def test_unproven_families_stay_unclassified_on_probes():
         for m in typed:
             assert m.semantics is None, (sport, tid, m.name)
             assert m.note, (sport, tid)                        # dôvod je vždy viditeľný
-    # dôvody dvojtipu/BTTS/DNB sú konkrétne (KNOWN_UNMAPPED), nie všeobecné
-    assert _typed(probe_fixture("Futbal"), "20")[0].note == mapping.KNOWN_UNMAPPED["20"]
-    assert _typed(probe_fixture("Futbal"), "36")[0].note == mapping.KNOWN_UNMAPPED["36"]
-    assert _typed(probe_fixture("Futbal"), "21")[0].note == mapping.KNOWN_UNMAPPED["21"]
+    assert _typed(probe_fixture("Futbal"), "2629")[0].note == mapping.KNOWN_UNMAPPED["2629"]
+    assert _typed(probe_fixture("Hokej"), "102")[0].note == mapping.KNOWN_UNMAPPED["102"]
+    assert _typed(probe_fixture("Basketbal"), "81")[0].note == mapping.SPORT_UNMAPPED[("Basketbal", "81")]
+    assert _typed(probe_fixture("Basketbal"), "85")[0].note == mapping.SPORT_UNMAPPED[("Basketbal", "85")]
 
 
 def test_ambiguous_variants_fail_closed():
@@ -167,18 +165,23 @@ def test_market_review_evidence_shape():
     """Zoskupená natívna evidencia neklasifikovaných trhov: ohraničená, združená podľa typu a dôvodu."""
     rows = mapping.market_review_evidence(probe_fixtures(), limit=100)
     assert rows, "sonda má neklasifikované trhy"
-    dc = next((r for r in rows if r["type_id"] == "20" and r["sport"] == "soccer"), None)
-    assert dc is not None
-    assert dc["reason"] == mapping.KNOWN_UNMAPPED["20"]
-    assert dc["count"] >= 1 and dc["fixture_count"] >= 1
-    assert dc["sample_names"] and dc["sample_odds"], dc
-    assert any("Zápas" in n or "Dvojtip" in n for n in dc["sample_names"])
+    so = next((r for r in rows if r["type_id"] == "102" and r["sport"] == "icehockey"), None)
+    assert so is not None
+    assert so["reason"] == mapping.KNOWN_UNMAPPED["102"]
+    assert so["count"] == 3 and so["fixture_count"] == 1
+    assert so["sample_names"] and so["sample_odds"], so
+    assert any("predĺženia" in n for n in so["sample_names"])
+    safe = next((r for r in rows if r["type_id"] == "2629" and r["sport"] == "soccer"), None)
+    assert safe is not None and safe["reason"] == mapping.KNOWN_UNMAPPED["2629"]
     # klasifikované typy sa do evidencie nedostanú
     assert not any(r["type_id"] == "19" for r in rows)
+    assert not any(r["type_id"] == "20" and r["sport"] == "soccer" for r in rows)
     assert not any(r["type_id"] == "25" and r["sport"] == "soccer" for r in rows)
-    # obdobie sa dá odhadnúť z natívneho prefixu názvu (nie klasifikácia): „1. tretina - …“ -> „tretina“
-    third = next((r for r in rows if r["type_id"] == "107"), None)
+    # obdobie sa dá odhadnúť z natívneho prefixu názvu (nie klasifikácia): „1. tretina - Nepár/Pár“ -> „tretina“
+    third = next((r for r in rows if r["type_id"] == "116"), None)
     assert third is not None and third["period_hint"] == "tretina"
+    half_bb = next((r for r in rows if r["type_id"] == "85" and r["sport"] == "basketball"), None)
+    assert half_bb is not None and half_bb["period_hint"] == "polčas"
     # každá skupina je ohraničená (nie riadok na každý trh)
     assert all(len(r["sample_selections"]) <= 6 for r in rows)
     assert all(sel.split(":", 1)[0].isdigit() for r in rows for sel in r["sample_selections"][:2] if ":" in sel)
@@ -194,14 +197,14 @@ def test_review_queue_roundtrip_offline():
         assert n1 == len(items)
         rows = q.list_proposals(category="market_classification", bookmaker="Synottip")
         assert len(rows) == len(items)
-        row = next((r for r in rows if r["native_identifiers"].get("type_id") == "20"), None)
+        row = next((r for r in rows if r["native_identifiers"].get("type_id") == "102"), None)
         assert row is not None and row["status"] == "pending"
-        assert row["existing_evidence"]["occurrences"] >= 1
+        assert row["existing_evidence"]["occurrences"] == 3
         # opakované vloženie: rovnaký počet riadkov, vyšší observation_count, rovnaká decision_revision
         n2 = submit_adapter_review_evidence(q, "Synottip", items, now=1060.0)
         rows2 = q.list_proposals(category="market_classification", bookmaker="Synottip")
         assert len(rows2) == len(rows) and n2 == len(items)
-        row2 = next(r for r in rows2 if r["native_identifiers"].get("type_id") == "20")
+        row2 = next(r for r in rows2 if r["native_identifiers"].get("type_id") == "102")
         assert row2["observation_count"] == 2 and row2["decision_revision"] == 1
         # vzorka obsahuje natívny kontext zápasu (fixture example)
         assert row2["fixture_examples"], row2
@@ -214,10 +217,10 @@ def test_native_identifiers_and_states_survive():
     for m in fx.markets:
         assert m.id.isdigit(), m.id                              # Detail ID
         assert str(m.extra.get("game", "")).split("d", 1)[0] == m.type_id or not m.extra.get("game"), m.extra
-    m20 = _typed(fx, "20")[0]
-    assert m20.semantics is None                                 # bez významu…
-    assert all(s.price is not None for s in m20.selections)      # …ale ceny a labely v kontrakte sú
-    assert {s.name for s in m20.selections} == {"10", "02", "12"}
+    m102 = _typed(fx, "102")[0]
+    assert m102.semantics is None                                # bez významu (OT+SO)…
+    assert all(s.price is not None for s in m102.selections)     # …ale ceny a labely v kontrakte sú
+    assert len(m102.selections) == 2
     # syntetický stav mimo ponuky: Rate 1 = pozastavené, cena sa nestráca do arbitráže
     raw = {"TipID": "42", "Name": "1", "Rate": 1, "State": 3}
     sel = mapping.selection(raw, None)

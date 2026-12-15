@@ -2979,7 +2979,7 @@ def test_wave1_expanded_classification_and_settlement_safeguards():
     """Wave 1: 4 nové pravidlá s doloženou sémantikou (28/57, 5/755, 5/756, 43/692) + zachovanie zamietnutia
     nejednoznačných typov (basketbal 46, 319; tenis/volejbal 12; futbal 54)."""
     from ...ingestion import semantics as sem
-    assert len(mapping.RULES) == 158
+    assert len(mapping.RULES) == 160
 
     # 1. Futbal 57: Oba tímy skórujú v 1. polčase / 2. polčase -> x:1h_btts&2h_btts
     soccer = dict(recorded())["events_28.json.gz"]
@@ -3005,13 +3005,38 @@ def test_wave1_expanded_classification_and_settlement_safeguards():
                             [{"Name": "Pod (15.5)"}, {"Name": "Nad (15.5)"}],
                             home="Ukrajina", away="Francúzsko")[0] is None
 
+    # 2b. Basketbal 27/28 (riadny čas tímové body) z hub_stream.json.gz (6x) + kontrola orientácie/rozsahu
+    m27 = [m for m in b_ev.markets if m.type_id == "27"]
+    m28 = [m for m in b_ev.markets if m.type_id == "28"]
+    assert len(m27) == 3 and len(m28) == 3
+    assert all(m.semantics is not None and m.semantics.scope == REGULATION and m.semantics.period == MATCH
+               and m.semantics.unit == "points" and m.semantics.side == "home" for m in m27)
+    assert all(m.semantics is not None and m.semantics.scope == REGULATION and m.semantics.period == MATCH
+               and m.semantics.unit == "points" and m.semantics.side == "away" for m in m28)
+    assert [sem.engine_market("basketball", m.semantics)[0] for m in m27] == [
+        "home_rt_pts_totals_69.5", "home_rt_pts_totals_70.5", "home_rt_pts_totals_71.5"]
+    assert [sem.engine_market("basketball", m.semantics)[0] for m in m28] == [
+        "away_rt_pts_totals_90.5", "away_rt_pts_totals_91.5", "away_rt_pts_totals_92.5"]
+    # Zámena mena tímu alebo OT prípona nesmie prejsť cez 27/28
+    assert mapping.classify("5", "27", "Francúzsko celkový počet bodov",
+                            [{"TipID": "1", "Name": "Pod (69.5)"}, {"TipID": "2", "Name": "Nad (69.5)"}],
+                            home="Ukrajina", away="Francúzsko")[0] is None
+    assert mapping.classify("5", "27", "Ukrajina počet bodov (vrátane predĺženia)",
+                            [{"TipID": "1", "Name": "Pod (69.5)"}, {"TipID": "2", "Name": "Nad (69.5)"}],
+                            home="Ukrajina", away="Francúzsko")[0] is None
+
     # 3. Stolný tenis 692 (5. set body handicap) z live_1.json.gz
     live1 = dict(recorded())["live_1.json.gz"]
     m692 = next(m for f in live1 if f.sport_raw == "43" for m in f.markets if m.type_id == "692")
     assert m692.semantics is not None and m692.semantics.period == "set5"
     assert sem.engine_market("tabletennis", m692.semantics)[0].startswith("set5_pts_ah_")
 
-    # 4. Nejednoznačné/neoverené typy musia ostať bez sémantiky (settlement safeguard)
+    # 4. Nejednoznačné/neoverené typy musia ostať bez sémantiky (settlement safeguard, vr. 55 Multigóly!)
+    m55 = [m for f in soccer for m in f.markets if m.type_id == "55"]
+    assert m55 and all(m.semantics is None and m.note == mapping.KNOWN_UNMAPPED["55"] for m in m55)
+    assert mapping.classify("28", "55", "Multigóly",
+                            [{"TipID": "1", "Name": "1-2"}, {"TipID": "2", "Name": "2-3"}],
+                            home="A", away="B") == (None, {}, mapping.KNOWN_UNMAPPED["55"])
     basket = dict(recorded())["events_5.json.gz"]
     assert all(m.semantics is None for f in basket for m in f.markets if m.type_id in ("46", "319"))
     tennis = dict(recorded())["events_2.json.gz"]

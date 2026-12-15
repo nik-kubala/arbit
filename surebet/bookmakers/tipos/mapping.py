@@ -269,6 +269,8 @@ RULES: dict[tuple[str, str], Rule] = {
                       side="away"),
     # --- nové: basketbal (body; predĺženie len pri výslovnom názve, inak riadny čas podľa čl. 14)
     ("5", "25"):  _r(TOTALS, 2, E_COUNT, "celkový počet bodov", shape=OVER_UNDER, unit="points"),
+    ("5", "27"):  _r(TOTALS, 2, E_TEAM, "{home} celkový počet bodov", shape=OVER_UNDER, unit="points", side="home"),
+    ("5", "28"):  _r(TOTALS, 2, E_TEAM, "{away} celkový počet bodov", shape=OVER_UNDER, unit="points", side="away"),
     ("5", "24"):  _r(HANDICAP, 2, E_HANDICAP, "handicap", shape=LINES, unit="points"),
     ("5", "182"): _r(HANDICAP, 2, E_OT, "handicap (vrátane predĺženia)", shape=LINES, scope=OVERTIME,
                      unit="points"),
@@ -447,10 +449,6 @@ RULES: dict[tuple[str, str], Rule] = {
                       "5. set - body handicap", shape=LINES, period="set5", scope=NOT_APPLICABLE, unit="points"),
 }
 KNOWN_UNMAPPED: dict[str, str] = {
-    "27": "góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len"
-          " tímy týchto športov",
-    "28": "góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len"
-          " tímy týchto športov",
     "53": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "54": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "246": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",

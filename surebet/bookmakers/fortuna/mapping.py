@@ -205,8 +205,8 @@ TYPE_RULES: dict[str, Rule] = {
     "ufo:mtyp:00-0b": Rule(Semantics(HANDICAP, 2, MATCH, REGULATION, "goals"), None, "handicap_/_asian_handicap",
                            _prod(275, _SOCCER_REC), TEAM_HANDICAP),
     # --- futbal, polčasové typy (dôkaz: názov typu + syntheticGroupKey, detail_1xn-014/027) ---
-    "ufo:mtyp:00-2w": Rule(Semantics(WINNER, 3, MATCH, REGULATION), _1X2, "2nd_half",
-                           f"Výsledok 2. polčasu – group „2nd_half“, výsledky 1/0/2 ({_H2})", PERIOD_NAMES),
+    "ufo:mtyp:00-2w": Rule(Semantics(WINNER, 3, "half2", REGULATION), _1X2, "2nd_half",
+                           f"Výsledok 2. polčasu – group „2nd_half“, výsledky 1/0/2 ({_H2})"),
     "ufo:mtyp:00-3b": Rule(Semantics(TOTALS, 2, "half2", REGULATION, "goals"), None,
                            "2nd_half_total_goals/2nd_half_asian_total_goals",
                            f"Počet gólov v 2. polčase – group „2nd_half_total_goals/…“, or/under v názvoch ({_H2})",
@@ -774,10 +774,10 @@ def _combo(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], 
                 return None, {}, "neplatná čiara v názve trhu"
             lines.add(title_line)
         if len(lines) != 1:
-            return None, {}, "výsledky nesú rôzne alebo celé čiary"
+            return None, {}, "výsledky nesú rôzne alebo nepolové čiary"
         sole = next(iter(lines))
-        if not math.isfinite(sole) or sole < 0 or sole % 1 == 0:
-            return None, {}, "výsledky nesú rôzne alebo celé čiary"
+        if not math.isfinite(sole) or sole < 0 or (2 * sole) % 2 != 1:
+            return None, {}, "výsledky nesú rôzne alebo nepolové čiary"
         if not set(roles.values()) <= set(rule.semantics.roles()):
             return None, {}, "roly nezodpovedajú častiam"
         parts = tuple(replace(p, line=sole) if p.family == TOTALS else p for p in parts)

@@ -7,9 +7,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Iterable
 
-from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OPEN,
-                                   OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER, ContractError, Fixture, Market,
-                                   Selection, Semantics, valid_price)
+from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
+                                   NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
+                                   ContractError, Fixture, Market, Selection, Semantics, interval_role, valid_price)
 from ...ingestion.deeplink import validate_bookmaker_url
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 
@@ -41,7 +41,38 @@ _DOUBLE = {"52": "1X", "51": "12", "53": "X2"}
 _TEAMS = {"49": "home", "50": "away"}
 _TOTAL = {"49": "under", "50": "over"}
 _GOAL = {"49": "yes", "50": "no"}
+_HTFT_ROLES = {
+    "49": "home+home", "50": "home+draw", "51": "home+away",
+    "52": "draw+home", "53": "draw+draw", "54": "draw+away",
+    "55": "away+home", "56": "away+draw", "57": "away+away",
+}
+_W3_TOT_ROLES = {
+    "49": "home+under", "50": "home+over",
+    "51": "draw+under", "52": "draw+over",
+    "53": "away+under", "54": "away+over",
+}
+_W3_BTTS_ROLES = {
+    "49": "home+yes", "50": "home+no",
+    "51": "draw+yes", "52": "draw+no",
+    "53": "away+yes", "54": "away+no",
+}
+_TOT_BTTS_ROLES = {
+    "49": "under+yes", "50": "over+yes",
+    "51": "under+no", "52": "over+no",
+}
+_MARGIN_ROLES = {
+    "88": "0:0",
+    "49": "1:1", "50": "2:2", "51": "3:",
+    "52": "-1:-1", "53": "-2:-2", "54": ":-3",
+}
+_W3_PART = Semantics(WINNER, 3, MATCH, REGULATION)
+_H1_W3_PART = Semantics(WINNER, 3, "half1", REGULATION)
+_GOALS_PART = Semantics(TOTALS, 2, MATCH, REGULATION, "goals")
+_BTTS_PART = Semantics(BTTS, 2, MATCH, REGULATION)
 _TRAILING_NUMBER = re.compile(r"\s([+-]?\d+(?:[.,]\d+)?)$")
+_RANGE_INT = re.compile(r"^(\d+)(?:\s*-\s*(\d+)|\+)?$")
+# Príznaky v `extras`, ktoré nemenia vyhodnotenie trhu (len zakazujú cashout) – nie sú špeciál/variant.
+_BENIGN_EXTRAS = frozenset({"CASH_IN_FORBIDDEN"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +84,10 @@ class Rule:
     side: str | None = None
     double: bool | str = False             # True = kompletný dvojtip 51/52/53; "partial" = neúplná sada (bez 51)
     scope: str = REGULATION
-    unit: str | None = None                # TOTALS/HANDICAP bez unit v pravidle = goals (futbal)
+    unit: str | None = None                # TOTALS/HANDICAP/RANGE/MARGIN bez unit v pravidle = goals (futbal)
     half_only: bool = False                # True: len polové čiary – celá čiara nemá dôkaz vrátenia (push)
+    parts: tuple[Semantics, ...] = ()      # COMBO: kanonické poradie častí (čiaru totálov doplní _semantics)
+    exact_header: str | None = None        # voliteľná kontrola presnej hlavičky (casefold)
 
 
 _OUTCOME = f"{PLAN} §8.2.1–2, §15.1; natívne kódy tipov"
@@ -90,6 +123,29 @@ RULES = {
     "4395": Rule(TOTALS, _TOTAL, _TEAM_H2, "half2", side="home"),
     "4397": Rule(TOTALS, _TOTAL, _TEAM_H2, "half2", side="away"),
     "458": Rule(HANDICAP, _TEAMS, _AH),
+    # Futbalové kombinované, rozpätia a víťazný rozdiel: overené na prematch.json.gz (max |ΔP| <= 0,041
+    # voči samostatným 361/223/122/3675; natívne kódy tipov aj text výberov sedia 1:1).
+    "115": Rule(COMBO, _HTFT_ROLES,
+                f"{PLAN2026} §15.1; prematch.json.gz (4/4 zápasy, max |ΔP| <= 0,041 proti 223/361); 1. polčas a zápas",
+                parts=(_H1_W3_PART, _W3_PART)),
+    "3128": Rule(COMBO, _W3_TOT_ROLES,
+                 f"{PLAN2026} §15.1; prematch.json.gz (4 čiary 1.5..4.5, max |ΔP| <= 0,017 proti 361/3675); výsledok a počet gólov",
+                 parts=(_W3_PART, _GOALS_PART), half_only=True),
+    "810": Rule(COMBO, _W3_BTTS_ROLES,
+                f"{PLAN2026} §15.1; prematch.json.gz (max |ΔP| <= 0,021 proti 361/122); výsledok a obaja dajú gól",
+                parts=(_W3_PART, _BTTS_PART)),
+    "3731": Rule(COMBO, _TOT_BTTS_ROLES,
+                 f"{PLAN2026} §15.1; prematch.json.gz (max |ΔP| <= 0,009 proti 122/3675); obaja dajú gól a počet gólov",
+                 parts=(_GOALS_PART, _BTTS_PART), half_only=True),
+    "3727": Rule(RANGE, {},
+                 f"{PLAN2026} §15.1; prematch.json.gz (P(0-1) vs 3675 1.5 Δ=0,025); rozpätie gólov",
+                 unit="goals"),
+    "3728": Rule(RANGE, {},
+                 f"{PLAN2026} §15.1; prematch.json.gz (P(0+1) vs 3675 1.5 Δ=0,024); presný počet gólov v zápase",
+                 unit="goals"),
+    "3732": Rule(MARGIN, _MARGIN_ROLES,
+                 f"{PLAN2026} §15.1; prematch.json.gz (max |ΔP| = 0,017 proti 361); víťazný rozdiel v zápase",
+                 unit="goals"),
 }
 
 # Pravidlo pre iný šport než futbal: kľúč (scanner šport, natívny typ). Dôkaz vždy láme pravidlá
@@ -151,6 +207,7 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("icehockey", "3184"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "Obaja dajú gól v 1.tretine", "1. tretina"), "period1", half_only=True),
     ("icehockey", "4131"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "Obaja dajú gól v 2.tretine", "2. tretina"), "period2", half_only=True),
     ("icehockey", "4132"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "Obaja dajú gól v 3.tretine", "3. tretina"), "period3", half_only=True),
+    ("icehockey", "3185"): Rule(MARGIN, _MARGIN_ROLES, _ev(_S_WIN, "Víťazný rozdiel v zápase", "zápas, riadny hrací čas (88 = rovnako = remíza po 60 min); jednotka góly"), unit="goals", half_only=True),
     # Tenis (7): body nemajú vlastný typ – totály/handicapy sú gemy alebo sety, nie body; tie-break
     # a super tie-break sú jeden gem (§14 bod 5).
     ("tennis", "367"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
@@ -215,6 +272,10 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("volleyball", "3140"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Prvý set - handicap body", "1. set (bez vplyvu zlatého setu); betParams a opačné čiary účastníkov; jednotka body"), "set1", scope=NOT_APPLICABLE, unit="points", half_only=True),
     # Stolný tenis (61).
     ("tabletennis", "2782"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
+    # E-športy (174 CS2, 175 Dota 2, 176 LoL/Valorant): len 2-cestný víťaz zápasu, mapy ostávajú bez sémantiky.
+    ("esports", "11486"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "CS2 zápas (sportId 174)"), scope=NOT_APPLICABLE, half_only=True, exact_header="víťaz zápasu"),
+    ("esports", "11502"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "Dota 2 zápas (sportId 175)"), scope=NOT_APPLICABLE, half_only=True, exact_header="víťaz zápasu"),
+    ("esports", "11506"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "e-šport zápas (sportId 176)"), scope=NOT_APPLICABLE, half_only=True, exact_header="víťaz zápasu"),
 }
 _TEAM_TOTAL_TYPES = {tid for (_, tid), rule in SPORT_RULES.items() if rule.side}
 
@@ -366,64 +427,188 @@ def _line(name: str) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _ws(value: str) -> str:
+    return re.sub(r"\s+", " ", value.replace("\xa0", " ")).strip()
+
+
 def _one_team(name: str, team: str | None, other: str | None) -> bool:
     """Trh jedného tímu menuje práve ten tím: časť popisu za posledným ':' (popis obsahuje aj súpera
     v páre 'domáci - hostia')."""
-    tail = name.rsplit(":", 1)[-1]
-    return bool(team) and team in tail and (not other or other not in tail)
+    tail = _ws(name.rsplit(":", 1)[-1])
+    t = _ws(team) if team else ""
+    o = _ws(other) if other else ""
+    return bool(t) and t in tail and (not o or o not in tail)
 
 
-def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str | None, str | None],
-               name: str, sport: str | None) -> Semantics | None:
-    unit = side = line = None
-    family = rule.family
-    home, away = teams
-    if family in (TOTALS, HANDICAP):
+def _parse_range_roles(codes: dict[str, Selection]) -> dict[str, str] | None:
+    """Roly výberov pre rozpätia/presné počty gólov: každý výber musí byť platný interval a pásma nesmú mať prienik."""
+    if len(codes) < 2:
+        return None
+    roles: dict[str, str] = {}
+    bounds: list[tuple[int, float]] = []
+    for tip, sel in codes.items():
+        txt = _ws(sel.name)
+        m = _RANGE_INT.match(txt)
+        if not m:
+            return None
+        g1, g2 = m.group(1), m.group(2)
+        if len(g1) > 9 or (g2 is not None and len(g2) > 9):
+            return None
+        lo = int(g1)
+        hi: float = int(g2) if g2 is not None else (math.inf if txt.endswith("+") else lo)
+        if lo > hi:
+            return None
+        role = interval_role(lo, hi)
+        if role in roles.values():
+            return None
+        roles[tip] = role
+        bounds.append((lo, hi))
+    bounds.sort()
+    for (_, prev_hi), (next_lo, _) in zip(bounds, bounds[1:]):
+        if not (prev_hi < next_lo):
+            return None
+    return roles
+
+
+def _check_margin(codes: dict[str, Selection], home_n: str, away_n: str, sport: str | None) -> bool:
+    """Overí všetkých 7 tipov víťazného rozdielu (88 remíza/rovnako, 49..51 domáci o 1/2/>2, 52..54 hostia)."""
+    if not home_n or not away_n or home_n == away_n:
+        return False
+    draw_labels = ("remíza",) if sport == "soccer" else ("rovnako", "remíza")
+    if _ws(codes["88"].name).casefold() not in draw_labels:
+        return False
+    expected = {
+        "49": f"{home_n} o 1 gól",
+        "50": f"{home_n} o 2 góly",
+        "51": f"{home_n} o viac ako 2 góly",
+        "52": f"{away_n} o 1 gól",
+        "53": f"{away_n} o 2 góly",
+        "54": f"{away_n} o viac ako 2 góly",
+    }
+    return all(_ws(codes[tip].name) == label for tip, label in expected.items())
+
+
+def _parse_combo_semantics(rule: Rule, codes: dict[str, Selection], params, home_n: str, away_n: str) -> Semantics | None:
+    """Overí parametre a text všetkých výberov kombinovaného trhu (115, 3128, 810, 3731)."""
+    has_totals = any(p.family == TOTALS for p in rule.parts)
+    line: float | None = None
+    if has_totals:
         if len(params) != 1 or isinstance(params[0], bool):
             return None
         try:
             line = float(params[0])
         except (ValueError, TypeError, OverflowError):
             return None
-        if not math.isfinite(line):
+        if not math.isfinite(line) or line <= 0 or (2 * line) % 2 != 1:
             return None
+    elif params:
+        return None
+    needs_teams = any(p.family == WINNER for p in rule.parts)
+    if needs_teams and (not home_n or not away_n or home_n == away_n):
+        return None
+    team_tok = {"home": home_n, "draw": "remíza", "away": away_n}
+    btts_tok = {"yes": "áno", "no": "nie"}
+    for tip, role in rule.roles.items():
+        chunks = [c.strip() for c in _ws(codes[tip].name).split("/")]
+        parts_roles = role.split("+")
+        if len(chunks) != len(rule.parts) or len(parts_roles) != len(rule.parts):
+            return None
+        # 3731 nesie v natívnom texte BTTS pred totálmi („áno / menej ako 2.5“), hoci kanonické poradie častí
+        # je (TOTALS, BTTS) -> rola „under+yes“.
+        if len(rule.parts) == 2 and rule.parts[0].family == TOTALS and rule.parts[1].family == BTTS:
+            btts_txt, tot_txt = chunks
+            tot_role, btts_role = parts_roles
+            if btts_txt != btts_tok.get(btts_role):
+                return None
+            prefix = "menej ako " if tot_role == "under" else "viac ako "
+            if not tot_txt.startswith(prefix) or _line(tot_txt) != line:
+                return None
+            continue
+        for chunk, part, pr in zip(chunks, rule.parts, parts_roles):
+            if part.family == WINNER:
+                if chunk != team_tok.get(pr):
+                    return None
+            elif part.family == BTTS:
+                if chunk != btts_tok.get(pr):
+                    return None
+            elif part.family == TOTALS:
+                prefix = "menej ako " if pr == "under" else "viac ako "
+                if not chunk.startswith(prefix) or _line(chunk) != line:
+                    return None
+            else:
+                return None
+    parts = tuple(replace(p, line=line) if p.family == TOTALS else p for p in rule.parts)
+    return Semantics(COMBO, len(rule.roles), parts=parts)
+
+
+def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str | None, str | None],
+               name: str, sport: str | None) -> tuple[Semantics | None, dict[str, str]]:
+    unit = side = line = None
+    family = rule.family
+    home, away = teams
+    home_n, away_n = _ws(home or ""), _ws(away or "")
+    if rule.exact_header is not None and _ws(name).casefold() != rule.exact_header:
+        return None, {}
+    if sport != "soccer":
+        scope = _ot_scope(name)
+        if rule.scope == OVERTIME and (not scope or (sport == "icehockey" and scope != "decision")):
+            return None, {}
+        if rule.scope == REGULATION and scope:
+            return None, {}
+    if family == COMBO:
+        sem = _parse_combo_semantics(rule, codes, params, home_n, away_n)
+        return (sem, rule.roles) if sem is not None else (None, {})
+    if family == RANGE:
+        if params:
+            return None, {}
+        roles = _parse_range_roles(codes)
+        if roles is None:
+            return None, {}
+        return Semantics(RANGE, 1, rule.period, scope=rule.scope, unit=(rule.unit or "goals")), roles
+    if family == MARGIN:
+        if params or not _check_margin(codes, home_n, away_n, sport):
+            return None, {}
+        return Semantics(MARGIN, 1, rule.period, scope=rule.scope, unit=(rule.unit or "goals")), rule.roles
+    if family in (TOTALS, HANDICAP):
+        if len(params) != 1 or isinstance(params[0], bool):
+            return None, {}
+        try:
+            line = float(params[0])
+        except (ValueError, TypeError, OverflowError):
+            return None, {}
+        if not math.isfinite(line):
+            return None, {}
         # futbal (dôkaz z replay): polová aj celá čiara (celú páruje arbitráž len cez `_line_pairs`);
         # nové športy (half_only): len polová – celá nemá dôkaz vrátenia pri zásahu čiary. Štvrtinová
         # nemá dôkaz rozdelenia vôbec.
         if line == 0 or (2 * line) % 1 or (family == TOTALS and line < 0) or \
                 (rule.half_only and not line % 1):
-            return None
+            return None, {}
         unit, side = (rule.unit or "goals"), rule.side        # futbal = goals; ostatné športy hovoria jednotku sami
-        n1, n2 = codes["49"].name, codes["50"].name
+        n1, n2 = _ws(codes["49"].name), _ws(codes["50"].name)
         if family == TOTALS:
             if (not n1.startswith("menej ako ") or not n2.startswith("viac ako ") or
                     _line(n1) != line or _line(n2) != line):
-                return None
+                return None, {}
             if rule.side and not _one_team(name, home if rule.side == "home" else away,
                                            away if rule.side == "home" else home):
-                return None
-        elif n1.rsplit(" ", 1)[0].strip() != home or n2.rsplit(" ", 1)[0].strip() != away or (
+                return None, {}
+        elif _ws(n1.rsplit(" ", 1)[0]) != home_n or _ws(n2.rsplit(" ", 1)[0]) != away_n or (
                 _line(n1) != line or _line(n2) != -line):
-            return None
+            return None, {}
     elif params:
-        return None
-    elif family in (WINNER, DRAW_NO_BET) and (codes["49"].name != home or codes["50"].name != away or
-                                             ("88" in rule.roles and codes["88"].name != "remíza")):
-        return None
-    elif family == BTTS and (codes["49"].name, codes["50"].name) != ("áno", "nie"):
-        return None
-    if sport != "soccer":
-        scope = _ot_scope(name)
-        if rule.scope == OVERTIME and (not scope or (sport == "icehockey" and scope != "decision")):
-            return None
-        if rule.scope == REGULATION and scope:
-            return None
+        return None, {}
+    elif family in (WINNER, DRAW_NO_BET) and (_ws(codes["49"].name) != home_n or _ws(codes["50"].name) != away_n or
+                                             ("88" in rule.roles and _ws(codes["88"].name) != "remíza")):
+        return None, {}
+    elif family == BTTS and (_ws(codes["49"].name), _ws(codes["50"].name)) != ("áno", "nie"):
+        return None, {}
     # Mená dvojtipov sa dokazujú len pri klasifikovanom dvojtipe: kompletná sada vždy,
     # „partial“ len ak je trojica plná (inak idú ako surové neklasifikované výbery, meno je ich vlastné).
     if rule.double is True or (rule.double == "partial" and set(_DOUBLE) <= codes.keys()):
-        if any(codes[k].name != role for k, role in _DOUBLE.items()):
-            return None
-    return Semantics(family, len(rule.roles), rule.period, scope=rule.scope, unit=unit, line=line, side=side)
+        if any(_ws(codes[k].name) != role for k, role in _DOUBLE.items()):
+            return None, {}
+    return Semantics(family, len(rule.roles), rule.period, scope=rule.scope, unit=unit, line=line, side=side), rule.roles
 
 
 def _valid_tip(tip) -> str | None:
@@ -633,8 +818,13 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         params, extras = b.get("betParams", []), b.get("extras", [])
         # `special_bets` = trh prišiel cez promo box (`boxes[].special`). To je prezentácia boxu, nie
         # vlastnosť trhu: promo box záznamu nesie CELÝ zoznam trhov zápasu (92 = `betCount`) a skutočná
-        # Superšanca je samostatný trh s `extras=['SUPER_CHANCE']`. Variant trhu dokazuje len jeho pole.
-        special = bool(extras or b.get("special") or b.get("variant"))
+        # Superšanca je samostatný trh s `extras=['SUPER_CHANCE']`. `CASH_IN_FORBIDDEN` iba zakazuje cashout
+        # (bežný príznak na DNB) a nemení vyhodnotenie trhu. Variant trhu dokazuje len iný príznak/pole.
+        if isinstance(extras, (list, tuple)):
+            special_extras = any(f not in _BENIGN_EXTRAS for f in extras)
+        else:
+            special_extras = bool(extras)
+        special = bool(special_extras or b.get("special") or b.get("variant"))
         mm = _min_multiple(b)
         bet_num = b.get("betNumber")
         base_extra = {"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
@@ -657,10 +847,8 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         if rule is None and sport and all(teams):
             rule = SPORT_RULES.get((sport, typ))
         if rule is None:
-            if sport == "soccer" and all(teams) and typ == "109" and set(ids) == _TEAMS.keys() and not dup and not params:
-                yield replace(base, semantics=Semantics(WINNER, 2, scope=OVERTIME),
-                              selections=tuple(replace(s, role=_TEAMS[s.id]) for s in selections),
-                              extra={**base.extra, "evidence": f"{PLAN} §14 bod 6; do rozhodnutia"})
+            if sport == "soccer" and typ == "109":
+                yield replace(base, note="víťaz do rozhodnutia / postup (pohár) – scanner neporovnáva")
             elif (sport, typ) in _OT_AMBIGUOUS:
                 yield replace(base, note="započítanie predĺženia do 2. polčasu/4. štvrtiny nemá dôkaz – neklasifikované")
             elif (sport, typ) in _GOLDEN_AMBIGUOUS:
@@ -670,28 +858,33 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
             else:
                 yield replace(base, note="natívny typ pre tento šport nemá overený význam")
             continue
-        if rule.double is True:
-            expected = rule.roles.keys() | _DOUBLE.keys()
-        elif rule.double == "partial":
-            id_set = set(ids)
-            expected = rule.roles.keys() | (_DOUBLE.keys() if id_set >= _DOUBLE.keys() else {"52", "53"})
-            if not (rule.roles.keys() <= id_set <= expected):
+        if rule.family == RANGE:
+            if dup or len(ids) < 2:
                 yield replace(base, note="neočakávané natívne výbery")
                 continue
         else:
-            expected = rule.roles.keys()
-        if dup or set(ids) != expected:
-            yield replace(base, note="neočakávané natívne výbery")
-            continue
+            if rule.double is True:
+                expected = rule.roles.keys() | _DOUBLE.keys()
+            elif rule.double == "partial":
+                id_set = set(ids)
+                expected = rule.roles.keys() | (_DOUBLE.keys() if id_set >= _DOUBLE.keys() else {"52", "53"})
+                if not (rule.roles.keys() <= id_set <= expected):
+                    yield replace(base, note="neočakávané natívne výbery")
+                    continue
+            else:
+                expected = rule.roles.keys()
+            if dup or set(ids) != expected:
+                yield replace(base, note="neočakávané natívne výbery")
+                continue
         codes = {s.id: s for s in selections}
         cells_by_code = {code: c for code, c in pairs} if not dup else {}
         dc_recalc = bool(rule.double) and _dc_recalc_locked(cells_by_code)
-        sem = _semantics(rule, codes, params, teams, name, sport) if isinstance(params, (tuple, list)) else None
+        sem, roles_map = _semantics(rule, codes, params, teams, name, sport) if isinstance(params, (tuple, list)) else (None, {})
         if sem is None:
             yield replace(base, note="nepodporovaná čiara alebo nesúlad parametrov a tipov")
             continue
         emitted = replace(base, status=SUSPENDED, extra={**base.extra, "dc_recalc_locked": True}) if dc_recalc else base
-        yield _classified(emitted, sem, rule.roles, rule.evidence)
+        yield _classified(emitted, sem, roles_map, rule.evidence)
         full_double = set(ids) >= _DOUBLE.keys()
         double_id = f"{bid}/double"
         if double_id in seen_ids:

@@ -22,8 +22,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Iterable, Mapping
 
-from ...ingestion.contract import (CLOSED, COMBO, HANDICAP, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER,
-                                   ContractError, Fixture, Market, Selection, Semantics, valid_price)
+from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
+                                   NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
+                                   ContractError, Fixture, Market, Selection, Semantics, interval_role, valid_price)
 
 # Ľudské meno športu z katalógu (GetWebStandardCategories aj LIVE index menujú rovnako) -> šport scannera.
 # „E-športy“ = skutočné e-športové zápasy (30. 11. 2026: Counter-Strike, Overwatch; Fortuna aj Niké dávajú CS pod
@@ -34,7 +35,8 @@ SPORTS: dict[str, str] = {"Futbal": "soccer", "Hokej": "icehockey", "Tenis": "te
                           "E-športy": "esports"}
 SCORE_SPORTS = {"soccer"}       # skóre „1:2“ -> „1-2“ len tam, kde sa porovnáva s inými zdrojmi (matcher)
 URL_LIVE = "https://sport.synottip.sk/live/live-zapas/{}"   # jediná URL doložená NAVIGÁCIOU v HAR zázname
-NAMES, OVER_UNDER, LINES, EU_LINE, COMBO_SHAPE = "names", "over_under", "handicap", "eu_line", "combo"
+NAMES, OVER_UNDER, LINES, EU_LINE, COMBO_SHAPE, INTERVALS = (
+    "names", "over_under", "handicap", "eu_line", "combo", "intervals")
 # OfferItemState z app.min.js: 0 None, 1 Created, 2 Opened, 3 Suspended, 4 Closed (LIVE game aj kurz).
 # Created (1) sa správa ako pozastavený – kurzy ešte nie sú v predaji; PRE-MATCH proto stav ne posiela.
 _OPEN_STATES, _CLOSED_STATE = (0, 2), 4
@@ -65,31 +67,76 @@ E_EH = f"{E_HC}; záznam 17. 11. 2026 – „Tím 1/Remíza/Tím 2“ pri „Han
 E_COMBO = f"{E_REG}; záznam 17. 11. 2026 – výsledok kombinácie = tokeny už doložených trhov zápasu " \
           f"(19 „Tím 1/Remíza/Tím 2“, 25 „Nad/Pod (x)“, 64, 69), marginály implied pravdepodobností sedia s " \
           f"doloženými trhmi (44 do 2,3 p. b. proti 19/25, 484 do 2,0 p. b. proti 64/25, 485 do 2,0 p. b. proti " \
-          f"64/69) a ponúkaná sada výsledkov = presne dosiahnuteľné kombinácie (484 pri čiare 1.5 = 14, 485 pri " \
-          f"0.5 = 12, 484 pri 2.5 = 16) – čiary sú polové, žiadna časť sa nevracia"
+          f"64/69, 46 do 1,2 p. b. proti 64/19, 248 do 0,4 p. b. proti 81/89) a ponúkaná sada výsledkov = presne " \
+          f"dosiahnuteľné kombinácie – čiary sú polové, žiadna časť sa nevracia"
+# R19 dvojúrovňová politika: kanonická sémantika z jednoznačných natívnych záznamov sondy (probe_ext_*),
+# pričom písomné pravidlo vyhodnotenia riadneho dohrania stráži `settlement_tiers.py` (tieto rodiny ostávajú
+# `completed='unverified'`, kým ich nepokryje explicitný článok HP 2026).
+E_PROBE = "R19 dvojúrovňová politika: jednoznačný natívny tvar a konzistencia kurzov overené na sondách " \
+          "(prematch_ext_3925289, probe_ext_3906268/3966550/3990278/3993929); vyhodnotenie v settlement_tiers ostáva neoverené"
+E_HOKEJ_TEAM = f"{E_REG}; probe_ext_3906268 (Toronto Marlies - Rochester Americans): Tím1=domáci, Tím2=hostia " \
+               f"(favorit 19 2,29 < 2,49 sedí s Tím1 Nad 2.5 1,64 < Tím2 Nad 2.5 1,72 na všetkých 5 čiarach)"
+_BB_Q4_NOTE = "2. polčas / 4. štvrtina basketbalu: započítanie predĺženia nie je v HP doložené – zámerne neklasifikované"
 
 _1X2 = {"1": "home", "0": "draw", "2": "away"}        # synottip label remízy je „0“ (Tipos mal „x“)
 _12 = {"1": "home", "2": "away"}
+_DC = {"10": "1X", "02": "X2", "12": "12"}            # synottip dvojtip: 10/02/12 (nie Tipos 1x/x2)
+_YN = {"áno": "yes", "nie": "no"}
 _W3 = {"tím 1": "home", "remíza": "draw", "tím 2": "away"}   # slovné strany: EH aj tokeny kombinácií
 _OU_RE = re.compile(r"^(pod|nad) \(([+-]?\d+(?:\.\d+)?)\)$")      # „Pod (2.5)“ / „Nad (2.5)“
 _HC_RE = re.compile(r"^tím ([12]) \(([+-]?\d+(?:\.\d+)?)\)$")    # „Tím 1 (-1.5)“ / „Tím 2 (+1.5)“
 _EH_RE = re.compile(r"(\d+):(\d+)$")                             # „Handicap 0:1“ / „1. polčas - Handicap 1:0“
+_PERIOD_NUM_RE = re.compile(r"^(\d+)\. ")                        # „1. tretina“, „2. štvrtina“, „1. set - Víťaz“
 _COMBO_SPLIT = re.compile(r"\s*/\s*| a ")                         # „Tím 1 / Tím 2 a pod (1.5)“: token na časť
+_MARGIN_RE = re.compile(r"^tím ([12]) o (\d+)(?:-(\d+))?\+?$")   # „Tím 1 o 1“ / „Tím 2 o 3+“
+_COUNT_RE = re.compile(r"^(\d+)(?:-(\d+))?\+?$")                 # „0“ / „2-3“ / „5+“
+_RESIDUAL = ("iný", "iné")
 _SIDE = {"pod": "under", "nad": "over", "1": "home", "2": "away"}
+_INF = float("inf")
+
+
+def _interval_of(text: str, family: str) -> tuple[str, int | float, int | float] | None:
+    """Názov výsledku intervalového trhu -> (rola „od:do“, lo, hi); None = neznámy/reziduálny výber."""
+    if family == MARGIN:
+        if text == "remíza":
+            return interval_role(0, 0), 0, 0
+        hit = _MARGIN_RE.match(text)
+        if hit is None or len(hit.group(2)) > 9 or (hit.group(3) is not None and len(hit.group(3)) > 9):
+            return None
+        side, lo, hi = hit.group(1), int(hit.group(2)), int(hit.group(3) or hit.group(2))
+        if lo > hi:
+            return None
+        if text.endswith("+"):
+            if side == "1":
+                return interval_role(lo, _INF), lo, _INF
+            return interval_role(-_INF, -lo), -_INF, -lo
+        if side == "1":
+            return interval_role(lo, hi), lo, hi
+        return interval_role(-hi, -lo), -hi, -lo
+    hit = _COUNT_RE.match(text)
+    if hit is None or len(hit.group(1)) > 9 or (hit.group(2) is not None and len(hit.group(2)) > 9):
+        return None
+    lo, hi = int(hit.group(1)), int(hit.group(2) or hit.group(1))
+    if lo > hi:
+        return None
+    hi_v: int | float = _INF if text.endswith("+") else hi
+    return interval_role(lo, hi_v), lo, hi_v
 
 
 @dataclass(frozen=True)
 class Rule:
     semantics: Semantics             # bez čiary; pri totals/handicape ju doplní classify() z výsledkov
-    name: str                        # presný názov typu (casefold); „{…}“ = meno tímu zo zápasu
+    name: str                        # presný názov typu (casefold); „{…}“ = meno tímu/úsek/čiara
     evidence: str                    # KDE je ohlásený význam (herný plán, pole v dátach, záznam)
     roles: Mapping[str, str] | None = None   # NAMES: názov výsledku (casefold) -> rola
     shape: str = NAMES
+    periods: tuple[int, ...] | None = None   # povolené čísla úsekov pre {p} (napr. (1, 2, 3) blokuje Q4!)
 
 
 def _r(family: str, way: int, evidence: str, name: str, roles: Mapping[str, str] | None = None, shape: str = NAMES,
-       period: str = "match", scope: str = REGULATION, unit: str | None = None, side: str | None = None) -> Rule:
-    return Rule(Semantics(family, way, period, scope, unit, side=side), name, evidence, roles, shape)
+       period: str = MATCH, scope: str = REGULATION, unit: str | None = None, side: str | None = None,
+       periods: tuple[int, ...] | None = None) -> Rule:
+    return Rule(Semantics(family, way, period, scope, unit, side=side), name, evidence, roles, shape, periods)
 
 
 def _c(evidence: str, name: str, *parts: Semantics) -> Rule:
@@ -97,9 +144,12 @@ def _c(evidence: str, name: str, *parts: Semantics) -> Rule:
     return Rule(Semantics(COMBO, math.prod(p.way for p in parts), parts=parts), name, evidence, None, COMBO_SHAPE)
 
 
-# (meno športu, natívny typ) -> pravidlo. Len kombináce s doloženým vyhodnotením v HP 2026 a presnou
-# názvovou sadou výsledkov v záznamoch; všetko ostatné ostáva bez významu s dôvodom (KNOWN_UNMAPPED/UNVERIFIED).
+# (meno športu, natívny typ) -> pravidlo. Dvojúrovňová politika R19: kanonická sémantika len pre
+# jednoznačné, na sondách overené trhy; vyhodnotenie riadneho dohrania stráži `settlement_tiers.py`.
+# Nejednoznačné/nekompatibilné trhy (Safebet 2629, hokej OT+SO 101/102, basketbal 2H/Q4, multigóly 55,
+# dvojtipové kombinácie 53/54) ostávajú zámerne bez významu s dôvodom v SPORT_UNMAPPED / KNOWN_UNMAPPED.
 RULES: dict[tuple[str, str], Rule] = {
+    # --- Futbal: HP 2026 doložené ---
     ("Futbal", "19"): _r(WINNER, 3, f"{E_REG}; záznam: Zápas 1/0/2", "zápas", _1X2),
     ("Futbal", "24"): _r(HANDICAP, 2, f"{E_HC} (futbal: góly)", "handicap", shape=LINES, unit="goals"),
     ("Futbal", "25"): _r(TOTALS, 2, f"{E_REG}; záznam: Pod (x)/Nad (x) počtu gólov", "celkový počet gólov",
@@ -133,36 +183,164 @@ RULES: dict[tuple[str, str], Rule] = {
                           period="half2", unit="goals"),
     ("Futbal", "44"): _c(E_COMBO, "1x2 a celkový počet gólov", Semantics(WINNER, 3),
                          Semantics(TOTALS, 2, unit="goals")),
+    ("Futbal", "46"): _c(f"{E_COMBO}; {E_PART}", "1. polčas / zápas", Semantics(WINNER, 3, "half1"),
+                         Semantics(WINNER, 3)),
+    ("Futbal", "78"): _c(f"{E_COMBO}; {E_PART}", "1. polčas - výsledok a počet gólov",
+                         Semantics(WINNER, 3, "half1"), Semantics(TOTALS, 2, "half1", unit="goals")),
+    ("Futbal", "248"): _c(f"{E_COMBO}; {E_HALF}", "2. polčas - výsledok a počet gólov",
+                          Semantics(WINNER, 3, "half2"), Semantics(TOTALS, 2, "half2", unit="goals")),
     ("Futbal", "484"): _c(E_COMBO, "1. polčas / zápas a celkový počet gólov", Semantics(WINNER, 3, "half1"),
                           Semantics(WINNER, 3), Semantics(TOTALS, 2, unit="goals")),
     ("Futbal", "485"): _c(E_COMBO, "1. polčas / zápas a počet gólov v 1. polčase", Semantics(WINNER, 3, "half1"),
                           Semantics(WINNER, 3), Semantics(TOTALS, 2, "half1", unit="goals")),
+    # --- Futbal: R19 jednoznačná kanonická sémantika (settlement_tiers: unverified) ---
+    ("Futbal", "20"): _r(DOUBLE_CHANCE, 3, E_PROBE, "dvojtip", _DC),
+    ("Futbal", "66"): _r(DOUBLE_CHANCE, 3, E_PROBE, "1. polčas - dvojtip", _DC, period="half1"),
+    ("Futbal", "82"): _r(DOUBLE_CHANCE, 3, E_PROBE, "2. polčas - dvojtip", _DC, period="half2"),
+    ("Futbal", "21"): _r(DRAW_NO_BET, 2, E_PROBE, "stávka bez remízy", _12),
+    ("Futbal", "67"): _r(DRAW_NO_BET, 2, E_PROBE, "1. polčas - stávka bez remízy", _12, period="half1"),
+    ("Futbal", "83"): _r(DRAW_NO_BET, 2, E_PROBE, "2. polčas - stávka bez remízy", _12, period="half2"),
+    ("Futbal", "36"): _r(BTTS, 2, E_PROBE, "obaja dajú gól", _YN),
+    ("Futbal", "74"): _r(BTTS, 2, E_PROBE, "1. polčas - obaja dajú gól", _YN, period="half1"),
+    ("Futbal", "94"): _r(BTTS, 2, E_PROBE, "2. polčas - obaja dajú gól", _YN, period="half2"),
+    ("Futbal", "42"): _c(E_PROBE, "výsledok a obaja dajú gól", Semantics(WINNER, 3), Semantics(BTTS, 2)),
+    ("Futbal", "43"): _c(E_PROBE, "počet gólov v zápase a obaja dajú gól",
+                         Semantics(TOTALS, 2, unit="goals"), Semantics(BTTS, 2)),
+    ("Futbal", "77"): _c(E_PROBE, "1. polčas - výsledok a obaja dajú gól",
+                         Semantics(WINNER, 3, "half1"), Semantics(BTTS, 2, "half1")),
+    ("Futbal", "247"): _c(E_PROBE, "2. polčas - výsledok a obaja dajú gól",
+                          Semantics(WINNER, 3, "half2"), Semantics(BTTS, 2, "half2")),
+    ("Futbal", "57"): _c(E_PROBE, "obaja dajú gól v 1. polčase / 2. polčase",
+                         Semantics(BTTS, 2, "half1"), Semantics(BTTS, 2, "half2")),
+    ("Futbal", "23"): _r(MARGIN, 1, E_PROBE, "víťazný rozdiel", shape=INTERVALS, unit="goals"),
+    ("Futbal", "29"): _r(RANGE, 1, E_PROBE, "presný počet gólov", shape=INTERVALS, unit="goals"),
+    ("Futbal", "32"): _r(RANGE, 1, E_PROBE, "rozpätie gólov", shape=INTERVALS, unit="goals"),
+    ("Futbal", "72"): _r(RANGE, 1, E_PROBE, "1. polčas - presný počet gólov", shape=INTERVALS,
+                         period="half1", unit="goals"),
+    ("Futbal", "92"): _r(RANGE, 1, E_PROBE, "2. polčas - presný počet gólov", shape=INTERVALS,
+                         period="half2", unit="goals"),
+    # --- Hokej: riadny čas 60 min + 1.-3. tretina (bez OT/SO 101/102!) ---
     ("Hokej", "19"): _r(WINNER, 3, f"{E_REG}; záznam: Zápas 1/0/2 (tri výsledky, lebo remíza po 60 min)", "zápas", _1X2),
     ("Hokej", "24"): _r(HANDICAP, 2, f"{E_HC} (hokej: góly, 60 min)", "handicap", shape=LINES, unit="goals"),
     ("Hokej", "25"): _r(TOTALS, 2, f"{E_REG}; góly v 60 min (variant „vrátane predĺženia“ je iný typ)",
                         "celkový počet gólov", shape=OVER_UNDER, unit="goals"),
+    ("Hokej", "27"): _r(TOTALS, 2, E_HOKEJ_TEAM, "tím1 celkový počet gólov", shape=OVER_UNDER,
+                        unit="goals", side="home"),
+    ("Hokej", "28"): _r(TOTALS, 2, E_HOKEJ_TEAM, "tím2 celkový počet gólov", shape=OVER_UNDER,
+                        unit="goals", side="away"),
     ("Hokej", "100"): _r(WINNER, 2, E_OT, "víťaz (vrátane predĺženia a nájazdov)", _12, scope=OVERTIME),
+    ("Hokej", "20"): _r(DOUBLE_CHANCE, 3, E_PROBE, "dvojtip", _DC),
+    ("Hokej", "21"): _r(DRAW_NO_BET, 2, E_PROBE, "stávka bez remízy", _12),
+    ("Hokej", "36"): _r(BTTS, 2, E_PROBE, "obaja dajú gól", _YN),
+    ("Hokej", "22"): _r(HANDICAP, 3, E_PROBE, "handicap {a}:{b}", shape=EU_LINE, unit="goals"),
+    ("Hokej", "23"): _r(MARGIN, 1, E_PROBE, "víťazný rozdiel", shape=INTERVALS, unit="goals"),
+    ("Hokej", "44"): _c(E_PROBE, "1x2 a celkový počet gólov", Semantics(WINNER, 3),
+                        Semantics(TOTALS, 2, unit="goals")),
+    ("Hokej", "105"): _r(WINNER, 3, E_PROBE, "{p}. tretina", _1X2, period="period{p}", periods=(1, 2, 3)),
+    ("Hokej", "107"): _r(TOTALS, 2, E_PROBE, "1. tretina - počet gólov", shape=OVER_UNDER,
+                         period="period1", unit="goals"),
+    ("Hokej", "108"): _r(TOTALS, 2, E_PROBE, "2. tretina - počet gólov", shape=OVER_UNDER,
+                         period="period2", unit="goals"),
+    ("Hokej", "109"): _r(TOTALS, 2, E_PROBE, "3. tretina - počet gólov", shape=OVER_UNDER,
+                         period="period3", unit="goals"),
+    ("Hokej", "110"): _r(BTTS, 2, E_PROBE, "{p}. tretina - obaja dajú gól", _YN,
+                         period="period{p}", periods=(1, 2, 3)),
+    ("Hokej", "112"): _r(DRAW_NO_BET, 2, E_PROBE, "{p}. tretina - stávka bez remízy", _12,
+                         period="period{p}", periods=(1, 2, 3)),
+    ("Hokej", "113"): _r(HANDICAP, 2, E_PROBE, "1. tretina - handicap", shape=LINES, period="period1", unit="goals"),
+    ("Hokej", "114"): _r(HANDICAP, 2, E_PROBE, "2. tretina - handicap", shape=LINES, period="period2", unit="goals"),
+    ("Hokej", "115"): _r(HANDICAP, 2, E_PROBE, "3. tretina - handicap", shape=LINES, period="period3", unit="goals"),
+    ("Hokej", "117"): _r(DOUBLE_CHANCE, 3, E_PROBE, "{p}. tretina - dvojtip", _DC,
+                         period="period{p}", periods=(1, 2, 3)),
+    ("Hokej", "430"): _r(TOTALS, 2, E_PROBE, "1. tretina - {home} počet gólov", shape=OVER_UNDER,
+                         period="period1", unit="goals", side="home"),
+    ("Hokej", "431"): _r(TOTALS, 2, E_PROBE, "1. tretina - {away} počet gólov", shape=OVER_UNDER,
+                         period="period1", unit="goals", side="away"),
+    ("Hokej", "438"): _r(TOTALS, 2, E_PROBE, "2. tretina - {home} počet gólov", shape=OVER_UNDER,
+                         period="period2", unit="goals", side="home"),
+    ("Hokej", "439"): _r(TOTALS, 2, E_PROBE, "2. tretina - {away} počet gólov", shape=OVER_UNDER,
+                         period="period2", unit="goals", side="away"),
+    ("Hokej", "441"): _r(TOTALS, 2, E_PROBE, "3. tretina - {home} počet gólov", shape=OVER_UNDER,
+                         period="period3", unit="goals", side="home"),
+    ("Hokej", "442"): _r(TOTALS, 2, E_PROBE, "3. tretina - {away} počet gólov", shape=OVER_UNDER,
+                         period="period3", unit="goals", side="away"),
+    # --- Basketbal: výslovné OT zápasu (13/182/183/184/185) + jednoznačný 1H a Q1-Q3 (BEZ 2H a Q4!) ---
     ("Basketbal", "19"): _r(WINNER, 3, f"{E_REG}; basketbal: remíza po predĺžení nie je možná, „Zápas“ je 40 min",
                             "zápas", _1X2),
     ("Basketbal", "13"): _r(WINNER, 2, E_OT, "víťaz (vrátane predĺženia)", _12, scope=OVERTIME),
     ("Basketbal", "182"): _r(HANDICAP, 2, f"{E_OT} (basketbal: body)", "handicap (vrátane predĺženia)",
                              shape=LINES, scope=OVERTIME, unit="points"),
+    ("Basketbal", "183"): _r(TOTALS, 2, f"{E_OT}; {E_PROBE}", "počet bodov (vrátane predĺženia)",
+                             shape=OVER_UNDER, scope=OVERTIME, unit="points"),
+    ("Basketbal", "184"): _r(TOTALS, 2, f"{E_OT}; {E_PROBE}", "{home} počet bodov (vrátane predĺženia)",
+                             shape=OVER_UNDER, scope=OVERTIME, unit="points", side="home"),
+    ("Basketbal", "185"): _r(TOTALS, 2, f"{E_OT}; {E_PROBE}", "{away} počet bodov (vrátane predĺženia)",
+                             shape=OVER_UNDER, scope=OVERTIME, unit="points", side="away"),
+    ("Basketbal", "64"): _r(WINNER, 3, E_PROBE, "1. polčas", _1X2, period="half1"),
+    ("Basketbal", "67"): _r(DRAW_NO_BET, 2, E_PROBE, "1. polčas - stávka bez remízy", _12, period="half1"),
+    ("Basketbal", "68"): _r(HANDICAP, 2, E_PROBE, "1. polčas - handicap", shape=LINES, period="half1", unit="points"),
+    ("Basketbal", "69"): _r(TOTALS, 2, E_PROBE, "1. polčas - počet bodov", shape=OVER_UNDER,
+                            period="half1", unit="points"),
+    ("Basketbal", "70"): _r(TOTALS, 2, E_PROBE, "1. polčas - tím1 počet bodov", shape=OVER_UNDER,
+                            period="half1", unit="points", side="home"),
+    ("Basketbal", "71"): _r(TOTALS, 2, E_PROBE, "1. polčas - tím2 počet bodov", shape=OVER_UNDER,
+                            period="half1", unit="points", side="away"),
+    ("Basketbal", "187"): _r(WINNER, 3, E_PROBE, "{p}. štvrtina", _1X2, period="quarter{p}", periods=(1, 2, 3)),
+    ("Basketbal", "188"): _r(DRAW_NO_BET, 2, E_PROBE, "{p}. štvrtina - stávka bez remízy", _12,
+                             period="quarter{p}", periods=(1, 2, 3)),
+    ("Basketbal", "189"): _r(HANDICAP, 2, E_PROBE, "1. štvrtina - handicap", shape=LINES,
+                             period="quarter1", unit="points"),
+    ("Basketbal", "190"): _r(HANDICAP, 2, E_PROBE, "2. štvrtina - handicap", shape=LINES,
+                             period="quarter2", unit="points"),
+    ("Basketbal", "191"): _r(HANDICAP, 2, E_PROBE, "3. štvrtina - handicap", shape=LINES,
+                             period="quarter3", unit="points"),
+    ("Basketbal", "194"): _r(TOTALS, 2, E_PROBE, "{p}. štvrtina - {home} počet bodov", shape=OVER_UNDER,
+                             period="quarter{p}", unit="points", side="home", periods=(1, 2, 3)),
+    ("Basketbal", "195"): _r(TOTALS, 2, E_PROBE, "{p}. štvrtina - {away} počet bodov", shape=OVER_UNDER,
+                             period="quarter{p}", unit="points", side="away", periods=(1, 2, 3)),
+    ("Basketbal", "243"): _r(TOTALS, 2, E_PROBE, "1. štvrtina - počet bodov", shape=OVER_UNDER,
+                             period="quarter1", unit="points"),
+    ("Basketbal", "244"): _r(TOTALS, 2, E_PROBE, "2. štvrtina - počet bodov", shape=OVER_UNDER,
+                             period="quarter2", unit="points"),
+    ("Basketbal", "245"): _r(TOTALS, 2, E_PROBE, "3. štvrtina - počet bodov", shape=OVER_UNDER,
+                             period="quarter3", unit="points"),
+    # --- Hádzaná ---
     ("Hádzaná", "19"): _r(WINNER, 3, f"{E_REG}; hádzaná: riadny čas", "zápas", _1X2),
     ("Hádzaná", "24"): _r(HANDICAP, 2, f"{E_HC} (hádzaná: góly)", "handicap", shape=LINES, unit="goals"),
     ("Hádzaná", "25"): _r(TOTALS, 2, f"{E_REG}; hádzaná: góly", "celkový počet gólov", shape=OVER_UNDER,
                           unit="goals"),
+    # --- Tenis (scope=na) ---
     ("Tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po predpísaných setoch", "víťaz zápasu", _12,
-                       scope="na"),
-    ("Volejbal", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope="na"),
-    ("Stolný tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope="na"),
+                       scope=NOT_APPLICABLE),
+    ("Tenis", "3"): _r(HANDICAP, 2, E_PROBE, "gemy - handicap", shape=LINES, scope=NOT_APPLICABLE, unit="games"),
+    ("Tenis", "4"): _r(TOTALS, 2, E_PROBE, "celkový počet gemov", shape=OVER_UNDER, scope=NOT_APPLICABLE, unit="games"),
+    ("Tenis", "6"): _r(WINNER, 2, E_PROBE, "{p}. set - víťaz", _12, period="set{p}",
+                       scope=NOT_APPLICABLE, periods=(1, 2, 3, 4, 5)),
+    ("Tenis", "7"): _r(TOTALS, 2, E_PROBE, "1. set - počet gemov", shape=OVER_UNDER,
+                       period="set1", scope=NOT_APPLICABLE, unit="games"),
+    ("Tenis", "9"): _r(HANDICAP, 2, E_PROBE, "sety - handicap", shape=LINES, scope=NOT_APPLICABLE, unit="sets"),
+    ("Tenis", "170"): _r(TOTALS, 2, E_PROBE, "{home} počet gemov", shape=OVER_UNDER,
+                         scope=NOT_APPLICABLE, unit="games", side="home"),
+    ("Tenis", "171"): _r(TOTALS, 2, E_PROBE, "{away} počet gemov", shape=OVER_UNDER,
+                         scope=NOT_APPLICABLE, unit="games", side="away"),
+    ("Tenis", "175"): _r(HANDICAP, 2, E_PROBE, "1. set - gemy handicap", shape=LINES,
+                         period="set1", scope=NOT_APPLICABLE, unit="games"),
+    ("Tenis", "350"): _r(TOTALS, 2, E_PROBE, "počet setov", shape=OVER_UNDER, scope=NOT_APPLICABLE, unit="sets"),
+    # --- Volejbal & Stolný tenis ---
+    ("Volejbal", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope=NOT_APPLICABLE),
+    ("Stolný tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope=NOT_APPLICABLE),
 }
-# Typy, ktoré poznáme, ale zámerne neklasifikujeme – dôvod sa objaví v prehľade pokrytia a v Review Queue.
-# Wave 2B zásada: sémantika len z písomného pravidla vyhodnotenia v HP SYNOTtip 2026. Zhoda cien/názvov
-# s inou stávkovkou ani cenová konzistencia voči inému trhu nie sú dôkaz vyhodnotenia.
+# Športovo špecifické zámerné vylúčenia (prednosť pred KNOWN_UNMAPPED): napr. basketbal 2. polčas / 4. štvrtina.
+SPORT_UNMAPPED: dict[tuple[str, str], str] = {
+    ("Basketbal", "81"): _BB_Q4_NOTE,
+    ("Basketbal", "83"): _BB_Q4_NOTE,
+    ("Basketbal", "85"): _BB_Q4_NOTE,
+    ("Basketbal", "89"): _BB_Q4_NOTE,
+    ("Basketbal", "192"): _BB_Q4_NOTE,
+    ("Basketbal", "246"): _BB_Q4_NOTE,
+}
+# Typy, ktoré poznáme, ale zámerne neklasifikujeme (globálne alebo pre iný šport) – dôvod ide do Review Queue.
 KNOWN_UNMAPPED: dict[str, str] = {
-    "20": "dvojtip (10/12/02): herný plán SYNOTtip vyhodnotenie nedefinuje",
-    "21": "stávka bez remízy (1/2): herný plán menuje (čl. 8 písm. I.d), vyhodnotenie nedefinuje",
-    "36": "obaja dajú gól (Áno/Nie): herný plán vyhodnotenie nedefinuje",
     "45": "presný výsledok – scanner neporovnáva",
     "2629": "Safebet 2+ (herný plán čl. 15.6/15.8): rieši sa aj predčasne, nie je porovnateľný",
     "478": "bez stávky na tím (Remíza/Tím X): vyhodnotenie nedefinované",
@@ -175,79 +353,24 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "211": "rohy - handicap: scanner neporovnáva",
     "53": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "54": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
-    "66": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
-    "82": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "246": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "249": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "482": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "483": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
-    # Wave 2B (5. 12. 2026) – doložené v produkčnej sonde probe1, bez písomného pravidla HP:
-    "67": "stávka bez remízy v časti zápasu: HP vyhodnotenie nedefinuje (ako typ 21)",
-    "83": "stávka bez remízy v časti zápasu: HP vyhodnotenie nedefinuje (ako typ 21)",
-    "112": "stávka bez remízy v tretine: HP vyhodnotenie nedefinuje (ako typ 21)",
-    "117": "dvojtip v tretine: HP vyhodnotenie nedefinuje (ako typ 20)",
-    "188": "stávka bez remízy vo štvrtine: HP vyhodnotenie nedefinuje (ako typ 21)",
-    "74": "obaja dajú gól v 1. polčase: HP vyhodnotenie nedefinuje (ako typ 36)",
-    "94": "obaja dajú gól v 2. polčase: HP vyhodnotenie nedefinuje (ako typ 36)",
-    "110": "obaja dajú gól v tretine: HP vyhodnotenie nedefinuje (ako typ 36)",
     "101": "handicap vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do náskoku HP nedoložuje",
     "102": "počet gólov vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do počtu HP nedoložuje",
-    "105": "výsledok tretiny: HP čl. 8 písm. I.d menuje len „1. polčas“ – tretina/štvrtina/set v texte nedoložené",
-    "187": "výsledok štvrtiny: HP čl. 8 písm. I.d menuje len „1. polčas“ – štvrtina v texte nedoložená",
-    "183": "počet bodov vrátane predĺženia: rozsah z názvu, ale klauzula HP o počítaní bodov predĺženia nedoložená",
-    "184": "počet bodov tímu vrátane predĺženia: ako typ 183",
-    "185": "počet bodov tímu vrátane predĺženia: ako typ 183",
-    "23": "víťazný rozdiel (intervaly): klauzula HP o rozdielových/intervalových trhoch nedoložená",
-    "29": "presný počet gólov (intervaly): klauzula HP o intervalových trhoch nedoložená",
-    "32": "rozpätie gólov (intervaly): klauzula HP o intervalových trhoch nedoložená",
     "55": "multigóly: pásma sa prekrývajú (1-2, 1-3, 2-3…) – nie sú rozkladom jedného počtu, scanner neporovnáva",
-    "72": "presný počet gólov v polčase (intervaly): ako typ 29",
-    "92": "presný počet gólov v polčase (intervaly): ako typ 29",
-    "42": "výsledok a obaja dajú gól: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
-    "43": "počet gólov a obaja dajú gól: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
-    "77": "výsledok a obaja dajú gól v časti: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
-    "247": "výsledok a obaja dajú gól v časti: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
-    "57": "obaja dajú gól v oboch polčasoch: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
-    "3": "gemy - handicap (tenis): klauzula HP o gemoch nedoložená",
-    "4": "celkový počet gemov (tenis): klauzula HP o gemoch nedoložená",
-    "6": "víťaz setu: HP čl. 8 písm. I.d menuje len polčas – set v texte nedoložený",
-    "7": "počet gemov v sete: ako typ 6 a 4",
-    "9": "sety - handicap: klauzula HP o setoch nedoložená",
-    "196": "body - handicap (volejbal/stolný tenis): klauzula HP o bodoch/setoch nedoložená",
-    "197": "celkový počet bodov: klauzula HP o bodoch volejbalu/stolného tenisu nedoložená",
-    "265": "handicap bodov v sete: ako typ 6 a 196",
-    "266": "počet bodov v sete: ako typ 6 a 197",
-    "277": "víťaz setu (stolný tenis): ako typ 6",
-    "279": "handicap bodov v sete (stolný tenis): ako typ 265",
-    "280": "počet bodov v sete (stolný tenis): ako typ 266",
-    "350": "počet setov: klauzula HP o setoch nedoložená",
-    "170": "počet gemov hráča: HP hráčske trhy nedefinuje",
-    "171": "počet gemov hráča: HP hráčske trhy nedefinuje",
-    "430": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
-    "431": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
-    "438": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
-    "439": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
-    "441": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
-    "442": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
-    "189": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "190": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "191": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "192": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "243": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "244": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "245": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "427": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
-    "194": "počet bodov tímu vo štvrtine: ako typ 187 (štvrtina nedoložená)",
-    "195": "počet bodov tímu vo štvrtine: ako typ 187 (štvrtina nedoložená)",
-    "2370": "výsledok a počet bodov štvrtiny: kombinácia nedoložených častí (štvrtina)",
-    "2372": "výsledok a počet bodov polčasu basketbalu: kombinácia; rozsah počtu (riadny čas/s predĺžením) nedoložený",
-    "107": "počet gólov v tretine: ako typ 105 (tretina nedoložená)",
-    "108": "počet gólov v tretine: ako typ 105 (tretina nedoložená)",
-    "109": "počet gólov v tretine: ako typ 105 (tretina nedoložená)",
-    "113": "handicap tretiny: ako typ 105 (tretina nedoložená)",
-    "114": "handicap tretiny: ako typ 105 (tretina nedoložená)",
-    "115": "handicap tretiny: ako typ 105 (tretina nedoložená)",
-    "175": "handicap gemov v sete: ako typ 6 a 3",
+    "192": _BB_Q4_NOTE,
+    "196": "body - handicap (volejbal/stolný tenis): neoverené bez sondy",
+    "197": "celkový počet bodov (volejbal/stolný tenis): neoverené bez sondy",
+    "265": "handicap bodov v sete (volejbal): neoverené bez sondy",
+    "266": "počet bodov v sete (volejbal): neoverené bez sondy",
+    "277": "víťaz setu (stolný tenis): neoverené bez sondy",
+    "279": "handicap bodov v sete (stolný tenis): neoverené bez sondy",
+    "280": "počet bodov v sete (stolný tenis): neoverené bez sondy",
+    "427": "počet bodov štvrtiny: neoverený variant",
+    "2370": "výsledok a počet bodov štvrtiny: neoverené bez sondy",
+    "2372": "výsledok a počet bodov polčasu basketbalu: neoverené bez sondy",
 }
 UNVERIFIED = "typ trhu nie je overený"
 
@@ -270,20 +393,43 @@ def _clean_id(value: Any) -> str | None:
     return s or None
 
 
-def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]]
+def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]],
+             home: str | None = None, away: str | None = None
              ) -> tuple[Semantics | None, dict[str, str], str | None]:
     """-> (význam, TipID -> rola, dôvod chýbajúceho významu). Pri každej pochybnosti vráť dôvod."""
     rule = RULES.get((sport, type_id))
     if rule is None:
-        return None, {}, KNOWN_UNMAPPED.get(type_id, UNVERIFIED)
-    want, fill = rule.name, ()
-    if "{a}" in want:                     # európsky handicap: čiara je v názve typu („Handicap 0:2“)
-        hit = _EH_RE.search(_norm(name))
-        if hit is None or len(hit.group(1)) > 9 or len(hit.group(2)) > 9:
+        return None, {}, SPORT_UNMAPPED.get((sport, type_id), KNOWN_UNMAPPED.get(type_id, UNVERIFIED))
+    want, fill = rule.name, {}
+    norm_name = _norm(name)
+    if "{" in want:
+        if "{home}" in want or "{away}" in want:
+            teams = _norm(home), _norm(away)
+            if not all(teams) or teams[0] == teams[1]:
+                return None, {}, "tímy zápasu sa nedajú rozlíšiť"
+            fill["home"], fill["away"] = teams
+        if "{p}" in want:                     # obdobie podľa názvu („1.–3. tretina“, „1.–3. štvrtina“, „1.–5. set“)
+            hit = _PERIOD_NUM_RE.match(norm_name)
+            if hit is None or len(hit.group(1)) > 2:
+                return None, {}, "názov typu trhu nesedí s pravidlom"
+            pnum = int(hit.group(1))
+            if rule.periods is not None and pnum not in rule.periods:
+                if sport == "Basketbal" and pnum == 4:
+                    return None, {}, _BB_Q4_NOTE
+                return None, {}, "názov typu trhu nesedí s pravidlom"
+            fill["p"] = hit.group(1)
+        if "{a}" in want:                     # európsky handicap: čiara je v názve typu („Handicap 0:2“)
+            hit = _EH_RE.search(norm_name)
+            if hit is None or len(hit.group(1)) > 9 or len(hit.group(2)) > 9:
+                return None, {}, "názov typu trhu nesedí s pravidlom"
+            fill["a"], fill["b"] = hit.group(1), hit.group(2)
+        want = want.format(**fill)
+    sem = rule.semantics
+    if "{" in sem.period:
+        if "p" not in fill:
             return None, {}, "názov typu trhu nesedí s pravidlom"
-        fill = hit.groups()
-        want = want.format(a=fill[0], b=fill[1])
-    if _norm(name) != want:
+        sem = replace(sem, period=sem.period.format(p=fill["p"]))
+    if norm_name != want:
         return None, {}, "názov typu trhu nesedí s pravidlom"
     if any(not isinstance(o, Mapping) for o in odds):
         return None, {}, "neočakávané výsledky"
@@ -294,14 +440,36 @@ def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]]
     if rule.shape == NAMES:
         if set(names) != set(rule.roles or ()):
             return None, {}, "neočakávaná sada výsledkov"
-        return rule.semantics, {i: rule.roles[n] for i, n in zip(ids, names)}, None
+        return sem, {i: rule.roles[n] for i, n in zip(ids, names)}, None
+    if rule.shape == INTERVALS:           # intervaly rozdielu (23) / počtu (29/32/72/92); „Iný“ bez roly
+        roles: dict[str, str] = {}
+        bounds: list[tuple[int | float, int | float]] = []
+        for tip, text in zip(ids, names):
+            parsed = _interval_of(text, sem.family)
+            if parsed is None:
+                if text not in _RESIDUAL:
+                    return None, {}, "neočakávané výsledky"
+                continue
+            role, lo, hi = parsed
+            if role in roles.values():
+                return None, {}, "duplicitné výsledky"
+            roles[tip] = role
+            bounds.append((lo, hi))
+        if not roles:
+            return None, {}, "neočakávané výsledky"
+        if sem.family == RANGE:
+            bounds.sort()
+            for (_, prev_hi), (next_lo, _) in zip(bounds, bounds[1:]):
+                if not (prev_hi < next_lo):
+                    return None, {}, "neočakávané výsledky"
+        return sem, roles, None
     if rule.shape == EU_LINE:             # „Tím 1/Remíza/Tím 2“; čiara domácich = a − b
         if set(names) != set(_W3):
             return None, {}, "neočakávaná sada výsledkov"
-        line = float(int(fill[0]) - int(fill[1]))
-        return replace(rule.semantics, line=line + 0.0), {i: _W3[n] for i, n in zip(ids, names)}, None
+        line = float(int(fill["a"]) - int(fill["b"]))
+        return replace(sem, line=line + 0.0), {i: _W3[n] for i, n in zip(ids, names)}, None
     if rule.shape == COMBO_SHAPE:         # „Tím 1 / Tím 2 a pod (1.5)“: jeden token na časť, v poradí častí
-        parts, out, lines = rule.semantics.parts, {}, set()
+        parts, out, lines = sem.parts, {}, set()
         for tip, text in zip(ids, names):
             tokens = _COMBO_SPLIT.split(text)
             if len(tokens) != len(parts):
@@ -317,6 +485,10 @@ def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]]
                         return None, {}, "rôzne čiary alebo nie polová čiara"
                     role.append(_SIDE[hit_ou.group(1)])
                     lines.add(val)
+                elif part.family == BTTS:
+                    if token not in _YN:
+                        return None, {}, "neočakávané výsledky"
+                    role.append(_YN[token])
                 elif token not in _W3:
                     return None, {}, "neočakávané výsledky"
                 else:
@@ -324,32 +496,35 @@ def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]]
             if "+".join(role) in out.values():
                 return None, {}, "duplicitné výsledky"
             out[tip] = "+".join(role)
-        if len(lines) != 1:
-            return None, {}, "rôzne čiary alebo nie polová čiara"
-        line = next(iter(lines))
-        if not math.isfinite(line) or line < 0 or (2 * line) % 2 != 1:
-            return None, {}, "rôzne čiary alebo nie polová čiara"
-        return replace(rule.semantics, parts=tuple(replace(p, line=line) if p.family == TOTALS else p
-                                                   for p in parts)), out, None
+        if not out:
+            return None, {}, "neočakávané výsledky"
+        if any(p.family == TOTALS for p in parts):
+            if len(lines) != 1:
+                return None, {}, "rôzne čiary alebo nie polová čiara"
+            line = next(iter(lines))
+            if not math.isfinite(line) or line < 0 or (2 * line) % 2 != 1:
+                return None, {}, "rôzne čiary alebo nie polová čiara"
+            parts = tuple(replace(p, line=line) if p.family == TOTALS else p for p in parts)
+        return replace(sem, parts=parts), out, None
     pattern = _OU_RE if rule.shape == OVER_UNDER else _HC_RE
-    roles: dict[str, str] = {}
-    lines: dict[str, float] = {}
+    roles = {}
+    lines_map: dict[str, float] = {}
     for tip, text in zip(ids, names):
         hit = pattern.match(text)
-        if hit is None or _SIDE[hit.group(1)] in lines:
+        if hit is None or _SIDE[hit.group(1)] in lines_map:
             return None, {}, "neočakávané výsledky"
         val = float(hit.group(2))
         if not math.isfinite(val):
             return None, {}, "neočakávané výsledky"
         roles[tip] = _SIDE[hit.group(1)]
-        lines[roles[tip]] = val
+        lines_map[roles[tip]] = val
     if rule.shape == OVER_UNDER:
-        if set(lines) != {"over", "under"} or lines["over"] != lines["under"] or lines["over"] < 0:
+        if set(lines_map) != {"over", "under"} or lines_map["over"] != lines_map["under"] or lines_map["over"] < 0:
             return None, {}, "chýba strana alebo rôzne čiary"
-        return replace(rule.semantics, line=lines["over"]), roles, None
-    if set(lines) != {"home", "away"} or lines["home"] != -lines["away"]:
+        return replace(sem, line=lines_map["over"]), roles, None
+    if set(lines_map) != {"home", "away"} or lines_map["home"] != -lines_map["away"]:
         return None, {}, "handicap strán nie je zrkadlový"
-    return replace(rule.semantics, line=lines["home"] + 0.0), roles, None      # + 0.0: -0.0 -> 0.0
+    return replace(sem, line=lines_map["home"] + 0.0), roles, None      # + 0.0: -0.0 -> 0.0
 
 
 def _status(*states: Any) -> str:
@@ -386,11 +561,11 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
 
 
 def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail: Mapping[str, Any],
-           transport: str, observed_at: float = 0.0) -> Market:
+           transport: str, observed_at: float = 0.0, *, home: str | None = None, away: str | None = None) -> Market:
     type_id, name = type_of(game), str(game.get("Name") or detail.get("Name") or "")
     raw_odds = detail.get("OddsList")
     odds = [o for o in raw_odds if isinstance(o, Mapping)] if isinstance(raw_odds, (list, tuple)) else []
-    sem, roles, note = classify(sport, type_id, name, odds)
+    sem, roles, note = classify(sport, type_id, name, odds, home=home, away=away)
     pairs = [("game", game.get("ID")), ("group", group.get("Name")), ("line_number", detail.get("LineNumber")),
              ("suspended", detail.get("Suspended"))]
     pairs += [(k + "_state", v) for k, v in (("game", game.get("State")), ("detail", detail.get("State")))
@@ -411,7 +586,8 @@ def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail
                   observed_at=observed_at)
 
 
-def _markets(sport: str, event: Mapping[str, Any], transport: str, observed_at: float = 0.0) -> tuple[Market, ...]:
+def _markets(sport: str, event: Mapping[str, Any], transport: str, observed_at: float = 0.0, *,
+             home: str | None = None, away: str | None = None) -> tuple[Market, ...]:
     """Všetky detaily zápasu; opakované detaily (rovnaké ID v Skupine NOVÉ) sa berie prvý výskyt."""
     seen: set[str] = set()
     out = []
@@ -437,7 +613,7 @@ def _markets(sport: str, event: Mapping[str, Any], transport: str, observed_at: 
                 if did is None or did in seen:
                     continue
                 seen.add(did)
-                out.append(market(sport, group, game, detail, transport, observed_at))
+                out.append(market(sport, group, game, detail, transport, observed_at, home=home, away=away))
     return tuple(out)
 
 
@@ -489,7 +665,7 @@ def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str
     name = str(event.get("Name") or "")
     home, away = _teams(name)
     stamp = confirmed_at if observed_at is None else observed_at     # čas prijatia obsahu (nie vymyslená čerstvosť)
-    markets = _markets(sport, event, "rest:event", stamp)
+    markets = _markets(sport, event, "rest:event", stamp, home=home, away=away)
     league = [b for b in (path[1:] if isinstance(path, (list, tuple)) else ()) if isinstance(b, Mapping)]
     raw_declared = event.get("DetailCount")
     declared = raw_declared if type(raw_declared) is int and raw_declared >= 0 else None
@@ -520,7 +696,7 @@ def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, An
     name = str(event.get("Name") or "")
     home, away = _teams(name)
     scanner_sport = SPORTS.get(sport)
-    markets = _markets(sport, event, transport)
+    markets = _markets(sport, event, transport, home=home, away=away)
     raw_declared = event.get("DetailsCount")
     declared = raw_declared if type(raw_declared) is int and raw_declared >= 0 else None
     # 0 deklarovaných aj 0 doručených trhov v LIVE indexe = medzera dát (HAR: prázdne GameGroups

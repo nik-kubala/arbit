@@ -564,10 +564,25 @@ def test_mapping_new_half_period_and_euro_rules():
     # 2. polčas: výsledok (1/0/2) a súčty (Viac/Menej ako)
     assert _key(*_typed("Výsledok 2. polčasu", [("1", 3.4), ("0", 2.95), ("2", 2.25)], "ufo:mtyp:00-2w",
                         group="2nd_half")) == "2h_h2h"
+    assert _key(*_typed("Výsledok 2. polčasu", [("1", 3.4), ("0", 2.95), ("2", 2.25)], "ufo:mtyp:00-2w",
+                        group=None)) == "2h_h2h"                                     # chýbajúci syntheticGroupKey
     assert _key(*_typed("Výsledok 2. polčasu", [("1", 3.4), ("0", 2.95)], "ufo:mtyp:00-2w",
                         group="2nd_half")) is None                                  # chýbajúci výsledok
     assert _key(*_typed("Výsledok 2. polčasu", [("1", 3.4), ("0", 2.95), ("2", 2.25)], "ufo:mtyp:00-2w",
                         group="2nd_period")) is None                                 # zlá tretina
+    # 00-04 („Dvojitá šanca“ = 1. polčas alebo zápas, 1/0/2) a 00-2m (1. polčas nepárny/párny) nesmú byť
+    # mylne klasifikované ako dc alebo range – musia ostať bez sémantiky (aj v reálnom zázname 014)
+    fx_04, m_04 = _typed("Dvojitá šanca", [("1", 2.55), ("0", 1.97), ("2", 1.67)], "ufo:mtyp:00-04",
+                         "Dvojitá šanca", group="half_time_or_full_time")
+    assert mapping.classify(fx_04, m_04)[0] is None
+    fx_2m, m_2m = _typed("1.polčas: súčet gólov", [("Nepárny", 1.98), ("Párny", 1.77)], "ufo:mtyp:00-2m",
+                         "1. polčas: súčet gólov", group="1st_half:_odd/even_goals")
+    assert mapping.classify(fx_2m, m_2m)[0] is None
+    rec_014 = dict(recorded())["detail_1xn-014.json.gz"][0]
+    m_04_rec = [m for m in rec_014.markets if m.type_id == "ufo:mtyp:00-04"]
+    m_2m_rec = [m for m in rec_014.markets if m.type_id == "ufo:mtyp:00-2m"]
+    assert m_04_rec and all(m.semantics is None for m in m_04_rec)
+    assert m_2m_rec and all(m.semantics is None for m in m_2m_rec)
     assert _key(*_typed("Počet gólov v 2. polčase 1.5", [("Viac ako 1.5", 1.67), ("Menej ako 1.5", 2.08)],
                         "ufo:mtyp:00-3b", group="2nd_half_total_goals/2nd_half_asian_total_goals")) == "2h_totals_1.5"
     assert _key(*_typed("Počet gólov v 2. polčase 1.5", [("Viac ako 1.5", 1.67), ("Menej ako 1.5", 2.08)],
@@ -832,11 +847,17 @@ def test_mapping_combo_rules():
                   [("1/+ 3.5", 7.2), ("1/- 3.5", 5.0), ("0/+ 3.5", 8.6), ("0/- 3.5", 6.0),
                    ("2/+ 3.5", 3.7), ("3/- 3.5", 3.25)], "ufo:mtyp:00-1l",
                   "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")[0] is None
-    # celá čiara totálov (vrátenie vkladu) sa nezaraďuje
-    assert mapped("Výsledok zápasu a počet gólov v zápase 3",
-                  [("1/+ 3", 7.2), ("1/- 3", 5.0), ("0/+ 3", 8.6), ("0/- 3", 6.0),
-                   ("2/+ 3", 3.7), ("2/- 3", 3.25)], "ufo:mtyp:00-1l",
-                  "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")[0] is None
+    # celá ani štvrťová čiara totálov (vrátenie/delenie vkladu) sa nezaraďuje
+    for bad_line in ("3", "2.25", "2.75"):
+        assert mapped(f"Výsledok zápasu a počet gólov v zápase {bad_line}",
+                      [(f"1/+ {bad_line}", 7.2), (f"1/- {bad_line}", 5.0),
+                       (f"0/+ {bad_line}", 8.6), (f"0/- {bad_line}", 6.0),
+                       (f"2/+ {bad_line}", 3.7), (f"2/- {bad_line}", 3.25)], "ufo:mtyp:00-1l",
+                      "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")[0] is None
+    for bad_line in ("2", "1.25", "1.75"):
+        assert mapped(f"2.polčas: výsledok/počet gólov {bad_line}",
+                      [("1/+", 5.6), ("1/-", 6.8), ("0/+", 5.2), ("0/-", 5.4),
+                       ("2/+", 3.4), ("2/-", 5.2)], "ufo:mtyp:00-20")[0] is None
     # zásah skupiny: combo s cudzím syntheticGroupKey
     assert mapped("Výsledok zápasu a počet gólov v zápase 3.5",
                   [("1/+ 3.5", 7.2), ("1/- 3.5", 5.0), ("0/+ 3.5", 8.6), ("0/- 3.5", 6.0),

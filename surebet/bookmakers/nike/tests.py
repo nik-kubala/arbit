@@ -69,7 +69,8 @@ def test_recordings():
                       "1019828044": (27, 99), "1015894699": (95, 274)}, counts
     classified = {m.type_id for fx in fixtures for m in fx.markets if m.semantics is not None}
     assert classified == {"361", "374", "223", "122", "627", "657", "658", "3675", "507", "508", "623",
-                          "624", "4393", "4396", "4395", "4397", "458", "109", "168", "169"}, classified
+                          "624", "4393", "4396", "4395", "4397", "458", "168", "169",
+                          "115", "810", "3128", "3727", "3728", "3731", "3732"}, classified
     assert all(m.semantics is None or m.note is None for fx in fixtures for m in fx.markets)
     # promo box (superchance) je prezentácia: nesie CELÝ zoznam trhov zápasu (92 = betCount), takže jeho
     # bežné trhy sa klasifikujú; variant dokazuje až pole betu (Superšanca má extras SUPER_CHANCE)
@@ -597,13 +598,13 @@ def test_plan_row_exposes_eligible_keys_separate_from_expiring():
     assert row[4] is None and row[8] == 0, "objavený zápas bez detailu: keys None, žiadne kľúče"
     assert src.accept(_detail(detail, AT)) is None
     fresh = src.plan(AT + 1, [])["detail"][0]
-    assert fresh[4] == 0 and fresh[8] == 10, \
-        "čerstvý detail: žiadny kľúč neexpiruje (0), ale splatnosť drží všetkých 10 použiteľných kľúčov"
+    assert fresh[4] == 0 and fresh[8] == 11, \
+        "čerstvý detail: žiadny kľúč neexpiruje (0), ale splatnosť drží všetkých 11 použiteľných kľúčov"
     near = src.plan(AT + PRE_MAX_AGE - _REFRESH_LEAD + 1, [])["detail"][0]
-    assert near[4] == 10 and near[8] == 10, \
-        "blízko expirácie: všetkých 10 kľúčov núdzových, štrukturálny počet sa nemení"
+    assert near[4] == 11 and near[8] == 11, \
+        "blízko expirácie: všetkých 11 kľúčov núdzových, štrukturálny počet sa nemení"
     late = src.plan(AT + PRE_MAX_AGE * 2, [])["detail"][0]
-    assert late[4] == 10 and late[8] == 10, \
+    assert late[4] == 11 and late[8] == 11, \
         "ani po expirácii sa použiteľné kľúče štrukturálne nestrácajú (zotavenie ostáva splatné)"
     # Riadok bez úplného detailu nikdy nedeklaruje splnenosť: neúplná odpoveď nemá dôkaz o kľúčoch.
     src2 = CaptureSource(clock=lambda: AT)
@@ -1192,8 +1193,24 @@ def test_half_team_and_whole_line_rules_reach_engine():
     assert (price("2h_dc", "1X"), price("2h_dc", "12"), price("2h_dc", "X2")) == (1.02, 1.25, 2.62)
     assert (price("1h_dnb", "home"), price("1h_dnb", "away")) == (1.09, 6)
     assert (price("2h_dnb", "home"), price("2h_dnb", "away")) == (1.09, 6)
-    # „do rozhodnutia" (109) ostáva bez kľúča: scanner po predĺžení/pokutiach nič neporovnáva
-    assert report.unsupported == {"soccer: winner/2 match overtime scanner neporovnáva": 3}, report.unsupported
+    # „do rozhodnutia" (109) ostáva bez sémantiky (pohár/postup) -> 0 engine_unsupported a 0 duplicate_key
+    assert report.unsupported == {}, report.unsupported
+    assert report.market_rejections.get("engine_unsupported", 0) == 0
+    assert report.market_rejections.get("duplicate_key", 0) == 0
+    # 7 nových futbalových rodín z prematch.json.gz vrátane dvojitých medzier a NBSP na Flamengu
+    assert (price("x:1h_h2h&h2h", "home+home"), price("x:1h_h2h&h2h", "away+home")) == (1.46, 23.0)
+    assert (price("x:h2h&totals_2.5", "home+over"), price("x:h2h&totals_2.5", "away+under")) == (1.57, 29.0)
+    assert {"x:h2h&totals_1.5", "x:h2h&totals_2.5", "x:h2h&totals_3.5", "x:h2h&totals_4.5"} <= set(ev.markets)
+    assert (price("x:h2h&btts", "home+yes"), price("x:h2h&btts", "away+yes")) == (2.8, 28.0)
+    # 3731 kanonické poradie častí (TOTALS, BTTS): tip 49 „áno / menej ako 2.5“ -> under+yes!
+    assert (price("x:totals_2.5&btts", "under+yes"), price("x:totals_2.5&btts", "over+yes"),
+            price("x:totals_2.5&btts", "under+no"), price("x:totals_2.5&btts", "over+no")) == (16.0, 2.43, 3.1, 3.2)
+    # 3727 + 3728 sa čisto zlúčia pod range bez duplicate_key
+    assert (price("range", "0:1"), price("range", "2:3"), price("range", "4:6"), price("range", "7:")) == (5.8, 2.22, 2.33, 14.0)
+    assert (price("range", "0:0"), price("range", "1:1"), price("range", "5:5"), price("range", "6:")) == (23.0, 7.0, 6.6, 6.6)
+    # 3732 víťazný rozdiel vrátane dvojitej medzery „Atlético PR  o 1 gól“
+    assert (price("margin", "0:0"), price("margin", "1:1"), price("margin", "3:"),
+            price("margin", "-1:-1"), price("margin", ":-3")) == (6.6, 4.1, 2.18, 17.0, 101.0)
 
 
 def test_new_markets_pair_only_with_the_same_key():
@@ -1955,6 +1972,135 @@ def test_fuzz_parser_regressions():
     assert next(m for m in fx2.markets if m.id == "b_ovf").semantics is None
 
 
+def test_r19_soccer_combos_intervals_dnb_cashin_hockey_margin_and_esports():
+    """R19: 109 bez engine_unsupported, 120/121 bez duplicate_key, 7 futbalových rodín (vr. dvojitých medzier/NBSP
+    a kanonického poradia 3731), CASH_IN_FORBIDDEN fix pre basketbal DNB (10321/656/10324 vs 10320 _OT_AMBIGUOUS),
+    hokej 3185 rt_margin a esporty 11486/11502/11506 víťaz zápasu (mapy ostávajú neklasifikované)."""
+    from ...ingestion.semantics import engine_market
+
+    def _sel(tip, name, odds):
+        return {"type": "selection", "tip": tip, "name": name, "odds": odds, "enabled": True, "locked": False}
+
+    # 1. Recorded prematch.json.gz: 109 a 120/121 musia ostať neklasifikované s jasným dôvodom
+    fxs = dict(recorded())["prematch"]
+    m109 = [m for fx in fxs for m in fx.markets if m.type_id == "109"]
+    assert len(m109) == 3 and all(m.semantics is None and "pohár" in (m.note or "") for m in m109)
+    m120_121 = [m for fx in fxs for m in fx.markets if m.type_id in ("120", "121")]
+    assert len(m120_121) == 8 and all(m.semantics is None for m in m120_121)
+    # 115 na všetkých 4 zápasoch (vrátane double-space na Flamengu)
+    m115 = [m for fx in fxs for m in fx.markets if m.type_id == "115"]
+    assert len(m115) == 4 and all(m.semantics is not None and engine_market("soccer", m.semantics)[0] == "x:1h_h2h&h2h" for m in m115)
+    # 3731 na Flamengu: NBSP v hlavičke a obrátené poradie rolí voči textu tipu
+    flamengo = next(fx for fx in fxs if fx.id == "1015894699")
+    m3731 = next(m for m in flamengo.markets if m.type_id == "3731")
+    assert "\xa0" in m3731.name and m3731.semantics is not None
+    assert engine_market("soccer", m3731.semantics)[0] == "x:totals_2.5&btts"
+    assert {s.id: s.role for s in m3731.selections} == {
+        "49": "under+yes", "50": "over+yes", "51": "under+no", "52": "over+no",
+    }
+
+    # 2. Negatívne mutácie pre nové futbalové rodiny (fail closed)
+    # 3128 a 3731 musia odmietnuť celú aj štvrťovú čiaru a nesúlad čiary s textom
+    for bad_line in ("2", "2.0", "2.25", "2.75"):
+        assert all(m.semantics is None for m in _mapped(3, "3128", lambda b, bl=bad_line: b.update(betParams=[bl])))
+        assert all(m.semantics is None for m in _mapped(3, "3731", lambda b, bl=bad_line: b.update(betParams=[bl])))
+    # 3731 so zámenou textu na tipe 49 (áno/viac namiesto áno/menej) -> odmietnuté
+    assert all(m.semantics is None for m in _mapped(
+        3, "3731", lambda b: _cells(b)["49"].update(name="áno / viac ako 2.5")))
+    # 115 so zámenou tímu v texte -> odmietnuté
+    assert all(m.semantics is None for m in _mapped(
+        3, "115", lambda b: _cells(b)["55"].update(name="CR Flamengo RJ / CR Flamengo RJ")))
+    # 3727 s prekrývajúcimi sa pásmami (multigóly) alebo neznámym textom -> odmietnuté
+    assert all(m.semantics is None for m in _mapped(
+        3, "3727", lambda b: (_cells(b)["49"].update(name="0-2"), _cells(b)["50"].update(name="1-3"))))
+    assert all(m.semantics is None for m in _mapped(
+        3, "3727", lambda b: _cells(b)["52"].update(name="Iný")))
+    # 3732 s cudzím menom tímu alebo zlým textom remízy -> odmietnuté
+    assert all(m.semantics is None for m in _mapped(
+        3, "3732", lambda b: _cells(b)["52"].update(name="CR Flamengo RJ o 1 gól")))
+    assert all(m.semantics is None for m in _mapped(
+        3, "3732", lambda b: _cells(b)["88"].update(name="iný")))
+
+    # 3. CASH_IN_FORBIDDEN fix: basketbal DNB 10321/656/10324 sa klasifikujú, 10320 padá na _OT_AMBIGUOUS,
+    # zatiaľ čo SUPER_CHANCE / special=True / variant ostávajú odmietnuté!
+    exp = datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat()
+    ev_bk = {"sportEventId": "8201", "sportId": 5, "matchTemplate": "H2H", "participants": ["Portland", "Denver"],
+             "expiration": exp, "isLive": False, "betCount": 6, "tournamentName": "NBA"}
+    bk_bets = [
+        {"betId": "d1", "marketId": 10321, "sportEventId": "8201", "header": "Stávka bez remízy",
+         "extras": ["CASH_IN_FORBIDDEN"],
+         "selectionGrid": [[_sel("49", "Portland", 2.06), _sel("50", "Denver", 1.74)]]},
+        {"betId": "d2", "marketId": 656, "sportEventId": "8201", "header": "Bez remízy 1.polčas",
+         "extras": ["CASH_IN_FORBIDDEN"],
+         "selectionGrid": [[_sel("49", "Portland", 1.97), _sel("50", "Denver", 1.75)]]},
+        {"betId": "d3", "marketId": 10324, "sportEventId": "8201", "header": "1.štvrtina stávka bez remízy",
+         "extras": ["CASH_IN_FORBIDDEN"],
+         "selectionGrid": [[_sel("49", "Portland", 1.94), _sel("50", "Denver", 1.77)]]},
+        {"betId": "d4", "marketId": 10320, "sportEventId": "8201", "header": "2.polčas stávka bez remízy",
+         "extras": ["CASH_IN_FORBIDDEN"],
+         "selectionGrid": [[_sel("49", "Portland", 1.95), _sel("50", "Denver", 1.77)]]},
+        {"betId": "d5", "marketId": 10321, "sportEventId": "8201", "header": "Stávka bez remízy",
+         "extras": ["CASH_IN_FORBIDDEN", "SUPER_CHANCE"],
+         "selectionGrid": [[_sel("49", "Portland", 2.06), _sel("50", "Denver", 1.74)]]},
+        {"betId": "d6", "marketId": 10321, "sportEventId": "8201", "header": "Stávka bez remízy",
+         "extras": ["CASH_IN_FORBIDDEN"], "variant": "BOOST",
+         "selectionGrid": [[_sel("49", "Portland", 2.06), _sel("50", "Denver", 1.74)]]},
+    ]
+    fx_bk = prematch_fixture(ev_bk, bk_bets, AT, "/basketbal", complete=True)
+    bk_by = {m.id: m for m in fx_bk.markets}
+    assert [engine_market("basketball", bk_by[k].semantics)[0] for k in ("d1", "d2", "d3")] == [
+        "dnb", "1h_dnb", "q1_dnb"]
+    assert bk_by["d1"].extra["flags"] == ["CASH_IN_FORBIDDEN"] and bk_by["d1"].extra["special"] is False
+    # 10320 s CASH_IN_FORBIDDEN už nespadne na "špeciál", ale na _OT_AMBIGUOUS!
+    assert bk_by["d4"].semantics is None and "predĺženia" in (bk_by["d4"].note or "")
+    assert bk_by["d5"].semantics is None and "špeciál" in (bk_by["d5"].note or "")
+    assert bk_by["d6"].semantics is None and "špeciál" in (bk_by["d6"].note or "")
+
+    # 4. Hokej 3185 (Víťazný rozdiel v zápase, riadny čas, tip 88 = „rovnako“)
+    ev_hk = {"sportEventId": "8202", "sportId": 3, "matchTemplate": "H2H", "participants": ["Dallas", "Washington"],
+             "expiration": exp, "isLive": False, "betCount": 2, "tournamentName": "NHL"}
+    hk_margin_grid = [[
+        _sel("88", "rovnako", 3.9),
+        _sel("49", "Dallas o 1 gól", 9.2), _sel("50", "Dallas o 2 góly", 7.8),
+        _sel("51", "Dallas o viac ako 2 góly", 4.3),
+        _sel("52", "Washington o 1 gól", 9.6), _sel("53", "Washington o 2 góly", 8.6),
+        _sel("54", "Washington o viac ako 2 góly", 5.2),
+    ]]
+    fx_hk = prematch_fixture(ev_hk, [
+        {"betId": "hm1", "marketId": 3185, "sportEventId": "8202", "header": "Víťazný rozdiel v zápase",
+         "selectionGrid": hk_margin_grid},
+        {"betId": "hm2", "marketId": 3185, "sportEventId": "8202", "header": "Víťazný rozdiel do rozhodnutia",
+         "selectionGrid": hk_margin_grid},
+    ], AT, "/hokej", complete=True)
+    hk_by = {m.id: m for m in fx_hk.markets}
+    assert hk_by["hm1"].semantics is not None and engine_market("icehockey", hk_by["hm1"].semantics)[0] == "rt_margin"
+    assert {s.id: s.role for s in hk_by["hm1"].selections} == {
+        "88": "0:0", "49": "1:1", "50": "2:2", "51": "3:", "52": "-1:-1", "53": "-2:-2", "54": ":-3",
+    }
+    assert hk_by["hm2"].semantics is None, "OT klauzula na 3185 sa musí odmietnuť"
+
+    # 5. E-športy víťaz zápasu (11486 CS2, 11502 Dota 2, 11506 LoL/Valorant); mapové trhy ostávajú neklasifikované
+    for slug, sid, mid in (("/counter-strike", 174, 11486), ("/dota-2", 175, 11502), ("/league-of-legends", 176, 11506)):
+        ev_es = {"sportEventId": f"83{sid}", "sportId": sid, "matchTemplate": "H2H",
+                 "participants": ["Metizport", "Fnatic"], "expiration": exp, "isLive": False,
+                 "betCount": 3, "tournamentName": "ESL"}
+        es_bets = [
+            {"betId": f"e1_{mid}", "marketId": mid, "sportEventId": f"83{sid}", "header": "Víťaz zápasu",
+             "selectionGrid": [[_sel("49", "Metizport", 3.04), _sel("50", "Fnatic", 1.28)]]},
+            {"betId": f"e2_{mid}", "marketId": mid, "sportEventId": f"83{sid}", "header": "1.mapa - Víťaz",
+             "selectionGrid": [[_sel("49", "Metizport", 2.4), _sel("50", "Fnatic", 1.47)]]},
+            {"betId": f"e3_{mid}", "marketId": 11493, "sportEventId": f"83{sid}", "header": "Počet máp",
+             "betParams": ["2.5"],
+             "selectionGrid": [[_sel("49", "menej ako 2.5", 1.6), _sel("50", "viac ako 2.5", 2.07)]]},
+        ]
+        fx_es = prematch_fixture(ev_es, es_bets, AT, slug, complete=True)
+        es_by = {m.id: m for m in fx_es.markets}
+        assert es_by[f"e1_{mid}"].semantics is not None
+        assert engine_market("esports", es_by[f"e1_{mid}"].semantics)[0] == "h2h"
+        assert es_by[f"e2_{mid}"].semantics is None, "hlavička mapy pod ID zápasu sa odmietne"
+        assert es_by[f"e3_{mid}"].semantics is None, "mapové totály ostávajú pre Wave 2B"
+
+
 def run():
     test_recordings()
     test_recorded_identity_survives_export_and_conflict_delta()
@@ -2007,6 +2153,7 @@ def run():
     test_wave1_nodate_multimenu_sweep_single_market_and_incomplete_plan()
     test_wave1_deep_link_contract_and_adapter()
     test_fuzz_parser_regressions()
+    test_r19_soccer_combos_intervals_dnb_cashin_hockey_margin_and_esports()
     print("Niké CDP: všetky regresie a Wave 1 v2 testy prešli ✅")
 
 if __name__ == "__main__":

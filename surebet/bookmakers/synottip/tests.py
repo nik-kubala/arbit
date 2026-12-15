@@ -266,11 +266,19 @@ def test_classify_rules():
     assert m24.semantics.family == "handicap" and m24.semantics.line is not None
     assert engine_market("soccer", m19.semantics) == ("h2h", None)
     odds19 = [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "0"}, {"TipID": "c", "Name": "2"}]
+    # Dvojtip 20 sa v R19 klasifikuje pri natívnych synottip labeloch 10/12/02 (Tipos 1X/X2 sa odmietnu!)
+    dc_sem, dc_roles, dc_note = cls("Futbal", "20", "Dvojtip",
+                                    [{"TipID": "a", "Name": "10"}, {"TipID": "b", "Name": "12"},
+                                     {"TipID": "c", "Name": "02"}])
+    assert dc_note is None and dc_sem == Semantics("double_chance", 3, "match", REGULATION)
+    assert dc_roles == {"a": "1X", "b": "12", "c": "X2"}
     bad = [
         (cls("Futbal", "19", "Zápas", odds19[:2]), "neočakávaná sada výsledkov"),
         (cls("Futbal", "19", "Zápas (vrátane predlženia)", odds19), "názov typu trhu nesedí s pravidlom"),
-        (cls("Futbal", "20", "Dvojtip", [{"TipID": "a", "Name": "10"}, {"TipID": "b", "Name": "12"},
-                                         {"TipID": "c", "Name": "02"}]), mapping.KNOWN_UNMAPPED["20"]),
+        (cls("Futbal", "20", "Dvojtip", [{"TipID": "a", "Name": "1X"}, {"TipID": "b", "Name": "12"},
+                                         {"TipID": "c", "Name": "X2"}]), "neočakávaná sada výsledkov"),
+        (cls("Futbal", "55", "Multigóly", [{"TipID": "a", "Name": "1-2"}, {"TipID": "b", "Name": "1-3"}]),
+         mapping.KNOWN_UNMAPPED["55"]),
         (cls("Futbal", "455", "Čokoľvek", odds19), mapping.UNVERIFIED),
     ]
     for (sem, roles, note), why in bad:
@@ -367,7 +375,9 @@ def test_eu_handicap_line_and_price_coherence():
                             [{"TipID": "a", "Name": "Tím 1"}, {"TipID": "b", "Name": "Tím 2"}]) == \
         (None, {}, "neočakávaná sada výsledkov")
     assert mapping.classify("Futbal", "22", "Handicap 1.5:0", eh3) == (None, {}, "názov typu trhu nesedí s pravidlom")
-    assert mapping.classify("Hokej", "22", "Handicap 0:1", eh3) == (None, {}, mapping.UNVERIFIED)
+    hk_eh = mapping.classify("Hokej", "22", "Handicap 0:1", eh3)
+    assert hk_eh[2] is None and engine_market("icehockey", hk_eh[0]) == ("rt_eh_-1.0", None)
+    assert mapping.classify("Basketbal", "22", "Handicap 0:1", eh3) == (None, {}, mapping.UNVERIFIED)
 
 
 def test_half_period_markets_never_get_the_match_key():
@@ -1212,6 +1222,134 @@ def test_fuzz_mapping_regressions():
         fx_d = mapping.prematch("Futbal", path, {"Id": 1, "Name": "A - B", "Date": bad_date},
                                 confirmed_at=at, max_age=300.0, observed_at=at)
         assert fx_d.start is None
+
+
+def test_r19_two_tier_expansion_and_settlement_tiers_unverified():
+    """R19: HP-doložené (futbal 46/78/248, hokej 27/28) + jednoznačné sondové rodiny (futbal, hokej P1-P3,
+    basketbal OT/1H/Q1-Q3, tenis) dostanú kanonickú sémantiku; sporné rodiny ostávajú bez sémantiky a
+    nedoložené v HP 2026 ostávajú v `settlement_tiers` striktne `completed='unverified'`."""
+    from ...settlement_tiers import settlement_tiers
+
+    def odds(*pairs):
+        return [{"TipID": tip, "Name": name} for tip, name in pairs]
+
+    # 1. Futbal HP + R19 rodiny z prematch_ext_3925289
+    pre = prematch_fixture()
+    eng = _engine(pre)
+    for tid, want_key in (
+        ("46", "x:1h_h2h&h2h"), ("78", "x:1h_h2h&1h_totals_1.5"), ("248", "x:2h_h2h&2h_totals_1.5"),
+        ("20", "dc"), ("66", "1h_dc"), ("82", "2h_dc"),
+        ("21", "dnb"), ("67", "1h_dnb"), ("83", "2h_dnb"),
+        ("36", "btts"), ("74", "1h_btts"), ("94", "2h_btts"),
+        ("42", "x:h2h&btts"), ("43", "x:totals_2.5&btts"), ("77", "x:1h_h2h&1h_btts"),
+        ("247", "x:2h_h2h&2h_btts"), ("57", "x:1h_btts&2h_btts"),
+        ("23", "margin"), ("29", "range"), ("32", "range"), ("72", "1h_range"), ("92", "2h_range"),
+    ):
+        got_keys = {k for _n, k, _s, _p in eng.get(tid, [])}
+        assert want_key in got_keys, (tid, want_key, got_keys)
+    # 23 margin: remíza = 0:0, Tím 1 o 3+ = 3:, Tím 2 o 3+ = :-3; Tipos "X" sa odmietne
+    m23_roles = {s.role for m in pre.markets if m.type_id == "23" for s in m.selections if s.role}
+    assert m23_roles == {"0:0", "1:1", "2:2", "3:", "-1:-1", "-2:-2", ":-3"}
+    assert mapping.classify("Futbal", "23", "Víťazný rozdiel",
+                            odds(("1", "X"), ("2", "Tím 1 o 1")))[0] is None
+    # 32 range odmietne prekrývajúce sa pásma
+    assert mapping.classify("Futbal", "32", "Rozpätie gólov",
+                            odds(("1", "1-2"), ("2", "1-3")))[0] is None
+    # 43 / 248 odmietnu celú aj štvrťovú čiaru
+    for bad in ("2", "2.25", "2.75"):
+        assert mapping.classify("Futbal", "43", "Počet gólov v zápase a obaja dajú gól",
+                                odds(("1", f"Nad ({bad}) / áno"), ("2", f"Pod ({bad}) / áno")))[0] is None
+        assert mapping.classify("Futbal", "248", "2. polčas - Výsledok a počet gólov",
+                                odds(("1", f"Tím 1 / nad ({bad})"), ("2", f"Tím 1 / pod ({bad})")))[0] is None
+
+    # 2. Negatívne strážne kontroly: 2629, 101/102, 53/54, 55, 478/479, basketbal 2H/Q4 a 24
+    for tid in ("2629", "53", "54", "55", "478", "479"):
+        ms = [m for m in pre.markets if m.type_id == tid]
+        assert ms and all(m.semantics is None and m.note == mapping.KNOWN_UNMAPPED[tid] for m in ms), tid
+    for tid, name in (("101", "Handicap (vrátane predĺženia a nájazdov)"),
+                      ("102", "Počet gólov (vrátane predĺženia a nájazdov)")):
+        assert mapping.classify("Hokej", tid, name, odds(("1", "Pod (5.5)"), ("2", "Nad (5.5)"))) == \
+            (None, {}, mapping.KNOWN_UNMAPPED[tid])
+    # Basketbal Q4 cez 187/188/194/195/192/246 a 2H cez 81/83/85/89 MUSIA ostať neklasifikované!
+    assert mapping.classify("Basketbal", "187", "4. štvrtina", odds(("1", "1"), ("2", "0"), ("3", "2")))[0] is None
+    assert mapping.classify("Basketbal", "188", "4. štvrtina - Stávka bez remízy", odds(("1", "1"), ("2", "2")))[0] is None
+    assert mapping.classify("Basketbal", "194", "4. štvrtina - A počet bodov",
+                            odds(("1", "Pod (18.5)"), ("2", "Nad (18.5)")), home="A", away="B")[0] is None
+    assert mapping.classify("Basketbal", "195", "4. štvrtina - B počet bodov",
+                            odds(("1", "Pod (18.5)"), ("2", "Nad (18.5)")), home="A", away="B")[0] is None
+    for tid, name in (("81", "2. polčas"), ("83", "2. polčas - Stávka bez remízy"),
+                      ("85", "2. polčas - Handicap"), ("89", "2. polčas - Počet bodov"),
+                      ("192", "4. štvrtina - Handicap"), ("246", "4. štvrtina - Počet bodov")):
+        sem, roles, note = mapping.classify("Basketbal", tid, name, odds(("1", "Pod (18.5)"), ("2", "Nad (18.5)")))
+        assert sem is None and roles == {} and "predĺženia" in (note or ""), (tid, note)
+    # Basketbal Q2/Q3 a tenis set/gemy fungujú čisto (a zámena tímu sa odmietne)
+    assert engine_market("basketball", mapping.classify(
+        "Basketbal", "244", "2. štvrtina - Počet bodov",
+        odds(("1", "Pod (36.5)"), ("2", "Nad (36.5)")))[0]) == ("q2_pts_totals_36.5", None)
+    assert engine_market("basketball", mapping.classify(
+        "Basketbal", "191", "3. štvrtina - Handicap",
+        odds(("1", "Tím 1 (-1.5)"), ("2", "Tím 2 (+1.5)")))[0]) == ("q3_pts_ah_-1.5", None)
+    assert mapping.classify("Basketbal", "184", "B počet bodov (vrátane predĺženia)",
+                            odds(("1", "Pod (70.5)"), ("2", "Nad (70.5)")), home="A", away="B")[0] is None
+    assert engine_market("tennis", mapping.classify(
+        "Tenis", "7", "1. set - Počet gemov",
+        odds(("1", "Pod (9.5)"), ("2", "Nad (9.5)")))[0]) == ("set1_games_totals_9.5", None)
+    assert engine_market("tennis", mapping.classify(
+        "Tenis", "9", "Sety - Handicap",
+        odds(("1", "Tím 1 (-1.5)"), ("2", "Tím 2 (+1.5)")))[0]) == ("sets_ah_-1.5", None)
+    assert engine_market("tennis", mapping.classify(
+        "Tenis", "175", "1. set - Gemy handicap",
+        odds(("1", "Tím 1 (-1.5)"), ("2", "Tím 2 (+1.5)")))[0]) == ("set1_games_ah_-1.5", None)
+    assert mapping.classify("Tenis", "170", "B počet gemov",
+                            odds(("1", "Pod (9.5)"), ("2", "Nad (9.5)")), home="A", away="B")[0] is None
+
+    # 3. Dvojúrovňová záruka: novo klasifikované ne-HP trhy Synottipu ostávajú v `settlement_tiers` UNVERIFIED!
+    def _sem_dict(s: Semantics) -> dict:
+        return {k: getattr(s, k) for k in Semantics.__dataclass_fields__}
+
+    cases = [
+        ("soccer", "btts",
+         {"bookmaker": "Synottip", "source": "prematch", "family": "Synottip", "type_id": "36",
+          "fixture": "1", "market_id": "m1", "selection_id": "s1", "event_name": "Bodo Glimt - LASK Linz",
+          "market_name": "Obaja dajú gól", "selection_name": "Áno", "outcome": "yes",
+          "semantics": _sem_dict(Semantics("btts", 2, "match", REGULATION))},
+         {"bookmaker": "Tipos", "source": "prematch", "family": "Tipos", "type_id": "36",
+          "fixture": "2", "market_id": "m2", "selection_id": "s2", "event_name": "Bodo Glimt - LASK Linz",
+          "market_name": "Obaja dajú gól", "selection_name": "Nie", "outcome": "no",
+          "semantics": _sem_dict(Semantics("btts", 2, "match", REGULATION))}),
+        ("basketball", "pts_totals_145.5",
+         {"bookmaker": "Synottip", "source": "prematch", "family": "Synottip", "type_id": "183",
+          "fixture": "1", "market_id": "m1", "selection_id": "s1", "event_name": "SL Benfica B - SC Lusitania",
+          "market_name": "Počet bodov (vrátane predĺženia)", "selection_name": "Nad (145.5)", "outcome": "over",
+          "semantics": _sem_dict(Semantics("totals", 2, "match", OVERTIME, "points", 145.5))},
+         {"bookmaker": "Tipos", "source": "prematch", "family": "Tipos", "type_id": "183",
+          "fixture": "2", "market_id": "m2", "selection_id": "s2", "event_name": "SL Benfica B - SC Lusitania",
+          "market_name": "Počet bodov (vrátane predĺženia)", "selection_name": "Pod (145.5)", "outcome": "under",
+          "semantics": _sem_dict(Semantics("totals", 2, "match", OVERTIME, "points", 145.5))}),
+        ("icehockey", "p1_totals_1.5",
+         {"bookmaker": "Synottip", "source": "prematch", "family": "Synottip", "type_id": "107",
+          "fixture": "1", "market_id": "m1", "selection_id": "s1",
+          "event_name": "Toronto Marlies - Rochester Americans",
+          "market_name": "1. tretina - Počet gólov", "selection_name": "Nad (1.5)", "outcome": "over",
+          "semantics": _sem_dict(Semantics("totals", 2, "period1", REGULATION, "goals", 1.5))},
+         {"bookmaker": "Tipos", "source": "prematch", "family": "Tipos", "type_id": "107",
+          "fixture": "2", "market_id": "m2", "selection_id": "s2",
+          "event_name": "Toronto Marlies - Rochester Americans",
+          "market_name": "1. tretina - Počet gólov", "selection_name": "Pod (1.5)", "outcome": "under",
+          "semantics": _sem_dict(Semantics("totals", 2, "period1", REGULATION, "goals", 1.5))}),
+        ("tennis", "set1_h2h",
+         {"bookmaker": "Synottip", "source": "prematch", "family": "Synottip", "type_id": "6",
+          "fixture": "1", "market_id": "m1", "selection_id": "s1", "event_name": "A - B",
+          "market_name": "1. set - Víťaz", "selection_name": "1", "outcome": "home",
+          "semantics": _sem_dict(Semantics("winner", 2, "set1", "na"))},
+         {"bookmaker": "Tipos", "source": "prematch", "family": "Tipos", "type_id": "6",
+          "fixture": "2", "market_id": "m2", "selection_id": "s2", "event_name": "A - B",
+          "market_name": "1. set - Víťaz", "selection_name": "2", "outcome": "away",
+          "semantics": _sem_dict(Semantics("winner", 2, "set1", "na"))}),
+    ]
+    for sport, mkey, leg_a, leg_b in cases:
+        res = settlement_tiers(sport, mkey, [leg_a, leg_b])
+        assert res["completed"] == "unverified", (sport, mkey, res)
 
 
 def run() -> None:
