@@ -55,6 +55,14 @@ SB_POS_INF = (1 << 31) - 1
 
 SB_SIG_DIGEST_BYTES = 16
 
+# Exact IEEE-754 binary64 integer bound: ints outside [-2^53, 2^53] lose low bits
+# when coerced to C double and must fall back to pure-Python Decimal/Fraction.
+_INT_EXACT_F64 = 1 << 53
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
+
 _OFF_VALUES = frozenset({"off", "0", "false", "no"})
 _ON_VALUES = frozenset({"on", "1", "true", "yes"})
 _AUTO_VALUES = frozenset({"auto", ""})
@@ -722,17 +730,18 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
             return False
 
         candidates = _candidate_paths(explicit_lib)
-        last_err: str | None = None
+        load_err: str | None = None
+        missing_err: str | None = None
         for path in candidates:
             if not path.is_file():
-                last_err = f"native library not found at {path}"
+                missing_err = f"native library not found at {path}"
                 continue
             try:
                 lib = ctypes.CDLL(str(path))
                 syms = _bind_symbols(lib)
                 abi = int(syms[0]())
                 if abi != SUREBET_NATIVE_ABI_VERSION:
-                    last_err = (
+                    load_err = (
                         f"ABI version mismatch for {path}: got {abi}, "
                         f"expected {SUREBET_NATIVE_ABI_VERSION}"
                     )
@@ -757,9 +766,9 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
                 ENABLED = True
                 return True
             except Exception as exc:  # noqa: BLE001 — fail closed cleanly
-                last_err = f"failed loading {path}: {exc}"
+                load_err = f"failed loading {path}: {exc}"
 
-        _ERROR = last_err or "native library unavailable"
+        _ERROR = load_err or missing_err or "native library unavailable"
         if _MODE == "on":
             _warn_once("load_failed", f"{_ERROR}; falling back to pure Python")
         return False
@@ -848,6 +857,29 @@ def _arr_ptr(arr: array.array | None) -> int:
     return arr.buffer_info()[0]
 
 
+def _f64_exact_ok(x: Any) -> bool:
+    """Return True iff x converts to C double without precision loss (rejects bool and |int| > 2^53)."""
+    tx = type(x)
+    if tx is float:
+        return True
+    if tx is int:
+        return -_INT_EXACT_F64 <= x <= _INT_EXACT_F64
+    return False
+
+
+def _i64_exact_ok(x: Any) -> bool:
+    """Return True iff x is a genuine int (not bool) fitting in signed int64."""
+    return type(x) is int and _I64_MIN <= x <= _I64_MAX
+
+
+def round2_native(x: float) -> float | None:
+    """Invoke native surebet_round2(x), returning None if unavailable or x is bool / |int| > 2^53."""
+    fn = _fn_round2
+    if fn is None or not _f64_exact_ok(x):
+        return None
+    return float(fn(x))
+
+
 # ---------------------------------------------------------------------------
 # Kernel 1: surebet_alloc_solve_grid
 # ---------------------------------------------------------------------------
@@ -880,6 +912,27 @@ def alloc_solve_grid(
     fn = _fn_alloc
     if fn is None:
         return SB_INVALID_ARG, None, 0, budget_steps_val, 0
+    if (type(n) is not int or not (2 <= n <= 4)
+            or len(num) < n or len(den) < n or len(steps) < n or len(mins) < n or len(maxs) < n
+            or not (_i64_exact_ok(budget) and _i64_exact_ok(threshold_bp)
+                    and _i64_exact_ok(partial_limit) and _i64_exact_ok(budget_steps_val)
+                    and _i64_exact_ok(deadline_remaining_ns) and _i64_exact_ok(proof_remaining_ns))):
+        _FALLBACKS_ALLOC += 1
+        return SB_INVALID_ARG, None, 0, budget_steps_val, 0
+    for i in range(n):
+        if not (_i64_exact_ok(num[i]) and _i64_exact_ok(den[i]) and _i64_exact_ok(steps[i])
+                and _i64_exact_ok(mins[i]) and _i64_exact_ok(maxs[i])):
+            _FALLBACKS_ALLOC += 1
+            return SB_OVERFLOW, None, 0, budget_steps_val, 0
+    if has_forced:
+        if forced is None or len(forced) < n:
+            _FALLBACKS_ALLOC += 1
+            return SB_INVALID_ARG, None, 0, budget_steps_val, 0
+        for i in range(n):
+            fi = forced[i]
+            if type(fi) is not int or not (_I32_MIN <= fi <= _I32_MAX):
+                _FALLBACKS_ALLOC += 1
+                return SB_INVALID_ARG, None, 0, budget_steps_val, 0
 
     sc = _scratch()
     inp = sc.alloc_in
@@ -946,11 +999,18 @@ def calc_stakes_native(
     n = len(prices)
     if n == 0:
         return None
+    if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)):
+        _FALLBACKS_STAKES += 1
+        return None
     sc = _scratch()
     if n <= 16:
         cs_in = sc.cs_in
         for i in range(n):
-            cs_in[i] = prices[i]
+            p = prices[i]
+            if type(p) is not float and not (type(p) is int and -_INT_EXACT_F64 <= p <= _INT_EXACT_F64):
+                _FALLBACKS_STAKES += 1
+                return None
+            cs_in[i] = p
         _CALLS_STAKES += 1
         rc = fn(sc.cs_in_p, n, total_stake, round_to, sc.cs_profit_p, sc.cs_out_p)
         if rc != SB_OK:
@@ -960,6 +1020,10 @@ def calc_stakes_native(
             return None
         cs_out = sc.cs_out
         return sc.cs_profit.value, [cs_out[i] for i in range(n)]
+    for p in prices:
+        if type(p) is not float and not (type(p) is int and -_INT_EXACT_F64 <= p <= _INT_EXACT_F64):
+            _FALLBACKS_STAKES += 1
+            return None
     in_arr = array.array(_TC_F64, prices)
     out_arr = array.array(_TC_F64, [0.0]) * n
     _CALLS_STAKES += 1
@@ -996,11 +1060,30 @@ def find_alternative_native(
     fn = _fn_alt
     if fn is None:
         return SB_INVALID_ARG, None, 0.0, None
-    total_cands = cand_offsets[n_legs]
-    if total_cands > 32:
+    if (type(n_legs) is not int or not (2 <= n_legs <= 4)
+            or len(cand_offsets) <= n_legs or len(top_cand_idx) < n_legs):
+        _FALLBACKS_ALT += 1
         return SB_INVALID_ARG, None, 0.0, None
+    total_cands = cand_offsets[n_legs]
+    if type(total_cands) is not int or not (0 <= total_cands <= 32) or len(cand_prices) < total_cands or len(cand_fams) < total_cands:
+        _FALLBACKS_ALT += 1
+        return SB_INVALID_ARG, None, 0.0, None
+    if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
+            and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit)):
+        _FALLBACKS_ALT += 1
+        return SB_OVERFLOW, None, 0.0, None
 
     sc = _scratch()
+    ap = sc.alt_prices
+    af = sc.alt_fams
+    for i in range(total_cands):
+        cp = cand_prices[i]
+        if type(cp) is not float and not (type(cp) is int and -_INT_EXACT_F64 <= cp <= _INT_EXACT_F64):
+            _FALLBACKS_ALT += 1
+            return SB_OVERFLOW, None, 0.0, None
+        ap[i] = cp
+        af[i] = cand_fams[i]
+
     p = sc.alt_params
     p.total_stake = total_stake
     p.round_to = round_to
@@ -1016,12 +1099,6 @@ def find_alternative_native(
         p.top_cand_idx[i] = -1
     p.n_legs = n_legs
     p.duplicate_top = duplicate_top
-
-    ap = sc.alt_prices
-    af = sc.alt_fams
-    for i in range(total_cands):
-        ap[i] = cand_prices[i]
-        af[i] = cand_fams[i]
 
     _CALLS_ALT += 1
     rc = fn(sc.alt_params_p, sc.alt_prices_p, sc.alt_fams_p, sc.alt_out_p)
@@ -1073,6 +1150,10 @@ def line_best_native(
     num_keys = len(lo)
     if num_keys < 2:
         return SB_NONE, None
+    if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
+            and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit)):
+        _FALLBACKS_LINE_BEST += 1
+        return SB_OVERFLOW, None
 
     sc = _scratch()
     p = sc.lb_params
@@ -1150,7 +1231,15 @@ def axis_chain_native_small(
         return SB_INVALID_ARG, None
     if n_items == 0:
         return SB_NONE, None
+    if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
+            and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit)):
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_OVERFLOW, None
     if n_items > 64:
+        for pr in prices:
+            if type(pr) is not float and not (type(pr) is int and -_INT_EXACT_F64 <= pr <= _INT_EXACT_F64):
+                _FALLBACKS_AXIS_CHAIN += 1
+                return SB_OVERFLOW, None
         return axis_chain_native(
             array.array(_TC_I32, lo),
             array.array(_TC_I32, hi),
@@ -1162,6 +1251,18 @@ def axis_chain_native_small(
         )
 
     sc = _scratch()
+    alo, ahi, apr, afam, aoid = sc.ax_lo, sc.ax_hi, sc.ax_pr, sc.ax_fam, sc.ax_oid
+    for i in range(n_items):
+        pr = prices[i]
+        if type(pr) is not float and not (type(pr) is int and -_INT_EXACT_F64 <= pr <= _INT_EXACT_F64):
+            _FALLBACKS_AXIS_CHAIN += 1
+            return SB_OVERFLOW, None
+        alo[i] = lo[i]
+        ahi[i] = hi[i]
+        apr[i] = pr
+        afam[i] = family_ids[i]
+        aoid[i] = outcome_ids[i]
+
     p = sc.ax_params
     p.total_stake = total_stake
     p.round_to = round_to
@@ -1172,14 +1273,6 @@ def axis_chain_native_small(
     p.is_count = 1 if is_count else 0
     p.mixed = 1 if mixed else 0
     p.compute_stakes = 1 if compute_stakes else 0
-
-    alo, ahi, apr, afam, aoid = sc.ax_lo, sc.ax_hi, sc.ax_pr, sc.ax_fam, sc.ax_oid
-    for i in range(n_items):
-        alo[i] = lo[i]
-        ahi[i] = hi[i]
-        apr[i] = prices[i]
-        afam[i] = family_ids[i]
-        aoid[i] = outcome_ids[i]
 
     _CALLS_AXIS_CHAIN += 1
     rc = fn(sc.ax_params_p, sc.ax_lo_p, sc.ax_hi_p, sc.ax_pr_p, sc.ax_fam_p, sc.ax_oid_p, sc.ax_out_p)
@@ -1226,6 +1319,10 @@ def axis_chain_native(
     n_items = len(prices)
     if n_items == 0:
         return SB_NONE, None
+    if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
+            and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit)):
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_OVERFLOW, None
 
     sc = _scratch()
     p = sc.ax_params
@@ -1300,6 +1397,11 @@ def market_batch_native(
     nm = len(market_outcome_offsets) - 1
     if nm <= 0:
         return SB_OK, []
+    if (not (_f64_exact_ok(now) and _f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
+             and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit))
+            or (max_age_sec is not None and not _f64_exact_ok(max_age_sec))):
+        _FALLBACKS_MARKET_BATCH += 1
+        return SB_OVERFLOW, None
     no = len(outcome_quote_offsets) - 1
     nq = len(prices)
     nb = len(book_allowed) if book_allowed is not None else 0
@@ -1330,6 +1432,7 @@ def market_batch_native(
     bid_p = _arr_ptr(book_ids)
     bal_p = _arr_ptr(book_allowed)
 
+    sc.mb_count.value = 0
     _CALLS_MARKET_BATCH += 1
     rc = fn(
         sc.mb_params_p,
@@ -1337,9 +1440,11 @@ def market_batch_native(
         sc.mb_hits_p, sc.mb_hits_cap, sc.mb_count_p,
     )
     count = int(sc.mb_count.value)
-    if rc == SB_OVERFLOW and count > sc.mb_hits_cap:
-        # Grow thread-local hit buffer and re-run once so all hits fit
+    # Only resize and retry on genuine hit-buffer capacity overflow (count in (cap, nm]);
+    # arithmetic SB_OVERFLOW leaves count == 0 and must fall back immediately without retry.
+    if rc == SB_OVERFLOW and sc.mb_hits_cap < count <= nm:
         sc.ensure_mb_hits(count)
+        sc.mb_count.value = 0
         _CALLS_MARKET_BATCH += 1
         rc = fn(
             sc.mb_params_p,
@@ -1404,6 +1509,9 @@ def sig_batch_native(
     nm = len(market_ids)
     if nm == 0:
         return b"", 0
+    if not _f64_exact_ok(now) or (max_age_sec is not None and not _f64_exact_ok(max_age_sec)):
+        _FALLBACKS_SIG_BATCH += 1
+        return None
 
     no = len(outcome_ids)
     nq = len(prices)
@@ -1420,6 +1528,7 @@ def sig_batch_native(
     p.num_outcomes = no
     p.num_quotes = nq
 
+    sc.sig_undated.value = 0
     _CALLS_SIG_BATCH += 1
     rc = fn(
         sc.sig_params_p,
