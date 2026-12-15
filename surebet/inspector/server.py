@@ -27,12 +27,23 @@ from .archive_browse import ArchiveBrowse, BrowseCapacity, CursorExpired
 from .archive_writer import ArchiveMutationBlocked
 from .hub import Hub
 from .arb_feedback import ArbFeedback, FeedbackError, FeedbackValidationError, parse_feedback_body, resolve_snapshot
+from . import prefill_support
+from .prefill_telemetry import (
+    MAX_POST_BYTES as MAX_TELEMETRY_POST_BYTES,
+    PrefillTelemetryStore,
+    TelemetryError,
+    TelemetryValidationError,
+    _clean_string as _clean_telemetry_str,
+    _finite_number as _finite_telemetry_num,
+    _SAFE_CODE_RE as _SAFE_TELEMETRY_CODE_RE,
+    telemetry_path_for,
+)
 
 log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
          **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
-            for name in ("execution", "assisted", "analytics")},
+            for name in ("execution", "assisted", "analytics", "prep_panel")},
          "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
          "/review.js": ("review.js", "text/javascript; charset=utf-8"),
          "/proxy.js": ("proxy.js", "text/javascript; charset=utf-8"),
@@ -124,6 +135,120 @@ MAX_PLUGIN_POST_BYTES = 16 * 1024 * 1024
 MAX_FEEDBACK_POST_BYTES = 16 * 1024
 MAX_FEEDBACK_BATCH = 100
 
+_PREP_ATTEMPT_SOURCES = frozenset(("attempt", "/attempt", "prefill_attempt", "prefill"))
+_PREP_FINISH_STATUSES = frozenset(("prepared", "accepted", "aborted", "expired", "odds_changed", "cancelled"))
+_PREP_START_FIELDS = frozenset(
+    ("key", "episode_since", "group_key", "episode_id", "prep_id", "sport", "market_family", "books", "source")
+)
+_PREP_FINISH_FIELDS = frozenset(
+    (
+        "key",
+        "episode_since",
+        "group_key",
+        "episode_id",
+        "prep_id",
+        "status",
+        "verified_prep",
+        "source",
+        "duration_ms",
+        "failure_reason",
+        "sport",
+        "market_family",
+        "books",
+    )
+)
+
+
+def _clean_prep_books(raw) -> list[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > 8:
+        raise TelemetryValidationError("invalid_books")
+    out: list[str] = []
+    for item in raw:
+        val = _clean_telemetry_str(item, field="books", max_len=40, required=True)
+        assert val is not None
+        out.append(val)
+    return out
+
+
+def _clean_prep_common(payload: dict) -> dict[str, Any]:
+    episode_since = None
+    if payload.get("episode_since") is not None:
+        num = _finite_telemetry_num(payload["episode_since"])
+        if num is None or num <= 0:
+            raise TelemetryValidationError("invalid_episode_since")
+        episode_since = num
+    episode_id = None
+    if payload.get("episode_id") is not None:
+        raw_eid = payload["episode_id"]
+        if isinstance(raw_eid, bool) or not isinstance(raw_eid, int) or raw_eid <= 0:
+            raise TelemetryValidationError("invalid_episode_id")
+        episode_id = raw_eid
+    return {
+        "episode_since": episode_since,
+        "episode_id": episode_id,
+        "group_key": _clean_telemetry_str(payload.get("group_key"), field="group_key", max_len=512),
+        "prep_id": _clean_telemetry_str(payload.get("prep_id"), field="prep_id", max_len=128),
+        "sport": _clean_telemetry_str(payload.get("sport"), field="sport", max_len=32),
+        "market_family": _clean_telemetry_str(payload.get("market_family"), field="market_family", max_len=48),
+        "books": _clean_prep_books(payload.get("books")),
+    }
+
+
+def _parse_prep_start(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TelemetryValidationError("invalid_body")
+    if set(payload) - _PREP_START_FIELDS:
+        raise TelemetryValidationError("disallowed_field")
+    source = _clean_telemetry_str(payload.get("source"), field="source", max_len=32) or "prep_panel"
+    if source.lower() in _PREP_ATTEMPT_SOURCES:
+        raise TelemetryValidationError("attempt_not_allowed_in_prep_lifecycle")
+    key = _clean_telemetry_str(payload.get("key"), field="key", max_len=512, required=True)
+    common = _clean_prep_common(payload)
+    return {"key": key, "source": source, **common}
+
+
+def _parse_prep_finish(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TelemetryValidationError("invalid_body")
+    if set(payload) - _PREP_FINISH_FIELDS:
+        raise TelemetryValidationError("disallowed_field")
+    source = _clean_telemetry_str(payload.get("source"), field="source", max_len=32) or "prep_panel"
+    if source.lower() in _PREP_ATTEMPT_SOURCES:
+        raise TelemetryValidationError("attempt_not_verified_prep")
+    status = _clean_telemetry_str(payload.get("status"), field="status", max_len=32) or "prepared"
+    if status not in _PREP_FINISH_STATUSES:
+        raise TelemetryValidationError("invalid_status")
+    verified_raw = payload.get("verified_prep", False)
+    if not isinstance(verified_raw, bool):
+        raise TelemetryValidationError("invalid_verified_prep")
+    duration_ms = None
+    if payload.get("duration_ms") is not None:
+        num = _finite_telemetry_num(payload["duration_ms"])
+        if num is None or num < 0 or num > 600_000:
+            raise TelemetryValidationError("invalid_duration_ms")
+        duration_ms = num
+    failure_reason = _clean_telemetry_str(
+        payload.get("failure_reason"),
+        field="failure_reason",
+        max_len=96,
+        pattern=_SAFE_TELEMETRY_CODE_RE,
+    )
+    key = _clean_telemetry_str(payload.get("key"), field="key", max_len=512)
+    common = _clean_prep_common(payload)
+    if not (common["prep_id"] or key or common["episode_id"]):
+        raise TelemetryValidationError("missing_identity")
+    return {
+        "key": key,
+        "status": status,
+        "verified_prep": verified_raw,
+        "source": source,
+        "duration_ms": duration_ms,
+        "failure_reason": failure_reason,
+        **common,
+    }
+
 
 def _strict_json_object(raw: bytes):
     """Objekt JSON bez duplicitných kľúčov a NaN/Infinity (fail closed)."""
@@ -173,7 +298,8 @@ class RouteRegistry:
 
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
                 routes: RouteRegistry | None = None, operator_origin: str | None = None,
-                bettracker_enabled: bool = False) -> ThreadingHTTPServer:
+                bettracker_enabled: bool = False,
+                telemetry_store: PrefillTelemetryStore | None = None) -> ThreadingHTTPServer:
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
     browse = ArchiveBrowse()
@@ -195,6 +321,27 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 except Exception:
                     _feedback_cache["store"] = None
             return _feedback_cache["store"]
+
+    _telemetry_cache: dict[str, PrefillTelemetryStore] = {}
+    _telemetry_lock = threading.Lock()
+    if telemetry_store is not None:
+        _telemetry_cache["store"] = telemetry_store
+
+    def _telemetry_store() -> PrefillTelemetryStore:
+        with _telemetry_lock:
+            if "store" not in _telemetry_cache:
+                env_path = os.environ.get("SUREBET_PREFILL_TELEMETRY_FILE")
+                if env_path:
+                    tpath: str | None = env_path
+                else:
+                    hist = getattr(arb, "history", None)
+                    hist_path = getattr(hist, "path", None) if hist is not None else None
+                    tpath = telemetry_path_for(str(hist_path)) if hist_path and hist_path != ":memory:" else None
+                try:
+                    _telemetry_cache["store"] = PrefillTelemetryStore(tpath)
+                except OSError:
+                    _telemetry_cache["store"] = PrefillTelemetryStore(None)
+            return _telemetry_cache["store"]
     # Trasa je zapnutá len súčasne s registraciou v2 (`bettracker_enabled` z CLI);
     # CSP pre nový dokument (§13) sa nesmie zdieľať s OPERATOR_CSP.
     bettracker_csp = {"Content-Security-Policy":
@@ -268,7 +415,10 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             path = url.path
             if path in FILES:
                 name, ctype = FILES[path]
-                body = (STATIC / name).read_bytes()
+                fpath = STATIC / name
+                if not fpath.is_file():
+                    return self._json(404, {"error": "not_found"})
+                body = fpath.read_bytes()
                 if path == "/" and bettracker_enabled and self._operator_ok():
                     body = body.replace(b"</head>",
                         b'<meta name="surebet-bettracker" content="enabled">\n</head>', 1)
@@ -540,6 +690,55 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, hub.bandwidth_view(rng))
             if path == "/api/host":
                 return self._json(200, hub.host_view())
+            if path == "/api/prefill/support-matrix":
+                return self._json(200, prefill_support.export_matrix(
+                    bookmaker=q.get("bookmaker") or None,
+                    sport=q.get("sport") or None,
+                    market_family=q.get("market_family") or None,
+                    market_key=q.get("market_key") or None,
+                ))
+            if path == "/api/prefill/telemetry":
+                limit = _num(q, "limit", None) if q.get("limit") not in (None, "") else 50
+                if limit is None or limit < 1:
+                    return self._json(400, {"ok": False, "error": "limit"})
+                return self._json(200, _telemetry_store().query(
+                    limit=limit,
+                    bookmaker=q.get("bookmaker") or None,
+                    event_kind=q.get("event_kind") or None,
+                    sport=q.get("sport") or None,
+                    market_family=q.get("market_family") or None,
+                ))
+            if path == "/api/arb/prep/stats":
+                hist = getattr(arb, "history", None)
+                fn = getattr(hist, "prep_time_stats", None) if hist is not None else None
+                if not callable(fn):
+                    return self._json(200, {
+                        "ok": True,
+                        "enabled": False,
+                        "sample_count": 0,
+                        "min_samples_required": 5,
+                        "insufficient_samples": True,
+                        "median_prep_sec": None,
+                        "p75_prep_sec": None,
+                        "min_prep_sec": None,
+                        "max_prep_sec": None,
+                        "label_sk": "Nedostatok meraní",
+                        "filters": {},
+                    })
+                books_raw = q.get("books") or ""
+                books_list = [b.strip() for b in books_raw.split(",") if b.strip()] if books_raw else None
+                try:
+                    stats = fn(
+                        bookmaker=q.get("bookmaker") or None,
+                        sport=q.get("sport") or None,
+                        market_family=q.get("market_family") or None,
+                        books=books_list,
+                    )
+                except ValueError as e:
+                    return self._json(400, {"ok": False, "error": str(e)})
+                except sqlite3.Error:
+                    return self._json(503, {"ok": False, "error": "prep_stats_unavailable"})
+                return self._json(200, {"ok": True, "enabled": True, **stats})
             if path == "/api/stream":
                 return self._stream(q)
             if routes is not None:
@@ -565,6 +764,65 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             except ValueError:
                 self.close_connection = True
                 return self._json(400, {"error": "size"})
+            if path in ("/api/prefill/telemetry", "/api/arb/prep/start", "/api/arb/prep/finish"):
+                # Povinný rovnaký Origin, žiadne query parametre, strop 8 KiB a striktný JSON.
+                if origin is None or urlparse(origin).netloc != host:
+                    self.close_connection = True
+                    return self._json(403, {"ok": False, "error": "origin"})
+                if url.query:
+                    self.close_connection = True
+                    return self._json(400, {"ok": False, "error": "parameters"})
+                if length < 0 or length > MAX_TELEMETRY_POST_BYTES:
+                    self.close_connection = True
+                    return self._json(413, {"ok": False, "error": "size"})
+                try:
+                    payload = _strict_json_object(self.rfile.read(length) if length else b"")
+                except ValueError:
+                    return self._json(400, {"ok": False, "error": "json"})
+                if path == "/api/prefill/telemetry":
+                    try:
+                        entry = _telemetry_store().record(payload)
+                    except TelemetryValidationError as e:
+                        return self._json(400, {"ok": False, "error": e.code})
+                    except TelemetryError as e:
+                        return self._json(e.status, {"ok": False, "error": e.code})
+                    except OSError:
+                        return self._json(503, {"ok": False, "error": "telemetry_unavailable"})
+                    return self._json(200, {"ok": True, "entry": entry})
+                hist = getattr(arb, "history", None)
+                if path == "/api/arb/prep/start":
+                    try:
+                        req = _parse_prep_start(payload)
+                    except TelemetryValidationError as e:
+                        return self._json(400, {"ok": False, "error": e.code})
+                    fn = getattr(hist, "record_prep_start", None) if hist is not None else None
+                    if not callable(fn):
+                        return self._json(503, {"ok": False, "error": "prep_history_unavailable"})
+                    try:
+                        out = fn(**req)
+                    except ValueError as e:
+                        return self._json(400, {"ok": False, "error": str(e)})
+                    except KeyError as e:
+                        return self._json(404, {"ok": False, "error": str(e.args[0]) if e.args else "not_found"})
+                    except sqlite3.Error:
+                        return self._json(503, {"ok": False, "error": "prep_history_unavailable"})
+                    return self._json(200, {"ok": True, **out} if isinstance(out, dict) else {"ok": True})
+                try:
+                    req = _parse_prep_finish(payload)
+                except TelemetryValidationError as e:
+                    return self._json(400, {"ok": False, "error": e.code})
+                fn = getattr(hist, "record_prep_finish", None) if hist is not None else None
+                if not callable(fn):
+                    return self._json(503, {"ok": False, "error": "prep_history_unavailable"})
+                try:
+                    out = fn(**req)
+                except ValueError as e:
+                    return self._json(400, {"ok": False, "error": str(e)})
+                except KeyError as e:
+                    return self._json(404, {"ok": False, "error": str(e.args[0]) if e.args else "not_found"})
+                except sqlite3.Error:
+                    return self._json(503, {"ok": False, "error": "prep_history_unavailable"})
+                return self._json(200, {"ok": True, **out} if isinstance(out, dict) else {"ok": True})
             if path == "/api/arb/feedback":
                 # Vlastná vetva pred generickým telom: povinný Origin,
                 # strop 16 KiB a striktný JSON (čítanie tela presne raz).

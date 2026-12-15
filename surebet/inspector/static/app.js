@@ -180,7 +180,7 @@ const S = {
   mk: { q: "", f: "all", closed: new Set() }, lower: "hist", raw: null,
   right: "detail", diag: null,
   arb: null, arbReq: 0, arbMsg: "", arbNotice: "",
-  af: { mode: "all", min: "", conf: arbConfidencePreference(), sort: "profit" },
+  af: { mode: "all", min: "", conf: arbConfidencePreference(), sort: "profit", onlyRealizable: false },
   hist: { groups: [], q: "", state: "terminated", endKind: "all", sport: "", bookmaker: "", min: "", live: "all", limit: 20,
     hasMore: false, truncated: false, loading: false, loadingMore: false, req: 0, epoch: 0,
     err: null, moreErr: null, loaded: false, nextCursor: null, tailCursor: null, headCursor: null, revCursor: null, total: null, lastDeltaAt: 0, deltaReq: 0, deltaInFlight: false },
@@ -2543,7 +2543,13 @@ function renderArbShell() {
       </select></label>
       <button type="button" class="btn" data-tool="profile">Otvoriť profil</button>
       <button type="button" class="btn" data-tool="preview">Test HUD (ukážka)</button>
+      <button type="button" class="btn" id="open-support-matrix">Matica podpory &amp; telemetria</button>
+      <span id="arb-helper-inline" class="chip"></span>
       <span class="note" role="status">Prihlásenie je ručné. Ukážka nepoužíva účet ani živé kurzy.</span>
+      <label class="chk" style="flex-basis:100%" title="Klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.">
+        <input type="checkbox" id="arb-optin-empty-slip" data-optin-empty-slip disabled>
+        <span>Prázdny tiket v profile (opt-in, predvolene vypnuté): klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.</span>
+      </label>
     </div>
     <div class="card" id="arbfilters">
       <div class="ctl" id="arbflt">
@@ -2553,6 +2559,7 @@ function renderArbShell() {
           <span class="conf-ctl"><input id="afconf" type="number" step="1" min="0" max="100" value="${esc(S.af.conf)}" placeholder="0">
           <input id="afconfr" type="range" min="0" max="100" step="1" value="${esc(S.af.conf === "" ? "0" : S.af.conf)}" aria-label="Minimálna istota párovania"></span></label>
         <label class="field">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa zisku</option><option value="conf">podľa istoty párovania</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
+        <label class="chk" id="afrealizable-wrap" title="Zobrazí iba príležitosti, ktoré prešli matematickou platnosťou, overením aj technickou realizovateľnosťou."><input type="checkbox" id="afrealizable" ${S.af.onlyRealizable ? "checked" : ""}> Zobraziť iba realizovateľné</label>
         <span class="spacer"></span><span class="muted" id="afcount"></span>
       </div>
       <div class="ctl" style="margin-top:8px">
@@ -2600,6 +2607,11 @@ function renderArbShell() {
     finally { btn.disabled = false; renderArbBody(); }
   };
   $('#arblist').addEventListener('click', event => {
+    const prepBtn = event.target.closest('[data-open-prep]');
+    if (prepBtn) {
+      globalThis.PrepPanel?.openPrepPanel?.(prepBtn.dataset.openPrep);
+      return;
+    }
     const button = event.target.closest('[data-calc]');
     if (!button) return;
     const row = S.arb.opportunities.find(o => o.key === button.dataset.calc);
@@ -2659,6 +2671,10 @@ function renderArbShell() {
     $("#afconf").value = S.af.conf; rememberArbConfidence(S.af.conf); applyActive();
   });
   $("#afsort").addEventListener("change", (e) => { S.af.sort = e.target.value; applyActive(); });
+  $("#afrealizable")?.addEventListener("change", (e) => { S.af.onlyRealizable = Boolean(e.target.checked); applyActive(); });
+  $("#open-support-matrix")?.addEventListener("click", () => globalThis.PrepPanel?.openSupportModal?.("matrix"));
+  $("#arb-optin-empty-slip")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowEmptySlipPref?.(Boolean(e.target.checked)));
+  globalThis.PrepPanel?.paintHelperBadge?.();
   $("#arbctl").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-act]");
     if (!b || b.disabled) return;
@@ -2978,6 +2994,10 @@ function arbFiltered(opps, a, n) {
     if (a.execution?.two_only && o.legs?.length > 2) return false;
     if ((S.af.mode === "live") !== !!o.live && S.af.mode !== "all") return false;
     if (!isNaN(min) && o.profit < min) return false;
+    if (S.af.onlyRealizable) {
+      const okReal = typeof PrepPanel !== "undefined" ? PrepPanel.isRealizableLive(o, a, n) : Boolean(o.realizable && actionLive(o, n));
+      if (!okReal) return false;
+    }
     const sc = arbScore(o, a, n);
     return sc !== null ? sc >= cmin : cmin === 0;
   });
@@ -3074,8 +3094,9 @@ function renderArbList() {
   const opened = new Set($$("#arblist details.conf-d[open]").map(d => `${d.closest(".opp")?.dataset.oppKey || ""}\0${d.dataset.panel || "conf"}`));
   const allActive = (a.opportunities || []).filter((o) => o.state === "active");
   const list = arbFiltered(a.opportunities, a, n);
-  const pend = arbPendingFiltered(a.pending).filter(o => !a.execution?.two_only || !(o.legs?.length > 2));
+  const pend = S.af.onlyRealizable ? [] : arbPendingFiltered(a.pending).filter(o => !a.execution?.two_only || !(o.legs?.length > 2));
   $('#manual-calc')?.refresh?.(a,n);
+  globalThis.PrepPanel?.syncFromArb?.(a, n);
   const cnt = $("#afcount");
   const ready = [], waiting = [], detected = [];
   for (const o of list) {
@@ -3085,7 +3106,9 @@ function renderArbList() {
     else if (a.running && o.revalidation?.status === "refreshing") waiting.push(o);
     else detected.push(o);
   }
-  if (cnt) cnt.textContent = `${list.length} z ${allActive.length} príležitostí · ${pend.length} zo Scannera`;
+  const realCount = a.feasibility_summary && Number.isFinite(Number(a.feasibility_summary.realizable_count))
+    ? ` · realizovateľné ${Number(a.feasibility_summary.realizable_count)}` : "";
+  if (cnt) cnt.textContent = `${list.length} z ${allActive.length} príležitostí${realCount} · ${pend.length} zo Scannera`;
   const cards = rows => rows.map(o => oppCard(o, a, n, opened)).join("");
   el.innerHTML = `<h4>Potvrdené a ručne kontrolovateľné aktívne príležitosti (${ready.length})</h4>
     ${cards(ready) || '<div class="card note">Žiadne čerstvo preverené kurzy pre zvolené filtre.</div>'}
@@ -3146,7 +3169,7 @@ function guestPick(l, url) {
   if (!l.selection_name || teams?.length !== 2 || !teams.every(Boolean) || teams[0] === teams[1]) return false;
   if (l.bookmaker === "TipsportSK") {
     return [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id))
-      && (l.type_id !== "WINNER_WHOLE_MATCH" || ["1", "0", "2"].includes(l.selection_name));
+      && (l.type_id !== "WINNER_WHOLE_MATCH" || ["1", "0", "2", "10", "02"].includes(l.selection_name));
   }
   if (l.bookmaker !== "Stake" || l.market_id !== `${l.fixture}:mkt${l.type_id}` ||
       !url.split("/").at(-1).startsWith(`${l.native_start * 1000}-`)) return false;
@@ -3173,12 +3196,19 @@ function eventAction(l, o, index, n) {
   const label = esc(`Otvoriť ${pick} (nová karta)`);
   const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`;
   if (!Number.isFinite(l.native_start) || l.native_start <= n) return event;
-  const nativePick = ["Tipos", "Synottip"].includes(l.bookmaker) && o.event?.sport === "soccer"
-    && l.type_id === "19" && l.market_name === "Zápas" && (["1","X","2"].includes(l.selection_name)
-      || (l.bookmaker === "Synottip" && l.selection_name === "0" && l.outcome === "draw"))
-    && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id));
+  const matrixPick = typeof PrepPanel !== "undefined" && typeof PrepPanel.supportsMatrixPick === "function"
+    ? PrepPanel.supportsMatrixPick(l, o, dl.event_url) : null;
+  const nativePick = matrixPick !== null
+    ? (["Tipos", "Synottip"].includes(l.bookmaker) && matrixPick)
+    : (["Tipos", "Synottip"].includes(l.bookmaker) && o.event?.sport === "soccer"
+      && l.type_id === "19" && l.market_name === "Zápas" && (["1","X","2"].includes(l.selection_name)
+        || (l.bookmaker === "Synottip" && l.selection_name === "0" && l.outcome === "draw"))
+      && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id)));
+  const guestOk = matrixPick !== null
+    ? (["TipsportSK", "Stake"].includes(l.bookmaker) && matrixPick)
+    : guestPick(l, dl.event_url);
   const episode = imEpisodeOf(o);
-  if (!episode || (!nativePick && !guestPick(l, dl.event_url) && !validSlip(l, dl))) return event;
+  if (!episode || (!nativePick && !guestOk && !validSlip(l, dl))) return event;
   // Po potvrdení dostane lokálny Chrome iba identitu, nie importnú URL z DOM.
   const request = { key: o.key, episode, index, until: Math.min(o.actionable_until, o.identity_valid_until, l.native_start),
     legs: pairLegs(o) };
@@ -3327,7 +3357,9 @@ function oppCard(o, a, n, opened) {
         ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
         ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
         ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck && !manual && !actionable ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
+        ${typeof PrepPanel !== "undefined" ? PrepPanel.renderReturnBadge(o, n) : ""}
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
+      ${typeof PrepPanel !== "undefined" ? PrepPanel.renderFeasibilityStrip(o, a, n) + PrepPanel.renderActionableWindow(o, a, n) : ""}
       ${allocSummary}
       ${!isLive && o.state === 'active' && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== 'incompatible' ? `<div class="note">${Assisted.ordered(o.legs).map(l => `<b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b> ${esc(l.storno)}`).join('<br>')}
         ${Assisted.hours(a.execution,n) ? '' : '<br>Mimo hodín podávania — nepodávať.'}
@@ -3340,6 +3372,7 @@ function oppCard(o, a, n, opened) {
         ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>` : ""}
         ${rv.timings?.total_ms != null ? `<span class="dim">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : ""}
         <div class="opp-f">
+        ${!isLive && o.state === "active" && typeof PrepPanel !== "undefined" ? `<button type="button" class="btn primary" data-open-prep="${esc(o.key)}" title="Otvoriť jednotný panel prípravy arbitráže pre všetky nohy">Pripraviť arbitráž</button>` : ""}
         ${!isLive && (manual || actionable) && o.legs.length === 2 && imEpisodeOf(o) ? `<button class="btn primary" data-pair="${esc(JSON.stringify({mode:"MANUAL",key:o.key,episode:imEpisodeOf(o),until:proofUntil,legs:pairLegs(o)}))}" title="Iba okná s kontrolnými kartami, bez zmeny tiketu a bez podania">Otvoriť obe nohy naraz</button>` : ""}
         ${rv.completed_at ? `<span class="dim">${rvStatus === "invalidated" ? "overenie zlyhalo" : estimated ? "odhad z" : rvStatus === "confirmed" ? "overené" : "pokus o overenie"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
         <span class="spacer"></span>
@@ -3753,6 +3786,7 @@ function histCardHtml(g) {
       <div style="flex:1;min-width:220px"><div class="t">${d.live ? '<span class="live-b">LIVE</span> ' : ""}${title}</div>
         <div class="s">${sub}</div></div>
       <span class="tag ${statusCls}">${esc(d.status)} · archív</span>
+      ${typeof PrepPanel !== "undefined" ? PrepPanel.renderReturnBadge(g, now(), { compact: true, onlyWhenPresent: true }) : ""}
       ${proofBadges(ep?.latest || {}, ep?.latest?.identity_verified ?? ep?.identity_verified)}
       ${reason && d.statusKey === "rejected" ? `<span class="tag warn">${esc(reason)}</span>` : ""}
       ${d.when != null ? `<span class="dim">${esc(fmtFull(d.when))}</span>` : ""}
@@ -3846,10 +3880,40 @@ document.addEventListener("click", async e => {
     if (slipBusy) return alert("Prebieha iná kontrola.");
     slipBusy = true;
     pair.disabled = true;
+    const t0 = Date.now();
+    const pairBooks = (request.legs || []).map((x) => x && x[0]).filter(Boolean);
+    const pairPayload = {
+      ...request,
+      allow_profile_empty_slip_click: globalThis.PrepPanel?.allowProfileEmptySlipClick?.(pairBooks) ?? false,
+    };
     try {
-      const {data} = await post("http://127.0.0.1:18791/hud-pair", request);
+      const {status, data} = await post("http://127.0.0.1:18791/hud-pair", pairPayload);
+      if (typeof PrepPanel !== "undefined") {
+        PrepPanel.logTelemetry({
+          event_kind: "hud_pair",
+          bookmaker: pairBooks[0] || "",
+          opportunity_key: request.key,
+          episode_since: request.episode,
+          duration_ms: Date.now() - t0,
+          outcome: status === 200 ? "ok" : "failed",
+          failure_reason: status === 200 ? null : (data?.error || `http_${status}`),
+        });
+      }
       alert(data.message || data.error || "Skontroluj otvorené okná a oba kurzy.");
-    } catch { alert("Výsledok neznámy. Skontroluj okná a lokálny pomocník."); }
+    } catch {
+      if (typeof PrepPanel !== "undefined") {
+        PrepPanel.logTelemetry({
+          event_kind: "hud_pair",
+          bookmaker: pairBooks[0] || "",
+          opportunity_key: request.key,
+          episode_since: request.episode,
+          duration_ms: Date.now() - t0,
+          outcome: "unreachable",
+          failure_reason: "helper_unreachable",
+        });
+      }
+      alert("Výsledok neznámy. Skontroluj okná a lokálny pomocník.");
+    }
     finally { slipBusy = false; pair.disabled = false; }
     return;
   }
@@ -3866,10 +3930,37 @@ document.addEventListener("click", async e => {
     const label = attempt.textContent;
     attempt.disabled = true;
     attempt.textContent = "Kontrolujem…";
+    const t0 = Date.now();
     try {
-      const {data} = await post("http://127.0.0.1:18791/attempt", {leg, live, pick});
+      const {status, data} = await post("http://127.0.0.1:18791/attempt", {leg, live, pick});
+      if (typeof PrepPanel !== "undefined") {
+        const obs = Number.isFinite(Number(data?.price)) ? Number(data.price) : null;
+        const exp = Number.isFinite(Number(leg?.price)) ? Number(leg.price) : null;
+        PrepPanel.logTelemetry({
+          event_kind: "attempt",
+          bookmaker: leg?.bookmaker || "",
+          market_family: PrepPanel.normalizeMarketFamily(null, leg?.market_name),
+          duration_ms: Date.now() - t0,
+          expected_odds: exp,
+          observed_odds: obs,
+          odds_changed: obs !== null && exp !== null ? Math.abs(obs - exp) > 1e-4 : false,
+          outcome: status === 200 ? (data?.added === true ? "added" : "ok") : "failed",
+          failure_reason: status === 200 ? null : (data?.error || `http_${status}`),
+        });
+      }
       alert(`${title}\n${attemptResult(leg.price, data)}`);
     } catch {
+      if (typeof PrepPanel !== "undefined") {
+        PrepPanel.logTelemetry({
+          event_kind: "attempt",
+          bookmaker: leg?.bookmaker || "",
+          market_family: PrepPanel.normalizeMarketFamily(null, leg?.market_name),
+          duration_ms: Date.now() - t0,
+          expected_odds: Number.isFinite(Number(leg?.price)) ? Number(leg.price) : null,
+          outcome: "unreachable",
+          failure_reason: "helper_unreachable",
+        });
+      }
       alert("Výsledok nie je známy. Skontroluj okno a lokálny pomocník (python3 tools/prefill.py).");
     } finally {
       attempt.textContent = label;
@@ -3890,11 +3981,39 @@ document.addEventListener("click", async e => {
     slipBusy = true;
     slip.disabled = true;
     slip.textContent = "Overujem…";
+    const t0 = Date.now();
+    const slipReq = JSON.parse(slip.dataset.slip);
+    const slipBook = slipReq?.legs?.[slipReq.index]?.[0] || "";
+    const reqBody = hud
+      ? { ...slipReq, allow_profile_empty_slip_click: globalThis.PrepPanel?.allowProfileEmptySlipClick?.(slipBook) ?? false }
+      : slipReq;
     try {
-      const {status, data} = await post(`http://127.0.0.1:18791/${hud ? "hud" : "prefill"}`, JSON.parse(slip.dataset.slip));
+      const {status, data} = await post(`http://127.0.0.1:18791/${hud ? "hud" : "prefill"}`, reqBody);
+      if (typeof PrepPanel !== "undefined") {
+        PrepPanel.logTelemetry({
+          event_kind: hud ? "hud" : "prefill",
+          bookmaker: slipBook,
+          opportunity_key: slipReq?.key,
+          episode_since: slipReq?.episode,
+          duration_ms: Date.now() - t0,
+          outcome: status === 200 ? "ok" : "failed",
+          failure_reason: status === 200 ? null : (data?.error || `http_${status}`),
+        });
+      }
       S.arbNotice = status === 200 ? data.message : "";
       S.arbMsg = status === 200 ? "" : data.message;
     } catch {
+      if (typeof PrepPanel !== "undefined") {
+        PrepPanel.logTelemetry({
+          event_kind: hud ? "hud" : "prefill",
+          bookmaker: slipBook,
+          opportunity_key: slipReq?.key,
+          episode_since: slipReq?.episode,
+          duration_ms: Date.now() - t0,
+          outcome: "unreachable",
+          failure_reason: "helper_unreachable",
+        });
+      }
       S.arbNotice = "";
       S.arbMsg = "Tiket sa nepodarilo overiť. Skontroluj otvorené okná a lokálny pomocník (python3 tools/prefill.py).";
     } finally {
@@ -4076,6 +4195,7 @@ function tick() {
   const n = now();
   if (S.arb) $('#manual-calc')?.refresh?.(S.arb,n);
   if ($$("[data-proof-until]").some(el => !(+el.dataset.proofUntil > n))) renderArbList();
+  globalThis.PrepPanel?.tick?.(n);
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-quote-ts]")) el.textContent = ago(Math.max(0, n - +el.dataset.quoteTs)); // dynamický vek: now − confirmed_at
   for (const el of $$("[data-until]")) if (n > +el.dataset.until) el.remove();
@@ -4103,4 +4223,6 @@ setInterval(() => { if (S.route.view === "servers" && !document.hidden) loadServ
 setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds(); }, 3000);
 setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
 setInterval(() => { if (S.route.view === "quality" && !document.hidden) loadQuality(); }, 60000);
+globalThis.__InspectorUI = { now, getArb: () => S.arb, oppAllocation, allocLegFor, actionLive, imEpisodeOf, pairLegs, eventSites };
+globalThis.PrepPanel?.init?.();
 loadBooks();

@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from contextlib import contextmanager
 import os
 import shutil
 import sqlite3
+import statistics
 import threading
 import time
+import uuid
 import zlib
 import urllib.parse
 
@@ -34,6 +37,9 @@ log = logging.getLogger("surebet.inspector")
 PRUNE_SEC = 60.0
 PAGE_MAX = 1000
 LEVEL = 6
+MIN_PREP_SAMPLES = 5
+_VALID_PREP_STATUSES = ("prepared", "accepted", "aborted", "expired", "odds_changed", "cancelled")
+_ATTEMPT_SOURCES = frozenset({"attempt", "/attempt", "prefill_attempt", "prefill"})
 _REASONS = {"inspector": "Inspector sa reštartoval počas aktívneho výskytu",
             "scanner": "Scanner sa reštartoval počas aktívneho výskytu"}
 class _DiskGuardRetry(RuntimeError):
@@ -528,6 +534,7 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, produ
                                      origin TEXT NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, first_profit REAL,
                                      profit REAL, best REAL, reason TEXT, invalid_at REAL, sport TEXT, live INTEGER,
                                      books TEXT, search TEXT, first_data BLOB NOT NULL, latest_data BLOB NOT NULL, first_summary BLOB, latest_summary BLOB, end_kind TEXT, end_cause TEXT, fingerprint TEXT, publication_verified INTEGER, identity_verified INTEGER,
+                                     detected_at REAL, verified_at REAL, confirmed_at REAL, prep_started_at REAL, prep_finished_at REAL, was_verified INTEGER DEFAULT 0, valid_verification_sec REAL DEFAULT 0.0,
                                      UNIQUE (producer, lane, run, key, since));
 CREATE INDEX IF NOT EXISTS episodes_group_last ON episodes (group_key, last);
 CREATE INDEX IF NOT EXISTS episodes_prod_lane_state_last ON episodes (producer, lane, state, last);
@@ -546,12 +553,255 @@ CREATE TABLE IF NOT EXISTS history_replays (batch_id TEXT PRIMARY KEY, applied_a
 CREATE TABLE IF NOT EXISTS episode_aliases (producer TEXT NOT NULL, lane TEXT NOT NULL, run TEXT NOT NULL,
                                             key TEXT NOT NULL, alias_since REAL NOT NULL, episode_id INTEGER NOT NULL,
                                             PRIMARY KEY (producer, lane, run, key, alias_since));
+CREATE TABLE IF NOT EXISTS prep_sessions (prep_id TEXT PRIMARY KEY, group_key TEXT NOT NULL, key TEXT NOT NULL,
+                                          episode_id INTEGER, episode_since REAL, books TEXT, sport TEXT,
+                                          market_family TEXT, source TEXT NOT NULL DEFAULT 'prep_panel',
+                                          status TEXT NOT NULL DEFAULT 'in_progress',
+                                          verified_prep INTEGER NOT NULL DEFAULT 0,
+                                          counted_as_sample INTEGER NOT NULL DEFAULT 0,
+                                          prep_started_at REAL NOT NULL, prep_finished_at REAL, accepted_at REAL,
+                                          prep_duration_sec REAL, failure_reason TEXT);
+CREATE INDEX IF NOT EXISTS prep_sessions_group ON prep_sessions (group_key, prep_started_at);
+CREATE INDEX IF NOT EXISTS prep_sessions_sample ON prep_sessions (counted_as_sample, verified_prep, prep_finished_at);
+CREATE INDEX IF NOT EXISTS prep_sessions_episode ON prep_sessions (episode_id);
 """
 
 
 
 def _derived_producer(lane: str) -> str:
     return "scanner" if lane == "scanner" else "inspector"
+
+
+def _finite_ts(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+        return float(v)
+    return None
+
+
+def _finite_nonneg(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+        return float(v)
+    return None
+
+
+def _format_books_list(books) -> str | None:
+    if not books:
+        return None
+    if isinstance(books, str):
+        cleaned = [b.strip() for b in books.strip("|").split("|") if b.strip()]
+    else:
+        cleaned = [str(b).strip() for b in books if str(b or "").strip()]
+    uniq = sorted(set(cleaned))
+    return ("|" + "|".join(uniq) + "|") if uniq else None
+
+
+def _policy_valid_age(profit_val, *, live: bool = False, max_age=None) -> float:
+    """Strict PREMATCH confirmation max age (30s default, 15s for ROI >= 10%); zero TTL loosening."""
+    if live:
+        ma = _finite_ts(max_age)
+        return ma if ma is not None else 15.0
+    if isinstance(profit_val, (int, float)) and not isinstance(profit_val, bool) and math.isfinite(profit_val):
+        if float(profit_val) >= 10.0:
+            return 15.0
+    return 30.0
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> float:
+    valid = sorted((a, b) for a, b in intervals if b > a)
+    if not valid:
+        return 0.0
+    total = 0.0
+    cur_a, cur_b = valid[0]
+    for a, b in valid[1:]:
+        if a <= cur_b:
+            if b > cur_b:
+                cur_b = b
+        else:
+            total += cur_b - cur_a
+            cur_a, cur_b = a, b
+    total += cur_b - cur_a
+    return round(total, 3)
+
+
+def _rec_verified_at(rec: dict, fallback_ts: float) -> float | None:
+    ts = _finite_ts(rec.get("verified_at"))
+    if ts is not None:
+        return ts
+    if rec.get("publication_verified") is True:
+        return _finite_ts(fallback_ts)
+    if rec.get("identity_verified") is True and rec.get("settlement") == "verified":
+        return _finite_ts(fallback_ts)
+    return None
+
+
+def _rec_confirmed_at(rec: dict, fallback_ts: float) -> float | None:
+    ts = _finite_ts(rec.get("confirmed_at"))
+    if ts is not None:
+        return ts
+    rv = rec.get("revalidation")
+    if isinstance(rv, dict) and rv.get("status") == "confirmed":
+        leg_cats = [_finite_ts(l.get("confirmed_at")) for l in (rv.get("legs") or ()) if isinstance(l, dict)]
+        leg_cats = [x for x in leg_cats if x is not None]
+        if leg_cats:
+            return min(leg_cats)
+        comp = _finite_ts(rv.get("completed_at"))
+        if comp is not None:
+            return comp
+        return _finite_ts(fallback_ts)
+    if rec.get("publication_verified") is True:
+        return _finite_ts(fallback_ts)
+    return None
+
+
+def _compute_episode_verification(ep_state: str, ep_since: float, ep_last: float, ep_ended,
+                                  ep_live, ep_profit, transitions_rows: list[tuple],
+                                  *, settlement_verified: bool = False, max_age=None) -> tuple[int, float, float | None]:
+    """Compute (was_verified, valid_verification_sec, first_confirmed_at) from ordered transitions.
+
+    Transitions tuple: (at, kind, state, profit, verified, reval_status, reval_profit, reval_at,
+    publication_verified, identity_verified). Strictly enforces PREMATCH 30s / 15s (ROI>=10%) caps.
+    """
+    ep_end = float(ep_ended) if (ep_state != "active" and _finite_ts(ep_ended) is not None) else float(ep_last)
+    was_verified = 0
+    first_confirmed_at: float | None = None
+    intervals: list[tuple[float, float]] = []
+    n = len(transitions_rows)
+    for i, row in enumerate(transitions_rows):
+        at, kind, st, prof, _ver, rstat, rprof, rat, pver, iver = row
+        at_f = _finite_ts(at)
+        if at_f is None:
+            continue
+        if rstat == "confirmed":
+            was_verified = 1
+            t_start = _finite_ts(rat) or at_f
+            if first_confirmed_at is None or t_start < first_confirmed_at:
+                first_confirmed_at = t_start
+            lim = _policy_valid_age(rprof if rprof is not None else (prof if prof is not None else ep_profit),
+                                    live=False)
+            t_stop = ep_end
+            for j in range(i + 1, n):
+                nj_at, nj_kind, nj_st, _np, _nv, nj_rstat, *_rest = transitions_rows[j]
+                if nj_st != "active" or nj_rstat == "invalidated" or nj_kind in ("invalidated", "interrupted"):
+                    t_stop = _finite_ts(nj_at) or ep_end
+                    break
+            t_end = min(t_stop, ep_end, t_start + lim)
+            if t_end > t_start:
+                intervals.append((t_start, t_end))
+        elif pver == 1 and st == "active":
+            was_verified = 1
+            t_start = at_f
+            if first_confirmed_at is None or t_start < first_confirmed_at:
+                first_confirmed_at = t_start
+            lim = _policy_valid_age(prof if prof is not None else ep_profit,
+                                    live=bool(ep_live), max_age=max_age)
+            t_stop = ep_end
+            for j in range(i + 1, n):
+                nj_at, nj_kind, nj_st, _np, _nv, _nr, _nrp, _nra, nj_pver, _ni = transitions_rows[j]
+                if nj_st != "active" or nj_pver == 0 or nj_kind in ("invalidated", "interrupted"):
+                    t_stop = _finite_ts(nj_at) or ep_end
+                    break
+            t_end = min(t_stop, ep_end, t_start + lim)
+            if t_end > t_start:
+                intervals.append((t_start, t_end))
+        elif bool(ep_live) and iver == 1 and st == "active" and settlement_verified:
+            was_verified = 1
+            t_start = at_f
+            if first_confirmed_at is None or t_start < first_confirmed_at:
+                first_confirmed_at = t_start
+            lim = _policy_valid_age(prof if prof is not None else ep_profit, live=True, max_age=max_age)
+            t_stop = ep_end
+            for j in range(i + 1, n):
+                nj_at, nj_kind, nj_st, _np, _nv, _nr, _nrp, _nra, _npv, nj_iver = transitions_rows[j]
+                if nj_st != "active" or nj_iver == 0 or nj_kind in ("invalidated", "interrupted"):
+                    t_stop = _finite_ts(nj_at) or ep_end
+                    break
+            t_end = min(t_stop, ep_end, t_start + lim)
+            if t_end > t_start:
+                intervals.append((t_start, t_end))
+    return was_verified, _merge_intervals(intervals), first_confirmed_at
+
+
+def _span_sec(start, end) -> float | None:
+    s, e = _finite_ts(start), _finite_ts(end)
+    if s is None or e is None or e < s:
+        return None
+    return round(e - s, 3)
+
+
+def _build_lifecycle(*, detected_at, verified_at, confirmed_at, prep_started_at, prep_finished_at,
+                     ended_at, end_cause, end_kind, was_verified, valid_verification_sec) -> dict:
+    return {
+        "detected_at": detected_at,
+        "verified_at": verified_at,
+        "confirmed_at": confirmed_at,
+        "prep_started_at": prep_started_at,
+        "prep_finished_at": prep_finished_at,
+        "ended_at": ended_at,
+        "end_cause": end_cause,
+        "end_kind": end_kind,
+        "detect_to_verify_sec": _span_sec(detected_at, verified_at),
+        "verify_to_confirm_sec": _span_sec(verified_at, confirmed_at),
+        "confirm_to_end_sec": _span_sec(confirmed_at, ended_at),
+        "prep_duration_sec": _span_sec(prep_started_at, prep_finished_at),
+        "was_verified": bool(was_verified),
+        "valid_verification_sec": round(max(0.0, float(valid_verification_sec or 0.0)), 3),
+    }
+
+
+def _build_return_info(gk: str, *, occurrence_count: int, first_seen_at, last_seen_at,
+                       peak_roi_pct, verified_occurrence_count: int,
+                       total_valid_verification_sec: float, cause_rows: list[tuple],
+                       now: float | None = None) -> dict:
+    occ = max(0, int(occurrence_count or 0))
+    return_count = max(0, occ - 1)
+    cause_counts: dict[str, int] = {}
+    cause_latest: dict[str, float] = {}
+    cause_kind: dict[str, str | None] = {}
+    for raw_ec, raw_ek, raw_reason, cnt, latest_at in (cause_rows or ()):
+        norm = _read_cause(raw_ec, raw_reason, raw_ek)
+        if not norm:
+            continue
+        c = int(cnt or 0)
+        if c <= 0:
+            continue
+        cause_counts[norm] = cause_counts.get(norm, 0) + c
+        lat = float(latest_at or 0.0)
+        if norm not in cause_latest or lat >= cause_latest[norm]:
+            cause_latest[norm] = lat
+            cause_kind[norm] = raw_ek
+    dom_cause = None
+    dom_count = 0
+    dom_kind = None
+    if cause_counts:
+        dom_cause = min(
+            cause_counts.keys(),
+            key=lambda k: (-cause_counts[k], -cause_latest.get(k, 0.0), k),
+        )
+        dom_count = int(cause_counts[dom_cause])
+        dom_kind = cause_kind.get(dom_cause)
+    first_ts = _finite_ts(first_seen_at)
+    last_ts = _finite_ts(last_seen_at)
+    peak = (round(float(peak_roi_pct), 3)
+            if isinstance(peak_roi_pct, (int, float)) and not isinstance(peak_roi_pct, bool)
+            and math.isfinite(peak_roi_pct) else None)
+    now_f = _finite_ts(now)
+    ago = round(max(0.0, now_f - first_ts), 3) if (now_f is not None and first_ts is not None) else None
+    return {
+        "group_key": gk,
+        "is_returning": return_count > 0,
+        "occurrence_count": occ,
+        "return_count": return_count,
+        "first_seen_at": first_ts,
+        "last_seen_at": last_ts,
+        "first_seen_ago_sec": ago,
+        "peak_roi_pct": peak,
+        "verified_occurrence_count": int(verified_occurrence_count or 0),
+        "total_valid_verification_sec": round(max(0.0, float(total_valid_verification_sec or 0.0)), 3),
+        "dominant_end_cause": dom_cause,
+        "dominant_end_cause_count": dom_count,
+        "dominant_end_kind": dom_kind,
+        "end_causes": dict(sorted(cause_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+    }
 
 
 class ArbHistory:
@@ -608,8 +858,19 @@ class ArbHistory:
             added.append(_alter("episodes", "identity_verified", "INTEGER"))
             added.append(_alter("transitions", "publication_verified", "INTEGER"))
             added.append(_alter("transitions", "identity_verified", "INTEGER"))
+            lifecycle_added = []
+            for col, typ in (
+                ("detected_at", "REAL"),
+                ("verified_at", "REAL"),
+                ("confirmed_at", "REAL"),
+                ("prep_started_at", "REAL"),
+                ("prep_finished_at", "REAL"),
+                ("was_verified", "INTEGER DEFAULT 0"),
+                ("valid_verification_sec", "REAL DEFAULT 0.0"),
+            ):
+                lifecycle_added.append(_alter("episodes", col, typ))
             self._con.execute("CREATE INDEX IF NOT EXISTS episodes_end_kind_last ON episodes (end_kind, last)")
-            self._backfill_summaries(added)
+            self._backfill_summaries(added, lifecycle_added=lifecycle_added)
             self._pruned = 0.0
             self.written = self.skipped = self.errors = 0
             self.last_error: str | None = None
@@ -717,7 +978,8 @@ class ArbHistory:
         except Exception:
             raise ValueError("rev_cursor")
         return rev, gen
-    def _backfill_summaries(self, added: list[bool] | None = None) -> None:
+    def _backfill_summaries(self, added: list[bool] | None = None, *,
+                            lifecycle_added: list[bool] | None = None) -> None:
         """Staršie epizódy po ALTER majú summary/end_kind NULL: doplní z first/latest_data (raz, lacno).
         Marker `backfill_v1` v history_meta: aktuálna DB bez diery preskočí BEGIN IMMEDIATE aj
         skeny (init pod cudzím writer lockom nezlyhá); stĺpec pridaný týmto initom (`added`) alebo
@@ -743,12 +1005,21 @@ class ArbHistory:
             return not self._con.execute(
                 "SELECT 1 FROM history_meta WHERE key = 'backfill_scan_absent'").fetchone()
 
+        def _lifecycle_pending() -> bool:
+            if any(lifecycle_added or ()):
+                return True
+            return not self._con.execute(
+                "SELECT 1 FROM history_meta WHERE key = 'backfill_lifecycle_v1'").fetchone()
+
         if not _pending():
             if _v2_pending():
                 self._normalize_interrupted()
             if _v3_pending():
                 with self._transaction():
                     self._backfill_scan_absent_body()
+            if _lifecycle_pending():
+                with self._transaction():
+                    self._backfill_lifecycle_body()
             return
         with self._transaction():
             def _chunks(sql: str, key_col: str):
@@ -905,6 +1176,61 @@ class ArbHistory:
             self._con.execute(
                 "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v2', '1')")
             self._backfill_scan_absent_body()
+            self._backfill_lifecycle_body()
+
+    def _backfill_lifecycle_body(self) -> None:
+        """Strictly additive, non-destructive backfill of lifecycle timestamps & verification spans."""
+        self._con.execute("UPDATE episodes SET detected_at = since WHERE detected_at IS NULL")
+        last_id = 0
+        while True:
+            rows = self._con.execute(
+                "SELECT id, since, last, ended, state, live, profit, identity_verified, publication_verified,"
+                " verified_at, confirmed_at, latest_summary FROM episodes WHERE id > ? ORDER BY id LIMIT 500",
+                (last_id,),
+            ).fetchall()
+            if not rows:
+                break
+            eids = [r[0] for r in rows]
+            ph = ",".join("?" * len(eids))
+            t_by_ep: dict[int, list[tuple]] = {e: [] for e in eids}
+            for tr in self._con.execute(
+                f"SELECT episode_id, at, kind, state, profit, verified, reval_status, reval_profit, reval_at,"
+                f" publication_verified, identity_verified FROM transitions"
+                f" WHERE episode_id IN ({ph}) ORDER BY episode_id, at ASC, id ASC",
+                eids,
+            ).fetchall():
+                t_by_ep[tr[0]].append(tr[1:])
+            for (eid, since, last, ended, state, live, profit, iver, pver,
+                 cur_ver_at, cur_conf_at, latest_sum_blob) in rows:
+                last_id = eid
+                summary = _safe_decode(latest_sum_blob) if latest_sum_blob else {}
+                sett_ok = summary.get("settlement") == "verified"
+                trows = t_by_ep.get(eid) or []
+                was_v, valid_sec, first_conf = _compute_episode_verification(
+                    state, since, last, ended, live, profit, trows, settlement_verified=sett_ok,
+                )
+                if not was_v and pver == 1:
+                    was_v = 1
+                    lim = _policy_valid_age(profit, live=bool(live))
+                    ep_end = float(ended) if (state != "active" and _finite_ts(ended) is not None) else float(last)
+                    valid_sec = round(max(0.0, min(ep_end - float(since), lim)), 3)
+                    first_conf = first_conf or since
+                ver_at = cur_ver_at
+                if ver_at is None:
+                    if first_conf is not None:
+                        ver_at = since if (iver == 1 and sett_ok) else first_conf
+                    elif iver == 1 and sett_ok:
+                        ver_at = since
+                conf_at = cur_conf_at if cur_conf_at is not None else first_conf
+                self._con.execute(
+                    "UPDATE episodes SET detected_at = COALESCE(detected_at, ?),"
+                    " verified_at = COALESCE(verified_at, ?), confirmed_at = COALESCE(confirmed_at, ?),"
+                    " was_verified = MAX(COALESCE(was_verified, 0), ?),"
+                    " valid_verification_sec = MAX(COALESCE(valid_verification_sec, 0.0), ?) WHERE id = ?",
+                    (since, ver_at, conf_at, int(was_v), float(valid_sec), eid),
+                )
+        self._con.execute(
+            "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_lifecycle_v1', '1')")
 
     def _backfill_scan_absent_body(self) -> None:
         """Presný R8 backfill (77): len Inspector lane A + end_kind/type/reason/stav presne
@@ -1202,19 +1528,22 @@ class ArbHistory:
                 "INSERT INTO episodes (producer, lane, run, group_key, key, since, started, last, ended, state,"
                 " origin, seen_count, first_profit, profit, best, reason, invalid_at, sport, live, books, search,"
                 " first_data, latest_data, first_summary, latest_summary, end_kind, end_cause, fingerprint,"
-                " publication_verified, identity_verified)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " publication_verified, identity_verified, detected_at, verified_at, confirmed_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (ident[0], lane, run_id, group_key(rec), key, since, since, last, ended, state, "legacy_import", 1,
                  profit, profit, best, reason, rec.get("invalid_at") if state != "active" else ended,
                  _sport(rec), _live(rec), _books(rec), _search(rec), blob, blob, summary, summary, ek, ec, m[11],
-                 (None if m[12] is None else int(m[12])), int(m[4])))
+                 (None if m[12] is None else int(m[12])), int(m[4]),
+                 since, _rec_verified_at(rec, since), _rec_confirmed_at(rec, last)))
+            eid_new = cur.lastrowid
             self._con.execute(
                 "INSERT INTO transitions (episode_id, producer, lane, group_key, key, at, kind, state, profit,"
                 " reason, censored, verified, provisional, reval_status, reval_profit, reval_at, end_kind, end_cause, fingerprint, publication_verified, identity_verified, data)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (cur.lastrowid, ident[0], lane, group_key(rec), key, last, "imported", m[0], m[1], m[2],
+                (eid_new, ident[0], lane, group_key(rec), key, last, "imported", m[0], m[1], m[2],
                  int(m[3]), int(m[4]), int(m[5]), m[6], m[7], m[8], ek, ec, m[11],
                  (None if m[12] is None else int(m[12])), int(m[4]), blob))
+            self._refresh_episode_verification(eid_new, state, since, last, ended, _live(rec), profit, rec)
             have.add(ident)
         self._con.execute("INSERT OR IGNORE INTO history_meta (key, value) VALUES ('legacy_imported', '1')")
 
@@ -1376,19 +1705,26 @@ class ArbHistory:
         if row is None:
             summary = _blob(_list_summary(rec))
             ek, ec = _end_kind(rec)
+            det_at = _finite_ts(rec.get("detected_at")) or since
+            ver_at = _rec_verified_at(rec, last if terminal else since)
+            conf_at = _rec_confirmed_at(rec, last)
             cur = self._con.execute(
                 "INSERT INTO episodes (producer, lane, run, group_key, key, since, started, last, ended, state,"
                 " origin, seen_count, first_profit, profit, best, reason, invalid_at, sport, live, books, search,"
                 " first_data, latest_data, first_summary, latest_summary, end_kind, end_cause, fingerprint,"
-                " publication_verified, identity_verified)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " publication_verified, identity_verified, detected_at, verified_at, confirmed_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (self.producer, lane, run, gk, key, since, since, last, invalid_at if terminal else None, state,
                  "live", 1, profit, profit, best_cand, rec.get("reason"), invalid_at,
                  _sport(rec), _live(rec), _books(rec), _search(rec), blob, blob, summary, summary,
                  ek if terminal else None, ec, m[11],
-                 (None if m[12] is None else int(m[12])), int(m[4])))
+                 (None if m[12] is None else int(m[12])), int(m[4]),
+                 det_at, ver_at, conf_at))
+            eid_new = cur.lastrowid
             kind = "interrupted" if state == "interrupted" else "invalidated" if terminal else "appeared"
-            self._insert_transition(cur.lastrowid, lane, gk, key, last, kind, m, blob)
+            self._insert_transition(eid_new, lane, gk, key, last, kind, m, blob)
+            self._refresh_episode_verification(eid_new, state, since, last, invalid_at if terminal else None,
+                                               _live(rec), profit, rec)
             return
         eid, ep_since, ep_last, _ep_best, _ep_state = row
         if last < ep_last:
@@ -1403,16 +1739,44 @@ class ArbHistory:
             if prev_m != m:
                 self._insert_transition(eid, lane, gk, key, last, _kind(prev_m, m), m, blob)
         ek, ec = _end_kind(rec)
+        ver_at = _rec_verified_at(rec, last)
+        conf_at = _rec_confirmed_at(rec, last)
         self._con.execute(
             "UPDATE episodes SET last = ?, ended = ?, state = ?, profit = ?,"
             " best = ?, reason = ?,"
             " invalid_at = ?, sport = ?, live = ?, books = ?, search = ?, latest_data = ?, latest_summary = ?,"
             " end_kind = ?, end_cause = ?, fingerprint = ?, publication_verified = ?, identity_verified = ?,"
+            " detected_at = COALESCE(detected_at, ?), verified_at = COALESCE(verified_at, ?),"
+            " confirmed_at = COALESCE(confirmed_at, ?),"
             " seen_count = seen_count + 1 WHERE id = ?",
             (last, invalid_at if terminal else None, state, profit, best_cand, rec.get("reason"),
              invalid_at, _sport(rec), _live(rec), _books(rec), _search(rec), blob,
              _blob(_list_summary(rec)), ek if terminal else None, ec, m[11],
-             (None if m[12] is None else int(m[12])), int(m[4]), eid))
+             (None if m[12] is None else int(m[12])), int(m[4]),
+             ep_since, ver_at, conf_at, eid))
+        self._refresh_episode_verification(eid, state, ep_since, last, invalid_at if terminal else None,
+                                           _live(rec), profit, rec)
+
+    def _refresh_episode_verification(self, eid: int, state: str, since: float, last: float,
+                                      ended, live, profit, rec: dict) -> None:
+        """Update was_verified, valid_verification_sec and confirmed_at from episode transitions."""
+        trows = self._con.execute(
+            "SELECT at, kind, state, profit, verified, reval_status, reval_profit, reval_at,"
+            " publication_verified, identity_verified FROM transitions"
+            " WHERE episode_id = ? ORDER BY at ASC, id ASC",
+            (eid,),
+        ).fetchall()
+        sett_ok = rec.get("settlement") == "verified"
+        was_v, valid_sec, first_conf = _compute_episode_verification(
+            state, since, last, ended, live, profit, trows,
+            settlement_verified=sett_ok, max_age=rec.get("max_age"),
+        )
+        self._con.execute(
+            "UPDATE episodes SET was_verified = MAX(COALESCE(was_verified, 0), ?),"
+            " valid_verification_sec = MAX(COALESCE(valid_verification_sec, 0.0), ?),"
+            " confirmed_at = COALESCE(confirmed_at, ?) WHERE id = ?",
+            (int(was_v), float(valid_sec), first_conf, eid),
+        )
 
     def _insert_transition(self, eid: int, lane: str, gk: str, key: str, at: float, kind: str, m: tuple,
                            blob: bytes) -> None:
@@ -1826,7 +2190,9 @@ class ArbHistory:
 
     _EP_META_COLS = ("id, producer, lane, run, group_key, key, since, started, last, ended, state, origin, seen_count,"
                      " first_profit, profit, best, reason, invalid_at, sport, live, first_summary, latest_summary, end_kind, end_cause,"
-                     " fingerprint, publication_verified, identity_verified")
+                     " fingerprint, publication_verified, identity_verified,"
+                     " detected_at, verified_at, confirmed_at, prep_started_at, prep_finished_at, was_verified, valid_verification_sec")
+    _EP_META_N = 34
     _EP_COLS = _EP_META_COLS + ", first_data, latest_data"
 
     def _ep_summary(self, row, transitions: list[dict], *, snapshots: bool) -> dict:
@@ -1834,7 +2200,7 @@ class ArbHistory:
         (eid, producer, lane, run, gk, key, since, started, last, ended, state, origin, seen,
          first_profit, profit, best, reason, invalid_at, sport, live) = base
         if snapshots:
-            first_blob, latest_blob = row[27], row[28]
+            first_blob, latest_blob = row[self._EP_META_N], row[self._EP_META_N + 1]
             first, latest = _safe_decode(first_blob), _safe_decode(latest_blob)
             # latest: SQL autoritatívne; first: strip len keď sám hlási interrupted (historický prvý snapshot)
             extras = {"first": _canon_blob_read(first.get("state"), first),
@@ -1861,20 +2227,36 @@ class ArbHistory:
             extras = {"first": first_sum, "latest": latest_sum}
             market = latest_sum.get("market") or first_sum.get("market")
             market_key = str(market or "")
+        end_kind_val = row[22] if state not in ("active", "interrupted") else None
+        end_cause_val = (_read_cause(row[23], reason, row[22])
+                         if state not in ("active", "interrupted") else None)
+        det_at = row[27] if row[27] is not None else since
+        lifecycle = _build_lifecycle(
+            detected_at=det_at,
+            verified_at=row[28],
+            confirmed_at=row[29],
+            prep_started_at=row[30],
+            prep_finished_at=row[31],
+            ended_at=ended if state != "active" else None,
+            end_cause=end_cause_val,
+            end_kind=end_kind_val,
+            was_verified=bool(row[32]),
+            valid_verification_sec=row[33],
+        )
         return {"id": eid, "producer": producer, "lane": lane, "run": run, "group_key": gk, "key": key,
                 "since": since, "started": started, "last_seen": last, "ended_at": ended, "state": state,
                 "reason": reason, "invalid_at": invalid_at, "profit": profit, "best_profit": best,
                 "first_profit": first_profit, "sport": sport,
                 "live": bool(live) if live is not None else None,
-                "end_kind": row[22] if state not in ("active", "interrupted") else None,
-                "end_cause": (_read_cause(row[23], reason, row[22])
-                              if state not in ("active", "interrupted") else None),
+                "end_kind": end_kind_val,
+                "end_cause": end_cause_val,
                 "settlement": (latest.get("settlement") if snapshots else
                                (latest_sum.get("settlement") or first_sum.get("settlement") or "unknown")),
                 "publication_verified": (None if row[25] is None else bool(row[25])),
                 "identity_verified": (None if row[26] is None else bool(row[26])),
                 "market": market, "market_key": market_key,
                 "origin": origin, "seen_count": seen, "transitions_count": len(transitions),
+                "lifecycle": lifecycle,
                 "transitions": transitions, **extras}
 
     def _transitions_count(self, episode_ids: list[int]) -> dict[int, int]:
@@ -1934,14 +2316,26 @@ class ArbHistory:
         base, fargs = self._filters("", **kw)
         ph = ",".join("?" * len(gks))
         raw: dict[str, dict] = {g: {"agg": None, "eps": [], "sources": [], "trans_total": 0,
-                                    "tcounts": {}, "blob": None} for g in gks}
+                                    "tcounts": {}, "blob": None, "causes": []} for g in gks}
         agg_rows = con.execute(
             f"SELECT group_key, COUNT(*), COALESCE(SUM(seen_count),0), MIN(since), MAX(best),"
-            f" MAX(CASE WHEN state='active' THEN 1 ELSE 0 END), MAX(ended), MAX(last)"
+            f" MAX(CASE WHEN state='active' THEN 1 ELSE 0 END), MAX(ended), MAX(last),"
+            f" MAX(COALESCE(best, profit)),"
+            f" COALESCE(SUM(CASE WHEN COALESCE(was_verified, 0) = 1 THEN 1 ELSE 0 END), 0),"
+            f" COALESCE(SUM(COALESCE(valid_verification_sec, 0.0)), 0.0)"
             f" FROM episodes WHERE group_key IN ({ph}) AND ({base}) GROUP BY group_key",
             list(gks) + list(fargs)).fetchall()
         for r in agg_rows:
             raw[r[0]]["agg"] = r[1:]
+        cause_rows = con.execute(
+            f"SELECT group_key, end_cause, end_kind, reason, COUNT(*), MAX(last)"
+            f" FROM episodes WHERE group_key IN ({ph}) AND ({base})"
+            f" AND state NOT IN ('active', 'interrupted') AND end_cause IS NOT NULL AND end_cause != ''"
+            f" GROUP BY group_key, end_cause, end_kind, reason",
+            list(gks) + list(fargs)).fetchall()
+        for cr in cause_rows:
+            if cr[0] in raw:
+                raw[cr[0]]["causes"].append(cr[1:])
         win_sql = (
             f"SELECT group_key, {self._EP_META_COLS}, latest_data,"
             f" ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY last DESC, id DESC) AS rn_last,"
@@ -1950,7 +2344,7 @@ class ArbHistory:
             f" FROM episodes WHERE group_key IN ({ph}) AND ({base})"
         )
         win_rows = con.execute(win_sql, list(gks) + list(fargs)).fetchall()
-        meta_n = 27
+        meta_n = self._EP_META_N
         first_profit: dict[str, object] = {}
         for r in win_rows:
             g = r[0]
@@ -2022,6 +2416,24 @@ class ArbHistory:
             if econ is not None and not _econ_legs_align(econ, shown):
                 econ = None
             latest["economics"] = econ
+        first_seen_val = (agg[2] if agg and agg[2] is not None else (first["since"] if first else None))
+        last_seen_val = (agg[6] if agg and agg[6] is not None else (latest["last_seen"] if latest else None))
+        peak_roi_val = (agg[7] if agg and len(agg) > 7 and agg[7] is not None
+                        else (agg[3] if agg and agg[3] is not None
+                              else (latest["best_profit"] if latest else None)))
+        ver_occ_count = int(agg[8]) if agg and len(agg) > 8 and agg[8] is not None else 0
+        total_ver_sec = float(agg[9]) if agg and len(agg) > 9 and agg[9] is not None else 0.0
+        ret_info = _build_return_info(
+            gk,
+            occurrence_count=episodes_total,
+            first_seen_at=first_seen_val,
+            last_seen_at=last_seen_val,
+            peak_roi_pct=peak_roi_val,
+            verified_occurrence_count=ver_occ_count,
+            total_valid_verification_sec=total_ver_sec,
+            cause_rows=raw.get("causes") or [],
+            now=self._clock(),
+        )
         g = {"group_key": gk, "key": latest["key"] if latest else "",
              "state": "active" if active else (latest["state"] if latest else None), "active": active,
              "producers": sorted({p for p, _ in sources}),
@@ -2038,20 +2450,28 @@ class ArbHistory:
              "best_profit": (agg[3] if agg and agg[3] is not None else (latest["best_profit"] if latest else None)),
              "first_profit": (raw.get("first_profit") if raw.get("first_profit") is not None
                               else (first["first_profit"] if first else None)),
-             "since": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
-             "first_seen": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
+             "since": first_seen_val,
+             "first_seen": first_seen_val,
              "episodes_next_cursor": None,
              "last_seen": latest["last_seen"] if latest else None,
              "ended_at": ended_at,
              "end_kind": latest["end_kind"] if latest and not active else None,
-            "end_cause": latest["end_cause"] if latest and not active else None,
-            "settlement": latest.get("settlement") if latest else None,
+             "end_cause": latest["end_cause"] if latest and not active else None,
+             "settlement": latest.get("settlement") if latest else None,
              "publication_verified": latest["publication_verified"] if latest else None,
              "identity_verified": latest["identity_verified"] if latest else None,
              "episode_count": episodes_total,
              "episodes_total": episodes_total,
              "episodes_truncated": False,
              "transitions_count": int(trans_total),
+             "return_info": ret_info,
+             "return_count": ret_info["return_count"],
+             "is_returning": ret_info["is_returning"],
+             "peak_roi_pct": ret_info["peak_roi_pct"],
+             "verified_occurrence_count": ret_info["verified_occurrence_count"],
+             "total_valid_verification_sec": ret_info["total_valid_verification_sec"],
+             "dominant_end_cause": ret_info["dominant_end_cause"],
+             "dominant_end_cause_count": ret_info["dominant_end_cause_count"],
              "economics": econ,
              "episodes": summaries}
         g["sort_key"] = int(disc)
@@ -2073,8 +2493,17 @@ class ArbHistory:
                 f" MAX(best), MAX(CASE WHEN state = 'active' THEN 1 ELSE 0 END),"
                 f" (SELECT first_profit FROM episodes WHERE group_key = ? AND ({base})"
                 f"  ORDER BY since ASC, id ASC LIMIT 1),"
-                f" MAX(ended), MAX(last)"
+                f" MAX(ended), MAX(last),"
+                f" MAX(COALESCE(best, profit)),"
+                f" COALESCE(SUM(CASE WHEN COALESCE(was_verified, 0) = 1 THEN 1 ELSE 0 END), 0),"
+                f" COALESCE(SUM(COALESCE(valid_verification_sec, 0.0)), 0.0)"
                 f" FROM episodes WHERE group_key = ? AND ({base})", [gk] + fargs + [gk] + fargs).fetchone()
+            cause_rows = self._con.execute(
+                f"SELECT end_cause, end_kind, reason, COUNT(*), MAX(last)"
+                f" FROM episodes WHERE group_key = ? AND ({base})"
+                f" AND state NOT IN ('active', 'interrupted') AND end_cause IS NOT NULL AND end_cause != ''"
+                f" GROUP BY end_cause, end_kind, reason",
+                [gk] + fargs).fetchall()
             eps = self._con.execute(
                 f"SELECT {self._EP_META_COLS} FROM episodes WHERE group_key = ? AND ({base})"
                 f" ORDER BY last DESC, id DESC LIMIT ?", [gk] + fargs + [episodes_limit]).fetchall()
@@ -2133,6 +2562,24 @@ class ArbHistory:
             if econ is not None and not _econ_legs_align(econ, shown):
                 econ = None
             latest["economics"] = econ
+        first_seen_val = (agg[2] if agg and agg[2] is not None else (first["since"] if first else None))
+        last_seen_val = (agg[7] if agg and agg[7] is not None else (latest["last_seen"] if latest else None))
+        peak_roi_val = (agg[8] if agg and len(agg) > 8 and agg[8] is not None
+                        else (agg[3] if agg and agg[3] is not None
+                              else (latest["best_profit"] if latest else None)))
+        ver_occ_count = int(agg[9]) if agg and len(agg) > 9 and agg[9] is not None else 0
+        total_ver_sec = float(agg[10]) if agg and len(agg) > 10 and agg[10] is not None else 0.0
+        ret_info = _build_return_info(
+            gk,
+            occurrence_count=episodes_total,
+            first_seen_at=first_seen_val,
+            last_seen_at=last_seen_val,
+            peak_roi_pct=peak_roi_val,
+            verified_occurrence_count=ver_occ_count,
+            total_valid_verification_sec=total_ver_sec,
+            cause_rows=cause_rows,
+            now=self._clock(),
+        )
         return {"group_key": gk, "key": latest["key"] if latest else "",
                 "state": "active" if active else (latest["state"] if latest else None), "active": active,
                 "producers": sorted({p for p, _ in sources}),
@@ -2148,21 +2595,29 @@ class ArbHistory:
                 "profit": latest["profit"] if latest else None,
                 "best_profit": (agg[3] if agg and agg[3] is not None else (latest["best_profit"] if latest else None)),
                 "first_profit": (agg[5] if agg and agg[5] is not None else (first["first_profit"] if first else None)),
-                "since": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
-                "first_seen": (agg[2] if agg and agg[2] is not None else (first["since"] if first else None)),
+                "since": first_seen_val,
+                "first_seen": first_seen_val,
                 "episodes_next_cursor": (None if compact else (json.dumps([eps[-1][8], eps[-1][0]])
                                          if eps and episodes_total > len(summaries) else None)),
                 "last_seen": latest["last_seen"] if latest else None,
                 "ended_at": ended_at,
                 "end_kind": latest["end_kind"] if latest and not active else None,
-            "end_cause": latest["end_cause"] if latest and not active else None,
-            "settlement": latest.get("settlement") if latest else None,
+                "end_cause": latest["end_cause"] if latest and not active else None,
+                "settlement": latest.get("settlement") if latest else None,
                 "publication_verified": latest["publication_verified"] if latest else None,
                 "identity_verified": latest["identity_verified"] if latest else None,
                 "episode_count": episodes_total,
                 "episodes_total": episodes_total,
                 "episodes_truncated": False if compact else episodes_total > len(summaries),
                 "transitions_count": int(trans_total),
+                "return_info": ret_info,
+                "return_count": ret_info["return_count"],
+                "is_returning": ret_info["is_returning"],
+                "peak_roi_pct": ret_info["peak_roi_pct"],
+                "verified_occurrence_count": ret_info["verified_occurrence_count"],
+                "total_valid_verification_sec": ret_info["total_valid_verification_sec"],
+                "dominant_end_cause": ret_info["dominant_end_cause"],
+                "dominant_end_cause_count": ret_info["dominant_end_cause_count"],
                 "economics": econ if compact else None,
                 "episodes": summaries}
 
@@ -2245,8 +2700,10 @@ class ArbHistory:
         summaries = [self._ep_summary(r, trans.get(r[0], []), snapshots=False) for r in rows[:limit]]
         for sm in summaries:
             sm["transitions_count"] = int(tcounts.get(sm["id"], len(sm["transitions"])))
+        ret_map = self.group_return_stats([group_key], producer=producer, lane=lane)
         return {"group_key": group_key, "episodes": summaries, "total": int(total),
-                "next_cursor": next_cursor, "returned": len(summaries)}
+                "next_cursor": next_cursor, "returned": len(summaries),
+                "return_info": ret_map.get(group_key)}
 
 
     def recent_episodes(self, *, cursor: str | None = None, limit: int = 20,
@@ -2358,6 +2815,501 @@ class ArbHistory:
         out = self._ep_summary(row, transitions, snapshots=True)
         out.update({"transitions_total": total, "next_cursor": next_cursor, "returned": len(transitions)})
         return out
+
+    # ------------------------------------------------------------------ prep lifecycle & smart returns
+
+    def _resolve_prep_episode(self, con, *, key: str | None, episode_since: float | None,
+                              group_key: str | None, episode_id: int | None):
+        """Resolve matching episode tuple (id, group_key, key, since, books, sport) or None."""
+        cols = "id, group_key, key, since, books, sport"
+        if episode_id is not None:
+            eid = self._exact_int(episode_id, "episode_id")
+            row = con.execute(f"SELECT {cols} FROM episodes WHERE id = ? LIMIT 1", (eid,)).fetchone()
+            if row is not None:
+                return row
+        ep_since = _finite_ts(episode_since) if episode_since is not None else None
+        if key and ep_since is not None:
+            row = con.execute(
+                f"SELECT {cols} FROM episodes WHERE key = ? AND since = ?"
+                f" ORDER BY (lane = 'A') DESC, (producer = 'inspector') DESC, id DESC LIMIT 1",
+                (key, ep_since),
+            ).fetchone()
+            if row is not None:
+                return row
+            row = con.execute(
+                f"SELECT e.id, e.group_key, e.key, e.since, e.books, e.sport FROM episode_aliases a"
+                f" JOIN episodes e ON e.id = a.episode_id"
+                f" WHERE a.key = ? AND a.alias_since = ?"
+                f" ORDER BY (e.lane = 'A') DESC, (e.producer = 'inspector') DESC, e.id DESC LIMIT 1",
+                (key, ep_since),
+            ).fetchone()
+            if row is not None:
+                return row
+        if key:
+            row = con.execute(
+                f"SELECT {cols} FROM episodes WHERE key = ?"
+                f" ORDER BY (state = 'active') DESC, (lane = 'A') DESC, last DESC, id DESC LIMIT 1",
+                (key,),
+            ).fetchone()
+            if row is not None:
+                return row
+        if group_key:
+            row = con.execute(
+                f"SELECT {cols} FROM episodes WHERE group_key = ?"
+                f" ORDER BY (state = 'active') DESC, (lane = 'A') DESC, last DESC, id DESC LIMIT 1",
+                (group_key,),
+            ).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    @staticmethod
+    def _validate_prep_source(source: str | None, *, err_code: str) -> str:
+        src = str(source if source is not None else "prep_panel").strip().lower()
+        if not src:
+            src = "prep_panel"
+        if src in _ATTEMPT_SOURCES or src.startswith("attempt") or "/attempt" in src:
+            raise ValueError(err_code)
+        return src
+
+    def record_prep_start(self, *, key: str | None = None, episode_since: float | None = None,
+                          group_key: str | None = None, episode_id: int | None = None,
+                          prep_id: str | None = None, sport: str | None = None,
+                          market_family: str | None = None, books: list[str] | None = None,
+                          source: str = "prep_panel", started_at: float | None = None) -> dict:
+        """Persist start of a manual preparation session (strictly separate from /attempt)."""
+        src = self._validate_prep_source(source, err_code="attempt_not_allowed_in_prep_lifecycle")
+        k = str(key or "").strip()
+        gk = str(group_key or "").strip()
+        if not k and not gk and episode_id is None:
+            raise ValueError("key_or_group_key_required")
+        if started_at is not None:
+            st_ts = _finite_ts(started_at)
+            if st_ts is None:
+                raise ValueError("invalid_started_at")
+        else:
+            st_ts = float(self._clock())
+        if episode_since is not None and _finite_ts(episode_since) is None:
+            raise ValueError("invalid_episode_since")
+        pid = str(prep_id or "").strip() or f"prep_{uuid.uuid4().hex[:16]}"
+        if not self._disk_ok():
+            raise OSError(self.last_error or "disk_paused")
+        with self._transaction():
+            existing = self._con.execute(
+                "SELECT prep_id, group_key, key, episode_id, episode_since, prep_started_at, status"
+                " FROM prep_sessions WHERE prep_id = ?",
+                (pid,),
+            ).fetchone()
+            if existing is not None:
+                out = {
+                    "ok": True,
+                    "prep_id": existing[0],
+                    "group_key": existing[1],
+                    "key": existing[2],
+                    "episode_id": existing[3],
+                    "episode_since": existing[4],
+                    "prep_started_at": existing[5],
+                    "status": existing[6],
+                }
+            else:
+                ep = self._resolve_prep_episode(
+                    self._con, key=k or None, episode_since=episode_since,
+                    group_key=gk or None, episode_id=episode_id,
+                )
+                ep_id = ep[0] if ep is not None else None
+                res_gk = gk or (ep[1] if ep is not None else k)
+                res_key = k or (ep[2] if ep is not None else res_gk)
+                res_since = (_finite_ts(episode_since) if episode_since is not None
+                             else (ep[3] if ep is not None else None))
+                books_str = _format_books_list(books) or (ep[4] if ep is not None else None)
+                sport_val = (str(sport).strip() if sport else None) or (ep[5] if ep is not None else None)
+                mf_val = str(market_family).strip() if market_family else None
+                self._con.execute(
+                    "INSERT INTO prep_sessions (prep_id, group_key, key, episode_id, episode_since,"
+                    " books, sport, market_family, source, status, verified_prep, counted_as_sample,"
+                    " prep_started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, res_gk, res_key, ep_id, res_since, books_str, sport_val, mf_val,
+                     src, "in_progress", 0, 0, st_ts),
+                )
+                if ep_id is not None:
+                    self._con.execute(
+                        "UPDATE episodes SET prep_started_at = COALESCE(prep_started_at, ?) WHERE id = ?",
+                        (st_ts, ep_id),
+                    )
+                out = {
+                    "ok": True,
+                    "prep_id": pid,
+                    "group_key": res_gk,
+                    "key": res_key,
+                    "episode_id": ep_id,
+                    "episode_since": res_since,
+                    "prep_started_at": st_ts,
+                    "status": "in_progress",
+                }
+        out["prep_stats"] = self.prep_time_stats()
+        return out
+
+    def record_prep_finish(self, *, key: str | None = None, episode_since: float | None = None,
+                           group_key: str | None = None, episode_id: int | None = None,
+                           prep_id: str | None = None, status: str = "prepared",
+                           verified_prep: bool = False, source: str = "prep_panel",
+                           finished_at: float | None = None, duration_ms: float | None = None,
+                           failure_reason: str | None = None, sport: str | None = None,
+                           market_family: str | None = None, books: list[str] | None = None) -> dict:
+        """Persist completion/termination of a manual prep session.
+
+        Hard invariants:
+        - `/attempt` events are rejected and NEVER counted as verified prep samples.
+        - `status == 'prepared'` (Pripravený tiket) is strictly distinct from `status == 'accepted'`
+          (Prijatá stávka). Only `status == 'prepared'`, `verified_prep is True`, `source == 'prep_panel'`
+          with a real measured non-negative duration counts as a verified prep-time sample.
+        - Transitioning an already-prepared session to `accepted` records `accepted_at` without
+          overwriting `prep_duration_sec` or double-counting the sample.
+        """
+        src = self._validate_prep_source(source, err_code="attempt_not_verified_prep")
+        st = str(status or "").strip().lower()
+        if st not in _VALID_PREP_STATUSES:
+            raise ValueError(f"invalid_prep_status: {status!r}")
+        if not isinstance(verified_prep, bool):
+            raise ValueError("invalid_verified_prep")
+        explicit_fin = finished_at is not None
+        if explicit_fin:
+            fin_ts = _finite_ts(finished_at)
+            if fin_ts is None:
+                raise ValueError("invalid_finished_at")
+        else:
+            fin_ts = float(self._clock())
+        dur_ms_val: float | None = None
+        if duration_ms is not None:
+            dur_ms_val = _finite_nonneg(duration_ms)
+            if dur_ms_val is None or dur_ms_val > 3_600_000.0:
+                raise ValueError("invalid_duration_ms")
+        if episode_since is not None and _finite_ts(episode_since) is None:
+            raise ValueError("invalid_episode_since")
+        fail_str = str(failure_reason).strip()[:200] if failure_reason else None
+        k = str(key or "").strip()
+        gk = str(group_key or "").strip()
+        pid = str(prep_id or "").strip()
+        if not self._disk_ok():
+            raise OSError(self.last_error or "disk_paused")
+        with self._transaction():
+            existing = None
+            _sel = ("SELECT prep_id, group_key, key, episode_id, episode_since, books, sport, market_family,"
+                    " source, status, verified_prep, counted_as_sample, prep_started_at, prep_finished_at,"
+                    " accepted_at, prep_duration_sec FROM prep_sessions")
+            if pid:
+                existing = self._con.execute(f"{_sel} WHERE prep_id = ?", (pid,)).fetchone()
+            elif k and episode_since is not None:
+                existing = self._con.execute(
+                    f"{_sel} WHERE key = ? AND episode_since = ? AND status = 'in_progress'"
+                    " ORDER BY prep_started_at DESC LIMIT 1",
+                    (k, float(episode_since)),
+                ).fetchone()
+            elif k:
+                existing = self._con.execute(
+                    f"{_sel} WHERE key = ? AND status = 'in_progress' ORDER BY prep_started_at DESC LIMIT 1",
+                    (k,),
+                ).fetchone()
+            elif gk:
+                existing = self._con.execute(
+                    f"{_sel} WHERE group_key = ? AND status = 'in_progress' ORDER BY prep_started_at DESC LIMIT 1",
+                    (gk,),
+                ).fetchone()
+            if existing is not None:
+                (e_pid, e_gk, e_key, e_ep_id, e_since, _e_books, _e_sport, _e_mf,
+                 e_src, _e_status, e_ver, e_counted, e_start, e_fin, e_acc, e_dur) = existing
+                if e_counted == 1:
+                    if st == "accepted":
+                        acc_ts = e_acc if e_acc is not None else fin_ts
+                        self._con.execute(
+                            "UPDATE prep_sessions SET status = 'accepted', accepted_at = ? WHERE prep_id = ?",
+                            (acc_ts, e_pid),
+                        )
+                        out = {
+                            "ok": True, "prep_id": e_pid, "key": e_key, "group_key": e_gk,
+                            "episode_id": e_ep_id, "status": "accepted",
+                            "prep_started_at": e_start, "prep_finished_at": e_fin,
+                            "accepted_at": acc_ts, "prep_duration_sec": e_dur,
+                            "verified_prep": True, "counted_as_sample": False,
+                        }
+                    elif st == "prepared":
+                        out = {
+                            "ok": True, "prep_id": e_pid, "key": e_key, "group_key": e_gk,
+                            "episode_id": e_ep_id, "status": "prepared",
+                            "prep_started_at": e_start, "prep_finished_at": e_fin,
+                            "accepted_at": e_acc, "prep_duration_sec": e_dur,
+                            "verified_prep": True, "counted_as_sample": False,
+                        }
+                    else:
+                        self._con.execute(
+                            "UPDATE prep_sessions SET status = ?, failure_reason = COALESCE(?, failure_reason)"
+                            " WHERE prep_id = ?",
+                            (st, fail_str, e_pid),
+                        )
+                        out = {
+                            "ok": True, "prep_id": e_pid, "key": e_key, "group_key": e_gk,
+                            "episode_id": e_ep_id, "status": st,
+                            "prep_started_at": e_start, "prep_finished_at": e_fin,
+                            "accepted_at": e_acc, "prep_duration_sec": e_dur,
+                            "verified_prep": bool(e_ver), "counted_as_sample": False,
+                        }
+                else:
+                    if explicit_fin:
+                        if fin_ts < float(e_start):
+                            raise ValueError("finished_before_started")
+                        dur_sec = round(fin_ts - float(e_start), 3)
+                    elif dur_ms_val is not None:
+                        dur_sec = round(dur_ms_val / 1000.0, 3)
+                    else:
+                        if fin_ts < float(e_start):
+                            raise ValueError("finished_before_started")
+                        dur_sec = round(fin_ts - float(e_start), 3)
+                    is_ver = (st == "prepared" and verified_prep is True
+                              and src == "prep_panel" and e_src == "prep_panel")
+                    counted_now = bool(is_ver and dur_sec is not None and dur_sec >= 0.0)
+                    prep_fin_ts = None if st == "accepted" else fin_ts
+                    acc_ts = fin_ts if st == "accepted" else e_acc
+                    self._con.execute(
+                        "UPDATE prep_sessions SET status = ?, verified_prep = ?, counted_as_sample = ?,"
+                        " prep_finished_at = ?, accepted_at = ?, prep_duration_sec = ?, failure_reason = ?"
+                        " WHERE prep_id = ?",
+                        (st, int(is_ver), int(counted_now), prep_fin_ts, acc_ts,
+                         dur_sec if st != "accepted" else None, fail_str, e_pid),
+                    )
+                    if counted_now and e_ep_id is not None:
+                        self._con.execute(
+                            "UPDATE episodes SET prep_started_at = COALESCE(prep_started_at, ?),"
+                            " prep_finished_at = COALESCE(prep_finished_at, ?) WHERE id = ?",
+                            (e_start, prep_fin_ts, e_ep_id),
+                        )
+                    out = {
+                        "ok": True, "prep_id": e_pid, "key": e_key, "group_key": e_gk,
+                        "episode_id": e_ep_id, "status": st,
+                        "prep_started_at": e_start, "prep_finished_at": prep_fin_ts,
+                        "accepted_at": acc_ts,
+                        "prep_duration_sec": dur_sec if st != "accepted" else None,
+                        "verified_prep": bool(is_ver), "counted_as_sample": bool(counted_now),
+                    }
+            else:
+                if not k and not gk and episode_id is None:
+                    raise ValueError("key_or_group_key_required")
+                pid = pid or f"prep_{uuid.uuid4().hex[:16]}"
+                ep = self._resolve_prep_episode(
+                    self._con, key=k or None, episode_since=episode_since,
+                    group_key=gk or None, episode_id=episode_id,
+                )
+                ep_id = ep[0] if ep is not None else None
+                res_gk = gk or (ep[1] if ep is not None else k)
+                res_key = k or (ep[2] if ep is not None else res_gk)
+                res_since = (_finite_ts(episode_since) if episode_since is not None
+                             else (ep[3] if ep is not None else None))
+                books_str = _format_books_list(books) or (ep[4] if ep is not None else None)
+                sport_val = (str(sport).strip() if sport else None) or (ep[5] if ep is not None else None)
+                mf_val = str(market_family).strip() if market_family else None
+                dur_sec = round(dur_ms_val / 1000.0, 3) if dur_ms_val is not None else None
+                st_ts = round(fin_ts - dur_sec, 3) if dur_sec is not None else fin_ts
+                is_ver = (st == "prepared" and verified_prep is True and src == "prep_panel")
+                counted_now = bool(is_ver and dur_sec is not None and dur_sec >= 0.0)
+                prep_fin_ts = None if st == "accepted" else fin_ts
+                acc_ts = fin_ts if st == "accepted" else None
+                self._con.execute(
+                    "INSERT INTO prep_sessions (prep_id, group_key, key, episode_id, episode_since,"
+                    " books, sport, market_family, source, status, verified_prep, counted_as_sample,"
+                    " prep_started_at, prep_finished_at, accepted_at, prep_duration_sec, failure_reason)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, res_gk, res_key, ep_id, res_since, books_str, sport_val, mf_val,
+                     src, st, int(is_ver), int(counted_now), st_ts, prep_fin_ts, acc_ts,
+                     dur_sec if st != "accepted" else None, fail_str),
+                )
+                if counted_now and ep_id is not None:
+                    self._con.execute(
+                        "UPDATE episodes SET prep_started_at = COALESCE(prep_started_at, ?),"
+                        " prep_finished_at = COALESCE(prep_finished_at, ?) WHERE id = ?",
+                        (st_ts, prep_fin_ts, ep_id),
+                    )
+                out = {
+                    "ok": True, "prep_id": pid, "key": res_key, "group_key": res_gk,
+                    "episode_id": ep_id, "status": st,
+                    "prep_started_at": st_ts, "prep_finished_at": prep_fin_ts,
+                    "accepted_at": acc_ts,
+                    "prep_duration_sec": dur_sec if st != "accepted" else None,
+                    "verified_prep": bool(is_ver), "counted_as_sample": bool(counted_now),
+                }
+        out["prep_stats"] = self.prep_time_stats()
+        return out
+
+    @staticmethod
+    def _prep_stats_from_con(con, *, bookmaker: str | None = None, sport: str | None = None,
+                             market_family: str | None = None, books: list[str] | None = None) -> dict:
+        conds = [
+            "counted_as_sample = 1",
+            "verified_prep = 1",
+            "source = 'prep_panel'",
+            "prep_duration_sec IS NOT NULL",
+            "prep_duration_sec >= 0",
+        ]
+        args: list = []
+        if bookmaker:
+            conds.append("books LIKE ?")
+            args.append(f"%|{bookmaker}|%")
+        if books:
+            bstr = _format_books_list(books)
+            if bstr:
+                conds.append("books = ?")
+                args.append(bstr)
+        if sport:
+            conds.append("sport = ?")
+            args.append(str(sport))
+        if market_family:
+            conds.append("market_family = ?")
+            args.append(str(market_family))
+        rows = con.execute(
+            f"SELECT prep_duration_sec FROM prep_sessions WHERE {' AND '.join(conds)}"
+            " ORDER BY prep_duration_sec ASC",
+            args,
+        ).fetchall()
+        durs = [float(r[0]) for r in rows if _finite_nonneg(r[0]) is not None]
+        n = len(durs)
+        insufficient = n < MIN_PREP_SAMPLES
+        if insufficient:
+            med = p75 = mn = mx = None
+            label_sk = "Nedostatok meraní"
+        else:
+            med = round(float(statistics.median(durs)), 2)
+            p75 = round(float(durs[math.ceil(0.75 * n) - 1]), 2)
+            mn = round(float(durs[0]), 2)
+            mx = round(float(durs[-1]), 2)
+            label_sk = f"Medián prípravy {med:.1f} s ({n} meraní)"
+        return {
+            "sample_count": n,
+            "min_samples_required": MIN_PREP_SAMPLES,
+            "insufficient_samples": insufficient,
+            "median_prep_sec": med,
+            "p75_prep_sec": p75,
+            "min_prep_sec": mn,
+            "max_prep_sec": mx,
+            "label_sk": label_sk,
+            "filters": {
+                "bookmaker": bookmaker or None,
+                "sport": sport or None,
+                "market_family": market_family or None,
+                "books": sorted(set(books)) if books else None,
+            },
+        }
+
+    def prep_time_stats(self, *, bookmaker: str | None = None, sport: str | None = None,
+                        market_family: str | None = None, books: list[str] | None = None) -> dict:
+        """Real measured median prep time across verified prep_panel completions (never /attempt)."""
+        with self._read_snapshot() as con:
+            return self._prep_stats_from_con(
+                con, bookmaker=bookmaker, sport=sport, market_family=market_family, books=books,
+            )
+
+    @staticmethod
+    def _group_return_stats_from_con(con, group_keys: list[str], *, producer: str | None = None,
+                                     lane: str | None = None, now: float | None = None) -> dict[str, dict]:
+        gks = list(dict.fromkeys(str(g) for g in group_keys if g))
+        if not gks:
+            return {}
+        conds = ["1=1"]
+        fargs: list = []
+        if producer:
+            conds.append("producer = ?")
+            fargs.append(producer)
+        if lane:
+            conds.append("lane = ?")
+            fargs.append(lane)
+        base = " AND ".join(conds)
+        out: dict[str, dict] = {}
+        for i in range(0, len(gks), 500):
+            chunk = gks[i:i + 500]
+            ph = ",".join("?" * len(chunk))
+            agg_rows = con.execute(
+                f"SELECT group_key, COUNT(*), MIN(since), MAX(last), MAX(COALESCE(best, profit)),"
+                f" COALESCE(SUM(CASE WHEN COALESCE(was_verified, 0) = 1 THEN 1 ELSE 0 END), 0),"
+                f" COALESCE(SUM(COALESCE(valid_verification_sec, 0.0)), 0.0)"
+                f" FROM episodes WHERE group_key IN ({ph}) AND ({base}) GROUP BY group_key",
+                chunk + fargs,
+            ).fetchall()
+            causes_by_gk: dict[str, list[tuple]] = {}
+            for cr in con.execute(
+                f"SELECT group_key, end_cause, end_kind, reason, COUNT(*), MAX(last)"
+                f" FROM episodes WHERE group_key IN ({ph}) AND ({base})"
+                f" AND state NOT IN ('active', 'interrupted') AND end_cause IS NOT NULL AND end_cause != ''"
+                f" GROUP BY group_key, end_cause, end_kind, reason",
+                chunk + fargs,
+            ).fetchall():
+                causes_by_gk.setdefault(cr[0], []).append(cr[1:])
+            for gk, occ, fseen, lseen, peak, vcnt, vsec in agg_rows:
+                out[gk] = _build_return_info(
+                    gk,
+                    occurrence_count=occ,
+                    first_seen_at=fseen,
+                    last_seen_at=lseen,
+                    peak_roi_pct=peak,
+                    verified_occurrence_count=vcnt,
+                    total_valid_verification_sec=vsec,
+                    cause_rows=causes_by_gk.get(gk) or [],
+                    now=now,
+                )
+        return out
+
+    def group_return_stats(self, group_keys, *, producer: str | None = None,
+                           lane: str | None = None, now: float | None = None) -> dict[str, dict]:
+        """Batch SQL smart return / re-appearance statistics per group_key (zero blob decodes)."""
+        now_val = float(now) if _finite_ts(now) is not None else float(self._clock())
+        with self._read_snapshot() as con:
+            return self._group_return_stats_from_con(
+                con, list(group_keys or ()), producer=producer, lane=lane, now=now_val,
+            )
+
+    def active_episode_context(self, rows_meta: list[tuple[str, str, float]], *,
+                               producer: str = "inspector", lane: str = "A",
+                               now: float | None = None) -> dict:
+        """Single read-snapshot batch fetch for ArbSearch.state(): return_stats + lifecycle + prep_stats."""
+        now_val = float(now) if _finite_ts(now) is not None else float(self._clock())
+        gks = list(dict.fromkeys(gk for gk, _k, _s in rows_meta if gk))
+        keys = list(dict.fromkeys(k for _gk, k, _s in rows_meta if k))
+        with self._read_snapshot() as con:
+            return_stats = self._group_return_stats_from_con(
+                con, gks, producer=producer, lane=lane, now=now_val,
+            )
+            prep_stats = self._prep_stats_from_con(con)
+            persisted: dict[tuple[str, float], dict] = {}
+            by_key_active: dict[str, dict] = {}
+            for i in range(0, len(keys), 400):
+                chunk = keys[i:i + 400]
+                ph = ",".join("?" * len(chunk))
+                ep_rows = con.execute(
+                    f"SELECT id, group_key, key, since, last, ended, state, end_cause, end_kind,"
+                    f" detected_at, verified_at, confirmed_at, prep_started_at, prep_finished_at,"
+                    f" was_verified, valid_verification_sec"
+                    f" FROM episodes WHERE producer = ? AND lane = ? AND key IN ({ph})"
+                    f" ORDER BY last DESC, id DESC",
+                    [producer, lane] + chunk,
+                ).fetchall()
+                for r in ep_rows:
+                    info = {
+                        "id": r[0], "group_key": r[1], "key": r[2], "since": r[3],
+                        "last_seen": r[4], "ended_at": r[5], "state": r[6],
+                        "end_cause": r[7], "end_kind": r[8],
+                        "detected_at": r[9] if r[9] is not None else r[3],
+                        "verified_at": r[10], "confirmed_at": r[11],
+                        "prep_started_at": r[12], "prep_finished_at": r[13],
+                        "was_verified": bool(r[14]),
+                        "valid_verification_sec": round(max(0.0, float(r[15] or 0.0)), 3),
+                    }
+                    pair = (r[2], float(r[3]))
+                    if pair not in persisted:
+                        persisted[pair] = info
+                    if r[6] == "active" and r[2] not in by_key_active:
+                        by_key_active[r[2]] = info
+        return {
+            "return_stats": return_stats,
+            "persisted_episodes": persisted,
+            "active_by_key": by_key_active,
+            "prep_stats": prep_stats,
+        }
 
     def health(self) -> dict:
         """Viditeľný stav disku a chýb zápisu (bez tichých strát): `disk_paused`, počty a posledná chyba."""

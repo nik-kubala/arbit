@@ -45,7 +45,12 @@ from ..notifier import market_label
 from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
 from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
-from .arb_history import SCAN_ABSENT_CAUSE, _fingerprint as _archive_fingerprint
+from .arb_history import (
+    MIN_PREP_SAMPLES,
+    SCAN_ABSENT_CAUSE,
+    _fingerprint as _archive_fingerprint,
+    group_key as _history_group_key,
+)
 from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
@@ -224,6 +229,687 @@ def _identity_revoked(cause: str | None) -> bool:
     c = str(cause or "").removeprefix("blocked:")
     return c in _IDENTITY_REVOKE or c.startswith("identity_") \
         or c in ("native_conflict", "native_header")
+
+
+# ------------------------------------------------------------------ 3-tier feasibility & storno order
+
+STORNO_RULES: dict[str, dict] = {
+    "FortunaSK": {
+        "online": "verified",
+        "minutes": 10,
+        "rank": 1,
+        "conditions": (
+            "Do 10 min od prijatia len pri aktivácii, nie LIVE ani Zatvorenie Príležitosti. "
+            "Pred štartom skontrolovať dostupnosť; zákaz zneužitia. Telefonické storno nedoložené."
+        ),
+        "jurisdiction_blocked": False,
+    },
+    "NikeSK": {
+        "online": "verified",
+        "minutes": 5,
+        "rank": 2,
+        "conditions": (
+            "Aplikácia do 5 min od uzavretia; bez LIVE, pred skutočným aj plánovaným štartom "
+            "prvého tipu. Nezneužívať. SMS/MMS osobitne, telefonické storno webového tiketu nedoložené."
+        ),
+        "jurisdiction_blocked": False,
+    },
+    "Tipos": {
+        "online": "verified",
+        "minutes": 1,
+        "rank": 3,
+        "conditions": (
+            "Detail e-tiketu: štandard 60 s od uzavretia, zmeniteľný. Rozhoduje termín e-tiketu, "
+            "najviac do konca príjmu (spravidla štart). Bez LIVE aj zmiešaného a virtuálnych športov. "
+            "Telefón nedoložený."
+        ),
+        "jurisdiction_blocked": False,
+    },
+    "TipsportSK": {
+        "online": "verified",
+        "minutes": None,
+        "rank": 4,
+        "conditions": (
+            "Pri aktivácii najmenej 30 s od prijatia, bez LIVE a zneužitia. Pred štartom overiť na "
+            "tikete; koniec príjmu nie je výslovný deadline storna. Telefón len podpora."
+        ),
+        "jurisdiction_blocked": False,
+    },
+    "MonacoBetSK": {
+        "online": "verified",
+        "minutes": None,
+        "rank": 4,
+        "conditions": (
+            "Ak aktivované, najmenej 30 s od prijatia, aj kratšie pri konci príjmu či rozohraní. "
+            "Bez nároku, bez LIVE aj kombinácií s LIVE. Telefonické storno nedoložené."
+        ),
+        "jurisdiction_blocked": False,
+    },
+    "Synottip": {
+        "online": "unavailable",
+        "minutes": None,
+        "rank": 5,
+        "conditions": (
+            "Len telefonická žiadosť na zákaznícku linku, najmenej 10 min od prijatia, ak do štartu "
+            "zostáva aspoň 10 min. Nie LIVE, zákaz zneužitia."
+        ),
+        "jurisdiction_blocked": False,
+    },
+    "Stake": {
+        "online": "unavailable",
+        "minutes": None,
+        "rank": 6,
+        "conditions": (
+            "Hráč prijatú stávku nezruší ani pred štartom, ani telefonicky. Edit Bet nie je storno. "
+            "Slovensko je medzi zakázanými jurisdikciami."
+        ),
+        "jurisdiction_blocked": True,
+    },
+}
+
+_CANONICAL_BOOKS = frozenset({"FortunaSK", "NikeSK", "Tipos", "Synottip", "TipsportSK", "Stake"})
+
+
+def recommend_storno_order(legs: list[dict]) -> list[dict]:
+    """Recommend 1st / 2nd / ... leg order based on verified storno policy (parity with assisted.js)."""
+    indexed = []
+    for idx, leg in enumerate(legs or ()):
+        bk = str(leg.get("bookmaker") or "")
+        rule = STORNO_RULES.get(bk) or {}
+        rank = int(rule.get("rank", 99))
+        indexed.append((rank, bk, idx, leg, rule))
+    indexed.sort(key=lambda t: (t[0], t[1], t[2]))
+    out = []
+    for pos, (rank, bk, idx, leg, rule) in enumerate(indexed):
+        online = str(rule.get("online") or "unverified")
+        minutes = rule.get("minutes")
+        jur_blocked = bool(rule.get("jurisdiction_blocked", False))
+        role_label = f"{pos + 1}. noha (najprv)" if pos == 0 else f"{pos + 1}. noha (až po prijatí {pos}. nohy)"
+        if bk == "Stake":
+            instruction = "Nepodávať zo SR · bez storna"
+        else:
+            step_txt = "najprv" if pos == 0 else f"až po prijatí {pos}. nohy"
+            storno_txt = (
+                "podmienené online storno" if online == "verified"
+                else "iba telefonická žiadosť" if bk == "Synottip"
+                else "storno neoverené"
+            )
+            instruction = f"{pos + 1}. {step_txt} — {storno_txt}"
+        out.append({
+            "order": pos + 1,
+            "leg_index": idx,
+            "bookmaker": bk,
+            "outcome": leg.get("outcome"),
+            "price": leg.get("price"),
+            "storno_online": online,
+            "storno_minutes": minutes,
+            "storno_rank": rank,
+            "role_label": role_label,
+            "instruction": instruction,
+            "storno_conditions": rule.get("conditions") or "Neoverené",
+            "jurisdiction_blocked": jur_blocked,
+        })
+    return out
+
+
+def _fallback_market_family(market_key: str | None) -> str:
+    mk = str(market_key or "").strip().lower()
+    if not mk:
+        return "Other"
+    if "h2h" in mk or mk == "1x2" or "moneyline" in mk:
+        return "1X2/Moneyline"
+    if mk.endswith("dc") or "_dc" in mk or mk == "dc":
+        return "Double Chance"
+    if mk.endswith("dnb") or "_dnb" in mk or mk == "dnb":
+        return "Draw No Bet"
+    if "btts" in mk:
+        return "BTTS"
+    if "totals" in mk or "total" in mk or "over_under" in mk:
+        return "Totals"
+    if mk.startswith(("ah_", "eh_")) or "_ah_" in mk or "_eh_" in mk or "handicap" in mk:
+        return "Handicap"
+    return "Other"
+
+
+def _opportunity_support(legs: list[dict], sport: str | None, market_key: str | None, *,
+                         support_module=None) -> dict:
+    """Query shared versioned prefill_support module; honest conservative fallback if unavailable."""
+    mod = support_module
+    if mod is None:
+        try:
+            from . import prefill_support as _ps
+            mod = _ps
+        except Exception:
+            mod = None
+    if mod is not None and callable(getattr(mod, "summarize_opportunity_support", None)):
+        try:
+            res = mod.summarize_opportunity_support(legs, sport=sport, market_key=market_key)
+            if isinstance(res, dict):
+                return {
+                    "matrix_version": res.get("matrix_version"),
+                    "level": str(res.get("level") or "unsupported"),
+                    "all_open": bool(res.get("all_open")),
+                    "all_prefill": bool(res.get("all_prefill")),
+                    "all_hud_verify": bool(res.get("all_hud_verify")),
+                    "legs": list(res.get("legs") or ()),
+                }
+        except Exception:
+            log.debug("prefill_support lookup zlyhal", exc_info=True)
+    # Conservative fallback before prefill_support module is present.
+    mf = _fallback_market_family(market_key)
+    out_legs = []
+    for leg in (legs or ()):
+        bk = str(leg.get("bookmaker") or "")
+        known = bk in _CANONICAL_BOOKS
+        can_open = known
+        can_prefill = bk in ("FortunaSK", "NikeSK")
+        out_legs.append({
+            "bookmaker": bk,
+            "sport": sport or "*",
+            "market_family": mf,
+            "open": can_open,
+            "prefill": can_prefill,
+            "verify": False,
+            "hud_verify": False,
+            "profile_empty_slip_click": False,
+            "supported_level": ("full" if can_prefill else "open_only" if can_open else "unsupported"),
+            "verification_level": "fallback",
+            "transport": None,
+            "last_verified": None,
+            "version": None,
+            "notes": "support_matrix_unavailable",
+        })
+    all_open = bool(out_legs) and all(x["open"] for x in out_legs)
+    all_prefill = bool(out_legs) and all(x["prefill"] for x in out_legs)
+    all_hud = bool(out_legs) and all(x["hud_verify"] for x in out_legs)
+    any_prefill = any(x["prefill"] for x in out_legs)
+    level = ("full" if all_prefill else "partial" if (all_open and any_prefill)
+             else "open_only" if all_open else "unsupported")
+    return {
+        "matrix_version": None,
+        "level": level,
+        "all_open": all_open,
+        "all_prefill": all_prefill,
+        "all_hud_verify": all_hud,
+        "legs": out_legs,
+    }
+
+
+def _empty_prep_stats() -> dict:
+    return {
+        "sample_count": 0,
+        "min_samples_required": MIN_PREP_SAMPLES,
+        "insufficient_samples": True,
+        "median_prep_sec": None,
+        "p75_prep_sec": None,
+        "min_prep_sec": None,
+        "max_prep_sec": None,
+        "label_sk": "Nedostatok meraní",
+        "filters": {"bookmaker": None, "sport": None, "market_family": None, "books": None},
+    }
+
+
+def evaluate_feasibility(view_row: dict, *, raw_row: dict, reval: dict | None, alloc: dict | None,
+                         prelim: dict | None, running: bool, now: float | None,
+                         verified: bool, proved: bool, actionable: bool,
+                         actionable_until: float | None, manual_review_until: float | None,
+                         policy=None, support_module=None) -> dict:
+    """3-Tier Feasibility Model (Idea #1): strictly separates (a) math, (b) verification, (c) technical.
+
+    Hard invariants:
+    - Zero private BetTracker balances read or exposed.
+    - Zero TTL loosening: respects exact PREMATCH 300s / 30s / 15s (ROI>=10% / ROI>=20%) policy.
+    """
+    legs = raw_row.get("legs") or ()
+    is_live = bool(raw_row.get("live"))
+    default_pol = freshness.DEFAULT_PREMATCH_POLICY
+    pol = policy if policy is not None else default_pol
+
+    # --- Tier 1: Mathematical validity (no private balances) ---
+    prices = [_num(l.get("price")) for l in legs]
+    odds_valid = len(legs) >= 2 and all(p is not None and p > 1.0 for p in prices)
+    implied_sum = round(sum(1.0 / p for p in prices), 6) if odds_valid else None
+    theo_roi = (round((1.0 / implied_sum - 1.0) * 100.0, 4)
+                if (implied_sum is not None and implied_sum > 0) else None)
+    active_alloc = (alloc if isinstance(alloc, dict)
+                    else (prelim if isinstance(prelim, dict) else None))
+    coverage_verified = bool(
+        isinstance(active_alloc, dict)
+        and active_alloc.get("valid")
+        and active_alloc.get("payout_basis") != "legs_only"
+        and active_alloc.get("states")
+    )
+    roi_pct = None
+    for cand in (
+        active_alloc.get("profit_pct") if isinstance(active_alloc, dict) else None,
+        view_row.get("confirmed_profit"),
+        raw_row.get("profit"),
+        theo_roi,
+    ):
+        v = _num(cand)
+        if v is not None:
+            roi_pct = v
+            break
+    math_blockers: list[str] = []
+    if len(legs) < 2:
+        math_blockers.append("insufficient_legs")
+    elif not odds_valid:
+        math_blockers.append("odds_invalid")
+    elif implied_sum is not None and implied_sum >= 1.0:
+        math_blockers.append("implied_sum_not_profitable")
+    if roi_pct is None or roi_pct <= 0:
+        math_blockers.append("roi_non_positive")
+    if isinstance(active_alloc, dict):
+        if not active_alloc.get("valid"):
+            math_blockers.append("allocation_invalid")
+        if active_alloc.get("payout_basis") == "legs_only":
+            math_blockers.append("coverage_unverified")
+        worst_p = _num(active_alloc.get("worst_profit"))
+        if active_alloc.get("profitable") is False or (worst_p is not None and worst_p <= 0):
+            math_blockers.append("roi_non_positive")
+    math_blockers = list(dict.fromkeys(math_blockers))
+    math_valid = len(math_blockers) == 0
+    math_tier = {
+        "valid": math_valid,
+        "status": "valid" if math_valid else "invalid",
+        "odds_valid": odds_valid,
+        "implied_sum": implied_sum,
+        "roi_pct": round(roi_pct, 3) if roi_pct is not None else None,
+        "theoretical_roi_pct": theo_roi,
+        "coverage_verified": coverage_verified,
+        "blockers": math_blockers,
+    }
+
+    # --- Tier 2: Verification (identity + settlement + quote freshness 300/30/15s) ---
+    eff_profit = _num(view_row.get("confirmed_profit"))
+    if eff_profit is None:
+        eff_profit = roi_pct
+    if is_live:
+        live_ma = _num(raw_row.get("max_age"))
+        candidate_ttl_sec = float(live_ma) if live_ma is not None else 30.0
+        fresh_enough_sec = float(live_ma) if live_ma is not None else 15.0
+        policy_max_age_sec = float(live_ma) if live_ma is not None else None
+        high_roi_strict = False
+        high_roi_reconfirm = False
+    else:
+        candidate_ttl_sec = float(getattr(pol, "candidate_ttl_sec", default_pol.candidate_ttl_sec))
+        fresh_enough_sec = float(getattr(pol, "publish_fresh_without_reval_sec",
+                                         default_pol.publish_fresh_without_reval_sec))
+        high_thr = float(getattr(pol, "high_profit_threshold_pct", default_pol.high_profit_threshold_pct))
+        review_thr = float(getattr(pol, "high_roi_review_threshold_pct", default_pol.high_roi_review_threshold_pct))
+        try:
+            policy_max_age_sec = float(pol.publish_age_limit(eff_profit))
+        except Exception:
+            policy_max_age_sec = float(default_pol.publish_age_limit(eff_profit))
+        high_roi_strict = bool(eff_profit is not None and eff_profit >= high_thr)
+        high_roi_reconfirm = bool(
+            raw_row.get("high_roi_review")
+            or (eff_profit is not None and eff_profit >= review_thr)
+        )
+
+    ident_until = _num(raw_row.get("identity_valid_until"))
+    ident_expired = bool(ident_until is not None and now is not None and ident_until <= now)
+    id_verified = bool(verified and not raw_row.get("identity_provisional") and not ident_expired)
+    if id_verified:
+        identity_status = "verified"
+    elif raw_row.get("identity_provisional"):
+        identity_status = "provisional"
+    elif ident_expired:
+        identity_status = "expired"
+    else:
+        identity_status = "unverified"
+
+    sett_raw = raw_row.get("settlement")
+    sett_status = str(
+        raw_row.get("settlement_status")
+        or ("compatible" if sett_raw == "verified" else "incompatible" if sett_raw == "incompatible" else "unknown")
+    )
+    sett_compatible = bool(sett_status == "compatible" and sett_raw == "verified")
+    sett_warning = raw_row.get("settlement_warning")
+
+    rv_status = (reval.get("status") if isinstance(reval, dict) else None) or "detected"
+    view_rv = view_row.get("revalidation") if isinstance(view_row.get("revalidation"), dict) else {}
+    est_live = bool(rv_status == "estimated" and view_rv.get("quotes_fresh"))
+    quotes_confirmed = bool(proved)
+    quotes_fresh = bool(proved or est_live)
+
+    confirmed_at = None
+    if proved and isinstance(reval, dict) and not is_live:
+        leg_cats = [_num(l.get("confirmed_at")) for l in (reval.get("legs") or ()) if isinstance(l, dict)]
+        leg_cats = [c for c in leg_cats if c is not None and c > 0]
+        confirmed_at = min(leg_cats) if leg_cats else _num(reval.get("completed_at"))
+    elif is_live and proved:
+        ups = [_num(l.get("updated")) for l in legs]
+        ups = [u for u in ups if u is not None and u > 0]
+        confirmed_at = min(ups) if ups else _num(raw_row.get("confirmed_at"))
+    else:
+        confirmed_at = _num(raw_row.get("confirmed_at"))
+
+    valid_until = (actionable_until if (actionable and actionable_until is not None)
+                   else (manual_review_until if (est_live and manual_review_until is not None) else None))
+    remaining_sec = (round(max(0.0, valid_until - now), 3)
+                     if (valid_until is not None and now is not None) else None)
+
+    if raw_row.get("state") != "active":
+        freshness_status = "expired"
+    elif rv_status == "invalidated":
+        freshness_status = "invalidated"
+    elif quotes_confirmed and actionable_until is not None and (now is None or actionable_until > now):
+        freshness_status = "confirmed"
+    elif rv_status == "confirmed":
+        freshness_status = "stale"
+    elif est_live:
+        freshness_status = "estimated"
+    elif rv_status == "refreshing":
+        freshness_status = "refreshing"
+    else:
+        freshness_status = "detected"
+
+    exact_ids = bool(legs) and all(
+        l.get("bookmaker") and l.get("fixture") and l.get("market_id") and l.get("selection_id")
+        for l in legs
+    )
+    ver_blockers: list[str] = []
+    if not running:
+        ver_blockers.append("search_stopped")
+    if raw_row.get("state") != "active":
+        ver_blockers.append("opportunity_inactive")
+    if raw_row.get("identity_provisional"):
+        ver_blockers.append("identity_provisional")
+    elif ident_expired:
+        ver_blockers.append("identity_expired")
+    elif not id_verified:
+        ver_blockers.append("identity_unverified")
+    if sett_status == "incompatible" or sett_raw == "incompatible":
+        ver_blockers.append("settlement_incompatible")
+    elif not sett_compatible:
+        ver_blockers.append("settlement_unknown")
+    if raw_row.get("klass") != "confirmed":
+        ver_blockers.append("klass_not_confirmed")
+    if rv_status == "invalidated":
+        ver_blockers.append("revalidation_invalidated")
+    elif not quotes_confirmed:
+        ver_blockers.append("quotes_stale" if rv_status == "confirmed" else "quotes_unconfirmed")
+    if not exact_ids:
+        ver_blockers.append("missing_exact_ids")
+    if not is_live and quotes_confirmed and not (isinstance(alloc, dict) and alloc.get("valid")
+                                                 and alloc.get("guarantee_safe") is True):
+        ver_blockers.append("guarantee_unverified")
+    if actionable_until is not None and now is not None and actionable_until <= now:
+        ver_blockers.append("confirmation_expired")
+    if raw_row.get("pending_recheck") and not quotes_confirmed:
+        ver_blockers.append("pending_recheck")
+    ver_valid = bool(
+        actionable
+        and len(ver_blockers) == 0
+        and actionable_until is not None
+        and (now is None or actionable_until > now)
+    )
+    if ver_valid:
+        ver_status = "verified"
+    elif sett_status == "incompatible" or sett_raw == "incompatible":
+        ver_status = "incompatible"
+    elif raw_row.get("state") != "active" or rv_status == "invalidated" or ident_expired or freshness_status == "stale":
+        ver_status = "expired"
+    elif running and raw_row.get("state") == "active" and (id_verified or quotes_fresh):
+        ver_status = "partial"
+    else:
+        ver_status = "unverified"
+    verification_tier = {
+        "valid": ver_valid,
+        "status": ver_status,
+        "identity_verified": id_verified,
+        "identity_status": identity_status,
+        "identity_valid_until": ident_until,
+        "settlement_compatible": sett_compatible,
+        "settlement_status": sett_status,
+        "settlement_warning": sett_warning,
+        "freshness_status": freshness_status,
+        "quotes_confirmed": quotes_confirmed,
+        "quotes_fresh": quotes_fresh,
+        "policy_max_age_sec": policy_max_age_sec,
+        "candidate_ttl_sec": candidate_ttl_sec,
+        "fresh_enough_sec": fresh_enough_sec,
+        "high_roi_strict_freshness": high_roi_strict,
+        "requires_high_roi_reconfirm": high_roi_reconfirm,
+        "confirmed_at": confirmed_at,
+        "valid_until": valid_until,
+        "remaining_sec": remaining_sec,
+        "blockers": ver_blockers,
+    }
+
+    # --- Tier 3: Technical / operational realizability ---
+    bks = [str(l.get("bookmaker") or "") for l in legs]
+    distinct_bookmakers = len(legs) >= 2 and all(bks) and len(set(bks)) == len(bks)
+    fams = [str(l.get("family") or l.get("bookmaker") or "") for l in legs]
+    distinct_families = len(legs) >= 2 and all(fams) and len(set(fams)) == len(fams)
+    sport = (raw_row.get("event") or {}).get("sport")
+    market_key = str(raw_row.get("market") or "")
+    sup = _opportunity_support(legs, sport, market_key, support_module=support_module)
+    legs_support = sup["legs"]
+    all_open = bool(sup["all_open"])
+    all_prefill = bool(sup["all_prefill"])
+    all_hud = bool(sup["all_hud_verify"])
+    any_prefill = any(bool(ls.get("prefill")) for ls in legs_support)
+    if all_open and all_prefill:
+        sup_level = "full"
+    elif all_open and any_prefill:
+        sup_level = "partial"
+    elif all_open:
+        sup_level = "open_only"
+    else:
+        sup_level = "unsupported"
+    support_summary = {
+        "level": sup_level,
+        "matrix_version": sup["matrix_version"],
+        "all_open": all_open,
+        "all_prefill": all_prefill,
+        "all_hud_verify": all_hud,
+    }
+    storno_order = recommend_storno_order(legs)
+
+    tech_blockers: list[str] = []
+    tech_warnings: list[str] = []
+    if len(legs) < 2:
+        tech_blockers.append("insufficient_legs")
+    if not distinct_bookmakers:
+        tech_blockers.append("same_bookmaker")
+    elif not distinct_families:
+        tech_blockers.append("same_family")
+    if is_live:
+        tech_blockers.append("not_prematch")
+    if not exact_ids:
+        tech_blockers.append("missing_native_ids")
+    if not is_live and now is not None:
+        if any((_num(l.get("native_start")) is not None and _num(l.get("native_start")) <= now) for l in legs):
+            tech_blockers.append("event_started")
+    if any(step["jurisdiction_blocked"] for step in storno_order):
+        tech_blockers.append("jurisdiction_blocked")
+    if not all_open:
+        tech_blockers.append("leg_not_openable")
+
+    if any((step["storno_online"] != "verified" and not step["jurisdiction_blocked"]) for step in storno_order):
+        tech_warnings.append("no_online_storno")
+    if sup_level == "partial":
+        tech_warnings.append("partial_prefill_support")
+    elif sup_level == "open_only":
+        tech_warnings.append("open_only_support")
+    if all_open and any(((l.get("deep_link") or {}).get("event_url") is None) for l in legs):
+        tech_warnings.append("missing_event_url")
+
+    tech_valid = len(tech_blockers) == 0
+    technical_tier = {
+        "valid": tech_valid,
+        "status": "realizable" if tech_valid else "blocked",
+        "distinct_bookmakers": distinct_bookmakers,
+        "distinct_families": distinct_families,
+        "is_prematch": not is_live,
+        "all_legs_openable": all_open,
+        "all_legs_prefillable": all_prefill,
+        "all_legs_hud_verifiable": all_hud,
+        "support_level": sup_level,
+        "support_summary": support_summary,
+        "support_matrix_version": sup["matrix_version"],
+        "legs_support": legs_support,
+        "storno_order": storno_order,
+        "blockers": tech_blockers,
+        "warnings": tech_warnings,
+    }
+
+    realizable = bool(math_valid and ver_valid and tech_valid)
+    if realizable:
+        tier_summary = "realizable"
+        blocking_tier = None
+    elif not math_valid:
+        tier_summary = "math_invalid"
+        blocking_tier = "math"
+    elif not ver_valid:
+        tier_summary = "verification_blocked"
+        blocking_tier = "verification"
+    else:
+        tier_summary = "technical_blocked"
+        blocking_tier = "technical"
+
+    return {
+        "math": math_tier,
+        "verification": verification_tier,
+        "technical": technical_tier,
+        "realizable": realizable,
+        "tier_summary": tier_summary,
+        "blocking_tier": blocking_tier,
+        "blockers": list(dict.fromkeys(math_blockers + ver_blockers + tech_blockers)),
+    }
+
+
+def _build_actionable_window(*, raw_row: dict, verification: dict, persisted_ep: dict | None,
+                             prep_stats: dict | None) -> dict:
+    """Real actionable time-window metrics: lifecycle timestamps + real prep median (never loosens TTL)."""
+    pep = persisted_ep or {}
+    det_at = (_num(pep.get("detected_at")) or _num(raw_row.get("detected_at"))
+              or _num(raw_row.get("active_since")) or _num(raw_row.get("first_seen")))
+    ver_at = _num(pep.get("verified_at")) or _num(raw_row.get("verified_at"))
+    if ver_at is None and verification.get("identity_verified") and verification.get("settlement_compatible"):
+        ver_at = det_at
+    conf_at = _num(verification.get("confirmed_at")) or _num(pep.get("confirmed_at")) or _num(raw_row.get("confirmed_at"))
+    prep_start = _num(pep.get("prep_started_at"))
+    prep_finish = _num(pep.get("prep_finished_at"))
+    inactive = raw_row.get("state") != "active"
+    ended_at = _num(raw_row.get("invalid_at")) if inactive else _num(pep.get("ended_at"))
+    end_cause = raw_row.get("end_cause") if inactive else pep.get("end_cause")
+
+    valid_until = verification.get("valid_until")
+    rem_sec = verification.get("remaining_sec")
+    ps = prep_stats if isinstance(prep_stats, dict) else _empty_prep_stats()
+    insufficient = bool(ps.get("insufficient_samples", True))
+    median_prep = None if insufficient else _num(ps.get("median_prep_sec"))
+    sample_count = int(ps.get("sample_count") or 0)
+    min_req = int(ps.get("min_samples_required") or MIN_PREP_SAMPLES)
+    if insufficient or median_prep is None or rem_sec is None:
+        margin_sec = None
+        likely_enough = None
+    else:
+        margin_sec = round(float(rem_sec) - float(median_prep), 3)
+        likely_enough = bool(float(rem_sec) >= float(median_prep))
+
+    return {
+        "detected_at": det_at,
+        "verified_at": ver_at,
+        "confirmed_at": conf_at,
+        "prep_started_at": prep_start,
+        "prep_finished_at": prep_finish,
+        "ended_at": ended_at,
+        "end_cause": end_cause,
+        "valid_until": valid_until,
+        "remaining_confirmation_sec": rem_sec,
+        "policy_max_age_sec": verification.get("policy_max_age_sec"),
+        "candidate_ttl_sec": verification.get("candidate_ttl_sec"),
+        "fresh_enough_sec": verification.get("fresh_enough_sec"),
+        "median_prep_sec": median_prep,
+        "sample_count": sample_count,
+        "min_samples_required": min_req,
+        "insufficient_samples": insufficient,
+        "window_vs_prep_margin_sec": margin_sec,
+        "likely_enough_time": likely_enough,
+        "ttl_extended": False,
+    }
+
+
+def _merge_active_return_info(gk: str, *, raw_row: dict, db_ret: dict | None,
+                              persisted_ep: dict | None, now: float | None,
+                              proved: bool, verification: dict) -> dict:
+    """Merge persisted group_key return history with the current in-memory episode without double counting."""
+    row_since = _num(raw_row.get("active_since")) or _num(raw_row.get("first_seen"))
+    row_last = _num(raw_row.get("last_seen")) or row_since
+    row_best = _num(raw_row.get("best_profit"))
+    row_profit = _num(raw_row.get("profit"))
+    row_peak = max((v for v in (row_best, row_profit) if v is not None), default=None)
+
+    live_cur_ver_sec = 0.0
+    conf_at = _num(verification.get("confirmed_at"))
+    val_until = _num(verification.get("valid_until"))
+    if proved and conf_at is not None and now is not None:
+        cap_end = min(now, val_until) if val_until is not None else now
+        if cap_end > conf_at:
+            live_cur_ver_sec = round(cap_end - conf_at, 3)
+
+    if db_ret is None:
+        occ = 1
+        ret_cnt = 0
+        fseen = row_since
+        lseen = row_last
+        peak = round(row_peak, 3) if row_peak is not None else None
+        ver_occ = 1 if proved else 0
+        total_ver_sec = live_cur_ver_sec
+        dom_cause = None
+        dom_count = 0
+        dom_kind = None
+        end_causes: dict[str, int] = {}
+    else:
+        already_persisted = persisted_ep is not None
+        occ = int(db_ret.get("occurrence_count") or 0) + (0 if already_persisted else 1)
+        ret_cnt = max(0, occ - 1)
+        f_cands = [v for v in (_num(db_ret.get("first_seen_at")), row_since) if v is not None]
+        l_cands = [v for v in (_num(db_ret.get("last_seen_at")), row_last) if v is not None]
+        p_cands = [v for v in (_num(db_ret.get("peak_roi_pct")), row_peak) if v is not None]
+        fseen = min(f_cands) if f_cands else None
+        lseen = max(l_cands) if l_cands else None
+        peak = round(max(p_cands), 3) if p_cands else None
+        ver_occ = int(db_ret.get("verified_occurrence_count") or 0)
+        db_total_ver = float(db_ret.get("total_valid_verification_sec") or 0.0)
+        if already_persisted:
+            ep_was_ver = bool(persisted_ep.get("was_verified"))
+            ep_ver_sec = float(persisted_ep.get("valid_verification_sec") or 0.0)
+            if proved and not ep_was_ver:
+                ver_occ += 1
+            if live_cur_ver_sec > ep_ver_sec:
+                db_total_ver += (live_cur_ver_sec - ep_ver_sec)
+        else:
+            if proved:
+                ver_occ += 1
+                db_total_ver += live_cur_ver_sec
+        total_ver_sec = round(max(0.0, db_total_ver), 3)
+        dom_cause = db_ret.get("dominant_end_cause")
+        dom_count = int(db_ret.get("dominant_end_cause_count") or 0)
+        dom_kind = db_ret.get("dominant_end_kind")
+        end_causes = dict(db_ret.get("end_causes") or {})
+
+    ago = round(max(0.0, float(now) - float(fseen)), 3) if (now is not None and fseen is not None) else None
+    return {
+        "group_key": gk,
+        "is_returning": ret_cnt > 0,
+        "occurrence_count": occ,
+        "return_count": ret_cnt,
+        "first_seen_at": fseen,
+        "last_seen_at": lseen,
+        "first_seen_ago_sec": ago,
+        "peak_roi_pct": peak,
+        "verified_occurrence_count": ver_occ,
+        "total_valid_verification_sec": total_ver_sec,
+        "dominant_end_cause": dom_cause,
+        "dominant_end_cause_count": dom_count,
+        "dominant_end_kind": dom_kind,
+        "end_causes": end_causes,
+    }
 
 
 @dataclass
@@ -442,6 +1128,9 @@ class Lane:
             old = self.opps.get(rec["key"])
             if old is not None and old["state"] == "active":
                 rec["first_seen"] = old["first_seen"]
+                rec["detected_at"] = old.get("detected_at") or old["first_seen"]
+                rec["verified_at"] = old.get("verified_at") or rec.get("verified_at")
+                rec["confirmed_at"] = old.get("confirmed_at")
                 rec["best_profit"] = max(old.get("best_profit", 0), rec["profit"])
                 rec["changes"] = old.get("changes", 0) + (old["profit"] != rec["profit"])
                 rec["active_since"] = old["active_since"]
@@ -455,6 +1144,8 @@ class Lane:
                         and _proof_matches(rec, _raw) \
                         and (_ep_tag is None or _ep_tag == rec["active_since"]):
                     rec["revalidation"] = _raw
+                    if _raw.get("status") == "confirmed" and rec.get("confirmed_at") is None:
+                        rec["confirmed_at"] = _num(_raw.get("completed_at")) or now
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
             if (old is None or old["state"] != "active" or old["profit"] != rec["profit"]
                     or old.get("identity_verified") != rec.get("identity_verified")
@@ -932,8 +1623,30 @@ class Lane:
         cands = [v for v in (ident, quote_until) if v is not None and math.isfinite(v)]
         return min(cands) if cands else None
 
-    def view(self, running: bool) -> list[dict]:
+    def view(self, running: bool, *, history_ctx: dict | None = None, support_module=None) -> list[dict]:
         opps = []
+        if history_ctx is None:
+            hist = getattr(self.search, "history", None)
+            if hist is not None and callable(getattr(hist, "active_episode_context", None)):
+                try:
+                    rows_meta = [
+                        (_history_group_key(r), str(r.get("key") or ""),
+                         float(_num(r.get("active_since")) or _num(r.get("first_seen")) or 0.0))
+                        for r in self.opps.values()
+                    ]
+                    history_ctx = hist.active_episode_context(
+                        rows_meta, producer="inspector", lane=self.key, now=_now_from_clock(self.search),
+                    )
+                except Exception:
+                    history_ctx = {}
+            else:
+                history_ctx = {}
+        return_stats_map = history_ctx.get("return_stats") or {}
+        persisted_eps = history_ctx.get("persisted_episodes") or {}
+        active_by_key = history_ctx.get("active_by_key") or {}
+        prep_stats = history_ctx.get("prep_stats")
+        policy = getattr(getattr(self.search, "revalidator", None), "policy", None) or freshness.DEFAULT_PREMATCH_POLICY
+
         for row in sorted(self.opps.values(), key=lambda o: (o["state"] != "active", -o["profit"])):
             reval = self.search.revalidator.state_for(row["key"]) if self.search.revalidator is not None else None
             reval_status = reval.get("status") if reval else None
@@ -987,6 +1700,7 @@ class Lane:
                                          quote_updated_at=(by_key.get((leg.get("bookmaker"), leg.get("fixture"),
                                                                       leg.get("market_id"), leg.get("selection_id"))) or {}).get("quote_updated_at"))
                                     for leg in row["legs"]]
+            prelim = None
             if not guarantee_safe:
                 view["allocation"] = None
                 # Preliminary money LEN pre aktívny detekovaný/refreshing riadok;
@@ -1099,6 +1813,49 @@ class Lane:
                 view["legs"] = [dict(leg, stake=None, link=None) for leg in view["legs"]]
             if not actionable:
                 view["actionable_until"] = None
+
+            # Features 1, 2, 3 enrichment (strictly read-only, zero BetTracker balances, zero TTL loosening)
+            gk = _history_group_key(row)
+            ep_since_f = _num(row.get("active_since")) or _num(row.get("first_seen")) or 0.0
+            persisted_ep = persisted_eps.get((str(row.get("key") or ""), float(ep_since_f)))
+            if persisted_ep is None and row.get("state") == "active":
+                cand_act = active_by_key.get(str(row.get("key") or ""))
+                if cand_act is not None and cand_act.get("group_key") == gk:
+                    persisted_ep = cand_act
+            feas = evaluate_feasibility(
+                view,
+                raw_row=row,
+                reval=reval,
+                alloc=alloc if guarantee_safe else live_alloc,
+                prelim=prelim,
+                running=running,
+                now=row_now,
+                verified=verified,
+                proved=proved,
+                actionable=actionable,
+                actionable_until=view["actionable_until"],
+                manual_review_until=view["manual_review_until"],
+                policy=policy,
+                support_module=support_module,
+            )
+            view["group_key"] = gk
+            view["feasibility"] = feas
+            view["realizable"] = bool(feas["realizable"])
+            view["actionable_window"] = _build_actionable_window(
+                raw_row=row,
+                verification=feas["verification"],
+                persisted_ep=persisted_ep,
+                prep_stats=prep_stats,
+            )
+            view["return_info"] = _merge_active_return_info(
+                gk,
+                raw_row=row,
+                db_ret=return_stats_map.get(gk),
+                persisted_ep=persisted_ep,
+                now=row_now,
+                proved=proved,
+                verification=feas["verification"],
+            )
             opps.append(view)
         return opps
 
@@ -1526,6 +2283,12 @@ class ArbSearch:
                 completed = reval.get("completed_at")
                 if isinstance(completed, (int, float)):
                     opp["last_seen"] = max(float(opp.get("last_seen") or 0.0), float(completed))
+                if _proved and clean.get("status") == "confirmed":
+                    conf_ts = _num(completed) or _now_asof
+                    if conf_ts is not None:
+                        if cur.get("confirmed_at") is None:
+                            cur["confirmed_at"] = conf_ts
+                        opp["confirmed_at"] = cur.get("confirmed_at") or conf_ts
                 meta = self._meta(lane_obj, lane_obj.last_input)
                 try:
                     self._archive_write([("A", admitted_run, opp, meta)])
@@ -2327,6 +3090,9 @@ class ArbSearch:
                           "start": ev.native_start if ev.native_start is not None else ev.start.timestamp(),
                           "live": ev.live, "score": ev.score, "clock": ev.clock},
                 "legs": legs, "max_age": max_age, "first_seen": now, "active_since": now, "last_seen": now,
+                "detected_at": now,
+                "verified_at": (now if (is_verified and verdict == "verified") else None),
+                "confirmed_at": None,
                 "state": "active", "reason": None, "invalid_at": None, "changes": 0,
                 # rovnaký kľúč scannera = rovnaký význam podľa semantics.engine_market; nohy krížových trhov
                 # (1X2 vs. dvojitá šanca) majú zámerne rôzne rodiny, preto sa porovnáva obdobie a rozsah
@@ -3170,18 +3936,42 @@ class ArbSearch:
 
     # ------------------------------------------------------------------ stav pre API
 
+    def _history_context(self, now: float, lanes_meta: dict[str, list[tuple[str, str, float]]]) -> dict[str, dict]:
+        """Batch read-only SQLite fetch for return_info, lifecycle, and prep_stats (never under _lock)."""
+        hist = getattr(self, "history", None)
+        if hist is None or not callable(getattr(hist, "active_episode_context", None)):
+            return {}
+        out: dict[str, dict] = {}
+        for lane_key, rows_meta in lanes_meta.items():
+            try:
+                out[lane_key] = hist.active_episode_context(
+                    rows_meta, producer="inspector", lane=lane_key, now=now,
+                )
+            except Exception:
+                log.warning("arb: čítanie kontextu histórie pre dráhu %s zlyhalo", lane_key, exc_info=True)
+        return out
+
     def state(self) -> dict:
         while True:
             with self._lock:
                 generation = self.runs
+                lanes_meta = {
+                    lk: [
+                        (_history_group_key(o), str(o.get("key") or ""),
+                         float(_num(o.get("active_since")) or _num(o.get("first_seen")) or 0.0))
+                        for o in lane.opps.values()
+                    ]
+                    for lk, lane in self.lanes.items()
+                }
             now = self._clock()
             evidence = evidence_snapshot(now=now)             # I/O registra: nikdy pod zámkom
             pending_rows = self._pending_rows(now)            # SQLite + zlib: nikdy pod zámkom
+            history_ctx = self._history_context(now, lanes_meta)
             with self._lock:
                 if generation == self.runs:
-                    return self._state(now, evidence, pending_rows)
+                    return self._state(now, evidence, pending_rows, history_ctx=history_ctx)
 
-    def _state(self, now, evidence, pending_rows=None) -> dict:
+    def _state(self, now, evidence, pending_rows=None, *, history_ctx: dict[str, dict] | None = None) -> dict:
         changes = []
         with self.hub.snapshot(now) as snapshot:
             el = self.eligibility()
@@ -3205,14 +3995,33 @@ class ArbSearch:
         with self._stats_lock:
             comparison = self.compare.view(now)
         _hist_stats, _archive_view = self._history_view()
+        ctx_map = history_ctx if history_ctx is not None else {}
+        ctx_a = ctx_map.get("A")
+        ctx_b = ctx_map.get("B")
+        opps_a = lane_a.view(self.running, history_ctx=(ctx_a if ctx_a is not None else {}))
+        prep_stats = (ctx_a.get("prep_stats") if isinstance(ctx_a, dict) and ctx_a.get("prep_stats") is not None
+                      else _empty_prep_stats())
+        feasibility_summary = {
+            "total": len(opps_a),
+            "realizable_count": sum(1 for o in opps_a if o.get("realizable") is True),
+            "math_valid_count": sum(1 for o in opps_a
+                                    if (o.get("feasibility") or {}).get("math", {}).get("valid") is True),
+            "verification_valid_count": sum(1 for o in opps_a
+                                            if (o.get("feasibility") or {}).get("verification", {}).get("valid") is True),
+            "technical_valid_count": sum(1 for o in opps_a
+                                         if (o.get("feasibility") or {}).get("technical", {}).get("valid") is True),
+        }
         return {"now": now, "running": self.running, "params": self.params,
                 "started_at": self.started_at, "stopped_at": self.stopped_at, "last_run": lane_a.last_run,
                 "runs": lane_a.runs, "error": self.error or lane_a.error, "counts": lane_a.last_counts,
-                "eligibility": el, "opportunities": lane_a.view(self.running),
+                "eligibility": el, "opportunities": opps_a,
                 "pending": pending,
+                "prep_stats": prep_stats,
+                "feasibility_summary": feasibility_summary,
                 "lanes": {key: {"profile": lane.profile, "last_run": lane.last_run, "runs": lane.runs,
                                 "error": lane.error, "counts": lane.last_counts, "last_input": lane.last_input,
-                                "opportunities": lane.view(self.running) if key == "B" else None}
+                                "opportunities": (lane.view(self.running, history_ctx=(ctx_b if ctx_b is not None else {}))
+                                                  if key == "B" else None)}
                           for key, lane in self.lanes.items()},
                 "comparison": comparison,
                 "profiles": {"state": state, "error": self.profiles.error, "path": self.profiles.path,

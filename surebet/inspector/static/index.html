@@ -15,6 +15,9 @@
   </a>
   <nav id="tabs" class="tabs" role="tablist" aria-label="Stávkovky"></nav>
   <div class="top-right">
+    <button type="button" id="helper-health-badge" class="helper-badge offline" title="Pasívny stav lokálneho pomocníka, matica podpory a telemetria" aria-label="Stav lokálneho pomocníka">
+      <i class="dot waiting"></i><span class="helper-badge-text">Pomocník: nedostupný</span>
+    </button>
     <span id="conn" class="conn" title="Spojenie s inšpektorom"><i></i><span>pripája sa…</span></span>
     <span id="clock" class="mono muted"></span>
   </div>
@@ -27,5 +30,6 @@
 <script src="/execution.js"></script>
 <script src="/assisted.js"></script>
 <script src="/analytics.js"></script>
+<script src="/prep_panel.js"></script>
 <script src="/app.js"></script>
 </html>
