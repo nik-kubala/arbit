@@ -14,19 +14,34 @@ function targetKind(path) {
   return 'other';
 }
 
+// Aj krátky čitateľný segment môže byť tajný. Zachovaj len verejné názvy, nikdy nedekóduj cestu.
+const publicHosts = new Set(['sport.synottip.sk', 'www.synottip.sk', 'synottip.sk']);
+const publicSegments = new Set(['', 'sk', 'en', 'login', 'prihlasenie', 'maintenance', 'udrzba',
+  'offline', 'challenge', 'najtipovanejsie', 'live', 'zapas', 'kurzy', 'sport', 'reset', 'error']);
+
 function destination(values, origin) {
   if (!values.length) return {relation:'absent', location:null, redacted:false};
   if (values.length !== 1) return {relation:'ambiguous', location:null, redacted:true};
   try {
-    if (!values[0].trim()) throw Error();
-    const u = new URL(values[0], origin + '/');
+    const raw = values[0];
+    if (typeof raw !== 'string' || raw.length > 8192 || !raw.trim() ||
+        /[\x00-\x1f\x7f\\]|%(?![\da-f]{2})/i.test(raw)) throw Error();
+    const u = new URL(raw, origin + '/');
     if (!['http:', 'https:'].includes(u.protocol)) throw Error();
     const same = u.origin === origin;
-    if (!same) return {relation:'cross-origin', target_kind:'external', location:null, redacted:true};
-    const kind = targetKind(u.pathname);
-    const known = ['landing','login','maintenance','challenge','offer'].includes(kind);
-    return {relation:'same-origin', target_kind:kind, location:origin + (known ? u.pathname : '/<redacted>'),
-      redacted:!known || !!(u.username || u.password || u.search || u.hash)};
+    const host = publicHosts.has(u.hostname) ? u.hostname : '<redacted>';
+    // Najviac šesť segmentov a značka skrátenia. Parametre trás nie sú názvy ani pri zhode.
+    const parts = u.pathname.slice(1).split('/', 7);
+    let parameters = false;
+    const path = parts.slice(0, 6).map(part => {
+      if (parameters || !publicSegments.has(part)) return '<redacted>';
+      parameters = part === 'reset' || part === 'live' || part === 'zapas';
+      return part;
+    });
+    if (parts.length > 6) path.push('<redacted>');
+    const location = `${u.protocol}//${host}/${path.join('/')}`;
+    return {relation:same ? 'same-origin' : 'cross-origin', target_kind:same ? targetKind(u.pathname) : 'external',
+      location, redacted:!same || location !== u.href};
   } catch { return {relation:'invalid', location:null, redacted:true}; }
 }
 

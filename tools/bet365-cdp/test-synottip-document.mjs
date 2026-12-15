@@ -24,7 +24,30 @@ assert.deepEqual(row, {url: origin + '/', status:302, location:origin + '/sk/naj
   mime:'text/html', cookie_header_seen:true, set_cookie_seen:true, retry_after_s:120, challenge:true});
 assert.equal(observed([header('Location','/sk/login')]).redacted,false);
 assert.equal(observed([header('Location','https://secretHost.invalid/secretPath')]).relation,'cross-origin');
-assert.equal(observed([header('Location','/reset/secretToken')]).location,origin+'/<redacted>');
+const target = value => observed([header('Location', value)]);
+assert.equal(target('/reset/secretToken').location, origin + '/reset/<redacted>');
+assert.equal(target('/sk/kurzy/private-code/short').location, origin + '/sk/kurzy/<redacted>/<redacted>');
+assert.equal(target('https://secret:secret@www.synottip.sk:43210/en/login?secret#secret').location,
+  'https://www.synottip.sk/en/login');
+assert.equal(target('//secret.synottip.sk/sk/login').location, 'https://<redacted>/sk/login');
+assert.equal(target('http://sport.synottip.sk/live/secret/1234567').location,
+  'http://sport.synottip.sk/live/<redacted>/<redacted>');
+for (const part of ['abc', 'abcdef1234567890abcdef1234567890', 'a4d793de-fae1-428b-a861-f63249238a99',
+  'eyJhbGciOiJIUzI1NiJ9.abc.xyz', '%73ecret', '%252Fprivate', 'private%2Flogin', 'sk;token=secret', 'ľubovoľné']) {
+  const result = target(`/sk/${part}/offline?secret#secret`);
+  assert.equal(result.location, origin + '/sk/<redacted>/offline');
+  assert.equal(result.redacted, true);
+}
+for (const invalid of ['https://[broken', 'javascript:secret', '/a\r\nsecret', '/bad%zz', '', '/'.repeat(9000), null]) {
+  assert.equal(target(invalid).relation, 'invalid');
+  assert.equal(target(invalid).location, null);
+}
+const deep = target('/maintenance'.repeat(500));
+assert.ok(deep.location.startsWith(origin + '/maintenance/'));
+assert.ok(deep.location.length <= 160 && deep.redacted);
+assert.ok(target('/najtipovanejsie'.repeat(100)).location.length <= 160);
+assert.equal(target('/zapas/login').location, origin + '/zapas/<redacted>');
+assert.equal(target('/reset/sk').location, origin + '/reset/<redacted>');
 for (const [path, kind] of [
   ['/sk/login?secret', 'login'], ['/offline/', 'maintenance'], ['/challenge', 'challenge'],
   ['/live/secret-slug/1234567', 'live_route'], ['/liveish/secret/1234567', 'other'],
