@@ -110,6 +110,67 @@ def order_indices_storno(legs: list[dict[str, Any]]) -> list[int]:
     return [int(item["orig_index"]) for item in order_legs_storno(legs)]
 
 
+def parse_pair_books(pair: str) -> list[str]:
+    """Extract sorted canonical bookmaker names from a pair string ('A x B' or 'A × B')."""
+    raw = str(pair or "")
+    if " × " in raw:
+        parts = [p.strip() for p in raw.split(" × ") if p.strip()]
+    elif " x " in raw:
+        parts = [p.strip() for p in raw.split(" x ") if p.strip()]
+    else:
+        parts = [raw.strip()] if raw.strip() else []
+    return sorted(parts)
+
+
+def pair_storno_risk(books: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Assess storno risk for a bookmaker pair strictly from canonical assisted.js rules."""
+    rules = load_assisted_storno_rules()
+    sorted_books = sorted(str(b) for b in books if b)
+    online_count = 0
+    non_online_details: list[str] = []
+    for bk in sorted_books:
+        rule = rules.get(bk)
+        if isinstance(rule, dict) and rule.get("online") == "verified":
+            online_count += 1
+        elif bk == "Stake":
+            non_online_details.append("Stake: no storno")
+        elif bk == "Synottip":
+            non_online_details.append("Synottip: phone-only storno")
+        else:
+            non_online_details.append(f"{bk}: online storno unverified")
+
+    total = len(sorted_books)
+    double_no_online = total >= 2 and online_count == 0
+    single_no_online = total >= 2 and 0 < online_count < total
+    if double_no_online:
+        tier = "double_no_online_storno"
+        risk_flag: str | None = "double_no_online_storno"
+        warning: str | None = (
+            "HIGH RISK (double no-online-storno pair): neither bookmaker supports verified online storno "
+            f"({', '.join(non_online_details)}). Elevated unhedged exposure risk."
+        )
+    elif single_no_online:
+        tier = "single_no_online_storno"
+        risk_flag = "single_no_online_storno"
+        warning = (
+            "Elevated storno risk: one leg lacks verified online storno "
+            f"({', '.join(non_online_details)}). Always submit the online-storno leg first."
+        )
+    else:
+        tier = "both_online_storno"
+        risk_flag = None
+        warning = None
+
+    return {
+        "bookmakers": sorted_books,
+        "online_storno_books": online_count,
+        "double_no_online_storno": double_no_online,
+        "storno_risk_tier": tier,
+        "risk_flag": risk_flag,
+        "risk_warning": warning,
+    }
+
+
 def build_validated_policy(
     *,
     stake: float = 25.0,
@@ -140,7 +201,7 @@ def build_validated_policy(
 @contextmanager
 def owner_policy_file_env(policy_dict: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Persist policy via real owner_stake.total_stake() into an isolated temp file and verify via policy()."""
-    rules = {k: policy_dict[k] for k in execution_policy.DEFAULTS}
+    rules = {k: v for k, v in policy_dict.items() if k != "stake"}
     validated = execution_policy.validate(rules)
     stake = float(policy_dict["stake"])
     prev = os.environ.get("SUREBET_OWNER_STAKE_FILE")
@@ -850,6 +911,8 @@ __all__ = [
     "order_legs_storno",
     "owner_policy_file_env",
     "owner_stake",
+    "pair_storno_risk",
+    "parse_pair_books",
     "scenario_nets_cents",
     "settlement_tiers",
     "whole_euros",

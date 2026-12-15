@@ -55,8 +55,16 @@ from tools.replay.r16_bridge import (  # noqa: E402
     make_freshness_policy,
     order_indices_storno,
     owner_policy_file_env,
+    pair_storno_risk,
+    parse_pair_books,
     scenario_nets_cents,
     settlement_tiers,
+)
+from tools.replay.snapshot_replay import (  # noqa: E402
+    DEFAULT_LOW_SAMPLE_THRESHOLD,
+    DEFAULT_MAX_EPISODES,
+    build_low_sample_info,
+    run_snapshot_sweeps,
 )
 
 SIMULATION_DISCLAIMER = (
@@ -1536,6 +1544,7 @@ def run_all_sweeps(
     seed: int = 20261215,
     n_seeds: int = 5,
     fast: bool = False,
+    low_sample_threshold: int = DEFAULT_LOW_SAMPLE_THRESHOLD,
 ) -> dict[str, Any]:
     """Execute baseline + all 5 required structured R16 sensitivity sweeps deterministically."""
     if fast:
@@ -1585,11 +1594,11 @@ def run_all_sweeps(
     baseline_cfg = SimConfig(label="r16_baseline", verify_owner_stake_file=True)
     baseline = _run_cached(baseline_cfg)
 
-    # Sweep A: Reaction / Execution Latency Sweep (2s, 5s, 10s, 20s + fine grid around break-even)
+    # Sweep A: Reaction / Execution Latency Sweep (explicitly includes 2s, 5s, 10s, 15s + break-even grid)
     lat_grid = (
         [2.0, 5.0, 10.0, 15.0, 20.0]
         if fast
-        else [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 25.0]
+        else [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 15.0, 16.0, 20.0, 25.0]
     )
     latency_sweep = [
         _run_cached(SimConfig(label=f"latency_{lat:g}s", reaction_latency_sec=lat))
@@ -1664,8 +1673,19 @@ def run_all_sweeps(
     # Use both R16 default (daily_limit=4) and unconstrained throughput (daily_limit=100)
     # so even lower-share pairs have large sample sizes for reliable efficiency ranking.
     unlim_baseline = storno_sweep_unlim[0]  # already computed above!
-    pair_ranking_r16 = _rank_two_leg_pairs(baseline["by_pair"])
-    pair_ranking_unconstrained = _rank_two_leg_pairs(unlim_baseline["by_pair"])
+    pair_ranking_r16 = _rank_two_leg_pairs(
+        baseline["by_pair"], low_sample_threshold=low_sample_threshold
+    )
+    pair_ranking_unconstrained = _rank_two_leg_pairs(
+        unlim_baseline["by_pair"], low_sample_threshold=low_sample_threshold
+    )
+
+    sample_n = int(round(baseline["detected_per_run"]))
+    low_info = build_low_sample_info(
+        sample_n,
+        threshold=low_sample_threshold,
+        eligible_n=baseline["eligible_per_run"],
+    )
 
     def _strip(row: dict[str, Any], *, keep_groups: bool = False) -> dict[str, Any]:
         out = {k: v for k, v in row.items() if k not in ("by_pair", "by_pair_group")}
@@ -1675,12 +1695,35 @@ def run_all_sweeps(
 
     return {
         "disclaimer": SIMULATION_DISCLAIMER,
+        "calibrated_simulation_disclaimer": SIMULATION_DISCLAIMER,
+        "anonymized": True,
+        "is_simulated": True,
+        "sample_summary": {
+            "mode": "synthetic",
+            "n": sample_n,
+            "raw_episodes_total": stream_analytics["episodes_total"],
+            "replayed_episodes_n": sample_n,
+            "detected_n": baseline["detected_per_run"],
+            "eligible_n": baseline["eligible_per_run"],
+            "filled_n": baseline["filled_per_run"],
+            "span_days": days,
+            "n_seeds": n_seeds,
+            "low_sample_threshold": low_info["low_sample_threshold"],
+            "low_sample_warning": low_info["low_sample_warning"],
+            "low_sample_message": low_info["low_sample_message"],
+        },
         "meta": {
+            "mode": "synthetic",
             "days": days,
             "base_seed": seed,
             "seeds": seeds,
             "n_seeds": n_seeds,
             "fast_mode": fast,
+            "anonymized": True,
+            "n": sample_n,
+            "low_sample_threshold": low_info["low_sample_threshold"],
+            "low_sample_warning": low_info["low_sample_warning"],
+            "low_sample_message": low_info["low_sample_message"],
             "r16_policy_defaults": build_validated_policy(),
             "active_hours_24h_note": (
                 "surebet.execution_policy.validate() enforces start != end; "
@@ -1710,10 +1753,16 @@ def run_all_sweeps(
         "sweeps": {
             "latency_r16": {
                 "breakeven_latency_sec": breakeven_r16,
+                "soft_warning_cutoff_sec": 10.0,
+                "hard_warning_cutoff_sec": 15.0,
+                "key_latencies_sec": [2.0, 5.0, 10.0, 15.0],
                 "rows": [_strip(r) for r in latency_sweep],
             },
             "latency_unconstrained": {
                 "breakeven_latency_sec": breakeven_unlim,
+                "soft_warning_cutoff_sec": 10.0,
+                "hard_warning_cutoff_sec": 15.0,
+                "key_latencies_sec": [2.0, 5.0, 10.0, 15.0],
                 "rows": [_strip(r) for r in latency_sweep_unconstrained],
             },
             "storno_vs_naive_r16": [_strip(r, keep_groups=True) for r in storno_sweep_r16],
@@ -1776,12 +1825,30 @@ def _build_analytics_input(episodes: list[EpisodeSpec]) -> list[dict[str, Any]]:
     return rows
 
 
-def _rank_two_leg_pairs(by_pair: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def _rank_two_leg_pairs(
+    by_pair: dict[str, dict[str, Any]],
+    *,
+    low_sample_threshold: int = DEFAULT_LOW_SAMPLE_THRESHOLD,
+) -> list[dict[str, Any]]:
     rows = []
+    thr = max(1, int(low_sample_threshold))
     for pair, stats in by_pair.items():
         if pair.startswith("3-way:"):
             continue
-        rows.append({"pair": pair, **stats})
+        books = parse_pair_books(pair)
+        risk = pair_storno_risk(books)
+        n_det = int(round(float(stats.get("detected_per_run", 0.0))))
+        n_l1 = int(round(float(stats.get("leg1_accepted_per_run", 0.0))))
+        low_n = n_det < thr or n_l1 < min(5, thr)
+        rows.append(
+            {
+                "pair": pair,
+                "n": n_det,
+                "low_sample_warning": low_n,
+                **risk,
+                **stats,
+            }
+        )
     rows.sort(
         key=lambda r: (
             -float(r.get("expected_net_pnl_eur_per_run", 0.0)),
@@ -1795,20 +1862,63 @@ def _rank_two_leg_pairs(by_pair: dict[str, dict[str, Any]]) -> list[dict[str, An
 # ---------------------------------------------------------------------------
 # Reproducible Markdown Report Generator
 # ---------------------------------------------------------------------------
+def _fmt_opt_num(val: Any, fmt: str = ".2f", suffix: str = "") -> str:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return "N/A"
+    return f"{float(val):{fmt}}{suffix}"
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     meta = report["meta"]
     cal = report["calibration_assumptions"]
-    sa = cal["stream_seed0_real_arb_analytics"]
+    sa = cal.get("stream_seed0_real_arb_analytics") or {}
     base = report["baseline"]
     sw = report["sweeps"]
+    sample_summary = report.get("sample_summary") or {}
+    disclaimer = report.get("calibrated_simulation_disclaimer") or report.get("disclaimer") or SIMULATION_DISCLAIMER
+    mode = str(meta.get("mode") or sample_summary.get("mode") or "synthetic")
+    sample_n = sample_summary.get("n", meta.get("n", sa.get("episodes_total", 0)))
+    low_warn = bool(sample_summary.get("low_sample_warning", meta.get("low_sample_warning", False)))
+    low_msg = sample_summary.get("low_sample_message") or meta.get("low_sample_message")
+
+    roi_meta = sa.get("roi") or {}
+    top_pair = sa.get("pairs_most")
+    if isinstance(top_pair, dict) and top_pair.get("pair"):
+        top_pair_str = (
+            f"top pair `{top_pair['pair']}` (`{top_pair.get('episodes', 0)}` episodes, "
+            f"avg ROI `{_fmt_opt_num(top_pair.get('avg_roi_pct'), '.2f', '%')}`)"
+        )
+    else:
+        top_pair_str = "top pair `N/A`"
+
+    stream_label = (
+        "Anonymized Snapshot Stream Check"
+        if mode == "snapshot"
+        else "Calibrated Stream Check (seed 0 via real `arb_analytics.analytics()`)"
+    )
 
     lines: list[str] = [
         "# R16 Shadow-Execution Replay Simulator — Sensitivity Analysis",
         "",
-        f"> **SIMULATION DISCLAIMER:** {report['disclaimer']}",
+        f"> **SIMULATION DISCLAIMER:** {disclaimer}",
         "",
+    ]
+    if low_warn and low_msg:
+        lines += [
+            f"> **LOW SAMPLE WARNING:** {low_msg}",
+            "",
+        ]
+    lines += [
         "## Simulation Setup & Calibration",
         "",
+        f"- **Mode:** `{mode}` (anonymized=`{bool(meta.get('anonymized', True))}`, sample size `n={sample_n}`, low-sample warning=`{low_warn}`)",
+    ]
+    if mode == "snapshot":
+        lines.append(
+            f"- **Snapshot Fingerprint (anonymized, no raw path/identifiers):** "
+            f"`{meta.get('snapshot_fingerprint', 'unknown')}`"
+        )
+    lines += [
         f"- **Horizon:** `{meta['days']}` days × `{meta['n_seeds']}` deterministic seeds (`base_seed={meta['base_seed']}`, seeds `{meta['seeds']}`)",
         f"- **R16 Baseline Policy (validated via `surebet.execution_policy.validate`):** "
         f"`stake={base['config']['stake_eur']:.0f} €`, `leg_limit={base['config']['leg_limit_eur']:.0f} €`, "
@@ -1818,10 +1928,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"`reaction_latency={base['config']['reaction_latency_sec']:g} s`, "
         f"`leg2_reject_rate={base['config']['leg2_reject_rate']*100:.0f}%`, "
         f"`cap_regime={base['config']['cap_regime']}`",
-        f"- **Calibrated Stream Check (seed 0 via real `arb_analytics.analytics()`):** "
-        f"`n={sa['episodes_total']}` detected prematch episodes, "
-        f"mean nominal ROI `{sa['roi']['avg_pct']:.2f}%` (median `{sa['roi']['median_pct']:.2f}%`), "
-        f"top pair `{sa['pairs_most']['pair']}` (`{sa['pairs_most']['episodes']}` episodes, avg ROI `{sa['pairs_most']['avg_roi_pct']:.2f}%`)",
+        f"- **{stream_label}:** "
+        f"`n={sa.get('episodes_total', 0)}` prematch episodes, "
+        f"mean nominal ROI `{_fmt_opt_num(roi_meta.get('avg_pct'), '.2f', '%')}` "
+        f"(median `{_fmt_opt_num(roi_meta.get('median_pct'), '.2f', '%')}`), {top_pair_str}",
         f"- **Baseline Pipeline Diagnostics (per {meta['days']}-day run):** "
         f"detected `{base['detected_per_run']}`, reval fresh-enough `{base['reval_fresh_enough_per_run']}`, "
         f"reval network `{base['reval_network_called_per_run']}`, reval invalidated `{base['reval_invalidated_per_run']}`, "
@@ -1836,9 +1946,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "## 1. Reaction / Execution Latency Sweep",
         "",
         f"- **R16 Default (`daily_limit=4`) Break-Even Latency (expected net ROI = 0%):** "
-        f"`{sw['latency_r16']['breakeven_latency_sec']} s`",
+        f"`{_fmt_opt_num(sw['latency_r16']['breakeven_latency_sec'], '.2f', ' s')}`",
         f"- **Unconstrained Throughput (`daily_limit=100`) Break-Even Latency (expected net ROI = 0%):** "
-        f"`{sw['latency_unconstrained']['breakeven_latency_sec']} s`",
+        f"`{_fmt_opt_num(sw['latency_unconstrained']['breakeven_latency_sec'], '.2f', ' s')}`",
+        "- **Operational Cutoffs:** target `<= 5s`, soft warn `>= 10s`, hard warn `>= 15s`.",
         "",
         "### 1a. R16 Default Policy (`daily_limit=4`, `25 €/15 €`, `08:00–22:00`)",
         "",
@@ -1885,7 +1996,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "Stake x {FortunaSK,NikeSK,Tipos}",
             "OnlineStorno x OnlineStorno",
         ):
-            g = r["by_pair_group"].get(grp)
+            g = (r.get("by_pair_group") or {}).get(grp)
             if not g:
                 continue
             lines.append(
@@ -1951,21 +2062,27 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "### 5a. R16 Baseline (`daily_limit=4`, `tipos_drop` cap regime)",
         "",
-        "| Rank | Bookmaker Pair | Detected / Run | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |",
-        "|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Rank | Bookmaker Pair | Risk Flag | n (Det) | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |",
+        "|---:|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for idx, p in enumerate(sw["pair_ranking_r16"], start=1):
-        lines.append(_fmt_pair_row(idx, p))
+    if sw["pair_ranking_r16"]:
+        for idx, p in enumerate(sw["pair_ranking_r16"], start=1):
+            lines.append(_fmt_pair_row(idx, p))
+    else:
+        lines.append("| — | No 2-leg pairs available | — | 0 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |")
 
     lines += [
         "",
         "### 5b. Unconstrained Throughput (`daily_limit=100`, isolating pair execution quality & storno/cap drag)",
         "",
-        "| Rank | Bookmaker Pair | Detected / Run | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |",
-        "|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Rank | Bookmaker Pair | Risk Flag | n (Det) | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |",
+        "|---:|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for idx, p in enumerate(sw["pair_ranking_unconstrained"], start=1):
-        lines.append(_fmt_pair_row(idx, p))
+    if sw["pair_ranking_unconstrained"]:
+        for idx, p in enumerate(sw["pair_ranking_unconstrained"], start=1):
+            lines.append(_fmt_pair_row(idx, p))
+    else:
+        lines.append("| — | No 2-leg pairs available | — | 0 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |")
 
     lines += [
         "",
@@ -2003,8 +2120,16 @@ def _fmt_sweep_row(first_col: str, r: dict[str, Any]) -> str:
 
 
 def _fmt_pair_row(rank: int, p: dict[str, Any]) -> str:
+    if p.get("double_no_online_storno"):
+        flag = "DOUBLE NO-ONLINE-STORNO"
+    elif p.get("risk_flag") == "single_no_online_storno":
+        flag = "1 no-online-storno"
+    else:
+        flag = "online storno"
+    if p.get("low_sample_warning"):
+        flag += " (low-n)"
     return (
-        f"| {rank} | {p['pair']} | {p['detected_per_run']:.1f} | {p['filled_per_run']:.1f} | "
+        f"| {rank} | {p['pair']} | {flag} | {p['detected_per_run']:.1f} | {p['filled_per_run']:.1f} | "
         f"{p['fill_rate_pct']:.1f} | {p['nominal_roi_pct']:.2f} | {p['expected_net_roi_pct']:.2f} | "
         f"{p['realized_roi_pct']:.2f} | {p['roi_capture_ratio']:.3f} | "
         f"{p['expected_net_pnl_eur_per_run']:+.2f} | {p['net_pnl_eur_per_run']:+.2f} | "
@@ -2039,37 +2164,67 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--sweep",
         action="store_true",
-        help="Run all 5 structured sensitivity sweeps (default behavior when writing full results).",
+        help="Run all structured sensitivity sweeps (default behavior when writing full results).",
+    )
+    parser.add_argument(
+        "--snapshot-db",
+        type=Path,
+        default=None,
+        help="Optional local arb_history.sqlite3 snapshot path to replay strictly read-only & anonymized.",
+    )
+    parser.add_argument(
+        "--max-episodes",
+        type=int,
+        default=DEFAULT_MAX_EPISODES,
+        help=f"Maximum episodes loaded from --snapshot-db (default: {DEFAULT_MAX_EPISODES}; 0 = unbounded).",
+    )
+    parser.add_argument(
+        "--low-sample-threshold",
+        type=int,
+        default=DEFAULT_LOW_SAMPLE_THRESHOLD,
+        help=f"Threshold for low_sample_warning (default: {DEFAULT_LOW_SAMPLE_THRESHOLD}).",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.sweep or True:
-        # Both --sweep and default generate the complete reproducible report;
-        # when --sweep is omitted with --fast we run the compact fast sweep.
-        n_seeds = args.seeds if args.sweep else (1 if args.fast else args.seeds)
+    n_seeds = args.seeds if args.sweep else (1 if args.fast else args.seeds)
+    if args.snapshot_db is not None:
+        report = run_snapshot_sweeps(
+            args.snapshot_db,
+            seed=args.seed,
+            n_seeds=n_seeds,
+            max_episodes=args.max_episodes,
+            low_sample_threshold=args.low_sample_threshold,
+            fast=args.fast,
+        )
+    else:
         report = run_all_sweeps(
             days=args.days,
             seed=args.seed,
             n_seeds=n_seeds,
             fast=args.fast,
+            low_sample_threshold=args.low_sample_threshold,
         )
     json_path, md_path = write_results(report, args.out_dir)
     base = report["baseline"]
     sw = report["sweeps"]
+    mode = report["meta"].get("mode", "synthetic")
+    sample_n = report.get("sample_summary", {}).get("n", 0)
     print(f"[shadow_sim] Wrote {json_path} and {md_path}")
     print(
-        f"[shadow_sim] Baseline ({report['meta']['days']}d x {report['meta']['n_seeds']} seeds): "
+        f"[shadow_sim] Baseline ({mode}, n={sample_n}, {report['meta']['days']}d x {report['meta']['n_seeds']} seeds): "
         f"filled={base['filled_per_run']:.1f}, fill_rate={base['fill_rate_pct']:.1f}%, "
         f"nom_roi={base['nominal_roi_pct']:.2f}%, exp_net_roi={base['expected_net_roi_pct']:.2f}%, "
         f"exp_pnl={base['expected_net_pnl_eur']:+.2f} EUR, real_pnl={base['net_pnl_eur']:+.2f} EUR, "
         f"unhedged={base['unhedged_exposure_rate_pct']:.2f}%"
     )
+    be_r16 = sw["latency_r16"]["breakeven_latency_sec"]
+    be_unlim = sw["latency_unconstrained"]["breakeven_latency_sec"]
     print(
-        f"[shadow_sim] Break-even latency: R16={sw['latency_r16']['breakeven_latency_sec']}s, "
-        f"unconstrained={sw['latency_unconstrained']['breakeven_latency_sec']}s"
+        f"[shadow_sim] Break-even latency: R16={f'{be_r16}s' if be_r16 is not None else 'N/A'}, "
+        f"unconstrained={f'{be_unlim}s' if be_unlim is not None else 'N/A'}"
     )
     return 0
 
