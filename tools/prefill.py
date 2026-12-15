@@ -20,9 +20,16 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 from surebet.inspector.betproof import BetproofError, FIELDS, checked_row
+try:
+    from surebet.inspector.prefill_support import MATRIX_VERSION as SUPPORT_MATRIX_VERSION
+except Exception:
+    SUPPORT_MATRIX_VERSION = '2026-12-15.1'
 
+HELPER_VERSION = '1.0.0'
 ORIGIN = 'http://127.0.0.1:18790'
 HOST = '127.0.0.1:18791'
 PICK = Path(__file__).with_suffix('.js').read_text(encoding='utf-8')
@@ -30,6 +37,8 @@ HUD = Path(__file__).with_name('prefill_hud.js').read_text(encoding='utf-8')
 _STATIC = Path(__file__).resolve().parents[1] / 'surebet/inspector/static'
 CALCULATOR = '\n'.join((_STATIC / name).read_text(encoding='utf-8') for name in ('execution.js', 'assisted.js'))
 BUSY = Lock()
+_GUEST_WINDOWS_LOCK = Lock()
+_GUEST_WINDOWS_OPEN = 0
 # Allow the other legs of the opportunity, but never stack windows for one bookmaker.
 GUEST = ('Stake', 'TipsportSK')
 MATCH_SPORTS = {'soccer': 'Futbal', 'basketball': 'Basketbal', 'handball': 'Hádzaná', 'icehockey': 'Hokej'}
@@ -1057,6 +1066,49 @@ def executable():
     return exe
 
 
+def _chrome_for_testing_ready():
+    try:
+        executable()
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+@contextmanager
+def _track_guest_window():
+    global _GUEST_WINDOWS_OPEN
+    with _GUEST_WINDOWS_LOCK:
+        _GUEST_WINDOWS_OPEN += 1
+    try:
+        yield
+    finally:
+        with _GUEST_WINDOWS_LOCK:
+            _GUEST_WINDOWS_OPEN = max(0, _GUEST_WINDOWS_OPEN - 1)
+
+
+def status_payload():
+    """Passive diagnostic JSON for GET /status. Zero bookmaker pings, zero paths/secrets."""
+    with _GUEST_WINDOWS_LOCK:
+        open_guest = _GUEST_WINDOWS_OPEN
+    busy = BUSY.locked()
+    active_books = [book for book, lock in WINDOWS.items() if lock.locked()]
+    return {
+        'status': 'ok',
+        'ok': True,
+        'passive': True,
+        'version': HELPER_VERSION,
+        'support_matrix_version': SUPPORT_MATRIX_VERSION,
+        'chrome_ready': _chrome_for_testing_ready(),
+        'busy': busy,
+        'state': 'busy' if busy else 'idle',
+        'open_guest_windows': open_guest,
+        'open_guest_window_warning': open_guest > 0,
+        'active_books': active_books,
+        'profile_empty_slip_click_supported': False,
+        'empty_slip_guard': False,
+    }
+
+
 @contextmanager
 def guest_page(pw, book):
     route = proxy_config(ROOT / 'proxy.json', book)
@@ -1075,7 +1127,8 @@ def _guest_browser(pw, book, args):
         browser = pw.chromium.launch(executable_path=exe, headless=False,
                                      args=['--window-size=1200,940', *args], timeout=12000)
         try:
-            yield browser.new_page(no_viewport=True)
+            with _track_guest_window():
+                yield browser.new_page(no_viewport=True)
         finally:
             browser.close()
         return
@@ -1102,7 +1155,8 @@ def _guest_browser(pw, book, args):
             context, = browser.contexts
             page, = context.pages
             require(page.url == 'about:blank')
-            yield page
+            with _track_guest_window():
+                yield page
         finally:
             if chrome.poll() is None:
                 chrome.terminate()
@@ -1637,6 +1691,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Methods', 'GET' if self.path == '/status' else 'POST')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1648,7 +1703,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed(('/status',)):
             return self.reply(403, 'Nepovolený pôvod alebo cesta.')
-        self.reply(200, {'status': 'ok'})
+        self.reply(200, status_payload())
 
     def do_OPTIONS(self):
         self.reply(200 if self.allowed() or self.allowed(('/status',)) else 403, '')
