@@ -10,9 +10,13 @@ prerušenie, odklad) nemožno preniesť z pravidiel riadneho dohrania.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import re
 
-from .ingestion.contract import Semantics
-from .ingestion.semantics import engine_market
+from .arbitrage import axis_dim, covers, leg_interval
+from .ingestion.contract import Semantics, interval_role
+from .ingestion.semantics import SPORTS, engine_market
+from .markets import combo_outcomes, combo_parts, parse, role_interval
 from .settlement import INCOMPATIBLE, UNVERIFIED, VERIFIED
 
 
@@ -63,6 +67,14 @@ _C_NIKE_OT = (
     "HP Niké (ÚRHH 000836/2026) §15.1 výslovná OT ponuka "
     "[surebet/bookmakers/nike/mapping.py:173-176; fixtures/prematch-extra.json.gz]"
 )
+_C_NIKE_OT_HC = (
+    "HP Niké (ÚRHH 000836/2026) §14.3, §15.1 výslovná OT ponuka "
+    "[surebet/bookmakers/nike/mapping.py:98,175; surebet/bookmakers/nike/fixtures/prematch-extra.json.gz]"
+)
+_C_NIKE_DNB = (
+    "HP Niké (ÚRHH 000836/2026 / HP-KS 1.7.2025) §14 bod 10 (remíza kurz 1,00), §15.1 "
+    "[surebet/bookmakers/nike/mapping.py:62-64,77-79,146; fixtures/prematch*.json.gz]"
+)
 _C_NIKE_SET = (
     "HP Niké (ÚRHH 000836/2026) §15.1 (bez predĺženia/zlatého setu v 1.-3. sete) "
     "[surebet/bookmakers/nike/mapping.py:112-116,155-157,210-216; fixtures/prematch-extra.json.gz]"
@@ -70,6 +82,15 @@ _C_NIKE_SET = (
 _C_TIPOS_RT = (
     "HP TIPOS (ÚRHH 000350/2026 + dod. 000632/2026) čl. 11/6, čl. 11/e,h, čl. 14/2a, 14/7 "
     "[surebet/settlement_rules.py:44-49; surebet/bookmakers/tipos/mapping.py:44-51; fixtures/events_*.json.gz]"
+)
+_C_TIPOS_EH = (
+    "HP TIPOS (ÚRHH 000350/2026 + dod. 000632/2026) čl. 11 písm. c (3-way EH), čl. 11 písm. e, čl. 14/2a, 14/7 "
+    "[surebet/settlement_rules.py:44-49; surebet/bookmakers/tipos/mapping.py:50-51,96-98,236-240; "
+    "surebet/bookmakers/tipos/fixtures/events_28.json.gz]"
+)
+_C_TIPOS_INT = (
+    "HP TIPOS (ÚRHH 000350/2026 + dod. 000632/2026) čl. 11/8/a, čl. 11/8/h, čl. 11 písm. e, čl. 14/2a, 14/7 "
+    "[surebet/bookmakers/tipos/mapping.py:63-72,361-371; fixtures/events_*.json.gz]"
 )
 _C_TIPOS_OT = (
     "HP TIPOS (ÚRHH 000350/2026) čl. 11/14 výslovná OT ponuka "
@@ -102,6 +123,15 @@ _C_PERIX_HC = (
 _C_PERIX_OT = (
     "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 7 bod 3 výslovná OT ponuka "
     "[surebet/bookmakers/monacobet/INTEGRATION.md:56; mapping.py:61,83-94; fixtures/{indoor,labels}.json]"
+)
+_C_PERIX_OT_HC = (
+    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 7 bod 3 výslovná OT ponuka, čl. 7.1 (xii), (xv) "
+    "[surebet/bookmakers/monacobet/INTEGRATION.md:54,56; surebet/bookmakers/monacobet/mapping.py:14-15,63]"
+)
+_C_PERIX_VB_SET = (
+    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 2.1.8, čl. 7 (1.-3. set bez zlatého setu) "
+    "[surebet/bookmakers/monacobet/INTEGRATION.md:57; "
+    "surebet/bookmakers/monacobet/fixtures/indoor.json; surebet/bookmakers/monacobet/fixtures/labels.json]"
 )
 _C_PERIX_TT = (
     "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 2.1.8, čl. 7 (stolný tenis bez pevného času) "
@@ -159,6 +189,21 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('NikeSK', '409', 'rt_ah'): TierRule('Handicap', _C_NIKE_HC),
         ('FortunaSK', 'ufo:mtyp:0y-04', 'rt_ah'): TierRule('Handicap v zápase {x}', _C_FORT_HC),
         ('Synottip', '24', 'rt_ah'): TierRule('Handicap', _C_SYNOT_HC),
+        # --- dc / 1h_dc / 2h_dc (krížové trhy; bez Fortuny/Synottipu/Tipsportu/Staku) ---
+        ('Tipos', '20', 'dc'): TierRule('Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '364', 'dc'): TierRule('Zápas – dvojtip', _C_NIKE_RT),
+        ('MonacoBetSK', '586', 'dc'): TierRule('Double chance', _C_PERIX_RT),
+        ('Tipos', '66', '1h_dc'): TierRule('1. polčas - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '200', '1h_dc'): TierRule('1.polčas – dvojtip', _C_NIKE_RT),
+        ('Tipos', '82', '2h_dc'): TierRule('2. polčas - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '201', '2h_dc'): TierRule('2.polčas – dvojtip', _C_NIKE_RT),
+        # --- x:h2h_regtime&rt_totals (60 min, .5 len) ---
+        ('Tipos', '44', 'x:h2h_regtime&rt_totals'): TierRule(
+            '1x2 a celkový počet gólov',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:398; surebet/bookmakers/tipos/fixtures/events_54.json.gz"),
+        ('MonacoBetSK', '653', 'x:h2h_regtime&rt_totals'): TierRule(
+            '1x2 & total',
+            f"{_C_PERIX_RT}; surebet/bookmakers/monacobet/fixtures/indoor.json; surebet/bookmakers/monacobet/fixtures/labels.json"),
     },
     'basketball': {
         # --- h2h_regtime (riadny čas 1X2) ---
@@ -213,6 +258,19 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('NikeSK', '10326', 'home_q1_pts_totals'): TierRule('1. štvrtina {h} počet bodov', _C_NIKE_RT),
         ('Tipos', '195', 'away_q1_pts_totals'): TierRule('1. štvrtina - {a} počet bodov', _C_TIPOS_RT),
         ('NikeSK', '10327', 'away_q1_pts_totals'): TierRule('1. štvrtina {a} počet bodov', _C_NIKE_RT),
+        # --- pts_ah (výslovné OT, .5 len; bez TIPOS 182 pre 11/8/d, bez SYNOTtip 182 bez klauzuly HP) ---
+        ('FortunaSK', 'ufo:mtyp:0i-06', 'pts_ah'): TierRule(
+            'Handicap (vrátane predĺženia) {x}',
+            f"{_C_FORT_HC}; {_C_FORT_OT}; surebet/bookmakers/fortuna/mapping.py:413-415"),
+        ('NikeSK', '3127', 'pts_ah'): TierRule('{h}-{a} Handicap vrátane predĺženia', _C_NIKE_OT_HC),
+        ('MonacoBetSK', '146', 'pts_ah'): TierRule('Handicap (incl. overtime)', _C_PERIX_OT_HC),
+        # --- 1h_pts_ah / q1_pts_ah (riadny čas, .5 len; bez 2h/q4 a bez TIPOS 68/189) ---
+        ('FortunaSK', 'ufo:mtyp:0i-0j', '1h_pts_ah'): TierRule(
+            'Handicap v 1. polčase', f"{_C_FORT_HC}; surebet/bookmakers/fortuna/mapping.py:428-429"),
+        ('NikeSK', '10322', '1h_pts_ah'): TierRule('1.polčas handicap', _C_NIKE_HC),
+        ('FortunaSK', 'ufo:mtyp:0i-1b', 'q1_pts_ah'): TierRule(
+            'Handicap v 1. štvrtine', f"{_C_FORT_HC}; surebet/bookmakers/fortuna/mapping.py:441-442"),
+        ('NikeSK', '10325', 'q1_pts_ah'): TierRule('1.štvrtina handicap', _C_NIKE_HC),
     },
     'icehockey': {
         # --- h2h_regtime (60 min 1X2; bez OT/SO!) ---
@@ -235,10 +293,14 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
             '{h}: počet gólov v zápase {x}', f"{_C_FORT_RT}; surebet/fortuna/fixtures/detail_1xn-022.json"),
         ('NikeSK', '621', 'home_rt_totals'): TierRule('{h} - {a}: {h} počet gólov', _C_NIKE_RT),
         ('MonacoBetSK', '619', 'home_rt_totals'): TierRule('Home total', _C_PERIX_RT),
+        ('Synottip', '27', 'home_rt_totals'): TierRule(
+            'Tím1 celkový počet gólov', f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/fixtures/probe_ext_3906268.json.gz"),
         ('FortunaSK', 'ufo:mtyp:0w-08', 'away_rt_totals'): TierRule(
             '{a} počet gólov v zápase {x}', f"{_C_FORT_RT}; surebet/fortuna/fixtures/detail_1xn-022.json"),
         ('NikeSK', '622', 'away_rt_totals'): TierRule('{h} - {a}: {a} počet gólov', _C_NIKE_RT),
         ('MonacoBetSK', '624', 'away_rt_totals'): TierRule('Away total', _C_PERIX_RT),
+        ('Synottip', '28', 'away_rt_totals'): TierRule(
+            'Tím2 celkový počet gólov', f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/fixtures/probe_ext_3906268.json.gz"),
         # --- rt_ah (60 min, .5 len; bez TIPOS 24) ---
         ('FortunaSK', 'ufo:mtyp:0w-04', 'rt_ah'): TierRule(
             'Handicap v zápase {x}', f"{_C_FORT_HC}; surebet/fortuna/fixtures/detail_1xn-022.json"),
@@ -304,6 +366,35 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('Tipos', '110', 'p3_btts'): TierRule('3. tretina - Obaja dajú gól', _C_TIPOS_RT),
         ('NikeSK', '4132', 'p3_btts'): TierRule(
             'Obaja dajú gól v 3.tretine', f"{_C_NIKE_RT}; docs/Nike/README.md:77"),
+        # --- dc / p1..p3_dc (60 min / tretiny; krížové trhy) ---
+        ('Tipos', '20', 'dc'): TierRule('Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '363', 'dc'): TierRule('Zápas – dvojtip', _C_NIKE_RT),
+        ('MonacoBetSK', '585', 'dc'): TierRule('Double chance', _C_PERIX_RT),
+        ('Tipos', '117', 'p1_dc'): TierRule('1. tretina - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '383', 'p1_dc'): TierRule('1.tretina – dvojtip', _C_NIKE_RT),
+        ('Tipos', '117', 'p2_dc'): TierRule('2. tretina - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '384', 'p2_dc'): TierRule('2.tretina – dvojtip', _C_NIKE_RT),
+        ('Tipos', '117', 'p3_dc'): TierRule('3. tretina - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '385', 'p3_dc'): TierRule('3.tretina – dvojtip', _C_NIKE_RT),
+        # --- dnb (60 min; IBA Niké §14 bod 10 × PERIX) ---
+        ('NikeSK', '636', 'dnb'): TierRule('Stávka bez remízy', _C_NIKE_DNB),
+        ('MonacoBetSK', '592', 'dnb'): TierRule('Draw no bet', _C_PERIX_RT),
+        # --- rt_margin (60 min; Fortuna × Tipos) ---
+        ('FortunaSK', 'ufo:mtyp:0w-03', 'rt_margin'): TierRule(
+            'Víťazný náskok v zápase',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:300-303; surebet/fortuna/fixtures/detail_1xn-022.json"),
+        ('Tipos', '23', 'rt_margin'): TierRule(
+            'Víťazný rozdiel', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_31.json.gz"),
+        # --- x:h2h_regtime&rt_totals (60 min, .5 len) ---
+        ('FortunaSK', 'ufo:mtyp:0w-0c', 'x:h2h_regtime&rt_totals'): TierRule(
+            'Výsledok zápasu a počet gólov v zápase {x}',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:357-363; surebet/fortuna/fixtures/detail_1xn-022.json"),
+        ('Tipos', '44', 'x:h2h_regtime&rt_totals'): TierRule(
+            '1x2 a celkový počet gólov',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:397; surebet/bookmakers/tipos/fixtures/events_31.json.gz"),
+        ('MonacoBetSK', '652', 'x:h2h_regtime&rt_totals'): TierRule(
+            '1x2 & total',
+            f"{_C_PERIX_RT}; surebet/bookmakers/monacobet/fixtures/indoor.json; surebet/bookmakers/monacobet/fixtures/labels.json"),
     },
     'soccer': {
         # --- h2h (90 min 1X2) ---
@@ -408,6 +499,159 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('FortunaSK', 'ufo:mtyp:00-37', '2h_ah'): TierRule(
             '2.polčas: handicap', f"{_C_FORT_HC}; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
         ('Synottip', '85', '2h_ah'): TierRule('2. polčas - Handicap', _C_SYNOT_HC),
+        # --- eh / 1h_eh / 2h_eh (3-way európsky handicap, nenulové celé čiary, riadny čas) ---
+        ('FortunaSK', 'ufo:mtyp:00-61', 'eh'): TierRule(
+            'Zápas: handicap {ab}',
+            f"{_C_FORT_HC}; surebet/bookmakers/fortuna/mapping.py:220-223; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Synottip', '22', 'eh'): TierRule(
+            'Handicap {ab}',
+            f"{_C_SYNOT_HC}; surebet/bookmakers/synottip/mapping.py:60-64,129; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('Tipos', '22', 'eh'): TierRule('Handicap {ab}', _C_TIPOS_EH),
+        ('FortunaSK', 'ufo:mtyp:00-5z', '1h_eh'): TierRule(
+            '1.polčas: handicap {ab}',
+            f"{_C_FORT_HC}; surebet/bookmakers/fortuna/mapping.py:243-245; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Synottip', '169', '1h_eh'): TierRule(
+            '1. polčas - Handicap {ab}',
+            f"{_C_SYNOT_HC}; surebet/bookmakers/synottip/mapping.py:60-64,130-131; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('Tipos', '169', '1h_eh'): TierRule('1. polčas - Handicap {ab}', _C_TIPOS_EH),
+        ('FortunaSK', 'ufo:mtyp:00-60', '2h_eh'): TierRule(
+            '2.polčas: handicap ({ab})',
+            f"{_C_FORT_HC}; surebet/bookmakers/fortuna/mapping.py:246-248; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Synottip', '487', '2h_eh'): TierRule(
+            '2. polčas - Handicap {ab}',
+            f"{_C_SYNOT_HC}; surebet/bookmakers/synottip/mapping.py:60-64,132-133; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('Tipos', '487', '2h_eh'): TierRule('2. polčas - Handicap {ab}', _C_TIPOS_EH),
+        # --- dc / 1h_dc / 2h_dc (krížové trhy; bez Fortuny/Synottipu/Tipsportu/Staku) ---
+        ('Tipos', '20', 'dc'): TierRule('Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '361', 'dc'): TierRule('Zápas – dvojtip', _C_NIKE_RT),
+        ('MonacoBetSK', '581', 'dc'): TierRule('Double chance', _C_PERIX_RT),
+        ('Tipos', '66', '1h_dc'): TierRule('1. polčas - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '223', '1h_dc'): TierRule('1. polčas – dvojtip', _C_NIKE_RT),
+        ('MonacoBetSK', '692', '1h_dc'): TierRule('1st half - double chance', _C_PERIX_RT),
+        ('Tipos', '82', '2h_dc'): TierRule('2. polčas - Dvojtip', _C_TIPOS_RT),
+        ('NikeSK', '374', '2h_dc'): TierRule('2. polčas – dvojtip', _C_NIKE_RT),
+        ('MonacoBetSK', '292', '2h_dc'): TierRule('2nd half - double chance', _C_PERIX_RT),
+        # --- dnb / 1h_dnb / 2h_dnb (krížové trhy; IBA Niké §14 bod 10 × PERIX) ---
+        ('NikeSK', '627', 'dnb'): TierRule('Stávka bez remízy', _C_NIKE_DNB),
+        ('MonacoBetSK', '587', 'dnb'): TierRule('Draw no bet', _C_PERIX_RT),
+        ('NikeSK', '657', '1h_dnb'): TierRule('1. polčas stávka bez remízy', _C_NIKE_DNB),
+        ('MonacoBetSK', '695', '1h_dnb'): TierRule('1st half - draw no bet', _C_PERIX_RT),
+        ('NikeSK', '658', '2h_dnb'): TierRule('2. polčas stávka bez remízy', _C_NIKE_DNB),
+        ('MonacoBetSK', '294', '2h_dnb'): TierRule('2nd half - draw no bet', _C_PERIX_RT),
+        # --- margin / range / 1h_range / 2h_range (osové trhy; Fortuna × Tipos; bez Tipos 30/31/55) ---
+        ('FortunaSK', 'ufo:mtyp:00-09', 'margin'): TierRule(
+            'Víťazný náskok',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:333-336; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '23', 'margin'): TierRule(
+            'Víťazný rozdiel', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-24', 'range'): TierRule(
+            'Multigóly',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:311-313; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '29', 'range'): TierRule(
+            'Presný počet gólov', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('Tipos', '32', 'range'): TierRule(
+            'Rozpätie gólov', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-29', '1h_range'): TierRule(
+            '1.poločas: multigóly',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:314-315; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '72', '1h_range'): TierRule(
+            '1. polčas - Presný počet gólov', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-2a', '2h_range'): TierRule(
+            '2.poločas: multigóly',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:316-317; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-3e', '2h_range'): TierRule(
+            '2.polčas: presne gólov',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:330-332; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '92', '2h_range'): TierRule(
+            '2. polčas - Presný počet gólov', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        # --- samostatné kombinované trhy v riadnom čase (`x:...`, .5 totals len; 0 BTTS combo pre SYNOTtip) ---
+        ('FortunaSK', 'ufo:mtyp:00-1l', 'x:h2h&totals'): TierRule(
+            'Výsledok zápasu a počet gólov v zápase {x}',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:351-356; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '44', 'x:h2h&totals'): TierRule(
+            '1x2 a celkový počet gólov',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:120-121,396; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('Synottip', '44', 'x:h2h&totals'): TierRule(
+            '1x2 a celkový počet gólov',
+            f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/mapping.py:65-69,134-135; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('NikeSK', '3128', 'x:h2h&totals'): TierRule(
+            '{h}-{a}: Výsledok a počet gólov v zápase',
+            f"{_C_NIKE_RT}; surebet/bookmakers/nike/fixtures/prematch.json.gz"),
+        ('MonacoBetSK', '650', 'x:h2h&totals'): TierRule(
+            '1x2 & total',
+            f"{_C_PERIX_RT}; surebet/bookmakers/monacobet/fixtures/detail.json; surebet/bookmakers/monacobet/fixtures/labels.json"),
+        ('FortunaSK', 'ufo:mtyp:00-2v', 'x:1h_h2h&h2h&1h_totals'): TierRule(
+            'Polčas/zápas a 1.polčas počet gólov {x}',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:398-407; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '485', 'x:1h_h2h&h2h&1h_totals'): TierRule(
+            '1. polčas / zápas a počet gólov v 1. polčase',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:123,407-408; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('Synottip', '485', 'x:1h_h2h&h2h&1h_totals'): TierRule(
+            '1. polčas / zápas a počet gólov v 1. polčase',
+            f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/mapping.py:65-69,138-139; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('MonacoBetSK', '874', 'x:1h_h2h&h2h&1h_totals'): TierRule(
+            'Halftime/fulltime & 1st half total',
+            f"{_C_PERIX_RT}; surebet/bookmakers/monacobet/fixtures/detail.json; surebet/bookmakers/monacobet/fixtures/labels.json"),
+        ('Tipos', '484', 'x:1h_h2h&h2h&totals'): TierRule(
+            '1. polčas / zápas a počet gólov',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:123,406; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('Synottip', '484', 'x:1h_h2h&h2h&totals'): TierRule(
+            '1. polčas / zápas a celkový počet gólov',
+            f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/mapping.py:65-69,136-137; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('MonacoBetSK', '873', 'x:1h_h2h&h2h&totals'): TierRule(
+            'Halftime/fulltime & total',
+            f"{_C_PERIX_RT}; surebet/bookmakers/monacobet/fixtures/detail.json; surebet/bookmakers/monacobet/fixtures/labels.json"),
+        ('FortunaSK', 'ufo:mtyp:00-1n', 'x:1h_h2h&h2h'): TierRule(
+            'Výsledok 1. polčasu a výsledok zápasu',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:393-397; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '46', 'x:1h_h2h&h2h'): TierRule(
+            '1. polčas / zápas',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:89-91,438; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('Synottip', '46', 'x:1h_h2h&h2h'): TierRule(
+            '1. polčas / zápas',
+            f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('NikeSK', '115', 'x:1h_h2h&h2h'): TierRule(
+            '{h} - {a} 1.polčas a zápas',
+            f"{_C_NIKE_RT}; surebet/bookmakers/nike/fixtures/prematch.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-20', 'x:2h_h2h&2h_totals'): TierRule(
+            '2.polčas: výsledok/počet gólov {x}',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:364-369; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '248', 'x:2h_h2h&2h_totals'): TierRule(
+            '2. polčas - Výsledok a počet gólov',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:123,401; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('Synottip', '248', 'x:2h_h2h&2h_totals'): TierRule(
+            '2. polčas - Výsledok a počet gólov',
+            f"{_C_SYNOT_RT}; surebet/bookmakers/synottip/fixtures/prematch_ext_3925289.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-1j', 'x:h2h&btts'): TierRule(
+            'Zápas/oba tímy dajú gól',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:370-374; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '42', 'x:h2h&btts'): TierRule(
+            'Výsledok a obaja dajú gól',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:122,402; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('NikeSK', '810', 'x:h2h&btts'): TierRule(
+            '{h}-{a} Výsledok a obaja dajú gól',
+            f"{_C_NIKE_RT}; surebet/bookmakers/nike/fixtures/prematch.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-2q', 'x:1h_h2h&1h_btts'): TierRule(
+            '1.polčas: výsledok/oba tímy dajú gól',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:375-380; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '77', 'x:1h_h2h&1h_btts'): TierRule(
+            '1. polčas - Výsledok a obaja dajú gól',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:122,403; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-1k', 'x:totals&btts'): TierRule(
+            'Oba tímy dajú gól/počet gólov {x}',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:381-386; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '43', 'x:totals&btts'): TierRule(
+            'Počet gólov v zápase a obaja dajú gól',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:122,405; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('NikeSK', '3731', 'x:totals&btts'): TierRule(
+            '{h} - {a} Obaja dajú gól a počet gólov v zápase',
+            f"{_C_NIKE_RT}; surebet/bookmakers/nike/fixtures/prematch.json.gz"),
+        ('FortunaSK', 'ufo:mtyp:00-26', 'x:1h_btts&2h_btts'): TierRule(
+            '1.polčas/2.polčas Oba tímy dajú gól',
+            f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:387-392; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
+        ('Tipos', '57', 'x:1h_btts&2h_btts'): TierRule(
+            'Oba tímy skórujú v 1. polčase / 2. polčase',
+            f"{_C_TIPOS_RT}; surebet/bookmakers/tipos/mapping.py:124-126,441; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
     },
     'tabletennis': {
         # --- h2h (riadne dohraný zápas; odklad/skreč ostávajú unverified) ---
@@ -434,13 +678,16 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('Tipos', '6', 'set2_h2h'): TierRule('2. set - Víťaz', _C_TIPOS_SET),
     },
     'volleyball': {
-        # --- set1/set2/set3 víťaz + set1 body (.5): zlatý set ich nikdy nemôže ovplyvniť ---
+        # --- set1/set2/set3 víťaz + set1 body (.5): zlatý set ich nikdy nemôže ovplyvniť (set4/set5 vylúčené) ---
         ('NikeSK', '217', 'set1_h2h'): TierRule('1.set', _C_NIKE_SET),
         ('Tipos', '6', 'set1_h2h'): TierRule('1. set - Víťaz', _C_TIPOS_SET),
+        ('MonacoBetSK', '521', 'set1_h2h'): TierRule('{!setnr} set - winner', _C_PERIX_VB_SET),
         ('NikeSK', '218', 'set2_h2h'): TierRule('2.set', _C_NIKE_SET),
         ('Tipos', '6', 'set2_h2h'): TierRule('2. set - Víťaz', _C_TIPOS_SET),
+        ('MonacoBetSK', '521', 'set2_h2h'): TierRule('{!setnr} set - winner', _C_PERIX_VB_SET),
         ('NikeSK', '219', 'set3_h2h'): TierRule('3.set', _C_NIKE_SET),
         ('Tipos', '6', 'set3_h2h'): TierRule('3. set - Víťaz', _C_TIPOS_SET),
+        ('MonacoBetSK', '521', 'set3_h2h'): TierRule('{!setnr} set - winner', _C_PERIX_VB_SET),
         ('NikeSK', '230', 'set1_pts_totals'): TierRule('{h} - {a}: počet bodov 1.set', _C_NIKE_SET),
         ('Tipos', '266', 'set1_pts_totals'): TierRule('1. set - Počet bodov', _C_TIPOS_SET),
     },
@@ -517,6 +764,81 @@ _PERIX: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
         'home': ('53877', '$h vyhráva na základe handicapu'),
         'away': ('53878', '$a vyhráva na základe handicapu'),
     },
+    ('soccer', '581'): {
+        '1X': ('7', '$h vyhrá alebo remíza na konci zápasu'),
+        '12': ('8', '$h vyhrá alebo $a vyhrá'),
+        'X2': ('9', '$a vyhrá alebo bude remíza na konci zápasu'),
+    },
+    ('soccer', '692'): {
+        '1X': ('397', '$h vyhrá alebo remíza v 1. polčase'),
+        '12': ('398', '$h alebo $a vyhrá v 1. polčase'),
+        'X2': ('399', '$a vyhrá alebo remíza v 1. polčase'),
+    },
+    ('soccer', '292'): {
+        '1X': ('608', '$h vyhrá alebo bude remíza v 2. polčase'),
+        '12': ('609', '$h alebo $a vyhrá v 2. polčase'),
+        'X2': ('610', '$a vyhrá alebo bude remíza v 2. polčase'),
+    },
+    ('soccer', '587'): {
+        'home': ('264', '$h vyhráva v zápase, v prípade remíze je kurz 1.00'),
+        'away': ('265', '$a vyhráva v zápase, v prípade remíze je kurz 1.00'),
+    },
+    ('soccer', '695'): {
+        'home': ('611', '$h vyhrá v 1. polčase, v prípade remízi kurz je 1.00'),
+        'away': ('612', '$a vyhrá v 1. polčase, v prípade remízi kurz je 1.00'),
+    },
+    ('soccer', '294'): {
+        'home': ('613', '$h vyhrá v 2. polčase, v prípade remízi kurz je 1.00'),
+        'away': ('614', '$a vyhrá v 2. polčase, v prípade remízi kurz je 1.00'),
+    },
+    ('soccer', '650'): {
+        'home+under': ('359', '$h vyhrá zápas a padne menej gólov, ako je ponúknutý limit'),
+        'home+over': ('360', '$h vyhrá zápas a padne viac gólov, ako je ponúknutý limit'),
+        'draw+under': ('50611', 'V zápase bude remíza a padne menej gólov, ako je ponúknutý limit'),
+        'draw+over': ('50612', 'V zápase bude remíza a padne viac gólov, ako je ponúknutý limit'),
+        'away+under': ('361', '$a vyhrá zápas a padne menej gólov, ako je ponúknutý limit'),
+        'away+over': ('362', '$a vyhrá zápas a padne viac gólov, ako je ponúknutý limit'),
+    },
+    ('soccer', '873'): {
+        'home+home+under': ('51226', '$h vyhrá 1. polčas/konečný výsledok a padne menej gólov, ako je ponúknutý limit'),
+        'home+home+over': ('51227', '$h vyhrá 1. polčas/konečný výsledok a padne viac gólov, ako je ponúknutý limit'),
+        'home+draw+under': ('51228', '$h vyhrá 1. polčas a na konci zápasu bude remíza a padne menej gólov, ako je ponúknutý limit'),
+        'home+draw+over': ('51229', '$h vyhrá 1. polčas a na konci zápasu bude remíza a padne viac gólov, ako je ponúknutý limit'),
+        'home+away+under': ('51230', '$h vyhrá 1. polčas zápasu a $a vyhrá na konci zápasu a padne menej gólov, ako je ponúknutý limit'),
+        'home+away+over': ('51231', '$h vyhrá 1. polčas zápasu a $a vyhrá na konci zápasu a padne viac gólov, ako je ponúknutý limit'),
+        'draw+home+under': ('51232', 'V 1. polčase bude remíza a na konci zápasu vyhrá $h a padne menej gólov, ako je ponúknutý limit'),
+        'draw+home+over': ('51233', 'V 1. polčase bude remíza a na konci zápasu vyhrá $h a padne viac gólov, ako je ponúknutý limit'),
+        'draw+draw+under': ('51234', 'V 1. polčase bude remíza a na konci zápasu bude tiež remíza a padne menej gólov, ako je ponúkaný limit'),
+        'draw+draw+over': ('51235', 'V 1. polčase bude remíza a na konci zápasu bude tiež remíza a padne viac gólov, ako je ponúkaný limit'),
+        'draw+away+under': ('51236', 'V 1. polčase bude remíza a na konci zápasu vyhrá $a a padne menej gólov, ako je ponúknutý limit'),
+        'draw+away+over': ('51237', 'V 1. polčase bude remíza a na konci zápasu vyhrá $a a padne viac gólov, ako je ponúknutý limit'),
+        'away+home+under': ('51238', '$a vyhrá 1. polčas zápasu a $h vyhrá na konci zápasu a padne menej gólov, ako je ponúknutý limit'),
+        'away+home+over': ('51239', '$a vyhrá 1. polčas zápasu a $h vyhrá na konci zápasu a padne viac gólov, ako je ponúknutý limit'),
+        'away+draw+under': ('51240', '$a vyhrá 1. polčas zápasu a na konci zápasu bude remíza a padne menej gólov, ako je ponúknutý limit'),
+        'away+draw+over': ('51241', '$a vyhrá 1. polčas zápasu a na konci zápasu bude remíza a padne viac gólov, ako je ponúknutý limit'),
+        'away+away+under': ('51242', '$a vyhrá 1. polčas/konečný výsledok a padne menej gólov, ako je ponúknutý limit'),
+        'away+away+over': ('51243', '$a vyhrá 1. polčas/konečný výsledok a padne viac gólov, ako je ponúknutý limit'),
+    },
+    ('soccer', '874'): {
+        'home+home+under': ('51298', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'home+home+over': ('51299', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'home+draw+under': ('51300', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'home+draw+over': ('51301', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'home+away+under': ('51302', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'home+away+over': ('51303', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'draw+home+under': ('51304', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'draw+home+over': ('51305', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'draw+draw+under': ('51306', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'draw+draw+over': ('51307', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'draw+away+under': ('51308', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'draw+away+over': ('51309', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'away+home+under': ('51310', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'away+home+over': ('51311', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'away+draw+under': ('51312', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'away+draw+over': ('51313', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+        'away+away+under': ('51314', 'Polčas/konečný výsledok a 1. polčas celkovo menej'),
+        'away+away+over': ('51315', 'Polčas/konečný výsledok a 1. polčas celkovo viac'),
+    },
     # --- icehockey ---
     ('icehockey', '562'): {
         'home': ('1', 'Domáci $h vyhrá 1'),
@@ -534,6 +856,23 @@ _PERIX: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
     ('icehockey', '624'): {
         'over': ('358', '$a dá viac gólov ako ponuknutý limit'),
         'under': ('357', '$a dá menej gólov ako ponuknutý limit'),
+    },
+    ('icehockey', '585'): {
+        '1X': ('7', 'Nepreha domácich $h vyhrá alebo bude remíza na konci zápasu'),
+        '12': ('8', '$h vyhráva alebo $a vyhráva na konci zápasu'),
+        'X2': ('9', 'Hostia neprehrajú $a vyhrá alebo bude remíza na konci zápasu'),
+    },
+    ('icehockey', '592'): {
+        'home': ('264', '$h vyhráva v zápase, v prípade remíze je kurz 1.00'),
+        'away': ('265', '$a vyhráva v zápase, v prípade remíze je kurz 1.00'),
+    },
+    ('icehockey', '652'): {
+        'home+under': ('359', '$h vyhrá a počet gólov je menší ako ponuknutý limit'),
+        'home+over': ('360', '$h vyhrá a viac gólov ako ponúknutý limit'),
+        'draw+under': ('50611', 'Remíza a menej gólov ako limit'),
+        'draw+over': ('50612', 'Remíza a viac gólov ako limit'),
+        'away+under': ('361', '$a vyhrá a počet gólov je menší ako ponuknutý limit'),
+        'away+over': ('362', '$a vyhrá a viac gólov je menší ako ponuknutý limit'),
     },
     # --- basketball ---
     ('basketball', '558'): {
@@ -570,6 +909,10 @@ _PERIX: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
         'over': ('50985', 'Gost daje vise poena u prvom poluvremenu od granice'),
         'under': ('50984', 'Gost daje manje poena prvom poluvremenu od granice'),
     },
+    ('basketball', '146'): {
+        'home': ('50430', 'Handicap domáci $h vyhrá na základe handicapu'),
+        'away': ('50431', 'Handicap hostia $a vyhrá na základe handicapu'),
+    },
     # --- handball ---
     ('handball', '563'): {
         'home': ('1', '$h vyhrá'),
@@ -593,6 +936,24 @@ _PERIX: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
         'over': ('358', '$a dá viac gólov ako ponúknutý limit'),
         'under': ('357', '$a dá menej gólov ako ponúknutý limit'),
     },
+    ('handball', '586'): {
+        '1X': ('7', 'Domáci neprehrajú $hVyhrá alebo remíza'),
+        '12': ('8', 'Nebude remíza $h alebo $a vyhrá'),
+        'X2': ('9', 'Hostia neprehrajú Remíza alebo $a vyhrá'),
+    },
+    ('handball', '653'): {
+        'home+under': ('359', '$h vyhrá a počet gólov je menší ako ponúknutý limit'),
+        'home+over': ('360', '$h vyhrá a viac gólov ako ponúknutý limit'),
+        'draw+under': ('50611', 'Remíza & -'),
+        'draw+over': ('50612', 'Remíza & +'),
+        'away+under': ('361', '$a vyhrá a počet gólov je menší ako ponúknutý limit'),
+        'away+over': ('362', '$a vyhrá a viac gólov je menší ako ponúknutý limit'),
+    },
+    # --- volleyball ---
+    ('volleyball', '521'): {
+        'home': ('201044', 'Domáci'),
+        'away': ('201045', 'Hostia'),
+    },
     # --- tabletennis ---
     ('tabletennis', '1211'): {
         'home': ('1', '$h vyhráva'),
@@ -607,9 +968,29 @@ _PERIX: dict[tuple[str, str], dict[str, tuple[str, str]]] = {
 # Fortuna handicapy s rôznym natívnym formátom mena výberu (doložené v detail fixtures):
 # - 0y-04 (hádzaná): '1 +8.5' / '2 -8.5' (bez zátvoriek, R12)
 # - 00-0b (futbal zápas): '{home} (+0.5)' / '{away} (-0.5)' (meno tímu so zátvorkami)
-# - 00-2h, 00-37, 0w-04: '1 (+0.5)' / '2 (-0.5)' (číslo strany so zátvorkami)
+# - 00-2h, 00-37, 0w-04, 0i-06, 0i-0j, 0i-1b: '1 (+0.5)' / '2 (-0.5)' (číslo strany so zátvorkami)
 _FORTUNA_HC_TEAM_PARENS = frozenset({'ufo:mtyp:00-0b'})
-_FORTUNA_HC_SIDE_PARENS = frozenset({'ufo:mtyp:00-2h', 'ufo:mtyp:00-37', 'ufo:mtyp:0w-04'})
+_FORTUNA_HC_SIDE_PARENS = frozenset({
+    'ufo:mtyp:00-2h', 'ufo:mtyp:00-37', 'ufo:mtyp:0w-04',
+    'ufo:mtyp:0i-06', 'ufo:mtyp:0i-0j', 'ufo:mtyp:0i-1b',
+})
+
+_SEM_FIELDS = Semantics.__dataclass_fields__.keys()
+_TITLE_PLACEHOLDERS = ('{h}', '{a}', '{x}', '{x:+}', '{ab}')
+_ALLOWED_FAMILIES = frozenset({
+    'winner', 'btts', 'totals', 'handicap', 'double_chance', 'draw_no_bet', 'margin', 'range', 'combo',
+})
+_FORT_MARGIN_RE = re.compile(r'^(1\.tím|2\.tím|[12]) o ([1-9]\d*)(\+| a viac)?$')
+_TIPOS_MARGIN_RE = re.compile(r'^Tím ([12]) o ([1-9]\d*)(?:-([1-9]\d*)|(\+))?$')
+_RANGE_RE = re.compile(r'^(0|[1-9]\d*)(?:-(0|[1-9]\d*)|(\+))?$')
+_SLASH_SPACES_RE = re.compile(r'\s*/\s*')
+_DNB_CROSS_RE = re.compile(r'^(1h_|2h_|p[1-3]_|q[1-4]_)?dnb_(home|away)$')
+_H2H_CROSS_RE = re.compile(r'^(1h_|2h_|p[1-3]_|q[1-4]_)?cross_(home|away|draw)$')
+_PRE_TO_PERIOD = {
+    '': 'match', '1h_': 'half1', '2h_': 'half2',
+    'p1_': 'period1', 'p2_': 'period2', 'p3_': 'period3',
+    'q1_': 'quarter1', 'q2_': 'quarter2', 'q3_': 'quarter3', 'q4_': 'quarter4',
+}
 
 
 def _leg_book_ok(sport: str, leg: dict) -> tuple[bool, str | None]:
@@ -625,11 +1006,187 @@ def _leg_book_ok(sport: str, leg: dict) -> tuple[bool, str | None]:
     return True, window
 
 
-def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str) -> bool:
+def _parse_sem(raw: object, *, allow_combo: bool = True) -> Semantics | None:
+    if not isinstance(raw, dict) or raw.keys() != _SEM_FIELDS:
+        return None
+    raw_parts = raw['parts']
+    if raw['family'] == 'combo':
+        if not allow_combo or not isinstance(raw_parts, (tuple, list)) or len(raw_parts) < 2:
+            return None
+        parts = []
+        for rp in raw_parts:
+            p = _parse_sem(rp, allow_combo=False)
+            if p is None:
+                return None
+            parts.append(p)
+        sem = Semantics(
+            family=raw['family'], way=raw['way'], period=raw['period'], scope=raw['scope'],
+            unit=raw['unit'], line=raw['line'], side=raw['side'], parts=tuple(parts),
+        )
+    else:
+        if raw_parts not in ((), []):
+            return None
+        sem = Semantics(
+            family=raw['family'], way=raw['way'], period=raw['period'], scope=raw['scope'],
+            unit=raw['unit'], line=raw['line'], side=raw['side'], parts=(),
+        )
+    if type(sem.way) is not int or not isinstance(sem.scope, str) or not isinstance(sem.unit, (str, type(None))):
+        return None
+    if sem.problems():
+        return None
+    return sem
+
+
+def _interval_selection(book: str, family: str, name: str, role: str) -> bool:
+    iv = role_interval(role)
+    if iv is None or (family == 'range' and iv[0] < 0):
+        return False
+    if family == 'margin':
+        if book == 'FortunaSK':
+            if name == '0':
+                return role == '0:0'
+            m = _FORT_MARGIN_RE.match(name)
+            if m is None or len(m.group(2)) > 9:
+                return False
+            n = int(m.group(2))
+            if n < 1:
+                return False
+            lo, hi = (n, math.inf) if m.group(3) else (n, n)
+            if m.group(1).startswith('2'):
+                lo, hi = -hi, -lo
+            return interval_role(lo, hi) == role
+        if book == 'Tipos':
+            if name == 'X':
+                return role == '0:0'
+            m = _TIPOS_MARGIN_RE.match(name)
+            if m is None or len(m.group(2)) > 9 or (m.group(3) is not None and len(m.group(3)) > 9):
+                return False
+            lo = int(m.group(2))
+            hi = int(m.group(3)) if m.group(3) is not None else (math.inf if m.group(4) else lo)
+            if lo < 1 or lo > hi:
+                return False
+            if m.group(1) == '2':
+                lo, hi = -hi, -lo
+            return interval_role(lo, hi) == role
+        return False
+    # family == 'range'
+    if book == 'FortunaSK' and name == 'Bez gólu':
+        return role == '0:0'
+    if book not in ('FortunaSK', 'Tipos'):
+        return False
+    m = _RANGE_RE.match(name)
+    if m is None or len(m.group(1)) > 9 or (m.group(2) is not None and len(m.group(2)) > 9):
+        return False
+    lo = int(m.group(1))
+    hi = int(m.group(2)) if m.group(2) is not None else (math.inf if m.group(3) else lo)
+    if lo > hi:
+        return False
+    return interval_role(lo, hi) == role
+
+
+def _combo_selection(book: str, typ: str, name: str, role: str, sem: Semantics,
+                     home: str, away: str, combo_line: float | None) -> bool:
+    rparts = role.split('+')
+    if len(rparts) != len(sem.parts):
+        return False
+    if book == 'FortunaSK':
+        w = {'home': '1', 'draw': 'X' if typ == 'ufo:mtyp:0w-0c' else '0', 'away': '2'}
+        b_ok = {'yes': ('Áno', 'Ano'), 'no': ('Nie',)}
+        ts = {'over': '+', 'under': '-'}
+        if typ in ('ufo:mtyp:00-1l', 'ufo:mtyp:0w-0c') and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and ts.get(rparts[1]) is not None and (
+                name == f'{w[rparts[0]]}/{ts[rparts[1]]} {combo_line}')
+        if typ == 'ufo:mtyp:00-20' and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and ts.get(rparts[1]) is not None and (
+                name == f'{w[rparts[0]]}/{ts[rparts[1]]}')
+        if typ == 'ufo:mtyp:00-1n' and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and w.get(rparts[1]) is not None and (
+                name == f'{w[rparts[0]]}/{w[rparts[1]]}')
+        if typ in ('ufo:mtyp:00-1j', 'ufo:mtyp:00-2q') and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and name in {
+                f'{w[rparts[0]]}/{b}' for b in b_ok.get(rparts[1], ())}
+        if typ == 'ufo:mtyp:00-1k' and len(rparts) == 2:
+            return ts.get(rparts[0]) is not None and name in {
+                f'{b}/{ts[rparts[0]]} {combo_line}' for b in b_ok.get(rparts[1], ())}
+        if typ == 'ufo:mtyp:00-26' and len(rparts) == 2:
+            return name in {f'{b0}/{b1}' for b0 in b_ok.get(rparts[0], ()) for b1 in b_ok.get(rparts[1], ())}
+        if typ == 'ufo:mtyp:00-2v' and len(rparts) == 3:
+            return (w.get(rparts[0]) is not None and w.get(rparts[1]) is not None
+                    and ts.get(rparts[2]) is not None
+                    and name == f'{w[rparts[0]]}/{w[rparts[1]]} a {ts[rparts[2]]}{combo_line}')
+        return False
+    if book == 'Tipos':
+        norm = _SLASH_SPACES_RE.sub(' / ', name)
+        w = {'home': 'Tím 1', 'draw': 'X', 'away': 'Tím 2'}
+        tl = {'over': f'nad ({combo_line})', 'under': f'pod ({combo_line})'}
+        tc = {'over': f'Nad ({combo_line})', 'under': f'Pod ({combo_line})'}
+        bl = {'yes': 'áno', 'no': 'nie'}
+        bc = {'yes': 'Áno', 'no': 'Nie'}
+        if typ in ('44', '248') and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and tl.get(rparts[1]) is not None and (
+                norm == f'{w[rparts[0]]} a {tl[rparts[1]]}')
+        if typ == '46' and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and w.get(rparts[1]) is not None and (
+                norm == f'{w[rparts[0]]} / {w[rparts[1]]}')
+        if typ in ('42', '77') and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and bl.get(rparts[1]) is not None and (
+                norm == f'{w[rparts[0]]} / {bl[rparts[1]]}')
+        if typ == '43' and len(rparts) == 2:
+            return tc.get(rparts[0]) is not None and bl.get(rparts[1]) is not None and (
+                norm == f'{tc[rparts[0]]} a {bl[rparts[1]]}')
+        if typ == '57' and len(rparts) == 2:
+            return bc.get(rparts[0]) is not None and bl.get(rparts[1]) is not None and (
+                norm == f'{bc[rparts[0]]} / {bl[rparts[1]]}')
+        if typ in ('484', '485') and len(rparts) == 3:
+            return (w.get(rparts[0]) is not None and w.get(rparts[1]) is not None
+                    and tl.get(rparts[2]) is not None
+                    and norm == f'{w[rparts[0]]} / {w[rparts[1]]} a {tl[rparts[2]]}')
+        return False
+    if book == 'Synottip':
+        w1 = {'home': 'Tím 1', 'draw': 'Remíza', 'away': 'Tím 2'}
+        w2 = {'home': 'Tím 1', 'draw': 'remíza', 'away': 'Tím 2'}
+        tl = {'over': f'nad ({combo_line})', 'under': f'pod ({combo_line})'}
+        if typ in ('44', '248') and len(rparts) == 2:
+            return w1.get(rparts[0]) is not None and tl.get(rparts[1]) is not None and (
+                name == f'{w1[rparts[0]]} / {tl[rparts[1]]}')
+        if typ == '46' and len(rparts) == 2:
+            return w1.get(rparts[0]) is not None and w2.get(rparts[1]) is not None and (
+                name == f'{w1[rparts[0]]} / {w2[rparts[1]]}')
+        if typ in ('484', '485') and len(rparts) == 3:
+            return (w1.get(rparts[0]) is not None and w2.get(rparts[1]) is not None
+                    and tl.get(rparts[2]) is not None
+                    and name == f'{w1[rparts[0]]} / {w2[rparts[1]]} a {tl[rparts[2]]}')
+        return False
+    if book == 'NikeSK':
+        w = {'home': home, 'draw': 'remíza', 'away': away}
+        tl = {'over': f'viac ako {combo_line}', 'under': f'menej ako {combo_line}'}
+        bl = {'yes': 'áno', 'no': 'nie'}
+        if typ == '115' and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and w.get(rparts[1]) is not None and (
+                name == f'{w[rparts[0]]} / {w[rparts[1]]}')
+        if typ == '3128' and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and tl.get(rparts[1]) is not None and (
+                name == f'{w[rparts[0]]} / {tl[rparts[1]]}')
+        if typ == '810' and len(rparts) == 2:
+            return w.get(rparts[0]) is not None and bl.get(rparts[1]) is not None and (
+                name == f'{w[rparts[0]]} / {bl[rparts[1]]}')
+        if typ == '3731' and len(rparts) == 2:
+            return tl.get(rparts[0]) is not None and bl.get(rparts[1]) is not None and (
+                name == f'{bl[rparts[1]]} / {tl[rparts[0]]}')
+        return False
+    return False
+
+
+def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
+               combo_line: float | None = None) -> bool:
     book, typ, role = leg['bookmaker'], leg['type_id'], leg['outcome']
     name = ' '.join(leg['selection_name'].split())
     if book == 'MonacoBetSK':
-        if sem.line is None:
+        if sem.family == 'combo':
+            spec = f'total={combo_line}' if combo_line is not None else 'NULL'
+        elif sem.family == 'winner' and sem.period in ('set1', 'set2', 'set3'):
+            spec = f'setnr={sem.period[-1]}'
+        elif sem.line is None:
             spec = 'NULL'
         elif sem.family == 'handicap':
             spec = f'hcp={sem.line}'
@@ -639,6 +1196,8 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str) -> b
             return False
         want = (_PERIX.get((sport, typ)) or {}).get(role)
         return want is not None and (leg['selection_id'], name) == want
+    if sem.family == 'combo':
+        return _combo_selection(book, typ, name, role, sem, home, away, combo_line)
     if sem.family == 'winner':
         if book == 'Tipos':
             return name == {'home': '1', 'draw': 'X', 'away': '2'}.get(role)
@@ -648,7 +1207,24 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str) -> b
         return name == {'home': home, 'draw': draw, 'away': away}.get(role)
     if sem.family == 'btts':
         return name.lower() == {'yes': 'áno', 'no': 'nie'}.get(role)
+    if sem.family == 'double_chance':
+        return role in ('1X', 'X2', '12') and name == role
+    if sem.family == 'draw_no_bet':
+        if book == 'NikeSK':
+            return name == {'home': home, 'away': away}.get(role)
+        return False
+    if sem.family in ('margin', 'range'):
+        return _interval_selection(book, sem.family, name, role)
     if sem.family == 'handicap':
+        if sem.way == 3:
+            ab = f'{int(sem.line)}:0' if sem.line > 0 else f'0:{int(-sem.line)}'
+            if book == 'FortunaSK':
+                return name == {'home': '1', 'draw': '0', 'away': '2'}.get(role)
+            if book == 'Synottip':
+                return name == {'home': 'Tím 1', 'draw': 'Remíza', 'away': 'Tím 2'}.get(role)
+            if book == 'Tipos':
+                return name == {'home': f'Tím 1({ab})', 'draw': f'X ({ab})', 'away': f'Tím 2 ({ab})'}.get(role)
+            return False
         signed = sem.line if role == 'home' else -sem.line
         if book == 'NikeSK':
             team = home if role == 'home' else away
@@ -677,24 +1253,48 @@ def _proof(sport: str, leg: dict):
     if not all(isinstance(leg.get(k), str) and leg[k].strip() for k in (
             'type_id', 'fixture', 'market_id', 'selection_id', 'event_name', 'market_name', 'selection_name', 'outcome')):
         return None
-    raw = leg.get('semantics')
-    if not isinstance(raw, dict) or raw.keys() != Semantics.__dataclass_fields__.keys():
+    sem = _parse_sem(leg.get('semantics'))
+    if sem is None or sem.family not in _ALLOWED_FAMILIES:
         return None
-    sem = Semantics(**raw)
-    if sem.parts not in ((), []) or type(sem.way) is not int or sem.family not in ('winner', 'btts', 'totals', 'handicap'):
-        return None
-    if sem.family == 'handicap' and sem.way != 2:
-        return None  # 3-way európsky handicap sa nepovyšuje
-    if sem.line is not None and (type(sem.line) not in (float, int) or sem.line % 1 != 0.5):
-        return None  # iba polky: žiadna rovnosť/push ani delená výplata
-    if not isinstance(sem.scope, str) or not isinstance(sem.unit, (str, type(None))):
-        return None
-    if sem.problems():
-        return None
+    combo_line: float | None = None
+    ab = ''
+    if sem.family == 'combo':
+        t_lines: set[float] = set()
+        for p in sem.parts:
+            if p.parts != () or p.scope != 'regulation' or p.side is not None:
+                return None
+            if p.family == 'winner':
+                if p.way != 3:
+                    return None
+            elif p.family == 'totals':
+                if type(p.line) not in (float, int) or not math.isfinite(p.line) or p.line <= 0 or p.line % 1 != 0.5:
+                    return None
+                t_lines.add(float(p.line))
+            elif p.family != 'btts':
+                return None
+        if len(t_lines) > 1:
+            return None
+        combo_line = next(iter(t_lines)) if t_lines else None
+    elif sem.family == 'handicap' and sem.way == 3:
+        if (sem.scope != 'regulation' or type(sem.line) not in (float, int)
+                or not math.isfinite(sem.line) or not float(sem.line).is_integer() or sem.line == 0):
+            return None  # 3-way EH len nenulová celá čiara v riadnom čase
+        ab = f'{int(sem.line)}:0' if sem.line > 0 else f'0:{int(-sem.line)}'
+    elif sem.line is not None:
+        if type(sem.line) not in (float, int) or not math.isfinite(sem.line) or sem.line % 1 != 0.5:
+            return None  # iba polky pre 2-way totals/handicap: žiadna rovnosť/push ani delená výplata
+        if sem.family == 'totals' and sem.line <= 0:
+            return None
     key, _ = engine_market(sport, sem)
     if not key:
         return None
-    base = key if sem.line is None else key.rsplit('_', 1)[0]
+    if sem.family == 'combo':
+        sub_keys = combo_parts(key)
+        if not sub_keys:
+            return None
+        base = 'x:' + '&'.join(p.rsplit('_', 1)[0] if parse(p).line is not None else p for p in sub_keys)
+    else:
+        base = key if sem.line is None else key.rsplit('_', 1)[0]
     rule = _RULES.get(sport, {}).get((leg['bookmaker'], leg['type_id'], base))
     if not rule:
         return None
@@ -702,24 +1302,122 @@ def _proof(sport: str, leg: dict):
     if len(teams) != 2 or not all(teams) or teams[0] == teams[1]:
         return None
     title = ' '.join(leg['market_name'].split()).replace(' :', ':')
-    if title != rule.title.format(h=teams[0], a=teams[1], x=sem.line) or not _selection(sport, leg, sem, *teams):
+    x_val = combo_line if sem.family == 'combo' else sem.line
+    want_title = (
+        rule.title.format(h=teams[0], a=teams[1], x=x_val, ab=ab)
+        if any(tok in rule.title for tok in _TITLE_PLACEHOLDERS) else rule.title
+    )
+    if title != want_title or not _selection(sport, leg, sem, *teams, combo_line=combo_line):
         return None
     return key, sem
 
 
+def _axis_dim(sport: str, key: str) -> tuple | None:
+    dim = axis_dim(sport, key)
+    if dim is None and sport == 'soccer':
+        mk = parse(key)
+        if mk.family == 'dc' and mk.period in ('match', 'half1', 'half2') and not mk.unit and not mk.side:
+            return ('margin', mk.period, '', '')
+    return dim
+
+
+def _cross_proven_dim(sport: str, key: str, *, allow_soccer_h2h: bool = False) -> tuple | None:
+    dim = _axis_dim(sport, key)
+    if dim is None and allow_soccer_h2h and sport == 'soccer':
+        mk = parse(key)
+        if mk.family == 'h2h' and mk.period in ('match', 'half1', 'half2') and not mk.unit and not mk.side:
+            return ('margin', mk.period, '', '')
+    return dim
+
+
+def _cross_specs(sport: str, market: str) -> tuple[str, list[tuple[str, str]] | None, bool]:
+    sp = SPORTS.get(sport)
+    m = _DNB_CROSS_RE.match(market)
+    if m:
+        if sp is None or not sp.draw:
+            return 'dnb', None, False
+        pre, side = m.group(1) or '', m.group(2)
+        if _PRE_TO_PERIOD[pre] not in sp.periods:
+            return 'dnb', None, False
+        dc_out = 'X2' if side == 'home' else '1X'
+        return 'dnb', [(f'{pre}dnb', side), (f'{pre}dc', dc_out)], True
+    m = _H2H_CROSS_RE.match(market)
+    if m:
+        if sp is None or not sp.draw:
+            return 'cross', None, False
+        pre, side = m.group(1) or '', m.group(2)
+        if _PRE_TO_PERIOD[pre] not in sp.periods:
+            return 'cross', None, False
+        h2h_key = f'{pre}h2h' if pre else ('h2h_regtime' if sp.overtime else 'h2h')
+        dc_out = {'home': 'X2', 'away': '1X', 'draw': '12'}[side]
+        return 'cross', [(h2h_key, side), (f'{pre}dc', dc_out)], True
+    if '~' in market and '=' in market:
+        parts = market.split('~')
+        if not (2 <= len(parts) <= 4):
+            return 'axis', None, False
+        specs: list[tuple[str, str]] = []
+        for p in parts:
+            mk_s, sep, out_s = p.rpartition('=')
+            if not sep or not mk_s or not out_s:
+                return 'axis', None, False
+            specs.append((mk_s, out_s))
+        if len(set(specs)) != len(specs) or {parse(mk_s).family for mk_s, _ in specs} == {'dc'}:
+            return 'axis', specs, False
+        dims = [_axis_dim(sport, mk_s) for mk_s, _ in specs]
+        if any(d is None for d in dims) or len(set(dims)) != 1:
+            return 'axis', specs, False
+        ivs = [leg_interval(mk_s, out_s) for mk_s, out_s in specs]
+        if any(iv is None for iv in ivs) or not covers(ivs, count=(dims[0][0] == 'count')):
+            return 'axis', specs, False
+        return 'axis', specs, True
+    return '', None, False
+
+
+def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
+    kind, specs, axis_ok = _cross_specs(sport, market)
+    proofs = [_proof(sport, leg) for leg in legs]
+    proven = [(leg, p[0], p[1]) for leg, p in zip(legs, proofs) if p is not None]
+    # Monotónnosť nezlučiteľnosti PRVÁ (pred all_known / all(proofs)):
+    # akékoľvek dve doložené nohy na odlišnej osi/úseku alebo doložená noha s nesprávnym trhom
+    # pre svoju pozíciu VŽDY vrátia INCOMPATIBLE – aj s neoverenou 3. nohou.
+    allow_sh = kind == 'cross'
+    proven_dims = [_cross_proven_dim(sport, pk, allow_soccer_h2h=allow_sh) for _, pk, _ in proven]
+    if proven and (any(d is None for d in proven_dims) or len(set(proven_dims)) > 1):
+        return INCOMPATIBLE
+    if axis_ok and specs:
+        allowed_keys = {ek for ek, _ in specs}
+        for leg, pk, _ in proven:
+            if pk not in allowed_keys:
+                return INCOMPATIBLE
+            slot_keys = {ek for ek, eo in specs if eo == leg['outcome']}
+            if slot_keys and pk not in slot_keys:
+                return INCOMPATIBLE
+    if not axis_ok or not specs or not all_known or not all(proofs):
+        return UNVERIFIED
+    for i, leg in enumerate(legs):
+        for other in legs[:i]:
+            if leg['bookmaker'] == other['bookmaker'] and (
+                    leg['fixture'] != other['fixture']
+                    or (leg['market_id'], leg['selection_id']) == (other['market_id'], other['selection_id'])):
+                return UNVERIFIED
+    if len(legs) != len(specs) or {(p[0], leg['outcome']) for leg, p in zip(legs, proofs)} != set(specs):
+        return UNVERIFIED
+    return VERIFIED
+
+
 def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
-    if not isinstance(market, str) or not market or '~' in market:
+    if not isinstance(market, str) or not market or '~' in market or market.startswith('crossot_'):
         return UNVERIFIED
     proofs = [_proof(sport, leg) for leg in legs]
     proven = [p for p in proofs if p is not None]
     # Monotónnosť nezlučiteľnosti (BUG-04 ekvivalent v 2-úrovňovom vyhodnotení):
-    # ak sa dve doložené nohy na jednom jednoduchom trhu rozchádzajú vo význame/čiare,
-    # výsledok je VŽDY INCOMPATIBLE – aj keď 3. noha nemá dôkaz alebo je z inej stávkovky.
+    # ak sa dve doložené nohy na jednom trhu/kombinácii rozchádzajú vo význame/čiare,
+    # výsledok je VŽDY INCOMPATIBLE – aj keď iná noha nemá dôkaz alebo je z inej stávkovky.
     if len({k for k, _ in proven}) > 1:
         return INCOMPATIBLE
     if not all_known or not all(proofs):
         return UNVERIFIED
-    if len(legs) == 3:
+    if len(legs) >= 3:
         for i, leg in enumerate(legs):
             for other in legs[:i]:
                 if leg['bookmaker'] == other['bookmaker'] and (
@@ -727,11 +1425,18 @@ def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
                         or leg['selection_id'] == other['selection_id']):
                     return UNVERIFIED
     key, sem = proofs[0]
-    roles = ('home', 'draw', 'away') if sem.way == 3 else ('home', 'away')
-    if sem.family == 'totals':
-        roles = ('over', 'under')
-    elif sem.family == 'btts':
-        roles = ('yes', 'no')
+    if sem.family == 'combo':
+        roles = combo_outcomes(market)
+        if not roles:
+            return UNVERIFIED
+    elif sem.family in ('double_chance', 'draw_no_bet', 'margin', 'range'):
+        return UNVERIFIED
+    else:
+        roles = ('home', 'draw', 'away') if sem.way == 3 else ('home', 'away')
+        if sem.family == 'totals':
+            roles = ('over', 'under')
+        elif sem.family == 'btts':
+            roles = ('yes', 'no')
     if key != market or len(legs) != len(roles) or {leg['outcome'] for leg in legs} != set(roles):
         return UNVERIFIED
     return VERIFIED
@@ -740,7 +1445,21 @@ def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
 def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
     """Diagnostika R11/R12+ ArbSearch._record; nemení celkový settlement ani signoff."""
     result = {'completed': UNVERIFIED, 'postponement': UNVERIFIED}
-    if not isinstance(legs, (list, tuple)) or len(legs) not in (2, 3) or not isinstance(sport, str):
+    if not isinstance(legs, (list, tuple)) or not isinstance(sport, str) or not isinstance(market, str) or not market:
+        return result
+    is_combo = market.startswith('x:')
+    is_cross = (not market.startswith('crossot_') and (
+        ('~' in market and '=' in market)
+        or bool(_DNB_CROSS_RE.match(market))
+        or bool(_H2H_CROSS_RE.match(market))
+    ))
+    if is_combo:
+        if not (2 <= len(legs) <= 18):
+            return result
+    elif is_cross:
+        if not (2 <= len(legs) <= 4):
+            return result
+    elif len(legs) not in (2, 3):
         return result
     if sport not in _RULES:
         return result
@@ -761,5 +1480,8 @@ def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
         return result
     if sport not in ('tabletennis', 'tennis') and len(windows) > 1:
         result['postponement'] = 'different'
-    result['completed'] = _completed(sport, market, legs, all_known=all_known)
+    if is_cross:
+        result['completed'] = _completed_cross(sport, market, legs, all_known=all_known)
+    else:
+        result['completed'] = _completed(sport, market, legs, all_known=all_known)
     return result
