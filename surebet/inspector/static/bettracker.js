@@ -797,16 +797,17 @@ function dailyHtml() {
 async function renderView(force = false) {
   if (!S.key) return;
   const mySeq = ++S.renderSeq;
+  const v0 = S.view;
   clearIntent();
   stopPolling();
   try { await loadOverview(); } catch (e) { if (e.status === 401 || e.status === 403) return lock("Oprávnenie bolo odmietnuté. Zadaj kľúč znova."); throw e; }
+  if (mySeq !== S.renderSeq || !S.key || S.view !== v0) return;
   const v = S.view;
   if (v !== "operation") { S.compareBlocked = S.pollStale = false; S.prefillPair = S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; S.pro.opAttribution = null; clearPolicy(); }
-  if (mySeq !== S.renderSeq) return;
   if (v === "overview") {
     clearPolicy();
     await Promise.all([loadDaily(), loadReadiness(), loadActions(), loadBankroll({ silent: true })]);
-    if (mySeq !== S.renderSeq || !S.key) return;
+    if (mySeq !== S.renderSeq || !S.key || S.view !== "overview") return;
   }
 
   if (v === "overview") await renderOverview();
@@ -2965,7 +2966,7 @@ function readinessCenterHtml(ov) {
   const remSteps = (rd && Array.isArray(rd.remediation_steps)) ? rd.remediation_steps : [];
   const viewBtn = (targetView, label) => targetView
     ? `<button type="button" class="btn sm" data-goto-view="${esc(targetView)}">${esc(label || "Otvoriť")}</button>` : "";
-  const viewNames = { accounts: "Kontá a pravidlá", statements: "Import výpisov", bankroll: "Bankroll a drawdown", operations: "Operácie", tickets: "Tikety", ticket: "Tikety", audit: "Audit", report: "Výkazy", overview: "Prehľad", readiness: "Centrum pripravenosti" };
+  const viewNames = { accounts: "Kontá a pravidlá", statements: "Import výpisov", bankroll: "Bankroll a drawdown", operations: "Operácie", tickets: "Tikety", ticket: "Tikety", audit: "Audit", report: "Výkazy", overview: "Prehľad", readiness: "Centrum pripravenosti", actions: "Centrum akcií" };
 
   const checksHtml = checks.map((c) => `
     <li class="rd-item">
@@ -3870,13 +3871,13 @@ async function renderAuditPro(prefill = {}) {
 
 /* ---------- navigácia a globálne akcie ---------- */
 function goView(v, params = {}) {
-  const scrollToReadiness = v === "readiness";
-  const mapped = v === "readiness" ? "overview" : (v === "ticket" ? "tickets" : v);
+  const scrollTarget = v === "readiness" ? "#readiness-center" : (v === "actions" ? "#action-center" : null);
+  const mapped = (v === "readiness" || v === "actions") ? "overview" : (v === "ticket" ? "tickets" : v);
   S.view = mapped;
   if (mapped !== "operation" && !params.op) { S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; }
   if (params.op) { S.opId = params.op; }
   renderView(true).then(() => {
-    if (scrollToReadiness) { const rd = $("#readiness-center"); if (rd) rd.scrollIntoView({ behavior: "smooth", block: "start" }); }
+    if (scrollTarget) { const el = $(scrollTarget); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }
   });
 }
 document.addEventListener("click", async (e) => {
