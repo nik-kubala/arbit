@@ -351,7 +351,11 @@ def test_stats_snapshot_shape_and_anonymity() -> None:
     a = _alerter(clock, http)
     assert a.notify(_row(NOW), _row(NOW)) is True
     snap = a.stats_snapshot()
-    assert set(snap) == {"attempted", "successes", "http_errors", "errors", "cooldown", "gate_rejections"}, snap
+    assert set(snap) == {
+        "attempted", "successes", "http_errors", "errors", "cooldown",
+        "gate_rejections", "last_digest_at",
+    }, snap
+    assert snap["last_digest_at"] is None
     assert all(isinstance(snap[k], int) for k in ("attempted", "successes", "http_errors", "errors", "cooldown"))
     assert all(isinstance(v, int) for v in snap["gate_rejections"].values())
     blob = repr(snap)
