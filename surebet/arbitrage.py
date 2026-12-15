@@ -2205,8 +2205,20 @@ def _market_batch_scan(
                     if not ok_c or inv_s > inv_cut:
                         continue
                 if draw_stale:
-                    # Zhoda s Python cestou nad SnapshotMarkets: strop z 3 výsledkov (_has_role), ale
-                    # povinné výsledky z čerstvých kurzov (required_outcomes nad filt) – bez čerstvej remízy 2-cestne.
+                    # Zhoda s Python cestou nad SnapshotMarkets: strop z 3 výsledkov (_has_role, presný
+                    # _quick_profit(ceilings) >= min_profit), ale povinné výsledky z čerstvých kurzov
+                    # (required_outcomes nad filt) – bez čerstvej remízy 2-cestne.
+                    ceil3 = []
+                    for o in ("home", "draw", "away"):
+                        raw_o = outs[o]
+                        mx = 0
+                        for idx in range(1, len(raw_o), 4):
+                            p = raw_o[idx]
+                            if ((1.0 < p < _INF) if type(p) is float else _fast_valid_price(p)) and p > mx:
+                                mx = p
+                        ceil3.append(mx)
+                    if any(c <= 1 for c in ceil3) or _quick_profit(ceil3) < min_profit:
+                        continue
                     needed = ("home", "away")
                 packed_meta.append((m, needed))
                 for o in needed:
@@ -2580,7 +2592,8 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
             return None
         per_leg.append(cands)
     if (_native_accel.ENABLED
-            and _fast_num_ok(min_profit) and _fast_num_ok(max_profit)):
+            and _fast_num_ok(min_profit) and _fast_num_ok(max_profit)
+            and _fast_finite_ok(total_stake) and _fast_finite_ok(round_to)):
         try:
             n_legs = len(legs)
             cand_offsets = [0]

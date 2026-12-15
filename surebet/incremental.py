@@ -222,13 +222,6 @@ def _sig_price(p) -> float:
     return float(p)
 
 
-def _rows_same_float(rows) -> bool:
-    for r in rows:
-        if type(r[1] if len(r) == 5 else r[2]) is not float:
-            return False
-    return True
-
-
 def _native_sig_map(
     mk: SnapshotMarkets,
     now: float,
@@ -238,10 +231,11 @@ def _native_sig_map(
     pkeys: tuple | None = None,
     all_unexpired: bool = False,
     pdata: tuple | None = None,
+    only_markets: set | None = None,
 ) -> tuple[_NativeSigMap, int, int] | None:
     """Natívne SHA-256 signatúry pre SnapshotMarkets bez materializácie _SnapshotQuote.
     Vráti (sig_map, hits, misses) alebo None pre fallback. Pri zmene len časti členov
-    preskočí nezmenené trhy priamo porovnaním `src._data[m]` (len cez weakref, bez pinovania).
+    prehashuje len trhy z `only_markets` (špinavé podľa R17 `cur_parts`) a trhy chýbajúce v `oldsig`.
     Podporuje 8-ticové riadky aj kompaktné 5-tice `(role, price, slot, mid, sid)` s `_meta`
     `(book, link, fid, src, token)`: kniha a kontinuita idú z `_meta`."""
     if not (isinstance(now, (int, float)) and not isinstance(now, bool) and not math.isnan(now)):
@@ -259,69 +253,29 @@ def _native_sig_map(
     parts = mk._flat_parts()
     if len(parts) != len(pkeys):
         return None
-    part_refs = tuple(weakref.ref(src) for src, _ in parts)
+    part_refs = None                      # teplé cykly používajú silné `cur_parts` v cache (ako R17)
     keys = mk._keys()
     sig = _NativeSigMap(mk, now, max_age_sec, pkeys, part_refs)
     if not keys:
         return sig, 0, 0
 
-    any_swapped = any(sw for _, sw in parts)
     metas = tuple(src._meta for src, _ in parts)
     check_age = bool(max_age_sec)
     n_parts = len(parts)
     hits = 0
     misses = 0
 
-    # Per-market diff skip when oldsig is a valid _NativeSigMap and weakrefs to changed old parts are still live
+    # Teplý cyklus: `only_markets` = špinavé trhy z R17 detekcie `cur_parts` (identita `_data`, rovnaké
+    # `_meta`, jednotná platnosť). Ako R17 `_native_signatures(only_markets=dirty, base_sig=...)`: skopíruj
+    # starú mapu (C rýchlosťou) a prehashuj len špinavé trhy.
     to_hash = keys
-    if (oldsig is not None and oldsig._part_keys is not None and oldsig._part_refs is not None
-            and not any_swapped and len(oldsig._part_keys) == n_parts):
-        old_pkeys = oldsig._part_keys
-        old_prefs = oldsig._part_refs
-        changed_idxs: list[int] = []
-        old_changed_data: list = []
-        can_diff = True
-        for i in range(n_parts):
-            npk = pkeys[i]
-            opk = old_pkeys[i]
-            if npk != opk:
-                # Uniform validity required so slot index cannot alter expiry/age bits
-                if (npk[1] or opk[1] or npk[2] is not True or opk[2] is not True
-                        or npk[3] != opk[3] or npk[3] not in ((), True)):
-                    can_diff = False
-                    break
-                old_src = old_prefs[i]()
-                # Kompaktné riadky nenesú knihu ani kontinuitu: zmena `_meta` mení signatúru aj pri rovnakých riadkoch.
-                if old_src is None or old_src._meta != metas[i]:
-                    can_diff = False
-                    break
-                changed_idxs.append(i)
-                old_changed_data.append(old_src._data)
-        if can_diff and changed_idxs:
-            hash_list: list[str] = []
-            for m in keys:
-                prev = oldsig.get(m)
-                if prev is not None:
-                    if type(prev) is not bytes or len(prev) != 16:
-                        raise TypeError("corrupted native signature")
-                    same = True
-                    for k_i, ci in enumerate(changed_idxs):
-                        nr = pdata[ci].get(m)
-                        or_ = old_changed_data[k_i].get(m)
-                        if nr is None and or_ is None:
-                            continue
-                        if (nr is None or or_ is None or nr != or_
-                                or not _rows_same_float(nr) or not _rows_same_float(or_)):
-                            same = False
-                            break
-                    if same:
-                        sig[m] = prev
-                        hits += 1
-                        continue
-                hash_list.append(m)
-            if not hash_list:
-                return sig, hits, 0
-            to_hash = hash_list
+    reuse = False
+    if only_markets is not None and oldsig is not None:
+        dict.update(sig, oldsig)
+        if not only_markets:
+            return sig, len(oldsig), 0
+        to_hash = list(only_markets)
+        reuse = True
 
     mo_offsets = array.array("I", [0])
     market_ids = array.array("Q")
@@ -498,32 +452,49 @@ def _native_sig_map(
         return None
     raw_digests, _undated = res
     off = 0
-    if oldsig is not None:
-        for m in to_hash:
-            d = raw_digests[off:off + 16]
-            off += 16
-            prev = oldsig.get(m)
-            if prev is not None:
-                if type(prev) is not bytes or len(prev) != 16:
-                    raise TypeError("corrupted native signature")
-                if prev == d:
-                    sig[m] = prev
-                    hits += 1
-                    continue
-            sig[m] = d
+    for m in to_hash:
+        d = raw_digests[off:off + 16]
+        off += 16
+        prev = oldsig.get(m) if oldsig is not None else None
+        if prev is not None:
+            if type(prev) is not bytes or len(prev) != 16:
+                raise TypeError("corrupted native signature")
+            if prev == d:
+                d = prev
+                hits += 1
+            else:
+                misses += 1
+        else:
             misses += 1
-    else:
-        for m in to_hash:
-            sig[m] = raw_digests[off:off + 16]
-            off += 16
-            misses += 1
-    # Preserve exact `keys` insertion order when diff-skip filled `sig` out of order
-    if to_hash is not keys and len(sig) == len(keys):
-        ordered = _NativeSigMap(mk, now, max_age_sec, pkeys, part_refs)
-        for m in keys:
-            ordered[m] = sig[m]
-        sig = ordered
+        sig[m] = d
+    if reuse:
+        hits += len(oldsig) - sum(1 for m in to_hash if m in oldsig)
     return sig, hits, misses
+
+
+def _dirty_markets(old, cur_parts: tuple, max_age_sec) -> set | None:
+    """Špinavé trhy medzi starým a novým `cur_parts` – presne pravidlá R17 `ArbMemo._signatures`:
+    identita `_data` (O(1) preskok nezmenenej časti, aj prehodenej), rovnaké `_meta` a jednotná platnosť
+    (deadline, expirácie, vek) v oboch cykloch. None = treba plný prepočet."""
+    old_parts = (old[3] if (old is not None and len(old) >= 4
+                 and old[2] is not None and bool(old[2][2]) == bool(max_age_sec)) else None)
+    if old_parts is None or len(old_parts) != len(cur_parts):
+        return None
+    dirty: set[str] = set()
+    for (odata, ometa, osw, odl, oexp, oupd), (cdata, cmeta, csw, cdl, cexp, cupd) in zip(old_parts, cur_parts):
+        if not (osw == csw and odl and cdl and oexp and cexp and oupd and cupd and cmeta == ometa):
+            return None
+        if cdata is odata:
+            continue
+        if len(odata) != len(cdata):
+            return None
+        for om, crows in cdata.items():
+            orows = odata.get(om)
+            if orows is None:
+                return None
+            if orows != crows:
+                dirty.add(_swapped_key(om) if csw else om)
+    return dirty
 
 
 def _src_sig_state(src: SnapshotMarkets, now: float, max_age_sec) -> tuple[bool, bool, bool]:
@@ -746,26 +717,29 @@ class ArbMemo:
                 if pk_info is not None:
                     pkeys, all_unexp, pdata = pk_info
                     native_old = oldsig if (old is not None and type(oldsig) is _NativeSigMap) else None
+                    cur_parts = tuple((src._data, src._meta, sw, *_src_sig_state(src, now, max_age_sec))
+                                      for src, sw in mk._flat_parts())
                     # Pure heartbeat hit: identical _data_id + validity predicates across all parts!
                     if native_old is not None and native_old._part_keys == pkeys:
                         if native_old and type(next(iter(native_old.values()))) is not bytes:
                             raise TypeError("corrupted native signature")
                         native_old._refresh(mk, now, max_age_sec)
-                        old[0] = gen
-                        old[2] = key
+                        cache[ekey] = [gen, native_old, key, cur_parts]
                         hits += len(native_old)
                         out.append(native_old)
                         continue
+                    dirty = _dirty_markets(old, cur_parts, max_age_sec) if native_old is not None else None
                     ns_res = _native_sig_map(
                         mk, now, max_age_sec,
                         oldsig=native_old,
                         pkeys=pkeys, all_unexpired=all_unexp, pdata=pdata,
+                        only_markets=dirty,
                     )
                     if ns_res is not None:
                         sig, h_add, m_add = ns_res
                         hits += h_add
                         misses += m_add
-                        cache[ekey] = [gen, sig, key]
+                        cache[ekey] = [gen, sig, key, cur_parts]
                         out.append(sig)
                         continue
             if snap:

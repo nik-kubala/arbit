@@ -2616,6 +2616,21 @@ class TestNativeParitySuite(unittest.TestCase):
                         self.assertEqual(_surebets_list(got), _surebets_list(r_off), (sport, draw_slot, flag))
                     cases += 3
 
+        # --- 7F2: stale-draw + inv_cut cliff: 3-way raw ceiling must still gate before the 2-way search ---
+        q3 = arbitrage._quick_profit([2.30, 8.0, 2.05])
+        for mp in (q3 - 1e-9, q3 + 1e-9, q3 + 5e-4, -4.542079, -100.0, -99.0, -98.99):
+            for swap in (False, True):
+                ra = {"h2h": [("home", 2.30, 0, "m", "h"), ("away", 1.95, 0, "m", "a")]}
+                rb = {"h2h": [("home", 2.10, 0, "m", "h"), ("draw", 8.0, 1, "m", "d"), ("away", 2.05, 0, "m", "a")]}
+                exps = (ok_exp, dead_exp)
+                upds = (BASE_NOW - 1.0, BASE_NOW - 1.0)
+                mk = cm("FortunaSK", 21, ra, exps, upds).join(cm("NikeSK", 22, rb, exps, upds, swap=swap), swap)
+                e = Event(f"cliff-{mp}-{swap}", "handball", "L", "H", "A", T0, markets=mk, members=["cl"])
+                for rt in (0, 1.0):
+                    r_on, r_off = both(lambda: arbitrage.find_surebets([e], 100.0, mp, round_to=rt, now=BASE_NOW))
+                    self.assertEqual(_surebets_list(r_on), _surebets_list(r_off), (mp, swap, rt))
+                    cases += 1
+
         # --- 7G: native digest diff-skip never reuses a stale digest (token-only and price changes) ---
         base_rows = {"h2h": [("home", 2.1, 0, "m", "h"), ("away", 2.0, 0, "m", "a")],
                      "totals_2.5": [("over", 1.9, 0, "t", "o"), ("under", 2.05, 0, "t", "u")]}
