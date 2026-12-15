@@ -21,6 +21,7 @@ Environment=PHASE_B_RO_DISPLAY=:99
 Environment=PHASE_B_RO_CDP_HOST=127.0.0.1
 Environment=PHASE_B_RO_CDP_PORT=9299
 Environment=PHASE_B_RO_MEM_MIN_GIB=11
+Environment=PHASE_B_RO_CPU_PSI_MAX_AVG10=25.0
 Environment=PHASE_B_RO_PROXY_CONFIG=/etc/surebet-phase-b/proxy.json
 Environment=PHASE_B_RO_OUTPUT_DIR=/var/lib/surebet-phase-b/reports
 Environment=PHASE_B_CHROME_BIN=/usr/bin/chromium

@@ -20,6 +20,19 @@
 | Proxy config | `/var/lib/surebet-server/inspector/history/proxies.json` (**UNTOUCHED**) | `/etc/surebet-phase-b/proxy.json` (`0600 surebet-exec:surebet-exec`, `"mode": "proxy"` only) |
 | Scraper filesystem access | Owned by `surebet-server` | Blocked by `InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server` |
 
+### Live `proxmox2` Baseline & Lean-CPU Operating Envelope (`AG-OPS`)
+
+Recorded live host baseline before pilot rollout:
+- **RAM:** `MemAvailable=15.56 / 31.15 GiB`, `Swap=0`, `Mem PSI=0.00`, `surebet-server-collection-guard.service` PID alive (existing `xvfb@prematch=49.5 MiB`, `browser@prematch=891.5 MB`, peak `2,015.5 MB`).
+- **CPU headroom caution:** `proxmox2` runs a **6C/6T Intel i5-8500** currently operating around **load `5.24–5.75`** and **`cpu some PSI 8.13–13.71`** (Guard STOP triggers at `cpu some avg10 >= 30%` sustained / `40%` immediate).
+
+**Mandatory Lean-CPU Operational Rules:**
+1. **Strictly 1 bookmaker / 1 tab oneshot at a time** — NEVER launch concurrent `surebet-phase-b-ro-probe@*.service` runs.
+2. **Sequence pilot smoke runs after `AG-TURBO` CPU relief** whenever possible so the 6C/6T host has comfortable scheduling margin.
+3. **Fail-closed CPU PSI gate (`< 25.0`):** `phaseb-ro-probe` and `setup-readonly-pilot.sh --check-only` read `/proc/pressure/cpu` and **refuse to launch if `cpu some avg10 >= 25.0`** (configurable via `PHASE_B_RO_CPU_PSI_MAX_AVG10`, hard-capped at `25.0` — safely below the `30%` Guard STOP threshold).
+4. **Lean Chromium flags:** `surebet/execution/readers/cdp.py` launches `/usr/bin/chromium` single-tab with lean CPU flags (`--disable-gpu`, `--disable-extensions`, `--disable-background-networking`, `--disable-sync`, `--metrics-recording-only`, `--no-first-run`, `--renderer-process-limit=1`) while keeping Chromium's native sandbox intact.
+5. **Engage `AG-OPS` for before/after zero-impact checks** on every pilot wave (RAM, Swap, CPU/Mem PSI, Guard PID, and 7/7 collector health).
+
 ---
 
 ## 2. Files in `deploy/phase-b/readonly-pilot/`
@@ -135,11 +148,12 @@ No `websockify`, `noVNC`, or `tigervnc` is used. Access is strictly owner-only o
 
 ### Step 5 — One-Command Read-Only Smoke Probe Across All 7 Bookmakers
 
-Run **one bookmaker at a time** (never launch 7 concurrent browsers inside the `3G` slice) via the templated systemd oneshot unit:
+Run **strictly 1 bookmaker / 1 tab oneshot at a time** (NEVER concurrent probes on the 6C/6T i5-8500 host; ideally sequenced after `AG-TURBO` CPU relief). Before each bookmaker, check `/proc/pressure/cpu` (`some avg10 < 25.0`, also enforced automatically fail-closed by `phaseb-ro-probe`), and have `AG-OPS` capture before/after zero-impact telemetry:
 
 ```bash
 for bk in FortunaSK NikeSK Tipos Synottip TipsportSK Stake MonacoBetSK; do
   echo "=== Read-only smoke probe: ${bk} ==="
+  cat /proc/pressure/cpu
   sudo systemctl start "surebet-phase-b-ro-probe@${bk}.service"
   sudo systemctl status --no-pager "surebet-phase-b-ro-probe@${bk}.service" || true
 done
@@ -187,7 +201,7 @@ cat /proc/pressure/cpu /proc/pressure/memory
 /opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh check-bind --allow-stopped
 ```
 
-**Hard abort rule:** If `MemAvailable` approaches `11 GiB`, ANY swap-out (`pswpout`) increments, CPU PSI `some avg10 >= 20%`, or Memory PSI `some avg10 >= 2%`, immediately run the emergency kill procedure below.
+**Hard abort rule:** If `MemAvailable` approaches `11 GiB`, ANY swap-out (`pswpout`) increments, `/proc/pressure/cpu` `some avg10 >= 25.0`, or Memory PSI `some avg10 >= 2%`, immediately run the emergency kill procedure below and notify `AG-OPS`.
 
 ---
 

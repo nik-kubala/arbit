@@ -39,8 +39,11 @@ from urllib.parse import unquote, urlsplit
 GUARD_STOP_GIB = 8
 SLICE_HEADROOM_GIB = 3
 HARD_MIN_MEM_GIB = GUARD_STOP_GIB + SLICE_HEADROOM_GIB  # 11 GiB
+HARD_MAX_CPU_PSI_AVG10 = 25.0  # Well below proxmox2 30% CPU PSI Guard STOP threshold
 MAX_CONFIG_BYTES = 65536
 MAX_MEMINFO_BYTES = 65536
+MAX_PSI_BYTES = 65536
+PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
 
 RESERVED_CDP_PORTS = frozenset({9222, 9223})
 RESERVED_DISPLAYS = frozenset({"91", "92", "93"})
@@ -299,6 +302,115 @@ def verify_meminfo(meminfo_path: str | None, min_mem_gib_raw: str) -> dict[str, 
         "path": effective_path,
         "min_gib": min_gib,
         "available_gib": round(avail_gib, 3),
+    }
+
+
+def _parse_nonneg_ascii_float(raw: str, label: str) -> float:
+    cleaned = raw.strip()
+    if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", cleaned):
+        raise PreflightFailure(f"Invalid {label}={raw!r} (expected non-negative ASCII decimal).", exit_code=11)
+    val = float(cleaned)
+    if val != val or val == float("inf"):
+        raise PreflightFailure(f"Invalid non-finite {label}={raw!r}.", exit_code=11)
+    return val
+
+
+def verify_cpu_psi(psi_path: str | None, max_avg10_raw: str) -> dict[str, Any]:
+    """Fail closed if Linux /proc/pressure/cpu `some avg10` >= max_avg10 (hard cap 25.0)."""
+    max_avg10 = _parse_nonneg_ascii_float(max_avg10_raw, "PHASE_B_RO_CPU_PSI_MAX_AVG10")
+    if max_avg10 <= 0.0 or max_avg10 > HARD_MAX_CPU_PSI_AVG10:
+        raise PreflightFailure(
+            f"PHASE_B_RO_CPU_PSI_MAX_AVG10={max_avg10} outside allowed range (0, {HARD_MAX_CPU_PSI_AVG10}] "
+            f"(hard ceiling below proxmox2 30% Guard STOP).",
+            exit_code=11,
+        )
+
+    effective_path = psi_path
+    if not effective_path:
+        if sys.platform.startswith("linux"):
+            effective_path = "/proc/pressure/cpu"
+        else:
+            return {
+                "checked": False,
+                "status": "non_linux_host_no_override",
+                "max_avg10": max_avg10,
+                "some_avg10": None,
+            }
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(effective_path, flags)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot read CPU PSI '{effective_path}': {exc.strerror} (missing pressure metric is STOP).",
+            exit_code=11,
+        ) from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PreflightFailure(
+                f"CPU PSI path '{effective_path}' is not a regular file (STOP).",
+                exit_code=11,
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_PSI_BYTES + 1)
+        if len(raw) > MAX_PSI_BYTES:
+            raise PreflightFailure(
+                f"CPU PSI path '{effective_path}' exceeds {MAX_PSI_BYTES} B safety cap.",
+                exit_code=11,
+            )
+        content = raw.decode("utf-8", errors="strict")
+    except PreflightFailure:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PreflightFailure(
+            f"Failed reading CPU PSI '{effective_path}': {exc}",
+            exit_code=11,
+        ) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    found_avg10: list[float] = []
+    for line in content.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "some":
+            avg10_tokens = [tok for tok in parts[1:] if tok.startswith("avg10=")]
+            if len(avg10_tokens) != 1:
+                raise PreflightFailure(
+                    f"Malformed 'some' line in CPU PSI '{effective_path}' (expected single avg10= token).",
+                    exit_code=11,
+                )
+            m = PSI_AVG10_RE.match(avg10_tokens[0])
+            if not m:
+                raise PreflightFailure(
+                    f"Malformed avg10 value in CPU PSI '{effective_path}': {avg10_tokens[0]!r}.",
+                    exit_code=11,
+                )
+            found_avg10.append(float(m.group(1)))
+
+    if len(found_avg10) != 1:
+        raise PreflightFailure(
+            f"Missing unambiguous 'some avg10=' entry in CPU PSI '{effective_path}' (found {len(found_avg10)}).",
+            exit_code=11,
+        )
+
+    some_avg10 = found_avg10[0]
+    if some_avg10 >= max_avg10:
+        raise PreflightFailure(
+            f"CPU PSI some avg10={some_avg10:.2f} >= ceiling {max_avg10:.2f} "
+            f"(refusing launch to protect proxmox2 30% CPU PSI Guard STOP).",
+            exit_code=11,
+        )
+
+    return {
+        "checked": True,
+        "status": "ok",
+        "path": effective_path,
+        "max_avg10": max_avg10,
+        "some_avg10": round(some_avg10, 2),
     }
 
 
@@ -674,6 +786,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override /proc/meminfo path (for offline tests).",
     )
     parser.add_argument(
+        "--cpu-psi",
+        default=os.environ.get("PHASE_B_RO_CPU_PSI_PATH", ""),
+        help="Override /proc/pressure/cpu path (for offline tests).",
+    )
+    parser.add_argument(
         "--proxy-tcp-timeout",
         type=float,
         default=3.0,
@@ -740,9 +857,11 @@ def main(argv: list[str] | None = None) -> int:
         cdp_port = _validate_cdp_port(args.cdp_port)
         user_data_dir = _validate_user_data_dir(args.user_data_dir)
 
-        # 3. Host MemAvailable >= 11 GiB check (respecting PHASE_B_RO_MEMINFO_PATH / --meminfo).
+        # 3. Host MemAvailable >= 11 GiB & CPU PSI some avg10 < 25.0 checks.
         mem_min_raw = env.get("PHASE_B_RO_MEM_MIN_GIB", str(HARD_MIN_MEM_GIB)).strip()
         mem_info = verify_meminfo(args.meminfo or None, mem_min_raw)
+        cpu_psi_max_raw = env.get("PHASE_B_RO_CPU_PSI_MAX_AVG10", str(HARD_MAX_CPU_PSI_AVG10)).strip()
+        cpu_psi_info = verify_cpu_psi(args.cpu_psi or None, cpu_psi_max_raw)
 
         # 4. Strict fail-closed proxy JSON + live TCP reachability check.
         if args.offline_fixture:
@@ -825,6 +944,7 @@ def main(argv: list[str] | None = None) -> int:
         "headed": bool(args.headed),
         "locks": locks,
         "memory": mem_info,
+        "cpu_psi": cpu_psi_info,
         "proxy": proxy_summary,
         "report_out": str(report_path) if report_path else None,
         "screenshot_out": str(screenshot_path) if (screenshot_path and not args.no_screenshot) else None,

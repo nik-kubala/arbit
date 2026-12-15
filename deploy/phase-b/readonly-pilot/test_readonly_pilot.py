@@ -151,6 +151,16 @@ def write_meminfo(directory: Path, avail_gib: float, name: str = "meminfo") -> P
     return path
 
 
+def write_cpu_psi(directory: Path, some_avg10: float, name: str = "cpu_psi") -> Path:
+    path = directory / name
+    path.write_text(
+        f"some avg10={some_avg10:.2f} avg60=10.50 avg300=9.80 total=12345678\n"
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        encoding="utf-8",
+    )
+    return path
+
+
 def make_proxy_json(port: int, password: str = "LocalPilotTestSecret99!", mode: str = "proxy") -> dict[str, dict[str, object]]:
     return {
         bk: {
@@ -279,6 +289,12 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             "MonacoBetSK",
             "Emergency Kill",
             "verify-readonly-pilot.sh",
+            "15.56",
+            "i5-8500",
+            "AG-TURBO",
+            "AG-OPS",
+            "/proc/pressure/cpu",
+            "25.0",
         )
         for marker in required_markers:
             self.assertIn(marker, readme, f"README.md missing required section/detail: {marker}")
@@ -421,6 +437,7 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_RO_CDP_HOST"], "127.0.0.1")
         self.assertEqual(env["PHASE_B_RO_CDP_PORT"], "9299")
         self.assertEqual(env["PHASE_B_RO_MEM_MIN_GIB"], "11")
+        self.assertEqual(env["PHASE_B_RO_CPU_PSI_MAX_AVG10"], "25.0")
         self.assertEqual(env["PHASE_B_RO_USER"], "surebet-exec")
         self.assertEqual(env["PHASE_B_RO_PROXY_CONFIG"], "/etc/surebet-phase-b/proxy.json")
         self.assertEqual(env["PHASE_B_RO_OUTPUT_DIR"], "/var/lib/surebet-phase-b/reports")
@@ -468,28 +485,44 @@ class TestSetupVncAndXvfbScripts(unittest.TestCase):
     def test_setup_check_only_enforces_11gib_memavailable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            mem_ok = write_meminfo(d, 17.81, "mem_ok")
+            mem_ok = write_meminfo(d, 15.56, "mem_ok")
             mem_low = write_meminfo(d, 9.5, "mem_low")
+            psi_ok = write_cpu_psi(d, 13.71, "psi_ok")
+            psi_high = write_cpu_psi(d, 25.00, "psi_high")
 
             r_ok = run_bash(
                 SETUP_SCRIPT,
-                ["--check-only", "--meminfo", str(mem_ok), "--skip-guard-check", "--skip-bin-check"],
+                ["--check-only", "--meminfo", str(mem_ok), "--cpu-psi", str(psi_ok), "--skip-guard-check", "--skip-bin-check"],
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertIn("PREFLIGHT MEM OK", r_ok.stdout)
+            self.assertIn("PREFLIGHT CPU-PSI OK", r_ok.stdout)
 
             r_low = run_bash(
                 SETUP_SCRIPT,
-                ["--check-only", "--meminfo", str(mem_low), "--skip-guard-check", "--skip-bin-check"],
+                ["--check-only", "--meminfo", str(mem_low), "--cpu-psi", str(psi_ok), "--skip-guard-check", "--skip-bin-check"],
             )
             self.assertNotEqual(r_low.returncode, 0)
             self.assertIn("MemAvailable", r_low.stderr)
 
+            r_psi_high = run_bash(
+                SETUP_SCRIPT,
+                ["--check-only", "--meminfo", str(mem_ok), "--cpu-psi", str(psi_high), "--skip-guard-check", "--skip-bin-check"],
+            )
+            self.assertNotEqual(r_psi_high.returncode, 0)
+            self.assertIn("CPU PSI", r_psi_high.stderr)
+
             r_weaken = run_bash(
                 SETUP_SCRIPT,
-                ["--check-only", "--meminfo", str(mem_ok), "--min-mem-gib", "8", "--skip-guard-check", "--skip-bin-check"],
+                ["--check-only", "--meminfo", str(mem_ok), "--cpu-psi", str(psi_ok), "--min-mem-gib", "8", "--skip-guard-check", "--skip-bin-check"],
             )
             self.assertNotEqual(r_weaken.returncode, 0)
+
+            r_weaken_psi = run_bash(
+                SETUP_SCRIPT,
+                ["--check-only", "--meminfo", str(mem_ok), "--cpu-psi", str(psi_ok), "--max-cpu-psi-avg10", "30.0", "--skip-guard-check", "--skip-bin-check"],
+            )
+            self.assertNotEqual(r_weaken_psi.returncode, 0)
 
     def test_vnc_tunnel_helper_validates_passwd_tunnel_and_ss_bind(self) -> None:
         r_tun = run_bash(VNC_HELPER_SCRIPT, ["tunnel-cmd"])
@@ -596,6 +629,9 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.tmp_dir = Path(self._tmp.name)
         self.mem_ok = write_meminfo(self.tmp_dir, 17.81, "mem_17_81g")
         self.mem_low = write_meminfo(self.tmp_dir, 9.0, "mem_9g")
+        self.psi_ok = write_cpu_psi(self.tmp_dir, 13.71, "psi_13_71")
+        self.psi_at_cap = write_cpu_psi(self.tmp_dir, 25.00, "psi_25_00")
+        self.psi_high = write_cpu_psi(self.tmp_dir, 28.40, "psi_28_40")
         # Local TCP listener representing a reachable upstream proxy during offline preflight tests.
         self.tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -615,6 +651,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             "PREFILL_PROXY_FAIL_CLOSED": "1",
             "PREFILL_PROXY_RELAY_HOST": "127.0.0.1",
             "PHASE_B_RO_MEMINFO_PATH": str(self.mem_ok),
+            "PHASE_B_RO_CPU_PSI_PATH": str(self.psi_ok),
         }
 
     def tearDown(self) -> None:
@@ -681,6 +718,65 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         env_miss = dict(self.base_env, PHASE_B_RO_MEMINFO_PATH=str(self.tmp_dir / "missing_meminfo"))
         r3 = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"], env_miss)
         self.assertNotEqual(r3.returncode, 0)
+
+    def test_fails_closed_when_cpu_psi_at_or_above_25_or_malformed(self) -> None:
+        # Exact boundary 25.00 -> FAIL CLOSED.
+        r_cap = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_PATH=str(self.psi_at_cap)),
+        )
+        self.assertEqual(r_cap.returncode, 11, r_cap.stderr)
+        self.assertIn("CPU PSI", r_cap.stderr)
+
+        # Above ceiling 28.40 -> FAIL CLOSED.
+        r_high = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_PATH=str(self.psi_high)),
+        )
+        self.assertEqual(r_high.returncode, 11, r_high.stderr)
+        self.assertIn("CPU PSI", r_high.stderr)
+
+        # Attempting to weaken PHASE_B_RO_CPU_PSI_MAX_AVG10 above 25.0 (e.g. 30.0) -> FAIL CLOSED.
+        r_weaken = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_MAX_AVG10="30.0"),
+        )
+        self.assertEqual(r_weaken.returncode, 11, r_weaken.stderr)
+
+        # Missing CPU PSI file -> FAIL CLOSED.
+        r_miss = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_PATH=str(self.tmp_dir / "missing_psi")),
+        )
+        self.assertEqual(r_miss.returncode, 11)
+
+        # FIFO CPU PSI path fails closed without hanging.
+        psi_fifo = self.tmp_dir / "cpu_psi.fifo"
+        os.mkfifo(psi_fifo, 0o600)
+        os.chmod(psi_fifo, 0o600)
+        r_fifo = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_PATH=str(psi_fifo)),
+        )
+        self.assertEqual(r_fifo.returncode, 11)
+
+        # Malformed/duplicate/non-ASCII CPU PSI fails cleanly with zero Traceback.
+        psi_bad = self.tmp_dir / "psi_bad"
+        psi_bad.write_text("some avg10=NaN avg60=0.00\n", encoding="utf-8")
+        r_bad = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_PATH=str(psi_bad)),
+        )
+        self.assertEqual(r_bad.returncode, 11)
+        self.assertNotIn("Traceback", r_bad.stderr)
+
+        psi_dup = self.tmp_dir / "psi_dup"
+        psi_dup.write_text("some avg10=5.00\nsome avg10=4.00\n", encoding="utf-8")
+        r_dup = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_PATH=str(psi_dup)),
+        )
+        self.assertEqual(r_dup.returncode, 11)
 
     def test_fails_closed_on_missing_world_readable_placeholder_direct_or_unreachable_proxy(self) -> None:
         # 1. Missing proxy config.
@@ -916,6 +1012,9 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             self.assertTrue(payload["proxy"]["has_auth"])
             self.assertEqual(payload["memory"]["status"], "ok")
             self.assertGreaterEqual(payload["memory"]["available_gib"], 17.8)
+            self.assertEqual(payload["cpu_psi"]["status"], "ok")
+            self.assertAlmostEqual(payload["cpu_psi"]["some_avg10"], 13.71, places=2)
+            self.assertEqual(payload["cpu_psi"]["max_avg10"], 25.0)
 
             # Verify sanitized 0600 report written cleanly with zero secrets.
             self.assertTrue(report_file.is_file())

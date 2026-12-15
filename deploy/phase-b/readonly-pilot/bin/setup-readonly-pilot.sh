@@ -25,6 +25,8 @@ ETC_DIR="${PHASE_B_RO_ETC_DIR:-/etc/surebet-phase-b}"
 SYSTEMD_DIR="/etc/systemd/system"
 MEMINFO_PATH="${PHASE_B_RO_MEMINFO_PATH:-/proc/meminfo}"
 MIN_MEM_GIB="${PHASE_B_RO_MEM_MIN_GIB:-11}"
+CPU_PSI_PATH="${PHASE_B_RO_CPU_PSI_PATH:-/proc/pressure/cpu}"
+MAX_CPU_PSI_AVG10="${PHASE_B_RO_CPU_PSI_MAX_AVG10:-25.0}"
 SKIP_GUARD_CHECK=0
 SKIP_BIN_CHECK=0
 VNC_PASSWD_FROM_STDIN=0
@@ -44,6 +46,8 @@ Usage: setup-readonly-pilot.sh [--dry-run | --check-only | --apply] [options]
   --group NAME                 Isolated system group (default: surebet-exec; forbids root, surebet-server, sudo, docker).
   --meminfo PATH               Override /proc/meminfo path (for offline testing).
   --min-mem-gib N              Minimum MemAvailable in GiB (hard floor: 11 GiB = 8 GiB Guard STOP + 3 GiB slice).
+  --cpu-psi PATH               Override /proc/pressure/cpu path (for offline testing).
+  --max-cpu-psi-avg10 N        Maximum allowed CPU PSI some avg10 (hard ceiling: 25.0, below 30% Guard STOP).
   --skip-guard-check           Skip systemctl is-active surebet-server-collection-guard.service (offline test only).
   --skip-bin-check             Skip proxmox2 binary presence check in --check-only (offline test only).
   --init-vnc-passwd-stdin      During --apply: initialize 0600 VNC password from stdin via x11vnc -storepasswd (never printed).
@@ -73,6 +77,14 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "Missing value for --min-mem-gib." >&2; exit 2; }
       MIN_MEM_GIB="$2"; shift 2 ;;
     --min-mem-gib=*) MIN_MEM_GIB="${1#*=}"; shift ;;
+    --cpu-psi)
+      [ "$#" -ge 2 ] || { echo "Missing value for --cpu-psi." >&2; exit 2; }
+      CPU_PSI_PATH="$2"; shift 2 ;;
+    --cpu-psi=*) CPU_PSI_PATH="${1#*=}"; shift ;;
+    --max-cpu-psi-avg10)
+      [ "$#" -ge 2 ] || { echo "Missing value for --max-cpu-psi-avg10." >&2; exit 2; }
+      MAX_CPU_PSI_AVG10="$2"; shift 2 ;;
+    --max-cpu-psi-avg10=*) MAX_CPU_PSI_AVG10="${1#*=}"; shift ;;
     --skip-guard-check) SKIP_GUARD_CHECK=1; shift ;;
     --skip-bin-check) SKIP_BIN_CHECK=1; shift ;;
     --init-vnc-passwd-stdin) VNC_PASSWD_FROM_STDIN=1; shift ;;
@@ -200,6 +212,80 @@ print(f"PREFLIGHT MEM OK: MemAvailable={avail_gib:.2f} GiB >= {min_gib} GiB")
 PYEOF
 }
 
+check_cpu_psi() {
+  "$PY" - "$CPU_PSI_PATH" "$MAX_CPU_PSI_AVG10" <<'PYEOF'
+import os
+import re
+import stat
+import sys
+
+path, max_raw = sys.argv[1:3]
+HARD_MAX = 25.0
+
+if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", max_raw.strip()):
+    print(f"SETUP-RO FAIL-CLOSED: invalid --max-cpu-psi-avg10={max_raw!r}", file=sys.stderr)
+    raise SystemExit(10)
+max_avg10 = float(max_raw.strip())
+if max_avg10 <= 0.0 or max_avg10 > HARD_MAX:
+    print(
+        f"SETUP-RO FAIL-CLOSED: --max-cpu-psi-avg10={max_avg10} outside (0, {HARD_MAX}] (below 30% Guard STOP)",
+        file=sys.stderr,
+    )
+    raise SystemExit(10)
+
+if not sys.platform.startswith("linux") and path == "/proc/pressure/cpu":
+    print(f"PREFLIGHT CPU-PSI: non-Linux host without --cpu-psi override (ceiling={max_avg10:.2f})")
+    raise SystemExit(0)
+
+flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except OSError as exc:
+    print(f"SETUP-RO FAIL-CLOSED: cannot read CPU PSI '{path}': {exc.strerror}", file=sys.stderr)
+    raise SystemExit(10)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"SETUP-RO FAIL-CLOSED: CPU PSI '{path}' is not a regular file", file=sys.stderr)
+        raise SystemExit(10)
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(65537)
+    if len(raw) > 65536:
+        print(f"SETUP-RO FAIL-CLOSED: CPU PSI '{path}' exceeds 64 KiB safety cap", file=sys.stderr)
+        raise SystemExit(10)
+    content = raw.decode("utf-8", errors="strict")
+finally:
+    if fd >= 0:
+        os.close(fd)
+
+vals = []
+for line in content.splitlines():
+    parts = line.split()
+    if parts and parts[0] == "some":
+        toks = [t for t in parts[1:] if t.startswith("avg10=")]
+        if len(toks) != 1:
+            print(f"SETUP-RO FAIL-CLOSED: malformed 'some' line in CPU PSI '{path}'", file=sys.stderr)
+            raise SystemExit(10)
+        m = re.match(r"^avg10=([0-9]+(?:\.[0-9]+)?)$", toks[0])
+        if not m:
+            print(f"SETUP-RO FAIL-CLOSED: malformed avg10 value in CPU PSI '{path}'", file=sys.stderr)
+            raise SystemExit(10)
+        vals.append(float(m.group(1)))
+if len(vals) != 1:
+    print(f"SETUP-RO FAIL-CLOSED: missing unambiguous 'some avg10=' in CPU PSI '{path}'", file=sys.stderr)
+    raise SystemExit(10)
+avg10 = vals[0]
+if avg10 >= max_avg10:
+    print(
+        f"SETUP-RO FAIL-CLOSED: CPU PSI some avg10={avg10:.2f} >= ceiling {max_avg10:.2f} (30% Guard STOP protection)",
+        file=sys.stderr,
+    )
+    raise SystemExit(10)
+print(f"PREFLIGHT CPU-PSI OK: some avg10={avg10:.2f} < {max_avg10:.2f}")
+PYEOF
+}
+
 check_guard_active() {
   if [ "$SKIP_GUARD_CHECK" = "1" ]; then
     echo "PREFLIGHT GUARD: skipped (--skip-guard-check)"
@@ -254,6 +340,7 @@ echo "Auto-start policy   : ALL units remain DISABLED/STATIC (never auto-enabled
 
 if [ "$MODE" = "check-only" ]; then
   check_memavailable
+  check_cpu_psi
   check_guard_active
   check_host_binaries
   echo "=== Read-Only Pilot Preflight CHECK-ONLY PASSED ==="
@@ -270,6 +357,7 @@ if [ "$MODE" = "apply" ]; then
     exit 1
   fi
   check_memavailable
+  check_cpu_psi
   check_guard_active
   check_host_binaries
 fi
