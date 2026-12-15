@@ -1,0 +1,756 @@
+"""Crash-safe SQLite WAL transition journal with SHA-256 command idempotency.
+
+Provides pre-submit durable intent recording, monotonic ``seq`` append-only
+history, canonical payload SHA-256 idempotency, and crash recovery.
+Pure Python stdlib only, 100% offline.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, is_dataclass
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+
+class ExecutionError(Exception):
+    """Base error for execution state machine and journal operations."""
+
+
+class IdempotencyConflictError(ExecutionError):
+    """Raised when a ``command_id`` is reused with a different canonical payload."""
+
+
+class JournalIntegrityError(ExecutionError):
+    """Raised when persisted SQLite journal state fails structural/chain invariants."""
+
+
+class ExecutionNotFoundError(ExecutionError):
+    """Raised when an execution_id does not exist in the journal."""
+
+
+class InvalidStateTransitionError(ExecutionError):
+    """Raised when an illegal state transition is attempted."""
+
+
+class UncertainOutcomeRetryForbiddenError(ExecutionError):
+    """Raised when any retry/resubmit is attempted from a ``*_UNCERTAIN`` state."""
+
+
+class BalanceDeltaInsufficientError(ExecutionError):
+    """Raised when balance delta alone is supplied instead of CancellationProof + LedgerRefundConfirmation."""
+
+
+class StornoConfirmationError(ExecutionError):
+    """Raised when storno confirmation proofs are missing, invalid, or mismatched."""
+
+
+class ExecutionState(str, Enum):
+    """Explicit deterministic states for the 2-leg execution state machine."""
+
+    PLANNED = "PLANNED"
+    LEG1_SUBMITTING = "LEG1_SUBMITTING"
+    LEG1_CONFIRMED = "LEG1_CONFIRMED"
+    LEG1_CAPPED = "LEG1_CAPPED"
+    LEG1_REJECTED = "LEG1_REJECTED"
+    LEG1_UNCERTAIN = "LEG1_UNCERTAIN"
+    LEG2_RECALC = "LEG2_RECALC"
+    LEG2_SUBMITTING = "LEG2_SUBMITTING"
+    LEG2_UNCERTAIN = "LEG2_UNCERTAIN"
+    LEG2_REJECTED_STORNO_NEEDED = "LEG2_REJECTED_STORNO_NEEDED"
+    HEDGED = "HEDGED"
+    STORNO_SUBMITTING = "STORNO_SUBMITTING"
+    STORNO_CONFIRMED = "STORNO_CONFIRMED"
+    STORNO_UNCERTAIN = "STORNO_UNCERTAIN"
+    ABORTED = "ABORTED"
+    MANUAL_INTERVENTION_REQUIRED = "MANUAL_INTERVENTION_REQUIRED"
+
+
+TERMINAL_STATES: frozenset[ExecutionState] = frozenset(
+    {
+        ExecutionState.HEDGED,
+        ExecutionState.STORNO_CONFIRMED,
+        ExecutionState.ABORTED,
+        ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+    }
+)
+
+UNCERTAIN_STATES: frozenset[ExecutionState] = frozenset(
+    {
+        ExecutionState.LEG1_UNCERTAIN,
+        ExecutionState.LEG2_UNCERTAIN,
+        ExecutionState.STORNO_UNCERTAIN,
+    }
+)
+
+SUBMITTING_TO_UNCERTAIN: dict[ExecutionState, tuple[ExecutionState, str]] = {
+    ExecutionState.LEG1_SUBMITTING: (ExecutionState.LEG1_UNCERTAIN, "LEG1"),
+    ExecutionState.LEG2_SUBMITTING: (ExecutionState.LEG2_UNCERTAIN, "LEG2"),
+    ExecutionState.STORNO_SUBMITTING: (ExecutionState.STORNO_UNCERTAIN, "STORNO"),
+}
+
+
+def _normalize_for_json(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float not allowed in canonical JSON: {value!r}")
+        return value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite Decimal not allowed in canonical JSON: {value!r}")
+        return format(value, "f")
+    if isinstance(value, Enum):
+        return _normalize_for_json(value.value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return _normalize_for_json(asdict(value))
+    if isinstance(value, Mapping):
+        return {str(k): _normalize_for_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_for_json(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_normalize_for_json(item) for item in value]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+    raise TypeError(f"Unsupported type for canonical JSON: {type(value).__name__}")
+
+
+def canonical_json(value: Any) -> str:
+    """Serialize value deterministically with sorted keys and compact separators."""
+    normalized = _normalize_for_json(value)
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def payload_sha256(command_kind: str, execution_id: str, payload: Any) -> str:
+    """Compute canonical SHA-256 digest binding command_kind, execution_id, and payload."""
+    body = canonical_json(
+        {
+            "command_kind": command_kind,
+            "execution_id": execution_id,
+            "payload": payload,
+        }
+    )
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class IntentSpec:
+    """Pre-submit durable intent specification recorded BEFORE any external call."""
+
+    intent_id: str
+    phase: str  # "LEG1" | "LEG2" | "STORNO"
+    bookmaker: str
+    stake_cents: int
+    price: str | None = None
+
+
+@dataclass(frozen=True)
+class IntentRecord:
+    """Persisted pre-submit intent row."""
+
+    intent_id: str
+    execution_id: str
+    phase: str
+    command_id: str
+    payload_sha256: str
+    bookmaker: str
+    stake_cents: int
+    price: str | None
+    status: str
+    created_seq: int
+    resolved_seq: int | None
+
+
+@dataclass(frozen=True)
+class JournalEntry:
+    """Immutable append-only transition entry from SQLite WAL journal."""
+
+    seq: int
+    execution_id: str
+    command_id: str
+    command_kind: str
+    payload_sha256: str
+    from_state: ExecutionState | None
+    to_state: ExecutionState
+    event_type: str
+    payload: dict[str, Any]
+    result: dict[str, Any]
+    recorded_at: float
+
+
+@dataclass(frozen=True)
+class ExecutionRecord:
+    """Persisted execution snapshot and mutable runtime state."""
+
+    execution_id: str
+    state: ExecutionState
+    version: int
+    created_at: float
+    updated_at: float
+    snapshot: dict[str, Any]
+    runtime: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class JournalCommitResult:
+    """Result returned by durable journal commands (fresh or idempotent replay)."""
+
+    seq: int
+    state: ExecutionState
+    result: dict[str, Any]
+    replayed: bool
+
+
+@dataclass(frozen=True)
+class RecoveredExecution:
+    """Reconstructed execution state and audit trail after restart/recovery."""
+
+    execution_id: str
+    state: ExecutionState
+    previous_state: ExecutionState
+    recovered_from_inflight: bool
+    record: ExecutionRecord
+    entries: tuple[JournalEntry, ...]
+    intents: tuple[IntentRecord, ...]
+
+
+_ALL_STATES_SQL = ",".join(repr(s.value) for s in ExecutionState)
+
+_DDL: tuple[str, ...] = (
+    f"""CREATE TABLE IF NOT EXISTS executions (
+        execution_id TEXT PRIMARY KEY CHECK (length(execution_id) > 0),
+        state TEXT NOT NULL CHECK (state IN ({_ALL_STATES_SQL})),
+        version INTEGER NOT NULL CHECK (version >= 0),
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
+        runtime_json TEXT NOT NULL CHECK (json_valid(runtime_json))
+    ) STRICT""",
+    f"""CREATE TABLE IF NOT EXISTS journal_entries (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        execution_id TEXT NOT NULL REFERENCES executions(execution_id) ON DELETE RESTRICT,
+        command_id TEXT NOT NULL UNIQUE CHECK (length(command_id) > 0),
+        command_kind TEXT NOT NULL CHECK (length(command_kind) > 0),
+        payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64),
+        from_state TEXT CHECK (from_state IS NULL OR from_state IN ({_ALL_STATES_SQL})),
+        to_state TEXT NOT NULL CHECK (to_state IN ({_ALL_STATES_SQL})),
+        event_type TEXT NOT NULL CHECK (length(event_type) > 0),
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+        result_json TEXT NOT NULL CHECK (json_valid(result_json)),
+        recorded_at REAL NOT NULL
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS intents (
+        intent_id TEXT PRIMARY KEY CHECK (length(intent_id) > 0),
+        execution_id TEXT NOT NULL REFERENCES executions(execution_id) ON DELETE RESTRICT,
+        phase TEXT NOT NULL CHECK (phase IN ('LEG1', 'LEG2', 'STORNO')),
+        command_id TEXT NOT NULL UNIQUE CHECK (length(command_id) > 0),
+        payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64),
+        bookmaker TEXT NOT NULL CHECK (length(bookmaker) > 0),
+        stake_cents INTEGER NOT NULL CHECK (stake_cents >= 0),
+        price TEXT,
+        status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED', 'CAPPED', 'REJECTED', 'UNCERTAIN', 'RECONCILED', 'MANUAL')),
+        created_seq INTEGER NOT NULL REFERENCES journal_entries(seq) ON DELETE RESTRICT,
+        resolved_seq INTEGER REFERENCES journal_entries(seq) ON DELETE RESTRICT,
+        UNIQUE (execution_id, phase)
+    ) STRICT""",
+    "CREATE INDEX IF NOT EXISTS idx_journal_exec_seq ON journal_entries(execution_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_intents_exec_phase ON intents(execution_id, phase)",
+    """CREATE TRIGGER IF NOT EXISTS journal_entries_no_update
+       BEFORE UPDATE ON journal_entries
+       BEGIN SELECT RAISE(ABORT, 'journal_entries is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS journal_entries_no_delete
+       BEFORE DELETE ON journal_entries
+       BEGIN SELECT RAISE(ABORT, 'journal_entries is append-only'); END""",
+)
+
+
+class ExecutionJournal:
+    """Crash-safe SQLite WAL transition journal with command idempotency."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        self._is_memory = self.db_path == ":memory:" or self.db_path.startswith("file::memory:")
+        if not self._is_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0)
+        self._conn.row_factory = sqlite3.Row
+        self._init_db()
+
+    def _init_db(self) -> None:
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+        if not self._is_memory:
+            mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if str(mode).lower() != "wal":
+                raise JournalIntegrityError(f"Expected SQLite WAL mode, got {mode!r}")
+            self._conn.execute("PRAGMA synchronous = FULL")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in _DDL:
+                self._conn.execute(stmt)
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    @property
+    def journal_mode(self) -> str:
+        return str(self._conn.execute("PRAGMA journal_mode").fetchone()[0])
+
+    def close(self) -> None:
+        if getattr(self, "_conn", None) is not None:
+            self._conn.close()
+            self._conn = None  # type: ignore[assignment]
+
+    def __enter__(self) -> ExecutionJournal:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def checkpoint(self) -> tuple[int, int, int]:
+        """Run WAL checkpoint(TRUNCATE) when backed by a file."""
+        if self._is_memory:
+            return (0, 0, 0)
+        row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    @staticmethod
+    def _validate_command_id(command_id: str) -> None:
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ValueError("command_id must be a non-empty string")
+
+    @staticmethod
+    def _validate_recorded_at(recorded_at: float) -> float:
+        if isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float)) or not math.isfinite(float(recorded_at)):
+            raise ValueError(f"Invalid recorded_at timestamp: {recorded_at!r}")
+        return float(recorded_at)
+
+    def _lookup_idempotency(
+        self,
+        command_id: str,
+        command_kind: str,
+        execution_id: str,
+        digest: str,
+    ) -> JournalCommitResult | None:
+        row = self._conn.execute(
+            "SELECT seq, execution_id, command_kind, payload_sha256, to_state, result_json "
+            "FROM journal_entries WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if (
+            row["command_kind"] != command_kind
+            or row["execution_id"] != execution_id
+            or row["payload_sha256"] != digest
+        ):
+            raise IdempotencyConflictError(
+                f"command_id {command_id!r} already committed with a different payload/command"
+            )
+        return JournalCommitResult(
+            seq=int(row["seq"]),
+            state=ExecutionState(row["to_state"]),
+            result=json.loads(row["result_json"]),
+            replayed=True,
+        )
+
+    def create_execution(
+        self,
+        command_id: str,
+        execution_id: str,
+        *,
+        initial_state: ExecutionState = ExecutionState.PLANNED,
+        snapshot: Mapping[str, Any],
+        runtime: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        recorded_at: float,
+        crash_hook: Callable[[str], None] | None = None,
+    ) -> JournalCommitResult:
+        """Create a new execution record and initial journal entry atomically."""
+        self._validate_command_id(command_id)
+        if not isinstance(execution_id, str) or not execution_id.strip():
+            raise ValueError("execution_id must be a non-empty string")
+        ts = self._validate_recorded_at(recorded_at)
+        command_kind = "PLAN"
+        digest = payload_sha256(command_kind, execution_id, payload)
+        snap_str = canonical_json(snapshot)
+        run_str = canonical_json(runtime)
+        payload_str = canonical_json(payload)
+        res_obj = {"execution_id": execution_id, "state": initial_state.value, "version": 1}
+        res_str = canonical_json(res_obj)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            replay = self._lookup_idempotency(command_id, command_kind, execution_id, digest)
+            if replay is not None:
+                self._conn.execute("ROLLBACK")
+                return replay
+
+            existing = self._conn.execute(
+                "SELECT 1 FROM executions WHERE execution_id = ?", (execution_id,)
+            ).fetchone()
+            if existing is not None:
+                raise JournalIntegrityError(f"Execution {execution_id!r} already exists")
+
+            self._conn.execute(
+                "INSERT INTO executions(execution_id, state, version, created_at, updated_at, snapshot_json, runtime_json) "
+                "VALUES(?, ?, 1, ?, ?, ?, ?)",
+                (execution_id, initial_state.value, ts, ts, snap_str, run_str),
+            )
+            cur = self._conn.execute(
+                "INSERT INTO journal_entries(execution_id, command_id, command_kind, payload_sha256, "
+                "from_state, to_state, event_type, payload_json, result_json, recorded_at) "
+                "VALUES(?, ?, ?, ?, NULL, ?, 'EXECUTION_PLANNED', ?, ?, ?)",
+                (execution_id, command_id, command_kind, digest, initial_state.value, payload_str, res_str, ts),
+            )
+            seq = int(cur.lastrowid)
+            if crash_hook is not None:
+                crash_hook("before_commit")
+            self._conn.execute("COMMIT")
+            if crash_hook is not None:
+                crash_hook("after_commit")
+            return JournalCommitResult(seq=seq, state=initial_state, result=res_obj, replayed=False)
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def check_idempotency(
+        self,
+        command_id: str,
+        command_kind: str,
+        execution_id: str,
+        payload: Any,
+    ) -> JournalCommitResult | None:
+        """Read-only check for command_id replay or payload conflict."""
+        self._validate_command_id(command_id)
+        digest = payload_sha256(command_kind, execution_id, payload)
+        return self._lookup_idempotency(command_id, command_kind, execution_id, digest)
+
+    def replay_if_committed(
+        self,
+        command_id: str,
+        expected_kinds: set[str] | frozenset[str],
+        execution_id: str,
+        payload: Any,
+    ) -> JournalCommitResult | None:
+        """Check whether ``command_id`` already committed under one of ``expected_kinds``.
+
+        Raises ``IdempotencyConflictError`` if ``command_id`` exists with a different
+        kind, execution_id, or canonical payload digest.
+        """
+        self._validate_command_id(command_id)
+        row = self._conn.execute(
+            "SELECT seq, execution_id, command_kind, payload_sha256, to_state, result_json "
+            "FROM journal_entries WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        kind = row["command_kind"]
+        if kind not in expected_kinds or row["execution_id"] != execution_id:
+            raise IdempotencyConflictError(
+                f"command_id {command_id!r} already committed for {row['execution_id']!r}/{kind!r}"
+            )
+        digest = payload_sha256(kind, execution_id, payload)
+        if row["payload_sha256"] != digest:
+            raise IdempotencyConflictError(
+                f"command_id {command_id!r} already committed with a different payload"
+            )
+        return JournalCommitResult(
+            seq=int(row["seq"]),
+            state=ExecutionState(row["to_state"]),
+            result=json.loads(row["result_json"]),
+            replayed=True,
+        )
+
+    def record_transition(
+        self,
+        command_id: str,
+        execution_id: str,
+        *,
+        command_kind: str,
+        allowed_from: set[ExecutionState] | frozenset[ExecutionState],
+        to_state: ExecutionState,
+        event_type: str,
+        payload: Mapping[str, Any],
+        runtime_updater: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        intent_spec: IntentSpec | None = None,
+        intent_status_update: tuple[str, str] | None = None,
+        result_builder: Callable[[ExecutionState, dict[str, Any]], dict[str, Any]] | None = None,
+        recorded_at: float,
+        crash_hook: Callable[[str], None] | None = None,
+    ) -> JournalCommitResult:
+        """Atomically validate state, persist optional pre-submit intent, update state, and append journal entry."""
+        self._validate_command_id(command_id)
+        ts = self._validate_recorded_at(recorded_at)
+        digest = payload_sha256(command_kind, execution_id, payload)
+        payload_str = canonical_json(payload)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            replay = self._lookup_idempotency(command_id, command_kind, execution_id, digest)
+            if replay is not None:
+                self._conn.execute("ROLLBACK")
+                return replay
+
+            row = self._conn.execute(
+                "SELECT execution_id, state, version, runtime_json FROM executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                raise ExecutionNotFoundError(f"Execution {execution_id!r} not found")
+
+            current_state = ExecutionState(row["state"])
+            current_version = int(row["version"])
+            if current_state not in allowed_from:
+                raise InvalidStateTransitionError(
+                    f"Cannot transition {execution_id!r} via {event_type!r} from {current_state.value} to {to_state.value}"
+                )
+
+            runtime = json.loads(row["runtime_json"])
+            new_runtime = runtime_updater(dict(runtime)) if runtime_updater is not None else runtime
+            new_run_str = canonical_json(new_runtime)
+            res_obj = (
+                result_builder(to_state, new_runtime)
+                if result_builder is not None
+                else {"execution_id": execution_id, "state": to_state.value}
+            )
+            res_str = canonical_json(res_obj)
+
+            cur = self._conn.execute(
+                "INSERT INTO journal_entries(execution_id, command_id, command_kind, payload_sha256, "
+                "from_state, to_state, event_type, payload_json, result_json, recorded_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    execution_id,
+                    command_id,
+                    command_kind,
+                    digest,
+                    current_state.value,
+                    to_state.value,
+                    event_type,
+                    payload_str,
+                    res_str,
+                    ts,
+                ),
+            )
+            seq = int(cur.lastrowid)
+
+            if intent_spec is not None:
+                if isinstance(intent_spec.stake_cents, bool) or not isinstance(intent_spec.stake_cents, int) or intent_spec.stake_cents < 0:
+                    raise ValueError("intent_spec.stake_cents must be a non-negative integer")
+                self._conn.execute(
+                    "INSERT INTO intents(intent_id, execution_id, phase, command_id, payload_sha256, "
+                    "bookmaker, stake_cents, price, status, created_seq, resolved_seq) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, NULL)",
+                    (
+                        intent_spec.intent_id,
+                        execution_id,
+                        intent_spec.phase,
+                        command_id,
+                        digest,
+                        intent_spec.bookmaker,
+                        intent_spec.stake_cents,
+                        intent_spec.price,
+                        seq,
+                    ),
+                )
+
+            if intent_status_update is not None:
+                phase, new_intent_status = intent_status_update
+                updated = self._conn.execute(
+                    "UPDATE intents SET status = ?, resolved_seq = ? WHERE execution_id = ? AND phase = ?",
+                    (new_intent_status, seq, execution_id, phase),
+                )
+                if updated.rowcount != 1:
+                    raise JournalIntegrityError(
+                        f"Missing intent row for execution={execution_id!r}, phase={phase!r}"
+                    )
+
+            upd = self._conn.execute(
+                "UPDATE executions SET state = ?, version = version + 1, updated_at = ?, runtime_json = ? "
+                "WHERE execution_id = ? AND version = ?",
+                (to_state.value, ts, new_run_str, execution_id, current_version),
+            )
+            if upd.rowcount != 1:
+                raise JournalIntegrityError(f"Concurrent version conflict for {execution_id!r}")
+
+            if crash_hook is not None:
+                crash_hook("before_commit")
+            self._conn.execute("COMMIT")
+            if crash_hook is not None:
+                crash_hook("after_commit")
+            return JournalCommitResult(seq=seq, state=to_state, result=res_obj, replayed=False)
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def get_execution(self, execution_id: str) -> ExecutionRecord:
+        """Load persisted execution record."""
+        row = self._conn.execute(
+            "SELECT execution_id, state, version, created_at, updated_at, snapshot_json, runtime_json "
+            "FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        if row is None:
+            raise ExecutionNotFoundError(f"Execution {execution_id!r} not found")
+        return ExecutionRecord(
+            execution_id=row["execution_id"],
+            state=ExecutionState(row["state"]),
+            version=int(row["version"]),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            snapshot=json.loads(row["snapshot_json"]),
+            runtime=json.loads(row["runtime_json"]),
+        )
+
+    def list_entries(self, execution_id: str) -> tuple[JournalEntry, ...]:
+        """Return ordered append-only journal entries for ``execution_id``."""
+        rows = self._conn.execute(
+            "SELECT seq, execution_id, command_id, command_kind, payload_sha256, "
+            "from_state, to_state, event_type, payload_json, result_json, recorded_at "
+            "FROM journal_entries WHERE execution_id = ? ORDER BY seq ASC",
+            (execution_id,),
+        ).fetchall()
+        return tuple(
+            JournalEntry(
+                seq=int(r["seq"]),
+                execution_id=r["execution_id"],
+                command_id=r["command_id"],
+                command_kind=r["command_kind"],
+                payload_sha256=r["payload_sha256"],
+                from_state=ExecutionState(r["from_state"]) if r["from_state"] is not None else None,
+                to_state=ExecutionState(r["to_state"]),
+                event_type=r["event_type"],
+                payload=json.loads(r["payload_json"]),
+                result=json.loads(r["result_json"]),
+                recorded_at=float(r["recorded_at"]),
+            )
+            for r in rows
+        )
+
+    def list_intents(self, execution_id: str) -> tuple[IntentRecord, ...]:
+        """Return persisted pre-submit intents for ``execution_id``."""
+        rows = self._conn.execute(
+            "SELECT intent_id, execution_id, phase, command_id, payload_sha256, "
+            "bookmaker, stake_cents, price, status, created_seq, resolved_seq "
+            "FROM intents WHERE execution_id = ? ORDER BY created_seq ASC",
+            (execution_id,),
+        ).fetchall()
+        return tuple(
+            IntentRecord(
+                intent_id=r["intent_id"],
+                execution_id=r["execution_id"],
+                phase=r["phase"],
+                command_id=r["command_id"],
+                payload_sha256=r["payload_sha256"],
+                bookmaker=r["bookmaker"],
+                stake_cents=int(r["stake_cents"]),
+                price=r["price"],
+                status=r["status"],
+                created_seq=int(r["created_seq"]),
+                resolved_seq=int(r["resolved_seq"]) if r["resolved_seq"] is not None else None,
+            )
+            for r in rows
+        )
+
+    def verify_execution_integrity(self, execution_id: str) -> None:
+        """Verify SQLite quick_check, monotonic seq chain, and state continuity."""
+        qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
+        if qc != "ok":
+            raise JournalIntegrityError(f"SQLite quick_check failed: {qc!r}")
+        rec = self.get_execution(execution_id)
+        entries = self.list_entries(execution_id)
+        if not entries:
+            raise JournalIntegrityError(f"Execution {execution_id!r} has no journal entries")
+        if entries[0].from_state is not None:
+            raise JournalIntegrityError("First journal entry must have from_state=None")
+        prev_seq = 0
+        prev_state: ExecutionState | None = None
+        for idx, entry in enumerate(entries):
+            if entry.seq <= prev_seq:
+                raise JournalIntegrityError(f"Non-monotonic journal seq {entry.seq} <= {prev_seq}")
+            if idx > 0 and entry.from_state != prev_state:
+                raise JournalIntegrityError(
+                    f"Broken state chain at seq={entry.seq}: {entry.from_state} != {prev_state}"
+                )
+            prev_seq = entry.seq
+            prev_state = entry.to_state
+        if prev_state != rec.state:
+            raise JournalIntegrityError(
+                f"Execution state {rec.state} != last journal entry state {prev_state}"
+            )
+
+
+def recover_execution(
+    journal: ExecutionJournal,
+    execution_id: str,
+    *,
+    now_ts: float | None = None,
+) -> RecoveredExecution:
+    """Reconstruct an execution from the SQLite WAL journal after crash/restart.
+
+    Any in-flight ``*_SUBMITTING`` state is recovered safely to ``*_UNCERTAIN``
+    (never auto-retried!) with an appended durable ``RECOVERY`` journal entry.
+    Idempotent across repeated calls.
+    """
+    journal.verify_execution_integrity(execution_id)
+    rec = journal.get_execution(execution_id)
+    previous_state = rec.state
+    recovered_from_inflight = False
+
+    if rec.state in SUBMITTING_TO_UNCERTAIN:
+        uncertain_state, phase = SUBMITTING_TO_UNCERTAIN[rec.state]
+        ts = rec.updated_at if now_ts is None else float(now_ts)
+        cmd_id = f"recover:{execution_id}:v{rec.version}:{rec.state.value}"
+        payload = {
+            "recovered_from": rec.state.value,
+            "recovered_to": uncertain_state.value,
+            "phase": phase,
+            "version": rec.version,
+        }
+
+        def _upd_runtime(rt: dict[str, Any]) -> dict[str, Any]:
+            rt["recovered_from_crash"] = True
+            rt["uncertain_phase"] = phase
+            rt["uncertain_reason"] = f"crash_during_{rec.state.value.lower()}"
+            return rt
+
+        journal.record_transition(
+            cmd_id,
+            execution_id,
+            command_kind="RECOVERY",
+            allowed_from={rec.state},
+            to_state=uncertain_state,
+            event_type="CRASH_RECOVERY_TO_UNCERTAIN",
+            payload=payload,
+            runtime_updater=_upd_runtime,
+            intent_status_update=(phase, "UNCERTAIN"),
+            recorded_at=ts,
+        )
+        recovered_from_inflight = True
+        rec = journal.get_execution(execution_id)
+
+    journal.verify_execution_integrity(execution_id)
+    return RecoveredExecution(
+        execution_id=execution_id,
+        state=rec.state,
+        previous_state=previous_state,
+        recovered_from_inflight=recovered_from_inflight,
+        record=rec,
+        entries=journal.list_entries(execution_id),
+        intents=journal.list_intents(execution_id),
+    )
