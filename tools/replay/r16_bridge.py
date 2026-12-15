@@ -17,6 +17,8 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
@@ -110,6 +112,67 @@ def order_indices_storno(legs: list[dict[str, Any]]) -> list[int]:
     return [int(item["orig_index"]) for item in order_legs_storno(legs)]
 
 
+def parse_pair_books(pair: str) -> list[str]:
+    """Extract sorted canonical bookmaker names from a pair string ('A x B' or 'A × B')."""
+    raw = str(pair or "")
+    if " × " in raw:
+        parts = [p.strip() for p in raw.split(" × ") if p.strip()]
+    elif " x " in raw:
+        parts = [p.strip() for p in raw.split(" x ") if p.strip()]
+    else:
+        parts = [raw.strip()] if raw.strip() else []
+    return sorted(parts)
+
+
+def pair_storno_risk(books: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Assess storno risk for a bookmaker pair strictly from canonical assisted.js rules."""
+    rules = load_assisted_storno_rules()
+    sorted_books = sorted(str(b) for b in books if b)
+    online_count = 0
+    non_online_details: list[str] = []
+    for bk in sorted_books:
+        rule = rules.get(bk)
+        if isinstance(rule, dict) and rule.get("online") == "verified":
+            online_count += 1
+        elif bk == "Stake":
+            non_online_details.append("Stake: no storno")
+        elif bk == "Synottip":
+            non_online_details.append("Synottip: phone-only storno")
+        else:
+            non_online_details.append(f"{bk}: online storno unverified")
+
+    total = len(sorted_books)
+    double_no_online = total >= 2 and online_count == 0
+    single_no_online = total >= 2 and 0 < online_count < total
+    if double_no_online:
+        tier = "double_no_online_storno"
+        risk_flag: str | None = "double_no_online_storno"
+        warning: str | None = (
+            "HIGH RISK (double no-online-storno pair): neither bookmaker supports verified online storno "
+            f"({', '.join(non_online_details)}). Elevated unhedged exposure risk."
+        )
+    elif single_no_online:
+        tier = "single_no_online_storno"
+        risk_flag = "single_no_online_storno"
+        warning = (
+            "Elevated storno risk: one leg lacks verified online storno "
+            f"({', '.join(non_online_details)}). Always submit the online-storno leg first."
+        )
+    else:
+        tier = "both_online_storno"
+        risk_flag = None
+        warning = None
+
+    return {
+        "bookmakers": sorted_books,
+        "online_storno_books": online_count,
+        "double_no_online_storno": double_no_online,
+        "storno_risk_tier": tier,
+        "risk_flag": risk_flag,
+        "risk_warning": warning,
+    }
+
+
 def build_validated_policy(
     *,
     stake: float = 25.0,
@@ -140,7 +203,7 @@ def build_validated_policy(
 @contextmanager
 def owner_policy_file_env(policy_dict: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Persist policy via real owner_stake.total_stake() into an isolated temp file and verify via policy()."""
-    rules = {k: policy_dict[k] for k in execution_policy.DEFAULTS}
+    rules = {k: v for k, v in policy_dict.items() if k != "stake"}
     validated = execution_policy.validate(rules)
     stake = float(policy_dict["stake"])
     prev = os.environ.get("SUREBET_OWNER_STAKE_FILE")
@@ -173,10 +236,43 @@ def make_freshness_policy() -> PrematchFreshnessPolicy:
 
 # ---------------------------------------------------------------------------
 # Exact execution.js whole-euro counterpart math (mirroring static/execution.js)
-# Used when Leg 1 is already accepted (fixed) and Leg 2 drifts or is capped.
+# Uses exact Decimal/Fraction rational arithmetic (matching R17 BigInt math in
+# execution.js — zero float epsilon, zero float round(), safe on unlimited caps).
 # ---------------------------------------------------------------------------
-def _floor_cent(x: float) -> int:
-    return math.floor(x + 1e-6)
+def _to_fraction(value: Any) -> Fraction | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, Fraction)):
+        return Fraction(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        raw = str(value)
+    elif isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value.strip().replace(" ", "").replace(",", ".")
+        if not raw:
+            return None
+    else:
+        return None
+    try:
+        d = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not d.is_finite():
+        return None
+    return Fraction(d)
+
+
+def _parse_cents_floor(value: Any) -> int | None:
+    """Mirror static/execution.js parseCents() with exact Decimal floor (no float round)."""
+    frac = _to_fraction(value)
+    if frac is None or frac < 0:
+        return None
+    return math.floor(frac * 100)
 
 
 def whole_euros(cents: int) -> int:
@@ -185,14 +281,17 @@ def whole_euros(cents: int) -> int:
 
 def caps_whole(policy: dict[str, Any], leg2_book_cap_cents: int | None = None) -> dict[str, int | float]:
     """Mirror static/execution.js capsWhole() with optional live bookmaker cap (e.g. Tipos 4.13 EUR -> 4 EUR)."""
-    leg_lim = policy.get("leg_limit") or 0
-    stake_lim = policy.get("stake") or 0
-    daily_cap = policy.get("daily_cap") or 0
-    leg_c = int(round(float(leg_lim) * 100)) if leg_lim > 0 else None
+    def _cap_cents(raw: Any) -> int | None:
+        frac = _to_fraction(raw)
+        if frac is None or frac <= 0:
+            return None
+        return math.floor(frac * 100)
+
+    leg_c = _cap_cents(policy.get("leg_limit"))
     if leg2_book_cap_cents is not None and leg2_book_cap_cents > 0:
-        leg_c = leg2_book_cap_cents if leg_c is None else min(leg_c, leg2_book_cap_cents)
-    stake_c = int(round(float(stake_lim) * 100)) if stake_lim > 0 else None
-    dcap_c = int(round(float(daily_cap) * 100)) if daily_cap > 0 else None
+        leg_c = leg2_book_cap_cents if leg_c is None else min(leg_c, int(leg2_book_cap_cents))
+    stake_c = _cap_cents(policy.get("stake"))
+    dcap_c = _cap_cents(policy.get("daily_cap"))
     if stake_c is None:
         total_c = dcap_c
     elif dcap_c is None:
@@ -207,10 +306,17 @@ def caps_whole(policy: dict[str, Any], leg2_book_cap_cents: int | None = None) -
 
 
 def scenario_nets_cents(s1_cents: int, p1: float, s2_cents: int, p2: float) -> tuple[int, int] | None:
-    if s1_cents <= 0 or s2_cents <= 0 or not (math.isfinite(p1) and p1 > 1.0 and math.isfinite(p2) and p2 > 1.0):
+    s1_f = _to_fraction(s1_cents)
+    s2_f = _to_fraction(s2_cents)
+    p1_f = _to_fraction(p1)
+    p2_f = _to_fraction(p2)
+    if (
+        s1_f is None or s2_f is None or p1_f is None or p2_f is None
+        or s1_f <= 0 or s2_f <= 0 or p1_f <= 1 or p2_f <= 1
+    ):
         return None
-    n1 = _floor_cent(s1_cents * (p1 - 1.0) - s2_cents)
-    n2 = _floor_cent(s2_cents * (p2 - 1.0) - s1_cents)
+    n1 = math.floor(s1_f * (p1_f - 1) - s2_f)
+    n2 = math.floor(s2_f * (p2_f - 1) - s1_f)
     return n1, n2
 
 
@@ -222,28 +328,49 @@ def best_counterpart_whole(
 ) -> tuple[int, int | None]:
     """Exact mirror of surebet/inspector/static/execution.js calc.bestCounterpart().
 
+    Uses exact rational math (matching R17 BigInt floorDiv/ceilDiv) and handles
+    unbounded caps (math.inf) without OverflowError.
     Returns (counter_stake_euros, worst_net_cents).
     """
-    max_e = cap["leg_cap_euros"]
+    max_e: int | float = cap["leg_cap_euros"]
     if math.isfinite(cap["total_cap_cents"]):
         rem_e = whole_euros(int(cap["total_cap_cents"]) - anchor_cents)
         max_e = min(max_e, rem_e)
-    if not (max_e >= 1) or not (math.isfinite(anchor_price) and anchor_price > 1.0) \
-            or not (math.isfinite(counter_price) and counter_price > 1.0) or anchor_cents <= 0:
+    a_f = _to_fraction(anchor_cents)
+    p1_f = _to_fraction(anchor_price)
+    p2_f = _to_fraction(counter_price)
+    if (
+        not (max_e >= 1)
+        or a_f is None or a_f <= 0
+        or p1_f is None or p1_f <= 1
+        or p2_f is None or p2_f <= 1
+    ):
         return 0, None
-    max_e_int = int(max_e)
-    exact = (anchor_cents / 100.0) * anchor_price / counter_price
-    raw_cands = [math.floor(exact), math.ceil(exact), 1, max_e_int]
-    cands = list(dict.fromkeys(min(max_e_int, max(1, int(e))) for e in raw_cands))
+    max_e_int = int(max_e) if math.isfinite(max_e) else None
+    exact = (a_f * p1_f) / (100 * p2_f)
+
+    def _clamp(v: int) -> int:
+        if v <= 1:
+            return 1
+        if max_e_int is not None and v >= max_e_int:
+            return max_e_int
+        return v
+
+    raw_cands = [_clamp(math.floor(exact)), _clamp(math.ceil(exact)), 1]
+    if max_e_int is not None:
+        raw_cands.append(max_e_int)
+    cands = list(dict.fromkeys(raw_cands))
     best_e = 0
     best_w: int | None = None
+    best_dist: Fraction | None = None
     for e in cands:
-        w = min(
-            _floor_cent(anchor_cents * (anchor_price - 1.0) - e * 100),
-            _floor_cent(e * 100 * (counter_price - 1.0) - anchor_cents),
-        )
-        if best_w is None or w > best_w or (w == best_w and abs(e - exact) < abs(best_e - exact)):
-            best_e, best_w = e, w
+        nets = scenario_nets_cents(anchor_cents, anchor_price, e * 100, counter_price)
+        if nets is None:
+            continue
+        w = min(nets[0], nets[1])
+        dist = abs(Fraction(e) - exact)
+        if best_w is None or w > best_w or (w == best_w and best_dist is not None and dist < best_dist):
+            best_e, best_w, best_dist = e, w, dist
     return best_e, best_w
 
 
@@ -850,6 +977,8 @@ __all__ = [
     "order_legs_storno",
     "owner_policy_file_env",
     "owner_stake",
+    "pair_storno_risk",
+    "parse_pair_books",
     "scenario_nets_cents",
     "settlement_tiers",
     "whole_euros",

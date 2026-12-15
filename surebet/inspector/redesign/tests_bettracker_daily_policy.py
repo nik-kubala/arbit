@@ -712,6 +712,173 @@ def test_same_direction_exposure_symmetry_and_external_fixture():
             assert not b6, b6
 
 
+def test_pair_risk_controls_and_presets_in_policy_check():
+    from surebet import execution_policy as EP
+
+    fx, t0 = seeded()
+    now_ok = us(2026, 12, 15, 12)
+    stake_synot = {"legs": [LEG("stake", "home"), LEG("synottip", "away")]}
+    gen_double = {"legs": [LEG("Bet365", "home"), LEG("stake", "away")]}
+    safe_pair = {"legs": [LEG("fortuna", "home"), LEG("synottip", "away")]}
+    stake_tipos = {"legs": [LEG("stake", "home"), LEG("tipos", "away")]}
+
+    # 1. Legacy 7-key policy file: safe non-breaking default warns on Stake x SYNOTtip, never blocks
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99)
+        raw_before = Path(env["SUREBET_OWNER_STAKE_FILE"]).read_text(encoding="utf-8")
+        with patch.dict(os.environ, env):
+            blocks, warns = P.policy_check(fx.db, stake_synot, now_ok, stakes_cents=[1000, 1000])
+            assert blocks == [], blocks
+            assert any(w["field"] == "policy_pair_double_no_storno_warn" and w["pair"] == "Stake × Synottip" for w in warns), warns
+            # filter_variants keeps allowed variants and deduplicates identical row-level warnings
+            variants = [{"stakes_minor": [1200, 1200]}, {"stakes_minor": [1300, 1100]}]
+            allowed, rej, fwarns = P.filter_variants(fx.db, stake_synot, now_ok, variants, [("EUR", 2), ("EUR", 2)])
+            assert allowed == variants and rej == [], (allowed, rej)
+            pair_warns = [w for w in fwarns if w["field"] == "policy_pair_double_no_storno_warn"]
+            assert len(pair_warns) == 1, fwarns
+            # General double-no-online-storno pair also warns
+            b_gen, w_gen = P.policy_check(fx.db, gen_double, now_ok, stakes_cents=[1000, 1000])
+            assert b_gen == [] and any(w["field"] == "policy_pair_double_no_storno_warn" and w["pair"] == "Bet365 × Stake" for w in w_gen), (b_gen, w_gen)
+            # FortunaSK x Synottip has online storno on FortunaSK -> clean
+            b_safe, w_safe = P.policy_check(fx.db, safe_pair, now_ok, stakes_cents=[1000, 1000])
+            assert b_safe == [] and w_safe == [], (b_safe, w_safe)
+            # Persisted legacy file and 25 EUR default stake untouched
+            assert Path(env["SUREBET_OWNER_STAKE_FILE"]).read_text(encoding="utf-8") == raw_before
+
+    # 2. Opt-in block on double-no-online-storno pairs & per-pair overrides
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, double_no_storno_action="block")
+        with patch.dict(os.environ, env):
+            b1, w1 = P.policy_check(fx.db, stake_synot, now_ok, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_pair_double_no_storno_block" and b["pair"] == "Stake × Synottip" for b in b1), b1
+            assert w1 == [], w1
+            b2, _ = P.policy_check(fx.db, gen_double, now_ok, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_pair_double_no_storno_block" and b["pair"] == "Bet365 × Stake" for b in b2), b2
+            # filter_variants rejects all variants when pair is blocked
+            allowed, rej, _ = P.filter_variants(fx.db, stake_synot, now_ok, [{"stakes_minor": [1200, 1200]}], [("EUR", 2), ("EUR", 2)])
+            assert allowed == [] and any(b["field"] == "policy_pair_double_no_storno_block" for b in rej), (allowed, rej)
+            # Safe pair still allowed
+            assert P.policy_check(fx.db, safe_pair, now_ok, stakes_cents=[1000, 1000]) == ([], [])
+
+    # 3. Explicit blocked_pairs and pair_risk_overrides
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(
+            tmp,
+            daily_limit=99,
+            double_no_storno_action="block",
+            blocked_pairs=["Stake x Tipos"],
+            pair_risk_overrides={"Stake × Synottip": "allow"},
+        )
+        with patch.dict(os.environ, env):
+            assert P.policy_check(fx.db, stake_synot, now_ok, stakes_cents=[1000, 1000]) == ([], [])
+            bt, wt = P.policy_check(fx.db, stake_tipos, now_ok, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_pair_blocked" and b["pair"] == "Stake × Tipos" for b in bt), bt
+            assert wt == [], wt
+
+    # 4. Named presets: conservative (4/d, 15m, block Stake x Synottip) vs balanced (8/d, 45m, warn)
+    with tempfile.TemporaryDirectory() as tmp:
+        cons = EP.apply_preset("conservative")
+        path = Path(tmp) / "stake_cons.json"
+        path.write_text(json.dumps({"total_stake": 25, "execution": cons}), encoding="utf-8")
+        with patch.dict(os.environ, {"SUREBET_OWNER_STAKE_FILE": str(path)}):
+            b_c, _ = P.policy_check(fx.db, stake_synot, now_ok, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_pair_double_no_storno_block" for b in b_c), b_c
+            # Spacing 15m enforced: t0 is 09:00, checking at 09:10 -> spacing block
+            b_sp, _ = P.policy_check(fx.db, safe_pair, t0 + 10 * 60 * 1_000_000, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_spacing" and b["required"] == 15 for b in b_sp), b_sp
+            assert P.daily_summary(fx.db, {}, now_ok)["policy"]["stake"] == 25
+
+        bal = EP.apply_preset("balanced")
+        path2 = Path(tmp) / "stake_bal.json"
+        path2.write_text(json.dumps({"total_stake": 25, "execution": bal}), encoding="utf-8")
+        with patch.dict(os.environ, {"SUREBET_OWNER_STAKE_FILE": str(path2)}):
+            # Balanced allows Stake x Synottip with warning (non-blocking) after spacing elapsed
+            b_b, w_b = P.policy_check(fx.db, stake_synot, now_ok, stakes_cents=[1000, 1000])
+            assert b_b == [], b_b
+            assert any(w["field"] == "policy_pair_double_no_storno_warn" for w in w_b), w_b
+            # Spacing 45m enforced: t0 is 09:00, checking at 09:30 -> spacing block
+            b_sp2, _ = P.policy_check(fx.db, safe_pair, t0 + 30 * 60 * 1_000_000, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_spacing" and b["required"] == 45 for b in b_sp2), b_sp2
+            out_bal = P.daily_summary(fx.db, {}, now_ok)
+            assert out_bal["policy"]["daily_limit"] == 8 and out_bal["policy"]["spacing"] == 45 and out_bal["policy"]["stake"] == 25
+
+
+def test_latency_cutoffs_in_policy_check_and_legacy_inactive():
+    fx, _t0 = seeded()
+    now_us = us(2026, 12, 15, 12)
+    now_s = now_us / 1_000_000.0
+
+    def leg_at(book, outcome, age_s):
+        return {**LEG(book, outcome), "confirmed_at": now_s - age_s, "updated": now_s - age_s}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99)
+        with patch.dict(os.environ, env):
+            # Fresh quotes (<= 10s): no warnings
+            row_fresh = {"legs": [leg_at("fortuna", "home", 4.0), leg_at("nike", "away", 10.0)]}
+            b0, w0 = P.policy_check(fx.db, row_fresh, now_us, stakes_cents=[1000, 1000])
+            assert b0 == [] and w0 == [], (b0, w0)
+
+            # > 10s triggers soft warning (non-blocking)
+            row_soft = {"legs": [leg_at("fortuna", "home", 3.0), leg_at("nike", "away", 12.5)]}
+            b1, w1 = P.policy_check(fx.db, row_soft, now_us, stakes_cents=[1000, 1000])
+            assert b1 == [], b1
+            assert len(w1) == 1 and w1[0]["field"] == "policy_latency_soft_warn", w1
+            assert w1[0]["threshold_sec"] == 10.0 and abs(w1[0]["age_sec"] - 12.5) < 0.05
+
+            # > 15s triggers single hard warning (non-blocking), including via proof ages dict
+            row_plain = {"legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
+            proof_ages = {"legs": [{"ordinal": 0, "confirmed_at": now_s - 2.0}, {"ordinal": 1, "confirmed_at": now_s - 16.5}]}
+            b2, w2 = P.policy_check(fx.db, row_plain, now_us, stakes_cents=[1000, 1000], ages=proof_ages)
+            assert b2 == [], b2
+            assert len(w2) == 1 and w2[0]["field"] == "policy_latency_hard_warn", w2
+            assert w2[0]["threshold_sec"] == 15.0 and abs(w2[0]["age_sec"] - 16.5) < 0.05
+
+            # Already-accepted leg age is ignored during continuation
+            row_cont = {"accepted": [0], "legs": [leg_at("fortuna", "home", 25.0), leg_at("nike", "away", 3.0)]}
+            b3, w3 = P.policy_check(fx.db, row_cont, now_us, stakes_cents=[1000, 1000])
+            assert b3 == [] and w3 == [], (b3, w3)
+
+            # Explicit reaction_latency_sec parameter works too
+            b4, w4 = P.policy_check(fx.db, row_plain, now_us, stakes_cents=[1000, 1000], reaction_latency_sec=11.0)
+            assert b4 == [] and w4[0]["field"] == "policy_latency_soft_warn", (b4, w4)
+
+    # Custom latency thresholds (and disabling via 0)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, latency_warn_soft_sec=6.0, latency_warn_hard_sec=12.0)
+        with patch.dict(os.environ, env):
+            row_7 = {"legs": [leg_at("fortuna", "home", 7.0), leg_at("nike", "away", 2.0)]}
+            _, w7 = P.policy_check(fx.db, row_7, now_us, stakes_cents=[1000, 1000])
+            assert w7[0]["field"] == "policy_latency_soft_warn" and w7[0]["threshold_sec"] == 6.0
+            row_13 = {"legs": [leg_at("fortuna", "home", 13.0), leg_at("nike", "away", 2.0)]}
+            _, w13 = P.policy_check(fx.db, row_13, now_us, stakes_cents=[1000, 1000])
+            assert w13[0]["field"] == "policy_latency_hard_warn" and w13[0]["threshold_sec"] == 12.0
+
+    # Legacy mode without SUREBET_OWNER_STAKE_FILE never warns or blocks even on Stake x Synottip + 20s age
+    env_clean = {k: v for k, v in os.environ.items() if k != "SUREBET_OWNER_STAKE_FILE"}
+    with patch.dict(os.environ, env_clean, clear=True):
+        row_risky = {"legs": [leg_at("stake", "home", 20.0), leg_at("synottip", "away", 20.0)]}
+        assert P.policy_check(fx.db, row_risky, now_us, stakes_cents=[1000, 1000]) == ([], [])
+
+
+def test_daily_summary_backwards_compatible_defaults():
+    fx, t0 = seeded(expected=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp)
+        path = Path(env["SUREBET_OWNER_STAKE_FILE"])
+        before = path.read_text(encoding="utf-8")
+        with patch.dict(os.environ, env):
+            out = P.daily_summary(fx.db, {}, t0 + 10**7)
+        pol = out["policy"]
+        assert pol["stake"] == 25
+        assert pol["double_no_storno_action"] == "warn"
+        assert pol["blocked_pairs"] == []
+        assert pol["pair_risk_overrides"] == {}
+        assert pol["latency_warn_soft_sec"] == 10.0
+        assert pol["latency_warn_hard_sec"] == 15.0
+        assert path.read_text(encoding="utf-8") == before
+
+
 def run():
     test_daily_summary()
     test_leg_and_total_eur()
@@ -726,6 +893,9 @@ def run():
     test_risk_without_stakes_enforces_eur_and_daily_cap()
     test_concurrent_inflight_holds_enforce_daily_limits()
     test_same_direction_exposure_symmetry_and_external_fixture()
+    test_pair_risk_controls_and_presets_in_policy_check()
+    test_latency_cutoffs_in_policy_check_and_legacy_inactive()
+    test_daily_summary_backwards_compatible_defaults()
     print("bettracker daily/policy: OK")
 
 

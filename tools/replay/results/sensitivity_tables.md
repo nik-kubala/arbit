@@ -4,9 +4,10 @@
 
 ## Simulation Setup & Calibration
 
+- **Mode:** `synthetic` (anonymized=`True`, sample size `n=1393`, low-sample warning=`False`)
 - **Horizon:** `30` days × `5` deterministic seeds (`base_seed=20261215`, seeds `[20261215, 20262224, 20263233, 20264242, 20265251]`)
 - **R16 Baseline Policy (validated via `surebet.execution_policy.validate`):** `stake=25 €`, `leg_limit=15 €`, `daily_limit=4` tickets/day, `hours=08:00–22:00` Europe/Bratislava, `spacing=0 min`, `two_only=True`, `reaction_latency=5 s`, `leg2_reject_rate=15%`, `cap_regime=tipos_drop`
-- **Calibrated Stream Check (seed 0 via real `arb_analytics.analytics()`):** `n=1421` detected prematch episodes, mean nominal ROI `2.29%` (median `1.82%`), top pair `FortunaSK × Tipos` (`312` episodes, avg ROI `2.34%`)
+- **Calibrated Stream Check (seed 0 via real `arb_analytics.analytics()`):** `n=1421` prematch episodes, mean nominal ROI `2.29%` (median `1.82%`), top pair `FortunaSK × Tipos` (`312` episodes, avg ROI `2.34%`)
 - **Baseline Pipeline Diagnostics (per 30-day run):** detected `1393.2`, reval fresh-enough `389.0`, reval network `1004.2`, reval invalidated `170.0`, ROI≥10% `26.4`, ROI≥20% review `5.4`, dup-book alt resolved `56.4/56.4`, policy/alloc blocked `1142.6`
 - **Baseline Policy Blocks by Reason (mean/run):** `{"alloc_below_threshold": 18.4, "policy_daily_limit": 933.0, "policy_hours": 269.2, "policy_two_only": 161.8, "same_direction_opposite": 3.4}`
 - **Active-hours 24h note:** surebet.execution_policy.validate() enforces start != end; therefore the widest valid R16 active-hours policy is 00:00-23:59 Europe/Bratislava (1439/1440 min).
@@ -15,8 +16,9 @@
 
 ## 1. Reaction / Execution Latency Sweep
 
-- **R16 Default (`daily_limit=4`) Break-Even Latency (expected net ROI = 0%):** `19.0 s`
+- **R16 Default (`daily_limit=4`) Break-Even Latency (expected net ROI = 0%):** `19.00 s`
 - **Unconstrained Throughput (`daily_limit=100`) Break-Even Latency (expected net ROI = 0%):** `18.74 s`
+- **Operational Cutoffs:** target `<= 5s`, soft warn `>= 10s`, hard warn `>= 15s`.
 
 ### 1a. R16 Default Policy (`daily_limit=4`, `25 €/15 €`, `08:00–22:00`)
 
@@ -32,6 +34,7 @@
 | `10` | 33.2 | 35.6 | 2.95 | 4.53 | 1.34 | 0.455 | +28.33 ± 19.65 | +8.40 | 8.52 / 14.90 | 50.3 | 82.1 | 0.0 | 8.98 |
 | `12` | 30.4 | 32.3 | 2.96 | 1.66 | 1.08 | 0.366 | +10.06 ± 12.91 | +6.59 | 13.31 / 31.19 | 54.9 | 79.5 | 0.5 | 11.28 |
 | `14` | 29.4 | 28.8 | 3.10 | 0.08 | 0.94 | 0.302 | +0.50 ± 26.00 | +5.54 | 19.96 / 39.04 | 57.6 | 80.5 | 0.0 | 11.24 |
+| `15` | 27.4 | 25.7 | 3.04 | -0.43 | 0.48 | 0.159 | -2.47 ± 20.38 | +2.78 | 24.21 / 39.04 | 61.5 | 79.5 | 0.9 | 12.64 |
 | `16` | 29.0 | 26.8 | 2.97 | 1.23 | 0.67 | 0.224 | +7.34 ± 16.14 | +3.97 | 17.91 / 26.38 | 58.7 | 78.6 | 0.5 | 12.54 |
 | `20` | 21.4 | 18.6 | 2.90 | 2.11 | -0.22 | -0.077 | +10.48 ± 20.19 | -1.11 | 15.64 / 24.13 | 69.9 | 78.2 | 0.0 | 15.21 |
 | `25` | 20.4 | 16.5 | 3.09 | -0.55 | -0.40 | -0.128 | -2.79 ± 17.92 | -2.02 | 22.39 / 32.25 | 72.0 | 76.7 | 0.0 | 16.76 |
@@ -50,6 +53,7 @@
 | `10` | 229.6 | 36.6 | 2.87 | 1.91 | 1.40 | 0.489 | +81.51 ± 25.60 | +59.80 | 30.22 / 51.12 | 48.4 | 81.4 | 0.7 | 8.99 |
 | `12` | 210.2 | 33.2 | 2.89 | 2.02 | 0.99 | 0.344 | +80.60 ± 26.41 | +39.72 | 32.50 / 43.19 | 52.2 | 78.2 | 0.9 | 11.37 |
 | `14` | 194.0 | 30.9 | 2.84 | 0.54 | 0.82 | 0.288 | +20.40 ± 67.82 | +31.00 | 45.99 / 107.74 | 54.2 | 77.2 | 0.6 | 12.33 |
+| `15` | 179.2 | 28.4 | 2.88 | 1.22 | 0.84 | 0.291 | +42.51 ± 60.98 | +29.28 | 46.74 / 90.12 | 57.0 | 79.8 | 0.4 | 11.55 |
 | `16` | 168.4 | 26.6 | 2.88 | 0.57 | 0.48 | 0.166 | +19.20 ± 26.39 | +16.24 | 53.02 / 72.16 | 59.3 | 77.0 | 0.7 | 13.62 |
 | `20` | 126.8 | 20.2 | 2.94 | 0.26 | -0.22 | -0.074 | +7.10 ± 45.79 | -6.07 | 57.71 / 74.28 | 67.6 | 76.0 | 0.5 | 16.26 |
 | `25` | 95.8 | 15.2 | 2.96 | -0.66 | -1.22 | -0.410 | -15.50 ± 87.61 | -28.76 | 79.16 / 172.55 | 74.5 | 74.3 | 0.5 | 19.14 |
@@ -130,55 +134,55 @@
 
 ### 5a. R16 Baseline (`daily_limit=4`, `tipos_drop` cap regime)
 
-| Rank | Bookmaker Pair | Detected / Run | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |
-|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | FortunaSK x NikeSK | 203.6 | 8.2 | 51.2 | 3.07 | 2.38 | 3.09 | 0.775 | +4.12 | +5.35 | 35.9 | 4.69 |
-| 2 | FortunaSK x Tipos | 314.8 | 10.6 | 52.0 | 2.72 | 2.09 | 1.18 | 0.771 | +3.17 | +1.79 | 32.9 | 2.53 |
-| 3 | FortunaSK x Synottip | 134.4 | 4.2 | 46.7 | 2.89 | 2.10 | 0.91 | 0.726 | +1.92 | +0.83 | 38.2 | 5.88 |
-| 4 | FortunaSK x TipsportSK | 65.6 | 3.6 | 58.1 | 2.74 | 2.28 | -1.73 | 0.833 | +1.64 | -1.24 | 35.7 | 3.57 |
-| 5 | FortunaSK x MonacoBetSK | 45.8 | 2.6 | 65.0 | 2.73 | 1.66 | -3.46 | 0.610 | +0.96 | -2.00 | 23.5 | 11.76 |
-| 6 | NikeSK x Synottip | 55.0 | 2.6 | 50.0 | 2.79 | 1.59 | 3.23 | 0.570 | +0.89 | +1.80 | 38.1 | 9.52 |
-| 7 | NikeSK x Tipos | 143.6 | 2.4 | 44.4 | 3.08 | 2.56 | 1.72 | 0.832 | +0.81 | +0.54 | 40.0 | 10.00 |
-| 8 | FortunaSK x Stake | 44.0 | 1.8 | 50.0 | 2.48 | 1.72 | 1.88 | 0.694 | +0.69 | +0.76 | 30.8 | 7.69 |
-| 9 | Synottip x Tipos | 98.8 | 2.6 | 48.1 | 2.74 | 0.98 | 4.43 | 0.359 | +0.38 | +1.73 | 31.6 | 10.53 |
-| 10 | Tipos x TipsportSK | 37.0 | 0.6 | 42.9 | 2.51 | 3.10 | 3.29 | 1.232 | +0.19 | +0.20 | 50.0 | 0.00 |
-| 11 | NikeSK x TipsportSK | 12.2 | 0.4 | 33.3 | 2.12 | 1.60 | 1.88 | 0.755 | +0.16 | +0.19 | 50.0 | 0.00 |
-| 12 | Stake x Tipos | 26.0 | 0.6 | 33.3 | 2.16 | 0.79 | -8.25 | 0.364 | +0.10 | -1.01 | 50.0 | 33.33 |
-| 13 | MonacoBetSK x Synottip | 0.8 | 0.2 | 100.0 | 1.09 | 0.80 | 0.80 | 0.731 | +0.04 | +0.04 | 0.0 | 0.00 |
-| 14 | MonacoBetSK x NikeSK | 0.6 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 15 | MonacoBetSK x Stake | 0.4 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 16 | MonacoBetSK x TipsportSK | 0.6 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 17 | NikeSK x Stake | 2.4 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 18 | Stake x TipsportSK | 0.2 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 19 | Synottip x TipsportSK | 1.2 | 0.0 | 0.0 | 1.67 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 20 | Stake x Synottip | 12.8 | 0.2 | 50.0 | 2.01 | -2.70 | -36.30 | -1.343 | -0.15 | -1.96 | 50.0 | 50.00 |
-| 21 | MonacoBetSK x Tipos | 1.4 | 0.0 | 0.0 | 2.75 | -12.00 | 29.00 | -4.361 | -0.36 | +0.87 | 100.0 | 100.00 |
+| Rank | Bookmaker Pair | Risk Flag | n (Det) | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |
+|---:|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | FortunaSK x NikeSK | online storno | 203.6 | 8.2 | 51.2 | 3.07 | 2.38 | 3.09 | 0.775 | +4.12 | +5.35 | 35.9 | 4.69 |
+| 2 | FortunaSK x Tipos | online storno | 314.8 | 10.6 | 52.0 | 2.72 | 2.09 | 1.18 | 0.771 | +3.17 | +1.79 | 32.9 | 2.53 |
+| 3 | FortunaSK x Synottip | 1 no-online-storno | 134.4 | 4.2 | 46.7 | 2.89 | 2.10 | 0.91 | 0.726 | +1.92 | +0.83 | 38.2 | 5.88 |
+| 4 | FortunaSK x TipsportSK | online storno | 65.6 | 3.6 | 58.1 | 2.74 | 2.28 | -1.73 | 0.833 | +1.64 | -1.24 | 35.7 | 3.57 |
+| 5 | FortunaSK x MonacoBetSK | online storno (low-n) | 45.8 | 2.6 | 65.0 | 2.73 | 1.66 | -3.46 | 0.610 | +0.96 | -2.00 | 23.5 | 11.76 |
+| 6 | NikeSK x Synottip | 1 no-online-storno (low-n) | 55.0 | 2.6 | 50.0 | 2.79 | 1.59 | 3.23 | 0.570 | +0.89 | +1.80 | 38.1 | 9.52 |
+| 7 | NikeSK x Tipos | online storno (low-n) | 143.6 | 2.4 | 44.4 | 3.08 | 2.56 | 1.72 | 0.832 | +0.81 | +0.54 | 40.0 | 10.00 |
+| 8 | FortunaSK x Stake | 1 no-online-storno (low-n) | 44.0 | 1.8 | 50.0 | 2.48 | 1.72 | 1.88 | 0.694 | +0.69 | +0.76 | 30.8 | 7.69 |
+| 9 | Synottip x Tipos | 1 no-online-storno (low-n) | 98.8 | 2.6 | 48.1 | 2.74 | 0.98 | 4.43 | 0.359 | +0.38 | +1.73 | 31.6 | 10.53 |
+| 10 | Tipos x TipsportSK | online storno (low-n) | 37.0 | 0.6 | 42.9 | 2.51 | 3.10 | 3.29 | 1.232 | +0.19 | +0.20 | 50.0 | 0.00 |
+| 11 | NikeSK x TipsportSK | online storno (low-n) | 12.2 | 0.4 | 33.3 | 2.12 | 1.60 | 1.88 | 0.755 | +0.16 | +0.19 | 50.0 | 0.00 |
+| 12 | Stake x Tipos | 1 no-online-storno (low-n) | 26.0 | 0.6 | 33.3 | 2.16 | 0.79 | -8.25 | 0.364 | +0.10 | -1.01 | 50.0 | 33.33 |
+| 13 | MonacoBetSK x Synottip | 1 no-online-storno (low-n) | 0.8 | 0.2 | 100.0 | 1.09 | 0.80 | 0.80 | 0.731 | +0.04 | +0.04 | 0.0 | 0.00 |
+| 14 | MonacoBetSK x NikeSK | online storno (low-n) | 0.6 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 15 | MonacoBetSK x Stake | 1 no-online-storno (low-n) | 0.4 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 16 | MonacoBetSK x TipsportSK | online storno (low-n) | 0.6 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 17 | NikeSK x Stake | 1 no-online-storno (low-n) | 2.4 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 18 | Stake x TipsportSK | 1 no-online-storno (low-n) | 0.2 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 19 | Synottip x TipsportSK | 1 no-online-storno (low-n) | 1.2 | 0.0 | 0.0 | 1.67 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 20 | Stake x Synottip | DOUBLE NO-ONLINE-STORNO (low-n) | 12.8 | 0.2 | 50.0 | 2.01 | -2.70 | -36.30 | -1.343 | -0.15 | -1.96 | 50.0 | 50.00 |
+| 21 | MonacoBetSK x Tipos | online storno (low-n) | 1.4 | 0.0 | 0.0 | 2.75 | -12.00 | 29.00 | -4.361 | -0.36 | +0.87 | 100.0 | 100.00 |
 
 ### 5b. Unconstrained Throughput (`daily_limit=100`, isolating pair execution quality & storno/cap drag)
 
-| Rank | Bookmaker Pair | Detected / Run | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |
-|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | FortunaSK x NikeSK | 203.6 | 72.2 | 53.2 | 2.80 | 1.93 | 2.28 | 0.687 | +29.75 | +35.15 | 33.9 | 5.31 |
-| 2 | FortunaSK x Synottip | 134.4 | 42.0 | 50.9 | 2.73 | 1.71 | 1.61 | 0.624 | +15.62 | +14.72 | 36.2 | 6.99 |
-| 3 | FortunaSK x Tipos | 314.8 | 62.8 | 46.7 | 3.18 | 1.82 | 1.25 | 0.571 | +13.25 | +9.11 | 41.5 | 7.26 |
-| 4 | FortunaSK x TipsportSK | 65.6 | 23.2 | 55.0 | 2.63 | 1.98 | 1.23 | 0.753 | +9.49 | +5.88 | 31.8 | 5.29 |
-| 5 | NikeSK x Synottip | 55.0 | 19.0 | 57.6 | 2.50 | 1.94 | 1.97 | 0.775 | +7.92 | +8.04 | 26.4 | 5.43 |
-| 6 | NikeSK x Tipos | 143.6 | 27.2 | 49.1 | 3.29 | 2.55 | 2.24 | 0.774 | +7.23 | +6.36 | 36.1 | 6.57 |
-| 7 | FortunaSK x Stake | 44.0 | 13.8 | 46.0 | 2.55 | 1.63 | 1.41 | 0.637 | +5.01 | +4.34 | 37.3 | 8.18 |
-| 8 | FortunaSK x MonacoBetSK | 45.8 | 13.6 | 42.8 | 2.70 | 1.51 | 1.62 | 0.561 | +4.60 | +4.94 | 44.3 | 9.84 |
-| 9 | Synottip x Tipos | 98.8 | 18.0 | 51.7 | 2.93 | 1.82 | 2.79 | 0.622 | +3.84 | +5.88 | 29.1 | 6.30 |
-| 10 | Tipos x TipsportSK | 37.0 | 8.0 | 57.1 | 3.53 | 2.44 | -0.34 | 0.690 | +2.14 | -0.30 | 23.1 | 9.62 |
-| 11 | NikeSK x TipsportSK | 12.2 | 3.4 | 42.5 | 2.57 | 1.75 | 5.06 | 0.680 | +1.37 | +3.96 | 32.0 | 12.00 |
-| 12 | Stake x Tipos | 26.0 | 6.0 | 56.6 | 3.58 | 2.02 | -0.09 | 0.565 | +1.22 | -0.05 | 26.8 | 12.20 |
-| 13 | NikeSK x Stake | 2.4 | 0.8 | 57.1 | 2.09 | 1.14 | 1.17 | 0.546 | +0.23 | +0.23 | 33.3 | 16.67 |
-| 14 | MonacoBetSK x Synottip | 0.8 | 0.4 | 100.0 | 2.16 | 2.16 | 2.27 | 1.000 | +0.16 | +0.17 | 0.0 | 0.00 |
-| 15 | MonacoBetSK x NikeSK | 0.6 | 0.2 | 50.0 | 2.98 | 2.60 | 2.96 | 0.873 | +0.13 | +0.15 | 0.0 | 0.00 |
-| 16 | Stake x Synottip | 12.8 | 2.6 | 41.9 | 1.98 | 0.15 | 5.53 | 0.076 | +0.11 | +4.02 | 38.1 | 28.57 |
-| 17 | MonacoBetSK x Tipos | 1.4 | 0.6 | 75.0 | 2.58 | 2.29 | 2.53 | 0.889 | +0.08 | +0.09 | 0.0 | 0.00 |
-| 18 | MonacoBetSK x Stake | 0.4 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 19 | Stake x TipsportSK | 0.2 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
-| 20 | Synottip x TipsportSK | 1.2 | 0.2 | 33.3 | 2.26 | -2.08 | 49.88 | -0.922 | -0.10 | +2.39 | 50.0 | 50.00 |
-| 21 | MonacoBetSK x TipsportSK | 0.6 | 0.2 | 50.0 | 1.16 | -2.07 | 1.11 | -1.791 | -0.18 | +0.10 | 50.0 | 50.00 |
+| Rank | Bookmaker Pair | Risk Flag | n (Det) | Filled / Run | Fill Rate (%) | Nominal ROI (%) | Expected Net ROI (%) | Realized ROI (%) | ROI Capture | Expected Net P/L (€) | Realized P/L (€) | Storno Trig (%) | Unhedged (%) |
+|---:|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | FortunaSK x NikeSK | online storno | 203.6 | 72.2 | 53.2 | 2.80 | 1.93 | 2.28 | 0.687 | +29.75 | +35.15 | 33.9 | 5.31 |
+| 2 | FortunaSK x Synottip | 1 no-online-storno | 134.4 | 42.0 | 50.9 | 2.73 | 1.71 | 1.61 | 0.624 | +15.62 | +14.72 | 36.2 | 6.99 |
+| 3 | FortunaSK x Tipos | online storno | 314.8 | 62.8 | 46.7 | 3.18 | 1.82 | 1.25 | 0.571 | +13.25 | +9.11 | 41.5 | 7.26 |
+| 4 | FortunaSK x TipsportSK | online storno | 65.6 | 23.2 | 55.0 | 2.63 | 1.98 | 1.23 | 0.753 | +9.49 | +5.88 | 31.8 | 5.29 |
+| 5 | NikeSK x Synottip | 1 no-online-storno | 55.0 | 19.0 | 57.6 | 2.50 | 1.94 | 1.97 | 0.775 | +7.92 | +8.04 | 26.4 | 5.43 |
+| 6 | NikeSK x Tipos | online storno | 143.6 | 27.2 | 49.1 | 3.29 | 2.55 | 2.24 | 0.774 | +7.23 | +6.36 | 36.1 | 6.57 |
+| 7 | FortunaSK x Stake | 1 no-online-storno | 44.0 | 13.8 | 46.0 | 2.55 | 1.63 | 1.41 | 0.637 | +5.01 | +4.34 | 37.3 | 8.18 |
+| 8 | FortunaSK x MonacoBetSK | online storno | 45.8 | 13.6 | 42.8 | 2.70 | 1.51 | 1.62 | 0.561 | +4.60 | +4.94 | 44.3 | 9.84 |
+| 9 | Synottip x Tipos | 1 no-online-storno | 98.8 | 18.0 | 51.7 | 2.93 | 1.82 | 2.79 | 0.622 | +3.84 | +5.88 | 29.1 | 6.30 |
+| 10 | Tipos x TipsportSK | online storno | 37.0 | 8.0 | 57.1 | 3.53 | 2.44 | -0.34 | 0.690 | +2.14 | -0.30 | 23.1 | 9.62 |
+| 11 | NikeSK x TipsportSK | online storno (low-n) | 12.2 | 3.4 | 42.5 | 2.57 | 1.75 | 5.06 | 0.680 | +1.37 | +3.96 | 32.0 | 12.00 |
+| 12 | Stake x Tipos | 1 no-online-storno | 26.0 | 6.0 | 56.6 | 3.58 | 2.02 | -0.09 | 0.565 | +1.22 | -0.05 | 26.8 | 12.20 |
+| 13 | NikeSK x Stake | 1 no-online-storno (low-n) | 2.4 | 0.8 | 57.1 | 2.09 | 1.14 | 1.17 | 0.546 | +0.23 | +0.23 | 33.3 | 16.67 |
+| 14 | MonacoBetSK x Synottip | 1 no-online-storno (low-n) | 0.8 | 0.4 | 100.0 | 2.16 | 2.16 | 2.27 | 1.000 | +0.16 | +0.17 | 0.0 | 0.00 |
+| 15 | MonacoBetSK x NikeSK | online storno (low-n) | 0.6 | 0.2 | 50.0 | 2.98 | 2.60 | 2.96 | 0.873 | +0.13 | +0.15 | 0.0 | 0.00 |
+| 16 | Stake x Synottip | DOUBLE NO-ONLINE-STORNO (low-n) | 12.8 | 2.6 | 41.9 | 1.98 | 0.15 | 5.53 | 0.076 | +0.11 | +4.02 | 38.1 | 28.57 |
+| 17 | MonacoBetSK x Tipos | online storno (low-n) | 1.4 | 0.6 | 75.0 | 2.58 | 2.29 | 2.53 | 0.889 | +0.08 | +0.09 | 0.0 | 0.00 |
+| 18 | MonacoBetSK x Stake | 1 no-online-storno (low-n) | 0.4 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 19 | Stake x TipsportSK | 1 no-online-storno (low-n) | 0.2 | 0.0 | 0.0 | 0.00 | 0.00 | 0.00 | 0.000 | +0.00 | +0.00 | 0.0 | 0.00 |
+| 20 | Synottip x TipsportSK | 1 no-online-storno (low-n) | 1.2 | 0.2 | 33.3 | 2.26 | -2.08 | 49.88 | -0.922 | -0.10 | +2.39 | 50.0 | 50.00 |
+| 21 | MonacoBetSK x TipsportSK | online storno (low-n) | 0.6 | 0.2 | 50.0 | 1.16 | -2.07 | 1.11 | -1.791 | -0.18 | +0.10 | 50.0 | 50.00 |
 
 ---
 

@@ -12,6 +12,12 @@ import json
 import os
 from .. import execution_policy
 from .arb_analytics import analytics
+from .bookmaker_scorecard import (
+    _is_explicitly_unlocked as _bt_explicitly_unlocked,
+    scorecard as bookmaker_scorecard_view,
+)
+from .market_prioritizer import prioritize_unclassified_markets
+from .shadow_report import load_shadow_report, resolve_default_report_path
 import re
 import sqlite3
 import time
@@ -130,6 +136,28 @@ def _num(q: dict, key: str, default=None, cast=int):
         return cast(q[key]) if q.get(key) not in (None, "") else default
     except ValueError:
         return default
+
+
+def _strict_pos_int(q: dict, key: str, default: int, *, low: int = 1, high: int = 10000) -> int:
+    raw = q.get(key)
+    if raw in (None, ""):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(key) from None
+    if val < low or val > high:
+        raise ValueError(key)
+    return val
+
+
+def _analytics_query(raw_query: str, allowed: frozenset[str]) -> dict[str, str]:
+    params = parse_qs(raw_query, keep_blank_values=True, max_num_fields=12)
+    if set(params) - allowed:
+        raise ValueError("parameters")
+    if any(len(values) != 1 for values in params.values()):
+        raise ValueError("parameters")
+    return {k: v[0] for k, v in params.items()}
 
 MAX_PLUGIN_POST_BYTES = 16 * 1024 * 1024
 MAX_FEEDBACK_POST_BYTES = 16 * 1024
@@ -299,10 +327,42 @@ class RouteRegistry:
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
                 routes: RouteRegistry | None = None, operator_origin: str | None = None,
                 bettracker_enabled: bool = False,
-                telemetry_store: PrefillTelemetryStore | None = None) -> ThreadingHTTPServer:
+                telemetry_store: PrefillTelemetryStore | None = None,
+                shadow_report_path: str | Path | None = None,
+                bettracker_reader: Any = None) -> ThreadingHTTPServer:
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
     browse = ArchiveBrowse()
+
+    def _history_path() -> str | None:
+        hist = getattr(arb, "history", None) if arb is not None else None
+        hp = getattr(hist, "path", None) if hist is not None else None
+        if not hp or hp == ":memory:":
+            return None
+        return str(hp)
+
+    def _bettracker_scorecard_kwargs(headers=None) -> dict[str, Any]:
+        if bettracker_reader is not None:
+            if isinstance(bettracker_reader, dict):
+                return {"bettracker_metrics": bettracker_reader}
+            if callable(bettracker_reader):
+                try:
+                    resolved = bettracker_reader(headers)
+                except Exception:
+                    return {"bettracker_db": {"status": "locked"}}
+                if resolved is None:
+                    return {"bettracker_db": {"status": "locked"}}
+                if isinstance(resolved, dict):
+                    return {"bettracker_metrics": resolved}
+                if isinstance(resolved, (str, os.PathLike, sqlite3.Connection)) or _bt_explicitly_unlocked(resolved):
+                    return {"bettracker_db": resolved}
+                return {"bettracker_db": {"status": "locked"}}
+            if isinstance(bettracker_reader, (str, os.PathLike, sqlite3.Connection)) or _bt_explicitly_unlocked(bettracker_reader):
+                return {"bettracker_db": bettracker_reader}
+            return {"bettracker_db": {"status": "locked"}}
+        if bettracker_enabled:
+            return {"bettracker_db": {"status": "locked"}}
+        return {}
     # Owner feedback: lazy append store vedľa arb_history.sqlite3 (žiadne
     # nové konfigurácie). Bez histórie/zlyhaný init → endpointy fail closed.
     _feedback_cache: dict = {}
@@ -506,7 +566,75 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/arb-analytics":
                 if not self._operator_ok():
                     return self._json(403, {"error": "operator_origin"})
-                return self._json(200, analytics(arb.history.path) if arb.history else {"available": False})
+                hp = _history_path()
+                return self._json(200, analytics(hp) if hp else {"available": False})
+            if path == "/api/analytics/scorecard":
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                try:
+                    aq = _analytics_query(url.query, frozenset({"low_sample_n"}))
+                    low_n = _strict_pos_int(aq, "low_sample_n", 20, low=1, high=10000)
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                return self._json(200, bookmaker_scorecard_view(
+                    _history_path(),
+                    low_sample_threshold=low_n,
+                    **_bettracker_scorecard_kwargs(self.headers),
+                ))
+            if path == "/api/analytics/market-prioritizer":
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                try:
+                    aq = _analytics_query(url.query, frozenset({"limit", "low_sample_n"}))
+                    limit = _strict_pos_int(aq, "limit", 50, low=1, high=200)
+                    low_n = _strict_pos_int(aq, "low_sample_n", 10, low=1, high=10000)
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                return self._json(200, prioritize_unclassified_markets(
+                    hub,
+                    arb=arb,
+                    limit=limit,
+                    low_sample_threshold=low_n,
+                ))
+            if path == "/api/execution-policy/presets":
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                try:
+                    _analytics_query(url.query, frozenset())
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                return self._json(200, execution_policy.presets_payload())
+            if path == "/api/analytics/shadow-report":
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                try:
+                    aq = _analytics_query(url.query, frozenset({"source", "low_sample_n"}))
+                    source = aq.get("source") or "auto"
+                    if source not in ("auto", "file", "snapshot"):
+                        raise ValueError("source")
+                    low_n = _strict_pos_int(aq, "low_sample_n", 20, low=1, high=10000)
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                if source == "snapshot":
+                    payload = load_shadow_report(
+                        None,
+                        snapshot_db_path=_history_path(),
+                        allow_snapshot_replay=True,
+                        low_sample_threshold=low_n,
+                    )
+                else:
+                    resolved = (
+                        Path(shadow_report_path)
+                        if shadow_report_path is not None
+                        else resolve_default_report_path()
+                    )
+                    payload = load_shadow_report(
+                        resolved,
+                        snapshot_db_path=None,
+                        allow_snapshot_replay=False,
+                        low_sample_threshold=low_n,
+                    )
+                return self._json(200, payload)
             if path == "/api/arb/leg":
                 return self._json(200, arb.leg_view(*(q.get(k, "") for k in
                     ("bookmaker", "source", "fixture", "market_id", "selection_id"))))

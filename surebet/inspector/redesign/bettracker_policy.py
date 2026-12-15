@@ -11,11 +11,16 @@ opačné nohy v rámci jednej arbitráže sú normálne a nikdy neblokujú.
 from __future__ import annotations
 
 import json
+import math
 import unicodedata
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from ...execution_policy import policy as _policy_record
+from ...execution_policy import (
+    evaluate_latency_cutoff,
+    evaluate_pair_risk,
+    policy as _policy_record,
+)
 from .bettracker_reports import TZ, boundaries, _local_date, _pin_seq, _active_events, _verdict, report, verdict_metrics
 from .bettracker_store import BetError, _BOOK_ALIASES
 
@@ -241,7 +246,52 @@ def _in_hours(now, start_hm, end_hm):
     return hm >= start_hm or hm < end_hm, hm
 
 
-def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, accepted_legs=None):
+def _finite_nonneg(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _row_latency_sec(row, now, *, ages=None, reaction_latency_sec=None, accepted_legs=None) -> float | None:
+    """Best available prospective quote age / reaction latency in seconds (remaining legs only)."""
+    if _finite_nonneg(reaction_latency_sec):
+        return float(reaction_latency_sec)
+    if not isinstance(row, dict):
+        return None
+    candidates: list[float] = []
+    for key in ("reaction_latency_sec", "age_sec", "quote_age_sec"):
+        val = row.get(key)
+        if _finite_nonneg(val):
+            candidates.append(float(val))
+    now_s = (float(now) / 1_000_000.0) if (type(now) in (int, float) and math.isfinite(now) and now > 0) else None
+    accepted = set(row.get("accepted") or ()) if isinstance(row.get("accepted"), (list, tuple, set)) else set()
+    if accepted_legs is not None:
+        accepted |= {i for i in accepted_legs if isinstance(i, int) and not isinstance(i, bool)}
+    legs = row.get("legs") if isinstance(row.get("legs"), list) else []
+    for i, leg in enumerate(legs):
+        if i in accepted or not isinstance(leg, dict):
+            continue
+        q_age = leg.get("quote_age_sec")
+        if _finite_nonneg(q_age):
+            candidates.append(float(q_age))
+        if now_s is not None:
+            for ts_key in ("confirmed_at", "quote_updated_at", "updated"):
+                ts = leg.get(ts_key)
+                if type(ts) in (int, float) and math.isfinite(ts) and ts >= 1_000_000_000:
+                    candidates.append(max(0.0, now_s - float(ts)))
+    if isinstance(ages, dict) and isinstance(ages.get("legs"), list) and now_s is not None:
+        for aleg in ages["legs"]:
+            if not isinstance(aleg, dict):
+                continue
+            if aleg.get("ordinal") in accepted:
+                continue
+            for ts_key in ("confirmed_at", "quote_updated_at", "scanner_updated"):
+                ts = aleg.get(ts_key)
+                if type(ts) in (int, float) and math.isfinite(ts) and ts >= 1_000_000_000:
+                    candidates.append(max(0.0, now_s - float(ts)))
+    return max(candidates) if candidates else None
+
+
+def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, accepted_legs=None,
+                 *, ages=None, reaction_latency_sec=None):
     """(blocks, warnings) pre prospektívnu prípravu. Fail-closed cez _load_policy.
     stakes_cents: skutočné vklady per noha v EUR centoch (rovnaké poradie ako row['legs']);
     None = neznáme skutočné vklady -> len budget strop sa skontroluje cez volajúceho (tu block
@@ -369,10 +419,22 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, 
                                required=opposing[0], remaining=aligned_old))
         elif "unknown" in my_dirs or aligned_old == "unknown":
             warnings.append(dict(field="same_direction_unknown", bookmaker=book))
+    books = [
+        leg.get("bookmaker")
+        for leg in legs
+        if isinstance(leg, dict) and isinstance(leg.get("bookmaker"), str) and leg.get("bookmaker").strip()
+    ]
+    pair_blocks, pair_warnings = evaluate_pair_risk(books, p)
+    blocks.extend(pair_blocks)
+    warnings.extend(pair_warnings)
+    age_sec = _row_latency_sec(row, now, ages=ages, reaction_latency_sec=reaction_latency_sec,
+                               accepted_legs=accepted_set)
+    warnings.extend(evaluate_latency_cutoff(age_sec, p))
     return blocks, warnings
 
 
-def filter_variants(db, row, now, variants, account_cents, exclude_op=None, policy=None):
+def filter_variants(db, row, now, variants, account_cents, exclude_op=None, policy=None,
+                    accepted_legs=None, *, ages=None, reaction_latency_sec=None):
     """Filtruje varianty alokácie podľa skutočných stakes_minor variantu (per účet -> EUR centy).
     account_cents: zoznam (currency, scale) per noha v poradí variant['stakes_minor'].
     Vracia (allowed, rejected_blocks, warnings). Legacy bez owner súboru = bez filtrácie."""
@@ -380,6 +442,7 @@ def filter_variants(db, row, now, variants, account_cents, exclude_op=None, poli
     if p is None:
         return list(variants or []), [], []
     allowed, rejected, all_warnings = [], [], []
+    seen_warnings: set[str] = set()
     for v in variants or []:
         stakes = v.get("stakes_minor") if isinstance(v, dict) else None
         cents = None
@@ -391,8 +454,14 @@ def filter_variants(db, row, now, variants, account_cents, exclude_op=None, poli
                     break
                 cents.append(_minor_to_cents(minor, scale))
         blocks, warns = policy_check(db, row, now, stakes_cents=cents,
-                                     exclude_op=exclude_op, policy=p)
-        all_warnings.extend(warns)
+                                     exclude_op=exclude_op, policy=p,
+                                     accepted_legs=accepted_legs,
+                                     ages=ages, reaction_latency_sec=reaction_latency_sec)
+        for w in warns:
+            wkey = json.dumps(w, sort_keys=True, ensure_ascii=False, default=str)
+            if wkey not in seen_warnings:
+                seen_warnings.add(wkey)
+                all_warnings.append(w)
         if blocks:
             rejected.extend(blocks)
         else:

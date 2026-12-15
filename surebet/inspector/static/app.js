@@ -188,6 +188,9 @@ const S = {
   quality: { win: 60, sort: { key: "bookmaker", dir: 1 }, data: null, model: null,
     hist: null, histErr: null, histFor: null, histAt: 0, histLoading: false, histInflight: false,
     histLegacy: false, err: null, inflight: false },
+  analytics: { tab: "scorecard", loading: false, shadowSource: "auto", data: {}, errors: {}, req: 0 },
+  policyPresets: null,
+  policyDraft: { blockedPairs: [], overrides: {}, presetId: null, initialized: false },
   pane: "nav",
 };
 const now = () => Date.now() / 1000 + S.off;
@@ -308,6 +311,7 @@ async function post(path, body) {
 
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (p[0] === "analytics") return { view: "analytics", bk: p[1] || null, src: null, fid: null };
   if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review" || p[0] === "proxy") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
@@ -328,12 +332,13 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "review" || r.view === "proxy") {
+  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "analytics" || r.view === "review" || r.view === "proxy") {
     closeStream();
     if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
     else if (r.view === "ops") renderOpsView();
     else if (r.view === "quality") renderQualityView();
+    else if (r.view === "analytics") renderAnalyticsPage(r.bk);
     else if (r.view === "review") { if (typeof window.renderReviewView === "function") window.renderReviewView(); }
     else if (r.view === "proxy") { if (typeof window.renderProxyView === "function") window.renderProxyView(); }
     else {
@@ -390,7 +395,7 @@ function bookState(b) { return b ? b.state : "waiting"; }
 function renderTabs() {
   const el = $("#tabs");
   const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["review", "Identita & Review"], ["proxy", "Proxy"]]
+  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["analytics", "Analytika"], ["review", "Identita & Review"], ["proxy", "Proxy"]]
     .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
   const btAvail = (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })();
   const btTab = btAvail ? `<a class="tab fixed" href="/operator/bettracker/" title="BetTracker – ručná evidencia (MANUAL)">BetTracker</a>` : "";
@@ -2521,6 +2526,353 @@ function renderDiag() {
     <div class="card"><h3>Udalosti prenosu</h3>${d.transport.length ? `<div class="feed-list">${d.transport.map(feRow).join("")}</div>` : '<span class="dim">žiadne</span>'}</div>`;
 }
 
+// ------------------------------------------------------------------ analytika & policy presets
+
+const POLICY_BOOKS = ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "MonacoBetSK", "Synottip", "Stake"];
+const POLICY_PRESET_FALLBACK = {
+  presets: [
+    {
+      id: "default",
+      label: "Predvolený (R16 základ)",
+      description: "Pôvodné pravidlá vlastníka R16: max. 4 tikety/deň, bez rozostupu, varovanie pri pároch bez online storna.",
+      evidence_note: "Kalibrovaná 30-dňová simulácia (nie garancia live zisku): 40,6 naplnených/30d, očak. čisté ROI +1,93 %, očak. P/L +14,58 €, max DD 28,95 €, nehedgovaná expozícia 6,67 %. Predvolený vklad 25 € sa nemení.",
+      rules: { leg_limit: 15, daily_limit: 4, daily_cap: 0, start: "08:00", end: "22:00", spacing: 0, two_only: true, double_no_storno_action: "warn", blocked_pairs: [], pair_risk_overrides: {}, latency_warn_soft_sec: 10, latency_warn_hard_sec: 15 },
+    },
+    {
+      id: "conservative",
+      label: "Konzervatívny",
+      description: "4 tikety/deň, 15 min rozostup, blokovanie párov bez online storna vrátane Stake × Synottip.",
+      evidence_note: "Kalibrovaná 30-dňová simulácia (nie garancia live zisku): d=4 + 15 min rozostup dosiahol +16,07 € očak. P/L, max DD 13,16 €; Stake × Synottip vykazoval -2,70 % očak. ROI v R16 a 28,6–50,0 % nehedgovanú expozíciu.",
+      rules: { leg_limit: 15, daily_limit: 4, daily_cap: 0, start: "08:00", end: "22:00", spacing: 15, two_only: true, double_no_storno_action: "block", blocked_pairs: ["Stake × Synottip"], pair_risk_overrides: {}, latency_warn_soft_sec: 10, latency_warn_hard_sec: 15 },
+    },
+    {
+      id: "balanced",
+      label: "Vyvážený",
+      description: "8 tiketov/deň so 45 min rozostupom proti zhlukom tiketov; varovanie pri pároch bez online storna.",
+      evidence_note: "Kalibrovaná 30-dňová simulácia (nie garancia live zisku): d=8 + 45 min rozostup dosiahol +32,78 € očak. P/L, 4,91 % nehedgovaných a max DD 21,81 €.",
+      rules: { leg_limit: 15, daily_limit: 8, daily_cap: 0, start: "08:00", end: "22:00", spacing: 45, two_only: true, double_no_storno_action: "warn", blocked_pairs: [], pair_risk_overrides: {}, latency_warn_soft_sec: 10, latency_warn_hard_sec: 15 },
+    },
+  ],
+  double_no_storno_pairs: ["Stake × Synottip"],
+};
+
+function analyticsEndpoint(tab) {
+  if (tab === "scorecard") return "/api/analytics/scorecard";
+  if (tab === "prioritizer") return "/api/analytics/market-prioritizer";
+  if (tab === "shadow") return `/api/analytics/shadow-report?source=${enc(S.analytics.shadowSource || "auto")}`;
+  return "/api/arb-analytics";
+}
+
+function mountAnalyticsTarget() {
+  const el = $("#analytics-page-body") || $("#analytics-body");
+  if (!el || typeof window.renderAnalyticsHub !== "function") return;
+  window.renderAnalyticsHub(el, S.analytics, {
+    onTab(nextTab) {
+      S.analytics.tab = nextTab;
+      if (S.route.view === "analytics") {
+        const want = `#/analytics/${nextTab}`;
+        if (location.hash !== want) history.replaceState(null, "", want);
+      }
+      if (!S.analytics.data[nextTab]) loadAnalyticsTab(nextTab);
+      else mountAnalyticsTarget();
+    },
+    onReload(tab) {
+      loadAnalyticsTab(tab, true);
+    },
+    onShadowSource(src) {
+      S.analytics.shadowSource = src;
+      loadAnalyticsTab("shadow", true);
+    },
+  });
+}
+
+async function loadAnalyticsTab(tab, force = false) {
+  const targetTab = ["scorecard", "prioritizer", "shadow", "history"].includes(tab) ? tab : "scorecard";
+  S.analytics.tab = targetTab;
+  if (!force && S.analytics.data[targetTab]) {
+    mountAnalyticsTarget();
+    return;
+  }
+  const reqId = ++S.analytics.req;
+  S.analytics.loading = true;
+  delete S.analytics.errors[targetTab];
+  mountAnalyticsTarget();
+  try {
+    const data = await api(analyticsEndpoint(targetTab));
+    if (reqId !== S.analytics.req) return;
+    S.analytics.data[targetTab] = data;
+  } catch (e) {
+    if (reqId !== S.analytics.req) return;
+    S.analytics.errors[targetTab] = e?.status === 403
+      ? "Analytika je dostupná len na autorizovanom pôvode operátora (HTTP 403)."
+      : `Analytické dáta sa nepodarilo načítať: ${e?.message || e}`;
+  } finally {
+    if (reqId === S.analytics.req) {
+      S.analytics.loading = false;
+      mountAnalyticsTarget();
+    }
+  }
+}
+
+function renderAnalyticsPage(subTab) {
+  const validTab = ["scorecard", "prioritizer", "shadow", "history"].includes(subTab) ? subTab : "scorecard";
+  S.analytics.tab = validTab;
+  if (!$("#analytics-page-body")) {
+    $("#app").innerHTML = `<div class="arb"><div class="arb-in">
+      <div class="an-page-head">
+        <div>
+          <h2>Analytika stávkoviek, trhov a simulácie</h2>
+          <p class="note">Všetky pohľady sú striktne len na čítanie (<code>mode=ro</code>, bez vedľajších efektov na <code>/api/arb</code> a bez zmeny vkladov či pravidiel).</p>
+        </div>
+        <a class="btn" href="#/arb">Pravidlá a arbitráž</a>
+      </div>
+      <div id="analytics-page-body"></div>
+    </div></div>`;
+  }
+  loadAnalyticsTab(validTab);
+}
+
+async function ensurePolicyPresets() {
+  if (S.policyPresets) return S.policyPresets;
+  try {
+    S.policyPresets = await api("/api/execution-policy/presets");
+  } catch {
+    S.policyPresets = POLICY_PRESET_FALLBACK;
+  }
+  return S.policyPresets;
+}
+
+function renderPolicyPairChips(form) {
+  const box = form.querySelector("[data-pair-chips]");
+  if (!box) return;
+  box.textContent = "";
+  const blocked = S.policyDraft.blockedPairs || [];
+  const overrides = S.policyDraft.overrides || {};
+  const stakeSynotChk = form.querySelector('input[name="_block_stake_synottip"]');
+  if (stakeSynotChk) stakeSynotChk.checked = blocked.includes("Stake × Synottip");
+
+  const items = [];
+  for (const pair of blocked) items.push({ kind: "blocked", pair, action: "block" });
+  for (const [pair, action] of Object.entries(overrides)) {
+    if (action === "block" && blocked.includes(pair)) continue;
+    items.push({ kind: "override", pair, action });
+  }
+  if (!items.length) {
+    const empty = document.createElement("span");
+    empty.className = "dim";
+    empty.textContent = "Žiadne vlastné pravidlá párov — platí globálne nastavenie vyššie.";
+    box.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const chip = document.createElement("span");
+    chip.className = `chip ${item.action === "block" ? "bad" : item.action === "warn" ? "warn" : "ok"}`;
+    const b = document.createElement("b");
+    b.textContent = item.pair;
+    const act = document.createElement("span");
+    act.textContent = item.action === "block" ? "blokovať" : item.action === "warn" ? "upozorniť" : "povoliť";
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "pol-chip-rm";
+    rm.setAttribute("aria-label", `Odstrániť pravidlo pre ${item.pair}`);
+    rm.textContent = "×";
+    rm.onclick = () => {
+      form.dataset.userEdited = "1";
+      if (item.kind === "blocked") {
+        S.policyDraft.blockedPairs = (S.policyDraft.blockedPairs || []).filter((p) => p !== item.pair);
+      } else {
+        delete S.policyDraft.overrides[item.pair];
+      }
+      renderPolicyPairChips(form);
+    };
+    chip.append(b, act, rm);
+    box.appendChild(chip);
+  }
+}
+
+function applyPolicyDraftToForm(form, rules, presetMeta) {
+  form.dataset.userEdited = "1";
+  const setVal = (name, val) => {
+    const el = form.querySelector(`[name="${name}"]`);
+    if (!el) return;
+    if (el.type === "checkbox") el.checked = Boolean(val);
+    else el.value = val == null ? "" : String(val);
+  };
+  for (const k of ["leg_limit", "daily_cap", "daily_limit", "spacing", "start", "end", "two_only",
+    "double_no_storno_action", "latency_warn_soft_sec", "latency_warn_hard_sec"]) {
+    if (rules[k] !== undefined) setVal(k, rules[k]);
+  }
+  S.policyDraft.blockedPairs = Array.isArray(rules.blocked_pairs) ? [...rules.blocked_pairs] : [];
+  S.policyDraft.overrides = rules.pair_risk_overrides && typeof rules.pair_risk_overrides === "object"
+    ? { ...rules.pair_risk_overrides } : {};
+  S.policyDraft.presetId = presetMeta ? presetMeta.id : null;
+  renderPolicyPairChips(form);
+  form.querySelectorAll("[data-preset-id]").forEach((btn) => {
+    btn.classList.toggle("on", Boolean(presetMeta && btn.dataset.presetId === presetMeta.id));
+  });
+  const note = form.querySelector("[data-preset-note]");
+  if (note) {
+    note.textContent = presetMeta
+      ? `${presetMeta.label}: ${presetMeta.description} ${presetMeta.evidence_note || ""} (Všetky polia ostávajú editovateľné; spoločný vklad 25 € sa automaticky nemení — zmeny sa uložia až kliknutím na Uložiť.)`
+      : "Predvolené limity a spoločný vklad sa automaticky nemenia. Zvoľ profil ako východisko alebo uprav ľubovoľné pole ručne.";
+  }
+}
+
+function buildRulesForm(form, exec) {
+  const presetsData = S.policyPresets || POLICY_PRESET_FALLBACK;
+  const presets = Array.isArray(presetsData.presets) ? presetsData.presets : POLICY_PRESET_FALLBACK.presets;
+  const softSec = exec.latency_warn_soft_sec ?? 10;
+  const hardSec = exec.latency_warn_hard_sec ?? 15;
+  const dblAction = exec.double_no_storno_action === "block" ? "block" : "warn";
+  S.policyDraft.blockedPairs = Array.isArray(exec.blocked_pairs) ? [...exec.blocked_pairs] : [];
+  S.policyDraft.overrides = exec.pair_risk_overrides && typeof exec.pair_risk_overrides === "object"
+    ? { ...exec.pair_risk_overrides } : {};
+  S.policyDraft.initialized = true;
+
+  const coreLabels = [
+    ["leg_limit", "Max. na nohu €", "number", 0, 0.01],
+    ["daily_cap", "Denne €", "number", 0, 0.01],
+    ["daily_limit", "Denne tiketov", "number", 1, 1],
+    ["spacing", "Odstup (min)", "number", 0, 1],
+    ["start", "Od", "time", null, null],
+    ["end", "Do", "time", null, null],
+  ];
+  const bookOpts = POLICY_BOOKS.map((bk) => `<option value="${esc(bk)}">${esc(bk)}</option>`).join("");
+
+  form.innerHTML = `
+    <div class="pol-block">
+      <div class="pol-block-head"><b>Profily pravidiel (opt-in predvoľby)</b>
+        <span class="dim">Kliknutie len predvyplní editovateľný formulár; vklad 25 € ani uložené pravidlá sa nezmenia bez uloženia.</span></div>
+      <div class="pol-presets">
+        ${presets.map((p) => `<button type="button" class="btn pol-preset-btn" data-preset-id="${esc(p.id)}">${esc(p.label)}</button>`).join("")}
+      </div>
+      <p class="note" data-preset-note>Predvolené limity a spoločný vklad sa automaticky nemenia. Zvoľ profil ako východisko alebo uprav ľubovoľné pole ručne.</p>
+    </div>
+
+    <div class="pol-block">
+      <div class="pol-block-head"><b>Základné limity R16</b></div>
+      <div class="ctl">
+        ${coreLabels.map(([k, label, type, min, step]) =>
+          `<label class="field">${label}<input required name="${k}" value="${esc(exec[k])}" type="${type}"${min !== null ? ` min="${min}"` : ""}${step !== null ? ` step="${step}"` : ""}></label>`
+        ).join("")}
+        <label class="chk"><input name="two_only" type="checkbox" ${exec.two_only ? "checked" : ""}> Iba dve nohy</label>
+      </div>
+    </div>
+
+    <div class="pol-block">
+      <div class="pol-block-head"><b>Prahové upozornenia latencie a veku kurzu</b>
+        <span class="dim">Kalibrovaná 30-dňová simulácia (nie garancia live zisku): cieľ ≤5 s, zachytenie ROI &lt;50 % nad 10 s, break-even ~19 s.</span></div>
+      <div class="ctl">
+        <label class="field">Mäkké upozornenie (s)<input required name="latency_warn_soft_sec" type="number" min="0" max="300" step="0.5" value="${esc(softSec)}"></label>
+        <label class="field">Tvrdé upozornenie (s)<input required name="latency_warn_hard_sec" type="number" min="0" max="600" step="0.5" value="${esc(hardSec)}"></label>
+        <span class="note">0 vypína príslušné upozornenie; tvrdý prah musí byť ≥ mäkkému prahu.</span>
+      </div>
+    </div>
+
+    <div class="pol-block">
+      <div class="pol-block-head"><b>Kontrola rizikových párov bez online storna</b></div>
+      <div class="banner warn pol-risk-note">${I.warn}<div><b>Pár Stake × Synottip (a páry 2× bez online storna):</b> v kalibrovanej 30-dňovej simulácii (nie garancia live zisku) vykazoval zápornú očakávanú EV (-2,70 % / -0,15 € v R16) a 28,6–50,0 % nehedgovanú expozíciu. Predvolene len upozorňuje; blokovanie je voliteľné (opt-in).</div></div>
+      <div class="ctl pol-row">
+        <label class="field">Páry bez online storna na oboch stranách
+          <select class="sel pol-sel" name="double_no_storno_action">
+            <option value="warn"${dblAction === "warn" ? " selected" : ""}>Upozorniť (predvolené)</option>
+            <option value="block"${dblAction === "block" ? " selected" : ""}>Blokovať (opt-in)</option>
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" name="_block_stake_synottip"${S.policyDraft.blockedPairs.includes("Stake × Synottip") ? " checked" : ""}> Blokovať pár Stake × Synottip</label>
+      </div>
+      <div class="ctl pol-row">
+        <label class="field">Stávkovka A<select class="sel" data-pair-a>${bookOpts}</select></label>
+        <label class="field">Stávkovka B<select class="sel" data-pair-b>${bookOpts}</select></label>
+        <label class="field">Akcia páru<select class="sel" data-pair-act>
+          <option value="block">Blokovať (block)</option>
+          <option value="warn">Upozorniť (warn)</option>
+          <option value="allow">Povoliť výnimku (allow)</option>
+        </select></label>
+        <button type="button" class="btn" data-add-pair>Pridať pravidlo páru</button>
+      </div>
+      <div class="fams pol-pair-chips" data-pair-chips></div>
+    </div>
+
+    <div class="pol-actions">
+      <button type="submit" class="btn primary" data-save-rules>Uložiť aj vklad a spustiť hľadanie</button>
+    </div>`;
+
+  const selA = form.querySelector("[data-pair-a]");
+  const selB = form.querySelector("[data-pair-b]");
+  if (selA && selB) { selA.value = "Stake"; selB.value = "Synottip"; }
+  renderPolicyPairChips(form);
+
+  form.querySelectorAll("[data-preset-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const found = presets.find((p) => p.id === btn.dataset.presetId);
+      if (found && found.rules) applyPolicyDraftToForm(form, found.rules, found);
+    });
+  });
+  const quickStakeSynot = form.querySelector('input[name="_block_stake_synottip"]');
+  if (quickStakeSynot) {
+    quickStakeSynot.addEventListener("change", () => {
+      form.dataset.userEdited = "1";
+      const pair = "Stake × Synottip";
+      if (quickStakeSynot.checked) {
+        if (!S.policyDraft.blockedPairs.includes(pair)) S.policyDraft.blockedPairs.push(pair);
+        S.policyDraft.blockedPairs.sort();
+      } else {
+        S.policyDraft.blockedPairs = S.policyDraft.blockedPairs.filter((p) => p !== pair);
+      }
+      renderPolicyPairChips(form);
+    });
+  }
+  const addBtn = form.querySelector("[data-add-pair]");
+  if (addBtn) {
+    addBtn.addEventListener("click", () => {
+      form.dataset.userEdited = "1";
+      const a = form.querySelector("[data-pair-a]")?.value;
+      const b = form.querySelector("[data-pair-b]")?.value;
+      const act = form.querySelector("[data-pair-act]")?.value || "warn";
+      if (!a || !b || a === b) return;
+      const pair = window.SurebetExecution?.calc?.canonicalPair
+        ? window.SurebetExecution.calc.canonicalPair(a, b)
+        : [a, b].sort().join(" × ");
+      if (act === "block") {
+        if (!S.policyDraft.blockedPairs.includes(pair)) S.policyDraft.blockedPairs.push(pair);
+        S.policyDraft.blockedPairs.sort();
+        delete S.policyDraft.overrides[pair];
+      } else {
+        S.policyDraft.blockedPairs = S.policyDraft.blockedPairs.filter((p) => p !== pair);
+        S.policyDraft.overrides[pair] = act;
+      }
+      renderPolicyPairChips(form);
+    });
+  }
+}
+
+function collectExecutionFromForm(form) {
+  const num = (name) => {
+    const el = form.querySelector(`[name="${name}"]`);
+    return el ? el.valueAsNumber : 0;
+  };
+  const str = (name) => {
+    const el = form.querySelector(`[name="${name}"]`);
+    return el ? el.value : "";
+  };
+  const chk = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+  return {
+    leg_limit: num("leg_limit"),
+    daily_cap: num("daily_cap"),
+    daily_limit: num("daily_limit"),
+    spacing: num("spacing"),
+    start: str("start"),
+    end: str("end"),
+    two_only: chk("two_only"),
+    double_no_storno_action: str("double_no_storno_action") === "block" ? "block" : "warn",
+    blocked_pairs: [...(S.policyDraft.blockedPairs || [])],
+    pair_risk_overrides: { ...(S.policyDraft.overrides || {}) },
+    latency_warn_soft_sec: num("latency_warn_soft_sec"),
+    latency_warn_hard_sec: num("latency_warn_hard_sec"),
+  };
+}
+
 // ------------------------------------------------------------------ arbitráž
 
 // Jedna stabilná príležitosť = skupina epizód s rovnakým kľúčom. Aktívne epizódy žijú v stave
@@ -2529,11 +2881,17 @@ function renderDiag() {
 function renderArbShell() {
   $("#app").innerHTML = `<div class="arb"><div class="arb-in">
     <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
-    <details class="card" id="rules-panel" hidden><summary>Pravidlá ručného podania</summary>
-      <form class="ctl" id="plan-rules"></form>
-      <p class="note">Čas Bratislavy. Nula vypína finančný limit alebo odstup. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
+    <details class="card" id="rules-panel" hidden><summary>Pravidlá ručného podania, rizikové páry a predvoľby</summary>
+      <form class="pol-form" id="plan-rules"></form>
+      <p class="note">Čas Bratislavy. Nula vypína finančný limit, odstup alebo prah latencie. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
     </details>
-    <details class="card"><summary>Analytika príležitostí</summary><button class="btn" id="load-analytics">Načítať z histórie</button><div id="analytics-body"></div></details>
+    <details class="card" id="arb-analytics-panel"><summary>Analytika príležitostí, scorecard a simulácia</summary>
+      <div class="ctl an-arb-actions">
+        <button type="button" class="btn" id="load-analytics">Načítať analytiku (len na čítanie)</button>
+        <a class="btn" href="#/analytics">Otvoriť celú sekciu Analytika</a>
+      </div>
+      <div id="analytics-body"></div>
+    </details>
     <div class="card" id="manual-calc" hidden></div>
     <div class="card ctl" id="profile-tools">
       <label class="field">Profil Chrome<select id="profile-book">
@@ -2584,27 +2942,24 @@ function renderArbShell() {
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
   $('#load-analytics').onclick = async function () {
     this.disabled = true;
-    const body = $('#analytics-body');
-    try { renderAnalytics(body, await api('/api/arb-analytics')); }
-    catch { body.textContent = 'Analytika nie je dostupná.'; }
+    try { await loadAnalyticsTab('history', true); }
     finally { this.disabled = false; }
   };
   $('#plan-rules').onsubmit = async function (event) {
     event.preventDefault();
-    const execution = Object.fromEntries([...this.querySelectorAll('input')].map(e =>
-      [e.name, e.type === 'checkbox' ? e.checked : e.type === 'number' ? e.valueAsNumber : e.value]));
+    const execution = collectExecutionFromForm(this);
     const stake = Number($('#arbstake').value);
     if (!(stake >= 1)) return $('#arbstake').focus();
-    const btn = this.querySelector('button');
-    btn.disabled = true;
+    const btn = this.querySelector('[data-save-rules]') || this.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
     try {
       const r = await post('/api/arb/start', {min_profit:$('#arbmin').value, stake, execution});
       if (!r.data?.ok) throw Error(r.data?.error || r.data?.message || 'Chyba uloženia');
       S.arb = r.data.state;
       ++S.arbReq;
-      S.arbNotice = 'Pravidlá uložené. Hľadanie beží s novým vkladom.'; S.arbMsg = '';
+      S.arbNotice = 'Pravidlá uložené. Hľadanie beží s aktuálnym vkladom.'; S.arbMsg = '';
     } catch (e) { S.arbMsg = e.message; S.arbNotice = ''; }
-    finally { btn.disabled = false; renderArbBody(); }
+    finally { if (btn) btn.disabled = false; renderArbBody(); }
   };
   $('#arblist').addEventListener('click', event => {
     const prepBtn = event.target.closest('[data-open-prep]');
@@ -2631,11 +2986,19 @@ function renderArbShell() {
       if (ok) ordered(current).forEach((l,i) => {
         if (legs[i].price !== l.price) { calc.update(i,l.price); legs[i].price = l.price; }
       });
+      const prCalc = window.SurebetExecution?.calc?.evaluatePairRisk
+        ? window.SurebetExecution.calc.evaluatePairRisk(legs, a.execution)
+        : { blocks: [], warnings: [] };
+      const legAges = current ? (current.legs || []).map((l, idx) => {
+        const ts = legQuoteTs(l, null, allocLegFor(oppAllocation(current), l));
+        return ts != null ? Math.max(0, n - ts) : null;
+      }).filter((x) => x != null) : [];
+      if (typeof calc.setAge === 'function') calc.setAge(legAges.length ? Math.max(...legAges) : null);
       calc.allow(ok && a.running && actionLive(current,n) && !current.identity_provisional && current.identity_verified &&
         current.legs.every(l => Number.isFinite(l.native_start) && l.native_start > n) &&
         current.revalidation?.status === 'confirmed' && current.allocation?.valid &&
         current.identity_valid_until > n && current.settlement === 'verified' && current.allocation?.guarantee_safe &&
-        !legs.some(l => l.bookmaker === 'Stake') && Assisted.hours(a.execution,n));
+        !prCalc.blocks.length && !legs.some(l => l.bookmaker === 'Stake') && Assisted.hours(a.execution,n));
     };
     panel.refresh(S.arb,now()); panel.scrollIntoView({block:'center'});
   });
@@ -2821,10 +3184,16 @@ function renderArbBody() {
   if (!a || !el) return;
   const form = $('#plan-rules');
   if (form && a.execution && !form.childElementCount) {
-    const labels = {leg_limit:'Max. na nohu €',daily_cap:'Denne €',daily_limit:'Denne tiketov',spacing:'Odstup (min)',start:'Od',end:'Do'};
-    form.innerHTML = Object.entries(labels).map(([k,label]) => `<label class="field">${label}<input required name="${k}" value="${esc(a.execution[k])}" type="${['start','end'].includes(k)?'time':'number'}" min="${k==='daily_limit'?1:0}" step="${['daily_cap','leg_limit'].includes(k)?0.01:1}"></label>`).join('') +
-      `<label><input name="two_only" type="checkbox" ${a.execution.two_only?'checked':''}> Iba dve nohy</label><button class="btn primary">Uložiť aj vklad a spustiť hľadanie</button>`;
+    buildRulesForm(form, a.execution);
     $('#rules-panel').hidden = false;
+    if (!S.policyPresets) {
+      ensurePolicyPresets().then(() => {
+        if (form.isConnected && S.arb?.execution && !form.dataset.userEdited) {
+          buildRulesForm(form, S.arb.execution);
+        }
+      });
+    }
+    form.addEventListener("input", () => { form.dataset.userEdited = "1"; }, { once: true });
   }
   const el2 = a.eligibility || { ok: false, families: {}, excluded: [], reason: "" };
   const fams = Object.entries(el2.families || {});
@@ -3346,6 +3715,20 @@ function oppCard(o, a, n, opened) {
       <td class="mono">${age}</td><td>${legAction}</td></tr>`;
   }).join("");
   const prelimFoot = prelim ? `<div class="note" style="padding:0 14px 6px">* ${manual ? "Kurzy preverené. Over zápas, pravidlá a výšku vkladu. Bez garancie." : estimated ? "Odhadnutý vklad – vypočítaný z čerstvých (repriced) kurzov pri presnej zhode nôh, nepotvrdený revalidáciou. Bez garancie." : "Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie."}</div>` : "";
+  const pairRisk = !isLive && a.execution && window.SurebetExecution?.calc?.evaluatePairRisk
+    ? window.SurebetExecution.calc.evaluatePairRisk(o.legs || [], a.execution)
+    : { blocks: [], warnings: [] };
+  const legAgesSec = !isLive ? (o.legs || []).map((l, i) => {
+    const ts = legQuoteTs(l, rvLegFor(l, i), allocLegFor(alloc, l));
+    return ts != null ? Math.max(0, n - ts) : null;
+  }).filter((v) => v != null) : [];
+  const maxLegAgeSec = legAgesSec.length ? Math.max(...legAgesSec) : null;
+  const latEval = !isLive && a.execution && window.SurebetExecution?.calc?.evaluateLatencyCutoff
+    ? window.SurebetExecution.calc.evaluateLatencyCutoff(maxLegAgeSec, a.execution)
+    : { level: "ok", warning: null };
+  const policySignalsHtml = (pairRisk.blocks.length || pairRisk.warnings.length || latEval.warning)
+    ? `<div class="pol-opp-alerts">${pairRisk.blocks.map((b) => `<div class="banner bad">${I.warn}<div><b>Blokované pravidlom:</b> ${esc(b.message)}</div></div>`).join("")}${pairRisk.warnings.map((w) => `<div class="banner warn">${I.warn}<div>${esc(w.message)}</div></div>`).join("")}${latEval.warning ? `<div class="banner ${latEval.level === "hard_warn" ? "bad" : "warn"}">${I.warn}<div>${esc(latEval.warning.message)}</div></div>` : ""}</div>`
+    : "";
   const proofUntil = manual ? o.manual_review_until : actionable ? Math.min(Number(o.identity_valid_until), actionUntil) : (verified ? Number(o.identity_valid_until) : null);
   return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${proofUntil !== null && Number.isFinite(proofUntil) ? `data-proof-until="${Number(proofUntil)}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
       <div class="opp-h"><span class="pct">${fmtN2(displayProfit)} %</span>
@@ -3353,6 +3736,8 @@ function oppCard(o, a, n, opened) {
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b>${o.live ? ' · <span class="dim">LIVE – manuálne overenie sa neponúka</span>' : ""}</div></div>
         ${manual ? '<span class="tag warn">Kurzy preverené · iba ručná kontrola</span>' : rvTag}
         ${settBanner}
+        ${pairRisk.blocks.length ? '<span class="tag bad">pár blokovaný pravidlom</span>' : pairRisk.warnings.length ? '<span class="tag warn">rizikový pár · bez online storna</span>' : ""}
+        ${latEval.level === "hard_warn" ? `<span class="tag bad">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : latEval.level === "soft_warn" ? `<span class="tag warn">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : ""}
         ${stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
         ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
         ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
@@ -3361,6 +3746,7 @@ function oppCard(o, a, n, opened) {
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
       ${typeof PrepPanel !== "undefined" ? PrepPanel.renderFeasibilityStrip(o, a, n) + PrepPanel.renderActionableWindow(o, a, n) : ""}
       ${allocSummary}
+      ${policySignalsHtml}
       ${!isLive && o.state === 'active' && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== 'incompatible' ? `<div class="note">${Assisted.ordered(o.legs).map(l => `<b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b> ${esc(l.storno)}`).join('<br>')}
         ${Assisted.hours(a.execution,n) ? '' : '<br>Mimo hodín podávania — nepodávať.'}
         ${showStakes && o.legs.length === 2 && o.legs[0].bookmaker !== o.legs[1].bookmaker ? `<button class="btn" data-calc="${esc(o.key)}">Prepočítať celé eurá</button>` : ''}</div>` : ''}

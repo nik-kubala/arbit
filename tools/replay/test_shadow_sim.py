@@ -15,7 +15,10 @@ Verifies:
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -26,7 +29,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.replay import market_stream, r16_bridge, shadow_sim  # noqa: E402
+from surebet.inspector.arb_history import ArbHistory  # noqa: E402
+from tools.replay import market_stream, r16_bridge, shadow_sim, snapshot_replay  # noqa: E402
 
 
 class TestR16BridgeIntegration(unittest.TestCase):
@@ -97,6 +101,17 @@ class TestR16BridgeIntegration(unittest.TestCase):
         s2_eur, worst_c = r16_bridge.best_counterpart_whole(413, 2.0, 1.9, cap_default)
         self.assertEqual(s2_eur, 4)
         self.assertEqual(worst_c, -53)
+
+        # R17 exact rational parity (3 cliff vectors from execution.node-test.mjs — zero +1e-6 epsilon)
+        self.assertEqual(min(r16_bridge.scenario_nets_cents(100, 2.009999995, 100, 2.009999995)), 0)
+        self.assertEqual(min(r16_bridge.scenario_nets_cents(100, 1.999999995, 100, 2.0)), -1)
+        self.assertEqual(r16_bridge.best_counterpart_whole(100, 3.01, 2.009999995, cap_default), (2, 1))
+        # Floor (not round) on caps_whole and unlimited caps (leg_limit=0, stake=0, daily_cap=0) without OverflowError
+        self.assertEqual(r16_bridge.caps_whole({"leg_limit": 4.999, "stake": 25})["leg_cap_euros"], 4)
+        self.assertEqual(r16_bridge.caps_whole({"leg_limit": 1e-7, "stake": 25})["leg_cap_euros"], 0)
+        cap_unlim = r16_bridge.caps_whole({"leg_limit": 0, "stake": 0, "daily_cap": 0})
+        self.assertEqual(cap_unlim["leg_cap_euros"], float("inf"))
+        self.assertEqual(r16_bridge.best_counterpart_whole(1000, 2.0, 2.0, cap_unlim), (10, 0))
 
         # Real allocation.allocate enforces 4.13 EUR -> 4 EUR whole-euro cap
         led = r16_bridge.SimBetTrackerLedger()
@@ -496,6 +511,352 @@ class TestShadowSimulatorDeterminismAndInvariants(unittest.TestCase):
             self.eps_14d, shadow_sim.SimConfig(spacing_min=45, daily_limit=8), exec_seed=101, profiles=self.profiles
         )
         self.assertGreater(sp45["policy_blocked_counts"].get("policy_spacing", 0), 0)
+
+
+def _create_synthetic_arb_history_snapshot(
+    db_path: Path,
+    *,
+    n_days: int = 6,
+    include_canaries: bool = False,
+    include_exclusions: bool = True,
+    episodes_per_day: int = 6,
+) -> None:
+    """Create a realistic closed ArbHistory SQLite snapshot using real production ArbHistory."""
+    meta = {
+        "profile": {"name": "Prod", "version": 1, "digest": "p1"},
+        "config_revision": 3,
+        "input": {"seq": 1, "digest": "in1", "at": 1_765_000_000.0},
+    }
+    pair_specs = [
+        ("FortunaSK", "Tipos", "totals_2.5", "soccer", ("over", "under"), (2.06, 2.08)),
+        ("FortunaSK", "NikeSK", "btts", "soccer", ("yes", "no"), (2.05, 2.09)),
+        ("FortunaSK", "Synottip", "ah_-0.5", "soccer", ("home", "away"), (2.08, 2.06)),
+        ("Stake", "Synottip", "totals_2.5", "soccer", ("over", "under"), (2.07, 2.07)),
+        ("FortunaSK", "Stake", "h2h", "tabletennis", ("home", "away"), (2.10, 2.05)),
+        ("Tipos", "Synottip", "pts_totals_160.5", "basketball", ("over", "under"), (2.06, 2.08)),
+    ]
+    base_dt = datetime(2026, 12, 10, 9, 0, tzinfo=r16_bridge.BRATISLAVA_TZ)
+    t_now = [base_dt.timestamp()]
+    hist = ArbHistory(str(db_path), clock=lambda: t_now[0])
+    try:
+        batch = []
+        ep_num = 0
+        for d in range(n_days):
+            for slot in range(episodes_per_day):
+                ep_num += 1
+                bk1, bk2, mkt, sport, (out1, out2), (p1, p2) = pair_specs[(ep_num - 1) % len(pair_specs)]
+                det_ts = (base_dt + timedelta(days=d, hours=slot * 1.75)).timestamp()
+                t_now[0] = det_ts
+                kickoff_ts = det_ts + 7200.0
+                if include_canaries and ep_num == 1:
+                    ev_id = "raw-secret-event-998877"
+                    home = "FC SecretBratislava99"
+                    away = "SK PrivateKosice88"
+                    league = "Confidential Superliga 2026"
+                    rec_key = "ver:raw-secret-key-abc123"
+                    run_id = "prod-secret-run-42"
+                    fx1, fx2 = "raw-fixture-token-xyz-1", "raw-fixture-token-xyz-2"
+                    mid1, mid2 = "raw-market-id-secret-1", "raw-market-id-secret-2"
+                    sid1, sid2 = "raw-selection-id-secret-1", "raw-selection-id-secret-2"
+                    mname, sname = "Secret Market Label", "Secret Selection Label"
+                    reason = "token=sk_live_secret_12345"
+                else:
+                    ev_id = f"ev-hist-{d}-{slot}"
+                    home = f"HomeClub_{ep_num}"
+                    away = f"AwayClub_{ep_num}"
+                    league = f"RealLeague_{d}"
+                    rec_key = f"ver:snap-{ep_num}"
+                    run_id = f"run-{d}"
+                    fx1, fx2 = f"fx-{bk1}-{ep_num}", f"fx-{bk2}-{ep_num}"
+                    mid1, mid2 = f"m-{bk1}-{ep_num}", f"m-{bk2}-{ep_num}"
+                    sid1, sid2 = f"s-{out1}-{ep_num}", f"s-{out2}-{ep_num}"
+                    mname, sname = f"Native {mkt}", f"Native {out1}"
+                    reason = "price_moved_unprofitable"
+
+                inv_sum = 1.0 / p1 + 1.0 / p2
+                profit_pct = round(((1.0 / inv_sum) - 1.0) * 100.0, 4)
+                rec = {
+                    "key": rec_key,
+                    "market": mkt,
+                    "label": mname,
+                    "state": "invalid",
+                    "profit": profit_pct,
+                    "best_profit": profit_pct,
+                    "active_since": det_ts,
+                    "first_seen": det_ts,
+                    "last_seen": det_ts + 14.0,
+                    "invalid_at": det_ts + 14.0,
+                    "end_kind": "ended",
+                    "end_cause": "price_moved_unprofitable",
+                    "reason": reason,
+                    "identity_verified": True,
+                    "identity_provisional": False,
+                    "live": False,
+                    "event": {
+                        "id": ev_id,
+                        "sport": sport,
+                        "league": league,
+                        "home": home,
+                        "away": away,
+                        "start": kickoff_ts,
+                        "live": False,
+                    },
+                    "legs": [
+                        {
+                            "bookmaker": bk1,
+                            "source": "prematch",
+                            "outcome": out1,
+                            "fixture": fx1,
+                            "market_id": mid1,
+                            "selection_id": sid1,
+                            "market_name": mname,
+                            "selection_name": sname,
+                            "price": p1,
+                            "stake": 12.0,
+                            "updated": det_ts - 4.0,
+                        },
+                        {
+                            "bookmaker": bk2,
+                            "source": "prematch",
+                            "outcome": out2,
+                            "fixture": fx2,
+                            "market_id": mid2,
+                            "selection_id": sid2,
+                            "market_name": mname,
+                            "selection_name": sname,
+                            "price": p2,
+                            "stake": 12.0,
+                            "updated": det_ts - 6.0,
+                        },
+                    ],
+                    "revalidation": {
+                        "status": "confirmed",
+                        "confirmed_profit": round(profit_pct - 0.15, 4),
+                        "attempts": 1,
+                        "completed_at": det_ts + 2.0,
+                    },
+                }
+                batch.append(("A", run_id, rec, meta))
+
+        if include_exclusions:
+            base_ts = (base_dt + timedelta(hours=1)).timestamp()
+            t_now[0] = base_ts
+            # Shadow lane B (must be excluded)
+            rec_shadow = dict(batch[0][2], key="ver:shadow-b", profit=88.0)
+            batch.append(("B", "run-shadow", rec_shadow, meta))
+            # LIVE episode (must be excluded)
+            rec_live = dict(
+                batch[0][2],
+                key="ver:live-1",
+                live=True,
+                event=dict(batch[0][2]["event"], id="ev-live-1", live=True),
+                profit=77.0,
+            )
+            batch.append(("A", "run-live", rec_live, meta))
+            # Explicitly unverified/rejected identity (must be skipped)
+            rec_rej = dict(batch[0][2], key="ver:bad-id", identity_verified=False)
+            batch.append(("A", "run-badid", rec_rej, meta))
+            # Unclassified unknown market ("Collect all, classify few" — NEVER promoted)
+            rec_unk = dict(batch[0][2], key="ver:unknown-mkt", market="exotic_unclassified_corners_99")
+            batch.append(("A", "run-unk", rec_unk, meta))
+
+        if batch:
+            hist.write(batch)
+    finally:
+        hist.close()
+
+
+class TestSnapshotReplayOffline(unittest.TestCase):
+    def test_snapshot_readonly_chmod0444_byte_identical_and_zero_wal_shm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="snap-ro-") as tmpdir:
+            snap_dir = Path(tmpdir) / "readonly_dir"
+            snap_dir.mkdir()
+            db_path = snap_dir / "arb_history.sqlite3"
+            out_dir = Path(tmpdir) / "out"
+            _create_synthetic_arb_history_snapshot(db_path, n_days=6, include_exclusions=True)
+
+            # Ensure clean closed snapshot with no sidecars before locking permissions
+            self.assertEqual(sorted(os.listdir(snap_dir)), ["arb_history.sqlite3"])
+            raw_before = db_path.read_bytes()
+            sha_before = hashlib.sha256(raw_before).hexdigest()
+
+            os.chmod(db_path, 0o444)
+            os.chmod(snap_dir, 0o555)
+            try:
+                # Direct PRAGMA query_only + mode=ro check: write attempts MUST fail closed
+                con = snapshot_replay.open_readonly_snapshot(db_path)
+                try:
+                    self.assertEqual(con.execute("PRAGMA query_only").fetchone()[0], 1)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        con.execute("CREATE TABLE should_fail (x INTEGER)")
+                    with self.assertRaises(sqlite3.OperationalError):
+                        con.execute("DELETE FROM episodes")
+                finally:
+                    con.close()
+
+                rc = shadow_sim.main(
+                    [
+                        "--snapshot-db",
+                        str(db_path),
+                        "--seed",
+                        "20261215",
+                        "--seeds",
+                        "2",
+                        "--fast",
+                        "--sweep",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                # ZERO WAL/SHM/journal sidecar creation!
+                self.assertEqual(sorted(os.listdir(snap_dir)), ["arb_history.sqlite3"])
+                raw_after = db_path.read_bytes()
+                self.assertEqual(hashlib.sha256(raw_after).hexdigest(), sha_before)
+                self.assertEqual(raw_after, raw_before)
+            finally:
+                os.chmod(snap_dir, 0o755)
+                os.chmod(db_path, 0o644)
+
+            data = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            snap_stats = data["calibration_assumptions"]["snapshot_real_arb_analytics"]
+            self.assertEqual(snap_stats["replayed_episodes_n"], 36)
+            self.assertEqual(snap_stats["excluded"]["shadow_B"], 1)
+            self.assertEqual(snap_stats["excluded"]["live"], 1)
+            self.assertEqual(snap_stats["skipped"].get("identity_or_settlement_rejected"), 1)
+            self.assertEqual(snap_stats["skipped"].get("unsupported_market"), 1)
+
+    def test_snapshot_anonymization_no_raw_sensitive_leak(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="snap-anon-") as tmpdir:
+            secret_dir = Path(tmpdir) / "secret_canary_folder_777"
+            secret_dir.mkdir()
+            db_path = secret_dir / "private_prod_dump_888.sqlite3"
+            out_dir = Path(tmpdir) / "out"
+            _create_synthetic_arb_history_snapshot(
+                db_path, n_days=3, episodes_per_day=4, include_canaries=True, include_exclusions=True
+            )
+            os.chmod(db_path, 0o444)
+            try:
+                rc = shadow_sim.main(
+                    ["--snapshot-db", str(db_path), "--seed", "777", "--seeds", "1", "--fast", "--out-dir", str(out_dir)]
+                )
+                self.assertEqual(rc, 0)
+            finally:
+                os.chmod(db_path, 0o644)
+
+            json_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+            md_text = (out_dir / "sensitivity_tables.md").read_text(encoding="utf-8")
+            canaries = [
+                "SecretBratislava99",
+                "PrivateKosice88",
+                "Confidential Superliga",
+                "raw-secret-event-998877",
+                "raw-secret-key-abc123",
+                "prod-secret-run-42",
+                "raw-fixture-token-xyz",
+                "raw-market-id-secret",
+                "raw-selection-id-secret",
+                "Secret Market Label",
+                "Secret Selection Label",
+                "sk_live_secret_12345",
+                "secret_canary_folder_777",
+                "private_prod_dump_888",
+                "exotic_unclassified_corners_99",
+            ]
+            for canary in canaries:
+                self.assertNotIn(canary, json_text, f"Raw canary leaked into JSON: {canary}")
+                self.assertNotIn(canary, md_text, f"Raw canary leaked into Markdown: {canary}")
+
+    def test_snapshot_deterministic_and_all_four_sweeps_plus_double_no_storno_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="snap-det-") as tmpdir:
+            db_path = Path(tmpdir) / "arb_history.sqlite3"
+            out1 = Path(tmpdir) / "out1"
+            out2 = Path(tmpdir) / "out2"
+            _create_synthetic_arb_history_snapshot(db_path, n_days=6, episodes_per_day=6, include_exclusions=False)
+            os.chmod(db_path, 0o444)
+            try:
+                args_base = ["--snapshot-db", str(db_path), "--seed", "424242", "--seeds", "2", "--fast", "--sweep"]
+                self.assertEqual(shadow_sim.main(args_base + ["--out-dir", str(out1)]), 0)
+                self.assertEqual(shadow_sim.main(args_base + ["--out-dir", str(out2)]), 0)
+            finally:
+                os.chmod(db_path, 0o644)
+
+            self.assertEqual((out1 / "summary.json").read_bytes(), (out2 / "summary.json").read_bytes())
+            self.assertEqual(
+                (out1 / "sensitivity_tables.md").read_bytes(), (out2 / "sensitivity_tables.md").read_bytes()
+            )
+
+            data = json.loads((out1 / "summary.json").read_text(encoding="utf-8"))
+            md = (out1 / "sensitivity_tables.md").read_text(encoding="utf-8")
+
+            # Disclaimer & sample size
+            self.assertIn("CALIBRATED OFFLINE SIMULATION", data["calibrated_simulation_disclaimer"])
+            self.assertIn("NOT A LIVE FINANCIAL GUARANTEE", data["calibrated_simulation_disclaimer"])
+            self.assertEqual(data["sample_summary"]["n"], 36)
+            self.assertEqual(data["meta"]["mode"], "snapshot")
+
+            # 1) Latency sweep includes 2s / 5s / 10s / 15s
+            lats = [r["config"]["reaction_latency_sec"] for r in data["sweeps"]["latency_r16"]["rows"]]
+            for req_lat in (2.0, 5.0, 10.0, 15.0):
+                self.assertIn(req_lat, lats)
+
+            # 2) Storno ordering sweep (storno-first vs baseline vs worst-order)
+            storno_modes = [r["config"]["leg_ordering"] for r in data["sweeps"]["storno_vs_naive_r16"]]
+            self.assertEqual(storno_modes, ["storno", "naive_outcome", "naive_worst_first"])
+
+            # 3) Daily cap & spacing sensitivity (Conservative 4/day, Balanced 8/day + 45m, daily cap)
+            policy_labels = {r["label"]: r["config"] for r in data["sweeps"]["policy_levers"]}
+            self.assertIn("baseline_25_15_d4_08_22_sp0_2leg", policy_labels)
+            self.assertEqual(policy_labels["baseline_25_15_d4_08_22_sp0_2leg"]["daily_limit"], 4)
+            self.assertIn("spacing_45m_d8", policy_labels)
+            self.assertEqual(policy_labels["spacing_45m_d8"]["daily_limit"], 8)
+            self.assertEqual(policy_labels["spacing_45m_d8"]["spacing_min"], 45)
+            self.assertIn("stake_25_leg_15_dailycap_50", policy_labels)
+
+            # 4) Pair-level realizable P/L clearly flags Stake x Synottip as double_no_online_storno
+            pairs = {p["pair"]: p for p in data["sweeps"]["pair_ranking_r16"]}
+            self.assertIn("Stake x Synottip", pairs)
+            self.assertTrue(pairs["Stake x Synottip"]["double_no_online_storno"])
+            self.assertEqual(pairs["Stake x Synottip"]["risk_flag"], "double_no_online_storno")
+            self.assertIn("DOUBLE NO-ONLINE-STORNO", md)
+            # Standard online-storno pair is NOT flagged double_no_online_storno
+            self.assertIn("FortunaSK x Tipos", pairs)
+            self.assertFalse(pairs["FortunaSK x Tipos"]["double_no_online_storno"])
+            self.assertIsNone(pairs["FortunaSK x Tipos"]["risk_flag"])
+
+    def test_snapshot_low_sample_warning_and_empty_db_handling(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="snap-low-") as tmpdir:
+            # Small snapshot (N=6 < 20) triggers low_sample_warning
+            small_db = Path(tmpdir) / "small.sqlite3"
+            _create_synthetic_arb_history_snapshot(small_db, n_days=2, episodes_per_day=3, include_exclusions=False)
+            small_rep = snapshot_replay.run_snapshot_sweeps(
+                small_db, seed=123, n_seeds=1, low_sample_threshold=20, fast=True
+            )
+            self.assertEqual(small_rep["sample_summary"]["n"], 6)
+            self.assertTrue(small_rep["sample_summary"]["low_sample_warning"])
+            self.assertIn("LOW SAMPLE WARNING", shadow_sim.render_markdown_report(small_rep))
+
+            # Empty snapshot DB (0 rows, chmod 0444) handles gracefully with zero WAL/SHM creation
+            empty_dir = Path(tmpdir) / "empty_dir"
+            empty_dir.mkdir()
+            empty_db = empty_dir / "arb_history.sqlite3"
+            h = ArbHistory(str(empty_db), clock=lambda: 1_765_000_000.0)
+            h.close()
+            os.chmod(empty_db, 0o444)
+            try:
+                out_dir = Path(tmpdir) / "out_empty"
+                rc = shadow_sim.main(
+                    ["--snapshot-db", str(empty_db), "--seed", "123", "--seeds", "1", "--fast", "--out-dir", str(out_dir)]
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(sorted(os.listdir(empty_dir)), ["arb_history.sqlite3"])
+                empty_data = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(empty_data["sample_summary"]["n"], 0)
+                self.assertTrue(empty_data["sample_summary"]["low_sample_warning"])
+                self.assertEqual(empty_data["sweeps"]["pair_ranking_r16"], [])
+                self.assertIn("SIMULATION DISCLAIMER", (out_dir / "sensitivity_tables.md").read_text(encoding="utf-8"))
+            finally:
+                os.chmod(empty_db, 0o644)
 
 
 if __name__ == "__main__":
