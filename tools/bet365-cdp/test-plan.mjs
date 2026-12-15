@@ -276,6 +276,36 @@ const file = path.join(tmp, 'denied.json');
   assert.equal(res.handled, 1);
   assert.equal(verified, 1);
 }
+// 17) Regresia (R17b Stake P0): server-fenced item.generation nesmie spracovať poller bez generácie a HTTP 409 stale_generation nesmie spustiť opakovanú verify búrku.
+{
+  let callsMissing = 0;
+  const unfenced = createVerifyPoller({
+    site: 'stake', now: () => 1000,
+    onVerify: async () => { callsMissing++; return true; },
+    api: async url => url === '/api/ingest-verify'
+      ? {ok: true, text: async () => JSON.stringify({by_site: {stake: [{request_id: 'r-fenced', generation: 5, fixture_id: '1', deadline_at: 1010}]}})}
+      : {ok: false, status: 409, text: async () => '{"error":"stale_generation"}'},
+  });
+  const r0 = await unfenced.pollOnce();
+  assert.equal(r0.handled, 0, 'poller bez generácie nesmie spustiť server-fenced lístok');
+  assert.equal(callsMissing, 0);
+
+  let calls409 = 0, t = 1000;
+  const fenced = createVerifyPoller({
+    site: 'stake', generation: 5, now: () => t,
+    onVerify: async () => { calls409++; return true; },
+    api: async url => url === '/api/ingest-verify'
+      ? {ok: true, text: async () => JSON.stringify({by_site: {stake: [{request_id: 'r-409', generation: 5, fixture_id: '1', deadline_at: 1010}]}})}
+      : {ok: false, status: 409, text: async () => '{"error":"stale_generation"}'},
+  });
+  assert.equal((await fenced.pollOnce()).handled, 1);
+  assert.equal((await fenced.pollOnce()).handled, 0, 'po 409 stale_generation sa ten istý request_id nesmie opakovať');
+  assert.equal((await fenced.pollOnce()).handled, 0);
+  assert.equal(calls409, 1, 'žiadna 30x verify búrka po 409');
+  // Po expirácii deadline sa rejected mapa uvoľní
+  t = 1015;
+  assert.equal((await fenced.pollOnce()).handled, 0);
+}
 
 fs.rmSync(tmp, {recursive: true, force: true});
 console.log('test-plan.mjs: OK');

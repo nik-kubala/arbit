@@ -204,8 +204,11 @@ export function createVerifyPoller({
   now = () => Date.now() / 1000,
 }) {
   const active = new Set();
+  const rejected = new Map();
   async function pollOnce() {
     if (isOff()) return {polled: false, handled: 0};
+    const tNow = now();
+    for (const [k, exp] of rejected) if (tNow > exp) rejected.delete(k);
     const res = await api('/api/ingest-verify', {method: 'GET'});
     if (!res || !res.ok) return {polled: false, handled: 0};
     let body = null;
@@ -216,9 +219,9 @@ export function createVerifyPoller({
     let handled = 0;
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
-      if (generation !== undefined && item.generation !== generation) continue;
+      if ((generation !== undefined || item.generation !== undefined) && item.generation !== generation) continue;
       const rid = String(item.request_id || '');
-      if (!rid || active.has(rid)) continue;
+      if (!rid || active.has(rid) || rejected.has(rid)) continue;
       if (Number.isFinite(item.deadline_at) && now() > Number(item.deadline_at)) continue;
       if (isOff()) break;
       active.add(rid);
@@ -232,11 +235,15 @@ export function createVerifyPoller({
         active.delete(rid);
       }
       try {
-        await api('/api/ingest-verify-result', {
+        const ack = await api('/api/ingest-verify-result', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({request_id: rid, ok, ...(generation === undefined ? {} : {generation}), ...(err ? {error: err} : {})}),
         });
+        if (ack && ack.status === 409) {
+          if (rejected.size >= 512) rejected.delete(rejected.keys().next().value);
+          rejected.set(rid, Number.isFinite(item.deadline_at) ? Number(item.deadline_at) : now() + 60);
+        }
       } catch (_) {}
       handled++;
     }

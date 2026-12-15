@@ -1239,4 +1239,82 @@ const richFixture = (i, markets, opts = {}) => {
   assert.equal(w2.sent.filter(x => x.url.endsWith('/__surebet_blocked')).length, 1);
 }
 
+// --- 42. Generation-fenced verify poller: Stake posiela generation v ACK, ignoruje cudzie generácie, prijíma 0 a fail-closed bez platnej generácie
+{
+  const makeHandler = ids => q => {
+    if (isDisc(q)) return discPage([trow('cat', 't')]);
+    if (isDetail(q)) return {data: {slugFixture: fixture(ids[0], true)}};
+    return fxPage(ids.map(i => fixture(i, true)));
+  };
+  // 42a) Platná kladná generácia: spracuje len lístok s rovnakou generáciou a odošle generation v /api/ingest-verify-result
+  {
+    const w = world(makeHandler([4, 3]), {}, {at: 5000, disabled: []});
+    w.d.generation = 4;
+    const c = new StakeCollector(w.d);
+    await c.discover('soccer');
+    await c.pass('soccer|cat/t');
+    const priorCalls = w.calls.length;
+    const reported = [];
+    const poller = c.attachVerifyPoller(async (path, opts) => {
+      if (path.includes('ingest-verify-result')) {
+        reported.push({path, body: JSON.parse(opts.body)});
+        return {ok: true, text: async () => '{"ok":true}'};
+      }
+      return {ok: true, text: async () => JSON.stringify({
+        by_site: {stake: [3, undefined, 4].map(generation => ({
+          request_id: `stake-req-${generation}`, generation, site: 'stake',
+          fixture_id: generation === 4 ? '1000004' : '1000003',
+          market_ids: [generation === 4 ? '1000004:mkt1' : '1000003:mkt1'], selection_ids: ['1'],
+          force_fresh: true, deadline_at: w.t + 10,
+        }))},
+      })};
+    });
+    const res = await poller.pollOnce();
+    assert.equal(res.handled, 1, 'spracuje sa len lístok aktuálnej generácie Stake');
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].body.request_id, 'stake-req-4');
+    assert.equal(reported[0].body.generation, 4);
+    assert.equal(reported[0].body.ok, true);
+    assert.equal(w.calls.length - priorCalls, 1, 'cudzie generácie nesmú míňať Stake GraphQL rozpočet');
+  }
+  // 42b) Generácia 0 je pre Stake platná serverová generácia (isServerGeneration(0) === true)
+  {
+    const w = world(makeHandler([10]), {}, {at: 5000, disabled: []});
+    w.d.generation = 0;
+    const c = new StakeCollector(w.d);
+    await c.discover('soccer');
+    await c.pass('soccer|cat/t');
+    const reported = [];
+    const poller = c.attachVerifyPoller(async (path, opts) => {
+      if (path.includes('ingest-verify-result')) {
+        reported.push(JSON.parse(opts.body));
+        return {ok: true, text: async () => '{"ok":true}'};
+      }
+      return {ok: true, text: async () => JSON.stringify({
+        by_site: {stake: [{
+          request_id: 'stake-req-0', generation: 0, site: 'stake',
+          fixture_id: '1000010', market_ids: ['1000010:mkt1'], selection_ids: ['1'],
+          force_fresh: true, deadline_at: w.t + 10,
+        }]},
+      })};
+    });
+    const res = await poller.pollOnce();
+    assert.equal(res.handled, 1);
+    assert.equal(reported.length, 1);
+    assert.strictEqual(reported[0].generation, 0);
+    assert.equal(reported[0].ok, true);
+  }
+  // 42c) Chýbajúca, záporná alebo neceločíselná generácia = fail-closed (žiadny poll ani verify)
+  for (const badGen of [undefined, null, -1, 1.5, '4']) {
+    let polls = 0;
+    const w = world(makeHandler([11]), {}, {at: 5000, disabled: []});
+    w.d.generation = badGen;
+    const c = new StakeCollector(w.d);
+    const poller = c.attachVerifyPoller(async () => { polls++; return {ok: true, text: async () => '{}'}; });
+    const res = await poller.pollOnce();
+    assert.equal(res.polled, false, `neplatná generácia ${String(badGen)} nesmie pollovať verify`);
+    assert.equal(polls, 0);
+  }
+}
+
 console.log('stake: všetky testy prešli ✅');
