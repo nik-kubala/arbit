@@ -45,7 +45,7 @@ from . import confidence
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
 from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
 from .arb_history import SCAN_ABSENT_CAUSE, _fingerprint as _archive_fingerprint
-from .revalidator import ArbRevalidator, _opp_fingerprint
+from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
 if not _timing.hasHandlers():
@@ -127,39 +127,6 @@ def _prematch_link(book, fid, mid, sid, target, *, actionable=False):
     return deeplink.DeepLinkTarget(
         book, fid, mid, sid, event_url=target, betslip_url=slip, prefill_params=params, capabilities=caps,
         limitations=caps.limitations if target else ("event_url_unavailable",)).as_dict()
-
-
-def _num(v):
-    return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool)
-                        and math.isfinite(float(v))) else None
-
-def _leg_key(leg: dict, fixture_key: str) -> tuple:
-    return (leg.get("bookmaker"), leg.get(fixture_key) or leg.get("fixture_id") or leg.get("fixture"),
-            leg.get("market_id"), leg.get("selection_id"))
-
-
-def _proof_matches(row, rv):
-    fp = rv.get("fingerprint")
-    if fp == _opp_fingerprint(row):
-        return True
-    # A refresh can reach the next scan before its callback. Accept only the
-    # exact resulting snapshot, with the original detection fingerprint intact.
-    legs, proofs = row.get("legs") or (), rv.get("legs") or ()
-    if (not fp or rv.get("status") not in ("estimated", "confirmed") or not rv.get("quotes_fresh")
-            or not legs or len(legs) != len(proofs) or row.get("live")
-            or not row.get("active_since") or rv.get("episode_since") != row["active_since"]):
-        return False
-    detected = []
-    for leg, proof in zip(legs, proofs):
-        before, after = proof.get("detected_updated"), leg.get("updated")
-        if (_num(before) is None or _num(after) is None or not 0 < before <= after
-                or after != proof.get("confirmed_at") or after != proof.get("quote_updated_at")
-                or proof.get("status") not in ("refreshed", "fresh_enough")
-                or _leg_key(leg, "fixture") != _leg_key(proof, "fixture_id")
-                or any(leg.get(k) != proof.get(k) for k in ("price", "outcome", "source"))):
-            return False
-        detected.append(dict(leg, updated=before))
-    return fp == _opp_fingerprint(dict(row, legs=detected))
 
 
 def _exact_leg_sets(row_legs, reval_legs, alloc_legs) -> tuple[dict, dict] | None:

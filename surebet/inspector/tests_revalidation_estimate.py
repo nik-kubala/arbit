@@ -301,6 +301,32 @@ def test_manual_review_deadline():
     assert not view()["manual_review_until"]
 
 
+def test_auto_refresh_delta_does_not_replace_a_fresh_proof():
+    for price, profit in ((2.10, 5), (2.30, 15)):
+        clock = _Clock()
+        row = dict(_row_base(clock), profit=profit)
+        for leg in row["legs"]:
+            leg["price"] = price
+        hub = _setup_refreshed(clock, a_price=price, b_price=price)
+        rev = ArbRevalidator(hub, clock=clock, auto_enabled=True)
+        try:
+            proof = rev.revalidate_sync(row, force=True)
+            assert proof["status"] == "estimated"
+            for leg in row["legs"]:
+                leg["updated"] = clock.t
+            clock.t += 2
+            for check in (rev.trigger, rev.revalidate_sync):
+                result = check(row)
+                assert result["generation"] == proof["generation"] and result["status"] == "estimated"
+            assert rev.revalidate_sync(row, force=True)["generation"] > proof["generation"]
+            for leg in row["legs"]:
+                leg["updated"] = clock.t
+            clock.t += 15
+            assert rev.trigger(row)["generation"] == proof["generation"] + 2
+        finally:
+            rev.close()
+
+
 def test_lane_view_estimated_safety_gaps():
     clock = _Clock(); now = clock.t
     res = _clean_res(clock)
@@ -437,6 +463,7 @@ def run() -> None:
     test_missing_settlement_klass_not_estimate()
     test_rounding_edge_meets_min_profit_false_not_estimate()
     test_manual_review_deadline()
+    test_auto_refresh_delta_does_not_replace_a_fresh_proof()
     test_lane_view_estimated_safety_gaps()
     test_lane_view_estimated_is_preliminary_never_actionable()
     test_manual_api_success_and_midrefresh_invalidation()

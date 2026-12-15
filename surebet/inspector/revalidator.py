@@ -14,6 +14,7 @@ Prepojenie arbitrážneho jadra -> Gateway `/odds/v1/refresh` -> kolektory -> pr
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,39 @@ def _opp_fingerprint(opp_rec: dict[str, Any]) -> str:
             f"{leg.get('selection_id')}:{leg.get('price')}:{leg.get('updated')}"
         )
     return "|".join(parts)
+
+
+def _num(v):
+    return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and math.isfinite(float(v))) else None
+
+def _leg_key(leg: dict, fixture_key: str) -> tuple:
+    return (leg.get("bookmaker"), leg.get(fixture_key) or leg.get("fixture_id") or leg.get("fixture"),
+            leg.get("market_id"), leg.get("selection_id"))
+
+
+def _proof_matches(row, rv):
+    fp = rv.get("fingerprint")
+    if fp == _opp_fingerprint(row):
+        return True
+    # A refresh can reach the next scan before its callback. Accept only the
+    # exact resulting snapshot, with the original detection fingerprint intact.
+    legs, proofs = row.get("legs") or (), rv.get("legs") or ()
+    if (not fp or rv.get("status") not in ("estimated", "confirmed") or not rv.get("quotes_fresh")
+            or not legs or len(legs) != len(proofs) or row.get("live")
+            or not row.get("active_since") or rv.get("episode_since") != row["active_since"]):
+        return False
+    detected = []
+    for leg, proof in zip(legs, proofs):
+        before, after = proof.get("detected_updated"), leg.get("updated")
+        if (_num(before) is None or _num(after) is None or not 0 < before <= after
+                or after != proof.get("confirmed_at") or after != proof.get("quote_updated_at")
+                or proof.get("status") not in ("refreshed", "fresh_enough")
+                or _leg_key(leg, "fixture") != _leg_key(proof, "fixture_id")
+                or any(leg.get(k) != proof.get(k) for k in ("price", "outcome", "source"))):
+            return False
+        detected.append(dict(leg, updated=before))
+    return fp == _opp_fingerprint(dict(row, legs=detected))
 
 
 class ArbRevalidator:
@@ -276,6 +310,18 @@ class ArbRevalidator:
             log.debug("zápis high-ROI anomálie do ReviewQueue zlyhal", exc_info=True)
             return None
 
+    def _in_cooldown(self, prev, row, fp, episode, now):
+        if (prev is None or prev.completed_at is None or not 0 <= now - prev.completed_at < self.cooldown_sec
+                or (prev.episode_since is not None and episode is not None and prev.episode_since != episode)):
+            return False
+        if prev.fingerprint == fp:
+            return True
+        if not _proof_matches(row, prev.to_dict()):
+            return False
+        profit = prev.confirmed_profit if prev.confirmed_profit is not None else prev.estimated_profit
+        limit = self.policy.publish_age_limit(profit)
+        return all(now - leg["confirmed_at"] < limit for leg in prev.legs)
+
     def trigger(self, opp_rec: dict[str, Any], sb=None, *, now: float | None = None, force: bool = False,
                 run_id: str | None = None, worker_id: int | None = None) -> dict[str, Any]:
         """Naplanuje pozadovú revalidáciu. LIVE príležitosti sa nikdy automaticky nerevalidujú.
@@ -292,14 +338,7 @@ class ArbRevalidator:
                 rec = self._records.get(opp_key)
                 return rec.to_dict() if rec is not None else RevalidationRecord(opp_key=opp_key, status=STATE_REFRESHING).to_dict()
             prev = self._records.get(opp_key)
-            if (
-                not force
-                and prev is not None
-                and prev.fingerprint == fp
-                and (prev.episode_since is None or ep_tag is None or prev.episode_since == ep_tag)
-                and prev.completed_at is not None
-                and (t - prev.completed_at) < self.cooldown_sec
-            ):
+            if not force and self._in_cooldown(prev, opp_rec, fp, ep_tag, t):
                 self._stats["deduped_opp"] += 1
                 return prev.to_dict()
             if self._closed.is_set() or (not self.auto_enabled and not force):
@@ -357,15 +396,8 @@ class ArbRevalidator:
         ep_tag = float(opp_rec["active_since"]) if isinstance(opp_rec.get("active_since"), (int, float)) and not isinstance(opp_rec.get("active_since"), bool) else None
         with self._lock:
             prev = self._records.get(opp_key)
-            if (
-                not force
-                and prev is not None
-                and prev.fingerprint == fp
-                and (prev.episode_since is None or ep_tag is None or prev.episode_since == ep_tag)
-                and prev.completed_at is not None
-                and (t - prev.completed_at) < self.cooldown_sec
-                and opp_key not in self._inflight_opps
-            ):
+            if (not force and opp_key not in self._inflight_opps
+                    and self._in_cooldown(prev, opp_rec, fp, ep_tag, t)):
                 self._stats["deduped_opp"] += 1
                 return prev.to_dict()
             gen = self._generations.get(opp_key, 0) + 1
