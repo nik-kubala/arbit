@@ -509,6 +509,17 @@ def test_fixture_menu_walks_486_leaves_days_and_slugs():
                for g in cat.gaps)
 
 
+def test_fuzz_ingest_non_iterable_fields() -> None:
+    events: dict = {}
+    gaps: list[str] = []
+    prematch._ingest({"boxes": 1.5, "bets": True, "sportEvents": 42}, events, gaps, "/futbal", 1000.0)
+    prematch._ingest(
+        {"boxes": [{"boxId": "x", "betIds": [{}], "sportEventIds": 99}], "bets": [], "sportEvents": []},
+        events, gaps, "/futbal", 1000.0,
+    )
+    assert events == {}
+
+
 # ------------------------------------------------------------------------------------------- run
 
 def run() -> None:

@@ -1,9 +1,11 @@
 """MonacoBet: natívne skupiny bc + celý špecifikátor sv, bez filtra športov či typov."""
 from collections import defaultdict
+from collections.abc import Mapping
+import math
 
 from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
                                   OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER,
-                                  Fixture, Market, Selection, Semantics, valid_price)
+                                  ContractError, Fixture, Market, Selection, Semantics, valid_price)
 
 MAX_AGE = 120.0
 SPORTS = {"S": "soccer", "H": "icehockey", "T": "tennis", "TT": "tabletennis",
@@ -126,8 +128,39 @@ RULES = {
 }
 
 
+def _safe_price(price):
+    if isinstance(price, bool) or not isinstance(price, (int, float)):
+        return None
+    try:
+        f = float(price)
+    except OverflowError:
+        return None
+    return f if valid_price(f) else None
+
+
+def _clean_id(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    if isinstance(value, int) and abs(value) >= 10**30:
+        return None
+    s = str(value).strip()
+    return s or None
+
+
+def _ms_to_sec(value, field):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"MonacoBet: neplatný čas {field}")
+    try:
+        sec = value / 1000
+    except OverflowError:
+        raise ContractError(f"MonacoBet: pretečenie času {field}") from None
+    if not math.isfinite(sec):
+        raise ContractError(f"MonacoBet: nekonečný čas {field}")
+    return sec
+
+
 def _semantics(sport, row, sv, cells, descriptions, meta):
-    if not row:
+    if not row or not isinstance(sv, str):
         return None
     caption, family, way, period, side, kind, roles = row
     if (meta.get("sport") != sport or meta.get("caption") != caption
@@ -135,7 +168,7 @@ def _semantics(sport, row, sv, cells, descriptions, meta):
         return None
     for cell, pick in zip(cells, descriptions):
         tt = cell["tt"]
-        if pick.get("tipTypeCode") != tt or (cell["bpc"], pick.get("tipTypeName")) != roles[tt][:2]:
+        if pick.get("tipTypeCode") != tt or (cell.get("bpc"), pick.get("tipTypeName")) != roles[tt][:2]:
             return None
         if family == HANDICAP and pick.get("caption") != ("HC 1 {+hcp}" if tt == 53877 else "HC 2 {-hcp}"):
             return None
@@ -147,6 +180,8 @@ def _semantics(sport, row, sv, cells, descriptions, meta):
                 or not tail.removeprefix("-")[:-2].isdigit():
             return None
         line = float(tail)
+        if not math.isfinite(line):
+            return None
         unit = "points" if sport in ("B", "V", "TT") else "goals"
         if tail != str(line) or abs(line) > (400 if unit == "points" else 100) or (family == TOTALS and line <= 0):
             return None
@@ -160,42 +195,88 @@ def _semantics(sport, row, sv, cells, descriptions, meta):
 
 def _market(sport, bc, sv, cells, labels, at):
     picks = labels["betPickMap"]
-    descriptions = [picks.get(f"{c['tt']}_{sport}", {}) for c in cells]
+    bet_map = labels["betMap"]
+    descriptions = [p if isinstance((p := picks.get(f"{c['tt']}_{sport}")), Mapping) else {} for c in cells]
     codes = {p.get("betCode") for p in descriptions}
-    meta = labels["betMap"].get(str(next(iter(codes))), {}) if len(codes) == 1 else {}
+    raw_meta = bet_map.get(str(next(iter(codes)))) if len(codes) == 1 else None
+    meta = raw_meta if isinstance(raw_meta, Mapping) else {}
     row = RULES.get(sport, {}).get(bc)
     semantics = _semantics(sport, row, sv, cells, descriptions, meta)
 
     selections = []
+    seen_sids = set()
     for c, pick in zip(cells, descriptions):
-        tt, price = c["tt"], c["ov"]
+        tt = c["tt"]
+        sid = str(tt)
+        if sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        raw_label = pick.get("label") if isinstance(pick.get("label"), str) and pick.get("label") else None
+        raw_cap = pick.get("caption") if isinstance(pick.get("caption"), str) and pick.get("caption") else None
         selections.append(Selection(
-            str(tt), pick.get("label") or pick.get("caption") or str(tt),
-            price if valid_price(price) else None, OPEN if c["s"] == "U" else SUSPENDED,
+            sid, raw_label or raw_cap or sid,
+            _safe_price(c.get("ov")), OPEN if c.get("s") == "U" else SUSPENDED,
             row[6][tt][2] if semantics else None, extra=c))
-    return Market(f"{bc}:{sv}", meta.get("caption") or str(bc), tuple(selections), type_id=str(bc),
+    mkt_cap = meta.get("caption")
+    mkt_name = mkt_cap if isinstance(mkt_cap, str) and mkt_cap else str(bc)
+    return Market(f"{bc}:{sv}", mkt_name, tuple(selections), type_id=str(bc),
                   semantics=semantics,
                   note=None if semantics else "neoverený typ, variant alebo zostava výsledkov",
                   observed_at=at, confirmed_at=at, transport="rest", extra={"sv": sv})
 
 
 def fixture(raw, labels, at, detail):
-    sport = raw["sport"]
+    if not isinstance(raw, Mapping):
+        raise ContractError("MonacoBet: zápas musí byť objekt")
+    if (not isinstance(labels, Mapping)
+            or not isinstance(labels.get("betPickMap"), Mapping)
+            or not isinstance(labels.get("betMap"), Mapping)):
+        raise ContractError("MonacoBet: chýbajúce alebo neplatné labels")
+    fid = _clean_id(raw.get("id"))
+    if fid is None:
+        raise ContractError("MonacoBet: chýba platné id zápasu")
+    sport = raw.get("sport")
+    if not isinstance(sport, str) or not sport.strip():
+        raise ContractError("MonacoBet: chýba platný šport")
+    home, away = raw.get("home"), raw.get("away")
+    if not isinstance(home, str) or not isinstance(away, str):
+        raise ContractError("MonacoBet: chýbajú účastníci zápasu")
+    league_name = raw.get("leagueName")
+    if not isinstance(league_name, str):
+        raise ContractError("MonacoBet: neplatný názov ligy")
+    league_id = _clean_id(raw.get("leagueId"))
+    if league_id is None:
+        raise ContractError("MonacoBet: chýba platné leagueId")
+    if "status" not in raw or not isinstance(raw.get("blocked"), bool):
+        raise ContractError("MonacoBet: chýba status alebo blocked")
+    start = _ms_to_sec(raw.get("kickOffTime"), "kickOffTime")
+    source_ts = _ms_to_sec(raw.get("tmstmp"), "tmstmp")
+    bet_map = raw.get("betMap")
+    if not isinstance(bet_map, Mapping):
+        raise ContractError("MonacoBet: betMap musí byť objekt")
     groups = defaultdict(list)
-    for tip, variants in raw["betMap"].items():
+    for tip, variants in bet_map.items():
+        if not isinstance(variants, Mapping):
+            raise ContractError("MonacoBet: betMap[] musí byť objekt")
         for spec, cell in variants.items():
-            if str(cell["tt"]) != tip or cell["sv"] != spec:
+            if not isinstance(cell, Mapping):
+                raise ContractError("MonacoBet: bunka betMap musí byť objekt")
+            tt, sv, bc = cell.get("tt"), cell.get("sv"), cell.get("bc")
+            if (isinstance(tt, bool) or not isinstance(tt, int) or abs(tt) >= 10**30
+                    or isinstance(bc, bool) or not isinstance(bc, int) or abs(bc) >= 10**30
+                    or not isinstance(sv, str)):
+                raise ContractError("MonacoBet: neplatná identita bunky (tt/bc/sv)")
+            if str(tt) != tip or sv != spec:
                 raise ValueError("nejednoznačná identita výberu")
-            groups[cell["bc"], spec].append(cell)
+            groups[bc, spec].append(cell)
     markets = tuple(_market(sport, bc, sv, cells, labels, at) for (bc, sv), cells in groups.items())
-    home, away = raw["home"], raw["away"]
     br, source = raw.get("brMatchId"), raw.get("sourceId")
-    paired = type(br) is int and br > 0 and source == f"BR_{br}"
+    paired = type(br) is int and 0 < br < 10**18 and source == f"BR_{br}"
     claimed = br is not None or (isinstance(source, str) and source.startswith("BR_"))
-    return Fixture(str(raw["id"]), f"{home} – {away}", sport, at, MAX_AGE, markets,
-                   sport=SPORTS.get(sport), competition=raw["leagueName"],
+    return Fixture(fid, f"{home} – {away}", sport, at, MAX_AGE, markets,
+                   sport=SPORTS.get(sport), competition=league_name,
                    refs={"sportradar": str(br)} if paired else {}, identity_conflict=claimed and not paired,
-                   competition_id=str(raw["leagueId"]), home=home, away=away,
-                   start=raw["kickOffTime"] / 1000, observed_at=at, source_ts=raw["tmstmp"] / 1000,
+                   competition_id=league_id, home=home, away=away,
+                   start=start, observed_at=at, source_ts=source_ts,
                    status=OPEN if raw["status"] == 0 and raw["blocked"] is False else SUSPENDED,
                    complete=detail, extra={k: v for k, v in raw.items() if k != "betMap"})

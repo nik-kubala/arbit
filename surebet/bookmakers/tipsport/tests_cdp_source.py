@@ -834,6 +834,59 @@ def test_detail_rebuild_rechecks_phase_and_intervening_prices():
     assert fx.status == OPEN and _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 3.1
 
 
+def test_fuzz_cdp_deep_subtabs_inf_odds_and_malformed_completeness():
+    from ...ingestion.contract import bad_markets, fixture_problems
+    from . import cdp_source as cs
+
+    # 1. Deeply nested subTabs must NOT raise RecursionError
+    cur = {"name": "leaf", "matchView": "WINNER_WHOLE_MATCH", "offerCompetitionAnnuals": []}
+    for i in range(1200):
+        cur = {"name": f"t{i}", "subTabs": [cur]}
+    assert isinstance(cs._offer_nodes(cur, None, None), list)
+
+    # 2. _detail_completeness must not crash on None/non-dict table or box
+    bad_match = {
+        "eventTables": [None, {"id": "t1", "boxes": [None]}],
+        "eventTableGroups": [{"groupId": "GROUP_ALL", "tableIds": ["t1"]}],
+    }
+    ok, _reason = cs._detail_completeness(bad_match, 1)
+    assert ok is False
+
+    # 3. Inf / 10**400 odds in _offer_cell & _detail_evidence must produce price=None (never Inf or OverflowError)
+    for bad_odd in (float("inf"), float("-inf"), float("nan"), 10**400, 1.0):
+        cell = cs._offer_cell({"id": 1, "eventId": 2, "odd": bad_odd, "bettingEnabled": True})
+        assert cell is not None and cell["price"] is None
+    ev = cs._detail_evidence({"eventTables": [{"boxes": [{"cells": [
+        {"id": 1, "eventId": 2, "odd": float("inf"), "active": True},
+        {"id": 2, "eventId": 2, "odd": 10**400, "active": True},
+    ]}]}]})
+    assert ev[1]["price"] is None and ev[2]["price"] is None
+
+    # 4. End-to-end CaptureSource with Inf odd in offer must never emit invalid price in Batch
+    src = CaptureSource(clock=lambda: CAPTURE_AT)
+    offer = {
+        "offerSuperSports": [{
+            "id": {"superSportId": 16}, "name": "Futbal",
+            "tabs": [{"name": "t", "offerCompetitionAnnuals": [{
+                "name": "Liga", "competitionId": 1,
+                "matches": [{
+                    "id": 999999, "nameFull": "A - B", "superSportId": 16,
+                    "inLive": False, "ended": False, "dateClosed": "2026-12-14T18:00:00+01:00",
+                    "oppRows": [{"oppsTab": [
+                        {"id": 11, "eventId": 22, "label": "1", "odd": float("inf"), "bettingEnabled": True},
+                        {"id": 12, "eventId": 22, "label": "2", "odd": 2.0, "bettingEnabled": True},
+                    ]}],
+                }],
+            }]}],
+        }],
+    }
+    assert src.accept({"url": "https://www.tipsport.sk/rest/offer/v2/offer", "host": "www.tipsport.sk",
+                       "body": None, "data": offer, "captured_at": CAPTURE_AT, "via": ""}) is None
+    batch, = src.collect()
+    for fx in batch.fixtures:
+        assert fixture_problems(fx) == [] and bad_markets(fx) == {}, bad_markets(fx)
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for fn in tests:

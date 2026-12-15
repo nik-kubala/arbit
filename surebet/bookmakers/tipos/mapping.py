@@ -19,7 +19,8 @@ from typing import Any, Iterable, Mapping
 
 from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
                                    NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS,
-                                   WINNER, Fixture, Market, Selection, Semantics, interval_role)
+                                   WINNER, ContractError, Fixture, Market, Selection, Semantics, interval_role,
+                                   valid_price)
 from ...ingestion.deeplink import (DEFAULT_CAPABILITIES, DeepLinkCapabilities, DeepLinkTarget,
                                    resolve_deep_link, validate_bookmaker_url)
 
@@ -140,16 +141,20 @@ def _interval_of(text: str, family: str) -> str | None:
         if text == "x":
             return interval_role(0, 0)
         hit = _MARGIN_RE.match(text)
-        if hit is None:
+        if hit is None or len(hit.group(2)) > 9 or (hit.group(3) is not None and len(hit.group(3)) > 9):
             return None
         side, lo, hi = hit.group(1), int(hit.group(2)), int(hit.group(3) or hit.group(2))
+        if lo > hi:
+            return None
         if text.endswith("+"):
             return interval_role(lo, INFTY) if side == "1" else interval_role(-INFTY, -lo)
         return interval_role(lo, hi) if side == "1" else interval_role(-hi, -lo)
     hit = _COUNT_RE.match(text)
-    if hit is None:
+    if hit is None or len(hit.group(1)) > 9 or (hit.group(2) is not None and len(hit.group(2)) > 9):
         return None
     lo, hi = int(hit.group(1)), int(hit.group(2) or hit.group(1))
+    if lo > hi:
+        return None
     return interval_role(lo, INFTY if text.endswith("+") else hi)
 
 @dataclass(frozen=True)
@@ -600,12 +605,12 @@ def classify(sport_id: str, type_id: str, name: str, odds: list[Mapping[str, Any
             fill["home"], fill["away"] = teams
         if "{p}" in want:                     # obdobie podľa názvu („1.–3. tretina“, „1.–5. set“), max. 7
             hit = _SEGMENT_RE.match(_norm(name) or "")
-            if hit is None or not 1 <= int(hit.group(1)) <= 7:
+            if hit is None or len(hit.group(1)) > 2 or not 1 <= int(hit.group(1)) <= 7:
                 return None, {}, "názov typu trhu nesedí s pravidlom"
             fill["p"] = hit.group(1)
         if "{a}" in want:                     # európsky handicap: čiaru nesie názov typu („Handicap 0:2“)
             hit = re.search(r"(\d+):(\d+)$", _norm(name) or "")
-            if hit is None:
+            if hit is None or len(hit.group(1)) > 9 or len(hit.group(2)) > 9:
                 return None, {}, "názov typu trhu nesedí s pravidlom"
             fill["a"], fill["b"] = hit.group(1), hit.group(2)
         want = want.format(**fill)
@@ -616,9 +621,11 @@ def classify(sport_id: str, type_id: str, name: str, odds: list[Mapping[str, Any
         sem = replace(sem, period=sem.period.format(p=fill["p"]))
     if _norm(name) != want:
         return None, {}, "názov typu trhu nesedí s pravidlom"
-    ids = [str(o.get("TipID")) for o in odds]
+    if any(not isinstance(o, Mapping) for o in odds):
+        return None, {}, "neočakávané výsledky"
+    ids = [_clean_id(o.get("TipID")) for o in odds]
     names = [_norm(o.get("Name")) for o in odds]
-    if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+    if any(i is None for i in ids) or len(set(ids)) != len(ids) or len(set(names)) != len(names):
         return None, {}, "duplicitné výsledky"
     if rule.shape == NAMES:
         if set(names) != set(rule.roles or ()):
@@ -651,8 +658,11 @@ def classify(sport_id: str, type_id: str, name: str, odds: list[Mapping[str, Any
                     hit = _OU_RE.match(tok)
                     if hit is None:
                         return None, {}, "neočakávané výsledky"
+                    val = float(hit.group(2))
+                    if not math.isfinite(val) or val < 0:
+                        return None, {}, "rôzne čiary alebo nie polová čiara"
                     role.append(_SIDE[hit.group(1)])
-                    lines.add(float(hit.group(2)))
+                    lines.add(val)
                 elif (r := (_W3 if part.family == WINNER else _YN_ROLE).get(tok)) is None:
                     return None, {}, "neočakávané výsledky"
                 else:
@@ -661,9 +671,15 @@ def classify(sport_id: str, type_id: str, name: str, odds: list[Mapping[str, Any
                 return None, {}, "duplicitné výsledky"
             roles[tip] = "+".join(role)
         has_line = any(p.family == TOTALS for p in sem.parts)
-        if has_line and (len(lines) != 1 or (2 * next(iter(lines))) % 2 != 1):
-            return None, {}, "rôzne čiary alebo nie polová čiara"
-        line = next(iter(lines)) if has_line else None
+        if has_line:
+            if len(lines) != 1:
+                return None, {}, "rôzne čiary alebo nie polová čiara"
+            sole = next(iter(lines))
+            if not math.isfinite(sole) or sole < 0 or (2 * sole) % 2 != 1:
+                return None, {}, "rôzne čiary alebo nie polová čiara"
+            line: float | None = sole
+        else:
+            line = None
         parts = tuple(replace(p, line=line) if p.family == TOTALS else p for p in sem.parts)
         return replace(sem, way=math.prod(p.way for p in parts), parts=parts), roles, None
     if rule.shape == EU_LINE:
@@ -687,15 +703,45 @@ def classify(sport_id: str, type_id: str, name: str, odds: list[Mapping[str, Any
         hit = pattern.match(text)
         if hit is None or _SIDE[hit.group(1)] in lines:
             return None, {}, "neočakávané výsledky"
+        val = float(hit.group(2))
+        if not math.isfinite(val):
+            return None, {}, "neočakávané výsledky"
         roles[tip] = _SIDE[hit.group(1)]
-        lines[roles[tip]] = float(hit.group(2))
+        lines[roles[tip]] = val
     if rule.shape == OVER_UNDER:
-        if set(lines) != {"over", "under"} or lines["over"] != lines["under"]:
+        if set(lines) != {"over", "under"} or lines["over"] != lines["under"] or lines["over"] < 0:
             return None, {}, "chýba strana alebo rôzne čiary"
         return replace(sem, line=lines["over"]), roles, None
     if set(lines) != {"home", "away"} or lines["home"] != -lines["away"]:
         return None, {}, "handicap strán nie je zrkadlový"
     return replace(sem, line=lines["home"] + 0.0), roles, None      # + 0.0: -0.0 -> 0.0
+
+
+def _clean_id(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    if isinstance(value, int) and abs(value) >= 10**30:
+        return None
+    s = str(value).strip()
+    return s or None
+
+
+def _ref_sportradar(value: Any) -> dict[str, str]:
+    if type(value) is int and 0 < value < 10**18:
+        return {"sportradar": str(value)}
+    if isinstance(value, str) and value.strip():
+        return {"sportradar": value.strip()}
+    return {}
+
+
+def _safe_ms_to_sec(raw: Any) -> float | None:
+    if type(raw) is not int:
+        return None
+    try:
+        val = raw / 1000
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _status(*states: Any) -> str:
@@ -713,11 +759,21 @@ def _status(*states: Any) -> str:
 def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
     """Kurz 0/1 (LIVE „State 3, Rate 0“) = mimo ponuky: price None, pôvodná hodnota v `extra`."""
     rate, state = raw.get("Rate"), raw.get("State") or 0
-    ok = isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 1
-    price = round(float(rate), 3) if ok else None          # protobuf float32: 1.940000057 -> 1.94
+    price: float | None = None
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+        try:
+            f = float(rate)
+        except OverflowError:
+            f = math.nan
+        if math.isfinite(f) and f > 1:
+            rounded = round(f, 3)
+            if valid_price(rounded):
+                price = rounded
+    ok = price is not None
     extra = {k: v for k, v in (("state", None if state in _OPEN_STATES else state),
                                ("rate", None if ok else rate)) if v is not None}
-    return Selection(str(raw.get("TipID")), sys.intern(str(raw.get("Name") or "")), price, _status(state), role, extra)
+    sid = _clean_id(raw.get("TipID")) or str(raw.get("TipID"))
+    return Selection(sid, sys.intern(str(raw.get("Name") or "")), price, _status(state), role, extra)
 
 
 def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], detail: Mapping[str, Any],
@@ -726,7 +782,8 @@ def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], det
            overview_request_id: str | None = None) -> Market:
     type_id = sys.intern(type_of(game))
     name = sys.intern(str(game.get("Name") or detail.get("Name") or ""))
-    odds = list(detail.get("OddsList") or ())
+    raw_odds = detail.get("OddsList")
+    odds = [o for o in raw_odds if isinstance(o, Mapping)] if isinstance(raw_odds, (list, tuple)) else []
     sem, roles, note = classify(sport_id, type_id, name, odds, home, away)
     states = {"game_state": game.get("State"), "detail_state": detail.get("State")}
     grp = group.get("Name")
@@ -745,7 +802,16 @@ def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], det
         if overview_request_id:
             extra["overview_request_id"] = overview_request_id
     status = _status(game.get("State"), detail.get("State"), 3 if detail.get("Suspended") else 0)
-    return Market(str(detail.get("ID")), name, tuple(selection(o, roles.get(str(o.get("TipID")))) for o in odds),
+    seen_sids: set[str] = set()
+    sels: list[Selection] = []
+    for o in odds:
+        sid = _clean_id(o.get("TipID"))
+        if sid is None or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        sels.append(selection(o, roles.get(sid) if sem else None))
+    mid = _clean_id(detail.get("ID")) or str(detail.get("ID"))
+    return Market(mid, name, tuple(sels),
                   type_id=type_id, status=status, semantics=sem, note=sys.intern(note) if note else None,
                   observed_at=observed_at, transport=sys.intern(transport), confirmed_at=confirmed_at, extra=extra)
 
@@ -754,14 +820,30 @@ def _markets(sport_id: str, event: Mapping[str, Any], home: str | None, away: st
              transport: str, *, confirmed_at: float | None = None, partial: bool = False,
              overview_request_id: str | None = None) -> tuple[Market, ...]:
     """Všetky detaily zápasu. Skupina „NOVÉ“ opakuje detaily z iných skupín s rovnakým ID -> berie sa prvý."""
-    seen: set = set()
+    seen: set[str] = set()
     out = []
-    for group in event.get("GameGroups") or ():
-        for game in group.get("Games") or ():
-            for detail in game.get("Details") or ():
-                if detail.get("ID") is None or detail["ID"] in seen:
+    groups = event.get("GameGroups")
+    if not isinstance(groups, (list, tuple)):
+        return ()
+    for group in groups:
+        if not isinstance(group, Mapping):
+            continue
+        games = group.get("Games")
+        if not isinstance(games, (list, tuple)):
+            continue
+        for game in games:
+            if not isinstance(game, Mapping):
+                continue
+            details = game.get("Details")
+            if not isinstance(details, (list, tuple)):
+                continue
+            for detail in details:
+                if not isinstance(detail, Mapping):
                     continue
-                seen.add(detail["ID"])
+                did = _clean_id(detail.get("ID"))
+                if did is None or did in seen:
+                    continue
+                seen.add(did)
                 out.append(market(sport_id, group, game, detail, home, away, observed_at, transport,
                                   confirmed_at=confirmed_at, partial=partial,
                                   overview_request_id=overview_request_id))
@@ -776,10 +858,13 @@ def _teams(name: str) -> tuple[str | None, str | None]:
 
 
 def _start(raw: Any) -> float | None:
-    try:
-        return datetime.fromisoformat(str(raw)).timestamp()
-    except ValueError:
+    if not isinstance(raw, str) or not raw:
         return None
+    try:
+        ts = datetime.fromisoformat(raw).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return ts if math.isfinite(ts) else None
 
 
 def prematch(sport_id: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
@@ -788,11 +873,17 @@ def prematch(sport_id: str, path: tuple[Mapping[str, Any], ...], event: Mapping[
              overview_request_id: str | None = None) -> Fixture:
     """Zápas z protobuf stromu (zoznam alebo detail). `path` = kategórie [šport, krajina, súťaž …]; zoznam so
     všetkými GameIds nesie celú ponuku zápasu (`complete=True`), rýchla vrstva len filtrovanú podmnožinu (`complete=False`)."""
+    if not isinstance(event, Mapping):
+        raise ContractError("Tipos event musí byť objekt")
+    fid = _clean_id(event.get("Id"))
+    if fid is None:
+        raise ContractError("Tipos event bez platného Id")
     name = str(event.get("Name") or "")
     home, away = _teams(name)
-    league = path[1:]
-    date = (event.get("Date") or {}).get("Value")
-    srl = is_srl_event(event, path)
+    league = [b for b in (path[1:] if isinstance(path, (list, tuple)) else ()) if isinstance(b, Mapping)]
+    raw_date = event.get("Date")
+    date = raw_date.get("Value") if isinstance(raw_date, Mapping) else None
+    srl = is_srl_event(event, tuple(b for b in (path or ()) if isinstance(b, Mapping)))
     extra: dict[str, Any] = {k: v for k, v in (("category_id", event.get("CategoryId")),
                                                ("is_live", event.get("IsLive")),
                                                ("statistics_id", event.get("StatisticsExternalId"))) if v}
@@ -802,19 +893,22 @@ def prematch(sport_id: str, path: tuple[Mapping[str, Any], ...], event: Mapping[
         extra["header_only_confirm"] = True
         extra["partial_overview"] = True
     eff_market_ts = market_confirmed_at if market_confirmed_at is not None else (confirmed_at if not complete else None)
+    declared = event.get("DetailCount")
+    comp_id = _clean_id(league[-1].get("Id")) if league else None
     return Fixture(
-        id=str(event.get("Id")), name=name, sport_raw=sys.intern(sport_id), confirmed_at=confirmed_at, max_age=max_age,
+        id=fid, name=name, sport_raw=sys.intern(str(sport_id)), confirmed_at=confirmed_at, max_age=max_age,
         markets=_markets(sport_id, event, home, away, observed_at, transport,
                          confirmed_at=eff_market_ts, partial=not complete,
                          overview_request_id=overview_request_id),
         sport=SPORTS.get(sport_id),
         competition=" / ".join(str(b.get("Name")) for b in league if b.get("Name")),
-        competition_id=str(league[-1]["Id"]) if league and league[-1].get("Id") else None,
-        home=home, away=away, start=date / 1000 if isinstance(date, int) else None, live=False,
-        complete=complete, declared_markets=event.get("DetailCount"), observed_at=observed_at,
+        competition_id=comp_id,
+        home=home, away=away, start=_safe_ms_to_sec(date), live=False,
+        complete=complete, declared_markets=declared if type(declared) is int and declared >= 0 else None,
+        observed_at=observed_at,
         # StatisticsExternalId = Sportradar match id (evidencia: events_*.json.gz, 119/155 zápasov)
-        url=event_url(event.get("Id")), extra=extra,
-        refs={"sportradar": str(event["StatisticsExternalId"])} if event.get("StatisticsExternalId") else {})
+        url=event_url(fid), extra=extra,
+        refs=_ref_sportradar(event.get("StatisticsExternalId")))
 
 # Polia LIVE zápasu, z ktorých fixture vzniká; StateTime/Stats/MatchTracker sa menia stále a nepoužívajú sa.
 LIVE_KEYS = ("Name", "Date", "State", "StateName", "CategoryPath", "DetailsCount", "Results", "GameGroups", "ExternalID")
@@ -828,23 +922,50 @@ def live_declared(event: Mapping[str, Any], detail: bool = False) -> int | None:
     """Deklarovaný počet trhov LIVE zápasu. DetailsCount SignalR detailu počíta aj opakovania toho istého detailu
     v skupine „NOVÉ“ (overené 62/62 zápasov 17. 11. 2026) -> pri detaile DetailsCount − opakovania."""
     declared = event.get("DetailsCount")
-    if not detail or not isinstance(declared, int):
+    if type(declared) is not int or declared < 0:
+        return None
+    if not detail:
         return declared
-    ids = [d.get("ID") for group in event.get("GameGroups") or () for game in group.get("Games") or ()
-           for d in game.get("Details") or ()]
-    return declared - (len(ids) - len(set(ids) - {None}))
+    ids: list[str] = []
+    groups = event.get("GameGroups")
+    if isinstance(groups, (list, tuple)):
+        for group in groups:
+            if not isinstance(group, Mapping):
+                continue
+            games = group.get("Games")
+            if not isinstance(games, (list, tuple)):
+                continue
+            for game in games:
+                if not isinstance(game, Mapping):
+                    continue
+                details = game.get("Details")
+                if not isinstance(details, (list, tuple)):
+                    continue
+                for d in details:
+                    if isinstance(d, Mapping):
+                        did = _clean_id(d.get("ID"))
+                        if did is not None:
+                            ids.append(did)
+    return max(0, declared - (len(ids) - len(set(ids))))
 
 
 def live(sport_id: str, event: Mapping[str, Any], *, confirmed_at: float, max_age: float,
          observed_at: float, detail: bool = False) -> Fixture:
     """Zápas z LIVE zoznamu (JSON; len hlavné trhy, DetailsCount je viac -> complete=False) alebo zo SignalR
     detailu (`detail`: celá ponuka zápasu v rovnakom tvare -> complete=True)."""
+    if not isinstance(event, Mapping):
+        raise ContractError("Tipos LIVE event musí byť objekt")
+    fid = _clean_id(event.get("ID"))
+    if fid is None:
+        raise ContractError("Tipos LIVE event bez platného ID")
     name = str(event.get("Name") or "")
     home, away = _teams(name)
     sport = SPORTS.get(sport_id)
     markets = _markets(sport_id, event, home, away, observed_at, "signalr" if detail else "rest:live")
     declared = live_declared(event, detail)
-    main = next((r for r in event.get("Results") or () if isinstance(r, dict) and r.get("MainResult")), {})
+    raw_results = event.get("Results")
+    main = next((r for r in (raw_results if isinstance(raw_results, (list, tuple)) else ())
+                 if isinstance(r, dict) and r.get("MainResult")), {})
     score = main.get("Score")
     score = score.replace(":", "-", 1) if sport in SCORE_SPORTS and isinstance(score, str) and ":" in score else None
     extra: dict[str, Any] = {k: v for k, v in (("state", event.get("State")), ("state_name", event.get("StateName")),
@@ -853,11 +974,11 @@ def live(sport_id: str, event: Mapping[str, Any], *, confirmed_at: float, max_ag
     if is_srl_event(event):
         extra["srl"] = True
     return Fixture(
-        id=str(event.get("ID")), name=name, sport_raw=sys.intern(sport_id), confirmed_at=confirmed_at, max_age=max_age,
+        id=fid, name=name, sport_raw=sys.intern(str(sport_id)), confirmed_at=confirmed_at, max_age=max_age,
         markets=markets, sport=sport,
         competition=str(event.get("CategoryPath") or ""), home=home, away=away, start=_start(event.get("Date")),
         live=True, status=_status(event.get("State")), complete=detail, declared_markets=declared,
-        observed_at=observed_at, url=event_url(event.get("ID")), score=score,
+        observed_at=observed_at, url=event_url(fid), score=score,
         # ExternalID v LIVE = Sportradar; pozri docs/matching-baseline.md §1.
         clock=str(event.get("StateName") or "") or None, extra=extra,
-        refs={"sportradar": str(event["ExternalID"])} if event.get("ExternalID") else {})
+        refs=_ref_sportradar(event.get("ExternalID")))

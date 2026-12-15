@@ -22,13 +22,24 @@ Nič sa nedomýšľa: chýbajúce nepovinné pole je None, nie vymyslená hodnot
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 
 def _int(value: object, what: str) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10**30:
         return value
     raise ValueError(f"{what} musi byt cele cislo")
+
+
+def _safe_odd(odd: object) -> float | None:
+    if isinstance(odd, bool) or not isinstance(odd, (int, float)):
+        return None
+    try:
+        f = float(odd)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _opt_int(value: object) -> int | None:
@@ -128,7 +139,7 @@ def parse_detail(body: Mapping[str, Any], at: float) -> tuple[int, dict]:
                 opp_id = _int(cell.get("id"), "cells[].id")
                 event_id = _int(cell.get("eventId"), "cells[].eventId")
                 odd = cell.get("odd")
-                price = float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) else None
+                price = _safe_odd(odd)
                 active = cell.get("active")
                 winning = cell.get("winning")
                 selection = {

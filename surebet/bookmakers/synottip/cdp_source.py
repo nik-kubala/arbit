@@ -251,8 +251,17 @@ class CaptureSource:
             kind = self._route(item)
             if kind is None:
                 return self._reject("unknown_url")
-            at = float(item.get("captured_at") or self._clock())
-            if at <= 0 or at > self._clock() + 300.0:
+            raw_at = item.get("captured_at")
+            if raw_at is None:
+                at = float(self._clock())
+            elif isinstance(raw_at, bool) or not isinstance(raw_at, (int, float)):
+                return self._reject("bad_capture_time")
+            else:
+                try:
+                    at = float(raw_at)
+                except OverflowError:
+                    return self._reject("bad_capture_time")
+            if not math.isfinite(at) or at <= 0 or at > self._clock() + 300.0:
                 return self._reject("bad_capture_time")
             raw = item.get("data")
             if not isinstance(raw, Mapping):
@@ -345,7 +354,9 @@ class CaptureSource:
         seen: set[str] = set()
         # športy stromu: prvok cesty je šport; ten istý zápas v dvoch stránkach = duplikát (novší capture platí)
         for path, event in rows:
-            fid = str(event.get("Id"))
+            fid = mapping._clean_id(event.get("Id"))
+            if fid is None:
+                continue
             if state is not None and fid in state["seen"]:
                 self._dupes[cat] += 1
             seen.add(fid)
@@ -515,7 +526,8 @@ class CaptureSource:
         data = decode({"ReturnValue": value}, "Ext")
         if data is None:
             raise ApiError("Ext: chýba protobuf snímka")
-        rows = list(walk((data.get("Event") or {}).get("EventTree")))
+        ev_wrap = data.get("Event")
+        rows = list(walk(ev_wrap.get("EventTree") if isinstance(ev_wrap, Mapping) else None))
         wanted = _body(item).get("EventID")
         if len(rows) != 1 or not str(wanted).isdecimal() or str(rows[0][1].get("Id")) != str(wanted):
             raise ApiError("Ext: odpoveď neobsahuje práve žiadaný zápas")

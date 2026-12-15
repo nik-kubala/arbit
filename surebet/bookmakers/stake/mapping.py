@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME,
-                                   REGULATION, TOTALS, WINNER, Fixture, Market, Selection, Semantics,
+                                   REGULATION, TOTALS, WINNER, ContractError, Fixture, Market, Selection, Semantics,
                                    valid_price)
 from ...ingestion.deeplink import validate_bookmaker_url
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
@@ -155,9 +155,11 @@ def ext_id(v: Any) -> int | str | None:
     Pravidlá poznajú len čísla, takže nečíselná šablóna/výber ostane bez významu, nie zahodený."""
     if isinstance(v, bool) or not isinstance(v, (int, str)) or v == "":
         return None
-    if isinstance(v, str) and v.isascii() and v.isdecimal() and len(v) < 19 and str(int(v)) == v:
+    if isinstance(v, int):
+        return v if abs(v) < 10**30 else None
+    if v.isascii() and v.isdecimal() and len(v) < 19 and str(int(v)) == v:
         return int(v)
-    return v
+    return v if v.strip() else None
 
 
 def classify(sport: str, tpl: int, spec: Mapping[str, str],
@@ -181,7 +183,7 @@ def classify(sport: str, tpl: int, spec: Mapping[str, str],
     line = None
     if rule.line is not None:
         line = _num(spec.get(rule.line))
-        if line is None:
+        if line is None or (rule.semantics.family == TOTALS and line < 0):
             return None, {}, MISSING_LINE
         if float(line).is_integer():
             # Celá čiara = možný push (vrátenie vkladu); bez settlement dôkazu neporovnateľná.
@@ -255,15 +257,24 @@ def market_key(tpl: Any, spec_text: str, mkt: Any) -> str:
     return f"tpl{t if t is not None else 'na'}:{clean}"
 
 
+def _seq(value: Any) -> Sequence[Any]:
+    return value if isinstance(value, (list, tuple)) else ()
+
+
 def _selection(outcome: Mapping[str, Any], roles: Mapping[Any, str], conflicted: bool) -> Selection:
     oid = ext_id(outcome.get("extId"))
     name = str(outcome.get("name") or "")
-    sid = str(oid) if oid is not None else (name or "?")
+    sid = str(oid) if oid is not None else (name.strip() or "?")
     active = outcome.get("active") is True
     raw_odds = outcome.get("odds")
-    price = float(raw_odds) if isinstance(raw_odds, (int, float)) and not isinstance(raw_odds, bool) else None
-    if price is not None and not valid_price(price):
-        price = None
+    price: float | None = None
+    if isinstance(raw_odds, (int, float)) and not isinstance(raw_odds, bool):
+        try:
+            f = float(raw_odds)
+        except OverflowError:
+            f = math.nan
+        if valid_price(f):
+            price = f
     extra: dict[str, Any] = {}
     if oid is None:
         extra["missing_native_id"] = True
@@ -284,22 +295,24 @@ def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, An
     """Natívne trhy zápasu -> kontraktové trhy. Rovnaká natívna inštancia (extId) v viacerých skupinách
     sa zlúči do jedného trhu (členstvá v extra["groups"]); rozporné ceny inštancií = žiadna nie je
     dôkaz (výbery bez kurzu, trh bez významu). Poradie trhov = poradie skupín/šablón v odpovedi."""
+    if not isinstance(fx_raw, Mapping):
+        return ()
     scanner = sport_scanner or ""
     merged: dict[str, dict[str, Any]] = {}
     order: list[str] = []
-    for group in fx_raw.get("group") or []:
+    for group in _seq(fx_raw.get("group")):
         if not isinstance(group, Mapping):
             continue
         gname = str(group.get("name") or "")
-        for tpl in group.get("templates") or []:
+        for tpl in _seq(group.get("templates")):
             if not isinstance(tpl, Mapping):
                 continue
-            for mk in tpl.get("markets") or []:
+            for mk in _seq(tpl.get("markets")):
                 if not isinstance(mk, Mapping):
                     continue
                 spec_text = str(mk.get("specifiers") or "")
                 key = market_key(tpl.get("extId"), spec_text, mk.get("extId"))
-                outcomes = [o for o in (mk.get("outcomes") or []) if isinstance(o, Mapping)]
+                outcomes = [o for o in _seq(mk.get("outcomes")) if isinstance(o, Mapping)]
                 entry = merged.get(key)
                 if entry is None:
                     entry = {"tpl": tpl, "spec": spec_text, "market": mk, "groups": [],
@@ -320,17 +333,26 @@ def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, An
         # (`active`), stav trhu aj taxonómia (šablóna/špecifikátory). Akákoľvek odchýlka = žiadna
         # inštancia nie je dôkaz – inak by sa mohla potvrdiť pozastavená cena alebo iná varianta trhu.
         def _inst_shape(inst: Mapping[str, Any]) -> tuple:
+            raw_outs = inst.get("outcomes")
+            if not isinstance(raw_outs, (list, tuple)):
+                return (("?bad_outcomes", None, None),)
             shape = []
-            for o in inst.get("outcomes") or []:
+            for o in raw_outs:
                 if not isinstance(o, Mapping):
                     shape.append(("?", None, None))          # deformovaný výber = rozdielny tvar
                     continue
                 oid = ext_id(o.get("extId"))
-                key = str(oid) if oid is not None else str(o.get("name") or "")
+                okey = str(oid) if oid is not None else str(o.get("name") or "")
                 odds = o.get("odds")
                 if isinstance(odds, bool) or not isinstance(odds, (int, float)):
                     odds = None
-                shape.append((key, odds, o.get("active") is True))
+                else:
+                    try:
+                        f_odd = float(odds)
+                        odds = f_odd if math.isfinite(f_odd) else None
+                    except OverflowError:
+                        odds = None
+                shape.append((okey, odds, o.get("active") is True))
             return tuple(sorted(shape, key=lambda t: (t[0], repr(t[1]), repr(t[2]))))
 
         conflicted = False
@@ -364,9 +386,9 @@ def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, An
         selections = tuple(_selection(o, roles if sem else {}, conflicted) for o in entry["outcomes"])
         if len({s.id for s in selections}) != len(selections):
             note = note or BAD_OUTCOMES
-            if sem is not None:
-                sem = None
-                roles = {}
+            sem = None
+            roles = {}
+            selections = tuple(replace(s, id=f"{s.id}/{i}", role=None) for i, s in enumerate(selections))
         extra: dict[str, Any] = {
             "specifiers": spec_text,
             "evidence": _E,
@@ -403,9 +425,13 @@ def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *
                    transport: str) -> Fixture:
     """Hlavička zápasu z natívneho riadku. Tímy podľa `teams{qualifier}`; pozičný fallback je
     evidenčne označený (`orientation=positional`) a hlavička v konflikte (orientácia nedoložená)."""
+    if not isinstance(fid, str) or not fid.strip():
+        raise ContractError("Stake fixture bez platného ID")
+    if not isinstance(fx_raw, Mapping):
+        raise ContractError("Stake fixture musí byť objekt")
     data = fx_raw.get("data") if isinstance(fx_raw.get("data"), Mapping) else {}
-    teams = [t for t in (data.get("teams") or []) if isinstance(t, Mapping)]
-    comps = [c for c in (data.get("competitors") or []) if isinstance(c, Mapping)]
+    teams = [t for t in _seq(data.get("teams")) if isinstance(t, Mapping)]
+    comps = [c for c in _seq(data.get("competitors")) if isinstance(c, Mapping)]
     orientation = "qualifier"
     home = next((str(t.get("name") or "") for t in teams if t.get("qualifier") == "home"), "")
     away = next((str(t.get("name") or "") for t in teams if t.get("qualifier") == "away"), "")
@@ -417,17 +443,24 @@ def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *
     status, live = fixture_status(fx_raw.get("status"))
     start = None
     start_ms = fx_raw.get("start")
-    if isinstance(start_ms, (int, float)) and not isinstance(start_ms, bool) and math.isfinite(start_ms):
-        start = float(start_ms) / 1000.0 if start_ms > 1e12 else float(start_ms)
-    else:
+    if isinstance(start_ms, (int, float)) and not isinstance(start_ms, bool):
+        try:
+            f_start = float(start_ms)
+        except OverflowError:
+            f_start = math.nan
+        if math.isfinite(f_start):
+            start = f_start / 1000.0 if f_start > 1e12 else f_start
+    if start is None:
         st = data.get("startTime")
         if isinstance(st, str):
             try:
                 dt = (parsedate_to_datetime(st) if st.endswith(" GMT") else
                       datetime.fromisoformat(st.replace("Z", "+00:00")))
                 if dt.tzinfo is not None:
-                    start = dt.timestamp()
-            except (TypeError, ValueError, OverflowError):
+                    ts = dt.timestamp()
+                    if math.isfinite(ts):
+                        start = ts
+            except (TypeError, ValueError, OverflowError, OSError, IndexError):
                 pass
     scanner = SPORTS.get(sport)
     esport_game = None

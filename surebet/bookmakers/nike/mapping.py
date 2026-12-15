@@ -1,14 +1,15 @@
 """Natívne ID stávok a tipov sa zachovajú; nepodložený význam zostáva bez exportu do arbitráže."""
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Iterable
 
 from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OPEN,
-                                   OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection,
-                                   Semantics, valid_price)
+                                   OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER, ContractError, Fixture, Market,
+                                   Selection, Semantics, valid_price)
 from ...ingestion.deeplink import validate_bookmaker_url
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 
@@ -255,6 +256,16 @@ def _min_multiple(bet: dict) -> int:
     return 1
 
 
+def _safe_price(price) -> float | None:
+    if isinstance(price, bool) or not isinstance(price, (int, float)):
+        return None
+    try:
+        v = float(price)
+    except OverflowError:
+        return None
+    return v if valid_price(v) else None
+
+
 def _dc_recalc_locked(cells_by_code: dict[str, dict]) -> bool:
     """Prítomná bunka dvojtipu zamknutá/vypnutá s kurzom > 1 signalizuje prepočet (uzavretý favorit má kurz <= 1)."""
     for code in _DOUBLE:
@@ -262,8 +273,7 @@ def _dc_recalc_locked(cells_by_code: dict[str, dict]) -> bool:
         if not isinstance(cell, dict):
             continue
         is_open = cell.get("enabled") is True and cell.get("locked") is False
-        price = cell.get("odds")
-        if not is_open and valid_price(price):
+        if not is_open and _safe_price(cell.get("odds")) is not None:
             return True
     return False
 
@@ -321,8 +331,10 @@ def _start(value) -> float | None:
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
-            return parsed.timestamp() if parsed.tzinfo is not None else None
-        except (ValueError, OverflowError):
+            if parsed.tzinfo is not None:
+                ts = parsed.timestamp()
+                return ts if math.isfinite(ts) else None
+        except (ValueError, OverflowError, OSError):
             pass
     return None
 
@@ -335,16 +347,23 @@ def _price_status(bet: dict) -> str:
 
 
 def _selection(cell: dict, code: str, status: str) -> Selection:
-    price = cell.get("odds")
-    if status == OPEN and (cell.get("enabled") is not True or cell.get("locked") is not False or not valid_price(price)):
+    raw_price = cell.get("odds")
+    price = _safe_price(raw_price)
+    if status == OPEN and (cell.get("enabled") is not True or cell.get("locked") is not False or price is None):
         status = SUSPENDED
-    return Selection(code, text(cell.get("name")), float(price) if valid_price(price) else None, status,
-                     extra={"odds": price, "enabled": cell.get("enabled"), "locked": cell.get("locked")})
+    return Selection(code, text(cell.get("name")), price, status,
+                     extra={"odds": raw_price, "enabled": cell.get("enabled"), "locked": cell.get("locked")})
 
 
 def _line(name: str) -> float | None:
     m = _TRAILING_NUMBER.search(name)
-    return float(m[1].replace(",", ".")) if m else None
+    if not m:
+        return None
+    try:
+        v = float(m[1].replace(",", "."))
+    except (ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
 
 
 def _one_team(name: str, team: str | None, other: str | None) -> bool:
@@ -360,11 +379,13 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str
     family = rule.family
     home, away = teams
     if family in (TOTALS, HANDICAP):
-        if len(params) != 1:
+        if len(params) != 1 or isinstance(params[0], bool):
             return None
         try:
             line = float(params[0])
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not math.isfinite(line):
             return None
         # futbal (dôkaz z replay): polová aj celá čiara (celú páruje arbitráž len cez `_line_pairs`);
         # nové športy (half_only): len polová – celá nemá dôkaz vrátenia pri zásahu čiary. Štvrtinová
@@ -405,17 +426,25 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str
     return Semantics(family, len(rule.roles), rule.period, scope=rule.scope, unit=unit, line=line, side=side)
 
 
+def _valid_tip(tip) -> str | None:
+    if isinstance(tip, bool) or not isinstance(tip, (str, int)):
+        return None
+    s = str(tip).strip()
+    return s or None
+
+
 def well_formed(bets: Iterable[dict]) -> bool:
     """Každá stávka má identitu a pole výberov s aspoň jedným tipom; neznámy tvar nesmie vydávať
     zápas za úplný detail."""
     for b in bets:
-        if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b.get("marketId") is not None
-                and isinstance(b.get("selectionGrid"), list)):
+        if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b["betId"].strip()
+                and b.get("marketId") is not None and isinstance(b.get("selectionGrid"), list)):
             return False
         grid = b["selectionGrid"]
         if any(not isinstance(row, list) for row in grid):
             return False
-        if not any(isinstance(c, dict) and c.get("type") == "selection" and "tip" in c for row in grid for c in row):
+        if not any(isinstance(c, dict) and c.get("type") == "selection" and _valid_tip(c.get("tip")) is not None
+                   for row in grid for c in row):
             return False
     return True
 
@@ -432,8 +461,10 @@ def _definition(market: Market) -> tuple:
     """Natívna identita a definícia trhu: rovnaké ID nestačí, zhodovať sa musí aj typ, sada výberov,
     parametre čiary a rozsah v hlavičke – inak môže ísť o iný trh pod znovupoužitým `betId`
     (napr. totál riadneho času vs 'do rozhodnutia', ktorý nesie ten istý tvar)."""
+    raw_params = market.extra.get("params")
+    params = tuple(raw_params) if isinstance(raw_params, (list, tuple)) else ()
     return (market.type_id, frozenset((s.id, s.name) for s in market.selections),
-            tuple(market.extra.get("params") or ()), bool(market.extra.get("special")),
+            params, bool(market.extra.get("special")),
             market.name if market.type_id in _TEAM_TOTAL_TYPES else _ot_scope(market.name))
 
 
@@ -576,16 +607,26 @@ def merge_incomplete(previous: Fixture, fresh: Fixture) -> Fixture:
 def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
              teams: tuple[str | None, str | None], special_bets: frozenset[str] = frozenset(),
              transport: str, classify: bool) -> Iterable[Market]:
+    seen_ids: set[str] = set()
     for b in bets:
-        if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b.get("marketId") is not None
+        if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b["betId"].strip()
+                and b.get("marketId") is not None and not isinstance(b.get("marketId"), (bool, list, dict))
                 and isinstance(b.get("selectionGrid"), list)):
             continue                      # nedá sa identifikovať; úplnosť zápasu to zruší
         bid = str(b["betId"])
+        if bid in seen_ids:
+            continue
         typ = str(b["marketId"])
         state, name = _price_status(b), text(b.get("header")) or typ
-        cells = [c for row in b["selectionGrid"] if isinstance(row, list)
-                 for c in row if isinstance(c, dict) and c.get("type") == "selection" and "tip" in c]
-        pairs = [(str(c["tip"]), c) for c in cells]
+        pairs: list[tuple[str, dict]] = []
+        for row in b["selectionGrid"]:
+            if not isinstance(row, list):
+                continue
+            for c in row:
+                if isinstance(c, dict) and c.get("type") == "selection":
+                    tip = _valid_tip(c.get("tip"))
+                    if tip is not None:
+                        pairs.append((tip, c))
         ids = [code for code, _ in pairs]
         dup = len(set(ids)) != len(ids)
         selections = tuple(_selection(c, f"{code}/{i}" if dup else code, state) for i, (code, c) in enumerate(pairs))
@@ -605,6 +646,7 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
             base_extra["bet_number"] = str(bet_num)
         base = Market(bid, name, selections, typ, state, observed_at=at, confirmed_at=at, transport=transport,
                       extra=base_extra)
+        seen_ids.add(bid)
         if special:
             yield replace(base, note="špeciál/variant nemá overené pravidlá")
             continue
@@ -651,13 +693,18 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         emitted = replace(base, status=SUSPENDED, extra={**base.extra, "dc_recalc_locked": True}) if dc_recalc else base
         yield _classified(emitted, sem, rule.roles, rule.evidence)
         full_double = set(ids) >= _DOUBLE.keys()
+        double_id = f"{bid}/double"
+        if double_id in seen_ids:
+            continue
         if rule.double is True or (rule.double == "partial" and full_double):
-            double = replace(emitted, id=f"{bid}/double", name=f"{name} – dvojtip")
+            seen_ids.add(double_id)
+            double = replace(emitted, id=double_id, name=f"{name} – dvojtip")
             yield _classified(double, Semantics(DOUBLE_CHANCE, 3, sem.period), _DOUBLE, rule.evidence)
         elif rule.double == "partial" and not full_double:
             # Neúplná dvojtipová sada (bežne bez „12“): výbery sa nesmú zahodiť – idú ako surový
             # neklasifikovaný trh `<id>/double` (nič neexportuje; zber ostáva celý).
-            yield replace(emitted, id=f"{bid}/double", name=f"{name} – dvojtip",
+            seen_ids.add(double_id)
+            yield replace(emitted, id=double_id, name=f"{name} – dvojtip",
                           selections=tuple(replace(s, role=None) for s in base.selections if s.id in _DOUBLE),
                           note="neúplná dvojtipová sada (bez „12“) – surové výbery bez overeného významu")
 
@@ -670,7 +717,7 @@ def _unassigned_participants(event: dict, bets: tuple) -> tuple[str, ...]:
     """BetParticipants nemá rolu ani meno; poradie ID nie je doklad orientácie."""
     ids = set()
     for bet in bets:
-        if str(bet.get("sportEventId")) != str(event["sportEventId"]):
+        if not isinstance(bet, dict) or str(bet.get("sportEventId")) != str(event["sportEventId"]):
             continue
         participants = bet.get("betParticipants")
         if not isinstance(participants, list):
@@ -704,28 +751,39 @@ def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "
     """`classify=None` = význam len pri úplnom detaile (predvolené). Zoznam a neúplný detail sa
     klasifikujú podľa toho, čo ich vlastné polia dokazujú; `complete` hovorí len o úplnosti zoznamu trhov.
     `keep_markets=False` = iba hlavička zápasu (katalóg), trhy dodá neskorší detail."""
-    eid = str(event["sportEventId"])
-    participants = [text(p) for p in event.get("participants", [])]
+    if not isinstance(event, dict):
+        raise ContractError("Niké event musí byť objekt")
+    raw_eid = event.get("sportEventId")
+    if isinstance(raw_eid, bool) or not isinstance(raw_eid, (str, int)) or not str(raw_eid).strip():
+        raise ContractError("Niké event bez platného sportEventId")
+    eid = str(raw_eid).strip()
+    raw_sid = event.get("sportId")
+    if isinstance(raw_sid, bool) or not isinstance(raw_sid, (str, int)) or not str(raw_sid).strip():
+        raise ContractError("Niké event bez platného sportId")
+    raw_parts = event.get("participants")
+    participants = [text(p) for p in raw_parts] if isinstance(raw_parts, list) else []
     teams = tuple(participants) if event.get("matchTemplate") == "H2H" and len(participants) == 2 else (None, None)
     home, away = teams
     sport = SPORTS.get(slug)
-    bets = tuple(bets)
+    bets = tuple(bets) if isinstance(bets, Iterable) and not isinstance(bets, (str, bytes, dict)) else ()
     refs, alternatives = _statistics_refs(event)
     ttl = effective_max_age(freshness_policy) if max_age is None else float(max_age)
     markets = tuple(_markets(bets, at=at, sport=sport, teams=teams, special_bets=special_bets,
                              transport=transport,
                              classify=complete if classify is None else classify)) if keep_markets else ()
     count = event.get("betCount")
+    tid = event.get("tournamentId")
+    comp_id = (str(tid).strip() or None) if isinstance(tid, (str, int)) and not isinstance(tid, bool) else None
     extra = {"template": event.get("matchTemplate"), "sports_slug": slug,
              "unassigned_participant_ids": _unassigned_participants(event, bets)}
     if slug in ESPORT_GAMES:
         extra["esport_game"] = ESPORT_GAMES[slug]
     if is_srl_event(event):
         extra["srl"] = True
-    return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(event["sportId"]), at, ttl, markets,
-                   sport, text(event.get("tournamentName")), str(event["tournamentId"]) if event.get("tournamentId") is not None else None,
+    return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(raw_sid), at, ttl, markets,
+                   sport, text(event.get("tournamentName")), comp_id,
                    home, away, _start(event.get("expiration")), status=CLOSED if event.get("isLive") is True else OPEN,
-                   complete=complete, declared_markets=count if type(count) is int else None, observed_at=at,
+                   complete=complete, declared_markets=count if type(count) is int and count >= 0 else None, observed_at=at,
                    url=_event_url(slug),
                    refs=refs, identity_extra_refs=tuple((sport or "", ns, rid) for ns, rid in alternatives),
                    extra=extra)

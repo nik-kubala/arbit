@@ -122,9 +122,14 @@ def _count_interval(name: str) -> str | None:
     if s == "bez gólu":
         return interval_role(0, 0)
     if (m := _COUNT_INT.match(s)) is not None:
-        lo = int(m.group(1))
-        return interval_role(lo, int(m.group(2)) if m.group(2) else (math.inf if m.group(0).endswith("+")
-                                                                    else lo))
+        g1, g2 = m.group(1), m.group(2)
+        if len(g1) > 9 or (g2 is not None and len(g2) > 9):
+            return None
+        lo = int(g1)
+        hi = int(g2) if g2 else (math.inf if m.group(0).endswith("+") else lo)
+        if lo > hi:
+            return None
+        return interval_role(lo, hi)
     return None
 
 
@@ -135,7 +140,10 @@ def _margin_interval(name: str) -> str | None:
         return interval_role(0, 0)
     if (m := _MARGIN_INT.match(s)) is None:
         return None
-    n, plus = int(m.group(2)), m.group(3) is not None
+    g2 = m.group(2)
+    if len(g2) > 9:
+        return None
+    n, plus = int(g2), m.group(3) is not None
     lo, hi = (n, math.inf) if plus else (n, n)
     if m.group(1).startswith("2"):           # „2.tím“/„2“ = hostia, longName dokazuje mená tímov
         lo, hi = -hi, -lo
@@ -671,12 +679,14 @@ def _euro_handicap(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str
     """„Handicap v zápase H:A“ (00-61): 3 výsledky 1/0/2, čiara domácich = H−A.
     Orientácia: „0:1“ má cenu „2“ rovnakú ako dvojtip X2 v riadnom čase (detail_1xn-014 obe 1,32)."""
     hit = _EURO_NAME.search(_norm(m.market_type_name))
-    if hit is None:
+    if hit is None or len(hit.group(1)) > 9 or len(hit.group(2)) > 9:
         return None, {}, "európsky handicap: rozmer nie je v názve typu"
     names = [o.name for o in m.outcomes]
     if set(names) != set(rule.roles) or len(names) != len(set(names)):
         return None, {}, "neočakávaná sada výsledkov"
     line = float(int(hit.group(1)) - int(hit.group(2)))
+    if not math.isfinite(line):
+        return None, {}, "európsky handicap: neplatný rozmer"
     return replace(rule.semantics, line=line), {o.id: rule.roles[o.name] for o in m.outcomes}, None
 
 
@@ -741,6 +751,8 @@ def _combo(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], 
         for g, index in zip(hit.groups(), group_parts):
             if index is None:
                 line = float(g.replace(",", "."))
+                if not math.isfinite(line) or line < 0:
+                    return None, {}, "neplatná čiara výsledku"
             else:
                 by_part[index] = _role_of(parts[index], g)
         if line is not None:
@@ -757,12 +769,18 @@ def _combo(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], 
             hit = re.search(rf" {_LINE}$", (m.name or "").replace("\xa0", " "))
             if hit is None:
                 return None, {}, "čiara nie je v názve trhu"
-            lines.add(float(hit.group(1).replace(",", ".")))
-        if len(lines) != 1 or next(iter(lines)) % 1 == 0:
+            title_line = float(hit.group(1).replace(",", "."))
+            if not math.isfinite(title_line) or title_line < 0:
+                return None, {}, "neplatná čiara v názve trhu"
+            lines.add(title_line)
+        if len(lines) != 1:
+            return None, {}, "výsledky nesú rôzne alebo celé čiary"
+        sole = next(iter(lines))
+        if not math.isfinite(sole) or sole < 0 or sole % 1 == 0:
             return None, {}, "výsledky nesú rôzne alebo celé čiary"
         if not set(roles.values()) <= set(rule.semantics.roles()):
             return None, {}, "roly nezodpovedajú častiam"
-        parts = tuple(replace(p, line=next(iter(lines))) if p.family == TOTALS else p for p in parts)
+        parts = tuple(replace(p, line=sole) if p.family == TOTALS else p for p in parts)
     return replace(rule.semantics, parts=parts), roles, None
 
 
@@ -812,11 +830,13 @@ def _team_names(fx: fm.Fixture, m: fm.Market, rule: Rule) -> tuple[Semantics | N
 
 def _handicap(m: fm.Market, rule: Rule, roles: dict[str, str],
               lines: dict[str, float]) -> tuple[Semantics | None, dict[str, str], str | None]:
-    if set(lines) != {"home", "away"} or lines["home"] != -lines["away"]:
+    if (set(lines) != {"home", "away"}
+            or not (math.isfinite(lines["home"]) and math.isfinite(lines["away"]))
+            or lines["home"] != -lines["away"]):
         return None, {}, "handicap strán nie je zrkadlový"
     if m.params.get("line") is not None and m.params["line"] != lines["home"]:
         return None, {}, "čiara v názve trhu ≠ handicap domácich"
-    return replace(rule.semantics, line=lines["home"]), roles, None
+    return replace(rule.semantics, line=lines["home"] + 0.0), roles, None
 
 
 def _over_under(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
@@ -824,7 +844,8 @@ def _over_under(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, s
     lines = set()
     for o in m.outcomes:
         side, line = o.params.get("direction"), o.params.get("line")
-        if side not in ("over", "under") or line is None or side in roles.values():
+        if (side not in ("over", "under") or line is None
+                or not math.isfinite(line) or line < 0 or side in roles.values()):
             return None, {}, "neočakávané výsledky over/under"
         roles[o.id] = side
         lines.add(line)
@@ -957,6 +978,8 @@ def _market_classification(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | No
         return None, {}, "trh iného zápasu"
     if fx.id.startswith(("ufo:otrt:", "ufo:race:")):
         return None, {}, "vyhodnotenie nezápasovej ponuky neoverené"
+    if len({o.id for o in m.outcomes}) != len(m.outcomes):
+        return None, {}, "duplicitné ID výsledkov"
     return classify(fx, m)
 
 
@@ -966,7 +989,14 @@ def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
     extra = {k: v for k, v in (("type_name", m.market_type_name), ("kind", m.kind), ("variant", m.variant),
                                ("specifiers", m.specifiers), ("group", m.synthetic_group_key),
                                ("overview", m.overview)) if v is not None}
-    return Market(m.id, m.name, tuple(_selection(o, roles.get(o.id)) for o in m.outcomes),
+    seen_sids: set[str] = set()
+    unique_outcomes = []
+    for o in m.outcomes:
+        if o.id in seen_sids:
+            continue
+        seen_sids.add(o.id)
+        unique_outcomes.append(o)
+    return Market(m.id, m.name, tuple(_selection(o, roles.get(o.id) if sem else None) for o in unique_outcomes),
                   type_id=m.market_type_id, semantics=sem, note=note, observed_at=m.received_at,
                   transport=f"{m.source}:{m.endpoint}", confirmed_at=confirmed_at, max_age=max_age, extra=extra)
 
@@ -983,13 +1013,39 @@ def _closed_reason(fx: fm.Fixture, markets: tuple[fm.Market, ...], live: bool) -
     return None
 
 
+def _safe_start_sec(start_ms: int | None) -> float | None:
+    if start_ms is None or isinstance(start_ms, bool) or not isinstance(start_ms, int):
+        return None
+    try:
+        sec = start_ms / 1000
+    except OverflowError:
+        return None
+    return sec if math.isfinite(sec) else None
+
+
+def _sportradar_ref(ids: tuple) -> dict[str, str]:
+    for val in ids:
+        if type(val) is int and 0 < val < 10**18:
+            return {"sportradar": str(val)}
+        if isinstance(val, str) and val.strip():
+            return {"sportradar": val.strip()}
+    return {}
+
+
 def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *, live: bool, confirmed_at: float,
             max_age: float, complete: bool = True, source: str = fm.REST,
             market_time: Callable[[fm.Market], tuple[float | None, float | None]] | None = None,
             score: str | None = None, clock: str | None = None) -> Fixture:
     """`market_time(trh) -> (confirmed_at, max_age)` pre zdroje, ktoré trhy potvrdzujú v inom rytme než
     zápas (PREMATCH prehľad vs. detail); None = platí potvrdenie zápasu."""
-    markets = tuple(markets)
+    seen_mids: set[str] = set()
+    dedup_markets: list[fm.Market] = []
+    for m in markets:
+        if m.id in seen_mids:
+            continue
+        seen_mids.add(m.id)
+        dedup_markets.append(m)
+    markets = tuple(dedup_markets)
     sport = SPORTS.get(fx.sport_id or "")
     closed = _closed_reason(fx, markets, live)
     esport_game = ESPORT_GAMES.get(fx.sport_id or "")
@@ -1011,7 +1067,7 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         max_age=max_age,
         markets=tuple(market(fx, m, *(market_time(m) if market_time else (None, None))) for m in markets),
         sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
-        home=fx.home, away=fx.away, start=None if fx.start_ms is None else fx.start_ms / 1000, live=live,
+        home=fx.home, away=fx.away, start=_safe_start_sec(fx.start_ms), live=live,
         status=SUSPENDED if closed else OPEN,
         complete=complete, observed_at=fx.received_at, url=validated_url,
         participant_ids=pair if any(pair) and not ambiguous_roles else None, identity_conflict=ambiguous_roles,
@@ -1020,4 +1076,4 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         # validation.md §2): každé spoločné ID s Tipos StatisticsExternalId malo rovnaký šport aj presný
         # začiatok a zhodných účastníkov. Kotvy aj tak prechádzajú sanity vetom (anchors._decide).
         # V záznamoch nesie každý zápas práve jedno ID (72/80, žiadne s viacerými – recorded()).
-        refs={"sportradar": str(ids[0])} if (ids := list(fx.sportradar_ids)) else {})
+        refs=_sportradar_ref(fx.sportradar_ids))

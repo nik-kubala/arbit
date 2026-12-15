@@ -1887,6 +1887,74 @@ def test_wave1_deep_link_contract_and_adapter():
     assert res.best_navigation_url == "https://www.nike.sk/tipovanie/futbal" and res.native_event_id == "1019828022"
     assert res.betslip_url is None
 
+def test_fuzz_parser_regressions():
+    from ...ingestion.contract import ContractError, bad_markets, fixture_problems
+    from .mapping import merge_catalogue, merge_markets
+
+    # 1. Missing/empty/None sportEventId raises ContractError instead of emitting id="" or "None"
+    for bad_ev in ({"sportId": "1"}, {"sportEventId": None, "sportId": "1"}, {"sportEventId": "", "sportId": "1"}):
+        try:
+            prematch_fixture(bad_ev, [], AT, "/futbal")
+            assert False, f"expected ContractError for {bad_ev}"
+        except ContractError:
+            pass
+
+    # 2. Non-list participants, non-dict bets, negative betCount, empty/dup betId & /double collision, huge betParams
+    ev = {
+        "sportEventId": "ev-fuzz-1", "sportId": "1", "matchTemplate": "H2H",
+        "participants": None, "betCount": -1,
+    }
+    bets = [
+        None,
+        123,
+        {"betId": "", "sportEventId": "ev-fuzz-1", "marketId": 361, "bettingState": "RUNNING",
+         "selectionGrid": [[{"type": "selection", "tip": "49", "name": "A", "odds": 2.0, "enabled": True, "locked": False}]]},
+        {"betId": "b1", "sportEventId": "ev-fuzz-1", "marketId": 3675, "bettingState": "RUNNING",
+         "betParams": 123,
+         "selectionGrid": [[{"type": "selection", "tip": "", "name": "A", "odds": 2.0, "enabled": True, "locked": False},
+                            {"type": "selection", "tip": "49", "name": "menej ako 2.5", "odds": 1.9, "enabled": True, "locked": False}]]},
+        {"betId": "b1", "sportEventId": "ev-fuzz-1", "marketId": 3675, "bettingState": "RUNNING",
+         "betParams": [10**400],
+         "selectionGrid": [[{"type": "selection", "tip": "50", "name": "viac ako 2.5", "odds": 1.9, "enabled": True, "locked": False}]]},
+    ]
+    fx = prematch_fixture(ev, bets, AT, "/futbal", complete=True)
+    assert fixture_problems(fx) == [], fixture_problems(fx)
+    assert bad_markets(fx) == {}, bad_markets(fx)
+    assert fx.declared_markets is None
+    # Non-list betParams must not crash merge_catalogue / merge_markets (_definition)
+    assert len(merge_catalogue(fx.markets, fx.markets)) == len(fx.markets)
+    assert len(merge_markets(fx.markets, fx.markets)) == len(fx.markets)
+
+    # 3. Overflowing betParams & huge trailing line & /double collision
+    ev2 = {"sportEventId": "ev-fuzz-2", "sportId": "1", "matchTemplate": "H2H", "participants": ["Slovan", "Trnava"]}
+    huge = "9" * 400 + ".5"
+    bets2 = [
+        {"betId": "b_ovf", "sportEventId": "ev-fuzz-2", "marketId": 3675, "bettingState": "RUNNING",
+         "betParams": [10**400],
+         "selectionGrid": [[
+             {"type": "selection", "tip": "49", "name": f"menej ako {huge}", "odds": 10**400, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "50", "name": f"viac ako {huge}", "odds": 1.9, "enabled": True, "locked": False},
+         ]]},
+        {"betId": "b_dc", "sportEventId": "ev-fuzz-2", "marketId": 361, "bettingState": "RUNNING",
+         "selectionGrid": [[
+             {"type": "selection", "tip": "49", "name": "Slovan", "odds": 2.1, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "88", "name": "remíza", "odds": 3.2, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "50", "name": "Trnava", "odds": 3.4, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "52", "name": "1X", "odds": 1.3, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "51", "name": "12", "odds": 1.25, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "53", "name": "X2", "odds": 1.7, "enabled": True, "locked": False},
+         ]]},
+        {"betId": "b_dc/double", "sportEventId": "ev-fuzz-2", "marketId": 122, "bettingState": "RUNNING",
+         "selectionGrid": [[
+             {"type": "selection", "tip": "49", "name": "áno", "odds": 1.8, "enabled": True, "locked": False},
+             {"type": "selection", "tip": "50", "name": "nie", "odds": 2.0, "enabled": True, "locked": False},
+         ]]},
+    ]
+    fx2 = prematch_fixture(ev2, bets2, AT, "/futbal", complete=True)
+    assert fixture_problems(fx2) == [] and bad_markets(fx2) == {}, bad_markets(fx2)
+    assert next(m for m in fx2.markets if m.id == "b_ovf").semantics is None
+
+
 def run():
     test_recordings()
     test_recorded_identity_survives_export_and_conflict_delta()
@@ -1938,6 +2006,7 @@ def run():
     test_wave1_srl_exclusion_and_esports_preserved()
     test_wave1_nodate_multimenu_sweep_single_market_and_incomplete_plan()
     test_wave1_deep_link_contract_and_adapter()
+    test_fuzz_parser_regressions()
     print("Niké CDP: všetky regresie a Wave 1 v2 testy prešli ✅")
 
 if __name__ == "__main__":

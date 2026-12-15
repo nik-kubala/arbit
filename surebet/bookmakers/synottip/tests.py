@@ -1143,6 +1143,77 @@ def test_started_match_not_exported_as_prematch():
 
 
 
+def test_fuzz_mapping_regressions():
+    from ...ingestion.contract import ContractError, bad_markets, fixture_problems
+
+    at = 1795000000.0
+    # 1. Invalid odds: Inf, NaN, 10**400, 1.0004 (rounds to 1.0) must never crash or emit invalid price
+    for bad_rate in (float("inf"), float("-inf"), float("nan"), 10**400, 1.0004, 1.0, 0, -1.5, True):
+        sel = mapping.selection({"TipID": "s1", "Name": "1", "Rate": bad_rate}, None)
+        assert sel.price is None, (bad_rate, sel.price)
+
+    # 2. Missing/empty fixture Id raises ContractError
+    path = ({"Id": "28", "Name": "Futbal"},)
+    for bad_ev in ({"Name": "A - B"}, {"Id": None, "Name": "A - B"}, {"Id": "", "Name": "A - B"}):
+        try:
+            mapping.prematch("Futbal", path, bad_ev, confirmed_at=at, max_age=300.0, observed_at=at)
+            assert False, f"expected ContractError for {bad_ev}"
+        except ContractError:
+            pass
+
+    # 3. Non-int DetailCount, non-finite/bool/huge Date, huge EH digits, negative/inf totals, dup/empty IDs
+    huge_num = "9" * 4500
+    huge_line = "9" * 400 + ".5"
+    ev = {
+        "Id": 3925289, "Name": "Slovan - Trnava",
+        "Date": {"Value": float("nan")},
+        "DetailCount": {"bad": 1},
+        "GameGroups": [
+            None,
+            {"ID": 1, "Name": "Main", "Games": [
+                None,
+                {"ID": "22", "Name": f"Handicap {huge_num}:1", "Details": [{"ID": 1, "OddsList": [
+                    {"TipID": "1", "Name": "Tím 1", "Rate": 2.0},
+                    {"TipID": "2", "Name": "Remíza", "Rate": 3.0},
+                    {"TipID": "3", "Name": "Tím 2", "Rate": 3.5},
+                ]}]},
+                {"ID": "25", "Name": "Celkový počet gólov", "Details": [
+                    {"ID": 2, "OddsList": [
+                        {"TipID": "1", "Name": "Pod (-2.5)", "Rate": 1.9},
+                        {"TipID": "2", "Name": "Nad (-2.5)", "Rate": 1.9},
+                    ]},
+                    {"ID": 3, "OddsList": [
+                        {"TipID": "1", "Name": f"Pod ({huge_line})", "Rate": 1.9},
+                        {"TipID": "2", "Name": f"Nad ({huge_line})", "Rate": 1.9},
+                    ]},
+                ]},
+                {"ID": "44", "Name": "1x2 a celkový počet gólov", "Details": [{"ID": 4, "OddsList": [
+                    {"TipID": "1", "Name": "Tím 1 a nad (-1.5)", "Rate": 2.5},
+                ]}]},
+                {"ID": "19d1", "Name": "Zápas", "Details": [
+                    {"ID": True, "OddsList": []},
+                    {"ID": "", "OddsList": []},
+                    {"ID": 5, "OddsList": [
+                        {"TipID": "", "Name": "1", "Rate": 2.0},
+                        {"TipID": "dup", "Name": "0", "Rate": 3.0},
+                        {"TipID": "dup", "Name": "2", "Rate": 3.5},
+                    ]},
+                ]},
+            ]},
+        ],
+    }
+    fx = mapping.prematch("Futbal", path, ev, confirmed_at=at, max_age=300.0, observed_at=at)
+    assert fixture_problems(fx) == [], fixture_problems(fx)
+    assert bad_markets(fx) == {}, bad_markets(fx)
+    assert fx.start is None and fx.declared_markets is None
+    assert all(m.semantics is None for m in fx.markets)
+    # Date.Value = True / 10**400 must not emit 0.001 or raise OverflowError
+    for bad_date in ({"Value": True}, {"Value": 10**400}, {"Value": float("inf")}):
+        fx_d = mapping.prematch("Futbal", path, {"Id": 1, "Name": "A - B", "Date": bad_date},
+                                confirmed_at=at, max_age=300.0, observed_at=at)
+        assert fx_d.start is None
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

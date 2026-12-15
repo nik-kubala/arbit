@@ -424,6 +424,39 @@ def test_brotli_fallback():
     assert http.get("/c").data == [4]
 
 
+def test_fuzz_regressions() -> None:
+    from .parse import number, parse_odds, parse_outcome
+
+    # Huge int odds must return None instead of crashing with OverflowError
+    assert parse_odds(10**400) is None
+    assert parse_odds(-(10**400)) is None
+    # Huge numeric text must return None instead of float('inf')
+    assert number("9" * 400 + ".5") is None
+    # Deeply nested specifiers/extra must not trigger RecursionError in ValuePool._key
+    deep: object = "leaf"
+    for _ in range(1200):
+        deep = {"k": deep}
+    out = parse_outcome({"id": "o1", "name": "1", "odds": 2.0, "displayType": "OPEN", "specifiers": deep}, "m1", Issues())
+    assert out is not None and out.odds == 2.0
+    # Extreme start_ms in build_event must not crash with OverflowError/OSError
+    fx = parse_fixture({
+        "id": "ufo:mtch:extreme", "sportId": "ufo:sprt:0w", "name": "A - B",
+        "participants": [{"id": "1", "name": "A", "type": "HOME"}, {"id": "2", "name": "B", "type": "AWAY"}],
+        "startDatetime": 10**400, "status": "ACTIVE",
+    }, "REST", T_HAR)
+    assert fx is not None
+    mkts, _ = parse_markets([{
+        "id": "m1", "fixtureId": "ufo:mtch:extreme", "marketTypeId": "ufo:mtyp:0w-00",
+        "syntheticGroupKey": "match", "name": "Výsledok zápasu",
+        "outcomes": [
+            {"id": "o1", "name": "1", "odds": 2.1, "displayType": "OPEN"},
+            {"id": "o2", "name": "0", "odds": 3.2, "displayType": "OPEN"},
+            {"id": "o3", "name": "2", "odds": 3.4, "displayType": "OPEN"},
+        ],
+    }], "REST", "detail", T_HAR)
+    assert build_event(fx, "Liga", mkts, lambda _m: T_HAR, False) is None
+
+
 def run() -> None:
     test_parser_full_detail()
     test_parser_robustness()
@@ -434,6 +467,7 @@ def run() -> None:
     test_http_client()
     test_http_transport()
     test_brotli_fallback()
+    test_fuzz_regressions()
     print("Fortuna parser/normalizácia/HTTP: testy prešli – OK")
 
 

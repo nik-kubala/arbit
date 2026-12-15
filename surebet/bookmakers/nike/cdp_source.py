@@ -393,17 +393,20 @@ class CaptureSource:
         else:
             day = None
         valid = [e for e in events if isinstance(e, dict) and isinstance(e.get("sportEventId"), (str, int))
-                 and not isinstance(e.get("sportEventId"), bool) and e.get("sportId") is not None]
-        ids = {str(e["sportEventId"]) for e in valid}
+                 and not isinstance(e.get("sportEventId"), bool) and str(e["sportEventId"]).strip()
+                 and isinstance(e.get("sportId"), (str, int)) and not isinstance(e.get("sportId"), bool)
+                 and str(e["sportId"]).strip()]
+        ids = {str(e["sportEventId"]).strip() for e in valid}
         boxes = data.get("boxes")
         specials = {bid for box in (boxes if isinstance(boxes, list) else ())
                     if isinstance(box, dict) and box.get("special") is True and isinstance(box.get("betIds"), list)
                     for bid in box["betIds"] if isinstance(bid, str)}
         grouped: dict[str, list[dict]] = {eid: [] for eid in ids}
         for b in bets:
-            if (isinstance(b, dict) and isinstance(b.get("betId"), str) and b.get("marketId") is not None
-                    and isinstance(b.get("selectionGrid"), list) and str(b.get("sportEventId")) in ids):
-                grouped[str(b["sportEventId"])].append(b)
+            if (isinstance(b, dict) and isinstance(b.get("betId"), str) and b["betId"].strip()
+                    and b.get("marketId") is not None and not isinstance(b.get("marketId"), (bool, list, dict))
+                    and isinstance(b.get("selectionGrid"), list) and str(b.get("sportEventId")).strip() in ids):
+                grouped[str(b["sportEventId"]).strip()].append(b)
         with self._lock:
             # Pri multi-menu odpovedi priradí udalosť k jej skutočnému koreňovému slugu podľa sportId z katalógu.
             sid_to_slug: dict[str, str] = {}

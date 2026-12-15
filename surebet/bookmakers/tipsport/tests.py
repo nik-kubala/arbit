@@ -1005,6 +1005,71 @@ def _live_snapshot(clock: _Clock) -> dict:
         rx.stop()
 
 
+def test_fuzz_mapping_and_native_detail_regressions():
+    from ...ingestion.contract import ContractError, bad_markets, fixture_problems
+    from . import native_detail
+
+    at = 1797158000.0
+    # 1. Invalid odds: Inf, NaN, 10**400 must never crash or emit price=Inf
+    for bad_odd in (float("inf"), float("-inf"), float("nan"), 10**400, 1.0, 0, -2.0, True):
+        sel = mapping.selection({"opp_id": 1, "label": "1", "name": "H", "odd": bad_odd, "betting_enabled": True}, None)
+        assert sel.price is None, (bad_odd, sel.price)
+
+    # 2. sport() must not crash on inf/nan/10**400 or accept bool
+    assert mapping.sport(float("inf"))[0] is None
+    assert mapping.sport(True)[0] is None
+    assert mapping.sport(10**400)[0] is None
+
+    # 3. Missing/empty match_id raises ContractError
+    for bad_m in ({}, {"match_id": None}, {"match_id": ""}):
+        try:
+            mapping.fixture(bad_m, live=False, confirmed_at=at, max_age=300.0, complete=True, transport="CDP")
+            assert False, f"expected ContractError for {bad_m}"
+        except ContractError:
+            pass
+
+    # 4. Non-finite updated_at, non-iterable markets/selections/event_stat_ids, bad source, dup/empty ids
+    match = {
+        "match_id": 8485447, "name": "Home - Away", "super_sport_id": 16,
+        "event_stat_ids": None, "event_table_groups": 123,
+        "markets": [
+            None,
+            {"event_id": "", "name": "Bad", "event_group_id": "WINNER_3W-1/1", "selections": []},
+            {"event_id": None, "name": "Bad2", "event_group_id": "WINNER_3W-1/1", "selections": []},
+            {"event_id": 1001, "name": "Výsledok zápasu", "event_group_id": "WINNER_3W-1/1",
+             "source": "not-dict",
+             "selections": [
+                 None,
+                 {"opp_id": 10, "label": "1", "name": "Home", "odd": float("inf"), "betting_enabled": True, "updated_at": float("nan")},
+                 {"opp_id": 10, "label": "0", "name": "Draw", "odd": 3.0, "betting_enabled": True, "updated_at": float("inf")},
+                 {"opp_id": "", "label": "2", "name": "Away", "odd": 3.5, "betting_enabled": True, "updated_at": 10**400},
+             ]},
+            {"event_id": 1001, "name": "Dup market", "event_group_id": "WINNER_3W-1/1", "selections": 123},
+        ],
+    }
+    fx = mapping.fixture(match, live=False, confirmed_at=at, max_age=300.0, complete=True, transport="CDP")
+    assert fixture_problems(fx) == [], fixture_problems(fx)
+    assert bad_markets(fx) == {}, bad_markets(fx)
+    assert fx.observed_at == 0.0
+    assert len(fx.markets) == 1 and fx.markets[0].semantics is None
+
+    # 5. native_detail.parse_detail must not emit NaN/Inf or crash with OverflowError on 10**400 odd
+    detail_body = {
+        "match": {
+            "id": 999, "nameFull": "A - B", "superSportId": 16, "competitionId": 1,
+            "eventTables": [{
+                "id": "t1", "eventStatId": "WINNER_3W-1/1", "name": "Výsledok zápasu",
+                "boxes": [{"id": "b1", "cells": [
+                    {"id": 1, "eventId": 10, "oppNumber": "1", "name": "A", "odd": float("inf"), "active": True},
+                    {"id": 2, "eventId": 10, "oppNumber": "2", "name": "B", "odd": 10**400, "active": True},
+                ]}],
+            }],
+        }
+    }
+    _mid, row = native_detail.parse_detail(detail_body, at)
+    assert all(s["odd"] is None for m in row["markets"] for s in m["selections"])
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

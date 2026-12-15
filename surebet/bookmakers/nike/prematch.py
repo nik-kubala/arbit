@@ -106,14 +106,17 @@ def _ingest(page: dict, events: dict[str, Entry], gaps: list[str], scope: str, a
     (iba ak normal neexistuje). Zlúčenie s existujúcim eventom
     spája bets/raw_bets podľa ID (novšie zachytenie vyhráva) a preberie čas novej stránky.
     """
-    boxes = [b for b in page.get("boxes") or [] if isinstance(b, dict)]
+    raw_boxes = page.get("boxes")
+    boxes = [b for b in raw_boxes if isinstance(b, dict)] if isinstance(raw_boxes, list) else []
     bets: dict[str, dict] = {}
-    for b in page.get("bets") or []:
-        if isinstance(b, dict) and isinstance(b.get("betId"), str) and b["betId"] not in bets:
+    raw_bets = page.get("bets")
+    for b in raw_bets if isinstance(raw_bets, list) else ():
+        if isinstance(b, dict) and isinstance(b.get("betId"), str) and b["betId"] and b["betId"] not in bets:
             bets[b["betId"]] = b
     sport_events: dict[str, dict] = {}
-    for e in page.get("sportEvents") or []:
-        if isinstance(e, dict) and isinstance(e.get("sportEventId"), str):
+    raw_events = page.get("sportEvents")
+    for e in raw_events if isinstance(raw_events, list) else ():
+        if isinstance(e, dict) and isinstance(e.get("sportEventId"), str) and e["sportEventId"]:
             sport_events.setdefault(e["sportEventId"], e)
     if not boxes and not bets and not sport_events:
         if scope != "global":              # globálna stránka prázdna = nič extra, nie je to anomaly
@@ -121,12 +124,15 @@ def _ingest(page: dict, events: dict[str, Entry], gaps: list[str], scope: str, a
     for box in boxes:
         if not isinstance(box.get("boxId"), str):
             gaps.append(f"{scope}: box bez ID")
-        if any(b not in bets for b in box.get("betIds") or []):
+        raw_bids = box.get("betIds")
+        if isinstance(raw_bids, list) and any(not isinstance(b, str) or b not in bets for b in raw_bids):
             gaps.append(f"{scope}: betIds mimo bets")
-        if any(e not in sport_events for e in box.get("sportEventIds") or []):
+        raw_eids = box.get("sportEventIds")
+        if isinstance(raw_eids, list) and any(not isinstance(e, str) or e not in sport_events for e in raw_eids):
             gaps.append(f"{scope}: sportEventIds mimo sportEvents")
     specials_ids = {b for box in boxes if box.get("special") is True
-                    for b in (box.get("betIds") or []) if isinstance(b, str)}
+                    and isinstance(box.get("betIds"), list)
+                    for b in box["betIds"] if isinstance(b, str)}
     by_event: dict[str, list[str]] = {}
     for bid, b in bets.items():
         eid = b.get("sportEventId")
@@ -140,7 +146,8 @@ def _ingest(page: dict, events: dict[str, Entry], gaps: list[str], scope: str, a
         promo = box.get("special") is True
         if not isinstance(box.get("boxId"), str):
             continue
-        for e in box.get("sportEventIds") or []:
+        raw_eids = box.get("sportEventIds")
+        for e in raw_eids if isinstance(raw_eids, list) else ():
             if isinstance(e, str) and e in sport_events:
                 if promo and e not in promo_box:
                     promo_box[e] = box["boxId"]

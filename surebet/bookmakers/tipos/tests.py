@@ -3310,6 +3310,94 @@ def test_wave1_compression_readiness_and_game_info_dropped():
     assert susp_sel.status == "suspended" and susp_sel.price == 1.85
 
 
+def test_fuzz_tipos_parser_and_pb_regressions():
+    import base64
+    from ...ingestion.contract import ContractError, bad_markets, fixture_problems
+
+    # 1. Invalid odds: Inf, 10**400, and 1.0004 (rounds to 1.0!) must never crash or emit price <= 1.0 / Inf
+    for bad_rate in (float("inf"), float("-inf"), float("nan"), 10**400, 1.0004, 1.0, 0, -2.0, True):
+        sel = mapping.selection({"TipID": "t1", "Name": "1", "Rate": bad_rate, "State": 2}, role=None)
+        assert sel.price is None, (bad_rate, sel.price)
+
+    # 2. Protobuf wire-type mismatch & overlong varint must raise ApiError cleanly (never AttributeError downstream)
+    bad_wire = base64.b64encode(b"\x08\x2a").decode("ascii")  # field 1 (EventTree message) with varint wire=0
+    try:
+        api.decode({"ReturnValue": bad_wire}, "Events")
+        assert False, "expected ApiError on wire-type mismatch"
+    except api.ApiError:
+        pass
+    overlong_varint = base64.b64encode(b"\x08" + b"\x80" * 20 + b"\x01").decode("ascii")
+    try:
+        api.decode({"ReturnValue": overlong_varint}, "Events")
+        assert False, "expected ApiError on overlong varint"
+    except api.ApiError:
+        pass
+    # walk / available / game_ids must survive malformed non-dict trees
+    assert list(api.walk({"Categories": [123, {"Base": "bad", "Categories": 456}]})) == []
+    assert api.available({"AvailableGames": [None, {"Id": "bad"}, {"Id": True}, {"Id": 19}]}) == {19}
+
+    # 3. Missing/empty fixture Id raises ContractError
+    path = ({"Id": "28", "Name": "Futbal"},)
+    for bad_ev in ({"Name": "A - B"}, {"Id": None, "Name": "A - B"}, {"Id": "", "Name": "A - B"}):
+        try:
+            mapping.prematch("28", path, bad_ev, confirmed_at=CAPTURE_AT, max_age=300.0, observed_at=CAPTURE_AT)
+            assert False, f"expected ContractError for {bad_ev}"
+        except ContractError:
+            pass
+
+    # 4. Huge euro handicap (>4300 digits), negative/inf totals, reversed interval ("5-2"), dup/empty IDs, Date=True/10**400
+    huge_num = "9" * 4500
+    huge_line = "9" * 400 + ".5"
+    ev = {
+        "Id": 2968621, "Name": "Slovan - Trnava", "Date": {"Value": 10**400}, "DetailCount": 1.5,
+        "GameGroups": [
+            None,
+            {"ID": 1, "Name": "Main", "Games": [
+                None,
+                {"ID": "22", "Name": f"Handicap {huge_num}:1", "Details": [{"ID": 1, "OddsList": [
+                    {"TipID": "1", "Name": f"Tím 1 ({huge_num}:1)", "Rate": 2.0, "State": 2},
+                    {"TipID": "2", "Name": f"X ({huge_num}:1)", "Rate": 3.0, "State": 2},
+                    {"TipID": "3", "Name": f"Tím 2 ({huge_num}:1)", "Rate": 3.5, "State": 2},
+                ]}]},
+                {"ID": "25", "Name": "Celkový počet gólov", "Details": [
+                    {"ID": 2, "OddsList": [
+                        {"TipID": "1", "Name": "Pod (-2.5)", "Rate": 1.9, "State": 2},
+                        {"TipID": "2", "Name": "Nad (-2.5)", "Rate": 1.9, "State": 2},
+                    ]},
+                    {"ID": 3, "OddsList": [
+                        {"TipID": "1", "Name": f"Pod ({huge_line})", "Rate": 1.9, "State": 2},
+                        {"TipID": "2", "Name": f"Nad ({huge_line})", "Rate": 1.9, "State": 2},
+                    ]},
+                ]},
+                {"ID": "32", "Name": "Rozpätie gólov", "Details": [{"ID": 4, "OddsList": [
+                    {"TipID": "1", "Name": "5-2", "Rate": 2.5, "State": 2},
+                ]}]},
+                {"ID": "44", "Name": "1x2 a celkový počet gólov", "Details": [{"ID": 5, "OddsList": [
+                    {"TipID": "1", "Name": "Tím 1 a nad (-1.5)", "Rate": 2.5, "State": 2},
+                ]}]},
+                {"ID": "19d1", "Name": "Zápas", "Details": [
+                    {"ID": ["unhashable"], "OddsList": []},
+                    {"ID": "", "OddsList": []},
+                    {"ID": 6, "OddsList": [
+                        {"TipID": "", "Name": "1", "Rate": 2.0, "State": 2},
+                        {"TipID": "dup", "Name": "X", "Rate": 3.0, "State": 2},
+                        {"TipID": "dup", "Name": "2", "Rate": 3.5, "State": 2},
+                    ]},
+                ]},
+            ]},
+        ],
+    }
+    fx = mapping.prematch("28", path, ev, confirmed_at=CAPTURE_AT, max_age=300.0, observed_at=CAPTURE_AT)
+    assert fixture_problems(fx) == [], fixture_problems(fx)
+    assert bad_markets(fx) == {}, bad_markets(fx)
+    assert fx.start is None and fx.declared_markets is None
+    assert all(m.semantics is None for m in fx.markets)
+    # Date.Value = True must NOT become 0.001
+    fx_bool = mapping.prematch("28", path, {"Id": 1, "Name": "A - B", "Date": {"Value": True}},
+                               confirmed_at=CAPTURE_AT, max_age=300.0, observed_at=CAPTURE_AT)
+    assert fx_bool.start is None
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

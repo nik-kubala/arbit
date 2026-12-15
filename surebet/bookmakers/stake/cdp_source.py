@@ -56,9 +56,13 @@ _PASS_KEEP = 600.0           # neúplný prechod sa po 10 min zahodí (nikdy sa 
 
 
 def _ts(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if value > 0 else None
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and f > 0 else None
 
 
 class _Entry:
@@ -184,12 +188,10 @@ class CaptureSource:
                 if page is None and more is None and token is None:
                     self._ingest(sport, path, tournament, rows, at, order, light, detail, total)
                 elif (isinstance(page, bool) or not isinstance(page, int) or not 0 <= page < _PAGES_MAX
-                        or not isinstance(more, bool)
-                        or isinstance(token, bool) or not isinstance(token, (int, float))
-                        or not math.isfinite(token) or token <= 0):
+                        or not isinstance(more, bool) or _ts(token) is None):
                     bad = "parse_error"
                 else:
-                    self._page(sport, path, tournament, rows, at, order, light, total, page, more, float(token))
+                    self._page(sport, path, tournament, rows, at, order, light, total, page, more, _ts(token))
                 count = (tournament or {}).get("fixtureCount")
                 if bad is None and type(count) is int and count >= 0 and not detail:
                     old_count = self._counts.get((sport, path))

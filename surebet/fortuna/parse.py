@@ -82,8 +82,10 @@ class ValuePool:
         return frozen
 
     @classmethod
-    def _key(cls, value: Any) -> Any:
+    def _key(cls, value: Any, _depth: int = 0) -> Any:
         """Hashovateľný kľúč pre ValuePool bez json.dumps (typy rozlíšené, aby 1 != True)."""
+        if _depth > 32:
+            return None
         t = type(value)
         if t is str:
             return value
@@ -92,7 +94,7 @@ class ValuePool:
         if t is list or t is tuple:
             parts = []
             for x in value:
-                k = cls._key(x)
+                k = cls._key(x, _depth + 1)
                 if k is None:
                     return None
                 parts.append(k)
@@ -102,7 +104,7 @@ class ValuePool:
             for k, v in value.items():
                 if not isinstance(k, str):
                     return None
-                vk = cls._key(v)
+                vk = cls._key(v, _depth + 1)
                 if vk is None:
                     return None
                 items.append((k, vk))
@@ -110,13 +112,15 @@ class ValuePool:
             return (dict, tuple(items))
         return None
 
-    def _freeze(self, value: Any) -> Any:
+    def _freeze(self, value: Any, _depth: int = 0) -> Any:
+        if _depth > 32:
+            return value
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, (list, tuple)):
-            return tuple(self._freeze(x) for x in value)
+            return tuple(self._freeze(x, _depth + 1) for x in value)
         if isinstance(value, dict):
-            return {self.text(k) if isinstance(k, str) else k: self._freeze(x) for k, x in value.items()}
+            return {self.text(k) if isinstance(k, str) else k: self._freeze(x, _depth + 1) for k, x in value.items()}
         return value
 
 
@@ -177,9 +181,10 @@ def _names(raw: Any) -> tuple[str, str]:
 
 def number(text: str) -> float | None:
     try:
-        return float(text.replace(",", "."))
-    except (AttributeError, ValueError):
+        v = float(text.replace(",", "."))
+    except (AttributeError, ValueError, OverflowError):
         return None
+    return v if math.isfinite(v) else None
 
 
 def parse_odds(value: Any) -> float | None:
@@ -187,7 +192,7 @@ def parse_odds(value: Any) -> float | None:
         return None
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and v > 1.0 else None
 

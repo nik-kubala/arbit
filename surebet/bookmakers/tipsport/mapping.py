@@ -13,13 +13,15 @@ a dôvod v `note`. Kľúče scannera (h2h, totals_2.5 …) sem nepatria – vzni
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping
 
 from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME,
-                                   REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection, Semantics)
+                                   REGULATION, SUSPENDED, TOTALS, WINNER, ContractError, Fixture, Market, Selection,
+                                   Semantics, valid_price)
 from . import INFO
 
 SITE = "https://www.tipsport.sk"
@@ -271,12 +273,27 @@ KNOWN_UNMAPPED: dict[str, str] = {
 UNVERIFIED = "typ trhu nie je overený"
 
 
+def _clean_id(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    if isinstance(value, int) and abs(value) >= 10**30:
+        return None
+    s = str(value).strip()
+    return s or None
+
+
+def _seq(value: Any) -> list[Any] | tuple[Any, ...]:
+    return value if isinstance(value, (list, tuple)) else ()
+
+
 def sport(super_sport_id: Any) -> tuple[str | None, str]:
     """-> (šport scannera alebo None, natívne ID športu ako `sport_raw`)."""
     raw = "" if super_sport_id is None else str(super_sport_id)
+    if isinstance(super_sport_id, bool):
+        return None, raw
     try:
         key = int(super_sport_id)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, raw
     return SPORTS.get(key), raw
 
@@ -294,7 +311,7 @@ def family(code: str) -> str:
 
 
 def _labels(raw_market: Mapping[str, Any]) -> list[str]:
-    return [str(sel.get("label") or "") for sel in raw_market.get("selections") or ()]
+    return [str(sel.get("label") or "") for sel in _seq(raw_market.get("selections")) if isinstance(sel, Mapping)]
 
 
 def _period(period_from: str, segment: Any) -> str | None:
@@ -313,7 +330,10 @@ def _totals_labels(labels: list[str]) -> tuple[float, dict[str, str]] | None:
         match = _TOTALS_LABEL.match(label)
         if match is None or match.group(1) in values:
             return None
-        values[match.group(1)] = float(match.group(2))
+        val = float(match.group(2))
+        if not math.isfinite(val) or val < 0:
+            return None
+        values[match.group(1)] = val
         roles[label] = "over" if match.group(1) == "+" else "under"
     if set(values) != {"+", "-"} or values["+"] != values["-"]:
         return None
@@ -329,6 +349,8 @@ def _handicap_labels(labels: list[str]) -> tuple[float, dict[str, str]] | None:
         if match is None or match.group(1) in sides:
             return None
         value = float(match.group(3))
+        if not math.isfinite(value):
+            return None
         sides[match.group(1)] = -value if match.group(2) == "-" else value
         roles[label] = "home" if match.group(1) == "1" else "away"
     if set(sides) != {"1", "2"} or sides["1"] != -sides["2"]:
@@ -343,7 +365,7 @@ def _half_step(line: float) -> bool:
     delí vklad na dve čiary (split-stake; v detaile ju označuje `box.quarterLine=True`, archív
     probe-19). Ani jedna nie je binárna noha, ktorú scanner porovnáva.
     """
-    return abs((line * 2) % 2 - 1) < 1e-9
+    return math.isfinite(line) and math.isfinite(line * 2) and abs((line * 2) % 2 - 1) < 1e-9
 
 
 def _lined(rule: LinedRule, sport_name: str | None, labels: list[str],
@@ -499,19 +521,29 @@ def _timestamp(value: Any) -> float | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value).timestamp()
-    except ValueError:
+        ts = datetime.fromisoformat(value).timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
+    return ts if math.isfinite(ts) else None
+
+
+def _safe_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _latest(raw_market: Mapping[str, Any]) -> float | None:
-    times = [sel.get("updated_at") for sel in raw_market.get("selections") or ()]
-    return max((float(time) for time in times if isinstance(time, (int, float)) and not isinstance(time, bool)),
-               default=None)
+    times = [_safe_float(sel.get("updated_at")) for sel in _seq(raw_market.get("selections")) if isinstance(sel, Mapping)]
+    return max((t for t in times if t is not None), default=None)
 
 
 def _latest_of(markets: Iterable[Market]) -> float | None:
-    return max((market.observed_at for market in markets if market.observed_at), default=None)
+    return max((market.observed_at for market in markets if _safe_float(market.observed_at)), default=None)
 
 
 def _teams(name: Any) -> tuple[str | None, str | None]:
@@ -529,14 +561,16 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
     preto sa do stavu výberu nepremieta – ten nesie `Health` zdroja.
     """
     odd = raw.get("odd")
-    price = float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) and odd > 1 else None
+    f_odd = _safe_float(odd)
+    price = f_odd if f_odd is not None and valid_price(f_odd) else None
     enabled = raw.get("betting_enabled") is True
     extra = {"raw_odds": odd, "betting_enabled": enabled, "event_id": raw.get("event_id"),
              "date_closed": raw.get("date_closed")}
     for key in ("version", "odd_change", "opp_number", "winning"):
         if raw.get(key) is not None:
             extra[key] = raw[key]
-    return Selection(str(raw.get("opp_id")), str(raw.get("name") or raw.get("label") or ""), price,
+    sid = _clean_id(raw.get("opp_id")) or str(raw.get("opp_id"))
+    return Selection(sid, str(raw.get("name") or raw.get("label") or ""), price,
                      OPEN if enabled else SUSPENDED, role, extra)
 
 
@@ -550,14 +584,30 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
     """
     code = str(raw.get("event_group_id") or "")
     name = str(raw.get("name") or code)
-    verdict = classify_verdict(sport_name, code, raw.get("name"), _labels(raw),
-                               segment=raw.get("label"),
-                               names=[str(sel.get("name") or "") for sel in raw.get("selections") or ()],
-                               known=known)
+    raw_sels = [sel for sel in _seq(raw.get("selections")) if isinstance(sel, Mapping)]
+    sels_with_id: list[tuple[str, Mapping[str, Any]]] = []
+    seen_sids: set[str] = set()
+    dup_or_missing = False
+    for sel in raw_sels:
+        sid = _clean_id(sel.get("opp_id"))
+        if sid is None or sid in seen_sids:
+            dup_or_missing = True
+            continue
+        seen_sids.add(sid)
+        sels_with_id.append((sid, sel))
+    if dup_or_missing:
+        verdict = Verdict(None, {}, "neplatné alebo duplicitné ID výberov")
+    else:
+        verdict = classify_verdict(sport_name, code, raw.get("name"),
+                                   [str(sel.get("label") or "") for _, sel in sels_with_id],
+                                   segment=raw.get("label"),
+                                   names=[str(sel.get("name") or "") for _, sel in sels_with_id],
+                                   known=known)
     semantics, role_by_label, note = verdict.semantics, verdict.roles, verdict.note
-    selections = tuple(selection(sel, role_by_label.get(str(sel.get("label") or "")))
-                       for sel in raw.get("selections") or ())
-    endpoint = (raw.get("source") or {}).get("endpoint")
+    selections = tuple(selection(sel, role_by_label.get(str(sel.get("label") or "")) if semantics else None)
+                       for _, sel in sels_with_id)
+    raw_src = raw.get("source")
+    endpoint = raw_src.get("endpoint") if isinstance(raw_src, Mapping) else None
     offered_roles = {sel.role for sel in selections if sel.offered and sel.role}
     if semantics is not None and offered_roles != set(semantics.roles()):
         # Chýbajúci ponúknutý výsledok (napr. pozastavená remíza) robí trh neporovnateľným: engine by
@@ -569,10 +619,15 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
     extra.update({key: raw[key] for key in _NATIVE_MARKET_KEYS if key in raw})
     if verdict.evidence is not None:
         extra["classification_evidence"] = verdict.evidence
-    return Market(str(raw.get("event_id")), name, selections, type_id=code or None, status=status,
-                  semantics=semantics, note=note, observed_at=observed_at,
+    mid = _clean_id(raw.get("event_id")) or str(raw.get("event_id"))
+    obs = _safe_float(observed_at) or 0.0
+    conf = _safe_float(confirmed_at)
+    if conf is not None and conf <= 0:
+        conf = None
+    return Market(mid, name, selections, type_id=code or None, status=status,
+                  semantics=semantics, note=note, observed_at=obs,
                   transport=f"{transport}:{endpoint}" if isinstance(endpoint, str) else transport,
-                  confirmed_at=confirmed_at, max_age=max_age, extra=extra)
+                  confirmed_at=conf, max_age=max_age, extra=extra)
 
 
 def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_age: float, complete: bool,
@@ -586,6 +641,11 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
     Predzápasové trhy majú vlastný čas snímky (`market_times`); LIVE trh berie čas poslednej zmeny
     výberu, takže nezmenený obsah nemení `observed_at` a dávka ostáva potvrdením, nie celým zápasom.
     """
+    if not isinstance(match, Mapping):
+        raise ContractError("Tipsport match musí byť objekt")
+    fid = _clean_id(match.get("match_id"))
+    if fid is None:
+        raise ContractError("Tipsport match bez platného match_id")
     sport_name, sport_raw = sport(match.get("super_sport_id"))
     home, away = _teams(match.get("name"))
     teams = match.get("native_teams")
@@ -609,9 +669,20 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
                       observed_at=at or 0.0,   # bez času zmeny ostáva 0.0: token sa nesmie hýbať
                       confirmed_at=at if market_times is not None else None, max_age=age, known=known)
 
+    raw_markets: list[Mapping[str, Any]] = []
+    seen_mids: set[str] = set()
+    for item in _seq(match.get("markets")):
+        if not isinstance(item, Mapping):
+            continue
+        mid = _clean_id(item.get("event_id"))
+        if mid is None or mid in seen_mids:
+            continue
+        seen_mids.add(mid)
+        raw_markets.append(item)
+
     # Tabuľky bez kódov výsledkov (NAMED) dostanú roly z mien, ktoré v tom istom zápase doložil trh
     # s kódmi; rozpor medzi dvoma trhmi meno zneplatní (None), nikdy sa nehádá.
-    markets = [mapped(item) for item in match.get("markets") or ()]
+    markets = [mapped(item) for item in raw_markets]
     known: dict[str, str | None] = {}
     for item in markets:
         for sel in item.selections if item.semantics is not None else ():
@@ -619,7 +690,7 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
                 known[sel.name] = sel.role if known.get(sel.name, sel.role) == sel.role else None
     if known:
         markets = [m if m.semantics is not None else mapped(raw, known)
-                   for raw, m in zip(match.get("markets") or (), markets)]
+                   for raw, m in zip(raw_markets, markets)]
     score = match.get("score")
     if sport_name in SCORE_SPORTS and isinstance(score, str) and ":" in score:
         score = score.replace(":", "-", 1)
@@ -630,16 +701,17 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
              "competition_annual_id": match.get("competition_annual_id"),
              "not_started": match.get("not_started"), "ended": match.get("ended")}
     for key in ("event_stat_ids", "event_table_groups"):
-        if key in match:
+        if key in match and isinstance(match[key], (list, tuple)):
             extra[key] = list(match[key])
+    comp_id = _clean_id(match.get("competition_id"))
+    decl = declared_markets if type(declared_markets) is int and declared_markets >= 0 else None
     return Fixture(
-        id=str(match.get("match_id")), name=str(match.get("name") or ""), sport_raw=sport_raw,
+        id=fid, name=str(match.get("name") or ""), sport_raw=sport_raw,
         confirmed_at=confirmed_at, max_age=max_age, markets=tuple(markets), sport=sport_name,
-        competition=str(match.get("competition") or ""), competition_id=(
-            str(match["competition_id"]) if match.get("competition_id") is not None else None),
+        competition=str(match.get("competition") or ""), competition_id=comp_id,
         home=home, away=away, start=_timestamp(match.get("start") or match.get("date_closed")),
         live=live, status=CLOSED if live and match.get("ended") else OPEN, complete=complete,
-        declared_markets=declared_markets,
+        declared_markets=decl,
         observed_at=_latest_of(markets) or 0.0,   # čas obsahu, nie čas potvrdenia (token)
         url=f"{SITE}{url}" if isinstance(url, str) and url.startswith("/") else None,
         score=score, clock=match.get("status") if live else None,

@@ -199,12 +199,16 @@ def build_event(fixture: Fixture, league: str | None, markets: Iterable[Market],
     """Event scannera z overených trhov. None = zápas nemá mená tímov, začiatok alebo žiadny použiteľný kurz."""
     if not fixture.home or not fixture.away or fixture.start_ms is None:
         return None
+    try:
+        start_dt = datetime.fromtimestamp(fixture.start_ms / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
     norm = normalize(fixture, markets, diag)
     if not norm:
         return None
     ev = Event(id=f"fortuna:{fixture.id}", sport=sport_name(fixture.sport_id, fixture.sport_seo),
                league=league or fixture.tournament_seo or "", home=fixture.home, away=fixture.away,
-               start=datetime.fromtimestamp(fixture.start_ms / 1000, tz=timezone.utc), live=live,
+               start=start_dt, live=live,
                score=score, clock=clock)
     link = fixture.link
     for key, sides in norm.items():

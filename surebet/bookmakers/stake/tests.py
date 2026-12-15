@@ -1089,6 +1089,61 @@ def test_remote_adapter_roundtrip_via_wire():
         assert resp
 
 
+def test_fuzz_mapping_and_cdp_regressions():
+    from dataclasses import replace as _replace
+    from ...ingestion.contract import bad_markets, fixture_problems
+
+    # 1. Negative total line must remain unclassified (not Semantics(TOTALS, line=-2.5))
+    sem, roles, note = mapping.classify("soccer", 18, {"total": "-2.5"}, [12, 13])
+    assert sem is None and not roles and note is not None
+
+    # 2. Huge int odds (10**400), huge start (10**400), non-iterable group/teams/outcomes, duplicate selection IDs
+    tour = {"id": "t1", "name": "Liga", "category": {"name": "SK"}}
+    row = {
+        "id": "stake-fuzz-1", "slug": "a-vs-b", "name": "A - B", "status": "active",
+        "start": 10**400,
+        "data": {"__typename": "SportFixtureDataMatch", "isOutright": False, "teams": 123, "competitors": True},
+        "group": [
+            {"name": "G1", "templates": [
+                {"extId": 1, "name": "1X2", "markets": [
+                    {"extId": "m_dup", "status": "active", "specifiers": "", "outcomes": [
+                        {"extId": 1, "name": "Home", "odds": 10**400, "active": True},
+                        {"extId": "1", "name": "Home dup", "odds": 2.1, "active": True},
+                        {"extId": 2, "name": "Draw", "odds": 3.2, "active": True},
+                    ]},
+                ]},
+                {"extId": 999, "name": "Unknown", "markets": [
+                    {"extId": "m_noid", "status": "active", "specifiers": "", "outcomes": [
+                        {"extId": None, "name": "Same", "odds": 1.9, "active": True},
+                        {"extId": None, "name": "Same", "odds": 2.0, "active": True},
+                    ]},
+                    {"extId": "m_bad_out", "status": "active", "specifiers": "", "outcomes": 999},
+                ]},
+            ]},
+            {"name": "G2", "templates": [
+                {"extId": 1, "name": "1X2", "markets": [
+                    {"extId": "m_dup", "status": "active", "specifiers": "", "outcomes": 456},
+                ]},
+            ]},
+        ],
+    }
+    hdr = mapping.fixture_header("stake-fuzz-1", "soccer", "sk/liga", row, tournament=tour,
+                                 confirmed_at=DETAIL_AT, max_age=300.0, transport="cdp:graphql")
+    mkts = mapping.fixture_markets("stake-fuzz-1", hdr.sport, row,
+                                   confirmed_at=DETAIL_AT, observed_at=DETAIL_AT, transport="cdp:graphql", max_age=300.0)
+    fx = _replace(hdr, markets=mkts)
+    assert fixture_problems(fx) == [], fixture_problems(fx)
+    assert bad_markets(fx) == {}, bad_markets(fx)
+    assert fx.start is None
+    # Non-iterable top-level group must not crash
+    assert mapping.fixture_markets("stake-fuzz-1", "soccer", {"group": 123},
+                                   confirmed_at=DETAIL_AT, observed_at=DETAIL_AT, transport="cdp:graphql", max_age=300.0) == ()
+    # Huge captured_at in CaptureSource rejects cleanly as bad_capture_time (no OverflowError)
+    src = CaptureSource(clock=lambda: DETAIL_AT)
+    bad_it = {**items()[0], "started_at": 10**400, "captured_at": DETAIL_AT}
+    assert src.accept(bad_it) == "bad_capture_time"
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

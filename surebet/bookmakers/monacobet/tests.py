@@ -510,6 +510,63 @@ def test_refresh_proof():
     assert runner.store.sources()[0].fixtures[0].status == SUSPENDED
 
 
+def test_fuzz_mapping_regressions():
+    from ...ingestion.contract import ContractError, bad_markets, fixture_problems
+
+    labels = load("labels")
+    base = load("detail")
+    now = 1797157900.0
+
+    # 1. Bool/NaN/Inf/Overflow/str timestamps must raise ContractError (never emit start=0.001/nan/inf or OverflowError)
+    for field in ("kickOffTime", "tmstmp"):
+        for bad_ts in (True, False, float("nan"), float("inf"), 10**400, "not-ms", None, []):
+            try:
+                mapping.fixture({**base, field: bad_ts}, labels, now, True)
+                assert False, f"expected ContractError for {field}={bad_ts!r}"
+            except ContractError:
+                pass
+
+    # 2. Missing/malformed top-level fields or labels must raise ContractError (never KeyError/TypeError/AttributeError)
+    for bad_raw in (
+        None,
+        "not-dict",
+        {k: v for k, v in base.items() if k != "sport"},
+        {k: v for k, v in base.items() if k != "betMap"},
+        {**base, "id": None},
+        {**base, "id": ""},
+        {**base, "id": True},
+        {**base, "betMap": None},
+        {**base, "betMap": {"1": None}},
+        {**base, "betMap": {"1": {"NULL": "not-dict"}}},
+        {**base, "betMap": {"1": {"NULL": {"bc": [], "tt": 1, "sv": "NULL", "ov": 2.0, "s": "U"}}}},
+    ):
+        try:
+            mapping.fixture(bad_raw, labels, now, True)
+            assert False, f"expected ContractError for {type(bad_raw).__name__}"
+        except ValueError:
+            pass
+    for bad_labels in (None, {}, {"betPickMap": None, "betMap": {}}):
+        try:
+            mapping.fixture(base, bad_labels, now, True)
+            assert False, "expected ContractError for bad labels"
+        except ContractError:
+            pass
+
+    # 3. Huge int ov (10**400), NaN/Inf ov, None pick metadata must NOT crash with OverflowError/AttributeError
+    raw_odd = {
+        **base,
+        "betMap": {
+            "1": {"NULL": {"bc": 552, "bpc": 1574, "ov": 10**400, "s": "U", "sv": "NULL", "tt": 1}},
+            "2": {"NULL": {"bc": 552, "bpc": 1575, "ov": float("inf"), "s": "U", "sv": "NULL", "tt": 2}},
+            "3": {"NULL": {"bc": 552, "bpc": 1576, "ov": float("nan"), "s": "U", "sv": "NULL", "tt": 3}},
+        },
+    }
+    fx = mapping.fixture(raw_odd, {"betPickMap": {"1_S": None}, "betMap": {"1": None}}, now, True)
+    assert fixture_problems(fx) == [], fixture_problems(fx)
+    assert bad_markets(fx) == {}, bad_markets(fx)
+    assert all(s.price is None for m in fx.markets for s in m.selections)
+
+
 def run():
     test_recorded()
     test_football_classification()
@@ -522,6 +579,7 @@ def run():
     test_absent_rotation()
     test_background_omission()
     test_refresh_proof()
+    test_fuzz_mapping_regressions()
 
 
 if __name__ == "__main__":

@@ -1983,6 +1983,107 @@ def test_wave1_http_redirects_fail_closed():
     assert not res.ok and res.error == "blocked"
     assert seen_kwargs and seen_kwargs[0].get("allow_redirects") is False
 
+def test_fuzz_mapping_regressions() -> None:
+    from . import mapping as fmap
+
+    raw_fx = {
+        "id": "ufo:mtch:fuzz", "sportId": "ufo:sprt:00", "kind": "PREMATCH", "name": "Home FC - Away FC",
+        "participants": [
+            {"id": "h1", "name": "Home FC", "type": "HOME"},
+            {"id": "a1", "name": "Away FC", "type": "AWAY"},
+        ],
+        "startDatetime": 10**400, "status": "ACTIVE", "hasMarkets": True,
+        "sportradarIds": [None],
+    }
+    fx_model = parse_fixture(raw_fx, "rest", 1797158000.0)
+    assert fx_model is not None
+    huge_num = "9" * 4500
+    huge_line = "9" * 400 + ".5"
+    raw_mkts = [
+        # 1. Negative total line must remain unclassified
+        {
+            "id": "m_neg_tot", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-0u",
+            "syntheticGroupKey": "total_goals_/_asian_total_goals", "name": "Počet gólov -2.5",
+            "outcomes": [
+                {"id": "o1", "name": "Viac ako -2.5", "odds": 1.9, "displayType": "OPEN"},
+                {"id": "o2", "name": "Menej ako -2.5", "odds": 1.9, "displayType": "OPEN"},
+            ],
+        },
+        # 2. Infinite total line must remain unclassified
+        {
+            "id": "m_inf_tot", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-0u",
+            "syntheticGroupKey": "total_goals_/_asian_total_goals", "name": f"Počet gólov {huge_line}",
+            "outcomes": [
+                {"id": "o1", "name": f"Viac ako {huge_line}", "odds": 1.9, "displayType": "OPEN"},
+                {"id": "o2", "name": f"Menej ako {huge_line}", "odds": 1.9, "displayType": "OPEN"},
+            ],
+        },
+        # 3. Huge euro handicap (>4300 digits) must not raise ValueError/OverflowError
+        {
+            "id": "m_euro", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-61",
+            "marketTypeName": f"Handicap v zápase {huge_num}:1", "name": f"Handicap v zápase {huge_num}:1",
+            "outcomes": [
+                {"id": "o1", "name": "1", "odds": 2.0, "displayType": "OPEN"},
+                {"id": "o2", "name": "0", "odds": 3.0, "displayType": "OPEN"},
+                {"id": "o3", "name": "2", "odds": 3.5, "displayType": "OPEN"},
+            ],
+        },
+        # 4. Reversed interval bounds ("5-2") and huge interval digits must fail closed
+        {
+            "id": "m_iv", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-24",
+            "syntheticGroupKey": "multigoals", "name": "Multigóly",
+            "outcomes": [
+                {"id": "o1", "name": "5-2", "odds": 2.5, "displayType": "OPEN"},
+                {"id": "o2", "name": "1-3", "odds": 1.8, "displayType": "OPEN"},
+            ],
+        },
+        {
+            "id": "m_iv_big", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-09",
+            "syntheticGroupKey": "winning_margin", "name": "Víťazný náskok",
+            "outcomes": [
+                {"id": "o1", "name": f"1.tím o {huge_num}", "odds": 2.5, "displayType": "OPEN"},
+            ],
+        },
+        # 5. Combo infinite line must fail closed
+        {
+            "id": "m_combo", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-1l",
+            "syntheticGroupKey": "match_result/total_goals", "name": f"Výsledok/góly {huge_line}",
+            "outcomes": [
+                {"id": "o1", "name": f"1/+ {huge_line}", "odds": 2.5, "displayType": "OPEN"},
+                {"id": "o2", "name": f"1/- {huge_line}", "odds": 4.0, "displayType": "OPEN"},
+            ],
+        },
+        # 6. Duplicate outcome IDs & duplicate market IDs must not violate contract
+        {
+            "id": "m_dup", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-00",
+            "syntheticGroupKey": "match", "name": "Výsledok zápasu",
+            "outcomes": [
+                {"id": "same_o", "name": "1", "odds": 2.1, "displayType": "OPEN"},
+                {"id": "same_o", "name": "0", "odds": 3.2, "displayType": "OPEN"},
+                {"id": "o3", "name": "2", "odds": 3.5, "displayType": "OPEN"},
+            ],
+        },
+        {
+            "id": "m_dup", "fixtureId": "ufo:mtch:fuzz", "marketTypeId": "ufo:mtyp:00-00",
+            "syntheticGroupKey": "match", "name": "Výsledok zápasu",
+            "outcomes": [
+                {"id": "o1", "name": "1", "odds": 2.1, "displayType": "OPEN"},
+                {"id": "o2", "name": "0", "odds": 3.2, "displayType": "OPEN"},
+                {"id": "o3", "name": "2", "odds": 3.5, "displayType": "OPEN"},
+            ],
+        },
+    ]
+    mkts, _ = parse_markets(raw_mkts, "rest", "detail", 1797158000.0)
+    contract_fx = fmap.fixture(fx_model, "Liga", mkts, live=False, confirmed_at=1797158000.0, max_age=300.0)
+    assert fixture_problems(contract_fx) == [], fixture_problems(contract_fx)
+    assert bad_markets(contract_fx) == {}, bad_markets(contract_fx)
+    assert contract_fx.start is None
+    assert contract_fx.refs == {}
+    for mid in ("m_neg_tot", "m_inf_tot", "m_euro", "m_iv", "m_iv_big", "m_combo", "m_dup"):
+        m = next(x for x in contract_fx.markets if x.id == mid)
+        assert m.semantics is None, (mid, m.semantics)
+
+
 def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
@@ -2011,6 +2112,7 @@ def run() -> None:
     test_wave1_srl_exclusion_and_defense_in_depth()
     test_wave1_shared_contracts_c2_c4_c5_c7_c13()
     test_wave1_http_redirects_fail_closed()
+    test_fuzz_mapping_regressions()
     labels = [label for label, _fixtures in recorded()]
     print(f"Fortuna adaptér (kontrakt, zhoda so starou cestou, správanie): testy prešli – OK; "
           f"`recorded()` pokrýva {len(labels)} zachytení")

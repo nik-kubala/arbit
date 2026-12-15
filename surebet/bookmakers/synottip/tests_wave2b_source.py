@@ -601,6 +601,16 @@ def test_wave2b_reconfirmation_sends_market_confirmed_not_fixture():
 
 
 
+def test_fuzz_rejects_nan_bool_zero_and_overflow_captured_at():
+    """NaN, Inf, bool, 0 a 10**400 v captured_at musia byť odmietnuté ako bad_capture_time (žiadne NaN v stave)."""
+    src = _fresh_src(T0)
+    base = _full_detail_item(T0)
+    for bad_at in (float("nan"), float("inf"), float("-inf"), 0, 0.0, -10.0, True, False, 10**400, "not-a-float"):
+        item = {**base, "captured_at": bad_at}
+        assert src.accept(item) == "bad_capture_time", (bad_at, src.accept(item))
+    assert src._last_accept is None and not src._fixtures
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

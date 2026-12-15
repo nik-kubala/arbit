@@ -71,6 +71,8 @@ class ApiError(Exception):
 def _varint(b: bytes, pos: int) -> tuple[int, int]:
     out = shift = 0
     while True:
+        if shift >= 70:
+            raise ValueError("protobuf: príliš dlhý varint")
         byte = b[pos]
         pos += 1
         out |= (byte & 0x7F) << shift
@@ -79,7 +81,9 @@ def _varint(b: bytes, pos: int) -> tuple[int, int]:
         shift += 7
 
 
-def _message(b: bytes, msg: str, pos: int, end: int) -> dict:
+def _message(b: bytes, msg: str, pos: int, end: int, _depth: int = 0) -> dict:
+    if _depth > 32:
+        raise ValueError("protobuf: príliš hlboké vnorenie")
     schema, out = _SCHEMA[msg], {}
     while pos < end:
         key, pos = _varint(b, pos)
@@ -101,9 +105,18 @@ def _message(b: bytes, msg: str, pos: int, end: int) -> dict:
         if spec is None:
             continue
         name, sub = spec
-        if wire == 2:
+        if sub == "s":
+            if wire != 2:
+                raise ValueError(f"protobuf: pole {name} očakáva reťazec")
             start, stop = value
-            value = b[start:stop].decode("utf-8") if sub in ("s", None) else _message(b, sub, start, stop)
+            value = b[start:stop].decode("utf-8")
+        elif sub is not None:
+            if wire != 2:
+                raise ValueError(f"protobuf: pole {name} očakáva podsprávu {sub}")
+            start, stop = value
+            value = _message(b, sub, start, stop, _depth + 1)
+        elif wire == 2:
+            raise ValueError(f"protobuf: pole {name} očakáva číslo")
         if name.endswith("*"):
             out.setdefault(name[:-1], []).append(value)
         else:
@@ -131,32 +144,81 @@ def decode(data: dict, msg: str) -> dict | None:
 
 def walk(tree: dict | None) -> Iterator[tuple[tuple[dict, ...], dict]]:
     """Strom kategórií -> (cesta kategórií [šport, krajina, súťaž …], zápas). Zápasy môžu visieť na ktorejkoľvek úrovni."""
-    def rec(node: dict, path: tuple[dict, ...]):
-        base = node.get("Base") or {}
+    if not isinstance(tree, dict):
+        return
+
+    def rec(node: Any, path: tuple[dict, ...], depth: int):
+        if not isinstance(node, dict) or depth > 32:
+            return
+        raw_base = node.get("Base")
+        base = raw_base if isinstance(raw_base, dict) else {}
         here = path + (base,)
-        for event in base.get("Events", ()):
-            yield here, event
-        for child in node.get("Categories", ()):
-            yield from rec(child, here)
-    for sport in (tree or {}).get("Categories", ()):
-        yield from rec(sport, ())
+        events = base.get("Events")
+        if isinstance(events, (list, tuple)):
+            for event in events:
+                if isinstance(event, dict):
+                    yield here, event
+        children = node.get("Categories")
+        if isinstance(children, (list, tuple)):
+            for child in children:
+                yield from rec(child, here, depth + 1)
+
+    cats = tree.get("Categories")
+    if isinstance(cats, (list, tuple)):
+        for sport in cats:
+            yield from rec(sport, (), 0)
+
+
+def _pos_game_id(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 < raw <= MAX_GAME_ID else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdecimal() and len(raw) <= 10:
+        val = int(raw)
+        return val if 0 < val <= MAX_GAME_ID else None
+    return None
 
 
 def available(data: dict) -> set[int]:
     """Typy trhov z filtra športu (AvailableGames); syntetické 18446744073709551517 „Zápasy“ server v GameIds odmietne."""
-    return {int(g["Id"]) for g in data.get("AvailableGames", ()) if 0 < int(g.get("Id") or 0) <= MAX_GAME_ID}
+    if not isinstance(data, dict):
+        return set()
+    games = data.get("AvailableGames")
+    if not isinstance(games, (list, tuple)):
+        return set()
+    out: set[int] = set()
+    for g in games:
+        if isinstance(g, dict):
+            gid = _pos_game_id(g.get("Id"))
+            if gid is not None:
+                out.add(gid)
+    return out
 
 
 def game_ids(data: dict) -> set[int]:
     """Typy trhov, ktoré odpoveď zoznamu pozná: AvailableGames + typy trhov v zápasoch (hlavný typ športu,
     napr. 19 „Zápas“, v AvailableGames nie je a bez neho by ho server pri zadaných GameIds vynechal)."""
+    if not isinstance(data, dict):
+        return set()
     out = available(data)
     for _path, event in walk(data.get("EventTree")):
-        for group in event.get("GameGroups", ()):
-            for game in group.get("Games", ()):
+        groups = event.get("GameGroups")
+        if not isinstance(groups, (list, tuple)):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            games = group.get("Games")
+            if not isinstance(games, (list, tuple)):
+                continue
+            for game in games:
+                if not isinstance(game, dict):
+                    continue
                 head = str(game.get("ID") or "").split("d", 1)[0]
-                if head.isdigit() and 0 < int(head) <= MAX_GAME_ID:
-                    out.add(int(head))
+                gid = _pos_game_id(head)
+                if gid is not None:
+                    out.add(gid)
     return out
 
 

@@ -116,13 +116,31 @@ def _payload(data: object) -> dict | None:
 
 
 def _time(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def _safe_price(odd: object) -> float | None:
+    if isinstance(odd, bool) or not isinstance(odd, (int, float)):
+        return None
+    try:
+        f = float(odd)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and f > 1 else None
+
+
+def _seq(value: object) -> list[Any] | tuple[Any, ...]:
+    return value if isinstance(value, (list, tuple)) else ()
 
 
 def _num(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10**30 else None
 
 
 def _is_srl(meta: Mapping[str, Any]) -> bool:
@@ -180,7 +198,7 @@ def _scope_of(envelope: Mapping[str, Any] | None, payload: Mapping[str, Any] | N
         # Najstarší tvar zberača: {"matchView":…,"sports":[…]} priamo.
         if isinstance(payload.get("matchView"), str):
             return {"op": _CH_BULK, "match_view": payload.get("matchView"),
-                    "super_sport_ids": [i for i in (payload.get("sports") or ()) if isinstance(i, int)]}
+                    "super_sport_ids": [i for i in _seq(payload.get("sports")) if type(i) is int]}
     return {}
 
 
@@ -231,8 +249,7 @@ def _offer_cell(opp: Mapping[str, Any]) -> dict | None:
     opp_id, event_id = _num(opp.get("id")), _num(opp.get("eventId"))
     if opp_id is None or event_id is None or opp_id <= 0 or event_id <= 0:
         return None
-    odd = opp.get("odd")
-    price = float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) and odd > 1 else None
+    price = _safe_price(opp.get("odd"))
     enabled = opp.get("bettingEnabled")
     return {"opp_id": opp_id, "event_id": event_id, "price": price,
             "enabled": enabled if isinstance(enabled, bool) else None,   # tri-stav: neznáme ≠ zámok
@@ -250,21 +267,19 @@ def _detail_evidence(match: Mapping[str, Any]) -> dict[int, dict]:
     a cena buniek, ktoré `native_detail` splošťuje – upgrade: trojstav priamo v native_detail.
     """
     out: dict[int, dict] = {}
-    for table in match.get("eventTables") or ():
+    for table in _seq(match.get("eventTables")):
         if not isinstance(table, Mapping):
             continue
-        for box in table.get("boxes") or ():
+        for box in _seq(table.get("boxes")):
             if not isinstance(box, Mapping):
                 continue
-            for cell in box.get("cells") or ():
+            for cell in _seq(box.get("cells")):
                 if not isinstance(cell, Mapping):
                     continue
                 opp_id, event_id = _num(cell.get("id")), _num(cell.get("eventId"))
                 if opp_id is None or event_id is None or opp_id <= 0 or event_id <= 0:
                     continue
-                odd = cell.get("odd")
-                price = (float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) and odd > 1
-                         else None)
+                price = _safe_price(cell.get("odd"))
                 active = cell.get("active")
                 out[opp_id] = {"opp_id": opp_id, "event_id": event_id, "price": price,
                                "enabled": active if isinstance(active, bool) else None,
@@ -277,33 +292,38 @@ def _detail_evidence(match: Mapping[str, Any]) -> dict[int, dict]:
 
 
 def _offer_nodes(node: Mapping[str, Any], view: str | None, name: str | None):
-    """Rekurzívne `tabs`/`subTabs`: (uzol s annuals, matchView, názov záložky)."""
+    """Iteratívne `tabs`/`subTabs`: (uzol s annuals, matchView, názov záložky)."""
     out = []
-    node_view = node.get("matchView") if isinstance(node.get("matchView"), str) else view
-    node_name = node.get("name") if isinstance(node.get("name"), str) and node.get("name") else name
-    if isinstance(node.get("offerCompetitionAnnuals"), list) and node["offerCompetitionAnnuals"]:
-        out.append((node, node_view, node_name))
-    for sub in node.get("subTabs") or ():
-        if isinstance(sub, Mapping):
-            out.extend(_offer_nodes(sub, node_view, node_name))
+    stack: list[tuple[Mapping[str, Any], str | None, str | None]] = [(node, view, name)]
+    visited = 0
+    while stack and visited < 50_000:
+        cur, cur_view, cur_name = stack.pop()
+        visited += 1
+        node_view = cur.get("matchView") if isinstance(cur.get("matchView"), str) else cur_view
+        node_name = cur.get("name") if isinstance(cur.get("name"), str) and cur.get("name") else cur_name
+        if isinstance(cur.get("offerCompetitionAnnuals"), list) and cur["offerCompetitionAnnuals"]:
+            out.append((cur, node_view, node_name))
+        subs = [sub for sub in _seq(cur.get("subTabs")) if isinstance(sub, Mapping)]
+        for sub in reversed(subs):
+            stack.append((sub, node_view, node_name))
     return out
 
 
 def _grid(data: Mapping[str, Any]):
     """Zoznam/pohľad: `(match_dict, view, tab_name, ss_id, ss_name)` pre každý riadok každého zápasu."""
-    for ss in data.get("offerSuperSports") or ():
+    for ss in _seq(data.get("offerSuperSports")):
         if not isinstance(ss, Mapping):
             continue
         ss_id = _num(ss.get("id").get("superSportId")) if isinstance(ss.get("id"), Mapping) else _num(ss.get("id"))
         ss_name = ss.get("name") if isinstance(ss.get("name"), str) else None
-        for tab in ss.get("tabs") or ():
+        for tab in _seq(ss.get("tabs")):
             if not isinstance(tab, Mapping):
                 continue
             for node, view, tab_name in _offer_nodes(tab, None, None):
-                for annual in node.get("offerCompetitionAnnuals") or ():
+                for annual in _seq(node.get("offerCompetitionAnnuals")):
                     if not isinstance(annual, Mapping):
                         continue
-                    for match in annual.get("matches") or ():
+                    for match in _seq(annual.get("matches")):
                         if isinstance(match, Mapping) and _num(match.get("id")) is not None:
                             yield match, view, tab_name, ss_id, ss_name, annual
 
@@ -328,8 +348,9 @@ def _detail_completeness(match: Mapping[str, Any], tables_present: int) -> tuple
     present = {str(t.get("id")) for t in tables if isinstance(t, Mapping) and t.get("id") is not None}
     if not all(str(tid) in present for tid in declared):
         return False, "group_all_missing_tables"
-    if any(not isinstance(t.get("boxes"), list) or not t["boxes"] or
-           any(not isinstance(b.get("cells"), list) or not b["cells"] for b in t["boxes"]) for t in tables):
+    if any(not isinstance(t, Mapping) or not isinstance(t.get("boxes"), list) or not t["boxes"] or
+           any(not isinstance(b, Mapping) or not isinstance(b.get("cells"), list) or not b["cells"] for b in t["boxes"])
+           for t in tables):
         return False, "incomplete_structure"
     count = _num(match.get("countEventTables"))
     if count is not None and count > len(tables):
@@ -369,8 +390,11 @@ def _start_ts(meta: Mapping[str, Any]) -> float | None:
     from datetime import datetime
     try:
         parsed = datetime.fromisoformat(stamp)
-        return parsed.timestamp() if parsed.tzinfo is not None else None
-    except ValueError:
+        if parsed.tzinfo is not None:
+            ts = parsed.timestamp()
+            return ts if math.isfinite(ts) else None
+        return None
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -776,10 +800,10 @@ class CaptureSource:
                     continue
                 state = self._fx(eid)
                 self._apply_meta(state, meta, key, rank, eid)
-                for row in match.get("oppRows") or ():
+                for row in _seq(match.get("oppRows")):
                     if not isinstance(row, Mapping):
                         continue
-                    for opp in row.get("oppsTab") or ():
+                    for opp in _seq(row.get("oppsTab")):
                         if _absent_cell(opp):
                             continue                      # prázdna bunka nie je dôkaz – ani suspensia
                         if not isinstance(opp, Mapping):
