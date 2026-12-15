@@ -341,7 +341,9 @@ function makeOpp(over = {}) {
   };
 }
 
-async function bootFull(fetchHandler) {
+async function bootFull(fetchHandler, opts = {}) {
+  const pageHref = opts.href || "http://127.0.0.1:18790/#/arb";
+  const pageOrigin = new URL(pageHref).origin;
   const body = new El("body");
   const header = new El("header");
   const badge = new El("button"); badge.id = "helper-health-badge"; header.appendChild(badge);
@@ -376,7 +378,7 @@ async function bootFull(fetchHandler) {
     error: (...a) => consoleErrors.push(["error", ...a]),
   };
   const windowMock = {
-    location: { hash: "#/arb", href: "http://127.0.0.1:18790/#/arb" },
+    location: { hash: "#/arb", href: pageHref, origin: pageOrigin },
     addEventListener: () => {},
     innerWidth: 1440,
     confirm: () => true,
@@ -407,6 +409,7 @@ async function bootFull(fetchHandler) {
   };
   ctx.globalThis = ctx;
   ctx.self = ctx;
+  if (opts.helperOrigin) ctx.SUREBET_HELPER_ORIGIN = opts.helperOrigin;
   vm.createContext(ctx);
 
   for (const fname of ["execution.js", "assisted.js", "prep_panel.js", "app.js"]) {
@@ -970,4 +973,57 @@ test("Audit regressions: period/Slovak market families, R16 un-accept clamp, fai
   assert.ok(awHtml.includes("Čaká na potvrdenie (limit 30 s)"), "unconfirmed opp must render Čaká na potvrdenie");
   assert.ok(!awHtml.includes("Zostáva"), "unconfirmed opp must NEVER render Zostáva countdown from identity_valid_until");
   assert.equal(consoleErrors.length, 0);
+});
+
+test("Origin gate (#32): non-18790 origins emit zero background /status fetches; 18790 & SUREBET_HELPER_ORIGIN auto-poll", async () => {
+  const statusUrls = [];
+  const { ctx, body, consoleErrors } = await bootFull(async (url) => {
+    const u = String(url);
+    if (u.includes("/status")) {
+      statusUrls.push(u);
+      return { ok: true, status: 200, json: async () => ({ status: "ok", ok: true, version: "1.0.0", support_matrix_version: "2026-12-15.1", chrome_ready: true, busy: false }) };
+    }
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/api/prefill/telemetry")) return { ok: true, status: 200, json: async () => ({ ok: true, entries: [], summary: {} }) };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: "http://127.0.0.1:54321/#/arb" });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctx.PrepPanel.helperAutoPollAllowed(), false);
+  assert.equal(statusUrls.length, 0, "init() on non-18790 origin must NOT fetch /status");
+  assert.ok(body.querySelector("#helper-health-badge").innerHTML.includes("Pomocník: nedostupný"));
+
+  // tick(), openPrepPanel(), and openSupportModal() must also emit zero automatic /status fetches
+  ctx.tick();
+  await ctx.PrepPanel.openPrepPanel(makeOpp({ key: "ephemeral-opp" }));
+  ctx.PrepPanel.openSupportModal("matrix");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(statusUrls.length, 0, "tick/openPrepPanel/openSupportModal on non-18790 origin must NOT auto-fetch /status");
+
+  // Explicit manual Refresh (pollHelperStatus({ force: true })) still works on demand
+  await ctx.PrepPanel.pollHelperStatus({ force: true });
+  assert.equal(statusUrls.length, 1, "explicit manual pollHelperStatus({force:true}) still works");
+  assert.equal(consoleErrors.length, 0);
+
+  // Explicit SUREBET_HELPER_ORIGIN enables auto-polling even on ephemeral port
+  const overrideUrls = [];
+  const res2 = await bootFull(async (url) => {
+    const u = String(url);
+    if (u.includes("/status")) {
+      overrideUrls.push(u);
+      return { ok: true, status: 200, json: async () => ({ status: "ok", ok: true, version: "1.0.0", support_matrix_version: "2026-12-15.1", chrome_ready: true, busy: false }) };
+    }
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: "http://127.0.0.1:54321/#/arb", helperOrigin: "http://127.0.0.1:18791" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(res2.ctx.PrepPanel.helperAutoPollAllowed(), true);
+  assert.equal(overrideUrls.length, 1, "SUREBET_HELPER_ORIGIN enables auto-poll on init()");
+  assert.equal(res2.consoleErrors.length, 0);
 });

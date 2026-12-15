@@ -258,6 +258,20 @@
     return "http://127.0.0.1:18791";
   }
 
+  function helperAutoPollAllowed() {
+    if (typeof globalThis.SUREBET_HELPER_ORIGIN === "string" && globalThis.SUREBET_HELPER_ORIGIN) {
+      return true;
+    }
+    try {
+      const origin = (typeof location !== "undefined" && location)
+        ? (location.origin || (location.href ? new URL(location.href).origin : ""))
+        : "";
+      return origin === "http://127.0.0.1:18790";
+    } catch {
+      return false;
+    }
+  }
+
   function bridge() {
     return globalThis.__InspectorUI || null;
   }
@@ -1132,7 +1146,7 @@
     if (!o) return;
 
     if (!state.matrix.loaded) loadSupportMatrix();
-    if (!state.helper.checked) pollHelperStatus();
+    if (!state.helper.checked && helperAutoPollAllowed()) pollHelperStatus();
 
     const b = bridge();
     const episodeSince = b && typeof b.imEpisodeOf === "function"
@@ -2004,7 +2018,7 @@
     state.modal.open = true;
     state.modal.tab = tab;
     renderSupportModalShell();
-    pollHelperStatus({ force: true });
+    if (helperAutoPollAllowed()) pollHelperStatus({ force: true });
     loadSupportMatrix(true);
     loadTelemetry(true);
   }
@@ -2276,7 +2290,7 @@
       const elp = document.querySelector("[data-pp-elapsed]");
       if (elp) elp.textContent = `Čas v paneli: ${Math.max(0, Math.round(cur - state.prep.prepStartedAt))} s`;
     }
-    if (!document.hidden && Date.now() >= state.helper.nextPollAt) {
+    if (!document.hidden && helperAutoPollAllowed() && Date.now() >= state.helper.nextPollAt) {
       pollHelperStatus();
     }
   }
@@ -2296,7 +2310,14 @@
     });
     paintHelperBadge();
     loadSupportMatrix();
-    pollHelperStatus({ force: true });
+    if (helperAutoPollAllowed()) {
+      pollHelperStatus({ force: true });
+    } else {
+      state.helper.checked = true;
+      state.helper.reachable = false;
+      state.helper.nextPollAt = Infinity;
+      paintHelperBadge();
+    }
   }
 
   globalThis.PrepPanel = {
@@ -2313,6 +2334,7 @@
     openSupportModal,
     closeSupportModal,
     pollHelperStatus,
+    helperAutoPollAllowed,
     loadSupportMatrix,
     loadTelemetry,
     paintHelperBadge,
