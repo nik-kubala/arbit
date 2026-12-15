@@ -1,0 +1,205 @@
+# Surebet Phase B — Izolovaný nasadzovací blueprint pre `proxmox2`
+
+> **STAV: 100 % OFFLINE / NEAKTÍVNE.**
+> Tento adresár obsahuje výhradne pripravený blueprint, provisioning skripty, `systemd` šablóny, preflight stráže a offline verifikačnú sadu.
+> - **Nie je nasadený na `proxmox2`.**
+> - **Žiadna služba nie je zapnutá (`disabled` / bez `[Install]`).**
+> - **`PHASE_B_LIVE_EXECUTION=0` je natvrdo vypnuté** v šablóne aj v `systemd` jednotke.
+> - **Nie je prepojený s produkčným Inspectorom, Scannerom ani prefill routami.**
+> - Aktivácia živej prevádzky vyžaduje samostatný budúci sign-off vlastníka projektu a dokončený živý adaptér.
+
+---
+
+## 1. Prehľad súborov v `deploy/phase-b/`
+
+| Súbor | Účel |
+|---|---|
+| `provision-phase-b.sh` | Idempotentná príprava izolovaného účtu `surebet-exec`, adresárov (`0750`/`0700`), skriptov a `systemd` šablón. Predvolený režim je `--dry-run`; zmeny na serveri vyžadujú explicitné `--apply` ako `root`. |
+| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=2560M`, `MemoryMax=3G`, `MemorySwapMax=0`, `CPUQuota=100%`, `CPUWeight=10`, `TasksMax=512`. |
+| `systemd/surebet-phase-b-exec.service` | Hlavná služba exekúcie (bez `[Install]`, `Restart=no`, `User=surebet-exec`, `Environment=PHASE_B_LIVE_EXECUTION=0`, väzba na `surebet-server-collection-guard.service` a plný `systemd` sandbox). |
+| `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes` (0 RAM v nečinnosti). |
+| `systemd/surebet-phase-b-vnc.service` | On-demand `x11vnc` výhradne na `127.0.0.1:5999` cez SSH tunel s povinným `-rfbauth`, `RuntimeMaxSec=1800` a jadrovým `IPAddressDeny=any` + `IPAddressAllow=localhost`. |
+| `env/phase-b.env.example` | Šablóna `/etc/surebet-phase-b/phase-b.env` (bez tajomstiev, `PHASE_B_LIVE_EXECUTION=0`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`). |
+| `env/proxy.json.example` | Šablóna `/etc/surebet-phase-b/proxy.json` s nezávislým záznamom pre každú zo 6 stávkových kancelárií (`<redacted>` zástupné hodnoty). |
+| `bin/phase-b-proxy-guard.sh` | Fail-closed preflight validátor `prefill_proxy` konfigurácie (práva `0600`/`0400`, zákaz `DIRECT`, zákaz neupravených `<redacted>`, redigovaný výstup bez hesiel). |
+| `bin/phase-b-kill-switch-check.sh` | Viacnásobná fail-closed kontrola master kill-switchu (env + root arm súbor + hardvérový sentinel + `MemAvailable >= 11 GiB`). |
+| `bin/phase-b-exec-entrypoint.sh` | Vstupný bod služby; overí proxy guard aj kill-switch a v tomto offline blueprinte vždy zablokuje živé podávanie stávok. |
+| `bin/phase-b-xvfb-run.sh` | Spúšťač `Xvfb :99` s náhodným `MIT-MAGIC-COOKIE-1` (`umask 077`, `-nolisten tcp`, bez `-ac`). |
+| `bin/phase-b-vnc-helper.sh` | Operátorský helper pre on-demand VNC (`run`, `start`, `stop`, `status`, `init-passwd`, `tunnel-cmd`, podpora `--dry-run`). |
+| `verify-offline.sh` & `test_deploy_phase_b.py` | Offline statický lint (`bash -n`, voliteľne `shellcheck`) a behaviorálna testovacia sada (Python `3.11`–`3.15`, bez root a bez siete). |
+
+Existujúce súbory v `deploy/systemd/`, `deploy/production/`, `deploy/env/`, `deploy/install.sh` a `deploy/housekeeping.sh` ostávajú **úplne nedotknuté**.
+
+---
+
+## 2. Architektúra a izolácia od produkčných zberačov (`surebet-server`)
+
+Phase B beží v prísne oddelenej bezpečnostnej zóne od PREMATCH/LIVE zberačov:
+
+1. **Vyhradený neprivilegovaný účet:**
+   - Používateľ a skupina `surebet-exec:surebet-exec` (`--system`, `--shell /usr/sbin/nologin`, domovský adresár `/var/lib/surebet-phase-b`).
+   - Nulové doplnkové skupiny — `provision-phase-b.sh` tvrdo odmietne členstvo v `surebet-server`, `sudo`, `wheel`, `docker`, `adm`, `shadow`, `disk`, `kvm`, `libvirt`, `root`.
+2. **Oddelená adresárová štruktúra a práva:**
+   - `/opt/surebet-phase-b` (`0755 root:root`) — nemenný kód, skripty a venv.
+   - `/var/lib/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) + súkromné podadresáre `journal`, `profiles`, `x11`, `vnc`, `locks`, `logs`, `tmp` (`0700 surebet-exec:surebet-exec`).
+   - `/run/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) — behové zámky a sentinely.
+   - `/etc/surebet-phase-b` (`0750 root:surebet-exec`) — konfiguračný adresár neprístupný pre `surebet-server`.
+   - `/etc/surebet-phase-b/kill-switch` (`0750 root:surebet-exec`) — vlastní `root`, takže proces `surebet-exec` nemôže vytvoriť ani pozmeniť arm súbor.
+3. **Jadrová izolácia (`systemd` sandbox):**
+   - Každá Phase B jednotka má `InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server`, takže ani pri prípadnom uvoľnení UNIX práv na strane zberačov Phase B nevidí ich dáta, cookies, proxy ani databázy.
+   - Tvrdý sandbox: `NoNewPrivileges=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`, `RestrictSUIDSGID=yes`, `RestrictRealtime=yes`, `LockPersonality=yes`, prázdne `CapabilityBoundingSet=` a obmedzené `RestrictAddressFamilies=`.
+4. **Žiadne kolízie portov ani X11 displejov s `surebet-server`:**
+   - Existujúci `surebet-server` používa displeje `:91`, `:92`, `:93` a VNC porty `5901`–`5903`.
+   - Phase B používa výhradne displej `:99` a VNC port `5999`; skripty `phase-b-xvfb-run.sh` aj `phase-b-vnc-helper.sh` kolízne čísla tvrdo odmietnu.
+
+---
+
+## 3. Rozpočet zdrojov `proxmox2` a ochrana prahu `8 GiB` Guard STOP
+
+Podľa `AGENTS.md` §9 a `surebet/server/collection_guard.py` na `proxmox2` platí:
+
+- **`MemAvailable < 8 GiB`** → okamžitý **STOP** celého produkčného zberu.
+- **Swap-out (`pswpout` nárast)** → okamžitý **STOP**.
+- **CPU PSI `some avg10`** ≥ 30 % (6×3 s) / ≥ 40 % okamžite → **STOP**.
+- **Memory PSI `some avg10`** ≥ 3 % (3×3 s) / ≥ 5 % okamžite → **STOP**.
+- **Watchdog:** 15 s.
+
+Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
+
+1. **Tvrdý cgroup slice (`surebet-phase-b.slice`) aj limity na `surebet-phase-b-exec.service`:**
+   - `MemoryHigh=2560M` (mäkký throttle pri 2,5 GiB) a `MemoryMax=3G` (tvrdý strop 3 GiB pre celý Phase B stack dokopy vrátane on-demand Xvfb/VNC).
+   - `MemorySwapMax=0` (nulový swap, aby Phase B nikdy nespustil `pswpout` STOP guardu).
+   - `CPUQuota=100%` (max. 1 vCPU) a `CPUWeight=10` (polovičná priorita oproti zberačom `CPUWeight=20`, takže zberače majú vždy prednosť).
+   - `OOMPolicy=kill` a `OOMScoreAdjust=500` (pri pamäťovom tlaku jadro ukončí Phase B skôr než zberače alebo guard).
+2. **Preflight rezerva `11 GiB` (`8 GiB` + `3 GiB`):**
+   - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` a vyžaduje minimálne `11 GiB` (`8 GiB` prah Guard STOP + `3 GiB` plný strop Phase B).
+   - Pokus znížiť `PHASE_B_MIN_MEM_AVAILABLE_GIB` pod `11` alebo chýbajúce `/proc/meminfo` skončí fail-closed STOP (rovnaká zásada ako `collection_guard.py`: chýbajúca metrika je STOP).
+3. **Väzba na `surebet-server-collection-guard.service`:**
+   - `surebet-phase-b-exec.service` má `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Ak guard na `proxmox2` spustí STOP, `systemd` okamžite zastaví aj Phase B.
+4. **Žiadne automatické reštarty (`Restart=no`):**
+   - Zabráni reštartovej slučke pod tlakom aj zakázanému opakovanému podaniu po `*_UNCERTAIN`.
+
+---
+
+## 4. On-demand Xvfb + SSH-tunelovaný VNC (manuálne prihlásenie / 2FA / CAPTCHA)
+
+Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. Keď operátor potrebuje manuálne prihlásenie, 2FA alebo CAPTCHA v izolovanom profile:
+
+- **0 RAM v nečinnosti:** `surebet-phase-b-xvfb.service` má `StopWhenUnneeded=yes` a obe jednotky (`xvfb`, `vnc`) sú bez `[Install]` a s `Restart=no`. Po zatvorení VNC klienta alebo uplynutí `-timeout 300` (prípadne stropu `RuntimeMaxSec=1800`) sa zastaví `x11vnc` aj `Xvfb`.
+- **Výhradne loopback + heslo:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd` (súbor s právami `0600` vlastnený `surebet-exec`). Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
+
+### Postup operátora (po budúcom nasadení na `proxmox2`)
+
+1. **Jednorazová inicializácia hesla (na `proxmox2` ako `root`):**
+   ```bash
+   /opt/surebet-phase-b/bin/phase-b-vnc-helper.sh init-passwd
+   ```
+2. **Spustenie on-demand VNC (na `proxmox2` ako `root`):**
+   ```bash
+   /opt/surebet-phase-b/bin/phase-b-vnc-helper.sh start
+   ```
+3. **Otvorenie SSH tunela z MacBooku operátora:**
+   ```bash
+   ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 root@proxmox2
+   ```
+4. **Pripojenie VNC klienta na lokálny loopback:** `vnc://127.0.0.1:5999`, vykonanie manuálneho prihlásenia / 2FA / CAPTCHA a zatvorenie VNC klienta.
+5. **Explicitné zastavenie (ak operátor nechce čakať na idle timeout):**
+   ```bash
+   /opt/surebet-phase-b/bin/phase-b-vnc-helper.sh stop
+   ```
+
+---
+
+## 5. Prísne fail-closed `prefill_proxy` smerovanie (`AGENTS.md` §5.2)
+
+- Každá stávková kancelária (`fortuna`, `nike`, `tipos`, `synottip`, `stake`, `tipsport`) má vlastný nezávislý záznam v `/etc/surebet-phase-b/proxy.json` (vlastník `surebet-exec:surebet-exec`, prísne práva `0600`).
+- Aj keď `tipos` a `tipsport` môžu z rozhodnutia vlastníka zdieľať schválený proxy endpoint, v `proxy.json` majú samostatné položky a samostatné rozpočty.
+- Vrstva `tools/prefill_proxy.py` poskytuje lokálny loopback-only relay na `127.0.0.1`, pridáva `Proxy-Authorization` preemptívne len na upstream hop a pri akomkoľvek výpadku alebo HTTP `407` vracia sanitizované `502` bez prechodu na `DIRECT`.
+- Chromium/prehliadač v Phase B musí spúšťať s flagmi z `PHASE_B_CHROME_PROXY_FLAGS` (`--proxy-bypass-list=<-loopback>`, `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, `--disable-quic`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
+- **`phase-b-proxy-guard.sh` zlyhá fail-closed** pri každom z týchto stavov:
+  - `SUREBET_PHASE_B_ALLOW_DIRECT != 0` alebo `PREFILL_PROXY_FAIL_CLOSED != 1`,
+  - `PREFILL_PROXY_RELAY_HOST != 127.0.0.1`,
+  - ne-loopback `NO_PROXY` alebo `HTTP_PROXY`/`HTTPS_PROXY` nastavené na `direct`,
+  - chýbajúci, prázdny, symlinkovaný alebo príliš otvorený súbor (`!= 0600`/`0400`),
+  - hodnota `direct`, `null`, prázdna URL, nepodporovaná schéma, neupravený `<redacted>` placeholder alebo duplicitné JSON kľúče.
+- Prihlasovacie údaje proxy sa nikdy nevypisujú do stdout, stderr ani logov (`AGENTS.md` §13).
+
+---
+
+## 6. Master kill-switch (hardcoded OFF) — priorita, arm a disarm
+
+### Skutočná priorita konfigurácie (od predvolenej po konečnú bránu)
+
+1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `Environment=PHASE_B_LIVE_EXECUTION=0`, `Environment=PHASE_B_EXECUTION_MODE=dry-run`, `Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0`, `Environment=PREFILL_PROXY_FAIL_CLOSED=1`, `Environment=PHASE_B_REQUIRE_HW_SENTINEL=1`, `Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=11`.
+2. **Konfiguračný súbor hostiteľa:** `EnvironmentFile=/etc/surebet-phase-b/phase-b.env` (`0600 root:root`, predvolene z `phase-b.env.example` tiež `PHASE_B_LIVE_EXECUTION=0`).
+3. **Podmienka jednotky (`systemd`):** `ConditionPathExists=/etc/surebet-phase-b/kill-switch/live-armed` — bez súboru sa služba ani nespustí.
+4. **Viacnásobná preflight kontrola (`ExecStartPre`):** `phase-b-proxy-guard.sh` + `phase-b-kill-switch-check.sh --mode=live`.
+
+Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
+
+1. `PHASE_B_LIVE_EXECUTION=1` (a `PHASE_B_EXECUTION_MODE=live`).
+2. Root-owned arm súbor `/etc/surebet-phase-b/kill-switch/live-armed` (`root:surebet-exec`, `0440` alebo `0640`, nie symlink, v adresári bez `o+w`) s povinným obsahom:
+   ```ini
+   PHASE_B_ARMED=1
+   ARMED_BY=<operator>
+   ARMED_REASON=<schvalenie-vlastnika>
+   EXPIRES_AT_EPOCH=<unix-timestamp-v-buducnosti>
+   ```
+3. Hardvérový sentinel `/run/surebet-phase-b/hw-killswitch-present` (napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, obsah `HW_SENTINEL_PRESENT=1`). Odvolanie sentinelu cez `PHASE_B_REQUIRE_HW_SENTINEL=0` je neplatné, pokiaľ v root arm súbore nie je explicitne zapísané `HW_SENTINEL_WAIVED=1`.
+4. `MemAvailable >= 11 GiB` v `/proc/meminfo` (`8 GiB` Guard STOP + `3 GiB` Phase B strop).
+
+> **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
+
+### Okamžité odzbrojenie (DISARM — emergency stop)
+
+Ktorýkoľvek z nasledujúcich krokov okamžite zabráni spusteniu živej exekúcie; kompletné odzbrojenie vykoná všetky:
+
+```bash
+systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service
+rm -f /etc/surebet-phase-b/kill-switch/live-armed /run/surebet-phase-b/hw-killswitch-present
+# Overenie, že /etc/surebet-phase-b/phase-b.env má PHASE_B_LIVE_EXECUTION=0
+```
+
+---
+
+## 7. Offline overenie (bez `root`, bez SSH, bez siete)
+
+```bash
+bash deploy/phase-b/verify-offline.sh
+```
+
+Alebo priamo pre konkrétny interpreter Pythonu (`3.11`, `3.13`, `3.14`, `3.15`):
+
+```bash
+python3.11 -m unittest discover -s deploy/phase-b -p 'test_*.py' -v
+```
+
+Testovacia sada overuje:
+- syntax všetkých `.sh` skriptov (`bash -n`, a ak je dostupný `shellcheck`, spustí ho; ak chýba, presne to nahlási bez falošného pass),
+- statické limity všetkých `systemd` jednotiek a šablón (`MemoryMax=3G`, `CPUQuota=100%`, izolácia `surebet-exec`, `127.0.0.1` VNC, `PHASE_B_LIVE_EXECUTION=0`, nula tajomstiev),
+- pozitívne aj negatívne behaviorálne testy pre `provision-phase-b.sh --dry-run`, `phase-b-proxy-guard.sh`, `phase-b-kill-switch-check.sh`, `phase-b-vnc-helper.sh --dry-run`, `phase-b-xvfb-run.sh --dry-run` a `phase-b-exec-entrypoint.sh`.
+
+---
+
+## 8. Rollback a úplné odstránenie z `proxmox2`
+
+Postup sa nijako nedotýka bežiacich služieb `surebet-server*`, ich zberačov, guardu ani dát v `/var/lib/surebet-server`:
+
+```bash
+# 1. Zastaviť všetky Phase B jednotky (ak by niektorá bežala)
+systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service 2>/dev/null || true
+
+# 2. Odstrániť Phase B systemd jednotky a slice
+rm -f /etc/systemd/system/surebet-phase-b.slice \
+      /etc/systemd/system/surebet-phase-b-exec.service \
+      /etc/systemd/system/surebet-phase-b-xvfb.service \
+      /etc/systemd/system/surebet-phase-b-vnc.service
+systemctl daemon-reload
+
+# 3. (Voliteľne zazálohovať journal) a odstrániť izolované adresáre Phase B
+rm -rf /run/surebet-phase-b /etc/surebet-phase-b /var/lib/surebet-phase-b /opt/surebet-phase-b
+
+# 4. Odstrániť izolovaného používateľa a skupinu
+userdel surebet-exec 2>/dev/null || true
+groupdel surebet-exec 2>/dev/null || true
+```

@@ -1,0 +1,18 @@
+[Unit]
+Description=Surebet Phase B isolated cgroup slice (max 3 GiB RAM, 1 vCPU; preserves proxmox2 8 GiB Guard STOP margin)
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+# Mäkší strop začne throttle pri 2.5 GiB, tvrdý strop zabije pri 3 GiB; bez swapu (pswpout spustí Guard STOP).
+MemoryHigh=2560M
+MemoryMax=3G
+MemorySwapMax=0
+# Max 1 vCPU a nižšia váha než surebet-server zberače (CPUWeight=20), aby zber mal vždy prednosť.
+CPUQuota=100%
+CPUWeight=10
+IOWeight=10
+TasksMax=512

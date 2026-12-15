@@ -1,0 +1,60 @@
+[Unit]
+Description=Surebet Phase B on-demand Xvfb display (:99, 0 RAM when idle)
+# Automatické zastavenie ihneď po ukončení VNC / manuálneho prihlásenia (0 RAM v nečinnosti).
+StopWhenUnneeded=yes
+ConditionPathExists=/etc/surebet-phase-b/phase-b.env
+
+[Service]
+Type=simple
+Slice=surebet-phase-b.slice
+User=surebet-exec
+Group=surebet-exec
+Environment=PHASE_B_XVFB_DISPLAY=99
+Environment=PHASE_B_XVFB_SCREEN=1280x1024x24
+Environment=PHASE_B_STATE_DIR=/var/lib/surebet-phase-b
+EnvironmentFile=/etc/surebet-phase-b/phase-b.env
+# PrivateTmp skryje hostiteľský /tmp/.X11-unix; `!` vytvorí adresár v súkromnom namespace zdieľanom cez JoinsNamespaceOf=.
+ExecStartPre=!/usr/bin/install -d -m 1777 /tmp/.X11-unix
+ExecStart=/opt/surebet-phase-b/bin/phase-b-xvfb-run.sh
+Restart=no
+TimeoutStopSec=15s
+
+# Obmedzené zdroje v rámci spoločného 3 GiB slice, bez swapu.
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=50%
+CPUWeight=10
+TasksMax=64
+OOMPolicy=kill
+OOMScoreAdjust=600
+
+# Systemd sandbox a izolácia od surebet-server.
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b
+ReadWritePaths=/var/lib/surebet-phase-b/x11
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+# Bez [Install]: Xvfb sa nespúšťa pri štarte servera, iba na požiadanie pre manuálne prihlásenie/2FA/CAPTCHA.
