@@ -77,14 +77,14 @@ Klient pozná PREMATCH hlavičky `matchId/tmstmp`, nie potvrdenie ceny. Skúšan
 ### B01 · Ručná kontrola a BetTracker — HOTOVO R7, prihlásené relácie OVERIŤ
 Izolovaný trvalý profil Google Chrome, HUD a prenos do formulára bez zápisu prešli lokálne. Na verejných stránkach Stake a Tipsport dokument HTTP 200, ale následné požiadavky 403. Bez obchádzania; prístup v účte musí overiť vlastník podporovaným spôsobom. Pre MonacoBet chýba doložená trasa a identita tiketu; len ručné hľadanie. `R7/mac-tests.json`.
 
-### N01 · Telegram PREMATCH — AKTÍVNE R11, doručenie OVERIŤ
-Vlastník aktivoval Telegram. R9 rozlišuje overenú príležitosť a ručnú kontrolu pravidiel alebo zápasu. Deduplikuje 60 minút; výnimka vyžaduje nové potvrdenie všetkých nôh po poslednej úspešnej správe a rast prepočítanej ROI aspoň o 3 percentuálne body. Platí aj pre ručnú kontrolu s platným rozdelením aktuálneho vkladu a výslovnými varovaniami. LIVE a výpadky neposiela. Prvé prirodzené doručenie overiť bez skúšobného spamu. `r9-1214-1240/alerts2-gate.json`.
+### N01 · Telegram PREMATCH — doručenie potvrdené vlastníkom
+Ručné upozornenia fungujú. Deduplikácia v procese trvá 60 minút. Výnimka vyžaduje nové potvrdenie každej nohy po poslednej úspešnej správe, platný vklad a rast prepočítanej ROI aspoň o 3 percentuálne body. Anonymné počítadlá nie sú potvrdením doručenia konkrétnej karty. R12: neúspešný pokus nie je „overené“, pri presnej zmene pečiatky sa čerstvý dôkaz nestratí. Staré záznamy nemeníme.
 
 ### B02 · Dva profily a lokálna proxy — HOTOVO R9, súkromné nastavenie vlastníkom
 Dve okná s HUD a studený štart Chrome overené s lokálnou autentifikačnou proxy bez finančných zápisov. Po nastavení súkromného `proxy.json` vypnúť FoxyProxy. Platí obmedzenie B01. `r9-1214-1240/proxy6-gate.json`.
 
-### V01 · Pravidlá vyhodnotenia — HOLD
-Ani pre jednu z 316 epizód nie je preukázaná úplná zhoda pravidiel. Doložiť zhodu aj pre odklad, prerušenie a vrátenie vkladu pre konkrétny šport a trh. Hodnotenia z `arb_feedback.sqlite3` sú podklad na kontrolu, nie zmeny pravidiel. `r9-1214-1240/settlement.md`.
+### V01 · Pravidlá vyhodnotenia — dve úrovne R12, celková garancia HOLD
+Zo 316 epizód R9 má 143 doloženú zhodu pri dohraní. V 128 z nich sa líši odklad, v 15 ho nevieme porovnať. Ani jedna nemá plnú garanciu. Ďalej doložiť osobitné pravidlá pre prerušenie, vlastné góly pri tímových súčtoch TIPOS, ázijský vs. bežný handicap a remízu bez predĺženia. Hodnotenia z `arb_feedback.sqlite3` sú podklad na kontrolu, nie zmeny pravidiel. `r12-1215-0750/settlement.md`.
 
 ### TP02 · Tipos · Stav po vypnutí — OVERIŤ
 Priorita revalidácie nasadená. Po `stop()` môže adaptér v pamäti hlásiť ACCESS-STOP namiesto STOPPED. Nezapisuje zákaz na disk. Pred použitím stavu po ukončení pracovníkov oddeliť príznak zatvárania. `r9-1214-1240/tipos-reval.md`.
@@ -96,3 +96,11 @@ Priorita revalidácie nasadená. Po `stop()` môže adaptér v pamäti hlásiť 
 - **Tipos — C4.** Spoločný dopyt iba pred odoslaním, dôkaz musí sedieť pre každý výber. Na inom basketbalovom zápase prešli štyri súbežné overenia polčasu a štvrtiny. Sledovať obsadenosť a dôvody odmietnutia, nie rozširovať pravidlá vyhodnotenia.
 - **Scanner — nové epizódy.** `revalidation.post_refresh_legs` je posledné meranie s časom, nie záruka trvania ceny. Neziskovosť uzavrie epizódu až po úplnom prepočte. Timeout a starý dôkaz ponechajú kandidáta čakajúceho, kým nezmizne. `scan_combination_absent` bez dôkazu o konkrétnej príčine. Staré karty sa nemenia.
 - **Inspector — otvorené.** Údržba je pred odberom vstupu. Prvý studený prepočet po reštarte dosiahol 16,575 s do kontroly, z toho výpočet 12,031 s. Sledovať pomalé `Arb seq=` v journale; v ďalšom kole rozdeliť výpočet a export od GC. Z historickej dvojice časov 16:41 sa nedajú spätne určiť jednotlivé podiely.
+
+## R12 · 15. 12. 2026 · po nasadení
+
+- **Gateway / Automat.** Súbežné požiadavky o plán zdieľajú výpočet a pôvodný čas. Po výmene generácie sa starý plán nepoužije. Výpadok plánu po úspešnom zbere Tipsportu bez aktívnej brzdy sa nepočíta ako zlyhanie štartu. Pri návrate núl Niké/Stake rozlíšiť oneskorenie `ingest-wanted`, `ingest-verify` a `refresh`. V dvoch 165 s oknách p95 plánu 15,006 → 0,766 s, predčasné ukončenia 10 → 0. Nočné maximum RSS starého procesu 2 656 MiB s `MALLOC_ARENA_MAX=2`; studený proces nie je dlhodobé porovnanie.
+- **SYNOTtip — STOP.** O 07:57:15 po opätovnom otvorení dokumentu HTTP 302 a `denied` v Gateway. Nie je to brzda latencie. Bez kontroly príčiny a výslovnej obnovy operátorom nepokračovať.
+- **Tipsport / identita.** Po štarte 08:38–08:39 bolo 827 exportovaných, 388 v diagnostickom prekrytí, 0 overených. Pôvodných 69 zápasov malo iba prehľad bez ID tímov. Neopakovať import, nedosádzať staré ID. Pri prirodzenom detaile porovnať ID a prepojenie 8325360 a 8388737. Tri nové návrhy sú v súkromnom XLSX `tipsport-owner-review-next.xlsx` mimo Git; pred rozhodnutím skontrolovať účastníkov, súťaž, čas a aktuálnosť.
+- **MonacoBet / profil a HUD — HOLD.** Portálová trasa na konkrétny zápas nie je doložená. `matchCode` nie je ID zápasu, skupina nie je detail a tiket v cudzom rámci nemožno potvrdiť z hlavného dokumentu. Vyžiadať dôkaz kanonickej adresy a jednoznačnej väzby `id + bc:sv + tt` na viditeľnú cenu v tikete. Dovtedy vyhľadať ručne. Šesť existujúcich profilov a proxy bez zmeny.
+- **MonacoBet / obnova.** Pri ďalšom prirodzenom zlyhaní odlíšiť chýbajúci alebo starší detail, nedostupný výber a chybu prenosu. Z pôvodného `adapter_refresh_false` sa podtyp spätne neurčí. Dôkazy R12 mimo repozitára: `r12-1215-0750/{monacobet,monacobet-hud,tipsport-after,tipsport-overlap,identity-next,resources-after}.md`.
