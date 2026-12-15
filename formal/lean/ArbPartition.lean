@@ -20,28 +20,11 @@ namespace ArbPartition
 
 /-! ## 1. Version-independent `Init`-only `Int` arithmetic helpers -/
 
-private theorem int_mul_pos {a b : Int} (ha : 0 < a) (hb : 0 < b) : 0 < a * b := by
-  cases a with
-  | ofNat m =>
-    cases b with
-    | ofNat n =>
-      have hm : 0 < m := by omega
-      have hn : 0 < n := by omega
-      have hmn : 0 < m * n := Nat.mul_pos hm hn
-      change 0 < Int.ofNat (m * n)
-      omega
-    | negSucc n => omega
-  | negSucc m => omega
+private theorem int_mul_pos {a b : Int} (ha : 0 < a) (hb : 0 < b) : 0 < a * b :=
+  Int.mul_pos ha hb
 
-private theorem int_mul_nonneg {a b : Int} (ha : 0 ≤ a) (hb : 0 ≤ b) : 0 ≤ a * b := by
-  cases a with
-  | ofNat m =>
-    cases b with
-    | ofNat n =>
-      change 0 ≤ Int.ofNat (m * n)
-      omega
-    | negSucc n => omega
-  | negSucc m => omega
+private theorem int_mul_nonneg {a b : Int} (ha : 0 ≤ a) (hb : 0 ≤ b) : 0 ≤ a * b :=
+  Int.mul_nonneg ha hb
 
 private theorem int_mul_lt_of_pos_right {a b c : Int} (hab : a < b) (hc : 0 < c) :
     a * c < b * c := by
@@ -139,15 +122,15 @@ theorem validOdds_pos {o : Q} (ho : o.isValidOdds) : 0 < o.num := by
   omega
 
 theorem sub_pos_iff (x y : Q) : (sub x y).isPos ↔ lt y x := by
-  unfold isPos sub lt
+  unfold isPos sub lt; dsimp only
   constructor <;> intro h <;> omega
 
 theorem sub_neg_iff (x y : Q) : (sub x y).num < 0 ↔ lt x y := by
-  unfold sub lt
+  unfold sub lt; dsimp only
   constructor <;> intro h <;> omega
 
 theorem sub_zero_iff (x y : Q) : (sub x y).num = 0 ↔ eqv x y := by
-  unfold sub eqv
+  unfold sub eqv; dsimp only
   constructor <;> intro h <;> omega
 
 theorem lt_of_lt_of_le {x y z : Q} (hxy : lt x y) (hyz : le y z) : lt x z := by
@@ -217,7 +200,7 @@ theorem mul_pos {x y : Q} (hx : x.isPos) (hy : y.isPos) : (mul x y).isPos := by
 theorem half_nonneg {x : Q} (hx : x.isNonneg) : (half x).isNonneg := hx
 
 theorem add_nonneg {x y : Q} (hx : x.isNonneg) (hy : y.isNonneg) : (add x y).isNonneg := by
-  unfold isNonneg add at *
+  unfold isNonneg add at *; dsimp only
   have hxd : 0 ≤ (x.den : Int) := by have := x.den_pos; omega
   have hyd : 0 ≤ (y.den : Int) := by have := y.den_pos; omega
   have h1 : 0 ≤ x.num * (y.den : Int) := int_mul_nonneg hx hyd
@@ -771,8 +754,8 @@ private theorem partMultAsian_nonneg (m : Int) {o : Q} (ho : o.isNonneg) :
   split
   · exact ho
   · split
-    · unfold Q.one Q.ofInt Q.isNonneg; omega
-    · unfold Q.zero Q.ofInt Q.isNonneg; omega
+    · unfold Q.one Q.ofInt Q.isNonneg; dsimp only; omega
+    · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
 
 private theorem totalsMultAsian_nonneg (q : Int) (isOver : Bool) (g : Int) {o : Q}
     (ho : o.isNonneg) : (totalsMultAsian q isOver g o).isNonneg := by
@@ -796,10 +779,10 @@ private theorem totalsMultStrict_nonneg (q : Int) (isOver : Bool) (g : Int) {o :
   split
   · split
     · exact ho
-    · unfold Q.zero Q.ofInt Q.isNonneg; omega
+    · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
   · split
     · exact ho
-    · unfold Q.zero Q.ofInt Q.isNonneg; omega
+    · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
 
 private theorem ahMultStrict_nonneg (q : Int) (side : Side) (d : Int) {o : Q}
     (ho : o.isNonneg) : (ahMultStrict q side d o).isNonneg := by
@@ -807,10 +790,10 @@ private theorem ahMultStrict_nonneg (q : Int) (side : Side) (d : Int) {o : Q}
   split
   · split
     · exact ho
-    · unfold Q.zero Q.ofInt Q.isNonneg; omega
+    · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
   · split
     · exact ho
-    · unfold Q.zero Q.ofInt Q.isNonneg; omega
+    · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
 
 private theorem totals_over_full_win (q g : Int) (o : Q) (hg : totalsOverFullWinLo q ≤ g) :
     totalsMultStrict q true g o = o ∧ Q.eqv (totalsMultAsian q true g o) o := by
@@ -935,17 +918,17 @@ theorem partition_1x2_complete (o₁ o₂ o₃ : Q)
   have hs₂n : s₂.isNonneg := isNonneg_of_isPos hs₂
   have hs₃n : s₃.isNonneg := isNonneg_of_isPos hs₃
   have hnn1 : (Q.mul s₁ (mult1X2 .home s o₁)).isNonneg := by
-    unfold mult1X2; split
+    unfold mult1X2; dsimp only; split
     · exact Q.mul_nonneg hs₁n ho₁
-    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (mult1X2 .draw s o₂)).isNonneg := by
-    unfold mult1X2; split
+    unfold mult1X2; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn3 : (Q.mul s₃ (mult1X2 .away s o₃)).isNonneg := by
-    unfold mult1X2; split
+    unfold mult1X2; dsimp only; split
     · exact Q.mul_nonneg hs₃n ho₃
-    · exact Q.mul_nonneg hs₃n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₃n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   by_cases hgt : s.goalDiff > 0
   · have hwin : mult1X2 .home s o₁ = o₁ := by unfold mult1X2; exact if_pos hgt
     dsimp only; rw [hwin]
@@ -980,13 +963,13 @@ theorem partition_moneyline_ot_complete (o₁ o₂ : Q)
   have ho₁ : o₁.isNonneg := by have := Q.validOdds_pos h₁; unfold Q.isNonneg; omega
   have ho₂ : o₂.isNonneg := by have := Q.validOdds_pos h₂; unfold Q.isNonneg; omega
   have hnn1 : (Q.mul s₁ (multMoneylineOT .home s o₁)).isNonneg := by
-    unfold multMoneylineOT; split
+    unfold multMoneylineOT; dsimp only; split
     · exact Q.mul_nonneg hs₁n ho₁
-    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multMoneylineOT .away s o₂)).isNonneg := by
-    unfold multMoneylineOT; split
+    unfold multMoneylineOT; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   by_cases hwin : s.homeWinsOT = true
   · have hm : multMoneylineOT .home s o₁ = o₁ := by unfold multMoneylineOT; exact if_pos hwin
     dsimp only; rw [hm]
@@ -1030,13 +1013,13 @@ theorem partition_btts_complete (o₁ o₂ : Q)
   have ho₁ : o₁.isNonneg := by have := Q.validOdds_pos h₁; unfold Q.isNonneg; omega
   have ho₂ : o₂.isNonneg := by have := Q.validOdds_pos h₂; unfold Q.isNonneg; omega
   have hnn1 : (Q.mul s₁ (multBTTS .yes s o₁)).isNonneg := by
-    unfold multBTTS; split
+    unfold multBTTS; dsimp only; split
     · exact Q.mul_nonneg hs₁n ho₁
-    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multBTTS .no s o₂)).isNonneg := by
-    unfold multBTTS; split
+    unfold multBTTS; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   by_cases hb : s.homeGoals > 0 ∧ s.awayGoals > 0
   · have hm : multBTTS .yes s o₁ = o₁ := by unfold multBTTS; exact if_pos hb
     dsimp only; rw [hm]
@@ -1068,17 +1051,17 @@ theorem partition_eh_complete (h : Int) (o₁ o₂ o₃ : Q)
   have hs₂n : s₂.isNonneg := isNonneg_of_isPos hs₂
   have hs₃n : s₃.isNonneg := isNonneg_of_isPos hs₃
   have hnn1 : (Q.mul s₁ (multEH h .home s o₁)).isNonneg := by
-    unfold multEH; split
+    unfold multEH; dsimp only; split
     · exact Q.mul_nonneg hs₁n ho₁
-    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multEH h .draw s o₂)).isNonneg := by
-    unfold multEH; split
+    unfold multEH; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn3 : (Q.mul s₃ (multEH h .away s o₃)).isNonneg := by
-    unfold multEH; split
+    unfold multEH; dsimp only; split
     · exact Q.mul_nonneg hs₃n ho₃
-    · exact Q.mul_nonneg hs₃n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₃n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   by_cases hgt : s.goalDiff + h > 0
   · have hwin : multEH h .home s o₁ = o₁ := by unfold multEH; exact if_pos hgt
     dsimp only; rw [hwin]
@@ -1269,36 +1252,36 @@ theorem partition_dnb_home_vs_dc_complete (o₁ o₂ : Q)
   intro s₁ s₂ tot s
   have hp₁ := eqStake2_payout1_gt_total harb
   have hp₂ := eqStake2_payout2_gt_total harb
-  have hs₁p := eqStake2_1_pos h₂
+  have hs₁p : s₁.isPos := eqStake2_1_pos h₂
   have hs₁n : s₁.isNonneg := isNonneg_of_isPos hs₁p
   have hs₂n : s₂.isNonneg := isNonneg_of_isPos (eqStake2_2_pos h₁)
   have ho₁ : o₁.isNonneg := by have := Q.validOdds_pos h₁; unfold Q.isNonneg; omega
   have ho₂ : o₂.isNonneg := by have := Q.validOdds_pos h₂; unfold Q.isNonneg; omega
   have hnn1 : (Q.mul s₁ (multDNB .home s o₁)).isNonneg := by
-    unfold multDNB; split
-    · exact Q.mul_nonneg hs₁n (by unfold Q.one Q.ofInt Q.isNonneg; omega)
+    unfold multDNB; dsimp only; split
+    · exact Q.mul_nonneg hs₁n (by unfold Q.one Q.ofInt Q.isNonneg; dsimp only; omega)
     · split
       · exact Q.mul_nonneg hs₁n ho₁
-      · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+      · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multDC .xTwo s o₂)).isNonneg := by
-    unfold multDC; split
+    unfold multDC; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   constructor
   · by_cases hgt : s.goalDiff > 0
     · have hne : s.goalDiff ≠ 0 := by omega
-      have hm : multDNB .home s o₁ = o₁ := by unfold multDNB; rw [if_neg hne, if_pos hgt]
-      dsimp only; rw [hm]
+      have hm : multDNB .home s o₁ = o₁ := by unfold multDNB; dsimp only; rw [if_neg hne, if_pos hgt]
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₁ (Q.add_nonneg_le_right hnn2)
     · have hle : s.goalDiff ≤ 0 := by omega
-      have hm : multDC .xTwo s o₂ = o₂ := by unfold multDC; exact if_pos hle
-      dsimp only; rw [hm]
+      have hm : multDC .xTwo s o₂ = o₂ := by unfold multDC; dsimp only; exact if_pos hle
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₂ (Q.add_nonneg_le_left hnn1)
   · intro hdraw
-    have hm1 : multDNB .home s o₁ = Q.one := by unfold multDNB; exact if_pos hdraw
-    have hm2 : multDC .xTwo s o₂ = o₂ := by unfold multDC; exact if_pos (by omega : s.goalDiff ≤ 0)
-    dsimp only; rw [hm1, hm2]
-    have hpos : (Q.mul s₁ Q.one).isPos := Q.mul_pos hs₁p (by unfold Q.one Q.ofInt Q.isPos; omega)
+    have hm1 : multDNB .home s o₁ = Q.one := by unfold multDNB; dsimp only; exact if_pos hdraw
+    have hm2 : multDC .xTwo s o₂ = o₂ := by unfold multDC; dsimp only; exact if_pos (by omega : s.goalDiff ≤ 0)
+    rw [hm1, hm2]
+    have hpos : (Q.mul s₁ Q.one).isPos := Q.mul_pos hs₁p (by unfold Q.one Q.ofInt Q.isPos; dsimp only; omega)
     exact Q.add_pos_lt_left hpos
 
 /-- Theorem 12: Mirrored DNB (`away`, void-on-draw) vs Double Chance (`1X`) covers 100%
@@ -1315,36 +1298,36 @@ theorem partition_dnb_away_vs_dc_complete (o₁ o₂ : Q)
   intro s₁ s₂ tot s
   have hp₁ := eqStake2_payout1_gt_total harb
   have hp₂ := eqStake2_payout2_gt_total harb
-  have hs₁p := eqStake2_1_pos h₂
+  have hs₁p : s₁.isPos := eqStake2_1_pos h₂
   have hs₁n : s₁.isNonneg := isNonneg_of_isPos hs₁p
   have hs₂n : s₂.isNonneg := isNonneg_of_isPos (eqStake2_2_pos h₁)
   have ho₁ : o₁.isNonneg := by have := Q.validOdds_pos h₁; unfold Q.isNonneg; omega
   have ho₂ : o₂.isNonneg := by have := Q.validOdds_pos h₂; unfold Q.isNonneg; omega
   have hnn1 : (Q.mul s₁ (multDNB .away s o₁)).isNonneg := by
-    unfold multDNB; split
-    · exact Q.mul_nonneg hs₁n (by unfold Q.one Q.ofInt Q.isNonneg; omega)
+    unfold multDNB; dsimp only; split
+    · exact Q.mul_nonneg hs₁n (by unfold Q.one Q.ofInt Q.isNonneg; dsimp only; omega)
     · split
       · exact Q.mul_nonneg hs₁n ho₁
-      · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+      · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multDC .oneX s o₂)).isNonneg := by
-    unfold multDC; split
+    unfold multDC; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   constructor
   · by_cases hlt : s.goalDiff < 0
     · have hne : s.goalDiff ≠ 0 := by omega
-      have hm : multDNB .away s o₁ = o₁ := by unfold multDNB; rw [if_neg hne, if_pos hlt]
-      dsimp only; rw [hm]
+      have hm : multDNB .away s o₁ = o₁ := by unfold multDNB; dsimp only; rw [if_neg hne, if_pos hlt]
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₁ (Q.add_nonneg_le_right hnn2)
     · have hge : s.goalDiff ≥ 0 := by omega
-      have hm : multDC .oneX s o₂ = o₂ := by unfold multDC; exact if_pos hge
-      dsimp only; rw [hm]
+      have hm : multDC .oneX s o₂ = o₂ := by unfold multDC; dsimp only; exact if_pos hge
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₂ (Q.add_nonneg_le_left hnn1)
   · intro hdraw
-    have hm1 : multDNB .away s o₁ = Q.one := by unfold multDNB; exact if_pos hdraw
-    have hm2 : multDC .oneX s o₂ = o₂ := by unfold multDC; exact if_pos (by omega : s.goalDiff ≥ 0)
-    dsimp only; rw [hm1, hm2]
-    have hpos : (Q.mul s₁ Q.one).isPos := Q.mul_pos hs₁p (by unfold Q.one Q.ofInt Q.isPos; omega)
+    have hm1 : multDNB .away s o₁ = Q.one := by unfold multDNB; dsimp only; exact if_pos hdraw
+    have hm2 : multDC .oneX s o₂ = o₂ := by unfold multDC; dsimp only; exact if_pos (by omega : s.goalDiff ≥ 0)
+    rw [hm1, hm2]
+    have hpos : (Q.mul s₁ Q.one).isPos := Q.mul_pos hs₁p (by unfold Q.one Q.ofInt Q.isPos; dsimp only; omega)
     exact Q.add_pos_lt_left hpos
 
 /-- Theorem 13: Hockey `crossot_home` (OT-inclusive `h2h home` + regulation `dc X2`)
@@ -1369,24 +1352,24 @@ theorem partition_crossot_home_complete (o₁ o₂ : Q)
   have ho₁ : o₁.isNonneg := by have := Q.validOdds_pos h₁; unfold Q.isNonneg; omega
   have ho₂ : o₂.isNonneg := by have := Q.validOdds_pos h₂; unfold Q.isNonneg; omega
   have hnn1 : (Q.mul s₁ (multMoneylineOT .home s o₁)).isNonneg := by
-    unfold multMoneylineOT; split
+    unfold multMoneylineOT; dsimp only; split
     · exact Q.mul_nonneg hs₁n ho₁
-    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multDC .xTwo s o₂)).isNonneg := by
-    unfold multDC; split
+    unfold multDC; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   constructor
   · by_cases hgt : s.goalDiff > 0
     · have hml : s.homeWinsOT = true := by
         unfold Scoreline.homeWinsOT Scoreline.goalDiff at *
         exact if_pos (by omega : s.awayGoals < s.homeGoals)
       have hm : multMoneylineOT .home s o₁ = o₁ := by unfold multMoneylineOT; exact if_pos hml
-      dsimp only; rw [hm]
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₁ (Q.add_nonneg_le_right hnn2)
     · have hle : s.goalDiff ≤ 0 := by omega
       have hm : multDC .xTwo s o₂ = o₂ := by unfold multDC; exact if_pos hle
-      dsimp only; rw [hm]
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₂ (Q.add_nonneg_le_left hnn1)
   · intro h
     have ⟨hdraw, hot, hotw⟩ := h
@@ -1397,7 +1380,7 @@ theorem partition_crossot_home_complete (o₁ o₂ : Q)
       rfl
     have hm1 : multMoneylineOT .home s o₁ = o₁ := by unfold multMoneylineOT; exact if_pos hml
     have hm2 : multDC .xTwo s o₂ = o₂ := by unfold multDC; exact if_pos (by omega : s.goalDiff ≤ 0)
-    dsimp only; rw [hm1, hm2]
+    rw [hm1, hm2]
 
 /-- Theorem 14: Mirrored hockey `crossot_away` (OT-inclusive `h2h away` + regulation `dc 1X`)
     covers 100% of scorelines with strictly positive net profit and OT double-win bonus. -/
@@ -1420,24 +1403,24 @@ theorem partition_crossot_away_complete (o₁ o₂ : Q)
   have ho₁ : o₁.isNonneg := by have := Q.validOdds_pos h₁; unfold Q.isNonneg; omega
   have ho₂ : o₂.isNonneg := by have := Q.validOdds_pos h₂; unfold Q.isNonneg; omega
   have hnn1 : (Q.mul s₁ (multMoneylineOT .away s o₁)).isNonneg := by
-    unfold multMoneylineOT; split
+    unfold multMoneylineOT; dsimp only; split
     · exact Q.mul_nonneg hs₁n ho₁
-    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₁n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   have hnn2 : (Q.mul s₂ (multDC .oneX s o₂)).isNonneg := by
-    unfold multDC; split
+    unfold multDC; dsimp only; split
     · exact Q.mul_nonneg hs₂n ho₂
-    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+    · exact Q.mul_nonneg hs₂n (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
   constructor
   · by_cases hlt : s.goalDiff < 0
     · have hml : s.awayWinsOT = true := by
         unfold Scoreline.awayWinsOT Scoreline.goalDiff at *
         exact if_pos (by omega : s.homeGoals < s.awayGoals)
       have hm : multMoneylineOT .away s o₁ = o₁ := by unfold multMoneylineOT; exact if_pos hml
-      dsimp only; rw [hm]
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₁ (Q.add_nonneg_le_right hnn2)
     · have hge : s.goalDiff ≥ 0 := by omega
       have hm : multDC .oneX s o₂ = o₂ := by unfold multDC; exact if_pos hge
-      dsimp only; rw [hm]
+      rw [hm]
       exact Q.lt_of_lt_of_le hp₂ (Q.add_nonneg_le_left hnn1)
   · intro h
     have ⟨hdraw, hot, hotw⟩ := h
@@ -1448,7 +1431,7 @@ theorem partition_crossot_away_complete (o₁ o₂ : Q)
       rfl
     have hm1 : multMoneylineOT .away s o₁ = o₁ := by unfold multMoneylineOT; exact if_pos hml
     have hm2 : multDC .oneX s o₂ = o₂ := by unfold multDC; exact if_pos (by omega : s.goalDiff ≥ 0)
-    dsimp only; rw [hm1, hm2]
+    rw [hm1, hm2]
 
 /-- Theorem 15: Same integer push line (`totals k.0` over + under) under symmetric Asian push:
     at `goals = k` both legs push for exact break-even (`payout = total`, net profit `= 0`),
@@ -1676,7 +1659,7 @@ private theorem foldl_add_nonneg (legs : List AxisLeg) (x : Int) (acc : Q)
     have hterm : (if hd.wins x = true then Q.mul hd.stake hd.odds else Q.zero).isNonneg := by
       split
       · exact Q.mul_nonneg hs ho
-      · unfold Q.zero Q.ofInt Q.isNonneg; omega
+      · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
     have hstep : Q.le acc (Q.add acc (if hd.wins x = true then Q.mul hd.stake hd.odds else Q.zero)) :=
       Q.add_nonneg_le_right hterm
     have hnext_nn : (Q.add acc (if hd.wins x = true then Q.mul hd.stake hd.odds else Q.zero)).isNonneg :=
@@ -1725,7 +1708,7 @@ private theorem foldl_ge_member (legs : List AxisLeg) (x : Int) (acc : Q) (tot :
     have hterm_nn : (if hd.wins x = true then Q.mul hd.stake hd.odds else Q.zero).isNonneg := by
       split
       · exact Q.mul_nonneg hs ho
-      · unfold Q.zero Q.ofInt Q.isNonneg; omega
+      · unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega
     have hnext_nn : (Q.add acc (if hd.wins x = true then Q.mul hd.stake hd.odds else Q.zero)).isNonneg :=
       Q.add_nonneg hacc hterm_nn
     match hwin with
@@ -1754,7 +1737,7 @@ theorem partition_axis_cover_sound (legs : List AxisLeg) (tot : Q) (dom : Int �
   match hcover x hdom with
   | ⟨l, hl, hlw⟩ =>
     exact foldl_ge_member legs x Q.zero tot
-      (by unfold Q.zero Q.ofInt Q.isNonneg; omega)
+      (by unfold Q.zero Q.ofInt Q.isNonneg; dsimp only; omega)
       hnn ⟨l, hl, hlw, hlegs_prof l hl⟩
 
 /-! ## 6. Two-Tier & Three-State Settlement Compatibility Lattice -/

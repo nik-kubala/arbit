@@ -305,7 +305,7 @@ theorem reverse_entry_exact_inverse (s : AccountLedger) (d : EntryDelta) :
   cases s
   cases d
   simp only [applyDelta, negateDelta, AccountLedger.mk.injEq]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, trivial, ?_, ?_, ?_, ?_⟩ <;> omega
 
 /-- **Correction Replacement Equivalence**: reversing `dOld` and applying `dNew`
     yields the exact same ledger state as having applied `dNew` directly. -/
@@ -647,6 +647,8 @@ theorem midnight_continuation_no_double_count (p : DailyPolicy) (s0 s1 extTurn :
     let dDay2Base := dailyStep dDay1 .midnightRollover
     let dDay2Ext : DailyState := { dDay2Base with acceptedCount := 1, acceptedTurnover := extTurn }
     dailyProspectiveAllowed p dDay2Ext 1 s1 := by
+  have _ := hs0
+  have _ := hext
   dsimp only [dailyStep, dailyProspectiveAllowed]
   refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
 
