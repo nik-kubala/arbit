@@ -17,7 +17,7 @@ from .redesign.bettracker_views import operation
 def register_bettracker_routes(routes, coordinator, operator_origin, auth_file) -> None:
     from . import bettracker_http as http
     make_get, post, preflight = http.handlers(coordinator, operator_origin, auth_file)
-    for resource in ('overview', 'operations', 'tickets', 'report', 'audit', 'command'):
+    for resource in ('overview', 'operations', 'tickets', 'report', 'audit', 'command', 'daily'):
         routes.add_get(f'{http.PREFIX}/{resource}', make_get(resource))
     routes.add_post(f'{http.PREFIX}/command', post, raw_body=True,
                     max_bytes=http.MAX_BODY, preflight=preflight)
@@ -134,7 +134,39 @@ class Coordinator:
         if action == 'quote':
             with self.store.locked() as db:
                 accounts, rules, history = risk(db, self.store.now(), op['id'], proof, data)
-            proof['allocation'] = allocate(proof['row'], accounts, rules['cap_minor'], self.store.now(),
+                _budget = rules['cap_minor']
+                if not data.get('stakes_minor'):
+                    # Pre-allocator capy na skutočnej solving ceste (nie až post-filter):
+                    # bez ručných stakes obmedziť allocate budget + per-account max na policy limity,
+                    # inak asymetrický split (napr. 15/622 pri 1.45) nikdy nevznikne variantom.
+                    try:
+                        from .redesign.bettracker_policy import policy_active, _load_policy, _eur_cents, _minor_to_cents, _placed_and_turnover
+                        if policy_active():
+                            _pol = _load_policy() or {}
+                            _caps = []
+                            for _a in accounts:
+                                if _a.get('currency') == 'EUR':
+                                    _leg = _eur_cents(_pol.get('leg_limit'))
+                                    _mx = _a.get('max_minor')
+                                    if _leg and isinstance(_mx, int):
+                                        _scale = _a.get('scale', 2)
+                                        _cap_minor = _leg if _scale == 2 else int(_leg * (10 ** (_scale - 2)))
+                                        _a['max_minor'] = min(_mx, _cap_minor)
+                            _stake = _eur_cents(_pol.get('stake'))
+                            if _stake:
+                                _budget = min(_budget, _stake)
+                            _dcap = _eur_cents(_pol.get('daily_cap'))
+                            if _dcap:
+                                _placed, _turn, _lt = _placed_and_turnover(db, self.store.now(), exclude_op=op['id'])
+                                _rem = _dcap - _turn
+                                if _rem < _budget:
+                                    _budget = max(0, _rem)
+                    except BetError:
+                        raise
+                    except Exception:
+                        logging.warning('BetTracker: policy preallocator zlyhal')
+                        raise unavailable()
+            proof['allocation'] = allocate(proof['row'], accounts, _budget, self.store.now(),
                 min_profit_pct=threshold, deadline_us=proof['deadline_us'], stakes_minor=data.get('stakes_minor'),
                 order=data.get('order'), history=history)
         if generations != _gate(self.guard, books) or self.arb.revalidator.min_profit_pct != threshold:

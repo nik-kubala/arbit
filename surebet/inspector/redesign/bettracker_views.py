@@ -183,6 +183,12 @@ def read(db, resource, filters, now, backed_up):
     if resource == 'overview':
         require(not filters)
         return overview(db, now, backed_up)
+    if resource == 'daily':
+        from .bettracker_policy import daily_summary
+        require(not filters)
+        out = daily_summary(db, filters, now)
+        out['backup_verified'] = backed_up
+        return out
     if resource == 'command':
         require(set(filters) == {'request_id'})
         check_id(filters['request_id'])

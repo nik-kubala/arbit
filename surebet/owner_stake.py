@@ -7,21 +7,39 @@ from pathlib import Path
 from . import config
 
 
-def total_stake(update: float | None = None) -> float:
+def owner_record() -> dict:
+    filename = os.environ.get("SUREBET_OWNER_STAKE_FILE")
+    if not filename:
+        return {"total_stake": float(config.TOTAL_STAKE)}
+    record = json.loads(Path(filename).read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("Neplatný spoločný vklad")
+    return record
+
+
+def total_stake(update: float | None = None, *, execution: dict | None = None) -> float:
     filename = os.environ.get("SUREBET_OWNER_STAKE_FILE") or None
-    if update is None and filename is None:
-        return float(config.TOTAL_STAKE)
     value = update
     if update is None:
-        record = json.loads(Path(filename).read_text(encoding="utf-8"))
-        value = record.get("total_stake") if isinstance(record, dict) else None
+        if execution is not None:
+            raise ValueError("Chýba spoločný vklad")
+        value = owner_record().get("total_stake")
     if type(value) not in (int, float) or not 1 <= value <= 1_000_000:
         raise ValueError("Neplatný spoločný vklad")
     if update is not None and filename is not None:
         path = Path(filename)
+        try:
+            record = owner_record() if path.exists() else {}
+        except ValueError:
+            if execution is None:
+                raise
+            record = {}
+        record["total_stake"] = value
+        if execution is not None:
+            record["execution"] = execution
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
             try:
-                json.dump({"total_stake": value}, tmp)
+                json.dump(record, tmp)
                 tmp.flush()
                 os.fsync(tmp.fileno())
                 tmp.close()

@@ -80,6 +80,11 @@ pre.codebox{background:var(--panel2);border:1px solid var(--line);border-radius:
 .confirm-box h2{margin-top:0}
 .filters{display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin:0 0 14px}
 .filters .field{min-width:150px;flex:1;max-width:220px}
+.policy-alerts{border-color:rgba(242,85,90,.6)}
+.policy-alerts.warn-card{border-color:rgba(242,179,61,.6)}
+.policy-alerts ul{margin:0;padding-left:18px}
+.daily-card .tbl{margin-top:8px}
+.daily-card .row{margin-top:10px}
 .badge-stopped{border-color:rgba(242,85,90,.6);color:#ff9a9d}
 @media (max-width:640px){
   .top{gap:8px;padding:8px 10px}

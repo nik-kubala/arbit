@@ -2529,6 +2529,12 @@ function renderDiag() {
 function renderArbShell() {
   $("#app").innerHTML = `<div class="arb"><div class="arb-in">
     <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
+    <details class="card" id="rules-panel" hidden><summary>Pravidlá ručného podania</summary>
+      <form class="ctl" id="plan-rules"></form>
+      <p class="note">Čas Bratislavy. Nula vypína finančný limit alebo odstup. Denne sa počítajú prijaté príležitosti, nie jednotlivé nohy. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
+    </details>
+    <details class="card"><summary>Analytika príležitostí</summary><button class="btn" id="load-analytics">Načítať z histórie</button><div id="analytics-body"></div></details>
+    <div class="card" id="manual-calc" hidden></div>
     <div class="card ctl" id="profile-tools">
       <label class="field">Profil Chrome<select id="profile-book">
         <option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option>
@@ -2569,6 +2575,58 @@ function renderArbShell() {
   </div></div>`;
   segSet($("#afmode"), S.af.mode); $("#afsort").value = S.af.sort;
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
+  $('#load-analytics').onclick = async function () {
+    this.disabled = true;
+    const body = $('#analytics-body');
+    try { renderAnalytics(body, await api('/api/arb-analytics')); }
+    catch { body.textContent = 'Analytika nie je dostupná.'; }
+    finally { this.disabled = false; }
+  };
+  $('#plan-rules').onsubmit = async function (event) {
+    event.preventDefault();
+    const execution = Object.fromEntries([...this.querySelectorAll('input')].map(e =>
+      [e.name, e.type === 'checkbox' ? e.checked : e.type === 'number' ? e.valueAsNumber : e.value]));
+    const stake = Number($('#arbstake').value);
+    if (!(stake >= 1)) return $('#arbstake').focus();
+    const btn = this.querySelector('button');
+    btn.disabled = true;
+    try {
+      const r = await post('/api/arb/start', {min_profit:$('#arbmin').value, stake, execution});
+      if (!r.data?.ok) throw Error(r.data?.error || r.data?.message || 'Chyba uloženia');
+      S.arb = r.data.state;
+      ++S.arbReq;
+      S.arbNotice = 'Pravidlá uložené. Hľadanie beží s novým vkladom.'; S.arbMsg = '';
+    } catch (e) { S.arbMsg = e.message; S.arbNotice = ''; }
+    finally { btn.disabled = false; renderArbBody(); }
+  };
+  $('#arblist').addEventListener('click', event => {
+    const button = event.target.closest('[data-calc]');
+    if (!button) return;
+    const row = S.arb.opportunities.find(o => o.key === button.dataset.calc);
+    if (!row || !S.arb.execution) return;
+    const panel = $('#manual-calc');
+    panel.hidden = false;
+    panel.innerHTML = `<button class="btn">Zavrieť prepočet</button> ${esc(row.legs[0].event_name || row.market || '')}`;
+    panel.querySelector('button').onclick = () => { panel.hidden = true; panel.refresh = null; panel.replaceChildren(); };
+    const ordered = o => Assisted.ordered(o.legs.map(l => ({...l, ...allocLegFor(oppAllocation(o), l)})));
+    const legs = ordered(row), policy = JSON.stringify(S.arb.execution);
+    const calc = SurebetExecution.mount(panel, legs, S.arb.execution);
+    const episode = imEpisodeOf(row);
+    panel.refresh = (a,n) => {
+      const current = a.opportunities?.find(o => o.key === row.key && episode !== null &&
+        imEpisodeOf(o) === episode && o.state === 'active' && !o.live);
+      const ok = current && !S.arbPollErr && policy === JSON.stringify(a.execution);
+      if (ok) ordered(current).forEach((l,i) => {
+        if (legs[i].price !== l.price) { calc.update(i,l.price); legs[i].price = l.price; }
+      });
+      calc.allow(ok && a.running && actionLive(current,n) && !current.identity_provisional && current.identity_verified &&
+        current.legs.every(l => Number.isFinite(l.native_start) && l.native_start > n) &&
+        current.revalidation?.status === 'confirmed' && current.allocation?.valid &&
+        current.identity_valid_until > n && current.settlement === 'verified' && current.allocation?.guarantee_safe &&
+        !legs.some(l => l.bookmaker === 'Stake') && Assisted.hours(a.execution,n));
+    };
+    panel.refresh(S.arb,now()); panel.scrollIntoView({block:'center'});
+  });
   $("#profile-tools").addEventListener("click", async e => {
     const button = e.target.closest("button[data-tool]");
     if (!button || button.disabled) return;
@@ -2745,13 +2803,20 @@ async function imRetryToken(tokIn, btn) {
 function renderArbBody() {
   const a = S.arb, el = $("#arbctl");
   if (!a || !el) return;
+  const form = $('#plan-rules');
+  if (form && a.execution && !form.childElementCount) {
+    const labels = {leg_limit:'Max. na nohu €',daily_cap:'Denne €',daily_limit:'Denne príležitostí',spacing:'Odstup (min)',start:'Od',end:'Do'};
+    form.innerHTML = Object.entries(labels).map(([k,label]) => `<label class="field">${label}<input required name="${k}" value="${esc(a.execution[k])}" type="${['start','end'].includes(k)?'time':'number'}" min="${k==='daily_limit'?1:0}" step="${['daily_cap','leg_limit'].includes(k)?0.01:1}"></label>`).join('') +
+      `<label><input name="two_only" type="checkbox" ${a.execution.two_only?'checked':''}> Iba dve nohy</label><button class="btn primary">Uložiť aj vklad a spustiť hľadanie</button>`;
+    $('#rules-panel').hidden = false;
+  }
   const el2 = a.eligibility || { ok: false, families: {}, excluded: [], reason: "" };
   const fams = Object.entries(el2.families || {});
   const canStart = el2.ok && !a.running;
   const keepInputs = document.activeElement && ["arbmin", "arbstake"].includes(document.activeElement.id);
   if (keepInputs) { renderArbStatus(); renderArbList(); return; }
   const minv = $("#arbmin") ? $("#arbmin").value : (a.params.min_profit ?? "");
-  const stakev = $("#arbstake") ? $("#arbstake").value : (a.params.stake ?? "");
+  const stakev = $("#arbstake") ? $("#arbstake").value : (a.execution?.stake ?? a.params.stake ?? "");
   el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
       <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
         <p class="note" style="margin:0">Akčná je len príležitosť potvrdená čerstvou revalidáciou s presnou alokáciou. Zisk sa počíta z výplat po zaokrúhlení; bez potvrdenia ide o diagnostický odhad, nie garanciu. Telegram môže upozorniť aj na ručnú kontrolu. Stávku vždy potvrdzujete sami.</p>
@@ -2910,6 +2975,7 @@ function arbFiltered(opps, a, n) {
   const cmin = Number(S.af.conf);
   const list = (opps || []).filter((o) => {
     if (o.state !== "active") return false;   // aktívny zoznam nikdy nemieša zaniknuté epizódy
+    if (a.execution?.two_only && o.legs?.length > 2) return false;
     if ((S.af.mode === "live") !== !!o.live && S.af.mode !== "all") return false;
     if (!isNaN(min) && o.profit < min) return false;
     const sc = arbScore(o, a, n);
@@ -3008,7 +3074,8 @@ function renderArbList() {
   const opened = new Set($$("#arblist details.conf-d[open]").map(d => d.closest(".opp").dataset.oppKey));
   const allActive = (a.opportunities || []).filter((o) => o.state === "active");
   const list = arbFiltered(a.opportunities, a, n);
-  const pend = arbPendingFiltered(a.pending);
+  const pend = arbPendingFiltered(a.pending).filter(o => !a.execution?.two_only || !(o.legs?.length > 2));
+  $('#manual-calc')?.refresh?.(a,n);
   const cnt = $("#afcount");
   const ready = [], waiting = [], detected = [];
   for (const o of list) {
@@ -3262,6 +3329,9 @@ function oppCard(o, a, n, opened) {
         ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck && !manual && !actionable ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
         <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
       ${allocSummary}
+      ${!isLive && o.state === 'active' && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== 'incompatible' ? `<div class="note">${Assisted.ordered(o.legs).map(l => `<b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b> ${esc(l.storno)}`).join('<br>')}
+        ${Assisted.hours(a.execution,n) ? '' : '<br>Mimo hodín podávania — nepodávať.'}
+        ${showStakes && o.legs.length === 2 && o.legs[0].bookmaker !== o.legs[1].bookmaker ? `<button class="btn" data-calc="${esc(o.key)}">Prepočítať celé eurá</button>` : ''}</div>` : ''}
       <table class="tbl arb-legs"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
       ${hasEventLink ? '<div class="note event-note">„Otvoriť“ zobrazí iba zápas. Pred podaním skontroluj výber, kurz a vklad aj po prihlásení.</div>' : ""}
       ${statesTable}
@@ -4004,6 +4074,7 @@ document.addEventListener("click", async e => {
 }, true);
 function tick() {
   const n = now();
+  if (S.arb) $('#manual-calc')?.refresh?.(S.arb,n);
   if ($$("[data-proof-until]").some(el => !(+el.dataset.proofUntil > n))) renderArbList();
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-quote-ts]")) el.textContent = ago(Math.max(0, n - +el.dataset.quoteTs)); // dynamický vek: now − confirmed_at

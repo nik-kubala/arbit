@@ -129,3 +129,11 @@ Dôkazy mimo Git: `r13-1215-1045/{one-document.txt,synottip.md,tipsport.md,ident
 - **Rozdiel vydaní.** Gateway beží na `57cdee2a2f9b` nad svojím pôvodným kódom. Spoločná vetva od `07616479aad1` naďalej obsahuje odlišný kľúč pre nútené požiadavky natívneho Tiposu. Pri obnove neprenášať celý strom spoločnej vetvy cez aktívne verzie jednotlivých služieb.
 
 Dôkazy mimo Git: `r15-1215-1143/{resources,resources-disconnect,resources-after}.md`, snímky čistých tiketov a `release.json`.
+
+## R16 · 15. 12. 2026 · ručná príprava
+
+- Fortuna čaká na úplnú ponuku na odkaze udalosti. Tipsport čaká na pripravené vyhľadávanie a jednoznačný výsledok. Oneskorenie a zámeny sú pokryté v čistom prehliadači; bez stopy z pôvodných pokusov nemožno určiť, prečo práve tretí uspel. Pri ďalšom prirodzenom pokuse odlíšiť navigáciu, návrhy, ponuku a odmietnutie, bez opakovania kliknutia.
+- Overiť dostupnosť storna na konkrétnom prijatom tikete. Nepovažovať cashout za vrátenie vkladu. Skontrolovať najmä kratšie okno MonacoBetu, aktuálnu linku SYNOTtipu a individuálne limity. Stake nepoužívať zo SR.
+- Fáza B je iba návrh. Pred akýmkoľvek pilotom samostatné schválenie, izolácia od zberu, rozpočet RAM, obnova zo zálohy a spoľahlivé rozlíšenie prijatia, storna a vrátenia peňazí podľa ID. Neopakovať neisté podanie.
+
+Dôkazy mimo Git: `r16-1215-1517/{storno.md,storno.json,blueprint.md,release.json}`.

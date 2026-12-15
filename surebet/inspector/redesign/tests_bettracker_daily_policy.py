@@ -1,0 +1,399 @@
+"""Testy bettracker_policy: denný súhrn Bratislava + prospektívna politika + smer.
+
+Policy je deterministicky riadená cez owner stake súbor (rovnaký mechanizmus
+ako surebet/tests_execution_policy.py), nikdy cez pinned defaults. Limity sú
+EUR sumy: leg_limit = max vklad nohy, stake = celkový vklad, daily_cap = obrat.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from surebet.inspector.redesign import bettracker_policy as P
+from surebet.inspector.redesign.bettracker_reports import boundaries
+
+TZ = ZoneInfo("Europe/Bratislava")
+
+
+def us(y, m, d, hh=0, mm=0):
+    return int(datetime(y, m, d, hh, mm, tzinfo=TZ).timestamp() * 1_000_000)
+
+
+def owner_policy(tmp, **over):
+    """Zapíše owner stake súbor s deterministickou policy a vráti patch dict."""
+    rules = dict(leg_limit=15, daily_limit=4, daily_cap=0, start="08:00", end="22:00",
+                 spacing=0, two_only=True)
+    rules.update(over)
+    path = Path(tmp) / "stake.json"
+    path.write_text(json.dumps({"total_stake": 25, "execution": rules}))
+    return {"SUREBET_OWNER_STAKE_FILE": str(path)}
+
+
+from surebet.inspector.redesign.bettracker_schema import _V2_DDL, _INDEX_DDL, _LEGACY_DDL, _LEGACY_INDEXES
+
+# Reálna schéma v2 z produkčného modulu (žiadne vlastné mock DDL).
+DDL = ";\n".join(s.rstrip(";") for s in _LEGACY_DDL + _V2_DDL + _LEGACY_INDEXES + _INDEX_DDL) + ";\n"
+
+
+class Fx:
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(DDL)
+        self.db.execute("INSERT INTO control(id,stopped,version,restore_pending) VALUES(1,0,0,0)")
+        self.seq = self.ev = 0
+        self.db.execute("INSERT INTO accounts(id,book,alias,currency,scale,status,version,reconciled_us) VALUES('a1','fortuna','A1','EUR',2,'active',1,NULL)")
+        self.db.execute("INSERT INTO accounts(id,book,alias,currency,scale,status,version,reconciled_us) VALUES('a2','nike','A2','USD',2,'active',1,NULL)")
+        # events.request_id -> commands (DEFERRABLE INITIALLY DEFERRED): seed najprv commands riadky
+        self._cmds = set()
+
+    def _ensure_cmd(self, rid):
+        if rid not in self._cmds:
+            self._cmds.add(rid)
+            self.db.execute("INSERT OR IGNORE INTO commands(request_id,actor,digest,committed_us,reply) VALUES(?,?,?,0,'{}')",
+                            (rid, "owner", "0" * 64))
+
+    def event(self, kind, eff, account="a1", ticket=None, op=None, data=None, entries=()):
+        self.seq += 1; self.ev += 1
+        rid = f"r{self.ev:032d}"[:36]
+        self._ensure_cmd(rid)
+        self.db.execute("BEGIN")
+        try:
+            self.db.execute(
+                "INSERT INTO events(seq,event_id,request_id,n,kind,actor,op,ticket,account,effective_us,recorded_us,evidence,data,reverses) "
+                "VALUES(?,?,?,?,?,'owner',?,?,?,?,?,?,?,NULL)",
+                (self.seq, f"e{self.ev}", rid, 0, kind, op, ticket, account, eff, eff,
+                 json.dumps({"type": "operator_receipt", "reference": f"d{self.ev}", "at_us": eff}),
+                 json.dumps(data or {})))
+            for i, en in enumerate(entries):
+                e = dict(kind="x", cash=0, held=0, open_cost=0, turnover=0, settled_cost=0, pnl=0, ticket=ticket)
+                e.update(en)
+                self.db.execute("INSERT INTO entries(seq,line,account,ticket,kind,cash,held,open_cost,turnover,settled_cost,pnl) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                (self.seq, i, account, e["ticket"], e["kind"], e["cash"], e["held"],
+                                 e["open_cost"], e["turnover"], e["settled_cost"], e["pnl"]))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return self.seq
+
+    def op_ticket(self, oid="op1", tid="t1", snap=None, native=None, closed=True, account="a1",
+                  accepted_us=None, approved=None):
+        snap = snap or {"sport": "football", "home": "A", "away": "B", "canonical_market": "1x2",
+                        "event_id": "ev1", "start": 100, "legs": []}
+        state = "closed" if closed else "all_accepted"
+        self.db.execute(
+            "INSERT INTO operations(id,origin,key,state,version,created_us,approved_plan,snapshot,closed_us) VALUES(?,?,?,?,1,?,?,?,?)",
+            (oid, "external", oid, state, us(2026, 12, 15, 8), approved,
+             json.dumps(snap), us(2026, 12, 15, 20) if closed else None))
+        acc_us = accepted_us if accepted_us is not None else us(2026, 12, 15, 9)
+        nat = native or {"bookmaker": "fortuna", "outcome": "home", "source": "prematch", "fixture": "fx1",
+                         "market_id": "m1", "selection_id": "s1", "trace": "prematch|m1|s1",
+                         "semantics": {"family": "winner", "way": 3, "period": "match", "scope": "regulation",
+                                       "unit": None, "line": None, "side": None, "parts": []}}
+        self.db.execute(
+            "INSERT INTO tickets(id,op,ordinal,account,plan_rev,native,planned_minor,planned_odds,submission,result,external_id,accepted_us,accepted_minor,accepted_odds,version) "
+            "VALUES(?,?,?,?,NULL,?,2500,'2.00','accepted','open',?,?,?, '2.00',1)",
+            (tid, oid, 0, account, json.dumps(nat), f"ext-{tid}", acc_us, 2500))
+
+    def plan(self, oid="op1", rev=1, worst=250, total=2500):
+        self.db.execute(
+            "INSERT INTO plans(op,rev,created_us,deadline_us,consent_hash,rules,allocation,scenarios,sequence) VALUES(?,?,?,?,?,?,?,?,?)",
+            (oid, rev, us(2026, 12, 15, 8), us(2026, 12, 15, 20), "a" * 64,
+             json.dumps({"accounts": ["a1"]}),
+             json.dumps({"stakes_minor": [total], "total_minor": total}),
+             json.dumps({"worst_minor": worst}),
+             json.dumps([0])))
+
+
+def seeded(expected=False):
+    fx = Fx()
+    t0 = us(2026, 12, 15, 9)
+    fx.op_ticket(approved=None)
+    if expected:
+        fx.plan("op1", 1, worst=250, total=2500)
+        fx.db.execute("UPDATE operations SET approved_plan=1 WHERE id='op1'")
+    fx.event("cash", us(2026, 12, 14, 8), data={"kind": "opening", "amount_minor": 100000},
+             entries=[{"kind": "cash", "cash": 100000}])
+    fx.event("accept", t0, ticket="t1", op="op1",
+             data={"external_id": "x", "accepted_minor": 2500, "accepted_odds": "2.00", "accepted_us": t0},
+             entries=[{"kind": "accept", "cash": -2500, "open_cost": 2500, "turnover": 2500}])
+    dec = fx.event("decision", t0 + 1000, ticket="t1", op="op1",
+                   data={"result": "won", "decided_us": t0 + 1000, "cost_minor": 2500})
+    fx.event("credit", t0 + 2000, ticket="t1", op="op1",
+             data={"decision_seq": dec, "cost_minor": 2500, "gross_minor": 5000, "fee_minor": 0,
+                   "credited_us": t0 + 2000},
+             entries=[{"kind": "credit", "cash": 5000, "open_cost": -2500, "settled_cost": 2500, "pnl": 2500}])
+    return fx, t0
+
+
+LEG = lambda book="fortuna", outcome="home", fixture="fx1": {
+    "bookmaker": book, "outcome": outcome, "fixture": fixture, "source": "prematch",
+    "semantics": {"family": "winner", "way": 3}}
+
+
+def test_daily_summary():
+    fx, t0 = seeded(expected=True)
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, owner_policy(tmp)):
+        out = P.daily_summary(fx.db, {}, t0 + 10**7)
+        for bad in ({"date": "2026-12-14"}, {"as_of_seq": 1}):
+            try:
+                P.daily_summary(fx.db, bad, t0 + 10**7)
+            except P.BetError as e:
+                assert e.code == "invalid_request", e.code
+            else:
+                raise AssertionError(f"filter {bad} musí byť invalid_request")
+    assert out["date"] == "2026-12-15" and out["timezone"] == "Europe/Bratislava", out
+    s, e = boundaries(t0, "day")
+    assert (out["from_us"], out["to_us"]) == (s, e)
+    tot = out["totals_by_currency"][0]
+    assert tot["currency"] == "EUR" and tot["pnl_minor"] == 2500, tot
+    assert tot["settled_cost_minor"] == 2500 and tot["roi"] == "100.00", tot
+    assert tot["turnover_minor"] == 2500 and tot["accepted"] == 1, tot
+    assert tot["failed_count"] == tot["rejected"] == 0
+    assert out["placed_vs_limit"]["count"] == 1, out["placed_vs_limit"]
+    assert out["placed_vs_limit"]["turnover_cents"] == 2500, out["placed_vs_limit"]
+    assert out["expected_n"] == 1 and out["expected_roi_pct"] == "10.00", out
+    assert out["policy"]["stake"] == 25 and out["policy"]["leg_limit"] == 15
+
+
+def test_leg_and_total_eur():
+    fx, t0 = seeded()
+    row = {"legs": [LEG(), LEG("nike", "away")]}
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, owner_policy(tmp, leg_limit=10, two_only=True)):
+        # jedna noha 12 EUR > leg_limit 10 EUR
+        blocks, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=[1200, 800])
+        assert any(b["field"] == "policy_leg_limit" for b in blocks), blocks
+        # celkom 26 EUR > stake 25 EUR
+        blocks2, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=[1000, 1600])
+        assert any(b["field"] == "policy_total_stake" for b in blocks2), blocks2
+        # OK
+        blocks3, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=[1000, 1000])
+        assert not blocks3, blocks3
+        # neznáme skutočné vklady -> fail-closed block, nikdy tichý priechod
+        blocks4, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=None)
+        assert any(b["field"] == "policy_stake_unknown" for b in blocks4), blocks4
+
+
+def test_hours_overnight_and_two_only():
+    fx, t0 = seeded()
+    row = {"legs": [LEG()]}
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, owner_policy(tmp, start="22:00", end="05:00", two_only=True)):
+        blocks, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=[1000])
+        assert any(b["field"] == "policy_hours" for b in blocks), blocks
+        assert any(b["field"] == "policy_two_only" for b in blocks), blocks
+        b2, _ = P.policy_check(fx.db, {"legs": [LEG(), LEG()]}, us(2026, 12, 15, 23), stakes_cents=[500, 500])
+        assert not any(b["field"] == "policy_hours" for b in b2), b2
+        b3, _ = P.policy_check(fx.db, {"legs": [LEG(), LEG()]}, us(2026, 12, 16, 4), stakes_cents=[500, 500])
+        assert not any(b["field"] == "policy_hours" for b in b3), b3
+        b4, _ = P.policy_check(fx.db, {"legs": [LEG(), LEG()]}, us(2026, 12, 16, 6), stakes_cents=[500, 500])
+        assert any(b["field"] == "policy_hours" for b in b4), b4
+
+
+def test_daily_limit_turnover_spacing_midnight():
+    fx, t0 = seeded()  # accept dnes 09:00 EUR turnover 25.00
+    row = {"legs": [LEG(), LEG("nike", "away")]}
+    # daily_limit=1 už splnený (denné okno 08-22, t0 je 09:00 vnútri)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=1, daily_cap=0, spacing=0, two_only=True)
+        # start/end None nie je validné podľa validate -> necháme denné okno, čas t0+100 je 09:00 vnútri
+        with patch.dict(os.environ, env):
+            blocks, _ = P.policy_check(fx.db, row, t0 + 100, stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_daily_limit" for b in blocks), blocks
+    # daily_cap = turnover: cap 30 EUR, turnover 25 + prospective 20 = 45 > 30
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, daily_cap=30, spacing=0, two_only=True)
+        with patch.dict(os.environ, env):
+            blocks, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_daily_cap" for b in blocks), blocks
+            assert blocks and next(b for b in blocks if b["field"] == "policy_daily_cap")["turnover_cents"] == 2500
+    # spacing 60 min cez polnoc: posledný accept včera 23:30, teraz dnes 00:15 -> blok (45 min)
+    fx2 = Fx()
+    fx2.op_ticket("opN", "tN")
+    late = us(2026, 12, 14, 23, 30)
+    fx2.event("accept", late, ticket="tN", op="opN",
+              data={"external_id": "n", "accepted_minor": 1000, "accepted_odds": "2.00", "accepted_us": late},
+              entries=[{"kind": "accept", "open_cost": 1000, "turnover": 1000}])
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, daily_cap=0, spacing=60, two_only=True, start="00:00", end="23:59")
+        with patch.dict(os.environ, env):
+            blocks, _ = P.policy_check(fx2.db, row, us(2026, 12, 15, 0, 15), stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_spacing" for b in blocks), blocks
+            fx3 = Fx()
+            fx3.op_ticket("opE", "tE")
+            fx3.event("record_external", late, ticket="tE", op="opE",
+                      data={"submission": "accepted", "accepted_minor": 1000})
+            blocks, _ = P.policy_check(fx3.db, row, us(2026, 12, 15, 0, 15), stakes_cents=[1000, 1000])
+            assert any(b["field"] == "policy_spacing" for b in blocks), blocks
+
+
+def test_currency_not_summed():
+    fx, t0 = seeded()
+    # USD turnover dnes 100.00 USD nesmie ovplyvniť EUR daily_cap
+    fx.op_ticket("opU", "tU", account="a2", native={"bookmaker": "nike", "outcome": "away"})
+    fx.event("accept", t0, account="a2", ticket="tU", op="opU",
+             data={"external_id": "u", "accepted_minor": 10000, "accepted_odds": "2.00", "accepted_us": t0},
+             entries=[{"kind": "accept", "cash": -10000, "open_cost": 10000, "turnover": 10000}])
+    row = {"legs": [LEG(), LEG("nike", "away")]}
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, daily_cap=30, spacing=0, two_only=True)
+        with patch.dict(os.environ, env):
+            blocks, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=[100, 100])
+            cap = next((b for b in blocks if b["field"] == "policy_daily_cap"), None)
+            # EUR turnover 25.00 + 2.00 = 27 <= 30 -> bez cap blocku; USD sa nepočíta
+            assert cap is None, blocks
+
+
+def test_same_bookmaker_direction():
+    assert P.direction({"family": "double_chance"}, "12") == "unknown"
+    fx, t0 = seeded()
+    snap_old = {"sport": "football", "home": "A", "away": "B", "canonical_market": "ah_1_1",
+                "event_id": "ev1", "start": 100,
+                "legs": [{"bookmaker": "fortuna", "outcome": "home",
+                          "semantics": {"family": "handicap", "way": 2, "line": -1}}]}
+    fx.op_ticket("op2", "t2", snap=snap_old, closed=False,
+                 native={"bookmaker": "fortuna", "outcome": "home", "source": "prematch", "fixture": "fx1",
+                         "market_id": "m-ah", "selection_id": "s-ah", "trace": "prematch|m-ah|s-ah",
+                         "semantics": {"family": "handicap", "way": 2, "period": "match", "scope": "regulation",
+                                       "unit": "goals", "line": -1, "side": None, "parts": []}})
+    fx.event("accept", t0, ticket="t2", op="op2",
+             data={"external_id": "z", "accepted_minor": 1000, "accepted_odds": "2.00", "accepted_us": t0},
+             entries=[{"kind": "accept", "open_cost": 1000, "turnover": 1000}])
+    base = {"event_id": "ev1", "canonical_market": "1x2", "sport": "football", "home": "A",
+            "away": "B", "start": 100}
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, daily_cap=0, spacing=0, two_only=False)
+        with patch.dict(os.environ, env):
+            # Team1 win (fortuna) + Team1 AH -1 (fortuna, otvorené) = rovnaký smer OK
+            row = {**base, "legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
+            blocks, warns = P.policy_check(fx.db, row, t0 + 5000, stakes_cents=[1000, 1000], exclude_op="opX")
+            assert not any(b["field"] == "same_direction_opposite" for b in blocks), (blocks, warns)
+            # opačná fortuna noha vs otvorená fortuna AH = block
+            row2 = {**base, "legs": [LEG("fortuna", "away"), LEG("nike", "home")]}
+            blocks2, _ = P.policy_check(fx.db, row2, t0 + 5000, stakes_cents=[1000, 1000], exclude_op="opX")
+            assert any(b["field"] == "same_direction_opposite" and b.get("bookmaker") == "fortuna" for b in blocks2), blocks2
+            # opačná strana LEN u inej stávkovky (nike) = hedging tejto arbitráže, nikdy block
+            row3 = {**base, "legs": [LEG("nike", "away"), LEG("tipos", "home")]}
+            blocks3, warns3 = P.policy_check(fx.db, row3, t0 + 5000, stakes_cents=[1000, 1000], exclude_op="opX")
+            assert not any(b["field"] == "same_direction_opposite" for b in blocks3), (blocks3, warns3)
+            # neznámy smer na rovnakej stávkovke = len warning
+            row4 = {**base, "legs": [{"bookmaker": "fortuna", "outcome": "Over 2.5",
+                                      "semantics": {"family": "totals", "way": 2}}, LEG("nike", "away")]}
+            blocks4, warns4 = P.policy_check(fx.db, row4, t0 + 5000, stakes_cents=[1000, 1000], exclude_op="opX")
+            assert not any(b["field"] == "same_direction_opposite" for b in blocks4), blocks4
+            assert any(w["field"] == "same_direction_unknown" for w in warns4), warns4
+            # disjoint booky na tom istom zápase = len warning, nikdy block
+            row_d = {**base, "legs": [LEG("tipos", "away"), LEG("stake", "home")]}
+            _b, _w = P.policy_check(fx.db, row_d, t0 + 5000, stakes_cents=[1000, 1000], exclude_op="opX")
+            assert any(w["field"] == "same_direction_disjoint_books" for w in _w), (_b, _w)
+            assert not any(b["field"] == "same_direction_opposite" for b in _b), _b
+
+
+def test_variant_filter_13_12_vs_20_5():
+    fx, t0 = seeded()
+    row = {"event_id": "ev1", "sport": "football", "home": "A", "away": "B", "start": 100,
+           "legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
+    variants = [{"stakes_minor": [1300, 1200]}, {"stakes_minor": [2000, 500]}]
+    acc = [("EUR", 2), ("EUR", 2)]
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, leg_limit=15, daily_limit=99, daily_cap=0, spacing=0, two_only=True)
+        with patch.dict(os.environ, env):
+            allowed, rejected, _w = P.filter_variants(fx.db, row, us(2026, 12, 15, 12), variants, acc)
+            assert allowed == [variants[0]], (allowed, rejected)  # 13/12 pri stake=25 OK
+            assert any(b["field"] == "policy_leg_limit" for b in rejected), rejected  # 20 > 15 leg_limit
+
+
+def test_legacy_no_owner_file_inactive():
+    fx, t0 = seeded()
+    row = {"legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
+    env = {k: v for k, v in os.environ.items() if k != "SUREBET_OWNER_STAKE_FILE"}
+    with patch.dict(os.environ, env, clear=True):
+        assert P.policy_active() is False
+        blocks, warns = P.policy_check(fx.db, row, t0, stakes_cents=[999999, 999999])
+        assert blocks == [] and warns == [], (blocks, warns)  # legacy nikdy neblokuje
+        allowed, rej, _w = P.filter_variants(fx.db, row, t0, [{"stakes_minor": [200000, 50000]}], [("EUR", 2)] * 2)
+        assert len(allowed) == 1 and rej == []
+
+
+def test_gate_regressions():
+    """Body 1,2,5,6: poškodená politika fail-closed v daily; ne-EUR stake_unknown nie je obídený;
+    draw ≠ home block; fixture-only link; unknown_dir len exponované tikety."""
+    fx, t0 = seeded()
+    fx.op_ticket("opU2", "tU2", account="a2", closed=False,
+                 native={"bookmaker": "nike", "outcome": "over", "source": "prematch", "fixture": "fxU",
+                         "market_id": "mU", "selection_id": "sU", "trace": "prematch|mU|sU"})
+    fx.event("accept", t0, account="a2", ticket="tU2", op="opU2",
+             data={"external_id": "u2", "accepted_minor": 1000, "accepted_odds": "2.00", "accepted_us": t0},
+             entries=[{"kind": "accept", "open_cost": 1000, "turnover": 1000}])
+    # 1: poškodený owner súbor -> daily fail-closed 503, nikdy tichý {}"
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = Path(tmp) / "bad.json"; bad.write_text("{nope")
+        with patch.dict(os.environ, {"SUREBET_OWNER_STAKE_FILE": str(bad)}):
+            try:
+                P.daily_summary(fx.db, {}, t0 + 10**7)
+            except P.BetError as e:
+                assert e.code == "policy_unavailable" and e.status == 503, (e.code, e.status)
+            else:
+                raise AssertionError("poškodená policy musí fail-closed")
+        # legacy bez súboru -> policy {} (neaktívne), žiadne falošné defaulty"
+        env = {k: v for k, v in os.environ.items() if k != "SUREBET_OWNER_STAKE_FILE"}
+        with patch.dict(os.environ, env, clear=True):
+            out = P.daily_summary(fx.db, {}, t0 + 10**7)
+            assert out["policy"] == {}, out["policy"]
+            assert out["placed_vs_limit"]["limit"] is None
+    row = {"legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, daily_limit=99, daily_cap=0, spacing=0, two_only=False)
+        with patch.dict(os.environ, env):
+            # 2 (policy vrstva): ne-EUR/None stakes nikdy tichý priechod"
+            blocks, _ = P.policy_check(fx.db, row, us(2026, 12, 15, 12), stakes_cents=None)
+            assert any(b["field"] == "policy_stake_unknown" for b in blocks), blocks
+            # 5b: home vs draw na tej istej stávkovke blokuje"
+            snap_d = {"sport": "football", "home": "A", "away": "B", "canonical_market": "1x2",
+                      "event_id": "evD", "start": 200, "legs": []}
+            fx.op_ticket("opD", "tD", snap=snap_d, closed=False,
+                         native={"bookmaker": "fortuna", "outcome": "x", "source": "prematch", "fixture": "fxD",
+                                 "market_id": "mD", "selection_id": "sD", "trace": "prematch|mD|sD",
+                                 "semantics": {"family": "winner", "way": 3, "period": "match", "scope": "regulation",
+                                               "unit": None, "line": None, "side": None, "parts": []}})
+            fx.event("accept", t0, ticket="tD", op="opD",
+                     data={"external_id": "d", "accepted_minor": 1000, "accepted_odds": "3.00", "accepted_us": t0},
+                     entries=[{"kind": "accept", "open_cost": 1000, "turnover": 1000}])
+            row_d = {"event_id": "evD", "sport": "football", "home": "A", "away": "B", "start": 200,
+                     "legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
+            blocks_d, _ = P.policy_check(fx.db, row_d, us(2026, 12, 15, 12), stakes_cents=[1000, 1000], exclude_op="opX")
+            assert any(b["field"] == "same_direction_opposite" for b in blocks_d), blocks_d
+            # 5a: len (bookmaker, fixture) zhoda pri rotovanom event_id linkuje"
+            a = {"event_id": "rot1", "legs": [{"bookmaker": "fortuna", "fixture": "fxD"}]}
+            b = {"event_id": "rot2", "legs": [{"bookmaker": "fortuna", "fixture": "fxD"}]}
+            assert P._same_event(a, b) is True
+            assert P._same_event(a, {"event_id": "rot2", "legs": [{"bookmaker": "nike", "fixture": "fxD"}]}) is False
+            out2 = P.daily_summary(fx.db, {}, us(2026, 12, 15, 12))
+            assert out2["same_direction_unknown_count"] == 1, out2
+
+
+def run():
+    test_daily_summary()
+    test_leg_and_total_eur()
+    test_hours_overnight_and_two_only()
+    test_daily_limit_turnover_spacing_midnight()
+    test_currency_not_summed()
+    test_same_bookmaker_direction()
+    test_variant_filter_13_12_vs_20_5()
+    test_legacy_no_owner_file_inactive()
+    test_gate_regressions()
+    print("bettracker daily/policy: OK")
+
+
+if __name__ == "__main__":
+    run()

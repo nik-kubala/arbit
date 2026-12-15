@@ -30,7 +30,7 @@ from urllib.parse import urlencode
 from .. import config, consistency, match_profiles, settlement
 from ..settlement_tiers import settlement_tiers
 from ..owner_stake import total_stake
-from ..arbitrage import classify_opportunities
+from ..arbitrage import alternative, classify_opportunities
 from ..ingestion.contract import Fixture, OPEN
 from ..ingestion import deeplink, freshness
 from ..ingestion.contract import market_confirmed_at
@@ -308,6 +308,38 @@ class Lane:
             options = ph.options if live else dict(ph.options, engine=self._prematch)
             ops = classify_opportunities(resolved.confirmed, **options)
             comp.found += [(sb, live, ph.max_age, None) for sb in ops.confirmed + ops.provisional]
+            # Alternatíva len pre duplicitnú top kombináciu (tá istá stávkovka vo viacerých
+            # nohách): najlepšia distinct kladná kombinácia na tom istom overenom evente z
+            # resolve_verified. Ide cez classify_opportunities s rovnakými options (min_profit
+            # z Phase) ako bežné found a potom bežnou diagnostic=None vetvou v apply()
+            # (publication.validate + aktuálna kohortová kontrola). Žiadny dôkaz sa nekopíruje,
+            # pôvodný tip ostáva nedotknutý, kľúč alternatívy sa líši nohami.
+            for sb in list(ops.confirmed) + list(ops.provisional):
+                books = [l.bookmaker for l in sb.legs]
+                if len(set(books)) == len(books):
+                    continue
+                alt = alternative(sb, total_stake=options["total_stake"],
+                                  family=inp.family.__getitem__,
+                                  min_profit=options.get("min_profit", 0.0),
+                                  max_profit=options.get("max_profit", float("inf")),
+                                  max_age_sec=options.get("max_age_sec"),
+                                  round_to=options.get("round_to", 0),
+                                  books=options.get("books"), now=inp.now)
+                if alt is None:
+                    continue
+                alt_ops = classify_opportunities([alt.event], confirmed_raw=[alt],
+                                                 total_stake=options["total_stake"],
+                                                 min_profit=options.get("min_profit", 0.0),
+                                                 max_profit=options.get("max_profit", float("inf")),
+                                                 max_age_sec=options.get("max_age_sec"),
+                                                 round_to=options.get("round_to", 0),
+                                                 books=options.get("books"),
+                                                 now=inp.now, family=inp.family.__getitem__)
+                for chosen in alt_ops.confirmed + alt_ops.provisional:
+                    if chosen.key == sb.key:
+                        continue
+                    comp.found.append((chosen, live, ph.max_age, None))
+                    counts["alternatives"] = counts.get("alternatives", 0) + 1
             if not self.params["diagnostic"]:
                 continue
             comp.observed.add(live)
@@ -1704,7 +1736,8 @@ class ArbSearch:
             reason += "; bez overenej rodiny (vyradené): " + ", ".join(e["bookmaker"] for e in excluded)
         return {"ok": ok, "families": fams, "excluded": excluded, "reason": reason}
 
-    def start(self, min_profit: float | None = None, stake: float | None = None) -> tuple[bool, str]:
+    def start(self, min_profit: float | None = None, stake: float | None = None, *,
+              execution: dict | None = None) -> tuple[bool, str]:
         # Retiring-worker gate pred každou mutáciou: stop/gate/fatal nastavujú
         # flag pod _lock pred cleanupom, _loop.finally ho púšťa s _thread=None.
         # Prvý precheck je bez _lock (callback môže _lock držať cez blokujúci
@@ -1726,7 +1759,7 @@ class ArbSearch:
             if self._archive_ram_blocked():
                 return False, "archív len v RAM (dvojitá porucha) — štart odmietnutý, kým sa RAM nedrainuje/perzistuje"
             try:
-                stake = total_stake(stake)
+                stake = total_stake(stake, execution=execution)
             except (ValueError, OSError):
                 return False, "Spoločný vklad sa nepodarilo načítať alebo uložiť."
             self.params = {"min_profit": min_profit, "stake": stake}

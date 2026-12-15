@@ -9,6 +9,9 @@ from __future__ import annotations
 import html
 import logging
 import json
+import os
+from .. import execution_policy
+from .arb_analytics import analytics
 import re
 import sqlite3
 import time
@@ -28,6 +31,8 @@ from .arb_feedback import ArbFeedback, FeedbackError, FeedbackValidationError, p
 log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+         **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
+            for name in ("execution", "assisted", "analytics")},
          "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
          "/review.js": ("review.js", "text/javascript; charset=utf-8"),
          "/proxy.js": ("proxy.js", "text/javascript; charset=utf-8"),
@@ -237,6 +242,15 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             self.end_headers()
             self.wfile.write(body)
 
+        def _arb_response(self, status=200, payload=None):
+            try:
+                state = arb.state()
+                if self._operator_ok() and os.environ.get("SUREBET_OWNER_STAKE_FILE"):
+                    state = dict(state, execution=execution_policy.policy())
+            except (ValueError, OSError):
+                return self._json(503, {"error": "Neplatné pravidlá vlastníka"})
+            return self._json(status, state if payload is None else {**payload, "state": state})
+
         def _json(self, code: int, data) -> None:
             self._send(code, json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str).encode())
 
@@ -338,7 +352,11 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 data = hub.resolution(q.get("bk", ""), q.get("fid", ""))
                 return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/arb":
-                return self._json(200, arb.state())
+                return self._arb_response()
+            if path == "/api/arb-analytics":
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                return self._json(200, analytics(arb.history.path) if arb.history else {"available": False})
             if path == "/api/arb/leg":
                 return self._json(200, arb.leg_view(*(q.get(k, "") for k in
                     ("bookmaker", "source", "fixture", "market_id", "selection_id"))))
@@ -612,12 +630,23 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     return self._json(400, {"error": "parametre"})
                 if stake is not None and not 1 <= stake <= 1e6:
                     return self._json(400, {"error": "vklad"})
-                ok, msg = arb.start(mp, stake)
-                return self._json(200 if ok else 409, {"ok": ok, "message": msg, "state": arb.state()})
+                if "execution" in body:
+                    if not self._operator_ok() or self.headers.get("Origin") != operator_origin:
+                        return self._json(403, {"error": "operator_origin"})
+                    if stake is None or not os.environ.get("SUREBET_OWNER_STAKE_FILE"):
+                        return self._json(400, {"error": "Chýba spoločný vklad"})
+                    try:
+                        rules = execution_policy.validate(body["execution"])
+                    except ValueError as exc:
+                        return self._json(400, {"error": str(exc)})
+                    ok, msg = arb.start(mp, stake, execution=rules)
+                else:
+                    ok, msg = arb.start(mp, stake)
+                return self._arb_response(200 if ok else 409, {"ok": ok, "message": msg})
             if path == "/api/arb/stop":
                 ok = arb.stop()
-                return self._json(200 if ok else 409, {"ok": ok, "state": arb.state(),
-                                  "message": "Zastavené." if ok else "Ukončenie behu ešte nie je potvrdené."})
+                msg = "Zastavené." if ok else "Ukončenie behu ešte nie je potvrdené."
+                return self._arb_response(200 if ok else 409, {"ok": ok, "message": msg})
             if not isinstance(body, dict):
                 return self._json(400, {"error": "json"})
             try:
@@ -628,32 +657,32 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     if body.get("params") is not None and not isinstance(body["params"], dict):
                         return self._json(400, {"error": "parametre"})
                     arb.set_profile(lane, body.get("name") or "", body.get("params"), preset)
-                    return self._json(200, {"ok": True, "state": arb.state()})
+                    return self._arb_response(200, {"ok": True})
                 if path == "/api/arb/compare":
                     enabled, share = body.get("enabled"), body.get("max_cpu_share")
                     if enabled is not None and not isinstance(enabled, bool):
                         return self._json(400, {"error": "parametre"})
                     arb.set_compare(enabled, None if share in (None, "") else float(share))
-                    return self._json(200, {"ok": True, "state": arb.state()})
+                    return self._arb_response(200, {"ok": True})
                 if path == "/api/arb/promote":
                     ok, check = arb.promote()
-                    return self._json(200 if ok else 409, {"ok": ok, "check": check, "state": arb.state()})
+                    return self._arb_response(200 if ok else 409, {"ok": ok, "check": check})
                 if path == "/api/arb/rollback":
                     arb.rollback()
-                    return self._json(200, {"ok": True, "state": arb.state()})
+                    return self._arb_response(200, {"ok": True})
                 if path == "/api/arb/history/clear":
                     lanes = body.get("lanes")
                     if not isinstance(lanes, list) or not lanes or not set(lanes) <= {"A", "B"}:
                         return self._json(400, {"error": "lanes"})
                     n = arb.clear_history(sorted(set(lanes)))
-                    return self._json(200, {"ok": True, "deleted": n, "state": arb.state()})
+                    return self._arb_response(200, {"ok": True, "deleted": n})
                 if path == "/api/arb/revalidate":
                     opp_key = str(body.get("key") or "").strip()
                     if not opp_key:
                         return self._json(400, {"error": "key_required"})
                     force = bool(body.get("force", True))
                     out = arb.revalidate_opportunity(opp_key, force=force)
-                    return self._json(200, {**out, "state": arb.state()})
+                    return self._arb_response(200, out)
                 if path == "/api/arb/incorrect-match":
                     opp_key = str(body.get("key") or "").strip()
                     if not opp_key:
@@ -706,7 +735,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     return self._json(503 if partial["retryable"] else 502,
                                       {**out, **partial, "ok": False})
             except ArchiveMutationBlocked as e:
-                return self._json(409, {"ok": False, "error": str(e), "state": arb.state()})
+                return self._arb_response(409, {"ok": False, "error": str(e)})
             except KeyError as e:
                 return self._json(404, {"error": str(e.args[0]) if e.args else "not_found"})
             except (TypeError, ValueError) as e:

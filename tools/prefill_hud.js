@@ -23,6 +23,11 @@
   const amount = l => l.stake.toFixed(2).replace('.', ',') + ' €';
   const stake = node(body, 'b', '', 'font-size:17px');
   for (const l of others) node(body, 'div', `${l.bookmaker} · ${pick(l)} · ${amount(l)}`, 'margin:8px 0;color:#435575');
+  const ordered = globalThis.Assisted?.ordered([leg, ...others]) || [];
+  for (const l of ordered) node(body, 'div', `${l.bookmaker} · ${l.instruction}. ${l.storno}`, 'margin:5px 0;font-size:12px');
+  const local = ordered.findIndex(l => l.index === 0);
+  const calc = ordered.length === 2 && leg.execution && globalThis.SurebetExecution.mount(body, ordered, leg.execution);
+  let observed = leg.price;
   const record = others.length && node(body, 'button', 'Ručný záznam v BetTrackeri', 'width:100%;padding:10px;color:white;background:#19499b;border:0;border-radius:6px;font-weight:600;cursor:pointer');
   node(body, 'small', leg.demo ? 'Otvorí len ukážku formulára bez možnosti uloženia.' : 'Nič nepodáva ani neukladá. Skontroluj tiket.', 'display:block;margin-top:8px');
   let requested = false;
@@ -36,6 +41,14 @@
     const route = leg.bookmaker === 'Tipos' ? location.href.replace(/\?gameGroup=\d+$/, '') : location.href;
     const r = leg.routes.includes(route) ? probe(leg) : {state:'unknown'};
     const mismatch = r.state !== 'match' || r.price !== leg.price;
+    if (calc) {
+      if (['match','page'].includes(r.state) && observed !== r.price) {
+        calc.update(local, r.price);
+        observed = r.price;
+      }
+      calc.allow(!expired && !mismatch && leg.verified && !leg.manual_review &&
+        !ordered.some(l => l.bookmaker === 'Stake') && Assisted.hours(leg.execution, Date.now()/1000));
+    }
     const label = r.state === 'page' ? (r.price === leg.price ? 'Tiket nepotvrdený' :
       'Kurz sa zmenil · tiket nepotvrdený') : r.state === 'mismatch' ? 'Iný výber' :
       r.state !== 'match' ? 'Tiket neoverený' : mismatch ? 'Kurz sa zmenil' : 'Kurz sa zhoduje';

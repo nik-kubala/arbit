@@ -25,7 +25,7 @@ const hudDemo = location.hash === "#hud-demo";
 const S = {
   renderSeq: 0,
   key: null, view: "overview", overview: null, accounts: new Map(),
-  op: null, opId: null, ticket: null, audit: null, report: null,
+  op: null, opId: null, ticket: null, audit: null, report: null, daily: null, dailyError: null, policyWarnings: null, policyBlocks: null,
   versions: { control: 0, op: null, ticket: null, accounts: {} },
   pendingSelect: hudDemo ? null : readFragmentIntake(), prefillPair: null,
   pollTimer: null, idleTimer: null, pollStale: false, generation: 0, busy: false,
@@ -378,9 +378,12 @@ function looksSensitive(v) { return /:\/\/|www\.|bearer\s|authorization|cookie|t
 function errText(e) {
   const d = e && e.data;
   if (d && Array.isArray(d.reasons) && d.reasons.length) {
-    return (d.error || "Zapísanie zlyhalo") + ": " + d.reasons.map((r) =>
-      typeof r === "string" ? r :
-      `${r.account || r.leg || ""} ${r.field || ""} vyžaduje ${r.required ?? "?"} (zostáva ${r.remaining ?? "?"})`).join("; ");
+    return (d.error || "Zapísanie zlyhalo") + ": " + d.reasons.map((r) => {
+      if (typeof r === "string") return r;
+      const pol = POLICY_TEXT[r.field] || POLICY_TEXT[r.code];
+      if (pol) return pol;
+      return `${r.account || r.leg || ""} ${r.field || ""} vyžaduje ${r.required ?? "?"} (zostáva ${r.remaining ?? "?"})`;
+    }).join("; ");
   }
   return (d && (d.error || d.message)) || (e && e.message) || "Zapísanie zlyhalo";
 }
@@ -423,6 +426,7 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
   S.busy = false;
   if (res && res.status === 200 && res.data) {
     noteVersions(res.data.versions);
+    if (AUTHORITY_ACTIONS.has(action)) notePolicy(policyOf(res.data, null));
     announce("Zapísané.");
     return res.data;
   }
@@ -456,6 +460,10 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
     return null;
   }
   S.lastUnknown = null; hideUnknownRetry();
+  if (AUTHORITY_ACTIONS.has(action) && res.data) {
+    const p = policyOf({ reasons: res.data.reasons, detail: res.data.detail }, null);
+    if (p && p.blocks.length) { notePolicy(p); await reloadPreservingDraft(); return null; }
+  }
   const e = new Error(errText({ data: res.data })); e.status = res.status; e.data = res.data;
   banner("Zapísanie zlyhalo: " + errText(e), "bad");
   return null;
@@ -489,7 +497,7 @@ function wipeFinancialState() {
   clearTimeout(S.idleTimer); S.idleTimer = null;
   S.pollInFlight = false; S.pollStale = false;
   S.overview = null; S.accounts = new Map();
-  S.op = null; S.opId = null; S.ticket = null; S.audit = null; S.report = null;
+  S.op = null; S.opId = null; S.ticket = null; S.audit = null; S.report = null; S.daily = null; S.dailyError = null; S.policyWarnings = null; S.policyBlocks = null;
   S.versions = { control: 0, op: null, ticket: null, accounts: {} };
   S.prefillPair = null; S.pendingSelect = null;
   S.ticketItems = null; S.ticketCursor = null; S.ticketAsOf = null;
@@ -675,6 +683,103 @@ function balanceAgeWarn(a) {
 /* ---------- pohľady ---------- */
 const viewEl = () => $("#view");
 
+/* ---------- denný prehľad a policy (Ledger /daily + detail.policy) ---------- */
+function policyOf(r, o) {
+  const detail = r?.detail || o?.detail || {};
+  const blocks = (r?.reasons || []).filter(x => x && /^(policy_|same_direction_)/.test(x.field || x.code || x)).map(policyItem);
+  const warnings = [
+    ...(detail.policy_warnings || []),
+    ...((o?.plans || []).flatMap(p => (p?.rules?.policy_warnings || []))),
+  ].map(policyItem).filter(Boolean);
+  const seen = new Set();
+  const uniqWarnings = warnings.filter(w => { const k = w.field + ":" + w.ticket; if (seen.has(k)) return false; seen.add(k); return true; });
+  return blocks.length || uniqWarnings.length ? { blocks, warnings: uniqWarnings } : null;
+}
+function policyItem(x) {
+  if (!x) return null;
+  if (typeof x === "string") return { field: x, code: x, ticket: "" };
+  const field = String(x.field || x.code || "");
+  return field ? { field, code: String(x.code || x.field || ""), ticket: String(x.ticket || x.account || x.op || "") } : null;
+}
+const POLICY_TEXT = {
+  policy_two_only: "Povolené sú len dvojnohé operácie.",
+  policy_leg_limit: "Prekročený maximálny vklad na jednu nohu.",
+  policy_total_stake: "Prekročený celkový vklad príležitosti.",
+  policy_stake_unknown: "Vklad nemožno overiť v eurách.",
+  same_direction_disjoint_books: "Rovnaký zápas v inej kancelárii — over súbeh smerov.",
+  policy_hours: "Mimo povolených hodín (okno start–end).",
+  policy_daily_limit: "Denný limit asistovaných operácií je vyčerpaný.",
+  policy_daily_cap: "Prekročený denný obrat.",
+  policy_spacing: "Príliš skoro po poslednej asistovanej operácii (odstup).",
+  same_direction_opposite: "Blokované: opačný smer na tej istej udalosti.",
+  same_direction_unknown: "Smer sa nedá overiť (neznámy) — skontroluj smer ručne pred ďalšou expozíciou.",
+};
+function policyText(p) { return POLICY_TEXT[p.field] || POLICY_TEXT[p.code] || p.field || p.code || "Policy"; }
+function notePolicy(p) {
+  if (!p) { clearPolicy(); return; }
+  S.policyWarnings = p.warnings && p.warnings.length ? p.warnings : null;
+  S.policyBlocks = p.blocks && p.blocks.length ? p.blocks : null;
+}
+function clearPolicy() { S.policyWarnings = null; S.policyBlocks = null; }
+function policyHtml() {
+  const w = S.policyWarnings || [], b = S.policyBlocks || [];
+  if (!w.length && !b.length) return "";
+  return `${b.length ? `<section class="card policy-alerts" role="alert"><h2>Blokované pravidlom</h2><ul>${b.map((p) => `<li>${esc(policyText(p))} <span class="mono dim">${esc(p.field)}</span></li>`).join("")}</ul></section>` : ""}`
+    + `${w.length ? `<section class="card policy-alerts warn-card" role="alert"><h2>Upozornenia</h2><ul>${w.map((p) => `<li>${esc(policyText(p))}${p.ticket ? " (" + esc(p.ticket) + ")" : ""} <span class="mono dim">${esc(p.field)}</span></li>`).join("")}</ul></section>` : ""}`;
+}
+async function loadDaily() {
+  try {
+    const d = await apiGet("/daily");
+    if (!S.key) return null;
+    S.daily = d; S.dailyError = null;
+    return d;
+  } catch (e) {
+    if (!S.key) return null;
+    S.daily = null; S.dailyError = e && e.status === 503 ? "Denný prehľad nie je teraz dostupný (503)." : "Denný prehľad sa nepodarilo načítať: " + ((e && e.message) || e);
+    return null;
+  }
+}
+function eurFmt(v) { return v == null ? "—" : (Math.round(+v * 100) / 100).toLocaleString("sk-SK", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €"; }
+function eurMajorMinor(minor, scale) { return scale == null || minor == null ? null : minor / (10 ** scale); }
+function dailyHtml() {
+  if (S.dailyError) return `<section class="card daily-card" role="alert"><h2>Dnes</h2><p class="warn">${esc(S.dailyError)}</p></section>`;
+  const d = S.daily;
+  if (!d) return `<section class="card daily-card"><h2>Dnes</h2><p class="muted">Denný prehľad sa načítava…</p></section>`;
+  const byCur = d.totals_by_currency || [];
+  const eurRow = byCur.find((t) => String(t.currency || "").toUpperCase() === "EUR") || null;
+  const rowFor = (t) => {
+    const sc = t.scale ?? 2;
+    const money = (n) => fmtMinor(n, t.currency, sc);
+    const pct = t.roi_pct == null ? "—" : esc(t.roi_pct) + " %";
+    return `<tr><td class="mono">${esc(t.currency)}</td><td class="num mono">${money(t.pnl_minor)}</td><td class="num mono">${pct}</td>
+      <td class="num mono">${money(t.turnover_minor)}</td><td class="num mono">${money(t.net_turnover)}</td>
+      <td class="num mono">${t.avg_stake_minor == null ? "—" : money(t.avg_stake_minor)}</td>
+      <td class="num mono">${esc(t.accepted ?? "—")}</td><td class="num mono">${esc(t.rejected ?? "—")}</td><td class="num">${esc(t.cancelled_count ?? "—")}</td>
+      <td class="num mono">${esc(t.unknown_count ?? "—")} (${money(t.unknown_volume_minor)})</td>
+      <td class="num mono">${esc(t.open_count ?? "—")}</td><td class="num mono">${money(t.active_exposure_minor ?? t.open_stake_minor)}</td></tr>`;
+  };
+  const pv = d.placed_vs_limit || {};
+  const limit = pv.limit == null ? "bez limitu" : String(pv.limit);
+  const placed = pv.count == null ? "—" : `${pv.count}/${limit}`;
+  const until = d.to_us ? deadline(d.to_us) : "";
+  const pol = d.policy || {};
+  const capVal = pol.daily_cap != null ? pol.daily_cap : ((pol.daily_cap_minor != null && eurRow) ? eurMajorMinor(pol.daily_cap_minor, eurRow.scale ?? 2) : null);
+  const cap = capVal == null || +capVal === 0 ? "vypnutý" : eurFmt(capVal);
+  const stakeVal = pol.stake != null ? pol.stake : pol.stake_eur;
+  const unknown = Number(d.same_direction_unknown_count || 0) > 0
+    ? `<p class="warn" role="alert"><span class="tag warn">smer neznámy</span> ${esc(d.same_direction_unknown_count)}× — smer sa nedá overiť, skontroluj ho ručne.</p>` : "";
+  const rows = byCur.map(rowFor).join("");
+  const eurLine = eurRow ? `<p>P/L dnes <b>${fmtMinor(eurRow.pnl_minor, "EUR", eurRow.scale ?? 2)}</b> · ROI ${eurRow.roi_pct == null ? "—" : esc(eurRow.roi_pct) + " %"} · obrat ${fmtMinor(eurRow.turnover_minor, "EUR", eurRow.scale ?? 2)}</p>` : `<p class="muted">Žiadne EUR riadky na dnes.</p>`;
+  return `<section class="card daily-card" aria-labelledby="daily-h"><h2 id="daily-h">Dnes — ${esc(d.date || "")}</h2>
+    <p class="hint">Deň ${esc(d.timezone || TZ)} · platné do ${until} · k seq ${esc(d.as_of_seq ?? "—")} · denná záloha ${d.backup_verified ? "overená" : "chýba/neoverená"}${d.stopped ? " · <span class=\"warn\">STOP</span>" : ""}</p>
+    ${eurLine}<p>Očakávané ROI podľa najhoršieho výsledku schválených EUR plánov: ${d.expected_roi_pct == null ? '—' : esc(d.expected_roi_pct)+' %'} (n=${esc(d.expected_n ?? 0)}). Realizované ROI je z vyúčtovaných vkladov.</p>
+    <p>Asistované operácie ${esc(placed)}${pv.exceeded ? ' · <span class="tag bad">vyčerpané</span>' : ""} · denný strop ${esc(cap)} · vklad ${stakeVal == null ? "—" : esc(eurFmt(stakeVal))} · na nohu ${pol.leg_limit ? esc(eurFmt(pol.leg_limit)) : "bez limitu"} · len dvojnohé ${pol.two_only ? "áno" : "nie"} · hodiny ${esc(pol.start || "—")}–${esc(pol.end || "—")}</p>
+    ${unknown}
+    ${rows ? `<table class="tbl"><tr><th>Mena</th><th class="num">P/L</th><th class="num">ROI</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Priem. vklad</th><th class="num">Prijaté</th><th class="num">Zamietnuté</th><th class="num">Storná</th><th class="num">Neznáme</th><th class="num">Otvorené</th><th class="num">Otvorená expozícia</th></tr>${rows}</table>` : ""}
+    <p class="hint">Limity meníš v Classicu (Arbitráž → vklad / serverové nastavenia), nie tu. Položky v tabuľke sú za zvolený deň; otvorená expozícia je aktuálny stav.</p>
+    <p class="row"><a class="btn" href="/#/arb">Nastavenia limitu v Classicu…</a> <button type="button" class="btn" data-action="refresh-overview">Načítať znova</button></p>
+  </section>`;
+}
 async function renderView(force = false) {
   if (!S.key) return;
   const mySeq = ++S.renderSeq;
@@ -682,8 +787,11 @@ async function renderView(force = false) {
   stopPolling();
   try { await loadOverview(); } catch (e) { if (e.status === 401 || e.status === 403) return lock("Oprávnenie bolo odmietnuté. Zadaj kľúč znova."); throw e; }
   const v = S.view;
-  if (v !== "operation") { S.compareBlocked = S.pollStale = false; S.prefillPair = S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; }
+  if (v !== "operation") { S.compareBlocked = S.pollStale = false; S.prefillPair = S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; clearPolicy(); }
   if (mySeq !== S.renderSeq) return;
+  if (v === "overview") { clearPolicy(); await loadDaily(); if (mySeq !== S.renderSeq || !S.key) return; }
+
+
   if (v === "overview") await renderOverview();
   else if (v === "accounts") renderAccounts();
   else if (v === "operations") await renderOperations();
@@ -739,6 +847,8 @@ function renderOverview() {
     ? `<section class="card" role="alert"><h2>Neplatný podklad z Classicu</h2><p>Fragment v adrese sa nepodarilo rozpoznať ako verejnú ponuku. Otvorený je prehľad; nič sa nevyhodnocovalo.</p></section>` : "";
   viewEl().innerHTML = `
     ${intake}
+    ${policyHtml()}
+    ${dailyHtml()}
     <section class="next-step" aria-labelledby="ov-next"><h2 id="ov-next">${alerts.length ? "Najprv vyrieš toto" : "Žiadne čakajúce úlohy"}</h2>
       ${alerts.length ? `<table class="tbl"><tr><th>Problém</th><th>Kde</th><th class="num">V riziku</th><th>Čo chýba</th><th></th></tr>${alertRows}</table>`
         : ""}
@@ -1140,10 +1250,12 @@ async function fetchOperation(id) {
   return item;
 }
 async function loadOperation(id) {
+  if (S.opId && S.opId !== id) clearPolicy();
   const item = await fetchOperation(id);
   if (!S.key) throw new Error("Zamknuté"); // neskorá odpoveď po zamknutí nikdy nenapíše stav
   S.pollStale = S.compareBlocked = false;
   S.op = item; S.opId = id;
+  notePolicy(policyOf(null, item));
   S.versions.op = Number.isSafeInteger(item.version) ? item.version : S.versions.op;
   return item;
 }
@@ -1274,6 +1386,7 @@ function renderOperationDetail(restore = false) {
   </section>` : "";
 
   viewEl().innerHTML = `
+  ${policyHtml()}
   <section class="next-step" aria-labelledby="op-next"><h2 id="op-next">Operácia ${esc(o.id)}</h2>
     <dl class="kv"><dt>Stav</dt><dd><b>${esc(o.state || "?")}</b></dd>
     <dt>Udalosť</dt><dd>${esc(snap.home || "")} – ${esc(snap.away || "")} · ${esc(snap.sport || "")} · ${esc(snap.canonical_market || "")}</dd>

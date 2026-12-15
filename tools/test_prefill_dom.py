@@ -465,6 +465,36 @@ class PrefillDomTest(unittest.TestCase):
                 self.assertIs(result, False)
                 self.assertEqual(clicks, [])
                 self._assert_no_trap(self, clicks, submits)
+    def test_manual_hedge_uses_visible_stakes(self):
+        import prefill
+        self._page.goto('about:blank')
+        self._page.evaluate(prefill.CALCULATOR)
+        self._page.evaluate("""() => {
+          window.review = SurebetExecution.mount(document.body,
+            [{bookmaker:'A', price:2.2, stake:10}, {bookmaker:'B', price:2.2, stake:10}],
+            {stake:25, leg_limit:15}); review.allow(true);
+        }""")
+        p = self._page
+        first, second = p.locator('label input').all()
+        mode = p.locator('select')
+        second.fill('5')
+        mode.select_option('0')
+        first.fill('12,35')
+        self.assertEqual(second.input_value(), '12')
+        first.fill('10')
+        second.fill('15')
+        self.assertEqual(p.evaluate('review.snapshot().worstNetCents'), -300)
+        self.assertNotIn('Pokračovať', p.inner_text('body'))
+        mode.select_option('both')
+        self.assertNotIn('storno 1.', p.inner_text('body'))
+        mode.select_option('none')
+        second.fill('4,13')
+        self.assertEqual(p.evaluate('review.snapshot().stakesCents'), [400, 400])
+        self.assertIn('4,00 €', p.inner_text('body'))
+        mode.select_option('1')
+        second.fill('4,13')
+        self.assertEqual(p.evaluate('review.snapshot().stakesCents'), [400, 413])
+
     def test_isolated_card_matches_native_detail(self):
         import prefill
         from unittest.mock import patch
@@ -476,6 +506,7 @@ class PrefillDomTest(unittest.TestCase):
                 current = dict(leg, event_url=leg['deep_link']['event_url'])
                 leg.pop('selection_long', None)
                 other = dict(leg, bookmaker='Other')
+                leg['execution'] = dict(stake=25, leg_limit=15, start='08:00', end='22:00')
                 row = dict(key='k', legs=[leg, other], allocation=dict(legs=[dict(leg, stake=35), dict(other, stake=65)]))
                 with patch('prefill.inspector_get', return_value=current):
                     card = prefill.card_data(dict(index=0, episode=1), row, leg)
@@ -484,6 +515,8 @@ class PrefillDomTest(unittest.TestCase):
                 cdp = self._page.context.new_cdp_session(self._page)
                 tree = cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True})
                 self.assertTrue('Kurz sa zhoduje' in str(tree))
+                self.assertIn('Najhorší čistý výsledok', str(tree))
+                self.assertIn('po prijatí 1. nohy', str(tree))
                 self.assertEqual(self._page.evaluate('window.__clicks'), [])
                 cdp.detach()
 

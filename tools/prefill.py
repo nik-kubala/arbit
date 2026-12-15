@@ -23,6 +23,8 @@ ORIGIN = 'http://127.0.0.1:18790'
 HOST = '127.0.0.1:18791'
 PICK = Path(__file__).with_suffix('.js').read_text(encoding='utf-8')
 HUD = Path(__file__).with_name('prefill_hud.js').read_text(encoding='utf-8')
+_STATIC = Path(__file__).resolve().parents[1] / 'surebet/inspector/static'
+CALCULATOR = '\n'.join((_STATIC / name).read_text(encoding='utf-8') for name in ('execution.js', 'assisted.js'))
 BUSY = Lock()
 # Allow the other legs of the opportunity, but never stack windows for one bookmaker.
 GUEST = ('Stake', 'TipsportSK')
@@ -171,7 +173,8 @@ def checked_pick(request, result, *, with_card=False):
             require(option and fid == 'ufo:mtch:' + option[1] and mid == f'ufo:mkt:{option[1]}-{option[2]}')
             require(re.fullmatch(r'https://www\.ifortuna\.sk/stavkovanie/[a-z0-9/-]+\?filter=all&tab=offer', link['event_url']))
             require(link['betslip_url'] == link['event_url'] + '&productSelections=PREMATCH-' + sid.replace(':', '%3A'))
-    target = dict(leg, until=deadline, pick=True, verified=True, sport=row['event']['sport'])
+    target = dict(leg, until=deadline, pick=True, verified=True, sport=row['event']['sport'],
+                  execution=(result.get('state') or {}).get('execution'))
     return (target, card_data(request, row, target)) if with_card else target
 
 
@@ -398,6 +401,7 @@ def checked_pair(request, state):
             target = dict(leg, until=deadline, pick=False, verified=not manual, manual_review=manual, stake=stake)
         else:
             notice, target = None, card[0]
+            target['execution'] = state.get('execution')
         seen.add(book)
         items.append(dict(leg=target, card=card, notice=notice, status='supported' if card else 'unsupported'))
     return dict(legs=items, manual_review=manual, deadline=deadline, row=row, proof=proof)
@@ -452,7 +456,7 @@ def install_card(page, card):
     cdp = page.context.new_cdp_session(page)
     frame = cdp.send('Page.getFrameTree')['frameTree']['frame']['id']
     world = cdp.send('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'manual-check'})
-    expr = f'({HUD})({json.dumps(leg)}, {json.dumps(others)}, ({PICK}))'
+    expr = CALCULATOR + f'\n({HUD})({json.dumps(leg)}, {json.dumps(others)}, ({PICK}))'
     result = cdp.send('Runtime.evaluate', {'expression': expr, 'contextId': world['executionContextId']})
     require('exceptionDetails' not in result)
     poll = dict(objectId=result['result']['objectId'], functionDeclaration='function(){ return this(); }')
@@ -687,22 +691,62 @@ def open_guest(page, leg, denied, result):
             if period.get_attribute('aria-pressed') == 'false':
                 navigate(period)
     else:
-        navigate(page.get_by_text('Odmietnuť všetko', exact=True))
-        navigate(page.get_by_text('NEMÁM ZÁUJEM', exact=True))
+        # Existing homepage path is the only proven route: a direct document
+        # request to the event URL was denied before (403 Document, STOP).
+        # No fallback after any denial/challenge/redirect/mismatch/click:
+        # optional banners are declined only when they actually appear, and
+        # the suggestion wait polls for the exact event instead of counting
+        # whatever rendered first (SPA hydration race on attempts 1-2).
+        def decline_optional_text(text, timeout=3000):
+            control = page.get_by_text(text, exact=True)
+            try:
+                control.first.wait_for(timeout=timeout)
+            except BrowserTimeout:
+                return
+            ready()
+            control.first.click()
+        decline_optional_text('Odmietnuť všetko')
+        decline_optional_text('NEMÁM ZÁUJEM')
         navigate(page.get_by_text('Hľadať', exact=True))
         search = page.get_by_placeholder('Hľadať v ponuke', exact=True)
         ready()
         search.fill(home)
+        # Line-bounded exact event text only: a prefix-extended suggestion
+        # (U21/II/(ženy)) must never match, even when the home team name is
+        # highlighted inside it. Supported modes keep working: exact event
+        # text beats the unique highlighted home text across line breaks.
+        label = r'\s+'.join(map(re.escape, leg['event_name'].split()))
         choices = page.locator('[class*=SearchSuggestions-styled__SuggestionItem]').filter(
-            has_text=leg['event_name'])
-        page.locator('[class*=SearchSuggestions-styled__SuggestionItem]').first.wait_for()
-        if not choices.count():
+            has_text=re.compile(r'(?:^|\n)[ \t]*' + label + r'[ \t]*(?:$|\n)'))
+        exact = choices.get_by_text(leg['event_name'], exact=True)
+        home_choice = choices.get_by_text(home, exact=True)
+        def click_unique(control):
+            require(control.count() == 1)
             ready()
-            search.fill(leg['event_name'])
-            navigate(choices.get_by_text(leg['event_name'], exact=True))
-        else:
-            navigate(choices.get_by_text(home, exact=True))
+            control.first.click()
+        # Waits only decide the target; every click happens once, outside
+        # any BrowserTimeout handler, so a click timeout can never fall
+        # through to another suggestion (no fallback after a click).
+        # Budgets shrink with the leg deadline instead of fixed 10s+4s.
+        def remaining_ms():
+            require(not denied and time.time() < leg['until'])
+            return max(500, min(10000, (leg['until'] - time.time()) * 1000))
+        try:
+            exact.first.wait_for(timeout=int(remaining_ms()))
+            chosen = exact
+        except BrowserTimeout:
+            try:
+                require(not denied and time.time() < leg['until'])
+                home_choice.first.wait_for(timeout=max(500, min(4000, int(remaining_ms()))))
+                chosen = home_choice
+            except BrowserTimeout:
+                ready()
+                search.fill(leg['event_name'])
+                exact.first.wait_for(timeout=int(remaining_ms()))
+                chosen = exact
+        click_unique(chosen)
         page.wait_for_url(url + '/co-sa-tipuje')
+        require(not denied and time.time() < leg['until'])
         result['event'] = True
         if not leg['pick']:
             return
@@ -739,8 +783,16 @@ def watch_access(page, leg):
 
 def select_once(page, target, result, denied):
     # Read twice, click at most once. A price change after preview cancels the click.
+    # The quote wait polls the whole PICK readiness condition (hydrated offer +
+    # empty slip + exact identity), so its budget follows the leg deadline
+    # instead of one fixed 10 s: slow SPA hydration under a proxy must not
+    # starve a short deadline, and the wait itself never passes it in a way
+    # that can click (clickPrice re-checks the deadline in-page).
     preview = dict(target, mode='quote')
-    quote = page.wait_for_function(PICK, arg=preview, polling=200, timeout=10000).json_value()
+    until = target.get('until')
+    remaining = until - time.time() if _num(until) else 10.0
+    timeout = int(max(1000, min(20000, remaining * 1000)))
+    quote = page.wait_for_function(PICK, arg=preview, polling=200, timeout=timeout).json_value()
     require(not denied and isinstance(quote, dict) and quote['price'] > 1)
     result.update(event=True, market=True, selection=True, price=quote['price'])
     if target.get('verified') and quote['price'] != target['price']:
@@ -852,9 +904,16 @@ def inspect_attempt(page, leg):
             elif book == 'FortunaSK':
                 teams = leg['event_name'].split(' - ')
                 require(len(teams) == 2)
-                page.wait_for_function(r"""teams => teams.every(t => document.body.innerText.split('\n').includes(t))""",
-                                       arg=teams, timeout=8000)
-                result['event'] = page.url == url
+                if not leg['pick']:
+                    page.wait_for_function(r"""teams => teams.every(t => document.body.innerText.split('\n').includes(t))""",
+                                           arg=teams, timeout=8000)
+                    result['event'] = page.url == url
+                # With a pick, select_once polls the full PICK condition
+                # (teams, competition, hydrated odds button, empty slip)
+                # under the leg deadline and sets event=True only on a
+                # confirmed quote; a failed hydration on a 200 shell must
+                # not report event=True (a separate teams-only wait would
+                # also spend the same budget twice).
                 decline_optional(page, book, denied)
             if leg['pick']:
                 if book == 'Tipos' and leg['market_name'] != 'Zápas':

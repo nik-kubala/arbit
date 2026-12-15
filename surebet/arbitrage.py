@@ -1071,24 +1071,75 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
 
 
 def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | None = None,
-                round_to: float = 0, books: list[str] | None = None) -> Surebet | None:
-    """Zalozna kombinacia na ten isty trh: najlepsi surebet, ktory aspon v jednej nohe pouzije
-    inu stavkovku (ked hlavny tip nevyjde - kurz sa zmenil, stavku neprijali, nemas tam uchet)."""
-    ev = sb.event
-    mks = {leg_market(sb.market, l.outcome) for l in sb.legs}
+                round_to: float = 0, books: list[str] | None = None, *,
+                now: float | None = None, family=book_family, min_profit: float = 0,
+                max_profit: float = math.inf) -> Surebet | None:
+    """Najlepšia kladná alternatíva na ten istý trh ako ``sb`` (vrátane 3-way).
+
+    Bežný prípad (top kombinácia bez duplicity): aspoň jedna noha iná než top
+    (pôvodné správanie Scannera). Duplicitná top kombinácia (tá istá stávkovka
+    vo viacerých nohách): každá noha u inej stávkovky. Hľadá sa len medzi
+    top 7 kurzmi každej nohy (``itertools.product``), víťaz až po presnom
+    ``calc_stakes`` > 0. Výstup nesie ``identity_verified=False`` a event
+    z volajúceho – overí ho až vlastná nezávislá verifikácia volajúceho.
+    """
+    import itertools
+    import time as _time
+    ev, market = sb.event, sb.market
+    if type(total_stake) not in (int, float) or not math.isfinite(total_stake) or total_stake < .04 \
+            or type(round_to) not in (int, float) or not math.isfinite(round_to) or round_to < 0:
+        return None
+    at = _time.time() if now is None else now
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
+        return None
+    legs = list(sb.legs)
+    if len(legs) < 2 or len(legs) > 4:
+        return None
+    duplicate_top = len({family(l.bookmaker) for l in legs}) != len(legs)
+    fresh = _fresh_view(ev, max_age_sec, at, books, None)
+    filt = _filt_view(fresh, flipped_books(ev, fresh))
+    per_leg: list[list[Quote]] = []
+    for leg in legs:
+        lm = leg_market(market, leg.outcome)
+        if lm not in ev.markets:
+            return None
+        best_by_book: dict[str, Quote] = {}
+        for q in filt(lm).get(leg.outcome) or []:
+            if not valid_price(q.price):
+                continue
+            cur = best_by_book.get(q.bookmaker)
+            if cur is None or q.price > cur.price:
+                best_by_book[q.bookmaker] = q
+        cands = sorted(best_by_book.values(), key=lambda q: q.price, reverse=True)[:7]
+        if not cands:
+            return None
+        per_leg.append(cands)
+    top_sig = tuple((l.outcome, l.bookmaker, l.price) for l in legs)
     best = None
-    for leg in sb.legs:
-        lm = leg_market(sb.market, leg.outcome)
-        e2 = replace(ev, markets={})     # hlavička aj dôkaz identity zostávajú, meny sa stavajú odznova
-        for mk in mks:
-            for o, qs in ev.markets.get(mk, {}).items():
-                for q in qs:
-                    if not (mk == lm and o == leg.outcome and q.bookmaker == leg.bookmaker):
-                        e2.add_quote(mk, o, q)
-        for alt in find_surebets([e2], total_stake, 0, 1000, max_age_sec, round_to, books):
-            if alt.market == sb.market and alt.key != sb.key and (best is None or alt.profit_pct > best.profit_pct):
-                best = alt
-    return best
+    for combo in itertools.product(*per_leg):
+        families = {family(q.bookmaker) for q in combo}
+        if len(families) < 2 or (duplicate_top and len(families) != len(combo)):
+            continue
+        if tuple((l.outcome, q.bookmaker, q.price) for l, q in zip(legs, combo)) == top_sig:
+            continue  # aspoň jedna noha musí byť iná než top
+        prices = [q.price for q in combo]
+        inv = sum(1 / p for p in prices)
+        if inv >= 1:
+            continue
+        profit, stakes = calc_stakes(prices, total_stake, round_to)
+        if (math.isfinite(profit) and profit > 0 and min_profit <= profit <= max_profit
+                and (best is None or profit > best[0])):
+            best = (profit, combo, stakes)
+    if best is None:
+        return None
+    profit, qs, stakes = best
+    out_legs = [Leg(l.outcome, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q)
+                for l, q, s in zip(legs, qs, stakes)]
+    alt = Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), out_legs)
+    alt.identity_verified, alt.identity_valid_until = False, None
+    alt.klass, alt.settlement, alt.basis = "confirmed", "unverified", "unknown"
+    alt.reasons, alt.risks, alt.assumptions = [], [], []
+    return alt
 
 
 # --- Triedy prilezitosti (WP1.0, D2; plan 8.3) -----------------------------------------------

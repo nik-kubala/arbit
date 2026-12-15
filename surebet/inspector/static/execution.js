@@ -1,0 +1,273 @@
+// Shared manual calculation; only the ticket holder can mark a leg accepted.
+'use strict';
+(() => {
+  let uid = 0;
+  const elem = (doc, tag, text, css) => {
+    const n = doc.createElement(tag);
+    if (text != null) n.textContent = text;
+    if (css) n.style.cssText = css;
+    return n;
+  };
+
+  // --- čistá matematika (testovateľná bez DOM) ------------------------------
+  function parseCents(value) { // '4,13'/'4.139' -> 413 (floor na centy)
+    if (value == null) return null;
+    const m = /^(\d+)(?:[.,](\d*))?$/.exec(String(value).trim().replace(/\s+/g, ''));
+    return m ? Number(m[1]) * 100 + Number(((m[2] || '') + '00').slice(0, 2)) : null;
+  }
+  function parsePrice(value) {
+    const s = String(value ?? '').trim().replace(/\s+/g, '').replace(',', '.');
+    const p = /^\d+(?:\.\d+)?$/.test(s) ? Number(s) : NaN;
+    return Number.isFinite(p) && p > 1 ? p : null;
+  }
+  const floorCent = x => Math.floor(x + 1e-6);
+  const wholeEuros = cents => Math.floor(cents / 100); // 413 -> 4
+  const validPrice = p => Number.isFinite(p) && p > 1;
+  function fmtEUR(cents) {
+    const a = Math.abs(Math.round(cents));
+    return `${cents < 0 ? '-' : ''}${Math.floor(a / 100)},${String(a % 100).padStart(2, '0')} €`;
+  }
+  const fmtCentsInput = c => `${Math.floor(c / 100)},${String(Math.round(c) % 100).padStart(2, '0')}`;
+  const fmtPrice = p => validPrice(p) ? String(p).replace('.', ',') : '';
+  // Limity policy v celých eurách (0/vynechané = vypnuté); celkom min(stake, daily_cap).
+  function capsWhole(policy) {
+    const p = policy || {};
+    const cents = v => (Number(v) > 0 ? parseCents(v) : null);
+    const leg = cents(p.leg_limit), s = cents(p.stake), d = cents(p.daily_cap);
+    const total = s == null ? d : d == null ? s : Math.min(s, d);
+    return {
+      legCapEuros: leg == null ? Infinity : wholeEuros(leg),
+      totalCapCents: total == null ? Infinity : total,
+      totalCapEuros: total == null ? Infinity : wholeEuros(total),
+    };
+  }
+  function scenarioNets(s1, p1, s2, p2) {
+    if (![s1, s2].every(v => Number.isFinite(v) && v > 0) || !validPrice(p1) || !validPrice(p2)) return null;
+    return [floorCent(s1 * (p1 - 1) - s2), floorCent(s2 * (p2 - 1) - s1)];
+  }
+  const worstNetCents = (s1, p1, s2, p2) => {
+    const n = scenarioNets(s1, p1, s2, p2);
+    return n ? Math.min(n[0], n[1]) : null;
+  };
+  // Najlepšie celé euro partnera k zakotvenej sume: kandidáti floor/ceil
+  // presnej rovnováhy + hranice, ohraničené limitmi; víťaz = max worst net.
+  function bestCounterpart(anchorCents, anchorPrice, counterPrice, cap) {
+    let maxE = cap.legCapEuros;
+    if (Number.isFinite(cap.totalCapCents)) maxE = Math.min(maxE, wholeEuros(cap.totalCapCents - anchorCents));
+    if (!(maxE >= 1) || !validPrice(anchorPrice) || !validPrice(counterPrice) || !(anchorCents > 0)) {
+      return {stakeEuros: 0, worstNetCents: null};
+    }
+    const exact = anchorCents / 100 * anchorPrice / counterPrice;
+    const cands = [...new Set([Math.floor(exact), Math.ceil(exact), 1, maxE]
+      .map(e => Math.min(maxE, Math.max(1, e))))];
+    let best = null;
+    for (const e of cands) {
+      const w = Math.min(floorCent(anchorCents * (anchorPrice - 1) - e * 100),
+        floorCent(e * 100 * (counterPrice - 1) - anchorCents));
+      if (!best || w > best.worstNetCents ||
+          (w === best.worstNetCents && Math.abs(e - exact) < Math.abs(best.stakeEuros - exact))) {
+        best = {stakeEuros: e, worstNetCents: w};
+      }
+    }
+    return best ?? {stakeEuros: 0, worstNetCents: null};
+  }
+  const clampWhole = (cents, cap) => Math.min(cap.legCapEuros, cents == null ? 0 : wholeEuros(cents));
+  // The manually entered leg anchors the hedge; never optimize it away.
+  function fitSuggested(anchorIdx, anchorEuros, prices, cap) {
+    const other = 1 - anchorIdx;
+    const room = Number.isFinite(cap.totalCapEuros) ? cap.totalCapEuros - 1 : Infinity;
+    const a = Math.max(0, Math.min(anchorEuros, cap.legCapEuros, room));
+    const stakes = [0, 0];
+    stakes[anchorIdx] = a * 100;
+    if (!(a >= 1) || !prices.every(validPrice)) return stakes;
+    // Only the opposite leg can be resized automatically.
+    stakes[other] = bestCounterpart(a * 100, prices[anchorIdx], prices[other], cap).stakeEuros * 100;
+    return stakes;
+  }
+  // Fixná noha: suma v centoch nedotknutá (aj nad limitom), partner celé euro.
+  function fitFixed(fixedIdx, fixedCents, prices, cap) {
+    const stakes = [0, 0];
+    stakes[fixedIdx] = fixedCents;
+    stakes[1 - fixedIdx] = bestCounterpart(fixedCents, prices[fixedIdx], prices[1 - fixedIdx], cap).stakeEuros * 100;
+    return stakes;
+  }
+  const calc = {parseCents, parsePrice, wholeEuros, validPrice, fmtEUR, fmtPrice, capsWhole,
+    scenarioNets, worstNetCents, bestCounterpart, clampWhole, fitSuggested, fitFixed};
+
+  function mount(container, legs, policy) {
+    if (!container) throw new Error('SurebetExecution.mount: chýba container');
+    const doc = container.ownerDocument || document;
+    const cap = capsWhole(policy);
+    const myUid = ++uid;
+    let allowed = false;
+    const root = elem(doc, 'section', null, 'box-sizing:border-box;width:min(280px,100%);font:12px/1.4 system-ui;color:#17233b;background:#fff;border:1px solid #8591aa;border-radius:8px;padding:8px 10px');
+    root.setAttribute('aria-label', 'Kontrola stávok — dve nohy');
+    container.append(root);
+    if (!Array.isArray(legs) || legs.length !== 2) {
+      root.append(elem(doc, 'div', 'Kalkulačka podporuje práve 2 nohy.', 'color:#971b16;font-weight:600'));
+      return {update() {}, allow() {}, snapshot: () => ({valid: false, allowed: false, worstNetCents: null, scenarioNetsCents: null, legs: []})};
+    }
+    const state = legs.map((l, i) => ({
+      bookmaker: String(l.bookmaker ?? ''), price: Number(l.price),
+      order: Number(l.order) > 0 ? Math.trunc(Number(l.order)) : i + 1,
+      storno: String(l.storno ?? ''), initialCents: parseCents(l.stake) ?? 0,
+      // Fixné len explicitne — desatinný navrhovaný vklad fixný nie je.
+      fixed: l.fixed === true || l.accepted === true || l.mode === 'accepted',
+    }));
+    const stakes = state.map(s => s.fixed ? s.initialCents : clampWhole(s.initialCents, cap) * 100);
+    const prices = () => state.map(s => s.price);
+    if (prices().every(validPrice)) {
+      if (state[0].fixed && state[1].fixed) { /* obe nedotknuté */ }
+      else if (state[0].fixed || state[1].fixed) {
+        const fi = state[0].fixed ? 0 : 1;
+        stakes[1 - fi] = bestCounterpart(stakes[fi], state[fi].price, state[1 - fi].price, cap).stakeEuros * 100;
+      } else stakes.splice(0, 2, ...fitSuggested(0, stakes[0] / 100, prices(), cap));
+    }
+    const isOverCapFixed = () => stakes[0] + stakes[1] > cap.totalCapCents ||
+      stakes.some(cents => cents > cap.legCapEuros * 100);
+    let anchor = 0;
+    function rebalance() {
+      const fixed = state.findIndex(s => s.fixed);
+      const i = fixed < 0 ? anchor : fixed, j = 1 - i;
+      if (!state[j].fixed && prices().every(validPrice)) {
+        stakes[j] = bestCounterpart(stakes[i], state[i].price, state[j].price, cap).stakeEuros * 100;
+      }
+    }
+
+    const modeLabel = elem(doc, 'label', 'Už prijaté: ', 'display:block;margin-bottom:6px');
+    const modeSel = elem(doc, 'select', null, 'max-width:150px');
+    modeSel.setAttribute('id', `sb-exec-mode-${myUid}`);
+    modeSel.setAttribute('aria-label', 'Ktorá noha je už prijatá');
+    for (const [v, t] of [['none', 'Žiadna noha'], ['0', '1. noha'], ['1', '2. noha'], ['both', 'Obidve nohy']]) {
+      const o = elem(doc, 'option', t); o.value = v; modeSel.append(o);
+    }
+    modeSel.value = state[0].fixed && state[1].fixed ? 'both' : state[0].fixed ? '0' : state[1].fixed ? '1' : 'none';
+    modeLabel.append(modeSel);
+    root.append(elem(doc, 'h2', 'Kontrola stávok', 'font-size:13px;margin:0 0 6px'), modeLabel);
+    modeSel.addEventListener('change', () => {
+      // Zachovať aktuálne (editované) sumy — nikdy reset na počiatočné.
+      state[0].fixed = modeSel.value === 'both' || modeSel.value === '0';
+      state[1].fixed = modeSel.value === 'both' || modeSel.value === '1';
+      for (let i = 0; i < 2; i++) {
+        if (state[i].fixed) continue;
+        const room = Number.isFinite(cap.totalCapCents) ? wholeEuros(cap.totalCapCents - stakes[1 - i]) : Infinity;
+        stakes[i] = Math.max(0, Math.min(clampWhole(stakes[i], cap), room)) * 100;
+      }
+      rebalance();
+      render(-1);
+    });
+
+    const rows = state.map((s, i) => {
+      const row = elem(doc, 'div', null, 'border-top:1px solid #d5dbe8;padding:6px 0');
+      const title = elem(doc, 'div', `#${s.order} · ${s.bookmaker} · kurz `, 'font-weight:650;overflow-wrap:anywhere');
+      const priceInput = elem(doc, 'input', null, 'width:62px;padding:2px 4px');
+      priceInput.value = fmtPrice(s.price);
+      priceInput.setAttribute('type', 'text');
+      priceInput.setAttribute('inputmode', 'decimal');
+      priceInput.setAttribute('autocomplete', 'off');
+      priceInput.setAttribute('aria-label', `Kurz — noha ${s.order}, ${s.bookmaker}`);
+      title.append(priceInput);
+      row.append(title);
+      if (s.storno) row.append(elem(doc, 'div', `Storno: ${s.storno}`, 'color:#435575;font-size:11px;overflow-wrap:anywhere'));
+      const stakeId = `sb-exec-${myUid}-${i}`;
+      const lab = elem(doc, 'label', 'Vklad (€): ', 'display:block;margin-top:2px;font-size:11px');
+      lab.setAttribute('for', stakeId);
+      const input = elem(doc, 'input', null, 'width:84px;padding:3px 5px;margin-top:1px');
+      input.setAttribute('id', stakeId);
+      input.setAttribute('type', 'text');
+      input.setAttribute('inputmode', 'decimal');
+      input.setAttribute('autocomplete', 'off');
+      lab.append(input);
+      const noteEl = elem(doc, 'div', '', 'font-size:11px;color:#435575');
+      row.append(lab, noteEl);
+      root.append(row);
+      input.addEventListener('input', () => onStakeInput(i));
+      input.addEventListener('change', () => render(-1));
+      priceInput.addEventListener('input', () => {
+        state[i].price = parsePrice(priceInput.value);
+        rebalance();
+        render(-1);
+      });
+      priceInput.addEventListener('change', () => render(-1));
+      return {input, priceInput, noteEl, lab};
+    });
+    const result = elem(doc, 'div', '', 'margin-top:6px;padding:6px;background:#eef2f8');
+    const worstEl = elem(doc, 'div', '', 'font-weight:700');
+    const netsEl = elem(doc, 'div', '', 'font-size:11px;color:#435575;margin-top:2px');
+    const verdictEl = elem(doc, 'div', '', 'margin-top:2px;font-weight:650');
+    const limEl = elem(doc, 'div', '', 'font-size:11px;color:#435575;margin-top:2px');
+    result.append(worstEl, netsEl, verdictEl, limEl);
+    root.append(result);
+    root.append(elem(doc, 'p', 'Model dvoch opačných výsledkov bez poplatku, vratky a remízy navyše. Over oba tikety, pravidlá a denný limit.',
+      'font-size:11px;color:#435575;margin:6px 0 0'));
+
+    function onStakeInput(i) {
+      const raw = rows[i].input.value.trim();
+      const cents = /^\d+(?:[.,]\d{0,2})?$/.test(raw) ? parseCents(raw) : 0;
+      const amount = Number.isSafeInteger(cents) ? cents : 0;
+      stakes[i] = state[i].fixed ? amount : wholeEuros(amount) * 100;
+      anchor = i;
+      if (!state[1-i].fixed) rebalance();
+      render(i);
+    }
+    function render(focusedIdx) {
+      state.forEach((s, i) => {
+        if (root.getRootNode().activeElement !== rows[i].priceInput) rows[i].priceInput.value = fmtPrice(s.price);
+        if (i !== focusedIdx)
+          rows[i].input.value = s.fixed ? fmtCentsInput(stakes[i]) : (stakes[i] > 0 ? String(stakes[i] / 100) : '');
+        rows[i].lab.firstChild.textContent = s.fixed ? 'Prijaté (€): ' : 'Vklad / strop (€): ';
+        rows[i].input.setAttribute('aria-label', `${s.fixed ? 'Prijaté' : 'Vklad alebo strop'} v eurách — noha ${s.order}, ${s.bookmaker}`);
+        rows[i].noteEl.textContent = s.fixed
+          ? (isOverCapFixed() && stakes[i] > cap.legCapEuros * 100 || s.fixed && stakes[i] > cap.totalCapCents
+              ? 'Prijaté nad limitom — ponechané v plnej sume.' : 'Prijaté — zadajte skutočnú sumu.')
+          : (stakes[i] <= 0 ? 'Zadajte kladný vklad.' : `Počítam s ${fmtEUR(stakes[i])}.`);
+        rows[i].noteEl.style.color = isOverCapFixed() ? '#971b16' : '#435575';
+      });
+      const nets = scenarioNets(stakes[0], state[0].price, stakes[1], state[1].price);
+      const w = nets ? Math.min(nets[0], nets[1]) : null;
+      worstEl.textContent = w == null ? 'Najhorší čistý výsledok: —' : `Najhorší čistý výsledok: ${fmtEUR(w)}`;
+      netsEl.textContent = nets
+        ? `Ak vyhrá #${state[0].order}: ${fmtEUR(nets[0])} · ak vyhrá #${state[1].order}: ${fmtEUR(nets[1])}` : '';
+      const stornoIdx = state.findIndex(s => s.fixed);
+      if (state.every(s => s.fixed)) {
+        verdictEl.textContent = 'Oba tikety prijaté — skontroluj oba doklady. Neruš iba jednu nohu.';
+        verdictEl.style.color = '#435575';
+      } else if (w == null || w <= 0 || isOverCapFixed()) {
+        verdictEl.textContent = stornoIdx < 0 ? 'Zrušiť — nepodávať' : `Nepokračovať / overiť storno ${stornoIdx+1}. nohy`;
+        verdictEl.style.color = '#971b16';
+      } else if (!allowed) {
+        verdictEl.textContent = 'Len prepočet — over oba tikety a pravidlá';
+        verdictEl.style.color = '#435575';
+      } else {
+        verdictEl.textContent = 'Pokračovať (stále surebet)';
+        verdictEl.style.color = '#065a3a';
+      }
+      const lim = [];
+      if (Number.isFinite(cap.legCapEuros)) lim.push(`noha ≤ ${cap.legCapEuros} €`);
+      if (Number.isFinite(cap.totalCapEuros)) lim.push(`spolu ≤ ${cap.totalCapEuros} €`);
+      limEl.textContent = lim.length ? `${isOverCapFixed() ? 'Prekročený limit' : 'Limity'}: ${lim.join(' · ')}` : '';
+    }
+    // A changed quote must not resize an already accepted leg.
+    function update(index, price) {
+      const i = Number(index), p = Number(price);
+      if (!Number.isInteger(i) || i < 0 || i > 1 || !validPrice(p) || state[i].fixed) return;
+      state[i].price = p;
+      rebalance();
+      render(-1);
+    }
+    function allow(value) { if (allowed !== Boolean(value)) { allowed = Boolean(value); render(-1); } }
+    function snapshot() {
+      const nets = scenarioNets(stakes[0], state[0].price, stakes[1], state[1].price);
+      return {
+        valid: stakes.every(v => v > 0) && state.every(s => validPrice(s.price)),
+        allowed, overCapFixed: isOverCapFixed(),
+        worstNetCents: nets ? Math.min(nets[0], nets[1]) : null,
+        scenarioNetsCents: nets, stakesCents: stakes.slice(), fixed: state.map(s => s.fixed),
+        legs: state.map((s, i) => ({order: s.order, bookmaker: s.bookmaker, price: s.price, stakeCents: stakes[i], fixed: s.fixed})),
+      };
+    }
+    render(-1);
+    return {update, allow, snapshot};
+  }
+  globalThis.SurebetExecution = {mount, calc};
+})();

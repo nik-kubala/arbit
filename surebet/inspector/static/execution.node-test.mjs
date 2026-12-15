@@ -1,0 +1,95 @@
+// Node testy: čistá matematika executions.js (bez DOM).
+// Spustenie: node --test execution.node-test.mjs  (z tohto adresára)
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'execution.js'), 'utf8');
+new Function(src)();
+const {calc} = globalThis.SurebetExecution;
+const POLICY = {leg_limit: 15, daily_limit: 4, daily_cap: 0, start: '08:00', end: '22:00', spacing: 0, two_only: true, stake: 25};
+const cap = calc.capsWhole(POLICY);
+const floor = x => Math.floor(x + 1e-6);
+
+test('parseCents: floor na centy, čiarka aj bodka', () => {
+  assert.equal(calc.parseCents('4,13'), 413);
+  assert.equal(calc.parseCents('4.139'), 413, 'nie 414');
+  assert.equal(calc.parseCents('4,999'), 499);
+  assert.equal(calc.parseCents('abc'), null);
+  assert.equal(calc.parseCents(''), null);
+  assert.equal(calc.wholeEuros(413), 4);
+  assert.equal(calc.wholeEuros(1500), 15);
+});
+
+test('capsWhole: limity v celých eurách (floor), 0 = vypnutý, celkom min(stake,daily_cap)', () => {
+  assert.deepEqual(cap, {legCapEuros: 15, totalCapCents: 2500, totalCapEuros: 25});
+  assert.equal(calc.capsWhole({...POLICY, leg_limit: 4.13}).legCapEuros, 4);
+  assert.equal(calc.capsWhole({...POLICY, stake: 4.99}).totalCapEuros, 4);
+  assert.equal(calc.capsWhole({...POLICY, daily_cap: 20}).totalCapCents, 2000);
+  assert.deepEqual(calc.capsWhole({}), {legCapEuros: Infinity, totalCapCents: Infinity, totalCapEuros: Infinity});
+});
+
+test('bestCounterpart: floor/ceil kandidáti, víťaz maximalizuje worst net', () => {
+  const b = calc.bestCounterpart(413, 2.0, 1.9, cap);
+  const exact = 4.13 * 2.0 / 1.9;
+  const cands = [Math.floor(exact), Math.ceil(exact), 1, 20]; // 20 = min(15, floor((2500-413)/100)=20)
+  const expected = cands.map(e => ({e, w: Math.min(floor(413 * 1 - e * 100), floor(e * 100 * 0.9 - 413))}))
+    .sort((a, b2) => b2.w - a.w)[0].e;
+  assert.equal(b.stakeEuros, expected);
+  // presná rovnováha 4,34 -> ceil 5 má lepší worst (min(413-500, 450-413)=-87) než floor 4 (min(13, -53)=-53)? floor vyhráva
+  assert.equal(b.stakeEuros, 4);
+  assert.equal(b.worstNetCents, Math.min(13, -53));
+});
+
+test('bestCounterpart: stropy a nemožnosť', () => {
+  assert.equal(calc.bestCounterpart(1000, 3.0, 1.5, cap).stakeEuros, 15, 'presne 20 nad legCapom 15 -> 15');
+  assert.equal(calc.bestCounterpart(2400, 2.0, 2.0, cap).stakeEuros, 1, 'zostáva 1 € pod totalCapom');
+  assert.deepEqual(calc.bestCounterpart(0, 2.0, 2.0, cap), {stakeEuros: 0, worstNetCents: null});
+  assert.equal(calc.bestCounterpart(1000, 1.0, 2.0, cap).stakeEuros, 0);
+});
+
+test('fitFixed: prijatých 4,13 zostáva 4,13 aj nad limitom; partner celé euro', () => {
+  const capSmall = calc.capsWhole({...POLICY, leg_limit: 2, stake: 3});
+  const s = calc.fitFixed(0, 413, [2.0, 1.9], capSmall);
+  assert.equal(s[0], 413, 'fixná suma nedotknutá');
+  assert.ok(s[1] % 100 === 0 && s[1] / 100 <= 2, 'partner celé euro v leg limite');
+  // bez miesta pod totalCapom partner 0 — fixná stále 413
+  const s2 = calc.fitFixed(0, 413, [2.0, 1.9], calc.capsWhole({...POLICY, stake: 4}));
+  assert.equal(s2[0], 413);
+  assert.equal(s2[1], 0);
+});
+
+test('fitSuggested: obe celé eurá, anchor ≤ floor stropov, partner optimalizovaný', () => {
+  const s = calc.fitSuggested(0, 15, [2.0, 2.0], cap);
+  assert.deepEqual(s, [1500, 1000]);
+  assert.ok(s.every(v => v % 100 === 0));
+});
+
+test('fitSuggested: editovateľný CAP 4.13 sa stane 4 €', () => {
+  const cap413 = calc.capsWhole({...POLICY, leg_limit: 4.13, stake: 25});
+  assert.equal(cap413.legCapEuros, 4);
+  const s = calc.fitSuggested(0, calc.clampWhole(413, cap), [2.0, 2.0], cap413);
+  assert.ok(s[0] <= 400 && s[1] <= 400);
+});
+
+test('worstNetCents: konzervatívny, floornutý na centy', () => {
+  assert.equal(calc.worstNetCents(1000, 2.0, 1000, 2.0), 0);
+  assert.equal(calc.worstNetCents(413, 2.0, 400, 1.9), Math.min(floor(413 - 400), floor(360 - 413)));
+  assert.equal(calc.worstNetCents(1000, 1.0, 1000, 2.0), null);
+});
+
+test('parsePrice: čiarka, neplatné hodnoty', () => {
+  assert.equal(calc.parsePrice('2,10'), 2.1);
+  assert.equal(calc.parsePrice('2.10'), 2.1);
+  assert.equal(calc.parsePrice('1,00'), null);
+  assert.equal(calc.parsePrice('abc'), null);
+  assert.equal(calc.parsePrice(''), null);
+});
+
+test('fitSuggested: anchor sa zníži, ak by inak partner nedal kladný worst; nikdy nad a', () => {
+  const s = calc.fitSuggested(0, 15, [1.9, 2.1], cap);
+  assert.ok(s[0] <= 1500 && s[1] <= 1500);
+  assert.ok(s.every(v => v % 100 === 0));
+});

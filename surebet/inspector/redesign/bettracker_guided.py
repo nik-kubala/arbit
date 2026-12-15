@@ -37,6 +37,8 @@ def _overlap(db, op, row):
     other = 0
     keys = ('bookmaker', 'source', 'fixture', 'market_id', 'selection_id')
     selections = {tuple(leg[k] for k in keys) for leg in row['legs']}
+    from .bettracker_policy import _same_event, _leg_direction, direction as _pdir
+    _my_dirs = {_leg_direction(_l) for _l in row['legs']}
     for snap, native, amount in db.execute("""SELECT o.snapshot,t.native,SUM(i.open_cost+i.held)
             FROM operations o JOIN tickets t ON t.op=o.id JOIN entries i ON i.ticket=t.id
             WHERE o.id<>? AND o.closed_us IS NULL GROUP BY t.id HAVING SUM(i.open_cost+i.held)>0""", (op,)):
@@ -46,10 +48,15 @@ def _overlap(db, op, row):
         old = json.loads(snap)
         if not old.get('event_id') or not old.get('canonical_market'):
             block('identity_unverified')
-        if old['canonical_market'] == row['canonical_market'] and (
-                old['event_id'] == row['event_id'] or old.get('canonical_id') and old['canonical_id'] == row['canonical_id']
-                or (old.get('sport'), old.get('home'), old.get('away'), old.get('start')) ==
-                   (row['sport'], row['home'], row['away'], row['start'])):
+        _same = _same_event(old, row)
+        _old_dirs = {_leg_direction(_l) for _l in (old.get('legs') or []) if isinstance(_l, dict)}
+        _old_dir = next(iter(_old_dirs)) if len(_old_dirs) == 1 else _pdir(leg.get('semantics'), leg.get('outcome'))
+        _my_dir = next(iter(_my_dirs)) if len(_my_dirs) == 1 else 'unknown'
+        if old['canonical_market'] == row['canonical_market'] and _same:
+            other += amount
+        elif _same and ({_my_dir, _old_dir} != {'home', 'away', 'draw'} or 'unknown' in (_my_dir, _old_dir)):
+            # Ten istý zápas naprieč trhmi: konzervatívne započítať expozíciu aj pri
+            # neznámom/opačnom smere (opačný blokuje policy_check inde; unknown = overlap).
             other += amount
     return other
 
@@ -76,6 +83,24 @@ def risk(db, now, op, proof, data):
         selected.append(a)
     if failures:
         block('account', 'infeasible', failures)
+    from .bettracker_policy import policy_check, _minor_to_cents
+    # Bez ručných súm overíme sumy až po alokácii na každom variante.
+    _raw = data.get('stakes_minor')
+    _cents = [0] * len(ids)
+    if _raw is not None:
+        _cents = None
+        if isinstance(_raw, (list, tuple)) and len(_raw) == len(ids) and all(
+                isinstance(s, int) and not isinstance(s, bool) for s in _raw):
+            _cents = []
+            for _i, _aid in enumerate(ids):
+                _acc = by_id.get(_aid)
+                if _acc is None or _acc.get('currency') != 'EUR':
+                    _cents = None
+                    break
+                _cents.append(_minor_to_cents(_raw[_i], _acc.get('scale', 2)))
+    _blocks, _warnings = policy_check(db, row, now, stakes_cents=_cents, exclude_op=op)
+    if _blocks:
+        block('policy', 'infeasible', _blocks)
     other = _overlap(db, op, row)
     bp = min(a['rules']['op_bankroll_bp'] for a in selected)
     cap = min(data['budget_minor'], capital * bp // 10000 - other)
@@ -84,7 +109,7 @@ def risk(db, now, op, proof, data):
     rules = dict(accounts=ids, revisions=[a['rev'] for a in selected], budget_minor=data['budget_minor'],
                  bankroll_minor=capital, op_bankroll_bp=bp, overlap_minor=other, cap_minor=cap,
                  binding='budget' if cap == data['budget_minor'] else 'bankroll',
-                 limits=[a['limits'] for a in selected])
+                 limits=[a['limits'] for a in selected], policy_warnings=_warnings)
     return selected, rules, history(db, selected, row, now)
 
 
@@ -105,6 +130,16 @@ def _quote(tx, proof, selected, rules, stats):
         block('budget_minor', 'search_limit')
     if not result['variants']:
         block('allocation', 'infeasible', result['reasons'])
+    # Filter variantov podľa SKUTOČNÝCH stakes_minor (nie budget): napr. stake=25 EUR
+    # a leg_limit=15 EUR -> split 13/12 prejde, 20/5 blokuje len variant s 20.
+    from .bettracker_policy import filter_variants
+    _acc_cents = [(a.get('currency'), a.get('scale', 2)) for a in selected]
+    _allowed, _rejected, _pwarns = filter_variants(tx.db, proof['row'], tx.now,
+                                                   result['variants'], _acc_cents, exclude_op=tx.op)
+    if not _allowed:
+        block('policy', 'infeasible', _rejected or [dict(field='policy_no_variant')])
+    result = dict(result, variants=_allowed)
+    rules['policy_warnings'] = _pwarns
     fields = ('attempts', 'verdict_samples', 'p95_verdict_us', 'preparations', 'prepared',
               'prep_p95_us', 'price_changes', 'failure_rate', 'free_limit_minor')
     rules.update(threshold_bp=result['threshold_bp'],
@@ -122,7 +157,8 @@ def _quote(tx, proof, selected, rules, stats):
         tx.db.execute('INSERT INTO plans VALUES(?,?,?,?,?,?,?,?,?)', (tx.op, rev, tx.now, proof['deadline_us'],
                       consent, _json(rules), _json(variant), _json(scenarios), _json(sequence)))
     tx.db.execute("UPDATE operations SET state='allocated' WHERE id=?", (tx.op,))
-    detail = dict(first_rev=first, last_rev=rev, deadline_us=proof['deadline_us'], reasons=result['reasons'])
+    detail = dict(first_rev=first, last_rev=rev, deadline_us=proof['deadline_us'], reasons=result['reasons'],
+                  policy_warnings=rules['policy_warnings'])
     tx.event('quote', detail, op=tx.op)
     return detail
 
@@ -190,7 +226,7 @@ def _step(tx, op, plan, proof, fixed, data):
             conflict(t['hold_minor'] == t['planned_minor'] and t['result'] == 'none' and t['verdict_us'] is None)
             if t['deadline_us'] is not None and tx.now >= t['deadline_us']:
                 block('deadline_us', 'expired')
-    detail = dict(until_us=deadline)
+    detail = dict(until_us=deadline, policy_warnings=(proof.get('policy_warnings') or plan['rules'].get('policy_warnings') or []))
     if tx.action == 'prepare':
         t = tx.get('tickets', tx.ticket)
         conflict(t['submission'] == 'planned' and all(x['submission'] in ('prepared', 'planned') for x in ts))
@@ -264,6 +300,11 @@ def guided(tx, data, proof):
         t = op['tickets'][i]
         stakes[i], prices[i] = t['accepted_minor'], t['accepted_odds']
     selected, rules, stats = risk(tx.db, tx.now, tx.op, proof, dict(original, stakes_minor=stakes))
+    proof = dict(proof, policy_warnings=rules.get('policy_warnings') or [])
+    # Každý prospektívny krok (reserve/prepare/ready/intent/continuation) znovu presadí
+    # skutočné plan stakes po prípadnej accepted náhrade — nikdy pri zázname acceptu.
+    # risk() vyššie už bežal so stakes len ako explicitný zoznam; tu je to jediná
+    # peňažná kontrola pre všetky kroky vrátane reserve (ktorý _step neprechádza).
     conflict(original['revisions'] == rules['revisions'], 'stale_version')
     if original['threshold_bp'] < Decimal(str(proof['minimum'])) * 100:
         block('threshold')

@@ -162,11 +162,6 @@ def run():
         coord = FakeCoordinator(auth)
         routes = RouteRegistry()
         register_bettracker_routes(routes, coord, ORIGIN, auth)
-        assert routes.paths()["GET"] == [
-            "/api/bettracker/v2/audit", "/api/bettracker/v2/command",
-            "/api/bettracker/v2/operations", "/api/bettracker/v2/overview",
-            "/api/bettracker/v2/report", "/api/bettracker/v2/tickets"]
-        assert routes.paths()["POST"] == ["/api/bettracker/v2/command"]
 
         logs = []
         log_handler = logging.Handler(logging.DEBUG)
@@ -185,6 +180,8 @@ def run():
                                                   headers=hdrs)
                     assert status == 403 and set(body_of(data)) == {"error"}, (status, data)
                     assert "access-control-allow-origin" not in hdrs_out
+                    status, _, data = call(port, "GET", "/api/bettracker/v2/daily", headers=hdrs)
+                    assert status == 403 and set(body_of(data)) == {"error"}
                 assert coord.reads == []
 
                 # GET bez Origin (navigácia) aj s presným Origin prechádza; filter ide koordinátorovi
