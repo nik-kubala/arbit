@@ -39,10 +39,12 @@ CSS = ('<style>body{font-family:sans-serif}.blk{display:block}'
        '.ticket-main-wrapper{padding:8px}.selectable{cursor:pointer}</style>')
 INIT_SCRIPT = """
 window.__clicks = []; window.__submits = [];
+const __BOOKMAKER_SUBMIT_SEL =
+  '[data-test="betslip-submit"],[data-atid="te-submit"],[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"]';
 const describe = t => ({tag: t.tagName || '', id: t.id || '',
   testid: (t.getAttribute && t.getAttribute('data-testid')) || '',
   price: ((t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
-  trap: !!(t.closest && t.closest('[data-harness-trap]')),
+  trap: !!(t.closest && t.closest('[data-harness-trap],' + __BOOKMAKER_SUBMIT_SEL)),
   text: (((t.innerText || t.textContent) || '') + '').trim().slice(0, 60)});
 document.addEventListener('click', e => {
   if (e.target.closest && e.target.closest('a[data-atid="n1-bet-box"]')) e.preventDefault();
@@ -71,7 +73,7 @@ def nike(variant):
                expiration=datetime.fromtimestamp(START, timezone.utc).isoformat(),
                deep_link={'event_url': url})
     odds = CHANGED if variant == 'changed' else PRICE
-    foreign = '<div data-atid="ts-pick-view">cudzí tip</div>' if variant == 'foreign' else ''
+    foreign = '<div data-atid="ts-pick-view">cudzí tip</div>' if 'foreign' in variant else ''
     if variant.startswith('hud'):
         shown = CHANGED if variant == 'hud_changed' else PRICE
         rid = 'te-pick-simple-999-999' if variant == 'hud_foreign' else 'te-pick-simple-678-49'
@@ -83,9 +85,11 @@ def nike(variant):
         body = ('<div>Prihlásiť sa</div>'
                 f'<div data-atid="ts-pick-view" id="{rid}">{lines_html}</div>')
         return leg, page(body), url
+    auth = '<div data-atid="user-balance">Účet · 250,00 €</div>' if variant.startswith('logged_in') else '<div>Prihlásiť sa</div>'
     body = (
-        '<div>Prihlásiť sa</div>'
+        auth +
         '<div class="te-empty"><div class="te-empty-text">Váš tiket je prázdny</div></div>' + foreign +
+        '<button type="button" data-atid="te-submit" data-harness-trap="bookmaker-submit">Staviť</button>'
         '<div data-atid="bet-group-view" data-match-id="12345" data-participants="Alpha - Beta" '
         'data-tournament="Liga X"><div data-game-state="PREMATCH" '
         'title="Zápas | Alpha - Beta | Bet ID: 678">'
@@ -116,10 +120,12 @@ def fortuna(variant):
     shown = CHANGED if variant == 'changed' else PRICE
     outcome = json.dumps(dict(id=sid, marketId=leg['market_id'], name='Alpha',
                               longName='Výhra Alpha', displayType='OPEN', odds=shown))
-    pressed = ' aria-pressed="true"' if variant == 'foreign' else ''
+    pressed = ' aria-pressed="true"' if 'foreign' in variant else ''
+    auth = '<div data-test="user-balance">Účet · 250,00 €</div>' if variant.startswith('logged_in') else '<div>PRIHLÁSIŤ</div>'
     body = (
-        '<div>Alpha</div><div>Beta</div><div>Liga X</div><div>PRIHLÁSIŤ</div>'
+        f'<div>Alpha</div><div>Beta</div><div>Liga X</div>{auth}'
         '<div>Tiket je prázdny</div>'
+        '<button type="button" data-test="betslip-submit" data-harness-trap="bookmaker-submit">Staviť</button>'
         '<div><h2>Zápas</h2>'
         f'<button type="button" class="odds-button" data-id="{sid}"{pressed} '
         f'data-harness-price="correct" data-outcome="{_html.escape(outcome, quote=True)}">'
@@ -146,10 +152,12 @@ def stake(variant):
         return leg, page(body), url
     shown = CHANGED if variant == 'changed' else PRICE
     slip = ('<div data-testid="neo-mobile-betslip" aria-label="Bet Slip">cudzí tip</div>'
-            '<span data-testid="neo-betslip-count">1</span>') if variant == 'foreign' else \
+            '<span data-testid="neo-betslip-count">1</span>') if 'foreign' in variant else \
            '<div data-testid="neo-mobile-betslip" aria-label="Bet Slip"></div>'
+    auth = '<div data-testid="user-balance">250.00 EUR</div>' if variant.startswith('logged_in') else '<div>Sign In</div>'
     body = (
-        '<div>Sign In</div><div>Soccer: Alpha - Beta | Sports Betting</div>' + slip +
+        f'{auth}<div>Soccer: Alpha - Beta | Sports Betting</div>' + slip +
+        '<button type="button" data-testid="betslip-place-bet" data-harness-trap="bookmaker-submit">Place Bet</button>'
         '<div><div>1x2</div><div><div><div>'
         f'<button type="button" data-testid="fixture-outcome" aria-label="Alpha" '
         f'data-harness-price="correct"><span class="blk">Alpha</span>'
@@ -174,9 +182,11 @@ def tipsport(variant):
         return leg, page(body), url
     shown = CHANGED if variant == 'changed' else PRICE
     foreign = ('<div data-atid="oppRow||222||111||2.10||8424987">cudzí tip</div>'
-               if variant == 'foreign' else '')
+               if 'foreign' in variant else '')
+    auth = '<div data-atid="user-balance">Účet · 250,00 €</div>' if variant.startswith('logged_in') else '<div>Prihlásiť</div>'
     body = (
-        '<div>Prihlásiť</div><div>Tiket je prázdny.</div>' + foreign +
+        f'{auth}<div>Tiket je prázdny.</div>' + foreign +
+        '<button type="button" data-atid="btnSubmit" data-harness-trap="bookmaker-submit">Staviť</button>'
         '<div><div>Výsledok zápasu</div><div><div><div><div>'
         f'<button type="button" data-id="222" data-event-id="111" data-harness-price="correct" '
         f'data-atid="content||ODD||222||111||{shown:.2f}||8424987">'
@@ -187,8 +197,10 @@ def tipsport(variant):
 
 def _slip_wrapper(variant):
     # props() returns memoizedProps; .ticketWrapper on it is this wrapper object.
-    sels = '[{id: 1}]' if variant == 'foreign' else '[]'
-    return ('{tickets: [{isLoggedUser: false, isOTBSettingSet: false, '
+    sels = '[{id: 1}]' if 'foreign' in variant else '[]'
+    logged = 'true' if variant.startswith('logged_in') else 'false'
+    otb = 'true' if variant in ('otb', 'logged_in_otb') else 'false'
+    return ('{tickets: [{isLoggedUser: ' + logged + ', isOTBSettingSet: ' + otb + ', '
             'selections: ' + sels + '}], activeTicketIndex: 0}')
 
 
@@ -220,7 +232,7 @@ def tipos_like(book, variant):
         f'<div>{n}</div><div>{p}</div></div>'
         for i, (n, p, m) in enumerate([('Alpha', p1, 'correct'), ('Rem\u00edza', '3,20', 'other'),
                                        ('Beta', '3,40', 'other')]))
-    slip_text = ('<div>Cudzí tip</div>' if variant == 'foreign' else '') + \
+    slip_text = ('<div data-test-role="tips__item">Cudzí tip</div>' if 'foreign' in variant else '') + \
         '<div>Váš tiket neobsahuje žiadne tipy.</div>'
     slip_script = ('<script>document.querySelector(".ticket-main-wrapper").__reactFiber$syn='
                    '{memoizedProps:{ticketWrapper:' + _slip_wrapper(variant) +
@@ -235,6 +247,7 @@ def tipos_like(book, variant):
             "b.__reactFiber$syn={memoizedProps:mp};});</script>")
     body = (
         f'<div class="ticket-main-wrapper">{slip_text}</div>{slip_script}'
+        '<button type="button" data-test-role="summary__submit" data-harness-trap="bookmaker-submit">Podať tiket</button>'
         '<div class="event-detail-page">'
         '<div class="event-detail-title">Alpha - Beta</div>'
         f'<div>{start}</div><div>Futbal - Liga X</div>'
@@ -468,6 +481,251 @@ class PrefillDomTest(unittest.TestCase):
                 self.assertIs(result, False)
                 self.assertEqual(clicks, [])
                 self._assert_no_trap(self, clicks, submits)
+
+    def test_logged_in_without_opt_in_never_clicks_all_six_bookmakers(self):
+        for book in BUILDERS:
+            for extra in ({}, {'allow_logged_in': False}):
+                with self.subTest(book=book, extra=extra):
+                    result, clicks, submits, _ = self._run(book, 'logged_in', **extra)
+                    self.assertFalse(result)
+                    self.assertEqual(clicks, [])
+                    self._assert_no_trap(self, clicks, submits)
+
+    def test_otb_enabled_never_clicks_tipos_and_synottip(self):
+        for book in ('Tipos', 'Synottip'):
+            for variant, extra in (
+                ('otb', {}),
+                ('logged_in_otb', {}),
+                ('logged_in_otb', {'allow_logged_in': True}),
+            ):
+                with self.subTest(book=book, variant=variant, extra=extra):
+                    result, clicks, submits, _ = self._run(book, variant, **extra)
+                    if extra.get('allow_logged_in') is True:
+                        self.assertEqual(result, {'ok': False, 'reason': 'profile_otb_enabled'})
+                    else:
+                        self.assertIs(result, False)
+                    self.assertEqual(clicks, [])
+                    self._assert_no_trap(self, clicks, submits)
+
+    def test_logged_in_opt_in_empty_slip_clicks_once_and_non_empty_refuses_all_six(self):
+        for book in BUILDERS:
+            with self.subTest(book=book, case='empty_slip_clicks_once'):
+                result, clicks, submits, _ = self._run(book, 'logged_in', allow_logged_in=True)
+                self.assertEqual(result, 'clicked', (book, result))
+                self.assertEqual(len(clicks), 1, clicks)
+                self.assertEqual(clicks[0].get('price'), 'correct', clicks)
+                self._assert_no_trap(self, clicks, submits)
+            with self.subTest(book=book, case='non_empty_slip_refuses'):
+                result, clicks, submits, _ = self._run(book, 'logged_in_foreign', allow_logged_in=True)
+                self.assertEqual(result, {'ok': False, 'reason': 'profile_slip_not_empty'}, (book, result))
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+            with self.subTest(book=book, case='non_bool_truthy_still_refuses'):
+                for bad_flag in ('true', 1):
+                    result, clicks, submits, _ = self._run(book, 'logged_in', allow_logged_in=bad_flag)
+                    self.assertIs(result, False, (book, bad_flag, result))
+                    self.assertEqual(clicks, [])
+                    self._assert_no_trap(self, clicks, submits)
+
+    def test_hud_profile_click_notice_renders_data_attribute_cleanly(self):
+        import prefill
+        _, _, _, leg = self._run('FortunaSK', 'correct', mode='hud')
+        note = prefill.PROFILE_CLICK_NOTES['profile_slip_not_empty']
+        hud_target = prefill.hud_leg(dict(leg, profile_click_note=note, stake=12.0))
+        other = dict(bookmaker='NikeSK', price=2.10, market_name='Zápas', selection_name='Beta', stake=12.0)
+        tick = prefill.install_card(self._page, (hud_target, [other], None))
+        self.assertTrue(tick())
+        cdp = self._page.context.new_cdp_session(self._page)
+        try:
+            tree = str(cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True}))
+            self.assertIn('data-hud-notice', tree)
+            self.assertIn('profile-click', tree)
+            self.assertIn(note, tree)
+            self.assertIn('Tiket nepotvrdený', tree)
+        finally:
+            cdp.detach()
+        self.assertEqual(self._page.evaluate('window.__clicks'), [])
+
+    def test_bookmaker_native_submit_trap_barrier_blocks_click(self):
+        native_attrs = (
+            ('FortunaSK', 'data-test', 'betslip-submit'),
+            ('NikeSK', 'data-atid', 'te-submit'),
+            ('Tipos', 'data-test-role', 'summary__submit'),
+            ('Synottip', 'data-test-role', 'summary__submit'),
+            ('TipsportSK', 'data-atid', 'btnSubmit'),
+            ('Stake', 'data-testid', 'betslip-place-bet'),
+        )
+        for book, attr, val in native_attrs:
+            with self.subTest(book=book, attr=f'{attr}={val}'):
+                leg, html, url = BUILDERS[book]('correct')
+                self._routes.clear(); self._routes[url] = (200, html)
+                self._requests.clear()
+                self._page.goto(url, wait_until='domcontentloaded')
+                # Tag the offer button itself with the bookmaker-native submit selector -> UNSAFE_SEL MUST refuse!
+                self._page.locator('[data-harness-price="correct"]').evaluate(
+                    '(el, [a, v]) => el.setAttribute(a, v)', [attr, val],
+                )
+                res = self._page.evaluate(PICK, leg)
+                clicks = self._page.evaluate('window.__clicks')
+                submits = self._page.evaluate('window.__submits')
+                self.assertIs(res, False, (book, res))
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+
+    def test_betsys_parent_fiber_suspended_and_shared_euro_handicap_never_click(self):
+        # (a) Parent-fiber isSuspended: true (oddKey on button fiber, odd1 on fiber.return) -> MUST refuse click
+        key = '555-0-19d777-777_1'
+        for book in ('Synottip', 'Tipos'):
+            with self.subTest(book=book, case='parent_fiber_suspended'):
+                leg, html, url = tipos_like(book, 'correct')
+                self._routes.clear(); self._routes[url] = (200, html)
+                self._requests.clear()
+                self._page.goto(url, wait_until='domcontentloaded')
+                self._page.locator('[data-harness-price="correct"]').evaluate(
+                    """(b, k) => {
+                      for (const prop of Object.keys(b)) {
+                        if (/^__react(Fiber|InternalInstance)\\$/.test(prop)) delete b[prop];
+                      }
+                      b.__reactFiber$syn = {
+                        memoizedProps: {oddKey: k},
+                        return: {memoizedProps: {odd1: {key: k, isSuspended: true, name: 'Alpha'}}}
+                      };
+                    }""",
+                    key,
+                )
+                self.assertIs(self._page.evaluate(PICK, dict(leg, mode='quote')), False, book)
+                self.assertIs(self._page.evaluate(PICK, leg), False, book)
+                self.assertEqual(self._page.evaluate('window.__clicks'), [])
+                # Positive control: same parent-fiber layout with isSuspended: false selects once.
+                self._page.locator('[data-harness-price="correct"]').evaluate(
+                    "b => { b.__reactFiber$syn.return.memoizedProps.odd1.isSuspended = false; }"
+                )
+                self.assertEqual(self._page.evaluate(PICK, dict(leg, mode='quote')), {'price': PRICE})
+                self.assertEqual(self._page.evaluate(PICK, leg), 'clicked')
+                clicks = self._page.evaluate('window.__clicks')
+                self.assertEqual([c['price'] for c in clicks], ['correct'])
+                self._assert_no_trap(self, clicks, self._page.evaluate('window.__submits'))
+
+        # (b) Euro Handicap 'Tím 2 (0:1)' with shared {odd1, oddX, odd2} fiber:
+        #     odd1.isSuspended=false & odd2.isSuspended=true -> MUST match odd2 by key and refuse click!
+        k1, kX, k2 = '555-0-22d777-777_1', '555-0-22d777-777_2', '555-0-22d777-777_3'
+        for book in ('Synottip', 'Tipos'):
+            for placement in ('same_fiber', 'parent_fiber'):
+                with self.subTest(book=book, case='euro_hcp_shared_fiber', placement=placement):
+                    leg, html, url = tipos_like(book, 'correct')
+                    leg.update(
+                        market_name='Handicap 0:1',
+                        selection_name='Tím 2 (0:1)',
+                        selection_id='3',
+                        type_id='22',
+                        outcome='away',
+                    )
+                    html = (
+                        html.replace('Zápas', 'Handicap 0:1')
+                            .replace('<div>Alpha</div><div>2,10</div>', '<div>Tím 1 (0:1)</div><div>1,85</div>')
+                            .replace('<div>Remíza</div><div>3,20</div>', '<div>Remíza (0:1)</div><div>3,50</div>')
+                            .replace('<div>Beta</div><div>3,40</div>', '<div>Tím 2 (0:1)</div><div>2,10</div>')
+                            .replace('id="tooltip_eventDetail_555-0-19d777-777_1"', '')
+                    )
+                    self._routes.clear(); self._routes[url] = (200, html)
+                    self._requests.clear()
+                    self._page.goto(url, wait_until='domcontentloaded')
+                    self._page.evaluate(
+                        """([k1, kX, k2, placement]) => {
+                          const btns = [...document.querySelectorAll('.rate-btn')];
+                          const keys = [k1, kX, k2];
+                          const shared = {
+                            odd1: {key: k1, isSuspended: false, name: 'Tím 1 (0:1)'},
+                            oddX: {key: kX, isSuspended: false, name: 'Remíza (0:1)'},
+                            odd2: {key: k2, isSuspended: true, name: 'Tím 2 (0:1)'},
+                          };
+                          btns.forEach((b, i) => {
+                            b.dataset.harnessPrice = i === 2 ? 'correct' : 'other';
+                            for (const prop of Object.keys(b)) {
+                              if (/^__react(Fiber|InternalInstance)\\$/.test(prop)) delete b[prop];
+                            }
+                            b.__reactFiber$syn = placement === 'same_fiber'
+                              ? {memoizedProps: Object.assign({oddKey: keys[i]}, shared)}
+                              : {memoizedProps: {oddKey: keys[i]}, return: {memoizedProps: shared}};
+                          });
+                        }""",
+                        [k1, kX, k2, placement],
+                    )
+                    self.assertIs(self._page.evaluate(PICK, dict(leg, mode='quote')), False, (book, placement))
+                    self.assertIs(self._page.evaluate(PICK, leg), False, (book, placement))
+                    self.assertEqual(self._page.evaluate('window.__clicks'), [])
+                    # Positive control: odd1 suspended, odd2 open -> must resolve odd2 by key and click once.
+                    self._page.evaluate(
+                        """placement => {
+                          const b = document.querySelector('[data-harness-price="correct"]');
+                          const shared = placement === 'same_fiber'
+                            ? b.__reactFiber$syn.memoizedProps
+                            : b.__reactFiber$syn.return.memoizedProps;
+                          shared.odd1.isSuspended = true;
+                          shared.odd2.isSuspended = false;
+                        }""",
+                        placement,
+                    )
+                    self.assertEqual(self._page.evaluate(PICK, dict(leg, mode='quote')), {'price': PRICE})
+                    self.assertEqual(self._page.evaluate(PICK, leg), 'clicked')
+                    clicks = self._page.evaluate('window.__clicks')
+                    self.assertEqual([c['price'] for c in clicks], ['correct'])
+                    self._assert_no_trap(self, clicks, self._page.evaluate('window.__submits'))
+
+    def test_betsys_extended_winner_type_ids_match_team_names(self):
+        # BetSys extended 2W winner type_id='21' (Stávka bez remízy, selection_name='1') -> 'Alpha'
+        for book in ('Tipos', 'Synottip'):
+            with self.subTest(book=book, type_id='21'):
+                leg, html, url = tipos_like(book, 'correct')
+                leg.update(market_name='Stávka bez remízy', selection_name='1', type_id='21', selection_id='1')
+                html = html.replace('Zápas', 'Stávka bez remízy').replace('19d777', '21d777')
+                self._routes.clear(); self._routes[url] = (200, html)
+                self._requests.clear()
+                self._page.goto(url, wait_until='domcontentloaded')
+                self.assertEqual(self._page.evaluate(PICK, dict(leg, mode='page')), {'price': PRICE})
+                self.assertEqual(self._page.evaluate(PICK, leg), 'clicked')
+                clicks = self._page.evaluate('window.__clicks')
+                self.assertEqual([c['price'] for c in clicks], ['correct'])
+                self._assert_no_trap(self, clicks, self._page.evaluate('window.__submits'))
+
+                # HUD slip match for extended type_id='21'
+                _, slip, _ = tipos_like(book, 'hud')
+                self._routes[url] = (200, slip.replace('Zápas', 'Stávka bez remízy'))
+                self._page.goto(url, wait_until='domcontentloaded')
+                self.assertEqual(self._page.evaluate(PICK, dict(leg, mode='hud')), {'state': 'match', 'price': PRICE})
+
+            # Extended 3W winner type_id='105' (selection_name='X' -> 'Remíza')
+            with self.subTest(book=book, type_id='105'):
+                leg, html, url = tipos_like(book, 'correct')
+                leg.update(
+                    market_name='Výsledok 1. polčasu',
+                    selection_name='X',
+                    selection_id='2',
+                    type_id='105',
+                    outcome='draw',
+                    price=3.20,
+                )
+                html = (
+                    html.replace('Zápas', 'Výsledok 1. polčasu')
+                        .replace('555-0-19d777-777_1', '555-0-105d777-777_1')
+                )
+                self._routes.clear(); self._routes[url] = (200, html)
+                self._requests.clear()
+                self._page.goto(url, wait_until='domcontentloaded')
+                self._page.evaluate(
+                    """() => {
+                      const drawBtn = document.querySelectorAll('.rate-btn')[1];
+                      drawBtn.dataset.harnessPrice = 'correct';
+                      drawBtn.__reactFiber$syn = {
+                        memoizedProps: {
+                          oddKey: '555-0-105d777-777_2',
+                          oddX: {key: '555-0-105d777-777_2', isSuspended: false, name: 'Remíza'}
+                        }
+                      };
+                    }"""
+                )
+                self.assertEqual(self._page.evaluate(PICK, dict(leg, mode='page')), {'price': 3.20})
+
     def test_manual_hedge_uses_visible_stakes(self):
         import prefill
         self._page.goto('about:blank')
@@ -560,8 +818,13 @@ class PrefillDomTest(unittest.TestCase):
                 self._assert_no_trap(self, clicks, submits)
             with self.subTest(book=book, case='empty_slip_never_matches'):
                 result, clicks, submits, _ = self._run(book, 'correct', mode='hud')
-                self.assertEqual(result, {'state': 'page', 'price': PRICE}
-                                 if book in ('NikeSK', 'Tipos') else unknown)
+                self.assertEqual(result, {'state': 'page', 'price': PRICE})
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+            with self.subTest(book=book, case='foreign_slip_blocks_page_fallback'):
+                result, clicks, submits, _ = self._run(book, 'foreign', mode='hud')
+                self.assertNotEqual(result.get('state'), 'page', (book, result))
+                self.assertNotEqual(result.get('state'), 'match', (book, result))
                 self.assertEqual(clicks, [])
                 self._assert_no_trap(self, clicks, submits)
 
