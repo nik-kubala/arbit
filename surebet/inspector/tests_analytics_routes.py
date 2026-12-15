@@ -212,12 +212,13 @@ class AnalyticsRoutesTest(unittest.TestCase):
                     operator_origin="http://127.0.0.1:18799",
                     bettracker_enabled=True,
                 ) as srv:
+                    self.assertGreaterEqual(srv.request_queue_size, 128)
                     t = threading.Thread(target=srv.serve_forever, daemon=True)
                     t.start()
                     try:
                         hdr = {"Host": "127.0.0.1:18799"}
 
-                        # 1. Scorecard (locked BetTracker by default)
+                        # 1. Scorecard (locked BetTracker by default) + cached repeat hit (strictly RO)
                         code, sc = _http(srv.server_address, "GET", "/api/analytics/scorecard?low_sample_n=20", headers=hdr)
                         self.assertEqual(code, 200)
                         self.assertTrue(sc["available"])
@@ -226,6 +227,10 @@ class AnalyticsRoutesTest(unittest.TestCase):
                         self.assertTrue(sc["summary"]["low_sample_warning"])
                         self.assertTrue(len(sc["bookmakers"]) >= 2)
                         self.assertTrue(all(b["realized"] is None for b in sc["bookmakers"]))
+                        code_c, sc_c = _http(srv.server_address, "GET", "/api/analytics/scorecard?low_sample_n=20", headers=hdr)
+                        self.assertEqual(code_c, 200)
+                        self.assertEqual(sc_c, sc)
+                        self.assertGreaterEqual(srv._scorecard_cache.hits, 1)
 
                         # 2. Unclassified Market Prioritizer ("Collect all, classify few")
                         code, mp = _http(srv.server_address, "GET", "/api/analytics/market-prioritizer?limit=20&low_sample_n=10", headers=hdr)

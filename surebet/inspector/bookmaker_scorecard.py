@@ -21,19 +21,26 @@ Read-only guarantees:
 """
 from __future__ import annotations
 
+import copy
+import functools
 import json
 import math
 import os
 import sqlite3
+import threading
+import time
 import unicodedata
 import urllib.parse
-from collections import defaultdict
+import zlib
+from collections import OrderedDict, defaultdict
 from typing import Any
 
 from .. import markets as markets_mod
 from .arb_history import PRICE_MOVED_CAUSE, _read_cause, _safe_decode
 
 DEFAULT_LOW_SAMPLE_THRESHOLD = 20
+DEFAULT_CACHE_TTL_SEC = 60.0
+DEFAULT_CACHE_MAX_ENTRIES = 32
 
 SCOPE_LABEL = "prematch production (lane A+scanner, nie B/LIVE)"
 
@@ -125,15 +132,21 @@ def _sorted_counts(counts: dict[str, int]) -> dict[str, int]:
     return {k: v for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if v > 0}
 
 
-def canonical_book_key(name: Any) -> str:
-    """Normalize display/alias bookmaker names to canonical lowercase key for joins."""
-    if not isinstance(name, str):
-        return ""
+@functools.lru_cache(maxsize=256)
+def _canonical_book_key_str(name: str) -> str:
     folded = unicodedata.normalize("NFKD", name)
     letters = "".join(c for c in folded.lower() if "a" <= c <= "z")
     return _BOOK_ALIASES.get(letters, letters)
 
 
+def canonical_book_key(name: Any) -> str:
+    """Normalize display/alias bookmaker names to canonical lowercase key for joins."""
+    if not isinstance(name, str):
+        return ""
+    return _canonical_book_key_str(name)
+
+
+@functools.lru_cache(maxsize=2048)
 def _single_market_family(key: str) -> str:
     k = key.strip()
     if not k:
@@ -150,20 +163,25 @@ def _single_market_family(key: str) -> str:
     return mk.family or "unknown"
 
 
-def extract_market_family(raw_market: Any) -> str:
-    """Map a canonical market key (e.g. `rt_totals_5.5`, `1h_h2h`) to its market family."""
-    if not isinstance(raw_market, str):
+@functools.lru_cache(maxsize=2048)
+def _extract_market_family_str(key: str) -> str:
+    k = key.strip()
+    if not k:
         return "unknown"
-    key = raw_market.strip()
-    if not key:
-        return "unknown"
-    if "~" in key:
-        parts = [p.rpartition("=")[0] or p for p in key.split("~") if p.strip()]
+    if "~" in k:
+        parts = [p.rpartition("=")[0] or p for p in k.split("~") if p.strip()]
         fams = {_single_market_family(p) for p in parts}
         if len(fams) == 1:
             return next(iter(fams))
         return "cross" if fams else "unknown"
-    return _single_market_family(key)
+    return _single_market_family(k)
+
+
+def extract_market_family(raw_market: Any) -> str:
+    """Map a canonical market key (e.g. `rt_totals_5.5`, `1h_h2h`) to its market family."""
+    if not isinstance(raw_market, str):
+        return "unknown"
+    return _extract_market_family_str(raw_market)
 
 
 def _market_from_group_key(group_key_val: Any) -> str | None:
@@ -211,6 +229,30 @@ def _parse_books(raw_books: Any) -> list[str]:
     return out
 
 
+def _extract_reval_from_blob(blob: Any) -> dict[str, Any] | None:
+    """Decode only the `revalidation` dict from a transition snapshot blob."""
+    if not blob:
+        return None
+    try:
+        raw = zlib.decompress(blob) if isinstance(blob, bytes) else blob
+        if isinstance(raw, bytes):
+            if b"revalidation" not in raw and b"\\u" not in raw:
+                return None
+            rec = json.loads(raw)
+        elif isinstance(raw, str):
+            if "revalidation" not in raw and "\\u" not in raw:
+                return None
+            rec = json.loads(raw)
+        else:
+            return None
+    except Exception:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    rv = rec.get("revalidation")
+    return rv if isinstance(rv, dict) else None
+
+
 def _open_readonly_sqlite(path: str | os.PathLike | None) -> sqlite3.Connection | None:
     """Open an existing SQLite file strictly read-only without creating WAL/SHM sidecars."""
     if not path:
@@ -231,6 +273,7 @@ def _open_readonly_sqlite(path: str | os.PathLike | None) -> sqlite3.Connection 
         return None
     try:
         con.execute("PRAGMA query_only = ON")
+        con.execute("PRAGMA busy_timeout = 5000")
         return con
     except sqlite3.Error:
         con.close()
@@ -1023,53 +1066,142 @@ def scorecard(
         has_live = "live" in ep_cols
         base_where = _BASE_SQL + (_PREMATCH_SQL if has_live else "")
 
-        def _one(sql: str) -> int:
-            row = con.execute(sql).fetchone()
-            return int(row[0] or 0) if row else 0
-
+        shadow_b = 0
+        live_cnt = 0
+        other_lane = 0
+        if has_live:
+            for ln, lv, cnt in con.execute(
+                "SELECT lane, live, COUNT(*) FROM episodes GROUP BY lane, live"
+            ):
+                if ln is None:
+                    continue
+                c = int(cnt or 0)
+                if ln == "B":
+                    shadow_b += c
+                elif ln == "A" or ln == "scanner":
+                    if lv == 1:
+                        live_cnt += c
+                else:
+                    other_lane += c
+        else:
+            for ln, cnt in con.execute(
+                "SELECT lane, COUNT(*) FROM episodes GROUP BY lane"
+            ):
+                if ln is None:
+                    continue
+                c = int(cnt or 0)
+                if ln == "B":
+                    shadow_b += c
+                elif ln != "A" and ln != "scanner":
+                    other_lane += c
         excluded = {
-            "shadow_B": _one("SELECT COUNT(*) FROM episodes WHERE lane = 'B'"),
-            "live": _one(f"SELECT COUNT(*) FROM episodes WHERE live = 1 AND {_BASE_SQL}")
-            if has_live else 0,
-            "other_lane": _one(f"SELECT COUNT(*) FROM episodes WHERE NOT {_BASE_SQL} AND lane != 'B'"),
+            "shadow_B": shadow_b,
+            "live": live_cnt,
+            "other_lane": other_lane,
         }
 
         def _opt(col: str) -> str:
             return col if col in ep_cols else f"NULL AS {col}"
 
+        # Fetch lightweight episode metadata only (omit 4 BLOB columns and SQLite
+        # ORDER BY temp B-tree; rare fallback blobs are batch-loaded below).
         ep_rows = con.execute(
             f"SELECT id, {_opt('group_key')}, {_opt('key')}, since, last, "
             f"{_opt('ended')}, {_opt('invalid_at')}, state, books, "
             f"{_opt('end_kind')}, {_opt('end_cause')}, {_opt('reason')}, "
-            f"{_opt('publication_verified')}, {_opt('first_summary')}, "
-            f"{_opt('latest_summary')}, {_opt('first_data')}, {_opt('latest_data')} "
-            f"FROM episodes WHERE {base_where} ORDER BY id"
+            f"{_opt('publication_verified')} "
+            f"FROM episodes WHERE {base_where}"
         ).fetchall()
+        if len(ep_rows) > 1:
+            ep_rows.sort(key=lambda r: (r[0] is not None, r[0] if r[0] is not None else 0))
 
         has_transitions = False
         tr_rows_by_ep: dict[int, list[tuple[Any, ...]]] = defaultdict(list)
+        tr_blobs: dict[int, Any] = {}
         if "transitions" in tables:
             tr_cols = {r[1] for r in con.execute("PRAGMA table_info(transitions)")}
             if {"episode_id", "at", "reval_status"}.issubset(tr_cols):
                 has_transitions = True
                 tr_where = base_where.replace("lane", "e.lane").replace("live", "e.live")
+                t_id_expr = "t.id" if "id" in tr_cols else "t.rowid"
                 t_reval_at = "t.reval_at" if "reval_at" in tr_cols else "NULL"
-                t_pub = "t.publication_verified" if "publication_verified" in tr_cols else "NULL"
-                t_kind = "t.kind" if "kind" in tr_cols else "NULL"
-                t_data = (
-                    "CASE WHEN (t.reval_status IS NOT NULL "
-                    "AND t.reval_status NOT IN ('', 'detected', 'refreshing')) "
-                    "OR t.kind = 'revalidated' THEN t.data ELSE NULL END"
-                    if "data" in tr_cols and "kind" in tr_cols
-                    else ("t.data" if "data" in tr_cols else "NULL")
+                has_t_pub = "publication_verified" in tr_cols
+                t_pub = "t.publication_verified" if has_t_pub else "NULL"
+                has_t_data = "data" in tr_cols
+                tr_filter = (
+                    "(t.publication_verified = 1 OR "
+                    "(t.reval_status IS NOT NULL AND t.reval_status NOT IN ('', 'detected')))"
+                    if has_t_pub
+                    else "(t.reval_status IS NOT NULL AND t.reval_status NOT IN ('', 'detected'))"
                 )
+                # Pass 1: covering-index scan over transitions metadata (zero BLOB reads,
+                # zero SQLite ORDER BY temp B-tree; per-episode lists are tiny and sorted in RAM).
                 for row in con.execute(
-                    f"SELECT t.episode_id, t.at, {t_kind}, t.reval_status, {t_reval_at}, "
-                    f"{t_pub}, {t_data} "
+                    f"SELECT {t_id_expr}, t.episode_id, t.at, t.reval_status, {t_reval_at}, {t_pub} "
                     f"FROM transitions t JOIN episodes e ON e.id = t.episode_id "
-                    f"WHERE {tr_where} ORDER BY t.episode_id, t.at, t.id"
+                    f"WHERE {tr_where} AND {tr_filter}"
                 ).fetchall():
-                    tr_rows_by_ep[int(row[0])].append(row)
+                    t_id, t_ep, t_at, t_rstatus, t_rat, t_pv = row
+                    tr_rows_by_ep[int(t_ep)].append((t_at, int(t_id), t_rstatus, t_rat, t_pv))
+
+                # Deduplicate per episode first so Pass 2 fetches `t.data` BLOBs ONLY for
+                # the first transition of each unique (reval_at, rstatus) event.
+                needed_tr_ids: list[int] = []
+                for rows in tr_rows_by_ep.values():
+                    if len(rows) > 1:
+                        rows.sort(key=lambda r: (r[0] is not None, r[0] if r[0] is not None else 0.0, r[1]))
+                    if has_t_data:
+                        seen_keys: set[tuple[Any, str]] = set()
+                        for (_t_at, t_id, t_rstatus, t_rat, _t_pv) in rows:
+                            rstatus = str(t_rstatus or "").strip().lower()
+                            if rstatus in _INACTIVE_REVAL_STATUSES:
+                                continue
+                            dedup_key = (_finite_num(t_rat), rstatus)
+                            if dedup_key in seen_keys:
+                                continue
+                            seen_keys.add(dedup_key)
+                            needed_tr_ids.append(t_id)
+
+                # Pass 2: batched PK lookup of deduplicated transition BLOBs only.
+                if has_t_data and needed_tr_ids:
+                    for off in range(0, len(needed_tr_ids), 500):
+                        chunk = needed_tr_ids[off:off + 500]
+                        ph = ",".join("?" * len(chunk))
+                        for tid_b, blob_b in con.execute(
+                            f"SELECT {t_id_expr}, t.data FROM transitions t WHERE {t_id_expr} IN ({ph})",
+                            chunk,
+                        ):
+                            tr_blobs[int(tid_b)] = blob_b
+
+        # Deferred episode BLOB fetch: only for episodes whose market cannot be
+        # parsed from `group_key`, or when `transitions` table is absent.
+        gk_market_cache: dict[Any, str | None] = {}
+        ep_blobs: dict[int, tuple[Any, Any, Any, Any]] = {}
+        has_any_ep_blob = any(
+            c in ep_cols for c in ("first_summary", "latest_summary", "first_data", "latest_data")
+        )
+        if has_any_ep_blob and ep_rows:
+            blob_ep_ids: list[int] = []
+            if not has_transitions:
+                blob_ep_ids = [int(r[0]) for r in ep_rows]
+            else:
+                for r in ep_rows:
+                    raw_gk = r[1]
+                    if raw_gk not in gk_market_cache:
+                        gk_market_cache[raw_gk] = _market_from_group_key(raw_gk)
+                    if not gk_market_cache[raw_gk]:
+                        blob_ep_ids.append(int(r[0]))
+            if blob_ep_ids:
+                for off in range(0, len(blob_ep_ids), 500):
+                    chunk = blob_ep_ids[off:off + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for brow in con.execute(
+                        f"SELECT id, {_opt('first_summary')}, {_opt('latest_summary')}, "
+                        f"{_opt('first_data')}, {_opt('latest_data')} "
+                        f"FROM episodes WHERE id IN ({ph})",
+                        chunk,
+                    ):
+                        ep_blobs[int(brow[0])] = (brow[1], brow[2], brow[3], brow[4])
 
         con.execute("ROLLBACK")
     except sqlite3.Error:
@@ -1086,19 +1218,30 @@ def scorecard(
     verified_groups: set[str] = set()
     book_buckets: dict[str, _Bucket] = defaultdict(_Bucket)
     family_buckets: dict[tuple[str, str], _Bucket] = defaultdict(_Bucket)
+    books_cache: dict[Any, list[str]] = {}
 
     for (
         eid, raw_gk, raw_key, since_val, last_val, ended_val, invalid_at_val,
         state_val, raw_books, raw_end_kind, raw_end_cause, reason_val,
-        pub_verified_val, first_summary, latest_summary, first_data, latest_data,
+        pub_verified_val,
     ) in ep_rows:
         gk = str(raw_gk) if raw_gk else f"ep:{raw_key or ''}:{eid}"
         all_groups.add(gk)
 
-        books = _parse_books(raw_books)
-        raw_market = _market_from_group_key(raw_gk)
-        if not raw_market:
-            raw_market = _market_from_blobs(first_summary, latest_summary, first_data, latest_data)
+        books = books_cache.get(raw_books)
+        if books is None:
+            books = _parse_books(raw_books)
+            books_cache[raw_books] = books
+
+        if raw_gk in gk_market_cache:
+            raw_market = gk_market_cache[raw_gk]
+        else:
+            raw_market = _market_from_group_key(raw_gk)
+            gk_market_cache[raw_gk] = raw_market
+
+        ep_blob_tuple = ep_blobs.get(int(eid)) if ep_blobs else None
+        if not raw_market and ep_blob_tuple is not None:
+            raw_market = _market_from_blobs(*ep_blob_tuple)
         market_family = extract_market_family(raw_market)
 
         state = str(state_val or "active")
@@ -1125,7 +1268,7 @@ def scorecard(
         if has_transitions:
             seen_reval_keys: set[tuple[Any, str]] = set()
             prev_refreshing_at: float | None = None
-            for (_tid_ep, t_at, _t_kind, t_rstatus, t_rat, t_pub, t_blob) in tr_rows_by_ep.get(int(eid), ()):
+            for (t_at, t_id, t_rstatus, t_rat, t_pub) in tr_rows_by_ep.get(int(eid), ()):
                 t_at_num = _finite_num(t_at)
                 t_rat_num = _finite_num(t_rat)
                 rstatus = str(t_rstatus or "").strip().lower()
@@ -1149,10 +1292,8 @@ def scorecard(
                     continue
                 seen_reval_keys.add(dedup_key)
 
-                rec_t = _safe_decode(t_blob) if t_blob else {}
-                rv = rec_t.get("revalidation") if isinstance(rec_t, dict) else None
-                if not isinstance(rv, dict):
-                    rv = None
+                t_blob = tr_blobs.get(t_id)
+                rv = _extract_reval_from_blob(t_blob) if t_blob else None
 
                 ep_lat = _extract_episode_reval_latency_sec(rv, t_rat_num or t_at_num, prev_refreshing_at)
                 per_book_lat, per_book_fail = _extract_per_book_reval_info(rv, books, ep_lat)
@@ -1174,6 +1315,8 @@ def scorecard(
                 prev_refreshing_at = None
         else:
             # Minimal schema without `transitions` table: inspect latest snapshot if present
+            latest_summary = ep_blob_tuple[1] if ep_blob_tuple is not None else None
+            latest_data = ep_blob_tuple[3] if ep_blob_tuple is not None else None
             rec_latest = _safe_decode(latest_data) if latest_data else (
                 _safe_decode(latest_summary) if latest_summary else {}
             )
@@ -1296,9 +1439,333 @@ def scorecard(
     }
 
 
+def _encode_scorecard_json(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode()
+
+
+class _ScorecardCacheEntry:
+    __slots__ = ("watermark", "expires_at", "base_payload", "json_unavailable", "json_locked")
+
+    def __init__(
+        self,
+        watermark: tuple[Any, ...],
+        expires_at: float,
+        base_payload: dict[str, Any],
+    ) -> None:
+        self.watermark = watermark
+        self.expires_at = expires_at
+        self.base_payload = base_payload
+        self.json_unavailable = _encode_scorecard_json(base_payload)
+        locked_payload = {**base_payload, "bettracker": {"included": False, "status": "locked"}}
+        self.json_locked = _encode_scorecard_json(locked_payload)
+
+
+class ScorecardCache:
+    """Thread-safe, strictly read-only TTL + multi-process SQLite watermark cache.
+
+    Invalidation guarantees (zero stale reads):
+    - Live WAL DBs (`-wal`/`-shm` present): checks `PRAGMA data_version` on a
+      dedicated read-only (`?mode=ro`, `PRAGMA query_only = ON`, no open
+      transaction) watcher connection + DB/WAL stat signature + in-process
+      `ArbHistory.write_generation`. Any committed write — whether from the same
+      process (`inspector`), another process (`scanner`), or an external SQLite
+      client — immediately advances the watermark and invalidates the cache.
+    - Closed or `0444` read-only DBs (no `-wal`/`-shm` sidecars): NEVER opens a
+      non-immutable SQLite connection (zero `-wal`/`-shm`/`-journal` files ever
+      created); checks `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` +
+      the 20-byte SQLite header change-counter slice (`[24:44]`) + in-process
+      `write_generation`.
+    - Captures the watermark BEFORE querying and verifies it is unchanged AFTER
+      querying so a concurrent write mid-scan can never be cached under a newer
+      watermark.
+    - BetTracker realized metrics are applied cleanly on top of the cached
+      `arb_history` base so locked/unavailable responses return pre-encoded JSON
+      bytes in sub-millisecond time while unlocked BetTracker metrics stay fresh.
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_sec: float = DEFAULT_CACHE_TTL_SEC,
+        max_entries: int = DEFAULT_CACHE_MAX_ENTRIES,
+        clock=time.monotonic,
+    ) -> None:
+        self._ttl_sec = max(0.0, float(ttl_sec))
+        self._max_entries = max(1, int(max_entries))
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[str | None, int], _ScorecardCacheEntry] = OrderedDict()
+        self._watchers: dict[str, tuple[tuple[int, int], sqlite3.Connection]] = {}
+        self._inflight: dict[tuple[str | None, int], threading.Event] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def invalidate(self) -> None:
+        """Drop all cached scorecard entries immediately."""
+        with self._lock:
+            self._entries.clear()
+
+    def close(self) -> None:
+        """Close all read-only watcher connections and clear cached entries."""
+        with self._lock:
+            self._entries.clear()
+            for _path, (_fid, con) in list(self._watchers.items()):
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            self._watchers.clear()
+
+    def _close_watcher_locked(self, abs_path: str) -> None:
+        prev = self._watchers.pop(abs_path, None)
+        if prev is not None:
+            try:
+                prev[1].close()
+            except sqlite3.Error:
+                pass
+
+    def _read_data_version_locked(self, abs_path: str, file_id: tuple[int, int]) -> int | None:
+        existing = self._watchers.get(abs_path)
+        if existing is not None and existing[0] != file_id:
+            self._close_watcher_locked(abs_path)
+            existing = None
+        if existing is None:
+            quoted = urllib.parse.quote(abs_path, safe="/")
+            try:
+                con = sqlite3.connect(
+                    f"file:{quoted}?mode=ro",
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=1.0,
+                )
+            except sqlite3.Error:
+                return None
+            try:
+                con.execute("PRAGMA query_only = ON")
+                con.execute("PRAGMA busy_timeout = 1000")
+            except sqlite3.Error:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+                return None
+            except BaseException:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+                raise
+            self._watchers[abs_path] = (file_id, con)
+        else:
+            con = existing[1]
+        try:
+            row = con.execute("PRAGMA data_version").fetchone()
+            return int(row[0]) if row else None
+        except sqlite3.Error:
+            self._close_watcher_locked(abs_path)
+            return None
+
+    def _watermark_locked(self, abs_path: str | None, write_gen: int | None) -> tuple[Any, ...]:
+        if not abs_path:
+            return ("none", write_gen)
+        try:
+            st = os.stat(abs_path)
+        except OSError:
+            self._close_watcher_locked(abs_path)
+            return ("missing", write_gen)
+        file_id = (st.st_dev, st.st_ino)
+        wal_path = abs_path + "-wal"
+        shm_path = abs_path + "-shm"
+        try:
+            wst = os.stat(wal_path)
+            wal_sig: tuple[int, int, int] | None = (wst.st_ino, wst.st_size, wst.st_mtime_ns)
+        except OSError:
+            wal_sig = None
+        has_shm = os.path.exists(shm_path)
+        if wal_sig is not None or has_shm:
+            dv = self._read_data_version_locked(abs_path, file_id)
+            if dv is None:
+                return ("uncacheable", object())
+            return ("wal", file_id, st.st_size, st.st_mtime_ns, wal_sig, dv, write_gen)
+        self._close_watcher_locked(abs_path)
+        try:
+            with open(abs_path, "rb") as fh:
+                hdr = fh.read(44)[24:44]
+        except OSError:
+            return ("uncacheable", object())
+        return ("static", file_id, st.st_size, st.st_mtime_ns, st.st_ctime_ns, hdr, write_gen)
+
+    @staticmethod
+    def _normalize_path(history_path: str | os.PathLike | None) -> str | None:
+        if not history_path:
+            return None
+        try:
+            fs_path = os.fspath(history_path)
+        except TypeError:
+            return None
+        if not isinstance(fs_path, str) or not fs_path or fs_path == ":memory:":
+            return None
+        return os.path.abspath(fs_path)
+
+    @staticmethod
+    def _write_gen(history_obj: Any) -> int | None:
+        if history_obj is None:
+            return None
+        gen = getattr(history_obj, "write_generation", None)
+        return int(gen) if isinstance(gen, int) and not isinstance(gen, bool) else None
+
+    def _get_base_entry(
+        self,
+        history_path: str | os.PathLike | None,
+        threshold: int,
+        history_obj: Any = None,
+    ) -> _ScorecardCacheEntry:
+        abs_path = self._normalize_path(history_path)
+        cache_key = (abs_path, threshold)
+
+        for _attempt in range(2):
+            with self._lock:
+                now = float(self._clock())
+                wm_before = self._watermark_locked(abs_path, self._write_gen(history_obj))
+                entry = self._entries.get(cache_key)
+                if (
+                    entry is not None
+                    and wm_before[0] != "uncacheable"
+                    and entry.watermark == wm_before
+                    and now < entry.expires_at
+                ):
+                    self._entries.move_to_end(cache_key)
+                    self.hits += 1
+                    return entry
+                wait_ev = self._inflight.get(cache_key)
+                if wait_ev is None:
+                    own_ev = threading.Event()
+                    self._inflight[cache_key] = own_ev
+                    self.misses += 1
+                    break
+            # Another thread is computing this exact key; wait for it and re-check watermark.
+            wait_ev.wait(timeout=30.0)
+        else:
+            with self._lock:
+                now = float(self._clock())
+                wm_before = self._watermark_locked(abs_path, self._write_gen(history_obj))
+                entry = self._entries.get(cache_key)
+                if (
+                    entry is not None
+                    and wm_before[0] != "uncacheable"
+                    and entry.watermark == wm_before
+                    and now < entry.expires_at
+                ):
+                    self._entries.move_to_end(cache_key)
+                    self.hits += 1
+                    return entry
+                own_ev = threading.Event()
+                self._inflight[cache_key] = own_ev
+                self.misses += 1
+
+        try:
+            base_payload = scorecard(abs_path, low_sample_threshold=threshold)
+            fresh_entry = _ScorecardCacheEntry(
+                watermark=wm_before,
+                expires_at=0.0,
+                base_payload=base_payload,
+            )
+            with self._lock:
+                wm_after = self._watermark_locked(abs_path, self._write_gen(history_obj))
+                if (
+                    self._ttl_sec > 0.0
+                    and wm_before[0] != "uncacheable"
+                    and wm_after == wm_before
+                ):
+                    fresh_entry.expires_at = float(self._clock()) + self._ttl_sec
+                    self._entries[cache_key] = fresh_entry
+                    self._entries.move_to_end(cache_key)
+                    while len(self._entries) > self._max_entries:
+                        self._entries.popitem(last=False)
+            return fresh_entry
+        finally:
+            with self._lock:
+                if self._inflight.get(cache_key) is own_ev:
+                    self._inflight.pop(cache_key, None)
+            own_ev.set()
+
+    @staticmethod
+    def _merge_bettracker(
+        base_payload: dict[str, Any],
+        realized_by_book: dict[str, dict[str, Any]],
+        bt_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        merged = copy.deepcopy(base_payload)
+        merged["bettracker"] = dict(bt_meta)
+        if bt_meta.get("included"):
+            for row in merged["bookmakers"]:
+                row["realized"] = realized_by_book.get(canonical_book_key(row["bookmaker"]))
+        return merged
+
+    def get(
+        self,
+        history_path: str | os.PathLike | None,
+        *,
+        bettracker_db: Any = None,
+        bettracker_metrics: dict[str, Any] | None = None,
+        low_sample_threshold: int = DEFAULT_LOW_SAMPLE_THRESHOLD,
+        history_obj: Any = None,
+    ) -> dict[str, Any]:
+        """Return a fresh scorecard dict (defensive copy) backed by the watermark cache."""
+        threshold = _normalize_threshold(low_sample_threshold)
+        realized_by_book, bt_meta = _load_optional_bettracker(
+            bettracker_db, bettracker_metrics, threshold
+        )
+        entry = self._get_base_entry(history_path, threshold, history_obj=history_obj)
+        return self._merge_bettracker(entry.base_payload, realized_by_book, bt_meta)
+
+    def get_json_bytes(
+        self,
+        history_path: str | os.PathLike | None,
+        *,
+        bettracker_db: Any = None,
+        bettracker_metrics: dict[str, Any] | None = None,
+        low_sample_threshold: int = DEFAULT_LOW_SAMPLE_THRESHOLD,
+        history_obj: Any = None,
+    ) -> bytes:
+        """Return UTF-8 JSON bytes identical to `json.dumps(scorecard(...))`.
+
+        For locked or unavailable BetTracker (the common case), returns immutable
+        pre-encoded UTF-8 JSON bytes directly without copying or re-serializing.
+        """
+        threshold = _normalize_threshold(low_sample_threshold)
+        realized_by_book, bt_meta = _load_optional_bettracker(
+            bettracker_db, bettracker_metrics, threshold
+        )
+        entry = self._get_base_entry(history_path, threshold, history_obj=history_obj)
+        if not bt_meta["included"]:
+            if bt_meta["status"] == "locked":
+                return entry.json_locked
+            if bt_meta["status"] == "unavailable":
+                return entry.json_unavailable
+        merged = {
+            **entry.base_payload,
+            "bettracker": bt_meta,
+            "bookmakers": [
+                {
+                    **row,
+                    "realized": realized_by_book.get(canonical_book_key(row["bookmaker"]))
+                    if bt_meta["included"]
+                    else None,
+                }
+                for row in entry.base_payload["bookmakers"]
+            ],
+        }
+        return _encode_scorecard_json(merged)
+
+
 __all__ = [
+    "DEFAULT_CACHE_MAX_ENTRIES",
+    "DEFAULT_CACHE_TTL_SEC",
     "DEFAULT_LOW_SAMPLE_THRESHOLD",
     "PRICE_CHANGE_KILL_CAUSES",
+    "ScorecardCache",
     "canonical_book_key",
     "extract_market_family",
     "scorecard",

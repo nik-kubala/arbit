@@ -38,6 +38,7 @@ PRUNE_SEC = 60.0
 PAGE_MAX = 1000
 LEVEL = 6
 MIN_PREP_SAMPLES = 5
+_INIT_MIN_TIMEOUT = 5.0          # minimum SQLite busy/connect timeout (sec) during init/migration & RO snapshots
 _VALID_PREP_STATUSES = ("prepared", "accepted", "aborted", "expired", "odds_changed", "cancelled")
 _ATTEMPT_SOURCES = frozenset({"attempt", "/attempt", "prefill_attempt", "prefill"})
 _REASONS = {"inspector": "Inspector sa reštartoval počas aktívneho výskytu",
@@ -814,25 +815,36 @@ class ArbHistory:
         self._lock = threading.RLock()
         self._txn_depth = 0          # hĺbka vnorenia _transaction() na tomto vlákne (RLock drží len vlastník)
         self._timeout = float(timeout)
+        self._init_timeout = max(self._timeout, _INIT_MIN_TIMEOUT)
+        self._write_gen = 0          # monotónna in-process generácia commitnutých zápisov (invalidácia cache)
         self._use_reader = False     # file DB vo WAL: krátke čítacie snapshoty bez RLock (viď _read_snapshot)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=timeout)
+        self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=self._init_timeout)
         try:
-            self._con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+            self._con.execute(f"PRAGMA busy_timeout = {max(1, int(round(self._init_timeout * 1000)))}")
             self._con.execute("PRAGMA synchronous=FULL")  # ACK v druhej DB nesmie prežiť commit archívu.
-            try:                      # pod cudzím BUSY init nesmie spadnúť; WAL je perzistentný po prvom nastavení
-                self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor
-                self._con.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError:
-                pass
-            # Krátke ro snapshoty len pre file DB vo WAL (init vyžiadal WAL; :memory:
-            # zostáva na jedinom _con pod RLock – izolované inštancie by sa inak rozdelili).
+            cur_mode = None
             if path != ":memory:":
                 try:
-                    mode = self._con.execute("PRAGMA journal_mode").fetchone()[0]
+                    row_m = self._con.execute("PRAGMA journal_mode").fetchone()
+                    cur_mode = str(row_m[0]).lower() if row_m and row_m[0] is not None else None
                 except sqlite3.Error:
-                    mode = None
-                self._use_reader = mode == "wal"
+                    cur_mode = None
+            if cur_mode != "wal":
+                try:                      # pod cudzím BUSY init nesmie spadnúť; WAL je perzistentný po prvom nastavení
+                    self._con.execute("PRAGMA auto_vacuum=INCREMENTAL")     # platí len pre nový súbor
+                    self._con.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass
+                if path != ":memory:":
+                    try:
+                        row_m = self._con.execute("PRAGMA journal_mode").fetchone()
+                        cur_mode = str(row_m[0]).lower() if row_m and row_m[0] is not None else None
+                    except sqlite3.Error:
+                        cur_mode = None
+            # Krátke ro snapshoty len pre file DB vo WAL (init vyžiadal WAL; :memory:
+            # zostáva na jedinom _con pod RLock – izolované inštancie by sa inak rozdelili).
+            self._use_reader = (path != ":memory:") and (cur_mode == "wal")
             self._con.executescript(_SCHEMA)
             self._con.executescript(_SCHEMA2)
             def _alter(table: str, col: str, typ: str) -> bool:
@@ -870,6 +882,11 @@ class ArbHistory:
             ):
                 lifecycle_added.append(_alter("episodes", col, typ))
             self._con.execute("CREATE INDEX IF NOT EXISTS episodes_end_kind_last ON episodes (end_kind, last)")
+            self._con.execute("CREATE INDEX IF NOT EXISTS episodes_lane_live_id ON episodes (lane, live, id)")
+            self._con.execute(
+                "CREATE INDEX IF NOT EXISTS transitions_episode_reval "
+                "ON transitions (episode_id, at, id, reval_status, reval_at)"
+            )
             self._backfill_summaries(added, lifecycle_added=lifecycle_added)
             self._pruned = 0.0
             self.written = self.skipped = self.errors = 0
@@ -880,9 +897,16 @@ class ArbHistory:
             self._recovered = False
             if not defer_recovery:
                 self._finish_interrupted()
+            # Po dokončení init/migrácie vráť požadovaný runtime busy_timeout volajúceho.
+            self._con.execute(f"PRAGMA busy_timeout = {max(0, int(round(self._timeout * 1000)))}")
         except BaseException:
             self._con.close()          # zlyhaný init nesmie nechať otvorené spojenie
             raise
+
+    @property
+    def write_generation(self) -> int:
+        """Monotonic counter bumped on every committed write transaction of this instance."""
+        return self._write_gen
 
     @contextmanager
     def _transaction(self, *, immediate: bool = True):
@@ -903,6 +927,8 @@ class ArbHistory:
             try:
                 yield
                 self._con.execute("COMMIT")
+                if immediate:
+                    self._write_gen += 1
             except BaseException:
                 self._txn_depth = 0
                 if self._con.in_transaction:
@@ -928,9 +954,10 @@ class ArbHistory:
                 yield self._con
             return
         uri = "file:" + urllib.parse.quote(os.path.abspath(self.path)) + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=self._timeout)
+        reader_timeout = max(self._timeout, _INIT_MIN_TIMEOUT)
+        con = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=reader_timeout)
         try:
-            con.execute(f"PRAGMA busy_timeout = {int(self._timeout * 1000)}")
+            con.execute(f"PRAGMA busy_timeout = {max(1, int(round(reader_timeout * 1000)))}")
             con.execute("BEGIN")
             try:
                 yield con
