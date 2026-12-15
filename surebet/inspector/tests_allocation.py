@@ -482,6 +482,54 @@ def test_riskcheck_regressions():
     assert res["variants"] == [] and "below_threshold" not in _codes(res), res
     assert "partial_loss_max" in _codes(res), res
 
+
+def test_verify_fixed_min_roi_and_input_guards():
+    row = _row()
+    # Account min_roi_bp=600 (6.00%) must reject a 4.76% vector even if threshold_bp=100
+    try:
+        al.verify_fixed(row, [4760, 5236], 100, accounts=[_acc(0, min_roi_bp=600), _acc(1, min_roi_bp=100)])
+        raise AssertionError("verify_fixed musí vynútiť účtové min_roi_bp")
+    except Exception as e:
+        assert getattr(e, "code", None) == "infeasible", e
+    # Invalid / non-int / bool threshold_bp must fail closed instead of coercing to 0
+    for bad_thr in (None, 500.0, True, False, "500"):
+        try:
+            al.verify_fixed(row, [4760, 5236], bad_thr)
+            raise AssertionError(f"verify_fixed musí odmietnuť threshold_bp={bad_thr!r}")
+        except Exception as e:
+            assert getattr(e, "code", None) == "infeasible", (bad_thr, e)
+    # Truncated prices override must fail instead of falling back to row prices
+    try:
+        al.verify_fixed(row, [4760, 5236], 100, prices=[2.20])
+        raise AssertionError("verify_fixed musí odmietnuť neúplný zoznam prices")
+    except Exception as e:
+        assert getattr(e, "code", None) == "infeasible", e
+    # Bool limits must not be treated as int partial_loss_max=0/1 in rank_orders
+    legs = [{"stake_minor": 5000, "price": 2.0, "outcome": "home", "bookmaker": "A", "account": "acc0"},
+            {"stake_minor": 5000, "price": 2.0, "outcome": "away", "bookmaker": "B", "account": "acc1"}]
+    for bad_lim in (False, True):
+        orders = al.rank_orders(legs, None, bad_lim)
+        assert orders and all(o["admissible"] is True for o in orders), (bad_lim, orders)
+
+
+def test_exposure_void_includes_bounded_unknowns():
+    t1 = {"ordinal": 0, "submission": "accepted", "result": "open", "native": {"outcome": "home"},
+          "accepted_minor": 4760, "accepted_odds": "2.20", "open_minor": 4760, "pnl": 0}
+    unk2 = {"ordinal": 1, "submission": "unknown", "result": "none", "native": {"outcome": "away"},
+            "planned_minor": 5236, "planned_odds": "2.00", "upper_minor": 6000,
+            "observed_minor": 5236, "observed_odds": "2.00", "attempts": []}
+    ex = al.exposure([t1, unk2])
+    # Voiding t1 leaves bounded unknown unk2 exposed up to -6000; voiding unk2 leaves t1 exposed to -4760.
+    assert ex["void_worst_minor"] == -6000 and ex["void_loss_minor"] == 6000, ex
+    # Two bounded unknowns: voiding one still leaves the other exposed.
+    u1 = {"ordinal": 0, "submission": "unknown", "result": "none", "native": {"outcome": "home"},
+          "planned_minor": 3000, "planned_odds": "2.00", "upper_minor": 3000, "attempts": []}
+    u2 = {"ordinal": 1, "submission": "unknown", "result": "none", "native": {"outcome": "away"},
+          "planned_minor": 5000, "planned_odds": "2.00", "upper_minor": 5000, "attempts": []}
+    ex2 = al.exposure([u1, u2])
+    assert ex2["void_worst_minor"] == -5000 and ex2["void_loss_minor"] == 5000, ex2
+
+
 def run() -> None:
     test_plan_table_cents()
     test_plan_table_grids_and_cap()
@@ -491,10 +539,13 @@ def run() -> None:
     test_partial_loss_and_order()
     test_rank_orders_history()
     test_exposure_scenarios()
+    test_exposure_unknown()
     test_betproof_scanner_shape_and_residual()
     test_verify_fixed_continuation()
     test_manual_stakes_and_limits()
     test_riskcheck_regressions()
+    test_verify_fixed_min_roi_and_input_guards()
+    test_exposure_void_includes_bounded_unknowns()
 if __name__ == "__main__":
     run()
     print("tests_allocation OK")

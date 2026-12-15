@@ -24,6 +24,8 @@ import pickle
 import re
 import threading
 import time
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import requests
@@ -150,11 +152,16 @@ def rescale(sb, amount: float):
     if not sb.legs or len(sb.legs) < 2 or not all(valid_price(l.price) for l in sb.legs):
         return sb
     try:
-        profit, stakes = calc_stakes([l.price for l in sb.legs], amount, config.STAKE_ROUND)
+        _, stakes = calc_stakes([l.price for l in sb.legs], amount, config.STAKE_ROUND)
     except ValueError:
         return sb
+    f_stakes = [Fraction(Decimal(str(s))) for s in stakes]
+    f_prices = [Fraction(Decimal(str(l.price))) for l in sb.legs]
+    total_f = sum(f_stakes)
+    net_f = min(s * p for s, p in zip(f_stakes, f_prices)) - total_f
+    profit = float((net_f / total_f) * 100) if total_f > 0 else 0.0
     legs = [dataclasses.replace(l, stake=s) for l, s in zip(sb.legs, stakes)]
-    return dataclasses.replace(sb, legs=legs, profit_pct=profit, total_stake=round(sum(stakes), 2))
+    return dataclasses.replace(sb, legs=legs, profit_pct=profit, total_stake=float(total_f))
 
 
 def render(parts: dict, amount: float | None = None) -> str:
@@ -194,7 +201,7 @@ def make_parts(best, group=None, *, notes: str = "", alts=None, tag: str = "", p
     tail_text = ""
     if tail and len(group) > 4:
         from .notifier import market_label
-        tail = "\n   … " + ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[4:8])
+        tail_text = "\n   … " + ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[4:8])
     return {"best": strip(best), "others": [strip(x) for x in group[1:4]], "alts": [(t, strip(a)) for t, a in (alts or [])],
             "notes": notes, "tail": tail_text, "tag": tag, "prefix": prefix}
 
@@ -238,8 +245,14 @@ def stakes_text(parts: dict, amount: float) -> str:
     ev, cur = sb.event, config.CURRENCY
     names = [("Tipsport" if l.bookmaker in ("TipsportCZ", "TipsportSK") else l.bookmaker,
               re.sub(r"<[^>]+>", "", html.unescape(_label(sb.market, l.outcome, ev.sport, ev.home, ev.away)))) for l in sb.legs]
-    payout = min(l.stake * l.price for l in sb.legs)
-    tail = f"Výplata {payout:.2f} {cur} · zisk {payout - sb.total_stake:+.2f} {cur} ({sb.profit_pct:.2f} %)"
+    f_stakes = [Fraction(Decimal(str(l.stake))) for l in sb.legs]
+    f_prices = [Fraction(Decimal(str(l.price))) for l in sb.legs]
+    total_f = sum(f_stakes) * 100
+    total_cents = total_f.numerator // total_f.denominator
+    payout_cents = min((s * p * 100).numerator // (s * p * 100).denominator for s, p in zip(f_stakes, f_prices))
+    payout = payout_cents / 100.0
+    net_eur = (payout_cents - total_cents) / 100.0
+    tail = f"Výplata {payout:.2f} {cur} · zisk {net_eur:+.2f} {cur} ({sb.profit_pct:.2f} %)"
     for pick_len in (40, 22, 0):
         lines = [f"Vklad {_n(sb.total_stake)} {cur}:"]
         for (n, pick), l in zip(names, sb.legs):

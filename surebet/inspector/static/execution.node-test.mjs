@@ -93,3 +93,22 @@ test('fitSuggested: anchor sa zníži, ak by inak partner nedal kladný worst; n
   assert.ok(s[0] <= 1500 && s[1] <= 1500);
   assert.ok(s.every(v => v % 100 === 0));
 });
+
+test('exact BigInt floor: žiadny falošný zisk ani suboptimálny minimax cez 1e-6 epsilon', () => {
+  // 100 * (2.009999995 - 1) - 100 = 0.9999995 centa -> presný floor je 0, nie +1
+  assert.equal(calc.worstNetCents(100, 2.009999995, 100, 2.009999995), 0);
+  // 100 * (1.999999995 - 1) - 100 = -0.0000005 centa -> presný floor je -1, nie 0
+  assert.equal(calc.worstNetCents(100, 1.999999995, 100, 2.0), -1);
+  // Pri 1 € @ 3.01 a partnerovi @ 2.009999995: e=1 má presný worst 0, jediný ziskový je e=2 (+1 cent)
+  const best = calc.bestCounterpart(100, 3.01, 2.009999995, cap);
+  assert.deepEqual(best, {stakeEuros: 2, worstNetCents: 1});
+});
+
+test('capsWhole a fitSuggested: vedecký zápis, desatinná čiarka a celé eurá kotvy', () => {
+  assert.equal(calc.capsWhole({...POLICY, leg_limit: 1e-7}).legCapEuros, 0);
+  assert.deepEqual(calc.capsWhole({leg_limit: '4,13', stake: '25,00'}),
+    {legCapEuros: 4, totalCapCents: 2500, totalCapEuros: 25});
+  const sFrac = calc.fitSuggested(0, 4.9, [2.1, 2.1], cap);
+  assert.deepEqual(sFrac, [400, 400]);
+  assert.deepEqual(calc.fitSuggested(0, NaN, [2.1, 2.1], cap), [0, 0]);
+});

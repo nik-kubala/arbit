@@ -356,6 +356,78 @@ def test_settlement_tiers() -> None:
     assert check(one, dict(x, selection_name="remíza"), two, sport="soccer", market="h2h")["completed"] == "unverified"
 
 
+def test_incompatible_propagates_to_three_bookmakers() -> None:
+    # Monotonicity: if (BookA, BookC) is documented INCOMPATIBLE, adding BookB on the 3rd leg
+    # of a 3-way market must still report INCOMPATIBLE and reject as INVALID in enforced scopes.
+    old_ev = dict(settlement.EVIDENCE)
+    old_scopes = settlement.ENFORCED_SCOPES
+    try:
+        settlement.EVIDENCE = dict(old_ev)
+        settlement.EVIDENCE[("soccer", "h2h", ("BookA", "BookC"))] = settlement.INCOMPATIBLE
+        settlement.ENFORCED_SCOPES = frozenset({("soccer", "h2h")})
+        st3, _ = settlement.settlement_status("h2h", "soccer", ("BookA", "BookB", "BookC"))
+        assert st3 == settlement.INCOMPATIBLE, st3
+        ev = _ev("m3:a", "soccer", "Home", "Away", {("h2h", "home"): 3.3})
+        ev.markets["h2h"]["home"][0].bookmaker = "BookA"
+        ev.add_quote("h2h", "draw", Quote("BookB", 3.3, updated=NOW))
+        ev.add_quote("h2h", "away", Quote("BookC", 3.3, updated=NOW))
+        ops = classify_opportunities([ev], [], 100, 1.0, float("inf"), 600, 1)
+        assert not ops.confirmed and not ops.provisional, (ops.confirmed, ops.provisional)
+        assert ops.invalid["settlement_incompatible"] == 1, dict(ops.invalid)
+    finally:
+        settlement.EVIDENCE = old_ev
+        settlement.ENFORCED_SCOPES = old_scopes
+
+
+def test_pair_status_missing_profile_never_verified() -> None:
+    # Soundness: if a participating bookmaker has NO profile in PROFILES, pair_status must NEVER
+    # certify VERIFIED even when >=2 other participants match and APPROVALS has a record.
+    old_profiles = settlement_profiles.PROFILES
+    old_appr = dict(settlement_profiles.APPROVALS)
+    try:
+        settlement_profiles.PROFILES = (
+            settlement_profiles._p("A", "tennis", "h2h", ("test",), retirement="void"),
+            settlement_profiles._p("D", "tennis", "h2h", ("test",), retirement="void"),
+            settlement_profiles._p("E", "tennis", "h2h", ("test",), retirement="loss"),
+        )
+        settlement_profiles.APPROVALS[("tennis", "h2h", ("A", "B", "D"))] = {
+            "approved_by": "test", "approved_at": "2026-12-15",
+        }
+        # B has no profile -> must stay UNVERIFIED, never VERIFIED
+        st = settlement_profiles.pair_status("tennis", "h2h", ("A", "B", "D"), ("retirement",))
+        assert st == settlement.UNVERIFIED, st
+        # Unsorted or duplicate fams must also be handled soundly
+        st_unsorted = settlement_profiles.pair_status("tennis", "h2h", ("D", "B", "A"), ("retirement",))
+        assert st_unsorted == settlement.UNVERIFIED, st_unsorted
+        st_dup = settlement_profiles.pair_status("tennis", "h2h", ("A", "A"), ("retirement",))
+        assert st_dup == settlement.UNVERIFIED, st_dup
+        # Documented conflict (A=void vs E=loss) still returns INCOMPATIBLE even if B lacks a profile
+        st_conflict = settlement_profiles.pair_status("tennis", "h2h", ("A", "B", "E"), ("retirement",))
+        assert st_conflict == settlement.INCOMPATIBLE, st_conflict
+    finally:
+        settlement_profiles.PROFILES = old_profiles
+        settlement_profiles.APPROVALS.clear()
+        settlement_profiles.APPROVALS.update(old_appr)
+
+
+def test_risk_lines_multi_family_axis_markets() -> None:
+    # Multi-family axis markets (e.g. dnb+margin, ah+dnb, dc+h2h) must preserve all settlement
+    # risk lines opened by their constituent families rather than dropping them to [].
+    assert set(settlement.risk_lines("dnb=home~rt_margin=0:0~dnb=away", "icehockey")) >= {
+        "regulation_vs_overtime", "postponement",
+    }
+    assert set(settlement.risk_lines("dnb=home~ah_-0.5=away", "soccer")) >= {
+        "regulation_vs_overtime", "postponement",
+    }
+    assert set(settlement.risk_lines("h2h_regtime=home~dc=X2", "icehockey")) >= {
+        "regulation_vs_overtime",
+    }
+    # Single-family markets retain exact existing behavior
+    assert settlement.risk_lines("totals_2.5", "soccer") == []
+    assert settlement.risk_lines("h2h", "icehockey") == ["regulation_vs_overtime"]
+    assert settlement.risk_lines("h2h", "tennis") == ["retirement", "player_not_starting", "min_duration"]
+
+
 def run() -> None:
     test_profiles_cite_evidence()
     test_derived_table_deterministic()
@@ -367,6 +439,9 @@ def run() -> None:
     test_production_default_no_enforcement()
     test_asymmetric_void_windows_not_verified()
     test_settlement_tiers()
+    test_incompatible_propagates_to_three_bookmakers()
+    test_pair_status_missing_profile_never_verified()
+    test_risk_lines_multi_family_axis_markets()
     print("settlement_tests: OK")
 
 

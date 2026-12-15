@@ -86,7 +86,7 @@
 };
   function ordered(legs) {
     return legs.map((l,i) => ({...l, index:i, rule:rules[l.bookmaker]}))
-      .sort((a,b) => (a.rule?.rank ?? 99) - (b.rule?.rank ?? 99) || a.bookmaker.localeCompare(b.bookmaker))
+      .sort((a,b) => (a.rule?.rank ?? 99) - (b.rule?.rank ?? 99) || String(a.bookmaker ?? '').localeCompare(String(b.bookmaker ?? '')))
       .map((l,i) => ({...l, order:i+1, storno:l.rule?.conditions ?? 'Neoverené',
         instruction:l.bookmaker === 'Stake' ? 'Nepodávať zo SR · bez storna' :
           `${i+1}. ${i ? `až po prijatí ${i}. nohy` : 'najprv'} — ${l.rule?.online === 'verified' ? 'podmienené online storno' : l.bookmaker === 'Synottip' ? 'iba telefonická žiadosť' : 'storno neoverené'}`}));

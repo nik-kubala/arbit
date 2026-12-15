@@ -24,7 +24,7 @@ def total_stake(update: float | None = None, *, execution: dict | None = None) -
         if execution is not None:
             raise ValueError("Chýba spoločný vklad")
         value = owner_record().get("total_stake")
-    if type(value) not in (int, float) or not 1 <= value <= 1_000_000:
+    if type(value) not in (int, float) or not 1 <= value <= 1_000_000 or round(value, 2) != value:
         raise ValueError("Neplatný spoločný vklad")
     if update is not None and filename is not None:
         path = Path(filename)

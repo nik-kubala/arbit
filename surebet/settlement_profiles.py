@@ -175,17 +175,20 @@ SIGNOFFS: dict[tuple[str, str], dict] = {}
 
 def pair_status(sport: str, family: str, fams: tuple[str, ...], factors: tuple[str, ...]) -> str:
     """Odvodená kompatibilita zúčastnených rodín stávkoviek na jednej rodine trhu."""
-    if len(fams) < 2 or not factors:
+    uniq = tuple(sorted(set(fams)))
+    if len(uniq) < 2 or not factors:
         return UNVERIFIED
-    profs = [p for p in PROFILES if p.sport == sport and p.family == family and p.book in fams]
+    profs = [p for p in PROFILES if p.sport == sport and p.family == family and p.book in uniq]
     if len(profs) < 2:
         return UNVERIFIED
     for f in factors:                      # rozpor dvoch doložených hodnôt = dokumentovaná nezlučiteľnosť
         if len({p.val(f) for p in profs} - {None}) > 1:
             return INCOMPATIBLE
+    if {p.book for p in profs} != set(uniq):   # každá zúčastnená stávkovka musí mať profil
+        return UNVERIFIED
     if any(p.val(f) is None for p in profs for f in factors):   # neznámy relevantný faktor
         return UNVERIFIED
-    rec = APPROVALS.get((sport, family, fams), {})
+    rec = APPROVALS.get((sport, family, uniq), {})
     return VERIFIED if rec.get("approved_by") and rec.get("approved_at") else UNVERIFIED
 
 

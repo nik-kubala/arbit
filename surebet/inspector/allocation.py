@@ -327,7 +327,7 @@ def rank_orders(legs, history=None, limits=None, *, accounts=None):
     if isinstance(limits, dict):
         _pl = limits.get("partial_loss_max_minor")
         partial_limit = _int(_pl if _pl is not None else limits.get("partial_loss_max"))
-    elif isinstance(limits, int):
+    elif isinstance(limits, int) and not isinstance(limits, bool):
         partial_limit = limits
     if partial_limit is None and accounts:
         vals = [_int(_rules(a).get("partial_loss_max")) for a in accounts if isinstance(a, dict)]
@@ -646,8 +646,15 @@ def verify_fixed(row, stakes_minor, threshold_bp, *, accounts=None, history=None
     legs = _legs(row)
     n = len(legs)
     stakes = list(stakes_minor) if isinstance(stakes_minor, (list, tuple)) else []
-    thr = threshold_bp if isinstance(threshold_bp, int) and not isinstance(threshold_bp, bool) else 0
-    fractions = _prices(row, prices) if prices is not None else _prices(row)
+    if not isinstance(threshold_bp, int) or isinstance(threshold_bp, bool):
+        fail("infeasible", [{"code": "infeasible", "field": "threshold_bp"}], "Neplatný prah výnosu")
+    thr = threshold_bp
+    if prices is not None:
+        if not isinstance(prices, (list, tuple)) or len(prices) != n:
+            fail("infeasible", [{"code": "infeasible", "field": "prices"}], "Neplatné kurzy pevného vektora")
+        fractions = _prices(row, prices)
+    else:
+        fractions = _prices(row)
     if n < 2 or any(f is None for f in fractions) or len(stakes) != n:
         fail("infeasible", [{"code": "infeasible", "field": "stakes_minor"}], "Neplatný pevný vektor")
     market, sport, settlement, klass = _meta(row)
@@ -662,6 +669,10 @@ def verify_fixed(row, stakes_minor, threshold_bp, *, accounts=None, history=None
         bounds, reasons, pl = _account_bounds(accounts, fractions, n)
         if bounds is None:
             fail("infeasible", reasons, "Účet nie je prípustný pre danú nohu")
+        for acc in accounts:
+            v = _int(_rules(acc).get("min_roi_bp"))
+            if v is not None:
+                thr = max(thr, v)
         if partial_limit is None:
             partial_limit = pl
     forced = list(order) if isinstance(order, (list, tuple)) else None
@@ -795,12 +806,32 @@ def exposure(tickets, outcomes=None):
         worst_minor = best_minor = realized
     void_worst = None
     total_open = sum(s for _, s, _ in open_legs)
-    for k, (koc, ks, kfr) in enumerate(open_legs):
-        for oc in outcomes:
-            gross = sum((fr.numerator * s) // fr.denominator for o, s, fr in open_legs if o == oc)
-            void_gross_k = (kfr.numerator * ks) // kfr.denominator if koc == oc else 0
-            res = realized + gross - void_gross_k + ks - total_open
-            void_worst = res if void_worst is None else min(void_worst, res)
+    if not unbounded:
+        def _unk_worst_contrib(u, oc):
+            uoc, obs_stake, upper, pfr, ofr = u
+            opts = [0]
+            prices = [p for p in (pfr, ofr) if p is not None]
+            if upper is not None and not prices:
+                opts.append(-upper)
+            elif upper is not None:
+                for fr in prices:
+                    for st in {obs_stake, upper} - {None}:
+                        opts.append(((fr.numerator * st) // fr.denominator if uoc == oc else 0) - st)
+            return min(opts)
+
+        for k, (koc, ks, kfr) in enumerate(open_legs):
+            for oc in outcomes:
+                gross = sum((fr.numerator * s) // fr.denominator for o, s, fr in open_legs if o == oc)
+                void_gross_k = (kfr.numerator * ks) // kfr.denominator if koc == oc else 0
+                unk_w = sum(_unk_worst_contrib(u, oc) for u in unknowns)
+                res = realized + gross - void_gross_k + ks - total_open + unk_w
+                void_worst = res if void_worst is None else min(void_worst, res)
+        for u_idx in range(len(unknowns)):
+            for oc in outcomes:
+                gross = sum((fr.numerator * s) // fr.denominator for o, s, fr in open_legs if o == oc)
+                unk_w = sum(_unk_worst_contrib(u, oc) for j, u in enumerate(unknowns) if j != u_idx)
+                res = realized + gross - total_open + unk_w
+                void_worst = res if void_worst is None else min(void_worst, res)
     active = open_legs
     known_worst = None
     if active and outcomes:

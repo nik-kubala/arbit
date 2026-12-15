@@ -8,7 +8,7 @@ import math
 import random
 from datetime import datetime, timedelta, timezone
 
-from .arbitrage import allocation_presentation, calc_stakes, valid_price
+from .arbitrage import allocation_presentation, calc_stakes, find_split, find_surebets, valid_price
 from .models import Event, Leg, Quote, Surebet
 
 T0 = datetime(2030, 1, 1, 18, 0, tzinfo=timezone.utc)
@@ -395,6 +395,73 @@ def test_presentation_profit_floor_and_guarantee() -> None:
     assert v["legs"][0]["stake"] is None and v["legs"][1]["stake"] == 50.0, v
 
 
+def test_calc_stakes_exact_decimal_cliffs() -> None:
+    # Exact break-even complements (sum(1/p) == 1) must yield profit == 0.0, never +1e-14 or -1e-14.
+    for prices, total in (([13.5, 1.08], 1.89), ([2.25, 1.80], 3.69), ([1.02, 51.0], 3.57),
+                          ([1.05, 21.0], 1.89), ([111.0, 2.22, 1.85], 1.11)):
+        for rt in (0, 1):
+            p, s = calc_stakes(prices, total, rt)
+            assert p == 0.0, (prices, total, rt, p, s)
+    # Exact break-even (2.0002, 2.0002) at 100.01 EUR -> [50.0, 50.01], worst payout 50.0*2.0002 = 100.01 exact net 0
+    for rt in (0, 0.01):
+        p_be, s_be = calc_stakes([2.0002, 2.0002], 100.01, rt)
+        assert p_be == 0.0 and s_be == [50.0, 50.01], (rt, p_be, s_be)
+    # Exact strict loss (6 * 4.333333333333333 = 25.999999999999998 < 26.0) must report profit < 0.
+    p_loss, s_loss = calc_stakes([1.3, 4.333333333333333], 26.0)
+    assert p_loss < 0, (p_loss, s_loss)
+    # find_surebets with strictly positive min_profit must never emit an exact break-even pair.
+    ev = Event("cliff", "tennis", "L", "A", "B", T0 + timedelta(hours=2))
+    ev.add_quote("h2h", "home", Quote("BookA", 2.25, updated=1_800_000_000.0))
+    ev.add_quote("h2h", "away", Quote("BookB", 1.80, updated=1_800_000_000.0))
+    assert find_surebets([ev], 3.69, min_profit=1e-15, now=1_800_000_000.0) == []
+
+
+def test_leg_payouts_requires_canonical_sport_for_h2h_crossot_dnb() -> None:
+    # Missing or unrecognized sport must NEVER certify 2-way h2h as complete market_outcomes / guarantee_safe.
+    h2h_2 = [{"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": 50.0, "market": "h2h"},
+             {"outcome": "away", "bookmaker": "B", "price": 2.2, "stake": 50.0, "market": "h2h"}]
+    for bad_sport in (None, "soccer", "football", "unknown"):
+        v = allocation_presentation(h2h_2, sport=bad_sport, settlement="verified", klass="confirmed")
+        assert v["payout_basis"] == "legs_only" and not v["guarantee_safe"], (bad_sport, v)
+    # Canonical 2-way match/OT sports (and standard repo aliases) still certify 2-way h2h.
+    for ok_sport in ("tennis", "icehockey", "hockey", "ice-hockey", "basketball", "handball",
+                     "tabletennis", "table-tennis", "volleyball", "esports"):
+        v = allocation_presentation(h2h_2, sport=ok_sport, settlement="verified", klass="confirmed")
+        assert v["payout_basis"] == "market_outcomes" and v["guarantee_safe"], (ok_sport, v)
+    # crossot_ requires an overtime+draw sport; soccer/tennis/None must fail-closed to legs_only.
+    crossot = [{"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": 50.0, "market": "h2h"},
+               {"outcome": "X2", "bookmaker": "B", "price": 2.2, "stake": 50.0, "market": "dc"}]
+    for bad_sport in (None, "soccer", "tennis", "unknown"):
+        v = allocation_presentation(crossot, sport=bad_sport, market="crossot_home",
+                                    settlement="verified", klass="confirmed")
+        assert v["payout_basis"] == "legs_only" and not v["guarantee_safe"], (bad_sport, v)
+    # dnb_ requires a draw sport; tennis/None must fail-closed to legs_only.
+    dnb = [{"outcome": "home", "bookmaker": "A", "price": 2.2, "stake": 50.0, "market": "dnb"},
+           {"outcome": "X2", "bookmaker": "B", "price": 2.2, "stake": 50.0, "market": "dc"}]
+    for bad_sport in (None, "tennis", "volleyball", "unknown"):
+        v = allocation_presentation(dnb, sport=bad_sport, market="dnb_home",
+                                    settlement="verified", klass="confirmed")
+        assert v["payout_basis"] == "legs_only" and not v["guarantee_safe"], (bad_sport, v)
+
+
+def test_find_split_preserves_round_to_superior_allocation() -> None:
+    # When round_to > 0 finds a higher worst-case payout than greedy round_to=0 cent allocation,
+    # find_split must still match standalone find_surebets(..., min_profit=main_min, round_to=round_to).
+    now = 1_800_000_000.0
+    for prices, total, rt, main_min in (
+        ([1.88, 6.64, 4.48], 1.0, 0.1, 7.64),
+        ([1.73, 7.51, 5.23], 4.13, 0.1, 10.38),
+        ([4.13, 6.16, 1.69], 100.0, 1.0, 0.355),
+    ):
+        ev = Event("fs", "soccer", "L", "A", "B", T0 + timedelta(hours=2))
+        for o, b, p in zip(("home", "draw", "away"), ("BookA", "BookB", "BookC"), prices):
+            ev.add_quote("h2h", o, Quote(b, p, updated=now))
+        main_split, _ = find_split([ev], total, main_min, -3.0, round_to=rt, now=now)
+        main_direct = find_surebets([ev], total, main_min, round_to=rt, now=now)
+        assert [(s.market, s.profit_pct, [l.stake for l in s.legs]) for s in main_split] == \
+            [(s.market, s.profit_pct, [l.stake for l in s.legs]) for s in main_direct], (prices, main_split, main_direct)
+
+
 if __name__ == "__main__":
     test_cent_sum_and_bounds()
     test_tracker_invalid_quote_cannot_mask_valid()
@@ -408,4 +475,7 @@ if __name__ == "__main__":
     test_review_axis_soccer_floor_and_calc_guards()
     test_dict_cross_markets_with_explicit_market()
     test_presentation_profit_floor_and_guarantee()
+    test_calc_stakes_exact_decimal_cliffs()
+    test_leg_payouts_requires_canonical_sport_for_h2h_crossot_dnb()
+    test_find_split_preserves_round_to_superior_allocation()
     print("arbitrage_calc_tests: OK")

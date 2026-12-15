@@ -164,9 +164,11 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     exact = [total_stake * (1 / p) / inv_sum for p in prices]
     stakes = exact
     gain = total_stake * profit_pct / 100        # zisk s presnými vkladmi (v €)
+    d_prices = [Decimal(str(p)) for p in prices]
 
     def sure(c):
-        return min(x * p for x, p in zip(c, prices)) - sum(c)
+        d_c = [Decimal(str(x)) for x in c]
+        return min(x * p for x, p in zip(d_c, d_prices)) - sum(d_c)
     # Celé eurá so súčtom presne total_stake: každý vklad nahor alebo nadol (61 + 39 alebo 60 + 40;
     # pri 3 stávkach 3 možnosti), vyber kombináciu s najväčším istým ziskom. Keď celé eurá zoberú
     # viac ako polovicu zisku (malý surebet s nerovnakými kurzami: 1 % -> +0,10 €), skús 0,50 € a 0,10 €;
@@ -181,7 +183,8 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
         if not exact_sum:
             continue
         best = max(exact_sum, key=sure)
-        if sure(best) >= 0 and sure(best) >= 0.5 * gain - 1e-9:
+        best_net = sure(best)
+        if best_net >= 0 and float(best_net) >= 0.5 * gain - 1e-9:
             stakes = best
             break
     stakes = [round(s, 2) for s in stakes]
@@ -189,11 +192,11 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     # a nulový vklad pri total < n*0,01. Zarovnanie vždy na najhoršiu výplatu (rozdiel na
     # numpy/najlepšiu nohu by istý zisk len znížil); malý vklad sa zdvihne na 0,01 z najväčšej nohy.
     stakes = _cents(stakes, total_stake, prices)
-    if stakes != exact:
-        # 10. 11. 2026: zisk v % pre ZAOKRUHLENE vklady, nie teoreticky presne. Cordova - Dillon: 5,19 % v sprave,
-        # ale 68/32 dávalo len +4,26 (4,26 %); Bidan - Nara 3,66 % -> realne 2,73 % presla cez filter 3 %.
-        # Aj same centy (442,26 miesto 442,2564) posuvaju vyplatu -> hlaseny zisk = najhorsí pripad (plan 11.9).
-        profit_pct = sure(stakes) / sum(stakes) * 100
+    # Presný desatinný najhorší zisk pre skutočné vklady (aj pri stakes == exact bez float driftu 1/p a sum).
+    d_stakes = [Decimal(str(s)) for s in stakes]
+    d_total = sum(d_stakes)
+    d_net = min(s * p for s, p in zip(d_stakes, d_prices)) - d_total
+    profit_pct = 0.0 if d_net == 0 else float(d_net / d_total * 100)
     return profit_pct, stakes
 
 
@@ -225,6 +228,21 @@ def _cents(stakes: list[float], total: float, prices: list[float]) -> list[float
             out[i], out[j] = 0.01, round(out[j] - 0.01, 2)
     return out
 
+_SPORT_ALIASES: dict[str, str] = {
+    "football": "soccer",
+    "hockey": "icehockey",
+    "ice-hockey": "icehockey",
+    "ice_hockey": "icehockey",
+    "table-tennis": "tabletennis",
+    "table_tennis": "tabletennis",
+}
+
+
+def _canon_sport(sport: str | None) -> str:
+    s = (sport or "").strip().lower()
+    return _SPORT_ALIASES.get(s, s)
+
+
 def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tuple[str, list[dict] | None, list[str]]:
     """Terminal-state výplaty; prekrývajúce sa nohy (crossot_/dnb_/osi) sa sčítajú, nie berie len min.
     Vráti (basis, states|None, uncertainty). Os: výplaty len z celej výhry (full_win) – podlaha,
@@ -232,24 +250,30 @@ def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tup
     Bez sportu sa axis nepreukazuje pri rôznych market reťazcoch (legs_only) — chýbajúce
     pokrytie cien NIKDY nie je dôkaz dvojtajnosti; soccer h2h vyžaduje draw nohu."""
     names = [str(l.get("outcome")) for l in legs]
+    canon_sport = _canon_sport(sport)
+    sp = SPORTS.get(canon_sport)
     if market.startswith("crossot_"):      # hokej: OT-inclusive single (home/away) vs regulatorny dvojtip
         # Stavy: strana vyhra v regulatorskom case = LEN single; opacna strana = LEN dvojtip;
         # remiza + strana vyhra OT = OBE; remiza + opacna strana vyhra OT = LEN dvojtip.
+        if not (sp is not None and sp.overtime and sp.draw):
+            return "legs_only", None, ["overlap_unverified"]
         side = market[len("crossot_"):]
         other = "1X" if side == "away" else "X2"
         singles = [l for l in legs if l.get("outcome") == side and l.get("market") in (None, "", "h2h")]
         doubles = [l for l in legs if l.get("outcome") == other and l.get("market") in (None, "", "dc")]
         if side not in ("home", "away") or not singles or not doubles or len(singles) + len(doubles) != len(legs):
             return "legs_only", None, ["overlap_unverified"]
-        sp = round(sum(l["stake"] * l["price"] for l in singles), 2)
+        sp_pay = round(sum(l["stake"] * l["price"] for l in singles), 2)
         dp = round(sum(l["stake"] * l["price"] for l in doubles), 2)
-        st = [{"state": f"{side}_regtime", "payout": sp},
+        st = [{"state": f"{side}_regtime", "payout": sp_pay},
               {"state": other, "payout": dp},
-              {"state": f"draw+{side}_ot", "payout": round(sp + dp, 2)},
+              {"state": f"draw+{side}_ot", "payout": round(sp_pay + dp, 2)},
               {"state": f"draw+{other}_ot", "payout": dp}]
         return "cross_states", st, []
     if market.startswith("dnb_"):      # DNB strany vs opacny dvojtip v regulatorskom case
         # Stavy: strana vyhra = LEN DNB; opacna strana = LEN dvojtip; remiza = navratka DNB (1x) + dvojtip.
+        if not (sp is not None and sp.draw):
+            return "legs_only", None, ["overlap_unverified"]
         side = market[len("dnb_"):]
         other = "1X" if side == "away" else "X2"
         dnbs = [l for l in legs if l.get("outcome") == side and l.get("market") in (None, "", "dnb")]
@@ -267,17 +291,22 @@ def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tup
         mks = [str(l.get("market") or "") for l in legs]
         if not all(mks):
             return False
-        if sport:
-            dims = [axis_dim(sport, mk) for mk in mks]
+        if canon_sport:
+            dims = [axis_dim(canon_sport, mk) for mk in mks]
             return all(d is not None for d in dims) and len(set(dims)) == 1
-        return len(set(mks)) == 1        # bez sportu: len identický market reťazec
+        mk0 = parse(mks[0])
+        return len(set(mks)) == 1 and not (mk0.family == "h2h" and mk0.period not in _LEVEL)
     if "~" in market:      # os / dve čiary jedného trhu
         return _axis_payouts(legs) if _axis_ok() else ("legs_only", None, ["axis_dim_mismatch"])
     if market.startswith(("cross_", "crossot_")):      # historické krížové kľúče bez _axis skupiny
         return _axis_payouts(legs) if _axis_ok() else ("legs_only", None, ["axis_dim_mismatch"])
     needed = None
     try:
-        if sport == "soccer" and parse(market).family == "h2h" and parse(market).period in ("match", "regtime", "half1", "half2"):
+        mk = parse(market)
+        if mk.family == "h2h" and mk.period == "match" and "draw" not in names:
+            # 2-way h2h vyžaduje kanonický šport (bez remízy alebo s OT); chýbajúca remíza bez sportu nie je dôkaz.
+            needed = ("home", "away") if (sp is not None and (not sp.draw or sp.overtime)) else ("home", "draw", "away")
+        elif canon_sport == "soccer" and mk.family == "h2h" and mk.period in ("match", "regtime", "half1", "half2"):
             needed = ("home", "draw", "away")     # futbal 1X2: remíza povinná, chýbajúca noha = neúplné
         else:
             needed = required_outcomes(market, {o: [None] for o in names})
@@ -1062,7 +1091,8 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
     main = []
     filt_cache: dict[int, object] = {}
     for sb in raw:
-        if sb.profit_pct < main_min - 0.01:
+        # Teoretický spojitý strop (_quick_profit) je horná hranica pre round_to > 0; samotný round_to=0 môže byť nižší.
+        if sb.profit_pct < main_min - 0.01 and (not round_to or _quick_profit([l.price for l in sb.legs]) < main_min):
             continue
         if round_to and "~" in sb.market and "=" not in sb.market:
             dim = _line_dim(sb.market.split("~", 1)[0])
@@ -1144,7 +1174,7 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
             continue  # aspoň jedna noha musí byť iná než top
         prices = [q.price for q in combo]
         inv = sum(1 / p for p in prices)
-        if inv >= 1:
+        if inv > 1 + 1e-12:
             continue
         profit, stakes = calc_stakes(prices, total_stake, round_to)
         if (math.isfinite(profit) and profit > 0 and min_profit <= profit <= max_profit

@@ -11,16 +11,58 @@
 
   // --- čistá matematika (testovateľná bez DOM) ------------------------------
   function parseCents(value) { // '4,13'/'4.139' -> 413 (floor na centy)
-    if (value == null) return null;
-    const m = /^(\d+)(?:[.,](\d*))?$/.exec(String(value).trim().replace(/\s+/g, ''));
-    return m ? Number(m[1]) * 100 + Number(((m[2] || '') + '00').slice(0, 2)) : null;
+    if (value == null || typeof value === 'boolean') return null;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || value < 0) return null;
+      const [n, d] = toRat(value);
+      return Number(floorDiv(n * 100n, d));
+    }
+    const s = String(value).trim().replace(/\s+/g, '');
+    const m = /^(\d+)(?:[.,](\d*))?$/.exec(s);
+    if (m) return Number(m[1]) * 100 + Number(((m[2] || '') + '00').slice(0, 2));
+    if (/^\d+(?:[.,]\d+)?[eE][+-]?\d+$/.test(s)) {
+      const [n, d] = toRat(s);
+      return n >= 0n ? Number(floorDiv(n * 100n, d)) : null;
+    }
+    return null;
   }
   function parsePrice(value) {
     const s = String(value ?? '').trim().replace(/\s+/g, '').replace(',', '.');
     const p = /^\d+(?:\.\d+)?$/.test(s) ? Number(s) : NaN;
     return Number.isFinite(p) && p > 1 ? p : null;
   }
-  const floorCent = x => Math.floor(x + 1e-6);
+  // Presná racionálna aritmetika nad BigInt (žiadny float epsilon).
+  function toRat(value) {
+    const s = String(value).trim().replace(',', '.');
+    if (/[eE]/.test(s)) {
+      const [m, eStr] = s.split(/[eE]/);
+      const e = parseInt(eStr, 10);
+      const neg = m.startsWith('-');
+      const body = neg || m.startsWith('+') ? m.slice(1) : m;
+      const [ip, fp = ''] = body.split('.');
+      let num = BigInt((ip || '0') + fp);
+      if (neg) num = -num;
+      const sc = fp.length - e;
+      return sc >= 0 ? [num, 10n ** BigInt(sc)] : [num * (10n ** BigInt(-sc)), 1n];
+    }
+    const neg = s.startsWith('-');
+    const body = neg || s.startsWith('+') ? s.slice(1) : s;
+    const [ip, fp = ''] = body.split('.');
+    let num = BigInt((ip || '0') + fp);
+    if (neg) num = -num;
+    return [num, 10n ** BigInt(fp.length)];
+  }
+  function floorDiv(a, b) {
+    if (b < 0n) { a = -a; b = -b; }
+    const q = a / b, r = a % b;
+    return r !== 0n && a < 0n ? q - 1n : q;
+  }
+  function ceilDiv(a, b) {
+    if (b < 0n) { a = -a; b = -b; }
+    const q = a / b, r = a % b;
+    return r !== 0n && a > 0n ? q + 1n : q;
+  }
+  const absBig = x => (x < 0n ? -x : x);
   const wholeEuros = cents => Math.floor(cents / 100); // 413 -> 4
   const validPrice = p => Number.isFinite(p) && p > 1;
   function fmtEUR(cents) {
@@ -32,7 +74,11 @@
   // Limity policy v celých eurách (0/vynechané = vypnuté); celkom min(stake, daily_cap).
   function capsWhole(policy) {
     const p = policy || {};
-    const cents = v => (Number(v) > 0 ? parseCents(v) : null);
+    const cents = v => {
+      if (v == null || v === '' || typeof v === 'boolean') return null;
+      const num = typeof v === 'string' ? Number(v.trim().replace(/\s+/g, '').replace(',', '.')) : Number(v);
+      return Number.isFinite(num) && num > 0 ? parseCents(v) : null;
+    };
     const leg = cents(p.leg_limit), s = cents(p.stake), d = cents(p.daily_cap);
     const total = s == null ? d : d == null ? s : Math.min(s, d);
     return {
@@ -43,7 +89,11 @@
   }
   function scenarioNets(s1, p1, s2, p2) {
     if (![s1, s2].every(v => Number.isFinite(v) && v > 0) || !validPrice(p1) || !validPrice(p2)) return null;
-    return [floorCent(s1 * (p1 - 1) - s2), floorCent(s2 * (p2 - 1) - s1)];
+    const [sn1, sd1] = toRat(s1), [pn1, pd1] = toRat(p1);
+    const [sn2, sd2] = toRat(s2), [pn2, pd2] = toRat(p2);
+    const n1 = floorDiv(sn1 * (pn1 - pd1) * sd2 - sn2 * sd1 * pd1, sd1 * pd1 * sd2);
+    const n2 = floorDiv(sn2 * (pn2 - pd2) * sd1 - sn1 * sd2 * pd2, sd2 * pd2 * sd1);
+    return [Number(n1), Number(n2)];
   }
   const worstNetCents = (s1, p1, s2, p2) => {
     const n = scenarioNets(s1, p1, s2, p2);
@@ -57,26 +107,34 @@
     if (!(maxE >= 1) || !validPrice(anchorPrice) || !validPrice(counterPrice) || !(anchorCents > 0)) {
       return {stakeEuros: 0, worstNetCents: null};
     }
-    const exact = anchorCents / 100 * anchorPrice / counterPrice;
-    const cands = [...new Set([Math.floor(exact), Math.ceil(exact), 1, maxE]
-      .map(e => Math.min(maxE, Math.max(1, e))))];
+    const [an, ad] = toRat(anchorCents), [p1n, p1d] = toRat(anchorPrice), [p2n, p2d] = toRat(counterPrice);
+    const exNum = an * p1n * p2d, exDen = 100n * ad * p1d * p2n;
+    const clampCand = b => {
+      if (b <= 1n) return 1;
+      if (Number.isFinite(maxE) && b >= BigInt(maxE)) return maxE;
+      return Number(b);
+    };
+    const rawCands = [clampCand(floorDiv(exNum, exDen)), clampCand(ceilDiv(exNum, exDen)), 1];
+    if (Number.isFinite(maxE)) rawCands.push(maxE);
+    const cands = [...new Set(rawCands)];
     let best = null;
     for (const e of cands) {
-      const w = Math.min(floorCent(anchorCents * (anchorPrice - 1) - e * 100),
-        floorCent(e * 100 * (counterPrice - 1) - anchorCents));
-      if (!best || w > best.worstNetCents ||
-          (w === best.worstNetCents && Math.abs(e - exact) < Math.abs(best.stakeEuros - exact))) {
-        best = {stakeEuros: e, worstNetCents: w};
+      const nets = scenarioNets(anchorCents, anchorPrice, e * 100, counterPrice);
+      const w = Math.min(nets[0], nets[1]);
+      const dist = absBig(BigInt(e) * exDen - exNum);
+      if (!best || w > best.worstNetCents || (w === best.worstNetCents && dist < best.dist)) {
+        best = {stakeEuros: e, worstNetCents: w, dist};
       }
     }
-    return best ?? {stakeEuros: 0, worstNetCents: null};
+    return best ? {stakeEuros: best.stakeEuros, worstNetCents: best.worstNetCents} : {stakeEuros: 0, worstNetCents: null};
   }
   const clampWhole = (cents, cap) => Math.min(cap.legCapEuros, cents == null ? 0 : wholeEuros(cents));
   // The manually entered leg anchors the hedge; never optimize it away.
   function fitSuggested(anchorIdx, anchorEuros, prices, cap) {
     const other = 1 - anchorIdx;
     const room = Number.isFinite(cap.totalCapEuros) ? cap.totalCapEuros - 1 : Infinity;
-    const a = Math.max(0, Math.min(anchorEuros, cap.legCapEuros, room));
+    const rawAnchor = Number.isFinite(anchorEuros) ? Math.floor(anchorEuros) : 0;
+    const a = Math.max(0, Math.min(rawAnchor, cap.legCapEuros, room));
     const stakes = [0, 0];
     stakes[anchorIdx] = a * 100;
     if (!(a >= 1) || !prices.every(validPrice)) return stakes;

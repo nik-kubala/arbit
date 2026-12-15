@@ -14,6 +14,7 @@ Zber trhov to nikdy neobmedzuje – triediť, nie nesbírať („collect all, cl
 """
 from __future__ import annotations
 
+import itertools
 import logging
 
 from .markets import leg_key, parse
@@ -55,13 +56,13 @@ def market_family(market: str) -> str:
 
 def risk_lines(market: str, sport: str) -> list[str]:
     """Kódy rizík, ktoré sa otvárajú pri kombinácii dvoch stávkoviek na jednej rodine trhu."""
-    fam = market_family(market)
+    fams = set(market_families(market))
     if sport in _INDIVIDUAL:                                # odstúpenie: víťaz, sety, gemy aj body
         return ["retirement", "player_not_starting", "min_duration"]
-    if sport in _EXTENSION and fam == "h2h":                # h2h bez rt_ = víťaz aj s OT, podľa stávkovky
-        return ["regulation_vs_overtime"]
-    if fam in ("crossot", "cross", "dnb"):                 # kríž: hokej OT vs. futbal DNB
+    if fams & {"crossot", "cross", "dnb"}:                  # kríž: hokej OT vs. futbal DNB (aj v osovom trhu)
         return ["regulation_vs_overtime", "postponement"]
+    if sport in _EXTENSION and "h2h" in fams:               # h2h bez rt_ = víťaz aj s OT, podľa stávkovky
+        return ["regulation_vs_overtime"]
     return []
 
 
@@ -108,7 +109,12 @@ ENFORCED_SCOPES: frozenset[tuple[str, str]] = enforced_scopes()
 def settlement_status(market: str, sport: str, bookmakers) -> tuple[str, list[str]]:
     """(status, riziká) pre kombináciu trhu, športu a zúčastnených rodín stávkoviek."""
     fams = tuple(sorted(set(bookmakers)))
-    status = EVIDENCE.get((sport, market_family(market), fams), UNVERIFIED)
+    fam = market_family(market)
+    status = EVIDENCE.get((sport, fam, fams), UNVERIFIED)
+    if status != INCOMPATIBLE and len(fams) > 2:
+        if any(EVIDENCE.get((sport, fam, pair)) == INCOMPATIBLE
+               for pair in itertools.combinations(fams, 2)):
+            status = INCOMPATIBLE
     risks = risk_lines(market, sport) if status != VERIFIED else []
     return status, risks
 

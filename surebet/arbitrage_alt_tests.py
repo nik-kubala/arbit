@@ -162,12 +162,24 @@ def test_flipped_book_excluded() -> None:
             assert all(l.bookmaker != "Pinnacle" for l in alt.legs), alt.legs
 
 
+def test_exact_breakeven_cliff_not_returned() -> None:
+    now = 1_800_000_000.0
+    # 1/13.5 + 1/1.08 == 2/27 + 25/27 == 1 exactly; IEEE-754 float gives 0.9999999999999999 < 1.
+    ev = Event("cliff", "tennis", "L", "A", "B", T0 + timedelta(hours=2))
+    ev.add_quote("h2h", "home", Quote("BookC", 14.0, updated=now))
+    ev.add_quote("h2h", "home", Quote("BookA", 13.5, updated=now))
+    ev.add_quote("h2h", "away", Quote("BookB", 1.08, updated=now))
+    top = find_surebets([ev], 1.89, 0.0, now=now)[0]
+    assert alternative(top, 1.89, now=now) is None
+
+
 def run() -> None:
     test_scanner_two_way_regression()
     test_duplicate_three_way_distinct_optimum()
     test_no_feasible_returns_none_and_stale_excluded()
     test_no_proof_copied_and_original_untouched()
     test_flipped_book_excluded()
+    test_exact_breakeven_cliff_not_returned()
     print("arbitrage_alt_tests: OK")
 
 
