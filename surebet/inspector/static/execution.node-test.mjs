@@ -112,3 +112,50 @@ test('capsWhole a fitSuggested: vedecký zápis, desatinná čiarka a celé eur�
   assert.deepEqual(sFrac, [400, 400]);
   assert.deepEqual(calc.fitSuggested(0, NaN, [2.1, 2.1], cap), [0, 0]);
 });
+
+test('evaluatePairRisk: Stake × Synottip default warn vs opt-in block & per-pair overrides', () => {
+  assert.equal(calc.canonicalPair('synottip', 'stake'), 'Stake × Synottip');
+  assert.equal(calc.isDoubleNoOnlineStorno(['Stake', 'Synottip']), true);
+  assert.equal(calc.isDoubleNoOnlineStorno(['FortunaSK', 'Synottip']), false);
+
+  const defEval = calc.evaluatePairRisk(['Stake', 'Synottip'], { ...POLICY, double_no_storno_action: 'warn' });
+  assert.equal(defEval.blocks.length, 0);
+  assert.equal(defEval.warnings.length, 1);
+  assert.equal(defEval.warnings[0].field, 'policy_pair_double_no_storno_warn');
+
+  const blkEval = calc.evaluatePairRisk(['Stake', 'Synottip'], { ...POLICY, double_no_storno_action: 'block' });
+  assert.equal(blkEval.blocks.length, 1);
+  assert.equal(blkEval.blocks[0].field, 'policy_pair_double_no_storno_block');
+  assert.equal(blkEval.warnings.length, 0);
+
+  const allowOv = calc.evaluatePairRisk(['Stake', 'Synottip'], {
+    ...POLICY, double_no_storno_action: 'block', pair_risk_overrides: { 'Stake × Synottip': 'allow' },
+  });
+  assert.equal(allowOv.blocks.length, 0);
+  assert.equal(allowOv.warnings.length, 0);
+
+  const explicitBlk = calc.evaluatePairRisk(['FortunaSK', 'Tipos'], {
+    ...POLICY, blocked_pairs: ['FortunaSK × Tipos'],
+  });
+  assert.equal(explicitBlk.blocks.length, 1);
+  assert.equal(explicitBlk.blocks[0].field, 'policy_pair_blocked');
+});
+
+test('evaluateLatencyCutoff: 10s soft / 15s hard warnings and editable thresholds', () => {
+  assert.equal(calc.evaluateLatencyCutoff(5, POLICY).level, 'ok');
+  assert.equal(calc.evaluateLatencyCutoff(10, POLICY).level, 'ok');
+
+  const soft = calc.evaluateLatencyCutoff(11.5, POLICY);
+  assert.equal(soft.level, 'soft_warn');
+  assert.equal(soft.warning.field, 'policy_latency_soft_warn');
+
+  const hard = calc.evaluateLatencyCutoff(16.2, POLICY);
+  assert.equal(hard.level, 'hard_warn');
+  assert.equal(hard.warning.field, 'policy_latency_hard_warn');
+
+  const custom = calc.evaluateLatencyCutoff(8.0, { ...POLICY, latency_warn_soft_sec: 6, latency_warn_hard_sec: 12 });
+  assert.equal(custom.level, 'soft_warn');
+
+  const disabled = calc.evaluateLatencyCutoff(30.0, { ...POLICY, latency_warn_soft_sec: 0, latency_warn_hard_sec: 0 });
+  assert.equal(disabled.level, 'ok');
+});

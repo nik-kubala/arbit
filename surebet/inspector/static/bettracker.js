@@ -697,9 +697,14 @@ function policyOf(r, o) {
 }
 function policyItem(x) {
   if (!x) return null;
-  if (typeof x === "string") return { field: x, code: x, ticket: "" };
+  if (typeof x === "string") return { field: x, code: x, ticket: "", message: "" };
   const field = String(x.field || x.code || "");
-  return field ? { field, code: String(x.code || x.field || ""), ticket: String(x.ticket || x.account || x.op || "") } : null;
+  return field ? {
+    field,
+    code: String(x.code || x.field || ""),
+    ticket: String(x.ticket || x.account || x.op || x.pair || ""),
+    message: typeof x.message === "string" ? x.message : "",
+  } : null;
 }
 const POLICY_TEXT = {
   policy_two_only: "Povolené sú len dvojnohé operácie.",
@@ -713,8 +718,14 @@ const POLICY_TEXT = {
   policy_spacing: "Príliš skoro po poslednej asistovanej operácii (odstup).",
   same_direction_opposite: "Blokované: opačný smer na tej istej udalosti.",
   same_direction_unknown: "Smer sa nedá overiť (neznámy) — skontroluj smer ručne pred ďalšou expozíciou.",
+  policy_pair_double_no_storno_warn: "Rizikový pár bez online storna na oboch stranách (kalibrovaná simulácia, nie garancia live zisku).",
+  policy_pair_double_no_storno_block: "Blokované: pár bez online storna na oboch stranách (opt-in blok v pravidlách).",
+  policy_pair_blocked: "Blokované: pár je na zozname blokovaných párov.",
+  policy_pair_warn: "Upozornenie na rizikový pár podľa pravidiel exekúcie.",
+  policy_latency_soft_warn: "Zvýšené oneskorenie/vek kurzu nad mäkkým prahom (10 s — kalibrovaná simulácia, nie garancia live zisku).",
+  policy_latency_hard_warn: "Kritické oneskorenie/vek kurzu nad tvrdým prahom (15 s — kalibrovaná simulácia, nie garancia live zisku).",
 };
-function policyText(p) { return POLICY_TEXT[p.field] || POLICY_TEXT[p.code] || p.field || p.code || "Policy"; }
+function policyText(p) { return p.message || POLICY_TEXT[p.field] || POLICY_TEXT[p.code] || p.field || p.code || "Policy"; }
 function notePolicy(p) {
   if (!p) { clearPolicy(); return; }
   S.policyWarnings = p.warnings && p.warnings.length ? p.warnings : null;
@@ -770,10 +781,16 @@ function dailyHtml() {
     ? `<p class="warn" role="alert"><span class="tag warn">smer neznámy</span> ${esc(d.same_direction_unknown_count)}× — smer sa nedá overiť, skontroluj ho ručne.</p>` : "";
   const rows = byCur.map(rowFor).join("");
   const eurLine = eurRow ? `<p>P/L dnes <b>${fmtMinor(eurRow.pnl_minor, "EUR", eurRow.scale ?? 2)}</b> · ROI ${eurRow.roi_pct == null ? "—" : esc(eurRow.roi_pct) + " %"} · obrat ${fmtMinor(eurRow.turnover_minor, "EUR", eurRow.scale ?? 2)}</p>` : `<p class="muted">Žiadne EUR riadky na dnes.</p>`;
+  const dblAct = pol.double_no_storno_action === "block" ? "blokovať (opt-in)" : "upozorniť";
+  const blkCount = Array.isArray(pol.blocked_pairs) ? pol.blocked_pairs.length : 0;
+  const softSec = pol.latency_warn_soft_sec ?? 10;
+  const hardSec = pol.latency_warn_hard_sec ?? 15;
+  const riskLine = `<p class="hint">Riziko párov 2× bez online storna: ${esc(dblAct)}${blkCount ? ` · blokovaných párov ${esc(blkCount)}` : ""} · latencia varovanie &gt;${esc(softSec)} s / kritické &gt;${esc(hardSec)} s${pol.spacing ? ` · odstup ${esc(pol.spacing)} min` : ""}</p>`;
   return `<section class="card daily-card" aria-labelledby="daily-h"><h2 id="daily-h">Dnes — ${esc(d.date || "")}</h2>
     <p class="hint">Deň ${esc(d.timezone || TZ)} · platné do ${until} · k seq ${esc(d.as_of_seq ?? "—")} · denná záloha ${d.backup_verified ? "overená" : "chýba/neoverená"}${d.stopped ? " · <span class=\"warn\">STOP</span>" : ""}</p>
     ${eurLine}<p>Očakávané ROI podľa najhoršieho výsledku schválených EUR plánov: ${d.expected_roi_pct == null ? '—' : esc(d.expected_roi_pct)+' %'} (n=${esc(d.expected_n ?? 0)}). Realizované ROI je z vyúčtovaných vkladov.</p>
     <p>Prijaté tikety ${esc(placed)}${pv.exceeded ? ' · <span class="tag bad">vyčerpané</span>' : ""} · denný strop ${esc(cap)} · vklad ${stakeVal == null ? "—" : esc(eurFmt(stakeVal))} · na nohu ${pol.leg_limit ? esc(eurFmt(pol.leg_limit)) : "bez limitu"} · len dvojnohé ${pol.two_only ? "áno" : "nie"} · hodiny ${esc(pol.start || "—")}–${esc(pol.end || "—")}</p>
+    ${riskLine}
     ${unknown}
     ${rows ? `<table class="tbl"><tr><th>Mena</th><th class="num">P/L</th><th class="num">ROI</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Priem. vklad</th><th class="num">Prijaté</th><th class="num">Zamietnuté</th><th class="num">Storná</th><th class="num">Neznáme</th><th class="num">Otvorené</th><th class="num">Otvorená expozícia</th></tr>${rows}</table>` : ""}
     <p class="hint">Limity meníš v Classicu (Arbitráž → vklad / serverové nastavenia), nie tu. Položky v tabuľke sú za zvolený deň; otvorená expozícia je aktuálny stav.</p>
