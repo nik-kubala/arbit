@@ -386,6 +386,10 @@ class RefreshCoordinator:
         key = (req.bookmaker, req.fixture_id)
         proof_key = (key, tuple(sorted(req.market_ids)), tuple(sorted(req.selection_ids)),
                      req.requires_new_source_confirmation, req.max_confirmed_age_sec)
+        # A forced Tipos request must reach the adapter: only the paid-turn queue
+        # knows whether a shared Ext request is still waiting or already sent.
+        if req.bookmaker == "Tipos" and req.requires_new_source_confirmation:
+            proof_key += (object(),)
         wait_pair: tuple[threading.Event, list[RefreshResult | None]] | None = None
         is_owner = False
         with self._lock:
