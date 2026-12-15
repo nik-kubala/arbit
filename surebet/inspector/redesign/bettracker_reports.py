@@ -929,6 +929,8 @@ def _listing_audit(db, filters: dict, as_of_us, pin: int) -> dict:
     for _k in ("op", "op_id", "ticket", "account", "book", "kind", "q"):
         if filters.get(_k) is not None and not isinstance(filters[_k], str):
             raise _invalid("Neplatný filter")
+    if filters.get("q") is not None and len(filters["q"]) > 256:
+        raise _invalid("Filter q je príliš dlhý (max 256 znakov)")
     offset = filters.get("offset", 0)
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > 10**9:
         raise _invalid("Neplatný offset")

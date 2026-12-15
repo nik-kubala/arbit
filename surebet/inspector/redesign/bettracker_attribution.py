@@ -219,7 +219,8 @@ def _compute_settled_buckets(
             elif r in ("cash_out", "mixed") or diff != 0:
                 buckets["settlement_variance"] += diff
         explained = sum(buckets.values())
-        buckets["unexplained_variance"] = final_pnl - explained
+        target = (final_pnl - plan_expected_profit) if plan_expected_profit is not None else final_pnl
+        buckets["unexplained_variance"] = target - explained
         return buckets
 
     s_plan = [int(x) for x in plan_stakes]

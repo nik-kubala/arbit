@@ -342,10 +342,56 @@ def test_pinned_as_of_seq_transitions_unsettled_to_settled():
         assert exc.status == 400
 
 
+def test_plan_fallback_extra_recovery_leg_and_missing_planned_odds():
+    """P1-1 regression: fallback branch reconciles to (final_pnl - plan_expected_profit)."""
+    fx = AttrFx()
+    t = fx.t0
+
+    # Case 1: 2-leg plan (expected +476) + extra 3rd recovery ticket (len(op_tickets) != len(plan_stakes))
+    t0, t1 = fx.op_with_plan("op-extra-leg", worst_minor=476, best_minor=476, created_us=t)
+    t2 = "op-extra-leg-t2"
+    fx.db.execute(
+        "INSERT INTO tickets VALUES (?,?,?,?,NULL,?,?,?,'planned','none',NULL,NULL,NULL,NULL,NULL,NULL,NULL,1)",
+        (t2, "op-extra-leg", 2, "a1", json.dumps({"outcome": "over"}), 1000, "2.0"),
+    )
+    fx.accept_leg("op-extra-leg", t0, "a1", 4760, "2.2", t + 10 * US)
+    fx.accept_leg("op-extra-leg", t1, "a2", 5236, "2.0", t + 20 * US)
+    fx.accept_leg("op-extra-leg", t2, "a1", 1000, "2.0", t + 30 * US)
+    fx.settle_win("op-extra-leg", t0, "a1", 4760, 10472, 20, t + 100 * US)
+    fx.settle_loss("op-extra-leg", t1, "a2", 5236, t + 110 * US)
+    fx.settle_win("op-extra-leg", t2, "a1", 1000, 2000, 0, t + 120 * US)
+
+    # Case 2: 2-leg plan (expected +476) where one ticket AND snapshot leg lack planned_odds
+    m0, m1 = fx.op_with_plan("op-missing-odds", worst_minor=476, best_minor=476, created_us=t + 200 * US)
+    fx.db.execute("UPDATE tickets SET planned_odds=NULL WHERE id=?", (m1,))
+    snap_no_price = json.loads(fx.db.execute("SELECT snapshot FROM operations WHERE id='op-missing-odds'").fetchone()[0])
+    snap_no_price["legs"][1].pop("price", None)
+    fx.db.execute("UPDATE operations SET snapshot=? WHERE id='op-missing-odds'", (json.dumps(snap_no_price),))
+    fx.accept_leg("op-missing-odds", m0, "a1", 4760, "2.2", t + 210 * US)
+    fx.accept_leg("op-missing-odds", m1, "a2", 5236, "2.0", t + 220 * US)
+    fx.settle_win("op-missing-odds", m0, "a1", 4760, 10472, 10, t + 300 * US)
+    fx.settle_loss("op-missing-odds", m1, "a2", 5236, t + 310 * US)
+
+    rep = AT.attribution_report(fx.db, {}, t + 1000 * US)
+    by_id = {x["op_id"]: x for x in rep["items"]}
+    assert set(by_id) == {"op-extra-leg", "op-missing-odds"}
+    for item in by_id.values():
+        assert item["plan_expected_profit_minor"] == 476
+        _assert_reconciles(item)
+        assert sum(item["buckets"].values()) == item["delta_plan_to_actual_minor"]
+
+    agg = rep["summary_by_currency"][0]
+    assert agg["settled_ops_count"] == 2
+    assert agg["plan_expected_profit_minor"] == 952
+    assert sum(agg["buckets"].values()) == agg["total_delta_vs_plan_minor"], agg
+    assert agg["plan_expected_profit_minor"] + agg["total_delta_vs_plan_minor"] == agg["actual_realized_pnl_minor"]
+
+
 def run():
     test_clean_settled_and_multi_factor_exact_reconciliation()
     test_unsettled_ops_never_display_final_pnl()
     test_pinned_as_of_seq_transitions_unsettled_to_settled()
+    test_plan_fallback_extra_recovery_leg_and_missing_planned_odds()
     print("tests_bettracker_attribution OK")
 
 

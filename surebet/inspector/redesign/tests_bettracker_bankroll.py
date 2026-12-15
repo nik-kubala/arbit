@@ -358,12 +358,32 @@ def test_windowed_to_only_and_from_to_consistency():
     assert full["current_drawdown_minor"] == 2000, full
 
 
+def test_start_to_us_rejects_non_finite_values():
+    """P2-1 regression: non-finite start timestamps return None instead of crashing."""
+    for bad in (float("inf"), float("-inf"), float("nan"), "inf", "-inf", "nan", "NaN", "Infinity"):
+        assert B._start_to_us(bad) is None, bad
+    now = local_us(2026, 12, 14, 12, 0)
+    fx = BankrollFx(now)
+    fx.account("a1", "fortuna")
+    fx.ev("cash", now - 3600 * US, account="a1",
+          data={"kind": "opening", "amount_minor": 10000}, entries=[{"kind": "cash", "cash": 10000}])
+    fx.op("op-inf", {"event_id": "ev-inf", "sport": "football", "home": "A", "away": "B", "start": "inf"})
+    fx.ticket("t-inf", "op-inf", "a1", 0, planned_minor=1000, planned_odds="2.0",
+              native={"outcome": "home", "native_start": "nan"})
+    fx.ev("accept", now - 100 * US, account="a1", ticket="t-inf", op="op-inf",
+          data={"external_id": "e-inf", "accepted_minor": 1000, "accepted_odds": "2.0", "accepted_us": now - 100 * US},
+          entries=[{"kind": "accept", "cash": -1000, "open_cost": 1000, "turnover": 1000}])
+    panel = B.bankroll_panel(fx.db, {}, now)
+    assert any(u["window"] == "unscheduled" for u in panel["unlock_schedule"])
+
+
 def run():
     test_withdrawals_deposits_transfers_never_cause_drawdown()
     test_profit_limit_risk_separated_and_preserves_rule()
     test_exposure_concentration_and_unlock_schedule()
     test_pinned_as_of_seq_and_invalid_filters()
     test_windowed_to_only_and_from_to_consistency()
+    test_start_to_us_rejects_non_finite_values()
     print("tests_bettracker_bankroll OK")
 
 

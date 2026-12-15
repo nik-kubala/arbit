@@ -10,6 +10,7 @@ Also aligns worst-case open exposure with R17 bounded-unknown single-leg void ma
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -105,7 +106,7 @@ def _start_to_us(value) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if value <= 0:
+        if not math.isfinite(value) or value <= 0:
             return None
         # Epoch seconds (~1.7e9) vs ms (~1.7e12) vs us (~1.7e15)
         if value >= 10**14:

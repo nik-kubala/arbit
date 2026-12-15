@@ -16,12 +16,18 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 from .bettracker_reports import US
 from .bettracker_views import last_seq
 
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_DARWIN_SYSTEM_SYMLINKS = (
+    {Path("/tmp"): "private/tmp", Path("/var"): "private/var"}
+    if sys.platform == "darwin"
+    else {}
+)
 
 
 def _safe_int(value) -> int | None:
@@ -32,12 +38,44 @@ def _safe_int(value) -> int | None:
     return None
 
 
+def _is_allowed_system_symlink(path: Path) -> bool:
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(path)
+    if expected is None:
+        return False
+    try:
+        return os.readlink(path) == expected
+    except OSError:
+        return False
+
+
+def _has_forbidden_symlink_component(path: Path) -> bool:
+    cur = Path(path).absolute()
+    while True:
+        if cur.is_symlink() and not _is_allowed_system_symlink(cur):
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
 def _has_sqlite_sidecar(path: Path) -> bool:
     for suffix in _SIDECAR_SUFFIXES:
         side = Path(str(path) + suffix)
         if side.exists() or side.is_symlink():
             return True
     return False
+
+
+def _stray_sidecars_in_dir(bdir: Path) -> list[str]:
+    found = []
+    try:
+        for p in sorted(bdir.iterdir()):
+            if any(p.name.endswith(suf) for suf in _SIDECAR_SUFFIXES):
+                found.append(p.name)
+    except OSError:
+        pass
+    return found
 
 
 def _inspect_ledger_backup_fallback(
@@ -74,12 +112,14 @@ def _inspect_ledger_backup_fallback(
     dir_ok = False
     dir_err = None
     try:
-        if not bdir.exists():
+        if _has_forbidden_symlink_component(bdir):
+            dir_err = "Cesta záloh alebo jej nadradený adresár obsahuje zakázaný symlink."
+        elif not bdir.exists():
             dir_err = "Adresár záloh neexistuje."
         elif bdir.is_symlink() or not bdir.is_dir():
             dir_err = "Cesta záloh nie je regulárny adresár (symlink zakázaný)."
         else:
-            st = bdir.stat()
+            st = bdir.lstat()
             if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) != 0o700):
                 dir_err = "Adresár záloh musí patriť vlastníkovi a mať práva presne 0700."
             else:
@@ -135,7 +175,28 @@ def _inspect_ledger_backup_fallback(
             except OSError:
                 pass
 
+    stray_sidecars = _stray_sidecars_in_dir(bdir)
+
     if not candidates:
+        if stray_sidecars:
+            return {
+                "configured": True,
+                "backup_dir_ok": True,
+                "verified": False,
+                "latest_filename": None,
+                "verified_at_us": None,
+                "age_seconds": None,
+                "last_seq": None,
+                "size_bytes": None,
+                "sha256_prefix": None,
+                "verify_status": "sidecar_rejected",
+                "verify_error": f"V adresári záloh sa nachádzajú zakázané SQLite sidecary: {', '.join(stray_sidecars)}.",
+                "verified_count": 0,
+                "max_age_hours": max_age_hours,
+                "remediation": [
+                    "Odstráň cudzie -wal/-shm/-journal súbory z adresára záloh a spusti overenú zálohu.",
+                ],
+            }
         return {
             "configured": True,
             "backup_dir_ok": True,
@@ -163,9 +224,9 @@ def _inspect_ledger_backup_fallback(
     meta = {}
     verify_error = None
     verify_status = "ok"
-    if _has_sqlite_sidecar(latest_path):
+    if _has_sqlite_sidecar(latest_path) or stray_sidecars:
         verify_status = "sidecar_rejected"
-        verify_error = "Vedľa zálohy sa nachádza zakázaný SQLite sidecar (-wal/-shm/-journal)."
+        verify_error = "V adresári záloh sa nachádza zakázaný SQLite sidecar (-wal/-shm/-journal)."
     else:
         try:
             meta = json.loads(sidecar_path.read_text(encoding="utf-8"))

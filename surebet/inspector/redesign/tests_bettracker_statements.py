@@ -1521,6 +1521,75 @@ class TestStatementReconciliationAndConfirmation(unittest.TestCase):
             finally:
                 ledger.close()
 
+    def test_scientific_exponent_overflow_graceful_csv_and_xlsx(self):
+        """P1-2 regression: huge scientific exponents in stake/odds produce graceful parse_ok=False errors."""
+        csv_raw = (
+            "ticket_id;stake;odds;payout;status;timestamp\n"
+            "T-BIG1;1e9999999;1e9999999;10.00;won;2026-12-15 10:00\n"
+            "T-BIG2;1e50000;1e50000;10.00;won;2026-12-15 10:05\n"
+            "T-NEG;1e-9999999;1e-9999999;0.00;lost;2026-12-15 10:10\n"
+            "T-OK;10.00;2.00;20.00;won;2026-12-15 10:15\n"
+        ).encode("utf-8")
+        parsed_csv = S.parse_statement_bytes(csv_raw, "overflow.csv", bookmaker="fortuna")
+        self.assertEqual(len(parsed_csv["rows"]), 4)
+        for bad_row in parsed_csv["rows"][:3]:
+            self.assertFalse(bad_row["parse_ok"], bad_row)
+            self.assertTrue(bad_row["errors"], bad_row)
+            self.assertIsNone(bad_row["stake_minor"])
+            self.assertIsNone(bad_row["odds"])
+        self.assertTrue(parsed_csv["rows"][3]["parse_ok"])
+        self.assertEqual(parsed_csv["rows"][3]["stake_minor"], 1000)
+        self.assertEqual(parsed_csv["rows"][3]["odds"], "2")
+
+        # XLSX numeric cells with huge scientific exponents (<c t="n"><v>1e9999999</v></c>)
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>ticket_id</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>stake</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>odds</t></is></c>'
+            '<c r="D1" t="inlineStr"><is><t>status</t></is></c>'
+            '</row>'
+            '<row r="2">'
+            '<c r="A2" t="inlineStr"><is><t>X-BIG1</t></is></c>'
+            '<c r="B2"><v>1e9999999</v></c>'
+            '<c r="C2"><v>1e9999999</v></c>'
+            '<c r="D2" t="inlineStr"><is><t>won</t></is></c>'
+            '</row>'
+            '<row r="3">'
+            '<c r="A3" t="inlineStr"><is><t>X-BIG2</t></is></c>'
+            '<c r="B3"><v>1e50000</v></c>'
+            '<c r="C3"><v>1e50000</v></c>'
+            '<c r="D3" t="inlineStr"><is><t>won</t></is></c>'
+            '</row>'
+            '</sheetData></worksheet>'
+        ).encode("utf-8")
+        wb_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        ).encode("utf-8")
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '</Relationships>'
+        ).encode("utf-8")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/workbook.xml", wb_xml)
+            zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        parsed_xlsx = S.parse_statement_bytes(buf.getvalue(), "overflow.xlsx", bookmaker="fortuna")
+        self.assertEqual(len(parsed_xlsx["rows"]), 2)
+        for bad_row in parsed_xlsx["rows"]:
+            self.assertFalse(bad_row["parse_ok"], bad_row)
+            self.assertIsNone(bad_row["stake_minor"])
+            self.assertIsNone(bad_row["odds"])
+            self.assertTrue(any("overflow" in e for e in bad_row["errors"]), bad_row["errors"])
+
     def test_module_has_zero_network_or_third_party_imports(self):
         import ast
 

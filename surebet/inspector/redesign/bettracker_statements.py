@@ -30,7 +30,7 @@ import zlib
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -545,16 +545,22 @@ def _parse_decimal_str(raw: str, *, prefer_comma_decimal: bool = False, is_odds:
 
     # Reject scientific notation with invalid chars, allow standard scientific from Excel <v>
     compact = re.sub(r"[\s\u00a0\u202f']+", "", s)
-    if not compact:
+    if not compact or len(compact) > 128:
         return None, detected_cur, "invalid_number"
 
     if re.fullmatch(r"\d+(?:\.\d+)?[eE][+-]?\d+", compact):
         try:
             dec = Decimal(sign + compact)
-        except InvalidOperation:
+        except DecimalException:
             return None, detected_cur, "invalid_number"
         if not dec.is_finite():
             return None, detected_cur, "invalid_number"
+        if dec != 0:
+            adj = abs(dec.adjusted())
+            if is_odds and (adj > 9 or dec > Decimal("1000000")):
+                return None, detected_cur, "odds_overflow"
+            if not is_odds and adj > 30:
+                return None, detected_cur, "amount_overflow"
         return dec, detected_cur, None
 
     if not re.fullmatch(r"[0-9.,]+", compact):
@@ -613,10 +619,16 @@ def _parse_decimal_str(raw: str, *, prefer_comma_decimal: bool = False, is_odds:
 
     try:
         dec = Decimal(sign + normalized)
-    except InvalidOperation:
+    except DecimalException:
         return None, detected_cur, "invalid_number"
     if not dec.is_finite():
         return None, detected_cur, "invalid_number"
+    if dec != 0:
+        adj = abs(dec.adjusted())
+        if is_odds and (adj > 9 or dec > Decimal("1000000")):
+            return None, detected_cur, "odds_overflow"
+        if not is_odds and adj > 30:
+            return None, detected_cur, "amount_overflow"
     return dec, detected_cur, None
 
 
@@ -628,11 +640,16 @@ def _valid_thousands(text: str, sep: str) -> bool:
 
 
 def _decimal_to_minor(dec: Decimal, *, scale: int, allow_negative: bool) -> tuple[int | None, str | None]:
-    factor = Decimal(10) ** scale
-    scaled = dec * factor
-    if scaled != scaled.to_integral_value():
-        return None, "sub_minor_precision"
-    minor = int(scaled)
+    if not dec.is_finite() or (dec != 0 and abs(dec.adjusted()) > 30):
+        return None, "amount_overflow"
+    try:
+        factor = Decimal(10) ** scale
+        scaled = dec * factor
+        if scaled != scaled.to_integral_value():
+            return None, "sub_minor_precision"
+        minor = int(scaled)
+    except (DecimalException, ValueError, OverflowError):
+        return None, "amount_overflow"
     if not allow_negative and minor < 0:
         return None, "negative_amount_not_allowed"
     if abs(minor) > MAX_INT:
@@ -643,6 +660,8 @@ def _decimal_to_minor(dec: Decimal, *, scale: int, allow_negative: bool) -> tupl
 def _canonical_odds(dec: Decimal) -> str:
     # Normalize without scientific notation and without trailing fractional zeros
     # Matching BetTracker v2 canonical format (e.g. "2.1", "2", "1.95").
+    if not dec.is_finite() or (dec != 0 and (abs(dec.adjusted()) > 9 or dec > Decimal("1000000"))):
+        raise ValueError("odds_overflow")
     norm = dec.normalize()
     text = format(norm, "f")
     if "." in text:
@@ -665,11 +684,16 @@ def _localize_naive(dt: datetime, tz: ZoneInfo) -> tuple[int | None, str | None,
 
 
 def _excel_serial_to_datetime(serial: Decimal, *, date1904: bool = False) -> datetime | None:
-    if not serial.is_finite() or serial < 0 or serial > Decimal("2958465"):
+    if not serial.is_finite() or (serial != 0 and abs(serial.adjusted()) > 10):
         return None
-    days = int(serial)
-    frac = serial - Decimal(days)
-    seconds = int((frac * Decimal(86400)).to_integral_value())
+    if serial < 0 or serial > Decimal("2958465"):
+        return None
+    try:
+        days = int(serial)
+        frac = serial - Decimal(days)
+        seconds = int((frac * Decimal(86400)).to_integral_value())
+    except (DecimalException, ValueError, OverflowError):
+        return None
     extra_days, rem_seconds = divmod(seconds, 86400)
     total_days = days + extra_days
     if date1904:
@@ -1900,11 +1924,16 @@ def parse_statement_bytes(
             elif dec_odds is not None:
                 if dec_odds < Decimal("1"):
                     row_errors.append("odds:must_be_gt_1")
+                elif dec_odds > Decimal("1000000") or abs(dec_odds.adjusted()) > 9:
+                    row_errors.append("odds:odds_overflow")
                 elif dec_odds == Decimal("1"):
                     odds_str = "1"
                     row_warnings.append("unit_odds")
                 else:
-                    odds_str = _canonical_odds(dec_odds)
+                    try:
+                        odds_str = _canonical_odds(dec_odds)
+                    except (DecimalException, ValueError, OverflowError):
+                        row_errors.append("odds:odds_overflow")
 
         # Status
         raw_status = _get_str("status")

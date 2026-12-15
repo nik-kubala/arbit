@@ -372,9 +372,24 @@ def test_full_pro_endpoints_and_security():
                 # Filter by bookmaker
                 st, _, raw = _call(port, "GET", "/api/bettracker/v2/audit?book=fortuna&limit=5", headers=CREDS)
                 assert st == 200 and json.loads(raw)["total"] >= 1
-                # Invalid offset -> 400
+                # Invalid offset / overly long q (>256 chars) -> 400
                 st, _, _ = _call(port, "GET", "/api/bettracker/v2/audit?offset=abc", headers=CREDS)
                 assert st == 400
+                st, _, raw = _call(port, "GET", "/api/bettracker/v2/audit?q=" + ("a" * 257), headers=CREDS)
+                assert st == 400 and json.loads(raw)["error"] == "invalid_request", (st, raw)
+
+                # P1-2 HTTP regression: huge scientific exponent in CSV preview returns 200 with row errors, NEVER 500
+                huge_csv = b"ticket_id;stake;odds;status\nT-OVR;1e9999999;1e50000;won\n"
+                st, _, raw = _call(
+                    port, "POST", "/api/bettracker/v2/statements/preview",
+                    {"bookmaker": "fortuna", "filename": "huge.csv",
+                     "content_base64": base64.b64encode(huge_csv).decode("ascii"), "currency": "EUR"},
+                    headers=POST_HDRS,
+                )
+                assert st == 200, (st, raw)
+                huge_prev = json.loads(raw)
+                assert huge_prev["row_count"] == 1
+                assert huge_prev["rows"][0]["statement"]["parse_ok"] is False
 
                 # 6b. Rejected-ticket drilldown
                 st, _, raw = _call(port, "GET", "/api/bettracker/v2/tickets?basis=rejected", headers=CREDS)
@@ -473,9 +488,41 @@ def test_statement_http_boundary_auth_and_size_cap():
             assert len(coord.confirms) == before_n
 
 
+def test_readiness_fallback_symlink_and_stray_sidecar():
+    """P2-3 regression: fallback readiness rejects parent symlinks and stray sidecars."""
+    from .redesign import bettracker_readiness as RD
+
+    with _tmp_dir() as tmp:
+        root = Path(tmp).resolve()
+        os.chmod(root, 0o700)
+        real_parent = root / "real_parent"
+        real_parent.mkdir(mode=0o700)
+        bdir = real_parent / "backups"
+        bdir.mkdir(mode=0o700)
+
+        # Parent symlink component must be rejected
+        link_parent = root / "link_parent"
+        link_parent.symlink_to(real_parent)
+        res_link = RD._inspect_ledger_backup_fallback(
+            link_parent / "backups", now_us=1_700_000_000_000_000, backed_up=True
+        )
+        assert res_link["backup_dir_ok"] is False and res_link["verified"] is False
+        assert res_link["verify_status"] == "dir_invalid"
+
+        # Stray -wal sidecar in empty dir must fail closed
+        stray = bdir / "stray.sqlite3-wal"
+        stray.write_bytes(b"rogue")
+        res_stray = RD._inspect_ledger_backup_fallback(
+            bdir, now_us=1_700_000_000_000_000, backed_up=True
+        )
+        assert res_stray["verified"] is False and res_stray["verify_status"] == "sidecar_rejected"
+        stray.unlink()
+
+
 def run():
     test_full_pro_endpoints_and_security()
     test_statement_http_boundary_auth_and_size_cap()
+    test_readiness_fallback_symlink_and_stray_sidecar()
     print("tests_bettracker_pro_api OK")
 
 
