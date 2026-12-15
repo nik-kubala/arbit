@@ -686,14 +686,17 @@
   // ------------------------------------------------------------------ Funkcia 1: 3-úrovňová realizovateľnosť
   function effectiveValidUntil(o) {
     if (!o) return null;
-    const cands = [
+    const quoteCands = [
       o.actionable_window?.valid_until,
       o.feasibility?.verification?.valid_until,
       o.actionable ? o.actionable_until : null,
-      o.identity_verified ? o.identity_valid_until : null,
     ].map((v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null)).filter((v) => v !== null);
-    if (!cands.length) return null;
-    return Math.min(...cands);
+    if (!quoteCands.length) return null;
+    let vu = Math.min(...quoteCands);
+    if (o.identity_valid_until != null && Number.isFinite(Number(o.identity_valid_until))) {
+      vu = Math.min(vu, Number(o.identity_valid_until));
+    }
+    return vu;
   }
 
   function isVerificationExpiredLive(o, a, n) {

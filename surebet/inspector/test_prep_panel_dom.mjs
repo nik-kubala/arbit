@@ -939,5 +939,35 @@ test("Audit regressions: period/Slovak market families, R16 un-accept clamp, fai
   const afterPosts = helperPosts.filter(([u]) => u.endsWith("/hud-pair")).length;
   assert.equal(afterPosts, beforePosts, "hud-pair MUST fail closed when valid_until is null (never fabricate n + 15)");
   assert.ok(ov.innerHTML.includes("Chýba platný termín potvrdenia"));
+
+  // 5) Unconfirmed opp with identity_valid_until = now + 3600 MUST render "Čaká na potvrdenie" and NEVER "Zostáva"
+  const unconfirmedIdVerified = makeOpp({
+    key: "unconf-id-ok",
+    realizable: false,
+    actionable: false,
+    actionable_until: null,
+    identity_verified: true,
+    identity_valid_until: NOW0 + 3700,
+    revalidation: { status: "detected", legs: [] },
+    feasibility: {
+      math: { valid: true, status: "valid", blockers: [] },
+      verification: { valid: false, status: "unverified", identity_verified: true, quotes_confirmed: false, valid_until: null, policy_max_age_sec: 30, blockers: ["quotes_unconfirmed"] },
+      technical: { valid: true, status: "realizable", distinct_bookmakers: true, blockers: [] },
+      realizable: false,
+    },
+    actionable_window: {
+      valid_until: null,
+      remaining_confirmation_sec: null,
+      policy_max_age_sec: 30,
+      sample_count: 0,
+      min_samples_required: 5,
+      insufficient_samples: true,
+      median_prep_sec: null,
+      ttl_extended: false,
+    },
+  });
+  const awHtml = ctx.PrepPanel.renderActionableWindow(unconfirmedIdVerified, EMPTY_ARB, NOW0 + 100);
+  assert.ok(awHtml.includes("Čaká na potvrdenie (limit 30 s)"), "unconfirmed opp must render Čaká na potvrdenie");
+  assert.ok(!awHtml.includes("Zostáva"), "unconfirmed opp must NEVER render Zostáva countdown from identity_valid_until");
   assert.equal(consoleErrors.length, 0);
 });
