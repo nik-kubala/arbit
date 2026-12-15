@@ -8,7 +8,7 @@
 import zlib from 'node:zlib';
 
 // `sent(items, sizeOf, wire, ok)`: po každom POSTe (aj neúspešnom) – meranie interného prenosu (traffic.mjs).
-export function createQueue({api, now, say = () => {}, keep = 300, size = 30, bytes = 64 * 1024 * 1024, sent = () => {}}) {
+export function createQueue({api, now, say = () => {}, keep = 300, size = 30, bytes = 64 * 1024 * 1024, sent = () => {}, isStopped = () => false}) {
   const maxKeep = Number.isFinite(Number(keep)) && Number(keep) >= 0 ? Math.floor(Number(keep)) : 300;
   const batchSize = Number.isFinite(Number(size)) && Number(size) >= 1 ? Math.floor(Number(size)) : 30;
   const maxBytes = Number.isFinite(Number(bytes)) && Number(bytes) >= 1 ? Math.floor(Number(bytes)) : 64 * 1024 * 1024;
@@ -16,6 +16,7 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
   const sizes = new WeakMap();
   const receipts = new WeakMap();
   const isObj = v => v !== null && typeof v === 'object';
+  let chainTimer = null;
   function receipt(item) {
     if (!isObj(item)) return Promise.resolve(false);
     return new Promise(resolve => {
@@ -102,7 +103,9 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
   }
   async function flush() {
     if (up.busy || !up.queue.length) return;
+    if (chainTimer) { clearImmediate(chainTimer); chainTimer = null; }
     up.busy = true;
+    let failed = false;
     const items = up.queue.splice(0, batchSize), dropped = [], unsent = [];
     for (const item of items) up.bytes = Math.max(0, up.bytes - Math.max(0, sizeOf(item)));      // odosielané položky už v strope fronty nie sú
     try {
@@ -110,6 +113,7 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
       if (dropped.length) { up.errors++; up.error = 'HTTP 413'; say('Server odmietol príliš veľkú položku (HTTP 413) – ' + dropped.length + ' položiek zahodených.'); }
       else { up.last = now(); up.error = ''; }
     } catch (e) {
+      failed = true;
       up.errors++; up.error = /^HTTP [1-5]\d\d$/.test(e.message) ? e.message : 'network';
     } finally {
       for (const item of items) receipts.get(item)?.(false);
@@ -121,6 +125,11 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
         up.queue.push(...rest);
       }
       up.busy = false;
+      // Po úspešnej dávke hneď zreťaz ďalšiu (bez čakania až 250 ms na setInterval); pri chybe brány
+      // nechaj opakovanie na intervale, aby sa neroztočila tesná slučka.
+      if (!failed && !unsent.length && up.queue.length && !isStopped() && !chainTimer) {
+        chainTimer = setImmediate(() => { chainTimer = null; void flush(); });
+      }
     }
   }
   return {up, flush, receipt};

@@ -468,7 +468,10 @@ export class TiposCollector {
     this.deniedBefore = (Number(st.denied) || 0) < 3 ? (Number(st.denied) || 0) : 0;
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
     this.detailInflight = new Map();               // EventID -> zdieľaná upstream požiadavka (dedup verify/bežného detailu)
+    this.verifyWanted = new Map();                 // EventID -> počet aktívnych C4 verify žiadostí čakajúcich na receipt
     this.verifyCache = new Map();                  // EventID -> {at, detailContents} posledného čerstvého detailu
+    this.verifyPollMs = Math.max(50, Number(d.verifyPollMs) || 1000);
+    this._verifyTimer = null;
     this.verifyPoller = this.S.site === 'synottip' && d.api ? this.attachVerifyPoller() : null;
     this.counts = {}; this.denied = 0; this.session = null; this.bootAt = 0;
     if (this.S.site === 'synottip') {
@@ -831,20 +834,25 @@ export class TiposCollector {
   // zdieľajú jednu upstream požiadavku aj jeden upload na bránu (dedup podľa EventID počas letu).
   // Čas pozorovania sa zaznamená hneď pri prijatí (pred frontou uploadu) a protobuf sa rozborí raz
   // na skutočnú prácu – čakatelia len zdieľajú výsledok, nikdy neparzujú druhýkrát.
-  async _fetchDetail(id) {
+  async _fetchDetail(id, waitForReceipt = false) {
     const rv = await this.get('GetWebStandardEventExt', detailBody(id));
     if (!rv) return null;
     const at = this.d.now();
     const contents = detailContents(rv);
-    await this.d.upload({url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: at});
-    return {rv, at, contents};
+    const needReceipt = waitForReceipt || (this.verifyWanted.get(id) || 0) > 0;
+    const payload = {url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: at};
+    const delivered = needReceipt
+      ? await this.d.upload(payload, {waitForReceipt: true})
+      : await this.d.upload(payload);
+    if (needReceipt && delivered === false) return null;
+    return {rv, at, contents, receiptConfirmed: needReceipt && delivered !== false};
   }
-  async detail(id) {
+  async detail(id, opts) {
     id = String(id);
     this.attempt.set(id, this.d.now());
     let job = this.detailInflight.get(id);
     if (!job) {
-      job = this._fetchDetail(id).finally(() => { if (this.detailInflight.get(id) === job) this.detailInflight.delete(id); });
+      job = this._fetchDetail(id, Boolean(opts?.waitForReceipt)).finally(() => { if (this.detailInflight.get(id) === job) this.detailInflight.delete(id); });
       this.detailInflight.set(id, job);
     }
     const out = await job;
@@ -893,19 +901,30 @@ export class TiposCollector {
         return {ok: true, status: 'fresh_enough', confirmed_at: prev, deduplicated: false};
       }
     }
-    // Gateway vyžaduje capture po dispatchi. Len lístky v tom istom GET môžu zdieľať nový detail.
+    // Gateway vyžaduje capture po dispatchi a synchrónne prijatie detailu (`waitForReceipt: true`)
+    // skôr než odošleme `/api/ingest-verify-result`. Len lístky v tom istom GET môžu zdieľať nový detail.
     const dedup = this.detailInflight.has(id) || !!batch?.has(id);
     let out = batch?.get(id);
-    if (out === undefined || (out && now - out.at > maxAge)) {
-      out = await this.detail(id).catch(() => null);
-      if (batch) batch.set(id, out && {at: out.at, contents: out.contents});
+    if (out === undefined || (out && now - out.at > maxAge) || (out && !out.receiptConfirmed)) {
+      this.verifyWanted.set(id, (this.verifyWanted.get(id) || 0) + 1);
+      try {
+        out = await this.detail(id, {waitForReceipt: true}).catch(() => null);
+        // Súbežný bežný detail mohol nahrať položku asynchrónne pred príchodom verify: opakuj s receiptom.
+        if (out && !out.receiptConfirmed && !this.blocked() && this.d.now() < deadline) {
+          out = await this.detail(id, {waitForReceipt: true}).catch(() => null);
+        }
+      } finally {
+        const left = (this.verifyWanted.get(id) || 1) - 1;
+        if (left <= 0) this.verifyWanted.delete(id); else this.verifyWanted.set(id, left);
+      }
+      if (batch) batch.set(id, out && {at: out.at, contents: out.contents, receiptConfirmed: out.receiptConfirmed});
     }
     const fin = (ok, status) => {
       if (ok) this.stat.verifyOk++; else this.stat.verifyFail++;
       return {ok, status, confirmed_at: out?.at ?? null, deduplicated: dedup};
     };
     if (this.blocked()) return fin(false, 'source_unavailable');
-    if (!out) return fin(false, this.d.now() >= deadline ? 'timeout' : 'fetch_failed');
+    if (!out || !out.receiptConfirmed) return fin(false, this.d.now() >= deadline ? 'timeout' : 'fetch_failed');
     if (this.d.now() >= deadline) return fin(false, 'timeout');
     if (this.d.now() - out.at > maxAge) return fin(false, 'timeout');
     const contents = out.contents;
@@ -1014,37 +1033,51 @@ export class TiposCollector {
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '',
       requests: s.requests, verify_ok: s.verifyOk, verify_fail: s.verifyFail};
   }
+  stop() {
+    this.disposed = true;
+    if (this._verifyTimer) { clearInterval(this._verifyTimer); this._verifyTimer = null; }
+  }
   async run(stopped) {
     let stateAt = 0, waitedForLatency = false;
-    for (;;) {
-      if (stopped() || this.retryDuringPause) return 'stopped';
-      // Iba SYNOTtip prečká latenčnú brzdu v tej istej karte. Sieťový permit ostáva zatvorený.
-      if (this.d.paused?.()) {
-        if (this.S.site !== 'synottip' || this.d.now() < this.blockedUntil ||
-            this.limiter.adjustments.at(-1)?.reason !== 'latency') return 'stopped';
-        waitedForLatency = true;
-        await this.d.sleep(1000);
-        continue;
+    // Nezávislý 1s C4 verify poller (ako nike.mjs): lístky nečakajú 1–3 s za pomalými stranami zoznamu.
+    const timer = this.verifyPoller ? setInterval(() => {
+      if (!stopped() && !this.disposed && !this.blocked() && !this.d.paused?.()) void this.pollVerify();
+    }, this.verifyPollMs) : null;
+    this._verifyTimer = timer;
+    try {
+      for (;;) {
+        if (stopped() || this.retryDuringPause) return 'stopped';
+        // Iba SYNOTtip prečká latenčnú brzdu v tej istej karte. Sieťový permit ostáva zatvorený.
+        if (this.d.paused?.()) {
+          if (this.S.site !== 'synottip' || this.d.now() < this.blockedUntil ||
+              this.limiter.adjustments.at(-1)?.reason !== 'latency') return 'stopped';
+          waitedForLatency = true;
+          await this.d.sleep(1000);
+          continue;
+        }
+        if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
+        const n = this.d.now();
+        if (this.denied >= 3) {          // tri odmietnutia kľúča za sebou (bootstrap aj vypršanie) -> epizóda končí
+          this.d.save && this.d.save({denied: this.deniedBefore + 1, deniedAt: n});
+          return 'page';
+        }
+        if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.S.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+        // Blok (miestny zákaz, 30 min stop, pauza z Retry-After): čakať a nič nežiadať; kartu NEotvárať znova.
+        if (this.blocked()) { await this.d.sleep(Math.min(30, Math.max(1, this.blockedUntil - n)) * 1000); continue; }
+        // Ako pri novej karte: meraj celé aktívne okno, nie čas čakania. Učenie ani tempo sa nemenia.
+        if (waitedForLatency) {
+          this.limiter.reset(this.d.now());
+          waitedForLatency = false;
+        }
+        // Token relácie bootstrapuje get() lenivosťou (_bootstrap); žiadne čakanie na prevádzku stránky.
+        // Verify poller beží mimo step() aj cez 1s časovač: obslúži položky brány bez blokovania zberu;
+        // dedup detailov zaručuje najviac jednu upstream požiadavku na zápas v tom istom rozpočte.
+        if (this.verifyPoller) this.pollVerify();
+        if (!(await this.step())) await this.d.sleep(500);
       }
-      if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
-      const n = this.d.now();
-      if (this.denied >= 3) {          // tri odmietnutia kľúča za sebou (bootstrap aj vypršanie) -> epizóda končí
-        this.d.save && this.d.save({denied: this.deniedBefore + 1, deniedAt: n});
-        return 'page';
-      }
-      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.S.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
-      // Blok (miestny zákaz, 30 min stop, pauza z Retry-After): čakať a nič nežiadať; kartu NEotvárať znova.
-      if (this.blocked()) { await this.d.sleep(Math.min(30, Math.max(1, this.blockedUntil - n)) * 1000); continue; }
-      // Ako pri novej karte: meraj celé aktívne okno, nie čas čakania. Učenie ani tempo sa nemenia.
-      if (waitedForLatency) {
-        this.limiter.reset(this.d.now());
-        waitedForLatency = false;
-      }
-      // Token relácie bootstrapuje get() lenivosťou (_bootstrap); žiadne čakanie na prevádzku stránky.
-      // Verify poller beží mimo step(): obslúži položky brány bez blokovania bežného zberu; dedup detailov
-      // zaručuje najviac jednu upstream požiadavku na zápas a obe cesty čakajú v tej istej sérii tempa.
-      if (this.verifyPoller) this.pollVerify();
-      if (!(await this.step())) await this.d.sleep(500);
+    } finally {
+      if (timer) clearInterval(timer);
+      if (this._verifyTimer === timer) this._verifyTimer = null;
     }
   }
 }

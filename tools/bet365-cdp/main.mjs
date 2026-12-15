@@ -196,7 +196,7 @@ async function api(pathname, init = {}) {
 }
 // Fronta odosielania je v queue.mjs (rovnaké pravidlá pre všetky odpovede servera, vrátane 413 = príliš veľká dávka sa rozdelí).
 // Interný prenos na bránu sa pripíše stránke položky (podiel gzip tela podľa veľkosti JSON položky).
-const {up, flush, receipt} = createQueue({api, now, say, sent: (items, sizeOf, wire, ok) => {
+const {up, flush, receipt} = createQueue({api, now, say, isStopped: () => shuttingDown, sent: (items, sizeOf, wire, ok) => {
   const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
   for (const i of items) {
     const m = METERS.get(markerSite(i.url, i.via));
@@ -271,11 +271,12 @@ if (REC.sec) setInterval(recDump, REC.sec * 1000);
 // Hlásenia blokácie majú vlastnú cestu s potvrdením (plan.mjs): vo fronte s kurzami sa ich prijatie nedozvie.
 // Zároveň zakladajú miestny zákaz, aby sa stránka nezbierala ani po reštarte.
 const POSTER = createMarkerPoster({api, now, say, onok: item => { const s = markerSite(item.url, item.via); if (s) DENY.confirm(s); }});
-const upload = async (item, waitForReceipt = false) => {
+const wantReceipt = opts => opts === true || (opts !== null && typeof opts === 'object' && opts.waitForReceipt === true);
+const upload = async (item, opts = false) => {
   const url = String(item.url || '');
   if (!url.endsWith('/__surebet_blocked')) {
     recKeep(item);
-    if (waitForReceipt === true) return receipt(item);
+    if (wantReceipt(opts)) return receipt(item);
     up.queue.push(item);
     return flush();
   }
@@ -638,8 +639,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
         generation = await claimNikeEpisode(pendingClaim);
         pendingClaim = null;
         ownedGeneration = box.generation = generation;
-        report = item => upload({...item, captured_at: item.captured_at ?? now(), generation},
-          item.url.includes('/boxes/extended/sport-event-id?'));
+        report = (item, opts) => upload({...item, captured_at: item.captured_at ?? now(), generation}, opts);
         await report({url: NIKE_ORIGIN + '/__surebet_state', data: {nike_lifecycle: 'reconnecting'}});
       }
       ledger = new ResourceLedger();
@@ -696,9 +696,12 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
 // (JSESSIONID); kolektor potom volá REST ponuku fetchom z tejto stránky. Bez relácie API vracia
 // 401 SESSION_DOES_NOT_EXIST (príčina pôvodných 401 natívneho anonymného klienta, 6.12.2026).
 const tipsport = {collector: null, connected: false};
-let verify = {};
+let verify = {}, verifyBusy = false;
 async function loadVerify() {
+  if (verifyBusy || shuttingDown) return;
+  verifyBusy = true;
   try { const r = await api('/api/ingest-verify'); verify = r.ok ? await r.json() : {}; } catch { verify = {}; }
+  finally { verifyBusy = false; }
 }
 async function tipsportLoop() {
   // Schválená trasa/rozpočet sa berie z tej istej centrálnej konfigurácie ako všetky ostatné zdroje
@@ -712,7 +715,7 @@ async function tipsportLoop() {
   const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: siteCfg('tipsport'), bookConfig,
     ...gatewayVerification(api, (...args) => METERS.get('tipsport')?.internal(...args)),
     off: () => !GATE.gateway() || off('tipsport'), networkPaced: true, ...collectorState('tipsport')};
-  setInterval(loadVerify, 2000);
+  setInterval(loadVerify, 500);
   let retries = 0;                                // neúspešné/krátke epizódy za sebou -> rastúca pauza (5 s .. 15 min)
   for (;;) {
     if (d.off() || d.paused()) { await sleep(5000); continue; }
@@ -838,7 +841,7 @@ function stakeStaleWarn() {
   stakeStaleWarn.told = true;
   say('Stake: položky mimo aktívnej generácie sa neodosielajú (zastaraná/možná generácia).');
 }
-async function stakeUpload(item, capturedLease) {
+async function stakeUpload(item, capturedLease, opts = false) {
   const url = String(item && item.url || '');
   // Root generácia epizódy pre VŠETKY stake položky (aj deny/state/traffic markery): striktný fencing brány
   // ich bez nej zahodí. Vyznačuje sa generácia epizódy pri emisii – stop ACK/marker zhasnutej epizódy nesie
@@ -860,9 +863,9 @@ async function stakeUpload(item, capturedLease) {
     // Proveniencia: kurz musí prísť z PRESNE toho istého lease objektu, ktorý kartu otvoril (nie z aktuálneho
     // meniteľného lease) – inak sa neodošle. Vyznačí sa generáciou GRANTU; staré zachytenie sa nikdy nepreznačí.
     const r = acceptOddsCapture(item, {capturedLease, currentLease: stakeLc.lease(), phase: stakeLc.phase, currentGen: stakeServerGen()});
-    if (!r.ok) { stakeStaleWarn(); return; }
+    if (!r.ok) { stakeStaleWarn(); return false; }
   }
-  return upload(item);
+  return upload(item, opts);
 }
 
 // --- Stake epizodický grant (CAS voči bráne). Záznam epizódy je jediná perzistovaná autorita pokračovania:
@@ -1009,7 +1012,7 @@ async function stakeLoop() {
         stakeLc.lease() !== lease || (isServerGeneration(stakeServerGen()) && stakeServerGen() > lease.serverGen) ||
         tab.closed || !!ledger.incomplete;
       const col = new StakeCollector({...d, off: lost, networkPaced: true, generation: lease.serverGen,
-        evalAsync: e => tab.evaluateAsync(e, 30000), upload: item => stakeUpload(item, lease)});
+        evalAsync: e => tab.evaluateAsync(e, 30000), upload: (item, opts) => stakeUpload(item, lease, opts)});
       if (!networkPacedConfirmed(col)) {
         if (!stake.toldPaced) {
           stake.toldPaced = true;
@@ -1140,7 +1143,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       else if (!holder.told) { holder.told = true; say(S.label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
     } finally {
       holder.connected = false; holder.collector = null; holder.budgetSample = null; holder.ledger = null;
-      if (col) col.disposed = true;
+      if (col) { if (typeof col.stop === 'function') col.stop(); else col.disposed = true; }
       // Intercept sa odpojí len po preukázanom zániku targetu; inak relácia ostane na živej karte a zdroj
       // sa zastaví (fail closed), aby stránka neposielala HTTP bez Fetch.
       const gone = await closeOwnTarget(tab);
@@ -1322,7 +1325,7 @@ async function main() {
     await sleep(5000);
   }
 }
-export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget};
+export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload};
 if (process.env.SUREBET_MAIN_NO_AUTOSTART !== '1') {
   main().catch(e => { console.error(e.message || e); process.exit(1); });
 }
