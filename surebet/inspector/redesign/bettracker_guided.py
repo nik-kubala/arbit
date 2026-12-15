@@ -119,7 +119,7 @@ def risk(db, now, op, proof, data):
     else:
         _cents = None
     _blocks, _warnings = policy_check(db, row, now, stakes_cents=_cents, exclude_op=op,
-                                      accepted_legs=proof.get('accepted'))
+                                      accepted_legs=proof.get('accepted'), ages=proof.get('ages'))
     if _blocks:
         block('policy', 'infeasible', _blocks)
     other = _overlap(db, op, row)
@@ -156,7 +156,9 @@ def _quote(tx, proof, selected, rules, stats):
     from .bettracker_policy import filter_variants
     _acc_cents = [(a.get('currency'), a.get('scale', 2)) for a in selected]
     _allowed, _rejected, _pwarns = filter_variants(tx.db, proof['row'], tx.now,
-                                                   result['variants'], _acc_cents, exclude_op=tx.op)
+                                                   result['variants'], _acc_cents, exclude_op=tx.op,
+                                                   accepted_legs=proof.get('accepted'),
+                                                   ages=proof.get('ages'))
     if not _allowed:
         block('policy', 'infeasible', _rejected or [dict(field='policy_no_variant')])
     result = dict(result, variants=_allowed)
