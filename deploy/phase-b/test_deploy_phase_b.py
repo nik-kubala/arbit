@@ -97,7 +97,10 @@ def run_script(
 
 class TestStaticShellAndSecrets(unittest.TestCase):
     def test_all_shell_scripts_pass_bash_n_and_are_executable(self) -> None:
-        scripts = sorted(PHASE_B_DIR.rglob("*.sh"))
+        all_scripts = sorted(PHASE_B_DIR.rglob("*.sh"))
+        baseline_scripts = [
+            p for p in all_scripts if "readonly-pilot" not in p.relative_to(PHASE_B_DIR).parts
+        ]
         expected = {
             PROVISION_SCRIPT,
             VERIFY_SCRIPT,
@@ -107,8 +110,8 @@ class TestStaticShellAndSecrets(unittest.TestCase):
             XVFB_SCRIPT,
             VNC_HELPER_SCRIPT,
         }
-        self.assertEqual(set(scripts), expected)
-        for script in scripts:
+        self.assertEqual(set(baseline_scripts), expected)
+        for script in all_scripts:
             res = subprocess.run(
                 ["bash", "-n", str(script)],
                 capture_output=True,

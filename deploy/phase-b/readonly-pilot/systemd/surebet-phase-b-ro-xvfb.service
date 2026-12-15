@@ -1,0 +1,69 @@
+[Unit]
+Description=Surebet Phase B Read-Only Pilot on-demand Xvfb display (:99, 0 RAM when idle)
+# Bound to proxmox2 resource guard: if collection-guard triggers STOP, systemd immediately stops Xvfb.
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
+# Stop immediately when no VNC or read-only probe unit depends on it (0 RAM when idle).
+StopWhenUnneeded=yes
+ConditionPathExists=/etc/surebet-phase-b/readonly-pilot.env
+
+[Service]
+Type=simple
+Slice=surebet-phase-b.slice
+User=surebet-exec
+Group=surebet-exec
+Environment=PHASE_B_RO_DISPLAY=:99
+Environment=PHASE_B_RO_XVFB_SCREEN=1280x1024x24
+Environment=PHASE_B_RO_STATE_DIR=/var/lib/surebet-phase-b
+Environment=PHASE_B_RO_XAUTH_FILE=/var/lib/surebet-phase-b/x11/phase-b-ro.xauth
+Environment=PHASE_B_PYTHON=/usr/bin/python3
+EnvironmentFile=/etc/surebet-phase-b/readonly-pilot.env
+# PrivateTmp hides host /tmp/.X11-unix; `!` creates it inside the private namespace shared via JoinsNamespaceOf=.
+ExecStartPre=!/usr/bin/install -d -m 1777 /tmp/.X11-unix
+ExecStart=/opt/surebet-phase-b/readonly-pilot/bin/xvfb-ro-run.sh
+# Wait deterministically for both /tmp/.X11-unix/X99 and atomic xauth cookie before dependent VNC/probe starts.
+ExecStartPost=/opt/surebet-phase-b/readonly-pilot/bin/xvfb-ro-run.sh --wait-ready --timeout 15
+Restart=no
+TimeoutStartSec=20s
+TimeoutStopSec=15s
+
+# Hard resource caps within surebet-phase-b.slice (0 swap).
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=50%
+CPUWeight=10
+IOWeight=10
+TasksMax=64
+OOMPolicy=kill
+OOMScoreAdjust=600
+
+# Strict systemd sandbox and total isolation from surebet-server scrapers.
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b
+ReadWritePaths=/var/lib/surebet-phase-b/x11
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+# No [Install] section: never auto-started at boot; started strictly on demand.

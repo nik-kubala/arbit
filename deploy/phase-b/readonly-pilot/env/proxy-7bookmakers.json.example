@@ -1,0 +1,58 @@
+{
+  "FortunaSK": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  },
+  "NikeSK": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  },
+  "Tipos": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  },
+  "Synottip": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  },
+  "TipsportSK": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  },
+  "Stake": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  },
+  "MonacoBetSK": {
+    "mode": "proxy",
+    "type": "http",
+    "host": "<redacted_host>",
+    "port": 8080,
+    "username": "<redacted_user>",
+    "password": "<redacted_pass>"
+  }
+}
