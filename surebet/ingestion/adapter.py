@@ -134,15 +134,21 @@ class BatchBuilder:
         for it in items:
             old = prev.get(it.id)
             moved: list[tuple[str, str, float]] | None = []
+            sent: dict[str, float] | None = None
+            regressed = False
             if not (snapshot or old is None or old[0] != it.token) and it.markets is not None \
-                    and it.markets is not old[2]:
+                    and it.markets is not old[2] and it.markets != old[2]:
                 sent = dict(old[2] or ())
                 for mid, t in it.markets:
-                    if mid not in sent:          # trh, ktorý čitateľ nepozná: pošle sa celý zápas
+                    prev_t = sent.get(mid)
+                    if prev_t is None:          # trh, ktorý čitateľ nepozná: pošle sa celý zápas
                         moved = None
                         break
-                    if t > sent[mid]:            # len posun dopredu; oneskorený starší čas nič nevracia
+                    if t > prev_t:              # len posun dopredu; oneskorený starší čas nič nevracia
                         moved.append((it.id, mid, t))
+                        sent[mid] = t
+                    elif t != prev_t:
+                        regressed = True
             if snapshot or old is None or old[0] != it.token or moved is None:
                 fx = it.make()
                 fixtures.append(fx)
@@ -152,16 +158,15 @@ class BatchBuilder:
             if it.confirmed_at > at:
                 confirmed.append((it.id, it.confirmed_at))
                 at = it.confirmed_at
-            market_confirmed.extend(moved)
-            if it.markets is None or it.markets is old[2]:
-                tracked_markets = old[2]
+            if moved:
+                market_confirmed.extend(moved)
+                if (not regressed and type(it.markets) is tuple and len(it.markets) == len(sent)
+                        and len({mid for mid, _ in it.markets}) == len(sent)):
+                    tracked_markets = it.markets
+                else:
+                    tracked_markets = tuple(sent.items())
             else:
-                sent_map = dict(old[2] or ())
-                for mid, t in it.markets:
-                    prev_t = sent_map.get(mid)
-                    if prev_t is None or t > prev_t:
-                        sent_map[mid] = t
-                tracked_markets = tuple(sent_map.items())
+                tracked_markets = old[2]
             cur[it.id] = (it.token, at, tracked_markets)
         removed = () if snapshot else tuple(i for i in prev if i not in cur)
         self._sent = cur

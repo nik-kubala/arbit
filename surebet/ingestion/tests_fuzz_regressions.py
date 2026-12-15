@@ -231,6 +231,63 @@ class OddsStoreAndContractRegressionTests(unittest.TestCase):
         b4 = bb.build([Item("f1", tok, t0 + 10.0, lambda: fx0, markets=(("m1", t0 + 10.0),))], Health(True, "ok", (), 60.0))
         self.assertEqual(b4.market_confirmed, ())
 
+    def test_batch_builder_mixed_forward_and_regressed_or_partial_markets_preserve_max(self):
+        t0 = BASE_NOW
+        bb = BatchBuilder("BookA", "prematch", clock=lambda: t0)
+        fx0 = _fx("f1", t0)
+        tok = Same(("f1",))
+        bb.build(
+            [Item("f1", tok, t0, lambda: fx0, markets=(("m1", t0 + 30.0), ("m2", t0 + 10.0)))],
+            Health(True, "ok", (), 60.0),
+        )
+        # m1 regresses (t0 + 5 < t0 + 30) while m2 advances (t0 + 25 > t0 + 10)
+        b2 = bb.build(
+            [Item("f1", tok, t0 + 25.0, lambda: fx0, markets=(("m1", t0 + 5.0), ("m2", t0 + 25.0)))],
+            Health(True, "ok", (), 60.0),
+        )
+        self.assertEqual(b2.market_confirmed, (("f1", "m2", t0 + 25.0),))
+        # m1 must still retain t0 + 30.0 so a subsequent t0 + 15.0 is NOT re-emitted
+        b3 = bb.build(
+            [Item("f1", tok, t0 + 25.0, lambda: fx0, markets=(("m1", t0 + 15.0), ("m2", t0 + 25.0)))],
+            Health(True, "ok", (), 60.0),
+        )
+        self.assertEqual(b3.market_confirmed, ())
+        # Partial tuple advancing only m2 must NOT drop m1's tracked max timestamp
+        b4 = bb.build(
+            [Item("f1", tok, t0 + 40.0, lambda: fx0, markets=(("m2", t0 + 40.0),))],
+            Health(True, "ok", (), 60.0),
+        )
+        self.assertEqual(b4.market_confirmed, (("f1", "m2", t0 + 40.0),))
+        b5 = bb.build(
+            [Item("f1", tok, t0 + 40.0, lambda: fx0, markets=(("m1", t0 + 20.0), ("m2", t0 + 40.0)))],
+            Health(True, "ok", (), 60.0),
+        )
+        self.assertEqual(b5.market_confirmed, ())
+        # Pure monotonic forward update reuses caller tuple without allocation churn
+        mono = (("m1", t0 + 50.0), ("m2", t0 + 50.0))
+        b6 = bb.build([Item("f1", tok, t0 + 50.0, lambda: fx0, markets=mono)], Health(True, "ok", (), 60.0))
+        self.assertEqual(b6.market_confirmed, (("f1", "m1", t0 + 50.0), ("f1", "m2", t0 + 50.0)))
+        self.assertIs(bb._sent["f1"][2], mono)
+        # NaN timestamp alongside an advancing market MUST NOT poison self._sent
+        b7 = bb.build(
+            [Item("f1", tok, t0 + 60.0, lambda: fx0, markets=(("m1", float("nan")), ("m2", t0 + 60.0)))],
+            Health(True, "ok", (), 60.0),
+        )
+        self.assertEqual(b7.market_confirmed, (("f1", "m2", t0 + 60.0),))
+        b8 = bb.build(
+            [Item("f1", tok, t0 + 70.0, lambda: fx0, markets=(("m1", t0 + 70.0), ("m2", t0 + 60.0)))],
+            Health(True, "ok", (), 60.0),
+        )
+        self.assertEqual(b8.market_confirmed, (("f1", "m1", t0 + 70.0),))
+        # Mutable list caller MUST NOT be aliased into self._sent
+        mutable = [("m1", t0 + 80.0), ("m2", t0 + 80.0)]
+        b9 = bb.build([Item("f1", tok, t0 + 80.0, lambda: fx0, markets=mutable)], Health(True, "ok", (), 60.0))
+        self.assertEqual(b9.market_confirmed, (("f1", "m1", t0 + 80.0), ("f1", "m2", t0 + 80.0)))
+        self.assertIsInstance(bb._sent["f1"][2], tuple)
+        mutable[0] = ("m1", 0.0)
+        b10 = bb.build([Item("f1", tok, t0 + 80.0, lambda: fx0, markets=(("m1", t0 + 75.0), ("m2", t0 + 80.0)))], Health(True, "ok", (), 60.0))
+        self.assertEqual(b10.market_confirmed, ())
+
     def test_merge_partial_and_authoritative_ignores_non_finite_timestamps(self):
         m1 = _market("m1", confirmed_at=100.0)
         m2 = _market("m2", confirmed_at=120.0)
