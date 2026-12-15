@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Deterministic, 100% offline zero-dependency build & verification script for
+# surebet-scanner's native Rust accelerator (macOS ARM64 .dylib & Linux x86_64 .so).
+# MSRV: Rust 1.85.0 (compatible with Debian 13 trixie `apt install rustc`).
+#
+# Usage:
+#   ./tools/build_native.sh          # Build optimized cdylib -> native/build/lib_surebet_native.{dylib,so}
+#   ./tools/build_native.sh --test   # Build & run Rust unit tests (debug-assertions + overflow-checks)
+#   ./tools/build_native.sh --clippy # Run clippy-driver with -D warnings
+#   ./tools/build_native.sh --asan   # Compile staticlib + C11 ASan+UBSan FFI harness and run it
+#   ./tools/build_native.sh --all    # Run release build + --test + --clippy + --asan
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+NATIVE_DIR="${REPO_ROOT}/native"
+SRC_ROOT="${NATIVE_DIR}/src/lib.rs"
+INCLUDE_DIR="${NATIVE_DIR}/include"
+BUILD_DIR="${NATIVE_DIR}/build"
+HARNESS_C="${NATIVE_DIR}/tests/ffi_asan_harness.c"
+
+UNAME_S="$(uname -s)"
+case "${UNAME_S}" in
+    Darwin)
+        LIB_EXT="dylib"
+        ASAN_EXTRA_LIBS=()
+        ;;
+    Linux)
+        LIB_EXT="so"
+        ASAN_EXTRA_LIBS=(-lpthread -ldl -lm)
+        ;;
+    *)
+        echo "Unsupported OS: ${UNAME_S}" >&2
+        exit 1
+        ;;
+esac
+
+OUT_LIB="${BUILD_DIR}/lib_surebet_native.${LIB_EXT}"
+TEST_BIN="${BUILD_DIR}/surebet_native_tests"
+CLIPPY_OUT="${BUILD_DIR}/lib_surebet_native_clippy.${LIB_EXT}"
+ASAN_STATIC="${BUILD_DIR}/libsurebet_native_asan.a"
+HARNESS_BIN="${BUILD_DIR}/ffi_asan_harness"
+
+cleanup() {
+    rm -f "${TEST_BIN}" "${CLIPPY_OUT}" "${ASAN_STATIC}" "${HARNESS_BIN}"
+    rm -rf "${HARNESS_BIN}.dSYM" "${TEST_BIN}.dSYM"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "${BUILD_DIR}"
+
+require_tool() {
+    local tool="$1"
+    local hint="$2"
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+        echo "Error: required tool '${tool}' not found in PATH. ${hint}" >&2
+        exit 127
+    fi
+}
+
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+    else
+        echo 0
+    fi
+}
+
+do_build() {
+    require_tool rustc "Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)."
+    local t0 t1 elapsed
+    t0="$(now_ms)"
+    rustc --edition=2021 \
+        --crate-name surebet_native \
+        --crate-type cdylib \
+        -C opt-level=3 \
+        -C lto=thin \
+        -C codegen-units=1 \
+        -D warnings \
+        -o "${OUT_LIB}" \
+        "${SRC_ROOT}"
+    t1="$(now_ms)"
+    elapsed=$((t1 - t0))
+    echo "[build] OK (${elapsed} ms) -> ${OUT_LIB}"
+}
+
+do_test() {
+    require_tool rustc "Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)."
+    local t0 t1 elapsed
+    t0="$(now_ms)"
+    rustc --edition=2021 \
+        --crate-name surebet_native \
+        --test \
+        -C debug-assertions=yes \
+        -C overflow-checks=yes \
+        -D warnings \
+        -o "${TEST_BIN}" \
+        "${SRC_ROOT}"
+    t1="$(now_ms)"
+    elapsed=$((t1 - t0))
+    echo "[test] compiled (${elapsed} ms), running unit tests..."
+    "${TEST_BIN}"
+}
+
+do_clippy() {
+    require_tool clippy-driver "Install clippy (rustup component add clippy; Debian apt rustc may omit clippy-driver)."
+    local t0 t1 elapsed
+    t0="$(now_ms)"
+    clippy-driver --edition=2021 \
+        --crate-name surebet_native \
+        --crate-type cdylib \
+        -D warnings \
+        -o "${CLIPPY_OUT}" \
+        "${SRC_ROOT}"
+    t1="$(now_ms)"
+    elapsed=$((t1 - t0))
+    echo "[clippy] OK (${elapsed} ms, 0 warnings)"
+}
+
+do_asan() {
+    require_tool rustc "Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)."
+    require_tool cc "Install a C11 compiler with ASan/UBSan support (clang or gcc)."
+    local t0 t1 elapsed
+    t0="$(now_ms)"
+    rustc --edition=2021 \
+        --crate-name surebet_native \
+        --crate-type staticlib \
+        -C opt-level=1 \
+        -C debuginfo=2 \
+        -C debug-assertions=yes \
+        -C overflow-checks=yes \
+        -D warnings \
+        -o "${ASAN_STATIC}" \
+        "${SRC_ROOT}"
+    cc -std=c11 -O1 -g \
+        -Wall -Wextra -Werror \
+        -fsanitize=address,undefined \
+        -fno-omit-frame-pointer \
+        -I"${INCLUDE_DIR}" \
+        "${HARNESS_C}" \
+        "${ASAN_STATIC}" \
+        ${ASAN_EXTRA_LIBS[@]+"${ASAN_EXTRA_LIBS[@]}"} \
+        -o "${HARNESS_BIN}"
+    t1="$(now_ms)"
+    elapsed=$((t1 - t0))
+    echo "[asan] compiled (${elapsed} ms), running C11 ASan+UBSan FFI harness..."
+    ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "${HARNESS_BIN}"
+}
+
+if [[ $# -eq 0 ]]; then
+    do_build
+    exit 0
+fi
+
+RUN_BUILD=0
+RUN_TEST=0
+RUN_CLIPPY=0
+RUN_ASAN=0
+
+for arg in "$@"; do
+    case "${arg}" in
+        --build)  RUN_BUILD=1 ;;
+        --test)   RUN_TEST=1 ;;
+        --clippy) RUN_CLIPPY=1 ;;
+        --asan)   RUN_ASAN=1 ;;
+        --all)
+            RUN_BUILD=1
+            RUN_TEST=1
+            RUN_CLIPPY=1
+            RUN_ASAN=1
+            ;;
+        -h|--help)
+            sed -n '2,12p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: ${arg}" >&2
+            exit 2
+            ;;
+    esac
+done
+
+[[ ${RUN_BUILD} -eq 1 ]]  && do_build
+[[ ${RUN_TEST} -eq 1 ]]   && do_test
+[[ ${RUN_CLIPPY} -eq 1 ]] && do_clippy
+[[ ${RUN_ASAN} -eq 1 ]]   && do_asan
+exit 0

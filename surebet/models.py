@@ -51,6 +51,9 @@ class _SnapshotQuote:
 
 
 _projections = count(1)
+# Identita obsahu `_data` jedného natívneho pohľadu (heartbeat `reconfirm`/`retime` ju zdedí);
+# natívne signatúry (`incremental._NativeSigMap`) podľa nej preskočia nezmenené časti.
+_data_ids = count(1)
 _materialize = RLock()
 
 
@@ -85,7 +88,7 @@ def _uniq_sorted(seq: tuple) -> tuple:
     return (first,)
 
 
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
+@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False, repr=False)
 class SnapshotMarkets(Mapping):
     """Ceny a ich pôvod sa nemenia po heartbeate. Deadline patrí konkrétnemu pohľadu.
 
@@ -103,6 +106,7 @@ class SnapshotMarkets(Mapping):
     _slot_expiries: tuple = ()
     _slot_updates: tuple = ()
     _meta: tuple | None = None
+    _data_id: int = 0
     _view: Mapping | None = field(default=None, init=False)
     _mcache: dict | None = field(default=None, init=False)
     _keys_cache: tuple | None = field(default=None, init=False)
@@ -111,18 +115,18 @@ class SnapshotMarkets(Mapping):
     @classmethod
     def native(cls, data, deadline, revision, expiries, updates, meta=None):
         rows = MappingProxyType({m: (qs if type(qs) is tuple else tuple(qs)) for m, qs in data.items()})
-        return cls._timed(rows, deadline, revision, expiries, updates, meta)
+        return cls._timed(rows, deadline, revision, expiries, updates, meta, next(_data_ids))
 
     @classmethod
-    def _timed(cls, rows, deadline, revision, expiries, updates, meta=None):
+    def _timed(cls, rows, deadline, revision, expiries, updates, meta=None, data_id: int = 0):
         ends = expiries if type(expiries) is tuple else tuple(expiries)
         times = updates if type(updates) is tuple else tuple(updates)
         return cls((next(_projections), revision), (deadline,), _uniq_sorted(ends),
-                   _uniq_sorted(times), rows, (), ends, times, meta)
+                   _uniq_sorted(times), rows, (), ends, times, meta, data_id)
 
     def reconfirm(self, deadline, revision, expiries, updates):
         assert self.single and len(updates) == len(expiries) == len(self._slot_updates)
-        out = self._timed(self._data, deadline, revision, expiries, updates, self._meta)
+        out = self._timed(self._data, deadline, revision, expiries, updates, self._meta, self._data_id)
         if self._swap_rev is not None:
             object.__setattr__(out, '_swap_rev', self._swap_rev)
         return out
@@ -136,7 +140,7 @@ class SnapshotMarkets(Mapping):
         if self.deadlines == (deadline,):
             return self
         out = SnapshotMarkets(self.revision, (deadline,), self.expiries, self.updates, self._data,
-                              (), self._slot_expiries, self._slot_updates, self._meta)
+                              (), self._slot_expiries, self._slot_updates, self._meta, self._data_id)
         if self._swap_rev is not None:
             object.__setattr__(out, '_swap_rev', self._swap_rev)
         return out
