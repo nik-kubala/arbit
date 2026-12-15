@@ -73,8 +73,11 @@ class PrefillPassiveStatusTests(unittest.TestCase):
         self.assertIsInstance(body['open_guest_windows'], int)
         self.assertIsInstance(body['open_guest_window_warning'], bool)
         self.assertIsInstance(body['active_books'], list)
-        self.assertIs(body['profile_empty_slip_click_supported'], False)
-        self.assertIs(body['empty_slip_guard'], False)
+        self.assertEqual(
+            body['profile_empty_slip_click_supported'],
+            dict(prefill.PROFILE_EMPTY_SLIP_CLICK_SUPPORTED),
+        )
+        self.assertIs(body['empty_slip_guard'], True)
 
         # Nikdy nevracia žiadne súborové cesty ani tajomstvá.
         dumped = json.dumps(body)

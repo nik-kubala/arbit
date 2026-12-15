@@ -127,8 +127,18 @@ class PrefillTest(unittest.TestCase):
                    event_name='Chicago - Utah', selection_name='Chicago', native_start=1797120000,
                    deep_link=dict(event_url=url))
         self.assertEqual(guest_target(leg), 'Chicago')
-        for change in (dict(selection_id='5'), dict(type_id='1'), dict(market_id=fid+':mkt1'),
-                       dict(native_start=1797120001), dict(deep_link=dict(event_url=url+'?bet=1'))):
+        # Betradar/lined market_id with numeric extId is valid for the same fixture UUID.
+        self.assertEqual(guest_target(dict(leg, market_id=fid + ':mkt88000406')), 'Chicago')
+        for change in (
+            dict(selection_id='5'),
+            dict(type_id='1'),
+            dict(market_id='00000000-0000-0000-0000-000000000000:mkt406'),
+            dict(market_id=fid + ':mkt0'),
+            dict(market_id=fid + ':tpl406'),
+            dict(market_id=fid + ':mkt'),
+            dict(native_start=1797120001),
+            dict(deep_link=dict(event_url=url + '?bet=1')),
+        ):
             with self.assertRaises(ValueError):
                 guest_target(dict(leg, **change))
         leg.update(bookmaker='TipsportSK', fixture='8404731', market_id='2310678482',
@@ -467,6 +477,8 @@ class PrefillTest(unittest.TestCase):
         self.assertNotIn('secret', out[1]['message'])
         self.assertEqual(out[2]['status'], 'failed')
         self.assertNotIn('secret', out[2]['message'])
+        for t in threads:
+            t._cancel.set()
         for t in threads:
             t.join(timeout=2)
 
@@ -812,6 +824,26 @@ class PrefillTest(unittest.TestCase):
         self.assertIs(res.get('event'), True, res)
         self.assertEqual(f_page.wait_for_function.call_args.kwargs['arg'], ['Alpha', 'Beta'])
 
+        # P1-2: inspect_attempt Tipos & Synottip match en-dash event_name against hyphen DOM title
+        for book, host in (('Tipos', 'tipkurz.etipos.sk'), ('Synottip', 'sport.synottip.sk')):
+            with self.subTest(betsys_endash=book):
+                b_url = f'https://{host}/zapas/555cxx123'
+                b_page = Mock(url=b_url)
+                b_page.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                title_loc = Mock()
+                title_loc.inner_text.return_value = 'Alpha - Beta'
+                cookie_loc = Mock()
+                cookie_loc.wait_for.side_effect = BrowserTimeout('no banner')
+                cookie_loc.filter.return_value.wait_for.side_effect = BrowserTimeout('no banner')
+                b_page.locator.side_effect = lambda sel, tl=title_loc, cl=cookie_loc: (
+                    tl if sel == '.event-detail-title' else cl
+                )
+                b_res = inspect_attempt(b_page, dict(
+                    bookmaker=book, pick=False, event_name='Alpha \u2013 Beta',
+                    deep_link=dict(event_url=b_url),
+                ))
+                self.assertIs(b_res.get('event'), True, b_res)
+
     def _tipsport_leg(self, start_dt, *, event_name='Liaoning Flying Leopards - Beijing Ducks',
                       competition='CBA', fixture='8424987'):
         return dict(
@@ -1013,6 +1045,980 @@ class PrefillTest(unittest.TestCase):
         for name, cands in unsafe_cases:
             with self.subTest(unsafe=name):
                 self.assertIsNone(_select_tipsport_candidate(cands, leg, now=now_ts))
+
+    def _confirmed_pick_bundle(self, leg, *, sport='soccer'):
+        from prefill import FIELDS
+        now = time.time()
+        other = dict(
+            bookmaker='FortunaSK' if leg['bookmaker'] != 'FortunaSK' else 'NikeSK',
+            source='prematch',
+            fixture='ufo:mtch:other1-01' if leg['bookmaker'] != 'FortunaSK' else '99999',
+            market_id='ufo:mkt:other1-01-m1' if leg['bookmaker'] != 'FortunaSK' else '88888',
+            selection_id='ufo:opt:other1-01-m1-s1' if leg['bookmaker'] != 'FortunaSK' else '49',
+            outcome='away',
+            price=2.1,
+            event_name=leg['event_name'],
+            market_name=leg['market_name'],
+            selection_name='Beta',
+            native_start=leg['native_start'],
+            native_competition=leg['native_competition'],
+            type_id='00-00',
+            deep_link=dict(
+                bookmaker='FortunaSK' if leg['bookmaker'] != 'FortunaSK' else 'NikeSK',
+                native_event_id='ufo:mtch:other1-01' if leg['bookmaker'] != 'FortunaSK' else '99999',
+                native_market_id='ufo:mkt:other1-01-m1' if leg['bookmaker'] != 'FortunaSK' else '88888',
+                native_selection_id='ufo:opt:other1-01-m1-s1' if leg['bookmaker'] != 'FortunaSK' else '49',
+                event_url='https://www.ifortuna.sk/stavkovanie/futbal/a-b?filter=all&tab=offer',
+            ),
+        )
+        legs = [leg, other]
+        proof = dict(
+            status='confirmed', force_fresh=True, guarantee_verified=True, quotes_fresh=True,
+            episode_since=now - 20, generation=4,
+        )
+        alloc_legs = [dict(l, stake=50.0) for l in legs]
+        row = dict(
+            key='k', active_since=now - 20, state='active', identity_verified=True,
+            identity_valid_until=now + 60, live=False, actionable=True, actionable_until=now + 60,
+            settlement_status='compatible', event={'sport': sport}, revalidation=proof.copy(),
+            legs=legs, allocation=dict(valid=True, guarantee_safe=True, legs=alloc_legs),
+        )
+        result = dict(ok=True, key='k', revalidation=proof,
+                      state=dict(running=True, eligibility={'ok': True}, opportunities=[row]))
+        request = dict(
+            key='k', episode=now - 20, until=now + 30, index=0,
+            legs=[[l.get(k) for k in FIELDS] for l in legs],
+        )
+        return request, result
+
+    def test_match_sports_and_betsys_markets_for_both_tipos_and_synottip(self):
+        from prefill import MATCH_SPORTS, _betsys_tabs, attempt_leg, card_route, inspect_attempt
+
+        for sp, label in (('soccer', 'Futbal'), ('basketball', 'Basketbal'), ('handball', 'Hádzaná'),
+                          ('icehockey', 'Hokej'), ('tennis', 'Tenis'), ('volleyball', 'Volejbal'),
+                          ('tabletennis', 'Stolný tenis')):
+            self.assertEqual(MATCH_SPORTS.get(sp), label)
+
+        now = time.time()
+        valid_cases = [
+            ('soccer', '19', 'Zápas', '1'),
+            ('soccer', '64', '1. polčas', '0'),
+            ('soccer', '81', '2. polčas', 'X'),
+            ('tennis', '2', 'Víťaz zápasu', '1'),
+            ('volleyball', '2', 'Víťaz zápasu', '2'),
+            ('tabletennis', '2', 'Víťaz zápasu', '1'),
+            ('basketball', '13', 'Víťaz (vrátane predĺženia)', '1'),
+            ('icehockey', '100', 'Víťaz (vrátane predĺženia a nájazdov)', '2'),
+            ('soccer', '24', 'Handicap', 'Tím 1 (-1.5)'),
+            ('soccer', '68', '1. polčas - handicap', 'Tím 2 (+0.5)'),
+            ('soccer', '85', '2. polčas - handicap', 'Tím 1 (-0.5)'),
+            ('basketball', '182', 'Handicap (vrátane predĺženia)', 'Tím 2 (+4.5)'),
+            ('soccer', '22', 'Handicap 0:1', 'Tím 1(0:1)'),
+            ('soccer', '169', '1. polčas - handicap 0:1', 'Remíza'),
+            ('soccer', '487', '2. polčas - handicap 1:0', 'Tím 2'),
+            ('soccer', '25', 'Celkový počet gólov', 'Pod (2.5)'),
+            ('soccer', '27', 'Alpha celkový počet gólov', 'Nad (1.5)'),
+            ('soccer', '28', 'Beta celkový počet gólov', 'Pod (1.5)'),
+            ('soccer', '69', '1. polčas - počet gólov', 'Nad (0.5)'),
+            ('soccer', '70', '1. polčas - tím1 počet gólov', 'Nad (0.5)'),
+            ('soccer', '71', '1. polčas - tím2 počet gólov', 'Pod (0.5)'),
+            ('soccer', '89', '2. polčas - počet gólov', 'Pod (1.5)'),
+            ('soccer', '90', '2. polčas - tím1 počet gólov', 'Nad (0.5)'),
+            ('soccer', '91', '2. polčas - tím2 počet gólov', 'Pod (0.5)'),
+            ('volleyball', '350', 'Počet setov', 'Nad (3.5)'),
+        ]
+        for book, host in (('Tipos', 'tipkurz.etipos.sk'), ('Synottip', 'sport.synottip.sk')):
+            url = f'https://{host}/zapas/555cxx123'
+            self.assertTrue(card_route(url + '?gameGroup=42', dict(bookmaker=book, routes=[url])))
+            self.assertFalse(card_route(url + '?gameGroup=abc', dict(bookmaker=book, routes=[url])))
+            for sport, tid, mname, sname in valid_cases:
+                with self.subTest(book=book, sport=sport, tid=tid):
+                    leg = dict(
+                        bookmaker=book, source='prematch', fixture='555', market_id='777', selection_id='1',
+                        outcome='home', price=2.1, event_name='Alpha - Beta', market_name=mname,
+                        selection_name=sname, type_id=tid, native_start=now + 3600,
+                        native_competition='Liga / Liga X',
+                        deep_link=dict(bookmaker=book, native_event_id='555', native_market_id='777',
+                                       native_selection_id='1', event_url=url),
+                    )
+                    req, res = self._confirmed_pick_bundle(leg, sport=sport)
+                    picked = checked_pick(req, res)
+                    self.assertEqual(picked['type_id'], tid)
+                    self.assertEqual(picked['sport'], sport)
+
+            # Fail-closed rejections for both Tipos and Synottip
+            bad_cases = [
+                ('tennis', '19', 'Zápas', '1'),
+                ('tennis', '2', 'Víťaz zápasu', '0'),
+                ('soccer', '24', 'Handicap', 'Tím 1 (1.5)'),
+                ('soccer', '24', 'Handicap', 'Tím 1'),
+                ('soccer', '25', 'Celkový počet gólov', 'Pod'),
+                ('soccer', '45', 'Presný výsledok', '1:0'),
+                ('golf', '2', 'Víťaz zápasu', '1'),
+            ]
+            for sport, tid, mname, sname in bad_cases:
+                with self.subTest(reject_book=book, sport=sport, tid=tid, sname=sname):
+                    leg = dict(
+                        bookmaker=book, source='prematch', fixture='555', market_id='777', selection_id='1',
+                        outcome='home', price=2.1, event_name='Alpha - Beta', market_name=mname,
+                        selection_name=sname, type_id=tid, native_start=now + 3600,
+                        native_competition='Liga / Liga X',
+                        deep_link=dict(bookmaker=book, native_event_id='555', native_market_id='777',
+                                       native_selection_id='1', event_url=url),
+                    )
+                    req, res = self._confirmed_pick_bundle(leg, sport=sport)
+                    with self.assertRaises(ValueError):
+                        checked_pick(req, res)
+
+            # attempt_leg needs_line enforcement for both Tipos and Synottip
+            cur = dict(event_url=url, price=2.1, native_start=now + 3600, type_id='24',
+                       market_name='Handicap', selection_name='Tím 1 (-1.5)')
+            snap = dict(bookmaker=book, source='prematch', fixture='555', market_id='777', selection_id='1')
+            with patch('prefill.inspector_get', return_value=cur):
+                self.assertFalse(attempt_leg(dict(leg=snap, live=False, pick=True))['pick'])
+                self.assertFalse(attempt_leg(dict(
+                    leg=dict(snap, market_name='Handicap', selection_name='Tím 1 (+1.5)'), live=False, pick=True,
+                ))['pick'])
+                self.assertTrue(attempt_leg(dict(
+                    leg=dict(snap, market_name='Handicap', selection_name='Tím 1 (-1.5)'), live=False, pick=True,
+                ))['pick'])
+
+        # Generalized BetSys tab mapping
+        self.assertEqual(_betsys_tabs('Handicap'), ['Handicap'])
+        self.assertEqual(_betsys_tabs('1. polčas - handicap'), ['Handicap', 'Polčasy'])
+        self.assertEqual(_betsys_tabs('1. polčas - počet gólov'), ['Góly', 'Polčasy'])
+        self.assertEqual(_betsys_tabs('Počet bodov (vrátane predĺženia)'), ['Body'])
+        self.assertEqual(_betsys_tabs('Počet setov'), ['Sety'])
+        self.assertEqual(_betsys_tabs('Celkový počet gemov'), ['Gemy'])
+        self.assertEqual(_betsys_tabs('1. polčas'), ['Polčasy'])
+
+        # Synottip non-Zápas triggers tab switch + mode='page' pre-check + select_once
+        syn_url = 'https://sport.synottip.sk/zapas/555cxx123'
+        syn_leg = dict(
+            bookmaker='Synottip', source='prematch', fixture='555', market_id='777', selection_id='1',
+            outcome='home', price=2.1, event_name='Alpha - Beta', market_name='Handicap',
+            selection_name='Tím 1 (-1.5)', type_id='24', sport='soccer',
+            native_start=now + 3600, native_competition='Liga / Liga X', until=now + 60,
+            pick=True, verified=True, deep_link=dict(event_url=syn_url),
+        )
+        page = Mock(url=syn_url)
+        page.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        title_loc = Mock()
+        title_loc.inner_text.return_value = 'Alpha - Beta'
+        tab_ctrl = Mock()
+        tab_ctrl.count.return_value = 1
+        tab_ctrl.evaluate.return_value = False
+        tabs_loc = Mock()
+        tabs_loc.filter.return_value = tab_ctrl
+        cookie_loc = Mock()
+        cookie_loc.wait_for.side_effect = __import__('prefill').BrowserTimeout('no cookie')
+
+        def loc_side_effect(sel):
+            if sel == '.event-detail-title':
+                return title_loc
+            if sel == '.event-detail-tabs div[data-test-role="game-group-tabs__item"]':
+                return tabs_loc
+            return cookie_loc
+
+        page.locator.side_effect = loc_side_effect
+        page.evaluate.return_value = False
+        page.wait_for_function.return_value.json_value.return_value = {'price': 2.1}
+        with patch('prefill.select_once') as mock_sel:
+            mock_sel.side_effect = lambda p, t, r, d, **kw: r.update(added=True, price=2.1)
+            res = inspect_attempt(page, syn_leg)
+        self.assertIs(res['added'], True, res)
+        tab_ctrl.click.assert_called_once()
+        mock_sel.assert_called_once()
+        self.assertEqual(mock_sel.call_args.args[1]['sport_label'], 'Futbal')
+
+    def test_nike_detail_moneyline_period_handicap_totals_and_rejections(self):
+        from prefill import nike_detail
+
+        def make_resp(header, market_id, tip, cell_name, *, enabled=True, locked=False,
+                      is_live=False, state='RUNNING', odds=2.10):
+            payload = dict(
+                sportEvents=[dict(
+                    sportEventId='12345', isLive=is_live, tournamentId='901',
+                    tournamentName='Liga X', participants=['Alpha', 'Beta'],
+                    expiration='2026-12-20T12:00:00+00:00',
+                )],
+                bets=[dict(
+                    betId='678', sportEventId='12345', marketId=market_id, header=header,
+                    game='Prematch', bettingState=state,
+                    selectionGrid=[[dict(type='selection', tip=tip, name=cell_name,
+                                         odds=odds, enabled=enabled, locked=locked)]],
+                )],
+            )
+            r = Mock()
+            r.json.return_value = payload
+            return r
+
+        def make_leg(header, type_id, tip, sel_name):
+            return dict(
+                fixture='12345', market_id='678', type_id=str(type_id), selection_id=str(tip),
+                competition_id='901', native_competition='Liga X', event_name='Alpha – Beta',
+                market_name=header, selection_name=sel_name,
+            )
+
+        # Positive: 3-way Zápas, 2-way Moneyline/DNB/OT (NO trailing number!), period Handicap & Totals
+        positives = [
+            ('Zápas', 361, '49', 'Alpha'),
+            ('Zápas', 361, '51', '12'),
+            ('Víťaz zápasu', 367, '49', 'Alpha'),
+            ('Víťaz zápasu do rozhodnutia', 324, '50', 'Beta'),
+            ('Stávka bez remízy', 627, '49', 'Alpha'),
+            ('1.polčas', 223, '88', 'Remíza'),
+            ('Handicap', 458, '50', 'Beta +3.5'),
+            ('1. polčas - Handicap', 10318, '49', 'Alpha -1.5'),
+            ('Alpha - Beta Handicap vrátane predĺženia', 3127, '50', 'Beta +4.5'),
+            ('Handicap - 1.tretina', 3142, '49', 'Alpha -0.5'),
+            ('Alpha - Beta Počet gólov', 3675, '49', 'menej ako 2.5'),
+            ('Počet gólov 1.polčas', 507, '50', 'viac ako 1.5'),
+            ('1.polčas počet bodov', 182, '49', 'menej ako 82.5'),
+            ('Body v 2.štvrt.', 420, '50', 'viac ako 41.5'),
+            ('Alpha - Beta: Poč.gemov 1.set', 580, '49', 'menej ako 9.5'),
+        ]
+        for header, tid, tip, sname in positives:
+            with self.subTest(ok=header, tid=tid, tip=tip):
+                out = nike_detail(make_resp(header, tid, tip, sname), make_leg(header, tid, tip, sname))
+                self.assertEqual(out['native_price'], 2.10)
+
+        # Negative: Handicap/Totals missing trailing line, unsigned handicap, invalid tip, locked/disabled/mismatched
+        for label, resp, leg in [
+            ('hcp_no_line', make_resp('Handicap', 458, '49', 'Alpha'), make_leg('Handicap', 458, '49', 'Alpha')),
+            ('hcp_unsigned', make_resp('Handicap', 458, '50', 'Beta 1.5'), make_leg('Handicap', 458, '50', 'Beta 1.5')),
+            ('period_hcp_unsigned', make_resp('1. polčas - Handicap', 10318, '49', 'Alpha 1.5'),
+             make_leg('1. polčas - Handicap', 10318, '49', 'Alpha 1.5')),
+            ('tot_no_line', make_resp('Počet gólov 1.polčas', 507, '49', 'menej ako'),
+             make_leg('Počet gólov 1.polčas', 507, '49', 'menej ako')),
+            ('hcp_draw_tip', make_resp('Handicap', 458, '88', 'Alpha -1.5'),
+             make_leg('Handicap', 458, '88', 'Alpha -1.5')),
+            ('locked_cell', make_resp('Víťaz zápasu', 367, '49', 'Alpha', locked=True),
+             make_leg('Víťaz zápasu', 367, '49', 'Alpha')),
+            ('disabled_cell', make_resp('Víťaz zápasu', 367, '49', 'Alpha', enabled=False),
+             make_leg('Víťaz zápasu', 367, '49', 'Alpha')),
+            ('wrong_type_id', make_resp('Víťaz zápasu', 367, '49', 'Alpha'),
+             make_leg('Víťaz zápasu', 324, '49', 'Alpha')),
+            ('wrong_header', make_resp('Víťaz zápasu', 367, '49', 'Alpha'),
+             make_leg('Zápas', 367, '49', 'Alpha')),
+            ('live_event', make_resp('Víťaz zápasu', 367, '49', 'Alpha', is_live=True),
+             make_leg('Víťaz zápasu', 367, '49', 'Alpha')),
+        ]:
+            with self.subTest(reject=label):
+                with self.assertRaises(ValueError):
+                    nike_detail(resp, leg)
+
+    def test_fortuna_url_regex_unified_and_hud_leg_safe_selection_long(self):
+        from prefill import _FORTUNA_EVENT_URL_RE, checked_pair, hud_leg, FIELDS
+
+        urls_ok = [
+            'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta?filter=all&tab=offer',
+            'https://www.ifortuna.sk/stavkovanie/futbal/slovensko/nike-liga/alpha-beta?filter=all&tab=offer',
+        ]
+        urls_bad = [
+            'https://www.ifortuna.sk/stavkovanie/alpha-beta?filter=all&tab=offer',
+            'https://www.ifortuna.sk/stavkovanie/futbal//alpha-beta?filter=all&tab=offer',
+            'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta',
+            'https://evil.test/stavkovanie/futbal/alpha-beta?filter=all&tab=offer',
+        ]
+        for u in urls_ok:
+            self.assertTrue(_FORTUNA_EVENT_URL_RE.fullmatch(u), u)
+        for u in urls_bad:
+            self.assertIsNone(_FORTUNA_EVENT_URL_RE.fullmatch(u), u)
+
+        # hud_leg fetches selection_long safely even if live price ticked slightly (2.10 -> 2.12)
+        now = time.time()
+        sid = 'ufo:opt:abcd1234-ef56-mkt9-s1'
+        url_2seg = urls_ok[0]
+        f_leg = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:abcd1234-ef56',
+            market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=sid, outcome='home',
+            price=2.10, event_name='Alpha - Beta', market_name='Zápas', selection_name='Alpha',
+            type_id='00-00', native_start=now + 3600, native_competition='Liga X',
+            deep_link=dict(
+                bookmaker='FortunaSK', native_event_id='ufo:mtch:abcd1234-ef56',
+                native_market_id='ufo:mkt:abcd1234-ef56-mkt9', native_selection_id=sid,
+                event_url=url_2seg,
+                betslip_url=url_2seg + '&productSelections=PREMATCH-' + sid.replace(':', '%3A'),
+                capabilities=dict(prefill_betslip=True),
+            ),
+        )
+        ticked = dict(f_leg, event_url=url_2seg, price=2.12, selection_long='Výhra Alpha')
+        with patch('prefill.inspector_get', return_value=ticked):
+            hud = hud_leg(f_leg)
+        self.assertEqual(hud['selection_long'], 'Výhra Alpha')
+
+        # Identity mismatch must NOT attach wrong selection_long
+        wrong_sel = dict(ticked, selection_name='Beta', selection_long='Výhra Beta')
+        with patch('prefill.inspector_get', return_value=wrong_sel):
+            hud_bad = hud_leg(f_leg)
+        self.assertNotIn('selection_long', hud_bad)
+
+        # Both checked_pick AND checked_pair accept the same 2-segment Fortuna URL and ticked selection_long
+        req, res = self._confirmed_pick_bundle(f_leg)
+        with patch('prefill.inspector_get', return_value=ticked):
+            picked, card = checked_pick(req, res, with_card=True)
+        self.assertEqual(card[0]['selection_long'], 'Výhra Alpha')
+
+        pair_req, state, row = self._pair_state(False)
+        row['legs'][0] = f_leg
+        row['revalidation']['legs'][0].update(
+            bookmaker='FortunaSK', fixture_id=f_leg['fixture'],
+            market_id=f_leg['market_id'], selection_id=f_leg['selection_id'], price=2.10,
+        )
+        row['allocation']['legs'][0] = dict(f_leg, stake=50.0)
+        pair_req['legs'][0] = [f_leg.get(k) for k in FIELDS]
+        with patch('prefill.inspector_get', return_value=ticked):
+            pair = checked_pair(pair_req, state)
+        self.assertEqual(pair['legs'][0]['status'], 'supported')
+        self.assertEqual(pair['legs'][0]['card'][0]['selection_long'], 'Výhra Alpha')
+
+    def test_tipsport_expanded_markets_and_needs_line_fail_closed(self):
+        from prefill import attempt_leg
+
+        url = 'https://www.tipsport.sk/kurzy/zapas/alpha-beta/8424987'
+        base = dict(
+            bookmaker='TipsportSK', fixture='8424987', market_id='111', selection_id='222',
+            event_name='Alpha - Beta', native_start=time.time() + 3600,
+            deep_link=dict(event_url=url),
+        )
+        for tid, sname, expected in [
+            ('WINNER_WHOLE_MATCH', '1', 'Alpha'),
+            ('WINNER_WHOLE_MATCH', '0', 'Remíza'),
+            ('WINNER_WHOLE_MATCH', '2', 'Beta'),
+            ('WINNER_WHOLE_MATCH', '10', 'Neprehra Alpha'),
+            ('WINNER_WHOLE_MATCH', '02', 'Neprehra Beta'),
+            ('WINNER_WHOLE_MATCH', '12', 'Nebude remíza'),
+            ('WINNER_3W', '1', 'Alpha'),
+            ('WINNER_3W-1/2', 'Remíza', 'Remíza'),
+            ('WINNER_2W', '2', 'Beta'),
+            ('WINNER_2W-1/1', 'Alpha', 'Alpha'),
+            ('WINNER_FINAL_DECISION', 'Alpha', 'Alpha'),
+            ('DRAW_NO_BET', '1', 'Alpha'),
+            ('WINNER_FIRST_GAME_PART', '0', 'Remíza'),
+            ('WINNER_2W_SET', '1', 'Alpha'),
+            ('WINNER_QUARTER', '2', 'Beta'),
+            ('WINNER_HALFTIME', '10', 'Neprehra Alpha'),
+            ('ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME', 'Alpha (-3.5)', 'Alpha (-3.5)'),
+            ('ASIAN_HANDICAP_2W', 'Beta (+1.5)', 'Beta (+1.5)'),
+            ('ASIAN_TOTAL_WHOLE_MATCH_GAMS', 'Menej ako 22.5', 'Menej ako 22.5'),
+            ('ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS', '+ 215.5', '+ 215.5'),
+            ('ASIAN_TOTAL_55', 'Viac ako 5.5', 'Viac ako 5.5'),
+        ]:
+            with self.subTest(ok_tid=tid, sname=sname):
+                self.assertEqual(guest_target(dict(base, type_id=tid, selection_name=sname)), expected)
+
+        for tid, sname in [
+            ('WINNER_2W', '0'),
+            ('WINNER_2W_SET', '10'),
+            ('ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME', 'Alpha 3.5'),
+            ('ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME', 'Alpha'),
+            ('ASIAN_TOTAL_WHOLE_MATCH_GAMS', 'Menej ako'),
+            ('EXACT_RESULT', '1:0'),
+            ('UNKNOWN_TYPE', 'Alpha'),
+        ]:
+            with self.subTest(reject_tid=tid, sname=sname):
+                with self.assertRaises(ValueError):
+                    guest_target(dict(base, type_id=tid, selection_name=sname))
+
+        # attempt_leg needs_line enforcement on Tipsport lined markets
+        cur_hcp = dict(
+            event_url=url, price=2.1, native_start=time.time() + 3600,
+            type_id='ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME',
+            market_name='Handicap vrátane predĺženia', selection_name='Alpha (-3.5)',
+        )
+        snap = dict(bookmaker='TipsportSK', source='prematch-cdp', fixture='8424987', market_id='111', selection_id='222')
+        with patch('prefill.inspector_get', return_value=cur_hcp):
+            self.assertFalse(attempt_leg(dict(leg=snap, live=False, pick=True))['pick'])
+            self.assertFalse(attempt_leg(dict(
+                leg=dict(snap, market_name='Handicap vrátane predĺženia', selection_name='Alpha (+3.5)'),
+                live=False, pick=True,
+            ))['pick'])
+            self.assertFalse(attempt_leg(dict(
+                leg=dict(snap, selection_name='Alpha (-3.5)'), live=False, pick=True,
+            ))['pick'])
+            self.assertTrue(attempt_leg(dict(
+                leg=dict(snap, market_name='Handicap vrátane predĺženia', selection_name='Alpha (-3.5)'),
+                live=False, pick=True,
+            ))['pick'])
+
+        # Missing sign on current handicap selection fails closed
+        with patch('prefill.inspector_get', return_value=dict(cur_hcp, selection_name='Alpha 3.5')):
+            self.assertFalse(attempt_leg(dict(
+                leg=dict(snap, market_name='Handicap vrátane predĺženia', selection_name='Alpha 3.5'),
+                live=False, pick=True,
+            ))['pick'])
+
+    def test_stake_all_markets_betradar_mid_needs_line_and_tab_routes(self):
+        from prefill import _STAKE_LINED_TYPES, attempt_leg, hud_leg
+
+        fid = '30b3177a-f5dd-47cf-b769-26fd6320489d'
+        start = 1797120000
+
+        def s_url(sport_slug):
+            return f'https://stake.com/sports/{sport_slug}/cat/league/{start * 1000}-alpha-beta'
+
+        valid = [
+            ('soccer', '1', '1x2', '1', 'Alpha', 'mkt1'),
+            ('soccer', '60', '1st Half - 1x2', '2', 'Draw', 'mkt88000060'),
+            ('soccer', '10', 'Double Chance', '9', 'Alpha or Draw', 'mkt10'),
+            ('soccer', '11', 'Draw No Bet', '4', 'Alpha', 'mkt88000011'),
+            ('ice-hockey', '406', 'Winner (Incl. Overtime and Penalties)', '5', 'Beta', 'mkt406'),
+            ('tennis', '186', 'Winner', '4', 'Alpha', 'mkt88000186'),
+            ('volleyball', '202', '1st Set - Winner', '5', 'Beta', 'mkt88000202'),
+            ('soccer', '29', 'Both Teams to Score', '74', 'Yes', 'mkt29'),
+            ('soccer', '75', '1st Half - Both Teams to Score', '76', 'No', 'mkt75'),
+            ('soccer', '95', '2nd Half - Both Teams to Score', '74', 'Yes', 'mkt95'),
+            ('ice-hockey', '419', 'Odd/Even (Incl. Overtime and Penalties)', '70', 'Odd', 'mkt419'),
+            ('soccer', '16', 'Asian Handicap', '1714', 'Alpha (-1.5)', 'mkt88000016'),
+            ('soccer', '16', 'Handicap', '1715', 'Beta +1.5', 'mkt88000017'),
+            ('ice-hockey', '410', 'Handicap (Incl. Overtime and Penalties)', '1714', 'Alpha (-1.5)', 'mkt88000410'),
+            ('volleyball', '188', 'Set Handicap', '1715', 'Beta (+1.5)', 'mkt88000188'),
+            ('soccer', '18', 'Total', '12', 'Over 2.5', 'mkt88000018'),
+            ('soccer', '68', '1st Half - Total', '13', 'Under 1.5', 'mkt88000068'),
+            ('soccer', '19', 'Alpha Total', '12', 'Over 1.5', 'mkt88000019'),
+            ('soccer', '20', 'Away Total', '13', 'Under 0.5', 'mkt88000020'),
+            ('ice-hockey', '412', 'Total (Incl. Overtime and Penalties)', '12', 'Over 5.5', 'mkt88000412'),
+            ('volleyball', '314', 'Total Sets', '13', 'Under 3.5', 'mkt88000314'),
+            ('volleyball', '238', 'Total Points', '12', 'Over 179.5', 'mkt88000238'),
+        ]
+        for sport_slug, tid, mname, sid, sname, mkt in valid:
+            with self.subTest(ok=tid, mkt=mkt):
+                url = s_url(sport_slug)
+                leg = dict(
+                    bookmaker='Stake', fixture=fid, market_id=f'{fid}:{mkt}', type_id=tid,
+                    market_name=mname, selection_id=sid, selection_name=sname,
+                    event_name='Alpha - Beta', native_start=start,
+                    deep_link=dict(event_url=url),
+                )
+                self.assertEqual(guest_target(leg), sname)
+                hud = hud_leg(leg)
+                if tid in ('60', '68', '75', '95'):
+                    self.assertEqual(hud['routes'][-1], url + '/markets/1st2ndhalfmarkets')
+                elif tid == '419':
+                    self.assertEqual(hud['routes'][-1], url + '/markets/all')
+                else:
+                    self.assertEqual(hud['routes'][-1], url)
+                    self.assertIn(url + '/markets/all', hud['routes'])
+
+        # Reject wrong team/sign/outcome/sport/market_id
+        for label, overrides in [
+            ('hcp_wrong_team_for_1714', dict(type_id='16', market_name='Asian Handicap', selection_id='1714', selection_name='Beta (-1.5)')),
+            ('hcp_unsigned', dict(type_id='16', market_name='Asian Handicap', selection_id='1714', selection_name='Alpha 1.5')),
+            ('hcp_wrong_sid', dict(type_id='16', market_name='Asian Handicap', selection_id='12', selection_name='Alpha (-1.5)')),
+            ('tot_wrong_sid', dict(type_id='18', market_name='Total', selection_id='13', selection_name='Over 2.5')),
+            ('tot_wrong_sport', dict(type_id='238', market_name='Total Points', selection_id='12', selection_name='Over 179.5')),
+            ('bad_mid_prefix', dict(market_id='00000000-0000-0000-0000-000000000000:mkt16')),
+            ('bad_mid_zero', dict(market_id=f'{fid}:mkt0')),
+        ]:
+            with self.subTest(reject=label):
+                base_leg = dict(
+                    bookmaker='Stake', fixture=fid, market_id=f'{fid}:mkt88000016', type_id='16',
+                    market_name='Asian Handicap', selection_id='1714', selection_name='Alpha (-1.5)',
+                    event_name='Alpha - Beta', native_start=start,
+                    deep_link=dict(event_url=s_url('soccer')),
+                )
+                base_leg.update(overrides)
+                with self.assertRaises(ValueError):
+                    guest_target(base_leg)
+
+        # ALL 10 lined Stake types require original line in attempt_leg
+        self.assertEqual(_STAKE_LINED_TYPES, frozenset({'16', '18', '19', '20', '68', '188', '238', '314', '410', '412'}))
+        for tid in sorted(_STAKE_LINED_TYPES):
+            is_hcp = tid in ('16', '410', '188')
+            good_name = 'Alpha (-1.5)' if is_hcp else 'Over 2.5'
+            bad_name = 'Alpha (+1.5)' if is_hcp else 'Over 3.5'
+            cur = dict(type_id=tid, selection_name=good_name, native_start=time.time() + 3600,
+                       price=2.0, event_url=s_url('soccer'))
+            snap = dict(bookmaker='Stake', source='prematch', fixture=fid,
+                        market_id=f'{fid}:mkt880000{tid}', selection_id='1714' if is_hcp else '12')
+            with patch('prefill.inspector_get', return_value=cur):
+                self.assertFalse(attempt_leg(dict(leg=snap, live=False, pick=True))['pick'], tid)
+                self.assertFalse(attempt_leg(dict(leg=dict(snap, selection_name=bad_name), live=False, pick=True))['pick'], tid)
+                self.assertTrue(attempt_leg(dict(leg=dict(snap, selection_name=good_name), live=False, pick=True))['pick'], tid)
+
+    def test_passive_status_exact_schema_and_no_chrome_no_secrets(self):
+        import json as _json
+        import prefill as P
+
+        expected_keys = {
+            'status', 'ok', 'passive', 'version', 'support_matrix_version',
+            'chrome_ready', 'busy', 'state', 'open_guest_windows',
+            'open_guest_window_warning', 'active_books',
+            'profile_empty_slip_click_supported', 'empty_slip_guard',
+        }
+        handler = object.__new__(Handler)
+        handler.path, handler.headers = '/status', HTTPMessage()
+        handler.headers['Host'] = '127.0.0.1:18791'
+        handler.headers['Origin'] = 'http://127.0.0.1:18790'
+        handler.reply = Mock()
+
+        with patch('prefill.sync_playwright', side_effect=AssertionError('must not launch playwright')), \
+             patch('prefill.subprocess.Popen', side_effect=AssertionError('must not spawn process')), \
+             patch('prefill.subprocess.run', side_effect=AssertionError('must not run subprocess')), \
+             patch('prefill.proxy_config', side_effect=AssertionError('must not read proxy.json')), \
+             patch('prefill.inspector_get', side_effect=AssertionError('must not contact network')):
+            handler.do_GET()
+
+        status_code, payload = handler.reply.call_args.args
+        self.assertEqual(status_code, 200)
+        self.assertEqual(set(payload.keys()), expected_keys)
+        self.assertEqual(payload['status'], 'ok')
+        self.assertIs(payload['ok'], True)
+        self.assertIs(payload['passive'], True)
+        self.assertEqual(payload['version'], '1.0.0')
+        self.assertIsInstance(payload['support_matrix_version'], str)
+        self.assertTrue(payload['support_matrix_version'])
+        self.assertIsInstance(payload['chrome_ready'], bool)
+        self.assertIs(payload['empty_slip_guard'], True)
+        self.assertEqual(payload['profile_empty_slip_click_supported'], {
+            'FortunaSK': True, 'NikeSK': True, 'Tipos': True,
+            'Synottip': True, 'TipsportSK': True, 'Stake': True,
+        })
+        serialized = _json.dumps(payload)
+        for forbidden in ('proxy.json', 'surebet-private', '/Applications/', '/Users/', 'password'):
+            self.assertNotIn(forbidden, serialized)
+
+        # Bad Host/Origin -> 403
+        bad_handler = object.__new__(Handler)
+        bad_handler.path, bad_handler.headers = '/status', HTTPMessage()
+        bad_handler.headers['Host'] = '127.0.0.1:18791'
+        bad_handler.headers['Origin'] = 'http://evil.test'
+        bad_handler.reply = Mock()
+        bad_handler.do_GET()
+        self.assertEqual(bad_handler.reply.call_args.args[0], 403)
+
+        # Tracks open_guest_windows, active_books, and busy state accurately under locks
+        self.assertTrue(P.WINDOWS['Stake'].acquire(timeout=2))
+        self.assertTrue(P.BUSY.acquire(timeout=2))
+        try:
+            with P._track_guest_window():
+                snap = P.status_payload()
+                self.assertEqual(snap['open_guest_windows'], 1)
+                self.assertIs(snap['open_guest_window_warning'], True)
+                self.assertIn('Stake', snap['active_books'])
+                self.assertIs(snap['busy'], True)
+                self.assertEqual(snap['state'], 'busy')
+        finally:
+            P.BUSY.release()
+            P.WINDOWS['Stake'].release()
+        snap_after = P.status_payload()
+        self.assertEqual(snap_after['open_guest_windows'], 0)
+        self.assertIs(snap_after['open_guest_window_warning'], False)
+        self.assertNotIn('Stake', snap_after['active_books'])
+        self.assertIs(snap_after['busy'], False)
+        self.assertEqual(snap_after['state'], 'idle')
+
+        # Explicit CHROME_FOR_TESTING override controls chrome_ready without spawning Chrome
+        import os, tempfile, threading, http.client
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_chrome = Path(tmp) / 'fake-cft'
+            fake_chrome.write_text('bin', encoding='utf-8')
+            missing_chrome = Path(tmp) / 'does-not-exist'
+            with patch.dict(os.environ, {'CHROME_FOR_TESTING': str(fake_chrome)}):
+                self.assertIs(P.status_payload()['chrome_ready'], True)
+            with patch.dict(os.environ, {'CHROME_FOR_TESTING': str(missing_chrome)}):
+                self.assertIs(P.status_payload()['chrome_ready'], False)
+
+        # Live loopback GET /status emits Cache-Control: no-store and exact CORS headers
+        srv = P.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            try:
+                conn.request('GET', '/status', headers={'Host': P.HOST, 'Origin': P.ORIGIN})
+                resp = conn.getresponse()
+                data = _json.loads(resp.read())
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader('Cache-Control'), 'no-store')
+                self.assertEqual(resp.getheader('Access-Control-Allow-Origin'), P.ORIGIN)
+                self.assertEqual(resp.getheader('Access-Control-Allow-Methods'), 'GET')
+                self.assertEqual(data['status'], 'ok')
+                self.assertIs(data['empty_slip_guard'], True)
+            finally:
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_allow_profile_click_fail_closed_parsing_and_prefill_ignores_it(self):
+        import json as _json
+        from contextlib import nullcontext
+        from prefill import parse_allow_profile_click
+
+        self.assertIs(parse_allow_profile_click({'allow_profile_empty_slip_click': True}), True)
+        for raw in (
+            {},
+            {'allow_profile_empty_slip_click': False},
+            {'allow_profile_empty_slip_click': None},
+            {'allow_profile_empty_slip_click': 'true'},
+            {'allow_profile_empty_slip_click': 1},
+            {'allow_profile_empty_slip_click': [True]},
+            None,
+        ):
+            self.assertIs(parse_allow_profile_click(raw), False, repr(raw))
+
+        # POST /prefill MUST ignore allow_profile_empty_slip_click=True and never touch private_page/profile click
+        now = time.time()
+        leg = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:a1-b1',
+            market_id='ufo:mkt:a1-b1-m1', selection_id='ufo:opt:a1-b1-m1-s1',
+            price=2.1, outcome='home', until=now + 60, pick=True, verified=True,
+            deep_link=dict(event_url='https://www.ifortuna.sk/stavkovanie/futbal/a-b?filter=all&tab=offer'),
+        )
+        page = Mock(url=leg['deep_link']['event_url'])
+        page.context.pages = []
+        req_body = _json.dumps(dict(key='k', until=now + 60, allow_profile_empty_slip_click=True)).encode()
+        handler = self._handler('/prefill', req_body)
+        with patch('prefill.revalidate', return_value={}), \
+             patch('prefill.checked_pick', return_value=(leg, None)), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.guest_page', return_value=nullcontext(page)) as mock_guest, \
+             patch('prefill.private_page', side_effect=AssertionError('/prefill must never use private_page')), \
+             patch('prefill.attempt_profile_click', side_effect=AssertionError('/prefill must never call attempt_profile_click')), \
+             patch('prefill.open_pick', return_value=dict(added=True, message='ok')) as mock_open:
+            handler.do_POST()
+        self.assertEqual(handler.reply.call_args.args[0], 200)
+        mock_guest.assert_called_once()
+        mock_open.assert_called_once()
+        self.assertNotIn('allow_logged_in', mock_open.call_args.args[1])
+
+    def test_attempt_profile_click_guards_skip_notes_and_hud_mount(self):
+        from prefill import attempt_profile_click
+
+        now = time.time()
+        url = 'https://sport.synottip.sk/zapas/555cxx123'
+
+        def make_card(*, book='Synottip', event_url=url, verified=True, manual_review=False, until=None, **extra):
+            routes = [event_url, event_url + '/co-sa-tipuje'] if book == 'TipsportSK' else [event_url]
+            hud = dict(
+                bookmaker=book, source='prematch', fixture='555', market_id='777', selection_id='1',
+                type_id='19', market_name='Zápas', selection_name='1', event_name='Alpha - Beta',
+                native_competition='Liga / Liga X', native_start=now + 3600, price=2.10,
+                sport='soccer', mode='hud', routes=routes, verified=verified,
+                manual_review=manual_review, until=until if until is not None else now + 60,
+                deep_link=dict(event_url=event_url),
+            )
+            hud.update(extra)
+            return hud, [dict(bookmaker='FortunaSK', price=2.1, market_name='Zápas', selection_name='Beta', stake=50.0)], 'http://127.0.0.1:18790/bt'
+
+        def make_page(final_url=url):
+            p = Mock(url=final_url)
+            p.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+            return p
+
+        # 1. Default OFF / non-True -> read-only goto, 0 clicks, never calls inspect_attempt
+        for flag in (False, None, 'true', 1):
+            p = make_page()
+            card = make_card()
+            with patch('prefill.inspect_attempt', side_effect=AssertionError('must not attempt click when OFF')):
+                out = attempt_profile_click(p, card, allow_profile_empty_slip_click=flag)
+            self.assertEqual(out, {'attempted': False, 'clicked': False, 'skipped_reason': None})
+            p.goto.assert_called_once()
+            self.assertNotIn('profile_click_note', card[0])
+
+        # 2. manual_review=True -> NEVER clicks, mounts read-only with Slovak note
+        p = make_page()
+        card = make_card(verified=False, manual_review=True)
+        with patch('prefill.inspect_attempt', side_effect=AssertionError('must never click manual_review')):
+            out = attempt_profile_click(p, card, allow_profile_empty_slip_click=True)
+        self.assertEqual(out, {'attempted': False, 'clicked': False, 'skipped_reason': 'manual_review'})
+        self.assertIn('Manuálna kontrola', card[0]['profile_click_note'])
+        p.goto.assert_called_once()
+
+        # 3. Expired leg -> NEVER clicks, sets expired note
+        p = make_page()
+        card = make_card(until=now - 5)
+        with patch('prefill.inspect_attempt', side_effect=AssertionError('must never click expired')):
+            out = attempt_profile_click(p, card, allow_profile_empty_slip_click=True)
+        self.assertEqual(out, {'attempted': False, 'clicked': False, 'skipped_reason': 'expired'})
+        self.assertIn('vypršal', card[0]['profile_click_note'])
+
+        # 4. Non-empty slip & OTB enabled & price changed -> 0 clicks, exact skipped_reason + Slovak note
+        for reason, expected_substr in (
+            ('profile_slip_not_empty', 'nie je prázdny'),
+            ('profile_otb_enabled', 'One-Tap-Bet'),
+            ('price_changed', 'Kurz sa zmenil'),
+        ):
+            with self.subTest(reason=reason):
+                p = make_page()
+                card = make_card()
+                with patch('prefill.inspect_attempt', return_value=dict(added=False, skipped_reason=reason)) as mock_ia:
+                    out = attempt_profile_click(p, card, allow_profile_empty_slip_click=True)
+                self.assertEqual(out, {'attempted': True, 'clicked': False, 'skipped_reason': reason})
+                self.assertIn(expected_substr, card[0]['profile_click_note'])
+                self.assertIs(mock_ia.call_args.kwargs.get('allow_logged_in'), True)
+
+        # 5. select_once immediately refuses profile_slip_not_empty & profile_otb_enabled (dict) AND boolean False cleanly
+        for reason in ('profile_slip_not_empty', 'profile_otb_enabled'):
+            with self.subTest(select_once_refusal=reason):
+                p = Mock()
+                p.wait_for_function.return_value.json_value.return_value = {'ok': False, 'reason': reason}
+                res = {'added': False}
+                select_once(p, dict(price=2.10, verified=True), res, [], allow_logged_in=True)
+                self.assertIs(res['added'], False)
+                self.assertEqual(res['skipped_reason'], reason)
+                p.evaluate.assert_not_called()
+                # Verify allow_logged_in=True was forwarded to PICK
+                self.assertIs(p.wait_for_function.call_args.kwargs['arg'].get('allow_logged_in'), True)
+
+        # Dict refusal at preview stage cancels before click
+        p_prev = Mock()
+        p_prev.wait_for_function.side_effect = [
+            Mock(json_value=Mock(return_value={'price': 2.10})),
+            Mock(json_value=Mock(return_value={'ok': False, 'reason': 'profile_slip_not_empty'})),
+        ]
+        res_prev = {'added': False}
+        select_once(p_prev, dict(price=2.10, verified=True), res_prev, [], allow_logged_in=True)
+        self.assertIs(res_prev['added'], False)
+        self.assertEqual(res_prev['skipped_reason'], 'profile_slip_not_empty')
+        p_prev.evaluate.assert_not_called()
+
+        # Boolean False at select stage reports not_clicked cleanly without crashing
+        p_bool = Mock()
+        p_bool.wait_for_function.side_effect = [
+            Mock(json_value=Mock(return_value={'price': 2.10})),
+            Mock(json_value=Mock(return_value=True)),
+        ]
+        p_bool.evaluate.return_value = False
+        res_bool = {'added': False}
+        select_once(p_bool, dict(price=2.10, verified=True), res_bool, [], allow_logged_in=True)
+        self.assertIs(res_bool['added'], False)
+        self.assertEqual(res_bool['skipped_reason'], 'not_clicked')
+
+        # Guest select_once strips any stray allow_logged_in flag
+        p_guest = Mock()
+        p_guest.wait_for_function.return_value.json_value.return_value = {'price': 1.90}
+        select_once(p_guest, dict(price=2.10, verified=True, allow_logged_in=True), {'added': False}, [])
+        self.assertNotIn('allow_logged_in', p_guest.wait_for_function.call_args.kwargs['arg'])
+
+        # 6. NikeSK profile click attaches /boxes/extended/sport-event-id XHR listener BEFORE page.goto
+        nike_url = 'https://www.nike.sk/tipovanie/zapas/12345'
+        events = []
+        nike_page = Mock(url=nike_url)
+        nike_page.on.side_effect = lambda ev, fn: events.append(('on', ev))
+        def nike_goto(u, **kw):
+            events.append(('goto', u))
+            return Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        nike_page.goto.side_effect = nike_goto
+        nike_page.locator.return_value.first.wait_for.return_value = None
+        nike_page.locator.return_value.filter.return_value.wait_for.side_effect = __import__('prefill').BrowserTimeout('no cookie')
+        nike_page.locator.return_value.count.return_value = 1
+        nike_card = make_card(
+            book='NikeSK', event_url=nike_url, fixture='12345', market_id='678', selection_id='49',
+            type_id='361', competition_id='901',
+        )
+        attempt_profile_click(nike_page, nike_card, allow_profile_empty_slip_click=True)
+        # Response listeners (watch_access + nike observe) registered BEFORE goto
+        goto_idx = next(i for i, e in enumerate(events) if e[0] == 'goto')
+        on_before_goto = [e for e in events[:goto_idx] if e == ('on', 'response')]
+        self.assertGreaterEqual(len(on_before_goto), 2, events)
+
+        # 7. TipsportSK profile click routes via safe open_guest (homepage search modal), NEVER direct /co-sa-tipuje GET
+        tp_base = 'https://www.tipsport.sk/kurzy/zapas/alpha-beta/8424987'
+        tp_page = make_page(tp_base + '/co-sa-tipuje')
+        tp_card = make_card(
+            book='TipsportSK', event_url=tp_base, fixture='8424987', market_id='111',
+            selection_id='222', type_id='WINNER_WHOLE_MATCH', selection_name='1',
+        )
+        with patch('prefill.open_guest') as mock_og:
+            mock_og.side_effect = lambda p, l, d, r, **kw: r.update(event=True, added=True, price=2.10)
+            out_tp = attempt_profile_click(tp_page, tp_card, allow_profile_empty_slip_click=True)
+        self.assertEqual(out_tp, {'attempted': True, 'clicked': True, 'skipped_reason': None})
+        mock_og.assert_called_once()
+        self.assertIs(mock_og.call_args.kwargs.get('allow_logged_in'), True)
+        tp_page.goto.assert_not_called()
+
+        # 8. TipsportSK 403 denial in profile click NEVER bypasses via direct GET
+        tp_denied_page = make_page('https://www.tipsport.sk/')
+        tp_denied_card = make_card(
+            book='TipsportSK', event_url=tp_base, fixture='8424987', market_id='111',
+            selection_id='222', type_id='WINNER_WHOLE_MATCH', selection_name='1',
+        )
+        with patch('prefill.open_guest') as mock_og_403:
+            def deny_fn(p, l, d, r, **kw):
+                d.append('403 · document · www.tipsport.sk')
+                raise ValueError('unconfirmed')
+            mock_og_403.side_effect = deny_fn
+            with self.assertRaises(ValueError):
+                attempt_profile_click(tp_denied_page, tp_denied_card, allow_profile_empty_slip_click=True)
+        tp_denied_page.goto.assert_not_called()
+
+    def test_hud_and_hud_pair_opt_in_profile_click_and_concurrent_barrier(self):
+        import json as _json, threading
+        from contextlib import contextmanager, nullcontext
+        from prefill import open_cards
+
+        now = time.time()
+        url_t = 'https://tipkurz.etipos.sk/zapas/11cxx299'
+        url_s = 'https://sport.synottip.sk/zapas/11cxx299'
+
+        # (a) POST /hud passes allow_profile_empty_slip_click and returns profile_click outcome
+        leg = dict(
+            bookmaker='Tipos', source='prematch', fixture='11', market_id='12', selection_id='13',
+            price=2.1, outcome='home', until=now + 60, pick=True, verified=True,
+            deep_link=dict(event_url=url_t),
+        )
+        card = (dict(leg, mode='hud', routes=[url_t]), [], 'http://127.0.0.1:18790/bt')
+        page = Mock(url=url_t)
+        page.context.pages = []
+        handler = self._handler('/hud', _json.dumps(dict(key='k', until=now + 60, allow_profile_empty_slip_click=True)).encode())
+        with patch('prefill.revalidate', return_value={}), \
+             patch('prefill.checked_pick', return_value=(leg, card)), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.private_page', return_value=nullcontext(page)), \
+             patch('prefill.watch_access', return_value=[]), \
+             patch('prefill.attempt_profile_click',
+                   return_value={'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'}) as mock_apc, \
+             patch('prefill.install_card', return_value=lambda: False) as mock_ic:
+            handler.do_POST()
+        status, body = handler.reply.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(body['profile_click'], {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'})
+        self.assertIs(mock_apc.call_args.kwargs['allow_profile_empty_slip_click'], True)
+        mock_ic.assert_called_once()
+
+        # (b) open_cards with allow_profile_empty_slip_click=True keeps concurrent barrier + per-leg profile_click
+        barrier = threading.Barrier(2)
+        seen_allow = {}
+
+        def fake_apc(p, c, *, allow_profile_empty_slip_click=False, denied=None, leg=None):
+            book = (leg or c[0])['bookmaker']
+            seen_allow[book] = allow_profile_empty_slip_click
+            barrier.wait(timeout=10)
+            if book == 'Tipos':
+                return {'attempted': True, 'clicked': True, 'skipped_reason': None}
+            c[0]['profile_click_note'] = 'Tiket v profile nie je prázdny — len HUD náhľad bez kliknutia.'
+            return {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'}
+
+        @contextmanager
+        def fake_private(pw, book):
+            yield Mock(url=url_t if book == 'Tipos' else url_s)
+
+        @contextmanager
+        def fake_pw():
+            yield object()
+
+        items = [
+            dict(leg=dict(bookmaker='Tipos', until=now + 60, verified=True, manual_review=False),
+                 card=(dict(bookmaker='Tipos', routes=[url_t], until=now + 60), [], 'bt'), notice=None),
+            dict(leg=dict(bookmaker='Synottip', until=now + 60, verified=True, manual_review=False),
+                 card=(dict(bookmaker='Synottip', routes=[url_s], until=now + 60), [], 'bt'), notice=None),
+        ]
+        with patch('prefill.sync_playwright', fake_pw), \
+             patch('prefill.private_page', fake_private), \
+             patch('prefill.watch_access', return_value=[]), \
+             patch('prefill.attempt_profile_click', side_effect=fake_apc), \
+             patch('prefill.install_card', return_value=lambda: False):
+            out, threads = open_cards(items, allow_profile_empty_slip_click=True)
+            for t in threads:
+                t._done.wait(timeout=10)
+                t.join(timeout=2)
+        self.assertEqual(seen_allow, {'Tipos': True, 'Synottip': True})
+        self.assertEqual([r['status'] for r in out], ['launched', 'launched'])
+        self.assertEqual(out[0]['profile_click'], {'attempted': True, 'clicked': True, 'skipped_reason': None})
+        self.assertEqual(out[1]['profile_click'], {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'})
+
+    def test_profile_click_unconfirmed_uncertain_state_and_defensive_checks(self):
+        """P1-1 (click_unconfirmed truthful UNCERTAIN state) + P2-1 (strict allow_logged_in & verified is False)."""
+        from prefill import BrowserTimeout, PROFILE_CLICK_NOTES, attempt_profile_click, inspect_attempt, open_guest
+
+        now = time.time()
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta?filter=all&tab=offer'
+        sid = 'ufo:opt:abcd1234-ef56-mkt9-s1'
+
+        def fortuna_card(*, hud_verified=True, meta_verified=True):
+            hud = dict(
+                bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:abcd1234-ef56',
+                market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=sid, type_id='00-00',
+                market_name='Zápas', selection_name='Alpha', selection_long='Výhra Alpha',
+                event_name='Alpha - Beta', native_competition='Liga X', native_start=now + 3600,
+                price=2.10, sport='soccer', mode='hud', routes=[f_url], verified=hud_verified,
+                manual_review=False, until=now + 60, deep_link=dict(event_url=f_url),
+            )
+            meta = dict(hud, verified=meta_verified)
+            return (hud, [dict(bookmaker='NikeSK', price=2.1, market_name='Zápas', selection_name='Beta', stake=50.0)], 'bt'), meta
+
+        # (a) P1-1 end-to-end through attempt_profile_click -> inspect_attempt -> select_once:
+        # button.click() executed ('clicked'), then post-click proof wait times out -> added stays None,
+        # outcome has clicked=None (NOT False!), skipped_reason='click_unconfirmed', truthful note without 'bez kliknutia', 0 retries.
+        card, meta = fortuna_card()
+        page = Mock(url=f_url)
+        page.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        page.locator.return_value.filter.return_value.wait_for.side_effect = BrowserTimeout('no cookie')
+        page.wait_for_function.side_effect = [
+            Mock(json_value=Mock(return_value={'price': 2.10})),   # quote
+            Mock(json_value=Mock(return_value=True)),              # preview
+            BrowserTimeout('betslip confirmation timed out'),      # post-click verify
+        ]
+        page.evaluate.return_value = 'clicked'
+        out = attempt_profile_click(page, card, allow_profile_empty_slip_click=True, leg=meta)
+        self.assertIs(out['attempted'], True)
+        self.assertIsNone(out['clicked'])
+        self.assertIsNot(out['clicked'], False)
+        self.assertEqual(out['skipped_reason'], 'click_unconfirmed')
+        self.assertEqual(card[0]['profile_click_note'], PROFILE_CLICK_NOTES['click_unconfirmed'])
+        self.assertIn('Klik prebehol', card[0]['profile_click_note'])
+        self.assertNotIn('bez kliknutia', card[0]['profile_click_note'])
+        # Click executed at most once (zero retries)
+        page.evaluate.assert_called_once()
+
+        # (b) P1-1 direct inspect_attempt returning added=None also yields clicked=None & truthful note
+        card2, meta2 = fortuna_card()
+        p2 = Mock(url=f_url)
+        with patch('prefill.inspect_attempt', return_value=dict(added=None, message='Obsah tiketu nepotvrdený.')):
+            out2 = attempt_profile_click(p2, card2, allow_profile_empty_slip_click=True, leg=meta2)
+        self.assertEqual(out2, {'attempted': True, 'clicked': None, 'skipped_reason': 'click_unconfirmed'})
+        self.assertIn('Klik prebehol', card2[0]['profile_click_note'])
+        self.assertNotIn('bez kliknutia', card2[0]['profile_click_note'])
+
+        # (c) P2-1: explicit verified=False on EITHER hud OR meta rejects click with skipped_reason='unverified'
+        for hv, mv in ((True, False), (False, True), (None, None)):
+            with self.subTest(hud_verified=hv, meta_verified=mv):
+                c_unv, m_unv = fortuna_card(hud_verified=hv, meta_verified=mv)
+                p_unv = Mock(url=f_url)
+                p_unv.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                with patch('prefill.inspect_attempt', side_effect=AssertionError('must never click unverified')):
+                    out_unv = attempt_profile_click(p_unv, c_unv, allow_profile_empty_slip_click=True, leg=m_unv)
+                self.assertEqual(out_unv, {'attempted': False, 'clicked': False, 'skipped_reason': 'unverified'})
+                self.assertEqual(c_unv[0]['profile_click_note'], PROFILE_CLICK_NOTES['unverified'])
+                p_unv.goto.assert_called_once()
+
+        # (d) P2-1: strict allow_logged_in is True (truthy 'true'/1 NEVER enables logged-in mode!)
+        for bad_flag in ('true', 1, [True]):
+            with self.subTest(bad_allow_logged_in=bad_flag):
+                p_sel = Mock()
+                p_sel.wait_for_function.return_value.json_value.return_value = {'price': 1.90}
+                select_once(p_sel, dict(price=2.10, verified=True), {'added': False}, [], allow_logged_in=bad_flag)
+                self.assertNotIn('allow_logged_in', p_sel.wait_for_function.call_args.kwargs['arg'])
+
+                p_ia = Mock(url=f_url)
+                p_ia.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                p_ia.locator.return_value.filter.return_value.wait_for.side_effect = BrowserTimeout('no cookie')
+                with patch('prefill.select_once') as mock_s:
+                    inspect_attempt(p_ia, dict(meta, pick=True), allow_logged_in=bad_flag)
+                mock_s.assert_called_once()
+                self.assertNotIn('allow_logged_in', mock_s.call_args.kwargs)
+
+                # open_guest with truthy non-True flag calls select_once WITHOUT allow_logged_in=True
+                tp_url = 'https://www.tipsport.sk/kurzy/zapas/alpha-beta/8424987'
+                tp_leg = dict(
+                    bookmaker='TipsportSK', fixture='8424987', market_id='111', selection_id='222',
+                    type_id='WINNER_WHOLE_MATCH', selection_name='1', event_name='Alpha - Beta',
+                    native_start=now + 3600, until=now + 60, pick=True,
+                    deep_link=dict(event_url=tp_url),
+                )
+                p_og = Mock(url='https://www.tipsport.sk/')
+                p_og.goto.return_value = Mock(status=200, request=SimpleNamespace(redirected_from=None))
+                p_og.get_by_text.return_value.first.wait_for.side_effect = BrowserTimeout('no banner')
+                chosen = Mock()
+                with patch('prefill._poll_tipsport_suggestion', return_value=chosen), \
+                     patch('prefill.select_once') as mock_og_sel:
+                    open_guest(p_og, tp_leg, [], {}, allow_logged_in=bad_flag)
+                mock_og_sel.assert_called_once()
+                self.assertNotIn('allow_logged_in', mock_og_sel.call_args.kwargs)
 
 
 if __name__ == '__main__':

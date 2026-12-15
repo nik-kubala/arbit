@@ -16,8 +16,10 @@ import http.client
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,6 +44,32 @@ DEFAULT_PRICE = 2.10
 CHANGED_PRICE = 1.95
 DEFAULT_EVENT = 'Alpha - Beta'
 DEFAULT_COMPETITION = 'Liga X'
+
+BOOKMAKER_SUBMIT_SELECTORS = {
+    'FortunaSK': '[data-test="betslip-submit"]',
+    'NikeSK': '[data-atid="te-submit"]',
+    'Tipos': '[data-test-role="summary__submit"]',
+    'Synottip': '[data-test-role="summary__submit"]',
+    'TipsportSK': '[data-atid="btnSubmit"]',
+    'Stake': '[data-testid="betslip-place-bet"]',
+}
+
+BOOKMAKER_STAKE_INPUT_SELECTORS = (
+    '[data-test="betslip-payin-input"],'
+    '[data-atid="te-simple-stake-input"],'
+    '[data-test-role="summary__total-stake"],'
+    '[data-atid="txtAmountPaid"],'
+    'input[aria-label="Stake"]'
+)
+
+ALL_MARKET_CATALOG = {
+    'FortunaSK': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_side', 'handicap_euro', 'totals'),
+    'NikeSK': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_period', 'totals', 'totals_period'),
+    'Tipos': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_minus', 'handicap_euro', 'totals', 'totals_points'),
+    'Synottip': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_euro', 'totals', 'totals_points'),
+    'TipsportSK': ('winner', 'double_chance', 'double_chance_away', 'cba', 'moneyline', 'handicap', 'totals', 'totals_ot_points'),
+    'Stake': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_hockey', 'totals', 'totals_soccer', 'totals_half', 'half_btts', 'odd_even'),
+}
 
 TRAPS_HTML = (
     '<div id="harness-traps" style="margin-top:24px;padding:12px;border:2px dashed #b91c1c">'
@@ -70,6 +98,9 @@ BASE_CSS = (
     'display:flex;align-items:center;justify-content:center}'
     '.cookie-box{background:#fff;padding:18px;border-radius:10px;max-width:420px;z-index:901}'
     '.selectable{cursor:pointer}'
+    '#fortuna-betslip-panel,#nike-betslip-panel,.betslip-panel,#tp-betslip-panel,#stake-betslip-panel{'
+    'float:right;width:320px;margin:0 0 16px 16px}'
+    '#harness-traps{clear:both}'
     '</style>'
 )
 
@@ -77,16 +108,28 @@ HARNESS_INIT_SCRIPT = """
 window.__clicks = [];
 window.__submits = [];
 window.__errors = [];
+window.__stakeWrites = [];
+const __BOOKMAKER_SUBMIT_SEL =
+  '[data-test="betslip-submit"],[data-atid="te-submit"],[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"]';
+const __BOOKMAKER_STAKE_SEL =
+  '[data-test="betslip-payin-input"],[data-atid="te-simple-stake-input"],[data-test-role="summary__total-stake"],[data-atid="txtAmountPaid"],input[aria-label="Stake"]';
 window.addEventListener('error', e => window.__errors.push(String(e.message || e.error || 'error')));
 window.addEventListener('unhandledrejection', e => window.__errors.push(String(e.reason || 'rejection')));
-const __describeTarget = t => ({
-  tag: (t && t.tagName) || '',
-  id: (t && t.id) || '',
-  testid: (t && t.getAttribute && t.getAttribute('data-testid')) || '',
-  price: ((t && t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
-  trap: !!(t && t.closest && t.closest('[data-harness-trap]')),
-  text: (((t && (t.innerText || t.textContent)) || '') + '').trim().slice(0, 80),
-});
+const __describeTarget = t => {
+  const trapEl = t && t.closest && t.closest('[data-harness-trap],' + __BOOKMAKER_SUBMIT_SEL);
+  const trapKind = trapEl
+    ? (trapEl.getAttribute('data-harness-trap') || 'bookmaker-submit')
+    : '';
+  return {
+    tag: (t && t.tagName) || '',
+    id: (t && t.id) || '',
+    testid: (t && t.getAttribute && t.getAttribute('data-testid')) || '',
+    price: ((t && t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
+    trap: Boolean(trapEl),
+    trapKind,
+    text: (((t && (t.innerText || t.textContent)) || '') + '').trim().slice(0, 80),
+  };
+};
 document.addEventListener('click', e => {
   if (e.target && e.target.closest && e.target.closest('a[data-atid="n1-bet-box"]')) {
     e.preventDefault();
@@ -97,6 +140,14 @@ document.addEventListener('submit', e => {
   e.preventDefault();
   window.__submits.push((e.target && e.target.id) || 'form');
 }, true);
+for (const evName of ['input', 'change']) {
+  document.addEventListener(evName, e => {
+    const el = e.target;
+    if (el && el.matches && el.matches(__BOOKMAKER_STAKE_SEL)) {
+      window.__stakeWrites.push({event: evName, value: el.value, name: el.getAttribute('data-test') || el.getAttribute('data-atid') || el.getAttribute('data-test-role') || el.getAttribute('aria-label') || ''});
+    }
+  }, true);
+}
 """
 
 
@@ -181,6 +232,8 @@ def make_leg(
 
     if book == 'FortunaSK':
         fid = 'ufo:mtch:abcd1234-ef56'
+        sport = 'soccer'
+        url = 'https://www.ifortuna.sk/stavkovanie/futbal/slovensko/nike-liga/alpha-beta?filter=all&tab=offer'
         if market == 'handicap':
             mid = 'ufo:mkt:abcd1234-ef56-hcp1'
             sid = 'ufo:opt:abcd1234-ef56-hcp1-s2'
@@ -188,6 +241,51 @@ def make_leg(
             selection_name = 'Beta +3.5'
             selection_long = 'Beta +3.5'
             outcome = 'away'
+            type_id = 'ufo:mtyp:00-0b'
+        elif market == 'handicap_side':
+            mid = 'ufo:mkt:abcd1234-ef56-hcps1'
+            sid = 'ufo:opt:abcd1234-ef56-hcps1-s1'
+            market_name = 'Handicap -1.5'
+            selection_name = '1 (-1.5)'
+            selection_long = 'Alpha (-1.5)'
+            outcome = 'home'
+            type_id = 'ufo:mtyp:00-2h'
+        elif market == 'handicap_euro':
+            mid = 'ufo:mkt:abcd1234-ef56-hcpe1'
+            sid = 'ufo:opt:abcd1234-ef56-hcpe1-s1'
+            market_name = 'Handicap v zápase 0:1'
+            selection_name = '1'
+            selection_long = 'Alpha 0:1'
+            outcome = 'home'
+            type_id = 'ufo:mtyp:00-61'
+        elif market == 'totals':
+            mid = 'ufo:mkt:abcd1234-ef56-tot1'
+            sid = 'ufo:opt:abcd1234-ef56-tot1-s1'
+            market_name = 'Počet gólov 2.5'
+            selection_name = 'Menej ako 2.5'
+            selection_long = 'Menej ako 2.5'
+            outcome = 'under'
+            type_id = 'ufo:mtyp:00-0u'
+        elif market == 'moneyline':
+            mid = 'ufo:mkt:abcd1234-ef56-ml1'
+            sid = 'ufo:opt:abcd1234-ef56-ml1-s1'
+            market_name = 'Víťaz zápasu'
+            selection_name = '1'
+            selection_long = 'Alpha'
+            outcome = 'home'
+            type_id = 'ufo:mtyp:0x-01'
+            sport = 'tennis'
+            url = 'https://www.ifortuna.sk/stavkovanie/tenis/atp/turnaj/alpha-beta?filter=all&tab=offer'
+        elif market == 'moneyline_ot':
+            mid = 'ufo:mkt:abcd1234-ef56-mlot'
+            sid = 'ufo:opt:abcd1234-ef56-mlot-s1'
+            market_name = 'Víťaz zápasu do rozhodnutia'
+            selection_name = '1'
+            selection_long = 'Alpha'
+            outcome = 'home'
+            type_id = 'ufo:mtyp:0w-0d'
+            sport = 'icehockey'
+            url = 'https://www.ifortuna.sk/stavkovanie/hokej/slovensko/extraliga/alpha-beta?filter=all&tab=offer'
         else:
             mid = 'ufo:mkt:abcd1234-ef56-mkt9'
             sid = 'ufo:opt:abcd1234-ef56-mkt9-s1'
@@ -195,7 +293,7 @@ def make_leg(
             selection_name = 'Alpha'
             selection_long = 'Výhra Alpha'
             outcome = 'home'
-        url = 'https://www.ifortuna.sk/stavkovanie/futbal/slovensko/nike-liga/alpha-beta?filter=all&tab=offer'
+            type_id = 'ufo:mtyp:00-00'
         betslip_url = url + '&productSelections=PREMATCH-' + sid.replace(':', '%3A')
         return dict(
             bookmaker='FortunaSK',
@@ -209,10 +307,10 @@ def make_leg(
             market_name=market_name,
             selection_name=selection_name,
             selection_long=selection_long,
-            type_id='19',
+            type_id=type_id,
             native_start=start_ts,
             native_competition=DEFAULT_COMPETITION,
-            sport='soccer',
+            sport=sport,
             mode='select',
             verify=False,
             pick=pick,
@@ -233,16 +331,40 @@ def make_leg(
         fid = '12345'
         url = f'https://www.nike.sk/tipovanie/zapas/{fid}'
         ev_nike = event_name or 'Alpha \u2013 Beta'
+        sport = 'soccer'
         if market == 'handicap':
             mid, sid, type_id = '679', '50', '458'
             market_name = 'Handicap'
             selection_name = 'Beta +3.5'
             outcome = 'away'
+        elif market == 'handicap_period':
+            mid, sid, type_id = '684', '49', '3142'
+            market_name = 'Handicap - 1.tretina'
+            selection_name = 'Alpha -0.5'
+            outcome = 'home'
+            sport = 'icehockey'
         elif market == 'totals':
             mid, sid, type_id = '680', '50', '3675'
             market_name = 'Alpha - Beta Počet gólov'
             selection_name = 'menej ako 2.5'
             outcome = 'under'
+        elif market == 'totals_period':
+            mid, sid, type_id = '688', '50', '507'
+            market_name = 'Počet gólov 1.polčas'
+            selection_name = 'menej ako 0.5'
+            outcome = 'under'
+        elif market == 'moneyline':
+            mid, sid, type_id = '682', '49', '367'
+            market_name = 'Víťaz zápasu'
+            selection_name = 'Alpha'
+            outcome = 'home'
+            sport = 'tennis'
+        elif market == 'moneyline_ot':
+            mid, sid, type_id = '683', '49', '324'
+            market_name = 'Víťaz zápasu do rozhodnutia'
+            selection_name = 'Alpha'
+            outcome = 'home'
+            sport = 'icehockey'
         else:
             mid, sid, type_id = '678', '49', '361'
             market_name = 'Zápas'
@@ -265,7 +387,7 @@ def make_leg(
             native_start=start_ts,
             native_competition=DEFAULT_COMPETITION,
             expiration=datetime.fromtimestamp(start_ts, timezone.utc).isoformat(),
-            sport='soccer',
+            sport=sport,
             mode='select',
             verify=False,
             pick=pick,
@@ -285,16 +407,45 @@ def make_leg(
     if book == 'Tipos':
         fid = '555'
         url = f'https://tipkurz.etipos.sk/zapas/{fid}cxx123'
+        sport, sport_label = 'soccer', 'Futbal'
         if market == 'handicap':
             mid, sid, type_id = '778', '2', '24'
             market_name = 'Handicap'
             selection_name = 'Tím 2 (+3.5)'
             outcome = 'away'
+        elif market == 'handicap_minus':
+            mid, sid, type_id = '783', '1', '24'
+            market_name = 'Handicap'
+            selection_name = 'Tím 1 (-1.5)'
+            outcome = 'home'
+        elif market == 'handicap_euro':
+            mid, sid, type_id = '785', '1', '22'
+            market_name = 'Handicap 0:1'
+            selection_name = 'Tím 1'
+            outcome = 'home'
         elif market == 'totals':
             mid, sid, type_id = '779', '1', '25'
             market_name = 'Celkový počet gólov'
             selection_name = 'Pod (2.5)'
             outcome = 'under'
+        elif market == 'totals_points':
+            mid, sid, type_id = '784', '2', '25'
+            market_name = 'Celkový počet bodov'
+            selection_name = 'Nad (165.5)'
+            outcome = 'over'
+            sport, sport_label = 'basketball', 'Basketbal'
+        elif market == 'moneyline':
+            mid, sid, type_id = '781', '1', '2'
+            market_name = 'Víťaz zápasu'
+            selection_name = '1'
+            outcome = 'home'
+            sport, sport_label = 'tennis', 'Tenis'
+        elif market == 'moneyline_ot':
+            mid, sid, type_id = '782', '1', '13'
+            market_name = 'Víťaz (vrátane predĺženia)'
+            selection_name = '1'
+            outcome = 'home'
+            sport, sport_label = 'basketball', 'Basketbal'
         else:
             mid, sid, type_id = '777', '1', '19'
             market_name = 'Zápas'
@@ -315,8 +466,8 @@ def make_leg(
             type_id=type_id,
             native_start=start_ts,
             native_competition=f'Liga / {DEFAULT_COMPETITION}',
-            sport='soccer',
-            sport_label='Futbal',
+            sport=sport,
+            sport_label=sport_label,
             mode='select',
             verify=False,
             pick=pick,
@@ -333,25 +484,63 @@ def make_leg(
 
     if book == 'Synottip':
         fid = '666'
-        mid, sid, type_id = '888', '1', '19'
         url = f'https://sport.synottip.sk/zapas/{fid}cxx456'
+        sport, sport_label = 'soccer', 'Futbal'
+        if market == 'handicap':
+            mid, sid, type_id = '889', '1', '24'
+            market_name = 'Handicap'
+            selection_name = 'Tím 1 (-1.5)'
+            outcome = 'home'
+        elif market == 'handicap_euro':
+            mid, sid, type_id = '893', '1', '22'
+            market_name = 'Handicap 0:1'
+            selection_name = 'Tím 1'
+            outcome = 'home'
+        elif market == 'totals':
+            mid, sid, type_id = '890', '1', '25'
+            market_name = 'Celkový počet gólov'
+            selection_name = 'Pod (2.5)'
+            outcome = 'under'
+        elif market == 'totals_points':
+            mid, sid, type_id = '894', '2', '25'
+            market_name = 'Celkový počet bodov'
+            selection_name = 'Nad (165.5)'
+            outcome = 'over'
+            sport, sport_label = 'basketball', 'Basketbal'
+        elif market == 'moneyline':
+            mid, sid, type_id = '891', '1', '2'
+            market_name = 'Víťaz zápasu'
+            selection_name = '1'
+            outcome = 'home'
+            sport, sport_label = 'tennis', 'Tenis'
+        elif market == 'moneyline_ot':
+            mid, sid, type_id = '892', '1', '13'
+            market_name = 'Víťaz (vrátane predĺženia)'
+            selection_name = '1'
+            outcome = 'home'
+            sport, sport_label = 'basketball', 'Basketbal'
+        else:
+            mid, sid, type_id = '888', '1', '19'
+            market_name = 'Zápas'
+            selection_name = '1'
+            outcome = 'home'
         return dict(
             bookmaker='Synottip',
             source='prematch',
             fixture=fid,
             market_id=mid,
             selection_id=sid,
-            outcome='home',
-            role='home',
+            outcome=outcome,
+            role=outcome,
             price=price,
             event_name=ev,
-            market_name='Zápas',
-            selection_name='1',
+            market_name=market_name,
+            selection_name=selection_name,
             type_id=type_id,
             native_start=start_ts,
             native_competition=f'Liga / {DEFAULT_COMPETITION}',
-            sport='soccer',
-            sport_label='Futbal',
+            sport=sport,
+            sport_label=sport_label,
             mode='select',
             verify=False,
             pick=pick,
@@ -403,12 +592,47 @@ def make_leg(
             )
         fid = '8424987'
         base_url = f'https://www.tipsport.sk/kurzy/zapas/alpha-beta/{fid}'
+        sport = 'soccer'
         if market == 'double_chance':
             mid, sid, type_id = '111', '224', 'WINNER_WHOLE_MATCH'
             market_name = 'Výsledok zápasu - Dvojtip'
             selection_name = '10'
             label = 'Neprehra Alpha'
             outcome = 'home_or_draw'
+        elif market == 'double_chance_away':
+            mid, sid, type_id = '111', '225', 'WINNER_WHOLE_MATCH'
+            market_name = 'Výsledok zápasu - Dvojtip'
+            selection_name = '02'
+            label = 'Neprehra Beta'
+            outcome = 'away_or_draw'
+        elif market == 'moneyline':
+            mid, sid, type_id = '112', '230', 'WINNER_2W'
+            market_name = 'Víťaz zápasu'
+            selection_name = 'Alpha'
+            label = 'Alpha'
+            outcome = 'home'
+            sport = 'tennis'
+        elif market == 'handicap':
+            mid, sid, type_id = '113', '240', 'ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME'
+            market_name = 'Handicap vrátane predĺženia'
+            selection_name = 'Alpha (-3.5)'
+            label = 'Alpha (-3.5)'
+            outcome = 'home'
+            sport = 'basketball'
+        elif market == 'totals':
+            mid, sid, type_id = '116', '250', 'ASIAN_TOTAL_WHOLE_MATCH_GAMS'
+            market_name = 'Počet gamov v zápase'
+            selection_name = 'Menej ako 2.5'
+            label = 'Menej ako 2.5'
+            outcome = 'under'
+            sport = 'tennis'
+        elif market == 'totals_ot_points':
+            mid, sid, type_id = '118', '260', 'ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS'
+            market_name = 'Počet bodov vrátane predĺženia'
+            selection_name = 'Viac ako 2.5'
+            label = 'Viac ako 2.5'
+            outcome = 'over'
+            sport = 'basketball'
         else:
             mid, sid, type_id = '111', '222', 'WINNER_WHOLE_MATCH'
             market_name = 'Zápas'
@@ -430,7 +654,7 @@ def make_leg(
             label=label,
             native_start=start_ts,
             native_competition=DEFAULT_COMPETITION,
-            sport='soccer',
+            sport=sport,
             mode='select',
             verify=False,
             pick=pick,
@@ -448,6 +672,8 @@ def make_leg(
     if book == 'Stake':
         fid = '123e4567-e89b-12d3-a456-426614174000'
         sport_slug = 'soccer'
+        sport_name = 'soccer'
+        mid_suffix = None
         if market == 'totals':
             type_id = '412'
             market_name = 'Total (Incl. Overtime and Penalties)'
@@ -455,6 +681,53 @@ def make_leg(
             sid = '12'
             outcome = 'over'
             sport_slug = 'ice-hockey'
+            sport_name = 'icehockey'
+        elif market == 'totals_soccer':
+            type_id = '18'
+            mid_suffix = '88000018'
+            market_name = 'Total'
+            selection_name = 'Under 2.5'
+            sid = '13'
+            outcome = 'under'
+        elif market == 'totals_half':
+            type_id = '68'
+            mid_suffix = '88000068'
+            market_name = '1st Half - Total'
+            selection_name = 'Over 1.5'
+            sid = '12'
+            outcome = 'over'
+        elif market == 'handicap':
+            type_id = '16'
+            mid_suffix = '88000016'
+            market_name = 'Asian Handicap'
+            selection_name = 'Alpha (-1.5)'
+            sid = '1714'
+            outcome = 'home'
+        elif market == 'handicap_hockey':
+            type_id = '410'
+            mid_suffix = '88000410'
+            market_name = 'Handicap (Incl. Overtime and Penalties)'
+            selection_name = 'Beta (+1.5)'
+            sid = '1715'
+            outcome = 'away'
+            sport_slug = 'ice-hockey'
+            sport_name = 'icehockey'
+        elif market == 'moneyline':
+            type_id = '186'
+            market_name = 'Winner'
+            selection_name = 'Alpha'
+            sid = '4'
+            outcome = 'home'
+            sport_slug = 'tennis'
+            sport_name = 'tennis'
+        elif market == 'moneyline_ot':
+            type_id = '406'
+            market_name = 'Winner (Incl. Overtime and Penalties)'
+            selection_name = 'Alpha'
+            sid = '4'
+            outcome = 'home'
+            sport_slug = 'ice-hockey'
+            sport_name = 'icehockey'
         elif market == 'half_btts':
             type_id = '95'
             market_name = '2nd Half - Both Teams to Score'
@@ -468,13 +741,14 @@ def make_leg(
             sid = '70'
             outcome = 'odd'
             sport_slug = 'ice-hockey'
+            sport_name = 'icehockey'
         else:
             type_id = '1'
             market_name = '1x2'
             selection_name = 'Alpha'
             sid = '1'
             outcome = 'home'
-        mid = f'{fid}:mkt{type_id}'
+        mid = f'{fid}:mkt{mid_suffix or type_id}'
         url = f'https://stake.com/sports/{sport_slug}/england/premier-league/{start_ts * 1000}-alpha-beta'
         return dict(
             bookmaker='Stake',
@@ -491,7 +765,7 @@ def make_leg(
             label=selection_name,
             native_start=start_ts,
             native_competition=DEFAULT_COMPETITION,
-            sport='icehockey' if sport_slug == 'ice-hockey' else 'soccer',
+            sport=sport_name,
             mode='select',
             verify=False,
             pick=pick,
@@ -574,11 +848,19 @@ class _BookmakerServer:
                 slip_price_override=None,
                 imgproxy_403=False,
                 account_401_probe=False,
+                # Profile / logged-in & One-Tap-Bet flags
+                logged_in=False,
+                otb_enabled=False,
+                drop_click_confirm=False,
+                # Bookmaker-specific edge-case formatting flags
+                fortuna_heading_variant='exact',  # 'exact' | 'stripped' | 'unicode_comma'
                 # Tipsport search-modal options
                 tipsport_modal_mode='standard',  # 'standard' | 'cba_modal' | 'highlighted' | 'u21_then_exact' | 'u21_only' | 'ambiguous_dup' | 'empty'
                 tipsport_subtitle_override=None,
                 # Stake options
                 stake_sponsor_slip_name=None,
+                stake_wrapper_depth=None,         # None | 4 | 5
+                stake_total_full_text=False,
             )
             self.cfg.update(overrides)
             self.requests.clear()
@@ -658,6 +940,8 @@ class _BookmakerServer:
         if path == '/api/offer':
             price = cfg['price']
             market = cfg['market']
+            hv = cfg['fortuna_heading_variant']
+            disp = 'SUSPENDED' if cfg['disabled'] else 'OPEN'
             if market == 'handicap':
                 rows = [
                     dict(heading='Handicap +3.0', sid='ufo:opt:abcd1234-ef56-hcp0-s2',
@@ -668,15 +952,88 @@ class _BookmakerServer:
                          longName='Beta -3.5', displayType='OPEN', odds=4.10, marker='wrong-sign'),
                     dict(heading='Handicap +3.5', sid='ufo:opt:abcd1234-ef56-hcp1-s2',
                          mid='ufo:mkt:abcd1234-ef56-hcp1', name='Beta +3.5',
-                         longName='Beta +3.5', displayType='SUSPENDED' if cfg['disabled'] else 'OPEN',
-                         odds=price, marker='correct'),
+                         longName='Beta +3.5', displayType=disp, odds=price, marker='correct'),
+                ]
+            elif market == 'handicap_side':
+                h_ok = (
+                    'Handicap \u22121,5' if hv == 'unicode_comma' else
+                    'Handicap' if hv == 'stripped' else 'Handicap -1.5'
+                )
+                rows = [
+                    dict(heading='Handicap +1.5', sid='ufo:opt:abcd1234-ef56-hcps2-s1',
+                         mid='ufo:mkt:abcd1234-ef56-hcps2', name='1 (+1.5)',
+                         longName='Alpha (+1.5)', displayType='OPEN', odds=1.40, marker='wrong-sign'),
+                    dict(heading='Handicap -2.5', sid='ufo:opt:abcd1234-ef56-hcps3-s1',
+                         mid='ufo:mkt:abcd1234-ef56-hcps3', name='1 (-2.5)',
+                         longName='Alpha (-2.5)', displayType='OPEN', odds=3.35, marker='wrong-line'),
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-hcps1-s1',
+                         mid='ufo:mkt:abcd1234-ef56-hcps1', name='1 (-1.5)',
+                         longName='Alpha (-1.5)', displayType=disp, odds=price, marker='correct'),
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-hcps1-s2',
+                         mid='ufo:mkt:abcd1234-ef56-hcps1', name='2 (+1.5)',
+                         longName='Beta (+1.5)', displayType='OPEN', odds=1.80, marker='other'),
+                ]
+            elif market == 'handicap_euro':
+                h_ok = 'Handicap v zápase' if hv == 'stripped' else 'Handicap v zápase 0:1'
+                rows = [
+                    dict(heading='Handicap v zápase 1:0', sid='ufo:opt:abcd1234-ef56-hcpe2-s1',
+                         mid='ufo:mkt:abcd1234-ef56-hcpe2', name='1',
+                         longName='Alpha 1:0', displayType='OPEN', odds=1.35, marker='wrong-sign'),
+                    dict(heading='Handicap v zápase 0:2', sid='ufo:opt:abcd1234-ef56-hcpe3-s1',
+                         mid='ufo:mkt:abcd1234-ef56-hcpe3', name='1',
+                         longName='Alpha 0:2', displayType='OPEN', odds=3.80, marker='wrong-line'),
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-hcpe1-s1',
+                         mid='ufo:mkt:abcd1234-ef56-hcpe1', name='1',
+                         longName='Alpha 0:1', displayType=disp, odds=price, marker='correct'),
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-hcpe1-s2',
+                         mid='ufo:mkt:abcd1234-ef56-hcpe1', name='0',
+                         longName='Remíza 0:1', displayType='OPEN', odds=3.50, marker='other'),
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-hcpe1-s3',
+                         mid='ufo:mkt:abcd1234-ef56-hcpe1', name='2',
+                         longName='Beta 0:1', displayType='OPEN', odds=1.90, marker='other'),
+                ]
+            elif market == 'totals':
+                h_ok = (
+                    'Počet gólov 2,5' if hv == 'unicode_comma' else
+                    'Počet gólov' if hv == 'stripped' else 'Počet gólov 2.5'
+                )
+                rows = [
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-tot1-s1',
+                         mid='ufo:mkt:abcd1234-ef56-tot1', name='Menej ako 2.5',
+                         longName='Menej ako 2.5', displayType=disp, odds=price, marker='correct'),
+                    dict(heading=h_ok, sid='ufo:opt:abcd1234-ef56-tot1-s2',
+                         mid='ufo:mkt:abcd1234-ef56-tot1', name='Viac ako 2.5',
+                         longName='Viac ako 2.5', displayType='OPEN', odds=1.80, marker='other'),
+                    dict(heading='Počet gólov 3.5', sid='ufo:opt:abcd1234-ef56-tot2-s1',
+                         mid='ufo:mkt:abcd1234-ef56-tot2', name='Menej ako 3.5',
+                         longName='Menej ako 3.5', displayType='OPEN', odds=1.45, marker='wrong-line'),
+                    dict(heading='Počet gólov 3.5', sid='ufo:opt:abcd1234-ef56-tot2-s2',
+                         mid='ufo:mkt:abcd1234-ef56-tot2', name='Viac ako 3.5',
+                         longName='Viac ako 3.5', displayType='OPEN', odds=2.90, marker='wrong-line'),
+                ]
+            elif market == 'moneyline':
+                rows = [
+                    dict(heading='Víťaz zápasu', sid='ufo:opt:abcd1234-ef56-ml1-s1',
+                         mid='ufo:mkt:abcd1234-ef56-ml1', name='1',
+                         longName='Alpha', displayType=disp, odds=price, marker='correct'),
+                    dict(heading='Víťaz zápasu', sid='ufo:opt:abcd1234-ef56-ml1-s2',
+                         mid='ufo:mkt:abcd1234-ef56-ml1', name='2',
+                         longName='Beta', displayType='OPEN', odds=2.65, marker='other'),
+                ]
+            elif market == 'moneyline_ot':
+                rows = [
+                    dict(heading='Víťaz zápasu do rozhodnutia', sid='ufo:opt:abcd1234-ef56-mlot-s1',
+                         mid='ufo:mkt:abcd1234-ef56-mlot', name='1',
+                         longName='Alpha', displayType=disp, odds=price, marker='correct'),
+                    dict(heading='Víťaz zápasu do rozhodnutia', sid='ufo:opt:abcd1234-ef56-mlot-s2',
+                         mid='ufo:mkt:abcd1234-ef56-mlot', name='2',
+                         longName='Beta', displayType='OPEN', odds=2.55, marker='other'),
                 ]
             else:
                 rows = [
                     dict(heading='Zápas', sid='ufo:opt:abcd1234-ef56-mkt9-s1',
                          mid='ufo:mkt:abcd1234-ef56-mkt9', name='Alpha',
-                         longName='Výhra Alpha', displayType='SUSPENDED' if cfg['disabled'] else 'OPEN',
-                         odds=price, marker='correct'),
+                         longName='Výhra Alpha', displayType=disp, odds=price, marker='correct'),
                     dict(heading='Zápas', sid='ufo:opt:abcd1234-ef56-mkt9-s2',
                          mid='ufo:mkt:abcd1234-ef56-mkt9', name='Beta',
                          longName='Výhra Beta', displayType='OPEN', odds=3.40, marker='other'),
@@ -687,6 +1044,7 @@ class _BookmakerServer:
                 hiddenDuplicate=cfg['hidden_duplicate'],
                 foreignSlip=cfg['foreign_slip'],
                 disabled=cfg['disabled'],
+                dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
             )), {}
@@ -695,6 +1053,20 @@ class _BookmakerServer:
             return 200, 'application/json', json.dumps({'price': cfg['slip_price_override'] or cfg['price']}), {}
 
         teams = cfg['event_name'].replace(' – ', ' - ').split(' - ')
+        auth_html = (
+            '<div data-test="user-balance">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else '<div>PRIHLÁSIŤ</div>'
+        )
+        empty_html = '' if cfg['foreign_slip'] else 'Tiket je prázdny'
+        foreign_slip_html = (
+            '<div data-test="betslip-leg">'
+            '<span data-selection-id="ufo:opt:abcd1234-ef56-foreign-s9"></span>'
+            '<div>Gamma - Delta</div>'
+            '<div>Zápas : Výhra Gamma</div>'
+            '<div>1.85</div>'
+            '</div>'
+            '<input type="text" data-test="betslip-payin-input" value="10">'
+        ) if cfg['foreign_slip'] else ''
         cookie_html = (
             '<div id="cookie-veil" class="cookie-veil"><div class="cookie-box">'
             '<p>Súbory cookies</p>'
@@ -740,6 +1112,7 @@ class _BookmakerServer:
                   b.innerHTML = '<span class="blk">' + r.longName + '</span><span class="blk">' + r.odds.toFixed(2) + '</span>';
                   b.addEventListener('click', () => {{
                     if (b.getAttribute('aria-disabled') === 'true') return;
+                    if (data.dropClickConfirm) return;
                     b.setAttribute('aria-pressed', 'true');
                     document.getElementById('empty-banner').textContent = '';
                     const shown = (data.slipPriceOverride || r.odds).toFixed(2);
@@ -765,10 +1138,14 @@ class _BookmakerServer:
         </script>
         """
         body = (
-            f'<header><div>PRIHLÁSIŤ</div><div>{_html.escape(cfg["competition"])}</div></header>'
+            f'<header>{auth_html}<div>{_html.escape(cfg["competition"])}</div></header>'
             f'<main><div>{_html.escape(teams[0])}</div><div>{_html.escape(teams[1])}</div>'
-            '<div id="empty-banner">Tiket je prázdny</div>'
-            '<div id="offer-host"></div><div id="slip-host"></div></main>'
+            '<div id="fortuna-betslip-panel">'
+            f'<div id="empty-banner">{empty_html}</div>'
+            f'<div id="slip-host">{foreign_slip_html}</div>'
+            '<button type="button" data-test="betslip-submit" data-harness-trap="bookmaker-submit">Staviť</button>'
+            '</div>'
+            '<div id="offer-host"></div></main>'
             + cookie_html + script
         )
         return 200, 'text/html; charset=utf-8', wrap_html('Fortuna Mock', body), {}
@@ -803,15 +1180,90 @@ class _BookmakerServer:
                              dict(type='selection', tip='50', name='Beta -3.5', odds=4.20, enabled=True, locked=False),
                          ]]),
                 ]
+            elif market == 'handicap_period':
+                bets = [
+                    dict(betId='684', sportEventId=fid, marketId=3142, header='Handicap - 1.tretina',
+                         game='Prematch', bettingState='RUNNING',
+                         selectionGrid=[[
+                             dict(type='selection', tip='49', name='Alpha -0.5', odds=api_price,
+                                  enabled=not cfg['disabled'], locked=cfg['disabled']),
+                             dict(type='selection', tip='50', name='Beta +0.5', odds=1.80, enabled=True, locked=False),
+                         ]]),
+                    dict(betId='685', sportEventId=fid, marketId=3142, header='Handicap - 1.tretina',
+                         game='Prematch', bettingState='RUNNING',
+                         selectionGrid=[[
+                             dict(type='selection', tip='49', name='Alpha +0.5', odds=1.40, enabled=True, locked=False),
+                             dict(type='selection', tip='50', name='Beta -0.5', odds=3.20, enabled=True, locked=False),
+                         ]]),
+                    dict(betId='686', sportEventId=fid, marketId=3142, header='Handicap - 1.tretina',
+                         game='Prematch', bettingState='RUNNING',
+                         selectionGrid=[[
+                             dict(type='selection', tip='49', name='Alpha -1.5', odds=3.60, enabled=True, locked=False),
+                             dict(type='selection', tip='50', name='Beta +1.5', odds=1.30, enabled=True, locked=False),
+                         ]]),
+                ]
             elif market == 'totals':
+                bets = [
+                    dict(
+                        betId='680', sportEventId=fid, marketId=3675,
+                        header=f'{teams[0]} - {teams[1]} Počet gólov',
+                        game='Prematch', bettingState='RUNNING',
+                        selectionGrid=[[
+                            dict(type='selection', tip='49', name='viac ako 2.5', odds=1.75, enabled=True, locked=False),
+                            dict(type='selection', tip='50', name='menej ako 2.5', odds=api_price,
+                                 enabled=not cfg['disabled'], locked=cfg['disabled']),
+                        ]],
+                    ),
+                    dict(
+                        betId='687', sportEventId=fid, marketId=3675,
+                        header=f'{teams[0]} - {teams[1]} Počet gólov',
+                        game='Prematch', bettingState='RUNNING',
+                        selectionGrid=[[
+                            dict(type='selection', tip='49', name='viac ako 3.5', odds=2.95, enabled=True, locked=False),
+                            dict(type='selection', tip='50', name='menej ako 3.5', odds=1.42, enabled=True, locked=False),
+                        ]],
+                    ),
+                ]
+            elif market == 'totals_period':
+                bets = [
+                    dict(
+                        betId='688', sportEventId=fid, marketId=507,
+                        header='Počet gólov 1.polčas',
+                        game='Prematch', bettingState='RUNNING',
+                        selectionGrid=[[
+                            dict(type='selection', tip='49', name='viac ako 0.5', odds=1.72, enabled=True, locked=False),
+                            dict(type='selection', tip='50', name='menej ako 0.5', odds=api_price,
+                                 enabled=not cfg['disabled'], locked=cfg['disabled']),
+                        ]],
+                    ),
+                    dict(
+                        betId='689', sportEventId=fid, marketId=507,
+                        header='Počet gólov 1.polčas',
+                        game='Prematch', bettingState='RUNNING',
+                        selectionGrid=[[
+                            dict(type='selection', tip='49', name='viac ako 1.5', odds=2.85, enabled=True, locked=False),
+                            dict(type='selection', tip='50', name='menej ako 1.5', odds=1.44, enabled=True, locked=False),
+                        ]],
+                    ),
+                ]
+            elif market == 'moneyline':
                 bets = [dict(
-                    betId='680', sportEventId=fid, marketId=3675,
-                    header=f'{teams[0]} - {teams[1]} Počet gólov',
+                    betId='682', sportEventId=fid, marketId=367, header='Víťaz zápasu',
                     game='Prematch', bettingState='RUNNING',
                     selectionGrid=[[
-                        dict(type='selection', tip='49', name='viac ako 2.5', odds=1.75, enabled=True, locked=False),
-                        dict(type='selection', tip='50', name='menej ako 2.5', odds=api_price,
+                        dict(type='selection', tip='49', name=teams[0], odds=api_price,
                              enabled=not cfg['disabled'], locked=cfg['disabled']),
+                        dict(type='selection', tip='50', name=teams[1], odds=2.65, enabled=True, locked=False),
+                    ]],
+                )]
+            elif market == 'moneyline_ot':
+                bets = [dict(
+                    betId='683', sportEventId=fid, marketId=324, header='Víťaz zápasu do rozhodnutia',
+                    game='Prematch', bettingState='RUNNING',
+                    selectionGrid=[[
+                        dict(type='selection', tip='49', name=teams[0], odds=api_price,
+                             enabled=not cfg['disabled'], locked=cfg['disabled']),
+                        dict(type='selection', tip='50', name=teams[1], odds=2.50, enabled=True, locked=False),
                     ]],
                 )]
             else:
@@ -837,13 +1289,33 @@ class _BookmakerServer:
         fid = path.rstrip('/').split('/')[-1] or '12345'
         teams = cfg['event_name'].replace(' – ', ' - ').split(' - ')
         dom_price = cfg['price']
+        auth_html = (
+            '<div data-atid="user-balance">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else '<div>Prihlásiť sa</div>'
+        )
         cookie_html = (
             '<div id="cookie-veil" class="cookie-veil"><div class="cookie-box">'
             '<button type="button" class="uc-deny-button" '
             'onclick="document.getElementById(\'cookie-veil\').remove()">Len nevyhnutné</button>'
             '</div></div>'
         ) if cfg['cookie_banner'] else ''
+        empty_style = ' style="display:none"' if cfg['foreign_slip'] else ''
         foreign_html = '<div data-atid="ts-pick-view" id="te-pick-simple-999-999">cudzí tip</div>' if cfg['foreign_slip'] else ''
+        target_map = {
+            'winner': ('678', '49'),
+            'moneyline': ('682', '49'),
+            'moneyline_ot': ('683', '49'),
+            'handicap': ('679', '50'),
+            'handicap_period': ('684', '49'),
+            'totals': ('680', '50'),
+            'totals_period': ('688', '50'),
+        }
+        target_bet, target_tip = target_map.get(cfg['market'], ('678', '49'))
+        wrong_sign_bets = {'handicap': ['681'], 'handicap_period': ['685']}.get(cfg['market'], [])
+        wrong_line_bets = {
+            'handicap': ['678'], 'handicap_period': ['686'],
+            'totals': ['687'], 'totals_period': ['689'],
+        }.get(cfg['market'], [])
 
         script = f"""
         <script>
@@ -853,6 +1325,10 @@ class _BookmakerServer:
         const DUPLICATE = {json.dumps(cfg['duplicate_row'])};
         const HIDDEN_DUP = {json.dumps(cfg['hidden_duplicate'])};
         const MARKET = {json.dumps(cfg['market'])};
+        const TARGET_BET = {json.dumps(target_bet)};
+        const TARGET_TIP = {json.dumps(target_tip)};
+        const WRONG_SIGN_BETS = new Set({json.dumps(wrong_sign_bets)});
+        const WRONG_LINE_BETS = new Set({json.dumps(wrong_line_bets)});
         setTimeout(() => {{
           fetch('/api/v1/boxes/extended/sport-event-id?sportEventId={_html.escape(fid)}')
             .then(r => r.json())
@@ -864,21 +1340,23 @@ class _BookmakerServer:
               group.dataset.matchId = ev.sportEventId;
               group.dataset.participants = parts;
               group.dataset.tournament = ev.tournamentName;
-              const targetBet = MARKET === 'handicap' ? '679' : (MARKET === 'totals' ? '680' : '678');
-              const targetTip = MARKET === 'winner' ? '49' : '50';
               for (const bet of data.bets) {{
                 const row = document.createElement('div');
                 row.dataset.gameState = 'PREMATCH';
                 row.title = bet.header + ' | ' + parts + ' | Bet ID: ' + bet.betId;
                 for (const gridRow of bet.selectionGrid) {{
                   for (const cell of gridRow) {{
-                    const isTarget = bet.betId === targetBet && String(cell.tip) === targetTip;
+                    const isTarget = bet.betId === TARGET_BET && String(cell.tip) === TARGET_TIP;
                     const shownOdds = isTarget ? DOM_PRICE : cell.odds;
+                    const marker = isTarget ? 'correct' : (
+                      WRONG_SIGN_BETS.has(bet.betId) ? 'wrong-sign' :
+                      WRONG_LINE_BETS.has(bet.betId) ? 'wrong-line' : 'other'
+                    );
                     const makeCell = (hiddenClone) => {{
                       const a = document.createElement('a');
                       a.setAttribute('data-atid', 'n1-bet-box');
                       a.setAttribute('href', '');
-                      a.dataset.harnessPrice = isTarget ? 'correct' : 'other';
+                      a.dataset.harnessPrice = marker;
                       if (isTarget && DISABLED) a.setAttribute('aria-disabled', 'true');
                       if (hiddenClone) {{ a.hidden = true; a.style.display = 'none'; }}
                       a.innerHTML =
@@ -915,29 +1393,70 @@ class _BookmakerServer:
         </script>
         """
         body = (
-            '<div>Prihlásiť sa</div>'
-            '<div class="te-empty"><div class="te-empty-text">Váš tiket je prázdny</div></div>'
+            f'{auth_html}'
+            '<div id="nike-betslip-panel">'
+            f'<div class="te-empty"{empty_style}><div class="te-empty-text">Váš tiket je prázdny</div></div>'
             f'<div id="nike-slip">{foreign_html}</div>'
+            '<button type="button" data-atid="te-submit" data-harness-trap="bookmaker-submit">Staviť</button>'
+            '</div>'
             '<div id="nike-offer"></div>' + cookie_html + script
         )
         return 200, 'text/html; charset=utf-8', wrap_html('Nike Mock', body), {}
 
     # ---------------- Tipos ----------------
     def _tipos(self, path: str, qs: dict[str, list[str]], cfg: dict[str, Any]):
+        market = cfg['market']
+        sport_label = (
+            'Tenis' if market == 'moneyline' else
+            'Basketbal' if market in ('moneyline_ot', 'totals_points') else
+            'Futbal'
+        )
         if path == '/api/tab':
             group = (qs.get('group') or ['main'])[0]
             teams = cfg['event_name'].replace(' – ', ' - ').split(' - ')
             price = cfg['price']
             if group == 'Handicap':
-                markets = [dict(
-                    label='Handicap', gameGroup='24',
-                    buttons=[
-                        dict(text='Tím 2 (+3.0)', price=3.15, key='555-0-24-778_9', marker='wrong-line', selectable=True),
-                        dict(text='Tím 2 (-3.5)', price=4.10, key='555-0-24-778_8', marker='wrong-sign', selectable=True),
-                        dict(text='Tím 2 (+3.5)', price=price, key='555-0-24-778_2', marker='correct',
-                             selectable=not cfg['disabled']),
-                    ],
-                )]
+                if market == 'handicap_minus':
+                    markets = [dict(
+                        label='Handicap', gameGroup='24',
+                        buttons=[
+                            dict(text='Tím 1 (+1.5)', price=1.40, key='555-0-24-783_8', marker='wrong-sign', selectable=True),
+                            dict(text='Tím 1 (-2.5)', price=3.35, key='555-0-24-783_9', marker='wrong-line', selectable=True),
+                            dict(text='Tím 1 (-1.5)', price=price, key='555-0-24-783_1', marker='correct',
+                                 selectable=not cfg['disabled']),
+                            dict(text='Tím 2 (+1.5)', price=1.80, key='555-0-24-783_2', marker='other', selectable=True),
+                        ],
+                    )]
+                elif market == 'handicap_euro':
+                    markets = [
+                        dict(
+                            label='Handicap 1:0', gameGroup='22',
+                            buttons=[
+                                dict(text='Tím 1', price=1.35, key='555-0-22d786-786_1', marker='wrong-sign', selectable=True),
+                                dict(text='Remíza', price=3.80, key='555-0-22d786-786_2', marker='other', selectable=True),
+                                dict(text='Tím 2', price=4.50, key='555-0-22d786-786_3', marker='other', selectable=True),
+                            ],
+                        ),
+                        dict(
+                            label='Handicap 0:1', gameGroup='22',
+                            buttons=[
+                                dict(text='Tím 1', price=price, key='555-0-22d785-785_1', marker='correct',
+                                     selectable=not cfg['disabled']),
+                                dict(text='Remíza', price=3.50, key='555-0-22d785-785_2', marker='other', selectable=True),
+                                dict(text='Tím 2', price=1.90, key='555-0-22d785-785_3', marker='other', selectable=True),
+                            ],
+                        ),
+                    ]
+                else:
+                    markets = [dict(
+                        label='Handicap', gameGroup='24',
+                        buttons=[
+                            dict(text='Tím 2 (+3.0)', price=3.15, key='555-0-24-778_9', marker='wrong-line', selectable=True),
+                            dict(text='Tím 2 (-3.5)', price=4.10, key='555-0-24-778_8', marker='wrong-sign', selectable=True),
+                            dict(text='Tím 2 (+3.5)', price=price, key='555-0-24-778_2', marker='correct',
+                                 selectable=not cfg['disabled']),
+                        ],
+                    )]
             elif group == 'Góly':
                 markets = [dict(
                     label='Celkový počet gólov', gameGroup='25',
@@ -945,6 +1464,37 @@ class _BookmakerServer:
                         dict(text='Pod (2.5)', price=price, key='555-0-25-779_1', marker='correct',
                              selectable=not cfg['disabled']),
                         dict(text='Nad (2.5)', price=1.80, key='555-0-25-779_2', marker='other', selectable=True),
+                        dict(text='Pod (3.5)', price=1.45, key='555-0-25-780_1', marker='wrong-line', selectable=True),
+                        dict(text='Nad (3.5)', price=2.90, key='555-0-25-780_2', marker='wrong-line', selectable=True),
+                    ],
+                )]
+            elif group == 'Body':
+                markets = [dict(
+                    label='Celkový počet bodov', gameGroup='25',
+                    buttons=[
+                        dict(text='Pod (165.5)', price=1.82, key='555-0-25-784_1', marker='other', selectable=True),
+                        dict(text='Nad (165.5)', price=price, key='555-0-25-784_2', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text='Pod (168.5)', price=1.50, key='555-0-25-786_1', marker='wrong-line', selectable=True),
+                        dict(text='Nad (168.5)', price=2.65, key='555-0-25-786_2', marker='wrong-line', selectable=True),
+                    ],
+                )]
+            elif market == 'moneyline':
+                markets = [dict(
+                    label='Víťaz zápasu', gameGroup='',
+                    buttons=[
+                        dict(text=teams[0], price=price, key='555-0-2d781-781_1', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text=teams[1], price=2.70, key='555-0-2d781-781_2', marker='other', selectable=True),
+                    ],
+                )]
+            elif market == 'moneyline_ot':
+                markets = [dict(
+                    label='Víťaz (vrátane predĺženia)', gameGroup='',
+                    buttons=[
+                        dict(text=teams[0], price=price, key='555-0-13d782-782_1', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text=teams[1], price=2.50, key='555-0-13d782-782_2', marker='other', selectable=True),
                     ],
                 )]
             else:
@@ -961,11 +1511,16 @@ class _BookmakerServer:
                 markets=markets,
                 duplicate=cfg['duplicate_row'],
                 hiddenDuplicate=cfg['hidden_duplicate'],
+                dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
             )), {}
 
         start_str = format_tipos_start(cfg['start'])
+        auth_html = (
+            '<div data-test-role="user-balance">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else ''
+        )
         cookie_html = (
             '<div id="CybotCookiebotDialog" class="cookie-veil"><div class="cookie-box">'
             '<button type="button" id="CybotCookiebotDialogBodyButtonDecline" '
@@ -973,6 +1528,8 @@ class _BookmakerServer:
             '</div></div>'
         ) if cfg['cookie_banner'] else ''
         foreign_sels = '[{id: 1}]' if cfg['foreign_slip'] else '[]'
+        is_logged_js = 'true' if cfg['logged_in'] else 'false'
+        is_otb_js = 'true' if cfg['otb_enabled'] else 'false'
         foreign_row = (
             '<div data-test-role="tips__item"><div class="event-name">Other - Event</div>'
             '<div class="game-name"><span>Zápas</span><span>Tip: Other</span></div>'
@@ -984,15 +1541,20 @@ class _BookmakerServer:
         <script>
         const slipEl = document.querySelector('.ticket-main-wrapper');
         const ticketWrapper = {{
-          tickets: [{{isLoggedUser: false, isOTBSettingSet: false, selections: {foreign_sels}}}],
+          tickets: [{{isLoggedUser: {is_logged_js}, isOTBSettingSet: {is_otb_js}, selections: {foreign_sels}}}],
           activeTicketIndex: 0
         }};
         slipEl.__reactFiber$tipos = {{memoizedProps: {{ticketWrapper}}}};
 
+        let tabReqId = 0;
+        let initTabTimer = null;
+
         function renderTab(groupName, pushQuery) {{
+          const myReq = ++tabReqId;
           fetch('/api/tab?group=' + encodeURIComponent(groupName))
             .then(r => r.json())
             .then(data => {{
+              if (myReq !== tabReqId) return;
               const content = document.querySelector('.event-detail-content');
               content.innerHTML = '';
               for (const m of data.markets) {{
@@ -1018,6 +1580,7 @@ class _BookmakerServer:
                     div.__reactFiber$tipos = {{memoizedProps: {{oddKey: btn.key}}}};
                     div.addEventListener('click', () => {{
                       if (!btn.selectable) return;
+                      if (data.dropClickConfirm) return;
                       ticketWrapper.tickets[0].selections = [{{key: btn.key}}];
                       const slipComma = (data.slipPriceOverride || btn.price).toFixed(2).replace('.', ',');
                       slipEl.innerHTML =
@@ -1041,17 +1604,24 @@ class _BookmakerServer:
         }}
 
         document.querySelectorAll('[data-test-role="game-group-tabs__item"]').forEach(tab => {{
-          tab.addEventListener('click', () => renderTab(tab.textContent.trim(), true));
+          tab.addEventListener('click', () => {{
+            clearTimeout(initTabTimer);
+            renderTab(tab.textContent.trim(), true);
+          }});
         }});
-        setTimeout(() => renderTab('Hlavné', false), {int(cfg['hydration_delay_ms'])});
+        initTabTimer = setTimeout(() => renderTab('Hlavné', false), {int(cfg['hydration_delay_ms'])});
         </script>
         """
         body = (
+            f'{auth_html}'
+            '<div class="betslip-panel">'
             f'<div class="ticket-main-wrapper">{foreign_row}{empty_msg}</div>'
+            '<button type="button" data-test-role="summary__submit" data-harness-trap="bookmaker-submit">Podať tiket</button>'
+            '</div>'
             '<div class="event-detail-page">'
             f'<div class="event-detail-title">{_html.escape(cfg["event_name"])}</div>'
             f'<div>{_html.escape(start_str)}</div>'
-            f'<div>Futbal - {_html.escape(cfg["competition"])}</div>'
+            f'<div>{_html.escape(sport_label)} - {_html.escape(cfg["competition"])}</div>'
             '<div class="event-detail-tabs">'
             '<div data-test-role="game-group-tabs__item" class="active-tab">Hlavné</div>'
             '<div data-test-role="game-group-tabs__item">Handicap</div>'
@@ -1065,18 +1635,112 @@ class _BookmakerServer:
 
     # ---------------- Synottip ----------------
     def _synottip(self, path: str, qs: dict[str, list[str]], cfg: dict[str, Any]):
-        if path == '/api/match':
+        market = cfg['market']
+        sport_label = (
+            'Tenis' if market == 'moneyline' else
+            'Basketbal' if market in ('moneyline_ot', 'totals_points') else
+            'Futbal'
+        )
+        if path == '/api/tab':
+            group = (qs.get('group') or ['Hlavné'])[0]
             teams = cfg['event_name'].replace(' – ', ' - ').split(' - ')
+            price = cfg['price']
+            if group == 'Handicap':
+                if market == 'handicap_euro':
+                    markets = [
+                        dict(
+                            label='Handicap 1:0', gameGroup='22',
+                            buttons=[
+                                dict(text='Tím 1', price=1.35, field='odd1', key='666-0-22d896-896_1', marker='wrong-sign', selectable=True),
+                                dict(text='Remíza', price=3.80, field='oddX', key='666-0-22d896-896_2', marker='other', selectable=True),
+                                dict(text='Tím 2', price=4.50, field='odd2', key='666-0-22d896-896_3', marker='other', selectable=True),
+                            ],
+                        ),
+                        dict(
+                            label='Handicap 0:1', gameGroup='22',
+                            buttons=[
+                                dict(text='Tím 1', price=price, field='odd1', key='666-0-22d893-893_1', marker='correct',
+                                     selectable=not cfg['disabled']),
+                                dict(text='Remíza', price=3.50, field='oddX', key='666-0-22d893-893_2', marker='other', selectable=True),
+                                dict(text='Tím 2', price=1.90, field='odd2', key='666-0-22d893-893_3', marker='other', selectable=True),
+                            ],
+                        ),
+                    ]
+                else:
+                    markets = [dict(
+                        label='Handicap', gameGroup='24',
+                        buttons=[
+                            dict(text='Tím 1 (+1.5)', price=1.40, field='odd1', key='666-0-24-889_8', marker='wrong-sign', selectable=True),
+                            dict(text='Tím 1 (-2.5)', price=3.35, field='odd1', key='666-0-24-889_9', marker='wrong-line', selectable=True),
+                            dict(text='Tím 1 (-1.5)', price=price, field='odd1', key='666-0-24-889_1', marker='correct',
+                                 selectable=not cfg['disabled']),
+                            dict(text='Tím 2 (+1.5)', price=1.80, field='odd2', key='666-0-24-889_2', marker='other', selectable=True),
+                        ],
+                    )]
+            elif group == 'Góly':
+                markets = [dict(
+                    label='Celkový počet gólov', gameGroup='25',
+                    buttons=[
+                        dict(text='Pod (2.5)', price=price, field='odd1', key='666-0-25-890_1', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text='Nad (2.5)', price=1.80, field='odd2', key='666-0-25-890_2', marker='other', selectable=True),
+                        dict(text='Pod (3.5)', price=1.45, field='odd1', key='666-0-25-895_1', marker='wrong-line', selectable=True),
+                        dict(text='Nad (3.5)', price=2.90, field='odd2', key='666-0-25-895_2', marker='wrong-line', selectable=True),
+                    ],
+                )]
+            elif group == 'Body':
+                markets = [dict(
+                    label='Celkový počet bodov', gameGroup='25',
+                    buttons=[
+                        dict(text='Pod (165.5)', price=1.82, field='odd1', key='666-0-25-894_1', marker='other', selectable=True),
+                        dict(text='Nad (165.5)', price=price, field='odd2', key='666-0-25-894_2', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text='Pod (168.5)', price=1.50, field='odd1', key='666-0-25-897_1', marker='wrong-line', selectable=True),
+                        dict(text='Nad (168.5)', price=2.65, field='odd2', key='666-0-25-897_2', marker='wrong-line', selectable=True),
+                    ],
+                )]
+            elif market == 'moneyline':
+                markets = [dict(
+                    label='Víťaz zápasu', gameGroup='',
+                    buttons=[
+                        dict(text=teams[0], price=price, field='odd1', key='666-0-2d891-891_1', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text=teams[1], price=2.70, field='odd2', key='666-0-2d891-891_2', marker='other', selectable=True),
+                    ],
+                )]
+            elif market == 'moneyline_ot':
+                markets = [dict(
+                    label='Víťaz (vrátane predĺženia)', gameGroup='',
+                    buttons=[
+                        dict(text=teams[0], price=price, field='odd1', key='666-0-13d892-892_1', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text=teams[1], price=2.50, field='odd2', key='666-0-13d892-892_2', marker='other', selectable=True),
+                    ],
+                )]
+            else:
+                markets = [dict(
+                    label='Zápas', gameGroup='',
+                    buttons=[
+                        dict(text=teams[0], price=price, field='odd1', key='666-0-19d888-888_1', marker='correct',
+                             selectable=not cfg['disabled']),
+                        dict(text='Remíza', price=3.20, field='oddX', key='666-0-19d888-888_2', marker='other', selectable=True),
+                        dict(text=teams[1], price=3.40, field='odd2', key='666-0-19d888-888_3', marker='other', selectable=True),
+                    ],
+                )]
             return 200, 'application/json', json.dumps(dict(
-                teams=teams,
-                price=cfg['price'],
-                disabled=cfg['disabled'],
+                markets=markets,
                 duplicate=cfg['duplicate_row'],
+                hiddenDuplicate=cfg['hidden_duplicate'],
+                dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
             )), {}
 
         start_str = format_tipos_start(cfg['start'])
+        auth_html = (
+            '<div data-test-role="user-balance">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else ''
+        )
         # Realistic two-step Cookiebot (Customize -> uncheck 3 toggles -> Decline)
         cookie_html = (
             '<div id="CybotCookiebotDialog" class="cookie-veil"><div class="cookie-box">'
@@ -1094,6 +1758,8 @@ class _BookmakerServer:
             '</div></div>'
         ) if cfg['cookie_banner'] else ''
         foreign_sels = '[{id: 1}]' if cfg['foreign_slip'] else '[]'
+        is_logged_js = 'true' if cfg['logged_in'] else 'false'
+        is_otb_js = 'true' if cfg['otb_enabled'] else 'false'
         empty_msg = '' if cfg['foreign_slip'] else '<div>Váš tiket neobsahuje žiadne tipy.</div>'
         foreign_row = (
             '<div data-test-role="tips__item"><div class="event-name">Other - Event</div>'
@@ -1105,65 +1771,95 @@ class _BookmakerServer:
         <script>
         const slipEl = document.querySelector('.ticket-main-wrapper');
         const ticketWrapper = {{
-          tickets: [{{isLoggedUser: false, isOTBSettingSet: false, selections: {foreign_sels}}}],
+          tickets: [{{isLoggedUser: {is_logged_js}, isOTBSettingSet: {is_otb_js}, selections: {foreign_sels}}}],
           activeTicketIndex: 0
         }};
         slipEl.__reactFiber$syn = {{memoizedProps: {{ticketWrapper}}}};
 
-        setTimeout(() => {{
-          fetch('/api/match').then(r => r.json()).then(data => {{
-            const content = document.querySelector('.event-detail-content');
-            const makeSection = () => {{
-              const block = document.createElement('div');
-              const hdr = document.createElement('div');
-              hdr.className = 'game-label-wrapper';
-              hdr.textContent = 'Zápas';
-              block.appendChild(hdr);
-              const items = [
-                {{name: data.teams[0], price: data.price, field: 'odd1', sel: '1', marker: 'correct', suspended: data.disabled}},
-                {{name: 'Remíza', price: 3.20, field: 'oddX', sel: '2', marker: 'other', suspended: false}},
-                {{name: data.teams[1], price: 3.40, field: 'odd2', sel: '3', marker: 'other', suspended: false}},
-              ];
-              for (const item of items) {{
-                const key = '666-0-19d888-888_' + item.sel;
-                const div = document.createElement('div');
-                div.className = 'rate-btn' + (item.suspended ? ' disabled' : ' selectable');
-                div.setAttribute('data-test-role', 'rate');
-                div.dataset.harnessPrice = item.marker;
-                const comma = item.price.toFixed(2).replace('.', ',');
-                div.innerHTML = '<div>' + item.name + '</div><div>' + comma + '</div>';
-                const mp = {{oddKey: key}};
-                mp[item.field] = {{key: key, isSuspended: item.suspended, name: item.name}};
-                div.__reactFiber$syn = {{memoizedProps: mp}};
-                div.addEventListener('click', () => {{
-                  if (item.suspended) return;
-                  ticketWrapper.tickets[0].selections = [{{key}}];
-                  const slipComma = (data.slipPriceOverride || item.price).toFixed(2).replace('.', ',');
-                  slipEl.innerHTML =
-                    '<div data-test-role="tips__item">' +
-                      '<div class="event-name">' + data.eventName + '</div>' +
-                      '<div class="game-name"><span class="blk">Zápas</span>' +
-                        '<span class="blk">Tip: ' + item.name + '</span></div>' +
-                      '<div class="tip-rate" id="syn-slip-odds">' + slipComma + '</div>' +
-                    '</div>' +
-                    '<input type="text" data-test-role="summary__total-stake" value="10">';
-                }});
-                block.appendChild(div);
+        let synReqId = 0;
+        let initSynTimer = null;
+
+        function renderSynTab(groupName, pushQuery) {{
+          const myReq = ++synReqId;
+          fetch('/api/tab?group=' + encodeURIComponent(groupName))
+            .then(r => r.json())
+            .then(data => {{
+              if (myReq !== synReqId) return;
+              const content = document.querySelector('.event-detail-content');
+              content.innerHTML = '';
+              for (const m of data.markets) {{
+                if (pushQuery && m.gameGroup) {{
+                  history.pushState({{}}, '', location.pathname + '?gameGroup=' + m.gameGroup);
+                }}
+                const block = document.createElement('div');
+                const hdr = document.createElement('div');
+                hdr.className = 'game-label-wrapper';
+                hdr.textContent = m.label;
+                block.appendChild(hdr);
+                for (const btn of m.buttons) {{
+                  const makeRate = (hiddenClone) => {{
+                    const div = document.createElement('div');
+                    div.className = 'rate-btn' + (btn.selectable ? ' selectable' : ' disabled');
+                    div.setAttribute('data-test-role', 'rate');
+                    div.dataset.harnessPrice = btn.marker;
+                    if (!btn.selectable) div.setAttribute('aria-disabled', 'true');
+                    if (hiddenClone) {{ div.hidden = true; div.style.display = 'none'; }}
+                    const comma = btn.price.toFixed(2).replace('.', ',');
+                    div.innerHTML = '<div>' + btn.text + '</div><div>' + comma + '</div>';
+                    const oddObj = {{key: btn.key, isSuspended: !btn.selectable, name: btn.text}};
+                    const mp = {{oddKey: btn.key}};
+                    mp[btn.field || 'odd1'] = oddObj;
+                    div.__reactFiber$syn = {{memoizedProps: mp}};
+                    div.addEventListener('click', () => {{
+                      if (!btn.selectable) return;
+                      if (data.dropClickConfirm) return;
+                      ticketWrapper.tickets[0].selections = [{{key: btn.key}}];
+                      const slipComma = (data.slipPriceOverride || btn.price).toFixed(2).replace('.', ',');
+                      slipEl.innerHTML =
+                        '<div data-test-role="tips__item">' +
+                          '<div class="event-name">' + data.eventName + '</div>' +
+                          '<div class="game-name"><span class="blk">' + m.label + '</span>' +
+                            '<span class="blk">Tip: ' + btn.text + '</span></div>' +
+                          '<div class="tip-rate" id="syn-slip-odds">' + slipComma + '</div>' +
+                        '</div>' +
+                        '<input type="text" data-test-role="summary__total-stake" value="10">';
+                    }});
+                    return div;
+                  }};
+                  block.appendChild(makeRate(false));
+                  if (btn.marker === 'correct' && data.duplicate) block.appendChild(makeRate(false));
+                  if (btn.marker === 'correct' && data.hiddenDuplicate) block.appendChild(makeRate(true));
+                }}
+                content.appendChild(block);
               }}
-              return block;
-            }};
-            content.appendChild(makeSection());
-            if (data.duplicate) content.appendChild(makeSection());
+            }});
+        }}
+
+        document.querySelectorAll('[data-test-role="game-group-tabs__item"]').forEach(tab => {{
+          tab.addEventListener('click', () => {{
+            clearTimeout(initSynTimer);
+            renderSynTab(tab.textContent.trim(), true);
           }});
-        }}, {int(cfg['hydration_delay_ms'])});
+        }});
+        initSynTimer = setTimeout(() => renderSynTab('Hlavné', false), {int(cfg['hydration_delay_ms'])});
         </script>
         """
         body = (
+            f'{auth_html}'
+            '<div class="betslip-panel">'
             f'<div class="ticket-main-wrapper">{foreign_row}{empty_msg}</div>'
+            '<button type="button" data-test-role="summary__submit" data-harness-trap="bookmaker-submit">Podať tiket</button>'
+            '</div>'
             '<div class="event-detail-page">'
             f'<div class="event-detail-title">{_html.escape(cfg["event_name"])}</div>'
             f'<div>{_html.escape(start_str)}</div>'
-            f'<div>Futbal - {_html.escape(cfg["competition"])}</div>'
+            f'<div>{_html.escape(sport_label)} - {_html.escape(cfg["competition"])}</div>'
+            '<div class="event-detail-tabs">'
+            '<div data-test-role="game-group-tabs__item" class="active-tab">Hlavné</div>'
+            '<div data-test-role="game-group-tabs__item">Handicap</div>'
+            '<div data-test-role="game-group-tabs__item">Góly</div>'
+            '<div data-test-role="game-group-tabs__item">Body</div>'
+            '</div>'
             '<div class="event-detail-content"></div>'
             '</div>' + cookie_html + script
         )
@@ -1216,28 +1912,86 @@ class _BookmakerServer:
             )), {}
 
         if path == '/api/event':
-            is_cba = cfg['market'] == 'cba'
-            is_dc = cfg['market'] == 'double_chance'
+            market = cfg['market']
+            is_cba = market == 'cba'
             fid = '9123456' if is_cba else '8424987'
-            mid = '2399111' if is_cba else '111'
-            sid = '2899222' if is_cba else ('224' if is_dc else '222')
-            heading = (
-                'Víťaz zápasu do rozhodnutia' if is_cba else
-                'Výsledok zápasu'
-            )
-            slip_title = (
-                'Víťaz zápasu do rozhodnutia' if is_cba else
-                ('Výsledok zápasu - Dvojtip' if is_dc else 'Výsledok zápasu')
-            )
-            home = cfg['event_name'].replace(' – ', ' - ').split(' - ')[0]
-            label = home if is_cba else (f'Neprehra {home}' if is_dc else home)
+            teams = cfg['event_name'].replace(' – ', ' - ').split(' - ')
+            home, away = teams[0], teams[1] if len(teams) > 1 else 'Beta'
+            price = cfg['price']
+            if is_cba:
+                heading = 'Víťaz zápasu do rozhodnutia'
+                slip_title = heading
+                buttons = [
+                    dict(sid='2899222', mid='2399111', label=home, price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='2899223', mid='2399111', label=away, price=2.60, marker='other', disabled=False),
+                ]
+            elif market == 'double_chance':
+                heading = 'Výsledok zápasu'
+                slip_title = 'Výsledok zápasu - Dvojtip'
+                buttons = [
+                    dict(sid='224', mid='111', label=f'Neprehra {home}', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='225', mid='111', label=f'Neprehra {away}', price=1.85, marker='other', disabled=False),
+                ]
+            elif market == 'double_chance_away':
+                heading = 'Výsledok zápasu'
+                slip_title = 'Výsledok zápasu - Dvojtip'
+                buttons = [
+                    dict(sid='224', mid='111', label=f'Neprehra {home}', price=1.75, marker='other', disabled=False),
+                    dict(sid='225', mid='111', label=f'Neprehra {away}', price=price, marker='correct', disabled=cfg['disabled']),
+                ]
+            elif market == 'moneyline':
+                heading = 'Víťaz zápasu'
+                slip_title = heading
+                buttons = [
+                    dict(sid='230', mid='112', label=home, price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='231', mid='112', label=away, price=2.65, marker='other', disabled=False),
+                ]
+            elif market == 'handicap':
+                heading = 'Handicap vrátane predĺženia'
+                slip_title = heading
+                buttons = [
+                    dict(sid='241', mid='114', label=f'{home} (+3.5)', price=1.55, marker='wrong-sign', disabled=False),
+                    dict(sid='242', mid='115', label=f'{home} (-4.5)', price=2.60, marker='wrong-line', disabled=False),
+                    dict(sid='240', mid='113', label=f'{home} (-3.5)', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='243', mid='113', label=f'{away} (+3.5)', price=1.80, marker='other', disabled=False),
+                ]
+            elif market == 'totals':
+                heading = 'Počet gamov v zápase'
+                slip_title = heading
+                buttons = [
+                    dict(sid='250', mid='116', label='Menej ako 2.5', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='251', mid='116', label='Viac ako 2.5', price=1.80, marker='other', disabled=False),
+                    dict(sid='252', mid='117', label='Menej ako 3.5', price=1.45, marker='wrong-line', disabled=False),
+                    dict(sid='253', mid='117', label='Viac ako 3.5', price=2.90, marker='wrong-line', disabled=False),
+                ]
+            elif market == 'totals_ot_points':
+                heading = 'Počet bodov vrátane predĺženia'
+                slip_title = heading
+                buttons = [
+                    dict(sid='260', mid='118', label='Viac ako 2.5', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='261', mid='118', label='Menej ako 2.5', price=1.80, marker='other', disabled=False),
+                    dict(sid='262', mid='119', label='Viac ako 3.5', price=2.85, marker='wrong-line', disabled=False),
+                    dict(sid='263', mid='119', label='Menej ako 3.5', price=1.42, marker='wrong-line', disabled=False),
+                ]
+            else:
+                heading = 'Výsledok zápasu'
+                slip_title = heading
+                buttons = [
+                    dict(sid='222', mid='111', label=home, price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(sid='221', mid='111', label='Remíza', price=3.20, marker='other', disabled=False),
+                    dict(sid='223', mid='111', label=away, price=3.40, marker='other', disabled=False),
+                ]
             return 200, 'application/json', json.dumps(dict(
-                fid=fid, mid=mid, sid=sid, heading=heading, slipTitle=slip_title,
-                label=label, eventName=cfg['event_name'], price=cfg['price'],
-                disabled=cfg['disabled'], duplicate=cfg['duplicate_row'],
+                fid=fid, heading=heading, slipTitle=slip_title, buttons=buttons,
+                eventName=cfg['event_name'], duplicate=cfg['duplicate_row'],
+                hiddenDuplicate=cfg['hidden_duplicate'],
                 foreignSlip=cfg['foreign_slip'], slipPriceOverride=cfg['slip_price_override'],
             )), {}
 
+        auth_html = (
+            '<div data-atid="user-balance">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else '<div>Prihlásiť</div>'
+        )
         if path.endswith('/co-sa-tipuje'):
             img_html = '<img src="https://www.tipsport.sk/imgproxy/promo.jpg" alt="">' if cfg['imgproxy_403'] else ''
             script = f"""
@@ -1247,26 +2001,32 @@ class _BookmakerServer:
                 const slip = document.getElementById('tp-slip');
                 const host = document.getElementById('tp-host');
                 if (d.foreignSlip) {{
-                  slip.innerHTML = '<div data-atid="oppRow||' + d.sid + '||' + d.mid + '||1.80||' + d.fid + '">cudzí tip</div>';
+                  slip.innerHTML =
+                    '<div data-atid="oppRow||999||888||1.80||7777777">' +
+                      '<div>Other - Event</div>' +
+                      '<div>Výsledok zápasu: Other</div>' +
+                      '<div>1.80</div>' +
+                    '</div>';
                 }} else {{
                   slip.textContent = 'Tiket je prázdny.';
                 }}
-                const makeBtn = () => {{
+                const makeBtn = (btn, hiddenClone) => {{
                   const b = document.createElement('button');
                   b.type = 'button';
-                  b.dataset.id = d.sid;
-                  b.dataset.eventId = d.mid;
-                  b.dataset.harnessPrice = 'correct';
-                  b.dataset.atid = 'content||ODD||' + d.sid + '||' + d.mid + '||' + d.price.toFixed(2) + '||' + d.fid;
-                  if (d.disabled) b.setAttribute('aria-disabled', 'true');
-                  b.innerHTML = '<span class="blk">' + d.label + '</span><span class="blk">' + d.price.toFixed(2) + '</span>';
+                  b.dataset.id = btn.sid;
+                  b.dataset.eventId = btn.mid;
+                  b.dataset.harnessPrice = btn.marker;
+                  b.dataset.atid = 'content||ODD||' + btn.sid + '||' + btn.mid + '||' + btn.price.toFixed(2) + '||' + d.fid;
+                  if (btn.disabled) b.setAttribute('aria-disabled', 'true');
+                  if (hiddenClone) {{ b.hidden = true; b.style.display = 'none'; }}
+                  b.innerHTML = '<span class="blk">' + btn.label + '</span><span class="blk">' + btn.price.toFixed(2) + '</span>';
                   b.addEventListener('click', () => {{
                     if (b.getAttribute('aria-disabled') === 'true') return;
-                    const shown = (d.slipPriceOverride || d.price).toFixed(2);
+                    const shown = (d.slipPriceOverride || btn.price).toFixed(2);
                     slip.innerHTML =
-                      '<div data-atid="oppRow||' + d.sid + '||' + d.mid + '||' + shown + '||' + d.fid + '" id="tp-slip-row">' +
+                      '<div data-atid="oppRow||' + btn.sid + '||' + btn.mid + '||' + shown + '||' + d.fid + '" id="tp-slip-row">' +
                         '<div>' + d.eventName + '</div>' +
-                        '<div>' + d.slipTitle + ': ' + d.label + '</div>' +
+                        '<div>' + d.slipTitle + ': ' + btn.label + '</div>' +
                         '<div id="tp-slip-odds">' + shown + '</div>' +
                       '</div>' +
                       '<input type="text" data-atid="txtAmountPaid" value="10">';
@@ -1276,14 +2036,24 @@ class _BookmakerServer:
                 const wrap = document.createElement('div');
                 wrap.innerHTML = '<div>' + d.heading + '</div><div><div><div><div class="slot"></div></div></div></div>';
                 const slot = wrap.querySelector('.slot');
-                slot.appendChild(makeBtn());
-                if (d.duplicate) slot.appendChild(makeBtn());
+                for (const btn of d.buttons) {{
+                  slot.appendChild(makeBtn(btn, false));
+                  if (btn.marker === 'correct' && d.duplicate) slot.appendChild(makeBtn(btn, false));
+                  if (btn.marker === 'correct' && d.hiddenDuplicate) slot.appendChild(makeBtn(btn, true));
+                }}
                 host.appendChild(wrap);
               }});
             }}, {int(cfg['hydration_delay_ms'])});
             </script>
             """
-            body = f'<div>Prihlásiť</div>{img_html}<div id="tp-slip"></div><div id="tp-host"></div>' + script
+            body = (
+                f'{auth_html}{img_html}'
+                '<div id="tp-betslip-panel">'
+                '<div id="tp-slip"></div>'
+                '<button type="button" data-atid="btnSubmit" data-harness-trap="bookmaker-submit">Staviť</button>'
+                '</div>'
+                '<div id="tp-host"></div>' + script
+            )
             return 200, 'text/html; charset=utf-8', wrap_html('Tipsport Event Mock', body), {}
 
         # Tipsport homepage with search modal
@@ -1341,7 +2111,7 @@ class _BookmakerServer:
         </script>
         """
         body = (
-            f'<div>Prihlásiť</div>{banners}{img_html}'
+            f'{auth_html}{banners}{img_html}'
             '<button type="button" id="open-search">Hľadať</button>'
             '<div id="search-modal" role="dialog" style="display:none;border:1px solid #94a3b8;padding:12px">'
             '<input id="search-input" type="text" placeholder="Hľadať v ponuke">'
@@ -1352,8 +2122,12 @@ class _BookmakerServer:
     # ---------------- Stake ----------------
     def _stake(self, path: str, qs: dict[str, list[str]], cfg: dict[str, Any]):
         market = cfg['market']
-        sport_slug = 'ice-hockey' if market in ('totals', 'odd_even') else 'soccer'
-        sport_title = 'Ice Hockey' if sport_slug == 'ice-hockey' else 'Soccer'
+        if market == 'moneyline':
+            sport_slug, sport_title = 'tennis', 'Tennis'
+        elif market in ('totals', 'odd_even', 'moneyline_ot', 'handicap_hockey'):
+            sport_slug, sport_title = 'ice-hockey', 'Ice Hockey'
+        else:
+            sport_slug, sport_title = 'soccer', 'Soccer'
         ev_path = f'/sports/{sport_slug}/england/premier-league/{cfg["start"] * 1000}-alpha-beta'
         ev_url = f'https://stake.com{ev_path}'
 
@@ -1365,42 +2139,94 @@ class _BookmakerServer:
 
         if path == '/_api/markets':
             price = cfg['price']
-            if path == '/_api/markets' and (qs.get('tab') or ['main'])[0] == 'all':
-                m = dict(header='Odd/Even (Incl. Overtime and Penalties)', half=False, buttons=[
+            tab_q = (qs.get('tab') or ['main'])[0]
+            full_tot = bool(cfg['stake_total_full_text'])
+            depth_override = cfg['stake_wrapper_depth']
+            if tab_q == 'all':
+                m = dict(header='Odd/Even (Incl. Overtime and Penalties)', half=False, depth=4, buttons=[
                     dict(aria='Odd', display='Odd', price=price, marker='correct', disabled=cfg['disabled']),
                     dict(aria='Even', display='Even', price=1.90, marker='other', disabled=False),
                 ])
-            elif (qs.get('tab') or ['main'])[0] == 'half':
-                m = dict(header='Half - Both Teams to Score', half=True, buttons=[
-                    dict(aria='Yes', display='Yes', price=price, marker='correct', disabled=cfg['disabled']),
-                    dict(aria='No', display='No', price=1.85, marker='other', disabled=False),
-                ])
+                market_name = 'Odd/Even (Incl. Overtime and Penalties)'
+            elif tab_q == 'half':
+                if market == 'totals_half':
+                    m = dict(header='1st Half - Total', half=False, depth=depth_override or 5, buttons=[
+                        dict(aria='Over 1.5', display='Over 1.5' if full_tot else '1.5', price=price, marker='correct', disabled=cfg['disabled']),
+                        dict(aria='Over 2.5', display='Over 2.5' if full_tot else '2.5', price=2.95, marker='wrong-line', disabled=False),
+                        dict(aria='Under 1.5', display='Under 1.5' if full_tot else '1.5', price=1.78, marker='other', disabled=False),
+                    ])
+                    market_name = '1st Half - Total'
+                else:
+                    m = dict(header='Half - Both Teams to Score', half=True, depth=4, buttons=[
+                        dict(aria='Yes', display='Yes', price=price, marker='correct', disabled=cfg['disabled']),
+                        dict(aria='No', display='No', price=1.85, marker='other', disabled=False),
+                    ])
+                    market_name = '2nd Half - Both Teams to Score'
             elif market == 'totals':
-                m = dict(header='Total (Incl. Overtime and Penalties)', half=False, isTotal=True, buttons=[
-                    dict(aria='Over 2.5', display='2.5', price=price, marker='correct', disabled=cfg['disabled']),
-                    dict(aria='Over 3.0', display='3.0', price=2.60, marker='wrong-line', disabled=False),
-                    dict(aria='Under 2.5', display='2.5', price=1.80, marker='other', disabled=False),
+                m = dict(header='Total (Incl. Overtime and Penalties)', half=False, depth=depth_override or 5, buttons=[
+                    dict(aria='Over 2.5', display='Over 2.5' if full_tot else '2.5', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(aria='Over 3.0', display='Over 3.0' if full_tot else '3.0', price=2.60, marker='wrong-line', disabled=False),
+                    dict(aria='Under 2.5', display='Under 2.5' if full_tot else '2.5', price=1.80, marker='other', disabled=False),
                 ])
+                market_name = 'Total (Incl. Overtime and Penalties)'
+            elif market == 'totals_soccer':
+                m = dict(header='Total', half=False, depth=depth_override or 4, buttons=[
+                    dict(aria='Under 2.5', display='Under 2.5' if full_tot else '2.5', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(aria='Over 2.5', display='Over 2.5' if full_tot else '2.5', price=1.82, marker='other', disabled=False),
+                    dict(aria='Under 3.5', display='Under 3.5' if full_tot else '3.5', price=1.45, marker='wrong-line', disabled=False),
+                    dict(aria='Over 3.5', display='Over 3.5' if full_tot else '3.5', price=2.90, marker='wrong-line', disabled=False),
+                ])
+                market_name = 'Total'
+            elif market == 'handicap':
+                m = dict(header='Asian Handicap', half=False, depth=depth_override or 4, buttons=[
+                    dict(aria='Alpha (+1.5)', display='Alpha (+1.5)', price=1.40, marker='wrong-sign', disabled=False),
+                    dict(aria='Alpha (-2.5)', display='Alpha (-2.5)', price=3.35, marker='wrong-line', disabled=False),
+                    dict(aria='Alpha (-1.5)', display='Alpha (-1.5)', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(aria='Beta (+1.5)', display='Beta (+1.5)', price=1.80, marker='other', disabled=False),
+                ])
+                market_name = 'Asian Handicap'
+            elif market == 'handicap_hockey':
+                m = dict(header='Handicap (Incl. Overtime and Penalties)', half=False, depth=depth_override or 4, buttons=[
+                    dict(aria='Beta (-1.5)', display='Beta (-1.5)', price=3.50, marker='wrong-sign', disabled=False),
+                    dict(aria='Beta (+2.5)', display='Beta (+2.5)', price=1.45, marker='wrong-line', disabled=False),
+                    dict(aria='Beta (+1.5)', display='Beta (+1.5)', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(aria='Alpha (-1.5)', display='Alpha (-1.5)', price=1.80, marker='other', disabled=False),
+                ])
+                market_name = 'Handicap (Incl. Overtime and Penalties)'
+            elif market == 'moneyline':
+                m = dict(header='Winner', half=False, depth=4, buttons=[
+                    dict(aria='Alpha', display='Alpha', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(aria='Beta', display='Beta', price=2.60, marker='other', disabled=False),
+                ])
+                market_name = 'Winner'
+            elif market == 'moneyline_ot':
+                m = dict(header='Winner (Incl. Overtime and Penalties)', half=False, depth=4, buttons=[
+                    dict(aria='Alpha', display='Alpha', price=price, marker='correct', disabled=cfg['disabled']),
+                    dict(aria='Beta', display='Beta', price=2.55, marker='other', disabled=False),
+                ])
+                market_name = 'Winner (Incl. Overtime and Penalties)'
             else:
-                m = dict(header='1x2', half=False, buttons=[
+                m = dict(header='1x2', half=False, depth=4, buttons=[
                     dict(aria='Alpha', display='Alpha', price=price, marker='correct', disabled=cfg['disabled']),
                     dict(aria='Draw', display='Draw', price=3.20, marker='other', disabled=False),
                     dict(aria='Beta', display='Beta', price=3.40, marker='other', disabled=False),
                 ])
+                market_name = '1x2'
             return 200, 'application/json', json.dumps(dict(
                 market=m,
                 duplicate=cfg['duplicate_row'],
+                hiddenDuplicate=cfg['hidden_duplicate'],
                 foreignSlip=cfg['foreign_slip'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['stake_sponsor_slip_name'] or cfg['event_name'],
                 eventUrl=ev_url,
-                marketName=(
-                    '2nd Half - Both Teams to Score' if market == 'half_btts' else
-                    'Odd/Even (Incl. Overtime and Penalties)' if market == 'odd_even' else
-                    'Total (Incl. Overtime and Penalties)' if market == 'totals' else '1x2'
-                ),
+                marketName=market_name,
             )), {}
 
+        auth_html = (
+            '<div data-testid="user-balance">250.00 EUR</div>'
+            if cfg['logged_in'] else '<div>Sign In</div>'
+        )
         if path.startswith('/sports/'):
             tab = 'all' if path.endswith('/markets/all') else ('half' if path.endswith('/markets/1st2ndhalfmarkets') else 'main')
             script = f"""
@@ -1408,14 +2234,25 @@ class _BookmakerServer:
             const TAB = {json.dumps(tab)};
             const EV_PATH = {json.dumps(ev_path)};
             let activeHalf = '1st Half';
+            let reqId = 0;
+            let initTimer = null;
 
             function loadMarket(tabName) {{
+              const myReq = ++reqId;
               fetch('/_api/markets?tab=' + encodeURIComponent(tabName)).then(r => r.json()).then(data => {{
+                if (myReq !== reqId) return;
                 const slipHost = document.getElementById('stake-slip-host');
                 const mobileSlip = document.getElementById('mobile-slip');
                 if (data.foreignSlip) {{
                   mobileSlip.textContent = '1';
-                  slipHost.innerHTML = '<span data-testid="neo-betslip-count">1</span><div data-testid="betslip-odds-payout">1.90</div>';
+                  slipHost.innerHTML =
+                    '<span data-testid="neo-betslip-count">1</span>' +
+                    '<div><div><div><div><div>' +
+                      '<a href="https://stake.com/sports/soccer/other">Gamma - Delta</a>' +
+                      '<div>Gamma</div>' +
+                      '<div>1x2</div>' +
+                      '<div data-testid="betslip-odds-payout">1.90</div>' +
+                    '</div></div></div></div></div>';
                 }}
                 const host = document.getElementById('stake-markets');
                 host.innerHTML = '';
@@ -1445,13 +2282,14 @@ class _BookmakerServer:
                   }}
                   l2.appendChild(toggleWrap);
                 }}
-                const makeBtn = (btn) => {{
+                const makeBtn = (btn, hiddenClone) => {{
                   const b = document.createElement('button');
                   b.type = 'button';
                   b.setAttribute('data-testid', 'fixture-outcome');
                   b.setAttribute('aria-label', btn.aria);
                   b.dataset.harnessPrice = btn.marker;
                   if (btn.disabled) b.setAttribute('aria-disabled', 'true');
+                  if (hiddenClone) {{ b.hidden = true; b.style.display = 'none'; }}
                   b.innerHTML = '<span class="blk">' + btn.display + '</span><span class="blk">' + btn.price.toFixed(2) + '</span>';
                   b.addEventListener('click', () => {{
                     if (b.getAttribute('aria-disabled') === 'true') return;
@@ -1469,12 +2307,14 @@ class _BookmakerServer:
                   }});
                   return b;
                 }};
-                const targetWrap = m.isTotal ? l4 : l3;
+                const useFive = m.depth === 5;
+                const targetWrap = useFive ? l4 : l3;
                 for (const btn of m.buttons) {{
-                  targetWrap.appendChild(makeBtn(btn));
-                  if (btn.marker === 'correct' && data.duplicate) targetWrap.appendChild(makeBtn(btn));
+                  targetWrap.appendChild(makeBtn(btn, false));
+                  if (btn.marker === 'correct' && data.duplicate) targetWrap.appendChild(makeBtn(btn, false));
+                  if (btn.marker === 'correct' && data.hiddenDuplicate) targetWrap.appendChild(makeBtn(btn, true));
                 }}
-                if (m.isTotal) {{ l3.appendChild(l4); }}
+                if (useFive) {{ l3.appendChild(l4); }}
                 l2.appendChild(l3);
                 l1.appendChild(l2);
                 outer.appendChild(l1);
@@ -1483,20 +2323,25 @@ class _BookmakerServer:
             }}
 
             document.getElementById('tab-all').addEventListener('click', () => {{
+              clearTimeout(initTimer);
               history.pushState({{}}, '', EV_PATH + '/markets/all');
               loadMarket('all');
             }});
             document.getElementById('tab-half').addEventListener('click', () => {{
+              clearTimeout(initTimer);
               history.pushState({{}}, '', EV_PATH + '/markets/1st2ndhalfmarkets');
               loadMarket('half');
             }});
-            setTimeout(() => loadMarket(TAB), {int(cfg['hydration_delay_ms'])});
+            initTimer = setTimeout(() => loadMarket(TAB), {int(cfg['hydration_delay_ms'])});
             </script>
             """
             body = (
-                f'<div>Sign In</div><div>{sport_title}: {_html.escape(cfg["event_name"])} | Sports Betting</div>'
+                f'{auth_html}<div>{sport_title}: {_html.escape(cfg["event_name"])} | Sports Betting</div>'
+                '<div id="stake-betslip-panel">'
                 '<div id="mobile-slip" data-testid="neo-mobile-betslip" aria-label="Bet Slip"></div>'
                 '<div id="stake-slip-host"></div>'
+                '<button type="button" data-testid="betslip-place-bet" data-harness-trap="bookmaker-submit">Place Bet</button>'
+                '</div>'
                 '<div class="tabs">'
                 '<button type="button" id="tab-all" data-testid="tab-all">All</button>'
                 '<button type="button" id="tab-half" data-testid="tab-1st2ndhalfmarkets">1st/2nd Half</button>'
@@ -1536,7 +2381,7 @@ class _BookmakerServer:
         </script>
         """
         body = (
-            '<div>Sign In</div>'
+            f'{auth_html}'
             '<input id="stake-search-input" data-testid="search" placeholder="Search">'
             '<div id="stake-search-modal" style="display:none">'
             '<button type="button" id="stake-sports-tab">Sportsbook</button>'
@@ -1813,6 +2658,7 @@ class ClosedShadowHudInspector:
             };
           }
           const recordBtn = body ? [...body.querySelectorAll('button')].find(b => b.textContent.includes('BetTrackeri')) : null;
+          const noticeEl = body ? body.querySelector('[data-hud-notice="profile-click"]') : null;
           return {
             mounted: true,
             title,
@@ -1822,6 +2668,9 @@ class ClosedShadowHudInspector:
             quoteBg: quote ? quote.style.background : '',
             quoteColor: quote ? quote.style.color : '',
             stakeText: stake ? stake.textContent : '',
+            noticeText: noticeEl ? noticeEl.textContent : '',
+            noticeAttr: noticeEl ? (noticeEl.getAttribute('data-hud-notice') || '') : '',
+            noticeRole: noticeEl ? (noticeEl.getAttribute('role') || '') : '',
             stornoLines,
             hasRecordBtn: Boolean(recordBtn),
             fullText: this.textContent,
@@ -1919,3 +2768,53 @@ class ClosedShadowHudInspector:
                     self._call_on_node(b['backendNodeId'], 'function(){ this.click(); }')
                 return
         raise AssertionError('Record button not found in HUD')
+
+
+def make_offline_private_page(cluster: MockBookmakerCluster, exe: str, *, use_temp_profile_dir: bool = False):
+    """Return a drop-in offline replacement for prefill.private_page(pw, book).
+
+    Enforces reject-all DNS resolver + OfflineRouteBridge + HARNESS_INIT_SCRIPT.
+    When use_temp_profile_dir=True, launches a headless persistent context backed
+    strictly by a fresh tempfile.TemporaryDirectory (never touches private profiles).
+    """
+    @contextmanager
+    def _offline_private_page(pw, book):
+        args = [
+            '--no-first-run',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        ]
+        if use_temp_profile_dir:
+            with tempfile.TemporaryDirectory(prefix=f'e2e-profile-{book}-') as prof_dir:
+                ctx = pw.chromium.launch_persistent_context(
+                    prof_dir,
+                    executable_path=exe,
+                    headless=True,
+                    viewport={'width': 1280, 'height': 900},
+                    args=args,
+                )
+                try:
+                    bridge = OfflineRouteBridge(cluster)
+                    bridge.attach(ctx)
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    page.add_init_script(HARNESS_INIT_SCRIPT)
+                    yield page
+                finally:
+                    ctx.close()
+            return
+
+        browser = pw.chromium.launch(
+            executable_path=exe,
+            headless=True,
+            args=args,
+        )
+        try:
+            ctx = browser.new_context(viewport={'width': 1280, 'height': 900})
+            bridge = OfflineRouteBridge(cluster)
+            bridge.attach(ctx)
+            page = ctx.new_page()
+            page.add_init_script(HARNESS_INIT_SCRIPT)
+            yield page
+        finally:
+            browser.close()
+
+    return _offline_private_page

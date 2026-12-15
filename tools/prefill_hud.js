@@ -22,6 +22,12 @@
   const quote = node(body, 'div', '', 'margin:10px 0;padding:9px;font-weight:650;border-radius:6px');
   const amount = l => l.stake.toFixed(2).replace('.', ',') + ' €';
   const stake = node(body, 'b', '', 'font-size:17px');
+  if (typeof leg.profile_click_note === 'string' && leg.profile_click_note.trim()) {
+    const note = node(body, 'p', leg.profile_click_note.trim(),
+      'margin:8px 0;padding:7px 9px;font-size:12px;line-height:1.4;border-radius:6px;background:#fff4db;color:#7a4b00;border:1px solid #f0c975');
+    note.setAttribute('role', 'status');
+    note.dataset.hudNotice = 'profile-click';
+  }
   for (const l of others) node(body, 'div', `${l.bookmaker} · ${pick(l)} · ${amount(l)}`, 'margin:8px 0;color:#435575');
   const ordered = globalThis.Assisted?.ordered([leg, ...others]) || [];
   for (const l of ordered) node(body, 'div', `${l.bookmaker} · ${l.instruction}. ${l.storno}`, 'margin:5px 0;font-size:12px');
@@ -38,7 +44,8 @@
       return;
     }
     const expired = Date.now() >= leg.until * 1000;
-    const route = leg.bookmaker === 'Tipos' ? location.href.replace(/\?gameGroup=\d+$/, '') : location.href;
+    const route = ['Tipos', 'Synottip'].includes(leg.bookmaker)
+      ? location.href.replace(/\?gameGroup=\d+$/, '') : location.href;
     const r = leg.routes.includes(route) ? probe(leg) : {state:'unknown'};
     const mismatch = r.state !== 'match' || r.price !== leg.price;
     if (calc) {
