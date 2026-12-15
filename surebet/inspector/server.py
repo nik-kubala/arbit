@@ -506,7 +506,10 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/arb/promote":
                 return self._json(200, arb.promote_check())
             if path == "/api/ops":
-                return self._json(200, hub.ops_view())
+                # arb.state() môže spustiť revalidáciu aj zápis histórie.
+                alerter = getattr(arb, "telegram_alerter", None)
+                return self._json(200, {**hub.ops_view(), "telegram": (
+                    alerter.stats_snapshot() if alerter is not None else None)})
             if path == "/api/quality/history":
                 minutes = _num(q, "minutes", 60)
                 if minutes not in (15, 60, 360, 1440):

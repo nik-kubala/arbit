@@ -835,6 +835,21 @@ def test_server_access() -> None:
             "age_lt_30": 1, "age_lt_120": 0, "age_lt_600": 1, "age_gte_600": 0, "expired": 1, "unknown": 0,
         }, ops["modes"]
         assert call("GET", "/api/ops")[1]["host"] == {"configured": False, "host": None, "error": None}
+        assert ops["telegram"] is None
+        from .telegram_alerts import TelegramAlerter
+        from unittest.mock import patch
+        alerts = TelegramAlerter("private-token", "private-chat", background=False)
+        alerts._record_attempt("successes")
+        alerts._record_cooldown("inflight")
+        with patch.object(arb, "telegram_alerter", alerts), \
+                patch.object(arb, "state", side_effect=AssertionError("active arb read")):
+            for _ in range(2):
+                code, status = call("GET", "/api/ops")
+                assert code == 200 and status["telegram"] == {
+                    "attempted": 1, "successes": 1, "http_errors": 0, "errors": 0,
+                    "cooldown": 1, "gate_rejections": {"inflight": 1},
+                }
+                assert "private-token" not in json.dumps(status) and "private-chat" not in json.dumps(status)
         assert call("GET", "/api/host")[1]["configured"] is False
 
         # SSE: dobehnutie od kurzora, nové záznamy prúdom, obnova cez Last-Event-ID bez duplicít
