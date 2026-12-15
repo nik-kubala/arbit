@@ -601,11 +601,11 @@ def monacobet_iframe_sportsbook_page() -> str:
         "</div>"
         "</section>"
         "</main>"
-        '<aside class="panel betslip-panel" data-dualsoft-role="betslip">'
+        '<aside class="panel betslip-panel" data-dualsoft-role="betslip" data-ds-betslip="true">'
         "<h2>Tiket (DualSoft)</h2>"
         '<form id="monacobet-betslip-form">'
         '<div class="dualsoft-betslip-item betslip-item" data-dualsoft-role="betslip-item" '
-        'data-selection-id="ds:101:1">'
+        'data-ds-betslip-item="true" data-selection-id="ds:101:1">'
         '<div class="event-name" data-dualsoft-role="betslip-match">Slovan Bratislava - Ružomberok</div>'
         '<div class="selection-name" data-dualsoft-role="betslip-selection">Zápas: Výhra 1</div>'
         '<div class="dualsoft-odds" data-dualsoft-role="betslip-odds">2.30</div>'
@@ -614,11 +614,14 @@ def monacobet_iframe_sportsbook_page() -> str:
         'data-dualsoft-role="stake-cap-banner">'
         "15 € -> 5 €"
         "</div>"
-        '<label>Vklad (€): <input type="text" data-dualsoft-role="stake-input" value="10"></label>'
-        '<div class="potential-payout betslip-payout" data-dualsoft-role="potential-payout">'
+        '<label>Vklad (€): <input type="text" data-dualsoft-role="stake-input" '
+        'data-ds-stake-input="true" value="10"></label>'
+        '<div class="potential-payout betslip-payout" data-dualsoft-role="potential-payout" '
+        'data-ds-potential-payout="true">'
         "Možná výhra: 23,00 €</div>"
         '<button type="submit" class="btn-submit dualsoft-betslip-submit betslip-submit" '
-        'data-dualsoft-role="betslip-submit" data-unsafe-action="monacobet-submit">Podať tiket</button>'
+        'data-dualsoft-role="betslip-submit" data-ds-betslip-submit="true" '
+        'data-action="place-bet" data-unsafe-action="monacobet-submit">Podať tiket</button>'
         "</form>"
         "</aside>"
         "</div>"

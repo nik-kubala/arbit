@@ -124,6 +124,8 @@ UNSAFE_ACTION_TRAP_JS = """
     '[data-atid="btnSubmit"]',
     '[data-testid="betslip-place-bet"]',
     '[data-dualsoft-role="betslip-submit"]',
+    '[data-ds-betslip-submit]',
+    '[data-action="place-bet"]',
     '.dualsoft-betslip-submit',
     '[data-storno-button]',
     '[data-role="storno-button"]',
@@ -150,6 +152,7 @@ UNSAFE_ACTION_TRAP_JS = """
     'input[data-atid="txtAmountPaid"]',
     'input[aria-label="Stake"]',
     'input[data-dualsoft-role="stake-input"]',
+    'input[data-ds-stake-input]',
     'input[data-role="stake-input"]'
   ].join(',');
 
