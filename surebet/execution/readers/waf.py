@@ -138,6 +138,9 @@ def _extract_response_meta(response_meta: Any) -> dict[str, Any]:
         content_type = str(
             response_meta.get("content_type") or headers.get("content-type") or ""
         ).lower()
+        error_text = str(
+            response_meta.get("error_text") or response_meta.get("errorText") or ""
+        ).strip()
         return {
             "status": int(status) if isinstance(status, int) and not isinstance(status, bool) else None,
             "headers": headers,
@@ -145,6 +148,7 @@ def _extract_response_meta(response_meta: Any) -> dict[str, Any]:
             "redirect_chain": redirect_chain,
             "is_subresource": is_subresource,
             "content_type": content_type,
+            "error_text": error_text,
         }
 
     # Duck-typed Playwright Response object
@@ -186,6 +190,7 @@ def _extract_response_meta(response_meta: Any) -> dict[str, Any]:
         "redirect_chain": redirect_chain,
         "is_subresource": is_subresource,
         "content_type": headers.get("content-type", "").lower(),
+        "error_text": "",
     }
 
 
@@ -348,6 +353,7 @@ def detect_access_gate(
     hints = _extract_safe_header_hints(headers)
     is_subresource: bool = bool(meta.get("is_subresource", False))
     content_type: str = str(meta.get("content_type") or "")
+    error_text: str = str(meta.get("error_text") or "")
     redirect_chain: list[Any] = list(meta.get("redirect_chain") or ())
 
     page_url = _safe_page_url(page) or str(meta.get("url") or "")
@@ -428,6 +434,54 @@ def detect_access_gate(
             kind=AccessGateKind.HTTP_403_FORBIDDEN,
             reason="http_403_forbidden",
             http_status=403,
+            url=sanitized_url,
+            header_hints=hints,
+            observed_at=now,
+        )
+
+    # 4b. Browser error page or transport/navigation failure (fail-closed immediately).
+    if error_text:
+        err_up = error_text.upper()
+        if any(
+            tok in err_up
+            for tok in ("PROXY_AUTH", "PROXY_CONNECTION_FAILED", "TUNNEL_CONNECTION_FAILED", "407")
+        ):
+            return AccessGateVerdict(
+                blocked=True,
+                kind=AccessGateKind.HTTP_407_PROXY_AUTH,
+                reason=f"navigation_proxy_error:{sanitize_text(error_text)}",
+                http_status=status or 407,
+                url=sanitized_url,
+                header_hints=hints,
+                observed_at=now,
+            )
+        return AccessGateVerdict(
+            blocked=True,
+            kind=AccessGateKind.UNEXPECTED_HTML,
+            reason=f"navigation_error:{sanitize_text(error_text)}",
+            http_status=status,
+            url=sanitized_url,
+            header_hints=hints,
+            observed_at=now,
+        )
+    if page_url.lower().startswith(("chrome-error://", "about:neterror", "edge-error://")):
+        return AccessGateVerdict(
+            blocked=True,
+            kind=AccessGateKind.UNEXPECTED_HTML,
+            reason=f"browser_error_page:{sanitized_url}",
+            http_status=status,
+            url=sanitized_url,
+            header_hints=hints,
+            observed_at=now,
+        )
+
+    # 4c. Any other main-document HTTP error (>= 400, e.g. 404/500/502/503/504) fails closed.
+    if status is not None and status >= 400 and not is_subresource:
+        return AccessGateVerdict(
+            blocked=True,
+            kind=AccessGateKind.UNEXPECTED_HTML,
+            reason=f"http_{status}_error",
+            http_status=status,
             url=sanitized_url,
             header_hints=hints,
             observed_at=now,

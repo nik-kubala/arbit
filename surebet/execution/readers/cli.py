@@ -32,12 +32,21 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ..storno import canonical_bookmaker
-from .cdp import DEFAULT_CDP_PORT, detect_chrome_binary, launch_readonly_cdp_browser
+from .cdp import (
+    DEFAULT_CDP_PORT,
+    RESERVED_CDP_PORTS,
+    assert_cdp_port_allowed,
+    assert_safe_chrome_args,
+    detect_chrome_binary,
+    launch_readonly_cdp_browser,
+)
 from .models import (
     ALL_READONLY_BOOKMAKERS,
+    AccessGateKind,
+    AccessGateVerdict,
     PHASE_B_LIVE_EXECUTION_ENV,
     PHASE_B_READONLY_ONLY_ENV,
     ReadOnlyLockViolationError,
@@ -128,33 +137,21 @@ def _looks_like_placeholder(value: str) -> bool:
     return any(marker in low for marker in _PLACEHOLDER_MARKERS)
 
 
-def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
-    if entry is None:
-        raise ReadOnlyProxyConfigError(f"Proxy entry for {canonical_book} is null (direct forbidden)")
-    if isinstance(entry, str):
-        if entry.strip().lower() == "direct":
-            raise ReadOnlyProxyConfigError(f"DIRECT mode forbidden for {canonical_book}")
-        raise ReadOnlyProxyConfigError(
-            f"Proxy entry for {canonical_book} must be a JSON object with host/port/type"
-        )
-    if not isinstance(entry, Mapping):
-        raise ReadOnlyProxyConfigError(f"Proxy entry for {canonical_book} must be a JSON object")
-
-    mode_raw = entry.get("mode")
-    if mode_raw is not None:
-        if not isinstance(mode_raw, str) or mode_raw.strip().lower() != "proxy":
-            raise ReadOnlyProxyConfigError(
-                f"Proxy entry for {canonical_book} has forbidden mode={mode_raw!r} (only 'proxy' allowed)"
-            )
-
-    scheme_raw = entry.get("type", entry.get("scheme"))
+def _validate_proxy_fields(
+    canonical_book: str,
+    *,
+    scheme_raw: Any,
+    host_raw: Any,
+    port_raw: Any,
+    username: Any,
+    password: Any,
+) -> ProxyRoute:
     if not isinstance(scheme_raw, str) or scheme_raw.strip().lower() not in ("http", "https"):
         raise ReadOnlyProxyConfigError(
             f"Proxy entry for {canonical_book} requires type/scheme 'http' or 'https'"
         )
     scheme = scheme_raw.strip().lower()
 
-    host_raw = entry.get("host")
     if (
         not isinstance(host_raw, str)
         or not host_raw.strip()
@@ -166,15 +163,16 @@ def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
         )
     host = host_raw.strip()
 
-    port_raw = entry.get("port")
     if isinstance(port_raw, bool) or not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
         raise ReadOnlyProxyConfigError(
             f"Proxy entry for {canonical_book} requires integer port in 1..65535"
         )
 
-    username = entry.get("username")
-    password = entry.get("password")
-    if username is not None or password is not None:
+    if (username is None) != (password is None):
+        raise ReadOnlyProxyConfigError(
+            f"Proxy entry for {canonical_book} must specify both username and password or neither"
+        )
+    if username is not None and password is not None:
         if (
             not isinstance(username, str)
             or not username.strip()
@@ -205,14 +203,81 @@ def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
     )
 
 
+def _parse_proxy_url_string(canonical_book: str, raw_url: str) -> ProxyRoute:
+    s = raw_url.strip()
+    if not s or s.lower() == "direct":
+        raise ReadOnlyProxyConfigError(f"DIRECT or empty proxy string forbidden for {canonical_book}")
+    if _looks_like_placeholder(s):
+        raise ReadOnlyProxyConfigError(f"Placeholder proxy URL forbidden for {canonical_book}")
+    parts = urlsplit(s)
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ReadOnlyProxyConfigError(
+            f"Proxy URL for {canonical_book} must not contain path, query, or fragment"
+        )
+    try:
+        port = parts.port
+    except ValueError:
+        raise ReadOnlyProxyConfigError(
+            f"Proxy URL for {canonical_book} has invalid port"
+        ) from None
+    username = unquote(parts.username) if parts.username is not None else None
+    password = unquote(parts.password) if parts.password is not None else None
+    return _validate_proxy_fields(
+        canonical_book,
+        scheme_raw=parts.scheme,
+        host_raw=parts.hostname,
+        port_raw=port,
+        username=username,
+        password=password,
+    )
+
+
+def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
+    if entry is None:
+        raise ReadOnlyProxyConfigError(f"Proxy entry for {canonical_book} is null (direct forbidden)")
+    if isinstance(entry, str):
+        return _parse_proxy_url_string(canonical_book, entry)
+    if not isinstance(entry, Mapping):
+        raise ReadOnlyProxyConfigError(
+            f"Proxy entry for {canonical_book} must be a JSON object or http(s):// proxy URL string"
+        )
+
+    mode_raw = entry.get("mode")
+    if mode_raw is not None:
+        if not isinstance(mode_raw, str) or mode_raw.strip().lower() != "proxy":
+            raise ReadOnlyProxyConfigError(
+                f"Proxy entry for {canonical_book} has forbidden mode={mode_raw!r} (only 'proxy' allowed)"
+            )
+
+    if "url" in entry and isinstance(entry.get("url"), str) and "host" not in entry:
+        return _parse_proxy_url_string(canonical_book, entry["url"])
+
+    return _validate_proxy_fields(
+        canonical_book,
+        scheme_raw=entry.get("type", entry.get("scheme")),
+        host_raw=entry.get("host"),
+        port_raw=entry.get("port"),
+        username=entry.get("username"),
+        password=entry.get("password"),
+    )
+
+
 def load_and_validate_proxy_route(proxy_config_path: str | Path, bookmaker: str) -> ProxyRoute:
-    """Load, permission-check (``<= 0600``), normalize, and validate a bookmaker proxy route."""
+    """Load, permission-check (``<= 0600``), normalize, and validate a bookmaker proxy route.
+
+    Strictly forbids ``default`` / ``_default`` wildcards, ``direct`` mode, placeholders,
+    duplicate alias keys, symlinks, and FIFOs (via ``O_NONBLOCK`` + ``S_ISREG``).
+    """
     canonical_book = canonical_bookmaker(bookmaker)
     if canonical_book not in ALL_READONLY_BOOKMAKERS:
         raise ReadOnlyProxyConfigError(f"Unsupported bookmaker for proxy routing: {bookmaker!r}")
 
     path = Path(proxy_config_path)
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(path), open_flags)
     except OSError as exc:
@@ -243,18 +308,13 @@ def load_and_validate_proxy_route(proxy_config_path: str | Path, bookmaker: str)
 
     if not isinstance(raw_data, Mapping):
         raise ReadOnlyProxyConfigError("Proxy config root must be a JSON object")
-    if "default" in raw_data and "_default" in raw_data:
-        raise ReadOnlyProxyConfigError("Proxy config must not define both 'default' and '_default'")
 
     normalized_entries: dict[str, Any] = {}
-    default_entry: Any = None
-    has_default = False
-
     for raw_key, raw_val in raw_data.items():
         if raw_key in ("default", "_default"):
-            default_entry = raw_val
-            has_default = True
-            continue
+            raise ReadOnlyProxyConfigError(
+                f"Wildcard proxy key {raw_key!r} is forbidden; configure each bookmaker explicitly"
+            )
         if not isinstance(raw_key, str) or not raw_key.strip():
             raise ReadOnlyProxyConfigError("Proxy config contains empty bookmaker key")
         norm_key = canonical_bookmaker(raw_key)
@@ -268,16 +328,12 @@ def load_and_validate_proxy_route(proxy_config_path: str | Path, bookmaker: str)
             )
         normalized_entries[norm_key] = raw_val
 
-    if canonical_book in normalized_entries:
-        chosen = normalized_entries[canonical_book]
-    elif has_default:
-        chosen = default_entry
-    else:
+    if canonical_book not in normalized_entries:
         raise ReadOnlyProxyConfigError(
-            f"Proxy config {path} missing entry for bookmaker {canonical_book!r} (no direct fallback)"
+            f"Proxy config {path} missing explicit entry for bookmaker {canonical_book!r} (no direct or wildcard fallback)"
         )
 
-    return _parse_proxy_entry(canonical_book, chosen)
+    return _parse_proxy_entry(canonical_book, normalized_entries[canonical_book])
 
 
 def preflight_proxy_tcp(route: ProxyRoute, *, timeout_s: float = 5.0) -> None:
@@ -412,6 +468,7 @@ def _run_playwright_probe(
         "--window-size=1280,920",
         *[str(a) for a in extra_args],
     ]
+    assert_safe_chrome_args(launch_args)
     with sync_playwright() as pw:
         browser = None
         context = None
@@ -585,10 +642,15 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
         target_url = args.url or spec.default_probe_url
 
         if args.cdp_port is not None:
-            cdp_port = int(args.cdp_port)
+            cdp_port = assert_cdp_port_allowed(int(args.cdp_port))
         else:
             raw_port = environ.get(PHASE_B_RO_CDP_PORT_ENV)
-            cdp_port = int(raw_port) if raw_port and raw_port.strip().isdigit() else DEFAULT_CDP_PORT
+            if raw_port is not None and raw_port.strip():
+                if not raw_port.strip().isdigit():
+                    raise ValueError(f"Invalid {PHASE_B_RO_CDP_PORT_ENV}={raw_port!r}")
+                cdp_port = assert_cdp_port_allowed(int(raw_port.strip()))
+            else:
+                cdp_port = assert_cdp_port_allowed(DEFAULT_CDP_PORT)
 
         route: Optional[ProxyRoute] = None
         if args.offline_fixture:
@@ -641,7 +703,11 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
             sys.stdout.write(json.dumps(sanitize_payload(preflight_summary), indent=2) + "\n")
             return 0
 
+        relay_failed = False
+        report: Optional[ReadOnlyProbeReport] = None
+        probe_exc: Optional[Exception] = None
         with ExitStack() as stack:
+            relay_handle = None
             if route is not None:
                 relay_fn = _load_prefill_relay()
                 relay_handle = stack.enter_context(
@@ -651,33 +717,75 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
             else:
                 extra_args = build_offline_fixture_chrome_args()
 
-            if args.backend == "cdp":
-                report = _run_cdp_probe(
-                    bookmaker=canonical_book,
-                    url=target_url,
-                    chrome_bin=args.chrome_bin,
-                    cdp_port=cdp_port,
-                    user_data_dir=args.user_data_dir,
-                    headless=not bool(args.headed),
-                    extra_args=extra_args,
-                    timeout_ms=int(args.timeout_ms),
-                    ticket_id=args.ticket_id,
-                    allowed_frame_origins=args.allowed_frame_origin,
-                    screenshot_out=args.screenshot_out,
-                )
-            else:
-                report = _run_playwright_probe(
-                    bookmaker=canonical_book,
-                    url=target_url,
-                    chrome_bin=args.chrome_bin,
-                    user_data_dir=args.user_data_dir,
-                    headless=not bool(args.headed),
-                    extra_args=extra_args,
-                    timeout_ms=int(args.timeout_ms),
-                    ticket_id=args.ticket_id,
-                    allowed_frame_origins=args.allowed_frame_origin,
-                    screenshot_out=args.screenshot_out,
-                )
+            try:
+                if args.backend == "cdp":
+                    report = _run_cdp_probe(
+                        bookmaker=canonical_book,
+                        url=target_url,
+                        chrome_bin=args.chrome_bin,
+                        cdp_port=cdp_port,
+                        user_data_dir=args.user_data_dir,
+                        headless=not bool(args.headed),
+                        extra_args=extra_args,
+                        timeout_ms=int(args.timeout_ms),
+                        ticket_id=args.ticket_id,
+                        allowed_frame_origins=args.allowed_frame_origin,
+                        screenshot_out=args.screenshot_out,
+                    )
+                else:
+                    report = _run_playwright_probe(
+                        bookmaker=canonical_book,
+                        url=target_url,
+                        chrome_bin=args.chrome_bin,
+                        user_data_dir=args.user_data_dir,
+                        headless=not bool(args.headed),
+                        extra_args=extra_args,
+                        timeout_ms=int(args.timeout_ms),
+                        ticket_id=args.ticket_id,
+                        allowed_frame_origins=args.allowed_frame_origin,
+                        screenshot_out=args.screenshot_out,
+                    )
+            except Exception as exc:
+                probe_exc = exc
+
+            if relay_handle is not None and relay_handle.failed.is_set():
+                relay_failed = True
+
+        if relay_failed:
+            now_ts = time.time()
+            blocked_gate = AccessGateVerdict(
+                blocked=True,
+                kind=AccessGateKind.HTTP_407_PROXY_AUTH,
+                reason="upstream_proxy_relay_failed_407_or_unreachable",
+                http_status=407,
+                url=sanitize_text(target_url),
+                observed_at=now_ts,
+            )
+            failed_report = ReadOnlyProbeReport(
+                bookmaker=canonical_book,
+                page_url=sanitize_text(target_url),
+                observed_at=now_ts,
+                readonly_mode=True,
+                gate=blocked_gate,
+                warnings=("upstream_proxy_relay_failed",),
+                metadata={
+                    "backend": args.backend,
+                    "proxy_relay_failed": True,
+                },
+            )
+            sanitized = failed_report.to_sanitized_dict()
+            if args.report_out:
+                _write_private_json(args.report_out, sanitized)
+            sys.stdout.write(json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n")
+            sys.stderr.write(
+                f"ERROR: Upstream proxy relay failed for {canonical_book} "
+                "(HTTP 407 proxy auth rejected or upstream unreachable; fail-closed)\n"
+            )
+            return 2
+
+        if probe_exc is not None:
+            raise probe_exc
+        assert report is not None
 
         sanitized = report.to_sanitized_dict()
         if args.report_out:

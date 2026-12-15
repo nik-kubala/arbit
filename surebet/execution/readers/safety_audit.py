@@ -56,6 +56,8 @@ FORBIDDEN_STRING_PATTERNS: tuple[str, ...] = (
     ".requestSubmit(",
     "dispatchEvent(",
     "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-web-security",
 )
 
 FORBIDDEN_CDP_METHOD_PREFIXES: tuple[str, ...] = (

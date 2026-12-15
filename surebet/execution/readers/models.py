@@ -326,7 +326,13 @@ def _raw_number_token_to_cents(token: str) -> Optional[int]:
         parts = s.split(",")
         if len(parts) == 2 and len(parts[1]) in (1, 2):
             s = parts[0] + "." + parts[1]
-        elif all(len(p) == 3 for p in parts[1:]) and parts[0]:
+        elif (
+            parts[0]
+            and parts[0] != "0"
+            and not parts[0].startswith("0")
+            and len(parts[0]) <= 3
+            and all(len(p) == 3 for p in parts[1:])
+        ):
             s = "".join(parts)
         else:
             return None
@@ -334,7 +340,13 @@ def _raw_number_token_to_cents(token: str) -> Optional[int]:
         parts = s.split(".")
         if len(parts) == 2 and len(parts[1]) in (1, 2):
             pass
-        elif all(len(p) == 3 for p in parts[1:]) and parts[0]:
+        elif (
+            parts[0]
+            and parts[0] != "0"
+            and not parts[0].startswith("0")
+            and len(parts[0]) <= 3
+            and all(len(p) == 3 for p in parts[1:])
+        ):
             s = "".join(parts)
         else:
             return None
@@ -435,42 +447,74 @@ def parse_countdown_seconds(text: Optional[str]) -> Optional[int]:
     return None
 
 
+_STORNO_NON_CANCEL_RE = re.compile(
+    r"(?:"
+    r"mo[zž]n[eéaá]?\s+storno"
+    r"|storno\s+(?:do|je|mo[zž]n|dostupn|aktiv|okno|window|vypnut|nepodpor)"
+    r"|bez\s+storn[aey]"
+    r"|dostupn[eéaá]?\s+storno"
+    r"|online\s+storno"
+    r")",
+    re.IGNORECASE,
+)
+_CANCELLED_STRICT_RE = re.compile(
+    r"(?:\b(?:cancelled|canceled)\b|\bstornovan\w*|\bzru[sš]en\w*)",
+    re.IGNORECASE,
+)
+_SETTLED_WORD_RE = re.compile(
+    r"(?:\b(?:settled|won|lost|paid|cashed\s+out)\b|\bvyhodnoten\w*|\bvyhran\w*|\bprehran\w*|\bvyplaten\w*)",
+    re.IGNORECASE,
+)
+_OPEN_WORD_RE = re.compile(
+    r"(?:\b(?:open|active|pending|v\s+hre)\b|\bnevyhodnot\w*|\botvoren\w*|\bakt[ií]vn\w*|\b[cč]ak[aá]\w*)",
+    re.IGNORECASE,
+)
+_ACCEPTED_WORD_RE = re.compile(
+    r"(?:\b(?:accepted|confirmed|placed)\b|\bprijat\w*|\bpotvrden\w*)",
+    re.IGNORECASE,
+)
+_REJECTED_WORD_RE = re.compile(
+    r"(?:\b(?:rejected|declined)\b|\bzamietnut\w*|\bodmietnut\w*|\bneprijat\w*)",
+    re.IGNORECASE,
+)
+_VOID_WORD_RE = re.compile(
+    r"(?:\bvoid\b|\bneplatn\w*|\banulovan\w*|\bvr[aá]ten\w*)",
+    re.IGNORECASE,
+)
+
+
 def parse_ticket_status(text: Optional[str]) -> TicketReadStatus:
     """Normalize Slovak/English DOM ticket status labels into ``TicketReadStatus`` (fail-closed UNKNOWN)."""
     if not isinstance(text, str) or not text.strip():
         return TicketReadStatus.UNKNOWN
     low = _normalize_whitespace(text).lower()
 
-    if any(
-        tok in low
-        for tok in ("cancelled", "canceled", "stornovan", "storno", "zrušen", "zrusen")
+    # 1. Explicit cancellation status (never confuse "možné storno" / "storno do 60s" / "bez storna").
+    if _CANCELLED_STRICT_RE.search(low):
+        return TicketReadStatus.CANCELLED
+    if low == "storno":
+        return TicketReadStatus.CANCELLED
+    stripped_storno = _STORNO_NON_CANCEL_RE.sub(" ", low)
+    if re.search(r"\bstorno\b", stripped_storno) and not (
+        _OPEN_WORD_RE.search(stripped_storno) or _ACCEPTED_WORD_RE.search(stripped_storno)
     ):
         return TicketReadStatus.CANCELLED
-    if any(tok in low for tok in ("void", "neplatn", "anulovan", "vráten", "vraten")):
+
+    # 2. Explicit void / rejected.
+    if _VOID_WORD_RE.search(low):
         return TicketReadStatus.VOID
-    if any(tok in low for tok in ("rejected", "declined", "zamietnut", "odmietnut", "neprijat")):
+    if _REJECTED_WORD_RE.search(low):
         return TicketReadStatus.REJECTED
-    if any(
-        tok in low
-        for tok in (
-            "settled",
-            "vyhodnoten",
-            "vyhran",
-            "prehran",
-            "vyplaten",
-            "won",
-            "lost",
-            "paid",
-            "cashed out",
-        )
-    ):
+
+    # 3. Check "nevyhodnot*" (OPEN) strictly BEFORE "vyhodnoten*" (SETTLED), and use word boundaries
+    #    so "Unpaid" is never misclassified as SETTLED.
+    if "nevyhodnot" in low:
+        return TicketReadStatus.OPEN
+    if _SETTLED_WORD_RE.search(low):
         return TicketReadStatus.SETTLED
-    if any(tok in low for tok in ("accepted", "confirmed", "placed", "prijat", "potvrden")):
+    if _ACCEPTED_WORD_RE.search(low):
         return TicketReadStatus.ACCEPTED
-    if any(
-        tok in low
-        for tok in ("open", "active", "pending", "otvoren", "aktívn", "aktivn", "čaká", "caka", "v hre", "nevyhodnot")
-    ):
+    if _OPEN_WORD_RE.search(low):
         return TicketReadStatus.OPEN
     return TicketReadStatus.UNKNOWN
 

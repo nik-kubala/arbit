@@ -17,11 +17,13 @@ import hashlib
 import html.parser
 import json
 import os
+import re
 import shutil
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -64,6 +66,9 @@ ALLOWED_READONLY_CDP_METHODS: frozenset[str] = frozenset(
 )
 
 DEFAULT_CDP_PORT: int = 9299
+
+# Reserved production Chromium CDP ports on proxmox2 (must NEVER be touched or attached to).
+RESERVED_CDP_PORTS: frozenset[int] = frozenset({9222, 9223})
 
 DEFAULT_CHROME_CANDIDATES: tuple[str, ...] = (
     "/usr/bin/chromium",
@@ -509,6 +514,44 @@ class ReadOnlyCdpLocator:
 
     def input_value(self, *, timeout: Optional[int] = None) -> str:
         del timeout
+        nid = self._resolve_single_node_id()
+        if nid is None:
+            return ""
+        # Prefer read-only DOMSnapshot.captureSnapshot (captures live JS/React-mutated input.value
+        # without any Runtime.evaluate call), falling back to the HTML value attribute.
+        try:
+            desc = self._scope._send("DOM.describeNode", {"nodeId": nid})
+            node_info = desc.get("node")
+            backend_id = node_info.get("backendNodeId") if isinstance(node_info, Mapping) else None
+            if isinstance(backend_id, int) and backend_id > 0:
+                snap = self._scope._send("DOMSnapshot.captureSnapshot", {"computedStyles": []})
+                strings = snap.get("strings") or ()
+                for doc in snap.get("documents") or ():
+                    if not isinstance(doc, Mapping):
+                        continue
+                    nodes = doc.get("nodes")
+                    if not isinstance(nodes, Mapping):
+                        continue
+                    backend_ids = nodes.get("backendNodeId") or ()
+                    try:
+                        node_idx = backend_ids.index(backend_id)
+                    except ValueError:
+                        continue
+                    iv = nodes.get("inputValue")
+                    if isinstance(iv, Mapping):
+                        indices = iv.get("index") or ()
+                        values = iv.get("value") or ()
+                        try:
+                            pos = indices.index(node_idx)
+                        except ValueError:
+                            pos = -1
+                        if 0 <= pos < len(values):
+                            str_idx = values[pos]
+                            if isinstance(str_idx, int) and 0 <= str_idx < len(strings):
+                                return str(strings[str_idx])
+                    break
+        except CdpProtocolError:
+            pass
         val = self.get_attribute("value")
         if val is not None:
             return val
@@ -670,9 +713,12 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
         frame_id = str(nav_res.get("frameId") or self._main_frame_id or "")
         if frame_id:
             self._main_frame_id = frame_id
+        nav_error_text = str(nav_res.get("errorText") or "").strip()
 
         deadline = time.monotonic() + timeout_s
         loaded = False
+        loading_failed = False
+        loading_error_text = ""
         dom_ready_at: Optional[float] = None
         redirect_chain: list[dict[str, Any]] = []
         main_status: Optional[int] = None
@@ -726,6 +772,21 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                             raw_h = resp.get("headers") or {}
                             if isinstance(raw_h, Mapping):
                                 main_headers = {str(k).lower(): str(v) for k, v in raw_h.items()}
+                elif method == "Network.loadingFailed":
+                    rtype = str(params.get("type") or "")
+                    ev_rid = str(params.get("requestId") or "")
+                    canceled = bool(params.get("canceled", False))
+                    if (
+                        not canceled
+                        and (
+                            (main_request_id and ev_rid == main_request_id)
+                            or rtype == "Document"
+                        )
+                    ):
+                        err_txt = str(params.get("errorText") or "").strip()
+                        if err_txt:
+                            loading_error_text = err_txt
+                        loading_failed = True
                 elif method == "Page.domContentEventFired":
                     if dom_ready_at is None:
                         dom_ready_at = time.monotonic()
@@ -735,6 +796,9 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
             if loaded:
                 # Brief passive settle for child iframe navigation/attachment.
                 self._client.pump_events(duration=0.15)
+                break
+            if nav_error_text or loading_failed:
+                self._client.pump_events(duration=0.1)
                 break
             if dom_ready_at is not None and (time.monotonic() - dom_ready_at) >= 1.5:
                 break
@@ -756,6 +820,7 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
             "url": main_url,
             "redirect_chain": redirect_chain,
             "content_type": main_headers.get("content-type", ""),
+            "error_text": nav_error_text or loading_error_text,
             "is_subresource": False,
         }
         return self.last_response_meta or {}
@@ -902,39 +967,169 @@ def detect_chrome_binary(explicit_path: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def assert_cdp_port_allowed(cdp_port: int) -> int:
+    """Validate CDP port bounds and strictly forbid reserved production CDP ports (9222, 9223)."""
+    if isinstance(cdp_port, bool) or not isinstance(cdp_port, int):
+        raise ValueError(f"CDP port must be an integer, got {cdp_port!r}")
+    if cdp_port in RESERVED_CDP_PORTS:
+        raise ReadOnlyLockViolationError(
+            f"CDP port {cdp_port} is reserved for production browser services (forbidden: {sorted(RESERVED_CDP_PORTS)})"
+        )
+    if cdp_port < 0 or cdp_port > 65535:
+        raise ValueError(f"Invalid CDP port: {cdp_port!r}")
+    return cdp_port
+
+
 def _pick_free_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    for _ in range(16):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in RESERVED_CDP_PORTS:
+            return port
+    raise CdpProtocolError("Failed to allocate a non-reserved ephemeral loopback CDP port")
 
 
-def _wait_for_cdp_debugger_url(cdp_port: int, *, timeout_s: float = 15.0) -> str:
+def _assert_loopback_port_free(port: int) -> None:
+    """Fail closed if anything is already listening on ``127.0.0.1:<port>``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.3)
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            raise CdpProtocolError(
+                f"Refusing to launch Chromium: 127.0.0.1:{port} is already listening "
+                "(will never attach to or close a pre-existing browser)"
+            )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bind_sock:
+        try:
+            bind_sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            raise CdpProtocolError(
+                f"Refusing to launch Chromium: 127.0.0.1:{port} cannot be bound ({exc.__class__.__name__})"
+            ) from None
+
+
+def _read_devtools_active_port(profile_path: Path, expected_port: int) -> Optional[str]:
+    """Read and validate ``<profile_path>/DevToolsActivePort`` owned by our spawned Chromium."""
+    active_file = profile_path / "DevToolsActivePort"
+    try:
+        raw = active_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    if lines[0] != str(expected_port):
+        return None
+    ws_path = lines[1]
+    if not ws_path.startswith("/devtools/browser/"):
+        return None
+    return ws_path
+
+
+_DEVTOOLS_LISTENING_RE = re.compile(
+    r"DevTools listening on (ws://(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]+)(/devtools/browser/[^\s]+))"
+)
+
+
+def _start_stderr_devtools_watcher(
+    proc: subprocess.Popen[bytes],
+    expected_port: int,
+) -> tuple[threading.Event, list[str]]:
+    """Drain ``proc.stderr`` continuously and capture ONLY our spawned browser's DevTools ws URL."""
+    ready_ev = threading.Event()
+    captured: list[str] = []
+
+    def _drain() -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            for raw_line in stream:
+                if not raw_line:
+                    break
+                if not captured:
+                    line = raw_line.decode("utf-8", errors="replace")
+                    m = _DEVTOOLS_LISTENING_RE.search(line)
+                    if m and int(m.group(2)) == expected_port:
+                        captured.append(m.group(1))
+                        ready_ev.set()
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t = threading.Thread(target=_drain, name="phaseb-ro-cdp-stderr", daemon=True)
+    t.start()
+    return ready_ev, captured
+
+
+def _wait_for_cdp_debugger_url(
+    cdp_port: int,
+    *,
+    proc: subprocess.Popen[bytes],
+    profile_path: Path,
+    stderr_ws_urls: list[str],
+    timeout_s: float = 15.0,
+) -> str:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     version_url = f"http://127.0.0.1:{cdp_port}/json/version"
     deadline = time.monotonic() + timeout_s
-    last_err: Optional[Exception] = None
+    last_err: Optional[str] = None
     while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            raise CdpProtocolError(
+                f"Spawned Chromium exited prematurely (rc={rc}); refusing to attach to any "
+                f"pre-existing listener on 127.0.0.1:{cdp_port}"
+            )
+        expected_ws_path = _read_devtools_active_port(profile_path, cdp_port)
+        if expected_ws_path is None and stderr_ws_urls:
+            parsed_stderr = urlsplit(stderr_ws_urls[0])
+            if parsed_stderr.port == cdp_port and parsed_stderr.path.startswith("/devtools/browser/"):
+                expected_ws_path = parsed_stderr.path
+        if expected_ws_path is None:
+            time.sleep(0.05)
+            continue
         try:
             with opener.open(version_url, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 ws_url = data.get("webSocketDebuggerUrl")
                 if isinstance(ws_url, str) and ws_url.startswith("ws://"):
-                    return ws_url
+                    parsed = urlsplit(ws_url)
+                    if (
+                        (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+                        and parsed.port == cdp_port
+                        and parsed.path == expected_ws_path
+                    ):
+                        if proc.poll() is not None:
+                            raise CdpProtocolError(
+                                "Spawned Chromium exited during CDP handshake; refusing attach"
+                            )
+                        return ws_url
+                    last_err = "CDP browser ws path mismatch with owned Chromium"
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            last_err = exc
-        time.sleep(0.1)
+            last_err = str(exc)
+        time.sleep(0.05)
     raise CdpProtocolError(
-        f"Chromium CDP endpoint 127.0.0.1:{cdp_port} did not become ready within {timeout_s:.1f}s "
+        f"Owned Chromium CDP endpoint 127.0.0.1:{cdp_port} did not become ready within {timeout_s:.1f}s "
         f"({sanitize_text(str(last_err))})"
     )
 
 
-def _assert_safe_chrome_args(args: Sequence[str]) -> None:
+def assert_safe_chrome_args(args: Sequence[str]) -> None:
+    """Reject sandbox-disabling or web-security-disabling Chromium CLI flags fail-closed."""
     for arg in args:
         low = str(arg).strip().lower()
-        if low.startswith("--no-") and "sandbox" in low:
+        if (low.startswith("--no-") or low.startswith("--disable-")) and "sandbox" in low:
             raise ReadOnlyLockViolationError(
                 "Disabling the Chromium sandbox is strictly forbidden in Phase B read-only pilot"
+            )
+        if low.startswith("--disable-") and "web-security" in low:
+            raise ReadOnlyLockViolationError(
+                "Disabling Chromium web security is strictly forbidden in Phase B read-only pilot"
             )
 
 
@@ -950,8 +1145,9 @@ def launch_readonly_cdp_browser(
 ) -> Iterator[ReadOnlyCdpPage]:
     """Launch isolated Chromium with loopback-only CDP and yield a ``ReadOnlyCdpPage``.
 
-    Zero external Python dependencies. Always terminates Chromium and cleans ephemeral
-    profiles in ``finally``.
+    Zero external Python dependencies. Refuses reserved ports (9222, 9223) and occupied
+    ports, verifies ownership via ``DevToolsActivePort`` + process liveness, and always
+    terminates only the owned Chromium process and cleans ephemeral profiles in ``finally``.
     """
     binary = detect_chrome_binary(chrome_bin)
     if not binary:
@@ -959,11 +1155,12 @@ def launch_readonly_cdp_browser(
             "No Chromium/Chrome binary found (checked --chrome-bin, PHASE_B_CHROME_BIN, "
             "/usr/bin/chromium, /usr/bin/google-chrome, macOS Google Chrome)"
         )
-    _assert_safe_chrome_args(extra_args)
+    assert_safe_chrome_args(extra_args)
 
-    port = _pick_free_loopback_port() if cdp_port == 0 else int(cdp_port)
-    if port <= 0 or port > 65535:
-        raise ValueError(f"Invalid CDP port: {cdp_port!r}")
+    checked_port = assert_cdp_port_allowed(cdp_port)
+    port = _pick_free_loopback_port() if checked_port == 0 else checked_port
+    assert_cdp_port_allowed(port)
+    _assert_loopback_port_free(port)
 
     temp_profile: Optional[tempfile.TemporaryDirectory[str]] = None
     if user_data_dir is None:
@@ -974,6 +1171,14 @@ def launch_readonly_cdp_browser(
         profile_path.mkdir(parents=True, mode=0o700, exist_ok=True)
     try:
         os.chmod(str(profile_path), 0o700)
+    except OSError:
+        pass
+
+    # Remove any stale DevToolsActivePort from a previous run before spawning Chromium.
+    stale_active = profile_path / "DevToolsActivePort"
+    try:
+        if stale_active.exists() or stale_active.is_symlink():
+            stale_active.unlink()
     except OSError:
         pass
 
@@ -998,21 +1203,30 @@ def launch_readonly_cdp_browser(
     cmd.extend(str(a) for a in extra_args)
     cmd.append("about:blank")
 
-    _assert_safe_chrome_args(cmd[1:])
+    assert_safe_chrome_args(cmd[1:])
 
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         close_fds=True,
     )
+    _stderr_ev, stderr_ws_urls = _start_stderr_devtools_watcher(proc, port)
     client: Optional[ReadOnlyCdpClient] = None
     page: Optional[ReadOnlyCdpPage] = None
+    browser_owned = False
     try:
         timeout_s = max(5.0, float(timeout_ms) / 1000.0)
-        ws_url = _wait_for_cdp_debugger_url(port, timeout_s=min(timeout_s, 20.0))
+        ws_url = _wait_for_cdp_debugger_url(
+            port,
+            proc=proc,
+            profile_path=profile_path,
+            stderr_ws_urls=stderr_ws_urls,
+            timeout_s=min(timeout_s, 20.0),
+        )
         client = ReadOnlyCdpClient(ws_url, timeout=timeout_s)
+        browser_owned = True
         created = client.send("Target.createTarget", {"url": "about:blank"})
         target_id = str(created.get("targetId") or "")
         if not target_id:
@@ -1024,16 +1238,17 @@ def launch_readonly_cdp_browser(
         page = ReadOnlyCdpPage(client, target_id=target_id, session_id=session_id)
         yield page
     finally:
-        if page is not None:
+        if page is not None and browser_owned and proc.poll() is None:
             try:
                 page.close()
             except Exception:
                 pass
         if client is not None:
-            try:
-                client.send("Browser.close")
-            except Exception:
-                pass
+            if browser_owned and proc.poll() is None:
+                try:
+                    client.send("Browser.close")
+                except Exception:
+                    pass
             try:
                 client.close()
             except Exception:
@@ -1060,10 +1275,13 @@ __all__ = [
     "CdpProtocolError",
     "DEFAULT_CDP_PORT",
     "DEFAULT_CHROME_CANDIDATES",
+    "RESERVED_CDP_PORTS",
     "ReadOnlyCdpClient",
     "ReadOnlyCdpFrame",
     "ReadOnlyCdpLocator",
     "ReadOnlyCdpPage",
+    "assert_cdp_port_allowed",
+    "assert_safe_chrome_args",
     "detect_chrome_binary",
     "launch_readonly_cdp_browser",
 ]

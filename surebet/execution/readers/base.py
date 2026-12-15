@@ -271,6 +271,21 @@ def _parse_float_attr(value: Optional[str]) -> Optional[float]:
     return val if val == val and abs(val) != float("inf") else None
 
 
+def _contains_exact_ticket_id(text: Optional[str], ticket_id: str) -> bool:
+    """Return True iff ``ticket_id`` appears as a whole token (never matching T-123 inside T-1234)."""
+    if not text or not ticket_id:
+        return False
+    pattern = r"(?<![A-Za-z0-9_-])" + re.escape(ticket_id) + r"(?![A-Za-z0-9_-])"
+    return re.search(pattern, text) is not None
+
+
+def _clean_ticket_id_text(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = re.sub(r"^(?:ticket|tiket|id|#)\s*[:#]?\s*", "", raw, flags=re.IGNORECASE).strip()
+    return cleaned or None
+
+
 def _extract_odds_from_lines(lines: Sequence[str]) -> tuple[Optional[Decimal], Optional[str]]:
     """Find decimal odds > 1 in multiline text (reverse order prefers trailing price lines)."""
     for line in reversed(lines):
@@ -523,7 +538,7 @@ class BaseReadOnlyReader:
         )
 
     def _find_ticket_container(self, scope: Any, ticket_id: str) -> Optional[Any]:
-        """Locate a receipt or open-ticket container bound to ``ticket_id`` read-only."""
+        """Locate a receipt or open-ticket container bound strictly to ``ticket_id`` read-only."""
         for selectors in (self._spec.ticket_receipt, self._spec.open_ticket_row):
             for sel in selectors:
                 cnt = _safe_count(scope, sel)
@@ -532,12 +547,20 @@ class BaseReadOnlyReader:
                 loc = scope.locator(sel)
                 for i in range(min(cnt, 25)):
                     item = loc.nth(i)
-                    attr_tid = _safe_attr(item, "data-ticket-id") or _safe_attr(item, "data-id")
-                    if attr_tid == ticket_id:
-                        return item
+                    attr_tid = _clean_ticket_id_text(
+                        _safe_attr(item, "data-ticket-id") or _safe_attr(item, "data-id")
+                    )
+                    if attr_tid is not None:
+                        if attr_tid == ticket_id:
+                            return item
+                        continue
                     sub_tid = _first_text(item, TICKET_ID_SUBSELECTORS)
-                    if sub_tid and ticket_id in sub_tid:
-                        return item
+                    cleaned_sub = _clean_ticket_id_text(sub_tid)
+                    if cleaned_sub is not None:
+                        if cleaned_sub == ticket_id:
+                            return item
+                        if _contains_exact_ticket_id(sub_tid, ticket_id):
+                            return item
         return None
 
     def detect_storno_button_state(
@@ -937,16 +960,17 @@ class BaseReadOnlyReader:
             loc = scope.locator(row_sel)
             for i in range(min(cnt, 100)):
                 row = loc.nth(i)
-                row_tid = _safe_attr(row, "data-ticket-id") or _first_text(
+                raw_row_tid = _safe_attr(row, "data-ticket-id") or _first_text(
                     row, LEDGER_TICKET_ID_SUBSELECTORS
                 )
-                if row_tid:
-                    row_tid = re.sub(
-                        r"^(?:ticket|tiket|id|#)\s*[:#]?\s*", "", row_tid, flags=re.IGNORECASE
-                    ).strip()
+                row_tid = _clean_ticket_id_text(raw_row_tid)
                 desc = _first_text(row, LEDGER_DESCRIPTION_SUBSELECTORS) or _safe_inner_text(row)
-                if row_tid != ticket_id and ticket_id not in desc:
-                    continue
+                if row_tid is not None:
+                    if row_tid != ticket_id:
+                        continue
+                else:
+                    if not _contains_exact_ticket_id(desc, ticket_id):
+                        continue
 
                 entry_id = (
                     _safe_attr(row, "data-ledger-entry-id")
@@ -977,7 +1001,7 @@ class BaseReadOnlyReader:
                 currency = _safe_attr(row, "data-currency") or "EUR"
 
                 return LedgerCreditProof(
-                    ticket_id=ticket_id,
+                    ticket_id=row_tid if row_tid is not None else ticket_id,
                     bookmaker=self._bookmaker,
                     ledger_entry_id=entry_id,
                     refunded_cents=refunded_cents,
