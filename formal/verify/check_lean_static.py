@@ -11,7 +11,7 @@ Verifies without requiring `lean`/`lake`/`elan` to be installed:
   4. Every public `theorem`/`lemma` across all modules has an exact matching `#print axioms`
      directive (100% 1-to-1 coverage; 0 missing, 0 stray).
   5. All Python formal verifier scripts in `formal/verify/` exist, parse cleanly, and
-     `formal/verify/run_all.py` wires all three domain suites.
+     `formal/verify/run_all.py` wires all six domain suites.
 
 With `--lake`: additionally invokes `lake build` followed by `lake env lean <root>.lean`
 for every root in `formal/lean/`, and asserts exit 0, zero `sorryAx`, only standard
@@ -37,16 +37,29 @@ FORMAL_DIR = REPO_ROOT / "formal"
 LEAN_DIR = FORMAL_DIR / "lean"
 VERIFY_DIR = FORMAL_DIR / "verify"
 
-EXPECTED_ROOTS = ("ArbPartition", "WholeEuroAlloc", "LedgerInvariants")
+EXPECTED_ROOTS = (
+    "ArbPartition",
+    "WholeEuroAlloc",
+    "LedgerInvariants",
+    "SubsetIdentity",
+    "ExecutionStateMachine",
+    "ArbPartitionR19",
+)
 EXPECTED_MIN_PUBLIC_THEOREMS = {
     "ArbPartition": 44,
     "WholeEuroAlloc": 23,
     "LedgerInvariants": 53,
+    "SubsetIdentity": 44,
+    "ExecutionStateMachine": 65,
+    "ArbPartitionR19": 66,
 }
 EXPECTED_VERIFIER_SCRIPTS = (
     "verify_arb_partition.py",
     "verify_whole_euro_alloc.py",
     "verify_ledger_invariants.py",
+    "verify_subset_identity.py",
+    "verify_execution_state_machine.py",
+    "verify_arb_partition_r19.py",
 )
 
 # Forbidden proof-cheating constructs and non-Init tactics (checked on comment-stripped code)
@@ -281,30 +294,40 @@ def audit_lean_module(path: Path) -> LeanModuleAudit:
 
 
 def verify_lake_axiom_output(output: str, expected_theorems: set[str]) -> list[str]:
-    """Validate Lean `#print axioms` output against allowed core axioms and expected theorem set."""
+    """Validate Lean `#print axioms` output against allowed core axioms and expected theorem set.
+
+    Supports both single-line and Lean 4 pretty-printer multiline wrapped outputs
+    (e.g. long theorem names whose `[propext, Classical.choice, Quot.sound]` list
+    wraps across multiple lines).
+    """
     errors: list[str] = []
     seen_theorems: set[str] = set()
-    re_prefix = r"^(?:(?:info|warning):\s+)?(?:[^'\s:]+:\d+:\d+:\s+)?"
-    re_depends = re.compile(re_prefix + r"'([A-Za-z0-9_'.]+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
-    re_none = re.compile(re_prefix + r"'([A-Za-z0-9_'.]+)'\s+does not depend on any axioms\s*$")
+    re_prefix = r"^[ \t]*(?:(?:info|warning):[ \t]+)?(?:[^'\s:]+:\d+:\d+:[ \t]+)?"
+    re_depends = re.compile(
+        re_prefix + r"'([A-Za-z0-9_'.]+)'\s+depends on axioms:\s*\[([^\]]*)\][ \t]*$",
+        re.MULTILINE,
+    )
+    re_none = re.compile(
+        re_prefix + r"'([A-Za-z0-9_'.]+)'\s+does not depend on any axioms[ \t]*$",
+        re.MULTILINE,
+    )
 
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if "sorryAx" in line or "uses 'sorry'" in line:
             errors.append(f"Lean reported sorry: {line}")
-        m_dep = re_depends.match(line)
-        if m_dep:
-            thm = m_dep.group(1)
-            seen_theorems.add(thm)
-            axioms = {a.strip() for a in m_dep.group(2).split(",") if a.strip()}
-            disallowed = sorted(axioms - ALLOWED_LEAN_AXIOMS)
-            if disallowed:
-                errors.append(f"non-standard Lean axioms {disallowed} on '{thm}': {line}")
-            continue
-        m_none = re_none.match(line)
-        if m_none:
-            seen_theorems.add(m_none.group(1))
-            continue
+
+    for m_dep in re_depends.finditer(output):
+        thm = m_dep.group(1)
+        seen_theorems.add(thm)
+        axioms = {a.strip() for a in m_dep.group(2).split(",") if a.strip()}
+        disallowed = sorted(axioms - ALLOWED_LEAN_AXIOMS)
+        if disallowed:
+            compact = re.sub(r"\s+", " ", m_dep.group(0).strip())
+            errors.append(f"non-standard Lean axioms {disallowed} on '{thm}': {compact}")
+
+    for m_none in re_none.finditer(output):
+        seen_theorems.add(m_none.group(1))
 
     missing = sorted(expected_theorems - seen_theorems)
     if missing:
@@ -428,7 +451,7 @@ def audit_formal(
                 f"{p.name}: public theorem count {len(mod.public_theorems)} < expected minimum {min_expected}"
             )
 
-    # 5. Audit formal/verify/ runner and all 3 adversarial verifier scripts
+    # 5. Audit formal/verify/ runner and all 6 adversarial verifier scripts
     run_all_path = verify_dir / "run_all.py"
     if not run_all_path.is_file():
         errors.append(f"missing {run_all_path}")

@@ -4,23 +4,24 @@ Provides two unweakened verification layers:
   1. Static Lean 4 proof-integrity & harness gate (`run_static` / `FormalLeanStaticTests`):
      - Verifies `formal/lean/` toolchain pin, Lake roots, 0 external imports (`Init` only),
        0 `sorry`/`admit`/custom `axiom`/`native_decide`/non-`Init` tactics, and 100% 1-to-1
-       `#print axioms` coverage across all 120 public theorems (`ArbPartition`,
-       `WholeEuroAlloc`, `LedgerInvariants`).
+       `#print axioms` coverage across all 6 Lean 4 modules (`ArbPartition`,
+       `WholeEuroAlloc`, `LedgerInvariants`, `SubsetIdentity`, `ExecutionStateMachine`,
+       `ArbPartitionR19`).
      - Includes negative self-tests proving the static gate rejects injected `sorry`,
-       custom `axiom`, `native_decide`, external `import`, and missing `#print axioms`.
+       custom `axiom`, `native_decide`, external `import`, missing `#print axioms`,
+       and multiline-wrapped disallowed axioms.
      - Runs in ~0.1s with zero network or Lean binary requirement; executed unconditionally
        by `python -m surebet.tests`.
 
-  2. Full adversarial exact-rational & ledger verifier gate (`run_adversarial` /
-     `FormalAdversarialGateTests`):
-     - Executes `formal/verify/run_all.py` unmodified and unweakened across all 3 domains
-       (159,850 checks/cases total: 103,497 Domain 1 + 51,480 Domains 2 & 3 + 4,873 Domain 4).
+  2. Full adversarial exact-rational, identity, state-machine & ledger verifier gate
+     (`run_adversarial` / `FormalAdversarialGateTests`):
+     - Executes `formal/verify/run_all.py` unmodified and unweakened across all 6 suites.
      - Enforces exit code 0, `OVERALL: PASS`, `TOTAL DIVERGENCES: 0`, and per-suite
        minimum check counts. NEVER weakens or skips assertions.
      - Executed unconditionally alongside `run_static` by `python -m surebet.tests`.
 
 CLI usage:
-  python3 -m surebet.formal_tests                # static Lean audit + full 159,850-case gate
+  python3 -m surebet.formal_tests                # static Lean audit + full adversarial gate
   python3 -m surebet.formal_tests --static-only  # fast (~0.1s) static Lean & harness gate
   python3 -m surebet.formal_tests --lake         # also require `cd formal/lean && lake build`
   python3 -m unittest surebet.formal_tests       # standard unittest runner (both test classes)
@@ -44,12 +45,25 @@ VERIFY_DIR = FORMAL_DIR / "verify"
 RUN_ALL_SCRIPT = VERIFY_DIR / "run_all.py"
 STATIC_AUDIT_SCRIPT = VERIFY_DIR / "check_lean_static.py"
 
-MIN_TOTAL_CHECKS = 159_850
+EXPECTED_ROOTS = [
+    "ArbPartition",
+    "WholeEuroAlloc",
+    "LedgerInvariants",
+    "SubsetIdentity",
+    "ExecutionStateMachine",
+    "ArbPartitionR19",
+]
+MIN_PUBLIC_THEOREMS = 295
+
 MIN_SUITE_CHECKS = {
     "verify_arb_partition.py": 103_497,
     "verify_whole_euro_alloc.py": 51_480,
     "verify_ledger_invariants.py": 4_873,
+    "verify_subset_identity.py": 2_662,
+    "verify_execution_state_machine.py": 4_865,
+    "verify_arb_partition_r19.py": 17_043,
 }
+MIN_TOTAL_CHECKS = sum(MIN_SUITE_CHECKS.values())
 
 
 def _load_static_module():
@@ -145,11 +159,18 @@ def _self_test_static_auditor(static_mod) -> None:
         p.write_text("namespace Demo\ntheorem ok : True := trivial\nend Demo\n", encoding="utf-8")
         assert static_mod.audit_lean_module(p).missing_axioms == ["Demo.ok"], "static auditor missed #print axioms gap"
 
-    # Verify Lake `#print axioms` output validator rejects warm-cache no-ops and disallowed axioms.
-    expected = {"Demo.a", "Demo.b"}
+    # Verify Lake `#print axioms` output validator rejects warm-cache no-ops and disallowed axioms,
+    # and properly handles Lean 4.14.0 multiline pretty-printer wrapping of long theorem reports.
+    expected = {"Demo.a", "Demo.b", "Demo.c"}
     good_out = (
         "'Demo.a' does not depend on any axioms\n"
-        "info: Demo.lean:12:0: 'Demo.b' depends on axioms: [propext, Classical.choice, Quot.sound]\n"
+        "info: Demo.lean:12:0: 'Demo.b' depends on axioms: [propext,\n"
+        " Classical.choice,\n"
+        " Quot.sound]\n"
+        "info: ./Demo.lean:13:0: 'Demo.c'\n"
+        "  depends on axioms:\n"
+        "  [propext,\n"
+        "   Quot.sound]\n"
     )
     assert static_mod.verify_lake_axiom_output(good_out, expected) == []
     assert static_mod.verify_lake_axiom_output("", expected), "empty warm-cache output must fail"
@@ -157,10 +178,11 @@ def _self_test_static_auditor(static_mod) -> None:
         "'Demo.a' does not depend on any axioms\n", expected
     ), "partial theorem coverage must fail"
     for bad_out in (
-        "'Demo.a' depends on axioms: [propext, sorryAx]\n'Demo.b' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [Lean.ofReduceBool]\n'Demo.b' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [Lean.trustCompiler]\n'Demo.b' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [CustomAxiom]\n'Demo.b' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [propext, sorryAx]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [propext,\n sorryAx]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [Lean.ofReduceBool]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [Lean.trustCompiler]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [propext,\n CustomAxiom,\n Quot.sound]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
     ):
         assert static_mod.verify_lake_axiom_output(bad_out, expected), f"must reject: {bad_out}"
 
@@ -173,7 +195,10 @@ def run_static(*, run_lake: bool = False) -> object:
     _self_test_static_auditor(static_mod)
     rep = static_mod.audit_formal(formal_dir=FORMAL_DIR, run_lake=run_lake)
     assert rep.passed, "Lean 4 static audit failed:\n  " + "\n  ".join(rep.errors)
-    assert rep.total_public_theorems >= 120, rep.total_public_theorems
+    assert rep.total_public_theorems >= MIN_PUBLIC_THEOREMS, (
+        rep.total_public_theorems,
+        MIN_PUBLIC_THEOREMS,
+    )
     assert rep.total_printed_axioms == rep.total_public_theorems, (
         rep.total_printed_axioms,
         rep.total_public_theorems,
@@ -182,7 +207,7 @@ def run_static(*, run_lake: bool = False) -> object:
 
 
 def run_adversarial(*, quiet: bool = False) -> tuple[int, float, dict[str, tuple[str, int, int, int]]]:
-    """Run `formal/verify/run_all.py` unweakened and assert 0 divergences across all 3 domains."""
+    """Run `formal/verify/run_all.py` unweakened and assert 0 divergences across all 6 suites."""
     assert RUN_ALL_SCRIPT.is_file(), f"missing {RUN_ALL_SCRIPT}"
     cmd = [sys.executable, str(RUN_ALL_SCRIPT)]
     if quiet:
@@ -219,20 +244,26 @@ class FormalLeanStaticTests(unittest.TestCase):
 
     def test_lean_zero_sorry_axioms_and_harness(self) -> None:
         rep = run_static(run_lake=False)
-        self.assertEqual(rep.total_public_theorems, 120)
-        self.assertEqual(rep.total_printed_axioms, 120)
-        self.assertEqual(rep.roots, ["ArbPartition", "WholeEuroAlloc", "LedgerInvariants"])
+        self.assertGreaterEqual(rep.total_public_theorems, MIN_PUBLIC_THEOREMS)
+        self.assertEqual(rep.total_printed_axioms, rep.total_public_theorems)
+        self.assertEqual(rep.roots, EXPECTED_ROOTS)
 
     def test_run_all_summary_parser_contract(self) -> None:
         sample = (
-            "  [PASS] verify_arb_partition.py        | rc=0 | div=  0 |  2.07s | 103,497 checks\n"
-            "  [PASS] verify_whole_euro_alloc.py     | rc=0 | div=  0 |  6.74s | 51,480 cases\n"
-            "  [PASS] verify_ledger_invariants.py    | rc=0 | div=  0 |  6.50s | 4,873 invariant checks "
+            "  [PASS] verify_arb_partition.py            | rc=0 | div=  0 |  2.07s | 103,497 checks\n"
+            "  [PASS] verify_whole_euro_alloc.py         | rc=0 | div=  0 |  6.74s | 51,480 cases\n"
+            "  [PASS] verify_ledger_invariants.py        | rc=0 | div=  0 |  6.50s | 4,873 invariant checks "
             "(174 sequences, 4,375 transitions)\n"
-            "  OVERALL: PASS  |  TOTAL CHECKS/CASES: 159,850  |  TOTAL DIVERGENCES: 0  |  ELAPSED: 15.31s\n"
+            "  [PASS] verify_subset_identity.py          | rc=0 | div=  0 |  1.20s | 2,662 invariant checks "
+            "(660 cases)\n"
+            "  [PASS] verify_execution_state_machine.py  | rc=0 | div=  0 |  9.80s | 4,865 invariant checks "
+            "(3,841 sequences, 2,022 transitions, git_archive:31c16774)\n"
+            "  [PASS] verify_arb_partition_r19.py        | rc=0 | div=  0 |  0.40s | 17,043 checks "
+            "(3 tracked upstream)\n"
+            "  OVERALL: PASS  |  TOTAL CHECKS/CASES: 184,420  |  TOTAL DIVERGENCES: 0  |  ELAPSED: 26.71s\n"
         )
         overall, total_checks, total_divs, suites = _parse_run_all_summary(sample)
-        self.assertEqual((overall, total_checks, total_divs), ("PASS", 159_850, 0))
+        self.assertEqual((overall, total_checks, total_divs), ("PASS", 184_420, 0))
         self.assertEqual(set(suites), set(MIN_SUITE_CHECKS))
         for script, min_cnt in MIN_SUITE_CHECKS.items():
             st, rc, divs, cnt = suites[script]
@@ -241,7 +272,7 @@ class FormalLeanStaticTests(unittest.TestCase):
 
 
 class FormalAdversarialGateTests(unittest.TestCase):
-    """Unweakened 159,850-case adversarial formal verifier CI gate."""
+    """Unweakened 6-suite adversarial formal verifier CI gate."""
 
     def test_formal_adversarial_run_all(self) -> None:
         total_checks, _elapsed, suites = run_adversarial(quiet=True)

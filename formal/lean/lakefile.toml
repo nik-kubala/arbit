@@ -4,4 +4,11 @@ defaultTargets = ["SurebetFormal"]
 
 [[lean_lib]]
 name = "SurebetFormal"
-roots = ["ArbPartition", "WholeEuroAlloc", "LedgerInvariants"]
+roots = [
+  "ArbPartition",
+  "WholeEuroAlloc",
+  "LedgerInvariants",
+  "SubsetIdentity",
+  "ExecutionStateMachine",
+  "ArbPartitionR19",
+]
