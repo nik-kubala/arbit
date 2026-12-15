@@ -851,6 +851,7 @@ class _BookmakerServer:
                 # Profile / logged-in & One-Tap-Bet flags
                 logged_in=False,
                 otb_enabled=False,
+                drop_click_confirm=False,
                 # Bookmaker-specific edge-case formatting flags
                 fortuna_heading_variant='exact',  # 'exact' | 'stripped' | 'unicode_comma'
                 # Tipsport search-modal options
@@ -1043,6 +1044,7 @@ class _BookmakerServer:
                 hiddenDuplicate=cfg['hidden_duplicate'],
                 foreignSlip=cfg['foreign_slip'],
                 disabled=cfg['disabled'],
+                dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
             )), {}
@@ -1110,6 +1112,7 @@ class _BookmakerServer:
                   b.innerHTML = '<span class="blk">' + r.longName + '</span><span class="blk">' + r.odds.toFixed(2) + '</span>';
                   b.addEventListener('click', () => {{
                     if (b.getAttribute('aria-disabled') === 'true') return;
+                    if (data.dropClickConfirm) return;
                     b.setAttribute('aria-pressed', 'true');
                     document.getElementById('empty-banner').textContent = '';
                     const shown = (data.slipPriceOverride || r.odds).toFixed(2);
@@ -1508,6 +1511,7 @@ class _BookmakerServer:
                 markets=markets,
                 duplicate=cfg['duplicate_row'],
                 hiddenDuplicate=cfg['hidden_duplicate'],
+                dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
             )), {}
@@ -1576,6 +1580,7 @@ class _BookmakerServer:
                     div.__reactFiber$tipos = {{memoizedProps: {{oddKey: btn.key}}}};
                     div.addEventListener('click', () => {{
                       if (!btn.selectable) return;
+                      if (data.dropClickConfirm) return;
                       ticketWrapper.tickets[0].selections = [{{key: btn.key}}];
                       const slipComma = (data.slipPriceOverride || btn.price).toFixed(2).replace('.', ',');
                       slipEl.innerHTML =
@@ -1726,6 +1731,7 @@ class _BookmakerServer:
                 markets=markets,
                 duplicate=cfg['duplicate_row'],
                 hiddenDuplicate=cfg['hidden_duplicate'],
+                dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
             )), {}
@@ -1806,6 +1812,7 @@ class _BookmakerServer:
                     div.__reactFiber$syn = {{memoizedProps: mp}};
                     div.addEventListener('click', () => {{
                       if (!btn.selectable) return;
+                      if (data.dropClickConfirm) return;
                       ticketWrapper.tickets[0].selections = [{{key: btn.key}}];
                       const slipComma = (data.slipPriceOverride || btn.price).toFixed(2).replace('.', ',');
                       slipEl.innerHTML =

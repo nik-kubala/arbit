@@ -824,6 +824,26 @@ class PrefillTest(unittest.TestCase):
         self.assertIs(res.get('event'), True, res)
         self.assertEqual(f_page.wait_for_function.call_args.kwargs['arg'], ['Alpha', 'Beta'])
 
+        # P1-2: inspect_attempt Tipos & Synottip match en-dash event_name against hyphen DOM title
+        for book, host in (('Tipos', 'tipkurz.etipos.sk'), ('Synottip', 'sport.synottip.sk')):
+            with self.subTest(betsys_endash=book):
+                b_url = f'https://{host}/zapas/555cxx123'
+                b_page = Mock(url=b_url)
+                b_page.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                title_loc = Mock()
+                title_loc.inner_text.return_value = 'Alpha - Beta'
+                cookie_loc = Mock()
+                cookie_loc.wait_for.side_effect = BrowserTimeout('no banner')
+                cookie_loc.filter.return_value.wait_for.side_effect = BrowserTimeout('no banner')
+                b_page.locator.side_effect = lambda sel, tl=title_loc, cl=cookie_loc: (
+                    tl if sel == '.event-detail-title' else cl
+                )
+                b_res = inspect_attempt(b_page, dict(
+                    bookmaker=book, pick=False, event_name='Alpha \u2013 Beta',
+                    deep_link=dict(event_url=b_url),
+                ))
+                self.assertIs(b_res.get('event'), True, b_res)
+
     def _tipsport_leg(self, start_dt, *, event_name='Liaoning Flying Leopards - Beijing Ducks',
                       competition='CBA', fixture='8424987'):
         return dict(
@@ -1263,9 +1283,12 @@ class PrefillTest(unittest.TestCase):
                 out = nike_detail(make_resp(header, tid, tip, sname), make_leg(header, tid, tip, sname))
                 self.assertEqual(out['native_price'], 2.10)
 
-        # Negative: Handicap/Totals missing trailing line, invalid tip for lined, locked/disabled/mismatched
+        # Negative: Handicap/Totals missing trailing line, unsigned handicap, invalid tip, locked/disabled/mismatched
         for label, resp, leg in [
             ('hcp_no_line', make_resp('Handicap', 458, '49', 'Alpha'), make_leg('Handicap', 458, '49', 'Alpha')),
+            ('hcp_unsigned', make_resp('Handicap', 458, '50', 'Beta 1.5'), make_leg('Handicap', 458, '50', 'Beta 1.5')),
+            ('period_hcp_unsigned', make_resp('1. polčas - Handicap', 10318, '49', 'Alpha 1.5'),
+             make_leg('1. polčas - Handicap', 10318, '49', 'Alpha 1.5')),
             ('tot_no_line', make_resp('Počet gólov 1.polčas', 507, '49', 'menej ako'),
              make_leg('Počet gólov 1.polčas', 507, '49', 'menej ako')),
             ('hcp_draw_tip', make_resp('Handicap', 458, '88', 'Alpha -1.5'),
@@ -1897,6 +1920,105 @@ class PrefillTest(unittest.TestCase):
         self.assertEqual([r['status'] for r in out], ['launched', 'launched'])
         self.assertEqual(out[0]['profile_click'], {'attempted': True, 'clicked': True, 'skipped_reason': None})
         self.assertEqual(out[1]['profile_click'], {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'})
+
+    def test_profile_click_unconfirmed_uncertain_state_and_defensive_checks(self):
+        """P1-1 (click_unconfirmed truthful UNCERTAIN state) + P2-1 (strict allow_logged_in & verified is False)."""
+        from prefill import BrowserTimeout, PROFILE_CLICK_NOTES, attempt_profile_click, inspect_attempt, open_guest
+
+        now = time.time()
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta?filter=all&tab=offer'
+        sid = 'ufo:opt:abcd1234-ef56-mkt9-s1'
+
+        def fortuna_card(*, hud_verified=True, meta_verified=True):
+            hud = dict(
+                bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:abcd1234-ef56',
+                market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=sid, type_id='00-00',
+                market_name='Zápas', selection_name='Alpha', selection_long='Výhra Alpha',
+                event_name='Alpha - Beta', native_competition='Liga X', native_start=now + 3600,
+                price=2.10, sport='soccer', mode='hud', routes=[f_url], verified=hud_verified,
+                manual_review=False, until=now + 60, deep_link=dict(event_url=f_url),
+            )
+            meta = dict(hud, verified=meta_verified)
+            return (hud, [dict(bookmaker='NikeSK', price=2.1, market_name='Zápas', selection_name='Beta', stake=50.0)], 'bt'), meta
+
+        # (a) P1-1 end-to-end through attempt_profile_click -> inspect_attempt -> select_once:
+        # button.click() executed ('clicked'), then post-click proof wait times out -> added stays None,
+        # outcome has clicked=None (NOT False!), skipped_reason='click_unconfirmed', truthful note without 'bez kliknutia', 0 retries.
+        card, meta = fortuna_card()
+        page = Mock(url=f_url)
+        page.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        page.locator.return_value.filter.return_value.wait_for.side_effect = BrowserTimeout('no cookie')
+        page.wait_for_function.side_effect = [
+            Mock(json_value=Mock(return_value={'price': 2.10})),   # quote
+            Mock(json_value=Mock(return_value=True)),              # preview
+            BrowserTimeout('betslip confirmation timed out'),      # post-click verify
+        ]
+        page.evaluate.return_value = 'clicked'
+        out = attempt_profile_click(page, card, allow_profile_empty_slip_click=True, leg=meta)
+        self.assertIs(out['attempted'], True)
+        self.assertIsNone(out['clicked'])
+        self.assertIsNot(out['clicked'], False)
+        self.assertEqual(out['skipped_reason'], 'click_unconfirmed')
+        self.assertEqual(card[0]['profile_click_note'], PROFILE_CLICK_NOTES['click_unconfirmed'])
+        self.assertIn('Klik prebehol', card[0]['profile_click_note'])
+        self.assertNotIn('bez kliknutia', card[0]['profile_click_note'])
+        # Click executed at most once (zero retries)
+        page.evaluate.assert_called_once()
+
+        # (b) P1-1 direct inspect_attempt returning added=None also yields clicked=None & truthful note
+        card2, meta2 = fortuna_card()
+        p2 = Mock(url=f_url)
+        with patch('prefill.inspect_attempt', return_value=dict(added=None, message='Obsah tiketu nepotvrdený.')):
+            out2 = attempt_profile_click(p2, card2, allow_profile_empty_slip_click=True, leg=meta2)
+        self.assertEqual(out2, {'attempted': True, 'clicked': None, 'skipped_reason': 'click_unconfirmed'})
+        self.assertIn('Klik prebehol', card2[0]['profile_click_note'])
+        self.assertNotIn('bez kliknutia', card2[0]['profile_click_note'])
+
+        # (c) P2-1: explicit verified=False on EITHER hud OR meta rejects click with skipped_reason='unverified'
+        for hv, mv in ((True, False), (False, True), (None, None)):
+            with self.subTest(hud_verified=hv, meta_verified=mv):
+                c_unv, m_unv = fortuna_card(hud_verified=hv, meta_verified=mv)
+                p_unv = Mock(url=f_url)
+                p_unv.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                with patch('prefill.inspect_attempt', side_effect=AssertionError('must never click unverified')):
+                    out_unv = attempt_profile_click(p_unv, c_unv, allow_profile_empty_slip_click=True, leg=m_unv)
+                self.assertEqual(out_unv, {'attempted': False, 'clicked': False, 'skipped_reason': 'unverified'})
+                self.assertEqual(c_unv[0]['profile_click_note'], PROFILE_CLICK_NOTES['unverified'])
+                p_unv.goto.assert_called_once()
+
+        # (d) P2-1: strict allow_logged_in is True (truthy 'true'/1 NEVER enables logged-in mode!)
+        for bad_flag in ('true', 1, [True]):
+            with self.subTest(bad_allow_logged_in=bad_flag):
+                p_sel = Mock()
+                p_sel.wait_for_function.return_value.json_value.return_value = {'price': 1.90}
+                select_once(p_sel, dict(price=2.10, verified=True), {'added': False}, [], allow_logged_in=bad_flag)
+                self.assertNotIn('allow_logged_in', p_sel.wait_for_function.call_args.kwargs['arg'])
+
+                p_ia = Mock(url=f_url)
+                p_ia.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                p_ia.locator.return_value.filter.return_value.wait_for.side_effect = BrowserTimeout('no cookie')
+                with patch('prefill.select_once') as mock_s:
+                    inspect_attempt(p_ia, dict(meta, pick=True), allow_logged_in=bad_flag)
+                mock_s.assert_called_once()
+                self.assertNotIn('allow_logged_in', mock_s.call_args.kwargs)
+
+                # open_guest with truthy non-True flag calls select_once WITHOUT allow_logged_in=True
+                tp_url = 'https://www.tipsport.sk/kurzy/zapas/alpha-beta/8424987'
+                tp_leg = dict(
+                    bookmaker='TipsportSK', fixture='8424987', market_id='111', selection_id='222',
+                    type_id='WINNER_WHOLE_MATCH', selection_name='1', event_name='Alpha - Beta',
+                    native_start=now + 3600, until=now + 60, pick=True,
+                    deep_link=dict(event_url=tp_url),
+                )
+                p_og = Mock(url='https://www.tipsport.sk/')
+                p_og.goto.return_value = Mock(status=200, request=SimpleNamespace(redirected_from=None))
+                p_og.get_by_text.return_value.first.wait_for.side_effect = BrowserTimeout('no banner')
+                chosen = Mock()
+                with patch('prefill._poll_tipsport_suggestion', return_value=chosen), \
+                     patch('prefill.select_once') as mock_og_sel:
+                    open_guest(p_og, tp_leg, [], {}, allow_logged_in=bad_flag)
+                mock_og_sel.assert_called_once()
+                self.assertNotIn('allow_logged_in', mock_og_sel.call_args.kwargs)
 
 
 if __name__ == '__main__':

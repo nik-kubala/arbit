@@ -1375,6 +1375,70 @@ class PrefillE2ETest(unittest.TestCase):
                     open_proc.assert_not_called()
 
     # -----------------------------------------------------------------------
+    # 15b. Profile click post-click confirmation failure -> truthful UNCERTAIN
+    #      state (clicked is None, 'Klik prebehol', NEVER 'bez kliknutia', 1 click)
+    # -----------------------------------------------------------------------
+    def test_profile_click_unconfirmed_reports_uncertain_never_bez_kliknutia(self):
+        start_ts = future_start_ts(24)
+        for book in ('FortunaSK', 'Tipos'):
+            with self.subTest(bookmaker=book):
+                self.cluster.reset_all()
+                self.cluster.server(book).configure(
+                    start=start_ts,
+                    price=DEFAULT_PRICE,
+                    hydration_delay_ms=20,
+                    cookie_banner=True,
+                    logged_in=True,
+                    foreign_slip=False,
+                    drop_click_confirm=True,
+                )
+                leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                other = make_leg('NikeSK', start=start_ts, price=2.15)
+                card = self._build_card(leg, other)
+                page = self._new_page()
+
+                orig_wait = page.wait_for_function
+
+                def fast_verify_wait(expression, *, arg=None, polling='raf', timeout=None):
+                    if isinstance(arg, dict) and arg.get('verify') is True:
+                        timeout = min(timeout, 600) if timeout is not None else 600
+                    return orig_wait(expression, arg=arg, polling=polling, timeout=timeout)
+
+                with patch.object(page, 'wait_for_function', side_effect=fast_verify_wait), \
+                     patch.object(prefill.subprocess, 'run') as open_proc:
+                    outcome = prefill.attempt_profile_click(
+                        page, card, allow_profile_empty_slip_click=True, leg=leg,
+                    )
+
+                    # Real odds button clicked EXACTLY ONCE (max-1-click, 0 retries, 0 traps, 0 stake writes)
+                    price_clicks = self._assert_safe_page(page, expect_price_clicks=1)
+                    self.assertEqual(price_clicks[0]['price'], 'correct')
+
+                    # Truthful UNCERTAIN outcome: clicked is None (never False!), click_unconfirmed
+                    self.assertIs(outcome['attempted'], True, (book, outcome))
+                    self.assertIsNone(outcome['clicked'], (book, outcome))
+                    self.assertIsNot(outcome['clicked'], False, (book, outcome))
+                    self.assertEqual(outcome['skipped_reason'], 'click_unconfirmed', (book, outcome))
+
+                    note = card[0].get('profile_click_note', '')
+                    self.assertIn('Klik prebehol', note, (book, note))
+                    self.assertNotIn('bez kliknutia', note.lower(), (book, note))
+
+                    # Read-only HUD mounts cleanly with the truthful post-click warning notice
+                    tick = prefill.install_card(page, card)
+                    hud = ClosedShadowHudInspector(page)
+                    self.addCleanup(hud.close)
+                    self.assertTrue(tick())
+                    st = hud.read_state()
+                    self.assertTrue(st['mounted'], st)
+                    self.assertEqual(st['noticeAttr'], 'profile-click', st)
+                    self.assertEqual(st['noticeRole'], 'status', st)
+                    self.assertIn('Klik prebehol', st['noticeText'], st)
+                    self.assertNotIn('bez kliknutia', st['noticeText'].lower(), st)
+                    self._assert_safe_page(page, expect_price_clicks=1)
+                    open_proc.assert_not_called()
+
+    # -----------------------------------------------------------------------
     # 16. Dual-leg /hud-pair + open_cards with allow_profile_empty_slip_click=True
     #     Concurrent launch, storno order, and mixed empty vs non-empty guard
     # -----------------------------------------------------------------------

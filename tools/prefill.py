@@ -66,6 +66,8 @@ _FORTUNA_EVENT_URL_RE = re.compile(
     r'https://www\.ifortuna\.sk/stavkovanie/[a-z0-9-]+(?:/[a-z0-9-]+)+\?filter=all&tab=offer'
 )
 _NIKE_LINE_RE = re.compile(r' [+-]?\d+(?:[.,]\d+)?$')
+_NIKE_HANDICAP_LINE_RE = re.compile(r' [+-]\d+(?:[.,]\d+)?$')
+_NIKE_HANDICAP_HEADER_RE = re.compile(r'\bhandicap\b', re.IGNORECASE)
 _NIKE_LINED_HEADER_RE = re.compile(r'(?:\bhandicap\b|\bpočet\b|\bpoč\.|\bgóly\b|\bbody\b)', re.IGNORECASE)
 _BETSYS_3WAY_SPORTS = frozenset({'soccer', 'basketball', 'handball', 'icehockey'})
 _BETSYS_WINNER_3W_TYPES = frozenset({'19', '64', '81', '105', '187'})
@@ -109,13 +111,16 @@ PROFILE_CLICK_NOTES = {
     'profile_slip_not_empty': 'Tiket v profile nie je prázdny — len HUD náhľad bez kliknutia.',
     'profile_otb_enabled': 'One-Tap-Bet je zapnutý — len HUD náhľad bez kliknutia.',
     'manual_review': 'Manuálna kontrola — len HUD náhľad bez automatického kliknutia.',
+    'unverified': 'Výber nie je plne overený — len HUD náhľad bez automatického kliknutia.',
     'expired': 'Návrh Inspectora vypršal — len HUD náhľad bez kliknutia.',
     'price_changed': 'Kurz sa zmenil — len HUD náhľad bez kliknutia.',
     'not_clicked': 'Výber sa nepodarilo bezpečne pridať — len HUD náhľad bez kliknutia.',
     'unsupported_market': 'Trh nemá overené automatické pridanie — len HUD náhľad bez kliknutia.',
     'access_denied': 'Stávkovka odmietla načítanie — len HUD náhľad bez kliknutia.',
     'unconfirmed': 'Výber sa nepodarilo jednoznačne overiť — len HUD náhľad bez kliknutia.',
+    'click_unconfirmed': 'Klik prebehol, ale obsah tiketu sa nepodarilo potvrdiť — skontroluj okno ručne, klik sa nezopakuje.',
 }
+_PROOF_TIMEOUT_MS = 8000
 _PAIR_LAUNCH_TIMEOUT = 30.0
 _ACTIVE_PROXY_FAILED: ContextVar[Event | None] = ContextVar('_active_proxy_failed', default=None)
 _RELAYS_LOCK = Lock()
@@ -1420,6 +1425,7 @@ def _guest_browser(pw, book, args):
 
 
 def open_guest(page, leg, denied, result, *, allow_logged_in=False):
+    logged_in = allow_logged_in is True
     stake = leg['bookmaker'] == 'Stake'
     url = leg['deep_link']['event_url']
     home, away = _split_teams(leg['event_name'])
@@ -1533,7 +1539,7 @@ def open_guest(page, leg, denied, result, *, allow_logged_in=False):
         result['event'] = True
         if not leg['pick']:
             return
-        if allow_logged_in:
+        if logged_in:
             # Wait for SPA hydration of either empty-slip marker, existing slip row, or offer cell
             # so a non-empty logged-in slip reaches select_once cleanly instead of timing out here.
             page.wait_for_function(
@@ -1550,7 +1556,7 @@ def open_guest(page, leg, denied, result, *, allow_logged_in=False):
     ready()
     label = guest_target(leg)
     target = dict(leg, label=label, verify=False)
-    if allow_logged_in:
+    if logged_in:
         select_once(page, target, result, denied, allow_logged_in=True)
     else:
         select_once(page, target, result, denied)
@@ -1628,7 +1634,7 @@ def select_once(page, target, result, denied, *, allow_logged_in=False):
         return
     require(not denied)
     proof = dict(target, verify=True)
-    proof_val = page.wait_for_function(PICK, arg=proof, timeout=8000).json_value()
+    proof_val = page.wait_for_function(PICK, arg=proof, timeout=_PROOF_TIMEOUT_MS).json_value()
     require(not denied and proof_val is True)
     page.wait_for_timeout(300)
     require(not denied and page.evaluate(PICK, proof) is True and not denied)
@@ -1657,9 +1663,12 @@ def nike_detail(response, leg):
             if header.startswith(prefix):
                 header = header[len(prefix):]
                 break
-        is_lined = bool(_NIKE_LINED_HEADER_RE.search(header))
+        is_handicap = bool(_NIKE_HANDICAP_HEADER_RE.search(header))
+        is_lined = is_handicap or bool(_NIKE_LINED_HEADER_RE.search(header))
         has_trailing_num = bool(_NIKE_LINE_RE.search(leg['selection_name']))
-        if is_lined:
+        if is_handicap:
+            require(leg['selection_id'] in ('49', '50') and bool(_NIKE_HANDICAP_LINE_RE.search(leg['selection_name'])))
+        elif is_lined:
             require(leg['selection_id'] in ('49', '50') and has_trailing_num)
         elif has_trailing_num:
             require(leg['selection_id'] in ('49', '50'))
@@ -1720,6 +1729,7 @@ def _betsys_switch_tab(page, leg, denied):
 
 
 def inspect_attempt(page, leg, *, allow_logged_in=False, denied=None):
+    logged_in = allow_logged_in is True
     book = leg['bookmaker']
     url = leg['deep_link']['event_url']
     result = dict(added=False, message='Zápas alebo pôvodný výber sa nepodarilo jednoznačne potvrdiť.')
@@ -1732,7 +1742,7 @@ def inspect_attempt(page, leg, *, allow_logged_in=False, denied=None):
             require(response and response.ok and not denied)
             result['message'] = 'Zápas sa nedá potvrdiť. Otvorená ponuka na ručné vyhľadanie.'
         elif book in GUEST:
-            if allow_logged_in:
+            if logged_in:
                 open_guest(page, leg, denied, result, allow_logged_in=True)
             else:
                 open_guest(page, leg, denied, result)
@@ -1755,7 +1765,10 @@ def inspect_attempt(page, leg, *, allow_logged_in=False, denied=None):
                 result['event'] = page.locator(f'[data-match-id="{leg["fixture"]}"]').count() > 0
             elif book in ('Tipos', 'Synottip'):
                 page.locator('.event-detail-title').wait_for(timeout=8000)
-                result['event'] = page.locator('.event-detail-title').inner_text().strip() == leg['event_name']
+                result['event'] = (
+                    _norm_event_title(page.locator('.event-detail-title').inner_text())
+                    == _norm_event_title(leg['event_name'])
+                )
                 decline_optional(page, book, denied)
             elif book == 'FortunaSK':
                 teams = _split_teams(leg['event_name'])
@@ -1817,7 +1830,7 @@ def inspect_attempt(page, leg, *, allow_logged_in=False, denied=None):
                                                     for k in ('fixture', 'market_id', 'selection_id')))
                     require(_betsys_market_kind(leg) is not None)
                 require(not denied)
-                if allow_logged_in:
+                if logged_in:
                     select_once(page, target, result, denied, allow_logged_in=True)
                 else:
                     select_once(page, target, result, denied)
@@ -1828,7 +1841,10 @@ def inspect_attempt(page, leg, *, allow_logged_in=False, denied=None):
     except (Error, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
         _check_proxy_failure()
         if result['added'] is None:
-            result['message'] = 'Obsah tiketu nepotvrdený. Skontroluj okno, klik sa nezopakuje.'
+            result.update(
+                skipped_reason='click_unconfirmed',
+                message='Obsah tiketu nepotvrdený. Skontroluj okno, klik sa nezopakuje.',
+            )
         elif response is None and book not in GUEST and isinstance(exc, Error):
             if isinstance(exc, BrowserTimeout):
                 result.update(error='navigation_timeout', message='Stránka sa nenačítala do 12 s. Skontroluj sieť a proxy.')
@@ -1911,12 +1927,18 @@ def attempt_profile_click(page, card, *, allow_profile_empty_slip_click=False, d
         return {'attempted': False, 'clicked': False, 'skipped_reason': None}
 
     now = time.time()
-    if hud.get('manual_review') is True or meta.get('manual_review') is True or (
-            hud.get('verified') is not True and meta.get('verified') is not True):
+    if hud.get('manual_review') is True or meta.get('manual_review') is True:
         require(_num(until) and now < until)
         _goto_readonly()
         hud['profile_click_note'] = _profile_skip_note('manual_review')
         return {'attempted': False, 'clicked': False, 'skipped_reason': 'manual_review'}
+
+    if (hud.get('verified') is False or meta.get('verified') is False
+            or (hud.get('verified') is not True and meta.get('verified') is not True)):
+        require(_num(until) and now < until)
+        _goto_readonly()
+        hud['profile_click_note'] = _profile_skip_note('unverified')
+        return {'attempted': False, 'clicked': False, 'skipped_reason': 'unverified'}
 
     if not _num(until) or now >= until or (_num(native_start) and now >= native_start):
         if not card_route(getattr(page, 'url', ''), hud):
@@ -1945,6 +1967,9 @@ def attempt_profile_click(page, card, *, allow_profile_empty_slip_click=False, d
 
     if result.get('error') == 'navigation_timeout':
         raise BrowserTimeout('navigation')
+    if result.get('added') is None and card_route(getattr(page, 'url', ''), hud):
+        hud['profile_click_note'] = PROFILE_CLICK_NOTES['click_unconfirmed']
+        return {'attempted': True, 'clicked': None, 'skipped_reason': 'click_unconfirmed'}
     if denied or result.get('error') == 'navigation_failed' or not card_route(getattr(page, 'url', ''), hud):
         raise ValueError('unconfirmed')
 
@@ -2090,7 +2115,7 @@ def _card_worker(idx, item, results, done, cancel=None, state_lock=None, *, allo
                     if cancelled():
                         return
                     tick = install_card(page, card)
-                    if profile_click['clicked']:
+                    if profile_click['clicked'] is True:
                         msg = f'{book}: výber pridaný na prázdny tiket v profile. Podanie aj vklad sú ručné.'
                     elif profile_click['skipped_reason']:
                         note = card[0].get('profile_click_note') or _profile_skip_note(profile_click['skipped_reason'])
@@ -2225,11 +2250,18 @@ class Handler(BaseHTTPRequestHandler):
                 launched = [r for r in snapshot if r and r.get('status') == 'launched']
                 notes = ' '.join(r['message'] for r in snapshot if r and r.get('status') != 'launched')
                 if pair:
-                    clicked_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked')]
-                    if launched and clicked_books:
-                        message = (f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}. '
-                                   f'Pridané na prázdny tiket: {", ".join(clicked_books)}. '
-                                   'Vklad aj podanie sú ručné.' + (f' {notes}' if notes else ''))
+                    clicked_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked') is True]
+                    unconfirmed_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked') is None]
+                    if launched and (clicked_books or unconfirmed_books):
+                        parts = [f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}.']
+                        if clicked_books:
+                            parts.append(f'Pridané na prázdny tiket: {", ".join(clicked_books)}.')
+                        if unconfirmed_books:
+                            parts.append(f'Nepotvrdený klik (skontroluj ručne, klik sa nezopakuje): {", ".join(unconfirmed_books)}.')
+                        parts.append('Vklad aj podanie sú ručné.')
+                        if notes:
+                            parts.append(notes)
+                        message = ' '.join(parts)
                     else:
                         message = (f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}. '
                                    'Výber aj podanie sú ručné.' + (f' {notes}' if notes else '')
@@ -2270,7 +2302,7 @@ class Handler(BaseHTTPRequestHandler):
                             page, card, allow_profile_empty_slip_click=allow_click, denied=denied, leg=leg,
                         )
                         tick = install_card(page, card)
-                        if profile_click['clicked']:
+                        if profile_click['clicked'] is True:
                             msg_text = f'{book}: výber pridaný na prázdny tiket v profile. Podanie aj vklad sú ručné.'
                         elif profile_click['skipped_reason']:
                             note = card[0].get('profile_click_note') or _profile_skip_note(profile_click['skipped_reason'])
