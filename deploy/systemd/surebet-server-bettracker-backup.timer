@@ -1,0 +1,15 @@
+[Unit]
+Description=Surebet BetTracker denná overená záloha a kontrola obnoviteľnosti (každý deň)
+PartOf=surebet-server.target
+# Zapnutie po príprave /etc/surebet-server/bettracker-backup.env a súkromného adresára záloh (0700):
+#   systemctl enable --now surebet-server-bettracker-backup.timer
+# Tým sa udržiava čerstvá overená záloha (< 36 h) potrebná pre --bettracker-backups v Inspectore.
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=10min
+Persistent=true
+Unit=surebet-server-bettracker-backup.service
+
+[Install]
+WantedBy=surebet-server.target
