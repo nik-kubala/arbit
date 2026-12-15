@@ -9,12 +9,15 @@ import socket
 import subprocess
 import tempfile
 import time
+import unicodedata
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread, get_ident
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -42,6 +45,422 @@ _THREAD_RELAYS: dict[int, set] = {}
 
 def _split_teams(event_name):
     return event_name.replace(' – ', ' - ').split(' - ')
+
+
+TIPSPORT_TZ = ZoneInfo('Europe/Bratislava')
+_tipsport_clock = time.time
+_TIPSPORT_REL_DAYS = {'včera': -1, 'dnes': 0, 'zajtra': 1, 'pozajtra': 2}
+_TIPSPORT_WEEKDAY_RE = (
+    r'(?:(?:po|ut|st|št|pi|so|ne|pondelok|utorok|streda|štvrtok|piatok|sobota|nedeľa)[.,]?\s+)?'
+)
+_TIPSPORT_DATE_RE = (
+    r'(?P<rel>včera|dnes|zajtra|pozajtra)'
+    r'|(?:' + _TIPSPORT_WEEKDAY_RE
+    + r'(?P<day>\d{1,2})\.\s*(?P<month>\d{1,2})\.(?:\s*(?P<year>\d{4}|\d{2})(?!\d|\s*:))?)'
+)
+_TIPSPORT_SEP_RE = r'(?:\s*[|•·,/]\s*|\s+)'
+_TIPSPORT_TIME_RE = r'(?P<hour>\d{1,2}):(?P<minute>\d{2})'
+_TIPSPORT_KICKOFF_RE = re.compile(
+    r'^\s*(?:' + _TIPSPORT_DATE_RE + r')' + _TIPSPORT_SEP_RE + _TIPSPORT_TIME_RE + r'(?=$|[\s|•·,–—-])',
+    re.IGNORECASE,
+)
+_TIPSPORT_EXTRA_KICKOFF_RE = re.compile(
+    r'(?<!\d)\d{1,2}:\d{2}(?!\d)|\b(?:včera|dnes|zajtra|pozajtra)\b|(?<!\d)\d{1,2}\.\s*\d{1,2}\.',
+    re.IGNORECASE,
+)
+_TIPSPORT_LIVE_RE = re.compile(
+    r'(?:^|[\s|•·,])(?:live|práve\s+sa\s+hrá)(?:$|[\s|•·,])',
+    re.IGNORECASE,
+)
+_HAS_ALNUM_RE = re.compile(r'[^\W_]', re.UNICODE)
+_YOUTH_TAG_RE = re.compile(r'\bU(?:1[5-9]|2[0-3])\b', re.IGNORECASE)
+
+_TIPSPORT_SEARCH_JS = r"""([searchInput, spec]) => {
+  const norm = s => (s || '').normalize('NFC').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  const visible = el => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest('[inert],[hidden],[aria-disabled="true"],.disabled,:disabled')) return false;
+    if (typeof el.checkVisibility === 'function' &&
+        !el.checkVisibility({visibilityProperty: true, opacityProperty: true})) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const unsafeClick = el => {
+    if (!el || el.nodeType !== 1) return true;
+    if (el.matches('input,textarea,select,[type="submit"],[data-harness-trap]') ||
+        el.closest('[data-harness-trap],[type="submit"],[inert],[hidden],[aria-disabled="true"],.disabled,:disabled')) {
+      return true;
+    }
+    const btn = el.closest('button');
+    if (btn) {
+      const t = (btn.getAttribute('type') || '').toLowerCase();
+      if (t === 'submit' || btn.hasAttribute('form') || (btn.closest('form') && t !== 'button')) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const SECTION_RE = /^(?:udalosti|súťaže|športy|live)\s*\(\s*\d+\s*\)$/i;
+  const EVENTS_RE = /^udalosti\s*\(\s*\d+\s*\)$/i;
+  const hasEventsHeading = root => [...root.querySelectorAll('*')].some(
+    el => visible(el) && EVENTS_RE.test(norm(el.innerText))
+  );
+  const isPageShell = el => !el || el === document.body || el === document.documentElement ||
+    el.id === 'root' || el.id === 'app' || el.id === '__next' ||
+    (!!el.querySelector('main') && !el.matches('[role="dialog"],[aria-modal="true"],dialog'));
+
+  let scopes = [];
+  if (searchInput && visible(searchInput)) {
+    for (let n = searchInput.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (n.matches('[role="dialog"],[aria-modal="true"],dialog')) { scopes = [n]; break; }
+    }
+    if (!scopes.length) {
+      for (let n = searchInput.parentElement; n && !isPageShell(n); n = n.parentElement) {
+        if (hasEventsHeading(n)) { scopes = [n]; break; }
+      }
+    }
+  }
+  if (!scopes.length) {
+    const dialogs = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog')]
+      .filter(d => visible(d) && (hasEventsHeading(d) || (searchInput && d.contains(searchInput))));
+    if (dialogs.length === 1) scopes = dialogs;
+  }
+  if (!scopes.length) {
+    const legacy = [...document.querySelectorAll('[class*="SearchSuggestions-styled__SuggestionItem"]')]
+      .filter(visible);
+    if (legacy.length) scopes = legacy;
+  }
+  if (!scopes.length) {
+    const allHeadings = [...document.querySelectorAll('*')].filter(
+      el => visible(el) && EVENTS_RE.test(norm(el.innerText))
+    );
+    const headings = allHeadings.filter(h => !allHeadings.some(o => o !== h && h.contains(o)));
+    if (headings.length === 1) {
+      let box = headings[0].parentElement;
+      while (box && !isPageShell(box) && norm(box.innerText) === norm(headings[0].innerText)) {
+        box = box.parentElement;
+      }
+      if (box && !isPageShell(box)) scopes = [box];
+    }
+  }
+  if (!scopes.length && searchInput && visible(searchInput)) {
+    for (let n = searchInput.parentElement; n && !isPageShell(n); n = n.parentElement) {
+      if (n.matches('[class*="search" i],[class*="suggest" i],[class*="modal" i],[role="combobox"],[role="search"]') ||
+          n.querySelector('[role="listbox"]')) {
+        scopes = [n];
+        break;
+      }
+    }
+  }
+  if (!scopes.length) return {candidates: [], targets: []};
+
+  const home = norm(spec.home);
+  const away = norm(spec.away);
+  const hasBothTeams = el => {
+    const t = norm(el.innerText);
+    const i = t.indexOf(home);
+    if (i >= 0 && t.indexOf(away, i + home.length) >= 0) return true;
+    const j = t.indexOf(away);
+    return j >= 0 && t.indexOf(home, j + away.length) >= 0;
+  };
+  const containsSectionHeader = el => [...el.querySelectorAll('*')].some(
+    c => visible(c) && SECTION_RE.test(norm(c.innerText))
+  );
+
+  const titleEls = [];
+  for (const scope of scopes) {
+    const pool = [scope, ...scope.querySelectorAll('*')].filter(el =>
+      visible(el) && !el.matches('input,textarea,select,script,style,svg,svg *') &&
+      !el.closest('[data-harness-trap]') && hasBothTeams(el)
+    );
+    for (const el of pool) {
+      if (!pool.some(other => other !== el && el.contains(other))) {
+        titleEls.push(el);
+      }
+    }
+  }
+
+  const KICKOFF_HINT = /(?:včera|dnes|zajtra|pozajtra|\d{1,2}\.\s*\d{1,2}\.|\b\d{1,2}:\d{2}\b|\blive\b)/i;
+  const TIME_HINT = /\b\d{1,2}:\d{2}\b/;
+  const LIST_ITEM_SEL = 'li,[role="option"],[role="listitem"],[class*="SuggestionItem"]';
+  const ROW_SEL = 'a[href],button,[role="option"],[role="listitem"],[role="button"],[role="link"],li,[class*="SuggestionItem"]';
+  const canClimbTo = (parent, scope) => {
+    if (!parent || parent === document.body || parent === document.documentElement) return false;
+    if (scope && !scope.contains(parent)) return false;
+    if (isPageShell(parent)) return false;
+    if (searchInput && parent.contains(searchInput)) return false;
+    if (containsSectionHeader(parent)) return false;
+    if (titleEls.filter(t => parent.contains(t)).length > 1) return false;
+    const matchLinks = [...parent.querySelectorAll('a[href*="/kurzy/zapas/"],a[href*="/live/zapas/"]')].filter(visible);
+    if (matchLinks.length > 1) return false;
+    const visKids = [...parent.children].filter(visible);
+    if (visKids.filter(c => TIME_HINT.test(norm(c.innerText))).length > 1) return false;
+    if (visKids.filter(c => c.matches(LIST_ITEM_SEL)).length > 1) return false;
+    return true;
+  };
+
+  const rows = [];
+  const seenRows = new Set();
+  for (const titleEl of titleEls) {
+    const scope = scopes.find(s => s.contains(titleEl));
+    let row = titleEl;
+    const semAncestor = titleEl.closest(ROW_SEL);
+    const validSem = semAncestor && semAncestor !== titleEl && canClimbTo(semAncestor, scope) ? semAncestor : null;
+    while (canClimbTo(row.parentElement, scope)) {
+      const parent = row.parentElement;
+      const curHasMeta = KICKOFF_HINT.test(norm(row.innerText));
+      const parHasMeta = KICKOFF_HINT.test(norm(parent.innerText));
+      const curIsSemantic = row.matches(ROW_SEL);
+      if (curHasMeta) {
+        if (curIsSemantic) break;
+        if (validSem && validSem.contains(parent)) {
+          row = parent;
+          continue;
+        }
+        if (!parent.matches(ROW_SEL)) break;
+      } else if (curIsSemantic && !parHasMeta && !parent.matches('a[href],[class*="SuggestionItem"]')) {
+        break;
+      }
+      row = parent;
+    }
+    if (seenRows.has(row)) continue;
+    seenRows.add(row);
+    rows.push({row, titleEl});
+  }
+
+  const finalRows = rows.filter(item =>
+    !rows.some(other => other !== item && item.row.contains(other.row))
+  );
+
+  const resolveClickTarget = (row, titleEl) => {
+    const pick = el => {
+      if (!el || !visible(el) || unsafeClick(el)) return null;
+      if (getComputedStyle(el).pointerEvents === 'none') return null;
+      return el;
+    };
+    const titleLink = titleEl.closest('a[href]');
+    if (titleLink && row.contains(titleLink) && pick(titleLink)) return titleLink;
+    if (row.matches('a[href]') && pick(row)) return row;
+    const matchLinks = [...row.querySelectorAll('a[href*="/kurzy/zapas/"]')].filter(pick);
+    if (matchLinks.length === 1) return matchLinks[0];
+    const titleInteractive = titleEl.closest('[role="link"],[role="button"],button[type="button"]');
+    if (titleInteractive && row.contains(titleInteractive) && pick(titleInteractive)) return titleInteractive;
+    if (row.matches('[role="link"],[role="button"],button[type="button"]') && pick(row)) return row;
+    if (pick(titleEl)) return titleEl;
+    return pick(row);
+  };
+
+  const candidates = [];
+  const targets = [];
+  for (const {row, titleEl} of finalRows) {
+    const target = resolveClickTarget(row, titleEl);
+    if (!target) continue;
+    let href = null;
+    if (target.matches('a[href]')) {
+      href = target.getAttribute('href');
+    } else {
+      const links = [...row.querySelectorAll('a[href]')].filter(visible);
+      if (links.length === 1) href = links[0].getAttribute('href');
+    }
+    let rawLines = (row.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+    if (rawLines.length === 1 && titleEl !== row) {
+      const t = norm(titleEl.innerText);
+      const r = norm(rawLines[0]);
+      if (t && r.length > t.length && r.startsWith(t)) {
+        rawLines = [t, r.slice(t.length).trim()];
+      }
+    }
+    candidates.push({lines: rawLines, href});
+    targets.push(target);
+  }
+  return {candidates, targets};
+}"""
+
+
+def _norm_text(text):
+    return re.sub(r'\s+', ' ', unicodedata.normalize('NFC', text).replace('\u00a0', ' ')).strip()
+
+
+def _norm_event_title(text):
+    return re.sub(r'\s+[-–—−]\s+', ' - ', _norm_text(text))
+
+
+def _parse_tipsport_kickoff(subtitle, now_dt):
+    """Parse Slovak Tipsport search subtitle kickoff date + HH:MM in Europe/Bratislava.
+
+    Returns (date, hour, minute) on an unambiguous prematch kickoff, or None if
+    missing, live, malformed, or containing multiple kickoffs.
+    """
+    text = _norm_text(subtitle)
+    if not text or _TIPSPORT_LIVE_RE.search(text):
+        return None
+    match = _TIPSPORT_KICKOFF_RE.match(text)
+    if not match:
+        return None
+    rest = text[match.end():]
+    if _TIPSPORT_EXTRA_KICKOFF_RE.search(rest):
+        return None
+    hour, minute = int(match.group('hour')), int(match.group('minute'))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    today = now_dt.date()
+    rel = match.group('rel')
+    if rel:
+        return today + timedelta(days=_TIPSPORT_REL_DAYS[rel.lower()]), hour, minute
+    day, month = int(match.group('day')), int(match.group('month'))
+    year_str = match.group('year')
+    if year_str is not None:
+        year = int(year_str) + 2000 if len(year_str) == 2 else int(year_str)
+        try:
+            return date(year, month, day), hour, minute
+        except ValueError:
+            return None
+    for year in (today.year, today.year + 1):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue
+        if candidate >= today:
+            return candidate, hour, minute
+    return None
+
+
+def _extract_tipsport_title_and_subtitle(lines, expected_title):
+    """Match exact event title against row lines and return (matched, subtitle)."""
+    clean = [t for t in (_norm_text(x) for x in lines) if t]
+    while clean and not _HAS_ALNUM_RE.search(clean[0]):
+        clean.pop(0)
+    if not clean:
+        return False, ''
+    for k in range(1, len(clean) + 1):
+        prefix = _norm_event_title(' '.join(clean[:k]))
+        if prefix == expected_title:
+            return True, ' '.join(clean[k:])
+        if len(prefix) >= len(expected_title):
+            break
+    first = _norm_event_title(clean[0])
+    if first.startswith(expected_title) and len(first) > len(expected_title):
+        tail = first[len(expected_title):]
+        if tail[0].isspace():
+            rest = ' '.join([tail.strip(), *clean[1:]]).strip()
+            if rest and _TIPSPORT_KICKOFF_RE.match(rest):
+                return True, rest
+    return False, ''
+
+
+def _tipsport_href_state(href, leg):
+    """Classify an anchor href on a Tipsport search row: 'match', 'none', or 'mismatch'."""
+    if not href or not isinstance(href, str):
+        return 'none'
+    raw = href.strip()
+    if not raw or raw == '#' or raw.lower().startswith('javascript:'):
+        return 'none'
+    resolved = urljoin('https://www.tipsport.sk/', raw)
+    fid = str(leg.get('fixture') or '')
+    event_url = (leg.get('deep_link') or {}).get('event_url') or ''
+    if not fid or not event_url:
+        return 'mismatch'
+    if resolved in (event_url, event_url + '/co-sa-tipuje'):
+        return 'match'
+    if re.fullmatch(
+        r'https://www\.tipsport\.sk/kurzy/zapas/[a-z0-9-]+/' + re.escape(fid) + r'(?:/co-sa-tipuje)?',
+        resolved,
+    ):
+        return 'match'
+    return 'mismatch'
+
+
+def _select_tipsport_candidate(candidates, leg, *, now=None):
+    """Return the unique verified candidate index for a Tipsport search modal, or None."""
+    teams = _split_teams(leg.get('event_name') or '')
+    if len(teams) != 2 or not all(t.strip() for t in teams):
+        return None
+    expected_title = _norm_event_title(leg['event_name'])
+    native_start = leg.get('native_start')
+    expected_dt = (
+        datetime.fromtimestamp(native_start, TIPSPORT_TZ)
+        if _num(native_start) and native_start > 0 else None
+    )
+    now_ts = _tipsport_clock() if now is None else now
+    now_dt = datetime.fromtimestamp(now_ts, TIPSPORT_TZ)
+    expected_youth = {
+        m.group(0).upper()
+        for field in (leg.get('event_name') or '', leg.get('native_competition') or '')
+        for m in _YOUTH_TAG_RE.finditer(field)
+    }
+
+    matched = []
+    ambiguous_same_team = False
+
+    for idx, cand in enumerate(candidates):
+        ok_title, subtitle = _extract_tipsport_title_and_subtitle(cand.get('lines') or (), expected_title)
+        if not ok_title:
+            continue
+        href_state = _tipsport_href_state(cand.get('href'), leg)
+        if href_state == 'mismatch':
+            continue
+        subtitle_norm = _norm_text(subtitle)
+        if subtitle_norm:
+            if _TIPSPORT_LIVE_RE.search(subtitle_norm):
+                continue
+            parsed = _parse_tipsport_kickoff(subtitle_norm, now_dt)
+            if parsed is None or expected_dt is None:
+                ambiguous_same_team = True
+                continue
+            sub_youth = {m.group(0).upper() for m in _YOUTH_TAG_RE.finditer(subtitle_norm)}
+            if sub_youth - expected_youth:
+                continue
+            resolved_date, hour, minute = parsed
+            if (resolved_date, hour, minute) != (expected_dt.date(), expected_dt.hour, expected_dt.minute):
+                continue
+            matched.append(idx)
+        else:
+            if href_state == 'match':
+                matched.append(idx)
+            else:
+                ambiguous_same_team = True
+
+    if ambiguous_same_team or len(matched) != 1:
+        return None
+    return matched[0]
+
+
+def _poll_tipsport_suggestion(page, search, leg, denied, timeout_ms):
+    """Poll Tipsport's search modal for a single unambiguously verified clickable target."""
+    home, away = _split_teams(leg['event_name'])
+    end = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+    while True:
+        require(not denied and time.time() < leg['until'])
+        search_el = None
+        handle = None
+        try:
+            try:
+                if search.count():
+                    search_el = search.first.element_handle(timeout=1000)
+            except BrowserTimeout:
+                search_el = None
+            if search_el is not None:
+                handle = page.evaluate_handle(
+                    _TIPSPORT_SEARCH_JS,
+                    [search_el, {'home': home, 'away': away}],
+                )
+                candidates = handle.evaluate('res => res.candidates')
+                idx = _select_tipsport_candidate(candidates, leg)
+                if idx is not None:
+                    target_handle = handle.evaluate_handle('(res, i) => res.targets[i]', idx)
+                    target = target_handle.as_element()
+                    if target is not None:
+                        return target
+                    target_handle.dispose()
+        finally:
+            if handle is not None:
+                handle.dispose()
+            if search_el is not None:
+                search_el.dispose()
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return None
+        page.wait_for_timeout(min(150, max(10, int(rem * 1000))))
 
 
 def _check_proxy_failure():
@@ -761,42 +1180,28 @@ def open_guest(page, leg, denied, result):
         decline_optional_text('NEMÁM ZÁUJEM')
         navigate(page.get_by_text('Hľadať', exact=True))
         search = page.get_by_placeholder('Hľadať v ponuke', exact=True)
+        search.wait_for()
         ready()
         search.fill(home)
-        # Line-bounded exact event text only: a prefix-extended suggestion
-        # (U21/II/(ženy)) must never match, even when the home team name is
-        # highlighted inside it. Supported modes keep working: exact event
-        # text beats the unique highlighted home text across line breaks.
-        label = r'\s+'.join(map(re.escape, leg['event_name'].split()))
-        choices = page.locator('[class*=SearchSuggestions-styled__SuggestionItem]').filter(
-            has_text=re.compile(r'(?:^|\n)[ \t]*' + label + r'[ \t]*(?:$|\n)'))
-        exact = choices.get_by_text(leg['event_name'], exact=True)
-        home_choice = choices.get_by_text(home, exact=True)
-        def click_unique(control):
-            require(control.count() == 1)
-            ready()
-            control.first.click()
-        # Waits only decide the target; every click happens once, outside
-        # any BrowserTimeout handler, so a click timeout can never fall
-        # through to another suggestion (no fallback after a click).
-        # Budgets shrink with the leg deadline instead of fixed 10s+4s.
-        def remaining_ms():
+
+        def remaining_ms(cap=10000):
             require(not denied and time.time() < leg['until'])
-            return max(500, min(10000, (leg['until'] - time.time()) * 1000))
+            return max(500, min(cap, int((leg['until'] - time.time()) * 1000)))
+
+        # Wait only decides the single unambiguously verified target; click happens
+        # once outside any fallback/timeout handler (no fallback after a click).
+        pass1_ms = max(500, min(6000, int(remaining_ms(12000) * 0.45)))
+        chosen = _poll_tipsport_suggestion(page, search, leg, denied, pass1_ms)
+        if chosen is None:
+            ready()
+            search.fill(f'{home} - {away}')
+            chosen = _poll_tipsport_suggestion(page, search, leg, denied, remaining_ms(10000))
+        require(chosen is not None)
         try:
-            exact.first.wait_for(timeout=int(remaining_ms()))
-            chosen = exact
-        except BrowserTimeout:
-            try:
-                require(not denied and time.time() < leg['until'])
-                home_choice.first.wait_for(timeout=max(500, min(4000, int(remaining_ms()))))
-                chosen = home_choice
-            except BrowserTimeout:
-                ready()
-                search.fill(leg['event_name'])
-                exact.first.wait_for(timeout=int(remaining_ms()))
-                chosen = exact
-        click_unique(chosen)
+            ready()
+            chosen.click()
+        finally:
+            chosen.dispose()
         page.wait_for_url(url + '/co-sa-tipuje')
         require(not denied and time.time() < leg['until'])
         result['event'] = True

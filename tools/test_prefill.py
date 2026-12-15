@@ -1,10 +1,16 @@
+import sys
 import time
 import unittest
 from copy import deepcopy
+from datetime import date, datetime, timezone
 from http.client import HTTPMessage
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prefill import Handler, checked_pick, select_once, guest_target
 
 
@@ -805,6 +811,208 @@ class PrefillTest(unittest.TestCase):
             deep_link=dict(event_url=f_url)))
         self.assertIs(res.get('event'), True, res)
         self.assertEqual(f_page.wait_for_function.call_args.kwargs['arg'], ['Alpha', 'Beta'])
+
+    def _tipsport_leg(self, start_dt, *, event_name='Liaoning Flying Leopards - Beijing Ducks',
+                      competition='CBA', fixture='8424987'):
+        return dict(
+            bookmaker='TipsportSK', source='prematch-cdp', fixture=fixture,
+            market_id='111', selection_id='222', event_name=event_name,
+            native_start=start_dt.timestamp(), native_competition=competition,
+            deep_link=dict(
+                event_url=f'https://www.tipsport.sk/kurzy/zapas/basketbal-liaoning-beijing/{fixture}',
+            ),
+        )
+
+    def test_tipsport_kickoff_parser_relative_explicit_and_invalid(self):
+        from prefill import TIPSPORT_TZ, _parse_tipsport_kickoff
+        now_dt = datetime(2026, 12, 15, 14, 0, tzinfo=TIPSPORT_TZ)
+        cases = [
+            ('Dnes | 12:35 | Čínska liga', (date(2026, 12, 15), 12, 35)),
+            ('Zajtra | 12:35 | Čínska liga', (date(2026, 12, 16), 12, 35)),
+            ('Pozajtra | 09:05 | Čínska liga', (date(2026, 12, 17), 9, 5)),
+            ('zajtra | 12:35 | Čínska liga', (date(2026, 12, 16), 12, 35)),
+            ('18. 12. | 12:35 | Čínska liga', (date(2026, 12, 18), 12, 35)),
+            ('18.12. | 12:35 | 1. slovenská liga', (date(2026, 12, 18), 12, 35)),
+            ('18. 12. 2026 | 12:35 | CBA 2026/27', (date(2026, 12, 18), 12, 35)),
+            ('18.12.26 | 12:35 | Čínska liga', (date(2026, 12, 18), 12, 35)),
+            ('Pi 18. 12. | 12:35 | Čínska liga', (date(2026, 12, 18), 12, 35)),
+            ('Zajtra 12:35 · Čínska liga', (date(2026, 12, 16), 12, 35)),
+            ('05. 01. | 9:05 | Čínska liga', (date(2027, 1, 5), 9, 5)),
+            ('18. 12. | 12:35 | Liga (Liverpool)', (date(2026, 12, 18), 12, 35)),
+        ]
+        for subtitle, expected in cases:
+            with self.subTest(subtitle=subtitle):
+                self.assertEqual(_parse_tipsport_kickoff(subtitle, now_dt), expected)
+
+        invalid = [
+            '',
+            'Čínska liga',
+            'Zajtra | Čínska liga',
+            '12:35 | Čínska liga',
+            'LIVE | 12:35 | Čínska liga',
+            'Práve sa hrá | Čínska liga',
+            'Zajtra | 25:00 | Čínska liga',
+            'Zajtra | 12:60 | Čínska liga',
+            '31. 02. | 12:35 | Čínska liga',
+            '18. 12. 202 | 12:35 | Čínska liga',
+            'Zajtra | 12:35 | Čínska liga | 15:00',
+            'Dnes | 12:35 | Zajtra | 12:35',
+            'U21 | Zajtra | 12:35 | Čínska liga',
+        ]
+        for subtitle in invalid:
+            with self.subTest(invalid=subtitle):
+                self.assertIsNone(_parse_tipsport_kickoff(subtitle, now_dt))
+
+    def test_tipsport_midnight_and_timezone_boundaries_bratislava(self):
+        from prefill import TIPSPORT_TZ, _select_tipsport_candidate
+        # Case 1 (CET UTC+1): 2026-12-15 23:30 UTC == 2026-12-16 00:30 CET.
+        # Match on 2026-12-16 12:35 CET (11:35 UTC) is "Dnes" in Bratislava, NOT "Zajtra".
+        now_utc = datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc).timestamp()
+        start_cet = datetime(2026, 12, 16, 12, 35, tzinfo=TIPSPORT_TZ)
+        leg = self._tipsport_leg(start_cet, competition='CBA')
+        row_dnes = {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Dnes | 12:35 | Čínska liga'], 'href': None}
+        row_zajtra = {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': None}
+        self.assertEqual(_select_tipsport_candidate([row_dnes], leg, now=now_utc), 0)
+        self.assertIsNone(_select_tipsport_candidate([row_zajtra], leg, now=now_utc))
+
+        # Case 2 (Pre-midnight CET): 2026-12-15 22:55 UTC == 2026-12-15 23:55 CET.
+        # Match on 2026-12-16 00:15 CET (2026-12-15 23:15 UTC, same UTC day!) is "Zajtra | 00:15".
+        now_pre = datetime(2026, 12, 15, 22, 55, tzinfo=timezone.utc).timestamp()
+        start_after_midnight = datetime(2026, 12, 16, 0, 15, tzinfo=TIPSPORT_TZ)
+        leg_mid = self._tipsport_leg(start_after_midnight, competition='CBA')
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 00:15 | Čínska liga'], 'href': None}],
+                leg_mid, now=now_pre,
+            ),
+            0,
+        )
+        self.assertIsNone(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Dnes | 00:15 | Čínska liga'], 'href': None}],
+                leg_mid, now=now_pre,
+            ),
+        )
+
+        # Case 3 (Summer CEST UTC+2): 2026-07-15 22:30 UTC == 2026-07-16 00:30 CEST.
+        now_cest = datetime(2026, 7, 15, 22, 30, tzinfo=timezone.utc).timestamp()
+        start_cest = datetime(2026, 7, 16, 12, 35, tzinfo=TIPSPORT_TZ)
+        leg_cest = self._tipsport_leg(start_cest, competition='CBA')
+        self.assertEqual(_select_tipsport_candidate([row_dnes], leg_cest, now=now_cest), 0)
+        self.assertIsNone(_select_tipsport_candidate([row_zajtra], leg_cest, now=now_cest))
+
+        # Case 4 (Year rollover in Bratislava): 2026-12-31 23:30 CET -> Zajtra is 2027-01-01, explicit 02. 01. is 2027-01-02.
+        now_nye = datetime(2026, 12, 31, 23, 30, tzinfo=TIPSPORT_TZ).timestamp()
+        leg_nyd = self._tipsport_leg(datetime(2027, 1, 1, 12, 35, tzinfo=TIPSPORT_TZ))
+        leg_jan2 = self._tipsport_leg(datetime(2027, 1, 2, 12, 35, tzinfo=TIPSPORT_TZ))
+        self.assertEqual(_select_tipsport_candidate([row_zajtra], leg_nyd, now=now_nye), 0)
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', '02. 01. | 12:35 | Čínska liga'], 'href': None}],
+                leg_jan2, now=now_nye,
+            ),
+            0,
+        )
+
+    def test_tipsport_candidate_selection_positive_and_safety_rejections(self):
+        from prefill import TIPSPORT_TZ, _select_tipsport_candidate
+        now_ts = datetime(2026, 12, 15, 10, 0, tzinfo=TIPSPORT_TZ).timestamp()
+        start_dt = datetime(2026, 12, 16, 12, 35, tzinfo=TIPSPORT_TZ)
+        leg = self._tipsport_leg(start_dt, competition='CBA')
+        good_href = '/kurzy/zapas/basketbal-liaoning-beijing/8424987/co-sa-tipuje'
+
+        # Positive: localized league, en-dash vs hyphen, inline layout, playoff series disambiguation, legacy href-only.
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}],
+                leg, now=now_ts,
+            ),
+            0,
+        )
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards \u2013 Beijing Ducks', '16. 12. | 12:35 | Čínska liga'], 'href': None}],
+                leg, now=now_ts,
+            ),
+            0,
+        )
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['🏀', 'Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': None}],
+                leg, now=now_ts,
+            ),
+            0,
+        )
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards - Beijing Ducks Zajtra | 12:35 | Čínska liga'], 'href': None}],
+                leg, now=now_ts,
+            ),
+            0,
+        )
+        # Playoff series: Dnes 12:35 + Zajtra 12:35 -> unambiguously picks Zajtra (index 1).
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [
+                    {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Dnes | 12:35 | Čínska liga'], 'href': None},
+                    {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': None},
+                ],
+                leg, now=now_ts,
+            ),
+            1,
+        )
+        # Legacy href-bound row with no subtitle.
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Liaoning Flying Leopards - Beijing Ducks'], 'href': good_href}],
+                leg, now=now_ts,
+            ),
+            0,
+        )
+        # Hyphenated team names & prefix-overlapping team names.
+        leg_hy = self._tipsport_leg(start_dt, event_name='Saint-Étienne \u2013 Paris-SG', competition='Ligue 1')
+        self.assertEqual(
+            _select_tipsport_candidate(
+                [{'lines': ['Saint-Étienne - Paris-SG', 'Zajtra | 12:35 | Francúzska liga'], 'href': None}],
+                leg_hy, now=now_ts,
+            ),
+            0,
+        )
+
+        # Negative safety checks: every unsafe candidate MUST return None.
+        unsafe_cases = [
+            ('wrong_date_dnes', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Dnes | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('wrong_date_pozajtra', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Pozajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('wrong_date_explicit', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', '17. 12. | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('wrong_minute', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:30 | Čínska liga'], 'href': good_href}]),
+            ('wrong_hour', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 13:35 | Čínska liga'], 'href': good_href}]),
+            ('u21_team', [{'lines': ['Liaoning Flying Leopards U21 - Beijing Ducks U21', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('u19_team', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks U19', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('women_z_dot', [{'lines': ['Liaoning Flying Leopards ž. - Beijing Ducks ž.', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('women_W', [{'lines': ['Liaoning Flying Leopards W - Beijing Ducks W', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('reserve_B', [{'lines': ['Liaoning Flying Leopards B - Beijing Ducks B', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('reserve_word', [{'lines': ['Liaoning Flying Leopards Reserves - Beijing Ducks Reserves', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('u21_in_league', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga U21'], 'href': None}]),
+            ('swapped_teams', [{'lines': ['Beijing Ducks - Liaoning Flying Leopards', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('partial_home', [{'lines': ['Liaoning - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('partial_away', [{'lines': ['Liaoning Flying Leopards - Beijing', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href}]),
+            ('wrong_fixture_href', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': '/kurzy/zapas/basketbal-liaoning-beijing/9999999/co-sa-tipuje'}]),
+            ('live_href', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': '/live/zapas/basketbal-liaoning-beijing/8424987'}]),
+            ('live_subtitle', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'LIVE | 12:35 | Čínska liga'], 'href': None}]),
+            ('no_subtitle_no_href', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks'], 'href': None}]),
+            ('missing_time_subtitle', [{'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | Čínska liga'], 'href': good_href}]),
+            ('ambiguous_duplicate', [
+                {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href},
+                {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': good_href},
+            ]),
+            ('ambiguous_unverified_sibling', [
+                {'lines': ['Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga'], 'href': None},
+                {'lines': ['Liaoning Flying Leopards - Beijing Ducks'], 'href': None},
+            ]),
+        ]
+        for name, cands in unsafe_cases:
+            with self.subTest(unsafe=name):
+                self.assertIsNone(_select_tipsport_candidate(cands, leg, now=now_ts))
 
 
 if __name__ == '__main__':

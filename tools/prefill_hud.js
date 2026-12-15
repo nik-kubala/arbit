@@ -42,7 +42,7 @@
     const r = leg.routes.includes(route) ? probe(leg) : {state:'unknown'};
     const mismatch = r.state !== 'match' || r.price !== leg.price;
     if (calc) {
-      if (['match','page'].includes(r.state) && observed !== r.price) {
+      if (['match','page'].includes(r.state) && observed !== r.price && !calc.snapshot().fixed[local]) {
         calc.update(local, r.price);
         observed = r.price;
       }

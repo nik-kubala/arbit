@@ -16,6 +16,7 @@ in bounded blocks; heads are size/line/count bounded. Nothing is logged.
 """
 
 import base64
+import errno
 import ipaddress
 import re
 import selectors
@@ -36,6 +37,9 @@ _MAX_INTERIM = 5
 _CONNECT_TIMEOUT = 7
 _CLIENT_TIMEOUT = 30
 _HTTP_TIMEOUT = 60
+_HALF_CLOSE_TIMEOUT = 10
+_TUNNEL_STALL_TIMEOUT = 30
+_TUNNEL_IDLE_TIMEOUT = 300
 _TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -67,11 +71,20 @@ def _remaining_timeout(deadline, default=None):
 
 def _send(sock, data, role, deadline=None):
     try:
-        if deadline is not None:
+        if deadline is None:
+            sock.sendall(data)
+            return
+        view = memoryview(data)
+        sent = 0
+        total = len(view)
+        while sent < total:
             sock.settimeout(_remaining_timeout(deadline))
-        sock.sendall(data)
+            n = sock.send(view[sent:])
+            if not n:
+                raise OSError("short send")
+            sent += n
     except Exception:
-        raise (_UpstreamError if role == "upstream" else _ClientError)("send failed")
+        raise (_UpstreamError if role == "upstream" else _ClientError)("send failed") from None
 
 
 def _raw_shutdown(sock, how):
@@ -115,7 +128,7 @@ class _Reader:
         except (_ClientError, _UpstreamError):
             raise
         except Exception:
-            self.fail("recv failed")
+            raise (_UpstreamError if self.role == "upstream" else _ClientError)("recv failed") from None
 
     def read_some(self, n):
         """Up to n bytes; b'' only on clean EOF."""
@@ -211,7 +224,10 @@ def _parse_framing(headers, reader):
                 t = t.strip()
                 if not _DIGITS_RE.match(t):
                     reader.fail("bad CL")
-                nums.append(int(t))
+                t_norm = t.lstrip("0") or "0"
+                if len(t_norm) > 19:
+                    reader.fail("bad CL")
+                nums.append(int(t_norm))
         if len(set(nums)) != 1 or nums[0] > 2**63 - 1:
             reader.fail("conflicting CL")
         return "length", nums[0]
@@ -270,7 +286,7 @@ def _send_head(sock, first, pairs, role, deadline=None):
 def _parse_status(first, reader):
     parts = first.split(" ", 2)
     if len(parts) < 2 or parts[0] not in ("HTTP/1.0", "HTTP/1.1") \
-            or not re.match(r"^[0-9]{3}$", parts[1]):
+            or not re.match(r"^[1-5][0-9]{2}$", parts[1]):
         reader.fail("bad status line")
     reason = parts[2] if len(parts) == 3 else ""
     if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in reason):
@@ -314,6 +330,7 @@ class _Relay:
         if (username is None) != (password is None):
             raise ValueError("username and password must both be set or both be None")
         self._auth = None
+        self._auth_b64 = None
         if username is not None:
             if not isinstance(username, str) or not isinstance(password, str) \
                     or ":" in username \
@@ -324,7 +341,8 @@ class _Relay:
                 raw = ("%s:%s" % (username, password)).encode("utf-8")
             except UnicodeEncodeError:
                 raise ValueError("bad credentials") from None
-            self._auth = "Basic " + base64.b64encode(raw).decode("ascii")
+            self._auth_b64 = base64.b64encode(raw).decode("ascii")
+            self._auth = "Basic " + self._auth_b64
         self._scheme = scheme
         self._host = host
         self._up_port = port
@@ -372,9 +390,10 @@ class _Relay:
 
     def close(self):
         with self._close_lock:
-            if self._closed:
-                return
-            self._closed = True
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
         self._stop.set()
         if self._listener is not None:
             try:
@@ -397,9 +416,12 @@ class _Relay:
         # owners perform their own close() in finally.
         for s in socks:
             _raw_shutdown(s, socket.SHUT_RDWR)
+        join_deadline = time.monotonic() + 3.0
         for t in threads:
             if t is not current:
-                t.join(timeout=3)
+                rem = join_deadline - time.monotonic()
+                if rem > 0:
+                    t.join(timeout=rem)
         with self._lock:
             leftover = list(self._sockets)
         if leftover:
@@ -418,6 +440,14 @@ class _Relay:
         with self._lock:
             self._sockets.discard(sock)
 
+    _TRANSIENT_ACCEPT = frozenset({
+        errno.ECONNABORTED, errno.ECONNRESET, errno.EINTR,
+        errno.EAGAIN, errno.EWOULDBLOCK,
+    })
+    _PRESSURE_ACCEPT = frozenset({
+        errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM,
+    })
+
     # -- accept / dispatch -------------------------------------------------
     def _serve(self):
         while not self._stop.is_set():
@@ -425,7 +455,14 @@ class _Relay:
                 client, addr = self._listener.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                if self._stop.is_set():
+                    break
+                if exc.errno in self._TRANSIENT_ACCEPT:
+                    continue
+                if exc.errno in self._PRESSURE_ACCEPT:
+                    self._stop.wait(0.05)
+                    continue
                 break
             if addr[0] != "127.0.0.1":
                 client.close()
@@ -442,7 +479,13 @@ class _Relay:
             if not spawn:
                 client.close()
                 continue
-            t.start()
+            try:
+                t.start()
+            except Exception:
+                with self._lock:
+                    self._sockets.discard(client)
+                    self._threads.discard(t)
+                _force_close(client)
 
     def _handle_entry(self, client):
         try:
@@ -480,10 +523,10 @@ class _Relay:
                 self._handle_http(conn, method, target, headers)
         except _UpstreamError:
             self.failed.set()
-            if not conn.final_sent and not conn.tunnel_started:
+            if not conn.final_sent and not conn.tunnel_started and not self._stop.is_set():
                 self._send_simple(client, 502, "Bad Gateway")
         except _ClientError:
-            if not conn.final_sent and not conn.tunnel_started:
+            if not conn.final_sent and not conn.tunnel_started and not self._stop.is_set():
                 self._send_simple(client, 400, "Bad Request")
         except Exception:
             if conn.upstream_started and not conn.tunnel_started:
@@ -504,27 +547,90 @@ class _Relay:
             pass
 
     # -- upstream ----------------------------------------------------------
-    def _open_upstream(self, deadline=None):
-        """Return the live upstream socket (the SSLSocket itself when TLS)."""
+    def _wait_ready(self, sock, event, deadline):
+        """Wait for socket readiness or relay shutdown within deadline."""
+        if self._stop.is_set():
+            raise _UpstreamError("relay closed")
+        rem = _remaining_timeout(deadline)
         try:
-            tcp_timeout = _CONNECT_TIMEOUT if deadline is None else min(
-                _CONNECT_TIMEOUT, _remaining_timeout(deadline))
-            raw = socket.create_connection((self._host, self._up_port), timeout=tcp_timeout)
+            with selectors.DefaultSelector() as sel:
+                sel.register(sock, event)
+                sel.register(self._wake_r, selectors.EVENT_READ)
+                ready = sel.select(rem)
+        except (OSError, ValueError):
+            raise _UpstreamError("relay closed") from None
+        if self._stop.is_set():
+            raise _UpstreamError("relay closed")
+        if not any(k.fileobj is sock for k, _ in ready):
+            raise TimeoutError("deadline exceeded")
+
+    def _connect_tcp(self, connect_deadline):
+        if self._stop.is_set():
+            raise _UpstreamError("relay closed")
+        try:
+            infos = socket.getaddrinfo(
+                self._host, self._up_port, 0, socket.SOCK_STREAM)
         except Exception:
             raise _UpstreamError("upstream connect failed") from None
+        if not infos:
+            raise _UpstreamError("upstream connect failed")
+        for af, socktype, proto, _, sa in infos:
+            if self._stop.is_set():
+                raise _UpstreamError("relay closed")
+            raw = None
+            try:
+                raw = socket.socket(af, socktype, proto)
+                self._register(raw)
+                raw.setblocking(False)
+                err = raw.connect_ex(sa)
+                if err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                    self._wait_ready(raw, selectors.EVENT_WRITE, connect_deadline)
+                    err = raw.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err == 0:
+                    raw.getpeername()
+                    raw.setblocking(True)
+                    return raw
+            except _UpstreamError:
+                if raw is not None:
+                    self._close_upstream(raw)
+                raise
+            except TimeoutError:
+                if raw is not None:
+                    self._close_upstream(raw)
+                raise _UpstreamError("upstream connect failed") from None
+            except Exception:
+                pass
+            if raw is not None:
+                self._close_upstream(raw)
+        raise _UpstreamError("upstream connect failed")
+
+    def _tls_handshake(self, sock, connect_deadline):
+        sock.setblocking(False)
+        while True:
+            if self._stop.is_set():
+                raise _UpstreamError("relay closed")
+            try:
+                sock.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self._wait_ready(sock, selectors.EVENT_READ, connect_deadline)
+            except ssl.SSLWantWriteError:
+                self._wait_ready(sock, selectors.EVENT_WRITE, connect_deadline)
+        sock.setblocking(True)
+
+    def _open_upstream(self, deadline=None):
+        """Return the live upstream socket (the SSLSocket itself when TLS)."""
+        connect_deadline = time.monotonic() + _CONNECT_TIMEOUT
+        if deadline is not None:
+            connect_deadline = min(connect_deadline, deadline)
+        raw = self._connect_tcp(connect_deadline)
         sock = None
         try:
-            try:
-                self._register(raw)
-            except _UpstreamError:
-                _force_close(raw)
-                raise
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            raw.settimeout(_remaining_timeout(deadline, _HTTP_TIMEOUT))
             if self._tls is not None:
                 # do_handshake_on_connect=False: swap raw->sock in the
-                # registry BEFORE any blocking handshake, so close() can
-                # shutdown() the live FD mid-handshake.
+                # registry BEFORE any handshake wait, so close() can
+                # interrupt via wake pipe or raw FD shutdown safely.
                 sock = self._tls.wrap_socket(
                     raw, server_hostname=self._host, do_handshake_on_connect=False)
                 with self._lock:
@@ -533,11 +639,16 @@ class _Relay:
                         _force_close(sock)
                         raise _UpstreamError("relay closed")
                     self._sockets.add(sock)
+                self._tls_handshake(sock, connect_deadline)
                 sock.settimeout(_remaining_timeout(deadline, _HTTP_TIMEOUT))
-                sock.do_handshake()
                 return sock
+            raw.settimeout(_remaining_timeout(deadline, _HTTP_TIMEOUT))
             return raw
         except _UpstreamError:
+            if sock is not None:
+                self._close_upstream(sock)
+            elif raw is not None:
+                self._close_upstream(raw)
             raise
         except Exception:
             self._close_upstream(sock if sock is not None else raw)
@@ -554,6 +665,17 @@ class _Relay:
 
     def _auth_pair(self):
         return [("Proxy-Authorization", self._auth)] if self._auth else []
+
+    def _contains_auth(self, reason, pairs):
+        if not self._auth:
+            return False
+        needles = (self._auth, self._auth_b64) if (
+            self._auth_b64 and len(self._auth_b64) >= 8) else (self._auth,)
+        for text in (reason, *(v for _, v in pairs)):
+            for needle in needles:
+                if needle in text:
+                    return True
+        return False
 
     # -- plain HTTP --------------------------------------------------------
     def _handle_http(self, conn, method, target, headers):
@@ -616,14 +738,21 @@ class _Relay:
         while True:
             first, headers = _read_head(ureader)
             version, code, reason = _parse_status(first, ureader)
-            if code == 407 or code == 101:
+            if code in (101, 407, 502, 503, 504):
                 raise _UpstreamError("upstream rejected")
             if 100 <= code < 200:
                 interim += 1
                 if interim > _MAX_INTERIM:
                     raise _UpstreamError("too many interim responses")
+                fwd = _forward_pairs(headers)
+                if self._contains_auth(reason, fwd):
+                    raise _UpstreamError("upstream credential reflection")
+                if code == 100:
+                    # Expect is stripped and satisfied locally; never forward
+                    # unsolicited upstream 100 headers before the final status.
+                    continue
                 _send_head(conn.client, _status_line(version, code, reason),
-                           _forward_pairs(headers), "client",
+                           fwd, "client",
                            deadline=time.monotonic() + _CLIENT_TIMEOUT)
                 continue
             break
@@ -641,6 +770,8 @@ class _Relay:
                 mode = "close"
 
         pairs = _forward_pairs(headers)
+        if self._contains_auth(reason, pairs):
+            raise _UpstreamError("upstream credential reflection")
         if mode == "chunked":
             pairs.append(("Transfer-Encoding", "chunked"))
         elif mode == "length":
@@ -687,7 +818,8 @@ class _Relay:
                     or not re.match(r"^[A-Za-z0-9._\-]+$", host) \
                     or not _DIGITS_RE.match(port_s):
                 raise _ClientError("bad authority")
-        if not 1 <= int(port_s) <= 65535:
+        port_norm = port_s.lstrip("0") or "0"
+        if len(port_norm) > 5 or not 1 <= int(port_norm) <= 65535:
             raise _ClientError("bad authority")
         if _parse_framing(headers, conn.reader) != ("none", 0) \
                 or _values(headers, "expect"):
@@ -729,6 +861,8 @@ class _Relay:
 
     def _tunnel(self, conn, sock, ureader):
         """Single-threaded splice; only this thread touches the SSLSocket."""
+        if self._stop.is_set():
+            return
         client = conn.client
         for s in (client, sock):
             try:
@@ -747,11 +881,38 @@ class _Relay:
         outgoing = {client: out_cli, sock: out_up}
         receive_on = {client: read, sock: read}
         send_on = {client: write, sock: write}
-        with selectors.DefaultSelector() as sel:
-            sel.register(self._wake_r, read)
+        now = time.monotonic()
+        last_activity = now
+        stall_since = {
+            client: now if out_cli else None,
+            sock: now if out_up else None,
+        }
+        try:
+            sel = selectors.DefaultSelector()
+        except OSError:
+            return
+        with sel:
+            try:
+                sel.register(self._wake_r, read)
+            except (OSError, ValueError):
+                return
             while not self._stop.is_set():
                 if not any(receive_on.values()) and not any(outgoing.values()):
                     return
+                now = time.monotonic()
+                limit = _TUNNEL_IDLE_TIMEOUT
+                if not all(receive_on.values()):
+                    limit = min(limit, _HALF_CLOSE_TIMEOUT)
+                rem = limit - (now - last_activity)
+                if rem <= 0:
+                    return
+                for started in stall_since.values():
+                    if started is not None:
+                        s_rem = _TUNNEL_STALL_TIMEOUT - (now - started)
+                        if s_rem <= 0:
+                            return
+                        if s_rem < rem:
+                            rem = s_rem
                 for src, dst in peers.items():
                     mask = 0 if outgoing[dst] else receive_on[src]
                     if outgoing[src]:
@@ -765,11 +926,28 @@ class _Relay:
                         sel.register(src, mask)
                 pending = (receive_on[sock] == read and not out_cli
                            and isinstance(sock, ssl.SSLSocket) and sock.pending())
-                ready = {k.fileobj: m for k, m in sel.select(0 if pending else 1)}
+                has_paused = any(
+                    receive_on[src] and outgoing[dst] and not outgoing[src]
+                    for src, dst in peers.items()
+                )
+                wait = 0 if pending else min(0.25 if has_paused else 1.0, rem)
+                ready = {k.fileobj: m for k, m in sel.select(wait)}
                 if self._stop.is_set():
                     return
                 if pending:
                     ready[sock] = ready.get(sock, 0) | read
+                if has_paused:
+                    for src, dst in peers.items():
+                        if receive_on[src] and outgoing[dst] and not outgoing[src]:
+                            try:
+                                err = src.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            except OSError:
+                                err = errno.ECONNRESET
+                            if err:
+                                if src is client:
+                                    return
+                                receive_on[src] = 0
+                progressed = False
                 for src, dst in peers.items():
                     mask = ready.get(src, 0)
                     buf = outgoing[src]
@@ -780,6 +958,8 @@ class _Relay:
                                 return
                             del buf[:n]
                             send_on[src] = write
+                            progressed = True
+                            stall_since[src] = time.monotonic() if buf else None
                         except ssl.SSLWantReadError:
                             send_on[src] = read
                         except (BlockingIOError, ssl.SSLWantWriteError):
@@ -790,8 +970,11 @@ class _Relay:
                             if data:
                                 outgoing[dst].extend(data)
                                 receive_on[src] = read
+                                progressed = True
+                                stall_since[dst] = time.monotonic()
                             else:
                                 receive_on[src] = 0
+                                progressed = True
                                 if not isinstance(dst, ssl.SSLSocket):
                                     try:
                                         dst.shutdown(socket.SHUT_WR)
@@ -799,6 +982,7 @@ class _Relay:
                                         pass
                         except ssl.SSLZeroReturnError:
                             receive_on[src] = 0
+                            progressed = True
                             if not isinstance(dst, ssl.SSLSocket):
                                 try:
                                     dst.shutdown(socket.SHUT_WR)
@@ -808,6 +992,8 @@ class _Relay:
                             receive_on[src] = write
                         except (BlockingIOError, ssl.SSLWantReadError):
                             receive_on[src] = read
+                if progressed:
+                    last_activity = time.monotonic()
 
 
 @contextmanager

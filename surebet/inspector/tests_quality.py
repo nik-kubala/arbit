@@ -154,6 +154,10 @@ def run():
     assert window.view(240)["1"] is None
     assert window.view(300)["1"]["price"] == 0
     with TemporaryDirectory() as tmp:
+        from .bandwidth import TrafficHistory
+        TrafficHistory(tmp)  # creates shared collection-quality.sqlite before first QualityHistory.add()
+        empty = QualityHistory(tmp).read(120 * 60, 60)
+        assert empty["started_at"] is None and empty["points"] == [] and empty["samples"] == 0
         timeline = QualityHistory(tmp)
         for minute in (120, 121, 124, 1559, 1560, 1561):
             timeline.add(minute * 60, {"rows": [{"p95": 0}], "resources": {}})

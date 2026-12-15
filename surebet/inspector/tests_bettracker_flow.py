@@ -16,7 +16,7 @@ from .tests_bettracker_v2 import configure, request
 class Flow:
     def __init__(self, path, t0=None):
         self.clock = feed.MutableClock(t0)
-        self.base = Path(path)
+        self.base = Path(path).resolve()
         self.db = self.base / 'v2.db'
         self.path = self.base / 'scanner.json'
         self.backups = self.base / 'copies'

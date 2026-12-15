@@ -37,9 +37,12 @@ class Server:
     def __init__(self):
         self.dir = tempfile.TemporaryDirectory(prefix='bt-ui-')
         self.key_path = Path(self.dir.name) / 'owner.hash'
+        repo_root = str(Path(__file__).resolve().parents[1])
+        prev_pp = os.environ.get('PYTHONPATH', '')
+        py_path = repo_root + (os.pathsep + prev_pp if prev_pp else '')
         self.proc = subprocess.Popen(
             [sys.executable, '-B', '-m', 'surebet.inspector.tests_bettracker_v2', '--serve', str(self.key_path)],
-            cwd=self.dir.name, env=dict(os.environ, TMPDIR=self.dir.name),
+            cwd=self.dir.name, env=dict(os.environ, TMPDIR=self.dir.name, PYTHONPATH=py_path),
             stdout=subprocess.PIPE, text=True)
         try:
             if not select.select([self.proc.stdout], [], [], 30)[0]:
@@ -80,7 +83,7 @@ def chromium_exe(pw):
 
 
 class BetTrackerUiTest(unittest.TestCase):
-    shots = os.environ.get('BT_UI_SHOTS') or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('-') else '')
+    shots = os.environ.get('BT_UI_SHOTS') or (sys.argv[1] if __name__ == '__main__' and len(sys.argv) > 1 and not sys.argv[1].startswith('-') else '')
 
     @classmethod
     def setUpClass(cls):

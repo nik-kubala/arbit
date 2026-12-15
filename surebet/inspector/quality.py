@@ -363,6 +363,10 @@ class QualityHistory:
             return result
         hi = int(now // SAMPLE_SEC)
         with closing(sqlite3.connect(self.path, timeout=.2)) as db:
+            tables = {r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('start', 'samples')")}
+            if tables != {"start", "samples"}:
+                return result
             start = db.execute("SELECT minute FROM start WHERE id = 1").fetchone()
             if start:
                 result["started_at"] = start[0] * SAMPLE_SEC

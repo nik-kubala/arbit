@@ -3,7 +3,10 @@ import unittest
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from test_bettracker_ui import Server, chromium_exe
+try:
+    from tools.test_bettracker_ui import Server, chromium_exe
+except ImportError:
+    from test_bettracker_ui import Server, chromium_exe
 
 
 class OperatorSafety(unittest.TestCase):

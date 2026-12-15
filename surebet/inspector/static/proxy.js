@@ -109,13 +109,13 @@
   async function renderProxyView() {
     const app = document.getElementById("app");
     if (!app) return;
-    app.innerHTML = '<div class="card"><h3>Proxy konfigurácia</h3><p class="note">Načítavam…</p></div>';
+    app.innerHTML = '<div class="arb"><div class="arb-in"><div class="card"><h3>Proxy konfigurácia</h3><p class="note">Načítavam…</p></div></div></div>';
     let data;
     try {
       const r = await fetch("/api/proxies", { cache: "no-store" });
       data = await r.json();
     } catch (e) {
-      app.innerHTML = `<div class="card"><div class="banner bad">Nepodarilo sa načítať /api/proxies: ${escHtml(e.message)}</div></div>`;
+      app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><div class="banner bad">Nepodarilo sa načítať /api/proxies: ${escHtml(e.message)}</div></div></div></div>`;
       return;
     }
     const items = data.bookmakers || [];
@@ -159,11 +159,11 @@
       </div>`;
     }).join("");
 
-    app.innerHTML = `<div class="card" style="margin-bottom:14px">
+    app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card" style="margin-bottom:14px">
       <h3>Nezávislá proxy konfigurácia stávkoviek</h3>
       <p class="note">Každá stávkovka má nezávislú konfiguráciu (fail-closed: pri zlyhaní proxy sa NIKDY neprepne na priame spojenie). Test overuje iba dosiahnuteľnosť proxy servera a neposiela požiadavky na stávkovky. Heslá sa ukladajú oddelene (0600) a nevracajú sa v GET odpovediach.</p>
-      <p class="note">Súbor: <span class="mono">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
-    </div>${cards}`;
+      <p class="note">Súbor: <span class="mono" style="overflow-wrap:anywhere">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
+    </div>${cards}</div></div>`;
 
     app.querySelectorAll("[data-proxy-book]").forEach((card) => {
       const bk = card.getAttribute("data-proxy-book");

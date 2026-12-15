@@ -12,11 +12,14 @@ import html as _html
 import json
 import os
 import shutil
+import sys
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from playwright.sync_api import sync_playwright
 
@@ -587,6 +590,331 @@ class PrefillDomTest(unittest.TestCase):
                     self._page.goto(url, wait_until='domcontentloaded')
                     res = self._page.evaluate(PICK, leg)
                     self.assertEqual(res, {'state': 'match', 'price': PRICE}, (book, res))
+
+    def _tipsport_modal_html(self, rows_html, *, heading='Udalosti (1)',
+                             query_match=None, bg_html='', dialog_role=True,
+                             modal_cls='SearchModal-sc-1a2b3c'):
+        role_attr = ' role="dialog" aria-modal="true"' if dialog_role else ''
+        trigger = json.dumps(query_match)
+        rendered = json.dumps(
+            f'<div class="SearchSection-sc-9x">'
+            f'<div class="SectionHeading-sc-7y">{heading}</div>'
+            f'<div class="ResultList-sc-3z">{rows_html}</div>'
+            f'</div>'
+        )
+        return page(
+            '<div>Prihlásiť</div>'
+            + '<button type="button" onclick="this.remove()">Odmietnuť všetko</button>'
+            + '<button type="button" onclick="this.remove()">NEMÁM ZÁUJEM</button>'
+            + bg_html
+            + '<button type="button" id="open-search" '
+              'onclick="document.getElementById(\'search-modal\').style.display=\'block\'">Hľadať</button>'
+            + f'<div id="search-modal" class="{modal_cls}"{role_attr} style="display:none">'
+            + '<input id="search-input" placeholder="Hľadať v ponuke">'
+            + '<div id="search-results"></div>'
+            + '</div>'
+            + '<script>'
+              'document.getElementById("search-input").addEventListener("input", function(e) {'
+              f'  var want = {trigger};'
+              '  if (!want || e.target.value === want) {'
+              f'    document.getElementById("search-results").innerHTML = {rendered};'
+              '  }'
+              '});'
+              '</script>'
+        )
+
+    def _tipsport_liaoning_leg(self, start_ts, *, competition='CBA', until_delta=10,
+                               event_name='Liaoning Flying Leopards - Beijing Ducks', pick=False):
+        base_url = 'https://www.tipsport.sk/kurzy/zapas/basketbal-liaoning-flying-leopards-beijing-ducks/8424987'
+        return dict(
+            bookmaker='TipsportSK', source='prematch-cdp', event_name=event_name,
+            market_name='Výsledok zápasu', selection_name='1', type_id='WINNER_WHOLE_MATCH',
+            label='Liaoning Flying Leopards', outcome='home', native_start=start_ts,
+            native_competition=competition, price=PRICE, mode='select', verify=False,
+            until=time.time() + until_delta, fixture='8424987', market_id='111', selection_id='222',
+            pick=pick, deep_link={'event_url': base_url},
+        ), base_url
+
+    def _tipsport_detail_page(self, event_name='Liaoning Flying Leopards - Beijing Ducks',
+                              label='Liaoning Flying Leopards', shown=PRICE):
+        return page(
+            '<div>Prihlásiť</div><div id="slip">Tiket je prázdny.</div>'
+            '<div><div>Výsledok zápasu</div><div><div><div><div>'
+            f'<button type="button" data-id="222" data-event-id="111" data-harness-price="correct" '
+            f'data-atid="content||ODD||222||111||{shown:.2f}||8424987">'
+            f'<span class="blk">{_html.escape(label)}</span><span class="blk">{shown:.2f}</span></button>'
+            '</div></div></div></div></div>'
+            '<script>'
+            'document.body.addEventListener("click", function(e) {'
+            '  if (e.target.closest("button[data-id=\\"222\\"]")) {'
+            '    e.preventDefault();'
+            f'    document.getElementById("slip").innerHTML = '
+            f'      \'<div data-atid="oppRow||222||111||{shown:.2f}||8424987"><div>{_html.escape(event_name)}</div>'
+            f'      <div>Výsledok zápasu: {_html.escape(label)}</div><div>{shown:.2f}</div></div>'
+            f'      <input data-atid="txtAmountPaid">\';'
+            '  }'
+            '});'
+            '</script>'
+        )
+
+    def test_tipsport_search_modal_liaoning_zajtra_repro(self):
+        """Repro: live Tipsport modal with Udalosti (1) and 'Zajtra | 12:35 | Čínska liga'."""
+        import prefill
+        tz = ZoneInfo('Europe/Bratislava')
+        now_local = datetime.now(tz)
+        tomorrow_1235 = (now_local + timedelta(days=1)).replace(hour=12, minute=35, second=0, microsecond=0)
+        leg, base_url = self._tipsport_liaoning_leg(
+            tomorrow_1235.timestamp(), competition='CBA', until_delta=10, pick=True,
+        )
+        event_url = base_url + '/co-sa-tipuje'
+        row_html = (
+            '<div class="EventRow-sc-4m">'
+            f'<a href="{event_url}" data-harness-price="nav">'
+            '<div class="EventTitle-sc-5n">'
+            '<mark>Liaoning</mark> <mark>Flying</mark> <mark>Leopards</mark> - '
+            '<mark>Beijing</mark> <mark>Ducks</mark>'
+            '</div>'
+            '<div class="EventSubtitle-sc-6p">Zajtra | 12:35 | Čínska liga</div>'
+            '</a>'
+            '</div>'
+        )
+        home_html = self._tipsport_modal_html(
+            row_html, heading='Udalosti (1)',
+            query_match='Liaoning Flying Leopards - Beijing Ducks',
+        )
+        self._routes.clear()
+        self._routes['https://www.tipsport.sk/'] = (200, home_html)
+        self._routes[event_url] = (200, self._tipsport_detail_page())
+        self._requests.clear()
+        result = {'added': False}
+        prefill.open_guest(self._page, leg, [], result)
+        self.assertIs(result.get('event'), True, result)
+        self.assertIs(result.get('added'), True, result)
+        self.assertEqual(result.get('price'), PRICE)
+        self.assertEqual(self._page.url, event_url)
+        clicks = self._page.evaluate('window.__clicks')
+        submits = self._page.evaluate('window.__submits')
+        self.assertEqual([c['price'] for c in clicks if c.get('price')], ['correct'])
+        self._assert_no_trap(self, clicks, submits)
+
+    def test_tipsport_search_modal_relative_and_explicit_dates_and_localized_league(self):
+        """Positive Chromium tests: Dnes, Zajtra, Pozajtra, explicit DD. MM., localized league, en-dash."""
+        import prefill
+        tz = ZoneInfo('Europe/Bratislava')
+        now_local = datetime.now(tz)
+        explicit_dt = (now_local + timedelta(days=4)).replace(hour=12, minute=35, second=0, microsecond=0)
+        cases = [
+            ('dnes', (now_local + timedelta(days=0)).replace(hour=23, minute=55, second=0, microsecond=0),
+             'Dnes | 23:55 | Čínska liga', 'Liaoning Flying Leopards - Beijing Ducks', 'Udalosti (1)', True, 'SearchModal-sc-1a'),
+            ('zajtra', (now_local + timedelta(days=1)).replace(hour=12, minute=35, second=0, microsecond=0),
+             'Zajtra | 12:35 | Čínska liga', 'Liaoning Flying Leopards - Beijing Ducks', 'Udalosti (1)', True, 'SearchModal-sc-1a'),
+            ('pozajtra', (now_local + timedelta(days=2)).replace(hour=12, minute=35, second=0, microsecond=0),
+             'Pozajtra | 12:35 | Čínska liga', 'Liaoning Flying Leopards - Beijing Ducks', 'Udalosti (1)', True, 'SearchModal-sc-1a'),
+            ('explicit_dd_mm', explicit_dt,
+             f'{explicit_dt.day:02d}. {explicit_dt.month:02d}. | 12:35 | Čínska liga',
+             'Liaoning Flying Leopards - Beijing Ducks', 'Udalosti (1)', True, 'SearchModal-sc-1a'),
+            ('endash_and_split_heading_no_dialog', (now_local + timedelta(days=1)).replace(hour=12, minute=35, second=0, microsecond=0),
+             'Zajtra | 12:35 | Čínska liga', 'Liaoning Flying Leopards \u2013 Beijing Ducks',
+             '<span>Udalosti</span> <span>(1)</span>', False, 'sc-obfuscated-xyz'),
+        ]
+        for name, start_dt, subtitle, ev_name, heading, dialog_role, modal_cls in cases:
+            with self.subTest(case=name):
+                leg, base_url = self._tipsport_liaoning_leg(
+                    start_dt.timestamp(), competition='CBA', until_delta=10,
+                    event_name=ev_name, pick=False,
+                )
+                event_url = base_url + '/co-sa-tipuje'
+                row_html = (
+                    '<div class="sc-row">'
+                    f'<a href="{event_url}">'
+                    '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+                    f'<div>{subtitle}</div>'
+                    '</a></div>'
+                )
+                home_html = self._tipsport_modal_html(
+                    row_html, heading=heading, dialog_role=dialog_role, modal_cls=modal_cls,
+                )
+                self._routes.clear()
+                self._routes['https://www.tipsport.sk/'] = (200, home_html)
+                self._routes[event_url] = (200, self._tipsport_detail_page())
+                result = {'added': False}
+                prefill.open_guest(self._page, leg, [], result)
+                self.assertIs(result.get('event'), True, result)
+                self.assertEqual(self._page.url, event_url)
+                self.assertFalse(self._page.evaluate('!!window.__favClicked'))
+                self._assert_no_trap(self, self._page.evaluate('window.__clicks'),
+                                     self._page.evaluate('window.__submits'))
+
+    def test_tipsport_search_modal_inner_clickable_target_and_background_isolation(self):
+        """Positive Chromium tests: inner anchor/div click resolution, sibling fav button, bg isolation, playoff disambiguation."""
+        import prefill
+        tz = ZoneInfo('Europe/Bratislava')
+        tomorrow = (datetime.now(tz) + timedelta(days=1)).replace(hour=12, minute=35, second=0, microsecond=0)
+        leg, base_url = self._tipsport_liaoning_leg(tomorrow.timestamp(), competition='CBA', until_delta=10, pick=False)
+        event_url = base_url + '/co-sa-tipuje'
+        other_url = base_url[:-7] + '8424000/co-sa-tipuje'
+
+        # 1) Wide flex wrapper with narrow left anchor + right favorite trap button, plus duplicate match in background <main>.
+        bg_html = (
+            '<main><div class="homepage-offer">'
+            '<a href="/kurzy/zapas/basketbal-liaoning-flying-leopards-beijing-ducks/8424987/co-sa-tipuje">'
+            '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+            '<div>Zajtra | 12:35 | Čínska liga</div></a></div></main>'
+        )
+        variants = [
+            ('wide_flex_inner_anchor_with_fav_and_bg', bg_html, (
+                '<div class="row" style="display:flex;justify-content:space-between;width:800px">'
+                f'<a class="match-link" href="{event_url}" style="display:inline-block;width:300px">'
+                '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+                '<div>Zajtra | 12:35 | Čínska liga</div></a>'
+                '<button type="button" class="fav" onclick="window.__favClicked=true">☆</button>'
+                '</div>'
+            )),
+            ('sibling_title_anchor_and_meta', '', (
+                '<div class="row" style="display:flex;gap:12px;width:800px">'
+                f'<a class="match-link" href="{event_url}">Liaoning Flying Leopards - Beijing Ducks</a>'
+                '<div class="meta">Zajtra | 12:35 | Čínska liga</div>'
+                '<button type="button" class="fav" onclick="window.__favClicked=true">☆</button>'
+                '</div>'
+            )),
+            ('react_div_onclick_without_anchor', '', (
+                f'<div class="row" tabindex="0" onclick="location.href={_html.escape(json.dumps(event_url), quote=True)}">'
+                '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+                '<div><span>Zajtra</span><span>|</span><span>12:35</span><span>|</span><span>Čínska liga</span></div>'
+                '</div>'
+            )),
+            ('minified_zero_space_inline_spans', '', (
+                f'<div class="row"><a href="{event_url}">'
+                '<span>Liaoning Flying Leopards - Beijing Ducks</span>'
+                '<span>Zajtra | 12:35 | Čínska liga</span>'
+                '</a></div>'
+            )),
+            ('legacy_suggestion_item_adjacent_divs_no_newline', '', (
+                f'<div class="SearchSuggestions-styled__SuggestionItem-sc-9a"><a href="{event_url}">'
+                '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+                '<div>Zajtra | 12:35 | Čínska liga</div>'
+                '</a></div>'
+            )),
+            ('playoff_series_two_dates_disambiguated', '', (
+                f'<div class="row"><a href="{other_url}">'
+                '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+                '<div>Dnes | 12:35 | Čínska liga</div></a></div>'
+                f'<div class="row"><a href="{event_url}">'
+                '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+                '<div>Zajtra | 12:35 | Čínska liga</div></a></div>'
+            )),
+        ]
+        for name, bg, rows_html in variants:
+            with self.subTest(variant=name):
+                home_html = self._tipsport_modal_html(rows_html, bg_html=bg)
+                self._routes.clear()
+                self._routes['https://www.tipsport.sk/'] = (200, home_html)
+                self._routes[event_url] = (200, self._tipsport_detail_page())
+                self._routes[other_url] = (200, self._tipsport_detail_page())
+                result = {'added': False}
+                prefill.open_guest(self._page, dict(leg, until=time.time() + 10), [], result)
+                self.assertIs(result.get('event'), True, result)
+                self.assertEqual(self._page.url, event_url)
+                self.assertFalse(self._page.evaluate('!!window.__favClicked'))
+                self._assert_no_trap(self, self._page.evaluate('window.__clicks'),
+                                     self._page.evaluate('window.__submits'))
+
+    def test_tipsport_search_modal_bratislava_midnight_boundary_in_chromium(self):
+        """Real-Chromium timezone boundary: 23:30 UTC is already next day (00:30 CET) in Europe/Bratislava."""
+        import prefill
+        from unittest.mock import patch
+        tz = ZoneInfo('Europe/Bratislava')
+        frozen_now = datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc).timestamp()
+        match_start = datetime(2026, 12, 16, 12, 35, tzinfo=tz).timestamp()
+        leg, base_url = self._tipsport_liaoning_leg(match_start, competition='CBA', until_delta=8, pick=False)
+        event_url = base_url + '/co-sa-tipuje'
+
+        # "Dnes | 12:35" matches 2026-12-16 12:35 CET when Bratislava local time is 2026-12-16 00:30 CET.
+        ok_row = (
+            f'<div class="row"><a href="{event_url}">'
+            '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+            '<div>Dnes | 12:35 | Čínska liga</div></a></div>'
+        )
+        self._routes.clear()
+        self._routes['https://www.tipsport.sk/'] = (200, self._tipsport_modal_html(ok_row))
+        self._routes[event_url] = (200, self._tipsport_detail_page())
+        with patch('prefill._tipsport_clock', return_value=frozen_now):
+            result = {'added': False}
+            prefill.open_guest(self._page, dict(leg, until=time.time() + 8), [], result)
+        self.assertIs(result.get('event'), True, result)
+        self.assertEqual(self._page.url, event_url)
+
+        # "Zajtra | 12:35" (2026-12-17 in Bratislava) MUST be rejected and never clicked.
+        bad_row = ok_row.replace('Dnes | 12:35', 'Zajtra | 12:35')
+        self._routes['https://www.tipsport.sk/'] = (200, self._tipsport_modal_html(bad_row))
+        with patch('prefill._tipsport_clock', return_value=frozen_now):
+            with self.assertRaises(ValueError):
+                prefill.open_guest(self._page, dict(leg, until=time.time() + 1.8), [], {'added': False})
+        self.assertEqual(self._page.url, 'https://www.tipsport.sk/')
+        self._assert_no_trap(self, self._page.evaluate('window.__clicks'),
+                             self._page.evaluate('window.__submits'))
+
+    def test_tipsport_search_modal_safety_rejections_never_click(self):
+        """Negative Chromium safety tests: wrong date/time, U21/ž./W/B/reserves, swapped/partial, duplicates, form-submit."""
+        import prefill
+        tz = ZoneInfo('Europe/Bratislava')
+        tomorrow = (datetime.now(tz) + timedelta(days=1)).replace(hour=12, minute=35, second=0, microsecond=0)
+        wrong_day = tomorrow + timedelta(days=2)
+        leg, base_url = self._tipsport_liaoning_leg(tomorrow.timestamp(), competition='CBA', until_delta=1.8, pick=False)
+        event_url = base_url + '/co-sa-tipuje'
+        wrong_url = base_url[:-7] + '9999999/co-sa-tipuje'
+
+        def row(title, sub, href=event_url):
+            sub_html = f'<div>{sub}</div>' if sub is not None else ''
+            if href is None:
+                return (
+                    f'<div class="row" onclick="window.__wrongRowClicked=true;location.href=\'{event_url}\'">'
+                    f'<div>{title}</div>{sub_html}</div>'
+                )
+            return (
+                f'<div class="row"><a href="{href}" onclick="window.__wrongRowClicked=true">'
+                f'<div>{title}</div>{sub_html}</a></div>'
+            )
+
+        bad_cases = [
+            ('wrong_date_dnes', row('Liaoning Flying Leopards - Beijing Ducks', 'Dnes | 12:35 | Čínska liga')),
+            ('wrong_date_pozajtra', row('Liaoning Flying Leopards - Beijing Ducks', 'Pozajtra | 12:35 | Čínska liga')),
+            ('wrong_date_explicit', row('Liaoning Flying Leopards - Beijing Ducks',
+                                        f'{wrong_day.day:02d}. {wrong_day.month:02d}. | 12:35 | Čínska liga')),
+            ('wrong_time_minute', row('Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:30 | Čínska liga')),
+            ('wrong_time_hour', row('Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 13:35 | Čínska liga')),
+            ('u21_team', row('Liaoning Flying Leopards U21 - Beijing Ducks U21', 'Zajtra | 12:35 | Čínska liga')),
+            ('u19_team', row('Liaoning Flying Leopards - Beijing Ducks U19', 'Zajtra | 12:35 | Čínska liga')),
+            ('women_z_dot', row('Liaoning Flying Leopards ž. - Beijing Ducks ž.', 'Zajtra | 12:35 | Čínska liga')),
+            ('women_W', row('Liaoning Flying Leopards W - Beijing Ducks W', 'Zajtra | 12:35 | Čínska liga')),
+            ('reserve_B', row('Liaoning Flying Leopards B - Beijing Ducks B', 'Zajtra | 12:35 | Čínska liga')),
+            ('reserves', row('Liaoning Flying Leopards Reserves - Beijing Ducks Reserves', 'Zajtra | 12:35 | Čínska liga')),
+            ('swapped_teams', row('Beijing Ducks - Liaoning Flying Leopards', 'Zajtra | 12:35 | Čínska liga')),
+            ('partial_team', row('Liaoning - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga')),
+            ('ambiguous_duplicates',
+             row('Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga') * 2),
+            ('unverified_no_subtitle_no_href', row('Liaoning Flying Leopards - Beijing Ducks', None, href=None)),
+            ('wrong_fixture_href', row('Liaoning Flying Leopards - Beijing Ducks', 'Zajtra | 12:35 | Čínska liga', href=wrong_url)),
+            ('live_event', row('Liaoning Flying Leopards - Beijing Ducks', 'LIVE | 12:35 | Čínska liga')),
+            ('form_submit_button_never_clicked',
+             '<form id="search-submit-form" onsubmit="window.__submits.push(\'search-form\');return false">'
+             '<button onclick="window.__wrongRowClicked=true">'
+             '<div>Liaoning Flying Leopards - Beijing Ducks</div>'
+             '<div>Zajtra | 12:35 | Čínska liga</div></button></form>'),
+        ]
+        for name, rows_html in bad_cases:
+            with self.subTest(unsafe=name):
+                home_html = self._tipsport_modal_html(rows_html, heading='Udalosti (1)')
+                self._routes.clear()
+                self._routes['https://www.tipsport.sk/'] = (200, home_html)
+                self._routes[event_url] = (200, self._tipsport_detail_page())
+                self._routes[wrong_url] = (200, self._tipsport_detail_page())
+                with self.assertRaises(ValueError):
+                    prefill.open_guest(self._page, dict(leg, until=time.time() + 1.8), [], {'added': False})
+                self.assertEqual(self._page.url, 'https://www.tipsport.sk/')
+                self.assertFalse(self._page.evaluate('!!window.__wrongRowClicked'))
+                self._assert_no_trap(self, self._page.evaluate('window.__clicks'),
+                                     self._page.evaluate('window.__submits'))
 
 
 def run():

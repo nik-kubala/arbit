@@ -3071,7 +3071,7 @@ function renderArbList() {
   const a = S.arb, el = $("#arblist");
   if (!a || !el) return;
   const n = now();
-  const opened = new Set($$("#arblist details.conf-d[open]").map(d => d.closest(".opp").dataset.oppKey));
+  const opened = new Set($$("#arblist details.conf-d[open]").map(d => `${d.closest(".opp")?.dataset.oppKey || ""}\0${d.dataset.panel || "conf"}`));
   const allActive = (a.opportunities || []).filter((o) => o.state === "active");
   const list = arbFiltered(a.opportunities, a, n);
   const pend = arbPendingFiltered(a.pending).filter(o => !a.execution?.two_only || !(o.legs?.length > 2));
@@ -3289,7 +3289,7 @@ function oppCard(o, a, n, opened) {
       ${nums.uncertainty && nums.uncertainty.length ? `<span class="dim">neistota: ${esc([].concat(nums.uncertainty).join(", "))}</span>` : ""}
     </div>` : "";
   const statesTable = showStakes && nums && Array.isArray(nums.states) && nums.states.length
-    ? `<details class="conf-d"><summary>Výplaty podľa výsledkov (${nums.states.length})</summary>
+    ? `<details class="conf-d" data-panel="states"${opened && opened.has(`${o.key}\0states`) ? " open" : ""}><summary>Výplaty podľa výsledkov (${nums.states.length})</summary>
       <table class="tbl"><tr><th>Výsledok</th><th class="num">Výplata</th><th class="num">Zisk €</th><th class="num">Zisk %</th></tr>
       ${nums.states.map((s) => `<tr><td class="mono">${esc(s.state)}</td><td class="num mono">${fmtMoney(s.payout)}</td><td class="num mono">${fmtMoney(s.profit_eur)}</td><td class="num mono">${fmtN2(s.profit_pct)} %</td></tr>`).join("")}</table></details>` : "";
   const canNavigate = actionable && o.actionable === true && o.identity_verified === true
@@ -3335,7 +3335,7 @@ function oppCard(o, a, n, opened) {
       <table class="tbl arb-legs"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
       ${hasEventLink ? '<div class="note event-note">„Otvoriť“ zobrazí iba zápas. Pred podaním skontroluj výber, kurz a vklad aj po prihlásení.</div>' : ""}
       ${statesTable}
-      ${mcf ? `<details class="conf-d"${opened.has(o.key) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
+      ${mcf ? `<details class="conf-d" data-panel="conf"${opened && (opened.has(`${o.key}\0conf`) || opened.has(o.key)) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
         <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
         ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>` : ""}
         ${rv.timings?.total_ms != null ? `<span class="dim">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : ""}

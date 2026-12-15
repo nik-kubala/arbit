@@ -2674,25 +2674,25 @@ async function reportDrilldown(btn) {
 /* ---------- audit ---------- */
 async function renderAudit(prefill = {}) {
   const more = !!prefill.more;
-  const opId = prefill.op || $("#a-op")?.value || "";
-  const tkId = prefill.ticket || $("#a-ticket")?.value || "";
-  const aAcct = prefill.account || $("#a-account")?.value || "";
-  const aKind = prefill.kind || $("#a-kind")?.value || "";
+  const opId = prefill.op ?? $("#a-op")?.value ?? "";
+  const tkId = prefill.ticket ?? $("#a-ticket")?.value ?? "";
+  const aAcct = prefill.account ?? $("#a-account")?.value ?? "";
+  const aKind = prefill.kind ?? $("#a-kind")?.value ?? "";
   let items = null, audErr = null, nextCursor = null;
   const q = {};
   if (opId) q.op = opId; if (tkId) q.ticket = tkId;
+  if (aAcct) q.account = aAcct; if (aKind) q.kind = aKind;
   if (more && S.auditCursor) q.cursor = S.auditCursor;
   if (!more) { S.auditCursor = null; S.auditAsOf = null; S.auditItems = null; }
   if (S.auditAsOf != null) q.as_of_seq = S.auditAsOf;
-  if (opId || tkId) {
+  if (opId || tkId || aAcct || aKind) {
     try {
       const d = await apiGet("/audit", { query: { limit: 50, ...q } });
       const page = d.items || [];
       nextCursor = d.next_cursor || null;
       if (S.auditAsOf == null && d.as_of_seq != null) S.auditAsOf = d.as_of_seq;
       S.auditCursor = nextCursor;
-      const pageOk = page.filter((ev) => (!aAcct || ev.account === aAcct) && (!aKind || ev.kind === aKind));
-      S.auditItems = more ? [...(S.auditItems || []), ...pageOk] : pageOk;
+      S.auditItems = more ? [...(S.auditItems || []), ...page] : page;
       items = S.auditItems; S.audit = d;
     }
     catch (e) { audErr = e.message; items = S.auditItems; }
