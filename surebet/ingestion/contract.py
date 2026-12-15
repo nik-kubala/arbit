@@ -89,6 +89,8 @@ class Semantics:
 
     def problems(self) -> list[str]:
         out = []
+        if not isinstance(self.family, str):
+            return [f"neznáma rodina trhu {self.family!r}"]
         ways = ROLES.get(self.family)
         if ways is None:
             return [f"neznáma rodina trhu {self.family!r}"]
@@ -96,7 +98,7 @@ class Semantics:
             return self._combo_problems()
         if self.parts:
             return [f"{self.family} nesmie mať časti"]
-        if self.way not in ways:
+        if type(self.way) is not int or self.way not in ways:
             out.append(f"{self.family} nemôže mať {self.way} výsledky")
         if not isinstance(self.period, str) or not _PERIOD.match(self.period):
             out.append(f"neplatné obdobie {self.period!r}")
@@ -308,7 +310,12 @@ def _squad_in(d) -> "SquadClass | None":
     return SquadClass(*(str(d.get(k) or UNKNOWN) for k in ("gender", "age", "reserve")))
 
 def _finite(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 def valid_price(v) -> bool:
     return _finite(v) and v > 1
@@ -322,29 +329,48 @@ def compatible(schema) -> bool:
 
 def market_problems(m: Market) -> list[str]:
     out = []
+    if not isinstance(m, Market):
+        return ["neplatný trh"]
     if not isinstance(m.id, str) or not m.id:
         return ["trh bez ID"]
     if m.status not in STATUSES:
         out.append(f"neplatný stav trhu {m.status!r}")
+    if not isinstance(m.selections, (tuple, list)):
+        return out + ["trh bez výberov"]
+    if not isinstance(m.extra, Mapping):
+        out.append("neplatné extra trhu")
+    if not _finite(m.observed_at):
+        out.append("neplatné observed_at trhu")
     seen = set()
     for s in m.selections:
+        if not isinstance(s, Selection):
+            out.append("neplatný výber")
+            continue
         if not isinstance(s.id, str) or not s.id or s.id in seen:
             out.append(f"výsledok bez ID alebo duplicitné ID {s.id!r}")
-        seen.add(s.id)
+        else:
+            seen.add(s.id)
         if s.status not in STATUSES:
             out.append(f"neplatný stav výsledku {s.status!r}")
         if s.price is not None and not valid_price(s.price):
             out.append(f"neplatný kurz {s.price!r}")
-        if s.role is not None and m.semantics is None:
-            out.append("rola výsledku bez významu trhu")
+        if s.role is not None:
+            if not isinstance(s.role, str):
+                out.append(f"neplatná rola {s.role!r}")
+            elif m.semantics is None:
+                out.append("rola výsledku bez významu trhu")
+        if not isinstance(s.extra, Mapping):
+            out.append("neplatné extra výberu")
     if m.semantics is not None:
+        if not isinstance(m.semantics, Semantics):
+            return out + ["neplatný význam trhu"]
         bad = m.semantics.problems()
         if bad:
             return out + bad
         # K6/WP3.4: výber BEZ roly v trhu so významom nie je porušenie kontraktu – adaptér ho
         # nemapoval; most ho preskočí a spočíta (Report.role_less). Prísne zostáva všetko ostatné:
         # duplicitné aj neznáme roly trh vyradia celý.
-        roles = [r for r in (s.role for s in m.selections) if r is not None]
+        roles = [s.role for s in m.selections if isinstance(s, Selection) and isinstance(s.role, str)]
         if len(set(roles)) != len(roles) or not all(m.semantics.role_ok(r) for r in roles):
             out.append(f"výsledky {roles} nezodpovedajú {m.semantics.roles()}")
     if m.confirmed_at is not None and (not _finite(m.confirmed_at) or m.confirmed_at <= 0):
@@ -356,43 +382,75 @@ def market_problems(m: Market) -> list[str]:
 
 def fixture_problems(fx: Fixture) -> list[str]:
     """Chyby samotného zápasu (bez trhov) – taký zápas store odmietne celý."""
+    if not isinstance(fx, Fixture):
+        return ["neplatný zápas"]
     if not isinstance(fx.id, str) or not fx.id:
         return ["zápas bez ID"]
     out = []
     if fx.status not in STATUSES:
         out.append(f"neplatný stav zápasu {fx.status!r}")
+    if not isinstance(fx.live, bool):
+        out.append(f"neplatné live {fx.live!r}")
+    if not isinstance(fx.extra, Mapping):
+        out.append("neplatné extra zápasu")
+    if not isinstance(fx.sport_raw, str):
+        out.append("neplatný sport_raw")
+    if fx.sport is not None and not isinstance(fx.sport, str):
+        out.append("neplatný sport")
+    if not isinstance(fx.competition, str):
+        out.append("neplatná súťaž")
+    if fx.home is not None and not isinstance(fx.home, str):
+        out.append("neplatný home")
+    if fx.away is not None and not isinstance(fx.away, str):
+        out.append("neplatný away")
+    if fx.declared_markets is not None and (type(fx.declared_markets) is not int or fx.declared_markets < 0):
+        out.append("neplatný declared_markets")
     if not _finite(fx.confirmed_at) or fx.confirmed_at <= 0:
         out.append("chýba confirmed_at")
     if not _finite(fx.max_age) or fx.max_age <= 0:
         out.append("chýba max_age")
+    if not _finite(fx.observed_at):
+        out.append("neplatné observed_at")
     if fx.start is not None and not _finite(fx.start):
         out.append("neplatný začiatok")
+    if not isinstance(fx.markets, (tuple, list)):
+        out.append("neplatné trhy")
     return out
 
 
 def bad_markets(fx: Fixture) -> dict[str, list[str]]:
     """ID trhu -> chyby. Chybný trh store vyradí a zapíše; zvyšok zápasu ostáva."""
+    if not isinstance(fx, Fixture) or not isinstance(fx.markets, (tuple, list)):
+        return {}
     out: dict[str, list[str]] = {}
     seen = set()
     for m in fx.markets:
         bad = market_problems(m)
-        if m.id in seen:
-            bad = bad + ["duplicitné ID trhu"]
-        seen.add(m.id)
+        mid = m.id if isinstance(m, Market) else None
+        if isinstance(mid, str) and mid:
+            if mid in seen:
+                bad = bad + ["duplicitné ID trhu"]
+            seen.add(mid)
         if bad:
-            out.setdefault(str(m.id), []).extend(bad)
+            out.setdefault(str(mid), []).extend(bad)
     return out
 
 
 def batch_problems(b: Batch) -> list[str]:
     """Chyby obálky (celá dávka sa odmietne). Chyby jednotlivých zápasov rieši store po jednom."""
+    if not isinstance(b, Batch):
+        return ["neplatná dávka"]
     out = []
     if not compatible(b.schema):
         out.append(f"nepodporovaná schéma {b.schema!r}")
-    if not b.bookmaker or not b.source or not b.epoch:
+    if (not isinstance(b.bookmaker, str) or not b.bookmaker
+            or not isinstance(b.source, str) or not b.source
+            or not isinstance(b.epoch, str) or not b.epoch):
         out.append("chýba bookmaker/source/epoch")
     if not isinstance(b.seq, int) or isinstance(b.seq, bool) or b.seq < 0:
         out.append("neplatné seq")
+    if not isinstance(b.fixtures, (tuple, list)):
+        out.append("neplatné fixtures")
     if b.kind == SNAPSHOT:
         if b.after is not None or b.removed or b.confirmed or b.market_confirmed:
             out.append("snapshot nesmie mať after/removed/confirmed/market_confirmed")
@@ -403,13 +461,25 @@ def batch_problems(b: Batch) -> list[str]:
             out.append("delta s after == seq nesmie niesť zmeny")
     else:
         out.append(f"neznámy druh dávky {b.kind!r}")
-    if any(not (isinstance(x, tuple) and len(x) == 3 and isinstance(x[0], str) and isinstance(x[1], str)
-                and _finite(x[2]) and x[2] > 0) for x in b.market_confirmed):
+    if not isinstance(b.removed, (tuple, list)) or any(not isinstance(x, str) or not x for x in b.removed):
+        out.append("neplatné removed")
+    if not isinstance(b.confirmed, (tuple, list)) or any(
+            not (isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], str) and x[0]
+                 and _finite(x[1]) and x[1] > 0) for x in b.confirmed):
+        out.append("neplatné confirmed")
+    if not isinstance(b.market_confirmed, (tuple, list)) or any(
+            not (isinstance(x, tuple) and len(x) == 3 and isinstance(x[0], str) and isinstance(x[1], str)
+                 and _finite(x[2]) and x[2] > 0) for x in b.market_confirmed):
         out.append("neplatné market_confirmed")
     if not _finite(b.at):
         out.append("chýba čas dávky")
-    if not _finite(b.health.ttl) or b.health.ttl <= 0:
+    if not isinstance(b.health, Health) or not _finite(b.health.ttl) or b.health.ttl <= 0:
         out.append("neplatné health.ttl")
+    if b.coverage is not None and (
+            not isinstance(b.coverage, Coverage)
+            or not isinstance(b.coverage.declared, Mapping)
+            or not isinstance(b.coverage.pending, Mapping)):
+        out.append("neplatné coverage")
     return out
 
 
@@ -451,7 +521,9 @@ def _sem_out(s: Semantics | None, compact: bool = False) -> dict | None:
 _shared_semantics = lru_cache(maxsize=2048, typed=True)(Semantics)
 
 
-def _sem_in(d: Mapping) -> Semantics:
+def _sem_in(d: Mapping, _depth: int = 0) -> Semantics:
+    if _depth > 8:
+        raise ContractError("Semantics: príliš hlboké vnorenie parts")
     if type(d) is dict and "parts" not in d and "family" in d and "way" in d:
         family, way = d["family"], d["way"]
         period, scope = d.get("period", MATCH), d.get("scope", REGULATION)
@@ -466,7 +538,7 @@ def _sem_in(d: Mapping) -> Semantics:
     parts = d.get("parts") if _as_map(d) is not None else None
     if parts is not None and not isinstance(parts, list):
         raise ContractError("Semantics: parts musí byť zoznam")
-    return _pick(Semantics, d, parts=tuple(_sem_in(p) for p in parts or ()))
+    return _pick(Semantics, d, parts=tuple(_sem_in(p, _depth + 1) for p in parts or ()))
 
 
 def _market_out(m: Market, compact: bool) -> dict:
@@ -563,7 +635,11 @@ def _pick(cls, data: Mapping, **override):
         raise ContractError(f"{cls.__name__}: {e}") from None
 
 
-def _extra_in(extra, texts: dict[str, str]):
+def _extra_in(extra, texts: dict[str, str], label: str = ""):
+    if extra is None:
+        return {}
+    if _as_map(extra) is None:
+        raise ContractError(f"{label or 'Object'}: extra musí byť objekt")
     # Zdieľame iba krátke reťazce jedného zápasu, nie slovníky, ceny či vnorené objekty.
     if type(extra) is not dict or not extra or len(texts) + len(extra) > 4096:
         return extra
@@ -572,12 +648,16 @@ def _extra_in(extra, texts: dict[str, str]):
 
 def _selection_in(s: Mapping, texts: dict[str, str]) -> Selection:
     if type(s) is not dict:
-        return _pick(Selection, s)
+        if _as_map(s) is None:
+            raise ContractError("Selection: očakávaný objekt")
+        extra = _extra_in(s.get("extra"), texts, "Selection") if "extra" in s else {}
+        return _pick(Selection, s, extra=extra)
+    extra = _extra_in(s["extra"], texts, "Selection") if "extra" in s else {}
     try:
         return Selection(s["id"], _text(s["name"]), s["price"], _text(s.get("status", OPEN)),
-                         _text(s.get("role")), _extra_in(s["extra"], texts) if "extra" in s else {})
+                         _text(s.get("role")), extra)
     except KeyError:
-        return _pick(Selection, s)
+        return _pick(Selection, s, extra=extra)
 
 
 def _market_in(d: Mapping, texts: dict[str, str]) -> Market:
@@ -586,16 +666,17 @@ def _market_in(d: Mapping, texts: dict[str, str]) -> Market:
         raise ContractError("Market: chýba selections")
     if isinstance(d.get("id"), (list, dict)):
         raise ContractError("Market: ID nesmie byť zložená hodnota")
+    extra = _extra_in(d["extra"], texts, "Market") if "extra" in d else {}
     sem = d.get("semantics")
     semantics = None if sem is None else _sem_in(sem)
     selections = tuple(_selection_in(s, texts) for s in sels)
     if type(d) is not dict or "id" not in d or "name" not in d:
-        return _pick(Market, d, semantics=semantics, selections=selections)
+        return _pick(Market, d, semantics=semantics, selections=selections, extra=extra)
     return Market(d["id"], _text(d["name"]), selections, type_id=_text(d.get("type_id")),
                   status=_text(d.get("status", OPEN)), semantics=semantics, note=_text(d.get("note")),
                   observed_at=d.get("observed_at", 0.0), source_ts=d.get("source_ts"),
                   transport=_text(d.get("transport", "")), confirmed_at=d.get("confirmed_at"),
-                  max_age=d.get("max_age"), extra=_extra_in(d["extra"], texts) if "extra" in d else {})
+                  max_age=d.get("max_age"), extra=extra)
 
 
 def _fixture_in(f: Mapping) -> Fixture:
@@ -609,9 +690,24 @@ def _fixture_in(f: Mapping) -> Fixture:
         raise ContractError("Fixture: refs musí byť objekt")
     if raw_squad is not None and not isinstance(raw_squad, Mapping):
         raise ContractError("Fixture: squad musí byť objekt")
+    raw_extra = f.get("extra")
+    if raw_extra is not None and not isinstance(raw_extra, Mapping):
+        raise ContractError("Fixture: extra musí byť objekt")
     texts = {}
     return _pick(Fixture, f, markets=tuple(_market_in(m, texts) for m in markets), refs=raw_refs or {},
-                 squad=_squad_in(raw_squad))
+                 squad=_squad_in(raw_squad), extra=raw_extra or {})
+
+
+def _parse_ts(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ContractError("Batch: neplatný čas v confirmed/market_confirmed")
+    try:
+        out = float(val)
+    except OverflowError:
+        raise ContractError("Batch: neplatný čas v confirmed/market_confirmed") from None
+    if not math.isfinite(out) or out <= 0:
+        raise ContractError("Batch: neplatný čas v confirmed/market_confirmed")
+    return out
 
 
 def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batch:
@@ -623,27 +719,66 @@ def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batc
     fixtures = d.get("fixtures", [])
     confirmed = d.get("confirmed", [])
     market_confirmed = d.get("market_confirmed", [])
+    removed_raw = d.get("removed", [])
     if (not isinstance(fixtures, list) or not isinstance(confirmed, list) or not isinstance(market_confirmed, list)
-            or not isinstance(d.get("removed", []), list)):
+            or not isinstance(removed_raw, list)):
         raise ContractError("Batch: fixtures/removed/confirmed/market_confirmed musia byť zoznamy")
     try:
-        pairs = tuple((str(i), float(t)) for i, t in confirmed)
+        pairs_list = []
+        for entry in confirmed:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ContractError("Batch: neplatné confirmed/market_confirmed")
+            i, t = entry
+            if not isinstance(i, str) or not i:
+                raise ContractError("Batch: neplatné confirmed/market_confirmed")
+            pairs_list.append((i, _parse_ts(t)))
+        pairs = tuple(pairs_list)
         if _consume_header:
             # Len súkromná hlavička čítača: uvoľni riadok JSON hneď pri tvorbe trojice.
-            for idx, (f, m, t) in enumerate(market_confirmed):
-                market_confirmed[idx] = (str(f), str(m), float(t))
+            for idx, entry in enumerate(market_confirmed):
+                if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                    raise ContractError("Batch: neplatné confirmed/market_confirmed")
+                f, m, t = entry
+                if not isinstance(f, str) or not f or not isinstance(m, str) or not m:
+                    raise ContractError("Batch: neplatné confirmed/market_confirmed")
+                market_confirmed[idx] = (f, m, _parse_ts(t))
             triples = tuple(market_confirmed)
         else:
-            triples = tuple((str(f), str(m), float(t)) for f, m, t in market_confirmed)
-    except (TypeError, ValueError):
+            triples_list = []
+            for entry in market_confirmed:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                    raise ContractError("Batch: neplatné confirmed/market_confirmed")
+                f, m, t = entry
+                if not isinstance(f, str) or not f or not isinstance(m, str) or not m:
+                    raise ContractError("Batch: neplatné confirmed/market_confirmed")
+                triples_list.append((f, m, _parse_ts(t)))
+            triples = tuple(triples_list)
+    except (TypeError, ValueError) as exc:
+        if isinstance(exc, ContractError):
+            raise
         raise ContractError("Batch: neplatné confirmed/market_confirmed") from None
     out = tuple(_fixture_in(f) for f in (fixtures if fixture_stream is None else fixture_stream))
     cov, health = d.get("coverage"), d.get("health")
     if not isinstance(health, Mapping) or (cov is not None and not isinstance(cov, Mapping)):
         raise ContractError("Batch: chýba health alebo neplatné coverage")
-    return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(health.get("reasons", ()))),
-                 coverage=None if cov is None else _pick(Coverage, cov, gaps=tuple(cov.get("gaps", ()))),
-                 fixtures=out, removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs,
+    reasons = health.get("reasons", ())
+    if not isinstance(reasons, (list, tuple)):
+        raise ContractError("Batch: health.reasons musí byť zoznam")
+    cov_obj = None
+    if cov is not None:
+        gaps = cov.get("gaps", ())
+        declared = cov.get("declared", {})
+        pending = cov.get("pending", {})
+        if (not isinstance(gaps, (list, tuple))
+                or not isinstance(declared, Mapping)
+                or not isinstance(pending, Mapping)):
+            raise ContractError("Batch: neplatné coverage polia")
+        cov_obj = _pick(Coverage, cov, gaps=tuple(gaps), declared=declared, pending=pending)
+    if any(not isinstance(i, str) or not i for i in removed_raw):
+        raise ContractError("Batch: removed musí obsahovať neprázdne reťazce")
+    return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(reasons)),
+                 coverage=cov_obj,
+                 fixtures=out, removed=tuple(removed_raw), confirmed=pairs,
                  market_confirmed=triples)
 
 
@@ -715,8 +850,9 @@ def market_confirmed_at(fx: Fixture, m: Market, *, strict: bool = False) -> tupl
         return float(fx.confirmed_at), "fixture_explicit"
     if strict:
         return None, "unconfirmed"
-    if f_extra.get("partial_overview") is True and m.observed_at > 0 and fx.confirmed_at > m.observed_at:
-        return None, "unconfirmed"
+    if f_extra.get("partial_overview") is True:
+        if not _finite(m.observed_at) or (m.observed_at > 0 and fx.confirmed_at > m.observed_at):
+            return None, "unconfirmed"
     return float(fx.confirmed_at), "fixture_legacy"
 
 

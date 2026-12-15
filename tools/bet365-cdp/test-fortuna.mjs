@@ -83,4 +83,18 @@ assert.equal(w.calls.length, 1);
 w = world(handler); c = new FortunaCollector(w.d);
 let k = 0; assert.equal(await c.run(() => ++k > 3), 'stopped');
 assert.ok(w.sent.some(x => x.url === FORTUNA_ORIGIN + '/__surebet_state' && x.data.site === 'fortuna'));
+// Regresia: trimFortuna a matches() nesmú spadnúť pri nepoľových hodnotách overview, nečíselných menách ani null položkách.
+{
+  const ov = trimFortuna('/markets/api/v1_0/fixtures/markets/overview?fixtureIds=1',
+    {a: 'not-array', b: 123, c: [null, {marketTypeName: 42}, {name: 'Výsledok zápasu'}]});
+  assert.deepEqual(ov.a, []);
+  assert.deepEqual(ov.b, []);
+  assert.equal(ov.c.length, 1);
+  const det = trimFortuna('/markets/api/v1_0/fixture/1/markets', [null, {marketTypeName: 99}, {name: 'Počet gólov'}]);
+  assert.equal(det.length, 1);
+  const fw = world(() => ({fixtures: [null, {kind: 'PREMATCH', id: 7, startDatetime: (1e6 + 3600) * 1000}], pagingInfo: {hasNext: false}}));
+  const fc = new FortunaCollector(fw.d);
+  await fc.matches();
+  assert.ok(fc.fx.some(f => f.id === '7'));
+}
 console.log('fortuna: všetky testy prešli ✅');

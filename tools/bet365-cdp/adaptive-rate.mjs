@@ -1,8 +1,25 @@
 // Jeden regulátor na zdroj. Prístupové zákazy patria ďalej bráne/denial store, nie učeniu tempa.
 const BUCKETS = [25, 50, 100, 175, 250, 350, 500, 750, 1000, 1500, 2500, 5000, 10000, 20000, 40000, 60000];
-const number = (v, fallback) => Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : fallback;
+const MAX_RETRY_AFTER = 86400;
+const MAX_CLASSES = 32;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const number = (v, fallback) => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return fallback;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+};
+const sanitizeRetry = v => {
+  if (v === Infinity) return MAX_RETRY_AFTER;
+  const n = number(v, 0);
+  return n > 0 ? Math.min(MAX_RETRY_AFTER, n) : 0;
+};
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-export const rateDisabled = (cfg, site) => number(cfg[`${site}_hard_max_rps`], 1) <= 0;
+export const rateDisabled = (cfg, site) => number(cfg && cfg[`${site}_hard_max_rps`], 1) <= 0;
 const round = n => Math.round(n * 1000) / 1000;
 function addSample(hist, ms) {
   const i = BUCKETS.findIndex(x => x >= ms);
@@ -21,61 +38,108 @@ export const statusOf = s => s === 0 || (s >= 500 && s < 600) ? 'transient' : 'o
 export const restrictedStatus = s => s === 401 || s === 403 || s === 407 || s === 429 || s === 'challenge';
 
 export function retryAfter(raw, now) {
-  if (typeof raw !== 'string' || !raw.trim()) return 0;
-  const v = /^\d+$/.test(raw.trim()) ? Number(raw) : Date.parse(raw) / 1000 - now;
-  return Number.isFinite(v) ? Math.max(0, Math.ceil(v)) : 0;
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  let v;
+  if (/^\d+$/.test(trimmed)) v = Number(trimmed);
+  else if (/[a-z]/i.test(trimmed)) {
+    const nowSec = number(now, NaN);
+    v = Number.isFinite(nowSec) ? Date.parse(trimmed) / 1000 - nowSec : NaN;
+  } else return 0;
+  if (!Number.isFinite(v)) return v === Infinity ? MAX_RETRY_AFTER : 0;
+  return Math.min(MAX_RETRY_AFTER, Math.max(0, Math.ceil(v)));
 }
 
 export class AdaptiveRate {
   constructor(d, site, legacyRps, margin = 1, hardLimit = legacyRps, endGap = false, legacyFloor = 0.05) {
     this.d = d;
-    this.margin = margin;
-    this.endGap = endGap;
-    const cfg = d.cfg || {}, get = (key, fallback) => number(cfg[`${site}_${key}`], fallback);
-    const saved = (d.load && d.load()) || {}, s = saved.adaptive_rate || {};
-    this.hard = clamp(get('hard_max_rps', legacyRps), 0, hardLimit);
-    this.initial = clamp(get('initial_rps', legacyRps), Math.min(0.05, this.hard), this.hard);
+    const safeMargin = number(margin, 1);
+    this.margin = safeMargin > 0 ? safeMargin : 1;
+    this.endGap = Boolean(endGap);
+    const now = Math.max(0, number(d.now && d.now(), 0));
+    const safeLegacy = Math.max(0, number(legacyRps, 1));
+    const safeHardLimit = Math.max(0, number(hardLimit, safeLegacy));
+    const safeLegacyFloor = Math.max(0, number(legacyFloor, 0.05));
+    const cfg = d.cfg && typeof d.cfg === 'object' ? d.cfg : {}, get = (key, fallback) => number(cfg[`${site}_${key}`], fallback);
+    const rawSaved = d.load && d.load();
+    const saved = rawSaved && typeof rawSaved === 'object' && !Array.isArray(rawSaved) ? rawSaved : {};
+    const s = saved.adaptive_rate && typeof saved.adaptive_rate === 'object' && !Array.isArray(saved.adaptive_rate) ? saved.adaptive_rate : {};
+    this.hard = clamp(get('hard_max_rps', safeLegacy), 0, safeHardLimit);
+    this.initial = clamp(get('initial_rps', safeLegacy), Math.min(0.05, this.hard), this.hard);
     this.floor = Math.min(this.hard, Math.max(0.05, this.initial / 4));
     const initialCeiling = clamp(get('adaptive_ceiling_rps', this.initial), this.initial, this.hard);
     this.ceiling = clamp(number(s.ceiling, initialCeiling), this.initial, this.hard);
-    const legacyCap = clamp(number(saved.cap, this.initial), Math.min(legacyFloor, this.ceiling), this.ceiling);
+    const legacyCap = clamp(number(saved.cap, this.initial), Math.min(safeLegacyFloor, this.ceiling), this.ceiling);
     this.current = clamp(number(s.current, legacyCap), this.floor, this.ceiling);
     this.windowSec = clamp(get('rate_window_sec', 900), 60, 3600);
-    this.backoff = Math.max(0, number(s.backoff, 0));
-    this.strikes = clamp(number(s.strikes, 0), 0, 8);
+    this.backoff = clamp(number(s.backoff, 0), 0, now + MAX_RETRY_AFTER);
+    this.strikes = Math.floor(clamp(number(s.strikes, 0), 0, 8));
     this.baseline = clamp(number(s.baseline, 0), 0, BUCKETS.at(-1));
     this.adjustments = cleanHistory(s.adjustments);
     // Naučený strop z explicitného aplikačného limitu zdroja (rateLimited): rast tempa ho neprekročí.
-    this.limit = s.limit === null || s.limit === undefined ? null : clamp(number(s.limit, this.hard), this.floor, this.hard);
-    this.limitAt = number(s.limitAt, 0);
-    this.lastChange = Math.min(d.now(), number(s.lastChange, 0));
+    const rawLimit = number(s.limit, NaN);
+    this.limit = Number.isFinite(rawLimit) && rawLimit > 0 ? clamp(rawLimit, this.floor, this.hard) : null;
+    this.limitAt = clamp(number(s.limitAt, 0), 0, now);
+    this.lastChange = clamp(number(s.lastChange, 0), 0, now);
+    this.classBaselines = new Map();
+    if (s.classBaselines && typeof s.classBaselines === 'object' && !Array.isArray(s.classBaselines)) {
+      for (const [k, v] of Object.entries(s.classBaselines)) {
+        if (this.classBaselines.size >= MAX_CLASSES || FORBIDDEN_KEYS.has(k) || !k) continue;
+        const ms = number(v, NaN);
+        if (Number.isFinite(ms) && ms > 0 && ms <= BUCKETS.at(-1)) this.classBaselines.set(k, ms);
+      }
+    }
+    this.classPending = new Map();
+    this._clock = now;
     this.last = -Infinity;
     this.seq = Promise.resolve();
     this.streak = this.pressureWindows = 0;
     this.lastWindow = null;
-    this.reset(d.now());
+    this.reset(now);
+  }
+  _now() {
+    const raw = this.d.now();
+    const now = Number.isFinite(raw) ? raw : this._clock;
+    if (now < this._clock) {
+      const back = this._clock - now;
+      if (this.backoff > 0) this.backoff = Math.max(0, this.backoff - back);
+      if (Number.isFinite(this.last) && this.last > now) this.last -= back;
+      if (this.since > now) this.since = Math.max(0, this.since - back);
+      if (this.lastChange > now) this.lastChange = Math.max(0, this.lastChange - back);
+      if (this.limitAt > now) this.limitAt = Math.max(0, this.limitAt - back);
+    }
+    this._clock = now;
+    return now;
   }
   reset(now) {
-    this.since = Math.max(now, this.backoff);
+    const t = Number.isFinite(now) ? now : this._clock;
+    this.since = Math.max(t, this.backoff);
     this.n = this.ok = this.transient = this.pressure = this.discovery = this.refresh = 0;
     this.latencies = [];
+    this.classSamples = new Map();
+    this.unclassifiedSamples = [];
     this.waitHist = BUCKETS.map(() => 0);
     this.timed = this.waitCount = 0;
   }
-  paused() { return !this.hard || this.d.now() < this.backoff; }
+  paused() { return !this.hard || this._now() < this.backoff; }
   // Pozadie vlastnej stránky (jej vlastné fetch/WS časovače) čerpá ten istý rozpočet: efektívne tempo
   // vlastných požiadaviek je current − background. Rozpočet zjedený pozadím = žiadne vlastné požiadavky,
   // kým sa pozadie neukončí (zavretie karty) alebo nezníži; zákaz sa preveruje pravidelne.
-  setBackground(rps) { this.background = Math.max(0, Number(rps) || 0); }
+  setBackground(rps) {
+    if (rps === Infinity) { this.background = Infinity; return; }
+    this.background = Math.max(0, number(rps, 0));
+  }
   effective() { return Math.max(0, this.current - (this.background || 0)); }
   async pace(isOff) {
     // Počas čakania sa tempo aj zákaz môže zmeniť, napr. pri súbežnej odpovedi.
     const permit = this.seq.then(async () => {
       while (!isOff() && !this.paused()) {
         const eff = this.effective();
-        if (eff <= 1e-9) { await this.d.sleep(5000); continue; }
-        const wait = this.margin / eff - (this.d.now() - this.last);
-        if (wait <= 1e-6) { this.last = this.d.now(); return true; }
+        if (!Number.isFinite(eff) || eff <= 1e-9) { await this.d.sleep(5000); continue; }
+        const now = this._now();
+        const wait = this.margin / eff - (now - this.last);
+        if (!Number.isFinite(wait) || wait <= 1e-6) { this.last = now; return true; }
         await this.d.sleep(Math.min(60_000, Math.ceil(wait * 1000)));
       }
       return false;
@@ -83,26 +147,95 @@ export class AdaptiveRate {
     this.seq = permit.catch(() => {});
     return permit;
   }
+  _recordClass(key, ms) {
+    if (typeof key !== 'string' || !key || FORBIDDEN_KEYS.has(key)) return false;
+    let arr = this.classSamples.get(key);
+    if (!arr) {
+      if (this.classSamples.size >= MAX_CLASSES) return false;
+      arr = [];
+      this.classSamples.set(key, arr);
+    }
+    arr.push(ms);
+    return true;
+  }
   // Pri CDP prideľuje permit až prehliadač; stena okolo evaluateAsync nie je latencia zdroja.
   useTransportTiming() { this.transportTimed = true; }
-  recordTransportTiming(queueWaitMs, requestLatencyMs) {
+  recordTransportTiming(queueWaitMs, requestLatencyMs, latencyClass = null) {
     if (!this.transportTimed || !Number.isFinite(requestLatencyMs) || requestLatencyMs < 0) return;
     this.latencies.push(requestLatencyMs);
     this.timed++;
+    if (!this._recordClass(latencyClass, requestLatencyMs)) {
+      this.unclassifiedSamples.push(requestLatencyMs);
+    }
     if (Number.isFinite(queueWaitMs) && queueWaitMs >= 0) {
       addSample(this.waitHist, queueWaitMs);
       this.waitCount++;
     }
   }
   latencyExceeded(p95) {
-    return this.baseline && p95 > Math.max(this.baseline * 1.8, this.baseline + 150);
+    if (this.classSamples.size === 0) {
+      return Boolean(this.baseline && Number.isFinite(p95) && p95 > Math.max(this.baseline * 1.8, this.baseline + 150));
+    }
+    const singleFallback = this.classSamples.size === 1 && this.classBaselines.size === 0 && this.unclassifiedSamples.length === 0;
+    let slow = 0, checked = 0;
+    for (const [key, values] of this.classSamples) {
+      const base = this.classBaselines.get(key) ?? (singleFallback ? this.baseline : 0);
+      if (!values.length || !base) continue;
+      const threshold = Math.max(1.8 * base, base + 150);
+      let over = 0;
+      for (const ms of values) if (ms > threshold) over++;
+      if (over >= 2 && over * 20 > values.length) return true;
+      slow += over;
+      checked += values.length;
+    }
+    if (this.unclassifiedSamples.length && this.baseline) {
+      const threshold = Math.max(1.8 * this.baseline, this.baseline + 150);
+      for (const ms of this.unclassifiedSamples) if (ms > threshold) slow++;
+      checked += this.unclassifiedSamples.length;
+    }
+    return checked > 0 && slow * 20 > checked;
   }
-  learnLatency(p95) {
-    this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * p95 : p95;
+  learnLatency(p95, braked = false) {
+    if (Number.isFinite(p95) && p95 >= 0) {
+      const capped = Math.min(p95, BUCKETS.at(-1));
+      if (!braked || capped * this.current <= 1000) {
+        this.baseline = this.baseline ? 0.8 * this.baseline + 0.2 * capped : capped;
+      }
+    }
+    for (const [key, values] of this.classSamples) {
+      if (!values.length) continue;
+      if (values.length >= 20) {
+        const tail = Math.min(BUCKETS.at(-1), values.slice().sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1]);
+        if (!braked || tail * this.current <= 1000) {
+          const prev = this.classBaselines.get(key);
+          this.classBaselines.set(key, prev ? 0.8 * prev + 0.2 * tail : tail);
+          this.classPending.delete(key);
+        }
+      } else {
+        const batchTail = Math.min(BUCKETS.at(-1), values.slice().sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1]);
+        if (braked && batchTail * this.current > 1000) continue;
+        let pend = this.classPending.get(key);
+        if (!pend) {
+          if (this.classPending.size >= MAX_CLASSES) continue;
+          pend = [];
+          this.classPending.set(key, pend);
+        }
+        pend.push(...values);
+        if (pend.length >= 20) {
+          const tail = Math.min(BUCKETS.at(-1), pend.slice().sort((a, b) => a - b)[Math.ceil(0.95 * pend.length) - 1]);
+          if (!braked || tail * this.current <= 1000) {
+            const prev = this.classBaselines.get(key);
+            this.classBaselines.set(key, prev ? 0.8 * prev + 0.2 * tail : tail);
+          }
+          this.classPending.delete(key);
+        }
+      }
+    }
   }
   observe(startedAt, outcome, kind, demand = false, retry = 0) {
     if (outcome === 'no_request') return;
-    const now = this.d.now();
+    const now = this._now();
+    const r = sanitizeRetry(retry);
     if (this.endGap) this.last = now;
     this.n++;
     if (kind === 'discovery') this.discovery++;
@@ -111,8 +244,10 @@ export class AdaptiveRate {
     if (outcome === 'ok') {
       this.ok++;
       if (!this.transportTimed && Number.isFinite(startedAt)) {
-        this.latencies.push(Math.max(0, (now - startedAt) * 1000));
+        const ms = Math.max(0, (now - startedAt) * 1000);
+        this.latencies.push(ms);
         this.timed++;
+        if (!this._recordClass(kind, ms)) this.unclassifiedSamples.push(ms);
       }
     }
     if (outcome === 'transient') { this.streak++; this.transient++; }
@@ -120,23 +255,23 @@ export class AdaptiveRate {
     if (outcome === 'restricted') { this.pressureWindows = 0; return; }
     if (this.paused()) {
       // Súbežná odpoveď môže predĺžiť pauzu, nie znovu znížiť tempo.
-      if (outcome === 'transient' && now + retry > this.backoff) {
-        this.backoff = now + retry;
+      if (outcome === 'transient' && now + r > this.backoff) {
+        this.backoff = now + r;
         this.save();
         this.reset(this.backoff);
       }
       return;
     }
-    if (outcome === 'transient' && (retry > 0 || this.streak >= 3)) {
+    if (outcome === 'transient' && (r > 0 || this.streak >= 3)) {
       this.lastWindow = this.stats(now);
-      this.brake(now, retry > 0 ? 'retry_after' : 'transient_errors', retry);
+      this.brake(now, r > 0 ? 'retry_after' : 'transient_errors', r);
     } else if (now - this.since >= this.windowSec) {
       const m = this.lastWindow = this.stats(now);
       const timingReady = !this.transportTimed || this.timed >= 20;
       if (this.n >= 20 && this.transient / this.n >= 0.05) this.brake(now, 'transient_errors');
       else if (timingReady && this.n >= 20 && this.latencyExceeded(m.latency_ms.p95)) {
         // Na minime sa tempo už nezníži. Uč sa aj tu, len ak všetko uspelo v rámci rozpočtu p95.
-        if (this.current === this.floor && this.ok === this.n && m.latency_ms.p95 * this.current <= 1000)
+        if (this.current === this.floor && this.ok === this.n)
           this.learnLatency(m.latency_ms.p95, true);
         this.brake(now, 'latency');
       } else if (timingReady && this.n >= 20 && m.latency_ms.p95 !== null && m.success_rate >= 0.98) {
@@ -161,11 +296,12 @@ export class AdaptiveRate {
   // Explicitný aplikačný limit zdroja (napr. 429 API_RATE_LIMIT_REACHED): brzda s pauzou podľa Retry-After
   // a naučený strop 90 % tempa, pri ktorom limit prišiel – rast tempa ho potom znovu neprekročí.
   rateLimited(startedAt, kind, retry) {
-    const now = this.d.now();
+    const now = this._now();
+    const r = sanitizeRetry(retry);
     this.observe(startedAt, 'restricted', kind);
     if (this.paused()) {
       // Súbežná odpoveď 429 počas už aktívnej pauzy môže pauzu len predĺžiť, nikdy nie opakovane rezať tempo/limit.
-      const until = now + (Number(retry) || 0);
+      const until = now + r;
       if (until > this.backoff) {
         this.backoff = until;
         this.save();
@@ -177,14 +313,16 @@ export class AdaptiveRate {
     this.limit = Math.max(this.floor, this.current * 0.9);
     this.limitAt = now;
     this.lastWindow = this.stats(now);
-    this.brake(now, 'retry_after', retry);   // spoločný slovník dôvodov (Inspector iné nezobrazí)
+    this.brake(now, 'retry_after', r);   // spoločný slovník dôvodov (Inspector iné nezobrazí)
   }
   brake(now, reason, retry = 0) {
+    const t = Number.isFinite(now) ? now : this._now();
+    const r = sanitizeRetry(retry);
     this.strikes = Math.min(8, this.strikes + 1);
-    this.backoff = now + Math.max(retry, Math.min(300, 5 * 2 ** (this.strikes - 1)));
+    this.backoff = t + Math.max(r, Math.min(300, 5 * 2 ** (this.strikes - 1)));
     this.pressureWindows = this.streak = 0;
     const next = Math.max(this.floor, this.current * 0.75);
-    this.change(now, next, Math.max(this.initial, Math.min(this.ceiling, next)), reason);
+    this.change(t, next, Math.max(this.initial, Math.min(this.ceiling, next)), reason);
     this.reset(this.backoff);
   }
   change(now, next, ceiling, reason, extra) {
@@ -197,16 +335,23 @@ export class AdaptiveRate {
     this.save(extra);
   }
   save(extra = {}) {
-    if (this.d.save) this.d.save({...extra, adaptive_rate: {current: this.current, ceiling: this.ceiling, backoff: this.backoff,
-      strikes: this.strikes, baseline: this.baseline, adjustments: this.adjustments.slice(), lastChange: this.lastChange,
-      ...(this.limit === null ? {} : {limit: this.limit, limitAt: this.limitAt})}});
+    if (this.d.save) {
+      const classBaselines = this.classBaselines.size ? Object.fromEntries(this.classBaselines) : null;
+      this.d.save({...extra, adaptive_rate: {current: this.current, ceiling: this.ceiling, backoff: this.backoff,
+        strikes: this.strikes, baseline: this.baseline, adjustments: this.adjustments.slice(), lastChange: this.lastChange,
+        ...(classBaselines ? {classBaselines} : {}),
+        ...(this.limit === null ? {} : {limit: this.limit, limitAt: this.limitAt})}});
+    }
   }
   restrict(startedAt, kind, cap, until) {
     this.observe(startedAt, 'restricted', kind);
-    const now = this.d.now(), next = clamp(cap, this.floor, this.current);
+    const now = this._now();
+    const safeCap = number(cap, this.floor);
+    const next = clamp(safeCap, this.floor, this.current);
+    const safeUntil = Number.isFinite(Number(until)) ? Math.max(now, Number(until)) : now;
     this.lastWindow = this.stats(now);
-    this.change(now, next, this.ceiling, 'access_restricted', {cap: next, blockedUntil: until});
-    this.reset(until);
+    this.change(now, next, this.ceiling, 'access_restricted', {cap: next, blockedUntil: safeUntil});
+    this.reset(safeUntil);
   }
   stats(now) {
     const samples = this.latencies.sort((a, b) => a - b);
@@ -214,14 +359,14 @@ export class AdaptiveRate {
       p95: samples[Math.ceil(this.timed * 0.95) - 1] ?? null};
     const observed = this.n / Math.max(1, now - this.since);
     return {sample_count: this.n, sample_sec: Math.max(0, now - this.since), observed_rps: round(observed),
-      utilization: this.current ? round(Math.min(1, observed * this.margin / this.current)) : null, success_rate: this.n ? this.ok / this.n : null,
+      utilization: this.current ? round(Math.min(1, Math.max(0, observed * this.margin / this.current))) : null, success_rate: this.n ? this.ok / this.n : null,
       error_rate: this.n ? 1 - this.ok / this.n : null, latency_ms: latency,
       request_latency_ms: {...latency, count: this.timed},
       queue_wait_ms: {p50: quantile(this.waitHist, this.waitCount, 0.5), p95: quantile(this.waitHist, this.waitCount, 0.95), count: this.waitCount},
       allocation: {discovery: this.discovery, refresh: this.refresh}};
   }
   snapshot(workload = null) {
-    const now = this.d.now();
+    const now = this._now();
     const sample = this.lastWindow && now - this.since < this.windowSec && this.n < 20 ? this.lastWindow : this.stats(now);
     return {...sample, initial_rps: this.initial, current_rps: this.current, adaptive_ceiling_rps: this.ceiling,
       hard_max_rps: this.hard, ...(this.limit === null ? {} : {learned_limit_rps: this.limit}), backoff_until: now < this.backoff ? this.backoff : null, last_adjustment: this.adjustments.at(-1) || null,

@@ -7,23 +7,25 @@ const WINDOW = 300, LIMIT = 10;
 export const initial401State = () => ({version: 1, events: [], pauseUntil: 0, last: null, stopped: false});
 const list = 'GetWebStandardEvents', detail = 'GetWebStandardEventExt';
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+const isUuid = s => typeof s === 'string' && uuid.test(s);
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const time = t => Number.isFinite(t) && t >= 0;
 const opName = ep => ep === INIT_API ? 'GetLiveInitData' : ep;
-const validScope = s => /^(?:GetWebStandardEvents:\d{1,10}|GetWebStandardEventExt:\d{1,16}|GetWebStandardCategories|GetLiveInitData)$/.test(s);
+const validScope = s => typeof s === 'string' && /^(?:GetWebStandardEvents:\d{1,10}|GetWebStandardEventExt:\d{1,16}|GetWebStandardCategories|GetLiveInitData)$/.test(s);
 export function deniedScope(ep, body) {
-  const op = opName(ep);
-  const scope = op === list ? `${op}:${body.CategoryID}` : op === detail ? `${op}:${body.EventID}` : op;
+  const op = typeof ep === 'string' ? opName(ep) : '';
+  const scope = op === list ? `${op}:${body?.CategoryID}` : op === detail ? `${op}:${body?.EventID}` : op;
   if (!validScope(scope)) throw new Error('Neznámy rozsah požiadavky SYNOTtip');
   return scope;
 }
 
 function check(s) {
   if (s?.version !== 1 || typeof s.stopped !== 'boolean' || !time(s.pauseUntil) || !Array.isArray(s.events)
-      || !s.events.every(e => Array.isArray(e) && e.length === 4 && uuid.test(e[0]) && time(e[1]) && validScope(e[2]) && time(e[3]))
-      || new Set(s.events.map(e => e[0])).size !== s.events.length
+      || !s.events.every(e => Array.isArray(e) && e.length === 4 && isUuid(e[0]) && time(e[1]) && validScope(e[2]) && time(e[3]))
+      || new Set(s.events.map(e => e[0].toLowerCase())).size !== s.events.length
       || (s.last === null ? s.stopped || s.events.length !== 0 || s.pauseUntil !== 0 :
-        !time(s.last?.at) || !['GetLiveInitData', 'GetWebStandardCategories', list, detail].includes(s.last.operation)
+        !s.last || typeof s.last !== 'object' || Array.isArray(s.last)
+        || !time(s.last.at) || !['GetLiveInitData', 'GetWebStandardCategories', list, detail].includes(s.last.operation)
         || s.last.endpoint !== apiPath(s.last.operation === 'GetLiveInitData' ? INIT_API : s.last.operation)
         || ![s.last.category,s.last.skip,s.last.top].every(v => v === null || integer(v))
         || ![null,'full','F2'].includes(s.last.mode) || !integer(s.last.game_ids)
@@ -53,14 +55,17 @@ export class SynottipAuth401 {
     return {times, count: times.length, remaining: Math.max(0, LIMIT - times.length), stopped, last,
       storage_error: this.storageError === true, paused_until: this.paused ? pauseUntil : null};
   }
-  record({id, at, status, scope, operation, category, skip, top, mode, game_ids}, retry, cadence = 15) {
+  record(obs, retry, cadence = 15) {
+    if (!obs || typeof obs !== 'object') throw new Error('Neplatný pôvod pozorovania SYNOTtip 401');
+    const {id, at, status, scope, operation, category, skip, top, mode, game_ids} = obs;
     const n = this.now();
-    if (status !== 401 || !uuid.test(id) || !time(at) || at > n || !time(retry)
+    if (status !== 401 || !isUuid(id) || !time(at) || at > n || !time(retry)
         || !time(cadence) || !validScope(scope) || scope.split(':')[0] !== operation) throw new Error('Neplatný pôvod pozorovania SYNOTtip 401');
-    if (this.s.events.some(e => e[0] === id) && at > n - WINDOW) return 'duplicate';
+    const idNorm = id.toLowerCase();
+    if (this.s.events.some(e => e[0].toLowerCase() === idNorm) && at > n - WINDOW) return 'duplicate';
     if (at <= n - WINDOW) return 'expired';
     const events = this.s.events.filter(e => e[1] > n - WINDOW);
-    events.push([id, at, scope, at + Math.min(WINDOW, cadence)]);
+    events.push([idNorm, at, scope, at + Math.min(WINDOW, cadence)]);
     const stop = !this.stopped && events.length >= LIMIT;
     const last = {at, operation, endpoint: apiPath(operation === 'GetLiveInitData' ? INIT_API : operation),
       category: integer(category) ? category : null, skip: integer(skip) ? skip : null, top: integer(top) ? top : null,

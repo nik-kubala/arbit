@@ -62,4 +62,23 @@ assert.equal(observed([header('Location','https://secretUser:secretPass@sport.sy
 assert.equal(observed([header('Location','data:,secret')]).relation,'invalid');
 assert.equal(observed([header('Location','/login'),header('Location','/sk')]).relation,'ambiguous');
 assert.equal(observed([],200).relation,'absent');
+// Regresia: null/poškodená CDP udalosť a hlavičky nesmú zhodiť pozorovateľ ani prepustiť case-insensitive CF-Mitigated.
+{
+  const s = new EventEmitter(), rows = [];
+  observeSynottipDocument(s, 'main', origin, r => rows.push(r));
+  s.emit('Fetch.requestPaused', null, null);
+  s.emit('Fetch.requestPaused', {frameId: 'main', resourceType: 'Document', request: null, responseStatusCode: 302}, null);
+  assert.equal(rows.length, 0);
+  s.emit('Fetch.requestPaused', {
+    ...base,
+    responseHeaders: [null, {name: null, value: 'secretX'}, {name: 123, value: 'secretY'},
+      {name: 'Content-Type', value: 42}, {name: 'CF-Mitigated', value: ' Challenge '},
+      {name: 'Location', value: '/sk/login?token=secretZ'}],
+  }, null);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].challenge, true, 'CF-Mitigated musí byť case-insensitive a orezané');
+  assert.equal(rows[0].mime, null);
+  assert.equal(rows[0].location, origin + '/sk/login');
+  assert.ok(!JSON.stringify(rows).includes('secret'));
+}
 console.log('SYNOTtip document: root response only, single receipt, sanitized redirect, missing/ambiguous target and challenge OK');

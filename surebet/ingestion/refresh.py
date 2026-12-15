@@ -54,6 +54,15 @@ class BoostItem:
     candidate_id: str | None = None
 
 
+def _is_finite_num(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
+
+
 def parse_boost_payload(body: Mapping[str, Any], *, max_ids: int = 200) -> tuple[str, list[str], list[BoostItem]]:
     """Prijíma pôvodný tvar `{"bookmaker", "fixtures"}` aj rozšírený `surebet-boost/2` s `items`."""
     if not isinstance(body, Mapping):
@@ -89,7 +98,7 @@ def parse_boost_payload(body: Mapping[str, Any], *, max_ids: int = 200) -> tuple
                 raise ValueError("market_ids musí byť zoznam")
             mids = tuple(str(m) for m in mids_raw if isinstance(m, str) and m)
             ttl = row.get("ttl_sec", 120.0)
-            if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl <= 0:
+            if not _is_finite_num(ttl) or ttl <= 0:
                 raise ValueError("ttl_sec musí byť kladné číslo")
             if fid not in seen and len(ids) < max_ids:
                 seen.add(fid)
@@ -171,7 +180,7 @@ class RefreshRequest:
         if isinstance(deadline_ms, bool) or not isinstance(deadline_ms, int) or not 100 <= deadline_ms <= MAX_DEADLINE_MS:
             raise ValueError(f"deadline_ms musí byť celé číslo v [100, {MAX_DEADLINE_MS}]")
         max_age = body.get("max_confirmed_age_sec", DEFAULT_MAX_CONFIRMED_AGE_SEC)
-        if isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or not math.isfinite(max_age) or max_age < 0:
+        if not _is_finite_num(max_age) or max_age < 0:
             raise ValueError("max_confirmed_age_sec musí byť nezáporné konečné číslo")
         req_id = body.get("request_id")
         if req_id is not None and (not isinstance(req_id, str) or not req_id.strip()):
@@ -236,20 +245,34 @@ class RefreshResult:
 
     @classmethod
     def from_json(cls, body: Mapping[str, Any]) -> "RefreshResult":
+        if not isinstance(body, Mapping):
+            return cls(request_id="", candidate_id=None, bookmaker="", fixture_id="",
+                       status=STATUS_ERROR, source_state="UNKNOWN", error="malformed_refresh_result")
         status = str(body.get("status") or STATUS_ERROR)
         if status not in VALID_REFRESH_STATUSES:
             status = STATUS_ERROR
         markets = body.get("markets") if isinstance(body.get("markets"), Mapping) else {}
+        raw_elapsed = body.get("elapsed_ms")
+        elapsed_ms = 0
+        if raw_elapsed is not None and not isinstance(raw_elapsed, bool):
+            try:
+                f_el = float(raw_elapsed)
+                if math.isfinite(f_el):
+                    elapsed_ms = max(0, int(f_el))
+            except (TypeError, ValueError, OverflowError):
+                elapsed_ms = 0
+        raw_confirmed = body.get("fixture_confirmed_at")
+        confirmed_at = float(raw_confirmed) if _is_finite_num(raw_confirmed) else None
         return cls(
             request_id=str(body.get("request_id") or ""),
-            candidate_id=body.get("candidate_id"),
+            candidate_id=body.get("candidate_id") if isinstance(body.get("candidate_id"), str) else None,
             bookmaker=str(body.get("bookmaker") or ""),
             fixture_id=str(body.get("fixture_id") or ""),
             status=status,
             source_state=str(body.get("source_state") or "UNKNOWN"),
             deduplicated=bool(body.get("deduplicated", False)),
-            elapsed_ms=int(body.get("elapsed_ms") or 0),
-            fixture_confirmed_at=body.get("fixture_confirmed_at"),
+            elapsed_ms=elapsed_ms,
+            fixture_confirmed_at=confirmed_at,
             markets={str(k): dict(v) for k, v in markets.items() if isinstance(v, Mapping)},
             matched_requested_markets=bool(body.get("matched_requested_markets", False)),
             matched_requested_selections=bool(body.get("matched_requested_selections", False)),
@@ -315,7 +338,7 @@ def fixture_satisfies_fresh_enough(fx: Fixture | None, req: RefreshRequest, now:
             return False
         m_obj = by_id.get(mid)
         eff_age = (m_obj.max_age if m_obj is not None and m_obj.max_age is not None else fx.max_age)
-        if now - at > eff_age:
+        if not _is_finite_num(eff_age) or eff_age <= 0 or now - at > eff_age:
             return False
     return True
 
@@ -398,7 +421,8 @@ class RefreshCoordinator:
                 wait_pair = existing
             else:
                 last_at = self._last_done.get(key, 0.0)
-                if not req.requires_new_source_confirmation and self._cooldown_sec > 0 and (t0 - last_at) < self._cooldown_sec:
+                if (not req.requires_new_source_confirmation and self._cooldown_sec > 0
+                        and 0.0 <= (t0 - last_at) < self._cooldown_sec):
                     m_map, ok_m, ok_s = extract_market_confirmations(
                         current_fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
                     return RefreshResult(
@@ -440,6 +464,7 @@ class RefreshCoordinator:
 
         ev, box = wait_pair
         dispatched = True
+        result: RefreshResult | None = None
         try:
             outcome = perform_refresh(req)
             if outcome is None:

@@ -1057,5 +1057,22 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     assert.equal(dupCalls <= 1, true, 'rovnaké ID cez verify aj prioritu = najviac jedna sieťová požiadavka: ' + dupCalls);
   }
 }
+// Regresia: trimNike a nextPriority pri null/nepoľových prvkoch a zmiešaných dĺžkach riadkov plánu nesmú spadnúť ani produkovať NaN.
+{
+  const trimmed = trimNike({
+    markets: [null, {marketId: 1, name: 123}, {marketId: 2, name: 'Zápas'}],
+    sportEvents: 'bad',
+    bets: [null, {marketId: 2, betId: 'b1'}],
+  });
+  assert.deepEqual(trimmed.sportEvents, []);
+  assert.equal(trimmed.markets.length, 1);
+  assert.equal(trimmed.bets.length, 1);
+  const w = world(() => ({sportEvents: [], markets: [], bets: []}));
+  w.plan.detail = {nike: [['101', w.t - 10, 1, w.t + 3600, 3, w.t - 200, 0, 0, 5], ['102', w.t - 10, 1]]};
+  const c = new NikeCollector(w.d);
+  const rows = c.rows();
+  assert.equal(rows[1].capture, 0, 'krátky riadok pri zmiešanom pláne musí mať konečné capture');
+  assert.ok(c.nextPriority(rows, w.t, new Set()) !== null);
+}
 
 console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2)');

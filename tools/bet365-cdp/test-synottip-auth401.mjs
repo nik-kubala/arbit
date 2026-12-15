@@ -24,6 +24,10 @@ try {
   assert.equal(window.held(op, {CategoryID: '28', Skip: 100}), true);
   assert.equal(window.held(op, {CategoryID: '31', Skip: 100}), false);
   assert.equal(window.record(first, 0), 'duplicate');
+  assert.equal(window.record({...first, id: first.id.toUpperCase()}, 0), 'duplicate', 'UUID dedup musí byť case-insensitive');
+  assert.throws(() => window.record({...first, id: [randomUUID()]}, 0), /Neplatný pôvod/);
+  assert.throws(() => deniedScope(op, null), /Neznámy rozsah/);
+  assert.throws(() => window.record(null, 0), /Neplatný pôvod/);
   window = load();
   assert.equal(window.record(first, 0), 'duplicate');
   assert.equal(window.snapshot().last.skip, 100);

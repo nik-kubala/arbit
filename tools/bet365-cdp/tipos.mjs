@@ -115,13 +115,24 @@ export function eventCount(b64, missing = 0) {
   try {
     const b = bytes(b64);
     let p = 0;
-    const vi = () => { let r = 0, s = 1, x; do { x = b[p++]; r += (x & 127) * s; s *= 128; } while (x & 128); return r; };
+    const vi = () => {
+      let r = 0, s = 1, x, n = 0;
+      do {
+        if (p >= b.length || ++n > 10) throw new Error('pb');
+        x = b[p++];
+        r += (x & 127) * s;
+        s *= 128;
+      } while (x & 128);
+      if (!Number.isFinite(r)) throw new Error('pb');
+      return r;
+    };
     while (p < b.length) {
       const tag = vi(), f = Math.floor(tag / 8), w = tag & 7;
+      if (f <= 0) return -1;
       if (w === 0) { const v = vi(); if (f === 3) return v; }
-      else if (w === 2) { const len = vi(); p += len; }      // pozor: „p += vi()“ by použilo starú hodnotu p
-      else if (w === 5) p += 4;
-      else if (w === 1) p += 8;
+      else if (w === 2) { const len = vi(); if (!Number.isSafeInteger(len) || len < 0 || p + len > b.length) return -1; p += len; }
+      else if (w === 5) { if (p + 4 > b.length) return -1; p += 4; }
+      else if (w === 1) { if (p + 8 > b.length) return -1; p += 8; }
       else return -1;
     }
     return missing;
@@ -130,14 +141,26 @@ export function eventCount(b64, missing = 0) {
 
 // Pole protobuf správy -> [[číslo poľa, Buffer | číslo]]; wire 5/1 sa preskočí (v schéme nie sú).
 const fields = b => {
+  if (!Buffer.isBuffer(b)) throw new Error('pb');
   const out = []; let p = 0;
-  const vi = () => { let r = 0, s = 1, x; do { if (p >= b.length) throw new Error('pb'); x = b[p++]; r += (x & 127) * s; s *= 128; } while (x & 128); return r; };
+  const vi = () => {
+    let r = 0, s = 1, x, n = 0;
+    do {
+      if (p >= b.length || ++n > 10) throw new Error('pb');
+      x = b[p++];
+      r += (x & 127) * s;
+      s *= 128;
+    } while (x & 128);
+    if (!Number.isFinite(r)) throw new Error('pb');
+    return r;
+  };
   while (p < b.length) {
-    const tag = vi(), f = tag >> 3, w = tag & 7;
+    const tag = vi(), f = Math.floor(tag / 8), w = tag & 7;
+    if (f <= 0) throw new Error('pb');
     if (w === 0) out.push([f, vi()]);
-    else if (w === 2) { const n = vi(); if (p + n > b.length) throw new Error('pb'); out.push([f, b.subarray(p, p + n)]); p += n; }
-    else if (w === 5) { out.push([f, 0]); p += 4; }
-    else if (w === 1) { out.push([f, 0]); p += 8; }
+    else if (w === 2) { const n = vi(); if (!Number.isSafeInteger(n) || n < 0 || p + n > b.length) throw new Error('pb'); out.push([f, b.subarray(p, p + n)]); p += n; }
+    else if (w === 5) { if (p + 4 > b.length) throw new Error('pb'); out.push([f, 0]); p += 4; }
+    else if (w === 1) { if (p + 8 > b.length) throw new Error('pb'); out.push([f, 0]); p += 8; }
     else throw new Error('pb');
   }
   return out;
@@ -293,6 +316,7 @@ class SynottipRate extends AdaptiveRate {
     super(...args);
     const saved = this.d.load?.()?.synottip_latency;
     this.references = {football: 1500, lists: 120, detail: this.baseline || 120};
+    this.pendingSamples = {football: [], lists: [], detail: []};
     for (const key of Object.keys(this.references)) {
       const ms = saved?.[key];
       if (Number.isFinite(ms) && ms > 0 && ms <= FETCH_TIMEOUT * 1000) this.references[key] = ms;
@@ -303,8 +327,8 @@ class SynottipRate extends AdaptiveRate {
     this.samples = {football: [], lists: [], detail: [], unknown: []};
   }
   latencyClass(request) {
+    if (!request || request.method !== 'POST') return;
     const prefix = SITES.synottip.origin + API;
-    if (request.method !== 'POST') return;
     if (request.url === prefix + 'GetWebStandardEventExt') return 'detail';
     if (request.url !== prefix + 'GetWebStandardEvents' || !request.postData) return;
     try {
@@ -315,7 +339,10 @@ class SynottipRate extends AdaptiveRate {
   recordTransportTiming(queue, ms, key = 'unknown') {
     const before = this.timed;
     super.recordTransportTiming(queue, ms);
-    if (this.timed > before) this.samples[key].push(ms);
+    if (this.timed > before) {
+      const bucket = typeof key === 'string' && Object.hasOwn(this.samples, key) ? key : 'unknown';
+      this.samples[bucket].push(ms);
+    }
   }
   latencyExceeded(p95) {
     if (!this.transportTimed || this.samples.unknown.length === this.timed) return super.latencyExceeded(p95);
@@ -334,14 +361,29 @@ class SynottipRate extends AdaptiveRate {
     return slow * 20 > this.timed;
   }
   learnLatency(p95, braked) {
-    super.learnLatency(p95);
+    super.learnLatency(p95, braked);
     const next = {...this.references};
     for (const key of Object.keys(next)) {
       const values = this.samples[key];
-      if (values.length < 20) continue;
-      const tail = values.sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1];
-      // Na minime musí do rozpočtu vojsť aj samotná menšinová trieda.
-      if (!braked || tail * this.current <= 1000) next[key] = 0.8 * next[key] + 0.2 * tail;
+      if (!values.length) continue;
+      if (values.length >= 20) {
+        const tail = Math.min(FETCH_TIMEOUT * 1000, values.slice().sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1]);
+        // Na minime musí do rozpočtu vojsť aj samotná menšinová trieda.
+        if (!braked || tail * this.current <= 1000) {
+          next[key] = 0.8 * next[key] + 0.2 * tail;
+          this.pendingSamples[key] = [];
+        }
+      } else {
+        const batchTail = Math.min(FETCH_TIMEOUT * 1000, values.slice().sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1]);
+        if (braked && batchTail * this.current > 1000) continue;
+        const pend = this.pendingSamples[key];
+        pend.push(...values);
+        if (pend.length >= 20) {
+          const tail = Math.min(FETCH_TIMEOUT * 1000, pend.slice().sort((a, b) => a - b)[Math.ceil(0.95 * pend.length) - 1]);
+          if (!braked || tail * this.current <= 1000) next[key] = 0.8 * next[key] + 0.2 * tail;
+          this.pendingSamples[key] = [];
+        }
+      }
     }
     this.references = next;
   }

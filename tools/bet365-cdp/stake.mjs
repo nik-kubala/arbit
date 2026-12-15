@@ -82,7 +82,11 @@ export const fetchExpression = (query, variables) => `(async () => { try {
 // identity sa nezahodí: trh je inštancia (extId) v šablóne (extId) so špecifikátormi, výber má extId.
 const trimTeams = ts => Array.isArray(ts) ? ts.map(t => ({name: t && t.name, qualifier: t && t.qualifier})) : null;
 export function trimFixture(f) {
-  const d = f && f.data || {};
+  if (!f || typeof f !== 'object') {
+    return {id: null, slug: null, name: null, status: null, provider: null, extId: null,
+      data: {__typename: null, startTime: null, isOutright: null, teams: null, competitors: null}, group: []};
+  }
+  const d = f.data && typeof f.data === 'object' ? f.data : {};
   return {
     id: f.id ?? null, slug: f.slug ?? null, name: f.name ?? null, status: f.status ?? null,
     provider: f.provider ?? null, extId: f.extId ?? null,
@@ -146,17 +150,20 @@ const sameMarket = (a, b) => a.status === b.status && a.tpl === b.tpl && a.spec 
 // nezaznamená – meno nie je identita a nesmie sa použiť ako presný dôkaz.
 const rowMarkets = (row, at) => {
   const out = new Map();
-  for (const g of row.group || []) for (const t of g.templates || []) {
-    for (const m of (t && t.markets) || []) {
-      const key = mkeyOf(t && t.extId, m && m.specifiers, m && m.extId);
+  if (!row || typeof row !== 'object' || !Array.isArray(row.group)) return out;
+  for (const g of row.group) if (g && Array.isArray(g.templates)) for (const t of g.templates) {
+    if (!t || !Array.isArray(t.markets)) continue;
+    for (const m of t.markets) {
+      if (!m || typeof m !== 'object') continue;
+      const key = mkeyOf(t.extId, m.specifiers, m.extId);
       const sels = new Map();
-      for (const o of (m && m.outcomes) || []) {
+      for (const o of Array.isArray(m.outcomes) ? m.outcomes : []) {
         const oid = extIdVal(o && o.extId);
         if (oid === null) continue;
         sels.set(String(oid), {active: !!(o && o.active), odds: o && o.odds});
       }
-      const rec = {at, status: String((m && m.status) || ''), tpl: String(extIdVal(t && t.extId) ?? ''),
-        spec: String((m && m.specifiers) ?? ''), sels};
+      const rec = {at, status: String(m.status || ''), tpl: String(extIdVal(t.extId) ?? ''),
+        spec: String(m.specifiers ?? ''), sels};
       const prev = out.get(key);
       if (!prev) out.set(key, rec);
       else if (prev.conflict || !sameMarket(prev, rec)) out.set(key, {...rec, sels: new Map(), conflict: true});
@@ -302,7 +309,15 @@ export class StakeCollector {
     }
     if (r.s === 'redirect' || restrictedStatus(r.s)) {
       this.stat.lastStatus = r.s;
-      this.blockedUntil = this.last + Math.max(1800, retry);
+      const until = this.last + Math.max(1800, retry);
+      if (this.last < this.blockedUntil) {
+        if (until > this.blockedUntil) {
+          this.blockedUntil = until;
+          this.d.save && this.d.save({blockedUntil: this.blockedUntil});
+        }
+        return null;
+      }
+      this.blockedUntil = until;
       this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       this.d.save && this.d.save({blockedUntil: this.blockedUntil});
       await this.d.upload({url: STAKE_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});

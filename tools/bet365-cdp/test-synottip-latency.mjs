@@ -87,4 +87,30 @@ for (const status of [429, 403, 'redirect', 503, 0]) {
   }
 }
 assert.equal(world(SITES.tipos).window(normal), 300, 'Tipos keeps global p95');
+// Regresia: neznáma/null trieda v recordTransportTiming ani null request v latencyClass nesmie zhodiť proces.
+{
+  const wBad = world();
+  assert.equal(wBad.rate.latencyClass(null), undefined);
+  for (const k of [null, undefined, 'bogus', '__proto__', 'constructor']) {
+    wBad.rate.recordTransportTiming(5, 100, k);
+  }
+  assert.ok(Number.isFinite(wBad.rate.current));
+}
+// Regresia: nízkovzorková menšinová trieda (5 % = 5 vzoriek/okno) nesmie vyhladovať ani uviaznuť v 5-min slučke na zdravých 200.
+{
+  const wStarve = world(SITES.synottip, {adaptive_rate: {baseline: 621, current: 0.25, strikes: 7}});
+  let pause300Streak = 0;
+  for (let i = 0; i < 16; i++) {
+    const pause = wStarve.window([...pages(95, 28, 1500), ...pages(5, 31, 280)]);
+    if (pause >= 299) pause300Streak++;
+    else pause300Streak = 0;
+  }
+  assert.equal(pause300Streak, 0, 'menšinová trieda lists (5 %) sa musí na minime preučiť cez medziočnovú akumuláciu');
+  const wDrift = world(SITES.synottip, {adaptive_rate: {baseline: 621, current: 0.75, strikes: 0}});
+  for (let i = 0; i < 16; i++) {
+    const fbMs = Math.min(2800, 1500 + i * 90);
+    wDrift.window([...pages(5, 28, fbMs), ...pages(95, 31, 120)]);
+  }
+  assert.equal(wDrift.rate.paused(), false, 'pozvoľný rast 5 % futbalu pri zdravých 200 nesmie uviaznuť v pauze');
+}
 console.log('SYNOTtip: class latency, interleaving, state, mixed stress and Tipos isolation OK');

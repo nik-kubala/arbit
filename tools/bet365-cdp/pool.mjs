@@ -11,6 +11,7 @@ export function createWorkerPool({
   if (!Number.isInteger(maxWorkers) || maxWorkers < 1) {
     throw new Error('maxWorkers musí byť celé číslo >= 1');
   }
+  const queueCap = Number.isInteger(maxQueue) && maxQueue >= 0 ? maxQueue : 4096;
   let stopped = false;
   let active = 0;
   let seq = 0;
@@ -79,12 +80,14 @@ export function createWorkerPool({
       stats.deduplicated++;
       return {promise: existing.promise, deduplicated: true};
     }
-    if (queue.length >= maxQueue) {
+    if (queue.length >= queueCap) {
       return {promise: Promise.reject(new Error('queue_full')), deduplicated: false};
     }
+    const prio = typeof priority === 'number' && Number.isFinite(priority) ? priority : 50;
+    const dl = deadline !== null && typeof deadline === 'number' && Number.isFinite(deadline) ? deadline : null;
     let resolve, reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    const job = {key, fn, layer, priority, deadline, seq: ++seq, cancelled: false, promise, resolve, reject};
+    const job = {key, fn, layer, priority: prio, deadline: dl, seq: ++seq, cancelled: false, promise, resolve, reject};
     inflight.set(key, job);
     queue.push(job);
     stats.submitted++;

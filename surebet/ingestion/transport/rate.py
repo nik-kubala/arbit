@@ -80,7 +80,7 @@ class RateStore:
             return data if isinstance(data, dict) and data.get("schema") == SCHEMA else None
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             log.warning("%s: stav adaptívneho tempa sa nedá prečítať", self.path)
             return None
 
@@ -192,13 +192,24 @@ class AdaptiveRate:
     def record_transport_timing(self, queue_wait_ms: float, request_latency_ms: float) -> None:
         """Jedna odoslaná požiadavka s prijatými hlavičkami: čas vo fronte zvlášť, latencia hlavičiek zvlášť."""
         with self._lock:
-            if not self._transport_timed or not math.isfinite(request_latency_ms) or request_latency_ms < 0:
+            if not self._transport_timed or isinstance(request_latency_ms, bool) or not isinstance(request_latency_ms, (int, float)):
                 return
-            self._latencies.append(request_latency_ms)
+            try:
+                lat = float(request_latency_ms)
+            except OverflowError:
+                return
+            if not math.isfinite(lat) or lat < 0:
+                return
+            self._latencies.append(lat)
             self.timed += 1
-            if math.isfinite(queue_wait_ms) and queue_wait_ms >= 0:
-                self._wait_hist[self._bucket(queue_wait_ms)] += 1
-                self.wait_count += 1
+            if not isinstance(queue_wait_ms, bool) and isinstance(queue_wait_ms, (int, float)):
+                try:
+                    qw = float(queue_wait_ms)
+                except OverflowError:
+                    return
+                if math.isfinite(qw) and qw >= 0:
+                    self._wait_hist[self._bucket(qw)] += 1
+                    self.wait_count += 1
 
     @staticmethod
     def _bucket(ms: float) -> int:

@@ -31,8 +31,17 @@ DEFAULT_REFRESH_TARGETS_SEC: dict[str, float] = {
 }
 
 
+def _is_finite_num(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _finite_pos(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+    if not _is_finite_num(value) or value <= 0:
         raise ValueError(f"{name} musí byť kladné konečné číslo, je {value!r}")
     return float(value)
 
@@ -88,9 +97,9 @@ class PrematchFreshnessPolicy:
         return _finite_pos(legacy_max_age, "legacy_max_age")
 
     def horizon_bucket(self, start_ts: float | None, now: float) -> str:
-        if start_ts is None or not math.isfinite(start_ts):
+        if start_ts is None or not _is_finite_num(start_ts) or not _is_finite_num(now):
             return "gt_24h"
-        lead = start_ts - now
+        lead = float(start_ts) - float(now)
         if lead <= 3600.0:
             return "lt_1h"
         if lead <= 6 * 3600.0:
@@ -107,7 +116,7 @@ class PrematchFreshnessPolicy:
         return base
 
     def publish_age_limit(self, profit_pct: float | None = None) -> float:
-        if profit_pct is not None and math.isfinite(profit_pct) and profit_pct >= self.high_profit_threshold_pct:
+        if profit_pct is not None and _is_finite_num(profit_pct) and float(profit_pct) >= self.high_profit_threshold_pct:
             return self.high_profit_publish_max_age_sec
         return self.publish_max_age_sec
 
@@ -121,12 +130,13 @@ class PrematchFreshnessPolicy:
         """
         if force_fresh or bool(anomaly_reasons):
             return True
-        if age_sec is None or not math.isfinite(age_sec):
+        if age_sec is None or not _is_finite_num(age_sec):
             return True
-        if age_sec < -self.clock_ahead_sec:
+        age = float(age_sec)
+        if age < -self.clock_ahead_sec:
             return True
         limit = min(self.publish_fresh_without_reval_sec, self.publish_age_limit(profit_pct))
-        return age_sec > limit
+        return age > limit
 
     def check_publish_freshness(self, age_sec: float | None, *, trusted_confirmation: bool,
                                 profit_pct: float | None = None) -> tuple[bool, str | None]:
@@ -137,19 +147,20 @@ class PrematchFreshnessPolicy:
         """
         if not trusted_confirmation:
             return False, "untrusted_confirmation"
-        if age_sec is None or not math.isfinite(age_sec):
+        if age_sec is None or not _is_finite_num(age_sec):
             return False, "missing_confirmed_at"
-        if age_sec < -self.clock_ahead_sec:
+        age = float(age_sec)
+        if age < -self.clock_ahead_sec:
             return False, "clock_ahead"
-        if age_sec > self.publish_age_limit(profit_pct):
+        if age > self.publish_age_limit(profit_pct):
             return False, "publish_stale"
         return True, None
 
     def favourite_disagreement_is_anomaly(self, prob_diff: float) -> bool:
         """True, ak rozdiel porovnateľných no-vig pravdepodobností dosiahol prah anomálie (default 0.20)."""
-        if not math.isfinite(prob_diff):
+        if not _is_finite_num(prob_diff):
             return False
-        return abs(prob_diff) >= (self.favourite_disagreement_pp / 100.0)
+        return abs(float(prob_diff)) >= (self.favourite_disagreement_pp / 100.0)
 
     def requires_high_roi_review(self, profit_pct: float | None) -> bool:
         """True, ak ROI dosahuje prah pre automatickú revíziu a dodatočnú revalidáciu (default 20 %).
@@ -159,8 +170,7 @@ class PrematchFreshnessPolicy:
         """
         return (
             profit_pct is not None
-            and isinstance(profit_pct, (int, float))
-            and math.isfinite(profit_pct)
+            and _is_finite_num(profit_pct)
             and float(profit_pct) >= self.high_roi_review_threshold_pct
         )
 

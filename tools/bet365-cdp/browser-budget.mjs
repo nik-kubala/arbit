@@ -72,7 +72,7 @@ export function feedBackground(holder, col, now) {
   const s = holder.budgetSample;
   if (s && s.col === col && n > s.at) {
     const dt = n - s.at;
-    col.actualRps = (all - s.all) / dt;
+    col.actualRps = Math.max(0, all - s.all) / dt;
     col.backgroundRps = Math.max(0, (all - s.all) - (own - s.own)) / dt;
   }
   holder.budgetSample = {col, at: n, all, own};
@@ -104,6 +104,7 @@ export function centralRateCfg(central, site, raw) {
 // zoznam SELF v main.mjs): vypnutý zdroj alebo nulový efektívny strop = zákaz. Zdroj bez položky
 // v centrálnej konfigurácii nemá schválenú trasu ani rozpočet = zákaz (fail closed, žiadny legacy fallback).
 export function centralBlocked(central, site) {
+  if (!central || typeof central !== 'object') return true;
   const key = site === 'doxx' ? 'doxxbet' : site;
   const b = central[key];
   return !b || b.enabled === false || !(Number(b.effective_ceiling_rps) > 0);

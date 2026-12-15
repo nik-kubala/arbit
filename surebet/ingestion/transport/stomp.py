@@ -72,7 +72,7 @@ def decode_sockjs(message: str) -> tuple[str, Any]:
     if kind in ("a", "c"):
         try:
             data = json.loads(message[1:])
-        except ValueError:
+        except (ValueError, RecursionError):
             return ("?", message)
         if kind == "a":
             if isinstance(data, list) and all(isinstance(item, str) for item in data):

@@ -104,7 +104,12 @@ def _value(op: dict) -> Any:
         raise PatchError("chýba 'value'")
     value = op["value"]
     # kópia: stav sa ďalej patchuje a nesmie meniť prijatú správu (ani naopak)
-    return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+    if not isinstance(value, (dict, list)):
+        return value
+    try:
+        return copy.deepcopy(value)
+    except RecursionError:
+        raise PatchError("príliš hlboké vnorenie hodnoty") from None
 
 
 def _get(doc: Any, tokens: list[str]) -> Any:
@@ -149,7 +154,11 @@ def apply_patch(doc: Any, ops: Any) -> Any:
                     doc = _add(doc, path, _remove(doc, src))
             elif kind == "copy":
                 src = parse_pointer(op.get("from"))
-                doc = _add(doc, path, copy.deepcopy(_get(doc, src)))
+                try:
+                    copied = copy.deepcopy(_get(doc, src))
+                except RecursionError:
+                    raise PatchError("príliš hlboké vnorenie hodnoty") from None
+                doc = _add(doc, path, copied)
             else:
                 raise PatchError(f"nepodporovaná operácia {kind!r}")
         except PatchError as e:

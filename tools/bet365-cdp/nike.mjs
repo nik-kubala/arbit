@@ -21,11 +21,13 @@ const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !=
 // Orezanie odpovede na to, čo server porovnáva (zhodné s inject.js; server oreže ešte raz).
 export function trimNike(d) {
   if (!d || !Array.isArray(d.markets)) return d;
-  const keep = new Set(d.markets.filter(m => KEEP.has((m.name || '').trim())).map(m => String(m.marketId)));
+  const keep = new Set(d.markets.filter(m => m && typeof m.name === 'string' && KEEP.has(m.name.trim())).map(m => String(m.marketId)));
+  const sportEvents = Array.isArray(d.sportEvents) ? d.sportEvents : [];
+  const bets = Array.isArray(d.bets) ? d.bets : [];
   return {hasMoreBets: d.hasMoreBets, maxBoxOrder: d.maxBoxOrder,
-    sportEvents: (d.sportEvents || []).map(e => pick(e, ['sportEventId', 'participants', 'expiration', 'isLive', 'sportId', 'tournamentName'])),
-    markets: d.markets.filter(m => keep.has(String(m.marketId))).map(m => pick(m, ['marketId', 'name'])),
-    bets: (d.bets || []).filter(b => keep.has(String(b.marketId))).map(b => pick(b, ['betId', 'marketId', 'sportEventId', 'header', 'selectionGrid']))};
+    sportEvents: sportEvents.filter(e => e && typeof e === 'object').map(e => pick(e, ['sportEventId', 'participants', 'expiration', 'isLive', 'sportId', 'tournamentName'])),
+    markets: d.markets.filter(m => m && keep.has(String(m.marketId))).map(m => pick(m, ['marketId', 'name'])),
+    bets: bets.filter(b => b && keep.has(String(b.marketId))).map(b => pick(b, ['betId', 'marketId', 'sportEventId', 'header', 'selectionGrid']))};
 }
 export const PAGE_LIMIT = 100;      // archív nike.js:5,471: limit 100 prejde, >~100 = HTTP 400; 100 = polovica strán proti 50
 export const MAX_PAGES = 40;        // strop strán jedného reťazca (archív nike.js:472); natívna vetva má 50
@@ -501,7 +503,10 @@ export class NikeCollector {
         }
         out.push(row);
       }
-      if (out[0]?.capture !== undefined) this.priorityRows = {plan: frag, rows: out};
+      if (out[0]?.capture !== undefined) {
+        for (const row of out) if (row.capture === undefined) { row.keys = null; row.capture = 0; row.incompleteCount = 0; row.singleOk = false; }
+        this.priorityRows = {plan: frag, rows: out};
+      }
       return out;
     }
     return this.wanted().map(id => ({id, prior: this.lastDetail.has(id), start: null,
@@ -545,7 +550,7 @@ export class NikeCollector {
   rowDue(row, now, overlap) {
     if (row.keys === null || row.keys === undefined) return true;      // prvý detail: vždy
     const goal = this.goalSec(row, now, overlap);
-    const elapsed = Math.max(0, now - Math.max(row.capture, this.attempt.get(row.id) || 0));
+    const elapsed = Math.max(0, now - Math.max(row.capture || 0, this.attempt.get(row.id) || 0));
     return elapsed >= goal || (row.keys > 0 && this.keysTrusted(row)) || this.spareDue(row, now, overlap, elapsed);
   }
   nextPriority(rows, now, tried) {
@@ -556,7 +561,7 @@ export class NikeCollector {
     const scoring = overlap.stale
       ? {signalVersion: overlap.signalVersion, stale: true, fixtures: {}, boostSet: overlap.boostSet}
       : overlap;
-    const ageOf = r => Math.max(r.capture, this.attempt.get(r.id) || 0);
+    const ageOf = r => Math.max(r.capture || 0, this.attempt.get(r.id) || 0);
     const earlier = (a, b) => (a.start ?? Infinity) < (b.start ?? Infinity)
       || (a.start === b.start && a.id < b.id);
     const older = (a, b) => !b || ageOf(a) < ageOf(b) || (ageOf(a) === ageOf(b) && earlier(a, b));

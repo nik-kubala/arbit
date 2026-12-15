@@ -69,6 +69,15 @@ class OverlapSnapshot:
         return math.isfinite(self.generated_at) and math.isfinite(self.ttl_sec) and now <= self.generated_at + self.ttl_sec
 
 
+def _is_finite_num(v: Any) -> bool:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def parse_overlap_snapshot(raw: Mapping[str, Any]) -> OverlapSnapshot:
     if not isinstance(raw, Mapping) or raw.get("schema") != SCHEMA:
         raise ValueError(f"Neplatná schéma overlap signálu: očakávam {SCHEMA!r}")
@@ -78,9 +87,9 @@ def parse_overlap_snapshot(raw: Mapping[str, Any]) -> OverlapSnapshot:
     producer = str(raw.get("producer") or "unknown")
     if isinstance(version, bool) or not isinstance(version, int) or version < 0:
         raise ValueError("version musí byť nezáporné celé číslo")
-    if isinstance(generated_at, bool) or not isinstance(generated_at, (int, float)) or not math.isfinite(generated_at):
+    if not _is_finite_num(generated_at):
         raise ValueError("generated_at musí byť konečný unix čas")
-    if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, (int, float)) or not math.isfinite(ttl_sec) or ttl_sec <= 0:
+    if not _is_finite_num(ttl_sec) or ttl_sec <= 0:
         raise ValueError("ttl_sec musí byť kladné číslo")
     books_raw = raw.get("books")
     if not isinstance(books_raw, Mapping):
@@ -101,16 +110,16 @@ def parse_overlap_snapshot(raw: Mapping[str, Any]) -> OverlapSnapshot:
             prov = str(item.get("identity_provenance") or "diagnostic_candidate")
             if isinstance(bc, bool) or not isinstance(bc, int) or bc < 2:
                 continue
-            if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not math.isfinite(conf):
+            if not _is_finite_num(conf):
                 continue
             if prov not in PROVENANCE_ALL:
                 prov = "diagnostic_candidate"
             fams = item.get("compatible_market_families", 0)
             fams = fams if isinstance(fams, int) and not isinstance(fams, bool) and fams >= 0 else 0
             best = item.get("best_profit_pct")
-            best = float(best) if isinstance(best, (int, float)) and not isinstance(best, bool) and math.isfinite(best) else None
+            best = float(best) if _is_finite_num(best) else None
             start = item.get("start_ts")
-            start = float(start) if isinstance(start, (int, float)) and not isinstance(start, bool) and math.isfinite(start) else None
+            start = float(start) if _is_finite_num(start) else None
             parsed_book[fid] = OverlapEntry(
                 bookmaker_count=bc,
                 identity_confidence=max(0.0, min(1.0, float(conf))),
@@ -195,7 +204,7 @@ class OverlapConsumer:
                 return False
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, RecursionError) as e:
                 self._error = str(e)
                 return False
             self._mtime = st.st_mtime

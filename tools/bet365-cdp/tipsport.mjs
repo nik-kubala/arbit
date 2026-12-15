@@ -41,8 +41,9 @@ export const listBody = ({limit = 3000, page = 1} = {}) => {
 export const viewBody = (view, sportIds) => ({filterByDate: false, results: false, limit: 3000,
   matchViewFilters: sportIds.map(id => ({matchView: view, id: {superSportId: Number(id)}}))});
 export const detailPath = id => `/rest/offer/v3/matches/${encodeURIComponent(id)}?fromResults=false`;
-export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss) => n + ((ss.tabs || []).reduce((k, t) =>
-  k + [t, ...(t.subTabs || [])].reduce((j, x) => j + ((x.offerCompetitionAnnuals || []).reduce((q, ca) => q + (ca.matches || []).length, 0)), 0), 0)), 0);
+const arr = v => Array.isArray(v) ? v : [];
+export const countMatches = d => arr(d && d.offerSuperSports).reduce((n, ss) => !ss || typeof ss !== 'object' ? n : n + arr(ss.tabs).reduce((k, t) =>
+  !t || typeof t !== 'object' ? k : k + [t, ...arr(t.subTabs)].reduce((j, x) => !x || typeof x !== 'object' ? j : j + arr(x.offerCompetitionAnnuals).reduce((q, ca) => !ca || typeof ca !== 'object' ? q : q + arr(ca.matches).length, 0), 0), 0), 0);
 
 // host = stránka, v ktorej sa požiadavka smie vykonať (tipsport.sk).
 // maxLen: strop odpovede; pohľad/zoznam nesú tisíce zápasov, preto majú vlastný (vyšší) strop.

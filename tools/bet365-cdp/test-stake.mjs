@@ -1208,5 +1208,35 @@ const richFixture = (i, markets, opts = {}) => {
   assert.ok(aware.distinct > blind.distinct, 'rovnaké požiadavky, viac potvrdených trhov: ' + aware.distinct + ' > ' + blind.distinct);
   assert.ok(aware.bgPicked >= 1 && blind.bgPicked >= 1, 'rezerva pozadia platí v oboch režimoch');
 }
+// --- 45. Regresia: trimFixture(null), poškodené fixture.group a súbežné 429/403 (nesmie skrátiť blockedUntil ani 2× zrezať tempo)
+{
+  assert.equal(trimFixture(null).id, null);
+  const w = world(() => null, {}, {at: 5000, disabled: []});
+  w.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({data: {slugTournament: {fixtureList: [
+    {id: 'fx1', slug: 'a-vs-b', status: 'active', data: {__typename: 'SportFixtureDataMatch', startTime: new Date((w.t + 3600) * 1000).toISOString()},
+      group: [null, {templates: 'bad'}]},
+  ]}}})});
+  const c = new StakeCollector(w.d);
+  c.tours.set('soccer|uk/epl', {sport: 'soccer', category: 'uk', tournament: 'epl', passAt: 0, pagesDone: 0});
+  assert.equal(await c.pass('soccer|uk/epl'), true);
+
+  const resolvers = [];
+  const w2 = world(() => null, {stake_rps: 2}, {at: 5000, disabled: []});
+  w2.d.evalAsync = () => new Promise(res => resolvers.push(x => res(JSON.stringify(x))));
+  const c2 = new StakeCollector(w2.d);
+  const rate0 = c2.rate;
+  const p1 = c2.gql(Q_DETAIL, {f: 'a'}, 'refresh');
+  const p2 = c2.gql(Q_DETAIL, {f: 'b'}, 'refresh');
+  await new Promise(r => setImmediate(r));
+  resolvers[0]({s: 429, retry: '3600'});
+  await p1;
+  const until1 = c2.blockedUntil, rate1 = c2.rate;
+  assert.ok(until1 >= w2.t + 3600 && rate1 < rate0);
+  resolvers[1]({s: 403, retry: null});
+  await p2;
+  assert.ok(c2.blockedUntil >= until1, 'súbežné 403 nesmie skrátiť dlhší Retry-After z 429');
+  assert.equal(c2.rate, rate1, 'súbežné 403 nesmie druhýkrát zrezať tempo');
+  assert.equal(w2.sent.filter(x => x.url.endsWith('/__surebet_blocked')).length, 1);
+}
 
 console.log('stake: všetky testy prešli ✅');

@@ -1,6 +1,7 @@
 // Verejný offline vstup pre Tipsport. Žiadny transport tohto testu neotvorí Chrome ani sieť.
 import assert from 'node:assert/strict';
-import {TipsportCollector, fetchExpression, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {TipsportCollector, fetchExpression, TIPSPORT_ORIGIN, countMatches} from './tipsport.mjs';
+import {listScan, detailScan, parseStart} from './tipsport-cells.mjs';
 import {createPlanGate} from './plan.mjs';
 import {tipsportRetries} from './tipsport-gateway.mjs';
 import './test-tipsport-gateway.mjs';
@@ -191,4 +192,14 @@ for (const [t, outcome] of [['{', 'invalid'], ['<html>challenge</html>', 'denied
   assert.deepEqual([w.blocks()[0].data.status, w.saved.last_denial.status, w.saved.last_denial.error_code], [429, 429, 'API_RATE_LIMIT_REACHED']);
   assert.ok(col.blockedUntil >= w.at + 1800);
   console.log('Tipsport: aplikačný limit tempa brzdí a učí strop; tretí za hodinu zastaví zdroj.');
+}
+// Regresia: poškodené nepoľové polia/null prvky v odpovediach a neplatný kalendárny dátum v parseStart nesmú spadnúť ani pretiecť.
+{
+  assert.equal(countMatches({offerSuperSports: 'bad'}), 0);
+  assert.equal(countMatches({offerSuperSports: [null, {tabs: 'bad'}]}), 0);
+  assert.deepEqual(listScan({offerSuperSports: 'bad'}).matches, []);
+  assert.deepEqual(listScan({offerSuperSports: [{id: 16, tabs: [{subTabs: {}, offerCompetitionAnnuals: [{matches: [{id: 1, oppRows: {}}]}]}]}]}).matches.length, 1);
+  assert.ok(detailScan({match: {id: 1, eventTables: 'bad'}}).cells.length === 0);
+  assert.equal(parseStart('2026-99-99T99:99:99'), null);
+  assert.equal(parseStart('2026-02-31T12:00:00'), null);
 }

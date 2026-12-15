@@ -13,6 +13,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import math
 import socket
 import time
 import uuid
@@ -86,10 +87,20 @@ class HttpSink:
             data = r.json()
         except ValueError:
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         if r.status_code != 200:
             ra = r.headers.get("Retry-After")
+            ra_val: float | None = None
+            if isinstance(ra, str) and ra.isascii() and ra.replace(".", "", 1).isdigit():
+                try:
+                    parsed_ra = float(ra)
+                    if math.isfinite(parsed_ra):
+                        ra_val = parsed_ra
+                except ValueError:
+                    pass
             raise SinkError(r.status_code, str(data.get("error", "http_error")), str(data.get("detail", ""))[:300],
-                            float(ra) if ra and ra.replace(".", "", 1).isdigit() else None)
+                            ra_val)
         return data
 
 
@@ -138,7 +149,12 @@ class Publisher:
 
     def _adopt(self, data: dict) -> None:
         now = self._clock()
-        for r in data.get("results", []):
+        if not isinstance(data, dict):
+            data = {}
+        results = data.get("results")
+        for r in results if isinstance(results, list) else ():
+            if not isinstance(r, dict):
+                continue
             st = self.streams.setdefault((r.get("bookmaker"), r.get("source")), _Stream())
             st.counters[r.get("status")] = st.counters.get(r.get("status"), 0) + 1
             if r.get("permanent"):
@@ -149,19 +165,27 @@ class Publisher:
             elif r.get("status") in ("gap", "rejected"):
                 log.info("%s/%s: %s (%s) – pošle sa snímka", r.get("bookmaker"), r.get("source"), r.get("status"),
                          r.get("detail"))
-        for c in data.get("cursors", []):
+        cursors = data.get("cursors")
+        for c in cursors if isinstance(cursors, list) else ():
+            if not isinstance(c, dict):
+                continue
             st = self.streams.setdefault((c.get("bookmaker"), c.get("source")), _Stream())
-            ok = not c.get("resync") and isinstance(c.get("epoch"), str) and isinstance(c.get("seq"), int)
-            st.cursor = (c["epoch"], c["seq"]) if ok else None
+            seq = c.get("seq")
+            ok = (not c.get("resync") and isinstance(c.get("epoch"), str)
+                  and type(seq) is int and seq >= 0)
+            st.cursor = (c["epoch"], seq) if ok else None
         self.unsure = False
         self.last_ok, self.last_error, self.failures = now, None, 0
 
     # ------------------------------------------------------------------ jeden krok
 
     def _due(self, key: tuple[str, str], st: _Stream, batch: dict, now: float) -> bool:
+        if not isinstance(batch, dict):
+            return False
         if st.cursor is None or batch.get("kind") != "delta":
             return True
-        health = {k: v for k, v in (batch.get("health") or {}).items() if k != "ttl"}
+        raw_health = batch.get("health")
+        health = {k: v for k, v in raw_health.items() if k != "ttl"} if isinstance(raw_health, dict) else {}
         changed = batch.get("fixtures") or batch.get("removed") or batch.get("confirmed") or health != st.health
         return bool(changed) or now - st.sent_at >= self.heartbeat
 
@@ -186,7 +210,9 @@ class Publisher:
             st.mute_why = ""
             try:
                 b = self.feed.changes(key[0], key[1], st.cursor)
-            except (requests.RequestException, ValueError) as e:
+                if not isinstance(b, dict):
+                    raise ValueError("neplatná odpoveď /changes")
+            except (requests.RequestException, ValueError, TypeError) as e:
                 self.problems.append(f"{key[0]}/{key[1]}: export {type(e).__name__}"[:300])
                 continue
             if self._due(key, st, b, now):
@@ -218,7 +244,8 @@ class Publisher:
             for key, b, _s in chunk:
                 st = self.streams[key]
                 st.sent_at = now
-                st.health = {k: v for k, v in (b.get("health") or {}).items() if k != "ttl"}
+                raw_h = b.get("health")
+                st.health = {k: v for k, v in raw_h.items() if k != "ttl"} if isinstance(raw_h, dict) else {}
             sent += len(chunk)
             if not chunk:
                 break

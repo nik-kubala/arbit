@@ -143,6 +143,24 @@ assert.equal(w.calls[0].items.length, 1, 'na /api/ingest ide dávka v gzip obale
   assert.equal(await q2.receipt({}), false);
   assert.equal(q2.up.queue.length, 1);
 }
+// Regresia: size<=0 nesmie zablokovať flush/413, null odpoveď api nesmie ticho stratiť dávku,
+// neobjektové/cyklické položky nesmú zhodiť WeakMap ani pokaziť up.bytes.
+{
+  let calls = 0;
+  const q0 = createQueue({
+    api: async () => (++calls === 1 ? null : {ok: true, status: 200}),
+    now: () => 1000, size: 0, keep: 10, bytes: 4096,
+  });
+  const circ = {}; circ.self = circ;
+  q0.up.queue.push(null, 'bad', 42, circ, {n: 1}, {n: 2});
+  assert.equal(q0.up.queue.length, 2, 'neobjektové a neserializovateľné položky sa bezpečne zahodia');
+  assert.ok(q0.up.dropped >= 4);
+  await q0.flush();
+  assert.equal(q0.up.queue.length, 2, 'null odpoveď api musí vrátiť dávku do fronty');
+  await q0.flush();
+  assert.equal(q0.up.queue.length, 0);
+  assert.equal(q0.up.bytes, 0);
+}
 
 // --- spoločný svet zberača Niké (všetko okolie cez `d`, bez Chrome)
 const rawList = JSON.stringify({hasMoreBets: false, maxBoxOrder: '', sportEvents: [{sportEventId: '77', sportId: 1, participants: 'A - B'}],

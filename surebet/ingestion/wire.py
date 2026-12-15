@@ -21,6 +21,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import sys
 import threading
 import time
@@ -103,6 +104,11 @@ def clock_skew(at: float, sent: float, received: float) -> float:
     """Rozdiel hodín producenta voči čitateľovi (+ = čitateľ ide napred). Producent pečiatkuje dávku pri
     odpovedi, takže `at` musí ležať v okne [odoslanie, prijatie]; čas prenosu veľkej snímky (živý test
     25. 11.: Tipos 577 tis. kurzov ~34 s pri plnom CPU) nie je rozídenie hodín. Vek kurzov stráži max_age."""
+    try:
+        if not (math.isfinite(at) and math.isfinite(sent) and math.isfinite(received)):
+            return math.nan
+    except (TypeError, OverflowError):
+        return math.nan
     return sent - at if at < sent else received - at if at > received else 0.0
 
 
@@ -268,8 +274,23 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
         def log_message(self, *a):
             pass
 
+        def _parse_url(self):
+            try:
+                return urlparse(self.path)
+            except ValueError:
+                _write_response(self, 400, {"error": "bad_request"})
+                return None
+
+        @staticmethod
+        def _strict_loads(raw: bytes):
+            def _reject(val: str):
+                raise ValueError(f"bad_constant:{val}")
+            return json.loads(raw, parse_constant=_reject)
+
         def do_GET(self):
-            url = urlparse(self.path)
+            url = self._parse_url()
+            if url is None:
+                return
             if url.path == "/healthz":      # pripravenosť procesu pre systemd (nie dôkaz, že tečú kurzy)
                 code, data = 200, {"ok": True}
             elif token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
@@ -279,7 +300,9 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
             _write_response(self, code, data)
 
         def do_POST(self):
-            url = urlparse(self.path)
+            url = self._parse_url()
+            if url is None:
+                return
             if not token or not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
                 return _write_response(self, 403, {"error": "forbidden"})
             if url.path == PREFIX + "boost":
@@ -292,7 +315,7 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
                     raw = _read_body(self, size, BOOST_READ_SEC)
                     if raw is None:
                         raise ValueError("body")
-                    book, ids, _items = parse_boost_payload(json.loads(raw), max_ids=MAX_BOOST_IDS)
+                    book, ids, _items = parse_boost_payload(self._strict_loads(raw), max_ids=MAX_BOOST_IDS)
                 except (ValueError, KeyError, TypeError, RecursionError):
                     return _write_response(self, 400, {"error": "bad_request"})
                 boost(book, ids)
@@ -307,7 +330,7 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
                     raw = _read_body(self, size, BOOST_READ_SEC)
                     if raw is None:
                         raise ValueError("body")
-                    req = RefreshRequest.from_json(json.loads(raw))
+                    req = RefreshRequest.from_json(self._strict_loads(raw))
                 except (ValueError, KeyError, TypeError, RecursionError):
                     return _write_response(self, 400, {"error": "bad_request"})
                 res = refresh(req)
@@ -361,9 +384,20 @@ class RemoteAdapter(Adapter):
     def _names(self, base: str) -> tuple[str, list[str] | None, str | None]:
         """Ponuka jedného producenta; chyba sa vráti, nevyhadzuje – ostatní producenti idú ďalej."""
         try:
-            return base, [s["source"] for s in self._get(base, "/odds/v1/sources")
-                          if s.get("bookmaker") == self.info.bookmaker], None
-        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            raw = self._get(base, "/odds/v1/sources")
+            if not isinstance(raw, list):
+                raise TypeError("sources musí byť zoznam")
+            names: list[str] = []
+            for s in raw:
+                if not isinstance(s, dict):
+                    raise TypeError("položka sources musí byť objekt")
+                if s.get("bookmaker") == self.info.bookmaker:
+                    src_name = s["source"]
+                    if not isinstance(src_name, str) or not src_name:
+                        raise TypeError("source musí byť neprázdny reťazec")
+                    names.append(src_name)
+            return base, names, None
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             return base, None, f"{base}: {type(e).__name__}: {e}"
 
     def _batch(self, base: str, name: str, params: dict) -> Batch:
@@ -456,7 +490,7 @@ class RemoteAdapter(Adapter):
         rozhodujú tu, aby čitateľ nikdy nedostal dávku, ktorej nemá veriť."""
         try:
             b = fut.result()
-        except (requests.RequestException, ContractError, ValueError, KeyError, TypeError) as e:
+        except (requests.RequestException, ContractError, ValueError, KeyError, TypeError, RecursionError) as e:
             errors.append(f"{base}: {type(e).__name__}: {e}")
             if isinstance(e, ContractError):
                 self._cursor[name] = None
@@ -475,7 +509,7 @@ class RemoteAdapter(Adapter):
         skew = clock_skew(b.at, sent, self._clock())
         if dup:
             b = replace(b, health=Health(False, "duplicate_producer", dup, b.health.ttl))
-        elif abs(skew) > MAX_CLOCK_SKEW_SEC:
+        elif not math.isfinite(skew) or abs(skew) > MAX_CLOCK_SKEW_SEC:
             b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
         self._cursor[name] = (b.epoch, b.seq)
         return b

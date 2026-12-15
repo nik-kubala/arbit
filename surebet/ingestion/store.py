@@ -169,7 +169,8 @@ class OddsStore:
     def apply(self, b: Batch, *, validated: dict[str, Fixture | None] | None = None) -> Applied:
         """Voliteľný výstup pre históriu: posledný výsledok validácie každého zápasu v tejto dávke."""
         bad = batch_problems(b)
-        if not b.bookmaker or not b.source:
+        if (not isinstance(b, Batch) or not isinstance(b.bookmaker, str) or not b.bookmaker
+                or not isinstance(b.source, str) or not b.source):
             return Applied(REJECTED, "; ".join(bad))
         with self._lock:
             now = self._clock()
@@ -188,7 +189,7 @@ class OddsStore:
                     src.counters["stale_snapshots"] += 1
                     return Applied(GAP, f"snapshot {b.epoch}/{b.seq} je starší než videná dávka "
                                         f"{src.ahead[0]}/{src.ahead[1]}")
-                keep = {f.id for f in b.fixtures}
+                keep = {f.id for f in b.fixtures if isinstance(getattr(f, "id", None), str)}
                 for fid in [i for i in src.entries if i not in keep]:
                     self._drop(src, fid)
                 if src.entries:     # resync: snímka po predošlom stave nemusí znamenať ten istý stav zápasu
@@ -224,10 +225,19 @@ class OddsStore:
                         e.revision = (e.crev, b.epoch, b.seq)
                 if b.market_confirmed:
                     self._market_confirmed(src, b, now, validated)
+            seen_in_batch: dict[str, float] = {}
             for fx in b.fixtures:
+                fid = getattr(fx, "id", None)
+                if isinstance(fid, str) and fid in seen_in_batch:
+                    # Duplicitné ID v jednej dávke: staršia kópia nesmie prepísať novšiu z tej istej dávky.
+                    if not fixture_problems(fx) and fx.confirmed_at < seen_in_batch[fid]:
+                        src.counters["duplicate_fixtures_ignored"] += 1
+                        continue
                 stored = self._upsert(src, fx, now, b)
-                if validated is not None and isinstance(fx.id, str):
-                    validated[fx.id] = stored
+                if stored is not None and isinstance(fid, str):
+                    seen_in_batch[fid] = stored.confirmed_at
+                if validated is not None and isinstance(fid, str):
+                    validated[fid] = stored
             if not was_usable or b.epoch != src.epoch or (b.kind == SNAPSHOT and had_entries):
                 src.continuity = self._bump()
                 if b.kind == DELTA and had_entries and not was_usable and b.health.usable:
@@ -337,16 +347,17 @@ class OddsStore:
         bad = fixture_problems(fx)
         if bad:
             src.counters["rejected_fixtures"] += 1
-            src.rejects.append((now, f"fixture {getattr(fx, 'id', None)!r}", "; ".join(bad)))
-            if isinstance(fx.id, str):
-                self._drop(src, fx.id)             # starý stav nesmie prežiť ako platný
+            fid = getattr(fx, "id", None)
+            src.rejects.append((now, f"fixture {fid!r}", "; ".join(bad)))
+            if isinstance(fid, str):
+                self._drop(src, fid)               # starý stav nesmie prežiť ako platný
             return None
         bad = bad_markets(fx)
         if bad:
             src.counters["rejected_markets"] += len(bad)
             for mid, why in list(bad.items())[:5]:
                 src.rejects.append((now, f"market {fx.id}/{mid}", "; ".join(why)))
-            fx = replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad))
+            fx = replace(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
         rev = self._bump()
         old = src.entries.get(fx.id)
         if self._identity is not None:

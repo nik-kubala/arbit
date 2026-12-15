@@ -35,7 +35,15 @@ export function createPlanGate({now, ttl = 30, requirePlan = false}) {
   let gw = !!requirePlan, plan = null, okAt = 0, error = '';
   // Platnosť plánu brány sa ráta z jeho `at` (čas brány), nie z času prijatia: oneskorená odpoveď súbežnej
   // požiadavky by inak predĺžila život starému zoznamu zakázaných stránok.
-  const valid = () => !!plan && (gw ? now() - Number(plan.at) <= ttl : now() - okAt <= ttl);
+  const valid = () => {
+    if (!plan) return false;
+    const n = now();
+    if (gw) {
+      const at = Number(plan.at);
+      return Number.isFinite(at) && n - at <= ttl && at <= n + 2;
+    }
+    return n - okAt <= ttl && okAt <= n + 2;
+  };
   const apply = body => {
     if (!body || typeof body !== 'object' || Array.isArray(body)) { error = 'odpoveď servera nie je plán'; return false; }
     const gateway = Array.isArray(body.disabled);
@@ -45,7 +53,7 @@ export function createPlanGate({now, ttl = 30, requirePlan = false}) {
       error = 'plán brány nemá platný čas (`at`)'; return false;
     }
     // Odpoveď staršia, než plán, ktorý už platí (pretek dvoch požiadaviek), nesmie prepísať novší zoznam zákazov.
-    if (gateway && plan && body.at < Number(plan.at)) { error = ''; return false; }
+    if (gateway && valid() && body.at < Number(plan.at)) { error = ''; return false; }
     plan = body; okAt = now(); error = '';
     return true;
   };
@@ -66,14 +74,19 @@ export function createDenialStore({file, now = () => Date.now() / 1000}) {
   let mem = {};
   try {
     const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (j && typeof j === 'object' && !Array.isArray(j)) mem = j;
+    if (j && typeof j === 'object' && !Array.isArray(j)) {
+      for (const [k, v] of Object.entries(j)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) mem[k] = v;
+        else if (v) mem[k] = {status: String(v), at: 0};   // fail closed: poškodený pravdivý záznam zostáva zákazom
+      }
+    }
   } catch (_) {}
   const write = () => { try { fs.writeFileSync(file + '.tmp', JSON.stringify(mem)); fs.renameSync(file + '.tmp', file); } catch (_) {} };
   return {
     all: () => ({...mem}),
     has: site => !!mem[String(site)],
     // Zákazy, ktorých hlásenie brána ešte neprevzala (tvrdé ukončenie programu) – po reštarte sa pošlú znova.
-    unsent: () => Object.entries(mem).filter(([, v]) => !v.sent).map(([site, v]) => ({site, ...v})),
+    unsent: () => Object.entries(mem).filter(([, v]) => v && typeof v === 'object' && !v.sent).map(([site, v]) => ({site, ...v})),
     // Adresa hlásenia sa pamätá, aby sa nedoručené hlásenie dalo po reštarte poslať znova; `via` (pomocný kanál,
     // napr. Chance na adrese Tipsportu) musí ostať, inak by brána po reštarte zakázala celý Tipsport.
     ban: (site, status, url = null, via = null, generation = undefined) => {
@@ -82,14 +95,17 @@ export function createDenialStore({file, now = () => Date.now() / 1000}) {
       write();
     },
     // Brána hlásenie prijala (`accepted` v odpovedi = jej `_block` ho uložil do sites.json).
-    confirm: site => { if (mem[String(site)]) { mem[String(site)].sent = now(); write(); } },
+    confirm: site => {
+      const rec = mem[String(site)];
+      if (rec && typeof rec === 'object') { rec.sent = now(); write(); }
+    },
     // Miestny zákaz sa ruší, len keď ho brána naozaj prevzala (`sent`) a jej plán je postavený až po prevzatí:
     // vtedy už zákaz vedie ona. Prítomnosť stránky v `disabled` na to nestačí – hlásenie mohlo ostať nedoručené
     // a zrušením zákazu by sa stránka začala zbierať bez toho, aby o zákaze brána vôbec vedela.
     // shortcut: `plan.at` (hodiny brány) sa porovnáva s časom potvrdenia (miestne hodiny) – v nasadení bežia
     // obe na tom istom stroji; pri oddelených hodinách sa zákaz drží dlhšie (fail closed), čo je bezpečnejšie.
     settle: (at = 0) => {
-      const drop = Object.keys(mem).filter(s => mem[s].sent && at > mem[s].sent);
+      const drop = Object.keys(mem).filter(s => mem[s] && typeof mem[s] === 'object' && mem[s].sent && at > mem[s].sent);
       if (!drop.length) return [];
       for (const s of drop) delete mem[s];
       write();
@@ -199,6 +215,7 @@ export function createVerifyPoller({
       : (Array.isArray(body && body.items) ? body.items.filter(x => x && x.site === site) : []);
     let handled = 0;
     for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
       if (generation !== undefined && item.generation !== generation) continue;
       const rid = String(item.request_id || '');
       if (!rid || active.has(rid)) continue;

@@ -22,9 +22,12 @@ export function parseStart(s) {
   }
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(s);
   if (!m) return null;
-  const month = Number(m[2]);
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]), hour = Number(m[4]), min = Number(m[5]), sec = Number(m[6] || 0);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
   const offset = month >= 4 && month <= 10 ? 2 : 1;        // zjednodušené letné obdobie; hranice DST neovplyvnia plánovanie
-  const t = Date.UTC(Number(m[1]), month - 1, Number(m[3]), Number(m[4]) - offset, Number(m[5]), Number(m[6] || 0));
+  const t = Date.UTC(year, month - 1, day, hour - offset, min, sec);
   return Number.isFinite(t) ? t / 1000 : null;
 }
 
@@ -41,9 +44,11 @@ function cellEvidence(c, layer, extra) {
     layer, ...extra};
 }
 
+const arr = v => Array.isArray(v) ? v : [];
+
 // Bunky jedného riadku zoznamu/pohľadu (v2/v3): oppsTab[]. Prázdne bunky sa preskočia.
 function* listCells(row) {
-  for (const c of (row && row.oppsTab) || []) {
+  for (const c of arr(row && row.oppsTab)) {
     if (!c || typeof c !== 'object') continue;
     const ev = cellEvidence(c, 'list', {});
     if (ev) yield ev;
@@ -52,10 +57,10 @@ function* listCells(row) {
 
 // Bunky detailu zápasu: match.eventTables[].boxes[].cells[].
 function* detailCells(match) {
-  for (const table of (match && match.eventTables) || []) {
+  for (const table of arr(match && match.eventTables)) {
     if (!table || typeof table !== 'object') continue;
-    for (const box of table.boxes || []) {
-      for (const c of (box && box.cells) || []) {
+    for (const box of arr(table.boxes)) {
+      for (const c of arr(box && box.cells)) {
         if (!c || typeof c !== 'object') continue;
         const ev = cellEvidence(c, 'detail', {table: str(table.name), box: str(box && box.name)});
         if (ev) yield ev;
@@ -68,26 +73,26 @@ function* detailCells(match) {
 // Výstup: [{id, sportId, view, rows, cells, match}] – `view` je matchView záložky, z ktorej riadok je
 // (subTab bez vlastného matchView dedí rodiča; zhodné s pravidlom prečítaným z klientskeho zberača).
 export function* listMatches(data) {
-  for (const ss of (data && data.offerSuperSports) || []) {
+  for (const ss of arr(data && data.offerSuperSports)) {
     if (!ss || typeof ss !== 'object') continue;
     const sidRaw = ss.id;
     const sportId = num(typeof sidRaw === 'object' && sidRaw ? sidRaw.superSportId : sidRaw);
     const sportName = str(ss.name);
-    for (const tab of ss.tabs || []) {
+    for (const tab of arr(ss.tabs)) {
       if (!tab || typeof tab !== 'object') continue;
       const tabView = str(tab.matchView) || null;
       const nodes = [[tab, tabView]];
-      for (const st of tab.subTabs || []) {
+      for (const st of arr(tab.subTabs)) {
         if (st && typeof st === 'object') nodes.push([st, str(st.matchView) || tabView]);
       }
       for (const [node, view] of nodes) {
-        for (const ca of node.offerCompetitionAnnuals || []) {
+        for (const ca of arr(node.offerCompetitionAnnuals)) {
           if (!ca || typeof ca !== 'object') continue;
-          for (const m of ca.matches || []) {
+          for (const m of arr(ca.matches)) {
             if (!m || typeof m !== 'object') continue;
             const id = num(m.id);
             if (id === null) continue;
-            const rows = (m.oppRows || []).filter(r => r && typeof r === 'object');
+            const rows = arr(m.oppRows).filter(r => r && typeof r === 'object');
             const cells = [];
             for (const row of rows) for (const cell of listCells(row)) cells.push(cell);
             yield {id: String(id), sportId, sportName, view, rows, cells, match: m,
@@ -103,17 +108,17 @@ export function* listMatches(data) {
 // ktoré server pre šport ponúka (záložky aj subzáložky, aj keď práve nemajú zápasy).
 export function catalogueOf(data) {
   const sports = new Map();
-  for (const ss of (data && data.offerSuperSports) || []) {
+  for (const ss of arr(data && data.offerSuperSports)) {
     if (!ss || typeof ss !== 'object') continue;
     const sidRaw = ss.id;
     const sportId = num(typeof sidRaw === 'object' && sidRaw ? sidRaw.superSportId : sidRaw);
     if (sportId === null) continue;
     const cur = sports.get(sportId) || {id: sportId, name: str(ss.name), declaredTotal: null, views: new Set()};
     if (num(ss.matchesTotalCount) !== null) cur.declaredTotal = num(ss.matchesTotalCount);
-    for (const tab of ss.tabs || []) {
+    for (const tab of arr(ss.tabs)) {
       if (!tab || typeof tab !== 'object') continue;
       if (str(tab.matchView)) cur.views.add(str(tab.matchView));
-      for (const st of tab.subTabs || []) {
+      for (const st of arr(tab.subTabs)) {
         if (st && typeof st === 'object' && str(st.matchView)) cur.views.add(str(st.matchView));
       }
     }
@@ -155,7 +160,7 @@ export function detailScan(data) {
   const match = data && data.match;
   if (!match || typeof match !== 'object') return null;
   const cells = [...detailCells(match)];
-  const tables = (match.eventTables || []).filter(t => t && typeof t === 'object');
+  const tables = arr(match.eventTables).filter(t => t && typeof t === 'object');
   const comp = detailCompleteness(match);
   return {id: str(match.id) ?? (num(match.id) !== null ? String(num(match.id)) : null),
     match, cells, tables: tables.length, completeTables: comp.complete, completeReason: comp.reason,

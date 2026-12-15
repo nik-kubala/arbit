@@ -9,7 +9,12 @@ export const API = 'https://api.ifortuna.sk/offer';
 export const SPORTS = [['ufo:sprt:00', 10, true], ['ufo:sprt:0x', 5, false], ['ufo:sprt:0m', 3, true], ['ufo:sprt:0w', 3, true]];
 const KEEP = ['Výsledok zápasu', 'Výsledok zápasu - dvojtip', 'Počet gólov', 'Počet gólov v 1. polčase', 'Handicap', 'Víťaz zápasu', 'Každý z tímov dá gól', 'Počet setov', 'Výsledok 1. polčasu', 'Víťaz 1. setu', 'Počet bodov v zápase'];
 // 11. 11. 2026: aj výsledok 1. polčasu a „<tím> počet gólov“ (góly jedného tímu za celý zápas) – z detailu, ktorý sa už sťahuje (zhodné so serverom, _fortuna_keep)
-const keep = m => { const n = ((m && (m.marketTypeName || m.name)) || '').trim(); return KEEP.some(k => n.startsWith(k)) || (n.endsWith(' počet gólov') && !n.includes('polčas')); };
+const keep = m => {
+  if (!m || typeof m !== 'object') return false;
+  const raw = typeof m.marketTypeName === 'string' && m.marketTypeName ? m.marketTypeName : (typeof m.name === 'string' ? m.name : '');
+  const n = raw.trim();
+  return KEEP.some(k => n.startsWith(k)) || (n.endsWith(' počet gólov') && !n.includes('polčas'));
+};
 export const matchesPath = (sid, page) => `/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`;
 export const overviewPath = ids => `/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids.join(','))}`;
 export const detailPath = id => `/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`;
@@ -17,7 +22,7 @@ export const detailPath = id => `/markets/api/v1_0/fixture/${encodeURIComponent(
 // Orezanie na trhy, ktoré server porovnáva (zhodné s inject.js; zoznam zápasov ide celý).
 export function trimFortuna(path, d) {
   if (/\/fixture\/[^/?]+\/markets/.test(path) && Array.isArray(d)) return d.filter(keep);
-  if (/fixtures\/markets\/overview/.test(path) && d && typeof d === 'object') { const r = {}; for (const k in d) r[k] = (d[k] || []).filter(keep); return r; }
+  if (/fixtures\/markets\/overview/.test(path) && d && typeof d === 'object') { const r = {}; for (const k in d) r[k] = Array.isArray(d[k]) ? d[k].filter(keep) : []; return r; }
   return d;
 }
 export const fetchExpression = path => `(async () => { try {
@@ -54,7 +59,7 @@ export class FortunaCollector extends NikeCollector {
         const d = await this.get(matchesPath(sid, page));
         if (!d) break;
         this.stat.lists++;
-        for (const f of d.fixtures) if (f.kind === 'PREMATCH' && f.startDatetime > nowMs && f.startDatetime <= lim)
+        for (const f of d.fixtures) if (f && f.kind === 'PREMATCH' && f.startDatetime > nowMs && f.startDatetime <= lim)
           seen.set(String(f.id), {id: String(f.id), s: f.startDatetime, det});
         if (d.pagingInfo?.hasNext === false) { complete = true; break; }
         if (d.pagingInfo?.hasNext !== true) break;

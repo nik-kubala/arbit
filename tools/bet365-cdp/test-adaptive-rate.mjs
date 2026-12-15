@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {AdaptiveRate, retryAfter} from './adaptive-rate.mjs';
+import {AdaptiveRate, retryAfter, rateDisabled} from './adaptive-rate.mjs';
 
 let t = 1000;
 const world = (site, config = {}, saved = {}) => {
@@ -239,5 +239,96 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   assert.equal(snap3.learned_limit_rps, snap1.learned_limit_rps);
   assert.equal(dbl.strikes, 1);
   assert.ok(snap3.backoff_until >= t + 120, 'dlhšie Retry-After počas pauzy má predĺžiť pauzu');
+}
+// Regresia: retryAfter nesmie parsovať záporné/desatinné čísla ako dátum ani vrátiť storočia.
+{
+  for (const bad of ['-5', '-100', '+60', '10.5', '12.31', '', '   ', null, undefined]) {
+    assert.equal(retryAfter(bad, 1000), 0, `retryAfter(${JSON.stringify(bad)}) musí byť 0`);
+  }
+  assert.equal(retryAfter('99999999999999999999', 1000), 86400);
+  assert.equal(retryAfter('Fri, 31 Dec 9999 23:59:59 GMT', 1000), 86400);
+  assert.equal(retryAfter('3600', 1000), 3600);
+}
+// Regresia: NaN/Infinity retry, cap, until, margin a poškodený perzistovaný stav nesmú pokaziť pacing ani otvoriť fail-open.
+{
+  assert.equal(rateDisabled({x_hard_max_rps: '   '}, 'x'), false);
+  assert.equal(rateDisabled({x_hard_max_rps: false}, 'x'), false);
+  assert.equal(rateDisabled({x_hard_max_rps: 0}, 'x'), true);
+  const corrupt = world('nike', {nike_initial_rps: '  ', nike_hard_max_rps: false}, {
+    adaptive_rate: {current: false, ceiling: [], backoff: 1e15, strikes: 3.7, baseline: true, limit: 'bad', limitAt: t + 99999, lastChange: -500},
+  });
+  const cr = new AdaptiveRate(corrupt.d, 'nike', 1, NaN, 5);
+  assert.equal(cr.current, 1);
+  assert.equal(cr.strikes, 3);
+  assert.ok(cr.backoff <= t + 86400);
+  assert.equal(cr.limit, null);
+  assert.ok(cr.lastChange >= 0 && cr.lastChange <= t);
+  assert.ok(cr.limitAt >= 0 && cr.limitAt <= t);
+  cr.rateLimited(t, 'discovery', NaN);
+  assert.equal(cr.paused(), true, 'rateLimited(NaN) musí zostať fail-closed v pauze');
+  assert.ok(Number.isFinite(cr.backoff) && Number.isFinite(cr.since));
+  t = cr.backoff + 1;
+  for (let i = 0; i < 3; i++) cr.observe(t, 'transient', 'refresh', false, NaN);
+  assert.equal(cr.paused(), true, '3× transient s NaN retry musí zostať v pauze');
+  assert.ok(Number.isFinite(cr.backoff) && Number.isFinite(cr.since));
+  cr.restrict(t, 'refresh', NaN, NaN);
+  assert.ok(Number.isFinite(cr.current) && Number.isFinite(cr.since));
+  assert.ok(Number.isFinite(cr.snapshot().utilization ?? 0) && (cr.snapshot().utilization ?? 0) >= 0);
+}
+// Regresia: skok hodín dozadu/dopredu nesmie zamraziť pace() ani zrušiť alebo natiahnuť backoff na hodiny.
+{
+  let ct = 50000, sleptMs = 0;
+  const cd = {
+    now: () => ct,
+    sleep: async ms => { sleptMs += ms; ct += ms / 1000; },
+    load: () => ({}), save: () => {},
+    cfg: {nike_initial_rps: 2, nike_adaptive_ceiling_rps: 4, nike_hard_max_rps: 10, nike_rate_window_sec: 60},
+  };
+  const cr = new AdaptiveRate(cd, 'nike', 2, 1, 10);
+  assert.equal(await cr.pace(() => false), true);
+  ct -= 1800;
+  sleptMs = 0;
+  assert.equal(await cr.pace(() => false), true);
+  assert.ok(sleptMs <= 1000, `skok hodín dozadu nesmie zablokovať pace(): sleptMs=${sleptMs}`);
+  cr.observe(ct, 'transient', 'refresh', false, 10);
+  assert.equal(cr.paused(), true);
+  ct -= 1800;
+  assert.equal(cr.paused(), true, 'skok hodín dozadu nesmie vymazať aktívnu pauzu');
+  assert.ok(cr.backoff - ct <= 11, `skok hodín dozadu nesmie predĺžiť pauzu na ${cr.backoff - ct}s`);
+  ct = cr.backoff + 1;
+  const s0 = ct;
+  for (let i = 0; i < 25; i++) { ct = s0 + 61 * (i + 1) / 25; cr.observe(ct - 0.05, 'ok', 'refresh', false); }
+  const reqAt = ct;
+  ct += 3600;
+  cr.observe(reqAt, 'ok', 'refresh', false);
+  assert.ok(cr.baseline <= 60000, 'skok hodín dopredu nesmie otráviť baseline');
+}
+// Regresia: zmiešané triedy payloadov (discovery 1500 ms vs refresh 100 ms aj transportTriedy 5/95..95/5)
+// nesmú vyvolať falošnú pauzu na zdravých 200; skutočný spike v jednej triede (aj menšinovej) brzdiť musí.
+{
+  let mt = 100000, mstate = {};
+  const md = {
+    now: () => mt, sleep: async ms => { mt += ms / 1000; },
+    load: () => mstate, save: p => { mstate = {...mstate, ...p}; },
+    cfg: {nike_initial_rps: 2, nike_adaptive_ceiling_rps: 4, nike_hard_max_rps: 10, nike_rate_window_sec: 60},
+  };
+  const mr = new AdaptiveRate(md, 'nike', 2, 1, 10);
+  for (const discPct of [5, 50, 95, 20, 80, 5]) {
+    const s0 = mt;
+    for (let i = 0; i < 60; i++) {
+      mt = s0 + 61 * (i + 1) / 60;
+      const isDisc = i < Math.round(60 * discPct / 100);
+      mr.observe(mt - (isDisc ? 1.5 : 0.1), 'ok', isDisc ? 'discovery' : 'refresh', true);
+    }
+    assert.equal(mr.paused(), false, `zdravý mix discovery/refresh (${discPct}%) nesmie brzdiť`);
+  }
+  // Skutočný spike iba v rýchlej triede (refresh 100ms -> 400ms popri pomalej discovery 1500ms) MUSÍ brzdiť.
+  const s1 = mt;
+  for (let i = 0; i < 60; i++) {
+    mt = s1 + 61 * (i + 1) / 60;
+    const isDisc = i < 30;
+    mr.observe(mt - (isDisc ? 1.5 : 0.4), 'ok', isDisc ? 'discovery' : 'refresh', true);
+  }
+  assert.equal(mr.paused(), true, 'skutočné spomalenie triedy refresh musí brzdiť aj popri pomalej discovery');
 }
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');

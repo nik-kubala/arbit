@@ -48,6 +48,7 @@ class Runner:
         self.adapter, self.store = adapter, store
         self.errors = 0
         self.reports: dict[bool, bridge.Report] = {}
+        self._reports_lock = threading.Lock()
         self._lock = threading.Lock()
         self._started = False
         self._worker: threading.Thread | None = None   # prebiehajúci zber na pozadí (vzdialený adaptér)
@@ -180,9 +181,11 @@ class Runner:
 
     def status(self, now: float) -> dict:
         info = self.adapter.info
+        with self._reports_lock:
+            reports_snap = list(self.reports.items())
         return {"bookmaker": info.bookmaker, "collect_errors": self.errors,
                 "coverage": [coverage.measure(v, now) for v in self.store.sources(info.bookmaker, now)],
-                "export": {"live" if live else "prematch": r.as_dict() for live, r in self.reports.items()},
+                "export": {"live" if live else "prematch": r.as_dict() for live, r in reports_snap},
                 "adapter": self.adapter.status()}
 
 
@@ -205,7 +208,8 @@ class IngestProvider:
         now = self._clock()
         events, report = bridge.export(self.runner.store, self.runner.adapter.info.bookmaker, self.live, now,
                                        self.sports)
-        self.runner.reports[self.live] = report
+        with self.runner._reports_lock:
+            self.runner.reports[self.live] = report
         write_status(now)
         return events
 
@@ -254,13 +258,17 @@ def providers(keys, live: bool, ready_timeout: float = 0.0, sports=None) -> list
 
 def find(bookmaker: str) -> Runner | None:
     """Runner adaptéra, ktorý dodáva túto identitu stávkovky (None = nie je z ingestion)."""
-    return next((r for r in list(_RUNNERS.values()) if r.adapter.info.bookmaker == bookmaker), None)
+    with _LOCK:
+        runners = list(_RUNNERS.values())
+    return next((r for r in runners if r.adapter.info.bookmaker == bookmaker), None)
 
 
 def boost_local(bookmaker: str, ids: list[str]) -> None:
     from .wire import RemoteAdapter
 
-    for r in list(_RUNNERS.values()):
+    with _LOCK:
+        runners = list(_RUNNERS.values())
+    for r in runners:
         if r.adapter.info.bookmaker == bookmaker and not isinstance(r.adapter, RemoteAdapter):
             r.adapter.boost(ids)
 
@@ -271,10 +279,11 @@ _REFRESH_COORDINATOR = None
 
 def _refresh_coordinator():
     global _REFRESH_COORDINATOR
-    if _REFRESH_COORDINATOR is None:
-        from .refresh import RefreshCoordinator
-        _REFRESH_COORDINATOR = RefreshCoordinator()
-    return _REFRESH_COORDINATOR
+    with _LOCK:
+        if _REFRESH_COORDINATOR is None:
+            from .refresh import RefreshCoordinator
+            _REFRESH_COORDINATOR = RefreshCoordinator()
+        return _REFRESH_COORDINATOR
 
 
 def refresh_local(req):
@@ -284,7 +293,9 @@ def refresh_local(req):
     from .wire import RemoteAdapter
 
     target = None
-    for r in list(_RUNNERS.values()):
+    with _LOCK:
+        runners = list(_RUNNERS.values())
+    for r in runners:
         if r.adapter.info.bookmaker == req.bookmaker and not isinstance(r.adapter, RemoteAdapter):
             target = r
             break
@@ -351,8 +362,13 @@ def write_status(now: float, path: Path | None = None, force: bool = False) -> N
     """Najviac raz za STATUS_EVERY_SEC; hneď však, keď pribudol export, ktorý v súbore ešte nie je
     (inak by jednorazový sken `--once` zapísal len prvý adaptér a ostatné by vyzerali, že nič neposlali)."""
     with _STATUS_LOCK:
-        runners = list(_RUNNERS.items())
-        seen = {(k, live) for k, r in runners for live in r.reports}
+        with _LOCK:
+            runners = list(_RUNNERS.items())
+        seen = set()
+        for k, r in runners:
+            with r._reports_lock:
+                for live in list(r.reports):
+                    seen.add((k, live))
         if not force and now - _last_status[0] < STATUS_EVERY_SEC and seen <= _written:
             return
         _last_status[0] = now

@@ -7,6 +7,7 @@ zrušenie (`cancel`) a deadliny.
 from __future__ import annotations
 
 import heapq
+import math
 import threading
 import time
 from concurrent.futures import Future
@@ -236,6 +237,13 @@ def merge_partial_and_authoritative(
          celá odpoveď sa zahodí (neskorý detail neprepíše novší detail). Inak nahradí množinu trhov,
          ale zachová IBA tie čiastočné trhy, ktorých `request_started_at > request_started_at` tohto detailu.
     """
+    if isinstance(request_started_at, bool) or not isinstance(request_started_at, (int, float)):
+        return dict(existing), last_authoritative_started_at
+    try:
+        if not math.isfinite(request_started_at):
+            return dict(existing), last_authoritative_started_at
+    except OverflowError:
+        return dict(existing), last_authoritative_started_at
     if not authoritative:
         merged = dict(existing)
         for mid, market in incoming.items():

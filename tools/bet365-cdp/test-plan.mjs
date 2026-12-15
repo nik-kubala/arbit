@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks, planOff, gatewayPlan} from './plan.mjs';
+import {createPlanGate, createDenialStore, createMarkerPoster, createVerifyPoller, markerSite, receiverBlocks, planOff, gatewayPlan} from './plan.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bet365-plan-'));
 const file = path.join(tmp, 'denied.json');
@@ -239,6 +239,42 @@ const file = path.join(tmp, 'denied.json');
   await done;
   assert.ok(t - 80000 <= 5, 'ukončenie sa nesmie predĺžiť kick/post (' + (t - 80000) + ' s)');
   assert.equal(p.pending(), 2, 'nedoručené hlásenia ostávajú vo fronte pre ďalší štart');
+}
+// 15) Regresia: skok hodín dozadu musí zneplatniť budúci plán (fail closed) a prijať čerstvý plán s novým zákazom.
+{
+  let t = 90000;
+  const g = createPlanGate({now: () => t, ttl: 30, requirePlan: true});
+  assert.equal(g.apply({at: t, disabled: []}), true);
+  assert.equal(g.off('nike'), false);
+  t -= 60;
+  assert.equal(g.valid(), false, 'budúci plán po skoku hodín dozadu nesmie ostať platný');
+  assert.equal(g.off('nike'), true, 'fail closed po skoku hodín dozadu');
+  assert.equal(g.apply({at: t, disabled: ['nike']}), true, 'čerstvý plán po skoku hodín dozadu sa musí prijať');
+  assert.equal(g.off('nike'), true);
+  assert.equal(g.off('stake'), false);
+}
+// 16) Regresia: poškodené položky v súbore denial store nesmú zhodiť unsent/confirm/settle; null položky vo verify pollere nesmú prerušiť slučku.
+{
+  const badDenial = path.join(tmp, 'corrupt-denied.json');
+  fs.writeFileSync(badDenial, JSON.stringify({nike: null, stake: 'corrupt', tipsport: {status: '403', at: 1000}}));
+  const ds = createDenialStore({file: badDenial, now: () => 1000});
+  assert.ok(Array.isArray(ds.unsent()));
+  assert.equal(ds.has('tipsport'), true);
+  assert.equal(ds.has('stake'), true, 'poškodený záznam zákazu ostáva fail closed');
+  ds.confirm('stake');
+  assert.deepEqual(ds.settle(1005), ['stake']);
+
+  let verified = 0;
+  const poller = createVerifyPoller({
+    site: 'nike', now: () => 1000,
+    onVerify: async () => { verified++; return true; },
+    api: async url => url === '/api/ingest-verify'
+      ? {ok: true, text: async () => JSON.stringify({by_site: {nike: [null, 'bad', {request_id: 'r1', fixture_id: '1', deadline_at: 1010}]}})}
+      : {ok: true, text: async () => '{"ok":true}'},
+  });
+  const res = await poller.pollOnce();
+  assert.equal(res.handled, 1);
+  assert.equal(verified, 1);
 }
 
 fs.rmSync(tmp, {recursive: true, force: true});

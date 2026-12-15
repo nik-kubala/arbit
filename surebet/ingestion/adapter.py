@@ -153,7 +153,16 @@ class BatchBuilder:
                 confirmed.append((it.id, it.confirmed_at))
                 at = it.confirmed_at
             market_confirmed.extend(moved)
-            cur[it.id] = (it.token, at, old[2] if it.markets is None else it.markets)
+            if it.markets is None or it.markets is old[2]:
+                tracked_markets = old[2]
+            else:
+                sent_map = dict(old[2] or ())
+                for mid, t in it.markets:
+                    prev_t = sent_map.get(mid)
+                    if prev_t is None or t > prev_t:
+                        sent_map[mid] = t
+                tracked_markets = tuple(sent_map.items())
+            cur[it.id] = (it.token, at, tracked_markets)
         removed = () if snapshot else tuple(i for i in prev if i not in cur)
         self._sent = cur
         base = dict(bookmaker=self.bookmaker, source=self.source, epoch=self.epoch, at=self._clock(),

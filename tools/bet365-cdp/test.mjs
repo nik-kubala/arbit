@@ -460,4 +460,12 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
   const blocked = {...document, querySelector: () => null, body: {textContent: 'Access Denied'}};
   assert.equal(JSON.parse(vm.runInNewContext(readExpression(src, {now: 1, prev: []}), {document: blocked, location: {href: sample.url}, URL})).blocked, true);
 }
+// Regresia: null položka v bet365.list_hints pre existujúcu ligu nesmie zhodiť StandalonePlanner.next().
+{
+  let t = 50000;
+  const sp = new StandalonePlanner(() => ({at: t, bet365: {enabled: true, version: 2, list_hints: {E100: null, E101: 'bad'}}}), () => t, {sports: ['soccer']});
+  sp.catalogAt = t;
+  sp.leagues.set('E100', {lid: 'E100', name: 'L', region: 'R', state: 'ok', next: t + 3600, visited: 0, n: 5, hold: 0});
+  assert.doesNotThrow(() => sp.next('lists'));
+}
 console.log('bet365-cdp: všetky testy prešli ✅');

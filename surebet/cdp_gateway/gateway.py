@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..bookmaker_config import load_bookmaker_config
 from ..ingestion import locks, wire
-from ..ingestion.contract import (CLOCK_AHEAD_SEC, SNAPSHOT, Health, bad_markets, batch_problems,
+from ..ingestion.contract import (CLOCK_AHEAD_SEC, SNAPSHOT, Health, Market, bad_markets, batch_problems,
                                   fixture_problems, market_confirmed_at, market_confirmation_trusted)
 from ..ingestion.refresh import (RefreshCoordinator, RefreshRequest, RefreshResult,
                                  STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
@@ -82,9 +82,26 @@ AUX = {"chance.sk": ("chance", "tipsport")}                         # pomocný k
 MARKERS = ("/__surebet_blocked", "/__surebet_state", "/__surebet_traffic")
 MAX_TRAFFIC_AUTOMATS = 4        # počítadlá prenosu (traffic.mjs) na stránku a automat
 STALE_LIFECYCLE_PHASES = ("paused", "recovering", "reconnecting", "lost")   # nike_lifecycle mimo aktívneho zberu
-_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 _REVOKE_PREFIX = "revoke:"
+
+
+def _is_finite_number(v: Any) -> bool:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"neplatná JSON konštanta {val!r}")
+
+
+def _strict_json_loads(raw: bytes | str) -> Any:
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 def _generation_fenced(mod: ModuleType) -> bool:
@@ -126,9 +143,9 @@ def _host_in(host: str, suffixes: Iterable[str]) -> str | None:
 def _bounded(data: Any) -> Any:
     """Stav/heartbeat zberača do statusu – nanajvýš MAX_STATE_BYTES, inak len značka."""
     try:
-        return data if len(json.dumps(data, ensure_ascii=False, default=str)) <= MAX_STATE_BYTES \
+        return data if len(json.dumps(data, ensure_ascii=False, allow_nan=False, default=str)) <= MAX_STATE_BYTES \
             else {"_truncated": True}
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return {"_invalid": True}
 
 def _bounded_package(pkg: Any) -> Any:
@@ -144,7 +161,10 @@ def _bounded_package(pkg: Any) -> Any:
     if isinstance(rows, list) and rows:
         kept, used = [], 0
         for row in rows:
-            cell = json.dumps(row, ensure_ascii=False, default=str)
+            try:
+                cell = json.dumps(row, ensure_ascii=False, allow_nan=False, default=str)
+            except (TypeError, ValueError, RecursionError):
+                continue
             if len(kept) >= MAX_REVIEW_ROWS or used + len(cell) > MAX_REVIEW_BYTES:
                 break
             kept.append(row)
@@ -265,11 +285,15 @@ class SiteStates:
             if lost and not strict:
                 # Pod zámkom znova čítaj súbor: medzi detekciou straty a opravou mohol pribudnúť cudzí zákaz.
                 import fcntl
-                with open(self.path.with_suffix(".lock"), "a") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                    self.reload(strict=True, force=True)
-                    self._write_locked(self._raw_sites, self._gen, self._claims, lock)
-                    self.reload(force=True)
+                try:
+                    with open(self.path.with_suffix(".lock"), "a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        self.reload(strict=True, force=True)
+                        self._write_locked(self._raw_sites, self._gen, self._claims, lock)
+                        self.reload(force=True)
+                except (StatesCorrupt, OSError) as e:
+                    log.error("%s: oprava stratených generácií zlyhala (%s), ponechávam stavy v pamäti",
+                              self.path, e)
 
     def generation(self, site: str) -> int:
         """Aktuálna inkarnácia kolekcie stránky; nikdy neklesá (0 pre stránku bez záznamu)."""
@@ -517,7 +541,7 @@ def _lifecycle_report(site: str, data: Any, now: float) -> dict | None:
         return None
     if gen is not None and (isinstance(gen, bool) or not isinstance(gen, int) or gen < 0):
         return None
-    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+    if not _is_finite_number(at):
         return None
     out = {"site": site, "phase": phase, "generation": gen, "at": float(at), "reported_at": round(now, 3)}
     detail = rep.get("detail")
@@ -778,7 +802,7 @@ class Gateway:
         marker = next((m for m in MARKERS if url.path.endswith(m)), None)
         at = raw.get("captured_at", now)
         if marker != "/__surebet_blocked":     # zákaz platí aj pri chybnom čase (fail closed)
-            if isinstance(at, bool) or not isinstance(at, (int, float)) or not -1e15 < at < 1e15:
+            if not _is_finite_number(at) or not 0 < at < 1e15:
                 return "bad_captured_at"
             at = at / 1000.0 if at > 1e11 else float(at)            # zberač posiela s, staršie verzie ms
             if at > now + FUTURE_SEC:
@@ -807,7 +831,7 @@ class Gateway:
                     # nikdy nedošiel. Lifecycle-only hlásenie prejde oklieštené len o `lifecycle` – žiadne
                     # deny (kradnuteľné) ani collector_state/dáta mŕtvej epizódy sa nezaznamenajú.
                     if (name != "nike" and marker == "/__surebet_state" and isinstance(data, dict)
-                            and isinstance(data.get("lifecycle"), dict)):
+                            and _lifecycle_report(name, data, now) is not None):
                         return self._marker(via if via in self.aux else name, marker,
                                             {"lifecycle": data["lifecycle"]}, now, automat, at, gen,
                                             stripped=True)
@@ -823,11 +847,12 @@ class Gateway:
             # Inkarnácia kolekcie: capture zo zrevokovanej epizódy (pred re-enable) ani od zastaralého
             # zberača nikdy neprejde. Položka bez `generation` = legacy zberač – neprísné stránky ju prijímajú
             # ako doteraz, striktná stránka ju odmietne (bez grantu nemá producenta).
+            has_gen = GEN_KEY in raw and raw[GEN_KEY] is not None
             if strict:
                 ok = granted
             else:
                 ok = not ((getattr(site.module, "REQUIRES_GENERATION", False) and type(gen) is not int)
-                          or type(gen) is int and gen != current)
+                          or (has_gen and (type(gen) is not int or gen != current)))
             if not ok:
                 site.rejected["stale_generation"] += 1
                 return "stale_generation"
@@ -887,7 +912,8 @@ class Gateway:
         if marker == "/__surebet_traffic":
             _keep_traffic(rec.traffic, automat, at, data)
             return None
-        rec.contact_at = now
+        if not stripped:
+            rec.contact_at = now
         if marker == "/__surebet_blocked":
             return None if self._block(name, data, automat) else "denial_not_persisted"
         # Ok lieštené lifecycle-only hlásenie (striktný fence pustil len dôkaz zastavenia mŕtvej epizódy)
@@ -952,7 +978,7 @@ class Gateway:
             return None
         bad = bad_markets(fx)
         if bad:
-            return replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad))
+            return replace(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
         return fx
 
     def _freshness_update(self, site: _Site, batch: Any, now: float, *,
@@ -1155,17 +1181,21 @@ class Gateway:
         site_name = self.site_for_bookmaker(bookmaker)
         if site_name is None:
             return 0
+        clean_ids = [fid for fid in ids if isinstance(fid, str) and fid]
+        if not clean_ids:
+            return 0
+        ttl = float(ttl_sec) if _is_finite_number(ttl_sec) else 120.0
         now = self._clock()
         with self._lock:
             if self.states.get(site_name)["state"] != ENABLED:
                 return 0
             bucket = self._boosts.setdefault(site_name, {})
-            exp = now + max(5.0, float(ttl_sec))
-            for fid in ids:
+            exp = now + max(5.0, ttl)
+            for fid in clean_ids:
                 bucket[fid] = max(bucket.get(fid, 0.0), exp)
             self._plan_gen += 1
             self._plan_at = -math.inf
-            return len(ids)
+            return len(clean_ids)
 
     def active_boosts(self, site_name: str, now: float) -> list[str]:
         with self._lock:
@@ -1360,6 +1390,8 @@ class Gateway:
                 remaining = budget.remaining()
                 if not remaining:
                     return None
+                if r_req.request_id in self._pending_verifies:
+                    return STATUS_ERROR, None, "duplicate_request_id"
                 budget.phase = "verify"
                 rec = {
                     "site": site_name,
@@ -1375,7 +1407,8 @@ class Gateway:
                 while not rec["done"]:
                     rem = budget.remaining()
                     if rem <= 0:
-                        self._pending_verifies.pop(r_req.request_id, None)
+                        if self._pending_verifies.get(r_req.request_id) is rec:
+                            self._pending_verifies.pop(r_req.request_id, None)
                         return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
                     self._verify_cond.wait(timeout=min(0.2, rem))
                     if rec["done"]:
@@ -1385,12 +1418,14 @@ class Gateway:
                     # disable+enable (kde platí generation zmena) nevrátil site_disabled namiesto generation.
                     self._reload_for_verify()
                     if self.states.generation(site_name) != rec["generation"]:
-                        self._pending_verifies.pop(r_req.request_id, None)
+                        if self._pending_verifies.get(r_req.request_id) is rec:
+                            self._pending_verifies.pop(r_req.request_id, None)
                         return STATUS_ERROR, None, "generation_changed_during_verify"
                     if self.states.get(site_name)["state"] != ENABLED:
                         disabled_wakes += 1
                         if disabled_wakes >= 2:
-                            self._pending_verifies.pop(r_req.request_id, None)
+                            if self._pending_verifies.get(r_req.request_id) is rec:
+                                self._pending_verifies.pop(r_req.request_id, None)
                             return STATUS_ERROR, None, "site_disabled_during_verify"
                     else:
                         disabled_wakes = 0
@@ -1598,7 +1633,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                 self.connection.settimeout(self.timeout)    # odpoveď sa nesmie odosielať so zvyškom limitu
 
         def _send(self, code: int, data: Any) -> None:
-            body = json.dumps(data, ensure_ascii=False, default=str).encode()
+            body = json.dumps(data, ensure_ascii=False, allow_nan=False, default=str).encode()
             self._write_response(code, body)
 
         def _write_response(self, code: int, body: bytes) -> None:
@@ -1619,8 +1654,17 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             self._send(403, {"error": "Zlý token"})
             return False
 
+        def _parse_url(self):
+            try:
+                return urlparse(self.path)
+            except ValueError:
+                self._send(400, {"error": "bad_request"})
+                return None
+
         def do_GET(self):
-            url = urlparse(self.path)
+            url = self._parse_url()
+            if url is None:
+                return
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             if url.path == "/healthz":
                 return self._send(200, {"ok": True, "role": "cdp-gateway", "note": "readiness, nie dôkaz zberu"})
@@ -1639,7 +1683,10 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
 
         def do_POST(self):
             received_at = time.monotonic()
-            path = urlparse(self.path).path
+            url = self._parse_url()
+            if url is None:
+                return
+            path = url.path
             if path in (wire.PREFIX + "boost", wire.PREFIX + "refresh"):
                 if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
                     return self._send(403, {"error": "forbidden"})
@@ -1650,7 +1697,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     raw = self._body(size)
                     if raw is None:
                         raise ValueError("body")
-                    body = json.loads(raw)
+                    body = _strict_json_loads(raw)
                 except (ValueError, KeyError, TypeError, RecursionError):
                     return self._send(400, {"error": "bad_request"})
                 if path == wire.PREFIX + "boost":
@@ -1666,7 +1713,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                 except ValueError:
                     return self._send(400, {"error": "bad_request"})
                 res = gw.request_refresh(req, received_at=received_at)
-                payload = json.dumps(res.to_json(), ensure_ascii=False, default=str).encode()
+                payload = json.dumps(res.to_json(), ensure_ascii=False, allow_nan=False, default=str).encode()
                 try:
                     return self._write_response(200, payload)
                 except (BrokenPipeError, ConnectionResetError):
@@ -1685,7 +1732,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     raw = self._body(size)
                     if raw is None:
                         raise ValueError("body")
-                    body = json.loads(raw)
+                    body = _strict_json_loads(raw)
                     if not isinstance(body, dict):
                         raise ValueError("shape")
                     previous, claim = body["previous"], body["claim"]
@@ -1698,7 +1745,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                             and not (stake and claim.startswith(_REVOKE_PREFIX)
                                      and _UUID.match(claim[len(_REVOKE_PREFIX):]))):
                         raise ValueError("claim")
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, RecursionError):
                     return self._send(400, {"error": "bad_request"})
                 gw.touch(self._automat())
                 register = gw.claim_stake_generation if stake else gw.claim_nike_generation
@@ -1721,11 +1768,20 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     raw = self._body(size)
                     if raw is None:
                         raise ValueError("body")
-                    body = json.loads(raw)
-                    rid = str(body["request_id"])
-                    ok_flag = bool(body.get("ok", False))
-                    err = str(body["error"]) if body.get("error") is not None else None
-                except (ValueError, KeyError, TypeError):
+                    body = _strict_json_loads(raw)
+                    if not isinstance(body, dict):
+                        raise ValueError("shape")
+                    raw_rid = body["request_id"]
+                    if not isinstance(raw_rid, str) or not raw_rid:
+                        raise ValueError("request_id")
+                    raw_ok = body.get("ok", False)
+                    if not isinstance(raw_ok, bool):
+                        raise ValueError("ok")
+                    raw_err = body.get("error")
+                    if raw_err is not None and not isinstance(raw_err, str):
+                        raise ValueError("error")
+                    rid, ok_flag, err = raw_rid, raw_ok, raw_err
+                except (ValueError, KeyError, TypeError, RecursionError):
                     return self._send(400, {"error": "bad_request"})
                 found = gw.submit_verify_result(rid, ok_flag=ok_flag, error=err, generation=body.get("generation"))
                 if found == "stale_generation":
@@ -1770,8 +1826,8 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     nodes = raw.count(b",") + raw.count(b"[") + raw.count(b"{")
                     if nodes > MAX_NODES:   # bajtový strop nestačí: husté malé hodnoty žerú pamäť násobne
                         return self._send(413, {"error": "too_many_nodes", "max": MAX_NODES})
-                    body = json.loads(raw)
-                except (zlib.error, gzip.BadGzipFile, ValueError, UnicodeDecodeError):
+                    body = _strict_json_loads(raw)
+                except (zlib.error, gzip.BadGzipFile, ValueError, UnicodeDecodeError, RecursionError):
                     return self._send(400, {"error": "bad_body"})
                 del raw     # surové (aj rozbalené) bajty počas spracovania položiek netreba
                 automat = self._automat()

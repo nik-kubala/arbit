@@ -84,8 +84,8 @@ def _market(row, old, texts):
     if type(row) is dict:
         return c._market_in(row, texts)
     if (type(row) is not list or len(row) != 4 or type(row[0]) is not int
-            or not 0 <= row[0] < len(old) or type(row[1]) not in (int, float)
-            or (row[2] is not None and type(row[2]) not in (int, float)) or type(row[3]) is not str):
+            or not 0 <= row[0] < len(old) or not c._finite(row[1])
+            or (row[2] is not None and not c._finite(row[2])) or type(row[3]) is not str):
         raise c.ContractError('Neplatný odkaz na trh')
     i, obs, conf, transport = row
     m = old[i]

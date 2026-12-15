@@ -350,5 +350,13 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   assert.ok(cdp.sent.some(m => m.method === 'Fetch.failRequest' && m.params.requestId === 'q3'));
   assert.equal(ledger.incomplete, 'permit_missing:iframe');
 }
+// Regresia: null centrálna konfigurácia musí byť fail closed a CF-Mitigated challenge case-insensitive.
+{
+  assert.equal(centralBlocked(null, 'nike'), true);
+  assert.equal(centralBlocked(undefined, 'stake'), true);
+  const rl = new ResourceLedger();
+  rl.checkMainDocument(200, {'CF-Mitigated': ' Challenge '});
+  assert.ok(rl.incomplete && rl.incomplete.includes('challenge'), 'case-insensitive CF-Mitigated musí zastaviť zdroj');
+}
 
 console.log('test-browser-budget.mjs: OK – sieťový rozpočet kariet overený offline');

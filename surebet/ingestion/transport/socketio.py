@@ -31,7 +31,10 @@ def parse_event(frame: str) -> SocketIOEvent | None:
     m = _EVENT_FRAME.match(frame)
     if m is None:
         raise ValueError(f"neznámy tvar Socket.IO udalosti: {frame[:60]!r}")
-    data = json.loads(m.group(3))
+    try:
+        data = json.loads(m.group(3))
+    except RecursionError:
+        raise ValueError("príliš hlboké vnorenie JSON v Socket.IO udalosti") from None
     if not isinstance(data, list) or not data or not isinstance(data[0], str):
         raise ValueError(f"Socket.IO udalosť nemá tvar [názov, …]: {frame[:60]!r}")
     return SocketIOEvent(m.group(1), data[0], tuple(data[1:]), int(m.group(2)) if m.group(2) else None)

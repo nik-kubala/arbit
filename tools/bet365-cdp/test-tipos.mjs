@@ -1112,4 +1112,17 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.ok(cx8.stat.requests >= 2, 'vlastné požiadavky sa počítajú pre oddelenie od pozadia');
   assert.ok(cx8.state().adaptive_rate.sample_count >= 2, 'učenie z výsledkov pokračuje');
 }
+// Regresia: skrátený/pretečený protobuf (NaN varint, chýbajúce bajty wire 0/1/2/5) sa musí odmietnuť, nie vrátiť 0.
+{
+  const overlong = Buffer.concat([Buffer.from([0x0a]), Buffer.alloc(160, 0x80), Buffer.from([0x01])]);
+  assert.equal(eventCount(overlong), -1);
+  assert.equal(pageEvents(overlong), -1);
+  assert.equal(detailContents(overlong.toString('base64')), null);
+  assert.equal(eventCount(Buffer.from([0x18, 0x80])), -1, 'skrátený varint poľa 3');
+  assert.equal(eventCount(Buffer.from([0x0a, 0x64, 0x01])), -1, 'skrátený wire 2');
+  assert.equal(eventCount(Buffer.from([0x0d, 0x01, 0x02])), -1, 'skrátený fixed32');
+  assert.equal(pageEvents(Buffer.from([0x0d, 0x01, 0x02])), -1);
+  assert.equal(eventCount(Buffer.from([0x09, 0x01, 0x02, 0x03])), -1, 'skrátený fixed64');
+  assert.equal(pageEvents(Buffer.from([0x09, 0x01, 0x02, 0x03])), -1);
+}
 console.log('tipos: všetky testy prešli ✅');

@@ -27,9 +27,10 @@ const verifiedProvenance = entry =>
 // Vrstva prekrytia len z OVERENEJ identity (alebo boost/active_arb). Diagnostické fuzzy hinty
 // sú 'unmatched' pre akceleráciu – plánovací hint neznamená dôkaz prekrytia dvoch kníh.
 export function overlapTier(snap, fixtureId) {
+  if (!snap || typeof snap !== 'object') return 'unmatched';
   const fid = String(fixtureId);
   if (snap.boostSet && snap.boostSet.has(fid)) return 'active_arb';
-  const entry = snap.fixtures && snap.fixtures[fid];
+  const entry = snap.fixtures && Object.hasOwn(snap.fixtures, fid) ? snap.fixtures[fid] : null;
   if (!entry) return 'unmatched';
   if (entry.active_arb || entry.active_arb_candidate) return 'active_arb';
   if (!verifiedProvenance(entry)) return 'unmatched';
@@ -41,10 +42,10 @@ export function overlapTier(snap, fixtureId) {
 // Kanonický násobiteľ cieľového intervalu (menší = vyššia priorita) zo servera.
 export function overlapFactor(snap, fixtureId) {
   const fid = String(fixtureId);
-  if (!snap) return 1;
+  if (!snap || typeof snap !== 'object') return 1;
   if (snap.boostSet && snap.boostSet.has(fid)) return 0.35;
   if (snap.stale) return 1;
-  const entry = snap.fixtures && snap.fixtures[fid];
+  const entry = snap.fixtures && Object.hasOwn(snap.fixtures, fid) ? snap.fixtures[fid] : null;
   if (!entry) return 1;
   const server = Number(entry.multiplier);
   if (Number.isFinite(server) && server > 0 && server < 1) return server;
@@ -64,7 +65,9 @@ export function overlapTargetFactor(snap, fixtureId) {
 export function priorityScore(snap, fixtureId, {ageSec = 0, targetSec = 240, startInSec = null} = {}) {
   const tier = overlapTier(snap, fixtureId);
   const weight = tier === 'active_arb' ? 8 : tier === 'high_overlap' ? 4 : tier === 'overlap' ? 2 : 1;
-  const urgency = Math.max(0, Number(ageSec)) / Math.max(1, Number(targetSec));
+  const age = Number.isFinite(Number(ageSec)) ? Math.max(0, Number(ageSec)) : 0;
+  const target = Number.isFinite(Number(targetSec)) ? Math.max(1, Number(targetSec)) : 240;
+  const urgency = age / target;
   let horizon = 1.0;
   if (Number.isFinite(startInSec) && startInSec >= 0) {
     if (startInSec <= 1800) horizon = 1.6;

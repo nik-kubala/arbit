@@ -213,6 +213,19 @@ await (async () => {
   assert.equal(p4.status().errors, 0);
   p3.stop();
   p4.stop();
+
+  // 4. Regresia: NaN priorita nesmie predbehnúť prioritu 1 (publish_verify) a NaN maxQueue nesmie vypnúť strop.
+  let releaseHold;
+  const holdP = new Promise(r => { releaseHold = () => r('h'); });
+  const p5 = createWorkerPool({maxWorkers: 1, maxQueue: NaN, pace: async () => true});
+  const order = [];
+  const h = p5.submit('hold', () => holdP, {priority: 1});
+  const jNan = p5.submit('nan', async () => { order.push('nan'); }, {priority: NaN});
+  const jHi = p5.submit('hi', async () => { order.push('hi'); }, {priority: 1});
+  releaseHold();
+  await Promise.all([h.promise, jNan.promise, jHi.promise]);
+  assert.deepEqual(order, ['hi', 'nan'], 'priorita 1 musí predbehnúť NaN prioritu');
+  p5.stop();
 })();
 
 // ------------------------------------------------------------------ C3: overlap.mjs
@@ -255,6 +268,10 @@ await (async () => {
     x: {bookmaker_count: 3, identity_provenance: 'verified_anchor', multiplier: 0.4}}}}}, 'nike');
   assert.equal(overlapFactor(stale, 'x'), 1);
   assert.ok(priorityScore(snap, 'n-hi', {ageSec: 40, targetSec: 30}) > priorityScore(snap, 'n-unmatched', {ageSec: 40, targetSec: 240}));
+  // Regresia: null snapshot a NaN ageSec/targetSec nesmú hádzať výnimku ani vrátiť NaN.
+  assert.equal(overlapTier(null, 'x'), 'unmatched');
+  assert.equal(overlapFactor(null, 'x'), 1);
+  assert.ok(Number.isFinite(priorityScore(null, 'x', {ageSec: NaN, targetSec: NaN, startInSec: NaN})));
 }
 
 // ------------------------------------------------------------------ blocked.mjs & plan.mjs createVerifyPoller

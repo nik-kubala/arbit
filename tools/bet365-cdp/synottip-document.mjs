@@ -49,16 +49,19 @@ function destination(values, origin) {
 export function observeSynottipDocument(session, mainFrame, origin, report) {
   let captured = false;
   session.on('Fetch.requestPaused', (p, child) => {
-    if (captured || child || !mainFrame || p.frameId !== mainFrame || p.resourceType !== 'Document' ||
-        p.request?.method !== 'GET' || p.request.url !== origin + '/' || !(p.responseStatusCode >= 200)) return;
+    if (captured || child || !mainFrame || !p || typeof p !== 'object' || p.frameId !== mainFrame || p.resourceType !== 'Document' ||
+        p.request?.method !== 'GET' || p.request.url !== origin + '/' || !(typeof p.responseStatusCode === 'number' && p.responseStatusCode >= 200)) return;
     captured = true;
     const headers = Array.isArray(p.responseHeaders) ? p.responseHeaders : [];
-    const values = name => headers.filter(h => h.name.toLowerCase() === name).map(h => h.value);
-    const mime = (values('content-type')[0] || '').split(';',1)[0].trim().toLowerCase();
+    const values = name => headers.filter(h => h && typeof h.name === 'string' && h.name.toLowerCase() === name).map(h => h.value);
+    const rawMime = values('content-type')[0];
+    const mime = typeof rawMime === 'string' ? rawMime.split(';', 1)[0].trim().toLowerCase() : '';
+    const reqHeaders = p.request.headers && typeof p.request.headers === 'object' ? p.request.headers : {};
     report({url:origin + '/', status:p.responseStatusCode, ...destination(values('location'), origin),
       mime:!mime ? null : ['text/html','text/plain','application/json','application/xhtml+xml'].includes(mime) ? mime : 'other',
-      cookie_header_seen:Object.keys(p.request.headers || {}).some(k => k.toLowerCase() === 'cookie'),
-      set_cookie_seen:headers.some(h => h.name.toLowerCase() === 'set-cookie'),
-      retry_after_s:retryAfter(values('retry-after')[0], Date.now()/1000), challenge:values('cf-mitigated').includes('challenge')});
+      cookie_header_seen:Object.keys(reqHeaders).some(k => k.toLowerCase() === 'cookie'),
+      set_cookie_seen:headers.some(h => h && typeof h.name === 'string' && h.name.toLowerCase() === 'set-cookie'),
+      retry_after_s:retryAfter(values('retry-after')[0], Date.now()/1000),
+      challenge:values('cf-mitigated').some(v => typeof v === 'string' && v.trim().toLowerCase() === 'challenge')});
   });
 }

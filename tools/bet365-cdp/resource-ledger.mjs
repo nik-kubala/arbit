@@ -210,7 +210,7 @@ export class ResourceLedger {
     this.documentOK = status >= 200 && status < 300;
     const hdr = n => { for (const k of Object.keys(headers || {})) if (k.toLowerCase() === n) return String(headers[k] || ''); return ''; };
     const retry = retryAfter(hdr('retry-after'), Date.now() / 1000);
-    const reason = hdr('cf-mitigated') === 'challenge' ? 'challenge' : status;
+    const reason = hdr('cf-mitigated').trim().toLowerCase() === 'challenge' ? 'challenge' : status;
     if (reason === 'challenge' || (status >= 300 && status < 400) || [401, 403, 407, 429].includes(status))
       this.fail('main_document_status:' + reason + (retry ? ':' + retry : ''));
   }
