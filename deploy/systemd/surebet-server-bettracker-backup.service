@@ -1,0 +1,39 @@
+[Unit]
+Description=Surebet BetTracker overená denná záloha a kontrola obnoviteľnosti (--bettracker-backups)
+# Spúšťa sa denne cez surebet-server-bettracker-backup.timer alebo ručne pri prvom nastavení.
+#
+# Bezpečné odomknutie BetTrackera (--bettracker-backups):
+# - BetTracker bez --bettracker-backups alebo bez čerstvej overenej zálohy beží len v režime
+#   evidencie známych faktov (nová expozícia je zablokovaná). Automatické stávkovanie je VŽDY vypnuté.
+# - Táto jednotka vytvára jediný sebestačný súbor SQLite cez online backup API bez -wal/-shm/-journal
+#   sidecarov, zapisuje atómový manifest .sha256 + .meta.json a okamžite overuje obnoviteľnosť
+#   v izolovanom dočasnom adresári s SQLite URI mode=ro&immutable=1 (kompatibilné s commitom 87b0bac).
+# - ExecStartPost nezávisle spustí `verify-latest` ako druhú kontrolu studeného čítania zálohy.
+# - Ak sú BETTRACKER_DB alebo BETTRACKER_BACKUPS uložené mimo predvolených ciest (napr. na samostatnom
+#   šifrovanom mounte), doplň ich v systemd drop-ine cez ReadWritePaths= (zdrojový adresár DB potrebuje
+#   ReadWritePaths pre SQLite WAL -shm koordináciu, ak Inspector práve nebeží; samotná DB sa otvára mode=ro).
+ConditionPathExists=/etc/surebet-server/bettracker-backup.env
+
+[Service]
+Type=oneshot
+User=surebet-server
+Group=surebet-server
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/surebet-server/bettracker-backup.env
+ExecStart=/opt/surebet-server/current/deploy/bin/surebet-bettracker-backup backup
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-bettracker-backup verify-latest
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+IPAddressDeny=any
+ReadWritePaths=-/var/lib/surebet-server/bettracker -/var/lib/surebet-server/bettracker-backups
+MemorySwapMax=0
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=300s

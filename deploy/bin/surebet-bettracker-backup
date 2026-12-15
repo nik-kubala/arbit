@@ -1,0 +1,89 @@
+#!/bin/bash
+# Overená denná záloha a kontrola obnoviteľnosti BetTrackera (--bettracker-backups).
+# Použitie:
+#   surebet-bettracker-backup backup [--db PATH] [--backup-dir DIR] [--retention N] [--json]
+#   surebet-bettracker-backup verify BACKUP_PATH [--manifest PATH] [--json]
+#   surebet-bettracker-backup verify-latest [--backup-dir DIR] [--json]
+#   surebet-bettracker-backup status [--backup-dir DIR] [--max-age-hours H] [--strict] [--json]
+#   surebet-bettracker-backup prune [--backup-dir DIR] [--keep N] [--dry-run] [--json]
+#
+# Bezpečnostné pravidlá:
+# - umask 077: všetky dočasné aj výsledné súbory sú súkromné (0600/0700).
+# - Nikdy neoslabuje kontrolu záloh; odmieta -wal/-shm/-journal sidecary a otvára obnovu immutable=1.
+# - Konfiguračný súbor (predvolene /etc/surebet-server/bettracker-backup.env alebo BETTRACKER_BACKUP_ENV)
+#   sa číta iba ako pevné páry KĽÚČ=HODNOTA bez vykonávania shell kódu; explicitne exportované premenné majú prednosť.
+set -euo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+load_env_file() {
+  local env_file="$1" line key val
+  [ -f "$env_file" ] && [ -r "$env_file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [ -n "$line" ] || continue
+    case "$line" in
+      \#*) continue ;;
+    esac
+    case "$line" in
+      *=*)
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        # Odstráň prípadné jednoduché/dvojité úvodzovky okolo hodnoty (ako systemd EnvironmentFile)
+        if [[ "$val" == \"*\" && "$val" == *\" && ${#val} -ge 2 ]]; then
+          val="${val:1:${#val}-2}"
+        elif [[ "$val" == \'*\' && "$val" == *\' && ${#val} -ge 2 ]]; then
+          val="${val:1:${#val}-2}"
+        fi
+        case "$key" in
+          BETTRACKER_DB|BETTRACKER_BACKUPS|BETTRACKER_BACKUP_RETENTION|BETTRACKER_BACKUP_MAX_AGE_HOURS|BETTRACKER_BACKUP_BUSY_TIMEOUT|SUREBET_PYTHON)
+            if [ -z "${!key+x}" ] || [ -z "${!key}" ]; then
+              export "$key=$val"
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  done < "$env_file"
+}
+
+ENV_FILE="${BETTRACKER_BACKUP_ENV:-/etc/surebet-server/bettracker-backup.env}"
+load_env_file "$ENV_FILE"
+
+if [ -n "${SUREBET_PYTHON:-}" ]; then
+  PY="$SUREBET_PYTHON"
+elif [ -x "$REPO_ROOT/venv/bin/python" ]; then
+  PY="$REPO_ROOT/venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+
+if [ ! -x "$PY" ]; then
+  echo "surebet-bettracker-backup: nenájdený spustiteľný Python ($PY)" >&2
+  exit 1
+fi
+
+export PYTHONPATH="${PYTHONPATH:-$REPO_ROOT}"
+export PYTHONUNBUFFERED=1
+export PYTHONDONTWRITEBYTECODE=1
+
+cmd="${1:-backup}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$cmd" in
+  backup|verify|verify-latest|status|prune)
+    exec "$PY" -m surebet.inspector.redesign.bettracker_backup "$cmd" "$@"
+    ;;
+  -h|--help|help)
+    exec "$PY" -m surebet.inspector.redesign.bettracker_backup --help
+    ;;
+  *)
+    echo "surebet-bettracker-backup: neznámy príkaz '$cmd' (povolené: backup | verify | verify-latest | status | prune)" >&2
+    exit 2
+    ;;
+esac

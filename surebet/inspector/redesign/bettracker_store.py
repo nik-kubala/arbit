@@ -924,7 +924,10 @@ class Ledger:
             return self.report(filters or {}, as_of_us=self.now())
         with self.locked() as db:
             now = self.now()
-            return read(db, resource, filters or {}, now, self.backed_up(now))
+            return read(
+                db, resource, filters or {}, now, self.backed_up(now),
+                backup_dir=self.backup_dir, active_backup=self._backup, db_path=self.path,
+            )
 
     def lookup(self, actor, command):
         from .bettracker_commands import validate

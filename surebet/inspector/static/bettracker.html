@@ -16,6 +16,7 @@
   <h1>BetTracker</h1>
   <span class="tag rs" id="mode-badge" title="Jediný dostupný režim. Automatické podávanie neexistuje.">Režim: Ručné</span>
   <span class="tag" id="stop-badge">STOP: stav sa načítava…</span>
+  <button type="button" class="tag bt-meta-pill" id="backup-meta-badge" hidden title="Stav dennej zálohy — kliknutím otvoríš Centrum pripravenosti"></button>
   <span class="spacer"></span>
   <button type="button" class="btn danger" id="stop-btn" data-action="stop" disabled>Zastaviť BetTracker (STOP)</button>
   <button type="button" class="btn" id="lock-btn" disabled>Zamknúť</button>
@@ -40,7 +41,9 @@
 <div id="appshell" hidden>
   <nav id="mainnav" aria-label="Pohľady BetTrackera">
     <button type="button" data-view="overview" aria-current="page">Prehľad</button>
+    <button type="button" data-view="bankroll">Bankroll a drawdown</button>
     <button type="button" data-view="accounts">Kontá a pravidlá</button>
+    <button type="button" data-view="statements">Import výpisov</button>
     <button type="button" data-view="operations">Operácie</button>
     <button type="button" data-view="tickets">Tikety</button>
     <button type="button" data-view="report">Výkazy</button>

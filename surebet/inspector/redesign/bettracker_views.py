@@ -110,7 +110,10 @@ def operation(db, id, now, stopped=False):
     op = decoded(one(db, 'SELECT * FROM operations WHERE id=?', (id,)), 'snapshot')
     op['plans'] = plans(db, op)
     op['tickets'] = tickets(db, id)
-    op['reviews'] = [dict(r) for r in db.execute('SELECT * FROM reviews WHERE op=? AND resolved_seq IS NULL', (id,))]
+    from .bettracker_action_center import enrich_reviews
+    op['reviews'] = enrich_reviews(
+        db, [dict(r) for r in db.execute('SELECT * FROM reviews WHERE op=? AND resolved_seq IS NULL', (id,))], now
+    )
     for t in op['tickets']:
         t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
     op['revoked'] = bool(last_data(db, id, 'revoked'))
@@ -191,30 +194,13 @@ def overview(db, now, backed_up):
     by_currency = [dict(values, currency=c, scale=s, capital=values['cash']+values['open_cost'])
                    for (c, s), values in sorted(totals.items())]
     control = one(db, 'SELECT * FROM control')
-    alerts = [dict(r) for r in db.execute('''SELECT r.*,o.state FROM reviews r LEFT JOIN operations o ON o.id=r.op
-        WHERE r.resolved_seq IS NULL ORDER BY CASE o.state WHEN 'submission_unknown' THEN 0
-        WHEN 'partially_submitted' THEN 1 ELSE 2 END,r.due_us,r.opened_seq''')]
-    attention = {r['ticket']: r for r in alerts if r['ticket']}
-    for t in db.execute("""SELECT t.id ticket,t.op,t.account,t.submission,o.state,
-            COALESCE(h.amount,0) + COALESCE(SUM(i.open_cost),0) risk_minor FROM tickets t
-            JOIN operations o ON t.op=o.id LEFT JOIN holds h ON h.ticket=t.id
-            LEFT JOIN entries i ON i.ticket=t.id WHERE o.closed_us IS NULL GROUP BY t.id"""):
-        if t['ticket'] in attention:
-            attention[t['ticket']].update(account=t['account'], risk_minor=t['risk_minor'])
-        elif t['submission'] in ('preparing','prepared','awaiting_manual','intent_recorded','attempted','unknown') or (
-                t['risk_minor'] and t['state'] in ('partially_submitted','recovery_required','partially_refunded')):
-            alerts.append(dict(t, reason=t['submission'] if t['submission'] != 'accepted' else t['state']))
-    from .bettracker_receipts import effective_decisions
-    for t in db.execute("SELECT id,op,account FROM tickets WHERE submission='accepted' AND decided_us IS NOT NULL"):
-        pending = sum(d['cost_minor'] for d in effective_decisions(db, t['id']) if not d['credited'])
-        if pending:
-            alerts.append(dict(reason='credit_pending', op=t['op'], ticket=t['id'],
-                               account=t['account'], pending_cost_minor=pending))
-    alerts.sort(key=lambda r: r.get('state') != 'submission_unknown')
-    if not backed_up:
-        alerts.append({'reason': 'backup_required'})
+    from .bettracker_action_center import build_action_center
+    from .bettracker_readiness import backup_metadata
+    _, alerts = build_action_center(db, now, backed_up, accounts_rows=rows)
+    bmeta = backup_metadata(None, now_us=now, backed_up=backed_up)
     return dict(as_of_us=now, mode='MANUAL', control=control['version'], stopped=bool(control['stopped']),
-                restore_pending=bool(control['restore_pending']), backup_verified=backed_up, accounts=rows,
+                restore_pending=bool(control['restore_pending']), backup_verified=backed_up,
+                backup_meta=bmeta, accounts=rows,
                 totals_by_currency=by_currency, alerts=alerts, last_seq=last_seq(db))
 
 
@@ -232,17 +218,43 @@ def replay(db, request_id, digest=None):
     return dict(reply, duplicate=True, allowed_actions=[])
 
 
-def read(db, resource, filters, now, backed_up):
+def read(db, resource, filters, now, backed_up, *, backup_dir=None, active_backup=None, db_path=None):
+    from .bettracker_readiness import backup_metadata, readiness_report
     from .bettracker_reports import listing
     if resource == 'overview':
         require(not filters)
-        return overview(db, now, backed_up)
+        out = overview(db, now, backed_up)
+        out['backup_meta'] = backup_metadata(
+            backup_dir, now_us=now, backed_up=backed_up,
+            active_backup=active_backup, db_path=db_path,
+        )
+        return out
     if resource == 'daily':
         from .bettracker_policy import daily_summary
         require(not filters)
         out = daily_summary(db, filters, now)
         out['backup_verified'] = backed_up
+        out['backup_meta'] = backup_metadata(
+            backup_dir, now_us=now, backed_up=backed_up,
+            active_backup=active_backup, db_path=db_path,
+        )
         return out
+    if resource == 'readiness':
+        require(not filters)
+        return readiness_report(
+            db, now, backed_up, backup_dir=backup_dir,
+            active_backup=active_backup, db_path=db_path,
+        )
+    if resource == 'bankroll':
+        from .bettracker_bankroll import bankroll_panel
+        return bankroll_panel(db, filters, now)
+    if resource == 'actions':
+        from .bettracker_action_center import build_action_center
+        require(not filters)
+        return build_action_center(db, now, backed_up)[0]
+    if resource == 'attribution':
+        from .bettracker_attribution import attribution_report
+        return attribution_report(db, filters, now)
     if resource == 'command':
         require(set(filters) == {'request_id'})
         check_id(filters['request_id'])

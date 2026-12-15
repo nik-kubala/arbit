@@ -141,10 +141,19 @@ def _diag(db, account, start, end):
     }
 
 
+_PROFIT_LIMIT_LABEL = "Riziko obmedzenia účtu z dôvodu zisku (gubbing / profit-limit)"
+
+
 def _health(db, account, rules, rev, now_us):
-    """Completed-week performance per §7; threshold breach triggers action."""
-    empty = {"weeks": [], "month": None, "needs_review": False, "blocked": False,
-             "action": None, "triggered": False}
+    """Completed-week profit-limit / gubbing risk check per §7; threshold breach triggers action."""
+    empty = {
+        "weeks": [], "month": None, "needs_review": False, "blocked": False,
+        "action": None, "triggered": False,
+        "alert_kind": "profit_limit_risk",
+        "semantic_label": _PROFIT_LIMIT_LABEL,
+        "profit_threshold_minor": None,
+        "health_weeks": None,
+    }
     if not rules:
         return empty, None
     action = rules["health_action"]
@@ -184,6 +193,10 @@ def _health(db, account, rules, rev, now_us):
         "needs_review": needs_review,
         "blocked": bool(trig) if action == "pause" else False,
         "month": _diag(db, account, prev_m, cur_m),
+        "alert_kind": "profit_limit_risk",
+        "semantic_label": _PROFIT_LIMIT_LABEL,
+        "profit_threshold_minor": rules["profit_threshold"],
+        "health_weeks": rules["health_weeks"],
     }, health_review
 
 

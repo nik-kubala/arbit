@@ -289,14 +289,22 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
         if filters.get(_k) is not None and not isinstance(filters[_k], str):
             raise _invalid("Neplatný filter")
     filters = dict(filters)
+    weeks = filters.get("weeks")
+    if weeks is not None:
+        if isinstance(weeks, bool) or not isinstance(weeks, int) or not 1 <= weeks <= 52:
+            raise _invalid("Neplatný filter weeks (povolené 1…52)")
     if filters.get("period") not in (None, "day", "week", "month"):
         raise _invalid("Neplatné obdobie výkazu")
-    period = filters.get("period") or "month"
+    period = filters.get("period") or ("week" if weeks is not None else "month")
     if as_of_us is None:
         as_of_us = _last_seq(db) and db.execute(
             "SELECT recorded_us FROM events ORDER BY seq DESC LIMIT 1").fetchone()[0] or 0
     pin = _pin_seq(db, filters, as_of_us)
-    start, end = _range_us(filters, as_of_us, period)
+    if weeks is not None and period == "week" and filters.get("from") is None and filters.get("to") is None:
+        wk_bounds = completed_weeks(int(as_of_us), weeks)
+        start, end = wk_bounds[0][0], wk_bounds[-1][1]
+    else:
+        start, end = _range_us(filters, as_of_us, period)
     bounds = _bucket_bounds(start, end, period)
     accounts = _scoped_accounts(db, filters)
     events, by_seq = _active_events(db, pin)
@@ -635,6 +643,16 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     for review in item["reviews"]:
         if (review["resolved_seq"] or 0) > pin:
             review["resolved_seq"] = None
+    last_reject = s["rejects"][-1] if s["rejects"] else None
+    item["rejected_us"] = last_reject["effective_us"] if last_reject else None
+    item["reject_reason"] = (last_reject["data"] or {}).get("reason") if last_reject else None
+    item["attempted_minor"] = (
+        item["attempts"][-1]["attempted_minor"]
+        if item["attempts"] and item["attempts"][-1].get("attempted_minor") is not None
+        else ((last_reject["data"] or {}).get("attempted_minor") if last_reject else None)
+    )
+    item["declared_minor"] = item["attempts"][-1]["declared_minor"] if item["attempts"] else None
+    item["declared_odds"] = item["attempts"][-1]["declared_odds"] if item["attempts"] else None
     return item
 
 
@@ -686,7 +704,11 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
         if filters.get("sport") and snap.get("sport") != filters["sport"]:
             continue
         item = _ticket_item(db, trow, st, by_seq, pin)
+        item["book"] = acc.get("book")
         item["op_version"] = op.get("version")
+        if item["reviews"] and as_of_us is not None:
+            from .bettracker_action_center import enrich_reviews
+            item["reviews"] = enrich_reviews(db, item["reviews"], int(as_of_us))
         s = st.get(trow["id"], {})
         item["_reject_us"] = s["rejects"][-1]["effective_us"] if s.get("rejects") else None
         att = item.get("attempts") or []
@@ -904,34 +926,77 @@ def _listing_operations(db, filters: dict, as_of_us, pin: int) -> dict:
 
 
 def _listing_audit(db, filters: dict, as_of_us, pin: int) -> dict:
-    for _k in ("op", "ticket", "account", "kind"):
+    for _k in ("op", "op_id", "ticket", "account", "book", "kind", "q"):
         if filters.get(_k) is not None and not isinstance(filters[_k], str):
             raise _invalid("Neplatný filter")
+    if filters.get("q") is not None and len(filters["q"]) > 256:
+        raise _invalid("Filter q je príliš dlhý (max 256 znakov)")
+    offset = filters.get("offset", 0)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > 10**9:
+        raise _invalid("Neplatný offset")
+    frm = _parse_when(filters["from"]) if filters.get("from") is not None else None
+    to = _parse_when(filters["to"]) if filters.get("to") is not None else None
+    if frm is not None and to is not None and to < frm:
+        raise _invalid("Rozsah auditu je obrátený")
     clauses, args = ["seq <= ?"], [pin]
-    if filters.get("op"):
-        clauses.append("op = ?"); args.append(filters["op"])
+    op_filter = filters.get("op") or filters.get("op_id")
+    if op_filter:
+        clauses.append("op = ?"); args.append(op_filter)
     if filters.get("ticket"):
         clauses.append("ticket = ?"); args.append(filters["ticket"])
     if filters.get("account"):
         clauses.append("account = ?"); args.append(filters["account"])
+    if filters.get("book"):
+        clauses.append("account IN (SELECT id FROM accounts WHERE book = ?)")
+        args.append(filters["book"])
     if filters.get("kind"):
         clauses.append("kind = ?"); args.append(filters["kind"])
-    if filters.get("cursor"):
-        cwhen, _ = _cursor_decode(filters["cursor"])
-        clauses.append("seq < ?"); args.append(int(cwhen))
-    sql = "SELECT * FROM events WHERE " + " AND ".join(clauses) + " ORDER BY seq DESC"
+    if frm is not None:
+        clauses.append("effective_us >= ?"); args.append(frm)
+    if to is not None:
+        clauses.append("effective_us < ?"); args.append(to)
+    base_where = " AND ".join(clauses)
     limit = _limit(filters)
-    rows = db.execute(sql + " LIMIT ?", (*args, limit + 1)).fetchall()
+    acc_books = {r["id"]: r["book"] for r in db.execute("SELECT id, book FROM accounts")}
+    query_text = (filters.get("q") or "").strip().casefold()
+
+    if query_text:
+        all_rows = db.execute(f"SELECT * FROM events WHERE {base_where} ORDER BY seq DESC", args).fetchall()
+        matched = []
+        for r in all_rows:
+            bk = acc_books.get(r["account"]) or ""
+            haystack = " ".join(str(x or "") for x in (
+                r["seq"], r["kind"], r["actor"], r["op"], r["ticket"], r["account"], bk,
+                r["data"], r["evidence"],
+            )).casefold()
+            if query_text in haystack:
+                matched.append(r)
+        total = len(matched)
+        if filters.get("cursor"):
+            cwhen, _ = _cursor_decode(filters["cursor"])
+            matched = [r for r in matched if r["seq"] < int(cwhen)]
+        window = matched[offset:offset + limit + 1]
+    else:
+        total = int(db.execute(f"SELECT COUNT(*) FROM events WHERE {base_where}", args).fetchone()[0])
+        page_clauses, page_args = list(clauses), list(args)
+        if filters.get("cursor"):
+            cwhen, _ = _cursor_decode(filters["cursor"])
+            page_clauses.append("seq < ?"); page_args.append(int(cwhen))
+        sql = "SELECT * FROM events WHERE " + " AND ".join(page_clauses) + " ORDER BY seq DESC"
+        window = db.execute(sql + " LIMIT ? OFFSET ?", (*page_args, limit + 1, offset)).fetchall()
+
     items = []
-    for r in rows[:limit]:
+    for r in window[:limit]:
         item = dict(r)
+        item["book"] = acc_books.get(r["account"])
         item["data"] = _load(r["data"]) or {}
         item["evidence"] = _load(r["evidence"])
         item["entries"] = [dict(e) for e in db.execute(
             "SELECT * FROM entries WHERE seq = ? ORDER BY line", (r["seq"],))]
         items.append(item)
-    nxt = _cursor_encode(items[-1]["seq"], "") if len(rows) > limit and items else None
-    return {"items": items, "next_cursor": nxt, "as_of_seq": pin}
+    nxt = _cursor_encode(items[-1]["seq"], "") if len(window) > limit and items else None
+    return {"items": items, "total": total, "offset": offset, "limit": limit,
+            "next_cursor": nxt, "as_of_seq": pin}
 
 
 _LISTING_FILTERS = {
@@ -939,9 +1004,10 @@ _LISTING_FILTERS = {
                 "cursor", "limit", "as_of_seq", "basis", "credit_pending"},
     "operations": {"id", "op", "account", "book", "sport", "state", "result", "from", "to",
                    "cursor", "limit", "as_of_seq"},
-    "audit": {"op", "ticket", "account", "kind", "cursor", "limit", "as_of_seq"},
+    "audit": {"op", "op_id", "ticket", "account", "book", "kind", "from", "to", "q",
+              "offset", "cursor", "limit", "as_of_seq"},
 }
-_REPORT_FILTERS = {"period", "from", "to", "account", "book", "currency", "as_of_seq", "limit", "cursor"}
+_REPORT_FILTERS = {"period", "from", "to", "weeks", "account", "book", "currency", "as_of_seq", "limit", "cursor"}
 
 
 def _check_filters(filters: dict, allowed: set) -> None:

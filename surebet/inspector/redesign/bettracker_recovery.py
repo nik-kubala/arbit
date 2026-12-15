@@ -135,3 +135,9 @@ def close(tx):
     tx.event('close', {'final': row['state']}, op=tx.op)
     tx.db.execute("UPDATE operations SET state='closed',closed_us=? WHERE id=?", (tx.now, tx.op))
     return {'final': row['state']}
+
+
+def action_center(db, now, backed_up):
+    """Structured Action Center queue (Idea #9); never allows auto-retry."""
+    from .bettracker_action_center import build_action_center
+    return build_action_center(db, now, backed_up)[0]
