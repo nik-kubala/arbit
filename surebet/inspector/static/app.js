@@ -2531,7 +2531,7 @@ function renderArbShell() {
     <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
     <details class="card" id="rules-panel" hidden><summary>Pravidlá ručného podania</summary>
       <form class="ctl" id="plan-rules"></form>
-      <p class="note">Čas Bratislavy. Nula vypína finančný limit alebo odstup. Denne sa počítajú prijaté príležitosti, nie jednotlivé nohy. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
+      <p class="note">Čas Bratislavy. Nula vypína finančný limit alebo odstup. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
     </details>
     <details class="card"><summary>Analytika príležitostí</summary><button class="btn" id="load-analytics">Načítať z histórie</button><div id="analytics-body"></div></details>
     <div class="card" id="manual-calc" hidden></div>
