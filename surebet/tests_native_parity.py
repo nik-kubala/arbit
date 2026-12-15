@@ -2340,6 +2340,314 @@ class TestNativeParitySuite(unittest.TestCase):
         self.assertIn("ffi_asan_harness: ALL CHECKS PASSED", res_asan.stdout)
 
 
+    # ------------------------------------------------------------------
+    # Category 7: Lean BUG-01..03 adversarial vectors + R17 compact-row SnapshotMarkets parity
+    # ------------------------------------------------------------------
+
+    def test_cat7_lean_vectors_and_r17_compact_rows(self) -> None:
+        """Lean (BUG-01/02/03) cliffs and R17 `lab-neon` compact 5-tuple rows, `join_many`, nested
+        joins, swapped members, `_SnapRef` resolution and stale-draw semantics: native `on` must be
+        bit-identical to the pure-Python `off` reference (which is the Lean-verified spec)."""
+        self.assertTrue(_native_accel.is_enabled())
+        cases = 0
+
+        # --- 7A: BUG-01 calc_stakes cliffs with exact Fraction(str(.)) sign oracle ---
+        cliff_vectors = [
+            ([13.5, 1.08], 1.89, 0), ([13.5, 1.08], 1.89, 1.0), ([2.25, 1.80], 3.69, 0),
+            ([2.0002, 2.0002], 100.01, 0), ([2.0002, 2.0002], 100.01, 0.01), ([111.0, 2.22, 1.85], 1.11, 0),
+            ([1.02, 51.0], 3.57, 0), ([1.05, 21.0], 1.89, 0), ([1.3, 4.333333333333333], 26.0, 0),
+            ([2.5, 3.3333333333333335], 50.0, 1.0), ([2.5, 2.3333333333333335], 30.0, 1.0),
+            ([1e308, 2.0], 100.0, 0), ([1.0000000000000002, 2.0], 1e12, 0),
+            ([399_999_999_999_999.94, 133_333_333_333_333.3], 100.0, 0),
+            ([7.000000000000001, 3.5000000000000004, 1.7500000000000002], 7.0, 0),
+            ([10**20 + 1, 2], 100.0, 0), ([2, (1 << 53) + 1], 100.0, 0), ([3, 3, 3], 100, 1),
+        ]
+        rng = random.Random(SEED + 7)
+        for _ in range(3000):
+            n = rng.choice((2, 2, 3, 3, 4))
+            prices = [round(rng.uniform(1.01, 15.0), rng.choice((2, 3, 4))) for _ in range(n)]
+            cliff_vectors.append((prices, round(rng.uniform(0.05, 5000.0), 2), rng.choice((0, 0, 1.0, 0.5, 0.1, 5.0))))
+
+        def _calc(prices, total, rt):
+            try:
+                return arbitrage.calc_stakes(list(prices), total, rt), None
+            except (ValueError, OverflowError) as exc:
+                return None, type(exc)
+
+        for prices, total, rt in cliff_vectors:
+            with _native_enabled(True):
+                r_on, e_on = _calc(prices, total, rt)
+            with _native_enabled(False):
+                r_off, e_off = _calc(prices, total, rt)
+            self.assertEqual(e_on, e_off, (prices, total, rt))
+            cases += 1
+            if r_off is None:
+                continue
+            (p_on, s_on), (p_off, s_off) = r_on, r_off
+            self.assertTrue(_f64_bit_equal(p_on, p_off), (prices, total, rt, p_on, p_off))
+            self.assertEqual(s_on, s_off, (prices, total, rt))
+            f_st = [Fraction(str(s)) for s in s_off]
+            f_net = min(s * Fraction(str(p)) for s, p in zip(f_st, prices)) - sum(f_st)
+            self.assertEqual((p_on > 0) - (p_on < 0), (f_net > 0) - (f_net < 0), (prices, total, rt, p_on, f_net))
+            if f_net == 0:
+                self.assertEqual(_f64_bits(p_on), 0, f"break-even must be +0.0: {prices} {total} {rt}")
+
+        with _native_enabled(True):
+            self.assertEqual(arbitrage.calc_stakes([2.5, 3.3333333333333335], 50.0, 1.0)[1], [29.0, 21.0])
+            self.assertLess(arbitrage.calc_stakes([1.3, 4.333333333333333], 26.0)[0], 0.0)
+            _native_accel.reset_stats()
+            arbitrage.calc_stakes([10**20 + 1, 2], 100.0)
+            self.assertEqual(_native_accel.status()["calls"]["calc_stakes"], 0, "int > 2^53 must stay in Python")
+
+        # --- shared builders ---
+        def q(book, price, *, upd=BASE_NOW, exp=BASE_NOW + 600.0):
+            return Quote(book, price, link=f"https://{book}/l", updated=upd, ref=f"fx-{book}", expires=exp,
+                         trace=f"{book}|m|o", continuity=(f"st-{book}", 1, 1))
+
+        def ev_of(eid, sport, markets):
+            e = Event(eid, sport, "L", f"H{eid}", f"A{eid}", T0)
+            for m, outs in markets.items():
+                for o, qs in outs.items():
+                    for qq in qs:
+                        e.add_quote(m, o, qq)
+            return e
+
+        def both(fn):
+            with _native_enabled(True):
+                a = fn()
+            with _native_enabled(False):
+                b = fn()
+            return a, b
+
+        # --- 7B: alternative forward break-even (must be None) and reverse cliff (must be found) ---
+        fwd = ev_of("alt-fwd", "tennis", {"h2h": {"home": [q("FortunaSK", 14.0), q("NikeSK", 13.5)],
+                                                   "away": [q("TiposSK", 1.08)]}})
+        top = Surebet(fwd, "h2h", 0.0, 1.89, [
+            Leg("home", "FortunaSK", 14.0, 0.13, quote=fwd.markets["h2h"]["home"][0]),
+            Leg("away", "TiposSK", 1.08, 1.76, quote=fwd.markets["h2h"]["away"][0])])
+        a_on, a_off = both(lambda: arbitrage.alternative(top, 1.89, now=BASE_NOW))
+        self.assertIsNone(a_off)
+        self.assertEqual(_surebet_tuple(a_on), _surebet_tuple(a_off))
+        rev = ev_of("alt-rev", "soccer", {"h2h": {
+            "home": [q("FortunaSK", 7.5), q("NikeSK", 7.000000000000001)],
+            "draw": [q("TiposSK", 3.5000000000000004)], "away": [q("Stake", 1.7500000000000002)]}})
+        top3 = Surebet(rev, "h2h", 1.0, 7.0, [
+            Leg("home", "FortunaSK", 7.5, 1.0, quote=rev.markets["h2h"]["home"][0]),
+            Leg("draw", "TiposSK", 3.5000000000000004, 2.0, quote=rev.markets["h2h"]["draw"][0]),
+            Leg("away", "Stake", 1.7500000000000002, 4.0, quote=rev.markets["h2h"]["away"][0])])
+        a_on, a_off = both(lambda: arbitrage.alternative(top3, 7.0, now=BASE_NOW))
+        self.assertEqual(_surebet_tuple(a_on), _surebet_tuple(a_off))
+        cases += 2
+
+        # --- 7C: find_surebets break-even rejection (dict + SnapshotMarkets) ---
+        be = ev_of("be", "tennis", {"h2h": {"home": [q("FortunaSK", 2.25)], "away": [q("NikeSK", 1.80)]}})
+        for e in (be, _event_to_snapshot(be), _event_to_snapshot(be, swap_second=True)):
+            r_on, r_off = both(lambda: arbitrage.find_surebets([e], 3.69, 1e-15, now=BASE_NOW))
+            self.assertEqual(r_off, [])
+            self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+            cases += 1
+
+        # --- 7D: find_split BUG-03 round_to pre-filter vectors ---
+        for prices, total, rt, main_min in (([1.88, 6.64, 4.48], 1.0, 0.1, 7.64), ([1.73, 7.51, 5.23], 4.13, 0.1, 10.38),
+                                            ([4.13, 6.16, 1.69], 100.0, 1.0, 0.355)):
+            e = ev_of(f"fs-{main_min}", "soccer", {"h2h": {o: [q(b, p)] for o, b, p in zip(
+                ("home", "draw", "away"), ("FortunaSK", "NikeSK", "TiposSK"), prices)}})
+            for ee in (e, _event_to_snapshot(e)):
+                (m_on, n_on), (m_off, n_off) = both(
+                    lambda: arbitrage.find_split([ee], total, main_min, -5.0, round_to=rt, now=BASE_NOW))
+                self.assertEqual(_surebets_list(m_on), _surebets_list(m_off), (prices, total, rt, main_min))
+                self.assertEqual(_surebets_list(n_on), _surebets_list(n_off))
+                cases += 1
+
+        # --- 7E: R17 compact 5-tuple rows + join_many + nested + swapped + stale draws (differential fuzz) ---
+        from .markets import swapped_key, swapped_outcome
+        markets_by_sport = {
+            "soccer": {"h2h": ("home", "draw", "away"), "dc": ("1X", "X2", "12"), "dnb": ("home", "away"),
+                       "totals_1.5": ("over", "under"), "totals_2.5": ("over", "under"), "totals_3.5": ("over", "under"),
+                       "ah_-0.5": ("home", "away"), "ah_+0.5": ("home", "away"), "btts": ("yes", "no"),
+                       "h2h_regtime": ("home", "draw", "away")},
+            "icehockey": {"h2h": ("home", "away"), "dc": ("1X", "X2", "12"), "h2h_regtime": ("home", "draw", "away"),
+                          "totals_4.5": ("over", "under"), "totals_5.5": ("over", "under")},
+            "handball": {"h2h": ("home", "draw", "away"), "totals_50.5": ("over", "under"),
+                         "totals_51.5": ("over", "under"), "ah_-1.5": ("home", "away")},
+            "tennis": {"h2h": ("home", "away"), "totals_22.5": ("over", "under"), "ah_-2.5": ("home", "away")},
+        }
+        books = ("FortunaSK", "NikeSK", "TiposSK", "SYNOTtip", "Stake", "TipsportSK")
+
+        def compact_member(book, idx, sport, swap, stale_p):
+            data: dict[str, list] = {}
+            exps = [BASE_NOW + 600.0, BASE_NOW - 5.0]
+            upds = [BASE_NOW - 2.0, BASE_NOW - 400.0, math.nan]
+            for m, outs in markets_by_sport[sport].items():
+                if rng.random() < 0.2:
+                    continue
+                k = len(outs)
+                margin = rng.uniform(-0.07, 0.06)
+                probs = [rng.uniform(0.2, 1.0) for _ in range(k)]
+                s = sum(probs)
+                rows = []
+                for o, pr in zip(outs, probs):
+                    if rng.random() < 0.05:
+                        continue
+                    price = round(1.0 / (pr / s * (1.0 + margin)), rng.choice((2, 3)))
+                    if rng.random() < 0.02:
+                        price = rng.choice((1.0, 0.5, math.inf, math.nan))
+                    slot = 0 if rng.random() > stale_p else rng.choice((1, 2, 3, 4))
+                    rows.append((o, price, slot, f"m{idx}{m}", f"s{idx}{o}"))
+                if swap:
+                    m2 = swapped_key(m)
+                    rows = [(swapped_outcome(m, r[0]), *r[1:]) for r in rows]
+                else:
+                    m2 = m
+                data[m2] = rows
+            slot_exp = (exps[0], exps[0], exps[0], exps[1], exps[0])
+            slot_upd = (upds[0], upds[1], upds[2], upds[0], upds[0])
+            token = (f"st-{book}", rng.randint(0, 3), idx)
+            meta = (book, f"https://{book}/fx{idx}", f"fx{idx}", "prematch", token)
+            return SnapshotMarkets.native(data, BASE_NOW + 900.0, (book, "prematch", f"fx{idx}", token, idx),
+                                          slot_exp, slot_upd, meta=meta)
+
+        def legacy_member(book, idx, sport, swap, stale_p):
+            cm = compact_member(book, idx, sport, swap, stale_p)
+            data = {m: [(r[0], book, r[1], f"https://{book}/l", r[2], f"fx{idx}", f"{book}|{r[3]}|{r[4]}",
+                         cm._meta[4]) for r in rows] for m, rows in cm._data.items()}
+            return SnapshotMarkets.native(data, BASE_NOW + 900.0, cm.revision[1], cm._slot_expiries, cm._slot_updates)
+
+        n_events = 0
+        for it in range(260):
+            sport = rng.choice(tuple(markets_by_sport))
+            chosen = rng.sample(books, rng.randint(2, 5))
+            stale_p = rng.choice((0.0, 0.1, 0.4, 0.9))
+            members = []
+            for j, b in enumerate(chosen):
+                maker = compact_member if rng.random() < 0.8 else legacy_member
+                swap = j > 0 and rng.random() < 0.25
+                members.append((maker(b, it * 10 + j, sport, swap, stale_p), swap))
+            base = members[0][0]
+            style = rng.choice(("join", "join_many", "nested"))
+            if style == "join":
+                mk = base
+                for sn, sw in members[1:]:
+                    mk = mk.join(sn, sw)
+            elif style == "join_many":
+                mk = base.join_many(members[1:])
+            else:
+                mid = len(members) // 2 or 1
+                left = base.join_many(members[1:mid]) if mid > 1 else base
+                right = members[mid][0].join_many(members[mid + 1:]) if mid + 1 < len(members) else members[mid][0]
+                mk = left.join(right, members[mid][1])
+            e = Event(f"cr{it}", sport, "L", f"H{it}", f"A{it}", T0, markets=mk, members=[f"m{it}"])
+            n_events += 1
+            for max_age in (None, 30.0):
+                for rt in (0, 1.0):
+                    r_on, r_off = both(lambda: arbitrage.find_surebets([e], 100.0, -3.0, max_age_sec=max_age,
+                                                                       round_to=rt, now=BASE_NOW))
+                    self.assertEqual(_surebets_list(r_on), _surebets_list(r_off), (it, style, max_age, rt))
+                    for sb in r_on:
+                        _verify_leg_quote_identity(e, sb)
+                    cases += 1
+                    for sb in r_off[:3]:
+                        a_on, a_off = both(lambda: arbitrage.alternative(sb, 100.0, max_age, rt, now=BASE_NOW,
+                                                                         min_profit=-3.0))
+                        self.assertEqual(_surebet_tuple(a_on), _surebet_tuple(a_off), (it, sb.market))
+                        if a_on is not None:
+                            _verify_leg_quote_identity(e, a_on)
+                        cases += 1
+                (m_on, n_on), (m_off, n_off) = both(lambda: arbitrage.find_split(
+                    [e], 100.0, 1.0, -3.0, max_age_sec=max_age, round_to=1.0, now=BASE_NOW))
+                self.assertEqual(_surebets_list(m_on), _surebets_list(m_off), (it, style, max_age))
+                self.assertEqual(_surebets_list(n_on), _surebets_list(n_off), (it, style, max_age))
+                cases += 1
+
+        # ArbMemo (native signatures + batched market units) over compact groups, cold + warm + mutation
+        evs = []
+        for it in range(40):
+            sport = rng.choice(tuple(markets_by_sport))
+            chosen = rng.sample(books, 3)
+            mems = [(compact_member(b, 5000 + it * 10 + j, sport, j == 2 and it % 3 == 0, 0.1), j == 2 and it % 3 == 0)
+                    for j, b in enumerate(chosen)]
+            evs.append(Event(f"memo{it}", sport, "L", f"H{it}", f"A{it}", T0,
+                             markets=mems[0][0].join_many(mems[1:]), members=[f"mm{it}"]))
+        for flag in (True, False):
+            with _native_enabled(flag):
+                memo = ArbMemo()
+                for rnd in range(3):
+                    cur = evs if rnd < 2 else [
+                        Event(e.id, e.sport, e.league, e.home, e.away, e.start, members=list(e.members),
+                              markets=e.markets._parts[0][0].join_many(e.markets._parts[1:][::-1]))
+                        if i % 4 == 0 else e for i, e in enumerate(evs)]
+                    sigs = memo.signatures(cur, BASE_NOW, 30.0)
+                    got = memo.find_surebets(cur, 100.0, -3.0, max_age_sec=30.0, now=BASE_NOW, sigs=sigs)
+                    ref = arbitrage.find_surebets(cur, 100.0, -3.0, max_age_sec=30.0, now=BASE_NOW)
+                    self.assertEqual(_surebets_list(got), _surebets_list(ref), (flag, rnd))
+                    memo.sweep()
+                    cases += 1
+                self.assertEqual(memo.failures, 0)
+                self.assertEqual(memo.mismatches, 0)
+
+        # --- 7F: R17 stale-draw semantics (outcome present in _raw_fresh only with a fresh quote) ---
+        def cm(book, idx, data, slots_exp, slots_upd, token=None, swap=False):
+            if swap:
+                data = {swapped_key(m): [(swapped_outcome(m, r[0]), *r[1:]) for r in rows] for m, rows in data.items()}
+            tok = token if token is not None else (f"st-{book}", 0, idx)
+            return SnapshotMarkets.native(data, BASE_NOW + 900.0, (book, "prematch", f"fx{idx}", tok, idx),
+                                          slots_exp, slots_upd, meta=(book, f"u{idx}", f"fx{idx}", "prematch", tok))
+        ok_exp, dead_exp = BASE_NOW + 600.0, BASE_NOW - 1.0
+        for sport, market, extra in (("handball", "h2h", {}), ("tennis", "h2h", {}), ("basketball", "h2h", {}),
+                                     ("icehockey", "h2h", {"dc": [("1X", 1.30, 0, "d", "a"), ("X2", 2.90, 0, "d", "b"),
+                                                                  ("12", 1.20, 0, "d", "c")]})):
+            for draw_slot, max_age in ((1, None), (2, 30.0), (3, 30.0), (0, None)):
+                a_rows = {market: [("home", 2.30, 0, "m", "h"), ("draw", 7.5, draw_slot, "m", "d"), ("away", 1.80, 0, "m", "a")]}
+                b_rows = {market: [("home", 2.00, 0, "m", "h"), ("draw", 8.0, draw_slot, "m", "d"), ("away", 2.05, 0, "m", "a")],
+                          **extra}
+                exps = (ok_exp, dead_exp, ok_exp, ok_exp)
+                upds = (BASE_NOW - 1.0, BASE_NOW - 1.0, BASE_NOW - 500.0, math.nan)
+                for swap in (False, True):
+                    mk = cm("FortunaSK", 1, a_rows, exps, upds).join(cm("NikeSK", 2, b_rows, exps, upds, swap=swap), swap)
+                    e = Event(f"sd-{sport}-{draw_slot}-{swap}", sport, "L", "H", "A", T0, markets=mk, members=["sd"])
+                    r_on, r_off = both(lambda: arbitrage.find_surebets([e], 100.0, -50.0, max_age_sec=max_age, now=BASE_NOW))
+                    self.assertEqual(_surebets_list(r_on), _surebets_list(r_off), (sport, draw_slot, max_age, swap))
+                    self.assertTrue(r_off, (sport, draw_slot, max_age, swap))
+                    for flag in (True, False):
+                        with _native_enabled(flag):
+                            memo = ArbMemo()
+                            sigs = memo.signatures([e], BASE_NOW, max_age)
+                            got = memo.find_surebets([e], 100.0, -50.0, max_age_sec=max_age, now=BASE_NOW, sigs=sigs)
+                        self.assertEqual(_surebets_list(got), _surebets_list(r_off), (sport, draw_slot, flag))
+                    cases += 3
+
+        # --- 7G: native digest diff-skip never reuses a stale digest (token-only and price changes) ---
+        base_rows = {"h2h": [("home", 2.1, 0, "m", "h"), ("away", 2.0, 0, "m", "a")],
+                     "totals_2.5": [("over", 1.9, 0, "t", "o"), ("under", 2.05, 0, "t", "u")]}
+        exps1, upds1 = (BASE_NOW + 600.0,), (BASE_NOW - 1.0,)
+        a1 = cm("FortunaSK", 11, base_rows, exps1, upds1)
+        b1 = cm("NikeSK", 12, base_rows, exps1, upds1)
+        variants = [
+            cm("NikeSK", 13, base_rows, exps1, upds1, token=("st-NikeSK", 7, 13)),          # token-only change
+            cm("NikeSK", 14, {**base_rows, "h2h": [("home", 2.2, 0, "m", "h"), ("away", 2.0, 0, "m", "a")]},
+               exps1, upds1),                                                                 # one price change
+            cm("SYNOTtip", 15, base_rows, exps1, upds1),                                      # book-only change
+        ]
+        with _native_enabled(True):
+            for v in variants:
+                memo = ArbMemo()
+                e1 = Event("dig", "tennis", "L", "H", "A", T0, markets=a1.join(b1, False), members=["dg"])
+                memo.signatures([e1], BASE_NOW, None)
+                e2 = Event("dig", "tennis", "L", "H", "A", T0, markets=a1.join(v, False), members=["dg"])
+                warm = memo.signatures([e2], BASE_NOW, None)[0]
+                cold = incremental._native_sig_map(e2.markets, BASE_NOW, None)
+                self.assertIsNotNone(cold)
+                self.assertIs(type(warm), incremental._NativeSigMap)
+                self.assertTrue(dict.__eq__(warm, cold[0]), f"stale digest reused for variant {v._meta}")
+                self.assertEqual(warm, incremental.signature(e2, BASE_NOW, None))
+                cases += 1
+
+        st = _native_accel.status()
+        self.assertEqual(st["panics"], 0)
+        self.assertGreater(n_events, 200)
+        _record_category("cat7_lean_r17_compact", cases)
+
+
 def _print_summary() -> None:
     total = sum(CATEGORY_COUNTS.values())
     print("\n=== Native Accelerator Differential Parity Summary ===")
