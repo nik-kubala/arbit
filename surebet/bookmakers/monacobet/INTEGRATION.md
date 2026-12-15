@@ -28,7 +28,7 @@ Od druhého cyklu sa do voľných miest bežnej dávky doplnia najstaršie neza�
 
 Priorita: do 96 nezačatých zápasov starých aspoň 1,5 s s odstupom dávok aspoň 1,5 s. Zvyšok do 160 miest patrí nezačatým neprioritným detailom starým aspoň 12 s. Obe skupiny radí neskorší čas z potvrdenia a posledného doplnkového či prioritného pokusu; pri prioritách pripočíta 5 s × násobiteľ (boost 0). Vynechané ID ustúpi ďalším bez zmeny veku ceny. Ak všetky aktuálne priority pri poslednom pokuse chýbali a odvtedy neprešlo 5 s, ďalšia prioritná požiadavka sa neotvorí. Poradie pokusov je v pamäti, po vyradení zápasu sa zahodí. Nejde o garantovaný vek.
 
-`POST /odds/v1/refresh` čaká na nový detail; spoločný koordinátor po prenose do OddsStore vyhodnotí konkrétny trh aj ponúkaný výber. Chýbajúci či starší detail neúspech neprekryje prehľadom.
+`POST /odds/v1/refresh` čaká na nový detail. Spoločný koordinátor po prenose do OddsStore vyhodnotí konkrétny trh aj ponúkaný výber, aj keď dve požiadavky zdieľajú detail zápasu. Chýbajúci výber v prijatom detaile, pozastavený alebo začatý zápas vrátia `not_found`. Naopak, vynechaný zápas v dávke (`error: detail_missing`) ani staršia odpoveď (`error: detail_older_than_current`) nedokazujú odstránenie. Neobnovujú cenu, nenahrádza ich prehľad a neznamenajú `unsupported`. Pri `timeout`, `source_unavailable` či chybe požiadavky platí rovnaký zákaz použiť starú cenu ako nové potvrdenie.
 
 V skúmanej zostave bol `/live/delta` iba pre LIVE. PREMATCH používa snímky. Nezmenený úplný detail vrátane metadát a slovníka prenesie `confirmed` a `market_confirmed` namiesto celého zápasu. Zmena obsahu prenesie zápas; nejde o rozdielový protokol stávkovky.
 

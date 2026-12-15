@@ -389,7 +389,8 @@ def test_priority():
         adapter._priority()
         assert not client.get.called
         marker.touch()
-        assert not adapter.refresh("12", deadline_ms=100)
+        assert adapter.refresh("12", deadline_ms=100).status == "source_unavailable"
+        assert not adapter.refresh("12")
         assert not adapter.collect()[0].health.usable
         assert not client.get.called
 
@@ -462,6 +463,53 @@ def test_background_omission():
         f"{rows[0]['id']},2", str(rows[1]["id"])]
 
 
+def test_refresh_proof():
+    from concurrent.futures import Future
+    from threading import current_thread
+    from unittest.mock import Mock, patch
+    from ...ingestion.refresh import RefreshRequest
+    from ...ingestion.runtime import Runner
+    from ...ingestion.transport.http import Result
+    from . import adapter
+
+    now = 1797157900.
+    row = load("indoor")[1]
+    key = str(row["id"])
+    book = adapter.MonacoBet(Mock(), lambda: now)
+    book.labels = load("labels")
+    book.items[key] = book._detail_item(row, now - 50, None)
+    book.health = Health(True, "connected")
+    book.thread = current_thread()
+    runner = Runner(book, OddsStore(clock=book.clock))
+    with patch.object(book, "start"):
+        runner.pump()
+
+    class Turn(Future):
+        def result(self, timeout=None):
+            book._priority()
+            return super().result(0)
+
+    def refresh(rows, market="558:NULL", selection="1"):
+        book.client.get.return_value = Result(True, 200, rows, finished_at=now)
+        req = RefreshRequest(BK, key, market_ids=(market,), selection_ids=(selection,), force_fresh=True)
+        with patch.object(adapter, "Future", Turn):
+            return runner.refresh(req)
+
+    missing = refresh([])
+    stale = refresh([dict(row, tmstmp=row["tmstmp"] - 1)])
+    assert missing.status == stale.status == "error" and missing.error != stale.error
+    assert missing.fixture_confirmed_at == stale.fixture_confirmed_at == now - 50
+    assert book.refresh(key, deadline_ms=0).status == "timeout"
+    hit = refresh([row])
+    assert hit.status == "refreshed" and hit.markets["558:NULL"]["prices"] == {"1": 1.46}
+    assert hit.markets["558:NULL"]["confirmed_at"] == now
+    now += 1
+    assert refresh([row], "140:NULL", "1").status == "not_found"
+    assert refresh([row], "140:NULL", "50291").markets["140:NULL"]["prices"] == {"50291": 1.38}
+    assert refresh([dict(row, blocked=True)]).status == "not_found"
+    assert runner.store.sources()[0].fixtures[0].status == SUSPENDED
+
+
 def run():
     test_recorded()
     test_football_classification()
@@ -473,6 +521,7 @@ def run():
     test_priority()
     test_absent_rotation()
     test_background_omission()
+    test_refresh_proof()
 
 
 if __name__ == "__main__":

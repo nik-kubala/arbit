@@ -9,6 +9,8 @@ from urllib.parse import quote
 
 from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
 from ...ingestion.contract import OPEN, Coverage, Health
+from ...ingestion.refresh import (RefreshResult, STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
+                                 STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT)
 from ...ingestion.transport.http import PoliteHTTP
 from ...ingestion.transport.pool import SourceCapabilities
 from . import INFO, mapping
@@ -73,20 +75,32 @@ class MonacoBet(Adapter):
             self.boosted.update((k, until) for k in fixture_ids if k in self.items)
 
     def refresh(self, fixture_id, *, market_ids=None, deadline_ms=None, force_fresh=False):
-        """C4 kontroluje požadované trhy a výbery až po pump() nad novým detailom."""
+        """C4 kontroluje presný výber po pump(); jednoargumentové volanie potrebuje bool."""
+        def result(status, error=None):
+            if deadline_ms is None and market_ids is None and not force_fresh:
+                return status == STATUS_REFRESHED
+            return RefreshResult("", None, INFO.bookmaker, fixture_id, status, error=error)
+
         timeout = (4000 if deadline_ms is None else deadline_ms) / 1000
-        if timeout <= 0 or not self.revalidation or self.done.is_set() or self._blocked():
-            return False
+        if timeout <= 0:
+            return result(STATUS_TIMEOUT, "refresh_deadline_exceeded")
+        if not self.revalidation or self.done.is_set() or self._blocked():
+            return result(STATUS_SOURCE_UNAVAILABLE, "refresh_disabled_or_stopped")
         with self.lock:
-            if not self.health.usable or fixture_id not in self.items or not self.thread.is_alive():
-                return False
+            if not self.health.usable or not self.thread.is_alive():
+                return result(STATUS_SOURCE_UNAVAILABLE, "collector_unavailable")
+            if fixture_id not in self.items:
+                return result(STATUS_ERROR, "fixture_not_in_catalogue")
             if fixture_id not in self.waiting:
                 self.waiting[fixture_id] = Future()
             future = self.waiting[fixture_id]
         try:
-            return future.result(timeout) and not self._blocked() and not self.done.is_set()
+            status, error = future.result(timeout)
         except TimeoutError:
-            return False
+            return result(STATUS_TIMEOUT, "refresh_deadline_exceeded")
+        if self._blocked() or self.done.is_set():
+            return result(STATUS_SOURCE_UNAVAILABLE, "collector_stopped")
+        return result(status, error)
 
     def _last_turn(self, key):
         return max(self.items[key].confirmed_at, self.last_attempt.get(key, 0.))
@@ -96,13 +110,24 @@ class MonacoBet(Adapter):
         with self.lock:
             requests = {k: self.waiting.pop(k) for k in list(self.waiting)[:REFRESH_BATCH]}
         if requests:
-            updated = {}
+            updated = None
+            stale = set()
             try:
-                updated = self._details([k for k in requests if k in self.items], "refresh")
+                updated = self._details([k for k in requests if k in self.items], "refresh", stale=stale)
             finally:
                 for k, future in requests.items():
-                    fx = updated[k].make() if k in updated else None
-                    future.set_result(bool(fx and fx.status == OPEN and fx.start > self.clock()))
+                    if updated is None:
+                        future.set_result((STATUS_ERROR, "detail_request_failed"))
+                    elif k not in updated:
+                        # Vynechanie v dávke nie je dôkazom odstránenia zápasu.
+                        reason = "detail_older_than_current" if k in stale else "detail_missing"
+                        future.set_result((STATUS_ERROR, reason))
+                    else:
+                        fx = updated[k].make()
+                        if fx.status != OPEN or fx.start <= self.clock():
+                            future.set_result((STATUS_NOT_FOUND, "fixture_not_open_prematch"))
+                        else:
+                            future.set_result((STATUS_REFRESHED, None))
             return
         if now < self.next_priority or not self.health.usable or self._blocked():
             return
@@ -214,7 +239,7 @@ class MonacoBet(Adapter):
         finally:
             with self.lock:
                 for future in self.waiting.values():
-                    future.set_result(False)
+                    future.set_result((STATUS_SOURCE_UNAVAILABLE, "collector_stopped"))
                 self.waiting.clear()
             self.client.session.close()
 
@@ -230,7 +255,7 @@ class MonacoBet(Adapter):
             fx = mapping.fixture(row, self.labels, at, True)
         return Item(fx.id, token, at, lambda: fx, market_times(fx))
 
-    def _details(self, ids, endpoint, overview=None, overview_at=None):
+    def _details(self, ids, endpoint, overview=None, overview_at=None, *, stale=None):
         if not ids:
             return {}
         data, at = self._get("/matches/by-ids", endpoint, annex=4, matchIdsToken=",".join(ids))
@@ -247,6 +272,8 @@ class MonacoBet(Adapter):
                 if row["sport"] != code:
                     raise ValueError("nesprávny šport v detaile")
                 if old and (row["tmstmp"] / 1000 < old.source_ts or at < old.confirmed_at):
+                    if stale is not None:
+                        stale.add(key)
                     continue
                 updates[key] = self._detail_item(row, at, previous)
             elif overview and key in overview:
