@@ -406,7 +406,7 @@ class Lane:
             sig = sb_sig(sb)
             members = list(sb.event.members)
             if diagnostic is None:
-                why = search._block_reason(sb, check.evidence, check.at, max_age, family)
+                why = self._call_block_reason(sb, check.evidence, check.at, max_age, family)
                 if why is not None:
                     comp.sigs.setdefault(sig, {"stage": f"blocked:{why}", "verified": True, "score": 100,
                                                "members": members})
@@ -600,6 +600,13 @@ class Lane:
         self._active.clear()
         return changes
 
+    def _call_block_reason(self, sb, evidence, now, max_age, family):
+        fn = self.search._block_reason
+        if getattr(fn, "__func__", fn) is ArbSearch._block_reason:
+            return fn(sb, evidence, now, max_age, family,
+                      spelling=bool(self.params.get("spelling_tolerance", True)))
+        return fn(sb, evidence, now, max_age, family)
+
     def revalidate(self, now: float, evidence, family: dict, stamps_for) -> list[dict]:
         """Bodová kontrola aktívnych príležitostí pri čítaní stavu (rovnaká snímka pre obe dráhy).
         Dôvod tvrdí len pozorované vo vetve, ktorá ukončila. Pri ``native_valid``
@@ -613,7 +620,7 @@ class Lane:
             fam = {l["bookmaker"]: l["family"] for l in self.opps[key]["legs"]}
             cause = None
             if native is None:
-                code = search._block_reason(sb, evidence, now, max_age, fam)
+                code = self._call_block_reason(sb, evidence, now, max_age, fam)
                 if code is None:
                     self.opps[key]["identity_valid_until"] = sb.identity_valid_until
                     continue
@@ -2215,13 +2222,13 @@ class ArbSearch:
             a, b, 100, "same" if sb.event.orient[a] == sb.event.orient[b] else "swapped",
             100, 100, 0, tuple(support), ())) for a, b in combinations(selected, 2)]}
 
-    def _block_reason(self, sb, evidence, now, max_age, family):
+    def _block_reason(self, sb, evidence, now, max_age, family, *, spelling: bool = True):
         if any(self.hub.family(leg.bookmaker)["family"] != family.get(leg.bookmaker) for leg in sb.legs):
             return "family_changed"
         why = validate(sb, evidence, now, max_age, current=self.hub.current_fixture)
         if why is not None:
             return why
-        if not current_cohort(sb.event, evidence, now, self.hub.identity_candidates):
+        if not current_cohort(sb.event, evidence, now, self.hub.identity_candidates, spelling=spelling):
             sb.identity_verified, sb.identity_valid_until = False, None
             return "cohort_conflict"
         return None

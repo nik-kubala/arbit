@@ -445,7 +445,9 @@ def reserved_namespace_is_closed() -> None:
             store.close()
 
 
-def incomplete_proposal_cannot_replace_or_revalidate() -> None:
+def subset_proposal_verifies_when_peer_offline_and_blocks_drift() -> None:
+    """Podmnožinové overenie (R13): offline schválený člen (BookC) nezruší
+    nedotknutú schválenú dvojicu; singleton, výkop aj drift prítomného BookC fail-closed."""
     rows = _tips_rows() + _tips_fx_rows() + _fx_rows()
     with _reg(rows) as (snap, path):
         tips, peer = _tips(), _peer()
@@ -456,13 +458,18 @@ def incomplete_proposal_cannot_replace_or_revalidate() -> None:
         other = _fx_rows(book="BookC", fid="c1")
         import_verified_bindings(path, [_entry(r) for r in other], author="test")
         newer = evidence_snapshot(path, now=NOW)
-        assert not matcher.verify_event_group(group, newer)
-        assert not _groups(_resolve([tips, peer], newer))
+        # BookC:c1 je schválený, ale offline -> nedotknutá podmnožina (Tipsport + BookB) ostáva overená.
+        assert matcher.verify_event_group(group, newer)
+        assert _groups(_resolve([tips, peer], newer)) == [("BookB:b1", "TipsportSK:9000001")]
+        # Prítomný BookC:c1 so zmenenou hlavičkou (drift) -> fail-closed!
+        drifted_c = _ev("BookC", "c1", "Alpha FC", "Other FC", comp="BX", refs={"sportradar": "55"})
+        assert not _groups(_resolve([tips, peer, drifted_c], newer))
+        assert not matcher.cohort_compatible(group, newer, [tips, peer, drifted_c])
 
 
 def run() -> None:
     fx_join_and_verify()
-    incomplete_proposal_cannot_replace_or_revalidate()
+    subset_proposal_verifies_when_peer_offline_and_blocks_drift()
     fx_requires_tipsport_participant_ids()
     legacy_group_upgraded_only_by_complete_fx_proof()
     legacy_group_kept_when_fx_missing_on_one_member()
@@ -482,7 +489,9 @@ def run() -> None:
     fx_group_requires_one_tipsport_and_shared_proposal()
     import_rejects_tweaked_fingerprint_for_same_fixture_role()
     reserved_namespace_is_closed()
-    print("fixture proof tests: additive fxv1 join, legacy preservation, upgrade, expiry/import OK")
+    from .identity_r13_fragility_tests import run as run_r13_fragility
+    run_r13_fragility()
+    print("fixture proof tests: additive fxv1 join, subset verification, legacy preservation, upgrade, expiry/import OK")
 
 
 if __name__ == "__main__":
