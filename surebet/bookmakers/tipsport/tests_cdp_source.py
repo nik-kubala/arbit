@@ -887,6 +887,249 @@ def test_fuzz_cdp_deep_subtabs_inf_odds_and_malformed_completeness():
         assert fixture_problems(fx) == [] and bad_markets(fx) == {}, bad_markets(fx)
 
 
+def test_plan_wanted_excludes_unmapped_suspended_closed_started():
+    """`plan()["wanted"]` prijíma iba zápasy prechádzajúce `_fixture_reason(fx, now) is None`
+    (vylúči sport_unmapped, SUSPENDED, CLOSED aj už začaté zápasy)."""
+    from datetime import datetime, timedelta, timezone
+    now = CAPTURE_AT + 4000.0
+    src = CaptureSource(clock=_clock(now))
+    future = datetime.fromtimestamp(now + 7200.0, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
+    past = datetime.fromtimestamp(now - 600.0, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
+
+    def row(mid: int, *, in_live=False, ended=False, postponed=False, closed_at=future, ss_id=20):
+        m = {
+            "id": mid, "nameFull": f"Home{mid} - Away{mid}",
+            "participantHome": f"Home{mid}", "participantVisiting": f"Away{mid}",
+            "dateClosed": closed_at, "inLive": in_live, "ended": ended,
+            "superSportId": ss_id, "competitionId": 100, "url": f"/kurzy/zapas/x/{mid}",
+            "oppRows": [],
+        }
+        if postponed:
+            m["postponed"] = True
+        return m
+
+    offer = {
+        "offerSuperSports": [
+            {
+                "id": {"superSportId": 20}, "name": "Hádzaná", "matchesTotalCount": 4,
+                "tabs": [{"name": "Zápas", "matchView": "WINNER_WHOLE_MATCH", "offerCompetitionAnnuals": [{
+                    "name": "Liga", "competitionId": 100,
+                    "matches": [
+                        row(1001),                          # OPEN + mapped + future -> wanted
+                        row(1002, in_live=True),            # SUSPENDED -> excluded
+                        row(1003, ended=True),              # CLOSED -> excluded
+                        row(1004, closed_at=past),          # started -> excluded
+                        row(1005, postponed=True),          # SUSPENDED (postponed) -> excluded
+                    ],
+                }]}],
+            },
+            {
+                "id": {"superSportId": 999999}, "name": "NeznámyŠportXYZ", "matchesTotalCount": 1,
+                "tabs": [{"name": "Zápas", "matchView": "WINNER_WHOLE_MATCH", "offerCompetitionAnnuals": [{
+                    "name": "Liga", "competitionId": 101,
+                    "matches": [row(1006, ss_id=999999)],   # sport_unmapped -> excluded
+                }]}],
+            },
+        ],
+    }
+    assert src.accept({"url": LIST_URL, "host": "www.tipsport.sk", "body": None,
+                       "data": offer, "captured_at": now - 1.0, "via": None}) is None
+    plan = src.plan(now)
+    assert plan["wanted"] == ["1001"], f"do wanted patrí iba OPEN mapovaný budúci zápas: {plan['wanted']}"
+    assert "1001" in plan["scheduling"]["rows"]
+    for bad in ("1002", "1003", "1004", "1005", "1006"):
+        assert bad not in plan["wanted"] and bad not in plan["scheduling"]["rows"]
+
+
+def test_market_review_evidence_cached_with_30s_ttl():
+    """`status()` kešuje `market_review` s 30 s TTL (zrkadlo synottip), takže časté status polly
+    neblokujú bránu; po 30 s alebo pri priamom `review_evidence()` sa zmeny premietnu."""
+    from . import mapping as ts_mapping
+    clock = [CAPTURE_AT + 4000.0]
+    src = CaptureSource(clock=lambda: clock[0])
+    start = clock[0] + 7200.0
+    assert src.accept(_detail(clock[0] - 5.0, started=clock[0] - 5.0, start=start)) is None
+
+    calls = [0]
+    orig = ts_mapping.collect_review_evidence
+
+    def counted(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+    ts_mapping.collect_review_evidence = counted
+    try:
+        st1 = src.status()
+        assert calls[0] == 1 and st1["market_review_available"] is True and st1["market_review"]
+        # Nový upload o 10 s neskôr: v rámci 30 s TTL `status()` znova neprechádza celú ponuku.
+        clock[0] += 10.0
+        assert src.accept(_bulk(clock[0], started=clock[0], view="SYNTH_FIRST_VIEW", event=999000111,
+                                opp_over=999000112, opp_under=999000113, start=start)) is None
+        st2 = src.status()
+        assert calls[0] == 1, f"status() v 30 s TTL má použiť keš (calls={calls[0]})"
+        assert st2["market_review"] == st1["market_review"]
+        # Po vypršaní 30 s TTL sa prepočíta raz a obsahuje aj nový neznámy trh.
+        clock[0] += 25.0
+        st3 = src.status()
+        assert calls[0] == 2
+        assert any(str(r.get("native_market_id")) == "999000111" for r in st3["market_review"])
+        # Bez ďalších mutácií sa keš nezahadzuje ani po 60 s.
+        clock[0] += 60.0
+        st4 = src.status()
+        assert calls[0] == 2 and st4["market_review"] == st3["market_review"]
+        # Priame `review_evidence()` po novej mutácii vidí zmenu okamžite.
+        clock[0] += 2.0
+        assert src.accept(_bulk(clock[0], started=clock[0], view="SYNTH_SECOND_VIEW", event=999000222,
+                                opp_over=999000223, opp_under=999000224, start=start)) is None
+        direct = src.review_evidence()
+        assert calls[0] == 3
+        assert any(str(r.get("native_market_id")) == "999000222" for r in direct)
+    finally:
+        ts_mapping.collect_review_evidence = orig
+
+
+def test_market_review_cache_empty_startup_and_concurrent_out_of_order():
+    """Regresia (#37): (a) prázdny štartovací `status()` nesmie zabetónovať `[]` na 30 s po prvom ingeste;
+    (b) pomalý súbežný `status()` na starších mutáciách nesmie prepísať novšiu keš (non-regression);
+    (c) rôzne `limit` hodnoty sa navzájom nevyhadzujú a vrátený zoznam je obranná kópia."""
+    import threading
+    from . import mapping as ts_mapping
+    clock = [CAPTURE_AT + 5000.0]
+    src = CaptureSource(clock=lambda: clock[0])
+    start = clock[0] + 7200.0
+
+    # (a) Prázdny štart -> prvý ingest o 1 s neskôr musí v `status()` okamžite ukázať review evidenciu.
+    assert src.status()["market_review"] == []
+    clock[0] += 1.0
+    assert src.accept(_detail(clock[0], started=clock[0], start=start)) is None
+    st_after = src.status()
+    assert len(st_after["market_review"]) > 0, "prázdny štart nesmie zamknúť market_review=[] na 30 s"
+
+    # Obranná kópia: mutácia vráteného zoznamu nepoškodí internú keš.
+    orig_len = len(st_after["market_review"])
+    st_after["market_review"].clear()
+    assert len(src.status()["market_review"]) == orig_len, "status() musí vracať obrannú kópiu"
+
+    # (c) Iný `limit` nevyhodí `limit=200` keš pre `status()`.
+    small = src.review_evidence(limit=2)
+    assert len(small) <= 2 and len(src.status()["market_review"]) == orig_len
+
+    # (b) Súbežný out-of-order non-regression: vlákno A počíta starú mutáciu, medzitým príde nový upload
+    # a vlákno B (alebo priamy review_evidence) uloží novšiu mutáciu; dobehnutie vlákna A keš nezhorší.
+    clock[0] += 35.0
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    orig_fn = ts_mapping.collect_review_evidence
+    first_call = [True]
+
+    def gated(fixtures, *, max_groups=200):
+        is_a = False
+        if first_call[0] and max_groups == 200:
+            first_call[0] = False
+            is_a = True
+        res = orig_fn(fixtures, max_groups=max_groups)
+        if is_a:
+            entered_a.set()
+            assert release_a.wait(timeout=5.0), "timeout čakajúci na uvoľnenie vlákna A"
+        return res
+
+    ts_mapping.collect_review_evidence = gated
+    try:
+        # Vyžiadaj prepočet vlákna A na staršej mutácii (po vypršaní 30 s TTL + novej mutácii).
+        assert src.accept(_bulk(clock[0], started=clock[0], view="SYNTH_STALE_VIEW", event=999000333,
+                                opp_over=999000334, opp_under=999000335, start=start)) is None
+        out_a: list = []
+        t_a = threading.Thread(target=lambda: out_a.append(src.status()))
+        t_a.start()
+        assert entered_a.wait(timeout=5.0), "vlákno A malo vstúpiť do collect_review_evidence mimo zámku"
+
+        # Kým vlákno A stojí mimo zámku, príde novší upload a prepočíta novšiu keš.
+        clock[0] += 1.0
+        assert src.accept(_bulk(clock[0], started=clock[0], view="SYNTH_FRESH_VIEW", event=999000444,
+                                opp_over=999000445, opp_under=999000446, start=start)) is None
+        fresh = src.review_evidence(limit=200)
+        assert any(str(r.get("native_market_id")) == "999000444" for r in fresh)
+
+        # Uvoľni pomalé vlákno A: jeho starší výsledok nesmie prepísať novšiu keš.
+        release_a.set()
+        t_a.join(timeout=5.0)
+        assert not t_a.is_alive() and len(out_a) == 1
+        after_race = src.status()["market_review"]
+        assert any(str(r.get("native_market_id")) == "999000444" for r in after_race), \
+            "pomalé staršie vlákno nesmie vrátiť market_review keš späť na staré dáta"
+    finally:
+        release_a.set()
+        ts_mapping.collect_review_evidence = orig_fn
+
+
+def test_phase_evidence_records_passive_offer_fields_while_staying_fail_closed():
+    """Pasívna diagnostika `match_offer_type`, `connect_to_live_score`, `has_live_score` sa zapíše
+    do `_meta()` a `Fixture.extra['phase_evidence']`, zatiaľ čo `_phase()` ostáva prísne fail-closed."""
+    from ...ingestion.contract import fixture_problems, from_json, to_json
+    now = CAPTURE_AT + 100.0
+    src = CaptureSource(clock=_clock(now))
+    # Archív `esporty_188.json` obsahuje reálne prematch zápasy (inLive=True, matchOfferType='ODD',
+    # connectToLiveScore=False) aj rozohrané LIVE zápasy (matchOfferType='LIVE', connectToLiveScore=True, liveScore={...}).
+    esports = _load("prematch", "offers", "esporty_188.json")
+    # Posuň dateClosed do budúcnosti BEZ prepísania inLive/matchOfferType/connectToLiveScore/liveScore.
+    from datetime import datetime, timedelta, timezone
+    stamp = datetime.fromtimestamp(now + 7200.0, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
+    def shift_dates(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "dateClosed" and isinstance(v, str):
+                    node[k] = stamp
+                else:
+                    shift_dates(v)
+        elif isinstance(node, list):
+            for item in node:
+                shift_dates(item)
+    shift_dates(esports)
+    assert src.accept({"url": LIST_URL, "host": "www.tipsport.sk", "body": None,
+                       "data": esports, "captured_at": now - 2.0, "via": None}) is None
+    batch, = src.collect()
+    by_id = {fx.id: fx for fx in batch.fixtures}
+    # Budúci prematch s inLive=True: fail-closed SUSPENDED + pasívny dôkaz ODD/False/False.
+    future_odd = by_id["8723867"]
+    assert future_odd.status == SUSPENDED, "inLive=True musí zostať prísne fail-closed SUSPENDED"
+    pe_odd = future_odd.extra["phase_evidence"]
+    assert isinstance(pe_odd, dict) and pe_odd["reason"]
+    assert pe_odd["match_offer_type"] == "ODD"
+    assert pe_odd["connect_to_live_score"] is False
+    assert pe_odd["has_live_score"] is False
+    assert fixture_problems(future_odd) == []
+
+    # Reálne rozohraný zápas (inLive=True, LIVE, connectToLiveScore=True, liveScore): fail-closed + dôkaz LIVE/True/True.
+    live_row = by_id["8739033"]
+    assert live_row.status == SUSPENDED
+    pe_live = live_row.extra["phase_evidence"]
+    assert pe_live["match_offer_type"] == "LIVE"
+    assert pe_live["connect_to_live_score"] is True
+    assert pe_live["has_live_score"] is True
+
+    # JSON roundtrip kontraktu zachová `phase_evidence`.
+    roundtrip = {fx.id: fx for fx in from_json(to_json(batch)).fixtures}
+    assert roundtrip["8723867"].extra["phase_evidence"] == pe_odd
+    assert roundtrip["8739033"].extra["phase_evidence"] == pe_live
+
+    # Detail (bez matchOfferType/connectToLiveScore/liveScore) po v2/offer zachová pasívny dôkaz a ostáva fail-closed.
+    src2 = CaptureSource(clock=_clock(now))
+    comp = _load("prematch", "offers", "competition_9703.json")
+    shift_dates(comp)
+    assert src2.accept({"url": LIST_URL, "host": "www.tipsport.sk", "body": None,
+                        "data": comp, "captured_at": now - 5.0, "via": None}) is None
+    det = _load("prematch", "match_detail_8424987.json")
+    shift_dates(det)
+    assert src2.accept({"url": DETAIL_URL, "host": "www.tipsport.sk", "body": None,
+                        "data": det, "captured_at": now - 1.0, "via": None}) is None
+    fx_det = _fx(src2, EID)
+    assert fx_det.status == SUSPENDED, "detail s inLive=True ostáva fail-closed SUSPENDED"
+    pe_det = fx_det.extra["phase_evidence"]
+    assert pe_det["match_offer_type"] == "ODD"
+    assert pe_det["connect_to_live_score"] is False
+    assert pe_det["has_live_score"] is False
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for fn in tests:
