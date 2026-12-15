@@ -138,6 +138,30 @@ def _leg_key(leg: dict, fixture_key: str) -> tuple:
             leg.get("market_id"), leg.get("selection_id"))
 
 
+def _proof_matches(row, rv):
+    fp = rv.get("fingerprint")
+    if fp == _opp_fingerprint(row):
+        return True
+    # A refresh can reach the next scan before its callback. Accept only the
+    # exact resulting snapshot, with the original detection fingerprint intact.
+    legs, proofs = row.get("legs") or (), rv.get("legs") or ()
+    if (not fp or rv.get("status") not in ("estimated", "confirmed") or not rv.get("quotes_fresh")
+            or not legs or len(legs) != len(proofs) or row.get("live")
+            or not row.get("active_since") or rv.get("episode_since") != row["active_since"]):
+        return False
+    detected = []
+    for leg, proof in zip(legs, proofs):
+        before, after = proof.get("detected_updated"), leg.get("updated")
+        if (_num(before) is None or _num(after) is None or not 0 < before <= after
+                or after != proof.get("confirmed_at") or after != proof.get("quote_updated_at")
+                or proof.get("status") not in ("refreshed", "fresh_enough")
+                or _leg_key(leg, "fixture") != _leg_key(proof, "fixture_id")
+                or any(leg.get(k) != proof.get(k) for k in ("price", "outcome", "source"))):
+            return False
+        detected.append(dict(leg, updated=before))
+    return fp == _opp_fingerprint(dict(row, legs=detected))
+
+
 def _exact_leg_sets(row_legs, reval_legs, alloc_legs) -> tuple[dict, dict] | None:
     """Bijection row↔reval↔alloc po natívnom kľúči: sety kľúčov sa musia presne
     rovnať (duplicitný riadok/noha v ktorejkoľvek množine => None)."""
@@ -399,7 +423,7 @@ class Lane:
                 _fp = str(_raw.get("fingerprint") or "")
                 _ep_tag = _num(_raw.get("episode_since"))
                 if _raw.get("status") in ("confirmed", "estimated") and _fp \
-                        and _fp == _opp_fingerprint(rec) \
+                        and _proof_matches(rec, _raw) \
                         and (_ep_tag is None or _ep_tag == rec["active_since"]):
                     rec["revalidation"] = _raw
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
@@ -615,7 +639,7 @@ class Lane:
         stake = (getattr(self.search, "params", None) or {}).get("stake")
         if stake is not None and row.get("budget", row.get("stake")) != stake:
             return False
-        return not reval.get("fingerprint") or reval["fingerprint"] == _opp_fingerprint(row)
+        return not reval.get("fingerprint") or _proof_matches(row, reval)
 
     def _current_proof(self, row: dict, reval: dict | None, alloc: dict | None,
                        now=_MISSING, live_deadline=_MISSING) -> bool:
@@ -763,7 +787,7 @@ class Lane:
         episode = _num(row.get("active_since"))
         profit = _num(rv.get("estimated_profit"))
         alloc = rv["allocation"]
-        if (episode is None or episode != rv.get("episode_since") or rv.get("fingerprint") != _opp_fingerprint(row)
+        if (episode is None or episode != rv.get("episode_since") or not rv.get("fingerprint")
                 or profit is None or profit <= 0 or alloc.get("meets_min_profit") is not True
                 or alloc.get("profitable") is not True or rv.get("quotes_fresh") is not True
                 or row.get("settlement") not in ("verified", "unverified", "unknown")
@@ -1424,7 +1448,7 @@ class ArbSearch:
                 if cur.get("state") != "active":
                     return
                 fp = str(reval.get("fingerprint") or "")
-                if fp and fp != _opp_fingerprint(cur):
+                if fp and not _proof_matches(cur, reval):
                     return
                 ep_tag = _num(reval.get("episode_since"))
                 ep_cur = _num(cur.get("active_since"))

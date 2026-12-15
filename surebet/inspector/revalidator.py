@@ -728,7 +728,7 @@ class ArbRevalidator:
                 rres = refresh_results.get(key)
                 base = {"bookmaker": bk, "source": src, "fixture_id": fid, "market_id": mid,
                         "selection_id": sid, "outcome": leg.get("outcome"),
-                        "quote_updated_at": leg.get("updated")}
+                        "quote_updated_at": leg.get("updated"), "detected_updated": leg.get("updated")}
                 _tm = _leg_timing.get(key)
                 if _tm is None:
                     _tm = {"queue_wait_ms": round(_pool_wait_ms, 3), "collector_roundtrip_ms": None,
@@ -742,7 +742,7 @@ class ArbRevalidator:
                     prev_leg = next((pl for pl in (rec.legs or ())
                                      if pl.get("bookmaker") == bk and pl.get("source") == src and pl.get("fixture_id") == fid
                                      and pl.get("market_id") == mid and pl.get("selection_id") == sid), None)
-                    if prev_leg:
+                    if prev_leg and prev_leg.get("quote_updated_at") is not None:
                         base["confirmed_at"] = prev_leg.get("confirmed_at")
                         base["quote_updated_at"] = prev_leg.get("quote_updated_at")
                     stamp = base["quote_updated_at"]

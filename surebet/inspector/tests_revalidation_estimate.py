@@ -276,6 +276,17 @@ def test_manual_review_deadline():
     assert "X FC – Y FC" in text and "52 %" in text and "PLNE OVERENÁ" not in text
     assert not current["actionable"] and not current["identity_verified"] and not current["allocation"]
     assert current["revalidation"]["quotes_fresh"] and current["preliminary_allocation"]["preliminary"]
+    # The next scan ingests exactly the quotes just confirmed by the button.
+    for leg in row["legs"]:
+        leg["updated"] = clock.t
+    assert alertable({**view(), "event": current["event"]}, clock.t)
+    row["legs"][0]["updated"] += 1
+    assert not view()["manual_review_until"]
+    row["legs"][0]["updated"] -= 1
+    assert not view(episode_since=clock.t - 1)["manual_review_until"]
+    assert not _lane_with(clock, dict(row, budget=50), result).view(True)[0]["manual_review_until"]
+    for leg in row["legs"]:
+        leg["updated"] = clock.t - 1
     row['legs'][0]['source'] = 'prematch-cdp'
     assert not view()['manual_review_until']
     result['legs'][0]['source'] = 'prematch-cdp'

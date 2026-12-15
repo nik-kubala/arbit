@@ -225,7 +225,8 @@ def _kind(prev: tuple, cur: tuple) -> str:
         if cur[0] == "interrupted":
             return "interrupted"
         return "invalidated" if cur[0] != "active" else "state_changed"
-    if cur[6:9] != prev[6:9]:
+    # A new price clears the old proof; detection alone isn't a revalidation.
+    if cur[6] != "detected" and cur[6:9] != prev[6:9]:
         return "revalidated"
     if cur[1] != prev[1]:
         return "profit_changed"
