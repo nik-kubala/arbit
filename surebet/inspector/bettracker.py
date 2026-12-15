@@ -17,10 +17,20 @@ from .redesign.bettracker_views import operation
 def register_bettracker_routes(routes, coordinator, operator_origin, auth_file) -> None:
     from . import bettracker_http as http
     make_get, post, preflight = http.handlers(coordinator, operator_origin, auth_file)
-    for resource in ('overview', 'operations', 'tickets', 'report', 'audit', 'command', 'daily'):
+    for resource in (
+        'overview', 'operations', 'tickets', 'report', 'audit', 'command', 'daily',
+        'readiness', 'bankroll', 'actions', 'attribution',
+    ):
         routes.add_get(f'{http.PREFIX}/{resource}', make_get(resource))
     routes.add_post(f'{http.PREFIX}/command', post, raw_body=True,
                     max_bytes=http.MAX_BODY, preflight=preflight)
+    stmt_preview, stmt_confirm, stmt_preflight = http.statement_handlers(
+        coordinator, operator_origin, auth_file
+    )
+    routes.add_post(f'{http.PREFIX}/statements/preview', stmt_preview, raw_body=True,
+                    max_bytes=http.STATEMENT_PREVIEW_MAX_BODY, preflight=stmt_preflight)
+    routes.add_post(f'{http.PREFIX}/statements/confirm', stmt_confirm, raw_body=True,
+                    max_bytes=http.STATEMENT_CONFIRM_MAX_BODY, preflight=stmt_preflight)
 
 
 def _gate(handler, books):
@@ -82,6 +92,68 @@ class Coordinator:
 
     def read(self, resource, filters):
         return self.store.read(resource, filters)
+
+    def statement_preview(self, payload: dict) -> dict:
+        if self.closing.is_set():
+            raise unavailable()
+        try:
+            from .redesign import bettracker_statements as stmts
+        except ImportError as exc:
+            raise unavailable() from exc
+        raw = stmts.decode_statement_base64(payload['content_base64'])
+        bookmaker = str(payload['bookmaker']).strip().lower()
+        filename = str(payload['filename']).strip()
+        currency = str(payload.get('currency') or 'EUR').strip().upper()
+        account = payload.get('account')
+        sheet = payload.get('sheet')
+        parsed = stmts.parse_statement_bytes(
+            raw, filename, bookmaker=bookmaker, default_currency=currency, sheet=sheet,
+        )
+        with self.store.locked() as db:
+            return stmts.preview_statement_reconciliation(
+                db, bookmaker=bookmaker, rows=parsed, currency=currency,
+                account_id=account, filename=filename,
+            )
+
+    def statement_confirm(self, payload: dict, *, authorize=None) -> dict:
+        if self.closing.is_set():
+            raise unavailable()
+        if authorize:
+            authorize()
+        try:
+            from .redesign import bettracker_statements as stmts
+        except ImportError as exc:
+            raise unavailable() from exc
+        raw = stmts.decode_statement_base64(payload['content_base64'])
+        bookmaker = str(payload['bookmaker']).strip().lower()
+        filename = str(payload['filename']).strip()
+        currency = str(payload.get('currency') or 'EUR').strip().upper()
+        account = payload.get('account')
+        sheet = payload.get('sheet')
+        with self.store.locked(write=True) as db:
+            if authorize:
+                authorize()
+            result = stmts.confirm_statement_bytes(
+                db,
+                raw_bytes=raw,
+                filename=filename,
+                bookmaker=bookmaker,
+                preview_id=payload['preview_id'],
+                selections=payload['selections'],
+                account_id=account,
+                currency=currency,
+                actor='owner',
+                request_id=payload['request_id'],
+                confirmed=payload['confirmed'],
+                confirm_balance_reconcile=payload.get('confirm_balance_reconcile'),
+                now_us=self.store.now(),
+                sheet=sheet,
+            )
+            from .redesign.bettracker_journal import verify
+            verify(db)
+            if authorize:
+                authorize()
+        return result
 
     def command(self, command, *, authorize=None):
         if self.closing.is_set():
