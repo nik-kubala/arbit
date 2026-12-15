@@ -4223,6 +4223,6 @@ setInterval(() => { if (S.route.view === "servers" && !document.hidden) loadServ
 setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds(); }, 3000);
 setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
 setInterval(() => { if (S.route.view === "quality" && !document.hidden) loadQuality(); }, 60000);
-globalThis.__InspectorUI = { now, getArb: () => S.arb, oppAllocation, allocLegFor, actionLive, imEpisodeOf, pairLegs };
+globalThis.__InspectorUI = { now, getArb: () => S.arb, oppAllocation, allocLegFor, actionLive, imEpisodeOf, pairLegs, eventSites };
 globalThis.PrepPanel?.init?.();
 loadBooks();

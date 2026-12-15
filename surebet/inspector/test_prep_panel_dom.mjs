@@ -846,3 +846,98 @@ test("Feature 5 & #13 coordination: helper health states, opt-in empty-slip guar
 
   assert.equal(consoleErrors.length, 0);
 });
+
+test("Audit regressions: period/Slovak market families, R16 un-accept clamp, fail-closed hud-pair deadline, validated event_url", async () => {
+  const helperPosts = [];
+  const { ctx, body, consoleErrors } = await bootFull(async (url, opts) => {
+    const u = String(url);
+    if (opts?.method === "POST") helperPosts.push([u, JSON.parse(opts.body)]);
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/status")) return { ok: true, status: 200, json: async () => ({ status: "ok", ok: true, version: "1.0.0", support_matrix_version: "2026-12-15.1", chrome_ready: true, busy: false }) };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1) Period prefixes & Slovak names in normalizeMarketFamily()
+  const nm = ctx.PrepPanel.normalizeMarketFamily;
+  assert.equal(nm("rt_h2h", "Výsledok zápasu"), "1X2/Moneyline");
+  assert.equal(nm("1h_ah_-0.5", ""), "Handicap");
+  assert.equal(nm("q1_totals_45.5", "Počet bodov"), "Totals");
+  assert.equal(nm("", "Dvojtip"), "Double Chance");
+  assert.equal(nm("", "Stávka bez remízy"), "Draw No Bet");
+  assert.equal(nm("", "Oba tímy dajú gól"), "BTTS");
+  assert.equal(nm("", "Ázijský hendikep"), "Handicap");
+  assert.equal(nm("p1_winner", "Víťaz zápasu"), "1X2/Moneyline");
+
+  // Period-prefixed market works in supportsMatrixPick
+  const tiposPer = {
+    bookmaker: "Tipos", source: "prematch", fixture: "778899", market_id: "112233", selection_id: "445566",
+    selection_name: "Viac 80.5", market_name: "Počet bodov 1. polčas", native_competition: "NBA",
+  };
+  assert.equal(ctx.PrepPanel.supportsMatrixPick(tiposPer, { event: { sport: "basketball" }, market: "1h_totals_80.5" }, ""), true);
+
+  // 2) R16 whole-euro clamping when toggling accepted leg off
+  const opp = makeOpp({ key: "reg-r16" });
+  // 4) Unvalidated/evil event_url must NEVER be rendered in Prep Panel <a href>
+  opp.legs[0].deep_link.event_url = "javascript:alert(1)";
+  opp.legs[1].deep_link.event_url = "https://evil.example/tipovanie/zapas/1016735749";
+  vm.runInContext("S.off = (1800000100) - Date.now()/1000;", ctx);
+  vm.runInContext("S.arb = globalThis.__arb;", Object.assign(ctx, {
+    __arb: {
+      now: NOW0 + 100, running: true, runs: 1, params: { stake: 100 }, config: { stake: 100 },
+      execution: { stake: 100, leg_limit: 80, daily_cap: 500, start: "00:00", end: "23:59" },
+      opportunities: [opp],
+    },
+  }));
+  await ctx.PrepPanel.openPrepPanel("reg-r16");
+  const ov = body.querySelector("#prep-panel-overlay");
+  assert.ok(!ov.innerHTML.includes("javascript:alert"), "javascript: URL must be rejected");
+  assert.ok(!ov.innerHTML.includes("evil.example"), "foreign-host URL must be rejected");
+
+  // Switch leg 0 to accepted -> set fractional 4,13 -> switch back to "none" -> must clamp to 400 cents (4,00 €)
+  const modeSel = ov.querySelector("#pp-calc-mode");
+  modeSel.value = "0";
+  modeSel.dispatch("change");
+  const stake0 = ov.querySelector('input[data-pp-stake="0"]');
+  stake0.value = "4,13";
+  stake0.dispatch("input");
+  assert.equal(ctx.PrepPanel._state.prep.legs[0].stakeCents, 413);
+  const modeSel2 = ov.querySelector("#pp-calc-mode");
+  modeSel2.value = "none";
+  modeSel2.dispatch("change");
+  assert.equal(ctx.PrepPanel._state.prep.legs[0].stakeCents, 400, "non-accepted leg must be clamped back to whole euros (400 cents)");
+  const calcHtml = ov.querySelector("#pp-calc-slot").innerHTML;
+  assert.ok(calcHtml.includes("4,00 €") && !calcHtml.includes("4,13 €"), "calculator note & math must not retain fractional 4,13 €");
+
+  // 3) Fail-closed hud-pair when valid_until is null (never invent n + 15)
+  const noDeadlineOpp = makeOpp({
+    key: "no-deadline",
+    actionable_until: null,
+    identity_valid_until: null,
+    actionable_window: { valid_until: null, policy_max_age_sec: 30, insufficient_samples: true, sample_count: 0, min_samples_required: 5 },
+    feasibility: {
+      math: { valid: true, status: "valid", blockers: [] },
+      verification: { valid: true, status: "verified", valid_until: null, policy_max_age_sec: 30, blockers: [] },
+      technical: { valid: true, status: "realizable", distinct_bookmakers: true, blockers: [] },
+      realizable: true,
+    },
+  });
+  vm.runInContext("S.arb = globalThis.__arb;", Object.assign(ctx, {
+    __arb: {
+      now: NOW0 + 100, running: true, runs: 1, params: { stake: 100 }, config: { stake: 100 },
+      execution: { stake: 100, leg_limit: 80, daily_cap: 500, start: "00:00", end: "23:59" },
+      opportunities: [noDeadlineOpp],
+    },
+  }));
+  await ctx.PrepPanel.openPrepPanel("no-deadline");
+  const beforePosts = helperPosts.filter(([u]) => u.endsWith("/hud-pair")).length;
+  ov.querySelector("#pp-hud-pair").dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const afterPosts = helperPosts.filter(([u]) => u.endsWith("/hud-pair")).length;
+  assert.equal(afterPosts, beforePosts, "hud-pair MUST fail closed when valid_until is null (never fabricate n + 15)");
+  assert.ok(ov.innerHTML.includes("Chýba platný termín potvrdenia"));
+  assert.equal(consoleErrors.length, 0);
+});

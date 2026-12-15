@@ -184,15 +184,70 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  const EVENT_SITES = {
+    FortunaSK: ["Fortuna", /^https:\/\/www\.ifortuna\.sk\/stavkovanie\/(?:[a-z0-9-]+\/){3}[a-z0-9-]+\?filter=all&tab=offer$/],
+    NikeSK: ["Niké", /^https:\/\/www\.nike\.sk\/tipovanie\/zapas\/([1-9]\d*)$/],
+    Tipos: ["Tipos", /^https:\/\/tipkurz\.etipos\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
+    Synottip: ["SYNOTtip", /^https:\/\/sport\.synottip\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
+    Stake: ["Stake", /^https:\/\/stake\.com\/sports\/(?:[a-z0-9_-]+\/){3}[a-z0-9_-]+$/],
+    TipsportSK: ["Tipsport", /^https:\/\/www\.tipsport\.sk\/kurzy\/zapas\/[a-z0-9-]+\/([1-9]\d*)$/],
+  };
+
+  function validatedEventUrl(l) {
+    if (!l || !l.deep_link) return null;
+    const dl = l.deep_link;
+    const sites = bridge()?.eventSites || EVENT_SITES;
+    const site = Object.prototype.hasOwnProperty.call(sites, l.bookmaker) ? sites[l.bookmaker] : null;
+    const route = site && typeof dl.event_url === "string" ? site[1].exec(dl.event_url) : null;
+    if (!route || (route[1] && route[1] !== String(l.fixture || ""))
+        || dl.schema !== "surebet-deeplink/1"
+        || dl.capabilities?.event_link !== true
+        || dl.bookmaker !== l.bookmaker
+        || !l.fixture || dl.native_event_id !== l.fixture
+        || !l.market_id || dl.native_market_id !== l.market_id
+        || !l.selection_id || dl.native_selection_id !== l.selection_id
+        || dl.limitations?.includes("unverified_or_not_actionable")) {
+      return null;
+    }
+    return dl.event_url;
+  }
+
+  const PERIOD_PREFIX_RE = /^(?:rt|ft|ot|et|reg|regtime|1h|2h|h1|h2|half1|half2|1st_half|2nd_half|p[1-4]|q[1-4]|s[1-5]|set[1-5]|per[1-4]|inning\d*)_+/i;
+
   function normalizeMarketFamily(marketKey, marketName) {
-    const mk = String(marketKey || "").toLowerCase();
-    const mn = String(marketName || "").toLowerCase();
-    if (mk.startsWith("h2h") || mk === "winner" || mk === "moneyline" || mn === "zápas" || mn === "1x2") return "1X2/Moneyline";
-    if (mk.startsWith("dc") || mk === "double_chance") return "Double Chance";
-    if (mk.startsWith("dnb") || mk === "draw_no_bet") return "Draw No Bet";
-    if (mk.startsWith("ah") || mk.startsWith("eh") || mk.includes("handicap")) return "Handicap";
-    if (mk.startsWith("totals") || mk.includes("total") || mk.includes("over")) return "Totals";
-    if (mk.startsWith("btts")) return "BTTS";
+    let mk = String(marketKey || "").trim().toLowerCase();
+    while (PERIOD_PREFIX_RE.test(mk)) mk = mk.replace(PERIOD_PREFIX_RE, "");
+    const mn = String(marketName || "").trim().toLowerCase();
+
+    if (mk.startsWith("btts") || mk.startsWith("both_teams") || mk === "gg"
+        || mn.includes("oba tímy dajú") || mn.includes("oba tímy skórujú") || mn.includes("obaja dajú")
+        || mn.includes("both teams") || mn.includes("btts")) {
+      return "BTTS";
+    }
+    if (mk.startsWith("dnb") || mk.startsWith("draw_no_bet") || mk.startsWith("drawnobet")
+        || mn.includes("bez remízy") || mn.includes("draw no bet")) {
+      return "Draw No Bet";
+    }
+    if (mk.startsWith("dc") || mk.startsWith("double_chance") || mk.startsWith("doublechance")
+        || mn.includes("dvojitá šanca") || mn.includes("dvojtip") || mn.includes("double chance")) {
+      return "Double Chance";
+    }
+    if (mk.startsWith("ah") || mk.startsWith("eh") || mk.startsWith("hcap") || mk.startsWith("handicap")
+        || mk.startsWith("spread") || mk.startsWith("asian_handicap") || mk.startsWith("european_handicap")
+        || mn.includes("handicap") || mn.includes("hendikep") || mn.includes("spread")) {
+      return "Handicap";
+    }
+    if (mk.startsWith("totals") || mk.startsWith("total") || mk.startsWith("ou") || mk.startsWith("over_under")
+        || mn.includes("počet ") || mn.includes("počty") || mn.includes("total")
+        || mn.includes("viac/menej") || mn.includes("viac / menej") || mn.includes("over/under") || mn.includes("over / under")) {
+      return "Totals";
+    }
+    if (mk.startsWith("h2h") || mk.startsWith("winner") || mk.startsWith("moneyline") || mk.startsWith("1x2")
+        || mk.startsWith("match_result") || mk === "ml"
+        || mn === "zápas" || mn === "1x2" || mn.includes("výsledok zápasu")
+        || mn.includes("víťaz zápasu") || mn.includes("víťaz") || mn.includes("winner") || mn.includes("moneyline")) {
+      return "1X2/Moneyline";
+    }
     return "Other";
   }
 
@@ -1326,9 +1381,7 @@
   function renderPrepLegCard(leg, pos, o, a, n) {
     const drift = oddsDriftInfo(leg);
     const doneCnt = (leg.matchOpened ? 1 : 0) + (leg.marketConfirmed ? 1 : 0) + (leg.selectionConfirmed ? 1 : 0);
-    const b = bridge();
-    const dl = leg.rawLeg?.deep_link;
-    const eventUrl = dl && typeof dl.event_url === "string" && dl.capabilities?.event_link === true ? dl.event_url : null;
+    const eventUrl = validatedEventUrl(leg.rawLeg);
     const isActionable = isRealizableLive(o, a, n) && !isVerificationExpiredLive(o, a, n);
     const hasPrefillCap = Boolean(leg.support?.prefill);
     const hasHudCap = Boolean(leg.support?.hud_verify);
@@ -1542,6 +1595,15 @@
         const v = modeSel.value;
         state.prep.legs[0].accepted = v === "both" || v === "0";
         state.prep.legs[1].accepted = v === "both" || v === "1";
+        if (calc) {
+          const cap = calc.capsWhole(calcPolicyFor(currentArbState()));
+          for (let i = 0; i < 2; i++) {
+            if (state.prep.legs[i].accepted) continue;
+            const otherCents = state.prep.legs[1 - i].stakeCents;
+            const room = Number.isFinite(cap.totalCapCents) ? calc.wholeEuros(cap.totalCapCents - otherCents) : Infinity;
+            state.prep.legs[i].stakeCents = Math.max(0, Math.min(calc.clampWhole(state.prep.legs[i].stakeCents, cap), room)) * 100;
+          }
+        }
         rebalancePrepStakes();
         refreshPrepCalcAndLifecycle();
       });
@@ -1731,9 +1793,18 @@
           pick: true,
         };
       } else if ((action === "prefill" || action === "hud") && leg) {
-        const until = Math.min(
-          ...[o.actionable_until, o.identity_valid_until, leg.rawLeg?.native_start].filter((v) => Number.isFinite(Number(v)))
-        );
+        const untilCands = [o.actionable_until, o.identity_valid_until, leg.rawLeg?.native_start]
+          .filter((v) => v != null && Number.isFinite(Number(v)))
+          .map(Number);
+        const until = untilCands.length ? Math.min(...untilCands) : null;
+        if (until === null || until <= n
+            || o.actionable_until == null || !Number.isFinite(Number(o.actionable_until))
+            || o.identity_valid_until == null || !Number.isFinite(Number(o.identity_valid_until))) {
+          p.busy = false;
+          p.error = "Chýba platný termín potvrdenia — akcia zablokovaná.";
+          renderPrepPanelFull();
+          return;
+        }
         payload = {
           key: o.key,
           episode: p.episodeSince,
@@ -1745,7 +1816,13 @@
           payload.allow_profile_empty_slip_click = allowProfileEmptySlipClick(leg.bookmaker);
         }
       } else if (action === "hud-pair") {
-        const until = effectiveValidUntil(o) || (n + 15);
+        const until = effectiveValidUntil(o);
+        if (until === null || !Number.isFinite(until) || until <= n) {
+          p.busy = false;
+          p.error = "Chýba platný termín potvrdenia (valid_until) — najprv over kurzy.";
+          renderPrepPanelFull();
+          return;
+        }
         payload = {
           mode: "MANUAL",
           key: o.key,
@@ -2243,6 +2320,7 @@
     allowProfileEmptySlipClick,
     helperSupportsEmptySlipClick,
     supportsMatrixPick,
+    validatedEventUrl,
     normalizeMarketFamily,
     translateCause,
     _state: state,
