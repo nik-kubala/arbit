@@ -1,0 +1,7 @@
+name = "surebet_formal"
+version = "0.1.0"
+defaultTargets = ["SurebetFormal"]
+
+[[lean_lib]]
+name = "SurebetFormal"
+roots = ["ArbPartition", "WholeEuroAlloc", "LedgerInvariants"]
