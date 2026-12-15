@@ -27,11 +27,15 @@ Kurzy majú vždy bookmaker = stávkovka, takže dva prúdy tej istej stávkovky
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Callable, Mapping
 
 from ..ingestion import bridge
 from ..ingestion.contract import Fixture, Market
 from ..ingestion.store import SourceView
+
+
+_EMPTY_MAP: Mapping = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,8 +60,8 @@ class Resolution:
     deadline: float | None = None                   # dokedy platí prúd hlavičky
     reason: str | None = None                       # dôvod vyradenia zápasu
     detail: str | None = None
-    origin: dict[str, tuple[str, float | None]] = field(default_factory=dict)
-    markets: dict[str, dict] = field(default_factory=dict)  # len pri viacerých nosičoch: trh -> {stream, reason, ...}
+    origin: Mapping[str, tuple[str, float | None]] = field(default_factory=lambda: _EMPTY_MAP)
+    markets: Mapping[str, dict] = field(default_factory=lambda: _EMPTY_MAP)  # len pri viacerých nosičoch: trh -> {stream, reason, ...}
 
 
 @dataclass(slots=True)
@@ -106,6 +110,36 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
     `memo` (fid -> (kľúč, Resolution)): nezmenené vstupy = ten istý výsledok aj ten istý objekt zápasu (cache mosta).
     Dôkaz stiahnutia pribúda len s novou dávkou prúdu (nový objekt zápasu); jeho vypršanie v trackeri výsledok
     nezmení, kým sa niečo nezmení – vyradenie trvá dlhšie, nikdy kratšie."""
+    if len(entries) == 1:
+        s0, fx0 = entries[0]
+        sv = s0.view
+        revs = getattr(sv, "fixture_revisions", None)
+        key = ((s0.id, revs.get(fid) if revs is not None else None, s0.available, s0.why, s0.priority),)
+        hit = memo.get(fid) if memo is not None else None
+        if hit is not None and hit[0] == key and hit[1].entries[0][1] is fx0:
+            res = hit[1]
+            dl0 = sv.deadline
+            has_rev = key[0][1] is not None
+            if has_rev:
+                if res.header is None or (res.deadline == dl0 and not res.origin and res.entries[0][0] is s0):
+                    if len(res.entries) == 1 and res.entries[0][0] is s0:
+                        return res
+                new_dl = dl0 if res.header is not None else res.deadline
+                new_origin = {mid: (sid, dl0) for mid, (sid, _d) in res.origin.items()} if (res.header is not None and res.origin) else res.origin
+                res = Resolution(res.fid, res.live, entries, res.fixture, res.header, new_dl,
+                                 res.reason, res.detail, new_origin, res.markets)
+            else:
+                res.entries = entries
+                if res.header is not None:
+                    res.deadline = dl0
+                    if res.origin:
+                        res.origin = {mid: (sid, dl0) for mid, (sid, _d) in res.origin.items()}
+            memo[fid] = (key, res)
+            return res
+        res = _resolve(fid, entries, gone)
+        if memo is not None:
+            memo[fid] = (key, res)
+        return res
     if len(entries) > 1:
         entries = sorted(entries, key=lambda e: e[0].id)
     key = tuple((s.id, (getattr(s.view, "fixture_revisions", None) or {}).get(fid), s.available, s.why, s.priority)
@@ -116,13 +150,21 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
         # Staršie čítanie nesmie dostať nový deadline. Bez revízií ostáva pôvodný mutable režim.
         res = hit[1]
         if any(row[1] is not None for row in key):
-            res = replace(res, entries=entries)
+            if res.header is not None:
+                dl = {s.id: s.view.deadline for s, _fx in entries}
+                new_dl = dl[res.header]
+                new_origin = {mid: (sid, dl[sid]) for mid, (sid, _d) in res.origin.items()} if res.origin else res.origin
+            else:
+                new_dl, new_origin = res.deadline, res.origin
+            res = Resolution(res.fid, res.live, entries, res.fixture, res.header, new_dl,
+                             res.reason, res.detail, new_origin, res.markets)
         else:
             res.entries = entries
-        if res.header is not None:
-            dl = {s.id: s.view.deadline for s, _fx in entries}
-            res.deadline = dl[res.header]
-            res.origin = {mid: (sid, dl[sid]) for mid, (sid, _d) in res.origin.items()}
+            if res.header is not None:
+                dl = {s.id: s.view.deadline for s, _fx in entries}
+                res.deadline = dl[res.header]
+                if res.origin:
+                    res.origin = {mid: (sid, dl[sid]) for mid, (sid, _d) in res.origin.items()}
         memo[fid] = (key, res)  # staré entries držia celý SourceView
         return res
     res = _resolve(fid, entries, gone)
@@ -153,11 +195,13 @@ def _resolve(fid: str, entries: list[tuple[Stream, Fixture]], gone: Gone | None)
         res.fixture = hfx
         return res
     copies: dict[str, list[tuple[Stream, Fixture, Market]]] = {}
+    res.markets = {}
     for s, fx in cands:
         for m in fx.markets:
             copies.setdefault(m.id, []).append((s, fx, m))
     removed = {s.id: (gone(s.id, fid) or {}) for s, _fx in cands} if gone is not None else {}
     chosen = []
+    origin_dict: dict | None = None
     for mid, cs in copies.items():
         ws, wfx, wm = min(cs, key=lambda c: _rank(c[2].confirmed_at or c[1].confirmed_at, c[0]))
         at = wm.confirmed_at or wfx.confirmed_at
@@ -173,8 +217,12 @@ def _resolve(fid: str, entries: list[tuple[Stream, Fixture]], gone: Gone | None)
             row["reason"], row["detail"] = bad
             continue
         if ws is not hs:
-            res.origin[mid] = (ws.id, ws.view.deadline)
+            if origin_dict is None:
+                origin_dict = {}
+            origin_dict[mid] = (ws.id, ws.view.deadline)
         chosen.append((ws, wfx, wm))
+    if origin_dict is not None:
+        res.origin = origin_dict
     head_ids = [m.id for m in hfx.markets]
     if all(s is hs for s, _fx, _m in chosen) and len(chosen) == len(head_ids):
         markets = hfx.markets                        # bežný prípad: jeden prúd, zápas sa nemení (cache mosta)
@@ -244,22 +292,35 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
         if fx.live != live:
             continue
         rep.fixtures += 1
-        rep.market_rejections.update(row["reason"] for row in r.markets.values() if row["reason"])
+        if r.markets:
+            rep.market_rejections.update(row["reason"] for row in r.markets.values() if row["reason"])
         if sports is not None and fx.sport and fx.sport not in sports:
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        tokens = {stream.id: (getattr(stream.view, "fixture_tokens", None) or {}).get(r.fid)
-                  for stream, _ in r.entries}
-        origins = {mid: (source, deadline, tokens[source]) for mid, (source, deadline) in r.origin.items()}
-        revision = next(((getattr(s.view, "fixture_revisions", None) or {}).get(r.fid)
-                         for s, _ in r.entries if s.id == r.header), None)
+        if len(r.entries) == 1 and not r.origin:
+            sv = r.entries[0][0].view
+            ftoks = getattr(sv, "fixture_tokens", None)
+            frevs = getattr(sv, "fixture_revisions", None)
+            token = ftoks.get(r.fid) if ftoks else None
+            revision = frevs.get(r.fid) if frevs else None
+            origins = None
+        else:
+            tokens = {stream.id: (getattr(stream.view, "fixture_tokens", None) or {}).get(r.fid)
+                      for stream, _ in r.entries}
+            origins = ({mid: (source, deadline, tokens[source]) for mid, (source, deadline) in r.origin.items()}
+                       if r.origin else None)
+            token = tokens.get(r.header)
+            revision = next(((getattr(s.view, "fixture_revisions", None) or {}).get(r.fid)
+                             for s, _ in r.entries if s.id == r.header), None)
         ev = bridge._event(fx, r.header, bookmaker, now, rep, r.deadline, origin=origins,
-                           token=tokens.get(r.header), revision=revision, cache=cache)
+                           token=token, revision=revision, cache=cache)
         if ev is not None:
             events.append(ev)
     if static is not None:
-        static.clear()
-        static.update(memo)
+        if static:
+            static.clear()
+        if memo:
+            static.update(memo)
     rep.events = len(events)
     return events, rep

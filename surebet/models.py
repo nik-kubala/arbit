@@ -6,7 +6,9 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from itertools import count
+from math import inf as _INF, isfinite as _isfinite
 from threading import RLock
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -52,12 +54,44 @@ _projections = count(1)
 _materialize = RLock()
 
 
+@lru_cache(maxsize=8192)
+def _swapped_key(key: str) -> str:
+    from .markets import swapped_key
+    return swapped_key(key)
+
+
+@lru_cache(maxsize=8192)
+def _swapped_outcome(key: str, outcome: str) -> str:
+    from .markets import swapped_outcome
+    return swapped_outcome(key, outcome)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _SnapRef:
+    """Ľahký interný odkaz na pozíciu kurzu pri hľadaní nad SnapshotMarkets bez alokácie _SnapshotQuote."""
+    bookmaker: str
+    price: float
+    idx: int
+
+
+def _uniq_sorted(seq: tuple) -> tuple:
+    n = len(seq)
+    if n <= 1:
+        return seq
+    first = seq[0]
+    for x in seq:
+        if x != first:
+            return tuple(sorted(set(seq)))
+    return (first,)
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class SnapshotMarkets(Mapping):
     """Ceny a ich pôvod sa nemenia po heartbeate. Deadline patrí konkrétnemu pohľadu.
 
     Každá nová projekcia (aj po vypršaní časti trhov) má vlastné poradové číslo.
     Skupina odkazuje na natívne pohľady v poradí zlúčenia, nikdy nekopíruje Quote.
+    Materializácia `_SnapshotQuote` prebieha lenivo po jednotlivých trhoch až pri čítaní.
     """
     revision: tuple
     deadlines: tuple
@@ -68,22 +102,30 @@ class SnapshotMarkets(Mapping):
     _parts: tuple = ()
     _slot_expiries: tuple = ()
     _slot_updates: tuple = ()
+    _meta: tuple | None = None
     _view: Mapping | None = field(default=None, init=False)
+    _mcache: dict | None = field(default=None, init=False)
+    _keys_cache: tuple | None = field(default=None, init=False)
+    _swap_rev: dict | None = field(default=None, init=False)
 
     @classmethod
-    def native(cls, data, deadline, revision, expiries, updates):
-        rows = MappingProxyType({m: tuple(qs) for m, qs in data.items()})
-        return cls._timed(rows, deadline, revision, expiries, updates)
+    def native(cls, data, deadline, revision, expiries, updates, meta=None):
+        rows = MappingProxyType({m: (qs if type(qs) is tuple else tuple(qs)) for m, qs in data.items()})
+        return cls._timed(rows, deadline, revision, expiries, updates, meta)
 
     @classmethod
-    def _timed(cls, rows, deadline, revision, expiries, updates):
-        ends, times = tuple(expiries), tuple(updates)
-        return cls((next(_projections), revision), (deadline,), tuple(sorted(set(ends))),
-                   tuple(sorted(set(times))), rows, (), ends, times)
+    def _timed(cls, rows, deadline, revision, expiries, updates, meta=None):
+        ends = expiries if type(expiries) is tuple else tuple(expiries)
+        times = updates if type(updates) is tuple else tuple(updates)
+        return cls((next(_projections), revision), (deadline,), _uniq_sorted(ends),
+                   _uniq_sorted(times), rows, (), ends, times, meta)
 
     def reconfirm(self, deadline, revision, expiries, updates):
         assert self.single and len(updates) == len(expiries) == len(self._slot_updates)
-        return self._timed(self._data, deadline, revision, expiries, updates)
+        out = self._timed(self._data, deadline, revision, expiries, updates, self._meta)
+        if self._swap_rev is not None:
+            object.__setattr__(out, '_swap_rev', self._swap_rev)
+        return out
 
     @property
     def single(self):
@@ -91,8 +133,13 @@ class SnapshotMarkets(Mapping):
 
     def retime(self, deadline):
         assert self.single
-        return SnapshotMarkets(self.revision, (deadline,), self.expiries, self.updates, self._data,
-                               (), self._slot_expiries, self._slot_updates)
+        if self.deadlines == (deadline,):
+            return self
+        out = SnapshotMarkets(self.revision, (deadline,), self.expiries, self.updates, self._data,
+                              (), self._slot_expiries, self._slot_updates, self._meta)
+        if self._swap_rev is not None:
+            object.__setattr__(out, '_swap_rev', self._swap_rev)
+        return out
 
     def join(self, member, swapped):
         parts = self._parts or ((self, False),)
@@ -100,56 +147,453 @@ class SnapshotMarkets(Mapping):
                                self.expiries + member.expiries, self.updates + member.updates,
                                None, parts + ((member, swapped),))
 
+    def join_many(self, additions):
+        rev = self.revision
+        dls = list(self.deadlines)
+        exps = list(self.expiries)
+        upds = list(self.updates)
+        parts = list(self._parts or ((self, False),))
+        for member, swapped in additions:
+            rev = (rev, member.revision, swapped)
+            dls.extend(member.deadlines)
+            exps.extend(member.expiries)
+            upds.extend(member.updates)
+            parts.append((member, swapped))
+        return SnapshotMarkets(rev, tuple(dls), tuple(exps), tuple(upds), None, tuple(parts))
+
     def collect_book_ages(self, now, counts, ages) -> bool:
         """Diagnostika bez tvorby Quote. Pri premapovaní alebo novom poradí kníh použi zlúčený pohľad."""
         for src, swapped in self._parts:
             if swapped or not src.single:
                 return False
             # Prvý výskyt knihy určuje poradie na paneli podľa trhu, nie podľa zdroja.
-            if next((rows[0][1] for rows in src._data.values() if rows), None) not in counts:
+            book0 = src._meta[0] if src._meta is not None and any(src._data.values()) else next(
+                (rows[0][1] for rows in src._data.values() if rows), None)
+            if book0 not in counts:
                 return False
         for src, _ in self._parts or ((self, False),):
+            meta = src._meta
+            updates = src._slot_updates
             for rows in src._data.values():
                 if not rows:
                     continue
-                book = rows[0][1]  # natívna projekcia patrí jednej stávkovke
-                counts[book] = counts.get(book, 0) + len(rows)
-                values = ages.get(book)
-                if values is None:
-                    values = ages[book] = []
-                for row in rows:
-                    if at := src._slot_updates[row[4]]:
-                        values.append(now - at)
+                if meta is not None and len(rows[0]) == 5:
+                    book = meta[0]
+                    counts[book] = counts.get(book, 0) + len(rows)
+                    values = ages.get(book)
+                    if values is None:
+                        values = ages[book] = []
+                    for row in rows:
+                        if at := updates[row[2]]:
+                            values.append(now - at)
+                else:
+                    book = rows[0][1]  # natívna projekcia patrí jednej stávkovke
+                    counts[book] = counts.get(book, 0) + len(rows)
+                    values = ages.get(book)
+                    if values is None:
+                        values = ages[book] = []
+                    for row in rows:
+                        if at := updates[row[4]]:
+                            values.append(now - at)
         return True
 
-    def _build(self):
-        markets = {}
+    def _keys(self) -> tuple[str, ...]:
         if self.single:
-            dl = self.deadlines[0]
-            for key, rows in self._data.items():
-                outs = {}
-                for role, book, price, link, slot, fid, trace, token in rows:
-                    at, end = self._slot_updates[slot], self._slot_expiries[slot]
-                    q = _SnapshotQuote(book, price, link, at, fid, end if dl is None or end <= dl else dl,
-                                       trace, token)
-                    outs.setdefault(role, []).append(q)
-                markets[key] = MappingProxyType({o: tuple(qs) for o, qs in outs.items()})
+            return tuple(self._data)
+        kc = self._keys_cache
+        if kc is not None:
+            return kc
+        seen = {}
+        for i, (src, swapped) in enumerate(self._parts):
+            if src.single:
+                for m, rows in src._data.items():
+                    if i and not rows:
+                        continue
+                    km = _swapped_key(m) if swapped else m
+                    if km not in seen:
+                        seen[km] = None
+            else:
+                for m in src._keys():
+                    if i and not src._nonempty(m):
+                        continue
+                    km = _swapped_key(m) if swapped else m
+                    if km not in seen:
+                        seen[km] = None
+        kc = tuple(seen)
+        object.__setattr__(self, '_keys_cache', kc)
+        return kc
+
+    def _has_key(self, key: str) -> bool:
+        if self.single:
+            return key in self._data
+        return key in self
+
+    def _nonempty(self, key: str) -> bool:
+        if self.single:
+            return bool(self._data.get(key))
+        return bool(self.get(key))
+
+    def _swap_map(self) -> dict:
+        sr = self._swap_rev
+        if sr is None:
+            with _materialize:
+                sr = self._swap_rev
+                if sr is None:
+                    keys = self._data if self.single else self._keys()
+                    sr = {_swapped_key(m): m for m in keys}
+                    object.__setattr__(self, '_swap_rev', sr)
+        return sr
+
+    def _build_single_market(self, key: str) -> MappingProxyType:
+        rows = self._data[key]
+        dl = self.deadlines[0]
+        meta = self._meta
+        slot_updates = self._slot_updates
+        slot_expiries = self._slot_expiries
+        outs: dict = {}
+        if meta is not None and rows and len(rows[0]) == 5:
+            book, link, fid, src, token = meta
+            for role, price, slot, mid, sid in rows:
+                at, end = slot_updates[slot], slot_expiries[slot]
+                q = _SnapshotQuote(book, price, link, at, fid, end if dl is None or end <= dl else dl,
+                                   f"{src}|{mid}|{sid}", token)
+                outs.setdefault(role, []).append(q)
         else:
-            from .markets import swapped_key, swapped_outcome
+            for role, book, price, link, slot, fid, trace, token in rows:
+                at, end = slot_updates[slot], slot_expiries[slot]
+                q = _SnapshotQuote(book, price, link, at, fid, end if dl is None or end <= dl else dl,
+                                   trace, token)
+                outs.setdefault(role, []).append(q)
+        return MappingProxyType({o: tuple(qs) for o, qs in outs.items()})
+
+    def _get_market(self, key: str) -> MappingProxyType:
+        v = self._view
+        if v is not None:
+            return v[key]
+        mc = self._mcache
+        if mc is not None:
+            hit = mc.get(key)
+            if hit is not None:
+                return hit
+        with _materialize:
+            v = self._view
+            if v is not None:
+                return v[key]
+            mc = self._mcache
+            if mc is None:
+                mc = {}
+                object.__setattr__(self, '_mcache', mc)
+            elif key in mc:
+                return mc[key]
+            if self.single:
+                res = self._build_single_market(key)
+                mc[key] = res
+                return res
+            cur = None
+            found_any = False
             for i, (src, swapped) in enumerate(self._parts):
-                part = src._read()
-                if swapped:
-                    part = {swapped_key(m): {swapped_outcome(m, o): qs for o, qs in outs.items()}
-                            for m, outs in part.items()}
-                for m, outs in part.items():
-                    if not i or (m not in markets and outs):
-                        markets[m] = outs if not swapped else MappingProxyType(outs)
-                    elif outs:
-                        joined = dict(markets[m])
-                        for o, qs in outs.items():
-                            joined[o] = joined.get(o, ()) + qs
-                        markets[m] = MappingProxyType(joined)
-        return MappingProxyType(markets)
+                orig_m = src._swap_map().get(key) if swapped else (key if src._has_key(key) else None)
+                if orig_m is None or not src._has_key(orig_m):
+                    continue
+                part_outs = src._get_market(orig_m)
+                if not found_any:
+                    if i == 0 or part_outs:
+                        cur = part_outs if not swapped else MappingProxyType(
+                            {_swapped_outcome(orig_m, o): qs for o, qs in part_outs.items()})
+                        found_any = True
+                elif part_outs:
+                    joined = dict(cur)
+                    for o, qs in part_outs.items():
+                        so = _swapped_outcome(orig_m, o) if swapped else o
+                        joined[so] = joined.get(so, ()) + qs
+                    cur = MappingProxyType(joined)
+            if not found_any:
+                raise KeyError(key)
+            mc[key] = cur
+            return cur
+
+    def _flat_parts(self) -> tuple:
+        if self.single:
+            return ((self, False),)
+        if all(src.single for src, _ in self._parts):
+            return self._parts
+        flat = []
+        def _walk(snap, sw_acc):
+            if snap.single:
+                flat.append((snap, sw_acc))
+                return
+            for p, psw in snap._parts:
+                _walk(p, psw ^ sw_acc)
+        _walk(self, False)
+        return tuple(flat)
+
+    def _raw_ceiling_tops(self, key: str, needed: tuple[str, ...] | list[str]) -> list[float] | None:
+        """Najvyššia platná cena na každý požadovaný výsledok trhu `key` bez tvorby Quote/MappingProxy."""
+        tops: dict[str, float] = {}
+        n_needed = len(needed)
+        for src, swapped in self._flat_parts():
+            orig_m = src._swap_map().get(key) if swapped else (key if key in src._data else None)
+            if orig_m is None:
+                continue
+            rows = src._data.get(orig_m)
+            if not rows:
+                continue
+            if len(rows[0]) == 5:
+                for role, price, _, _, _ in rows:
+                    if type(price) is float or type(price) is int:
+                        if not (1 < price < _INF):
+                            continue
+                    elif isinstance(price, bool) or not isinstance(price, (int, float)) or not (1 < price < _INF):
+                        continue
+                    out_role = _swapped_outcome(orig_m, role) if swapped else role
+                    prev = tops.get(out_role)
+                    if prev is None or price > prev:
+                        tops[out_role] = price
+            else:
+                for role, _, price, _, _, _, _, _ in rows:
+                    if type(price) is float or type(price) is int:
+                        if not (1 < price < _INF):
+                            continue
+                    elif isinstance(price, bool) or not isinstance(price, (int, float)) or not (1 < price < _INF):
+                        continue
+                    out_role = _swapped_outcome(orig_m, role) if swapped else role
+                    prev = tops.get(out_role)
+                    if prev is None or price > prev:
+                        tops[out_role] = price
+        out = []
+        for o in needed:
+            p = tops.get(o, 0.0)
+            if p <= 1:
+                return None
+            out.append(p)
+        return out if len(out) == n_needed else None
+
+    def _raw_fresh(self, key: str, max_age_sec, now: float, books_t=None, excl_t=None,
+                   book_ok_fn=None) -> dict[str, list[_SnapRef]]:
+        """Filtrované _SnapRef odkazy pre trh `key` s presným indexom `idx` zhodným s `self[key][o]`."""
+        out: dict[str, list[_SnapRef]] = {}
+        idx_map: dict[str, int] = {}
+        for src, swapped in self._flat_parts():
+            orig_m = src._swap_map().get(key) if swapped else (key if key in src._data else None)
+            if orig_m is None:
+                continue
+            rows = src._data.get(orig_m)
+            if not rows:
+                continue
+            dl = src.deadlines[0]
+            slot_updates = src._slot_updates
+            slot_expiries = src._slot_expiries
+            meta = src._meta
+            compact = meta is not None and len(rows[0]) == 5
+            default_book = meta[0] if compact else ""
+            for row in rows:
+                if compact:
+                    role, price, slot, _, _ = row
+                    book = default_book
+                else:
+                    role, book, price, _, slot, _, _, _ = row
+                out_role = _swapped_outcome(orig_m, role) if swapped else role
+                idx = idx_map.get(out_role, 0)
+                idx_map[out_role] = idx + 1
+                if not ((1 < price < _INF) if (type(price) is float or type(price) is int)
+                        else (not isinstance(price, bool) and isinstance(price, (int, float)) and 1 < price < _INF)):
+                    continue
+                end = slot_expiries[slot]
+                exp = end if dl is None or end <= dl else dl
+                if exp is not None and now > exp:
+                    continue
+                if books_t is not None and not book_ok_fn(book, books_t):
+                    continue
+                if excl_t is not None and book_ok_fn(book, excl_t):
+                    continue
+                if max_age_sec:
+                    at = slot_updates[slot]
+                    if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                            and _isfinite(at) and now - at <= max_age_sec):
+                        continue
+                out.setdefault(out_role, []).append(_SnapRef(book, price, idx))
+        return out
+
+    def _has_multi_family(self, family) -> bool:
+        first_fam = None
+        for src, _ in self._flat_parts():
+            meta = src._meta
+            if meta is not None:
+                if not any(src._data.values()):
+                    continue
+                f = family(meta[0])
+                if first_fam is None:
+                    first_fam = f
+                elif f != first_fam:
+                    return True
+            else:
+                for rows in src._data.values():
+                    if not rows:
+                        continue
+                    for r in rows:
+                        f = family(r[1])
+                        if first_fam is None:
+                            first_fam = f
+                        elif f != first_fam:
+                            return True
+        return False
+
+    def _has_role(self, key: str, target_role: str) -> bool:
+        for src, swapped in self._flat_parts():
+            orig_m = src._swap_map().get(key) if swapped else (key if key in src._data else None)
+            if orig_m is None:
+                continue
+            rows = src._data.get(orig_m)
+            if not rows:
+                continue
+            if not swapped:
+                for row in rows:
+                    if row[0] == target_role:
+                        return True
+            else:
+                for row in rows:
+                    if _swapped_outcome(orig_m, row[0]) == target_role:
+                        return True
+        return False
+
+    def _raw_line_tops(self, keys, up: str, down: str) -> tuple[dict[str, float], dict[str, float]]:
+        top_up: dict[str, float] = {}
+        top_down: dict[str, float] = {}
+        parts = self._flat_parts()
+        for k in keys:
+            tu = 0.0
+            td = 0.0
+            for src, swapped in parts:
+                orig_k = src._swap_map().get(k) if swapped else (k if k in src._data else None)
+                if orig_k is None:
+                    continue
+                rows = src._data.get(orig_k)
+                if not rows:
+                    continue
+                compact = len(rows[0]) == 5
+                for row in rows:
+                    role = row[0]
+                    price = row[1] if compact else row[2]
+                    if type(price) is float or type(price) is int:
+                        if not (1 < price < _INF):
+                            continue
+                    elif isinstance(price, bool) or not isinstance(price, (int, float)) or not (1 < price < _INF):
+                        continue
+                    out_role = _swapped_outcome(orig_k, role) if swapped else role
+                    if out_role == up:
+                        if price > tu:
+                            tu = price
+                    elif out_role == down:
+                        if price > td:
+                            td = price
+            top_up[k] = tu if tu > 0 else 0
+            top_down[k] = td if td > 0 else 0
+        return top_up, top_down
+
+    def _raw_axis_groups(self, sport: str, axis_dim_fn, leg_interval_fn, markets=None) -> dict:
+        groups: dict = {}
+        parts = self._flat_parts()
+        iter_mk = (self._data if self.single else self._keys()) if markets is None else markets
+        for market in iter_mk:
+            dim = axis_dim_fn(sport, market)
+            if dim is None:
+                continue
+            tops: dict[str, float] = {}
+            for src, swapped in parts:
+                orig_m = src._swap_map().get(market) if swapped else (market if market in src._data else None)
+                if orig_m is None:
+                    continue
+                rows = src._data.get(orig_m)
+                if not rows:
+                    continue
+                compact = len(rows[0]) == 5
+                for row in rows:
+                    role = row[0]
+                    out_role = _swapped_outcome(orig_m, role) if swapped else role
+                    if out_role not in tops:
+                        tops[out_role] = 0.0
+                    price = row[1] if compact else row[2]
+                    if type(price) is float or type(price) is int:
+                        if not (1 < price < _INF):
+                            continue
+                    elif isinstance(price, bool) or not isinstance(price, (int, float)) or not (1 < price < _INF):
+                        continue
+                    if price > tops[out_role]:
+                        tops[out_role] = price
+            for o, top in tops.items():
+                if top > 1:
+                    iv = leg_interval_fn(market, o)
+                    if iv:
+                        groups.setdefault(dim, []).append((market, o, iv, top))
+        return groups
+
+    def _raw_undated_count(self, now: float, books_t=None, excl_t=None, book_ok_fn=None) -> int:
+        n = 0
+        for src, _ in self._flat_parts():
+            slot_updates = src._slot_updates
+            # Rýchla cesta: ak všetky sloty majú konečný čas aktualizácie, nič nie je bez veku.
+            if all(isinstance(u, (int, float)) and not isinstance(u, bool) and _isfinite(u) for u in slot_updates):
+                continue
+            dl = src.deadlines[0]
+            slot_expiries = src._slot_expiries
+            meta = src._meta
+            for rows in src._data.values():
+                if not rows:
+                    continue
+                compact = meta is not None and len(rows[0]) == 5
+                default_book = meta[0] if compact else ""
+                for row in rows:
+                    if compact:
+                        price, slot = row[1], row[2]
+                        book = default_book
+                    else:
+                        book, price, slot = row[1], row[2], row[4]
+                    if excl_t is not None and book_ok_fn(book, excl_t):
+                        continue
+                    if books_t is not None and not book_ok_fn(book, books_t):
+                        continue
+                    if not ((1 < price < _INF) if (type(price) is float or type(price) is int)
+                            else (not isinstance(price, bool) and isinstance(price, (int, float)) and 1 < price < _INF)):
+                        continue
+                    end = slot_expiries[slot]
+                    exp = end if dl is None or end <= dl else dl
+                    if exp is not None and now > exp:
+                        continue
+                    at = slot_updates[slot]
+                    if not (isinstance(at, (int, float)) and not isinstance(at, bool) and _isfinite(at)):
+                        n += 1
+        return n
+
+    def _raw_outcome_prices(self, key: str) -> dict[str, list[tuple[str, float]]]:
+        """Čítanie (bookmaker, valid_price) pre `flipped_books` bez materializácie _SnapshotQuote."""
+        out: dict[str, list[tuple[str, float]]] = {}
+        for src, swapped in self._flat_parts():
+            orig_m = src._swap_map().get(key) if swapped else (key if key in src._data else None)
+            if orig_m is None:
+                continue
+            rows = src._data.get(orig_m)
+            if not rows:
+                continue
+            meta = src._meta
+            compact = meta is not None and len(rows[0]) == 5
+            default_book = meta[0] if compact else ""
+            for row in rows:
+                if compact:
+                    role, price, _, _, _ = row
+                    book = default_book
+                else:
+                    role, book, price, _, _, _, _, _ = row
+                if not ((1 < price < _INF) if (type(price) is float or type(price) is int)
+                        else (not isinstance(price, bool) and isinstance(price, (int, float)) and 1 < price < _INF)):
+                    continue
+                out_role = _swapped_outcome(orig_m, role) if swapped else role
+                out.setdefault(out_role, []).append((book, price))
+        return out
+
+    def _build(self):
+        if self.single:
+            return MappingProxyType({k: self._get_market(k) for k in self._data})
+        return MappingProxyType({k: self._get_market(k) for k in self._keys()})
 
     def _read(self):
         # Publikácia vyžaduje `leg.quote is native_quote`, aj pri súbežnom prvom čítaní.
@@ -159,14 +603,40 @@ class SnapshotMarkets(Mapping):
                     object.__setattr__(self, '_view', self._build())
         return self._view
 
+    def __contains__(self, key):
+        if self._view is not None:
+            return key in self._view
+        if self.single:
+            return key in self._data
+        if self._keys_cache is not None:
+            return key in self._keys_cache
+        for i, (src, swapped) in enumerate(self._parts):
+            orig_m = src._swap_map().get(key) if swapped else key
+            if orig_m is not None and (src._has_key(orig_m) if i == 0 else src._nonempty(orig_m)):
+                return True
+        return False
+
     def __getitem__(self, key):
-        return self._read()[key]
+        return self._get_market(key)
+
+    def get(self, key, default=None):
+        v = self._view
+        if v is not None:
+            return v.get(key, default)
+        mc = self._mcache
+        if mc is not None:
+            hit = mc.get(key)
+            if hit is not None:
+                return hit
+        if key not in self:
+            return default
+        return self._get_market(key)
 
     def __iter__(self):
-        return iter(self._data if self.single else self._read())
+        return iter(self._view if self._view is not None else (self._data if self.single else self._keys()))
 
     def __len__(self):
-        return len(self._data if self.single else self._read())
+        return len(self._view if self._view is not None else (self._data if self.single else self._keys()))
 
     def values(self):
         return self._read().values()
@@ -296,10 +766,15 @@ class Resolution:
     decisions: list[dict] = field(default_factory=list)
 
 
+@lru_cache(maxsize=16384)
+def _canonical_event_id_cached(joined: str) -> str:
+    return "ev:" + hashlib.sha1(joined.encode()).hexdigest()[:16]
+
+
 def canonical_event_id(members: list[str]) -> str:
     """Stabilné ID potvrdenej skupiny: \"ev:\" + 16 znakov sha1 zoradených ID členov (WP1.7).
     Nezávisí od poradia zdrojov ani od toho, ktorá stávkovka skupinu založila."""
-    return "ev:" + hashlib.sha1("|".join(sorted(members)).encode()).hexdigest()[:16]
+    return _canonical_event_id_cached("|".join(sorted(members)))
 
 
 def _strategy(market: str) -> str:

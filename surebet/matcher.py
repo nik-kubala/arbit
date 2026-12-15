@@ -1458,7 +1458,7 @@ def _prefixes(home: str, away: str, v2: bool = False) -> frozenset:
 
 
 def _bucket(ev: Event, size: int) -> int:
-    return int(ev.start.timestamp() // size)
+    return int((ev.native_start if ev.native_start is not None else ev.start.timestamp()) // size)
 
 
 def member_orientation(ev: Event, member_id: str) -> str | None:
@@ -1498,6 +1498,46 @@ def _join(target: Event, ev: Event, rel: str) -> None:
         for outcome, quotes in outcomes.items():
             if quotes:
                 own.setdefault(market, {}).setdefault(outcome, []).extend(quotes)
+
+
+def _join_many(target: Event, items: list[tuple[Event, str]]) -> None:
+    """Rýchle zlúčenie všetkých ostatných členov skupiny naraz bez medzistavov SnapshotMarkets a SHA1."""
+    if not items:
+        return
+    orient = target.orient
+    orient_sig = getattr(target, "orient_sig", None)
+    if orient_sig is None:
+        orient_sig = {}
+        target.orient_sig = orient_sig
+    members = list(target.members)
+    all_snap = type(target.markets) is SnapshotMarkets
+    snap_adds = []
+    for ev, rel in items:
+        eid = ev.id
+        orient[eid] = rel
+        orient_sig[eid] = (ev.home, ev.away)
+        members.append(eid)
+        if all_snap and type(ev.markets) is SnapshotMarkets:
+            snap_adds.append((ev.markets, rel == "swapped"))
+        else:
+            all_snap = False
+    members.sort()
+    target.members = members
+    target.canonical_id = canonical_event_id(members)
+    if all_snap:
+        target.markets = target.markets.join_many(snap_adds)
+        return
+    target.detach_markets()
+    own = target.markets
+    for ev, rel in items:
+        markets = ev.markets
+        if rel == "swapped":
+            markets = {swapped_key(key): {swapped_outcome(key, o): qs for o, qs in out.items()}
+                       for key, out in markets.items()}
+        for market, outcomes in markets.items():
+            for outcome, quotes in outcomes.items():
+                if quotes:
+                    own.setdefault(market, {}).setdefault(outcome, []).extend(quotes)
 
 
 def merge_sources(
@@ -2332,6 +2372,7 @@ class EventIdentityProof:
     anchor_bridge: bool = False
     anchor_dt_sec: float = 0.0
     fixture_scoped: bool = False
+    _sig_key: tuple | None = None
 
 
 def _verified_orientation(a, b) -> str | None:
@@ -2757,6 +2798,53 @@ def _identity_proposals(a: Event, sa, b: Event, sb, anchor, propose) -> None:
                             evidence=witness)
 
 
+def _ev_header_sig(ev: Event) -> tuple:
+    refs = ev.refs
+    refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
+    return (ev.id, ev.sport, ev.league, ev.home, ev.away, ev.native_start, ev.start, ev.live,
+            ev.score, ev.competition_id, refs_t, ev.identity_source, ev.participant_ids,
+            ev.identity_extra_refs, ev.identity_extra_headers, ev.identity_conflict,
+            ev.esport_game, ev.squad)
+
+
+def _proof_sig_key(signatures: dict) -> tuple:
+    return tuple(
+        (mid, s.scope, s.instance, s.sides, s.competition, s.refs,
+         tuple(sorted(s.anchors)) if s.anchors else (),
+         tuple((r.kind, r.bookmaker, r.source, r.sport, r.native, r.canonical,
+                r.version, r.valid_until) for r in s.records),
+         s.participant_ids)
+        for mid, s in signatures.items()
+    )
+
+
+def _hsig_matches_list(flat: list[Event], cached: list[tuple]) -> bool:
+    if len(flat) != len(cached):
+        return False
+    for ev, s in zip(flat, cached):
+        if (ev.id != s[0] or ev.sport != s[1] or ev.league != s[2] or ev.home != s[3]
+                or ev.away != s[4] or ev.native_start != s[5] or ev.start != s[6]
+                or ev.live != s[7] or ev.score != s[8] or ev.competition_id != s[9]
+                or ev.identity_source != s[11] or ev.participant_ids != s[12]
+                or ev.identity_extra_refs != s[13] or ev.identity_extra_headers != s[14]
+                or ev.identity_conflict != s[15] or ev.esport_game != s[16] or ev.squad != s[17]):
+            return False
+        refs = ev.refs
+        sr = s[10]
+        if not refs:
+            if sr:
+                return False
+        elif not sr:
+            return False
+        elif len(refs) == 1:
+            k, v = next(iter(refs.items()))
+            if len(sr) != 1 or sr[0] != (k, v):
+                return False
+        elif tuple(sorted(refs.items())) != sr:
+            return False
+    return True
+
+
 def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrides=None, propose=None,
                      spelling: bool = True, anchor_bridge: bool = False,
                      anchor_auto_dt: float = 120.0, anchor_max_dt: float = 900.0) -> Resolution:
@@ -2768,10 +2856,65 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
       (<=120 s auto-verified s jednoznačnou orientáciou a nekonfliktnými menami; 120–900 s iba pri
       silnej obojstrannej koroborácii; >900 s nikdy auto-merge -> `identity_anchor_rescheduled`)."""
     flat = [ev for source in sources for ev in source]
+    ev_rev = getattr(evidence, "revision", None)
+    opts_key = None
+    cur_hsigs = None
+    if memo is not None and propose is None and hasattr(memo, "_vp_opts"):
+        ov_norm = tuple(sorted(_norm_overrides(overrides).items()))
+        denied_raw = getattr(evidence, "denied", None)
+        denied_key = tuple(sorted(denied_raw)) if denied_raw else ()
+        opts_key = (ev_rev, ov_norm, denied_key, spelling, anchor_bridge, anchor_auto_dt, anchor_max_dt,
+                    bool(getattr(evidence, "available", False)))
+        if memo._vp_opts == opts_key and _hsig_matches_list(flat, memo._vp_sigs):
+            by_id_fast = {ev.id: ev for ev in flat}
+            confirmed_fast = []
+            for entry in memo._vp_plan:
+                if entry[0] == 0:
+                    ev = by_id_fast[entry[1]]
+                    solo = _copy(ev, snapshot=True)
+                    _promote(solo, 0)
+                    solo.identity_proof = None
+                    solo.registry_revision = ev_rev
+                    confirmed_fast.append(solo)
+                else:
+                    _, fid, peers, sigs_d, inst_id, contexts, ab, adt, fs, psk = entry
+                    founder = by_id_fast[fid]
+                    g = _copy(founder, snapshot=True)
+                    _promote(g, 0)
+                    _join_many(g, [(by_id_fast[mid], rel) for mid, rel in peers])
+                    proof = EventIdentityProof(
+                        {m: by_id_fast[m] for m in g.members}, sigs_d, inst_id, contexts,
+                        anchor_bridge=ab, anchor_dt_sec=adt, fixture_scoped=fs, _sig_key=psk)
+                    g.identity_proof = proof
+                    g.registry_revision = ev_rev
+                    confirmed_fast.append(g)
+            memo.calls += 1
+            memo.components += memo._vp_stats[0]
+            memo.hits += memo._vp_stats[1]
+            return Resolution(confirmed_fast, decisions=list(memo._vp_decisions))
+        cur_hsigs = [_ev_header_sig(ev) for ev in flat]
+
     duplicates = {mid for mid, n in Counter(ev.id for ev in flat).items() if n > 1}
     events = sorted((ev for ev in flat if ev.id not in duplicates), key=lambda ev: ev.id)
     by_id = {ev.id: ev for ev in events}
-    sigs = {ev.id: _identity.fixture_evidence(ev, evidence) for ev in events}
+    if memo is not None and hasattr(memo, "_ev_sigs"):
+        if memo._ev_rev != ev_rev:
+            memo._ev_sigs.clear()
+            memo._ev_rev = ev_rev
+        ev_sigs_cache = memo._ev_sigs
+        hsig_by_id = {s[0]: s for s in cur_hsigs} if cur_hsigs is not None and not duplicates else None
+        sigs = {}
+        for ev in events:
+            hsig = hsig_by_id[ev.id] if hsig_by_id is not None else _ev_header_sig(ev)
+            cached = ev_sigs_cache.get(ev.id)
+            if cached is not None and cached[0] == hsig:
+                sigs[ev.id] = cached[1]
+            else:
+                fe = _identity.fixture_evidence(ev, evidence)
+                ev_sigs_cache[ev.id] = (hsig, fe)
+                sigs[ev.id] = fe
+    else:
+        sigs = {ev.id: _identity.fixture_evidence(ev, evidence) for ev in events}
     instances, anchors, discovery, blocked_instances = _verified_candidates(events, sigs, evidence)
     for ev in flat if duplicates else ():
         if ev.id not in duplicates:
@@ -2873,10 +3016,11 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
         founder, sig = proven[0]
         g = _copy(founder, snapshot=True)
         _promote(g, 0)
-        for ev, member in proven[1:]:
-            _join(g, ev, _verified_orientation(sig, member))
-        g.identity_proof = EventIdentityProof(dict((ev.id, ev) for ev, _ in proven),
-                                              {ev.id: s for ev, s in proven}, _instance_id(sig), contexts)
+        _join_many(g, [(ev, _verified_orientation(sig, member)) for ev, member in proven[1:]])
+        sigs_d = {ev.id: s for ev, s in proven}
+        g.identity_proof = EventIdentityProof({ev.id: ev for ev, _ in proven},
+                                              sigs_d, _instance_id(sig), contexts,
+                                              _sig_key=_proof_sig_key(sigs_d))
         confirmed.append(g)
         grouped.update(ev.id for ev, _ in proven)
     if anchor_bridge and anchor_cohorts:
@@ -2920,15 +3064,16 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
             founder, fsig = by_id[founder_id], sigs[founder_id]
             g = _copy(founder, snapshot=True)
             _promote(g, 0)
-            for mid in mids[1:]:
-                _join(g, by_id[mid], orients[mid])
+            _join_many(g, [(by_id[mid], orients[mid]) for mid in mids[1:]])
+            sigs_d = {m: sigs[m] for m in mids}
             g.identity_proof = EventIdentityProof(
                 {m: by_id[m] for m in mids},
-                {m: sigs[m] for m in mids},
+                sigs_d,
                 _instance_id(fsig),
                 shared_ctx,
                 anchor_bridge=True,
                 anchor_dt_sec=span_dt,
+                _sig_key=_proof_sig_key(sigs_d),
             )
             if len(existing_idxs) == 1:
                 replaced_idxs.add(next(iter(existing_idxs)))
@@ -3035,8 +3180,8 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                     continue
                 g = _copy(founder_ev, snapshot=True)
                 _promote(g, 0)
-                for m in mids[1:]:
-                    _join(g, by_id[m], orients[m])
+                _join_many(g, [(by_id[m], orients[m]) for m in mids[1:]])
+                proof_holder._sig_key = _proof_sig_key(proof_holder.signatures)
                 g.identity_proof = proof_holder
                 fx_new_groups.append((g, upgrade_idx))
                 fx_taken.update(mids)
@@ -3051,7 +3196,14 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 grouped.update(g.members)
 
     if memo is not None:
+        verified_hits_delta = sum(1 for instance, members in instances.items()
+                                  if len(members) >= 2 and instance not in blocked_instances
+                                  and not blocked.intersection(members)
+                                  and not _denied_members(members, distinct)
+                                  and any(sigs[m].contexts for m in members))
         memo.sweep_verified(instances)
+    else:
+        verified_hits_delta = 0
     seen = {tuple(d["members"]) for d in decisions}
     for members in discovery.values():
         # Kandidát viditeľný v diagnostike, nikdy ako spojenie kurzov alebo svedok.
@@ -3068,5 +3220,23 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
             confirmed.append(solo)
     for group in confirmed:
         group.registry_revision = evidence.revision
-    return Resolution(sorted(confirmed, key=lambda ev: ev.id), decisions=sorted(
-        decisions, key=lambda d: (d["members"], d["reasons"])))
+    confirmed_sorted = sorted(confirmed, key=lambda ev: ev.id)
+    decisions_sorted = sorted(decisions, key=lambda d: (d["members"], d["reasons"]))
+    if opts_key is not None and memo is not None:
+        plan = []
+        for g in confirmed_sorted:
+            p = g.identity_proof
+            if p is None:
+                plan.append((0, g.id))
+            else:
+                # Founder bol prvý člen pridaný v resolve_verified (`next(iter(g.orient))`).
+                fid = next(iter(g.orient))
+                peers = tuple((mid, rel) for mid, rel in g.orient.items() if mid != fid)
+                plan.append((1, fid, peers, p.signatures, p.instance, p.contexts,
+                             p.anchor_bridge, p.anchor_dt_sec, p.fixture_scoped, p._sig_key))
+        memo._vp_opts = opts_key
+        memo._vp_sigs = cur_hsigs
+        memo._vp_plan = plan
+        memo._vp_decisions = list(decisions_sorted)
+        memo._vp_stats = (len(instances), verified_hits_delta)
+    return Resolution(confirmed_sorted, decisions=decisions_sorted)

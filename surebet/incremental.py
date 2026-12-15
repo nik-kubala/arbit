@@ -28,10 +28,11 @@ import logging
 import math
 import time
 from collections import Counter
+from functools import lru_cache
 from types import BuiltinMethodType
 
 from . import arbitrage
-from .models import Event, Leg, SnapshotMarkets, Surebet
+from .models import Event, Leg, SnapshotMarkets, Surebet, _swapped_key, _swapped_outcome
 
 log = logging.getLogger(__name__)
 
@@ -105,26 +106,60 @@ def _snapshot_key(snap: SnapshotMarkets, registry, now: float, max_age_sec) -> t
             tuple(now - u <= max_age_sec for u in snap.updates) if max_age_sec else ())
 
 
-def _native_signatures(mk, now, max_age_sec):
-    """Prepočet po zmene člena bez materializácie celej skupiny. Poradie ako v SnapshotMarkets._build."""
-    if any(swapped or not src.single for src, swapped in mk._parts):
-        return None
-    sources = [src for src, _ in mk._parts]
-    result = dict.fromkeys(m for src in sources for m in src._data)
-    for m in result:
-        outs = {}
-        for src in sources:
-            rows = src._data.get(m)
-            if rows is None:
+def _src_sig_state(src: SnapshotMarkets, now: float, max_age_sec) -> tuple[bool, bool, bool]:
+    dl = src.deadlines[0]
+    dl_ok = dl is None or now <= dl
+    all_exp = all(now <= e for e in src.expiries)
+    if not max_age_sec:
+        all_upd = True
+    else:
+        all_upd = True
+        for u in src.updates:
+            if not (isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) and now - u <= max_age_sec):
+                all_upd = False
+                break
+    return dl_ok, all_exp, all_upd
+
+
+def _native_signatures(mk: SnapshotMarkets, now, max_age_sec, only_markets=None, base_sig: dict | None = None):
+    """Prepočet bez materializácie _SnapshotQuote (aj pri studenom štarte, prehodených stranách a len nad dirty trhy)."""
+    parts = mk._flat_parts()
+    ordered = only_markets if only_markets is not None else (tuple(parts[0][0]._data) if mk.single else mk._keys())
+    result: dict = dict(base_sig) if (only_markets is not None and base_sig is not None) else {}
+    # Predpočet stavov častí raz pre všetky trhy
+    part_info = []
+    for src, swapped in parts:
+        data = src._data
+        dl = src.deadlines[0]
+        slot_updates = src._slot_updates
+        slot_expiries = src._slot_expiries
+        meta = src._meta
+        swap_map = src._swap_map() if swapped else None
+        part_info.append((data, dl, slot_updates, slot_expiries, meta, swapped, swap_map))
+    for m in ordered:
+        outs: dict[str, list] = {}
+        for data, dl, slot_updates, slot_expiries, meta, swapped, swap_map in part_info:
+            orig_m = swap_map.get(m) if swapped else m
+            if orig_m is None:
                 continue
+            rows = data.get(orig_m)
             if not rows:
-                return None
-            deadline = src.deadlines[0]
-            for role, book, price, _, slot, _, _, token in rows:
-                at, end = src._slot_updates[slot], src._slot_expiries[slot]
-                expires = end if deadline is None or end <= deadline else deadline
+                continue
+            compact = meta is not None and len(rows[0]) == 5
+            default_book = meta[0] if compact else ""
+            default_token = meta[4] if compact else None
+            for row in rows:
+                if compact:
+                    role, price, slot, _, _ = row
+                    book = default_book
+                    token = default_token
+                else:
+                    role, book, price, _, slot, _, _, token = row
+                out_role = _swapped_outcome(orig_m, role) if swapped else role
+                at, end = slot_updates[slot], slot_expiries[slot]
+                expires = end if dl is None or end <= dl else dl
                 bits = _price_bits(price, expires, at, now, max_age_sec)
-                outs.setdefault(role, []).extend((book, price if bits else None, bits, token))
+                outs.setdefault(out_role, []).extend((book, price if bits else None, bits, token))
         row = [m, len(outs)]
         for role, values in outs.items():
             row.extend((role, len(values) // 4))
@@ -138,29 +173,45 @@ def signature(ev: Event, now: float, max_age_sec: float | None) -> dict[str, tup
     return {m: market_signature(m, outs, now, max_age_sec) for m, outs in ev.markets.items()}
 
 
-def _plan(ev: Event) -> list[tuple[str, tuple[str, ...]]]:
+@lru_cache(maxsize=8192)
+def _plan_cached(sport: str, keys: tuple[str, ...]) -> tuple[tuple[str, tuple[str, ...], object], ...]:
+    mk_set = frozenset(keys)
+    units: list = []
+    if sport == "icehockey" and "h2h" in mk_set and "dc" in mk_set:
+        units.append(("crossot", ("h2h", "dc"), None))
+    if sport == "soccer" and "dnb" in mk_set and "dc" in mk_set:
+        units.append(("dnb", ("dnb", "dc"), None))
+    line_groups: dict = {}
+    axes: dict = {}
+    for m in keys:
+        units.append(("market", (m,), None))
+        ldim = arbitrage._line_dim(m)
+        if ldim is not None:
+            line_groups.setdefault(ldim, []).append(m)
+        adim = arbitrage.axis_dim(sport, m)
+        if adim is not None:
+            axes.setdefault(adim, []).append(m)
+    for lkeys in line_groups.values():
+        if len(lkeys) >= 2:
+            units.append(("lines", tuple(lkeys), None))
+    for adim, ms in axes.items():
+        units.append(("axis", tuple(ms), adim))
+    return tuple(units)
+
+
+def _plan(ev: Event) -> tuple[tuple[str, tuple[str, ...], object], ...]:
     """Časti hľadania v poradí `_event_surebets`; závisí len od kľúčov trhov a športu, nie od cien."""
     mk = ev.markets
-    units: list = []
-    if "h2h" in mk and "dc" in mk:
-        units.append(("crossot", ("h2h", "dc")))
-    if ev.sport == "soccer" and "dnb" in mk and "dc" in mk:
-        units.append(("dnb", ("dnb", "dc")))
-    units += [("market", (m,)) for m in mk]
-    units += [("lines", tuple(keys)) for keys in arbitrage._line_groups(ev).values() if len(keys) >= 2]
-    axes: dict = {}
-    for m in mk:
-        dim = arbitrage.axis_dim(ev.sport, m)
-        if dim is not None:
-            axes.setdefault(dim, []).append(m)
-    units += [("axis", tuple(ms)) for ms in axes.values()]
-    return units
+    keys = (tuple(mk._data) if mk.single else mk._keys()) if type(mk) is SnapshotMarkets else tuple(mk)
+    return _plan_cached(ev.sport, keys)
 
 
 def _run(ev: Event, kind: str, markets: tuple, filt, args: tuple) -> list[Surebet]:
     """Jedna časť `_event_surebets` (bez počítadiel)."""
     if kind == "market":
-        sb = arbitrage._market_surebet(ev, markets[0], ev.markets[markets[0]], filt, *args)
+        m0 = markets[0]
+        raw = None if type(ev.markets) is SnapshotMarkets else ev.markets[m0]
+        sb = arbitrage._market_surebet(ev, m0, raw, filt, *args)
         return [sb] if sb else []
     if kind == "crossot":
         return arbitrage._cross_ot(ev, filt, *args)
@@ -209,6 +260,10 @@ class ArbMemo:
     def __init__(self, check_every: int = 0, max_entries: int = 4_000_000):
         self.memo: dict = {}
         self.sigs: dict = {}               # (ev.id, *členovia) -> [generácia, signatúry, kľúč snímky]
+        self._unit_val: dict = {}
+        self._unit_gen: dict = {}
+        self._event_units: dict = {}
+        self._part_sigs: dict = {}
         self.size = 0                      # uložené hodnoty vo všetkých kľúčoch (strop pamäte spolu s len(sigs))
         self.fam: tuple | None = None      # BOOK_FAMILY, s ktorým pamäť vznikla
         self.gen = 0
@@ -258,14 +313,53 @@ class ArbMemo:
                 hits += len(oldsig)
                 out.append(oldsig)
                 continue
-            sig = _native_signatures(mk, now, max_age_sec) if snap and old is not None else None
-            if sig is not None:
-                for m, row in sig.items():
-                    if oldsig.get(m) == row:
-                        hits += 1
-                        sig[m] = oldsig[m]
-                    else:
-                        misses += 1
+            if snap:
+                cur_parts = tuple((src._data, src._meta, sw, *_src_sig_state(src, now, max_age_sec))
+                                  for src, sw in mk._flat_parts())
+                dirty: set[str] | None = None
+                old_parts = (old[3] if (old is not None and len(old) >= 4
+                             and old[2] is not None and bool(old[2][2]) == bool(max_age_sec)) else None)
+                if old_parts is not None and len(old_parts) == len(cur_parts):
+                    dirty = set()
+                    for (odata, ometa, osw, odl, oexp, oupd), (cdata, cmeta, csw, cdl, cexp, cupd) in zip(old_parts, cur_parts):
+                        if not (osw == csw and odl and cdl and oexp and cexp and oupd and cupd and cmeta == ometa):
+                            dirty = None
+                            break
+                        if cdata is odata:
+                            continue
+                        if len(odata) != len(cdata):
+                            dirty = None
+                            break
+                        for om, crows in cdata.items():
+                            orows = odata.get(om)
+                            if orows is None:
+                                dirty = None
+                                break
+                            if orows != crows:
+                                dirty.add(_swapped_key(om) if csw else om)
+                        if dirty is None:
+                            break
+                if dirty is not None and not dirty:
+                    sig = oldsig
+                    hits += len(oldsig)
+                elif dirty is not None:
+                    sig = _native_signatures(mk, now, max_age_sec, only_markets=dirty, base_sig=oldsig)
+                    hits += len(oldsig) - len(dirty)
+                    for m in dirty:
+                        if oldsig.get(m) == sig[m]:
+                            hits += 1
+                            sig[m] = oldsig[m]
+                        else:
+                            misses += 1
+                else:
+                    sig = _native_signatures(mk, now, max_age_sec)
+                    for m, row in sig.items():
+                        if oldsig.get(m) == row:
+                            hits += 1
+                            sig[m] = oldsig[m]
+                        else:
+                            misses += 1
+                cache[ekey] = [gen, sig, key, cur_parts]
             else:
                 sig = {}
                 for m, outs in mk.items():
@@ -276,7 +370,7 @@ class ArbMemo:
                     else:
                         misses += 1
                         sig[m] = market_signature(m, outs, now, max_age_sec)
-            cache[ekey] = [gen, sig, key]
+                cache[ekey] = [gen, sig, key]
             out.append(sig)
         self.sig_hits += hits
         self.sig_misses += misses
@@ -284,7 +378,7 @@ class ArbMemo:
 
     def _entry(self, key) -> list | None:
         """Záznam kľúča [generácia, hodnoty] (založí ho); None = kľúč sa nedá hashovať (vtedy bez pamäte).
-        Prvé použitie v generácii obnoví aj časti zápasu (hodnoty["units"]), ktoré sa pri zásahu celého
+        Prvé použitie v generácii obnoví aj časti zápasu (self._event_units), ktoré sa pri zásahu celého
         zápasu nečítajú – inak by ich sweep zahodil a prvá zmena zápasu by prepočítala všetko."""
         try:
             entry = self.memo.get(key)
@@ -296,8 +390,11 @@ class ArbMemo:
             entry = self.memo[key] = [gen, {}]
         elif entry[0] != gen:
             entry[0] = gen
-            for kid in entry[1].get("units", ()):
-                kid[0] = gen
+            u_gen = self._unit_gen
+            u_val = self._unit_val
+            for uk in self._event_units.get(key, ()):
+                if uk in u_val:
+                    u_gen[uk] = gen
         return entry
 
     def _slot(self, key) -> dict | None:
@@ -319,6 +416,10 @@ class ArbMemo:
         self.revision += 1
         self.memo.clear()
         self.sigs.clear()
+        self._unit_val.clear()
+        self._unit_gen.clear()
+        self._event_units.clear()
+        self._part_sigs.clear()
         self.size = 0
 
     def _overflow(self) -> None:
@@ -365,6 +466,9 @@ class ArbMemo:
                tuple((arbitrage.BOOK_FAMILY if family is arbitrage.book_family else family.__self__).items()))
         if fam != self.fam:                  # iné rodiny = iné zakázané dvojice; signatúry od rodín nezávisia
             self.memo.clear()
+            self._unit_val.clear()
+            self._unit_gen.clear()
+            self._event_units.clear()
             self.size = 0
             self.fam = fam
         if sigs is None:
@@ -379,15 +483,31 @@ class ArbMemo:
             if sig is None:
                 continue
             proof = ev.identity_proof
-            identity_key = None if proof is None else (
-                proof.instance, tuple(proof.signatures.items()), tuple(ev.orient.items()),
-                tuple((mid, n.score, n.league) for mid, n in proof.native.items()))
+            if proof is None:
+                identity_key = None
+            else:
+                sk = getattr(proof, "_sig_key", None)
+                if sk is None:
+                    sk = tuple(
+                        (mid, s.scope, s.instance, s.sides, s.competition, s.refs,
+                         tuple(sorted(s.anchors)) if s.anchors else (),
+                         tuple((r.kind, r.bookmaker, r.source, r.sport, r.native, r.canonical,
+                                r.version, r.valid_until) for r in s.records),
+                         s.participant_ids)
+                        for mid, s in proof.signatures.items()
+                    )
+                    object.__setattr__(proof, "_sig_key", sk) if hasattr(proof, "_sig_key") else None
+                identity_key = (
+                    proof.instance, sk, tuple(ev.orient.items()),
+                    tuple((mid, n.score, n.league) for mid, n in proof.native.items()))
             # Číselné jednotky nižšie sú bez identity, ale výsledok zápasu ňou nesmie prežiť.
-            slot = self._slot(("event", ev.sport, identity_key, ev.registry_revision, *sig.values()))
+            ekey = ("event", ev.sport, identity_key, ev.registry_revision, tuple(sig.values()))
+            slot = self._slot(ekey)
             rows = slot.get(pk) if slot is not None else None
             if rows is not None:
                 self.hits += 1
-                found.extend(_build(ev, r) for r in rows)
+                if rows:
+                    found.extend(_build(ev, r) for r in rows)
                 continue
             kids: list = []
             res, rows = self._event(ev, sig, fpk, pk, args, max_age_sec, books, exclude, now, kids)
@@ -397,7 +517,9 @@ class ArbMemo:
             else:
                 self.misses += 1
                 self._store(slot, pk, rows)
-                slot.setdefault("units", []).extend(kids)
+                if kids:
+                    prev_kids = self._event_units.get(ekey)
+                    self._event_units[ekey] = tuple(kids) if prev_kids is None else prev_kids + tuple(kids)
         found.sort(key=lambda s: s.profit_pct, reverse=True)
         self.find_calls += 1
         check = (phase, bool(exclude))
@@ -414,50 +536,72 @@ class ArbMemo:
     def _event(self, ev: Event, sig: dict, fpk: tuple, pk: tuple, args: tuple, max_age_sec, books, exclude,
                now: float, kids: list) -> tuple[list[Surebet], tuple | None]:
         """Zmenený zápas: časti z pamäte, zvyšok výpočtom. Vráti (surebety, riadky celého zápasu alebo None);
-        do `kids` pridá záznamy použitých častí."""
+        do `kids` pridá kľúče použitých častí."""
         fresh = arbitrage._fresh_view(ev, max_age_sec, now, books, exclude)
-        fentry = self._entry(("flip", sig.get("h2h_regtime"), sig.get("h2h")))
-        fslot = None if fentry is None else fentry[1]
-        if fentry is not None:
-            kids.append(fentry)
-        bad = fslot.get(fpk) if fslot is not None else None
-        if bad is None:
+        gen = self.gen
+        u_val, u_gen = self._unit_val, self._unit_gen
+        fuk = (fpk, sig.get("h2h_regtime"), sig.get("h2h"))
+        bad = u_val.get(fuk)
+        if bad is not None:
+            u_gen[fuk] = gen
+            kids.append(fuk)
+        else:
             bad = frozenset(arbitrage.flipped_books(ev, fresh))
-            if fslot is not None:
-                self._store(fslot, fpk, bad)
+            self._reserve()
+            u_val[fuk] = bad
+            u_gen[fuk] = gen
+            self.size += 1
+            kids.append(fuk)
+        bad_key = tuple(sorted(bad)) if bad else ()
         filt = arbitrage._filt_view(fresh, bad)
         found: list[Surebet] = []
         rows: list | None = []
         axes = []                          # (os, surebety, riadky) – poradie osí závisí od cien
-        for kind, markets in _plan(ev):
-            entry = self._entry((kind, ev.sport, bad, *[sig[m] for m in markets]))
-            slot = None if entry is None else entry[1]
-            if entry is not None:
-                kids.append(entry)
-            part = slot.get(pk) if slot is not None else None
+        sport = ev.sport
+        for kind, markets, adim in _plan(ev):
+            n_m = len(markets)
+            if n_m == 1:
+                uk = (pk, kind, sport, bad_key, sig[markets[0]])
+            elif n_m == 2:
+                uk = (pk, kind, sport, bad_key, sig[markets[0]], sig[markets[1]])
+            else:
+                uk = (pk, kind, sport, bad_key, *(sig[m] for m in markets))
+            try:
+                part = u_val.get(uk)
+            except TypeError:
+                part = None
+                uk = None
             if part is not None:
+                u_gen[uk] = gen
+                kids.append(uk)
                 self.unit_hits += 1
-                sbs = [_build(ev, r) for r in part]
+                sbs = [_build(ev, r) for r in part] if part else []
             else:
                 self.unit_misses += 1
                 sbs = _run(ev, kind, markets, filt, args)
-                part = self._positions(ev, sbs)
-                if part is not None and slot is not None:
-                    self._store(slot, pk, part)
+                part = self._positions(ev, sbs) if sbs else ()
+                if part is not None and uk is not None:
+                    self._reserve()
+                    u_val[uk] = part
+                    u_gen[uk] = gen
+                    self.size += 1
+                    kids.append(uk)
             if part is None:
                 rows = None
             if kind == "axis":
-                axes.append((arbitrage.axis_dim(ev.sport, markets[0]), sbs, part))
+                axes.append((adim, sbs, part))
             else:
-                found.extend(sbs)
-                if rows is not None:
+                if sbs:
+                    found.extend(sbs)
+                if rows is not None and part:
                     rows.extend(part)
         if sum(1 for _, sbs, _ in axes if sbs) > 1:
             order = {dim: i for i, dim in enumerate(arbitrage._axis_groups(ev))}
             axes.sort(key=lambda a: order.get(a[0], -1) if a[1] else -1)
         for _, sbs, part in axes:
-            found.extend(sbs)
-            if rows is not None:
+            if sbs:
+                found.extend(sbs)
+            if rows is not None and part:
                 rows.extend(part)
         return found, (None if rows is None else tuple(rows))
 
@@ -520,5 +664,11 @@ class ArbMemo:
         gen = self.gen
         self.memo = {k: e for k, e in self.memo.items() if e[0] == gen}
         self.sigs = {k: e for k, e in self.sigs.items() if e[0] == gen}
-        self.size = sum(len(e[1]) for e in self.memo.values())
+        self._event_units = {k: uks for k, uks in self._event_units.items() if k in self.memo}
+        u_gen = {uk: g for uk, g in self._unit_gen.items() if g == gen}
+        u_val = self._unit_val
+        self._unit_gen = u_gen
+        self._unit_val = {uk: u_val[uk] for uk in u_gen}
+        self._part_sigs.clear()
+        self.size = sum(len(e[1]) for e in self.memo.values()) + len(self._unit_val)
         self.gen = gen + 1

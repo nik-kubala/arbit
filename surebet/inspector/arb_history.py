@@ -42,6 +42,15 @@ class _DiskGuardRetry(RuntimeError):
 
 _EMPTY_META = {"profile": {"name": None, "version": None, "digest": None}, "config_revision": None,
                "input": {"seq": None, "digest": None, "at": None}}
+_NOTIFIER_LABEL = None
+
+
+def _market_leg_label(market: str, outcome: str, sport: str, home: str, away: str):
+    global _NOTIFIER_LABEL
+    if _NOTIFIER_LABEL is None:
+        from ..notifier import _label
+        _NOTIFIER_LABEL = _label
+    return _NOTIFIER_LABEL(market, outcome, sport, home, away)
 
 
 def _decode(data) -> dict:
@@ -470,9 +479,8 @@ def _list_summary(rec: dict) -> dict:
         sn = leg.get("selection_name")
         if not mn and not sn:
             try:
-                from ..notifier import _label
-                sn = _label(market, leg.get("outcome") or "", str(ev.get("sport") or ""),
-                            str(ev.get("home") or ""), str(ev.get("away") or ""))
+                sn = _market_leg_label(market, leg.get("outcome") or "", str(ev.get("sport") or ""),
+                                       str(ev.get("home") or ""), str(ev.get("away") or ""))
             except Exception:
                 sn = None
         bet_label = " › ".join(x for x in (mn, sn) if x) or leg.get("outcome")
@@ -1248,7 +1256,6 @@ class ArbHistory:
             meta = meta or _EMPTY_META
             profile = meta.get("profile") or {}
             inp = meta.get("input") or {}
-            rating = rec.get("match_confidence") or {}
             state = rec.get("state") or "active"
             since = rec.get("active_since") or rec.get("first_seen") or self._clock()
             last = rec.get("last_seen") or since
@@ -1256,10 +1263,7 @@ class ArbHistory:
                 last = max(last, rec.get("invalid_at") or 0.0)   # invalidation nesmie mať starší čas než koniec
             profit = _profit(rec)
             best_cand = rec.get("best_profit") if rec.get("best_profit") is not None else profit
-            blob = zlib.compress(json.dumps(
-                {**rec, "score": rating.get("score"), "meta": meta}, ensure_ascii=False,
-                separators=(",", ":"), default=str).encode(), LEVEL)
-            items.append((lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand, blob))
+            items.append((lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand))
         applied = 0
         try:
             with self._transaction():
@@ -1270,7 +1274,7 @@ class ArbHistory:
                     self._con.execute("INSERT INTO history_replays (batch_id, applied_at) VALUES (?, ?)",
                                       (batch_id, self._clock()))
                 data = []
-                for lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand, blob in items:
+                for lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand in items:
                     target = self._resolve_episode(lane, run, rec["key"], since, last)
                     if target is not None and target[4] != "active":
                         continue      # uzavretý cieľ je nemenný: žiadne neskoršie ceny ani posteriorné potvrdenie

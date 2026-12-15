@@ -61,6 +61,32 @@ PROMOTE_MIN_INPUTS = 20
 PROMOTE_MIN_COVERAGE = 0.5
 STORE_KEY = {"A": "production", "B": "shadow"}
 _MISSING = object()
+_SEM_CACHE: dict = {}
+
+
+def _sem_dict(sem):
+    if sem is None:
+        return None
+    cached = _SEM_CACHE.get(sem)
+    if cached is None:
+        cached = asdict(sem)
+        _SEM_CACHE[sem] = cached
+    return dict(cached)
+
+
+def _clone_value(v):
+    tv = type(v)
+    if tv is dict:
+        return {k: _clone_value(val) for k, val in v.items()}
+    if tv is list:
+        return [_clone_value(item) for item in v]
+    if tv in (str, int, float, bool, bytes, tuple) or v is None:
+        return v
+    return copy.deepcopy(v)
+
+
+def _clone_opp(opp: dict) -> dict:
+    return {k: _clone_value(v) for k, v in opp.items()}
 
 
 def _prematch_event_url(book: str, fx: Fixture) -> str | None:
@@ -250,12 +276,13 @@ class Check:
     same_registry: bool
     family: dict
     _stamps: dict = field(default_factory=dict)
+    _witness_rows: dict | None = field(default=None, init=False, repr=False)
 
     def stamps(self, live: bool) -> dict:
         if live not in self._stamps:
-            rows = confidence.witness_snapshot(self.snapshot, self.family)
-            for phase in (False, True):
-                self._stamps[phase] = confidence.stamp_index(confidence.stamp(rows[phase]))
+            if self._witness_rows is None:
+                self._witness_rows = confidence.witness_snapshot(self.snapshot, self.family)
+            self._stamps[live] = confidence.stamp_index(confidence.stamp(self._witness_rows[live]))
         return self._stamps[live]
 
 
@@ -371,9 +398,10 @@ class Lane:
         current, changes = set(), []
         self._active = {}
         phases = {live for _, live, _, diagnostic in comp.found if diagnostic is not None}
-        self._diagnostic_stamps = {live: check.stamps(live) for live in phases} if check.same_registry else {}
-        computed = {live: inp.observed_index(live) for live in comp.observed if live in self._diagnostic_stamps}
+        full_stamps = {live: check.stamps(live) for live in phases} if check.same_registry else {}
+        computed = {live: inp.observed_index(live) for live in comp.observed if live in full_stamps}
         checked = {}
+        diag_members: dict[bool, set[str]] = {}
         for sb, live, max_age, diagnostic in comp.found:
             sig = sb_sig(sb)
             members = list(sb.event.members)
@@ -388,8 +416,8 @@ class Lane:
             else:
                 rating, native = diagnostic
                 diag = counts["diagnostic"]["live" if live else "prematch"]
-                if live not in self._diagnostic_stamps or not confidence.same_members(
-                        computed[live], self._diagnostic_stamps[live], sb.event.members):
+                if live not in full_stamps or not confidence.same_members(
+                        computed[live], full_stamps[live], sb.event.members):
                     diag["stamp_changed"] += 1          # hlavičky členov sa zmenili počas výpočtu
                     comp.sigs.setdefault(sig, {"stage": "stamp_changed", "verified": False,
                                                "score": rating["score"], "members": members})
@@ -404,6 +432,7 @@ class Lane:
                                           rating=rating, changes=changes)
                     continue
                 diag["opportunities"] += 1
+                diag_members.setdefault(live, set()).update(sb.event.members)
             comp.sigs[sig] = {"stage": "accepted", "verified": diagnostic is None, "score": rating["score"],
                               "members": members}
             counts["live" if live else "prematch"] += 1
@@ -449,6 +478,10 @@ class Lane:
                     fields["identity_verified"] = False
                 opp.update(fields)
                 changes.append(opp)
+        self._diagnostic_stamps = {
+            live: {m: st[m] for m in mems if m in st}
+            for live, st in full_stamps.items() if (mems := diag_members.get(live))
+        }
         self._prune(now)
         self._diagnostic_revision = check.evidence.revision
         self._diagnostic_family = family
@@ -490,7 +523,7 @@ class Lane:
             _cmp = getattr(self.search, "compare", None)
             _run_id = _cmp.run["id"] if (_cmp is not None and getattr(_cmp, "run", None)) else "-"
             self._pending_triggers = [
-                (copy.deepcopy(self.opps[key]), ci, now, self.opps[key], _opp_fingerprint(self.opps[key]), _run_id)
+                (_clone_opp(self.opps[key]), ci, now, self.opps[key], _opp_fingerprint(self.opps[key]), _run_id)
                 for key in current
                 if (ci := self._active.get(key)) is not None
                 and self.opps.get(key) is not None and not self.opps[key].get("live")]
@@ -1605,7 +1638,7 @@ class ArbSearch:
                     {"lane": key, "profile": None, "config_revision": None, "input": {"seq": None, "digest": None}}
                 if meta["profile"] is None:
                     meta["profile"] = {"name": None, "version": None, "digest": None}
-                rows.append((key, run, copy.deepcopy(opp), meta))
+                rows.append((key, run, _clone_opp(opp), meta))
             self._archive_write(rows)
 
     def set_profile(self, lane: str, name: str, params: dict | None, preset: str | None = None) -> dict:
@@ -2239,7 +2272,7 @@ class ArbSearch:
                          "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
-                         "semantics": asdict(m.semantics) if m is not None and m.semantics else None})
+                         "semantics": _sem_dict(m.semantics) if m is not None and m.semantics else None})
         ev = sb.event
         sems = [l["semantics"] for l in legs if l["semantics"]]
         anom = consistency.evaluate_price_anomalies(sb, now=now)
@@ -2284,7 +2317,8 @@ class ArbSearch:
                 "anomalies": anom.to_dict(),
                 "profit": round(sb.profit_pct, 3), "best_profit": round(sb.profit_pct, 3), "stake": sb.total_stake,
                 "event": {"id": ev.id, "sport": ev.sport, "league": ev.league, "home": ev.home, "away": ev.away,
-                          "start": ev.start.timestamp(), "live": ev.live, "score": ev.score, "clock": ev.clock},
+                          "start": ev.native_start if ev.native_start is not None else ev.start.timestamp(),
+                          "live": ev.live, "score": ev.score, "clock": ev.clock},
                 "legs": legs, "max_age": max_age, "first_seen": now, "active_since": now, "last_seen": now,
                 "state": "active", "reason": None, "invalid_at": None, "changes": 0,
                 # rovnaký kľúč scannera = rovnaký význam podľa semantics.engine_market; nohy krížových trhov

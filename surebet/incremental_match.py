@@ -116,6 +116,14 @@ class MatchMemo:
         self.pairs = 0                       # vyhodnotené kandidátske páry (vetá) – miera práce na grafe
         self._verified = {}
         self._verified_touched = set()
+        self._sig_ids: dict = {}
+        self._ev_rev = None
+        self._ev_sigs: dict = {}
+        self._vp_opts = None
+        self._vp_sigs: list = []
+        self._vp_plan: list = []
+        self._vp_decisions: list = []
+        self._vp_stats: tuple[int, int] = (0, 0)
         self._reset()
 
     def _reset(self) -> None:
@@ -126,9 +134,18 @@ class MatchMemo:
         self.comps: dict[int, tuple] = {}            # číslo -> (členovia, poradie, zdroje, výsledok)
         self.next_comp = 0
         self.edges = 0
+
+    def _sig_token(self, sig) -> int:
+        tok = self._sig_ids.get(sig)
+        if tok is None:
+            tok = len(self._sig_ids) + 1
+            self._sig_ids[sig] = tok
+        return tok
+
     def verified_contexts(self, instance, items, evaluate) -> tuple:
         """Dôkazy a skóre zneplatňujú iba príslušnú inštanciu, ceny nie."""
-        key = tuple((ev.id, sig, ev.score, ev.league) for ev, sig in items)
+        sig_tok = self._sig_token
+        key = tuple((ev.id, sig_tok(sig), ev.score, ev.league) for ev, sig in items)
         old = self._verified.get(instance)
         self._verified_touched.add(instance)
         if old is not None and old[0] == key:

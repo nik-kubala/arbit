@@ -19,7 +19,11 @@ from . import providers
 from .ingestion import registry
 from .ingestion.semantics import SPORTS
 from .markets import combo_outcomes, is_half, leg_key, parse, role_interval, side_free
-from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, Surebet
+from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, SnapshotMarkets, Surebet, _SnapRef
+
+
+def _resolve_quote(ev: Event, market: str, outcome: str, q):
+    return ev.markets[market][outcome][q.idx] if type(q) is _SnapRef else q
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
 TWO_WAY_TOTALS = ("over", "under")
@@ -621,8 +625,11 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     profit, stakes = calc_stakes([qa.price, qb.price], total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
-    legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated, qa.slip, qa.where, quote=qa),
-            Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated, qb.slip, qb.where, quote=qb)]
+    legs = []
+    for o_name, q in ((a_name, qa), (b_name, qb)):
+        idx_s = stakes[0] if o_name is a_name else stakes[1]
+        qr = _resolve_quote(ev, leg_market(market, o_name), o_name, q)
+        legs.append(Leg(o_name, qr.bookmaker, qr.price, idx_s, qr.link, qr.updated, qr.slip, qr.where, quote=qr))
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
@@ -654,8 +661,12 @@ def flipped_books(ev: Event, quotes_of=None) -> set[str]:
     (12. 11. 2026: hokej ženy Japonsko – Rakúsko, Tipsport domáci 3.89 vs Fortuna hostia 4.2 = falošný surebet 36 %).
     Skutočný trh sa v tom, kto je jasný favorit, nelíši; pri nerozhodnom pomere (1 : 1) sa vyradia obe strany.
     `quotes_of` = kurzy po filtroch hľadania (čerstvosť, stávkovky); hlasovať smie len to, čo by hľadanie použilo."""
+    mk = ev.markets
     for market in _MAIN_MARKETS:
-        out = (quotes_of(market) if quotes_of else ev.markets.get(market)) or {}
+        if quotes_of is not None:
+            out = (quotes_of(market) if market in mk else None) or {}
+        else:
+            out = mk.get(market) or {}
         side: dict[str, int] = {}
         for book in {q.bookmaker for q in out.get("home", [])} & {q.bookmaker for q in out.get("away", [])}:
             h = max((q.price for q in out["home"] if q.bookmaker == book and valid_price(q.price)), default=0)
@@ -710,10 +721,13 @@ def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, 
     # hranice a stropy raz na kľúč (predtým O(K²·B) prepočtov v dvojitej slučke)
     lo = {k: full_win(k, up)[0] for k in keys}
     hi = {k: full_win(k, down)[1] for k in keys}
-    top_up = {k: max((q.price for q in ev.markets[k].get(up, ()) if valid_price(q.price)), default=0)
-              for k in keys}
-    top_down = {k: max((q.price for q in ev.markets[k].get(down, ()) if valid_price(q.price)), default=0)
-                for k in keys}
+    if type(ev.markets) is SnapshotMarkets:
+        top_up, top_down = ev.markets._raw_line_tops(keys, up, down)
+    else:
+        top_up = {k: max((q.price for q in ev.markets[k].get(up, ()) if valid_price(q.price)), default=0)
+                  for k in keys}
+        top_down = {k: max((q.price for q in ev.markets[k].get(down, ()) if valid_price(q.price)), default=0)
+                    for k in keys}
     # Široký rebrík spracuj priebežne ako pôvodné hľadanie; nezadržuj O(K²) dvojíc.
     stream = len(keys) > 128
     cands = []
@@ -777,6 +791,8 @@ def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to,
 def _axis_groups(ev: Event, markets=None) -> dict:
     """Nohy osí: dim -> [(trh, výsledok, interval, najlepšia cena)] v poradí ev.markets (alebo `markets`);
     os bez nohy s platnou cenou chýba, preto poradie osí závisí od cien."""
+    if type(ev.markets) is SnapshotMarkets:
+        return ev.markets._raw_axis_groups(ev.sport, axis_dim, leg_interval, markets)
     groups: dict = {}
     for market in (ev.markets if markets is None else markets):
         dim = axis_dim(ev.sport, market)
@@ -808,8 +824,14 @@ def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, r
         return None
     markets = {m for _, _, _, (m, _, _) in chain}
     fams = {parse(m).family for m in markets}
-    if len(markets) == 1 and required_outcomes(next(iter(markets)), ev.markets[next(iter(markets))]):
-        return None                          # celý trh počíta hlavná slučka
+    if len(markets) == 1:
+        m0 = next(iter(markets))
+        if type(ev.markets) is SnapshotMarkets:
+            outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
+        else:
+            outs0 = ev.markets[m0]
+        if required_outcomes(m0, outs0):
+            return None                      # celý trh počíta hlavná slučka
     if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
         return None                          # dve čiary jedného trhu počíta _line_pairs
     prices = [p for _, p, _, _ in chain]
@@ -818,8 +840,10 @@ def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, r
     profit, stakes = calc_stakes(prices, total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
-    legs = [Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q)
-            for (_, _, _, (m, o, q)), s in zip(chain, stakes)]
+    legs = []
+    for (_, _, _, (m, o, q)), s in zip(chain, stakes):
+        qr = _resolve_quote(ev, m, o, q)
+        legs.append(Leg(o, qr.bookmaker, qr.price, s, qr.link, qr.updated, qr.slip, qr.where, quote=qr))
     market = "~".join(f"{m}={o}" for _, _, _, (m, o, _) in chain)
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
@@ -908,6 +932,17 @@ def _nobump(key: str, n: int = 1) -> None:
 def _fresh_view(ev: Event, max_age_sec, now: float, books, exclude, stats: Counter | None = None):
     """Kurzy trhu po rovnakých filtroch, aké používa hľadanie (čerstvosť, stávkovky) – lenivo, raz na trh."""
     cache: dict[str, dict] = {}
+    if stats is None and type(ev.markets) is SnapshotMarkets:
+        mk = ev.markets
+        books_t = tuple(books) if books else None
+        excl_t = tuple(exclude) if exclude else None
+
+        def fresh(m):
+            res = cache.get(m)
+            if res is None:
+                res = cache[m] = mk._raw_fresh(m, max_age_sec, now, books_t, excl_t, _book_ok)
+            return res
+        return fresh
 
     def fresh(m):
         if m not in cache:
@@ -954,7 +989,7 @@ def _cross_dnb(ev: Event, filt, total_stake, min_profit, max_profit, round_to, f
     return found
 
 
-def _market_surebet(ev: Event, market: str, raw: dict, filt, total_stake, min_profit, max_profit, round_to, family,
+def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake, min_profit, max_profit, round_to, family,
                     bump=_nobump) -> Surebet | None:
     """Surebet z jedného trhu so všetkými výsledkami; číta len tento trh."""
     bump("markets")
@@ -962,16 +997,34 @@ def _market_surebet(ev: Event, market: str, raw: dict, filt, total_stake, min_pr
         bump("market_dnb_self")
         return None           # DNB sa nepáruje sám so sebou (pri remíze by bol zisk 0)
     # Futbalový výsledok posielame výhradne ako tri samostatné stávky 1 / X / 2.
-    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
-    if not needed or any(o not in raw or not raw[o] for o in needed):
-        bump("market_no_outcomes")
-        return None
-    # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
-    # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
-    ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
-    if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
-        bump("market_profit_out_of_band")
-        return None
+    if raw is None:
+        mk_snap = ev.markets
+        if ev.sport == "soccer" and market in ("h2h", "1h_h2h"):
+            needed = ("home", "draw", "away")
+        else:
+            parsed = parse(market)
+            if parsed.family == "h2h" and parsed.period not in _LEVEL:
+                needed = ("home", "draw", "away") if mk_snap._has_role(market, "draw") else ("home", "away")
+            else:
+                needed = required_outcomes(market, {})
+        if not needed:
+            bump("market_no_outcomes")
+            return None
+        ceilings = mk_snap._raw_ceiling_tops(market, needed)
+        if ceilings is None or _quick_profit(ceilings) < min_profit:
+            bump("market_profit_out_of_band")
+            return None
+    else:
+        needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
+        if not needed or any(o not in raw or not raw[o] for o in needed):
+            bump("market_no_outcomes")
+            return None
+        # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
+        # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
+        ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
+        if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
+            bump("market_profit_out_of_band")
+            return None
     bump("markets_evaluated")
     outcomes = filt(market)
     needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
@@ -1001,11 +1054,10 @@ def _market_surebet(ev: Event, market: str, raw: dict, filt, total_stake, min_pr
         bump("market_profit_out_of_band")
         return None
 
-    legs = [
-        Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated, best[o].slip,
-            best[o].where, quote=best[o])
-        for o, s in zip(needed, stakes)
-    ]
+    legs = []
+    for o, s in zip(needed, stakes):
+        qr = _resolve_quote(ev, market, o, best[o])
+        legs.append(Leg(o, qr.bookmaker, qr.price, s, qr.link, qr.updated, qr.slip, qr.where, quote=qr))
     bump("surebets")
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
@@ -1018,22 +1070,26 @@ def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec,
     def bump_used(key: str, n: int = 1) -> None:
         stats[key] += n
 
+    is_snap = type(ev.markets) is SnapshotMarkets
     if stats is None:
-        first_fam = None
-        multi = False
-        for raw in ev.markets.values():
-            for qs in raw.values():
-                for q in qs:
-                    f = family(q.bookmaker)
-                    if first_fam is None:
-                        first_fam = f
-                    elif f != first_fam:
-                        multi = True
+        if is_snap:
+            multi = ev.markets._has_multi_family(family)
+        else:
+            first_fam = None
+            multi = False
+            for raw in ev.markets.values():
+                for qs in raw.values():
+                    for q in qs:
+                        f = family(q.bookmaker)
+                        if first_fam is None:
+                            first_fam = f
+                        elif f != first_fam:
+                            multi = True
+                            break
+                    if multi:
                         break
                 if multi:
                     break
-            if multi:
-                break
         if not multi:
             return []
     bump = _nobump if stats is None else bump_used      # bez stats: žiadna práca ani alokácia
@@ -1045,7 +1101,7 @@ def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec,
         bump("events_flipped")
     filt = _filt_view(fresh, bad)
     found: list[Surebet] = []
-    if "h2h" in ev.markets and "dc" in ev.markets:
+    if "h2h" in ev.markets and "dc" in ev.markets and (stats is not None or ev.sport == "icehockey"):
         for sb in _cross_ot(ev, filt, total_stake, min_profit, max_profit, round_to, family):
             found.append(sb)
             bump("surebets")
@@ -1053,10 +1109,16 @@ def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec,
         for sb in _cross_dnb(ev, filt, total_stake, min_profit, max_profit, round_to, family):
             found.append(sb)
             bump("surebets")
-    for market, raw in ev.markets.items():
-        sb = _market_surebet(ev, market, raw, filt, total_stake, min_profit, max_profit, round_to, family, bump)
-        if sb:
-            found.append(sb)
+    if stats is None and is_snap:
+        for market in ev.markets:
+            sb = _market_surebet(ev, market, None, filt, total_stake, min_profit, max_profit, round_to, family, bump)
+            if sb:
+                found.append(sb)
+    else:
+        for market, raw in ev.markets.items():
+            sb = _market_surebet(ev, market, raw, filt, total_stake, min_profit, max_profit, round_to, family, bump)
+            if sb:
+                found.append(sb)
     lines = _line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family)
     axes = _axis_covers(ev, filt, total_stake, min_profit, max_profit, round_to, family)
     found.extend(lines)
@@ -1183,8 +1245,10 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
     if best is None:
         return None
     profit, qs, stakes = best
-    out_legs = [Leg(l.outcome, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q)
-                for l, q, s in zip(legs, qs, stakes)]
+    out_legs = []
+    for l, q, s in zip(legs, qs, stakes):
+        qr = _resolve_quote(ev, leg_market(market, l.outcome), l.outcome, q)
+        out_legs.append(Leg(l.outcome, qr.bookmaker, qr.price, s, qr.link, qr.updated, qr.slip, qr.where, quote=qr))
     alt = Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), out_legs)
     alt.identity_verified, alt.identity_valid_until = False, None
     alt.klass, alt.settlement, alt.basis = "confirmed", "unverified", "unknown"
@@ -1214,14 +1278,19 @@ def _undated(events, max_age_sec, books, exclude, now: float | None = None) -> i
     zaden pas hladania, takze invalid prilezitost vyrasta len tu. `now` = zamrznutý čas."""
     import time
     now = time.time() if now is None else now
+    books_t = tuple(books) if books else None
+    excl_t = tuple(exclude) if exclude else None
     n = 0
     for ev in events:
+        if type(ev.markets) is SnapshotMarkets:
+            n += ev.markets._raw_undated_count(now, books_t, excl_t, _book_ok)
+            continue
         for outs in ev.markets.values():
             for quotes in outs.values():
                 for q in quotes:
-                    if exclude and book_ok(q.bookmaker, exclude):
+                    if excl_t and _book_ok(q.bookmaker, excl_t):
                         continue
-                    if books and not book_ok(q.bookmaker, books):
+                    if books_t and not _book_ok(q.bookmaker, books_t):
                         continue
                     if valid_price(q.price) and (q.expires is None or now <= q.expires) and not _dated(q):
                         n += 1
@@ -1332,30 +1401,58 @@ def classify_opportunities(
             confirmed.append(sb)
 
     kw = {} if find is find_surebets else {"phase": "provisional"}
-    for group in provisional_groups or []:
-        src = group.event
-        ev = src
-        if group.orientation_free:
-            # kopia bez trhov so stranami: prehodené strany niesu iste (h2h by zaviedlo
-            # flipped_books vyradovanie) -> zostavaju len trhy bez stran (plan 8.3)
-            ev = Event(src.id, src.sport, src.league, src.home, src.away, src.start, live=src.live,
-                       score=src.score, clock=src.clock, members=src.members)
-            for market, outs in src.markets.items():
-                if not side_free(market):
-                    continue
-                for o, qs in outs.items():
-                    for q in qs:
-                        ev.add_quote(market, o, q)
-        gsh = None
-        for i, sb in enumerate(find([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                    books, exclude, now=now, stats=stats, family=family, **kw)):
-            if i == 0 and not group.orientation_free:
-                gsh = consistency.shadow(ev, family)
-            sb.klass = PROVISIONAL
-            sb.prov_group = group
-            sb.prov_members = list(group.members)
-            sb.sb_shadow = gsh
-            _finish(sb, invalid, provisional, list(group.reasons), family=family)
+    if provisional_groups:
+        prepared = []
+        for group in provisional_groups:
+            src = group.event
+            ev = src
+            if group.orientation_free:
+                ev = Event(src.id, src.sport, src.league, src.home, src.away, src.start, live=src.live,
+                           score=src.score, clock=src.clock, members=src.members)
+                for market, outs in src.markets.items():
+                    if not side_free(market):
+                        continue
+                    for o, qs in outs.items():
+                        for q in qs:
+                            ev.add_quote(market, o, q)
+            prepared.append((group, ev))
+        if (find is not find_surebets and now is not None and stats is None
+                and not getattr(engine, "check_every", 0)
+                and len({id(ev) for _, ev in prepared}) == len(prepared)):
+            prov_events = [ev for _, ev in prepared]
+            rev2 = engine.revision
+            prov_sigs = engine.signatures(prov_events, now, max_age_sec)
+            if engine.revision != rev2:
+                all_sbs = find_surebets(prov_events, total_stake, min_profit, max_profit,
+                                        max_age_sec, round_to, books, exclude, now=now, stats=stats, family=family)
+            else:
+                all_sbs = find(prov_events, total_stake, min_profit, max_profit, max_age_sec, round_to,
+                               books, exclude, now=now, stats=stats, family=family, sigs=prov_sigs, **kw)
+            by_ev: dict[int, list[Surebet]] = {}
+            for sb in all_sbs:
+                by_ev.setdefault(id(sb.event), []).append(sb)
+            for group, ev in prepared:
+                gsh = None
+                for i, sb in enumerate(by_ev.get(id(ev), ())):
+                    if i == 0 and not group.orientation_free:
+                        gsh = consistency.shadow(ev, family)
+                    sb.klass = PROVISIONAL
+                    sb.prov_group = group
+                    sb.prov_members = list(group.members)
+                    sb.sb_shadow = gsh
+                    _finish(sb, invalid, provisional, list(group.reasons), family=family)
+        else:
+            for group, ev in prepared:
+                gsh = None
+                for i, sb in enumerate(find([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
+                                            books, exclude, now=now, stats=stats, family=family, **kw)):
+                    if i == 0 and not group.orientation_free:
+                        gsh = consistency.shadow(ev, family)
+                    sb.klass = PROVISIONAL
+                    sb.prov_group = group
+                    sb.prov_members = list(group.members)
+                    sb.sb_shadow = gsh
+                    _finish(sb, invalid, provisional, list(group.reasons), family=family)
     confirmed.sort(key=lambda s: s.profit_pct, reverse=True)
     provisional.sort(key=lambda s: s.profit_pct, reverse=True)
     return Opportunities(confirmed=confirmed, provisional=provisional, invalid=invalid)

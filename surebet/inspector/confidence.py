@@ -203,8 +203,10 @@ class Candidates:
 
 def header_key(ev: Event) -> tuple:
     """Natívna hlavička bez cien/odkazov; zmena ľubovoľného tvrdenia zneplatní príležitosť."""
+    refs = ev.refs
+    refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
     return (ev.id, ev.sport, ev.live, ev.start, ev.native_start, ev.start_real, ev.home, ev.away,
-            ev.league, ev.competition_id, ev.squad, ev.score if ev.live else None, tuple(sorted(ev.refs.items())),
+            ev.league, ev.competition_id, ev.squad, ev.score if ev.live else None, refs_t,
             ev.participant_ids, ev.identity_conflict, ev.identity_extra_refs, ev.identity_extra_headers)
 
 
@@ -601,8 +603,7 @@ def merge(members: tuple[str, ...], pairs: tuple[Pair, ...], native: dict[str, E
     matcher._promote(event, 0)
     event.identity_proof = None
     orientation = {p.b: p.orientation for p in pairs if p.a == members[0]}
-    for mid in members[1:]:
-        matcher._join(event, native[mid], orientation[mid])
+    matcher._join_many(event, [(native[mid], orientation[mid]) for mid in members[1:]])
     return event
 
 
@@ -627,20 +628,31 @@ def witness_snapshot(snapshot, family):
 
 def stamp(rows):
     """Zápas/identita, nie revízia ceny. Zahŕňa aj dôkazy z vyradených hlavičiek."""
-    return frozenset((book, source, fx.id, fx.sport, fx.start, fx.home, fx.away, fx.competition,
-                      fx.competition_id, fx.live, fx.score if fx.live else None, fx.squad,
-                      tuple(sorted(fx.refs.items())), fx.participant_ids, fx.identity_conflict,
-                      fx.identity_extra_refs, fx.identity_extra_headers,
-                      repr(fx.extra.get("sportradar_ids")) if book == "FortunaSK" else None)
-                     for book, source, fx in rows)
+    out = []
+    for book, source, fx in rows:
+        refs = fx.refs
+        refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
+        sr = repr(fx.extra.get("sportradar_ids")) if (book == "FortunaSK" and fx.extra) else None
+        out.append((book, source, fx.id, fx.sport, fx.start, fx.home, fx.away, fx.competition,
+                    fx.competition_id, fx.live, fx.score if fx.live else None, fx.squad,
+                    refs_t, fx.participant_ids, fx.identity_conflict,
+                    fx.identity_extra_refs, fx.identity_extra_headers, sr))
+    return frozenset(out)
 
 
 def stamp_index(rows_stamp) -> dict:
     """Pečiatka po natívnych zápasoch (`kniha:id`): príležitosť zneplatní zmena hlavičky jej členov, nie
     ľubovoľného iného zápasu v ponuke (nový zápas alebo výkop inde sa započíta v ďalšom behu)."""
-    out = defaultdict(set)
+    out: dict = {}
     for row in rows_stamp:
-        out[f"{row[0]}:{row[2]}"].add(row)
+        key = f"{row[0]}:{row[2]}"
+        prev = out.get(key)
+        if prev is None:
+            out[key] = row
+        elif type(prev) is frozenset:
+            out[key] = prev | frozenset((row,))
+        elif prev != row:
+            out[key] = frozenset((prev, row))
     return out
 
 
@@ -660,27 +672,79 @@ def witness_events(rows) -> tuple[list, list]:
     return witnesses, incomplete
 
 
+def _heads_match(sources, cached_heads: tuple, now: float) -> bool:
+    if sum(len(b) for b in sources) != len(cached_heads):
+        return False
+    idx = 0
+    for book in sources:
+        for ev in book:
+            hk, id_src, fut = cached_heads[idx]
+            idx += 1
+            ev_fut = ev.live or (ev.native_start > now if ev.native_start is not None
+                                 else (ev.start is not None and ev.start.timestamp() > now))
+            if ev_fut != fut or ev.identity_source != id_src:
+                return False
+            if (ev.id != hk[0] or ev.sport != hk[1] or ev.live != hk[2] or ev.start != hk[3]
+                    or ev.native_start != hk[4] or ev.start_real != hk[5]
+                    or ev.home != hk[6] or ev.away != hk[7] or ev.league != hk[8]
+                    or ev.competition_id != hk[9] or ev.squad != hk[10]
+                    or (ev.score if ev.live else None) != hk[11]
+                    or ev.participant_ids != hk[13] or ev.identity_conflict != hk[14]
+                    or ev.identity_extra_refs != hk[15] or ev.identity_extra_headers != hk[16]):
+                return False
+            refs = ev.refs
+            hr = hk[12]
+            if not refs:
+                if hr:
+                    return False
+            elif not hr:
+                return False
+            elif len(refs) == 1:
+                k, v = next(iter(refs.items()))
+                if len(hr) != 1 or hr[0] != (k, v):
+                    return False
+            elif tuple(sorted(refs.items())) != hr:
+                return False
+    return True
+
+
 class CandidateMemo:
     def __init__(self):
         self._last = {}
 
     def get(self, live, sources, evidence, resolved, family, now, rows, signature, *, rules: Rules = DEFAULT_RULES,
             natives=None):
-        heads = tuple((header_key(ev), ev.identity_source, ev.live or (ev.start is not None and ev.start.timestamp() > now))
-                      for book in sources for ev in book)
-        proof = tuple(tuple(ev.members) for ev in resolved.confirmed if ev.identity_proof)
-        veto = tuple(tuple(d["members"]) for d in resolved.decisions if d["outcome"] == "distinct")
-        key = (evidence.revision, tuple(sorted(family.items())), heads, proof, veto, signature, rules)
         old = self._last.get(live)
-        if old is not None and old[0] == key and old[1] <= now < old[2]:
-            return old[3]
+        ev_rev = evidence.revision
+        fam_t = proof = veto = None
+        if old is not None and old[1] <= now < old[2]:
+            p = old[0]
+            if p[0] == ev_rev and p[5] == rules and p[4] == signature:
+                fam_t = tuple(sorted(family.items()))
+                if p[1] == fam_t:
+                    proof = tuple(tuple(ev.members) for ev in resolved.confirmed if ev.identity_proof)
+                    veto = tuple(tuple(d["members"]) for d in resolved.decisions if d["outcome"] == "distinct")
+                    if p[2] == proof and p[3] == veto and _heads_match(sources, old[4], now):
+                        return old[3]
+        if fam_t is None:
+            fam_t = tuple(sorted(family.items()))
+        if proof is None:
+            proof = tuple(tuple(ev.members) for ev in resolved.confirmed if ev.identity_proof)
+            veto = tuple(tuple(d["members"]) for d in resolved.decisions if d["outcome"] == "distinct")
+        heads = tuple(
+            (header_key(ev), ev.identity_source,
+             ev.live or (ev.native_start > now if ev.native_start is not None
+                         else (ev.start is not None and ev.start.timestamp() > now)))
+            for book in sources for ev in book
+        )
+        prefix = (ev_rev, fam_t, proof, veto, signature, rules)
         witnesses, incomplete = natives() if natives is not None else witness_events(rows)
         out = candidates(sources, evidence, resolved, family, now, witnesses=witnesses, incomplete=incomplete,
                          rules=rules)
         expires = min((start for _, _, fx in rows if not live
                        for start in chain((fx.start,), (h[1] for h in fx.identity_extra_headers))
                        if start is not None and start > now), default=math.inf)
-        self._last[live] = (key, now, expires, out)
+        self._last[live] = (prefix, now, expires, out, heads)
         return out
 
 
