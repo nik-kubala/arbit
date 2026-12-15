@@ -23,6 +23,7 @@ from __future__ import annotations
 import gzip
 import hmac
 import importlib
+import itertools
 import json
 import logging
 import math
@@ -32,8 +33,9 @@ import threading
 import time
 import zlib
 from collections import Counter
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -47,7 +49,7 @@ from ..ingestion.contract import (CLOCK_AHEAD_SEC, SNAPSHOT, Health, Market, bad
 from ..ingestion.refresh import (RefreshCoordinator, RefreshRequest, RefreshResult,
                                  STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
                                  STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, parse_boost_payload)
-from ..ingestion.store import APPLIED, OddsStore
+from ..ingestion.store import APPLIED, OddsStore, _clone_fixture
 log = logging.getLogger("surebet.cdp_gateway")
 
 SCHEMA = "surebet-collector-status/1"
@@ -81,6 +83,9 @@ TELEMETRY_SITE = "bet365"      # DOM automatu Bet365 sa neexportuje, ale jeho od
 AUX = {"chance.sk": ("chance", "tipsport")}                         # pomocný kanál -> stránka, ktorej slúži
 MARKERS = ("/__surebet_blocked", "/__surebet_state", "/__surebet_traffic")
 MAX_TRAFFIC_AUTOMATS = 4        # počítadlá prenosu (traffic.mjs) na stránku a automat
+MAX_AUTOMATS = 64
+MAX_HOST_CACHE = 256
+_MISSING = object()
 STALE_LIFECYCLE_PHASES = ("paused", "recovering", "reconnecting", "lost")   # nike_lifecycle mimo aktívneho zberu
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -131,6 +136,33 @@ def _fixture_market_expiry(fx: Any, now: float, moves: dict[str, float] | None =
     if expiry and fx.start is not None:
         expiry = min(expiry, fx.start)
     return expiry
+
+
+def _parse_http_url(url_str: str) -> tuple[str, str] | None:
+    """Rýchle rozdelenie bežnej http(s) URL na `(host, path)` s pádom na `urlparse` pre okrajové tvary."""
+    scheme, sep, rest = url_str.partition("://")
+    if (sep and (scheme == "https" or scheme == "http") and url_str.isascii()
+            and ";" not in rest and " " not in url_str and "\t" not in url_str
+            and "\n" not in url_str and "\r" not in url_str):
+        slash = rest.find("/")
+        netloc = rest if slash < 0 else rest[:slash]
+        if (netloc and ":" not in netloc and "@" not in netloc and "[" not in netloc
+                and "]" not in netloc and "?" not in netloc and "#" not in netloc):
+            path = "" if slash < 0 else rest[slash:]
+            if "?" in path:
+                path = path.split("?", 1)[0]
+            if "#" in path:
+                path = path.split("#", 1)[0]
+            return netloc.lower(), path
+    try:
+        url = urlparse(url_str)
+        url.port        # neplatný port vyhodí ValueError
+    except ValueError:
+        return None
+    host = (url.hostname or "").lower()
+    if url.scheme not in ("http", "https") or not host:
+        return None
+    return host, url.path
 
 
 def _host_in(host: str, suffixes: Iterable[str]) -> str | None:
@@ -373,6 +405,25 @@ class SiteStates:
             s = self._volatile.get(site) or self._sites.get(site) or {}
             return {"state": s.get("state", ENABLED), "reason": s.get("reason"), "since": s.get("since"), "by": s.get("by")}
 
+    def state_value(self, site: str) -> str:
+        with self._lock:
+            s = self._volatile.get(site) or self._sites.get(site)
+            return s.get("state", ENABLED) if s is not None else ENABLED
+
+    def state_and_reason(self, site: str) -> tuple[str, str | None]:
+        with self._lock:
+            s = self._volatile.get(site) or self._sites.get(site)
+            return (s.get("state", ENABLED), s.get("reason")) if s is not None else (ENABLED, None)
+
+    def gate_check(self, site: str) -> tuple[int, bool, str]:
+        with self._lock:
+            gen = self._gen.get(site, 0)
+            c = self._claims.get(site)
+            is_claimed = c is not None and c["generation"] == gen
+            s = self._volatile.get(site) or self._sites.get(site)
+            st = s.get("state", ENABLED) if s is not None else ENABLED
+            return gen, is_claimed, st
+
     def all(self) -> dict[str, dict]:
         with self._lock:
             return {k: self.get(k) for k in {**self._sites, **self._volatile}}
@@ -498,6 +549,7 @@ class _Site:
     fresh_exp: dict = field(default_factory=dict)      # fixture_id -> najneskoršia expirácia čerstvého trhu
     fresh_fixtures: dict = field(default_factory=dict)  # Niké: odkazy na validované zápasy aj počas pauzy
     fresh_smax: float = 0.0                            # max(fresh_exp.values()) – strop čerstvosti zdroja
+    fresh_min_exp: float = math.inf                    # min(fresh_exp.values()) – rýchly test expirácie
     traffic: dict = field(default_factory=dict)     # automat -> (captured_at, surebet-traffic/1)
     error: str | None = None
 
@@ -563,6 +615,36 @@ class _RefreshBudget:
         return event.wait(self.remaining())
 
 
+class _PeerFixtures(Sequence):
+    """Bez-kopírový pohľad cudzích zápasov pre CaptureSource.plan."""
+    __slots__ = ("_groups", "_len")
+
+    def __init__(self, groups: tuple[tuple[Any, ...], ...]) -> None:
+        self._groups = groups
+        self._len = sum(len(g) for g in groups)
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __iter__(self):
+        return itertools.chain.from_iterable(self._groups)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [f for g in self._groups for f in g][idx]
+        n = self._len
+        if idx < 0:
+            idx += n
+        if not 0 <= idx < n:
+            raise IndexError(idx)
+        for g in self._groups:
+            lg = len(g)
+            if idx < lg:
+                return g[idx]
+            idx -= lg
+        raise IndexError(idx)
+
+
 class Gateway:
     def __init__(self, sites: Iterable[str], state_dir: str | Path, clock: Callable[[], float] = time.time,
                  lock_dir: str | None = None, modules: dict[str, ModuleType] | None = None,
@@ -584,6 +666,9 @@ class Gateway:
         self.telemetry: dict[str, dict] = {}
         self.unrouted: Counter = Counter()
         self.overlap = overlap
+        self._host_site: dict[str, str | None] = {}
+        self._overlap_cached_snap: Any = None
+        self._overlap_cached: dict[str, dict[str, Any]] = {}
         self._boosts: dict[str, dict[str, float]] = {}
         self._verify_cond = threading.Condition()
         self._pending_verifies: dict[str, dict[str, Any]] = {}
@@ -636,7 +721,7 @@ class Gateway:
         with self._control_lock:
             self.states.reload()
             for name, site in self.sites.items():
-                enabled = self.states.get(name)["state"] == ENABLED
+                enabled = self.states.state_value(name) == ENABLED
                 gen = self.states.generation(name)
                 if site.enabled_seen is not None and enabled != site.enabled_seen:
                     site.disabled_contacts, site.disabled_contact_at = 0, None
@@ -651,7 +736,7 @@ class Gateway:
                 site.enabled_seen, site.gen_seen = enabled, gen
 
     def _invalidate_site(self, site: _Site) -> None:
-        site.fresh_exp, site.fresh_smax = {}, 0.0      # čerstvosť novej epizódy sa dokazuje znova
+        site.fresh_exp, site.fresh_smax, site.fresh_min_exp = {}, 0.0, math.inf      # čerstvosť novej epizódy sa dokazuje znova
         site.fresh_fixtures.clear()
         self.store.drop_source(site.source.info.bookmaker, site.module.SOURCE)
         try:
@@ -697,9 +782,9 @@ class Gateway:
 
 
     def site_state(self, name: str, now: float) -> tuple[str, str | None]:
-        st = self.states.get(name)
-        if st["state"] != ENABLED:
-            return st["state"], st["reason"]
+        st, reason = self.states.state_and_reason(name)
+        if st != ENABLED:
+            return st, reason
         site = self.sites.get(name)
         if site is not None:
             quiet = now - (site.contact_at or self.started_at)
@@ -714,13 +799,13 @@ class Gateway:
         """Stránky, ktoré automat nesmie zbierať: nie povolené, nenakonfigurované alebo s natívnym producentom."""
         out = set(NATIVE.values()) | (set(KNOWN_SITES) - set(self.sites)) | self._centrally_disabled
         for name in self.sites:
-            if self.states.get(name)["state"] != ENABLED:
+            if self.states.state_value(name) != ENABLED:
                 out.add(name)
         for aux in (a for a, _ in AUX.values()):
-            if aux not in self.aux or self.states.get(aux)["state"] != ENABLED \
-                    or self.states.get(self.aux[aux].parent)["state"] != ENABLED:
+            if aux not in self.aux or self.states.state_value(aux) != ENABLED \
+                    or self.states.state_value(self.aux[aux].parent) != ENABLED:
                 out.add(aux)
-        if self.states.get(TELEMETRY_SITE)["state"] != ENABLED:     # automat Bet365 po odmietnutí nič nenavštívi
+        if self.states.state_value(TELEMETRY_SITE) != ENABLED:     # automat Bet365 po odmietnutí nič nenavštívi
             out.add(TELEMETRY_SITE)
         return sorted(out)
 
@@ -760,10 +845,28 @@ class Gateway:
 
     # ------------------------------------------------------------------ príjem
 
+    def _automat(self, automat: str) -> _Automat:
+        a = self.automats.get(automat)
+        if a is None:
+            if len(self.automats) >= MAX_AUTOMATS:
+                oldest = min(self.automats, key=lambda k: self.automats[k].last_contact_at or 0.0)
+                del self.automats[oldest]
+            a = self.automats[automat] = _Automat()
+        return a
+
+    def _site_for_host(self, host: str) -> str | None:
+        name = self._host_site.get(host, _MISSING)
+        if name is not _MISSING:
+            return name
+        name = next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None)
+        if len(self._host_site) < MAX_HOST_CACHE:
+            self._host_site[host] = name
+        return name
+
     def ingest(self, items: list, automat: str = "unknown") -> dict:
         with self._automats_lock:
             now = self._clock()
-            a = self.automats.setdefault(automat, _Automat())
+            a = self._automat(automat)
             a.last_contact_at = a.last_upload_at = now
             a.uploads += 1
             a.items += len(items)
@@ -786,20 +889,19 @@ class Gateway:
         return reply
 
     def _route(self, raw: Any, now: float, automat: str) -> str | None:
-        if not isinstance(raw, dict) or not isinstance(raw.get("url"), str):
+        if not isinstance(raw, dict):
+            return "bad_item"
+        url_str = raw.get("url")
+        if not isinstance(url_str, str):
             return "bad_item"
         via = raw.get("via")
         if via is not None and not isinstance(via, str):
             return "bad_item"
-        try:
-            url = urlparse(raw["url"])
-            url.port        # neplatný port vyhodí ValueError
-        except ValueError:
+        parsed = _parse_http_url(url_str)
+        if parsed is None:
             return "bad_url"
-        host = (url.hostname or "").lower()
-        if url.scheme not in ("http", "https") or not host:
-            return "bad_url"
-        marker = next((m for m in MARKERS if url.path.endswith(m)), None)
+        host, path = parsed
+        marker = next((m for m in MARKERS if path.endswith(m)), None) if "/__surebet_" in path else None
         at = raw.get("captured_at", now)
         if marker != "/__surebet_blocked":     # zákaz platí aj pri chybnom čase (fail closed)
             if not _is_finite_number(at) or not 0 < at < 1e15:
@@ -807,19 +909,19 @@ class Gateway:
             at = at / 1000.0 if at > 1e11 else float(at)            # zberač posiela s, staršie verzie ms
             if at > now + FUTURE_SEC:
                 return "future_capture"
-        if name := next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None):
+        if name := self._site_for_host(host):
             site = self.sites[name]
             strict = _generation_fenced(site.module)
             gen = raw.get(GEN_KEY)
             if isinstance(gen, float) and gen.is_integer():
                 gen = int(gen)                  # JSON serializácia niektorých klientov posiela integrály ako float
-            current = self.states.generation(name)
+            current, is_claimed, site_st = self.states.gate_check(name)
             # Striktná stránka (GENERATION_FENCED_MARKERS): jediná platná generácia je generácia aktuálne
             # udeleného grantu (CAS registrácia epizódy). Číselná zhoda bez grantu (počiatočná 0, bump
             # z re-enable operátora) nestačí – taká generácia nemá žiadneho producenta. Všetko ostatné
             # vrátane markerov sa odmietne BEZ vedľajšieho efektu: zastaralý producent nesmie vymysleným
             # odmietnutím zablokovať novší zdroj (dôkaz odmietnutia hlási epizóda, ktorá naň doplatí).
-            granted = type(gen) is int and gen == current and (not strict or self.states.claimed(name))
+            granted = type(gen) is int and gen == current and (not strict or is_claimed)
             if via is not None and (strict or via not in self.aux or self.aux[via].parent != name):
                 site.rejected["unknown_via"] += 1
                 return "unknown_via"
@@ -838,8 +940,7 @@ class Gateway:
                     site.rejected["stale_generation"] += 1
                     return "stale_generation"   # ani deny: bez stopy, bez potvrdenia – zákaz drží zberač lokálne
                 return self._marker(via if via in self.aux else name, marker, data, now, automat, at, gen)
-            gate = [name] + ([via] if via else [])
-            if any(self.states.get(g)["state"] != ENABLED for g in gate):
+            if site_st != ENABLED or (via is not None and self.states.state_value(via) != ENABLED):
                 (self.aux[via] if via else site).rejected["site_disabled"] += 1
                 site.disabled_contacts += 1           # epizodický leak signál: upload napriek zákazu zberu
                 site.disabled_contact_at = now
@@ -860,7 +961,7 @@ class Gateway:
             if via:
                 self.aux[via].contact_at = now
                 self.aux[via].items += 1
-            item = {"url": raw["url"], "host": host, "body": raw.get("body"), "data": raw.get("data"),
+            item = {"url": url_str, "host": host, "body": raw.get("body"), "data": raw.get("data"),
                     "captured_at": at, "via": via}
             if "started_at" in raw:
                 item["started_at"] = raw["started_at"]
@@ -941,7 +1042,7 @@ class Gateway:
 
     def heartbeat(self, automat: str, data: Any) -> None:
         with self._automats_lock:
-            a = self.automats.setdefault(automat, _Automat())
+            a = self._automat(automat)
             a.last_contact_at = self._clock()
             a.heartbeat = _bounded(data)
             if isinstance(data, dict) and isinstance(data.get("version"), str):
@@ -949,7 +1050,7 @@ class Gateway:
 
     def touch(self, automat: str) -> None:
         with self._automats_lock:
-            self.automats.setdefault(automat, _Automat()).last_contact_at = self._clock()
+            self._automat(automat).last_contact_at = self._clock()
 
 
     def _strict_health(self, name: str, site: _Site, now: float,
@@ -978,7 +1079,7 @@ class Gateway:
             return None
         bad = bad_markets(fx)
         if bad:
-            return replace(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
+            return _clone_fixture(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
         return fx
 
     def _freshness_update(self, site: _Site, batch: Any, now: float, *,
@@ -987,23 +1088,41 @@ class Gateway:
         do OddsStore). S `commit=False` vypočíta náhľad stropu bez zápisu do stavu stránky."""
         if not commit and batch_problems(batch):
             return site.fresh_smax
+        bm, src_name = site.source.info.bookmaker, site.module.SOURCE
         if batch.kind == SNAPSHOT:
             exp: dict[str, float] = {}
             smax = 0.0
+            min_exp = math.inf
             fixtures_view: dict[str, Any] = {}
             if commit:
-                site.fresh_exp, site.fresh_smax = exp, smax
+                site.fresh_exp, site.fresh_smax, site.fresh_min_exp = exp, smax, min_exp
                 site.fresh_fixtures.clear()
+            overrides = None
         else:
-            exp = site.fresh_exp if commit else dict(site.fresh_exp)
             smax = site.fresh_smax
+            min_exp = site.fresh_min_exp
             fixtures_view = site.fresh_fixtures
+            if commit:
+                exp = site.fresh_exp
+                overrides = None
+            else:
+                exp = site.fresh_exp
+                overrides: dict[str, float | None] | None = {}
         shrink = False
         for fid in batch.removed:
             if commit:
                 site.fresh_fixtures.pop(fid, None)
-            if exp.pop(fid, None) == smax:
-                shrink = True
+            if overrides is None:
+                if exp.pop(fid, None) == smax:
+                    shrink = True
+            else:
+                old = overrides.get(fid, _MISSING)
+                if old is _MISSING:
+                    old = exp.get(fid)
+                if old is not None:
+                    overrides[fid] = None
+                    if old == smax:
+                        shrink = True
         # Pred apply musí byť známe zdravie. Bodové store.fixture() počas pauzy nevracia nič.
         moves: dict[str, dict[str, float]] = {}
         for fid, mid, at in batch.market_confirmed:
@@ -1012,39 +1131,95 @@ class Gateway:
             fx = fixtures_view.get(fid)
             if fx is not None:
                 expiry = _fixture_market_expiry(fx, now, times)
-                if expiry > exp.get(fid, 0.0):
-                    exp[fid] = expiry
+            elif commit:
+                # Fallback when pruned earlier: store.apply already applied `moves` to this fixture.
+                fx = self.store.entry_fixture(bm, src_name, fid)
+                expiry = _fixture_market_expiry(fx, now) if fx is not None else 0.0
+            else:
+                fx = self.store.entry_fixture(bm, src_name, fid)
+                expiry = _fixture_market_expiry(fx, now, times) if fx is not None else 0.0
+            if fx is not None:
+                cur = (overrides[fid] if (overrides is not None and fid in overrides) else exp.get(fid)) or 0.0
+                if expiry > cur:
+                    if overrides is None:
+                        exp[fid] = expiry
+                    else:
+                        overrides[fid] = expiry
                     smax = max(smax, expiry)
+                    if expiry < min_exp:
+                        min_exp = expiry
         for fx in batch.fixtures:
+            fid = getattr(fx, "id", None)
             if validated is not None:
-                clean = validated.get(fx.id) if isinstance(fx.id, str) else None
+                clean = validated.get(fid) if isinstance(fid, str) else None
             else:
                 clean = self._clean_fixture_for_freshness(fx)
             if clean is None:
-                if isinstance(fx.id, str):
-                    old = exp.pop(fx.id, None)
+                if isinstance(fid, str):
+                    if overrides is None:
+                        old = exp.pop(fid, None)
+                    else:
+                        old = overrides.get(fid, _MISSING)
+                        if old is _MISSING:
+                            old = exp.get(fid)
+                        if old is not None:
+                            overrides[fid] = None
                     if old is not None and old >= smax:
                         shrink = True
                 continue
             expiry = _fixture_market_expiry(clean, now)
-            old = exp.get(clean.id)
-            if expiry:
-                exp[clean.id] = expiry
+            if overrides is None:
+                old = exp.get(clean.id)
+                if expiry:
+                    exp[clean.id] = expiry
+                    if expiry < min_exp:
+                        min_exp = expiry
+                else:
+                    exp.pop(clean.id, None)
             else:
-                exp.pop(clean.id, None)
+                old = overrides.get(clean.id, _MISSING)
+                if old is _MISSING:
+                    old = exp.get(clean.id)
+                if expiry:
+                    overrides[clean.id] = expiry
+                elif old is not None:
+                    overrides[clean.id] = None
             if old is not None and old >= smax and expiry < old:
                 shrink = True                    # stale/pre-starý capture znížil doterajší strop
             smax = max(smax, expiry)
         if shrink:
-            smax = max(exp.values(), default=0.0)   # len pri znížení/vymazaní stropu, nie periodicky
+            if overrides is None:
+                smax = max(exp.values(), default=0.0)   # len pri znížení/vymazaní stropu, nie periodicky
+            else:
+                smax = max(
+                    max((v for v in overrides.values() if v is not None), default=0.0),
+                    max((v for k, v in exp.items() if k not in overrides), default=0.0),
+                )
         if commit:
-            site.fresh_exp, site.fresh_smax = exp, smax
+            fresh_fx = site.fresh_fixtures
+            if batch.confirmed and fresh_fx:
+                for fid, _ in batch.confirmed:
+                    if fid in fresh_fx:
+                        updated = self.store.entry_fixture(bm, src_name, fid)
+                        if updated is not None:
+                            fresh_fx[fid] = updated
             if validated is not None:
                 for fid, stored in validated.items():
-                    if stored is None:
-                        site.fresh_fixtures.pop(fid, None)
+                    if stored is None or stored.status != "open" or stored.live or (
+                            stored.start is not None and stored.start <= now):
+                        fresh_fx.pop(fid, None)
                     else:
-                        site.fresh_fixtures[fid] = stored
+                        fresh_fx[fid] = stored
+            if exp and now >= min_exp:
+                expired = [fid for fid, exp_at in exp.items() if exp_at <= now]
+                if expired:
+                    for fid in expired:
+                        del exp[fid]
+                        fresh_fx.pop(fid, None)
+                    if smax <= now:
+                        smax = 0.0
+                min_exp = min(exp.values(), default=math.inf)
+            site.fresh_exp, site.fresh_smax, site.fresh_min_exp = exp, smax, min_exp
         return smax
 
     def pump(self) -> None:
@@ -1060,15 +1235,13 @@ class Gateway:
                         lost = []
                         for b in site.source.collect():
                             if state != ENABLED:
-                                b = replace(b, health=Health(False, state, (f"{state}: {reason or name}",),
-                                                             b.health.ttl))
+                                b = wire._with_health(b, Health(False, state, (f"{state}: {reason or name}",), b.health.ttl))
                             elif nike_health and b.health.usable:
                                 preview_smax = self._freshness_update(site, b, now, commit=False)
                                 verdict = self._strict_health(name, site, now, fresh_smax=preview_smax)
                                 if verdict is not None:
                                     why, detail = verdict
-                                    b = replace(b, health=Health(False, why, (f"{why}: {detail}",),
-                                                                 b.health.ttl))
+                                    b = wire._with_health(b, Health(False, why, (f"{why}: {detail}",), b.health.ttl))
                             validated = {} if nike_health else None
                             applied = self.store.apply(b, validated=validated)
                             if applied.resync:
@@ -1116,25 +1289,40 @@ class Gateway:
             gen = self._plan_gen
             books = {name: site.source.info.bookmaker for name, site in self.sites.items() if name not in disabled}
 
-        overlap = {}
+        overlap: dict[str, dict[str, Any]] = {}
+        overlap_epoch = None
+        overlap_ver = None
         if self.overlap is not None:
             self.overlap.reload()              # I/O mimo zámku brány, iba pri cache miss
             overlap_at = self._clock()
             snap = self.overlap.active_snapshot(overlap_at)
             if snap is not None:
-                for name, site in self.sites.items():
-                    entries = self.overlap.book_entries(site.source.info.bookmaker, overlap_at)
-                    if entries:
-                        overlap[name] = {"signal_version": snap.version, "stale": False, "fixtures": entries}
+                overlap_epoch, overlap_ver = snap.epoch, snap.version
+                if snap is self._overlap_cached_snap:
+                    overlap = self._overlap_cached
+                else:
+                    for name, site in self.sites.items():
+                        entries = self.overlap.book_entries(site.source.info.bookmaker, overlap_at)
+                        if entries:
+                            overlap[name] = {"signal_version": snap.version, "stale": False, "fixtures": entries}
+                    self._overlap_cached_snap = snap
+                    self._overlap_cached = overlap
+            elif self._overlap_cached_snap is not None:
+                self._overlap_cached_snap = None
+                self._overlap_cached = {}
 
-        by_book: dict[str, list[Any]] = {}
-        for view in self.store.sources():
-            by_book.setdefault(view.bookmaker, []).extend(view.fixtures)
-        peers = {name: [f for bm, fs in by_book.items() if bm != own for f in fs] for name, own in books.items()}
+        by_book: dict[str, list[tuple[Any, ...]]] = {}
+        for bm, fx_tuple in self.store.fixtures_by_bookmaker():
+            by_book.setdefault(bm, []).append(fx_tuple)
+        peers = {
+            name: _PeerFixtures(tuple(g for bm, groups in by_book.items() if bm != own for g in groups))
+            for name, own in books.items()
+        }
+        overlap_cache = (overlap_epoch, overlap_ver, overlap) if overlap_ver is not None else None
         with self._lock, self._control_lock:
             # Jeden vstup medzi uploadmi pre všetky balíky aj publikáciu, nie fronta po každom balíku.
             build_now = self._clock()
-            self._plan = self._build_plan(build_now, peers)
+            self._plan = self._build_plan(build_now, peers, overlap_cache=overlap_cache)
             self._plan_disabled = disabled
             self._plan_built_at = build_now
             self._plan_overlap = overlap
@@ -1187,9 +1375,13 @@ class Gateway:
         ttl = float(ttl_sec) if _is_finite_number(ttl_sec) else 120.0
         now = self._clock()
         with self._lock:
-            if self.states.get(site_name)["state"] != ENABLED:
+            if self.states.state_value(site_name) != ENABLED:
                 return 0
-            bucket = self._boosts.setdefault(site_name, {})
+            bucket = self._boosts.get(site_name)
+            if bucket is None:
+                bucket = self._boosts[site_name] = {}
+            elif len(bucket) > 64:
+                bucket = self._boosts[site_name] = {k: v for k, v in bucket.items() if v > now}
             exp = now + max(5.0, ttl)
             for fid in clean_ids:
                 bucket[fid] = max(bucket.get(fid, 0.0), exp)
@@ -1202,9 +1394,12 @@ class Gateway:
             bucket = self._boosts.get(site_name)
             if not bucket:
                 return []
-            alive = {fid: exp for fid, exp in bucket.items() if exp > now}
-            self._boosts[site_name] = alive
-            return sorted(alive.keys())
+            for exp in bucket.values():
+                if exp <= now:
+                    alive = {fid: e for fid, e in bucket.items() if e > now}
+                    self._boosts[site_name] = alive
+                    return sorted(alive)
+            return sorted(bucket)
 
 
     MAX_VERIFY_PER_SITE = 5          # strop čakajúcich revalidácií doručených zberačovi naraz (C4 §3c)
@@ -1268,7 +1463,7 @@ class Gateway:
                     dead.append((rid, "deadline_exceeded"))
                 elif self.states.generation(rec["site"]) != rec["generation"]:
                     dead.append((rid, "generation_changed_during_verify"))
-                elif self.states.get(rec["site"])["state"] != ENABLED:
+                elif self.states.state_value(rec["site"]) != ENABLED:
                     dead.append((rid, "site_disabled_during_verify"))
             for rid, why in dead:
                 rec = self._pending_verifies.pop(rid)
@@ -1280,7 +1475,7 @@ class Gateway:
             for rec in self._pending_verifies.values():
                 if len(by_site.get(rec["site"], [])) >= MAX_VERIFY_PER_SITE:
                     continue                # nad strop sa zberačovi nedoručí; čaká, kým sa fronta uvoľní
-                if self.states.get(rec["site"])["state"] != ENABLED:
+                if self.states.state_value(rec["site"]) != ENABLED:
                     continue                # zastavenej stránke sa práca nikdy nedoručuje
                 row = {
                     "request_id": rec["req"].request_id,
@@ -1332,7 +1527,16 @@ class Gateway:
         start = time.monotonic() if received_at is None else received_at
         budget = _RefreshBudget(start + req.deadline_ms / 1000)
         result = self._refresh(req, budget)
-        return replace(result, elapsed_ms=int((time.monotonic() - start) * 1000))
+        return RefreshResult(
+            request_id=result.request_id, candidate_id=result.candidate_id,
+            bookmaker=result.bookmaker, fixture_id=result.fixture_id, status=result.status,
+            source_state=result.source_state, deduplicated=result.deduplicated,
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+            fixture_confirmed_at=result.fixture_confirmed_at, markets=result.markets,
+            matched_requested_markets=result.matched_requested_markets,
+            matched_requested_selections=result.matched_requested_selections,
+            error=result.error, schema=result.schema,
+        )
 
     def _refresh(self, req: RefreshRequest, budget: _RefreshBudget) -> RefreshResult:
         if not self._lock.acquire(timeout=budget.remaining()):
@@ -1355,16 +1559,11 @@ class Gateway:
         bookmaker = site.source.info.bookmaker
 
         def _current():
-            for view in self.store.sources(bookmaker, self._clock()):
-                if view.usable:
-                    for fx in view.fixtures:
-                        if fx.id == req.fixture_id:
-                            return fx
-            return None
+            return self.store.find_fixture(bookmaker, req.fixture_id, self._clock())
 
         def _source_state() -> tuple[str, bool]:
             self._reload_for_verify()
-            st = self.states.get(site_name)["state"]
+            st = self.states.state_value(site_name)
             if st in DENIALS:
                 return ("ACCESS_STOP" if st == "denied" else "BLOCKED"), False
             if st != ENABLED:
@@ -1372,12 +1571,11 @@ class Gateway:
             now = self._clock()
             if self.site_state(site_name, now)[0] == SILENT:
                 return "SILENT", False
-            sources = self.store.sources(bookmaker, now, fixtures=False)
-            if not sources:
+            health = self.store.source_health(bookmaker, now)
+            if health is None:
                 return "HEALTHY", True
-            usable = any(v.usable for v in sources)
-            state = "HEALTHY" if usable else (sources[0].state or "STALE").upper()
-            return state, usable
+            usable, st_name = health
+            return ("HEALTHY" if usable else st_name), usable
 
         def _perform(r_req: RefreshRequest):
             budget.phase = "gateway"
@@ -1403,32 +1601,30 @@ class Gateway:
                     "error": "deadline_exceeded",
                 }
                 self._pending_verifies[r_req.request_id] = rec
-                disabled_wakes = 0
-                while not rec["done"]:
-                    rem = budget.remaining()
-                    if rem <= 0:
-                        if self._pending_verifies.get(r_req.request_id) is rec:
-                            self._pending_verifies.pop(r_req.request_id, None)
-                        return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
-                    self._verify_cond.wait(timeout=min(0.2, rem))
-                    if rec["done"]:
-                        break
-                    # Enable/resume (nová generácia) alebo vypnutie počas čakania zneplatní revalidáciu hneď:
-                    # nikdy sa nečaká na deadline. Vypnutie sa vyžaduje dvakrát po sebe, aby krátky blik
-                    # disable+enable (kde platí generation zmena) nevrátil site_disabled namiesto generation.
-                    self._reload_for_verify()
-                    if self.states.generation(site_name) != rec["generation"]:
-                        if self._pending_verifies.get(r_req.request_id) is rec:
-                            self._pending_verifies.pop(r_req.request_id, None)
-                        return STATUS_ERROR, None, "generation_changed_during_verify"
-                    if self.states.get(site_name)["state"] != ENABLED:
-                        disabled_wakes += 1
-                        if disabled_wakes >= 2:
-                            if self._pending_verifies.get(r_req.request_id) is rec:
-                                self._pending_verifies.pop(r_req.request_id, None)
-                            return STATUS_ERROR, None, "site_disabled_during_verify"
-                    else:
-                        disabled_wakes = 0
+                try:
+                    disabled_wakes = 0
+                    while not rec["done"]:
+                        rem = budget.remaining()
+                        if rem <= 0:
+                            return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
+                        self._verify_cond.wait(timeout=min(0.2, rem))
+                        if rec["done"]:
+                            break
+                        # Enable/resume (nová generácia) alebo vypnutie počas čakania zneplatní revalidáciu hneď:
+                        # nikdy sa nečaká na deadline. Vypnutie sa vyžaduje dvakrát po sebe, aby krátky blik
+                        # disable+enable (kde platí generation zmena) nevrátil site_disabled namiesto generation.
+                        self._reload_for_verify()
+                        if self.states.generation(site_name) != rec["generation"]:
+                            return STATUS_ERROR, None, "generation_changed_during_verify"
+                        if self.states.state_value(site_name) != ENABLED:
+                            disabled_wakes += 1
+                            if disabled_wakes >= 2:
+                                return STATUS_ERROR, None, "site_disabled_during_verify"
+                        else:
+                            disabled_wakes = 0
+                finally:
+                    if not rec["done"] and self._pending_verifies.get(r_req.request_id) is rec:
+                        self._pending_verifies.pop(r_req.request_id, None)
             finally:
                 self._verify_cond.release()
             if rec["status"] == STATUS_TIMEOUT:
@@ -1451,16 +1647,15 @@ class Gateway:
             self._reload_for_verify()
             if self.states.generation(site_name) != rec["generation"]:
                 return STATUS_ERROR, None, "generation_changed_during_verify"
-            if self.states.get(site_name)["state"] != ENABLED:
+            if self.states.state_value(site_name) != ENABLED:
                 return STATUS_SOURCE_UNAVAILABLE, None, "site_disabled_during_verify"
             now_after = self._clock()
             if self.site_state(site_name, now_after)[0] == SILENT:
                 return STATUS_SOURCE_UNAVAILABLE, None, "source_unavailable:SILENT"
             if fx is None:
-                sources = self.store.sources(bookmaker, now_after, fixtures=False)
-                if sources and not any(v.usable for v in sources):
-                    st_name = (sources[0].state or "STALE").upper()
-                    return STATUS_SOURCE_UNAVAILABLE, None, f"source_unavailable:{st_name}"
+                health = self.store.source_health(bookmaker, now_after)
+                if health is not None and not health[0]:
+                    return STATUS_SOURCE_UNAVAILABLE, None, f"source_unavailable:{health[1]}"
             bad = self._verify_proof(fx, r_req, started_at)
             if bad is not None:
                 # Fixture v store vôbec nie je = dôkaz chýba (error, nie `not_found`): chýbajúci capture sa
@@ -1479,15 +1674,29 @@ class Gateway:
                     and result.error == "gateway_deadline_exceeded" and budget.remaining()):
                 return result
 
-    def _build_plan(self, now: float, peers: dict[str, list]) -> dict[str, Any]:
+    def _build_plan(self, now: float, peers: dict[str, Any], *,
+                    overlap_cache: tuple[str | None, int, dict[str, Any]] | None = None) -> dict[str, Any]:
         """Pod zámkom brány: aj zdroje bez vlastného zámku musia byť serializované s accept/collect."""
         overlap_snap = self.overlap.active_snapshot(now) if self.overlap is not None else None
+        cached_entries = (
+            overlap_cache[2]
+            if (overlap_snap is not None and overlap_cache is not None
+                and overlap_snap.epoch == overlap_cache[0] and overlap_snap.version == overlap_cache[1])
+            else None
+        )
         frags: dict[str, Any] = {}
         for name, foreign in peers.items():
             site = self.sites[name]
             set_overlap = getattr(site.source, "set_overlap", None)
             if set_overlap is not None:
-                set_overlap(self.overlap.book_entries(site.source.info.bookmaker, now) if overlap_snap else None)
+                if overlap_snap is None:
+                    entries = None
+                elif cached_entries is not None:
+                    row = cached_entries.get(name)
+                    entries = row["fixtures"] if row is not None else {}
+                else:
+                    entries = self.overlap.book_entries(site.source.info.bookmaker, now)
+                set_overlap(entries)
             try:
                 frag = site.source.plan(now, foreign) or {}
             except Exception as e:

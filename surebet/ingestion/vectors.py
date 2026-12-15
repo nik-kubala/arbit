@@ -10,8 +10,10 @@ import marshal
 import secrets
 import threading
 from dataclasses import replace
+from hashlib import blake2b
 
 from . import contract as c
+from .store import _clone_fixture
 
 MEDIA = 'application/vnd.surebet.market-vector-v1+ndjson'
 HEADER = 'X-Odds-Vector'
@@ -26,14 +28,15 @@ def _key(row):
     confirmed = row.pop('confirmed_at', None)
     transport = row.pop('transport')
     try:
-        return marshal.dumps(row, 2)
+        raw = marshal.dumps(row, 2)
     except ValueError:
-        return _encode(row).encode()
+        raw = _encode(row).encode()
     finally:
         row['observed_at'] = observed
         if confirmed is not None:
             row['confirmed_at'] = confirmed
         row['transport'] = transport
+    return blake2b(raw, digest_size=16).digest()
 
 
 def encode(batch, basis):
@@ -46,10 +49,22 @@ def encode(batch, basis):
         rows = head['markets']
         index = {}
         for i, row in enumerate(rows):
-            key = _key(row)
+            observed = row.pop('observed_at')
+            confirmed = row.pop('confirmed_at', None)
+            transport = row.pop('transport')
+            try:
+                raw = marshal.dumps(row, 2)
+            except ValueError:
+                raw = _encode(row).encode()
+            key = blake2b(raw, digest_size=16).digest()
             pos = prev.get(key)
             if pos is not None:
-                rows[i] = [pos, row['observed_at'], row.get('confirmed_at'), row['transport']]
+                rows[i] = [pos, observed, confirmed, transport]
+            else:
+                row['observed_at'] = observed
+                if confirmed is not None:
+                    row['confirmed_at'] = confirmed
+                row['transport'] = transport
             index[key] = i
         basis[fixture.id] = index
         yield (_encode(head) + '\n').encode()
@@ -92,6 +107,9 @@ def _market(row, old, texts):
     if (obs == m.observed_at and conf == m.confirmed_at and transport == m.transport
             and type(obs) is type(m.observed_at) and type(conf) is type(m.confirmed_at)):
         return m
+    if type(m) is c.Market:
+        return c.Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics, m.note,
+                        obs, m.source_ts, transport, conf, m.max_age, m.extra)
     return replace(m, observed_at=obs, confirmed_at=conf, transport=transport)
 
 
@@ -100,14 +118,18 @@ def decode(header, rows, basis):
     for fid in batch.removed:
         basis.pop(fid, None)
     fixtures = []
+    texts = {}
     for row in rows:
         if type(row) is not dict or type(row.get('markets')) is not list:
             raise c.ContractError('Chýba vektor trhov')
         values = row.pop('markets')
         head = c._fixture_in(row)
         old = basis.get(head.id, ())
-        texts = {}
         markets = tuple(_market(v, old, texts) for v in values)
-        fixtures.append(replace(head, markets=markets))
+        fixtures.append(_clone_fixture(head, markets=markets))
         basis[head.id] = markets
+    if type(batch) is c.Batch:
+        return c.Batch(batch.bookmaker, batch.source, batch.epoch, batch.seq, batch.kind, batch.at,
+                       batch.health, batch.after, tuple(fixtures), batch.removed, batch.confirmed,
+                       batch.coverage, batch.schema, batch.market_confirmed)
     return replace(batch, fixtures=tuple(fixtures))

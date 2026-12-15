@@ -55,6 +55,13 @@ BOOST_TIMEOUT = (1.0, 2.0)     # spätná väzba je best-effort: visiaci produce
 BOOST_READ_SEC = 5.0           # celé telo POST do tohto času, inak 400 (pomalý klient nedrží vlákno)
 
 
+def _with_health(b: Batch, health: Health) -> Batch:
+    if type(b) is Batch:
+        return Batch(b.bookmaker, b.source, b.epoch, b.seq, b.kind, b.at, health, b.after, b.fixtures,
+                     b.removed, b.confirmed, b.coverage, b.schema, b.market_confirmed)
+    return replace(b, health=health)
+
+
 def _read_body(handler: BaseHTTPRequestHandler, size: int, limit: float) -> bytes | None:
     """Presne `size` bajtov do celkového limitu `limit` s; inak None (neúplné/pomalé telo)."""
     deadline, chunks, left = time.monotonic() + limit, [], size
@@ -133,8 +140,11 @@ def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, 
     except ValueError:
         return 400, {"error": "after"}
     # `mc=1`: čitateľ rozumie `market_confirmed` (starý export parameter ignoruje a pošle celé zápasy)
-    level = {"market_level": True} if query.get("mc") == "1" else {}
-    batch = store.changes(query.get("bookmaker", ""), query.get("source", ""), query.get("epoch"), after, **level)
+    bk, src_name, ep = query.get("bookmaker", ""), query.get("source", ""), query.get("epoch")
+    if query.get("mc") == "1":
+        batch = store.changes(bk, src_name, ep, after, market_level=True)
+    else:
+        batch = store.changes(bk, src_name, ep, after)
     if batch is None:
         return 404, {"error": "unknown_source"}
     return 200, batch
@@ -508,9 +518,9 @@ class RemoteAdapter(Adapter):
                          Health(False, state, (*dup, why)))
         skew = clock_skew(b.at, sent, self._clock())
         if dup:
-            b = replace(b, health=Health(False, "duplicate_producer", dup, b.health.ttl))
+            b = _with_health(b, Health(False, "duplicate_producer", dup, b.health.ttl))
         elif not math.isfinite(skew) or abs(skew) > MAX_CLOCK_SKEW_SEC:
-            b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
+            b = _with_health(b, Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
         self._cursor[name] = (b.epoch, b.seq)
         return b
 

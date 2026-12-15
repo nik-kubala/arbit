@@ -26,6 +26,30 @@ from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, 
 
 APPLIED, DUPLICATE, GAP, REJECTED = "applied", "duplicate", "gap", "rejected"
 NO_SNAPSHOT = "no_snapshot"
+_TOMB_MIN_KEEP = 16
+_TOMB_TTL_SEC = 100.0
+_FIXTURE_SLOTS = Fixture.__slots__
+_SENTINEL = object()
+_OBJ_NEW = object.__new__
+_OBJ_SET = object.__setattr__
+
+
+def _clone_fixture(fx: Fixture, *, confirmed_at=_SENTINEL, markets=_SENTINEL) -> Fixture:
+    if type(fx) is not Fixture:
+        kw = {}
+        if confirmed_at is not _SENTINEL:
+            kw["confirmed_at"] = confirmed_at
+        if markets is not _SENTINEL:
+            kw["markets"] = markets
+        return replace(fx, **kw)
+    out = _OBJ_NEW(Fixture)
+    for slot in _FIXTURE_SLOTS:
+        _OBJ_SET(out, slot, getattr(fx, slot))
+    if confirmed_at is not _SENTINEL:
+        _OBJ_SET(out, "confirmed_at", confirmed_at)
+    if markets is not _SENTINEL:
+        _OBJ_SET(out, "markets", markets)
+    return out
 
 
 def _confirmation_current(fx: Fixture, now: float) -> bool:
@@ -107,7 +131,10 @@ class _Entry:
 
 class _Source:
     __slots__ = ("bookmaker", "source", "epoch", "seq", "health", "at", "received", "gap", "ahead", "entries",
-                 "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev", "continuity")
+                 "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev", "continuity",
+                 "_tomb_at", "_changed", "_mconf_entries", "_last_rev", "_entries_ver", "_fixtures_cache",
+                 "_fixtures_ver", "_tokens_cache", "_revisions_cache", "_ident_cache_key", "_rejects_ver",
+                 "_rejects_cache", "_rejects_cache_ver")
 
     def __init__(self, bookmaker: str, source: str):
         self.bookmaker, self.source = bookmaker, source
@@ -125,6 +152,19 @@ class _Source:
         self.coverage: Coverage | None = None
         self.counters: Counter = Counter()
         self.rejects: deque = deque(maxlen=50)  # (čas, čo, dôvod)
+        self._tomb_at: dict[str, float] = {}
+        self._changed: dict[str, int] = {}
+        self._mconf_entries: dict[str, int] = {}
+        self._last_rev = 0
+        self._entries_ver = 0
+        self._fixtures_cache: tuple[Fixture, ...] = ()
+        self._fixtures_ver = -1
+        self._tokens_cache: dict[str, tuple[str, int, int]] | None = None
+        self._revisions_cache: dict[str, tuple[int, str, int]] | None = None
+        self._ident_cache_key: tuple[int, int] | None = None
+        self._rejects_ver = 0
+        self._rejects_cache: tuple = ()
+        self._rejects_cache_ver = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,10 +231,10 @@ class OddsStore:
                                         f"{src.ahead[0]}/{src.ahead[1]}")
                 keep = {f.id for f in b.fixtures if isinstance(getattr(f, "id", None), str)}
                 for fid in [i for i in src.entries if i not in keep]:
-                    self._drop(src, fid)
+                    self._drop(src, fid, now)
                 if src.entries:     # resync: snímka po predošlom stave nemusí znamenať ten istý stav zápasu
                     for fid in src.entries:     # delta čitateľovi pošle removed + zápas = reset spojitosti
-                        self._tomb(src, fid)
+                        self._tomb(src, fid, now)
                 src.gap = src.ahead = None
                 src.counters["snapshots"] += 1
             else:
@@ -212,17 +252,22 @@ class OddsStore:
                     return Applied(GAP, src.gap)
                 src.counters["deltas"] += 1
                 for fid in b.removed:
-                    self._drop(src, fid)
+                    self._drop(src, fid, now)
                 for fid, at in b.confirmed:
                     e = src.entries.get(fid)
                     if e is None:
                         src.counters["confirmed_unknown"] += 1
                     elif at > e.fixture.confirmed_at:
                         if not _confirmation_current(e.fixture, now):
-                            self._tomb(src, fid)
+                            self._tomb(src, fid, now)
                             e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
-                        e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
-                        e.revision = (e.crev, b.epoch, b.seq)
+                        crev = self._bump()
+                        e.fixture, e.crev = _clone_fixture(e.fixture, confirmed_at=at), crev
+                        e.revision = (crev, b.epoch, b.seq)
+                        src._changed.pop(fid, None)
+                        src._changed[fid] = crev
+                        src._last_rev = crev
+                        self._dirty(src)
                 if b.market_confirmed:
                     self._market_confirmed(src, b, now, validated)
             seen_in_batch: dict[str, float] = {}
@@ -250,6 +295,8 @@ class OddsStore:
             src.received = min(now, b.at) if b.at > 0 else now
             if b.coverage is not None:
                 src.coverage = b.coverage
+            if len(src.tombs) > _TOMB_MIN_KEEP:
+                self._prune_tombs(src, now)
             return Applied(APPLIED)
 
     def _market_confirmed(self, src: _Source, batch: Batch, now: float, validated: dict | None) -> None:
@@ -262,17 +309,30 @@ class OddsStore:
             if e is None:
                 src.counters["market_confirmed_unknown"] += len(moves)
                 continue
-            markets = list(e.fixture.markets)
-            index = {str(m.id): i for i, m in enumerate(markets)}
+            mkts = e.fixture.markets
+            if len(moves) <= 4:
+                wanted = {mid for mid, _ in moves}
+                index: dict[str, int] = {}
+                for i, m in enumerate(mkts):
+                    mid_s = m.id if type(m.id) is str else str(m.id)
+                    if mid_s in wanted:
+                        index[mid_s] = i
+                        if len(index) == len(wanted):
+                            break
+            else:
+                index = {m.id if type(m.id) is str else str(m.id): i for i, m in enumerate(mkts)}
+            markets = None
             moved = []
             for mid, at in moves:
                 i = index.get(mid)
-                current = None if i is None else markets[i].confirmed_at
+                m = None if i is None else (markets[i] if markets is not None else mkts[i])
+                current = None if m is None else m.confirmed_at
                 if current is None:      # neznámy trh alebo trh bez vlastného času: nič sa nedomýšľa
                     src.counters["market_confirmed_unknown"] += 1
                 elif at > current:
                     # Aj 50-tisíc potvrdení v jednej dávke. Neskúmaj polia dataclass pre každý trh.
-                    m = markets[i]
+                    if markets is None:
+                        markets = list(mkts)
                     markets[i] = (Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics,
                                          m.note, m.observed_at, m.source_ts, m.transport, at, m.max_age, m.extra)
                                   if type(m) is Market else replace(m, confirmed_at=at))
@@ -282,15 +342,31 @@ class OddsStore:
             if not moved:
                 continue
             if not _confirmation_current(e.fixture, now):
-                self._tomb(src, fid)
+                self._tomb(src, fid, now)
                 e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
             rev = self._bump()
-            e.fixture, e.mrev = replace(e.fixture, markets=tuple(markets)), rev
+            e.fixture, e.mrev = _clone_fixture(e.fixture, markets=tuple(markets)), rev
             e.revision = (rev, batch.epoch, batch.seq)
-            if e.mconf is None:
-                e.mconf = {}
+            mconf = e.mconf
+            if mconf is None:
+                mconf = e.mconf = {}
             for mid in moved:
-                e.mconf[mid] = rev
+                mconf.pop(mid, None)
+                mconf[mid] = rev
+            if src.tomb_floor and len(mconf) > 1:
+                floor = src.tomb_floor
+                while mconf:
+                    k0 = next(iter(mconf))
+                    if mconf[k0] <= floor:
+                        del mconf[k0]
+                    else:
+                        break
+            src._mconf_entries.pop(fid, None)
+            src._mconf_entries[fid] = rev
+            src._changed.pop(fid, None)
+            src._changed[fid] = rev
+            src._last_rev = rev
+            self._dirty(src)
             src.counters["market_confirmed"] += len(moved)
             if validated is not None:
                 validated[fid] = e.fixture
@@ -310,6 +386,12 @@ class OddsStore:
         if src.ahead is None or src.ahead[0] != b.epoch or b.seq > src.ahead[1]:
             src.ahead = (b.epoch, b.seq)
 
+    def _dirty(self, src: _Source) -> None:
+        src._entries_ver += 1
+        src._fixtures_cache = ()
+        src._tokens_cache = None
+        src._revisions_cache = None
+
     def _bump(self) -> int:
         self._rev += 1
         return self._rev
@@ -320,28 +402,78 @@ class OddsStore:
     def _reject(self, src: _Source, now: float, why: str) -> Applied:
         src.counters["rejected_batches"] += 1
         src.rejects.append((now, "batch", why))
+        src._rejects_ver += 1
         if not src.gap:
             src.gap = f"rejected_batch: {why}"     # odmietnutá dávka = stratená dávka
         return Applied(REJECTED, why)
 
     def reject(self, bookmaker: str, source: str, why: str) -> Applied:
-        """Dávka, ktorá sa nedala ani prečítať (príjem dashboardu): ako odmietnutá – zdroj čaká na snapshot."""
+        """Dávka, ktorá sa nedala ani prečíť (príjem dashboardu): ako odmietnutá – zdroj čaká na snapshot."""
         with self._lock:
             src = self._source(bookmaker, source)
             return self._reject(src, self._clock(), why)
 
-    def _tomb(self, src: _Source, fid: str) -> None:
-        src.tombs.pop(fid, None)
-        src.tombs[fid] = self._bump()
-        while len(src.tombs) > self._tombstones:
-            src.tomb_floor = src.tombs.pop(next(iter(src.tombs)))
+    def _trim_changed_to_floor(self, src: _Source) -> None:
+        floor = src.tomb_floor
+        changed = src._changed
+        while changed:
+            fid = next(iter(changed))
+            if changed[fid] <= floor:
+                del changed[fid]
+            else:
+                break
+        mconfs = src._mconf_entries
+        entries = src.entries
+        while mconfs:
+            fid = next(iter(mconfs))
+            if mconfs[fid] <= floor:
+                del mconfs[fid]
+                e = entries.get(fid)
+                if e is not None and e.mrev <= floor:
+                    e.mconf = None
+            else:
+                break
 
-    def _drop(self, src: _Source, fid: str) -> None:
+    def _prune_tombs(self, src: _Source, now: float) -> None:
+        cutoff = now - _TOMB_TTL_SEC
+        tombs = src.tombs
+        tomb_at = src._tomb_at
+        trimmed = False
+        while len(tombs) > _TOMB_MIN_KEEP:
+            oldest_fid = next(iter(tombs))
+            if tomb_at.get(oldest_fid, now) >= cutoff:
+                break
+            src.tomb_floor = tombs.pop(oldest_fid)
+            tomb_at.pop(oldest_fid, None)
+            trimmed = True
+        if trimmed:
+            self._trim_changed_to_floor(src)
+
+    def _tomb(self, src: _Source, fid: str, now: float | None = None) -> None:
+        rev = self._bump()
+        src.tombs.pop(fid, None)
+        src.tombs[fid] = rev
+        src._tomb_at.pop(fid, None)
+        src._tomb_at[fid] = self._clock() if now is None else now
+        src._last_rev = rev
+        trimmed = False
+        while len(src.tombs) > self._tombstones:
+            oldest_fid = next(iter(src.tombs))
+            src.tomb_floor = src.tombs.pop(oldest_fid)
+            src._tomb_at.pop(oldest_fid, None)
+            trimmed = True
+        if trimmed:
+            self._trim_changed_to_floor(src)
+
+    def _drop(self, src: _Source, fid: str, now: float | None = None) -> None:
         entry = src.entries.pop(fid, None)
         if entry is None:
             return
+        src._changed.pop(fid, None)
+        src._mconf_entries.pop(fid, None)
+        self._dirty(src)
         self._index_fixture(src, entry.fixture, False)
-        self._tomb(src, fid)
+        self._tomb(src, fid, now)
 
     def _upsert(self, src: _Source, fx: Fixture, now: float, batch: Batch) -> Fixture | None:
         bad = fixture_problems(fx)
@@ -349,15 +481,17 @@ class OddsStore:
             src.counters["rejected_fixtures"] += 1
             fid = getattr(fx, "id", None)
             src.rejects.append((now, f"fixture {fid!r}", "; ".join(bad)))
+            src._rejects_ver += 1
             if isinstance(fid, str):
-                self._drop(src, fid)               # starý stav nesmie prežiť ako platný
+                self._drop(src, fid, now)               # starý stav nesmie prežiť ako platný
             return None
         bad = bad_markets(fx)
         if bad:
             src.counters["rejected_markets"] += len(bad)
             for mid, why in list(bad.items())[:5]:
                 src.rejects.append((now, f"market {fx.id}/{mid}", "; ".join(why)))
-            fx = replace(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
+            src._rejects_ver += 1
+            fx = _clone_fixture(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
         rev = self._bump()
         old = src.entries.get(fx.id)
         if self._identity is not None:
@@ -383,23 +517,48 @@ class OddsStore:
                     and _confirmation_current(a, now)):
                 continuity = old.continuity
             else:
-                self._tomb(src, fx.id)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte
+                self._tomb(src, fx.id, now)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte
         src.entries[fx.id] = _Entry(fx, rev, rev, continuity, (rev, batch.epoch, batch.seq))
+        src._mconf_entries.pop(fx.id, None)
+        src._changed.pop(fx.id, None)
+        src._changed[fx.id] = rev
+        if rev > src._last_rev:
+            src._last_rev = rev
+        self._dirty(src)
         # Tomb po odstránení ostáva aj po opätovnom pridaní: delta ho pošle ako `removed` a čitateľ
         # zápas pridá nanovo (reset spojitosti). Starý producent ho mazal, takže re-add splynul s updatom.
         return fx
 
     def _index_fixture(self, src: _Source, fx: Fixture, add: bool) -> None:
-        if self._identity is None:
+        ident = self._identity
+        if ident is None:
             return
         key = (src.bookmaker, src.source, fx.id)
-        for bucket in identity_index_keys(src.bookmaker, fx):
-            if add:
-                self._identity.setdefault(bucket, set()).add(key)
-            elif (members := self._identity.get(bucket)) is not None:
-                members.discard(key)
-                if not members:
-                    del self._identity[bucket]
+        if add:
+            for bucket in identity_index_keys(src.bookmaker, fx):
+                cur = ident.get(bucket)
+                if cur is None:
+                    ident[bucket] = key
+                elif type(cur) is tuple:
+                    if cur != key:
+                        ident[bucket] = {cur, key}
+                else:
+                    cur.add(key)
+        else:
+            for bucket in identity_index_keys(src.bookmaker, fx):
+                cur = ident.get(bucket)
+                if cur is None:
+                    continue
+                if type(cur) is tuple:
+                    if cur == key:
+                        del ident[bucket]
+                else:
+                    cur.discard(key)
+                    n = len(cur)
+                    if n == 1:
+                        ident[bucket] = next(iter(cur))
+                    elif n == 0:
+                        del ident[bucket]
 
     def identity_candidates(self, sport: str, live: bool, start: float, refs, now: float,
                             *, native_ids=(), names=()) -> list[tuple[str, str, Fixture]]:
@@ -407,11 +566,17 @@ class OddsStore:
         Zámerne bez filtra veku hlavičky: vypršaná hlavička nesmie skryť čerstvý trh ani rozpor
         v externom ID (konzervatívne – viac kandidátov, menej overení)."""
         with self._lock:
-            if self._identity is None:
+            ident = self._identity
+            if ident is None:
                 return []
             keys = set()
             for key in candidate_index_keys(sport, live, start, refs, native_ids, names):
-                keys.update(self._identity.get(key, ()))
+                cur = ident.get(key)
+                if cur is not None:
+                    if type(cur) is tuple:
+                        keys.add(cur)
+                    else:
+                        keys.update(cur)
             usable = {}
             out = []
             for book, source, fid in keys:
@@ -426,6 +591,8 @@ class OddsStore:
     # ------------------------------------------------------------------ čítanie
 
     def _usable(self, src: _Source, now: float) -> tuple[bool, tuple[str, ...]]:
+        if not src.gap and src.health.usable and (not src.received or now - src.received <= src.health.ttl):
+            return True, ()
         reasons = []
         if src.gap:
             reasons.append(src.gap)
@@ -445,10 +612,17 @@ class OddsStore:
             entry = src.entries.get(fixture_id)
             if entry is None:
                 return None
-            if not entry.fixture.live and any(self._sources[book, key].entries[fid].fixture.live
-                                              for book, key, fid in (self._identity or {}).get(
-                                                  ("native", bookmaker, fixture_id), ())):
-                return None
+            if not entry.fixture.live and self._identity is not None:
+                cur = self._identity.get(("native", bookmaker, fixture_id))
+                if cur is not None:
+                    if type(cur) is tuple:
+                        book, key, fid = cur
+                        if self._sources[book, key].entries[fid].fixture.live:
+                            return None
+                    else:
+                        for book, key, fid in cur:
+                            if self._sources[book, key].entries[fid].fixture.live:
+                                return None
             return entry.fixture, src.received + src.health.ttl, self._token(src, entry)
 
     def authoritative_fixture(self, bookmaker: str, source: str, fixture_id: str, now: float, *,
@@ -459,9 +633,16 @@ class OddsStore:
         pri zhode použije rovnaký stabilný kľúč ako `bridge._chosen`.
         `fixture()` ostáva surová kópia pre Inspector; toto je autorita pre scanner."""
         with self._lock:
-            pairs = ((book, name) for book, name, _ in
-                     self._identity.get(("native", bookmaker, fixture_id), ())) if self._identity is not None else (
-                         pair for pair in self._sources if pair[0] == bookmaker)
+            if self._identity is not None:
+                cur = self._identity.get(("native", bookmaker, fixture_id))
+                if cur is None:
+                    pairs = ()
+                elif type(cur) is tuple:
+                    pairs = ((cur[0], cur[1]),)
+                else:
+                    pairs = ((book, name) for book, name, _ in cur)
+            else:
+                pairs = (pair for pair in self._sources if pair[0] == bookmaker)
             winner = None       # (zápas, zdroj, deadline, token)
             live_elsewhere = False
             for pair in pairs:
@@ -486,27 +667,93 @@ class OddsStore:
     def _token(self, src: _Source, entry: _Entry) -> tuple[str, int, int]:
         return self.id, src.continuity, entry.continuity
 
+    def _src_fixtures(self, src: _Source) -> tuple[Fixture, ...]:
+        if src._fixtures_ver != src._entries_ver:
+            src._fixtures_cache = tuple(e.fixture for e in src.entries.values())
+            src._fixtures_ver = src._entries_ver
+        return src._fixtures_cache
+
+    def fixtures_by_bookmaker(self) -> list[tuple[str, tuple[Fixture, ...]]]:
+        """Ľahký pohľad (stávkovka, n-tica zápasov) pre plánovač brány bez stavania SourceView."""
+        with self._lock:
+            return [(src.bookmaker, self._src_fixtures(src)) for src in self._sources.values()]
+
+    def find_fixture(self, bookmaker: str, fixture_id: str, now: float | None = None) -> Fixture | None:
+        """O(1) vyhľadanie aktuálneho zápasu v použiteľnom prúde stávkovky."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            for (bk, _), src in self._sources.items():
+                if bk == bookmaker and self._usable(src, now)[0]:
+                    entry = src.entries.get(fixture_id)
+                    if entry is not None:
+                        return entry.fixture
+            return None
+
+    def entry_fixture(self, bookmaker: str, source: str, fixture_id: str) -> Fixture | None:
+        """Aktuálny uložený zápas konkrétneho prúdu bez ohľadu na použiteľnosť (interné zosúladenie)."""
+        with self._lock:
+            src = self._sources.get((bookmaker, source))
+            if src is None:
+                return None
+            entry = src.entries.get(fixture_id)
+            return None if entry is None else entry.fixture
+
+    def source_health(self, bookmaker: str, now: float | None = None) -> tuple[bool, str] | None:
+        """Stav použiteľnosti stávkovky bez kopírovania zápasov a počítadiel."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            first_state: str | None = None
+            for (bk, _), src in self._sources.items():
+                if bk != bookmaker:
+                    continue
+                usable, _ = self._usable(src, now)
+                if usable:
+                    return True, "HEALTHY"
+                if first_state is None:
+                    st = "gap" if src.gap else src.health.state
+                    first_state = (st or "STALE").upper()
+            if first_state is None:
+                return None
+            return False, first_state
+
     def sources(self, bookmaker: str | None = None, now: float | None = None,
                 *, fixtures: bool = True) -> list[SourceView]:
         with self._lock:
             now = self._clock() if now is None else now
             out = []
+            ident = self._identity is not None
+            cid = self.id
             for src in self._sources.values():
                 if bookmaker is not None and src.bookmaker != bookmaker:
                     continue
                 usable, reasons = self._usable(src, now)
+                if fixtures:
+                    fx_tuple = self._src_fixtures(src)
+                    if ident and usable:
+                        ckey = (src.continuity, src._entries_ver)
+                        if src._ident_cache_key != ckey:
+                            scont = src.continuity
+                            src._tokens_cache = {fid: (cid, scont, entry.continuity) for fid, entry in src.entries.items()}
+                            src._revisions_cache = {fid: entry.revision for fid, entry in src.entries.items()}
+                            src._ident_cache_key = ckey
+                        tokens_val, revs_val = src._tokens_cache, src._revisions_cache
+                    else:
+                        tokens_val = revs_val = None
+                else:
+                    fx_tuple = ()
+                    tokens_val = revs_val = None
+                if src._rejects_cache_ver != src._rejects_ver:
+                    src._rejects_cache = tuple(src.rejects)
+                    src._rejects_cache_ver = src._rejects_ver
                 out.append(SourceView(
                     src.bookmaker, src.source, usable, src.health.state if usable or not src.gap else "gap",
                     reasons, now - src.received if src.received else None,
-                    tuple(e.fixture for e in src.entries.values()) if fixtures else (),
-                    src.coverage, dict(src.counters),
-                    tuple(src.rejects), src.epoch, src.seq,
+                    fx_tuple, src.coverage, dict(src.counters),
+                    src._rejects_cache, src.epoch, src.seq,
                     src.received + src.health.ttl if src.received else None,
-                    {fid: self._token(src, entry) for fid, entry in src.entries.items()}
-                    if fixtures and self._identity is not None and usable else None,
+                    tokens_val,
                     src.at if src.received else None,
-                    {fid: entry.revision for fid, entry in src.entries.items()}
-                    if fixtures and self._identity is not None and usable else None))
+                    revs_val))
             return out
 
     def needs_snapshot(self, bookmaker: str, source: str) -> bool:
@@ -563,19 +810,57 @@ class OddsStore:
             if (epoch != self.id or after is None
                     or not src.tomb_floor <= after <= self._rev or after < src.base_rev):
                 return Batch(bookmaker, source, self.id, self._rev, SNAPSHOT, now, health,
-                             fixtures=tuple(e.fixture for e in src.entries.values()), coverage=src.coverage)
+                             fixtures=self._src_fixtures(src), coverage=src.coverage)
+            if after >= src._last_rev:
+                return Batch(bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
+                             coverage=src.coverage)
             fixtures, confirmed, market_confirmed = [], [], []
-            for fid, e in src.entries.items():
+            entries = src.entries
+            for fid, max_rev in reversed(src._changed.items()):
+                if max_rev <= after:
+                    break
+                e = entries[fid]
                 if e.rev > after or (e.mrev > after and not market_level):
                     fixtures.append(e.fixture)
                     continue
                 if e.crev > after:
                     confirmed.append((fid, e.fixture.confirmed_at))
-                if e.mrev > after:
-                    times = {str(m.id): m.confirmed_at for m in e.fixture.markets}
-                    market_confirmed.extend((fid, mid, times[mid]) for mid, rev in e.mconf.items()
-                                            if rev > after and times.get(mid) is not None)
+                if e.mrev > after and e.mconf:
+                    moved_mids = []
+                    for mid, m_rev in reversed(e.mconf.items()):
+                        if m_rev <= after:
+                            break
+                        moved_mids.append(mid)
+                    if moved_mids:
+                        if len(moved_mids) <= 4:
+                            wanted = set(moved_mids)
+                            found_times: dict[str, float] = {}
+                            for m in e.fixture.markets:
+                                mid_s = m.id if type(m.id) is str else str(m.id)
+                                if mid_s in wanted and m.confirmed_at is not None:
+                                    found_times[mid_s] = m.confirmed_at
+                                    if len(found_times) == len(wanted):
+                                        break
+                            for mid in reversed(moved_mids):
+                                if (at := found_times.get(mid)) is not None:
+                                    market_confirmed.append((fid, mid, at))
+                        else:
+                            times = {m.id if type(m.id) is str else str(m.id): m.confirmed_at for m in e.fixture.markets}
+                            for mid in reversed(moved_mids):
+                                if (at := times.get(mid)) is not None:
+                                    market_confirmed.append((fid, mid, at))
+            if len(fixtures) > 1:
+                fixtures.reverse()
+            if len(confirmed) > 1:
+                confirmed.reverse()
+            removed = []
+            for fid, rev in reversed(src.tombs.items()):
+                if rev <= after:
+                    break
+                removed.append(fid)
+            if len(removed) > 1:
+                removed.reverse()
             return Batch(bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
                          fixtures=tuple(fixtures), confirmed=tuple(confirmed),
-                         removed=tuple(i for i, rev in src.tombs.items() if rev > after), coverage=src.coverage,
+                         removed=tuple(removed), coverage=src.coverage,
                          market_confirmed=tuple(market_confirmed))

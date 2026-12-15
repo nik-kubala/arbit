@@ -289,12 +289,13 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
     """
     if fx is None:
         return {}, False, False
-    want_m = set(market_ids)
-    want_s = set(selection_ids)
-    selected_markets: list[Market] = [m for m in fx.markets if not want_m or m.id in want_m]
+    want_m = set(market_ids) if market_ids else ()
+    want_s = set(selection_ids) if selection_ids else ()
     out: dict[str, dict[str, Any]] = {}
     found_selections: set[str] = set()
-    for m in selected_markets:
+    for m in fx.markets:
+        if want_m and m.id not in want_m:
+            continue
         at, provenance = market_confirmed_at(fx, m)
         trusted = market_confirmation_trusted(fx, m)
         prices: dict[str, float | None] = {}
@@ -313,7 +314,7 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
             "prices": prices,
             "selection_statuses": statuses,
         }
-    matched_markets = (want_m <= set(out.keys())) if want_m else bool(out)
+    matched_markets = (want_m <= out.keys()) if want_m else bool(out)
     matched_selections = (want_s <= found_selections) if want_s else bool(out)
     return out, matched_markets, matched_selections
 
@@ -327,19 +328,40 @@ def fixture_satisfies_fresh_enough(fx: Fixture | None, req: RefreshRequest, now:
         return False
     if fx.start is not None and fx.start <= now:
         return False        # spustený zápas nie je PREMATCH cieľ – skratka nesmie potvrdiť zastaranú cenu
-    markets_map, ok_m, ok_s = extract_market_confirmations(
-        fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
-    if not ok_m or not ok_s or not markets_map:
+    want_m = set(req.market_ids) if req.market_ids else ()
+    want_s = set(req.selection_ids) if req.selection_ids else ()
+    seen_m: set[str] | None = set() if want_m else None
+    found_s: set[str] | None = set() if want_s else None
+    has_any = False
+    max_age_req = req.max_confirmed_age_sec
+    fx_max_age = fx.max_age
+    for m in fx.markets:
+        if want_m and m.id not in want_m:
+            continue
+        has_any = True
+        if seen_m is not None:
+            seen_m.add(m.id)
+        if m.status != OPEN or not market_confirmation_trusted(fx, m):
+            return False
+        at, _ = market_confirmed_at(fx, m)
+        if at is None:
+            return False
+        age = now - at
+        if not (0 <= age <= max_age_req):
+            return False
+        eff_age = m.max_age if m.max_age is not None else fx_max_age
+        if not _is_finite_num(eff_age) or eff_age <= 0 or age > eff_age:
+            return False
+        if found_s is not None:
+            for s in m.selections:
+                if s.offered:
+                    found_s.add(s.id)
+    if not has_any:
         return False
-    by_id = {m.id: m for m in fx.markets}
-    for mid, info in markets_map.items():
-        at = info.get("confirmed_at")
-        if info["status"] != OPEN or not info.get("confirmation_trusted") or at is None or not 0 <= now - at <= req.max_confirmed_age_sec:
-            return False
-        m_obj = by_id.get(mid)
-        eff_age = (m_obj.max_age if m_obj is not None and m_obj.max_age is not None else fx.max_age)
-        if not _is_finite_num(eff_age) or eff_age <= 0 or now - at > eff_age:
-            return False
+    if want_m and not (want_m <= seen_m):
+        return False
+    if want_s and not (want_s <= found_s):
+        return False
     return True
 
 
@@ -364,6 +386,7 @@ class RefreshCoordinator:
         self._lock = threading.Lock()
         self._inflight: dict[tuple, tuple[threading.Event, list[RefreshResult | None]]] = {}
         self._last_done: dict[tuple[str, str], float] = {}
+        self._prune_ops = 0
 
     def execute(self, req: RefreshRequest, *,
                 get_current: Callable[[], Fixture | None],
@@ -420,20 +443,21 @@ class RefreshCoordinator:
             if existing is not None:
                 wait_pair = existing
             else:
-                last_at = self._last_done.get(key, 0.0)
-                if (not req.requires_new_source_confirmation and self._cooldown_sec > 0
-                        and 0.0 <= (t0 - last_at) < self._cooldown_sec):
-                    m_map, ok_m, ok_s = extract_market_confirmations(
-                        current_fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
-                    return RefreshResult(
-                        request_id=req.request_id, candidate_id=req.candidate_id,
-                        bookmaker=req.bookmaker, fixture_id=req.fixture_id,
-                        status=STATUS_COOLDOWN, source_state=source_state,
-                        elapsed_ms=int((self._clock() - t0) * 1000),
-                        fixture_confirmed_at=current_fx.confirmed_at if current_fx else None,
-                        markets=m_map, matched_requested_markets=ok_m, matched_requested_selections=ok_s,
-                        error="cooldown_active",
-                    )
+                last_at = self._last_done.get(key)
+                if last_at is not None and not req.requires_new_source_confirmation and self._cooldown_sec > 0:
+                    if 0.0 <= (t0 - last_at) < self._cooldown_sec:
+                        m_map, ok_m, ok_s = extract_market_confirmations(
+                            current_fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
+                        return RefreshResult(
+                            request_id=req.request_id, candidate_id=req.candidate_id,
+                            bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+                            status=STATUS_COOLDOWN, source_state=source_state,
+                            elapsed_ms=int((self._clock() - t0) * 1000),
+                            fixture_confirmed_at=current_fx.confirmed_at if current_fx else None,
+                            markets=m_map, matched_requested_markets=ok_m, matched_requested_selections=ok_s,
+                            error="cooldown_active",
+                        )
+                    self._last_done.pop(key, None)
                 wait_pair = (threading.Event(), [None])
                 self._inflight[proof_key] = wait_pair
                 is_owner = True
@@ -498,7 +522,22 @@ class RefreshCoordinator:
             with self._lock:
                 box[0] = result
                 self._inflight.pop(proof_key, None)
-                if dispatched:
-                    self._last_done[key] = self._clock()
+                if dispatched and self._cooldown_sec > 0:
+                    done_at = self._clock()
+                    self._last_done.pop(key, None)
+                    self._last_done[key] = done_at
+                    cutoff = done_at - self._cooldown_sec
+                    while self._last_done:
+                        k0 = next(iter(self._last_done))
+                        if self._last_done[k0] <= cutoff:
+                            del self._last_done[k0]
+                        else:
+                            break
+                    self._prune_ops += 1
+                    if self._prune_ops >= 64 and len(self._last_done) > 32:
+                        self._prune_ops = 0
+                        stale = [k for k, ts in self._last_done.items() if ts <= cutoff]
+                        for k in stale:
+                            del self._last_done[k]
                 ev.set()
         return result
