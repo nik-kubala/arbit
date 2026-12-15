@@ -564,6 +564,154 @@ def test_risk_without_stakes_enforces_eur_and_daily_cap():
                     assert [r["field"] for r in exc.extra["reasons"]] == ["policy_daily_cap"], exc.extra
 
 
+def test_concurrent_inflight_holds_enforce_daily_limits():
+    """In-flight holds of OTHER open operations must count toward daily_limit
+    and daily_cap (EUR only) so two concurrent ops cannot exceed daily limits,
+    while own op holds remain excluded (no self-block) and negative caps fail closed."""
+    fx = Fx()
+    now = us(2026, 12, 15, 12)
+    fx.db.execute(
+        "INSERT INTO accounts(id,book,alias,currency,scale,status,version,reconciled_us) "
+        "VALUES('a3','nike','A3','EUR',2,'active',1,NULL)"
+    )
+    snap1 = {"sport": "football", "home": "A", "away": "B", "canonical_market": "1x2",
+             "event_id": "evH1", "start": 100, "legs": []}
+    fx.db.execute(
+        "INSERT INTO operations(id,origin,key,state,version,created_us,approved_plan,snapshot,closed_us) "
+        "VALUES('opH1','scanner','kH1','reserved',1,?,NULL,?,NULL)",
+        (now - 10_000, json.dumps(snap1))
+    )
+    for idx, (tid, aid, bk, outc, amt) in enumerate([("th1", "a1", "fortuna", "home", 1200), ("th2", "a3", "nike", "away", 1300)]):
+        fx.db.execute(
+            "INSERT INTO tickets(id,op,ordinal,account,plan_rev,native,planned_minor,planned_odds,submission,result,version) "
+            "VALUES(?,?,?,?,NULL,?,?,'2','awaiting_manual','none',1)",
+            (tid, "opH1", idx, aid, json.dumps({"bookmaker": bk, "outcome": outc}), amt)
+        )
+        fx.db.execute("INSERT INTO holds VALUES(?,'reserved',?,?,?)", (tid, amt, now, now + 60_000_000))
+        fx.event("reserve", now, account=aid, ticket=tid, op="opH1",
+                 entries=[{"kind": "reserve", "held": amt}])
+    row2 = {"event_id": "evH2", "sport": "football", "home": "C", "away": "D", "start": 200,
+            "legs": [LEG("fortuna", "home", "fxH3"), LEG("nike", "away", "fxH4")]}
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1) opH1 holds 2 tickets / 25 EUR -> opH2 must be blocked by BOTH daily_limit=2 and daily_cap=25
+        env = owner_policy(tmp, leg_limit=15, daily_limit=2, daily_cap=25, start="00:00", end="23:59", spacing=0, two_only=True)
+        with patch.dict(os.environ, env):
+            b2, _ = P.policy_check(fx.db, row2, now, stakes_cents=[1200, 1300], exclude_op="opH2")
+            fields = {b["field"] for b in b2}
+            assert "policy_daily_limit" in fields and "policy_daily_cap" in fields, b2
+            # Own op (opH1) must NOT self-block against its own holds
+            row1 = {"event_id": "evH1", "sport": "football", "home": "A", "away": "B", "start": 100,
+                    "legs": [LEG("fortuna", "home", "fxH1"), LEG("nike", "away", "fxH2")]}
+            b1, _ = P.policy_check(fx.db, row1, now, stakes_cents=[1200, 1300], exclude_op="opH1")
+            assert not b1, b1
+            # Realized daily_summary must STILL report 0 accepted and 0 turnover_cents (holds are not realized turnover)
+            ds = P.daily_summary(fx.db, {}, now)["placed_vs_limit"]
+            assert ds["count"] == 0 and ds["turnover_cents"] == 0, ds
+        # 2) Negative explicit policy caps must fail closed (policy_invalid)
+        b_neg, _ = P.policy_check(fx.db, row2, now, stakes_cents=[100, 100], exclude_op="opH1",
+                                  policy={"leg_limit": -1, "stake": 25, "daily_cap": -5, "daily_limit": 4, "two_only": True})
+        assert any(b["field"] == "policy_invalid" for b in b_neg), b_neg
+
+
+def test_same_direction_exposure_symmetry_and_external_fixture():
+    """Verify match exposure symmetry & completeness:
+    1) record_external (no snapshot.legs) matched by (bookmaker, fixture) blocks opposite exposure & counts in _overlap;
+    2) bookmaker aliases ('fortuna' vs 'FortunaSK', 'NikéSK' vs 'NikeSK') match canonically;
+    3) multi-leg same-bookmaker ops never collapse a known conflict to 'unknown';
+    4) intra-op same-bookmaker opposite legs block, while 2-way/3-way distinct-book arb legs never self-block;
+    5) swapped home/away orientation aligns team direction symmetrically;
+    6) double-chance 'home_or_away' (12) maps to 'unknown', while '1X'/'X2' work without semantics."""
+    from surebet.inspector.redesign import bettracker_guided as G
+
+    assert P.direction(None, "home_or_away") == "unknown"
+    assert P.direction({"family": "double_chance"}, "home_or_away") == "unknown"
+    assert P.direction(None, "1X") == "home"
+    assert P.direction(None, "X2") == "away"
+
+    fx = Fx()
+    now = us(2026, 12, 15, 12)
+    # Open record_external-style ticket: NO legs in snapshot, rotated/absent event_id, bookmaker='FortunaSK'
+    fx.op_ticket(
+        "opExt", "tExt", closed=False, account="a1", accepted_us=now - 1000,
+        snap={"sport": "football", "home": "TeamA", "away": "TeamB", "canonical_market": "1x2", "event_id": "old-ev"},
+        native={"bookmaker": "FortunaSK", "outcome": "home", "source": "prematch", "fixture": "fx-match-1",
+                "market_id": "m1", "selection_id": "s1", "trace": "prematch|m1|s1"},
+    )
+    fx.event("accept", now - 1000, account="a1", ticket="tExt", op="opExt",
+             data={"external_id": "ext-m1", "accepted_minor": 2000, "accepted_odds": "2", "accepted_us": now - 1000},
+             entries=[{"kind": "accept", "cash": -2000, "open_cost": 2000, "turnover": 2000}])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env = owner_policy(tmp, leg_limit=15, daily_limit=20, daily_cap=0, start="00:00", end="23:59", spacing=0, two_only=False)
+        with patch.dict(os.environ, env):
+            # 1) External ticket without snapshot.legs matched via (bookmaker, fixture) with rotated event_id -> MUST block opposite
+            row_ext_opp = {
+                "event_id": "rotated-ev-2", "canonical_market": "ah_0", "sport": "football",
+                "home": "TeamA", "away": "TeamB", "start": 1765800000,
+                "legs": [
+                    {"bookmaker": "FortunaSK", "source": "prematch", "fixture": "fx-match-1",
+                     "market_id": "m2", "selection_id": "s2", "outcome": "away",
+                     "semantics": {"family": "handicap", "way": 2, "line": 0}},
+                    {"bookmaker": "NikeSK", "source": "prematch", "fixture": "fx-match-2",
+                     "market_id": "m3", "selection_id": "s3", "outcome": "home",
+                     "semantics": {"family": "handicap", "way": 2, "line": 0}},
+                ],
+            }
+            b1, _ = P.policy_check(fx.db, row_ext_opp, now, stakes_cents=[1000, 1000], exclude_op="opNew1")
+            assert any(b["field"] == "same_direction_opposite" for b in b1), b1
+            # Cross-market _overlap must also see the 2000 open exposure on the same fixture
+            assert G._overlap(fx.db, "opNew1", row_ext_opp) == 2000
+
+            # 2) Bookmaker alias ('fortuna' vs stored 'FortunaSK') -> MUST still block opposite
+            row_alias = {
+                "event_id": "old-ev", "sport": "football", "home": "TeamA", "away": "TeamB",
+                "legs": [LEG("fortuna", "away", "fx-match-1"), LEG("nike", "home", "fx-match-2")],
+            }
+            b2, _ = P.policy_check(fx.db, row_alias, now, stakes_cents=[1000, 1000], exclude_op="opNew2")
+            assert any(b["field"] == "same_direction_opposite" for b in b2), b2
+
+            # 3) Multi-leg same bookmaker (home + draw on FortunaSK vs open home) -> MUST block, not collapse to unknown
+            row_multi = {
+                "event_id": "old-ev", "sport": "football", "home": "TeamA", "away": "TeamB",
+                "legs": [LEG("FortunaSK", "home", "fx-match-1"), LEG("FortunaSK", "draw", "fx-match-1"),
+                         LEG("NikeSK", "away", "fx-match-2")],
+            }
+            b3, _ = P.policy_check(fx.db, row_multi, now, stakes_cents=[500, 500, 500], exclude_op="opNew3")
+            assert any(b["field"] == "same_direction_opposite" for b in b3), b3
+
+            # 4) Swapped home/away orientation (TeamB vs TeamA):
+            #    'home' backs TeamB (OPPOSITE to TeamA -> BLOCK), 'away' backs TeamA (SAME -> ALLOW)
+            row_swap_opp = {
+                "event_id": "old-ev", "sport": "football", "home": "TeamB", "away": "TeamA",
+                "legs": [LEG("FortunaSK", "home", "fx-match-1"), LEG("NikeSK", "away", "fx-match-2")],
+            }
+            b4_opp, _ = P.policy_check(fx.db, row_swap_opp, now, stakes_cents=[1000, 1000], exclude_op="opNew4")
+            assert any(b["field"] == "same_direction_opposite" for b in b4_opp), b4_opp
+
+            row_swap_same = {
+                "event_id": "old-ev", "sport": "football", "home": "TeamB", "away": "TeamA",
+                "legs": [LEG("FortunaSK", "away", "fx-match-1"), LEG("NikeSK", "home", "fx-match-2")],
+            }
+            b4_same, _ = P.policy_check(fx.db, row_swap_same, now, stakes_cents=[1000, 1000], exclude_op="opNew5")
+            assert not any(b["field"] == "same_direction_opposite" for b in b4_same), b4_same
+
+            # 5) Intra-op same-bookmaker opposite legs block, while 3-way distinct-book arb never self-blocks
+            row_intra = {
+                "event_id": "fresh-ev", "sport": "football", "home": "X", "away": "Y",
+                "legs": [LEG("FortunaSK", "home", "fx-fresh"), LEG("fortuna", "away", "fx-fresh")],
+            }
+            b5, _ = P.policy_check(fx.db, row_intra, now, stakes_cents=[1000, 1000], exclude_op="opNew6")
+            assert any(b["field"] == "same_direction_opposite" for b in b5), b5
+
+            row_3way = {
+                "event_id": "fresh-ev-3", "sport": "football", "home": "X", "away": "Y",
+                "legs": [LEG("FortunaSK", "home", "fx3-1"), LEG("NikeSK", "draw", "fx3-2"),
+                         LEG("Tipos", "away", "fx3-3")],
+            }
+            b6, _ = P.policy_check(fx.db, row_3way, now, stakes_cents=[500, 500, 500], exclude_op="opNew7")
+            assert not b6, b6
+
+
 def run():
     test_daily_summary()
     test_leg_and_total_eur()
@@ -576,6 +724,8 @@ def run():
     test_gate_regressions()
     test_midnight_continuation_no_double_count()
     test_risk_without_stakes_enforces_eur_and_daily_cap()
+    test_concurrent_inflight_holds_enforce_daily_limits()
+    test_same_direction_exposure_symmetry_and_external_fixture()
     print("bettracker daily/policy: OK")
 
 

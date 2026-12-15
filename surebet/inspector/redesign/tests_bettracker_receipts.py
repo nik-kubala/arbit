@@ -1095,6 +1095,51 @@ def test_unverified_decision_reopen_opens_closed_op():
     assert eff == []
 
 
+def test_correct_unverified_decision_with_strong_evidence():
+    """Strong-evidence correct on an attestation-downgraded decision upgrades it
+    to a real effective decision (creditable / auto-credited loss) instead of
+    permanently keeping unverified=True."""
+    db, tx, acct, op, tid = _accepted_ticket()
+    d_unv = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
+                                   "decided_us": NOW + 10000, "cost_minor": 1800,
+                                   "evidence": _ev("dec-att", "operator_attestation")})
+    assert d_unv.get("unverified") is True
+    assert effective_decisions(db, tid) == []
+    # Attestation correct stays disputed and does not promote
+    disp = apply(tx, "correct", {"target_seq": d_unv["seq"], "reason": "stále bez dokladu",
+                                 "replacement": {"result": "won", "cost_minor": 1800,
+                                                 "decided_us": NOW + 10000},
+                                 "evidence": _ev("att-2", "operator_attestation")})
+    assert disp.get("disputed") is True
+    assert effective_decisions(db, tid) == []
+    # Strong evidence promotes the decision so it becomes effective and creditable
+    up = apply(tx, "correct", {"target_seq": d_unv["seq"], "reason": "doložený doklad",
+                               "replacement": {"result": "won", "cost_minor": 1800,
+                                               "decided_us": NOW + 10000},
+                               "evidence": _ev("rec-dec-1", "operator_receipt")})
+    eff = effective_decisions(db, tid)
+    assert len(eff) == 1 and eff[0]["seq"] == up["seq"] and eff[0]["result"] == "won" and not eff[0]["credited"], eff
+    apply(tx, "credit", {"op": op, "ticket": tid, "decision_seq": up["seq"],
+                         "cost_minor": 1800, "gross_minor": 3600, "fee_minor": 0,
+                         "credited_us": NOW + 11000,
+                         "evidence": _ev("cred-up-1", "operator_receipt")})
+    s = _sums(db, acct)
+    assert s == {"c": 11800, "h": 0, "o": 0, "t": 1800, "s": 1800, "p": 1800}, s
+    # Unverified decision upgraded directly to lost auto-credits loss cleanly
+    db2, tx2, acct2, op2, tid2 = _accepted_ticket()
+    d_unv2 = apply(tx2, "decision", {"op": op2, "ticket": tid2, "result": "lost",
+                                     "decided_us": NOW + 10000, "cost_minor": 1800,
+                                     "evidence": _ev("dec-att2", "operator_attestation")})
+    apply(tx2, "correct", {"target_seq": d_unv2["seq"], "reason": "doložená prehra",
+                           "replacement": {"result": "lost", "cost_minor": 1800,
+                                           "decided_us": NOW + 10000},
+                           "evidence": _ev("rec-dec-2", "account_history")})
+    eff2 = effective_decisions(db2, tid2)
+    assert len(eff2) == 1 and eff2[0]["result"] == "lost" and eff2[0]["credited"] is True, eff2
+    s2 = _sums(db2, acct2)
+    assert s2 == {"c": 8200, "h": 0, "o": 0, "t": 1800, "s": 1800, "p": -1800}, s2
+
+
 def run():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:

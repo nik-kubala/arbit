@@ -1342,6 +1342,8 @@ def _action_correct(tx, data):
             merged[k] = deepcopy(v)
     merged.pop("corrects_seq", None)
     merged.pop("replays_seq", None)
+    for _derived in ("unverified", "reopen_pending", "reopen_reversed"):
+        merged.pop(_derived, None)
     evidence = replacement.get("evidence") or data.get("evidence")
     if evidence is None:
         evidence = _dep_evidence(head)

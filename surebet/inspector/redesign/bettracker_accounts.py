@@ -566,16 +566,8 @@ def _adjust(tx, data):
     if review is None:
         raise BetError("not_found", 404, "Review nenájdené")
     review = dict(review)
-    if review["resolved_seq"] is not None:
-        raise _transition("Review je už vyriešené")
     if review.get("account") != acc or not str(review.get("reason", "")).startswith("reconcile"):
         raise _invalid("Review nepatrí k tomuto účtu a rekonciliácii")
-    unknown = tx.db.execute(
-        "SELECT 1 FROM tickets WHERE account=? AND submission='unknown' LIMIT 1",
-        (acc,)).fetchone()
-    if unknown:
-        raise BetError("not_actionable", 422,
-                       "Úprava je zakázaná, kým existujú neisté tikety účtu")
     evidence = data.get("evidence") or {}
     ref = evidence.get("reference")
     if not ref:
@@ -588,6 +580,14 @@ def _adjust(tx, data):
                 and old.get("review") == review_id and e["account"] == acc):
             return {"account": acc, "duplicate": True}
         raise _conflict("Doklad už existuje s inými faktami")
+    if review["resolved_seq"] is not None:
+        raise _transition("Review je už vyriešené")
+    unknown = tx.db.execute(
+        "SELECT 1 FROM tickets WHERE account=? AND submission='unknown' LIMIT 1",
+        (acc,)).fetchone()
+    if unknown:
+        raise BetError("not_actionable", 422,
+                       "Úprava je zakázaná, kým existujú neisté tikety účtu")
     seq = tx.event("adjust",
                    {"account": acc, "difference_minor": difference,
                     "review": review_id, "reason": data.get("reason", "")},

@@ -11,12 +11,13 @@ opačné nohy v rámci jednej arbitráže sú normálne a nikdy neblokujú.
 from __future__ import annotations
 
 import json
+import unicodedata
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from ...execution_policy import policy as _policy_record
 from .bettracker_reports import TZ, boundaries, _local_date, _pin_seq, _active_events, _verdict, report, verdict_metrics
-from .bettracker_store import BetError
+from .bettracker_store import BetError, _BOOK_ALIASES
 
 
 def policy_active() -> bool:
@@ -95,61 +96,134 @@ def _placed_and_turnover(db, now, exclude_op=0, *, ledger=None, exclude_op_from_
     return verdict_metrics(count_events, day_s, day_e)["accepted"], cents, last
 
 
-def direction(semantics, outcome=None):
-    """Strana tímu. Dvojitá šanca 12 nemá jednoznačný smer."""
-    if not isinstance(semantics, dict):
-        # fallback z outcome kódu (napr. '1W'/'1', '2W'/'2', 'home'/'away')
-        if isinstance(outcome, str):
-            o = outcome.strip().lower()
-            if o in ("1", "1w", "home") or o.startswith("home"):
-                return "home"
-            if o in ("2", "2w", "away") or o.startswith("away"):
-                return "away"
-            if o in ("x", "draw"):
-                return "draw"
+def _active_other_holds(db, exclude_op=None):
+    """Aktívne ne-legacy holdy iných otvorených operácií: (ticket_count, eur_cents).
+    Zabraňuje súbežným operáciám obísť daily_limit alebo daily_cap pred prijatím
+    tiketov; vlastná operácia (`exclude_op`) je vylúčená (jej zostávajúce nohy sú
+    započítané cez `remaining_count`/`remaining_cents`)."""
+    count, cents = 0, 0
+    for amount, currency, scale in db.execute(
+            """SELECT h.amount, a.currency, a.scale
+               FROM holds h
+               JOIN tickets t ON t.id = h.ticket
+               JOIN operations o ON o.id = t.op
+               JOIN accounts a ON a.id = t.account
+               WHERE o.id <> ? AND o.closed_us IS NULL
+                 AND h.amount > 0 AND h.kind <> 'legacy_unknown'""",
+            (exclude_op or "",)):
+        count += 1
+        if currency == "EUR":
+            c = _minor_to_cents(amount, scale)
+            if c is not None and c > 0:
+                cents += c
+    return count, cents
+
+
+def _canon_book(name) -> str | None:
+    """Kanonický kľúč stávkovky (zjednocuje aliasy ako 'FortunaSK'/'fortuna', 'NikéSK'/'NikeSK')."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    norm = unicodedata.normalize("NFKD", name)
+    alpha = "".join(c for c in norm.lower() if "a" <= c <= "z")
+    if alpha in _BOOK_ALIASES:
+        return _BOOK_ALIASES[alpha]
+    if alpha in ("monacobet", "monacobetsk"):
+        return "monacobet"
+    return name.strip().lower()
+
+
+def _outcome_dir(outcome) -> str:
+    if not isinstance(outcome, str) or not outcome.strip():
         return "unknown"
+    o = outcome.strip().lower()
+    if o in ("12", "home_or_away", "away_or_home"):
+        return "unknown"
+    if o in ("1x", "home_or_draw", "draw_or_home"):
+        return "home"
+    if o in ("x2", "draw_or_away", "away_or_draw"):
+        return "away"
+    if o in ("1", "1w", "home") or o.startswith("home"):
+        return "home"
+    if o in ("2", "2w", "away") or o.startswith("away"):
+        return "away"
+    if o in ("x", "draw"):
+        return "draw"
+    return "unknown"
+
+
+def direction(semantics, outcome=None):
+    """Strana tímu. Dvojitá šanca 12 (home_or_away) nemá jednoznačný smer."""
+    if not isinstance(semantics, dict):
+        # fallback z outcome kódu (napr. '1W'/'1', '2W'/'2', 'home'/'away', '1X'/'X2')
+        return _outcome_dir(outcome)
     fam = semantics.get("family")
     if fam in ("winner", "draw_no_bet", "handicap"):
         # outcome je rola výberu; semantics.side pri handicap nemení stranu (čiara != smer)
-        if isinstance(outcome, str) and outcome:
-            o = outcome.strip().lower()
-            if o in ("home", "1", "1w") or o.startswith("home"):
-                return "home"
-            if o in ("away", "2", "2w") or o.startswith("away"):
-                return "away"
-            if o in ("draw", "x"):
-                return "draw"
-            # outcome môže byť natívne meno bez roly -> skús side
+        d = _outcome_dir(outcome)
+        if d != "unknown":
+            return d
         side = semantics.get("side")
         if side in ("home", "away"):
             return side
         return "unknown"
     if fam == "double_chance" and isinstance(outcome, str):
-        o = outcome.strip().upper()
-        if o == "1X":
+        o = outcome.strip().lower()
+        if o in ("1x", "home_or_draw", "draw_or_home"):
             return "home"
-        if o == "X2":
+        if o in ("x2", "draw_or_away", "away_or_draw"):
             return "away"
         return "unknown"
     return "unknown"
 
 
-def _same_event(a, b) -> bool:
+def _norm_team(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip().casefold()
+    return s or None
+
+
+def _is_swapped_orientation(a, b) -> bool:
+    """True ak majú dve reprezentácie tej istej udalosti vymenené (home, away)."""
+    ah, aa = _norm_team(a.get("home")), _norm_team(a.get("away"))
+    bh, ba = _norm_team(b.get("home")), _norm_team(b.get("away"))
+    return bool(ah and aa and bh and ba and ah != aa and ah == ba and aa == bh)
+
+
+def _align_dir(d: str, swapped: bool) -> str:
+    if not swapped:
+        return d
+    if d == "home":
+        return "away"
+    if d == "away":
+        return "home"
+    return d
+
+
+def _same_event(a, b, *, old_leg=None) -> bool:
     """Link cez OR exaktných identifikátorov: event_id, canonical_id,
-    (sport,home,away,start) alebo (bookmaker,fixture) per-leg zhoda.
+    (sport,home,away,start) vrátane vymeneného (home,away) poradia, alebo
+    (bookmaker,fixture) per-leg zhoda (vrátane natívneho tiketu z record_external).
     Žiadne fuzzy/name-only linky."""
     if a.get("event_id") and b.get("event_id") and a["event_id"] == b["event_id"]:
         return True
     if a.get("canonical_id") and b.get("canonical_id") and a["canonical_id"] == b["canonical_id"]:
         return True
-    if (a.get("sport") and a.get("home") and a.get("away") and a.get("start") is not None
-            and (a.get("sport"), a.get("home"), a.get("away"), a.get("start"))
-            == (b.get("sport"), b.get("home"), b.get("away"), b.get("start"))):
+    ah, aa = _norm_team(a.get("home")), _norm_team(a.get("away"))
+    bh, ba = _norm_team(b.get("home")), _norm_team(b.get("away"))
+    if (a.get("sport") and b.get("sport") and a.get("sport") == b.get("sport")
+            and ah and aa and bh and ba
+            and a.get("start") is not None and a.get("start") == b.get("start")
+            and ((ah, aa) == (bh, ba) or (ah, aa) == (ba, bh))):
         return True
-    a_leg = a.get("legs") if isinstance(a.get("legs"), list) else []
+    a_leg = list(a.get("legs")) if isinstance(a.get("legs"), list) else []
+    if isinstance(old_leg, dict):
+        a_leg.append(old_leg)
     b_leg = b.get("legs") if isinstance(b.get("legs"), list) else []
-    a_fix = {(l.get("bookmaker"), l.get("fixture")) for l in a_leg if isinstance(l, dict) and l.get("fixture")}
-    return any(isinstance(l, dict) and l.get("fixture") and (l.get("bookmaker"), l.get("fixture")) in a_fix
+    a_fix = {(_canon_book(l.get("bookmaker")), l.get("fixture"))
+             for l in a_leg if isinstance(l, dict) and l.get("fixture") and _canon_book(l.get("bookmaker"))}
+    return any(isinstance(l, dict) and l.get("fixture")
+               and (_canon_book(l.get("bookmaker")), l.get("fixture")) in a_fix
                for l in b_leg)
 
 
@@ -182,7 +256,7 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, 
         blocks.append(dict(field="policy_two_only", required=2, remaining=len(legs)))
     leg_cap = _eur_cents(p.get("leg_limit"))
     total_cap = _eur_cents(p.get("stake"))
-    if leg_cap is None or total_cap is None:
+    if leg_cap is None or total_cap is None or leg_cap < 0 or total_cap < 0:
         blocks.append(dict(field="policy_invalid"))
         return blocks, warnings
     if not isinstance(stakes_cents, (list, tuple)) or len(stakes_cents) != len(legs) \
@@ -220,29 +294,42 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, 
             blocks.append(dict(field="policy_hours", required=f"{start_hm}-{end_hm}", remaining=hm))
     placed, turnover_cents, last_any = _placed_and_turnover(
         db, now, exclude_op or 0, exclude_op_from_counts=not accepted_set)
+    held_count, held_cents = _active_other_holds(db, exclude_op)
     daily_limit = p.get("daily_limit")
-    if isinstance(daily_limit, int) and not isinstance(daily_limit, bool) and daily_limit > 0 \
-            and placed + remaining_count > daily_limit:
+    if isinstance(daily_limit, bool) or (daily_limit is not None and (not isinstance(daily_limit, int) or daily_limit < 0)):
+        blocks.append(dict(field="policy_invalid"))
+    elif isinstance(daily_limit, int) and daily_limit > 0 \
+            and placed + held_count + remaining_count > daily_limit:
         blocks.append(dict(field="policy_daily_limit", required=remaining_count,
-                           remaining=max(0, daily_limit - placed)))
+                           remaining=max(0, daily_limit - placed - held_count)))
     spacing = p.get("spacing")
     if isinstance(spacing, int) and not isinstance(spacing, bool) and spacing > 0:
         if last_any is not None and now - last_any < spacing * 60 * 1_000_000:
             blocks.append(dict(field="policy_spacing", required=spacing,
                                remaining=(now - last_any) // 60_000_000))
     daily_cap = _eur_cents(p.get("daily_cap"))
-    if daily_cap is None:
+    if daily_cap is None or daily_cap < 0:
         blocks.append(dict(field="policy_invalid"))
-    elif daily_cap > 0 and turnover_cents + remaining_cents > daily_cap:
+    elif daily_cap > 0 and turnover_cents + held_cents + remaining_cents > daily_cap:
         blocks.append(dict(field="policy_daily_cap", required_cents=daily_cap,
-                           remaining_cents=turnover_cents + remaining_cents,
+                           remaining_cents=turnover_cents + held_cents + remaining_cents,
                            turnover_cents=turnover_cents))
-    # Smer: LEN nohy tej istej stávkovky na prísne identickej udalosti.
+    # Smer: LEN nohy tej istej stávkovky (kanonicky) na prísne identickej udalosti.
     # Opačné strany v rámci jednej arbitráže (rôzne bookmakery) sa nikdy neporovnávajú.
     my_by_book = {}
+    my_book_label = {}
     for leg in legs:
         if isinstance(leg, dict) and leg.get("bookmaker"):
-            my_by_book.setdefault(leg["bookmaker"], set()).add(_leg_direction(leg))
+            cb = _canon_book(leg["bookmaker"])
+            if cb:
+                my_by_book.setdefault(cb, set()).add(_leg_direction(leg))
+                my_book_label.setdefault(cb, leg["bookmaker"])
+    # Dve opačné nohy tej istej stávkovky v rámci jednej operácie = opačná expozícia.
+    for cb, dirs in my_by_book.items():
+        concrete = sorted(d for d in dirs if d in ("home", "away", "draw"))
+        if len(concrete) > 1:
+            blocks.append(dict(field="same_direction_opposite", bookmaker=my_book_label[cb],
+                               required=concrete[0], remaining=concrete[1]))
     for snap_raw, native_raw, amount in db.execute(
             """SELECT o.snapshot,t.native,SUM(i.open_cost+i.held) FROM operations o
                JOIN tickets t ON t.op=o.id JOIN entries i ON i.ticket=t.id
@@ -252,16 +339,17 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, 
             old = json.loads(snap_raw)
         except Exception:
             continue
-        if not _same_event(old, row):
-            continue
         try:
             old_leg = json.loads(native_raw)
         except Exception:
             old_leg = {}
-        book = old_leg.get("bookmaker") if isinstance(old_leg, dict) else None
-        if not book:
+        if not _same_event(old, row, old_leg=old_leg if isinstance(old_leg, dict) else None):
             continue
-        if book not in my_by_book:
+        book = old_leg.get("bookmaker") if isinstance(old_leg, dict) else None
+        cb = _canon_book(book)
+        if not cb:
+            continue
+        if cb not in my_by_book:
             # Disjunktné booky na tom istom zápase: direction nemožno overiť (fixture identity
             # je per-bookmaker) — len warning, nikdy block (opposing legs v hedži sú normálne).
             warnings.append(dict(field="same_direction_disjoint_books", bookmaker=book))
@@ -269,14 +357,17 @@ def policy_check(db, row, now, stakes_cents=None, exclude_op=None, policy=None, 
         old_dir = direction(old_leg.get("semantics") if isinstance(old_leg, dict) else None,
                             old_leg.get("outcome") if isinstance(old_leg, dict) else None)
         if old_dir == "unknown" and isinstance(old.get("legs"), list):
-            dirs = {_leg_direction(l) for l in old["legs"] if isinstance(l, dict) and l.get("bookmaker") == book}
+            dirs = {_leg_direction(l) for l in old["legs"]
+                    if isinstance(l, dict) and _canon_book(l.get("bookmaker")) == cb}
             old_dir = dirs.pop() if len(dirs) == 1 else "unknown"
-        my_dirs = my_by_book[book]
-        my_dir = next(iter(my_dirs)) if len(my_dirs) == 1 else "unknown"
-        if my_dir != old_dir and my_dir in ("home", "away", "draw") and old_dir in ("home", "away", "draw"):
+        aligned_old = _align_dir(old_dir, _is_swapped_orientation(old, row))
+        my_dirs = my_by_book[cb]
+        opposing = [d for d in sorted(my_dirs)
+                    if d in ("home", "away", "draw") and aligned_old in ("home", "away", "draw") and d != aligned_old]
+        if opposing:
             blocks.append(dict(field="same_direction_opposite", bookmaker=book,
-                               required=my_dir, remaining=old_dir))
-        elif my_dir == "unknown" or old_dir == "unknown":
+                               required=opposing[0], remaining=aligned_old))
+        elif "unknown" in my_dirs or aligned_old == "unknown":
             warnings.append(dict(field="same_direction_unknown", bookmaker=book))
     return blocks, warnings
 
@@ -428,8 +519,9 @@ def daily_summary(db, filters=None, now=None):
                 _snap = {}
             _legs = _snap.get("legs") if isinstance(_snap, dict) else None
             if isinstance(_legs, list):
+                _nat_cb = _canon_book(_nat.get("bookmaker") if isinstance(_nat, dict) else None)
                 _dirs = {_leg_direction(_l) for _l in _legs if isinstance(_l, dict)
-                         and _l.get("bookmaker") == (_nat.get("bookmaker") if isinstance(_nat, dict) else None)}
+                         and _canon_book(_l.get("bookmaker")) == _nat_cb}
                 _d = _dirs.pop() if len(_dirs) == 1 else "unknown"
         if _d == "unknown":
             unknown_dir += 1

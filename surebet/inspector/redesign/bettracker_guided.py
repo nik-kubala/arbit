@@ -48,7 +48,7 @@ def _overlap(db, op, row):
         old = json.loads(snap)
         if not old.get('event_id') or not old.get('canonical_market'):
             block('identity_unverified')
-        _same = _same_event(old, row)
+        _same = _same_event(old, row, old_leg=leg)
         _old_dirs = {_leg_direction(_l) for _l in (old.get('legs') or []) if isinstance(_l, dict)}
         _old_dir = next(iter(_old_dirs)) if len(_old_dirs) == 1 else _pdir(leg.get('semantics'), leg.get('outcome'))
         _my_dir = next(iter(_my_dirs)) if len(_my_dirs) == 1 else 'unknown'

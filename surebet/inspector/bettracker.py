@@ -142,7 +142,10 @@ class Coordinator:
                     # bez ručných stakes obmedziť allocate budget + per-account max na policy limity,
                     # inak asymetrický split (napr. 15/622 pri 1.45) nikdy nevznikne variantom.
                     try:
-                        from .redesign.bettracker_policy import policy_active, _load_policy, _eur_cents, _placed_and_turnover
+                        from .redesign.bettracker_policy import (
+                            policy_active, _load_policy, _eur_cents,
+                            _placed_and_turnover, _active_other_holds,
+                        )
                         if policy_active():
                             _pol = _load_policy() or {}
                             if any(_a.get('currency') != 'EUR' for _a in accounts):
@@ -150,23 +153,24 @@ class Coordinator:
                             for _a in accounts:
                                 _leg = _eur_cents(_pol.get('leg_limit'))
                                 _mx = _a.get('max_minor')
-                                if _leg and isinstance(_mx, int):
+                                if _leg and _leg > 0 and isinstance(_mx, int):
                                     _scale = _a.get('scale', 2)
                                     _cap_minor = _leg if _scale == 2 else int(_leg * (10 ** (_scale - 2)))
                                     _a['max_minor'] = min(_mx, _cap_minor)
                             _stake = _eur_cents(_pol.get('stake'))
-                            if _stake:
+                            if _stake and _stake > 0:
                                 _budget = min(_budget, _stake)
                             _dcap = _eur_cents(_pol.get('daily_cap'))
-                            if _dcap:
+                            if _dcap and _dcap > 0:
                                 _placed, _turn, _lt = _placed_and_turnover(db, now_us, exclude_op=op['id'])
-                                _rem = _dcap - _turn
+                                _, _held_other = _active_other_holds(db, exclude_op=op['id'])
+                                _rem = _dcap - _turn - _held_other
                                 if _rem <= 0:
                                     block('policy', 'infeasible', [dict(
                                         field='policy_daily_cap', required_cents=_dcap,
-                                        remaining_cents=_turn, turnover_cents=_turn)])
+                                        remaining_cents=_turn + _held_other, turnover_cents=_turn)])
                                 if _rem < _budget:
-                                    _daily_cap_rem = (_dcap, _turn, _rem, _budget)
+                                    _daily_cap_rem = (_dcap, _turn, _held_other, _rem, _budget)
                                     _budget = _rem
                     except BetError:
                         raise
@@ -178,7 +182,7 @@ class Coordinator:
                              stakes_minor=data.get('stakes_minor'),
                              order=data.get('order'), history=history)
             if not alloc['variants'] and _daily_cap_rem is not None:
-                _dcap, _turn, _rem, _pre_dcap_budget = _daily_cap_rem
+                _dcap, _turn, _held_other, _rem, _pre_dcap_budget = _daily_cap_rem
                 _codes = {r.get('code') for r in (alloc.get('reasons') or []) if isinstance(r, dict)}
                 if _codes & {'invalid_budget', 'stake_min'} or allocate(
                         proof['row'], accounts, _pre_dcap_budget, now_us,
@@ -186,7 +190,7 @@ class Coordinator:
                         order=data.get('order'), history=history)['variants']:
                     block('policy', 'infeasible', [dict(
                         field='policy_daily_cap', required_cents=_dcap,
-                        remaining_cents=_turn + _rem, turnover_cents=_turn)])
+                        remaining_cents=_turn + _held_other + _rem, turnover_cents=_turn)])
             proof['allocation'] = alloc
         if generations != _gate(self.guard, books) or self.arb.revalidator.min_profit_pct != threshold:
             block('generation')

@@ -603,9 +603,52 @@ def test_health_diagnostics_and_zero_cap():
     assert w2["active_us"] == 0, w2
     assert row0["binding"] == "stake_max" and {r["field"] for r in row0["reasons"]} == {"stake_max"}
 
+def test_adjust_document_idempotency_and_conflict():
+    """Replay of committed adjust by (account, reference) returns duplicate=True;
+    mutated facts on the same reference raise external_conflict; a new reference
+    on an already-resolved review still raises invalid_transition."""
+    db = fresh()
+    tx = FakeTx(db)
+    apply(tx, "account", {"book": "nike", "alias": "idem", "currency": "EUR", "scale": 2})
+    acc = tx.account
+    apply(tx, "cash", {"account": acc, "kind": "opening", "amount_minor": 10000,
+                       "effective_us": TODAY, "evidence": ev("open-idem")})
+    rec = apply(FakeTx(db), "reconcile", {"account": acc, "statement_minor": 9500,
+                                          "observed_us": NOW, "evidence": ev("st-idem"),
+                                          "reason": "výpis"})
+    review_id = rec["review"]
+    apply(FakeTx(db), "adjust", {"account": acc, "difference_minor": -500,
+                                 "review": review_id, "reason": "poplatok",
+                                 "evidence": ev("adj-idem-1")})
+    entries_before = db.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+    assert one(db)["cash"] == 9500
+    # Identical document replay (new request_id) -> duplicate=True, zero state mutation
+    dup = apply(FakeTx(db), "adjust", {"account": acc, "difference_minor": -500,
+                                       "review": review_id, "reason": "poplatok",
+                                       "evidence": ev("adj-idem-1")})
+    assert dup == {"account": acc, "duplicate": True}, dup
+    assert one(db)["cash"] == 9500
+    assert db.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == entries_before
+    # Same reference with different facts -> external_conflict (409)
+    expect_error(lambda: apply(FakeTx(db), "adjust",
+                               {"account": acc, "difference_minor": -400,
+                                "review": review_id, "reason": "iný rozdiel",
+                                "evidence": ev("adj-idem-1")}),
+                 "external_conflict")
+    # Different reference against already-resolved review -> invalid_transition (409)
+    expect_error(lambda: apply(FakeTx(db), "adjust",
+                               {"account": acc, "difference_minor": -500,
+                                "review": review_id, "reason": "nový doklad",
+                                "evidence": ev("adj-idem-2")}),
+                 "invalid_transition")
+    assert one(db)["cash"] == 9500
+    assert db.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == entries_before
+
+
 def run():
     test_account_and_policy()
     test_cash_reconcile_adjust()
+    test_adjust_document_idempotency_and_conflict()
     test_status_transitions()
     test_limits_example_and_exclude_op()
     test_stale_and_health_review_pause()
