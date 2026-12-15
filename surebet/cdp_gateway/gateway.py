@@ -698,10 +698,10 @@ class Gateway:
         for host, (aux, parent) in AUX.items():
             if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
-        # Len pump môže dobehnúť po odpovedi: najviac jeden beží a jeden čaká na neskoršie ACK.
+        # Len pump môže dobehnúť po odpovedi: najviac jeden beží a jeden čaká na neskoršie ACK za stránku.
         self._refresh_workers = ThreadPoolExecutor(1, thread_name_prefix="cdp-refresh")
         self._pump_lock = threading.Lock()
-        self._refresh_pump: Future[None] | None = None
+        self._refresh_pumps: dict[str, Future[None]] = {}
 
     def _new_source(self, mod: ModuleType) -> Any:
         if getattr(mod, "PERSIST_STRUCTURE", False) and self.states.get(mod.SITE)["state"] == ENABLED:
@@ -1222,39 +1222,55 @@ class Gateway:
             site.fresh_exp, site.fresh_smax, site.fresh_min_exp = exp, smax, min_exp
         return smax
 
-    def pump(self) -> None:
-        """Zozbiera dávky balíkov do store; nepovolenej/mlčiacej stránke prekryje zdravie nepoužiteľným."""
-        with self._data_gate, self._lock:
-            self._sync_states()
-            now = self._clock()
-            for name, site in self.sites.items():
-                state, reason = self.site_state(name, now)
-                nike_health = name == "nike"
-                try:
-                    for _ in range(2):                  # strata dávky -> resync -> hneď nová snímka
-                        lost = []
-                        for b in site.source.collect():
-                            if state != ENABLED:
-                                b = wire._with_health(b, Health(False, state, (f"{state}: {reason or name}",), b.health.ttl))
-                            elif nike_health and b.health.usable:
-                                preview_smax = self._freshness_update(site, b, now, commit=False)
-                                verdict = self._strict_health(name, site, now, fresh_smax=preview_smax)
-                                if verdict is not None:
-                                    why, detail = verdict
-                                    b = wire._with_health(b, Health(False, why, (f"{why}: {detail}",), b.health.ttl))
-                            validated = {} if nike_health else None
-                            applied = self.store.apply(b, validated=validated)
-                            if applied.resync:
-                                lost.append(b.source)
-                            elif nike_health and applied.status == APPLIED:
-                                self._freshness_update(site, b, now, validated=validated, commit=True)
-                        if not lost:
-                            break
-                        for s in lost:
-                            site.source.resync(s)
-                except Exception as e:
-                    log.exception("%s: collect zlyhal", name)
-                    site.error = f"{type(e).__name__}: {e}"
+    def _pump_site_locked(self, name: str, site: _Site, now: float) -> None:
+        """Zozbiera dávky jednej stránky do store; volajúci drží `self._data_gate` aj `self._lock`."""
+        state, reason = self.site_state(name, now)
+        nike_health = name == "nike"
+        try:
+            for _ in range(2):                  # strata dávky -> resync -> hneď nová snímka
+                lost = []
+                for b in site.source.collect():
+                    if state != ENABLED:
+                        b = wire._with_health(b, Health(False, state, (f"{state}: {reason or name}",), b.health.ttl))
+                    elif nike_health and b.health.usable:
+                        preview_smax = self._freshness_update(site, b, now, commit=False)
+                        verdict = self._strict_health(name, site, now, fresh_smax=preview_smax)
+                        if verdict is not None:
+                            why, detail = verdict
+                            b = wire._with_health(b, Health(False, why, (f"{why}: {detail}",), b.health.ttl))
+                    validated = {} if nike_health else None
+                    applied = self.store.apply(b, validated=validated)
+                    if applied.resync:
+                        lost.append(b.source)
+                    elif nike_health and applied.status == APPLIED:
+                        self._freshness_update(site, b, now, validated=validated, commit=True)
+                if not lost:
+                    break
+                for s in lost:
+                    site.source.resync(s)
+        except Exception as e:
+            log.exception("%s: collect zlyhal", name)
+            site.error = f"{type(e).__name__}: {e}"
+
+    def pump(self, site_name: str | None = None) -> None:
+        """Zozbiera dávky balíkov do store; nepovolenej/mlčiacej stránke prekryje zdravie nepoužiteľným.
+
+        S `site_name` pumpuje iba jedinú požadovanú stránku (cielený C4 refresh/verify).
+        Pri plnej pumpe uvoľňuje `_data_gate + _lock` medzi jednotlivými stránkami, aby uploady,
+        plán a revalidácie nečakali za všetkými stránkami v jednom kritickom úseku.
+        """
+        names: tuple[str, ...] = (site_name,) if site_name is not None else tuple(self.sites)
+        if not names:
+            with self._data_gate, self._lock:
+                self._sync_states()
+        else:
+            for name in names:
+                with self._data_gate, self._lock:
+                    self._sync_states()
+                    site = self.sites.get(name)
+                    if site is None:
+                        continue
+                    self._pump_site_locked(name, site, self._clock())
         with self._verify_cond:
             self._verify_cond.notify_all()
 
@@ -1631,10 +1647,10 @@ class Gateway:
                 return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
             budget.phase = "pump"
             with self._pump_lock:
-                pump = self._refresh_pump
+                pump = self._refresh_pumps.get(site_name)
                 # Rozbehnutý pump už mohol prejsť tento zdroj pred prijatím uploadu.
                 if pump is None or pump.running() or pump.done():
-                    pump = self._refresh_pump = self._refresh_workers.submit(self.pump)
+                    pump = self._refresh_pumps[site_name] = self._refresh_workers.submit(self.pump, site_name)
             done, _ = wait([pump], timeout=budget.remaining())
             if not done or not budget.remaining():
                 return STATUS_TIMEOUT, None, "pump_deadline_exceeded"
@@ -1709,21 +1725,27 @@ class Gateway:
 
     # ------------------------------------------------------------------ status
 
+    @staticmethod
+    def _has_internal_lock(source: Any) -> bool:
+        """True len ak zdroj priamo vlastní vlastný threading zámok (nike/stake/tipsport)."""
+        d = getattr(source, "__dict__", None)
+        if not isinstance(d, dict) or "_lock" not in d:
+            return False
+        lock = d["_lock"]
+        return (callable(getattr(lock, "acquire", None))
+                and callable(getattr(lock, "release", None))
+                and hasattr(lock, "__enter__"))
+
     def status(self) -> dict:
         now = self._clock()
-        with self._data_gate, self._lock:
+        sites = {}
+        site_sources: dict[str, tuple[Any, str, str]] = {}
+        with self._lock:
             self._sync_states()
-            views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
-            sites = {}
-            summaries = {}
             for name, site in self.sites.items():
                 state, reason = self.site_state(name, now)
                 st = self.states.get(name)
-                summaries[name] = (site.module.SOURCE, views.get((site.source.info.bookmaker, site.module.SOURCE)))
-                try:
-                    pkg = site.source.status()
-                except Exception as e:
-                    pkg = {"error": f"{type(e).__name__}: {e}"}
+                site_sources[name] = (site.source, site.source.info.bookmaker, site.module.SOURCE)
                 sites[name] = {
                     "bookmaker": site.source.info.bookmaker, "state": state, "reason": reason,
                     "since": st["since"], "by": st["by"],
@@ -1736,7 +1758,7 @@ class Gateway:
                     "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
                     "last_accept_at": site.last_accept_at, "error": site.error,
                     "last_accepted_capture_at": site.last_accepted_capture_at,
-                    "package": _bounded_package(pkg)}
+                }
             for name in self._bookmakers.keys() - self.sites.keys():
                 persisted = self.states.get(name)
                 state = persisted["state"] if persisted["state"] in DENIALS else DISABLED
@@ -1752,17 +1774,32 @@ class Gateway:
             with self._automats_lock:
                 automats = {k: vars(a).copy() for k, a in self.automats.items()}
             result = {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
-                    "automats": automats,
-                    "sites": sites, "aux": aux, "disabled": self.disabled(),
-                    "telemetry": {k: {**{f: v for f, v in t.items() if f != "traffic"},
-                                      "traffic": _traffic_view(t.get("traffic") or {}),
-                                      "state": self.states.get(TELEMETRY_SITE)["state"],
-                                      "reason": self.states.get(TELEMETRY_SITE)["reason"]}
-                                  for k, t in self.telemetry.items()},
-                    "unrouted": dict(self.unrouted)}
-        # SourceView už obsahuje snímku. Počítanie ponúkaných výberov nesmie zdržať plán ani ingest.
-        for name, (source, view) in summaries.items():
-            sites[name]["source"] = _source_summary(source, view, now)
+                      "automats": automats,
+                      "sites": sites, "aux": aux, "disabled": self.disabled(),
+                      "telemetry": {k: {**{f: v for f, v in t.items() if f != "traffic"},
+                                        "traffic": _traffic_view(t.get("traffic") or {}),
+                                        "state": self.states.get(TELEMETRY_SITE)["state"],
+                                        "reason": self.states.get(TELEMETRY_SITE)["reason"]}
+                                    for k, t in self.telemetry.items()},
+                      "unrouted": dict(self.unrouted)}
+        # Snímka store, package status a sumarizácia bežia mimo `_data_gate` (a pre self-locked zdroje
+        # aj mimo `_lock`), aby `/api/status` nezadržiaval ingest, pump, plán ani C4 revalidácie.
+        views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
+        for name, (src, bookmaker, source_name) in site_sources.items():
+            if self._has_internal_lock(src):
+                try:
+                    pkg = src.status()
+                except Exception as e:
+                    pkg = {"error": f"{type(e).__name__}: {e}"}
+            else:
+                with self._lock:
+                    cur_src = self.sites[name].source
+                    try:
+                        pkg = cur_src.status()
+                    except Exception as e:
+                        pkg = {"error": f"{type(e).__name__}: {e}"}
+            sites[name]["package"] = _bounded_package(pkg)
+            sites[name]["source"] = _source_summary(source_name, views.get((bookmaker, source_name)), now)
         return result
 
 
@@ -1795,6 +1832,13 @@ def _source_summary(name: str, v, now: float) -> dict:
 # ---------------------------------------------------------------------- HTTP
 
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
+GATEWAY_LISTEN_BACKLOG = 128
+
+
+class GatewayHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer s produkčným listen backlogom (predvolených 5 v stdlib preteká pri špičkách)."""
+
+    request_queue_size = GATEWAY_LISTEN_BACKLOG
 
 
 def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_token: str = "",
@@ -2054,7 +2098,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             finally:
                 parses.release()
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return GatewayHTTPServer((host, port), Handler)
 
 
 def run_pump(gw: Gateway, stop: threading.Event, every: float = PUMP_SEC) -> threading.Thread:

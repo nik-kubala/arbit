@@ -143,6 +143,8 @@ class Runner:
             return res
 
         def _get_current():
+            if isinstance(self.store, OddsStore):
+                return self.store.find_fixture(self.adapter.info.bookmaker, req.fixture_id)
             for v in self.store.sources(self.adapter.info.bookmaker, self.store.now()):
                 if v.usable:
                     for fx in v.fixtures:
@@ -151,6 +153,12 @@ class Runner:
             return None
 
         def _get_source_state():
+            if isinstance(self.store, OddsStore):
+                health = self.store.source_health(self.adapter.info.bookmaker)
+                if health is None:
+                    return "HEALTHY", True
+                usable, st_name = health
+                return ("HEALTHY" if usable else st_name), usable
             sources = self.store.sources(self.adapter.info.bookmaker, self.store.now())
             if not sources:
                 return "HEALTHY", True
@@ -286,6 +294,96 @@ def _refresh_coordinator():
         return _REFRESH_COORDINATOR
 
 
+_MISSING = object()
+
+
+def _explicit_attr(obj, name: str, default=_MISSING):
+    """Vráti reálne definovaný atribút inštancie/triedy bez spúšťania `__getattr__` (napr. na Mock)."""
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict) and name in d:
+        return d[name]
+    for cls in type(obj).__mro__:
+        if name in cls.__dict__:
+            try:
+                return getattr(obj, name)
+            except AttributeError:
+                return default
+    return default
+
+
+def _state_from_status_dict(st: dict) -> tuple[str, bool] | None:
+    if st.get("stopped") or st.get("access_stop"):
+        return "ACCESS_STOP", False
+    if st.get("blocked"):
+        return "BLOCKED", False
+    return None
+
+
+def _adapter_access_state(adapter) -> tuple[str, bool] | None:
+    """Rýchla fail-closed kontrola stop/access_stop/blocked bez ťažkého `adapter.status()` (review_evidence)."""
+    for attr in ("refresh_health", "health_state"):
+        fn = _explicit_attr(adapter, attr)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], bool):
+                return None if res[1] else (str(res[0]), False)
+            if isinstance(res, dict):
+                return _state_from_status_dict(res)
+            if hasattr(res, "usable") and hasattr(res, "state"):
+                if res.usable:
+                    return None
+                st_name = (res.state or "STALE").upper()
+                return ("ACCESS_STOP" if st_name == "STOPPED" else st_name), False
+            return None
+
+    checked_native = False
+    is_access_stopped = _explicit_attr(adapter, "_is_access_stopped")
+    if callable(is_access_stopped):
+        checked_native = True
+        if is_access_stopped():
+            return "ACCESS_STOP", False
+
+    stop_ev = _explicit_attr(adapter, "_stop")
+    if isinstance(stop_ev, threading.Event):
+        checked_native = True
+        if stop_ev.is_set():
+            return "ACCESS_STOP", False
+
+    done_ev = _explicit_attr(adapter, "done")
+    if isinstance(done_ev, threading.Event):
+        checked_native = True
+        if done_ev.is_set():
+            return "ACCESS_STOP", False
+
+    blocked_attr = _explicit_attr(adapter, "_blocked")
+    if blocked_attr is not _MISSING:
+        checked_native = True
+        if callable(blocked_attr):
+            if blocked_attr():
+                return "ACCESS_STOP", False
+        elif blocked_attr:
+            return "BLOCKED", False
+
+    engine = _explicit_attr(adapter, "_engine")
+    if engine is not _MISSING and engine is not None:
+        checked_native = True
+        http = _explicit_attr(engine, "http")
+        if http is not _MISSING and http is not None:
+            http_stopped = _explicit_attr(http, "_access_stopped")
+            if callable(http_stopped) and http_stopped():
+                return "ACCESS_STOP", False
+
+    if checked_native:
+        return None
+
+    status_fn = _explicit_attr(adapter, "status")
+    if callable(status_fn):
+        st = status_fn()
+        if isinstance(st, dict):
+            return _state_from_status_dict(st)
+    return None
+
+
 def refresh_local(req):
     """Spracuje `POST /odds/v1/refresh` pre lokálne bežiaci adaptér (C4)."""
     from .refresh import (RefreshResult, STATUS_NOT_FOUND, STATUS_REFRESHED,
@@ -307,6 +405,8 @@ def refresh_local(req):
         )
 
     def _current():
+        if isinstance(target.store, OddsStore):
+            return target.store.find_fixture(req.bookmaker, req.fixture_id)
         now = time.time()
         for view in target.store.sources(req.bookmaker, now):
             if not view.usable:
@@ -315,16 +415,41 @@ def refresh_local(req):
                 if fx.id == req.fixture_id:
                     return fx
         return None
+
     def _source_state() -> tuple[str, bool]:
-        st = target.adapter.status() if hasattr(target.adapter, "status") else {}
-        if isinstance(st, dict):
-            if st.get("stopped") or st.get("access_stop"):
-                return "ACCESS_STOP", False
-            if st.get("blocked"):
-                return "BLOCKED", False
-        views = target.store.sources(req.bookmaker, time.time())
-        owning = [v for v in views if any(fx.id == req.fixture_id for fx in v.fixtures)]
-        relevant = owning or views
+        blocked_state = _adapter_access_state(target.adapter)
+        if blocked_state is not None:
+            return blocked_state
+        if isinstance(target.store, OddsStore):
+            with target.store.read_lock():
+                now = target.store.now()
+                streams = [src for bk, src in target.store.catalogue() if bk == req.bookmaker]
+                if not streams:
+                    return "NO_DATA", False
+                if len(streams) == 1:
+                    health = target.store.source_health(req.bookmaker, now)
+                    if health is None:
+                        return "NO_DATA", False
+                    usable, st_name = health
+                    if usable:
+                        return "HEALTHY", True
+                    if st_name == "STOPPED":
+                        return "ACCESS_STOP", False
+                    if st_name == "BLOCKED":
+                        return "BLOCKED", False
+                    return "NO_DATA" if st_name == "NO_DATA" else "STALE", False
+                views = target.store.sources(req.bookmaker, now, fixtures=False)
+                if all(v.usable for v in views):
+                    return "HEALTHY", True
+                owning = [
+                    v for v in views
+                    if target.store.entry_fixture(req.bookmaker, v.source, req.fixture_id) is not None
+                ]
+                relevant = owning or views
+        else:
+            views = target.store.sources(req.bookmaker, time.time())
+            owning = [v for v in views if any(fx.id == req.fixture_id for fx in v.fixtures)]
+            relevant = owning or views
         if any(v.usable for v in relevant):
             return "HEALTHY", True
         states = {v.state for v in relevant}
