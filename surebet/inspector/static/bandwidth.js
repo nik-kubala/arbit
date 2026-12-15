@@ -16,6 +16,66 @@ const BW_GW_STATE = { disabled: "zberač vypnutý", silent: "zberač nebeží", 
   rate_limited: "zastavený po HTTP 429", auth_required: "vyžaduje prihlásenie", challenge: "výzva proti botom" };
 const BW = { range: "24h", metric: "net", hidden: new Set(), data: null, err: null, at: 0, inflight: false, for: null };
 
+const BW_ERGONOMICS_CSS = `
+#bwcard { --bw-ink: var(--ink, var(--text, #eef2f7)); --bw-ink2: var(--ink2, #b8c4d6); --bw-panel: var(--panel, #131924); --bw-panel2: var(--panel2, #192130); --bw-line: var(--line, #273244); --bw-line2: var(--line-strong, var(--line2, #36455d)); }
+#bwcard .dim, #bwcard .note { color: var(--bw-ink2); }
+#bwcard .bw-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 8px; margin: 10px 0 12px; }
+#bwcard .bw-tile.bw-kpi-tile { background: var(--bw-panel2); border: 1px solid var(--bw-line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+#bwcard .bw-tile-label { display: block; color: var(--bw-ink2); font-size: 11.5px; font-weight: 550; text-transform: none; letter-spacing: 0; line-height: 1.3; }
+#bwcard .bw-tile-val { display: block; font-family: var(--font-mono, var(--mono)); font-variant-numeric: tabular-nums; font-size: 17px; font-weight: 650; color: var(--bw-ink); margin: 3px 0 2px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#bwcard .bw-tile-sub { display: block; color: var(--bw-ink2); font-size: 11px; line-height: 1.35; }
+#bwcard .bw-sec-title { margin: 12px 0 6px; font-size: 13px; font-weight: 650; color: var(--bw-ink); text-transform: none; letter-spacing: 0; }
+#bwcard .bw-bars { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#bwcard .bw-row { display: grid; grid-template-columns: 112px minmax(100px, 1fr) 78px 56px 82px 104px 68px minmax(150px, 1fr); gap: 8px; align-items: center; font-size: 12px; padding: 4px 0; min-width: 740px; border-bottom: 1px solid var(--bw-line); font-variant-numeric: tabular-nums; }
+#bwcard .bw-row.bw-th { color: var(--bw-ink2); font-size: 11.5px; font-weight: 600; border-bottom: 1px solid var(--bw-line2); padding-bottom: 5px; }
+#bwcard .bw-row:last-child { border-bottom: 0; }
+#bwcard .bw-row > .bw-book { position: sticky; left: 0; z-index: 2; background: var(--bw-panel); padding-right: 6px; }
+#bwcard .bw-axis { fill: var(--bw-ink2); font-size: 9.5px; font-family: var(--font-mono, var(--mono)); }
+#bwcard .bw-grid { stroke: var(--bw-line); }
+#bwcard .bw-pre { fill: var(--bw-panel2); opacity: .65; }
+#bwcard .bw-chip { min-height: 26px; padding: 2px 8px; border-color: var(--bw-line2); background: var(--bw-panel2); color: var(--bw-ink); }
+#bwcard .bw-chip.off { color: var(--bw-ink2); background: transparent; opacity: .7; }
+#bwcard .bw-scroll { position: relative; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#bwcard .bw-sticky-tbl th { text-transform: none; letter-spacing: 0; font-size: 11.5px; color: var(--bw-ink2); background: var(--bw-panel2); position: static; white-space: nowrap; }
+#bwcard .bw-sticky-tbl th:first-child:not([colspan]),
+#bwcard .bw-sticky-tbl td:first-child:not([colspan]) { position: sticky; left: 0; z-index: 2; background: var(--bw-panel); box-shadow: 1px 0 0 var(--bw-line); }
+#bwcard .bw-sticky-tbl th:first-child:not([colspan]) { z-index: 3; background: var(--bw-panel2); }
+@media (max-width: 680px) {
+  #bwcard .bw-head { gap: 6px 8px; }
+  #bwcard .bw-head .seg:first-of-type { margin-left: 0; }
+  #bwcard .bw-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  #bwcard .bw-tile.bw-kpi-tile { padding: 7px 8px; }
+  #bwcard .bw-tile-val { font-size: 15px; }
+  #bwcard .bw-bars { overflow-x: visible; }
+  #bwcard .bw-row.bw-th { display: none; }
+  #bwcard .bw-row {
+    min-width: 0; width: 100%;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px;
+    padding: 8px 10px; margin-bottom: 6px;
+    background: var(--bw-panel2); border: 1px solid var(--bw-line); border-radius: 8px;
+  }
+  #bwcard .bw-row > .bw-book { position: static; background: transparent; padding-right: 0; grid-column: 1 / 3; font-size: 12.5px; }
+  #bwcard .bw-row > .bw-vol { grid-column: 3 / 4; text-align: right; font-weight: 600; }
+  #bwcard .bw-row > .bw-bar { grid-column: 1 / -1; height: 8px; margin: 2px 0; }
+  #bwcard .bw-row > .bw-share,
+  #bwcard .bw-row > .bw-avg,
+  #bwcard .bw-row > .bw-per1k,
+  #bwcard .bw-row > .bw-sels { text-align: left; font-size: 11px; }
+  #bwcard .bw-row > [data-lbl]::before { content: attr(data-lbl) " "; color: var(--bw-ink2); font-family: var(--font-sans, sans-serif); font-size: 10.5px; }
+  #bwcard .bw-row > .bw-tags { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+  #bwcard .bw-row > .bw-tags:empty { display: none; }
+}
+`;
+
+function bwEnsureStyles() {
+  if (typeof document === "undefined" || !document.head || typeof document.getElementById !== "function") return;
+  if (document.getElementById("bw-ergonomics-css")) return;
+  const st = document.createElement("style");
+  st.id = "bw-ergonomics-css";
+  st.textContent = BW_ERGONOMICS_CSS;
+  document.head.appendChild(st);
+}
+
 const bwF = (v, d) => v.toLocaleString("sk-SK", { minimumFractionDigits: d, maximumFractionDigits: d });
 const bwB = (n) => {
   if (n == null || !Number.isFinite(n)) return "–";
@@ -42,6 +102,7 @@ function bwSection() {
 }
 
 function bwMount() {
+  bwEnsureStyles();
   const card = $("#bwcard");
   if (!card || card.dataset.bound) return;
   card.dataset.bound = "1";
@@ -103,6 +164,7 @@ function bwBookState(b) {
 }
 
 function bwRender() {
+  bwEnsureStyles();
   if (!$("#bwcard")) return;
   $("#bwrange").innerHTML = BW_RANGES.map(([v, l]) =>
     `<button type="button" data-bwrange="${v}" class="${BW.range === v ? "on" : ""}">${l}</button>`).join("");
@@ -145,7 +207,7 @@ function bwRender() {
 }
 
 function bwTile(label, value, sub) {
-  return `<div class="bw-tile"><span>${esc(label)}</span><b>${value}</b><small>${esc(sub || "")}</small></div>`;
+  return `<div class="bw-tile bw-kpi-tile"><div class="bw-tile-label">${esc(label)}</div><b class="bw-tile-val">${value}</b><small class="bw-tile-sub">${esc(sub || "")}</small></div>`;
 }
 
 function bwBars(d, books, metric, colors, unmeasured) {
@@ -163,22 +225,22 @@ function bwBars(d, books, metric, colors, unmeasured) {
       b.coverage < 0.95 && v > 0 ? `<span class="tag stale" title="podiel obdobia s meraním">merané ${bwPct(b.coverage)}</span>` : "",
       !b.totals || (v === 0 && b.coverage === 0) ? '<span class="tag stale">bez meraní v období</span>'
         : v === 0 && st === "active" ? '<span class="tag">nulový prenos</span>' : ""].join("");
-    return `<div class="bw-row"><b>${esc(b.bookmaker)}</b>
+    return `<div class="bw-row"><b class="bw-book">${esc(b.bookmaker)}</b>
       <div class="bw-bar"><i style="width:${max > 0 ? (v / max * 100).toFixed(2) : 0}%;background:${colors[b.bookmaker]}"></i></div>
-      <span class="num">${bwB(v)}</span><span class="num dim">${total > 0 ? bwPct(v / total) : "–"}</span>
-      <span class="num" title="priemer za merané hodiny">${perHour == null ? "–" : `${bwB(perHour)}/h`}</span>
-      <span class="num" title="za hodinu na 1 000 výberov v Inspectore">${perHour != null && sel ? `${bwB(perHour / sel * 1000)}/h` : "–"}</span>
-      <span class="num dim">${sel ? bwN(sel) : "–"}</span><span>${tags}</span></div>`;
+      <span class="num bw-vol">${bwB(v)}</span><span class="num dim bw-share" data-lbl="Podiel">${total > 0 ? bwPct(v / total) : "–"}</span>
+      <span class="num bw-avg" data-lbl="Priemer" title="priemer za merané hodiny">${perHour == null ? "–" : `${bwB(perHour)}/h`}</span>
+      <span class="num bw-per1k" data-lbl="Na 1k" title="za hodinu na 1 000 výberov v Inspectore">${perHour != null && sel ? `${bwB(perHour / sel * 1000)}/h` : "–"}</span>
+      <span class="num dim bw-sels" data-lbl="Výbery">${sel ? bwN(sel) : "–"}</span><span class="bw-tags">${tags}</span></div>`;
   }).join("");
   const coll = (S.quality.data || {}).collectors || [];
   const none = unmeasured.map((b) => {
     const c = coll.find((x) => x && !x.aux && x.bookmaker === b);
     const st = c && c.state ? (BW_GW_STATE[c.state] || `zberač: ${c.state}`) : "";
-    return `<div class="bw-row"><b>${esc(b)}</b><div class="bw-bar"></div><span class="num dim">–</span>
-      <span></span><span></span><span></span><span></span><span><span class="tag stale">prenos nehlási</span>${st ? ` <span class="tag">${esc(st)}</span>` : ""}</span></div>`;
+    return `<div class="bw-row"><b class="bw-book">${esc(b)}</b><div class="bw-bar"></div><span class="num dim bw-vol">–</span>
+      <span class="bw-share"></span><span class="bw-avg"></span><span class="bw-per1k"></span><span class="bw-sels"></span><span class="bw-tags"><span class="tag stale">prenos nehlási</span>${st ? ` <span class="tag">${esc(st)}</span>` : ""}</span></div>`;
   }).join("");
-  return `<div class="col-title bw-title">Podľa stávkovky · ${esc(BW_METRICS[BW.metric].label.toLowerCase())}</div>
-    <div class="bw-bars"><div class="bw-row bw-th"><span>Stávkovka</span><span></span><span class="num">Objem</span><span class="num">Podiel</span>
+  return `<h4 class="bw-sec-title">Podľa stávkovky · ${esc(BW_METRICS[BW.metric].label.toLowerCase())}</h4>
+    <div class="bw-bars"><div class="bw-row bw-th"><span class="bw-book">Stávkovka</span><span></span><span class="num">Objem</span><span class="num">Podiel</span>
       <span class="num">Priemer</span><span class="num">Na 1 000 výberov</span><span class="num">Výbery</span><span>Stav</span></div>
     ${rows || '<div class="feed-foot">Za obdobie nie je žiadne meranie.</div>'}${none}</div>`;
 }
@@ -231,7 +293,7 @@ function bwSeries(d, metric, colors) {
   const legend = names.map((n) => `<button type="button" data-bwbook="${esc(n)}" class="bw-chip ${BW.hidden.has(n) ? "off" : ""}"
       aria-pressed="${!BW.hidden.has(n)}"><i style="background:${colors[n]}"></i>${esc(n)}</button>`).join("");
   const stepLabel = step >= 3600 ? `${step / 3600} h` : `${step / 60} min`;
-  return `<div class="col-title bw-title">Priebeh · objem za ${esc(stepLabel)}</div>
+  return `<h4 class="bw-sec-title">Priebeh · objem za ${esc(stepLabel)}</h4>
     <div class="bw-legend">${legend || '<span class="note">Žiadna stávkovka nemá meranie.</span>'}</div>
     <svg viewBox="0 0 ${W} ${H}" class="bw-chart" role="img" aria-label="Prenos dát v čase">
       ${pre}${ticks}${lines}
@@ -267,7 +329,7 @@ function bwDetails(d) {
   const methods = Object.entries(d.methods || {}).map(([k, v]) => `<li><span class="mono">${esc(k)}</span>: ${esc(v)}</li>`).join("");
   const cost = d.cost || {};
   return `<details class="bw-more"><summary>Podrobnosti podľa zdroja (obdobie ${esc(BW.range)})</summary><div class="bw-scroll">
-      <table class="tbl"><tr><th>Zdroj</th><th>Metóda</th><th>Stav</th><th class="num">Prijaté</th><th class="num">Odoslané (odhad)</th>
+      <table class="tbl bw-sticky-tbl"><tr><th>Zdroj</th><th>Metóda</th><th>Stav</th><th class="num">Prijaté</th><th class="num">Odoslané (odhad)</th>
       <th class="num">Telo sieť → dekompr.</th><th class="num">Požiadavky</th><th class="num">Zlyhané · bajty</th><th class="num">Neprečítané</th>
       <th class="num">WebSocket prij./odosl. · rámce</th><th class="num">Stránka (súčasť prijatých)</th><th class="num">Interné → brána · položky</th>
       <th class="num">Merané</th></tr>${rows || '<tr><td colspan="13" class="dim">žiadny zdroj</td></tr>'}</table></div>
@@ -275,6 +337,6 @@ function bwDetails(d) {
         „Neprečítané“ = deklarovaná dĺžka tiel chybových odpovedí, ktoré zberač nečíta (spojenie sa zatvorí).
         Zápis histórie poslednej vzorky: ${cost.cpu_ms == null ? "–" : `CPU ${bwF(cost.cpu_ms, 1)} ms`}${cost.ms == null ? "" : `, trvanie ${bwF(cost.ms, 1)} ms (vrátane čakania na disk a ostatné vlákna)`}, zdrojov ${bwN(cost.sources)}.</li></ul></details>
     <details class="bw-more"><summary>Endpointy od štartu procesu zberača</summary><div class="bw-scroll">
-      <table class="tbl"><tr><th>Stávkovka</th><th>Endpoint</th><th class="num">Prijaté</th><th class="num">Telo sieť → dekompr.</th>
+      <table class="tbl bw-sticky-tbl"><tr><th>Stávkovka</th><th>Endpoint</th><th class="num">Prijaté</th><th class="num">Telo sieť → dekompr.</th>
       <th class="num">Požiadavky</th><th class="num">Zlyhané</th><th>Počítadlá</th></tr>${eps || '<tr><td colspan="7" class="dim">žiadne</td></tr>'}</table></div></details>`;
 }

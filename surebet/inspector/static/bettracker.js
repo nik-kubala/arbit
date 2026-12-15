@@ -794,21 +794,25 @@ function dailyHtml() {
   const unknown = Number(d.same_direction_unknown_count || 0) > 0
     ? `<p class="warn" role="alert"><span class="tag warn">smer neznámy</span> ${esc(d.same_direction_unknown_count)}× — smer sa nedá overiť, skontroluj ho ručne.</p>` : "";
   const rows = byCur.map(rowFor).join("");
-  const eurLine = eurRow ? `<p>P/L dnes <b>${fmtMinor(eurRow.pnl_minor, "EUR", eurRow.scale ?? 2)}</b> · ROI ${eurRow.roi_pct == null ? "—" : esc(eurRow.roi_pct) + " %"} · obrat ${fmtMinor(eurRow.turnover_minor, "EUR", eurRow.scale ?? 2)}</p>` : `<p class="muted">Žiadne EUR riadky na dnes.</p>`;
+  const eurLine = eurRow ? `<div class="daily-hero"><span>P/L dnes <b>${fmtMinor(eurRow.pnl_minor, "EUR", eurRow.scale ?? 2)}</b></span><span>ROI <b>${eurRow.roi_pct == null ? "—" : esc(eurRow.roi_pct) + " %"}</b></span><span>Obrat <b class="mono">${fmtMinor(eurRow.turnover_minor, "EUR", eurRow.scale ?? 2)}</b></span></div>` : `<p class="muted">Žiadne EUR riadky na dnes.</p>`;
   const dblAct = pol.double_no_storno_action === "block" ? "blokovať (opt-in)" : "upozorniť";
   const blkCount = Array.isArray(pol.blocked_pairs) ? pol.blocked_pairs.length : 0;
   const softSec = pol.latency_warn_soft_sec ?? 10;
   const hardSec = pol.latency_warn_hard_sec ?? 15;
   const riskLine = `<p class="hint">Riziko párov 2× bez online storna: ${esc(dblAct)}${blkCount ? ` · blokovaných párov ${esc(blkCount)}` : ""} · latencia varovanie &gt;${esc(softSec)} s / kritické &gt;${esc(hardSec)} s${pol.spacing ? ` · odstup ${esc(pol.spacing)} min` : ""}</p>`;
-  return `<section class="card daily-card" aria-labelledby="daily-h"><h2 id="daily-h">Dnes — ${esc(d.date || "")}</h2>
-    <p class="hint">Deň ${esc(d.timezone || TZ)} · platné do ${until} · k seq ${esc(d.as_of_seq ?? "—")} · denná záloha ${d.backup_verified ? "overená" : "chýba/neoverená"}${d.stopped ? " · <span class=\"warn\">STOP</span>" : ""}</p>
-    ${eurLine}<p>Očakávané ROI podľa najhoršieho výsledku schválených EUR plánov: ${d.expected_roi_pct == null ? '—' : esc(d.expected_roi_pct)+' %'} (n=${esc(d.expected_n ?? 0)}). Realizované ROI je z vyúčtovaných vkladov.</p>
-    <p>Prijaté tikety ${esc(placed)}${pv.exceeded ? ' · <span class="tag bad">vyčerpané</span>' : ""} · denný strop ${esc(cap)} · vklad ${stakeVal == null ? "—" : esc(eurFmt(stakeVal))} · na nohu ${pol.leg_limit ? esc(eurFmt(pol.leg_limit)) : "bez limitu"} · len dvojnohé ${pol.two_only ? "áno" : "nie"} · hodiny ${esc(pol.start || "—")}–${esc(pol.end || "—")}</p>
-    ${riskLine}
+  return `<section class="card daily-card" aria-labelledby="daily-h">
+    <div class="bt-head-row"><h2 id="daily-h">Dnes — ${esc(d.date || "")}</h2>
+      <span class="hint">Deň ${esc(d.timezone || TZ)} · platné do ${until} · k seq ${esc(d.as_of_seq ?? "—")} · denná záloha ${d.backup_verified ? "overená" : "chýba/neoverená"}${d.stopped ? " · <span class=\"warn\">STOP</span>" : ""}</span></div>
+    ${eurLine}
+    <div class="daily-policy-box">
+      <p>Očakávané ROI podľa najhoršieho výsledku schválených EUR plánov: <b>${d.expected_roi_pct == null ? '—' : esc(d.expected_roi_pct)+' %'}</b> (n=${esc(d.expected_n ?? 0)}). Realizované ROI je z vyúčtovaných vkladov.</p>
+      <p>Prijaté tikety <b>${esc(placed)}</b>${pv.exceeded ? ' · <span class="tag bad">vyčerpané</span>' : ""} · denný strop ${esc(cap)} · vklad <b>${stakeVal == null ? "—" : esc(eurFmt(stakeVal))}</b> · na nohu <b>${pol.leg_limit ? esc(eurFmt(pol.leg_limit)) : "bez limitu"}</b> · len dvojnohé ${pol.two_only ? "áno" : "nie"} · hodiny <span class="mono">${esc(pol.start || "—")}–${esc(pol.end || "—")}</span></p>
+      ${riskLine}
+    </div>
     ${unknown}
     ${rows ? `<div class="tbl-wrap"><table class="tbl"><tr><th>Mena</th><th class="num">P/L</th><th class="num">ROI</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Priem. vklad</th><th class="num">Prijaté</th><th class="num">Zamietnuté</th><th class="num">Storná</th><th class="num">Neznáme</th><th class="num">Otvorené</th><th class="num">Otvorená expozícia</th></tr>${rows}</table></div>` : ""}
     <p class="hint">Limity meníš v Classicu (Arbitráž → vklad / serverové nastavenia), nie tu. Položky v tabuľke sú za zvolený deň; otvorená expozícia je aktuálny stav.</p>
-    <p class="row"><a class="btn" href="/#/arb">Nastavenia limitu v Classicu…</a> <button type="button" class="btn" data-action="refresh-overview">Načítať znova</button></p>
+    <div class="row"><a class="btn sm" href="/#/arb">Nastavenia limitu v Classicu…</a> <button type="button" class="btn sm" data-action="refresh-overview">Načítať znova</button></div>
   </section>`;
 }
 async function renderView(force = false) {
@@ -820,6 +824,10 @@ async function renderView(force = false) {
   try { await loadOverview(); } catch (e) { if (e.status === 401 || e.status === 403) return lock("Oprávnenie bolo odmietnuté. Zadaj kľúč znova."); throw e; }
   if (mySeq !== S.renderSeq || !S.key || S.view !== v0) return;
   const v = S.view;
+  $$("#mainnav [data-view]").forEach((b) => {
+    const on = b.dataset.view === v || (v === "operation" && b.dataset.view === "operations");
+    if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
   if (v !== "operation") { S.compareBlocked = S.pollStale = false; S.prefillPair = S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; S.pro.opAttribution = null; clearPolicy(); }
   if (v === "overview") {
     clearPolicy();
@@ -836,10 +844,6 @@ async function renderView(force = false) {
   else if (v === "tickets") await renderTickets();
   else if (v === "report") await renderReport();
   else if (v === "audit") await renderAuditPro();
-  $$("#mainnav [data-view]").forEach((b) => {
-    const on = b.dataset.view === v || (v === "operation" && b.dataset.view === "operations");
-    if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
-  });
   if (S.view === "operation") startPolling();
 }
 
@@ -866,13 +870,15 @@ function renderOverview() {
     ${actionCenterHtml(ov)}
     ${readinessCenterHtml(ov)}
     ${bankrollSummaryStripHtml()}
-    ${dailyHtml()}
-    <div class="grid">
-      <section class="card"><h2>Kapitál podľa meny</h2>
-        ${totals || `<p class="muted">Zatiaľ žiadne kontá.</p>`}
-        <p class="hint">Stav k seq ${esc(ov.last_seq ?? "—")} · ${ov.as_of_us ? fmtUs(ov.as_of_us) : ""}</p></section>
-      <section class="card"><h2>Ručné podanie</h2>
-        <ul>${autoBlockers().map((b) => `<li>${esc(b)}</li>`).join("")}</ul></section>
+    <div class="ov-duo-grid">
+      ${dailyHtml()}
+      <div class="ov-side-stack">
+        <section class="card"><h2>Kapitál podľa meny</h2>
+          ${totals || `<p class="muted">Zatiaľ žiadne kontá.</p>`}
+          <p class="hint">Stav k seq ${esc(ov.last_seq ?? "—")} · ${ov.as_of_us ? fmtUs(ov.as_of_us) : ""}</p></section>
+        <section class="card"><h2>Ručné podanie</h2>
+          <ul class="ov-blockers">${autoBlockers().map((b) => `<li>${esc(b)}</li>`).join("")}</ul></section>
+      </div>
     </div>
     <section class="card"><h2>Kontá – peniaze a limity</h2>
       ${acctRows ? `<div class="tbl-wrap"><table class="tbl"><tr><th>Konto</th><th>Mena</th><th class="num">C hotovosť</th><th class="num">H viazané</th><th class="num">O otvorené</th><th class="num">Dostupné</th><th class="num">Možné nové</th><th>Stav</th><th>Výpis</th></tr>${acctRows}</table></div>` : `<p class="muted">Žiadne konto. Založ ho v „Kontá a pravidlá“.</p>`}
@@ -913,7 +919,7 @@ function intakeHtml() {
     <p><b>${esc(legText(leg, p.index))}</b></p>
     ${stale ? `<p class="warn" role="alert">Podklad je starý alebo bez času epizódy Inspectora — ber ho len ako neoverený kontext, nie ako aktuálnu overenú ponuku. Nič z neho sa automaticky nepodáva ani nezapisuje.</p>` : ""}
     <p class="muted">Nohy: ${esc(books.join(", "))} · ${p.legs.length} nohy.</p>
-    <table class="tbl"><tr><th>#</th><th>Noha</th><th></th></tr>${rows}</table>
+    <div class="tbl-wrap"><table class="tbl"><tr><th>#</th><th>Noha</th><th></th></tr>${rows}</table></div>
     <div class="row"><button type="button" class="btn primary" data-action="hud-open-external" ${stale ? "disabled" : ""}>Zaevidovať vybranú nohu ručne…</button>
     <button type="button" class="btn" data-action="intake-dismiss">Zavrieť bez vyhodnotenia</button></div>
     <p class="hint">Otvorí len formulár manuálnej evidencie s predvyplnenými nefinančnými údajmi vybranej nohy. Prijatá suma ani prijatý kurz sa z podkladu nepreberajú; nič sa nezapíše bez tvojho potvrdenia.</p></section>` : "";
@@ -976,7 +982,7 @@ function renderAccounts() {
   <section class="card" data-account-card="${esc(a.id)}">
     <h2>${esc(a.book)} · ${esc(a.alias)} <span class="tag ${a.status === "active" ? "ok" : "warn"}">${esc(a.status || "?")}</span>
       ${a.rules && a.rules.payout_verified === true ? '<span class="tag ok">vyplácanie overené</span>' : '<span class="tag bad">vyplácanie neoverené</span>'}${balanceAgeWarn(a)}</h2>
-    <dl class="kv">
+    <dl class="kv acct-kv">
       <dt>C hotovosť</dt><dd class="mono">${fmtMinor(a.cash, a.currency, a.scale)}</dd>
       <dt>H viazané</dt><dd class="mono">${fmtMinor(a.held, a.currency, a.scale)}${Object.entries(a.held_by_kind).map(([k,v]) => `<br>${esc(k)}: ${fmtMinor(v, a.currency, a.scale)}`).join("")}</dd>
       <dt>Obrat deň / týždeň</dt><dd>${fmtMinor(a.turnover_day,a.currency,a.scale)} / ${fmtMinor(a.turnover_week,a.currency,a.scale)}</dd>
@@ -1264,7 +1270,7 @@ async function renderOperations(more = false) {
       <div class="field"><label for="o-to">Do (bez)</label><input id="o-to" type="date" value="${esc(fTo || "")}"></div>
       <button type="submit" class="btn primary">Filtrovať</button>
     </form>
-    ${rows ? `<table class="tbl"><tr><th>ID</th><th>Stav</th><th>Udalosť</th><th>Vytvorené</th></tr>${rows}</table>`
+    ${rows ? `<div class="tbl-wrap"><table class="tbl"><tr><th>ID</th><th>Stav</th><th>Udalosť</th><th>Vytvorené</th></tr>${rows}</table></div>`
       : `<p class="muted">Žiadne operácie. Novú otvoríš z karty v Classicu tlačidlom „Skontrolovať vklady“.</p>`}
     <p class="hint">K seq ${esc(S.opsAsOf ?? "—")}</p>
     <div class="row"><button type="button" class="btn" data-action="refresh-operations">Načítať znova</button>
@@ -1381,7 +1387,7 @@ function renderOperationDetail(restore = false) {
       <p>Minimum pri dokončení <b>${eur(v.worst_minor)}</b> · ROI ${(Number(v.roi_bp)/100).toFixed(4)} %.
         Len prvý tiket: možná strata ${eur(firstOrder.prefix_losses_minor[0])}. Pri jednostrannom void minimum ${eur(firstOrder.void_worst_minor)}.</p>
       <p>Poradie: ${p.sequence.map(i => esc(legs[i].bookmaker)).join(" → ")}. Kroky: ${v.grids.map(eur).join(" / ")}. Strop ${eur(p.rules.cap_minor)} (${p.rules.binding === "budget" ? "rozpočet" : "kapitál"}).</p>
-      <table class="tbl"><tr><th>Noha</th><th>Konto</th><th class="num">Plánovaný vklad</th><th>Kurz (plán)</th></tr>${stakes}</table>
+      <div class="tbl-wrap"><table class="tbl"><tr><th>Noha</th><th>Konto</th><th class="num">Plánovaný vklad</th><th>Kurz (plán)</th></tr>${stakes}</table></div>
       <details><summary>Poradia a riziká · 30 dní</summary><ul>${orders}</ul>
         <p>Maximálny vklad na trhu nepoznáme. Limit účtu nezaručuje prijatie.</p>
         ${(p.rules.history || []).map((s, i) => {
@@ -2524,7 +2530,7 @@ async function showTicketDetail(tid) {
       <dt>Plán / skutočnosť</dt><dd>${t.planned_minor != null ? fmtMinor(t.planned_minor, cur, sc) + " @ " + esc(t.planned_odds || "?") : "—"} → ${t.accepted_minor != null ? fmtMinor(t.accepted_minor, cur, sc) + " @ " + esc(t.accepted_odds || "?") : "—"}</dd>
       ${rejDetail}${revDetail}
       <dt>Otvorené / P/L</dt><dd class="mono">${t.open_minor != null ? fmtMinor(t.open_minor, cur, sc) : "—"} / ${t.pnl != null ? fmtMinor(t.pnl, cur, sc) : "—"}</dd></dl>
-      ${decs ? `<table class="tbl"><tr><th>Seq</th><th>Výsledok</th><th class="num">K</th><th>Platba</th></tr>${decs}</table>` : ""}
+      ${decs ? `<div class="tbl-wrap"><table class="tbl"><tr><th>Seq</th><th>Výsledok</th><th class="num">K</th><th>Platba</th></tr>${decs}</table></div>` : ""}
       <div class="row"><button type="button" class="btn" data-action="open-audit-ticket" data-ticket="${esc(t.id)}">História (audit)</button>
       <button type="button" class="btn" data-action="scroll-correct">Opraviť záznam (v audite)</button></div>
       <div id="ticket-correct-slot">${correctHtml(t)}</div>`;
@@ -2985,15 +2991,18 @@ function readinessCenterHtml(ov) {
     ? `<button type="button" class="btn sm" data-goto-view="${esc(targetView)}">${esc(label || "Otvoriť")}</button>` : "";
   const viewNames = { accounts: "Kontá a pravidlá", statements: "Import výpisov", bankroll: "Bankroll a drawdown", operations: "Operácie", tickets: "Tikety", ticket: "Tikety", audit: "Audit", report: "Výkazy", overview: "Prehľad", readiness: "Centrum pripravenosti", actions: "Centrum akcií" };
 
-  const checksHtml = checks.map((c) => `
-    <li class="rd-item">
+  const checksHtml = checks.map((c) => {
+    const itemCls = c.ok ? "" : (c.severity === "critical" || c.severity === "bad" ? " is-critical" : " is-fail");
+    return `
+    <li class="rd-item${itemCls}">
       <span class="rd-dot ${c.ok ? "ok" : esc(c.severity || "warn")}" aria-hidden="true"></span>
       <div class="rd-item-body">
         <div class="rd-item-title">${esc(c.title || c.id || "Kontrola")}</div>
         <div class="rd-item-detail">${esc(c.detail || "")}</div>
         ${!c.ok && (c.remediation || c.target_view) ? `<div class="rd-remedy"><span class="hint">${esc(c.remediation || "")}</span>${c.target_view ? viewBtn(c.target_view, viewNames[c.target_view] || "Prejsť") : ""}</div>` : ""}
       </div>
-    </li>`).join("");
+    </li>`;
+  }).join("");
 
   const acctRows = acctsRd.map((a) => {
     const freshTag = a.statement_fresh
@@ -3166,16 +3175,28 @@ function actionCenterHtml(ov) {
     counts.open_review ? `<span class="tag rs">revízie: ${esc(counts.open_review)}</span>` : "",
   ].filter(Boolean).join(" ");
 
+  if (!rawItems.length) {
+    return `<section class="next-step is-clear" id="action-center" aria-labelledby="ov-next">
+      <div class="bt-head-row">
+        <div><h2 id="ov-next">Žiadne čakajúce úlohy</h2>
+          <span class="ov-clear-meta">Všetky operácie, platby a zostatky sú v poriadku.</span></div>
+        <div class="ov-clear-acts"><button type="button" class="btn sm" data-action="refresh-overview">Načítať znova</button>
+          <button type="button" class="btn sm primary" data-action="open-external">Zaevidovať externý tiket</button>
+          ${ov.stopped ? `<button type="button" class="btn sm" data-action="resume-open">Obnoviť BetTracker…</button>` : ""}</div>
+      </div>
+    </section>`;
+  }
+
   return `<section class="next-step" id="action-center" aria-labelledby="ov-next">
     <div class="bt-head-row">
-      <h2 id="ov-next">${rawItems.length ? `Najprv vyrieš toto (${rawItems.length})` : "Žiadne čakajúce úlohy"}</h2>
+      <h2 id="ov-next">Najprv vyrieš toto (${rawItems.length})</h2>
       ${summaryPills ? `<div class="bt-pills">${summaryPills}</div>` : ""}
     </div>
-    ${rawItems.length && hasUncertain ? `<div class="no-retry-note" role="note">Bez automatického opakovania (auto-retry vypnutý) — pri neistých alebo nedokončených stávkach vždy over skutočný stav ručne u stávkovky.</div>` : ""}
-    ${rawItems.length ? `<div class="tbl-wrap"><table class="tbl"><tr><th>Priorita / Problém</th><th>Kde</th><th class="num">Suma v riziku</th><th>Čaká už</th><th>Ďalší ručný krok</th><th></th></tr>${rows}</table></div>` : `<p class="muted">Všetky operácie, platby a zostatky sú v poriadku.</p>`}
-    <div class="row"><button type="button" class="btn" data-action="refresh-overview">Načítať znova</button>
-    <button type="button" class="btn primary" data-action="open-external">Zaevidovať externý tiket</button>
-    ${ov.stopped ? `<button type="button" class="btn" data-action="resume-open">Obnoviť BetTracker…</button>` : ""}</div>
+    ${hasUncertain ? `<div class="no-retry-note" role="note">Bez automatického opakovania (auto-retry vypnutý) — pri neistých alebo nedokončených stávkach vždy over skutočný stav ručne u stávkovky.</div>` : ""}
+    <div class="tbl-wrap"><table class="tbl"><tr><th>Priorita / Problém</th><th>Kde</th><th class="num">Suma v riziku</th><th>Čaká už</th><th>Ďalší ručný krok</th><th></th></tr>${rows}</table></div>
+    <div class="row"><button type="button" class="btn sm" data-action="refresh-overview">Načítať znova</button>
+    <button type="button" class="btn sm primary" data-action="open-external">Zaevidovať externý tiket</button>
+    ${ov.stopped ? `<button type="button" class="btn sm" data-action="resume-open">Obnoviť BetTracker…</button>` : ""}</div>
   </section>`;
 }
 
@@ -3203,7 +3224,7 @@ function bankrollSummaryStripHtml() {
       <h2 id="bk-strip-h">Bankroll a skutočný drawdown (${esc(cur.currency)})</h2>
       <button type="button" class="btn sm" data-goto-view="bankroll">Otvoriť Bankroll a drawdown</button>
     </div>
-    <div class="bt-kpis">
+    <div class="bt-kpis bt-kpis-5">
       <div class="bt-kpi is-info"><div class="bt-kpi-label">Dostupný zostatok</div><div class="bt-kpi-val">${m(cur.available_minor)}</div><div class="bt-kpi-sub">Hotovosť ${m(cur.cash_minor)} · držby ${m(cur.held_minor)}</div></div>
       <div class="bt-kpi"><div class="bt-kpi-label">Viazané v otvorených stávkach</div><div class="bt-kpi-val">${m(cur.locked_open_bets_minor)}</div><div class="bt-kpi-sub">Kapitál ${m(cur.capital_minor)}</div></div>
       <div class="bt-kpi ${expCls}"><div class="bt-kpi-label">Najhoršia otvorená expozícia</div><div class="bt-kpi-val">${cur.exposure_bounded === false && cur.worst_case_open_exposure_minor == null ? '<span class="tag bad">neohraničená</span>' : m(cur.worst_case_open_exposure_minor)}</div><div class="bt-kpi-sub">${cur.exposure_bounded === false ? '<span class="tag bad">neohraničená</span>' : "ohraničená"}</div></div>
@@ -4189,6 +4210,40 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault(); e.target.click();
   }
 });
+
+/* ---------- prepínač témy (len v pamäti karty, ZERO web storage) ---------- */
+function btEffectiveTheme() {
+  const root = typeof document !== "undefined" ? document.documentElement : null;
+  const explicit = root && root.dataset ? root.dataset.theme : "";
+  if (explicit === "dark" || explicit === "light") return explicit;
+  const prefersLight = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-color-scheme: light)").matches;
+  return prefersLight ? "light" : "dark";
+}
+function syncBtThemeBtn() {
+  const btn = $("#bt-theme-toggle");
+  if (!btn) return;
+  const cur = btEffectiveTheme();
+  const isLight = cur === "light";
+  btn.textContent = isLight ? "☾ Tmavý" : "☀ Svetlý";
+  btn.setAttribute("aria-pressed", isLight ? "true" : "false");
+  btn.setAttribute("aria-label", isLight ? "Prepnúť na tmavý režim" : "Prepnúť na svetlý režim");
+}
+const btThemeBtn = $("#bt-theme-toggle");
+if (btThemeBtn) {
+  btThemeBtn.addEventListener("click", () => {
+    const next = btEffectiveTheme() === "light" ? "dark" : "light";
+    if (document.documentElement && document.documentElement.dataset) {
+      document.documentElement.dataset.theme = next;
+    }
+    syncBtThemeBtn();
+  });
+  syncBtThemeBtn();
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", syncBtThemeBtn);
+  }
+}
 
 /* ---------- STOP a záloha v hlavičke ---------- */
 $("#backup-meta-badge").addEventListener("click", async () => {
