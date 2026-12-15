@@ -59,19 +59,35 @@ require_tool() {
     fi
 }
 
+resolve_rustc() {
+    if [[ -n "${RUSTC:-}" ]] && [[ -x "${RUSTC}" ]]; then
+        return 0
+    fi
+    if command -v rustc >/dev/null 2>&1; then
+        RUSTC="$(command -v rustc)"
+        return 0
+    fi
+    if [[ -x "/usr/local/bin/rustc" ]]; then
+        RUSTC="/usr/local/bin/rustc"
+        return 0
+    fi
+    echo "Error: required tool 'rustc' not found in PATH or /usr/local/bin/rustc. Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)." >&2
+    exit 127
+}
+
 now_ms() {
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+        python3 -c 'import time; print(time.time_ns() // 1_000_000)'
     else
         echo 0
     fi
 }
 
 do_build() {
-    require_tool rustc "Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)."
+    resolve_rustc
     local t0 t1 elapsed
     t0="$(now_ms)"
-    rustc --edition=2021 \
+    "${RUSTC}" --edition=2021 \
         --crate-name surebet_native \
         --crate-type cdylib \
         -C opt-level=3 \
@@ -86,10 +102,10 @@ do_build() {
 }
 
 do_test() {
-    require_tool rustc "Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)."
+    resolve_rustc
     local t0 t1 elapsed
     t0="$(now_ms)"
-    rustc --edition=2021 \
+    "${RUSTC}" --edition=2021 \
         --crate-name surebet_native \
         --test \
         -C debug-assertions=yes \
@@ -120,11 +136,11 @@ do_clippy() {
 }
 
 do_asan() {
-    require_tool rustc "Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)."
+    resolve_rustc
     require_tool cc "Install a C11 compiler with ASan/UBSan support (clang or gcc)."
     local t0 t1 elapsed
     t0="$(now_ms)"
-    rustc --edition=2021 \
+    "${RUSTC}" --edition=2021 \
         --crate-name surebet_native \
         --crate-type staticlib \
         -C opt-level=1 \

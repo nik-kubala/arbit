@@ -111,6 +111,7 @@ class SnapshotMarkets(Mapping):
     _mcache: dict | None = field(default=None, init=False)
     _keys_cache: tuple | None = field(default=None, init=False)
     _swap_rev: dict | None = field(default=None, init=False)
+    _flat_cache: tuple | None = field(default=None, init=False)
 
     @classmethod
     def native(cls, data, deadline, revision, expiries, updates, meta=None):
@@ -317,19 +318,31 @@ class SnapshotMarkets(Mapping):
             return cur
 
     def _flat_parts(self) -> tuple:
-        if self.single:
+        if self._data is not None:
             return ((self, False),)
-        if all(src.single for src, _ in self._parts):
-            return self._parts
-        flat = []
-        def _walk(snap, sw_acc):
-            if snap.single:
-                flat.append((snap, sw_acc))
-                return
-            for p, psw in snap._parts:
-                _walk(p, psw ^ sw_acc)
-        _walk(self, False)
-        return tuple(flat)
+        fc = self._flat_cache
+        if fc is not None:
+            return fc
+        parts = self._parts
+        all_single = True
+        for src, _ in parts:
+            if src._data is None:
+                all_single = False
+                break
+        if all_single:
+            res = parts
+        else:
+            flat = []
+            def _walk(snap, sw_acc):
+                if snap._data is not None:
+                    flat.append((snap, sw_acc))
+                    return
+                for p, psw in snap._parts:
+                    _walk(p, psw ^ sw_acc)
+            _walk(self, False)
+            res = tuple(flat)
+        object.__setattr__(self, '_flat_cache', res)
+        return res
 
     def _raw_ceiling_tops(self, key: str, needed: tuple[str, ...] | list[str]) -> list[float] | None:
         """Najvyššia platná cena na každý požadovaný výsledok trhu `key` bez tvorby Quote/MappingProxy."""
@@ -494,41 +507,106 @@ class SnapshotMarkets(Mapping):
             top_down[k] = td if td > 0 else 0
         return top_up, top_down
 
-    def _raw_axis_groups(self, sport: str, axis_dim_fn, leg_interval_fn, markets=None) -> dict:
+    def _raw_axis_groups(self, sport: str, axis_dim_fn, leg_interval_fn, markets=None, known_dim=None) -> dict:
         groups: dict = {}
         parts = self._flat_parts()
-        iter_mk = (self._data if self.single else self._keys()) if markets is None else markets
+        iter_mk = (self._data if self._data is not None else self._keys()) if markets is None else markets
+        any_swapped = False
+        for _, sw in parts:
+            if sw:
+                any_swapped = True
+                break
+        if not any_swapped:
+            datas = tuple(src._data for src, _ in parts)
+            for market in iter_mk:
+                dim = known_dim if known_dim is not None else axis_dim_fn(sport, market)
+                if dim is None:
+                    continue
+                tops: dict[str, float] = {}
+                for data in datas:
+                    rows = data.get(market)
+                    if not rows:
+                        continue
+                    if len(rows[0]) == 5:
+                        for role, price, _, _, _ in rows:
+                            prev = tops.get(role)
+                            if prev is None:
+                                tops[role] = 0.0
+                                prev = 0.0
+                            tp = type(price)
+                            if tp is float:
+                                if 1.0 < price < _INF and price > prev:
+                                    tops[role] = price
+                            elif tp is int:
+                                if 1 < price and price > prev:
+                                    tops[role] = price
+                            elif not isinstance(price, bool) and isinstance(price, (int, float)) and 1 < price < _INF and price > prev:
+                                tops[role] = price
+                    else:
+                        for role, _, price, _, _, _, _, _ in rows:
+                            prev = tops.get(role)
+                            if prev is None:
+                                tops[role] = 0.0
+                                prev = 0.0
+                            tp = type(price)
+                            if tp is float:
+                                if 1.0 < price < _INF and price > prev:
+                                    tops[role] = price
+                            elif tp is int:
+                                if 1 < price and price > prev:
+                                    tops[role] = price
+                            elif not isinstance(price, bool) and isinstance(price, (int, float)) and 1 < price < _INF and price > prev:
+                                tops[role] = price
+                if tops:
+                    bucket = groups.get(dim)
+                    for o, top in tops.items():
+                        if top > 1:
+                            iv = leg_interval_fn(market, o)
+                            if iv:
+                                if bucket is None:
+                                    bucket = groups[dim] = []
+                                bucket.append((market, o, iv, top))
+            return groups
+        part_maps = tuple((src._data, sw, src._swap_map() if sw else None) for src, sw in parts)
         for market in iter_mk:
-            dim = axis_dim_fn(sport, market)
+            dim = known_dim if known_dim is not None else axis_dim_fn(sport, market)
             if dim is None:
                 continue
-            tops: dict[str, float] = {}
-            for src, swapped in parts:
-                orig_m = src._swap_map().get(market) if swapped else (market if market in src._data else None)
+            tops = {}
+            for data, swapped, smap in part_maps:
+                orig_m = smap.get(market) if swapped else market
                 if orig_m is None:
                     continue
-                rows = src._data.get(orig_m)
+                rows = data.get(orig_m)
                 if not rows:
                     continue
                 compact = len(rows[0]) == 5
                 for row in rows:
                     role = row[0]
                     out_role = _swapped_outcome(orig_m, role) if swapped else role
-                    if out_role not in tops:
+                    prev = tops.get(out_role)
+                    if prev is None:
                         tops[out_role] = 0.0
+                        prev = 0.0
                     price = row[1] if compact else row[2]
-                    if type(price) is float or type(price) is int:
-                        if not (1 < price < _INF):
-                            continue
-                    elif isinstance(price, bool) or not isinstance(price, (int, float)) or not (1 < price < _INF):
-                        continue
-                    if price > tops[out_role]:
+                    tp = type(price)
+                    if tp is float:
+                        if 1.0 < price < _INF and price > prev:
+                            tops[out_role] = price
+                    elif tp is int:
+                        if 1 < price and price > prev:
+                            tops[out_role] = price
+                    elif not isinstance(price, bool) and isinstance(price, (int, float)) and 1 < price < _INF and price > prev:
                         tops[out_role] = price
-            for o, top in tops.items():
-                if top > 1:
-                    iv = leg_interval_fn(market, o)
-                    if iv:
-                        groups.setdefault(dim, []).append((market, o, iv, top))
+            if tops:
+                bucket = groups.get(dim)
+                for o, top in tops.items():
+                    if top > 1:
+                        iv = leg_interval_fn(market, o)
+                        if iv:
+                            if bucket is None:
+                                bucket = groups[dim] = []
+                            bucket.append((market, o, iv, top))
         return groups
 
     def _raw_undated_count(self, now: float, books_t=None, excl_t=None, book_ok_fn=None) -> int:

@@ -2657,6 +2657,81 @@ class TestNativeParitySuite(unittest.TestCase):
                 self.assertEqual(warm, incremental.signature(e2, BASE_NOW, None))
                 cases += 1
 
+        # --- 7H: R19 in-place ArbMemo.sweep(), all_fresh_upd digest bijection, and axis_chain bounds ---
+        with _native_enabled(True):
+            # Exact digest equality between all_fresh_upd fast path and mixed-age path on unchanged market
+            r_all_fresh = {"h2h": [("home", 2.15, 0, "m", "h"), ("away", 1.95, 0, "m", "a")],
+                           "totals_2.5": [("over", 1.9, 0, "t", "o"), ("under", 2.05, 0, "t", "u")]}
+            r_mixed_age = {"h2h": [("home", 2.15, 0, "m", "h"), ("away", 1.95, 0, "m", "a")],
+                           "totals_2.5": [("over", 1.9, 1, "t", "o"), ("under", 2.05, 1, "t", "u")]}
+            tok_f = ("st-FortunaSK", 1, 31)
+            tok_n = ("st-NikeSK", 1, 32)
+            s_af = cm("FortunaSK", 31, r_all_fresh, (BASE_NOW + 600.0,), (BASE_NOW - 2.0,), token=tok_f)
+            s_af2 = cm("NikeSK", 32, r_all_fresh, (BASE_NOW + 600.0,), (BASE_NOW - 2.0,), token=tok_n)
+            s_mx = cm("FortunaSK", 31, r_mixed_age, (BASE_NOW + 600.0, BASE_NOW + 600.0),
+                      (BASE_NOW - 2.0, BASE_NOW - 500.0), token=tok_f)
+            s_mx2 = cm("NikeSK", 32, r_all_fresh, (BASE_NOW + 600.0,), (BASE_NOW - 2.0,), token=tok_n)
+            e_af = Event("af", "tennis", "L", "H", "A", T0, markets=s_af.join(s_af2, False), members=["af1", "af2"])
+            e_mx = Event("mx", "tennis", "L", "H", "A", T0, markets=s_mx.join(s_mx2, False), members=["mx1", "mx2"])
+            sig_af = incremental._native_sig_map(e_af.markets, BASE_NOW, 30.0)
+            sig_mx = incremental._native_sig_map(e_mx.markets, BASE_NOW, 30.0)
+            self.assertIsNotNone(sig_af)
+            self.assertIsNotNone(sig_mx)
+            self.assertEqual(sig_af[0]["h2h"], sig_mx[0]["h2h"])
+            self.assertNotEqual(sig_af[0]["totals_2.5"], sig_mx[0]["totals_2.5"])
+            self.assertEqual(sig_af[0], incremental.signature(e_af, BASE_NOW, 30.0))
+            self.assertEqual(sig_mx[0], incremental.signature(e_mx, BASE_NOW, 30.0))
+            cases += 2
+
+            # In-place ArbMemo.sweep() keeps dict identity under <75% churn and shrinks below 25% of peak
+            smemo = ArbMemo()
+            evs_sw = [
+                Event(f"sw-{i}", "tennis", "L", f"H{i}", f"A{i}", T0,
+                      markets=cm("FortunaSK", 100 + i, r_all_fresh, (BASE_NOW + 600.0,), (BASE_NOW - 1.0,))
+                      .join(cm("NikeSK", 200 + i, r_all_fresh, (BASE_NOW + 600.0,), (BASE_NOW - 1.0,)), False),
+                      members=[f"f{i}", f"n{i}"])
+                for i in range(10)
+            ]
+            smemo.find_surebets(evs_sw, 100.0, 0.5, max_age_sec=30.0, now=BASE_NOW)
+            smemo.sweep()
+            id_memo, id_sigs, id_ug, id_uv = id(smemo.memo), id(smemo.sigs), id(smemo._unit_gen), id(smemo._unit_val)
+            # 10% churn (9/10 stay live) -> strictly in-place deletion, zero dict reallocation
+            smemo.find_surebets(evs_sw[:9], 100.0, 0.5, max_age_sec=30.0, now=BASE_NOW)
+            smemo.sweep()
+            self.assertEqual((id(smemo.memo), id(smemo.sigs), id(smemo._unit_gen), id(smemo._unit_val)),
+                             (id_memo, id_sigs, id_ug, id_uv))
+            self.assertEqual(len(smemo.sigs), 9)
+            self.assertEqual(smemo.size, sum(len(e[1]) for e in smemo.memo.values()) + len(smemo._unit_val))
+            # >75% drop (1/10 live < 10 // 4 = 2) -> shrinks/rebuilds dict tables cleanly
+            smemo.find_surebets(evs_sw[:1], 100.0, 0.5, max_age_sec=30.0, now=BASE_NOW)
+            smemo.sweep()
+            self.assertNotEqual(id(smemo.sigs), id_sigs)
+            self.assertEqual(len(smemo.sigs), 1)
+            self.assertEqual(smemo.size, sum(len(e[1]) for e in smemo.memo.values()) + len(smemo._unit_val))
+            # Empty scan -> clears all tables and resets size to 0
+            smemo.find_surebets([], 100.0, 0.5, max_age_sec=30.0, now=BASE_NOW)
+            smemo.sweep()
+            self.assertEqual((len(smemo.memo), len(smemo.sigs), len(smemo._unit_val), smemo.size), (0, 0, 0, 0))
+            cases += 4
+
+            # axis_chain_native_small bounds guard and family_ids=None parity
+            rc_bad, hit_bad = _native_accel.axis_chain_native_small(
+                3, [0, 1], [1, 2, 3], [2.0, 2.0, 2.0], None, [1, 2, 3],
+                max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+            )
+            self.assertEqual(rc_bad, _native_accel.SB_INVALID_ARG)
+            self.assertIsNone(hit_bad)
+            rc_none, hit_none = _native_accel.axis_chain_native_small(
+                2, [0, 3], [2, _native_accel.SB_POS_INF], [2.1, 2.2], None, [1, 2],
+                max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+            )
+            rc_ones, hit_ones = _native_accel.axis_chain_native_small(
+                2, [0, 3], [2, _native_accel.SB_POS_INF], [2.1, 2.2], [1, 1], [1, 2],
+                max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+            )
+            self.assertEqual((rc_none, hit_none), (rc_ones, hit_ones))
+            cases += 2
+
         st = _native_accel.status()
         self.assertEqual(st["panics"], 0)
         self.assertGreater(n_events, 200)

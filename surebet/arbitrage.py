@@ -769,24 +769,36 @@ def _snap_raw_outcomes(parts, swap_revs, key: str) -> dict[str, list]:
         dl = src.deadlines[0]
         s_exp = src._slot_expiries
         s_upd = src._slot_updates
-        pi, si, cbook = _row_view(src, rows)
-        for row in rows:
-            role = row[0]
-            book = cbook if cbook is not None else row[1]
-            price = row[pi]
-            slot = row[si]
-            o = _swapped_outcome(raw_m, role) if swapped else role
-            end = s_exp[slot]
-            exp = end if dl is None or end <= dl else dl
-            at = s_upd[slot]
-            bucket = outs.get(o)
-            if bucket is None:
-                outs[o] = [book, price, exp, at]
-            else:
-                bucket.append(book)
-                bucket.append(price)
-                bucket.append(exp)
-                bucket.append(at)
+        meta = src._meta
+        if meta is not None and len(rows[0]) == 5:
+            cbook = meta[0]
+            for role, price, slot, _, _ in rows:
+                o = _swapped_outcome(raw_m, role) if swapped else role
+                end = s_exp[slot]
+                exp = end if dl is None or end <= dl else dl
+                at = s_upd[slot]
+                bucket = outs.get(o)
+                if bucket is None:
+                    outs[o] = [cbook, price, exp, at]
+                else:
+                    bucket.append(cbook)
+                    bucket.append(price)
+                    bucket.append(exp)
+                    bucket.append(at)
+        else:
+            for role, book, price, _, slot, _, _, _ in rows:
+                o = _swapped_outcome(raw_m, role) if swapped else role
+                end = s_exp[slot]
+                exp = end if dl is None or end <= dl else dl
+                at = s_upd[slot]
+                bucket = outs.get(o)
+                if bucket is None:
+                    outs[o] = [book, price, exp, at]
+                else:
+                    bucket.append(book)
+                    bucket.append(price)
+                    bucket.append(exp)
+                    bucket.append(at)
     return outs
 
 
@@ -931,26 +943,34 @@ def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_p
     if sp is not None:
         parts, swap_any = sp
         if swap_any is None:
+            datas = tuple(src._data for src, _ in parts)
             for k in keys:
                 mu = 0.0
                 md = 0.0
-                for src, _ in parts:
-                    rows = src._data.get(k)
+                for data in datas:
+                    rows = data.get(k)
                     if not rows:
                         continue
-                    pi = _row_view(src, rows)[0]
-                    for row in rows:
-                        role = row[0]
-                        if role == up:
-                            p = row[pi]
-                            if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                if p > mu:
-                                    mu = float(p)
-                        elif role == down:
-                            p = row[pi]
-                            if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                if p > md:
-                                    md = float(p)
+                    if len(rows[0]) == 5:
+                        for role, p, _, _, _ in rows:
+                            if role == up:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > mu:
+                                        mu = float(p)
+                            elif role == down:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > md:
+                                        md = float(p)
+                    else:
+                        for role, _, p, _, _, _, _, _ in rows:
+                            if role == up:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > mu:
+                                        mu = float(p)
+                            elif role == down:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > md:
+                                        md = float(p)
                 tu_list.append(mu)
                 td_list.append(md)
                 if mu > max_up:
@@ -958,20 +978,21 @@ def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_p
                 if md > max_dn:
                     max_dn = md
         else:
+            part_maps = tuple((src._data, sw, src._swap_map() if sw else None) for src, sw in parts)
             for k in keys:
                 mu = 0.0
                 md = 0.0
-                for src, swapped in parts:
+                for data, swapped, smap in part_maps:
                     if swapped:
-                        raw_m = src._swap_map().get(k)
+                        raw_m = smap.get(k)
                         if raw_m is None:
                             continue
-                        rows = src._data.get(raw_m)
+                        rows = data.get(raw_m)
                     else:
-                        rows = src._data.get(k)
+                        rows = data.get(k)
                     if not rows:
                         continue
-                    pi = _row_view(src, rows)[0]
+                    pi = 1 if len(rows[0]) == 5 else 2
                     for row in rows:
                         role = _swapped_outcome(raw_m, row[0]) if swapped else row[0]
                         if role == up:
@@ -1315,17 +1336,17 @@ def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to,
     return found
 
 
-def _axis_groups(ev: Event, markets=None) -> dict:
+def _axis_groups(ev: Event, markets=None, known_dim=None) -> dict:
     """Nohy osí: dim -> [(trh, výsledok, interval, najlepšia cena)] v poradí ev.markets (alebo `markets`);
     os bez nohy s platnou cenou chýba, preto poradie osí závisí od cien."""
     if type(ev.markets) is SnapshotMarkets:
-        return ev.markets._raw_axis_groups(ev.sport, axis_dim, leg_interval, markets)
+        return ev.markets._raw_axis_groups(ev.sport, axis_dim, leg_interval, markets, known_dim)
     groups: dict = {}
     if _native_accel.ENABLED:
         sport = ev.sport
         ev_mkts = ev.markets
         for market in (ev_mkts if markets is None else markets):
-            dim = axis_dim(sport, market)
+            dim = known_dim if known_dim is not None else axis_dim(sport, market)
             if dim is None:
                 continue
             for o, quotes in ev_mkts[market].items():
@@ -1342,7 +1363,7 @@ def _axis_groups(ev: Event, markets=None) -> dict:
                     groups.setdefault(dim, []).append((market, o, iv, top))
         return groups
     for market in (ev.markets if markets is None else markets):
-        dim = axis_dim(ev.sport, market)
+        dim = known_dim if known_dim is not None else axis_dim(ev.sport, market)
         if dim is None:
             continue
         for o, quotes in ev.markets[market].items():
@@ -1361,7 +1382,8 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
             or not _fast_finite_ok(round_to) or round_to < 0
             or not _fast_num_ok(min_profit) or not _fast_num_ok(max_profit)):
         return _FALLBACK
-    if len(raw) < 2:
+    n_raw = len(raw)
+    if n_raw < 2:
         return None
 
     is_count = dim[0] == "count"
@@ -1371,10 +1393,13 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
     c_lo: list[int] = []
     c_hi: list[int] = []
     c_pr: list[float] = []
-    c_fam: list[int] = []
     c_oid: list[int] = []
-    oid_map: dict[str, int] = {}
-    encoded_bounds: list[tuple[int, int]] = []
+    lo_append = c_lo.append
+    hi_append = c_hi.append
+    pr_append = c_pr.append
+    oid_append = c_oid.append
+    o_ids_get = _native_accel._OUTCOME_IDS.get
+    intern_o = _native_accel.intern_outcome
     has_left = False
     has_right = False
 
@@ -1391,31 +1416,38 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
             hi_i = int(hi_v)
         else:
             return _FALLBACK
-        if not ((1.0 < top < _INF) if type(top) is float else _fast_valid_price(top)):
-            return _FALLBACK
-        encoded_bounds.append((lo_i, hi_i))
+        if type(top) is float:
+            if not (1.0 < top < _INF):
+                return _FALLBACK
+            ftop = top
+        else:
+            if not _fast_valid_price(top):
+                return _FALLBACK
+            ftop = float(top)
         # Check non-always-winning coverage anchors
         if not (lo_i <= start_p1 and hi_i == pos_inf):
             if lo_i <= start_p1:
                 has_left = True
             if hi_i == pos_inf:
                 has_right = True
-        oid = oid_map.get(o)
+        oid = o_ids_get(o)
         if oid is None:
-            oid = len(oid_map) + 1
-            oid_map[o] = oid
-        c_lo.append(lo_i)
-        c_hi.append(hi_i)
-        c_pr.append(float(top))
-        c_fam.append(1)
-        c_oid.append(oid)
+            try:
+                oid = intern_o(o)
+            except (TypeError, OverflowError):
+                return _FALLBACK
+        lo_append(lo_i)
+        hi_append(hi_i)
+        pr_append(ftop)
+        oid_append(oid)
 
     if not (has_left and has_right):
         return None
 
     rc_c, hit_c = _native_accel.axis_chain_native_small(
-        len(c_pr), c_lo, c_hi, c_pr, c_fam, c_oid,
+        n_raw, c_lo, c_hi, c_pr, None, c_oid,
         max_legs=max_legs, is_count=is_count, mixed=False, compute_stakes=False,
+        prices_validated=True,
     )
     if rc_c < 0:
         return _FALLBACK
@@ -1465,7 +1497,7 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
             if sp is not None:
                 parts, swap_any = sp
                 mkt_cache: dict[str, dict] = {}
-                for (m, o, _, _), (lo_i, hi_i) in zip(raw, encoded_bounds):
+                for (m, o, _, _), lo_i, hi_i, oid in zip(raw, c_lo, c_hi, c_oid):
                     outs = mkt_cache.get(m)
                     if outs is None:
                         outs = mkt_cache[m] = _snap_raw_outcomes(parts, swap_any, m)
@@ -1492,7 +1524,6 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                     if len(ranked) > 2:
                         cut = ranked[1][1][0]
                         ranked = [it for it in ranked if it[1][0] >= cut]
-                    oid = oid_map[o]
                     for fid, (fp, _, rpos) in ranked:
                         m_lo.append(lo_i)
                         m_hi.append(hi_i)
@@ -1502,7 +1533,7 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                         meta.append((m, o, rpos, None))
             else:
                 ev_mkts = ev.markets
-                for (m, o, _, _), (lo_i, hi_i) in zip(raw, encoded_bounds):
+                for (m, o, _, _), lo_i, hi_i, oid in zip(raw, c_lo, c_hi, c_oid):
                     qs = ev_mkts[m].get(o, ())
                     if not qs:
                         continue
@@ -1524,7 +1555,6 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                     if len(ranked) > 2:
                         cut = ranked[1][1][0]
                         ranked = [it for it in ranked if it[1][0] >= cut]
-                    oid = oid_map[o]
                     for fid, (fp, _, q) in ranked:
                         m_lo.append(lo_i)
                         m_hi.append(hi_i)
@@ -1533,12 +1563,11 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                         m_oid.append(oid)
                         meta.append((m, o, -1, q))
         else:
-            for (m, o, _, _), (lo_i, hi_i) in zip(raw, encoded_bounds):
+            for (m, o, _, _), lo_i, hi_i, oid in zip(raw, c_lo, c_hi, c_oid):
                 per_family: dict = {}
                 for q in sorted(filt(m).get(o, ()), key=lambda q: q.price, reverse=True):
                     per_family.setdefault(family(q.bookmaker), q)
                 best = _family_leaders(list(per_family.items()))
-                oid = oid_map[o]
                 for fam, q in best:
                     if not _fast_valid_price(q.price):
                         return _FALLBACK
@@ -1563,6 +1592,7 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
         max_legs=max_legs, is_count=is_count, mixed=True, compute_stakes=True,
         total_stake=float(total_stake), round_to=float(round_to),
         min_profit=float(min_profit), max_profit=float(max_profit),
+        prices_validated=True,
     )
     if rc_m < 0:
         return _FALLBACK
@@ -2066,23 +2096,24 @@ def _market_batch_scan(
     inv_cut = (1.0 / (1.0 + (min_profit - 1e-3) / 100.0)) if -99.0 < min_profit < 1e9 else _INF
     sp = _snap_parts(ev.markets)
 
-    mo_offsets = array.array("I", [0])
-    oq_offsets = array.array("I", [0])
-    prices = array.array("d")
-    expiries = array.array("d")
-    has_expiry = array.array("B")
-    updates = array.array("d") if check_age else None
-    family_ids = array.array("I")
-    book_ids = array.array("I")
-    book_allowed = array.array("B")
-    book_map: dict[str, tuple[int, int]] = {}
-    fam_map: dict = {}
+    mo_offsets = None
+    oq_offsets = None
+    prices = None
+    expiries = None
+    has_expiry = None
+    updates = None
+    family_ids = None
+    book_ids = None
+    book_allowed = None
+    book_map: dict[str, tuple[int, int]] | None = None
+    fam_map: dict | None = None
     packed_meta: list[tuple[str, tuple[str, ...]]] = []
 
     try:
         if sp is not None:
             parts, swap_any = sp
             unswapped = swap_any is None
+            datas = tuple(src._data for src, _ in parts) if unswapped else ()
             for m in market_names:
                 mode, needed = _static_needed(sport, m)
                 if mode == 0:
@@ -2094,23 +2125,30 @@ def _market_batch_scan(
                         o0, o1 = needed
                         m0 = 0.0
                         m1 = 0.0
-                        for src, _ in parts:
-                            rows = src._data.get(m)
+                        for data in datas:
+                            rows = data.get(m)
                             if not rows:
                                 continue
-                            pi = _row_view(src, rows)[0]
-                            for row in rows:
-                                r = row[0]
-                                if r == o0:
-                                    p = row[pi]
-                                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                        if p > m0:
-                                            m0 = float(p)
-                                elif r == o1:
-                                    p = row[pi]
-                                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                        if p > m1:
-                                            m1 = float(p)
+                            if len(rows[0]) == 5:
+                                for r, p, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                            else:
+                                for r, _, p, _, _, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
                         if m0 <= 1.0 or m1 <= 1.0 or (1.0 / m0 + 1.0 / m1) > inv_cut:
                             continue
                     elif nl == 3:
@@ -2118,28 +2156,38 @@ def _market_batch_scan(
                         m0 = 0.0
                         m1 = 0.0
                         m2 = 0.0
-                        for src, _ in parts:
-                            rows = src._data.get(m)
+                        for data in datas:
+                            rows = data.get(m)
                             if not rows:
                                 continue
-                            pi = _row_view(src, rows)[0]
-                            for row in rows:
-                                r = row[0]
-                                if r == o0:
-                                    p = row[pi]
-                                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                        if p > m0:
-                                            m0 = float(p)
-                                elif r == o1:
-                                    p = row[pi]
-                                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                        if p > m1:
-                                            m1 = float(p)
-                                elif r == o2:
-                                    p = row[pi]
-                                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
-                                        if p > m2:
-                                            m2 = float(p)
+                            if len(rows[0]) == 5:
+                                for r, p, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                                    elif r == o2:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m2:
+                                                m2 = float(p)
+                            else:
+                                for r, _, p, _, _, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                                    elif r == o2:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m2:
+                                                m2 = float(p)
                         if m0 <= 1.0 or m1 <= 1.0 or m2 <= 1.0 or (1.0 / m0 + 1.0 / m1 + 1.0 / m2) > inv_cut:
                             continue
                 elif unswapped and mode == 2:
@@ -2147,11 +2195,11 @@ def _market_batch_scan(
                     m_d = 0.0
                     m_a = 0.0
                     has_draw = False
-                    for src, _ in parts:
-                        rows = src._data.get(m)
+                    for data in datas:
+                        rows = data.get(m)
                         if not rows:
                             continue
-                        pi = _row_view(src, rows)[0]
+                        pi = 1 if len(rows[0]) == 5 else 2
                         for row in rows:
                             r = row[0]
                             if r == "home":
@@ -2220,6 +2268,18 @@ def _market_batch_scan(
                     if any(c <= 1 for c in ceil3) or _quick_profit(ceil3) < min_profit:
                         continue
                     needed = ("home", "away")
+                if mo_offsets is None:
+                    mo_offsets = array.array("I", [0])
+                    oq_offsets = array.array("I", [0])
+                    prices = array.array("d")
+                    expiries = array.array("d")
+                    has_expiry = array.array("B")
+                    updates = array.array("d") if check_age else None
+                    family_ids = array.array("I")
+                    book_ids = array.array("I")
+                    book_allowed = array.array("B")
+                    book_map = {}
+                    fam_map = {}
                 packed_meta.append((m, needed))
                 for o in needed:
                     raw_o = outs[o]
@@ -2341,6 +2401,18 @@ def _market_batch_scan(
                         inv_s += 1.0 / mx
                     if not ok_c or inv_s > inv_cut:
                         continue
+                if mo_offsets is None:
+                    mo_offsets = array.array("I", [0])
+                    oq_offsets = array.array("I", [0])
+                    prices = array.array("d")
+                    expiries = array.array("d")
+                    has_expiry = array.array("B")
+                    updates = array.array("d") if check_age else None
+                    family_ids = array.array("I")
+                    book_ids = array.array("I")
+                    book_allowed = array.array("B")
+                    book_map = {}
+                    fam_map = {}
                 packed_meta.append((m, needed))
                 for o in needed:
                     for q in raw[o]:

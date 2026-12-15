@@ -410,6 +410,8 @@ class _Scratch:
         "ax_params", "ax_out", "ax_params_p", "ax_out_p",
         "ax_lo", "ax_hi", "ax_pr", "ax_fam", "ax_oid",
         "ax_lo_p", "ax_hi_p", "ax_pr_p", "ax_fam_p", "ax_oid_p",
+        "ax_lo_arr", "ax_hi_arr", "ax_pr_arr", "ax_fam_arr", "ax_oid_arr",
+        "ax_ones_fam", "ax_ones_fam_p",
         "mb_params", "mb_params_p", "mb_count", "mb_count_p",
         "mb_hits", "mb_hits_cap", "mb_hits_p",
         "sig_params", "sig_params_p", "sig_undated", "sig_undated_p",
@@ -457,6 +459,13 @@ class _Scratch:
         self.ax_pr_p = ctypes.addressof(self.ax_pr)
         self.ax_fam_p = ctypes.addressof(self.ax_fam)
         self.ax_oid_p = ctypes.addressof(self.ax_oid)
+        self.ax_lo_arr = array.array(_TC_I32)
+        self.ax_hi_arr = array.array(_TC_I32)
+        self.ax_pr_arr = array.array(_TC_F64)
+        self.ax_fam_arr = array.array(_TC_U32)
+        self.ax_oid_arr = array.array(_TC_U32)
+        self.ax_ones_fam = array.array(_TC_U32, [1] * 256)
+        self.ax_ones_fam_p = self.ax_ones_fam.buffer_info()[0]
 
         self.mb_params = SurebetMarketBatchParams()
         self.mb_params_p = ctypes.byref(self.mb_params)
@@ -1212,7 +1221,7 @@ def axis_chain_native_small(
     lo: list[int],
     hi: list[int],
     prices: list[float],
-    family_ids: list[int],
+    family_ids: list[int] | None,
     outcome_ids: list[int],
     *,
     max_legs: int,
@@ -1223,45 +1232,56 @@ def axis_chain_native_small(
     round_to: float = 0.0,
     min_profit: float = 0.0,
     max_profit: float = math.inf,
+    prices_validated: bool = False,
 ) -> tuple[int, tuple[int, tuple[int, ...], float, list[float]] | None]:
-    """Zero-array-alloc wrapper for surebet_axis_chain when n_items <= 64 (falls back to arrays if > 64)."""
+    """Fast reusable-buffer wrapper for surebet_axis_chain (uses C array.fromlist instead of ctypes element loop)."""
     global _CALLS_AXIS_CHAIN, _FALLBACKS_AXIS_CHAIN
     fn = _fn_axis_chain
     if fn is None:
         return SB_INVALID_ARG, None
     if n_items == 0:
         return SB_NONE, None
+    if (len(lo) < n_items or len(hi) < n_items or len(prices) < n_items
+            or len(outcome_ids) < n_items or (family_ids is not None and len(family_ids) < n_items)):
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_INVALID_ARG, None
     if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
             and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit)):
         _FALLBACKS_AXIS_CHAIN += 1
         return SB_OVERFLOW, None
-    if n_items > 64:
+    if not prices_validated:
         for pr in prices:
             if type(pr) is not float and not (type(pr) is int and -_INT_EXACT_F64 <= pr <= _INT_EXACT_F64):
                 _FALLBACKS_AXIS_CHAIN += 1
                 return SB_OVERFLOW, None
-        return axis_chain_native(
-            array.array(_TC_I32, lo),
-            array.array(_TC_I32, hi),
-            array.array(_TC_F64, prices),
-            array.array(_TC_U32, family_ids),
-            array.array(_TC_U32, outcome_ids),
-            max_legs=max_legs, is_count=is_count, mixed=mixed, compute_stakes=compute_stakes,
-            total_stake=total_stake, round_to=round_to, min_profit=min_profit, max_profit=max_profit,
-        )
 
     sc = _scratch()
-    alo, ahi, apr, afam, aoid = sc.ax_lo, sc.ax_hi, sc.ax_pr, sc.ax_fam, sc.ax_oid
-    for i in range(n_items):
-        pr = prices[i]
-        if type(pr) is not float and not (type(pr) is int and -_INT_EXACT_F64 <= pr <= _INT_EXACT_F64):
-            _FALLBACKS_AXIS_CHAIN += 1
-            return SB_OVERFLOW, None
-        alo[i] = lo[i]
-        ahi[i] = hi[i]
-        apr[i] = pr
-        afam[i] = family_ids[i]
-        aoid[i] = outcome_ids[i]
+    alo = sc.ax_lo_arr
+    ahi = sc.ax_hi_arr
+    apr = sc.ax_pr_arr
+    aoid = sc.ax_oid_arr
+    del alo[:]
+    del ahi[:]
+    del apr[:]
+    del aoid[:]
+    try:
+        alo.fromlist(lo)
+        ahi.fromlist(hi)
+        apr.fromlist(prices)
+        aoid.fromlist(outcome_ids)
+        if family_ids is None:
+            if n_items > len(sc.ax_ones_fam):
+                sc.ax_ones_fam = array.array(_TC_U32, [1] * max(n_items, len(sc.ax_ones_fam) * 2))
+                sc.ax_ones_fam_p = sc.ax_ones_fam.buffer_info()[0]
+            fam_p = sc.ax_ones_fam_p
+        else:
+            afam = sc.ax_fam_arr
+            del afam[:]
+            afam.fromlist(family_ids)
+            fam_p = afam.buffer_info()[0]
+    except (OverflowError, TypeError):
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_OVERFLOW, None
 
     p = sc.ax_params
     p.total_stake = total_stake
@@ -1275,7 +1295,15 @@ def axis_chain_native_small(
     p.compute_stakes = 1 if compute_stakes else 0
 
     _CALLS_AXIS_CHAIN += 1
-    rc = fn(sc.ax_params_p, sc.ax_lo_p, sc.ax_hi_p, sc.ax_pr_p, sc.ax_fam_p, sc.ax_oid_p, sc.ax_out_p)
+    rc = fn(
+        sc.ax_params_p,
+        alo.buffer_info()[0],
+        ahi.buffer_info()[0],
+        apr.buffer_info()[0],
+        fam_p,
+        aoid.buffer_info()[0],
+        sc.ax_out_p,
+    )
     if rc < 0:
         _FALLBACKS_AXIS_CHAIN += 1
         if rc == SB_PANIC:
@@ -1319,6 +1347,10 @@ def axis_chain_native(
     n_items = len(prices)
     if n_items == 0:
         return SB_NONE, None
+    if (len(lo) < n_items or len(hi) < n_items or len(prices) < n_items
+            or len(outcome_ids) < n_items or (family_ids is not None and len(family_ids) < n_items)):
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_INVALID_ARG, None
     if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)
             and _f64_exact_ok(min_profit) and _f64_exact_ok(max_profit)):
         _FALLBACKS_AXIS_CHAIN += 1

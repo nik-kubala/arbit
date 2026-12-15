@@ -156,26 +156,32 @@ def _snapshot_key(snap: SnapshotMarkets, registry, now: float, max_age_sec) -> t
 
 
 def _part_sig_keys(mk: SnapshotMarkets, now: float, max_age_sec: float | None):
-    """Kľúč obsahu + platnosti po jednotlivých plochých single častiach (bez materializácie Quote).
-    Časti berie z `_flat_parts()` (aj vnorené skupiny); `_data_id` identifikuje `_data` aj `_meta` natívneho pohľadu."""
-    if mk.single:
+    """Kľúč obsahu + platnosti po jednotlivých plochých single častiach (bez materializácie Quote)
+    v jedinom prechode; vráti `(pkeys, all_unexpired, all_fresh_upd, cur_parts, parts)` alebo None."""
+    if mk._data is not None:
         return None
     parts = mk._flat_parts()
     if not parts:
         return None
     check_age = bool(max_age_sec)
     pkeys = []
-    pdata = []
+    cur_parts = []
     all_unexpired = True
+    all_fresh_upd = check_age and isinstance(now, (int, float)) and not isinstance(now, bool) and math.isfinite(now) and isinstance(max_age_sec, (int, float)) and not isinstance(max_age_sec, bool) and max_age_sec > 0
     for src, swapped in parts:
-        if not src.single or src._data_id == 0:
+        s_data = src._data
+        if s_data is None or src._data_id == 0:
             return None
         dl = src.deadlines[0]
         if dl is not None and not (isinstance(dl, (int, float)) and not isinstance(dl, bool)):
             return None
         dl_ok = dl is None or now <= dl
-        if dl_ok and all(e is not None and isinstance(e, (int, float)) and not isinstance(e, bool) and now <= e
-                         for e in src.expiries):
+        all_exp = True
+        for e in src.expiries:
+            if e is None or not (isinstance(e, (int, float)) and not isinstance(e, bool)) or not (now <= e):
+                all_exp = False
+                break
+        if dl_ok and all_exp:
             exp_pred = True
         else:
             all_unexpired = False
@@ -191,17 +197,26 @@ def _part_sig_keys(mk: SnapshotMarkets, now: float, max_age_sec: float | None):
                     return None
             exp_pred = tuple(ep)
         if not check_age:
+            all_upd = True
             upd_pred = ()
-        elif all(isinstance(u, (int, float)) and math.isfinite(u) and now - u <= max_age_sec for u in src.updates):
-            upd_pred = True
         else:
-            upd_pred = tuple(
-                (12 if now - u <= max_age_sec else 4) if (isinstance(u, (int, float)) and math.isfinite(u)) else 0
-                for u in src._slot_updates
-            )
+            all_upd = True
+            for u in src.updates:
+                if not (isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) and now - u <= max_age_sec):
+                    all_upd = False
+                    break
+            if all_upd:
+                upd_pred = True
+            else:
+                all_fresh_upd = False
+                upd_pred = tuple(
+                    (12 if now - u <= max_age_sec else 4)
+                    if (isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u)) else 0
+                    for u in src._slot_updates
+                )
         pkeys.append((src._data_id, swapped, exp_pred, upd_pred))
-        pdata.append(src._data)
-    return tuple(pkeys), all_unexpired, tuple(pdata)
+        cur_parts.append((s_data, src._meta, swapped, dl_ok, all_exp, all_upd))
+    return tuple(pkeys), all_unexpired, all_fresh_upd, tuple(cur_parts), parts
 
 
 def _sig_price(p) -> float:
@@ -230,7 +245,8 @@ def _native_sig_map(
     oldsig: _NativeSigMap | None = None,
     pkeys: tuple | None = None,
     all_unexpired: bool = False,
-    pdata: tuple | None = None,
+    all_fresh_upd: bool = False,
+    parts: tuple | None = None,
     only_markets: set | None = None,
 ) -> tuple[_NativeSigMap, int, int] | None:
     """Natívne SHA-256 signatúry pre SnapshotMarkets bez materializácie _SnapshotQuote.
@@ -244,31 +260,15 @@ def _native_sig_map(
                             and not math.isnan(max_age_sec)):
         return None
 
-    if pkeys is None or pdata is None:
+    if pkeys is None or parts is None:
         pk_info = _part_sig_keys(mk, now, max_age_sec)
         if pk_info is None:
             return None
-        pkeys, all_unexpired, pdata = pk_info
-
-    parts = mk._flat_parts()
-    if len(parts) != len(pkeys):
+        pkeys, all_unexpired, all_fresh_upd, _cur_parts, parts = pk_info
+    elif len(parts) != len(pkeys):
         return None
-    part_refs = None                      # teplé cykly používajú silné `cur_parts` v cache (ako R17)
-    keys = mk._keys()
-    sig = _NativeSigMap(mk, now, max_age_sec, pkeys, part_refs)
-    if not keys:
-        return sig, 0, 0
 
-    metas = tuple(src._meta for src, _ in parts)
-    check_age = bool(max_age_sec)
-    n_parts = len(parts)
-    hits = 0
-    misses = 0
-
-    # Teplý cyklus: `only_markets` = špinavé trhy z R17 detekcie `cur_parts` (identita `_data`, rovnaké
-    # `_meta`, jednotná platnosť). Ako R17 `_native_signatures(only_markets=dirty, base_sig=...)`: skopíruj
-    # starú mapu (C rýchlosťou) a prehashuj len špinavé trhy.
-    to_hash = keys
+    sig = _NativeSigMap(mk, now, max_age_sec, pkeys, None)
     reuse = False
     if only_markets is not None and oldsig is not None:
         dict.update(sig, oldsig)
@@ -276,170 +276,258 @@ def _native_sig_map(
             return sig, len(oldsig), 0
         to_hash = list(only_markets)
         reuse = True
+    else:
+        keys = mk._keys()
+        if not keys:
+            return sig, 0, 0
+        to_hash = keys
 
-    mo_offsets = array.array("I", [0])
-    market_ids = array.array("Q")
-    oq_offsets = array.array("I", [0])
-    outcome_ids = array.array("I")
-    book_ids = array.array("I")
-    prices = array.array("d")
-    token_ids = array.array("Q")
+    check_age = bool(max_age_sec)
+    hits = 0
+    misses = 0
 
-    m_ids = _native_accel._MARKET_IDS
-    o_ids = _native_accel._OUTCOME_IDS
-    b_ids = _native_accel._BOOK_IDS
+    m_ids_get = _native_accel._MARKET_IDS.get
+    o_ids_get = _native_accel._OUTCOME_IDS.get
+    b_ids_get = _native_accel._BOOK_IDS.get
     intern_m = _native_accel.intern_market
     intern_o = _native_accel.intern_outcome
     intern_b = _native_accel.intern_book
     intern_t = _native_accel.intern_token
 
-    mo_append = mo_offsets.append
-    mid_append = market_ids.append
-    oq_append = oq_offsets.append
-    oid_append = outcome_ids.append
-    bid_append = book_ids.append
-    pr_append = prices.append
-    tk_append = token_ids.append
-
-    last_book = _SENTINEL
-    last_bid = 0
-    last_tok = _SENTINEL
-    last_tid = 0
-
     try:
         # Per-part (book, token) for compact rows, interned once per part.
         part_bt: list = []
-        for meta in metas:
+        all_compact = True
+        any_swapped = False
+        for src, sw in parts:
+            if sw:
+                any_swapped = True
+            meta = src._meta
             if meta is not None:
                 bk, tok = meta[0], meta[4]
-                bid = b_ids.get(bk)
+                bid = b_ids_get(bk)
                 if bid is None:
                     bid = intern_b(bk)
                 part_bt.append((bid, 0 if tok is None else intern_t(tok)))
             else:
+                all_compact = False
                 part_bt.append(None)
 
-        expiries = None if all_unexpired else array.array("d")
-        need_has_exp = False
-        part_info = []
-        for src, swapped in parts:
-            dl = src.deadlines[0]
-            s_exp = src._slot_expiries
-            s_upd = src._slot_updates
-            if all_unexpired:
-                eff_exp = None
-            else:
-                eff_exp_list = []
-                for end in s_exp:
-                    if end is None:
-                        if dl is not None:
-                            return None
-                        need_has_exp = True
-                        eff_exp_list.append(None)
-                    elif isinstance(end, (int, float)) and not isinstance(end, bool):
-                        v = float(end if dl is None or end <= dl else dl)
-                        if math.isnan(v):
-                            need_has_exp = True
-                        eff_exp_list.append(v)
-                    else:
-                        return None
-                eff_exp = tuple(eff_exp_list)
-            if check_age:
-                eff_upd = tuple(
-                    float(u) if isinstance(u, (int, float)) and math.isfinite(u) else _NAN
-                    for u in s_upd
-                )
-            else:
-                eff_upd = None
-            part_info.append((src._data, eff_exp, eff_upd, swapped, src._swap_map() if swapped else None))
-
-        has_expiry = array.array("B") if need_has_exp else None
-        updates = array.array("d") if check_age else None
-        ex_append = expiries.append if expiries is not None else None
-        he_append = has_expiry.append if has_expiry is not None else None
-        up_append = updates.append if updates is not None else None
-        timed = expiries is not None or check_age
-
-        for m in to_hash:
-            mid = m_ids.get(m)
-            if mid is None:
-                mid = intern_m(m)
-            mid_append(mid)
-            # Výsledky v poradí prvého výskytu cez ploché časti (ako SnapshotMarkets._get_market).
-            outs: dict[str, list] = {}
-            for p_idx in range(n_parts):
-                src_data, _ee, _eu, swapped, swap_map = part_info[p_idx]
-                if swapped:
-                    raw_m = swap_map.get(m)
-                    if raw_m is None:
-                        continue
-                    rows = src_data.get(raw_m)
-                else:
+        packed_fast = False
+        if all_unexpired and all_compact and not any_swapped and (not check_age or all_fresh_upd):
+            fast_parts = tuple((src._data, bt[0], bt[1]) for (src, _), bt in zip(parts, part_bt))
+            mo_l = [0]
+            mid_l = []
+            oq_l = [0]
+            oid_l = []
+            bl = []
+            prl = []
+            tkl = []
+            mo_append = mo_l.append
+            mid_append = mid_l.append
+            oq_append = oq_l.append
+            oid_append = oid_l.append
+            bl_extend = bl.extend
+            prl_extend = prl.extend
+            tkl_extend = tkl.extend
+            ok_fast = True
+            for m in to_hash:
+                mid = m_ids_get(m)
+                if mid is None:
+                    mid = intern_m(m)
+                mid_append(mid)
+                outs_f: dict[str, tuple[list, list, list]] = {}
+                outs_get = outs_f.get
+                for src_data, bid, tid in fast_parts:
                     rows = src_data.get(m)
-                if not rows:
-                    continue
-                for row in rows:
-                    role = _swapped_outcome(raw_m, row[0]) if swapped else row[0]
-                    bkt = outs.get(role)
-                    if bkt is None:
-                        outs[role] = [row, p_idx]
-                    else:
-                        bkt.append(row)
-                        bkt.append(p_idx)
-            for role, bkt in outs.items():
-                oid = o_ids.get(role)
-                if oid is None:
-                    oid = intern_o(role)
-                oid_append(oid)
-                for idx in range(0, len(bkt), 2):
-                    row = bkt[idx]
-                    p_idx = bkt[idx + 1]
-                    bt = part_bt[p_idx]
-                    if bt is not None and len(row) == 5:
-                        bid_append(bt[0])
-                        pr_append(_sig_price(row[1]))
-                        slot = row[2]
-                        tk_append(bt[1])
-                    else:
-                        book = row[1]
-                        if book is last_book:
-                            bid = last_bid
+                    if not rows:
+                        continue
+                    if len(rows[0]) != 5:
+                        ok_fast = False
+                        break
+                    for role, p, _, _, _ in rows:
+                        if type(p) is not float:
+                            p = _sig_price(p)
+                        bkt = outs_get(role)
+                        if bkt is None:
+                            outs_f[role] = ([bid], [p], [tid])
                         else:
-                            bid = b_ids.get(book)
-                            if bid is None:
-                                bid = intern_b(book)
-                            last_book = book
-                            last_bid = bid
-                        bid_append(bid)
-                        pr_append(_sig_price(row[2]))
-                        slot = row[4]
-                        tok = row[7]
-                        if tok is None:
-                            tk_append(0)
-                        elif tok is last_tok:
-                            tk_append(last_tid)
+                            bkt[0].append(bid)
+                            bkt[1].append(p)
+                            bkt[2].append(tid)
+                if not ok_fast:
+                    break
+                for role, (bs, ps, ts) in outs_f.items():
+                    oid = o_ids_get(role)
+                    if oid is None:
+                        oid = intern_o(role)
+                    oid_append(oid)
+                    bl_extend(bs)
+                    prl_extend(ps)
+                    tkl_extend(ts)
+                    oq_append(len(prl))
+                mo_append(len(oid_l))
+            if ok_fast:
+                mo_offsets = array.array("I", mo_l)
+                market_ids = array.array("Q", mid_l)
+                oq_offsets = array.array("I", oq_l)
+                outcome_ids = array.array("I", oid_l)
+                book_ids = array.array("I", bl)
+                prices = array.array("d", prl)
+                token_ids = array.array("Q", tkl)
+                expiries = None
+                has_expiry = None
+                updates = (array.array("d", [float(now)]) * len(prl)) if check_age else None
+                packed_fast = True
+
+        if not packed_fast:
+            n_parts = len(parts)
+            mo_offsets = array.array("I", [0])
+            market_ids = array.array("Q")
+            oq_offsets = array.array("I", [0])
+            outcome_ids = array.array("I")
+            book_ids = array.array("I")
+            prices = array.array("d")
+            token_ids = array.array("Q")
+
+            mo_append = mo_offsets.append
+            mid_append = market_ids.append
+            oq_append = oq_offsets.append
+            oid_append = outcome_ids.append
+            bid_append = book_ids.append
+            pr_append = prices.append
+            tk_append = token_ids.append
+
+            last_book = _SENTINEL
+            last_bid = 0
+            last_tok = _SENTINEL
+            last_tid = 0
+
+            expiries = None if all_unexpired else array.array("d")
+            need_has_exp = False
+            part_info = []
+            for src, swapped in parts:
+                dl = src.deadlines[0]
+                s_exp = src._slot_expiries
+                s_upd = src._slot_updates
+                if all_unexpired:
+                    eff_exp = None
+                else:
+                    eff_exp_list = []
+                    for end in s_exp:
+                        if end is None:
+                            if dl is not None:
+                                return None
+                            need_has_exp = True
+                            eff_exp_list.append(None)
+                        elif isinstance(end, (int, float)) and not isinstance(end, bool):
+                            v = float(end if dl is None or end <= dl else dl)
+                            if math.isnan(v):
+                                need_has_exp = True
+                            eff_exp_list.append(v)
                         else:
-                            tid = intern_t(tok)
-                            last_tok = tok
-                            last_tid = tid
-                            tk_append(tid)
-                    if timed:
-                        _sd, eff_exp, eff_upd, _sw, _smap = part_info[p_idx]
-                        if expiries is not None:
-                            ev_exp = eff_exp[slot]
-                            if need_has_exp:
-                                if ev_exp is None:
-                                    ex_append(0.0)
-                                    he_append(0)
+                            return None
+                    eff_exp = tuple(eff_exp_list)
+                if check_age and not all_fresh_upd:
+                    eff_upd = tuple(
+                        float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) else _NAN
+                        for u in s_upd
+                    )
+                else:
+                    eff_upd = None
+                part_info.append((src._data, eff_exp, eff_upd, swapped, src._swap_map() if swapped else None))
+
+            has_expiry = array.array("B") if need_has_exp else None
+            updates = array.array("d") if (check_age and not all_fresh_upd) else None
+            ex_append = expiries.append if expiries is not None else None
+            he_append = has_expiry.append if has_expiry is not None else None
+            up_append = updates.append if updates is not None else None
+            timed = expiries is not None or updates is not None
+
+            for m in to_hash:
+                mid = m_ids_get(m)
+                if mid is None:
+                    mid = intern_m(m)
+                mid_append(mid)
+                # Výsledky v poradí prvého výskytu cez ploché časti (ako SnapshotMarkets._get_market).
+                outs: dict[str, list] = {}
+                for p_idx in range(n_parts):
+                    src_data, _ee, _eu, swapped, swap_map = part_info[p_idx]
+                    if swapped:
+                        raw_m = swap_map.get(m)
+                        if raw_m is None:
+                            continue
+                        rows = src_data.get(raw_m)
+                    else:
+                        rows = src_data.get(m)
+                    if not rows:
+                        continue
+                    for row in rows:
+                        role = _swapped_outcome(raw_m, row[0]) if swapped else row[0]
+                        bkt = outs.get(role)
+                        if bkt is None:
+                            outs[role] = [row, p_idx]
+                        else:
+                            bkt.append(row)
+                            bkt.append(p_idx)
+                for role, bkt in outs.items():
+                    oid = o_ids_get(role)
+                    if oid is None:
+                        oid = intern_o(role)
+                    oid_append(oid)
+                    for idx in range(0, len(bkt), 2):
+                        row = bkt[idx]
+                        p_idx = bkt[idx + 1]
+                        bt = part_bt[p_idx]
+                        if bt is not None and len(row) == 5:
+                            bid_append(bt[0])
+                            p = row[1]
+                            pr_append(p if type(p) is float else _sig_price(p))
+                            slot = row[2]
+                            tk_append(bt[1])
+                        else:
+                            book = row[1]
+                            if book is last_book:
+                                bid = last_bid
+                            else:
+                                bid = b_ids_get(book)
+                                if bid is None:
+                                    bid = intern_b(book)
+                                last_book = book
+                                last_bid = bid
+                            bid_append(bid)
+                            p = row[2]
+                            pr_append(p if type(p) is float else _sig_price(p))
+                            slot = row[4]
+                            tok = row[7]
+                            if tok is None:
+                                tk_append(0)
+                            elif tok is last_tok:
+                                tk_append(last_tid)
+                            else:
+                                tid = intern_t(tok)
+                                last_tok = tok
+                                last_tid = tid
+                                tk_append(tid)
+                        if timed:
+                            _sd, eff_exp, eff_upd, _sw, _smap = part_info[p_idx]
+                            if expiries is not None:
+                                ev_exp = eff_exp[slot]
+                                if need_has_exp:
+                                    if ev_exp is None:
+                                        ex_append(0.0)
+                                        he_append(0)
+                                    else:
+                                        ex_append(ev_exp)
+                                        he_append(1)
                                 else:
                                     ex_append(ev_exp)
-                                    he_append(1)
-                            else:
-                                ex_append(ev_exp)
-                        if check_age:
-                            up_append(eff_upd[slot])
-                oq_append(len(prices))
-            mo_append(len(outcome_ids))
+                            if updates is not None:
+                                up_append(eff_upd[slot])
+                    oq_append(len(prices))
+                mo_append(len(outcome_ids))
+            if check_age and all_fresh_upd:
+                updates = array.array("d", [float(now)]) * len(prices)
     except (TypeError, OverflowError, KeyError, IndexError):
         return None
 
@@ -597,7 +685,7 @@ def _plan(ev: Event) -> tuple[tuple[str, tuple[str, ...], object], ...]:
     return _plan_cached(ev.sport, keys)
 
 
-def _run(ev: Event, kind: str, markets: tuple, filt, args: tuple) -> list[Surebet]:
+def _run(ev: Event, kind: str, markets: tuple, filt, args: tuple, adim=None) -> list[Surebet]:
     """Jedna časť `_event_surebets` (bez počítadiel)."""
     if kind == "market":
         m0 = markets[0]
@@ -612,7 +700,7 @@ def _run(ev: Event, kind: str, markets: tuple, filt, args: tuple) -> list[Surebe
         sb = arbitrage._line_best(ev, arbitrage._line_dim(markets[0]), markets, filt, *args)
         return [sb] if sb else []
     found = []
-    for dim, raw in arbitrage._axis_groups(ev, markets).items():         # jedna os
+    for dim, raw in arbitrage._axis_groups(ev, markets, adim).items():         # jedna os
         sb = arbitrage._axis_best(ev, dim, raw, filt, *args)
         if sb:
             found.append(sb)
@@ -655,6 +743,9 @@ class ArbMemo:
         self._unit_gen: dict = {}
         self._event_units: dict = {}
         self._part_sigs: dict = {}
+        self._memo_peak = 0
+        self._sigs_peak = 0
+        self._unit_peak = 0
         self.size = 0                      # uložené hodnoty vo všetkých kľúčoch (strop pamäte spolu s len(sigs))
         self.fam: tuple | None = None      # BOOK_FAMILY, s ktorým pamäť vznikla
         self.gen = 0
@@ -715,10 +806,8 @@ class ArbMemo:
             if snap and native_on:
                 pk_info = _part_sig_keys(mk, now, max_age_sec)
                 if pk_info is not None:
-                    pkeys, all_unexp, pdata = pk_info
+                    pkeys, all_unexp, all_fresh_upd, cur_parts, parts = pk_info
                     native_old = oldsig if (old is not None and type(oldsig) is _NativeSigMap) else None
-                    cur_parts = tuple((src._data, src._meta, sw, *_src_sig_state(src, now, max_age_sec))
-                                      for src, sw in mk._flat_parts())
                     # Pure heartbeat hit: identical _data_id + validity predicates across all parts!
                     if native_old is not None and native_old._part_keys == pkeys:
                         if native_old and type(next(iter(native_old.values()))) is not bytes:
@@ -729,11 +818,19 @@ class ArbMemo:
                         out.append(native_old)
                         continue
                     dirty = _dirty_markets(old, cur_parts, max_age_sec) if native_old is not None else None
+                    if dirty is not None and not dirty:
+                        if native_old and type(next(iter(native_old.values()))) is not bytes:
+                            raise TypeError("corrupted native signature")
+                        native_old._refresh(mk, now, max_age_sec)
+                        cache[ekey] = [gen, native_old, key, cur_parts]
+                        hits += len(native_old)
+                        out.append(native_old)
+                        continue
                     ns_res = _native_sig_map(
                         mk, now, max_age_sec,
                         oldsig=native_old,
-                        pkeys=pkeys, all_unexpired=all_unexp, pdata=pdata,
-                        only_markets=dirty,
+                        pkeys=pkeys, all_unexpired=all_unexp, all_fresh_upd=all_fresh_upd,
+                        parts=parts, only_markets=dirty,
                     )
                     if ns_res is not None:
                         sig, h_add, m_add = ns_res
@@ -849,6 +946,9 @@ class ArbMemo:
         self._unit_gen.clear()
         self._event_units.clear()
         self._part_sigs.clear()
+        self._memo_peak = 0
+        self._sigs_peak = 0
+        self._unit_peak = 0
         self.size = 0
 
     def _overflow(self) -> None:
@@ -898,6 +998,8 @@ class ArbMemo:
             self._unit_val.clear()
             self._unit_gen.clear()
             self._event_units.clear()
+            self._memo_peak = 0
+            self._unit_peak = 0
             self.size = 0
             self.fam = fam
         if sigs is None:
@@ -1066,7 +1168,7 @@ class ArbMemo:
                 sbs = [_build(ev, r) for r in part] if part else []
             else:
                 self.unit_misses += 1
-                sbs = _run(ev, kind, markets, filt, args)
+                sbs = _run(ev, kind, markets, filt, args, adim)
                 part = self._positions(ev, sbs) if sbs else ()
                 if part is not None and uk is not None:
                     self._reserve()
@@ -1148,15 +1250,68 @@ class ArbMemo:
         return n
 
     def sweep(self) -> None:
-        """Koniec skenu: zahodí kľúče a signatúry, ktoré tento sken nepoužil."""
+        """Koniec skenu: zahodí kľúče a signatúry, ktoré tento sken nepoužil.
+        Maže in-place (bez 5+ MiB realokácií dictov každý cyklus); tabuľku zmenší až keď
+        živé položky klesnú pod 25 % špičkovej kapacity alebo je tabuľka prázdna."""
         gen = self.gen
-        self.memo = {k: e for k, e in self.memo.items() if e[0] == gen}
-        self.sigs = {k: e for k, e in self.sigs.items() if e[0] == gen}
-        self._event_units = {k: uks for k, uks in self._event_units.items() if k in self.memo}
-        u_gen = {uk: g for uk, g in self._unit_gen.items() if g == gen}
+        memo = self.memo
+        if len(memo) > self._memo_peak:
+            self._memo_peak = len(memo)
+        stale_m = [k for k, e in memo.items() if e[0] != gen]
+        if stale_m:
+            eu = self._event_units
+            live_m = len(memo) - len(stale_m)
+            if live_m == 0:
+                memo.clear()
+                eu.clear()
+                self._memo_peak = 0
+            elif live_m < (self._memo_peak >> 2):
+                new_m = {k: e for k, e in memo.items() if e[0] == gen}
+                self.memo = new_m
+                self._event_units = {k: uks for k, uks in eu.items() if k in new_m}
+                self._memo_peak = live_m
+            else:
+                for k in stale_m:
+                    del memo[k]
+                    eu.pop(k, None)
+
+        sigs = self.sigs
+        if len(sigs) > self._sigs_peak:
+            self._sigs_peak = len(sigs)
+        stale_s = [k for k, e in sigs.items() if e[0] != gen]
+        if stale_s:
+            live_s = len(sigs) - len(stale_s)
+            if live_s == 0:
+                sigs.clear()
+                self._sigs_peak = 0
+            elif live_s < (self._sigs_peak >> 2):
+                self.sigs = {k: e for k, e in sigs.items() if e[0] == gen}
+                self._sigs_peak = live_s
+            else:
+                for k in stale_s:
+                    del sigs[k]
+
+        u_gen = self._unit_gen
         u_val = self._unit_val
-        self._unit_gen = u_gen
-        self._unit_val = {uk: u_val[uk] for uk in u_gen}
+        if len(u_gen) > self._unit_peak:
+            self._unit_peak = len(u_gen)
+        stale_u = [uk for uk, g in u_gen.items() if g != gen]
+        if stale_u:
+            live_u = len(u_gen) - len(stale_u)
+            if live_u == 0:
+                u_gen.clear()
+                u_val.clear()
+                self._unit_peak = 0
+            elif live_u < (self._unit_peak >> 2):
+                new_ug = {uk: g for uk, g in u_gen.items() if g == gen}
+                self._unit_gen = new_ug
+                self._unit_val = {uk: u_val[uk] for uk in new_ug}
+                self._unit_peak = live_u
+            else:
+                for uk in stale_u:
+                    del u_gen[uk]
+                    del u_val[uk]
+
         self._part_sigs.clear()
         self.size = sum(len(e[1]) for e in self.memo.values()) + len(self._unit_val)
         self.gen = gen + 1
