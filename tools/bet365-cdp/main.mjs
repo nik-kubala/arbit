@@ -12,7 +12,7 @@ import {NikeCollector, NIKE_HOME, NIKE_ORIGIN} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME, DOXX_ORIGIN} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs';
-import {assertTipsportRoute, gatewayVerification} from './tipsport-gateway.mjs';
+import {assertTipsportRoute, gatewayVerification, tipsportRetries} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {SynottipAuth401} from './synottip-auth401.mjs';
 import {observeSynottipDocument} from './synottip-document.mjs';
@@ -700,6 +700,7 @@ async function tipsportLoop() {
   for (;;) {
     if (d.off() || d.paused()) { await sleep(5000); continue; }
     let tab = null, col = null, ledger = null, ready = 0;
+    let why, planExpired = false;
     try {
       await version(cfg.base);
       ledger = new ResourceLedger();
@@ -721,7 +722,11 @@ async function tipsportLoop() {
       ready = now();
       tipsport.collector = col; tipsport.connected = true; tipsport.ledger = ledger;
       say(`Tipsport: relácia pripravená; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
-      const why = await col.run(lost);
+      why = await col.run(() => {
+        if (!lost()) return false;
+        if (!GATE.ready() && !ledger.incomplete) planExpired = true;
+        return true;
+      });
       if (!accountingStop('tipsport', 'Tipsport', ledger))
         say(why === 'session' ? 'Tipsport: relácia vypršala (401 SESSION_DOES_NOT_EXIST) – otváram novú.'
           : why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
@@ -742,7 +747,7 @@ async function tipsportLoop() {
       }
     }
     // Opakovaná inicializácia bez dlhšieho úspešného zberu nesmie tvoriť slučku nových relácií.
-    retries = ready && now() - ready >= 600 ? 0 : Math.min(retries + 1, 8);
+    retries = tipsportRetries(retries, ready ? now() - ready : 0, why, planExpired, col);
     await sleep(Math.min(900, 5 * 2 ** retries) * 1000);
   }
 }

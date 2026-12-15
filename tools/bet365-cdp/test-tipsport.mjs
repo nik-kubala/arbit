@@ -1,6 +1,8 @@
 // Verejný offline vstup pre Tipsport. Žiadny transport tohto testu neotvorí Chrome ani sieť.
 import assert from 'node:assert/strict';
 import {TipsportCollector, fetchExpression, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {createPlanGate} from './plan.mjs';
+import {tipsportRetries} from './tipsport-gateway.mjs';
 import './test-tipsport-gateway.mjs';
 import './test-tipsport-plan.mjs';
 import './test-tipsport-schedule.mjs';
@@ -95,6 +97,28 @@ function world(reply) {
     upload: async item => w.markers.push(item)};
   w.blocks = () => w.markers.filter(m => m.url.endsWith('/__surebet_blocked'));
   return w;
+}
+// R12: dobrú reláciu ukončil výpadok plánu, nie chyba pri otvorení karty.
+{
+  const w = world(OK);
+  const gate = createPlanGate({now: w.d.now, requirePlan: true});
+  w.d.off = () => gate.off('tipsport');
+  const col = new TipsportCollector(w.d);
+  assert.ok(gate.apply({at: w.at, disabled: []}));
+  assert.equal((await col.runDiscovery()).outcome, 'ok');
+  w.at += 35;
+  const why = await col.run(w.d.off);
+  assert.equal(w.sent, 1, 'bez plánu sa nezbiera');
+  assert.equal(tipsportRetries(8, 35, why, !gate.ready(), col), 0);
+  assert.equal(tipsportRetries(7, 35, why, true, new TipsportCollector(w.d)), 8);
+  for (const reason of ['session', 'page', undefined])
+    assert.equal(tipsportRetries(7, 35, reason, true, col), 8);
+  assert.ok(gate.apply({at: w.at, disabled: ['tipsport']}));
+  assert.ok(col.blocked());
+  assert.equal(tipsportRetries(7, 35, why, !gate.ready(), col), 8);
+  col.adaptive.backoff = w.at + 60;
+  assert.equal(tipsportRetries(7, 35, why, true, col), 8);
+  assert.equal(tipsportRetries(8, 600, 'page', false, col), 0);
 }
 // CDP vráti hodnotu priamo. Ani chybný výsledok Runtime.evaluate nesmie potvrdiť dáta.
 for (const reply of [() => { throw Error('child exception'); }, () => null, () => undefined,

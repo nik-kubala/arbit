@@ -1,5 +1,12 @@
 import {gzipSync} from 'node:zlib';
 
+export function tipsportRetries(previous, duration, reason, planExpired, collector) {
+  // Výpadok plánu ukončí aj zdravú kartu. Novú aj tak nepovolí bez čerstvého plánu.
+  if (reason === 'stopped' && planExpired && collector.stat.ok > 0 &&
+      collector.blockedUntil <= collector.d.now()) return 0;
+  return duration >= 600 ? 0 : Math.min(previous + 1, 8);
+}
+
 // Bežný upload sa môže iba zaradiť do fronty. C4 potrebuje potvrdenie brány pre túto konkrétnu snímku.
 export function gatewayVerification(api, internal = () => {}) {
   return {
