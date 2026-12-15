@@ -59,6 +59,7 @@ def _row(now=NOW, **over):
         "identity_verified": True, "identity_provisional": False,
         "identity_valid_until": now + 3600,
         "settlement": "verified", "klass": "confirmed", "settlement_status": "compatible",
+        "settlement_tiers": {"completed": "verified", "postponement": "verified"},
         "pending_recheck": False,
         "profit": 10.0, "confirmed_profit": 10.0, "stake": 90.90,
         "actionable": True, "actionable_until": now + 25,
@@ -368,6 +369,7 @@ def test_real_lane_view_and_revalidator_integration() -> None:
     opp = {"key": "opp-real", "live": False, "state": "active", "profit": 10.0,
            "market": "h2h", "label": "1X2/víťaz", "settlement": "verified", "klass": "confirmed",
            "settlement_status": "compatible", "pending_recheck": True,
+           "settlement_tiers": {"completed": "verified", "postponement": "verified"},
            "identity_verified": True, "identity_provisional": False,
            "identity_valid_until": now + 3600, "stake": 90.90,
            "active_since": now - 60, "first_seen": now - 60, "last_seen": now, "max_age": 300.0,
@@ -450,6 +452,7 @@ def test_sync_hook_no_deadlock_and_pending_recheck() -> None:
     opp = {"key": "opp-sync", "live": False, "state": "active", "profit": 12.0,
            "market": "h2h", "label": "1X2", "settlement": "verified", "klass": "confirmed",
            "settlement_status": "compatible", "pending_recheck": True,
+           "settlement_tiers": {"completed": "verified", "postponement": "verified"},
            "identity_verified": True, "identity_provisional": False,
            "identity_valid_until": now + 3600, "stake": 90.90,
            "active_since": now - 60, "first_seen": now - 60, "last_seen": now, "max_age": 300.0,
@@ -531,6 +534,19 @@ def test_manual_review_accepts_each_unverified_axis() -> None:
     # overená cesta rozlíši hlavičku
     assert "PLNE OVERENÁ ARBITRÁŽ" in format_alert(_row())
     assert "RUČNÁ KONTROLA" not in format_alert(_row())
+
+
+def test_postponement_variance_never_guaranteed() -> None:
+    tiers = {"completed": "verified", "postponement": "different"}
+    assert not alertable(dict(_row(), settlement_tiers=tiers), NOW)
+    assert not alertable(dict(_row(), settlement_tiers=None), NOW)
+    row = _manual_row(settlement="unverified", settlement_status="unknown", settlement_tiers=tiers)
+    assert alertable(row, NOW) and not alertable(row, NOW, manual_review=False)
+    text = format_alert(row)
+    assert "RUČNÁ KONTROLA PRAVIDIEL" in text and "PLNE OVERENÁ" not in text
+    assert "dohraného zápasu" in text and "odložení" in text
+    tiers["completed"] = "incompatible"
+    assert not alertable(row, NOW)
 
 
 def test_manual_review_rejects_closed_gates() -> None:
@@ -631,6 +647,7 @@ def run() -> None:
     test_real_lane_view_and_revalidator_integration()
     test_sync_hook_no_deadlock_and_pending_recheck()
     test_manual_review_accepts_each_unverified_axis()
+    test_postponement_variance_never_guaranteed()
     test_manual_review_rejects_closed_gates()
     test_manual_review_strict_flag_and_env()
     test_manual_review_dedup_and_send_time_freshness()

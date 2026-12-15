@@ -167,7 +167,8 @@ def build_frozen_payloads(evidence_dir: Path) -> dict:
             hist = ArbHistory(os.path.join(td, "arb.sqlite3"), clock=clock)
             rev = reval_mod.ArbRevalidator(hub, clock=clock, review_queue=rq, auto_enabled=False)
             try:
-                with patch.object(config, "MATCH_STORE_FILE", reg):
+                with patch.object(config, "MATCH_STORE_FILE", reg), patch.object(
+                        arb_mod, "settlement_tiers", return_value={"completed": "verified", "postponement": "verified"}):
                     arb = arb_mod.ArbSearch(hub, clock=clock, history=hist, revalidator=rev,
                                             review_queue=rq, registry_path=reg)
                     arb.running = True

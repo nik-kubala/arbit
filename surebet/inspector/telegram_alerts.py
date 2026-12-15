@@ -83,7 +83,13 @@ def _leg_key(l, fk):
 def _manual_axes(row) -> tuple[bool, bool] | None:
     """(pravidlá_overené, identita_overená) podľa producentových polí; None = os neznáma."""
     st, ss = row.get("settlement"), row.get("settlement_status")
+    tiers = row.get("settlement_tiers")
+    if not isinstance(tiers, dict) or tiers.get("completed") not in ("verified", "unverified") \
+            or tiers.get("postponement") not in ("verified", "different", "unverified"):
+        return None
     if st == "verified" and ss == "compatible":
+        if tiers["completed"] != "verified" or tiers["postponement"] != "verified":
+            return None
         rules = True
     elif ss == "unknown" and st in ("unverified", "unknown"):
         rules = False
@@ -307,6 +313,13 @@ def format_alert(row: dict, *, roi_from: float | None = None) -> str:
             head.append("⚠️ <b>RUČNÁ KONTROLA ZÁPASU</b>")
     elif roi_from is None:
         head.append("✅ <b>PLNE OVERENÁ ARBITRÁŽ</b>")
+    tiers = row.get("settlement_tiers") or {}
+    head.append({"verified": "✅ Pravidlá dohraného zápasu zhodné",
+                 "incompatible": "⛔ Nekompatibilné pravidlá dohraného zápasu"}
+                .get(tiers.get("completed"), "⚠️ Neoverené pravidlá dohraného zápasu"))
+    head.append({"verified": "✅ Odklad a prerušenie: zhodné pravidlá",
+                 "different": "⚠️ Rozdiel pri odložení alebo prerušení zápasu"}
+                .get(tiers.get("postponement"), "⚠️ Odklad a prerušenie: neoverené pravidlá"))
     lines = [
         *head,
         f"<b>Odhad bez garancie:</b> {profit:.2f} %" if manual else f"<b>Zisk:</b> {profit:.2f} %",

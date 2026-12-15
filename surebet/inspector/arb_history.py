@@ -109,6 +109,8 @@ def _fingerprint(rec: dict) -> str:
                "alloc": rec.get("allocation")}
     if rec.get("settlement") is not None or rec.get("settlement_status") is not None:
         payload["settlement"] = [rec.get("settlement"), rec.get("settlement_status")]
+    if rec.get("settlement_tiers"):
+        payload["settlement_tiers"] = rec["settlement_tiers"]
     rv = rec.get("revalidation")
     if isinstance(rv, dict) and rv.get("post_refresh_legs"):
         payload["verdict"] = [rv.get("status"), rv.get("cause")]
@@ -480,6 +482,8 @@ def _list_summary(rec: dict) -> dict:
     out = {"event": dict(ev), "legs": legs, "market": rec.get("market"), "label": rec.get("label"),
            "live": rec.get("live") if rec.get("live") is not None else ev.get("live"),
            "settlement": rec.get("settlement") or "unknown"}
+    if rec.get("settlement_tiers"):
+        out["settlement_tiers"] = rec["settlement_tiers"]
     if rec.get("identity_verified") is not None:
         out["identity_verified"] = bool(rec.get("identity_verified"))
     # R10: Scanner revalidation outcome v summary (compact cesty bez blobu).

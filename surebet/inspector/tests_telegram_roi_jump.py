@@ -71,6 +71,7 @@ def _row(now=NOW, *, roi=10.0, key="opp1", sel2="s2", completed=None, requested=
         "identity_verified": True, "identity_provisional": False,
         "identity_valid_until": now + 3600,
         "settlement": "verified", "klass": "confirmed", "settlement_status": "compatible",
+        "settlement_tiers": {"completed": "verified", "postponement": "verified"},
         "pending_recheck": False,
         "profit": roi, "confirmed_profit": roi, "stake": 90.90,
         "actionable": True,
@@ -113,6 +114,7 @@ def _manual_row(now=NOW, *, roi=10.0):
     row["stake"] = None
     row["settlement"] = "unverified"
     row["settlement_status"] = "unknown"
+    row["settlement_tiers"] = {"completed": "verified", "postponement": "different"}
     row["legs"] = [{**alloc_legs[0], "outcome": "home", "market_name": "1X2",
                     "selection_name": "Domáci", "stake": None},
                    {**alloc_legs[1], "outcome": "away", "market_name": "1X2",

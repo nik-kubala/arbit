@@ -2929,9 +2929,16 @@ function manualReady(o, n) {
 }
 function proofBadges(o, verified) {
   const blocked = o.settlement === "incompatible" || o.settlement_status === "incompatible";
-  const rules = blocked ? "Nekompatibilné pravidlá · nepoužiť" : o.settlement === "verified"
-    ? "✅ Overený settlement" : "⚠️ Neoverený settlement — skontroluj pravidlá";
-  return `<span class="tag ${blocked ? "bad" : o.settlement === "verified" ? "ok" : "warn"}" title="${esc(o.settlement_warning_reason || "")}">${rules}</span>
+  const tiers = o.settlement_tiers || {};
+  const completed = tiers.completed === "verified";
+  const postponed = tiers.postponement === "verified";
+  const rules = blocked ? "Nekompatibilné pravidlá · nepoužiť" : completed
+    ? "✅ Pravidlá dohraného zápasu zhodné" : "⚠️ Neoverené pravidlá dohraného zápasu";
+  const delay = postponed ? "✅ Odklad a prerušenie: zhodné pravidlá"
+    : tiers.postponement === "different" ? "⚠️ Rozdiel pri odložení alebo prerušení zápasu"
+    : "⚠️ Odklad a prerušenie: neoverené pravidlá";
+  return `<span class="tag ${blocked ? "bad" : completed ? "ok" : "warn"}" title="${esc(o.settlement_warning_reason || "")}">${rules}</span>
+    <span class="tag ${postponed ? "ok" : "warn"}">${delay}</span>
     <span class="tag ${verified ? "ok" : "warn"}">${verified ? "✅ Overená identita" : "⚠️ Diagnostický zápas — skontroluj tímy a výkop"}</span>`;
 }
 const feedbackLabels = { compatible:"Kompatibilné pravidlá", incompatible:"Nekompatibilné pravidlá",

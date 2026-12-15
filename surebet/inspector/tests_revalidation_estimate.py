@@ -255,6 +255,7 @@ def _assert_no_estimate_money(v, *, label):
 def test_manual_review_deadline():
     clock = _Clock()
     row = dict(_row_base(clock), identity_verified=False, identity_valid_until=None,
+               settlement_tiers={"completed": "verified", "postponement": "different"},
                identity_provisional=True, klass="provisional", match_confidence={"score": 52})
     rev = ArbRevalidator(_setup_refreshed(clock), clock=clock, auto_enabled=False)
     try:
@@ -280,6 +281,9 @@ def test_manual_review_deadline():
     for leg in row["legs"]:
         leg["updated"] = clock.t
     assert alertable({**view(), "event": current["event"]}, clock.t)
+    row["settlement_tiers"]["completed"] = "incompatible"
+    assert not view()["manual_review_until"]
+    row["settlement_tiers"]["completed"] = "verified"
     row["legs"][0]["updated"] += 1
     assert not view()["manual_review_until"]
     row["legs"][0]["updated"] -= 1

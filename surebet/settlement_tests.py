@@ -268,6 +268,94 @@ def test_asymmetric_void_windows_not_verified() -> None:
         assert status in (settlement.UNVERIFIED, settlement.INCOMPATIBLE), (sport, market, books, status)
 
 
+def test_settlement_tiers() -> None:
+    from .settlement_tiers import settlement_tiers
+
+    # R9 #4012. Pri 62.5 nemôže nastať rovnosť; odklad sa riadi inými pravidlami.
+    sem = dict(family="totals", way=2, period="match", scope="regulation",
+               unit="goals", line=62.5, side=None, parts=())
+    base = dict(source="prematch", fixture="1", market_id="2", selection_id="3",
+                event_name="Viking TIF - Elverum", semantics=sem)
+    over = dict(base, bookmaker="Tipos", family="Tipos", type_id="25", outcome="over",
+                market_name="Celkový počet gólov", selection_name="Nad (62.5)")
+    under = dict(base, bookmaker="FortunaSK", family="Fortuna", type_id="ufo:mtyp:0y-05",
+                 outcome="under", market_name="Počet gólov v zápase 62.5", selection_name="Menej ako 62.5")
+
+    def check(*legs, market="rt_totals_62.5", sport="handball"):
+        return settlement_tiers(sport, market, legs)
+
+    assert check(under, over) == {"completed": "verified", "postponement": "different"}
+    for bad in (dict(semantics=None), dict(type_id="27"), dict(family="Nike"), dict(selection_id=""),
+                dict(selection_name="Pod (62.5)"), dict(selection_name="Nad (61.5)"),
+                dict(market_name="Celkový počet gólov vrátane predĺženia"), dict(source="live"),
+                dict(outcome="under"), dict(type_id=None)):
+        assert check(dict(over, **bad), under)["completed"] == "unverified", bad
+    for key, value in (("unit", "points"), ("scope", "overtime"), ("period", "half1"),
+                       ("way", 3), ("parts", [{}]), ("side", "away"), ("line", float("nan"))):
+        assert check(dict(over, semantics=dict(sem, **{key: value})), under)["completed"] == "unverified"
+    for line in (62.0, 62.25, 62.75):
+        changed = dict(sem, line=line)
+        assert check(dict(over, semantics=changed, selection_name=f"Nad ({line})"),
+                     dict(under, semantics=changed, selection_name=f"Menej ako {line}",
+                          market_name=f"Počet gólov v zápase {line}"),
+                     market=f"rt_totals_{line}")["completed"] == "unverified"
+    assert check(over, under, market="rt_totals_63.5")["completed"] == "unverified"
+    assert check(over, under, sport="icehockey")["completed"] == "unverified"
+    assert check(over, dict(under, type_id=None))["postponement"] == "different"
+    for legs in ((), (over,), (over, over), (over, dict(under, bookmaker="Unknown"))):
+        assert check(*legs) == {"completed": "unverified", "postponement": "unverified"}
+
+    # R9 #4101: čiara trhu je z pohľadu domácich, výber hostí má opačné znamienko.
+    ah = dict(sem, family="handicap", line=8.5)
+    home = dict(base, bookmaker="NikeSK", family="Nike", type_id="409", outcome="home",
+                event_name="Viking TIF – Elverum", market_name="Handicap",
+                selection_name="Viking TIF +8.5", semantics=ah)
+    away = dict(under, type_id="ufo:mtyp:0y-04", outcome="away", semantics=ah,
+                market_name="Handicap v zápase 8.5", selection_name="2 -8.5")
+    assert check(home, away, market="rt_ah_+8.5")["completed"] == "verified"
+    assert check(home, dict(away, selection_name="2 +8.5"), market="rt_ah_+8.5")["completed"] == "unverified"
+    shifted = dict(over, selection_name="Nad (63.5)", semantics=dict(sem, line=63.5))
+    assert check(shifted, under)["completed"] == "incompatible"
+    assert check(shifted, under, market="rt_totals_63.5~rt_totals_62.5")["completed"] == "unverified"
+
+    win = dict(sem, family="winner", line=None, unit=None, way=3)
+    one = dict(over, semantics=win, type_id="19", market_name="Zápas", selection_name="1", outcome="home")
+    two = dict(under, semantics=win, type_id="ufo:mtyp:00-00", market_name="Výsledok zápasu",
+               selection_name="2", outcome="away")
+    draw = dict(two, selection_id="4", selection_name="0", outcome="draw")
+    assert check(one, draw, two, sport="soccer", market="h2h")["completed"] == "verified"
+    for legs in ((one, two), (one, two, two), (one, dict(draw, selection_id="3"), two),
+                 (one, dict(draw, fixture="x"), two), (one, dict(draw, semantics=dict(win, scope=[])), two)):
+        assert check(*legs, sport="soccer", market="h2h")["completed"] == "unverified"
+
+    pts = dict(sem, scope="overtime", unit="points", line=178.5)
+    perix = dict(base, bookmaker="MonacoBetSK", family="PERIX", type_id="150", market_id="150:total=178.5",
+                 selection_id="50445", outcome="over", semantics=pts, market_name="Total (incl. overtime)",
+                 selection_name="Viac Celkový počet bodov s predĺžením nad")
+    low = dict(under, semantics=pts, type_id="ufo:mtyp:0i-07", selection_name="Menej ako 178.5",
+               market_name="Počet bodov (vrátane predĺženia) 178.5")
+    assert check(perix, low, sport="basketball", market="pts_totals_178.5")["completed"] == "verified"
+    for bad in (dict(market_id="150:total=180.5"), dict(selection_name="Menej"), dict(selection_id="50446"),
+                dict(semantics=dict(pts, scope="regulation")), dict(semantics=dict(pts, period="half1"))):
+        assert check(dict(perix, **bad), low, sport="basketball", market="pts_totals_178.5")["completed"] == "unverified"
+
+    # TIPOS 14/7a: tímový súčet nemusí zahŕňať vlastný gól súpera.
+    team = dict(sem, side="home", line=0.5)
+    a = dict(over, type_id="27", market_name="Viking TIF celkový počet gólov",
+             selection_name="Nad (0.5)", semantics=team)
+    b = dict(under, type_id="ufo:mtyp:0y-06", market_name="Viking TIF počet gólov v zápase 0.5",
+             selection_name="Menej ako 0.5", semantics=team)
+    assert check(a, b, market="home_rt_totals_0.5")["completed"] == "unverified"
+    # Aj riadne dokončený zápas môže skončiť remízou bez predĺženia.
+    ot = dict(win, way=2, scope="overtime")
+    a = dict(one, type_id="13", market_name="Víťaz (vrátane predĺženia)", semantics=ot)
+    b = dict(two, type_id="ufo:mtyp:0i-04", market_name="Víťaz zápasu (vrátane predĺženia)", semantics=ot)
+    assert check(a, b, sport="basketball", market="h2h")["completed"] == "unverified"
+    x = dict(draw, bookmaker="Stake", family="Stake", type_id="1", market_name="1x2", selection_name="Draw")
+    assert check(one, x, two, sport="soccer", market="h2h")["completed"] == "verified"
+    assert check(one, dict(x, selection_name="remíza"), two, sport="soccer", market="h2h")["completed"] == "unverified"
+
+
 def run() -> None:
     test_profiles_cite_evidence()
     test_derived_table_deterministic()
@@ -278,6 +366,7 @@ def run() -> None:
     test_scope_without_signoff_refused()
     test_production_default_no_enforcement()
     test_asymmetric_void_windows_not_verified()
+    test_settlement_tiers()
     print("settlement_tests: OK")
 
 

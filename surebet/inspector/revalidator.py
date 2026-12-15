@@ -91,6 +91,9 @@ class RevalidationRecord:
 
 def _opp_fingerprint(opp_rec: dict[str, Any]) -> str:
     parts = [str(opp_rec.get("key") or ""), str(opp_rec.get("budget", opp_rec.get("stake")))]
+    tiers = opp_rec.get("settlement_tiers")
+    if tiers:
+        parts.extend((str(opp_rec.get("settlement")), tiers["completed"], tiers["postponement"]))
     for leg in opp_rec.get("legs") or ():
         parts.append(
             f"{leg.get('bookmaker')}:{leg.get('fixture')}:{leg.get('market_id')}:"

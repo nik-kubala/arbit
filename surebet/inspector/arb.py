@@ -28,6 +28,7 @@ from itertools import combinations
 from urllib.parse import urlencode
 
 from .. import config, consistency, match_profiles, settlement
+from ..settlement_tiers import settlement_tiers
 from ..owner_stake import total_stake
 from ..arbitrage import classify_opportunities
 from ..ingestion.contract import Fixture, OPEN
@@ -2210,11 +2211,19 @@ class ArbSearch:
             sb.market, ev.sport, [l.get("family") or l["bookmaker"] for l in legs],
         )
         risk_text = "; ".join(settlement.RISKS.get(r, r) for r in st_risks)
-        if sb.settlement == "verified" or st_code == settlement.VERIFIED:
+        tiers = None if live else settlement_tiers(ev.sport, sb.market, legs)
+        verdict = sb.settlement
+        if not live:
+            if settlement.INCOMPATIBLE in (verdict, st_code, tiers["completed"]):
+                verdict = settlement.INCOMPATIBLE
+            elif (verdict != settlement.VERIFIED or st_code != settlement.VERIFIED
+                  or tiers["completed"] != "verified" or tiers["postponement"] != "verified"):
+                verdict = settlement.UNVERIFIED
+        if verdict == "verified" or (live and st_code == settlement.VERIFIED):
             settlement_status = "compatible"
             settlement_warning = None
             settlement_warning_reason = None
-        elif sb.settlement == "incompatible" or st_code == settlement.INCOMPATIBLE:
+        elif verdict == "incompatible" or st_code == settlement.INCOMPATIBLE:
             settlement_status = "incompatible"
             settlement_warning = "Confirmed incompatible settlement rules"
             settlement_warning_reason = risk_text or "nekompatibilné pravidlá vyhodnotenia"
@@ -2225,7 +2234,8 @@ class ArbSearch:
         reval_state = {"status": "detected"}
 
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
-                "identity_verified": sb.identity_verified, "settlement": sb.settlement, "klass": sb.klass,
+                "identity_verified": sb.identity_verified, "settlement": verdict, "klass": sb.klass,
+                "settlement_tiers": tiers,
                 "settlement_status": settlement_status,
                 "settlement_warning": settlement_warning,
                 "settlement_warning_reason": settlement_warning_reason,
