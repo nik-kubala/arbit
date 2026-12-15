@@ -615,6 +615,49 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertIn("same_direction_opposite", res_multi.block_codes)
 
+        # 5) Explicit unknown/Totals OpenExposure MUST NOT be overwritten by unrelated event.legs;
+        #    empty outcome/semantics still falls back to event.legs; bool start never matches int 1.
+        ev_with_winner_leg = EventIdentity(
+            event_id="ev-tot-1",
+            sport="soccer",
+            home="Slovan",
+            away="Trnava",
+            start=int(now) + 3600,
+            legs=({"bookmaker": "FortunaSK", "outcome": "away", "semantics": {"family": "winner", "way": 3}},),
+        )
+        exp_totals = OpenExposure(
+            op_id="op-tot",
+            bookmaker="FortunaSK",
+            event=ev_with_winner_leg,
+            outcome="Over 2.5",
+            semantics={"family": "totals", "way": 2},
+        )
+        res_tot = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_totals]
+        )
+        self.assertTrue(res_tot.allowed, res_tot.blocks)
+        self.assertEqual(res_tot.warning_codes, ("same_direction_unknown",))
+        self.assertTrue(res_tot.requires_review)
+
+        exp_no_explicit = OpenExposure(
+            op_id="op-fallback",
+            bookmaker="FortunaSK",
+            event=ev_with_winner_leg,
+            outcome="",
+            semantics=None,
+        )
+        res_fb = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_no_explicit]
+        )
+        self.assertIn("same_direction_opposite", res_fb.block_codes)
+
+        self.assertFalse(
+            same_event(
+                EventIdentity(sport="soccer", home="Slovan", away="Trnava", start=True),  # type: ignore[arg-type]
+                EventIdentity(sport="soccer", home="Slovan", away="Trnava", start=1),
+            )
+        )
+
     def test_pair_risk_block_kill_switch_exact_hours_dst_datetimes_and_roi_guards(self) -> None:
         now = _ts_bratislava(2026, 12, 15, 12, 0)
         pol = ExecutionPolicy()
@@ -1186,6 +1229,14 @@ class StateMachineAndJournalTests(unittest.TestCase):
                     CancellationProof("PF-1", "FortunaSK", "CP-PF-DIFFERENT", self.now + 4.5),
                 )
             # Stale handle check: move to STORNO_UNCERTAIN via second handle; stale handle cannot loop back to STORNO_SUBMITTING!
+            # Also verify duplicate cancellation_ref == ledger_entry_id is rejected BEFORE commit (never self-wedges!).
+            with self.assertRaises(StornoConfirmationError):
+                sm_pf.record_ledger_refund_confirmation(
+                    "pf6-dup-ref", self.now + 4.6,
+                    LedgerRefundConfirmation("PF-1", "FortunaSK", " cp-pf-1 ", 1000, self.now + 4.6),
+                )
+            self.assertIsNone(sm_pf.runtime["ledger_refund_confirmation"])
+
             stale_handle = ExecutionStateMachine(journal, "exec-prep-fail")
             sm_pf.mark_storno_uncertain("pf7", self.now + 5)
             stale_handle.record_ledger_refund_confirmation(
@@ -1195,6 +1246,30 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_pf.reconcile_storno("pf9", self.now + 7)
             self.assertEqual(sm_pf.state, ExecutionState.STORNO_CONFIRMED)
             journal.verify_execution_integrity("exec-prep-fail")
+
+            # Symmetric non-wedging check: record_ledger_refund_confirmation first, then duplicate cancellation_ref rejected cleanly!
+            sm_pf2 = ExecutionStateMachine.plan(
+                journal, "pf2-1", "exec-prep-fail-2",
+                legs=self._legs("FortunaSK", "NikeSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm_pf2.begin_leg1_submit("pf2-2", self.now, active_holds=())
+            sm_pf2.confirm_leg1("pf2-3", self.now + 1, ticket_id="PF2-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            sm_pf2.fail_leg2_prepare("pf2-4", self.now + 2, reason="leg2_suspended")
+            sm_pf2.begin_storno("pf2-5", self.now + 3)
+            sm_pf2.record_ledger_refund_confirmation(
+                "pf2-6", self.now + 4, LedgerRefundConfirmation("PF2-1", "FortunaSK", "LED-SYM-1", 1000, self.now + 4)
+            )
+            with self.assertRaises(StornoConfirmationError):
+                sm_pf2.record_cancellation_proof(
+                    "pf2-6-dup", self.now + 4.5, CancellationProof("PF2-1", "FortunaSK", " led-sym-1 ", self.now + 4.5)
+                )
+            self.assertIsNone(sm_pf2.runtime["cancellation_proof"])
+            sm_pf2.record_cancellation_proof(
+                "pf2-7", self.now + 5, CancellationProof("PF2-1", "FortunaSK", "CP-SYM-REAL", self.now + 5)
+            )
+            sm_pf2.confirm_storno("pf2-8", self.now + 6)
+            self.assertEqual(sm_pf2.state, ExecutionState.STORNO_CONFIRMED)
+            journal.verify_execution_integrity("exec-prep-fail-2")
 
             # 6) Finding #9 & #10: Wrong-state raises InvalidStateTransitionError (not TypeError); reject_leg1(auto_abort=True) crash-resumes.
             sm_ws = ExecutionStateMachine.plan(
@@ -1258,11 +1333,35 @@ class StateMachineAndJournalTests(unittest.TestCase):
                     accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now - 5.0,
                 )
 
-            # verify_execution_integrity catches tampered version (Finding #12).
+            # verify_execution_integrity catches tampered version AND disallowed STORNO_CONFIRMED evidence/source/currency!
             journal.connection.execute("UPDATE executions SET version = version + 5 WHERE execution_id = 'exec-prep-fail'")
             with self.assertRaises(JournalIntegrityError):
                 journal.verify_execution_integrity("exec-prep-fail")
             journal.connection.execute("UPDATE executions SET version = version - 5 WHERE execution_id = 'exec-prep-fail'")
+            journal.verify_execution_integrity("exec-prep-fail")
+
+            import json as _json
+
+            orig_rt = journal.connection.execute(
+                "SELECT runtime_json FROM executions WHERE execution_id = 'exec-prep-fail'"
+            ).fetchone()[0]
+            for mutate_fn in (
+                lambda d: d["cancellation_proof"].__setitem__("evidence_type", "balance_delta"),
+                lambda d: d["ledger_refund_confirmation"].__setitem__("source", "balance_delta"),
+                lambda d: d["ledger_refund_confirmation"].__setitem__("currency", "USD"),
+            ):
+                bad_rt = _json.loads(orig_rt)
+                mutate_fn(bad_rt)
+                journal.connection.execute(
+                    "UPDATE executions SET runtime_json = ? WHERE execution_id = 'exec-prep-fail'",
+                    (_json.dumps(bad_rt),),
+                )
+                with self.assertRaises(JournalIntegrityError):
+                    journal.verify_execution_integrity("exec-prep-fail")
+            journal.connection.execute(
+                "UPDATE executions SET runtime_json = ? WHERE execution_id = 'exec-prep-fail'",
+                (orig_rt,),
+            )
             journal.verify_execution_integrity("exec-prep-fail")
 
             # Delete triggers on intents & executions.

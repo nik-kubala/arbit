@@ -539,6 +539,9 @@ def same_event(ev_a: EventIdentity | Mapping[str, Any], ev_b: EventIdentity | Ma
         and bh
         and ba
         and st_a is not None
+        and st_b is not None
+        and not isinstance(st_a, bool)
+        and not isinstance(st_b, bool)
         and st_a == st_b
         and ((ah, aa) == (bh, ba) or (ah, aa) == (ba, bh))
     ):
@@ -985,8 +988,16 @@ def evaluate_policy(
 
             old_dirs: set[str] = set()
             direct_old = extract_direction(exp.semantics, exp.outcome)
+            has_explicit_exp_dir = bool(
+                (isinstance(exp.outcome, str) and exp.outcome.strip())
+                or isinstance(exp.semantics, Mapping)
+            )
             if direct_old != "unknown":
                 old_dirs.add(direct_old)
+            elif has_explicit_exp_dir:
+                # Preserve explicit unknown/non-directional market (e.g. Totals, Double Chance 12)
+                # rather than overwriting it with unrelated legs from exp.event.
+                old_dirs.add("unknown")
             else:
                 ev_legs = _ev_attr(exp.event, "legs", ()) or ()
                 for el in ev_legs:

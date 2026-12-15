@@ -27,6 +27,9 @@ from .calculator import (
     worst_net_cents,
 )
 from .journal import (
+    ALLOWED_CANCELLATION_EVIDENCE_TYPES,
+    ALLOWED_LEDGER_REFUND_SOURCES,
+    ALLOWED_PROVIDER_OUTCOME_EVIDENCE_TYPES,
     ALLOWED_TRANSITIONS,
     BalanceDeltaInsufficientError,
     ExecutionError,
@@ -60,36 +63,6 @@ from .storno import OrderedLeg, canonical_bookmaker, evaluate_storno_window, get
 OFFLINE_ONLY_PHASE_B: bool = True
 PHASE_B_LIVE_EXECUTION_ENV: str = "PHASE_B_LIVE_EXECUTION"
 _OFFLINE_ENV_FALSE_VALUES: frozenset[str] = frozenset({"", "0", "false", "off", "no"})
-
-ALLOWED_CANCELLATION_EVIDENCE_TYPES: frozenset[str] = frozenset(
-    {
-        "provider_cancellation_receipt",
-        "provider_ticket_cancelled",
-        "provider_storno_receipt",
-        "provider_api_cancellation",
-        "operator_verified_cancellation_receipt",
-    }
-)
-
-ALLOWED_LEDGER_REFUND_SOURCES: frozenset[str] = frozenset(
-    {
-        "ledger_payment",
-        "ledger_credit",
-        "ledger_refund",
-        "account_statement_credit",
-        "bank_or_wallet_ledger_entry",
-    }
-)
-
-ALLOWED_PROVIDER_OUTCOME_EVIDENCE_TYPES: frozenset[str] = frozenset(
-    {
-        "provider_ticket_query",
-        "provider_order_status",
-        "provider_receipt",
-        "provider_rejection_receipt",
-        "account_history_ticket",
-    }
-)
 
 _BALANCE_DELTA_LABELS: frozenset[str] = frozenset(
     {
@@ -2309,6 +2282,13 @@ class ExecutionStateMachine:
         existing = self.runtime.get("cancellation_proof")
         if existing is not None and existing != proof_dict:
             raise StornoConfirmationError("Conflicting CancellationProof already recorded for this execution")
+        stored_lr = self.runtime.get("ledger_refund_confirmation")
+        if isinstance(stored_lr, Mapping):
+            stored_lid = str(stored_lr.get("ledger_entry_id", "")).strip()
+            if stored_lid and stored_lid.casefold() == proof_dict["cancellation_ref"].strip().casefold():
+                raise StornoConfirmationError(
+                    "CancellationProof.cancellation_ref must be distinct from recorded LedgerRefundConfirmation.ledger_entry_id"
+                )
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["cancellation_proof"] = proof_dict
@@ -2362,6 +2342,13 @@ class ExecutionStateMachine:
         existing = self.runtime.get("ledger_refund_confirmation")
         if existing is not None and existing != refund_dict:
             raise StornoConfirmationError("Conflicting LedgerRefundConfirmation already recorded for this execution")
+        stored_cp = self.runtime.get("cancellation_proof")
+        if isinstance(stored_cp, Mapping):
+            stored_cref = str(stored_cp.get("cancellation_ref", "")).strip()
+            if stored_cref and stored_cref.casefold() == refund_dict["ledger_entry_id"].strip().casefold():
+                raise StornoConfirmationError(
+                    "LedgerRefundConfirmation.ledger_entry_id must be distinct from recorded CancellationProof.cancellation_ref"
+                )
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["ledger_refund_confirmation"] = refund_dict

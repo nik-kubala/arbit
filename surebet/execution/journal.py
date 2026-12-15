@@ -173,6 +173,36 @@ ALLOWED_TRANSITIONS: dict[ExecutionState, frozenset[ExecutionState]] = {
     ExecutionState.MANUAL_INTERVENTION_REQUIRED: frozenset(),
 }
 
+ALLOWED_CANCELLATION_EVIDENCE_TYPES: frozenset[str] = frozenset(
+    {
+        "provider_cancellation_receipt",
+        "provider_ticket_cancelled",
+        "provider_storno_receipt",
+        "provider_api_cancellation",
+        "operator_verified_cancellation_receipt",
+    }
+)
+
+ALLOWED_LEDGER_REFUND_SOURCES: frozenset[str] = frozenset(
+    {
+        "ledger_payment",
+        "ledger_credit",
+        "ledger_refund",
+        "account_statement_credit",
+        "bank_or_wallet_ledger_entry",
+    }
+)
+
+ALLOWED_PROVIDER_OUTCOME_EVIDENCE_TYPES: frozenset[str] = frozenset(
+    {
+        "provider_ticket_query",
+        "provider_order_status",
+        "provider_receipt",
+        "provider_rejection_receipt",
+        "account_history_ticket",
+    }
+)
+
 
 def _normalize_for_json(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, str)):
@@ -927,8 +957,18 @@ class ExecutionJournal:
                 raise JournalIntegrityError("STORNO_CONFIRMED missing dual cancellation + ledger refund proofs")
             if cp.get("ticket_id") != rt.get("leg1_ticket_id") or lr.get("ticket_id") != rt.get("leg1_ticket_id"):
                 raise JournalIntegrityError("STORNO_CONFIRMED proof ticket_id mismatch")
+            if cp.get("bookmaker") != rt.get("leg1_bookmaker") or lr.get("bookmaker") != rt.get("leg1_bookmaker"):
+                raise JournalIntegrityError("STORNO_CONFIRMED proof bookmaker mismatch")
             if lr.get("refunded_cents") != rt.get("leg1_accepted_cents"):
                 raise JournalIntegrityError("STORNO_CONFIRMED refunded_cents != leg1_accepted_cents")
+            if lr.get("currency") != "EUR":
+                raise JournalIntegrityError(f"STORNO_CONFIRMED ledger refund currency must be 'EUR', got {lr.get('currency')!r}")
+            cp_ev = cp.get("evidence_type")
+            if not isinstance(cp_ev, str) or cp_ev.strip().lower() not in ALLOWED_CANCELLATION_EVIDENCE_TYPES:
+                raise JournalIntegrityError(f"STORNO_CONFIRMED disallowed cancellation evidence_type: {cp_ev!r}")
+            lr_src = lr.get("source")
+            if not isinstance(lr_src, str) or lr_src.strip().lower() not in ALLOWED_LEDGER_REFUND_SOURCES:
+                raise JournalIntegrityError(f"STORNO_CONFIRMED disallowed ledger refund source: {lr_src!r}")
             c_ref = str(cp.get("cancellation_ref", "")).strip()
             l_id = str(lr.get("ledger_entry_id", "")).strip()
             if not c_ref or not l_id or c_ref.casefold() == l_id.casefold():
