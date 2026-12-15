@@ -44,6 +44,23 @@ def _rng_events(seed: int = 7) -> list[Event]:
     return out
 
 
+def _line_round_parity_events() -> list[Event]:
+    """Viac dvojíc v jednej dimenzii čiar: round_to=0 vyberie pár, ktorý po round_to>0
+    klesne pod main_min (alebo pod alternatívny pár), no iný pár dimenzie ostáva v main."""
+    ev = Event("lr1", "soccer", "Liga", "Domaci", "Hostia", T0 + timedelta(hours=2))
+    ev.add_quote("totals_1.5", "over", Quote("Bet365", 1.52, updated=NOW))
+    ev.add_quote("totals_2.5", "under", Quote("TipsportCZ", 3.35, updated=NOW))
+    ev.add_quote("totals_3.5", "over", Quote("Bet365", 2.08, updated=NOW))
+    ev.add_quote("totals_4.5", "under", Quote("TipsportCZ", 2.08, updated=NOW))
+
+    ev2 = Event("lr2", "soccer", "Liga", "Domaci2", "Hostia2", T0 + timedelta(hours=3))
+    ev2.add_quote("totals_1.5", "over", Quote("Bet365", 1.5333, updated=NOW))
+    ev2.add_quote("totals_2.5", "under", Quote("TipsportCZ", 3.35, updated=NOW))
+    ev2.add_quote("totals_3.5", "over", Quote("Bet365", 2.09, updated=NOW))
+    ev2.add_quote("totals_4.5", "under", Quote("TipsportCZ", 2.09, updated=NOW))
+    return [ev, ev2]
+
+
 def run() -> None:
     events = _rng_events()
     cases = [
@@ -63,3 +80,26 @@ def run() -> None:
         to_verify = [x for x in near if x.profit_pct < main_min]
         assert not ({_row(s)[:2] for s in main} & {_row(s)[:2] for s in to_verify}), name
         print(f"find_split {name}: main={len(main)} near={len(near)} OK")
+
+    # Regresia parity line_best pri round_to > 0 (vrátane prípadu z #9 a ArbMemo)
+    from .incremental import ArbMemo
+    lr_evs = _line_round_parity_events()
+    for stake, main_min, near_min, max_profit, round_to in (
+        (25.0, 3.5, 1.0, float("inf"), 1.0),
+        (100.0, 3.5, 1.0, float("inf"), 1.0),
+        (25.0, 3.5, 1.0, 4.4, 1.0),
+    ):
+        old_main = find_surebets(lr_evs, stake, main_min, max_profit, None, round_to, None, now=NOW)
+        old_near = find_surebets(lr_evs, stake, near_min, max_profit, None, 0, None, now=NOW)
+        eng = ArbMemo()
+        for label, kw in (("direct", {}), ("memo-cold", {"engine": eng}), ("memo-warm", {"engine": eng})):
+            main, near = find_split(lr_evs, stake, main_min, near_min, max_profit, None, round_to, None,
+                                    now=NOW, **kw)
+            assert sorted(map(_row, main)) == sorted(map(_row, old_main)), (label, stake, main, old_main)
+            assert sorted(map(_row, near)) == sorted(map(_row, old_near)), (label, stake, near, old_near)
+            if kw:
+                eng.sweep()
+
+
+if __name__ == "__main__":
+    run()

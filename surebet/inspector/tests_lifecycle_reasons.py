@@ -407,11 +407,23 @@ def test_scanner_terminal_decisions_distinguish_final_vs_detected():
             sink.close(force=True)
 
 
+def test_terminal_reason_prematch_started_before_live_flip():
+    from dataclasses import replace as _replace
+    now = 1_000_000.0
+    for start in (now - 5, now):
+        fx = _replace(_fx("f1", [_market()], now), start=start)
+        reason, cause, kind, stored = _run_case(
+            f"started-{start}", fx=fx, now=now, expect_cause="started")
+        assert "začal" in reason, reason
+        assert kind == "expired" and stored == "expired", (reason, cause, kind, stored)
+
+
 def run() -> None:
     test_native_unavailable_maps_to_ended_not_rejected()
     test_terminal_reason_2669_stream_gone_is_stream_unavailable()
     test_terminal_reason_2669_fixture_removed_is_fixture_not_observed()
     test_terminal_reason_2652_fallback_is_scan_absent_not_below_threshold()
+    test_terminal_reason_prematch_started_before_live_flip()
     test_terminal_reason_price_change_is_genuinely_observed()
     test_revalidate_same_fixture_price_change_2645()
     test_terminal_reason_unconfirmed_market_has_no_confirmation_not_expired()

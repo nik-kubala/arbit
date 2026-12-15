@@ -182,10 +182,36 @@ def test_review_routing_is_bounded_and_preserves_existing_items():
             assert set(hit["alternative_candidates"]) == {"FortunaSK:0", "FortunaSK:rival"}
 
 
+def test_comparisons_counted_and_max_comparisons_truncates():
+    from unittest.mock import patch
+    from . import confidence
+
+    now = BASELINE_NOW
+    empty = EvidenceSnapshot(now, True, (), frozenset())
+
+    def make(book, fid):
+        return event_of(dict(book=book, fixture=fid, home="Telford", away="South Shields",
+                             start=now + 3600, league="National League"), now)
+
+    evs = [make("A", "1"), make("B", "1"), make("C", "1"), make("D", "1")]
+    sources = [[e] for e in evs]
+    resolved = resolve_verified(sources, evidence=empty)
+    fam = {e.identity_source[0]: e.identity_source[0] for e in evs}
+    full = candidates(sources, empty, resolved, fam, now)
+    assert full.counts["comparisons"] == 6 and full.counts["truncated"] is False, full.counts
+
+    with patch.object(confidence, "MAX_COMPARISONS", 2):
+        capped = candidates(sources, empty, resolved, fam, now)
+    assert capped.counts["truncated"] is True, capped.counts
+    assert capped.counts["comparisons"] == 2, capped.counts
+    assert capped.groups == [] and capped.counts["pairs"] <= 2, capped
+
+
 def run():
     test_identity_graph()
     test_candidates_reach_threshold()
     test_review_routing_is_bounded_and_preserves_existing_items()
+    test_comparisons_counted_and_max_comparisons_truncates()
 
 
 if __name__ == "__main__":

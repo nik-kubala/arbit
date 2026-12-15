@@ -1044,22 +1044,42 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
     """Jeden priechod hľadania (WP4.3, plán 10.3 bod 5): spodný prah near_min, triedenie až
     v pamäti. Vráti (main, near):
     - main = zisk od main_min, vklady zaokrúhlené (round_to) – identické so starým samostatným
-      behom find_surebets(min_profit=main_min, round_to=round_to): zaokrúhlenie zisk len uberá,
-      takže rýchly filter (_quick_profit) aj presný test calc_stakes rozhodnú presne ako v ňom;
+      behom find_surebets(min_profit=main_min, round_to=round_to): pre dvojice čiar sa pri
+      round_to > 0 prepočíta _line_best nad danou dimenziou, keďže víťaz pri round_to=0 môže
+      po zaokrúhlení klesnúť pod alternatívny pár alebo pod main_min;
     - near = celý výsledok starého behu find_surebets(min_profit=near_min, round_to=0) –
       voliteľ (scan) si ho zafiltruje na zisk < main_min sám, lebo _tipsport_near konzumuje
       aj "takmer surebety" NAD main (tie v starom behu boli tiež). max_profit sa testuje na
       presnom (nezaokrúhlenom) zisku ako v ňom – dnešní volitelia dávajú inf.
     `engine` = incremental.ArbMemo (rovnaký výsledok, nezmenené zápasy sa nepočítajú znova)."""
+    import time
+    now = time.time() if now is None else now
     find = find_surebets if engine is None else engine.find_surebets
     kw = {} if engine is None else {"phase": "split"}
     raw = find(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books,
                now=now, stats=stats, **kw)
     near = [sb for sb in raw if sb.profit_pct >= near_min]
     main = []
+    filt_cache: dict[int, object] = {}
     for sb in raw:
-        if sb.profit_pct < main_min:
+        if sb.profit_pct < main_min - 0.01:
             continue
+        if round_to and "~" in sb.market and "=" not in sb.market:
+            dim = _line_dim(sb.market.split("~", 1)[0])
+            if dim is not None:
+                ev = sb.event
+                eid = id(ev)
+                filt = filt_cache.get(eid)
+                if filt is None:
+                    fresh = _fresh_view(ev, max_age_sec, now, books, None)
+                    filt = filt_cache[eid] = _filt_view(fresh, flipped_books(ev, fresh))
+                keys = _line_groups(ev).get(dim, ())
+                if len(keys) >= 2:
+                    best = _line_best(ev, dim, keys, filt, total_stake, main_min, max_profit,
+                                      round_to, book_family)
+                    if best is not None:
+                        main.append(best)
+                continue
         profit, stakes = calc_stakes([l.price for l in sb.legs], total_stake, round_to)
         if not (main_min <= profit <= max_profit):
             continue          # zaokrúhlenie uberá zisk pod minimum – ako kedysi hlavný beh nenašiel

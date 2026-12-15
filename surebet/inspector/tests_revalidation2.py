@@ -426,11 +426,151 @@ def test_invalid_timestamps_no_partial_publication():
     rev.close(wait=False)
 
 
+def test_clock_ahead_within_policy_allowed_and_beyond_rejected():
+    """Clock-ahead within policy.clock_ahead_sec (<=5s) must confirm even at >=10%,
+    beyond clock_ahead_sec must fail closed, and future leg.updated > clock_ahead falls back."""
+    t0 = 1_760_000_000.0
+    clock = _Clock(t0)
+    start = t0 + 3600
+
+    class H:
+        def __init__(self):
+            self.fixtures = {}
+
+        def current_fixture(self, bk, src, fid, now_, *, market_id=None):
+            fx = self.fixtures.get((bk, src, fid))
+            return (fx, None, None) if fx else None
+
+        def source_state(self, bk, src, now_=None):
+            return {"bookmaker": bk, "source": src, "usable": True, "state": "usable",
+                    "reasons": [], "age": 1.0, "deadline": None, "epoch": "e", "seq": 1}
+
+        def refresh_market(self, bk, src, req):
+            return refresh_mod.RefreshResult(req.request_id, req.candidate_id, bk, req.fixture_id,
+                                             refresh_mod.STATUS_REFRESHED,
+                                             matched_requested_markets=True, matched_requested_selections=True)
+
+    def _mk_fx(fid, price, cat):
+        m = Market(id="m1", name="Totals 2.5", type_id="totals", status="open",
+                   selections=(Selection("s1", "Over", price, role="over", status="open"),
+                               Selection("s2", "Under", price, role="under", status="open")),
+                   semantics=Semantics(family="totals", way=2, period="match", scope="na", unit="goals", line=2.5),
+                   observed_at=cat, confirmed_at=cat)
+        return Fixture(fid, "H - A", "soccer", cat, 3600.0, (m,), sport="soccer",
+                       home="H", away="A", start=start, complete=True)
+
+    hub = H()
+    hub.fixtures[("BookA", "prematch", "f1")] = _mk_fx("f1", 2.25, t0 + 1.0)
+    hub.fixtures[("BookB", "prematch", "f2")] = _mk_fx("f2", 2.25, t0)
+    rev = reval_mod.ArbRevalidator(hub, clock=clock, auto_enabled=False)
+    opp = {"key": "opp-ca", "live": False, "profit": 12.5, "market": "totals_2.5",
+           "settlement": "verified", "klass": "confirmed", "stake": 100.0, "event": {"sport": "soccer"},
+           "legs": [
+               {"bookmaker": "BookA", "source": "prematch", "fixture": "f1", "market_id": "m1",
+                "selection_id": "s1", "price": 2.25, "outcome": "over", "updated": t0 + 1.0},
+               {"bookmaker": "BookB", "source": "prematch", "fixture": "f2", "market_id": "m1",
+                "selection_id": "s2", "price": 2.25, "outcome": "under", "updated": t0}]}
+    for force in (False, True):
+        res = rev.revalidate_sync({**opp, "key": f"opp-ca-{force}"}, None, now=t0, force=force)
+        assert res["status"] == "confirmed", (force, res)
+        assert res["allocation"] and res["allocation"]["guarantee_safe"] is True, res
+        assert res["legs"][0]["quote_age_sec"] is not None and res["legs"][0]["quote_age_sec"] >= 0, res["legs"]
+    est = rev.revalidate_sync({**opp, "key": "opp-ca-est", "settlement": "unverified"}, None, now=t0, force=True)
+    assert est["status"] == "estimated" and est["quotes_fresh"] is True, est
+    assert est["legs"][0]["quote_age_sec"] is not None and est["legs"][0]["quote_age_sec"] >= 0, est["legs"]
+
+    # Beyond clock_ahead_sec (6s > 5s) must fail closed
+    hub.fixtures[("BookA", "prematch", "f1")] = _mk_fx("f1", 2.25, t0 + 6.0)
+    bad = rev.revalidate_sync({**opp, "key": "opp-ca-bad"}, None, now=t0, force=True)
+    assert bad["status"] == "invalidated" and "stale_after_refresh" in bad["reason"], bad
+    assert bad["allocation"] is None, bad
+
+    # Future leg.updated > clock_ahead_sec (e.g. +20s < +60s) must fall back to store confirmed_at
+    hub.fixtures[("BookA", "prematch", "f1")] = _mk_fx("f1", 2.08, t0 - 2.0)
+    hub.fixtures[("BookB", "prematch", "f2")] = _mk_fx("f2", 2.08, t0 - 2.0)
+    opp_fut = {**opp, "key": "opp-ca-fut", "profit": 4.0, "legs": [
+        {**opp["legs"][0], "price": 2.08, "updated": t0 + 20.0},
+        {**opp["legs"][1], "price": 2.08, "updated": t0 - 2.0}]}
+    fut = rev.revalidate_sync(opp_fut, None, now=t0, force=False)
+    assert fut["status"] == "confirmed", fut
+    assert fut["legs"][0]["quote_updated_at"] == t0 - 2.0 and fut["legs"][0]["quote_age_sec"] == 2.0, fut["legs"]
+    rev.close(wait=False)
+
+
+def test_repriced_high_profit_enforces_confirmed_at_not_leg_updated():
+    """<10% candidate repriced to >=10% by refreshed peer must enforce 15s limit against
+    actual confirmed_at age (now_done - cat), never masked by newer leg.updated."""
+    t0 = 1_760_000_000.0
+    clock = _Clock(t0 - 4.0)
+    start = t0 + 3600
+
+    class H:
+        def __init__(self):
+            self.fixtures = {}
+
+        def current_fixture(self, bk, src, fid, now_, *, market_id=None):
+            fx = self.fixtures.get((bk, src, fid))
+            return (fx, None, None) if fx else None
+
+        def source_state(self, bk, src, now_=None):
+            return {"bookmaker": bk, "source": src, "usable": True, "state": "usable",
+                    "reasons": [], "age": 1.0, "deadline": None, "epoch": "e", "seq": 1}
+
+        def refresh_market(self, bk, src, req):
+            clock.t = t0
+            m = Market(id="m1", name="Totals 2.5", type_id="totals", status="open",
+                       selections=(Selection("s2", "Under", 2.60, role="under", status="open"),),
+                       semantics=Semantics(family="totals", way=2, period="match", scope="na", unit="goals", line=2.5),
+                       observed_at=t0, confirmed_at=t0)
+            self.fixtures[("BookB", "prematch", "f2")] = Fixture(
+                "f2", "H - A", "soccer", t0, 3600.0, (m,), sport="soccer",
+                home="H", away="A", start=start, complete=True)
+            return refresh_mod.RefreshResult(req.request_id, req.candidate_id, bk, req.fixture_id,
+                                             refresh_mod.STATUS_REFRESHED,
+                                             matched_requested_markets=True, matched_requested_selections=True)
+
+    hub = H()
+    # BookA confirmed_at = t0 - 18s (14s at started_at=t0-4 -> non-mandatory; 18s > 15s at now_done=t0),
+    # while candidate leg.updated = t0 - 6s.
+    m_a = Market(id="m1", name="Totals 2.5", type_id="totals", status="open",
+                 selections=(Selection("s1", "Over", 2.05, role="over", status="open"),),
+                 semantics=Semantics(family="totals", way=2, period="match", scope="na", unit="goals", line=2.5),
+                 observed_at=t0 - 18.0, confirmed_at=t0 - 18.0)
+    hub.fixtures[("BookA", "prematch", "f1")] = Fixture(
+        "f1", "H - A", "soccer", t0 - 18.0, 3600.0, (m_a,), sport="soccer",
+        home="H", away="A", start=start, complete=True)
+    m_b0 = Market(id="m1", name="Totals 2.5", type_id="totals", status="open",
+                  selections=(Selection("s2", "Under", 2.28, role="under", status="open"),),
+                  semantics=Semantics(family="totals", way=2, period="match", scope="na", unit="goals", line=2.5),
+                  observed_at=t0 - 20.0, confirmed_at=t0 - 20.0)
+
+    for settlement in ("verified", "unverified"):
+        hub.fixtures[("BookB", "prematch", "f2")] = Fixture(
+            "f2", "H - A", "soccer", t0 - 20.0, 3600.0, (m_b0,), sport="soccer",
+            home="H", away="A", start=start, complete=True)
+        clock.t = t0 - 4.0
+        rev = reval_mod.ArbRevalidator(hub, clock=clock, auto_enabled=False)
+        opp = {"key": f"opp-reprice-{settlement}", "live": False, "profit": 8.0, "market": "totals_2.5",
+               "settlement": settlement, "klass": "confirmed", "stake": 100.0, "event": {"sport": "soccer"},
+               "legs": [
+                   {"bookmaker": "BookA", "source": "prematch", "fixture": "f1", "market_id": "m1",
+                    "selection_id": "s1", "price": 2.05, "outcome": "over", "updated": t0 - 6.0},
+                   {"bookmaker": "BookB", "source": "prematch", "fixture": "f2", "market_id": "m1",
+                    "selection_id": "s2", "price": 2.28, "outcome": "under", "updated": t0 - 20.0}]}
+        res = rev.revalidate_sync(opp, None, now=t0 - 4.0, force=False)
+        assert res["status"] == "invalidated", (settlement, res)
+        assert "stale_after_refresh" in (res["reason"] or ""), res
+        assert res["allocation"] is None, res
+        rev.close(wait=False)
+
+
 def run() -> None:
     test_threaded_pull_and_refresh_concurrent_cursor_monotonic()
     test_e2e_button_post_recalculation_actual_quote_age()
     test_stop_race_generation_and_fail_closed()
     test_invalid_timestamps_no_partial_publication()
+    test_clock_ahead_within_policy_allowed_and_beyond_rejected()
+    test_repriced_high_profit_enforces_confirmed_at_not_leg_updated()
     print("inspector revalidation2 (threaded/E2E): OK")
 
 

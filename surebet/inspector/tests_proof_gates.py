@@ -555,6 +555,100 @@ def test_silent_vs_removed_classification():
     rev.close(wait=False)
 
 
+def test_prematch_invalid_and_revoked_rows_rejected_preserving_estimates():
+    """Bug 1: PREMATCH _current_proof and revalidate_opportunity must reject state != 'active',
+    revoked identity_verified, and operator_incorrect_match (including concurrent invalidation),
+    while preserving legitimate active manual-review/estimated PREMATCH rows."""
+    clock = _Clock()
+    now = clock.t
+
+    # 1) Lane._current_proof & Lane.view must reject state != active or identity_verified=False
+    for bad_fields in (
+        {"state": "invalid", "end_cause": "scan_combination_absent"},
+        {"state": "invalid", "identity_verified": False, "end_cause": "operator_incorrect_match"},
+        {"identity_verified": False},
+        {"end_cause": "operator_incorrect_match"},
+    ):
+        row = {**_row(clock), **bad_fields}
+        rv = _reval(clock, row, at=now)
+        lane = _lane_with(clock, row, rv)
+        assert lane._current_proof(row, rv, rv["allocation"], now=now) is False, bad_fields
+        v = lane.view(True)[0]
+        assert v["actionable"] is False and v["allocation"] is None and v.get("confirmed_profit") is None, (bad_fields, v)
+        assert v["revalidation"]["guarantee_verified"] is False and v["revalidation"]["allocation"] is None, (bad_fields, v)
+
+    # 2) ArbSearch.revalidate_opportunity: already-invalid/revoked row AND concurrent invalidation
+    hub = _Hub(clock)
+    _seed_hub(hub, clock)
+    hub.gate.set()
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False)
+    try:
+        def _make_search(row):
+            lane = Lane.__new__(Lane)
+            lane.key = "A"
+            lane.opps = {row["key"]: row}
+            lane._active = {row["key"]: (None, 300.0, None)} if row.get("state") == "active" else {}
+            lane._blocked_rows = {}
+            search = ArbSearch.__new__(ArbSearch)
+            search._clock = clock
+            search._lock = threading.RLock()
+            search.revalidator = rev
+            search.params = {"min_profit": 0.0}
+            search.running = True
+            search.lanes = {"A": lane}
+            search.compare = type("C", (), {"run": {"id": "r1"}})()
+            search._reval_runs = {}
+            lane.search = search
+            return search, lane
+
+        # Already invalid/revoked row (exact #9 repro shape)
+        r_revoked = {**_row(clock), "key": "r-revoked", "state": "invalid",
+                     "identity_verified": False, "end_cause": "operator_incorrect_match"}
+        s_revoked, _ = _make_search(r_revoked)
+        out1 = s_revoked.revalidate_opportunity("r-revoked", force=True)["revalidation"]
+        assert out1["status"] == "invalidated" and out1["guarantee_verified"] is False, out1
+        assert out1["confirmed_profit"] is None and out1["allocation"] is None, out1
+        assert out1["quotes_fresh"] is False, out1
+
+        # Invalid row with identity_verified still True (e.g. scan_combination_absent)
+        r_absent = {**_row(clock), "key": "r-absent", "state": "invalid",
+                    "identity_verified": True, "end_cause": "scan_combination_absent"}
+        s_absent, _ = _make_search(r_absent)
+        out2 = s_absent.revalidate_opportunity("r-absent", force=True)["revalidation"]
+        assert out2["status"] == "invalidated" and out2["guarantee_verified"] is False, out2
+        assert out2["confirmed_profit"] is None and out2["allocation"] is None, out2
+
+        # Concurrent operator_incorrect_match during unlocked refresh
+        r_race = {**_row(clock), "key": "r-race"}
+        s_race, lane_race = _make_search(r_race)
+        orig_refresh = hub.refresh_market
+
+        def revoke_during_refresh(bk, src, req):
+            with s_race._lock:
+                lane_race.opps["r-race"].update(
+                    state="invalid", identity_verified=False, end_cause="operator_incorrect_match")
+            return orig_refresh(bk, src, req)
+
+        hub.refresh_market = revoke_during_refresh
+        out3 = s_race.revalidate_opportunity("r-race", force=True)["revalidation"]
+        hub.refresh_market = orig_refresh
+        assert out3["status"] == "invalidated" and out3["guarantee_verified"] is False, out3
+        assert out3["confirmed_profit"] is None and out3["allocation"] is None, out3
+        assert out3["reason"] == "operator_incorrect_match", out3
+
+        # Legitimate manual-review provisional PREMATCH row stays estimated
+        r_est = {**_row(clock), "key": "r-est", "identity_verified": False,
+                 "identity_valid_until": None, "identity_provisional": True,
+                 "klass": "provisional", "settlement": "unverified", "settlement_status": "unknown"}
+        s_est, _ = _make_search(r_est)
+        out4 = s_est.revalidate_opportunity("r-est", force=True)["revalidation"]
+        assert out4["status"] == "estimated" and out4["quotes_fresh"] is True, out4
+        assert out4["guarantee_verified"] is False and out4["confirmed_profit"] is None, out4
+        assert out4["allocation"] and out4["allocation"]["preliminary"] is True, out4
+    finally:
+        rev.close(wait=False)
+
+
 def run() -> None:
     test_actionable_api_matrix()
     test_proof_tick_fresh_enough_and_expired()
@@ -567,6 +661,7 @@ def run() -> None:
     test_coalescing_cutoff_and_close_bounded()
     test_one_leg_nan_inf_and_silent_classification()
     test_silent_vs_removed_classification()
+    test_prematch_invalid_and_revoked_rows_rejected_preserving_estimates()
     print("inspector proof-gates tests: OK")
 
 

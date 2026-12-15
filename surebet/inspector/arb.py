@@ -646,14 +646,16 @@ class Lane:
         """Genuine current proof: PREMATCH len potvrdená revalidation s presne
         zodpovedajúcimi nohami a čerstvou quotou; vek voči `now` (view raz/riadok),
         inak hodiny, inde last_seen len PREMATCH. LIVE: len `_live_deadline`."""
-        if row.get("settlement") != "verified" or row.get("klass") != "confirmed":
+        if (row.get("settlement") != "verified" or row.get("klass") != "confirmed"
+                or row.get("settlement_status") == "incompatible"
+                or row.get("state") != "active" or not row.get("identity_verified")
+                or row.get("end_cause") == "operator_incorrect_match"):
             return False
         if row.get("live"):
             if live_deadline is _MISSING:
                 live_now = _now_from_clock(self.search) if now is _MISSING else now
                 live_deadline = self._live_deadline(row, live_now)
-            return bool(row.get("state") == "active" and row.get("identity_verified")
-                        and live_deadline is not None)
+            return bool(live_deadline is not None)
         if not (isinstance(alloc, dict) and alloc.get("valid") and alloc.get("guarantee_safe") is True):
             return False
         if not reval or reval.get("status") != "confirmed" or not self._current_budget(row, reval):
@@ -722,7 +724,8 @@ class Lane:
                 or row.get("state") != "active" or row_now is None:
             return False
         if (row.get("live") or row.get("settlement") == "incompatible"
-                or row.get("settlement_status") == "incompatible"):
+                or row.get("settlement_status") == "incompatible"
+                or row.get("end_cause") == "operator_incorrect_match"):
             return False
         if row.get("identity_verified"):
             if (_num(row.get("identity_valid_until")) or 0) <= row_now:
@@ -840,7 +843,8 @@ class Lane:
         """Koniec akčnej platnosti: min(identity expiry, quote validity).
         PREMATCH quote = min_leg(confirmed_at)+publish limit (aj staršia quote_updated_at).
         LIVE: `_live_deadline` z dodaného deadline/now, bez PREMATCH politiky."""
-        if row.get("state") != "active" or row.get("settlement") != "verified" or row.get("klass") != "confirmed":
+        if (row.get("state") != "active" or not row.get("identity_verified")
+                or row.get("settlement") != "verified" or row.get("klass") != "confirmed"):
             return None
         ident = _num(row.get("identity_valid_until"))
         if ident is not None and ident <= 0:
@@ -2343,6 +2347,10 @@ class ArbSearch:
                          "observed_profit": res.get("confirmed_profit")
                          if res.get("confirmed_profit") is not None
                          else res.get("estimated_profit")}
+                if not is_live:
+                    clean["status"] = "invalidated"
+                    if res.get("status") != "invalidated" or not clean.get("reason"):
+                        clean["reason"] = "opportunity_invalid"
             else:
                 cur = dict(cur, legs=[dict(l) for l in cur["legs"]])
                 proved = lane._current_proof(
@@ -2350,6 +2358,26 @@ class ArbSearch:
                     live_deadline=lane._live_deadline(cur, now) if cur.get("live") else None)
                 clean = lane._sanitize_reval(cur, res, running=bool(getattr(self, "running", True)),
                                              row_now=now, proved=proved)
+                if not is_live:
+                    provisional_ok = (cur.get("identity_provisional") is True
+                                      and cur.get("klass") == "provisional"
+                                      and cur.get("identity_valid_until") is None)
+                    row_bad = (cur.get("state") != "active"
+                               or cur.get("end_cause") == "operator_incorrect_match"
+                               or (not cur.get("identity_verified") and not provisional_ok))
+                    if row_bad or (clean.get("status") == "confirmed" and not proved):
+                        obs = clean.get("observed_profit")
+                        if obs is None:
+                            obs = (res.get("confirmed_profit")
+                                   if res.get("confirmed_profit") is not None
+                                   else res.get("estimated_profit"))
+                        reason = (cur.get("end_cause")
+                                  or (clean.get("reason") if clean.get("status") == "invalidated" else None)
+                                  or ("opportunity_invalid" if row_bad else "proof_not_current"))
+                        clean = {**clean, "status": "invalidated", "reason": reason,
+                                 "allocation": None, "confirmed_profit": None,
+                                 "guarantee_verified": False, "quotes_fresh": False,
+                                 "estimated_profit": None, "observed_profit": obs}
                 if is_live and clean.get("status") == "estimated":
                     clean = {**clean, "estimated_profit": None, "quotes_fresh": False,
                              "allocation": None}
@@ -2972,6 +3000,9 @@ class ArbSearch:
             if fx.live != opp["live"]:
                 return (f"{who}: zápas prešiel do LIVE", "started") if not opp["live"] \
                     else (f"{who}: zápas skončil LIVE fázu", "ended")
+            start = _num(getattr(fx, "start", None))
+            if not opp["live"] and start is not None and start <= now:
+                return (f"{who}: zápas sa začal", "started")
             m = next((x for x in fx.markets if x.id == leg["market_id"]), None)
             if m is None:
                 return (f"{who}: trh {leg['market_id']} sa v aktuálnom pohľade zápasu nepozoruje",

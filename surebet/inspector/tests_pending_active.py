@@ -232,6 +232,22 @@ def test_history_terminated_separates_active_and_paginates():
         sca.close(); ins.close()
 
 
+def test_started_prematch_fixture_excluded_from_pending():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        _scan(sca)
+        legs = _rec()["legs"]
+        hub = _Hub(legs)
+        s = _search(ins, hub)
+        hub.tracks[(legs[0]["bookmaker"], legs[0]["source"], legs[0]["fixture"])].fx.start = T + 60
+        assert len(_pending(s)) == 1
+        hub.tracks[(legs[0]["bookmaker"], legs[0]["source"], legs[0]["fixture"])].fx.start = T - 5
+        assert _pending(s) == []
+        hub.tracks[(legs[0]["bookmaker"], legs[0]["source"], legs[0]["fixture"])].fx.start = T
+        assert _pending(s) == []
+        sca.close(); ins.close()
+
+
 def run() -> None:
     test_active_unverified_candidate_is_pending_not_actionable()
     test_pending_view_is_read_only()
@@ -242,6 +258,7 @@ def run() -> None:
     test_source_interruption_hides_then_recovers_without_terminal_record()
     test_duplicate_discovery_one_card_per_group()
     test_live_candidate_excluded()
+    test_started_prematch_fixture_excluded_from_pending()
     test_history_terminated_separates_active_and_paginates()
     print("inspector pending-active: OK")
 

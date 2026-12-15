@@ -511,9 +511,10 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
             prev = headers[other]
             if abs(prev.evidence.instance[2] - sig.instance[2]) > index_win:
                 continue
-            if counts["comparisons"] > MAX_COMPARISONS:
+            if counts["comparisons"] >= MAX_COMPARISONS:
                 counts["truncated"] = True
                 return result                 # neúplný predvýber nevie vylúčiť konkurentov
+            counts["comparisons"] += 1
             a, b = sorted((other, mid))
             match = assess(headers[a], headers[b], witness_only=live and (prev.score is None or head.score is None))
             if match == ():

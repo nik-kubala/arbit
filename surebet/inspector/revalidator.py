@@ -618,19 +618,24 @@ class ArbRevalidator:
         """Post-reprice ROI gates shared by confirmed AND estimated paths: >=10 % ->
         high-profit publish window (15 s); >=20 % -> high-ROI review enqueue AND
         post-request confirmation (cat >= started_at). Returns (stale, review_id).
-        Fail closed: missing age/cat stamps are stale, never fabricated."""
+        Fail closed: missing/clock-skewed/stale cat stamps are stale, never masked by leg.updated."""
         high_roi = self.policy.requires_high_roi_review(profit_pct)
         if high_roi:
             extra_anom = self._anom_from_rec({**opp_rec, "profit": profit_pct})
             review_id = self._enqueue_high_roi_review(opp_rec, extra_anom, now_done) or review_id
         if profit_pct < self.policy.high_profit_threshold_pct:
             return False, review_id
-        hp_limit = self.policy.publish_age_limit(profit_pct)
         for ls in leg_statuses:
-            age = ls.get("quote_age_sec")
             cat = ls.get("confirmed_at")
-            if (age is None or age > hp_limit
-                    or (high_roi and (cat is None or cat < started_at))):
+            cat_age = (
+                round(now_done - cat, 3)
+                if isinstance(cat, (int, float)) and not isinstance(cat, bool) and math.isfinite(cat)
+                else None
+            )
+            publishable, _why = self.policy.check_publish_freshness(
+                cat_age, trusted_confirmation=cat_age is not None, profit_pct=profit_pct
+            )
+            if not publishable or (high_roi and (cat is None or cat < started_at)):
                 return True, review_id
         return False, review_id
 
@@ -749,6 +754,7 @@ class ArbRevalidator:
             # OPEN, cena > 1, dôveryhodné confirmed_at v publish okne; pri povinnej nohe
             # navyše confirmed_at >= started_at (novšie pozorovanie než požiadavka).
             now_done = self._clock()
+            clock_ahead = float(getattr(self.policy, "clock_ahead_sec", contract.CLOCK_AHEAD_SEC))
             refreshed_prices: list[float] = []
             failure_reason: str | None = None
             leg_statuses: list[dict[str, Any]] = []
@@ -781,9 +787,9 @@ class ArbRevalidator:
                         base["confirmed_at"] = prev_leg.get("confirmed_at")
                         base["quote_updated_at"] = prev_leg.get("quote_updated_at")
                     stamp = base["quote_updated_at"]
-                    base["quote_age_sec"] = (round(now_done - stamp, 3)
+                    base["quote_age_sec"] = (max(0.0, round(now_done - stamp, 3))
                                              if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
-                                             and 0 < stamp <= now_done else None)
+                                             and math.isfinite(stamp) and 0 < stamp <= now_done + clock_ahead else None)
                     failure_reason = failure_reason or f"{bk}:{rres.status}"
                     leg_statuses.append({**base, "status": rres.status, "error": rres.error,
                                          "price": leg.get("price")})
@@ -832,17 +838,24 @@ class ArbRevalidator:
                 store_at = cat if cat is not None else market_obs
                 leg_upd = leg.get("updated")
                 if not (isinstance(leg_upd, (int, float)) and not isinstance(leg_upd, bool)
-                        and leg_upd > 0 and leg_upd <= now_done + 60):
+                        and math.isfinite(leg_upd) and leg_upd > 0 and leg_upd <= now_done + clock_ahead):
                     leg_upd = None
                 if store_at is not None and (mandatory.get(key, False) or leg_upd is None or store_at >= leg_upd):
                     quote_updated = store_at
                 else:
                     quote_updated = leg_upd
-                quote_age = round(now_done - quote_updated, 3) if quote_updated is not None else None
-                if quote_age is not None and quote_age < 0:
+                if isinstance(quote_updated, (int, float)) and not isinstance(quote_updated, bool) and math.isfinite(quote_updated):
+                    raw_age = round(now_done - quote_updated, 3)
+                    quote_age = None if raw_age < -clock_ahead else max(0.0, raw_age)
+                else:
                     quote_age = None
+                cat_age = (
+                    round(now_done - cat, 3)
+                    if isinstance(cat, (int, float)) and not isinstance(cat, bool) and math.isfinite(cat)
+                    else None
+                )
                 publishable, _why = self.policy.check_publish_freshness(
-                    round(now_done - cat, 3) if cat is not None else None, trusted_confirmation=cat is not None, profit_pct=profit_pct)
+                    cat_age, trusted_confirmation=cat_age is not None, profit_pct=profit_pct)
                 stale = (not publishable) or (mandatory.get(key, False) and (cat is None or cat < started_at))
                 if stale:
                     failure_reason = failure_reason or f"{bk}:stale_after_refresh"
