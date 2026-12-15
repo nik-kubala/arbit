@@ -1,8 +1,8 @@
 """Crash-safe SQLite WAL transition journal with SHA-256 command idempotency.
 
 Provides pre-submit durable intent recording, monotonic ``seq`` append-only
-history, canonical payload SHA-256 idempotency, and crash recovery.
-Pure Python stdlib only, 100% offline.
+history, canonical payload SHA-256 idempotency, strict integrity verification,
+and crash recovery. Pure Python stdlib only, 100% offline.
 """
 from __future__ import annotations
 
@@ -10,16 +10,21 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 
 class ExecutionError(Exception):
     """Base error for execution state machine and journal operations."""
+
+
+class LiveExecutionForbiddenError(ExecutionError):
+    """Raised if live bookmaker submission is ever requested in Phase B offline mode."""
 
 
 class IdempotencyConflictError(ExecutionError):
@@ -94,6 +99,80 @@ SUBMITTING_TO_UNCERTAIN: dict[ExecutionState, tuple[ExecutionState, str]] = {
     ExecutionState.STORNO_SUBMITTING: (ExecutionState.STORNO_UNCERTAIN, "STORNO"),
 }
 
+ALLOWED_TRANSITIONS: dict[ExecutionState, frozenset[ExecutionState]] = {
+    ExecutionState.PLANNED: frozenset({ExecutionState.LEG1_SUBMITTING, ExecutionState.ABORTED}),
+    ExecutionState.LEG1_SUBMITTING: frozenset(
+        {
+            ExecutionState.LEG1_CONFIRMED,
+            ExecutionState.LEG1_CAPPED,
+            ExecutionState.LEG1_REJECTED,
+            ExecutionState.LEG1_UNCERTAIN,
+        }
+    ),
+    ExecutionState.LEG1_CONFIRMED: frozenset(
+        {
+            ExecutionState.LEG2_RECALC,
+            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.LEG1_CAPPED: frozenset(
+        {
+            ExecutionState.LEG2_RECALC,
+            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.LEG1_REJECTED: frozenset({ExecutionState.ABORTED}),
+    ExecutionState.LEG1_UNCERTAIN: frozenset(
+        {
+            ExecutionState.LEG1_CONFIRMED,
+            ExecutionState.LEG1_CAPPED,
+            ExecutionState.LEG1_REJECTED,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.LEG2_RECALC: frozenset(
+        {
+            ExecutionState.LEG2_SUBMITTING,
+            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.LEG2_SUBMITTING: frozenset(
+        {
+            ExecutionState.HEDGED,
+            ExecutionState.LEG2_UNCERTAIN,
+            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.LEG2_UNCERTAIN: frozenset(
+        {
+            ExecutionState.HEDGED,
+            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.LEG2_REJECTED_STORNO_NEEDED: frozenset(
+        {ExecutionState.STORNO_SUBMITTING, ExecutionState.MANUAL_INTERVENTION_REQUIRED}
+    ),
+    ExecutionState.STORNO_SUBMITTING: frozenset(
+        {
+            ExecutionState.STORNO_CONFIRMED,
+            ExecutionState.STORNO_UNCERTAIN,
+            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+        }
+    ),
+    ExecutionState.STORNO_UNCERTAIN: frozenset(
+        {ExecutionState.STORNO_CONFIRMED, ExecutionState.MANUAL_INTERVENTION_REQUIRED}
+    ),
+    ExecutionState.HEDGED: frozenset(),
+    ExecutionState.STORNO_CONFIRMED: frozenset(),
+    ExecutionState.ABORTED: frozenset(),
+    ExecutionState.MANUAL_INTERVENTION_REQUIRED: frozenset(),
+}
+
 
 def _normalize_for_json(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, str)):
@@ -101,11 +180,13 @@ def _normalize_for_json(value: Any) -> Any:
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"Non-finite float not allowed in canonical JSON: {value!r}")
-        return value
+        return 0.0 if value == 0.0 else value
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError(f"Non-finite Decimal not allowed in canonical JSON: {value!r}")
-        return format(value, "f")
+        return "0" if value == 0 else format(value, "f")
+    if isinstance(value, Fraction):
+        return {"__fraction__": [value.numerator, value.denominator]}
     if isinstance(value, Enum):
         return _normalize_for_json(value.value)
     if is_dataclass(value) and not isinstance(value, type):
@@ -260,12 +341,19 @@ _DDL: tuple[str, ...] = (
     ) STRICT""",
     "CREATE INDEX IF NOT EXISTS idx_journal_exec_seq ON journal_entries(execution_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_intents_exec_phase ON intents(execution_id, phase)",
+    "CREATE INDEX IF NOT EXISTS idx_executions_state ON executions(state)",
     """CREATE TRIGGER IF NOT EXISTS journal_entries_no_update
        BEFORE UPDATE ON journal_entries
        BEGIN SELECT RAISE(ABORT, 'journal_entries is append-only'); END""",
     """CREATE TRIGGER IF NOT EXISTS journal_entries_no_delete
        BEFORE DELETE ON journal_entries
        BEGIN SELECT RAISE(ABORT, 'journal_entries is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS intents_no_delete
+       BEFORE DELETE ON intents
+       BEGIN SELECT RAISE(ABORT, 'intents cannot be deleted'); END""",
+    """CREATE TRIGGER IF NOT EXISTS executions_no_delete
+       BEFORE DELETE ON executions
+       BEGIN SELECT RAISE(ABORT, 'executions cannot be deleted'); END""",
 )
 
 
@@ -289,6 +377,9 @@ class ExecutionJournal:
             if str(mode).lower() != "wal":
                 raise JournalIntegrityError(f"Expected SQLite WAL mode, got {mode!r}")
             self._conn.execute("PRAGMA synchronous = FULL")
+            sync_val = int(self._conn.execute("PRAGMA synchronous").fetchone()[0])
+            if sync_val < 2:
+                raise JournalIntegrityError(f"Expected SQLite synchronous >= FULL (2), got {sync_val!r}")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             for stmt in _DDL:
@@ -332,9 +423,15 @@ class ExecutionJournal:
 
     @staticmethod
     def _validate_recorded_at(recorded_at: float) -> float:
-        if isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float)) or not math.isfinite(float(recorded_at)):
+        if isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float)):
             raise ValueError(f"Invalid recorded_at timestamp: {recorded_at!r}")
-        return float(recorded_at)
+        try:
+            f = float(recorded_at)
+        except OverflowError as exc:
+            raise ValueError(f"Invalid recorded_at timestamp: {recorded_at!r}") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"Invalid recorded_at timestamp: {recorded_at!r}")
+        return 0.0 if f == 0.0 else f
 
     def _lookup_idempotency(
         self,
@@ -342,6 +439,9 @@ class ExecutionJournal:
         command_kind: str,
         execution_id: str,
         digest: str,
+        *,
+        expected_kinds: set[str] | frozenset[str] | None = None,
+        raw_payload: Any = None,
     ) -> JournalCommitResult | None:
         row = self._conn.execute(
             "SELECT seq, execution_id, command_kind, payload_sha256, to_state, result_json "
@@ -350,8 +450,19 @@ class ExecutionJournal:
         ).fetchone()
         if row is None:
             return None
-        if (
-            row["command_kind"] != command_kind
+        row_kind = row["command_kind"]
+        if expected_kinds is not None:
+            if row_kind not in expected_kinds or row["execution_id"] != execution_id:
+                raise IdempotencyConflictError(
+                    f"command_id {command_id!r} already committed for {row['execution_id']!r}/{row_kind!r}"
+                )
+            expected_digest = digest if row_kind == command_kind else payload_sha256(row_kind, execution_id, raw_payload)
+            if row["payload_sha256"] != expected_digest:
+                raise IdempotencyConflictError(
+                    f"command_id {command_id!r} already committed with a different payload/command"
+                )
+        elif (
+            row_kind != command_kind
             or row["execution_id"] != execution_id
             or row["payload_sha256"] != digest
         ):
@@ -481,6 +592,7 @@ class ExecutionJournal:
         execution_id: str,
         *,
         command_kind: str,
+        expected_kinds: set[str] | frozenset[str] | None = None,
         allowed_from: set[ExecutionState] | frozenset[ExecutionState],
         to_state: ExecutionState,
         event_type: str,
@@ -500,7 +612,14 @@ class ExecutionJournal:
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            replay = self._lookup_idempotency(command_id, command_kind, execution_id, digest)
+            replay = self._lookup_idempotency(
+                command_id,
+                command_kind,
+                execution_id,
+                digest,
+                expected_kinds=expected_kinds,
+                raw_payload=payload,
+            )
             if replay is not None:
                 self._conn.execute("ROLLBACK")
                 return replay
@@ -598,15 +717,8 @@ class ExecutionJournal:
                 self._conn.execute("ROLLBACK")
             raise
 
-    def get_execution(self, execution_id: str) -> ExecutionRecord:
-        """Load persisted execution record."""
-        row = self._conn.execute(
-            "SELECT execution_id, state, version, created_at, updated_at, snapshot_json, runtime_json "
-            "FROM executions WHERE execution_id = ?",
-            (execution_id,),
-        ).fetchone()
-        if row is None:
-            raise ExecutionNotFoundError(f"Execution {execution_id!r} not found")
+    @staticmethod
+    def _row_to_execution_record(row: sqlite3.Row) -> ExecutionRecord:
         return ExecutionRecord(
             execution_id=row["execution_id"],
             state=ExecutionState(row["state"]),
@@ -616,6 +728,40 @@ class ExecutionJournal:
             snapshot=json.loads(row["snapshot_json"]),
             runtime=json.loads(row["runtime_json"]),
         )
+
+    def get_execution(self, execution_id: str) -> ExecutionRecord:
+        """Load persisted execution record."""
+        row = self._conn.execute(
+            "SELECT execution_id, state, version, created_at, updated_at, snapshot_json, runtime_json "
+            "FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        if row is None:
+            raise ExecutionNotFoundError(f"Execution {execution_id!r} not found")
+        return self._row_to_execution_record(row)
+
+    def list_executions(
+        self,
+        *,
+        states: set[ExecutionState] | frozenset[ExecutionState] | None = None,
+    ) -> tuple[ExecutionRecord, ...]:
+        """List persisted execution records, optionally filtered by state set."""
+        if states is not None:
+            if not states:
+                return ()
+            vals = tuple(s.value for s in states)
+            placeholders = ",".join("?" for _ in vals)
+            rows = self._conn.execute(
+                "SELECT execution_id, state, version, created_at, updated_at, snapshot_json, runtime_json "
+                f"FROM executions WHERE state IN ({placeholders}) ORDER BY created_at ASC, execution_id ASC",
+                vals,
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT execution_id, state, version, created_at, updated_at, snapshot_json, runtime_json "
+                "FROM executions ORDER BY created_at ASC, execution_id ASC"
+            ).fetchall()
+        return tuple(self._row_to_execution_record(r) for r in rows)
 
     def list_entries(self, execution_id: str) -> tuple[JournalEntry, ...]:
         """Return ordered append-only journal entries for ``execution_id``."""
@@ -668,31 +814,125 @@ class ExecutionJournal:
         )
 
     def verify_execution_integrity(self, execution_id: str) -> None:
-        """Verify SQLite quick_check, monotonic seq chain, and state continuity."""
+        """Verify SQLite quick_check, FK integrity, payload hashes, version/state chain, intents, and dual proofs."""
         qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
         if qc != "ok":
             raise JournalIntegrityError(f"SQLite quick_check failed: {qc!r}")
+        fk_violations = self._conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_violations:
+            raise JournalIntegrityError(f"SQLite foreign_key_check failed: {len(fk_violations)} violation(s)")
+
         rec = self.get_execution(execution_id)
         entries = self.list_entries(execution_id)
         if not entries:
             raise JournalIntegrityError(f"Execution {execution_id!r} has no journal entries")
+        if rec.version != len(entries):
+            raise JournalIntegrityError(
+                f"Execution {execution_id!r} version {rec.version} != journal entry count {len(entries)}"
+            )
         if entries[0].from_state is not None:
             raise JournalIntegrityError("First journal entry must have from_state=None")
+        if entries[0].to_state != ExecutionState.PLANNED:
+            raise JournalIntegrityError(f"First journal entry must enter PLANNED, got {entries[0].to_state.value}")
+
         prev_seq = 0
         prev_state: ExecutionState | None = None
+        entry_seqs: set[int] = set()
         for idx, entry in enumerate(entries):
             if entry.seq <= prev_seq:
                 raise JournalIntegrityError(f"Non-monotonic journal seq {entry.seq} <= {prev_seq}")
-            if idx > 0 and entry.from_state != prev_state:
+            entry_seqs.add(entry.seq)
+            recomputed = payload_sha256(entry.command_kind, entry.execution_id, entry.payload)
+            if recomputed != entry.payload_sha256:
                 raise JournalIntegrityError(
-                    f"Broken state chain at seq={entry.seq}: {entry.from_state} != {prev_state}"
+                    f"Payload SHA-256 mismatch at seq={entry.seq}: stored {entry.payload_sha256} != {recomputed}"
                 )
+            if idx > 0:
+                if entry.from_state != prev_state:
+                    raise JournalIntegrityError(
+                        f"Broken state chain at seq={entry.seq}: {entry.from_state} != {prev_state}"
+                    )
+                assert entry.from_state is not None
+                if entry.command_kind in ("RECORD_CANCELLATION_PROOF", "RECORD_LEDGER_REFUND"):
+                    if entry.from_state != entry.to_state or entry.from_state not in {
+                        ExecutionState.STORNO_SUBMITTING,
+                        ExecutionState.STORNO_UNCERTAIN,
+                    }:
+                        raise JournalIntegrityError(
+                            f"Illegal proof self-loop at seq={entry.seq}: {entry.from_state.value}->{entry.to_state.value}"
+                        )
+                elif entry.command_kind == "RECOVERY":
+                    expected = SUBMITTING_TO_UNCERTAIN.get(entry.from_state)
+                    if expected is None or expected[0] != entry.to_state:
+                        raise JournalIntegrityError(
+                            f"Illegal recovery edge at seq={entry.seq}: {entry.from_state.value}->{entry.to_state.value}"
+                        )
+                else:
+                    if entry.to_state not in ALLOWED_TRANSITIONS[entry.from_state]:
+                        raise JournalIntegrityError(
+                            f"Illegal transition at seq={entry.seq}: {entry.from_state.value}->{entry.to_state.value}"
+                        )
             prev_seq = entry.seq
             prev_state = entry.to_state
+
         if prev_state != rec.state:
             raise JournalIntegrityError(
                 f"Execution state {rec.state} != last journal entry state {prev_state}"
             )
+
+        intents = self.list_intents(execution_id)
+        by_phase = {i.phase: i for i in intents}
+        for intent in intents:
+            if intent.created_seq not in entry_seqs:
+                raise JournalIntegrityError(
+                    f"Intent {intent.intent_id!r} created_seq={intent.created_seq} not in execution journal"
+                )
+            if intent.resolved_seq is not None:
+                if intent.resolved_seq not in entry_seqs or intent.resolved_seq <= intent.created_seq:
+                    raise JournalIntegrityError(
+                        f"Intent {intent.intent_id!r} invalid resolved_seq={intent.resolved_seq}"
+                    )
+
+        if rec.state in SUBMITTING_TO_UNCERTAIN:
+            expected_phase = SUBMITTING_TO_UNCERTAIN[rec.state][1]
+            active_intent = by_phase.get(expected_phase)
+            if active_intent is None or active_intent.status != "PENDING":
+                raise JournalIntegrityError(
+                    f"State {rec.state.value} requires PENDING {expected_phase} intent"
+                )
+            for phase, intent in by_phase.items():
+                if phase != expected_phase and intent.status == "PENDING":
+                    raise JournalIntegrityError(
+                        f"Unexpected PENDING {phase} intent while in {rec.state.value}"
+                    )
+        else:
+            for intent in intents:
+                if intent.status == "PENDING":
+                    raise JournalIntegrityError(
+                        f"Intent {intent.intent_id!r} still PENDING in non-submitting state {rec.state.value}"
+                    )
+
+        if rec.state in TERMINAL_STATES:
+            for intent in intents:
+                if intent.status in ("PENDING", "UNCERTAIN"):
+                    raise JournalIntegrityError(
+                        f"Intent {intent.intent_id!r} still {intent.status} in terminal state {rec.state.value}"
+                    )
+
+        if rec.state == ExecutionState.STORNO_CONFIRMED:
+            rt = rec.runtime
+            cp = rt.get("cancellation_proof")
+            lr = rt.get("ledger_refund_confirmation")
+            if not isinstance(cp, Mapping) or not isinstance(lr, Mapping):
+                raise JournalIntegrityError("STORNO_CONFIRMED missing dual cancellation + ledger refund proofs")
+            if cp.get("ticket_id") != rt.get("leg1_ticket_id") or lr.get("ticket_id") != rt.get("leg1_ticket_id"):
+                raise JournalIntegrityError("STORNO_CONFIRMED proof ticket_id mismatch")
+            if lr.get("refunded_cents") != rt.get("leg1_accepted_cents"):
+                raise JournalIntegrityError("STORNO_CONFIRMED refunded_cents != leg1_accepted_cents")
+            c_ref = str(cp.get("cancellation_ref", "")).strip()
+            l_id = str(lr.get("ledger_entry_id", "")).strip()
+            if not c_ref or not l_id or c_ref.casefold() == l_id.casefold():
+                raise JournalIntegrityError("STORNO_CONFIRMED proofs are missing or not independent")
 
 
 def recover_execution(
@@ -700,6 +940,7 @@ def recover_execution(
     execution_id: str,
     *,
     now_ts: float | None = None,
+    crash_hook: Callable[[str], None] | None = None,
 ) -> RecoveredExecution:
     """Reconstruct an execution from the SQLite WAL journal after crash/restart.
 
@@ -707,6 +948,11 @@ def recover_execution(
     (never auto-retried!) with an appended durable ``RECOVERY`` journal entry.
     Idempotent across repeated calls.
     """
+    if now_ts is not None:
+        ts_override = journal._validate_recorded_at(now_ts)
+    else:
+        ts_override = None
+
     journal.verify_execution_integrity(execution_id)
     rec = journal.get_execution(execution_id)
     previous_state = rec.state
@@ -714,7 +960,7 @@ def recover_execution(
 
     if rec.state in SUBMITTING_TO_UNCERTAIN:
         uncertain_state, phase = SUBMITTING_TO_UNCERTAIN[rec.state]
-        ts = rec.updated_at if now_ts is None else float(now_ts)
+        ts = rec.updated_at if ts_override is None else ts_override
         cmd_id = f"recover:{execution_id}:v{rec.version}:{rec.state.value}"
         payload = {
             "recovered_from": rec.state.value,
@@ -740,6 +986,7 @@ def recover_execution(
             runtime_updater=_upd_runtime,
             intent_status_update=(phase, "UNCERTAIN"),
             recorded_at=ts,
+            crash_hook=crash_hook,
         )
         recovered_from_inflight = True
         rec = journal.get_execution(execution_id)
@@ -753,4 +1000,17 @@ def recover_execution(
         record=rec,
         entries=journal.list_entries(execution_id),
         intents=journal.list_intents(execution_id),
+    )
+
+
+def recover_all_inflight(
+    journal: ExecutionJournal,
+    *,
+    now_ts: float | None = None,
+) -> tuple[RecoveredExecution, ...]:
+    """Recover every in-flight ``*_SUBMITTING`` execution in ``journal`` to ``*_UNCERTAIN``."""
+    inflight = journal.list_executions(states=frozenset(SUBMITTING_TO_UNCERTAIN.keys()))
+    return tuple(
+        recover_execution(journal, rec.execution_id, now_ts=now_ts)
+        for rec in inflight
     )

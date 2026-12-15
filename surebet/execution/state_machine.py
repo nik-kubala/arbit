@@ -1,15 +1,19 @@
 """Offline 2-leg execution state machine enforcing R16 safety invariants.
 
-Deterministic states, storno-first leg ordering, exact fixed-cent Leg 2
-recalculation, zero automatic retry on ``*_UNCERTAIN``, dual-proof storno
-confirmation (``CancellationProof`` + ``LedgerRefundConfirmation``), and
-crash-safe SQLite WAL recovery. Pure Python stdlib only, 100% offline.
+Deterministic 16-state lifecycle, storno-first leg ordering, exact fixed-cent
+Leg 2 recalculation, zero automatic retry on ``*_UNCERTAIN``, strict allowlisted
+dual-proof storno confirmation (``CancellationProof`` + independent
+``LedgerRefundConfirmation``), fail-closed kill-switch / offline-only Phase B
+guard, and crash-safe SQLite WAL recovery. Pure Python stdlib only, 100% offline.
 """
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 from .calculator import (
@@ -17,11 +21,13 @@ from .calculator import (
     caps_whole,
     fit_fixed,
     fit_suggested,
-    is_over_cap_fixed,
     parse_price,
+    parse_price_fraction,
+    whole_euros,
     worst_net_cents,
 )
 from .journal import (
+    ALLOWED_TRANSITIONS,
     BalanceDeltaInsufficientError,
     ExecutionError,
     ExecutionJournal,
@@ -30,15 +36,18 @@ from .journal import (
     IntentSpec,
     InvalidStateTransitionError,
     JournalCommitResult,
+    LiveExecutionForbiddenError,
     RecoveredExecution,
     StornoConfirmationError,
     TERMINAL_STATES,
     UNCERTAIN_STATES,
     UncertainOutcomeRetryForbiddenError,
+    recover_all_inflight,
     recover_execution,
 )
 from .policy import (
     AcceptedTicketRecord,
+    ActiveHoldRecord,
     EventIdentity,
     ExecutionPolicy,
     LegQuote,
@@ -46,79 +55,116 @@ from .policy import (
     PolicyEvaluation,
     evaluate_policy,
 )
-from .storno import OrderedLeg, canonical_bookmaker, evaluate_storno_window, select_leg_order
+from .storno import OrderedLeg, canonical_bookmaker, evaluate_storno_window, get_storno_rule, select_leg_order
 
-ALLOWED_TRANSITIONS: dict[ExecutionState, frozenset[ExecutionState]] = {
-    ExecutionState.PLANNED: frozenset({ExecutionState.LEG1_SUBMITTING, ExecutionState.ABORTED}),
-    ExecutionState.LEG1_SUBMITTING: frozenset(
-        {
-            ExecutionState.LEG1_CONFIRMED,
-            ExecutionState.LEG1_CAPPED,
-            ExecutionState.LEG1_REJECTED,
-            ExecutionState.LEG1_UNCERTAIN,
-        }
-    ),
-    ExecutionState.LEG1_CONFIRMED: frozenset({ExecutionState.LEG2_RECALC}),
-    ExecutionState.LEG1_CAPPED: frozenset({ExecutionState.LEG2_RECALC}),
-    ExecutionState.LEG1_REJECTED: frozenset({ExecutionState.ABORTED}),
-    ExecutionState.LEG1_UNCERTAIN: frozenset(
-        {
-            ExecutionState.LEG1_CONFIRMED,
-            ExecutionState.LEG1_CAPPED,
-            ExecutionState.LEG1_REJECTED,
-            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
-        }
-    ),
-    ExecutionState.LEG2_RECALC: frozenset(
-        {ExecutionState.LEG2_SUBMITTING, ExecutionState.LEG2_REJECTED_STORNO_NEEDED}
-    ),
-    ExecutionState.LEG2_SUBMITTING: frozenset(
-        {
-            ExecutionState.HEDGED,
-            ExecutionState.LEG2_UNCERTAIN,
-            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
-            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
-        }
-    ),
-    ExecutionState.LEG2_UNCERTAIN: frozenset(
-        {
-            ExecutionState.HEDGED,
-            ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
-            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
-        }
-    ),
-    ExecutionState.LEG2_REJECTED_STORNO_NEEDED: frozenset(
-        {ExecutionState.STORNO_SUBMITTING, ExecutionState.MANUAL_INTERVENTION_REQUIRED}
-    ),
-    ExecutionState.STORNO_SUBMITTING: frozenset(
-        {
-            ExecutionState.STORNO_CONFIRMED,
-            ExecutionState.STORNO_UNCERTAIN,
-            ExecutionState.MANUAL_INTERVENTION_REQUIRED,
-        }
-    ),
-    ExecutionState.STORNO_UNCERTAIN: frozenset(
-        {ExecutionState.STORNO_CONFIRMED, ExecutionState.MANUAL_INTERVENTION_REQUIRED}
-    ),
-    ExecutionState.HEDGED: frozenset(),
-    ExecutionState.STORNO_CONFIRMED: frozenset(),
-    ExecutionState.ABORTED: frozenset(),
-    ExecutionState.MANUAL_INTERVENTION_REQUIRED: frozenset(),
-}
+OFFLINE_ONLY_PHASE_B: bool = True
+PHASE_B_LIVE_EXECUTION_ENV: str = "PHASE_B_LIVE_EXECUTION"
+_OFFLINE_ENV_FALSE_VALUES: frozenset[str] = frozenset({"", "0", "false", "off", "no"})
 
-_DISALLOWED_PROOF_EVIDENCE = frozenset({"balance_delta", "operator_attestation", "helper_observation"})
+ALLOWED_CANCELLATION_EVIDENCE_TYPES: frozenset[str] = frozenset(
+    {
+        "provider_cancellation_receipt",
+        "provider_ticket_cancelled",
+        "provider_storno_receipt",
+        "provider_api_cancellation",
+        "operator_verified_cancellation_receipt",
+    }
+)
+
+ALLOWED_LEDGER_REFUND_SOURCES: frozenset[str] = frozenset(
+    {
+        "ledger_payment",
+        "ledger_credit",
+        "ledger_refund",
+        "account_statement_credit",
+        "bank_or_wallet_ledger_entry",
+    }
+)
+
+ALLOWED_PROVIDER_OUTCOME_EVIDENCE_TYPES: frozenset[str] = frozenset(
+    {
+        "provider_ticket_query",
+        "provider_order_status",
+        "provider_receipt",
+        "provider_rejection_receipt",
+        "account_history_ticket",
+    }
+)
+
+_BALANCE_DELTA_LABELS: frozenset[str] = frozenset(
+    {
+        "balance_delta",
+        "balance_change",
+        "balance_diff",
+        "wallet_delta",
+        "account_balance_delta",
+        "account_delta",
+    }
+)
+
+
+def is_live_execution_requested(env: Mapping[str, str] | None = None) -> bool:
+    """Return True if ``PHASE_B_LIVE_EXECUTION`` is set to any non-zero/non-false value (fail-closed)."""
+    source = os.environ if env is None else env
+    raw = source.get(PHASE_B_LIVE_EXECUTION_ENV)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() not in _OFFLINE_ENV_FALSE_VALUES
+
+
+def assert_offline_only(env: Mapping[str, str] | None = None) -> None:
+    """Fail-closed Phase B guard forbidding any live bookmaker execution attempt."""
+    if not OFFLINE_ONLY_PHASE_B or is_live_execution_requested(env):
+        raise LiveExecutionForbiddenError(
+            f"Live execution is strictly forbidden in Phase B ({PHASE_B_LIVE_EXECUTION_ENV} must remain 0/unset)"
+        )
+
+
+def _is_balance_delta_label(label: str) -> bool:
+    norm = label.strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in _BALANCE_DELTA_LABELS:
+        return True
+    return "balance" in norm and any(tok in norm for tok in ("delta", "diff", "change"))
 
 
 def _is_finite_num(value: Any) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, Fraction):
+        return True
+    if isinstance(value, (int, float)):
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    return False
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _format_exact_price(value: Any) -> str:
+    d = parse_price(value)
+    if d is not None:
+        return format(d, "f")
+    f = parse_price_fraction(value)
+    if f is not None:
+        return f"{f.numerator}/{f.denominator}"
+    return str(value)
+
+
+def _parse_stored_price(value: Any) -> Fraction | None:
+    if isinstance(value, str) and "/" in value:
+        parts = value.split("/", 1)
+        try:
+            f = Fraction(int(parts[0]), int(parts[1]))
+        except (ValueError, ZeroDivisionError):
+            return None
+        return f if f > 1 else None
+    return parse_price_fraction(value)
 
 
 @dataclass(frozen=True)
@@ -141,17 +187,20 @@ class CancellationProof:
             raise StornoConfirmationError("CancellationProof.cancellation_ref must be non-empty")
         if not isinstance(self.evidence_type, str) or not self.evidence_type.strip():
             raise StornoConfirmationError("CancellationProof.evidence_type must be non-empty")
-        if self.evidence_type.strip().lower() == "balance_delta":
+        et = self.evidence_type.strip().lower()
+        if _is_balance_delta_label(et):
             raise BalanceDeltaInsufficientError("Balance delta cannot serve as CancellationProof")
-        if self.evidence_type.strip().lower() in _DISALLOWED_PROOF_EVIDENCE:
-            raise StornoConfirmationError(f"Weak evidence_type {self.evidence_type!r} cannot prove cancellation")
+        if et not in ALLOWED_CANCELLATION_EVIDENCE_TYPES:
+            raise StornoConfirmationError(
+                f"evidence_type {self.evidence_type!r} is not in ALLOWED_CANCELLATION_EVIDENCE_TYPES"
+            )
         if not _is_finite_num(self.cancelled_at):
             raise StornoConfirmationError("CancellationProof.cancelled_at must be a finite timestamp")
 
 
 @dataclass(frozen=True)
 class LedgerRefundConfirmation:
-    """Explicit accounting ledger entry confirming refunded cents == leg1_accepted_cents."""
+    """Independent accounting ledger credit confirming refunded cents == leg1_accepted_cents."""
 
     ticket_id: str
     bookmaker: str
@@ -175,10 +224,13 @@ class LedgerRefundConfirmation:
             raise StornoConfirmationError("LedgerRefundConfirmation.currency must be 'EUR'")
         if not isinstance(self.source, str) or not self.source.strip():
             raise StornoConfirmationError("LedgerRefundConfirmation.source must be non-empty")
-        if self.source.strip().lower() == "balance_delta":
+        src = self.source.strip().lower()
+        if _is_balance_delta_label(src):
             raise BalanceDeltaInsufficientError("Balance delta cannot serve as LedgerRefundConfirmation")
-        if self.source.strip().lower() in _DISALLOWED_PROOF_EVIDENCE:
-            raise StornoConfirmationError(f"Weak source {self.source!r} cannot confirm ledger refund")
+        if src not in ALLOWED_LEDGER_REFUND_SOURCES:
+            raise StornoConfirmationError(
+                f"source {self.source!r} is not in ALLOWED_LEDGER_REFUND_SOURCES"
+            )
         if not _is_finite_num(self.confirmed_at):
             raise StornoConfirmationError("LedgerRefundConfirmation.confirmed_at must be a finite timestamp")
 
@@ -211,11 +263,15 @@ class ProviderOutcomeProof:
             raise ExecutionError("ProviderOutcomeProof.proof_ref must be non-empty")
         if not _is_finite_num(self.observed_at):
             raise ExecutionError("ProviderOutcomeProof.observed_at must be finite")
+        if not isinstance(self.evidence_type, str) or not self.evidence_type.strip():
+            raise ExecutionError("ProviderOutcomeProof.evidence_type must be non-empty")
         et = self.evidence_type.strip().lower()
-        if et == "balance_delta":
+        if _is_balance_delta_label(et):
             raise BalanceDeltaInsufficientError("Balance delta alone cannot reconcile uncertain submit outcome")
-        if et in _DISALLOWED_PROOF_EVIDENCE:
-            raise ExecutionError(f"Weak evidence_type {self.evidence_type!r} cannot reconcile uncertain state")
+        if et not in ALLOWED_PROVIDER_OUTCOME_EVIDENCE_TYPES:
+            raise ExecutionError(
+                f"evidence_type {self.evidence_type!r} is not in ALLOWED_PROVIDER_OUTCOME_EVIDENCE_TYPES"
+            )
 
 
 @dataclass(frozen=True)
@@ -235,9 +291,11 @@ def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
         return leg
     if not isinstance(leg, Mapping):
         raise TypeError(f"Expected LegQuote or Mapping, got {type(leg).__name__}")
+    raw_price = leg["price"]
+    parsed_frac = _parse_stored_price(raw_price) if isinstance(raw_price, str) and "/" in raw_price else None
     return LegQuote(
         bookmaker=str(leg["bookmaker"]),
-        price=leg["price"],
+        price=parsed_frac if parsed_frac is not None else raw_price,
         outcome=str(leg.get("outcome", "")),
         fixture=str(leg.get("fixture", "")),
         market_id=str(leg.get("market_id", "")),
@@ -256,7 +314,7 @@ def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
 
 def _leg_to_dict(leg: LegQuote) -> dict[str, Any]:
     d = asdict(leg)
-    d["price"] = str(parse_price(leg.price) if parse_price(leg.price) is not None else leg.price)
+    d["price"] = _format_exact_price(leg.price)
     if leg.semantics is not None:
         d["semantics"] = dict(leg.semantics)
     return d
@@ -305,14 +363,18 @@ def _select_initial_anchor_euros(price1: Any, price2: Any, cap: CapSpec, explici
         if not _is_strict_int(explicit_anchor) or explicit_anchor < 0:
             raise ValueError("anchor_euros must be a non-negative integer")
         return explicit_anchor
-    max_anchor = 15
     if cap.leg_cap_euros is not None:
-        max_anchor = min(max_anchor, cap.leg_cap_euros)
+        max_anchor = cap.leg_cap_euros
+    elif cap.total_cap_euros is not None:
+        max_anchor = max(0, cap.total_cap_euros - 1)
+    else:
+        max_anchor = 15
     if cap.total_cap_euros is not None:
         max_anchor = min(max_anchor, max(0, cap.total_cap_euros - 1))
     if max_anchor < 1:
         return 0
-    for cand in range(max_anchor, 0, -1):
+    low = max(1, max_anchor - 500)
+    for cand in range(max_anchor, low - 1, -1):
         s1, s2 = fit_suggested(0, cand, (price1, price2), cap)
         w = worst_net_cents(s1, price1, s2, price2)
         if w is not None and w > 0:
@@ -321,18 +383,125 @@ def _select_initial_anchor_euros(price1: Any, price2: Any, cap: CapSpec, explici
 
 
 def _cap_for_leg2(policy: ExecutionPolicy, daily_turnover_remaining_cents: int | None) -> CapSpec:
-    base = caps_whole(policy)
-    if daily_turnover_remaining_cents is None:
-        return base
-    if not _is_strict_int(daily_turnover_remaining_cents) or daily_turnover_remaining_cents < 0:
-        raise ValueError("daily_turnover_remaining_cents must be a non-negative integer")
-    rem_euros = daily_turnover_remaining_cents // 100
-    new_leg_cap = rem_euros if base.leg_cap_euros is None else min(base.leg_cap_euros, rem_euros)
-    return CapSpec(
-        leg_cap_euros=new_leg_cap,
-        total_cap_cents=base.total_cap_cents,
-        total_cap_euros=base.total_cap_euros,
+    """Build CapSpec for sizing unplaced Leg 2 (preserving exact accepted Leg 1 cents).
+
+    Keeps ``per_arb_cap_cents`` separate from ``daily_turnover_cap_cents`` so cross-midnight
+    hedges and daily remaining budgets never falsely reject an already-accepted Leg 1.
+    """
+    leg2_cap_candidates: list[int] = []
+    if policy.per_leg_cap_cents is not None and policy.per_leg_cap_cents > 0:
+        leg2_cap_candidates.append(policy.per_leg_cap_cents)
+    if daily_turnover_remaining_cents is not None:
+        if not _is_strict_int(daily_turnover_remaining_cents) or daily_turnover_remaining_cents < 0:
+            raise ValueError("daily_turnover_remaining_cents must be a non-negative integer")
+        leg2_cap_candidates.append(daily_turnover_remaining_cents)
+
+    leg_cap_euros = whole_euros(min(leg2_cap_candidates)) if leg2_cap_candidates else None
+    total_cap_cents = (
+        policy.per_arb_cap_cents
+        if (policy.per_arb_cap_cents is not None and policy.per_arb_cap_cents > 0)
+        else None
     )
+    total_cap_euros = whole_euros(total_cap_cents) if total_cap_cents is not None else None
+    return CapSpec(
+        leg_cap_euros=leg_cap_euros,
+        total_cap_cents=total_cap_cents,
+        total_cap_euros=total_cap_euros,
+    )
+
+
+def _is_leg2_over_cap(
+    leg1_cents: int,
+    leg2_cents: int,
+    policy: ExecutionPolicy,
+    daily_turnover_remaining_cents: int | None = None,
+) -> bool:
+    """Check Leg 2 + total arb cap without retroactively failing already-accepted Leg 1 cents."""
+    if policy.per_leg_cap_cents is not None and policy.per_leg_cap_cents > 0:
+        if leg2_cents > policy.per_leg_cap_cents:
+            return True
+    if policy.per_arb_cap_cents is not None and policy.per_arb_cap_cents > 0:
+        if leg1_cents + leg2_cents > policy.per_arb_cap_cents:
+            return True
+    if daily_turnover_remaining_cents is not None:
+        if leg2_cents > daily_turnover_remaining_cents:
+            return True
+    return False
+
+
+_LEG1_INFLIGHT_HOLD_STATES: frozenset[ExecutionState] = frozenset(
+    {
+        ExecutionState.LEG1_SUBMITTING,
+        ExecutionState.LEG1_UNCERTAIN,
+    }
+)
+
+_LEG2_INFLIGHT_HOLD_STATES: frozenset[ExecutionState] = frozenset(
+    {
+        ExecutionState.LEG1_CONFIRMED,
+        ExecutionState.LEG1_CAPPED,
+        ExecutionState.LEG2_RECALC,
+        ExecutionState.LEG2_SUBMITTING,
+        ExecutionState.LEG2_UNCERTAIN,
+    }
+)
+
+
+def active_holds_from_journal(
+    journal: ExecutionJournal,
+    *,
+    exclude_execution_id: str = "",
+) -> tuple[ActiveHoldRecord, ...]:
+    """Build prospective ``ActiveHoldRecord`` entries for other open executions in ``journal`` (BUG-16)."""
+    open_states = _LEG1_INFLIGHT_HOLD_STATES | _LEG2_INFLIGHT_HOLD_STATES
+    holds: list[ActiveHoldRecord] = []
+    for rec in journal.list_executions(states=open_states):
+        if exclude_execution_id and rec.execution_id == exclude_execution_id:
+            continue
+        rt = rec.runtime
+        ordered_legs = rec.snapshot.get("ordered_legs") or ()
+        l1_cur = str(ordered_legs[0].get("currency", "EUR")) if len(ordered_legs) >= 1 else "EUR"
+        l2_cur = str(ordered_legs[1].get("currency", "EUR")) if len(ordered_legs) >= 2 else "EUR"
+        if rec.state in _LEG1_INFLIGHT_HOLD_STATES:
+            s1 = int(rt.get("planned_leg1_cents") or 0)
+            s2 = int(rt.get("planned_leg2_cents") or 0)
+            if s1 > 0:
+                holds.append(
+                    ActiveHoldRecord(
+                        op_id=rec.execution_id,
+                        stake_cents=s1,
+                        currency=l1_cur,
+                        bookmaker=str(rt.get("leg1_bookmaker") or ""),
+                        ticket_count=1,
+                        kind="reserved",
+                    )
+                )
+            if s2 > 0:
+                holds.append(
+                    ActiveHoldRecord(
+                        op_id=rec.execution_id,
+                        stake_cents=s2,
+                        currency=l2_cur,
+                        bookmaker=str(rt.get("leg2_bookmaker") or ""),
+                        ticket_count=1,
+                        kind="reserved",
+                    )
+                )
+        elif rec.state in _LEG2_INFLIGHT_HOLD_STATES:
+            raw_s2 = rt.get("leg2_recalc_cents")
+            s2 = int(raw_s2) if raw_s2 is not None else int(rt.get("planned_leg2_cents") or 0)
+            if s2 > 0:
+                holds.append(
+                    ActiveHoldRecord(
+                        op_id=rec.execution_id,
+                        stake_cents=s2,
+                        currency=l2_cur,
+                        bookmaker=str(rt.get("leg2_bookmaker") or ""),
+                        ticket_count=1,
+                        kind="reserved",
+                    )
+                )
+    return tuple(holds)
 
 
 class ExecutionStateMachine:
@@ -397,7 +566,7 @@ class ExecutionStateMachine:
         anchor_euros: int | None = None,
         event: EventIdentity | Mapping[str, Any] | None = None,
         detected_at: float | None = None,
-        roi_pct: float | None = None,
+        roi_pct: float | int | Decimal | Fraction | None = None,
         settlement_completed: str | None = "verified",
         settlement_status: str | None = None,
         identity_verified: bool = True,
@@ -411,11 +580,13 @@ class ExecutionStateMachine:
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         if detected_at is not None and not _is_finite_num(detected_at):
             raise ValueError(f"Invalid detected_at: {detected_at!r}")
+        if roi_pct is not None and not _is_finite_num(roi_pct):
+            raise ValueError(f"Invalid roi_pct: {roi_pct!r}")
 
         pol = _coerce_policy(policy)
         coerced_legs = [_coerce_leg_quote(l) for l in legs]
         for idx, lg in enumerate(coerced_legs):
-            if parse_price(lg.price) is None:
+            if parse_price_fraction(lg.price) is None:
                 raise ValueError(f"Invalid price on leg[{idx}]: {lg.price!r}")
 
         ordered: tuple[OrderedLeg, ...] = select_leg_order(coerced_legs)
@@ -430,6 +601,10 @@ class ExecutionStateMachine:
         leg1_dict = _leg_to_dict(leg1_q)
         leg2_dict = _leg_to_dict(leg2_q)
         ev_dict = _event_to_dict(event)
+
+        roi_stored = None
+        if roi_pct is not None:
+            roi_stored = float(roi_pct) if isinstance(roi_pct, (int, float)) else str(roi_pct)
 
         snapshot = {
             "execution_id": execution_id,
@@ -450,7 +625,7 @@ class ExecutionStateMachine:
             ],
             "event": ev_dict,
             "detected_at": float(detected_at) if detected_at is not None else None,
-            "roi_pct": float(roi_pct) if roi_pct is not None else None,
+            "roi_pct": roi_stored,
             "settlement_completed": settlement_completed,
             "settlement_status": settlement_status,
             "identity_verified": bool(identity_verified),
@@ -506,7 +681,7 @@ class ExecutionStateMachine:
             snapshot=snapshot,
             runtime=runtime,
             payload=payload,
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         return cls(journal, execution_id)
@@ -518,10 +693,22 @@ class ExecutionStateMachine:
         execution_id: str,
         *,
         now_ts: float | None = None,
+        crash_hook: Callable[[str], None] | None = None,
     ) -> tuple[ExecutionStateMachine, RecoveredExecution]:
         """Recover execution state from SQLite journal (converting in-flight submits to *_UNCERTAIN)."""
-        rec = recover_execution(journal, execution_id, now_ts=now_ts)
+        rec = recover_execution(journal, execution_id, now_ts=now_ts, crash_hook=crash_hook)
         return cls(journal, execution_id), rec
+
+    @classmethod
+    def recover_all(
+        cls,
+        journal: ExecutionJournal,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[tuple[ExecutionStateMachine, RecoveredExecution], ...]:
+        """Recover every in-flight execution in ``journal`` to ``*_UNCERTAIN``."""
+        recs = recover_all_inflight(journal, now_ts=now_ts)
+        return tuple((cls(journal, rec.execution_id), rec) for rec in recs)
 
     def _assert_not_uncertain_for_submit(self) -> None:
         if self.state in UNCERTAIN_STATES:
@@ -530,17 +717,26 @@ class ExecutionStateMachine:
                 "automatic retry/resubmit is forbidden — use reconcile_* or manual intervention"
             )
 
+    def _assert_state_in(self, allowed: set[ExecutionState] | frozenset[ExecutionState], op_name: str) -> None:
+        if self.state not in allowed:
+            raise InvalidStateTransitionError(
+                f"Cannot {op_name} from state {self.state.value}"
+            )
+
     def evaluate_pre_submit(
         self,
         now_ts: float,
         *,
         accepted_tickets: Sequence[AcceptedTicketRecord] = (),
+        active_holds: Sequence[ActiveHoldRecord] | None = None,
         open_exposures: Sequence[OpenExposure] = (),
         detected_at: float | None = None,
-        roi_pct: float | None = None,
+        roi_pct: float | int | Decimal | Fraction | None = None,
         review_approved: bool = False,
+        kill_switch_active: bool = False,
     ) -> tuple[PolicyEvaluation, int | None]:
-        """Evaluate R16 policy, freshness, settlement, and worst_net > 0 before Leg 1 submit."""
+        """Evaluate R16 policy, holds, pair risk, freshness, settlement, and worst_net > 0 before Leg 1 submit."""
+        self.refresh()
         snap = self.snapshot
         rt = self.runtime
         pol = self.policy
@@ -549,6 +745,17 @@ class ExecutionStateMachine:
         s2 = int(rt["planned_leg2_cents"])
         eff_detected = snap["detected_at"] if detected_at is None else detected_at
         eff_roi = snap["roi_pct"] if roi_pct is None else roi_pct
+        if isinstance(eff_roi, str):
+            if "/" in eff_roi:
+                num_s, den_s = eff_roi.split("/", 1)
+                eff_roi = Fraction(int(num_s), int(den_s))
+            else:
+                eff_roi = Decimal(eff_roi)
+        eff_holds = (
+            active_holds_from_journal(self.journal, exclude_execution_id=self.execution_id)
+            if active_holds is None
+            else active_holds
+        )
         eval_res = evaluate_policy(
             pol,
             (l1, l2),
@@ -558,6 +765,7 @@ class ExecutionStateMachine:
             current_op_id=self.execution_id,
             event=snap["event"],
             accepted_tickets=accepted_tickets,
+            active_holds=eff_holds,
             open_exposures=open_exposures,
             detected_at=eff_detected,
             roi_pct=eff_roi,
@@ -566,6 +774,7 @@ class ExecutionStateMachine:
             identity_verified=bool(snap["identity_verified"]),
             is_live=bool(snap["is_live"]),
             review_approved=review_approved,
+            kill_switch_active=kill_switch_active,
         )
         w = worst_net_cents(s1, l1.price, s2, l2.price)
         return eval_res, w
@@ -580,11 +789,16 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Transition PLANNED or LEG1_REJECTED cleanly to terminal ABORTED."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "abort", "reason": reason, "details": dict(details or {})}
         replay = self.journal.replay_if_committed(command_id, {"ABORT"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.PLANNED, ExecutionState.LEG1_REJECTED}, "abort")
 
         def _upd(rt: dict[str, Any]) -> dict[str, Any]:
             rt["terminal_reason"] = reason
@@ -600,7 +814,7 @@ class ExecutionStateMachine:
             payload=payload,
             runtime_updater=_upd,
             result_builder=lambda st, rt: {"state": st.value, "reason": reason},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -612,13 +826,25 @@ class ExecutionStateMachine:
         now_ts: float,
         *,
         accepted_tickets: Sequence[AcceptedTicketRecord] = (),
+        active_holds: Sequence[ActiveHoldRecord] | None = None,
         open_exposures: Sequence[OpenExposure] = (),
         detected_at: float | None = None,
-        roi_pct: float | None = None,
+        roi_pct: float | int | Decimal | Fraction | None = None,
         review_approved: bool = False,
+        kill_switch_active: bool = False,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Gate pre-submit invariants and persist durable LEG1 intent BEFORE external submit."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        if detected_at is not None and not _is_finite_num(detected_at):
+            raise ValueError(f"Invalid detected_at: {detected_at!r}")
+        if roi_pct is not None and not _is_finite_num(roi_pct):
+            raise ValueError(f"Invalid roi_pct: {roi_pct!r}")
+        if type(kill_switch_active) is not bool:
+            raise TypeError("kill_switch_active must be a bool")
+
+        self.refresh()
         rt = self.runtime
         req_payload = {
             "action": "begin_leg1_submit",
@@ -626,13 +852,15 @@ class ExecutionStateMachine:
             "leg1_bookmaker": rt["leg1_bookmaker"],
             "planned_leg1_cents": int(rt["planned_leg1_cents"]),
             "planned_leg2_cents": int(rt["planned_leg2_cents"]),
-            "detected_at": detected_at,
-            "roi_pct": roi_pct,
+            "detected_at": float(detected_at) if detected_at is not None else None,
+            "roi_pct": (float(roi_pct) if isinstance(roi_pct, (int, float)) else str(roi_pct)) if roi_pct is not None else None,
             "review_approved": bool(review_approved),
+            "kill_switch_active": kill_switch_active,
         }
+        expected_kinds = {"LEG1_PRE_SUBMIT_INTENT", "PRE_SUBMIT_ABORT"}
         replay = self.journal.replay_if_committed(
             command_id,
-            {"LEG1_PRE_SUBMIT_INTENT", "PRE_SUBMIT_ABORT"},
+            expected_kinds,
             self.execution_id,
             req_payload,
         )
@@ -641,23 +869,23 @@ class ExecutionStateMachine:
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
         self._assert_not_uncertain_for_submit()
-        if self.state != ExecutionState.PLANNED:
-            raise InvalidStateTransitionError(
-                f"Cannot begin_leg1_submit from state {self.state.value}"
-            )
+        self._assert_state_in({ExecutionState.PLANNED}, "begin_leg1_submit")
 
         eval_res, w = self.evaluate_pre_submit(
-            now_ts,
+            float(now_ts),
             accepted_tickets=accepted_tickets,
+            active_holds=active_holds,
             open_exposures=open_exposures,
             detected_at=detected_at,
             roi_pct=roi_pct,
             review_approved=review_approved,
+            kill_switch_active=kill_switch_active,
         )
         if not eval_res.allowed or w is None or w <= 0:
             reasons = list(eval_res.block_codes)
             if w is None or w <= 0:
                 reasons.append("non_positive_worst_net")
+            reasons = list(dict.fromkeys(reasons))
 
             def _upd_abort(r: dict[str, Any]) -> dict[str, Any]:
                 r["terminal_reason"] = ",".join(reasons)
@@ -668,17 +896,18 @@ class ExecutionStateMachine:
                 command_id,
                 self.execution_id,
                 command_kind="PRE_SUBMIT_ABORT",
+                expected_kinds=expected_kinds,
                 allowed_from={ExecutionState.PLANNED},
                 to_state=ExecutionState.ABORTED,
                 event_type="PRE_SUBMIT_REJECTED",
                 payload=req_payload,
                 runtime_updater=_upd_abort,
                 result_builder=lambda st, r: {"state": st.value, "blocks": reasons, "worst_net_cents": w},
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
-            return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+            return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, False, res.result)
 
         l1 = self.leg1
         intent = IntentSpec(
@@ -686,7 +915,7 @@ class ExecutionStateMachine:
             phase="LEG1",
             bookmaker=rt["leg1_bookmaker"],
             stake_cents=int(rt["planned_leg1_cents"]),
-            price=str(parse_price(l1.price)),
+            price=_format_exact_price(l1.price),
         )
 
         def _upd_sub(r: dict[str, Any]) -> dict[str, Any]:
@@ -697,6 +926,7 @@ class ExecutionStateMachine:
             command_id,
             self.execution_id,
             command_kind="LEG1_PRE_SUBMIT_INTENT",
+            expected_kinds=expected_kinds,
             allowed_from={ExecutionState.PLANNED},
             to_state=ExecutionState.LEG1_SUBMITTING,
             event_type="LEG1_INTENT_RECORDED",
@@ -709,24 +939,27 @@ class ExecutionStateMachine:
                 "stake_cents": intent.stake_cents,
                 "bookmaker": intent.bookmaker,
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
-        return TransitionOutcome(self.execution_id, res.state, res.seq, False, True, res.result)
+        return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, not res.replayed, res.result)
 
     def retry_leg1(self, *args: Any, **kwargs: Any) -> TransitionOutcome:
         """Explicitly forbidden retry entrypoint on LEG1_UNCERTAIN."""
+        self.refresh()
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
     def retry_leg2(self, *args: Any, **kwargs: Any) -> TransitionOutcome:
         """Explicitly forbidden retry entrypoint on LEG2_UNCERTAIN."""
+        self.refresh()
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
     def retry_storno(self, *args: Any, **kwargs: Any) -> TransitionOutcome:
         """Explicitly forbidden retry entrypoint on STORNO_UNCERTAIN."""
+        self.refresh()
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
@@ -742,27 +975,33 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record full Leg 1 acceptance: LEG1_SUBMITTING -> LEG1_CONFIRMED."""
-        d_odds = parse_price(accepted_odds)
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        f_odds = parse_price_fraction(accepted_odds)
         if not isinstance(ticket_id, str) or not ticket_id.strip():
             raise ValueError("ticket_id must be non-empty")
         if not _is_strict_int(accepted_cents) or accepted_cents <= 0:
             raise ValueError("accepted_cents must be a positive integer")
-        if d_odds is None:
+        if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
         if not _is_finite_num(accepted_at):
             raise ValueError("accepted_at must be finite")
 
+        odds_str = _format_exact_price(accepted_odds)
         payload = {
             "action": "confirm_leg1",
             "ticket_id": ticket_id.strip(),
             "accepted_cents": accepted_cents,
-            "accepted_odds": str(d_odds),
+            "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG1_CONFIRM"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG1_SUBMITTING}, "confirm_leg1")
 
         planned = int(self.runtime["planned_leg1_cents"])
         if accepted_cents < planned:
@@ -776,7 +1015,7 @@ class ExecutionStateMachine:
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["leg1_ticket_id"] = ticket_id.strip()
             r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = str(d_odds)
+            r["leg1_accepted_odds"] = odds_str
             r["leg1_accepted_at"] = float(accepted_at)
             return r
 
@@ -796,7 +1035,7 @@ class ExecutionStateMachine:
                 "accepted_cents": r["leg1_accepted_cents"],
                 "accepted_odds": r["leg1_accepted_odds"],
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -814,27 +1053,33 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record partial/capped Leg 1 acceptance, preserving exact reduced cents."""
-        d_odds = parse_price(accepted_odds)
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        f_odds = parse_price_fraction(accepted_odds)
         if not isinstance(ticket_id, str) or not ticket_id.strip():
             raise ValueError("ticket_id must be non-empty")
         if not _is_strict_int(accepted_cents) or accepted_cents <= 0:
             raise ValueError("accepted_cents must be a positive integer")
-        if d_odds is None:
+        if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
         if not _is_finite_num(accepted_at):
             raise ValueError("accepted_at must be finite")
 
+        odds_str = _format_exact_price(accepted_odds)
         payload = {
             "action": "cap_leg1",
             "ticket_id": ticket_id.strip(),
             "accepted_cents": accepted_cents,
-            "accepted_odds": str(d_odds),
+            "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG1_CAP"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG1_SUBMITTING}, "cap_leg1")
 
         planned = int(self.runtime["planned_leg1_cents"])
         if accepted_cents >= planned:
@@ -846,7 +1091,7 @@ class ExecutionStateMachine:
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["leg1_ticket_id"] = ticket_id.strip()
             r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = str(d_odds)
+            r["leg1_accepted_odds"] = odds_str
             r["leg1_accepted_at"] = float(accepted_at)
             return r
 
@@ -866,7 +1111,7 @@ class ExecutionStateMachine:
                 "accepted_cents": r["leg1_accepted_cents"],
                 "accepted_odds": r["leg1_accepted_odds"],
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -882,11 +1127,29 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record clean Leg 1 rejection: LEG1_SUBMITTING -> LEG1_REJECTED (optionally -> ABORTED)."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "reject_leg1", "reason": reason, "auto_abort": bool(auto_abort)}
         replay = self.journal.replay_if_committed(command_id, {"LEG1_REJECT"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
+            if auto_abort:
+                if self.state == ExecutionState.LEG1_REJECTED:
+                    return self.abort(f"{command_id}:abort", float(now_ts), reason=reason, crash_hook=crash_hook)
+                abort_replay = self.journal.replay_if_committed(
+                    f"{command_id}:abort",
+                    {"ABORT"},
+                    self.execution_id,
+                    {"action": "abort", "reason": reason, "details": {}},
+                )
+                if abort_replay is not None:
+                    return TransitionOutcome(
+                        self.execution_id, abort_replay.state, abort_replay.seq, True, False, abort_replay.result
+                    )
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG1_SUBMITTING}, "reject_leg1")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["leg1_reject_reason"] = reason
@@ -903,12 +1166,12 @@ class ExecutionStateMachine:
             runtime_updater=_upd,
             intent_status_update=("LEG1", "REJECTED"),
             result_builder=lambda st, r: {"state": st.value, "reason": reason},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=None if auto_abort else crash_hook,
         )
         self.refresh()
         if auto_abort:
-            return self.abort(f"{command_id}:abort", now_ts, reason=reason, crash_hook=crash_hook)
+            return self.abort(f"{command_id}:abort", float(now_ts), reason=reason, crash_hook=crash_hook)
         return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
     def mark_leg1_uncertain(
@@ -920,11 +1183,16 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record uncertain Leg 1 outcome: LEG1_SUBMITTING -> LEG1_UNCERTAIN."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "mark_leg1_uncertain", "reason": reason}
         replay = self.journal.replay_if_committed(command_id, {"LEG1_UNCERTAIN"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG1_SUBMITTING}, "mark_leg1_uncertain")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["uncertain_phase"] = "LEG1"
@@ -942,7 +1210,7 @@ class ExecutionStateMachine:
             runtime_updater=_upd,
             intent_status_update=("LEG1", "UNCERTAIN"),
             result_builder=lambda st, r: {"state": st.value, "reason": reason},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -962,21 +1230,27 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Explicitly reconcile LEG1_UNCERTAIN with definitive provider proof or escalate."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         if outcome not in ("confirmed", "capped", "rejected", "manual"):
             raise ValueError(f"Invalid reconcile_leg1 outcome: {outcome!r}")
+        odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg1",
             "outcome": outcome,
             "proof": proof,
             "accepted_cents": accepted_cents,
-            "accepted_odds": str(parse_price(accepted_odds)) if accepted_odds is not None and parse_price(accepted_odds) is not None else accepted_odds,
-            "accepted_at": accepted_at,
+            "accepted_odds": odds_norm,
+            "accepted_at": float(accepted_at) if accepted_at is not None and _is_finite_num(accepted_at) else accepted_at,
             "reason": reason,
         }
         replay = self.journal.replay_if_committed(command_id, {"RECONCILE_LEG1"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG1_UNCERTAIN}, "reconcile_leg1")
 
         if outcome == "manual":
             def _upd_man(r: dict[str, Any]) -> dict[str, Any]:
@@ -993,12 +1267,14 @@ class ExecutionStateMachine:
                 payload=payload,
                 runtime_updater=_upd_man,
                 intent_status_update=("LEG1", "MANUAL"),
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
+        if isinstance(proof, BalanceDeltaObservation):
+            raise BalanceDeltaInsufficientError("Balance delta alone cannot reconcile LEG1_UNCERTAIN")
         if not isinstance(proof, ProviderOutcomeProof):
             raise ExecutionError("reconcile_leg1 requires definitive ProviderOutcomeProof")
         if canonical_bookmaker(proof.bookmaker) != self.runtime["leg1_bookmaker"]:
@@ -1019,7 +1295,7 @@ class ExecutionStateMachine:
                 payload=payload,
                 runtime_updater=_upd_rej,
                 intent_status_update=("LEG1", "RECONCILED"),
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
@@ -1027,9 +1303,12 @@ class ExecutionStateMachine:
 
         if not proof.ticket_id or not proof.ticket_id.strip():
             raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed/capped Leg 1")
-        d_odds = parse_price(accepted_odds)
-        if d_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
+        f_odds = parse_price_fraction(accepted_odds)
+        if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
             raise ValueError("reconcile_leg1 confirmed/capped requires valid accepted_cents, accepted_odds, accepted_at")
+        sub_at = self.runtime.get("leg1_submitted_at")
+        if sub_at is not None and float(accepted_at) < float(sub_at):
+            raise ValueError("accepted_at cannot precede leg1_submitted_at")
         planned = int(self.runtime["planned_leg1_cents"])
         if outcome == "confirmed" and accepted_cents != planned:
             raise ValueError("confirmed reconcile requires accepted_cents == planned_leg1_cents")
@@ -1037,10 +1316,12 @@ class ExecutionStateMachine:
             raise ValueError("capped reconcile requires 0 < accepted_cents < planned_leg1_cents")
         to_st = ExecutionState.LEG1_CONFIRMED if outcome == "confirmed" else ExecutionState.LEG1_CAPPED
 
+        odds_str = _format_exact_price(accepted_odds)
+
         def _upd_acc(r: dict[str, Any]) -> dict[str, Any]:
             r["leg1_ticket_id"] = proof.ticket_id.strip() if proof.ticket_id else None
             r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = str(d_odds)
+            r["leg1_accepted_odds"] = odds_str
             r["leg1_accepted_at"] = float(accepted_at)
             return r
 
@@ -1054,11 +1335,68 @@ class ExecutionStateMachine:
             payload=payload,
             runtime_updater=_upd_acc,
             intent_status_update=("LEG1", "RECONCILED"),
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
         return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+
+    def fail_leg2_prepare(
+        self,
+        command_id: str,
+        now_ts: float,
+        *,
+        reason: str = "leg2_prepare_failed",
+        leg2_quote: LegQuote | Mapping[str, Any] | None = None,
+        crash_hook: Callable[[str], None] | None = None,
+    ) -> TransitionOutcome:
+        """Cleanly route LEG1_CONFIRMED/LEG1_CAPPED/LEG2_RECALC -> LEG2_REJECTED_STORNO_NEEDED on prepare failure."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be non-empty")
+        quote_dict = _leg_to_dict(_coerce_leg_quote(leg2_quote)) if leg2_quote is not None else None
+        payload = {
+            "action": "fail_leg2_prepare",
+            "reason": reason.strip(),
+            "leg2_quote": quote_dict,
+        }
+        replay = self.journal.replay_if_committed(command_id, {"LEG2_PREPARE_FAIL"}, self.execution_id, payload)
+        if replay is not None:
+            self.refresh()
+            return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        allowed = {
+            ExecutionState.LEG1_CONFIRMED,
+            ExecutionState.LEG1_CAPPED,
+            ExecutionState.LEG2_RECALC,
+        }
+        self._assert_state_in(allowed, "fail_leg2_prepare")
+
+        def _upd(r: dict[str, Any]) -> dict[str, Any]:
+            r["leg2_reject_reasons"] = [reason.strip()]
+            if quote_dict is not None:
+                r["leg2_recalc_quote"] = quote_dict
+            return r
+
+        res = self.journal.record_transition(
+            command_id,
+            self.execution_id,
+            command_kind="LEG2_PREPARE_FAIL",
+            allowed_from=allowed,
+            to_state=ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+            event_type="LEG2_PREPARE_FAILED_STORNO_NEEDED",
+            payload=payload,
+            runtime_updater=_upd,
+            result_builder=lambda st, r: {"state": st.value, "reason": reason.strip()},
+            recorded_at=float(now_ts),
+            crash_hook=crash_hook,
+        )
+        self.refresh()
+        return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+
+    abort_leg2_to_storno = fail_leg2_prepare
 
     def enter_leg2_recalc(
         self,
@@ -1067,40 +1405,88 @@ class ExecutionStateMachine:
         *,
         leg2_quote: LegQuote | Mapping[str, Any] | None = None,
         daily_turnover_remaining_cents: int | None = None,
+        storno_on_unavailable: bool = False,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
-        """Transition LEG1_CONFIRMED/LEG1_CAPPED -> LEG2_RECALC using exact fixed Leg 1 cents."""
+        """Transition LEG1_CONFIRMED/LEG1_CAPPED -> LEG2_RECALC using exact fixed Leg 1 cents.
+
+        If ``storno_on_unavailable=True`` and ``leg2_quote`` is suspended/closed/live/invalid-price,
+        routes cleanly to ``LEG2_REJECTED_STORNO_NEEDED`` instead of stranding Leg 1.
+        """
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        self.refresh()
         l2_q = _coerce_leg_quote(leg2_quote) if leg2_quote is not None else self.leg2
         if canonical_bookmaker(l2_q.bookmaker) != self.runtime["leg2_bookmaker"]:
             raise ValueError("leg2_quote bookmaker does not match planned Leg 2 bookmaker")
-        d_l2 = parse_price(l2_q.price)
-        if d_l2 is None:
-            raise ValueError(f"Invalid leg2 price: {l2_q.price!r}")
+
+        f_l2 = parse_price_fraction(l2_q.price)
+        unavail_reasons: list[str] = []
+        if f_l2 is None:
+            unavail_reasons.append("invalid_leg2_price")
+        if l2_q.status != "open":
+            unavail_reasons.append(f"selection_unavailable:{l2_q.status}")
+        if l2_q.is_live:
+            unavail_reasons.append("live_not_allowed")
 
         payload = {
             "action": "enter_leg2_recalc",
             "leg2_quote": _leg_to_dict(l2_q),
             "daily_turnover_remaining_cents": daily_turnover_remaining_cents,
+            "storno_on_unavailable": bool(storno_on_unavailable),
         }
-        replay = self.journal.replay_if_committed(command_id, {"LEG2_RECALC"}, self.execution_id, payload)
+        expected_kinds = {"LEG2_RECALC", "LEG2_PREPARE_FAIL"}
+        replay = self.journal.replay_if_committed(command_id, expected_kinds, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
+        self._assert_state_in({ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED}, "enter_leg2_recalc")
+
+        if unavail_reasons and storno_on_unavailable:
+            reason_str = ",".join(unavail_reasons)
+
+            def _upd_fail(r: dict[str, Any]) -> dict[str, Any]:
+                r["leg2_reject_reasons"] = unavail_reasons
+                r["leg2_recalc_quote"] = _leg_to_dict(l2_q)
+                return r
+
+            res = self.journal.record_transition(
+                command_id,
+                self.execution_id,
+                command_kind="LEG2_PREPARE_FAIL",
+                expected_kinds=expected_kinds,
+                allowed_from={ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED},
+                to_state=ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+                event_type="LEG2_PREPARE_FAILED_STORNO_NEEDED",
+                payload=payload,
+                runtime_updater=_upd_fail,
+                result_builder=lambda st, r: {"state": st.value, "reasons": unavail_reasons, "reason": reason_str},
+                recorded_at=float(now_ts),
+                crash_hook=crash_hook,
+            )
+            self.refresh()
+            return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, False, res.result)
+
+        if f_l2 is None:
+            raise ValueError(f"Invalid leg2 price: {l2_q.price!r}")
+
         rt = self.runtime
         leg1_cents = rt.get("leg1_accepted_cents")
-        leg1_odds = rt.get("leg1_accepted_odds")
-        if not _is_strict_int(leg1_cents) or leg1_cents <= 0 or parse_price(leg1_odds) is None:
+        leg1_odds_raw = rt.get("leg1_accepted_odds")
+        leg1_odds_frac = _parse_stored_price(leg1_odds_raw)
+        if not _is_strict_int(leg1_cents) or leg1_cents <= 0 or leg1_odds_frac is None:
             raise InvalidStateTransitionError("Leg 1 accepted cents/odds missing before LEG2_RECALC")
 
         cap = _cap_for_leg2(self.policy, daily_turnover_remaining_cents)
-        s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds, d_l2), cap)
-        w = worst_net_cents(s1, leg1_odds, s2, d_l2)
+        s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
+        w = worst_net_cents(s1, leg1_odds_frac, s2, f_l2)
+        l2_price_str = _format_exact_price(l2_q.price)
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             assert s1 == leg1_cents
             r["leg2_recalc_cents"] = s2
-            r["leg2_recalc_price"] = str(d_l2)
+            r["leg2_recalc_price"] = l2_price_str
             r["leg2_recalc_confirmed_at"] = l2_q.confirmed_at
             r["leg2_recalc_worst_net_cents"] = w
             r["leg2_recalc_quote"] = _leg_to_dict(l2_q)
@@ -1110,6 +1496,7 @@ class ExecutionStateMachine:
             command_id,
             self.execution_id,
             command_kind="LEG2_RECALC",
+            expected_kinds=expected_kinds,
             allowed_from={ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED},
             to_state=ExecutionState.LEG2_RECALC,
             event_type="LEG2_RECALCULATED",
@@ -1119,14 +1506,14 @@ class ExecutionStateMachine:
                 "state": st.value,
                 "leg1_accepted_cents": leg1_cents,
                 "leg2_recalc_cents": s2,
-                "leg2_recalc_price": str(d_l2),
+                "leg2_recalc_price": l2_price_str,
                 "worst_net_cents": w,
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
-        return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+        return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, False, res.result)
 
     def evaluate_and_begin_leg2_submit(
         self,
@@ -1135,9 +1522,10 @@ class ExecutionStateMachine:
         *,
         leg2_quote: LegQuote | Mapping[str, Any] | None = None,
         accepted_tickets: Sequence[AcceptedTicketRecord] = (),
+        active_holds: Sequence[ActiveHoldRecord] | None = None,
         open_exposures: Sequence[OpenExposure] = (),
         detected_at: float | None = None,
-        roi_pct: float | None = None,
+        roi_pct: float | int | Decimal | Fraction | None = None,
         review_approved: bool = False,
         daily_turnover_remaining_cents: int | None = None,
         storno_activated: bool | None = None,
@@ -1148,8 +1536,22 @@ class ExecutionStateMachine:
         """Gate LEG2_RECALC -> LEG2_SUBMITTING vs LEG2_REJECTED_STORNO_NEEDED.
 
         Advances to ``LEG2_SUBMITTING`` ONLY if ``worst_net_cents > 0``, within
-        caps/freshness/policy, and within Leg 1's active storno window.
+        caps/holds/freshness/policy, and within Leg 1's active storno window.
         """
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        if detected_at is not None and not _is_finite_num(detected_at):
+            raise ValueError(f"Invalid detected_at: {detected_at!r}")
+        if roi_pct is not None and not _is_finite_num(roi_pct):
+            raise ValueError(f"Invalid roi_pct: {roi_pct!r}")
+        if ticket_storno_deadline_at is not None and not _is_finite_num(ticket_storno_deadline_at):
+            raise ValueError(f"Invalid ticket_storno_deadline_at: {ticket_storno_deadline_at!r}")
+        if storno_safety_margin_sec is not None and (
+            not _is_finite_num(storno_safety_margin_sec) or float(storno_safety_margin_sec) < 0
+        ):
+            raise ValueError(f"Invalid storno_safety_margin_sec: {storno_safety_margin_sec!r}")
+
+        self.refresh()
         rt = self.runtime
         snap = self.snapshot
         pol = self.policy
@@ -1169,14 +1571,18 @@ class ExecutionStateMachine:
             "action": "begin_leg2_submit",
             "now_ts": float(now_ts),
             "leg2_quote": _leg_to_dict(l2_q),
-            "detected_at": detected_at,
-            "roi_pct": roi_pct,
+            "detected_at": float(detected_at) if detected_at is not None else None,
+            "roi_pct": (float(roi_pct) if isinstance(roi_pct, (int, float)) else str(roi_pct)) if roi_pct is not None else None,
             "review_approved": bool(review_approved),
             "daily_turnover_remaining_cents": daily_turnover_remaining_cents,
+            "storno_activated": storno_activated,
+            "ticket_storno_deadline_at": float(ticket_storno_deadline_at) if ticket_storno_deadline_at is not None else None,
+            "storno_safety_margin_sec": float(storno_safety_margin_sec) if storno_safety_margin_sec is not None else None,
         }
+        expected_kinds = {"LEG2_PRE_SUBMIT_INTENT", "LEG2_RECALC_REJECT"}
         replay = self.journal.replay_if_committed(
             command_id,
-            {"LEG2_PRE_SUBMIT_INTENT", "LEG2_RECALC_REJECT"},
+            expected_kinds,
             self.execution_id,
             req_payload,
         )
@@ -1185,17 +1591,16 @@ class ExecutionStateMachine:
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
         self._assert_not_uncertain_for_submit()
-        if self.state != ExecutionState.LEG2_RECALC:
-            raise InvalidStateTransitionError(
-                f"Cannot evaluate_and_begin_leg2_submit from state {self.state.value}"
-            )
+        self._assert_state_in({ExecutionState.LEG2_RECALC}, "evaluate_and_begin_leg2_submit")
 
         leg1_cents = int(rt["leg1_accepted_cents"])
-        leg1_odds = rt["leg1_accepted_odds"]
+        leg1_odds_raw = rt["leg1_accepted_odds"]
+        leg1_odds_frac = _parse_stored_price(leg1_odds_raw)
+        assert leg1_odds_frac is not None
         leg1_accepted_at = float(rt["leg1_accepted_at"])
         l1 = LegQuote(
             bookmaker=self.leg1.bookmaker,
-            price=leg1_odds,
+            price=leg1_odds_frac,
             outcome=self.leg1.outcome,
             fixture=self.leg1.fixture,
             market_id=self.leg1.market_id,
@@ -1215,53 +1620,78 @@ class ExecutionStateMachine:
             ),
         )
 
+        # Auto-include this execution's own accepted Leg 1 ticket if caller omitted it (Finding #14),
+        # so same-day daily limits are never undercounted while cross-midnight Day-1 tickets roll off cleanly.
+        eff_accepted_tickets = list(accepted_tickets)
+        if not any(rec.op_id == self.execution_id for rec in eff_accepted_tickets):
+            eff_accepted_tickets.append(
+                AcceptedTicketRecord(
+                    op_id=self.execution_id,
+                    accepted_at=leg1_accepted_at,
+                    stake_cents=leg1_cents,
+                    currency=l1.currency,
+                    bookmaker=l1.bookmaker,
+                )
+            )
+
+        eff_holds = (
+            active_holds_from_journal(self.journal, exclude_execution_id=self.execution_id)
+            if active_holds is None
+            else active_holds
+        )
+
         cap = _cap_for_leg2(pol, daily_turnover_remaining_cents)
-        d_l2 = parse_price(l2_q.price)
+        f_l2 = parse_price_fraction(l2_q.price)
         reasons: list[str] = []
         s2 = 0
         w: int | None = None
 
-        if d_l2 is None:
+        if f_l2 is None:
             reasons.append("invalid_leg2_price")
         else:
-            s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds, d_l2), cap)
-            w = worst_net_cents(s1, leg1_odds, s2, d_l2)
+            s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
+            w = worst_net_cents(s1, leg1_odds_frac, s2, f_l2)
             if s2 <= 0 or s2 % 100 != 0:
                 reasons.append("no_valid_whole_euro_leg2")
-            if is_over_cap_fixed((s1, s2), cap):
+            if _is_leg2_over_cap(s1, s2, pol, daily_turnover_remaining_cents):
                 reasons.append("over_cap_fixed")
             if w is None or w <= 0:
                 reasons.append("non_positive_worst_net")
 
-            eff_detected = snap["detected_at"] if detected_at is None else detected_at
-            # When evaluating fresh Leg 2 odds, re-compute ROI from (leg1_odds, d_l2) unless explicitly overridden.
-            eff_roi = roi_pct
-            eval_res = evaluate_policy(
-                pol,
-                (l1, l2_q),
-                now_ts,
-                stakes_cents=(s1, max(1, s2)),
-                accepted_leg_indices=frozenset({0}),
-                current_op_id=self.execution_id,
-                event=snap["event"],
-                accepted_tickets=accepted_tickets,
-                open_exposures=open_exposures,
-                detected_at=eff_detected,
-                roi_pct=eff_roi,
-                settlement_completed=snap["settlement_completed"],
-                settlement_status=snap["settlement_status"],
-                identity_verified=bool(snap["identity_verified"]),
-                is_live=bool(snap["is_live"]),
-                review_approved=review_approved,
-            )
-            reasons.extend(eval_res.block_codes)
+            if s2 > 0:
+                eff_detected = snap["detected_at"] if detected_at is None else detected_at
+                # When evaluating fresh Leg 2 odds, recompute exact ROI from (leg1_odds, f_l2) unless overridden.
+                eval_res = evaluate_policy(
+                    pol,
+                    (l1, l2_q),
+                    float(now_ts),
+                    stakes_cents=(s1, s2),
+                    accepted_leg_indices=frozenset({0}),
+                    current_op_id=self.execution_id,
+                    event=snap["event"],
+                    accepted_tickets=eff_accepted_tickets,
+                    active_holds=eff_holds,
+                    open_exposures=open_exposures,
+                    detected_at=eff_detected,
+                    roi_pct=roi_pct,
+                    settlement_completed=snap["settlement_completed"],
+                    settlement_status=snap["settlement_status"],
+                    identity_verified=bool(snap["identity_verified"]),
+                    is_live=bool(snap["is_live"]),
+                    review_approved=review_approved,
+                )
+                reasons.extend(eval_res.block_codes)
 
-        if pol.enforce_storno_window_before_leg2:
+        l1_rule = get_storno_rule(l1.bookmaker)
+        check_storno = pol.enforce_storno_window_before_leg2 and (
+            pol.require_online_cancellable_leg1 or l1_rule.is_verified_online_cancellable
+        )
+        if check_storno:
             margin = pol.storno_safety_margin_sec if storno_safety_margin_sec is None else storno_safety_margin_sec
             sw = evaluate_storno_window(
                 l1.bookmaker,
                 leg1_accepted_at,
-                now_ts,
+                float(now_ts),
                 event_start_at=l1.event_start_at,
                 is_live=bool(snap["is_live"]) or l1.is_live,
                 storno_activated=l1.storno_activated,
@@ -1271,42 +1701,46 @@ class ExecutionStateMachine:
             if not sw.eligible:
                 reasons.append(sw.reason or "storno_window_unavailable")
 
+        l2_price_str = _format_exact_price(l2_q.price) if f_l2 is not None else str(l2_q.price)
+
         if reasons:
+            uniq = list(dict.fromkeys(reasons))
+
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
                 r["leg2_recalc_cents"] = s2
-                r["leg2_recalc_price"] = str(d_l2) if d_l2 is not None else str(l2_q.price)
+                r["leg2_recalc_price"] = l2_price_str
                 r["leg2_recalc_worst_net_cents"] = w
-                r["leg2_reject_reasons"] = list(dict.fromkeys(reasons))
+                r["leg2_reject_reasons"] = uniq
                 return r
 
-            uniq = list(dict.fromkeys(reasons))
             res = self.journal.record_transition(
                 command_id,
                 self.execution_id,
                 command_kind="LEG2_RECALC_REJECT",
+                expected_kinds=expected_kinds,
                 allowed_from={ExecutionState.LEG2_RECALC},
                 to_state=ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
                 event_type="LEG2_RECALC_REJECTED_STORNO_NEEDED",
                 payload=req_payload,
                 runtime_updater=_upd_rej,
                 result_builder=lambda st, r: {"state": st.value, "reasons": uniq, "worst_net_cents": w},
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
-            return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+            return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, False, res.result)
 
         intent = IntentSpec(
             intent_id=f"{self.execution_id}:LEG2",
             phase="LEG2",
             bookmaker=rt["leg2_bookmaker"],
             stake_cents=s2,
-            price=str(d_l2),
+            price=l2_price_str,
         )
 
         def _upd_sub(r: dict[str, Any]) -> dict[str, Any]:
             r["leg2_recalc_cents"] = s2
-            r["leg2_recalc_price"] = str(d_l2)
+            r["leg2_recalc_price"] = l2_price_str
             r["leg2_recalc_confirmed_at"] = l2_q.confirmed_at
             r["leg2_recalc_worst_net_cents"] = w
             r["leg2_submitted_at"] = float(now_ts)
@@ -1316,6 +1750,7 @@ class ExecutionStateMachine:
             command_id,
             self.execution_id,
             command_kind="LEG2_PRE_SUBMIT_INTENT",
+            expected_kinds=expected_kinds,
             allowed_from={ExecutionState.LEG2_RECALC},
             to_state=ExecutionState.LEG2_SUBMITTING,
             event_type="LEG2_INTENT_RECORDED",
@@ -1326,14 +1761,14 @@ class ExecutionStateMachine:
                 "state": st.value,
                 "intent_id": intent.intent_id,
                 "stake_cents": s2,
-                "price": str(d_l2),
+                "price": l2_price_str,
                 "worst_net_cents": w,
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
-        return TransitionOutcome(self.execution_id, res.state, res.seq, False, True, res.result)
+        return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, not res.replayed, res.result)
 
     begin_leg2_submit = evaluate_and_begin_leg2_submit
 
@@ -1349,21 +1784,24 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record Leg 2 acceptance -> HEDGED (or MANUAL_INTERVENTION_REQUIRED if partial/non-positive)."""
-        d_odds = parse_price(accepted_odds)
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        f_odds = parse_price_fraction(accepted_odds)
         if not isinstance(ticket_id, str) or not ticket_id.strip():
             raise ValueError("ticket_id must be non-empty")
         if not _is_strict_int(accepted_cents) or accepted_cents <= 0:
             raise ValueError("accepted_cents must be positive integer")
-        if d_odds is None:
+        if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
         if not _is_finite_num(accepted_at):
             raise ValueError("accepted_at must be finite")
 
+        odds_str = _format_exact_price(accepted_odds)
         payload = {
             "action": "confirm_leg2",
             "ticket_id": ticket_id.strip(),
             "accepted_cents": accepted_cents,
-            "accepted_odds": str(d_odds),
+            "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG2_CONFIRM"}, self.execution_id, payload)
@@ -1371,18 +1809,21 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG2_SUBMITTING}, "confirm_leg2")
+
         rt = self.runtime
         sub_at = rt.get("leg2_submitted_at")
         if sub_at is not None and float(accepted_at) < float(sub_at):
             raise ValueError("accepted_at cannot precede leg2_submitted_at")
         leg1_cents = int(rt["leg1_accepted_cents"])
-        leg1_odds = rt["leg1_accepted_odds"]
-        w = worst_net_cents(leg1_cents, leg1_odds, accepted_cents, d_odds)
+        leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
+        assert leg1_odds_frac is not None
+        w = worst_net_cents(leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
         planned2 = int(rt["leg2_recalc_cents"])
-        cap = caps_whole(self.policy)
         hedged_ok = (
             accepted_cents == planned2
-            and not is_over_cap_fixed((leg1_cents, accepted_cents), cap)
+            and not _is_leg2_over_cap(leg1_cents, accepted_cents, self.policy)
             and w is not None
             and w > 0
         )
@@ -1391,7 +1832,7 @@ class ExecutionStateMachine:
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["leg2_ticket_id"] = ticket_id.strip()
             r["leg2_accepted_cents"] = accepted_cents
-            r["leg2_accepted_odds"] = str(d_odds)
+            r["leg2_accepted_odds"] = odds_str
             r["leg2_accepted_at"] = float(accepted_at)
             r["final_worst_net_cents"] = w
             if not hedged_ok:
@@ -1414,7 +1855,7 @@ class ExecutionStateMachine:
                 "accepted_cents": accepted_cents,
                 "worst_net_cents": w,
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1429,11 +1870,16 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record clean Leg 2 rejection -> LEG2_REJECTED_STORNO_NEEDED."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "reject_leg2", "reason": reason}
         replay = self.journal.replay_if_committed(command_id, {"LEG2_REJECT"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG2_SUBMITTING}, "reject_leg2")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["leg2_reject_reasons"] = [reason]
@@ -1450,7 +1896,7 @@ class ExecutionStateMachine:
             runtime_updater=_upd,
             intent_status_update=("LEG2", "REJECTED"),
             result_builder=lambda st, r: {"state": st.value, "reason": reason},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1465,11 +1911,16 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record uncertain Leg 2 outcome: LEG2_SUBMITTING -> LEG2_UNCERTAIN."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "mark_leg2_uncertain", "reason": reason}
         replay = self.journal.replay_if_committed(command_id, {"LEG2_UNCERTAIN"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG2_SUBMITTING}, "mark_leg2_uncertain")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["uncertain_phase"] = "LEG2"
@@ -1487,7 +1938,7 @@ class ExecutionStateMachine:
             runtime_updater=_upd,
             intent_status_update=("LEG2", "UNCERTAIN"),
             result_builder=lambda st, r: {"state": st.value, "reason": reason},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1507,21 +1958,27 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Reconcile LEG2_UNCERTAIN with definitive provider proof or escalate to manual."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         if outcome not in ("confirmed", "rejected", "manual"):
             raise ValueError(f"Invalid reconcile_leg2 outcome: {outcome!r}")
+        odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg2",
             "outcome": outcome,
             "proof": proof,
             "accepted_cents": accepted_cents,
-            "accepted_odds": str(parse_price(accepted_odds)) if accepted_odds is not None and parse_price(accepted_odds) is not None else accepted_odds,
-            "accepted_at": accepted_at,
+            "accepted_odds": odds_norm,
+            "accepted_at": float(accepted_at) if accepted_at is not None and _is_finite_num(accepted_at) else accepted_at,
             "reason": reason,
         }
         replay = self.journal.replay_if_committed(command_id, {"RECONCILE_LEG2"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.LEG2_UNCERTAIN}, "reconcile_leg2")
 
         if outcome == "manual":
             def _upd_man(r: dict[str, Any]) -> dict[str, Any]:
@@ -1538,12 +1995,14 @@ class ExecutionStateMachine:
                 payload=payload,
                 runtime_updater=_upd_man,
                 intent_status_update=("LEG2", "MANUAL"),
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
+        if isinstance(proof, BalanceDeltaObservation):
+            raise BalanceDeltaInsufficientError("Balance delta alone cannot reconcile LEG2_UNCERTAIN")
         if not isinstance(proof, ProviderOutcomeProof):
             raise ExecutionError("reconcile_leg2 requires definitive ProviderOutcomeProof")
         if canonical_bookmaker(proof.bookmaker) != self.runtime["leg2_bookmaker"]:
@@ -1564,7 +2023,7 @@ class ExecutionStateMachine:
                 payload=payload,
                 runtime_updater=_upd_rej,
                 intent_status_update=("LEG2", "RECONCILED"),
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
@@ -1572,28 +2031,32 @@ class ExecutionStateMachine:
 
         if not proof.ticket_id or not proof.ticket_id.strip():
             raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed Leg 2")
-        d_odds = parse_price(accepted_odds)
-        if d_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
+        f_odds = parse_price_fraction(accepted_odds)
+        if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
             raise ValueError("reconcile_leg2 confirmed requires valid accepted_cents, accepted_odds, accepted_at")
 
         rt = self.runtime
+        sub_at = rt.get("leg2_submitted_at")
+        if sub_at is not None and float(accepted_at) < float(sub_at):
+            raise ValueError("accepted_at cannot precede leg2_submitted_at")
         leg1_cents = int(rt["leg1_accepted_cents"])
-        leg1_odds = rt["leg1_accepted_odds"]
-        w = worst_net_cents(leg1_cents, leg1_odds, accepted_cents, d_odds)
+        leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
+        assert leg1_odds_frac is not None
+        w = worst_net_cents(leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
         planned2 = int(rt["leg2_recalc_cents"])
-        cap = caps_whole(self.policy)
         hedged_ok = (
             accepted_cents == planned2
-            and not is_over_cap_fixed((leg1_cents, accepted_cents), cap)
+            and not _is_leg2_over_cap(leg1_cents, accepted_cents, self.policy)
             and w is not None
             and w > 0
         )
         to_st = ExecutionState.HEDGED if hedged_ok else ExecutionState.MANUAL_INTERVENTION_REQUIRED
+        odds_str = _format_exact_price(accepted_odds)
 
         def _upd_acc(r: dict[str, Any]) -> dict[str, Any]:
             r["leg2_ticket_id"] = proof.ticket_id.strip() if proof.ticket_id else None
             r["leg2_accepted_cents"] = accepted_cents
-            r["leg2_accepted_odds"] = str(d_odds)
+            r["leg2_accepted_odds"] = odds_str
             r["leg2_accepted_at"] = float(accepted_at)
             r["final_worst_net_cents"] = w
             if not hedged_ok:
@@ -1610,7 +2073,7 @@ class ExecutionStateMachine:
             payload=payload,
             runtime_updater=_upd_acc,
             intent_status_update=("LEG2", "RECONCILED" if hedged_ok else "MANUAL"),
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1623,27 +2086,37 @@ class ExecutionStateMachine:
         *,
         storno_activated: bool | None = None,
         ticket_deadline_at: float | None = None,
-        safety_margin_sec: float = 0.0,
+        safety_margin_sec: float | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Transition LEG2_REJECTED_STORNO_NEEDED -> STORNO_SUBMITTING or MANUAL_INTERVENTION_REQUIRED."""
         if not _is_finite_num(now_ts):
             raise ValueError("now_ts must be finite")
+        if ticket_deadline_at is not None and not _is_finite_num(ticket_deadline_at):
+            raise ValueError(f"Invalid ticket_deadline_at: {ticket_deadline_at!r}")
+        if safety_margin_sec is not None and (not _is_finite_num(safety_margin_sec) or float(safety_margin_sec) < 0):
+            raise ValueError(f"Invalid safety_margin_sec: {safety_margin_sec!r}")
+
+        self.refresh()
         rt = self.runtime
         snap = self.snapshot
+        pol = self.policy
         l1 = self.leg1
+        eff_margin = pol.storno_safety_margin_sec if safety_margin_sec is None else float(safety_margin_sec)
+
         req_payload = {
             "action": "begin_storno",
             "now_ts": float(now_ts),
             "leg1_ticket_id": rt.get("leg1_ticket_id"),
             "leg1_bookmaker": rt.get("leg1_bookmaker"),
             "storno_activated": storno_activated,
-            "ticket_deadline_at": ticket_deadline_at,
-            "safety_margin_sec": float(safety_margin_sec),
+            "ticket_deadline_at": float(ticket_deadline_at) if ticket_deadline_at is not None else None,
+            "safety_margin_sec": float(eff_margin),
         }
+        expected_kinds = {"STORNO_PRE_SUBMIT_INTENT", "STORNO_ESCALATE_MANUAL"}
         replay = self.journal.replay_if_committed(
             command_id,
-            {"STORNO_PRE_SUBMIT_INTENT", "STORNO_ESCALATE_MANUAL"},
+            expected_kinds,
             self.execution_id,
             req_payload,
         )
@@ -1652,10 +2125,7 @@ class ExecutionStateMachine:
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
         self._assert_not_uncertain_for_submit()
-        if self.state != ExecutionState.LEG2_REJECTED_STORNO_NEEDED:
-            raise InvalidStateTransitionError(
-                f"Cannot begin_storno from state {self.state.value}"
-            )
+        self._assert_state_in({ExecutionState.LEG2_REJECTED_STORNO_NEEDED}, "begin_storno")
 
         leg1_accepted_at = rt.get("leg1_accepted_at")
         leg1_cents = rt.get("leg1_accepted_cents")
@@ -1671,7 +2141,7 @@ class ExecutionStateMachine:
             is_live=bool(snap["is_live"]) or l1.is_live,
             storno_activated=l1.storno_activated if storno_activated is None else storno_activated,
             ticket_deadline_at=l1.ticket_storno_deadline_at if ticket_deadline_at is None else ticket_deadline_at,
-            safety_margin_sec=safety_margin_sec,
+            safety_margin_sec=eff_margin,
         )
         if not sw.eligible or not l1.storno_verified:
             reason = sw.reason or "storno_unverified"
@@ -1684,17 +2154,18 @@ class ExecutionStateMachine:
                 command_id,
                 self.execution_id,
                 command_kind="STORNO_ESCALATE_MANUAL",
+                expected_kinds=expected_kinds,
                 allowed_from={ExecutionState.LEG2_REJECTED_STORNO_NEEDED},
                 to_state=ExecutionState.MANUAL_INTERVENTION_REQUIRED,
                 event_type="STORNO_UNAVAILABLE_MANUAL",
                 payload=req_payload,
                 runtime_updater=_upd_man,
                 result_builder=lambda st, r: {"state": st.value, "reason": reason},
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
-            return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+            return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, False, res.result)
 
         intent = IntentSpec(
             intent_id=f"{self.execution_id}:STORNO",
@@ -1712,6 +2183,7 @@ class ExecutionStateMachine:
             command_id,
             self.execution_id,
             command_kind="STORNO_PRE_SUBMIT_INTENT",
+            expected_kinds=expected_kinds,
             allowed_from={ExecutionState.LEG2_REJECTED_STORNO_NEEDED},
             to_state=ExecutionState.STORNO_SUBMITTING,
             event_type="STORNO_INTENT_RECORDED",
@@ -1724,11 +2196,11 @@ class ExecutionStateMachine:
                 "ticket_id": leg1_ticket_id,
                 "refund_expected_cents": int(leg1_cents),
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
-        return TransitionOutcome(self.execution_id, res.state, res.seq, False, True, res.result)
+        return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, not res.replayed, res.result)
 
     def _validate_cancellation_proof(self, proof: CancellationProof) -> dict[str, Any]:
         rt = self.runtime
@@ -1748,9 +2220,20 @@ class ExecutionStateMachine:
             "bookmaker": canonical_bookmaker(proof.bookmaker),
             "cancellation_ref": proof.cancellation_ref.strip(),
             "cancelled_at": float(proof.cancelled_at),
-            "evidence_type": proof.evidence_type.strip(),
+            "evidence_type": proof.evidence_type.strip().lower(),
             "metadata": dict(proof.metadata),
         }
+
+    def _validate_cancellation_proof_dict(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        proof = CancellationProof(
+            ticket_id=raw.get("ticket_id", ""),  # type: ignore[arg-type]
+            bookmaker=raw.get("bookmaker", ""),  # type: ignore[arg-type]
+            cancellation_ref=raw.get("cancellation_ref", ""),  # type: ignore[arg-type]
+            cancelled_at=raw.get("cancelled_at"),  # type: ignore[arg-type]
+            evidence_type=raw.get("evidence_type", ""),  # type: ignore[arg-type]
+            metadata=dict(raw.get("metadata") or {}),
+        )
+        return self._validate_cancellation_proof(proof)
 
     def _validate_ledger_refund(self, refund: LedgerRefundConfirmation) -> dict[str, Any]:
         rt = self.runtime
@@ -1777,9 +2260,22 @@ class ExecutionStateMachine:
             "refunded_cents": refund.refunded_cents,
             "confirmed_at": float(refund.confirmed_at),
             "currency": refund.currency,
-            "source": refund.source.strip(),
+            "source": refund.source.strip().lower(),
             "metadata": dict(refund.metadata),
         }
+
+    def _validate_ledger_refund_dict(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        refund = LedgerRefundConfirmation(
+            ticket_id=raw.get("ticket_id", ""),  # type: ignore[arg-type]
+            bookmaker=raw.get("bookmaker", ""),  # type: ignore[arg-type]
+            ledger_entry_id=raw.get("ledger_entry_id", ""),  # type: ignore[arg-type]
+            refunded_cents=raw.get("refunded_cents"),  # type: ignore[arg-type]
+            confirmed_at=raw.get("confirmed_at"),  # type: ignore[arg-type]
+            currency=raw.get("currency", ""),  # type: ignore[arg-type]
+            source=raw.get("source", ""),  # type: ignore[arg-type]
+            metadata=dict(raw.get("metadata") or {}),
+        )
+        return self._validate_ledger_refund(refund)
 
     def record_cancellation_proof(
         self,
@@ -1790,6 +2286,10 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Durably record CancellationProof without yet reaching STORNO_CONFIRMED."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        if isinstance(proof, BalanceDeltaObservation):
+            raise BalanceDeltaInsufficientError("Balance delta cannot serve as CancellationProof")
         if not isinstance(proof, CancellationProof):
             raise StornoConfirmationError("Expected CancellationProof instance")
         payload = {"action": "record_cancellation_proof", "proof": proof}
@@ -1798,11 +2298,17 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
-        if self.state not in {ExecutionState.STORNO_SUBMITTING, ExecutionState.STORNO_UNCERTAIN}:
-            raise InvalidStateTransitionError(
-                f"Cannot record_cancellation_proof in state {self.state.value}"
-            )
+        self.refresh()
+        self._assert_state_in(
+            {ExecutionState.STORNO_SUBMITTING, ExecutionState.STORNO_UNCERTAIN},
+            "record_cancellation_proof",
+        )
+        current_state = self.state
         proof_dict = self._validate_cancellation_proof(proof)
+
+        existing = self.runtime.get("cancellation_proof")
+        if existing is not None and existing != proof_dict:
+            raise StornoConfirmationError("Conflicting CancellationProof already recorded for this execution")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["cancellation_proof"] = proof_dict
@@ -1812,13 +2318,13 @@ class ExecutionStateMachine:
             command_id,
             self.execution_id,
             command_kind="RECORD_CANCELLATION_PROOF",
-            allowed_from={ExecutionState.STORNO_SUBMITTING, ExecutionState.STORNO_UNCERTAIN},
-            to_state=self.state,
+            allowed_from={current_state},
+            to_state=current_state,
             event_type="CANCELLATION_PROOF_RECORDED",
             payload=payload,
             runtime_updater=_upd,
             result_builder=lambda st, r: {"state": st.value, "cancellation_proof_recorded": True},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1833,6 +2339,10 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Durably record LedgerRefundConfirmation without yet reaching STORNO_CONFIRMED."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
+        if isinstance(refund, BalanceDeltaObservation):
+            raise BalanceDeltaInsufficientError("Balance delta cannot serve as LedgerRefundConfirmation")
         if not isinstance(refund, LedgerRefundConfirmation):
             raise StornoConfirmationError("Expected LedgerRefundConfirmation instance")
         payload = {"action": "record_ledger_refund_confirmation", "refund": refund}
@@ -1841,11 +2351,17 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
-        if self.state not in {ExecutionState.STORNO_SUBMITTING, ExecutionState.STORNO_UNCERTAIN}:
-            raise InvalidStateTransitionError(
-                f"Cannot record_ledger_refund_confirmation in state {self.state.value}"
-            )
+        self.refresh()
+        self._assert_state_in(
+            {ExecutionState.STORNO_SUBMITTING, ExecutionState.STORNO_UNCERTAIN},
+            "record_ledger_refund_confirmation",
+        )
+        current_state = self.state
         refund_dict = self._validate_ledger_refund(refund)
+
+        existing = self.runtime.get("ledger_refund_confirmation")
+        if existing is not None and existing != refund_dict:
+            raise StornoConfirmationError("Conflicting LedgerRefundConfirmation already recorded for this execution")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["ledger_refund_confirmation"] = refund_dict
@@ -1855,13 +2371,13 @@ class ExecutionStateMachine:
             command_id,
             self.execution_id,
             command_kind="RECORD_LEDGER_REFUND",
-            allowed_from={ExecutionState.STORNO_SUBMITTING, ExecutionState.STORNO_UNCERTAIN},
-            to_state=self.state,
+            allowed_from={current_state},
+            to_state=current_state,
             event_type="LEDGER_REFUND_CONFIRMATION_RECORDED",
             payload=payload,
             runtime_updater=_upd,
             result_builder=lambda st, r: {"state": st.value, "ledger_refund_recorded": True},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1874,6 +2390,11 @@ class ExecutionStateMachine:
         balance_delta: BalanceDeltaObservation | int | None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         rt = self.runtime
+        if isinstance(cancellation_proof, BalanceDeltaObservation) or isinstance(ledger_refund, BalanceDeltaObservation):
+            raise BalanceDeltaInsufficientError(
+                "Balance delta alone cannot confirm storno; both CancellationProof and LedgerRefundConfirmation are required"
+            )
+
         has_cancel = cancellation_proof is not None or rt.get("cancellation_proof") is not None
         has_ledger = ledger_refund is not None or rt.get("ledger_refund_confirmation") is not None
 
@@ -1894,17 +2415,27 @@ class ExecutionStateMachine:
             if not isinstance(cancellation_proof, CancellationProof):
                 raise StornoConfirmationError("cancellation_proof must be a CancellationProof")
             cancel_dict = self._validate_cancellation_proof(cancellation_proof)
+            stored_cancel = rt.get("cancellation_proof")
+            if stored_cancel is not None and stored_cancel != cancel_dict:
+                raise StornoConfirmationError("Supplied CancellationProof conflicts with previously recorded proof")
         else:
-            cancel_dict = dict(rt["cancellation_proof"])
+            cancel_dict = self._validate_cancellation_proof_dict(rt["cancellation_proof"])
 
         if ledger_refund is not None:
             if not isinstance(ledger_refund, LedgerRefundConfirmation):
                 raise StornoConfirmationError("ledger_refund must be a LedgerRefundConfirmation")
             refund_dict = self._validate_ledger_refund(ledger_refund)
+            stored_refund = rt.get("ledger_refund_confirmation")
+            if stored_refund is not None and stored_refund != refund_dict:
+                raise StornoConfirmationError("Supplied LedgerRefundConfirmation conflicts with previously recorded proof")
         else:
-            refund_dict = dict(rt["ledger_refund_confirmation"])
-            if int(refund_dict["refunded_cents"]) != int(rt["leg1_accepted_cents"]):
-                raise StornoConfirmationError("Stored ledger refund cents mismatch")
+            refund_dict = self._validate_ledger_refund_dict(rt["ledger_refund_confirmation"])
+
+        # Enforce strict independence between cancellation receipt and accounting ledger entry.
+        if cancel_dict["cancellation_ref"].strip().casefold() == refund_dict["ledger_entry_id"].strip().casefold():
+            raise StornoConfirmationError(
+                "CancellationProof.cancellation_ref and LedgerRefundConfirmation.ledger_entry_id must be distinct independent proofs"
+            )
 
         return cancel_dict, refund_dict
 
@@ -1918,7 +2449,9 @@ class ExecutionStateMachine:
         balance_delta: BalanceDeltaObservation | int | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
-        """Confirm storno ONLY when BOTH CancellationProof and LedgerRefundConfirmation are valid."""
+        """Confirm storno ONLY when BOTH CancellationProof and independent LedgerRefundConfirmation are valid."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {
             "action": "confirm_storno",
             "cancellation_proof": cancellation_proof,
@@ -1930,10 +2463,8 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
-        if self.state != ExecutionState.STORNO_SUBMITTING:
-            raise InvalidStateTransitionError(
-                f"Cannot confirm_storno in state {self.state.value}"
-            )
+        self.refresh()
+        self._assert_state_in({ExecutionState.STORNO_SUBMITTING}, "confirm_storno")
 
         cancel_dict, refund_dict = self._resolve_dual_storno_proofs(
             cancellation_proof, ledger_refund, balance_delta
@@ -1962,7 +2493,7 @@ class ExecutionStateMachine:
                 "cancellation_ref": cancel_dict["cancellation_ref"],
                 "ledger_entry_id": refund_dict["ledger_entry_id"],
             },
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -1977,11 +2508,16 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record uncertain storno submit outcome: STORNO_SUBMITTING -> STORNO_UNCERTAIN."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "mark_storno_uncertain", "reason": reason}
         replay = self.journal.replay_if_committed(command_id, {"STORNO_UNCERTAIN"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
+
+        self.refresh()
+        self._assert_state_in({ExecutionState.STORNO_SUBMITTING}, "mark_storno_uncertain")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             r["uncertain_phase"] = "STORNO"
@@ -1999,7 +2535,7 @@ class ExecutionStateMachine:
             runtime_updater=_upd,
             intent_status_update=("STORNO", "UNCERTAIN"),
             result_builder=lambda st, r: {"state": st.value, "reason": reason},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -2017,6 +2553,8 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Reconcile STORNO_UNCERTAIN -> STORNO_CONFIRMED (dual proofs) or MANUAL_INTERVENTION_REQUIRED."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {
             "action": "reconcile_storno",
             "cancellation_proof": cancellation_proof,
@@ -2029,10 +2567,8 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
-        if self.state != ExecutionState.STORNO_UNCERTAIN:
-            raise InvalidStateTransitionError(
-                f"Cannot reconcile_storno in state {self.state.value}"
-            )
+        self.refresh()
+        self._assert_state_in({ExecutionState.STORNO_UNCERTAIN}, "reconcile_storno")
 
         if escalate_reason is not None and escalate_reason.strip():
             def _upd_esc(r: dict[str, Any]) -> dict[str, Any]:
@@ -2049,7 +2585,7 @@ class ExecutionStateMachine:
                 payload=payload,
                 runtime_updater=_upd_esc,
                 intent_status_update=("STORNO", "MANUAL"),
-                recorded_at=now_ts,
+                recorded_at=float(now_ts),
                 crash_hook=crash_hook,
             )
             self.refresh()
@@ -2075,7 +2611,7 @@ class ExecutionStateMachine:
             payload=payload,
             runtime_updater=_upd,
             intent_status_update=("STORNO", "RECONCILED"),
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()
@@ -2090,6 +2626,8 @@ class ExecutionStateMachine:
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Escalate an unresolved/failed execution cleanly to MANUAL_INTERVENTION_REQUIRED."""
+        if not _is_finite_num(now_ts):
+            raise ValueError(f"Invalid now_ts: {now_ts!r}")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reason must be non-empty")
         payload = {"action": "escalate_to_manual", "reason": reason.strip()}
@@ -2098,18 +2636,19 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, replay.state, replay.seq, True, False, replay.result)
 
+        self.refresh()
         allowed = {
+            ExecutionState.LEG1_CONFIRMED,
+            ExecutionState.LEG1_CAPPED,
             ExecutionState.LEG1_UNCERTAIN,
+            ExecutionState.LEG2_RECALC,
             ExecutionState.LEG2_SUBMITTING,
             ExecutionState.LEG2_UNCERTAIN,
             ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
             ExecutionState.STORNO_SUBMITTING,
             ExecutionState.STORNO_UNCERTAIN,
         }
-        if self.state not in allowed:
-            raise InvalidStateTransitionError(
-                f"Cannot escalate_to_manual from state {self.state.value}"
-            )
+        self._assert_state_in(allowed, "escalate_to_manual")
 
         phase_map = {
             ExecutionState.LEG1_UNCERTAIN: "LEG1",
@@ -2135,7 +2674,7 @@ class ExecutionStateMachine:
             runtime_updater=_upd,
             intent_status_update=(phase, "MANUAL") if phase else None,
             result_builder=lambda st, r: {"state": st.value, "reason": reason.strip()},
-            recorded_at=now_ts,
+            recorded_at=float(now_ts),
             crash_hook=crash_hook,
         )
         self.refresh()

@@ -1,7 +1,8 @@
-"""R16 execution policy evaluator (Bratislava hours/DST, caps, spacing, direction, freshness, settlement).
+"""R16 execution policy evaluator (Bratislava hours/DST, caps, holds, spacing, direction, pair risk, freshness, settlement).
 
 Matches repository contracts in ``surebet/execution_policy.py``,
-``surebet/inspector/redesign/bettracker_policy.py``,
+``surebet/inspector/redesign/bettracker_policy.py`` (including ``lab-lean``
+BUG-16 active holds / negative-cap fail-closed and BUG-17 exposure symmetry),
 ``surebet/ingestion/freshness.py``, and ``surebet/settlement_tiers.py``.
 Pure Python stdlib only, 100% offline.
 """
@@ -9,44 +10,114 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .calculator import actual_roi_pct, implied_roi_pct, parse_cents
+from .calculator import (
+    _fraction_floor_decimal_4,
+    parse_price_fraction,
+)
 from .storno import canonical_bookmaker, get_storno_rule
 
 BRATISLAVA_TZ = ZoneInfo("Europe/Bratislava")
 _HM_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+DEFAULT_BLOCKED_BOOKMAKER_PAIRS: tuple[tuple[str, str], ...] = (("Stake", "Synottip"),)
+_MAX_EUR_POLICY = Fraction(1_000_000, 1)
 
 
 class PolicyConfigError(ValueError):
     """Raised when an execution policy configuration is invalid."""
 
 
-def _is_finite_num(value: Any) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(float(value))
-    )
-
-
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def bratislava_local_dt(ts: float) -> datetime:
-    """Convert UTC Unix timestamp (seconds) to Europe/Bratislava aware datetime."""
+def _is_finite_num(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, Fraction):
+        return True
+    if isinstance(value, (int, float)):
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    return False
+
+
+def _to_exact_decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        try:
+            if not math.isfinite(float(value)):
+                return None
+        except OverflowError:
+            return None
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    return None
+
+
+def _to_exact_fraction(value: Any) -> Fraction | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int):
+        return Fraction(value, 1)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        return Fraction(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Fraction(Decimal(str(value)))
+    return None
+
+
+def _normalize_timestamp(ts: float | int | datetime) -> float:
+    """Validate and convert UTC Unix epoch or aware datetime (rejecting naive & nonexistent DST wall times)."""
+    if isinstance(ts, datetime):
+        if ts.tzinfo is None or ts.utcoffset() is None:
+            raise ValueError("Naive datetime is forbidden; provide an aware datetime or UTC Unix timestamp")
+        rt = ts.astimezone(timezone.utc).astimezone(ts.tzinfo)
+        if rt.replace(tzinfo=None) != ts.replace(tzinfo=None):
+            raise ValueError(f"Nonexistent DST wall time is forbidden: {ts!r}")
+        return ts.timestamp()
     if not _is_finite_num(ts):
         raise ValueError(f"Invalid timestamp: {ts!r}")
-    return datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone(BRATISLAVA_TZ)
+    return float(ts)
 
 
-def bratislava_day_bounds(ts: float) -> tuple[float, float]:
+def bratislava_local_dt(ts: float | int | datetime) -> datetime:
+    """Convert UTC Unix timestamp or aware datetime to Europe/Bratislava aware datetime."""
+    if isinstance(ts, datetime):
+        _normalize_timestamp(ts)
+        return ts.astimezone(BRATISLAVA_TZ)
+    if not _is_finite_num(ts):
+        raise ValueError(f"Invalid timestamp: {ts!r}")
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone(BRATISLAVA_TZ)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError(f"Invalid timestamp: {ts!r}") from exc
+
+
+def bratislava_day_bounds(ts: float | int | datetime) -> tuple[float, float]:
     """Return ``(day_start_ts, next_day_start_ts)`` for Europe/Bratislava day containing ``ts``.
 
     Handles 23-hour spring-forward and 25-hour fall-back DST transition days accurately.
@@ -59,8 +130,10 @@ def bratislava_day_bounds(ts: float) -> tuple[float, float]:
     return (start_dt.timestamp(), end_dt.timestamp())
 
 
-def is_within_active_hours(ts: float, start_hm: str, end_hm: str) -> tuple[bool, str]:
+def is_within_active_hours(ts: float | int | datetime, start_hm: str, end_hm: str) -> tuple[bool, str]:
     """Evaluate ``[start_hm, end_hm)`` in Europe/Bratislava, including overnight windows."""
+    if not isinstance(start_hm, str) or not isinstance(end_hm, str):
+        raise PolicyConfigError(f"Invalid HH:MM window types: {start_hm!r}..{end_hm!r}")
     if not _HM_RE.fullmatch(start_hm) or not _HM_RE.fullmatch(end_hm):
         raise PolicyConfigError(f"Invalid HH:MM window: {start_hm!r}..{end_hm!r}")
     if start_hm == end_hm:
@@ -69,6 +142,47 @@ def is_within_active_hours(ts: float, start_hm: str, end_hm: str) -> tuple[bool,
     if start_hm < end_hm:
         return (start_hm <= hm < end_hm, hm)
     return (hm >= start_hm or hm < end_hm, hm)
+
+
+def _normalize_blocked_pairs(raw: Any) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Iterable):
+        raise PolicyConfigError("blocked_bookmaker_pairs must be an iterable of 2-bookmaker pairs")
+    pairs: set[tuple[str, str]] = set()
+    for item in raw:
+        if isinstance(item, (str, bytes)) or not isinstance(item, Iterable):
+            raise PolicyConfigError(f"Invalid blocked bookmaker pair: {item!r}")
+        members = list(item)
+        if len(members) != 2:
+            raise PolicyConfigError(f"Each blocked pair must have exactly 2 bookmakers, got {item!r}")
+        try:
+            c1 = canonical_bookmaker(members[0])
+            c2 = canonical_bookmaker(members[1])
+        except (TypeError, ValueError) as exc:
+            raise PolicyConfigError(f"Invalid bookmaker in blocked_bookmaker_pairs: {item!r}") from exc
+        if c1.casefold() == c2.casefold():
+            raise PolicyConfigError(f"Blocked pair must contain 2 distinct bookmakers, got {item!r}")
+        a, b = sorted((c1, c2))
+        pairs.add((a, b))
+    return tuple(sorted(pairs))
+
+
+def _parse_r16_exact_eur_cents(value: Any, *, field_name: str, min_eur: Fraction, max_eur: Fraction) -> int:
+    """Validate R16 EUR setting with exact cent precision (BUG-12 & BUG-16)."""
+    if isinstance(value, bool):
+        raise PolicyConfigError(f"{field_name} cannot be a boolean")
+    if not isinstance(value, (int, float, Decimal, Fraction)):
+        raise PolicyConfigError(f"{field_name} must be numeric, got {value!r}")
+    rat = _to_exact_fraction(value)
+    if rat is None:
+        raise PolicyConfigError(f"{field_name} must be finite, got {value!r}")
+    if rat < min_eur or rat > max_eur:
+        raise PolicyConfigError(f"{field_name} out of allowed bounds [{min_eur}, {max_eur}]: {value!r}")
+    scaled = rat * 100
+    if scaled.denominator != 1:
+        raise PolicyConfigError(f"{field_name} must have exact cent precision (<= 2 decimals), got {value!r}")
+    return int(scaled.numerator)
 
 
 @dataclass(frozen=True)
@@ -90,11 +204,13 @@ class ExecutionPolicy:
     high_roi_reconfirm_max_age_sec: float = 15.0
     clock_ahead_sec: float = 5.0
     require_verified_completed_settlement: bool = True
-    require_online_cancellable_leg1: bool = False
+    require_online_cancellable_leg1: bool = True
     block_jurisdiction_blocked: bool = False
     require_review_approval_for_incomparable: bool = False
     enforce_storno_window_before_leg2: bool = True
     storno_safety_margin_sec: float = 0.0
+    blocked_bookmaker_pairs: tuple[tuple[str, str], ...] = DEFAULT_BLOCKED_BOOKMAKER_PAIRS
+    kill_switch_active: bool = False
 
     def __post_init__(self) -> None:
         if self.daily_ticket_limit is not None:
@@ -122,6 +238,7 @@ class ExecutionPolicy:
             "block_jurisdiction_blocked",
             "require_review_approval_for_incomparable",
             "enforce_storno_window_before_leg2",
+            "kill_switch_active",
         ):
             if type(getattr(self, bname)) is not bool:
                 raise PolicyConfigError(f"{bname} must be a bool")
@@ -138,10 +255,12 @@ class ExecutionPolicy:
             val = getattr(self, fname)
             if not _is_finite_num(val) or float(val) <= 0:
                 raise PolicyConfigError(f"{fname} must be a positive finite number")
-        if self.high_profit_max_age_sec > self.max_odds_age_sec:
+        if _to_exact_fraction(self.high_profit_max_age_sec) > _to_exact_fraction(self.max_odds_age_sec):  # type: ignore[operator]
             raise PolicyConfigError("high_profit_max_age_sec cannot exceed max_odds_age_sec")
-        if self.high_roi_reconfirm_max_age_sec > self.max_odds_age_sec:
+        if _to_exact_fraction(self.high_roi_reconfirm_max_age_sec) > _to_exact_fraction(self.max_odds_age_sec):  # type: ignore[operator]
             raise PolicyConfigError("high_roi_reconfirm_max_age_sec cannot exceed max_odds_age_sec")
+        norm_pairs = _normalize_blocked_pairs(self.blocked_bookmaker_pairs)
+        object.__setattr__(self, "blocked_bookmaker_pairs", norm_pairs)
 
     @classmethod
     def from_r16_dict(cls, raw: Mapping[str, Any]) -> ExecutionPolicy:
@@ -161,11 +280,15 @@ class ExecutionPolicy:
         if not _is_strict_int(spacing_min) or not 0 <= spacing_min <= 1440:
             raise PolicyConfigError("spacing must be int minutes in 0..1440")
 
-        leg_cents = parse_cents(raw["leg_limit"]) if raw["leg_limit"] != 0 else 0
-        daily_cap_cents = parse_cents(raw["daily_cap"]) if raw["daily_cap"] != 0 else 0
-        stake_cents = parse_cents(raw["stake"])
-        if leg_cents is None or daily_cap_cents is None or stake_cents is None or stake_cents <= 0:
-            raise PolicyConfigError("Invalid EUR cap values in R16 policy")
+        leg_cents = _parse_r16_exact_eur_cents(
+            raw["leg_limit"], field_name="leg_limit", min_eur=Fraction(0, 1), max_eur=_MAX_EUR_POLICY
+        )
+        daily_cap_cents = _parse_r16_exact_eur_cents(
+            raw["daily_cap"], field_name="daily_cap", min_eur=Fraction(0, 1), max_eur=_MAX_EUR_POLICY
+        )
+        stake_cents = _parse_r16_exact_eur_cents(
+            raw["stake"], field_name="stake", min_eur=Fraction(1, 1), max_eur=_MAX_EUR_POLICY
+        )
 
         return cls(
             daily_ticket_limit=daily_limit,
@@ -225,6 +348,18 @@ class AcceptedTicketRecord:
 
 
 @dataclass(frozen=True)
+class ActiveHoldRecord:
+    """Active in-flight hold on another open execution for prospective daily limit/cap safety (BUG-16)."""
+
+    op_id: str
+    stake_cents: int
+    currency: str = "EUR"
+    bookmaker: str = ""
+    ticket_count: int = 1
+    kind: str = "reserved"
+
+
+@dataclass(frozen=True)
 class OpenExposure:
     """Currently open ticket exposure on an event/bookmaker for direction safety."""
 
@@ -254,10 +389,13 @@ class PolicyEvaluation:
     blocks: tuple[PolicyIssue, ...]
     warnings: tuple[PolicyIssue, ...]
     requires_review: bool
-    effective_roi_pct: float | None
+    effective_roi_pct: Decimal | None
     daily_accepted_count: int
     daily_turnover_cents: int
     last_external_accepted_at: float | None
+    active_held_count: int = 0
+    active_held_turnover_cents: int = 0
+    effective_roi_fraction: Fraction | None = None
 
     @property
     def block_codes(self) -> tuple[str, ...]:
@@ -268,42 +406,55 @@ class PolicyEvaluation:
         return tuple(w.code for w in self.warnings)
 
 
+def _exposure_book_key(name: Any) -> str | None:
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return canonical_bookmaker(name).casefold()
+
+
+def _outcome_dir(outcome: Any) -> str:
+    """Exact port of ``lab-lean`` ``72579e8`` ``_outcome_dir`` (BUG-17)."""
+    if not isinstance(outcome, str) or not outcome.strip():
+        return "unknown"
+    o = outcome.strip().lower()
+    if o in ("12", "home_or_away", "away_or_home"):
+        return "unknown"
+    if o in ("1x", "home_or_draw", "draw_or_home"):
+        return "home"
+    if o in ("x2", "draw_or_away", "away_or_draw"):
+        return "away"
+    if o in ("1", "1w", "home") or o.startswith("home"):
+        return "home"
+    if o in ("2", "2w", "away") or o.startswith("away"):
+        return "away"
+    if o in ("x", "draw"):
+        return "draw"
+    return "unknown"
+
+
 def extract_direction(semantics: Mapping[str, Any] | None, outcome: str | None = None) -> str:
     """Extract team direction ('home', 'away', 'draw', or 'unknown').
 
-    Matches ``surebet/inspector/redesign/bettracker_policy.py::direction`` 100%.
+    Matches ``lab-lean`` ``surebet/inspector/redesign/bettracker_policy.py::direction`` (BUG-17) 100%.
     """
     if not isinstance(semantics, Mapping):
-        if isinstance(outcome, str):
-            o = outcome.strip().lower()
-            if o in ("1", "1w", "home") or o.startswith("home"):
-                return "home"
-            if o in ("2", "2w", "away") or o.startswith("away"):
-                return "away"
-            if o in ("x", "draw"):
-                return "draw"
-        return "unknown"
+        return _outcome_dir(outcome)
 
     fam = semantics.get("family")
     if fam in ("winner", "draw_no_bet", "handicap"):
-        if isinstance(outcome, str) and outcome:
-            o = outcome.strip().lower()
-            if o in ("home", "1", "1w") or o.startswith("home"):
-                return "home"
-            if o in ("away", "2", "2w") or o.startswith("away"):
-                return "away"
-            if o in ("draw", "x"):
-                return "draw"
+        d = _outcome_dir(outcome)
+        if d != "unknown":
+            return d
         side = semantics.get("side")
         if side in ("home", "away"):
             return side
         return "unknown"
 
     if fam == "double_chance" and isinstance(outcome, str):
-        o = outcome.strip().upper()
-        if o == "1X":
+        o = outcome.strip().lower()
+        if o in ("1x", "home_or_draw", "draw_or_home"):
             return "home"
-        if o == "X2":
+        if o in ("x2", "draw_or_away", "away_or_draw"):
             return "away"
         return "unknown"
 
@@ -316,6 +467,37 @@ def _ev_attr(ev: EventIdentity | Mapping[str, Any], key: str, default: Any = Non
     return getattr(ev, key, default)
 
 
+def _norm_team(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip().casefold()
+    return s or None
+
+
+def _norm_sport(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip().casefold()
+    return s or None
+
+
+def _is_swapped_orientation(ev_a: EventIdentity | Mapping[str, Any], ev_b: EventIdentity | Mapping[str, Any]) -> bool:
+    """Return True iff two event representations have swapped (home, away) orientation (BUG-17)."""
+    ah, aa = _norm_team(_ev_attr(ev_a, "home")), _norm_team(_ev_attr(ev_a, "away"))
+    bh, ba = _norm_team(_ev_attr(ev_b, "home")), _norm_team(_ev_attr(ev_b, "away"))
+    return bool(ah and aa and bh and ba and ah != aa and ah == ba and aa == bh)
+
+
+def _align_dir(direction: str, swapped: bool) -> str:
+    if not swapped:
+        return direction
+    if direction == "home":
+        return "away"
+    if direction == "away":
+        return "home"
+    return direction
+
+
 def _book_fixture_pairs(ev: EventIdentity | Mapping[str, Any]) -> set[tuple[str, str]]:
     legs = _ev_attr(ev, "legs", ()) or ()
     pairs: set[tuple[str, str]] = set()
@@ -326,13 +508,14 @@ def _book_fixture_pairs(ev: EventIdentity | Mapping[str, Any]) -> set[tuple[str,
         else:
             bm = getattr(leg, "bookmaker", None)
             fx = getattr(leg, "fixture", None)
-        if isinstance(bm, str) and bm.strip() and isinstance(fx, str) and fx.strip():
-            pairs.add((canonical_bookmaker(bm), fx.strip()))
+        cb = _exposure_book_key(bm)
+        if cb and isinstance(fx, str) and fx.strip():
+            pairs.add((cb, fx.strip()))
     return pairs
 
 
 def same_event(ev_a: EventIdentity | Mapping[str, Any], ev_b: EventIdentity | Mapping[str, Any]) -> bool:
-    """Check strict event identity match via exact IDs or (bookmaker, fixture) link."""
+    """Check strict event identity match via exact IDs, swapped-orientation tuple, or (bookmaker, fixture) link."""
     ea_id = _ev_attr(ev_a, "event_id")
     eb_id = _ev_attr(ev_b, "event_id")
     if ea_id and eb_id and ea_id == eb_id:
@@ -343,9 +526,22 @@ def same_event(ev_a: EventIdentity | Mapping[str, Any], ev_b: EventIdentity | Ma
     if ca_id and cb_id and ca_id == cb_id:
         return True
 
-    ta = (_ev_attr(ev_a, "sport"), _ev_attr(ev_a, "home"), _ev_attr(ev_a, "away"), _ev_attr(ev_a, "start"))
-    tb = (_ev_attr(ev_b, "sport"), _ev_attr(ev_b, "home"), _ev_attr(ev_b, "away"), _ev_attr(ev_b, "start"))
-    if ta[0] and ta[1] and ta[2] and ta[3] is not None and ta == tb:
+    sa, sb = _norm_sport(_ev_attr(ev_a, "sport")), _norm_sport(_ev_attr(ev_b, "sport"))
+    ah, aa = _norm_team(_ev_attr(ev_a, "home")), _norm_team(_ev_attr(ev_a, "away"))
+    bh, ba = _norm_team(_ev_attr(ev_b, "home")), _norm_team(_ev_attr(ev_b, "away"))
+    st_a, st_b = _ev_attr(ev_a, "start"), _ev_attr(ev_b, "start")
+    if (
+        sa
+        and sb
+        and sa == sb
+        and ah
+        and aa
+        and bh
+        and ba
+        and st_a is not None
+        and st_a == st_b
+        and ((ah, aa) == (bh, ba) or (ah, aa) == (ba, bh))
+    ):
         return True
 
     pairs_a = _book_fixture_pairs(ev_a)
@@ -382,57 +578,98 @@ def _event_to_mapping_with_legs(
     }
 
 
-def _compute_effective_roi_pct(
+def _compute_effective_roi_fraction(
     legs: Sequence[LegQuote],
     stakes_cents: Sequence[int] | None,
-    explicit_roi_pct: float | None,
-) -> float | None:
+    explicit_roi_pct: float | int | Decimal | Fraction | None,
+) -> tuple[Fraction | None, bool]:
+    """Compute exact rational effective ROI% as ``max(explicit, implied, actual)`` across all >= 2 legs.
+
+    Returns ``(roi_fraction, explicit_invalid)``. Never lets a lower explicit ROI hide a higher
+    implied/actual ROI or bypass >=10% / >=20% freshness gates.
+    """
+    candidates: list[Fraction] = []
     if explicit_roi_pct is not None:
-        if not _is_finite_num(explicit_roi_pct):
-            return None
-        return float(explicit_roi_pct)
-    if len(legs) == 2:
-        imp = implied_roi_pct(legs[0].price, legs[1].price)
-        act: Decimal | None = None
-        if stakes_cents is not None and len(stakes_cents) == 2:
-            act = actual_roi_pct(stakes_cents[0], legs[0].price, stakes_cents[1], legs[1].price)
-        vals = [v for v in (imp, act) if v is not None]
-        if vals:
-            return float(max(vals))
-    return None
+        exp_frac = _to_exact_fraction(explicit_roi_pct)
+        if exp_frac is None:
+            return None, True
+        candidates.append(exp_frac)
+
+    if len(legs) >= 2:
+        f_prices = [parse_price_fraction(lg.price) for lg in legs]
+        if all(fp is not None for fp in f_prices):
+            inv_sum = sum((Fraction(1, 1) / fp for fp in f_prices), Fraction(0, 1))  # type: ignore[operator]
+            if inv_sum > 0:
+                imp = (Fraction(1, 1) / inv_sum - Fraction(1, 1)) * 100
+                candidates.append(imp)
+            if (
+                stakes_cents is not None
+                and len(stakes_cents) == len(legs)
+                and all(_is_strict_int(s) and s > 0 for s in stakes_cents)
+            ):
+                total = sum(stakes_cents)
+                nets = [
+                    math.floor(Fraction(s) * (fp - 1) - Fraction(total - s))  # type: ignore[operator]
+                    for s, fp in zip(stakes_cents, f_prices)
+                ]
+                candidates.append(Fraction(min(nets) * 100, total))
+
+    return (max(candidates) if candidates else None), False
 
 
 def evaluate_policy(
     policy: ExecutionPolicy,
     legs: Sequence[LegQuote],
-    now_ts: float,
+    now_ts: float | int | datetime,
     *,
     stakes_cents: Sequence[int] | None = None,
     accepted_leg_indices: set[int] | frozenset[int] = frozenset(),
     current_op_id: str = "",
     event: EventIdentity | Mapping[str, Any] | None = None,
     accepted_tickets: Sequence[AcceptedTicketRecord] = (),
+    active_holds: Sequence[ActiveHoldRecord] = (),
     open_exposures: Sequence[OpenExposure] = (),
     detected_at: float | None = None,
-    roi_pct: float | None = None,
+    roi_pct: float | int | Decimal | Fraction | None = None,
     settlement_completed: str | None = "verified",
     settlement_status: str | None = None,
     identity_verified: bool = True,
     is_live: bool = False,
     review_approved: bool = False,
+    kill_switch_active: bool = False,
     daily_accepted_count_override: int | None = None,
     daily_turnover_cents_override: int | None = None,
     last_external_accepted_at_override: float | None = None,
 ) -> PolicyEvaluation:
-    """Evaluate all R16 policy, exposure, freshness, and settlement gates fail-closed."""
+    """Evaluate all R16 policy, hold, pair-risk, exposure, freshness, kill-switch, and settlement gates fail-closed."""
     if not isinstance(policy, ExecutionPolicy):
         raise TypeError("policy must be an ExecutionPolicy")
-    if not _is_finite_num(now_ts):
+    if type(kill_switch_active) is not bool:
+        raise TypeError("kill_switch_active must be a bool")
+    norm_now_ts = _normalize_timestamp(now_ts)
+    d_now = _to_exact_decimal(norm_now_ts)
+    if d_now is None:
         raise ValueError(f"now_ts must be finite, got {now_ts!r}")
+
+    # Validate accepted_leg_indices fail-closed (no bools, no out-of-range indices).
+    accepted_set: set[int] = set()
+    for raw_idx in accepted_leg_indices:
+        if not _is_strict_int(raw_idx) or not (0 <= raw_idx < len(legs)):
+            raise ValueError(f"Invalid index in accepted_leg_indices: {raw_idx!r}")
+        accepted_set.add(raw_idx)
 
     blocks: list[PolicyIssue] = []
     warnings: list[PolicyIssue] = []
     requires_review = False
+
+    # Master fail-closed kill-switch: blocks new entries (no leg accepted yet) without stranding open Leg 1s.
+    if (policy.kill_switch_active or kill_switch_active) and not accepted_set:
+        blocks.append(
+            PolicyIssue(
+                "policy_kill_switch",
+                "Execution kill-switch is active; new executions are blocked",
+            )
+        )
 
     if policy.two_leg_only and len(legs) != 2:
         blocks.append(PolicyIssue("policy_two_only", "Execution policy requires exactly 2 legs", {"count": len(legs)}))
@@ -446,16 +683,19 @@ def evaluate_policy(
     if not identity_verified:
         blocks.append(PolicyIssue("identity_unverified", "Opportunity identity is not verified"))
 
-    if policy.require_verified_completed_settlement:
-        if settlement_completed == "incompatible" or settlement_status == "incompatible":
-            blocks.append(
-                PolicyIssue(
-                    "settlement_completed_incompatible",
-                    "Settlement rules are incompatible",
-                    {"settlement_completed": settlement_completed, "settlement_status": settlement_status},
-                )
+    # Settlement compatibility gate: ALWAYS block incompatible regardless of require_verified_completed_settlement.
+    sc_norm = settlement_completed.strip().lower() if isinstance(settlement_completed, str) else None
+    ss_norm = settlement_status.strip().lower() if isinstance(settlement_status, str) else None
+    if sc_norm == "incompatible" or ss_norm == "incompatible":
+        blocks.append(
+            PolicyIssue(
+                "settlement_completed_incompatible",
+                "Settlement rules are incompatible",
+                {"settlement_completed": settlement_completed, "settlement_status": settlement_status},
             )
-        elif settlement_completed != "verified":
+        )
+    elif policy.require_verified_completed_settlement:
+        if sc_norm != "verified":
             blocks.append(
                 PolicyIssue(
                     "settlement_completed_unverified",
@@ -463,6 +703,34 @@ def evaluate_policy(
                     {"settlement_completed": settlement_completed},
                 )
             )
+        elif ss_norm is not None and ss_norm not in ("verified", "compatible"):
+            blocks.append(
+                PolicyIssue(
+                    "settlement_status_unverified",
+                    "Settlement status must be 'verified' or 'compatible'",
+                    {"settlement_status": settlement_status},
+                )
+            )
+
+    # Pair risk block (e.g. Stake x SYNOTtip — symmetric, canonical/alias-safe).
+    if legs and policy.blocked_bookmaker_pairs:
+        blocked_set = {frozenset((a.casefold(), b.casefold())) for a, b in policy.blocked_bookmaker_pairs}
+        canon_books = [canonical_bookmaker(lg.bookmaker) for lg in legs]
+        seen_blocked: set[tuple[str, str]] = set()
+        for i in range(len(canon_books)):
+            for j in range(i + 1, len(canon_books)):
+                pair_key = frozenset((canon_books[i].casefold(), canon_books[j].casefold()))
+                if pair_key in blocked_set:
+                    label = tuple(sorted((canon_books[i], canon_books[j])))
+                    if label not in seen_blocked:
+                        seen_blocked.add(label)
+                        blocks.append(
+                            PolicyIssue(
+                                "policy_blocked_pair",
+                                f"High-risk bookmaker pair {label[0]} x {label[1]} is blocked",
+                                {"pair": list(label)},
+                            )
+                        )
 
     if stakes_cents is None or len(stakes_cents) != len(legs) or any(
         not _is_strict_int(s) or s <= 0 for s in stakes_cents
@@ -477,21 +745,29 @@ def evaluate_policy(
             daily_accepted_count=0,
             daily_turnover_cents=0,
             last_external_accepted_at=None,
+            active_held_count=0,
+            active_held_turnover_cents=0,
+            effective_roi_fraction=None,
         )
 
-    accepted_set = {i for i in accepted_leg_indices if 0 <= i < len(legs)}
     remaining_indices = [i for i in range(len(legs)) if i not in accepted_set]
     remaining_count = len(remaining_indices)
     remaining_cents = sum(stakes_cents[i] for i in remaining_indices)
 
     for idx in remaining_indices:
         leg = legs[idx]
+        if parse_price_fraction(leg.price) is None:
+            blocks.append(PolicyIssue("invalid_leg_price", "Leg odds must be finite and strictly > 1", {"leg": idx}))
         if leg.currency != "EUR":
             blocks.append(PolicyIssue("policy_non_eur_currency", "Only EUR legs are permitted", {"leg": idx, "currency": leg.currency}))
         if leg.status != "open":
             blocks.append(PolicyIssue("selection_unavailable", "Leg selection is not open", {"leg": idx, "status": leg.status}))
-        if leg.event_start_at is not None and float(now_ts) >= float(leg.event_start_at):
-            blocks.append(PolicyIssue("event_already_started", "Event has already started", {"leg": idx}))
+        if leg.event_start_at is not None:
+            d_start = _to_exact_decimal(leg.event_start_at)
+            if d_start is None:
+                blocks.append(PolicyIssue("invalid_event_start", "Invalid non-finite event_start_at", {"leg": idx}))
+            elif d_now >= d_start:
+                blocks.append(PolicyIssue("event_already_started", "Event has already started", {"leg": idx}))
 
     # Per-leg and per-arb caps (already accepted legs are preserved, total cap still bounded).
     if policy.per_leg_cap_cents is not None and policy.per_leg_cap_cents > 0:
@@ -517,7 +793,7 @@ def evaluate_policy(
 
     # Europe/Bratislava active hours window (handles DST transitions and cross-midnight).
     if policy.active_hours_start is not None and policy.active_hours_end is not None:
-        in_hours, local_hm = is_within_active_hours(now_ts, policy.active_hours_start, policy.active_hours_end)
+        in_hours, local_hm = is_within_active_hours(norm_now_ts, policy.active_hours_start, policy.active_hours_end)
         if not in_hours:
             blocks.append(
                 PolicyIssue(
@@ -527,8 +803,20 @@ def evaluate_policy(
                 )
             )
 
-    # Daily ticket limit, EUR daily turnover cap, and cross-midnight spacing.
-    day_start, day_end = bratislava_day_bounds(now_ts)
+    # Validate overrides fail-closed.
+    if daily_accepted_count_override is not None and (
+        not _is_strict_int(daily_accepted_count_override) or daily_accepted_count_override < 0
+    ):
+        blocks.append(PolicyIssue("invalid_ledger_override", "daily_accepted_count_override must be non-negative int"))
+    if daily_turnover_cents_override is not None and (
+        not _is_strict_int(daily_turnover_cents_override) or daily_turnover_cents_override < 0
+    ):
+        blocks.append(PolicyIssue("invalid_ledger_override", "daily_turnover_cents_override must be non-negative int"))
+    if last_external_accepted_at_override is not None and not _is_finite_num(last_external_accepted_at_override):
+        blocks.append(PolicyIssue("invalid_ledger_override", "last_external_accepted_at_override must be finite"))
+
+    # Daily ticket limit, EUR daily turnover cap, active other-op holds (BUG-16), and cross-midnight spacing.
+    day_start, day_end = bratislava_day_bounds(norm_now_ts)
     include_self_in_daily = bool(accepted_set)
     computed_count = 0
     computed_turnover = 0
@@ -545,44 +833,87 @@ def evaluate_policy(
             if rec.currency == "EUR":
                 computed_turnover += rec.stake_cents
 
-    daily_count = computed_count if daily_accepted_count_override is None else daily_accepted_count_override
-    daily_turnover = computed_turnover if daily_turnover_cents_override is None else daily_turnover_cents_override
-    last_ext = computed_last_ext if last_external_accepted_at_override is None else last_external_accepted_at_override
+    held_count = 0
+    held_turnover_cents = 0
+    for hold in active_holds:
+        if (
+            not _is_strict_int(hold.stake_cents)
+            or hold.stake_cents < 0
+            or not _is_strict_int(hold.ticket_count)
+            or hold.ticket_count < 0
+        ):
+            blocks.append(PolicyIssue("invalid_hold_record", "Invalid active hold record"))
+            break
+        if current_op_id and hold.op_id == current_op_id:
+            continue
+        if hold.kind == "legacy_unknown" or hold.stake_cents == 0 or hold.ticket_count == 0:
+            continue
+        held_count += hold.ticket_count
+        if hold.currency == "EUR":
+            held_turnover_cents += hold.stake_cents
 
-    if policy.daily_ticket_limit is not None and daily_count + remaining_count > policy.daily_ticket_limit:
+    daily_count = (
+        computed_count
+        if (daily_accepted_count_override is None or not _is_strict_int(daily_accepted_count_override) or daily_accepted_count_override < 0)
+        else daily_accepted_count_override
+    )
+    daily_turnover = (
+        computed_turnover
+        if (daily_turnover_cents_override is None or not _is_strict_int(daily_turnover_cents_override) or daily_turnover_cents_override < 0)
+        else daily_turnover_cents_override
+    )
+    last_ext = (
+        computed_last_ext
+        if (last_external_accepted_at_override is None or not _is_finite_num(last_external_accepted_at_override))
+        else float(last_external_accepted_at_override)
+    )
+
+    if policy.daily_ticket_limit is not None and daily_count + held_count + remaining_count > policy.daily_ticket_limit:
         blocks.append(
             PolicyIssue(
                 "policy_daily_limit",
                 "Daily ticket limit exceeded",
-                {"used": daily_count, "needed": remaining_count, "limit": policy.daily_ticket_limit},
+                {
+                    "used": daily_count,
+                    "held": held_count,
+                    "needed": remaining_count,
+                    "limit": policy.daily_ticket_limit,
+                },
             )
         )
 
     if (
         policy.daily_turnover_cap_cents is not None
         and policy.daily_turnover_cap_cents > 0
-        and daily_turnover + remaining_cents > policy.daily_turnover_cap_cents
+        and daily_turnover + held_turnover_cents + remaining_cents > policy.daily_turnover_cap_cents
     ):
         blocks.append(
             PolicyIssue(
                 "policy_daily_cap",
                 "Daily EUR turnover cap exceeded",
-                {"turnover_cents": daily_turnover, "needed_cents": remaining_cents, "cap_cents": policy.daily_turnover_cap_cents},
+                {
+                    "turnover_cents": daily_turnover,
+                    "held_cents": held_turnover_cents,
+                    "needed_cents": remaining_cents,
+                    "cap_cents": policy.daily_turnover_cap_cents,
+                },
             )
         )
 
     if policy.spacing_sec > 0 and last_ext is not None:
-        elapsed = float(now_ts) - float(last_ext)
-        if elapsed < float(policy.spacing_sec):
+        d_last = _to_exact_decimal(last_ext)
+        assert d_last is not None
+        d_elapsed = d_now - d_last
+        if d_elapsed < Decimal(policy.spacing_sec):
             blocks.append(
                 PolicyIssue(
                     "policy_spacing",
                     "Minimum spacing between accepted operations not satisfied",
-                    {"elapsed_sec": elapsed, "required_sec": policy.spacing_sec},
+                    {"elapsed_sec": float(d_elapsed), "required_sec": policy.spacing_sec},
                 )
             )
 
-    # Bookmaker storno / jurisdiction advisories (or optional hard blocks).
+    # Bookmaker storno / jurisdiction advisories (or hard blocks).
     if legs:
         leg1_rule = get_storno_rule(legs[0].bookmaker)
         if not (leg1_rule.is_verified_online_cancellable and legs[0].storno_verified and legs[0].storno_activated and not legs[0].is_live):
@@ -609,109 +940,161 @@ def evaluate_policy(
                 else:
                     warnings.append(issue)
 
-    # Same-bookmaker same-match direction exposure check.
+    # Same-bookmaker same-match direction exposure check (BUG-17: intra-op + swapped orientation + multi-leg).
+    my_by_book: dict[str, set[str]] = {}
+    my_book_label: dict[str, str] = {}
+    for leg in legs:
+        cb = _exposure_book_key(leg.bookmaker)
+        if cb:
+            my_by_book.setdefault(cb, set()).add(extract_direction(leg.semantics, leg.outcome))
+            my_book_label.setdefault(cb, canonical_bookmaker(leg.bookmaker))
+
+    # Intra-operation opposite legs on the same canonical bookmaker are ALWAYS blocked.
+    for cb, dirs in my_by_book.items():
+        concrete = sorted(d for d in dirs if d in ("home", "away", "draw"))
+        if len(concrete) > 1:
+            blocks.append(
+                PolicyIssue(
+                    "same_direction_opposite",
+                    "Opposite betting directions on same bookmaker within one operation",
+                    {"bookmaker": my_book_label[cb], "directions": concrete},
+                )
+            )
+
     if open_exposures:
         base_ev = _event_to_mapping_with_legs(event, legs)
-        my_by_book: dict[str, set[str]] = {}
-        for leg in legs:
-            cb = canonical_bookmaker(leg.bookmaker)
-            my_by_book.setdefault(cb, set()).add(extract_direction(leg.semantics, leg.outcome))
-
         for exp in open_exposures:
-            if exp.op_id == current_op_id or exp.open_cents <= 0:
+            if (current_op_id and exp.op_id == current_op_id) or exp.open_cents <= 0:
                 continue
             exp_ev = _event_to_mapping_with_legs(exp.event, None, extra_book=exp.bookmaker, extra_fixture=exp.fixture)
             if not same_event(exp_ev, base_ev):
                 continue
-            cb = canonical_bookmaker(exp.bookmaker)
+            cb = _exposure_book_key(exp.bookmaker)
+            if not cb:
+                continue
+            cb_label = canonical_bookmaker(exp.bookmaker)
             if cb not in my_by_book:
                 warnings.append(
                     PolicyIssue(
                         "same_direction_disjoint_books",
                         "Open exposure exists on same event at a different bookmaker",
-                        {"bookmaker": cb, "op_id": exp.op_id},
+                        {"bookmaker": cb_label, "op_id": exp.op_id},
                     )
                 )
                 continue
-            old_dir = extract_direction(exp.semantics, exp.outcome)
-            if old_dir == "unknown":
+
+            old_dirs: set[str] = set()
+            direct_old = extract_direction(exp.semantics, exp.outcome)
+            if direct_old != "unknown":
+                old_dirs.add(direct_old)
+            else:
                 ev_legs = _ev_attr(exp.event, "legs", ()) or ()
-                dirs = set()
                 for el in ev_legs:
                     el_book = el.get("bookmaker") if isinstance(el, Mapping) else getattr(el, "bookmaker", None)
-                    if isinstance(el_book, str) and canonical_bookmaker(el_book) == cb:
+                    if _exposure_book_key(el_book) == cb:
                         el_sem = el.get("semantics") if isinstance(el, Mapping) else getattr(el, "semantics", None)
                         el_out = el.get("outcome") if isinstance(el, Mapping) else getattr(el, "outcome", None)
-                        dirs.add(extract_direction(el_sem, el_out))
-                if len(dirs) == 1:
-                    old_dir = next(iter(dirs))
+                        old_dirs.add(extract_direction(el_sem, el_out))
+                if not old_dirs:
+                    old_dirs.add("unknown")
 
+            swapped = _is_swapped_orientation(exp_ev, base_ev)
+            aligned_old_dirs = {_align_dir(d, swapped) for d in old_dirs}
             my_dirs = my_by_book[cb]
-            my_dir = next(iter(my_dirs)) if len(my_dirs) == 1 else "unknown"
-            if (
-                my_dir != old_dir
-                and my_dir in ("home", "away", "draw")
-                and old_dir in ("home", "away", "draw")
-            ):
+
+            opposing_pairs = [
+                (md, od)
+                for md in sorted(my_dirs)
+                for od in sorted(aligned_old_dirs)
+                if md in ("home", "away", "draw") and od in ("home", "away", "draw") and md != od
+            ]
+            if opposing_pairs:
+                new_d, open_d = opposing_pairs[0]
                 blocks.append(
                     PolicyIssue(
                         "same_direction_opposite",
                         "Opposite betting direction on same bookmaker and same match",
-                        {"bookmaker": cb, "new_direction": my_dir, "open_direction": old_dir, "op_id": exp.op_id},
+                        {
+                            "bookmaker": cb_label,
+                            "new_direction": new_d,
+                            "open_direction": open_d,
+                            "op_id": exp.op_id,
+                            "swapped_orientation": swapped,
+                        },
                     )
                 )
-            elif my_dir == "unknown" or old_dir == "unknown":
+            elif "unknown" in my_dirs or "unknown" in aligned_old_dirs:
                 requires_review = True
                 issue = PolicyIssue(
                     "same_direction_unknown",
                     "Incomparable direction on same bookmaker and same match requires review",
-                    {"bookmaker": cb, "new_direction": my_dir, "open_direction": old_dir, "op_id": exp.op_id},
+                    {
+                        "bookmaker": cb_label,
+                        "new_directions": sorted(my_dirs),
+                        "open_directions": sorted(aligned_old_dirs),
+                        "op_id": exp.op_id,
+                    },
                 )
                 if policy.require_review_approval_for_incomparable and not review_approved:
                     blocks.append(issue)
                 else:
                     warnings.append(issue)
 
-    # Freshness gate (<= 30s max age; >= 10% -> <= 15s; >= 20% -> post-detection reconfirm <= 15s).
-    effective_roi = _compute_effective_roi_pct(legs, stakes_cents, roi_pct)
-    if effective_roi is not None and effective_roi >= policy.high_roi_reconfirm_threshold_pct:
-        age_limit = policy.high_roi_reconfirm_max_age_sec
+    # Freshness gate (exact Fraction ROI comparison: <= 30s normal; >= 10% -> <= 15s; >= 20% -> post-detection <= 15s).
+    eff_roi_frac, explicit_roi_invalid = _compute_effective_roi_fraction(legs, stakes_cents, roi_pct)
+    if explicit_roi_invalid:
+        blocks.append(PolicyIssue("invalid_roi_pct", "Explicit roi_pct must be a finite numeric value", {"roi_pct": repr(roi_pct)}))
+    eff_roi_dec = _fraction_floor_decimal_4(eff_roi_frac) if eff_roi_frac is not None else None
+
+    hi_reconf_thresh = _to_exact_fraction(policy.high_roi_reconfirm_threshold_pct)
+    hi_profit_thresh = _to_exact_fraction(policy.high_profit_threshold_pct)
+    assert hi_reconf_thresh is not None and hi_profit_thresh is not None
+
+    if eff_roi_frac is not None and eff_roi_frac >= hi_reconf_thresh:
+        d_age_limit = _to_exact_decimal(policy.high_roi_reconfirm_max_age_sec)
         needs_post_detect = True
-    elif effective_roi is not None and effective_roi >= policy.high_profit_threshold_pct:
-        age_limit = policy.high_profit_max_age_sec
+    elif eff_roi_frac is not None and eff_roi_frac >= hi_profit_thresh:
+        d_age_limit = _to_exact_decimal(policy.high_profit_max_age_sec)
         needs_post_detect = False
     else:
-        age_limit = policy.max_odds_age_sec
+        d_age_limit = _to_exact_decimal(policy.max_odds_age_sec)
         needs_post_detect = False
+    assert d_age_limit is not None
+    d_max_odds_age = _to_exact_decimal(policy.max_odds_age_sec)
+    d_clock_ahead = _to_exact_decimal(policy.clock_ahead_sec)
+    assert d_max_odds_age is not None and d_clock_ahead is not None
+
+    d_detected = _to_exact_decimal(detected_at) if detected_at is not None else None
 
     for idx in remaining_indices:
         leg = legs[idx]
-        if leg.confirmed_at is None or not _is_finite_num(leg.confirmed_at):
+        d_conf = _to_exact_decimal(leg.confirmed_at) if leg.confirmed_at is not None else None
+        if d_conf is None:
             blocks.append(
                 PolicyIssue("freshness_missing_confirmed_at", "Missing per-market confirmed_at timestamp", {"leg": idx})
             )
             continue
-        delta = float(now_ts) - float(leg.confirmed_at)
-        if delta < -policy.clock_ahead_sec:
+        d_delta = d_now - d_conf
+        if d_delta < -d_clock_ahead:
             blocks.append(
-                PolicyIssue("freshness_clock_ahead", "Quote confirmation timestamp is ahead of clock", {"leg": idx, "delta_sec": delta})
+                PolicyIssue("freshness_clock_ahead", "Quote confirmation timestamp is ahead of clock", {"leg": idx, "delta_sec": float(d_delta)})
             )
             continue
-        age = max(0.0, delta)
-        if age > age_limit:
+        d_age = d_delta if d_delta > 0 else Decimal(0)
+        if d_age > d_age_limit:
             code = "freshness_stale_high_roi" if needs_post_detect else (
-                "freshness_stale_high_profit" if age_limit < policy.max_odds_age_sec else "freshness_stale"
+                "freshness_stale_high_profit" if d_age_limit < d_max_odds_age else "freshness_stale"
             )
             blocks.append(
-                PolicyIssue(code, "Leg quote age exceeds freshness limit", {"leg": idx, "age_sec": age, "limit_sec": age_limit})
+                PolicyIssue(code, "Leg quote age exceeds freshness limit", {"leg": idx, "age_sec": float(d_age), "limit_sec": float(d_age_limit)})
             )
         if needs_post_detect:
-            if detected_at is None or not _is_finite_num(detected_at) or float(leg.confirmed_at) <= float(detected_at):
+            if d_detected is None or d_conf <= d_detected:
                 blocks.append(
                     PolicyIssue(
                         "freshness_reconfirmation_required",
                         "ROI >= 20% requires fresh confirmation strictly after detection",
-                        {"leg": idx, "confirmed_at": leg.confirmed_at, "detected_at": detected_at, "roi_pct": effective_roi},
+                        {"leg": idx, "confirmed_at": leg.confirmed_at, "detected_at": detected_at, "roi_pct": str(eff_roi_dec)},
                     )
                 )
 
@@ -720,8 +1103,11 @@ def evaluate_policy(
         blocks=tuple(blocks),
         warnings=tuple(warnings),
         requires_review=requires_review,
-        effective_roi_pct=effective_roi,
+        effective_roi_pct=eff_roi_dec,
         daily_accepted_count=daily_count,
         daily_turnover_cents=daily_turnover,
         last_external_accepted_at=last_ext,
+        active_held_count=held_count,
+        active_held_turnover_cents=held_turnover_cents,
+        effective_roi_fraction=eff_roi_frac,
     )

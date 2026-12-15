@@ -6,8 +6,10 @@ Matches the repository contract in ``surebet/inspector/static/assisted.js`` and
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 CANONICAL_BOOKMAKERS: tuple[str, ...] = (
@@ -30,13 +32,16 @@ _BOOKMAKER_ALIASES: dict[str, str] = {
     "nike": "NikeSK",
     "nikesk": "NikeSK",
     "tipos": "Tipos",
+    "tipossk": "Tipos",
     "etipos": "Tipos",
     "tipsport": "TipsportSK",
     "tipsportsk": "TipsportSK",
     "monacobet": "MonacoBetSK",
     "monacobetsk": "MonacoBetSK",
     "synottip": "Synottip",
+    "synottipsk": "Synottip",
     "stake": "Stake",
+    "stakecom": "Stake",
 }
 
 
@@ -222,12 +227,16 @@ STORNO_MATRIX: dict[str, StornoRule] = {
 
 
 def canonical_bookmaker(bookmaker: str) -> str:
-    """Normalize known bookmaker aliases to canonical R16 names; unknowns stay untouched."""
+    """Normalize known bookmaker aliases (including Unicode accents/spacing) to canonical R16 names."""
     if not isinstance(bookmaker, str):
         raise TypeError("bookmaker must be a string")
     cleaned = bookmaker.strip()
     if not cleaned:
         raise ValueError("bookmaker must be non-empty")
+    norm = unicodedata.normalize("NFKD", cleaned)
+    alpha = "".join(c for c in norm.lower() if "a" <= c <= "z")
+    if alpha in _BOOKMAKER_ALIASES:
+        return _BOOKMAKER_ALIASES[alpha]
     return _BOOKMAKER_ALIASES.get(cleaned.lower(), cleaned)
 
 
@@ -304,7 +313,7 @@ def select_leg_order(
     if isinstance(legs, (str, bytes)) or not isinstance(legs, Sequence) or not legs:
         raise ValueError("legs must be a non-empty sequence")
 
-    candidates: list[tuple[int, str, int, str, Any, StornoRule, bool]] = []
+    candidates: list[tuple[int, int, str, int, str, Any, StornoRule, bool]] = []
     for idx, leg in enumerate(legs):
         raw_book = _extract_field(leg, "bookmaker")
         if not isinstance(raw_book, str) or not raw_book.strip():
@@ -325,23 +334,28 @@ def select_leg_order(
 
         if not explicit_verified or is_live:
             effective_rank = 99
-        elif rule.online_conditional and not explicit_activated:
-            # Conditional online storno explicitly unavailable for this leg: never rank ahead of active online storno.
+        elif rule.is_verified_online_cancellable and not explicit_activated:
+            # Online storno explicitly deactivated for this leg: never rank ahead of active online storno.
             effective_rank = 50
         else:
             effective_rank = rule.rank
 
-        candidates.append((effective_rank, canonical, idx, raw_book.strip(), leg, rule, verified_online))
+        # Verified online-cancellable legs ALWAYS sort ahead of non-online-cancellable legs;
+        # within non-online-cancellable legs preserve R16 rule rank (e.g. deactivated rank 1..4 ahead of Stake).
+        priority_group = 0 if verified_online else 1
+        sort_rank = rule.rank if (priority_group == 1 and effective_rank == 50) else effective_rank
+        candidates.append((priority_group, sort_rank, canonical, idx, raw_book.strip(), leg, rule, verified_online))
 
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
-    if require_verified_leg1 and not candidates[0][6]:
+    if require_verified_leg1 and not candidates[0][7]:
         raise ValueError(
-            f"Leg 1 ({candidates[0][1]}) does not have verified online storno capability"
+            f"Leg 1 ({candidates[0][2]}) does not have verified online storno capability"
         )
 
     ordered: list[OrderedLeg] = []
-    for pos, (eff_rank, canonical, orig_idx, raw_book, leg, rule, verified_online) in enumerate(candidates):
+    for pos, (prio_grp, sort_rank, canonical, orig_idx, raw_book, leg, rule, verified_online) in enumerate(candidates):
+        eff_rank = 50 if (prio_grp == 1 and rule.is_verified_online_cancellable and sort_rank == rule.rank) else sort_rank
         ordered.append(
             OrderedLeg(
                 leg=leg,
@@ -371,6 +385,25 @@ class StornoWindowStatus:
     rule: StornoRule
 
 
+def _to_exact_decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        try:
+            if not math.isfinite(float(value)):
+                return None
+        except OverflowError:
+            return None
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    return None
+
+
 def evaluate_storno_window(
     bookmaker: str,
     accepted_at: float,
@@ -395,48 +428,48 @@ def evaluate_storno_window(
         return StornoWindowStatus(False, bookmaker, canonical, "phone_only_online_unavailable", 0.0, None, rule)
     if rule.online != "verified":
         return StornoWindowStatus(False, bookmaker, canonical, "storno_unverified", 0.0, None, rule)
-    if rule.online_conditional and storno_activated is False:
-        return StornoWindowStatus(False, bookmaker, canonical, "conditional_storno_not_activated", 0.0, None, rule)
+    if storno_activated is False:
+        reason = "conditional_storno_not_activated" if rule.online_conditional else "storno_not_activated"
+        return StornoWindowStatus(False, bookmaker, canonical, reason, 0.0, None, rule)
 
-    if (
-        isinstance(accepted_at, bool)
-        or isinstance(now_ts, bool)
-        or not isinstance(accepted_at, (int, float))
-        or not isinstance(now_ts, (int, float))
-        or not math.isfinite(accepted_at)
-        or not math.isfinite(now_ts)
-        or now_ts < accepted_at
-    ):
+    d_acc = _to_exact_decimal(accepted_at)
+    d_now = _to_exact_decimal(now_ts)
+    if d_acc is None or d_now is None or d_now < d_acc:
         return StornoWindowStatus(False, bookmaker, canonical, "invalid_timestamps", None, None, rule)
 
-    if isinstance(safety_margin_sec, bool) or not isinstance(safety_margin_sec, (int, float)) or not math.isfinite(safety_margin_sec) or safety_margin_sec < 0:
+    d_margin = _to_exact_decimal(safety_margin_sec)
+    if d_margin is None or d_margin < 0:
         return StornoWindowStatus(False, bookmaker, canonical, "invalid_safety_margin", None, None, rule)
 
+    d_start: Decimal | None = None
     if event_start_at is not None:
-        if isinstance(event_start_at, bool) or not isinstance(event_start_at, (int, float)) or not math.isfinite(event_start_at):
+        d_start = _to_exact_decimal(event_start_at)
+        if d_start is None:
             return StornoWindowStatus(False, bookmaker, canonical, "invalid_event_start", None, None, rule)
-        if now_ts >= event_start_at:
-            return StornoWindowStatus(False, bookmaker, canonical, "event_already_started", 0.0, float(event_start_at), rule)
+        if d_now >= d_start:
+            return StornoWindowStatus(False, bookmaker, canonical, "event_already_started", 0.0, float(d_start), rule)
 
     if ticket_deadline_at is not None:
-        if isinstance(ticket_deadline_at, bool) or not isinstance(ticket_deadline_at, (int, float)) or not math.isfinite(ticket_deadline_at):
+        d_deadline = _to_exact_decimal(ticket_deadline_at)
+        if d_deadline is None:
             return StornoWindowStatus(False, bookmaker, canonical, "invalid_ticket_deadline", None, None, rule)
-        deadline = float(ticket_deadline_at)
     elif custom_window_sec is not None:
-        if isinstance(custom_window_sec, bool) or not isinstance(custom_window_sec, (int, float)) or not math.isfinite(custom_window_sec) or custom_window_sec <= 0:
+        d_custom = _to_exact_decimal(custom_window_sec)
+        if d_custom is None or d_custom <= 0:
             return StornoWindowStatus(False, bookmaker, canonical, "invalid_storno_window", None, None, rule)
-        deadline = float(accepted_at) + float(custom_window_sec)
+        d_deadline = d_acc + d_custom
     elif rule.window_seconds is not None:
-        deadline = float(accepted_at) + float(rule.window_seconds)
+        d_deadline = d_acc + Decimal(rule.window_seconds)
     elif rule.min_window_seconds is not None:
-        deadline = float(accepted_at) + float(rule.min_window_seconds)
+        d_deadline = d_acc + Decimal(rule.min_window_seconds)
     else:
         return StornoWindowStatus(False, bookmaker, canonical, "storno_window_unknown", None, None, rule)
 
-    if event_start_at is not None:
-        deadline = min(deadline, float(event_start_at))
+    if d_start is not None and d_start < d_deadline:
+        d_deadline = d_start
 
-    remaining = max(0.0, deadline - float(now_ts))
-    if float(now_ts) + float(safety_margin_sec) > deadline:
-        return StornoWindowStatus(False, bookmaker, canonical, "storno_window_expired", remaining, deadline, rule)
-    return StornoWindowStatus(True, bookmaker, canonical, None, remaining, deadline, rule)
+    d_remaining = d_deadline - d_now
+    remaining = float(d_remaining) if d_remaining > 0 else 0.0
+    if d_now + d_margin > d_deadline:
+        return StornoWindowStatus(False, bookmaker, canonical, "storno_window_expired", remaining, float(d_deadline), rule)
+    return StornoWindowStatus(True, bookmaker, canonical, None, remaining, float(d_deadline), rule)

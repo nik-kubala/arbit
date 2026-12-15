@@ -1,7 +1,8 @@
 """Exact integer-cent / Decimal / Fraction whole-euro stake math.
 
-Matches ``surebet/inspector/static/execution.js`` semantics 100% without
-floating-point representation errors. Pure Python stdlib only.
+Matches ``surebet/inspector/static/execution.js`` (including ``lab-lean``
+BUG-07 and BUG-08 exact rational BigInt/Fraction fixes) with zero
+floating-point representation or rounding drift. Pure Python stdlib only.
 """
 from __future__ import annotations
 
@@ -9,12 +10,16 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any
 
-_CENTS_RE = re.compile(r"^(\d+)(?:[.,](\d*))?$")
-_PRICE_RE = re.compile(r"^\d+(?:\.\d+)?$")
+# ASCII-only digit patterns (rejects Unicode digits like Arabic-Indic/superscripts).
+_CENTS_RE = re.compile(r"^([0-9]+)(?:[.,]([0-9]*))?$")
+_SCI_CENTS_RE = re.compile(r"^[0-9]+(?:[.,][0-9]+)?[eE][+-]?[0-9]+$")
+_PRICE_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_SCI_PRICE_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+$")
+_MAX_DECIMAL_EXP = 100
 
 
 @dataclass(frozen=True)
@@ -24,6 +29,12 @@ class CapSpec:
     leg_cap_euros: int | None = None
     total_cap_cents: int | None = None
     total_cap_euros: int | None = None
+
+    def __post_init__(self) -> None:
+        for fname in ("leg_cap_euros", "total_cap_cents", "total_cap_euros"):
+            val = getattr(self, fname)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+                raise ValueError(f"CapSpec.{fname} must be None or a non-negative integer, got {val!r}")
 
 
 @dataclass(frozen=True)
@@ -42,36 +53,151 @@ def whole_euros(cents: int) -> int:
     return cents // 100
 
 
+def _fraction_from_decimal(d: Decimal) -> Fraction | None:
+    if not d.is_finite():
+        return None
+    exp = d.as_tuple().exponent
+    if isinstance(exp, int) and abs(exp) > _MAX_DECIMAL_EXP:
+        if exp < -_MAX_DECIMAL_EXP:
+            # Tiny positive value (< 10^-100) — exact sign preserved; handled by caller.
+            return Fraction(0, 1) if d == 0 else None
+        return None
+    return Fraction(d)
+
+
+def _decimal_to_exact_cents_floor(d: Decimal) -> int | None:
+    if not d.is_finite() or d < 0:
+        return None
+    if d == 0:
+        return 0
+    adj = d.adjusted()
+    if adj < -2:
+        # Strictly positive value < 0.01 EUR floors to exactly 0 cents without huge Fraction expansion.
+        return 0
+    if adj > _MAX_DECIMAL_EXP:
+        return None
+    f = Fraction(d)
+    return (f.numerator * 100) // f.denominator
+
+
 def parse_cents(value: Any) -> int | None:
-    """Parse EUR value ('4,13' / '4.139' / 4.13 / Decimal) to floored integer cents."""
+    """Parse EUR value ('4,13' / '4.139' / '1e-7' / '1.5e2' / 4.13 / Decimal / Fraction) to floored integer cents."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value * 100 if value >= 0 else None
+    if isinstance(value, Fraction):
+        if value < 0:
+            return None
+        return (value.numerator * 100) // value.denominator
     if isinstance(value, float):
         if not math.isfinite(value) or value < 0:
             return None
-        s = format(Decimal(str(value)), "f")
-    elif isinstance(value, Decimal):
+        return _decimal_to_exact_cents_floor(Decimal(str(value)))
+    if isinstance(value, Decimal):
+        return _decimal_to_exact_cents_floor(value)
+    if not isinstance(value, str):
+        return None
+
+    s = re.sub(r"\s+", "", value.strip())
+    m = _CENTS_RE.fullmatch(s)
+    if m:
+        euros_part = int(m.group(1))
+        frac = ((m.group(2) or "") + "00")[:2]
+        return euros_part * 100 + int(frac)
+    if _SCI_CENTS_RE.fullmatch(s):
+        try:
+            d = Decimal(s.replace(",", "."))
+        except InvalidOperation:
+            return None
+        return _decimal_to_exact_cents_floor(d)
+    return None
+
+
+def _parse_nonneg_exact_rational(value: Any) -> Fraction | None:
+    """Parse a finite numeric/string EUR value into an exact Fraction (None if invalid/negative)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Fraction(value, 1) if value >= 0 else None
+    if isinstance(value, Fraction):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return None
+        d = Decimal(str(value))
+        if d > 0 and d.adjusted() < -_MAX_DECIMAL_EXP:
+            return Fraction(1, 10 ** (_MAX_DECIMAL_EXP + 1))
+        return _fraction_from_decimal(d)
+    if isinstance(value, Decimal):
         if not value.is_finite() or value < 0:
             return None
-        s = format(value, "f")
-    else:
-        s = re.sub(r"\s+", "", str(value).strip())
-    m = _CENTS_RE.fullmatch(s)
-    if not m:
+        if value > 0 and value.adjusted() < -_MAX_DECIMAL_EXP:
+            return Fraction(1, 10 ** (_MAX_DECIMAL_EXP + 1))
+        return _fraction_from_decimal(value)
+    if not isinstance(value, str):
         return None
-    euros_part = int(m.group(1))
-    frac = ((m.group(2) or "") + "00")[:2]
-    return euros_part * 100 + int(frac)
+    s = re.sub(r"\s+", "", value.strip())
+    if not s:
+        return None
+    if _CENTS_RE.fullmatch(s) or _SCI_CENTS_RE.fullmatch(s):
+        norm = s.replace(",", ".")
+        if norm.endswith("."):
+            norm += "0"
+        try:
+            d = Decimal(norm)
+        except InvalidOperation:
+            return None
+        if not d.is_finite() or d < 0:
+            return None
+        if d > 0 and d.adjusted() < -_MAX_DECIMAL_EXP:
+            return Fraction(1, 10 ** (_MAX_DECIMAL_EXP + 1))
+        return _fraction_from_decimal(d)
+    return None
+
+
+def parse_price_fraction(value: Any) -> Fraction | None:
+    """Parse decimal/rational odds strictly > 1 as an exact ``Fraction``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Fraction):
+        return value if value > 1 else None
+    if isinstance(value, int):
+        return Fraction(value, 1) if value > 1 else None
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value <= 1:
+            return None
+        return _fraction_from_decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value <= 1.0:
+            return None
+        d = Decimal(str(value))
+        return _fraction_from_decimal(d) if d > 1 else None
+    if not isinstance(value, str):
+        return None
+    s = re.sub(r"\s+", "", value.strip()).replace(",", ".")
+    if not (_PRICE_RE.fullmatch(s) or _SCI_PRICE_RE.fullmatch(s)):
+        return None
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or d <= 1:
+        return None
+    return _fraction_from_decimal(d)
 
 
 def parse_price(value: Any) -> Decimal | None:
-    """Parse decimal odds > 1 as exact Decimal (supporting ',' or '.')."""
+    """Parse decimal odds > 1 as exact Decimal (supporting ',' or '.' and finite scientific notation)."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        return value if value.is_finite() and value > Decimal("1") else None
+        if not value.is_finite() or value <= Decimal("1"):
+            return None
+        exp = value.as_tuple().exponent
+        if isinstance(exp, int) and abs(exp) > _MAX_DECIMAL_EXP:
+            return None
+        return value
     if isinstance(value, int):
         d = Decimal(value)
         return d if d > Decimal("1") else None
@@ -80,19 +206,44 @@ def parse_price(value: Any) -> Decimal | None:
             return None
         d = Decimal(str(value))
         return d if d > Decimal("1") else None
-    s = re.sub(r"\s+", "", str(value).strip()).replace(",", ".")
-    if not _PRICE_RE.fullmatch(s):
+    if isinstance(value, Fraction):
+        if value <= 1:
+            return None
+        # Convert terminating decimal Fractions losslessly without float drift.
+        den = value.denominator
+        p2 = 0
+        while den % 2 == 0:
+            den //= 2
+            p2 += 1
+        p5 = 0
+        while den % 5 == 0:
+            den //= 5
+            p5 += 1
+        if den != 1:
+            return None
+        scale = max(p2, p5)
+        scaled_num = value.numerator * (2 ** (scale - p2)) * (5 ** (scale - p5))
+        return Decimal(scaled_num).scaleb(-scale)
+    if not isinstance(value, str):
+        return None
+    s = re.sub(r"\s+", "", value.strip()).replace(",", ".")
+    if not (_PRICE_RE.fullmatch(s) or _SCI_PRICE_RE.fullmatch(s)):
         return None
     try:
         d = Decimal(s)
     except InvalidOperation:
         return None
-    return d if d.is_finite() and d > Decimal("1") else None
+    if not d.is_finite() or d <= Decimal("1"):
+        return None
+    exp = d.as_tuple().exponent
+    if isinstance(exp, int) and abs(exp) > _MAX_DECIMAL_EXP:
+        return None
+    return d
 
 
 def valid_price(value: Any) -> bool:
-    """Return True iff value represents finite decimal odds strictly > 1."""
-    return parse_price(value) is not None
+    """Return True iff value represents finite decimal/rational odds strictly > 1."""
+    return parse_price_fraction(value) is not None
 
 
 def format_eur(cents: int) -> str:
@@ -104,16 +255,36 @@ def format_eur(cents: int) -> str:
     return f"{sign}{a // 100},{a % 100:02d} €"
 
 
-def _positive_cents(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
+def _parse_policy_eur_cap(value: Any, *, field_name: str) -> int | None:
+    """Parse an EUR cap from a policy dict fail-closed (BUG-08 & BUG-16).
+
+    - ``None``, ``""``, ``0``, ``0.0``, ``"0"`` -> disabled (``None``).
+    - Strictly positive finite value (including ``1e-7`` / ``"0.004"`` / ``"4,13"``) ->
+      exact floored cents (``0`` cents for ``1e-7``, NEVER silently ``None``!).
+    - Negative, ``bool``, ``NaN``, ``Inf``, or unparseable -> raises ``ValueError``.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
         return None
-    if isinstance(value, (int, float, Decimal)):
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        if value <= 0:
-            return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} cannot be a boolean")
+    rat = _parse_nonneg_exact_rational(value)
+    if rat is None:
+        raise ValueError(f"Invalid cap value for {field_name}: {value!r}")
+    if rat == 0:
+        return None
     c = parse_cents(value)
-    return c if c is not None and c > 0 else None
+    if c is None:
+        raise ValueError(f"Invalid cap value for {field_name}: {value!r}")
+    return c
+
+
+def _parse_policy_int_cents_cap(value: Any, *, field_name: str) -> int | None:
+    """Parse an integer-cent cap fail-closed: None/0 disables; negative/bool/non-int raises."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {value!r}")
+    return value if value > 0 else None
 
 
 def caps_whole(
@@ -121,65 +292,77 @@ def caps_whole(
     *,
     per_leg_cap_cents: int | None = None,
     per_arb_cap_cents: int | None = None,
+    daily_turnover_cap_cents: int | None = None,
     daily_turnover_remaining_cents: int | None = None,
 ) -> CapSpec:
     """Build whole-euro / cent caps from ExecutionPolicy, R16 policy dict, or explicit cents.
 
-    Note: ``0`` or ``None`` disables the corresponding limit, matching ``execution.js``.
+    Semantics (matching ``execution.js`` BUG-08 and ``bettracker_policy.py`` BUG-16):
+    - ``0`` or ``None`` disables the corresponding limit.
+    - Strictly positive finite EUR caps smaller than ``0.01`` (e.g. ``1e-7``) floor to ``0`` cents
+      (``0`` whole euros) rather than silently becoming unlimited.
+    - Negative, boolean, non-finite, or unparseable cap values fail closed with ``ValueError``.
     """
     leg_cents: int | None = None
     total_candidates: list[int] = []
 
     if policy is not None:
         if isinstance(policy, Mapping):
-            if "per_leg_cap_cents" in policy and policy["per_leg_cap_cents"]:
-                v = policy["per_leg_cap_cents"]
-                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                    leg_cents = v
+            if "per_leg_cap_cents" in policy:
+                leg_cents = _parse_policy_int_cents_cap(policy["per_leg_cap_cents"], field_name="per_leg_cap_cents")
             elif "leg_limit" in policy:
-                leg_cents = _positive_cents(policy["leg_limit"])
+                leg_cents = _parse_policy_eur_cap(policy["leg_limit"], field_name="leg_limit")
 
-            if "per_arb_cap_cents" in policy and policy["per_arb_cap_cents"]:
-                v = policy["per_arb_cap_cents"]
-                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                    total_candidates.append(v)
+            if "per_arb_cap_cents" in policy:
+                c = _parse_policy_int_cents_cap(policy["per_arb_cap_cents"], field_name="per_arb_cap_cents")
+                if c is not None:
+                    total_candidates.append(c)
             elif "stake" in policy:
-                c = _positive_cents(policy["stake"])
+                c = _parse_policy_eur_cap(policy["stake"], field_name="stake")
                 if c is not None:
                     total_candidates.append(c)
 
-            if "daily_turnover_cap_cents" in policy and policy["daily_turnover_cap_cents"]:
-                v = policy["daily_turnover_cap_cents"]
-                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                    total_candidates.append(v)
+            if "daily_turnover_cap_cents" in policy:
+                c = _parse_policy_int_cents_cap(
+                    policy["daily_turnover_cap_cents"], field_name="daily_turnover_cap_cents"
+                )
+                if c is not None:
+                    total_candidates.append(c)
             elif "daily_cap" in policy:
-                c = _positive_cents(policy["daily_cap"])
+                c = _parse_policy_eur_cap(policy["daily_cap"], field_name="daily_cap")
                 if c is not None:
                     total_candidates.append(c)
         else:
             p_leg = getattr(policy, "per_leg_cap_cents", None)
-            if isinstance(p_leg, int) and not isinstance(p_leg, bool) and p_leg > 0:
-                leg_cents = p_leg
+            leg_cents = _parse_policy_int_cents_cap(p_leg, field_name="per_leg_cap_cents")
             p_arb = getattr(policy, "per_arb_cap_cents", None)
-            if isinstance(p_arb, int) and not isinstance(p_arb, bool) and p_arb > 0:
-                total_candidates.append(p_arb)
+            c_arb = _parse_policy_int_cents_cap(p_arb, field_name="per_arb_cap_cents")
+            if c_arb is not None:
+                total_candidates.append(c_arb)
             p_daily = getattr(policy, "daily_turnover_cap_cents", None)
-            if isinstance(p_daily, int) and not isinstance(p_daily, bool) and p_daily > 0:
-                total_candidates.append(p_daily)
+            c_daily = _parse_policy_int_cents_cap(p_daily, field_name="daily_turnover_cap_cents")
+            if c_daily is not None:
+                total_candidates.append(c_daily)
 
     if per_leg_cap_cents is not None:
-        if isinstance(per_leg_cap_cents, bool) or not isinstance(per_leg_cap_cents, int) or per_leg_cap_cents < 0:
-            raise ValueError("per_leg_cap_cents must be a non-negative integer")
-        leg_cents = per_leg_cap_cents if per_leg_cap_cents > 0 else None
+        leg_cents = _parse_policy_int_cents_cap(per_leg_cap_cents, field_name="per_leg_cap_cents")
 
     if per_arb_cap_cents is not None:
-        if isinstance(per_arb_cap_cents, bool) or not isinstance(per_arb_cap_cents, int) or per_arb_cap_cents < 0:
-            raise ValueError("per_arb_cap_cents must be a non-negative integer")
-        if per_arb_cap_cents > 0:
-            total_candidates.append(per_arb_cap_cents)
+        c_arb_ov = _parse_policy_int_cents_cap(per_arb_cap_cents, field_name="per_arb_cap_cents")
+        if c_arb_ov is not None:
+            total_candidates.append(c_arb_ov)
+
+    if daily_turnover_cap_cents is not None:
+        c_daily_ov = _parse_policy_int_cents_cap(daily_turnover_cap_cents, field_name="daily_turnover_cap_cents")
+        if c_daily_ov is not None:
+            total_candidates.append(c_daily_ov)
 
     if daily_turnover_remaining_cents is not None:
-        if isinstance(daily_turnover_remaining_cents, bool) or not isinstance(daily_turnover_remaining_cents, int) or daily_turnover_remaining_cents < 0:
+        if (
+            isinstance(daily_turnover_remaining_cents, bool)
+            or not isinstance(daily_turnover_remaining_cents, int)
+            or daily_turnover_remaining_cents < 0
+        ):
             raise ValueError("daily_turnover_remaining_cents must be a non-negative integer")
         total_candidates.append(daily_turnover_remaining_cents)
 
@@ -199,7 +382,7 @@ def scenario_nets_cents(
     stake2_cents: int,
     price2: Any,
 ) -> tuple[int, int] | None:
-    """Compute conservative floored net profit in integer cents for both outcomes."""
+    """Compute exact conservative floored net profit in integer cents for both outcomes (BUG-07)."""
     if (
         isinstance(stake1_cents, bool)
         or isinstance(stake2_cents, bool)
@@ -209,12 +392,10 @@ def scenario_nets_cents(
         or stake2_cents <= 0
     ):
         return None
-    d_p1 = parse_price(price1)
-    d_p2 = parse_price(price2)
-    if d_p1 is None or d_p2 is None:
+    f_p1 = parse_price_fraction(price1)
+    f_p2 = parse_price_fraction(price2)
+    if f_p1 is None or f_p2 is None:
         return None
-    f_p1 = Fraction(d_p1)
-    f_p2 = Fraction(d_p2)
     net1 = math.floor(Fraction(stake1_cents) * (f_p1 - 1) - Fraction(stake2_cents))
     net2 = math.floor(Fraction(stake2_cents) * (f_p2 - 1) - Fraction(stake1_cents))
     return (net1, net2)
@@ -226,7 +407,7 @@ def worst_net_cents(
     stake2_cents: int,
     price2: Any,
 ) -> int | None:
-    """Return worst-case net outcome in cents, or None if inputs are invalid."""
+    """Return exact worst-case net outcome in cents, or None if inputs are invalid."""
     nets = scenario_nets_cents(stake1_cents, price1, stake2_cents, price2)
     return min(nets) if nets is not None else None
 
@@ -237,16 +418,16 @@ def best_counterpart(
     counter_price: Any,
     cap: CapSpec | None = None,
 ) -> CounterpartResult:
-    """Find best whole-euro Leg 2 stake maximizing ``worst_net_cents`` within caps."""
+    """Find globally optimal whole-euro Leg 2 stake maximizing ``worst_net_cents`` within caps."""
     cap = cap or CapSpec()
-    d_anchor = parse_price(anchor_price)
-    d_counter = parse_price(counter_price)
+    f_anchor = parse_price_fraction(anchor_price)
+    f_counter = parse_price_fraction(counter_price)
     if (
         isinstance(anchor_cents, bool)
         or not isinstance(anchor_cents, int)
         or anchor_cents <= 0
-        or d_anchor is None
-        or d_counter is None
+        or f_anchor is None
+        or f_counter is None
     ):
         return CounterpartResult(0, 0, None)
 
@@ -257,8 +438,6 @@ def best_counterpart(
     if max_e is not None and max_e < 1:
         return CounterpartResult(0, 0, None)
 
-    f_anchor = Fraction(d_anchor)
-    f_counter = Fraction(d_counter)
     exact = (Fraction(anchor_cents) * f_anchor) / (Fraction(100) * f_counter)
 
     raw_cands = [math.floor(exact), math.ceil(exact), 1]
@@ -279,7 +458,7 @@ def best_counterpart(
     best_w: int | None = None
     best_dist: Fraction | None = None
     for e in cands:
-        w = worst_net_cents(anchor_cents, d_anchor, e * 100, d_counter)
+        w = worst_net_cents(anchor_cents, f_anchor, e * 100, f_counter)
         assert w is not None
         dist = abs(Fraction(e) - exact)
         if (
@@ -328,12 +507,12 @@ def fit_suggested(
 
     stakes = [0, 0]
     stakes[anchor_idx] = a * 100
-    d0, d1 = parse_price(prices[0]), parse_price(prices[1])
-    if a < 1 or d0 is None or d1 is None:
+    f0, f1 = parse_price_fraction(prices[0]), parse_price_fraction(prices[1])
+    if a < 1 or f0 is None or f1 is None:
         return (stakes[0], stakes[1])
-    d_prices = (d0, d1)
+    f_prices = (f0, f1)
     other = 1 - anchor_idx
-    cp = best_counterpart(a * 100, d_prices[anchor_idx], d_prices[other], cap)
+    cp = best_counterpart(a * 100, f_prices[anchor_idx], f_prices[other], cap)
     stakes[other] = cp.stake_cents
     return (stakes[0], stakes[1])
 
@@ -363,6 +542,9 @@ def fit_fixed(
 
 def is_over_cap_fixed(stakes_cents: Sequence[int], cap: CapSpec) -> bool:
     """Return True if fixed/accepted stakes exceed total_cap_cents or leg_cap_euros."""
+    for s in stakes_cents:
+        if isinstance(s, bool) or not isinstance(s, int) or s < 0:
+            raise ValueError(f"stakes_cents must contain non-negative integers, got {s!r}")
     if cap.total_cap_cents is not None and sum(stakes_cents) > cap.total_cap_cents:
         return True
     if cap.leg_cap_euros is not None and any(s > cap.leg_cap_euros * 100 for s in stakes_cents):
@@ -370,17 +552,43 @@ def is_over_cap_fixed(stakes_cents: Sequence[int], cap: CapSpec) -> bool:
     return False
 
 
-def implied_roi_pct(price1: Any, price2: Any) -> Decimal | None:
-    """Compute exact theoretical two-leg ROI% from decimal odds."""
-    d1, d2 = parse_price(price1), parse_price(price2)
-    if d1 is None or d2 is None:
+def _fraction_floor_decimal_4(value: Fraction) -> Decimal:
+    """Floor an exact ``Fraction`` to 4 decimal places using pure integer division (no context precision drift)."""
+    scaled = (value.numerator * 10_000) // value.denominator
+    sign = "-" if scaled < 0 else ""
+    a = abs(scaled)
+    return Decimal(f"{sign}{a // 10_000}.{a % 10_000:04d}")
+
+
+def implied_roi_fraction(price1: Any, price2: Any) -> Fraction | None:
+    """Compute exact rational theoretical two-leg ROI% from decimal/rational odds."""
+    f1, f2 = parse_price_fraction(price1), parse_price_fraction(price2)
+    if f1 is None or f2 is None:
         return None
-    f1, f2 = Fraction(d1), Fraction(d2)
     inv_sum = Fraction(1, 1) / f1 + Fraction(1, 1) / f2
-    roi = (Fraction(1, 1) / inv_sum - Fraction(1, 1)) * 100
-    return (Decimal(roi.numerator) / Decimal(roi.denominator)).quantize(
-        Decimal("0.0001"), rounding=ROUND_FLOOR
-    )
+    return (Fraction(1, 1) / inv_sum - Fraction(1, 1)) * 100
+
+
+def actual_roi_fraction(
+    stake1_cents: int,
+    price1: Any,
+    stake2_cents: int,
+    price2: Any,
+) -> Fraction | None:
+    """Compute exact rational conservative worst-case ROI% from integer stakes and odds."""
+    w = worst_net_cents(stake1_cents, price1, stake2_cents, price2)
+    if w is None:
+        return None
+    total = stake1_cents + stake2_cents
+    if total <= 0:
+        return None
+    return Fraction(w * 100, total)
+
+
+def implied_roi_pct(price1: Any, price2: Any) -> Decimal | None:
+    """Compute exact floored theoretical two-leg ROI% (4 decimal places) from decimal odds."""
+    roi = implied_roi_fraction(price1, price2)
+    return _fraction_floor_decimal_4(roi) if roi is not None else None
 
 
 def actual_roi_pct(
@@ -389,13 +597,6 @@ def actual_roi_pct(
     stake2_cents: int,
     price2: Any,
 ) -> Decimal | None:
-    """Compute conservative worst-case ROI% from integer stakes and decimal odds."""
-    w = worst_net_cents(stake1_cents, price1, stake2_cents, price2)
-    if w is None:
-        return None
-    total = stake1_cents + stake2_cents
-    if total <= 0:
-        return None
-    return ((Decimal(w) * Decimal(100)) / Decimal(total)).quantize(
-        Decimal("0.0001"), rounding=ROUND_FLOOR
-    )
+    """Compute conservative floored worst-case ROI% (4 decimal places) from integer stakes and odds."""
+    roi = actual_roi_fraction(stake1_cents, price1, stake2_cents, price2)
+    return _fraction_floor_decimal_4(roi) if roi is not None else None
