@@ -508,7 +508,10 @@ def _inspector_backend(td: Path):
     routes.add_get("/api/proxies", lambda *_: (200, {"proxies": []}))
 
     port = _free_port()
-    srv = make_server(hub, arb, "127.0.0.1", port, routes=routes, telemetry_store=telemetry)
+    srv = make_server(
+        hub, arb, "127.0.0.1", port, routes=routes,
+        operator_origin=f"http://127.0.0.1:{port}", telemetry_store=telemetry,
+    )
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:

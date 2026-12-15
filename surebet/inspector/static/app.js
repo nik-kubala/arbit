@@ -2634,12 +2634,18 @@ function renderAnalyticsPage(subTab) {
 
 async function ensurePolicyPresets() {
   if (S.policyPresets) return S.policyPresets;
-  try {
-    S.policyPresets = await api("/api/execution-policy/presets");
-  } catch {
-    S.policyPresets = POLICY_PRESET_FALLBACK;
-  }
-  return S.policyPresets;
+  if (S.policyPresetsPromise) return S.policyPresetsPromise;
+  S.policyPresetsPromise = (async () => {
+    try {
+      S.policyPresets = await api("/api/execution-policy/presets");
+    } catch {
+      S.policyPresets = POLICY_PRESET_FALLBACK;
+    } finally {
+      S.policyPresetsPromise = null;
+    }
+    return S.policyPresets;
+  })();
+  return S.policyPresetsPromise;
 }
 
 function renderPolicyPairChips(form) {

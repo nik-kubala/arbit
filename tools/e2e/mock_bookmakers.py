@@ -2653,7 +2653,8 @@ class ClosedShadowHudInspector:
               netsText: resChildren[1]?.textContent || '',
               verdictText: resChildren[2]?.textContent || '',
               verdictColor: resChildren[2]?.style?.color || '',
-              limitsText: resChildren[3]?.textContent || '',
+              policyNoteText: resChildren.length > 4 ? (resChildren[3]?.textContent || '') : '',
+              limitsText: (resChildren[4] || resChildren[3])?.textContent || '',
               fullText: calc.textContent,
             };
           }
