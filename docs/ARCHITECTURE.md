@@ -145,6 +145,12 @@ flowchart TB
   INSP -->|surebet-overlap/1 (JSON / loopback HTTP)| GW
 ```
 
+Súbežné `GET /api/ingest-wanted` zdieľajú jeden výpočet a čas jeho začiatku (`at`).
+Pred odoslaním brána znova načíta `sites.json`, vynechá zakázané stránky a neprenesie
+fragment plánu do inej generácie. Výpočet nepredlžuje platnosť plánu: po 30 s bez
+platného plánu automat zber zastaví. `GET /api/ingest-verify` nečaká na skladanie
+plánov zdrojov. Štatistika ponúkaných výberov sa ráta zo snímky mimo zámku brány.
+
 ### 4.3 Kľúčové architektonické rozhodnutia (vrátane schválených úprav)
 
 1. **Jednotné PREMATCH TTL = 300 s s trojstupňovou čerstvosťou `[IMPLEMENTOVANÉ VO VLNE 0 — režim legacy default]`:**

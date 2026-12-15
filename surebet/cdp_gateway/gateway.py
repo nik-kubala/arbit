@@ -32,6 +32,7 @@ import threading
 import time
 import zlib
 from collections import Counter
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -529,7 +530,9 @@ class Gateway:
         # Pred plánom smie na spoločný zámok čakať len jedna drahá operácia, nie celý rad uploadov.
         self._data_gate = threading.Lock()
         self._automats_lock = threading.Lock()  # touch pri verify nesmie čakať na accept/collect
-        self._plan_lock = threading.Lock()        # skladanie plánu: peers mimo zámku brány
+        self._plan_lock = threading.Lock()      # iba prijatie do spoločného výpočtu; nikdy počas čakania
+        self._planning: Future[dict] | None = None
+        self._control_lock = threading.Lock()   # verify načítava sites.json aj bez zámku brány
         self.sites: dict[str, _Site] = {}
         self.aux: dict[str, _Aux] = {}              # chance: kontakt a stav pomocného kanála
         self.automats: dict[str, _Automat] = {}
@@ -991,57 +994,81 @@ class Gateway:
             self._verify_cond.notify_all()
 
     def plan(self) -> dict:
-        """Plán automatu. `disabled` sa skladá pri každej požiadavke (zákaz platí hneď), kešujú sa iba
-        drahé časti (`wanted`, `hot`, …) a aj tie len pre stránky, ktoré sú práve povolené. Cudzie zápasy
-        (peers) sa skladajú **mimo zámku brány** (`_plan_lock`); `source.plan` beží pod ním ako accept/collect."""
-        now = self._clock()
-        with self._lock:
-            self._sync_states()
-            disabled = self.disabled()
-            stale = self._plan is None or now - self._plan_at >= PLAN_CACHE_SEC or disabled != self._plan_disabled
-            frags = None if stale else self._plan
-            sites = tuple(self.sites.items())
-        if frags is None:
-            with self._plan_lock:               # dve požiadavky nesmú skladať ten istý plán dvakrát
-                with self._lock:
-                    fresh = (self._plan is not None and now - self._plan_at < PLAN_CACHE_SEC
-                             and disabled == self._plan_disabled)
-                    frags = self._plan if fresh else None
-                    gen = self._plan_gen
-                if frags is None:
-                    frags = self._build_plan(now, sites, disabled)
-                    with self._lock:    # ingest počas skladania: plán sa obnoví o 1 s ako po ingeste, nie o 5 s
-                        at = now if self._plan_gen == gen else now - PLAN_CACHE_SEC + 1
-                        self._plan, self._plan_at, self._plan_disabled = frags, at, disabled
-                        disabled = self.disabled()  # zákaz udelený počas skladania platí už v tejto odpovedi
-        plan: dict[str, Any] = {"at": now, "disabled": disabled,
-                                "sites": [name for name in self.sites if name not in disabled]}
-        plan[GEN_KEY] = {name: self.states.generation(name) for name in self.sites}
-        # Či hlava generácie nesie udelený grant epizódy: zberač podľa toho rozlíši cudzie vytlačenie
-        # (udelená hlava = iný producent, fail closed) od operátorského posunu bez grantu (re-enable),
-        # ktorý je legitímne obnoviteľný bez manuálneho zásahu.
-        plan["generation_claimed"] = {name: self.states.claimed(name) for name in self.sites}
-        for kind, per_site in frags.items():
-            plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
-        boosts = {name: self.active_boosts(name, now) for name in self.sites if name not in disabled}
-        boosts = {k: v for k, v in boosts.items() if v}
-        if boosts:
-            plan["boost"] = boosts
+        """Súbežné polly dostanú tú istú odpoveď aj čas. Pomalý plán nevytvorí rad ďalších výpočtov."""
+        with self._plan_lock:
+            pending = self._planning
+            if pending is None:
+                self._planning = current = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            result = self._compose_plan()
+        except BaseException as exc:
+            with self._plan_lock:
+                if self._planning is current:
+                    self._planning = None
+            current.set_exception(exc)
+            raise
+        current.set_result(result)
+        return result
+
+    def _compose_plan(self) -> dict:
+        now = self._clock()                    # začiatok spoločnej práce, nie čas dokončenia
+        overlap = {}
         if self.overlap is not None:
-            self.overlap.reload()
+            self.overlap.reload()              # I/O mimo zámku brány, raz aj pri cache miss
             snap = self.overlap.active_snapshot(now)
-            ov_out: dict[str, Any] = {}
-            for name, site in self.sites.items():
-                if name not in disabled:
+            if snap is not None:
+                for name, site in self.sites.items():
                     entries = self.overlap.book_entries(site.source.info.bookmaker, now)
                     if entries:
-                        ov_out[name] = {
-                            "signal_version": snap.version if snap is not None else 0,
-                            "stale": snap is None,
-                            "fixtures": entries,
-                        }
-            if ov_out:
-                plan["overlap"] = ov_out
+                        overlap[name] = {"signal_version": snap.version, "stale": False, "fixtures": entries}
+
+        with self._lock, self._control_lock:
+            self._sync_states()
+            disabled = self.disabled()
+            generations = {name: site.gen_seen for name, site in self.sites.items()}
+            if (self._plan is not None and self._clock() - self._plan_at < PLAN_CACHE_SEC
+                    and disabled == self._plan_disabled):
+                return self._finish_plan(now, generations, overlap)
+            gen = self._plan_gen
+            books = {name: site.source.info.bookmaker for name, site in self.sites.items() if name not in disabled}
+
+        by_book: dict[str, list[Any]] = {}
+        for view in self.store.sources():
+            by_book.setdefault(view.bookmaker, []).extend(view.fixtures)
+        peers = {name: [f for bm, fs in by_book.items() if bm != own for f in fs] for name, own in books.items()}
+        with self._lock:
+            # Jeden vstup medzi uploadmi pre všetky balíky aj publikáciu, nie fronta po každom balíku.
+            self._plan = self._build_plan(now, peers)
+            self._plan_disabled = disabled
+            self._plan_at = now if self._plan_gen == gen else now - PLAN_CACHE_SEC + 1
+            with self._control_lock:
+                return self._finish_plan(now, generations, overlap)
+
+    def _finish_plan(self, now: float, generations: dict, overlap: dict) -> dict:
+        """Pod _lock a _control_lock. Po uzavretí skupiny nový poll musí dostať vlastnú kontrolu zákazov."""
+        with self._plan_lock:
+            self._planning = None
+        self._sync_states()
+        disabled = self.disabled()
+        sites = [name for name in self.sites if name not in disabled]
+        heads = {name: site.gen_seen for name, site in self.sites.items()}
+        plan = {"at": now, "disabled": disabled, "sites": sites, GEN_KEY: heads,
+                "generation_claimed": {name: self.states.claimed(name) for name in self.sites}}
+        valid = {name for name in sites if generations[name] == heads[name]}
+        if heads != generations:
+            self._plan_at = -math.inf          # nový grant nikdy neprevezme fragment predošlej epizódy
+        assert self._plan is not None
+        for kind, per_site in self._plan.items():
+            plan[kind] = {k: v for k, v in per_site.items() if k in valid}
+        at = self._clock()
+        boosts = {name: ids for name in sites if (ids := self.active_boosts(name, at))}
+        if boosts:
+            plan["boost"] = boosts
+        entries = {name: row for name, row in overlap.items() if name in valid}
+        if entries:
+            plan["overlap"] = entries
         return plan
 
     # ------------------------------------------------------------------ boost & refresh (C4)
@@ -1126,11 +1153,15 @@ class Gateway:
             return "requested_selection_missing"
         return None
 
+    def _reload_for_verify(self) -> None:
+        with self._control_lock:
+            self.states.reload()
+
     def pending_verifications(self) -> dict[str, Any]:
         now = self._clock()
         items: list[dict[str, Any]] = []
         by_site: dict[str, list[dict[str, Any]]] = {}
-        self.states.reload()                    # číta mtime; stránka medzičasom vypnutá/generačne zmenená
+        self._reload_for_verify()
         with self._verify_cond:
             dead: list[tuple[str, str]] = []    # (rid, error) – už nikdy nedokázateľné, ukonči ich hneď
             for rid, rec in self._pending_verifies.items():
@@ -1183,7 +1214,7 @@ class Gateway:
                 gen = generation
                 if isinstance(gen, float) and gen.is_integer():
                     gen = int(gen)
-                self.states.reload()
+                self._reload_for_verify()
                 if type(gen) is not int or gen != rec["generation"] \
                         or gen != self.states.generation(rec["site"]) or not self.states.claimed(rec["site"]):
                     return "stale_generation"
@@ -1248,7 +1279,7 @@ class Gateway:
                     # Enable/resume (nová generácia) alebo vypnutie počas čakania zneplatní revalidáciu hneď:
                     # nikdy sa nečaká na deadline. Vypnutie sa vyžaduje dvakrát po sebe, aby krátky blik
                     # disable+enable (kde platí generation zmena) nevrátil site_disabled namiesto generation.
-                    self.states.reload()
+                    self._reload_for_verify()
                     if self.states.generation(site_name) != rec["generation"]:
                         self._pending_verifies.pop(r_req.request_id, None)
                         return STATUS_ERROR, None, "generation_changed_during_verify"
@@ -1265,7 +1296,7 @@ class Gateway:
                 return rec["status"], fx, rec["error"]
             # Kontext revalidácie po ceste nezanikol: enable/resume (nová generácia) alebo vypnutie počas
             # čakania znehodnotí výsledok, aj keby oneskorený verify-result POST dorazil až potom.
-            self.states.reload()
+            self._reload_for_verify()
             if self.states.generation(site_name) != rec["generation"]:
                 return STATUS_ERROR, None, "generation_changed_during_verify"
             if self.states.get(site_name)["state"] != ENABLED:
@@ -1283,39 +1314,22 @@ class Gateway:
             req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
         )
 
-    def _build_plan(self, now: float, sites: tuple[tuple[str, _Site], ...],
-                    disabled: list[str]) -> dict[str, Any]:
-        """Cudzie zápasy sa skladajú raz za plán (nie pre každú stránku znovu) a mimo zámku brány.
-        `source.plan` beží pod zámkom brány: kontrakt cdp_source serializuje accept/collect/plan/status
-        cez bránu a balíky bez vlastného zámku (doxxbet, synottip) iterujú stav, ktorý accept mení."""
-        by_book: dict[str, list[Any]] = {}
-        for v in self.store.sources():          # store má vlastný zámok, bránový sa tu nedrží
-            by_book.setdefault(v.bookmaker, []).extend(v.fixtures)
-        # Výrez overlap signálu pre python plánovače zdrojov: čerstvý snap = per-book entries,
-        # chýbajúci/zastaralý = None (zdroj degraduje bez akcelerácie). Zdroj bez `set_overlap` beží nezmenený.
-        overlap_snap = None
-        if self.overlap is not None:
-            self.overlap.reload()
-            overlap_snap = self.overlap.active_snapshot(now)
+    def _build_plan(self, now: float, peers: dict[str, list]) -> dict[str, Any]:
+        """Pod zámkom brány: aj zdroje bez vlastného zámku musia byť serializované s accept/collect."""
+        overlap_snap = self.overlap.active_snapshot(now) if self.overlap is not None else None
         frags: dict[str, Any] = {}
-        for name, site in sites:
-            if name in disabled:
-                continue
-            own = site.source.info.bookmaker
-            peers = [f for bm, fl in by_book.items() if bm != own for f in fl]
-            with self._lock:
-                set_overlap = getattr(site.source, "set_overlap", None)
-                if overlap_snap is not None and set_overlap is not None:
-                    set_overlap(self.overlap.book_entries(own, now))
-                elif set_overlap is not None:
-                    set_overlap(None)
-                try:
-                    frag = site.source.plan(now, peers) or {}
-                except Exception as e:
-                    log.exception("%s: plan zlyhal", name)
-                    site.error, frag = f"{type(e).__name__}: {e}", {}
+        for name, foreign in peers.items():
+            site = self.sites[name]
+            set_overlap = getattr(site.source, "set_overlap", None)
+            if set_overlap is not None:
+                set_overlap(self.overlap.book_entries(site.source.info.bookmaker, now) if overlap_snap else None)
+            try:
+                frag = site.source.plan(now, foreign) or {}
+            except Exception as e:
+                log.exception("%s: plan zlyhal", name)
+                site.error, frag = f"{type(e).__name__}: {e}", {}
             for kind, value in frag.items():
-                if kind not in ("at", "disabled", "sites"):
+                if kind not in ("at", "disabled", "sites", GEN_KEY, "generation_claimed"):
                     frags.setdefault(kind, {})[name] = value
         return frags
 
@@ -1327,10 +1341,11 @@ class Gateway:
             self._sync_states()
             views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
             sites = {}
+            summaries = {}
             for name, site in self.sites.items():
                 state, reason = self.site_state(name, now)
                 st = self.states.get(name)
-                v = views.get((site.source.info.bookmaker, site.module.SOURCE))
+                summaries[name] = (site.module.SOURCE, views.get((site.source.info.bookmaker, site.module.SOURCE)))
                 try:
                     pkg = site.source.status()
                 except Exception as e:
@@ -1347,7 +1362,7 @@ class Gateway:
                     "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
                     "last_accept_at": site.last_accept_at, "error": site.error,
                     "last_accepted_capture_at": site.last_accepted_capture_at,
-                    "source": _source_summary(site.module.SOURCE, v, now), "package": _bounded_package(pkg)}
+                    "package": _bounded_package(pkg)}
             for name in self._bookmakers.keys() - self.sites.keys():
                 persisted = self.states.get(name)
                 state = persisted["state"] if persisted["state"] in DENIALS else DISABLED
@@ -1362,7 +1377,7 @@ class Gateway:
                              "collector_state_at": a.collector_state_at, "traffic": _traffic_view(a.traffic)}
             with self._automats_lock:
                 automats = {k: vars(a).copy() for k, a in self.automats.items()}
-            return {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
+            result = {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
                     "automats": automats,
                     "sites": sites, "aux": aux, "disabled": self.disabled(),
                     "telemetry": {k: {**{f: v for f, v in t.items() if f != "traffic"},
@@ -1371,6 +1386,10 @@ class Gateway:
                                       "reason": self.states.get(TELEMETRY_SITE)["reason"]}
                                   for k, t in self.telemetry.items()},
                     "unrouted": dict(self.unrouted)}
+        # SourceView už obsahuje snímku. Počítanie ponúkaných výberov nesmie zdržať plán ani ingest.
+        for name, (source, view) in summaries.items():
+            sites[name]["source"] = _source_summary(source, view, now)
+        return result
 
 
 def _source_summary(name: str, v, now: float) -> dict:
@@ -1475,7 +1494,9 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             if url.path in ("/api/ingest-wanted", "/api/ingest-verify"):
                 if self._collector():
                     gw.touch(self._automat())
-                    self._send(200, gw.plan() if url.path == "/api/ingest-wanted" else gw.pending_verifications())
+                    if url.path == "/api/ingest-wanted":
+                        return self._send(200, gw.plan())
+                    return self._send(200, gw.pending_verifications())
                 return
             if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
                 return self._send(403, {"error": "forbidden"})

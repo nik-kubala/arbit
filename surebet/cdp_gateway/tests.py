@@ -593,6 +593,33 @@ def test_denial_during_plan_build_applies_to_same_response() -> None:
         assert gw.plan()["wanted"].get("sitea") is None
 
 
+def test_plan_operator_change_during_build() -> None:
+    """CLI môže zmeniť súbor aj počas plánovania. Starú požiadavku neprepečiatkuj ani neprenes do novej epizódy."""
+    for rotate in (False, True):
+        clock = _Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = _gw(tmp, clock)
+            gw.ingest([_item(at=clock.t)])
+            gw.accept_boost("fakebook", ["e1"])
+            operator = mod.SiteStates(gw.states.path, clock)
+            start = clock.t
+
+            def slow_plan(now, peers):
+                clock.t += 31
+                operator.set("fakebook", "disabled", "údržba", "operator")
+                if rotate:
+                    operator.set("fakebook", "enabled", None, "operator")
+                return {"wanted": ["e1"]}
+
+            gw.sites["fakebook"].source.plan = slow_plan
+            p = gw.plan()
+            assert p["at"] == start and not p.get("boost")
+            assert ("fakebook" in p["disabled"]) is not rotate
+            assert p["generation"]["fakebook"] == int(rotate) and not p["generation_claimed"]["fakebook"]
+            assert "fakebook" not in p.get("wanted", {})
+            if rotate:
+                assert gw.plan()["wanted"]["fakebook"] == []
+
 
 def test_bad_urls_do_not_break_upload() -> None:
     clock = _Clock()
@@ -2503,6 +2530,7 @@ def run() -> None:
     test_source_plan_is_serialized_with_ingest()
     test_ingest_during_plan_build_refreshes_plan()
     test_denial_during_plan_build_applies_to_same_response()
+    test_plan_operator_change_during_build()
     test_bad_urls_do_not_break_upload()
     test_http()
     test_http_limits_and_denial_persistence()
