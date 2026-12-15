@@ -490,6 +490,8 @@ select.sel.an-filter-sel, .pol-form select.sel {
 .pol-preset-btn.on { border-color: var(--accent); background: rgba(91, 156, 255, .14); color: var(--text); }
 .pol-sel { max-width: 240px; }
 .pol-risk-note { margin: 2px 0 0; padding: 6px 10px; }
+.pol-row { margin-top: 8px; }
+.an-arb-actions { margin-bottom: 8px; }
 .pol-pair-chips { margin-top: 6px; min-height: 22px; align-items: center; }
 .pol-chip-rm {
   border: 0; background: none; color: inherit; cursor: pointer; padding: 0 2px; font-weight: 700;

@@ -5,6 +5,7 @@ import copy
 from itertools import combinations
 import math
 import re
+import unicodedata
 
 from .owner_stake import owner_record
 
@@ -91,13 +92,20 @@ def _default_rules() -> dict:
     return copy.deepcopy(DEFAULTS)
 
 
+def _fold_bookmaker_key(name: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", name)
+        if not unicodedata.combining(ch)
+    ).lower()
+
+
 def canonical_bookmaker(name: str) -> str:
     if not isinstance(name, str):
         raise ValueError("Neplatný názov stávkovky")
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("Neplatný názov stávkovky")
-    return _BOOKMAKER_ALIASES.get(cleaned.lower(), cleaned)
+    return _BOOKMAKER_ALIASES.get(_fold_bookmaker_key(cleaned), cleaned)
 
 
 def canonical_pair(a: str, b: str) -> str:

@@ -115,8 +115,11 @@ test('capsWhole a fitSuggested: vedecký zápis, desatinná čiarka a celé eur�
 
 test('evaluatePairRisk: Stake × Synottip default warn vs opt-in block & per-pair overrides', () => {
   assert.equal(calc.canonicalPair('synottip', 'stake'), 'Stake × Synottip');
+  assert.equal(calc.canonicalBookmaker('NikéSK'), 'NikeSK');
+  assert.equal(calc.canonicalPair('NikéSK', 'Stake'), 'NikeSK × Stake');
   assert.equal(calc.isDoubleNoOnlineStorno(['Stake', 'Synottip']), true);
   assert.equal(calc.isDoubleNoOnlineStorno(['FortunaSK', 'Synottip']), false);
+  assert.equal(calc.isDoubleNoOnlineStorno(['NikéSK', 'Stake']), false);
 
   const defEval = calc.evaluatePairRisk(['Stake', 'Synottip'], { ...POLICY, double_no_storno_action: 'warn' });
   assert.equal(defEval.blocks.length, 0);

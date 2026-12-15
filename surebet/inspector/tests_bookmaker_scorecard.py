@@ -711,22 +711,36 @@ class BookmakerScorecardTests(unittest.TestCase):
                 self.assertEqual(sorted(os.listdir(bt_dir)), ["bettracker.sqlite3"])
                 self.assertEqual(_sha256(bt_path), bt_sha_before)
 
-                # Also verify Coordinator-shaped wrapper (.path = scanner JSON, .store.path = bt_path)
+                # Also verify Coordinator-shaped wrapper (.path = scanner JSON, .store.path = bt_path):
+                # 1) Raw Coordinator without explicit unlock attestation MUST fail closed as locked
                 class _StoreStub:
                     def __init__(self, p):
                         self.path = p
 
-                class _CoordStub:
+                class _RawCoordStub:
                     def __init__(self, p):
                         self.store = _StoreStub(p)
                         self.path = os.path.join(tmp, "scanner_state.json")
 
-                r_coord = scorecard(path, bettracker_db=_CoordStub(bt_path))
-                self.assertEqual(r_coord["bettracker"], {"included": True, "status": "unlocked"})
-                self.assertEqual(
-                    {b["bookmaker"]: b["realized"] for b in r_coord["bookmakers"]},
-                    {b["bookmaker"]: b["realized"] for b in r_v2["bookmakers"]},
-                )
+                r_raw_coord = scorecard(path, bettracker_db=_RawCoordStub(bt_path))
+                self.assertEqual(r_raw_coord["bettracker"], {"included": False, "status": "locked"})
+                self.assertTrue(all(b["realized"] is None for b in r_raw_coord["bookmakers"]))
+
+                # 2) Explicitly unlocked Coordinator (unlocked=True / locked=False / is_unlocked()->True) succeeds
+                class _UnlockedCoordStub(_RawCoordStub):
+                    unlocked = True
+
+                class _MethodUnlockedCoordStub(_RawCoordStub):
+                    def is_unlocked(self):
+                        return True
+
+                for coord_obj in (_UnlockedCoordStub(bt_path), _MethodUnlockedCoordStub(bt_path)):
+                    r_coord = scorecard(path, bettracker_db=coord_obj)
+                    self.assertEqual(r_coord["bettracker"], {"included": True, "status": "unlocked"})
+                    self.assertEqual(
+                        {b["bookmaker"]: b["realized"] for b in r_coord["bookmakers"]},
+                        {b["bookmaker"]: b["realized"] for b in r_v2["bookmakers"]},
+                    )
 
                 # Also verify direct open sqlite3.Connection read-only
                 ro_con = _open_readonly_sqlite(bt_path)

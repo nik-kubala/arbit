@@ -102,6 +102,17 @@ class TestR16BridgeIntegration(unittest.TestCase):
         self.assertEqual(s2_eur, 4)
         self.assertEqual(worst_c, -53)
 
+        # R17 exact rational parity (3 cliff vectors from execution.node-test.mjs — zero +1e-6 epsilon)
+        self.assertEqual(min(r16_bridge.scenario_nets_cents(100, 2.009999995, 100, 2.009999995)), 0)
+        self.assertEqual(min(r16_bridge.scenario_nets_cents(100, 1.999999995, 100, 2.0)), -1)
+        self.assertEqual(r16_bridge.best_counterpart_whole(100, 3.01, 2.009999995, cap_default), (2, 1))
+        # Floor (not round) on caps_whole and unlimited caps (leg_limit=0, stake=0, daily_cap=0) without OverflowError
+        self.assertEqual(r16_bridge.caps_whole({"leg_limit": 4.999, "stake": 25})["leg_cap_euros"], 4)
+        self.assertEqual(r16_bridge.caps_whole({"leg_limit": 1e-7, "stake": 25})["leg_cap_euros"], 0)
+        cap_unlim = r16_bridge.caps_whole({"leg_limit": 0, "stake": 0, "daily_cap": 0})
+        self.assertEqual(cap_unlim["leg_cap_euros"], float("inf"))
+        self.assertEqual(r16_bridge.best_counterpart_whole(1000, 2.0, 2.0, cap_unlim), (10, 0))
+
         # Real allocation.allocate enforces 4.13 EUR -> 4 EUR whole-euro cap
         led = r16_bridge.SimBetTrackerLedger()
         try:

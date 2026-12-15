@@ -165,7 +165,8 @@
   function canonicalBookmaker(name) {
     const s = String(name ?? '').trim();
     if (!s) return '';
-    return BOOK_ALIASES[s.toLowerCase()] || s;
+    const folded = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    return BOOK_ALIASES[folded] || s;
   }
   function canonicalPair(a, b) {
     const ca = canonicalBookmaker(a), cb = canonicalBookmaker(b);

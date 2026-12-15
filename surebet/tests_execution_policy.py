@@ -93,6 +93,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(canonical_pair('Stake', 'Synottip'), 'Stake × Synottip')
         self.assertEqual(canonical_pair('SYNOTtip', 'stake'), 'Stake × Synottip')
         self.assertEqual(canonical_pair('nike', 'fortuna'), 'FortunaSK × NikeSK')
+        self.assertEqual(canonical_pair('NikéSK', 'Stake'), 'NikeSK × Stake')
+        self.assertEqual(canonical_pair('NIKÉ', 'fortuna'), 'FortunaSK × NikeSK')
         for variant in ('Stake × Synottip', 'Stake x Synottip', 'SYNOTtip X stake', 'stake|synottip', 'synottip / stake'):
             self.assertEqual(normalize_pair(variant), 'Stake × Synottip')
         for bad in ('Stake', 'Stake × Stake', 'A × B × C', '', ' × ', 123):

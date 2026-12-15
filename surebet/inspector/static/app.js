@@ -2615,7 +2615,7 @@ async function loadAnalyticsTab(tab, force = false) {
 }
 
 function renderAnalyticsPage(subTab) {
-  const validTab = ["scorecard", "prioritizer", "shadow", "history"].includes(subTab) ? subTab : S.analytics.tab || "scorecard";
+  const validTab = ["scorecard", "prioritizer", "shadow", "history"].includes(subTab) ? subTab : "scorecard";
   S.analytics.tab = validTab;
   if (!$("#analytics-page-body")) {
     $("#app").innerHTML = `<div class="arb"><div class="arb-in">
@@ -2772,7 +2772,7 @@ function buildRulesForm(form, exec) {
     <div class="pol-block">
       <div class="pol-block-head"><b>Kontrola rizikových párov bez online storna</b></div>
       <div class="banner warn pol-risk-note">${I.warn}<div><b>Pár Stake × Synottip (a páry 2× bez online storna):</b> v kalibrovanej 30-dňovej simulácii (nie garancia live zisku) vykazoval zápornú očakávanú EV (-2,70 % / -0,15 € v R16) a 28,6–50,0 % nehedgovanú expozíciu. Predvolene len upozorňuje; blokovanie je voliteľné (opt-in).</div></div>
-      <div class="ctl" style="margin-top:8px">
+      <div class="ctl pol-row">
         <label class="field">Páry bez online storna na oboch stranách
           <select class="sel pol-sel" name="double_no_storno_action">
             <option value="warn"${dblAction === "warn" ? " selected" : ""}>Upozorniť (predvolené)</option>
@@ -2781,7 +2781,7 @@ function buildRulesForm(form, exec) {
         </label>
         <label class="chk"><input type="checkbox" name="_block_stake_synottip"${S.policyDraft.blockedPairs.includes("Stake × Synottip") ? " checked" : ""}> Blokovať pár Stake × Synottip</label>
       </div>
-      <div class="ctl" style="margin-top:8px">
+      <div class="ctl pol-row">
         <label class="field">Stávkovka A<select class="sel" data-pair-a>${bookOpts}</select></label>
         <label class="field">Stávkovka B<select class="sel" data-pair-b>${bookOpts}</select></label>
         <label class="field">Akcia páru<select class="sel" data-pair-act>
@@ -2886,7 +2886,7 @@ function renderArbShell() {
       <p class="note">Čas Bratislavy. Nula vypína finančný limit, odstup alebo prah latencie. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
     </details>
     <details class="card" id="arb-analytics-panel"><summary>Analytika príležitostí, scorecard a simulácia</summary>
-      <div class="ctl" style="margin-bottom:8px">
+      <div class="ctl an-arb-actions">
         <button type="button" class="btn" id="load-analytics">Načítať analytiku (len na čítanie)</button>
         <a class="btn" href="#/analytics">Otvoriť celú sekciu Analytika</a>
       </div>
@@ -2935,7 +2935,7 @@ function renderArbShell() {
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
   $('#load-analytics').onclick = async function () {
     this.disabled = true;
-    try { await loadAnalyticsTab(S.analytics.tab || 'scorecard', true); }
+    try { await loadAnalyticsTab('history', true); }
     finally { this.disabled = false; }
   };
   $('#plan-rules').onsubmit = async function (event) {

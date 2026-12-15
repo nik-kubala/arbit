@@ -347,6 +347,35 @@ class AnalyticsRoutesTest(unittest.TestCase):
                 },
             }
             try:
+                # Raw Coordinator-like object without explicit unlock attestation MUST fail closed as locked
+                class _RawCoord:
+                    def __init__(self):
+                        self.store = type("_S", (), {"path": str(db_path)})()
+                        self.path = str(root / "scanner_state.json")
+
+                with make_server(
+                    hub,
+                    arb,
+                    port=0,
+                    operator_origin="http://127.0.0.1:18799",
+                    bettracker_enabled=True,
+                    bettracker_reader=_RawCoord(),
+                ) as srv:
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    try:
+                        code, sc_raw = _http(
+                            srv.server_address,
+                            "GET",
+                            "/api/analytics/scorecard",
+                            headers={"Host": "127.0.0.1:18799"},
+                        )
+                        self.assertEqual(code, 200)
+                        self.assertEqual(sc_raw["bettracker"], {"included": False, "status": "locked"})
+                        self.assertTrue(all(b["realized"] is None for b in sc_raw["bookmakers"]))
+                    finally:
+                        srv.shutdown()
+
                 with make_server(
                     hub,
                     arb,

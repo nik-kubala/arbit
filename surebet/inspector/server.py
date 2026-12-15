@@ -12,7 +12,10 @@ import json
 import os
 from .. import execution_policy
 from .arb_analytics import analytics
-from .bookmaker_scorecard import scorecard as bookmaker_scorecard_view
+from .bookmaker_scorecard import (
+    _is_explicitly_unlocked as _bt_explicitly_unlocked,
+    scorecard as bookmaker_scorecard_view,
+)
 from .market_prioritizer import prioritize_unclassified_markets
 from .shadow_report import load_shadow_report, resolve_default_report_path
 import re
@@ -212,11 +215,25 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             return None
         return str(hp)
 
-    def _bettracker_scorecard_kwargs() -> dict[str, Any]:
+    def _bettracker_scorecard_kwargs(headers=None) -> dict[str, Any]:
         if bettracker_reader is not None:
             if isinstance(bettracker_reader, dict):
                 return {"bettracker_metrics": bettracker_reader}
-            return {"bettracker_db": bettracker_reader}
+            if callable(bettracker_reader):
+                try:
+                    resolved = bettracker_reader(headers)
+                except Exception:
+                    return {"bettracker_db": {"status": "locked"}}
+                if resolved is None:
+                    return {"bettracker_db": {"status": "locked"}}
+                if isinstance(resolved, dict):
+                    return {"bettracker_metrics": resolved}
+                if isinstance(resolved, (str, os.PathLike, sqlite3.Connection)) or _bt_explicitly_unlocked(resolved):
+                    return {"bettracker_db": resolved}
+                return {"bettracker_db": {"status": "locked"}}
+            if isinstance(bettracker_reader, (str, os.PathLike, sqlite3.Connection)) or _bt_explicitly_unlocked(bettracker_reader):
+                return {"bettracker_db": bettracker_reader}
+            return {"bettracker_db": {"status": "locked"}}
         if bettracker_enabled:
             return {"bettracker_db": {"status": "locked"}}
         return {}
@@ -412,7 +429,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, bookmaker_scorecard_view(
                     _history_path(),
                     low_sample_threshold=low_n,
-                    **_bettracker_scorecard_kwargs(),
+                    **_bettracker_scorecard_kwargs(self.headers),
                 ))
             if path == "/api/analytics/market-prioritizer":
                 if not self._operator_ok():

@@ -399,9 +399,50 @@ def _is_explicitly_locked(obj: Any) -> bool:
         val = getattr(obj, attr, None)
         if isinstance(val, bool) and val is locked_val:
             return True
+        if callable(val):
+            try:
+                res = val()
+            except Exception:
+                return True
+            if isinstance(res, bool) and res is locked_val:
+                return True
     locked_attr = getattr(obj, "locked", None)
     if isinstance(locked_attr, bool) and locked_attr is True:
         return True
+    return False
+
+
+def _is_explicitly_unlocked(obj: Any) -> bool:
+    """Fail-closed unlock attestation for Coordinator/wrapper objects.
+
+    Raw `bettracker.Coordinator` instances have no `.locked`/`.unlocked` attribute
+    because v2 authorization is per-request Bearer auth; missing lock metadata MUST
+    be treated as locked rather than implicitly unlocked.
+    """
+    if obj is None or _is_explicitly_locked(obj):
+        return False
+    if isinstance(obj, dict):
+        return obj.get("status") == "unlocked" or obj.get("unlocked") is True or obj.get("locked") is False
+    if getattr(obj, "unlocked", None) is True or getattr(obj, "locked", None) is False:
+        return True
+    is_un = getattr(obj, "is_unlocked", None)
+    if is_un is True:
+        return True
+    if callable(is_un):
+        try:
+            if is_un() is True:
+                return True
+        except Exception:
+            return False
+    is_lk = getattr(obj, "is_locked", None)
+    if is_lk is False:
+        return True
+    if callable(is_lk):
+        try:
+            if is_lk() is False:
+                return True
+        except Exception:
+            return False
     return False
 
 
@@ -737,6 +778,11 @@ def _load_optional_bettracker(
             return {}, {"included": False, "status": "unavailable"}
         finally:
             con.close()
+
+    # Wrapper / Coordinator / session objects MUST explicitly attest unlocked state
+    # (fail-closed: a raw Coordinator without .locked/.unlocked is treated as locked).
+    if not _is_explicitly_unlocked(bettracker_db):
+        return {}, {"included": False, "status": "locked"}
 
     # Unlocked Coordinator wrapping a Ledger/BetStore (check .store before .path,
     # because Coordinator.path is scanner_state_path JSON, not the BetTracker SQLite DB).
