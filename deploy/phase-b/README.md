@@ -42,7 +42,8 @@ Phase B beží v prísne oddelenej bezpečnostnej zóne od PREMATCH/LIVE zberač
 2. **Oddelená adresárová štruktúra a práva:**
    - `/opt/surebet-phase-b` (`0755 root:root`) — nemenný kód, skripty a venv.
    - `/var/lib/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) + súkromné podadresáre `journal`, `profiles`, `x11`, `vnc`, `locks`, `logs`, `tmp` (`0700 surebet-exec:surebet-exec`).
-   - `/run/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) — behové zámky a sentinely.
+   - `/run/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) — behové zámky služby (`RuntimeDirectory=surebet-phase-b`).
+   - `/run/surebet-phase-b-hw` (`0750 root:surebet-exec`, perzistentný cez `/etc/tmpfiles.d/surebet-phase-b.conf`) — samostatný root-owned adresár pre hardvérový sentinel (len na čítanie pre `surebet-exec`, oddelený od `RuntimeDirectory`, takže ho nezmaže `systemctl stop` ani nemôže ovplyvniť `surebet-exec`).
    - `/etc/surebet-phase-b` (`0750 root:surebet-exec`) — konfiguračný adresár neprístupný pre `surebet-server`.
    - `/etc/surebet-phase-b/kill-switch` (`0750 root:surebet-exec`) — vlastní `root`, takže proces `surebet-exec` nemôže vytvoriť ani pozmeniť arm súbor.
 3. **Jadrová izolácia (`systemd` sandbox):**
@@ -85,8 +86,8 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
 
 Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. Keď operátor potrebuje manuálne prihlásenie, 2FA alebo CAPTCHA v izolovanom profile:
 
-- **0 RAM v nečinnosti:** `surebet-phase-b-xvfb.service` má `StopWhenUnneeded=yes` a obe jednotky (`xvfb`, `vnc`) sú bez `[Install]` a s `Restart=no`. Po zatvorení VNC klienta alebo uplynutí `-timeout 300` (prípadne stropu `RuntimeMaxSec=1800`) sa zastaví `x11vnc` aj `Xvfb`.
-- **Výhradne loopback + heslo:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd` (súbor s právami `0600` vlastnený `surebet-exec`). Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
+- **0 RAM v nečinnosti a bez startup race:** `surebet-phase-b-xvfb.service` má `StopWhenUnneeded=yes` a `ExecStartPost=.../phase-b-xvfb-run.sh --wait-ready --timeout 15` (čaká na UNIX socket `/tmp/.X11-unix/X99` aj atómicky zapísaný `phase-b.xauth` pred štartom VNC). Obe jednotky (`xvfb`, `vnc`) sú bez `[Install]` a s `Restart=no`. Po zatvorení VNC klienta alebo uplynutí `-timeout 300` (prípadne stropu `RuntimeMaxSec=1800`) sa zastaví `x11vnc` aj `Xvfb`.
+- **Výhradne loopback + heslo:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd` (súbor s právami `0600` vlastnený `surebet-exec`). `init-passwd` generuje 8-znakové heslo z miešanej abecedy (klasický RFB/VNC DES limit 8 znakov) a odovzdáva ho do `x11vnc -storepasswd` výhradne cez PTY/stdin (nikdy cez CLI argument v `/proc/<pid>/cmdline`). Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
 
 ### Postup operátora (po budúcom nasadení na `proxmox2`)
 
@@ -145,8 +146,8 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
    ARMED_REASON=<schvalenie-vlastnika>
    EXPIRES_AT_EPOCH=<unix-timestamp-v-buducnosti>
    ```
-3. Hardvérový sentinel `/run/surebet-phase-b/hw-killswitch-present` (napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, obsah `HW_SENTINEL_PRESENT=1`). Odvolanie sentinelu cez `PHASE_B_REQUIRE_HW_SENTINEL=0` je neplatné, pokiaľ v root arm súbore nie je explicitne zapísané `HW_SENTINEL_WAIVED=1`.
-4. `MemAvailable >= 11 GiB` v `/proc/meminfo` (`8 GiB` Guard STOP + `3 GiB` Phase B strop).
+3. Hardvérový sentinel `/run/surebet-phase-b-hw/hw-killswitch-present` (v samostatnom root-owned adresári `0750 root:surebet-exec` mimo `RuntimeDirectory=surebet-phase-b`, napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, veľkosť ≤ 4096 B, obsah `HW_SENTINEL_PRESENT=1`). Odvolanie sentinelu cez `PHASE_B_REQUIRE_HW_SENTINEL=0` je neplatné, pokiaľ v root arm súbore nie je explicitne zapísané `HW_SENTINEL_WAIVED=1`.
+4. `MemAvailable >= 11 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `3 GiB` Phase B strop).
 
 > **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
 
@@ -156,7 +157,7 @@ Ktorýkoľvek z nasledujúcich krokov okamžite zabráni spusteniu živej exekú
 
 ```bash
 systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service
-rm -f /etc/surebet-phase-b/kill-switch/live-armed /run/surebet-phase-b/hw-killswitch-present
+rm -f /etc/surebet-phase-b/kill-switch/live-armed /run/surebet-phase-b-hw/hw-killswitch-present
 # Overenie, že /etc/surebet-phase-b/phase-b.env má PHASE_B_LIVE_EXECUTION=0
 ```
 
@@ -189,15 +190,16 @@ Postup sa nijako nedotýka bežiacich služieb `surebet-server*`, ich zberačov,
 # 1. Zastaviť všetky Phase B jednotky (ak by niektorá bežala)
 systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service 2>/dev/null || true
 
-# 2. Odstrániť Phase B systemd jednotky a slice
+# 2. Odstrániť Phase B systemd jednotky, slice a tmpfiles.d konfiguráciu
 rm -f /etc/systemd/system/surebet-phase-b.slice \
       /etc/systemd/system/surebet-phase-b-exec.service \
       /etc/systemd/system/surebet-phase-b-xvfb.service \
-      /etc/systemd/system/surebet-phase-b-vnc.service
+      /etc/systemd/system/surebet-phase-b-vnc.service \
+      /etc/tmpfiles.d/surebet-phase-b.conf
 systemctl daemon-reload
 
 # 3. (Voliteľne zazálohovať journal) a odstrániť izolované adresáre Phase B
-rm -rf /run/surebet-phase-b /etc/surebet-phase-b /var/lib/surebet-phase-b /opt/surebet-phase-b
+rm -rf /run/surebet-phase-b /run/surebet-phase-b-hw /etc/surebet-phase-b /var/lib/surebet-phase-b /opt/surebet-phase-b
 
 # 4. Odstrániť izolovaného používateľa a skupinu
 userdel surebet-exec 2>/dev/null || true

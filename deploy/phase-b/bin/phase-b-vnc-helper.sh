@@ -144,7 +144,7 @@ if not path:
     print("VNC FAIL-CLOSED: chýba cesta k VNC súboru s heslom", file=sys.stderr)
     raise SystemExit(11)
 
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 try:
     fd = os.open(path, flags)
 except OSError as exc:
@@ -164,7 +164,7 @@ try:
         print(f"VNC FAIL-CLOSED: súbor s heslom '{path}' je prázdny", file=sys.stderr)
         raise SystemExit(11)
     if expected_uid_raw:
-        if not expected_uid_raw.isdigit():
+        if not (expected_uid_raw.isascii() and expected_uid_raw.isdigit()):
             print("VNC FAIL-CLOSED: neplatné --expected-uid", file=sys.stderr)
             raise SystemExit(2)
         if st.st_uid != int(expected_uid_raw):
@@ -188,9 +188,12 @@ case "$SUBCMD" in
     exit 0
     ;;
   init-passwd)
+    # Klasický RFB/VNC DES formát (-rfbauth) používa presne prvých 8 znakov hesla;
+    # generujeme 8-znakové heslo z miešanej abecedy (~49.5 bitov) a odovzdávame ho cez PTY/stdin
+    # (nikdy ako CLI argument, aby nebolo viditeľné v /proc/<pid>/cmdline).
     if [ "$DRY_RUN" = "1" ]; then
       echo "[DRY-RUN] umask 077"
-      echo "[DRY-RUN] x11vnc -storepasswd <random-18-hex> ${PASSWD_FILE}"
+      echo "[DRY-RUN] generate 8-char mixed-alphabet VNC password (classic VNC DES 8-char limit) -> PTY/stdin to: x11vnc -storepasswd ${PASSWD_FILE}"
       echo "[DRY-RUN] chown surebet-exec:surebet-exec ${PASSWD_FILE} && chmod 0600 ${PASSWD_FILE}"
       exit 0
     fi
@@ -199,11 +202,76 @@ case "$SUBCMD" in
       exit 1
     fi
     umask 077
-    pw="$(od -An -N9 -tx1 /dev/urandom | tr -d ' \n')"
-    x11vnc -storepasswd "$pw" "$PASSWD_FILE" >/dev/null 2>&1
+    pw="$("$PY" - "$PASSWD_FILE" <<'PYEOF'
+import fcntl
+import os
+import pty
+import secrets
+import select
+import string
+import subprocess
+import sys
+import termios
+import time
+
+passwd_file = sys.argv[1]
+alphabet = string.ascii_letters + string.digits + "!@#%^&*_-+="
+# Klasický VNC DES (RFB -rfbauth) skracuje heslo na 8 znakov => plná entropia miešanej abecedy v 8 znakoch.
+pw = "".join(secrets.choice(alphabet) for _ in range(8))
+
+master_fd, slave_fd = pty.openpty()
+proc = None
+try:
+    def _attach_ctty() -> None:
+        os.setsid()
+        if hasattr(termios, "TIOCSCTTY"):
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        ["x11vnc", "-storepasswd", passwd_file],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        preexec_fn=_attach_ctty,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    slave_fd = -1
+    responses = [pw + "\n", pw + "\n", "y\n"]
+    sent = 0
+    deadline = time.monotonic() + 15.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            if sent < len(responses) and (b":" in chunk or b"?" in chunk or b"Write" in chunk):
+                os.write(master_fd, responses[sent].encode("ascii"))
+                sent += 1
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+        print("VNC FAIL-CLOSED: x11vnc -storepasswd vypršal (timeout)", file=sys.stderr)
+        raise SystemExit(1)
+    rc = proc.wait(timeout=5)
+    if rc != 0:
+        print(f"VNC FAIL-CLOSED: x11vnc -storepasswd zlyhal (kód {rc})", file=sys.stderr)
+        raise SystemExit(1)
+finally:
+    if slave_fd >= 0:
+        os.close(slave_fd)
+    os.close(master_fd)
+
+print(pw)
+PYEOF
+)"
     chown surebet-exec:surebet-exec "$PASSWD_FILE"
     chmod 0600 "$PASSWD_FILE"
-    echo "VNC heslo vygenerované (uložené len ako hash v ${PASSWD_FILE}, práva 0600)."
+    echo "VNC heslo vygenerované (uložené len ako hash v ${PASSWD_FILE}, práva 0600; RFB DES limit 8 znakov)."
     echo "Jednorazové zobrazenie pre operátora (neukladať do Gitu ani logov): ${pw}"
     exit 0
     ;;

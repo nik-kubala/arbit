@@ -17,8 +17,10 @@ PHASE_B_GROUP="${PHASE_B_GROUP:-surebet-exec}"
 OPT_DIR="/opt/surebet-phase-b"
 STATE_DIR="/var/lib/surebet-phase-b"
 RUN_DIR="/run/surebet-phase-b"
+HW_RUN_DIR="/run/surebet-phase-b-hw"
 ETC_DIR="/etc/surebet-phase-b"
 SYSTEMD_DIR="/etc/systemd/system"
+TMPFILES_CONF="/etc/tmpfiles.d/surebet-phase-b.conf"
 
 FORBIDDEN_USERS=(root surebet-server nobody daemon www-data)
 FORBIDDEN_GROUPS=(root surebet-server sudo wheel docker adm shadow disk kvm libvirt)
@@ -109,7 +111,7 @@ run_cmd() {
 echo "=== Surebet Phase B Provisioning (mode=${MODE}) ==="
 echo "Izolovaný používateľ/skupina : ${PHASE_B_USER}:${PHASE_B_GROUP}"
 echo "Zakázané skupiny             : ${FORBIDDEN_GROUPS[*]}"
-echo "Adresáre                     : ${OPT_DIR}, ${STATE_DIR}, ${RUN_DIR}, ${ETC_DIR}"
+echo "Adresáre                     : ${OPT_DIR}, ${STATE_DIR}, ${RUN_DIR}, ${HW_RUN_DIR}, ${ETC_DIR}"
 echo "Ochrana existujúcich služieb : /etc/surebet-server, /var/lib/surebet-server, /run/surebet-server a /opt/surebet-server ostávajú NEDOTKNUTÉ."
 echo "Stav live exekúcie           : PHASE_B_LIVE_EXECUTION=0 (jednotky ostávajú DISABLED a INACTIVE)"
 
@@ -165,9 +167,21 @@ for sub in "${STATE_SUBDIRS[@]}"; do
   run_cmd install -d -m 0700 -o "$PHASE_B_USER" -g "$PHASE_B_GROUP" "$STATE_DIR/$sub"
 done
 run_cmd install -d -m 0750 -o "$PHASE_B_USER" -g "$PHASE_B_GROUP" "$RUN_DIR"
+# Samostatný root-owned adresár pre hardvérový sentinel (0750 root:surebet-exec; oddelený od RuntimeDirectory).
+run_cmd install -d -m 0750 -o root -g "$PHASE_B_GROUP" "$HW_RUN_DIR"
 run_cmd install -d -m 0750 -o root -g "$PHASE_B_GROUP" "$ETC_DIR"
 # Kill-switch adresár vlastní root (0750 root:surebet-exec), takže surebet-exec nemôže arm súbor vytvoriť ani upraviť.
 run_cmd install -d -m 0750 -o root -g "$PHASE_B_GROUP" "$ETC_DIR/kill-switch"
+
+# Trvalá definícia /run/surebet-phase-b-hw cez systemd-tmpfiles (prežije reštart hostiteľa bez zásahu surebet-exec).
+if [ "$MODE" = "dry-run" ]; then
+  echo "[DRY-RUN] write ${TMPFILES_CONF} (0644 root:root): d ${HW_RUN_DIR} 0750 root ${PHASE_B_GROUP} -"
+else
+  printf 'd %s 0750 root %s -\n' "$HW_RUN_DIR" "$PHASE_B_GROUP" > "${TMPFILES_CONF}.tmp"
+  chown root:root "${TMPFILES_CONF}.tmp"
+  chmod 0644 "${TMPFILES_CONF}.tmp"
+  mv -f "${TMPFILES_CONF}.tmp" "$TMPFILES_CONF"
+fi
 
 # 3. Inštalácia pomocných skriptov (nemenné pre surebet-exec: root:root 0755).
 for script in \

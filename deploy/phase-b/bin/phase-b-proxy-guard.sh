@@ -92,6 +92,8 @@ def check_not_placeholder(text: str, field: str) -> None:
 def validate_host(host: str) -> str:
     if not isinstance(host, str) or not host:
         fail("chýba názov hostiteľa proxy")
+    if host.strip().lower() in FORBIDDEN_LITERALS:
+        fail("zakázaný názov hostiteľa proxy (DIRECT/prázdna hodnota)")
     check_not_placeholder(host, "host")
     if host.startswith("[") and host.endswith("]"):
         inner = host[1:-1]
@@ -184,7 +186,7 @@ def validate_proxy_entry(val, label: str) -> str:
 def read_strict_secret_file(path: str) -> bytes:
     if not path:
         fail("prázdna cesta ku konfiguračnému súboru proxy")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -202,7 +204,12 @@ def read_strict_secret_file(path: str) -> bytes:
             fail(f"konfiguračný súbor proxy '{path}' prekračuje limit {MAX_CONFIG_BYTES} bajtov")
         with os.fdopen(fd, "rb") as f:
             fd = -1
-            return f.read()
+            raw = f.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) == 0:
+            fail(f"konfiguračný súbor proxy '{path}' je prázdny")
+        if len(raw) > MAX_CONFIG_BYTES:
+            fail(f"konfiguračný súbor proxy '{path}' prekračuje limit {MAX_CONFIG_BYTES} bajtov")
+        return raw
     finally:
         if fd >= 0:
             os.close(fd)
@@ -219,6 +226,10 @@ def parse_env_file(text: str) -> dict[str, str]:
         key, _, val = line.partition("=")
         key = key.strip()
         val = val.strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            fail(f"neplatný názov premennej na riadku {lineno} v env súbore")
+        if key in values:
+            fail(f"duplicitný kľúč '{key}' v env súbore (riadok {lineno})")
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
         values[key] = val
@@ -281,8 +292,9 @@ if effective_config:
         for key, value in data.items():
             summary = validate_proxy_entry(value, f"route[{key}]")
             sanitized_routes.append(f"{key}={summary}")
-        if req_books_arg:
-            required = [b.strip() for b in req_books_arg.split(",") if b.strip()]
+        effective_req_books = req_books_arg or os.environ.get("PHASE_B_BOOKMAKERS", "").strip()
+        if effective_req_books:
+            required = [b.strip() for b in effective_req_books.split(",") if b.strip()]
             missing = [b for b in required if b not in data]
             if missing:
                 fail(f"chýbajú nezávislé proxy záznamy pre stávkové kancelárie: {', '.join(missing)}")

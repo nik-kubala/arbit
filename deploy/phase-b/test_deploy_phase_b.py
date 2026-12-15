@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -239,7 +240,14 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         # Preflight ExecStartPre hooks.
         pre = "\n".join(svc.get("ExecStartPre", []))
         self.assertIn("phase-b-proxy-guard.sh", pre)
+        self.assertIn("--require-bookmakers", pre)
         self.assertIn("phase-b-kill-switch-check.sh --mode=live", pre)
+        self.assertIn("PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present", envs)
+        self.assertIn("PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport", envs)
+        ro_paths = " ".join(svc.get("ReadOnlyPaths", []))
+        rw_paths = " ".join(svc.get("ReadWritePaths", []))
+        self.assertIn("/run/surebet-phase-b-hw", ro_paths)
+        self.assertNotIn("/run/surebet-phase-b-hw", rw_paths)
 
         # Strong systemd sandboxing directives.
         for directive, expected in (
@@ -278,6 +286,8 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertEqual(xvfb["Service"]["PrivateTmp"], ["yes"])
         self.assertEqual(xvfb["Service"]["NoNewPrivileges"], ["yes"])
         self.assertEqual(xvfb["Service"]["ProtectSystem"], ["strict"])
+        xvfb_post = "\n".join(xvfb["Service"].get("ExecStartPost", []))
+        self.assertIn("phase-b-xvfb-run.sh --wait-ready", xvfb_post)
 
         vnc = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b-vnc.service")
         self.assertNotIn("Install", vnc)
@@ -309,6 +319,8 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_VNC_LISTEN"], "127.0.0.1")
         self.assertEqual(env["PHASE_B_VNC_PORT"], "5999")
         self.assertEqual(env["PHASE_B_XVFB_DISPLAY"], "99")
+        self.assertEqual(env["PHASE_B_HW_SENTINEL_PATH"], "/run/surebet-phase-b-hw/hw-killswitch-present")
+        self.assertEqual(env["PHASE_B_HW_RUN_DIR"], "/run/surebet-phase-b-hw")
 
         proxy_data = json.loads((ENV_DIR / "proxy.json.example").read_text(encoding="utf-8"))
         for book in BOOKMAKERS:
@@ -330,6 +342,8 @@ class TestProvisionScript(unittest.TestCase):
             self.assertIn("surebet-exec", out)
             self.assertIn("/var/lib/surebet-phase-b", out)
             self.assertIn("/run/surebet-phase-b", out)
+            self.assertIn("/run/surebet-phase-b-hw", out)
+            self.assertIn("/etc/tmpfiles.d/surebet-phase-b.conf", out)
             self.assertIn("/etc/surebet-phase-b", out)
             self.assertIn("0750", out)
             self.assertIn("0700", out)
@@ -454,6 +468,48 @@ class TestProxyGuard(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("nike", res.stderr)
+
+            # Finding #3 regression: PHASE_B_BOOKMAKERS env must also be enforced for JSON configs.
+            res_env_books = run_script(
+                PROXY_GUARD_SCRIPT,
+                ["--config", str(p_partial)],
+                {"PHASE_B_BOOKMAKERS": ",".join(BOOKMAKERS)},
+            )
+            self.assertNotEqual(res_env_books.returncode, 0)
+            self.assertIn("nike", res_env_books.stderr)
+
+            # Finding #6 regression: host="direct" in JSON object must fail closed.
+            p_host_direct = self._write_file(
+                Path(td),
+                "host_direct.json",
+                json.dumps({"fortuna": {"type": "http", "host": "direct", "port": 8080}}),
+                0o600,
+            )
+            res_hd = run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_host_direct)])
+            self.assertNotEqual(res_hd.returncode, 0)
+            self.assertIn("DIRECT", res_hd.stderr)
+
+            # Finding #6 regression: duplicate .env keys must fail closed (cannot override =1 with =0).
+            p_dup_env = self._write_file(
+                Path(td),
+                "dup.env",
+                "SUREBET_PHASE_B_ALLOW_DIRECT=1\nSUREBET_PHASE_B_ALLOW_DIRECT=0\n"
+                "PREFILL_PROXY_FAIL_CLOSED=1\nPREFILL_PROXY_URL=http://10.99.0.1:8080\n",
+                0o600,
+            )
+            res_de = run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_dup_env)])
+            self.assertNotEqual(res_de.returncode, 0)
+            self.assertIn("duplicitn", res_de.stderr.lower())
+
+    def test_fifo_config_fails_closed_without_hanging(self) -> None:
+        # Finding #4 regression: O_NONBLOCK prevents hanging on a 0600 FIFO.
+        with tempfile.TemporaryDirectory() as td:
+            fifo = Path(td) / "proxy.fifo"
+            os.mkfifo(fifo, 0o600)
+            os.chmod(fifo, 0o600)
+            res = run_script(PROXY_GUARD_SCRIPT, ["--config", str(fifo)])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("FAIL-CLOSED", res.stderr)
 
     def test_valid_0600_proxy_json_and_env_pass_without_leaking_credentials(self) -> None:
         secret_pw = "SuperSecretProxyPass987!"
@@ -713,6 +769,88 @@ class TestKillSwitchCheck(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
 
+    def test_hardened_regressions_parent_dir_fifo_oversize_unit_and_unicode(self) -> None:
+        uid = str(os.getuid())
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            arm, hw, mem = self._make_full_mock_arm(d)
+
+            # Finding #1 regression: group-writable (0770) parent dir must be denied.
+            os.chmod(d, 0o770)
+            res_gw = run_script(
+                KILL_SWITCH_SCRIPT,
+                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", uid],
+                {"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            self.assertNotEqual(res_gw.returncode, 0)
+            self.assertIn("g+w", res_gw.stderr)
+            os.chmod(d, 0o700)
+
+            # Finding #4 regression: 0600 FIFOs for arm, hw-sentinel, and meminfo fail closed without hanging.
+            for label, flag_args in (
+                ("arm", lambda fifo: ["--arm-file", str(fifo), "--hw-sentinel", str(hw), "--meminfo", str(mem)]),
+                ("hw", lambda fifo: ["--arm-file", str(arm), "--hw-sentinel", str(fifo), "--meminfo", str(mem)]),
+                ("meminfo", lambda fifo: ["--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(fifo)]),
+            ):
+                fifo = d / f"{label}.fifo"
+                os.mkfifo(fifo, 0o600)
+                os.chmod(fifo, 0o600)
+                res_fifo = run_script(
+                    KILL_SWITCH_SCRIPT,
+                    ["--mode=live", *flag_args(fifo), "--test-expected-uid", uid],
+                    {"PHASE_B_LIVE_EXECUTION": "1"},
+                )
+                self.assertNotEqual(res_fifo.returncode, 0, f"FIFO should fail closed for {label}")
+
+            # Finding #5 regression: oversized hw-sentinel (>4096B with trailing =0) must be denied (no truncation).
+            hw_big = d / "hw-big"
+            hw_big.write_text("HW_SENTINEL_PRESENT=1\n" + ("# padding\n" * 500) + "HW_SENTINEL_PRESENT=0\n", encoding="utf-8")
+            os.chmod(hw_big, 0o640)
+            res_big = run_script(
+                KILL_SWITCH_SCRIPT,
+                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw_big), "--meminfo", str(mem), "--test-expected-uid", uid],
+                {"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            self.assertNotEqual(res_big.returncode, 0)
+
+            # Finding #5 regression: wrong MemAvailable unit ('B' instead of 'kB') or duplicate line -> DENIED.
+            mem_bytes = d / "meminfo_bytes"
+            mem_bytes.write_text("MemAvailable: 12000000 B\n", encoding="utf-8")
+            res_unit = run_script(
+                KILL_SWITCH_SCRIPT,
+                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem_bytes), "--test-expected-uid", uid],
+                {"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            self.assertNotEqual(res_unit.returncode, 0)
+
+            mem_dup = d / "meminfo_dup"
+            mem_dup.write_text("MemAvailable: 16777216 kB\nMemAvailable: 100 kB\n", encoding="utf-8")
+            res_dup = run_script(
+                KILL_SWITCH_SCRIPT,
+                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem_dup), "--test-expected-uid", uid],
+                {"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            self.assertNotEqual(res_dup.returncode, 0)
+
+            # Finding #5 regression: Unicode superscript digits must fail cleanly with zero Traceback.
+            mem_uni = d / "meminfo_uni"
+            mem_uni.write_text("MemAvailable: \u00b2 kB\n", encoding="utf-8")
+            res_uni = run_script(
+                KILL_SWITCH_SCRIPT,
+                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem_uni), "--test-expected-uid", uid],
+                {"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            self.assertNotEqual(res_uni.returncode, 0)
+            self.assertNotIn("Traceback", res_uni.stderr)
+
+            res_uni_uid = run_script(
+                KILL_SWITCH_SCRIPT,
+                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", "\u00b2"],
+                {"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            self.assertNotEqual(res_uni_uid.returncode, 0)
+            self.assertNotIn("Traceback", res_uni_uid.stderr)
+
     def test_status_mode_reports_disarmed_without_crashing(self) -> None:
         res = run_script(KILL_SWITCH_SCRIPT, ["--mode=status"])
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -769,6 +907,21 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
                 run_script(VNC_HELPER_SCRIPT, ["--dry-run", "--passwd-file", str(pw_link)]).returncode, 0
             )
 
+            # Finding #4 regression: 0600 FIFO passwd file fails closed without hanging.
+            pw_fifo = d / "pw.fifo"
+            os.mkfifo(pw_fifo, 0o600)
+            os.chmod(pw_fifo, 0o600)
+            self.assertNotEqual(
+                run_script(VNC_HELPER_SCRIPT, ["--dry-run", "--passwd-file", str(pw_fifo)]).returncode, 0
+            )
+
+            # Finding #5 regression: Unicode superscript --expected-uid fails cleanly without Traceback.
+            res_uni_uid = run_script(
+                VNC_HELPER_SCRIPT, ["--dry-run", "--passwd-file", str(pw), "--expected-uid", "\u00b2"]
+            )
+            self.assertNotEqual(res_uni_uid.returncode, 0)
+            self.assertNotIn("Traceback", res_uni_uid.stderr)
+
             # Non-loopback listen addresses -> FAIL CLOSED.
             for bad_listen in ("0.0.0.0", "::", "192.168.1.50", "100.64.0.1"):
                 res_bind = run_script(
@@ -803,8 +956,13 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
         res_init = run_script(VNC_HELPER_SCRIPT, ["init-passwd", "--dry-run"])
         self.assertEqual(res_init.returncode, 0, res_init.stderr)
         self.assertIn("chmod 0600", res_init.stdout)
+        self.assertIn("8-char", res_init.stdout)
+        self.assertIn("PTY/stdin", res_init.stdout)
+        # Finding #6 regression: script must never pass plaintext $pw on x11vnc CLI argv.
+        vnc_src = VNC_HELPER_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn('-storepasswd "$pw"', vnc_src)
 
-    def test_xvfb_dry_run_and_display_isolation(self) -> None:
+    def test_xvfb_dry_run_wait_ready_and_display_isolation(self) -> None:
         res = run_script(XVFB_SCRIPT, ["--dry-run"])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("Xvfb :99", res.stdout)
@@ -815,6 +973,44 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
         for reserved in ("91", "92", "93"):
             res_bad = run_script(XVFB_SCRIPT, ["--dry-run", "--display", reserved])
             self.assertNotEqual(res_bad.returncode, 0, f"Should reject scraper display :{reserved}")
+
+        # Finding #2 regression: --wait-ready succeeds when both AF_UNIX socket and non-empty xauth exist,
+        # and times out fail-closed when either is missing.
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            d = Path(td)
+            (d / "x11").mkdir(mode=0o700)
+            auth = d / "x11" / "phase-b.xauth"
+            sock_path = d / "X99"
+
+            # Missing both -> timeout fail-closed.
+            res_missing = run_script(
+                XVFB_SCRIPT,
+                ["--wait-ready", "--timeout", "1", "--state-dir", str(d), "--socket-path", str(sock_path)],
+            )
+            self.assertEqual(res_missing.returncode, 12)
+
+            # Socket present but xauth missing -> timeout fail-closed.
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                res_no_auth = run_script(
+                    XVFB_SCRIPT,
+                    ["--wait-ready", "--timeout", "1", "--state-dir", str(d), "--socket-path", str(sock_path)],
+                )
+                self.assertEqual(res_no_auth.returncode, 12)
+
+                # Both socket and non-empty xauth present -> READY (exit 0).
+                auth.write_bytes(b"mit-magic-cookie-entry")
+                os.chmod(auth, 0o600)
+                res_ok = run_script(
+                    XVFB_SCRIPT,
+                    ["--wait-ready", "--timeout", "2", "--state-dir", str(d), "--socket-path", str(sock_path)],
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                self.assertIn("XVFB READY", res_ok.stdout)
+            finally:
+                srv.close()
 
     def test_entrypoint_fails_closed_by_default_and_passes_dry_run(self) -> None:
         # Default invocation without --dry-run must fail closed cleanly (not bash unbound variable).
