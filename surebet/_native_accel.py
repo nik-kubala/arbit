@@ -408,8 +408,6 @@ class _Scratch:
         "alt_prices", "alt_fams", "alt_prices_p", "alt_fams_p",
         "lb_params", "lb_out", "lb_params_p", "lb_out_p",
         "ax_params", "ax_out", "ax_params_p", "ax_out_p",
-        "ax_lo", "ax_hi", "ax_pr", "ax_fam", "ax_oid",
-        "ax_lo_p", "ax_hi_p", "ax_pr_p", "ax_fam_p", "ax_oid_p",
         "ax_lo_arr", "ax_hi_arr", "ax_pr_arr", "ax_fam_arr", "ax_oid_arr",
         "ax_ones_fam", "ax_ones_fam_p",
         "mb_params", "mb_params_p", "mb_count", "mb_count_p",
@@ -449,16 +447,6 @@ class _Scratch:
         self.ax_out = SurebetAxisChainOutput()
         self.ax_params_p = ctypes.byref(self.ax_params)
         self.ax_out_p = ctypes.byref(self.ax_out)
-        self.ax_lo = (ctypes.c_int32 * 64)()
-        self.ax_hi = (ctypes.c_int32 * 64)()
-        self.ax_pr = (ctypes.c_double * 64)()
-        self.ax_fam = (ctypes.c_uint32 * 64)()
-        self.ax_oid = (ctypes.c_uint32 * 64)()
-        self.ax_lo_p = ctypes.addressof(self.ax_lo)
-        self.ax_hi_p = ctypes.addressof(self.ax_hi)
-        self.ax_pr_p = ctypes.addressof(self.ax_pr)
-        self.ax_fam_p = ctypes.addressof(self.ax_fam)
-        self.ax_oid_p = ctypes.addressof(self.ax_oid)
         self.ax_lo_arr = array.array(_TC_I32)
         self.ax_hi_arr = array.array(_TC_I32)
         self.ax_pr_arr = array.array(_TC_F64)
@@ -1239,9 +1227,13 @@ def axis_chain_native_small(
     fn = _fn_axis_chain
     if fn is None:
         return SB_INVALID_ARG, None
+    if type(n_items) is not int or n_items < 0 or n_items > _U32_MAX:
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_INVALID_ARG, None
     if n_items == 0:
         return SB_NONE, None
-    if (len(lo) < n_items or len(hi) < n_items or len(prices) < n_items
+    if (lo is None or hi is None or prices is None or outcome_ids is None
+            or len(lo) < n_items or len(hi) < n_items or len(prices) < n_items
             or len(outcome_ids) < n_items or (family_ids is not None and len(family_ids) < n_items)):
         _FALLBACKS_AXIS_CHAIN += 1
         return SB_INVALID_ARG, None
@@ -1343,12 +1335,15 @@ def axis_chain_native(
     fn = _fn_axis_chain
     if fn is None:
         return SB_INVALID_ARG, None
+    if lo is None or hi is None or prices is None or family_ids is None or outcome_ids is None:
+        _FALLBACKS_AXIS_CHAIN += 1
+        return SB_INVALID_ARG, None
 
     n_items = len(prices)
     if n_items == 0:
         return SB_NONE, None
-    if (len(lo) < n_items or len(hi) < n_items or len(prices) < n_items
-            or len(outcome_ids) < n_items or (family_ids is not None and len(family_ids) < n_items)):
+    if (n_items > _U32_MAX or len(lo) < n_items or len(hi) < n_items
+            or len(family_ids) < n_items or len(outcome_ids) < n_items):
         _FALLBACKS_AXIS_CHAIN += 1
         return SB_INVALID_ARG, None
     if not (_f64_exact_ok(total_stake) and _f64_exact_ok(round_to)

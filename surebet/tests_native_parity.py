@@ -2714,13 +2714,40 @@ class TestNativeParitySuite(unittest.TestCase):
             self.assertEqual((len(smemo.memo), len(smemo.sigs), len(smemo._unit_val), smemo.size), (0, 0, 0, 0))
             cases += 4
 
-            # axis_chain_native_small bounds guard and family_ids=None parity
+            # axis_chain_native_small & axis_chain_native bounds/type guards and family_ids=None parity
+            for bad_n in (-1, True, False, _native_accel._U32_MAX + 1):
+                rc_bn, hit_bn = _native_accel.axis_chain_native_small(
+                    bad_n, [0, 1], [1, 2], [2.0, 2.0], None, [1, 2],
+                    max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+                )
+                self.assertEqual(rc_bn, _native_accel.SB_INVALID_ARG, bad_n)
+                self.assertIsNone(hit_bn)
             rc_bad, hit_bad = _native_accel.axis_chain_native_small(
                 3, [0, 1], [1, 2, 3], [2.0, 2.0, 2.0], None, [1, 2, 3],
                 max_legs=4, is_count=True, mixed=False, compute_stakes=False,
             )
             self.assertEqual(rc_bad, _native_accel.SB_INVALID_ARG)
             self.assertIsNone(hit_bad)
+            rc_an_none, hit_an_none = _native_accel.axis_chain_native(
+                array.array("i", [0, 3]),
+                array.array("i", [2, _native_accel.SB_POS_INF]),
+                array.array("d", [2.1, 2.2]),
+                None,
+                array.array("I", [1, 2]),
+                max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+            )
+            self.assertEqual(rc_an_none, _native_accel.SB_INVALID_ARG)
+            self.assertIsNone(hit_an_none)
+            rc_an_short, hit_an_short = _native_accel.axis_chain_native(
+                array.array("i", [0, 3]),
+                array.array("i", [2, _native_accel.SB_POS_INF]),
+                array.array("d", [2.1, 2.2]),
+                array.array("I", [1]),
+                array.array("I", [1, 2]),
+                max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+            )
+            self.assertEqual(rc_an_short, _native_accel.SB_INVALID_ARG)
+            self.assertIsNone(hit_an_short)
             rc_none, hit_none = _native_accel.axis_chain_native_small(
                 2, [0, 3], [2, _native_accel.SB_POS_INF], [2.1, 2.2], None, [1, 2],
                 max_legs=4, is_count=True, mixed=False, compute_stakes=False,
@@ -2730,7 +2757,7 @@ class TestNativeParitySuite(unittest.TestCase):
                 max_legs=4, is_count=True, mixed=False, compute_stakes=False,
             )
             self.assertEqual((rc_none, hit_none), (rc_ones, hit_ones))
-            cases += 2
+            cases += 8
 
         st = _native_accel.status()
         self.assertEqual(st["panics"], 0)
