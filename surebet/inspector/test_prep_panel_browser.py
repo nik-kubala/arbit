@@ -667,6 +667,7 @@ class PrepPanelBrowserE2ETest(unittest.TestCase):
                 return route.abort()
 
             ctx.route("**/*", route_handler)
+            page.add_init_script(f"window.SUREBET_HELPER_ORIGIN = {json.dumps(HELPER_ORIGIN)};")
 
             def save_shot(name: str):
                 if self.shots_dir is not None:
