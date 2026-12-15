@@ -892,9 +892,9 @@ export class StakeCollector {
   }
   attachVerifyPoller(api) {
     this.verifyPoller = createVerifyPoller({
-      api, site: 'stake',
+      api, site: 'stake', generation: this.d.generation,
       onVerify: async item => (await this.verifyFixture(item)).ok,
-      isOff: () => this.blocked(),
+      isOff: () => !Number.isSafeInteger(this.d.generation) || this.d.generation < 0 || this.blocked(),
       now: () => this.d.now(),
     });
     return this.verifyPoller;

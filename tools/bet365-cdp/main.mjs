@@ -1008,7 +1008,7 @@ async function stakeLoop() {
       const lost = () => off('stake') || !!stakeAccessMemo().blocked || stakeLc.phase !== 'running' ||
         stakeLc.lease() !== lease || (isServerGeneration(stakeServerGen()) && stakeServerGen() > lease.serverGen) ||
         tab.closed || !!ledger.incomplete;
-      const col = new StakeCollector({...d, off: lost, networkPaced: true,
+      const col = new StakeCollector({...d, off: lost, networkPaced: true, generation: lease.serverGen,
         evalAsync: e => tab.evaluateAsync(e, 30000), upload: item => stakeUpload(item, lease)});
       if (!networkPacedConfirmed(col)) {
         if (!stake.toldPaced) {

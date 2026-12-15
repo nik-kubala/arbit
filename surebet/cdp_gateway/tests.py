@@ -2919,6 +2919,19 @@ def test_stake_verify_generation_fencing_and_deadline_boundary_result() -> None:
             th.join(timeout=3.0)
             assert out and out[0].status != STATUS_REFRESHED
 
+            # Pozitívna cesta: zhodná generácia (1) po publikácii detailu úspešne dokončí refresh a vypopuje frontu
+            out_ok: list = []
+            req_ok = RefreshRequest("Stake", AB, deadline_ms=2000, force_fresh=True)
+            th_ok = threading.Thread(target=lambda: out_ok.append(gw.request_refresh(req_ok)), daemon=True)
+            th_ok.start()
+            rows_ok = _collector_cycle(gw, AB)
+            assert len(rows_ok) == 1 and rows_ok[0].get("generation") == 1, rows_ok
+            rid_ok = rows_ok[0]["request_id"]
+            assert gw.submit_verify_result(rid_ok, ok_flag=True, generation=1) is True
+            assert rid_ok not in gw._pending_verifies
+            th_ok.join(timeout=3.0)
+            assert out_ok and out_ok[0].status != STATUS_TIMEOUT, out_ok
+
             # Hranica deadline v request_refresh: už dokončený STATUS_REFRESHED sa nesmie prepísať na STATUS_TIMEOUT
             completed = RefreshResult(
                 request_id="req-done", candidate_id=None, bookmaker="Stake", fixture_id=AB,
