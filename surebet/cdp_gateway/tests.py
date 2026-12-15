@@ -2681,6 +2681,256 @@ def test_nike_verify_result_fencing() -> None:
             locks.release_all()
 
 
+def test_concurrent_claim_and_reload_for_verify_no_generation_revert() -> None:
+    """Regresia #2: súbežný _reload_for_verify() nesmie vrátiť späť generáciu z claim_nike_generation()."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["generation"] == 1
+            # Operátor mimo brány zapíše cudziu stránku -> sites.json má nový mtime, nike má stále gen=1
+            mod.SiteStates(gw.states.path, clock).set("tipsport", "disabled", "op", "operator")
+            read_entered = threading.Event()
+            claim_done = threading.Event()
+            orig_read_text = Path.read_text
+            target_path = gw.states.path
+            hooked = {"done": False}
+
+            def delayed_read(self_path, *args, **kwargs):
+                text = orig_read_text(self_path, *args, **kwargs)
+                if self_path == target_path and threading.current_thread().name == "verify-racer" and not hooked["done"]:
+                    hooked["done"] = True
+                    read_entered.set()
+                    claim_done.wait(timeout=3.0)
+                return text
+
+            err: list = []
+
+            def run_reload():
+                try:
+                    gw._reload_for_verify()
+                except BaseException as exc:
+                    err.append(exc)
+
+            with patch.object(Path, "read_text", delayed_read):
+                th = threading.Thread(target=run_reload, name="verify-racer", daemon=True)
+                th.start()
+                assert read_entered.wait(2.0), "reload nezačal čítanie súboru"
+                res = gw.claim_nike_generation(1, CLAIM2)
+                claim_done.set()
+                th.join(timeout=3.0)
+            assert not err, err
+            assert res["ok"] and res["generation"] == 2, res
+            assert gw.states.generation("nike") == 2, f"generácia bola vrátená späť: {gw.states.generation('nike')}"
+            assert gw.states.claimed("nike"), "claim grantu bol stratený"
+        finally:
+            locks.release_all()
+
+
+def test_nonstrict_marker_with_unknown_or_disabled_via_does_not_block_parent() -> None:
+    """Regresia #3: marker s vypnutým alebo neznámym `via` sa odmietne ako `unknown_via`, nikdy nezablokuje rodiča."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "bookmakers.json"
+        cfg.write_text(json.dumps({
+            "schema": "surebet-bookmakers-config/1",
+            "bookmakers": {"tipsport": {"enabled": True}, "chance": {"enabled": False}},
+        }))
+        mod_tp = _fake_module("tipsport", ("tipsport.sk",))
+        with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg)}):
+            gw = Gateway(["tipsport"], tmp, clock=clock, lock_dir="", modules={"tipsport": mod_tp})
+        try:
+            assert "chance" not in gw.aux
+            for url, data in (
+                ("https://www.tipsport.sk/__surebet_blocked", {"status": "403"}),
+                ("https://www.tipsport.sk/__surebet_state", {"rps": 0.5}),
+                ("https://www.tipsport.sk/__surebet_traffic", {"rx": 100}),
+            ):
+                r = gw.ingest([{"url": url, "via": "chance", "data": data, "captured_at": clock.t}], "prematch")
+                assert r["accepted"] == 0 and r["rejected"] == {"unknown_via": 1}, (url, r)
+            assert gw.states.get("tipsport")["state"] == "enabled"
+            assert gw.status()["sites"]["tipsport"]["collector_state"] is None
+            assert gw.status()["sites"]["tipsport"]["traffic"] == {}
+        finally:
+            locks.release_all()
+
+
+def test_nike_pump_ignores_rejected_fixtures_and_rejected_batches_in_freshness() -> None:
+    """Regresia #4: odmietnutý zápas ani odmietnutá dávka nesmú ozdraviť Niké alebo vymazať platný watermark."""
+    from ..ingestion.contract import SNAPSHOT, Batch
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+            site = gw.sites["nike"]
+            stale_fx = Fixture("f_stale", "A - B", "football", clock.t - 500.0, 300.0, (
+                Market("1x2", "1X2", (Selection("1", "1", 2.0),), confirmed_at=clock.t - 500.0, max_age=300.0),
+            ), sport="football", home="A", away="B", start=clock.t + 3600)
+            bad_fx = Fixture("f_bad", "C - D", "football", 0.0, 300.0, (
+                Market("1x2", "1X2", (Selection("1", "1", 2.0),), confirmed_at=clock.t, max_age=300.0),
+            ), sport="football", home="C", away="D", start=clock.t + 3600)
+            bad_snap = Batch("Niké", "prematch", "ep1", 1, SNAPSHOT, clock.t,
+                             Health(True, "ok", (), 60.0), fixtures=(stale_fx, bad_fx))
+            with patch.object(site.source, "collect", return_value=[bad_snap]):
+                gw.pump()
+            assert site.fresh_smax <= clock.t, f"odmietnutý zápas zdvihol fresh_smax: {site.fresh_smax}"
+            assert "f_bad" not in site.fresh_exp and "f_bad" not in site.fresh_fixtures, site.fresh_fixtures
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable and v.state == "stale", (v.usable, v.state)
+
+            # Chybný trh v inak platnom zápase (bad_markets ho vyradí) nesmie ozdraviť Niké
+            bad_mkt_fx = Fixture("f_badm", "G - H", "football", clock.t - 500.0, 300.0, (
+                Market("1x2", "1X2", (Selection("1", "1", 2.0),), confirmed_at=clock.t, max_age=-1.0),
+            ), sport="football", home="G", away="H", start=clock.t + 3600)
+            bad_mkt_snap = Batch("Niké", "prematch", "ep1b", 1, SNAPSHOT, clock.t,
+                                 Health(True, "ok", (), 60.0), fixtures=(bad_mkt_fx,))
+            with patch.object(site.source, "collect", return_value=[bad_mkt_snap]):
+                gw.pump()
+            assert site.fresh_smax == 0.0, f"odmietnutý trh zdvihol fresh_smax: {site.fresh_smax}"
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable and v.state == "stale", (v.usable, v.state)
+
+            # Platný snapshot nastaví watermark; následná odmietnutá dávka (resync=True) ho nesmie zmazať.
+            good_fx = Fixture("f_good", "E - F", "football", clock.t, 300.0, (
+                Market("1x2", "1X2", (Selection("1", "1", 2.0),), confirmed_at=clock.t, max_age=300.0),
+            ), sport="football", home="E", away="F", start=clock.t + 3600)
+            good_snap = Batch("Niké", "prematch", "ep2", 1, SNAPSHOT, clock.t,
+                              Health(True, "ok", (), 60.0), fixtures=(good_fx,))
+            with patch.object(site.source, "collect", return_value=[good_snap]):
+                gw.pump()
+            saved_smax = site.fresh_smax
+            assert saved_smax > clock.t
+            invalid_snap = Batch("Niké", "prematch", "ep2", 2, SNAPSHOT, clock.t,
+                                 Health(True, "ok", (), 60.0), after=1, fixtures=())
+            with patch.object(site.source, "collect", return_value=[invalid_snap]), \
+                 patch.object(site.source, "resync"):
+                gw.pump()
+            assert site.fresh_smax == saved_smax, "odmietnutý snapshot vymazal platný watermark"
+            assert "f_good" in site.fresh_fixtures
+        finally:
+            locks.release_all()
+
+
+def test_request_refresh_rejects_paused_unusable_and_silent_sources() -> None:
+    """Regresia #5: request_refresh nesmie vrátiť fresh_enough ani refreshed pre paused/unusable/SILENT zdroj."""
+    from ..ingestion.refresh import RefreshRequest, STATUS_SOURCE_UNAVAILABLE
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _ngw(tmp, clock)
+        try:
+            assert gw.claim_nike_generation(0, CLAIM1)["ok"]
+            assert gw.ingest([_nike_item("f1", at=clock.t, generation=1)], "prematch")["accepted"] == 1
+            assert gw.ingest([_nike_state({"nike_lifecycle": "paused"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            (v,) = gw.store.sources("Niké", clock.t)
+            assert not v.usable and v.state == "paused"
+            req = RefreshRequest("Niké", "f1", market_ids=("1x2",), max_confirmed_age_sec=15.0, deadline_ms=500)
+            res = gw.request_refresh(req)
+            assert res.status == STATUS_SOURCE_UNAVAILABLE, res
+            assert res.source_state == "PAUSED", res
+
+            # SILENT zdroj: žiadny kontakt > SILENT_SEC
+            assert gw.ingest([_nike_state({"nike_lifecycle": "ingesting"}, clock.t, generation=1)], "prematch")["accepted"] == 1
+            gw.pump()
+            clock.t += SILENT_SEC + 10.0
+            res_silent = gw.request_refresh(req)
+            assert res_silent.status == STATUS_SOURCE_UNAVAILABLE, res_silent
+            assert res_silent.source_state == "SILENT", res_silent
+        finally:
+            locks.release_all()
+
+
+def test_compose_plan_cache_hit_skips_overlap_reload_and_preserves_at() -> None:
+    """Regresia #9: cache hit nevolá overlap.reload() a zachová pôvodný timestamp `at`; cache miss zachytí `now` pod zámkom."""
+    clock = _Clock()
+
+    class _Overlap:
+        def __init__(self):
+            self.reloads = 0
+
+        def reload(self):
+            self.reloads += 1
+
+        def active_snapshot(self, now):
+            return None
+
+        def book_entries(self, book, now):
+            return []
+
+    ov = _Overlap()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock, overlap=ov)
+        try:
+            p1 = gw.plan()
+            assert p1["at"] == 1_800_000_000.0 and ov.reloads == 1, (p1["at"], ov.reloads)
+            clock.t += 2.0
+            p2 = gw.plan()
+            assert ov.reloads == 1, f"overlap.reload() bežal na cache hite ({ov.reloads})"
+            assert p2["at"] == 1_800_000_000.0, f"cache hit prepísal pôvodný at: {p2['at']}"
+
+            # Kontencia pred _lock: `now` sa musí zobrať až po získaní _lock, nie pred ním
+            clock.t += 10.0  # po expirácii cache
+            waiting = threading.Event()
+            out: list = []
+
+            def run_plan():
+                out.append(gw.plan())
+
+            with gw._lock:
+                th = threading.Thread(target=run_plan, daemon=True)
+                th.start()
+                # Počkaj kým vlákno dobehne až k pokusu o _lock (cez overlap.reload)
+                end = time.monotonic() + 2.0
+                while ov.reloads < 2 and time.monotonic() < end:
+                    time.sleep(0.005)
+                time.sleep(0.05)
+                clock.t += 35.0
+            th.join(timeout=3.0)
+            assert out and out[0]["at"] == 1_800_000_047.0, out[0]["at"]
+        finally:
+            locks.release_all()
+
+
+def test_stake_verify_generation_fencing_and_deadline_boundary_result() -> None:
+    """Regresia #10: Stake verify vyžaduje generáciu grantu a request_refresh neprepíše dokončený výsledok na hrane termínu."""
+    from ..bookmakers.stake.tests import AB, DETAIL_AT
+    from ..ingestion.refresh import RefreshRequest, RefreshResult, STATUS_REFRESHED, STATUS_TIMEOUT
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["stake"], tmp, clock=lambda: DETAIL_AT, lock_dir=tmp)
+        try:
+            assert gw.states.set("stake", mod.ENABLED, None, "operator")
+            assert gw.claim_stake_generation(0, CLAIM1)["generation"] == 1
+            out: list = []
+            req = RefreshRequest("Stake", AB, deadline_ms=2000, force_fresh=True)
+            th = threading.Thread(target=lambda: out.append(gw.request_refresh(req)), daemon=True)
+            th.start()
+            rows = _collector_cycle(gw, AB)
+            assert len(rows) == 1 and rows[0].get("generation") == 1, rows
+            rid = rows[0]["request_id"]
+            assert gw.submit_verify_result(rid, ok_flag=True) == "stale_generation"
+            assert rid in gw._pending_verifies
+            assert gw.submit_verify_result(rid, ok_flag=True, generation=99) == "stale_generation"
+            assert rid in gw._pending_verifies
+            assert gw.submit_verify_result(rid, ok_flag=False, error="done", generation=1) is True
+            th.join(timeout=3.0)
+            assert out and out[0].status != STATUS_REFRESHED
+
+            # Hranica deadline v request_refresh: už dokončený STATUS_REFRESHED sa nesmie prepísať na STATUS_TIMEOUT
+            completed = RefreshResult(
+                request_id="req-done", candidate_id=None, bookmaker="Stake", fixture_id=AB,
+                status=STATUS_REFRESHED, source_state="HEALTHY",
+            )
+            with patch.object(gw, "_refresh", side_effect=lambda r, b: (setattr(b, "end", time.monotonic() - 1.0), completed)[1]):
+                res = gw.request_refresh(RefreshRequest("Stake", AB, deadline_ms=100))
+            assert res.status == STATUS_REFRESHED and res.status != STATUS_TIMEOUT, res
+        finally:
+            locks.release_all()
+
+
 def run() -> None:
     test_refresh_concurrent_callers_are_independent()
     test_routing_and_export()
@@ -2743,6 +2993,12 @@ def run() -> None:
     test_nike_via_rejected_and_centrally_disabled_cas()
     test_nike_watermark_maintained_during_pause()
     test_nike_cas_volatile_denial_and_aba_corruption()
+    test_concurrent_claim_and_reload_for_verify_no_generation_revert()
+    test_nonstrict_marker_with_unknown_or_disabled_via_does_not_block_parent()
+    test_nike_pump_ignores_rejected_fixtures_and_rejected_batches_in_freshness()
+    test_request_refresh_rejects_paused_unusable_and_silent_sources()
+    test_compose_plan_cache_hit_skips_overlap_reload_and_preserves_at()
+    test_stake_verify_generation_fencing_and_deadline_boundary_result()
     print("cdp_gateway: OK")
 
 

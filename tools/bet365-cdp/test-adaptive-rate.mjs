@@ -220,4 +220,24 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   assert.ok(limited.snapshot().backoff_until >= t + 90);
   assert.equal(await limited.pace(() => false), false);
 }
+// Súbežná 429 počas už aktívnej pauzy nesmie znova rezať current/limit ani zvyšovať strikes.
+{
+  const dbl = world('tipsport').make();
+  dbl.rateLimited(t, 'discovery', 30);
+  const snap1 = dbl.snapshot();
+  assert.ok(dbl.paused());
+  t += 1;
+  dbl.rateLimited(t, 'discovery', 10);
+  const snap2 = dbl.snapshot();
+  assert.equal(dbl.current, snap1.current_rps, 'rateLimited počas pauzy nesmie znova znížiť tempo');
+  assert.equal(snap2.learned_limit_rps, snap1.learned_limit_rps, 'rateLimited počas pauzy nesmie znova znížiť naučený limit');
+  assert.equal(dbl.strikes, 1, 'rateLimited počas pauzy nesmie zvyšovať strikes');
+  assert.equal(snap2.backoff_until, snap1.backoff_until);
+  dbl.rateLimited(t, 'discovery', 120);
+  const snap3 = dbl.snapshot();
+  assert.equal(dbl.current, snap1.current_rps);
+  assert.equal(snap3.learned_limit_rps, snap1.learned_limit_rps);
+  assert.equal(dbl.strikes, 1);
+  assert.ok(snap3.backoff_until >= t + 120, 'dlhšie Retry-After počas pauzy má predĺžiť pauzu');
+}
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');

@@ -598,5 +598,214 @@ class PrefillTest(unittest.TestCase):
         self.assertTrue(all(i['leg'].get('demo') for i in captured['items']))
         self.assertEqual(handler.reply.call_args.args[0], 200)
 
+    def test_package_import_proxy_port_without_tools_on_sys_path(self):
+        """Regression #8: import tools.prefill must resolve prefill_proxy without tools/ on sys.path."""
+        import os, socket, subprocess, sys
+        from pathlib import Path
+        root = str(Path(__file__).resolve().parents[1])
+        with socket.socket() as srv:
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+            env['PYTHONPATH'] = root
+            code = (
+                'import tools.prefill as p\n'
+                f'with p._proxy_port(("http", "127.0.0.1", {port}, None, None)) as lp:\n'
+                '    assert isinstance(lp, int) and lp > 0\n'
+            )
+            proc = subprocess.run([sys.executable, '-c', code], cwd=root, env=env,
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_guest_prefill_and_attempt_propagate_proxy_failure(self):
+        """Regression #15: /prefill and /attempt must surface ProxyFailure instead of generic 409."""
+        import json as _json, socket, urllib.request
+        from contextlib import nullcontext
+        from prefill import Error, ProxyFailure
+        with socket.socket() as dead:
+            dead.bind(('127.0.0.1', 0))
+            dead_port = dead.getsockname()[1]
+
+        ref = dict(bookmaker='NikeSK', source='prematch', fixture='11', market_id='12',
+                   selection_id='49', price=2.1, selection_name='A', market_name='Zápas')
+        leg = dict(ref, outcome='home', type_id='361', event_name='A - B', native_competition='Liga',
+                   native_start=time.time() + 3600, until=time.time() + 60, pick=True, verified=True, sport='soccer',
+                   deep_link=dict(event_url='https://www.nike.sk/tipovanie/zapas/11', bookmaker='NikeSK',
+                                  native_event_id='11', native_market_id='12', native_selection_id='49'))
+        current = dict(leg, event_url='https://www.nike.sk/tipovanie/zapas/11', price=2.1,
+                       selection_name='A', market_name='Zápas')
+
+        class FailingProxyPage:
+            def __init__(self, proxy_port):
+                self.url = 'about:blank'
+                self.context = SimpleNamespace(pages=[])
+                self._proxy_port = proxy_port
+            def on(self, *a): pass
+            def goto(self, *a, **kw):
+                try:
+                    urllib.request.ProxyHandler({'https': f'http://127.0.0.1:{self._proxy_port}'})
+                    with socket.create_connection(('127.0.0.1', self._proxy_port), timeout=2) as s:
+                        s.sendall(b'CONNECT www.nike.sk:443 HTTP/1.1\r\nHost: www.nike.sk:443\r\n\r\n')
+                        s.recv(4096)
+                except OSError:
+                    pass
+                raise Error('net::ERR_TUNNEL_CONNECTION_FAILED')
+
+        from contextlib import contextmanager
+        import prefill as P
+
+        @contextmanager
+        def proxy_only_guest(pw, book):
+            with P._proxy_port(('http', '127.0.0.1', dead_port, None, None)) as port:
+                yield FailingProxyPage(port)
+
+        # /attempt
+        h_att = self._handler('/attempt', _json.dumps(dict(leg=ref, live=False, pick=True)).encode())
+        with patch('prefill.inspector_get', return_value=current), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.guest_page', proxy_only_guest):
+            h_att.do_POST()
+        status_a, msg_a = h_att.reply.call_args.args
+        self.assertEqual(status_a, 409)
+        text_a = msg_a['message'] if isinstance(msg_a, dict) else str(msg_a)
+        self.assertIn('proxy', text_a.lower())
+
+        # /prefill
+        h_pre = self._handler('/prefill', _json.dumps(dict(key='k', until=time.time() + 60)).encode())
+        with patch('prefill.revalidate', return_value={}), \
+             patch('prefill.checked_pick', return_value=(leg, None)), \
+             patch('prefill.inspector_get', return_value=current), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.guest_page', proxy_only_guest):
+            h_pre.do_POST()
+        status_p, msg_p = h_pre.reply.call_args.args
+        self.assertEqual(status_p, 409)
+        text_p = msg_p['message'] if isinstance(msg_p, dict) else str(msg_p)
+        self.assertIn('proxy', text_p.lower())
+
+    def test_hud_pair_timeout_cancels_workers_and_prevents_late_mutation(self):
+        """Regression #15: /hud-pair and /preview timeout must cancel slow workers cleanly."""
+        import json as _json, threading
+        from contextlib import contextmanager
+        import prefill as P
+
+        entered = threading.Event()
+        release = threading.Event()
+        closed_contexts = []
+
+        class FakePage:
+            def set_content(self, *a): pass
+            class context:
+                @staticmethod
+                def set_offline(v): pass
+                @staticmethod
+                def close():
+                    closed_contexts.append(True)
+
+        class FakeContext:
+            pages = [FakePage()]
+            def close(self):
+                closed_contexts.append(True)
+
+        class FakePW:
+            class chromium:
+                @staticmethod
+                def launch_persistent_context(*a, **kw):
+                    entered.set()
+                    release.wait(timeout=3.0)
+                    return FakeContext()
+
+        @contextmanager
+        def fake_pw():
+            yield FakePW()
+
+        def slow_install(*a):
+            return lambda: False
+
+        handler = self._handler('/preview', b'{}')
+        with patch('prefill._PAIR_LAUNCH_TIMEOUT', 0.15, create=True), \
+             patch('prefill.sync_playwright', fake_pw), \
+             patch('prefill.executable', return_value='/usr/bin/true'), \
+             patch('prefill.install_card', slow_install):
+            t0 = time.monotonic()
+            handler.do_POST()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            status, body = handler.reply.call_args.args
+            self.assertEqual(status, 409)
+            release.set()
+            time.sleep(0.15)
+            # Returned legs must stay failed, never mutated to 'launched' post-reply
+            self.assertTrue(all(l['status'] == 'failed' for l in body['legs']), body)
+            self.assertEqual(len(closed_contexts), 2)
+
+        # Also test non-demo /hud-pair worker timeout releases WINDOWS locks cleanly
+        entered2 = threading.Event()
+        release2 = threading.Event()
+
+        @contextmanager
+        def fake_private_page(pw, book):
+            entered2.set()
+            page = FakePage()
+            page.goto = lambda *a, **kw: (release2.wait(timeout=3.0), SimpleNamespace(ok=True, request=SimpleNamespace(redirected_from=None)))[1]
+            yield page
+
+        items = [
+            dict(leg=dict(bookmaker='Tipos', until=time.time() + 60, routes=['https://tipkurz.etipos.sk/zapas/1cxx2']),
+                 card=(dict(routes=['https://tipkurz.etipos.sk/zapas/1cxx2']), [], None), notice=None),
+            dict(leg=dict(bookmaker='NikeSK', until=time.time() + 60, routes=['https://www.nike.sk/tipovanie/zapas/3']),
+                 card=(dict(routes=['https://www.nike.sk/tipovanie/zapas/3']), [], None), notice=None),
+        ]
+        pair_handler = self._handler('/hud-pair', _json.dumps(dict(key='k', until=time.time() + 60)).encode())
+        with patch('prefill._PAIR_LAUNCH_TIMEOUT', 0.15, create=True), \
+             patch('prefill.sync_playwright', fake_pw), \
+             patch('prefill.inspector_get', return_value={}), \
+             patch('prefill.checked_pair', return_value={'legs': items}), \
+             patch('prefill.private_page', fake_private_page):
+            t0 = time.monotonic()
+            pair_handler.do_POST()
+            self.assertLess(time.monotonic() - t0, 1.5)
+            p_status, p_body = pair_handler.reply.call_args.args
+            self.assertEqual(p_status, 409)
+            release2.set()
+            time.sleep(0.15)
+            self.assertTrue(all(l['status'] == 'failed' for l in p_body['legs']), p_body)
+            for book in ('Tipos', 'NikeSK'):
+                acquired = P.WINDOWS[book].acquire(blocking=False)
+                if acquired:
+                    P.WINDOWS[book].release()
+                self.assertTrue(acquired, f'{book} slot leaked after timeout')
+
+    def test_endash_event_name_splitting_in_python_helpers(self):
+        """Regression #15: guest_target, open_guest, inspect_attempt accept en-dash ' – '."""
+        from prefill import BrowserTimeout, Error, guest_target, inspect_attempt, open_guest
+        fid = '30b3177a-f5dd-47cf-b769-26fd6320489d'
+        url = 'https://stake.com/sports/ice-hockey/usa/nhl/1797120000000-chicago-utah'
+        leg = dict(bookmaker='Stake', fixture=fid, market_id=fid + ':mkt406', type_id='406',
+                   market_name='Winner (Incl. Overtime and Penalties)', selection_id='4',
+                   event_name='Chicago \u2013 Utah', selection_name='Chicago', native_start=1797120000,
+                   deep_link=dict(event_url=url))
+        self.assertEqual(guest_target(leg), 'Chicago')
+
+        # open_guest splits event_name before navigation
+        page = Mock(url='https://stake.com/')
+        page.goto.side_effect = Error('stop-after-split')
+        with self.assertRaises(Error):
+            open_guest(page, dict(leg, until=time.time() + 60, pick=False), [], {})
+
+        # inspect_attempt FortunaSK splits en-dash event_name cleanly
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/a-b?filter=all&tab=offer'
+        f_page = Mock(url=f_url)
+        resp = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        f_page.goto.return_value = resp
+        f_page.locator.return_value.filter.return_value.wait_for.side_effect = BrowserTimeout('no banner')
+        res = inspect_attempt(f_page, dict(
+            bookmaker='FortunaSK', pick=False, event_name='Alpha \u2013 Beta',
+            deep_link=dict(event_url=f_url)))
+        self.assertIs(res.get('event'), True, res)
+        self.assertEqual(f_page.wait_for_function.call_args.kwargs['arg'], ['Alpha', 'Beta'])
+
+
 if __name__ == '__main__':
     unittest.main()

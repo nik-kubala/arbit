@@ -40,26 +40,27 @@ export function createWorkerPool({
       }
       active++;
       (async () => {
+        let expiredInPool = false;
         try {
           const ok = await pace(job.deadline);
           if (!ok || job.cancelled) {
             throw new Error(job.cancelled ? 'cancelled' : 'pace_aborted');
           }
           if (job.deadline !== null && now() > job.deadline) {
+            expiredInPool = true;
             stats.expired++;
             throw new Error('deadline_exceeded_after_pace');
           }
           const value = await job.fn();
+          if (job.cancelled) return;
           stats.executed++;
           stats.by_layer[job.layer] = (stats.by_layer[job.layer] || 0) + 1;
           job.resolve(value);
         } catch (err) {
-          if (err && String(err.message || '').startsWith('deadline')) {
-            // už započítané pri deadline_exceeded_after_pace
-          } else if (!job.cancelled) {
+          if (!expiredInPool && !job.cancelled) {
             stats.errors++;
           }
-          job.reject(err);
+          if (!job.cancelled) job.reject(err);
         } finally {
           active--;
           if (inflight.get(job.key) === job) inflight.delete(job.key);
@@ -107,6 +108,11 @@ export function createWorkerPool({
     stopped = true;
     while (queue.length) {
       const job = queue.shift();
+      job.cancelled = true;
+      inflight.delete(job.key);
+      job.reject(new Error('pool_stopped'));
+    }
+    for (const job of [...inflight.values()]) {
       job.cancelled = true;
       inflight.delete(job.key);
       job.reject(new Error('pool_stopped'));

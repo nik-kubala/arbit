@@ -566,6 +566,28 @@ class PrefillDomTest(unittest.TestCase):
         self.assertTrue(self._requests)
         self.assertEqual({a for _, a in self._requests} - {'fulfill', 'abort'}, set())
 
+    def test_endash_event_name_splits_in_prefill_js(self):
+        """Regression #15: prefill.js splits en-dash ' – ' event names in Fortuna/Tipos/Synottip."""
+        for book in ('FortunaSK', 'Tipos', 'Synottip'):
+            with self.subTest(book=book, mode='select'):
+                leg, body, url = BUILDERS[book]('correct')
+                if book != 'FortunaSK':
+                    body = body.replace('>Alpha - Beta<', '>Alpha \u2013 Beta<')
+                leg = dict(leg, event_name='Alpha \u2013 Beta')
+                self._routes.clear(); self._routes[url] = (200, body)
+                self._page.goto(url, wait_until='domcontentloaded')
+                res = self._page.evaluate(PICK, leg)
+                self.assertEqual(res, 'clicked', (book, res))
+            if book in ('Tipos', 'Synottip'):
+                with self.subTest(book=book, mode='hud'):
+                    leg, body, url = BUILDERS[book]('hud')
+                    body = body.replace('>Alpha - Beta<', '>Alpha \u2013 Beta<')
+                    leg = dict(leg, event_name='Alpha \u2013 Beta', mode='hud')
+                    self._routes.clear(); self._routes[url] = (200, body)
+                    self._page.goto(url, wait_until='domcontentloaded')
+                    res = self._page.evaluate(PICK, leg)
+                    self.assertEqual(res, {'state': 'match', 'price': PRICE}, (book, res))
+
 
 def run():
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PrefillDomTest)

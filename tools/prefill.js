@@ -107,7 +107,7 @@ leg => {
     const header = one(block,'.game-label-wrapper');
     if (!visible(header) || norm(header.innerText) !== norm(leg.market_name)) return false;
     const parts = button.innerText.trim().split('\n');
-    const teams = leg.event_name.split(' - ');
+    const teams = (teamsText || '').split(' - ');
     if (teams.length !== 2) return false;
     const name = leg.market_name === 'Zápas'
       ? {'1':teams[0], 'X':'Remíza', '0':'Remíza', '2':teams[1]}[leg.selection_name] : leg.selection_name;
@@ -193,7 +193,7 @@ leg => {
         if (rows.length !== 1) return unknown;
         const row = rows[0];
         if (row.querySelector('.live-selection-flag,.tip-error')) return unknown;
-        const teams = leg.event_name.split(' - ');
+        const teams = (teamsText || '').split(' - ');
         const index = ['1', 'X', '2'].indexOf(leg.selection_name === '0' ? 'X' : leg.selection_name);
         const names = [teams[0], 'Remíza', teams[1]];
         const eventEl = one(row, '.event-name');
@@ -242,7 +242,7 @@ leg => {
     }
     const ids = /^ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+$/.exec(leg.selection_id);
     if (!ids || leg.fixture !== `ufo:mtch:${ids[1]}` || leg.market_id !== `ufo:mkt:${ids[1]}-${ids[2]}` ||
-        !leg.selection_long || !leg.event_name.split(' - ').every(team=>lines.includes(team)) ||
+        !leg.selection_long || !(teamsText || '').split(' - ').every(team=>lines.includes(team)) ||
         !lines.includes(leg.native_competition) || !lines.includes('PRIHLÁSIŤ')) return false;
     const heading = leg.market_name.replace(/ [+-]?\d+(?:\.\d+)?$/, suffix =>
       leg.selection_long.endsWith(suffix) ? '' : suffix);
@@ -337,7 +337,7 @@ leg => {
       Date.now() >= leg.native_start * 1000) return false;
   const slip = one(document, '.ticket-main-wrapper');
   if (!slip?.offsetWidth) return false;
-  const teams = leg.event_name.split(' - ');
+  const teams = (teamsText || '').split(' - ');
   const index = ['1', 'X', '2'].indexOf(leg.selection_name);
   const names = [teams[0], 'Remíza', teams[1]];
   if (leg.verify) {

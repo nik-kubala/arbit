@@ -162,5 +162,28 @@ fs.writeFileSync(proxiesPath, JSON.stringify({bookmakers: {tipsport:
 }
 fs.unlinkSync(proxiesPath);
 assert.match(resolveSiteProxy('stake', {proxiesFile: proxiesPath}).effectiveRoute, /^blocked:/);
+// 7. Response-stage pauza s responseErrorReason nesmie spustiť request-stage gate ani minúť permit.
+{
+  const events = {};
+  const sent = [];
+  let gateCalls = 0, permitCalls = 0;
+  const sess = {
+    on(m, fn) { events[m] = fn; },
+    send: async (method, params) => { sent.push({method, params}); return {}; },
+  };
+  await attachProxyAuth(sess, {enabled: false}, async () => { permitCalls++; return true; }, () => { gateCalls++; return true; });
+  await events['Fetch.requestPaused']({requestId: 'resp-ok', responseStatusCode: 200});
+  assert.equal(gateCalls, 0);
+  assert.equal(permitCalls, 0);
+  assert.deepEqual(sent.at(-1), {method: 'Fetch.continueRequest', params: {requestId: 'resp-ok'}});
+  await events['Fetch.requestPaused']({requestId: 'resp-err', responseErrorReason: 'Aborted'});
+  assert.equal(gateCalls, 0, 'responseErrorReason nesmie spustiť request-stage gate');
+  assert.equal(permitCalls, 0, 'responseErrorReason nesmie spotrebovať permit');
+  assert.deepEqual(sent.at(-1), {method: 'Fetch.continueRequest', params: {requestId: 'resp-err'}});
+  await events['Fetch.requestPaused']({requestId: 'req-1', request: {url: 'https://www.nike.sk/api'}});
+  assert.equal(gateCalls, 1);
+  assert.equal(permitCalls, 1);
+  assert.deepEqual(sent.at(-1), {method: 'Fetch.continueRequest', params: {requestId: 'req-1'}});
+}
 fs.rmSync(tmp, {recursive: true, force: true});
-console.log('test-proxy.mjs: OK (6 scenarios)');
+console.log('test-proxy.mjs: OK (7 scenarios)');

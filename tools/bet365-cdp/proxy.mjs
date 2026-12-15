@@ -164,9 +164,9 @@ export async function attachProxyAuth(session, proxySpec, permit = null, gate = 
   session.on('Fetch.requestPaused', async (params, sessionId) => {
     if (sessionId) return;                    // ploché child relácie (rámce) admittyje resource-ledger.mjs
     const requestId = params && params.requestId;
-    // Response-stage pauza: len prepustiť – rozpočet rezervuje request-stage (žiadne dvojité počítanie);
+    // Response-stage pauza (kód alebo chyba odpovede): len prepustiť – rozpočet rezervuje request-stage (žiadne dvojité počítanie);
     // samotný verdikt 302/401/403/429/challenge číta účtovníctvo z Network udalostí.
-    if (params && params.responseStatusCode) {
+    if (params && (params.responseStatusCode != null || params.responseErrorReason != null)) {
       await session.send('Fetch.continueRequest', {requestId}).catch(() => {});
       return;
     }

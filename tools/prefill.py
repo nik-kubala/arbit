@@ -10,9 +10,10 @@ import subprocess
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, get_ident
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
@@ -33,6 +34,46 @@ HOME = {'FortunaSK': 'https://www.ifortuna.sk/', 'NikeSK': 'https://www.nike.sk/
         'Tipos': 'https://tipkurz.etipos.sk/', 'Synottip': 'https://sport.synottip.sk/',
         'Stake': 'https://stake.com/', 'TipsportSK': 'https://www.tipsport.sk/'}
 WINDOWS = {book: Lock() for book in HOME}
+_PAIR_LAUNCH_TIMEOUT = 30.0
+_ACTIVE_PROXY_FAILED: ContextVar[Event | None] = ContextVar('_active_proxy_failed', default=None)
+_RELAYS_LOCK = Lock()
+_THREAD_RELAYS: dict[int, set] = {}
+
+
+def _split_teams(event_name):
+    return event_name.replace(' – ', ' - ').split(' - ')
+
+
+def _check_proxy_failure():
+    failed = _ACTIVE_PROXY_FAILED.get()
+    if failed is not None and failed.is_set():
+        raise ProxyFailure(PROXY_FAIL_MESSAGE)
+
+
+def _register_thread_relay(proxy):
+    ident = get_ident()
+    with _RELAYS_LOCK:
+        _THREAD_RELAYS.setdefault(ident, set()).add(proxy)
+
+
+def _unregister_thread_relay(proxy):
+    ident = get_ident()
+    with _RELAYS_LOCK:
+        bucket = _THREAD_RELAYS.get(ident)
+        if bucket is not None:
+            bucket.discard(proxy)
+            if not bucket:
+                _THREAD_RELAYS.pop(ident, None)
+
+
+def _cancel_thread_relays(ident):
+    with _RELAYS_LOCK:
+        relays = list(_THREAD_RELAYS.get(ident) or ())
+    for proxy in relays:
+        try:
+            proxy.close()
+        except Exception:
+            pass
 
 
 def require(condition):
@@ -94,7 +135,7 @@ def attempt_leg(request):
 def guest_target(leg):
     fid, mid, sid = (leg[k] for k in ('fixture', 'market_id', 'selection_id'))
     url = leg['deep_link']['event_url']
-    home, away = leg['event_name'].split(' - ')
+    home, away = _split_teams(leg['event_name'])
     kind, name = leg['type_id'], leg['selection_name']
     require(home and away and home != away and name)
     if leg['bookmaker'] == 'TipsportSK':
@@ -531,18 +572,29 @@ def _proxy_port(route):
     if route is None or isinstance(route, int):
         yield route
         return
-    from prefill_proxy import relay
+    try:
+        from prefill_proxy import relay
+    except ModuleNotFoundError:
+        if __package__:
+            from .prefill_proxy import relay
+        else:
+            from tools.prefill_proxy import relay
     with ExitStack() as stack:
         try:
             proxy = stack.enter_context(relay(*route))
         except Exception:
             raise ProxyFailure('Lokálne proxy sa nespustilo.') from None
+        token = _ACTIVE_PROXY_FAILED.set(proxy.failed)
+        _register_thread_relay(proxy)
         try:
             yield proxy.port
         except (Error, OSError, ValueError):
             if proxy.failed.is_set():
                 raise ProxyFailure('Proxy je nedostupné alebo odmietlo prihlásenie.') from None
             raise
+        finally:
+            _unregister_thread_relay(proxy)
+            _ACTIVE_PROXY_FAILED.reset(token)
 
 
 def proxy_args(port):
@@ -645,7 +697,7 @@ def _guest_browser(pw, book, args):
 def open_guest(page, leg, denied, result):
     stake = leg['bookmaker'] == 'Stake'
     url = leg['deep_link']['event_url']
-    home, away = leg['event_name'].split(' - ')
+    home, away = _split_teams(leg['event_name'])
     page.set_default_timeout(6000)
 
     def ready():
@@ -902,7 +954,7 @@ def inspect_attempt(page, leg):
                 result['event'] = page.locator('.event-detail-title').inner_text().strip() == leg['event_name']
                 decline_optional(page, book, denied)
             elif book == 'FortunaSK':
-                teams = leg['event_name'].split(' - ')
+                teams = _split_teams(leg['event_name'])
                 require(len(teams) == 2)
                 if not leg['pick']:
                     page.wait_for_function(r"""teams => teams.every(t => document.body.innerText.split('\n').includes(t))""",
@@ -968,7 +1020,10 @@ def inspect_attempt(page, leg):
                 select_once(page, target, result, denied)
         if result.get('event') and not leg['pick']:
             result['message'] = 'Zápas otvorený. Pôvodný výber nie je potvrdený, tiket sa nezmenil.'
+    except ProxyFailure:
+        raise
     except (Error, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        _check_proxy_failure()
         if result['added'] is None:
             result['message'] = 'Obsah tiketu nepotvrdený. Skontroluj okno, klik sa nezopakuje.'
         elif response is None and book not in GUEST and isinstance(exc, Error):
@@ -1024,6 +1079,7 @@ def open_cards(items):
     results = [None] * len(items)
     threads = []
     seen = set()
+    state_lock = Lock()
     for idx, item in enumerate(items):
         leg, card = item['leg'], item.get('card')
         book = leg['bookmaker']
@@ -1042,81 +1098,117 @@ def open_cards(items):
         if leg.get('demo'):
             item = dict(item, slot=Lock())
         done = Event()
-        thread = Thread(target=_card_worker, args=(idx, item, results, done), daemon=True,
-                        name=f'prefill-{book}')
+        cancel = Event()
+        thread = Thread(target=_card_worker, args=(idx, item, results, done, cancel, state_lock),
+                        daemon=True, name=f'prefill-{book}')
         thread._done = done
+        thread._cancel = cancel
+        thread._state_lock = state_lock
         threads.append(thread)
     for thread in threads:
         thread.start()
     return results, threads
 
 
-def _card_worker(idx, item, results, done):
+def _card_worker(idx, item, results, done, cancel=None, state_lock=None):
     leg, card = item['leg'], item.get('card')
     book = leg['bookmaker']
     slot = item.get('slot') if leg.get('demo') else WINDOWS.get(book)
     if slot is None or not slot.acquire(False):
-        results[idx] = dict(bookmaker=book, status='unsupported',
-                            message=f'{book}: profil už používa iné okno, zatvor ho a otvor ručne.')
+        with (state_lock if state_lock is not None else ExitStack()):
+            if cancel is None or not cancel.is_set():
+                results[idx] = dict(bookmaker=book, status='unsupported',
+                                    message=f'{book}: profil už používa iné okno, zatvor ho a otvor ručne.')
         done.set()
         return
+
+    def cancelled():
+        return cancel is not None and cancel.is_set()
+
+    def set_outcome(val, *, only_unlaunched=False):
+        with (state_lock if state_lock is not None else ExitStack()):
+            if cancelled():
+                return False
+            if only_unlaunched and results[idx].get('status') == 'launched':
+                return False
+            results[idx] = val
+            return True
+
     tick = None
     try:
+        if cancelled():
+            return
         with sync_playwright() as pw:
+            if cancelled():
+                return
             if leg.get('demo'):
                 with tempfile.TemporaryDirectory(prefix='prefill-preview-') as profile:
+                    if cancelled():
+                        return
                     context = pw.chromium.launch_persistent_context(
                         profile, executable_path=executable(), headless=False,
                         args=['--no-first-run', '--window-size=1200,940'], timeout=12000)
                     try:
+                        if cancelled():
+                            return
                         page = context.pages[0]
                         page.context.set_offline(True)
                         page.set_content('<html lang="sk"><title>Ukážka HUD</title><body style="font:18px system-ui;margin:5%">'
                                          '<h1>Ukážka HUD</h1><p>Vymyslený zápas bez spojenia so stávkovkou.</p>'
                                          '<p>V karte vľavo dole otvor ručný záznam v BetTrackeri. Formulár sa nedá odoslať.</p></body></html>')
+                        if cancelled():
+                            return
                         tick = install_card(page, card)
-                        results[idx] = dict(bookmaker=book, status='launched',
-                                            message='Ukážka HUD: kontrola otvorená, výber aj podanie sú ručné.')
+                        if not set_outcome(dict(bookmaker=book, status='launched',
+                                                message='Ukážka HUD: kontrola otvorená, výber aj podanie sú ručné.')):
+                            return
                         done.set()
-                        _watch(tick)
+                        _watch(tick, cancel)
                     finally:
                         context.close()
             else:
+                if cancelled():
+                    return
                 with private_page(pw, book) as page:
+                    if cancelled():
+                        return
                     denied = watch_access(page, leg)
                     require(time.time() < leg['until'])
                     response = page.goto(card[0]['routes'][-1], wait_until='domcontentloaded', timeout=12000)
+                    if cancelled():
+                        return
                     require(response and response.ok and not response.request.redirected_from and not denied)
                     tick = install_card(page, card)
-                    results[idx] = dict(bookmaker=book, status='launched',
-                                        message=f'{book}: kontrola otvorená, výber aj podanie sú ručné.')
+                    if not set_outcome(dict(bookmaker=book, status='launched',
+                                            message=f'{book}: kontrola otvorená, výber aj podanie sú ručné.')):
+                        return
                     done.set()
-                    _watch(tick)
+                    _watch(tick, cancel)
     except BrowserTimeout:
-        results[idx] = dict(bookmaker=book, status='failed', message=f'{book}: vypršal čas otvorenia. Skontroluj Chrome a proxy.')
+        set_outcome(dict(bookmaker=book, status='failed', message=f'{book}: vypršal čas otvorenia. Skontroluj Chrome a proxy.'))
     except ProxyFailure:
-        results[idx] = dict(bookmaker=book, status='failed', message=PROXY_FAIL_MESSAGE)
+        set_outcome(dict(bookmaker=book, status='failed', message=PROXY_FAIL_MESSAGE))
     except ProfileBusy:
-        results[idx] = dict(bookmaker=book, status='unsupported',
-                            message=f'{book}: profil už používa iné okno, zatvor ho a otvor ručne.')
+        set_outcome(dict(bookmaker=book, status='unsupported',
+                         message=f'{book}: profil už používa iné okno, zatvor ho a otvor ručne.'))
     except Exception:
         # Generic only: never leak exception text (URLs, proxy, account data).
-        if results[idx].get('status') != 'launched':
-            results[idx] = dict(bookmaker=book, status='failed',
-                                message=f'{book}: okno sa nepodarilo otvoriť, skontroluj Chrome.')
+        set_outcome(dict(bookmaker=book, status='failed',
+                         message=f'{book}: okno sa nepodarilo otvoriť, skontroluj Chrome.'),
+                    only_unlaunched=True)
     finally:
         done.set()
         slot.release()
 
 
-def _watch(tick):
+def _watch(tick, cancel=None):
     """Keep the window open until the user closes it / dismisses the HUD.
 
     HUD expiry alone does NOT close a visible profile: tick() returns
     'watch' while the panel exists (expired state is shown inside the HUD);
     only 'closed'/'record' or a destroyed world ends the watch.
     """
-    while tick and tick():
+    while tick and not (cancel is not None and cancel.is_set()) and tick():
         time.sleep(0.4)
 
 def preview_items():
@@ -1187,11 +1279,26 @@ class Handler(BaseHTTPRequestHandler):
                 # reply waits only for each thread's launch outcome, never for
                 # the other leg's page load, and only claims launched legs.
                 results, threads = open_cards(items)
-                end = time.time() + 30
+                end = time.monotonic() + _PAIR_LAUNCH_TIMEOUT
                 for thread in threads:
-                    thread._done.wait(timeout=max(0.0, end - time.time()))
-                launched = [r for r in results if r and r.get('status') == 'launched']
-                notes = ' '.join(r['message'] for r in results if r and r.get('status') != 'launched')
+                    thread._done.wait(timeout=max(0.0, end - time.monotonic()))
+                locks = {getattr(t, '_state_lock', None) for t in threads} - {None}
+                with (next(iter(locks)) if len(locks) == 1 else ExitStack()):
+                    for thread in threads:
+                        if not thread._done.is_set():
+                            cancel = getattr(thread, '_cancel', None)
+                            if cancel is not None:
+                                cancel.set()
+                            if thread.ident is not None:
+                                _cancel_thread_relays(thread.ident)
+                    snapshot = [dict(r) if isinstance(r, dict) else r for r in results]
+                join_end = time.monotonic() + min(0.25, _PAIR_LAUNCH_TIMEOUT)
+                for thread in threads:
+                    cancel = getattr(thread, '_cancel', None)
+                    if cancel is not None and cancel.is_set():
+                        thread.join(timeout=max(0.0, join_end - time.monotonic()))
+                launched = [r for r in snapshot if r and r.get('status') == 'launched']
+                notes = ' '.join(r['message'] for r in snapshot if r and r.get('status') != 'launched')
                 if pair:
                     message = (f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}. '
                                'Výber aj podanie sú ručné.' + (f' {notes}' if notes else '')
@@ -1199,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     message = (f'Ukážka HUD otvorená pre: {", ".join(r["bookmaker"] for r in launched)}.'
                                + (f' {notes}' if notes else '') if launched else 'Ukážku sa nepodarilo otvoriť.')
-                self.reply(200 if launched else 409, dict(message=message, legs=results))
+                self.reply(200 if launched else 409, dict(message=message, legs=snapshot))
                 return
             elif profile:
                 book = request['bookmaker']
@@ -1232,6 +1339,7 @@ class Handler(BaseHTTPRequestHandler):
                         message = 'Kontrola v súkromnom profile. Výber aj podanie sú ručné.'
                     else:
                         message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
+                        _check_proxy_failure()
                         # Losing a page context or an unsupported HUD cannot undo a slip click.
                         try:
                             if attempt and leg.get('until') and not leg.get('mismatch') and leg.get('market_name'):
@@ -1242,11 +1350,13 @@ class Handler(BaseHTTPRequestHandler):
                                 tick = install_card(page, card)
                         except (Error, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
                             message['message'] += ' HUD nie je dostupný. Skontroluj tiket v okne.'
+                except ProxyFailure:
+                    raise
                 except (Error, ValueError):
+                    _check_proxy_failure()
                     if private or profile:
                         raise
-                    self.reply(409, 'Načítanie sa nepodarilo. Skontroluj okno Chrome.' if profile else
-                               'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
+                    self.reply(409, 'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
                 else:
                     ok = profile or private or attempt or message.get('added') is True or message.get('page_only')
                     self.reply(200 if ok else 409, message)

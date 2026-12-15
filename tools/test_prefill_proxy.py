@@ -838,6 +838,314 @@ class RelayProxyTest(unittest.TestCase):
                         pass
                     raise
 
+    def test_tls_connect_client_half_close_preserves_plaintext_and_no_ciphertext_leak(self):
+        """Regression #1: SHUT_WR on SSLSocket must not clear _sslobj or leak TLS ciphertext."""
+        if not hasattr(ssl, "PROTOCOL_TLS_SERVER"):
+            self.skipTest("no TLS server support")
+        with tempfile.TemporaryDirectory() as td:
+            cert, ctx = self._tls_material(td)
+            ready_for_part2 = threading.Event()
+            srv_done = threading.Event()
+            srv_sock = socket.socket()
+            srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(4)
+            srv_port = srv_sock.getsockname()[1]
+            self._cleanup.append(lambda: close_quietly(srv_sock))
+
+            def tls_proxy_server():
+                try:
+                    raw_c, _ = srv_sock.accept()
+                    conn = ctx.wrap_socket(raw_c, server_side=True)
+                    try:
+                        r = Buffered(conn)
+                        head, _ = r.read_until()
+                        self.assertIn(b"CONNECT ", head)
+                        conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        # Wait for initial client ping
+                        ping = conn.recv(64)
+                        self.assertEqual(ping, b"ping")
+                        conn.sendall(b"part1-ok\n")
+                        # Wait until client half-closed (and relay processed EOF)
+                        self.assertTrue(ready_for_part2.wait(5))
+                        conn.sendall(b"AFTER-HALF-CLOSE-PLAINTEXT\n")
+                        try:
+                            conn.unwrap()
+                        except Exception:
+                            pass
+                    finally:
+                        close_quietly(conn)
+                finally:
+                    srv_done.set()
+
+            t = threading.Thread(target=tls_proxy_server, daemon=True)
+            t.start()
+
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}):
+                r = self.use_relay(scheme="https", port=srv_port,
+                                   user=self.USER, password=self.PASSWORD)
+                client, reader, rest = self.connect_via_relay(r.port, echo_port=443)
+                client.sendall(b"ping")
+                part1 = rest
+                while b"part1-ok\n" not in part1:
+                    chunk = client.recv(4096)
+                    self.assertTrue(chunk, "closed before part1")
+                    part1 += chunk
+                self.assertEqual(part1, b"part1-ok\n")
+                # Half-close client write side while upstream TLS still has data to send
+                client.shutdown(socket.SHUT_WR)
+                time.sleep(0.15)
+                ready_for_part2.set()
+                tail = self.read_raw_until_eof_or_timeout(client, timeout=3)
+                self.assertEqual(tail, b"AFTER-HALF-CLOSE-PLAINTEXT\n")
+                self.assertTrue(srv_done.wait(3))
+
+    def test_relay_close_uses_raw_shutdown_without_clearing_sslobj(self):
+        """Regression #1: _Relay.close() must not call SSLSocket.shutdown cross-thread."""
+        import prefill_proxy
+
+        class FakeSSL(ssl.SSLSocket):
+            pass
+
+        orig_ssl_shutdown = ssl.SSLSocket.shutdown
+        called_ssl_shutdown = []
+
+        def spy_ssl_shutdown(self_sock, how):
+            called_ssl_shutdown.append(how)
+            return orig_ssl_shutdown(self_sock, how)
+
+        # Verify _force_close and _Relay.close use socket.socket.shutdown
+        # rather than SSLSocket.shutdown by testing against a live TLS proxy gate.
+        if not hasattr(ssl, "PROTOCOL_TLS_SERVER"):
+            self.skipTest("no TLS server support")
+        with tempfile.TemporaryDirectory() as td:
+            cert, ctx = self._tls_material(td)
+            entered, release = threading.Event(), threading.Event()
+            proxy = self.mock_proxy(tls_context=ctx, gate=(entered, release))
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}), \
+                 patch.object(ssl.SSLSocket, "shutdown", spy_ssl_shutdown):
+                cm = relay("https", "127.0.0.1", proxy.port, self.USER, self.PASSWORD)
+                r = self.enter_relay(cm)
+                outcome = {}
+
+                def fetch():
+                    try:
+                        outcome["res"] = self.http_via_relay(r.port, b"GET", "/tls-close")
+                    except Exception as exc:
+                        outcome["err"] = exc
+
+                t = threading.Thread(target=fetch, daemon=True)
+                t.start()
+                self.assertTrue(entered.wait(5))
+                self.exit_relay(cm)
+                t.join(5)
+                release.set()
+                self.assertEqual(called_ssl_shutdown, [])
+
+    def test_relay_init_and_start_failures_do_not_leak_socketpair_fds(self):
+        """Regression #12: startup errors in _Relay.__init__ / start() must close socketpair FDs."""
+        import prefill_proxy
+
+        created_pairs = []
+        orig_socketpair = socket.socketpair
+
+        def tracking_socketpair(*a, **kw):
+            pair = orig_socketpair(*a, **kw)
+            created_pairs.append(pair)
+            return pair
+
+        try:
+            # 1) SSL context creation failure
+            with patch("prefill_proxy.socket.socketpair", tracking_socketpair), \
+                 patch("prefill_proxy.ssl.create_default_context", side_effect=RuntimeError("no tls")):
+                with self.assertRaises(OSError):
+                    with relay("https", "127.0.0.1", 9999, "u", "p"):
+                        pass
+                for r_sock, w_sock in created_pairs:
+                    self.assertEqual(r_sock.fileno(), -1, "wake_r leaked on TLS ctx error")
+                    self.assertEqual(w_sock.fileno(), -1, "wake_w leaked on TLS ctx error")
+                created_pairs.clear()
+
+            # 2) Listener bind failure after _Relay.__init__ created socketpair
+            orig_socket = socket.socket
+
+            class FailingBindSocket(orig_socket):
+                def bind(self, *a, **kw):
+                    raise OSError("bind denied")
+
+            with patch("prefill_proxy.socket.socketpair", tracking_socketpair), \
+                 patch("prefill_proxy.socket.socket", FailingBindSocket):
+                with self.assertRaises(OSError):
+                    with relay("http", "127.0.0.1", 9999, "u", "p"):
+                        pass
+                self.assertEqual(len(created_pairs), 1)
+                for r_sock, w_sock in created_pairs:
+                    self.assertEqual(r_sock.fileno(), -1, "wake_r leaked on start() error")
+                    self.assertEqual(w_sock.fileno(), -1, "wake_w leaked on start() error")
+        finally:
+            for r_sock, w_sock in created_pairs:
+                close_quietly(r_sock)
+                close_quietly(w_sock)
+
+    def test_expired_deadline_never_sets_zero_timeout_and_fails_immediately(self):
+        """Regression #12: expired deadline must fail rather than calling settimeout(0)."""
+        import prefill_proxy
+
+        a, b = socket.socketpair()
+        try:
+            b.sendall(b"already-readable\r\n")
+            a.settimeout(5.0)
+            timeouts_seen = []
+            orig_settimeout = a.settimeout
+
+            class SpySock:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def settimeout(self, val):
+                    timeouts_seen.append(val)
+                    return self._inner.settimeout(val)
+
+                def recv(self, n):
+                    return self._inner.recv(n)
+
+                def gettimeout(self):
+                    return self._inner.gettimeout()
+
+            spy = SpySock(a)
+            reader = prefill_proxy._Reader(spy, "upstream", deadline=time.monotonic() - 0.1)
+            with self.assertRaises(prefill_proxy._UpstreamError):
+                reader.read_some(16)
+            self.assertNotIn(0, timeouts_seen)
+            self.assertNotIn(0.0, timeouts_seen)
+            self.assertEqual(a.gettimeout(), 5.0)
+        finally:
+            close_quietly(a)
+            close_quietly(b)
+
+    def test_http_trickle_client_and_upstream_fail_within_deadline(self):
+        """Regression #12: _handle_http must enforce overall deadlines against trickle hangs."""
+        import selectors
+        import prefill_proxy
+
+        # 1) Trickle client request
+        proxy = self.mock_proxy()
+        with patch("prefill_proxy._CLIENT_TIMEOUT", 0.25, create=True):
+            r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+            t0 = time.monotonic()
+            with socket.create_connection(("127.0.0.1", r.port), timeout=5) as s, \
+                 selectors.DefaultSelector() as sel:
+                s.settimeout(2)
+                sel.register(s, selectors.EVENT_READ)
+                for ch in (b"G", b"E", b"T", b" ", b"h", b"t", b"t", b"p", b":"):
+                    if sel.select(0):
+                        break
+                    try:
+                        s.sendall(ch)
+                    except OSError:
+                        break
+                    if sel.select(0.08):
+                        break
+                try:
+                    raw = self.read_raw_until_eof_or_timeout(s, timeout=2)
+                except ConnectionResetError:
+                    raw = b""
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(proxy.records, [])
+            if raw:
+                self.assertIn(b"400", raw.split(b"\r\n")[0])
+
+        # 2) Trickle upstream response headers
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv_port = srv.getsockname()[1]
+        self._cleanup.append(lambda: close_quietly(srv))
+
+        def trickle_upstream():
+            c, _ = srv.accept()
+            try:
+                Buffered(c).read_until()
+                for b_chunk in [b"HTTP/1.1 200 OK\r\n", b"X-A: ", b"1\r\n", b"X-B: ", b"2\r\n"]:
+                    try:
+                        c.sendall(b_chunk)
+                    except OSError:
+                        break
+                    time.sleep(0.12)
+                time.sleep(0.5)
+            finally:
+                close_quietly(c)
+
+        t = threading.Thread(target=trickle_upstream, daemon=True)
+        t.start()
+        with patch("prefill_proxy._HTTP_TIMEOUT", 0.25, create=True):
+            r2 = self.use_relay(port=srv_port, user=self.USER, password=self.PASSWORD)
+            t0 = time.monotonic()
+            status, headers, body, head = self.http_via_relay(r2.port, b"GET", "/trickle")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(status, 502)
+            self.assertTrue(r2.failed.is_set())
+
+    def test_tunnel_enotconn_on_half_close_still_drains_buffered_data(self):
+        """Regression #1: OSError(ENOTCONN) on dst.shutdown(SHUT_WR) must not abort _tunnel."""
+        import errno
+        import prefill_proxy
+
+        cli_peer, cli_relay = socket.socketpair()
+        up_relay, up_peer = socket.socketpair()
+        tunnel_err = []
+        shutdown_called = threading.Event()
+        try:
+            r = prefill_proxy._Relay("http", "127.0.0.1", 80, None, None)
+            conn = prefill_proxy._Conn(cli_relay)
+            ureader = prefill_proxy._Reader(up_relay, "upstream")
+            ureader.buf.extend(b"buffered-to-client:")
+            cli_peer.shutdown(socket.SHUT_WR)
+
+            class WrapSock:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+                def fileno(self):
+                    return self._inner.fileno()
+
+                def shutdown(self, how):
+                    if how == socket.SHUT_WR:
+                        shutdown_called.set()
+                        raise OSError(errno.ENOTCONN, "not connected")
+                    return self._inner.shutdown(how)
+
+            def run_tunnel():
+                try:
+                    r._tunnel(conn, WrapSock(up_relay), ureader)
+                except BaseException as exc:
+                    tunnel_err.append(exc)
+                finally:
+                    close_quietly(cli_relay)
+
+            t = threading.Thread(target=run_tunnel, daemon=True)
+            t.start()
+            self.assertTrue(shutdown_called.wait(2))
+            up_peer.sendall(b"more-after-enotconn")
+            up_peer.close()
+            got = self.read_raw_until_eof_or_timeout(cli_peer, timeout=2)
+            t.join(2)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(tunnel_err, [])
+            self.assertEqual(got, b"buffered-to-client:more-after-enotconn")
+        finally:
+            close_quietly(cli_peer)
+            close_quietly(cli_relay)
+            close_quietly(up_relay)
+            close_quietly(up_peer)
+            r.close()
+
 
 if __name__ == "__main__":
     unittest.main()

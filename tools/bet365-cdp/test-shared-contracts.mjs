@@ -160,6 +160,61 @@ await (async () => {
   pool.stop();
 })();
 
+// C5b: pool.mjs – cancel/stop účtovanie bežiacich úloh a chyby s prefixom "deadline"
+await (async () => {
+  // 1. cancel() bežiacej úlohy nesmie neskôr zvýšiť executed/by_layer
+  let finishRunning;
+  const p1 = createWorkerPool({maxWorkers: 1, pace: async () => true});
+  const sub = p1.submit('k-run', () => new Promise(res => { finishRunning = res; }), {layer: 'detail'});
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(p1.cancel('k-run'), true);
+  await assert.rejects(sub.promise, /cancelled/);
+  finishRunning('late-ok');
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(p1.status().executed, 0, 'zrušená bežiaca úloha nesmie zvýšiť executed');
+  assert.equal(p1.status().by_layer.detail || 0, 0, 'zrušená bežiaca úloha nesmie zvýšiť by_layer');
+  assert.equal(p1.status().cancelled, 1);
+  p1.stop();
+
+  // 2. stop() musí zrušiť aj aktívne bežiace úlohy v inflight a odmietnuť ich sľub
+  let finishActive;
+  const p2 = createWorkerPool({maxWorkers: 1, pace: async () => true});
+  const a1 = p2.submit('active-1', () => new Promise(res => { finishActive = res; }), {layer: 'detail'});
+  const q1 = p2.submit('queued-1', async () => 'q');
+  await new Promise(r => setTimeout(r, 15));
+  p2.stop();
+  await assert.rejects(a1.promise, /pool_stopped/);
+  await assert.rejects(q1.promise, /pool_stopped/);
+  finishActive('after-stop');
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(p2.status().executed, 0, 'úloha dobehnutá po stop() nesmie zvýšiť executed');
+
+  // 3. Chyba funkcie úlohy začínajúca na "deadline" sa musí počítať do errors, nie zahodiť ako expired
+  let fakeNow = 1000;
+  const p3 = createWorkerPool({
+    maxWorkers: 1,
+    now: () => fakeNow,
+    pace: async () => true,
+  });
+  const bad = p3.submit('bad-deadline-msg', async () => { throw new Error('deadline field missing'); });
+  await assert.rejects(bad.promise, /deadline field missing/);
+  assert.equal(p3.status().errors, 1, 'chyba z job.fn() so slovom deadline sa musí započítať do errors');
+  assert.equal(p3.status().expired, 0);
+
+  // Skutočná pool deadline po pace sa počíta ako expired, nie errors
+  const p4 = createWorkerPool({
+    maxWorkers: 1,
+    now: () => fakeNow,
+    pace: async () => { fakeNow += 50; return true; },
+  });
+  const exp = p4.submit('expired-after-pace', async () => 'ok', {deadline: 1010});
+  await assert.rejects(exp.promise, /deadline_exceeded_after_pace/);
+  assert.equal(p4.status().expired, 1);
+  assert.equal(p4.status().errors, 0);
+  p3.stop();
+  p4.stop();
+})();
+
 // ------------------------------------------------------------------ C3: overlap.mjs
 {
   const plan = {

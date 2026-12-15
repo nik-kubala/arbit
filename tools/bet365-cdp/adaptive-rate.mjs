@@ -163,6 +163,16 @@ export class AdaptiveRate {
   rateLimited(startedAt, kind, retry) {
     const now = this.d.now();
     this.observe(startedAt, 'restricted', kind);
+    if (this.paused()) {
+      // Súbežná odpoveď 429 počas už aktívnej pauzy môže pauzu len predĺžiť, nikdy nie opakovane rezať tempo/limit.
+      const until = now + (Number(retry) || 0);
+      if (until > this.backoff) {
+        this.backoff = until;
+        this.save();
+        this.reset(this.backoff);
+      }
+      return;
+    }
     // 0,9: Tipsport 7. 12. – 429 pri 0,76 aj 0,704, čisto 0,661–0,671; 0,8 vracalo tempo ~9 h pod čistú úroveň.
     this.limit = Math.max(this.floor, this.current * 0.9);
     this.limitAt = now;
