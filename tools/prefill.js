@@ -36,6 +36,64 @@ leg => {
     button.click();
     return 'clicked';
   };
+  function detailStart() {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('sk-SK', {timeZone:'Europe/Bratislava',
+      day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'})
+      .formatToParts(new Date(leg.native_start * 1000)).map(p => [p.type, p.value]));
+    return `${parts.day}.${parts.month}.${parts.year} ${parts.hour}:${parts.minute}`;
+  }
+  // Read only: a quote in the offer is never evidence of a slip selection.
+  function pageQuote() {
+    if (location.href !== leg.deep_link?.event_url || !(Date.now() < leg.native_start * 1000) ||
+        ![leg.event_name,leg.market_name,leg.selection_name,leg.native_competition].every(s => typeof s === 'string' && s.trim()) ||
+        ![leg.fixture, leg.market_id, leg.selection_id].every(id => /^\d+$/.test(id))) return false;
+    const visible = el => el?.checkVisibility({visibilityProperty:true, opacityProperty:true}) &&
+      !el.closest('[inert],[aria-disabled=true],.disabled,:disabled');
+    const norm = s => s.trim().normalize().replace(/\s+/g,' ').replace(/−/g,'-').replace(/(\d),(\d)/g,'$1.$2');
+    if (leg.bookmaker === 'NikeSK') {
+      const selector = `[data-atid=bet-group-view][data-match-id="${leg.fixture}"] ` +
+        '[data-game-state=PREMATCH] a[data-atid=n1-bet-box]';
+      const cells = [...document.querySelectorAll(selector)].filter(a => {
+        const group = a.closest('[data-match-id]');
+        const row = a.closest('[data-game-state]');
+        if (!group.matches('[data-atid=bet-group-view]') || group.dataset.matchId !== leg.fixture ||
+            row.dataset.gameState !== 'PREMATCH') return false;
+        const titles = row.title.split('\n').filter(t => t.includes('Bet ID:'));
+        const label = one(a,'.bet-left');
+        return group.dataset.participants === leg.event_name.replace(' – ',' - ') &&
+          group.dataset.tournament?.trim() === leg.native_competition &&
+          titles.length === 1 && titles[0].startsWith(`${leg.market_name} | `) &&
+          titles[0].endsWith(`| Bet ID: ${leg.market_id}`) && label &&
+          norm(label.textContent) === norm(leg.selection_name);
+      });
+      if (cells.length !== 1) return false;
+      const label = one(cells[0],'.bet-left');
+      if (!visible(label) || norm(label.innerText) !== norm(leg.selection_name) ||
+          (label.title && norm(label.title) !== norm(leg.selection_name))) return false;
+      const odd = one(cells[0], '[data-atid=n1-bet-odd]');
+      return visible(odd) && observed(odd.innerText.trim());
+    }
+    if (leg.bookmaker !== 'Tipos' || !/^\d+$/.test(leg.type_id)) return false;
+    const page = one(document,'.event-detail-page');
+    if (!page || one(page,'.event-detail-title')?.innerText.trim() !== leg.event_name) return false;
+    const lines = page.innerText.split('\n').slice(0,6);
+    const league = leg.native_competition.split(' / ').at(-1);
+    if (!league || !lines.includes(detailStart()) || !lines.some(l => l.endsWith(` - ${league}`))) return false;
+    const keys = [leg.type_id, `${leg.type_id}d${leg.market_id}`].map(game =>
+      `#tooltip_eventDetail_${leg.fixture}-0-${game}-${leg.market_id}_${leg.selection_id}`);
+    const button = one(page, keys.join(','))?.closest('.rate-btn[data-test-role=rate]');
+    if (!visible(button) || !button.matches('.selectable') || !button.closest('.event-detail-content')) return false;
+    let block = button.parentElement;
+    while (!block.querySelector('.game-label-wrapper') && !block.matches('.event-detail-content')) block = block.parentElement;
+    const header = one(block,'.game-label-wrapper');
+    if (!visible(header) || norm(header.innerText) !== norm(leg.market_name)) return false;
+    const parts = button.innerText.trim().split('\n');
+    const teams = leg.event_name.split(' - ');
+    if (teams.length !== 2) return false;
+    const name = leg.market_name === 'Zápas'
+      ? {'1':teams[0], 'X':'Remíza', '0':'Remíza', '2':teams[1]}[leg.selection_name] : leg.selection_name;
+    return parts.length === 2 && name && norm(parts[0]) === norm(name) && observed(parts[1]);
+  }
   // HUD: pure slip observation. Never clicks, scrolls or reads account/session
   // state; only this leg is judged, no other slip data is ever returned.
   function hudObs() {
@@ -130,6 +188,15 @@ leg => {
     } catch {
       return unknown;
     }
+  }
+  if (leg?.mode === 'page') return top === window && document.visibilityState === 'visible' && pageQuote();
+  if (leg?.mode === 'hud' && ['NikeSK','Tipos'].includes(leg.bookmaker) &&
+      top === window && document.visibilityState === 'visible') {
+    const slip = leg.market_name === 'Zápas' ? hudObs() : {state:'unknown'};
+    if (slip.state !== 'unknown' || document.querySelector('[data-atid=ts-pick-view],[data-test-role="tips__item"]')) return slip;
+    let offer;
+    try { offer = pageQuote(); } catch { return slip; }
+    return offer ? {state:'page', price:offer.price} : slip;
   }
   if (leg?.mode === 'hud') return hudObs();
   const lines = document.body.innerText.split('\n');
@@ -281,10 +348,7 @@ leg => {
   const page = one(document, '.event-detail-page');
   const league = leg.native_competition.split(' / ').at(-1);
   const sport = leg.sport_label;
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('sk-SK', {timeZone:'Europe/Bratislava',
-    day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23'})
-    .formatToParts(new Date(leg.native_start * 1000)).map(p => [p.type, p.value]));
-  const start = `${parts.day}.${parts.month}.${parts.year} ${parts.hour}:${parts.minute}`;
+  const start = detailStart();
   if (!page || teams.length !== 2 || !league || one(page, '.event-detail-title')?.innerText.trim() !== leg.event_name ||
       !page.innerText.split('\n').slice(0, 6).includes(start) ||
       !sport || !page.innerText.split('\n').slice(0, 6).includes(`${sport} - ${league}`)) return false;

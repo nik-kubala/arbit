@@ -192,7 +192,7 @@ def _slip_wrapper(variant):
 def tipos_like(book, variant):
     host = 'tipkurz.etipos.sk' if book == 'Tipos' else 'sport.synottip.sk'
     url = f'https://{host}/zapas/555cxx123'
-    leg = dict(base(book), fixture='555', market_id='777', selection_id='1',
+    leg = dict(base(book), fixture='555', market_id='777', selection_id='1', type_id='19',
                selection_name='1', outcome='home', sport_label='Futbal',
                native_competition='Liga / Liga X', deep_link={'event_url': url})
     if variant.startswith('hud'):
@@ -312,6 +312,66 @@ class PrefillDomTest(unittest.TestCase):
         case.assertEqual(submits, [], 'a form was submitted')
         case.assertEqual([c for c in clicks if c.get('trap')], [], 'a submission trap was clicked')
 
+    def test_handicap_page_quote_is_not_a_slip(self):
+        leg, _, url = nike('correct')
+        leg.update(mode='hud', event_name='Ol. Lyon ž. – BK Häcken ž.', market_name='Handicap',
+                   selection_name='BK Häcken ž. +3.5', price=2.28)
+        rows = ''.join(
+            f'<div style="display:flex" data-game-state="PREMATCH" title="Handicap | Lyon | Bet ID: {mid}">'
+            f'<a data-atid="n1-bet-box" href=""><span class="bet-left">Ol. Lyon ž. -{line}</span></a>'
+            f'<a data-atid="n1-bet-box" href="" style="display:flex;gap:12px">'
+            f'<span class="bet-left" title="BK Häcken ž. +{line}">BK Häcken ž. +{line}</span>'
+            f'<span data-atid="n1-bet-odd">{price}</span></a></div>'
+            for mid, (line, price) in enumerate([('3.0', '3.15'), ('3.5', '2.28'), ('4.0', '1.91'),
+                                                ('4.5', '1.62'), ('5.0', '1.38')], 677))
+        html = ('<div data-atid="bet-group-view" data-match-id="12345" '
+                'data-participants="Ol. Lyon ž. - BK Häcken ž." data-tournament="Liga X">'
+                f'<h3>Handicap</h3>{rows}</div>')
+        self._routes[url] = (200, page(html))
+        p = self._page
+        p.goto(url)
+        import prefill
+        result = prefill.inspect_attempt(p, dict(leg, pick=True))
+        self.assertEqual((result['market'], result['selection'], result['price'], result['added']),
+                         (True, True, 2.28, False))
+        self.assertEqual(p.evaluate(PICK, leg), dict(state='page', price=2.28))
+        for change in (dict(price=2.40), dict(until=time.time()-1)):
+            stale = prefill.inspect_attempt(p, dict(leg, pick=True, verified=True, **change))
+            self.assertFalse(stale.get('page_only'))
+            self.assertFalse(stale['added'])
+        self.assertEqual(p.evaluate(PICK, dict(leg, mode='page')), dict(price=2.28))
+        for change in (dict(selection_name='BK Häcken ž. -3.5'), dict(market_id='67'),
+                       dict(selection_name='BK Häcken ž. +4.0'), dict(native_competition='Liga Y'),
+                       dict(event_name=None), dict(market_name='Handicap 1. polčas')):
+            self.assertEqual(p.evaluate(PICK, dict(leg, **change)), dict(state='unknown'))
+        cell = p.locator('a').nth(3)
+        cell.evaluate(r"a => a.parentElement.title += '\nHandicap 1. polčas | Bet ID: 123'")
+        self.assertEqual(p.evaluate(PICK, leg), dict(state='unknown'))
+        cell.evaluate(r"a => a.parentElement.title = a.parentElement.title.split('\n')[0]")
+        cell.evaluate('a => {const b=a.cloneNode(true); b.hidden=true; b.style.display="none"; a.after(b)}')
+        self.assertEqual(p.evaluate(PICK, leg), dict(state='unknown'))
+        p.locator('a').nth(4).evaluate('a => a.remove()')
+        cell.evaluate('a => a.remove()')
+        self.assertEqual(p.evaluate(PICK, leg), dict(state='unknown'))
+        self.assertEqual(p.evaluate('window.__clicks'), [])
+
+    def test_tipos_page_line_and_market(self):
+        for market, name in [('Handicap', 'Tím 1 (-3.5)'), ('Počet gólov', 'Pod (2.5)')]:
+            leg, html, url = tipos_like('Tipos', 'correct')
+            kind = '24' if market == 'Handicap' else '25'
+            leg.update(mode='hud', market_name=market, selection_name=name, type_id=kind)
+            html = html.replace('Zápas', market).replace('>Alpha<', f'>{name}<').replace('19d777', kind)
+            self._routes[url] = (200, html)
+            self._page.goto(url)
+            self.assertEqual(self._page.evaluate(PICK, leg), dict(state='page', price=PRICE))
+            for change in (dict(selection_id='2'), dict(selection_name=name.replace('.5', '.0')),
+                           dict(native_start=START+60), dict(native_competition='Liga Y'),
+                           dict(market_name=market + ' (1. polčas)')):
+                self.assertEqual(self._page.evaluate(PICK, dict(leg, **change)), dict(state='unknown'))
+            self._page.locator('.rate-btn').first.evaluate("b => b.classList.remove('selectable')")
+            self.assertEqual(self._page.evaluate(PICK, leg), dict(state='unknown'))
+            self.assertEqual(self._page.evaluate('window.__clicks'), [])
+
     def test_correct_selection_clicked_once_per_bookmaker(self):
         for book in BUILDERS:
             with self.subTest(book=book):
@@ -399,9 +459,10 @@ class PrefillDomTest(unittest.TestCase):
                 self.assertNotIn('price', result)
                 self.assertEqual(clicks, [])
                 self._assert_no_trap(self, clicks, submits)
-            with self.subTest(book=book, case='empty_slip_is_unknown'):
+            with self.subTest(book=book, case='empty_slip_never_matches'):
                 result, clicks, submits, _ = self._run(book, 'correct', mode='hud')
-                self.assertEqual(result, unknown)
+                self.assertEqual(result, {'state': 'page', 'price': PRICE}
+                                 if book in ('NikeSK', 'Tipos') else unknown)
                 self.assertEqual(clicks, [])
                 self._assert_no_trap(self, clicks, submits)
 

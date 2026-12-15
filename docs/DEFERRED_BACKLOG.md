@@ -112,3 +112,10 @@ Priorita revalidácie nasadená. Po `stop()` môže adaptér v pamäti hlásiť 
 - **Telegram / N01.** Na pasívnu kontrolu čítať `GET /api/ops` → `telegram`, nie `/api/arb`. Počítadlá sú za aktuálny proces Inspectora, nie história jednotlivých správ. Bez odosielateľa je hodnota `null`.
 
 Dôkazy mimo Git: `r13-1215-1045/{one-document.txt,synottip.md,tipsport.md,identity-replay.txt}`.
+
+## R14 · 15. 12. 2026 · obnova SYNOTtipu a kurz na stránke
+
+- **SYNOTtip obnovený.** Jediný GET o 11:08:23 vrátil HTTP 200 bez presmerovania. Z piatich samostatných príznakov bol prítomný iba prihlasovací vstup. Samotný názov konfiguračného kľúča `recaptchaSiteKey` nie je výzva. Operátorská obnova sa týkala iba pôvodného záznamu generácie 8. Po obnove 7/7 zdravých, Scanner 96 861 kurzov SYNOTtipu v jednej vzorke. Príčina pôvodného 302 zostáva neznáma. Pri ďalšom STOP neobnovovať automaticky.
+- **Niké a Tipos.** HUD odlišuje kurz na stránke od potvrdeného tiketu. Pri handicapoch a súčtoch výber pridáva používateľ ručne. Pri nejednoznačnom riadku kurz nepotvrdzovať. Overené na offline DOM v Chrome; pri odlišnej štruktúre živej stránky získať anonymizovanú ukážku príslušnej sekcie. Platnosť návrhu Inspectora sa čítaním ceny nepredlžuje.
+- **Lokálny helper.** `GET /status` na `127.0.0.1:18791` je pasívny, vyžaduje presný pôvod `http://127.0.0.1:18790`. Neotvára profily ani nekontroluje dostupnosť stávkoviek.
+- **Gateway · sledovať `refresh`.** Po obnove zberu sa od 11:10:41 objavili nové `BrokenPipeError` pri odoslaní výsledku `POST /odds/v1/refresh` (`surebet/cdp_gateway/gateway.py:1535`), nie pri čítaní plánu. Časová súvislosť nedokazuje príčinu. Pred zásahom porovnať čas ukončenia klienta s trvaním revalidácie. Gateway sa v R14 nemenila.

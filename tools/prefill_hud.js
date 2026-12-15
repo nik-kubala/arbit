@@ -35,15 +35,19 @@
     const expired = Date.now() >= leg.until * 1000;
     const r = leg.routes.includes(location.href) ? probe(leg) : {state:'unknown'};
     const mismatch = r.state !== 'match' || r.price !== leg.price;
-    const label = r.state === 'mismatch' ? 'Iný výber' : r.state !== 'match' ? 'Tiket neoverený' : mismatch ? 'Kurz sa zmenil' : 'Kurz sa zhoduje';
-    const text = `Inspector ${leg.price} · tiket ${r.price ?? '—'}\n${expired ? 'Platnosť vypršala · ' : ''}${label}`;
+    const label = r.state === 'page' ? (r.price === leg.price ? 'Tiket nepotvrdený' :
+      'Kurz sa zmenil · tiket nepotvrdený') : r.state === 'mismatch' ? 'Iný výber' :
+      r.state !== 'match' ? 'Tiket neoverený' : mismatch ? 'Kurz sa zmenil' : 'Kurz sa zhoduje';
+    const shown = r.state === 'page' ? `na stránke ${r.price.toFixed(2)}` :
+      r.state === 'match' ? `tiket ${r.price}` : 'bez potvrdeného kurzu';
+    const text = `Inspector ${leg.price} · ${shown}\n${expired ? 'Návrh Inspectora vypršal · ' : ''}${label}`;
     if (quote.textContent !== text) {
       quote.textContent = text;
       quote.style.whiteSpace = 'pre-line';
       quote.style.background = expired || mismatch ? '#fee2df' : '#dcf6e8';
       quote.style.color = expired || mismatch ? '#971b16' : '#065a3a';
       stake.textContent = `${expired || mismatch ? 'Pôvodný návrh' : 'Odporúčaný vklad'}: ${amount(leg)}`;
-      title.textContent = expired ? 'Platnosť vypršala' : mismatch ? label : 'Kontrola · ' + leg.bookmaker;
+      title.textContent = expired ? 'Návrh vypršal' : mismatch ? label : 'Kontrola · ' + leg.bookmaker;
     }
   };
   toggle.onclick = () => { body.hidden = !body.hidden; toggle.textContent = body.hidden ? 'Rozbaliť' : 'Zbaliť'; };

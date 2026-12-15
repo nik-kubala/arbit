@@ -154,9 +154,10 @@ def checked_pick(request, result, *, with_card=False):
         host = 'tipkurz.etipos.sk' if book == 'Tipos' else 'sport.synottip.sk'
         require(all(re.fullmatch('[1-9][0-9]*', x) for x in (fid, mid, sid)))
         require(re.fullmatch(re.escape(f'https://{host}/zapas/{fid}') + 'cxx[0-9]+', link['event_url']))
-        require(leg['type_id'] == '19' and leg['market_name'] == 'Zápas'
-                and row['event']['sport'] in MATCH_SPORTS
-                and leg['selection_name'] in ('1', 'X', '0', '2'))
+        if book == 'Synottip' or leg['market_name'] == 'Zápas':
+            require(leg['type_id'] == '19' and leg['market_name'] == 'Zápas'
+                    and row['event']['sport'] in MATCH_SPORTS
+                    and leg['selection_name'] in ('1', 'X', '0', '2'))
     else:
         require(book in ('FortunaSK', 'NikeSK') and link['capabilities']['prefill_betslip'] is True)
         if book == 'NikeSK':
@@ -844,6 +845,19 @@ def inspect_attempt(page, leg):
                 result['event'] = page.url == url
                 decline_optional(page, book, denied)
             if leg['pick']:
+                if book in ('NikeSK', 'Tipos') and leg['market_name'] != 'Zápas':
+                    require(result['event'] and not denied)
+                    quote = page.wait_for_function(PICK, arg=dict(leg, mode='page'),
+                                                   polling=200, timeout=8000).json_value()
+                    require(not denied and isinstance(quote, dict) and quote['price'] > 1)
+                    result.update(market=True, selection=True, price=quote['price'])
+                    if time.time() >= leg['until']:
+                        result['message'] = 'Návrh Inspectora vypršal. Obnov zoznam.'
+                    elif quote['price'] != leg['price']:
+                        result['message'] = f"Kurz sa zmenil na {quote['price']:.2f}. Tiket sa nezmenil."
+                    else:
+                        result.update(page_only=True, message=f"Kurz na stránke: {quote['price']:.2f}. Tiket sa nezmenil.")
+                    return result
                 target = dict(leg, verify=False)
                 if book == 'NikeSK':
                     require(result['event'])
@@ -1024,19 +1038,24 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(message if isinstance(message, dict) else {'message': message}).encode()
         self.send_response(status)
         self.send_header('Access-Control-Allow-Origin', ORIGIN)
-        self.send_header('Access-Control-Allow-Methods', 'POST')
+        self.send_header('Access-Control-Allow-Methods', 'GET' if self.path == '/status' else 'POST')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def allowed(self):
-        return (self.path in ('/prefill', '/attempt', '/hud', '/profile', '/preview', '/hud-pair') and self.headers.get_all('Host') == [HOST]
+    def allowed(self, paths=('/prefill', '/attempt', '/hud', '/profile', '/preview', '/hud-pair')):
+        return (self.path in paths and self.headers.get_all('Host') == [HOST]
                 and self.headers.get_all('Origin') == [ORIGIN])
 
+    def do_GET(self):
+        if not self.allowed(('/status',)):
+            return self.reply(403, 'Nepovolený pôvod alebo cesta.')
+        self.reply(200, {'status': 'ok'})
+
     def do_OPTIONS(self):
-        self.reply(200 if self.allowed() else 403, '')
+        self.reply(200 if self.allowed() or self.allowed(('/status',)) else 403, '')
 
     def do_POST(self):
         if not self.allowed() or self.headers.get('Content-Type') != 'application/json':
@@ -1113,7 +1132,7 @@ class Handler(BaseHTTPRequestHandler):
                         message = 'Kontrola v súkromnom profile. Výber aj podanie sú ručné.'
                     else:
                         message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
-                        if not attempt and message.get('added'):
+                        if not attempt and (message.get('added') or message.get('page_only')):
                             tick = install_card(page, card)
                 except (Error, ValueError):
                     if private or profile:
@@ -1121,7 +1140,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(409, 'Načítanie sa nepodarilo. Skontroluj okno Chrome.' if profile else
                                'Výber nepotvrdený. Skontroluj samostatné okno. Pridanie sa nezopakuje.')
                 else:
-                    self.reply(200 if profile or private or attempt or message.get('added') is True else 409, message)
+                    ok = profile or private or attempt or message.get('added') is True or message.get('page_only')
+                    self.reply(200 if ok else 409, message)
                 locked = False
                 BUSY.release()
                 while page.context.pages:
