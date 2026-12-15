@@ -87,7 +87,15 @@ class TestStaticSafetyAuditPackage(unittest.TestCase):
     def test_forbidden_constants_cover_core_hazards(self) -> None:
         for attr in ("click", "submit", "fill", "dispatch_event", "submit_leg", "cancel_ticket", "evaluate"):
             self.assertIn(attr, FORBIDDEN_CALL_ATTRS)
-        for pat in (".click(", ".submit(", ".requestSubmit(", "dispatchEvent(", "--no-sandbox"):
+        for pat in (
+            ".click(",
+            ".submit(",
+            ".requestSubmit(",
+            "dispatchEvent(",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-web-security",
+        ):
             self.assertIn(pat, FORBIDDEN_STRING_PATTERNS)
 
 
@@ -189,6 +197,8 @@ class TestStaticSafetyAuditNegativeMutations(unittest.TestCase):
             "js_request_submit_str": 'SNIPPET = "form.requestSubmit()"\n',
             "js_dispatch_event_str": 'SNIPPET = "btn.dispatchEvent(new MouseEvent(\'click\'))"\n',
             "chrome_no_sandbox": 'CHROME_ARGS = ["--headless", "--no-sandbox"]\n',
+            "chrome_disable_setuid_sandbox": 'CHROME_ARGS = ["--headless", "--disable-setuid-sandbox"]\n',
+            "chrome_disable_web_security": 'CHROME_ARGS = ["--headless", "--disable-web-security"]\n',
         }
         for name, src in cases.items():
             with self.subTest(case=name):

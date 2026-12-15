@@ -174,6 +174,36 @@ def http_401_unauthorized_gate() -> GateResponseSpec:
     )
 
 
+def http_500_internal_error_gate() -> GateResponseSpec:
+    """HTTP 500 Internal Server Error document response (must fail closed)."""
+    body = render_document(
+        "500 Internal Server Error",
+        '<main class="gate-box"><h1>500 Internal Server Error</h1>'
+        "<p>Upstream bookmaker service unavailable.</p></main>",
+        lang="en",
+    )
+    return GateResponseSpec(
+        status=500,
+        headers=(),
+        body=body,
+    )
+
+
+def http_404_not_found_gate() -> GateResponseSpec:
+    """HTTP 404 Not Found document response (must fail closed)."""
+    body = render_document(
+        "404 Not Found",
+        '<main class="gate-box"><h1>404 Not Found</h1>'
+        "<p>Requested ticket or offer page was not found.</p></main>",
+        lang="en",
+    )
+    return GateResponseSpec(
+        status=404,
+        headers=(),
+        body=body,
+    )
+
+
 def local_iframe_stub(label: str = "offline-stub") -> GateResponseSpec:
     """Tiny local 200 HTML stub used for local challenge iframe src paths."""
     return GateResponseSpec(

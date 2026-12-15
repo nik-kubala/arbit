@@ -16,6 +16,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -59,11 +61,25 @@ from surebet.execution.readers import (
     probe_readonly_page,
     sanitize_payload,
 )
+from surebet.execution.readers.cdp import (
+    CdpProtocolError,
+    launch_readonly_cdp_browser,
+)
+from surebet.execution.readers.cli import load_and_validate_proxy_route
 from surebet.execution.readers.fixtures import (
+    DEFAULT_CHROMIUM_ARGS,
     LocalFixtureServer,
+    LocalMock407ProxyServer,
     launch_headless_chromium,
     resolve_chromium_binary,
 )
+from surebet.execution.readers.models import (
+    ReadOnlyProxyConfigError,
+    _raw_number_token_to_cents,
+    parse_eur_cents,
+    parse_ticket_status,
+)
+from surebet.execution.readers.waf import detect_access_gate
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -538,6 +554,17 @@ class TestRealChromiumReaders(unittest.TestCase):
                 )
                 _assert_zero_unsafe_actions(self, self.page)
 
+        # P1 #2: HTTP 500 and HTTP 404 main-document responses MUST fail closed
+        for err_path in ("/gate/500", "/gate/404"):
+            with self.subTest(gate_path=err_path):
+                meta = _goto_with_response_meta(self.page, self.server.url(err_path))
+                report_err = probe_readonly_page("FortunaSK", self.page, response_meta=meta)
+                self.assertTrue(
+                    report_err.gate.blocked,
+                    f"Main-document HTTP error {err_path} MUST fail closed with blocked=True",
+                )
+                _assert_zero_unsafe_actions(self, self.page)
+
         # HTTP 407 Proxy Authentication Required:
         # 1) Chromium rejects a direct origin 407 with net::ERR_UNEXPECTED_PROXY_AUTH.
         # 2) Verify the real local server response (status 407 + Proxy-Authenticate)
@@ -600,6 +627,37 @@ class TestRealChromiumReaders(unittest.TestCase):
         self.assertEqual(get_readonly_reader("etipos").bookmaker, "Tipos")
         self.assertEqual(get_readonly_reader("monacobet").bookmaker, "MonacoBetSK")
         self.assertEqual(get_readonly_reader("fortuna").bookmaker, "FortunaSK")
+
+    # --- 11. P1 #3: No substring ticket_id collision in receipt or ledger ---
+    def test_substring_ticket_id_collision_never_matches_or_restamps(self) -> None:
+        meta = _goto_with_response_meta(self.page, self.server.url("/fortuna/substring-collision"))
+        rec_123 = inspect_ticket_receipt(
+            "FortunaSK",
+            self.page,
+            ticket_id="T-123",
+            response_meta=meta,
+        )
+        _assert_zero_unsafe_actions(self, self.page)
+        self.assertEqual(rec_123.ticket_id, "T-123")
+        self.assertEqual(rec_123.status, TicketReadStatus.OPEN)
+        self.assertIsNone(rec_123.ticket_id_cancelled_proof)
+        self.assertIsNone(rec_123.ledger_credit_proof)
+        self.assertIsNone(rec_123.dual_proof_refund)
+
+        rec_1234 = inspect_ticket_receipt(
+            "FortunaSK",
+            self.page,
+            ticket_id="T-1234",
+            response_meta=meta,
+        )
+        _assert_zero_unsafe_actions(self, self.page)
+        self.assertEqual(rec_1234.ticket_id, "T-1234")
+        self.assertEqual(rec_1234.status, TicketReadStatus.CANCELLED)
+        self.assertIsNotNone(rec_1234.ticket_id_cancelled_proof)
+        self.assertIsNotNone(rec_1234.ledger_credit_proof)
+        assert rec_1234.ledger_credit_proof is not None
+        self.assertEqual(rec_1234.ledger_credit_proof.ticket_id, "T-1234")
+        self.assertEqual(rec_1234.ledger_credit_proof.refunded_cents, 2000)
 
 
 class TestDualProofRefundValidation(unittest.TestCase):
@@ -1002,6 +1060,413 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
             self.assertFalse(m_payload["gate"]["blocked"])
             self.assertEqual(m_payload["betslip"]["frame_origin"], srv.iframe_origin)
             self.assertEqual(m_payload["stake_cap_banner"]["offered_max_stake_cents"], 500)
+
+    def test_cdp_rejects_reserved_ports_and_never_hijacks_occupied_port(self) -> None:
+        """P1 #1: Forbid prod CDP ports {9222, 9223} and never attach/close an occupied port."""
+        chrome_bin = resolve_chromium_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chrome/Chromium binary found for CDP port-hijack test")
+
+        # 1. Direct API rejection for reserved production CDP ports
+        for reserved in (9222, 9223):
+            with self.subTest(reserved_port=reserved):
+                with self.assertRaises((ValueError, CdpProtocolError, OSError, RuntimeError)):
+                    with launch_readonly_cdp_browser(
+                        chrome_bin=chrome_bin,
+                        cdp_port=reserved,
+                        extra_args=DEFAULT_CHROMIUM_ARGS,
+                    ):
+                        pass
+
+        # 2. CLI rejection for reserved production CDP ports
+        base_env = os.environ.copy()
+        base_env[PHASE_B_LIVE_EXECUTION_ENV] = "0"
+        base_env[PHASE_B_READONLY_ONLY_ENV] = "1"
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for reserved in (9222, 9223):
+            with self.subTest(cli_reserved_port=reserved):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "surebet.execution.readers.cli",
+                        "--backend",
+                        "cdp",
+                        "--cdp-port",
+                        str(reserved),
+                        "--offline-fixture",
+                        "--bookmaker",
+                        "FortunaSK",
+                        "--url",
+                        "http://127.0.0.1:1/fortuna/active",
+                        "--chrome-bin",
+                        chrome_bin,
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertNotEqual(res.returncode, 0, f"CLI must reject reserved CDP port {reserved}")
+
+        # 3. Pre-existing TCP listener on a test port must NOT be hijacked or sent Browser.close
+        stop_evt = threading.Event()
+        received_chunks: list[bytes] = []
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.settimeout(0.1)
+        occupied_port = int(listener.getsockname()[1])
+
+        def _fake_listener() -> None:
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(0.2)
+                    try:
+                        data = conn.recv(4096)
+                        if data:
+                            received_chunks.append(data)
+                    except (socket.timeout, OSError):
+                        pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        t = threading.Thread(target=_fake_listener, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises((ValueError, CdpProtocolError, OSError, RuntimeError)):
+                with launch_readonly_cdp_browser(
+                    chrome_bin=chrome_bin,
+                    cdp_port=occupied_port,
+                    extra_args=DEFAULT_CHROMIUM_ARGS,
+                    timeout_ms=5000,
+                ):
+                    pass
+
+            # Verify pre-existing listener is STILL alive and received ZERO Browser.close / CDP RPCs
+            with socket.create_connection(("127.0.0.1", occupied_port), timeout=2.0) as probe_sock:
+                self.assertIsNotNone(probe_sock)
+            joined = b"".join(received_chunks)
+            self.assertNotIn(b"Browser.close", joined)
+            self.assertNotIn(b"/json/version", joined)
+        finally:
+            stop_evt.set()
+            try:
+                listener.close()
+            except OSError:
+                pass
+            t.join(timeout=2.0)
+
+    def test_cdp_domsnapshot_reads_dynamic_js_input_value(self) -> None:
+        """P1 #5b: ReadOnlyCdpLocator.input_value() reads live JS-updated input.value via DOMSnapshot."""
+        chrome_bin = resolve_chromium_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chrome/Chromium binary found for CDP DOMSnapshot test")
+
+        with LocalFixtureServer() as srv:
+            with launch_readonly_cdp_browser(
+                chrome_bin=chrome_bin,
+                cdp_port=_pick_free_localhost_port(),
+                extra_args=DEFAULT_CHROMIUM_ARGS,
+                timeout_ms=20000,
+            ) as cdp_page:
+                meta = cdp_page.goto(srv.url("/fortuna/dynamic-stake"), timeout_ms=15000)
+                slip = inspect_betslip("FortunaSK", cdp_page, response_meta=meta)
+                self.assertFalse(slip.gate.blocked)
+                self.assertFalse(slip.is_empty)
+                self.assertEqual(
+                    slip.current_stake_cents,
+                    2500,
+                    "Expected ReadOnlyCdpLocator.input_value() to read dynamic JS value='25.00' (2500 cents)",
+                )
+                trap_state = cdp_page.locator("#__unsafe_action_trap_state").get_attribute("data-triggered")
+                self.assertEqual(trap_state, "false")
+
+    def test_cli_fails_closed_when_upstream_proxy_returns_407(self) -> None:
+        """P1 #2: cli.py + prefill_proxy relay MUST fail closed on upstream 407 (never rc=0/is_empty)."""
+        chrome_bin = resolve_chromium_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chrome/Chromium binary found for mock 407 proxy CLI test")
+
+        with LocalMock407ProxyServer() as mock_407, tempfile.TemporaryDirectory(
+            prefix="phaseb_407_proxy_"
+        ) as tmp_dir:
+            tmp = Path(tmp_dir)
+            proxy_cfg = tmp / "proxy.json"
+            proxy_cfg.write_text(
+                json.dumps(
+                    {
+                        "FortunaSK": {
+                            "type": "http",
+                            "host": "127.0.0.1",
+                            "port": mock_407.port,
+                            "username": "offline_user",
+                            "password": "offline_pass",
+                            "mode": "proxy",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(proxy_cfg, 0o600)
+
+            report_path = tmp / "report-407.json"
+            profile_dir = tmp / "profile-407"
+            env = os.environ.copy()
+            env[PHASE_B_LIVE_EXECUTION_ENV] = "0"
+            env[PHASE_B_READONLY_ONLY_ENV] = "1"
+            env["SUREBET_PHASE_B_ALLOW_DIRECT"] = "0"
+            env["PREFILL_PROXY_FAIL_CLOSED"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "surebet.execution.readers.cli",
+                    "--backend",
+                    "cdp",
+                    "--cdp-port",
+                    str(_pick_free_localhost_port()),
+                    "--bookmaker",
+                    "FortunaSK",
+                    "--url",
+                    "http://offline-proxy-target.invalid/fortuna",
+                    "--proxy-config",
+                    str(proxy_cfg),
+                    "--chrome-bin",
+                    chrome_bin,
+                    "--user-data-dir",
+                    str(profile_dir),
+                    "--report-out",
+                    str(report_path),
+                    "--timeout-ms",
+                    "15000",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                f"CLI MUST fail closed (non-zero rc) when upstream proxy returns 407; "
+                f"stdout={res.stdout!r} stderr={res.stderr!r}",
+            )
+            self.assertGreaterEqual(
+                mock_407.request_count,
+                1,
+                "Expected traffic to hit local mock 407 proxy via loopback relay (no direct bypass)",
+            )
+            if report_path.is_file():
+                payload = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertTrue(
+                    payload["gate"]["blocked"],
+                    f"Written report on 407 proxy failure must have gate.blocked=True; got {payload!r}",
+                )
+
+
+class _DummyEmptyLocator:
+    def count(self) -> int:
+        return 0
+
+    @property
+    def first(self) -> "_DummyEmptyLocator":
+        return self
+
+    def nth(self, index: int) -> "_DummyEmptyLocator":
+        return self
+
+    def inner_text(self) -> str:
+        return ""
+
+    def text_content(self) -> str:
+        return ""
+
+    def is_visible(self) -> bool:
+        return False
+
+    def get_attribute(self, name: str) -> str | None:
+        return None
+
+
+class _DummyReadOnlyPage:
+    def __init__(self, url: str, title: str = "") -> None:
+        self.url = url
+        self._title = title
+        self.frames: tuple[Any, ...] = (self,)
+        self.main_frame = self
+
+    def title(self) -> str:
+        return self._title
+
+    def locator(self, selector: str) -> _DummyEmptyLocator:
+        return _DummyEmptyLocator()
+
+
+class TestP1P2RegressionHardening(unittest.TestCase):
+    """Focused unit regressions for P1 #2/#4/#5a and P2 #1/#2 findings from #31."""
+
+    def test_status_classification_slovak_and_english_word_boundaries(self) -> None:
+        """P1 #4: Nevyhodnoteny -> OPEN, possible-storno notes != CANCELLED, Unpaid != SETTLED."""
+        cases = (
+            ("Nevyhodnotený", TicketReadStatus.OPEN),
+            ("nevyhodnoteny", TicketReadStatus.OPEN),
+            ("Otvorený (možné storno)", TicketReadStatus.OPEN),
+            ("Prijatý — storno do 60s", TicketReadStatus.ACCEPTED),
+            ("Prijatý (bez storna)", TicketReadStatus.ACCEPTED),
+            ("Unpaid", TicketReadStatus.UNKNOWN),
+            ("Stornovaný", TicketReadStatus.CANCELLED),
+            ("Vyhodnotený", TicketReadStatus.SETTLED),
+            ("Won", TicketReadStatus.SETTLED),
+            ("Paid", TicketReadStatus.SETTLED),
+        )
+        for label, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(parse_ticket_status(label), expected)
+
+    def test_small_decimal_number_token_not_misread_as_thousands(self) -> None:
+        """P2 #2: '0.135' must NOT be parsed as 135 EUR (13500 cents)."""
+        self.assertNotEqual(_raw_number_token_to_cents("0.135"), 13500)
+        self.assertNotEqual(parse_eur_cents("0.135 €"), 13500)
+
+    def test_waf_fails_closed_on_chrome_error_and_navigation_errors(self) -> None:
+        """P1 #2: chrome-error://, navigation errorText, and HTTP 500/502/404 fail closed."""
+        chrome_err_page = _DummyReadOnlyPage("chrome-error://chromewebdata/", "chrome-error://chromewebdata/")
+        v_err = detect_access_gate("FortunaSK", chrome_err_page)
+        self.assertTrue(v_err.blocked, f"chrome-error:// must fail closed: {v_err!r}")
+
+        ok_page = _DummyReadOnlyPage("https://www.ifortuna.sk/", "Fortuna")
+        v_nav = detect_access_gate(
+            "FortunaSK",
+            ok_page,
+            response_meta={
+                "status": None,
+                "url": "https://www.ifortuna.sk/",
+                "headers": {},
+                "error_text": "net::ERR_TUNNEL_CONNECTION_FAILED",
+                "errorText": "net::ERR_TUNNEL_CONNECTION_FAILED",
+                "navigation_error": "net::ERR_TUNNEL_CONNECTION_FAILED",
+            },
+        )
+        self.assertTrue(v_nav.blocked, f"Navigation error_text must fail closed: {v_nav!r}")
+
+        for code in (404, 500, 502, 503):
+            with self.subTest(http_status=code):
+                v_http = detect_access_gate(
+                    "FortunaSK",
+                    ok_page,
+                    response_meta={"status": code, "url": "https://www.ifortuna.sk/", "headers": {}},
+                )
+                self.assertTrue(v_http.blocked, f"HTTP {code} must fail closed: {v_http!r}")
+
+    def test_cli_proxy_config_schema_parity_wildcards_and_fifo_safety(self) -> None:
+        """P1 #5a & P2 #1: dict + string proxy URLs accepted; wildcards/direct/perms/FIFO rejected."""
+        with tempfile.TemporaryDirectory(prefix="phaseb_proxy_schema_") as tmp_dir:
+            tmp = Path(tmp_dir)
+
+            # 1. Mixed dict entry + string URL entry (both canonical & lowercase alias)
+            valid_path = tmp / "valid_proxy.json"
+            valid_path.write_text(
+                json.dumps(
+                    {
+                        "FortunaSK": {
+                            "type": "http",
+                            "host": "127.0.0.1",
+                            "port": 18080,
+                            "username": "u1",
+                            "password": "p1",
+                            "mode": "proxy",
+                        },
+                        "nike": "http://u2:p2@127.0.0.1:18081",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(valid_path, 0o600)
+
+            r_fort = load_and_validate_proxy_route(valid_path, "FortunaSK")
+            self.assertEqual(r_fort.scheme, "http")
+            self.assertEqual(r_fort.host, "127.0.0.1")
+            self.assertEqual(r_fort.port, 18080)
+
+            r_nike = load_and_validate_proxy_route(valid_path, "NikeSK")
+            self.assertEqual(r_nike.scheme, "http")
+            self.assertEqual(r_nike.host, "127.0.0.1")
+            self.assertEqual(r_nike.port, 18081)
+
+            # 2. Rejects "default" and "_default" wildcard keys
+            for bad_key in ("default", "_default"):
+                with self.subTest(wildcard_key=bad_key):
+                    w_path = tmp / f"wildcard_{bad_key}.json"
+                    w_path.write_text(
+                        json.dumps(
+                            {
+                                bad_key: {
+                                    "type": "http",
+                                    "host": "127.0.0.1",
+                                    "port": 18080,
+                                    "username": "u1",
+                                    "password": "p1",
+                                    "mode": "proxy",
+                                }
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.chmod(w_path, 0o600)
+                    with self.assertRaises(ReadOnlyProxyConfigError):
+                        load_and_validate_proxy_route(w_path, "FortunaSK")
+
+            # 3. Rejects direct mode
+            direct_path = tmp / "direct.json"
+            direct_path.write_text(
+                json.dumps(
+                    {
+                        "FortunaSK": {
+                            "type": "http",
+                            "host": "127.0.0.1",
+                            "port": 18080,
+                            "username": "u1",
+                            "password": "p1",
+                            "mode": "direct",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(direct_path, 0o600)
+            with self.assertRaises(ReadOnlyProxyConfigError):
+                load_and_validate_proxy_route(direct_path, "FortunaSK")
+
+            # 4. Rejects permissive 0644 permissions
+            os.chmod(valid_path, 0o644)
+            with self.assertRaises(ReadOnlyProxyConfigError):
+                load_and_validate_proxy_route(valid_path, "FortunaSK")
+
+            # 5. Rejects POSIX FIFO without hanging (O_NONBLOCK)
+            fifo_path = tmp / "proxy.fifo"
+            os.mkfifo(fifo_path, 0o600)
+            t0 = time.monotonic()
+            with self.assertRaises(ReadOnlyProxyConfigError):
+                load_and_validate_proxy_route(fifo_path, "FortunaSK")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0, f"FIFO proxy config check must fail immediately (took {elapsed:.2f}s)")
 
 
 if __name__ == "__main__":

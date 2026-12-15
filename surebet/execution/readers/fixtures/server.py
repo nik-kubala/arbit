@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -241,6 +242,10 @@ class LocalFixtureServer:
             return self._ok(bookmaker_pages.fortuna_empty_page())
         if path == "/fortuna/cancelled-dual-proof":
             return self._ok(bookmaker_pages.fortuna_cancelled_dual_proof_page())
+        if path == "/fortuna/substring-collision":
+            return self._ok(bookmaker_pages.fortuna_substring_collision_page())
+        if path == "/fortuna/dynamic-stake":
+            return self._ok(bookmaker_pages.fortuna_dynamic_js_stake_page())
 
         if path == "/nike/active":
             return self._ok(bookmaker_pages.nike_active_page())
@@ -311,5 +316,85 @@ class LocalFixtureServer:
             return gate_pages.http_403_access_denied_gate()
         if path == "/gate/401":
             return gate_pages.http_401_unauthorized_gate()
+        if path == "/gate/500":
+            return gate_pages.http_500_internal_error_gate()
+        if path == "/gate/404":
+            return gate_pages.http_404_not_found_gate()
 
         return GateResponseSpec(status=404, headers=(), body="Not found", content_type="text/plain; charset=utf-8")
+
+
+class LocalMock407ProxyServer:
+    """Minimal loopback-only HTTP proxy returning ``407 Proxy Authentication Required``.
+
+    Used for offline P1 #2 tests proving ``tools.prefill_proxy.relay`` +
+    ``surebet.execution.readers.cli`` fail closed when an upstream proxy rejects
+    credentials (never returning ``rc=0`` or ``betslip.is_empty=True`` on
+    ``chrome-error://``).
+    """
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.request_count: int = 0
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self._sock.settimeout(0.1)
+        self.port: int = int(self._sock.getsockname()[1])
+        self._thread = threading.Thread(
+            target=self._serve_loop,
+            daemon=True,
+            name="phaseb-mock-407-proxy",
+        )
+        self._thread.start()
+
+    def _serve_loop(self) -> None:
+        response = (
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+            b'Proxy-Authenticate: Basic realm="offline-mock-proxy"\r\n'
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+        )
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 16384:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if buf:
+                    with self._lock:
+                        self.request_count += 1
+                    conn.sendall(response)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "LocalMock407ProxyServer":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

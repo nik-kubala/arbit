@@ -5,6 +5,7 @@ from . import bookmaker_pages, common, gate_pages
 from .server import (
     DEFAULT_CHROMIUM_ARGS,
     LocalFixtureServer,
+    LocalMock407ProxyServer,
     launch_headless_chromium,
     resolve_chromium_binary,
 )
@@ -12,6 +13,7 @@ from .server import (
 __all__ = [
     "DEFAULT_CHROMIUM_ARGS",
     "LocalFixtureServer",
+    "LocalMock407ProxyServer",
     "bookmaker_pages",
     "common",
     "gate_pages",

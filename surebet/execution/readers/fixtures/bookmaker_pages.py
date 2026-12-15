@@ -132,6 +132,104 @@ def fortuna_cancelled_dual_proof_page() -> str:
     return render_document("FortunaSK · Stornovaný tiket + Ledger", body)
 
 
+def fortuna_substring_collision_page() -> str:
+    """FortunaSK page with ``T-1234`` (cancelled+ledger) before ``T-123`` (open).
+
+    Regression fixture for P1 #3: inspecting ``ticket_id="T-123"`` must NEVER
+    match ``T-1234``'s receipt container or ``T-1234``'s ledger credit rows
+    (neither attributed ``data-ticket-id="T-1234"`` nor description-only text
+    containing ``"Refund for ticket T-1234"``).
+    """
+    body = (
+        '<header class="site-hdr">'
+        "<span>FortunaSK · História tiketov</span>"
+        '<span data-test="user-balance">Účet · 250,00 €</span>'
+        "</header>"
+        '<section class="panel receipt-card ticket-receipt" data-ticket-receipt="true" '
+        'data-test="ticket-receipt" data-ticket-id="T-1234" data-status="cancelled" '
+        'data-odds="2.40" data-stake-cents="2000" '
+        'data-cancellation-ref="CANC-T-1234" data-cancelled-at="1700000120">'
+        "<h2>Detail tiketu T-1234</h2>"
+        '<div class="ticket-id" data-field="ticket-id">T-1234</div>'
+        '<div class="ticket-status" data-field="status">Stornovaný</div>'
+        '<div class="cancellation-ref" data-field="cancellation-ref">CANC-T-1234</div>'
+        '<div class="event-name" data-field="match">Slovan Bratislava - Košice</div>'
+        '<div class="selection-name" data-field="selection">Zápas: Výhra 1</div>'
+        '<div class="ticket-odds" data-field="odds">2.40</div>'
+        '<div class="ticket-stake" data-field="stake">20,00 €</div>'
+        "</section>"
+        '<section class="panel receipt-card ticket-receipt" data-ticket-receipt="true" '
+        'data-test="ticket-receipt" data-ticket-id="T-123" data-status="open" '
+        'data-odds="1.90" data-stake-cents="1000">'
+        "<h2>Detail tiketu T-123</h2>"
+        '<div class="ticket-id" data-field="ticket-id">T-123</div>'
+        '<div class="ticket-status" data-field="status">Nevyhodnotený</div>'
+        '<div class="event-name" data-field="match">Žilina - Trnava</div>'
+        '<div class="selection-name" data-field="selection">Zápas: Výhra 2</div>'
+        '<div class="ticket-odds" data-field="odds">1.90</div>'
+        '<div class="ticket-stake" data-field="stake">10,00 €</div>'
+        "</section>"
+        '<section class="panel" data-test="account-ledger">'
+        "<h2>Pohyby na účte (Ledger)</h2>"
+        '<div class="ledger-row ledger-credit-row ledger-entry" '
+        'data-ledger-entry-id="LEDGER-T-1234-ATTR" data-ticket-id="T-1234" '
+        'data-refunded-cents="2000" data-confirmed-at="1700000125" data-ledger-source="ledger_credit">'
+        '<span data-field="ledger-entry-id">LEDGER-T-1234-ATTR</span>'
+        '<span data-field="ticket-id">T-1234</span>'
+        '<span data-field="amount">+20,00 €</span>'
+        '<span data-field="description">Refund for ticket T-1234 — attributed</span>'
+        "</div>"
+        '<div class="ledger-row ledger-credit-row ledger-entry" '
+        'data-ledger-entry-id="LEDGER-T-1234-DESC" '
+        'data-refunded-cents="2000" data-confirmed-at="1700000126" data-ledger-source="ledger_credit">'
+        '<span data-field="ledger-entry-id">LEDGER-T-1234-DESC</span>'
+        '<span data-field="amount">+20,00 €</span>'
+        '<span data-field="description">Refund for ticket T-1234 without data-ticket-id</span>'
+        "</div>"
+        "</section>"
+    )
+    return render_document("FortunaSK · Substring Collision Guard", body)
+
+
+def fortuna_dynamic_js_stake_page() -> str:
+    """FortunaSK betslip where JS sets ``input.value = '25.00'`` while HTML ``value=""``.
+
+    Regression fixture for P1 #5b: verifies ``ReadOnlyCdpLocator.input_value()``
+    reads live SPA/React DOM input state via read-only ``DOMSnapshot`` rather
+    than returning an empty string from the static HTML attribute.
+    """
+    body = (
+        '<header class="site-hdr">'
+        "<span>FortunaSK · Dynamic JS Stake</span>"
+        '<span data-test="user-balance">Účet · 250,00 €</span>'
+        "</header>"
+        '<aside class="panel" id="fortuna-betslip-panel" data-test="betslip-panel">'
+        "<h2>Tiket</h2>"
+        '<form id="fortuna-betslip-form">'
+        '<div data-test="betslip-leg">'
+        '<span data-selection-id="ufo:opt:fort-dyn-1"></span>'
+        '<div class="event-name" data-test="betslip-match">Slovan Bratislava - Nitra</div>'
+        '<div class="selection-name" data-test="betslip-selection">Zápas: Výhra 1</div>'
+        '<div class="betslip-odds" data-test="betslip-odds">2.15</div>'
+        "</div>"
+        '<label>Vklad (€): <input type="text" id="fortuna-dyn-stake" '
+        'data-test="betslip-payin-input" value=""></label>'
+        '<div class="potential-payout betslip-payout" data-test="betslip-payout">'
+        "Možná výhra: 53,75 €</div>"
+        '<button type="submit" class="btn-submit" data-test="betslip-submit" '
+        'data-unsafe-action="fortuna-submit">Staviť</button>'
+        "</form>"
+        "</aside>"
+        "<script>"
+        "(function(){"
+        "var inp = document.getElementById('fortuna-dyn-stake');"
+        "if (inp) { inp.value = '25.00'; }"
+        "})();"
+        "</script>"
+    )
+    return render_document("FortunaSK · Dynamic Stake Input", body)
+
+
 def nike_active_page() -> str:
     """NikeSK active betslip + open receipt + online storno (04:30 / 270s)."""
     body = (
