@@ -280,7 +280,7 @@ class EvidenceSnapshot:
     pri MATCH_STORE=0. Pri `available=False` je register nečitateľný/novší/poškodený
     – volajúci nesmie prázdne `denied` čítať ako 'žiadne zákazy' (fail closed)."""
     __slots__ = ("at", "available", "records", "denied", "revision", "_index", "_external", "_participants",
-                 "fixture_members", "fixture_ids")
+                 "fixture_members", "fixture_active_members", "fixture_ids")
 
     def __init__(self, at: float, available: bool, records: tuple[EvidenceRecord, ...],
                  denied: frozenset[str], previous=None):
@@ -299,30 +299,41 @@ class EvidenceSnapshot:
             self._index[key] = old if old is not None and old.rows == rows else _ScopeBindings(rows)
         self._participants = {}
         self.fixture_members = {}
+        self.fixture_active_members = {}
         self.fixture_ids = set()
         self._external: dict[str, set[str]] = {}
+        fx_roles: dict[tuple, set[str]] = {}
         for r in records:
             if r.kind == "external" and ":" in r.native:
                 self._external.setdefault(r.canonical, set()).add(r.native.partition(":")[2])
-            if r.kind in ("participant", "participant_id"):
-                parsed = _identity.parse_fixture_proof_native(r.native) \
-                    if r.kind == "participant" else None
-                if parsed is not None:
+            if r.kind in ("participant", "competition") and r.native.startswith(_identity.FIXTURE_PROOF_PREFIX):
+                parsed = _identity.parse_fixture_proof_native(r.native)
+                if parsed is not None and (parsed[0] == "comp") == (r.kind == "competition"):
                     mid = f"{r.bookmaker}:{parsed[1]}"
                     self.fixture_ids.add(mid)
                     if _fx_prov_ok(r.provenance):
                         prov = json.loads(r.provenance)
-                        self.fixture_members.setdefault((prov["file"], prov["proposal"]), set()).add(mid)
+                        lin = (prov["file"], prov["proposal"])
+                        self.fixture_members.setdefault(lin, set()).add(mid)
+                        if r.active:
+                            tkey = (lin, mid, r.source, r.sport, parsed[2], parsed[3], parsed[4], parsed[5])
+                            fx_roles.setdefault(tkey, set()).add(parsed[0])
                     # Fx riadok inverzne registrujeme vloženým natívnym menom, nie
                     # surovým fxv1| kľúčom: candidate_index_keys tak nájde všetky
                     # zápasy (aj konkurenčné/revokované) cez ("participant", meno).
-                    embedded = parsed[3] if parsed[0] == "home" else parsed[4] \
-                        if parsed[0] == "away" else None
-                    if embedded:
-                        self._participants.setdefault((r.sport, r.canonical), set()) \
-                            .add(("participant", embedded))
+                    if r.kind == "participant":
+                        embedded = parsed[3] if parsed[0] == "home" else parsed[4] \
+                            if parsed[0] == "away" else None
+                        if embedded:
+                            self._participants.setdefault((r.sport, r.canonical), set()) \
+                                .add(("participant", embedded))
                     continue
+            if r.kind in ("participant", "participant_id"):
                 self._participants.setdefault((r.sport, r.canonical), set()).add((r.kind, r.native))
+        for tkey, roles in fx_roles.items():
+            if roles == {"home", "away", "comp"}:
+                lin, mid = tkey[0], tkey[1]
+                self.fixture_active_members.setdefault(lin, set()).add(mid)
 
     def participant_names(self, sport, canonical):
         # Aj tombstony: observed=True ich musí nájsť a zablokovať starú identitu.

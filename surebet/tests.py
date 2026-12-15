@@ -1446,6 +1446,11 @@ def run():
     run_publication_freshness()
     from .reverify_selection_tests import run as run_reverify_selection
     run_reverify_selection()
+    # Formálna verifikácia: Lean 4 statický audit (120/120 teorém) + plný 159 850-prípadový
+    # adversariálny gate bezpodmienečne (BUG-01..BUG-17 sú zahrnuté od int/r17-all-fixes).
+    from .formal_tests import run_adversarial as run_formal_adversarial, run_static as run_formal_static
+    run_formal_static()
+    run_formal_adversarial(quiet=True)
     print("Všetky testy prešli ✅")
 
 if __name__ == "__main__":

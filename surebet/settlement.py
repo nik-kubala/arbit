@@ -109,11 +109,17 @@ ENFORCED_SCOPES: frozenset[tuple[str, str]] = enforced_scopes()
 def settlement_status(market: str, sport: str, bookmakers) -> tuple[str, list[str]]:
     """(status, riziká) pre kombináciu trhu, športu a zúčastnených rodín stávkoviek."""
     fams = tuple(sorted(set(bookmakers)))
-    fam = market_family(market)
+    mkt_fams = market_families(market)
+    fam = "+".join(mkt_fams)
     status = EVIDENCE.get((sport, fam, fams), UNVERIFIED)
-    if status != INCOMPATIBLE and len(fams) > 2:
-        if any(EVIDENCE.get((sport, fam, pair)) == INCOMPATIBLE
-               for pair in itertools.combinations(fams, 2)):
+    if status != INCOMPATIBLE and len(fams) >= 2:
+        check_fams = (fam,) if len(mkt_fams) == 1 else (fam, *mkt_fams)
+        if any(
+            EVIDENCE.get((sport, cf, sub)) == INCOMPATIBLE
+            for cf in check_fams
+            for k in range(2, len(fams) + 1)
+            for sub in itertools.combinations(fams, k)
+        ):
             status = INCOMPATIBLE
     risks = risk_lines(market, sport) if status != VERIFIED else []
     return status, risks
