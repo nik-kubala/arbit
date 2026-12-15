@@ -234,6 +234,78 @@ static void test_stakes_and_alt_boundary_and_stress(void) {
     check_true(surebet_find_alternative(&ap, alt_p, alt_f, &ao) == SB_OK, "alt 3-way OK");
     check_true(ao.found == 1 && surebet_round2(ao.profit_pct) == 12.96, "alt 3-way exact 12.96");
 
+    /* BUG-01 exact Decimal break-even cliffs: exact +0.0 (!signbit) */
+    {
+        double be1[2] = {13.5, 1.08};
+        check_true(surebet_calc_stakes(be1, 2, 1.89, 0.0, &profit, stakes) == SB_OK, "be1 OK");
+        check_true(profit == 0.0 && !signbit(profit) && stakes[0] == 0.14 && stakes[1] == 1.75,
+                   "be1 [13.5, 1.08]@1.89 exact +0.0");
+
+        double be2[2] = {2.0002, 2.0002};
+        check_true(surebet_calc_stakes(be2, 2, 100.01, 0.0, &profit, stakes) == SB_OK, "be2 OK");
+        check_true(profit == 0.0 && !signbit(profit) && stakes[0] == 50.0 && stakes[1] == 50.01,
+                   "be2 [2.0002, 2.0002]@100.01 exact +0.0");
+
+        double be3[3] = {111.0, 2.22, 1.85};
+        check_true(surebet_calc_stakes(be3, 3, 1.11, 0.0, &profit, stakes) == SB_OK, "be3 OK");
+        check_true(profit == 0.0 && !signbit(profit) && stakes[0] == 0.01 && stakes[1] == 0.5 && stakes[2] == 0.6,
+                   "be3 [111.0, 2.22, 1.85]@1.11 exact +0.0");
+
+        /* Strict-loss float-zero trap: strictly < 0.0 */
+        double loss_p[2] = {1.3, 4.333333333333333};
+        check_true(surebet_calc_stakes(loss_p, 2, 26.0, 0.0, &profit, stakes) == SB_OK, "strict loss OK");
+        check_true(profit < 0.0 && stakes[0] == 20.0 && stakes[1] == 6.0,
+                   "strict loss [1.3, 4.333333333333333]@26.0 < 0.0");
+
+        /* round_to > 0 exact Decimal sure() tie-break trap */
+        double rt_p[2] = {2.5, 3.3333333333333335};
+        check_true(surebet_calc_stakes(rt_p, 2, 50.0, 1.0, &profit, stakes) == SB_OK, "rt sure trap OK");
+        check_true(stakes[0] == 29.0 && stakes[1] == 21.0,
+                   "rt sure trap [2.5, 3.3333333333333335]@50 rt=1 -> {29.0, 21.0}");
+
+        /* Overflow boundary checks (no UB/crash; clean SB_OVERFLOW for Python Decimal fallback) */
+        double ovf1[2] = {1e308, 2.0};
+        check_true(surebet_calc_stakes(ovf1, 2, 100.0, 0.0, &profit, stakes) == SB_OVERFLOW,
+                   "calc 1e308 -> SB_OVERFLOW");
+        double ovf2[2] = {1.0000000000000002, 2.0};
+        check_true(surebet_calc_stakes(ovf2, 2, 1e12, 0.0, &profit, stakes) == SB_OVERFLOW,
+                   "calc >= 10^28 product -> SB_OVERFLOW");
+
+        /* Forward break-even cliff in surebet_find_alternative -> SB_NONE */
+        SurebetAltParams fwd_ap;
+        memset(&fwd_ap, 0, sizeof(fwd_ap));
+        fwd_ap.total_stake = 1.89;
+        fwd_ap.round_to = 0.0;
+        fwd_ap.min_profit = 0.0;
+        fwd_ap.max_profit = INFINITY;
+        fwd_ap.cand_offsets[0] = 0; fwd_ap.cand_offsets[1] = 2; fwd_ap.cand_offsets[2] = 3;
+        fwd_ap.top_cand_idx[0] = 0; fwd_ap.top_cand_idx[1] = 0; fwd_ap.top_cand_idx[2] = -1; fwd_ap.top_cand_idx[3] = -1;
+        fwd_ap.n_legs = 2;
+        fwd_ap.duplicate_top = 0;
+        double fwd_p[3] = {14.0, 13.5, 1.08};
+        uint32_t fwd_f[3] = {3, 1, 2};
+        check_true(surebet_find_alternative(&fwd_ap, fwd_p, fwd_f, &ao) == SB_NONE && ao.found == 0,
+                   "alt forward break-even [13.5, 1.08]@1.89 -> SB_NONE");
+
+        /* Reverse cliff 3-way in surebet_find_alternative -> SB_OK */
+        SurebetAltParams rev_ap;
+        memset(&rev_ap, 0, sizeof(rev_ap));
+        rev_ap.total_stake = 7.0;
+        rev_ap.round_to = 0.0;
+        rev_ap.min_profit = 0.0;
+        rev_ap.max_profit = INFINITY;
+        rev_ap.cand_offsets[0] = 0; rev_ap.cand_offsets[1] = 2; rev_ap.cand_offsets[2] = 3; rev_ap.cand_offsets[3] = 4;
+        rev_ap.top_cand_idx[0] = 0; rev_ap.top_cand_idx[1] = 0; rev_ap.top_cand_idx[2] = 0; rev_ap.top_cand_idx[3] = -1;
+        rev_ap.n_legs = 3;
+        rev_ap.duplicate_top = 0;
+        double rev_p[4] = {8.0, 7.000000000000001, 3.5000000000000004, 1.7500000000000002};
+        uint32_t rev_f[4] = {1, 2, 3, 4};
+        check_true(surebet_find_alternative(&rev_ap, rev_p, rev_f, &ao) == SB_OK && ao.found == 1,
+                   "alt reverse cliff 3-way -> SB_OK");
+        check_true(ao.profit_pct > 0.0 && ao.stakes[0] == 1.0 && ao.stakes[1] == 2.0 && ao.stakes[2] == 4.0,
+                   "alt reverse cliff 3-way exact stakes & positive profit");
+    }
+
     /* Fuzz 500 random calc_stakes & alternative calls */
     for (int iter = 0; iter < 500; ++iter) {
         uint32_t n = 2 + (uint32_t)(rng_next() % 3);
@@ -379,6 +451,32 @@ static void test_search_kernels_boundary_and_stress(void) {
     uint32_t bad_f[3] = {1, 2, 3};
     check_true(surebet_market_batch(&mbp_bad, bad_mo, bad_mf, bad_oq, bad_p, NULL, NULL, NULL, NULL, bad_f, NULL, NULL, hits4, 4, &out_cnt) == SB_INVALID_ARG,
                "market_batch PAIR_MODE n_legs!=2 -> SB_INVALID_ARG");
+
+    /* BUG-01: break-even [2.25, 1.80] @ total=3.69, min_profit=1e-15 -> 0 hits; arithmetic SB_OVERFLOW -> out_cnt==0 */
+    {
+        SurebetMarketBatchParams mbp_be = mbp;
+        mbp_be.has_max_age = 0;
+        mbp_be.total_stake = 3.69;
+        mbp_be.min_profit = 1e-15;
+        mbp_be.num_markets = 1; mbp_be.num_outcomes = 2; mbp_be.num_quotes = 2; mbp_be.num_books = 0;
+        uint32_t be_mo[2] = {0, 2};
+        uint32_t be_oq[3] = {0, 1, 2};
+        double be_p[2] = {2.25, 1.80};
+        uint32_t be_f[2] = {1, 2};
+        out_cnt = 99;
+        check_true(surebet_market_batch(&mbp_be, be_mo, NULL, be_oq, be_p, NULL, NULL, NULL, NULL, be_f, NULL, NULL, hits4, 4, &out_cnt) == SB_OK,
+                   "market_batch break-even -> SB_OK");
+        check_true(out_cnt == 0, "market_batch break-even -> 0 hits");
+
+        SurebetMarketBatchParams mbp_ovf = mbp_be;
+        mbp_ovf.total_stake = 100.0;
+        mbp_ovf.min_profit = 0.0;
+        double ovf_p[2] = {1e308, 2.0};
+        out_cnt = 99;
+        check_true(surebet_market_batch(&mbp_ovf, be_mo, NULL, be_oq, ovf_p, NULL, NULL, NULL, NULL, be_f, NULL, NULL, hits4, 4, &out_cnt) == SB_OVERFLOW,
+                   "market_batch 1e308 -> SB_OVERFLOW");
+        check_true(out_cnt == 0, "market_batch arithmetic SB_OVERFLOW -> out_cnt == 0");
+    }
 }
 
 static void test_sig_batch_boundary_and_stress(void) {

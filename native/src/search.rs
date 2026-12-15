@@ -1532,4 +1532,173 @@ mod tests {
             Err(SB_INVALID_ARG)
         );
     }
+
+    #[test]
+    fn test_search_bug01_breakeven_rejection_and_overflow_propagation() {
+        // 1) market_batch_safe (standard + PAIR_MODE) must reject exact break-even [2.25, 1.80]
+        //    @ total=3.69, min_profit=1e-15 (old float calc_stakes gave +1.20e-14 > 1e-15).
+        let mb_params = SurebetMarketBatchParams {
+            now: 1000.0,
+            max_age_sec: 0.0,
+            total_stake: 3.69,
+            round_to: 0.0,
+            min_profit: 1e-15,
+            max_profit: f64::INFINITY,
+            num_markets: 2,
+            num_outcomes: 4,
+            num_quotes: 4,
+            num_books: 0,
+            has_max_age: 0,
+            _pad: [0; 7],
+        };
+        let mo = [0, 2, 4];
+        let mf = [0, SB_MKT_PAIR_MODE];
+        let oq = [0, 1, 2, 3, 4];
+        let prices = [2.25, 1.80, 2.25, 1.80];
+        let fams = [1, 2, 1, 2];
+        let mut hits = [MaybeUninit::uninit(); 4];
+        let (rc, cnt) = market_batch_safe(
+            &mb_params,
+            &mo,
+            Some(&mf),
+            &oq,
+            &prices,
+            None,
+            None,
+            None,
+            None,
+            &fams,
+            None,
+            None,
+            &mut hits,
+        )
+        .unwrap();
+        assert_eq!(rc, SB_OK);
+        assert_eq!(cnt, 0);
+
+        // 2) line_best_safe must reject exact break-even [2.25, 1.80] @ total=3.69, min_profit=1e-15.
+        let lb_params = SurebetLineBestParams {
+            total_stake: 3.69,
+            round_to: 0.0,
+            min_profit: 1e-15,
+            max_profit: f64::INFINITY,
+            num_keys: 2,
+            num_up_quotes: 1,
+            num_down_quotes: 1,
+            _pad: 0,
+        };
+        let lo = [2, 3];
+        let hi = [0, 1];
+        let uo = [0, 1, 1];
+        let up = [2.25];
+        let uf = [1];
+        let doff = [0, 0, 1];
+        let dp = [1.80];
+        let df = [2];
+        let (rc_lb, out_lb) = line_best_safe(
+            &lb_params,
+            &lo,
+            &hi,
+            None,
+            None,
+            &uo,
+            &up,
+            &uf,
+            None,
+            &doff,
+            &dp,
+            &df,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rc_lb, SB_NONE);
+        assert_eq!(out_lb.found, 0);
+
+        // 3) Arithmetic SB_OVERFLOW from calc_stakes_into propagates cleanly in all search kernels
+        //    (and FFI surebet_market_batch leaves *out_count == 0 so Python falls back without retry).
+        let ovf_up = [1e308];
+        let ovf_dp = [2.0];
+        let ovf_lb_params = SurebetLineBestParams {
+            total_stake: 100.0,
+            min_profit: 0.0,
+            ..lb_params
+        };
+        assert_eq!(
+            line_best_safe(
+                &ovf_lb_params,
+                &lo,
+                &hi,
+                None,
+                None,
+                &uo,
+                &ovf_up,
+                &uf,
+                None,
+                &doff,
+                &ovf_dp,
+                &df,
+                None,
+            )
+            .err(),
+            Some(SB_OVERFLOW)
+        );
+
+        let ovf_ax_params = SurebetAxisChainParams {
+            total_stake: 100.0,
+            round_to: 0.0,
+            min_profit: 0.0,
+            max_profit: f64::INFINITY,
+            n_items: 2,
+            max_legs: 4,
+            is_count: 1,
+            mixed: 1,
+            compute_stakes: 1,
+            _pad: [0; 5],
+        };
+        let ax_lo = [SB_NEG_INF, 2];
+        let ax_hi = [1, SB_POS_INF];
+        let ax_pr = [1e308, 2.0];
+        let ax_fam = [1, 2];
+        let ax_oid = [10, 20];
+        assert_eq!(
+            axis_chain_safe(&ovf_ax_params, &ax_lo, &ax_hi, &ax_pr, &ax_fam, &ax_oid).err(),
+            Some(SB_OVERFLOW)
+        );
+
+        let ovf_mb_params = SurebetMarketBatchParams {
+            total_stake: 100.0,
+            min_profit: 0.0,
+            num_markets: 1,
+            num_outcomes: 2,
+            num_quotes: 2,
+            ..mb_params
+        };
+        let ovf_mo = [0, 2];
+        let ovf_oq = [0, 1, 2];
+        let ovf_p = [1e308, 2.0];
+        let ovf_f = [1, 2];
+        let mut out_cnt: u32 = 99;
+        let mut out_hits_arr = [SurebetMarketHit::default(); 2];
+        let rc_ffi = unsafe {
+            surebet_market_batch(
+                &ovf_mb_params,
+                ovf_mo.as_ptr(),
+                std::ptr::null(),
+                ovf_oq.as_ptr(),
+                ovf_p.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                ovf_f.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                out_hits_arr.as_mut_ptr(),
+                2,
+                &mut out_cnt,
+            )
+        };
+        assert_eq!(rc_ffi, SB_OVERFLOW);
+        assert_eq!(out_cnt, 0);
+    }
 }

@@ -107,15 +107,16 @@ do_clippy() {
     require_tool clippy-driver "Install clippy (rustup component add clippy; Debian apt rustc may omit clippy-driver)."
     local t0 t1 elapsed
     t0="$(now_ms)"
-    clippy-driver --edition=2021 \
+    CARGO_PKG_RUST_VERSION=1.85.0 clippy-driver --edition=2021 \
         --crate-name surebet_native \
         --crate-type cdylib \
         -D warnings \
+        -D clippy::incompatible_msrv \
         -o "${CLIPPY_OUT}" \
         "${SRC_ROOT}"
     t1="$(now_ms)"
     elapsed=$((t1 - t0))
-    echo "[clippy] OK (${elapsed} ms, 0 warnings)"
+    echo "[clippy] OK (${elapsed} ms, 0 warnings, MSRV 1.85.0)"
 }
 
 do_asan() {
