@@ -11,8 +11,9 @@
 //   4. background garantovane dostane podiel výberu (rezerva z konfigurácie) aj pri trvalom prítoku kandidátov;
 //      objavovanie je naopak ohraničené dávkami (1 šport + pauza úmerná trvaniu), takže nikdy nevyhladoví ceny
 //   5. verify: cielený dotaz slugFixture(fixture:) – tvar dokladuje Mirov compare.js – striktne len pre známy zápas
-//      z katalógu; pri anomálii (force_fresh) nikdy fresh_enough; výsledok je vždy aditívny detail (bez autority
-//      odstránenia peerov), presné natívne ID nesie upload, nie textové porovnanie cien,
+//      z katalógu; Gateway rieši fresh_enough pred dispatchom, takže každý lístok robí čerstvý detail a čaká na
+//      prijatie bránou (waitForReceipt); výsledok je vždy aditívny detail (bez autority odstránenia peerov),
+//      presné natívne ID nesie upload, nie textové porovnanie cien,
 //   6. SRL/simulované turnaje sa filtrujú pri objavovaní (výnimka z collect-all podľa C1) s počítadlom,
 //   7. žiadne obchádzanie: 401/403/407/429/challenge = STOP (zber stojí), žiadne opakovanie ani druhá cesta.
 // Zásady: len čítanie ponuky, žiadne prihlásenie. Odmietnutie preberá trvalý zákaz brány.
@@ -31,7 +32,7 @@ export const STAKE_HOME = STAKE_ORIGIN + '/sports/home';
 export const KNOWN_SPORTS = ['soccer', 'tennis', 'ice-hockey', 'basketball', 'table-tennis', 'volleyball', 'handball'];
 const SLUG = /^[a-z0-9-]{1,120}$/;
 // SRL / simulovaná realita: schválená výnimka z collect-all (C1) – filtruje sa pri objavovaní, nezberá sa vôbec.
-const SRL_RE = /srl|simulated/i;
+const SRL_RE = /(?:\bsrl\b|simulated)/i;
 // Platnosť kurzu: legacy STAKE_MAX_AGE_SEC=120; unified režim = 300 s (C2). Most zostaršené vyhodí sám.
 export const PRE_MAX_AGE = 120;
 export const UNIFIED_MAX_AGE = 300;
@@ -129,17 +130,18 @@ const FAST_LAYER_SEC = 30;
 // Detail, ktorý cieľ nepotvrdil (zápas je live/suspend/mimo prematch), sa neopakuje skôr – inak by fast
 // vrstva slučkovala na mŕtvom zápase, kým ho overlap signál nezahodí. Úspech pauzu zruší.
 const FAST_RETRY_SEC = 60;
-const MKEEP = 400;                  // strop držaných trhov na zápas (dôkaz používa len čerstvé pozorovania)
+const MKEEP = 1000;                 // strop držaných trhov na zápas (ohraničená pamäť aj pri 150–400+ čiarach)
 // Natívne id ako Python `ext_id`: konečné číslo alebo neprázdny text; inak null.
 const extIdVal = v => (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v !== '') ? v : null;
-// Kľúč inštancie trhu v rámci zápasu, rovnaký ako Python `mapping.market_key` (prefix `fid:` pridáva Python).
-// shortcut: zhoduje sa pre čísla a bežné textové extId; nulami doplnený text („007“) by sa v Pythone
-// premenil na 7 – keby taký extId prišiel, treba doplniť normalizáciu.
-const mkeyOf = (tplExtId, spec, mktExtId) => {
+// Kľúč inštancie trhu v rámci zápasu, bajtovo zhodný s Python `mapping.market_key` (prefix `fid:` pridáva Python).
+// Naživo je `market.extId == template.extId`, preto neprázdne `specifiers` patria do kľúča (inak všetky alternatívne
+// čiary toho istého trhu kolidujú na `mkt<extId>`). Prázdny/whitespace špecifikátor -> `mkt<extId>`.
+export const mkeyOf = (tplExtId, spec, mktExtId) => {
+  const clean = String(spec ?? '').trim().replace(/\|/g, '/');
   const m = extIdVal(mktExtId);
-  if (m !== null) return 'mkt' + m;
+  if (m !== null) return clean ? 'mkt' + m + ':' + clean : 'mkt' + m;
   const t = extIdVal(tplExtId);
-  return 'tpl' + (t === null ? 'na' : t) + ':' + String(spec ?? '').replace(/\|/g, '/');
+  return 'tpl' + (t === null ? 'na' : t) + ':' + clean;
 };
 // Dve inštancie tej istej natívnej identity sa smú zlúčiť len keď majú rovnaký stav, šablónu, špecifikátory
 // aj výbery s cenami. Inak je to rozpor a ani jedna nie je dôkaz (Python `fixture_markets`).
@@ -163,7 +165,7 @@ const rowMarkets = (row, at) => {
         sels.set(String(oid), {active: !!(o && o.active), odds: o && o.odds});
       }
       const rec = {at, status: String(m.status || ''), tpl: String(extIdVal(t.extId) ?? ''),
-        spec: String(m.specifiers ?? ''), sels};
+        spec: String(m.specifiers ?? '').trim(), sels};
       const prev = out.get(key);
       if (!prev) out.set(key, rec);
       else if (prev.conflict || !sameMarket(prev, rec)) out.set(key, {...rec, sels: new Map(), conflict: true});
@@ -227,6 +229,8 @@ export class StakeCollector {
     this.pool = null; this.poolSize = 0;
     this.fastScan = 0; this.fastPick = null;   // cache najstaršej prekrytej udalosti pre fast layer
     this.ewmaRtt = 0.25;
+    this._stopped = false;
+    this._verifyTimer = null;
     this.verifyPoller = d.api ? this.attachVerifyPoller(d.api) : null;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
       discoveries: 0, disc_pages: 0, passes: 0, passes_capped: 0, pages: 0, details: 0, fast: 0,
@@ -793,6 +797,8 @@ export class StakeCollector {
   }
   async execDetail(found) {
     const started = this.d.now();
+    const cur = this.fxIndex.get(found.id);
+    if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, started);
     const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh');
     if (!data || data.errors) return null;
     const f = data.slugFixture;
@@ -808,13 +814,16 @@ export class StakeCollector {
     // `path` aj keď sa medzitým turnaj z katalógu vypratal (Python cestu validuje).
     const [sport, tail] = String(found.key).split('|');
     const [category, tournament] = String(tail || '').split('/');
-    this.stat.details++;
-    await this.d.upload({
+    // Počkáme na potvrdenie prijatia bránou (`waitForReceipt: true`), aby `/api/ingest-verify-result`
+    // nikdy nepredbehlo uloženie detailu do OddsStore (zachováva 1-arg kompatibilitu unit mockov).
+    const delivered = await this.d.upload({
       url: STAKE_ORIGIN + '/_api/v1/graphql', body: found.key + '|v',
       data: {sport: sport || '', path: (category || '') + '/' + (tournament || ''), light: false, native: true, detail: true, rows: 1,
         fx: [fx], tournament: this.meta(found.key)},
       started_at: started, captured_at: this.d.now(),
-    });
+    }, {waitForReceipt: true});
+    if (delivered === false) return null;
+    this.stat.details++;
     // Vlastné pozorovanie detailu: čerstvosť, cache trhov aj dôkaz z TOHTO objektu (nie z porovnania časov).
     const mk = rowMarkets(f, started);
     const entry = this.fxIndex.get(found.id);
@@ -835,7 +844,7 @@ export class StakeCollector {
     const found = this.resolveFixture(fid);
     if (!found) { this.stat.notFound++; this.stat.verifyFail++; return {ok: false, status: 'not_found', deduplicated: false}; }
     const maxAge = Number.isFinite(item.max_confirmed_age_sec) ? item.max_confirmed_age_sec : 15;
-    // Požadované trhy musia patriť presne tomuto zápasu (`<fid>:mkt<extId>`); cudzí identifikátor nie je dôkaz.
+    // Požadované trhy musia patriť presne tomuto zápasu (`<fid>:mkt<extId>[:spec]`); cudzí identifikátor nie je dôkaz.
     const reqM = (Array.isArray(item.market_ids) ? item.market_ids : []).map(String);
     const prefix = found.id + ':';
     const wantM = reqM.filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length));
@@ -844,22 +853,26 @@ export class StakeCollector {
       this.stat.verifyFail++;                          // cudzí trh, výber bez trhu alebo nejednoznačné zoskupenie
       return {ok: false, status: 'not_found', deduplicated: false};
     }
-    // fresh_enough len bez anomálie (force_fresh ju vždy obchádza), len keď presne požadovaný trh/výber už
-    // má vlastné čerstvé pozorovanie, a len keď zápas práve nepreberá iná úloha (inak sa čaká na jej výsledok).
-    if (!item.force_fresh && !this.busy.has('detail:' + found.id)
-        && this.proof({at: found.at, mk: found.mk}, wantM, wantS, attemptAt, maxAge)) {
-      this.stat.verifyOk++;
-      return {ok: true, status: 'fresh_enough', confirmed_at: found.at, deduplicated: false};
-    }
+    // Gateway už vyhodnotil fresh_enough pred dispatchom; každý lístok z /api/ingest-verify preto vždy
+    // vykoná čerstvý detail (started_at >= attemptAt), aby brána dostala dôkaz `confirmed_at >= started_at`.
     const key = 'detail:' + found.id;
-    const wasBusy = this.busy.has(key);
-    const sub = this.submit(key, 'publish_verify', 1, async () => {
-      if (this.d.now() >= deadline || this.blocked()) return null;
-      return this.execDetail(found);
-    });
-    // Zlúčenie so súbežnou úlohou: čaká sa na jej výsledok; termín ani zákaz sa neobchádzajú.
-    let own = null, joined = false;
-    if (!sub && wasBusy) {
+    let own = null, joined = false, deduplicated = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated}; }
+      if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated}; }
+      const busyNow = this.busy.has(key);
+      const sub = this.submit(key, 'publish_verify', 1, async () => {
+        if (this.d.now() >= deadline || this.blocked()) return null;
+        return this.execDetail(found);
+      });
+      if (sub) {
+        deduplicated = sub.deduplicated;
+        own = await sub.promise.catch(() => null);
+        break;
+      }
+      if (!busyNow) break;
+      deduplicated = true;
+      // Zlúčenie so súbežnou úlohou: čaká sa na jej výsledok; termín ani zákaz sa neobchádzajú.
       const r = await new Promise(res => {
         const check = () => {
           if (this.blocked()) return res('off');
@@ -871,30 +884,41 @@ export class StakeCollector {
       }).catch(() => 'none');
       if (r === 'off') { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: true}; }
       if (r === 'late') { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: true}; }
-      joined = r === 'done';
-    } else if (sub) {
-      own = await sub.promise.catch(() => null);
+      if (r !== 'done') break;
+      const cur = this.fxIndex.get(found.id);
+      if (cur && (cur.detailAt || 0) >= attemptAt) {
+        joined = true;
+        break;
+      }
+      // Ak pripojená požiadavka začala až od `attemptAt` a zlyhala, neopakujeme ju agresívne.
+      if (cur && (cur.detailStarted || 0) >= attemptAt) {
+        joined = true;
+        break;
+      }
+      // Pripojená rozbehnutá požiadavka začala PRED `attemptAt` (jej confirmed_at = started_at < attemptAt
+      // by u brány zlyhalo ako verify_proof_not_fresh): odošleme vlastný čerstvý execDetail().
     }
-    if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: wasBusy}; }
+    if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated}; }
     // Termín sa kontroluje pred úspechom: odpoveď dokončená po ňom nie je úspešná revalidácia.
-    if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: wasBusy}; }
+    if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated}; }
     const entry = this.fxIndex.get(found.id);
-    // Dôkaz sa stavia z objektu, ktorý sa PRÁVE vrátil: vlastnej odpovede, alebo (pri zlúčení) odpovede
-    // súbežnej úlohy dokončenej až po začiatku tohto pokusu. Nikdy nie z voľnej cache ani z porovnania časov.
-    const view = own || (joined && entry && (entry.detailEnd || 0) >= attemptAt ? {at: entry.detailAt, mk: entry.detailMk} : null);
+    // Dôkaz sa stavia z objektu, ktorý sa PRÁVE vrátil: vlastnej odpovede (`at >= attemptAt`), alebo (pri zlúčení)
+    // odpovede súbežnej úlohy začatej až od začiatku tohto pokusu (`detailAt >= attemptAt` – cdp_source.py `confirmed_at = started_at`).
+    const view = (own && own.at >= attemptAt ? own : null)
+      || (joined && entry && (entry.detailAt || 0) >= attemptAt ? {at: entry.detailAt, mk: entry.detailMk} : null);
     if (view && this.proof(view, wantM, wantS, this.d.now(), maxAge)) {
       this.stat.verifyOk++;
       this.lanes.verify++;
-      return {ok: true, status: 'refreshed', confirmed_at: this.d.now(), deduplicated: wasBusy || (sub ? sub.deduplicated : false)};
+      return {ok: true, status: 'refreshed', confirmed_at: view.at, deduplicated};
     }
     this.stat.verifyFail++;
-    return {ok: false, status: view ? 'not_found' : 'fetch_failed', deduplicated: wasBusy};
+    return {ok: false, status: view ? 'not_found' : 'fetch_failed', deduplicated};
   }
   attachVerifyPoller(api) {
     this.verifyPoller = createVerifyPoller({
       api, site: 'stake', generation: this.d.generation,
       onVerify: async item => (await this.verifyFixture(item)).ok,
-      isOff: () => !Number.isSafeInteger(this.d.generation) || this.d.generation < 0 || this.blocked(),
+      isOff: () => this._stopped || !Number.isSafeInteger(this.d.generation) || this.d.generation < 0 || this.blocked(),
       now: () => this.d.now(),
     });
     return this.verifyPoller;
@@ -1003,7 +1027,36 @@ export class StakeCollector {
       config_error: this.configError, freshness_mode: this.freshnessMode, candidate_ttl_sec: this.candidateTtlSec,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: s.rounds, err: s.err || ''};
   }
+  stop() {
+    this._stopped = true;
+    if (this._verifyTimer) { clearInterval(this._verifyTimer); this._verifyTimer = null; }
+    if (this.pool) this.pool.stop();
+  }
   async run(stopped) {
+    this._stopped = false;
+    const isStopped = () => this._stopped || stopped();
+    if (!this.verifyPoller) return this.runRounds(isStopped);
+    // Nezávislý 1 s poller (vzor nike.mjs): verify lístky nečakajú za krokmi hlavnej slučky,
+    // ale stále ich stráži rovnaký R17b generation-fenced verifyPoller aj stop/blocked brána.
+    let verifyBusy = false;
+    const poll = async () => {
+      if (verifyBusy || isStopped() || this.blocked()) return;
+      verifyBusy = true;
+      try { await this.verifyPoller.pollOnce(); }
+      catch (_) { /* nedostupná brána: lístok ostáva pod vlastným deadlinom */ }
+      finally { verifyBusy = false; }
+    };
+    const timer = setInterval(poll, 1000);
+    this._verifyTimer = timer;
+    try {
+      void poll();
+      return await this.runRounds(isStopped);
+    } finally {
+      clearInterval(timer);
+      if (this._verifyTimer === timer) this._verifyTimer = null;
+    }
+  }
+  async runRounds(stopped) {
     let stateAt = 0;
     for (;;) {
       if (stopped()) {
@@ -1017,7 +1070,6 @@ export class StakeCollector {
       const ran = !this.blocked();
       if (ran) {
         this.stat.roundAt = n;
-        if (this.verifyPoller) this.verifyPoller.pollOnce().catch(() => {});
         await this.schedule();
         this.prune();
         this.stat.rounds++;

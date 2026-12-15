@@ -6,7 +6,7 @@
 // (403/429/challenge) bez opakovania a tvar uploadu, aký čaká Python (`data.native`, root `started_at`).
 import assert from 'node:assert/strict';
 import * as stakeMod from './stake.mjs';
-import {StakeCollector, validRow, trimFixture, Q_ESPORTS, Q_DISCOVER, Q_FULL, Q_FULL_P, Q_DETAIL,
+import {StakeCollector, validRow, trimFixture, mkeyOf, Q_ESPORTS, Q_DISCOVER, Q_FULL, Q_FULL_P, Q_DETAIL,
   PAGE, DISC_LIMIT, MAX_DISC_PAGES, STAKE_ORIGIN, PRE_MAX_AGE, UNIFIED_MAX_AGE} from './stake.mjs';
 import {overlapSnapshot} from './overlap.mjs';
 
@@ -361,14 +361,17 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   assert.equal(c.state().boosted, 1, 'boost je viditeľný v stave');
 }
 
-// --- 15. Revalidácia: fresh_enough bez požiadavky, force_fresh ju obíde, presný dôkaz slug+id
+// --- 15. Revalidácia: Gateway rieši fresh_enough pred dispatchom -> aj bez force_fresh vždy čerstvý detail, presný dôkaz slug+id
 {
+  const uploadOpts = [];
   const w = world((q) => (isDetail(q) ? {data: {slugFixture: fixture(1, true, {id: 1000001, slug: 'a-b-1'})}} : null));
+  w.d.upload = async (item, opts) => { w.sent.push(item); uploadOpts.push(opts); };
   const c = new StakeCollector(w.d);
   c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: 1795542300, at: w.t});
-  const fresh = await c.verifyFixture({fixture_id: '1000001', max_confirmed_age_sec: 15});
-  assert.deepEqual([fresh.ok, fresh.status], [true, 'fresh_enough']);
-  assert.equal(w.calls.length, 0, 'čerstvé potvrdenie = žiadna požiadavka voči Stake');
+  const unforced = await c.verifyFixture({fixture_id: '1000001', max_confirmed_age_sec: 15, deadline_at: w.t + 30});
+  assert.deepEqual([unforced.ok, unforced.status], [true, 'refreshed']);
+  assert.equal(w.calls.length, 1, 'aj bez force_fresh musí každý Gateway verify vykonať čerstvý detail');
+  assert.deepEqual(uploadOpts[0], {waitForReceipt: true}, 'detail upload žiada waitForReceipt');
   const forced = await c.verifyFixture({fixture_id: '1000001', force_fresh: true, deadline_at: w.t + 30});
   assert.deepEqual([forced.ok, forced.status, forced.deduplicated], [true, 'refreshed', false]);
   const detailPost = posts(w).pop();
@@ -463,10 +466,10 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   await c.discover('soccer');
   await c.pass('soccer|cat/t');
   const calls = w.calls.length;
-  // presný trh aj výber z vlastného pozorovania: bez anomálie = fresh_enough bez požiadavky
+  // presný trh aj výber: Gateway už vyhodnotil fresh_enough pred dispatchom -> vždy čerstvý detail
   const exact = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], max_confirmed_age_sec: 15});
-  assert.deepEqual([exact.ok, exact.status], [true, 'fresh_enough']);
-  assert.equal(w.calls.length, calls, 'presne potvrdený trh = žiadna požiadavka voči Stake');
+  assert.deepEqual([exact.ok, exact.status], [true, 'refreshed']);
+  assert.equal(w.calls.length, calls + 1, 'verify vždy vykoná čerstvý detail voči Stake');
   assert.equal(c.stat.verifyOk, 1);
   // iný trh s TOU ISTOU cenou (súrodenec) nie je dôkaz presne požadovaného trhu – aj po čerstvom detaile
   const sibling = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt999'], selection_ids: ['1'], force_fresh: true, deadline_at: w.t + 30});
@@ -490,12 +493,12 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
     [fixture(1, true, {sel2Odds: 'x'}), ['mkt1'], ['2'], 'neplatná cena výberu'],
   ];
   for (const [row, wantM, wantS, label] of cases) {
-    const w = world((q) => (isDisc(q) ? discPage([trow('cat', 't')]) : fxPage([row])), {}, {at: 5000, disabled: []});
+    const w = world((q) => (isDisc(q) ? discPage([trow('cat', 't')]) : isDetail(q) ? {data: {slugFixture: row}} : fxPage([row])), {}, {at: 5000, disabled: []});
     const c = new StakeCollector(w.d);
     await c.discover('soccer');
     await c.pass('soccer|cat/t');
     const r = await c.verifyFixture({fixture_id: '1000001', market_ids: wantM.map(k => '1000001:' + k), selection_ids: wantS, max_confirmed_age_sec: 15});
-    assert.equal(r.ok, false, label + ' nie je ok');
+    assert.deepEqual([r.ok, r.status], [false, 'not_found'], label + ' nie je ok');
   }
   // po force_fresh nesmie `ok` vzniknúť ani z čerstvého detailu so pozastaveným trhom
   const suspended = fixture(1, true, {mktStatus: 'suspended'});
@@ -578,7 +581,7 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   assert.equal(st.tick, st.rounds, 'tick nie je falošná nula');
 }
 
-// --- 26. force_fresh s čerstvou cache, ale odpoveď trh NEVRÁTI: staré potvrdenie nesmie prejsť
+// --- 26. Čerstvá cache z prechodu, ale detail trh NEVRÁTI: staré potvrdenie nesmie prejsť (ani bez force_fresh)
 {
   const w = world((q) => {
     if (isDisc(q)) return discPage([trow('cat', 't')]);
@@ -589,10 +592,10 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   await c.discover('soccer');
   await c.pass('soccer|cat/t');
   const prior = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], max_confirmed_age_sec: 15});
-  assert.equal(prior.status, 'fresh_enough', 'cache z prechodu je čerstvá');
+  assert.deepEqual([prior.ok, prior.status], [false, 'not_found'], 'ani bez force_fresh nesmie cache prechodu nahradiť chýbajúci trh v detaile');
   const r = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], force_fresh: true, deadline_at: w.t + 30});
   assert.deepEqual([r.ok, r.status], [false, 'not_found'], 'trh chýbajúci v čerstvej odpovedi nesmie prejsť zo staršej cache');
-  assert.ok(w.calls.some(x => isDetail(x.query)), 'vykonal sa cielený detail');
+  assert.equal(w.calls.filter(x => isDetail(x.query)).length, 2, 'oba verify lístky vykonali cielený detail');
 }
 
 // --- 27. Dva rôzne trhy so spoločným natívnym ID výberu (zjednotenie ako v bráne `_verify_proof`)
@@ -1315,6 +1318,241 @@ const richFixture = (i, markets, opts = {}) => {
     assert.equal(res.polled, false, `neplatná generácia ${String(badGen)} nesmie pollovať verify`);
     assert.equal(polls, 0);
   }
+}
+
+// --- 46. C4 verify receipt ordering & fail-closed: execDetail žiada waitForReceipt, pass nie; neúspešný receipt zlyhá verify
+{
+  const events = [];
+  let releaseReceipt;
+  const receiptGate = new Promise(res => { releaseReceipt = res; });
+  const w = world(q => {
+    if (isDisc(q)) return discPage([trow('cat', 't')]);
+    if (isDetail(q)) return {data: {slugFixture: fixture(1, true)}};
+    return fxPage([fixture(1, true)]);
+  }, {}, {at: 5000, disabled: []});
+  w.d.upload = async (item, opts) => {
+    w.sent.push(item);
+    events.push({detail: !!item.data?.detail, opts});
+    if (item.data?.detail) return receiptGate;
+  };
+  const c = new StakeCollector(w.d);
+  await c.discover('soccer');
+  await c.pass('soccer|cat/t');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].detail, false);
+  assert.equal(events[0].opts, undefined, 'bežný bulk pass upload nesmie blokovať na waitForReceipt');
+  let settled = false;
+  const p = c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: w.t + 30})
+    .then(r => { settled = true; return r; });
+  for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+  assert.equal(settled, false, 'verifyFixture musí počkať na potvrdenie prijatia bránou pred ACK');
+  assert.deepEqual(events[1], {detail: true, opts: {waitForReceipt: true}});
+  releaseReceipt(true);
+  const okRes = await p;
+  assert.deepEqual([okRes.ok, okRes.status], [true, 'refreshed']);
+
+  // Zamietnutý/timeoutovaný receipt (false) = execDetail vráti null, neaktualizuje detailAt, verify zlyhá fail-closed
+  const wFail = world(q => (isDetail(q) ? {data: {slugFixture: fixture(1, true)}} : null), {}, {at: 5000, disabled: []});
+  wFail.d.upload = async (_item, opts) => { assert.deepEqual(opts, {waitForReceipt: true}); return false; };
+  const cFail = new StakeCollector(wFail.d);
+  cFail.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: 1795542300, at: 4000});
+  const badRes = await cFail.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: wFail.t + 30});
+  assert.deepEqual([badRes.ok, badRes.status], [false, 'fetch_failed']);
+  assert.equal(cFail.fxIndex.get('1000001').detailAt, undefined, 'neprijatý upload nesmie nastaviť detailAt');
+}
+
+// --- 47. C4 verify coalesced wasBusy join: požiadavka začatá PRED attemptAt nestačí (re-submit čerstvého detailu)
+{
+  const resolvers = [];
+  const w = world(() => null, {}, {at: 5000, disabled: []});
+  w.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    w.calls.push({query: body.query, vars: body.variables, t: w.t});
+    return new Promise(res => resolvers.push(() => res(JSON.stringify({s: 200, t: JSON.stringify({data: {slugFixture: fixture(1, true)}})}))));
+  };
+  const c = new StakeCollector(w.d);
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: 1795542300, at: 4000});
+  // 1) Prvý detail (napr. fast layer) začne na t=5000
+  const firstSub = c.submit('detail:1000001', 'refresh', 10, () => c.execDetail({id: '1000001', slug: 'a-b-1', key: 'soccer|cat/t'}));
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(resolvers.length, 1, 'prvý detail je in-flight');
+  // 2) Čas sa posunie na t=5002 a príde verify lístok (attemptAt=5002) -> pripojí sa na busy
+  w.t = 5002;
+  const verifyP = c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: w.t + 30});
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  // 3) Prvý detail sa dokončí na t=5002.5 (detailEnd=5002.5 >= 5002, ale detailAt=5000 < 5002!)
+  w.t = 5002.5;
+  resolvers[0]();
+  await firstSub.promise;
+  // verifyFixture musí po dobehnutí staršieho detailu odoslať vlastný čerstvý detail na t=5002.5!
+  for (let i = 0; i < 20 && resolvers.length < 2; i++) await new Promise(r => setTimeout(r, 15));
+  assert.equal(resolvers.length, 2, 'join na starší detail (detailAt < attemptAt) musí vyvolať nový execDetail');
+  resolvers[1]();
+  const vr = await verifyP;
+  assert.deepEqual([vr.ok, vr.status, vr.deduplicated], [true, 'refreshed', false]);
+  assert.ok(vr.confirmed_at >= 5002, 'potvrdenie musí byť >= attemptAt: ' + vr.confirmed_at);
+  assert.equal(w.calls.filter(x => isDetail(x.query)).length, 2);
+
+  // Súbežný detail začatý >= attemptAt, ktorý zlyhá (zápas live), sa nesmie agresívne opakovať
+  const resolvers2 = [];
+  const w2 = world(() => null, {}, {at: 5000, disabled: []});
+  w2.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    w2.calls.push({query: body.query, vars: body.variables, t: w2.t});
+    return new Promise(res => resolvers2.push(() => res(JSON.stringify({s: 200, t: JSON.stringify({data: {slugFixture: fixture(1, true, {status: 'live'})}})}))));
+  };
+  const c2 = new StakeCollector(w2.d);
+  c2.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: 1795542300, at: 4000});
+  const pA = c2.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: w2.t + 30});
+  const pB = c2.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: w2.t + 30});
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(resolvers2.length, 1);
+  resolvers2[0]();
+  const [rA, rB] = await Promise.all([pA, pB]);
+  assert.equal(rA.ok, false);
+  assert.equal(rB.ok, false);
+  assert.equal(w2.calls.filter(x => isDetail(x.query)).length, 1, 'zlyhaný detail začatý >= attemptAt sa neopakuje');
+}
+
+// --- 48. Nezávislý 1 s verify poller v run(): rýchly dispatch počas pomalého kola, R17b generation fence, čistý stop()
+{
+  let ticketReady = false;
+  const reported = [];
+  let pollCount = 0;
+  let wakeSleep;
+  const w = world(q => (isDetail(q) ? {data: {slugFixture: fixture(1, true)}} : null), {stake_disc_sec: 1e9}, {at: 5000, disabled: []});
+  w.d.generation = 7;
+  w.d.networkPaced = true;
+  w.d.sleep = () => new Promise(res => { wakeSleep = res; });   // simuluje dlhé zablokované hlavné kolo
+  w.d.api = async (path, opts) => {
+    if (path.includes('ingest-verify-result')) {
+      reported.push(JSON.parse(opts.body));
+      c.stop();
+      if (wakeSleep) wakeSleep();
+      return {ok: true, text: async () => '{"ok":true}'};
+    }
+    pollCount++;
+    if (!ticketReady) return {ok: true, text: async () => '{"by_site":{"stake":[]}}'};
+    return {ok: true, text: async () => JSON.stringify({
+      by_site: {stake: [
+        {request_id: 'stale-6', generation: 6, site: 'stake', fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: w.t + 30},
+        {request_id: 'live-7', generation: 7, site: 'stake', fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: w.t + 30},
+      ]},
+    })};
+  };
+  const c = new StakeCollector(w.d);
+  c.lastProbe = w.t;
+  c.sports.set('soccer', {at: w.t, esport: false});
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: 1795542300, at: w.t});
+  const tStart = Date.now();
+  const runP = c.run(() => false);
+  setTimeout(() => { ticketReady = true; }, 150);
+  const why = await runP;
+  const elapsedMs = Date.now() - tStart;
+  assert.equal(why, 'stopped');
+  assert.equal(c._verifyTimer, null, 'stop() / finally vyčistí verify interval');
+  assert.equal(reported.length, 1, '1 s poller vybavil len lístok svojej generácie počas blokovaného sleepu');
+  assert.equal(reported[0].request_id, 'live-7');
+  assert.strictEqual(reported[0].generation, 7);
+  assert.equal(reported[0].ok, true);
+  assert.ok(elapsedMs < 2500, 'verify lístok dorazil cez 1 s interval: ' + elapsedMs + ' ms');
+  const pollsAtStop = pollCount;
+  await new Promise(r => setTimeout(r, 1100));
+  assert.equal(pollCount, pollsAtStop, 'po stop() už nesmie prísť žiadny ďalší verify poll');
+
+  // Neplatná generácia počas run() = 1 s poller fail-closed (žiadny /api/ingest-verify poll)
+  let badPolls = 0;
+  const wBad = world(() => null, {stake_disc_sec: 1e9}, {at: 5000, disabled: []});
+  wBad.d.generation = -1;
+  wBad.d.networkPaced = true;
+  wBad.d.api = async () => { badPolls++; return {ok: true, text: async () => '{}'}; };
+  const cBad = new StakeCollector(wBad.d);
+  cBad.lastProbe = wBad.t;
+  cBad.sports.set('soccer', {at: wBad.t, esport: false});
+  await cBad.run(() => wBad.t > 5000 + 1);
+  assert.equal(badPolls, 0, 'neplatná generácia v run() nesmie pollovať verify');
+  assert.equal(cBad._verifyTimer, null);
+}
+
+// --- 49. SRL regex hygiene: skutočné SRL/simulated sa filtruje, bežné názvy s podreťazcom `srl` nie
+{
+  const w = world(() => discPage([
+    trow('srl-liga', 'playoffs'),
+    trow('england', 'premier-league-srl'),
+    trow('simulated-reality', 'cup'),
+    trow('usrl-cup', 'round-1'),
+    trow('cat', 'basrl-open'),
+    trow('isrl', 'league'),
+  ]));
+  const c = new StakeCollector(w.d);
+  await c.discover('soccer');
+  assert.equal(c.stat.filtered_srl, 3, 'SRL a simulated turnaje sa vyfiltrujú');
+  assert.deepEqual([...c.tours.keys()].sort(),
+    ['soccer|cat/basrl-open', 'soccer|isrl/league', 'soccer|usrl-cup/round-1'],
+    'slová s podreťazcom srl (usrl/basrl/isrl) sa nesmú falošne zahodiť');
+}
+
+// --- 50. mkeyOf bajtovo zhodné s mapping.py + multi-line trhy nekolidujú + MKEEP=1000 + skutočný konflikt fail-closed
+{
+  assert.equal(mkeyOf('18', '', '18'), 'mkt18');
+  assert.equal(mkeyOf('18', '   ', '18'), 'mkt18');
+  assert.equal(mkeyOf('18', null, '18'), 'mkt18');
+  assert.equal(mkeyOf('18', 'total=2.5', '18'), 'mkt18:total=2.5');
+  assert.equal(mkeyOf('18', '  total=2.5  ', '18'), 'mkt18:total=2.5');
+  assert.equal(mkeyOf('18', 'setnr=1|total=9.5', '18'), 'mkt18:setnr=1/total=9.5');
+  assert.equal(mkeyOf('7', 'total=2.5', ''), 'tpl7:total=2.5');
+
+  const multi = fixture(1, false);
+  multi.group = [
+    {name: 'main', templates: [{extId: '18', name: 'Asian Total', markets: [
+      {extId: '18', specifiers: 'total=1.5', status: 'active', outcomes: [{extId: '12', odds: 1.35, active: true}, {extId: '13', odds: 3.1, active: true}]},
+      {extId: '18', specifiers: 'total=2.5', status: 'active', outcomes: [{extId: '12', odds: 1.9, active: true}, {extId: '13', odds: 1.9, active: true}]},
+      {extId: '18', specifiers: 'setnr=1|total=9.5', status: 'active', outcomes: [{extId: '12', odds: 2.0, active: true}, {extId: '13', odds: 1.8, active: true}]},
+    ]}]},
+    {name: 'goals', templates: [{extId: '18', name: 'Asian Total', markets: [
+      {extId: '18', specifiers: 'total=1.5', status: 'active', outcomes: [{extId: '12', odds: 1.35, active: true}, {extId: '13', odds: 3.1, active: true}]},
+      {extId: '18', specifiers: 'total=2.5', status: 'active', outcomes: [{extId: '12', odds: 1.9, active: true}, {extId: '13', odds: 1.9, active: true}]},
+    ]}]},
+  ];
+  const w = world(q => (isDisc(q) ? discPage([trow('cat', 't')]) : isDetail(q) ? {data: {slugFixture: multi}} : fxPage([multi])), {}, {at: 5000, disabled: []});
+  const c = new StakeCollector(w.d);
+  await c.discover('soccer');
+  await c.pass('soccer|cat/t');
+  const entry = c.fxIndex.get('1000001');
+  assert.deepEqual([...entry.mk.keys()].sort(), ['mkt18:setnr=1/total=9.5', 'mkt18:total=1.5', 'mkt18:total=2.5']);
+  assert.equal(entry.useful, 3, 'všetky 3 odlišné čiary sú platné (žiadny falošný konflikt)');
+  const okLine = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt18:total=2.5'], selection_ids: ['12'], deadline_at: w.t + 30});
+  assert.deepEqual([okLine.ok, okLine.status], [true, 'refreshed']);
+  const okPipe = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt18:setnr=1/total=9.5'], selection_ids: ['13'], deadline_at: w.t + 30});
+  assert.deepEqual([okPipe.ok, okPipe.status], [true, 'refreshed']);
+  const badLine = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt18:total=3.5'], selection_ids: ['12'], deadline_at: w.t + 30});
+  assert.deepEqual([badLine.ok, badLine.status], [false, 'not_found']);
+  const bare = await c.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt18'], selection_ids: ['12'], deadline_at: w.t + 30});
+  assert.deepEqual([bare.ok, bare.status], [false, 'not_found'], 'holý kľúč bez špecifikátora nesmie potvrdiť čiarovaný trh');
+
+  // Rovnaký (extId, specifiers) s protichodnou cenou medzi skupinami musí naďalej fail-closed!
+  const conflicted = structuredClone(multi);
+  conflicted.group[1].templates[0].markets[1].outcomes[0].odds = 2.4;
+  const wConf = world(q => (isDisc(q) ? discPage([trow('cat', 't')]) : isDetail(q) ? {data: {slugFixture: conflicted}} : fxPage([conflicted])), {}, {at: 5000, disabled: []});
+  const cConf = new StakeCollector(wConf.d);
+  await cConf.discover('soccer');
+  await cConf.pass('soccer|cat/t');
+  assert.equal(cConf.fxIndex.get('1000001').mk.get('mkt18:total=2.5').conflict, true);
+  assert.equal(cConf.fxIndex.get('1000001').mk.get('mkt18:total=1.5').conflict, undefined);
+  const rBad = await cConf.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt18:total=2.5'], selection_ids: ['12'], deadline_at: wConf.t + 30});
+  assert.deepEqual([rBad.ok, rBad.status], [false, 'not_found'], 'konflikt ceny na rovnakom (extId, spec) ostáva fail-closed');
+  const rGood = await cConf.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt18:total=1.5'], selection_ids: ['12'], deadline_at: wConf.t + 30});
+  assert.deepEqual([rGood.ok, rGood.status], [true, 'refreshed'], 'nekonfliktná súrodenecká čiara ostáva platná');
+
+  // MKEEP = 1000: veľký zápas so 600 trhmi sa neoreže, 1100 sa ohraničí na 1000
+  const huge600 = richFixture(1, 600);
+  const wBig = world(q => (isDisc(q) ? discPage([trow('cat', 't')]) : fxPage([huge600])), {}, {at: 5000, disabled: []});
+  const cBig = new StakeCollector(wBig.d);
+  await cBig.discover('soccer');
+  await cBig.pass('soccer|cat/t');
+  assert.equal(cBig.fxIndex.get('1000001').mk.size, 600, '600 trhov na zápas sa zmestí pod MKEEP=1000');
+  cBig.observeRow(cBig.fxIndex.get('1000001'), richFixture(1, 1100), wBig.t + 1);
+  assert.equal(cBig.fxIndex.get('1000001').mk.size, 1000, 'pamäť cache trhov je stále zhora ohraničená MKEEP=1000');
 }
 
 console.log('stake: všetky testy prešli ✅');
