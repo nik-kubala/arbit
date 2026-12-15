@@ -193,7 +193,7 @@ class PrefillTelemetryTests(unittest.TestCase):
         self.assertFalse(att_ok["counts_as_verified_prep"])
         self.assertIs(att_ok["odds_changed"], False)
 
-        # Skutočné prep_verified bez zlyhania sa počíta ako overená príprava.
+        # Skutočné prep_verified bez zlyhania sa počíta ako overená príprava (vrátane support_level="partial").
         pv = store.record(
             {
                 "event_kind": "prep_verified",
@@ -202,10 +202,12 @@ class PrefillTelemetryTests(unittest.TestCase):
                 "expected_odds": 2.1,
                 "observed_odds": 2.1,
                 "outcome": "ok",
+                "support_level": "partial",
             },
             now=1002.0,
         )
         self.assertTrue(pv["counts_as_verified_prep"])
+        self.assertEqual(pv["support_level"], "partial")
 
         # prep_verified so zlyhaním sa NEpočíta ako overená príprava.
         pv_fail = store.record(
@@ -499,9 +501,11 @@ class InspectorPrefillHttpTests(unittest.TestCase):
         code, r2 = self._req("POST", "/api/prefill/telemetry", {
             "event_kind": "prep_verified", "bookmaker": "FortunaSK", "sport": "soccer", "market_key": "h2h",
             "duration_ms": 9500, "expected_odds": 2.0, "observed_odds": 2.0, "outcome": "ok",
+            "support_level": "partial",
         })
         self.assertEqual(code, 200)
         self.assertTrue(r2["entry"]["counts_as_verified_prep"])
+        self.assertEqual(r2["entry"]["support_level"], "partial")
 
         # GET /api/prefill/telemetry + filtrovanie
         code, listing = self._req("GET", "/api/prefill/telemetry?limit=10", origin=None)

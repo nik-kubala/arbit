@@ -59,7 +59,7 @@ FAILURE_OUTCOMES: frozenset[str] = frozenset(
 )
 
 ALLOWED_SUPPORT_LEVELS: frozenset[str] = frozenset(
-    ("full", "open_only", "unsupported", "unknown")
+    ("full", "partial", "open_only", "unsupported", "unknown")
 )
 
 ALLOWED_INPUT_FIELDS: frozenset[str] = frozenset(
