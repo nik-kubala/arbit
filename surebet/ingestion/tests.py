@@ -20,8 +20,8 @@ from ..arbitrage import find_surebets
 from ..matcher import merge_sources
 from . import bridge, coverage, runtime, wire
 from .adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same, market_times
-from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, NOT_APPLICABLE, OPEN,
-                       OVERTIME, RANGE,
+from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, NOT_APPLICABLE, ODD_EVEN,
+                       OPEN, OVERTIME, RANGE,
                        REGULATION, SCHEMA, SNAPSHOT, SUSPENDED, TOTALS, WINNER, Batch, ContractError, Coverage,
                        Fixture, Health, Market, Selection, Semantics, bad_markets, batch_problems, compatible,
                        fixture_problems, from_json, iter_json, market_problems, to_json)
@@ -309,6 +309,15 @@ def test_semantics_keys() -> None:
         ("soccer", Semantics(MARGIN, 1, unit="goals"), "margin"),
         ("icehockey", Semantics(MARGIN, 1, unit="goals"), "rt_margin"),
         ("basketball", Semantics(MARGIN, 1, scope=OVERTIME, unit="points"), "pts_margin"),
+        # esporty mapy, pár/nepár a futbalové rohy (R19)
+        ("esports", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="maps", line=2.5), "maps_totals_2.5"),
+        ("esports", Semantics(HANDICAP, 2, scope=NOT_APPLICABLE, unit="maps", line=-1.5), "maps_ah_-1.5"),
+        ("esports", Semantics(WINNER, 2, period="map1", scope=NOT_APPLICABLE), "map1_h2h"),
+        ("soccer", Semantics(ODD_EVEN, 2, unit="goals"), "oddeven"),
+        ("soccer", Semantics(ODD_EVEN, 2, period="half1", unit="goals"), "1h_oddeven"),
+        ("soccer", Semantics(TOTALS, 2, unit="corners", line=9.5), "corners_totals_9.5"),
+        ("soccer", Semantics(HANDICAP, 2, unit="corners", line=-1.5), "corners_ah_-1.5"),
+        ("soccer", Semantics(ODD_EVEN, 2, unit="corners"), "corners_oddeven"),
     ]
     for sport, sem, key in cases:
         assert sem.problems() == [], (sport, sem, sem.problems())
@@ -335,8 +344,12 @@ def test_semantics_keys() -> None:
         ("tennis", Semantics(TOTALS, 2, period="set1", scope=NOT_APPLICABLE, unit="sets", line=1.5)),
         ("tennis", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="sets", line=2.5, side="home")),
         ("tennis", Semantics(TOTALS, 2, scope=REGULATION, unit="games", line=22.5)),
-        ("esports", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="maps", line=2.5)),
-        ("esports", Semantics(WINNER, 2, period="map1", scope=NOT_APPLICABLE)),
+        ("esports", Semantics(TOTALS, 2, period="map1", scope=NOT_APPLICABLE, unit="maps", line=1.5)),
+        ("esports", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="maps", line=1.5, side="home")),
+        ("esports", Semantics(RANGE, 1, scope=NOT_APPLICABLE, unit="maps")),
+        ("esports", Semantics(MARGIN, 1, scope=NOT_APPLICABLE, unit="maps")),
+        ("icehockey", Semantics(TOTALS, 2, unit="corners", line=9.5)),
+        ("soccer", Semantics(TOTALS, 2, unit="corners", line=40.5)),
         ("darts", W2), (None, W3),
     ]:
         key, why = engine_market(sport, sem)

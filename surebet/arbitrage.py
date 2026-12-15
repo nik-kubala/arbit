@@ -18,7 +18,7 @@ from . import consistency, settlement, settlement_rules
 from . import providers
 from .ingestion import registry
 from .ingestion.semantics import SPORTS
-from .markets import combo_outcomes, is_half, leg_key, parse, role_interval, side_free
+from .markets import combo_outcomes, combo_parts, is_half, leg_key, parse, role_interval, side_free
 from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, SnapshotMarkets, Surebet, _SnapRef
 
 
@@ -32,7 +32,7 @@ _LEVEL = frozenset({"regtime", "half1", "half2", *(f"quarter{i}" for i in range(
                     *(f"period{i}" for i in range(1, 4))})
 
 
-def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[str, ...] | None:
+def required_outcomes(market: str, outcomes: dict[str, list[Quote]], sport: str | None = None) -> tuple[str, ...] | None:
     """Výsledky, ktoré spolu pokrývajú každý koniec trhu bez vrátenia vkladu; None = trh sa sám nepočíta."""
     mk = parse(market)               # jediný kodek kľúča (WP3.2)
     if mk.family == "h2h":
@@ -50,8 +50,10 @@ def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[st
         return ("home", "away")
     if mk.family == "btts":          # oba tímy dajú gól: áno / nie
         return ("yes", "no")
+    if mk.family == "oddeven":       # párny / nepárny počet
+        return ("odd", "even")
     if mk.way and mk.family.startswith("x:"):      # kombinovaný trh: celý súčin výsledkov častí
-        return combo_outcomes(market)
+        return combo_outcomes(market, sport=sport)
     return None  # neznámy trh -> preskočiť
 
 
@@ -118,12 +120,12 @@ MAX_LEGS = 4
 def axis_dim(sport: str, market: str) -> tuple | None:
     """Os, na ktorej sa trh kombinuje s inými trhmi toho istého zápasu: (os, úsek, jednotka, tím).
     Kľúče s rovnakou osou merajú to isté číslo (počet / rozdiel) v rovnakom úseku a rozsahu.
-    Bez osi: futbalový 1X2 a dvojtip (posielame len samostatné 1 / X / 2 – rozhodnutie 6608ac0),
+    Bez osi: futbalový 1X2 (posielame len samostatné 1 / X / 2 – rozhodnutie 6608ac0),
     dvojcestný víťaz, hokej a hádzaná vrátane predĺženia (nájazdy/sedemmetrovky rátajú stávkovky rôzne)."""
     mk, sp = parse(market), SPORTS.get(sport)
     if sp is None or mk.family not in _COUNT + _MARGIN or (mk.family in ("totals", "ah") and mk.line is None):
         return None
-    if mk.family in ("h2h", "dc") and sport == "soccer":
+    if mk.family == "h2h" and sport == "soccer":
         return None
     period = mk.period
     if mk.family in ("dc", "dnb") and period == "match" and sp.overtime:
@@ -293,7 +295,7 @@ def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tup
         return "cross_states", st, []
     def _axis_ok() -> bool:
         mks = [str(l.get("market") or "") for l in legs]
-        if not all(mks):
+        if not all(mks) or {parse(m).family for m in mks} == {"dc"}:
             return False
         if canon_sport:
             dims = [axis_dim(canon_sport, mk) for mk in mks]
@@ -312,8 +314,15 @@ def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tup
             needed = ("home", "away") if (sp is not None and (not sp.draw or sp.overtime)) else ("home", "draw", "away")
         elif canon_sport == "soccer" and mk.family == "h2h" and mk.period in ("match", "regtime", "half1", "half2"):
             needed = ("home", "draw", "away")     # futbal 1X2: remíza povinná, chýbajúca noha = neúplné
+        elif mk.way and mk.family.startswith("x:"):
+            parts = combo_parts(market)
+            if parts and any(parse(p).period == "match" for p in parts) and sp is None:
+                outs = combo_outcomes(market)
+                needed = outs if (outs is not None and len(outs) == mk.way) else None
+            else:
+                needed = required_outcomes(market, {o: [None] for o in names}, sport=canon_sport or None)
         else:
-            needed = required_outcomes(market, {o: [None] for o in names})
+            needed = required_outcomes(market, {o: [None] for o in names}, sport=canon_sport or None)
     except Exception:
         needed = None
     if needed and set(names) == set(needed) and len(names) == len(needed):
@@ -824,16 +833,20 @@ def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, r
         return None
     markets = {m for _, _, _, (m, _, _) in chain}
     fams = {parse(m).family for m in markets}
+    if fams == {"dc"}:
+        return None                          # dvojtip sa sám so sebou nepáruje (semantics.py:50)
     if len(markets) == 1:
         m0 = next(iter(markets))
         if type(ev.markets) is SnapshotMarkets:
             outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
         else:
             outs0 = ev.markets[m0]
-        if required_outcomes(m0, outs0):
+        if required_outcomes(m0, outs0, sport=ev.sport):
             return None                      # celý trh počíta hlavná slučka
     if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
         return None                          # dve čiary jedného trhu počíta _line_pairs
+    if ev.sport == "soccer" and len(chain) == 2 and fams == {"dnb", "dc"} and dim[1] == "match":
+        return None                          # futbalový zápas DNB vs DC počíta _cross_dnb
     prices = [p for _, p, _, _ in chain]
     if not (min_profit <= _quick_profit(prices) <= max_profit):
         return None
@@ -1006,7 +1019,7 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             if parsed.family == "h2h" and parsed.period not in _LEVEL:
                 needed = ("home", "draw", "away") if mk_snap._has_role(market, "draw") else ("home", "away")
             else:
-                needed = required_outcomes(market, {})
+                needed = required_outcomes(market, {}, sport=ev.sport)
         if not needed:
             bump("market_no_outcomes")
             return None
@@ -1015,7 +1028,7 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             bump("market_profit_out_of_band")
             return None
     else:
-        needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
+        needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw, sport=ev.sport)
         if not needed or any(o not in raw or not raw[o] for o in needed):
             bump("market_no_outcomes")
             return None
@@ -1027,7 +1040,7 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             return None
     bump("markets_evaluated")
     outcomes = filt(market)
-    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
+    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes, sport=ev.sport)
     if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
         bump("market_no_fresh")
         return None

@@ -38,8 +38,8 @@ SNAPSHOT, DELTA = "snapshot", "delta"
 CLOCK_AHEAD_SEC = 5.0              # väčší časový posun vpred nie je platné potvrdenie
 
 # Rodiny trhov, ktorých význam vie kontrakt opísať. Rola výsledku je z pohľadu DOMÁCICH (prvý účastník).
-WINNER, DOUBLE_CHANCE, DRAW_NO_BET, TOTALS, HANDICAP, BTTS = (
-    "winner", "double_chance", "draw_no_bet", "totals", "handicap", "btts")
+WINNER, DOUBLE_CHANCE, DRAW_NO_BET, TOTALS, HANDICAP, BTTS, ODD_EVEN = (
+    "winner", "double_chance", "draw_no_bet", "totals", "handicap", "btts", "odd_even")
 # Intervalové rodiny (way 1): každý výber je interval celých čísel „od:do“ (prázdna hranica = otvorená),
 # výbery sa smú prekrývať aj nepokryť všetko. RANGE = počet (gólov/bodov…, voliteľne jedného tímu):
 # presný počet „2:2“, rozpätie „2:3“, „5+“ = „5:“. MARGIN = rozdiel domáci − hostia: „X“ = „0:0“,
@@ -58,6 +58,7 @@ ROLES: dict[str, dict[int, tuple[str, ...]]] = {
     TOTALS: {2: ("over", "under")},
     HANDICAP: {2: ("home", "away"), 3: ("home", "draw", "away")},
     BTTS: {2: ("yes", "no")},
+    ODD_EVEN: {2: ("odd", "even")},
     RANGE: {1: ()},
     MARGIN: {1: ()},
     COMBO: {},                       # počet výsledkov = súčin častí (Semantics.roles)
@@ -65,10 +66,11 @@ ROLES: dict[str, dict[int, tuple[str, ...]]] = {
 # Čo sa počíta do výsledku: riadny hrací čas / vrátane predĺženia a rozstrelu / šport predĺženie nemá
 REGULATION, OVERTIME, NOT_APPLICABLE = "regulation", "overtime", "na"
 SCOPES = (REGULATION, OVERTIME, NOT_APPLICABLE)
-UNITS = ("goals", "points", "sets", "games", "maps")
+UNITS = ("goals", "points", "sets", "games", "maps", "corners")
 MATCH = "match"
 _PERIOD = re.compile(r"^(match|[a-z]+[0-9]{1,2})$")      # match, half1, period2, set1, quarter3, map1 …
 _LINED = (TOTALS, HANDICAP)
+_UNIT_ONLY = (RANGE, MARGIN, ODD_EVEN)
 
 
 class ContractError(ValueError):
@@ -82,9 +84,9 @@ class Semantics:
     way: int                        # počet výsledkov trhu (2 alebo 3)
     period: str = MATCH             # match / half1 / set1 …
     scope: str = REGULATION         # regulation / overtime / na
-    unit: str | None = None         # totals a handicap: čo sa počíta (goals / points / sets / games / maps)
+    unit: str | None = None         # totals/handicap/interval/odd_even: goals / points / sets / games / maps / corners
     line: float | None = None       # totals: čiara; handicap: čiara DOMÁCICH
-    side: str | None = None         # totals jedného tímu: home / away
+    side: str | None = None         # totals/range/odd_even jedného tímu: home / away
     parts: tuple[Semantics, ...] = ()   # combo: významy častí (ostatné polia combo trhu ostávajú predvolené)
 
     def problems(self) -> list[str]:
@@ -109,14 +111,14 @@ class Semantics:
                 out.append(f"{self.family} bez jednotky")
             if not _finite(self.line):
                 out.append(f"{self.family} bez čiary")
-        elif self.family in INTERVAL:
+        elif self.family in _UNIT_ONLY:
             if self.unit not in UNITS:
                 out.append(f"{self.family} bez jednotky")
             if self.line is not None:
                 out.append(f"{self.family} nesmie mať čiaru")
         elif self.unit is not None or self.line is not None:
             out.append(f"{self.family} nesmie mať čiaru ani jednotku")
-        if self.side is not None and (self.family not in (TOTALS, RANGE) or self.side not in ("home", "away")):
+        if self.side is not None and (self.family not in (TOTALS, RANGE, ODD_EVEN) or self.side not in ("home", "away")):
             out.append(f"neplatná strana {self.side!r}")
         return out
 

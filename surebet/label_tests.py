@@ -53,6 +53,16 @@ _GENERIC = [
     ("totals_2.0~totals_3.0", "under", "soccer", "Počet gólov: Menej ako 3.0", "O/U 2.0 viac + O/U 3.0 menej"),
     ("ah_-0.75~ah_-1.5", "away", "soccer", "Handicap v zápase: Host +1.5", "AH -0.75 domáci + AH -1.5 hostia"),
     ("set2_h2h", "away", "tennis", "2. set: Víťaz: Host", "2. set víťaz"),
+    ("map1_h2h", "home", "esports", "1. mapa: Víťaz: Dom", "1. mapa víťaz"),
+    ("maps_totals_2.5", "over", "esports", "Počet máp: Viac ako 2.5", "Mapy O/U 2.5"),
+    ("maps_ah_-1.5", "away", "esports", "Handicap máp: Host +1.5", "Mapy AH -1.5"),
+    ("oddeven", "even", "soccer", "Pár/Nepár gólov: Párny", "Pár/Nepár"),
+    ("1h_oddeven", "odd", "soccer", "1. polčas: Pár/Nepár gólov: Nepárny", "1. polčas Pár/Nepár"),
+    ("corners_totals_9.5", "over", "soccer", "Počet rohov: Viac ako 9.5", "Rohy O/U 9.5"),
+    ("1h_corners_totals_4.5", "under", "soccer", "1. polčas: Počet rohov: Menej ako 4.5", "1. polčas Rohy O/U 4.5"),
+    ("home_corners_totals_4.5", "over", "soccer", "Počet rohov tímu Dom: Viac ako 4.5", "Domáci Rohy O/U 4.5"),
+    ("corners_ah_-1.5", "home", "soccer", "Handicap rohov: Dom -1.5", "Rohy AH -1.5"),
+    ("corners_oddeven", "odd", "soccer", "Pár/Nepár rohov: Nepárny", "Rohy Pár/Nepár"),
 ]
 
 
