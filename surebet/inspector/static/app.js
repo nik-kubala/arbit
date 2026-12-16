@@ -55,15 +55,17 @@ function applyTheme(pref) {
   }
   syncThemeButton(effectiveTheme(pref));
 }
+function toggleTheme() {
+  const next = effectiveTheme() === "light" ? "dark" : "light";
+  try { localStorage.setItem(UI_THEME_PREF, next); } catch { /* iba preferencia */ }
+  applyTheme(next);
+  return next;
+}
 function initTheme() {
   applyTheme(readThemePref());
   const btn = $("#theme-toggle");
   if (btn && typeof btn.addEventListener === "function") {
-    btn.addEventListener("click", () => {
-      const next = effectiveTheme() === "light" ? "dark" : "light";
-      try { localStorage.setItem(UI_THEME_PREF, next); } catch { /* iba preferencia */ }
-      applyTheme(next);
-    });
+    btn.addEventListener("click", () => toggleTheme());
   }
   try {
     const mq = window.matchMedia?.("(prefers-color-scheme: light)");
@@ -251,6 +253,7 @@ const S = {
     config: null, defaults: null, telemetry: null, statusText: "", statusCls: "",
   },
   pane: "nav",
+  kbdSelectedKey: null,
 };
 const now = () => Date.now() / 1000 + S.off;
 
@@ -1517,8 +1520,7 @@ function renderQualityOverview(m) {
       || String(a.source ?? "").localeCompare(String(b.source ?? ""), "sk")
       || String(a.mode ?? "").localeCompare(String(b.mode ?? ""), "sk");
   });
-  const head = Q_COLS.map((c) => `<th class="${c.text ? "" : "num"}"><button type="button" data-qsort="${c.key}"
-    style="background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer">${esc(c.label)}${sort.key === c.key ? (sort.dir < 0 ? " ▼" : " ▲") : ""}</button></th>`).join("");
+  const head = Q_COLS.map((c) => `<th class="${c.text ? "" : "num"}"><button type="button" class="q-sort-btn" data-qsort="${c.key}">${esc(c.label)}${sort.key === c.key ? (sort.dir < 0 ? " ▼" : " ▲") : ""}</button></th>`).join("");
   const body = rows.map((r) => `<tr>${Q_COLS.map((c) => `<td>${c.cell(r)}</td>`).join("")}</tr>`).join("");
   const html = `<table class="tbl" style="min-width:1180px"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
   if (el.innerHTML !== html) {
@@ -3511,7 +3513,7 @@ function renderArbShell() {
   $('#arblist').addEventListener('click', event => {
     const prepBtn = event.target.closest('[data-open-prep]');
     if (prepBtn) {
-      globalThis.PrepPanel?.openPrepPanel?.(prepBtn.dataset.openPrep);
+      globalThis.PrepPanel?.openPrepPanel?.(prepBtn.dataset.openPrep, { opener: prepBtn });
       return;
     }
     const button = event.target.closest('[data-calc]');
@@ -3520,8 +3522,11 @@ function renderArbShell() {
     if (!row || !S.arb.execution) return;
     const panel = $('#manual-calc');
     panel.hidden = false;
-    panel.innerHTML = `<button class="btn">Zavrieť prepočet</button> ${esc(row.legs[0].event_name || row.market || '')}`;
-    panel.querySelector('button').onclick = () => { panel.hidden = true; panel.refresh = null; panel.replaceChildren(); };
+    panel._openerEl = button;
+    panel._openerKey = row.key;
+    panel.innerHTML = `<button type="button" class="btn" data-manual-calc-close>Zavrieť prepočet</button> ${esc(row.legs[0].event_name || row.market || '')}`;
+    const closeBtn = panel.querySelector('button');
+    closeBtn.onclick = () => closeManualCalc();
     const ordered = o => Assisted.ordered(o.legs.map(l => ({...l, ...allocLegFor(oppAllocation(o), l)})));
     const legs = ordered(row), policy = JSON.stringify(S.arb.execution);
     const calc = SurebetExecution.mount(panel, legs, S.arb.execution);
@@ -3547,7 +3552,9 @@ function renderArbShell() {
         current.identity_valid_until > n && current.settlement === 'verified' && current.allocation?.guarantee_safe &&
         !prCalc.blocks.length && !legs.some(l => l.bookmaker === 'Stake') && Assisted.hours(a.execution,n));
     };
-    panel.refresh(S.arb,now()); panel.scrollIntoView({block:'center'});
+    panel.refresh(S.arb,now());
+    panel.scrollIntoView?.({block:'center'});
+    focusSafe(closeBtn);
   });
   $("#profile-tools").addEventListener("click", async e => {
     const button = e.target.closest("button[data-tool]");
@@ -3582,7 +3589,7 @@ function renderArbShell() {
   });
   $("#afsort").addEventListener("change", (e) => { S.af.sort = e.target.value; applyActive(); });
   $("#afrealizable")?.addEventListener("change", (e) => { S.af.onlyRealizable = Boolean(e.target.checked); applyActive(); });
-  $("#open-support-matrix")?.addEventListener("click", () => globalThis.PrepPanel?.openSupportModal?.("matrix"));
+  $("#open-support-matrix")?.addEventListener("click", (e) => globalThis.PrepPanel?.openSupportModal?.("matrix", { opener: e.currentTarget }));
   $("#arb-optin-empty-slip")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowEmptySlipPref?.(Boolean(e.target.checked)));
   $("#arb-optin-stake-input")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowStakeInputPrefillPref?.(Boolean(e.target.checked)));
   globalThis.PrepPanel?.paintHelperBadge?.();
@@ -4120,6 +4127,7 @@ function renderArbList() {
     parts.push(`<h4 class="arb-group-h">Zachytené kandidáty (${detected.length + pend.length})</h4>`, cards(detected), pend.map(p => pendingCard(p, n)).join(""));
   }
   el.innerHTML = parts.join("");
+  applyKbdSelectedCard({ scroll: false });
   restoreArbFocus(el, focusSpec);
   loadVotes(el);
 }
@@ -5297,6 +5305,391 @@ function tick() {
   if (r) r.textContent = `${rateWin.length}/min`;
 }
 
+// ------------------------------------------------------------------ klávesové skratky, fokus & prístupnosť
+
+function prefersReducedMotion() {
+  try { return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches); }
+  catch { return false; }
+}
+
+function focusSafe(el) {
+  if (!el || typeof el.focus !== "function") return;
+  try { el.focus({ preventScroll: true }); }
+  catch { try { el.focus(); } catch { /* Node VM safe */ } }
+}
+
+function getFocusableIn(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+  return Array.from(container.querySelectorAll("a[href], button, input, select, textarea, summary, [tabindex]")).filter((el) => {
+    if (!el || el.disabled || el.hidden) return false;
+    if (el.getAttribute?.("tabindex") === "-1") return false;
+    if (el.getAttribute?.("aria-hidden") === "true") return false;
+    if (el.closest?.("[hidden], .hidden")) return false;
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+    return true;
+  });
+}
+
+function trapDialogTab(e, dialogEl) {
+  if (!e || e.key !== "Tab" || !dialogEl) return;
+  const focusables = getFocusableIn(dialogEl);
+  if (!focusables.length) {
+    e.preventDefault?.();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = typeof document !== "undefined" ? (document.activeElement || null) : null;
+  const inDlg = Boolean(active && (typeof dialogEl.contains === "function" ? dialogEl.contains(active) : focusables.includes(active)));
+  if (e.shiftKey) {
+    if (!inDlg || active === first) {
+      e.preventDefault?.();
+      focusSafe(last);
+    }
+  } else if (!inDlg || active === last) {
+    e.preventDefault?.();
+    focusSafe(first);
+  }
+}
+
+function isEditableTarget(el) {
+  if (!el) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable === true) return true;
+  const ce = el.getAttribute?.("contenteditable");
+  if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false") return true;
+  const anc = el.closest?.("input, textarea, select, [contenteditable]");
+  if (anc) {
+    const aTag = String(anc.tagName || "").toUpperCase();
+    if (aTag === "INPUT" || aTag === "TEXTAREA" || aTag === "SELECT") return true;
+    const ace = anc.getAttribute?.("contenteditable");
+    if (ace !== null && ace !== undefined && String(ace).toLowerCase() !== "false") return true;
+  }
+  return false;
+}
+
+function arbCardKey(card) {
+  if (!card) return "";
+  return card.dataset?.oppKey || card.getAttribute?.("data-opp-key")
+    || card.dataset?.pendingKey || card.getAttribute?.("data-pending-key") || "";
+}
+
+function applyKbdSelectedCard(opts = {}) {
+  try {
+    const cards = $$("#arblist .opp");
+    let matched = null;
+    for (const c of cards) {
+      const hit = Boolean(S.kbdSelectedKey && arbCardKey(c) === S.kbdSelectedKey);
+      c.classList?.toggle?.("is-kbd-selected", hit);
+      if (hit) {
+        c.setAttribute?.("data-kbd-selected", "1");
+        matched = c;
+      } else {
+        c.removeAttribute?.("data-kbd-selected");
+      }
+    }
+    if (matched && opts.scroll) {
+      try {
+        matched.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      } catch {
+        matched.scrollIntoView?.();
+      }
+    }
+    return matched;
+  } catch {
+    return null;
+  }
+}
+
+function isManualCalcOpen() {
+  const panel = $("#manual-calc");
+  return Boolean(panel && !panel.hidden);
+}
+
+function closeManualCalc() {
+  const panel = $("#manual-calc");
+  if (!panel || panel.hidden) return false;
+  const openerEl = panel._openerEl || null;
+  const openerKey = panel._openerKey || null;
+  panel._openerEl = null;
+  panel._openerKey = null;
+  panel.hidden = true;
+  panel.refresh = null;
+  panel.replaceChildren?.();
+  if (openerEl && openerEl.isConnected !== false && typeof openerEl.focus === "function") {
+    focusSafe(openerEl);
+  } else if (openerKey) {
+    const card = $$("#arblist .opp").find((c) => arbCardKey(c) === openerKey);
+    focusSafe(card?.querySelector?.("[data-calc]"));
+  }
+  return true;
+}
+
+let shortcutsModalOpen = false;
+let shortcutsOpenerEl = null;
+
+function ensureShortcutsModalEl() {
+  let el = $("#shortcuts-modal");
+  if (!el && typeof document !== "undefined" && document.body?.appendChild) {
+    el = document.createElement("div");
+    el.id = "shortcuts-modal";
+    el.setAttribute?.("role", "dialog");
+    el.setAttribute?.("aria-modal", "true");
+    el.setAttribute?.("aria-labelledby", "shortcuts-modal-title");
+    el.className = "pp-overlay shortcuts-overlay hidden";
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function openShortcutsModal(opener) {
+  const el = ensureShortcutsModalEl();
+  if (!el) return;
+  shortcutsOpenerEl = opener || (typeof document !== "undefined" ? document.activeElement : null) || $("#shortcuts-help-btn") || null;
+  shortcutsModalOpen = true;
+  el.className = "pp-overlay shortcuts-overlay";
+  el.setAttribute?.("role", "dialog");
+  el.setAttribute?.("aria-modal", "true");
+  el.setAttribute?.("aria-labelledby", "shortcuts-modal-title");
+  el.innerHTML = `<div class="pp-backdrop" data-shortcuts-close></div>
+    <div class="shortcuts-dialog">
+      <div class="pp-head">
+        <div class="pp-head-main">
+          <h2 id="shortcuts-modal-title">Klávesové skratky</h2>
+          <div class="s muted">Rýchle ovládanie pracovnej stanice · neaktívne vo vstupných poliach</div>
+        </div>
+        <button type="button" class="btn" id="shortcuts-close-btn" data-shortcuts-close aria-label="Zavrieť prehľad skratiek">Zavrieť</button>
+      </div>
+      <div class="pp-body">
+        <div class="an-scroll">
+          <table class="tbl shortcuts-tbl">
+            <thead><tr><th>Kláves</th><th>Akcia</th></tr></thead>
+            <tbody>
+              <tr><td><kbd>?</kbd></td><td>Otvoriť alebo zavrieť prehľad klávesových skratiek</td></tr>
+              <tr><td><kbd>1</kbd> – <kbd>5</kbd></td><td>Prepnúť sekciu (<kbd>1</kbd> Arbitráž, <kbd>2</kbd> BetTracker, <kbd>3</kbd> Analytika, <kbd>4</kbd> Zdroje, <kbd>5</kbd> Správa)</td></tr>
+              <tr><td><kbd>/</kbd></td><td>Fokus na aktívny filter alebo vyhľadávanie</td></tr>
+              <tr><td><kbd>f</kbd></td><td>Prepnúť filter „Iba realizovateľné“ na Arbitráži</td></tr>
+              <tr><td><kbd>j</kbd> / <kbd>k</kbd></td><td>Posunúť výber karty príležitosti nadol / nahor</td></tr>
+              <tr><td><kbd>p</kbd></td><td>Otvoriť panel prípravy arbitráže pre vybranú (alebo prvú) kartu</td></tr>
+              <tr><td><kbd>r</kbd></td><td>Spustiť revalidáciu („Overiť kurzy“) pre vybranú kartu</td></tr>
+              <tr><td><kbd>t</kbd></td><td>Prepnúť tmavý / svetlý režim</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Zavrieť vrchný dialóg alebo panel a vrátiť fokus</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Všetky jednoklávesové skratky sú automaticky blokované pri písaní do textových polí a pri podržaní Ctrl / Cmd / Alt. Kláves <kbd>Esc</kbd> funguje vždy.</p>
+      </div>
+    </div>`;
+  el.querySelectorAll?.("[data-shortcuts-close]")?.forEach?.((btn) => {
+    btn.addEventListener?.("click", () => closeShortcutsModal());
+  });
+  $("#shortcuts-help-btn")?.setAttribute?.("aria-expanded", "true");
+  focusSafe(el.querySelector?.("#shortcuts-close-btn") || getFocusableIn(el)[0]);
+}
+
+function closeShortcutsModal() {
+  if (!shortcutsModalOpen) return false;
+  shortcutsModalOpen = false;
+  const openerEl = shortcutsOpenerEl;
+  shortcutsOpenerEl = null;
+  const el = $("#shortcuts-modal");
+  if (el) {
+    el.className = "pp-overlay shortcuts-overlay hidden";
+    el.innerHTML = "";
+  }
+  $("#shortcuts-help-btn")?.setAttribute?.("aria-expanded", "false");
+  if (openerEl && openerEl.isConnected !== false && typeof openerEl.focus === "function") {
+    focusSafe(openerEl);
+  } else {
+    focusSafe($("#shortcuts-help-btn"));
+  }
+  return true;
+}
+
+function toggleShortcutsModal(opener) {
+  if (shortcutsModalOpen) closeShortcutsModal();
+  else openShortcutsModal(opener);
+}
+
+function focusActiveFilterInput() {
+  if (S.route.view === "arb" || $("#afmin")) {
+    const afmin = $("#afmin");
+    if (afmin && !afmin.disabled && !afmin.hidden) {
+      focusSafe(afmin);
+      afmin.select?.();
+      return true;
+    }
+  }
+  const appEl = $("#app");
+  if (!appEl || typeof appEl.querySelectorAll !== "function") return false;
+  const candidates = Array.from(appEl.querySelectorAll('input[type="search"], .search input, input[type="text"], input[type="number"], select'));
+  const target = candidates.find((el) => {
+    if (!el || el.disabled || el.hidden) return false;
+    if (el.closest?.("[hidden], .hidden")) return false;
+    const det = el.closest?.("details");
+    if (det && !det.open) return false;
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+    return true;
+  });
+  if (target) {
+    focusSafe(target);
+    target.select?.();
+    return true;
+  }
+  return false;
+}
+
+const WORKSPACE_SHORTCUTS = {
+  "1": "#/arb",
+  "2": "#/bettracker",
+  "3": "#/analytics",
+  "4": "#/books",
+  "5": "#/ops",
+};
+
+function handleInspectorKeydown(e) {
+  if (!e) return;
+  const key = e.key;
+
+  // Focus trap v modáli klávesových skratiek
+  if (key === "Tab" && shortcutsModalOpen) {
+    const ov = $("#shortcuts-modal");
+    const dlg = ov?.querySelector?.(".shortcuts-dialog");
+    const trapRoot = (dlg && getFocusableIn(dlg).length) ? dlg : ov;
+    if (trapRoot) trapDialogTab(e, trapRoot);
+    return;
+  }
+
+  // Escape funguje vždy (aj zo vstupného poľa vnútri modálu/panela) podľa priority vrchného okna
+  if (key === "Escape") {
+    if (e.defaultPrevented || e._surebetHandled) return;
+    if (shortcutsModalOpen) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      closeShortcutsModal();
+      return;
+    }
+    if (globalThis.PrepPanel?._state?.modal?.open) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      globalThis.PrepPanel.closeSupportModal?.();
+      return;
+    }
+    if (globalThis.PrepPanel?._state?.prep?.open) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      globalThis.PrepPanel.closePrepPanel?.();
+      return;
+    }
+    if (isManualCalcOpen()) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      closeManualCalc();
+      return;
+    }
+    return;
+  }
+
+  // Prísna ochrana vstupných polí a systémových modifikátorov
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+  const activeEl = typeof document !== "undefined" ? (document.activeElement || null) : null;
+  if (isEditableTarget(e.target) || isEditableTarget(activeEl)) return;
+
+  // ? prepína prehľad klávesových skratiek (Shift+? je na klávesnici bežné)
+  if (key === "?") {
+    e.preventDefault?.();
+    toggleShortcutsModal(activeEl || $("#shortcuts-help-btn"));
+    return;
+  }
+
+  // Ak je otvorený ľubovoľný modál/panel, neprepúšťaj pracoviskové skratky pod neho
+  if (shortcutsModalOpen || globalThis.PrepPanel?._state?.modal?.open || globalThis.PrepPanel?._state?.prep?.open) {
+    return;
+  }
+
+  if (e.shiftKey) return;
+
+  if (Object.prototype.hasOwnProperty.call(WORKSPACE_SHORTCUTS, key)) {
+    e.preventDefault?.();
+    if (typeof location !== "undefined") location.hash = WORKSPACE_SHORTCUTS[key];
+    return;
+  }
+
+  if (key === "/") {
+    if (focusActiveFilterInput()) e.preventDefault?.();
+    return;
+  }
+
+  if (key === "t") {
+    e.preventDefault?.();
+    toggleTheme();
+    return;
+  }
+
+  if (key === "f") {
+    const chk = $("#afrealizable");
+    if (chk && !chk.disabled) {
+      e.preventDefault?.();
+      chk.checked = !chk.checked;
+      S.af.onlyRealizable = Boolean(chk.checked);
+      renderArbList();
+    }
+    return;
+  }
+
+  if (key === "j" || key === "k") {
+    const cards = $$("#arblist .opp");
+    if (!cards.length) return;
+    e.preventDefault?.();
+    const curIdx = S.kbdSelectedKey ? cards.findIndex((c) => arbCardKey(c) === S.kbdSelectedKey) : -1;
+    const nextIdx = key === "j"
+      ? (curIdx < 0 ? 0 : Math.min(curIdx + 1, cards.length - 1))
+      : (curIdx < 0 ? cards.length - 1 : Math.max(curIdx - 1, 0));
+    S.kbdSelectedKey = arbCardKey(cards[nextIdx]);
+    applyKbdSelectedCard({ scroll: true });
+    return;
+  }
+
+  if (key === "p") {
+    const cards = $$("#arblist .opp");
+    if (!cards.length) return;
+    const selected = S.kbdSelectedKey ? cards.find((c) => arbCardKey(c) === S.kbdSelectedKey) : null;
+    const targetCard = selected || cards.find((c) => c.querySelector?.("[data-open-prep]")) || cards[0];
+    const prepBtn = targetCard?.querySelector?.("[data-open-prep]") || null;
+    if (prepBtn) {
+      e.preventDefault?.();
+      const oppKey = prepBtn.dataset?.openPrep || prepBtn.getAttribute?.("data-open-prep");
+      globalThis.PrepPanel?.openPrepPanel?.(oppKey, { opener: prepBtn });
+    }
+    return;
+  }
+
+  if (key === "r") {
+    if (!S.kbdSelectedKey) return;
+    const selected = $$("#arblist .opp").find((c) => arbCardKey(c) === S.kbdSelectedKey);
+    const revalBtn = selected?.querySelector?.("[data-reval-opp]") || null;
+    if (revalBtn && !revalBtn.disabled) {
+      e.preventDefault?.();
+      if (typeof revalBtn.click === "function") revalBtn.click();
+      else revalBtn.dispatch?.("click");
+    }
+  }
+}
+
+function initKeyboardShortcuts() {
+  if (typeof document === "undefined") return;
+  const helpBtn = $("#shortcuts-help-btn");
+  if (helpBtn && !helpBtn._kbdBound && typeof helpBtn.addEventListener === "function") {
+    helpBtn._kbdBound = true;
+    helpBtn.addEventListener("click", () => toggleShortcutsModal(helpBtn));
+  }
+  if (!document._inspectorKbdBound && typeof document.addEventListener === "function") {
+    document._inspectorKbdBound = true;
+    document.addEventListener("keydown", handleInspectorKeydown);
+  }
+}
+
 window.addEventListener("hashchange", onRoute);
 setInterval(tick, 1000);
 setInterval(loadBooks, 3000);
@@ -5310,6 +5703,15 @@ setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds();
 setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
 setInterval(() => { if (S.route.view === "quality" && !document.hidden) loadQuality(); }, 60000);
 globalThis.__InspectorUI = { now, getArb: () => S.arb, oppAllocation, allocLegFor, actionLive, imEpisodeOf, pairLegs, eventSites };
+globalThis.__InspectorShortcuts = {
+  open: openShortcutsModal,
+  close: closeShortcutsModal,
+  toggle: toggleShortcutsModal,
+  isOpen: () => shortcutsModalOpen,
+  handleKeydown: handleInspectorKeydown,
+  closeManualCalc,
+};
 initTheme();
+initKeyboardShortcuts();
 globalThis.PrepPanel?.init?.();
 loadBooks();

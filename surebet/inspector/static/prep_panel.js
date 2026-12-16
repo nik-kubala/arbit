@@ -466,6 +466,8 @@
       tab: "matrix",
       bookFilter: "",
       familyFilter: "",
+      openerEl: null,
+      openerId: null,
     },
     allowEmptySlipPref: false,
     allowStakeInputPref: false,
@@ -490,8 +492,51 @@
       lastLifecycleSig: "",
       lastCalcSig: "",
       lastHeaderSig: "",
+      openerEl: null,
+      openerOppKey: null,
     },
   };
+
+  function focusSafe(el) {
+    if (!el || typeof el.focus !== "function") return;
+    try { el.focus({ preventScroll: true }); }
+    catch { try { el.focus(); } catch { /* Node VM safe */ } }
+  }
+
+  function getFocusableElements(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    const raw = Array.from(container.querySelectorAll("a[href], button, input, select, textarea, summary, [tabindex]"));
+    return raw.filter((el) => {
+      if (!el || el.disabled || el.hidden) return false;
+      if (el.getAttribute?.("tabindex") === "-1") return false;
+      if (el.getAttribute?.("aria-hidden") === "true") return false;
+      if (el.closest?.("[hidden], .hidden")) return false;
+      if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+      return true;
+    });
+  }
+
+  function trapFocusTab(e, container) {
+    if (!e || e.key !== "Tab" || !container) return;
+    const focusables = getFocusableElements(container);
+    if (!focusables.length) {
+      e.preventDefault?.();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = typeof document !== "undefined" ? (document.activeElement || null) : null;
+    const inContainer = Boolean(active && (typeof container.contains === "function" ? container.contains(active) : focusables.includes(active)));
+    if (e.shiftKey) {
+      if (!inContainer || active === first) {
+        e.preventDefault?.();
+        focusSafe(last);
+      }
+    } else if (!inContainer || active === last) {
+      e.preventDefault?.();
+      focusSafe(first);
+    }
+  }
 
   function loadEmptySlipPref() {
     try {
@@ -1262,7 +1307,7 @@
     return el;
   }
 
-  async function openPrepPanel(oppKeyOrObj) {
+  async function openPrepPanel(oppKeyOrObj, opts = {}) {
     const a = currentArbState();
     const o = typeof oppKeyOrObj === "string"
       ? (a?.opportunities || []).find((x) => x.key === oppKeyOrObj)
@@ -1280,6 +1325,7 @@
     initPrepStakes(legs, a);
 
     const p = state.prep;
+    const opener = opts?.opener || (typeof document !== "undefined" ? document.activeElement : null) || null;
     p.open = true;
     p.oppKey = o.key;
     p.groupKey = o.group_key || o.key;
@@ -1299,8 +1345,13 @@
     p.lastLifecycleSig = "";
     p.lastCalcSig = "";
     p.lastHeaderSig = "";
+    p.openerEl = opener;
+    p.openerOppKey = o.key || null;
 
     renderPrepPanelFull();
+    const drawer = document.querySelector?.("#prep-panel-overlay .pp-drawer");
+    const initialFocus = document.querySelector?.("#pp-close-btn") || getFocusableElements(drawer)[0] || null;
+    focusSafe(initialFocus);
 
     // Zaznamenaj reálny štart prípravy na serveri (nikdy cez /attempt).
     const sport = o.event?.sport || "";
@@ -1346,11 +1397,23 @@
       failure_reason: "panel_closed",
     } : null;
 
+    const openerEl = p.openerEl;
+    const openerOppKey = p.openerOppKey;
+    p.openerEl = null;
+    p.openerOppKey = null;
     p.open = false;
     const root = document.querySelector("#prep-panel-overlay");
     if (root) {
       root.className = "pp-overlay hidden";
       root.innerHTML = "";
+    }
+    if (openerEl && openerEl.isConnected !== false && typeof openerEl.focus === "function") {
+      focusSafe(openerEl);
+    } else if (openerOppKey && typeof document !== "undefined") {
+      const cards = Array.from(document.querySelectorAll?.("#arblist .opp") || []);
+      const card = cards.find((c) => (c.dataset?.oppKey || c.getAttribute?.("data-opp-key")) === openerOppKey);
+      const fallbackBtn = card?.querySelector?.("[data-open-prep]") || null;
+      focusSafe(fallbackBtn);
     }
     if (abortInfo) {
       apiPostJson("/api/arb/prep/finish", abortInfo).catch(() => {});
@@ -2180,7 +2243,7 @@
       el.addEventListener("click", () => closePrepPanel());
     });
     const openMxBtn = overlay.querySelector("#pp-open-matrix");
-    if (openMxBtn) openMxBtn.addEventListener("click", () => openSupportModal("matrix"));
+    if (openMxBtn) openMxBtn.addEventListener("click", () => openSupportModal("matrix", { opener: openMxBtn }));
     const hudPairBtn = overlay.querySelector("#pp-hud-pair");
     if (hudPairBtn) hudPairBtn.addEventListener("click", () => runPrepHelperAction("hud-pair", null));
 
@@ -2265,21 +2328,36 @@
   }
 
   // ------------------------------------------------------------------ Funkcia 5: Modal matice podpory & telemetrie
-  function openSupportModal(tab = "matrix") {
+  function openSupportModal(tab = "matrix", opts = {}) {
+    const opener = opts?.opener || (typeof document !== "undefined" ? document.activeElement : null) || null;
+    state.modal.openerEl = opener;
+    state.modal.openerId = opener?.id || null;
     state.modal.open = true;
     state.modal.tab = tab;
     renderSupportModalShell();
+    const smDialog = document.querySelector?.("#support-matrix-overlay .sm-modal");
+    const initialFocus = document.querySelector?.("#sm-close-btn") || getFocusableElements(smDialog)[0] || null;
+    focusSafe(initialFocus);
     if (helperAutoPollAllowed()) pollHelperStatus({ force: true });
     loadSupportMatrix(true);
     loadTelemetry(true);
   }
 
   function closeSupportModal() {
+    const openerEl = state.modal.openerEl;
+    const openerId = state.modal.openerId;
+    state.modal.openerEl = null;
+    state.modal.openerId = null;
     state.modal.open = false;
     const el = document.querySelector("#support-matrix-overlay");
     if (el) {
       el.className = "pp-overlay hidden";
       el.innerHTML = "";
+    }
+    if (openerEl && openerEl.isConnected !== false && typeof openerEl.focus === "function") {
+      focusSafe(openerEl);
+    } else if (openerId && typeof document !== "undefined") {
+      focusSafe(document.querySelector?.(`#${openerId}`));
     }
   }
 
@@ -2567,14 +2645,42 @@
     const badge = document.querySelector("#helper-health-badge");
     if (badge && !badge._prepBound) {
       badge._prepBound = true;
-      badge.addEventListener("click", () => openSupportModal("matrix"));
+      badge.addEventListener("click", () => openSupportModal("matrix", { opener: badge }));
     }
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        if (state.modal.open) closeSupportModal();
-        else if (state.prep.open) closePrepPanel();
-      }
-    });
+    if (!document._prepKeydownBound) {
+      document._prepKeydownBound = true;
+      document.addEventListener("keydown", (e) => {
+        if (!e) return;
+        const shortcutsOpen = Boolean(globalThis.__InspectorShortcuts?.isOpen?.());
+        if (e.key === "Tab") {
+          if (shortcutsOpen) return;
+          if (state.modal.open) {
+            const ov = document.querySelector?.("#support-matrix-overlay");
+            const dlg = ov?.querySelector?.(".sm-modal");
+            const trapRoot = (dlg && getFocusableElements(dlg).length) ? dlg : ov;
+            if (trapRoot) trapFocusTab(e, trapRoot);
+          } else if (state.prep.open) {
+            const ov = document.querySelector?.("#prep-panel-overlay");
+            const dlg = ov?.querySelector?.(".pp-drawer");
+            const trapRoot = (dlg && getFocusableElements(dlg).length) ? dlg : ov;
+            if (trapRoot) trapFocusTab(e, trapRoot);
+          }
+          return;
+        }
+        if (e.key === "Escape") {
+          if (e.defaultPrevented || e._surebetHandled || shortcutsOpen) return;
+          if (state.modal.open) {
+            e._surebetHandled = true;
+            e.preventDefault?.();
+            closeSupportModal();
+          } else if (state.prep.open) {
+            e._surebetHandled = true;
+            e.preventDefault?.();
+            closePrepPanel();
+          }
+        }
+      });
+    }
     paintHelperBadge();
     loadSupportMatrix();
     if (helperAutoPollAllowed()) {

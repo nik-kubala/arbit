@@ -122,12 +122,46 @@ class El {
       this.dataset[camel] = String(v);
     }
   }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k === "id") this.id = "";
+    if (k === "class") this.className = "";
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase());
+      delete this.dataset[camel];
+    }
+  }
   getAttribute(k) {
     if (k in this.attrs) return this.attrs[k];
     if (k === "id" && this.id) return this.id;
     return null;
   }
   hasAttribute(k) { return k in this.attrs; }
+  _findDoc() {
+    let cur = this;
+    while (cur) {
+      if (cur._doc) return cur._doc;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  focus() {
+    const d = this._findDoc();
+    if (d) d.activeElement = this;
+  }
+  select() {}
+  click() {
+    if (typeof this.onclick === "function") this.onclick({ type: "click", target: this, currentTarget: this, preventDefault() {} });
+    this.dispatch("click");
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
   closest(sel) {
     let el = this;
     while (el) {
@@ -347,6 +381,8 @@ async function bootFull(fetchHandler, opts = {}) {
   const body = new El("body");
   const header = new El("header");
   const badge = new El("button"); badge.id = "helper-health-badge"; header.appendChild(badge);
+  const themeBtn = new El("button"); themeBtn.id = "theme-toggle"; header.appendChild(themeBtn);
+  const helpBtn = new El("button"); helpBtn.id = "shortcuts-help-btn"; header.appendChild(helpBtn);
   const conn = new El("span"); conn.id = "conn"; conn.appendChild(new El("span")); header.appendChild(conn);
   const tabs = new El("nav"); tabs.id = "tabs"; header.appendChild(tabs);
   const clock = new El("span"); clock.id = "clock"; header.appendChild(clock);
@@ -368,6 +404,7 @@ async function bootFull(fetchHandler, opts = {}) {
     addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn); },
     _listeners: docListeners,
   };
+  body._doc = documentMock;
 
   const storage = new Map();
   const consoleErrors = [];
@@ -1285,5 +1322,196 @@ test("AG-TELEGRAM: strict lazy-load zero-404 guard, 17-field save, and passive #
   const opsHtml = body.querySelector("#opsbody").innerHTML;
   assert.ok(opsHtml.includes("Tiché hodiny") && opsHtml.includes("Blokovaný pár") && opsHtml.includes("Krátke okno (TTL)"));
   assert.equal(tgRequests.length, reqBeforeOps, "Passive #/ops Telegram card must emit ZERO extra HTTP calls");
+  assert.equal(consoleErrors.length, 0);
+});
+
+test("Commit 4 (mobile-a11y): input-safe keyboard shortcuts, shortcuts modal, focus traps & layered Escape restoration", async () => {
+  const { ctx, body, documentMock, consoleErrors } = await bootFull(async (url) => {
+    const u = String(url);
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/api/prefill/telemetry")) return { ok: true, status: 200, json: async () => ({ ok: true, entries: [], summary: {} }) };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: "http://127.0.0.1:54321/#/arb" });
+
+  await new Promise((r) => setTimeout(r, 25));
+
+  const fireKey = (key, extra = {}) => {
+    const ev = {
+      type: "keydown",
+      key,
+      target: extra.target || documentMock.activeElement || body,
+      shiftKey: Boolean(extra.shiftKey),
+      ctrlKey: Boolean(extra.ctrlKey),
+      metaKey: Boolean(extra.metaKey),
+      altKey: Boolean(extra.altKey),
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    for (const fn of (documentMock._listeners.keydown || [])) fn(ev);
+    return ev;
+  };
+
+  // Boot #/arb with two opportunities
+  const opp1 = makeOpp({ key: "kbd-opp-1" });
+  const opp2 = makeOpp({ key: "kbd-opp-2", profit: 3.4 });
+  ctx.renderArbShell();
+  vm.runInContext('S.route.view = "arb"; S.off = (1800000100) - Date.now()/1000;', ctx);
+  vm.runInContext("S.arb = globalThis.__arb;", Object.assign(ctx, {
+    __arb: {
+      now: NOW0 + 100, running: true, runs: 1, params: { stake: 25 }, config: { stake: 25 },
+      execution: { stake: 25, leg_limit: 15, daily_cap: 0, start: "00:00", end: "23:59" },
+      opportunities: [opp1, opp2],
+    },
+  }));
+  ctx.renderArbList();
+
+  // 1) ? opens #shortcuts-modal with dialog semantics, focuses #shortcuts-close-btn, traps Tab, Esc restores focus
+  const helpBtn = body.querySelector("#shortcuts-help-btn");
+  helpBtn.focus();
+  fireKey("?");
+  const scModal = body.querySelector("#shortcuts-modal");
+  assert.ok(scModal && !scModal.classList.contains("hidden"), "#shortcuts-modal opens on ?");
+  assert.equal(scModal.getAttribute("role"), "dialog");
+  assert.equal(scModal.getAttribute("aria-modal"), "true");
+  assert.equal(documentMock.activeElement?.id, "shortcuts-close-btn", "focus moves to close button on open");
+  // Tab/Shift+Tab stays trapped inside #shortcuts-modal
+  const tabEv = fireKey("Tab");
+  assert.equal(tabEv.defaultPrevented, true, "Tab trapped when wrapping inside #shortcuts-modal");
+  assert.equal(documentMock.activeElement?.id, "shortcuts-close-btn");
+  fireKey("Escape");
+  assert.ok(scModal.classList.contains("hidden"), "Esc closes #shortcuts-modal");
+  assert.equal(documentMock.activeElement, helpBtn, "Esc restores focus to opener #shortcuts-help-btn");
+
+  // 2) Input-safety: shortcuts strictly ignored when focus/target is inside input/textarea/select/contenteditable or Ctrl/Meta/Alt
+  const afmin = body.querySelector("#afmin");
+  afmin.focus();
+  const themeBefore = documentMock.documentElement.getAttribute("data-theme");
+  fireKey("t", { target: afmin });
+  fireKey("f", { target: afmin });
+  fireKey("?", { target: afmin });
+  fireKey("2", { target: afmin });
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), themeBefore, "t ignored in <input>");
+  assert.equal(body.querySelector("#afrealizable").checked, false, "f ignored in <input>");
+  assert.equal(ctx.__InspectorShortcuts.isOpen(), false, "? ignored in <input>");
+  assert.equal(ctx.location.hash, "#/arb", "1-5 ignored in <input>");
+
+  const editableDiv = new El("div");
+  editableDiv.setAttribute("contenteditable", "true");
+  body.appendChild(editableDiv);
+  editableDiv.focus();
+  fireKey("t", { target: editableDiv });
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), themeBefore, "t ignored in [contenteditable]");
+
+  documentMock.activeElement = null;
+  fireKey("t", { ctrlKey: true });
+  fireKey("t", { metaKey: true });
+  fireKey("t", { altKey: true });
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), themeBefore, "Ctrl/Meta/Alt+t ignored");
+
+  // 3) Theme toggle (t), filter focus (/), realizable toggle (f), workspace 1-5
+  fireKey("t");
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), "light", "t toggles light theme");
+  fireKey("t");
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), "dark", "t toggles back to dark theme");
+
+  fireKey("/");
+  assert.equal(documentMock.activeElement, afmin, "/ focuses #afmin on #/arb");
+  documentMock.activeElement = null;
+
+  fireKey("f");
+  assert.equal(body.querySelector("#afrealizable").checked, true, "f toggles #afrealizable on");
+  fireKey("f");
+  assert.equal(body.querySelector("#afrealizable").checked, false, "f toggles #afrealizable off");
+
+  for (const [k, h] of [["2", "#/bettracker"], ["3", "#/analytics"], ["4", "#/books"], ["5", "#/ops"], ["1", "#/arb"]]) {
+    fireKey(k);
+    assert.equal(ctx.location.hash, h, `key ${k} switches workspace to ${h}`);
+  }
+
+  // 4) j/k card selection, r revalidation, p opens Prep Panel & layered Escape priority (#shortcuts-modal -> .sm-modal -> #prep-panel-overlay -> #manual-calc)
+  const arblist = body.querySelector("#arblist");
+  arblist.replaceChildren();
+  let revalClicks = 0;
+  const makeStructuredCard = (key) => {
+    const card = new El("div");
+    card.className = "opp";
+    card.setAttribute("data-opp-key", key);
+    const prepBtn = new El("button");
+    prepBtn.setAttribute("data-open-prep", key);
+    const revalBtn = new El("button");
+    revalBtn.setAttribute("data-reval-opp", key);
+    revalBtn.addEventListener("click", () => { revalClicks += 1; });
+    card.append(prepBtn, revalBtn);
+    arblist.appendChild(card);
+    return { card, prepBtn, revalBtn };
+  };
+  const c1 = makeStructuredCard("kbd-opp-1");
+  const c2 = makeStructuredCard("kbd-opp-2");
+
+  fireKey("j");
+  assert.ok(c1.card.classList.contains("is-kbd-selected"), "j selects first card");
+  fireKey("j");
+  assert.ok(c2.card.classList.contains("is-kbd-selected") && !c1.card.classList.contains("is-kbd-selected"), "j moves to second card");
+  fireKey("k");
+  assert.ok(c1.card.classList.contains("is-kbd-selected"), "k moves back to first card");
+  fireKey("r");
+  assert.equal(revalClicks, 1, "r triggers [data-reval-opp] on selected card");
+
+  // Open #manual-calc underneath, then Prep Panel via p, then Support Matrix, then #shortcuts-modal -> verify 4-layer Escape unwinding + focus restore
+  const manualCalc = body.querySelector("#manual-calc");
+  manualCalc.hidden = false;
+  manualCalc._openerEl = c1.revalBtn;
+  fireKey("p");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctx.PrepPanel._state.prep.open, true, "p opens Prep Panel for selected card");
+  assert.equal(documentMock.activeElement?.id, "pp-close-btn", "Prep Panel focuses #pp-close-btn on open");
+
+  // Open Support Matrix from inside Prep Panel
+  const ppOpenMx = body.querySelector("#pp-open-matrix");
+  ctx.PrepPanel.openSupportModal("matrix", { opener: ppOpenMx });
+  assert.equal(ctx.PrepPanel._state.modal.open, true);
+  assert.equal(documentMock.activeElement?.id, "sm-close-btn", "Support Matrix focuses #sm-close-btn on open");
+
+  // Open #shortcuts-modal on top of Support Matrix
+  ctx.__InspectorShortcuts.open(body.querySelector("#sm-close-btn"));
+  assert.equal(ctx.__InspectorShortcuts.isOpen(), true);
+
+  // Escape #1: closes ONLY #shortcuts-modal
+  fireKey("Escape");
+  assert.equal(ctx.__InspectorShortcuts.isOpen(), false);
+  assert.equal(ctx.PrepPanel._state.modal.open, true, "Support Matrix stays open after Esc #1");
+  assert.equal(ctx.PrepPanel._state.prep.open, true, "Prep Panel stays open after Esc #1");
+
+  // Escape #2: closes ONLY .sm-modal and restores focus to #pp-open-matrix
+  fireKey("Escape");
+  assert.equal(ctx.PrepPanel._state.modal.open, false);
+  assert.equal(ctx.PrepPanel._state.prep.open, true, "Prep Panel stays open after Esc #2");
+  assert.equal(documentMock.activeElement, ppOpenMx, "Closing Support Matrix restores focus to #pp-open-matrix");
+
+  // Escape #3 from INSIDE an <input> inside Prep Panel: STILL closes Prep Panel and restores focus to opener [data-open-prep]!
+  const ppInput = body.querySelector('#prep-panel-overlay input[data-pp-price="0"]');
+  ppInput.focus();
+  fireKey("Escape", { target: ppInput });
+  assert.equal(ctx.PrepPanel._state.prep.open, false, "Esc closes Prep Panel even from inside an <input>");
+  assert.equal(documentMock.activeElement, c1.prepBtn, "Closing Prep Panel restores focus to opener [data-open-prep]");
+
+  // Escape #4: closes #manual-calc and restores focus to its opener
+  assert.equal(manualCalc.hidden, false);
+  fireKey("Escape");
+  assert.equal(manualCalc.hidden, true, "Esc closes #manual-calc");
+  assert.equal(documentMock.activeElement, c1.revalBtn, "Closing #manual-calc restores opener focus");
+
+  // 5) Static HTML/CSP invariants for skip-links & BetTracker zero storage
+  const indexHtml = await readFile(join(STATIC, "index.html"), "utf8");
+  const btHtml = await readFile(join(STATIC, "bettracker.html"), "utf8");
+  const btJs = await readFile(join(STATIC, "bettracker.js"), "utf8");
+  assert.ok(indexHtml.includes('<a class="skip-link" href="#app">Preskočiť na obsah</a>'), "index.html has skip-link");
+  assert.ok(indexHtml.includes('id="shortcuts-help-btn"'), "index.html has #shortcuts-help-btn");
+  assert.ok(btHtml.includes('<a class="skip-link" href="#view">Preskočiť na obsah</a>'), "bettracker.html has skip-link");
+  assert.ok(!/\bstyle\s*=/i.test(btHtml) && !/<style\b/i.test(btHtml) && !/\bon[a-z]+\s*=/i.test(btHtml), "bettracker.html has zero inline styles or handlers");
+  assert.ok(!/localStorage|sessionStorage/.test(btJs), "bettracker.js has zero web storage references");
   assert.equal(consoleErrors.length, 0);
 });

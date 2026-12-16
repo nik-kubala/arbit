@@ -340,6 +340,51 @@ function expectedFor(action, data = {}, override = null) {
 
 /* ---------- potvrdenie (samostatné pre každý finančný krok) ---------- */
 let confirmResolve = null;
+let confirmOpenerEl = null;
+function btScrollBehavior() {
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function"
+        && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return "auto";
+  } catch { /* ignore */ }
+  return "smooth";
+}
+function btFocusableIn(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+  const raw = Array.from(container.querySelectorAll("a[href], button, input, select, textarea, summary, [tabindex]"));
+  return raw.filter((el) => {
+    if (!el || el.disabled || el.hidden) return false;
+    if (typeof el.getAttribute === "function") {
+      if (el.getAttribute("tabindex") === "-1") return false;
+      if (el.getAttribute("aria-hidden") === "true") return false;
+    }
+    if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+    return true;
+  });
+}
+function btTrapConfirmTab(e) {
+  const ov = $("#confirm-overlay");
+  if (!ov || ov.hidden || e.key !== "Tab") return;
+  const box = $(".confirm-box", ov) || ov;
+  const focusables = btFocusableIn(box);
+  if (!focusables.length) {
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = typeof document !== "undefined" ? (document.activeElement || null) : null;
+  const inBox = Boolean(active && (typeof box.contains === "function" ? box.contains(active) : focusables.includes(active)));
+  if (e.shiftKey) {
+    if (!inBox || active === first) {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof last.focus === "function") last.focus();
+    }
+  } else if (!inBox || active === last) {
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    if (typeof first.focus === "function") first.focus();
+  }
+}
 function refreshConfirmOk() {
   const ok = $("#confirm-ok"), chk = $("#confirm-check");
   if (!ok || !chk) return;
@@ -350,6 +395,7 @@ function askConfirm(title, bodyHtml, { extraValid = null } = {}) {
   if (confirmResolve) return Promise.resolve(false); // druhý klik počas otvoreného dialógu nikdy neprepíše prvý Promise
   return new Promise((resolve) => {
     confirmResolve = resolve;
+    confirmOpenerEl = typeof document !== "undefined" ? (document.activeElement || null) : null;
     S._confirmExtraValid = extraValid;
     $("#confirm-title").textContent = title;
     $("#confirm-body").innerHTML = bodyHtml;
@@ -361,11 +407,16 @@ function askConfirm(title, bodyHtml, { extraValid = null } = {}) {
     const first = body.querySelector("input, textarea"); (first || chk).focus();
   });
 }
-function closeConfirm(ok) {
+function closeConfirm(ok, { restoreFocus = true } = {}) {
   S._confirmExtraValid = null;
   $("#confirm-overlay").hidden = true;
+  const opener = confirmOpenerEl;
+  confirmOpenerEl = null;
   const r = confirmResolve; confirmResolve = null;
   if (r) r(ok);
+  if (restoreFocus && S.key && opener && opener.isConnected !== false && typeof opener.focus === "function") {
+    try { opener.focus(); } catch { /* ignore */ }
+  }
   // Wipe modal contents až po synchronnom čítaní volajúcim (applyExtra číta inputy po resolve).
   setTimeout(() => {
     const body = $("#confirm-body"), title = $("#confirm-title");
@@ -376,7 +427,16 @@ function closeConfirm(ok) {
 $("#confirm-check").addEventListener("change", refreshConfirmOk);
 $("#confirm-ok").addEventListener("click", () => closeConfirm(true));
 $("#confirm-cancel").addEventListener("click", () => closeConfirm(false));
-$("#confirm-overlay").addEventListener("keydown", (e) => { if (e.key === "Escape") closeConfirm(false); });
+$("#confirm-overlay").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e._btConfirmHandled = true;
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    closeConfirm(false);
+  } else if (e.key === "Tab") {
+    e._btConfirmHandled = true;
+    btTrapConfirmTab(e);
+  }
+});
 
 function kvHtml(rows) {
   return `<dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
@@ -515,7 +575,8 @@ function wipeFinancialState() {
   resetProState();
   const v = $("#view"); if (v) v.innerHTML = "";
   const b = $("#banner"); if (b) { b.hidden = true; b.textContent = ""; }
-  const ov = $("#confirm-overlay"); if (ov && !ov.hidden) closeConfirm(false);
+  confirmOpenerEl = null;
+  const ov = $("#confirm-overlay"); if (ov && !ov.hidden) closeConfirm(false, { restoreFocus: false });
   const cb = $("#confirm-body"); if (cb) cb.innerHTML = "";
   const ct = $("#confirm-title"); if (ct) ct.textContent = "";
   const lv = $("#live"); if (lv) lv.textContent = "";
@@ -3918,7 +3979,7 @@ function goView(v, params = {}) {
   if (mapped !== "operation" && !params.op) { S.op = null; S.opId = null; S.versions.op = null; S.versions.ticket = null; }
   if (params.op) { S.opId = params.op; }
   renderView(true).then(() => {
-    if (scrollTarget) { const el = $(scrollTarget); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }
+    if (scrollTarget) { const el = $(scrollTarget); if (el) el.scrollIntoView({ behavior: btScrollBehavior(), block: "start" }); }
   });
 }
 document.addEventListener("click", async (e) => {
@@ -3942,7 +4003,7 @@ document.addEventListener("click", async (e) => {
     e.preventDefault();
     if (S.view !== "tickets") { S.view = "tickets"; await renderView(); }
     await showTicketDetail(openTk.dataset.openTicket);
-    const slot = $("#ticket-detail-slot"); if (slot) slot.scrollIntoView({ behavior: "smooth", block: "start" });
+    const slot = $("#ticket-detail-slot"); if (slot) slot.scrollIntoView({ behavior: btScrollBehavior(), block: "start" });
     return;
   }
   const btn = e.target.closest("[data-action]");
@@ -3968,15 +4029,15 @@ document.addEventListener("click", async (e) => {
   } else if (act === "hud-open-external") {
     const p = S.pendingSelect; const leg = hudLeg(p);
     if (!leg || hudStale(p)) return banner("Vybraná noha nie je platný aktuálny podklad. Otvorený je len prehľad; nič sa nezapisuje.", "bad");
-    const slot = $("#external-slot"); if (slot) { slot.hidden = false; bindExternalForm({ leg }); slot.scrollIntoView({ behavior: "smooth" }); }
+    const slot = $("#external-slot"); if (slot) { slot.hidden = false; bindExternalForm({ leg }); slot.scrollIntoView({ behavior: btScrollBehavior() }); }
     const first = $("#ext-account"); if (first) first.focus();
   } else if (act === "open-external" || act === "open-external-tickets") {
-    const slot = $("#external-slot"); if (slot) { slot.hidden = false; bindExternalForm(); slot.scrollIntoView({ behavior: "smooth" }); }
+    const slot = $("#external-slot"); if (slot) { slot.hidden = false; bindExternalForm(); slot.scrollIntoView({ behavior: btScrollBehavior() }); }
   } else if (act === "open-external-op") {
     const slot = $("#external-form-slot");
-    if (slot) { bindExternalForm({ opId: btn.dataset.op || "" }); slot.scrollIntoView({ behavior: "smooth" }); }
+    if (slot) { bindExternalForm({ opId: btn.dataset.op || "" }); slot.scrollIntoView({ behavior: btScrollBehavior() }); }
   } else if (act === "resume-open") {
-    const slot = $("#resume-slot"); if (slot) { slot.hidden = false; slot.scrollIntoView({ behavior: "smooth" }); }
+    const slot = $("#resume-slot"); if (slot) { slot.hidden = false; slot.scrollIntoView({ behavior: btScrollBehavior() }); }
   } else if (act === "continuation") {
     const r = await sendCommand("continuation", { op: S.opId }, {
       title: "Prepočítať z prijatého tiketu (continuation)",
@@ -4067,7 +4128,7 @@ document.addEventListener("click", async (e) => {
   }
   else if (act === "scroll-readiness") {
     if (S.view !== "overview") { S.view = "overview"; await renderView(true); }
-    const rd = $("#readiness-center"); if (rd) rd.scrollIntoView({ behavior: "smooth", block: "start" });
+    const rd = $("#readiness-center"); if (rd) rd.scrollIntoView({ behavior: btScrollBehavior(), block: "start" });
   }
   else if (act === "stmt-filter") {
     S.pro.stmtFilter = btn.dataset.filter || "all";
@@ -4200,12 +4261,24 @@ document.addEventListener("click", async (e) => {
           accounts: acctId ? [acctId] : [], expectedOverride: expOverride });
         if (r) renderAuditPro({ op: $("#a-op")?.value || "", ticket: $("#a-ticket")?.value || "" });
       });
-      slot.scrollIntoView({ behavior: "smooth" });
+      slot.scrollIntoView({ behavior: btScrollBehavior() });
     }
   }
 });
 
 document.addEventListener("keydown", (e) => {
+  const ov = $("#confirm-overlay");
+  if (ov && !ov.hidden && !e._btConfirmHandled) {
+    if (e.key === "Escape") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      closeConfirm(false);
+      return;
+    }
+    if (e.key === "Tab") {
+      btTrapConfirmTab(e);
+      return;
+    }
+  }
   if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches("tr[data-open-op], tr[data-open-ticket]")) {
     e.preventDefault(); e.target.click();
   }
@@ -4250,7 +4323,7 @@ $("#backup-meta-badge").addEventListener("click", async () => {
   if (!S.key) return;
   if (S.view !== "overview") { S.view = "overview"; await renderView(true); }
   const rd = $("#readiness-center");
-  if (rd) rd.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (rd) rd.scrollIntoView({ behavior: btScrollBehavior(), block: "start" });
 });
 $("#stop-btn").addEventListener("click", async () => {
   if (!S.key) return;
@@ -4265,7 +4338,7 @@ $("#stop-btn").addEventListener("click", async () => {
     if (r) { banner("BetTracker je zastavený. Skutočnosti (prijatia, výpisy) môžeš stále evidovať.", "bad"); await renderView(true); }
   } else {
     S.view = "overview"; await renderView(true);
-    const slot = $("#resume-slot"); if (slot) { slot.hidden = false; slot.scrollIntoView({ behavior: "smooth" }); }
+    const slot = $("#resume-slot"); if (slot) { slot.hidden = false; slot.scrollIntoView({ behavior: btScrollBehavior() }); }
   }
 });
 

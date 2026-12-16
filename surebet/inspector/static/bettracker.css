@@ -132,15 +132,22 @@ a:hover { text-decoration: underline; }
 .warn { color: var(--warn-ink); }
 .hidden { display: none !important; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--accent-bg); }
+main#view:focus { outline: none; }
+main#view:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; box-shadow: none; }
 
-.skip {
-  position: absolute; left: -9999px; top: 0;
-  background: var(--panel3); color: var(--ink);
-  border: 1px solid var(--line-strong); border-radius: 6px;
-  padding: 8px 12px; z-index: 30;
+.skip, .skip-link {
+  position: fixed; left: -9999px; top: 8px;
+  background: var(--accent); color: var(--btn-primary-ink);
+  border: 1px solid var(--accent); border-radius: 8px;
+  padding: 8px 14px; z-index: 120; font-weight: 650; font-size: 13px;
+  text-decoration: none; box-shadow: var(--shadow);
 }
-.skip:focus { left: 8px; top: 8px; }
+.skip:focus, .skip:focus-visible,
+.skip-link:focus, .skip-link:focus-visible {
+  left: 10px; top: 10px; text-decoration: none;
+  outline: 2px solid var(--ink); outline-offset: 2px;
+}
 .spacer { flex: 1; min-width: 4px; }
 
 /* ---------- Header ---------- */
@@ -334,7 +341,9 @@ main#view {
   padding: 6px 8px; border-bottom: 1px solid var(--row-line);
   vertical-align: top; color: var(--ink);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
+.tbl .hint, .tbl td > div { overflow-wrap: anywhere; }
 .tbl .num { text-align: right; white-space: nowrap; }
 .tbl tr.clickable { cursor: pointer; }
 .tbl tr.clickable:hover td { background: var(--panel2); }
@@ -555,21 +564,21 @@ pre.codebox {
 }
 
 @media (max-width: 640px) {
-  .top { gap: 4px 5px; padding: 5px 8px; min-height: 40px; }
+  .top { gap: 5px 6px; padding: 6px 8px; min-height: 44px; }
   .top h1 { font-size: 14px; }
   .top .spacer { display: none; }
-  .brand { font-size: 11px; padding: 2px 6px; }
-  .top .btn { min-height: 30px; padding: 3px 8px; font-size: 11.5px; }
-  .top .tag { font-size: 10.5px; padding: 1px 6px; }
-  .bt-meta-pill { font-size: 10.5px; padding: 2px 7px; min-height: 22px; }
+  .brand { font-size: 11.5px; padding: 4px 8px; min-height: 38px; display: inline-flex; align-items: center; }
+  .top .btn { min-height: 38px; padding: 5px 10px; font-size: 12px; }
+  .top .tag { font-size: 10.5px; padding: 2px 7px; }
+  .bt-meta-pill { font-size: 11px; padding: 4px 8px; min-height: 38px; }
 
   /* Všetkých 8 pohľadov vždy viditeľných v 2 kompaktných riadkoch — nulové skryté taby */
   #mainnav {
-    display: flex; flex-wrap: wrap; gap: 3px; padding: 5px 8px;
+    display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 8px;
     overflow-x: visible;
   }
   #mainnav button {
-    padding: 4px 7px; min-height: 30px; font-size: 11px;
+    padding: 6px 8px; min-height: 38px; font-size: 11.5px;
     border: 1px solid var(--line); background: var(--panel2);
     flex: 1 0 auto; text-align: center;
   }
@@ -593,19 +602,25 @@ pre.codebox {
   .daily-card .daily-policy-box { font-size: 11.5px; line-height: 1.3; gap: 2px; margin: 3px 0 5px; }
   .daily-card .row { margin-top: 6px; }
   details { margin: 4px 0; padding-top: 3px; }
-  summary { min-height: 28px; padding: 3px 0; font-size: 12px; }
+  summary { min-height: 38px; padding: 6px 0; font-size: 12.5px; display: flex; align-items: center; }
 
   form.fin .row2 { grid-template-columns: 1fr; }
   .tbl { font-size: 11px; }
   .tbl td, .tbl th { padding: 4px 6px; }
 
-  /* Kompaktný 2-stĺpcový KV na mobile šetrí ~50 % výšky v Readiness aj Kontách */
+  /* Kompaktný 2-stĺpcový KV na mobile bez horizontálneho orezu dlhých značiek */
   .kv, .acct-kv {
-    grid-template-columns: minmax(88px, auto) minmax(0, 1fr);
-    gap: 2px 8px; font-size: 11px; line-height: 1.3;
+    grid-template-columns: minmax(84px, 38%) minmax(0, 1fr);
+    gap: 3px 8px; font-size: 11.5px; line-height: 1.32;
   }
-  .btn { min-height: 34px; }
-  .btn.sm { min-height: 28px; padding: 2px 8px; font-size: 11px; }
+  .kv dt, .acct-kv dt { min-width: 0; overflow-wrap: anywhere; }
+  .kv dd .tag, .acct-kv dd .tag { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+  .btn { min-height: 38px; padding: 6px 10px; }
+  .btn.sm { min-height: 38px; padding: 5px 9px; font-size: 11.5px; }
+  .chip { min-height: 38px; padding: 6px 10px; }
+  input:not([type=checkbox]):not([type=radio]), select, .stmt-note-in, .stmt-sel {
+    min-height: 38px; padding: 6px 9px; font-size: 13px;
+  }
 
   /* Kompaktný 2-stĺpcový filter grid (Audit, Tikety, Výkazy, Operácie, Bankroll) */
   .filters {
@@ -613,8 +628,8 @@ pre.codebox {
     gap: 6px 8px; align-items: end;
   }
   .filters .field { min-width: 0; max-width: none; }
-  .filters button[type=submit] { grid-column: 1 / -1; min-height: 36px; }
-  .filters input, .filters select { min-height: 34px; padding: 5px 7px; font-size: 12px; }
+  .filters button[type=submit] { grid-column: 1 / -1; min-height: 40px; }
+  .filters input, .filters select { min-height: 38px; padding: 6px 8px; font-size: 12.5px; }
 
   .bt-kpis, .bt-kpis.bt-kpis-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin: 4px 0; }
   .bt-kpis.bt-kpis-5 > .bt-kpi:last-child { grid-column: 1 / -1; }
@@ -665,5 +680,11 @@ pre.codebox {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; }
+  html, main#view, .confirm-box { scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }

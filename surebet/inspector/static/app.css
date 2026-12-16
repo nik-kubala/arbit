@@ -212,7 +212,31 @@ a:hover { text-decoration: underline; }
 .down { color: var(--bad); }
 .warn { color: var(--warn); }
 .hidden { display: none !important; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--accent-bg); }
+main#app:focus { outline: none; }
+main#app:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; box-shadow: none; }
+.skip-link {
+  position: fixed;
+  left: -9999px;
+  top: 8px;
+  z-index: 120;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 650;
+  font-size: 13px;
+  text-decoration: none;
+  box-shadow: var(--shadow-lg);
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+  left: 10px;
+  top: 10px;
+  text-decoration: none;
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
 
 /* ---------- header & 5-workspace navigation ---------- */
 .top {
@@ -249,6 +273,14 @@ a:hover { text-decoration: underline; }
 }
 .theme-toggle:hover { background: var(--panel3); color: var(--ink); }
 .theme-toggle-icon { flex: none; }
+.kbd-help-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 28px; min-height: 28px; padding: 0 7px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--panel2); color: var(--ink2);
+  font-family: var(--font-mono); font-size: 12px; font-weight: 700; cursor: pointer;
+  line-height: 1; flex: none;
+}
+.kbd-help-btn:hover { background: var(--panel3); color: var(--ink); border-color: var(--accent); }
 .conn { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .conn i { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex: none; }
 .conn.live i { background: var(--ok); animation: pulse 2s infinite; }
@@ -579,7 +611,11 @@ main > .arb, div.arb, section.arb { flex: 1; min-height: 0; min-width: 0; overfl
 .card.hist-filters { padding: 10px 12px; }
 
 /* ---------- scannable opportunity cards ---------- */
-.opp { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; min-width: 0; }
+.opp { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; min-width: 0; transition: border-color .12s, box-shadow .12s; }
+.opp.is-kbd-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-bg);
+}
 .opp.invalid { opacity: .6; }
 .opp.invalid .pct { color: var(--dim); text-decoration: line-through; }
 .opp.pending { border-style: dashed; border-color: rgba(242,179,61,.45); }
@@ -724,11 +760,12 @@ ul.plain li { margin: 2px 0; }
   .ws-subnav-sep { display: none; }
   .sub-link { padding: 4px 8px; font-size: 12px; }
   .sub-bk { padding: 2px 8px; font-size: 11.5px; }
-  .cols { grid-template-columns: minmax(0, 1fr); }
+  .cols, .cols.odds { grid-template-columns: minmax(0, 1fr); }
   .cols .col { display: none !important; border-right: 0; }
   .cols[data-pane="nav"] .col.nav, .cols[data-pane="feed"] .col.feed, .cols[data-pane="detail"] .col.detail { display: flex !important; }
   .cols.odds { grid-template-rows: 40vh minmax(0, 1fr); }
-  .cols.odds .col { display: flex !important; }
+  .cols.odds .col { display: flex !important; border-bottom: 1px solid var(--line); }
+  .cols.odds .col:last-child { border-bottom: 0; }
   .fe { grid-template-columns: 62px 1fr; }
   .fe .fe-k { grid-column: 2; }
   .fe .fe-main { grid-column: 1 / -1; }
@@ -972,8 +1009,8 @@ ul.plain li { margin: 2px 0; }
   .arb-cmd-info { flex: 1 1 100%; gap: 2px; }
   .arb-cmd-inputs { gap: 5px; width: 100%; }
   .arb-cmd-inputs .btn { min-height: 26px; padding: 2px 8px; font-size: 11.5px; }
-  .arb-fld-sm { font-size: 11px; gap: 3px; }
-  .arb-fld-sm input { width: 48px; min-height: 26px; padding: 2px 5px; font-size: 11.5px; }
+  .arb-fld-sm { font-size: 11px; gap: 4px; }
+  .arb-fld-sm input { width: 64px; min-height: 30px; padding: 3px 6px; font-size: 12px; }
   .arb-run-pill { font-size: 11px; }
   .arb-cmd-alert { margin-top: 4px; padding: 3px 7px; font-size: 11px; }
   .arb-drawers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
@@ -987,9 +1024,9 @@ ul.plain li { margin: 2px 0; }
   .arb-flt-bar { gap: 4px 6px; }
   .arb-flt-bar .seg button { padding: 2px 7px; font-size: 11px; }
   .arb-flt-bar .field { font-size: 11px; gap: 3px; }
-  .arb-fld-conf input[type="number"] { width: 44px; min-height: 24px; padding: 1px 4px; font-size: 11.5px; }
+  .arb-fld-conf input[type="number"] { width: 58px; min-height: 30px; padding: 2px 6px; font-size: 12px; }
   .arb-fld-conf input[type="range"] { display: none; }
-  .arb-fld-sort select.sel { min-height: 24px; padding: 1px 5px; font-size: 11.5px; max-width: 118px; }
+  .arb-fld-sort select.sel { min-height: 30px; padding: 2px 7px; font-size: 12px; max-width: 140px; }
   .arb-flt-cnt { font-size: 10.5px; margin-left: auto; }
   .arb-sec-head h3 { font-size: 12px; }
   .opp-h { padding: 7px 10px; gap: 6px 8px; }
@@ -1131,4 +1168,72 @@ select.sel.an-filter-sel, .pol-form select.sel {
   .rq-import { margin-left: 0; width: 100%; }
   .rq-field { flex: 1 1 140px; }
   .rq-field input, .rq-field select { width: 100%; min-width: 0; }
+}
+
+/* ---------- keyboard shortcuts modal & keycaps ---------- */
+.shortcuts-overlay { align-items: center; justify-content: center; padding: 14px; }
+.shortcuts-dialog {
+  position: relative; z-index: 1; margin: auto; width: min(620px, 96vw); max-height: 90dvh;
+  background: var(--bg); border: 1px solid var(--line-strong); border-radius: 12px;
+  display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-lg);
+}
+.shortcuts-tbl td:first-child { white-space: nowrap; width: 110px; }
+kbd {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 22px;
+  padding: 1px 6px; border-radius: 5px;
+  font-family: var(--font-mono); font-size: 11.5px; font-weight: 650; line-height: 1.45;
+  color: var(--ink); background: var(--panel2);
+  border: 1px solid var(--line-strong); box-shadow: inset 0 -1px 0 var(--line-strong);
+}
+
+.q-sort-btn {
+  background: none; border: 0; color: inherit; font: inherit; padding: 2px 0; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 3px;
+}
+
+/* ---------- mobile touch targets (390x844 comfortable >= 38px) ---------- */
+@media (max-width: 640px) {
+  .top-right { gap: 5px; }
+  .helper-badge { min-height: 38px; padding: 4px 8px; max-width: 118px; font-size: 11px; }
+  .theme-toggle { min-height: 38px; min-width: 38px; justify-content: center; padding: 4px 8px; }
+  .kbd-help-btn { min-height: 38px; min-width: 38px; }
+  .tab { min-height: 40px; padding: 0 6px; }
+  .sub-link, .sub-bk, #app .an-subtab, .subtabs button { min-height: 38px; padding: 6px 10px; display: inline-flex; align-items: center; }
+  .btn, .btn.btn-sm, .opp-f .btn, .arb-cmd-inputs .btn, .leg-actions .btn, .event-action, .bw-chip, #app #bwcard .bw-chip {
+    min-height: 38px; padding: 6px 10px; font-size: 12px;
+  }
+  .q-sort-btn { min-height: 38px; padding: 6px 2px; }
+  .seg button { min-height: 38px; padding: 6px 9px; font-size: 12px; }
+  summary, .arb-drawer-sum, .conf-d summary, .bw-more > summary {
+    min-height: 38px; display: flex; align-items: center;
+  }
+  .arb-drawer-sum { padding: 6px 8px; }
+  body input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="button"]):not([type="submit"]),
+  body input[type="file"],
+  .search input,
+  select, select.sel, #app .an-panel select.sel.an-filter-sel, select.sel.an-filter-sel, .pol-form select.sel,
+  .arb-fld-sm input, .arb-fld-conf input[type="number"], .arb-fld-sort select.sel,
+  .pp-odds-live input, .ops-ev input {
+    min-height: 38px; height: auto; font-size: 13px;
+  }
+  .search { padding: 0 8px; }
+  .arb-fld-sm input { width: 68px; }
+  .arb-fld-conf input[type="number"] { width: 62px; }
+  .arb-fld-sort select.sel { max-width: 150px; }
+  .shortcuts-overlay { padding: 0; }
+  .shortcuts-dialog {
+    width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh;
+    border-radius: 0; border: 0;
+  }
+}
+
+/* ---------- reduced motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  html, main > .arb, div.arb, section.arb, .scroll, .pp-body { scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

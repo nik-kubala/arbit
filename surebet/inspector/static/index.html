@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
+<a class="skip-link" href="#app">Preskočiť na obsah</a>
 <header class="top">
   <a class="brand" href="#/arb">
     <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 17l5-6 4 3 5-8 4 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -23,12 +24,13 @@
       <svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
       <span class="theme-toggle-label">Svetlý</span>
     </button>
+    <button type="button" id="shortcuts-help-btn" class="kbd-help-btn" aria-label="Klávesové skratky" aria-haspopup="dialog" aria-expanded="false" title="Klávesové skratky (?)">?</button>
     <span id="conn" class="conn" title="Spojenie s inšpektorom"><i></i><span>pripája sa…</span></span>
     <span id="clock" class="mono muted"></span>
   </div>
 </header>
 <div id="outage-bar"></div>
-<main id="app"><div class="boot">Načítavam…</div></main>
+<main id="app" tabindex="-1"><div class="boot">Načítavam…</div></main>
 <script src="/bandwidth.js"></script>
 <script src="/api/review/ui.js"></script>
 <script src="/proxy.js"></script>
