@@ -95,17 +95,17 @@ window.mountReviewView = function mountReviewView(host) {
 
     return `<div class="card">
       <h3>Identita &amp; adaptívne učenie</h3>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">${badges}
+      <div class="rq-badges">${badges}
         <span class="tag ok">Automaticky naučené: <b>${autoLearned.length}</b></span>
       </div>
       ${quar.length ? `<div class="banner warn" style="margin-bottom:10px"><div><b>Konflikty / Karanténa (${quar.length}):</b> tieto mapovania sú okamžite vyradené z overenej publikácie, kým ich nepotvrdíte alebo neodmietnete.</div></div>
-        <table class="tbl"><tr><th>Typ</th><th>Stávkovka</th><th>Šport</th><th>Natívny názov</th><th>Navrhovaný kanonický</th><th>Dôvod</th></tr>
+        <div class="an-scroll"><table class="tbl"><tr><th>Typ</th><th>Stávkovka</th><th>Šport</th><th>Natívny názov</th><th>Navrhovaný kanonický</th><th>Dôvod</th></tr>
         ${quar.slice(0, 20).map((x) => `<tr><td class="mono">${escHtml(x.kind)}</td><td>${escHtml(x.bookmaker)}</td><td>${escHtml(x.sport)}</td><td class="mono">${escHtml(x.native)}</td><td class="mono">${escHtml(x.canonical)}</td><td>${escHtml(x.reason || "")}</td></tr>`).join("")}
-        </table>` : '<p class="note">Žiadne mapovania v karanténe.</p>'}
+        </table></div>` : '<p class="note">Žiadne mapovania v karanténe.</p>'}
       <details style="margin-top:8px"><summary>Posledná aktivita učenia a auditu (${activity.length})</summary>
-        ${activity.length ? `<table class="tbl" style="margin-top:6px"><tr><th>Čas</th><th>Predmet</th><th>Akcia</th><th>Detail</th></tr>
+        ${activity.length ? `<div class="an-scroll" style="margin-top:6px"><table class="tbl"><tr><th>Čas</th><th>Predmet</th><th>Akcia</th><th>Detail</th></tr>
         ${activity.map((a) => `<tr><td class="mono">${escHtml(new Date((a.at || 0) * 1000).toISOString().slice(0, 19).replace("T", " "))}</td><td class="mono">${escHtml(a.subject)}</td><td><b>${escHtml(a.action)}</b></td><td class="dim">${escHtml(a.detail)}</td></tr>`).join("")}
-        </table>` : '<p class="note">Zatiaľ bez zaznamenanej aktivity učenia.</p>'}
+        </table></div>` : '<p class="note">Zatiaľ bez zaznamenanej aktivity učenia.</p>'}
       </details>
     </div>`;
   }
@@ -115,9 +115,9 @@ window.mountReviewView = function mountReviewView(host) {
     const { data: p, name } = R.preview;
     const s = p.summary || {};
     const canApply = !R.busy && (s.valid || 0) > 0 && !p.already_applied && /^[a-f0-9]{64}$/.test(p.import_hash);
-    return `<div class="card" style="border-color:var(--accent,#3b82f6)">
+    return `<div class="card rq-preview">
       <h3>Náhľad XLSX importu (${escHtml(name)}) — bez zápisu do databázy</h3>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <div class="rq-badges">
         <span class="tag ok">Platné zmeny: <b>${escHtml(s.valid || 0)}</b></span>
         <span class="tag bad">Konflikty: <b>${escHtml(s.conflicts || 0)}</b></span>
         <span class="tag bad">Neplatné riadky: <b>${escHtml(s.invalid || 0)}</b></span>
@@ -125,14 +125,14 @@ window.mountReviewView = function mountReviewView(host) {
         <span class="tag stale">Ponechané prázdne: <b>${escHtml(s.skipped_unresolved || 0)}</b></span>
       </div>
       ${p.already_applied ? '<div class="banner warn">Tento súbor už bol v minulosti aplikovaný (idempotentný import).</div>' : ""}
-      ${(p.valid_changes || []).length ? `<table class="tbl"><tr><th>Riadok</th><th>Proposal ID</th><th>Kategória</th><th>Rozhodnutie</th><th>Cieľ</th><th>Očakávaný dopad</th></tr>
+      ${(p.valid_changes || []).length ? `<div class="an-scroll"><table class="tbl"><tr><th>Riadok</th><th>Proposal ID</th><th>Kategória</th><th>Rozhodnutie</th><th>Cieľ</th><th>Očakávaný dopad</th></tr>
         ${p.valid_changes.slice(0, 50).map((c, idx) => `<tr><td class="mono">${escHtml(c.row)}</td><td class="mono">${escHtml(c.proposal_id)}</td><td>${escHtml(c.category)}</td><td><b>${escHtml(c.decision)}</b></td><td class="mono">${escHtml(c.target_canonical || "–")}</td><td class="dim">${escHtml((p.expected_effects[idx] && p.expected_effects[idx].effect) || "")}</td></tr>`).join("")}
-      </table>` : ""}
+      </table></div>` : ""}
       ${(p.conflicts || []).length ? `<div class="banner bad" style="margin-top:8px"><div><b>Konflikty (${p.conflicts.length}):</b> ${p.conflicts.slice(0, 10).map((x) => `${escHtml(x.proposal_id || "riadok " + x.row)}: ${escHtml(x.error)}`).join(" · ")}</div></div>` : ""}
       ${(p.invalid_rows || []).length ? `<div class="banner bad" style="margin-top:8px"><div><b>Neplatné riadky (${p.invalid_rows.length}):</b> ${p.invalid_rows.slice(0, 10).map((x) => `riadok ${escHtml(x.row)}: ${escHtml(x.error)}`).join(" · ")}</div></div>` : ""}
-      <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
-        <input id="rq-author" type="text" value="operator" placeholder="Autor rozhodnutia" style="padding:6px 8px">
-        <button id="rq-apply" class="btn" type="button" ${canApply ? "" : "disabled"}>Potvrdiť a transakčne aplikovať (${escHtml(s.valid || 0)})</button>
+      <div class="rq-apply-row">
+        <input id="rq-author" type="text" value="operator" placeholder="Autor rozhodnutia">
+        <button id="rq-apply" class="btn primary" type="button" ${canApply ? "" : "disabled"}>Potvrdiť a transakčne aplikovať (${escHtml(s.valid || 0)})</button>
         <button id="rq-cancel-prev" class="btn" type="button" ${R.busy ? "disabled" : ""}>Zrušiť náhľad</button>
       </div>
     </div>`;
@@ -148,13 +148,13 @@ window.mountReviewView = function mountReviewView(host) {
       ${R.applyResult ? `<div class="banner ok">Import aplikovaný: ${escHtml(R.applyResult.applied)} zmien${R.applyResult.idempotent_replay ? " (opakované nahratie — bez duplikácie)" : ""}.</div>` : ""}
       ${renderLearningSection()}
       <div class="card">
-        <h3 style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <h3 class="rq-head">
           Jednotná Review Queue (${escHtml(stats.pending || 0)} čakajúcich / ${escHtml(stats.total || 0)} celkom)
           <span class="spacer"></span>
           <a class="btn" href="${escHtml(exportUrl())}" download>Stiahnuť XLSX</a>
         </h3>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px;align-items:center">
-          <label>Kategória:
+        <div class="rq-toolbar">
+          <label class="rq-field">Kategória
             <select id="rq-cat">
               <option value="" ${R.cat === "" ? "selected" : ""}>Všetky</option>
               <option value="identity" ${R.cat === "identity" ? "selected" : ""}>identity</option>
@@ -162,7 +162,7 @@ window.mountReviewView = function mountReviewView(host) {
               <option value="odds_anomaly" ${R.cat === "odds_anomaly" ? "selected" : ""}>odds_anomaly</option>
             </select>
           </label>
-          <label>Stav:
+          <label class="rq-field">Stav
             <select id="rq-status">
               <option value="pending" ${R.status === "pending" ? "selected" : ""}>pending</option>
               <option value="" ${R.status === "" ? "selected" : ""}>Všetky</option>
@@ -172,16 +172,17 @@ window.mountReviewView = function mountReviewView(host) {
               <option value="quarantined" ${R.status === "quarantined" ? "selected" : ""}>quarantined</option>
             </select>
           </label>
-          <label>Stávkovka:
-            <input id="rq-book" type="text" value="${escHtml(R.book)}" placeholder="napr. FortunaSK" style="width:130px">
+          <label class="rq-field">Stávkovka
+            <input id="rq-book" type="text" value="${escHtml(R.book)}" placeholder="napr. FortunaSK">
           </label>
           <button id="rq-reload" class="btn" type="button">Obnoviť</button>
-          <span class="spacer"></span>
-          <input id="rq-file" type="file" accept=".xlsx" aria-label="Súbor na import XLSX" ${R.busy ? "disabled" : ""}>
-          <button id="rq-preview-btn" class="btn" type="button" ${R.busy ? "disabled" : ""}>${R.busy ? "Spracúvam XLSX…" : "Náhľad importu XLSX"}</button>
+          <div class="rq-import">
+            <input id="rq-file" type="file" accept=".xlsx" aria-label="Súbor na import XLSX" ${R.busy ? "disabled" : ""}>
+            <button id="rq-preview-btn" class="btn" type="button" ${R.busy ? "disabled" : ""}>${R.busy ? "Spracúvam XLSX…" : "Náhľad importu XLSX"}</button>
+          </div>
         </div>
         ${renderPreviewBox()}
-        ${proposals.length ? `<table class="tbl">
+        ${proposals.length ? `<div class="an-scroll"><table class="tbl">
           <tr><th>ID / Rev</th><th>Kategória</th><th>Stávkovka · Šport</th><th>Natívny vstup</th><th>Navrhovaný cieľ</th><th>Dôvod</th><th class="num">Výskyty</th><th>Stav</th></tr>
           ${proposals.slice(0, 150).map((p) => `<tr>
             <td class="mono">${escHtml(p.proposal_id)}<div class="dim">rev ${escHtml(p.decision_revision)}</div></td>
@@ -193,7 +194,7 @@ window.mountReviewView = function mountReviewView(host) {
             <td class="num mono">${escHtml(p.observation_count)}</td>
             <td><span class="tag ${p.status === "approved" || p.status === "corrected" ? "ok" : p.status === "pending" ? "warn" : "stale"}">${escHtml(p.status)}</span></td>
           </tr>`).join("")}
-        </table>` : '<p class="note">Žiadne položky pre zvolený filter.</p>'}
+        </table></div>` : '<p class="note">Žiadne položky pre zvolený filter.</p>'}
       </div>`;
 
     const bind = (id, ev, fn) => byId(id)?.addEventListener(ev, fn);

@@ -17,6 +17,63 @@ const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g,
 const httpUrl = (u) => { try { const x = new URL(String(u ?? ""), location.href); return /^https?:$/.test(x.protocol) ? x.href : null; } catch { return null; } };
 
 const ARB_CONF_PREF = "surebet.inspector.arb.min-confidence";
+const UI_THEME_PREF = "surebet.ui.theme";
+function readThemePref() {
+  try {
+    const v = localStorage.getItem(UI_THEME_PREF);
+    if (v === "dark" || v === "light") return v;
+  } catch { /* Inspector funguje aj bez úložiska prehliadača. */ }
+  return "";
+}
+function effectiveTheme(pref = readThemePref()) {
+  if (pref === "dark" || pref === "light") return pref;
+  try {
+    return window.matchMedia?.("(prefers-color-scheme: light)")?.matches ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+function syncThemeButton(mode = effectiveTheme()) {
+  const btn = $("#theme-toggle");
+  if (!btn) return;
+  const isLight = mode === "light";
+  const nextLabel = isLight ? "Tmavý" : "Svetlý";
+  const actionTitle = isLight ? "Prepnúť na tmavý režim" : "Prepnúť na svetlý režim";
+  const icon = isLight
+    ? '<svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+    : '<svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  btn.innerHTML = `${icon}<span class="theme-toggle-label">${nextLabel}</span>`;
+  btn.setAttribute?.("aria-pressed", isLight ? "true" : "false");
+  btn.setAttribute?.("aria-label", actionTitle);
+  btn.setAttribute?.("title", actionTitle);
+}
+function applyTheme(pref) {
+  if (pref === "dark" || pref === "light") {
+    document.documentElement?.setAttribute?.("data-theme", pref);
+  } else {
+    document.documentElement?.removeAttribute?.("data-theme");
+  }
+  syncThemeButton(effectiveTheme(pref));
+}
+function toggleTheme() {
+  const next = effectiveTheme() === "light" ? "dark" : "light";
+  try { localStorage.setItem(UI_THEME_PREF, next); } catch { /* iba preferencia */ }
+  applyTheme(next);
+  return next;
+}
+function initTheme() {
+  applyTheme(readThemePref());
+  const btn = $("#theme-toggle");
+  if (btn && typeof btn.addEventListener === "function") {
+    btn.addEventListener("click", () => toggleTheme());
+  }
+  try {
+    const mq = window.matchMedia?.("(prefers-color-scheme: light)");
+    mq?.addEventListener?.("change", () => {
+      if (!readThemePref()) syncThemeButton(effectiveTheme(""));
+    });
+  } catch { /* voliteľné */ }
+}
 function arbConfidencePreference() {
   try {
     const v = localStorage.getItem(ARB_CONF_PREF);
@@ -191,7 +248,12 @@ const S = {
   analytics: { tab: "scorecard", loading: false, shadowSource: "auto", data: {}, errors: {}, req: 0 },
   policyPresets: null,
   policyDraft: { blockedPairs: [], overrides: {}, presetId: null, initialized: false },
+  telegramV2: {
+    loaded: false, loading: false, saving: false, unavailable: false, configured: null,
+    config: null, defaults: null, telemetry: null, statusText: "", statusCls: "",
+  },
   pane: "nav",
+  kbdSelectedKey: null,
 };
 const now = () => Date.now() / 1000 + S.off;
 
@@ -312,7 +374,8 @@ async function post(path, body) {
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   if (p[0] === "analytics") return { view: "analytics", bk: p[1] || null, src: null, fid: null };
-  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review" || p[0] === "proxy") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "bandwidth") return { view: "quality", bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "bettracker" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality" || p[0] === "review" || p[0] === "proxy") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
@@ -323,7 +386,7 @@ function onRoute() {
   const r = parseHash();
   if (!r.view) {
     if (!S.booksLoaded) return;
-    if (S.books.length || S.ingest) return location.replace("#/books");
+    if (S.books.length || S.ingest) return location.replace("#/arb");
     S.route = r;
     closeStream();
     renderTabs();
@@ -332,16 +395,26 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "analytics" || r.view === "review" || r.view === "proxy") {
+  if (r.view === "bettracker" || r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality" || r.view === "analytics" || r.view === "review" || r.view === "proxy") {
     closeStream();
-    if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
+    if (r.view === "bettracker") renderBetTrackerView();
+    else if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
     else if (r.view === "ops") renderOpsView();
     else if (r.view === "quality") renderQualityView();
     else if (r.view === "analytics") renderAnalyticsPage(r.bk);
-    else if (r.view === "review") { if (typeof window.renderReviewView === "function") window.renderReviewView(); }
-    else if (r.view === "proxy") { if (typeof window.renderProxyView === "function") window.renderProxyView(); }
-    else {
+    else if (r.view === "review") {
+      $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("review")}<div id="review-host" class="ws-host"></div></div>`;
+      const host = $("#review-host");
+      if (host && typeof window.mountReviewView === "function") window.mountReviewView(host);
+      else if (typeof window.renderReviewView === "function") window.renderReviewView();
+    } else if (r.view === "proxy") {
+      $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("proxy")}<div id="proxy-host" class="ws-host"></div></div>`;
+      const host = $("#proxy-host");
+      if (typeof window.renderProxyView === "function") window.renderProxyView(host || undefined);
+    } else {
+      if (!r.bk && S.books.length) return location.replace(`#/odds/${enc(S.books[0].bookmaker)}`);
+      if (prev.view !== "odds" || prev.bk !== r.bk || !$("#oddslist")) renderOddsShell();
       if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
       loadOdds();
     }
@@ -354,7 +427,7 @@ function onRoute() {
     if (!S.hist.loaded && !S.hist.loading) loadHist(true);
     return;
   }
-  if (prev.view !== "b" || prev.bk !== r.bk || !$(".ws")) {
+  if (prev.view !== "b" || prev.bk !== r.bk || !$(".ws") || !$("#tree")) {
     buildWorkspace(r.bk);
   }
   if (prev.fid !== r.fid || prev.src !== r.src || prev.bk !== r.bk) {
@@ -384,6 +457,7 @@ async function loadBooks() {
     else if (S.route.view === "b") renderWsBar();
     else if (S.route.view === "arb" && !S.arb) renderArbBody();
     else if (S.route.view === "books") renderBooksView();
+    else if (S.route.view === "odds") syncOddsBookSelect();
     if (S.route.view === "" && !S.books.length) renderEmpty();
   } catch (e) {
     setConn("bad", "inšpektor nedostupný");
@@ -392,29 +466,136 @@ async function loadBooks() {
 
 function bookState(b) { return b ? b.state : "waiting"; }
 
-function renderTabs() {
-  const el = $("#tabs");
-  const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"], ["analytics", "Analytika"], ["review", "Identita & Review"], ["proxy", "Proxy"]]
-    .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
-  const btAvail = (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })();
-  const btTab = btAvail ? `<a class="tab fixed" href="/operator/bettracker/" title="BetTracker – ručná evidencia (MANUAL)">BetTracker</a>` : "";
-  const html = fixed + btTab + S.books.map((b) => {
+const SOURCES_VIEWS = new Set(["books", "odds", "quality", "servers", "b"]);
+const ADMIN_VIEWS = new Set(["ops", "proxy", "review"]);
+
+function isBetTrackerEnabled() {
+  try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; }
+  catch { return false; }
+}
+
+function sourcesSubnavBooksHtml() {
+  if (!S.books.length) return "";
+  return S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
     const tip = `${b.bookmaker} – ${BOOK_STATE[b.state] || b.state}${b.enabled ? "" : " (objavená v exporte, nie je v BOOKMAKERS)"}`;
-    return `<button class="tab${on ? " on" : ""}" role="tab" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
-      <i class="dot ${esc(b.state)}"></i>${esc(b.name)}<span class="cnt">${b.fixtures}</span></button>`;
-  }).join("") + `<button class="tab arb${S.route.view === "arb" ? " on" : ""}" role="tab" data-arb="1">${I.bolt}Arbitráž</button>`;
+    return `<a class="sub-bk${on ? " on" : ""}" href="#/b/${enc(b.bookmaker)}" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
+      <i class="dot ${esc(b.state)}"></i><span>${esc(b.name)}</span><span class="cnt">${b.fixtures}</span></a>`;
+  }).join("");
+}
+
+function syncSourcesSubnavBooks() {
+  if (!SOURCES_VIEWS.has(S.route.view)) return;
+  const el = $("#ws-subnav-books");
+  if (!el) return;
+  const html = sourcesSubnavBooksHtml();
   if (el.innerHTML !== html) el.innerHTML = html;
+  const sep = $("#ws-subnav-sep");
+  if (sep) sep.className = html ? "ws-subnav-sep" : "ws-subnav-sep hidden";
+}
+
+function sourcesSubnavHtml(active) {
+  const oddsBk = S.odds.bk || S.route.bk || (S.books[0] || {}).bookmaker || "";
+  const links = [
+    ["books", "#/books", "Stávkovky"],
+    ["odds", oddsBk ? `#/odds/${enc(oddsBk)}` : "#/odds", "Kurzy"],
+    ["quality", "#/quality", "Kvalita zberu"],
+    ["servers", "#/servers", "Servery"],
+  ].map(([k, href, label]) =>
+    `<a class="sub-link${active === k ? " on" : ""}" href="${href}" data-view="${k}"${active === k ? ' aria-current="page"' : ""}>${label}</a>`
+  ).join("");
+  const booksHtml = sourcesSubnavBooksHtml();
+  return `<nav class="ws-subnav" aria-label="Podsekcie Zdroje">
+    <div class="ws-subnav-links">${links}</div>
+    <span class="ws-subnav-sep${booksHtml ? "" : " hidden"}" id="ws-subnav-sep" aria-hidden="true"></span>
+    <div class="ws-subnav-books" id="ws-subnav-books">${booksHtml}</div>
+  </nav>`;
+}
+
+function adminSubnavHtml(active) {
+  const links = [
+    ["ops", "#/ops", "Prevádzka"],
+    ["proxy", "#/proxy", "Proxy"],
+    ["review", "#/review", "Identita &amp; Review"],
+  ].map(([k, href, label]) =>
+    `<a class="sub-link${active === k ? " on" : ""}" href="${href}" data-view="${k}"${active === k ? ' aria-current="page"' : ""}>${label}</a>`
+  ).join("");
+  return `<nav class="ws-subnav" aria-label="Podsekcie Správa"><div class="ws-subnav-links">${links}</div></nav>`;
+}
+
+function renderTabs() {
+  const el = $("#tabs");
+  if (!el) return;
+  const v = S.route.view;
+  const onArb = v === "arb";
+  const onBt = v === "bettracker";
+  const onAn = v === "analytics";
+  const onSrc = SOURCES_VIEWS.has(v);
+  const onAdm = ADMIN_VIEWS.has(v);
+  const html = [
+    `<button type="button" class="tab arb${onArb ? " on" : ""}" role="tab" aria-selected="${onArb}" data-arb="1" data-view="arb">${I.bolt}<span>Arbitráž</span></button>`,
+    `<button type="button" class="tab${onBt ? " on" : ""}" role="tab" aria-selected="${onBt}" data-view="bettracker"><span>BetTracker</span></button>`,
+    `<button type="button" class="tab${onAn ? " on" : ""}" role="tab" aria-selected="${onAn}" data-view="analytics"><span>Analytika</span></button>`,
+    `<button type="button" class="tab${onSrc ? " on" : ""}" role="tab" aria-selected="${onSrc}" data-view="books"><span>Zdroje</span>${S.books.length ? `<span class="cnt">${S.books.length}</span>` : ""}</button>`,
+    `<button type="button" class="tab${onAdm ? " on" : ""}" role="tab" aria-selected="${onAdm}" data-view="ops"><span>Správa</span></button>`,
+  ].join("");
+  if (el.innerHTML !== html) el.innerHTML = html;
+  syncSourcesSubnavBooks();
 }
 $("#tabs").addEventListener("click", (e) => {
   const t = e.target.closest(".tab");
-  if (!t || t.matches("a[href]")) return;
-  if (t.dataset.arb) location.hash = "#/arb";
-  else if (t.dataset.view === "odds") location.hash = `#/odds/${enc(S.odds.bk || (S.books[0] || {}).bookmaker || "")}`;
-  else if (t.dataset.view) location.hash = `#/${t.dataset.view}`;
-  else go(t.dataset.bk);
+  if (!t || t.matches?.("a[href]")) return;
+  if (t.dataset?.arb || t.dataset?.view === "arb") location.hash = "#/arb";
+  else if (t.dataset?.view === "odds") location.hash = `#/odds/${enc(S.odds.bk || (S.books[0] || {}).bookmaker || "")}`;
+  else if (t.dataset?.view) location.hash = `#/${t.dataset.view}`;
+  else if (t.dataset?.bk) go(t.dataset.bk);
 });
+
+function renderBetTrackerView() {
+  const btEnabled = isBetTrackerEnabled();
+  $("#app").innerHTML = `<div class="arb"><div class="arb-in">
+    <div class="card">
+      <div class="bt-launch-hero">
+        <div>
+          <h2>BetTracker Pro — ručná evidencia a kontrola bankrollu</h2>
+          <p class="note">Samostatné chránené pracovisko pre evidenciu tiketov, zostatkov, výpisov a dennej expozície. Inšpektor kurzov nikdy nenačítava ani nezobrazuje súkromné účty, zostatky ani realizované P/L.</p>
+          <div class="bt-launch-pills">
+            <span class="tag ok">Režim MANUAL · ručná evidencia</span>
+            <span class="tag">Automatické podávanie: vypnuté</span>
+            ${btEnabled
+              ? '<span class="tag ok">BetTracker dostupný na tomto pôvode</span>'
+              : '<span class="tag warn">Vyžaduje operátorský pôvod (--bettracker-db)</span>'}
+          </div>
+        </div>
+        <div class="bt-launch-actions">
+          <a class="btn primary" href="/operator/bettracker/">Otvoriť BetTracker Pro</a>
+          <a class="btn" href="#/arb">Späť na Arbitráž</a>
+        </div>
+      </div>
+    </div>
+    <div class="bt-launch-grid">
+      <div class="card">
+        <h3>Izolácia súkromných zostatkov</h3>
+        <p class="note">Aby sa citlivé finančné dáta nikdy nedostali do verejnej plochy Inšpektora ani do webového úložiska prehliadača:</p>
+        <ul class="bt-check-list">
+          <li>Všetky zostatky, účty, tikety a výkazy sú prístupné výhradne na <code>/operator/bettracker/</code> po odomknutí kľúčom operátora.</li>
+          <li>BetTracker nepoužíva <code>localStorage</code> ani <code>sessionStorage</code>; po uzamknutí alebo opustení karty sa DOM okamžite vyčistí.</li>
+          <li>Prenos ponuky z karty Arbitráž (<code>Skontrolovať vklady</code>) posiela iba verejnú ponuku ako nedôveryhodný návrh — nič sa automaticky nepodáva ani nezapisuje.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Kontrolný zoznam dennej zálohy</h3>
+        <p class="note">Pred otvorením novej expozície skontroluj stav zálohovania priamo v hlavičke a v Centre pripravenosti BetTrackera:</p>
+        <ul class="bt-check-list">
+          <li>Over zelený štítok <code>Záloha: overená</code> a poradové číslo <code>seq</code> v hornej lište BetTrackera.</li>
+          <li>Skontroluj, či na serveri beží časovač <code>surebet-server-bettracker-backup.timer</code> bez chýb.</li>
+          <li>Ak je záloha neoverená alebo chýba, spusti <code>surebet-bettracker-backup backup</code> a potvrď integritu príkazom <code>surebet-bettracker-backup verify-latest</code>.</li>
+          <li>Nikdy nekopíruj živú SQLite databázu ručne bez uzatvorenia <code>-wal</code> / <code>-shm</code> — používaj výhradne overený backup skript.</li>
+        </ul>
+      </div>
+    </div>
+  </div></div>`;
+}
 
 function renderEmpty() {
   const eps = S.endpoints.map((e) => `<tr><td class="mono">${esc(e.url)}</td><td>${esc(e.origin)}</td><td>${e.reachable === true ? '<span class="up">dostupný</span>' : e.reachable === false ? `<span class="down">nedostupný</span> <span class="muted">${esc(e.error || "")}</span>` : "čaká sa"}</td></tr>`).join("");
@@ -451,7 +632,7 @@ function familyText(b) {
 }
 
 function renderServersShell() {
-  $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div id="srvhead"></div><div id="srvlist" class="stack"><div class="feed-foot">Načítavam…</div></div></div></div>`;
+  $("#app").innerHTML = `<div class="ws">${sourcesSubnavHtml("servers")}<div class="arb"><div class="arb-in"><div id="srvhead"></div><div id="srvlist" class="stack"><div class="feed-foot">Načítavam…</div></div></div></div></div>`;
 }
 async function loadServers() {
   if (S.route.view !== "servers") return;
@@ -504,7 +685,7 @@ function renderServers() {
       </div>
       ${r.reasons && r.reasons.length ? `<div class="why">${esc(r.reasons.join(" · "))}</div>` : ""}
       ${r.problems && r.problems.length ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${r.problems.map(esc).join("<br>")}</div></div>` : ""}
-      ${streams ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Dostupnosť</th><th class="num">Zápasy</th><th>Epocha · seq</th><th>Posledná dávka</th><th>Vek</th><th></th></tr>${streams}</table>` : ""}
+      ${streams ? `<div class="an-scroll" style="margin-top:8px"><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Dostupnosť</th><th class="num">Zápasy</th><th>Epocha · seq</th><th>Posledná dávka</th><th>Vek</th><th></th></tr>${streams}</table></div>` : ""}
     </div>`;
   }).join("");
 }
@@ -523,9 +704,47 @@ async function loadOps() {
 }
 function renderOpsView() {
   if (S.route.view !== "ops") return;
-  if (!$("#opsbody")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div id="opsbody" class="stack"><div class="feed-foot">Načítavam...</div></div></div></div>`;
+  if (!$("#opsbody")) $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("ops")}<div class="arb"><div class="arb-in"><div id="opsbody" class="stack"><div class="feed-foot">Načítavam...</div></div></div></div></div>`;
   loadOps();
 }
+const TELEGRAM_GATE_SK = {
+  alerts_disabled: "Upozornenia vypnuté",
+  quiet_hours: "Tiché hodiny",
+  two_leg_only: "Len 2 nohy",
+  pair_blocked: "Blokovaný pár",
+  daily_limit: "Denný limit",
+  window_too_short: "Krátke okno (TTL)",
+};
+
+function renderOpsTelegramCard(tg) {
+  if (!tg || typeof tg !== "object") {
+    return `<div class="card" id="ops-telegram-card"><div class="ops-tg-head"><h3>Telegram v2 (notifikácie &amp; súhrny)</h3><a class="btn btn-sm" href="#/arb">Nastaviť v Arbitráži</a></div><p class="note" style="margin:0">Telegram nekonfigurovaný</p></div>`;
+  }
+  const safeNum = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const rej = tg.gate_rejections && typeof tg.gate_rejections === "object" ? Object.entries(tg.gate_rejections) : [];
+  const rejChips = rej.length
+    ? rej.map(([k, v]) => {
+        const val = typeof v === "object" && v !== null ? tgSafeText(v) : (v ?? 0);
+        return `<span class="tag ${Number(v) > 0 ? "warn" : "stale"}">${esc(TELEGRAM_GATE_SK[k] || k)}: <b class="mono">${esc(val)}</b></span>`;
+      }).join("")
+    : '<span class="note">Žiadne odmietnutia bránami.</span>';
+  const lastDigest = tg.last_digest_at != null && Number.isFinite(Number(tg.last_digest_at))
+    ? esc(fmtFull(Number(tg.last_digest_at)))
+    : "–";
+  return `<div class="card" id="ops-telegram-card">
+    <div class="ops-tg-head"><h3>Telegram v2 (notifikácie &amp; súhrny)</h3><a class="btn btn-sm" href="#/arb">Nastaviť v Arbitráži</a></div>
+    <div class="bw-tiles ops-tg-tiles">
+      <div class="bw-tile"><span>Pokusy</span><b>${esc(safeNum(tg.attempted))}</b></div>
+      <div class="bw-tile"><span>Úspešné</span><b class="up">${esc(safeNum(tg.successes))}</b></div>
+      <div class="bw-tile"><span>HTTP chyby</span><b class="${safeNum(tg.http_errors) > 0 ? "down" : ""}">${esc(safeNum(tg.http_errors))}</b></div>
+      <div class="bw-tile"><span>Chyby</span><b class="${safeNum(tg.errors) > 0 ? "down" : ""}">${esc(safeNum(tg.errors))}</b></div>
+      <div class="bw-tile"><span>Cooldown</span><b class="mono">${esc(safeNum(tg.cooldown))}</b></div>
+      <div class="bw-tile"><span>Posledný súhrn</span><b class="mono ops-tg-ts">${lastDigest}</b></div>
+    </div>
+    <div class="ops-tg-gates"><span class="note">Odmietnutia bránami:</span>${rejChips}</div>
+  </div>`;
+}
+
 function renderOpsBody(d) {
   const el = $("#opsbody");
   if (!d || !el) return;
@@ -590,13 +809,14 @@ function renderOpsBody(d) {
   const fr = (d.rates && d.rates.freshness) || {};
   const freshLine = fr.total == null ? "" : `<p class="note">Hlásenia tempa: ${esc(fr.total)} · ${esc(fr.fresh ?? 0)} fresh · ${esc(fr.stale ?? 0)} stale · ${esc(fr.unknown ?? 0)} bez času (stale po ${esc(fr.stale_after ?? "–")} s). Vek: ${(fr.buckets || []).map((b) => `${esc(b.lt != null ? `<${b.lt}` : `≥${b.gte}`)} s: ${esc(b.n)}`).join(" · ")}${d.rates && d.rates.truncated ? " · zoznam je skrátený" : ""}</p>`;
   el.innerHTML = `${states ? `<div class="card"><h3>Stav stávkoviek</h3>${states}</div>` : ""}<div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">Prevádzka (statusové endpointy --ops)<span class="spacer"></span><a class="btn" href="#/quality">Kvalita zberu</a></h3>${apps || '<p class="note">Žiadny --ops endpoint nakonfigurovaný.</p>'}
-    ${d.ops && d.ops.length ? `<table class="tbl" style="margin-top:8px"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table>` : ""}</div>
-    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Príjem dávky<br><span class="dim">kurz potvrdený</span></th><th class="num">Vek otvorených trhov<br>&lt;30 / 30–119 / 120–599 / ≥600 s</th></tr>${srcRows || '<tr><td colspan="7" class="dim">žiadny zdroj</td></tr>'}</table>
-    ${counts ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table>` : ""}</div>
+    ${d.ops && d.ops.length ? `<div class="an-scroll" style="margin-top:8px"><table class="tbl"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table></div>` : ""}</div>
+    <div class="card"><h3>Zdroje (príjem kurzov)</h3><div class="an-scroll"><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Príjem dávky<br><span class="dim">kurz potvrdený</span></th><th class="num">Vek otvorených trhov<br>&lt;30 / 30–119 / 120–599 / ≥600 s</th></tr>${srcRows || '<tr><td colspan="7" class="dim">žiadny zdroj</td></tr>'}</table></div>
+    ${counts ? `<div class="an-scroll" style="margin-top:8px"><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table></div>` : ""}</div>
     <div class="card"><h3>Tempo zberu (adaptívne / pasívne)</h3><p class="note">Údaje pochádzajú z hlásení zberačov; pasívny režim nemá učenie tempa, preto sú adaptívne polia N/A. Stale = hlásenie staršie než ${esc((d.rates && d.rates.freshness && d.rates.freshness.stale_after) ?? "–")} s.</p>
     ${freshLine}
-    <table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div>
+    <div class="an-scroll"><table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div></div>
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
+    ${renderOpsTelegramCard(d.telegram)}
     <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>
     ${collHtml(d)}
     ${memCardHtml(d.host && d.host.host && d.host.host.memory)}`;
@@ -609,8 +829,8 @@ function renderOpsBody(d) {
    POST nesie presné kľúče {action,confirm:true} (+source len start/stop/review,
    +incident/evidence len review) a hlavičku X-Surebet-Operator: 1.
    Úspech = HTTP 200 {ok,message}; stav sa po akcii vždy znovu načíta, nikdy optimisticky. */
-const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport"];
-const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK" };
+const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport", "monacobet"];
+const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK", monacobet: "MonacoBetSK" };
 const OPS = { data: null, err: null, errStatus: null, fetchedAt: 0, inflight: false, pending: null, confirmKey: null, reviewFor: null, evidence: {}, incident: {}, msg: "", ok: true };
 const opsNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 function opsTime(v) {
@@ -906,10 +1126,10 @@ function memCardHtml(mem) {
   const trendHtml = samples.length >= 2 ? `<p class="note">Dostupná RAM v okne ${esc(fmtFull(first.at))} – ${esc(fmtFull(last.at))}: <b>${memNumText(first.available_mb, "MiB")}</b> → <b>${memNumText(last.available_mb, "MiB")}</b> · ${samples.length} vzoriek.</p>` : "";
   return `<div class="card ops-card"><h3>Pamäť hosta a procesy</h3>
     <div class="kv"><div><span>Vzorka procesov</span><b>${esc(procAt)}${mem.processes_truncated ? " · neúplná" : ""}</b></div><div><span>PSI CPU (10 s)</span><b>${psiText(mem.psi?.cpu)}</b></div><div><span>PSI pamäte (10 s)</span><b>${psiText(mem.psi?.memory)}</b></div><div><span>Swap aktivita</span><b>${swapText}</b></div><div><span>Dostupná RAM</span><b>${memNumText(mem.available_mb, "MiB")}</b></div></div>${guardHtml}${trendHtml}
-    <table class="tbl" style="margin-top:10px"><tr><th>Jednotka / proces</th><th class="num">RSS</th><th class="num">PSS</th></tr>${procRows || '<tr><td colspan="3" class="dim">procesy nie sú dostupné</td></tr>'}</table>
-    <h3 style="margin-top:14px">Dostupná pamäť – história</h3><table class="tbl"><tr><th>Čas</th><th class="num">Dostupné</th><th>Jednotky MB</th></tr>${histRows || '<tr><td colspan="3" class="dim">história nie je dostupná</td></tr>'}</table>
-    <h3 style="margin-top:14px">Rast pamäte jednotiek</h3><p class="note">Rast RSS/PSS sám osebe nie je dôkaz úniku pamäte („leak“) – môže ísť o cache, fronty či záťaž. Slúži len ako upozornenie na ďalšiu kontrolu.</p><table class="tbl"><tr><th>Jednotka</th><th class="num">Δ za obdobie</th><th class="num">Obdobie</th><th>Signál</th></tr>${growthRows || '<tr><td colspan="4" class="dim">rast nie je dostupný</td></tr>'}</table>
-    <h3 style="margin-top:14px">Veľkosti DB/súborov</h3><table class="tbl"><tr><th>Súbor</th><th class="num">Veľkosť</th></tr>${sizeRows || '<tr><td colspan="2" class="dim">veľkosti nie sú dostupné</td></tr>'}</table></div>`;
+    <div class="an-scroll" style="margin-top:10px"><table class="tbl"><tr><th>Jednotka / proces</th><th class="num">RSS</th><th class="num">PSS</th></tr>${procRows || '<tr><td colspan="3" class="dim">procesy nie sú dostupné</td></tr>'}</table></div>
+    <h3 style="margin-top:14px">Dostupná pamäť – história</h3><div class="an-scroll"><table class="tbl"><tr><th>Čas</th><th class="num">Dostupné</th><th>Jednotky MB</th></tr>${histRows || '<tr><td colspan="3" class="dim">história nie je dostupná</td></tr>'}</table></div>
+    <h3 style="margin-top:14px">Rast pamäte jednotiek</h3><p class="note">Rast RSS/PSS sám osebe nie je dôkaz úniku pamäte („leak“) – môže ísť o cache, fronty či záťaž. Slúži len ako upozornenie na ďalšiu kontrolu.</p><div class="an-scroll"><table class="tbl"><tr><th>Jednotka</th><th class="num">Δ za obdobie</th><th class="num">Obdobie</th><th>Signál</th></tr>${growthRows || '<tr><td colspan="4" class="dim">rast nie je dostupný</td></tr>'}</table></div>
+    <h3 style="margin-top:14px">Veľkosti DB/súborov</h3><div class="an-scroll"><table class="tbl"><tr><th>Súbor</th><th class="num">Veľkosť</th></tr>${sizeRows || '<tr><td colspan="2" class="dim">veľkosti nie sú dostupné</td></tr>'}</table></div></div>`;
 }
 
 // ------------------------------------------------------------------ kvalita zberu
@@ -1106,15 +1326,15 @@ async function loadQualityHistory(force = false) {
 function renderQualityView() {
   if (S.route.view !== "quality") return;
   if (!$("#qbody")) {
-    $("#app").innerHTML = `<div class="arb"><div class="arb-in stack" id="qbody">
+    $("#app").innerHTML = `<div class="ws">${sourcesSubnavHtml("quality")}<div class="arb"><div class="arb-in stack" id="qbody">
       <div class="card"><h3>Kvalita zberu</h3><div id="qhead" class="note">Načítavam…</div></div>
-      <div class="card" style="padding:0"><div style="overflow-x:auto" id="qov"><div class="feed-foot">Načítavam…</div></div></div>
+      <div class="card card-flush"><div class="an-scroll" id="qov"><div class="feed-foot">Načítavam…</div></div></div>
       <div class="card"><h3>Zdroje a prostredie</h3><div id="qres"></div></div>
       <div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">História kvality
         <span class="seg" id="qwin"></span><span class="note" style="margin-left:auto">15 min – 24 h · medzery sa nespájajú</span></h3>
         <div id="qhist"></div></div>
       ${bwSection()}
-    </div></div>`;
+    </div></div></div>`;
     $("#qbody").addEventListener("click", (e) => {
       const th = e.target.closest("[data-qsort]");
       if (th) {
@@ -1215,7 +1435,7 @@ const Q_COLS = [
       if (allocBits || wlBits) lines.push(`<span class="dim">${[allocBits, wlBits].filter(Boolean).join(" · ")}</span>`);
       if (rt.backoff_until) lines.push(`<span class="dim">⛔ backoff do ${esc(fmtT(qn(rt.backoff_until)))}</span>`);
       const changes = Array.isArray(rt.adjustments) ? rt.adjustments : [];
-      if (changes.length) lines.push(`<details><summary>Úpravy tempa (${changes.length})</summary>${changes.map((a) =>
+      if (changes.length) lines.push(`<details data-q-details="${esc(qRowKey(r))}"><summary>Úpravy tempa (${changes.length})</summary>${changes.map((a) =>
         `<div class="dim">${esc(fmtT(qn(a.at)))} · ${qnum(qn(a.from), 2)} → ${qnum(qn(a.to), 2)}/s · ${esc(a.reason ?? "–")}</div>`
       ).join("")}</details>`);
       return lines.join("");
@@ -1282,6 +1502,14 @@ function renderQualityOverview(m) {
     el.innerHTML = '<div class="feed-foot">Žiadne riadky kvality (zdroje zatiaľ nehlásia).</div>';
     return;
   }
+  const openDetails = new Set();
+  if (typeof el.querySelectorAll === "function") {
+    for (const d of el.querySelectorAll("details[open]")) {
+      const k = d.getAttribute?.("data-q-details") ?? d.dataset?.qDetails;
+      if (k) openDetails.add(k);
+    }
+  }
+  const prevScrollLeft = el.scrollLeft || 0;
   const rows = m.rows.slice();
   const sort = S.quality.sort;
   const col = Q_COLS.find((c) => c.key === sort.key) || Q_COLS[0];
@@ -1296,10 +1524,19 @@ function renderQualityOverview(m) {
       || String(a.source ?? "").localeCompare(String(b.source ?? ""), "sk")
       || String(a.mode ?? "").localeCompare(String(b.mode ?? ""), "sk");
   });
-  const head = Q_COLS.map((c) => `<th class="${c.text ? "" : "num"}"><button type="button" data-qsort="${c.key}"
-    style="background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer">${esc(c.label)}${sort.key === c.key ? (sort.dir < 0 ? " ▼" : " ▲") : ""}</button></th>`).join("");
+  const head = Q_COLS.map((c) => `<th class="${c.text ? "" : "num"}"><button type="button" class="q-sort-btn" data-qsort="${c.key}">${esc(c.label)}${sort.key === c.key ? (sort.dir < 0 ? " ▼" : " ▲") : ""}</button></th>`).join("");
   const body = rows.map((r) => `<tr>${Q_COLS.map((c) => `<td>${c.cell(r)}</td>`).join("")}</tr>`).join("");
-  el.innerHTML = `<table class="tbl" style="min-width:1180px"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const html = `<table class="tbl" style="min-width:1180px"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  if (el.innerHTML !== html) {
+    el.innerHTML = html;
+    if (openDetails.size && typeof el.querySelectorAll === "function") {
+      for (const d of el.querySelectorAll("details[data-q-details]")) {
+        const k = d.getAttribute?.("data-q-details") ?? d.dataset?.qDetails;
+        if (k && openDetails.has(k)) d.open = true;
+      }
+    }
+    if (prevScrollLeft) el.scrollLeft = prevScrollLeft;
+  }
 }
 
 // fallback z --host-status, keď d.quality.resources chýba: host bez meraní = null, nie 0
@@ -1385,12 +1622,12 @@ function renderQualityResources(d, m) {
     kvc("Zdroj prostredia", esc(host.source || "–") + (qn(host.age) != null ? ` <span class="dim">· ${ago(qn(host.age))}</span>` : "")),
   ].join("");
   const disks = Array.isArray(host.disks) && host.disks.length
-    ? `<table class="tbl" style="margin-top:10px"><tr><th>Disk</th><th>Voľné</th><th>Celkom</th><th class="num">Použité</th></tr>${host.disks.map((x) => {
+    ? `<div class="an-scroll" style="margin-top:10px"><table class="tbl"><tr><th>Disk</th><th>Voľné</th><th>Celkom</th><th class="num">Použité</th></tr>${host.disks.map((x) => {
       if (!x || typeof x !== "object") return "";
       return `<tr><td class="mono">${esc(x.path ?? "–")}</td><td class="mono">${x.free_mb == null ? qUnknown : `${qnum(qn(x.free_mb), 1)} MB`}</td>
         <td class="mono">${x.total_mb == null ? qUnknown : `${qnum(qn(x.total_mb), 1)} MB`}</td>
         <td class="num mono">${x.used_pct == null ? qUnknown : `${qnum(qn(x.used_pct), 1)} %`}${x.error ? ` <span class="down">${esc(x.error)}</span>` : ""}</td></tr>`;
-    }).join("")}</table>` : "";
+    }).join("")}</table></div>` : "";
   const units = qUnits(res);
   const shared = (u) => {
     if (u.shared === true) return true;
@@ -1398,7 +1635,7 @@ function renderQualityResources(d, m) {
     return ["shared", "browser", "gateway", "inspector", "scanner"].includes(raw);
   };
   const unitsTable = units.length
-    ? `<table class="tbl" style="margin-top:12px"><tr><th>Jednotka / zdieľané</th><th>Stav</th><th class="num">CPU</th><th class="num">Pamäť</th><th class="num">Špička / limit</th><th class="num">CPU čas</th><th class="num">Úlohy</th><th>Reštarty</th><th>Zdroje</th></tr>${units.map((u) => {
+    ? `<div class="an-scroll" style="margin-top:12px"><table class="tbl"><tr><th>Jednotka / zdieľané</th><th>Stav</th><th class="num">CPU</th><th class="num">Pamäť</th><th class="num">Špička / limit</th><th class="num">CPU čas</th><th class="num">Úlohy</th><th>Reštarty</th><th>Zdroje</th></tr>${units.map((u) => {
       const srcs = Array.isArray(u.sources) ? u.sources : Array.isArray(u.bookmakers) ? u.bookmakers : null;
       return `<tr><td class="mono">${esc(u.label ?? u.name ?? "–")}${shared(u) ? ' <span class="tag rs">zdieľané</span>' : ""}${u.name && u.label && u.name !== u.label ? `<div class="dim">${esc(u.name)}</div>` : ""}</td>
         <td>${esc(u.active ?? "–")} ${u.sub ? `<span class="dim">${esc(u.sub)}</span>` : ""}</td>
@@ -1409,7 +1646,7 @@ function renderQualityResources(d, m) {
         <td class="num mono">${qnum(qn(u.tasks))}</td>
         <td class="mono">${qnum(qn(u.restarts))}</td>
         <td class="dim">${srcs && srcs.length ? esc(srcs.join(", ")) : "–"}</td></tr>`;
-    }).join("")}</table>`
+    }).join("")}</table></div>`
     : '<p class="note" style="margin-top:10px">Jednotky hosta nie sú dostupné.</p>';
   let histTable = "";
   if (res.history && typeof res.history === "object") {
@@ -1417,7 +1654,7 @@ function renderQualityResources(d, m) {
     const rows = entries.filter(([, v]) => v && typeof v === "object")
       .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${qPairs(v)}</td></tr>`).join("");
     if (rows) histTable = `<div class="col-title" style="margin-top:12px">História (per stávkovka)</div>
-      <table class="tbl"><tr><th>Kanál</th><th>Polia</th></tr>${rows}</table>`;
+      <div class="an-scroll"><table class="tbl"><tr><th>Kanál</th><th>Polia</th></tr>${rows}</table></div>`;
   }
   let procTable = "";
   if (res.processing && typeof res.processing === "object") {
@@ -1425,7 +1662,7 @@ function renderQualityResources(d, m) {
     const entries = nested ? Object.entries(res.processing).filter(([, v]) => v && typeof v === "object") : [["spolu", res.processing]];
     const rows = entries.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${qPairs(v)}</td></tr>`).join("");
     if (rows) procTable = `<div class="col-title" style="margin-top:12px">Spracovanie</div>
-      <table class="tbl"><tr><th>Kanál / fáza</th><th>Polia</th></tr>${rows}</table>`;
+      <div class="an-scroll"><table class="tbl"><tr><th>Kanál / fáza</th><th>Polia</th></tr>${rows}</table></div>`;
   }
   const alerts = Array.isArray(host.alerts) && host.alerts.length
     ? `<div class="banner warn" style="margin-top:10px">${esc(host.alerts.join(" · "))}</div>` : "";
@@ -1561,10 +1798,21 @@ function renderQualityHistory(m) {
 
 function renderBooksView() {
   if (S.route.view !== "books") return;
-  if (!$("#booklist")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
+  if (!$("#booklist")) $("#app").innerHTML = `<div class="ws">${sourcesSubnavHtml("books")}<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
     <b>Prijaté</b> = čo dashboard naozaj má (zjednotené cez všetky prúdy). <b>Úplnosť ponuky stávkovky sa neoveruje</b>: pri prúde je len zhoda s rozsahom,
     ktorý sám deklaroval. Rodina pre arbitráž platí len z registra, <span class="mono">--family</span> alebo súboru producentov; deklarácia servera sa len zobrazuje.</p></div>
-    <div class="card" style="padding:0"><table class="tbl" id="booklist"></table></div></div></div>`;
+    <div class="card card-flush"><div class="an-scroll" id="booklist-wrap"><table class="tbl" id="booklist"></table></div></div></div></div></div>`;
+  const el = $("#booklist");
+  if (!el) return;
+  const wrap = $("#booklist-wrap");
+  const prevScrollLeft = wrap ? wrap.scrollLeft : 0;
+  const openDetails = new Set();
+  if (typeof el.querySelectorAll === "function") {
+    for (const d of el.querySelectorAll("details[open]")) {
+      const k = d.getAttribute?.("data-bk-details") ?? d.dataset?.bkDetails;
+      if (k) openDetails.add(k);
+    }
+  }
   const rows = S.books.map((b) => {
     const c = b.coverage || {}, f = b.family_info || {};
     const claims = Object.entries(f.claims || {}).map(([k, v]) => `${v} (${FAM_ORIGIN[k] || k})`).join(", ");
@@ -1582,19 +1830,37 @@ function renderBooksView() {
   }).join("");
   const html = `<tr><th>Stávkovka</th><th>Stav</th><th>Rodina (arbitráž)</th><th>Prúdy · rozsah zdroja</th><th class="num">Zápasy</th><th class="num">Trhy</th><th class="num">Vyradené z./trhy</th><th></th></tr>${rows ||
     '<tr><td colspan="8" class="note">Žiadna stávkovka – pripojte server alebo export.</td></tr>'}`;
-  const el = $("#booklist");
-  if (el.innerHTML !== html) el.innerHTML = html;
+  if (el.innerHTML !== html) {
+    el.innerHTML = html;
+    if (openDetails.size && typeof el.querySelectorAll === "function") {
+      for (const d of el.querySelectorAll("details[data-bk-details]")) {
+        const k = d.getAttribute?.("data-bk-details") ?? d.dataset?.bkDetails;
+        if (k && openDetails.has(k)) d.open = true;
+      }
+    }
+    if (wrap && prevScrollLeft) wrap.scrollLeft = prevScrollLeft;
+  }
+}
+
+function syncOddsBookSelect() {
+  const sel = $("#oddsbk");
+  if (!sel) return;
+  const bk = S.route.bk;
+  const opts = (bk ? "" : "<option>–</option>")
+    + S.books.map((b) => `<option value="${esc(b.bookmaker)}"${b.bookmaker === bk ? " selected" : ""}>${esc(b.name)}</option>`).join("");
+  if (sel.innerHTML !== opts) sel.innerHTML = opts;
 }
 
 function renderOddsShell() {
   const bk = S.route.bk;
   if (S.odds.bk !== bk) S.odds = { bk, q: "", list: null, total: 0, res: null, resMissing: false };
   const opts = S.books.map((b) => `<option value="${esc(b.bookmaker)}"${b.bookmaker === bk ? " selected" : ""}>${esc(b.name)}</option>`).join("");
-  $("#app").innerHTML = `<section class="ws"><div class="ws-bar"><h1>Zjednotené kurzy</h1>
+  $("#app").innerHTML = `<section class="ws">${sourcesSubnavHtml("odds")}<div class="ws-bar"><h1>Zjednotené kurzy</h1>
       <select class="sel" id="oddsbk">${bk ? "" : "<option>–</option>"}${opts}</select>
+      ${bk ? `<span class="chip mono">${esc(bk)}</span>` : ""}
       <label class="search" style="max-width:340px">${I.search}<input id="oddsq" placeholder="Hľadať zápas, tím, súťaž, ID…" autocomplete="off"></label>
       <span class="muted" id="oddscount"></span><span class="spacer"></span>
-      <span class="note">trh vyberá najčerstejší dostupný prúd; priorita servera rozhoduje len pri rovnakom čase</span></div>
+      <span class="note">trh vyberá najčerstvejší dostupný prúd; priorita servera rozhoduje len pri rovnakom čase</span></div>
     <div class="cols odds"><aside class="col"><div class="scroll"><div id="oddslist"><div class="feed-foot">Načítavam…</div></div></div></aside>
       <section class="col"><div class="scroll"><div id="oddsres" class="detail-body"></div></div></section></div></section>`;
   $("#oddsq").value = S.odds.q;
@@ -1658,8 +1924,8 @@ function renderOddsRes() {
       <div class="meta"><span class="mono">${esc(d.bookmaker)} · ${esc(d.id)}</span>${d.header ? `<span>hlavička z <b class="mono">${esc(d.header)}</b></span>` : ""}</div></div>
     ${d.reason ? `<div class="banner bad">${I.warn}<div><b>${esc(RES_WHY[d.reason] || d.reason)}</b> – zápas sa do arbitráže nepoužije.<div class="dim">${esc(d.detail || "")}</div></div></div>` : ""}
     ${d.fixture_rejection ? `<div class="banner warn">${I.warn}<div>${esc(FIXTURE_WHY[d.fixture_rejection] || d.fixture_rejection)}</div></div>` : ""}
-    <div><div class="col-title">Prúdy so zápasom</div><table class="tbl"><tr><th>Prúd (server/inštancia/zdroj)</th><th>Dostupnosť</th><th></th><th>Potvrdené</th><th class="num">Trhy</th><th class="num">Priorita</th><th></th></tr>${carriers}</table></div>
-    ${excl ? `<div><div class="col-title">Vyradené trhy</div><table class="tbl"><tr><th>Trh</th><th>Dôvod</th><th>Kópie</th></tr>${excl}</table></div>` : ""}
+    <div><div class="col-title">Prúdy so zápasom</div><div class="an-scroll"><table class="tbl"><tr><th>Prúd (server/inštancia/zdroj)</th><th>Dostupnosť</th><th></th><th>Potvrdené</th><th class="num">Trhy</th><th class="num">Priorita</th><th></th></tr>${carriers}</table></div></div>
+    ${excl ? `<div><div class="col-title">Vyradené trhy</div><div class="an-scroll"><table class="tbl"><tr><th>Trh</th><th>Dôvod</th><th>Kópie</th></tr>${excl}</table></div></div>` : ""}
     <div><div class="col-title">Zjednotené trhy (${d.markets.length})</div><div class="grp open"><div class="grp-b" style="border:0">${markets || '<div class="mk note">žiadny trh</div>'}</div></div></div>`;
 }
 
@@ -1679,6 +1945,7 @@ function buildWorkspace(bk) {
   S.ff = c ? c.ff : { sport: "", mode: "all", group: "", onlyEv: false };
   S.diag = null; domQ = []; domFull = false;
   $("#app").innerHTML = `<section class="ws">
+    ${sourcesSubnavHtml("b")}
     <div class="ws-bar" id="wsbar"></div>
     <div class="cols" id="cols" data-pane="${S.pane}">
       <aside class="col nav">
@@ -2879,54 +3146,371 @@ function collectExecutionFromForm(form) {
   };
 }
 
+// ------------------------------------------------------------------ Smart Telegram v2 (striktne lazy fetch)
+
+const TELEGRAM_V2_DEFAULTS = {
+  alerts_enabled: true,
+  quiet_hours_enabled: true,
+  active_hours_start: "08:00",
+  active_hours_end: "22:00",
+  two_leg_only: true,
+  block_high_risk_pairs: true,
+  blocked_pairs: ["Stake × Synottip"],
+  enforce_daily_limit: true,
+  min_ttl_sec: 5.0,
+  return_dedup_cooldown_sec: 3600,
+  roi_jump_delta_pct: 3.0,
+  manual_review: true,
+  digest_enabled: true,
+  digest_morning_enabled: true,
+  digest_morning_time: "08:05",
+  digest_evening_enabled: true,
+  digest_evening_time: "21:55",
+};
+
+function tgV2EffectiveConfig() {
+  return {
+    ...TELEGRAM_V2_DEFAULTS,
+    ...(S.telegramV2.defaults || {}),
+    ...(S.telegramV2.config || {}),
+  };
+}
+
+function tgSafeText(val) {
+  if (val == null) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (typeof val === "object") {
+    if (typeof val.message === "string" && val.message) return val.message;
+    if (typeof val.error === "string" && val.error) return val.error;
+    try { return JSON.stringify(val); } catch { return ""; }
+  }
+  return "";
+}
+
+function formatTelegramDigestSchedule(schedule) {
+  if (typeof schedule === "string") {
+    const s = schedule.trim();
+    return s || "–";
+  }
+  if (!schedule || typeof schedule !== "object" || Array.isArray(schedule)) return "–";
+  const slots = [];
+  const morning = typeof schedule.morning === "string" ? schedule.morning.trim() : "";
+  const evening = typeof schedule.evening === "string" ? schedule.evening.trim() : "";
+  if (schedule.morning_enabled !== false && morning) slots.push(`ráno ${morning}`);
+  if (schedule.evening_enabled !== false && evening) slots.push(`večer ${evening}`);
+  const base = slots.length ? slots.join(" · ") : "vypnuté";
+  const tz = typeof schedule.timezone === "string" ? schedule.timezone.trim() : "";
+  return tz ? `${base} (${tz})` : base;
+}
+
+function renderTelegramV2Body() {
+  const host = $("#telegram-v2-body");
+  if (!host) return;
+  const st = S.telegramV2;
+  const cfg = tgV2EffectiveConfig();
+  const pairsText = Array.isArray(cfg.blocked_pairs) ? cfg.blocked_pairs.join(", ") : "";
+  const dig = st.telemetry?.digest && typeof st.telemetry.digest === "object" ? st.telemetry.digest : null;
+  const digSchedule = dig ? formatTelegramDigestSchedule(dig.schedule) : "–";
+  const digSent = dig && Number.isFinite(Number(dig.sent_count)) ? Number(dig.sent_count) : 0;
+  const digFailed = dig && Number.isFinite(Number(dig.failed_count)) ? Number(dig.failed_count) : 0;
+  const digLastAt = dig && dig.last_digest_at != null && Number.isFinite(Number(dig.last_digest_at))
+    ? esc(fmtFull(Number(dig.last_digest_at))) : "–";
+  const digNextAt = dig && dig.next_digest_at != null && Number.isFinite(Number(dig.next_digest_at))
+    ? esc(fmtFull(Number(dig.next_digest_at))) : "–";
+  const digLastSlot = dig ? tgSafeText(dig.last_digest_slot) : "";
+  const digNextSlot = dig ? tgSafeText(dig.next_digest_slot) : "";
+  const digLastError = dig ? tgSafeText(dig.last_error) : "";
+  const digHtml = dig ? `<div class="pol-block tg-digest-meta">
+      <div class="pol-block-head"><b>Stav súhrnov (digest)</b></div>
+      <div class="note mono">Plán: ${esc(digSchedule)}${dig.enabled === false ? " (súhrny vypnuté)" : ""} · odoslané: ${esc(digSent)} · zlyhané: ${esc(digFailed)} · posledný: ${digLastAt}${digLastSlot ? ` (${esc(digLastSlot)})` : ""} · ďalší: ${digNextAt}${digNextSlot ? ` (${esc(digNextSlot)})` : ""}${digLastError ? ` · chyba: ${esc(digLastError)}` : ""}</div>
+    </div>` : "";
+  const cfgBadge = st.configured === true
+    ? '<span class="tag ok">Telegram nakonfigurovaný</span>'
+    : st.configured === false
+      ? '<span class="tag stale">Telegram nekonfigurovaný (env)</span>'
+      : st.unavailable
+        ? '<span class="tag warn">API neaktívne (404)</span>'
+        : '<span class="tag stale">Nenačítané</span>';
+
+  host.innerHTML = `<form class="pol-form tg-v2-form" id="telegram-v2-form">
+    <div class="tg-v2-top">
+      ${cfgBadge}
+      <span class="note">Token a chat_id sú výhradne v premenných prostredia servera (nikdy sa neposielajú cez UI).</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-sm" id="tg-v2-refresh" ${st.loading ? "disabled" : ""}>${st.loading ? "Načítavam…" : "Obnoviť z API"}</button>
+    </div>
+    ${st.statusText ? `<div class="banner ${st.statusCls || "info"}" id="tg-v2-status" role="status">${esc(st.statusText)}</div>` : '<div id="tg-v2-status"></div>'}
+    <div class="tg-v2-grid">
+      <div class="pol-block">
+        <div class="pol-block-head"><b>Upozornenia &amp; tiché hodiny (Europe/Bratislava)</b></div>
+        <div class="tg-v2-checks">
+          <label class="chk"><input type="checkbox" name="alerts_enabled" ${cfg.alerts_enabled ? "checked" : ""}> Upozornenia zapnuté</label>
+          <label class="chk"><input type="checkbox" name="quiet_hours_enabled" ${cfg.quiet_hours_enabled ? "checked" : ""}> Tiché hodiny aktívne</label>
+          <label class="chk"><input type="checkbox" name="manual_review" ${cfg.manual_review ? "checked" : ""}> Povoliť ručnú kontrolu (manual review)</label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field">Aktívne od<input type="time" name="active_hours_start" value="${esc(cfg.active_hours_start)}" required></label>
+          <label class="field">Aktívne do<input type="time" name="active_hours_end" value="${esc(cfg.active_hours_end)}" required></label>
+        </div>
+      </div>
+
+      <div class="pol-block">
+        <div class="pol-block-head"><b>Brány kvality &amp; deduplikácia</b></div>
+        <div class="tg-v2-checks">
+          <label class="chk"><input type="checkbox" name="two_leg_only" ${cfg.two_leg_only ? "checked" : ""}> Iba 2 nohy</label>
+          <label class="chk"><input type="checkbox" name="block_high_risk_pairs" ${cfg.block_high_risk_pairs ? "checked" : ""}> Blokovať rizikové páry (2× bez online storna)</label>
+          <label class="chk"><input type="checkbox" name="enforce_daily_limit" ${cfg.enforce_daily_limit ? "checked" : ""}> Vynútiť denný limit</label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field">Min. TTL (s)<input type="number" name="min_ttl_sec" min="0" max="60" step="0.5" value="${esc(cfg.min_ttl_sec)}"></label>
+          <label class="field">Cooldown návratu (s)<input type="number" name="return_dedup_cooldown_sec" min="0" max="86400" step="1" value="${esc(cfg.return_dedup_cooldown_sec)}"></label>
+          <label class="field">Skok ROI (%)<input type="number" name="roi_jump_delta_pct" min="0" max="50" step="0.5" value="${esc(cfg.roi_jump_delta_pct)}"></label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field tg-v2-wide">Blokované páry (oddelené čiarkou)<input type="text" name="blocked_pairs" value="${esc(pairsText)}" placeholder="Stake × Synottip"></label>
+        </div>
+      </div>
+
+      <div class="pol-block">
+        <div class="pol-block-head"><b>Denné súhrny (digest)</b></div>
+        <div class="tg-v2-checks">
+          <label class="chk"><input type="checkbox" name="digest_enabled" ${cfg.digest_enabled ? "checked" : ""}> Súhrny zapnuté</label>
+          <label class="chk"><input type="checkbox" name="digest_morning_enabled" ${cfg.digest_morning_enabled ? "checked" : ""}> Ranný súhrn</label>
+          <label class="chk"><input type="checkbox" name="digest_evening_enabled" ${cfg.digest_evening_enabled ? "checked" : ""}> Večerný súhrn</label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field">Ranný čas<input type="time" name="digest_morning_time" value="${esc(cfg.digest_morning_time)}" required></label>
+          <label class="field">Večerný čas<input type="time" name="digest_evening_time" value="${esc(cfg.digest_evening_time)}" required></label>
+        </div>
+      </div>
+    </div>
+    ${digHtml}
+    <div class="pol-actions">
+      <button type="submit" class="btn primary" id="tg-v2-save" ${st.saving || st.unavailable ? "disabled" : ""}>${st.saving ? "Ukladám…" : "Uložiť nastavenia Telegram v2"}</button>
+      <span class="note">Uloženie okamžite aplikuje pravidlá bez odoslania živej správy.</span>
+    </div>
+  </form>`;
+
+  const refBtn = host.querySelector?.("#tg-v2-refresh");
+  if (refBtn && typeof refBtn.addEventListener === "function") {
+    refBtn.addEventListener("click", () => loadTelegramV2Config(true));
+  }
+  const form = host.querySelector?.("#telegram-v2-form");
+  if (form && typeof form.addEventListener === "function") {
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      saveTelegramV2Config(form);
+    });
+  }
+}
+
+async function loadTelegramV2Config(force = false) {
+  const st = S.telegramV2;
+  if (st.loading || (st.loaded && !force)) return;
+  st.loading = true;
+  st.statusText = "";
+  st.statusCls = "";
+  renderTelegramV2Body();
+  try {
+    const res = await fetch("/api/telegram/config", { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 404) {
+      st.unavailable = true;
+      st.loaded = true;
+      st.configured = null;
+      st.statusCls = "warn";
+      st.statusText = "Telegram v2 API zatiaľ nie je aktívne na tomto serveri";
+    } else if (!res.ok) {
+      st.statusCls = "bad";
+      st.statusText = `Chyba načítania (HTTP ${res.status}): ${data.detail || data.error || "neznáma chyba"}`;
+    } else {
+      st.unavailable = false;
+      st.loaded = true;
+      st.configured = typeof data.configured === "boolean" ? data.configured : null;
+      if (data.defaults && typeof data.defaults === "object") st.defaults = data.defaults;
+      if (data.config && typeof data.config === "object") st.config = data.config;
+      st.telemetry = data.telemetry || null;
+      st.statusText = "";
+      st.statusCls = "";
+    }
+  } catch (err) {
+    st.statusCls = "bad";
+    st.statusText = `Konfiguráciu Telegramu sa nepodarilo načítať: ${err?.message || "chyba siete"}`;
+  } finally {
+    st.loading = false;
+    renderTelegramV2Body();
+  }
+}
+
+function collectTelegramV2FromForm(form) {
+  const chk = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+  const str = (name) => String(form.querySelector(`[name="${name}"]`)?.value ?? "").trim();
+  const num = (name, fallback) => {
+    const raw = form.querySelector(`[name="${name}"]`)?.value;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const pairsRaw = str("blocked_pairs");
+  const blocked_pairs = pairsRaw ? pairsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  return {
+    alerts_enabled: chk("alerts_enabled"),
+    quiet_hours_enabled: chk("quiet_hours_enabled"),
+    active_hours_start: str("active_hours_start") || TELEGRAM_V2_DEFAULTS.active_hours_start,
+    active_hours_end: str("active_hours_end") || TELEGRAM_V2_DEFAULTS.active_hours_end,
+    two_leg_only: chk("two_leg_only"),
+    block_high_risk_pairs: chk("block_high_risk_pairs"),
+    blocked_pairs,
+    enforce_daily_limit: chk("enforce_daily_limit"),
+    min_ttl_sec: num("min_ttl_sec", TELEGRAM_V2_DEFAULTS.min_ttl_sec),
+    return_dedup_cooldown_sec: Math.round(num("return_dedup_cooldown_sec", TELEGRAM_V2_DEFAULTS.return_dedup_cooldown_sec)),
+    roi_jump_delta_pct: num("roi_jump_delta_pct", TELEGRAM_V2_DEFAULTS.roi_jump_delta_pct),
+    manual_review: chk("manual_review"),
+    digest_enabled: chk("digest_enabled"),
+    digest_morning_enabled: chk("digest_morning_enabled"),
+    digest_morning_time: str("digest_morning_time") || TELEGRAM_V2_DEFAULTS.digest_morning_time,
+    digest_evening_enabled: chk("digest_evening_enabled"),
+    digest_evening_time: str("digest_evening_time") || TELEGRAM_V2_DEFAULTS.digest_evening_time,
+  };
+}
+
+async function saveTelegramV2Config(form) {
+  const st = S.telegramV2;
+  if (st.saving) return;
+  const payload = collectTelegramV2FromForm(form);
+  if (payload.quiet_hours_enabled && payload.active_hours_start === payload.active_hours_end) {
+    st.statusCls = "bad";
+    st.statusText = "Aktívne hodiny: čas začiatku a konca sa nesmú zhodovať.";
+    renderTelegramV2Body();
+    return;
+  }
+  if (payload.digest_enabled && payload.digest_morning_enabled && payload.digest_evening_enabled
+      && payload.digest_morning_time === payload.digest_evening_time) {
+    st.statusCls = "bad";
+    st.statusText = "Súhrny: ranný a večerný čas sa nesmú zhodovať.";
+    renderTelegramV2Body();
+    return;
+  }
+  if (payload.min_ttl_sec < 0 || payload.min_ttl_sec > 60
+      || payload.return_dedup_cooldown_sec < 0 || payload.return_dedup_cooldown_sec > 86400
+      || payload.roi_jump_delta_pct < 0 || payload.roi_jump_delta_pct > 50) {
+    st.statusCls = "bad";
+    st.statusText = "Skontrolujte číselné rozsahy (TTL 0–60 s, cooldown 0–86400 s, skok ROI 0–50 %).";
+    renderTelegramV2Body();
+    return;
+  }
+  st.saving = true;
+  st.config = payload;
+  st.statusText = "";
+  st.statusCls = "";
+  renderTelegramV2Body();
+  try {
+    const res = await fetch("/api/telegram/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 404) {
+      st.unavailable = true;
+      st.statusCls = "warn";
+      st.statusText = "Telegram v2 API zatiaľ nie je aktívne na tomto serveri";
+    } else if (!res.ok || data.ok === false) {
+      st.statusCls = "bad";
+      st.statusText = `Uloženie zlyhalo (HTTP ${res.status}): ${data.detail || data.error || "neplatné dáta"}`;
+    } else {
+      st.unavailable = false;
+      st.loaded = true;
+      if (typeof data.configured === "boolean") st.configured = data.configured;
+      if (data.config && typeof data.config === "object") st.config = data.config;
+      if (data.defaults && typeof data.defaults === "object") st.defaults = data.defaults;
+      if (data.telemetry) st.telemetry = data.telemetry;
+      st.statusCls = "ok";
+      st.statusText = "Nastavenia Telegram v2 uložené (bez odoslania živej správy).";
+    }
+  } catch (err) {
+    st.statusCls = "bad";
+    st.statusText = `Uloženie sa nepodarilo odoslať: ${err?.message || "chyba siete"}`;
+  } finally {
+    st.saving = false;
+    renderTelegramV2Body();
+  }
+}
+
 // ------------------------------------------------------------------ arbitráž
 
 // Jedna stabilná príležitosť = skupina epizód s rovnakým kľúčom. Aktívne epizódy žijú v stave
 // /api/arb; história (vrátane zaniknutých epizód) príde z /api/arb/history. Nikdy sa nemieša:
 // zaniknutá epizóda sa nikdy nerenderuje ako akčná a nemá tlačidlá ani odkazy na stávky.
 function renderArbShell() {
-  $("#app").innerHTML = `<div class="arb"><div class="arb-in">
-    <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
-    <details class="card" id="rules-panel" hidden><summary>Pravidlá ručného podania, rizikové páry a predvoľby</summary>
-      <form class="pol-form" id="plan-rules"></form>
-      <p class="note">Čas Bratislavy. Nula vypína finančný limit, odstup alebo prah latencie. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
-    </details>
-    <details class="card" id="arb-analytics-panel"><summary>Analytika príležitostí, scorecard a simulácia</summary>
-      <div class="ctl an-arb-actions">
-        <button type="button" class="btn" id="load-analytics">Načítať analytiku (len na čítanie)</button>
-        <a class="btn" href="#/analytics">Otvoriť celú sekciu Analytika</a>
-      </div>
-      <div id="analytics-body"></div>
-    </details>
-    <div class="card" id="manual-calc" hidden></div>
-    <div class="card ctl" id="profile-tools">
-      <label class="field">Profil Chrome<select id="profile-book">
-        <option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option>
-        <option>Tipos</option><option value="Synottip">SYNOTtip</option>
-        <option>Stake</option><option value="TipsportSK">Tipsport</option>
-      </select></label>
-      <button type="button" class="btn" data-tool="profile">Otvoriť profil</button>
-      <button type="button" class="btn" data-tool="preview">Test HUD (ukážka)</button>
-      <button type="button" class="btn" id="open-support-matrix">Matica podpory &amp; telemetria</button>
-      <span id="arb-helper-inline" class="chip"></span>
-      <span class="note" role="status">Prihlásenie je ručné. Ukážka nepoužíva účet ani živé kurzy.</span>
-      <label class="chk" style="flex-basis:100%" title="Klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.">
-        <input type="checkbox" id="arb-optin-empty-slip" data-optin-empty-slip disabled>
-        <span>Prázdny tiket v profile (opt-in, predvolene vypnuté): klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.</span>
-      </label>
+  $("#app").innerHTML = `<div class="arb"><div class="arb-in arb-workspace">
+    <div class="card arb-cmd" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
+    <div class="arb-drawers" id="arb-drawers">
+      <details class="card arb-drawer" id="rules-panel" hidden><summary class="arb-drawer-sum">Pravidlá &amp; limity R16</summary>
+        <form class="pol-form" id="plan-rules"></form>
+        <p class="note">Čas Bratislavy. Nula vypína finančný limit, odstup alebo prah latencie. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
+      </details>
+      <details class="card arb-drawer" id="telegram-v2-panel"><summary class="arb-drawer-sum">Telegram v2 &amp; tiché hodiny</summary>
+        <div id="telegram-v2-body"></div>
+      </details>
+      <details class="card arb-drawer" id="profile-tools"><summary class="arb-drawer-sum"><span>Chrome &amp; pomocník</span><span id="arb-helper-inline" class="chip"></span></summary>
+        <div class="arb-tools-body">
+          <div class="ctl">
+            <label class="field">Profil Chrome<select id="profile-book">
+              <option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option>
+              <option>Tipos</option><option value="Synottip">SYNOTtip</option>
+              <option>Stake</option><option value="TipsportSK">Tipsport</option>
+              <option value="MonacoBetSK">MonacoBet</option>
+            </select></label>
+            <button type="button" class="btn" data-tool="profile">Otvoriť profil</button>
+            <button type="button" class="btn" data-tool="preview">Test HUD (ukážka)</button>
+            <button type="button" class="btn" id="open-support-matrix">Matica podpory &amp; telemetria</button>
+            <span class="note" role="status">Prihlásenie je ručné. Ukážka nepoužíva účet ani živé kurzy.</span>
+          </div>
+          <div class="arb-optin-stack">
+            <div class="arb-optin-item">
+              <label class="chk" title="Klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.">
+                <input type="checkbox" id="arb-optin-empty-slip" data-optin-empty-slip disabled>
+                <span>Prázdny tiket v profile (opt-in, predvolene vypnuté): klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.</span>
+              </label>
+              <span class="tag stale" data-optin-empty-slip-status>pomocník nepodporuje / stráž prázdneho tiketu vypnutá</span>
+            </div>
+            <div class="arb-optin-item">
+              <label class="chk" title="Vpíše len celé eurá do poľa vkladu IBA na overenom prázdnom/jednonohovom tikete a nikdy nepodáva tiket.">
+                <input type="checkbox" id="arb-optin-stake-input" data-optin-stake-input disabled>
+                <span>Predvyplnenie poľa vkladu (<code>prefill_stake_input</code>, predvolene vypnuté): vpíše len celé eurá na overenom prázdnom tikete a nikdy nepodáva tiket.</span>
+              </label>
+              <span class="tag stale" data-optin-stake-input-status>pomocník nepodporuje / stráž vkladu vypnutá</span>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details class="card arb-drawer" id="arb-analytics-panel"><summary class="arb-drawer-sum">Analytika príležitostí</summary>
+        <div class="ctl an-arb-actions">
+          <button type="button" class="btn" id="load-analytics">Načítať analytiku (len na čítanie)</button>
+          <a class="btn" href="#/analytics">Otvoriť celú sekciu Analytika</a>
+        </div>
+        <div id="analytics-body"></div>
+      </details>
     </div>
-    <div class="card" id="arbfilters">
-      <div class="ctl" id="arbflt">
+    <div class="card" id="manual-calc" hidden></div>
+    <div class="card arb-filters-card" id="arbfilters">
+      <div class="ctl arb-flt-bar" id="arbflt">
         <div class="seg" id="afmode"><button data-v="all">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
-        <label class="field">Min. zisk %<input id="afmin" type="number" step="0.1" min="0" value="${esc(S.af.min)}" placeholder="0"></label>
-        <label class="field" title="Skóre dôkazov 0–100, nie pravdepodobnosť. Filter mení iba zobrazenie.">Minimálna istota párovania %
+        <label class="field arb-fld-sm">Min. %<input id="afmin" type="number" step="0.1" min="0" value="${esc(S.af.min)}" placeholder="0"></label>
+        <label class="field arb-fld-conf" title="Skóre dôkazov 0–100, nie pravdepodobnosť. Filter mení iba zobrazenie.">Istota %
           <span class="conf-ctl"><input id="afconf" type="number" step="1" min="0" max="100" value="${esc(S.af.conf)}" placeholder="0">
           <input id="afconfr" type="range" min="0" max="100" step="1" value="${esc(S.af.conf === "" ? "0" : S.af.conf)}" aria-label="Minimálna istota párovania"></span></label>
-        <label class="field">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa zisku</option><option value="conf">podľa istoty párovania</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
-        <label class="chk" id="afrealizable-wrap" title="Zobrazí iba príležitosti, ktoré prešli matematickou platnosťou, overením aj technickou realizovateľnosťou."><input type="checkbox" id="afrealizable" ${S.af.onlyRealizable ? "checked" : ""}> Zobraziť iba realizovateľné</label>
-        <span class="spacer"></span><span class="muted" id="afcount"></span>
+        <label class="field arb-fld-sort">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa zisku</option><option value="conf">podľa istoty párovania</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
+        <label class="chk" id="afrealizable-wrap" title="Zobrazí iba príležitosti, ktoré prešli matematickou platnosťou, overením aj technickou realizovateľnosťou."><input type="checkbox" id="afrealizable" ${S.af.onlyRealizable ? "checked" : ""}> Iba realizovateľné</label>
+        <span class="spacer"></span><span class="muted mono arb-flt-cnt" id="afcount"></span>
       </div>
-      <div class="ctl" style="margin-top:8px">
+    </div>
+    <div class="arb-sec-head"><h3>Aktívne príležitosti</h3></div>
+    <div id="arblist" class="arb-list"></div>
+    <div class="arb-sec-head arb-sec-hist"><h3>História príležitostí</h3></div>
+    <div class="card hist-filters" id="histfilters">
+      <div class="ctl">
         <label class="field">Hľadať v histórii<input id="hfq" type="search" value="${esc(S.hist.q)}" placeholder="zápas, liga, stávkovka, trh…"></label>
         <label class="field">Stav epizód<select class="sel" id="hfstate"><option value="terminated">Ukončené (bez aktívnych)</option><option value="all">Všetky epizódy</option><option value="active">Len aktívne</option><option value="invalid">Zaniknuté</option><option value="interrupted">Prerušené</option></select></label>
         <label class="field">Dôvod konca<select class="sel" id="hfend"><option value="all">Všetky konce</option><option value="expired">Expirované</option><option value="ended">Ukončené</option><option value="rejected">Zamietnuté</option><option value="active">Aktívne</option><option value="interrupted">Prerušené</option></select></label>
@@ -2939,13 +3523,14 @@ function renderArbShell() {
       </div>
       <p class="note" style="margin:6px 0 0">V histórii môžete hodnotiť pravidlá aj zhodu zápasu. Hodnotenie nemení pravidlá ani aktívne príležitosti.</p>
     </div>
-    <h3 style="margin:2px 0 0">Aktívne príležitosti</h3>
-    <div id="arblist" style="display:flex;flex-direction:column;gap:10px"></div>
-    <h3 style="margin:10px 0 0">História príležitostí</h3>
     <div id="histbody"><div class="card"><div class="feed-foot">Načítavam históriu…</div></div></div>
   </div></div>`;
   segSet($("#afmode"), S.af.mode); $("#afsort").value = S.af.sort;
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
+  renderTelegramV2Body();
+  $("#telegram-v2-panel")?.addEventListener?.("toggle", (ev) => {
+    if (ev.currentTarget?.open && !S.telegramV2.loaded) loadTelegramV2Config(false);
+  });
   $('#load-analytics').onclick = async function () {
     this.disabled = true;
     try { await loadAnalyticsTab('history', true); }
@@ -2970,7 +3555,7 @@ function renderArbShell() {
   $('#arblist').addEventListener('click', event => {
     const prepBtn = event.target.closest('[data-open-prep]');
     if (prepBtn) {
-      globalThis.PrepPanel?.openPrepPanel?.(prepBtn.dataset.openPrep);
+      globalThis.PrepPanel?.openPrepPanel?.(prepBtn.dataset.openPrep, { opener: prepBtn });
       return;
     }
     const button = event.target.closest('[data-calc]');
@@ -2979,8 +3564,11 @@ function renderArbShell() {
     if (!row || !S.arb.execution) return;
     const panel = $('#manual-calc');
     panel.hidden = false;
-    panel.innerHTML = `<button class="btn">Zavrieť prepočet</button> ${esc(row.legs[0].event_name || row.market || '')}`;
-    panel.querySelector('button').onclick = () => { panel.hidden = true; panel.refresh = null; panel.replaceChildren(); };
+    panel._openerEl = button;
+    panel._openerKey = row.key;
+    panel.innerHTML = `<button type="button" class="btn" data-manual-calc-close>Zavrieť prepočet</button> ${esc(row.legs[0].event_name || row.market || '')}`;
+    const closeBtn = panel.querySelector('button');
+    closeBtn.onclick = () => closeManualCalc();
     const ordered = o => Assisted.ordered(o.legs.map(l => ({...l, ...allocLegFor(oppAllocation(o), l)})));
     const legs = ordered(row), policy = JSON.stringify(S.arb.execution);
     const calc = SurebetExecution.mount(panel, legs, S.arb.execution);
@@ -3006,7 +3594,9 @@ function renderArbShell() {
         current.identity_valid_until > n && current.settlement === 'verified' && current.allocation?.guarantee_safe &&
         !prCalc.blocks.length && !legs.some(l => l.bookmaker === 'Stake') && Assisted.hours(a.execution,n));
     };
-    panel.refresh(S.arb,now()); panel.scrollIntoView({block:'center'});
+    panel.refresh(S.arb,now());
+    panel.scrollIntoView?.({block:'center'});
+    focusSafe(closeBtn);
   });
   $("#profile-tools").addEventListener("click", async e => {
     const button = e.target.closest("button[data-tool]");
@@ -3041,8 +3631,9 @@ function renderArbShell() {
   });
   $("#afsort").addEventListener("change", (e) => { S.af.sort = e.target.value; applyActive(); });
   $("#afrealizable")?.addEventListener("change", (e) => { S.af.onlyRealizable = Boolean(e.target.checked); applyActive(); });
-  $("#open-support-matrix")?.addEventListener("click", () => globalThis.PrepPanel?.openSupportModal?.("matrix"));
+  $("#open-support-matrix")?.addEventListener("click", (e) => globalThis.PrepPanel?.openSupportModal?.("matrix", { opener: e.currentTarget }));
   $("#arb-optin-empty-slip")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowEmptySlipPref?.(Boolean(e.target.checked)));
+  $("#arb-optin-stake-input")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowStakeInputPrefillPref?.(Boolean(e.target.checked)));
   globalThis.PrepPanel?.paintHelperBadge?.();
   $("#arbctl").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-act]");
@@ -3188,6 +3779,7 @@ async function imRetryToken(tokIn, btn) {
 function renderArbBody() {
   const a = S.arb, el = $("#arbctl");
   if (!a || !el) return;
+  tickedExpiredProofs.clear();
   const form = $('#plan-rules');
   if (form && a.execution && !form.childElementCount) {
     buildRulesForm(form, a.execution);
@@ -3208,23 +3800,26 @@ function renderArbBody() {
   if (keepInputs) { renderArbStatus(); renderArbList(); return; }
   const minv = $("#arbmin") ? $("#arbmin").value : (a.params.min_profit ?? "");
   const stakev = $("#arbstake") ? $("#arbstake").value : (a.execution?.stake ?? a.params.stake ?? "");
-  el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
-      <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
-        <p class="note" style="margin:0">Akčná je len príležitosť potvrdená čerstvou revalidáciou s presnou alokáciou. Zisk sa počíta z výplat po zaokrúhlení; bez potvrdenia ide o diagnostický odhad, nie garanciu. Telegram môže upozorniť aj na ručnú kontrolu. Stávku vždy potvrdzujete sami.</p>
-        <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
-        ${(el2.excluded || []).length ? `<div class="fams">${el2.excluded.map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo arbitráže: ${esc(x.reason)}</span>`).join("")}</div>` : ""}
-        ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason || "Hľadanie nie je povolené.")}</div></div>` : ""}
-        ${S.arbMsg ? `<div class="banner bad" style="margin-top:8px">${esc(S.arbMsg)}</div>` : ""}
-        ${S.arbNotice ? `<div class="banner info" style="margin-top:8px">${esc(S.arbNotice)}</div>` : ""}
-        ${imPendingBanner()}
+  el.innerHTML = `<div class="arb-cmd-top">
+      <div class="arb-cmd-info">
+        <div class="arb-cmd-title-row">
+          <h3>Ručné hľadanie</h3>
+          <div class="fams arb-cmd-fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}
+            ${(el2.excluded || []).map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo: ${esc(x.reason)}</span>`).join("")}</div>
+        </div>
+        <div id="arbstatus" class="arb-status-inline"></div>
       </div>
-      <div class="ctl">
-        <label class="field">Min. zisk %<input id="arbmin" type="number" step="0.1" value="${esc(minv)}" placeholder="${esc(a.config.min_profit)} / LIVE ${esc(a.config.live_min_profit)}"></label>
-        <label class="field">Vklad spolu<input id="arbstake" type="number" step="1" min="1" value="${esc(stakev)}" placeholder="${esc(a.config.stake)}"></label>
-        <button class="btn primary" data-act="start" ${canStart ? "" : "disabled"} title="${esc(canStart ? "Spustiť hľadanie" : a.running ? "Hľadanie už beží" : el2.reason || "")}">${I.play}Spustiť hľadanie</button>
+      <div class="ctl arb-cmd-inputs">
+        <label class="field arb-fld-sm">Min. zisk %<input id="arbmin" type="number" step="0.1" value="${esc(minv)}" placeholder="${esc(a.config.min_profit)}" title="Predvolené: ${esc(a.config.min_profit)} % / LIVE ${esc(a.config.live_min_profit)} %"></label>
+        <label class="field arb-fld-sm">Vklad spolu<input id="arbstake" type="number" step="1" min="1" value="${esc(stakev)}" placeholder="${esc(a.config.stake)}"></label>
+        <button class="btn primary" data-act="start" ${canStart ? "" : "disabled"} title="${esc(canStart ? "Spustiť hľadanie" : a.running ? "Hľadanie už beží" : el2.reason || "")}">${I.play}Spustiť</button>
         <button class="btn danger" data-act="stop" ${a.running ? "" : "disabled"}>${I.pause}Zastaviť</button>
-      </div></div>
-    <div id="arbstatus" style="margin-top:10px"></div>`;
+      </div>
+    </div>
+    ${!el2.ok ? `<div class="banner warn arb-cmd-alert">${I.warn}<div>${esc(el2.reason || "Hľadanie nie je povolené.")}</div></div>` : ""}
+    ${S.arbMsg ? `<div class="banner bad arb-cmd-alert">${esc(S.arbMsg)}</div>` : ""}
+    ${S.arbNotice ? `<div class="banner info arb-cmd-alert">${esc(S.arbNotice)}</div>` : ""}
+    ${imPendingBanner()}`;
   renderArbStatus();
   renderArbList();
 }
@@ -3234,10 +3829,10 @@ function renderArbStatus() {
   if (!el) return;
   const c = a.counts || {};
   el.innerHTML = a.running
-    ? `<div class="banner info"><span class="conn live"><i></i></span><div>Beží od ${esc(fmtT(a.started_at))} · ${a.runs} behov · posledný ${agoEl(a.last_run)} · nájdené PREMATCH ${c.prematch ?? 0}, LIVE ${c.live ?? 0}</div></div>`
-    : a.runs ? `<div class="banner warn">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
-    : `<div class="note">Hľadanie ešte nebolo spustené.</div>`;
-  if (a.error) el.innerHTML += `<div class="banner bad" style="margin-top:6px">Chyba behu: ${esc(a.error)}</div>`;
+    ? `<div class="arb-run-pill"><span class="conn live"><i></i></span><span>Beží od ${esc(fmtT(a.started_at))} · ${a.runs} behov · posledný ${agoEl(a.last_run)} · PREMATCH <b>${c.prematch ?? 0}</b>, LIVE <b>${c.live ?? 0}</b></span></div>`
+    : a.runs ? `<div class="banner warn arb-cmd-alert">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
+    : `<div class="note">Hľadanie ešte nebolo spustené. Stávku vždy potvrdzujete sami.</div>`;
+  if (a.error) el.innerHTML += `<div class="banner bad arb-cmd-alert">Chyba behu: ${esc(a.error)}</div>`;
   const archive = a.archive_writer;
   if (archive && archive.status !== "ok") {
     const failed = archive.status === "failed";
@@ -3245,7 +3840,7 @@ function renderArbStatus() {
       : archive.quarantined > 0 ? `Nečitateľné zápisy zostali v karanténe na kontrolu: ${archive.quarantined}.`
       : failed ? "Históriu nemožno bezpečne uložiť. Skontrolujte úložisko Inspectora."
       : "História mešká. Čakajúce zápisy sa po obnovení úložiska prenesú automaticky.";
-    el.innerHTML += `<div class="banner ${failed ? "bad" : "warn"}" role="status">${esc(message)}${Number.isInteger(archive.pending) ? ` Čaká: ${archive.pending}.` : ""}</div>`;
+    el.innerHTML += `<div class="banner ${failed ? "bad" : "warn"} arb-cmd-alert" role="status">${esc(message)}${Number.isInteger(archive.pending) ? ` Čaká: ${archive.pending}.` : ""}</div>`;
   }
 }
 // RoundedStakes: allocation_presentation(...) -> worst_payout/profit_pct/profit_eur/states/guarantee_safe.
@@ -3434,7 +4029,11 @@ function paintVotes() {
   for (const box of $$('[data-feedback]')) {
     const saved = votes.get(box.dataset.feedback);
     if (!saved) continue;
-    box.querySelector('[data-saved]').textContent = savedLabels(saved);
+    const lbl = savedLabels(saved);
+    const savedEl = box.querySelector('[data-saved]');
+    if (savedEl) savedEl.textContent = lbl;
+    const sumTag = box.closest?.("details.opp-fb-d")?.querySelector?.("[data-saved-summary]");
+    if (sumTag) sumTag.textContent = lbl;
     for (const b of box.querySelectorAll('[data-vote]')) b.setAttribute('aria-pressed', String(saved[b.dataset.dimension]?.decision === b.dataset.vote));
   }
 }
@@ -3462,11 +4061,85 @@ function pairLegs(o) {
   return o.legs.map(x => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price,
     x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]);
 }
+function captureArbFocus(container) {
+  try {
+    const ae = document.activeElement;
+    if (!ae || ae === document.body || !container?.contains?.(ae)) return null;
+    const oppEl = ae.closest?.(".opp");
+    const oppKey = oppEl?.dataset?.oppKey || oppEl?.getAttribute?.("data-opp-key") || "";
+    if (!oppKey) return null;
+    const det = ae.closest?.("details[data-panel]");
+    const tr = ae.closest?.("tr[data-leg-idx]");
+    return {
+      oppKey,
+      tag: String(ae.tagName || "").toLowerCase(),
+      panel: det?.dataset?.panel || det?.getAttribute?.("data-panel") || "",
+      legIdx: tr?.dataset?.legIdx ?? tr?.getAttribute?.("data-leg-idx") ?? "",
+      openPrep: ae.getAttribute?.("data-open-prep"),
+      calc: ae.getAttribute?.("data-calc"),
+      reval: ae.getAttribute?.("data-reval-opp"),
+      incorrect: ae.getAttribute?.("data-incorrect-match"),
+      vote: ae.getAttribute?.("data-vote"),
+      dim: ae.getAttribute?.("data-dimension"),
+      note: ae.hasAttribute?.("data-note") ? true : false,
+      pair: ae.hasAttribute?.("data-pair") ? true : false,
+      hud: ae.hasAttribute?.("data-hud") ? true : false,
+      slip: ae.hasAttribute?.("data-slip") ? true : false,
+      attempt: ae.getAttribute?.("data-attempt"),
+      href: ae.getAttribute?.("href"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function restoreArbFocus(container, spec) {
+  if (!spec || !container) return;
+  try {
+    const cards = Array.from(container.querySelectorAll?.(".opp") || []);
+    const card = cards.find((c) => (c.dataset?.oppKey || c.getAttribute?.("data-opp-key")) === spec.oppKey);
+    if (!card) return;
+    let target = null;
+    if (spec.tag === "summary" && spec.panel) {
+      target = card.querySelector?.(`details[data-panel="${spec.panel}"] > summary`) || card.querySelector?.(`details[data-panel="${spec.panel}"] summary`);
+    } else if (spec.openPrep != null) {
+      target = card.querySelector?.("[data-open-prep]");
+    } else if (spec.calc != null) {
+      target = card.querySelector?.("[data-calc]");
+    } else if (spec.reval != null) {
+      target = card.querySelector?.("[data-reval-opp]");
+    } else if (spec.incorrect != null) {
+      target = card.querySelector?.("[data-incorrect-match]");
+    } else if (spec.pair) {
+      target = card.querySelector?.("[data-pair]");
+    } else if (spec.vote && spec.dim) {
+      target = card.querySelector?.(`[data-vote="${spec.vote}"][data-dimension="${spec.dim}"]`);
+    } else if (spec.note) {
+      target = card.querySelector?.("[data-note]");
+    } else if (spec.legIdx !== "") {
+      const row = card.querySelector?.(`tr[data-leg-idx="${spec.legIdx}"]`);
+      if (row) {
+        if (spec.hud) target = row.querySelector?.("button[data-hud]");
+        else if (spec.slip) target = row.querySelector?.("button[data-slip]:not([data-hud])") || row.querySelector?.("button[data-slip]");
+        else if (spec.attempt) target = row.querySelector?.(`button[data-attempt="${spec.attempt}"]`);
+        else if (spec.href) target = Array.from(row.querySelectorAll?.("a") || []).find((a) => a.getAttribute?.("href") === spec.href) || null;
+      }
+    } else if (spec.href) {
+      target = Array.from(card.querySelectorAll?.("a") || []).find((a) => a.getAttribute?.("href") === spec.href) || null;
+    }
+    if (target && typeof target.focus === "function") {
+      try { target.focus({ preventScroll: true }); }
+      catch { target.focus(); }
+    }
+  } catch { /* Node VM safe */ }
+}
+
 function renderArbList() {
   const a = S.arb, el = $("#arblist");
   if (!a || !el) return;
   const n = now();
-  const opened = new Set($$("#arblist details.conf-d[open]").map(d => `${d.closest(".opp")?.dataset.oppKey || ""}\0${d.dataset.panel || "conf"}`));
+  const opened = new Set($$("#arblist details.conf-d[open]").map(d => `${d.closest?.(".opp")?.dataset?.oppKey || ""}\0${d.dataset?.panel || "conf"}`));
+  const focusSpec = captureArbFocus(el);
   const allActive = (a.opportunities || []).filter((o) => o.state === "active");
   const list = arbFiltered(a.opportunities, a, n);
   const pend = S.af.onlyRealizable ? [] : arbPendingFiltered(a.pending).filter(o => !a.execution?.two_only || !(o.legs?.length > 2));
@@ -3483,12 +4156,21 @@ function renderArbList() {
   }
   const realCount = a.feasibility_summary && Number.isFinite(Number(a.feasibility_summary.realizable_count))
     ? ` · realizovateľné ${Number(a.feasibility_summary.realizable_count)}` : "";
-  if (cnt) cnt.textContent = `${list.length} z ${allActive.length} príležitostí${realCount} · ${pend.length} zo Scannera`;
+  if (cnt) cnt.textContent = `${list.length}/${allActive.length}${realCount} · ${pend.length} Scanner`;
   const cards = rows => rows.map(o => oppCard(o, a, n, opened)).join("");
-  el.innerHTML = `<h4>Potvrdené a ručne kontrolovateľné aktívne príležitosti (${ready.length})</h4>
-    ${cards(ready) || '<div class="card note">Žiadne čerstvo preverené kurzy pre zvolené filtre.</div>'}
-    <h4>Čaká na revalidáciu (${waiting.length})</h4>${cards(waiting)}
-    <h4>Zachytené kandidáty (${detected.length + pend.length})</h4>${cards(detected)}${pend.map(p => pendingCard(p, n)).join("")}`;
+  const parts = [
+    `<h4 class="arb-group-h">Potvrdené a ručne kontrolovateľné aktívne príležitosti (${ready.length})</h4>`,
+    cards(ready) || '<div class="card note arb-empty-note">Žiadne čerstvo preverené kurzy pre zvolené filtre.</div>',
+  ];
+  if (waiting.length) {
+    parts.push(`<h4 class="arb-group-h">Čaká na revalidáciu (${waiting.length})</h4>`, cards(waiting));
+  }
+  if (detected.length || pend.length) {
+    parts.push(`<h4 class="arb-group-h">Zachytené kandidáty (${detected.length + pend.length})</h4>`, cards(detected), pend.map(p => pendingCard(p, n)).join(""));
+  }
+  el.innerHTML = parts.join("");
+  applyKbdSelectedCard({ scroll: false });
+  restoreArbFocus(el, focusSpec);
   loadVotes(el);
 }
 
@@ -3515,7 +4197,7 @@ function pendingCard(p, n) {
       <div style="flex:1;min-width:220px"><div class="t">${title}</div>
         <div class="s">${esc(ev.sport || "")}${ev.league ? ` · ${esc(ev.league)}` : ""} · trh <b>${esc(p.label || p.market || "")}</b>${ev.start ? ` · začiatok ${esc(fmtFull(+ev.start))}` : ""}</div></div>
       <span class="tag warn">Scanner · bez overenia kurzov</span>${proofBadges(p, p.identity_verified && p.identity_valid_until > n)}</div>
-    <table class="tbl arb-legs reference"><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th><th>Akcia</th></tr>${legs}</table>
+    <table class="tbl arb-legs reference"><thead><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th><th>Akcia</th></tr></thead><tbody>${legs}</tbody></table>
     <div class="opp-f">aktívne od ${esc(fmtFull(+p.since))} · zdroj Scanner · nie je to overená ani akčná arbitráž</div></div>`;
 }
 
@@ -3527,9 +4209,10 @@ const eventSites = {
   Synottip: ["SYNOTtip", /^https:\/\/sport\.synottip\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
   Stake: ["Stake", /^https:\/\/stake\.com\/sports\/(?:[a-z0-9_-]+\/){3}[a-z0-9_-]+$/],
   TipsportSK: ["Tipsport", /^https:\/\/www\.tipsport\.sk\/kurzy\/zapas\/[a-z0-9-]+\/([1-9]\d*)$/],
+  MonacoBetSK: ["MonacoBet", /^https:\/\/kurzy\.monacobet\.sk\/kurzy$/],
 };
 function validSlip(l, dl) {
-  if (dl.capabilities.prefill_betslip !== true || !dl.betslip_url) return false;
+  if (dl.capabilities?.prefill_betslip !== true || !dl.betslip_url) return false;
   if (l.bookmaker === "FortunaSK") {
     const opt = /^ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+$/.exec(l.selection_id);
     return opt && l.fixture === `ufo:mtch:${opt[1]}` && l.market_id === `ufo:mkt:${opt[1]}-${opt[2]}`
@@ -3559,18 +4242,26 @@ function guestPick(l, url) {
 function eventAction(l, o, index, n) {
   const dl = l.deep_link;
   const site = Object.hasOwn(eventSites, l.bookmaker) && eventSites[l.bookmaker];
-  const route = site && typeof dl?.event_url === "string" && site[1].exec(dl.event_url);
-  if (!route || (route[1] && route[1] !== l.fixture) || dl.schema !== "surebet-deeplink/1"
-      || dl.capabilities?.event_link !== true || dl.bookmaker !== l.bookmaker
+  if (!site || !dl || dl.schema !== "surebet-deeplink/1" || dl.bookmaker !== l.bookmaker
       || !l.fixture || dl.native_event_id !== l.fixture || !l.market_id || dl.native_market_id !== l.market_id
       || !l.selection_id || dl.native_selection_id !== l.selection_id
       || dl.limitations?.includes("unverified_or_not_actionable")) {
     return null;
   }
+  const route = typeof dl.event_url === "string" ? site[1].exec(dl.event_url) : null;
+  const hasEventUrl = Boolean(route && (!route[1] || route[1] === l.fixture) && dl.capabilities?.event_link === true);
+  const monacoPortalNoEventLink = l.bookmaker === "MonacoBetSK"
+    && dl.event_url == null
+    && dl.capabilities?.event_link !== true;
+  if (!hasEventUrl && !monacoPortalNoEventLink) {
+    return null;
+  }
   const pick = `${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id}`;
   const label = esc(`Otvoriť ${pick} (nová karta)`);
-  const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`;
-  if (!Number.isFinite(l.native_start) || l.native_start <= n) return event;
+  const event = hasEventUrl
+    ? `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`
+    : "";
+  if (!Number.isFinite(l.native_start) || l.native_start <= n) return event || null;
   const matrixPick = typeof PrepPanel !== "undefined" && typeof PrepPanel.supportsMatrixPick === "function"
     ? PrepPanel.supportsMatrixPick(l, o, dl.event_url) : null;
   const nativePick = matrixPick !== null
@@ -3580,16 +4271,15 @@ function eventAction(l, o, index, n) {
         || (l.bookmaker === "Synottip" && l.selection_name === "0" && l.outcome === "draw"))
       && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id)));
   const guestOk = matrixPick !== null
-    ? (["TipsportSK", "Stake"].includes(l.bookmaker) && matrixPick)
+    ? (["TipsportSK", "Stake", "MonacoBetSK"].includes(l.bookmaker) && matrixPick)
     : guestPick(l, dl.event_url);
   const episode = imEpisodeOf(o);
-  if (!episode || (!nativePick && !guestOk && !validSlip(l, dl))) return event;
+  if (!episode || (!nativePick && !guestOk && !validSlip(l, dl))) return event || null;
   // Po potvrdení dostane lokálny Chrome iba identitu, nie importnú URL z DOM.
   const request = { key: o.key, episode, index, until: Math.min(o.actionable_until, o.identity_valid_until, l.native_start),
     legs: pairLegs(o) };
   const attrs = `data-slip="${esc(JSON.stringify(request))}" data-pick="${esc(pick)} · ${price(l.price)}"`;
-  return `<div class="leg-actions">${event}
-    <button type="button" class="btn event-action" ${attrs} data-hud aria-label="Ručná kontrola: ${esc(pick)}">Kontrola v profile</button>
+  return `<div class="leg-actions">${event ? `${event}\n    ` : ""}<button type="button" class="btn event-action" ${attrs} data-hud aria-label="Ručná kontrola: ${esc(pick)}">Kontrola v profile</button>
     <button type="button" class="btn event-action" ${attrs} aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť ako hosť</button></div>`;
 }
 
@@ -3700,27 +4390,44 @@ function oppCard(o, a, n, opened) {
   const canNavigate = actionable && o.actionable === true && o.identity_verified === true
     && !isLive && !o.pending_recheck && settStatus === "compatible" && !nums.preliminary;
   let hasEventLink = false;
-  const legRows = (o.legs || []).map((l, i) => {
+  const rawLegs = o.legs || [];
+  const techOrder = !isLive && settStatus !== "incompatible"
+    && Array.isArray(o.feasibility?.technical?.storno_order)
+    && o.feasibility.technical.storno_order.length === rawLegs.length
+    ? o.feasibility.technical.storno_order : null;
+  const assistedOrder = !isLive && settStatus !== "incompatible" && typeof Assisted !== "undefined" && rawLegs.length
+    ? Assisted.ordered(rawLegs) : null;
+  let legEntries = rawLegs.map((l, idx) => ({ l, idx, order: null }));
+  if (techOrder) {
+    legEntries = techOrder.map((so, pos) => {
+      const origIdx = Number.isInteger(so.leg_index) && rawLegs[so.leg_index] ? so.leg_index : pos;
+      return { l: rawLegs[origIdx] || rawLegs[pos], idx: origIdx, order: Number(so.order) || (pos + 1) };
+    }).filter((e) => e.l);
+  } else if (assistedOrder && assistedOrder.length === rawLegs.length) {
+    legEntries = assistedOrder.map((al) => ({ l: rawLegs[al.index], idx: al.index, order: al.order })).filter((e) => e.l);
+  }
+  const legRows = legEntries.map(({ l, idx: i, order }) => {
     const al = allocLegFor(alloc, l);
     const rl = rvLegFor(l, i);
     const legPriceEarly = (al && al.price != null ? al.price : l.price);
     const stake = showStakes && al ? numOrNull(al.stake) : null;
     const payout = showStakes && al ? (numOrNull(al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(legPriceEarly) !== null ? Math.round(stake * numOrNull(legPriceEarly) * 100) / 100 : null)) : null;
     const link = canNavigate && eventAction(l, o, i, n);
-    if (link) hasEventLink = true;
+    if (link && link.includes("<a ")) hasEventLink = true;
     const warning = (actionUntil && actionUntil <= n) || o.state === "expired" ? "Pôvodný kurz už nie je aktuálny."
       : canNavigate ? "Tento pokus neoveruje ostatné kurzy." : "Neoverené: zápas, pravidlá alebo kurz nemusia sedieť.";
     const legAction = attemptActions({...l, price:legPriceEarly}, ev, [warning, o.reason || o.revalidation?.reason].filter(Boolean).join(" "), link, isLive);
     const legPrice = legPriceEarly;
     const age = quoteAgeHtml(legQuoteTs(l, rl, al), n);
-    return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
+    const ordBadge = order ? `<span class="leg-ord leg-ord-${order === 1 ? "1" : "2"}" title="Storno poradie: ${order}. noha">${order}.</span> ` : "";
+    return `<tr data-leg-idx="${i}"><td class="mono">${ordBadge}${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
       <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : esc(l.selection_name || l.outcome || "?")}</td>
       <td class="num mono"><b>${price(legPrice)}</b></td>
-      <td class="num mono">${stake !== null ? fmtMoney(stake) : "–"}${prelim && stake !== null ? ' <span class="dim">*</span>' : ""}</td>
+      <td class="num mono"><b class="leg-stake">${stake !== null ? fmtMoney(stake) : "–"}</b>${prelim && stake !== null ? ' <span class="dim">*</span>' : ""}</td>
       <td class="num mono">${payout !== null ? fmtMoney(payout) : "–"}</td>
       <td class="mono">${age}</td><td>${legAction}</td></tr>`;
   }).join("");
-  const prelimFoot = prelim ? `<div class="note" style="padding:0 14px 6px">* ${manual ? "Kurzy preverené. Over zápas, pravidlá a výšku vkladu. Bez garancie." : estimated ? "Odhadnutý vklad – vypočítaný z čerstvých (repriced) kurzov pri presnej zhode nôh, nepotvrdený revalidáciou. Bez garancie." : "Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie."}</div>` : "";
+  const prelimFoot = prelim ? `<div class="note opp-prelim-foot">* ${manual ? "Kurzy preverené. Over zápas, pravidlá a výšku vkladu. Bez garancie." : estimated ? "Odhadnutý vklad – vypočítaný z čerstvých (repriced) kurzov pri presnej zhode nôh, nepotvrdený revalidáciou. Bez garancie." : "Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie."}</div>` : "";
   const pairRisk = !isLive && a.execution && window.SurebetExecution?.calc?.evaluatePairRisk
     ? window.SurebetExecution.calc.evaluatePairRisk(o.legs || [], a.execution)
     : { blocks: [], warnings: [] };
@@ -3735,43 +4442,72 @@ function oppCard(o, a, n, opened) {
   const policySignalsHtml = (pairRisk.blocks.length || pairRisk.warnings.length || latEval.warning)
     ? `<div class="pol-opp-alerts">${pairRisk.blocks.map((b) => `<div class="banner bad">${I.warn}<div><b>Blokované pravidlom:</b> ${esc(b.message)}</div></div>`).join("")}${pairRisk.warnings.map((w) => `<div class="banner warn">${I.warn}<div>${esc(w.message)}</div></div>`).join("")}${latEval.warning ? `<div class="banner ${latEval.level === "hard_warn" ? "bad" : "warn"}">${I.warn}<div>${esc(latEval.warning.message)}</div></div>` : ""}</div>`
     : "";
+  const showStornoBar = !isLive && o.state === "active" && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== "incompatible" && !!assistedOrder;
+  const stornoBarHtml = showStornoBar
+    ? `<div class="opp-storno-bar">
+        <div class="opp-storno-steps">${assistedOrder.map((l, idx) => `${idx > 0 ? '<span class="storno-arrow" aria-hidden="true">→</span>' : ""}<span class="storno-step"><span class="leg-ord leg-ord-${l.order === 1 ? "1" : "2"}">${l.order}.</span> <b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b></span>`).join("")}</div>
+        ${Assisted.hours(a.execution, n) ? "" : '<span class="tag bad">Mimo hodín podávania — nepodávať.</span>'}
+        ${showStakes && rawLegs.length === 2 && rawLegs[0].bookmaker !== rawLegs[1].bookmaker ? `<button type="button" class="btn btn-sm" data-calc="${esc(o.key)}">Prepočítať celé eurá</button>` : ""}
+      </div>`
+    : "";
+  const stornoLegalHtml = showStornoBar
+    ? `<details class="conf-d opp-storno-legal" data-panel="storno"${opened && opened.has(`${o.key}\0storno`) ? " open" : ""}><summary>Podmienky storna</summary>
+        <div class="opp-storno-legal-body">${assistedOrder.map((l) => `<div><b>${esc(l.bookmaker)} (${l.order}.):</b> ${esc(l.storno)}</div>`).join("")}</div></details>`
+    : "";
+  const confDetailsHtml = mcf
+    ? `<details class="conf-d" data-panel="conf"${opened && (opened.has(`${o.key}\0conf`) || opened.has(o.key)) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
+        <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
+        ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>`
+    : "";
+  const fbId = !isLive && imEpisodeOf(o) ? { key: o.key, episode_since: imEpisodeOf(o) } : null;
+  const fbSavedLbl = fbId ? savedLabels(votes.get(JSON.stringify(fbId)) || {}) : "";
+  const feedbackDetailsHtml = fbId
+    ? `<details class="conf-d opp-fb-d" data-panel="feedback"${opened && opened.has(`${o.key}\0feedback`) ? " open" : ""}><summary>Hodnotenie pravidiel a zhody${fbSavedLbl ? ` <span class="tag" data-saved-summary>${esc(fbSavedLbl)}</span>` : ' <span class="tag" data-saved-summary></span>'}</summary>${feedbackControls(fbId)}</details>`
+    : "";
+  const detailsStripHtml = (statesTable || confDetailsHtml || stornoLegalHtml || feedbackDetailsHtml)
+    ? `<div class="opp-details-strip">${statesTable}${confDetailsHtml}${stornoLegalHtml}${feedbackDetailsHtml}</div>`
+    : "";
   const proofUntil = manual ? o.manual_review_until : actionable ? Math.min(Number(o.identity_valid_until), actionUntil) : (verified ? Number(o.identity_valid_until) : null);
-  return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${proofUntil !== null && Number.isFinite(proofUntil) ? `data-proof-until="${Number(proofUntil)}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
-      <div class="opp-h"><span class="pct">${fmtN2(displayProfit)} %</span>
-        <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
-          <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b>${o.live ? ' · <span class="dim">LIVE – manuálne overenie sa neponúka</span>' : ""}</div></div>
-        ${manual ? '<span class="tag warn">Kurzy preverené · iba ručná kontrola</span>' : rvTag}
-        ${settBanner}
-        ${pairRisk.blocks.length ? '<span class="tag bad">pár blokovaný pravidlom</span>' : pairRisk.warnings.length ? '<span class="tag warn">rizikový pár · bez online storna</span>' : ""}
-        ${latEval.level === "hard_warn" ? `<span class="tag bad">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : latEval.level === "soft_warn" ? `<span class="tag warn">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : ""}
-        ${stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
-        ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
-        ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
-        ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck && !manual && !actionable ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
-        ${typeof PrepPanel !== "undefined" ? PrepPanel.renderReturnBadge(o, n) : ""}
-        <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
-      ${typeof PrepPanel !== "undefined" ? PrepPanel.renderFeasibilityStrip(o, a, n) + PrepPanel.renderActionableWindow(o, a, n) : ""}
+  const liveProofUntil = proofUntil !== null && Number.isFinite(proofUntil) && proofUntil > n ? Number(proofUntil) : null;
+  return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${liveProofUntil !== null ? `data-proof-until="${liveProofUntil}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
+      <div class="opp-h">
+        <span class="pct">${fmtN2(displayProfit)} %</span>
+        <div class="opp-head-main">
+          <div class="opp-title-line">
+            <span class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</span>
+            ${typeof PrepPanel !== "undefined" ? PrepPanel.renderReturnBadge(o, n) : ""}
+          </div>
+          <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b>${o.live ? ' · <span class="dim">LIVE – manuálne overenie sa neponúka</span>' : ""}</div>
+        </div>
+        <div class="opp-head-tags">
+          ${manual ? '<span class="tag warn">Kurzy preverené · iba ručná kontrola</span>' : rvTag}
+          ${pairRisk.blocks.length ? '<span class="tag bad">pár blokovaný pravidlom</span>' : pairRisk.warnings.length ? '<span class="tag warn">rizikový pár · bez online storna</span>' : ""}
+          ${latEval.level === "hard_warn" ? `<span class="tag bad">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : latEval.level === "soft_warn" ? `<span class="tag warn">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : ""}
+          ${stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
+          ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
+          ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
+          ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck && !manual && !actionable ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
+          <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span>
+        </div>
+      </div>
+      ${typeof PrepPanel !== "undefined" ? PrepPanel.renderActionableWindow(o, a, n) + PrepPanel.renderFeasibilityStrip(o, a, n) : ""}
+      <div class="opp-proof-bar">${settBanner}</div>
+      ${stornoBarHtml}
       ${allocSummary}
       ${policySignalsHtml}
-      ${!isLive && o.state === 'active' && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== 'incompatible' ? `<div class="note">${Assisted.ordered(o.legs).map(l => `<b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b> ${esc(l.storno)}`).join('<br>')}
-        ${Assisted.hours(a.execution,n) ? '' : '<br>Mimo hodín podávania — nepodávať.'}
-        ${showStakes && o.legs.length === 2 && o.legs[0].bookmaker !== o.legs[1].bookmaker ? `<button class="btn" data-calc="${esc(o.key)}">Prepočítať celé eurá</button>` : ''}</div>` : ''}
-      <table class="tbl arb-legs"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
+      <table class="tbl arb-legs"><thead><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr></thead><tbody>${legRows}</tbody></table>${prelimFoot}
       ${hasEventLink ? '<div class="note event-note">„Otvoriť“ zobrazí iba zápas. Pred podaním skontroluj výber, kurz a vklad aj po prihlásení.</div>' : ""}
-      ${statesTable}
-      ${mcf ? `<details class="conf-d" data-panel="conf"${opened && (opened.has(`${o.key}\0conf`) || opened.has(o.key)) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
-        <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
-        ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>` : ""}
-        ${rv.timings?.total_ms != null ? `<span class="dim">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : ""}
-        <div class="opp-f">
+      <div class="opp-f">
         ${!isLive && o.state === "active" && typeof PrepPanel !== "undefined" ? `<button type="button" class="btn primary" data-open-prep="${esc(o.key)}" title="Otvoriť jednotný panel prípravy arbitráže pre všetky nohy">Pripraviť arbitráž</button>` : ""}
-        ${!isLive && (manual || actionable) && o.legs.length === 2 && imEpisodeOf(o) ? `<button class="btn primary" data-pair="${esc(JSON.stringify({mode:"MANUAL",key:o.key,episode:imEpisodeOf(o),until:proofUntil,legs:pairLegs(o)}))}" title="Iba okná s kontrolnými kartami, bez zmeny tiketu a bez podania">Otvoriť obe nohy naraz</button>` : ""}
-        ${rv.completed_at ? `<span class="dim">${rvStatus === "invalidated" ? "overenie zlyhalo" : estimated ? "odhad z" : rvStatus === "confirmed" ? "overené" : "pokus o overenie"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
+        ${!isLive && (manual || actionable) && o.legs.length === 2 && imEpisodeOf(o) ? `<button type="button" class="btn" data-pair="${esc(JSON.stringify({mode:"MANUAL",key:o.key,episode:imEpisodeOf(o),until:proofUntil,legs:pairLegs(o)}))}" title="Iba okná s kontrolnými kartami, bez zmeny tiketu a bez podania">Otvoriť obe nohy naraz</button>` : ""}
+        ${(!isLive && actionable && (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })()) ? `<a class="btn btn-accent-ghost" href="/operator/bettracker/#bt=${enc(JSON.stringify({ key: o.key, inspector_since: imEpisodeOf(o) ?? o.first_seen ?? null, legs: (o.legs || []).map((x) => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price, x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) }))}" title="Prenesie verejnú ponuku ako nedôveryhodný návrh do BetTrackera. Nič sa ešte nevyhodnotí ani nezapíše.">Skontrolovať vklady</a>` : ""}
+        ${isLive ? "" : `<button type="button" class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}
+        ${rv.completed_at ? `<span class="dim opp-rv-meta">${rvStatus === "invalidated" ? "overenie zlyhalo" : estimated ? "odhad z" : rvStatus === "confirmed" ? "overené" : "pokus o overenie"} ${esc(fmtFull(+rv.completed_at))}${rv.timings?.total_ms != null ? ` · ${fmtN2(rv.timings.total_ms,0)} ms` : ""}</span>` : (rv.timings?.total_ms != null ? `<span class="dim opp-rv-meta">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : "")}
         <span class="spacer"></span>
-        ${(!isLive && actionable && (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })()) ? `<a class="btn primary" href="/operator/bettracker/#bt=${enc(JSON.stringify({ key: o.key, inspector_since: imEpisodeOf(o) ?? o.first_seen ?? null, legs: (o.legs || []).map((x) => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price, x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) }))}" title="Prenesie verejnú ponuku ako nedôveryhodný návrh do BetTrackera. Nič sa ešte nevyhodnotí ani nezapíše.">Skontrolovať vklady</a>` : ""}
-        ${isLive ? "" : `<button class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}
-        <button class="btn" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Blokovať chybné párovanie…</button></div>
-        ${!isLive && imEpisodeOf(o) ? feedbackControls({key:o.key, episode_since:imEpisodeOf(o)}) : ""}</div>`;
+        <button type="button" class="btn btn-ghost" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Blokovať chybné párovanie…</button>
+      </div>
+      ${detailsStripHtml}
+    </div>`;
 }
 // ------------------------------------------------------------------ história epizód (len na čítanie)
 // Skupina = stabilná príležitosť (group_key). Epizódy sa nikdy nemiešajú s aktívnym stavom:
@@ -4278,6 +5014,9 @@ document.addEventListener("click", async e => {
       ...request,
       allow_profile_empty_slip_click: globalThis.PrepPanel?.allowProfileEmptySlipClick?.(pairBooks) ?? false,
     };
+    if (globalThis.PrepPanel?.allowStakeInputPrefill?.(pairBooks) === true) {
+      pairPayload.prefill_stake_input = true;
+    }
     try {
       const {status, data} = await post("http://127.0.0.1:18791/hud-pair", pairPayload);
       if (typeof PrepPanel !== "undefined") {
@@ -4378,9 +5117,14 @@ document.addEventListener("click", async e => {
     const slipBook = slipReq?.legs?.[slipReq.index]?.[0] || "";
     const reqBody = hud
       ? { ...slipReq, allow_profile_empty_slip_click: globalThis.PrepPanel?.allowProfileEmptySlipClick?.(slipBook) ?? false }
-      : slipReq;
+      : { ...slipReq };
+    if (globalThis.PrepPanel?.allowStakeInputPrefill?.(slipBook) === true) {
+      reqBody.prefill_stake_input = true;
+    }
     try {
       const {status, data} = await post(`http://127.0.0.1:18791/${hud ? "hud" : "prefill"}`, reqBody);
+      const stStr = typeof data?.status === "string" ? data.status.toLowerCase() : "";
+      const helperOk = status === 200 && data?.ok !== false && (!stStr || stStr === "launched" || stStr === "ok");
       if (typeof PrepPanel !== "undefined") {
         PrepPanel.logTelemetry({
           event_kind: hud ? "hud" : "prefill",
@@ -4388,12 +5132,12 @@ document.addEventListener("click", async e => {
           opportunity_key: slipReq?.key,
           episode_since: slipReq?.episode,
           duration_ms: Date.now() - t0,
-          outcome: status === 200 ? "ok" : "failed",
-          failure_reason: status === 200 ? null : (data?.error || `http_${status}`),
+          outcome: helperOk ? "ok" : "failed",
+          failure_reason: helperOk ? null : (data?.error || data?.status || `http_${status}`),
         });
       }
-      S.arbNotice = status === 200 ? data.message : "";
-      S.arbMsg = status === 200 ? "" : data.message;
+      S.arbNotice = helperOk ? (data?.message || "") : "";
+      S.arbMsg = helperOk ? "" : (data?.message || data?.error || `Chyba HTTP ${status}`);
     } catch {
       if (typeof PrepPanel !== "undefined") {
         PrepPanel.logTelemetry({
@@ -4583,10 +5327,19 @@ document.addEventListener("click", async e => {
     }
   }
 }, true);
+const tickedExpiredProofs = new Set();
 function tick() {
   const n = now();
   if (S.arb) $('#manual-calc')?.refresh?.(S.arb,n);
-  if ($$("[data-proof-until]").some(el => !(+el.dataset.proofUntil > n))) renderArbList();
+  const expiredProofs = $$("[data-proof-until]").filter((el) => {
+    const pu = +(el.dataset?.proofUntil ?? el.getAttribute?.("data-proof-until"));
+    if (!Number.isFinite(pu) || pu > n) return false;
+    const sig = `${el.dataset?.oppKey || el.getAttribute?.("data-opp-key") || ""}|${pu}`;
+    if (tickedExpiredProofs.has(sig)) return false;
+    tickedExpiredProofs.add(sig);
+    return true;
+  });
+  if (expiredProofs.length) renderArbList();
   globalThis.PrepPanel?.tick?.(n);
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-quote-ts]")) el.textContent = ago(Math.max(0, n - +el.dataset.quoteTs)); // dynamický vek: now − confirmed_at
@@ -4603,6 +5356,391 @@ function tick() {
   if (r) r.textContent = `${rateWin.length}/min`;
 }
 
+// ------------------------------------------------------------------ klávesové skratky, fokus & prístupnosť
+
+function prefersReducedMotion() {
+  try { return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches); }
+  catch { return false; }
+}
+
+function focusSafe(el) {
+  if (!el || typeof el.focus !== "function") return;
+  try { el.focus({ preventScroll: true }); }
+  catch { try { el.focus(); } catch { /* Node VM safe */ } }
+}
+
+function getFocusableIn(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+  return Array.from(container.querySelectorAll("a[href], button, input, select, textarea, summary, [tabindex]")).filter((el) => {
+    if (!el || el.disabled || el.hidden) return false;
+    if (el.getAttribute?.("tabindex") === "-1") return false;
+    if (el.getAttribute?.("aria-hidden") === "true") return false;
+    if (el.closest?.("[hidden], .hidden")) return false;
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+    return true;
+  });
+}
+
+function trapDialogTab(e, dialogEl) {
+  if (!e || e.key !== "Tab" || !dialogEl) return;
+  const focusables = getFocusableIn(dialogEl);
+  if (!focusables.length) {
+    e.preventDefault?.();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = typeof document !== "undefined" ? (document.activeElement || null) : null;
+  const inDlg = Boolean(active && (typeof dialogEl.contains === "function" ? dialogEl.contains(active) : focusables.includes(active)));
+  if (e.shiftKey) {
+    if (!inDlg || active === first) {
+      e.preventDefault?.();
+      focusSafe(last);
+    }
+  } else if (!inDlg || active === last) {
+    e.preventDefault?.();
+    focusSafe(first);
+  }
+}
+
+function isEditableTarget(el) {
+  if (!el) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable === true) return true;
+  const ce = el.getAttribute?.("contenteditable");
+  if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false") return true;
+  const anc = el.closest?.("input, textarea, select, [contenteditable]");
+  if (anc) {
+    const aTag = String(anc.tagName || "").toUpperCase();
+    if (aTag === "INPUT" || aTag === "TEXTAREA" || aTag === "SELECT") return true;
+    const ace = anc.getAttribute?.("contenteditable");
+    if (ace !== null && ace !== undefined && String(ace).toLowerCase() !== "false") return true;
+  }
+  return false;
+}
+
+function arbCardKey(card) {
+  if (!card) return "";
+  return card.dataset?.oppKey || card.getAttribute?.("data-opp-key")
+    || card.dataset?.pendingKey || card.getAttribute?.("data-pending-key") || "";
+}
+
+function applyKbdSelectedCard(opts = {}) {
+  try {
+    const cards = $$("#arblist .opp");
+    let matched = null;
+    for (const c of cards) {
+      const hit = Boolean(S.kbdSelectedKey && arbCardKey(c) === S.kbdSelectedKey);
+      c.classList?.toggle?.("is-kbd-selected", hit);
+      if (hit) {
+        c.setAttribute?.("data-kbd-selected", "1");
+        matched = c;
+      } else {
+        c.removeAttribute?.("data-kbd-selected");
+      }
+    }
+    if (matched && opts.scroll) {
+      try {
+        matched.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      } catch {
+        matched.scrollIntoView?.();
+      }
+    }
+    return matched;
+  } catch {
+    return null;
+  }
+}
+
+function isManualCalcOpen() {
+  const panel = $("#manual-calc");
+  return Boolean(panel && !panel.hidden);
+}
+
+function closeManualCalc() {
+  const panel = $("#manual-calc");
+  if (!panel || panel.hidden) return false;
+  const openerEl = panel._openerEl || null;
+  const openerKey = panel._openerKey || null;
+  panel._openerEl = null;
+  panel._openerKey = null;
+  panel.hidden = true;
+  panel.refresh = null;
+  panel.replaceChildren?.();
+  if (openerEl && openerEl.isConnected !== false && typeof openerEl.focus === "function") {
+    focusSafe(openerEl);
+  } else if (openerKey) {
+    const card = $$("#arblist .opp").find((c) => arbCardKey(c) === openerKey);
+    focusSafe(card?.querySelector?.("[data-calc]"));
+  }
+  return true;
+}
+
+let shortcutsModalOpen = false;
+let shortcutsOpenerEl = null;
+
+function ensureShortcutsModalEl() {
+  let el = $("#shortcuts-modal");
+  if (!el && typeof document !== "undefined" && document.body?.appendChild) {
+    el = document.createElement("div");
+    el.id = "shortcuts-modal";
+    el.setAttribute?.("role", "dialog");
+    el.setAttribute?.("aria-modal", "true");
+    el.setAttribute?.("aria-labelledby", "shortcuts-modal-title");
+    el.className = "pp-overlay shortcuts-overlay hidden";
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function openShortcutsModal(opener) {
+  const el = ensureShortcutsModalEl();
+  if (!el) return;
+  shortcutsOpenerEl = opener || (typeof document !== "undefined" ? document.activeElement : null) || $("#shortcuts-help-btn") || null;
+  shortcutsModalOpen = true;
+  el.className = "pp-overlay shortcuts-overlay";
+  el.setAttribute?.("role", "dialog");
+  el.setAttribute?.("aria-modal", "true");
+  el.setAttribute?.("aria-labelledby", "shortcuts-modal-title");
+  el.innerHTML = `<div class="pp-backdrop" data-shortcuts-close></div>
+    <div class="shortcuts-dialog">
+      <div class="pp-head">
+        <div class="pp-head-main">
+          <h2 id="shortcuts-modal-title">Klávesové skratky</h2>
+          <div class="s muted">Rýchle ovládanie pracovnej stanice · neaktívne vo vstupných poliach</div>
+        </div>
+        <button type="button" class="btn" id="shortcuts-close-btn" data-shortcuts-close aria-label="Zavrieť prehľad skratiek">Zavrieť</button>
+      </div>
+      <div class="pp-body">
+        <div class="an-scroll">
+          <table class="tbl shortcuts-tbl">
+            <thead><tr><th>Kláves</th><th>Akcia</th></tr></thead>
+            <tbody>
+              <tr><td><kbd>?</kbd></td><td>Otvoriť alebo zavrieť prehľad klávesových skratiek</td></tr>
+              <tr><td><kbd>1</kbd> – <kbd>5</kbd></td><td>Prepnúť sekciu (<kbd>1</kbd> Arbitráž, <kbd>2</kbd> BetTracker, <kbd>3</kbd> Analytika, <kbd>4</kbd> Zdroje, <kbd>5</kbd> Správa)</td></tr>
+              <tr><td><kbd>/</kbd></td><td>Fokus na aktívny filter alebo vyhľadávanie</td></tr>
+              <tr><td><kbd>f</kbd></td><td>Prepnúť filter „Iba realizovateľné“ na Arbitráži</td></tr>
+              <tr><td><kbd>j</kbd> / <kbd>k</kbd></td><td>Posunúť výber karty príležitosti nadol / nahor</td></tr>
+              <tr><td><kbd>p</kbd></td><td>Otvoriť panel prípravy arbitráže pre vybranú (alebo prvú) kartu</td></tr>
+              <tr><td><kbd>r</kbd></td><td>Spustiť revalidáciu („Overiť kurzy“) pre vybranú kartu</td></tr>
+              <tr><td><kbd>t</kbd></td><td>Prepnúť tmavý / svetlý režim</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Zavrieť vrchný dialóg alebo panel a vrátiť fokus</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Všetky jednoklávesové skratky sú automaticky blokované pri písaní do textových polí a pri podržaní Ctrl / Cmd / Alt. Kláves <kbd>Esc</kbd> funguje vždy.</p>
+      </div>
+    </div>`;
+  el.querySelectorAll?.("[data-shortcuts-close]")?.forEach?.((btn) => {
+    btn.addEventListener?.("click", () => closeShortcutsModal());
+  });
+  $("#shortcuts-help-btn")?.setAttribute?.("aria-expanded", "true");
+  focusSafe(el.querySelector?.("#shortcuts-close-btn") || getFocusableIn(el)[0]);
+}
+
+function closeShortcutsModal() {
+  if (!shortcutsModalOpen) return false;
+  shortcutsModalOpen = false;
+  const openerEl = shortcutsOpenerEl;
+  shortcutsOpenerEl = null;
+  const el = $("#shortcuts-modal");
+  if (el) {
+    el.className = "pp-overlay shortcuts-overlay hidden";
+    el.innerHTML = "";
+  }
+  $("#shortcuts-help-btn")?.setAttribute?.("aria-expanded", "false");
+  if (openerEl && openerEl.isConnected !== false && typeof openerEl.focus === "function") {
+    focusSafe(openerEl);
+  } else {
+    focusSafe($("#shortcuts-help-btn"));
+  }
+  return true;
+}
+
+function toggleShortcutsModal(opener) {
+  if (shortcutsModalOpen) closeShortcutsModal();
+  else openShortcutsModal(opener);
+}
+
+function focusActiveFilterInput() {
+  if (S.route.view === "arb" || $("#afmin")) {
+    const afmin = $("#afmin");
+    if (afmin && !afmin.disabled && !afmin.hidden) {
+      focusSafe(afmin);
+      afmin.select?.();
+      return true;
+    }
+  }
+  const appEl = $("#app");
+  if (!appEl || typeof appEl.querySelectorAll !== "function") return false;
+  const candidates = Array.from(appEl.querySelectorAll('input[type="search"], .search input, input[type="text"], input[type="number"], select'));
+  const target = candidates.find((el) => {
+    if (!el || el.disabled || el.hidden) return false;
+    if (el.closest?.("[hidden], .hidden")) return false;
+    const det = el.closest?.("details");
+    if (det && !det.open) return false;
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+    return true;
+  });
+  if (target) {
+    focusSafe(target);
+    target.select?.();
+    return true;
+  }
+  return false;
+}
+
+const WORKSPACE_SHORTCUTS = {
+  "1": "#/arb",
+  "2": "#/bettracker",
+  "3": "#/analytics",
+  "4": "#/books",
+  "5": "#/ops",
+};
+
+function handleInspectorKeydown(e) {
+  if (!e) return;
+  const key = e.key;
+
+  // Focus trap v modáli klávesových skratiek
+  if (key === "Tab" && shortcutsModalOpen) {
+    const ov = $("#shortcuts-modal");
+    const dlg = ov?.querySelector?.(".shortcuts-dialog");
+    const trapRoot = (dlg && getFocusableIn(dlg).length) ? dlg : ov;
+    if (trapRoot) trapDialogTab(e, trapRoot);
+    return;
+  }
+
+  // Escape funguje vždy (aj zo vstupného poľa vnútri modálu/panela) podľa priority vrchného okna
+  if (key === "Escape") {
+    if (e.defaultPrevented || e._surebetHandled) return;
+    if (shortcutsModalOpen) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      closeShortcutsModal();
+      return;
+    }
+    if (globalThis.PrepPanel?._state?.modal?.open) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      globalThis.PrepPanel.closeSupportModal?.();
+      return;
+    }
+    if (globalThis.PrepPanel?._state?.prep?.open) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      globalThis.PrepPanel.closePrepPanel?.();
+      return;
+    }
+    if (isManualCalcOpen()) {
+      e._surebetHandled = true;
+      e.preventDefault?.();
+      closeManualCalc();
+      return;
+    }
+    return;
+  }
+
+  // Prísna ochrana vstupných polí a systémových modifikátorov
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+  const activeEl = typeof document !== "undefined" ? (document.activeElement || null) : null;
+  if (isEditableTarget(e.target) || isEditableTarget(activeEl)) return;
+
+  // ? prepína prehľad klávesových skratiek (Shift+? je na klávesnici bežné)
+  if (key === "?") {
+    e.preventDefault?.();
+    toggleShortcutsModal(activeEl || $("#shortcuts-help-btn"));
+    return;
+  }
+
+  // Ak je otvorený ľubovoľný modál/panel, neprepúšťaj pracoviskové skratky pod neho
+  if (shortcutsModalOpen || globalThis.PrepPanel?._state?.modal?.open || globalThis.PrepPanel?._state?.prep?.open) {
+    return;
+  }
+
+  if (e.shiftKey) return;
+
+  if (Object.prototype.hasOwnProperty.call(WORKSPACE_SHORTCUTS, key)) {
+    e.preventDefault?.();
+    if (typeof location !== "undefined") location.hash = WORKSPACE_SHORTCUTS[key];
+    return;
+  }
+
+  if (key === "/") {
+    if (focusActiveFilterInput()) e.preventDefault?.();
+    return;
+  }
+
+  if (key === "t") {
+    e.preventDefault?.();
+    toggleTheme();
+    return;
+  }
+
+  if (key === "f") {
+    const chk = $("#afrealizable");
+    if (chk && !chk.disabled) {
+      e.preventDefault?.();
+      chk.checked = !chk.checked;
+      S.af.onlyRealizable = Boolean(chk.checked);
+      renderArbList();
+    }
+    return;
+  }
+
+  if (key === "j" || key === "k") {
+    const cards = $$("#arblist .opp");
+    if (!cards.length) return;
+    e.preventDefault?.();
+    const curIdx = S.kbdSelectedKey ? cards.findIndex((c) => arbCardKey(c) === S.kbdSelectedKey) : -1;
+    const nextIdx = key === "j"
+      ? (curIdx < 0 ? 0 : Math.min(curIdx + 1, cards.length - 1))
+      : (curIdx < 0 ? cards.length - 1 : Math.max(curIdx - 1, 0));
+    S.kbdSelectedKey = arbCardKey(cards[nextIdx]);
+    applyKbdSelectedCard({ scroll: true });
+    return;
+  }
+
+  if (key === "p") {
+    const cards = $$("#arblist .opp");
+    if (!cards.length) return;
+    const selected = S.kbdSelectedKey ? cards.find((c) => arbCardKey(c) === S.kbdSelectedKey) : null;
+    const targetCard = selected || cards.find((c) => c.querySelector?.("[data-open-prep]")) || cards[0];
+    const prepBtn = targetCard?.querySelector?.("[data-open-prep]") || null;
+    if (prepBtn) {
+      e.preventDefault?.();
+      const oppKey = prepBtn.dataset?.openPrep || prepBtn.getAttribute?.("data-open-prep");
+      globalThis.PrepPanel?.openPrepPanel?.(oppKey, { opener: prepBtn });
+    }
+    return;
+  }
+
+  if (key === "r") {
+    if (!S.kbdSelectedKey) return;
+    const selected = $$("#arblist .opp").find((c) => arbCardKey(c) === S.kbdSelectedKey);
+    const revalBtn = selected?.querySelector?.("[data-reval-opp]") || null;
+    if (revalBtn && !revalBtn.disabled) {
+      e.preventDefault?.();
+      if (typeof revalBtn.click === "function") revalBtn.click();
+      else revalBtn.dispatch?.("click");
+    }
+  }
+}
+
+function initKeyboardShortcuts() {
+  if (typeof document === "undefined") return;
+  const helpBtn = $("#shortcuts-help-btn");
+  if (helpBtn && !helpBtn._kbdBound && typeof helpBtn.addEventListener === "function") {
+    helpBtn._kbdBound = true;
+    helpBtn.addEventListener("click", () => toggleShortcutsModal(helpBtn));
+  }
+  if (!document._inspectorKbdBound && typeof document.addEventListener === "function") {
+    document._inspectorKbdBound = true;
+    document.addEventListener("keydown", handleInspectorKeydown);
+  }
+}
+
 window.addEventListener("hashchange", onRoute);
 setInterval(tick, 1000);
 setInterval(loadBooks, 3000);
@@ -4616,5 +5754,15 @@ setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds();
 setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
 setInterval(() => { if (S.route.view === "quality" && !document.hidden) loadQuality(); }, 60000);
 globalThis.__InspectorUI = { now, getArb: () => S.arb, oppAllocation, allocLegFor, actionLive, imEpisodeOf, pairLegs, eventSites };
+globalThis.__InspectorShortcuts = {
+  open: openShortcutsModal,
+  close: closeShortcutsModal,
+  toggle: toggleShortcutsModal,
+  isOpen: () => shortcutsModalOpen,
+  handleKeydown: handleInspectorKeydown,
+  closeManualCalc,
+};
+initTheme();
+initKeyboardShortcuts();
 globalThis.PrepPanel?.init?.();
 loadBooks();

@@ -63,6 +63,77 @@ function anMissingLabel(raw) {
 }
 const anTxt = (v) => String(v == null ? "" : v);
 
+const AN_ERGONOMICS_CSS = `
+.an-panel { --an-ink: var(--ink, var(--text, #eef2f7)); --an-ink2: var(--ink2, #b8c4d6); --an-panel: var(--panel, #131924); --an-panel2: var(--panel2, #192130); --an-panel3: var(--panel3, var(--raise, #1e283a)); --an-line: var(--line, #273244); --an-line2: var(--line-strong, var(--line2, #36455d)); --an-accent: var(--accent, #4f9cff); --an-ok: var(--ok, var(--up, #34d399)); --an-warn: var(--warn, #fbbf24); --an-bad: var(--bad, var(--down, #f87171)); }
+.an-panel .dim, .an-panel .muted { color: var(--an-ink2); }
+.an-panel .dim { font-size: 11.5px; line-height: 1.35; }
+.an-panel .bw-tiles.an-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 8px 0 10px; }
+.an-panel .bw-tile.an-kpi-tile { background: var(--an-panel2); border: 1px solid var(--an-line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.an-panel .an-tile-label { display: block; font-size: 11.5px; font-weight: 550; color: var(--an-ink2); text-transform: none; letter-spacing: 0; line-height: 1.3; }
+.an-panel .an-tile-val { display: block; font-family: var(--font-mono, var(--mono)); font-variant-numeric: tabular-nums; font-size: 17px; font-weight: 650; color: var(--an-ink); margin: 3px 0 2px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.an-panel .an-tile-sub { display: block; font-size: 11.5px; color: var(--an-ink2); line-height: 1.35; }
+.an-panel .an-tile-badge { margin-top: 5px; }
+.an-panel .an-tile-badge .an-badge { display: inline-flex; text-transform: none; letter-spacing: 0; font-size: 11px; }
+.an-panel select.sel.an-filter-sel { display: inline-block; min-height: 32px; height: 32px; padding: 4px 8px; background: var(--an-panel2); border: 1px solid var(--an-line2); border-radius: 7px; color: var(--an-ink); }
+.an-panel .an-sec { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--an-line); }
+.an-panel .an-sec h4 { margin: 0 0 6px; font-size: 13px; font-weight: 650; color: var(--an-ink); text-transform: none; letter-spacing: 0; }
+.an-panel .an-mini-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--an-line); }
+.an-panel .an-mini-grid > .an-sec { margin-top: 0; padding-top: 0; border-top: 0; min-width: 0; }
+.an-panel .an-scroll { position: relative; width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 6px; }
+.an-panel .an-tbl th { text-transform: none; letter-spacing: 0; font-size: 11.5px; font-weight: 600; color: var(--an-ink2); background: var(--an-panel2); padding: 6px 8px; border-bottom: 1px solid var(--an-line2); white-space: nowrap; position: static; }
+.an-panel .an-tbl td { padding: 6px 8px; border-bottom: 1px solid var(--an-line); color: var(--an-ink); font-variant-numeric: tabular-nums; line-height: 1.35; }
+.an-panel .an-tbl.an-sticky-col th:first-child:not([colspan]),
+.an-panel .an-tbl.an-sticky-col td:first-child:not([colspan]) { position: sticky; left: 0; z-index: 2; background-color: var(--an-panel); box-shadow: 1px 0 0 var(--an-line); }
+.an-panel .an-tbl.an-sticky-col th:first-child:not([colspan]) { z-index: 3; background-color: var(--an-panel2); }
+.an-panel .an-row-lown td { background-color: rgba(251, 191, 36, .06); }
+.an-panel .an-row-lown td:first-child { background-color: var(--an-panel); background-image: linear-gradient(rgba(251, 191, 36, .09), rgba(251, 191, 36, .09)); border-left: 3px solid var(--an-warn); }
+.an-panel .an-row-risk td { background-color: rgba(248, 113, 113, .08); }
+.an-panel .an-row-risk td:first-child { background-color: var(--an-panel); background-image: linear-gradient(rgba(248, 113, 113, .11), rgba(248, 113, 113, .11)); border-left: 3px solid var(--an-bad); }
+.an-panel .an-row-key td { background-color: rgba(79, 156, 255, .07); }
+.an-panel .an-row-key td:first-child { background-color: var(--an-panel); background-image: linear-gradient(rgba(79, 156, 255, .10), rgba(79, 156, 255, .10)); border-left: 3px solid var(--an-accent); }
+.an-panel .an-badge { text-transform: none; letter-spacing: 0; font-size: 11px; line-height: 1.35; padding: 1px 7px; }
+.an-panel .an-badge.warn { border-color: var(--warn-border, rgba(251, 191, 36, .55)); color: var(--warn-ink, var(--an-warn)); background: var(--warn-bg, rgba(251, 191, 36, .11)); }
+.an-panel .an-badge.bad { border-color: var(--bad-border, rgba(248, 113, 113, .58)); color: var(--bad-ink, var(--an-bad)); background: var(--bad-bg, rgba(248, 113, 113, .12)); }
+.an-panel .an-badge.ok { border-color: var(--ok-border, rgba(52, 211, 153, .5)); color: var(--ok-ink, var(--an-ok)); background: var(--ok-bg, rgba(52, 211, 153, .10)); }
+.an-panel .an-badge.info { border-color: var(--accent-border, rgba(79, 156, 255, .5)); color: var(--accent-ink, var(--an-accent)); background: var(--accent-bg, rgba(79, 156, 255, .11)); }
+.an-panel .an-badge.neutral { border-color: var(--an-line2); color: var(--an-ink2); background: var(--an-panel2); }
+.an-panel .an-next-step { max-width: 250px; min-width: 170px; font-size: 11.5px; color: var(--an-ink2); line-height: 1.35; }
+.an-shadow-panel .an-sim-disclaimer { margin: 6px 0 8px; padding: 7px 10px; font-size: 12px; line-height: 1.4; }
+.an-shadow-panel .an-sec { margin-top: 9px; padding-top: 8px; }
+.an-shadow-panel .an-sec h4 { margin-bottom: 5px; font-size: 12.5px; }
+.an-shadow-panel .an-tbl th, .an-shadow-panel .an-tbl td { padding: 4px 7px; font-size: 11.5px; line-height: 1.28; }
+.an-shadow-panel .an-tbl td.num { white-space: nowrap; }
+.an-subnav { gap: 4px; padding-bottom: 8px; }
+.an-subtab { min-height: 32px; }
+:root[data-theme="light"] .an-panel .an-badge.warn { color: var(--warn-ink, #92400e); background: var(--warn-bg, rgba(180, 83, 9, .10)); border-color: var(--warn-border, rgba(180, 83, 9, .42)); }
+:root[data-theme="light"] .an-panel .an-badge.bad { color: var(--bad-ink, #b91c1c); background: var(--bad-bg, rgba(185, 28, 28, .09)); border-color: var(--bad-border, rgba(185, 28, 28, .40)); }
+:root[data-theme="light"] .an-panel .an-badge.ok { color: var(--ok-ink, #047857); background: var(--ok-bg, rgba(4, 120, 87, .09)); border-color: var(--ok-border, rgba(4, 120, 87, .38)); }
+:root[data-theme="light"] .an-panel .an-badge.info { color: var(--accent-ink, #1d4ed8); background: var(--accent-bg, rgba(29, 78, 216, .09)); border-color: var(--accent-border, rgba(29, 78, 216, .35)); }
+@media (max-width: 900px) {
+  .an-panel .bw-tiles.an-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .an-panel .an-mini-grid { grid-template-columns: 1fr; gap: 8px; }
+}
+@media (max-width: 640px) {
+  .an-panel .bw-tile.an-kpi-tile { padding: 7px 8px; }
+  .an-panel .an-tile-val { font-size: 15px; }
+  .an-panel .an-tile-sub { font-size: 11px; }
+  .an-panel .an-tbl th, .an-panel .an-tbl td { padding: 5px 6px; font-size: 11px; }
+  .an-shadow-panel .an-tbl th, .an-shadow-panel .an-tbl td { padding: 4px 5px; font-size: 11px; }
+  .an-subnav { gap: 4px; }
+  .an-subtab { padding: 5px 9px; font-size: 12px; }
+  .an-head-row { gap: 6px 8px; margin-bottom: 8px; }
+}
+`;
+
+function anEnsureStyles() {
+  if (typeof document === "undefined" || !document.head || typeof document.getElementById !== "function") return;
+  if (document.getElementById("an-ergonomics-css")) return;
+  const st = document.createElement("style");
+  st.setAttribute("id", "an-ergonomics-css");
+  st.textContent = AN_ERGONOMICS_CSS;
+  document.head.appendChild(st);
+}
+
 function anEl(tag, cls, text) {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -92,10 +163,10 @@ function anLowNBadge(n, threshold) {
 }
 
 function anTile(mk, label, value, sub, badge) {
-  const tile = mk("div", "bw-tile");
-  tile.appendChild(mk("span", null, label));
-  tile.appendChild(mk("b", null, value));
-  if (sub) tile.appendChild(mk("small", null, sub));
+  const tile = mk("div", "bw-tile an-kpi-tile");
+  tile.appendChild(mk("div", "an-tile-label", label));
+  tile.appendChild(mk("b", "an-tile-val", value));
+  if (sub) tile.appendChild(mk("small", "an-tile-sub", sub));
   if (badge) {
     const row = mk("div", "an-tile-badge");
     row.appendChild(badge);
@@ -124,7 +195,8 @@ function anCell(content, isNum) {
 function anTable(headers, rows, opts = {}) {
   const wrap = anEl("div", "an-scroll");
   const t = document.createElement("table");
-  t.className = "tbl" + (opts.tableClass ? " " + opts.tableClass : "");
+  const sticky = opts.stickyFirst !== undefined ? opts.stickyFirst : headers.length >= 4;
+  t.className = "tbl an-tbl" + (sticky ? " an-sticky-col" : "") + (opts.tableClass ? " " + opts.tableClass : "");
   const thead = document.createElement("thead");
   const tr = document.createElement("tr");
   for (const [label, num] of headers) {
@@ -171,6 +243,7 @@ function anTopCauses(map, maxItems = 3) {
 // Text-safe: všetky cudzie hodnoty (stávkovky, páry, príčiny) idú cez textContent.
 function renderAnalytics(container, data) {
   if (!container) return;
+  anEnsureStyles();
   container.textContent = "";
   const wrap = document.createElement("div");
   wrap.className = "card an-panel";
@@ -186,7 +259,7 @@ function renderAnalytics(container, data) {
   }
 
   const roi = data.roi || {};
-  const tileBox = mk("div", "bw-tiles");
+  const tileBox = mk("div", "bw-tiles an-tiles");
   for (const [label, value, sub] of [
     ["Epizódy spolu", AN_NUM(data.episodes_total), "produkcia A + scanner, prematch"],
     ["Priemerné ROI (raw)", AN_PCT(roi.avg_pct), `vzorka n=${AN_NUM(roi.n)} epizód s ROI`],
@@ -234,12 +307,14 @@ function renderAnalytics(container, data) {
     [AN_CAUSE[k] || anTxt(k), AN_NUM(v)]);
   const rvRows = Object.entries(rv.latest_status || {}).map(([k, v]) =>
     [AN_REVAL[k] || anTxt(k), AN_NUM(v)]);
-  wrap.appendChild(table("Ako epizódy skončili (exspirácia verzus ukončenie)",
+  const miniGrid = mk("div", "an-mini-grid");
+  miniGrid.appendChild(table("Ako epizódy skončili (exspirácia verzus ukončenie)",
     [["Druh konca", 0], ["Epizód", 1]], endRows));
-  wrap.appendChild(table("Príčiny konca",
+  miniGrid.appendChild(table("Príčiny konca",
     [["Príčina", 0], ["Epizód", 1]], causeRows));
-  wrap.appendChild(table("Revalidácia — posledný stav epizódy",
+  miniGrid.appendChild(table("Revalidácia — posledný stav epizódy",
     [["Stav", 0], ["Epizód", 1]], rvRows));
+  wrap.appendChild(miniGrid);
   const rvNote = mk("p", "muted", `Epizódy s revalidáciou: ${AN_NUM(rv.episodes_with_any)}.`);
   wrap.appendChild(rvNote);
 
@@ -261,6 +336,7 @@ function renderAnalytics(container, data) {
 // ------------------------------------------------------------------ 1. Bookmaker Practical Scorecard (Idea #11)
 function renderScorecard(container, data, opts = {}) {
   if (!container) return;
+  anEnsureStyles();
   container.textContent = "";
   const wrap = anEl("div", "card an-panel");
   const headRow = anEl("div", "an-head-row");
@@ -458,6 +534,7 @@ function renderScorecard(container, data, opts = {}) {
 // ------------------------------------------------------------------ 2. Unclassified Market Value Prioritizer (Idea #13)
 function renderMarketPrioritizer(container, data) {
   if (!container) return;
+  anEnsureStyles();
   container.textContent = "";
   const wrap = anEl("div", "card an-panel");
 
@@ -596,8 +673,9 @@ function renderMarketPrioritizer(container, data) {
 // ------------------------------------------------------------------ 3. Read-Only Shadow-Simulation Report View (Idea #12)
 function renderShadowReport(container, data, opts = {}) {
   if (!container) return;
+  anEnsureStyles();
   container.textContent = "";
-  const wrap = anEl("div", "card an-panel");
+  const wrap = anEl("div", "card an-panel an-shadow-panel");
 
   const headRow = anEl("div", "an-head-row");
   headRow.appendChild(anEl("h3", null, "Shadow-simulácia exekučnej politiky (offline, len na čítanie)"));
@@ -821,6 +899,7 @@ const AN_TABS = [
 
 function renderAnalyticsHub(container, state, callbacks = {}) {
   if (!container) return;
+  anEnsureStyles();
   container.textContent = "";
   const active = AN_TABS.some(([k]) => k === state?.tab) ? state.tab : "scorecard";
   const shell = anEl("div", "an-hub");

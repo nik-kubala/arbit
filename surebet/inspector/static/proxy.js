@@ -46,6 +46,19 @@
     }
   }
 
+  function outageTitle(inc) {
+    const recovered = inc.kind === "recovery";
+    return recovered
+      ? `Obnovené: ${inc.bookmaker} (výpadok trval ${fmtDur(inc.duration_sec)})`
+      : inc.state === "ACCESS_STOP"
+        ? `ACCESS-STOP: ${inc.bookmaker} (trvalé zastavenie, bez opakovania)`
+        : `Výpadok (${inc.state}): ${inc.bookmaker} · trvá ${fmtDur(inc.duration_sec)}`;
+  }
+
+  function outageDetail(inc) {
+    return `začiatok ${fmtTs(inc.started_at)}${inc.recovered_at ? ` · obnova ${fmtTs(inc.recovered_at)}` : ""}${inc.reason ? ` · dôvod: ${inc.reason}` : ""}`;
+  }
+
   function renderOutageBanner(bar, data, state) {
       const visible = [
         ...(data.active_alerts || []),
@@ -54,21 +67,42 @@
         ),
       ];
       if (!visible.length) {
-        bar.innerHTML = "";
+        if (state.structSig !== "" || bar.innerHTML !== "") {
+          bar.innerHTML = "";
+          state.structSig = "";
+        }
         return;
       }
+      const structSig = JSON.stringify(
+        visible.map((inc) => [
+          inc.incident_id,
+          inc.kind || "",
+          inc.state || "",
+          Boolean(inc.acknowledged),
+          inc.bookmaker || "",
+          inc.started_at || 0,
+          inc.recovered_at || 0,
+          inc.reason || "",
+        ])
+      );
+      const existing = bar.querySelectorAll("[data-outage-item]");
+      if (state.structSig === structSig && existing.length === visible.length) {
+        visible.forEach((inc, idx) => {
+          const titleEl = existing[idx].querySelector("[data-outage-title]");
+          const nextTitle = outageTitle(inc);
+          if (titleEl && titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
+        });
+        return;
+      }
+      state.structSig = structSig;
       bar.innerHTML = visible.map((inc) => {
         const recovered = inc.kind === "recovery";
         const cls = recovered ? "ok" : (inc.state === "ACCESS_STOP" || inc.state === "BLOCKED" ? "bad" : "warn");
-        const title = recovered
-          ? `Obnovené: ${inc.bookmaker} (výpadok trval ${fmtDur(inc.duration_sec)})`
-          : inc.state === "ACCESS_STOP"
-            ? `ACCESS-STOP: ${inc.bookmaker} (trvalé zastavenie, bez opakovania)`
-            : `Výpadok (${inc.state}): ${inc.bookmaker} · trvá ${fmtDur(inc.duration_sec)}`;
-        const detail = `začiatok ${fmtTs(inc.started_at)}${inc.recovered_at ? ` · obnova ${fmtTs(inc.recovered_at)}` : ""}${inc.reason ? ` · dôvod: ${inc.reason}` : ""}`;
-        return `<div class="banner ${cls}" style="margin:6px 14px;display:flex;align-items:center;gap:10px;justify-content:space-between">
-          <div><b>${escHtml(title)}</b> <span class="dim">${escHtml(detail)}</span></div>
-          ${inc.acknowledged ? '<span class="dim">Potvrdené</span>' : `<button class="btn" data-outage-ack="${escHtml(inc.incident_id)}">Potvrdiť</button>`}
+        const title = outageTitle(inc);
+        const detail = outageDetail(inc);
+        return `<div class="banner ${cls} outage-banner" data-outage-item="${escHtml(inc.incident_id)}">
+          <div class="outage-main"><b data-outage-title>${escHtml(title)}</b> <span class="dim">${escHtml(detail)}</span></div>
+          <div class="outage-actions">${inc.acknowledged ? '<span class="dim">Potvrdené</span>' : `<button type="button" class="btn" data-outage-ack="${escHtml(inc.incident_id)}">Potvrdiť</button>`}</div>
         </div>`;
       }).join("");
       bar.querySelectorAll("[data-outage-ack]").forEach((btn) => {
@@ -93,6 +127,7 @@
             let message = btn.parentElement.querySelector('[role="alert"]');
             if (!message) {
               message = document.createElement("span");
+              message.className = "outage-alert";
               message.setAttribute("role", "alert");
               btn.after(message);
             }
@@ -106,8 +141,8 @@
 
   // ------------------------------------------------------------------ Per-bookmaker Proxy UI
 
-  async function renderProxyView() {
-    const app = document.getElementById("app");
+  async function renderProxyView(host) {
+    const app = host || document.getElementById("proxy-host") || document.getElementById("app");
     if (!app) return;
     app.innerHTML = '<div class="arb"><div class="arb-in"><div class="card"><h3>Proxy konfigurácia</h3><p class="note">Načítavam…</p></div></div></div>';
     let data;
@@ -129,40 +164,48 @@
         ? `<span class="tag bad">Obmedzenie: ${escHtml(b.active_restriction)} (zachované)</span>`
         : "";
       const effCls = b.effective_route === "direct" ? "stale" : "ok";
-      return `<div class="card" data-proxy-book="${escHtml(b.bookmaker)}" style="margin-bottom:14px">
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
-          <h3 style="margin:0;text-transform:capitalize">${escHtml(b.bookmaker)}</h3>
+      return `<div class="card" data-proxy-book="${escHtml(b.bookmaker)}">
+        <div class="px-head">
+          <h3>${escHtml(b.bookmaker)}</h3>
           <span class="tag ${effCls}">Efektívna trasa: <span class="mono">${escHtml(b.effective_route || "direct")}</span></span>
           ${b.has_credentials ? '<span class="tag ok">Prihlasovacie údaje uložené (skryté)</span>' : ""}
           ${restr}
         </div>
-        ${authNote ? `<p class="note" style="margin:0 0 8px">${escHtml(authNote)}</p>` : ""}
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;align-items:end">
-          <label><input type="checkbox" data-f="enabled" ${b.enabled ? "checked" : ""}> Proxy zapnutá</label>
-          <label>Protokol<br>
-            <select data-f="protocol" style="width:100%">
+        ${authNote ? `<p class="note" style="margin:0 0 10px">${escHtml(authNote)}</p>` : ""}
+        <div class="px-grid">
+          <label class="px-chk"><input type="checkbox" data-f="enabled" ${b.enabled ? "checked" : ""}> Proxy zapnutá</label>
+          <label class="px-field">Protokol
+            <select data-f="protocol">
               ${["http", "https", "socks5", "socks5h"].map((p) => `<option value="${p}"${b.protocol === p ? " selected" : ""}>${p}</option>`).join("")}
             </select>
           </label>
-          <label>Host<br><input type="text" data-f="host" value="${escHtml(b.host || "")}" placeholder="127.0.0.1" style="width:100%"></label>
-          <label>Port<br><input type="number" data-f="port" min="1" max="65535" value="${b.port != null ? escHtml(b.port) : ""}" placeholder="8080" style="width:100%"></label>
-          <label>Používateľ (voliteľné)<br><input type="text" data-f="username" value="${escHtml(b.username || "")}" autocomplete="off" style="width:100%"></label>
-          <label>Heslo (voliteľné, prázdne = ponechať)<br><input type="password" data-f="password" value="" placeholder="${b.has_credentials ? "••••••••" : ""}" autocomplete="new-password" style="width:100%"></label>
+          <label class="px-field">Host
+            <input type="text" data-f="host" value="${escHtml(b.host || "")}" placeholder="127.0.0.1">
+          </label>
+          <label class="px-field">Port
+            <input type="number" data-f="port" min="1" max="65535" value="${b.port != null ? escHtml(b.port) : ""}" placeholder="8080">
+          </label>
+          <label class="px-field">Používateľ (voliteľné)
+            <input type="text" data-f="username" value="${escHtml(b.username || "")}" autocomplete="off">
+          </label>
+          <label class="px-field">Heslo (prázdne = ponechať)
+            <input type="password" data-f="password" value="" placeholder="${b.has_credentials ? "••••••••" : ""}" autocomplete="new-password">
+          </label>
         </div>
-        <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          <button class="btn primary" data-proxy-save="${escHtml(b.bookmaker)}">Uložiť</button>
-          <button class="btn" data-proxy-test="${escHtml(b.bookmaker)}">Otestovať spojenie</button>
-          ${b.has_credentials ? `<label class="note"><input type="checkbox" data-f="clear_credentials"> Vymazať uložené prihlasovacie údaje</label>` : ""}
+        <div class="px-actions">
+          <button type="button" class="btn primary" data-proxy-save="${escHtml(b.bookmaker)}">Uložiť</button>
+          <button type="button" class="btn" data-proxy-test="${escHtml(b.bookmaker)}">Otestovať spojenie</button>
+          ${b.has_credentials ? `<label class="chk"><input type="checkbox" data-f="clear_credentials"> Vymazať uložené prihlasovacie údaje</label>` : ""}
           <span class="spacer"></span>
-          <span data-proxy-status>${testLine}</span>
+          <span class="px-status" data-proxy-status>${testLine}</span>
         </div>
       </div>`;
     }).join("");
 
-    app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card" style="margin-bottom:14px">
-      <h3>Nezávislá proxy konfigurácia stávkoviek</h3>
+    app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card">
+      <h3>Proxy konfigurácia stávkoviek</h3>
       <p class="note">Každá stávkovka má nezávislú konfiguráciu (fail-closed: pri zlyhaní proxy sa NIKDY neprepne na priame spojenie). Test overuje iba dosiahnuteľnosť proxy servera a neposiela požiadavky na stávkovky. Heslá sa ukladajú oddelene (0600) a nevracajú sa v GET odpovediach.</p>
-      <p class="note">Súbor: <span class="mono" style="overflow-wrap:anywhere">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
+      <p class="note" style="margin-bottom:0">Súbor: <span class="mono" style="overflow-wrap:anywhere">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
     </div>${cards}</div></div>`;
 
     app.querySelectorAll("[data-proxy-book]").forEach((card) => {
@@ -201,7 +244,7 @@
           statusEl.innerHTML = `<span class="tag bad">Chyba: ${escHtml(res.error || r.status)}</span>`;
           return;
         }
-        renderProxyView();
+        renderProxyView(app);
       });
 
       card.querySelector("[data-proxy-test]").addEventListener("click", async () => {
@@ -222,7 +265,7 @@
   window.loadOutageBanner = loadOutageBanner;
   // Hostiteľ pri odchode zo stránky zavolá vrátený unmount.
   window.mountOutageBanner = function (bar) {
-    const state = { revision: 0 };
+    const state = { revision: 0, structSig: null };
     bannerStates.set(bar, state);
     loadOutageBanner(bar);
     const timer = setInterval(() => {

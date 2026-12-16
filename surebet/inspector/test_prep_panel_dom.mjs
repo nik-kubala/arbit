@@ -122,12 +122,46 @@ class El {
       this.dataset[camel] = String(v);
     }
   }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k === "id") this.id = "";
+    if (k === "class") this.className = "";
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase());
+      delete this.dataset[camel];
+    }
+  }
   getAttribute(k) {
     if (k in this.attrs) return this.attrs[k];
     if (k === "id" && this.id) return this.id;
     return null;
   }
   hasAttribute(k) { return k in this.attrs; }
+  _findDoc() {
+    let cur = this;
+    while (cur) {
+      if (cur._doc) return cur._doc;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  focus() {
+    const d = this._findDoc();
+    if (d) d.activeElement = this;
+  }
+  select() {}
+  click() {
+    if (typeof this.onclick === "function") this.onclick({ type: "click", target: this, currentTarget: this, preventDefault() {} });
+    this.dispatch("click");
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
   closest(sel) {
     let el = this;
     while (el) {
@@ -347,6 +381,8 @@ async function bootFull(fetchHandler, opts = {}) {
   const body = new El("body");
   const header = new El("header");
   const badge = new El("button"); badge.id = "helper-health-badge"; header.appendChild(badge);
+  const themeBtn = new El("button"); themeBtn.id = "theme-toggle"; header.appendChild(themeBtn);
+  const helpBtn = new El("button"); helpBtn.id = "shortcuts-help-btn"; header.appendChild(helpBtn);
   const conn = new El("span"); conn.id = "conn"; conn.appendChild(new El("span")); header.appendChild(conn);
   const tabs = new El("nav"); tabs.id = "tabs"; header.appendChild(tabs);
   const clock = new El("span"); clock.id = "clock"; header.appendChild(clock);
@@ -368,6 +404,7 @@ async function bootFull(fetchHandler, opts = {}) {
     addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn); },
     _listeners: docListeners,
   };
+  body._doc = documentMock;
 
   const storage = new Map();
   const consoleErrors = [];
@@ -1026,4 +1063,875 @@ test("Origin gate (#32): non-18790 origins emit zero background /status fetches;
   assert.equal(res2.ctx.PrepPanel.helperAutoPollAllowed(), true);
   assert.equal(overrideUrls.length, 1, "SUREBET_HELPER_ORIGIN enables auto-poll on init()");
   assert.equal(res2.consoleErrors.length, 0);
+});
+
+test("AG-PREFILL-M7: prefill_stake_input opt-in guard, MonacoBetSK 7/7 en-dash & iframe_cdp_dom, additive response fields", async () => {
+  const helperPosts = [];
+  let stakeGuardOn = false;
+  let helperResponseExtra = {};
+  const matrix7 = {
+    ...sampleMatrix(),
+    bookmakers: [...sampleMatrix().bookmakers, "MonacoBetSK"],
+    stake_input_prefill_default: false,
+    entries: [
+      ...sampleMatrix().entries.map((e) => ({ ...e, stake_input_prefill: e.bookmaker === "FortunaSK", transport: "direct_url_dom" })),
+      {
+        bookmaker: "MonacoBetSK", sport: "soccer", market_family: "Totals",
+        open: true, prefill: true, verify: true, hud_verify: true,
+        profile_empty_slip_click: false, stake_input_prefill: true,
+        transport: "iframe_cdp_dom", last_verified: "2026-12-16", version: "2026-12-15.1",
+        notes: "DualSoft iframe CDP",
+      },
+    ],
+  };
+
+  const { ctx, body, consoleErrors, storage } = await bootFull(async (url, opts) => {
+    const u = String(url);
+    if (opts?.method === "POST") helperPosts.push([u, JSON.parse(opts.body)]);
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => matrix7 };
+    if (u.includes("/api/prefill/telemetry")) return { ok: true, status: 200, json: async () => ({ ok: true, entries: [], summary: {} }) };
+    if (u.includes("/status")) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          status: "ok", ok: true, version: "1.0.0", support_matrix_version: "2026-12-15.1",
+          chrome_ready: true, busy: false, open_guest_windows: 0, open_guest_window_warning: false,
+          empty_slip_guard: true, profile_empty_slip_click_supported: { FortunaSK: true, NikeSK: false, MonacoBetSK: true },
+          stake_input_guard: stakeGuardOn,
+          stake_input_prefill_supported: stakeGuardOn ? { FortunaSK: true, NikeSK: false, MonacoBetSK: true } : false,
+        }),
+      };
+    }
+    if (u.includes("18791/prefill") || u.includes("18791/hud") || u.includes("18791/hud-pair") || u.includes("18791/attempt")) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, price: 2.08, message: "Helper OK", ...helperResponseExtra }) };
+    }
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 1) Default OFF even before opt-in and when stake_input_guard is false
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("FortunaSK"), false);
+  assert.equal(ctx.PrepPanel.allowStakeInputPrefill("FortunaSK"), false);
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(true);
+  assert.equal(storage.get("surebet.inspector.prefill_stake_input"), "1");
+  assert.equal(ctx.PrepPanel.allowStakeInputPrefill("FortunaSK"), false, "must stay false while helper stake_input_guard !== true");
+
+  // Enable guard in helper /status -> per-book map honored
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(false);
+  assert.equal(storage.get("surebet.inspector.prefill_stake_input"), "0");
+  stakeGuardOn = true;
+  await ctx.PrepPanel.pollHelperStatus({ force: true });
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("FortunaSK"), true);
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("MonacoBetSK"), true);
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("NikeSK"), false);
+  assert.equal(ctx.PrepPanel.allowStakeInputPrefill("FortunaSK"), false, "default OFF until user opts in");
+
+  // Support Matrix modal: #sm-optin-stake-input + exact preserved #sm-optin-empty-slip text + iframe_cdp_dom label
+  ctx.PrepPanel.openSupportModal("matrix");
+  await new Promise((r) => setTimeout(r, 20));
+  const smHtml = body.querySelector("#sm-body").innerHTML;
+  assert.ok(smHtml.includes('id="sm-optin-stake-input"') && smHtml.includes("data-optin-stake-input"));
+  assert.ok(smHtml.includes("data-optin-stake-input-status"));
+  assert.ok(smHtml.includes("klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket."));
+  assert.ok(smHtml.includes("Iframe CDP + DOM"), "iframe_cdp_dom Slovak transport label must render");
+  assert.ok(smHtml.includes("Vklad (€)"), "stake_input_prefill column header must render");
+  assert.equal(ctx.PrepPanel.transportLabel("iframe_cdp_dom"), "Iframe CDP + DOM");
+
+  // Profile tools has #arb-optin-stake-input and MonacoBetSK option in #profile-book
+  ctx.renderArbShell();
+  const appHtml = body.querySelector("#app").innerHTML;
+  assert.ok(appHtml.includes('id="arb-optin-stake-input"') && appHtml.includes("data-optin-stake-input"));
+  assert.ok(appHtml.includes('value="MonacoBetSK"'), "#profile-book must include MonacoBetSK");
+
+  // 2) Payload guard: OMIT prefill_stake_input when false; include true ONLY when opted in AND supported
+  const opp = makeOpp({ key: "stake-optin-opp" });
+  vm.runInContext("S.off = (1800000100) - Date.now()/1000;", ctx);
+  vm.runInContext("S.arb = globalThis.__arb;", Object.assign(ctx, {
+    __arb: {
+      now: NOW0 + 100, running: true, runs: 1, params: { stake: 25 }, config: { stake: 25 },
+      execution: { stake: 25, leg_limit: 15, daily_cap: 0, start: "00:00", end: "23:59" },
+      opportunities: [opp],
+    },
+  }));
+  await ctx.PrepPanel.openPrepPanel("stake-optin-opp");
+  const ov = body.querySelector("#prep-panel-overlay");
+  helperPosts.length = 0;
+
+  // Pref OFF -> key MUST be omitted from /prefill, /hud, /hud-pair
+  ov.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  ov.querySelector('button[data-pp-action="hud"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  ov.querySelector("#pp-hud-pair").dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  for (const [u, b] of helperPosts.filter(([url]) => /\/(prefill|hud|hud-pair)$/.test(url))) {
+    assert.ok(!("prefill_stake_input" in b), `${u} MUST omit prefill_stake_input when opt-in is OFF`);
+  }
+
+  // Pref ON -> FortunaSK gets prefill_stake_input:true; NikeSK & pair [FortunaSK, NikeSK] omit it; /attempt omits it; /prefill omits empty_slip
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(true);
+  helperPosts.length = 0;
+  helperResponseExtra = {
+    stake_prefill: { attempted: true, filled: true, planned_stake_eur: 13, readback_stake_eur: 13, payout_verified: true },
+    iframe_target: { origin: "https://dualsoft.monacobet.sk/hidden/path?token=supersecret", attached: true },
+  };
+  ov.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const prefillOn = helperPosts.find(([u]) => u.endsWith("/prefill"));
+  assert.equal(prefillOn[1].prefill_stake_input, true, "/prefill sends prefill_stake_input:true when opted in & supported");
+  assert.ok(!("allow_profile_empty_slip_click" in prefillOn[1]), "/prefill STILL never sends allow_profile_empty_slip_click");
+
+  // Additive helper response fields rendered cleanly without secrets
+  const leg0Html = body.querySelector("#prep-panel-overlay").innerHTML;
+  assert.ok(leg0Html.includes("Vklad predvyplnený: 13 €"), "renders filled stake_prefill readback");
+  assert.ok(leg0Html.includes("výplata overená"), "renders payout_verified");
+  assert.ok(leg0Html.includes("Iframe https://dualsoft.monacobet.sk · pripojený"), "renders origin-only iframe_target");
+  assert.ok(!leg0Html.includes("supersecret") && !leg0Html.includes("/hidden/path"), "iframe_target strips path/query secrets");
+
+  // Skipped reason rendering
+  helperResponseExtra = {
+    stake_prefill: { attempted: true, filled: false, planned_stake_eur: 12, skipped_reason: "aborted_multi_leg" },
+  };
+  ov.querySelector('button[data-pp-action="hud"][data-pp-leg-idx="1"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const hudLeg1 = helperPosts.find(([u]) => u.endsWith("/hud"));
+  assert.ok(!("prefill_stake_input" in hudLeg1[1]), "NikeSK unsupported -> omits prefill_stake_input");
+  assert.ok(body.querySelector("#prep-panel-overlay").innerHTML.includes("zrušené — na tikete je viac nôh"));
+
+  ov.querySelector('button[data-pp-action="attempt"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const attemptPost = helperPosts.find(([u]) => u.endsWith("/attempt"));
+  assert.ok(!("prefill_stake_input" in attemptPost[1]), "/attempt never sends prefill_stake_input");
+
+  // 3) Poll stability: syncFromArb() must NOT wipe #pp-lifecycle-slot when lifecycle state is unchanged
+  const lcSlot = body.querySelector("#pp-lifecycle-slot");
+  const sentinel = { marker: "keep-me" };
+  lcSlot.children[0]._sentinel = sentinel;
+  ctx.PrepPanel.syncFromArb(vm.runInContext("S.arb", ctx), NOW0 + 102);
+  assert.equal(lcSlot.children[0]._sentinel, sentinel, "syncFromArb must NOT wipe #pp-lifecycle-slot when unchanged");
+
+  // 4) MonacoBetSK 7/7 supportsMatrixPick + en-dash split + portal-only URL + eventAction
+  const monacoLeg = {
+    bookmaker: "MonacoBetSK", source: "prematch",
+    fixture: "987654", type_id: "610", market_id: "610:total=2.5", selection_id: "321",
+    outcome: "over", price: 2.15,
+    event_name: "Slovan Bratislava – Spartak Trnava",
+    market_name: "Počet gólov", selection_name: "Viac ako 2.5", native_competition: "Niké liga",
+    native_start: NOW0 + 3600,
+    deep_link: {
+      schema: "surebet-deeplink/1", bookmaker: "MonacoBetSK",
+      native_event_id: "987654", native_market_id: "610:total=2.5", native_selection_id: "321",
+      event_url: "https://kurzy.monacobet.sk/kurzy",
+      capabilities: { event_link: true }, limitations: [],
+    },
+  };
+  const monacoOpp = {
+    key: "k-monaco", active_since: NOW0, actionable_until: NOW0 + 200, identity_valid_until: NOW0 + 200,
+    event: { sport: "soccer" }, market: "totals_2.5", legs: [monacoLeg],
+  };
+  assert.equal(ctx.PrepPanel.validatedEventUrl(monacoLeg), "https://kurzy.monacobet.sk/kurzy");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick(monacoLeg, monacoOpp, monacoLeg.deep_link.event_url), true);
+  const monacoAct = ctx.eventAction(monacoLeg, monacoOpp, 0, NOW0);
+  assert.ok(monacoAct && monacoAct.includes("data-slip=") && monacoAct.includes("data-hud"), "MonacoBetSK eventAction emits HUD/slip when matrixPick is true");
+
+  // Negative validations for MonacoBetSK
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, fixture: "matchCode-9" }, monacoOpp, ""), false, "non-integer fixture rejected");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, market_id: "552:NULL" }, monacoOpp, ""), false, "market_id prefix mismatch rejected");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, native_competition: "" }, monacoOpp, ""), false, "empty native_competition rejected");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, event_name: "Slovan Bratislava" }, monacoOpp, ""), false, "single-team event_name rejected");
+  assert.equal(ctx.PrepPanel.validatedEventUrl({ ...monacoLeg, deep_link: { ...monacoLeg.deep_link, event_url: "https://kurzy.monacobet.sk/kurzy/987654" } }), null, "non-portal MonacoBet URL rejected");
+
+  assert.equal(consoleErrors.length, 0);
+});
+
+test("AG-TELEGRAM: strict lazy-load zero-404 guard, 17-field save, and passive #/ops Telegram card", async () => {
+  const tgRequests = [];
+  let tgMode = "404";
+  const { ctx, body, consoleErrors } = await bootFull(async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/api/telegram/config")) {
+      tgRequests.push([opts?.method || "GET", u, opts?.body ? JSON.parse(opts.body) : null]);
+      if (tgMode === "404") return { ok: false, status: 404, json: async () => ({ error: "not_found" }) };
+      if (opts?.method === "POST") {
+        const b = JSON.parse(opts.body);
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true, configured: true, config: b, defaults: b,
+            telemetry: {
+              alerts: null,
+              digest: {
+                enabled: b.digest_enabled !== false,
+                schedule: {
+                  morning: b.digest_morning_time || "08:05",
+                  evening: b.digest_evening_time || "21:55",
+                  morning_enabled: b.digest_morning_enabled !== false,
+                  evening_enabled: b.digest_evening_enabled !== false,
+                  timezone: "Europe/Bratislava",
+                },
+                last_digest_at: NOW0 - 3600,
+                last_digest_slot: "2026-12-16:morning",
+                next_digest_at: NOW0 + 3600,
+                next_digest_slot: "2026-12-16:evening",
+                sent_count: 2,
+                failed_count: 0,
+                last_error: null,
+              },
+            },
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          configured: true,
+          config: { alerts_enabled: true, quiet_hours_enabled: true, active_hours_start: "08:00", active_hours_end: "22:00", two_leg_only: true, block_high_risk_pairs: true, blocked_pairs: ["Stake × Synottip"], enforce_daily_limit: true, min_ttl_sec: 5.0, return_dedup_cooldown_sec: 3600, roi_jump_delta_pct: 3.0, manual_review: true, digest_enabled: true, digest_morning_enabled: true, digest_morning_time: "08:05", digest_evening_enabled: true, digest_evening_time: "21:55" },
+          defaults: {},
+          telemetry: {
+            alerts: null,
+            digest: {
+              enabled: true,
+              schedule: {
+                morning: "08:05",
+                evening: "21:55",
+                morning_enabled: true,
+                evening_enabled: true,
+                timezone: "Europe/Bratislava",
+              },
+              last_digest_at: NOW0 - 3600,
+              last_digest_slot: "2026-12-16:morning",
+              next_digest_at: NOW0 + 3600,
+              next_digest_slot: "2026-12-16:evening",
+              sent_count: 2,
+              failed_count: 0,
+              last_error: null,
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: "http://127.0.0.1:54321/#/arb" });
+
+  await new Promise((r) => setTimeout(r, 25));
+  ctx.renderArbShell();
+  ctx.renderArbBody();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tgRequests.length, 0, "MUST NOT auto-fetch /api/telegram/config on #/arb load (zero-404 guard)");
+
+  // Expand #telegram-v2-panel -> triggers lazy GET, handles 404 gracefully
+  const panel = body.querySelector("#telegram-v2-panel");
+  assert.ok(panel, "#telegram-v2-panel must exist");
+  panel.open = true;
+  panel.dispatch("toggle");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(tgRequests.length, 1);
+  assert.equal(tgRequests[0][0], "GET");
+  assert.ok(body.querySelector("#telegram-v2-body").innerHTML.includes("Telegram v2 API zatiaľ nie je aktívne na tomto serveri"));
+
+  // Switch backend stub to 200 -> refresh + submit sends exact 17 locked keys, zero secrets
+  tgMode = "200";
+  body.querySelector("#tg-v2-refresh").dispatch("click");
+  await new Promise((r) => setTimeout(r, 25));
+  const form = body.querySelector("#telegram-v2-form");
+  assert.ok(form, "#telegram-v2-form rendered");
+  const tgBodyHtml = body.querySelector("#telegram-v2-body").innerHTML;
+  assert.ok(tgBodyHtml.includes("08:05") && tgBodyHtml.includes("21:55"), "real dict digest schedule renders morning and evening times");
+  assert.ok(tgBodyHtml.includes("Europe/Bratislava"), "real dict digest schedule renders timezone");
+  assert.ok(!tgBodyHtml.includes("[object Object]"), "digest telemetry MUST never render [object Object]");
+
+  // Schedule formatter edge cases: one disabled slot, both disabled, string fallback, non-primitive last_error
+  assert.equal(
+    ctx.formatTelegramDigestSchedule({ morning: "08:05", evening: "21:55", morning_enabled: true, evening_enabled: false, timezone: "Europe/Bratislava" }),
+    "ráno 08:05 (Europe/Bratislava)",
+    "disabled evening slot omitted cleanly",
+  );
+  assert.equal(
+    ctx.formatTelegramDigestSchedule({ morning: "08:05", evening: "21:55", morning_enabled: false, evening_enabled: false, timezone: "Europe/Bratislava" }),
+    "vypnuté (Europe/Bratislava)",
+    "both slots disabled falls back to vypnuté",
+  );
+  assert.equal(
+    ctx.formatTelegramDigestSchedule("08:05 / 21:55"),
+    "08:05 / 21:55",
+    "string schedule fallback preserved",
+  );
+  assert.equal(ctx.formatTelegramDigestSchedule("   "), "–", "blank string schedule -> –");
+  assert.equal(ctx.formatTelegramDigestSchedule(null), "–", "null schedule -> –");
+
+  // Non-primitive last_error & one disabled slot inside rendered DOM never produce [object Object]
+  vm.runInContext(`S.telegramV2.telemetry = {
+    alerts: null,
+    digest: {
+      enabled: true,
+      schedule: { morning: "08:05", evening: "21:55", morning_enabled: true, evening_enabled: false, timezone: "Europe/Bratislava" },
+      sent_count: 1, failed_count: 1,
+      last_error: { error: "timeout_upstream" },
+    },
+  }; renderTelegramV2Body();`, ctx);
+  const tgPartialHtml = body.querySelector("#telegram-v2-body").innerHTML;
+  assert.ok(tgPartialHtml.includes("ráno 08:05") && !tgPartialHtml.includes("21:55 ("), "only enabled morning slot rendered in digest meta");
+  assert.ok(tgPartialHtml.includes("timeout_upstream") && !tgPartialHtml.includes("[object Object]"), "object last_error never renders [object Object]");
+
+  form.dispatch("submit");
+  await new Promise((r) => setTimeout(r, 25));
+  const tgPostHtml = body.querySelector("#telegram-v2-body").innerHTML;
+  assert.ok(tgPostHtml.includes("08:05") && tgPostHtml.includes("21:55") && !tgPostHtml.includes("[object Object]"), "POST response dict schedule renders cleanly");
+  const postCall = tgRequests.find(([m]) => m === "POST");
+  assert.ok(postCall, "POST /api/telegram/config dispatched");
+  const expected17 = [
+    "active_hours_end", "active_hours_start", "alerts_enabled", "block_high_risk_pairs",
+    "blocked_pairs", "digest_enabled", "digest_evening_enabled", "digest_evening_time",
+    "digest_morning_enabled", "digest_morning_time", "enforce_daily_limit", "manual_review",
+    "min_ttl_sec", "quiet_hours_enabled", "return_dedup_cooldown_sec", "roi_jump_delta_pct", "two_leg_only",
+  ];
+  assert.deepEqual(Object.keys(postCall[2]).sort(), expected17, "POST must carry exact 17 locked keys with zero secrets");
+
+  // Passive #/ops Telegram card (zero extra HTTP calls!)
+  const reqBeforeOps = tgRequests.length;
+  const opsHost = body.querySelector("#app");
+  opsHost.innerHTML = '<div id="opsbody"></div>';
+  vm.runInContext('renderOpsBody({ telegram: null, ops: [], collectors: [], modes: {}, conflicts: [] })', ctx);
+  assert.ok(body.querySelector("#opsbody").innerHTML.includes("Telegram nekonfigurovaný"));
+
+  vm.runInContext('renderOpsBody({ telegram: { attempted: 12, successes: 9, http_errors: 1, errors: 0, cooldown: 2, gate_rejections: { quiet_hours: 4, pair_blocked: 2, window_too_short: 1 }, last_digest_at: 1800000000 }, ops: [], collectors: [], modes: {}, conflicts: [] })', ctx);
+  const opsHtml = body.querySelector("#opsbody").innerHTML;
+  assert.ok(opsHtml.includes("Tiché hodiny") && opsHtml.includes("Blokovaný pár") && opsHtml.includes("Krátke okno (TTL)"));
+  assert.equal(tgRequests.length, reqBeforeOps, "Passive #/ops Telegram card must emit ZERO extra HTTP calls");
+  assert.equal(consoleErrors.length, 0);
+});
+
+test("Commit 4 (mobile-a11y): input-safe keyboard shortcuts, shortcuts modal, focus traps & layered Escape restoration", async () => {
+  const { ctx, body, documentMock, consoleErrors } = await bootFull(async (url) => {
+    const u = String(url);
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/api/prefill/telemetry")) return { ok: true, status: 200, json: async () => ({ ok: true, entries: [], summary: {} }) };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: "http://127.0.0.1:54321/#/arb" });
+
+  await new Promise((r) => setTimeout(r, 25));
+
+  const fireKey = (key, extra = {}) => {
+    const ev = {
+      type: "keydown",
+      key,
+      target: extra.target || documentMock.activeElement || body,
+      shiftKey: Boolean(extra.shiftKey),
+      ctrlKey: Boolean(extra.ctrlKey),
+      metaKey: Boolean(extra.metaKey),
+      altKey: Boolean(extra.altKey),
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    for (const fn of (documentMock._listeners.keydown || [])) fn(ev);
+    return ev;
+  };
+
+  // Boot #/arb with two opportunities
+  const opp1 = makeOpp({ key: "kbd-opp-1" });
+  const opp2 = makeOpp({ key: "kbd-opp-2", profit: 3.4 });
+  ctx.renderArbShell();
+  vm.runInContext('S.route.view = "arb"; S.off = (1800000100) - Date.now()/1000;', ctx);
+  vm.runInContext("S.arb = globalThis.__arb;", Object.assign(ctx, {
+    __arb: {
+      now: NOW0 + 100, running: true, runs: 1, params: { stake: 25 }, config: { stake: 25 },
+      execution: { stake: 25, leg_limit: 15, daily_cap: 0, start: "00:00", end: "23:59" },
+      opportunities: [opp1, opp2],
+    },
+  }));
+  ctx.renderArbList();
+
+  // 1) ? opens #shortcuts-modal with dialog semantics, focuses #shortcuts-close-btn, traps Tab, Esc restores focus
+  const helpBtn = body.querySelector("#shortcuts-help-btn");
+  helpBtn.focus();
+  fireKey("?");
+  const scModal = body.querySelector("#shortcuts-modal");
+  assert.ok(scModal && !scModal.classList.contains("hidden"), "#shortcuts-modal opens on ?");
+  assert.equal(scModal.getAttribute("role"), "dialog");
+  assert.equal(scModal.getAttribute("aria-modal"), "true");
+  assert.equal(documentMock.activeElement?.id, "shortcuts-close-btn", "focus moves to close button on open");
+  // Tab/Shift+Tab stays trapped inside #shortcuts-modal
+  const tabEv = fireKey("Tab");
+  assert.equal(tabEv.defaultPrevented, true, "Tab trapped when wrapping inside #shortcuts-modal");
+  assert.equal(documentMock.activeElement?.id, "shortcuts-close-btn");
+  fireKey("Escape");
+  assert.ok(scModal.classList.contains("hidden"), "Esc closes #shortcuts-modal");
+  assert.equal(documentMock.activeElement, helpBtn, "Esc restores focus to opener #shortcuts-help-btn");
+
+  // 2) Input-safety: shortcuts strictly ignored when focus/target is inside input/textarea/select/contenteditable or Ctrl/Meta/Alt
+  const afmin = body.querySelector("#afmin");
+  afmin.focus();
+  const themeBefore = documentMock.documentElement.getAttribute("data-theme");
+  fireKey("t", { target: afmin });
+  fireKey("f", { target: afmin });
+  fireKey("?", { target: afmin });
+  fireKey("2", { target: afmin });
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), themeBefore, "t ignored in <input>");
+  assert.equal(body.querySelector("#afrealizable").checked, false, "f ignored in <input>");
+  assert.equal(ctx.__InspectorShortcuts.isOpen(), false, "? ignored in <input>");
+  assert.equal(ctx.location.hash, "#/arb", "1-5 ignored in <input>");
+
+  const editableDiv = new El("div");
+  editableDiv.setAttribute("contenteditable", "true");
+  body.appendChild(editableDiv);
+  editableDiv.focus();
+  fireKey("t", { target: editableDiv });
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), themeBefore, "t ignored in [contenteditable]");
+
+  documentMock.activeElement = null;
+  fireKey("t", { ctrlKey: true });
+  fireKey("t", { metaKey: true });
+  fireKey("t", { altKey: true });
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), themeBefore, "Ctrl/Meta/Alt+t ignored");
+
+  // 3) Theme toggle (t), filter focus (/), realizable toggle (f), workspace 1-5
+  fireKey("t");
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), "light", "t toggles light theme");
+  fireKey("t");
+  assert.equal(documentMock.documentElement.getAttribute("data-theme"), "dark", "t toggles back to dark theme");
+
+  fireKey("/");
+  assert.equal(documentMock.activeElement, afmin, "/ focuses #afmin on #/arb");
+  documentMock.activeElement = null;
+
+  fireKey("f");
+  assert.equal(body.querySelector("#afrealizable").checked, true, "f toggles #afrealizable on");
+  fireKey("f");
+  assert.equal(body.querySelector("#afrealizable").checked, false, "f toggles #afrealizable off");
+
+  for (const [k, h] of [["2", "#/bettracker"], ["3", "#/analytics"], ["4", "#/books"], ["5", "#/ops"], ["1", "#/arb"]]) {
+    fireKey(k);
+    assert.equal(ctx.location.hash, h, `key ${k} switches workspace to ${h}`);
+  }
+
+  // 4) j/k card selection, r revalidation, p opens Prep Panel & layered Escape priority (#shortcuts-modal -> .sm-modal -> #prep-panel-overlay -> #manual-calc)
+  const arblist = body.querySelector("#arblist");
+  arblist.replaceChildren();
+  let revalClicks = 0;
+  const makeStructuredCard = (key) => {
+    const card = new El("div");
+    card.className = "opp";
+    card.setAttribute("data-opp-key", key);
+    const prepBtn = new El("button");
+    prepBtn.setAttribute("data-open-prep", key);
+    const revalBtn = new El("button");
+    revalBtn.setAttribute("data-reval-opp", key);
+    revalBtn.addEventListener("click", () => { revalClicks += 1; });
+    card.append(prepBtn, revalBtn);
+    arblist.appendChild(card);
+    return { card, prepBtn, revalBtn };
+  };
+  const c1 = makeStructuredCard("kbd-opp-1");
+  const c2 = makeStructuredCard("kbd-opp-2");
+
+  fireKey("j");
+  assert.ok(c1.card.classList.contains("is-kbd-selected"), "j selects first card");
+  fireKey("j");
+  assert.ok(c2.card.classList.contains("is-kbd-selected") && !c1.card.classList.contains("is-kbd-selected"), "j moves to second card");
+  fireKey("k");
+  assert.ok(c1.card.classList.contains("is-kbd-selected"), "k moves back to first card");
+  fireKey("r");
+  assert.equal(revalClicks, 1, "r triggers [data-reval-opp] on selected card");
+
+  // Open #manual-calc underneath, then Prep Panel via p, then Support Matrix, then #shortcuts-modal -> verify 4-layer Escape unwinding + focus restore
+  const manualCalc = body.querySelector("#manual-calc");
+  manualCalc.hidden = false;
+  manualCalc._openerEl = c1.revalBtn;
+  fireKey("p");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctx.PrepPanel._state.prep.open, true, "p opens Prep Panel for selected card");
+  assert.equal(documentMock.activeElement?.id, "pp-close-btn", "Prep Panel focuses #pp-close-btn on open");
+
+  // Open Support Matrix from inside Prep Panel
+  const ppOpenMx = body.querySelector("#pp-open-matrix");
+  ctx.PrepPanel.openSupportModal("matrix", { opener: ppOpenMx });
+  assert.equal(ctx.PrepPanel._state.modal.open, true);
+  assert.equal(documentMock.activeElement?.id, "sm-close-btn", "Support Matrix focuses #sm-close-btn on open");
+
+  // Open #shortcuts-modal on top of Support Matrix
+  ctx.__InspectorShortcuts.open(body.querySelector("#sm-close-btn"));
+  assert.equal(ctx.__InspectorShortcuts.isOpen(), true);
+
+  // Escape #1: closes ONLY #shortcuts-modal
+  fireKey("Escape");
+  assert.equal(ctx.__InspectorShortcuts.isOpen(), false);
+  assert.equal(ctx.PrepPanel._state.modal.open, true, "Support Matrix stays open after Esc #1");
+  assert.equal(ctx.PrepPanel._state.prep.open, true, "Prep Panel stays open after Esc #1");
+
+  // Escape #2: closes ONLY .sm-modal and restores focus to #pp-open-matrix
+  fireKey("Escape");
+  assert.equal(ctx.PrepPanel._state.modal.open, false);
+  assert.equal(ctx.PrepPanel._state.prep.open, true, "Prep Panel stays open after Esc #2");
+  assert.equal(documentMock.activeElement, ppOpenMx, "Closing Support Matrix restores focus to #pp-open-matrix");
+
+  // Escape #3 from INSIDE an <input> inside Prep Panel: STILL closes Prep Panel and restores focus to opener [data-open-prep]!
+  const ppInput = body.querySelector('#prep-panel-overlay input[data-pp-price="0"]');
+  ppInput.focus();
+  fireKey("Escape", { target: ppInput });
+  assert.equal(ctx.PrepPanel._state.prep.open, false, "Esc closes Prep Panel even from inside an <input>");
+  assert.equal(documentMock.activeElement, c1.prepBtn, "Closing Prep Panel restores focus to opener [data-open-prep]");
+
+  // Escape #4: closes #manual-calc and restores focus to its opener
+  assert.equal(manualCalc.hidden, false);
+  fireKey("Escape");
+  assert.equal(manualCalc.hidden, true, "Esc closes #manual-calc");
+  assert.equal(documentMock.activeElement, c1.revalBtn, "Closing #manual-calc restores opener focus");
+
+  // 5) Static HTML/CSP invariants for skip-links & BetTracker zero storage
+  const indexHtml = await readFile(join(STATIC, "index.html"), "utf8");
+  const btHtml = await readFile(join(STATIC, "bettracker.html"), "utf8");
+  const btJs = await readFile(join(STATIC, "bettracker.js"), "utf8");
+  assert.ok(indexHtml.includes('<a class="skip-link" href="#app">Preskočiť na obsah</a>'), "index.html has skip-link");
+  assert.ok(indexHtml.includes('id="shortcuts-help-btn"'), "index.html has #shortcuts-help-btn");
+  assert.ok(btHtml.includes('<a class="skip-link" href="#view">Preskočiť na obsah</a>'), "bettracker.html has skip-link");
+  assert.ok(!/\bstyle\s*=/i.test(btHtml) && !/<style\b/i.test(btHtml) && !/\bon[a-z]+\s*=/i.test(btHtml), "bettracker.html has zero inline styles or handlers");
+  assert.ok(!/localStorage|sessionStorage/.test(btJs), "bettracker.js has zero web storage references");
+  assert.equal(consoleErrors.length, 0);
+});
+
+test("AG-REVIEW fixes: MonacoBetSK real prefill-m7 event_link=false/event_url=null, /hud-pair status severity, and all 19 STAKE_SKIP_REASON_SK translations", async () => {
+  const helperPosts = [];
+  let hudPairResponse = {
+    ok: true,
+    status: 200,
+    body: {
+      message: "FortunaSK otvorená, NikeSK zlyhala.",
+      legs: [
+        { bookmaker: "FortunaSK", status: "launched", message: "FortunaSK: kontrola otvorená, výber aj podanie sú ručné." },
+        { bookmaker: "NikeSK", status: "failed", message: "NikeSK: vypršal čas otvorenia. Skontroluj Chrome a proxy." },
+      ],
+    },
+  };
+  let singleHudResponse = {
+    ok: true,
+    status: 200,
+    body: { status: "launched", message: "HUD otvorený." },
+  };
+  const matrix7 = {
+    ...sampleMatrix(),
+    bookmakers: [...sampleMatrix().bookmakers, "MonacoBetSK"],
+    stake_input_prefill_default: false,
+    entries: [
+      ...sampleMatrix().entries.map((e) => ({ ...e, stake_input_prefill: e.bookmaker === "FortunaSK", transport: "direct_url_dom" })),
+      {
+        bookmaker: "MonacoBetSK", sport: "soccer", market_family: "Totals",
+        open: true, prefill: true, verify: true, hud_verify: true,
+        profile_empty_slip_click: false, stake_input_prefill: true,
+        transport: "iframe_cdp_dom", last_verified: "2026-12-16", version: "2026-12-15.1",
+        notes: "DualSoft cross-origin OOPIF",
+      },
+    ],
+  };
+
+  const { ctx, body, documentMock, consoleErrors } = await bootFull(async (url, opts) => {
+    const u = String(url);
+    if (opts?.method === "POST") helperPosts.push([u, JSON.parse(opts.body)]);
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => matrix7 };
+    if (u.includes("/api/prefill/telemetry")) return { ok: true, status: 200, json: async () => ({ ok: true, entries: [], summary: {} }) };
+    if (u.includes("/status")) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          status: "ok", ok: true, version: "1.0.0", support_matrix_version: "2026-12-15.1",
+          chrome_ready: true, busy: false, open_guest_windows: 0, open_guest_window_warning: false,
+          empty_slip_guard: true,
+          profile_empty_slip_click_supported: { FortunaSK: true, NikeSK: false, MonacoBetSK: true },
+          stake_input_guard: true,
+          stake_input_prefill_supported: { FortunaSK: true, NikeSK: false, MonacoBetSK: true },
+        }),
+      };
+    }
+    if (u.includes("18791/hud-pair")) {
+      return { ok: hudPairResponse.ok, status: hudPairResponse.status, json: async () => hudPairResponse.body };
+    }
+    if (u.includes("18791/hud")) {
+      return { ok: singleHudResponse.ok, status: singleHudResponse.status, json: async () => singleHudResponse.body };
+    }
+    if (u.includes("18791/prefill") || u.includes("18791/attempt")) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, price: 2.15, message: "Helper OK" }) };
+    }
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 1) P1-2: Real prefill-m7 MonacoBetSK deeplink (capabilities.event_link === false, event_url === null)
+  const monacoRealLeg = {
+    bookmaker: "MonacoBetSK", source: "prematch",
+    fixture: "987654", type_id: "610", market_id: "610:total=2.5", selection_id: "321",
+    outcome: "over", price: 2.15, updated: NOW0 + 96,
+    event_name: "Slovan Bratislava – Spartak Trnava",
+    market_name: "Počet gólov", selection_name: "Viac ako 2.5", native_competition: "Niké liga",
+    native_start: NOW0 + 3600,
+    deep_link: {
+      schema: "surebet-deeplink/1",
+      bookmaker: "MonacoBetSK",
+      native_event_id: "987654",
+      native_market_id: "610:total=2.5",
+      native_selection_id: "321",
+      event_url: null,
+      market_url: null,
+      betslip_url: null,
+      prefill_params: {},
+      best_navigation_url: null,
+      capabilities: {
+        bookmaker: "MonacoBetSK",
+        allowed_domains: ["kurzy.monacobet.sk", "monacobet.sk", "ibet-monaco.dualsoft.bet"],
+        event_link: false,
+        market_link: false,
+        prefill_betslip: false,
+        required_params: [],
+        limitations: ["iframe_portal_only", "event_url_unverified", "prefill_betslip_unverified"],
+      },
+      limitations: ["iframe_portal_only", "event_url_unverified", "prefill_betslip_unverified", "event_link_unsupported"],
+    },
+  };
+  const fortunaLeg = makeOpp().legs[0];
+  const monacoPairOpp = makeOpp({
+    key: "opp-monaco-real",
+    market: "totals_2.5",
+    label: "Počet gólov 2.5",
+    legs: [fortunaLeg, monacoRealLeg],
+    allocation: {
+      valid: true, guarantee_safe: true, preliminary: false,
+      total_stake: 100, worst_payout: 104, profit_eur: 4, profit_pct: 4,
+      legs: [
+        { outcome: "home", bookmaker: "FortunaSK", price: 2.08, stake: 50, payout: 104, fixture: fortunaLeg.fixture, market_id: fortunaLeg.market_id, selection_id: fortunaLeg.selection_id },
+        { outcome: "over", bookmaker: "MonacoBetSK", price: 2.15, stake: 50, payout: 107.5, fixture: "987654", market_id: "610:total=2.5", selection_id: "321" },
+      ],
+    },
+    feasibility: {
+      ...makeOpp().feasibility,
+      technical: {
+        ...makeOpp().feasibility.technical,
+        legs_support: [
+          { bookmaker: "FortunaSK", sport: "soccer", market_family: "Totals", open: true, prefill: true, verify: true, hud_verify: true, profile_empty_slip_click: false, stake_input_prefill: true, supported_level: "full", last_verified: "2026-12-16" },
+          { bookmaker: "MonacoBetSK", sport: "soccer", market_family: "Totals", open: true, prefill: true, verify: true, hud_verify: true, profile_empty_slip_click: false, stake_input_prefill: true, transport: "iframe_cdp_dom", supported_level: "full", last_verified: "2026-12-16" },
+        ],
+        storno_order: [
+          { order: 1, leg_index: 0, bookmaker: "FortunaSK", outcome: "home", price: 2.08, storno_online: "verified", storno_minutes: 10, instruction: "1. najprv", storno_conditions: "Do 10 min" },
+          { order: 2, leg_index: 1, bookmaker: "MonacoBetSK", outcome: "over", price: 2.15, storno_online: "verified", storno_minutes: null, instruction: "2. po prijatí 1. nohy", storno_conditions: "Online storno" },
+        ],
+      },
+    },
+  });
+
+  // eventAction() on real prefill-m7 MonacoBetSK leg: emits /hud + /prefill buttons, NEVER fabricates <a href>
+  assert.equal(ctx.PrepPanel.validatedEventUrl(monacoRealLeg), null, "validatedEventUrl returns null when event_url is null & event_link=false");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick(monacoRealLeg, monacoPairOpp, null), true);
+  const monacoRealAct = ctx.eventAction(monacoRealLeg, monacoPairOpp, 1, NOW0 + 100);
+  assert.ok(monacoRealAct && monacoRealAct.includes("data-hud") && monacoRealAct.includes("data-slip="), "eventAction renders /hud and /prefill for MonacoBetSK even with event_link=false & event_url=null");
+  assert.ok(!monacoRealAct.includes("<a ") && !monacoRealAct.includes("href="), "eventAction MUST NOT fabricate <a href> when event_url is null");
+
+  // oppCard() renders MonacoBetSK leg with /hud + /prefill buttons and NO fabricated <a href>
+  const monacoOnlyOpp = { ...monacoPairOpp, key: "opp-monaco-only", legs: [monacoRealLeg] };
+  const arbStateObj = {
+    now: NOW0 + 100, running: true, runs: 1, params: { stake: 25 }, config: { stake: 25 },
+    execution: { stake: 25, leg_limit: 15, daily_cap: 0, start: "00:00", end: "23:59" },
+    opportunities: [monacoPairOpp, monacoOnlyOpp],
+  };
+  const cardHtml = ctx.oppCard(monacoOnlyOpp, arbStateObj, NOW0 + 100, new Set());
+  assert.ok(cardHtml.includes("data-hud") && cardHtml.includes("data-slip="), "oppCard renders /hud + /prefill buttons for MonacoBetSK");
+  assert.ok(!cardHtml.includes('target="_blank"') && !cardHtml.includes("Otvoriť zápas</a>"), "oppCard MUST NOT fabricate <a href> for MonacoBetSK when event_url is null");
+  assert.ok(!cardHtml.includes("event-note"), "oppCard omits event-note when no leg has an <a href> event link");
+
+  // Main arb card click on MonacoBetSK button[data-slip] / button[data-hud]: respects opt-in prefill_stake_input
+  ctx.renderArbShell();
+  vm.runInContext("S.off = (1800000100) - Date.now()/1000;", ctx);
+  vm.runInContext("S.arb = globalThis.__arbMonaco;", Object.assign(ctx, { __arbMonaco: arbStateObj }));
+  ctx.renderArbList();
+  ctx.confirm = () => true;
+  const deadline = NOW0 + 125;
+  const monacoSlipReq = {
+    key: monacoPairOpp.key, episode: monacoPairOpp.active_since, index: 1, until: deadline,
+    legs: ctx.pairLegs(monacoPairOpp),
+  };
+  const fakeRow = { dataset: { proofUntil: String(deadline) } };
+  const clickMainCardBtn = async (isHud) => {
+    const btn = {
+      dataset: isHud
+        ? { slip: JSON.stringify(monacoSlipReq), pick: "MonacoBet", hud: "" }
+        : { slip: JSON.stringify(monacoSlipReq), pick: "MonacoBet" },
+      isConnected: true,
+      disabled: false,
+      textContent: isHud ? "Kontrola v profile" : "Predvyplniť ako hosť",
+      closest: (sel) => (sel === "[data-proof-until]" ? fakeRow : null),
+    };
+    for (const fn of (documentMock._listeners.click || [])) {
+      await fn({ target: { closest: (sel) => (sel.includes("button[data-slip]") ? btn : null) } });
+    }
+  };
+
+  helperPosts.length = 0;
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(false);
+  await clickMainCardBtn(false);
+  await clickMainCardBtn(true);
+  const mainPrefillOff = helperPosts.find(([u]) => u.endsWith("/prefill"));
+  const mainHudOff = helperPosts.find(([u]) => u.endsWith("/hud"));
+  assert.ok(mainPrefillOff && !("prefill_stake_input" in mainPrefillOff[1]), "main card /prefill omits prefill_stake_input when disabled");
+  assert.ok(mainHudOff && !("prefill_stake_input" in mainHudOff[1]), "main card /hud omits prefill_stake_input when disabled");
+
+  helperPosts.length = 0;
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(true);
+  await clickMainCardBtn(false);
+  await clickMainCardBtn(true);
+  const mainPrefillOn = helperPosts.find(([u]) => u.endsWith("/prefill"));
+  const mainHudOn = helperPosts.find(([u]) => u.endsWith("/hud"));
+  assert.equal(mainPrefillOn?.[1]?.prefill_stake_input, true, "main card /prefill passes prefill_stake_input:true when enabled & guarded");
+  assert.equal(mainHudOn?.[1]?.prefill_stake_input, true, "main card /hud passes prefill_stake_input:true when enabled & guarded");
+
+  // Single-leg /hud HTTP 200 with status="failed" routes to S.arbMsg (not S.arbNotice) on main card
+  singleHudResponse = { ok: true, status: 200, body: { status: "failed", message: "MonacoBet: okno sa nepodarilo otvoriť." } };
+  await clickMainCardBtn(true);
+  assert.equal(vm.runInContext("S.arbNotice", ctx), "", "main card /hud status=failed must not set S.arbNotice");
+  assert.ok(vm.runInContext("S.arbMsg", ctx).includes("nepodarilo otvoriť"), "main card /hud status=failed sets S.arbMsg");
+  singleHudResponse = { ok: true, status: 200, body: { status: "launched", message: "HUD otvorený." } };
+
+  // Prep Panel with real MonacoBetSK (event_link: false, event_url: null): renders /hud, /prefill, #pp-hud-pair, NO fabricated <a href>
+  await ctx.PrepPanel.openPrepPanel("opp-monaco-real");
+  const ovMonaco = body.querySelector("#prep-panel-overlay");
+  const monacoLegCard = ovMonaco.querySelector('article[data-pp-leg="1"]');
+  assert.ok(monacoLegCard, "MonacoBetSK leg card rendered in Prep Panel");
+  const monacoCardHtml = ovMonaco.innerHTML.split('data-pp-leg="1"')[1] || "";
+  assert.ok(!monacoCardHtml.includes("Otvoriť zápas</a>"), "Prep Panel MUST NOT fabricate <a href> for MonacoBetSK when event_url is null");
+  const ppMonacoHudBtn = ovMonaco.querySelector('button[data-pp-action="hud"][data-pp-leg-idx="1"]');
+  const ppMonacoPrefillBtn = ovMonaco.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="1"]');
+  assert.ok(ppMonacoHudBtn && !ppMonacoHudBtn.disabled, "Prep Panel renders enabled /hud button for MonacoBetSK");
+  assert.ok(ppMonacoPrefillBtn && !ppMonacoPrefillBtn.disabled, "Prep Panel renders enabled /prefill button for MonacoBetSK");
+  assert.ok(ovMonaco.querySelector("#pp-hud-pair") && !ovMonaco.querySelector("#pp-hud-pair").disabled, "Prep Panel renders enabled #pp-hud-pair for FortunaSK+MonacoBetSK");
+
+  // Prep Panel MonacoBetSK opt-in prefill_stake_input toggling (ON vs OFF)
+  helperPosts.length = 0;
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(true);
+  ovMonaco.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="1"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  ovMonaco.querySelector("#pp-hud-pair").dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(helperPosts.find(([u]) => u.endsWith("/prefill"))?.[1]?.prefill_stake_input, true, "Prep Panel MonacoBetSK /prefill passes prefill_stake_input:true when enabled");
+  assert.equal(helperPosts.find(([u]) => u.endsWith("/hud-pair"))?.[1]?.prefill_stake_input, true, "Prep Panel FortunaSK+MonacoBetSK /hud-pair passes prefill_stake_input:true when both supported & enabled");
+
+  helperPosts.length = 0;
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(false);
+  ovMonaco.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="1"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!("prefill_stake_input" in (helperPosts.find(([u]) => u.endsWith("/prefill"))?.[1] || {})), "Prep Panel MonacoBetSK /prefill omits prefill_stake_input when disabled");
+
+  // Negative MonacoBetSK validations: missing/bad native IDs, unverified_or_not_actionable, unsupported market, bogus non-null URL
+  assert.equal(ctx.eventAction({ ...monacoRealLeg, fixture: "", deep_link: { ...monacoRealLeg.deep_link, native_event_id: "" } }, monacoPairOpp, 1, NOW0 + 100), null, "missing fixture -> null");
+  assert.equal(ctx.eventAction({ ...monacoRealLeg, type_id: "" }, monacoPairOpp, 1, NOW0 + 100), null, "missing type_id -> null");
+  assert.equal(ctx.eventAction({ ...monacoRealLeg, market_id: "999:bad", deep_link: { ...monacoRealLeg.deep_link, native_market_id: "999:bad" } }, monacoPairOpp, 1, NOW0 + 100), null, "mismatched type_id/market_id -> null");
+  assert.equal(ctx.eventAction({ ...monacoRealLeg, deep_link: { ...monacoRealLeg.deep_link, limitations: ["unverified_or_not_actionable"] } }, monacoPairOpp, 1, NOW0 + 100), null, "unverified_or_not_actionable -> null");
+  assert.equal(ctx.eventAction({ ...monacoRealLeg, market_name: "Výsledok zápasu" }, { ...monacoPairOpp, market: "h2h_regtime" }, 1, NOW0 + 100), null, "unsupported market family in matrix -> null");
+  assert.equal(ctx.eventAction(monacoRealLeg, { ...monacoPairOpp, event: { ...monacoPairOpp.event, sport: "tennis" } }, 1, NOW0 + 100), null, "unsupported sport in matrix -> null");
+  assert.equal(ctx.eventAction({ ...monacoRealLeg, deep_link: { ...monacoRealLeg.deep_link, event_url: "https://evil.test/kurzy" } }, monacoPairOpp, 1, NOW0 + 100), null, "bogus non-null event_url -> null");
+
+  // Invalid MonacoBetSK leg in Prep Panel hides /hud & /prefill safely
+  const badMonacoOpp = {
+    ...monacoPairOpp,
+    key: "opp-monaco-bad",
+    legs: [fortunaLeg, { ...monacoRealLeg, type_id: "", fixture: "bad-id", deep_link: { ...monacoRealLeg.deep_link, native_event_id: "bad-id" } }],
+  };
+  vm.runInContext("S.arb = globalThis.__arbBadMonaco;", Object.assign(ctx, { __arbBadMonaco: { ...arbStateObj, opportunities: [badMonacoOpp] } }));
+  await ctx.PrepPanel.openPrepPanel("opp-monaco-bad");
+  assert.equal(body.querySelector('#prep-panel-overlay button[data-pp-action="hud"][data-pp-leg-idx="1"]'), null, "invalid MonacoBetSK leg hides /hud in Prep Panel");
+  assert.equal(body.querySelector('#prep-panel-overlay button[data-pp-action="prefill"][data-pp-leg-idx="1"]'), null, "invalid MonacoBetSK leg hides /prefill in Prep Panel");
+
+  // 2) P2-1: /hud-pair HTTP 200 with legs[].status = "failed" renders warn (NOT info), while "launched"/"ok" renders info
+  const pairOpp = makeOpp({ key: "opp-hudpair-status" });
+  vm.runInContext("S.arb = globalThis.__arbPair;", Object.assign(ctx, { __arbPair: { ...arbStateObj, opportunities: [pairOpp] } }));
+  await ctx.PrepPanel.openPrepPanel("opp-hudpair-status");
+  body.querySelector("#prep-panel-overlay #pp-hud-pair").dispatch("click");
+  await new Promise((r) => setTimeout(r, 25));
+  const ovPairHtml = body.querySelector("#prep-panel-overlay").innerHTML;
+  const leg0Seg = ovPairHtml.split('data-pp-leg="0"')[1].split('data-pp-leg="1"')[0];
+  const leg1Seg = ovPairHtml.split('data-pp-leg="1"')[1];
+  assert.ok(leg0Seg.includes('class="pp-attempt-note info"'), 'launched leg in /hud-pair renders with "info" severity');
+  assert.ok(leg1Seg.includes('class="pp-attempt-note warn"') && !leg1Seg.includes('class="pp-attempt-note info"'), 'failed leg in /hud-pair HTTP 200 MUST render with "warn" severity (not "info")');
+
+  // Verify "ok" -> info and "unsupported" -> warn, plus single-leg /hud HTTP 200 status="failed" -> warn
+  hudPairResponse = {
+    ok: true,
+    status: 200,
+    body: {
+      message: "Fortuna ok, Nike nepodporované.",
+      legs: [
+        { bookmaker: "FortunaSK", status: "ok", message: "FortunaSK ok." },
+        { bookmaker: "NikeSK", status: "unsupported", message: "NikeSK: profil zaneprázdnený." },
+      ],
+    },
+  };
+  body.querySelector("#prep-panel-overlay #pp-hud-pair").dispatch("click");
+  await new Promise((r) => setTimeout(r, 25));
+  const ovPairHtml2 = body.querySelector("#prep-panel-overlay").innerHTML;
+  assert.ok(ovPairHtml2.split('data-pp-leg="0"')[1].split('data-pp-leg="1"')[0].includes('class="pp-attempt-note info"'), 'status="ok" renders with "info" severity');
+  assert.ok(ovPairHtml2.split('data-pp-leg="1"')[1].includes('class="pp-attempt-note warn"'), 'status="unsupported" renders with "warn" severity');
+
+  singleHudResponse = { ok: true, status: 200, body: { status: "failed", message: "Single HUD zlyhal." } };
+  body.querySelector('#prep-panel-overlay button[data-pp-action="hud"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 25));
+  const ovSingleHtml = body.querySelector("#prep-panel-overlay").innerHTML;
+  assert.ok(ovSingleHtml.split('data-pp-leg="0"')[1].split('data-pp-leg="1"')[0].includes('class="pp-attempt-note warn"'), 'single-leg /hud HTTP 200 status="failed" renders with "warn" severity');
+
+  // 3) P2-2: All 19 prefill-m7 skipped_reason codes (+ disabled & selectors_unverified) translate cleanly to Slovak
+  const all19PrefillM7Reasons = [
+    "aborted_odds_drift",
+    "aborted_multi_leg",
+    "input_not_editable",
+    "readback_mismatch",
+    "readback_unparseable",
+    "payout_mismatch",
+    "not_added",
+    "manual_review",
+    "unverified",
+    "expired",
+    "pair_blocked",
+    "access_denied",
+    "stake_unavailable",
+    "exceeds_leg_cap",
+    "exceeds_total_cap",
+    "iframe_not_found",
+    "iframe_ambiguous",
+    "iframe_origin_mismatch",
+    "iframe_detached",
+  ];
+  for (const code of [...all19PrefillM7Reasons, "disabled", "selectors_unverified"]) {
+    const label = ctx.PrepPanel.stakeSkipReasonLabel(code);
+    assert.ok(typeof label === "string" && label.trim().length > 0, `reason ${code} must have non-empty Slovak label`);
+    assert.notEqual(label, code, `reason ${code} must be translated, never raw English code`);
+    assert.ok(!/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(label), `reason ${code} label "${label}" must not be raw snake_case`);
+  }
+
+  // Verify newly translated codes render cleanly inside Prep Panel DOM (not raw snake_case)
+  for (const code of ["readback_unparseable", "exceeds_leg_cap", "iframe_origin_mismatch", "iframe_detached", "pair_blocked"]) {
+    singleHudResponse = {
+      ok: true,
+      status: 200,
+      body: {
+        status: "launched",
+        message: "HUD otvorený.",
+        stake_prefill: { attempted: true, filled: false, planned_stake_eur: 15, skipped_reason: code },
+      },
+    };
+    body.querySelector('#prep-panel-overlay button[data-pp-action="hud"][data-pp-leg-idx="0"]').dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    const h = body.querySelector("#prep-panel-overlay").innerHTML;
+    assert.ok(h.includes(ctx.PrepPanel.stakeSkipReasonLabel(code)), `DOM renders Slovak label for ${code}`);
+    assert.ok(!h.includes(code), `DOM must not leak raw snake_case code ${code}`);
+  }
+
+  delete ctx.confirm;
+  assert.equal(consoleErrors.length, 0);
 });
