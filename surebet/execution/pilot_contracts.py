@@ -777,6 +777,7 @@ class PilotPrepareRequest:
     selection_id: str = ""
     currency: str = "EUR"
     event_start_at: float | None = None
+    clear_betslip_if_non_empty: bool = False
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
 
     def __post_init__(self) -> None:
@@ -796,6 +797,8 @@ class PilotPrepareRequest:
             object.__setattr__(self, "event_start_at", require_finite_ts(self.event_start_at, "event_start_at"))
         if self.currency != "EUR":
             raise ValueError(f"Only EUR currency supported, got {self.currency!r}")
+        if not isinstance(self.clear_betslip_if_non_empty, bool):
+            raise TypeError("clear_betslip_if_non_empty must be a bool")
         object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
 
     @property
@@ -1754,6 +1757,7 @@ class KwargPilotAdapterWrapper:
                 "event_name": request.match_name or None,
                 "fixture": request.fixture or None,
                 "outcome": request.outcome or None,
+                "clear_betslip_if_non_empty": request.clear_betslip_if_non_empty,
                 "audit": audit,
                 "leg": request.leg_role.value,
             },

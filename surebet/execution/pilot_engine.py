@@ -1818,7 +1818,7 @@ class PilotEngine:
                     f"{bm} check_session_health error: {type(exc).__name__}",
                     balances,
                 )
-            if health.checked_at > now + 60.0:
+            if health.checked_at is not None and health.checked_at > now + 60.0:
                 return (
                     False,
                     PilotAnomalyCode.UNHANDLED_EXCEPTION,
@@ -3337,6 +3337,7 @@ class PilotEngine:
                                                 market_id=leg2_in.market_id,
                                                 selection_id=leg2_in.selection_id,
                                                 event_start_at=ev_start_l2,
+                                                clear_betslip_if_non_empty=True,
                                             ),
                                             audit=audit,
                                         )

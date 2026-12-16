@@ -2780,6 +2780,138 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 if bt_ledger is not None:
                     bt_ledger.close()
 
+    def test_p1_new_clear_betslip_if_non_empty_on_leg2_reprepare_and_none_checked_at_preflight(self) -> None:
+        # 1) P1-NEW: initial Leg 1 & Leg 2 prepare pass clear_betslip_if_non_empty=False, while bounded Leg 2
+        #    re-prepare passes clear_betslip_if_non_empty=True through KwargPilotAdapterWrapper (simulating real
+        #    NikeSKAdapter's BETSLIP_NOT_EMPTY guard if False on non-empty betslip -> HEDGED 700c x 600c, halt=False!).
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+            nike_prep_flags: list[tuple[int, bool]] = []
+            nike_submits: list[int] = []
+
+            class _KwargNikeBetslipAdapter:
+                adapter_name = "nike_kwarg_betslip_sim"
+                is_offline_mock = True
+
+                def __init__(self) -> None:
+                    self._betslip_has_item = False
+                    self._call_idx = 0
+
+                def check_session_health(self) -> dict[str, Any]:
+                    return {"logged_in": True, "status": "HEALTHY", "balance_cents": 25000, "checked_at": T0}
+
+                def prepare_leg(
+                    self,
+                    *,
+                    match_url: Any,
+                    market: Any,
+                    selection: Any,
+                    stake_eur: int,
+                    min_acceptable_odds: Any,
+                    expected_odds: Any = None,
+                    selection_id: str | None = None,
+                    market_id: str | None = None,
+                    event_name: str | None = None,
+                    clear_betslip_if_non_empty: bool = False,
+                    audit: Any = None,
+                ) -> dict[str, Any]:
+                    self._call_idx += 1
+                    nike_prep_flags.append((stake_eur, clear_betslip_if_non_empty))
+                    if self._betslip_has_item and not clear_betslip_if_non_empty:
+                        return {"status": "BETSLIP_NOT_EMPTY", "reason": "betslip_not_empty"}
+                    # Simulate clearing betslip before re-adding updated stake
+                    self._betslip_has_item = True
+                    is_first = self._call_idx == 1
+                    return {
+                        "status": "ODDS_DROPPED" if is_first else "READY",
+                        "live_odds": "2.50",
+                        "stake_eur": stake_eur,
+                        "prepare_token": f"nk-bs-{self._call_idx}",
+                        "observed_at": T0 + 0.1 * self._call_idx,
+                    }
+
+                def submit_leg(
+                    self,
+                    *,
+                    prepared_leg: Any,
+                    stake_eur: int,
+                    expected_odds: Any = None,
+                    dry_run: bool = True,
+                    audit: Any = None,
+                ) -> dict[str, Any]:
+                    nike_submits.append(stake_eur)
+                    return {
+                        "status": "ACCEPTED",
+                        "ticket_id": "NK-REPREP-1",
+                        "accepted_stake_cents": stake_eur * 100,
+                        "accepted_odds": "2.50",
+                        "accepted_at": T0 + 0.5,
+                        "observed_at": T0 + 0.5,
+                    }
+
+            na_kw = _KwargNikeBetslipAdapter()
+            engine, store, journal, _, _, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na_kw, with_real_ledger_and_telegram=True
+            )
+            try:
+                res = engine.execute_opportunity(_make_opp(price1="2.15", price2="2.10"), now_ts=T0)
+                self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
+                self.assertFalse(res.halt_triggered)
+                # Initial Leg 1 prepare MUST have clear_betslip_if_non_empty=False
+                self.assertEqual(len(fa.prepare_calls), 1)
+                self.assertFalse(fa.prepare_calls[0].clear_betslip_if_non_empty)
+                # Initial Leg 2 prepare (7 EUR) MUST pass False; bounded Leg 2 re-prepare (6 EUR) MUST pass True!
+                self.assertEqual(nike_prep_flags, [(7, False), (6, True)])
+                self.assertEqual(nike_submits, [6])
+                self.assertEqual(res.leg1_accepted_cents, 700)
+                self.assertEqual(res.leg2_accepted_cents, 600)
+            finally:
+                store.close()
+                journal.close()
+                if bt_ledger is not None:
+                    bt_ledger.close()
+
+        # 2) P2: _preflight_live_sessions handles health.checked_at=None cleanly without TypeError
+        with _tmp_root() as tmp:
+            from types import SimpleNamespace
+
+            class _NoneCheckedAtAdapter(MockPilotAdapter):
+                def check_session_health(self, *, timeout_sec: float = 15.0) -> Any:
+                    return SimpleNamespace(
+                        bookmaker=self._bookmaker,
+                        status=PilotSessionStatus.LOGGED_IN,
+                        logged_in=True,
+                        checked_at=None,
+                        balance_minor=25000,
+                        currency="EUR",
+                        needs_attention=False,
+                        attention_reason=None,
+                        gate=SessionHealthResult(self._bookmaker, PilotSessionStatus.LOGGED_IN, True, T0).gate,
+                        anomaly_code=PilotAnomalyCode.NONE,
+                        profile_exists=True,
+                        perms_ok=True,
+                        last_login_at=T0 - 10,
+                        login_active=False,
+                        vnc_started_at=None,
+                        vnc_bind=None,
+                        vnc_port=None,
+                        vnc_url=None,
+                        vnc_ssh_tunnel_cmd=None,
+                        vnc_idle_timeout_sec=None,
+                        detail="ok",
+                    )
+
+            fa = _NoneCheckedAtAdapter(PILOT_LEG1_BOOKMAKER)
+            na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
+            try:
+                ok_s, anom_s, bm_s, msg_s, bals = engine._preflight_live_sessions(T0)
+                self.assertTrue(ok_s, f"Unexpected preflight failure: {anom_s} {bm_s} {msg_s}")
+                self.assertEqual(bals[PILOT_LEG1_BOOKMAKER], 25000)
+            finally:
+                store.close()
+                journal.close()
+
 
 if __name__ == "__main__":
     unittest.main()
