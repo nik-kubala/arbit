@@ -137,6 +137,19 @@ export function loadBookmakerConfig({
       initial_rps: init,
       workers: Number.isInteger(entry.workers) && entry.workers >= 1 ? entry.workers : 1,
       margin: numOrNull(merged.adaptive_rate?.margin ?? 1, `bookmakers.${key}.adaptive_rate.margin`, 1),
+      adaptive_window_sec: numOrNull(merged.adaptive_rate?.window_sec ?? null, `bookmakers.${key}.adaptive_rate.window_sec`, 60),
+      working_ceiling_rps: (() => {
+        const w = numOrNull(merged.adaptive_rate?.working_ceiling_rps ?? null, `bookmakers.${key}.adaptive_rate.working_ceiling_rps`, 0.05);
+        return w !== null && eff !== null ? Math.min(w, eff) : w;
+      })(),
+      ramp_factor: numOrNull(merged.adaptive_rate?.ramp_factor ?? null, `bookmakers.${key}.adaptive_rate.ramp_factor`, 1.05),
+      ramp_add: numOrNull(merged.adaptive_rate?.ramp_add ?? null, `bookmakers.${key}.adaptive_rate.ramp_add`, 0.1),
+      ramp_windows: numOrNull(merged.adaptive_rate?.ramp_windows ?? null, `bookmakers.${key}.adaptive_rate.ramp_windows`, 1),
+      limit_relax_sec: numOrNull(merged.adaptive_rate?.limit_relax_sec ?? null, `bookmakers.${key}.adaptive_rate.limit_relax_sec`, 300),
+      limit_relax_factor: numOrNull(merged.adaptive_rate?.limit_relax_factor ?? null, `bookmakers.${key}.adaptive_rate.limit_relax_factor`, 1.01),
+      limit_stale_sec: numOrNull(merged.adaptive_rate?.limit_stale_sec ?? null, `bookmakers.${key}.adaptive_rate.limit_stale_sec`, 0),
+      latency_mult: numOrNull(merged.adaptive_rate?.latency_mult ?? null, `bookmakers.${key}.adaptive_rate.latency_mult`, 1.2),
+      latency_add_ms: numOrNull(merged.adaptive_rate?.latency_add_ms ?? null, `bookmakers.${key}.adaptive_rate.latency_add_ms`, 50),
       background_reserve_share: Number.isFinite(merged.background_reserve_share) ? merged.background_reserve_share : 0.15,
       freshness_mode: String(fresh.prematch_policy_mode || fresh.mode || 'legacy'),
       candidate_ttl_sec: Number(fresh.candidate_ttl_sec || 300),
@@ -169,5 +182,15 @@ export function toAdaptiveCfg(effectiveBook) {
     // odúčiteľne zaseknúť na initial rps; naučený strop zostáva persistovaný v stave regulátora.
     out[`${k}_adaptive_ceiling_rps`] = effectiveBook.effective_ceiling_rps;
   }
+  if (effectiveBook.adaptive_window_sec != null) out[`${k}_rate_window_sec`] = effectiveBook.adaptive_window_sec;
+  if (effectiveBook.working_ceiling_rps != null) out[`${k}_working_ceiling_rps`] = effectiveBook.working_ceiling_rps;
+  if (effectiveBook.ramp_factor != null) out[`${k}_ramp_factor`] = effectiveBook.ramp_factor;
+  if (effectiveBook.ramp_add != null) out[`${k}_ramp_add`] = effectiveBook.ramp_add;
+  if (effectiveBook.ramp_windows != null) out[`${k}_ramp_windows`] = effectiveBook.ramp_windows;
+  if (effectiveBook.limit_relax_sec != null) out[`${k}_limit_relax_sec`] = effectiveBook.limit_relax_sec;
+  if (effectiveBook.limit_relax_factor != null) out[`${k}_limit_relax_factor`] = effectiveBook.limit_relax_factor;
+  if (effectiveBook.limit_stale_sec != null) out[`${k}_limit_stale_sec`] = effectiveBook.limit_stale_sec;
+  if (effectiveBook.latency_mult != null) out[`${k}_latency_mult`] = effectiveBook.latency_mult;
+  if (effectiveBook.latency_add_ms != null) out[`${k}_latency_add_ms`] = effectiveBook.latency_add_ms;
   return out;
 }

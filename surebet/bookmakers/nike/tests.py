@@ -2254,6 +2254,55 @@ def test_wave2b_oddeven_and_esports_maps():
     assert {sb.market for sb in arb.find_surebets([ev_ok])} == {"map1_h2h", "maps_totals_2.5", "maps_ah_-1.5"}
 
 
+def test_r20_unified_300s_plan_target_separates_unclassified_bg_and_horizons():
+    """R20: unified_300s plan() používa unmatched_bg (240 s) pre detaily s eligible_keys==0
+    a horizontové ciele 30/60/120/180 s pre použiteľné detaily; legacy mód ostáva TTL/2."""
+    from surebet.ingestion.freshness import PrematchFreshnessPolicy
+
+    base = load()["details"][0]
+    base_eid = str(base["sportEvents"][0]["sportEventId"])
+    base_json = json.dumps(base)
+
+    def mk_detail(eid: str, start_sec: float, *, classified: bool) -> dict:
+        d = json.loads(base_json.replace(base_eid, eid))
+        d["sportEvents"][0]["expiration"] = datetime.fromtimestamp(start_sec, timezone.utc).isoformat()
+        if classified:
+            return d
+        # Dva neklasifikované trhy (Presný výsledok, marketId 117+118) -> complete detail, single_ok=False, eligible_keys==0.
+        unks = [b for b in d["bets"] if str(b.get("marketId")) in {"117", "118"}]
+        assert len(unks) >= 2
+        d["sportEvents"][0]["betCount"] = len(unks)
+        d["bets"] = unks
+        d["boxes"] = [{"boxId": "b-unk", "betIds": [b["betId"] for b in unks], "sportEventIds": [eid],
+                       "selectedSportEventId": eid, "special": False}]
+        return d
+
+    src_uni = CaptureSource(clock=lambda: AT, freshness_policy=PrematchFreshnessPolicy(mode="unified_300s"))
+    src_leg = CaptureSource(clock=lambda: AT, freshness_policy=PrematchFreshnessPolicy(mode="legacy"))
+    cases = [
+        ("r20_lt1h", AT + 1800, True, 30.0),
+        ("r20_h1_6", AT + 7200, True, 60.0),
+        ("r20_h6_24", AT + 43200, True, 120.0),
+        ("r20_gt24h", AT + 120000, True, 180.0),
+        ("r20_unmatched_bg", AT + 1800, False, 240.0),
+    ]
+    for eid, start_sec, classified, _expected in cases:
+        payload = mk_detail(eid, start_sec, classified=classified)
+        assert src_uni.accept(page(payload, AT)) is None
+        assert src_uni.accept(_detail(payload, AT)) is None
+        assert src_leg.accept(page(payload, AT)) is None
+        assert src_leg.accept(_detail(payload, AT)) is None
+
+    uni_rows = {row[0]: row for row in src_uni.plan(AT + 1, ())["detail"]}
+    leg_rows = {row[0]: row for row in src_leg.plan(AT + 1, ())["detail"]}
+    for eid, _start_sec, classified, expected_gap in cases:
+        row = uni_rows[eid]
+        assert (row[8] > 0) is classified, f"{eid}: eligible_keys={row[8]}"
+        assert abs(row[1] - (AT + expected_gap)) < 0.2, f"{eid}: target={row[1]} != {AT + expected_gap}"
+        # Legacy mód ostáva na TTL/2 (60 s) bez zmeny.
+        assert abs(leg_rows[eid][1] - (AT + PRE_MAX_AGE / 2.0)) < 0.2, f"{eid} legacy: {leg_rows[eid][1]}"
+
+
 def run():
     test_recordings()
     test_recorded_identity_survives_export_and_conflict_delta()
@@ -2308,6 +2357,7 @@ def run():
     test_fuzz_parser_regressions()
     test_r19_soccer_combos_intervals_dnb_cashin_hockey_margin_and_esports()
     test_wave2b_oddeven_and_esports_maps()
+    test_r20_unified_300s_plan_target_separates_unclassified_bg_and_horizons()
     print("Niké CDP: všetky regresie a Wave 1 v2 testy prešli ✅")
 
 if __name__ == "__main__":

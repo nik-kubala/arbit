@@ -2267,6 +2267,218 @@ def test_wave2b_oddeven_and_corners() -> None:
     assert {sb.market for sb in arb.find_surebets([ev_ok])} == {"corners_totals_9.5", "oddeven"}
 
 
+def test_prematch_health_healthy_vs_degraded():
+    """Zdravá Fortuna s drobným posunom katalógu hlási Health(True, 'ok'); skutočná degradácia ostáva."""
+    clock = Clock(NOW)
+
+    def healthy_drift_status(**over):
+        st = {
+            "state": "DEGRADED",
+            "complete": False,
+            "reasons": [
+                "zápasy ešte nemajú snímku trhov: 1 (ufo:mtch:novy)",
+                "turnaj Test (ufo:tour:x) nedoručil všetky zápasy (deklarované 5, prijaté 4)",
+            ],
+            "sports": {"listed": 30, "with_matches": 25, "ok_at": NOW - 20.0, "error": None,
+                       "tournaments": {"ok": 25, "failed": 0, "pending": 0}},
+            "tournaments": {"listed": 400, "fetched_ok": 399, "failed": 1, "pending": 0,
+                            "never_fetched": 0, "filtered": 0, "non_match": 0},
+            "fixtures": {"prematch": 1847, "never_fetched": 1, "fresh": 1845, "overdue": 1,
+                         "max_overdue_sec": 8.0, "prematch_sports": 25, "prematch_tournaments": 399},
+            "coverage": {"discovery_complete": False, "eligible": 1847, "covered": 1846,
+                         "with_detail": 1846, "first_complete_sec": 12.0},
+            "markets": {"mode": "detail", "detail_supported": True},
+            "http": {"requests": 5000, "consecutive_failures": 0, "terminal": False,
+                     "paused_until": None, "pause_reason": None,
+                     "adaptive_rate": {"observed_rps": 15.38, "error_rate": 0.0,
+                                       "sample_count": 200, "backoff_until": None}},
+        }
+        st.update(over)
+        return st
+
+    # 1. Zdravá Fortuna s 1 nepokrytým zápasom, 1 count mismatch a 1 padnutým turnajom z 400 -> ok,
+    #    pričom Coverage.complete ostáva False.
+    adapter, engine, _store = prematch_adapter([hockey_view(NOW - 10)], clock=clock,
+                                               status=healthy_drift_status())
+    batch = adapter.collect()[0]
+    assert batch.health.usable is True and batch.health.state == "ok" and batch.health.reasons == (), batch.health
+    assert batch.coverage.complete is False and batch.coverage.pending["fixtures"] == 1, batch.coverage
+
+    # 2. Studený štart (bez športov / čakajúce turnaje / žiadny čerstvý zápas pred ready) -> syncing.
+    cold, cold_eng, _ = prematch_adapter([], clock=clock, status=healthy_drift_status(
+        sports={"listed": 0, "ok_at": None, "error": None, "tournaments": {"ok": 0, "failed": 0, "pending": 0}},
+        tournaments={"listed": 0, "fetched_ok": 0, "failed": 0, "pending": 0, "never_fetched": 0},
+        fixtures={"prematch": 0, "never_fetched": 0, "fresh": 0, "overdue": 0, "max_overdue_sec": 0.0},
+        coverage={"discovery_complete": False, "eligible": 0, "covered": 0, "first_complete_sec": None},
+    ))
+    h_cold = cold.collect()[0].health
+    assert h_cold.usable is True and h_cold.state == "syncing", h_cold
+    cold_eng._status = healthy_drift_status(
+        sports={"listed": 10, "ok_at": NOW - 5.0, "error": None, "tournaments": {"ok": 1, "failed": 0, "pending": 9}},
+        tournaments={"listed": 10, "fetched_ok": 0, "failed": 0, "pending": 10, "never_fetched": 10},
+        fixtures={"prematch": 0, "never_fetched": 0, "fresh": 0, "overdue": 0, "max_overdue_sec": 0.0},
+        coverage={"discovery_complete": False, "eligible": 0, "covered": 0, "first_complete_sec": None},
+    )
+    assert cold.collect()[0].health.state == "syncing"
+    cold_eng._status = healthy_drift_status(
+        fixtures={"prematch": 10, "never_fetched": 10, "fresh": 0, "overdue": 0, "max_overdue_sec": 0.0},
+        coverage={"discovery_complete": False, "eligible": 10, "covered": 0, "first_complete_sec": None},
+    )
+    assert cold.collect()[0].health.state == "syncing"
+
+    # 3. Skutočná degradácia: zastavený príjem (0 čerstvých, všetky po lehote alebo post-ready 0 čerstvých).
+    engine._status = healthy_drift_status(
+        fixtures={"prematch": 100, "never_fetched": 0, "fresh": 0, "overdue": 100, "max_overdue_sec": 180.0},
+    )
+    stalled = adapter.collect()[0].health
+    assert stalled.usable is True and stalled.state == "degraded" and any(
+        "stalled_no_fresh_fixtures" in r for r in stalled.reasons), stalled
+    engine._status = healthy_drift_status(
+        fixtures={"prematch": 50, "never_fetched": 50, "fresh": 0, "overdue": 0, "max_overdue_sec": 0.0},
+    )
+    assert adapter.collect()[0].health.state == "degraded"  # adapter._ready je True
+
+    # 4. Skutočný backlog po lehote (>= 25 % a max >= 60 s) -> degraded; krátky 5 s posun ostáva ok.
+    engine._status = healthy_drift_status(
+        fixtures={"prematch": 100, "never_fetched": 0, "fresh": 70, "overdue": 30, "max_overdue_sec": 120.0},
+    )
+    backlog = adapter.collect()[0].health
+    assert backlog.usable is True and backlog.state == "degraded" and any(
+        "overdue_backlog" in r for r in backlog.reasons), backlog
+    engine._status = healthy_drift_status(
+        fixtures={"prematch": 100, "never_fetched": 0, "fresh": 70, "overdue": 30, "max_overdue_sec": 5.0},
+    )
+    assert adapter.collect()[0].health.state == "ok"
+
+    # 5. HTTP chyby / aktívny backoff / pauza (aj keby štruktúra hlásila OK).
+    engine._status = healthy_drift_status(
+        state="OK", complete=True, reasons=[],
+        http={"requests": 5000, "consecutive_failures": 5, "terminal": False,
+              "paused_until": None, "adaptive_rate": {"error_rate": 0.0, "sample_count": 200}},
+    )
+    assert adapter.collect()[0].health.state == "degraded"
+    engine._status = healthy_drift_status(
+        state="OK", complete=True, reasons=[],
+        http={"requests": 5000, "consecutive_failures": 0, "terminal": False,
+              "paused_until": None, "adaptive_rate": {"error_rate": 0.35, "sample_count": 20}},
+    )
+    assert adapter.collect()[0].health.state == "degraded"
+    engine._status = healthy_drift_status(
+        http={"requests": 5000, "consecutive_failures": 0, "terminal": False,
+              "paused_until": NOW + 30.0, "adaptive_rate": {"error_rate": 0.0, "sample_count": 200}},
+    )
+    assert adapter.collect()[0].health.state == "degraded"
+    engine._status = healthy_drift_status(
+        http={"requests": 5000, "consecutive_failures": 0, "terminal": False,
+              "paused_until": NOW - 5.0, "adaptive_rate": {"error_rate": 0.0, "sample_count": 200,
+                                                            "backoff_until": NOW - 1.0}},
+    )
+    assert adapter.collect()[0].health.state == "ok"  # expirovaná pauza/backoff neblokuje ok
+
+    # 6. Systémové zlyhania štruktúry (chyba športov, >= 25 % zlyhaných turnajov / športov).
+    engine._status = healthy_drift_status(
+        sports={"listed": 30, "ok_at": NOW - 20.0, "error": "http_500",
+                "tournaments": {"ok": 25, "failed": 0, "pending": 0}},
+    )
+    assert adapter.collect()[0].health.state == "degraded"
+    engine._status = healthy_drift_status(
+        tournaments={"listed": 40, "fetched_ok": 20, "failed": 20, "pending": 0, "never_fetched": 0},
+    )
+    assert adapter.collect()[0].health.state == "degraded"
+    engine._status = healthy_drift_status(
+        sports={"listed": 10, "ok_at": NOW - 20.0, "error": None,
+                "tournaments": {"ok": 0, "failed": 3, "pending": 0}},
+    )
+    assert adapter.collect()[0].health.state == "degraded"
+
+    # 7. Prázdny katalóg /matches 404/empty drop, systémové count_mismatches, 75 % never_fetched
+    #    a zaseknuté pending objavovanie štruktúry po ready -> degraded s explicitnými dôvodmi!
+    # 7a. Prázdny katalóg po ready (prematch=0 + 374 incomplete count_mismatches, t_failed=0).
+    mm374 = [{"tournament": f"ufo:tour:t-{i}", "name": f"T{i}", "declared": 5, "received": 0,
+              "ok_at": NOW - 5.0, "classification": "incomplete"} for i in range(374)]
+    engine._status = healthy_drift_status(
+        tournaments={"listed": 374, "fetched_ok": 374, "failed": 0, "pending": 0,
+                     "never_fetched": 0, "filtered": 0, "non_match": 0, "count_mismatches": mm374},
+        fixtures={"prematch": 0, "never_fetched": 0, "fresh": 0, "overdue": 0, "max_overdue_sec": 0.0},
+        coverage={"discovery_complete": False, "eligible": 0, "covered": 0, "first_complete_sec": 12.0},
+    )
+    h_empty_mm = adapter.collect()[0].health
+    assert h_empty_mm.usable is True and h_empty_mm.state == "degraded", h_empty_mm
+    assert any("empty_prematch_catalogue" in r for r in h_empty_mm.reasons), h_empty_mm.reasons
+    assert any("incomplete_count_mismatches:374/374" in r for r in h_empty_mm.reasons), h_empty_mm.reasons
+
+    # 7a-ii. Prázdny katalóg po ready aj bez count_mismatches (len listed/with_matches > 0, prematch=0).
+    engine._status = healthy_drift_status(
+        tournaments={"listed": 374, "fetched_ok": 374, "failed": 0, "pending": 0,
+                     "never_fetched": 0, "count_mismatches": []},
+        fixtures={"prematch": 0, "never_fetched": 0, "fresh": 0, "overdue": 0, "max_overdue_sec": 0.0},
+    )
+    h_empty = adapter.collect()[0].health
+    assert h_empty.usable is True and h_empty.state == "degraded" and h_empty.reasons == ("empty_prematch_catalogue",), h_empty
+
+    # 7a-iii. Systémové neúplné count_mismatches (>= max(10, 25 %)) aj pri prematch > 0 -> degraded;
+    #         drobné 1-2 mismatches (alebo flagged received > declared) ostávajú ok.
+    mm100 = [{"tournament": f"ufo:tour:m-{i}", "declared": 8, "received": 2, "classification": "incomplete"}
+             for i in range(100)]
+    engine._status = healthy_drift_status(
+        tournaments={"listed": 374, "fetched_ok": 374, "failed": 0, "pending": 0,
+                     "never_fetched": 0, "count_mismatches": mm100},
+    )
+    h_mm = adapter.collect()[0].health
+    assert h_mm.usable is True and h_mm.state == "degraded" and any(
+        "incomplete_count_mismatches:100/374" in r for r in h_mm.reasons), h_mm
+    mm_minor = [
+        {"tournament": "ufo:tour:1", "declared": 5, "received": 4, "classification": "incomplete"},
+        {"tournament": "ufo:tour:2", "declared": 5, "received": 6, "classification": "flagged"},
+    ]
+    engine._status = healthy_drift_status(
+        tournaments={"listed": 374, "fetched_ok": 372, "failed": 1, "pending": 1,
+                     "never_fetched": 0, "count_mismatches": mm_minor},
+        sports={"listed": 30, "with_matches": 25, "ok_at": NOW - 20.0, "error": None,
+                "tournaments": {"ok": 24, "failed": 0, "pending": 1}},
+        fixtures={"prematch": 2000, "never_fetched": 5, "fresh": 1994, "overdue": 1, "max_overdue_sec": 8.0},
+    )
+    h_minor = adapter.collect()[0].health
+    assert h_minor.usable is True and h_minor.state == "ok" and h_minor.reasons == (), h_minor
+
+    # 7b. Závažný čiastočný výpadok detailov po ready (75 % never_fetched: 1500 / 2000, overdue=0) -> degraded.
+    engine._status = healthy_drift_status(
+        fixtures={"prematch": 2000, "never_fetched": 1500, "fresh": 500, "overdue": 0, "max_overdue_sec": 0.0},
+        coverage={"discovery_complete": False, "eligible": 2000, "covered": 500, "first_complete_sec": 12.0},
+    )
+    h_partial = adapter.collect()[0].health
+    assert h_partial.usable is True and h_partial.state == "degraded" and any(
+        "partial_never_fetched:1500/2000" in r for r in h_partial.reasons), h_partial
+
+    # 7c. Zaseknuté objavovanie štruktúry po ready (tournaments pending=374/374 alebo sport_tournaments pending=25/25).
+    engine._status = healthy_drift_status(
+        tournaments={"listed": 374, "fetched_ok": 0, "failed": 0, "pending": 374, "never_fetched": 0},
+    )
+    h_tpend = adapter.collect()[0].health
+    assert h_tpend.usable is True and h_tpend.state == "degraded" and any(
+        "tournaments_pending:374/374" in r for r in h_tpend.reasons), h_tpend
+    engine._status = healthy_drift_status(
+        sports={"listed": 30, "with_matches": 25, "ok_at": NOW - 20.0, "error": None,
+                "tournaments": {"ok": 0, "failed": 0, "pending": 25}},
+    )
+    h_spend = adapter.collect()[0].health
+    assert h_spend.usable is True and h_spend.state == "degraded" and any(
+        "sport_tournaments_pending:25/25" in r for r in h_spend.reasons), h_spend
+
+    # 8. Terminálne / PAUSED / ERROR -> usable=False.
+    engine._status = healthy_drift_status(
+        http={"requests": 5000, "terminal": True, "pause_reason": "HTTP 403 – zastavené"},
+    )
+    term = adapter.collect()[0].health
+    assert term.usable is False and term.state == "paused" and "403" in term.reasons[0], term
+    engine._status = healthy_drift_status(state="PAUSED")
+    paused = adapter.collect()[0].health
+    assert paused.usable is False and paused.state == "paused", paused
+    engine._status = healthy_drift_status(state="ERROR", reasons=["zoznam športov zlyhal (http_500)"])
+    err = adapter.collect()[0].health
+    assert err.usable is False and err.state == "error" and "http_500" in err.reasons[0], err
+
+
 def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
@@ -2285,6 +2497,7 @@ def run() -> None:
     test_provider_freshness_and_partial()
     test_prematch_coverage_gaps_list_every_restriction()
     test_prematch_unusable_when_thread_dies_or_http_is_blocked()
+    test_prematch_health_healthy_vs_degraded()
     test_prematch_ready_refresh_boost_and_removal()
     test_live_snapshot_heartbeat_and_session_loss()
     test_live_coverage_gaps_and_unusable_states()

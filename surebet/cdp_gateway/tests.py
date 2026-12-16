@@ -2944,6 +2944,494 @@ def test_stake_verify_generation_fencing_and_deadline_boundary_result() -> None:
             locks.release_all()
 
 
+def _budget_test_mods(*, self_locked: set[str] = ()) -> dict[str, Any]:
+    specs = (
+        ("synottip", ("sport.synottip.sk",), BookmakerInfo("synottip", "Synottip", "SY", "https://sport.synottip.sk/", True, False)),
+        ("nike", ("www.nike.sk",), BookmakerInfo("nike", "NikeSK", "NK", "https://www.nike.sk/", True, False)),
+        ("stake", ("stake.com",), BookmakerInfo("stake", "Stake", "ST", "https://stake.com/", True, False)),
+        ("tipsport", ("www.tipsport.sk",), BookmakerInfo("tipsport", "TipsportSK", "TP", "https://www.tipsport.sk/", True, False)),
+    )
+    mods = {}
+    for name, hosts, info in specs:
+        m = _fake_module(name, hosts=hosts, info=info)
+        if name in self_locked:
+            base_cls = m.CaptureSource
+
+            class _LockedSource(base_cls):
+                def __init__(self, clock=time.time):
+                    self._lock = threading.RLock()
+                    super().__init__(clock)
+
+                def accept(self, item):
+                    with self._lock:
+                        code = super().accept(item)
+                        if code is None:
+                            d = item["data"]
+                            fid = str(d["id"])
+                            at = item["captured_at"]
+                            m = Market("1x2", "Zápas", (Selection("1", "A", d["price"]), Selection("2", "B", 2.0)),
+                                       confirmed_at=at, max_age=300.0)
+                            self.fx[fid] = Fixture(fid, "A - B", "football", at, 300.0, (m,),
+                                                   sport="football", home="A", away="B", start=at + 3600)
+                        return code
+
+                def collect(self):
+                    with self._lock:
+                        return super().collect()
+
+                def plan(self, now, peers):
+                    with self._lock:
+                        return super().plan(now, peers)
+
+                def status(self):
+                    with self._lock:
+                        return super().status()
+
+            m.CaptureSource = _LockedSource
+        mods[name] = m
+    return mods
+
+
+def test_per_site_lock_isolation_ingest_pump_plan_status() -> None:
+    """Pomalý SYNOTtip accept() drží iba synottip.lock; Niké/Stake/Tipsport ingest, pump, plan aj status bežia bez blokácie."""
+    clock = _Clock()
+    mods = _budget_test_mods(self_locked={"nike", "stake", "tipsport", "synottip"})
+    entered, release = threading.Event(), threading.Event()
+    orig_syn_accept = mods["synottip"].CaptureSource.accept
+
+    def slow_syn_accept(self, item):
+        if item.get("data", {}).get("slow"):
+            entered.set()
+            release.wait(10)
+        return orig_syn_accept(self, item)
+
+    mods["synottip"].CaptureSource.accept = slow_syn_accept
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip", "nike", "stake", "tipsport"], tmp, clock=clock, lock_dir="", modules=mods)
+        # Predohrejeme cache plánu pre všetky 4 stávkovky.
+        assert gw.ingest([
+            _item("s0", at=clock.t, host="sport.synottip.sk"),
+            _item("n0", at=clock.t, host="www.nike.sk"),
+            _item("st0", at=clock.t, host="stake.com"),
+            _item("t0", at=clock.t, host="www.tipsport.sk"),
+        ])["accepted"] == 4
+        gw.pump()
+        p0 = gw.plan()
+        assert p0["wanted"]["synottip"] == ["s0"] and p0["wanted"]["nike"] == ["n0"]
+
+        clock.t += 2.0
+        syn_thread = threading.Thread(
+            target=lambda: gw.ingest([_item("s_slow", at=clock.t, host="sport.synottip.sk", data={"id": "s_slow", "price": 2.1, "slow": True})]),
+            daemon=True,
+        )
+        syn_thread.start()
+        try:
+            assert entered.wait(5), "SYNOTtip accept sa nespustil"
+            # Kým SYNOTtip drží synottip.lock, ostatné stávkovky musia okamžite prijímať, pumpovať aj plánovať.
+            assert gw.ingest([_item("n1", at=clock.t, host="www.nike.sk")])["accepted"] == 1
+            assert gw.ingest([_item("st1", at=clock.t, host="stake.com")])["accepted"] == 1
+            assert gw.ingest([_item("t1", at=clock.t, host="www.tipsport.sk")])["accepted"] == 1
+            gw.pump("nike")
+            gw.pump("stake")
+            gw.pump("tipsport")
+            assert gw.store.fixture("NikeSK", "prematch", "n1", clock.t) is not None
+            assert gw.store.fixture("Stake", "prematch", "st1", clock.t) is not None
+            assert gw.store.fixture("TipsportSK", "prematch", "t1", clock.t) is not None
+
+            clock.t += 2.0
+            # Cielený plán jednej stávkovky aj kombinovaný plán (skip_busy s cache synottipu) nesmú čakať na synottip.lock.
+            p_nike = gw.plan(site_filter="nike")
+            assert p_nike["wanted"] == {"nike": ["n0", "n1"]}, p_nike
+            p_all = gw.plan()
+            assert p_all["wanted"]["nike"] == ["n0", "n1"]
+            assert p_all["wanted"]["stake"] == ["st0", "st1"]
+            assert p_all["wanted"]["tipsport"] == ["t0", "t1"]
+            assert p_all["wanted"]["synottip"] == ["s0"], "zaneprázdnený SYNOTtip použil cached fragment bez blokácie"
+        finally:
+            release.set()
+            syn_thread.join(5)
+        clock.t += 2.0
+        assert gw.plan()["wanted"]["synottip"] == ["s0", "s_slow"]
+
+
+def test_per_site_plan_cache_isolation_and_site_filter_http() -> None:
+    """Ingest ani boost na jednej stávkovke nevyvolá source.plan() ostatných; GET /api/ingest-wanted?site=x vráti iba x."""
+    from collections import Counter
+
+    clock = _Clock()
+    mods = _budget_test_mods(self_locked={"nike", "stake", "tipsport", "synottip"})
+    plan_calls = Counter()
+    for name, m in mods.items():
+        orig_plan = m.CaptureSource.plan
+
+        def _make_counted(sname, fn):
+            def _counted(self, now, peers):
+                plan_calls[sname] += 1
+                return fn(self, now, peers)
+            return _counted
+
+        m.CaptureSource.plan = _make_counted(name, orig_plan)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip", "nike", "stake", "tipsport"], tmp, clock=clock, lock_dir="", modules=mods)
+        gw.ingest([
+            _item("s1", at=clock.t, host="sport.synottip.sk"),
+            _item("n1", at=clock.t, host="www.nike.sk"),
+            _item("st1", at=clock.t, host="stake.com"),
+            _item("t1", at=clock.t, host="www.tipsport.sk"),
+        ])
+        gw.plan()
+        assert dict(plan_calls) == {"synottip": 1, "nike": 1, "stake": 1, "tipsport": 1}, dict(plan_calls)
+
+        # Ingest iba na SYNOTtip + >1s -> prepočíta sa IBA synottip.source.plan()!
+        clock.t += 0.5
+        gw.ingest([_item("s2", at=clock.t, host="sport.synottip.sk")])
+        clock.t += 1.5
+        p = gw.plan()
+        assert p["wanted"]["synottip"] == ["s1", "s2"]
+        assert dict(plan_calls) == {"synottip": 2, "nike": 1, "stake": 1, "tipsport": 1}, dict(plan_calls)
+
+        # Boost iba na NikeSK -> prepočíta sa IBA nike.source.plan()!
+        gw.accept_boost("NikeSK", ["n1"])
+        p2 = gw.plan()
+        assert p2.get("boost") == {"nike": ["n1"]}
+        assert dict(plan_calls) == {"synottip": 2, "nike": 2, "stake": 1, "tipsport": 1}, dict(plan_calls)
+
+        # HTTP ?site=stake vráti a pri znečistení prepočíta iba Stake.
+        srv = make_server(gw, "127.0.0.1", 0, TOKEN)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        hdr = {"X-Ingest-Token": TOKEN, "X-Surebet-Automat": "prematch"}
+        try:
+            clock.t += 0.5
+            gw.ingest([_item("st2", at=clock.t, host="stake.com")])
+            clock.t += 1.5
+            r = requests.get(base + "/api/ingest-wanted?source=cdp&site=stake", headers=hdr, timeout=5)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["wanted"] == {"stake": ["st1", "st2"]}, body
+            assert set(body["sites"]) == {"synottip", "nike", "stake", "tipsport"}
+            assert dict(plan_calls) == {"synottip": 2, "nike": 2, "stake": 2, "tipsport": 1}, dict(plan_calls)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # [P2-3] Filtered plan(site_filter=...) na čerstvej bráne (pred plným plan(), kedy majú nefiltrované
+    # stránky ešte `gen_seen == -1`) vráti živé generácie zo `states` zhodné s `generation_claimed`.
+    with tempfile.TemporaryDirectory() as tmp2:
+        gw2 = Gateway(["synottip", "nike", "stake", "tipsport"], tmp2, clock=clock, lock_dir="",
+                      modules=_budget_test_mods(self_locked={"nike", "stake", "tipsport", "synottip"}))
+        operator = mod.SiteStates(gw2.states.path, clock)
+        assert operator.set("stake", mod.ENABLED, None, "operator")
+        outcome, gen = operator.claim_generation("stake", 0, CLAIM1)
+        assert outcome == "advanced" and gen == 1
+        assert gw2.sites["stake"].gen_seen == -1 and gw2.sites["nike"].gen_seen == -1
+        p_tip = gw2.plan(site_filter="tipsport")
+        assert gw2.sites["stake"].gen_seen == -1, "filtered plan nesmie synchronizovať nefiltrovaného peera"
+        assert p_tip["generation"]["stake"] == 1 and p_tip["generation_claimed"]["stake"] is True, p_tip
+        assert p_tip["generation"]["tipsport"] == 0 and p_tip["generation"]["nike"] == 0 and p_tip["generation"]["synottip"] == 0, p_tip
+        assert all(g >= 0 for g in p_tip["generation"].values()), p_tip
+        operator.set("stake", "disabled", "údržba", "operator")
+        operator.set("stake", "enabled", None, "operator")
+        p_tip2 = gw2.plan(site_filter="tipsport")
+        assert p_tip2["generation"]["stake"] == 2 and p_tip2["generation_claimed"]["stake"] is False, p_tip2
+
+
+def test_per_site_refresh_pump_concurrency() -> None:
+    """Pomalý targeted pump SYNOTtipu v `_refresh_workers` nesmie blokovať súbežný C4 refresh Niké."""
+    from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED
+
+    clock = _Clock()
+    mods = _budget_test_mods(self_locked={"nike", "synottip"})
+    syn_pump_entered, syn_pump_release = threading.Event(), threading.Event()
+    orig_syn_collect = mods["synottip"].CaptureSource.collect
+
+    def slow_syn_collect(self):
+        if "s_slow_ref" in self.fx:
+            syn_pump_entered.set()
+            syn_pump_release.wait(10)
+        return orig_syn_collect(self)
+
+    mods["synottip"].CaptureSource.collect = slow_syn_collect
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip", "nike"], tmp, clock=clock, lock_dir="", modules=mods)
+        try:
+            syn_req = RefreshRequest("Synottip", "s_slow_ref", market_ids=("1x2",), selection_ids=("1",),
+                                     deadline_ms=4000, force_fresh=True)
+            syn_res: list = []
+            th_syn = threading.Thread(target=lambda: syn_res.append(gw.request_refresh(syn_req)), daemon=True)
+            th_syn.start()
+            s_row, = _collector_cycle(gw, "s_slow_ref")
+            clock.t += 0.1
+            assert gw.ingest([_item("s_slow_ref", at=clock.t, host="sport.synottip.sk")])["accepted"] == 1
+            assert gw.submit_verify_result(s_row["request_id"], ok_flag=True) is True
+            assert syn_pump_entered.wait(5), "SYNOTtip targeted pump sa nespustil"
+
+            # Kým SYNOTtip visí v collect() v jednom vlákne _refresh_workers, Niké refresh musí dobehnúť okamžite!
+            nike_req = RefreshRequest("NikeSK", "n_fast_ref", market_ids=("1x2",), selection_ids=("1",),
+                                      deadline_ms=2000, force_fresh=True)
+            nike_res: list = []
+            t0 = time.monotonic()
+            th_nike = threading.Thread(target=lambda: nike_res.append(gw.request_refresh(nike_req)), daemon=True)
+            th_nike.start()
+            n_row, = _collector_cycle(gw, "n_fast_ref")
+            clock.t += 0.1
+            assert gw.ingest([_item("n_fast_ref", at=clock.t, host="www.nike.sk")])["accepted"] == 1
+            assert gw.submit_verify_result(n_row["request_id"], ok_flag=True) is True
+            th_nike.join(2.0)
+            elapsed = time.monotonic() - t0
+            assert nike_res and nike_res[0].status == STATUS_REFRESHED, nike_res
+            assert elapsed < 1.5, f"Niké refresh bol spomalený SYNOTtip pumpom ({elapsed:.2f}s)"
+        finally:
+            syn_pump_release.set()
+            th_syn.join(5.0)
+            locks.release_all()
+
+
+def test_http_upload_admission_isolation_and_ram_guard() -> None:
+    """2 ťažké SYNOTtip POSTy obsadia MAX_PARSE=2 (3. ťažký + gzip-bomba dostanú 503), no Niké/Stake/Tipsport
+    normálne uploady aj malý __surebet_blocked marker na samotnom SYNOTtipe prejdú okamžite 200 OK."""
+    clock = _Clock()
+    mods = _budget_test_mods(self_locked={"nike", "stake", "tipsport", "synottip"})
+    heavy_entered_count = 0
+    heavy_both = threading.Event()
+    heavy_release = threading.Event()
+    mu = threading.Lock()
+    orig_syn_accept = mods["synottip"].CaptureSource.accept
+
+    def hold_heavy_syn(self, item):
+        nonlocal heavy_entered_count
+        if item.get("data", {}).get("hold"):
+            with mu:
+                heavy_entered_count += 1
+                if heavy_entered_count >= 2:
+                    heavy_both.set()
+            heavy_release.wait(10)
+        return orig_syn_accept(self, item)
+
+    mods["synottip"].CaptureSource.accept = hold_heavy_syn
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip", "nike", "stake", "tipsport"], tmp, clock=clock, lock_dir="", modules=mods)
+        gw.plan()  # predohrejeme počiatočný plán všetkých 4 stránok (ako v živej prevádzke)
+        srv = make_server(gw, "127.0.0.1", 0, TOKEN)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        hdr_base = {"X-Ingest-Token": TOKEN, "X-Surebet-Automat": "prematch"}
+
+        # 2 ťažké nekomprimované telá > HEAVY_BODY_BYTES (512 KiB) obsadia oba heavy parse sloty.
+        heavy_pad = "x" * (mod.HEAVY_BODY_BYTES + 16_384)
+        heavy_body = json.dumps({"items": [
+            _item("h1", at=clock.t, host="sport.synottip.sk", data={"id": "h1", "price": 2.0, "hold": True, "pad": heavy_pad})
+        ]}).encode()
+        assert len(heavy_body) > mod.HEAVY_BODY_BYTES
+
+        # Znížime `synottip` seriálizáciu pre 2 súbežné holdy? Pozor: oba heavy POSTy chcú získať parse slot SÚBEŽNE;
+        # jeden stojí v accept() (drží synottip.lock) a druhý čaká pred synottip.lock (už drží svoj heavy parse slot!).
+        # Preto overíme cez krátky sleep po štarte oboch, alebo použijeme 2 rôzne bucket-y pre 2 heavy sloty?
+        # Ešte lepšie: 1 heavy POST na synottip (stojí v accept()) + 2. heavy POST na synottip (čaká na synottip.lock s držaným heavy slotom) ->
+        # presne simuluje 2 súbežné ťažké SYNOTtip POSTy v produkcii!
+        heavy_results: list[int] = []
+
+        def _send_heavy():
+            r = requests.post(base + "/api/ingest", data=heavy_body,
+                              headers={**hdr_base, "X-Surebet-Site": "synottip"}, timeout=15)
+            heavy_results.append(r.status_code)
+
+        t1 = threading.Thread(target=_send_heavy, daemon=True)
+        t2 = threading.Thread(target=_send_heavy, daemon=True)
+        try:
+            try:
+                t1.start()
+                # Počkáme, kým t1 vstúpi do accept(), potom pošleme t2, ktorý zoberie 2. heavy parse slot a čaká na synottip.lock.
+                deadline = time.monotonic() + 5.0
+                while heavy_entered_count < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert heavy_entered_count == 1
+                t2.start()
+                time.sleep(0.15)  # t2 načíta 528 KiB na loopbacku a získa 2. heavy parse slot
+
+                # 1) Normálne POSTy ostatných 3 stávkoviek musia prejsť okamžite 200 OK (žiadne 503!).
+                for site, host in (("nike", "www.nike.sk"), ("stake", "stake.com"), ("tipsport", "www.tipsport.sk")):
+                    r = requests.post(
+                        base + "/api/ingest",
+                        json={"items": [_item(f"{site}_ok", at=clock.t, host=host)]},
+                        headers={**hdr_base, "X-Surebet-Site": site},
+                        timeout=3.0,
+                    )
+                    assert r.status_code == 200 and r.json()["accepted"] == 1, (site, r.status_code, r.text)
+
+                # 2) Malý __surebet_blocked marker (<= 4 KiB) aj na inú stávkovku (napr. tipsport) aj cez control reserve prejde 200 OK.
+                r_ctl = requests.post(
+                    base + "/api/ingest",
+                    json={"items": [{"url": "https://www.tipsport.sk/__surebet_blocked", "data": {"status": 403}, "captured_at": clock.t}]},
+                    headers={**hdr_base, "X-Surebet-Site": "tipsport"},
+                    timeout=3.0,
+                )
+                assert r_ctl.status_code == 200 and r_ctl.json()["accepted"] == 1, (r_ctl.status_code, r_ctl.text)
+                assert "tipsport" in gw.plan()["disabled"]
+
+                # 3) 3. ťažký POST (> HEAVY_BODY_BYTES) je ohraničený RAM strážou (503 busy).
+                heavy_body_3 = json.dumps({"items": [
+                    _item("h3", at=clock.t, host="www.nike.sk", data={"id": "h3", "price": 2.0, "pad": heavy_pad})
+                ]}).encode()
+                r_h3 = requests.post(
+                    base + "/api/ingest",
+                    data=heavy_body_3,
+                    headers={**hdr_base, "X-Surebet-Site": "nike"},
+                    timeout=5.0,
+                )
+                assert r_h3.status_code == 503 and r_h3.json()["error"] == "busy", (r_h3.status_code, r_h3.text)
+
+                # 4) [P2-4] Vysoko-komprimovaná gzip bomba (<= 512 KiB wire, ale ~8 MiB dekomprimované)
+                #    sa rozbalí PRED upgrade_to_heavy() najviac na HEAVY_DECOMPRESSED_BYTES + 1 B a dostane 503 busy!
+                bomb_raw = json.dumps({"items": [
+                    _item("bomb", at=clock.t, host="www.nike.sk",
+                          data={"id": "bomb", "price": 2.0, "pad": "A" * (mod.HEAVY_DECOMPRESSED_BYTES * 2)})
+                ]}).encode()
+                bomb_gz = gzip.compress(bomb_raw)
+                assert len(bomb_gz) < mod.HEAVY_BODY_BYTES and len(bomb_raw) > mod.HEAVY_DECOMPRESSED_BYTES * 2
+                decompressed_before_503: list[int] = []
+                real_decompressobj = mod.zlib.decompressobj
+
+                def _spy_decompressobj(*a, **kw):
+                    real_d = real_decompressobj(*a, **kw)
+
+                    class _SpyD:
+                        def decompress(self, data, max_length=0):
+                            out = real_d.decompress(data, max_length)
+                            decompressed_before_503.append(len(out))
+                            return out
+
+                        @property
+                        def unconsumed_tail(self):
+                            return real_d.unconsumed_tail
+
+                        @property
+                        def unused_data(self):
+                            return real_d.unused_data
+
+                        @property
+                        def eof(self):
+                            return real_d.eof
+
+                    return _SpyD()
+
+                with patch.object(mod.zlib, "decompressobj", side_effect=_spy_decompressobj):
+                    r_bomb = requests.post(
+                        base + "/api/ingest",
+                        data=bomb_gz,
+                        headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "nike"},
+                        timeout=5.0,
+                    )
+                assert r_bomb.status_code == 503 and r_bomb.json()["error"] == "busy", (r_bomb.status_code, r_bomb.text)
+                assert decompressed_before_503 and sum(decompressed_before_503) <= mod.HEAVY_DECOMPRESSED_BYTES + 1, (
+                    f"pre-upgrade gunzip rozbalil priveľa bajtov pred 503: {decompressed_before_503}"
+                )
+
+                # 4b) [P2-4] Malá gzipovaná dátová dávka (<= 4 KiB wire) na obsadenej stávkovke NESMIE ísť cez control rezervu -> 503 busy!
+                tiny_gz = gzip.compress(json.dumps({"items": [_item("syn_tiny", at=clock.t, host="sport.synottip.sk")]}).encode())
+                assert len(tiny_gz) <= mod.MARKER_BYPASS_BYTES
+                r_tiny_gz = requests.post(
+                    base + "/api/ingest",
+                    data=tiny_gz,
+                    headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "synottip"},
+                    timeout=5.0,
+                )
+                assert r_tiny_gz.status_code == 503 and r_tiny_gz.json()["error"] == "busy", (r_tiny_gz.status_code, r_tiny_gz.text)
+
+                # 5) Priamy dôkaz control-reserve na tej istej stávkovke: aj keď má synottip 2/2 data uploady,
+                #    nekomprimovaný malý marker (is_control=True) dostane okamžite "control" slot, kým gzipovaná
+                #    dátová dávka (is_control=False) ide do "data" fronty a neobíde per-site limit.
+                adm = mod._UploadAdmission(site_count=4, max_uploads_per_site=2, max_heavy_parse=2, max_normal_per_site=1)
+                assert adm.acquire_upload("synottip", 100_000, timeout=0.05, is_control=False) == "data"
+                assert adm.acquire_upload("synottip", 100_000, timeout=0.05, is_control=False) == "data"
+                assert adm.acquire_upload("synottip", 512, timeout=0.02, is_control=False) is None  # malý gzip dáta != control
+                assert adm.acquire_upload("synottip", 512, timeout=0.05, is_control=True) == "control"
+                assert adm.acquire_upload("nike", 100_000, timeout=0.05, is_control=False) == "data"
+            finally:
+                heavy_release.set()
+                t1.join(5.0)
+                t2.join(5.0)
+
+            # 6) Po uvoľnení heavy slotov musí 2-fázové rozbalenie veľkej gzip dávky (> 4 MiB) dobehnúť 200 OK
+            #    a dávka nad MAX_JSON vrátiť 413 decompressed_size.
+            r_bomb_ok = requests.post(
+                base + "/api/ingest",
+                data=bomb_gz,
+                headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "nike"},
+                timeout=5.0,
+            )
+            assert r_bomb_ok.status_code == 200 and r_bomb_ok.json()["accepted"] == 1, (r_bomb_ok.status_code, r_bomb_ok.text)
+            old_max_json = mod.MAX_JSON
+            try:
+                mod.MAX_JSON = mod.HEAVY_DECOMPRESSED_BYTES + 1024
+                r_bomb_413 = requests.post(
+                    base + "/api/ingest",
+                    data=bomb_gz,
+                    headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "nike"},
+                    timeout=5.0,
+                )
+                assert r_bomb_413.status_code == 413 and r_bomb_413.json()["error"] == "decompressed_size", (
+                    r_bomb_413.status_code, r_bomb_413.text
+                )
+            finally:
+                mod.MAX_JSON = old_max_json
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert heavy_results == [200, 200], heavy_results
+
+
+def test_lock_order_site_lock_outer_to_source_lock() -> None:
+    """Overí poriadok zámkov: `site.lock` je vždy nadriadený `source._lock` (žiadna inverzia pri ingest/pump/plan/status)."""
+    clock = _Clock()
+    mods = _budget_test_mods(self_locked={"synottip", "nike"})
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip", "nike"], tmp, clock=clock, lock_dir="", modules=mods)
+        held = threading.local()
+
+        def _wrap_lock(real_lock, label):
+            class _TrackedLock:
+                def acquire(self, blocking=True, timeout=-1):
+                    ok = real_lock.acquire(blocking, timeout) if timeout != -1 else real_lock.acquire(blocking)
+                    if ok:
+                        stack = getattr(held, "stack", None)
+                        if stack is None:
+                            stack = held.stack = []
+                        # Zakázaná inverzia: source._lock nesmie nikdy získať site.lock!
+                        if label.startswith("site:") and any(x.startswith("source:") for x in stack):
+                            raise AssertionError(f"Lock order inversion: acquiring {label} while holding {stack}")
+                        stack.append(label)
+                    return ok
+
+                def release(self):
+                    stack = getattr(held, "stack", [])
+                    if stack and stack[-1] == label:
+                        stack.pop()
+                    return real_lock.release()
+
+                def __enter__(self):
+                    self.acquire()
+                    return self
+
+                def __exit__(self, *a):
+                    self.release()
+
+            return _TrackedLock()
+
+        for name, site in gw.sites.items():
+            site.lock = _wrap_lock(site.lock, f"site:{name}")
+            site.source._lock = _wrap_lock(site.source._lock, f"source:{name}")
+
+        assert gw.ingest([_item("s1", at=clock.t, host="sport.synottip.sk"),
+                          _item("n1", at=clock.t, host="www.nike.sk")])["accepted"] == 2
+        gw.pump()
+        gw.plan()
+        gw.plan(site_filter="synottip")
+        st = gw.status()
+        assert "synottip" in st["sites"] and "nike" in st["sites"]
+
+
 def run() -> None:
     test_refresh_concurrent_callers_are_independent()
     test_routing_and_export()
@@ -3012,6 +3500,11 @@ def run() -> None:
     test_request_refresh_rejects_paused_unusable_and_silent_sources()
     test_compose_plan_cache_hit_skips_overlap_reload_and_preserves_at()
     test_stake_verify_generation_fencing_and_deadline_boundary_result()
+    test_per_site_lock_isolation_ingest_pump_plan_status()
+    test_per_site_plan_cache_isolation_and_site_filter_http()
+    test_per_site_refresh_pump_concurrency()
+    test_http_upload_admission_isolation_and_ram_guard()
+    test_lock_order_site_lock_outer_to_source_lock()
     print("cdp_gateway: OK")
 
 

@@ -81,7 +81,7 @@ def _varint(b: bytes, pos: int) -> tuple[int, int]:
         shift += 7
 
 
-def _message(b: bytes, msg: str, pos: int, end: int, _depth: int = 0) -> dict:
+def _message(b: bytes, msg: str, pos: int, end: int, _depth: int = 0, *, raw_events: bool = False) -> dict:
     if _depth > 32:
         raise ValueError("protobuf: príliš hlboké vnorenie")
     schema, out = _SCHEMA[msg], {}
@@ -114,7 +114,12 @@ def _message(b: bytes, msg: str, pos: int, end: int, _depth: int = 0) -> dict:
             if wire != 2:
                 raise ValueError(f"protobuf: pole {name} očakáva podsprávu {sub}")
             start, stop = value
-            value = _message(b, sub, start, stop, _depth + 1)
+            if raw_events and sub == "Event":
+                if _depth + 1 > 32:
+                    raise ValueError("protobuf: príliš hlboké vnorenie")
+                value = b[start:stop]
+            else:
+                value = _message(b, sub, start, stop, _depth + 1, raw_events=raw_events)
         elif wire == 2:
             raise ValueError(f"protobuf: pole {name} očakáva číslo")
         if name.endswith("*"):
@@ -142,6 +147,27 @@ def decode(data: dict, msg: str) -> dict | None:
     return out
 
 
+def decode_raw_events(data: dict, msg: str) -> dict | None:
+    """Dekóduje obálku a strom kategórií ako `decode()`, ale každú podsprávu `Event` ponechá ako
+    surové protobuf bajty (`bytes`), aby volajúci mohol preskočiť plný rozbor pre bajtovo zhodné zápasy."""
+    raw = data.get("ReturnValue")
+    if raw is None:
+        return None
+    try:
+        b = base64.b64decode(raw, validate=True)
+        return _message(b, msg, 0, len(b), raw_events=True)
+    except (binascii.Error, ValueError, IndexError, struct.error, TypeError, RecursionError) as e:
+        raise ApiError(f"nečitateľný protobuf {msg}: {type(e).__name__}") from e
+
+
+def decode_event_bytes(raw: bytes, *, depth: int = 6) -> dict:
+    """Dekóduje jeden surový protobuf `Event` z `decode_raw_events()` rovnakými pravidlami ako `decode()`."""
+    try:
+        return _message(raw, "Event", 0, len(raw), _depth=depth)
+    except (ValueError, IndexError, struct.error, TypeError, RecursionError) as e:
+        raise ApiError(f"nečitateľný protobuf Event: {type(e).__name__}") from e
+
+
 def walk(tree: dict | None) -> Iterator[tuple[tuple[dict, ...], dict]]:
     """Strom kategórií -> (cesta kategórií [šport, krajina, súťaž …], zápas). Zápasy môžu visieť na ktorejkoľvek úrovni."""
     if not isinstance(tree, dict):
@@ -157,6 +183,33 @@ def walk(tree: dict | None) -> Iterator[tuple[tuple[dict, ...], dict]]:
         if isinstance(events, (list, tuple)):
             for event in events:
                 if isinstance(event, dict):
+                    yield here, event
+        children = node.get("Categories")
+        if isinstance(children, (list, tuple)):
+            for child in children:
+                yield from rec(child, here, depth + 1)
+
+    cats = tree.get("Categories")
+    if isinstance(cats, (list, tuple)):
+        for sport in cats:
+            yield from rec(sport, (), 0)
+
+
+def walk_raw(tree: dict | None) -> Iterator[tuple[tuple[dict, ...], bytes]]:
+    """Strom kategórií z `decode_raw_events()` -> (cesta kategórií, surové protobuf bajty `Event`)."""
+    if not isinstance(tree, dict):
+        return
+
+    def rec(node: Any, path: tuple[dict, ...], depth: int):
+        if not isinstance(node, dict) or depth > 32:
+            return
+        raw_base = node.get("Base")
+        base = raw_base if isinstance(raw_base, dict) else {}
+        here = path + (base,)
+        events = base.get("Events")
+        if isinstance(events, (list, tuple)):
+            for event in events:
+                if isinstance(event, bytes):
                     yield here, event
         children = node.get("Categories")
         if isinstance(children, (list, tuple)):

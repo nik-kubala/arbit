@@ -11,6 +11,7 @@ export function createWorkerPool({
   if (!Number.isInteger(maxWorkers) || maxWorkers < 1) {
     throw new Error('maxWorkers musí byť celé číslo >= 1');
   }
+  let workerLimit = maxWorkers;
   const queueCap = Number.isInteger(maxQueue) && maxQueue >= 0 ? maxQueue : 4096;
   let stopped = false;
   let active = 0;
@@ -30,7 +31,7 @@ export function createWorkerPool({
   }
 
   function pump() {
-    while (!stopped && active < maxWorkers && queue.length) {
+    while (!stopped && active < workerLimit && queue.length) {
       const job = popNext();
       if (!job || job.cancelled) continue;
       if (job.deadline !== null && now() > job.deadline) {
@@ -122,13 +123,24 @@ export function createWorkerPool({
     }
   }
 
+  function setMaxWorkers(next) {
+    if (!Number.isInteger(next) || next < 1) {
+      throw new Error('maxWorkers musí byť celé číslo >= 1');
+    }
+    if (next === workerLimit) return workerLimit;
+    workerLimit = next;
+    pump();
+    return workerLimit;
+  }
+
   return {
     submit,
     cancel,
     stop,
+    setMaxWorkers,
     status: () => ({
       active_workers: active,
-      worker_limit: maxWorkers,
+      worker_limit: workerLimit,
       queued: queue.length,
       inflight: inflight.size,
       ...stats,

@@ -17,14 +17,14 @@ import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {SynottipAuth401} from './synottip-auth401.mjs';
 import {observeSynottipDocument} from './synottip-document.mjs';
 import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
-import {createQueue} from './queue.mjs';
+import {createSiteQueueRouter} from './queue.mjs';
 import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
 import {rateDisabled} from './adaptive-rate.mjs';
 import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
 import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, createEpisodeClaimer, STAKE_HOST_RE} from './stake-lifecycle.mjs';
 import {automationSites, loadBookmakerConfig, DEFAULT_BUDGETS_PATH} from './bookmaker-config.mjs';
-import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType} from './browser-budget.mjs';
+import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType, siteQueueBudget, globalQueueBudget} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
 import {wireTransportTiming} from './transport-timing.mjs';
 import {TargetResources} from './target-resources.mjs';
@@ -194,15 +194,27 @@ async function api(pathname, init = {}) {
   const limit = AbortSignal.timeout(15000);
   return fetch(cfg.server + pathname, {...rest, headers: {'X-Ingest-Token': cfg.token, ...(cfg.name ? {'X-Surebet-Automat': cfg.name} : {}), ...(init.headers || {})}, signal: signal ? AbortSignal.any([signal, limit]) : limit});
 }
-// Fronta odosielania je v queue.mjs (rovnaké pravidlá pre všetky odpovede servera, vrátane 413 = príliš veľká dávka sa rozdelí).
+// Izolované per-bookmaker fronty odosielania (queue.mjs): každá stávkovka má vlastný nezávislý FIFO + prioritný
+// C4 receipt pruh, vlastný async gzip flusher, bajtový/položkový strop a hlavičku X-Surebet-Site.
+// Globálny strop RAM (`globalQueueBudget`) orezáva len previnilcov nad chránenou podlahou `minSiteBytes`.
 // Interný prenos na bránu sa pripíše stránke položky (podiel gzip tela podľa veľkosti JSON položky).
-const {up, flush, receipt} = createQueue({api, now, say, isStopped: () => shuttingDown, sent: (items, sizeOf, wire, ok) => {
-  const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
-  for (const i of items) {
-    const m = METERS.get(markerSite(i.url, i.via));
-    if (m && (m.generation === undefined || m.generation === i.generation)) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
-  }
-}});
+const {globalMaxBytes: QUEUE_GLOBAL_BYTES, minSiteBytes: QUEUE_MIN_SITE_BYTES} = globalQueueBudget(cfg.raw);
+const router = createSiteQueueRouter({
+  api, now, say,
+  isStopped: () => shuttingDown,
+  siteOf: item => markerSite(item && item.url, item && item.via) || 'other',
+  budgetFor: site => siteQueueBudget(site, cfg.raw),
+  globalMaxBytes: QUEUE_GLOBAL_BYTES,
+  minSiteBytes: QUEUE_MIN_SITE_BYTES,
+  asyncGzip: true,
+  sent: (items, sizeOf, wire, ok) => {
+    const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
+    for (const i of items) {
+      const m = METERS.get(markerSite(i.url, i.via));
+      if (m && (m.generation === undefined || m.generation === i.generation)) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
+    }
+  },
+});
 // Meranie prenosu vlastných kariet (traffic.mjs): jedno počítadlo na stránku, prežije výmenu karty, nový proces = nová epocha.
 const METERS = new Map();
 const ORIGINS = {bet365: 'https://www.bet365.com', nike: NIKE_ORIGIN, doxxbet: DOXX_ORIGIN, fortuna: FORTUNA_ORIGIN, tipsport: TIPSPORT_ORIGIN,
@@ -276,15 +288,15 @@ const upload = async (item, opts = false) => {
   const url = String(item.url || '');
   if (!url.endsWith('/__surebet_blocked')) {
     recKeep(item);
-    if (wantReceipt(opts)) return receipt(item);
-    up.queue.push(item);
-    return flush();
+    if (wantReceipt(opts)) return router.receipt(item);
+    router.enqueue(item);
+    return;
   }
   const site = markerSite(item.url, item.via);
   if (site) DENY.ban(site, (item.data || {}).status, item.url, item.via, item.generation);
   // Starý panel nepotvrdzuje prevzatie zákazu; miestny zákaz sa preto v tomto režime sám neuvoľní.
   if (!GATE.gateway()) {
-    if (!item.via) { up.queue.push(item); return flush(); }
+    if (!item.via) router.enqueue(item);
     return;
   }
   POSTER.post(item);       // doručuje sa na pozadí (opakovanie + potvrdenie); zberač na bránu nečaká
@@ -343,8 +355,10 @@ async function pollReceiver() {
   finally { receiverBusy = false; }
 }
 
-let replayedDenials = false;
+let replayedDenials = false, planBusy = false;
 async function loadPlan() {
+  if (planBusy) return false;
+  planBusy = true;
   let ok = false;
   try {
     const r = await api('/api/ingest-wanted?source=cdp');
@@ -363,6 +377,7 @@ async function loadPlan() {
       }
     }
   } catch (_) {}
+  finally { planBusy = false; }
   // Brána bez čerstvého plánu: zákaz pre všetky zberače. Ich `planOff` vidí len posledný plán – bez tohto by
   // starý plán ticho povoľoval zber stránok, ktoré brána medzitým mohla zakázať. Panelový režim sa nemení.
   if (!ok && GATE.gateway() && !GATE.ready()) plan = {...plan, disabled: [...new Set([...(Array.isArray(plan.disabled) ? plan.disabled : []), ...cfg.sites, 'bet365'])]};
@@ -378,9 +393,10 @@ function runnerState(planner) {
 }
 async function heartbeat(planner) {
   try {
+    const u = router.summary();
     await api('/api/extension-heartbeat', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
-      source: 'cdp', version: VERSION, collect: true, queue: up.queue.length, upload_last: up.last, upload_errors: up.errors,
-      upload_error: up.error, runner: runnerState(planner)})});
+      source: 'cdp', version: VERSION, collect: true, queue: u.queue, upload_last: u.last, upload_errors: u.errors,
+      upload_error: u.error, runner: runnerState(planner)})});
   } catch (_) {}
 }
 
@@ -401,15 +417,30 @@ function writeStateFile(st) {
     try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
   } catch (_) {}
 }
-// Zápisy do state.json idú po jednom: zberače štartujú naraz a bez zámku si navzájom prepísali čísla kariet –
-// po reštarte potom program svoje okná nenašiel, otvoril nové a staré ostali visieť (12. 11. 2026).
-let tabLock = Promise.resolve();
-function locked(fn) { const p = tabLock.then(fn); tabLock = p.catch(() => {}); return p; }
+// Oddelené zámky (R20 Objective 1):
+//  - `stateLock`: krátky atómový read-modify-write pre state.json (nikdy sa nedrží počas sieťových/CDP čakaní),
+//  - `siteTabLocks`: per-site zámok otvárania/recyklácie kariet, aby pomalá karta jednej stávkovky (napr.
+//    SYNOTtip/Tipsport) neblokovala otvorenie karty Niké ani CAS zápisy epizódy Stake.
+let stateLock = Promise.resolve();
+function withStateLock(fn) { const p = stateLock.then(fn); stateLock = p.catch(() => {}); return p; }
+const siteTabLocks = new Map();
+function siteTabLocked(site, fn) {
+  const key = String(site || 'other').toLowerCase();
+  const prev = siteTabLocks.get(key) || Promise.resolve();
+  const p = prev.then(fn);
+  const next = p.catch(() => {});
+  siteTabLocks.set(key, next);
+  next.finally(() => { if (siteTabLocks.get(key) === next) siteTabLocks.delete(key); });
+  return p;
+}
+function readStateSafe() {
+  try { return JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) { return {}; }
+}
 // Sieťový permit (network pacing zdrojov s rozpočtom) sa pripája karte pri jej vytvorení — intercept musí
 // byť aktívny ešte pred prvou navigáciou, inak by úvodný nápor požiadaviek stránky obišiel rozpočet.
 const ownTab = (name, permit = null, ledger = null, origin = null, generation = undefined) =>
-  locked(() => ownTabRaw(name, permit, ledger, origin, generation));
-const recycleTab = (name, old) => locked(() => recycleTabRaw(name, old));
+  siteTabLocked(siteKeyForTab(name), () => ownTabRaw(name, permit, ledger, origin, generation));
+const recycleTab = (name, old) => siteTabLocked(siteKeyForTab(name), () => recycleTabRaw(name, old));
 function siteKeyForTab(name) {
   return ['fast', 'lists', 'detail3', 'detail4'].includes(name) ? 'bet365' : String(name || '').toLowerCase();
 }
@@ -434,8 +465,7 @@ async function closeStoppedTabs() {
   }));
 }
 async function ownTabRaw(name, permit = null, ledger = null, origin = null, generation = undefined) {
-  let st = {};
-  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
+  const st = readStateSafe();
   const key = siteKeyForTab(name);
   const proxySpec = resolveSiteProxy(key);
   if (name === 'tipsport') assertTipsportRoute(proxySpec, process.env.SUREBET_PROXIES_FILE);
@@ -455,12 +485,16 @@ async function ownTabRaw(name, permit = null, ledger = null, origin = null, gene
   // Izolované karty sa po reštarte procesu nepoužijú znova (patria browserSession starého procesu) –
   // uložený id je vždy nová karta, zvyšok uprace closeStoppedTabs/počasie ako doteraz.
   let t = !isolate && savedRoute === proxySpec.effectiveRoute ? tabs.find(x => x.id === (st.tabs || {})[name]) : null;
-  const staleId = (st.tabs || {})[name];
+  let staleId = (st.tabs || {})[name];
   if (!t) {
     t = await newWindowTab(cfg.base, false, proxySpec, {isolate});
-    st.tabs = {...(st.tabs || {}), [name]: t.id};
-    st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
-    writeStateFile(st);
+    await withStateLock(() => {
+      const cur = readStateSafe();
+      staleId = (cur.tabs || {})[name] || staleId;
+      cur.tabs = {...(cur.tabs || {}), [name]: t.id};
+      cur.routes = {...(cur.routes || {}), [name]: proxySpec.effectiveRoute};
+      writeStateFile(cur);
+    });
     // Karta na zastaralej trase (zmena proxy) alebo mimo zoznamu sa nesmie nechať visieť: jej natívne pozadie
     // by bežalo bez interceptu a mimo rozpočet/zákaz, navyše na trase, ktorá už neplatí (fail-closed proxy).
     // closeStoppedTabs ju zavrie pri najbližšom pláne a skúša znova, kým sa nepotvrdí (umelý kľúč nikdy
@@ -515,22 +549,24 @@ async function ownTabRaw(name, permit = null, ledger = null, origin = null, gene
 // Výmena karty za novú (uvoľnenie pamäte): najprv nové okno na pozadí, až potom sa staré zatvorí – Chrome nikdy neostane
 // bez okna automatu. Prihlásenie ostáva (rovnaký profil), proxy kontext ostáva izolovaný pre stávkovku.
 async function recycleTabRaw(name, old) {
-  let st = {};
-  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
   const proxySpec = resolveSiteProxy(siteKeyForTab(name));
   if (name === 'tipsport') assertTipsportRoute(proxySpec, process.env.SUREBET_PROXIES_FILE);
   if (proxySpec.enabled && proxySpec.error) {
     throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
   }
-  const oldId = (st.tabs || {})[name];
   const t = await newWindowTab(cfg.base, true, proxySpec);
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
   await attachProxyAuth(tab.s, proxySpec);
   await metered(name, tab);
-  st.tabs = {...(st.tabs || {}), [name]: t.id};
-  st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
-  writeStateFile(st);
+  let oldId = null;
+  await withStateLock(() => {
+    const cur = readStateSafe();
+    oldId = (cur.tabs || {})[name];
+    cur.tabs = {...(cur.tabs || {}), [name]: t.id};
+    cur.routes = {...(cur.routes || {}), [name]: proxySpec.effectiveRoute};
+    writeStateFile(cur);
+  });
   ownedTargets[name] = t.id;            // sledovanie musí ísť za vymenovanou kartou, inak by zákaz nedokázal novú zavrieť
   tab.targetId = t.id;
   try { old.s.close(); } catch (_) {}
@@ -823,17 +859,11 @@ function stakeLifecycleReport() {
   return {site: 'stake', phase: stakeLc.phase, generation: stakeLc.episodeGen, at: Math.round((stakeLc.phaseAt || now()) * 1000) / 1000,
     ...(stakeLc.status === 'uncertain' && stakeLc.lastError ? {detail: String(stakeLc.lastError).slice(0, 120)} : {})};
 }
-// Kurzové položky Stake vo fronte odosielania: purge pri odvolaní generácie (všetky sú pre-revoke captures),
+// Kurzové položky Stake vo vlastnej fronte Stake: purge pri odvolaní generácie (všetky sú pre-revoke captures),
 // gate pri zachytení. Stavové/blokovacie/telemetrické značky sa NIKDY nečistia – lifecycle ACK
-// musí doraziť bráne aj počas zákazu. Bajty fronty držíme konzistentné s queue.mjs (rovnaký odhad veľkosti).
+// musí doraziť bráne aj počas zákazu. Ostatné stávkovky sú úplne nedotknuté.
 function purgeStakeQueue() {
-  const before = up.queue.length;
-  for (let i = up.queue.length - 1; i >= 0; i--) {
-    if (!isStakeOddsItem(up.queue[i])) continue;
-    up.bytes -= Buffer.byteLength(JSON.stringify(up.queue[i]));
-    up.queue.splice(i, 1);
-  }
-  const n = before - up.queue.length;
+  const n = router.purge('stake', isStakeOddsItem);
   if (n) say('Stake: odvolaná generácia – z fronty odosielania zahodených ' + n + ' zastaraných položiek (nesmú sa publikovať).');
 }
 function stakeStaleWarn() {
@@ -883,7 +913,7 @@ function readEpisodeRecord() {
   return rec;
 }
 async function writeEpisodeRecord(rec) {
-  return locked(async () => {
+  return withStateLock(async () => {
     let st = {};
     try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (e) {
       if (!e || e.code !== 'ENOENT') throw e;       // poškodený súbor sa nesmie „opraviť“ prepisom – záznam by sa zahodil
@@ -931,7 +961,7 @@ const stakeLc = createStakeLifecycle({
     if (!stakeLc._stateWarned) { stakeLc._stateWarned = true; say('Stake: súbor vlastníctva sa nedá načítať; nič neotváram.'); }
     throw e;
   } },
-  writeState: (_, id) => locked(() => {
+  writeState: (_, id) => withStateLock(() => {
     const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
     if (st.tabs?.stake !== id) throw new Error('Záznam vlastníctva sa počas upratovania zmenil.');
     delete st.tabs.stake;
@@ -1217,7 +1247,7 @@ async function main() {
     setInterval(() => { if (planner.changed > saved) { saved = now(); try { fs.writeFileSync(SFILE + '.tmp', JSON.stringify(planner.dump())); fs.renameSync(SFILE + '.tmp', SFILE); } catch (_) {} } }, 30000);
   }
   setInterval(loadPlan, 1000);
-  setInterval(flush, 250);
+  setInterval(() => { void router.flush(); }, 250);
   if (b365) setInterval(() => heartbeat(planner), 9000);      // hlásenie „cdp“ uspí Bet365 automat v rozšírení – len keď Bet365 naozaj čítame
   if (b365 && RECEIVER) setInterval(pollReceiver, 5000);      // blokácie, ktoré vidí rozšírenie (receiver /status)
   setInterval(sendTraffic, 30000);      // kumulatívne počítadlá prenosu kariet -> brána -> Inspector (história je tam)
@@ -1279,14 +1309,17 @@ async function main() {
         // Spoločné účtovníctvo kontextov karty (resource-ledger.mjs): `http.granted` = povolenia permitom,
         // `http.attempted`/`completed` = skutočné požiadavky z CDP, `ws.*` oddelené (Fetch upgrade nevidí).
         accounting: holder.ledger ? holder.ledger.snapshot() : null,
+        // Izolovaná fronta odosielania tejto stávkovky (queue.mjs router).
+        upload: router.siteSummary(key),
       };
     }
+    const uploadAgg = router.summary();
     try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
       plan_mode: GATE.state().mode, plan_valid: GATE.state().valid, plan_error: GATE.state().error, denied: DENY.all(), marker_pending: POSTER.pending(),
       done: stats.done, skipped: stats.skipped, verifies: stats.verifies, lists_done: stats.lists_done, stop: stats.stop, connected: stats.connected, last_skip: stats.lastSkip,
       stake: {phase: stakeLc.phase, status: stakeLc.status, generation: stakeLc.generation, server_generation: stakeServerGen(),
         revoked_at: stakeLc.revokedAt || null, stop_proof: stakeLc.stopProof, resource_metrics: stakeResLast, access_blocked: stakeAccessMemo().blocked || null},
-      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), budgets, upload: {queue: up.queue.length, bytes: up.bytes, dropped: up.dropped, last_ok_age: up.last ? Math.round(now() - up.last) : null, errors: up.errors, error: up.error}, plan: s})); } catch (_) {}
+      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), budgets, upload: {queue: uploadAgg.queue, bytes: uploadAgg.bytes, dropped: uploadAgg.dropped, last_ok_age: uploadAgg.last_ok_age, errors: uploadAgg.errors, error: uploadAgg.error}, plan: s})); } catch (_) {}
   }, 30000);
   let downSince = 0, gateStop = '';
   for (;;) {
@@ -1325,7 +1358,7 @@ async function main() {
     await sleep(5000);
   }
 }
-export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload};
+export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload, router, purgeStakeQueue, writeEpisodeRecord};
 if (process.env.SUREBET_MAIN_NO_AUTOSTART !== '1') {
   main().catch(e => { console.error(e.message || e); process.exit(1); });
 }

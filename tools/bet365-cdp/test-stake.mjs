@@ -1555,4 +1555,354 @@ const richFixture = (i, markets, opts = {}) => {
   assert.equal(cBig.fxIndex.get('1000001').mk.size, 1000, 'pamäť cache trhov je stále zhora ohraničená MKEEP=1000');
 }
 
+// --- 51. R20: Option A RTT-scaled workers + explicit stake_workers override + live pool.setMaxWorkers()
+// bez prerušenia R17b generation-fenced verifyFixture (generation 0 aj 7, 0 zrušení, 0 HTTP 409)
+{
+  // 51a) Explicitný stake_workers je záväzný strop (zachováva stake-replay.mjs a unit testy).
+  const wExp = world(() => null, {stake_workers: 1, stake_rps: 10});
+  const cExp = new StakeCollector(wExp.d);
+  cExp.adaptive.current = 10;
+  cExp.ewmaRtt = 0.5;
+  assert.equal(cExp.workers(), 1, 'explicitný stake_workers=1 sa neprebije Littleho zákonom');
+
+  // 51b) Bez explicitného stake_workers škáluje [central.workers, MAX_WORKERS] podľa tempa a RTT.
+  const wDyn = world(() => null, {stake_disc_sec: 1e9});
+  const cDyn = new StakeCollector(wDyn.d);
+  cDyn.configuredWorkers = 2;
+  cDyn.adaptive.current = 1.0; cDyn.ewmaRtt = 0.25;
+  assert.equal(cDyn.workers(), 2, 'pri nízkom tempe drží centrálnu podlahu workers=2');
+  cDyn.adaptive.current = 7.0; cDyn.ewmaRtt = 0.25;
+  assert.equal(cDyn.workers(), 5, 'pri 7 rps a 250 ms RTT škáluje na 5 workerov');
+  cDyn.adaptive.current = 10.0; cDyn.ewmaRtt = 0.5;
+  assert.equal(cDyn.workers(), 8, 'pri 10 rps a 500 ms RTT škáluje po MAX_WORKERS=8');
+  assert.equal(cDyn.adaptive.windowSec, 180, 'R20 ramp window je 180 s');
+  // Explicitný adaptive_window_sec z bookmaker-config.mjs (plochý kľúč) prepíše predvolených 180 s.
+  const wWin = world(() => null, {
+    stake_rate_window_sec: 900,
+    bookmakers_central: {authorized_max_rps: 10, technical_max_rps: 10, effective_ceiling_rps: 10, initial_rps: 2, workers: 2, adaptive_window_sec: 300},
+  });
+  assert.equal(new StakeCollector(wWin.d).adaptive.windowSec, 300, 'central.adaptive_window_sec=300 prepíše predvolených 180 s');
+
+  // 51c) Živá zmena veľkosti poolu (`setMaxWorkers`) uprostred R17b verifyFixture (gen 0 aj 7) nezruší let.
+  for (const gen of [0, 7]) {
+    let releaseDetail;
+    const gate = new Promise(r => { releaseDetail = r; });
+    const wLive = world(() => null, {stake_disc_sec: 1e9}, {at: 5000, disabled: []});
+    wLive.d.generation = gen;
+    wLive.d.evalAsync = expr => {
+      const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+      wLive.calls.push({query: body.query, vars: body.variables, t: wLive.t});
+      if (isDetail(body.query)) {
+        return gate.then(() => JSON.stringify({s: 200, t: JSON.stringify({data: {slugFixture: fixture(1, true)}})}));
+      }
+      return Promise.resolve(JSON.stringify({s: 200, t: JSON.stringify(fxPage([fixture(1, true)]))}));
+    };
+    const cLive = new StakeCollector(wLive.d);
+    cLive.configuredWorkers = 2;
+    cLive.adaptive.current = 2.0;
+    cLive.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: 1795542300, at: 4000});
+    const poolBefore = cLive.ensurePool();
+    assert.equal(poolBefore.status().worker_limit, 2);
+    const acked = [];
+    const poller = cLive.attachVerifyPoller(async (path, opts) => {
+      if (path.includes('ingest-verify-result')) { acked.push(JSON.parse(opts.body)); return {ok: true, text: async () => '{"ok":true}'}; }
+      return {ok: true, text: async () => JSON.stringify({by_site: {stake: [{
+        request_id: `r20-gen-${gen}`, generation: gen, site: 'stake',
+        fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: wLive.t + 30,
+      }]}})};
+    });
+    const pollP = poller.pollOnce();
+    for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
+    // Zvýš tempo a zmeň strop workerov ZA BEHU počas in-flight verifyFixture!
+    cLive.adaptive.current = 8.0; cLive.ewmaRtt = 0.35;
+    const poolAfter = cLive.ensurePool();
+    assert.equal(poolAfter, poolBefore, 'ensurePool() nesmie vymeniť ani zastaviť pool počas behu');
+    assert.equal(poolAfter.status().worker_limit, cLive.workers());
+    assert.ok(poolAfter.status().worker_limit >= 6);
+    releaseDetail();
+    const res = await pollP;
+    assert.equal(res.handled, 1);
+    assert.equal(acked.length, 1);
+    assert.strictEqual(acked[0].generation, gen, `R17b generation ${gen} zachovaná bez zrušenia`);
+    assert.equal(acked[0].ok, true);
+  }
+}
+
+// --- 52. R20: fast-lane execDetail NEŽIADA waitForReceipt; verifyFixture ÁNO (vrátane povýšenia aj retry bez receiptu)
+{
+  // 52a) Fast-lane detail cez schedule() posiela upload bez waitForReceipt (neblokuje Stake workery).
+  const uploadLog = [];
+  const w = world(q => (isDetail(q) ? {data: {slugFixture: fixture(1, true, {id: 1000001, slug: 'a-b-1'})}} : null), {stake_disc_sec: 1e9});
+  w.d.upload = async (item, opts) => { w.sent.push(item); uploadLog.push({detail: !!item.data?.detail, opts}); return opts?.waitForReceipt ? true : undefined; };
+  const c = new StakeCollector(w.d);
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
+  c.lastProbe = w.t;
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: w.t + 1800, at: 4000});
+  await c.schedule();
+  for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c.stat.fast, 1);
+  assert.equal(uploadLog.length, 1);
+  assert.deepEqual(uploadLog[0], {detail: true, opts: undefined}, 'fast-lane detail nesmie blokovať na waitForReceipt');
+
+  // 52b) Súbežný verifyFixture prichádzajúci počas in-flight fast detailu ho povýši na {waitForReceipt: true} (1 GraphQL let).
+  let releaseGql;
+  const gqlGate = new Promise(r => { releaseGql = r; });
+  const raceOpts = [];
+  const wRace = world(() => null, {stake_disc_sec: 1e9});
+  wRace.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    wRace.calls.push({query: body.query, vars: body.variables, t: wRace.t});
+    return gqlGate.then(() => JSON.stringify({s: 200, t: JSON.stringify({data: {slugFixture: fixture(1, true)}})}));
+  };
+  wRace.d.upload = async (item, opts) => { wRace.sent.push(item); raceOpts.push(opts); return opts?.waitForReceipt ? true : undefined; };
+  const cRace = new StakeCollector(wRace.d);
+  cRace.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: wRace.t + 1800, at: 4000});
+  const fastSub = cRace.submit('detail:1000001', 'refresh', 10, () => cRace.execDetail({id: '1000001', slug: 'a-b-1', key: 'soccer|cat/t'}));
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  const verifyP = cRace.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: wRace.t + 30});
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  releaseGql();
+  const [fRes, vRes] = await Promise.all([fastSub.promise, verifyP]);
+  assert.ok(fRes && fRes.receiptConfirmed === true, 'in-flight fast detail povýšený cez verifyWanted');
+  assert.deepEqual([vRes.ok, vRes.status], [true, 'refreshed']);
+  assert.equal(wRace.calls.length, 1, 'deduplikácia + povýšenie = presne 1 GraphQL požiadavka');
+  assert.deepEqual(raceOpts, [{waitForReceipt: true}]);
+
+  // 52c) Ak fast detail už prešiel uploadom BEZ receiptu pred príchodom verify, verify vykoná vlastný detail s waitForReceipt.
+  let releaseAsyncUp;
+  const upGate = new Promise(r => { releaseAsyncUp = r; });
+  const lateOpts = [];
+  const wLate = world(q => (isDetail(q) ? {data: {slugFixture: fixture(1, true)}} : null), {stake_disc_sec: 1e9});
+  wLate.d.upload = async (item, opts) => {
+    wLate.sent.push(item); lateOpts.push(opts);
+    if (!opts?.waitForReceipt) { await upGate; return undefined; }
+    return true;
+  };
+  const cLate = new StakeCollector(wLate.d);
+  cLate.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/t', start: wLate.t + 1800, at: 4000});
+  const fast2 = cLate.submit('detail:1000001', 'refresh', 10, () => cLate.execDetail({id: '1000001', slug: 'a-b-1', key: 'soccer|cat/t'}));
+  for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
+  assert.equal(lateOpts.length, 1);
+  assert.equal(lateOpts[0], undefined, 'fast detail už vstúpil do async uploadu bez receiptu');
+  const verify2P = cLate.verifyFixture({fixture_id: '1000001', market_ids: ['1000001:mkt1'], selection_ids: ['1'], deadline_at: wLate.t + 30});
+  releaseAsyncUp();
+  await fast2.promise;
+  const v2 = await verify2P;
+  assert.deepEqual([v2.ok, v2.status], [true, 'refreshed']);
+  assert.equal(wLate.calls.length, 2, 'bez receiptu verify zopakuje vlastný detail s waitForReceipt');
+  assert.deepEqual(lateOpts, [undefined, {waitForReceipt: true}]);
+}
+
+// --- 53. R20: batch-efektívny preferPass (35 s na 1-stránkovom turnaji), horizontové fast prahy a bestCritical
+{
+  const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  c.bgWindow = new Array(64).fill(1);
+  // 53a) Jednostránkový viaczápasový turnaj s goal=66 s a vekom 35 s (<goal, >=30 s): preferPass zmení fast na 1 pass().
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {
+    '1000001': {bookmaker_count: 3, identity_provenance: 'verified_registry'},
+  }}}};
+  seed(c, w, ['soccer|cat/batch']);
+  c.tourFx.set('soccer|cat/batch', new Set(['1000001', '1000002', '1000003']));
+  c.fxIndex.set('1000001', {slug: 'a-1', key: 'soccer|cat/batch', start: w.t + 1800, at: w.t - 35});
+  c.fxIndex.set('1000002', {slug: 'a-2', key: 'soccer|cat/batch', start: w.t + 7200, at: w.t - 35});
+  c.fxIndex.set('1000003', {slug: 'a-3', key: 'soccer|cat/batch', start: w.t + 7200, at: w.t - 35});
+  const tb = c.tours.get('soccer|cat/batch');
+  tb.pagesDone = 1; tb.passAt = w.t - 35; tb.evalCache = null;
+  const jBatch = c.pickJob(w.t);
+  assert.deepEqual([jBatch.kind, jBatch.key], ['pass', 'soccer|cat/batch'],
+    '1-stránkový viaczápasový turnaj na 35 s použije 1 pass() namiesto 1-zápasového fast detailu');
+
+  // 53b) Horizontový prah pre high_overlap (nie active_arb): >6h nečaká 30 s, až 60 s.
+  w.t += 2;
+  c.tours.clear(); c.tourFx.clear(); c.fxIndex.clear();
+  c.fxIndex.set('1000001', {slug: 'far-1', key: 'soccer|cat/multi', start: w.t + 43200, at: w.t - 40});
+  assert.equal(c.pickJob(w.t), null, 'high_overlap >6h pri veku 40 s (<60 s) nespúšťa fast detail');
+  w.t += 25;
+  assert.deepEqual(c.pickJob(w.t), {kind: 'detail', id: '1000001', key: 'soccer|cat/multi', lane: 'fast'},
+    'high_overlap >6h po 60 s fast detail spustí');
+
+  // 53c) Kriticky meškajúci turnaj (bestCritical) má prednosť pred ne-arb high_overlap fast detailom.
+  w.t += 2;
+  seed(c, w, ['soccer|cat/critical']);
+  c.tours.get('soccer|cat/critical').passAt = w.t - 260;
+  c.tours.get('soccer|cat/critical').evalCache = null;
+  c.tourFx.set('soccer|cat/critical', new Set(['2000001']));
+  c.fxIndex.set('2000001', {slug: 'crit-1', key: 'soccer|cat/critical', start: w.t + 7200, at: w.t - 260});
+  const jCrit = c.pickJob(w.t);
+  assert.deepEqual([jCrit.kind, jCrit.key], ['pass', 'soccer|cat/critical'],
+    'kriticky meškajúci turnaj predbehne ne-arb high_overlap fast detail');
+}
+
+// --- 54. R20: 197-turnajová post-R19 high-yield (200..500 mk/strana) + 200 ms RTT simulácia +
+// event-driven schedule() bez 400 ms medzier + fail-closed 429/403/FORBIDDEN zastavenie refillu
+{
+  const N = 197;
+  const tourKeys = Array.from({length: N}, (_, i) => `soccer|cat/t${i}`);
+  let inFlight = 0, maxInFlight = 0;
+  const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  w.d.networkPaced = true;
+  w.d.evalAsync = async expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    const idx = Number((/^t(\d+)$/.exec(body.variables?.tournament || '') || [0, 0])[1]);
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(r => setImmediate(r));
+    inFlight--;
+    w.calls.push({query: body.query, vars: body.variables, t: w.t});
+    // Bohatý post-R19 turnaj: 2 zápasy × 150 trhov = 300 otvorených trhov na stránke (pageYield=300)!
+    const f1 = richFixture(idx * 2 + 1, 150, {id: 3000000 + idx * 2, slug: `m-${idx}-a`,
+      data: {__typename: 'SportFixtureDataMatch', startTime: new Date((w.t + (idx < 15 ? 1800 : idx < 45 ? 7200 : 120000)) * 1000).toISOString()}});
+    const f2 = richFixture(idx * 2 + 2, 150, {id: 3000001 + idx * 2, slug: `m-${idx}-b`,
+      data: {__typename: 'SportFixtureDataMatch', startTime: new Date((w.t + (idx < 15 ? 2400 : idx < 45 ? 10800 : 150000)) * 1000).toISOString()}});
+    return JSON.stringify({s: 200, t: JSON.stringify(fxPage([f1, f2]))});
+  };
+  const c = new StakeCollector(w.d);
+  c.configuredWorkers = 2;
+  c.adaptive.current = 7.0;
+  c.adaptive.hard = 10.0;
+  c.ewmaRtt = 0.20;
+  seed(c, w, tourKeys);
+  const t0 = w.t;
+  // Každý turnaj inicializujeme starým passAt (po lehote) s vysokým post-R19 pageYield=300.
+  for (let i = 0; i < N; i++) {
+    const t = c.tours.get(tourKeys[i]);
+    t.passAt = t0 - 140 - (i % 120);
+    t.pagesDone = 1;
+    t.pageYield = 300;
+    const f1 = String(3000000 + i * 2), f2 = String(3000001 + i * 2);
+    c.tourFx.set(tourKeys[i], new Set([f1, f2]));
+    c.fxIndex.set(f1, {slug: `m-${i}-a`, key: tourKeys[i], start: t0 + (i < 15 ? 1800 : i < 45 ? 7200 : 120000), at: t.passAt, useful: 150});
+    c.fxIndex.set(f2, {slug: `m-${i}-b`, key: tourKeys[i], start: t0 + (i < 15 ? 2400 : i < 45 ? 10800 : 150000), at: t.passAt, useful: 150});
+  }
+  const wlBefore = c.workload();
+  assert.equal(wlBefore.tours_overdue, N, 'štart: všetkých 197 turnajov po lehote');
+  assert.ok(wlBefore.required_rps <= 4.5, 'kapacitná podlaha bgFloor udrží required_rps pod 4.5 rps (bolo ' + wlBefore.required_rps + ')');
+  assert.ok(c.workers() >= 4, 'Option A škáluje z workers=2 na >=4 pri 7 rps: ' + c.workers());
+
+  // Spusti runRounds s virtuálnym časom: každá úloha sa hneď dopĺňa event-driven (bez 400 ms diery).
+  let sleeps = 0;
+  w.d.sleep = async ms => {
+    sleeps++;
+    w.t += ms / 1000;
+    await new Promise(r => setImmediate(r));
+  };
+  let callsLast = 0;
+  const origEval = w.d.evalAsync;
+  w.d.evalAsync = async expr => {
+    const res = await origEval(expr);
+    callsLast++;
+    if (callsLast % 7 === 0) w.t += 1.0;        // 7 req/s skutočná priepustnosť
+    return res;
+  };
+  await c.run(() => w.t - t0 >= 75);
+  const wlAfter = c.workload();
+  assert.ok(maxInFlight >= 4, 'súbežnosť využila RTT-škálovaných workerov: maxInFlight=' + maxInFlight);
+  assert.ok(w.calls.length >= 250, 'event-driven schedule() nespí 400 ms medzi úlohami: ' + w.calls.length + ' volaní / ' + sleeps + ' sleeps');
+  assert.ok(wlAfter.tours_overdue <= 5, 'fronta po lehote sa odvodnila (z 197 na ' + wlAfter.tours_overdue + ')');
+  assert.equal(wlAfter.fx_overdue, 0, 'žiadne vypršané zápasy (>300 s TTL): ' + wlAfter.fx_overdue);
+
+  // Fail-closed: 429 okamžite zastaví event-driven refill (0 ďalších požiadaviek po bloku).
+  const wStop = world(() => null, {stake_disc_sec: 1e9});
+  let hit429 = 0;
+  wStop.d.evalAsync = async () => { hit429++; return JSON.stringify({s: 429, retry: '600'}); };
+  const cStop = new StakeCollector(wStop.d);
+  seed(cStop, wStop, ['soccer|cat/a', 'soccer|cat/b', 'soccer|cat/c']);
+  cStop._running = true;
+  await cStop.schedule();
+  for (let i = 0; i < 15; i++) await new Promise(r => setImmediate(r));
+  const afterBlock = hit429;
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(cStop.blocked(), true);
+  assert.equal(hit429, afterBlock, 'po 429 event-driven refill nespustí žiadnu ďalšiu požiadavku');
+  cStop.stop();
+}
+
+// --- 55. AG-REVIEW P1-2: Multi-worker networkPaced=true permit-aborted {s:0} / catch počas 429/backoff
+// nesmie otráviť AdaptiveRate (transient/streak), pageFail (teardown karty), stat.requests ani fastFailAt
+{
+  const pending = [];
+  const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  w.d.networkPaced = true;
+  w.d.generation = 0;
+  w.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    w.calls.push({query: body.query, vars: body.variables, t: w.t});
+    return new Promise((resolve, reject) => pending.push({body, resolve, reject}));
+  };
+  const c = new StakeCollector(w.d);
+  c.configuredWorkers = 2;
+  c.adaptive.current = 10.0;
+  c.adaptive.hard = 10.0;
+  c.ewmaRtt = 0.5;
+  assert.equal(c.workers(), 8, '8 paralelných workerov pre test permit-abort kaskády');
+  const tourKeys = Array.from({length: 7}, (_, i) => `soccer|cat/p${i}`);
+  seed(c, w, tourKeys);
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/fast', start: w.t + 1800, at: w.t - 100});
+  w.plan = {at: w.t, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
+  c.bgWindow = new Array(64).fill(1);
+  // Naplánuj 1 fast detail + 7 prechodov naraz na všetkých 8 workerov.
+  await c.schedule();
+  for (let i = 0; i < 15 && pending.length < 8; i++) await new Promise(r => setImmediate(r));
+  assert.equal(pending.length, 8, 'všetkých 8 workerov je súbežne vo vzduchu (1 fast + 7 pass)');
+
+  // Worker 0 (pass) dostane 429 -> zastaví zdroj aj permit; súrodenci 1..6 dostanú permit-aborted {s:0}, worker 7 throw.
+  const firstPass = pending.find(p => isPass(p.body.query));
+  const siblings = pending.filter(p => p !== firstPass);
+  firstPass.resolve(JSON.stringify({s: 429, retry: '600'}));
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c.blocked(), true);
+  for (let i = 0; i < siblings.length - 1; i++) {
+    siblings[i].resolve(JSON.stringify({s: 0, e: 'TypeError: Failed to fetch'}));
+  }
+  siblings.at(-1).reject(new Error('CDP permit aborted'));
+  for (let i = 0; i < 15; i++) await new Promise(r => setImmediate(r));
+
+  assert.equal(c.pageFail, 0, 'permit-aborted {s:0}/catch nesmie zvýšiť pageFail (žiadny falošný teardown karty)');
+  assert.equal(c.adaptive.transient, 0, 'permit-aborted {s:0}/catch nesmie otráviť AdaptiveRate.transient');
+  assert.equal(c.adaptive.streak, 0, 'permit-aborted {s:0}/catch nesmie otráviť AdaptiveRate.streak');
+  assert.equal(c.stat.requests, 1, 'počíta sa iba 1 skutočne odoslaná 429 požiadavka, nie 7 permit-abortov');
+  assert.equal(c.stat.lastStatus, 429, 'permit-abort {s:0} nesmie prepísať viditeľný status 429');
+  assert.equal(c.fxIndex.get('1000001').fastFailAt, undefined, 'permit-abort nesmie uložiť 60 s fastFailAt');
+  assert.ok(tourKeys.every(k => (c.tours.get(k).passFail || 0) === 0), 'permit-abort nesmie pridať passFail');
+  // R17b generation=0 verify poller ostáva fail-closed pri blokovanom zdroji.
+  let verifyPolls = 0;
+  const poller = c.attachVerifyPoller(async () => { verifyPolls++; return {ok: true, text: async () => '{}'}; });
+  assert.equal((await poller.pollOnce()).polled, false);
+  assert.equal(verifyPolls, 0);
+
+  // Rovnaká ochrana pri 503 + Retry-After (adaptive.paused() === true): súrodenci {s:0} nesmú zvýšiť pageFail ani transient.
+  const pend503 = [];
+  const w503 = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  w503.d.networkPaced = true;
+  w503.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    return new Promise(resolve => pend503.push({body, resolve}));
+  };
+  const c503 = new StakeCollector(w503.d);
+  c503.configuredWorkers = 2; c503.adaptive.current = 10.0; c503.adaptive.hard = 10.0; c503.ewmaRtt = 0.5;
+  seed(c503, w503, Array.from({length: 4}, (_, i) => `soccer|cat/q${i}`));
+  await c503.schedule();
+  for (let i = 0; i < 12 && pend503.length < 4; i++) await new Promise(r => setImmediate(r));
+  assert.equal(pend503.length, 4);
+  pend503[0].resolve(JSON.stringify({s: 503, retry: '60'}));
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c503.adaptive.paused(), true, '503 Retry-After prepne AdaptiveRate do pauzy');
+  for (const p of pend503.slice(1)) p.resolve(JSON.stringify({s: 0, e: 'permit denied'}));
+  for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c503.pageFail, 0, 'počas 503 backoffu permit-abort {s:0} nezvyšuje pageFail');
+  assert.equal(c503.adaptive.transient, 0, 'po 503 brake (reset okna) permit-aborty nepridajú transient');
+  assert.equal(c503.stat.requests, 1);
+  assert.equal(c503.stat.lastStatus, 503);
+
+  // Skutočná sieťová chyba {s:0} MIMO pauzy/zákazu sa naďalej normálne započíta (žiadne oslabenie).
+  const wReal = world(() => null, {stake_disc_sec: 1e9});
+  wReal.d.networkPaced = true;
+  wReal.d.evalAsync = async () => JSON.stringify({s: 0, e: 'network down'});
+  const cReal = new StakeCollector(wReal.d);
+  assert.equal(await cReal.gql(Q_DETAIL, {f: 'x'}, 'refresh'), null);
+  assert.equal(cReal.pageFail, 1, 'skutočné {s:0} mimo pauzy zvyšuje pageFail');
+  assert.equal(cReal.adaptive.transient, 1, 'skutočné {s:0} mimo pauzy hlási transient do AdaptiveRate');
+  assert.equal(cReal.stat.requests, 1);
+}
+
 console.log('stake: všetky testy prešli ✅');

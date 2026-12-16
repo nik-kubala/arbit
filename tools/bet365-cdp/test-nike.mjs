@@ -104,7 +104,8 @@ const page = (n, more, order) => ({hasMoreBets: more, maxBoxOrder: order, extra:
 {
   const w = world(() => null, {cfg: {freshness_mode: 'unified_300s'}});
   const c = new NikeCollector(w.d);
-  const row = (id, age, keys) => [id, 0, 1, w.t + 90000, 0, w.t - age, 0, 0, keys];
+  // 12 h horizont (`h6_24 = 120 s`): testuje váhu počtu kľúčov, dobehnutie starnutím pred TTL aj fair lane.
+  const row = (id, age, keys) => [id, 0, 1, w.t + 43200, 0, w.t - age, 0, 0, keys];
   w.plan.detail = {nike: [row('thin', 140, 1), row('rich', 130, 45), row('fresh', 20, 60)]};
   c.turn = 2;
   assert.equal(c.nextPriority(c.rows(), w.t)[0].id, 'rich', 'počet použiteľných kľúčov rozhoduje aj pred expiráciou');
@@ -408,10 +409,19 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     p.pages++; if (m[6] === 'done') p.ends++;
     byPass.set(m[1], p);
   }
+  const openPassId = col.pass?.id;
+  let completedPasses = 0;
   for (const [pid, p] of byPass) {
+    if (pid === openPassId) {
+      assert.ok(p.pages > 0 && p.pages < p.chains, `prerušený prechod ${pid} sa zastavil pri stopped()`);
+      assert.equal(p.ends, p.pages, `každá dokončená 1-stranová vetva prerušeného prechodu má end=done`);
+      continue;
+    }
+    completedPasses++;
     assert.equal(p.pages, p.chains, `prechod ${pid}: ${p.pages} z ${p.chains} strán`);
     assert.equal(p.ends, p.chains, `prechod ${pid}: každý reťazec má end=done`);
   }
+  assert.ok(completedPasses >= 35, 'prechody pred stopom dobehli celé: ' + completedPasses);
   assert.equal(col.stat.cut, 0);
   const menus = new Set(lists.map(x => decodeURIComponent(/[?&]menu=([^&]*)/.exec(x.url)[1])));
   assert.equal(menus.size, 31, 'rotácia prejde celý katalóg');
@@ -1150,4 +1160,253 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     'čiastočne zlyhaná dávka s ostávajúcou splatnou prácou nesmie spať 1 s');
 }
 
-console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2)');
+// -----------------------------------------------------------------------------------------------
+// R20 Overdue Queue Drain: cadence pressure(), gt_24h=180s, TTL-aligned workload().overdue,
+// stale-keys veto expiry (90 s), async lists() bez bariéry detailov, central ramp window override.
+{
+  // 1) pressure() reaguje na cadence dlh aj keď refresh_due == 0; čerstvý plán drží pressure == false;
+  //    centrálny režim ignoruje legacy nike_rate_window_sec=900 z prematch.json.
+  const w = world(() => page(1, false, 0), {cfg: {
+    freshness_mode: 'unified_300s', nike_rate_window_sec: 900,
+    bookmakers_central: {effective_ceiling_rps: 20.0, initial_rps: 8.0, technical_max_rps: 20.0, workers: 8, freshness_mode: 'unified_300s'},
+  }});
+  const at = w.t;
+  w.plan.refresh_due = {nike: 0}; w.plan.overdue = {nike: 0}; w.plan.pending = {nike: 0};
+  w.plan.detail = {nike: [['due_1_6h', at - 35, 1, at + 7200, 0, at - 95, 0, 0, 8]]};
+  const c = new NikeCollector(w.d);
+  assert.equal(c.adaptive.windowSec, 180, 'centrálny režim ignoruje legacy nike_rate_window_sec=900');
+  // Explicitný adaptive_window_sec z bookmaker-config.mjs má prednosť pred predvolenými 180 s.
+  const wWin = world(() => page(1, false, 0), {cfg: {
+    nike_rate_window_sec: 900,
+    bookmakers_central: {effective_ceiling_rps: 20.0, initial_rps: 8.0, technical_max_rps: 20.0, adaptive_window_sec: 300},
+  }});
+  assert.equal(new NikeCollector(wWin.d).adaptive.windowSec, 300, 'central.adaptive_window_sec=300 prepíše predvolených 180 s');
+  assert.equal(c.pressure(), true, 'cadence dlh (age 95 s > goal 60 s) zapne pressure aj pri refresh_due=0');
+  c.nextPriority(c.rows(), at, new Set());
+  assert.equal(c.stat.missedDeadlines, 1);
+  assert.equal(c.pressure(), true);
+
+  // Vyprázdnený plán po kole s missedDeadlines > 0 nesmie držať pressure zaseknuté na true.
+  w.plan.detail = {nike: []};
+  await c.details();
+  assert.equal(c.stat.missedDeadlines, 0, 'prázdny plán vynuluje zastarané missedDeadlines');
+  assert.equal(c.pressure(), false, 'prázdny plán uvoľní pressure na false');
+  c.stat.missedDeadlines = 7;
+  assert.equal(c.pressure(), false, 'aj bez volania details() prázdny plán vynuluje missedDeadlines');
+  assert.equal(c.stat.missedDeadlines, 0);
+
+  // Čerstvý riadok vrátane spareDue kandidáta nesmie držať pressure=true (zbytočný ramp).
+  w.plan.overlap = {nike: {stale: false, fixtures: {fresh_arb: {active_arb: true, compatible_market_families: 2}}}};
+  w.plan.detail = {nike: [['fresh_arb', at + 20, 1, at + 1800, 0, at - 10, 0, 0, 8]]};
+  c.nextPriority(c.rows(), at, new Set());
+  assert.equal(c.stat.missedDeadlines, 0);
+  assert.equal(c.pressure(), false, 'čerstvý plán (ani spareDue) nesmie vytvárať falošný tlak');
+
+  // Pending first-detail pri refresh_due=0 zapne pressure.
+  w.plan.pending = {nike: 5};
+  assert.equal(c.pressure(), true, 'čakajúce prvé detaily pri refresh_due=0 zapnú pressure');
+
+  // 429 fail-closed zostáva prísny aj s novým oknom.
+  const w429 = world(() => 429, {cfg: {
+    freshness_mode: 'unified_300s',
+    bookmakers_central: {effective_ceiling_rps: 20.0, initial_rps: 10.0, technical_max_rps: 20.0, workers: 8, freshness_mode: 'unified_300s'},
+  }});
+  const c429 = new NikeCollector(w429.d);
+  assert.equal(await c429.get(detailPath('x1')), null);
+  assert.equal(c429.blocked(), true, '429 okamžite fail-closed zastaví zber');
+  assert.ok(c429.rate < 10.0, '429 zníži tempo');
+}
+
+{
+  // 2) gt_24h=180 s parita s freshness.py + near-expiry urgency (4× od 80 % TTL) + 1 500-fixture drain sim.
+  const w = world(() => page(1, false, 0), {cfg: {freshness_mode: 'unified_300s', nike_rps: 18, nike_workers: 8}});
+  const at = w.t;
+  const c = new NikeCollector(w.d);
+  const snap = {stale: false, fixtures: {}, boostSet: new Set()};
+  const mkRow = (id, startOff, age, eligible) => ({id, target: 0, prior: true, start: at + startOff, keys: 0,
+    capture: at - age, incompleteCount: 0, singleOk: false, eligibleKeys: eligible});
+  assert.equal(c.goalSec(mkRow('a', 1800, 40, 5), at, snap), 30);
+  assert.equal(c.goalSec(mkRow('b', 7200, 70, 5), at, snap), 60);
+  assert.equal(c.goalSec(mkRow('c', 43200, 130, 5), at, snap), 120);
+  assert.equal(c.goalSec(mkRow('d', 120000, 190, 5), at, snap), 180, 'gt_24h má cieľ 180 s (parita s freshness.py)');
+  assert.equal(c.goalSec(mkRow('e', 1800, 250, 0), at, snap), 240);
+
+  // Near-expiry (age 250 s >= 80 % z 300 s TTL) dostane 4× urgency boost pred bohatým 130 s riadkom.
+  w.plan.detail = {nike: [
+    ['near_exp', at - 70, 1, at + 120000, 0, at - 250, 0, 0, 1],
+    ['rich_mid', at - 10, 1, at + 43200, 0, at - 130, 0, 0, 50],
+  ]};
+  c.turn = 2;
+  assert.equal(c.nextPriority(c.rows(), at, new Set())[0].id, 'near_exp',
+    'zápas na >=80 % TTL sa zachráni pred expiráciou');
+
+  // 1 500 zmiešaných zápasov pri 18 rps: po 240 s simulácie medián veku <65 s, <1h čerstvé a overdue == 0.
+  const sim = world((path, ww) => {
+    const id = /sportEventId=([^&]+)/.exec(path)?.[1];
+    if (id && captures.has(id)) captures.set(id, ww.t);
+    return page(1, false, 0);
+  }, {cfg: {freshness_mode: 'unified_300s', nike_rps: 18, nike_workers: 8, nike_list_interval_sec: 1e9,
+    bookmakers_central: {effective_ceiling_rps: 18.0, initial_rps: 18.0, technical_max_rps: 20.0, workers: 8, freshness_mode: 'unified_300s'}}});
+  const t0 = sim.t;
+  const specs = [
+    ...Array.from({length: 50}, (_, i) => [`lt1_${i}`, 1800 + i * 20, 6]),
+    ...Array.from({length: 200}, (_, i) => [`h16_${i}`, 7200 + i * 50, 6]),
+    ...Array.from({length: 350}, (_, i) => [`h624_${i}`, 43200 + i * 80, 6]),
+    ...Array.from({length: 550}, (_, i) => [`gt24_${i}`, 120000 + i * 80, 6]),
+    ...Array.from({length: 350}, (_, i) => [`bg_${i}`, 120000 + i * 80, 0]),
+  ];
+  const captures = new Map(specs.map(([id], idx) => [id, t0 - 150 - (idx % 140)]));
+  const rebuildPlan = () => {
+    sim.plan.at = sim.t;
+    sim.plan.refresh_due = {nike: 0};
+    sim.plan.overdue = {nike: 0};
+    sim.plan.pending = {nike: 0};
+    sim.plan.detail = {nike: specs.map(([id, off, elig]) => {
+      const cap = captures.get(id);
+      const expiring = sim.t - cap >= 285 ? elig : 0;
+      return [id, cap + 60, 1, t0 + off, expiring, cap, 0, 0, elig];
+    })};
+  };
+  rebuildPlan();
+  const col = new NikeCollector(sim.d);
+  col.listAt = sim.t;
+  let step = 0;
+  while (sim.t - t0 < 240 && step++ < 200) {
+    rebuildPlan();
+    await col.details();
+    if (!col.hasDueWork()) sim.t += 1;
+  }
+  rebuildPlan();
+  const wl = col.workload();
+  assert.ok(Object.keys(wl).length <= 16 && Object.values(wl).every(v => typeof v === 'number'));
+  assert.equal(wl.overdue, 0, 'po odvodnení 1 500 zápasov pri 18 rps musí byť overdue == 0: ' + JSON.stringify(wl));
+  const ages = specs.map(([id]) => sim.t - captures.get(id)).sort((a, b) => a - b);
+  const eligAges = specs.filter(([, , elig]) => elig > 0).map(([id]) => sim.t - captures.get(id)).sort((a, b) => a - b);
+  const lt1Ages = specs.filter(([id]) => id.startsWith('lt1_')).map(([id]) => sim.t - captures.get(id)).sort((a, b) => a - b);
+  const p50 = ages[Math.floor(ages.length * 0.5)];
+  const eligP50 = eligAges[Math.floor(eligAges.length * 0.5)];
+  const lt1P95 = lt1Ages[Math.floor(lt1Ages.length * 0.95)];
+  assert.ok(eligP50 <= 62, `medián veku použiteľných zápasov musí klesnúť pod 62 s (bol ${eligP50.toFixed(1)} s)`);
+  assert.ok(p50 <= 75, `celkový medián veku 1 500 zápasov musí ostať <=75 s (bol ${p50.toFixed(1)} s)`);
+  assert.ok(lt1P95 <= 45, `<1h p95 musí ostať čerstvé <=45 s (bolo ${lt1P95.toFixed(1)} s)`);
+}
+
+{
+  // 3) unified_300s workload().overdue úprimnosť + plan-cache lag + 90 s veto expirácia zahodeného uploadu.
+  const w = world(() => page(1, false, 0), {cfg: {freshness_mode: 'unified_300s', nike_rps: 10, nike_workers: 4}});
+  const at = w.t;
+  w.plan.detail = {nike: [
+    ['bg_ok', at - 80, 1, at + 120000, 0, at - 200, 0, 0, 0],          // unmatched_bg 200 s (<300 TTL): NIE overdue
+    ['far_ok', at - 20, 1, at + 120000, 0, at - 200, 0, 0, 6],         // >24h 200 s (<300 TTL): due, NIE overdue
+    ['single_ok', at + 300, 1, at + 3600, 0, at - 250, 0, 1, 1],       // 1-trhový potvrdený zoznamom: preskočený
+    ['near_late', at - 65, 1, at + 1800, 0, at - 95, 0, 0, 6],         // <1h 95 s (>=90 s): OVERDUE
+    ['mid_late', at - 65, 1, at + 7200, 0, at - 125, 0, 0, 6],         // 1-6h 125 s (>=120 s): OVERDUE
+    ['ttl_exp', at - 200, 1, at + 120000, 6, at - 310, 0, 0, 6],       // >=300 s TTL: OVERDUE
+    ['lag_ok', at - 200, 1, at + 120000, 6, at - 310, 0, 0, 6],        // čerstvo obnovené pred 15 s (plan lag): NIE overdue
+    ['dropped_up', at - 200, 1, at + 120000, 6, at - 310, 0, 0, 6],    // obnovené pred 95 s, brána ho nevidí (zahodený upload): OVERDUE + záchrana!
+  ]};
+  const c = new NikeCollector(w.d);
+  c.lastDetail.set('lag_ok', at - 15);
+  c.attempt.set('lag_ok', at - 15);
+  c.lastDetail.set('dropped_up', at - 95);
+  c.attempt.set('dropped_up', at - 95);
+  const wl = c.workload();
+  assert.equal(wl.overdue, 4, 'overdue = near_late + mid_late + ttl_exp + dropped_up (nie bg_ok/far_ok/single_ok/lag_ok): ' + JSON.stringify(wl));
+  assert.equal(c.keysTrusted(c.rows().find(r => r.id === 'lag_ok'), at), false, '15 s lag ostáva vetovaný');
+  assert.equal(c.keysTrusted(c.rows().find(r => r.id === 'dropped_up'), at), true, 'po 90 s bez potvrdenia bránou veto vyprší');
+  // Čerstvý detail vnútri minGap (15 s) nesmie umelo nafukovať staleKeysVetoes.
+  c.stat.staleKeysVetoes = 0;
+  w.plan.detail = {nike: [['lag_ok', at - 200, 1, at + 120000, 6, at - 310, 0, 0, 6]]};
+  c.nextPriority(c.rows(), at, new Set());
+  assert.equal(c.stat.staleKeysVetoes, 0, 'čerstvý detail vnútri minGap nezvyšuje staleKeysVetoes');
+}
+
+{
+  // 4) Pomalý lists() v runRounds() neblokuje detailové workery na bariére kola a pri stop() čisto dobehne.
+  let releaseListPage;
+  let listEntered = false;
+  const listGate = new Promise(r => { releaseListPage = r; });
+  const w = world(async (path, ww) => {
+    if (/init-data\/portal/.test(path)) return catOf([['/futbal', 1]]);
+    if (/search\/portal/.test(path)) {
+      listEntered = true;
+      await listGate;
+      return page(0, false, 0);
+    }
+    ww.t += 0.02;
+    return page(1, false, 0);
+  }, {cfg: {freshness_mode: 'unified_300s', nike_rps: 20, nike_workers: 4, nike_list_mode: 'optimized', nike_list_interval_sec: 60}});
+  w.plan.detail = {nike: Array.from({length: 10}, (_, i) => [`det${i}`, w.t - 100, 1, w.t + 1800, 5, w.t - 200, 0, 0, 5])};
+  const c = new NikeCollector({...w.d, networkPaced: true});
+  let stopNow = false;
+  const runP = c.run(() => stopNow);
+  // Počkaj kým detaily dokončia aspoň 10 volaní, kým lists() stále čaká na listGate!
+  for (let i = 0; i < 40 && c.stat.details < 10; i++) await new Promise(r => setImmediate(r));
+  assert.equal(listEntered, true, 'lists() beží na pozadí');
+  assert.equal(c.stat.details, 10, 'detailové workery dokončili celú dávku bez čakania na pomalé lists()');
+  stopNow = true;
+  releaseListPage();
+  assert.equal(await runP, 'stopped');
+  assert.equal(c.listsPromise, null, 'po skončení run() nezostáva visiaci listsPromise');
+  assert.ok(c.stat.lists >= 1, 'lists() čisto dobehlo pri ukončení');
+}
+
+{
+  // 5) AG-REVIEW P1-3: multi-menu asyncLists sa okamžite zastaví pri stopped() (displaced generation /
+  //    ledger.incomplete / tab failure) aj bez disposed=true a bez blocked() – najviac 1 rozbehnutá strana
+  //    dobehne, 0 nových strán po stopNow=true, stat.cut ostáva 0 (žiadny falošný date fallback).
+  const manyMenus = catOf(Array.from({length: 12}, (_, i) => ['/sport' + i, i + 1]));
+  let releaseFirstPage;
+  let listCalls = 0;
+  const firstPageGate = new Promise(r => { releaseFirstPage = r; });
+  const w = world(async (path, ww) => {
+    if (/init-data\/portal/.test(path)) return manyMenus;
+    if (/search\/portal/.test(path)) {
+      listCalls++;
+      if (listCalls === 1) await firstPageGate;
+      return page(0, false, 0);
+    }
+    ww.t += 0.02;
+    return page(1, false, 0);
+  }, {cfg: {freshness_mode: 'unified_300s', nike_rps: 20, nike_workers: 4, nike_list_mode: 'optimized', nike_list_interval_sec: 60}});
+  w.plan.detail = {nike: Array.from({length: 6}, (_, i) => [`d${i}`, w.t - 100, 1, w.t + 1800, 5, w.t - 200, 0, 0, 5])};
+  const c = new NikeCollector({...w.d, networkPaced: true});
+  let stopNow = false;
+  const runP = c.run(() => stopNow);
+  for (let i = 0; i < 40 && listCalls < 1; i++) await new Promise(r => setImmediate(r));
+  assert.equal(listCalls, 1, 'prvá strana z 12-menu prechodu je práve rozbehnutá');
+  assert.equal(c.blocked(), false);
+  assert.ok(!c.disposed);
+  // Simuluj stratu generácie / ledger.incomplete: iba stopped() prejde na true (disposed=false, blocked=false).
+  stopNow = true;
+  releaseFirstPage();
+  assert.equal(await runP, 'stopped');
+  assert.equal(listCalls, 1, 'po stopNow=true nesmie odštartovať žiadna nová strana zoznamu (<=1 rozbehnutá dobehla)');
+  assert.equal(c.stat.cut, 0, 'čisté zastavenie pri stopped() nesmie inkrementovať stat.cut');
+  assert.equal(c.dateFallbackUntil.size, 0, 'čisté zastavenie nesmie spustiť falošný date fallback');
+  assert.equal(c.listsPromise, null);
+  assert.equal(c._stopping, false);
+  assert.equal(c._stopped, null);
+
+  // stopped() počas rozbehnutého catalogue(): 0 strán zoznamu po dokončení katalógu.
+  let releaseCat;
+  const catGate = new Promise(r => { releaseCat = r; });
+  let catEntered = false, listAfterCat = 0;
+  const wCat = world(async (path) => {
+    if (/init-data\/portal/.test(path)) { catEntered = true; await catGate; return manyMenus; }
+    if (/search\/portal/.test(path)) { listAfterCat++; return page(0, false, 0); }
+    return page(1, false, 0);
+  }, {cfg: {freshness_mode: 'unified_300s', nike_rps: 20, nike_workers: 4, nike_list_mode: 'optimized'}});
+  const cCat = new NikeCollector({...wCat.d, networkPaced: true});
+  let stopCat = false;
+  const runCat = cCat.run(() => stopCat);
+  for (let i = 0; i < 40 && !catEntered; i++) await new Promise(r => setImmediate(r));
+  assert.equal(catEntered, true);
+  stopCat = true;
+  releaseCat();
+  assert.equal(await runCat, 'stopped');
+  assert.equal(listAfterCat, 0, 'po stopped() počas catalogue() nesmie odštartovať žiadna strana zoznamu');
+  assert.equal(cCat.listsPromise, null);
+}
+
+console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2 + R20)');

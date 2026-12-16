@@ -69,8 +69,13 @@ MAX_JSON = 96 * 1024 * 1024     # rozbalené telo (gzip bomba); 30× najväčši
 MAX_NODES = 2_000_000           # JSON uzly (čiarky+zátvorky): najhustejšie dáta ~96 B/uzol → ~190 MB na parsovanie
 MAX_ITEMS = 200
 READ_TIMEOUT_SEC = 30.0         # pomalý/nedokončený upload nedrží vlákno donekonečna
-MAX_UPLOADS = 4                 # súbežne spracúvané POST (zvyšok 503, automat zopakuje)
-MAX_PARSE = 2                   # 2 × ~310 MB (MAX_NODES, merané 99–155 B/uzol) + 4 × 32 MiB tiel ≈ 750 MB < 1G
+MAX_UPLOADS = 8                 # globálny strop súbežných POST (2× pre každú aktívnu stávkovku + rezerva)
+MAX_UPLOADS_PER_SITE = 2        # per-bookmaker strop súbežných POST: jeden zdroj nevyčerpá sloty ostatných
+MAX_PARSE = 2                   # strop súbežných ŤAŽKÝCH parsovaní (pamäťová poistka: 2 × ~310 MB < 1 GiB)
+MAX_NORMAL_PARSE_PER_SITE = 1   # garantovaný parse slot na stávkovku pre bežné/malé dávky (0 hladovania)
+HEAVY_BODY_BYTES = 512 * 1024   # zabalené telo > 512 KiB = ťažká dávka pod MAX_PARSE
+HEAVY_DECOMPRESSED_BYTES = 4 * 1024 * 1024  # rozbalené telo > 4 MiB = ťažká dávka pod MAX_PARSE (gzip bomba)
+MARKER_BYPASS_BYTES = 4096      # malé kontrolné hlásenia (<= 4 KiB, napr. __surebet_blocked) majú vlastnú rezervu
 FUTURE_SEC = 5.0
 MAX_STATE_BYTES = 16384
 NATIVE = {"ifortuna.sk": "fortuna", "etipos.sk": "tipos"}           # vlastní natívni producenti
@@ -552,6 +557,14 @@ class _Site:
     fresh_min_exp: float = math.inf                    # min(fresh_exp.values()) – rýchly test expirácie
     traffic: dict = field(default_factory=dict)     # automat -> (captured_at, surebet-traffic/1)
     error: str | None = None
+    # Per-site zámok a cache plánu (R20 Objective 1): ťažký accept/collect/plan jednej stávkovky
+    # nikdy neblokuje ostatné. Striktné poradie zámkov: site.lock -> source._lock (a site.lock -> _lock -> _control_lock).
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    plan_gen: int = 0
+    plan_at: float = -math.inf
+    plan_built_at: float = -math.inf
+    plan_frag: dict[str, Any] | None = None
+    plan_overlap_key: tuple[str | None, int | None] | None = None
 
 
 @dataclass
@@ -654,13 +667,15 @@ class Gateway:
         self.store = OddsStore(clock)
         self.states = SiteStates(Path(state_dir) / "sites.json", clock)
         self._lock = threading.RLock()
-        # Pred plánom smie na spoločný zámok čakať len jedna drahá operácia, nie celý rad uploadov.
+        # Krátka priechodná brána pre pump (kompatibilita s testami, nikdy sa nedrží cez site.source.*).
         self._data_gate = threading.Lock()
         self._automats_lock = threading.Lock()  # touch pri verify nesmie čakať na accept/collect
         self._plan_lock = threading.Lock()      # iba prijatie do spoločného výpočtu; nikdy počas čakania
         self._planning: Future[dict] | None = None
         self._control_lock = threading.RLock()  # verify načítava sites.json aj bez zámku brány
+        self._boosts_lock = threading.Lock()    # listový zámok pre _boosts (nikdy neblokuje inú stávkovku)
         self.sites: dict[str, _Site] = {}
+        self._bookmaker_to_site: dict[str, str] = {}
         self.aux: dict[str, _Aux] = {}              # chance: kontakt a stav pomocného kanála
         self.automats: dict[str, _Automat] = {}
         self.telemetry: dict[str, dict] = {}
@@ -695,13 +710,18 @@ class Gateway:
             src = self._new_source(mod)
             locks.hold(src.info.bookmaker, "prematch", lock_dir)
             self.sites[name] = _Site(name, mod, src)
+            self._bookmaker_to_site[name] = name
+            self._bookmaker_to_site[src.info.bookmaker] = name
             if getattr(mod, "PERSIST_STRUCTURE", False):
                 self.sites[name].gen_seen = self.states.generation(name)
         for host, (aux, parent) in AUX.items():
             if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
-        # Len pump môže dobehnúť po odpovedi: najviac jeden beží a jeden čaká na neskoršie ACK za stránku.
-        self._refresh_workers = ThreadPoolExecutor(1, thread_name_prefix="cdp-refresh")
+        # Per-site nezávislé C4 refresh pumpy (každá stávkovka má vlastné vlákno + per-site koalescenciu).
+        self._refresh_workers = ThreadPoolExecutor(
+            max_workers=max(4, len(self.sites) or 1),
+            thread_name_prefix="cdp-refresh",
+        )
         self._pump_lock = threading.Lock()
         self._refresh_pumps: dict[str, Future[None]] = {}
 
@@ -713,31 +733,51 @@ class Gateway:
 
     # ------------------------------------------------------------------ stav stránok
 
-    def _sync_states(self) -> None:
-        """Načíta sites.json a reaguje na prechody. Volá sa vždy pod `self._lock`.
+    def _sync_site_locked(self, site: _Site, *, reload_states: bool = True) -> None:
+        """Synchronizuje jednu stránku voči sites.json; volajúci drží `site.lock` (a NIKDY nie `self._lock`)."""
+        with self._control_lock:
+            if reload_states:
+                self.states.reload()
+            enabled = self.states.state_value(site.name) == ENABLED
+            gen = self.states.generation(site.name)
+            if site.enabled_seen is not None and enabled != site.enabled_seen:
+                site.disabled_contacts, site.disabled_contact_at = 0, None
+            base = site.gen_seen if site.gen_seen >= 0 else gen
+            if gen != base:
+                site.lifecycle = None  # potvrdenie STOP sa neprenáša do novej epizódy
+                if enabled:
+                    self._invalidate_site_locked(site)
+            site.enabled_seen, site.gen_seen = enabled, gen
+
+    def _sync_site(self, site: _Site, *, reload_states: bool = True) -> None:
+        """Rýchla cesta bez `site.lock`, ak sa stav ani generácia stránky nezmenili (99.99 % volaní).
+        Pri skutočnej zmene získa `site.lock` (striktný poriadok: site.lock -> _control_lock)."""
+        with self._control_lock:
+            if reload_states:
+                self.states.reload()
+            enabled = self.states.state_value(site.name) == ENABLED
+            gen = self.states.generation(site.name)
+            if site.enabled_seen == enabled and site.gen_seen == gen:
+                return
+        with site.lock:
+            self._sync_site_locked(site, reload_states=False)
+
+    def _sync_states(self, site_names: Iterable[str] | None = None) -> None:
+        """Načíta sites.json a reaguje na prechody bez držania globálneho zámku cez cudzie stránky.
 
         Prechod stránky DO enabled znamená novú inkarnáciu kolekcie: celý pohľad zdroja v store sa zahodí
         (`drop_source` – čitateľské kurzory dostanú novú snímku) a `CaptureSource` sa vytvorí znova (čerstvý
-        epoch/seq, žiadna obnova cache). Bez toho by pre-revoke dáta prijaté pred vypnutím mohli po re-enable
-        „oživiť“ export bez jediného nového potvrdenia zo zdroja."""
+        epoch/seq, žiadna obnova cache). Volá sa vždy MIMO `self._lock` (poriadok: site.lock -> _control_lock)."""
         with self._control_lock:
             self.states.reload()
-            for name, site in self.sites.items():
-                enabled = self.states.state_value(name) == ENABLED
-                gen = self.states.generation(name)
-                if site.enabled_seen is not None and enabled != site.enabled_seen:
-                    site.disabled_contacts, site.disabled_contact_at = 0, None
-                # Nová inkarnácia nastáva pri prechode do enabled, ale aj vtedy, keď generácia vzrástla,
-                # hoci sme nepovolený medzistav nestihli zaznamenať (disable+enable medzi dvoma syncmi).
-                # Pri prvom syncu je východiskom samotný súbor: reinštalácia len pri reálnom náraste.
-                base = site.gen_seen if site.gen_seen >= 0 else gen
-                if gen != base:
-                    site.lifecycle = None  # potvrdenie STOP sa neprenáša do novej epizódy
-                    if enabled:
-                        self._invalidate_site(site)
-                site.enabled_seen, site.gen_seen = enabled, gen
+        names = tuple(self.sites) if site_names is None else tuple(site_names)
+        for name in names:
+            site = self.sites.get(name)
+            if site is not None:
+                self._sync_site(site, reload_states=False)
 
-    def _invalidate_site(self, site: _Site) -> None:
+    def _invalidate_site_locked(self, site: _Site) -> None:
+        """Volá sa pod `site.lock` a `self._control_lock`."""
         site.fresh_exp, site.fresh_smax, site.fresh_min_exp = {}, 0.0, math.inf      # čerstvosť novej epizódy sa dokazuje znova
         site.fresh_fixtures.clear()
         self.store.drop_source(site.source.info.bookmaker, site.module.SOURCE)
@@ -746,9 +786,11 @@ class Gateway:
         except Exception as e:      # konštruktor je triviálny; aj tak fail closed log, nie tiché staré dáta
             log.exception("%s: reinštalácia zdroja po re-enable zlyhala", site.name)
             site.error = f"{type(e).__name__}: {e}"
-        self._boosts.pop(site.name, None)
-        self._plan_gen += 1
-        self._plan_at = -math.inf
+        with self._boosts_lock:
+            self._boosts.pop(site.name, None)
+        site.plan_frag = None
+        site.plan_at = -math.inf
+        site.plan_gen += 1
         log.info("%s: prechod do enabled – nová inkarnácia kolekcie (generácia %d), export zahodený",
                  site.name, self.states.generation(site.name))
 
@@ -757,17 +799,19 @@ class Gateway:
         brány (nikdy nie claim token); `ok` len pre vlastníka grantu – čerstvo udeleného
         (advanced) aj replikovaného (replayed, advanced=False). Posun generácie invaliduje
         export hneď (nie až pri ďalšom ingest/pumpe): pre-epizóda dáta sa neoživia."""
-        with self._lock, self._control_lock:
-            if site not in self.sites:
-                return {"ok": False, "error": "unknown_site", "generation": 0, "advanced": False}
+        site_obj = self.sites.get(site)
+        if site_obj is None:
+            return {"ok": False, "error": "unknown_site", "generation": 0, "advanced": False}
+        with site_obj.lock, self._control_lock:
             try:
                 outcome, generation = self.states.claim_generation(site, previous, claim)
             except (StatesCorrupt, OSError) as e:
                 log.error("%s: CAS registrácia epizódy zlyhala (%s) – nič sa nezapísalo", site, e)
                 return {"ok": False, "error": "state_store_error", "generation": 0, "advanced": False}
             if outcome == "advanced":
-                self._sync_states()     # rotácia z invaliduje export a balík hneď, nie až pri ďalšom ingest/pumpe
-                self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
+                self._sync_site_locked(site_obj, reload_states=False)     # rotácia z invaliduje export a balík hneď
+                site_obj.plan_at = -math.inf
+                site_obj.plan_gen += 1
                 log.info("%s: udelená epizóda generácie %d (CAS)", site, generation)
             ok = outcome in ("advanced", "replayed")
             # `claimed` rozlišuje konflikty: hlava bez udeleného grantu (operátorský bump po disable)
@@ -838,10 +882,16 @@ class Gateway:
                 log.error("%s: odmietnutie %s sa nedá uložiť (%s) – drží sa len v pamäti; oprav sites.json "
                           "(automat hlásenie zopakuje)", site, state, e)
                 self.states.hold(site, state, reason, by)
+                if site in self.sites:
+                    self.sites[site].plan_at = -math.inf
+                    self.sites[site].plan_gen += 1
                 self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
                 return False
             if changed:
                 log.warning("%s: %s (HTTP/stav %s) – stránka zastavená do obnovenia operátorom", site, state, status)
+                if site in self.sites:
+                    self.sites[site].plan_at = -math.inf
+                    self.sites[site].plan_gen += 1
                 self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
             return self.states.persisted_block(site)
 
@@ -860,10 +910,14 @@ class Gateway:
         name = self._host_site.get(host, _MISSING)
         if name is not _MISSING:
             return name
-        name = next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None)
-        if len(self._host_site) < MAX_HOST_CACHE:
-            self._host_site[host] = name
-        return name
+        with self._lock:
+            name = self._host_site.get(host, _MISSING)
+            if name is not _MISSING:
+                return name
+            name = next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None)
+            if len(self._host_site) < MAX_HOST_CACHE:
+                self._host_site[host] = name
+            return name
 
     def ingest(self, items: list, automat: str = "unknown") -> dict:
         with self._automats_lock:
@@ -873,18 +927,20 @@ class Gateway:
             a.uploads += 1
             a.items += len(items)
         out: Counter = Counter()
-        with self._data_gate, self._lock:
-            self._sync_states()
-            rejected_indices = []
-            for i, raw in enumerate(items):
-                try:
-                    code = self._route(raw, now, automat)
-                except Exception:       # jedna chybná položka nesmie prerušiť zvyšok uploadu
-                    log.exception("chybná položka uploadu")
-                    code = "bad_item"
-                if code:
-                    rejected_indices.append(i)
-                out[code or "accepted"] += 1
+        # Jedno rýchle načítanie sites.json (kontrola mtime) bez globálneho blokovania: každá položka
+        # uzamyká len vlastnú stávkovku (`site.lock`), takže ťažký SYNOTtip nikdy nebrzdí Niké/Stake/Tipsport.
+        with self._control_lock:
+            self.states.reload()
+        rejected_indices = []
+        for i, raw in enumerate(items):
+            try:
+                code = self._route(raw, now, automat)
+            except Exception:       # jedna chybná položka nesmie prerušiť zvyšok uploadu
+                log.exception("chybná položka uploadu")
+                code = "bad_item"
+            if code:
+                rejected_indices.append(i)
+            out[code or "accepted"] += 1
         reply = {"ok": True, "accepted": out.pop("accepted", 0), "rejected": dict(out)}
         if rejected_indices:
             reply["rejected_indices"] = rejected_indices
@@ -913,96 +969,110 @@ class Gateway:
                 return "future_capture"
         if name := self._site_for_host(host):
             site = self.sites[name]
-            strict = _generation_fenced(site.module)
-            gen = raw.get(GEN_KEY)
-            if isinstance(gen, float) and gen.is_integer():
-                gen = int(gen)                  # JSON serializácia niektorých klientov posiela integrály ako float
-            current, is_claimed, site_st = self.states.gate_check(name)
-            # Striktná stránka (GENERATION_FENCED_MARKERS): jediná platná generácia je generácia aktuálne
-            # udeleného grantu (CAS registrácia epizódy). Číselná zhoda bez grantu (počiatočná 0, bump
-            # z re-enable operátora) nestačí – taká generácia nemá žiadneho producenta. Všetko ostatné
-            # vrátane markerov sa odmietne BEZ vedľajšieho efektu: zastaralý producent nesmie vymysleným
-            # odmietnutím zablokovať novší zdroj (dôkaz odmietnutia hlási epizóda, ktorá naň doplatí).
-            granted = type(gen) is int and gen == current and (not strict or is_claimed)
-            if via is not None and (strict or via not in self.aux or self.aux[via].parent != name):
-                site.rejected["unknown_via"] += 1
-                return "unknown_via"
-            if marker:      # hlásenie Chance (via) patrí pomocnému kanálu, nie celej stránke Tipsportu
-                data = raw.get("data")
-                if strict and not granted:
-                    # Stop/incomplete ACK je retrospektíva epizódy, ktorá práve zhasla: revoke posunie hlavu
-                    # PRED zatvorením karty, takže prísny fence by ho vždy zahodil a dôkaz zastavenia by
-                    # nikdy nedošiel. Lifecycle-only hlásenie prejde oklieštené len o `lifecycle` – žiadne
-                    # deny (kradnuteľné) ani collector_state/dáta mŕtvej epizódy sa nezaznamenajú.
-                    if (name != "nike" and marker == "/__surebet_state" and isinstance(data, dict)
-                            and _lifecycle_report(name, data, now) is not None):
-                        return self._marker(via if via in self.aux else name, marker,
-                                            {"lifecycle": data["lifecycle"]}, now, automat, at, gen,
-                                            stripped=True)
+            with site.lock:
+                self._sync_site_locked(site, reload_states=False)
+                strict = _generation_fenced(site.module)
+                gen = raw.get(GEN_KEY)
+                if isinstance(gen, float) and gen.is_integer():
+                    gen = int(gen)                  # JSON serializácia niektorých klientov posiela integrály ako float
+                current, is_claimed, site_st = self.states.gate_check(name)
+                # Striktná stránka (GENERATION_FENCED_MARKERS): jediná platná generácia je generácia aktuálne
+                # udeleného grantu (CAS registrácia epizódy). Číselná zhoda bez grantu (počiatočná 0, bump
+                # z re-enable operátora) nestačí – taká generácia nemá žiadneho producenta. Všetko ostatné
+                # vrátane markerov sa odmietne BEZ vedľajšieho efektu: zastaralý producent nesmie vymysleným
+                # odmietnutím zablokovať novší zdroj (dôkaz odmietnutia hlási epizóda, ktorá naň doplatí).
+                granted = type(gen) is int and gen == current and (not strict or is_claimed)
+                if via is not None and (strict or via not in self.aux or self.aux[via].parent != name):
+                    site.rejected["unknown_via"] += 1
+                    return "unknown_via"
+                if marker:      # hlásenie Chance (via) patrí pomocnému kanálu, nie celej stránke Tipsportu
+                    data = raw.get("data")
+                    if strict and not granted:
+                        # Stop/incomplete ACK je retrospektíva epizódy, ktorá práve zhasla: revoke posunie hlavu
+                        # PRED zatvorením karty, takže prísny fence by ho vždy zahodil a dôkaz zastavenia by
+                        # nikdy nedošiel. Lifecycle-only hlásenie prejde oklieštené len o `lifecycle` – žiadne
+                        # deny (kradnuteľné) ani collector_state/dáta mŕtvej epizódy sa nezaznamenajú.
+                        if (name != "nike" and marker == "/__surebet_state" and isinstance(data, dict)
+                                and _lifecycle_report(name, data, now) is not None):
+                            return self._marker(via if via in self.aux else name, marker,
+                                                {"lifecycle": data["lifecycle"]}, now, automat, at, gen,
+                                                stripped=True)
+                        site.rejected["stale_generation"] += 1
+                        return "stale_generation"   # ani deny: bez stopy, bez potvrdenia – zákaz drží zberač lokálne
+                    target = via if via in self.aux else name
+                    if target in self.aux:
+                        with self._lock:
+                            return self._marker(target, marker, data, now, automat, at, gen)
+                    return self._marker(target, marker, data, now, automat, at, gen)
+                if site_st != ENABLED or (via is not None and self.states.state_value(via) != ENABLED):
+                    if via:
+                        with self._lock:
+                            self.aux[via].rejected["site_disabled"] += 1
+                    else:
+                        site.rejected["site_disabled"] += 1
+                    site.disabled_contacts += 1           # epizodický leak signál: upload napriek zákazu zberu
+                    site.disabled_contact_at = now
+                    return "site_disabled"
+                # Inkarnácia kolekcie: capture zo zrevokovanej epizódy (pred re-enable) ani od zastaralého
+                # zberača nikdy neprejde. Položka bez `generation` = legacy zberač – neprísné stránky ju prijímajú
+                # ako doteraz, striktná stránka ju odmietne (bez grantu nemá producenta).
+                has_gen = GEN_KEY in raw and raw[GEN_KEY] is not None
+                if strict:
+                    ok = granted
+                else:
+                    ok = not ((getattr(site.module, "REQUIRES_GENERATION", False) and type(gen) is not int)
+                              or (has_gen and (type(gen) is not int or gen != current)))
+                if not ok:
                     site.rejected["stale_generation"] += 1
-                    return "stale_generation"   # ani deny: bez stopy, bez potvrdenia – zákaz drží zberač lokálne
-                return self._marker(via if via in self.aux else name, marker, data, now, automat, at, gen)
-            if site_st != ENABLED or (via is not None and self.states.state_value(via) != ENABLED):
-                (self.aux[via] if via else site).rejected["site_disabled"] += 1
-                site.disabled_contacts += 1           # epizodický leak signál: upload napriek zákazu zberu
-                site.disabled_contact_at = now
-                return "site_disabled"
-            # Inkarnácia kolekcie: capture zo zrevokovanej epizódy (pred re-enable) ani od zastaralého
-            # zberača nikdy neprejde. Položka bez `generation` = legacy zberač – neprísné stránky ju prijímajú
-            # ako doteraz, striktná stránka ju odmietne (bez grantu nemá producenta).
-            has_gen = GEN_KEY in raw and raw[GEN_KEY] is not None
-            if strict:
-                ok = granted
-            else:
-                ok = not ((getattr(site.module, "REQUIRES_GENERATION", False) and type(gen) is not int)
-                          or (has_gen and (type(gen) is not int or gen != current)))
-            if not ok:
-                site.rejected["stale_generation"] += 1
-                return "stale_generation"
-            site.contact_at = now
-            if via:
-                self.aux[via].contact_at = now
-                self.aux[via].items += 1
-            item = {"url": url_str, "host": host, "body": raw.get("body"), "data": raw.get("data"),
-                    "captured_at": at, "via": via}
-            if "started_at" in raw:
-                item["started_at"] = raw["started_at"]
-            try:
-                code = site.source.accept(item)
-            except Exception as e:      # balík nesmie zhodiť bránu; položka sa počíta ako odmietnutá
-                log.exception("%s: accept zlyhal", name)
-                site.error, code = f"{type(e).__name__}: {e}", "package_error"
-            if code:
-                site.rejected[str(code)] += 1
-                return str(code)
-            site.accepted += 1
-            site.last_accept_at = now
-            site.last_accepted_capture_at = at    # len telemetria: odozva capture -> brána vrátane fronty
-            self._plan_at = min(self._plan_at, now - PLAN_CACHE_SEC + 1)    # nové dáta -> plán čoskoro znova
-            self._plan_gen += 1
-            return None
+                    return "stale_generation"
+                site.contact_at = now
+                if via:
+                    with self._lock:
+                        self.aux[via].contact_at = now
+                        self.aux[via].items += 1
+                item = {"url": url_str, "host": host, "body": raw.get("body"), "data": raw.get("data"),
+                        "captured_at": at, "via": via}
+                if "started_at" in raw:
+                    item["started_at"] = raw["started_at"]
+                try:
+                    code = site.source.accept(item)
+                except Exception as e:      # balík nesmie zhodiť bránu; položka sa počíta ako odmietnutá
+                    log.exception("%s: accept zlyhal", name)
+                    site.error, code = f"{type(e).__name__}: {e}", "package_error"
+                if code:
+                    site.rejected[str(code)] += 1
+                    return str(code)
+                site.accepted += 1
+                site.last_accept_at = now
+                site.last_accepted_capture_at = at    # len telemetria: odozva capture -> brána vrátane fronty
+                site.plan_at = min(site.plan_at, now - PLAN_CACHE_SEC + 1)    # nové dáta -> iba plán tejto stávkovky čoskoro znova
+                site.plan_gen += 1
+                return None
         if aux := next((a for h, (a, _) in AUX.items() if _host_in(host, (h,))), None):
             if aux not in self.aux:
                 return "site_not_configured"
-            if marker:
-                return self._marker(aux, marker, raw.get("data"), now, automat, at)
-            self.aux[aux].rejected["aux_not_exported"] += 1
-            return "aux_not_exported"
+            with self._lock:
+                if marker:
+                    return self._marker(aux, marker, raw.get("data"), now, automat, at)
+                self.aux[aux].rejected["aux_not_exported"] += 1
+                return "aux_not_exported"
         if key := next((k for h, k in TELEMETRY.items() if _host_in(host, (h,))), None):
-            t = self.telemetry.setdefault(key, {"items": 0, "last_at": None, "blocked": None})
-            if marker == "/__surebet_traffic":
-                _keep_traffic(t.setdefault("traffic", {}), automat, at, raw.get("data"))
-                return None
-            t["items"] += 1
-            t["last_at"] = now
-            if marker == "/__surebet_blocked":       # odmietnutie Bet365 platí trvalo, ako pri stránkach brány
-                t["blocked"] = _bounded(raw.get("data"))
-                return None if self._block(TELEMETRY_SITE, raw.get("data"), automat) else "denial_not_persisted"
-            return "telemetry"
+            with self._lock:
+                t = self.telemetry.setdefault(key, {"items": 0, "last_at": None, "blocked": None})
+                if marker == "/__surebet_traffic":
+                    _keep_traffic(t.setdefault("traffic", {}), automat, at, raw.get("data"))
+                    return None
+                t["items"] += 1
+                t["last_at"] = now
+                if marker == "/__surebet_blocked":       # odmietnutie Bet365 platí trvalo, ako pri stránkach brány
+                    t["blocked"] = _bounded(raw.get("data"))
+                    return None if self._block(TELEMETRY_SITE, raw.get("data"), automat) else "denial_not_persisted"
+                return "telemetry"
         if _host_in(host, NATIVE):
             return "owned_by_native_producer"
-        if len(self.unrouted) < 64 or host in self.unrouted:
-            self.unrouted[host] += 1
+        with self._lock:
+            if len(self.unrouted) < 64 or host in self.unrouted:
+                self.unrouted[host] += 1
         return "unrouted"
 
     def _marker(self, name: str, marker: str, data: Any, now: float, automat: str, at: float,
@@ -1225,7 +1295,7 @@ class Gateway:
         return smax
 
     def _pump_site_locked(self, name: str, site: _Site, now: float) -> None:
-        """Zozbiera dávky jednej stránky do store; volajúci drží `self._data_gate` aj `self._lock`."""
+        """Zozbiera dávky jednej stránky do store; volajúci drží `site.lock` (bez globálneho `_lock`)."""
         state, reason = self.site_state(name, now)
         nike_health = name == "nike"
         try:
@@ -1258,26 +1328,31 @@ class Gateway:
         """Zozbiera dávky balíkov do store; nepovolenej/mlčiacej stránke prekryje zdravie nepoužiteľným.
 
         S `site_name` pumpuje iba jedinú požadovanú stránku (cielený C4 refresh/verify).
-        Pri plnej pumpe uvoľňuje `_data_gate + _lock` medzi jednotlivými stránkami, aby uploady,
-        plán a revalidácie nečakali za všetkými stránkami v jednom kritickom úseku.
+        Každá stránka beží pod vlastným `site.lock`, takže pomalý zber jednej stávkovky neblokuje ostatné.
         """
         names: tuple[str, ...] = (site_name,) if site_name is not None else tuple(self.sites)
         if not names:
-            with self._data_gate, self._lock:
-                self._sync_states()
+            with self._data_gate:
+                pass
+            self._sync_states()
         else:
             for name in names:
-                with self._data_gate, self._lock:
-                    self._sync_states()
-                    site = self.sites.get(name)
-                    if site is None:
-                        continue
+                with self._data_gate:
+                    pass
+                site = self.sites.get(name)
+                if site is None:
+                    continue
+                with site.lock:
+                    self._sync_site_locked(site, reload_states=True)
                     self._pump_site_locked(name, site, self._clock())
         with self._verify_cond:
             self._verify_cond.notify_all()
 
-    def plan(self) -> dict:
-        """Súbežné polly dostanú tú istú odpoveď aj čas. Pomalý plán nevytvorí rad ďalších výpočtov."""
+    def plan(self, *, site_filter: str | None = None) -> dict:
+        """Súbežné polly dostanú tú istú odpoveď aj čas. Pomalý plán nevytvorí rad ďalších výpočtov.
+        Voliteľný `site_filter` postaví/vráti len fragment jednej stávkovky bez čakania na ostatné."""
+        if site_filter is not None:
+            return self._compose_plan(site_filter=site_filter)
         with self._plan_lock:
             pending = self._planning
             if pending is None:
@@ -1285,7 +1360,7 @@ class Gateway:
         if pending is not None:
             return pending.result()
         try:
-            result = self._compose_plan()
+            result = self._compose_plan(site_filter=None)
         except BaseException as exc:
             with self._plan_lock:
                 if self._planning is current:
@@ -1295,17 +1370,38 @@ class Gateway:
         current.set_result(result)
         return result
 
-    def _compose_plan(self) -> dict:
-        with self._lock, self._control_lock:
-            self._sync_states()
+    def _compose_plan(self, *, site_filter: str | None = None) -> dict:
+        sync_names = (site_filter,) if site_filter is not None and site_filter in self.sites else None
+        self._sync_states(sync_names)
+        with self._control_lock:
             disabled = self.disabled()
-            generations = {name: site.gen_seen for name, site in self.sites.items()}
+            generations = {
+                name: (site.gen_seen if (site_filter is None or name == site_filter) else self.states.generation(name))
+                for name, site in self.sites.items()
+            }
             now = self._clock()
-            if (self._plan is not None and now - self._plan_at < PLAN_CACHE_SEC
-                    and disabled == self._plan_disabled):
-                return self._finish_plan(self._plan_built_at, generations, self._plan_overlap)
-            gen = self._plan_gen
-            books = {name: site.source.info.bookmaker for name, site in self.sites.items() if name not in disabled}
+        target_names = [
+            name for name in self.sites
+            if name not in disabled and (site_filter is None or name == site_filter)
+        ]
+
+        if site_filter is None:
+            all_cached = (
+                self._plan_built_at > -math.inf
+                and disabled == self._plan_disabled
+                and now - self._plan_at < PLAN_CACHE_SEC
+                and all(
+                    self.sites[n].plan_frag is not None and now - self.sites[n].plan_at < PLAN_CACHE_SEC
+                    for n in target_names
+                )
+            )
+            if all_cached:
+                return self._finish_plan(self._plan_built_at, generations, self._plan_overlap, site_filter=None)
+        else:
+            s_only = self.sites.get(site_filter)
+            if (s_only is not None and site_filter not in disabled
+                    and s_only.plan_frag is not None and now - s_only.plan_at < PLAN_CACHE_SEC):
+                return self._finish_plan(s_only.plan_built_at, generations, self._plan_overlap, site_filter=site_filter)
 
         overlap: dict[str, dict[str, Any]] = {}
         overlap_epoch = None
@@ -1316,55 +1412,99 @@ class Gateway:
             snap = self.overlap.active_snapshot(overlap_at)
             if snap is not None:
                 overlap_epoch, overlap_ver = snap.epoch, snap.version
-                if snap is self._overlap_cached_snap:
-                    overlap = self._overlap_cached
-                else:
-                    for name, site in self.sites.items():
-                        entries = self.overlap.book_entries(site.source.info.bookmaker, overlap_at)
-                        if entries:
-                            overlap[name] = {"signal_version": snap.version, "stale": False, "fixtures": entries}
-                    self._overlap_cached_snap = snap
-                    self._overlap_cached = overlap
-            elif self._overlap_cached_snap is not None:
-                self._overlap_cached_snap = None
-                self._overlap_cached = {}
+                with self._lock:
+                    if snap is self._overlap_cached_snap:
+                        overlap = self._overlap_cached
+                    else:
+                        for name, site in self.sites.items():
+                            entries = self.overlap.book_entries(site.source.info.bookmaker, overlap_at)
+                            if entries:
+                                overlap[name] = {"signal_version": snap.version, "stale": False, "fixtures": entries}
+                        self._overlap_cached_snap = snap
+                        self._overlap_cached = overlap
+            else:
+                with self._lock:
+                    if self._overlap_cached_snap is not None:
+                        self._overlap_cached_snap = None
+                        self._overlap_cached = {}
+        overlap_key = (overlap_epoch, overlap_ver)
 
-        by_book: dict[str, list[tuple[Any, ...]]] = {}
-        for bm, fx_tuple in self.store.fixtures_by_bookmaker():
-            by_book.setdefault(bm, []).append(fx_tuple)
-        peers = {
-            name: _PeerFixtures(tuple(g for bm, groups in by_book.items() if bm != own for g in groups))
-            for name, own in books.items()
-        }
+        dirty_names = [
+            name for name in target_names
+            if (
+                self.sites[name].plan_frag is None
+                or now - self.sites[name].plan_at >= PLAN_CACHE_SEC
+                or self.sites[name].plan_overlap_key != overlap_key
+            )
+        ]
+
+        peers: dict[str, Any] = {}
+        if dirty_names:
+            by_book: dict[str, list[tuple[Any, ...]]] = {}
+            for bm, fx_tuple in self.store.fixtures_by_bookmaker():
+                by_book.setdefault(bm, []).append(fx_tuple)
+            for name in dirty_names:
+                own = self.sites[name].source.info.bookmaker
+                peers[name] = _PeerFixtures(tuple(g for bm, groups in by_book.items() if bm != own for g in groups))
+
         overlap_cache = (overlap_epoch, overlap_ver, overlap) if overlap_ver is not None else None
-        with self._lock, self._control_lock:
-            # Jeden vstup medzi uploadmi pre všetky balíky aj publikáciu, nie fronta po každom balíku.
-            build_now = self._clock()
-            self._plan = self._build_plan(build_now, peers, overlap_cache=overlap_cache)
-            self._plan_disabled = disabled
-            self._plan_built_at = build_now
-            self._plan_overlap = overlap
-            self._plan_at = build_now if self._plan_gen == gen else build_now - PLAN_CACHE_SEC + 1
-            return self._finish_plan(build_now, generations, overlap)
+        build_now = self._clock()
+        skipped_busy = False
+        if dirty_names:
+            skipped_busy = self._build_site_plans(
+                build_now,
+                dirty_names,
+                peers,
+                overlap_cache=overlap_cache,
+                overlap_key=overlap_key,
+                allow_skip_busy=(site_filter is None),
+            )
+        if site_filter is None:
+            with self._lock:
+                self._plan_disabled = disabled
+                self._plan_built_at = build_now
+                self._plan_overlap = overlap
+                self._plan_at = build_now - PLAN_CACHE_SEC + 1 if skipped_busy else build_now
+        else:
+            with self._lock:
+                self._plan_overlap = overlap
+        return self._finish_plan(build_now, generations, overlap, site_filter=site_filter)
 
-    def _finish_plan(self, now: float, generations: dict, overlap: dict) -> dict:
-        """Pod _lock a _control_lock. Po uzavretí skupiny nový poll musí dostať vlastnú kontrolu zákazov."""
-        with self._plan_lock:
-            self._planning = None
-        self._sync_states()
-        disabled = self.disabled()
-        sites = [name for name in self.sites if name not in disabled]
-        heads = {name: site.gen_seen for name, site in self.sites.items()}
-        plan = {"at": now, "disabled": disabled, "sites": sites, GEN_KEY: heads,
-                "generation_claimed": {name: self.states.claimed(name) for name in self.sites}}
-        valid = {name for name in sites if generations[name] == heads[name]}
-        if heads != generations:
-            self._plan_at = -math.inf          # nový grant nikdy neprevezme fragment predošlej epizódy
-        assert self._plan is not None
-        for kind, per_site in self._plan.items():
-            plan[kind] = {k: v for k, v in per_site.items() if k in valid}
+    def _finish_plan(self, now: float, generations: dict, overlap: dict, *,
+                     site_filter: str | None = None) -> dict:
+        """Uzavrie skupinu pollov, overí čerstvé zákazy a generácie a zloží odpoveď z per-site cache."""
+        if site_filter is None:
+            with self._plan_lock:
+                self._planning = None
+        self._sync_states((site_filter,) if site_filter is not None and site_filter in self.sites else None)
+        with self._control_lock:
+            disabled = self.disabled()
+            sites = [name for name in self.sites if name not in disabled]
+            heads = {
+                name: (site.gen_seen if (site_filter is None or name == site_filter) else self.states.generation(name))
+                for name, site in self.sites.items()
+            }
+            claimed = {name: self.states.claimed(name) for name in self.sites}
+        plan: dict[str, Any] = {"at": now, "disabled": disabled, "sites": sites, GEN_KEY: heads,
+                                "generation_claimed": claimed}
+        valid = {
+            name for name in sites
+            if generations.get(name) == heads.get(name) and (site_filter is None or name == site_filter)
+        }
+        for name in sites:
+            if generations.get(name) != heads.get(name):
+                self.sites[name].plan_at = -math.inf   # nový grant nikdy neprevezme fragment predošlej epizódy
+                if site_filter is None:
+                    self._plan_at = -math.inf
+        for name in valid:
+            frag = self.sites[name].plan_frag
+            if not frag:
+                continue
+            for kind, value in frag.items():
+                plan.setdefault(kind, {})[name] = value
         at = self._clock()
-        boosts = {name: ids for name in sites if (ids := self.active_boosts(name, at))}
+        boost_sites = [site_filter] if (site_filter is not None and site_filter in sites) else sites
+        boosts = {name: ids for name in boost_sites if (ids := self.active_boosts(name, at))}
         if boosts:
             plan["boost"] = boosts
         entries = {name: row for name, row in overlap.items() if name in valid}
@@ -1375,13 +1515,7 @@ class Gateway:
     # ------------------------------------------------------------------ boost & refresh (C4)
 
     def site_for_bookmaker(self, bookmaker: str) -> str | None:
-        with self._lock:
-            if bookmaker in self.sites:
-                return bookmaker
-            for name, site in self.sites.items():
-                if site.source.info.bookmaker == bookmaker:
-                    return name
-            return None
+        return self._bookmaker_to_site.get(bookmaker)
 
     def accept_boost(self, bookmaker: str, ids: list[str], ttl_sec: float = 120.0) -> int:
         site_name = self.site_for_bookmaker(bookmaker)
@@ -1392,9 +1526,9 @@ class Gateway:
             return 0
         ttl = float(ttl_sec) if _is_finite_number(ttl_sec) else 120.0
         now = self._clock()
-        with self._lock:
-            if self.states.state_value(site_name) != ENABLED:
-                return 0
+        if self.states.state_value(site_name) != ENABLED:
+            return 0
+        with self._boosts_lock:
             bucket = self._boosts.get(site_name)
             if bucket is None:
                 bucket = self._boosts[site_name] = {}
@@ -1403,12 +1537,13 @@ class Gateway:
             exp = now + max(5.0, ttl)
             for fid in clean_ids:
                 bucket[fid] = max(bucket.get(fid, 0.0), exp)
-            self._plan_gen += 1
-            self._plan_at = -math.inf
-            return len(clean_ids)
+        site = self.sites[site_name]
+        site.plan_gen += 1
+        site.plan_at = -math.inf
+        return len(clean_ids)
 
     def active_boosts(self, site_name: str, now: float) -> list[str]:
-        with self._lock:
+        with self._boosts_lock:
             bucket = self._boosts.get(site_name)
             if not bucket:
                 return []
@@ -1692,9 +1827,12 @@ class Gateway:
                     and result.error == "gateway_deadline_exceeded" and budget.remaining()):
                 return result
 
-    def _build_plan(self, now: float, peers: dict[str, Any], *,
-                    overlap_cache: tuple[str | None, int, dict[str, Any]] | None = None) -> dict[str, Any]:
-        """Pod zámkom brány: aj zdroje bez vlastného zámku musia byť serializované s accept/collect."""
+    def _build_site_plans(self, now: float, names: list[str], peers: dict[str, Any], *,
+                          overlap_cache: tuple[str | None, int, dict[str, Any]] | None = None,
+                          overlap_key: tuple[str | None, int | None] = (None, None),
+                          allow_skip_busy: bool = False) -> bool:
+        """Stavia plán len pre znečistené stránky pod vlastným `site.lock` (nikdy globálny `_lock`).
+        Pri kombinovanom pláne a zaneprázdnenej inej stránke s existujúcou cache neblokuje – vráti True."""
         overlap_snap = self.overlap.active_snapshot(now) if self.overlap is not None else None
         cached_entries = (
             overlap_cache[2]
@@ -1702,28 +1840,43 @@ class Gateway:
                 and overlap_snap.epoch == overlap_cache[0] and overlap_snap.version == overlap_cache[1])
             else None
         )
-        frags: dict[str, Any] = {}
-        for name, foreign in peers.items():
+        skipped_busy = False
+        for name in names:
             site = self.sites[name]
-            set_overlap = getattr(site.source, "set_overlap", None)
-            if set_overlap is not None:
-                if overlap_snap is None:
-                    entries = None
-                elif cached_entries is not None:
-                    row = cached_entries.get(name)
-                    entries = row["fixtures"] if row is not None else {}
-                else:
-                    entries = self.overlap.book_entries(site.source.info.bookmaker, now)
-                set_overlap(entries)
+            foreign = peers[name]
+            if allow_skip_busy and site.plan_frag is not None:
+                if not site.lock.acquire(blocking=False):
+                    skipped_busy = True
+                    continue
+            else:
+                site.lock.acquire()
             try:
-                frag = site.source.plan(now, foreign) or {}
-            except Exception as e:
-                log.exception("%s: plan zlyhal", name)
-                site.error, frag = f"{type(e).__name__}: {e}", {}
-            for kind, value in frag.items():
-                if kind not in ("at", "disabled", "sites", GEN_KEY, "generation_claimed"):
-                    frags.setdefault(kind, {})[name] = value
-        return frags
+                gen_before = site.plan_gen
+                set_overlap = getattr(site.source, "set_overlap", None)
+                if set_overlap is not None:
+                    if overlap_snap is None:
+                        entries = None
+                    elif cached_entries is not None:
+                        row = cached_entries.get(name)
+                        entries = row["fixtures"] if row is not None else {}
+                    else:
+                        entries = self.overlap.book_entries(site.source.info.bookmaker, now)
+                    set_overlap(entries)
+                try:
+                    frag = site.source.plan(now, foreign) or {}
+                except Exception as e:
+                    log.exception("%s: plan zlyhal", name)
+                    site.error, frag = f"{type(e).__name__}: {e}", {}
+                site.plan_frag = {
+                    kind: value for kind, value in frag.items()
+                    if kind not in ("at", "disabled", "sites", GEN_KEY, "generation_claimed")
+                }
+                site.plan_built_at = now
+                site.plan_overlap_key = overlap_key
+                site.plan_at = now if site.plan_gen == gen_before else now - PLAN_CACHE_SEC + 1
+            finally:
+                site.lock.release()
+        return skipped_busy
 
     def record_refresh_disconnect(self) -> None:
         with self._disconnect_lock:
@@ -1746,25 +1899,28 @@ class Gateway:
         now = self._clock()
         sites = {}
         site_sources: dict[str, tuple[Any, str, str]] = {}
+        # Rýchly sync mimo globálneho `_lock` (poriadok zámkov: site.lock -> _control_lock).
+        self._sync_states()
+        for name, site in self.sites.items():
+            state, reason = self.site_state(name, now)
+            st = self.states.get(name)
+            src = site.source
+            site_sources[name] = (src, src.info.bookmaker, site.module.SOURCE)
+            lc = site.lifecycle
+            sites[name] = {
+                "bookmaker": src.info.bookmaker, "state": state, "reason": reason,
+                "since": st["since"], "by": st["by"],
+                "generation": self.states.generation(name),
+                "lifecycle": dict(lc) if lc else None,
+                "disabled_contacts": site.disabled_contacts,
+                "disabled_contact_at": site.disabled_contact_at,
+                "collector_state": site.collector_state, "collector_state_at": site.collector_state_at,
+                "traffic": _traffic_view(dict(site.traffic)),
+                "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
+                "last_accept_at": site.last_accept_at, "error": site.error,
+                "last_accepted_capture_at": site.last_accepted_capture_at,
+            }
         with self._lock:
-            self._sync_states()
-            for name, site in self.sites.items():
-                state, reason = self.site_state(name, now)
-                st = self.states.get(name)
-                site_sources[name] = (site.source, site.source.info.bookmaker, site.module.SOURCE)
-                sites[name] = {
-                    "bookmaker": site.source.info.bookmaker, "state": state, "reason": reason,
-                    "since": st["since"], "by": st["by"],
-                    "generation": self.states.generation(name),
-                    "lifecycle": dict(site.lifecycle) if site.lifecycle else None,
-                    "disabled_contacts": site.disabled_contacts,
-                    "disabled_contact_at": site.disabled_contact_at,
-                    "collector_state": site.collector_state, "collector_state_at": site.collector_state_at,
-                    "traffic": _traffic_view(site.traffic),
-                    "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
-                    "last_accept_at": site.last_accept_at, "error": site.error,
-                    "last_accepted_capture_at": site.last_accepted_capture_at,
-                }
             for name in self._bookmakers.keys() - self.sites.keys():
                 persisted = self.states.get(name)
                 state = persisted["state"] if persisted["state"] in DENIALS else DISABLED
@@ -1776,7 +1932,7 @@ class Gateway:
                 aux[name] = {"parent": a.parent, "state": st["state"], "reason": st["reason"],
                              "since": st["since"], "contact_at": a.contact_at, "items": a.items,
                              "rejected": dict(a.rejected), "collector_state": a.collector_state,
-                             "collector_state_at": a.collector_state_at, "traffic": _traffic_view(a.traffic)}
+                             "collector_state_at": a.collector_state_at, "traffic": _traffic_view(dict(a.traffic))}
             with self._automats_lock:
                 automats = {k: vars(a).copy() for k, a in self.automats.items()}
             with self._disconnect_lock:
@@ -1785,13 +1941,14 @@ class Gateway:
                       "automats": automats,
                       "sites": sites, "aux": aux, "disabled": self.disabled(),
                       "telemetry": {k: {**{f: v for f, v in t.items() if f != "traffic"},
-                                        "traffic": _traffic_view(t.get("traffic") or {}),
+                                        "traffic": _traffic_view(dict(t.get("traffic") or {})),
                                         "state": self.states.get(TELEMETRY_SITE)["state"],
                                         "reason": self.states.get(TELEMETRY_SITE)["reason"]}
                                     for k, t in self.telemetry.items()},
                       "unrouted": dict(self.unrouted), "broken_pipe": broken_pipe}
-        # Snímka store, package status a sumarizácia bežia mimo `_data_gate` (a pre self-locked zdroje
-        # aj mimo `_lock`), aby `/api/status` nezadržiaval ingest, pump, plán ani C4 revalidácie.
+        # Snímka store, package status a sumarizácia bežia mimo `_data_gate` a `_lock`:
+        # self-locked zdroje (nike/stake/tipsport/synottip) používajú len vlastný `source._lock`;
+        # nezamknuté zdroje používajú len vlastný `site.lock` (striktný poriadok site.lock -> source._lock).
         views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
         for name, (src, bookmaker, source_name) in site_sources.items():
             if self._has_internal_lock(src):
@@ -1800,8 +1957,9 @@ class Gateway:
                 except Exception as e:
                     pkg = {"error": f"{type(e).__name__}: {e}"}
             else:
-                with self._lock:
-                    cur_src = self.sites[name].source
+                site_obj = self.sites[name]
+                with site_obj.lock:
+                    cur_src = site_obj.source
                     try:
                         pkg = cur_src.status()
                     except Exception as e:
@@ -1849,6 +2007,144 @@ class GatewayHTTPServer(ThreadingHTTPServer):
     request_queue_size = GATEWAY_LISTEN_BACKLOG
 
 
+class _UploadAdmission:
+    """Per-bookmaker upload a parse brána s globálnou pamäťovou poistkou (R20 Objective 1).
+
+    Každá stávkovka má vlastný strop súbežných uploadov (`per_site_uploads`) a garantovaný
+    normálny parse slot pre bežné dávky (`<= HEAVY_BODY_BYTES` / `<= HEAVY_DECOMPRESSED_BYTES`),
+    takže ťažké dávky jedného zdroja (napr. SYNOTtip) nikdy nespôsobia HTTP 503 pre ostatné.
+    Ťažké dávky zdieľajú globálny strop `max_heavy_parse` (`MAX_PARSE = 2`, < 1 GiB RAM).
+    Malé kontrolné hlásenia (`<= MARKER_BYPASS_BYTES`, napr. `__surebet_blocked`) majú vyhradenú rezervu.
+    """
+
+    def __init__(self, *, site_count: int = 4, max_uploads: int | None = None,
+                 max_uploads_per_site: int = MAX_UPLOADS_PER_SITE,
+                 max_heavy_parse: int = MAX_PARSE,
+                 max_normal_per_site: int = MAX_NORMAL_PARSE_PER_SITE) -> None:
+        n = max(1, int(site_count))
+        self._cond = threading.Condition()
+        self._max_uploads_per_site = max(1, int(max_uploads_per_site))
+        self._max_uploads = max(MAX_UPLOADS, self._max_uploads_per_site * n + 2) if max_uploads is None else max(1, int(max_uploads))
+        self._max_control_uploads = max(4, n + 2)
+        self._max_heavy_parse = max(1, int(max_heavy_parse))
+        self._max_normal_per_site = max(1, int(max_normal_per_site))
+        self._max_total_normal = max(6, n + 2)
+        self._total_uploads = 0
+        self._site_uploads: Counter[str] = Counter()
+        self._control_uploads = 0
+        self._site_control: Counter[str] = Counter()
+        self._heavy_parses = 0
+        self._total_normal_parses = 0
+        self._site_normal_parses: Counter[str] = Counter()
+
+    def _wait_for(self, pred: Callable[[], bool], timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not pred():
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
+            self._cond.wait(timeout=rem)
+        return True
+
+    def acquire_upload(self, bucket: str, size: int, timeout: float = 2.0, *,
+                       is_control: bool | None = None) -> str | None:
+        use_control = (
+            (size <= MARKER_BYPASS_BYTES) if is_control is None
+            else (bool(is_control) and size <= MARKER_BYPASS_BYTES)
+        )
+        with self._cond:
+            if use_control:
+                if not self._wait_for(
+                    lambda: self._control_uploads < self._max_control_uploads and self._site_control[bucket] < 2,
+                    timeout,
+                ):
+                    return None
+                self._control_uploads += 1
+                self._site_control[bucket] += 1
+                return "control"
+            if not self._wait_for(
+                lambda: self._site_uploads[bucket] < self._max_uploads_per_site and self._total_uploads < self._max_uploads,
+                timeout,
+            ):
+                return None
+            self._total_uploads += 1
+            self._site_uploads[bucket] += 1
+            return "data"
+
+    def release_upload(self, bucket: str, kind: str) -> None:
+        with self._cond:
+            if kind == "control":
+                self._control_uploads = max(0, self._control_uploads - 1)
+                self._site_control[bucket] = max(0, self._site_control[bucket] - 1)
+                if not self._site_control[bucket]:
+                    self._site_control.pop(bucket, None)
+            else:
+                self._total_uploads = max(0, self._total_uploads - 1)
+                self._site_uploads[bucket] = max(0, self._site_uploads[bucket] - 1)
+                if not self._site_uploads[bucket]:
+                    self._site_uploads.pop(bucket, None)
+            self._cond.notify_all()
+
+    def acquire_parse(self, bucket: str, size: int, timeout: float = 2.0, *,
+                      is_control: bool | None = None) -> str | None:
+        use_control = (
+            (size <= MARKER_BYPASS_BYTES) if is_control is None
+            else (bool(is_control) and size <= MARKER_BYPASS_BYTES)
+        )
+        if use_control:
+            return "control"
+        with self._cond:
+            if size > HEAVY_BODY_BYTES:
+                if not self._wait_for(lambda: self._heavy_parses < self._max_heavy_parse, timeout):
+                    return None
+                self._heavy_parses += 1
+                return "heavy"
+            # Garantovaný 1 normálny slot na stávkovku (+ burst do max_uploads_per_site, ak je voľný globálny priestor).
+            if not self._wait_for(
+                lambda: (
+                    self._site_normal_parses[bucket] < self._max_normal_per_site
+                    or (
+                        self._site_normal_parses[bucket] < self._max_uploads_per_site
+                        and self._total_normal_parses < self._max_total_normal
+                    )
+                ),
+                timeout,
+            ):
+                return None
+            self._total_normal_parses += 1
+            self._site_normal_parses[bucket] += 1
+            return "normal"
+
+    def upgrade_to_heavy(self, bucket: str, current_kind: str, timeout: float = 2.0) -> str | None:
+        """Povýšenie po dekompresii nad HEAVY_DECOMPRESSED_BYTES (ochrana pred vysoko-komprimovanou dávkou)."""
+        if current_kind == "heavy":
+            return "heavy"
+        with self._cond:
+            if not self._wait_for(lambda: self._heavy_parses < self._max_heavy_parse, timeout):
+                return None
+            if current_kind == "normal":
+                self._total_normal_parses = max(0, self._total_normal_parses - 1)
+                self._site_normal_parses[bucket] = max(0, self._site_normal_parses[bucket] - 1)
+                if not self._site_normal_parses[bucket]:
+                    self._site_normal_parses.pop(bucket, None)
+            self._heavy_parses += 1
+            self._cond.notify_all()
+            return "heavy"
+
+    def release_parse(self, bucket: str, kind: str) -> None:
+        if kind == "control":
+            return
+        with self._cond:
+            if kind == "heavy":
+                self._heavy_parses = max(0, self._heavy_parses - 1)
+            elif kind == "normal":
+                self._total_normal_parses = max(0, self._total_normal_parses - 1)
+                self._site_normal_parses[bucket] = max(0, self._site_normal_parses[bucket] - 1)
+                if not self._site_normal_parses[bucket]:
+                    self._site_normal_parses.pop(bucket, None)
+            self._cond.notify_all()
+
+
 def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_token: str = "",
                 odds_token: str = "") -> ThreadingHTTPServer:
     """HTTP rozhranie brány. Upload/plán vyžadujú `X-Ingest-Token` vždy: automatizovaný prehliadač
@@ -1861,8 +2157,13 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
     def ok(given: str | None, want: str) -> bool:
         return not want or hmac.compare_digest((given or "").encode(), want.encode())
 
-    uploads = threading.BoundedSemaphore(MAX_UPLOADS)
-    parses = threading.BoundedSemaphore(MAX_PARSE)
+    admission = _UploadAdmission(
+        site_count=max(1, len(gw.sites)),
+        max_uploads_per_site=MAX_UPLOADS_PER_SITE,
+        max_heavy_parse=MAX_PARSE,
+        max_normal_per_site=MAX_NORMAL_PARSE_PER_SITE,
+    )
+    allowed_site_buckets = set(gw.sites) | set(KNOWN_SITES) | {a for a, _ in AUX.values()} | {TELEMETRY_SITE, "other"}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "surebet-cdp-gateway"
@@ -1909,6 +2210,12 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             name = self.headers.get("X-Surebet-Automat", "")
             return name if _NAME.match(name) else "unknown"
 
+        def _site_bucket(self, path: str) -> str:
+            if path == "/api/extension-heartbeat":
+                return "heartbeat"
+            raw = (self.headers.get("X-Surebet-Site") or "").strip().lower()
+            return raw if raw in allowed_site_buckets else "shared"
+
         def _collector(self) -> bool:
             if ok(self.headers.get("X-Ingest-Token"), ingest_token):
                 return True
@@ -1933,7 +2240,9 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                 if self._collector():
                     gw.touch(self._automat())
                     if url.path == "/api/ingest-wanted":
-                        return self._send(200, gw.plan())
+                        site_q = (q.get("site") or "").strip().lower()
+                        sf = site_q if site_q in gw.sites else None
+                        return self._send(200, gw.plan(site_filter=sf))
                     return self._send(200, gw.pending_verifications())
                 return
             if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
@@ -2060,31 +2369,73 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             if size < 0 or size > MAX_BODY:
                 self.close_connection = True
                 return self._send(413 if size > MAX_BODY else 411, {"error": "size"})
-            if not uploads.acquire(timeout=2.0):    # preťaženie: automat dávku zopakuje, nič sa nestratí
+            is_gzip = self.headers.get("X-Gzip") == "1" or self.headers.get("Content-Encoding") == "gzip"
+            # Kontrolná rezerva patrí len nekomprimovaným malým markerom (<= 4 KiB: heartbeat / __surebet_blocked),
+            # nikdy nie komprimovaným dátovým dávkam, ktoré sa stlačili pod 4 KiB.
+            is_control = (not is_gzip) and size <= MARKER_BYPASS_BYTES
+            bucket = self._site_bucket(path)
+            upload_kind = admission.acquire_upload(bucket, size, timeout=2.0, is_control=is_control)
+            if upload_kind is None:    # preťaženie: automat dávku zopakuje, nič sa nestratí
                 self.close_connection = True
                 return self._send(503, {"error": "busy"})
             try:
-                self._upload(path, size)
+                self._upload(path, size, bucket, is_gzip=is_gzip, is_control=is_control)
             finally:
-                uploads.release()
+                admission.release_upload(bucket, upload_kind)
 
-        def _upload(self, path: str, size: int) -> None:
+        def _upload(self, path: str, size: int, bucket: str, *, is_gzip: bool = False,
+                    is_control: bool = False) -> None:
             raw = self._body(size)
             if raw is None:
                 self.close_connection = True
                 return self._send(400, {"error": "incomplete_body"})
-            if not parses.acquire(timeout=2.0):     # pamäť viazaná počtom súbežných spracovaní, nie len týmto telom
+            parse_kind = admission.acquire_parse(bucket, size, timeout=2.0, is_control=is_control)
+            if parse_kind is None:     # pamäť viazaná počtom súbežných spracovaní, nie len týmto telom
                 self.close_connection = True
                 return self._send(503, {"error": "busy"})
             try:    # povolenie platí až do odpovede: `body` žije aj počas čakania na zámok v `gw.ingest`
                 try:
-                    if self.headers.get("X-Gzip") == "1" or self.headers.get("Content-Encoding") == "gzip":
+                    if is_gzip:
                         d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                        raw = d.decompress(raw, MAX_JSON)
-                        if d.unconsumed_tail:
-                            return self._send(413, {"error": "decompressed_size"})
-                        if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
-                            return self._send(400, {"error": "incomplete_gzip"})
+                        if parse_kind == "heavy":
+                            raw = d.decompress(raw, MAX_JSON)
+                            if d.unconsumed_tail:
+                                return self._send(413, {"error": "decompressed_size"})
+                            if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                                return self._send(400, {"error": "incomplete_gzip"})
+                        else:
+                            # Ohraničená 1. fáza gunzip (<= HEAVY_DECOMPRESSED_BYTES + 1 B) PRED upgrade_to_heavy(),
+                            # aby čakajúca gzip bomba nikdy nedržala v RAM až MAX_JSON (96 MiB) pred pridelením slotu.
+                            first_limit = min(MAX_JSON, HEAVY_DECOMPRESSED_BYTES + 1)
+                            head = d.decompress(raw, first_limit)
+                            del raw
+                            if d.unconsumed_tail or len(head) > HEAVY_DECOMPRESSED_BYTES:
+                                upgraded = admission.upgrade_to_heavy(bucket, parse_kind, timeout=2.0)
+                                if upgraded is None:
+                                    self.close_connection = True
+                                    return self._send(503, {"error": "busy"})
+                                parse_kind = upgraded
+                                tail_limit = MAX_JSON - len(head)
+                                if d.unconsumed_tail and tail_limit <= 0:
+                                    return self._send(413, {"error": "decompressed_size"})
+                                tail = d.decompress(d.unconsumed_tail, tail_limit) if d.unconsumed_tail else b""
+                                if d.unconsumed_tail:
+                                    return self._send(413, {"error": "decompressed_size"})
+                                if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                                    return self._send(400, {"error": "incomplete_gzip"})
+                                raw = head + tail if tail else head
+                                del head, tail
+                            else:
+                                if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                                    return self._send(400, {"error": "incomplete_gzip"})
+                                raw = head
+                                del head
+                    elif parse_kind != "heavy" and len(raw) > HEAVY_DECOMPRESSED_BYTES:
+                        upgraded = admission.upgrade_to_heavy(bucket, parse_kind, timeout=2.0)
+                        if upgraded is None:
+                            self.close_connection = True
+                            return self._send(503, {"error": "busy"})
+                        parse_kind = upgraded
                     nodes = raw.count(b",") + raw.count(b"[") + raw.count(b"{")
                     if nodes > MAX_NODES:   # bajtový strop nestačí: husté malé hodnoty žerú pamäť násobne
                         return self._send(413, {"error": "too_many_nodes", "max": MAX_NODES})
@@ -2100,12 +2451,13 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                 if len(items) > MAX_ITEMS:      # starý panel by zvyšok ticho zahodil; tu je strata viditeľná
                     return self._send(413, {"error": "too_many_items", "max": MAX_ITEMS})
                 res = gw.ingest(items, automat)
+                del body, items
                 if res["rejected"].get("denial_not_persisted"):     # 2xx by automatovi dovolilo zmazať záznam
                     res["ok"] = False
                     return self._send(503, {"error": "denial_not_persisted", **res})
                 self._send(200, res)
             finally:
-                parses.release()
+                admission.release_parse(bucket, parse_kind)
 
     return GatewayHTTPServer((host, port), Handler)
 

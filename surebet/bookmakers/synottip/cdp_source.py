@@ -42,12 +42,14 @@ Wave 2B správanie (fail closed; dôkazy v `surebet/bookmakers/synottip/tests_wa
     nezmení nič, úspech zneplatní živé riadky v čase capture stránky.
 """
 from __future__ import annotations
+import hashlib
 import json
 import math
 import re
+import threading
 import time
-from collections import Counter
-from dataclasses import replace
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, replace
 from collections.abc import Callable, Sequence
 from typing import Any, Mapping
 
@@ -55,7 +57,8 @@ from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item, market_times
 from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
-from ..tipos.api import MAX_GAME_ID, ApiError, available, decode, walk
+from ..tipos.api import (MAX_GAME_ID, ApiError, available, decode, decode_event_bytes,
+                         decode_raw_events, walk, walk_raw)
 from . import INFO, mapping
 
 SITE = "synottip"
@@ -76,6 +79,77 @@ _EVENTS = "GetWebStandardEvents"
 _EXT = "GetWebStandardEventExt"
 _API = "/WebServices/Api/SportsBettingService.svc/"
 _WCF_DATE = re.compile(r"/Date\(([0-9]{13})\+0100\)/")
+_RAW_CACHE_MAX = 8192
+_FIXTURE_SLOTS = Fixture.__slots__
+_OBJ_NEW = object.__new__
+_OBJ_SET = object.__setattr__
+
+
+@dataclass(frozen=True, slots=True)
+class _RawEventHit:
+    """Bezstratová per-event cache pre bajtovo zhodný surový protobuf `Event` (v rámci jedného `CaptureSource`)."""
+    fid: str
+    is_live: bool
+    fixture: Fixture | None
+
+
+def _path_key(path: tuple[Mapping[str, Any], ...]) -> tuple[tuple[Any, Any], ...]:
+    return tuple((b.get("Id"), b.get("Name")) if isinstance(b, Mapping) else (None, None) for b in path)
+
+
+def _clone_fixture_times(fx: Fixture, confirmed_at: float, observed_at: float,
+                         markets: tuple[Market, ...]) -> Fixture:
+    if type(fx) is not Fixture:
+        return replace(fx, confirmed_at=confirmed_at, observed_at=observed_at, markets=markets)
+    out = _OBJ_NEW(Fixture)
+    for slot in _FIXTURE_SLOTS:
+        _OBJ_SET(out, slot, getattr(fx, slot))
+    _OBJ_SET(out, "confirmed_at", confirmed_at)
+    _OBJ_SET(out, "observed_at", observed_at)
+    _OBJ_SET(out, "markets", markets)
+    return out
+
+
+def _restamp_markets(markets: tuple[Market, ...], at: float) -> tuple[Market, ...]:
+    return tuple(
+        Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics, m.note,
+               at, m.source_ts, m.transport, at, m.max_age, m.extra)
+        if type(m) is Market else replace(m, confirmed_at=at, observed_at=at)
+        for m in markets
+    )
+
+
+def _restamp_fixture(fx: Fixture, at: float) -> Fixture:
+    return _clone_fixture_times(fx, at, at, _restamp_markets(fx.markets, at))
+
+
+def _same_fixture_content(a: Fixture, b: Fixture) -> bool:
+    """Porovnanie štruktúry a cien `Fixture` okrem `confirmed_at`/`observed_at` (bez alokácie kópií)."""
+    if a is b:
+        return True
+    if (a.id != b.id or a.name != b.name or a.sport_raw != b.sport_raw or a.max_age != b.max_age
+            or a.sport != b.sport or a.competition != b.competition or a.competition_id != b.competition_id
+            or a.home != b.home or a.away != b.away or a.start != b.start or a.live != b.live
+            or a.status != b.status or a.complete != b.complete or a.declared_markets != b.declared_markets
+            or a.source_ts != b.source_ts or a.url != b.url or a.score != b.score or a.clock != b.clock
+            or a.refs != b.refs or a.squad != b.squad or a.identity_conflict != b.identity_conflict
+            or a.participant_ids != b.participant_ids or a.identity_extra_refs != b.identity_extra_refs
+            or a.identity_extra_headers != b.identity_extra_headers):
+        return False
+    am, bm = a.markets, b.markets
+    if am is bm:
+        return True
+    if len(am) != len(bm):
+        return False
+    for ma, mb in zip(am, bm):
+        if ma is mb:
+            continue
+        if (ma.id != mb.id or ma.name != mb.name or ma.type_id != mb.type_id or ma.status != mb.status
+                or ma.semantics != mb.semantics or ma.note != mb.note or ma.source_ts != mb.source_ts
+                or ma.transport != mb.transport or ma.max_age != mb.max_age
+                or (ma.selections is not mb.selections and ma.selections != mb.selections)):
+            return False
+    return True
 
 
 def _stamp(fx: Fixture) -> Fixture:
@@ -83,8 +157,15 @@ def _stamp(fx: Fixture) -> Fixture:
     Bez explicitného času by trh po merge spadol na fixture.confirmed_at novšieho pozorovania a jeho
     čerstvosť by sa nafukovala každým zoznamom, v ktorom nie je. Trh sa v capture potvrdil svojou
     prítomnosťou – čas je doložený, nie vymyslený."""
-    return replace(fx, markets=tuple(replace(m, confirmed_at=m.confirmed_at if m.confirmed_at is not None else fx.confirmed_at)
-                                     for m in fx.markets))
+    at = fx.confirmed_at
+    mkts = tuple(
+        Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics, m.note,
+               m.observed_at, m.source_ts, m.transport,
+               m.confirmed_at if m.confirmed_at is not None else at, m.max_age, m.extra)
+        if type(m) is Market else replace(m, confirmed_at=m.confirmed_at if m.confirmed_at is not None else at)
+        for m in fx.markets
+    )
+    return _clone_fixture_times(fx, fx.confirmed_at, fx.observed_at, mkts)
 
 
 _REVIEW_BUDGET = 8192          # strop JSON `market_review` v status: rozpočet drží dôkazy malé aj bez brány;
@@ -191,8 +272,11 @@ class CaptureSource:
     info = INFO
 
     def __init__(self, clock: Callable[[], float] = time.time,
-                 freshness_policy: PrematchFreshnessPolicy | None = None) -> None:
+                 freshness_policy: PrematchFreshnessPolicy | None = None,
+                 *, fast_path: bool = True) -> None:
+        self._lock = threading.RLock()
         self._clock = clock
+        self._fast_path = bool(fast_path)
         if freshness_policy is None:
             cfg = load_bookmaker_config().get(SITE)
             freshness_policy = cfg.freshness if cfg is not None else DEFAULT_PREMATCH_POLICY
@@ -213,7 +297,10 @@ class CaptureSource:
         self._adv_games: dict[str, list[int]] = {}            # CategoryID -> AvailableGames (dôkaz ponuky športu)
         self._extra_games: dict[str, tuple[int, ...]] = {}    # CategoryID -> ponúkané typy, o ktoré nežiadame
         self._held: dict[str, set[str]] = {}                  # zápas -> trhy z detailu, ktoré zoznam nepotvrdil
-        self._tokens: dict[str, tuple[Fixture, Fixture, tuple[tuple[str, float], ...]]] = {}  # zápas -> (Fixture, token bez časov, časy trhov)
+        self._tokens: dict[str, tuple[Fixture, int, tuple[tuple[str, float], ...] | None]] = {}  # zápas -> (Fixture, struct_ver, časy trhov)
+        self._ver_seq = 0
+        self._raw_cache: OrderedDict[tuple[Any, int, bytes], _RawEventHit] = OrderedDict()
+        self._raw_keys_by_fid: dict[str, set[tuple[Any, int, bytes]]] = {}
         self._complete_at: dict[str, float] = {}              # zápas -> capture posledného ÚPLNÉHO pozorovania
         self._tombstones: dict[str, float] = {}               # zápas -> capture odstránenia/odchodu do LIVE
         self._live_invalidated: Counter[str] = Counter()      # dôvod -> koľko zápasov zneplatnil dôkaz IsLive
@@ -235,7 +322,8 @@ class CaptureSource:
         v `OverlapEntry.priority_multiplier`) – zdroj nikdy nespájva zápasy naprieč stávkovkami
         sám; nediagnostické návestie sa neuplatní, lebo diagnostic záznamy majú multiplier 1.0.
         """
-        self._overlap_entries = entries if isinstance(entries, dict) else None
+        with self._lock:
+            self._overlap_entries = entries if isinstance(entries, dict) else None
 
     def _ttl(self) -> float:
         """Kandidátske PREMATCH TTL podľa zdieľanej politiky (legacy 360 s / unified_300s 300 s)."""
@@ -244,44 +332,78 @@ class CaptureSource:
     def _mutated(self) -> None:
         self._mutations += 1
 
+    def _cache_evict_fid(self, fid: str) -> None:
+        keys = self._raw_keys_by_fid.pop(fid, None)
+        if keys:
+            for k in keys:
+                self._raw_cache.pop(k, None)
+
+    def _cache_put(self, fid: str, key: tuple[Any, int, bytes], hit: _RawEventHit) -> None:
+        mode = (hit.is_live, bool(hit.fixture is not None and hit.fixture.complete))
+        fkeys = self._raw_keys_by_fid.get(fid)
+        if fkeys:
+            # Zmenený zápas rovnakého druhu (úplný/čiastočný/live) alebo prechod live/prematch okamžite uvoľní predošlú snímku.
+            stale = [
+                k for k in fkeys
+                if k != key and (prev := self._raw_cache.get(k)) is not None
+                and (prev.is_live != hit.is_live
+                     or (prev.is_live, bool(prev.fixture is not None and prev.fixture.complete)) == mode)
+            ]
+            for k in stale:
+                fkeys.discard(k)
+                self._raw_cache.pop(k, None)
+        else:
+            fkeys = self._raw_keys_by_fid[fid] = set()
+        fkeys.add(key)
+        self._raw_cache[key] = hit
+        self._raw_cache.move_to_end(key)
+        while len(self._raw_cache) > _RAW_CACHE_MAX:
+            old_key, old_hit = self._raw_cache.popitem(last=False)
+            okeys = self._raw_keys_by_fid.get(old_hit.fid)
+            if okeys is not None:
+                okeys.discard(old_key)
+                if not okeys:
+                    del self._raw_keys_by_fid[old_hit.fid]
+
     # ------------------------------------------------------------------ vstup
     def accept(self, item: Mapping[str, Any]) -> str | None:
         """None = spotrebované; inak krátky stabilný kód zamietnutia (nikdy nevyniká)."""
-        try:
-            kind = self._route(item)
-            if kind is None:
-                return self._reject("unknown_url")
-            raw_at = item.get("captured_at")
-            if raw_at is None:
-                at = float(self._clock())
-            elif isinstance(raw_at, bool) or not isinstance(raw_at, (int, float)):
-                return self._reject("bad_capture_time")
-            else:
-                try:
-                    at = float(raw_at)
-                except OverflowError:
+        with self._lock:
+            try:
+                kind = self._route(item)
+                if kind is None:
+                    return self._reject("unknown_url")
+                raw_at = item.get("captured_at")
+                if raw_at is None:
+                    at = float(self._clock())
+                elif isinstance(raw_at, bool) or not isinstance(raw_at, (int, float)):
                     return self._reject("bad_capture_time")
-            if not math.isfinite(at) or at <= 0 or at > self._clock() + 300.0:
-                return self._reject("bad_capture_time")
-            raw = item.get("data")
-            if not isinstance(raw, Mapping):
-                return self._reject("not_json")
-            value = raw.get("ReturnValue")
-            if not isinstance(value, str) or not value:
-                return self._reject("parse_error")
-            if kind == _EVENTS:
-                scope, problem = _scope(_body(item))
-                if problem:
-                    return self._reject("bad_game_ids", problem)
-                self._events(value, item, at, scope)
-            else:
-                self._detail(value, item, at)
-            self._accepted += 1
-            # Requeued starší upload nesmie posunúť horizont prunovania dozadu.
-            self._last_accept = at if self._last_accept is None else max(self._last_accept, at)
-            return None
-        except Exception as exc:                                    # noqa: BLE001 – zlá dávka nespadne
-            return self._reject("parse_error", f"{type(exc).__name__}: {exc}"[:120])
+                else:
+                    try:
+                        at = float(raw_at)
+                    except OverflowError:
+                        return self._reject("bad_capture_time")
+                if not math.isfinite(at) or at <= 0 or at > self._clock() + 300.0:
+                    return self._reject("bad_capture_time")
+                raw = item.get("data")
+                if not isinstance(raw, Mapping):
+                    return self._reject("not_json")
+                value = raw.get("ReturnValue")
+                if not isinstance(value, str) or not value:
+                    return self._reject("parse_error")
+                if kind == _EVENTS:
+                    scope, problem = _scope(_body(item))
+                    if problem:
+                        return self._reject("bad_game_ids", problem)
+                    self._events(value, item, at, scope)
+                else:
+                    self._detail(value, item, at)
+                self._accepted += 1
+                # Requeued starší upload nesmie posunúť horizont prunovania dozadu.
+                self._last_accept = at if self._last_accept is None else max(self._last_accept, at)
+                return None
+            except Exception as exc:                                    # noqa: BLE001 – zlá dávka nespadne
+                return self._reject("parse_error", f"{type(exc).__name__}: {exc}"[:120])
 
     def _route(self, item: Mapping[str, Any]) -> str | None:
         host = str(item.get("host") or "")
@@ -303,13 +425,12 @@ class CaptureSource:
 
     def _events(self, value: str, item: Mapping[str, Any], at: float, scope: tuple[int, ...] | None = None) -> None:
         # schemas: zoznam = "Events" (EventTree pole 1), detail = "Ext" (Event pole 1)
-        data = decode({"ReturnValue": value}, "Events")
-        if data is None:
-            raise ApiError("Events: chýba protobuf snímka")
-        tree = data.get("EventTree")
         body = _body(item)
         cat = str(body.get("CategoryID") or "")
         if "From" in body or "To" in body:
+            data = decode({"ReturnValue": value}, "Events")
+            if data is None:
+                raise ApiError("Events: chýba protobuf snímka")
             try:
                 self._filtered_events(body, cat, data, at, scope)
             except ApiError as exc:
@@ -320,7 +441,29 @@ class CaptureSource:
                                            "ok": prior.get("ok", 0), "failed": prior.get("failed", 0) + 1}
                 raise
             return
-        rows = list(walk(tree))
+        if not self._fast_path:
+            data = decode({"ReturnValue": value}, "Events")
+            if data is None:
+                raise ApiError("Events: chýba protobuf snímka")
+            rows: list[Any] = list(walk(data.get("EventTree")))
+            resolved = None
+        else:
+            data = decode_raw_events({"ReturnValue": value}, "Events")
+            if data is None:
+                raise ApiError("Events: chýba protobuf snímka")
+            rows = list(walk_raw(data.get("EventTree")))
+            # Fáza A (atomická): dekóduj všetky cache-miss zápasy PRED mutáciou stavu stránky/dávky,
+            # aby poškodený protobuf v strede stránky odmietol celú odpoveď rovnako ako plný `decode()`.
+            sha256 = hashlib.sha256
+            raw_cache = self._raw_cache
+            resolved = []
+            for path, raw_ev in rows:
+                key = (_path_key(path), len(raw_ev), sha256(raw_ev).digest())
+                hit = raw_cache.get(key)
+                if hit is not None:
+                    resolved.append((path, key, hit, None))
+                else:
+                    resolved.append((path, key, None, decode_event_bytes(raw_ev)))
         if scope is not None:
             self._requested[cat] = scope
         advertised = available(data)                  # dôkaz, ktoré typy trhov šport naozaj ponúka
@@ -353,19 +496,46 @@ class CaptureSource:
                 previous_filter.pop("rows", None)
         seen: set[str] = set()
         # športy stromu: prvok cesty je šport; ten istý zápas v dvoch stránkach = duplikát (novší capture platí)
-        for path, event in rows:
-            fid = mapping._clean_id(event.get("Id"))
-            if fid is None:
-                continue
-            if state is not None and fid in state["seen"]:
-                self._dupes[cat] += 1
-            seen.add(fid)
-            if event.get("IsLive"):
-                # Zápas už beží: PREMATCH kópia z času pred odchodom do LIVE je nepoužiteľná okamžite,
-                # nie až po expirácii TTL. Platí aj pre stránku staršej dávky – capture je doložený.
-                self._invalidate_live(fid, at, "list")
-                continue
-            self._ingest(path, event, at, transport="rest:event", cat=cat)
+        if resolved is None:
+            for path, event in rows:
+                fid = mapping._clean_id(event.get("Id"))
+                if fid is None:
+                    continue
+                if state is not None and fid in state["seen"]:
+                    self._dupes[cat] += 1
+                seen.add(fid)
+                if event.get("IsLive"):
+                    # Zápas už beží: PREMATCH kópia z času pred odchodom do LIVE je nepoužiteľná okamžite,
+                    # nie až po expirácii TTL. Platí aj pre stránku staršej dávky – capture je doložený.
+                    self._invalidate_live(fid, at, "list")
+                    continue
+                self._ingest(path, event, at, transport="rest:event", cat=cat)
+        else:
+            for path, key, hit, event in resolved:
+                if hit is not None:
+                    fid = hit.fid
+                    if state is not None and fid in state["seen"]:
+                        self._dupes[cat] += 1
+                    seen.add(fid)
+                    if hit.is_live:
+                        self._invalidate_live(fid, at, "list")
+                        if key in self._raw_cache:
+                            self._raw_cache.move_to_end(key)
+                        continue
+                    self._apply_raw_hit(hit, key, at, cat)
+                else:
+                    fid = mapping._clean_id(event.get("Id"))
+                    if fid is None:
+                        continue
+                    if state is not None and fid in state["seen"]:
+                        self._dupes[cat] += 1
+                    seen.add(fid)
+                    if event.get("IsLive"):
+                        self._invalidate_live(fid, at, "list")
+                        if fid not in self._fixtures:
+                            self._cache_put(fid, key, _RawEventHit(fid, True, None))
+                        continue
+                    self._apply_raw_miss(path, event, key, at, cat)
         total = data.get("UnpaginatedEventCount")
         declared = isinstance(total, int) and total >= 0
         if declared and not stale_pass:
@@ -501,6 +671,7 @@ class CaptureSource:
                 self._fixtures.pop(fid, None)
                 self._held.pop(fid, None)
                 self._complete_at.pop(fid, None)
+                self._cache_evict_fid(fid)
                 self._tombstones[fid] = max(at, self._tombstones.get(fid, 0.0))
                 self._mutated()
 
@@ -520,22 +691,57 @@ class CaptureSource:
             self._cats.pop(fid, None)
             self._held.pop(fid, None)
             self._complete_at.pop(fid, None)
+            self._cache_evict_fid(fid)
             self._mutated()
 
     def _detail(self, value: str, item: Mapping[str, Any], at: float) -> None:
-        data = decode({"ReturnValue": value}, "Ext")
+        if not self._fast_path:
+            data = decode({"ReturnValue": value}, "Ext")
+            if data is None:
+                raise ApiError("Ext: chýba protobuf snímka")
+            ev_wrap = data.get("Event")
+            rows = list(walk(ev_wrap.get("EventTree") if isinstance(ev_wrap, Mapping) else None))
+            wanted = _body(item).get("EventID")
+            if len(rows) != 1 or not str(wanted).isdecimal() or str(rows[0][1].get("Id")) != str(wanted):
+                raise ApiError("Ext: odpoveď neobsahuje práve žiadaný zápas")
+            path, event = rows[0]
+            if event.get("IsLive"):
+                self._invalidate_live(str(event["Id"]), at, "detail")
+                return
+            self._ingest(path, event, at, transport="rest:event", detail=True)
+            return
+        data = decode_raw_events({"ReturnValue": value}, "Ext")
         if data is None:
             raise ApiError("Ext: chýba protobuf snímka")
         ev_wrap = data.get("Event")
-        rows = list(walk(ev_wrap.get("EventTree") if isinstance(ev_wrap, Mapping) else None))
+        raw_rows = list(walk_raw(ev_wrap.get("EventTree") if isinstance(ev_wrap, Mapping) else None))
         wanted = _body(item).get("EventID")
-        if len(rows) != 1 or not str(wanted).isdecimal() or str(rows[0][1].get("Id")) != str(wanted):
+        wanted_str = str(wanted)
+        if len(raw_rows) != 1 or not wanted_str.isdecimal():
             raise ApiError("Ext: odpoveď neobsahuje práve žiadaný zápas")
-        path, event = rows[0]
-        if event.get("IsLive"):
-            self._invalidate_live(str(event["Id"]), at, "detail")
+        path, raw_ev = raw_rows[0]
+        key = (_path_key(path), len(raw_ev), hashlib.sha256(raw_ev).digest())
+        hit = self._raw_cache.get(key)
+        if hit is not None:
+            if hit.fid != wanted_str:
+                raise ApiError("Ext: odpoveď neobsahuje práve žiadaný zápas")
+            if hit.is_live:
+                self._invalidate_live(hit.fid, at, "detail")
+                if key in self._raw_cache:
+                    self._raw_cache.move_to_end(key)
+                return
+            self._apply_raw_hit(hit, key, at, "")
             return
-        self._ingest(path, event, at, transport="rest:event", detail=True)
+        event = decode_event_bytes(raw_ev, depth=7)
+        if str(event.get("Id")) != wanted_str:
+            raise ApiError("Ext: odpoveď neobsahuje práve žiadaný zápas")
+        if event.get("IsLive"):
+            self._invalidate_live(wanted_str, at, "detail")
+            fid = mapping._clean_id(event.get("Id"))
+            if fid is not None and fid not in self._fixtures:
+                self._cache_put(fid, key, _RawEventHit(fid, True, None))
+            return
+        self._apply_raw_miss(path, event, key, at, "")
 
     def _map(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float) -> Fixture:
         sport_raw = str((path[0].get("Name") if path else "") or "")
@@ -548,6 +754,58 @@ class CaptureSource:
     def _ingest(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float,
                 transport: str, detail: bool = False, cat: str = "") -> None:
         self._apply(self._map(path, event, at), cat)
+
+    def _is_pure_complete(self, fid: str, stored: Fixture | None, expected_markets: int, at: float) -> bool:
+        """True len vtedy, keď `stored` je presne aktuálna úplná snímka (žiadne novšie overlay/držané trhy)."""
+        return (stored is not None and stored.complete and stored.confirmed_at == at
+                and stored.observed_at == at and len(stored.markets) == expected_markets
+                and fid not in self._held
+                and all(m.confirmed_at == at and m.observed_at == at for m in stored.markets))
+
+    def _apply_raw_hit(self, hit: _RawEventHit, cache_key: tuple[Any, int, bytes], at: float, cat: str) -> None:
+        template = hit.fixture
+        assert template is not None
+        fid = hit.fid
+        if at <= self._tombstones.get(fid, 0.0):
+            return
+        if cat:
+            self._cats.setdefault(fid, set()).add(cat)
+        proven = template.complete
+        if proven and at <= self._complete_at.get(fid, 0.0):
+            return
+        old = self._fixtures.get(fid)
+        if old is template and proven and at > old.confirmed_at and fid not in self._held:
+            # Bajtovo zhodný surový protobuf `Event` a nezmenený úplný stav: priamy restamp bez `_merged`.
+            new_mkts = _restamp_markets(old.markets, at)
+            new_fx = _clone_fixture_times(old, at, at, new_mkts)
+            self._fixtures[fid] = new_fx
+            self._complete_at[fid] = at
+            self._mutated()
+            self._sports[old.sport_raw] += 1
+            tok = self._tokens.get(fid)
+            if tok is not None and tok[0] is old:
+                self._tokens[fid] = (new_fx, tok[1], None)
+            if cache_key in self._raw_cache:
+                self._raw_cache[cache_key] = _RawEventHit(fid, False, new_fx)
+                self._raw_cache.move_to_end(cache_key)
+            return
+        self._apply(_restamp_fixture(template, at), cat)
+        stored = self._fixtures.get(fid)
+        if cache_key in self._raw_cache:
+            if proven and self._is_pure_complete(fid, stored, len(template.markets), at):
+                self._raw_cache[cache_key] = _RawEventHit(fid, False, stored)
+            self._raw_cache.move_to_end(cache_key)
+
+    def _apply_raw_miss(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any],
+                        cache_key: tuple[Any, int, bytes], at: float, cat: str) -> None:
+        fx = self._map(path, event, at)
+        before = self._mutations
+        self._apply(fx, cat)
+        if self._mutations == before:
+            return
+        stored = self._fixtures.get(fx.id)
+        tmpl = stored if (fx.complete and self._is_pure_complete(fx.id, stored, len(fx.markets), at)) else fx
+        self._cache_put(fx.id, cache_key, _RawEventHit(fx.id, False, tmpl))
 
     def _apply(self, fx: Fixture, cat: str) -> None:
         at = fx.confirmed_at
@@ -609,6 +867,7 @@ class CaptureSource:
             self._cats.pop(fid, None)
             self._held.pop(fid, None)
             self._complete_at.pop(fid, None)
+            self._cache_evict_fid(fid)
             self._mutated()
         # Tombstone potrebný nie je pri capture, ktorý je sám pred horizontom: také pozorovanie by si
         # zápas pridalo len s expirovanými časmi a ďalšie koleso ho zasa odreže (bezpečné zabudnutie).
@@ -619,30 +878,42 @@ class CaptureSource:
             del self._complete_at[fid]
 
     def collect(self) -> list[Batch]:
-        self._prune()
-        # Explicitné potvrdenie držaného trhu sa musí preniesť, aj keď sa ceny nezmenili.
-        items = []
-        for fx in self._fixtures.values():
-            cached = self._tokens.get(fx.id)
-            if cached is None or cached[0] is not fx:    # token sa skladá len pre zmenený zápas (pump beží každú sekundu)
-                # Časy potvrdenia trhov idú cez `market_confirmed` (čitatelia mc=1), nie celým zápasom:
-                # pri ~2 400 zápasoch by každé kolo zoznamu poslalo 60–120 MB a dávky by nestíhali health TTL.
-                cached = (fx, replace(fx, confirmed_at=0.0, observed_at=0.0,
-                                      markets=tuple(replace(m, observed_at=0.0, confirmed_at=0.0) for m in fx.markets)),
-                          market_times(fx))
-                self._tokens[fx.id] = cached
-            items.append(Item(fx.id, cached[1], fx.confirmed_at, lambda fx=fx: fx, cached[2]))
-        for fid in [fid for fid in self._tokens if fid not in self._fixtures]:
-            del self._tokens[fid]
-        health = Health(bool(self._fixtures), "ok" if self._fixtures else "syncing",
-                        () if self._fixtures else ("zatiaľ žiadna spotrebovaná odpoveď",), 30.0)
-        declared = {"fixtures": sum(self._declared_cat.values())} if self._declared_cat else {"fixtures": len(self._fixtures)}
-        coverage = Coverage(declared, self._pending(), self._complete_flag(), self._gaps())
-        return [self._builder.build(items, health, coverage)]
+        with self._lock:
+            self._prune()
+            # Explicitné potvrdenie držaného trhu sa musí preniesť, aj keď sa ceny nezmenili.
+            items = []
+            for fx in self._fixtures.values():
+                cached = self._tokens.get(fx.id)
+                if cached is None:
+                    self._ver_seq += 1
+                    cached = (fx, self._ver_seq, market_times(fx))
+                    self._tokens[fx.id] = cached
+                elif cached[0] is not fx:
+                    # Časy potvrdenia trhov idú cez `market_confirmed` (čitatelia mc=1), nie celým zápasom:
+                    # `struct_ver` sa zvýši len pri zmene štruktúry/cien (bez alokácie kópií `Fixture`/`Market`).
+                    if _same_fixture_content(cached[0], fx):
+                        ver = cached[1]
+                    else:
+                        self._ver_seq += 1
+                        ver = self._ver_seq
+                    cached = (fx, ver, market_times(fx))
+                    self._tokens[fx.id] = cached
+                elif cached[2] is None:
+                    cached = (fx, cached[1], market_times(fx))
+                    self._tokens[fx.id] = cached
+                items.append(Item(fx.id, cached[1], fx.confirmed_at, lambda fx=fx: fx, cached[2]))
+            for fid in [fid for fid in self._tokens if fid not in self._fixtures]:
+                del self._tokens[fid]
+            health = Health(bool(self._fixtures), "ok" if self._fixtures else "syncing",
+                            () if self._fixtures else ("zatiaľ žiadna spotrebovaná odpoveď",), 30.0)
+            declared = {"fixtures": sum(self._declared_cat.values())} if self._declared_cat else {"fixtures": len(self._fixtures)}
+            coverage = Coverage(declared, self._pending(), self._complete_flag(), self._gaps())
+            return [self._builder.build(items, health, coverage)]
 
     def resync(self, source: str) -> None:
-        if source == SOURCE:
-            self._builder.reset()
+        with self._lock:
+            if source == SOURCE:
+                self._builder.reset()
 
     def plan(self, now: float, peers: Sequence[Any] = ()) -> dict[str, Any]:
         """{wanted, hot} v tvare tipos.mjs `ids(kind)`: plan[kind]['synottip'].
@@ -654,38 +925,39 @@ class CaptureSource:
         a poradie nezmenia). Overlap mení len PORADIE v rámci rovnakého počtu plánovaných detailov
         – žiadne nové ani zrýchlené upstream požiadavky (F2 default aj rozpočet sa nemenia).
         `candidate_ttl_sec`/`freshness_mode` sú informatívne dôkazy zdieľanej politiky."""
-        overlap = self._overlap_entries or {}
+        with self._lock:
+            overlap = self._overlap_entries or {}
 
-        def overlap_key(f: Fixture) -> tuple:
-            """(0,…) pre záznamy so zrýchlením; vnútri aktívny arb, skorý štart, menší multiplier.
-            (1,…) = pozadie v pôvodnom poradí čerstvosti – nespárované zápasy nikdy nehladujú,
-            lebo sa len odsunú za overené, nie z fronty navždy (lateness výber v kolektore)."""
-            e = overlap.get(f.id)
-            if not e:
-                return (1, 0.0, 0.0, 0.0)
-            mult = e.get("multiplier")
-            if not isinstance(mult, (int, float)) or mult >= 1.0:
-                return (1, 0.0, 0.0, 0.0)
-            start_in = (f.start - now) if f.start is not None else math.inf
-            return (0, 0.0 if e.get("active_arb_candidate") else 1.0, float(mult), start_in)
+            def overlap_key(f: Fixture) -> tuple:
+                """(0,…) pre záznamy so zrýchlením; vnútri aktívny arb, skorý štart, menší multiplier.
+                (1,…) = pozadie v pôvodnom poradí čerstvosti – nespárované zápasy nikdy nehladujú,
+                lebo sa len odsunú za overené, nie z fronty navždy (lateness výber v kolektore)."""
+                e = overlap.get(f.id)
+                if not e:
+                    return (1, 0.0, 0.0, 0.0)
+                mult = e.get("multiplier")
+                if not isinstance(mult, (int, float)) or mult >= 1.0:
+                    return (1, 0.0, 0.0, 0.0)
+                start_in = (f.start - now) if f.start is not None else math.inf
+                return (0, 0.0 if e.get("active_arb_candidate") else 1.0, float(mult), start_in)
 
-        fixtures = sorted((f for f in self._fixtures.values() if f.start is None or f.start >= now),
-                          key=lambda f: (overlap_key(f), -(f.confirmed_at or 0.0)))
-        # Priorita (bounded): zápas športu, ktorý v ponuke hlási typ trhu, o ktorý nežiadame, ide na detail
-        # skôr (20 s pruh namiesto 60 s) – detail môže tie trhy priniesť. `hot` ostáva podľa čerstvosti
-        # (zápasy blízko surebetu), takže 6 s pruh sa nemení a počet požiadaviek nerastie.
-        priority = [f.id for f in fixtures
-                    if any(cat in self._extra_games for cat in self._cats.get(f.id, ()))][:PRIORITY_MAX]
-        front = set(priority)
-        plan = {"wanted": priority + [f.id for f in fixtures if f.id not in front],
-                "hot": [f.id for f in fixtures[:60]],
-                "candidate_ttl_sec": self._ttl(), "freshness_mode": self._freshness.mode}
-        full_pass = {cat: s["pass"] for cat, s in sorted(self._passes.items()) if s["complete"] is True}
-        if full_pass:
-            plan["full_pass"] = full_pass
-        if self._filtered:
-            plan["filtered_pass"] = {cat: [s["full_pass"], s["mode"]] for cat, s in self._filtered.items()}
-        return plan
+            fixtures = sorted((f for f in self._fixtures.values() if f.start is None or f.start >= now),
+                              key=lambda f: (overlap_key(f), -(f.confirmed_at or 0.0)))
+            # Priorita (bounded): zápas športu, ktorý v ponuke hlási typ trhu, o ktorý nežiadame, ide na detail
+            # skôr (20 s pruh namiesto 60 s) – detail môže tie trhy priniesť. `hot` ostáva podľa čerstvosti
+            # (zápasy blízko surebetu), takže 6 s pruh sa nemení a počet požiadaviek nerastie.
+            priority = [f.id for f in fixtures
+                        if any(cat in self._extra_games for cat in self._cats.get(f.id, ()))][:PRIORITY_MAX]
+            front = set(priority)
+            plan = {"wanted": priority + [f.id for f in fixtures if f.id not in front],
+                    "hot": [f.id for f in fixtures[:60]],
+                    "candidate_ttl_sec": self._ttl(), "freshness_mode": self._freshness.mode}
+            full_pass = {cat: s["pass"] for cat, s in sorted(self._passes.items()) if s["complete"] is True}
+            if full_pass:
+                plan["full_pass"] = full_pass
+            if self._filtered:
+                plan["filtered_pass"] = {cat: [s["full_pass"], s["mode"]] for cat, s in self._filtered.items()}
+            return plan
 
     def _market_review(self) -> list:
         """Stavové dopyty nemajú opakovane prechádzať celú ponuku pod zámkom brány."""
@@ -698,31 +970,32 @@ class CaptureSource:
         return rows
 
     def status(self) -> dict:
-        f2 = {}
-        for cat, s in sorted(self._passes.items()):
-            filtered = self._filtered.get(cat, {})
-            f2[cat] = {"full_at": self._full_at.get(cat, 0.0), "full": self._full_counts[cat],
-                       "partial": self._partial_counts[cat] + self._aborted[cat],
-                       "filtered": filtered.get("ok", 0), "fallback": filtered.get("failed", 0),
-                       "mode": filtered.get("mode", "full"), "reason": filtered.get("reason")}
-        return {"accepted": self._accepted, "rejected": dict(self._rejected),
-                "last_accept_at": self._last_accept, "fixtures": len(self._fixtures),
-                "markets": sum(len(f.markets) for f in self._fixtures.values()),
-                "selections": sum(len(m.selections) for f in self._fixtures.values() for m in f.markets),
-                "sports": {k: v for k, v in self._sports.most_common()},
-                "passes": {cat: {"pass": s["pass"], "pages": s["pages"], "complete": s["complete"]}
-                           for cat, s in sorted(self._passes.items())},
-                "f2": f2,
-                "dupes": dict(self._dupes),
-                "requested_games": {cat: list(ids) for cat, ids in sorted(self._requested.items())},
-                "available_games": {cat: ids for cat, ids in sorted(self._adv_games.items())},
-                "detail_priority": {cat: list(ids) for cat, ids in sorted(self._extra_games.items())},
-                "held_markets": {fid: len(ids) for fid, ids in sorted(self._held.items())},
-                "live_invalidated": dict(self._live_invalidated),
-                "tombstones": len(self._tombstones),
-                "freshness_mode": self._freshness.mode, "candidate_ttl_sec": self._ttl(),
-                "market_review": self._market_review(),
-                "last_error": self._last_error, "site": SITE, "source": SOURCE, "bookmaker": INFO.bookmaker}
+        with self._lock:
+            f2 = {}
+            for cat, s in sorted(self._passes.items()):
+                filtered = self._filtered.get(cat, {})
+                f2[cat] = {"full_at": self._full_at.get(cat, 0.0), "full": self._full_counts[cat],
+                           "partial": self._partial_counts[cat] + self._aborted[cat],
+                           "filtered": filtered.get("ok", 0), "fallback": filtered.get("failed", 0),
+                           "mode": filtered.get("mode", "full"), "reason": filtered.get("reason")}
+            return {"accepted": self._accepted, "rejected": dict(self._rejected),
+                    "last_accept_at": self._last_accept, "fixtures": len(self._fixtures),
+                    "markets": sum(len(f.markets) for f in self._fixtures.values()),
+                    "selections": sum(len(m.selections) for f in self._fixtures.values() for m in f.markets),
+                    "sports": {k: v for k, v in self._sports.most_common()},
+                    "passes": {cat: {"pass": s["pass"], "pages": s["pages"], "complete": s["complete"]}
+                               for cat, s in sorted(self._passes.items())},
+                    "f2": f2,
+                    "dupes": dict(self._dupes),
+                    "requested_games": {cat: list(ids) for cat, ids in sorted(self._requested.items())},
+                    "available_games": {cat: ids for cat, ids in sorted(self._adv_games.items())},
+                    "detail_priority": {cat: list(ids) for cat, ids in sorted(self._extra_games.items())},
+                    "held_markets": {fid: len(ids) for fid, ids in sorted(self._held.items())},
+                    "live_invalidated": dict(self._live_invalidated),
+                    "tombstones": len(self._tombstones),
+                    "freshness_mode": self._freshness.mode, "candidate_ttl_sec": self._ttl(),
+                    "market_review": self._market_review(),
+                    "last_error": self._last_error, "site": SITE, "source": SOURCE, "bookmaker": INFO.bookmaker}
 
 
     def _running(self, cat: str, s: dict[str, Any]) -> bool:

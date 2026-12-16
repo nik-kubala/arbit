@@ -1,7 +1,7 @@
 // Offline testy sieťového rozpočtu kariet (browser-budget.mjs): permit, echo kontrakt, oddelená telemetria
 // pozadia a premietnutie centrálnej konfigurácie. Spustenie: node test-browser-budget.mjs
 import assert from 'node:assert/strict';
-import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType} from './browser-budget.mjs';
+import {BUDGET_SITES, DEFAULT_SITE_QUEUE_BUDGET, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType, siteQueueBudget, globalQueueBudget} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
 
 // Falošný regulátor s rovnakým rozhraním ako AdaptiveRate.pace: postupnosť výsledkov + záznam isOff volaní.
@@ -357,6 +357,47 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   const rl = new ResourceLedger();
   rl.checkMainDocument(200, {'CF-Mitigated': ' Challenge '});
   assert.ok(rl.incomplete && rl.incomplete.includes('challenge'), 'case-insensitive CF-Mitigated musí zastaviť zdroj');
+}
+
+// ---------------------------------------------------------------- per-site & global upload queue budgets (R20 Objective 1)
+{
+  const MIB = 1024 * 1024;
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.keep, 120);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.bytes, 24 * MIB);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.synottipBytes, 32 * MIB);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.batchMaxBytes, 8 * MIB);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.minSiteBytes, 16 * MIB);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.globalMaxBytes, 128 * MIB);
+
+  const defNike = siteQueueBudget('nike');
+  assert.deepEqual(defNike, {keep: 120, size: 30, bytes: 24 * MIB, batchMaxBytes: 8 * MIB});
+  const defSyn = siteQueueBudget('SYNOTTIP');
+  assert.deepEqual(defSyn, {keep: 120, size: 30, bytes: 32 * MIB, batchMaxBytes: 8 * MIB});
+
+  // Per-site override má prednosť pred globálnym kľúčom a bezpečne sa clampuje do RAM limitov.
+  const custom = siteQueueBudget('stake', {
+    upload_bytes: 20 * MIB,
+    stake_upload_bytes: 10 * MIB,
+    stake_upload_keep: 99999,
+    stake_upload_batch_size: 0,
+    stake_upload_batch_bytes: 20 * MIB,
+  });
+  assert.equal(custom.bytes, 10 * MIB);
+  assert.equal(custom.keep, 1000, 'keep sa clampuje na 1000');
+  assert.equal(custom.size, 1, 'batch size sa clampuje na >= 1');
+  assert.equal(custom.batchMaxBytes, 10 * MIB, 'batchMaxBytes nesmie presiahnuť bytes fronty');
+
+  const clamped = siteQueueBudget('nike', {nike_upload_bytes: 999 * MIB, nike_upload_batch_bytes: 10});
+  assert.equal(clamped.bytes, 64 * MIB);
+  assert.equal(clamped.batchMaxBytes, 256 * 1024);
+
+  assert.deepEqual(globalQueueBudget(), {globalMaxBytes: 128 * MIB, minSiteBytes: 16 * MIB});
+  const gLow = globalQueueBudget({upload_global_bytes: 1 * MIB, upload_min_site_bytes: 50 * MIB});
+  assert.equal(gLow.globalMaxBytes, 32 * MIB, 'globalMaxBytes clamp >= 32 MiB');
+  assert.equal(gLow.minSiteBytes, Math.floor((32 * MIB) / 6), 'minSiteBytes clamp <= globalMaxBytes / 6');
+  const gHigh = globalQueueBudget({upload_global_bytes: 999 * MIB, upload_min_site_bytes: 20 * MIB});
+  assert.equal(gHigh.globalMaxBytes, 256 * MIB, 'globalMaxBytes clamp <= 256 MiB');
+  assert.equal(gHigh.minSiteBytes, 20 * MIB);
 }
 
 console.log('test-browser-budget.mjs: OK – sieťový rozpočet kariet overený offline');

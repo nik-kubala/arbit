@@ -232,20 +232,148 @@ def native_inputs(body, name, at):
         lane = adapter.get(mode) or {}
         http = lane.get("http") or (adapter.get("http") or {}).get(mode) or {}
         c, f, t = (lane.get(k) or {} for k in ("coverage", "fixtures", "tournaments"))
+        s = lane.get("sports") if isinstance(lane.get("sports"), dict) else {}
+        st = s.get("tournaments") if isinstance(s.get("tournaments"), dict) else {}
         n, body_bytes = number(http.get("requests")), number(http.get("bytes_body"))
         if not (n is not None or c or f or t):
             continue
         eligible, detailed = number(c.get("eligible")), number(c.get("with_detail"))
+        mm = t.get("count_mismatches")
+        incomplete_mm = (sum(1 for item in mm if isinstance(item, dict) and (
+            item.get("classification") == "incomplete" or (
+                (decl := number(item.get("declared"))) is not None
+                and (recv := number(item.get("received"))) is not None and recv < decl
+            )
+        )) if isinstance(mm, list) else None)
         result[mode] = {"at": at, "requests": n,
                         "bytes_per_request": body_bytes / n if n and body_bytes is not None else None,
                         "discovered": eligible,
                         "discovery_complete": c.get("discovery_complete"),
                         "discovery_done": number(t.get("fetched_ok")), "discovery_total": number(t.get("listed")),
+                        "tournaments_failed": number(t.get("failed")),
+                        "tournaments_pending": number(t.get("pending")),
+                        "incomplete_mismatches": incomplete_mm,
+                        "sports_ok": number(st.get("ok")), "sports_failed": number(st.get("failed")),
+                        "sports_pending": number(st.get("pending")),
+                        "sports_error": bool(s.get("error")) if "error" in s else False,
+                        "consecutive_failures": number(http.get("consecutive_failures")),
+                        "http_terminal": bool(http.get("terminal")) if "terminal" in http else False,
+                        "http_paused_until": number(http.get("paused_until")),
                         "first_pending": (eligible - detailed if eligible is not None and detailed is not None
                                           and eligible >= detailed else None),
                         "overdue": number(f.get("overdue")),
                         "pass_at": number(adapter.get("last_pass_at")) if name == "tipos" and mode == "prematch" else None}
     return result
+
+
+def row_state(
+    v_state,
+    *,
+    available: bool,
+    usable: bool,
+    v_reasons=(),
+    collector_state=None,
+    freshness=None,
+    coverage=None,
+    rate=None,
+    native=None,
+    now: float | None = None,
+):
+    """Resolve `ops.quality.rows[].state` while preserving every genuine degradation signal.
+
+    Terminal collector state always wins. A usable, available stream whose producer emitted
+    `"degraded"` (e.g. Fortuna PrematchEngine minor catalogue-completeness drift) normalizes to
+    `"ok"` ONLY when Inspector observes positive proof of healthy ingestion and zero genuine
+    degradation signals (fresh quotes active, zero expired quotes, fresh rate without errors
+    or backoff, no overdue backlog, no severe partial/empty catalogue, no systemic structure
+    failures/stalls, no health reasons).
+    """
+    if collector_state in TERMINAL:
+        return collector_state
+    if v_state != "degraded":
+        return v_state
+    if not available or not usable or v_reasons:
+        return "degraded"
+    if not isinstance(freshness, dict):
+        return "degraded"
+    sel = freshness.get("selection") or {}
+    mkt = freshness.get("market") or {}
+    sel_fresh = number(sel.get("fresh")) or 0
+    sel_expired = number(sel.get("expired")) or 0
+    mkt_fresh = number(mkt.get("fresh")) or 0
+    mkt_expired = number(mkt.get("expired")) or 0
+    mkt_unknown = number(mkt.get("unknown")) or 0
+    if sel_fresh <= 0 or mkt_fresh <= 0 or sel_expired > 0 or mkt_expired > 0:
+        return "degraded"
+    if mkt_unknown > 0 and (mkt_unknown / (mkt_fresh + mkt_unknown)) >= 0.10:
+        return "degraded"
+    if not isinstance(rate, dict) or rate.get("stale") is not False:
+        return "degraded"
+    obs_rps = number(rate.get("observed_rps"))
+    if obs_rps is None or obs_rps <= 0:
+        return "degraded"
+    err_rate = number(rate.get("error_rate"))
+    if err_rate is not None and err_rate >= 0.05:
+        return "degraded"
+    backoff_until = number(rate.get("backoff_until"))
+    if backoff_until is not None and (now is None or backoff_until > now):
+        return "degraded"
+    cov = coverage if isinstance(coverage, dict) else {}
+    overdue = number(cov.get("overdue"))
+    received = number(cov.get("received")) or 0
+    discovered = number(cov.get("discovered"))
+    first_pending = number(cov.get("first_pending"))
+    if discovered is not None and discovered > 0:
+        if received <= 0:
+            return "degraded"
+        if first_pending is not None and first_pending >= 25 and (first_pending / discovered) >= 0.25:
+            return "degraded"
+    if overdue is not None and overdue > 0:
+        if received <= 0 or overdue >= 25 or (overdue / received) >= 0.05:
+            return "degraded"
+    if isinstance(native, dict):
+        if native.get("http_terminal") or native.get("sports_error"):
+            return "degraded"
+        paused_until = number(native.get("http_paused_until"))
+        if paused_until is not None and (now is None or paused_until > now):
+            return "degraded"
+        consec = number(native.get("consecutive_failures"))
+        if consec is not None and consec >= 5:
+            return "degraded"
+        t_fail = number(native.get("tournaments_failed"))
+        t_ok = number(native.get("discovery_done"))
+        t_pend = number(native.get("tournaments_pending"))
+        t_listed = number(native.get("discovery_total"))
+        if discovered is not None and discovered == 0 and (
+            (t_listed or 0) > 0 or (t_ok or 0) > 0 or (t_pend or 0) > 0
+        ):
+            return "degraded"
+        if t_fail is not None and t_fail > 0:
+            t_total = (t_ok or 0) + t_fail
+            if (t_ok or 0) == 0 or (t_fail / t_total) >= 0.25:
+                return "degraded"
+        if t_pend is not None and t_pend > 0:
+            t_all = (t_ok or 0) + t_pend + (t_fail or 0)
+            if (t_ok or 0) == 0 or (t_pend / t_all) >= 0.25:
+                return "degraded"
+        inc_mm = number(native.get("incomplete_mismatches"))
+        if inc_mm is not None and inc_mm > 0:
+            active_t = (t_ok or 0) + (t_pend or 0) + (t_fail or 0)
+            t_denom = max(1, active_t if active_t > 0 else (t_listed or 0))
+            if inc_mm >= max(10, 0.25 * t_denom):
+                return "degraded"
+        sp_fail = number(native.get("sports_failed"))
+        sp_ok = number(native.get("sports_ok"))
+        sp_pend = number(native.get("sports_pending"))
+        if sp_fail is not None and sp_fail > 0:
+            sp_total = (sp_ok or 0) + sp_fail
+            if (sp_ok or 0) == 0 or (sp_fail / sp_total) >= 0.25:
+                return "degraded"
+        if sp_pend is not None and sp_pend > 0:
+            sp_all = (sp_ok or 0) + sp_pend + (sp_fail or 0)
+            if (sp_ok or 0) == 0 or (sp_pend / sp_all) >= 0.25:
+                return "degraded"
+    return "ok"
 
 
 def passive_source(book, source):
