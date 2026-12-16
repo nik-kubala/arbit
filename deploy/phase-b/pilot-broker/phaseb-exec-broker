@@ -1068,6 +1068,10 @@ class ExecBrokerHandler:
                     leg=p.get("leg"),
                 )
                 self._prepared_cache[bookmaker] = prep
+                if self._active_dry_run and not getattr(prep, "ready", False):
+                    st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
+                    if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
+                        self._clear_betslip_after_dry_run(bookmaker, drv)
                 return {"ok": True, "result": _serialize_prepare_result(prep, tab_count=self._browsers.tab_count)}
             except RuntimeError as exc:
                 msg = str(exc)

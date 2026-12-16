@@ -2909,6 +2909,12 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=seq,
             )
 
+        # Re-query betslip legs after post_pick_health / DOM capture so SPA hydration
+        # (e.g. Vue replacing an optimistic betslip leg node) or CDP nodeId invalidation
+        # cannot leave legs[0] pointing at a detached node.
+        refreshed_legs = self._betslip_leg_elements()
+        if refreshed_legs:
+            legs = refreshed_legs
         if len(legs) != 1:
             return _fail(
                 AdapterPrepareStatus.SELECTION_NOT_FOUND if len(legs) == 0 else AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
@@ -3024,6 +3030,10 @@ class BaseBrowserExecutionAdapter:
         self._driver.wait_ms(150)
 
         readback_raw = stake_el.input_value()
+        if not readback_raw:
+            _rsel, fresh_stake_el, _rerr = self._locate_stake_input()
+            if fresh_stake_el is not None:
+                readback_raw = fresh_stake_el.input_value()
         readback_cents = parse_eur_cents(readback_raw)
         after_stake_png = self._safe_screenshot()
         after_stake_dom = self._capture_dom_html(self._selectors.betslip_wrapper)

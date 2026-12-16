@@ -165,6 +165,7 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_selection=(
         '[data-test="betslip-leg-selection"]',
         '[data-test="betslip-selection-name"]',
+        "[data-selection-id]",
         ".selection-name",
     ),
     betslip_odds=(

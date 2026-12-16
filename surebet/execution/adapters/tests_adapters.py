@@ -2763,6 +2763,50 @@ class TestR213LiveDomSelectors(unittest.TestCase):
         self.assertEqual(halt.status, AdapterSubmitStatus.DRY_RUN_HALT)
         self.assertEqual(state["submit_clicks"], 0)
 
+    def test_fortuna_requeries_betslip_leg_after_vue_hydration_detach(self) -> None:
+        """Regression for live proxmox2 R21.3: detached optimistic betslip-leg nodeId must be re-queried."""
+        driver, state = _build_fortuna_match_driver(odds="2.16", selection_id="ufo:opt:1yk-008-02g-01")
+        detached_leg = FakeElement(text="", attrs={"data-test": "betslip-leg"}, children={})
+        real_leg = FakeElement(
+            text="dnes 20:30\nCrystal Palace - Sunderland\nPočet gólov 2.5: Menej ako 2.5\n2.16",
+            attrs={"data-test": "betslip-leg"},
+            children={
+                "[data-selection-id]": [
+                    FakeElement(
+                        text="Počet gólov 2.5: Menej ako 2.5",
+                        attrs={"data-selection-id": "ufo:opt:1yk-008-02g-01"},
+                    )
+                ]
+            },
+        )
+        wrapper = state["betslip_wrapper"]
+        orig_wrapper_qa = wrapper.query_all
+        leg_queries = {"n": 0}
+
+        def _wrapper_qa_with_hydration(selector: str) -> list[FakeElement]:
+            res = orig_wrapper_qa(selector)
+            if selector == '[data-test="betslip-leg"]' and res:
+                leg_queries["n"] += 1
+                # First poll right after click sees optimistic/detached node; re-query sees hydrated node.
+                return [detached_leg] if leg_queries["n"] == 1 else [real_leg]
+            return res
+
+        wrapper.query_all = _wrapper_qa_with_hydration  # type: ignore[method-assign]
+
+        adapter = FortunaSKAdapter(driver, poll_interval_s=0.01)
+        prep = adapter.prepare_leg(
+            "https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnava",
+            "Zápas",
+            "Slovan",
+            5,
+            Decimal("2.10"),
+            selection_id="ufo:opt:1yk-008-02g-01",
+            leg="LEG1",
+        )
+        self.assertTrue(prep.ready, f"Expected READY after re-query, got {prep.status}: {prep.reason}")
+        self.assertGreaterEqual(leg_queries["n"], 2)
+        self.assertEqual(prep.observed_odds, Decimal("2.16"))
+
 
 if __name__ == "__main__":
     unittest.main()
