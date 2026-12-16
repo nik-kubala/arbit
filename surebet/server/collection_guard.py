@@ -12,7 +12,11 @@ from typing import NamedTuple
 APPROVAL = Path("/run/surebet-server/live-approved")
 MIN_AVAILABLE_GIB = 8
 SAMPLE_INTERVAL_SEC = 3
-MAX_CPU_PSI, CPU_PSI_SAMPLES, SEVERE_CPU_PSI = 30.0, 6, 40.0
+# R21.1: Calibrated for 6-core non-HT proxmox2 hosting 7/7 prematch scrapers + ArbSearch
+# (~15-22% baseline CPU PSI) alongside a single bounded Phase B VNC/check-session browser
+# (~25-35% peak, full PSI 0.00%). Preserves strict overload protection (42%x8=24s / 60% immediate,
+# MemAvailable >= 8 GiB, memory PSI 3%x3 / 5% immediate, and zero swap-out).
+MAX_CPU_PSI, CPU_PSI_SAMPLES, SEVERE_CPU_PSI = 42.0, 8, 60.0
 MAX_MEMORY_PSI, MEMORY_PSI_SAMPLES, SEVERE_MEMORY_PSI = 3.0, 3, 5.0
 
 

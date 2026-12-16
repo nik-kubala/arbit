@@ -54,7 +54,7 @@ from urllib.parse import unquote, urlsplit
 GUARD_STOP_GIB = 8
 SLICE_HEADROOM_GIB = 3
 HARD_MIN_MEM_GIB = GUARD_STOP_GIB + SLICE_HEADROOM_GIB  # 11 GiB
-HARD_MAX_CPU_PSI_AVG10 = 25.0  # Below proxmox2 30% CPU PSI Guard STOP threshold
+HARD_MAX_CPU_PSI_AVG10 = 35.0  # Below calibrated proxmox2 42%x8 CPU PSI Guard STOP threshold
 MAX_CONFIG_BYTES = 65536
 MAX_MEMINFO_BYTES = 65536
 MAX_PSI_BYTES = 65536
@@ -1390,19 +1390,85 @@ def assert_safe_login_chrome_args(chrome_args: list[str]) -> None:
             raise VncLoginFailure("CDP remote debugging port must stay closed during manual VNC login.", exit_code=10)
 
 
-def _terminate_chromium_gracefully(proc: subprocess.Popen[Any], *, sigterm_wait_sec: float = 10.0) -> None:
-    """Send SIGTERM first so Chromium flushes cookies/session cleanly before SIGKILL fallback."""
+def _ensure_persist_session_cookies_pref(profile_dir: Path) -> None:
+    """Ensure Chromium ``Default/Preferences`` sets ``session.restore_on_startup = 1``.
+
+    On Linux Chromium, ``is_persistent=0`` (``expires_utc=0``) session cookies such as
+    FortunaSK ``api.ifortuna.sk`` / ``www.ifortuna.sk`` auth cookies are only written to
+    and retained across launches in ``Default/Cookies`` when ``restore_on_startup == 1``.
+    Refuses symlinks and preserves all existing preference keys atomically (``0600``).
+    """
+    if not profile_dir.exists() or profile_dir.is_symlink():
+        return
+    default_dir = profile_dir / "Default"
+    if default_dir.is_symlink():
+        return
+    default_dir.mkdir(mode=0o700, exist_ok=True)
+    prefs_path = default_dir / "Preferences"
+    if prefs_path.is_symlink():
+        return
+    prefs: dict[str, Any] = {}
+    if prefs_path.is_file():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except (OSError, ValueError):
+            prefs = {}
+    sess = prefs.get("session")
+    if isinstance(sess, dict) and sess.get("restore_on_startup") == 1:
+        return
+    if not isinstance(sess, dict):
+        sess = {}
+        prefs["session"] = sess
+    sess["restore_on_startup"] = 1
+    tmp_path = default_dir / f".Preferences.tmp.{os.getpid()}.{time.time_ns()}"
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(
+            str(tmp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(prefs, fh, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), 0o600)
+        os.replace(str(tmp_path), str(prefs_path))
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+    finally:
+        os.umask(old_umask)
+
+
+def _terminate_chromium_gracefully(
+    proc: subprocess.Popen[Any],
+    *,
+    sigterm_wait_sec: float = 12.0,
+) -> None:
+    """Gracefully shut down Linux Chromium so CookieMonster flushes ALL cookies to disk.
+
+    Experimentally proven on Debian 13 Chromium: ``SIGTERM`` (or ``killpg``) exits
+    immediately WITHOUT flushing pending cookies from ``NetworkService`` and leaves
+    ``SingletonLock`` behind, whereas sending ``SIGINT`` ONLY to the main Chromium PID
+    triggers ``chrome::AttemptExit()``, cleanly flushing both persistent and session
+    (``is_persistent=0``) cookies to ``Default/Cookies``. Falls back to ``SIGTERM`` and
+    ``SIGKILL`` on the process group only if Chromium fails to exit within the grace window.
+    """
     if proc.poll() is not None:
         return
     try:
         pgid = os.getpgid(proc.pid)
     except OSError:
         pgid = None
+    # 1. Preferred graceful exit: SIGINT to main browser PID ONLY (never killpg NetworkService!)
     try:
-        if pgid is not None:
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            proc.terminate()
+        proc.send_signal(signal.SIGINT)
     except OSError:
         pass
     try:
@@ -1410,6 +1476,17 @@ def _terminate_chromium_gracefully(proc: subprocess.Popen[Any], *, sigterm_wait_
         return
     except subprocess.TimeoutExpired:
         pass
+    # 2. Fallback: SIGTERM to main browser PID
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    # 3. Last resort: SIGKILL entire process group
     try:
         if pgid is not None:
             os.killpg(pgid, signal.SIGKILL)
@@ -1653,9 +1730,16 @@ def _stop_all_vnc_login_units(
     if run_fn is None and os.geteuid() != 0:
         raise VncLoginFailure("stop (without --dry-run) requires root privileges.", exit_code=1)
 
-    res = do_run(["systemctl", "stop", *targets], capture_output=True, text=True, timeout=45, check=False)
-    if res.returncode != 0:
-        raise VncLoginFailure(f"systemctl stop failed (rc={res.returncode}): {res.stderr.strip()}", exit_code=1)
+    # Stop ro-login@* units FIRST while Xvfb (:99) stays alive so Chromium flushes cookies
+    # cleanly on SIGINT instead of crashing on XIOError when Xvfb vanishes simultaneously.
+    login_targets = [u for u in targets if u.startswith("surebet-phase-b-ro-login@")]
+    other_targets = [u for u in targets if u not in login_targets]
+    for batch in (login_targets, other_targets):
+        if not batch:
+            continue
+        res = do_run(["systemctl", "stop", *batch], capture_output=True, text=True, timeout=45, check=False)
+        if res.returncode != 0:
+            raise VncLoginFailure(f"systemctl stop failed (rc={res.returncode}): {res.stderr.strip()}", exit_code=1)
 
     helper = _vnc_helper_path()
     if helper.is_file():
@@ -2079,6 +2163,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
 
         ensure_profile_dir_0700(profile_dir)
         clean_stale_singleton_locks(profile_dir)
+        _ensure_persist_session_cookies_pref(profile_dir)
 
         chrome_bin = args.chrome_bin or env.get("PHASE_B_CHROME_BIN", DEFAULT_CHROME_BIN).strip()
         if not chrome_bin or not os.path.isfile(chrome_bin) or not os.access(chrome_bin, os.X_OK):
@@ -2112,17 +2197,23 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                     "--disable-quic",
                     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                     "--disable-gpu",
+                    "--disable-dev-shm-usage",
                     "--password-store=basic",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-extensions",
                     "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-domain-reliability",
+                    "--disable-breakpad",
                     "--disable-sync",
                     "--metrics-recording-only",
                     "--renderer-process-limit=1",
+                    "--num-raster-threads=1",
+                    "--js-flags=--max-old-space-size=256",
                     "--mute-audio",
                     "--window-position=0,0",
-                    "--window-size=1280,1024",
+                    "--window-size=1024,768",
                     target_url,
                 ]
                 assert_safe_login_chrome_args(chrome_cmd[1:])

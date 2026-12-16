@@ -674,7 +674,8 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_RO_CDP_HOST"], "127.0.0.1")
         self.assertEqual(env["PHASE_B_RO_CDP_PORT"], "9299")
         self.assertEqual(env["PHASE_B_RO_MEM_MIN_GIB"], "11")
-        self.assertEqual(env["PHASE_B_RO_CPU_PSI_MAX_AVG10"], "25.0")
+        self.assertEqual(env["PHASE_B_RO_CPU_PSI_MAX_AVG10"], "35.0")
+        self.assertEqual(env["PHASE_B_RO_XVFB_SCREEN"], "1024x768x16")
         self.assertEqual(env["PHASE_B_RO_USER"], "surebet-exec")
         self.assertEqual(env["PHASE_B_RO_PROXY_CONFIG"], "/etc/surebet-phase-b/proxy.json")
         self.assertEqual(env["PHASE_B_RO_PROFILES_DIR"], "/var/lib/surebet-phase-b/profiles")
@@ -737,7 +738,7 @@ class TestSetupVncAndXvfbScripts(unittest.TestCase):
             mem_ok = write_meminfo(d, 15.56, "mem_ok")
             mem_low = write_meminfo(d, 9.5, "mem_low")
             psi_ok = write_cpu_psi(d, 13.71, "psi_ok")
-            psi_high = write_cpu_psi(d, 25.00, "psi_high")
+            psi_high = write_cpu_psi(d, 35.00, "psi_high")
 
             r_ok = run_bash(
                 SETUP_SCRIPT,
@@ -769,7 +770,7 @@ class TestSetupVncAndXvfbScripts(unittest.TestCase):
 
             r_weaken_psi = run_bash(
                 SETUP_SCRIPT,
-                ["--check-only", "--meminfo", str(mem_ok), "--cpu-psi", str(psi_ok), "--max-cpu-psi-avg10", "30.0", "--skip-guard-check", "--skip-bin-check"],
+                ["--check-only", "--meminfo", str(mem_ok), "--cpu-psi", str(psi_ok), "--max-cpu-psi-avg10", "40.0", "--skip-guard-check", "--skip-bin-check"],
             )
             self.assertNotEqual(r_weaken_psi.returncode, 0)
 
@@ -879,8 +880,8 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.mem_ok = write_meminfo(self.tmp_dir, 17.81, "mem_17_81g")
         self.mem_low = write_meminfo(self.tmp_dir, 9.0, "mem_9g")
         self.psi_ok = write_cpu_psi(self.tmp_dir, 13.71, "psi_13_71")
-        self.psi_at_cap = write_cpu_psi(self.tmp_dir, 25.00, "psi_25_00")
-        self.psi_high = write_cpu_psi(self.tmp_dir, 28.40, "psi_28_40")
+        self.psi_at_cap = write_cpu_psi(self.tmp_dir, 35.00, "psi_35_00")
+        self.psi_high = write_cpu_psi(self.tmp_dir, 38.40, "psi_38_40")
         # Local TCP listener representing a reachable upstream proxy during offline preflight tests.
         self.tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1003,10 +1004,10 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.assertEqual(r_high.returncode, 11, r_high.stderr)
         self.assertIn("CPU PSI", r_high.stderr)
 
-        # Attempting to weaken PHASE_B_RO_CPU_PSI_MAX_AVG10 above 25.0 (e.g. 30.0) -> FAIL CLOSED.
+        # Attempting to weaken PHASE_B_RO_CPU_PSI_MAX_AVG10 above 35.0 (e.g. 40.0) -> FAIL CLOSED.
         r_weaken = run_probe(
             ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
-            dict(self.base_env, PHASE_B_RO_CPU_PSI_MAX_AVG10="30.0"),
+            dict(self.base_env, PHASE_B_RO_CPU_PSI_MAX_AVG10="40.0"),
         )
         self.assertEqual(r_weaken.returncode, 11, r_weaken.stderr)
 
@@ -1529,7 +1530,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             self.assertGreaterEqual(payload["memory"]["available_gib"], 17.8)
             self.assertEqual(payload["cpu_psi"]["status"], "ok")
             self.assertAlmostEqual(payload["cpu_psi"]["some_avg10"], 13.71, places=2)
-            self.assertEqual(payload["cpu_psi"]["max_avg10"], 25.0)
+            self.assertEqual(payload["cpu_psi"]["max_avg10"], 35.0)
 
             # Verify sanitized 0600 report written cleanly with zero secrets.
             self.assertTrue(report_file.is_file())
@@ -1818,7 +1819,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
         self.mem_ok = write_meminfo(self.tmp_dir, 16.5, "mem_ok")
         self.mem_low = write_meminfo(self.tmp_dir, 9.0, "mem_low")
         self.psi_ok = write_cpu_psi(self.tmp_dir, 12.0, "psi_ok")
-        self.psi_high = write_cpu_psi(self.tmp_dir, 25.0, "psi_high")
+        self.psi_high = write_cpu_psi(self.tmp_dir, 35.0, "psi_high")
 
         self.tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2002,7 +2003,8 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             "def _on_term(_s, _f):\n"
             "    global done\n"
             "    done = True\n"
-            f"    pathlib.Path({str(stopped_marker)!r}).write_text('sigterm_flushed\\n', encoding='utf-8')\n"
+            f"    pathlib.Path({str(stopped_marker)!r}).write_text('sigint_flushed\\n', encoding='utf-8')\n"
+            "signal.signal(signal.SIGINT, _on_term)\n"
             "signal.signal(signal.SIGTERM, _on_term)\n"
             f"pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{\n"
             "    'pid': os.getpid(),\n"
@@ -2380,7 +2382,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             mod.verify_vnc_passwd_file = orig_passwd_verifier
             mod.ensure_profile_dir_0700 = orig_ensure
 
-        # 5. _stop_all_vnc_login_units preserves ro-xvfb when probe active, stops ro-xvfb when idle.
+        # 5. _stop_all_vnc_login_units stops ro-login@* FIRST, then ro-vnc (preserving ro-xvfb when probe active; stopping ro-xvfb when idle).
         stop_active_cmds: list[list[str]] = []
         mod._stop_all_vnc_login_units(
             bookmaker=None,
@@ -2390,8 +2392,10 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             list_probe_fn=lambda: ["surebet-phase-b-ro-probe@FortunaSK.service"],
             run_fn=lambda cmd, **_kw: (stop_active_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")),
         )
-        self.assertNotIn("surebet-phase-b-ro-xvfb.service", stop_active_cmds[0])
-        self.assertIn("surebet-phase-b-ro-vnc.service", stop_active_cmds[0])
+        all_active_tokens = [tok for c in stop_active_cmds for tok in c]
+        self.assertNotIn("surebet-phase-b-ro-xvfb.service", all_active_tokens)
+        self.assertEqual(stop_active_cmds[0], ["systemctl", "stop", "surebet-phase-b-ro-login@TipsportSK.service"])
+        self.assertIn("surebet-phase-b-ro-vnc.service", stop_active_cmds[1])
 
         stop_idle_cmds: list[list[str]] = []
         mod._stop_all_vnc_login_units(
@@ -2402,7 +2406,8 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             list_probe_fn=lambda: [],
             run_fn=lambda cmd, **_kw: (stop_idle_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")),
         )
-        self.assertIn("surebet-phase-b-ro-xvfb.service", stop_idle_cmds[0])
+        self.assertEqual(stop_idle_cmds[0], ["systemctl", "stop", "surebet-phase-b-ro-login@TipsportSK.service"])
+        self.assertIn("surebet-phase-b-ro-xvfb.service", stop_idle_cmds[1])
 
         # 6. vnc-tunnel-helper.sh stop also preserves ro-xvfb when probe is active and stops ro-xvfb when idle.
         fake_sc_active = self.tmp_dir / "fake_systemctl_active.sh"
@@ -3208,13 +3213,13 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                     <span data-test="header-balance">42,50 €</span>
                     <a href="/my-account/deposit">Vklad</a>
                   </div>
-                  <div id="notification-hub-app" class="block">0</div>
+                  <div id="notification-hub-app" class="hidden"></div>
                   <div id="uwpLoginTimeCounter" aria-label="Trvanie relácie">00:05:12</div>
                 </header>
                 <div style="display:none"><form><input type="password" name="dormant_pw"></form></div>
                 </body></html>""",
             ),
-            # 2. FortunaSK guest/expired session.
+            # 2. FortunaSK guest/expired session (including logged-out footer deposit icons that MUST NOT false-positive).
             "/fortuna-guest": (
                 200,
                 {"Content-Type": "text/html; charset=utf-8"},
@@ -3226,6 +3231,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                   <div id="notification-hub-app" class="hidden"></div>
                 </header>
                 <div class="info-card__text">Nie ste prihlásený.</div>
+                <footer><a href="/my-account/deposit" class="footer-pay-icon">Visa</a></footer>
                 </body></html>""",
             ),
             # 3. FortunaSK visible password modal fails closed to logged_out even if header container exists.
@@ -3756,6 +3762,77 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         self.assertNotIn("p@ssSecret", r_leak.stdout + r_leak.stderr)
         self.assertNotIn("AAFakeTelegramBotTokenSecret", r_leak.stdout + r_leak.stderr)
         self.assertIn("<redacted>", r_leak.stdout)
+
+    def test_r21_1_cookie_flush_sigint_restore_pref_and_psi_hardening(self) -> None:
+        """R21.1: verify KillMode=mixed, SIGINT main-PID flush, sequential stop, restore_on_startup=1, and CPU tuning."""
+        import signal as _sig
+
+        mod = self._load_vnc_login_module()
+        # 1. Systemd unit invariants
+        login_txt = (SYSTEMD_DIR / "surebet-phase-b-ro-login@.service").read_text(encoding="utf-8")
+        self.assertIn("KillMode=mixed", login_txt)
+        self.assertIn("PHASE_B_RO_CPU_PSI_MAX_AVG10=35.0", login_txt)
+        vnc_txt = (SYSTEMD_DIR / "surebet-phase-b-ro-vnc.service").read_text(encoding="utf-8")
+        self.assertIn("-wait 80 -defer 80 -sb 0", vnc_txt)
+        xvfb_txt = (SYSTEMD_DIR / "surebet-phase-b-ro-xvfb.service").read_text(encoding="utf-8")
+        self.assertIn("PHASE_B_RO_XVFB_SCREEN=1024x768x16", xvfb_txt)
+
+        # 2. _ensure_persist_session_cookies_pref sets session.restore_on_startup=1 preserving existing prefs
+        prof = self.tmp_dir / "prof_restore_pref"
+        (prof / "Default").mkdir(parents=True, mode=0o700)
+        prefs_p = prof / "Default" / "Preferences"
+        prefs_p.write_text(json.dumps({"intl": {"accept_languages": "sk"}}), encoding="utf-8")
+        mod._ensure_persist_session_cookies_pref(prof)
+        after = json.loads(prefs_p.read_text(encoding="utf-8"))
+        self.assertEqual(after["session"]["restore_on_startup"], 1)
+        self.assertEqual(after["intl"]["accept_languages"], "sk")
+        self.assertEqual(stat.S_IMODE(prefs_p.stat().st_mode), 0o600)
+
+        # 3. _terminate_chromium_gracefully sends SIGINT ONLY to main PID (never killpg first)
+        signals_sent: list[int] = []
+
+        class _FakeProc:
+            pid = 999999
+
+            def poll(self):
+                return None if not signals_sent else 0
+
+            def send_signal(self, sig: int) -> None:
+                signals_sent.append(sig)
+
+            def terminate(self) -> None:
+                signals_sent.append(_sig.SIGTERM)
+
+            def kill(self) -> None:
+                signals_sent.append(_sig.SIGKILL)
+
+            def wait(self, timeout=None):
+                return 0
+
+        mod._terminate_chromium_gracefully(_FakeProc())
+        self.assertEqual(signals_sent, [_sig.SIGINT])
+
+        # 4. _stop_all_vnc_login_units stops ro-login@* BEFORE ro-vnc/ro-xvfb
+        stop_calls: list[list[str]] = []
+
+        def _fake_run(cmd, **_kw):
+            stop_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        rc = mod._stop_all_vnc_login_units(
+            bookmaker="FortunaSK",
+            dry_run=False,
+            json_output=True,
+            list_login_fn=lambda: ["surebet-phase-b-ro-login@FortunaSK.service"],
+            list_probe_fn=lambda: [],
+            run_fn=_fake_run,
+        )
+        self.assertEqual(rc, 0)
+        sys_stops = [c for c in stop_calls if c[:2] == ["systemctl", "stop"]]
+        self.assertGreaterEqual(len(sys_stops), 2)
+        self.assertEqual(sys_stops[0], ["systemctl", "stop", "surebet-phase-b-ro-login@FortunaSK.service"])
+        self.assertIn("surebet-phase-b-ro-xvfb.service", sys_stops[1])
+        self.assertNotIn("surebet-phase-b-ro-login@FortunaSK.service", sys_stops[1])
 
 
 if __name__ == "__main__":

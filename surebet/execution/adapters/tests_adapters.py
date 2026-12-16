@@ -2125,7 +2125,9 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertFalse(r_mixed.healthy)
         self.assertEqual(r_mixed.status, SessionHealthStatus.LOGGED_OUT)
 
-        # 2. FortunaSK div#notification-hub-app.hidden guest marker fails closed LOGGED_OUT!
+        # 2. R21.1: FortunaSK div#notification-hub-app.hidden stays hidden even when genuinely
+        # logged in on live ifortuna.sk -> MUST return LOGGED_IN when div#my-account-app is active,
+        # while a footer a[href="/my-account/deposit"] outside <header> MUST NOT falsely claim LOGGED_IN!
         drv_notif_hidden = FakeDriver(
             url="https://www.ifortuna.sk/user/betslips",
             elements={
@@ -2135,9 +2137,19 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
             },
         )
         r_nh = FortunaSKAdapter(drv_notif_hidden).check_session_health(observed_at=1000.0)
-        self.assertFalse(r_nh.healthy)
-        self.assertEqual(r_nh.status, SessionHealthStatus.LOGGED_OUT)
-        self.assertIn("notification_hub_hidden", r_nh.detail)
+        self.assertTrue(r_nh.healthy)
+        self.assertEqual(r_nh.status, SessionHealthStatus.LOGGED_IN)
+
+        drv_footer_deposit_only = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie",
+            elements={
+                "body": [FakeElement(text="Fortuna")],
+                'a[href="/my-account/deposit"]': [FakeElement(text="", attrs={"class": "footer-icon"})],
+            },
+        )
+        r_fd = FortunaSKAdapter(drv_footer_deposit_only).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_fd.healthy)
+        self.assertFalse(r_fd.logged_in)
 
         # 3. NikeSK checks NIKE_HEADER_CONTAINER in positive logged-in check.
         header_ok = FakeElement(

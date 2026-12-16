@@ -433,11 +433,13 @@ class TestPilotBroker(unittest.TestCase):
         ):
             self.assertIn(req, audit_svc)
 
-        # P1-2: hardened session broker
+        # P1-2 + R21.1: hardened session broker (intentionally NOT BindsTo=Guard so UI stays responsive on Guard stop;
+        # all actual VNC/Chromium/probe units remain strictly BindsTo=Guard!)
         sess_svc = (SYSTEMD_DIR / "surebet-phase-b-session-broker.service").read_text(encoding="utf-8")
+        sess_active_lines = [ln.strip() for ln in sess_svc.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertFalse(any(ln.startswith("BindsTo=") for ln in sess_active_lines))
         for req in (
             "Slice=surebet-phase-b.slice",
-            "BindsTo=surebet-server-collection-guard.service",
             "User=root",
             "Restart=no",
             "PHASE_B_LIVE_EXECUTION=0",
@@ -456,6 +458,41 @@ class TestPilotBroker(unittest.TestCase):
         self.assertTrue(os.access(str(BROKER_BIN), os.X_OK), "phaseb-pilot-broker must be executable")
         mode = stat.S_IMODE(BROKER_BIN.stat().st_mode)
         self.assertEqual(mode & 0o100, 0o100)
+
+    def test_session_broker_check_retries_once_on_transient_rc11(self) -> None:
+        """R21.1: transient rc=11 right after VNC stop retries once and succeeds."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_rc11_") as td:
+            helper = Path(td) / "vnc-login-profile"
+            helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(helper), 0o700)
+            calls = []
+
+            def _fake_run(cmd, **_kw):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        11,
+                        stdout=json.dumps({"ok": False, "detail": "transient psi"}),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True}),
+                    stderr="",
+                )
+
+            orig_sleep = BROKER.time.sleep
+            BROKER.time.sleep = lambda _s: None
+            try:
+                handler = BROKER.SessionBrokerHandler(helper, run_fn=_fake_run, use_systemd_run_for_probe=False)
+                res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
+                self.assertEqual(res["http_status"], 200)
+                self.assertTrue(res["logged_in"])
+                self.assertEqual(len(calls), 2)
+            finally:
+                BROKER.time.sleep = orig_sleep
 
 
 if __name__ == "__main__":

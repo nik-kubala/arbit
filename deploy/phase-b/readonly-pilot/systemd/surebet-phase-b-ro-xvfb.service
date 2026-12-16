@@ -13,7 +13,7 @@ Slice=surebet-phase-b.slice
 User=surebet-exec
 Group=surebet-exec
 Environment=PHASE_B_RO_DISPLAY=:99
-Environment=PHASE_B_RO_XVFB_SCREEN=1280x1024x24
+Environment=PHASE_B_RO_XVFB_SCREEN=1024x768x16
 Environment=PHASE_B_RO_STATE_DIR=/var/lib/surebet-phase-b
 Environment=PHASE_B_RO_XAUTH_FILE=/var/lib/surebet-phase-b/x11/phase-b-ro.xauth
 Environment=PHASE_B_PYTHON=/usr/bin/python3

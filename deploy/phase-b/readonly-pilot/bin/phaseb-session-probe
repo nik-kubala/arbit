@@ -44,7 +44,7 @@ SCHEMA_VERSION = "surebet.phase_b.session_probe_report.v1"
 GUARD_STOP_GIB = 8
 SLICE_HEADROOM_GIB = 3
 HARD_MIN_MEM_GIB = GUARD_STOP_GIB + SLICE_HEADROOM_GIB  # 11 GiB
-HARD_MAX_CPU_PSI_AVG10 = 25.0
+HARD_MAX_CPU_PSI_AVG10 = 35.0
 MAX_CONFIG_BYTES = 65536
 MAX_MEMINFO_BYTES = 65536
 MAX_PSI_BYTES = 65536
@@ -980,8 +980,8 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 guest_markers.append(sel)
         if page.locator("div#my-account-app.w-0").count() > 0:
             guest_markers.append("div#my-account-app.w-0")
-        if page.locator("div#notification-hub-app.hidden").count() > 0:
-            guest_markers.append("div#notification-hub-app.hidden")
+        # Note (R21.1): div#notification-hub-app remains `.hidden` even when genuinely logged in
+        # on live ifortuna.sk (when no unread notifications are open), so never treat it as guest.
         toast_loc = page.locator(".info-card__text")
         for i in range(min(toast_loc.count(), 6)):
             node = toast_loc.nth(i)
@@ -1004,7 +1004,7 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 has_dormant_pw=dormant_pw_only,
             )
 
-        # Positive authenticated header evidence (FortunaSK §1.2).
+        # Positive authenticated header evidence (FortunaSK R21/R21.1).
         acct_loc = page.locator("div#my-account-app")
         if acct_loc.count() > 0:
             cls = (acct_loc.first.get_attribute("class") or "").split()
@@ -1021,8 +1021,15 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             ncls = (notif_loc.first.get_attribute("class") or "").split()
             if "hidden" not in ncls and notif_loc.first.is_visible():
                 auth_markers.append("div#notification-hub-app")
-        if _any_visible(page, 'a[href="/my-account/deposit"]'):
-            auth_markers.append('a[href="/my-account/deposit"]')
+        # Strictly header-scoped deposit link ONLY (NEVER match the 17 footer payment icons linking to /my-account/deposit!).
+        if _any_visible(page, 'header a[href="/my-account/deposit"]'):
+            auth_markers.append('header a[href="/my-account/deposit"]')
+        # Authenticated /user/betslips MFE overview (rendered only when no guest toast/login button present).
+        if "/user/betslips" in final_url and (
+            _any_visible(page, '[data-test="betslip-history-overview_no-tickets"]')
+            or _any_visible(page, "div#betslip-history-detail-wrapper [data-ticket-id]")
+        ):
+            auth_markers.append("betslip-history-overview")
 
         if auth_markers:
             b_minor, b_eur, b_disp = _extract_balance_from_selectors(page, FORTUNA_BALANCE_SELECTORS)
@@ -1170,6 +1177,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-screenshot", action="store_true")
     p.add_argument("--headed", action="store_true")
     p.add_argument("--timeout-ms", type=int, default=25000)
+    p.add_argument("--settle-ms", type=int, default=1500)
     p.add_argument("--lock-file", default="")
     p.add_argument("--meminfo", default=os.environ.get("PHASE_B_RO_MEMINFO_PATH", ""))
     p.add_argument("--cpu-psi", default=os.environ.get("PHASE_B_RO_CPU_PSI_PATH", ""))
@@ -1212,7 +1220,39 @@ def main(argv: list[str] | None = None) -> int:
         from tools.prefill_proxy import relay as prefill_relay
 
         with ExitStack() as stack:
-            extra_args: list[str] = []
+            if profile_dir is not None and profile_dir.is_dir() and not profile_dir.is_symlink():
+                _default_dir = profile_dir / "Default"
+                if not _default_dir.is_symlink():
+                    _default_dir.mkdir(mode=0o700, exist_ok=True)
+                    _prefs_p = _default_dir / "Preferences"
+                    if not _prefs_p.is_symlink():
+                        try:
+                            _prefs = json.loads(_prefs_p.read_text(encoding="utf-8")) if _prefs_p.is_file() else {}
+                            if not isinstance(_prefs, dict):
+                                _prefs = {}
+                            _sess = _prefs.get("session")
+                            if not (isinstance(_sess, dict) and _sess.get("restore_on_startup") == 1):
+                                if not isinstance(_sess, dict):
+                                    _sess = {}
+                                    _prefs["session"] = _sess
+                                _sess["restore_on_startup"] = 1
+                                _tmp_p = _default_dir / f".Preferences.tmp.{os.getpid()}.{time.time_ns()}"
+                                _fd = os.open(str(_tmp_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                                with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                                    json.dump(_prefs, _fh, separators=(",", ":"))
+                                    _fh.flush()
+                                    os.fsync(_fh.fileno())
+                                os.chmod(str(_tmp_p), 0o600)
+                                os.replace(str(_tmp_p), str(_prefs_p))
+                        except (OSError, ValueError):
+                            pass
+
+            extra_args: list[str] = [
+                "--num-raster-threads=1",
+                "--disable-dev-shm-usage",
+                "--disable-component-update",
+                "--js-flags=--max-old-space-size=256",
+            ]
             if route is not None:
                 relay_handle = stack.enter_context(
                     prefill_relay(
@@ -1243,6 +1283,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             nav_meta = page.goto(target_url, timeout_ms=args.timeout_ms)
+            if not args.offline_fixture and args.settle_ms > 0:
+                time.sleep(min(float(args.settle_ms), 5000.0) / 1000.0)
             report = _inspect_live_page_session(page, bookmaker, nav_meta)
 
         if args.report_out:

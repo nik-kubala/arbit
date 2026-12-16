@@ -891,8 +891,51 @@ class SessionBrokerHandler:
             return _json_err(409, err_code, reason, extra=extra)
 
         if res.returncode == 11:
-            reason = str((parsed or {}).get("detail") or (parsed or {}).get("reason") or "host_headroom_pause")
-            return _json_err(503, "host_headroom_pause", reason)
+            if action == "check":
+                # Single bounded cooldown retry when check-session runs right after VNC stop
+                # and host CPU PSI is transiently decaying.
+                time.sleep(3.0)
+                transient_retry: str | None = None
+                try:
+                    cmd_retry, transient_retry = self._build_cmd(action, bookmaker, mode)
+                    res_retry = self._run(
+                        cmd_retry,
+                        capture_output=True,
+                        text=True,
+                        timeout=max(10.0, self._timeout - 4.0),
+                        check=False,
+                        shell=False,
+                        env=env,
+                    )
+                except subprocess.TimeoutExpired:
+                    if transient_retry:
+                        self._cleanup_transient_unit(transient_retry, env)
+                    return _json_err(503, "vnc_helper_timeout", "Časový limit akcie relácie vypršal.")
+                except OSError:
+                    return _json_err(503, "vnc_helper_unavailable", "Nepodarilo sa spustiť session helper.")
+                stdout_r = (res_retry.stdout or "").strip()
+                parsed_r: dict[str, Any] | None = None
+                if stdout_r:
+                    for line in reversed(stdout_r.splitlines()):
+                        ls = line.strip()
+                        if not ls.startswith("{"):
+                            continue
+                        try:
+                            cand = json.loads(ls)
+                            if isinstance(cand, dict):
+                                parsed_r = cand
+                                break
+                        except ValueError:
+                            continue
+                if res_retry.returncode == 0 and parsed_r is not None:
+                    out_r = _sanitize_obj(dict(parsed_r))
+                    out_r.setdefault("http_status", 200)
+                    return out_r
+                res = res_retry
+                parsed = parsed_r
+            if res.returncode == 11:
+                reason = str((parsed or {}).get("detail") or (parsed or {}).get("reason") or "host_headroom_pause")
+                return _json_err(503, "host_headroom_pause", reason)
 
         if parsed is not None and action == "check":
             out = _sanitize_obj(dict(parsed))

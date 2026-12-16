@@ -99,13 +99,14 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
         ".user-balance",
         ".account-balance",
     ),
-    # Verified live R21 guest/logged-out markers (FAIL CLOSED if ANY visible!)
+    # Verified live R21/R21.1 guest/logged-out markers (FAIL CLOSED if ANY visible!)
+    # Note: div#notification-hub-app stays .hidden even when logged in (R21.1 live capture),
+    # so it must NOT be treated as a logged-out marker.
     logged_out_indicators=(
         "button#login-btn",
         "button#login-btn-mobile",
         'a[href="/registracia"]',
         "div#my-account-app.w-0",
-        "div#notification-hub-app.hidden",
         '[data-test="login-button"]',
         '[data-test="header-login"]',
         '[data-test="login-form"]',
@@ -442,10 +443,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             if _has_css_class(el, "w-0"):
                 return "fortuna_header:my_account_app_w0"
 
-        # 2b. Verified live hidden notification hub mount point: div#notification-hub-app.hidden
-        for el in self._driver.query_all("div#notification-hub-app"):
-            if _has_css_class(el, "hidden"):
-                return "fortuna_header:notification_hub_hidden"
+        # Note (R21.1): div#notification-hub-app remains `.hidden` even when genuinely logged in
+        # on live ifortuna.sk (when no notification badge is active), so never classify it as logged out.
 
         # 3. Verified live desktop/mobile login buttons & registration link
         for sel in ("button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):
@@ -485,6 +484,13 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             for el in self._driver.query_all("div#notification-hub-app"):
                 if el.is_visible() and not _has_css_class(el, "hidden"):
                     matched_sel = "div#notification-hub-app"
+                    break
+
+        # 3b. Header-scoped deposit link ONLY (NEVER match the 17 footer payment icons linking to /my-account/deposit!)
+        if matched_sel is None:
+            for el in self._driver.query_all('header a[href="/my-account/deposit"]'):
+                if el.is_visible():
+                    matched_sel = 'header a[href="/my-account/deposit"]'
                     break
 
         # 4. Provisional inner authenticated selectors (also usable in mocks / overrides)

@@ -45,7 +45,7 @@ def test_collection_headroom() -> None:
         approval = proc / "approved"
         (proc / "pressure").mkdir()
 
-        def sample(cpu=29.99, mem=2.99, ram=8 * 1024**2, swap=42):
+        def sample(cpu=41.99, mem=2.99, ram=8 * 1024**2, swap=42):
             (proc / "meminfo").write_text(f"MemAvailable: {ram} kB\n")
             (proc / "vmstat").write_text(f"pswpout {swap}\n")
             for resource, value in (("cpu", cpu), ("memory", mem)):
@@ -69,9 +69,9 @@ def test_collection_headroom() -> None:
                 [call.args[0] for call in wire.__enter__.return_value.sendall.call_args_list]
 
         healthy = sample()
-        cpu = sample(cpu=30)
+        cpu = sample(cpu=42)
         mem = sample(mem=3)
-        for pressure, count, reason in ((cpu, 6, "CPU PSI"), (mem, 3, "memory PSI")):
+        for pressure, count, reason in ((cpu, 8, "CPU PSI"), (mem, 3, "memory PSI")):
             # Štartová vzorka sa počíta; po zdravej sa celý súvislý interval meria odznova.
             status, log, sleeps, pings = run_guard([pressure] * (count - 1) + [healthy] + [pressure] * count)
             assert status == 1 and reason in log
@@ -79,7 +79,7 @@ def test_collection_headroom() -> None:
             assert pings == [b"READY=1\nWATCHDOG=1"] + [b"WATCHDOG=1"] * (len(sleeps) - 1)
             assert run_guard([pressure], ("--check",), approved=False)[0] == 0
 
-        for unsafe, reason in ((sample(cpu=40), "CPU PSI"), (sample(mem=5), "memory PSI"),
+        for unsafe, reason in ((sample(cpu=60), "CPU PSI"), (sample(mem=5), "memory PSI"),
                                (sample(ram=8 * 1024**2 - 1), "MemAvailable")):
             for args in ((), ("--check",)):
                 status, log, sleeps, pings = run_guard([unsafe], args)

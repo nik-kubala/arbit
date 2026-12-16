@@ -26,7 +26,7 @@ SYSTEMD_DIR="/etc/systemd/system"
 MEMINFO_PATH="${PHASE_B_RO_MEMINFO_PATH:-/proc/meminfo}"
 MIN_MEM_GIB="${PHASE_B_RO_MEM_MIN_GIB:-11}"
 CPU_PSI_PATH="${PHASE_B_RO_CPU_PSI_PATH:-/proc/pressure/cpu}"
-MAX_CPU_PSI_AVG10="${PHASE_B_RO_CPU_PSI_MAX_AVG10:-25.0}"
+MAX_CPU_PSI_AVG10="${PHASE_B_RO_CPU_PSI_MAX_AVG10:-35.0}"
 SKIP_GUARD_CHECK=0
 SKIP_BIN_CHECK=0
 VNC_PASSWD_FROM_STDIN=0
@@ -48,7 +48,7 @@ Usage: setup-readonly-pilot.sh [--dry-run | --check-only | --apply] [options]
   --meminfo PATH               Override /proc/meminfo path (for offline testing).
   --min-mem-gib N              Minimum MemAvailable in GiB (hard floor: 11 GiB = 8 GiB Guard STOP + 3 GiB slice).
   --cpu-psi PATH               Override /proc/pressure/cpu path (for offline testing).
-  --max-cpu-psi-avg10 N        Maximum allowed CPU PSI some avg10 (hard ceiling: 25.0, below 30% Guard STOP).
+  --max-cpu-psi-avg10 N        Maximum allowed CPU PSI some avg10 (hard ceiling: 35.0, below calibrated 42%x8 Guard STOP).
   --skip-guard-check           Skip systemctl is-active surebet-server-collection-guard.service (offline test only).
   --skip-bin-check             Skip proxmox2 binary presence check in --check-only (offline test only).
   --init-vnc-passwd-stdin      During --apply: initialize 0600 VNC password from stdin via x11vnc -storepasswd (never printed).
@@ -226,7 +226,7 @@ import stat
 import sys
 
 path, max_raw = sys.argv[1:3]
-HARD_MAX = 25.0
+HARD_MAX = 35.0
 
 if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", max_raw.strip()):
     print(f"SETUP-RO FAIL-CLOSED: invalid --max-cpu-psi-avg10={max_raw!r}", file=sys.stderr)

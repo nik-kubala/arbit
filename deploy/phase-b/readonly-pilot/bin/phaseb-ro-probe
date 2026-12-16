@@ -41,7 +41,7 @@ from urllib.parse import unquote, urlsplit
 GUARD_STOP_GIB = 8
 SLICE_HEADROOM_GIB = 3
 HARD_MIN_MEM_GIB = GUARD_STOP_GIB + SLICE_HEADROOM_GIB  # 11 GiB
-HARD_MAX_CPU_PSI_AVG10 = 25.0  # Well below proxmox2 30% CPU PSI Guard STOP threshold
+HARD_MAX_CPU_PSI_AVG10 = 35.0  # Below calibrated proxmox2 42%x8 CPU PSI Guard STOP threshold
 MAX_CONFIG_BYTES = 65536
 MAX_MEMINFO_BYTES = 65536
 MAX_PSI_BYTES = 65536

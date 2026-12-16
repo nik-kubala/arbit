@@ -1,8 +1,10 @@
 [Unit]
 Description=Surebet Phase B Session Broker (fixed allowlisted vnc-login-profile / check-session / logout-profile for FortunaSK & NikeSK)
-BindsTo=surebet-server-collection-guard.service
+# Intentionally NOT BindsTo=surebet-server-collection-guard.service: all VNC/Chromium/probe
+# units remain strictly BindsTo=Guard, while this 10 MiB broker stays responsive to return
+# clean 503/login-stop responses instead of wedging :18796 in a systemd dependency-fail loop.
 Requires=surebet-phase-b-session-broker.socket
-After=surebet-phase-b-session-broker.socket surebet-server-collection-guard.service
+After=surebet-phase-b-session-broker.socket
 
 [Service]
 Type=simple
