@@ -73,9 +73,18 @@ BETTRACKER_V2_POST_LIMITS = {
     "statements/preview": 5 * 1024 * 1024,
     "statements/confirm": 5 * 1024 * 1024 + 512 * 1024,
 }
+PILOT_PREFIX = "/api/pilot/"
+PILOT_MAX_POST = 8 * 1024
+PILOT_MAX_JSON_BYTES = 8 * 1024 * 1024
+PILOT_MAX_PNG_BYTES = 8 * 1024 * 1024
+PILOT_AUDITS_QUERY_KEYS = frozenset(("limit", "offset", "status", "mode", "date"))
+PILOT_SESSION_ACTIONS = frozenset(("login-start", "login-stop", "check", "logout"))
+_PILOT_BOOKMAKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PILOT_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
+_PILOT_PNG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 PREVIEW_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
     "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 )
 PREVIEW_DOC_HEADERS = (
@@ -83,6 +92,7 @@ PREVIEW_DOC_HEADERS = (
     ("X-Frame-Options", "DENY"),
 )
 _PROXY_JSON_STATUSES = frozenset((200, 201, 400, 401, 403, 404, 409, 413, 422, 429, 503))
+_PILOT_JSON_STATUSES = _PROXY_JSON_STATUSES | frozenset((502,))
 SCENARIOS = ("normal", "empty", "slow", "error")
 
 
@@ -270,6 +280,86 @@ def _bettracker_v2_get_target(path: str, query: str) -> str | None:
     return path + "?" + urlencode(pairs)
 
 
+def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
+    """Validuje povolené GET trasy `/api/pilot/*` podľa zamknutej zmluvy v1.
+
+    Vráti ``(normalized_target, is_screenshot)``, ``(None, False)`` pre neznámu podcestu,
+    alebo vyhodí ``ValueError`` pri neplatných segmentoch, traversal vzoroch alebo query.
+    """
+    if len(raw_target) > 2048 or "#" in raw_target:
+        raise ValueError("invalid_target")
+    raw_path, sep, raw_query = raw_target.partition("?")
+    if not raw_path.startswith(PILOT_PREFIX):
+        raise ValueError("invalid_prefix")
+    if "%" in raw_path or "\\" in raw_path or ";" in raw_path:
+        raise ValueError("invalid_path_chars")
+    rel = raw_path[len(PILOT_PREFIX):]
+    if not rel or rel.endswith("/"):
+        raise ValueError("empty_segment")
+    segments = rel.split("/")
+    if any(not seg or ".." in seg or seg == "." for seg in segments):
+        raise ValueError("invalid_segment")
+    if segments == ["status"]:
+        if sep or raw_query:
+            raise ValueError("unexpected_query")
+        return raw_path, False
+    if segments == ["audits"]:
+        if not sep or not raw_query:
+            return raw_path, False
+        pairs = parse_qsl(raw_query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - PILOT_AUDITS_QUERY_KEYS:
+            raise ValueError("invalid_query")
+        if any(not v.isprintable() or len(v) > 128 for _, v in pairs):
+            raise ValueError("invalid_query")
+        return raw_path + "?" + urlencode(pairs), False
+    if len(segments) == 2 and segments[0] == "audits":
+        if not _PILOT_ATTEMPT_ID_RE.fullmatch(segments[1]):
+            raise ValueError("invalid_attempt_id")
+        if sep or raw_query:
+            raise ValueError("unexpected_query")
+        return raw_path, False
+    if len(segments) >= 3 and segments[0] == "audits" and segments[2] == "screenshot":
+        if (len(segments) != 4
+                or not _PILOT_ATTEMPT_ID_RE.fullmatch(segments[1])
+                or not _PILOT_PNG_NAME_RE.fullmatch(segments[3])):
+            raise ValueError("invalid_screenshot_path")
+        if sep or raw_query:
+            raise ValueError("unexpected_query")
+        return raw_path, True
+    return None, False
+
+
+def _pilot_post_target(raw_target: str) -> str | None:
+    """Validuje povolené POST trasy `/api/pilot/*` podľa zamknutej zmluvy v1.
+
+    Vráti normalizovanú cestu, ``None`` pre neznámu podcestu, alebo vyhodí ``ValueError``
+    pri query reťazci alebo neplatných segmentoch.
+    """
+    if len(raw_target) > 2048 or "#" in raw_target:
+        raise ValueError("invalid_target")
+    raw_path, sep, raw_query = raw_target.partition("?")
+    if not raw_path.startswith(PILOT_PREFIX):
+        raise ValueError("invalid_prefix")
+    if "%" in raw_path or "\\" in raw_path or ";" in raw_path:
+        raise ValueError("invalid_path_chars")
+    if sep or raw_query:
+        raise ValueError("unexpected_query")
+    rel = raw_path[len(PILOT_PREFIX):]
+    if not rel or rel.endswith("/"):
+        raise ValueError("empty_segment")
+    segments = rel.split("/")
+    if any(not seg or ".." in seg or seg == "." for seg in segments):
+        raise ValueError("invalid_segment")
+    if segments in (["config"], ["emergency-stop"]):
+        return raw_path
+    if len(segments) == 3 and segments[0] == "session" and segments[2] in PILOT_SESSION_ACTIONS:
+        if not _PILOT_BOOKMAKER_RE.fullmatch(segments[1]):
+            raise ValueError("invalid_bookmaker_segment")
+        return raw_path
+    return None
+
+
 def _atomic_write(path: Path, data: object) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -314,6 +404,7 @@ class Upstream:
         self.ttl = ttl
         self.cache: dict[str, tuple[float, int, bytes]] = {}
         self.lock = threading.Lock()
+        self._pilot_available_until: float = 0.0
 
     def get(self, path_qs: str) -> tuple[int, bytes]:
         archive = _archive_read(path_qs)
@@ -449,6 +540,111 @@ class Upstream:
             return res.status, body
         except (OSError, ValueError, http.client.HTTPException):
             return 502, b'{"error":"upstream_unavailable"}'
+        finally:
+            conn.close()
+
+    def pilot_available(self, *, timeout: float = 1.5) -> bool:
+        """Ľahká sonda, či upstream vystavuje `/api/pilot/status` (404 => False; iné HTTP => True).
+
+        Pozitívny výsledok sa krátko kešuje (30 s); `False` sa nikdy nekešuje, aby sa
+        pri neskoršom štarte upstreamu sekcia okamžite sprístupnila.
+        """
+        with self.lock:
+            if time.monotonic() < self._pilot_available_until:
+                return True
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("GET", "/api/pilot/status", headers={
+                "Host": self.netloc,
+                "Origin": self.origin,
+                "Accept": "application/json",
+            })
+            res = conn.getresponse()
+            res.read(64 * 1024)
+            if res.status != 404 and res.status in _PILOT_JSON_STATUSES:
+                with self.lock:
+                    self._pilot_available_until = time.monotonic() + 5.0
+                return True
+            return False
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+
+    def pilot_json(
+        self,
+        method: str,
+        path_qs: str,
+        raw_body: bytes | None = None,
+        *,
+        auth: str | None = None,
+        timeout: float = 30.0,
+        max_bytes: int = PILOT_MAX_JSON_BYTES,
+    ) -> tuple[int, bytes]:
+        """Neukladaný JSON passthrough pre `/api/pilot/*` (len Bearer Authorization; bez Cookie/X-Forwarded-*)."""
+        headers = {
+            "Host": self.netloc,
+            "Origin": self.origin,
+            "Accept": "application/json",
+        }
+        if raw_body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(raw_body))
+        if auth is not None:
+            headers["Authorization"] = auth
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request(method, path_qs, body=raw_body, headers=headers)
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            if res.status not in _PILOT_JSON_STATUSES or ctype != "application/json":
+                raise ValueError("unexpected upstream response")
+            body = res.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                raise ValueError("oversized payload")
+            if not isinstance(json.loads(body), (dict, list)):
+                raise ValueError("invalid payload")
+            return res.status, body
+        except (OSError, ValueError, http.client.HTTPException):
+            return 502, b'{"error":"upstream_unavailable"}'
+        finally:
+            conn.close()
+
+    def pilot_binary(
+        self,
+        path_qs: str,
+        *,
+        auth: str | None = None,
+        timeout: float = 15.0,
+        max_bytes: int = PILOT_MAX_PNG_BYTES,
+    ) -> tuple[int, bytes, str]:
+        """Neukladaný binárny PNG passthrough pre `/api/pilot/audits/{id}/screenshot/{file}` (<= 8 MiB)."""
+        headers = {
+            "Host": self.netloc,
+            "Origin": self.origin,
+            "Accept": "image/png, application/json",
+        }
+        if auth is not None:
+            headers["Authorization"] = auth
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("GET", path_qs, headers=headers)
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            if res.status == 200 and ctype == "image/png":
+                body = res.read(max_bytes + 1)
+                if not body or len(body) > max_bytes:
+                    raise ValueError("invalid png payload")
+                return 200, body, "image/png"
+            if res.status in _PILOT_JSON_STATUSES and res.status != 200 and ctype == "application/json":
+                cap = min(max_bytes, PILOT_MAX_JSON_BYTES)
+                body = res.read(cap + 1)
+                if len(body) > cap or not isinstance(json.loads(body), (dict, list)):
+                    raise ValueError("invalid json error payload")
+                return res.status, body, "application/json; charset=utf-8"
+            raise ValueError("unexpected upstream response")
+        except (OSError, ValueError, http.client.HTTPException):
+            return 502, b'{"error":"upstream_unavailable"}', "application/json; charset=utf-8"
         finally:
             conn.close()
 
@@ -648,6 +844,15 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return False, None
             return True, auths[0]
 
+        def _get_origin_ok(self) -> bool:
+            """Pre GET povoľuje chýbajúci Origin alebo presný same-origin Origin."""
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                return False
+            origins = self.headers.get_all("Origin", [])
+            if not origins:
+                return True
+            return self._origin_ok()
+
         def _read_proxy_json_body(self, max_bytes: int, *, require_cl: bool = False) -> tuple[bytes | None, int, dict | None]:
             if self.headers.get("Transfer-Encoding") is not None:
                 return None, 400, {"error": "invalid_request"}
@@ -745,6 +950,10 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                                         "preview_tracker": app.preview_tracker,
                                         "bettracker_v2": bool(app.preview_tracker and app.upstream is not None),
                                         "helper_proxy": bool(app.preview_tracker),
+                                        "pilot_available": bool(
+                                            app.preview_tracker and app.upstream is not None
+                                            and app.upstream.pilot_available()
+                                        ),
                                         "now": now, "version": VERSION,
                                         "scenario": None if app.production else app.scenario})
             if app.production:
@@ -793,6 +1002,23 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                         if not ok_auth:
                             return self._json(403, {"error": "forbidden"})
                         code, body = app.upstream.preview_get(target, cache_ttl=0.0, auth=auth, send_origin=True)
+                        return self._send(code, body)
+                    if path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]:
+                        if not self._get_origin_ok():
+                            return self._json(403, {"error": "origin"})
+                        try:
+                            target, is_screenshot = _pilot_get_target(self.path)
+                        except ValueError:
+                            return self._json(400, {"error": "invalid_request"})
+                        if target is None:
+                            return self._json(403, {"error": "unsupported_read"})
+                        ok_auth, auth = self._single_auth()
+                        if not ok_auth:
+                            return self._json(403, {"error": "forbidden"})
+                        if is_screenshot:
+                            code, body, ctype = app.upstream.pilot_binary(target, auth=auth)
+                            return self._send(code, body, ctype)
+                        code, body = app.upstream.pilot_json("GET", target, auth=auth, timeout=20.0)
                         return self._send(code, body)
                     try:
                         spec = _preview_upstream_get_spec(self.path)
@@ -931,6 +1157,40 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return True
             return False
 
+        def _preview_proxy_pilot_post(self, url) -> bool:
+            """Obslúži povolené POST `/api/pilot/*` trasy výhradne v režime preview_tracker."""
+            path = url.path
+            if not (path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]):
+                return False
+            if not (app.preview_tracker and app.upstream is not None):
+                return False
+            self.close_connection = True
+            if not self._host_ok():
+                self._json(403, {"error": "host"})
+                return True
+            if not self._origin_ok():
+                self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
+                return True
+            try:
+                target = _pilot_post_target(self.path)
+            except ValueError:
+                self._json(400, {"error": "invalid_request"})
+                return True
+            if target is None:
+                self._json(403, {"error": "read_only"})
+                return True
+            ok_auth, auth = self._single_auth()
+            if not ok_auth:
+                self._json(403, {"error": "forbidden"})
+                return True
+            raw, err_code, err_body = self._read_proxy_json_body(PILOT_MAX_POST, require_cl=False)
+            if raw is None:
+                self._json(err_code, err_body)
+                return True
+            code, body = app.upstream.pilot_json("POST", target, raw, auth=auth, timeout=45.0)
+            self._send(code, body)
+            return True
+
         def do_PUT(self):
             path = urlparse(self.path).path
             body = self._mutating(path)
@@ -941,6 +1201,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
         def do_POST(self):
             url = urlparse(self.path)
             path = url.path
+            if self._preview_proxy_pilot_post(url):
+                return
             if self._preview_proxy_post(url):
                 return
             body = self._mutating(path)
