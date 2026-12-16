@@ -1661,9 +1661,11 @@ class Preview18796E2ETest(unittest.TestCase):
                     page.locator("#detail .back").click()
 
                 # Expired 18s (bad) + P1-2 disabled prefill & suppressed links
+                # Note: with merged R20 /freshness.js (66278e85), 15s < age <= 30s publishMax
+                # reports phase="confirmed_window" + reaction_zone="expired" + numeric age "(18-29 s > 15 s)".
                 page.locator('#list .offer[data-key="arb:expired-18s-sf"]').click()
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_have_attribute(
-                    "data-freshness-phase", "expired"
+                    "data-freshness-phase", re.compile(r"^(?:confirmed_window|expired)$")
                 )
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_have_attribute(
                     "data-reaction-zone", "expired"
@@ -1672,7 +1674,7 @@ class Preview18796E2ETest(unittest.TestCase):
                     r"p-pill p-tone-bad p-arb-freshness"
                 )
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_contain_text(
-                    "Potvrdenie vypršalo (> 15 s) — nutná nová kontrola"
+                    re.compile(r"Potvrdenie vypršalo \((?:(?:1[89]|2[0-9]) s )?> 15 s\) — nutná nová kontrola")
                 )
                 expect(page.locator("#detail .p-arb-banner.p-tone-bad")).to_contain_text(
                     re.compile(r"(?:1[89]|2[0-9]) s > 15 s")
