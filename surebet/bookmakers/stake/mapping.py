@@ -28,8 +28,8 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Iterable, Mapping, Sequence
 
 from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, INTERVAL, MARGIN, MATCH,
-                                   NOT_APPLICABLE, OVERTIME, RANGE, REGULATION, TOTALS, WINNER, ContractError,
-                                   Fixture, Market, Selection, Semantics, valid_price)
+                                   NOT_APPLICABLE, ODD_EVEN, OVERTIME, RANGE, REGULATION, TOTALS, WINNER,
+                                   ContractError, Fixture, Market, Selection, Semantics, valid_price)
 from ...ingestion.deeplink import validate_bookmaker_url
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 
@@ -62,11 +62,14 @@ def effective_max_age(policy: PrematchFreshnessPolicy | None = None) -> float:
 _X12: dict[int | str, str] = {1: "home", 2: "draw", 3: "away"}
 _DC: dict[int | str, str] = {9: "1X", 10: "12", 11: "X2"}
 _HA: dict[int | str, str] = {4: "home", 5: "away"}
-_E_HA: dict[int | str, str] = {1: "home", 2: "away"}            # esport 2-way víťaz (way=two)
+_E_HA: dict[int | str, str] = {1: "home", 2: "away"}            # esport 2-way víťaz / map handicap
+_E_OU: dict[int | str, str] = {4: "under", 5: "over"}           # esport Total Maps (4=Under, 5=Over)
+_E_OE: dict[int | str, str] = {60: "odd", 61: "even"}           # esport Total Maps Odd/Even (60=Odd, 61=Even)
 _OU: dict[int | str, str] = {12: "over", 13: "under"}
 _AH: dict[int | str, str] = {1714: "home", 1715: "away"}
 _EH: dict[int | str, str] = {1711: "home", 1712: "draw", 1713: "away"}
 _YN: dict[int | str, str] = {74: "yes", 76: "no"}
+_OE: dict[int | str, str] = {70: "odd", 72: "even"}             # Betradar Odd/Even (70=Odd, 72=Even)
 _C_1X2_BTTS: dict[int | str, str] = {
     78: "home+yes", 80: "home+no", 82: "draw+yes", 84: "draw+no", 86: "away+yes", 88: "away+no",
 }
@@ -106,6 +109,7 @@ _MARGIN_11P: dict[int | str, str] = {
 }
 _EH_SPEC_RE = re.compile(r"^([0-9]+):([0-9]+)$")
 _SET_NRS = frozenset({"1", "2", "3", "4", "5"})
+_MAP_NRS = frozenset({"1", "2", "3", "4", "5"})
 _Q1_Q3_NRS = frozenset({"1", "2", "3"})          # Q4 ostáva bez významu (OT/reg nejednoznačnosť)
 _PERIOD_NRS = frozenset({"1", "2", "3"})
 
@@ -212,6 +216,11 @@ for _sport, _tpl, _rule in (
                           unit="goals", spec={"variant": "sr:point_range:6+"})),
         ("soccer", 549, _r(RANGE, 1, "Multigóly domácich", _MULTIGOALS, unit="goals", side="home")),
         ("soccer", 550, _r(RANGE, 1, "Multigóly hostí", _MULTIGOALS, unit="goals", side="away")),
+        ("soccer", 26, _r(ODD_EVEN, 2, "Pár/Nepár gólov", _OE, unit="goals")),
+        ("soccer", 27, _r(ODD_EVEN, 2, "Pár/Nepár gólov domácich", _OE, unit="goals", side="home")),
+        ("soccer", 28, _r(ODD_EVEN, 2, "Pár/Nepár gólov hostí", _OE, unit="goals", side="away")),
+        ("soccer", 74, _r(ODD_EVEN, 2, "Pár/Nepár gólov 1. polčas", _OE, period="half1", unit="goals")),
+        ("soccer", 94, _r(ODD_EVEN, 2, "Pár/Nepár gólov 2. polčas", _OE, period="half2", unit="goals")),
         # --- Basketbal (OT zápas + 1H + Q1..Q3 riadny čas; 2H a Q4 zámerne neklasifikované) ---
         ("basketball", 219, _r(WINNER, 2, "Víťaz zápasu (vrátane predĺženia)", _HA, scope=OVERTIME)),
         ("basketball", 223, _r(HANDICAP, 2, "Handicap (vrátane predĺženia)", _AH, scope=OVERTIME,
@@ -264,6 +273,11 @@ for _sport, _tpl, _rule in (
         ("basketball", 757, _r(TOTALS, 2, "Počet bodov hostí štvrtina", _OU, period="quarter1",
                                unit="points", side="away", line="total",
                                period_spec=("quarternr", "quarter", _Q1_Q3_NRS))),
+        ("basketball", 229, _r(ODD_EVEN, 2, "Pár/Nepár bodov (vrátane predĺženia)", _OE, scope=OVERTIME,
+                               unit="points")),
+        ("basketball", 74, _r(ODD_EVEN, 2, "Pár/Nepár bodov 1. polčas", _OE, period="half1", unit="points")),
+        ("basketball", 304, _r(ODD_EVEN, 2, "Pár/Nepár bodov štvrtina", _OE, period="quarter1", unit="points",
+                               period_spec=("quarternr", "quarter", _Q1_Q3_NRS))),
         # --- Hádzaná (riadny čas) ---
         ("handball", 1, _r(WINNER, 3, "Víťaz zápasu (1X2)", _X12)),
         ("handball", 10, _r(DOUBLE_CHANCE, 3, "Dvojitá šanca", _DC)),
@@ -283,6 +297,8 @@ for _sport, _tpl, _rule in (
         ("handball", 68, _r(TOTALS, 2, "Počet gólov 1. polčasu", _OU, period="half1",
                             unit="goals", line="total")),
         ("handball", 83, _r(WINNER, 3, "Víťaz 2. polčasu (1X2)", _X12, period="half2")),
+        ("handball", 26, _r(ODD_EVEN, 2, "Pár/Nepár gólov", _OE, unit="goals")),
+        ("handball", 74, _r(ODD_EVEN, 2, "Pár/Nepár gólov 1. polčas", _OE, period="half1", unit="goals")),
         # --- Ľadový hokej ---
         ("icehockey", 406, _r(WINNER, 2, "Víťaz zápasu (vrátane predĺženia)", _HA, scope=OVERTIME)),
         ("icehockey", 1, _r(WINNER, 3, "Víťaz zápasu (1X2, riadny čas)", _X12)),
@@ -300,6 +316,10 @@ for _sport, _tpl, _rule in (
                               unit="goals", line="total")),
         ("icehockey", 410, _r(HANDICAP, 2, "Handicap (vrátane predĺženia)", _AH, scope=OVERTIME,
                               unit="goals", line="hcp")),
+        ("icehockey", 419, _r(ODD_EVEN, 2, "Pár/Nepár gólov (vrátane predĺženia)", _OE, scope=OVERTIME,
+                              unit="goals")),
+        ("icehockey", 462, _r(ODD_EVEN, 2, "Pár/Nepár gólov tretiny", _OE, period="period1", unit="goals",
+                              period_spec=("periodnr", "period", _PERIOD_NRS))),
         # --- Tenis & Volejbal ---
         ("tennis", 186, _r(WINNER, 2, "Víťaz zápasu", _HA, scope=NOT_APPLICABLE)),
         ("tennis", 202, _r(WINNER, 2, "Víťaz setu", _HA, period="set1", scope=NOT_APPLICABLE,
@@ -313,9 +333,17 @@ for _sport, _tpl, _rule in (
                                line="hcp")),
         ("volleyball", 238, _r(TOTALS, 2, "Počet bodov", _OU, scope=NOT_APPLICABLE, unit="points",
                                line="total")),
-        # --- Esporty (2-cestný víťaz zápasu) ---
+        # --- Esporty (2-cestný víťaz zápasu/mapy a trhy máp; kolové/kill rekvizity ostávajú raw) ---
         ("esports", 1, _r(WINNER, 2, "Víťaz zápasu", _E_HA, scope=NOT_APPLICABLE,
                           spec={"variant": "way:two", "way": "two"})),
+        ("esports", 2, _r(HANDICAP, 2, "Handicap máp", _E_HA, scope=NOT_APPLICABLE,
+                          unit="maps", line="handicap")),
+        ("esports", 3, _r(TOTALS, 2, "Počet máp", _E_OU, scope=NOT_APPLICABLE,
+                          unit="maps", line="threshold")),
+        ("esports", 6, _r(WINNER, 2, "Víťaz mapy", _E_HA, period="map1", scope=NOT_APPLICABLE,
+                          spec={"variant": "way:two", "way": "two"},
+                          period_spec=("map", "map", _MAP_NRS))),
+        ("esports", 101, _r(ODD_EVEN, 2, "Pár/Nepár máp", _E_OE, scope=NOT_APPLICABLE, unit="maps")),
 ):
     RULES[(_sport, _tpl)] = _rule
 _KNOWN_SPORTS = frozenset(SPORTS.values()) | {"esports"}

@@ -7,13 +7,13 @@ import itertools
 import math
 
 from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
-                                   OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
+                                   ODD_EVEN, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
                                    ContractError, Fixture, Market, Selection, Semantics, valid_price)
 
 MAX_AGE = 120.0
 SPORTS = {"S": "soccer", "H": "icehockey", "T": "tennis", "TT": "tabletennis",
           "V": "volleyball", "B": "basketball", "HB": "handball"}
-_LINE_LIMIT = {"goals": 100, "points": 400, "games": 80, "sets": 7}
+_LINE_LIMIT = {"goals": 100, "points": 400, "games": 80, "sets": 7, "corners": 40}
 _COMBO_ROLES = {WINNER: ("home", "draw", "away"), TOTALS: ("over", "under"), BTTS: ("yes", "no")}
 
 
@@ -40,6 +40,7 @@ class Rule:
     period_spec: tuple[str, str, frozenset[str]] | None = None
     sv_exact: str | None = None
     parts: tuple[Semantics, ...] = ()
+    fixed_line: float | None = None
 
 
 _W3_M = Semantics(WINNER, 3, MATCH, REGULATION)
@@ -221,6 +222,92 @@ TABLE: dict[int, Rule] = {
               {800: (703, "PG_P2_X", "0:0", "Nikto"), 606: (699, "G2P1_2", "1:2", "1-2"),
                607: (700, "G2P1_3", "1:3", "1-3"), 218: (701, "G2P2_3", "2:3", "2-3")},
               unit="goals"),
+    # Pár/Nepár gólov (overené v `fixtures/detail.json` + `labels.json`; Párny=even, Nepárny=odd).
+    625: Rule("Odd/even", ODD_EVEN, 2, MATCH,
+              {231: (1759, "G_PAR", "even", "Párny"), 232: (1758, "G_NEPAR", "odd", "Nepárny")},
+              unit="goals"),
+    274: Rule("1st half - odd/even", ODD_EVEN, 2, "half1",
+              {50051: (802, "G_PAR_1P", "even", "Párny"), 50052: (801, "G_NEPAR_1P", "odd", "Nepárny")},
+              unit="goals"),
+    306: Rule("2nd half - odd/even", ODD_EVEN, 2, "half2",
+              {50200: (902, "G_2P_PAR", "even", "Párny"), 50201: (901, "G_2P_NEPAR", "odd", "Nepárny")},
+              unit="goals"),
+    632: Rule("Home odd/even", ODD_EVEN, 2, MATCH,
+              {486: (1773, "H_G_PAR", "even", "Párny"), 487: (1772, "H_G_NEPAR", "odd", "Nepárny")},
+              side="home", unit="goals"),
+    634: Rule("Away odd/even", ODD_EVEN, 2, MATCH,
+              {488: (1777, "A_G_PAR", "even", "Párny"), 489: (1776, "A_G_NEPAR", "odd", "Nepárny")},
+              side="away", unit="goals"),
+    # Futbalové rohy v riadnom čase (overené v `fixtures/detail.json` + `labels.json`; karty 1164..1187
+    # a posledný roh 1190/1198 ostávajú zámerne bez pravidla).
+    1192: Rule("Total corners", TOTALS, 2, MATCH,
+               {51667: (3379, "CR_2WAY_OVER", "over", "Viac"),
+                51666: (3380, "CR_2WAY_UNDER", "under", "Menej")},
+               unit="corners", kind="total"),
+    1193: Rule("Home total corners", TOTALS, 2, MATCH,
+               {50073: (3381, "HOME_OVER_CORNERS", "over", "Viac"),
+                50072: (3382, "HOME_UNDER_CORNERS", "under", "Menej")},
+               side="home", unit="corners", kind="total"),
+    1194: Rule("Away total corners", TOTALS, 2, MATCH,
+               {50075: (3383, "AWAY_OVER_CORNERS", "over", "Viac"),
+                50074: (3384, "AWAY_UNDER_CORNERS", "under", "Menej")},
+               side="away", unit="corners", kind="total"),
+    1200: Rule("1st half - total corners", TOTALS, 2, "half1",
+               {51669: (3398, "CR_P1_2WAY_OVER", "over", "viac"),
+                51668: (3399, "CR_P1_2WAY_UNDER", "under", "menej")},
+               unit="corners", kind="total"),
+    1195: Rule("Odd/even corners", ODD_EVEN, 2, MATCH,
+               {51108: (3386, "CR_EVEN", "even", "Párny"),
+                51109: (3385, "CR_ODD", "odd", "Nepárny")},
+               unit="corners"),
+    1205: Rule("1st half - odd/even corners", ODD_EVEN, 2, "half1",
+               {51110: (3413, "CR_P1_EVEN", "even", "Párny"),
+                51111: (3412, "CR_P1_ODD", "odd", "Nepárny")},
+               unit="corners"),
+    1188: Rule("Corner 1x2", HANDICAP, 3, MATCH,
+               {51102: (3368, "CR_DUEL_1", "home", "1"),
+                51103: (3369, "CR_DUEL_X", "draw", "X"),
+                51104: (3370, "CR_DUEL_2", "away", "2")},
+               unit="corners", fixed_line=0.0),
+    1196: Rule("1st half - corner 1x2", HANDICAP, 3, "half1",
+               {51105: (3387, "CR_DUEL_P1_1", "home", "1"),
+                51106: (3388, "CR_DUEL_P1_X", "draw", "X"),
+                51107: (3389, "CR_DUEL_P1_2", "away", "2")},
+               unit="corners", fixed_line=0.0),
+    534: Rule("Corner range", RANGE, 1, MATCH,
+              {52902: (1492, "CR_0_8", "0:8", "0-8"),
+               52903: (1493, "CR_9_11", "9:11", "9-11"),
+               52904: (1494, "CR_12PLUS", "12:", "12+")},
+              unit="corners", sv_exact="variant=sr:point_range:12+"),
+    535: Rule("Home corner range", RANGE, 1, MATCH,
+              {51118: (1495, "CRH0_2", "0:2", "0-2"),
+               51119: (1496, "CRH3_4", "3:4", "3-4"),
+               51120: (1497, "CRH5_6", "5:6", "5-6"),
+               51121: (1498, "CRH7PLUS", "7:", "7+")},
+              side="home", unit="corners", sv_exact="variant=sr:point_range:7+"),
+    536: Rule("Away corner range", RANGE, 1, MATCH,
+              {51122: (1499, "CRA0_2", "0:2", "0-2"),
+               51123: (1500, "CRA3_4", "3:4", "3-4"),
+               51124: (1501, "CRA5_6", "5:6", "5-6"),
+               51125: (1502, "CRA7PLUS", "7:", "7+")},
+              side="away", unit="corners", sv_exact="variant=sr:point_range:7+"),
+    537: Rule("1st half - corner range", RANGE, 1, "half1",
+              {52905: (1503, "CR1P_0_4", "0:4", "0-4"),
+               52906: (1504, "CR1P_5_6", "5:6", "5-6"),
+               52907: (1505, "CR1P_7PLUS", "7:", "7+")},
+              unit="corners", sv_exact="variant=sr:point_range:7+_2"),
+    1203: Rule("1st half - Home exact corners", RANGE, 1, "half1",
+               {51126: (3404, "CRHP1_0_1", "0:1", "0-1"),
+                51127: (3405, "CRHP1_2", "2:2", "2"),
+                51128: (3406, "CRHP1_3", "3:3", "3"),
+                51129: (3407, "CRHP1_4PLUS", "4:", "4+")},
+               side="home", unit="corners"),
+    1204: Rule("1st half - Away exact corners", RANGE, 1, "half1",
+               {51130: (3408, "CRAP1_0_1", "0:1", "0-1"),
+                51131: (3409, "CRAP1_2", "2:2", "2"),
+                51132: (3410, "CRAP1_3", "3:3", "3"),
+                51133: (3411, "CRAP1_4PLUS", "4:", "4+")},
+               side="away", unit="corners"),
 }
 
 # PERIX čl. 7 bod 3, 7.1 (xii); výnimky s predĺžením iba pri explicitnom OT v ttg_lang.
@@ -394,6 +481,10 @@ RULES: dict[str, dict[int, Rule]] = {
                    201051: (1462, None, "under", "Set bude obsahovať menej gemov, ako je ponúkaný limit")},
                   unit="games", kind="total", scope=NOT_APPLICABLE,
                   period_spec=("setnr", "set", _SETS_1_5)),
+        518: Rule("Odd/even games", ODD_EVEN, 2, MATCH,
+                  {604: (1448, None, "even", "odohrá sa párny počet gemov"),
+                   605: (1447, None, "odd", "odohrá sa nepárny počet gemov")},
+                  unit="games", scope=NOT_APPLICABLE),
     },
 }
 
@@ -525,7 +616,7 @@ def _semantics(sport: str, rule: Rule | None, sv: str, cells: list[Mapping],
                     return None
 
     period = rule.period
-    line = None
+    line = rule.fixed_line
     if rule.sv_exact is not None:
         if sv != rule.sv_exact:
             return None

@@ -1365,6 +1365,259 @@ def test_live_verified_soccer_basketball_handball_hockey_esports_rules():
         assert sem is None and not roles and note is not None, (sport, tpl, spec, sem, note)
 
 
+def test_oddeven_and_esports_maps_wave2b():
+    """Wave 2B: ODD_EVEN (futbal/basketbal/hádzaná/hokej) + esporty map1..5 a maps totals/AH/oddeven;
+    kontrola presnej polarity výberov (70=odd/72=even, 4=under/5=over, 60=odd/61=even), zamietnutie
+    basketbalu 2H/Q4, volejbalu 26, 3-way mapy, celých/štvrťových čiar a kolových/kill rekvizít,
+    E2E arbitráž + settlement_tiers completed='unverified'."""
+    from dataclasses import replace as _replace
+    from ...ingestion.contract import Batch, Health, SNAPSHOT
+    from ...ingestion.store import APPLIED
+    from ...settlement_tiers import settlement_tiers
+
+    # 1. Pozitívne prípady: presný kľúč + presné roly (žiadne prevrátenie polarity!)
+    oe_roles = {70: "odd", 72: "even"}
+    cases = [
+        # Futbal odd/even (26/27/28/74/94)
+        ("soccer", 26, {}, (70, 72), "oddeven", oe_roles),
+        ("soccer", 27, {}, (70, 72), "home_oddeven", oe_roles),
+        ("soccer", 28, {}, (70, 72), "away_oddeven", oe_roles),
+        ("soccer", 74, {}, (70, 72), "1h_oddeven", oe_roles),
+        ("soccer", 94, {}, (70, 72), "2h_oddeven", oe_roles),
+        # Basketbal odd/even (229 OT, 74 1H, 304 Q1..Q3; bez 2H=94 a Q4)
+        ("basketball", 229, {}, (70, 72), "pts_oddeven", oe_roles),
+        ("basketball", 74, {}, (70, 72), "1h_pts_oddeven", oe_roles),
+        ("basketball", 304, {"quarternr": "1"}, (70, 72), "q1_pts_oddeven", oe_roles),
+        ("basketball", 304, {"quarternr": "2"}, (70, 72), "q2_pts_oddeven", oe_roles),
+        ("basketball", 304, {"quarternr": "3"}, (70, 72), "q3_pts_oddeven", oe_roles),
+        # Hádzaná odd/even (26/74)
+        ("handball", 26, {}, (70, 72), "rt_oddeven", oe_roles),
+        ("handball", 74, {}, (70, 72), "1h_oddeven", oe_roles),
+        # Hokej odd/even (419 OT, 462 P1..P3)
+        ("icehockey", 419, {}, (70, 72), "oddeven", oe_roles),
+        ("icehockey", 462, {"periodnr": "1"}, (70, 72), "p1_oddeven", oe_roles),
+        ("icehockey", 462, {"periodnr": "2"}, (70, 72), "p2_oddeven", oe_roles),
+        ("icehockey", 462, {"periodnr": "3"}, (70, 72), "p3_oddeven", oe_roles),
+        # Esporty (2=Map Handicap, 3=Total Maps, 6=Map N Winner 2-way, 101=Total Maps Odd/Even)
+        ("esports", 2, {"handicap": "-1.5"}, (1, 2), "maps_ah_-1.5", {1: "home", 2: "away"}),
+        ("esports", 2, {"handicap": "1.5"}, (1, 2), "maps_ah_+1.5", {1: "home", 2: "away"}),
+        ("esports", 3, {"threshold": "2.5"}, (4, 5), "maps_totals_2.5", {4: "under", 5: "over"}),
+        ("esports", 3, {"threshold": "3.5"}, (4, 5), "maps_totals_3.5", {4: "under", 5: "over"}),
+        ("esports", 101, {}, (60, 61), "maps_oddeven", {60: "odd", 61: "even"}),
+        *(("esports", 6, {"map": str(n), "variant": "way:two", "way": "two"}, (1, 2),
+           f"map{n}_h2h", {1: "home", 2: "away"}) for n in range(1, 6)),
+    ]
+    for sport, tpl, spec, outs, want_key, want_roles in cases:
+        sem, roles, note = mapping.classify(sport, tpl, spec, outs)
+        assert note is None and sem is not None and not sem.problems(), (sport, tpl, spec, note)
+        assert engine_market(sport, sem) == (want_key, None), (sport, tpl, spec, engine_market(sport, sem))
+        assert roles == want_roles, (sport, tpl, roles, want_roles)
+        # settlement_tiers MUST stay completed='unverified' for all new odd_even & esports maps
+        legs = [
+            {"bookmaker": "Stake", "outcome": r, "type_id": str(tpl), "market_name": want_key,
+             "selection_name": r, "semantics": sem, "home": "HOTU", "away": "9INE"}
+            for r in want_roles.values()
+        ]
+        legs[1]["bookmaker"] = "FortunaSK"
+        assert settlement_tiers(sport, want_key, legs)["completed"] == "unverified", (sport, want_key)
+
+    # 2. Negatívne zábrany: nejednoznačné / neoverené / kolové & kill rekvizity MUSIA zostať raw
+    neg_cases = [
+        ("basketball", 94, {}, (70, 72)),                                        # 2H basketbal (OT neisté)
+        ("basketball", 304, {"quarternr": "4"}, (70, 72)),                       # Q4 basketbal (OT neisté)
+        ("volleyball", 26, {}, (70, 72)),                                        # nejednoznačné body vs sety
+        ("icehockey", 462, {"periodnr": "4"}, (70, 72)),                         # neplatná tretina
+        ("soccer", 26, {}, (70,)),                                               # neúplný Pár/Nepár
+        ("soccer", 26, {"extra": "1"}, (70, 72)),                                # neznámy špecifikátor
+        ("esports", 6, {"map": "1", "variant": "way:three", "way": "three"}, (1, 2, 3)),  # 3-way mapa s remízou!
+        ("esports", 6, {"map": "6", "variant": "way:two", "way": "two"}, (1, 2)),          # mapa mimo 1..5
+        ("esports", 2, {"handicap": "-1"}, (1, 2)),                              # celá čiara (push)
+        ("esports", 2, {"handicap": "-1.25"}, (1, 2)),                           # štvrťová čiara
+        ("esports", 3, {"threshold": "2"}, (4, 5)),                              # celá čiara (push)
+        ("esports", 3, {"threshold": "2.25"}, (4, 5)),                           # štvrťová čiara
+        ("esports", 3, {"threshold": "-2.5"}, (4, 5)),                           # záporný total
+        ("esports", 3, {"threshold": "2.5"}, (12, 13)),                          # zlé Betradar outcome IDs
+        ("esports", 101, {}, (70, 72)),                                          # zlé Betradar outcome IDs
+        # CS kolové / kill / pištoľkové / OT / combo / presné skóre rekvizity zo živých vzoriek:
+        ("esports", 4, {"best_of": "3", "variant": "best_of:3"}, (8, 10, 11, 12)),
+        ("esports", 7, {"map": "1", "round": "1"}, (1, 2)),
+        ("esports", 10, {"map": "1", "order": "1", "round": "1"}, (1, 2)),
+        ("esports", 11, {"handicap": "-2.5", "map": "1"}, (1, 2)),
+        ("esports", 24, {"map": "1", "threshold": "17.5"}, (4, 5)),
+        ("esports", 25, {"map": "1"}, (60, 61)),
+        ("esports", 28, {"map": "1"}, (6, 7)),
+        ("esports", 37, {"side": "away"}, (6, 7)),
+        ("esports", 105, {"map": "1"}, (73, 158, 159, 160)),
+        ("esports", 119, {"map": "1", "threshold": "17.5"}, (154, 155, 156, 157)),
+        ("esports", 122, {"map": "1"}, (73, 158, 159, 160)),
+        ("esports", 126, {"map": "1", "side": "away", "threshold": "10.5"}, (4, 5)),
+        ("esports", 128, {"map": "1"}, (210, 211, 212, 213, 215, 216, 217, 218)),
+        ("esports", 136, {"handicap": "-10.5"}, (1, 2)),
+        ("esports", 156, {"threshold": "40.5"}, (4, 5)),
+        ("esports", 197, {"map": "1", "round": "13", "threshold": "6.5"}, (4, 5)),
+        ("esports", 198, {"map": "1", "round": "13", "side": "away", "threshold": "1.5"}, (4, 5)),
+        ("esports", 199, {"handicap": "-0.5", "map": "1", "round": "1"}, (1, 2)),
+        ("esports", 217, {"map": "1"}, (6, 7)),
+    ]
+    for sport, tpl, spec, outs in neg_cases:
+        sem, roles, note = mapping.classify(sport, tpl, spec, outs)
+        assert sem is None and not roles and note is not None, (sport, tpl, spec, sem, note)
+
+    # 3. E2E counter-strike fixture cez fixture_header + fixture_markets + OddsStore + bridge + surebets
+    # Vrátane nekolízie 2-way vs 3-way tpl=6 na tej istej mape a viacčiarového tpl=2/3!
+    now = time.time()
+    tour = {"id": "cs-tour-1", "name": "ESL Challenger", "category": {"name": "International"}}
+    cs_row = {
+        "id": "cs-fx-1", "slug": "hotu-vs-9ine", "name": "HOTU vs 9INE", "status": "active",
+        "start": int((now + 7200) * 1000),
+        "data": {"__typename": "SportFixtureDataMatch", "isOutright": False,
+                 "teams": [{"name": "HOTU", "qualifier": "home"}, {"name": "9INE", "qualifier": "away"}]},
+        "group": [
+            {"name": "main", "templates": [
+                {"extId": 1, "name": "Match Winner - {way}way", "markets": [
+                    {"extId": 1, "status": "active", "specifiers": "variant=way:two|way=two", "outcomes": [
+                        {"extId": 1, "name": "HOTU", "odds": 1.28, "active": True},
+                        {"extId": 2, "name": "9INE", "odds": 3.30, "active": True},
+                    ]},
+                ]},
+                {"extId": 2, "name": "Map Handicap", "markets": [
+                    {"extId": 2, "status": "active", "specifiers": "handicap=-1.5", "outcomes": [
+                        {"extId": 1, "name": "HOTU (-1.5)", "odds": 2.05, "active": True},
+                        {"extId": 2, "name": "9INE (1.5)", "odds": 1.75, "active": True},
+                    ]},
+                    {"extId": 2, "status": "active", "specifiers": "handicap=1.5", "outcomes": [
+                        {"extId": 1, "name": "HOTU (1.5)", "odds": 1.15, "active": True},
+                        {"extId": 2, "name": "9INE (-1.5)", "odds": 5.20, "active": True},
+                    ]},
+                ]},
+                {"extId": 3, "name": "Total Maps", "markets": [
+                    {"extId": 3, "status": "active", "specifiers": "threshold=2.5", "outcomes": [
+                        {"extId": 4, "name": "Under 2.5", "odds": 1.65, "active": True},
+                        {"extId": 5, "name": "Over 2.5", "odds": 2.10, "active": True},
+                    ]},
+                ]},
+                {"extId": 6, "name": "Map {map} Winner - {way}way", "markets": [
+                    {"extId": 6, "status": "active", "specifiers": "map=1|variant=way:two|way=two", "outcomes": [
+                        {"extId": 1, "name": "HOTU", "odds": 1.45, "active": True},
+                        {"extId": 2, "name": "9INE", "odds": 2.65, "active": True},
+                    ]},
+                    {"extId": 6, "status": "active", "specifiers": "map=1|variant=way:three|way=three", "outcomes": [
+                        {"extId": 1, "name": "HOTU", "odds": 1.60, "active": True},
+                        {"extId": 3, "name": "Draw", "odds": 8.00, "active": True},
+                        {"extId": 2, "name": "9INE", "odds": 3.00, "active": True},
+                    ]},
+                ]},
+                {"extId": 101, "name": "Total Maps Odd/Even", "markets": [
+                    {"extId": 101, "status": "active", "specifiers": "", "outcomes": [
+                        {"extId": 60, "name": "Odd", "odds": 2.10, "active": True},
+                        {"extId": 61, "name": "Even", "odds": 1.65, "active": True},
+                    ]},
+                ]},
+                {"extId": 24, "name": "Map {map} - Total Rounds", "markets": [
+                    {"extId": 24, "status": "active", "specifiers": "map=1|threshold=21.5", "outcomes": [
+                        {"extId": 4, "name": "Under 21.5", "odds": 1.90, "active": True},
+                        {"extId": 5, "name": "Over 21.5", "odds": 1.90, "active": True},
+                    ]},
+                ]},
+            ]},
+        ],
+    }
+    hdr = mapping.fixture_header("cs-fx-1", "counter-strike", "int/esl", cs_row, tournament=tour,
+                                 confirmed_at=now, max_age=300.0, transport="cdp:graphql")
+    mkts = mapping.fixture_markets("cs-fx-1", hdr.sport, cs_row, confirmed_at=now, observed_at=now,
+                                   transport="cdp:graphql", max_age=300.0)
+    fx = _replace(hdr, markets=mkts)
+    assert fx.sport == "esports" and fx.extra["esport_game"] == "cs"
+    store = OddsStore(clock=lambda: now)
+    assert store.apply(Batch(INFO.bookmaker, "prematch-cdp", "e1", 1, SNAPSHOT, now,
+                             Health(True, "ok", (), 60.0), fixtures=(fx,))).status == APPLIED
+    prices = testkit.prices(store, INFO.bookmaker, False, now)["cs-fx-1"]
+    assert prices == {
+        "h2h": {"home": 1.28, "away": 3.30},
+        "maps_ah_-1.5": {"home": 2.05, "away": 1.75},
+        "maps_ah_+1.5": {"home": 1.15, "away": 5.20},
+        "maps_totals_2.5": {"under": 1.65, "over": 2.10},
+        "map1_h2h": {"home": 1.45, "away": 2.65},
+        "maps_oddeven": {"odd": 2.10, "even": 1.65},
+    }, prices
+    ev = bridge.export(store, INFO.bookmaker, False, now)[0][0]
+    assert ev.esport_game == "cs"
+    for key, r_out in (
+        ("maps_ah_-1.5", {"away": 2.50}),
+        ("maps_totals_2.5", {"under": 2.30}),
+        ("map1_h2h", {"home": 2.00}),
+        ("maps_oddeven", {"even": 2.30}),
+    ):
+        riv = testkit.rival(ev, "Rival", {key: r_out}, updated=now)
+        riv.esport_game = ev.esport_game
+        found = testkit.surebets([ev], [riv])
+        assert any(sb.market == key for sb in found), (key, found)
+    # Negatívna pasca: map1 nesmie párovať s map2; maps_totals nesmie s goals totals; maps_oddeven nesmie s goals oddeven
+    riv_trap = testkit.rival(ev, "Rival", {
+        "map2_h2h": {"home": 9.0, "away": 9.0},
+        "totals_2.5": {"over": 9.0, "under": 9.0},
+        "oddeven": {"odd": 9.0, "even": 9.0},
+    }, updated=now)
+    riv_trap.esport_game = "cs"
+    assert not testkit.surebets([ev], [riv_trap])
+    # Izolácia znamienka: Stake má len maps_ah_-1.5, rival má iba maps_ah_+1.5 (nesmú sa spárovať)
+    cs_ah_only = {
+        **cs_row,
+        "group": [{"name": "main", "templates": [
+            {"extId": 2, "name": "Map Handicap", "markets": [
+                {"extId": 2, "status": "active", "specifiers": "handicap=-1.5", "outcomes": [
+                    {"extId": 1, "name": "HOTU (-1.5)", "odds": 2.05, "active": True},
+                    {"extId": 2, "name": "9INE (1.5)", "odds": 1.75, "active": True},
+                ]},
+            ]},
+        ]}],
+    }
+    fx_ah = _replace(hdr, markets=mapping.fixture_markets(
+        "cs-fx-1", hdr.sport, cs_ah_only, confirmed_at=now, observed_at=now,
+        transport="cdp:graphql", max_age=300.0))
+    store_ah = OddsStore(clock=lambda: now)
+    assert store_ah.apply(Batch(INFO.bookmaker, "prematch-cdp", "e1b", 1, SNAPSHOT, now,
+                                Health(True, "ok", (), 60.0), fixtures=(fx_ah,))).status == APPLIED
+    ev_ah = bridge.export(store_ah, INFO.bookmaker, False, now)[0][0]
+    # Izolácia znamienka: Stake maps_ah_-1.5 (home >= +2) + rival maps_ah_+1.5 away (<= -2) necháva medzeru -> žiadna arbitráž
+    riv_inv = testkit.rival(ev_ah, "Rival", {"maps_ah_+1.5": {"away": 9.0}}, updated=now)
+    riv_inv.esport_game = "cs"
+    assert not testkit.surebets([ev_ah], [riv_inv])
+
+    # 4. E2E futbalový odd/even (26) arbitráž + izolácia od 1h_oddeven a corners_oddeven
+    soc_row = {
+        "id": "soc-oe-1", "slug": "alpha-vs-beta", "name": "Alpha FC vs Beta FC", "status": "active",
+        "start": int((now + 7200) * 1000),
+        "data": {"__typename": "SportFixtureDataMatch", "isOutright": False,
+                 "teams": [{"name": "Alpha FC", "qualifier": "home"}, {"name": "Beta FC", "qualifier": "away"}]},
+        "group": [{"name": "main", "templates": [
+            {"extId": 26, "name": "Odd/Even", "markets": [
+                {"extId": 26, "status": "active", "specifiers": "", "outcomes": [
+                    {"extId": 70, "name": "Odd", "odds": 1.95, "active": True},
+                    {"extId": 72, "name": "Even", "odds": 1.85, "active": True},
+                ]},
+            ]},
+        ]}],
+    }
+    soc_hdr = mapping.fixture_header("soc-oe-1", "soccer", "eng/pl", soc_row, tournament=tour,
+                                     confirmed_at=now, max_age=300.0, transport="cdp:graphql")
+    soc_fx = _replace(soc_hdr, markets=mapping.fixture_markets(
+        "soc-oe-1", soc_hdr.sport, soc_row, confirmed_at=now, observed_at=now,
+        transport="cdp:graphql", max_age=300.0))
+    store_soc = OddsStore(clock=lambda: now)
+    assert store_soc.apply(Batch(INFO.bookmaker, "prematch-cdp", "e2", 1, SNAPSHOT, now,
+                                 Health(True, "ok", (), 60.0), fixtures=(soc_fx,))).status == APPLIED
+    ev_soc = bridge.export(store_soc, INFO.bookmaker, False, now)[0][0]
+    assert testkit.prices(store_soc, INFO.bookmaker, False, now)["soc-oe-1"] == {
+        "oddeven": {"odd": 1.95, "even": 1.85},
+    }
+    assert any(sb.market == "oddeven" for sb in testkit.surebets(
+        [ev_soc], [testkit.rival(ev_soc, "Rival", {"oddeven": {"even": 2.40}}, updated=now)]))
+    assert not testkit.surebets(
+        [ev_soc], [testkit.rival(ev_soc, "Rival", {"1h_oddeven": {"odd": 5.0, "even": 5.0},
+                                                   "corners_oddeven": {"odd": 5.0, "even": 5.0}}, updated=now)])
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:
