@@ -6,8 +6,8 @@ import { supports, validPrices } from './optimizer.js';
 import { mount } from './bettracker.js';
 import { balanceTotal } from './bettracker_stats.js';
 import {
-  createHelperController, createPolicyController, filterArbRows, legStornoTag,
-  normalizeArbPayload, orderLegsForStorno, renderArbDetailBlocks, renderArbRowChips,
+  classifyFreshness, createHelperController, createPolicyController, filterArbRows, isEventLinkAllowed,
+  legStornoTag, normalizeArbPayload, orderLegsForStorno, renderArbDetailBlocks, renderArbRowChips,
 } from './preview_arb.js';
 import { createArchiveSummaryBar, renderArchiveReturnBadge } from './preview_archive.js';
 import { createBetTrackerV2Controller } from './preview_bt.js';
@@ -100,7 +100,8 @@ function item(row) {
 async function eventLink(slot, leg, row) {
   const { bookmaker, source, fixture } = leg;
   const book = bookInfo(bookmaker);
-  if (row.deadline <= now() || leg.deep_link?.capabilities?.event_link === false) {
+  const policySnap = policyCtrl.getPolicy();
+  if (!isEventLinkAllowed(row, policySnap, now()) || leg.deep_link?.capabilities?.event_link === false) {
     render(slot, 'Odkaz nie je dostupný');
     return;
   }
@@ -108,7 +109,7 @@ async function eventLink(slot, leg, row) {
   if (validEventUrl(preUrl, book.key)) {
     render(slot, h('a', { href: preUrl, target: '_blank', rel: 'noopener noreferrer',
       'aria-label': `Otvoriť zápas v ${book.name} na novej karte`,
-      onclick: event => { if (row.deadline <= now()) event.preventDefault(); } }, 'Otvoriť zápas', icon('external')));
+      onclick: event => { if (!isEventLinkAllowed(row, policyCtrl.getPolicy(), now())) event.preventDefault(); } }, 'Otvoriť zápas', icon('external')));
     return;
   }
   if (!source || !fixture) {
@@ -119,14 +120,14 @@ async function eventLink(slot, leg, row) {
     const query = new URLSearchParams({ bookmaker, source, fixture });
     const data = await api.get(`/api/arb/leg?${query}`);
     if (!slot.isConnected) return;
-    if (row.deadline <= now()) {
+    if (!isEventLinkAllowed(row, policyCtrl.getPolicy(), now())) {
       render(slot, 'Odkaz nie je dostupný');
       return;
     }
     if (validEventUrl(data?.event_url, book.key)) {
       render(slot, h('a', { href: data.event_url, target: '_blank', rel: 'noopener noreferrer',
         'aria-label': `Otvoriť zápas v ${book.name} na novej karte`,
-        onclick: event => { if (row.deadline <= now()) event.preventDefault(); } }, 'Otvoriť zápas', icon('external')));
+        onclick: event => { if (!isEventLinkAllowed(row, policyCtrl.getPolicy(), now())) event.preventDefault(); } }, 'Otvoriť zápas', icon('external')));
       return;
     }
   } catch { /* Missing navigation does not change the published odds. */ }
@@ -180,13 +181,33 @@ function timeline(row) {
 function showDetail(row) {
   detail.hidden = !row;
   if (!row) { shown = null; return render(detail); }
-  // New confirmations alone must not replace an in-progress calculation.
-  const signature = JSON.stringify([row.key, row.first_seen, row.event, row.market, row.label, row.payout_basis,
-    row.profit, row.legs.map(({ updated, expires, quote_updated_at, quote_age_sec, confirmed_at, freshness, ...leg }) => leg)]);
+  const policySnap = policyCtrl.getPolicy();
+  const nowSec = now();
+  const fresh = !row.ended ? classifyFreshness(row, policySnap, nowSec) : null;
+  const runningFlag = row.running !== false && row.rawArb?.running !== false;
+  // Re-render whenever eligibility, deadlines, settlement, freshness phase/zone, or policy change.
+  const signature = JSON.stringify([
+    row.key, row.first_seen, row.event, row.market, row.label, row.payout_basis, row.profit,
+    runningFlag,
+    row.state ?? row.rawArb?.state ?? null,
+    row.actionable ?? row.rawArb?.actionable ?? null,
+    row.actionable_until ?? row.rawArb?.actionable_until ?? null,
+    row.manual_review_until ?? row.rawArb?.manual_review_until ?? null,
+    row.identity_verified ?? row.rawArb?.identity_verified ?? null,
+    row.identity_valid_until ?? row.rawArb?.identity_valid_until ?? null,
+    row.settlement ?? row.rawArb?.settlement ?? null,
+    row.settlement_status ?? row.rawArb?.settlement_status ?? null,
+    row.settlement_tiers ?? row.rawArb?.settlement_tiers ?? null,
+    row.revalidation?.status ?? row.rawArb?.revalidation?.status ?? null,
+    row.deadline ?? null,
+    fresh ? [fresh.phase, fresh.reactionZone, fresh.tone] : null,
+    !row.ended ? policySnap : null,
+    row.legs.map(({ updated, expires, quote_updated_at, quote_age_sec, confirmed_at, freshness, ...leg }) => leg),
+  ]);
   if (shown?.signature === signature) {
     Object.assign(shown.row, row);
     if (!row.ended && shown.summaryBadgesSlot?.isConnected) {
-      const freshBlocks = renderArbDetailBlocks(row, { policy: policyCtrl.getPolicy(), helper: null, nowSec: now() });
+      const freshBlocks = renderArbDetailBlocks(row, { policy: policySnap, helper: null, nowSec });
       render(shown.summaryBadgesSlot, freshBlocks.summaryBadges);
     }
     return;
@@ -194,7 +215,7 @@ function showDetail(row) {
   detail.scrollTop = 0;
   const sport = sportInfo(row.event.sport);
   const stake = row.legs.every(leg => Number.isFinite(leg.stake)) ? row.legs.reduce((s, leg) => s + leg.stake, 0) : null;
-  const liveBlocks = !row.ended ? renderArbDetailBlocks(row, { policy: policyCtrl.getPolicy(), helper: helperCtrl, nowSec: now() }) : null;
+  const liveBlocks = !row.ended ? renderArbDetailBlocks(row, { policy: policySnap, helper: helperCtrl, nowSec }) : null;
   const summaryBadgesSlot = !row.ended ? h('div', { class: 'detail-badges-slot' }, liveBlocks.summaryBadges) : null;
   const archiveRetBadge = row.ended ? renderArchiveReturnBadge(row) : null;
   const orderedLegs = !row.ended ? orderLegsForStorno(row) : row.legs.map((leg, legIndex) => ({ leg, legIndex }));
@@ -212,7 +233,7 @@ function showDetail(row) {
       h('div', { class: 'totals' },
         h('div', h('span', row.ended ? 'Výnos v archíve' : 'Výnos'), h('strong', icon('trend'), fmt.pct(row.profit))),
         h('div', h('span', 'Pôvodný vklad'), h('strong', fmt.eur(stake)))),
-      stake && h('div', { class: 'allocation' }, row.legs.map(l => h('i', { style: { flex: l.stake } })))),
+      stake && h('div', { class: 'allocation' }, orderedLegs.map(({ leg }) => h('i', { style: { flex: leg.stake } })))),
     h('div', { class: 'breakdown' }, h('h4', market(row)),
       liveBlocks?.stornoBar,
       h('div', { class: 'columns bar' }, h('span', 'Stávkovka'), h('span', 'Kurz'), h('span', 'Vklad')),
@@ -221,8 +242,14 @@ function showDetail(row) {
       h('div', { class: 'note' }, icon('info'), row.ended ? 'Ukončené ' + fmt.dateTime(row.ended) + '. Kurzy už neplatia.' + (row.verified ? '' : ' Bez potvrdenia.')
         : 'Pred podaním skontrolujte kurz a pravidlá každej stávky.'), row.ended && timeline(row)), calc);
   if (calc) {
-    const initialMode = (canOptimize && row.legs.every(l => Number.isFinite(l.stake) && l.stake > 0)) ? 'optimizer' : 'recalc';
-    calculator(calc, row, Boolean(trackerEnabled && row.scannerRow), { policy: policyCtrl.getPolicy(), initialMode });
+    const origIndices = orderedLegs.map(x => x.legIndex);
+    const calcRow = { ...row, legs: orderedLegs.map(x => x.leg) };
+    const initialMode = (canOptimize && calcRow.legs.every(l => Number.isFinite(l.stake) && l.stake > 0)) ? 'optimizer' : 'recalc';
+    calculator(calc, calcRow, Boolean(trackerEnabled && !bettrackerV2 && row.scannerRow), {
+      policy: policySnap,
+      origIndices,
+      initialMode,
+    });
   }
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) detail.animate([
     { opacity: .55, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }], { duration: 210, easing: 'ease-out' });
@@ -276,7 +303,7 @@ function paint() {
   syncQuickFilterButtons();
   if (!archive) sports(rows.map(r => r.event.sport));
   const baseRows = (!archive && !historyMode)
-    ? filterArbRows(rows, { twoLegOnly, realizableOnly }, now())
+    ? filterArbRows(rows, { twoLegOnly, realizableOnly }, now(), policyCtrl.getPolicy())
     : rows;
   const visible = archive ? rows : baseRows.filter(r =>
     (!sport.value || sport.value === r.event.sport) && (!book.value || r.legs.some(l => bookInfo(l.bookmaker).key === book.value)) &&
@@ -314,10 +341,12 @@ async function loadHistory(after = null) {
     const data = await api.get(archive ? browseUrl(filters(), after) : recentUrl());
     if (id !== request) return;
     if (!data?.enabled || !Array.isArray(data.rows)) throw new Error();
-    const batch = data.rows.filter(r => r.live === false).map(r => {
-      const ep = archive ? r.episodes[0] : r;
-      if (!ep.latest?.event || !ep.latest.legs?.length || !Number.isFinite(ep.ended_at)) throw new Error();
-      return {
+    const batch = [];
+    for (const r of data.rows) {
+      if (r?.live !== false) continue;
+      const ep = archive ? (Array.isArray(r.episodes) ? r.episodes[0] : null) : r;
+      if (!ep?.latest?.event || !ep.latest.legs?.length || !Number.isFinite(ep.ended_at)) continue;
+      batch.push({
         ...ep.latest, key: 'history:' + ep.id, id: ep.id, since: ep.since, ended_at: ep.ended_at,
         group: archive && r.group_key, profit: r.profit, ended: ep.ended_at,
         verified: r.publication_verified === true && r.identity_verified === true,
@@ -326,8 +355,8 @@ async function loadHistory(after = null) {
         return_count: r.return_count ?? ep.return_count,
         return_info: r.return_info ?? ep.return_info ?? null,
         peak_roi_pct: r.peak_roi_pct ?? r.best_profit ?? r.best ?? ep.peak_roi_pct ?? null,
-      };
-    });
+      });
+    }
     rows.push(...batch);
     if (archive) { cursor = data.next_cursor; total = data.total; sports(Object.keys(data.sports || {})); }
     paint();
@@ -337,7 +366,7 @@ async function loadHistory(after = null) {
 }
 
 function updateNotice(state, stampTs) {
-  render($('#stamp'), icon('refresh'), state === 'unavailable' ? 'Bez aktuálnych údajov' : 'Kontrola ' + time(stampTs));
+  render($('#stamp'), icon('refresh'), (state === 'unavailable' || !Number.isFinite(stampTs)) ? 'Bez aktuálnych údajov' : 'Kontrola ' + time(stampTs));
   notice.hidden = state === 'available';
   if (!notice.hidden && notice.dataset.state !== state) {
     notice.dataset.state = state;
@@ -348,12 +377,74 @@ function updateNotice(state, stampTs) {
   }
 }
 
+function nextArbBoundarySec(listRows, policy, nowSec) {
+  const softSec = Number.isFinite(Number(policy?.latency_warn_soft_sec)) && Number(policy.latency_warn_soft_sec) > 0
+    ? Number(policy.latency_warn_soft_sec) : 10;
+  const hardSec = Number.isFinite(Number(policy?.latency_warn_hard_sec)) && Number(policy.latency_warn_hard_sec) > 0
+    ? Number(policy.latency_warn_hard_sec) : 15;
+  let soonest = Infinity;
+  const consider = (ts) => {
+    if (Number.isFinite(ts) && ts > nowSec && ts < soonest) soonest = ts;
+  };
+  for (const r of listRows) {
+    const raw = r.rawArb || r;
+    consider(r.deadline);
+    consider(r.event?.start);
+    consider(r.actionable_until);
+    consider(raw.actionable_until);
+    consider(r.manual_review_until);
+    consider(raw.manual_review_until);
+    consider(r.identity_valid_until);
+    consider(raw.identity_valid_until);
+    consider(raw.feasibility?.verification?.valid_until);
+    consider(raw.actionable_window?.valid_until);
+    const legConfirmed = (raw.legs || r.legs || [])
+      .map(l => Number(l?.confirmed_at))
+      .filter(v => Number.isFinite(v) && v > 0);
+    const confirmedAt = (legConfirmed.length ? Math.min(...legConfirmed) : null)
+      ?? (Number.isFinite(Number(raw.confirmed_at)) && Number(raw.confirmed_at) > 0 ? Number(raw.confirmed_at) : null)
+      ?? (Number.isFinite(Number(raw.revalidation?.completed_at)) && Number(raw.revalidation.completed_at) > 0 ? Number(raw.revalidation.completed_at) : null);
+    if (confirmedAt !== null) {
+      consider(confirmedAt + softSec + 0.05);
+      consider(confirmedAt + hardSec + 0.05);
+      const pubMax = Number(raw.freshness?.publish_max_age_sec ?? raw.actionable_window?.policy_max_age_sec);
+      if (Number.isFinite(pubMax) && pubMax > 0) consider(confirmedAt + pubMax + 0.05);
+    }
+    const passiveTs = (raw.legs || r.legs || [])
+      .map(l => Number(l?.updated))
+      .filter(v => Number.isFinite(v) && v > 0);
+    if (passiveTs.length) {
+      const ttl = Number(raw.freshness?.candidate_ttl_sec ?? raw.feasibility?.verification?.candidate_ttl_sec);
+      consider(Math.min(...passiveTs) + (Number.isFinite(ttl) && ttl > 0 ? ttl : 300) + 0.05);
+    }
+  }
+  return Number.isFinite(soonest) ? soonest : null;
+}
+
 function applySnapshot() {
   clearTimeout(expiry);
   if (liveSource === 'arb') {
-    const current = normalizeArbPayload(arbPayload, now());
-    const state = !arbPayload ? 'unavailable' : current.length ? 'available' : 'empty';
-    updateNotice(state, arbPayload?.now || now());
+    const nowSec = now();
+    const current = normalizeArbPayload(arbPayload, nowSec);
+    if (arbPayload && typeof arbPayload === 'object') {
+      const isRunning = arbPayload.running !== false;
+      for (const r of current) {
+        if (r.running === undefined) r.running = isRunning;
+      }
+    }
+    const rawStamp = Number.isFinite(arbPayload?.now) && arbPayload.now > 0
+      ? arbPayload.now
+      : (Number.isFinite(arbPayload?.updated) && arbPayload.updated > 0 ? arbPayload.updated : null);
+    const state = (!arbPayload || (arbPayload.running === false && !current.length) || rawStamp === null)
+      ? 'unavailable'
+      : current.length ? 'available' : 'empty';
+    if (current.length) {
+      const nextEdge = nextArbBoundarySec(current, policyCtrl.getPolicy(), nowSec);
+      if (nextEdge !== null) {
+        expiry = setTimeout(applySnapshot, Math.max(50, Math.ceil((nextEdge - nowSec) * 1000) + 25));
+      }
+    }
+    updateNotice(state, rawStamp);
     if (current.length) {
       if (historyMode) { ++request; clearFilters(); }
       historyMode = false;

@@ -73,6 +73,15 @@ BETTRACKER_V2_POST_LIMITS = {
     "statements/preview": 5 * 1024 * 1024,
     "statements/confirm": 5 * 1024 * 1024 + 512 * 1024,
 }
+PREVIEW_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+)
+PREVIEW_DOC_HEADERS = (
+    ("Content-Security-Policy", PREVIEW_CSP),
+    ("X-Frame-Options", "DENY"),
+)
 _PROXY_JSON_STATUSES = frozenset((200, 201, 400, 401, 403, 404, 409, 413, 422, 429, 503))
 SCENARIOS = ("normal", "empty", "slow", "error")
 
@@ -594,7 +603,13 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             pass
 
         # ------------------------------------------------------------------ pomocníci
-        def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
+        def _send(
+            self,
+            code: int,
+            body: bytes,
+            ctype: str = "application/json; charset=utf-8",
+            extra_headers: tuple[tuple[str, str], ...] = (),
+        ) -> None:
             self.send_response(code)
             if code != 204:
                 self.send_header("Content-Type", ctype)
@@ -602,6 +617,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            for hdr_name, hdr_val in extra_headers:
+                self.send_header(hdr_name, hdr_val)
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
@@ -697,7 +714,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             now = time.time()
             if path in ("/", "/index.html"):
                 page = "preview.html" if app.preview_tracker else "index.html"
-                return self._send(200, (STATIC / page).read_bytes(), CONTENT_TYPES[".html"])
+                extra = PREVIEW_DOC_HEADERS if app.preview_tracker else ()
+                return self._send(200, (STATIC / page).read_bytes(), CONTENT_TYPES[".html"], extra)
             if path == "/favicon.ico":
                 return self._send(204, b"")
             if path in SHARED_STATIC:
@@ -719,7 +737,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 f = (STATIC / rel).resolve()
                 if STATIC.resolve() not in f.parents or not f.is_file() or f.suffix not in CONTENT_TYPES:
                     return self._json(404, {"error": "not_found"})
-                return self._send(200, f.read_bytes(), CONTENT_TYPES[f.suffix])
+                extra = PREVIEW_DOC_HEADERS if (app.preview_tracker and f.name == "preview.html") else ()
+                return self._send(200, f.read_bytes(), CONTENT_TYPES[f.suffix], extra)
             if path == "/api/app/meta":
                 return self._json(200, {"mode": app.mode, "upstream": bool(app.upstream),
                                         "production": app.production, "logos": app.logos,

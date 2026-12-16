@@ -303,12 +303,27 @@ class PreviewTrackerProxyRoutes(unittest.TestCase):
         self.assertEqual(code, 204)
         self.assertEqual(raw, b"")
 
-        code, _, raw = self._req(pt_srv.server_port, "GET", "/")
+        code, hdrs, raw = self._req(pt_srv.server_port, "GET", "/")
         self.assertEqual(code, 200)
         self.assertIn(b'rel="icon"', raw)
         self.assertIn(b'src="static/shared/execution.js"', raw)
         self.assertIn(b'src="static/shared/assisted.js"', raw)
         self.assertIn(b'src="static/shared/freshness.js"', raw)
+        for doc_path in ("/", "/index.html", "/static/preview.html"):
+            dcode, dhdrs, _ = self._req(pt_srv.server_port, "GET", doc_path)
+            self.assertEqual(dcode, 200)
+            self.assertEqual(dhdrs.get("X-Frame-Options"), "DENY")
+            csp = dhdrs.get("Content-Security-Policy") or ""
+            self.assertIn("default-src 'self'", csp)
+            self.assertIn("script-src 'self'", csp)
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertIn("form-action 'self'", csp)
+            self.assertIn("img-src 'self' data:", csp)
+        # Non-preview_tracker mode stays untouched (no CSP header change on index.html)
+        ro_code, ro_hdrs, _ = self._req(ro_srv.server_port, "GET", "/")
+        self.assertEqual(ro_code, 200)
+        self.assertIsNone(ro_hdrs.get("Content-Security-Policy"))
+        self.assertIsNone(ro_hdrs.get("X-Frame-Options"))
 
         code, _, raw = self._req(pt_srv.server_port, "GET", "/api/app/meta")
         meta_pt = json.loads(raw)
