@@ -24,15 +24,15 @@ def _rules_keys() -> list[str]:
     reálne Semantics vrátane úsekov, jednotiek, strán a polových/celých/štvrtinových čiar
     (aj mimo rozsah -> dôvod, nie kľúč)."""
     from .ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
-                                     OVERTIME, REGULATION, TOTALS, WINNER, Semantics)
+                                     ODD_EVEN, OVERTIME, REGULATION, TOTALS, WINNER, Semantics)
     from .ingestion import semantics
     out = set()
     combos = []
     for family, way in ((WINNER, 2), (WINNER, 3), (DOUBLE_CHANCE, 3), (DRAW_NO_BET, 2),
-                        (BTTS, 2), (TOTALS, 2), (HANDICAP, 2), (HANDICAP, 3)):
-        for period in (MATCH, "half1", "half2", "quarter1", "period1", "set1", "set2"):
+                        (BTTS, 2), (ODD_EVEN, 2), (TOTALS, 2), (HANDICAP, 2), (HANDICAP, 3)):
+        for period in (MATCH, "half1", "half2", "quarter1", "period1", "set1", "set2", "map1"):
             for scope in (REGULATION, OVERTIME, NOT_APPLICABLE):
-                for unit in (None, "goals", "points", "sets", "games", "maps"):
+                for unit in (None, "goals", "points", "sets", "games", "maps", "corners"):
                     for side in (None, "home", "away"):
                         for line in (None, 1.5, -1.5, 180.5, 2.0, -1.0, 2.25, -0.75):
                             combos.append(Semantics(family, way, period, scope, unit, line, side))

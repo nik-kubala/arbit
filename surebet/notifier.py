@@ -17,7 +17,8 @@ from .models import Surebet
 log = logging.getLogger(__name__)
 
 OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
-                  "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE"}
+                  "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE",
+                  "odd": "Nepárny", "even": "Párny"}
 
 
 def _book_label(label: str, bookmaker: str) -> str:
@@ -32,14 +33,15 @@ _LEGACY_PERIODS = frozenset({"match", "half1", "regtime", "sets", "set1"})
 _SEGMENT = {"half1": "1. polčas", "half2": "2. polčas", **{f"quarter{i}": f"{i}. štvrtina" for i in range(1, 5)},
             **{f"period{i}": f"{i}. tretina" for i in range(1, 4)}, **{f"set{i}": f"{i}. set" for i in range(1, 8)},
             **{f"map{i}": f"{i}. mapa" for i in range(1, 6)}}
-_NOUN = {"": "gólov", "pts": "bodov", "games": "gemov"}
+_NOUN = {"": "gólov", "pts": "bodov", "games": "gemov", "maps": "máp", "corners": "rohov"}
 
 
 def _generic(mk: MarketKey) -> bool:
-    """Tvar kľúča mimo pôvodných popisov: nové úseky, gemy, európsky handicap, celá/štvrtinová čiara, viac predpôn."""
+    """Tvar kľúča mimo pôvodných popisov: nové úseky, gemy/mapy/rohy, pár/nepár, európsky handicap, celá/štvrtinová čiara, viac predpôn."""
     if mk.way == 0:
         return False
-    return (mk.family in ("eh", "range", "margin") or mk.unit == "games" or mk.period not in _LEGACY_PERIODS
+    return (mk.family in ("eh", "range", "margin", "oddeven") or mk.unit in ("games", "maps", "corners")
+            or mk.period not in _LEGACY_PERIODS
             or (mk.family in ("dc", "dnb") and mk.period != "match")
             or (mk.line is not None and not is_half(mk.line))
             or (mk.unit == "pts" and (mk.family != "totals" or mk.period != "match" or bool(mk.side)))
@@ -66,14 +68,21 @@ def _generic_label(mk: MarketKey, outcome: str, sport: str, home: str, away: str
         return (f"{seg}Počet {noun}{who}{scope}: {'Viac' if outcome == 'over' else 'Menej'} ako "
                 f"{line_text(mk.line or 0)}")
     if mk.family == "ah":
-        noun = "setov" if mk.period == "sets" else {"pts": "bodov", "games": "gemov"}.get(mk.unit, "")
+        noun = "setov" if mk.period == "sets" else {"pts": "bodov", "games": "gemov", "maps": "máp", "corners": "rohov"}.get(mk.unit, "")
         line = (mk.line or 0) if outcome == "home" else -(mk.line or 0)
         return f"{seg}Handicap{' ' + noun if noun else ''}{scope}: {team} {line_text(line, True)}"
     if mk.family == "eh":
         pick = {"home": f"1 – {team}", "draw": "X – Remíza", "away": f"2 – {team}"}.get(outcome, outcome)
-        return f"{seg}Európsky handicap domácich {line_text(mk.line or 0, True)}{scope}: {pick}"
+        noun = f" {_NOUN[mk.unit]}" if mk.unit and mk.unit in _NOUN else ""
+        return f"{seg}Európsky handicap{noun} domácich {line_text(mk.line or 0, True)}{scope}: {pick}"
     if mk.family == "btts":
         return seg + OUTCOME_LABELS.get(outcome, outcome)
+    if mk.family == "oddeven":
+        noun = "setov" if mk.period == "sets" else _NOUN.get(mk.unit, "")
+        who = ""
+        if mk.side:
+            who = " tímu " + ((home if mk.side == "home" else away) or ("domácich" if mk.side == "home" else "hostí"))
+        return f"{seg}Pár/Nepár {noun}{who}{scope}: {OUTCOME_LABELS.get(outcome, outcome)}"
     if mk.family == "h2h":
         return f"{seg}{'Remíza' if outcome == 'draw' else 'Víťaz: ' + team}"
     if mk.family == "dnb":
@@ -110,10 +119,11 @@ def _interval_text(mk: MarketKey, outcome: str, home: str = "", away: str = "") 
 
 def _generic_market(mk: MarketKey) -> str:
     side = {"home": "Domáci ", "away": "Hostia "}.get(mk.side, "")
-    noun = "Sety " if mk.period == "sets" else {"pts": "Body ", "games": "Gemy "}.get(mk.unit, "")
+    noun = "Sety " if mk.period == "sets" else {"pts": "Body ", "games": "Gemy ", "maps": "Mapy ", "corners": "Rohy "}.get(mk.unit, "")
     fam = {"totals": f"O/U {line_text(mk.line or 0)}", "ah": f"AH {line_text(mk.line or 0, True)}",
            "eh": f"EH {line_text(mk.line or 0, True)}", "h2h": "víťaz", "btts": "Oba tímy dajú gól",
-           "dc": "dvojtip", "dnb": "bez remízy", "range": "počet (rozpätie)", "margin": "víťazný rozdiel"}
+           "oddeven": "Pár/Nepár", "dc": "dvojtip", "dnb": "bez remízy", "range": "počet (rozpätie)",
+           "margin": "víťazný rozdiel"}
     seg = _SEGMENT.get(mk.period, "")
     rt = " (riadny čas)" if mk.period == "regtime" else ""
     return f"{seg + ' ' if seg else ''}{side}{noun}{fam.get(mk.family, mk.family)}{rt}"

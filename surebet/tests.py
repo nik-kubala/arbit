@@ -1391,6 +1391,9 @@ def run():
     # K2 stale regresia, rodiny z jedného registra, role-less výber sa počíta
     from .market_key_tests import run as run_market_key
     run_market_key()
+    # R19 taxonómia trhov, P0 combo reg+OT ochrana, soccer dc os, oddeven, rohy a esports mapy
+    from .r19_markets_tests import run as run_r19_markets
+    run_r19_markets()
     # Revízie párov a tier 0 overrides (WP2.B2, plán 11.7): verdikty, idempotentný
     # callback, autorizácia, cudzí zápis panelu, stateless fallback, panel review view
     from .review_tests import run as run_review

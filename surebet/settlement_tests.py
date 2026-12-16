@@ -462,9 +462,18 @@ def test_settlement_tiers_citations_and_integrity() -> None:
                 if path_part.startswith(("surebet/", "docs/")) and "*" not in path_part and "{" not in path_part:
                     assert (root / path_part).exists(), f"Missing cited repo file: {path_part}"
             if book == "MonacoBetSK":
+                from .markets import combo_outcomes
                 assert (sport, tid) in st._PERIX, f"Missing _PERIX for {(sport, tid)}"
                 perix = st._PERIX[(sport, tid)]
-                if mk.endswith(("h2h", "h2h_regtime")) and sport not in ("tabletennis",):
+                if mk.startswith("x:"):
+                    parts_ex = "&".join(f"{p}_5.5" if p.endswith("totals") else p for p in mk[2:].split("&"))
+                    want_roles = set(combo_outcomes("x:" + parts_ex) or ())
+                    assert want_roles and set(perix) == want_roles, (sport, tid, mk, set(perix), want_roles)
+                elif mk == "dc" or mk.endswith("_dc"):
+                    assert set(perix) == {"1X", "12", "X2"}, (sport, tid, perix)
+                elif mk == "dnb" or mk.endswith("_dnb"):
+                    assert set(perix) == {"home", "away"}, (sport, tid, perix)
+                elif mk.endswith(("h2h", "h2h_regtime")) and sport not in ("tabletennis", "volleyball"):
                     assert set(perix) == {"home", "draw", "away"}, (sport, tid, perix)
                 elif "btts" in mk:
                     assert set(perix) == {"yes", "no"}, (sport, tid, perix)
@@ -477,7 +486,7 @@ def test_settlement_tiers_citations_and_integrity() -> None:
             by_market.setdefault(mk, set()).add(book)
         for mk, books in by_market.items():
             assert len(books) >= 2, f"Unpaired market in _RULES: {sport} {mk} {books}"
-    assert total >= 230, total
+    assert total >= 330, total
 
 
 def test_settlement_tiers_3way_incompatible_propagation() -> None:
@@ -552,22 +561,36 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
         }
 
     # Verify EVERY selection of EVERY rule-covered market in real recorded fixtures passes _proof()
+    from .markets import combo_parts as _combo_parts, parse as _parse_key
     real_by_key: dict[tuple[str, str], dict[str, dict[str, dict]]] = {}
     def ingest(book, fxs):
         for fx in fxs:
             if fx.sport not in st._RULES:
                 continue
             for m in fx.markets:
-                if not m.semantics or m.semantics.family not in ("winner", "btts", "totals", "handicap"):
+                if not m.semantics or m.semantics.family not in st._ALLOWED_FAMILIES:
                     continue
-                if m.semantics.family == "handicap" and m.semantics.way != 2:
+                sem = m.semantics
+                if sem.family == "handicap" and sem.way == 3:
+                    if sem.scope != "regulation" or sem.line is None or not float(sem.line).is_integer() or sem.line == 0:
+                        continue
+                elif sem.family == "combo":
+                    if any(p.scope != "regulation" or p.side is not None
+                           or (p.family == "totals" and (p.line is None or p.line % 1 != 0.5 or p.line <= 0))
+                           for p in sem.parts):
+                        continue
+                elif sem.line is not None and sem.line % 1 != 0.5:
                     continue
-                if m.semantics.line is not None and m.semantics.line % 1 != 0.5:
-                    continue
-                k, _ = engine_market(fx.sport, m.semantics)
+                k, _ = engine_market(fx.sport, sem)
                 if not k:
                     continue
-                base = k if m.semantics.line is None else k.rsplit("_", 1)[0]
+                if sem.family == "combo":
+                    sub = _combo_parts(k)
+                    if not sub:
+                        continue
+                    base = "x:" + "&".join(p.rsplit("_", 1)[0] if _parse_key(p).line is not None else p for p in sub)
+                else:
+                    base = k if sem.line is None else k.rsplit("_", 1)[0]
                 in_rules = (book, m.type_id, base) in st._RULES[fx.sport]
                 for s in m.selections:
                     if not s.role:
@@ -767,6 +790,487 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
     ])["completed"] == "unverified"
 
 
+def test_combo_settlement_incompatibility_propagation() -> None:
+    # R19-COMBO-SETTLEMENT-3: x:* combos MUST expand to ["combo", *constituent_families] in market_families()
+    # so pairwise/subset INCOMPATIBLE on any constituent family propagates to 2-book & 3-book combos
+    # and BUG-06 risk_lines() are preserved across constituent families.
+    assert settlement.market_families("x:h2h&totals_2.5") == ["combo", "h2h", "totals"]
+    assert settlement.market_families("x:1h_h2h&h2h&1h_totals_0.5") == ["combo", "h2h", "totals"]
+    assert settlement.market_families("x:1h_btts&2h_btts") == ["btts", "combo"]
+    assert settlement.market_families("x:h2h_regtime&rt_totals_5.5") == ["combo", "h2h", "totals"]
+    assert settlement.risk_lines("x:h2h_regtime&rt_totals_5.5", "icehockey") == ["regulation_vs_overtime"]
+    assert settlement.risk_lines("x:h2h&totals_2.5", "soccer") == []
+
+    old_ev = dict(settlement.EVIDENCE)
+    old_scopes = settlement.ENFORCED_SCOPES
+    try:
+        for const_fam in ("totals", "h2h", "combo"):
+            settlement.EVIDENCE = dict(old_ev)
+            settlement.EVIDENCE[("soccer", const_fam, ("BookA", "BookB"))] = settlement.INCOMPATIBLE
+            st2, _ = settlement.settlement_status("x:h2h&totals_2.5", "soccer", ("BookA", "BookB"))
+            assert st2 == settlement.INCOMPATIBLE, (const_fam, st2)
+            # 3-book BUG-04 monotonicity: even explicit 3-book VERIFIED on combo cannot override constituent INCOMPATIBLE
+            settlement.EVIDENCE[("soccer", "combo+h2h+totals", ("BookA", "BookB", "BookC"))] = settlement.VERIFIED
+            st3, _ = settlement.settlement_status("x:h2h&totals_2.5", "soccer", ("BookA", "BookB", "BookC"))
+            assert st3 == settlement.INCOMPATIBLE, (const_fam, st3)
+        # BTTS constituent propagation on 3-book combo
+        settlement.EVIDENCE = dict(old_ev)
+        settlement.EVIDENCE[("soccer", "btts", ("BookA", "BookC"))] = settlement.INCOMPATIBLE
+        st_btts, _ = settlement.settlement_status("x:h2h&btts", "soccer", ("BookA", "BookB", "BookC"))
+        assert st_btts == settlement.INCOMPATIBLE, st_btts
+        # Enforced constituent scope rejects incompatible combo as INVALID in classify_opportunities
+        settlement.EVIDENCE = dict(old_ev)
+        settlement.EVIDENCE[("soccer", "totals", ("BookA", "BookB"))] = settlement.INCOMPATIBLE
+        settlement.ENFORCED_SCOPES = frozenset({("soccer", "totals")})
+        ev = _ev("cmb:a", "soccer", "Home", "Away", {("x:totals_2.5&btts", "over+yes"): 4.5})
+        ev.markets["x:totals_2.5&btts"]["over+yes"][0].bookmaker = "BookA"
+        for out in ("over+no", "under+yes", "under+no"):
+            ev.add_quote("x:totals_2.5&btts", out, Quote("BookB", 4.5, updated=NOW))
+        ops = classify_opportunities([ev], [], 100, 1.0, float("inf"), 600, 1)
+        assert not ops.confirmed and not ops.provisional, (ops.confirmed, ops.provisional)
+        assert ops.invalid["settlement_incompatible"] == 1, dict(ops.invalid)
+    finally:
+        settlement.EVIDENCE = old_ev
+        settlement.ENFORCED_SCOPES = old_scopes
+
+
+def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
+    import gzip
+    from dataclasses import asdict
+    from pathlib import Path
+    from . import settlement_tiers as st
+    from .bookmakers.monacobet import mapping as mm
+    from .bookmakers.nike import mapping as nm
+    from .bookmakers.synottip import tests as stests
+    from .ingestion.contract import (BTTS, COMBO, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME, REGULATION,
+                                     TOTALS, WINNER, Semantics)
+    from .markets import combo_outcomes
+
+    base = dict(source="prematch", fixture="fx1", market_id="m1", selection_id="s1", event_name="Alpha - Beta")
+
+    def leg(book, tid, mname, sname, outcome, sem, *, mid="m1", sid="s1", fx="fx1", ev="Alpha - Beta"):
+        return dict(
+            base, bookmaker=book, family=st._BOOKS[book][0],
+            source="prematch-cdp" if book == "TipsportSK" else "prematch",
+            fixture=fx, market_id=mid, selection_id=sid, event_name=ev,
+            type_id=tid, market_name=mname, selection_name=sname, outcome=outcome, semantics=sem,
+        )
+
+    # --- (a) 3-way Soccer European Handicap (eh, 1h_eh, 2h_eh) ---
+    eh_m1 = dict(family="handicap", way=3, period="match", scope="regulation", unit="goals", line=-1.0, side=None, parts=())
+    eh_p2 = dict(eh_m1, line=2.0)
+    eh_1h = dict(eh_m1, period="half1")
+    eh_2h = dict(eh_m1, period="half2", line=1.0)
+    f_eh_h = leg("FortunaSK", "ufo:mtyp:00-61", "Zápas: handicap 0:1", "1", "home", eh_m1, sid="s1")
+    sy_eh_d = leg("Synottip", "22", "Handicap 0:1", "Remíza", "draw", eh_m1, sid="s2")
+    t_eh_a = leg("Tipos", "22", "Handicap 0:1", "Tím 2 (0:1)", "away", eh_m1, sid="s3")
+    assert st.settlement_tiers("soccer", "eh_-1.0", [f_eh_h, sy_eh_d, t_eh_a]) == {
+        "completed": "verified", "postponement": "different",
+    }
+    # Fortuna × Synottip postponement stays unverified (Synottip window None)
+    f_eh_a = leg("FortunaSK", "ufo:mtyp:00-61", "Zápas: handicap 0:1", "2", "away", eh_m1, sid="s3")
+    assert st.settlement_tiers("soccer", "eh_-1.0", [f_eh_h, sy_eh_d, f_eh_a]) == {
+        "completed": "verified", "postponement": "unverified",
+    }
+    # Positive line + 1H + 2H (parens on Fortuna 00-60; no space in Tipos "Tím 1(1:0)")
+    assert st.settlement_tiers("soccer", "eh_+2.0", [
+        leg("Tipos", "22", "Handicap 2:0", "Tím 1(2:0)", "home", eh_p2, sid="s1"),
+        leg("Tipos", "22", "Handicap 2:0", "X (2:0)", "draw", eh_p2, sid="s2"),
+        leg("FortunaSK", "ufo:mtyp:00-61", "Zápas: handicap 2:0", "2", "away", eh_p2, sid="s3"),
+    ])["completed"] == "verified"
+    assert st.settlement_tiers("soccer", "1h_eh_-1.0", [
+        leg("FortunaSK", "ufo:mtyp:00-5z", "1.polčas: handicap 0:1", "1", "home", eh_1h, sid="s1"),
+        leg("Synottip", "169", "1. polčas - Handicap 0:1", "Remíza", "draw", eh_1h, sid="s2"),
+        leg("Tipos", "169", "1. polčas - Handicap 0:1", "Tím 2 (0:1)", "away", eh_1h, sid="s3"),
+    ])["completed"] == "verified"
+    assert st.settlement_tiers("soccer", "2h_eh_+1.0", [
+        leg("FortunaSK", "ufo:mtyp:00-60", "2.polčas: handicap (1:0)", "1", "home", eh_2h, sid="s1"),
+        leg("Synottip", "487", "2. polčas - Handicap 1:0", "Remíza", "draw", eh_2h, sid="s2"),
+        leg("Tipos", "487", "2. polčas - Handicap 1:0", "Tím 2 (1:0)", "away", eh_2h, sid="s3"),
+    ])["completed"] == "verified"
+    # Negative EH traps: .5 line, 0.0 line, non-soccer, wrong EH line -> incompatible (even with unverified leg!)
+    eh_half = dict(eh_m1, line=-1.5)
+    assert st.settlement_tiers("soccer", "eh_-1.5", [
+        dict(f_eh_h, semantics=eh_half), dict(sy_eh_d, semantics=eh_half), dict(t_eh_a, semantics=eh_half),
+    ])["completed"] == "unverified"
+    eh_zero = dict(eh_m1, line=0.0)
+    assert st.settlement_tiers("soccer", "eh_0.0", [
+        dict(f_eh_h, semantics=eh_zero), dict(sy_eh_d, semantics=eh_zero), dict(t_eh_a, semantics=eh_zero),
+    ])["completed"] == "unverified"
+    assert st.settlement_tiers("icehockey", "rt_eh_-1.0", [
+        leg("Tipos", "22", "Handicap 0:1", "Tím 1(0:1)", "home", eh_m1, sid="s1"),
+        leg("Synottip", "22", "Handicap 0:1", "Remíza", "draw", eh_m1, sid="s2"),
+        leg("Tipos", "22", "Handicap 0:1", "Tím 2 (0:1)", "away", eh_m1, sid="s3"),
+    ])["completed"] == "unverified"
+    f_eh_p1 = leg("FortunaSK", "ufo:mtyp:00-61", "Zápas: handicap 1:0", "1", "home", dict(eh_m1, line=1.0), sid="s1")
+    unv_eh = leg("NikeSK", "999", "Handicap", "X", "draw", eh_m1, sid="s2")
+    assert st.settlement_tiers("soccer", "eh_-1.0", [f_eh_p1, unv_eh, t_eh_a])["completed"] == "incompatible"
+
+    # --- (b) Standalone Regulation Combos (`x:...`, .5 totals only) ---
+    w_ft = dict(family="winner", way=3, period="match", scope="regulation", unit=None, line=None, side=None, parts=())
+    w_1h = dict(w_ft, period="half1")
+    w_2h = dict(w_ft, period="half2")
+    t_25 = dict(family="totals", way=2, period="match", scope="regulation", unit="goals", line=2.5, side=None, parts=())
+    t_35 = dict(t_25, line=3.5)
+    t_1h_05 = dict(t_25, period="half1", line=0.5)
+    t_2h_15 = dict(t_25, period="half2", line=1.5)
+    b_ft = dict(family="btts", way=2, period="match", scope="regulation", unit=None, line=None, side=None, parts=())
+    b_1h, b_2h = dict(b_ft, period="half1"), dict(b_ft, period="half2")
+
+    def csem(*parts):
+        way = 1
+        for p in parts:
+            way *= p["way"]
+        return dict(family="combo", way=way, period="match", scope="regulation", unit=None, line=None, side=None, parts=parts)
+
+    sem_wt = csem(w_ft, t_25)
+    # 6-leg x:h2h&totals_2.5 across all 5 verified books (FortunaSK, Tipos, Synottip, NikeSK 3128, MonacoBetSK 650)
+    wt_legs = [
+        leg("FortunaSK", "ufo:mtyp:00-1l", "Výsledok zápasu a počet gólov v zápase 2.5", "1/+ 2.5", "home+over", sem_wt, sid="1"),
+        leg("Tipos", "44", "1x2 a celkový počet gólov", "Tím 1 a pod (2.5)", "home+under", sem_wt, sid="2"),
+        leg("Synottip", "44", "1x2 a celkový počet gólov", "Remíza / nad (2.5)", "draw+over", sem_wt, sid="3"),
+        leg("NikeSK", "3128", "Alpha-Beta: Výsledok a počet gólov v zápase", "remíza / menej ako 2.5", "draw+under", sem_wt, sid="4"),
+        leg("MonacoBetSK", "650", "1x2 & total", "$a vyhrá zápas a padne viac gólov, ako je ponúknutý limit",
+            "away+over", sem_wt, mid="650:total=2.5", sid="362"),
+        leg("MonacoBetSK", "650", "1x2 & total", "$a vyhrá zápas a padne menej gólov, ako je ponúknutý limit",
+            "away+under", sem_wt, mid="650:total=2.5", sid="361"),
+    ]
+    assert st.settlement_tiers("soccer", "x:h2h&totals_2.5", wt_legs) == {
+        "completed": "verified", "postponement": "different",
+    }
+    # 6-leg monotonicity: 1 conflicting proven leg (3.5) + 1 unverified leg -> INCOMPATIBLE!
+    sem_wt35 = csem(w_ft, t_35)
+    bad_wt = leg("FortunaSK", "ufo:mtyp:00-1l", "Výsledok zápasu a počet gólov v zápase 3.5", "1/+ 3.5", "home+over", sem_wt35, sid="1")
+    unv_wt = leg("Stake", "99", "1x2 & Total", "away+under", "away+under", sem_wt, sid="6")
+    assert st.settlement_tiers("soccer", "x:h2h&totals_2.5", [bad_wt, *wt_legs[1:5], unv_wt])["completed"] == "incompatible"
+    # Mixed reg+OT combo part MUST be rejected inside settlement_tiers
+    sem_mix = csem(w_ft, dict(t_25, scope="overtime"))
+    assert st.settlement_tiers("icehockey", "x:h2h_regtime&totals_2.5", [
+        leg("FortunaSK", "ufo:mtyp:0w-0c", "Výsledok zápasu a počet gólov v zápase 2.5", "1/+ 2.5", "home+over", sem_mix, sid="1"),
+        leg("Tipos", "44", "1x2 a celkový počet gólov", "Tím 1 a pod (2.5)", "home+under", sem_mix, sid="2"),
+    ])["completed"] == "unverified"
+    # 4-leg x:totals_2.5&btts (Fortuna 00-1k, Tipos 43, Nike 3731 canonical order; Synottip 43 MUST stay unverified)
+    sem_tb = csem(t_25, b_ft)
+    tb_legs = [
+        leg("FortunaSK", "ufo:mtyp:00-1k", "Oba tímy dajú gól/počet gólov 2.5", "Áno/+ 2.5", "over+yes", sem_tb, sid="1"),
+        leg("Tipos", "43", "Počet gólov v zápase a obaja dajú gól", "Nad (2.5) a nie", "over+no", sem_tb, sid="2"),
+        leg("NikeSK", "3731", "Alpha - Beta Obaja dajú gól a počet gólov v zápase", "áno / menej ako 2.5", "under+yes", sem_tb, sid="3"),
+        leg("NikeSK", "3731", "Alpha - Beta Obaja dajú gól a počet gólov v zápase", "nie / menej ako 2.5", "under+no", sem_tb, sid="4"),
+    ]
+    assert st.settlement_tiers("soccer", "x:totals_2.5&btts", tb_legs)["completed"] == "verified"
+    syn_btts_c = leg("Synottip", "43", "Počet gólov v zápase a obaja dajú gól", "Nad (2.5) a nie", "over+no", sem_tb, sid="2")
+    assert st.settlement_tiers("soccer", "x:totals_2.5&btts", [tb_legs[0], syn_btts_c, tb_legs[2], tb_legs[3]])["completed"] == "unverified"
+    # 9-leg HT/FT x:1h_h2h&h2h across Fortuna 00-1n, Tipos 46, Synottip 46, NikeSK 115
+    sem_htft = csem(w_1h, w_ft)
+    htft_legs = [
+        leg("FortunaSK", "ufo:mtyp:00-1n", "Výsledok 1. polčasu a výsledok zápasu", "1/1", "home+home", sem_htft, sid="1"),
+        leg("Tipos", "46", "1. polčas / zápas", "Tím 1 / X", "home+draw", sem_htft, sid="2"),
+        leg("Synottip", "46", "1. polčas / zápas", "Tím 1 / Tím 2", "home+away", sem_htft, sid="3"),
+        leg("NikeSK", "115", "Alpha - Beta 1.polčas a zápas", "remíza / Alpha", "draw+home", sem_htft, sid="4"),
+        leg("Synottip", "46", "1. polčas / zápas", "Remíza / remíza", "draw+draw", sem_htft, sid="5"),
+        leg("NikeSK", "115", "Alpha - Beta 1.polčas a zápas", "remíza / Beta", "draw+away", sem_htft, sid="6"),
+        leg("Tipos", "46", "1. polčas / zápas", "Tím 2 / Tím 1", "away+home", sem_htft, sid="7"),
+        leg("FortunaSK", "ufo:mtyp:00-1n", "Výsledok 1. polčasu a výsledok zápasu", "2/0", "away+draw", sem_htft, sid="8"),
+        leg("NikeSK", "115", "Alpha - Beta 1.polčas a zápas", "Beta / Beta", "away+away", sem_htft, sid="9"),
+    ]
+    assert st.settlement_tiers("soccer", "x:1h_h2h&h2h", htft_legs)["completed"] == "verified"
+    # 12-leg pruned x:1h_h2h&h2h&1h_totals_0.5 across Fortuna 00-2v, Tipos 485, Synottip 485, MonacoBetSK 874
+    sem_12 = csem(w_1h, w_ft, t_1h_05)
+    outs_12 = combo_outcomes("x:1h_h2h&h2h&1h_totals_0.5")
+    assert outs_12 and len(outs_12) == 12
+    legs_12 = []
+    for idx, o in enumerate(outs_12):
+        if idx == 0:
+            r0, r1, r2 = o.split("+")
+            fm = {"home": "1", "draw": "0", "away": "2"}
+            legs_12.append(leg("FortunaSK", "ufo:mtyp:00-2v", "Polčas/zápas a 1.polčas počet gólov 0.5",
+                               f"{fm[r0]}/{fm[r1]} a {'+' if r2 == 'over' else '-'}0.5", o, sem_12, sid=str(idx)))
+        elif idx == 1:
+            r0, r1, r2 = o.split("+")
+            tm = {"home": "Tím 1", "draw": "X", "away": "Tím 2"}
+            legs_12.append(leg("Tipos", "485", "1. polčas / zápas a počet gólov v 1. polčase",
+                               f"{tm[r0]}/ {tm[r1]} a {'nad' if r2 == 'over' else 'pod'} (0.5)", o, sem_12, sid=str(idx)))
+        elif idx == 2:
+            r0, r1, r2 = o.split("+")
+            s1 = {"home": "Tím 1", "draw": "Remíza", "away": "Tím 2"}
+            s2 = {"home": "Tím 1", "draw": "remíza", "away": "Tím 2"}
+            legs_12.append(leg("Synottip", "485", "1. polčas / zápas a počet gólov v 1. polčase",
+                               f"{s1[r0]} / {s2[r1]} a {'nad' if r2 == 'over' else 'pod'} (0.5)", o, sem_12, sid=str(idx)))
+        else:
+            sid, sname = st._PERIX[("soccer", "874")][o]
+            legs_12.append(leg("MonacoBetSK", "874", "Halftime/fulltime & 1st half total", sname, o, sem_12,
+                               mid="874:total=0.5", sid=sid))
+    assert st.settlement_tiers("soccer", "x:1h_h2h&h2h&1h_totals_0.5", legs_12)["completed"] == "verified"
+    # 6-leg hockey x:h2h_regtime&rt_totals_5.5 (Fortuna 0w-0c uses 'X', Tipos 44, MonacoBetSK 652)
+    sem_ihc = csem(w_ft, dict(t_25, line=5.5))
+    ihc_legs = [
+        leg("FortunaSK", "ufo:mtyp:0w-0c", "Výsledok zápasu a počet gólov v zápase 5.5", "X/+ 5.5", "draw+over", sem_ihc, sid="1"),
+        leg("FortunaSK", "ufo:mtyp:0w-0c", "Výsledok zápasu a počet gólov v zápase 5.5", "X/- 5.5", "draw+under", sem_ihc, sid="2"),
+        leg("Tipos", "44", "1x2 a celkový počet gólov", "Tím 1 a nad (5.5)", "home+over", sem_ihc, sid="3"),
+        leg("Tipos", "44", "1x2 a celkový počet gólov", "Tím 1 a pod (5.5)", "home+under", sem_ihc, sid="4"),
+        leg("MonacoBetSK", "652", "1x2 & total", st._PERIX[("icehockey", "652")]["away+over"][1],
+            "away+over", sem_ihc, mid="652:total=5.5", sid="362"),
+        leg("MonacoBetSK", "652", "1x2 & total", st._PERIX[("icehockey", "652")]["away+under"][1],
+            "away+under", sem_ihc, mid="652:total=5.5", sid="361"),
+    ]
+    assert st.settlement_tiers("icehockey", "x:h2h_regtime&rt_totals_5.5", ihc_legs)["completed"] == "verified"
+    # 6-leg soccer x:2h_h2h&2h_totals_1.5 (Fortuna 00-20 omits line in sel, Tipos 248, Synottip 248)
+    sem_2hc = csem(w_2h, t_2h_15)
+    assert st.settlement_tiers("soccer", "x:2h_h2h&2h_totals_1.5", [
+        leg("FortunaSK", "ufo:mtyp:00-20", "2.polčas: výsledok/počet gólov 1.5", "1/+", "home+over", sem_2hc, sid="1"),
+        leg("FortunaSK", "ufo:mtyp:00-20", "2.polčas: výsledok/počet gólov 1.5", "0/-", "draw+under", sem_2hc, sid="2"),
+        leg("Tipos", "248", "2. polčas - Výsledok a počet gólov", "Tím 1 a pod (1.5)", "home+under", sem_2hc, sid="3"),
+        leg("Tipos", "248", "2. polčas - Výsledok a počet gólov", "X a nad (1.5)", "draw+over", sem_2hc, sid="4"),
+        leg("Synottip", "248", "2. polčas - Výsledok a počet gólov", "Tím 2 / nad (1.5)", "away+over", sem_2hc, sid="5"),
+        leg("Synottip", "248", "2. polčas - Výsledok a počet gólov", "Tím 2 / pod (1.5)", "away+under", sem_2hc, sid="6"),
+    ])["completed"] == "verified"
+    # 4-leg x:1h_btts&2h_btts (Fortuna 00-26, Tipos 57) + x:h2h&btts (Nike 810, Fortuna 00-1j, Tipos 42)
+    sem_bb = csem(b_1h, b_2h)
+    assert st.settlement_tiers("soccer", "x:1h_btts&2h_btts", [
+        leg("FortunaSK", "ufo:mtyp:00-26", "1.polčas/2.polčas Oba tímy dajú gól", "Áno/Áno", "yes+yes", sem_bb, sid="1"),
+        leg("FortunaSK", "ufo:mtyp:00-26", "1.polčas/2.polčas Oba tímy dajú gól", "Nie/Nie", "no+no", sem_bb, sid="2"),
+        leg("Tipos", "57", "Oba\xa0tímy skórujú v 1. polčase / 2. polčase", "Áno / nie", "yes+no", sem_bb, sid="3"),
+        leg("Tipos", "57", "Oba\xa0tímy skórujú v 1. polčase / 2. polčase", "Nie / áno", "no+yes", sem_bb, sid="4"),
+    ])["completed"] == "verified"
+
+    # --- (c) Cross-Markets (`dnb_*`, `cross_*`, `=`-axis `~`; excl. `crossot_*` & plain `~`) ---
+    sem_dnb = dict(family="draw_no_bet", way=2, period="match", scope="regulation", unit=None, line=None, side=None, parts=())
+    sem_1h_dnb = dict(sem_dnb, period="half1")
+    sem_dc = dict(family="double_chance", way=3, period="match", scope="regulation", unit=None, line=None, side=None, parts=())
+    sem_1h_dc = dict(sem_dc, period="half1")
+    sem_2h_dc = dict(sem_dc, period="half2")
+    sem_rng = dict(family="range", way=1, period="match", scope="regulation", unit="goals", line=None, side=None, parts=())
+    sem_mrg = dict(family="margin", way=1, period="match", scope="regulation", unit="goals", line=None, side=None, parts=())
+
+    nk_dnb_h = leg("NikeSK", "627", "Stávka bez remízy", "Alpha", "home", sem_dnb, sid="49")
+    mb_dnb_h = leg("MonacoBetSK", "587", "Draw no bet", st._PERIX[("soccer", "587")]["home"][1], "home", sem_dnb, mid="587:NULL", sid="264")
+    mb_dc_x2 = leg("MonacoBetSK", "581", "Double chance", st._PERIX[("soccer", "581")]["X2"][1], "X2", sem_dc, mid="581:NULL", sid="9")
+    tp_dc_x2 = leg("Tipos", "20", "Dvojtip", "X2", "X2", sem_dc, sid="x2")
+    nk_dc_x2 = leg("NikeSK", "361", "Zápas – dvojtip", "X2", "X2", sem_dc, sid="53")
+    tp_dnb_h = leg("Tipos", "21", "Stávka bez remízy", "1", "home", sem_dnb, sid="1")
+    f_dc_x2 = leg("FortunaSK", "ufo:mtyp:00-01", "Výsledok zápasu - dvojtip", "02", "X2", sem_dc, sid="x2")
+    # NikeSK × MonacoBetSK & NikeSK × Tipos-DC & MonacoBetSK × NikeSK-DC verified
+    assert st.settlement_tiers("soccer", "dnb_home", [nk_dnb_h, mb_dc_x2]) == {"completed": "verified", "postponement": "different"}
+    assert st.settlement_tiers("soccer", "dnb_home", [nk_dnb_h, tp_dc_x2]) == {"completed": "verified", "postponement": "different"}
+    assert st.settlement_tiers("soccer", "dnb_home", [mb_dnb_h, nk_dc_x2]) == {"completed": "verified", "postponement": "different"}
+    # Tipos DNB and Fortuna DC MUST stay unverified!
+    assert st.settlement_tiers("soccer", "dnb_home", [tp_dnb_h, nk_dc_x2])["completed"] == "unverified"
+    assert st.settlement_tiers("soccer", "dnb_home", [nk_dnb_h, f_dc_x2])["completed"] == "unverified"
+    # Standalone dnb / dc MUST stay unverified!
+    assert st.settlement_tiers("soccer", "dnb", [nk_dnb_h, leg("MonacoBetSK", "587", "Draw no bet",
+        st._PERIX[("soccer", "587")]["away"][1], "away", sem_dnb, mid="587:NULL", sid="265")])["completed"] == "unverified"
+    # cross_home verified (regulation h2h + dc), crossot_home MUST stay unverified!
+    f_h2h_h = leg("FortunaSK", "ufo:mtyp:00-00", "Výsledok zápasu", "1", "home", w_ft, sid="1")
+    assert st.settlement_tiers("soccer", "cross_home", [f_h2h_h, tp_dc_x2])["completed"] == "verified"
+    assert st.settlement_tiers("icehockey", "crossot_home", [
+        leg("FortunaSK", "ufo:mtyp:0w-0d", "Víťaz zápasu do rozhodnutia", "1", "home",
+            dict(w_ft, way=2, scope="overtime"), sid="1"),
+        leg("Tipos", "20", "Dvojtip", "X2", "X2", sem_dc, sid="2"),
+    ])["completed"] == "unverified"
+    # `=`-axis `1h_dnb=home~1h_dc=X2` verified
+    nk_1h_dnb = leg("NikeSK", "657", "1. polčas stávka bez remízy", "Alpha", "home", sem_1h_dnb, sid="49")
+    mb_1h_dc = leg("MonacoBetSK", "692", "1st half - double chance", st._PERIX[("soccer", "692")]["X2"][1],
+                   "X2", sem_1h_dc, mid="692:NULL", sid="399")
+    tp_2h_dc = leg("Tipos", "82", "2. polčas - Dvojtip", "X2", "X2", sem_2h_dc, sid="x2")
+    assert st.settlement_tiers("soccer", "1h_dnb=home~1h_dc=X2", [nk_1h_dnb, mb_1h_dc])["completed"] == "verified"
+    # `=`-axis `range` + `totals` Fortuna × Tipos verified (same book Tipos with 2 different market_ids on same fixture!)
+    tp_r01 = leg("Tipos", "32", "Rozpätie gólov", "0-1", "0:1", sem_rng, mid="m_rng32", sid="s1")
+    tp_r22 = leg("Tipos", "29", "Presný počet gólov", "2", "2:2", sem_rng, mid="m_rng29", sid="s1")
+    f_o25 = leg("FortunaSK", "ufo:mtyp:00-0u", "Počet gólov 2.5", "Viac ako 2.5", "over", t_25, mid="m_o25", sid="s1")
+    assert st.settlement_tiers("soccer", "range=0:1~range=2:2~totals_2.5=over", [tp_r01, tp_r22, f_o25]) == {
+        "completed": "verified", "postponement": "different",
+    }
+    # Fortuna 00-24 multigoals + Tipos 25 totals verified
+    f_r00 = leg("FortunaSK", "ufo:mtyp:00-24", "Multigóly", "Bez gólu", "0:0", sem_rng, mid="m_mg", sid="s0")
+    f_r12 = leg("FortunaSK", "ufo:mtyp:00-24", "Multigóly", "1-2", "1:2", sem_rng, mid="m_mg", sid="s1")
+    tp_o25 = leg("Tipos", "25", "Celkový počet gólov", "Nad (2.5)", "over", t_25, mid="m_t25", sid="s2")
+    assert st.settlement_tiers("soccer", "range=0:0~range=1:2~totals_2.5=over", [f_r00, f_r12, tp_o25])["completed"] == "verified"
+    # Plain `~` line-pair without `=` and `dc` self-pairing MUST stay unverified!
+    assert st.settlement_tiers("soccer", "totals_3.5~totals_2.5", [
+        leg("Tipos", "25", "Celkový počet gólov", "Nad (3.5)", "over", t_35, sid="s1"),
+        leg("FortunaSK", "ufo:mtyp:00-0u", "Počet gólov 2.5", "Menej ako 2.5", "under", t_25, sid="s2"),
+    ])["completed"] == "unverified"
+    assert st.settlement_tiers("soccer", "dc=1X~dc=X2", [
+        leg("Tipos", "20", "Dvojtip", "1X", "1X", sem_dc, sid="s1"),
+        nk_dc_x2,
+    ])["completed"] == "unverified"
+    # Mismatched period/axis yields INCOMPATIBLE even with unverified 3rd leg!
+    unv_3rd = leg("Stake", "99", "Other", "X", "other", sem_dc, sid="s9")
+    assert st.settlement_tiers("soccer", "1h_dnb=home~1h_dc=X2", [nk_1h_dnb, tp_2h_dc, unv_3rd])["completed"] == "incompatible"
+    assert st.settlement_tiers("soccer", "1h_dnb=home~2h_dc=X2", [nk_1h_dnb, tp_2h_dc, unv_3rd])["completed"] == "incompatible"
+    f_m00 = leg("FortunaSK", "ufo:mtyp:00-09", "Víťazný náskok", "0", "0:0", sem_mrg, sid="s0")
+    assert st.settlement_tiers("soccer", "range=0:0~range=1:2~totals_2.5=over", [f_m00, tp_o25, unv_3rd])["completed"] == "incompatible"
+    # Tipos team range 30/31 (čl. 14/7a) and residual 'Iný' MUST stay unverified
+    sem_hrng = dict(sem_rng, side="home")
+    assert st.settlement_tiers("soccer", "home_range=0:0~home_totals_0.5=over", [
+        leg("Tipos", "30", "Alpha presný počet gólov", "0", "0:0", sem_hrng, sid="s1"),
+        leg("FortunaSK", "ufo:mtyp:00-10", "Alpha počet gólov 0.5", "Viac ako 0.5", "over", dict(t_25, side="home", line=0.5), sid="s2"),
+    ])["completed"] == "unverified"
+
+    # --- (d) Volleyball 521 (sets 1-3 ONLY), Synottip hockey 27/28, Basketball pts_ah/1h_pts_ah/q1_pts_ah ---
+    for set_n in (1, 2, 3):
+        sem_sn = dict(family="winner", way=2, period=f"set{set_n}", scope="na", unit=None, line=None, side=None, parts=())
+        assert st.settlement_tiers("volleyball", f"set{set_n}_h2h", [
+            leg("MonacoBetSK", "521", "{!setnr} set - winner", "Domáci", "home", sem_sn,
+                mid=f"521:setnr={set_n}", sid="201044"),
+            leg("Tipos", "6", f"{set_n}. set - Víťaz", "2", "away", sem_sn, sid="2"),
+        ]) == {"completed": "verified", "postponement": "different"}
+    for bad_set in (4, 5):
+        sem_bad = dict(family="winner", way=2, period=f"set{bad_set}", scope="na", unit=None, line=None, side=None, parts=())
+        assert st.settlement_tiers("volleyball", f"set{bad_set}_h2h", [
+            leg("MonacoBetSK", "521", "{!setnr} set - winner", "Domáci", "home", sem_bad,
+                mid=f"521:setnr={bad_set}", sid="201044"),
+            leg("Tipos", "6", f"{bad_set}. set - Víťaz", "2", "away", sem_bad, sid="2"),
+        ])["completed"] == "unverified"
+
+    # Synottip icehockey 27/28 verified; Tipos 27/28 STILL unverified!
+    sem_ih_ht = dict(family="totals", way=2, period="match", scope="regulation", unit="goals", line=2.5, side="home", parts=())
+    sem_ih_at = dict(sem_ih_ht, side="away")
+    assert st.settlement_tiers("icehockey", "home_rt_totals_2.5", [
+        leg("Synottip", "27", "Tím1 celkový počet gólov", "Nad (2.5)", "over", sem_ih_ht, sid="1"),
+        leg("FortunaSK", "ufo:mtyp:0w-06", "Alpha: počet gólov v zápase 2.5", "Menej ako 2.5", "under", sem_ih_ht, sid="2"),
+    ]) == {"completed": "verified", "postponement": "unverified"}
+    assert st.settlement_tiers("icehockey", "away_rt_totals_2.5", [
+        leg("Synottip", "28", "Tím2 celkový počet gólov", "Pod (2.5)", "under", sem_ih_at, sid="1"),
+        leg("NikeSK", "622", "Alpha - Beta: Beta počet gólov", "viac ako 2.5", "over", sem_ih_at, sid="2"),
+    ])["completed"] == "verified"
+    assert st.settlement_tiers("icehockey", "home_rt_totals_2.5", [
+        leg("Tipos", "27", "Alpha celkový počet gólov", "Nad (2.5)", "over", sem_ih_ht, sid="1"),
+        leg("Synottip", "27", "Tím1 celkový počet gólov", "Pod (2.5)", "under", sem_ih_ht, sid="2"),
+    ])["completed"] == "unverified"
+
+    # Basketball pts_ah (Fortuna 0i-06 × Nike 3127 × MonacoBet 146), 1h_pts_ah (0i-0j × 10322), q1_pts_ah (0i-1b × 10325)
+    sem_bah = dict(family="handicap", way=2, period="match", scope="overtime", unit="points", line=-1.5, side=None, parts=())
+    f_bah_h = leg("FortunaSK", "ufo:mtyp:0i-06", "Handicap (vrátane predĺženia) -1.5", "1 (-1.5)", "home", sem_bah, sid="1")
+    nk_bah_a = leg("NikeSK", "3127", "Alpha-Beta Handicap vrátane predĺženia", "Beta +1.5", "away", sem_bah, sid="2")
+    mb_bah_a = leg("MonacoBetSK", "146", "Handicap (incl. overtime)", "Handicap hostia $a vyhrá na základe handicapu",
+                   "away", sem_bah, mid="146:hcp=-1.5", sid="50431")
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [f_bah_h, nk_bah_a]) == {"completed": "verified", "postponement": "different"}
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [f_bah_h, mb_bah_a]) == {"completed": "verified", "postponement": "different"}
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [
+        leg("NikeSK", "3127", "Alpha-Beta Handicap vrátane predĺženia", "Alpha -1.5", "home", sem_bah, sid="1"),
+        mb_bah_a,
+    ]) == {"completed": "verified", "postponement": "different"}
+    sem_1h_bah = dict(family="handicap", way=2, period="half1", scope="regulation", unit="points", line=-1.5, side=None, parts=())
+    assert st.settlement_tiers("basketball", "1h_pts_ah_-1.5", [
+        leg("FortunaSK", "ufo:mtyp:0i-0j", "Handicap v 1. polčase", "1 (-1.5)", "home", sem_1h_bah, sid="1"),
+        leg("NikeSK", "10322", "1.polčas handicap", "Beta +1.5", "away", sem_1h_bah, sid="2"),
+    ]) == {"completed": "verified", "postponement": "different"}
+    sem_q1_bah = dict(family="handicap", way=2, period="quarter1", scope="regulation", unit="points", line=0.5, side=None, parts=())
+    assert st.settlement_tiers("basketball", "q1_pts_ah_+0.5", [
+        leg("FortunaSK", "ufo:mtyp:0i-1b", "Handicap v 1. štvrtine", "1 (+0.5)", "home", sem_q1_bah, sid="1"),
+        leg("NikeSK", "10325", "1.štvrtina handicap", "Beta -0.5", "away", sem_q1_bah, sid="2"),
+    ]) == {"completed": "verified", "postponement": "different"}
+    # Basketball AH negative traps: sign flip, .0 line, wrong line -> incompatible, Tipos 182 & Synottip 182 unverified
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [
+        dict(f_bah_h, selection_name="1 (+1.5)"), nk_bah_a,
+    ])["completed"] == "unverified"
+    assert st.settlement_tiers("basketball", "pts_ah_-2.0", [
+        leg("FortunaSK", "ufo:mtyp:0i-06", "Handicap (vrátane predĺženia) -2.0", "1 (-2.0)", "home", dict(sem_bah, line=-2.0)),
+        leg("NikeSK", "3127", "Alpha-Beta Handicap vrátane predĺženia", "Beta +2.0", "away", dict(sem_bah, line=-2.0)),
+    ])["completed"] == "unverified"
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [
+        leg("FortunaSK", "ufo:mtyp:0i-06", "Handicap (vrátane predĺženia) -2.5", "1 (-2.5)", "home", dict(sem_bah, line=-2.5)),
+        nk_bah_a,
+    ])["completed"] == "incompatible"
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [
+        f_bah_h,
+        leg("Tipos", "182", "Handicap (vrátane predĺženia)", "Tím 2 (+1.5)", "away", sem_bah, sid="2"),
+    ])["completed"] == "unverified"
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [
+        f_bah_h,
+        leg("Synottip", "182", "Handicap (vrátane predĺženia)", "Tím 2 (+1.5)", "away", sem_bah, sid="2"),
+    ])["completed"] == "unverified"
+
+    # --- Replay ALL newly-mapped-in-R19 raw fixture selections directly against _proof() ---
+    d1 = json.loads(gzip.open("surebet/bookmakers/nike/fixtures/prematch.json.gz", "rt", encoding="utf-8").read())
+    for det in d1["details"]:
+        bets = det.get("bets") or []
+        for ev in det.get("sportEvents") or []:
+            ev_bets = [b for b in bets if str(b.get("sportEventId")) == str(ev.get("sportEventId"))]
+            fx = nm.prematch_fixture(ev, ev_bets, 1000.0, "/futbal", complete=True)
+            for m in fx.markets:
+                if m.type_id == "115":
+                    s_obj = Semantics(COMBO, 9, parts=(Semantics(WINNER, 3, "half1", REGULATION), Semantics(WINNER, 3, MATCH, REGULATION)))
+                    rm = {"49": "home+home", "50": "home+draw", "51": "home+away", "52": "draw+home",
+                          "53": "draw+draw", "54": "draw+away", "55": "away+home", "56": "away+draw", "57": "away+away"}
+                elif m.type_id == "810":
+                    s_obj = Semantics(COMBO, 6, parts=(Semantics(WINNER, 3, MATCH, REGULATION), Semantics(BTTS, 2, MATCH, REGULATION)))
+                    rm = {"49": "home+yes", "50": "home+no", "51": "draw+yes", "52": "draw+no", "53": "away+yes", "54": "away+no"}
+                elif m.type_id == "3128":
+                    ln = float(m.extra["params"][0])
+                    s_obj = Semantics(COMBO, 6, parts=(Semantics(WINNER, 3, MATCH, REGULATION), Semantics(TOTALS, 2, MATCH, REGULATION, "goals", ln)))
+                    rm = {"49": "home+under", "50": "home+over", "51": "draw+under", "52": "draw+over", "53": "away+under", "54": "away+over"}
+                elif m.type_id == "3731":
+                    ln = float(m.extra["params"][0])
+                    s_obj = Semantics(COMBO, 4, parts=(Semantics(TOTALS, 2, MATCH, REGULATION, "goals", ln), Semantics(BTTS, 2, MATCH, REGULATION)))
+                    rm = {"49": "under+yes", "50": "over+yes", "51": "under+no", "52": "over+no"}
+                else:
+                    continue
+                for s in m.selections:
+                    assert st._proof("soccer", leg("NikeSK", m.type_id, m.name, s.name, rm[s.id], asdict(s_obj),
+                                                   mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
+    labels = json.loads(Path("surebet/bookmakers/monacobet/fixtures/labels.json").read_text())
+    for fname in ("detail.json", "indoor.json", "overview.json"):
+        raw = json.loads(Path(f"surebet/bookmakers/monacobet/fixtures/{fname}").read_text())
+        for it in (raw if isinstance(raw, list) else raw.get("esMatches") or [raw]):
+            fx = mm.fixture(it, labels, 1000.0, True)
+            for m in fx.markets:
+                tid, sv = m.type_id, m.extra.get("sv", "")
+                if fx.sport == "volleyball" and tid == "521":
+                    sn = int(sv.split("=")[1])
+                    s_obj = Semantics(WINNER, 2, f"set{sn}", NOT_APPLICABLE)
+                    rm = {"201044": "home", "201045": "away"}
+                    for s in m.selections:
+                        got = st._proof("volleyball", leg("MonacoBetSK", tid, m.name, s.name, rm[s.id], asdict(s_obj),
+                                                          mid=m.id, sid=s.id, fx=fx.id, ev=fx.name))
+                        assert (got is not None) if sn <= 3 else (got is None)
+                elif tid in ("650", "652", "653"):
+                    ln = float(sv.split("=")[1])
+                    s_obj = Semantics(COMBO, 6, parts=(Semantics(WINNER, 3, MATCH, REGULATION), Semantics(TOTALS, 2, MATCH, REGULATION, "goals", ln)))
+                    rm = {"359": "home+under", "360": "home+over", "50611": "draw+under", "50612": "draw+over", "361": "away+under", "362": "away+over"}
+                    mname = labels["betMap"][tid]["caption"]
+                    for s in m.selections:
+                        assert st._proof(fx.sport, leg("MonacoBetSK", tid, mname, s.name, rm[s.id], asdict(s_obj),
+                                                       mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
+                elif tid in ("873", "874"):
+                    ln = float(sv.split("=")[1])
+                    tp = MATCH if tid == "873" else "half1"
+                    s_obj = Semantics(COMBO, 18, parts=(Semantics(WINNER, 3, "half1", REGULATION), Semantics(WINNER, 3, MATCH, REGULATION), Semantics(TOTALS, 2, tp, REGULATION, "goals", ln)))
+                    sid_role = {v[0]: k for k, v in st._PERIX[("soccer", tid)].items()}
+                    for s in m.selections:
+                        assert st._proof("soccer", leg("MonacoBetSK", tid, m.name, s.name, sid_role[s.id], asdict(s_obj),
+                                                        mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
+    for name, fxs in stests.recorded():
+        if "live" in name:
+            continue
+        for fx in fxs:
+            for m in fx.markets:
+                if fx.sport == "icehockey" and m.type_id in ("27", "28"):
+                    ln = float(m.selections[0].name.split("(")[1].rstrip(")"))
+                    s_obj = Semantics(TOTALS, 2, MATCH, REGULATION, "goals", ln, side="home" if m.type_id == "27" else "away")
+                    for s in m.selections:
+                        out = "over" if s.name.startswith("Nad") else "under"
+                        assert st._proof("icehockey", leg("Synottip", m.type_id, m.name, s.name, out, asdict(s_obj),
+                                                          mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
+                elif fx.sport == "soccer" and m.type_id == "46":
+                    s_obj = Semantics(COMBO, 9, parts=(Semantics(WINNER, 3, "half1", REGULATION), Semantics(WINNER, 3, MATCH, REGULATION)))
+                    wm = {"tím 1": "home", "remíza": "draw", "tím 2": "away"}
+                    for s in m.selections:
+                        p0, p1 = [x.strip().lower() for x in s.name.split("/")]
+                        assert st._proof("soccer", leg("Synottip", "46", m.name, s.name, f"{wm[p0]}+{wm[p1]}", asdict(s_obj),
+                                                       mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
+                elif fx.sport == "soccer" and m.type_id == "248":
+                    ln = float(m.selections[0].name.split("(")[1].rstrip(")"))
+                    s_obj = Semantics(COMBO, 6, parts=(Semantics(WINNER, 3, "half2", REGULATION), Semantics(TOTALS, 2, "half2", REGULATION, "goals", ln)))
+                    wm = {"tím 1": "home", "remíza": "draw", "tím 2": "away"}
+                    for s in m.selections:
+                        p0, p1 = [x.strip().lower() for x in s.name.split("/")]
+                        out = f"{wm[p0]}+{'over' if p1.startswith('nad') else 'under'}"
+                        assert st._proof("soccer", leg("Synottip", "248", m.name, s.name, out, asdict(s_obj),
+                                                       mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
+
+
 def run() -> None:
     test_profiles_cite_evidence()
     test_derived_table_deterministic()
@@ -784,6 +1288,8 @@ def run() -> None:
     test_settlement_tiers_citations_and_integrity()
     test_settlement_tiers_3way_incompatible_propagation()
     test_settlement_tiers_promoted_real_fixtures_and_negative_ledger()
+    test_combo_settlement_incompatibility_propagation()
+    test_settlement_tiers_r19_eh_combos_cross_and_bball_ah()
     print("settlement_tests: OK")
 
 

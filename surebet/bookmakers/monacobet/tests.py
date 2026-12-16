@@ -5,10 +5,11 @@ import time
 
 from ...ingestion import bridge, testkit
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, REGULATION, TOTALS, WINNER,
-                                   Health, SUSPENDED, Semantics)
+from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
+                                   ODD_EVEN, OVERTIME, RANGE, REGULATION, TOTALS, WINNER, Health, SUSPENDED, Semantics)
 from ...ingestion.semantics import engine_market
 from ...ingestion.store import APPLIED, OddsStore
+from ...settlement_tiers import settlement_tiers
 from . import INFO, mapping
 
 FIX = Path(__file__).parent / "fixtures"
@@ -567,9 +568,542 @@ def test_fuzz_mapping_regressions():
     assert all(s.price is None for m in fx.markets for s in m.selections)
 
 
+def test_combos_ranges_and_indoor_additions():
+    """Overenie 12 combo trhov, 8 futbalových intervalov, V setov 1-5, H BTTS a negatívov (neúplné combo,
+    zlý betCode caption, DualSoft 214_S preklep, .0/.25 čiary)."""
+    now = time.time()
+    labels = load("labels")
+    detail = load("detail")
+    detail["kickOffTime"] = int((now + 3600) * 1000)
+    fx = mapping.fixture(detail, labels, now, True)
+    by_id = {m.id: m for m in fx.markets}
+
+    # 1. Futbalové kombá a kanonické poradie rolí (najmä bc=649: TOTALS pred BTTS)
+    m650 = by_id["650:total=2.5"]
+    assert engine_market("soccer", m650.semantics) == ("x:h2h&totals_2.5", None)
+    assert {s.id: s.role for s in m650.selections} == {
+        "359": "home+under", "360": "home+over", "50611": "draw+under",
+        "50612": "draw+over", "361": "away+under", "362": "away+over",
+    }
+    m647 = by_id["647:NULL"]
+    assert engine_market("soccer", m647.semantics) == ("x:h2h&btts", None)
+    assert {s.id: s.role for s in m647.selections} == {
+        "365": "home+yes", "282": "home+no", "512": "draw+yes",
+        "513": "draw+no", "366": "away+yes", "283": "away+no",
+    }
+    m649 = by_id["649:total=2.5"]
+    assert engine_market("soccer", m649.semantics) == ("x:totals_2.5&btts", None)
+    assert {s.id: s.role for s in m649.selections} == {
+        "50904": "over+yes", "50903": "under+yes", "51623": "over+no", "51622": "under+no",
+    }
+    assert engine_market("soccer", by_id["658:NULL"].semantics) == ("x:1h_h2h&h2h", None)
+    assert engine_market("soccer", by_id["283:total=1.5"].semantics) == ("x:1h_h2h&1h_totals_1.5", None)
+    assert engine_market("soccer", by_id["220:total=1.5"].semantics) == ("x:2h_h2h&2h_totals_1.5", None)
+    assert engine_market("soccer", by_id["282:NULL"].semantics) == ("x:1h_h2h&1h_btts", None)
+    assert engine_market("soccer", by_id["219:NULL"].semantics) == ("x:2h_h2h&2h_btts", None)
+
+    # 873/874 s orezanými nemožnými kombináciami: presná zhoda počtu platných výberov (14/16/18 a 12/18)
+    for sv, want_n in (("total=1.5", 14), ("total=2.5", 16), ("total=3.5", 18), ("total=4.5", 18)):
+        m = by_id[f"873:{sv}"]
+        assert m.semantics is not None and m.semantics.family == COMBO and len(m.selections) == want_n
+        assert engine_market("soccer", m.semantics) == (f"x:1h_h2h&h2h&totals_{sv.split('=')[1]}", None)
+    for sv, want_n in (("total=0.5", 12), ("total=1.5", 18), ("total=2.5", 18)):
+        m = by_id[f"874:{sv}"]
+        assert m.semantics is not None and m.semantics.family == COMBO and len(m.selections) == want_n
+        assert engine_market("soccer", m.semantics) == (f"x:1h_h2h&h2h&1h_totals_{sv.split('=')[1]}", None)
+
+    # 2. Futbalové intervaly (8 bc) vrátane regresie na DualSoft preklep 214_S (label hovorí „1. polčase“)
+    for mid, want_key in (
+        ("154:variant=sr:exact_goals:6+", "range"),
+        ("156:variant=sr:exact_goals:3+", "home_range"),
+        ("158:variant=sr:exact_goals:3+", "away_range"),
+        ("532:variant=sr:exact_goals:3+", "1h_range"),
+        ("540:variant=sr:exact_goals:2+", "2h_range"),
+        ("224:NULL", "range"),
+        ("228:NULL", "1h_range"),
+        ("229:NULL", "2h_range"),
+    ):
+        m = by_id[mid]
+        assert m.semantics is not None and m.semantics.family == RANGE, mid
+        assert engine_market("soccer", m.semantics) == (want_key, None), mid
+    m540 = by_id["540:variant=sr:exact_goals:2+"]
+    assert {s.id: s.role for s in m540.selections} == {"269": "0:0", "270": "1:1", "214": "2:"}
+    assert "1. polčase" in next(s.name for s in m540.selections if s.id == "214")
+    # Mutácia cap na 214_S musí odmietnuť bc=540
+    bad_cap_labels = json.loads(json.dumps(labels))
+    bad_cap_labels["betPickMap"]["214_S"]["caption"] = "3+"
+    assert {m.id: m for m in mapping.fixture(detail, bad_cap_labels, now, True).markets}[
+        "540:variant=sr:exact_goals:2+"].semantics is None
+
+    # Spoločný export presných gólov (154) a multigólov (224): bez duplicate_key, vyhráva vyšší kurz na 0:0
+    store = OddsStore(clock=lambda: now)
+    builder = BatchBuilder(BK, "prematch", lambda: now)
+    assert store.apply(builder.build([Item.of(fx)], Health(True, "connected"))).status == APPLIED
+    prices = testkit.prices(store, BK, False, now)["513778331"]
+    assert prices["range"]["0:0"] == 33.48  # max(33.38 z bc=154, 33.48 z bc=224)
+    assert prices["x:totals_2.5&btts"]["over+yes"] == 1.42
+    # E2E arbitráž na combo (649) a intervale (2h_range)
+    ev = bridge.export(store, BK, False, now)[0][0]
+    riv_combo = testkit.rival(ev, "Rival", {"x:totals_2.5&btts": {"over+yes": 2.2}}, updated=now)
+    assert any("x:totals_2.5&btts" in sb.key for sb in testkit.surebets([ev], [riv_combo]))
+
+    # 3. Negatívy: neúplné combo (chýba 1 bunka) sa nesmie klasifikovať
+    partial_650 = json.loads(json.dumps(detail))
+    partial_650["betMap"]["359"].pop("total=2.5")
+    assert {m.id: m for m in mapping.fixture(partial_650, labels, now, True).markets}[
+        "650:total=2.5"].semantics is None
+    partial_873 = json.loads(json.dumps(detail))
+    partial_873["betMap"]["51226"].pop("total=1.5")
+    assert {m.id: m for m in mapping.fixture(partial_873, labels, now, True).markets}[
+        "873:total=1.5"].semantics is None
+    partial_874 = json.loads(json.dumps(detail))
+    partial_874["betMap"]["51299"].pop("total=0.5")
+    assert {m.id: m for m in mapping.fixture(partial_874, labels, now, True).markets}[
+        "874:total=0.5"].semantics is None
+    # Negatív: .0 a .25 čiary na combe ostávajú odmietnuté
+    for bad_sv in ("total=2.0", "total=2.25"):
+        raw_bad = json.loads(json.dumps(detail))
+        for tt in ("359", "360", "361", "362", "50611", "50612"):
+            raw_bad["betMap"][tt][bad_sv] = dict(raw_bad["betMap"][tt].pop("total=2.5"), sv=bad_sv)
+        assert {m.id: m for m in mapping.fixture(raw_bad, labels, now, True).markets}[
+            f"650:{bad_sv}"].semantics is None
+
+    # 4. Indoor: V bc=521 set1..set5, H bc=638, H bc=652, HB bc=653 + negatívy (zlý betCode caption, setnr=6)
+    indoor = [dict(r, kickOffTime=int((now + 7200) * 1000)) for r in load("indoor")]
+    h_fx, b_fx, hb_fx, v_fx = [mapping.fixture(r, labels, now, False) for r in indoor]
+    h_by = {m.id: m for m in h_fx.markets}
+    assert engine_market("icehockey", h_by["638:NULL"].semantics) == ("rt_btts", None)
+    assert engine_market("icehockey", h_by["652:total=5.5"].semantics) == ("x:h2h_regtime&rt_totals_5.5", None)
+    assert h_by["652:total=5.5"].name == "1x2 & total"
+    hb_by = {m.id: m for m in hb_fx.markets}
+    assert engine_market("handball", hb_by["653:total=62.5"].semantics) == ("x:h2h_regtime&rt_totals_62.5", None)
+    assert hb_by["653:total=62.5"].name == "1x2 & total"
+    v_by = {m.id: m for m in v_fx.markets}
+    for n in range(1, 6):
+        m = v_by[f"521:setnr={n}"]
+        assert m.semantics == Semantics(WINNER, 2, f"set{n}", NOT_APPLICABLE)
+        assert engine_market("volleyball", m.semantics) == (f"set{n}_h2h", None)
+    # B bc=612 a 590 ostávajú bez sémantiky (chýbajú v labels.json)
+    assert all(m.semantics is None for m in b_fx.markets if m.type_id in ("612", "590"))
+    # Multi-betCode mutácia caption musí odmietnuť H bc=652 a S bc=228
+    bad_multi = json.loads(json.dumps(labels))
+    bad_multi["betMap"]["1894"]["caption"] = "Other"
+    bad_multi["betMap"]["1932"]["caption"] = "Other"
+    assert {m.id: m for m in mapping.fixture(indoor[0], bad_multi, now, False).markets}[
+        "652:total=5.5"].semantics is None
+    assert {m.id: m for m in mapping.fixture(detail, bad_multi, now, True).markets}[
+        "228:NULL"].semantics is None
+    # V bc=521 setnr=6 (mimo 1..5) sa odmietne
+    v_bad = json.loads(json.dumps(indoor[3]))
+    for tt in ("201044", "201045"):
+        v_bad["betMap"][tt]["setnr=6"] = dict(v_bad["betMap"][tt]["setnr=1"], sv="setnr=6")
+    assert {m.id: m for m in mapping.fixture(v_bad, labels, now, False).markets}["521:setnr=6"].semantics is None
+
+
+def test_live_verified_basketball_hockey_and_tennis_rules():
+    """Živé pasívne vzorky: basketbal OT handicap (146) + Q1-Q3 (bez Q4/2H), hokej P1-P3 (bez 353/354)
+    a tenis (984/522/524/985/987/988/989/990/495) vrátane stráženia znamienka handicapu."""
+    now = 1797158000.0
+    base = {
+        "id": 9001, "home": "Home", "away": "Away", "leagueName": "Test", "leagueId": 1,
+        "status": 0, "blocked": False, "kickOffTime": int((now + 3600) * 1000),
+        "tmstmp": int(now * 1000), "brMatchId": 12345, "sourceId": "BR_12345",
+    }
+
+    def synth_labels(sport, entries):
+        bm, bpm = {}, {}
+        for bc, cap, sels in entries:
+            bm[str(bc)] = {"sport": sport, "caption": cap}
+            for tt, bpc, label, sel_cap in sels:
+                bpm[f"{tt}_{sport}"] = {
+                    "betCode": bc, "tipTypeCode": tt, "tipTypeName": f"TT_{tt}",
+                    "label": label, "caption": sel_cap,
+                }
+        return {"betMap": bm, "betPickMap": bpm}
+
+    # 1. Basketbal: bc=146 (OT HC), Q1-Q3 (376/378/484/871/872), zamietnuté Q4 a 2H (bc=303)
+    b_labels = synth_labels("B", [
+        (146, "Handicap (incl. overtime)", [
+            (50430, 354, "Handicap domáci $h vyhrá na základe handicapu", "1 {+hcp}"),
+            (50431, 355, "Handicap hostia $a vyhrá na základe handicapu", "2 {-hcp}"),
+        ]),
+        (303, "2nd half - total", [
+            (50986, 896, "Over/under drugo poluvreme - manje", "-"),
+            (50988, 895, "Over/under drugo poluvreme - vise", "+"),
+        ]),
+        (376, "{!quarternr} quarter - 1x2", [
+            (201170, 1110, "Domáci", "1"), (201171, 1111, "Remíza", "X"), (201172, 1112, "Hostia", "2"),
+        ]),
+        (378, "{!quarternr} quarter - total", [
+            (201175, 1115, "{!quarternr} quarter - total_+ {total}", "+"),
+            (201176, 1116, "{!quarternr} quarter - total_- {total}", "-"),
+        ]),
+        (484, "{!quarternr} quarter - draw no bet", [
+            (201340, 1375, "Domáci", "1"), (201341, 1376, "Hostia", "2"),
+        ]),
+        (871, "{!quarternr} quarter - Home total", [
+            (202963, 2538, "{!quarternr} quarter - Home total_+ {total}", "+"),
+            (202964, 2539, "{!quarternr} quarter - Home total_- {total}", "-"),
+        ]),
+        (872, "{!quarternr} quarter - Away total", [
+            (202965, 2540, "{!quarternr} quarter - Away total_+ {total}", "+"),
+            (202966, 2541, "{!quarternr} quarter - Away total_- {total}", "-"),
+        ]),
+    ])
+    b_raw = dict(base, sport="B", betMap={
+        "50430": {"hcp=-19.5": {"bc": 146, "bpc": 354, "tt": 50430, "sv": "hcp=-19.5", "s": "U", "ov": 1.74},
+                  "hcp=-19.0": {"bc": 146, "bpc": 354, "tt": 50430, "sv": "hcp=-19.0", "s": "U", "ov": 1.80}},
+        "50431": {"hcp=-19.5": {"bc": 146, "bpc": 355, "tt": 50431, "sv": "hcp=-19.5", "s": "U", "ov": 1.98},
+                  "hcp=-19.0": {"bc": 146, "bpc": 355, "tt": 50431, "sv": "hcp=-19.0", "s": "U", "ov": 1.90}},
+        "50986": {"total=81.5": {"bc": 303, "bpc": 896, "tt": 50986, "sv": "total=81.5", "s": "U", "ov": 2.2}},
+        "50988": {"total=81.5": {"bc": 303, "bpc": 895, "tt": 50988, "sv": "total=81.5", "s": "U", "ov": 1.6}},
+        "201170": {"quarternr=3": {"bc": 376, "bpc": 1110, "tt": 201170, "sv": "quarternr=3", "s": "U", "ov": 1.29},
+                   "quarternr=4": {"bc": 376, "bpc": 1110, "tt": 201170, "sv": "quarternr=4", "s": "U", "ov": 1.5}},
+        "201171": {"quarternr=3": {"bc": 376, "bpc": 1111, "tt": 201171, "sv": "quarternr=3", "s": "U", "ov": 19.79},
+                   "quarternr=4": {"bc": 376, "bpc": 1111, "tt": 201171, "sv": "quarternr=4", "s": "U", "ov": 18.0}},
+        "201172": {"quarternr=3": {"bc": 376, "bpc": 1112, "tt": 201172, "sv": "quarternr=3", "s": "U", "ov": 3.52},
+                   "quarternr=4": {"bc": 376, "bpc": 1112, "tt": 201172, "sv": "quarternr=4", "s": "U", "ov": 2.6}},
+        "201175": {"quarternr=3,total=41.5": {"bc": 378, "bpc": 1115, "tt": 201175, "sv": "quarternr=3,total=41.5", "s": "U", "ov": 1.77}},
+        "201176": {"quarternr=3,total=41.5": {"bc": 378, "bpc": 1116, "tt": 201176, "sv": "quarternr=3,total=41.5", "s": "U", "ov": 1.94}},
+        "201340": {"quarternr=3": {"bc": 484, "bpc": 1375, "tt": 201340, "sv": "quarternr=3", "s": "U", "ov": 1.24}},
+        "201341": {"quarternr=3": {"bc": 484, "bpc": 1376, "tt": 201341, "sv": "quarternr=3", "s": "U", "ov": 3.3}},
+        "202963": {"quarternr=1,total=27.5": {"bc": 871, "bpc": 2538, "tt": 202963, "sv": "quarternr=1,total=27.5", "s": "U", "ov": 2.57}},
+        "202964": {"quarternr=1,total=27.5": {"bc": 871, "bpc": 2539, "tt": 202964, "sv": "quarternr=1,total=27.5", "s": "U", "ov": 1.43}},
+        "202965": {"quarternr=1,total=17.5": {"bc": 872, "bpc": 2540, "tt": 202965, "sv": "quarternr=1,total=17.5", "s": "U", "ov": 1.36}},
+        "202966": {"quarternr=1,total=17.5": {"bc": 872, "bpc": 2541, "tt": 202966, "sv": "quarternr=1,total=17.5", "s": "U", "ov": 2.82}},
+    })
+    b_by = {m.id: m for m in mapping.fixture(b_raw, b_labels, now, True).markets}
+    assert b_by["146:hcp=-19.5"].semantics == Semantics(HANDICAP, 2, MATCH, OVERTIME, "points", line=-19.5)
+    assert engine_market("basketball", b_by["146:hcp=-19.5"].semantics) == ("pts_ah_-19.5", None)
+    assert b_by["146:hcp=-19.0"].semantics is None  # celá čiara zamietnutá
+    assert b_by["303:total=81.5"].semantics is None  # 2. polčas basketbalu zámerne neklasifikovaný
+    assert b_by["376:quarternr=4"].semantics is None  # Q4 zámerne neklasifikovaná (OT nejednoznačnosť)
+    assert engine_market("basketball", b_by["376:quarternr=3"].semantics) == ("q3_h2h", None)
+    assert engine_market("basketball", b_by["378:quarternr=3,total=41.5"].semantics) == ("q3_pts_totals_41.5", None)
+    assert engine_market("basketball", b_by["484:quarternr=3"].semantics) == ("q3_dnb", None)
+    assert engine_market("basketball", b_by["871:quarternr=1,total=27.5"].semantics) == ("home_q1_pts_totals_27.5", None)
+    assert engine_market("basketball", b_by["872:quarternr=1,total=17.5"].semantics) == ("away_q1_pts_totals_17.5", None)
+    # Znamienková poistka: prevrátené {-hcp} na domácom výbere odmietne bc=146
+    bad_sign = json.loads(json.dumps(b_labels))
+    bad_sign["betPickMap"]["50430_B"]["caption"] = "1 {-hcp}"
+    assert {m.id: m for m in mapping.fixture(b_raw, bad_sign, now, True).markets}["146:hcp=-19.5"].semantics is None
+
+    # 2. Hokej: P1-P3 team totals (812/813), OT+pen (353/354) ostávajú neklasifikované
+    h_labels = synth_labels("H", [
+        (812, "{!periodnr} period - Home total", [
+            (202484, 2379, "Celkový počet gólov $h v danej tretine bude vyšší ako stanovená hranica", "+"),
+            (202485, 2380, "Celkový počet gólov $h v danej tretine bude nižší ako stanovená hranica", "-"),
+        ]),
+        (813, "{!periodnr} period - Away total", [
+            (202486, 2381, "Celkový počet gólov $a v danej tretine bude vyšší ako stanovená hranica", "+"),
+            (202487, 2382, "Celkový počet gólov $a v danej tretine bude nižší ako stanovená hranica", "-"),
+        ]),
+        (353, "Home total (incl. overtime and penalties)", [
+            (202290, 1048, "$h dá viac gólov ako ponúknutý limit (vrátane predĺženia a samostatných nájazdov)", "+"),
+            (202291, 1049, "$h dá menej gólov ako ponúknutý limit (vrátane predĺženia a samostatných nájazdov)", "-"),
+        ]),
+    ])
+    h_raw = dict(base, sport="H", betMap={
+        "202484": {"periodnr=2,total=2.5": {"bc": 812, "bpc": 2379, "tt": 202484, "sv": "periodnr=2,total=2.5", "s": "U", "ov": 5.81}},
+        "202485": {"periodnr=2,total=2.5": {"bc": 812, "bpc": 2380, "tt": 202485, "sv": "periodnr=2,total=2.5", "s": "U", "ov": 1.1}},
+        "202486": {"periodnr=2,total=2.5": {"bc": 813, "bpc": 2381, "tt": 202486, "sv": "periodnr=2,total=2.5", "s": "U", "ov": 9.22}},
+        "202487": {"periodnr=2,total=2.5": {"bc": 813, "bpc": 2382, "tt": 202487, "sv": "periodnr=2,total=2.5", "s": "U", "ov": 1.03}},
+        "202290": {"total=0.5": {"bc": 353, "bpc": 1048, "tt": 202290, "sv": "total=0.5", "s": "U", "ov": 1.01}},
+        "202291": {"total=0.5": {"bc": 353, "bpc": 1049, "tt": 202291, "sv": "total=0.5", "s": "U", "ov": 11.26}},
+    })
+    h_by = {m.id: m for m in mapping.fixture(h_raw, h_labels, now, True).markets}
+    assert engine_market("icehockey", h_by["812:periodnr=2,total=2.5"].semantics) == ("home_p2_totals_2.5", None)
+    assert engine_market("icehockey", h_by["813:periodnr=2,total=2.5"].semantics) == ("away_p2_totals_2.5", None)
+    assert h_by["353:total=0.5"].semantics is None
+
+    # 3. Tenis: všetkých 9 engine trhov (984, 522, 524, 985, 987, 988, 989, 990, 495)
+    t_labels = synth_labels("T", [
+        (984, "12", [(1, 2971, "$h vyhráva", "1"), (3, 2972, "$a vyhráva", "2")]),
+        (522, "{!setnr} set - winner", [(201046, 1457, "$h vyhráva set", "1"), (201047, 1458, "$a vyhráva set", "2")]),
+        (524, "{!setnr} set - total games", [
+            (201050, 1461, "Set bude obsahovať viac gemov, ako je ponúkaný limit", "+"),
+            (201051, 1462, "Set bude obsahovať menej gemov, ako je ponúkaný limit", "-"),
+        ]),
+        (985, "Game handicap", [(251, 2973, "$h gem handicap", "1"), (253, 2974, "$a gem handicap", "2")]),
+        (987, "Set handicap", [
+            (50538, 2977, "$h vyhráva zápas s handicapom", "1"),
+            (50539, 2978, "$a vyhráva zápas s handicapom", "2"),
+        ]),
+        (988, "Total games", [
+            (256, 2979, "Celkový počet gemov v zápase bude vyšší ako ponúkaný limit", "+"),
+            (254, 2980, "Celkový počet gemov v zápase bude menší ako ponúkaný limit", "-"),
+        ]),
+        (989, "Home total games", [
+            (50941, 2981, "$h vyhrá viac gemov, ako je ponúkaný limit", "+"),
+            (50940, 2982, "$h vyhrá menej gemov, ako je ponúkaný limit", "-"),
+        ]),
+        (990, "Away total games", [
+            (50943, 2983, "$a vyhrá viac gemov, ako je ponúkaný limit", "+"),
+            (50942, 2984, "$a vyhrá menej gemov, ako je ponúkaný limit", "-"),
+        ]),
+        (495, "Total sets", [
+            (51448, 1397, "bude viac sád, ako je ponúkaný limit", "+"),
+            (51447, 1398, "bude menej sád, ako je ponúkaný limit", "-"),
+        ]),
+        (518, "Odd/even games", [
+            (604, 1448, "odohrá sa párny počet gemov", "Párny"),
+            (605, 1447, "odohrá sa nepárny počet gemov", "Nepárny"),
+        ]),
+    ])
+    t_raw = dict(base, sport="T", betMap={
+        "1": {"NULL": {"bc": 984, "bpc": 2971, "tt": 1, "sv": "NULL", "s": "U", "ov": 6.4}},
+        "3": {"NULL": {"bc": 984, "bpc": 2972, "tt": 3, "sv": "NULL", "s": "U", "ov": 1.08}},
+        "201046": {"setnr=1": {"bc": 522, "bpc": 1457, "tt": 201046, "sv": "setnr=1", "s": "U", "ov": 4.51}},
+        "201047": {"setnr=1": {"bc": 522, "bpc": 1458, "tt": 201047, "sv": "setnr=1", "s": "U", "ov": 1.16}},
+        "201050": {"setnr=1,total=8.5": {"bc": 524, "bpc": 1461, "tt": 201050, "sv": "setnr=1,total=8.5", "s": "U", "ov": 1.76}},
+        "201051": {"setnr=1,total=8.5": {"bc": 524, "bpc": 1462, "tt": 201051, "sv": "setnr=1,total=8.5", "s": "U", "ov": 1.95}},
+        "251": {"hcp=5.5": {"bc": 985, "bpc": 2973, "tt": 251, "sv": "hcp=5.5", "s": "U", "ov": 2.07}},
+        "253": {"hcp=5.5": {"bc": 985, "bpc": 2974, "tt": 253, "sv": "hcp=5.5", "s": "U", "ov": 1.68}},
+        "50538": {"hcp=-1.5": {"bc": 987, "bpc": 2977, "tt": 50538, "sv": "hcp=-1.5", "s": "U", "ov": 9.4}},
+        "50539": {"hcp=-1.5": {"bc": 987, "bpc": 2978, "tt": 50539, "sv": "hcp=-1.5", "s": "U", "ov": 1.03}},
+        "256": {"total=17.5": {"bc": 988, "bpc": 2979, "tt": 256, "sv": "total=17.5", "s": "U", "ov": 1.74}},
+        "254": {"total=17.5": {"bc": 988, "bpc": 2980, "tt": 254, "sv": "total=17.5", "s": "U", "ov": 1.98}},
+        "50941": {"total=6.5": {"bc": 989, "bpc": 2981, "tt": 50941, "sv": "total=6.5", "s": "U", "ov": 2.02}},
+        "50940": {"total=6.5": {"bc": 989, "bpc": 2982, "tt": 50940, "sv": "total=6.5", "s": "U", "ov": 1.71}},
+        "50943": {"total=12.5": {"bc": 990, "bpc": 2983, "tt": 50943, "sv": "total=12.5", "s": "U", "ov": 2.52}},
+        "50942": {"total=12.5": {"bc": 990, "bpc": 2984, "tt": 50942, "sv": "total=12.5", "s": "U", "ov": 1.47}},
+        "51448": {"total=2.5": {"bc": 495, "bpc": 1397, "tt": 51448, "sv": "total=2.5", "s": "U", "ov": 3.64}},
+        "51447": {"total=2.5": {"bc": 495, "bpc": 1398, "tt": 51447, "sv": "total=2.5", "s": "U", "ov": 1.23}},
+        "604": {"NULL": {"bc": 518, "bpc": 1448, "tt": 604, "sv": "NULL", "s": "U", "ov": 1.84}},
+        "605": {"NULL": {"bc": 518, "bpc": 1447, "tt": 605, "sv": "NULL", "s": "U", "ov": 1.87}},
+    })
+    t_by = {m.id: m for m in mapping.fixture(t_raw, t_labels, now, True).markets}
+    for mid, want_key in (
+        ("984:NULL", "h2h"),
+        ("522:setnr=1", "set1_h2h"),
+        ("524:setnr=1,total=8.5", "set1_games_totals_8.5"),
+        ("985:hcp=5.5", "games_ah_+5.5"),
+        ("987:hcp=-1.5", "sets_ah_-1.5"),
+        ("988:total=17.5", "games_totals_17.5"),
+        ("989:total=6.5", "home_games_totals_6.5"),
+        ("990:total=12.5", "away_games_totals_12.5"),
+        ("495:total=2.5", "sets_totals_2.5"),
+        ("518:NULL", "games_oddeven"),
+    ):
+        assert engine_market("tennis", t_by[mid].semantics) == (want_key, None), mid
+    assert {s.id: s.role for s in t_by["518:NULL"].selections} == {"604": "even", "605": "odd"}
+    # Mutácia polarity na tenise bc=518 musí zamietnuť klasifikáciu
+    bad_t518 = json.loads(json.dumps(t_labels))
+    bad_t518["betPickMap"]["604_T"]["label"] = "odohrá sa nepárny počet gemov"
+    assert {m.id: m for m in mapping.fixture(t_raw, bad_t518, now, True).markets}["518:NULL"].semantics is None
+    # Tenis games_oddeven musí ostať unverified v settlement_tiers
+    m518 = t_by["518:NULL"]
+    assert settlement_tiers("tennis", "games_oddeven", [
+        {"bookmaker": BK, "outcome": "even", "type_id": m518.type_id, "market_name": m518.name,
+         "selection_name": "odohrá sa párny počet gemov", "semantics": m518.semantics, "home": "Home", "away": "Away"},
+        {"bookmaker": "Rival", "outcome": "odd", "type_id": "oe", "market_name": "Odd/even",
+         "selection_name": "Odd", "semantics": m518.semantics, "home": "Home", "away": "Away"},
+    ])["completed"] == "unverified"
+
+
+def test_oddeven_and_soccer_corners():
+    """Overenie 5× gólového Pár/Nepár (625/274/306/632/634), 14× futbalových rohov (1192/1193/1194/1200/
+    1195/1205/1188/1196/534..537/1203..1204), polarity Párny=even/Nepárny=odd, izolácie rohov od gólov,
+    vylúčenia kariet (1164..1187) a posledného rohu (1190/1198), a unverified settlement_tiers."""
+    now = time.time()
+    labels = load("labels")
+    detail = load("detail")
+    detail["kickOffTime"] = int((now + 3600) * 1000)
+    fx = mapping.fixture(detail, labels, now, True)
+    by_id = {m.id: m for m in fx.markets}
+
+    # 1. Gólový Pár/Nepár: presná polarita Párny -> "even", Nepárny -> "odd"
+    oe_cases = (
+        ("625:NULL", "oddeven", MATCH, None, "231", "232"),
+        ("274:NULL", "1h_oddeven", "half1", None, "50051", "50052"),
+        ("306:NULL", "2h_oddeven", "half2", None, "50200", "50201"),
+        ("632:NULL", "home_oddeven", MATCH, "home", "486", "487"),
+        ("634:NULL", "away_oddeven", MATCH, "away", "488", "489"),
+    )
+    for mid, want_key, period, side, even_tt, odd_tt in oe_cases:
+        m = by_id[mid]
+        assert m.semantics == Semantics(ODD_EVEN, 2, period, REGULATION, "goals", side=side), (mid, m.semantics)
+        assert engine_market("soccer", m.semantics) == (want_key, None), mid
+        assert {s.id: s.role for s in m.selections} == {even_tt: "even", odd_tt: "odd"}, mid
+
+    # 2. Futbalové rohy (unit="corners", iba riadny čas)
+    for sv in ("total=8.5", "total=9.5", "total=10.5", "total=11.5", "total=12.5"):
+        m = by_id[f"1192:{sv}"]
+        line = float(sv.split("=")[1])
+        assert m.semantics == Semantics(TOTALS, 2, MATCH, REGULATION, "corners", line=line)
+        assert engine_market("soccer", m.semantics) == (f"corners_totals_{line:.1f}", None)
+        assert {s.id: s.role for s in m.selections} == {"51667": "over", "51666": "under"}
+    for sv in ("total=3.5", "total=4.5"):
+        m = by_id[f"1193:{sv}"]
+        line = float(sv.split("=")[1])
+        assert m.semantics == Semantics(TOTALS, 2, MATCH, REGULATION, "corners", line=line, side="home")
+        assert engine_market("soccer", m.semantics) == (f"home_corners_totals_{line:.1f}", None)
+        assert {s.id: s.role for s in m.selections} == {"50073": "over", "50072": "under"}
+    m1194 = by_id["1194:total=6.5"]
+    assert engine_market("soccer", m1194.semantics) == ("away_corners_totals_6.5", None)
+    assert {s.id: s.role for s in m1194.selections} == {"50075": "over", "50074": "under"}
+    for sv in ("total=3.5", "total=4.5", "total=5.5", "total=6.5"):
+        m = by_id[f"1200:{sv}"]
+        line = float(sv.split("=")[1])
+        assert m.semantics == Semantics(TOTALS, 2, "half1", REGULATION, "corners", line=line)
+        assert engine_market("soccer", m.semantics) == (f"1h_corners_totals_{line:.1f}", None)
+        assert {s.id: s.role for s in m.selections} == {"51669": "over", "51668": "under"}
+
+    # Rohy Pár/Nepár (zápas + 1H)
+    assert engine_market("soccer", by_id["1195:NULL"].semantics) == ("corners_oddeven", None)
+    assert {s.id: s.role for s in by_id["1195:NULL"].selections} == {"51108": "even", "51109": "odd"}
+    assert engine_market("soccer", by_id["1205:NULL"].semantics) == ("1h_corners_oddeven", None)
+    assert {s.id: s.role for s in by_id["1205:NULL"].selections} == {"51110": "even", "51111": "odd"}
+
+    # Rohy 1X2 = 3-cestný EH 0.0 (zápas + 1H)
+    assert by_id["1188:NULL"].semantics == Semantics(HANDICAP, 3, MATCH, REGULATION, "corners", line=0.0)
+    assert engine_market("soccer", by_id["1188:NULL"].semantics) == ("corners_eh_0.0", None)
+    assert {s.id: s.role for s in by_id["1188:NULL"].selections} == {"51102": "home", "51103": "draw", "51104": "away"}
+    assert by_id["1196:NULL"].semantics == Semantics(HANDICAP, 3, "half1", REGULATION, "corners", line=0.0)
+    assert engine_market("soccer", by_id["1196:NULL"].semantics) == ("1h_corners_eh_0.0", None)
+    assert {s.id: s.role for s in by_id["1196:NULL"].selections} == {"51105": "home", "51106": "draw", "51107": "away"}
+
+    # Rohy rozpätia / presný počet (6 bc)
+    for mid, want_key, want_roles in (
+        ("534:variant=sr:point_range:12+", "corners_range", {"52902": "0:8", "52903": "9:11", "52904": "12:"}),
+        ("535:variant=sr:point_range:7+", "home_corners_range",
+         {"51118": "0:2", "51119": "3:4", "51120": "5:6", "51121": "7:"}),
+        ("536:variant=sr:point_range:7+", "away_corners_range",
+         {"51122": "0:2", "51123": "3:4", "51124": "5:6", "51125": "7:"}),
+        ("537:variant=sr:point_range:7+_2", "1h_corners_range", {"52905": "0:4", "52906": "5:6", "52907": "7:"}),
+        ("1203:NULL", "home_1h_corners_range", {"51126": "0:1", "51127": "2:2", "51128": "3:3", "51129": "4:"}),
+        ("1204:NULL", "away_1h_corners_range", {"51130": "0:1", "51131": "2:2", "51132": "3:3", "51133": "4:"}),
+    ):
+        m = by_id[mid]
+        assert m.semantics is not None and m.semantics.family == RANGE and m.semantics.unit == "corners", mid
+        assert engine_market("soccer", m.semantics) == (want_key, None), mid
+        assert {s.id: s.role for s in m.selections} == want_roles, mid
+
+    # 3. Karty/bookings (1164..1187) a posledný roh (1190/1198) NESMÚ byť nikdy klasifikované
+    for forbidden_bc in ("1164", "1167", "1170", "1171", "1172", "1173", "1174", "1175", "1176",
+                         "1183", "1184", "1185", "1186", "1187", "1190", "1198"):
+        ms = [m for m in fx.markets if m.type_id == forbidden_bc]
+        assert ms and all(m.semantics is None for m in ms), forbidden_bc
+
+    # 4. Mutácie a negatívy: obrátený popis polarity, celé/štvrťové/priveľké čiary rohov, neznámy sv/variant
+    bad_pol = json.loads(json.dumps(labels))
+    bad_pol["betPickMap"]["231_S"]["caption"] = "Nepárny"
+    bad_pol["betPickMap"]["51108_S"]["caption"] = "Nepárny"
+    bad_pol_by = {m.id: m for m in mapping.fixture(detail, bad_pol, now, True).markets}
+    assert bad_pol_by["625:NULL"].semantics is None and bad_pol_by["1195:NULL"].semantics is None
+
+    for bad_sv in ("total=9.0", "total=9.25", "total=40.5"):
+        raw_c = json.loads(json.dumps(detail))
+        for tt in ("51666", "51667"):
+            raw_c["betMap"][tt][bad_sv] = dict(raw_c["betMap"][tt]["total=9.5"], sv=bad_sv)
+        assert {m.id: m for m in mapping.fixture(raw_c, labels, now, True).markets}[f"1192:{bad_sv}"].semantics is None
+
+    raw_eh = json.loads(json.dumps(detail))
+    for tt in ("51102", "51103", "51104"):
+        raw_eh["betMap"][tt]["hcp=0:1"] = dict(raw_eh["betMap"][tt].pop("NULL"), sv="hcp=0:1")
+    assert {m.id: m for m in mapping.fixture(raw_eh, labels, now, True).markets}["1188:hcp=0:1"].semantics is None
+
+    raw_rng = json.loads(json.dumps(detail))
+    for tt in ("52902", "52903", "52904"):
+        raw_rng["betMap"][tt]["variant=sr:point_range:15+"] = dict(
+            raw_rng["betMap"][tt].pop("variant=sr:point_range:12+"), sv="variant=sr:point_range:15+")
+    assert {m.id: m for m in mapping.fixture(raw_rng, labels, now, True).markets}[
+        "534:variant=sr:point_range:15+"].semantics is None
+
+    # 5. E2E export, pozitívne arbitráže a striktná izolácia rohov od gólov / periód / strán
+    store = OddsStore(clock=lambda: now)
+    builder = BatchBuilder(BK, "prematch", lambda: now)
+    assert store.apply(builder.build([Item.of(fx)], Health(True, "connected"))).status == APPLIED
+    prices = testkit.prices(store, BK, False, now)["513778331"]
+    assert prices["oddeven"] == {"even": 1.82, "odd": 1.92}
+    assert prices["corners_totals_10.5"] == {"over": 1.9, "under": 1.84}
+    assert prices["corners_oddeven"] == {"even": 1.86, "odd": 1.85}
+    assert prices["corners_eh_0.0"] == {"home": 3.29, "draw": 9.65, "away": 1.49}
+    assert "home_corners_totals_3.5" not in prices  # zamknuté s=L v detail.json
+    assert "1h_corners_totals_6.5" not in prices    # zamknuté s=L v detail.json
+
+    ev = bridge.export(store, BK, False, now)[0][0]
+    for key, r_out in (
+        ("oddeven", {"odd": 2.4}),
+        ("corners_totals_10.5", {"under": 2.4}),
+        ("corners_oddeven", {"odd": 2.4}),
+        ("corners_eh_0.0", {"away": 3.5}),
+    ):
+        found = testkit.surebets([ev], [testkit.rival(ev, "Rival", {key: r_out}, updated=now)])
+        assert any(sb.market == key for sb in found), (key, found)
+
+    # Rohy sa NESMÚ nikdy krížovo spárovať s gólmi, ani 1H s celým zápasom, ani tím s celým zápasom
+    for trap_key, trap_outs in (
+        ("totals_10.5", {"under": 9.0}),        # Monaco nemá goals totals_10.5; nesmie sa spárovať s corners_totals_10.5
+        ("totals_8.5", {"under": 9.0}),         # nesmie sa spárovať s corners_totals_8.5 ani corners_range 0:8
+        ("corners_totals_2.5", {"under": 9.0}), # nesmie sa spárovať s goals totals_2.5
+    ):
+        found_trap = testkit.surebets([ev], [testkit.rival(ev, "Rival", {trap_key: trap_outs}, updated=now)])
+        assert not any("corners" in sb.market and ("totals_2.5" in sb.market or "totals_8.5" in sb.market
+                                                   or "totals_10.5" in sb.market)
+                       and not sb.market.startswith("corners_") for sb in found_trap), (trap_key, found_trap)
+    # Izolovaný test gólový oddeven vs rohový oddeven: rival má len corners_oddeven, Monaco orezané na goals oddeven
+    raw_oe_only = json.loads(json.dumps(detail))
+    raw_oe_only["betMap"] = {k: raw_oe_only["betMap"][k] for k in ("231", "232")}
+    store_iso = OddsStore(clock=lambda: now)
+    assert store_iso.apply(BatchBuilder(BK, "prematch", lambda: now).build(
+        [Item.of(mapping.fixture(raw_oe_only, labels, now, True))], Health(True, "connected"))).status == APPLIED
+    ev_oe = bridge.export(store_iso, BK, False, now)[0][0]
+    assert not testkit.surebets([ev_oe], [testkit.rival(ev_oe, "Rival", {"corners_oddeven": {"odd": 5.0, "even": 5.0}},
+                                                        updated=now)])
+    assert not testkit.surebets([ev_oe], [testkit.rival(ev_oe, "Rival", {"1h_oddeven": {"odd": 5.0, "even": 5.0}},
+                                                        updated=now)])
+    assert not testkit.surebets([ev_oe], [testkit.rival(ev_oe, "Rival", {"home_oddeven": {"odd": 5.0, "even": 5.0}},
+                                                        updated=now)])
+    # Izolovaný test rohy totals vs góly totals: Monaco má len corners_totals_9.5, rival má totals_9.5 / 1h_corners_totals_9.5
+    raw_cr_only = json.loads(json.dumps(detail))
+    raw_cr_only["betMap"] = {k: {"total=9.5": raw_cr_only["betMap"][k]["total=9.5"]} for k in ("51666", "51667")}
+    store_cr = OddsStore(clock=lambda: now)
+    assert store_cr.apply(BatchBuilder(BK, "prematch", lambda: now).build(
+        [Item.of(mapping.fixture(raw_cr_only, labels, now, True))], Health(True, "connected"))).status == APPLIED
+    ev_cr = bridge.export(store_cr, BK, False, now)[0][0]
+    assert not testkit.surebets([ev_cr], [testkit.rival(ev_cr, "Rival", {"totals_9.5": {"over": 5.0, "under": 5.0}},
+                                                        updated=now)])
+    assert not testkit.surebets([ev_cr], [testkit.rival(ev_cr, "Rival", {"1h_corners_totals_9.5": {"over": 5.0, "under": 5.0}},
+                                                        updated=now)])
+
+    # 6. Všetky nové odd_even a corners trhy musia ostať completed='unverified' v settlement_tiers
+    tier_checks = (
+        ("625:NULL", "oddeven", ("even", "odd")),
+        ("274:NULL", "1h_oddeven", ("even", "odd")),
+        ("306:NULL", "2h_oddeven", ("even", "odd")),
+        ("632:NULL", "home_oddeven", ("even", "odd")),
+        ("634:NULL", "away_oddeven", ("even", "odd")),
+        ("1192:total=10.5", "corners_totals_10.5", ("over", "under")),
+        ("1193:total=4.5", "home_corners_totals_4.5", ("over", "under")),
+        ("1194:total=6.5", "away_corners_totals_6.5", ("over", "under")),
+        ("1200:total=4.5", "1h_corners_totals_4.5", ("over", "under")),
+        ("1195:NULL", "corners_oddeven", ("even", "odd")),
+        ("1205:NULL", "1h_corners_oddeven", ("even", "odd")),
+        ("1188:NULL", "corners_eh_0.0", ("home", "draw", "away")),
+        ("1196:NULL", "1h_corners_eh_0.0", ("home", "draw", "away")),
+        ("534:variant=sr:point_range:12+", "corners_range", ("0:8", "9:11", "12:")),
+    )
+    for mid, mkey, roles in tier_checks:
+        m = by_id[mid]
+        legs = []
+        for idx, role in enumerate(roles):
+            sel = next(s for s in m.selections if s.role == role)
+            legs.append({
+                "bookmaker": BK if idx == 0 else "FortunaSK",
+                "outcome": role, "type_id": m.type_id, "market_name": m.name,
+                "selection_name": sel.name, "semantics": m.semantics,
+                "home": fx.home, "away": fx.away,
+            })
+        assert settlement_tiers("soccer", mkey, legs)["completed"] == "unverified", (mid, mkey)
+
+
 def run():
     test_recorded()
     test_football_classification()
+    test_combos_ranges_and_indoor_additions()
+    test_live_verified_basketball_hockey_and_tennis_rules()
+    test_oddeven_and_soccer_corners()
     test_refs()
     test_indoor()
     test_arbitrage()

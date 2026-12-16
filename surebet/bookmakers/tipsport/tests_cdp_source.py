@@ -774,8 +774,8 @@ def test_detail_box_evidence_reaches_market_extra():
     assert extra.get("event_stat_id", "").startswith("TOTAL_PARTICIPANT")
     assert extra.get("table_id") and extra.get("box_id")
     rows = src.review_evidence()
-    team_rows = [row for row in rows if str(row.get("native_type_id") or "").startswith("TOTAL_PARTICIPANT")]
-    assert team_rows and team_rows[0]["representative"][0]["native"].get("box_name_visible") is True, \
+    both_rows = [row for row in rows if str(row.get("native_type_id") or "").startswith("BOTH_SHOOTS_X_GOALS")]
+    assert both_rows and both_rows[0]["representative"][0]["native"].get("box_name_visible") is True, \
         "doklad viditeľnosti boxu musí prežiť až do záznamu pre Review Queue"
 
 
@@ -787,7 +787,7 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
                  opp_under=2766116578, odd_over=7.1, odd_under=12.3, view="WIN")
     assert src.accept(view) is None
     sched = src.plan(n)["scheduling"]
-    assert sched["rows"][EID] == [4, 4, 0, n+90, 4, 0]
+    assert sched["rows"][EID] == [12, 12, 0, n+90, 12, 0]
     assert sched["views"]["WIN"] == [.67, .67, 0]
     # Rovnaké ceny; tretí výber práve umožnil kompaktné potvrdenie celého trhu.
     full = _bulk(n, started=n, start=n+3600, event=2295367321, opp_over=2766116577,
@@ -796,7 +796,7 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
     cells.append(dict(cells[0], id=2766116579, odd=1.15))
     assert src.accept(full) is None
     sched = src.plan(n)["scheduling"]
-    assert sched["rows"][EID] == [4, 3, 0, n+90, 3, 0]
+    assert sched["rows"][EID] == [12, 11, 0, n+90, 11, 0]
     assert sched["views"]["WIN"] == [1, 0, 0]
     assert src.plan(n+200)["scheduling"]["rows"][EID][2] == 1
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import itertools
 import logging
 
-from .markets import leg_key, parse
+from .markets import combo_parts, leg_key, parse
 
 log = logging.getLogger("surebet.settlement")
 
@@ -43,10 +43,21 @@ _EXTENSION = frozenset({"icehockey", "basketball", "handball", "esports"})
 def market_families(market: str) -> list[str]:
     """Rodiny nôh: crossot_home -> [crossot], h2h_regtime -> [h2h], rt_ah_-1.5 -> [ah], 2h_totals_1.5 ->
     [totals], totals_2.0~totals_3.0 -> [totals] (pár čiar), pokrytie osi `dc=X2~rt_margin=1:1~…` -> [dc, margin],
-    kombinovaný trh `x:h2h&totals_2.5` -> [combo]."""
+    kombinovaný trh `x:h2h&totals_2.5` -> [combo, h2h, totals] (vrátane rodín častí)."""
     parts = market.split("~") if "=" in market else [leg_key(market, "over")]
-    fams = (parse(p.rpartition("=")[0] or p).family for p in parts)
-    return sorted({"combo" if f.startswith("x:") else f.split("_", 1)[0] for f in fams})
+    out: set[str] = set()
+    for p in parts:
+        key = p.rpartition("=")[0] or p
+        fam = parse(key).family
+        if fam.startswith("x:"):
+            out.add("combo")
+            sub = combo_parts(key)
+            if sub:
+                for sp in sub:
+                    out.add(parse(sp).family.split("_", 1)[0])
+        else:
+            out.add(fam.split("_", 1)[0])
+    return sorted(out)
 
 
 def market_family(market: str) -> str:

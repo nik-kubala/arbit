@@ -502,7 +502,8 @@ def test_cdp_bulk_keeps_detail_arbitrage_through_remote_adapter():
         merged.apply(batch)
     events, _ = bridge.export(merged, INFO.bookmaker, False, now)
     assert len(events) == 1
-    assert sum(len(markets) for markets in events[0].markets.values()) == 12, "detail trhy ostávajú"
+    assert len(events[0].markets) == 12, "všetkých 12 klasifikovaných detail trhov ostáva"
+    assert sum(len(markets) for markets in events[0].markets.values()) == 35, "detail trhy ostávajú"
     rival = testkit.rival(events[0], "RivalBook",
                           {"h2h_regtime": {"home": 2.6, "draw": 4.6, "away": 2.6},
                            "dc": {"1X": 1.9, "12": 1.9, "X2": 1.9}}, updated=now)
