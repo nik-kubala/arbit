@@ -249,8 +249,9 @@ async function main() {
   ok("preliminary stakes rendered", /podmienené vklady/.test(html) && /podmienený vklad spolu/.test(html), html.slice(0, 400));
   ok("preliminary stakes amount", /50\.00 €/.test(html), "chýba 50 €");
   ok("no deep-links for preliminary", !/target="_blank"/.test(html), "preliminary nesmie mať odkazy");
-  // Dynamický vek: confirmed_at/updated okolo NOW0-30 => ~2m pri now=NOW0+100
-  ok("dynamic quote age present", /data-quote-ts="1799999970"|2m/.test(html), html.slice(0, 600));
+  // Dynamický vek: confirmed_at/updated okolo NOW0-30 => ~2 m 10 s pri now=NOW0+100; pasívny bez falošného alarmu
+  ok("dynamic quote age present", /data-quote-ts="1799999970"|2 m/.test(html), html.slice(0, 600));
+  ok("standalone passive fallback neutral", html.includes("Čaká na potvrdenie") && html.includes("zhoda zápasu") && !/kritický vek|kalibrovaná simulácia/i.test(html), html.slice(0, 800));
 
   // 2) LIVE karta: žiadne Overiť kurzy tlačidlo
   S(ctx).arb = arbState([opp({ id: "live1", live: true, preliminary_allocation: alloc(true), revalidation: { status: "detected" } })]);

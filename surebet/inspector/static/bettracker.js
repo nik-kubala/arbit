@@ -793,12 +793,12 @@ const POLICY_TEXT = {
   policy_spacing: "Príliš skoro po poslednej asistovanej operácii (odstup).",
   same_direction_opposite: "Blokované: opačný smer na tej istej udalosti.",
   same_direction_unknown: "Smer sa nedá overiť (neznámy) — skontroluj smer ručne pred ďalšou expozíciou.",
-  policy_pair_double_no_storno_warn: "Rizikový pár bez online storna na oboch stranách (kalibrovaná simulácia, nie garancia live zisku).",
+  policy_pair_double_no_storno_warn: "Rizikový pár bez online storna na oboch stranách (zvýšené riziko nehedgovanej expozície).",
   policy_pair_double_no_storno_block: "Blokované: pár bez online storna na oboch stranách (opt-in blok v pravidlách).",
   policy_pair_blocked: "Blokované: pár je na zozname blokovaných párov.",
   policy_pair_warn: "Upozornenie na rizikový pár podľa pravidiel exekúcie.",
-  policy_latency_soft_warn: "Zvýšené oneskorenie/vek kurzu nad mäkkým prahom (10 s — kalibrovaná simulácia, nie garancia live zisku).",
-  policy_latency_hard_warn: "Kritické oneskorenie/vek kurzu nad tvrdým prahom (15 s — kalibrovaná simulácia, nie garancia live zisku).",
+  policy_latency_soft_warn: "Potvrdený kurz sa spomaľuje (> 10 s) — sledujte zmenu kurzu alebo znova overte.",
+  policy_latency_hard_warn: "Potvrdenie vypršalo (> 15 s) — nutná nová kontrola kurzu pred podaním.",
 };
 function policyText(p) { return p.message || POLICY_TEXT[p.field] || POLICY_TEXT[p.code] || p.field || p.code || "Policy"; }
 function notePolicy(p) {

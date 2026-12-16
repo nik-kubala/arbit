@@ -202,15 +202,15 @@
         const isDbl = isDoubleNoOnlineStorno([a, b]);
         const inBlocked = blockedSet.has(pair);
         const ov = overrides[pair];
-        const simMsg = pair === 'Stake × Synottip'
-          ? 'kalibrovaná 30-dňová simulácia (nie garancia live zisku): záporná očak. EV -2,70 % / -0,15 € v R16 a 28,6–50,0 % nehedgovaná expozícia'
-          : 'kalibrovaná 30-dňová simulácia (nie garancia live zisku): 28,6–50,0 % nehedgovaná expozícia pri zlyhaní 2. nohy';
+        const riskDetail = pair === 'Stake × Synottip'
+          ? 'obe stávkovky bez online storna — zvýšené riziko nehedgovanej expozície (podrobnosti v Analytika → Shadow simulácia)'
+          : 'obe stávkovky bez online storna pri zlyhaní 2. nohy (podrobnosti v Analytika → Shadow simulácia)';
         if (inBlocked || ov === 'block') {
           const isDblBlock = isDbl && globalAction === 'block' && !ov;
           blocks.push({
             field: isDblBlock ? 'policy_pair_double_no_storno_block' : 'policy_pair_blocked',
             severity: 'block', pair, books: [a, b], double_no_online_storno: isDbl,
-            message: isDbl ? `Blokovaný pár ${pair} bez online storna na oboch stranách (${simMsg}).`
+            message: isDbl ? `Blokovaný pár ${pair} (${riskDetail}).`
               : `Pár ${pair} je blokovaný v pravidlách exekúcie.`,
           });
           continue;
@@ -220,7 +220,7 @@
           warnings.push({
             field: isDbl ? 'policy_pair_double_no_storno_warn' : 'policy_pair_warn',
             severity: 'warn', pair, books: [a, b], double_no_online_storno: isDbl,
-            message: isDbl ? `Rizikový pár ${pair} bez online storna na oboch stranách (${simMsg}).`
+            message: isDbl ? `Rizikový pár ${pair} (${riskDetail}).`
               : `Upozornenie pre pár ${pair} podľa pravidla pair_risk_overrides.`,
           });
           continue;
@@ -230,13 +230,13 @@
             blocks.push({
               field: 'policy_pair_double_no_storno_block', severity: 'block', pair, books: [a, b],
               double_no_online_storno: true,
-              message: `Blokovaný pár ${pair} bez online storna na oboch stranách (${simMsg}).`,
+              message: `Blokovaný pár ${pair} (${riskDetail}).`,
             });
           } else {
             warnings.push({
               field: 'policy_pair_double_no_storno_warn', severity: 'warn', pair, books: [a, b],
               double_no_online_storno: true,
-              message: `Rizikový pár ${pair} bez online storna na oboch stranách (${simMsg}).`,
+              message: `Rizikový pár ${pair} (${riskDetail}).`,
             });
           }
         }
@@ -244,19 +244,45 @@
     }
     return {blocks, warnings};
   }
-  function evaluateLatencyCutoff(ageSec, policy) {
+  function formatAgeFallback(sec) {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '–';
+    const total = Math.max(0, Math.round(sec));
+    if (total < 60) return `${total} s`;
+    if (total < 3600) {
+      const m = Math.floor(total / 60), s = total % 60;
+      return s > 0 ? `${m} m ${s} s` : `${m} m`;
+    }
+    const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60);
+    return m > 0 ? `${h} h ${m} m` : `${h} h`;
+  }
+  function evaluateLatencyCutoff(ageSec, policy, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (
+      o.confirmed === false
+      || o.phase === 'passive_catalog'
+      || o.phase === 'revalidation_pending'
+      || o.ageKind === 'passive'
+      || o.ageKind === 'catalog'
+    ) {
+      return {level: 'passive', warning: null};
+    }
     if (typeof ageSec !== 'number' || !Number.isFinite(ageSec) || ageSec < 0) return {level: 'ok', warning: null};
+    if (globalThis.SurebetFreshness && typeof globalThis.SurebetFreshness.evaluateReactionWindow === 'function') {
+      const rw = globalThis.SurebetFreshness.evaluateReactionWindow(ageSec, policy, o);
+      return {level: rw.level, warning: rw.warning};
+    }
     const p = policy || {};
     const numOr = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
     const soft = numOr(p.latency_warn_soft_sec, 10);
     const hard = numOr(p.latency_warn_hard_sec, 15);
     const rounded = Math.round(ageSec * 100) / 100;
+    const ageLabel = formatAgeFallback(ageSec);
     if (hard > 0 && ageSec > hard) {
       return {
         level: 'hard_warn',
         warning: {
-          field: 'policy_latency_hard_warn', severity: 'hard_warn', age_sec: rounded, threshold_sec: hard,
-          message: `Kritický vek/latencia (${ageSec.toFixed(1)} s > ${hard} s): kalibrovaná simulácia (nie garancia live zisku) ukazuje silný pokles ROI nad 15 s a break-even ~19 s.`,
+          field: 'policy_latency_hard_warn', severity: 'hard_warn', age_sec: rounded, age_label: ageLabel, threshold_sec: hard,
+          message: `Potvrdenie vypršalo (${ageLabel} > ${hard} s) — nutná nová kontrola kurzu pred podaním.`,
         },
       };
     }
@@ -264,8 +290,8 @@
       return {
         level: 'soft_warn',
         warning: {
-          field: 'policy_latency_soft_warn', severity: 'warn', age_sec: rounded, threshold_sec: soft,
-          message: `Zvýšený vek/latencia (${ageSec.toFixed(1)} s > ${soft} s): kalibrovaná simulácia (nie garancia live zisku) ukazuje zachytenie ROI < 50 % nad 10 s.`,
+          field: 'policy_latency_soft_warn', severity: 'warn', age_sec: rounded, age_label: ageLabel, threshold_sec: soft,
+          message: `Potvrdené pred ${ageLabel} · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`,
         },
       };
     }
@@ -384,6 +410,7 @@
     root.append(elem(doc, 'p', 'Model dvoch opačných výsledkov bez poplatku, vratky a remízy navyše. Over oba tikety, pravidlá a denný limit.',
       'font-size:11px;color:#435575;margin:6px 0 0'));
     let ageSec = null;
+    let ageOpts = null;
     const pairEval = () => evaluatePairRisk(state.map(s => s.bookmaker), policy);
 
     function onStakeInput(i) {
@@ -414,7 +441,7 @@
       netsEl.textContent = nets
         ? `Ak vyhrá #${state[0].order}: ${fmtEUR(nets[0])} · ak vyhrá #${state[1].order}: ${fmtEUR(nets[1])}` : '';
       const pr = pairEval();
-      const lat = evaluateLatencyCutoff(ageSec, policy);
+      const lat = evaluateLatencyCutoff(ageSec, policy, ageOpts);
       const pairBlocked = pr.blocks.length > 0;
       const stornoIdx = state.findIndex(s => s.fixed);
       if (state.every(s => s.fixed)) {
@@ -450,13 +477,15 @@
       render(-1);
     }
     function allow(value) { if (allowed !== Boolean(value)) { allowed = Boolean(value); render(-1); } }
-    function setAge(sec) {
+    function setAge(sec, opts) {
       const next = (typeof sec === 'number' && Number.isFinite(sec) && sec >= 0) ? sec : null;
-      if (ageSec !== next) { ageSec = next; render(-1); }
+      const nextOpts = opts && typeof opts === 'object' ? {...opts} : null;
+      const optsChanged = JSON.stringify(ageOpts) !== JSON.stringify(nextOpts);
+      if (ageSec !== next || optsChanged) { ageSec = next; ageOpts = nextOpts; render(-1); }
     }
     function snapshot() {
       const nets = scenarioNets(stakes[0], state[0].price, stakes[1], state[1].price);
-      const pr = pairEval(), lat = evaluateLatencyCutoff(ageSec, policy);
+      const pr = pairEval(), lat = evaluateLatencyCutoff(ageSec, policy, ageOpts);
       return {
         valid: stakes.every(v => v > 0) && state.every(s => validPrice(s.price)),
         allowed: allowed && !pr.blocks.length, overCapFixed: isOverCapFixed(),

@@ -423,7 +423,7 @@ label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px
   border: 1px solid var(--line-strong); color: var(--muted); white-space: nowrap; font-weight: 600;
 }
 .tag.new { border-color: var(--new); color: var(--new); background: var(--new-bg); }
-.tag.lock { border-color: var(--warn); color: var(--warn-ink); background: var(--warn-bg); }
+.tag.lock, .tag.warn { border-color: var(--warn); color: var(--warn-ink); background: var(--warn-bg); }
 .tag.gone { border-color: var(--line-strong); color: var(--dim); text-decoration: line-through; }
 .tag.stale { border-color: var(--line-strong); color: var(--stale); border-style: dashed; }
 .tag.ok { border-color: var(--ok); color: var(--ok-ink); background: var(--ok-bg); }
@@ -1113,6 +1113,30 @@ select.sel.an-filter-sel, .pol-form select.sel {
 .pol-chip-rm:hover { opacity: 1; }
 .pol-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .pol-opp-alerts { display: flex; flex-direction: column; gap: 6px; padding: 8px 14px 4px; }
+.pol-opp-alerts:empty, .pol-opp-alerts[hidden] { display: none; }
+.opp-fresh-strip {
+  display: flex; align-items: center; gap: 5px 8px; flex-wrap: wrap;
+  padding: 4px 12px; border-top: 1px solid var(--line); background: var(--panel);
+  font-size: 11px;
+}
+.opp-fresh-label { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.leg-fresh-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 11px; font-weight: 600; line-height: 16px;
+  padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid var(--line-strong); color: var(--muted); background: var(--panel2);
+}
+.leg-fresh-pill.ok { border-color: var(--ok); color: var(--ok-ink); background: var(--ok-bg); }
+.leg-fresh-pill.warn { border-color: var(--warn); color: var(--warn-ink); background: var(--warn-bg); }
+.leg-fresh-pill.bad { border-color: var(--bad); color: var(--bad-ink); background: var(--bad-bg); }
+.leg-fresh-pill.info { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-bg); }
+.leg-fresh-pill.neutral { border-color: var(--line-strong); color: var(--stale); border-style: dashed; background: var(--panel2); }
+.leg-age-cell { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.pp-leg-fresh { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) {
+  .opp-fresh-strip { padding: 5px 10px; }
+}
 @media (max-width: 760px) {
   .an-head-actions { margin-left: 0; }
   .an-filter-sel { margin-left: 0; }

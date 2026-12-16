@@ -1667,12 +1667,16 @@
     const monacoValid = leg.bookmaker !== "MonacoBetSK" || isValidMonacoBetDeepLink(leg.rawLeg);
     const hasPrefillCap = Boolean(leg.support?.prefill && monacoValid);
     const hasHudCap = Boolean(leg.support?.hud_verify && monacoValid);
+    const legFresh = globalThis.SurebetFreshness?.classifyLegFreshness
+      ? globalThis.SurebetFreshness.classifyLegFreshness(leg.rawLeg, o, undefined, undefined, a?.execution, n)
+      : null;
 
     return `<article class="pp-leg-card ${doneCnt === 3 ? "ready" : ""} ${leg.jurisdictionBlocked ? "blocked" : ""}" data-pp-leg="${pos}">
       <div class="pp-leg-top">
         <span class="pp-order-pill ${pos === 0 ? "first" : "second"}">${leg.order}. noha${pos === 0 ? " · najprv" : ` · po prijatí ${pos}. nohy`}</span>
         <b class="pp-book">${esc(bookLabel(leg.bookmaker))}</b>
         <span class="mono muted">${esc(leg.outcome)}</span>
+        ${legFresh ? `<span class="tag ${esc(legFresh.tag_class)} pp-leg-fresh" data-pp-leg-freshness="${pos}" title="${esc(legFresh.tooltip_sk)}">${esc(legFresh.cell_label_sk)}</span>` : ""}
         <span class="spacer"></span>
         <span class="tag ${doneCnt === 3 ? "ok" : doneCnt > 0 ? "warn" : "stale"}" data-pp-leg-status="${pos}">
           ${doneCnt === 3 ? "Pripravená noha" : `${doneCnt}/3 overené`}
@@ -1726,6 +1730,9 @@
     const ps = prepStatsFor(o, a);
     const elapsed = p.prepStartedAt ? Math.max(0, Math.round(n - p.prepStartedAt)) : 0;
     const hm = helperSummaryModel();
+    const fresh = globalThis.SurebetFreshness?.classifyOpportunityFreshness
+      ? globalThis.SurebetFreshness.classifyOpportunityFreshness(o, a?.execution, n)
+      : null;
 
     const sig = [
       validUntil ?? "",
@@ -1737,18 +1744,25 @@
       ps.medianSec ?? "",
       hm.cls,
       hm.shortText,
+      fresh ? `${fresh.phase}:${fresh.reaction_zone}:${fresh.tag_class}` : "",
     ].join("|");
     const cdEl = hdrMeta.querySelector?.("[data-pp-countdown]");
     const elpEl = hdrMeta.querySelector?.("[data-pp-elapsed]");
+    const frEl = hdrMeta.querySelector?.("[data-pp-freshness]");
     if (p.lastHeaderSig === sig && cdEl && elpEl) {
       cdEl.textContent = `Platnosť potvrdenia: ${cd.text}`;
       cdEl.className = `tag ${cd.cls} mono`;
       elpEl.textContent = `Čas v paneli: ${elapsed} s`;
+      if (frEl && fresh) {
+        frEl.textContent = fresh.badge_sk;
+        frEl.className = `tag ${fresh.tag_class}`;
+      }
       return;
     }
     p.lastHeaderSig = sig;
     hdrMeta.innerHTML = `<div class="pp-meta-strip">
       <span class="tag ${cd.cls} mono" data-pp-countdown data-aw-until="${validUntil ?? ""}" data-aw-policy="${policySec}">Platnosť potvrdenia: ${esc(cd.text)}</span>
+      ${fresh ? `<span class="tag ${esc(fresh.tag_class)}" data-pp-freshness title="${esc(fresh.tooltip_sk)}">${esc(fresh.badge_sk)}</span>` : ""}
       <span class="tag ${ps.insufficient ? "stale" : "ok"}">${ps.insufficient ? `Medián prípravy: Nedostatok meraní (n=${ps.sampleCount}/${ps.minReq})` : `Medián prípravy: ${fmtDecimalSk(ps.medianSec, 1)} s (n=${ps.sampleCount})`}</span>
       <span class="tag mono" data-pp-elapsed>Čas v paneli: ${elapsed} s</span>
       <span class="tag ${hm.cls === "ok" ? "ok" : hm.cls === "bad" ? "bad" : "warn"}">${esc(hm.shortText)}</span>
@@ -2681,9 +2695,31 @@
       el.textContent = isPrep ? `Platnosť potvrdenia: ${cd.text}` : cd.text;
       el.className = `tag ${cd.cls} mono`;
     }
-    if (state.prep.open && state.prep.prepStartedAt) {
-      const elp = document.querySelector("[data-pp-elapsed]");
-      if (elp) elp.textContent = `Čas v paneli: ${Math.max(0, Math.round(cur - state.prep.prepStartedAt))} s`;
+    if (state.prep.open) {
+      if (state.prep.prepStartedAt) {
+        const elp = document.querySelector("[data-pp-elapsed]");
+        if (elp) elp.textContent = `Čas v paneli: ${Math.max(0, Math.round(cur - state.prep.prepStartedAt))} s`;
+      }
+      const sf = globalThis.SurebetFreshness;
+      const opp = currentPrepOpp();
+      if (sf && opp) {
+        const a = currentArbState();
+        const frEl = document.querySelector("[data-pp-freshness]");
+        if (frEl && typeof sf.classifyOpportunityFreshness === "function") {
+          const fresh = sf.classifyOpportunityFreshness(opp, a?.execution, cur);
+          frEl.textContent = fresh.badge_sk;
+          frEl.className = `tag ${fresh.tag_class}`;
+        }
+        if (typeof sf.classifyLegFreshness === "function") {
+          state.prep.legs.forEach((leg, pos) => {
+            const lfEl = document.querySelector(`[data-pp-leg-freshness="${pos}"]`);
+            if (!lfEl) return;
+            const lf = sf.classifyLegFreshness(leg.rawLeg, opp, undefined, undefined, a?.execution, cur);
+            lfEl.textContent = lf.cell_label_sk;
+            lfEl.className = `tag ${lf.tag_class} pp-leg-fresh`;
+          });
+        }
+      }
     }
     if (!document.hidden && helperAutoPollAllowed() && Date.now() >= state.helper.nextPollAt) {
       pollHelperStatus();
