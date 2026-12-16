@@ -11,16 +11,17 @@ PY="${PHASE_B_PYTHON:-python3}"
 CONFIG_PATH=""
 PROXY_URL=""
 REQUIRE_BOOKMAKERS=""
-CHECK_RELAY_MODULE=""
+REQUIRE_BOOKMAKERS_SET=0
+ALLOW_LOOPBACK_PROXY_FOR_TEST=0
 
 usage() {
   cat >&2 <<'EOF'
-Použitie: phase-b-proxy-guard.sh [--config PATH] [--url URL] [--require-bookmakers CSV] [--check-relay-module PATH]
-  --config PATH              Cesta k proxy.json alebo .env súboru (povinné práva 0600 alebo 0400, bez symlinku).
-  --url URL                  Explicitná proxy URL na overenie (alternatíva/doplnok k --config / PREFILL_PROXY_URL).
-  --require-bookmakers CSV   Zoznam povinných stávkových kancelárií v proxy.json (napr. fortuna,nike,tipos,...).
-  --check-relay-module PATH  Voliteľne overí dostupnosť tools/prefill_proxy.py (bez otvorenia socketov).
-  -h, --help                 Zobrazí túto nápovedu.
+Použitie: phase-b-proxy-guard.sh [--config PATH] [--url URL] [--require-bookmakers CSV] [--allow-loopback-proxy-for-test]
+  --config PATH                    Cesta k proxy.json alebo .env súboru (povinné práva 0600 alebo 0400, bez symlinku).
+  --url URL                        Explicitná proxy URL na overenie (alternatíva/doplnok k --config / PREFILL_PROXY_URL; zakázané s --require-bookmakers).
+  --require-bookmakers CSV         Zoznam povinných stávkových kancelárií v proxy.json (vyžaduje JSON --config, nie .env/--url/PREFILL_PROXY_URL).
+  --allow-loopback-proxy-for-test  Testovací opt-in pre loopback proxy (127.0.0.1/localhost/::1); v produkcii zakázané.
+  -h, --help                       Zobrazí túto nápovedu.
 EOF
 }
 
@@ -38,21 +39,17 @@ while [ "$#" -gt 0 ]; do
       PROXY_URL="${1#*=}"; shift ;;
     --require-bookmakers)
       [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --require-bookmakers." >&2; exit 2; }
-      REQUIRE_BOOKMAKERS="$2"; shift 2 ;;
+      REQUIRE_BOOKMAKERS="$2"; REQUIRE_BOOKMAKERS_SET=1; shift 2 ;;
     --require-bookmakers=*)
-      REQUIRE_BOOKMAKERS="${1#*=}"; shift ;;
-    --check-relay-module)
-      [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --check-relay-module." >&2; exit 2; }
-      CHECK_RELAY_MODULE="$2"; shift 2 ;;
-    --check-relay-module=*)
-      CHECK_RELAY_MODULE="${1#*=}"; shift ;;
+      REQUIRE_BOOKMAKERS="${1#*=}"; REQUIRE_BOOKMAKERS_SET=1; shift ;;
+    --allow-loopback-proxy-for-test)
+      ALLOW_LOOPBACK_PROXY_FOR_TEST=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Neznámy argument: $1" >&2; usage; exit 2 ;;
   esac
 done
 
-exec "$PY" - "$CONFIG_PATH" "$PROXY_URL" "$REQUIRE_BOOKMAKERS" "$CHECK_RELAY_MODULE" <<'PYEOF'
-import importlib.util
+exec "$PY" - "$CONFIG_PATH" "$PROXY_URL" "$REQUIRE_BOOKMAKERS" "$REQUIRE_BOOKMAKERS_SET" "$ALLOW_LOOPBACK_PROXY_FOR_TEST" <<'PYEOF'
 import ipaddress
 import json
 import os
@@ -61,13 +58,23 @@ import stat
 import sys
 from urllib.parse import unquote, urlsplit
 
-config_arg, url_arg, req_books_arg, relay_module_arg = sys.argv[1:5]
+config_arg, url_arg, req_books_arg, req_books_set_raw, allow_loopback_raw = sys.argv[1:6]
+req_books_set = req_books_set_raw == "1"
+allow_loopback = allow_loopback_raw == "1"
 
 MAX_CONFIG_BYTES = 65536
 HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 FORBIDDEN_LITERALS = frozenset({"", "direct", "none", "null", "off", "false", "disabled", "no-proxy", "noproxy"})
 PLACEHOLDER_MARKERS = ("<redacted", "change_me", "changeme", "replace_me", "replaceme", "example-proxy")
 LOOPBACK_BYPASS_ALLOWED = frozenset({"", "127.0.0.1", "localhost", "::1"})
+FORBIDDEN_WILDCARD_KEYS = frozenset({"default", "_default", "*"})
+FORBIDDEN_PRIVATE_NETWORKS = (
+    ipaddress.IPv4Network((10 << 24, 8)),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
 def fail(msg: str, code: int = 10) -> None:
@@ -89,40 +96,70 @@ def check_not_placeholder(text: str, field: str) -> None:
             fail(f"pole {field} obsahuje neupravenú šablónovú hodnotu ({marker}...)")
 
 
+def validate_ip_address(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    effective_ip = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    if effective_ip.is_unspecified or (
+        isinstance(effective_ip, ipaddress.IPv4Address) and (int(effective_ip) >> 24) == 0
+    ):
+        fail("zakázaná nešpecifikovaná adresa proxy hostiteľa")
+    if effective_ip.is_loopback:
+        if allow_loopback:
+            return
+        fail("zakázaná loopback adresa proxy hostiteľa (v testoch vyžaduje --allow-loopback-proxy-for-test)")
+    if effective_ip.is_link_local or effective_ip.is_multicast:
+        fail("zakázaná link-local alebo multicast adresa proxy hostiteľa")
+    for net in FORBIDDEN_PRIVATE_NETWORKS:
+        if effective_ip.version == net.version and effective_ip in net:
+            fail("zakázaná privátna (RFC1918/ULA/CGNAT) adresa proxy hostiteľa")
+
+
 def validate_host(host: str) -> str:
-    if not isinstance(host, str) or not host:
+    if not isinstance(host, str) or not host.strip():
         fail("chýba názov hostiteľa proxy")
-    if host.strip().lower() in FORBIDDEN_LITERALS:
+    cleaned = host.strip()
+    if cleaned.lower() in FORBIDDEN_LITERALS:
         fail("zakázaný názov hostiteľa proxy (DIRECT/prázdna hodnota)")
-    check_not_placeholder(host, "host")
-    if host.startswith("[") and host.endswith("]"):
-        inner = host[1:-1]
+    check_not_placeholder(cleaned, "host")
+
+    low_host = cleaned.rstrip(".").lower()
+    if low_host == "localhost" or low_host.endswith(".localhost") or low_host in ("ip6-localhost", "ip6-loopback"):
+        if allow_loopback and low_host == "localhost":
+            return cleaned
+        fail("zakázaný loopback hostiteľ proxy (localhost; v testoch vyžaduje --allow-loopback-proxy-for-test)")
+
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        inner = cleaned[1:-1]
         try:
             ip = ipaddress.ip_address(inner)
         except ValueError:
             fail("neplatná IPv6 adresa proxy hostiteľa")
-        if ip.is_unspecified:
-            fail("zakázaná nešpecifikovaná adresa proxy hostiteľa")
+        validate_ip_address(ip)
         return f"[{inner}]"
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_unspecified:
-            fail("zakázaná nešpecifikovaná adresa proxy hostiteľa")
-        return f"[{host}]" if ":" in host else host
+        ip = ipaddress.ip_address(cleaned)
+        validate_ip_address(ip)
+        return f"[{cleaned}]" if ":" in cleaned else cleaned
     except ValueError:
         pass
-    if not HOST_RE.match(host):
+
+    labels = cleaned.rstrip(".").split(".")
+    if labels and all(lbl and (lbl.isdigit() or lbl.lower().startswith("0x")) for lbl in labels):
+        fail("neplatný číselný formát IP adresy proxy hostiteľa")
+
+    if not HOST_RE.match(cleaned):
         fail("neplatné znaky v názve proxy hostiteľa")
-    return host
+    return cleaned
 
 
 def validate_credentials(user, password) -> bool:
-    if user is None and password is None:
-        return False
     if user is None or password is None:
-        fail("prihlasovacie údaje proxy musia obsahovať oboje: username aj password")
-    if not isinstance(user, str) or not isinstance(password, str) or not user or not password:
-        fail("prázdne prihlasovacie údaje proxy")
+        fail("proxy vyžaduje autentifikáciu (username aj password sú povinné)")
+    if not isinstance(user, str) or not isinstance(password, str) or not user.strip() or not password:
+        fail("prázdne prihlasovacie údaje proxy (username aj password sú povinné)")
     check_not_placeholder(user, "username")
     check_not_placeholder(password, "password")
     if ":" in user:
@@ -167,13 +204,21 @@ def validate_proxy_entry(val, label: str) -> str:
     if isinstance(val, str):
         return validate_proxy_url(val, label)
     if isinstance(val, dict):
-        allowed = {"type", "host", "port", "username", "password"}
+        allowed = {"mode", "type", "scheme", "host", "port", "username", "password"}
         extra = set(val.keys()) - allowed
         if extra:
             fail(f"{label}: nepovolené polia v proxy objekte: {sorted(extra)}")
-        scheme = val.get("type")
+        if "mode" in val:
+            mode_val = val["mode"]
+            if not isinstance(mode_val, str) or mode_val.strip().lower() != "proxy":
+                fail(f"{label}: pole 'mode' musí byť výhradne 'proxy' (DIRECT zakázané)")
+        type_val = val.get("type")
+        scheme_val = val.get("scheme")
+        if type_val is not None and scheme_val is not None and type_val != scheme_val:
+            fail(f"{label}: konfliktné polia 'type' a 'scheme'")
+        scheme = type_val if type_val is not None else scheme_val
         if not isinstance(scheme, str) or scheme.lower() in FORBIDDEN_LITERALS or scheme not in ("http", "https"):
-            fail(f"{label}: pole 'type' musí byť 'http' alebo 'https' (DIRECT zakázané)")
+            fail(f"{label}: pole 'type'/'scheme' musí byť 'http' alebo 'https' (DIRECT zakázané)")
         host = validate_host(val.get("host", ""))
         port = val.get("port")
         if type(port) is not int or not (1 <= port <= 65535):
@@ -262,14 +307,32 @@ for env_name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_
     if raw_p and raw_p.lower() in FORBIDDEN_LITERALS:
         fail(f"{env_name} je nastavené na zakázanú hodnotu DIRECT/none")
 
-# 2. Určenie zdrojov konfigurácie proxy.
-effective_config = config_arg or ("" if url_arg else os.environ.get("PREFILL_PROXY_CONFIG", "").strip())
+# 2. Určenie zdrojov konfigurácie proxy a povinných stávkových kancelárií.
+effective_config = config_arg or (
+    ""
+    if url_arg
+    else (
+        os.environ.get("PREFILL_PROXY_CONFIG", "").strip()
+        or os.environ.get("PHASE_B_PROXY_CONFIG", "").strip()
+    )
+)
 effective_url = url_arg or os.environ.get("PREFILL_PROXY_URL", "").strip()
+effective_req_books = req_books_arg if req_books_set else os.environ.get("PHASE_B_BOOKMAKERS", "").strip()
+
+if req_books_set and not [b.strip() for b in req_books_arg.split(",") if b.strip()]:
+    fail("--require-bookmakers nesmie byť prázdny zoznam")
 
 if not effective_config and not effective_url:
-    fail("nie je zadaný ani --config/PREFILL_PROXY_CONFIG ani --url/PREFILL_PROXY_URL")
+    fail("nie je zadaný ani --config/PREFILL_PROXY_CONFIG/PHASE_B_PROXY_CONFIG ani --url/PREFILL_PROXY_URL")
+
+if effective_req_books:
+    if url_arg:
+        fail("--require-bookmakers / PHASE_B_BOOKMAKERS nemožno použiť s --url (vyžaduje per-bookmaker proxy.json)")
+    if not effective_config:
+        fail("--require-bookmakers / PHASE_B_BOOKMAKERS vyžaduje per-bookmaker proxy.json (--config), nie PREFILL_PROXY_URL")
 
 sanitized_routes: list[str] = []
+json_config_validated = False
 
 if effective_config:
     raw_bytes = read_strict_secret_file(effective_config)
@@ -287,18 +350,24 @@ if effective_config:
             fail(f"neplatný JSON v '{effective_config}': {exc}")
         if not isinstance(data, dict) or not data:
             fail(f"'{effective_config}' musí obsahovať neprázdny JSON objekt trás")
-        if "default" in data and "_default" in data:
-            fail("konflikt: proxy.json nesmie obsahovať naraz 'default' aj '_default'")
         for key, value in data.items():
+            if not isinstance(key, str) or not key.strip():
+                fail("proxy.json obsahuje prázdny kľúč stávkovej kancelárie")
+            if key.strip().lower() in FORBIDDEN_WILDCARD_KEYS:
+                fail(
+                    f"zakázaný wildcard kľúč '{key}' v proxy.json — každá stávková kancelária musí mať nezávislý záznam"
+                )
             summary = validate_proxy_entry(value, f"route[{key}]")
             sanitized_routes.append(f"{key}={summary}")
-        effective_req_books = req_books_arg or os.environ.get("PHASE_B_BOOKMAKERS", "").strip()
         if effective_req_books:
             required = [b.strip() for b in effective_req_books.split(",") if b.strip()]
             missing = [b for b in required if b not in data]
             if missing:
                 fail(f"chýbajú nezávislé proxy záznamy pre stávkové kancelárie: {', '.join(missing)}")
+        json_config_validated = True
     else:
+        if effective_req_books:
+            fail("--require-bookmakers / PHASE_B_BOOKMAKERS vyžaduje per-bookmaker proxy.json, nie .env súbor")
         env_map = parse_env_file(text)
         if env_map.get("SUREBET_PHASE_B_ALLOW_DIRECT", "0") != "0":
             fail("env súbor povoľuje SUREBET_PHASE_B_ALLOW_DIRECT != 0")
@@ -310,20 +379,12 @@ if effective_config:
         summary = validate_proxy_url(file_url, "env[PREFILL_PROXY_URL]")
         sanitized_routes.append(f"env={summary}")
 
+if effective_req_books and not json_config_validated:
+    fail("--require-bookmakers / PHASE_B_BOOKMAKERS vyžaduje platný per-bookmaker proxy.json")
+
 if effective_url:
     summary = validate_proxy_url(effective_url, "PREFILL_PROXY_URL")
     sanitized_routes.append(f"url={summary}")
-
-if relay_module_arg:
-    if not os.path.isfile(relay_module_arg):
-        fail(f"chýba modul prefill_proxy: {relay_module_arg}")
-    spec = importlib.util.spec_from_file_location("_phase_b_prefill_proxy_check", relay_module_arg)
-    if spec is None or spec.loader is None:
-        fail(f"nedá sa načítať modul prefill_proxy: {relay_module_arg}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    if not callable(getattr(mod, "relay", None)):
-        fail(f"modul {relay_module_arg} neexportuje volateľné relay()")
 
 print(
     "PROXY-GUARD OK: fail_closed=1 allow_direct=0 relay_host=127.0.0.1 routes=["

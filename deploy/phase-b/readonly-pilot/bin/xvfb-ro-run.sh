@@ -158,6 +158,8 @@ fi
 umask 077
 auth_tmp="${AUTH_FILE}.tmp.$$"
 rm -f "$auth_tmp"
-xauth -q -f "$auth_tmp" add ":${DISPLAY_NUM}" MIT-MAGIC-COOKIE-1 "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+cookie="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+printf 'add %s . %s\n' ":${DISPLAY_NUM}" "$cookie" | xauth -q -f "$auth_tmp" source -
+unset cookie
 mv -f "$auth_tmp" "$AUTH_FILE"
 exec "${CMD[@]}"

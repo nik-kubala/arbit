@@ -40,5 +40,12 @@
     "port": 8080,
     "username": "<redacted-tipsport-user>",
     "password": "<redacted-tipsport-pass>"
+  },
+  "monacobet": {
+    "type": "http",
+    "host": "<redacted-monacobet-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-monacobet-user>",
+    "password": "<redacted-monacobet-pass>"
   }
 }

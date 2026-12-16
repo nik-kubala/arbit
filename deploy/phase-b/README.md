@@ -20,7 +20,7 @@
 | `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes` (0 RAM v nečinnosti). |
 | `systemd/surebet-phase-b-vnc.service` | On-demand `x11vnc` výhradne na `127.0.0.1:5999` cez SSH tunel s povinným `-rfbauth`, `RuntimeMaxSec=1800` a jadrovým `IPAddressDeny=any` + `IPAddressAllow=localhost`. |
 | `env/phase-b.env.example` | Šablóna `/etc/surebet-phase-b/phase-b.env` (bez tajomstiev, `PHASE_B_LIVE_EXECUTION=0`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`). |
-| `env/proxy.json.example` | Šablóna `/etc/surebet-phase-b/proxy.json` s nezávislým záznamom pre každú zo 6 stávkových kancelárií (`<redacted>` zástupné hodnoty). |
+| `env/proxy.json.example` | Šablóna `/etc/surebet-phase-b/proxy.json` s nezávislým záznamom pre každú zo 7 stávkových kancelárií (`<redacted>` zástupné hodnoty). |
 | `bin/phase-b-proxy-guard.sh` | Fail-closed preflight validátor `prefill_proxy` konfigurácie (práva `0600`/`0400`, zákaz `DIRECT`, zákaz neupravených `<redacted>`, redigovaný výstup bez hesiel). |
 | `bin/phase-b-kill-switch-check.sh` | Viacnásobná fail-closed kontrola master kill-switchu (env + root arm súbor + hardvérový sentinel + `MemAvailable >= 11 GiB`). |
 | `bin/phase-b-exec-entrypoint.sh` | Vstupný bod služby; overí proxy guard aj kill-switch a v tomto offline blueprinte vždy zablokuje živé podávanie stávok. |
@@ -87,13 +87,15 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
 Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. Keď operátor potrebuje manuálne prihlásenie, 2FA alebo CAPTCHA v izolovanom profile:
 
 - **0 RAM v nečinnosti a bez startup race:** `surebet-phase-b-xvfb.service` má `StopWhenUnneeded=yes` a `ExecStartPost=.../phase-b-xvfb-run.sh --wait-ready --timeout 15` (čaká na UNIX socket `/tmp/.X11-unix/X99` aj atómicky zapísaný `phase-b.xauth` pred štartom VNC). Obe jednotky (`xvfb`, `vnc`) sú bez `[Install]` a s `Restart=no`. Po zatvorení VNC klienta alebo uplynutí `-timeout 300` (prípadne stropu `RuntimeMaxSec=1800`) sa zastaví `x11vnc` aj `Xvfb`.
-- **Výhradne loopback + heslo:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd` (súbor s právami `0600` vlastnený `surebet-exec`). `init-passwd` generuje 8-znakové heslo z miešanej abecedy (klasický RFB/VNC DES limit 8 znakov) a odovzdáva ho do `x11vnc -storepasswd` výhradne cez PTY/stdin (nikdy cez CLI argument v `/proc/<pid>/cmdline`). Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
+- **Výhradne loopback + heslo:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd` (súbor s právami `0600` vlastnený `surebet-exec`). `init-passwd` načítava heslo výhradne cez `--from-stdin` alebo `--from-file` (`0600`/`0400`, klasický RFB/VNC DES limit 8 znakov), odovzdáva ho do `x11vnc -storepasswd` výhradne cez PTY/stdin (nikdy cez CLI argument v `/proc/<pid>/cmdline`) a heslo nikdy nevypisuje do stdout ani stderr. Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
 
 ### Postup operátora (po budúcom nasadení na `proxmox2`)
 
-1. **Jednorazová inicializácia hesla (na `proxmox2` ako `root`):**
+1. **Jednorazová inicializácia hesla (na `proxmox2` ako `root`; heslo sa nikdy nevypisuje):**
    ```bash
-   /opt/surebet-phase-b/bin/phase-b-vnc-helper.sh init-passwd
+   read -r -s -p "VNC heslo (RFB DES používa prvých 8 znakov): " VNC_PW; echo
+   printf '%s\n' "$VNC_PW" | /opt/surebet-phase-b/bin/phase-b-vnc-helper.sh init-passwd --from-stdin
+   unset VNC_PW
    ```
 2. **Spustenie on-demand VNC (na `proxmox2` ako `root`):**
    ```bash
@@ -113,7 +115,7 @@ Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. K
 
 ## 5. Prísne fail-closed `prefill_proxy` smerovanie (`AGENTS.md` §5.2)
 
-- Každá stávková kancelária (`fortuna`, `nike`, `tipos`, `synottip`, `stake`, `tipsport`) má vlastný nezávislý záznam v `/etc/surebet-phase-b/proxy.json` (vlastník `surebet-exec:surebet-exec`, prísne práva `0600`).
+- Každá zo 7 stávkových kancelárií (`fortuna`, `nike`, `tipos`, `synottip`, `stake`, `tipsport`, `monacobet`) má vlastný nezávislý záznam v `/etc/surebet-phase-b/proxy.json` (vlastník `surebet-exec:surebet-exec`, prísne práva `0600`; wildcard kľúče `default`/`_default` sú zakázané, vyžaduje sa autentifikácia aj verejná ne-loopback/ne-RFC1918 adresa).
 - Aj keď `tipos` a `tipsport` môžu z rozhodnutia vlastníka zdieľať schválený proxy endpoint, v `proxy.json` majú samostatné položky a samostatné rozpočty.
 - Vrstva `tools/prefill_proxy.py` poskytuje lokálny loopback-only relay na `127.0.0.1`, pridáva `Proxy-Authorization` preemptívne len na upstream hop a pri akomkoľvek výpadku alebo HTTP `407` vracia sanitizované `502` bez prechodu na `DIRECT`.
 - Chromium/prehliadač v Phase B musí spúšťať s flagmi z `PHASE_B_CHROME_PROXY_FLAGS` (`--proxy-bypass-list=<-loopback>`, `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, `--disable-quic`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).

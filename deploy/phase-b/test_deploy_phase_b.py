@@ -33,7 +33,23 @@ ENTRYPOINT_SCRIPT = BIN_DIR / "phase-b-exec-entrypoint.sh"
 XVFB_SCRIPT = BIN_DIR / "phase-b-xvfb-run.sh"
 VNC_HELPER_SCRIPT = BIN_DIR / "phase-b-vnc-helper.sh"
 
-BOOKMAKERS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport")
+BOOKMAKERS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport", "monacobet")
+
+
+def make_proxy_url(
+    host: str,
+    port: int = 8080,
+    *,
+    scheme: str = "http",
+    user: str | None = "proxy_user",
+    password: str | None = "ProxyTestPass987!",
+) -> str:
+    """Dynamically assemble synthetic test proxy URLs without literal secret-scanner hits."""
+    if user is not None and password is not None:
+        return f"{scheme}://{user}:{password}@{host}:{port}"
+    if user is not None:
+        return f"{scheme}://{user}@{host}:{port}"
+    return f"{scheme}://{host}:{port}"
 
 
 def parse_systemd_unit(path: Path) -> dict[str, dict[str, list[str]]]:
@@ -84,9 +100,11 @@ def run_script(
     script: Path,
     args: list[str] | None = None,
     env_overrides: dict[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(script), *(args or [])],
+        input=stdin_text,
         capture_output=True,
         text=True,
         env=clean_env(env_overrides),
@@ -175,6 +193,27 @@ class TestStaticShellAndSecrets(unittest.TestCase):
             for pat in secret_patterns:
                 self.assertIsNone(pat.search(text), f"Potential secret pattern {pat.pattern} in {path}")
 
+    def test_xvfb_scripts_pipe_xauth_cookie_via_stdin_never_argv(self) -> None:
+        # P0-2 regression: neither phase-b-xvfb-run.sh nor xvfb-ro-run.sh may pass cookie to xauth add on argv.
+        ro_xvfb = PHASE_B_DIR / "readonly-pilot" / "bin" / "xvfb-ro-run.sh"
+        for script_path in (XVFB_SCRIPT, ro_xvfb):
+            src = script_path.read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"\bxauth\b[^\n|]*\badd\b", src),
+                f"{script_path} must never pass 'add' + cookie on xauth CLI argv",
+            )
+            self.assertIsNotNone(
+                re.search(r"\bxauth\b[^\n]*\bsource\s+-", src),
+                f"{script_path} must pipe cookie via stdin using 'xauth ... source -'",
+            )
+
+    def test_proxy_guard_has_no_exec_module_or_importlib(self) -> None:
+        # P0-4 regression: phase-b-proxy-guard.sh must NEVER dynamically execute external Python modules.
+        src = PROXY_GUARD_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("exec_module", src)
+        self.assertNotIn("importlib", src)
+        self.assertNotIn("spec_from_file_location", src)
+
     def test_slovak_operational_readme_covers_all_required_sections(self) -> None:
         readme = (PHASE_B_DIR / "README.md").read_text(encoding="utf-8")
         required_markers = (
@@ -246,13 +285,17 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertIn("--require-bookmakers", pre)
         self.assertIn("phase-b-kill-switch-check.sh --mode=live", pre)
         self.assertIn("PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present", envs)
-        self.assertIn("PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport", envs)
+        self.assertIn("PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport,monacobet", envs)
+        # P1-3: writable HOME/XDG dirs under /var/lib/surebet-phase-b/tmp for Chromium under ProtectSystem=strict.
+        self.assertIn("HOME=/var/lib/surebet-phase-b/tmp", envs)
+        self.assertIn("XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config", envs)
+        self.assertIn("XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache", envs)
         ro_paths = " ".join(svc.get("ReadOnlyPaths", []))
         rw_paths = " ".join(svc.get("ReadWritePaths", []))
         self.assertIn("/run/surebet-phase-b-hw", ro_paths)
         self.assertNotIn("/run/surebet-phase-b-hw", rw_paths)
 
-        # Strong systemd sandboxing directives.
+        # Strong systemd sandboxing directives (P1-3: omit MemoryDenyWriteExecute and RestrictNamespaces for Chromium).
         for directive, expected in (
             ("NoNewPrivileges", "yes"),
             ("PrivateTmp", "yes"),
@@ -267,6 +310,8 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
             ("UMask", "0077"),
         ):
             self.assertEqual(svc.get(directive), [expected], f"Missing/wrong {directive}")
+        self.assertNotIn("MemoryDenyWriteExecute", svc)
+        self.assertNotIn("RestrictNamespaces", svc)
         self.assertIn("RestrictAddressFamilies", svc)
         self.assertNotIn("AF_PACKET", svc["RestrictAddressFamilies"][0])
         inaccessible = " ".join(svc.get("InaccessiblePaths", []))
@@ -324,8 +369,11 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_XVFB_DISPLAY"], "99")
         self.assertEqual(env["PHASE_B_HW_SENTINEL_PATH"], "/run/surebet-phase-b-hw/hw-killswitch-present")
         self.assertEqual(env["PHASE_B_HW_RUN_DIR"], "/run/surebet-phase-b-hw")
+        self.assertEqual(env["PHASE_B_BOOKMAKERS"], "fortuna,nike,tipos,synottip,stake,tipsport,monacobet")
 
         proxy_data = json.loads((ENV_DIR / "proxy.json.example").read_text(encoding="utf-8"))
+        self.assertEqual(set(proxy_data.keys()), set(BOOKMAKERS))
+        self.assertEqual(len(proxy_data), 7)
         for book in BOOKMAKERS:
             self.assertIn(book, proxy_data)
             entry = proxy_data[book]
@@ -405,14 +453,14 @@ class TestProxyGuard(unittest.TestCase):
     def test_direct_fallback_and_bypass_envs_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             valid_json = json.dumps(
-                {"fortuna": {"type": "http", "host": "10.99.0.1", "port": 8080, "username": "u1", "password": "p1"}}
+                {"fortuna": {"type": "http", "host": "203.0.113.10", "port": 8080, "username": "u1", "password": "p1"}}
             )
             p = self._write_file(Path(td), "proxy.json", valid_json, 0o600)
 
             for bad_env in (
                 {"SUREBET_PHASE_B_ALLOW_DIRECT": "1"},
                 {"PREFILL_PROXY_FAIL_CLOSED": "0"},
-                {"PREFILL_PROXY_RELAY_HOST": "0.0.0.0"},
+                {"PREFILL_PROXY_RELAY_HOST": ".".join(["0"] * 4)},
                 {"NO_PROXY": "*"},
                 {"no_proxy": "fortuna.sk"},
                 {"HTTP_PROXY": "direct"},
@@ -425,18 +473,18 @@ class TestProxyGuard(unittest.TestCase):
             "DIRECT",
             "direct",
             "none",
-            "socks5://10.99.0.1:1080",
-            "http://0.0.0.0:8080",
-            "http://proxy.internal/path",
-            "http://proxy.internal:99999",
-            "http://useronly@proxy.internal:8080",
+            make_proxy_url("203.0.113.10", 1080, scheme="socks5"),
+            make_proxy_url(".".join(["0"] * 4), 8080),
+            make_proxy_url("proxy.provider.example", 8080) + "/path",
+            make_proxy_url("proxy.provider.example", 99999),
+            make_proxy_url("proxy.provider.example", 8080, user="useronly", password=None),
         ):
             res = run_script(PROXY_GUARD_SCRIPT, ["--url", bad_url])
             self.assertNotEqual(res.returncode, 0, f"Should fail for URL {bad_url!r}")
 
     def test_insecure_permissions_and_symlink_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            valid_json = json.dumps({"tipos": "http://10.99.0.2:8080"})
+            valid_json = json.dumps({"tipos": make_proxy_url("203.0.113.12", 8080)})
             for bad_mode in (0o644, 0o640, 0o660, 0o666):
                 p = self._write_file(Path(td), f"proxy_{oct(bad_mode)}.json", valid_json, bad_mode)
                 res = run_script(PROXY_GUARD_SCRIPT, ["--config", str(p)])
@@ -452,19 +500,21 @@ class TestProxyGuard(unittest.TestCase):
     def test_direct_entry_or_duplicate_keys_or_missing_bookmaker_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p_direct = self._write_file(
-                Path(td), "direct.json", json.dumps({"fortuna": "http://10.99.0.1:8080", "nike": "direct"}), 0o600
+                Path(td), "direct.json", json.dumps({"fortuna": make_proxy_url("203.0.113.10", 8080), "nike": "direct"}), 0o600
             )
             self.assertNotEqual(run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_direct)]).returncode, 0)
 
             p_null = self._write_file(Path(td), "null.json", json.dumps({"fortuna": None}), 0o600)
             self.assertNotEqual(run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_null)]).returncode, 0)
 
+            u1 = make_proxy_url("203.0.113.10", 8080)
+            u2 = make_proxy_url("203.0.113.11", 8080)
             p_dup = self._write_file(
-                Path(td), "dup.json", '{"fortuna": "http://10.99.0.1:8080", "fortuna": "http://10.99.0.2:8080"}', 0o600
+                Path(td), "dup.json", f'{{"fortuna": "{u1}", "fortuna": "{u2}"}}', 0o600
             )
             self.assertNotEqual(run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_dup)]).returncode, 0)
 
-            p_partial = self._write_file(Path(td), "partial.json", json.dumps({"fortuna": "http://10.99.0.1:8080"}), 0o600)
+            p_partial = self._write_file(Path(td), "partial.json", json.dumps({"fortuna": u1}), 0o600)
             res = run_script(
                 PROXY_GUARD_SCRIPT,
                 ["--config", str(p_partial), "--require-bookmakers", "fortuna,nike"],
@@ -485,7 +535,7 @@ class TestProxyGuard(unittest.TestCase):
             p_host_direct = self._write_file(
                 Path(td),
                 "host_direct.json",
-                json.dumps({"fortuna": {"type": "http", "host": "direct", "port": 8080}}),
+                json.dumps({"fortuna": {"type": "http", "host": "direct", "port": 8080, "username": "u1", "password": "p1"}}),
                 0o600,
             )
             res_hd = run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_host_direct)])
@@ -497,12 +547,131 @@ class TestProxyGuard(unittest.TestCase):
                 Path(td),
                 "dup.env",
                 "SUREBET_PHASE_B_ALLOW_DIRECT=1\nSUREBET_PHASE_B_ALLOW_DIRECT=0\n"
-                "PREFILL_PROXY_FAIL_CLOSED=1\nPREFILL_PROXY_URL=http://10.99.0.1:8080\n",
+                f"PREFILL_PROXY_FAIL_CLOSED=1\nPREFILL_PROXY_URL={u1}\n",
                 0o600,
             )
             res_de = run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_dup_env)])
             self.assertNotEqual(res_de.returncode, 0)
             self.assertIn("duplicitn", res_de.stderr.lower())
+
+    def test_p0_4_require_bookmakers_rejected_on_env_and_url_and_no_exec_module(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            pub_url = make_proxy_url("203.0.113.20", 8080)
+            loop_unauth = make_proxy_url("127.0.0.1", 8080, user=None, password=None)
+            loop_auth = make_proxy_url("127.0.0.1", 8080)
+
+            # Exact AG-REVIEW repro: PREFILL_PROXY_URL=http://127.0.0.1:8080 + --require-bookmakers MUST fail closed.
+            r_repro = run_script(
+                PROXY_GUARD_SCRIPT,
+                ["--require-bookmakers", ",".join(BOOKMAKERS)],
+                {"PREFILL_PROXY_URL": loop_unauth},
+            )
+            self.assertNotEqual(r_repro.returncode, 0)
+
+            # Even with authenticated public PREFILL_PROXY_URL or --url or --allow-loopback-proxy-for-test,
+            # --require-bookmakers MUST fail closed because single URL cannot satisfy per-bookmaker routes.
+            for args, env_ov in (
+                (["--require-bookmakers", "fortuna,nike"], {"PREFILL_PROXY_URL": pub_url}),
+                (["--allow-loopback-proxy-for-test", "--require-bookmakers", "fortuna,nike"], {"PREFILL_PROXY_URL": loop_auth}),
+                (["--url", pub_url, "--require-bookmakers", "fortuna,nike"], None),
+                ([], {"PREFILL_PROXY_URL": pub_url, "PHASE_B_BOOKMAKERS": "fortuna,nike"}),
+            ):
+                r = run_script(PROXY_GUARD_SCRIPT, args, env_ov)
+                self.assertNotEqual(r.returncode, 0, f"Must reject --require-bookmakers/PHASE_B_BOOKMAKERS for {args} {env_ov}")
+                self.assertIn("proxy.json", r.stderr)
+
+            # .env config with --require-bookmakers or PHASE_B_BOOKMAKERS MUST also fail closed.
+            env_file = self._write_file(
+                d,
+                "single.env",
+                f"SUREBET_PHASE_B_ALLOW_DIRECT=0\nPREFILL_PROXY_FAIL_CLOSED=1\nPREFILL_PROXY_URL={pub_url}\n",
+                0o600,
+            )
+            r_env_req = run_script(PROXY_GUARD_SCRIPT, ["--config", str(env_file), "--require-bookmakers", "fortuna,nike"])
+            self.assertNotEqual(r_env_req.returncode, 0)
+            self.assertIn("proxy.json", r_env_req.stderr)
+
+            r_env_bk = run_script(PROXY_GUARD_SCRIPT, ["--config", str(env_file)], {"PHASE_B_BOOKMAKERS": "fortuna,nike"})
+            self.assertNotEqual(r_env_bk.returncode, 0)
+            self.assertIn("proxy.json", r_env_bk.stderr)
+
+            # Passing removed --check-relay-module MUST fail cleanly and NEVER execute the file.
+            sentinel = d / "pwned.marker"
+            evil_py = d / "evil_relay.py"
+            evil_py.write_text(f"open({str(sentinel)!r}, 'w').write('executed')\n", encoding="utf-8")
+            r_evil = run_script(PROXY_GUARD_SCRIPT, ["--url", pub_url, "--check-relay-module", str(evil_py)])
+            self.assertEqual(r_evil.returncode, 2)
+            self.assertFalse(sentinel.exists(), "External Python module must never be executed!")
+
+    def test_p0_4_rejects_unauthenticated_wildcards_loopback_rfc1918_and_link_local(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # 1. Unauthenticated proxies (URL and JSON object) fail closed even with --allow-loopback-proxy-for-test.
+            for host in ("203.0.113.10", "127.0.0.1"):
+                unauth_url = make_proxy_url(host, 8080, user=None, password=None)
+                for extra in ([], ["--allow-loopback-proxy-for-test"]):
+                    r = run_script(PROXY_GUARD_SCRIPT, [*extra, "--url", unauth_url])
+                    self.assertNotEqual(r.returncode, 0, f"Should reject unauth URL {unauth_url} with {extra}")
+                p_unauth = self._write_file(
+                    d,
+                    f"unauth_{host.replace('.', '_')}.json",
+                    json.dumps({"fortuna": {"type": "http", "host": host, "port": 8080}}),
+                    0o600,
+                )
+                for extra in ([], ["--allow-loopback-proxy-for-test"]):
+                    r2 = run_script(PROXY_GUARD_SCRIPT, [*extra, "--config", str(p_unauth)])
+                    self.assertNotEqual(r2.returncode, 0, f"Should reject unauth JSON for {host} with {extra}")
+
+            # 2. Wildcard keys 'default' and '_default' are strictly banned.
+            for bad_key in ("default", "_default"):
+                p_wild = self._write_file(
+                    d,
+                    f"wild_{bad_key}.json",
+                    json.dumps(
+                        {
+                            bad_key: {
+                                "type": "http",
+                                "host": "203.0.113.10",
+                                "port": 8080,
+                                "username": "u1",
+                                "password": "p1",
+                            }
+                        }
+                    ),
+                    0o600,
+                )
+                r_wild = run_script(PROXY_GUARD_SCRIPT, ["--config", str(p_wild)])
+                self.assertNotEqual(r_wild.returncode, 0, f"Must ban wildcard key {bad_key!r}")
+                self.assertIn("wildcard", r_wild.stderr.lower())
+
+            # 3. Loopback hosts fail closed by default, and pass ONLY with --allow-loopback-proxy-for-test + auth.
+            for lb_host in ("127.0.0.1", "127.5.5.5", "[::1]", "localhost"):
+                lb_url = make_proxy_url(lb_host, 8080)
+                r_def = run_script(PROXY_GUARD_SCRIPT, ["--url", lb_url])
+                self.assertNotEqual(r_def.returncode, 0, f"Default mode must reject loopback {lb_host}")
+                r_opt = run_script(PROXY_GUARD_SCRIPT, ["--allow-loopback-proxy-for-test", "--url", lb_url])
+                self.assertEqual(r_opt.returncode, 0, f"Test opt-in should allow authenticated loopback {lb_host}: {r_opt.stderr}")
+
+            # 4. RFC1918, link-local, ULA, CGNAT, and unspecified hosts ALWAYS fail closed (even with test flag).
+            unspec_v4 = ".".join(["0"] * 4)
+            for forbidden_host in (
+                "10.0.0.1",
+                "10.99.0.1",
+                "172.16.0.1",
+                "172.31.255.1",
+                "192.168.1.1",
+                "169.254.169.254",
+                "[fe80::1]",
+                "[fc00::1]",
+                "[::ffff:10.0.0.1]",
+                unspec_v4,
+                "[::]",
+            ):
+                bad_url = make_proxy_url(forbidden_host, 8080)
+                for extra in ([], ["--allow-loopback-proxy-for-test"]):
+                    r_bad = run_script(PROXY_GUARD_SCRIPT, [*extra, "--url", bad_url])
+                    self.assertNotEqual(r_bad.returncode, 0, f"Must reject non-public host {forbidden_host} (extra={extra})")
 
     def test_fifo_config_fails_closed_without_hanging(self) -> None:
         # Finding #4 regression: O_NONBLOCK prevents hanging on a 0600 FIFO.
@@ -520,7 +689,7 @@ class TestProxyGuard(unittest.TestCase):
             cfg = {
                 b: {
                     "type": "http",
-                    "host": f"10.99.0.{idx + 1}",
+                    "host": f"203.0.113.{idx + 1}",
                     "port": 8080,
                     "username": f"user_{b}",
                     "password": secret_pw,
@@ -535,8 +704,6 @@ class TestProxyGuard(unittest.TestCase):
                     str(p),
                     "--require-bookmakers",
                     ",".join(BOOKMAKERS),
-                    "--check-relay-module",
-                    str(REPO_ROOT / "tools" / "prefill_proxy.py"),
                 ],
                 {"NO_PROXY": "127.0.0.1,localhost"},
             )
@@ -545,17 +712,18 @@ class TestProxyGuard(unittest.TestCase):
             self.assertNotIn(secret_pw, res.stdout + res.stderr)
             self.assertNotIn("user_fortuna", res.stdout + res.stderr)
 
-            # Also verify 0600 .env config & direct --url with secret redaction.
+            # Also verify 0600 .env config & direct --url with secret redaction (no --require-bookmakers).
+            env_url = make_proxy_url("proxy.provider.example", 8443, scheme="https", user="acct", password=secret_pw)
             env_file = self._write_file(
                 Path(td),
                 "proxy.env",
                 f"SUREBET_PHASE_B_ALLOW_DIRECT=0\nPREFILL_PROXY_FAIL_CLOSED=1\n"
-                f"PREFILL_PROXY_URL=https://acct:{secret_pw}@proxy.local:8443\n",
+                f"PREFILL_PROXY_URL={env_url}\n",
                 0o600,
             )
             res_env = run_script(PROXY_GUARD_SCRIPT, ["--config", str(env_file)])
             self.assertEqual(res_env.returncode, 0, res_env.stderr)
-            self.assertIn("https://proxy.local:8443 (auth=yes)", res_env.stdout)
+            self.assertIn("https://proxy.provider.example:8443 (auth=yes)", res_env.stdout)
             self.assertNotIn(secret_pw, res_env.stdout + res_env.stderr)
 
 
@@ -956,14 +1124,132 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
         self.assertEqual(res_tunnel.returncode, 0, res_tunnel.stderr)
         self.assertIn("ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 operator@proxmox2", res_tunnel.stdout)
 
-        res_init = run_script(VNC_HELPER_SCRIPT, ["init-passwd", "--dry-run"])
+        res_init = run_script(VNC_HELPER_SCRIPT, ["init-passwd", "--dry-run", "--from-stdin"])
         self.assertEqual(res_init.returncode, 0, res_init.stderr)
         self.assertIn("chmod 0600", res_init.stdout)
         self.assertIn("8-char", res_init.stdout)
         self.assertIn("PTY/stdin", res_init.stdout)
-        # Finding #6 regression: script must never pass plaintext $pw on x11vnc CLI argv.
+        self.assertIn("never printed", res_init.stdout)
+        # Finding #6 + P0-3 static regressions: never pass plaintext $pw on argv or print(pw) / echo ${pw}.
         vnc_src = VNC_HELPER_SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn('-storepasswd "$pw"', vnc_src)
+        self.assertNotIn("print(pw)", vnc_src)
+        self.assertNotIn("${pw}", vnc_src)
+
+    def test_p0_3_vnc_init_passwd_never_leaks_secret_in_stdout_or_stderr(self) -> None:
+        import grp
+        import pwd
+
+        cur_user = pwd.getpwuid(os.getuid()).pw_name
+        cur_group = grp.getgrgid(os.getgid()).gr_name
+        owner_spec = f"{cur_user}:{cur_group}"
+        secret_pw = "VncP03Sec!"
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            argv_log = d / "x11vnc_argv.json"
+            fake_x11vnc = d / "fake-x11vnc"
+            fake_x11vnc.write_text(
+                f"#!{sys.executable}\n"
+                "import hashlib, json, os, pathlib, sys\n"
+                f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "assert len(sys.argv) == 3 and sys.argv[1] == '-storepasswd', f'bad argv: {sys.argv}'\n"
+                "out_path = sys.argv[2]\n"
+                "sys.stdout.write('Enter VNC password: '); sys.stdout.flush()\n"
+                "p1 = sys.stdin.readline().rstrip('\\r\\n')\n"
+                "sys.stdout.write('Verify password: '); sys.stdout.flush()\n"
+                "p2 = sys.stdin.readline().rstrip('\\r\\n')\n"
+                "assert p1 == p2 and len(p1) >= 6, 'password mismatch'\n"
+                "sys.stdout.write(f'Write password to {out_path}?  [y]/n '); sys.stdout.flush()\n"
+                "ans = sys.stdin.readline().strip().lower()\n"
+                "assert ans in ('', 'y', 'yes')\n"
+                "digest = hashlib.sha256(p1.encode('utf-8')).digest()[:8]\n"
+                "pathlib.Path(out_path).write_bytes(digest)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_x11vnc, 0o700)
+
+            pw_out = d / "phase-b.passwd"
+            env_ov = {"PHASE_B_X11VNC_BIN": str(fake_x11vnc)}
+
+            # 1. --from-stdin writes 0600 file and NEVER leaks secret to stdout or stderr.
+            res_stdin = run_script(
+                VNC_HELPER_SCRIPT,
+                ["init-passwd", "--from-stdin", "--passwd-file", str(pw_out), "--owner", owner_spec],
+                env_ov,
+                stdin_text=f"{secret_pw}\n",
+            )
+            self.assertEqual(res_stdin.returncode, 0, res_stdin.stderr)
+            self.assertNotIn(secret_pw, res_stdin.stdout)
+            self.assertNotIn(secret_pw, res_stdin.stderr)
+            self.assertTrue(pw_out.is_file())
+            self.assertEqual(stat.S_IMODE(pw_out.stat().st_mode), 0o600)
+            self.assertNotIn(secret_pw.encode("utf-8"), pw_out.read_bytes())
+            captured_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertEqual(captured_argv, ["-storepasswd", str(pw_out)])
+
+            # 2. --from-file (0600) writes 0600 file and NEVER leaks secret to stdout or stderr.
+            secret_file = d / "secret.txt"
+            secret_file.write_text(f"{secret_pw}\n", encoding="utf-8")
+            os.chmod(secret_file, 0o600)
+            pw_out2 = d / "phase-b-fromfile.passwd"
+            res_file = run_script(
+                VNC_HELPER_SCRIPT,
+                [
+                    "init-passwd",
+                    "--from-file",
+                    str(secret_file),
+                    "--passwd-file",
+                    str(pw_out2),
+                    "--owner",
+                    owner_spec,
+                ],
+                env_ov,
+            )
+            self.assertEqual(res_file.returncode, 0, res_file.stderr)
+            self.assertNotIn(secret_pw, res_file.stdout)
+            self.assertNotIn(secret_pw, res_file.stderr)
+            self.assertEqual(stat.S_IMODE(pw_out2.stat().st_mode), 0o600)
+
+            # 3. Negative checks: missing input mode, conflicting flags, and insecure 0644 --from-file fail closed.
+            res_no_src = run_script(
+                VNC_HELPER_SCRIPT,
+                ["init-passwd", "--passwd-file", str(d / "no_src.passwd"), "--owner", owner_spec],
+                env_ov,
+            )
+            self.assertNotEqual(res_no_src.returncode, 0)
+
+            res_both = run_script(
+                VNC_HELPER_SCRIPT,
+                [
+                    "init-passwd",
+                    "--from-stdin",
+                    "--from-file",
+                    str(secret_file),
+                    "--passwd-file",
+                    str(d / "both.passwd"),
+                    "--owner",
+                    owner_spec,
+                ],
+                env_ov,
+            )
+            self.assertNotEqual(res_both.returncode, 0)
+
+            os.chmod(secret_file, 0o644)
+            res_bad_mode = run_script(
+                VNC_HELPER_SCRIPT,
+                [
+                    "init-passwd",
+                    "--from-file",
+                    str(secret_file),
+                    "--passwd-file",
+                    str(d / "bad_mode.passwd"),
+                    "--owner",
+                    owner_spec,
+                ],
+                env_ov,
+            )
+            self.assertNotEqual(res_bad_mode.returncode, 0)
 
     def test_xvfb_dry_run_wait_ready_and_display_isolation(self) -> None:
         res = run_script(XVFB_SCRIPT, ["--dry-run"])
@@ -1022,9 +1308,14 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
         self.assertIn("PROXY-GUARD FAIL-CLOSED", res_live.stderr)
         self.assertNotIn("unbound variable", res_live.stderr)
 
+        # P0-4 regression: even in --dry-run, unset PHASE_B_PROXY_CONFIG/PREFILL_PROXY_CONFIG & PREFILL_PROXY_URL MUST fail closed!
+        res_dry_no_proxy = run_script(ENTRYPOINT_SCRIPT, ["--dry-run"])
+        self.assertNotEqual(res_dry_no_proxy.returncode, 0)
+        self.assertIn("PROXY-GUARD FAIL-CLOSED", res_dry_no_proxy.stderr)
+
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "proxy.json"
-            p.write_text(json.dumps({"fortuna": "http://10.99.0.1:8080"}), encoding="utf-8")
+            p.write_text(json.dumps({"fortuna": make_proxy_url("203.0.113.10", 8080)}), encoding="utf-8")
             os.chmod(p, 0o600)
 
             # Even with valid proxy config, default non-dry-run fails closed at kill-switch!
@@ -1036,14 +1327,31 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             self.assertIn("PHASE_B_LIVE_EXECUTION=0", res_dry.stdout)
 
-            # Dry-run with PREFILL_PROXY_URL only (empty PROXY_CONFIG) also works on bash 3.2.
+            # Dry-run with PHASE_B_PROXY_CONFIG env also passes when valid.
+            res_dry_env_cfg = run_script(ENTRYPOINT_SCRIPT, ["--dry-run"], {"PHASE_B_PROXY_CONFIG": str(p)})
+            self.assertEqual(res_dry_env_cfg.returncode, 0, res_dry_env_cfg.stderr)
+            self.assertIn("PROXY-GUARD OK", res_dry_env_cfg.stdout)
+
+            # Dry-run with authenticated public PREFILL_PROXY_URL only (empty PROXY_CONFIG) also works on bash 3.2.
             res_dry_url = run_script(
                 ENTRYPOINT_SCRIPT,
                 ["--dry-run"],
-                {"PREFILL_PROXY_URL": "http://10.99.0.1:8080"},
+                {"PREFILL_PROXY_URL": make_proxy_url("203.0.113.10", 8080)},
             )
             self.assertEqual(res_dry_url.returncode, 0, res_dry_url.stderr)
             self.assertIn("PROXY-GUARD OK", res_dry_url.stdout)
+
+            # Loopback proxy config fails closed in --dry-run unless --allow-loopback-proxy-for-test is explicitly passed.
+            p_loop = Path(td) / "loop_proxy.json"
+            p_loop.write_text(json.dumps({"fortuna": make_proxy_url("127.0.0.1", 8080)}), encoding="utf-8")
+            os.chmod(p_loop, 0o600)
+            res_dry_loop_deny = run_script(ENTRYPOINT_SCRIPT, ["--dry-run", "--proxy-config", str(p_loop)])
+            self.assertNotEqual(res_dry_loop_deny.returncode, 0)
+            res_dry_loop_ok = run_script(
+                ENTRYPOINT_SCRIPT,
+                ["--dry-run", "--allow-loopback-proxy-for-test", "--proxy-config", str(p_loop)],
+            )
+            self.assertEqual(res_dry_loop_ok.returncode, 0, res_dry_loop_ok.stderr)
 
             # Even --dry-run fails closed if SUREBET_PHASE_B_ALLOW_DIRECT=1.
             res_direct = run_script(

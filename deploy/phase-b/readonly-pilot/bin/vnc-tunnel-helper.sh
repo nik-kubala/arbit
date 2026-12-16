@@ -324,7 +324,7 @@ case "$SUBCMD" in
       exit 12
     fi
     umask 077
-    "$PY" - "$X11VNC_BIN" "$PASSWD_FILE" "$FROM_STDIN" "$FROM_FILE" <<'PYEOF'
+    py_init_passwd="$(cat <<'PYEOF'
 import fcntl
 import os
 import pty
@@ -338,9 +338,17 @@ import time
 x11vnc_bin, passwd_file, from_stdin_raw, from_file = sys.argv[1:5]
 from_stdin = from_stdin_raw == "1"
 
+if os.path.islink(passwd_file):
+    print("VNC-RO FAIL-CLOSED: target password file must not be a symlink", file=sys.stderr)
+    raise SystemExit(11)
+
 if from_file:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(from_file, flags)
+    try:
+        fd = os.open(from_file, flags)
+    except OSError as exc:
+        print(f"VNC-RO FAIL-CLOSED: --from-file cannot be opened or is a symlink ({exc.strerror})", file=sys.stderr)
+        raise SystemExit(11)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -371,6 +379,12 @@ try:
         os.setsid()
         if hasattr(termios, "TIOCSCTTY"):
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        try:
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+        except OSError:
+            pass
 
     proc = subprocess.Popen(
         [x11vnc_bin, "-storepasswd", passwd_file],
@@ -397,12 +411,14 @@ try:
             if sent < len(responses) and (b":" in chunk or b"?" in chunk or b"Write" in chunk):
                 os.write(master_fd, responses[sent].encode("utf-8"))
                 sent += 1
-    if proc.poll() is None:
+    remaining = max(0.1, deadline - time.monotonic())
+    try:
+        rc = proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
         print("VNC-RO FAIL-CLOSED: x11vnc -storepasswd timed out", file=sys.stderr)
         raise SystemExit(1)
-    rc = proc.wait(timeout=5)
     if rc != 0:
         print(f"VNC-RO FAIL-CLOSED: x11vnc -storepasswd exited {rc}", file=sys.stderr)
         raise SystemExit(1)
@@ -411,6 +427,8 @@ finally:
         os.close(slave_fd)
     os.close(master_fd)
 PYEOF
+)"
+    "$PY" -c "$py_init_passwd" "$X11VNC_BIN" "$PASSWD_FILE" "$FROM_STDIN" "$FROM_FILE"
     chown "${OWNER_USER}:${OWNER_GROUP}" "$PASSWD_FILE"
     chmod 0600 "$PASSWD_FILE"
     echo "VNC-RO INIT-PASSWD OK: stored hashed VNC password in ${PASSWD_FILE} (mode 0600, owner ${OWNER_USER}:${OWNER_GROUP}; password not printed)."

@@ -27,7 +27,7 @@ Recorded live host baseline before pilot rollout:
 - **CPU headroom caution:** `proxmox2` runs a **6C/6T Intel i5-8500** currently operating around **load `5.24–5.75`** and **`cpu some PSI 8.13–13.71`** (Guard STOP triggers at `cpu some avg10 >= 30%` sustained / `40%` immediate).
 
 **Mandatory Lean-CPU Operational Rules:**
-1. **Strictly 1 bookmaker / 1 tab oneshot at a time** — NEVER launch concurrent `surebet-phase-b-ro-probe@*.service` runs.
+1. **Strictly 1 bookmaker / 1 tab oneshot at a time** — NEVER launch concurrent `surebet-phase-b-ro-probe@*.service` runs. `phaseb-ro-probe` also enforces a non-blocking single-flight `fcntl.flock` mutex (`/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock`, overridable via `PHASE_B_RO_LOCK_FILE` / `--lock-file` in offline tests) so any overlapping `@%i` invocation fails closed cleanly instead of racing on CDP port `9299` or doubling CPU usage.
 2. **Sequence pilot smoke runs after `AG-TURBO` CPU relief** whenever possible so the 6C/6T host has comfortable scheduling margin.
 3. **Fail-closed CPU PSI gate (`< 25.0`):** `phaseb-ro-probe` and `setup-readonly-pilot.sh --check-only` read `/proc/pressure/cpu` and **refuse to launch if `cpu some avg10 >= 25.0`** (configurable via `PHASE_B_RO_CPU_PSI_MAX_AVG10`, hard-capped at `25.0` — safely below the `30%` Guard STOP threshold).
 4. **Lean Chromium flags:** `surebet/execution/readers/cdp.py` launches `/usr/bin/chromium` single-tab with lean CPU flags (`--disable-gpu`, `--disable-extensions`, `--disable-background-networking`, `--disable-sync`, `--metrics-recording-only`, `--no-first-run`, `--renderer-process-limit=1`) while keeping Chromium's native sandbox intact.
@@ -95,7 +95,7 @@ systemctl is-active surebet-phase-b-ro-xvfb.service surebet-phase-b-ro-vnc.servi
 ### Step 3 — Configure Isolated Proxy JSON (`AG-MAIN`, NEVER commit secrets)
 
 Edit `/etc/surebet-phase-b/proxy.json` (`0600 surebet-exec:surebet-exec`) with real per-bookmaker proxy entries for all 7 bookmakers (`FortunaSK`, `NikeSK`, `Tipos`, `Synottip`, `TipsportSK`, `Stake`, `MonacoBetSK`).
-- Every entry MUST have `"mode": "proxy"` and `"type": "http"` or `"https"` (NEVER `"direct"` or `null`).
+- Every entry MUST have `"mode": "proxy"`, `"type": "http"` or `"https"`, non-empty `username` and `password`, and a public non-loopback / non-RFC1918 / non-link-local / non-unspecified upstream proxy host (NEVER `"direct"`, `null`, unauthenticated, wildcard `default`/`_default`, loopback, or private RFC1918 endpoints in production).
 - NEVER read, symlink, or modify `/var/lib/surebet-server/inspector/history/proxies.json`.
 - Enforce strict permissions before proceeding:
 

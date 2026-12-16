@@ -8,11 +8,12 @@ set -euo pipefail
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY_RUN=0
-PROXY_CONFIG="${PREFILL_PROXY_CONFIG:-}"
+PROXY_CONFIG="${PREFILL_PROXY_CONFIG:-${PHASE_B_PROXY_CONFIG:-}}"
+ALLOW_LOOPBACK_PROXY_FOR_TEST=0
 
 usage() {
   cat >&2 <<'EOF'
-Použitie: phase-b-exec-entrypoint.sh [--dry-run] [--proxy-config PATH]
+Použitie: phase-b-exec-entrypoint.sh [--dry-run] [--proxy-config PATH] [--allow-loopback-proxy-for-test]
 EOF
 }
 
@@ -23,10 +24,27 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --proxy-config." >&2; exit 2; }
       PROXY_CONFIG="$2"; shift 2 ;;
     --proxy-config=*) PROXY_CONFIG="${1#*=}"; shift ;;
+    --allow-loopback-proxy-for-test) ALLOW_LOOPBACK_PROXY_FOR_TEST=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Neznámy argument: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+run_proxy_guard() {
+  if [ -n "$PROXY_CONFIG" ]; then
+    if [ "$ALLOW_LOOPBACK_PROXY_FOR_TEST" = "1" ]; then
+      "$BIN_DIR/phase-b-proxy-guard.sh" --allow-loopback-proxy-for-test --config "$PROXY_CONFIG"
+    else
+      "$BIN_DIR/phase-b-proxy-guard.sh" --config "$PROXY_CONFIG"
+    fi
+  else
+    if [ "$ALLOW_LOOPBACK_PROXY_FOR_TEST" = "1" ]; then
+      "$BIN_DIR/phase-b-proxy-guard.sh" --allow-loopback-proxy-for-test
+    else
+      "$BIN_DIR/phase-b-proxy-guard.sh"
+    fi
+  fi
+}
 
 if [ "$DRY_RUN" = "1" ]; then
   if [ "${SUREBET_PHASE_B_ALLOW_DIRECT:-0}" != "0" ]; then
@@ -38,21 +56,14 @@ if [ "$DRY_RUN" = "1" ]; then
     exit 10
   fi
   "$BIN_DIR/phase-b-kill-switch-check.sh" --mode=dry-run
-  if [ -n "$PROXY_CONFIG" ]; then
-    "$BIN_DIR/phase-b-proxy-guard.sh" --config "$PROXY_CONFIG"
-  elif [ -n "${PREFILL_PROXY_URL:-}" ]; then
-    "$BIN_DIR/phase-b-proxy-guard.sh"
-  fi
+  # Aj v --dry-run režime je kontrola proxy guard POVINNÁ (fail-closed ak chýba proxy config aj PREFILL_PROXY_URL).
+  run_proxy_guard
   echo "PHASE-B ENTRYPOINT DRY-RUN OK: PHASE_B_LIVE_EXECUTION=0, live podávanie stávok je zablokované."
   exit 0
 fi
 
 # Non-dry-run: povinná kontrola proxy aj viacnásobného kill-switchu.
-if [ -n "$PROXY_CONFIG" ]; then
-  "$BIN_DIR/phase-b-proxy-guard.sh" --config "$PROXY_CONFIG"
-else
-  "$BIN_DIR/phase-b-proxy-guard.sh"
-fi
+run_proxy_guard
 "$BIN_DIR/phase-b-kill-switch-check.sh" --mode=live
 
 echo "PHASE-B ENTRYPOINT FAIL-CLOSED: live podávanie stávok nie je v tomto offline blueprinte povolené (vyžaduje budúci sign-off vlastníka)." >&2

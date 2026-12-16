@@ -24,6 +24,7 @@ Environment=PHASE_B_RO_MEM_MIN_GIB=11
 Environment=PHASE_B_RO_CPU_PSI_MAX_AVG10=25.0
 Environment=PHASE_B_RO_PROXY_CONFIG=/etc/surebet-phase-b/proxy.json
 Environment=PHASE_B_RO_OUTPUT_DIR=/var/lib/surebet-phase-b/reports
+Environment=PHASE_B_RO_LOCK_FILE=/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock
 Environment=PHASE_B_CHROME_BIN=/usr/bin/chromium
 Environment=PHASE_B_PYTHON=/usr/bin/python3
 Environment=PYTHONPATH=/opt/surebet-phase-b/current

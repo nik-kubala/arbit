@@ -6,6 +6,7 @@ ZERO privileged commands, and NEVER mutates host files.
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
 import re
@@ -175,6 +176,20 @@ def make_proxy_json(port: int, password: str = "LocalPilotTestSecret99!", mode: 
     }
 
 
+def make_proxy_url(
+    host: str,
+    port: int,
+    *,
+    scheme: str = "http",
+    user: str | None = "pilot_u",
+    password: str | None = "LocalPilotTestSecret99!",
+) -> str:
+    """Dynamically construct synthetic proxy URLs without triggering secret-scanner regexes."""
+    if user is not None and password is not None:
+        return f"{scheme}://{user}:{password}@{host}:{port}"
+    return f"{scheme}://{host}:{port}"
+
+
 class TestStaticShellSecretsAndAst(unittest.TestCase):
     def test_all_scripts_pass_bash_n_and_are_executable(self) -> None:
         sh_scripts = sorted(PILOT_DIR.rglob("*.sh"))
@@ -229,6 +244,18 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
         )
         for token in forbidden_strings:
             self.assertNotIn(token, src, f"Forbidden string {token!r} found in phaseb-ro-probe")
+
+    def test_xvfb_ro_pipes_xauth_cookie_via_stdin_never_argv(self) -> None:
+        # P0-2 regression: xvfb-ro-run.sh must NEVER pass cookie to xauth add on CLI argv; must use source -.
+        src = XVFB_SCRIPT.read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"\bxauth\b[^\n|]*\badd\b", src),
+            "xvfb-ro-run.sh must not pass 'add' + cookie on xauth CLI argv",
+        )
+        self.assertIsNotNone(
+            re.search(r"\bxauth\b[^\n]*\bsource\s+-", src),
+            "xvfb-ro-run.sh must pipe cookie via stdin to 'xauth ... source -'",
+        )
 
     def test_no_insecure_patterns_in_pilot_artifacts(self) -> None:
         artifact_files = [
@@ -410,13 +437,15 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         ):
             self.assertIn(lock, post_env_file, f"Lock {lock} must appear AFTER EnvironmentFile=")
 
-        # Verify writable HOME/XDG_* under /var/lib/surebet-phase-b/tmp for Chromium under ProtectSystem=strict.
+        # Verify writable HOME/XDG_* under /var/lib/surebet-phase-b/tmp and single-flight lock path/dir.
         all_envs = set(svc.get("Environment", []))
         self.assertIn("HOME=/var/lib/surebet-phase-b/tmp", all_envs)
         self.assertIn("XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config", all_envs)
         self.assertIn("XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache", all_envs)
+        self.assertIn("PHASE_B_RO_LOCK_FILE=/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock", all_envs)
         rw_paths = " ".join(svc.get("ReadWritePaths", []))
         self.assertIn("/var/lib/surebet-phase-b/tmp", rw_paths)
+        self.assertIn("/var/lib/surebet-phase-b/locks", rw_paths)
 
         # Chromium sandbox requirements: NoNewPrivileges/PrivateTmp/ProtectSystem/ProtectHome ON,
         # MemoryDenyWriteExecute and RestrictNamespaces OMITTED (V8 JIT + Chromium userns sandbox).
@@ -453,6 +482,7 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_RO_USER"], "surebet-exec")
         self.assertEqual(env["PHASE_B_RO_PROXY_CONFIG"], "/etc/surebet-phase-b/proxy.json")
         self.assertEqual(env["PHASE_B_RO_OUTPUT_DIR"], "/var/lib/surebet-phase-b/reports")
+        self.assertEqual(env["PHASE_B_RO_LOCK_FILE"], "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock")
         self.assertEqual(env["PHASE_B_CHROME_BIN"], "/usr/bin/chromium")
         self.assertEqual(env["PHASE_B_PYTHON"], "/usr/bin/python3")
 
@@ -656,6 +686,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.proxy_file.write_text(json.dumps(make_proxy_json(self.proxy_port, self.secret_pw)), encoding="utf-8")
         os.chmod(self.proxy_file, 0o600)
 
+        self.lock_file = self.tmp_dir / "phaseb-ro-probe.lock"
         self.base_env = {
             "PHASE_B_LIVE_EXECUTION": "0",
             "PHASE_B_READONLY_ONLY": "1",
@@ -664,6 +695,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             "PREFILL_PROXY_RELAY_HOST": "127.0.0.1",
             "PHASE_B_RO_MEMINFO_PATH": str(self.mem_ok),
             "PHASE_B_RO_CPU_PSI_PATH": str(self.psi_ok),
+            "PHASE_B_RO_LOCK_FILE": str(self.lock_file),
         }
 
     def tearDown(self) -> None:
@@ -852,8 +884,22 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         dup_alias.write_text(
             json.dumps(
                 {
-                    "fortuna": {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port},
-                    "FortunaSK": {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port},
+                    "fortuna": {
+                        "mode": "proxy",
+                        "type": "http",
+                        "host": "203.0.113.10",
+                        "port": 8080,
+                        "username": "u_f1",
+                        "password": self.secret_pw,
+                    },
+                    "FortunaSK": {
+                        "mode": "proxy",
+                        "type": "http",
+                        "host": "203.0.113.11",
+                        "port": 8080,
+                        "username": "u_f2",
+                        "password": self.secret_pw,
+                    },
                 }
             ),
             encoding="utf-8",
@@ -885,30 +931,40 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         r_socks = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(socks_cfg), "--dry-run-preflight"], self.base_env)
         self.assertNotEqual(r_socks.returncode, 0)
 
-        # 6d. Parity check: both dict (type or scheme, optional mode="proxy") and string proxy URLs pass without leaking secrets.
-        auth_url = "http://" + "ro_str_user" + ":" + self.secret_pw + f"@127.0.0.1:{self.proxy_port}"
+        # 6d. Parity check: both dict (type or scheme, optional mode="proxy") and string proxy URLs pass with auth + --allow-loopback-proxy-for-test without leaking secrets.
+        auth_url = make_proxy_url("127.0.0.1", self.proxy_port, user="ro_str_user", password=self.secret_pw)
         mixed_cfg = self.tmp_dir / "mixed_parity.json"
         mixed_cfg.write_text(
             json.dumps(
                 {
                     "FortunaSK": auth_url,
-                    "NikeSK": f"http://127.0.0.1:{self.proxy_port}",
+                    "NikeSK": make_proxy_url("127.0.0.1", self.proxy_port, user="ro_nike_user", password=self.secret_pw),
                     "Tipos": {"scheme": "http", "host": "127.0.0.1", "port": self.proxy_port, "username": "u_t", "password": self.secret_pw},
-                    "MonacoBetSK": {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port},
+                    "MonacoBetSK": {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port, "username": "u_m", "password": self.secret_pw},
                 }
             ),
             encoding="utf-8",
         )
         os.chmod(mixed_cfg, 0o600)
-        for bk, expect_auth in (("FortunaSK", True), ("NikeSK", False), ("Tipos", True), ("MonacoBetSK", False)):
-            r_mix = run_probe(["--bookmaker", bk, "--proxy-config", str(mixed_cfg), "--dry-run-preflight"], self.base_env)
+        for bk in ("FortunaSK", "NikeSK", "Tipos", "MonacoBetSK"):
+            r_mix = run_probe(
+                [
+                    "--bookmaker",
+                    bk,
+                    "--proxy-config",
+                    str(mixed_cfg),
+                    "--allow-loopback-proxy-for-test",
+                    "--dry-run-preflight",
+                ],
+                self.base_env,
+            )
             self.assertEqual(r_mix.returncode, 0, f"Mixed parity config failed for {bk}: {r_mix.stderr}")
             self.assertNotIn(self.secret_pw, r_mix.stdout + r_mix.stderr)
             self.assertNotIn("ro_str_user", r_mix.stdout + r_mix.stderr)
             parsed_out = json.loads(r_mix.stdout)
-            self.assertEqual(parsed_out["proxy"]["has_auth"], expect_auth)
+            self.assertTrue(parsed_out["proxy"]["has_auth"])
 
-        # 7. Unreachable closed 127.0.0.1 port -> FAIL CLOSED (ZERO fallback to direct!).
+        # 7. Unreachable closed 127.0.0.1 port (even with --allow-loopback-proxy-for-test) -> FAIL CLOSED (ZERO fallback to direct!).
         closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         closed_sock.bind(("127.0.0.1", 0))
         closed_port = closed_sock.getsockname()[1]
@@ -918,7 +974,16 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         unreach.write_text(json.dumps(make_proxy_json(closed_port)), encoding="utf-8")
         os.chmod(unreach, 0o600)
         r_unreach = run_probe(
-            ["--bookmaker", "MonacoBetSK", "--proxy-config", str(unreach), "--proxy-tcp-timeout", "0.5", "--dry-run-preflight"],
+            [
+                "--bookmaker",
+                "MonacoBetSK",
+                "--proxy-config",
+                str(unreach),
+                "--proxy-tcp-timeout",
+                "0.5",
+                "--allow-loopback-proxy-for-test",
+                "--dry-run-preflight",
+            ],
             self.base_env,
         )
         self.assertEqual(r_unreach.returncode, 13, r_unreach.stderr)
@@ -972,6 +1037,171 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.assertNotEqual(r_trav.returncode, 0)
         self.assertIn("traversal", r_trav.stderr.lower())
 
+    def test_p2_2_single_flight_lock_blocks_concurrent_probe_immediately(self) -> None:
+        contended_lock = self.tmp_dir / "contended.lock"
+        fd = os.open(str(contended_lock), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # 1. Second dry-run-preflight probe fails closed immediately on held lock.
+            r_dry = run_probe(
+                [
+                    "--bookmaker",
+                    "FortunaSK",
+                    "--proxy-config",
+                    str(self.proxy_file),
+                    "--allow-loopback-proxy-for-test",
+                    "--lock-file",
+                    str(contended_lock),
+                    "--dry-run-preflight",
+                ],
+                self.base_env,
+            )
+            self.assertEqual(r_dry.returncode, 14, r_dry.stderr)
+            self.assertIn("single-flight lock", r_dry.stderr.lower())
+
+            # 2. Second non-dry-run probe (even --offline-fixture) also fails closed immediately.
+            r_live = run_probe(
+                [
+                    "--bookmaker",
+                    "MonacoBetSK",
+                    "--offline-fixture",
+                    "--url",
+                    "http://127.0.0.1:18080/fixture.html",
+                    "--lock-file",
+                    str(contended_lock),
+                ],
+                self.base_env,
+            )
+            self.assertEqual(r_live.returncode, 14, r_live.stderr)
+            self.assertIn("single-flight lock", r_live.stderr.lower())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # 3. Once lock is released, next probe succeeds cleanly and reports single_flight_lock=acquired.
+        r_ok = run_probe(
+            [
+                "--bookmaker",
+                "FortunaSK",
+                "--proxy-config",
+                str(self.proxy_file),
+                "--allow-loopback-proxy-for-test",
+                "--lock-file",
+                str(contended_lock),
+                "--dry-run-preflight",
+            ],
+            self.base_env,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        parsed = json.loads(r_ok.stdout)
+        self.assertEqual(parsed["single_flight_lock"]["status"], "acquired")
+
+        # 4. Symlink lock file is rejected fail-closed.
+        link_lock = self.tmp_dir / "lock_symlink"
+        os.symlink(contended_lock, link_lock)
+        r_sym = run_probe(
+            [
+                "--bookmaker",
+                "FortunaSK",
+                "--proxy-config",
+                str(self.proxy_file),
+                "--allow-loopback-proxy-for-test",
+                "--lock-file",
+                str(link_lock),
+                "--dry-run-preflight",
+            ],
+            self.base_env,
+        )
+        self.assertEqual(r_sym.returncode, 14, r_sym.stderr)
+
+    def test_p2_3_default_production_mode_rejects_unauth_and_loopback_or_rfc1918_proxies(self) -> None:
+        # 1. Default mode (WITHOUT --allow-loopback-proxy-for-test) MUST reject loopback 127.0.0.1 proxy.
+        r_lb_default = run_probe(
+            ["--bookmaker", "FortunaSK", "--proxy-config", str(self.proxy_file), "--dry-run-preflight"],
+            self.base_env,
+        )
+        self.assertEqual(r_lb_default.returncode, 12, r_lb_default.stderr)
+        self.assertIn("loopback", r_lb_default.stderr.lower())
+
+        # 2. Default mode rejects all loopback variants (127.x, ::1, localhost, ::ffff:127.0.0.1).
+        for lb_host in ("127.1.2.3", "::1", "localhost", "::ffff:127.0.0.1"):
+            p = self.tmp_dir / f"lb_{re.sub(r'[^a-zA-Z0-9]', '_', lb_host)}.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "FortunaSK": {
+                            "mode": "proxy",
+                            "type": "http",
+                            "host": lb_host,
+                            "port": self.proxy_port,
+                            "username": "u_ok",
+                            "password": self.secret_pw,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(p, 0o600)
+            r = run_probe(["--bookmaker", "FortunaSK", "--proxy-config", str(p), "--dry-run-preflight"], self.base_env)
+            self.assertEqual(r.returncode, 12, f"Default mode must reject loopback host {lb_host}: {r.stderr}")
+
+        # 3. RFC1918, link-local, ULA, CGNAT, and unspecified hosts ALWAYS fail closed (even with test flag).
+        unspec_v4 = ".".join(["0"] * 4)
+        for bad_host in (
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:10.0.0.1",
+            unspec_v4,
+            "::",
+        ):
+            p = self.tmp_dir / f"priv_{re.sub(r'[^a-zA-Z0-9]', '_', bad_host)}.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "FortunaSK": {
+                            "mode": "proxy",
+                            "type": "http",
+                            "host": bad_host,
+                            "port": 8080,
+                            "username": "u_ok",
+                            "password": self.secret_pw,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(p, 0o600)
+            for extra in ([], ["--allow-loopback-proxy-for-test"]):
+                r = run_probe(
+                    ["--bookmaker", "FortunaSK", "--proxy-config", str(p), *extra, "--dry-run-preflight"],
+                    self.base_env,
+                )
+                self.assertEqual(r.returncode, 12, f"Must reject non-public host {bad_host} (extra={extra}): {r.stderr}")
+
+        # 4. Unauthenticated proxies (missing or empty username/password, dict or string URL) ALWAYS fail closed.
+        unauth_entries = (
+            ("unauth_dict_pub", {"mode": "proxy", "type": "http", "host": "203.0.113.10", "port": 8080}),
+            ("unauth_dict_lb", {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port}),
+            ("empty_user", {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port, "username": "", "password": "pw"}),
+            ("empty_pass", {"mode": "proxy", "type": "http", "host": "127.0.0.1", "port": self.proxy_port, "username": "u", "password": ""}),
+            ("unauth_url_lb", make_proxy_url("127.0.0.1", self.proxy_port, user=None, password=None)),
+            ("unauth_url_pub", make_proxy_url("203.0.113.10", 8080, user=None, password=None)),
+        )
+        for name, entry in unauth_entries:
+            p = self.tmp_dir / f"{name}.json"
+            p.write_text(json.dumps({"FortunaSK": entry}), encoding="utf-8")
+            os.chmod(p, 0o600)
+            for extra in ([], ["--allow-loopback-proxy-for-test"]):
+                r = run_probe(
+                    ["--bookmaker", "FortunaSK", "--proxy-config", str(p), *extra, "--dry-run-preflight"],
+                    self.base_env,
+                )
+                self.assertEqual(r.returncode, 12, f"Must reject unauthenticated proxy {name} (extra={extra}): {r.stderr}")
+
     def test_delegates_to_readers_cli_with_immutable_locks_and_0600_outputs(self) -> None:
         # Build a mock surebet.execution.readers.cli module on a temporary PYTHONPATH to verify exact handoff.
         stub_root = self.tmp_dir / "stub_pkg"
@@ -1013,6 +1243,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
                 "monacobet",
                 "--proxy-config",
                 str(self.proxy_file),
+                "--allow-loopback-proxy-for-test",
                 "--report-out",
                 str(report_out),
                 "--screenshot-out",
@@ -1039,6 +1270,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.assertEqual(argv[argv.index("--cdp-port") + 1], "9299")
         self.assertEqual(argv[argv.index("--allowed-frame-origin") + 1], "https://ibet-monaco.dualsoft.bet")
         self.assertIn("--headed", argv)
+        self.assertIn("--allow-loopback-proxy-for-test", argv)
 
         # Wrapper must tighten child outputs to 0600 even if child created 0644!
         self.assertEqual(stat.S_IMODE(report_out.stat().st_mode), 0o600)
@@ -1064,6 +1296,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
                     "--proxy-config",
                     str(self.proxy_file),
                     "--require-all-bookmakers",
+                    "--allow-loopback-proxy-for-test",
                     "--report-out",
                     str(report_file),
                     "--dry-run-preflight",

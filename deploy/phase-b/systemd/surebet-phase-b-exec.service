@@ -24,10 +24,14 @@ Environment=PREFILL_PROXY_FAIL_CLOSED=1
 Environment=PHASE_B_REQUIRE_HW_SENTINEL=1
 Environment=PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present
 Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=11
-Environment=PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport
+Environment=PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport,monacobet
 Environment=PYTHONPATH=/opt/surebet-phase-b/current
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+# Zapisovateľné tmp-scoped HOME/XDG adresáre pre Chromium (.pki/.config/.cache) pod ProtectSystem=strict.
+Environment=HOME=/var/lib/surebet-phase-b/tmp
+Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
+Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
 EnvironmentFile=/etc/surebet-phase-b/phase-b.env
 
 # Dvojitá preflight brána pred spustením: prísne fail-closed proxy (všetky povinné SK) + viacnásobný master kill-switch + 11 GiB MemAvailable.
@@ -54,6 +58,8 @@ OOMPolicy=kill
 OOMScoreAdjust=500
 
 # Tvrdý systemd sandbox a úplná izolácia od produkčných zberačov surebet-server.
+# Zámerne vynechané MemoryDenyWriteExecute (Chromium V8 JIT potrebuje RWX stránky)
+# a RestrictNamespaces (zachovanie natívneho user-namespace sandboxu Chromia).
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -68,9 +74,7 @@ ProtectClock=yes
 ProtectHostname=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
-RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

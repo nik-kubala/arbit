@@ -9,6 +9,7 @@
 set -euo pipefail
 
 PY="${PHASE_B_PYTHON:-python3}"
+X11VNC_BIN="${PHASE_B_X11VNC_BIN:-x11vnc}"
 SUBCMD="run"
 DRY_RUN=0
 LISTEN_ADDR="${PHASE_B_VNC_LISTEN:-127.0.0.1}"
@@ -20,7 +21,11 @@ XAUTH_FILE="${PHASE_B_XAUTH_FILE:-${STATE_DIR}/x11/phase-b.xauth}"
 IDLE_TIMEOUT="${PHASE_B_VNC_IDLE_TIMEOUT_SEC:-300}"
 SSH_USER="${PHASE_B_SSH_USER:-root}"
 SSH_HOST="${PHASE_B_SSH_HOST:-proxmox2}"
+OWNER_USER="${PHASE_B_USER:-surebet-exec}"
+OWNER_GROUP="${PHASE_B_GROUP:-surebet-exec}"
 EXPECTED_UID=""
+FROM_STDIN=0
+FROM_FILE=""
 
 RESERVED_PORTS=(5901 5902 5903)
 RESERVED_DISPLAYS=(91 92 93)
@@ -32,7 +37,7 @@ Použitie: phase-b-vnc-helper.sh [run|start|stop|status|init-passwd|tunnel-cmd] 
   start               Spustí on-demand surebet-phase-b-vnc.service (vyžaduje root; s --dry-run iba vypíše).
   stop                Zastaví VNC a Xvfb (návrat na 0 RAM; s --dry-run iba vypíše).
   status              Zobrazí stav VNC/Xvfb jednotiek (s --dry-run iba vypíše príkaz).
-  init-passwd         Vygeneruje silné náhodné VNC heslo do 0600 súboru (s --dry-run iba vypíše).
+  init-passwd         Inicializuje 0600 VNC súbor s heslom cez x11vnc -storepasswd (--from-stdin alebo --from-file; heslo sa nikdy nevypisuje).
   tunnel-cmd          Vypíše presný SSH lokálny port-forward príkaz pre operátora.
 
 Voľby:
@@ -45,7 +50,10 @@ Voľby:
   --timeout SEC           Idle timeout v sekundách (30..1800; predvolene 300).
   --ssh-user USER         SSH používateľ pre výpis tunela (predvolene root).
   --ssh-host HOST         SSH hostiteľ pre výpis tunela (predvolene proxmox2).
+  --owner USER:GROUP      Vlastník súboru pre init-passwd (predvolene surebet-exec:surebet-exec).
   --expected-uid UID      Voliteľná kontrola vlastníka súboru s heslom.
+  --from-stdin            Pre init-passwd: načíta VNC heslo zo stdin bez vypísania.
+  --from-file PATH        Pre init-passwd: načíta VNC heslo z 0600/0400 súboru bez vypísania.
   -h, --help              Zobrazí túto nápovedu.
 EOF
 }
@@ -92,10 +100,25 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --ssh-host." >&2; exit 2; }
       SSH_HOST="$2"; shift 2 ;;
     --ssh-host=*) SSH_HOST="${1#*=}"; shift ;;
+    --owner)
+      [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --owner." >&2; exit 2; }
+      OWNER_USER="${2%%:*}"
+      OWNER_GROUP="${2#*:}"
+      shift 2 ;;
+    --owner=*)
+      val="${1#*=}"
+      OWNER_USER="${val%%:*}"
+      OWNER_GROUP="${val#*:}"
+      shift ;;
     --expected-uid)
       [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --expected-uid." >&2; exit 2; }
       EXPECTED_UID="$2"; shift 2 ;;
     --expected-uid=*) EXPECTED_UID="${1#*=}"; shift ;;
+    --from-stdin) FROM_STDIN=1; shift ;;
+    --from-file)
+      [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --from-file." >&2; exit 2; }
+      FROM_FILE="$2"; shift 2 ;;
+    --from-file=*) FROM_FILE="${1#*=}"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Neznámy argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -188,36 +211,82 @@ case "$SUBCMD" in
     exit 0
     ;;
   init-passwd)
-    # Klasický RFB/VNC DES formát (-rfbauth) používa presne prvých 8 znakov hesla;
-    # generujeme 8-znakové heslo z miešanej abecedy (~49.5 bitov) a odovzdávame ho cez PTY/stdin
-    # (nikdy ako CLI argument, aby nebolo viditeľné v /proc/<pid>/cmdline).
+    # Klasický RFB/VNC DES formát (-rfbauth) používa prvých 8 znakov hesla;
+    # heslo sa načítava výhradne cez --from-stdin alebo --from-file (0600/0400),
+    # odovzdáva cez PTY/stdin do x11vnc -storepasswd a NIKDY sa nevypisuje do stdout ani stderr.
+    if [ "$FROM_STDIN" = "1" ] && [ -n "$FROM_FILE" ]; then
+      echo "VNC FAIL-CLOSED: zadaj nanajvýš jedno z --from-stdin alebo --from-file." >&2
+      exit 2
+    fi
     if [ "$DRY_RUN" = "1" ]; then
       echo "[DRY-RUN] umask 077"
-      echo "[DRY-RUN] generate 8-char mixed-alphabet VNC password (classic VNC DES 8-char limit) -> PTY/stdin to: x11vnc -storepasswd ${PASSWD_FILE}"
-      echo "[DRY-RUN] chown surebet-exec:surebet-exec ${PASSWD_FILE} && chmod 0600 ${PASSWD_FILE}"
+      if [ -n "$FROM_FILE" ]; then
+        echo "[DRY-RUN] read VNC password from 0600/0400 file '${FROM_FILE}' (classic VNC DES 8-char limit) -> PTY/stdin to: ${X11VNC_BIN} -storepasswd ${PASSWD_FILE} (password never printed)"
+      elif [ "$FROM_STDIN" = "1" ]; then
+        echo "[DRY-RUN] read VNC password from stdin (classic VNC DES 8-char limit) -> PTY/stdin to: ${X11VNC_BIN} -storepasswd ${PASSWD_FILE} (password never printed)"
+      else
+        echo "[DRY-RUN] require --from-stdin or --from-file (classic VNC DES 8-char limit) -> PTY/stdin to: ${X11VNC_BIN} -storepasswd ${PASSWD_FILE} (password never printed)"
+      fi
+      echo "[DRY-RUN] chown ${OWNER_USER}:${OWNER_GROUP} ${PASSWD_FILE} && chmod 0600 ${PASSWD_FILE}"
       exit 0
     fi
-    if [ "$(id -u)" -ne 0 ]; then
-      echo "VNC FAIL-CLOSED: init-passwd (bez --dry-run) vyžaduje root." >&2
+    if [ "$(id -u)" -ne 0 ] && [ "$(id -un)" != "$OWNER_USER" ]; then
+      echo "VNC FAIL-CLOSED: init-passwd (bez --dry-run) vyžaduje root (alebo spustenie ako vlastník '${OWNER_USER}')." >&2
       exit 1
     fi
+    if [ ! -x "$X11VNC_BIN" ] && ! command -v "$X11VNC_BIN" >/dev/null 2>&1; then
+      echo "VNC FAIL-CLOSED: binárka x11vnc neexistuje alebo nie je spustiteľná: ${X11VNC_BIN}" >&2
+      exit 12
+    fi
     umask 077
-    pw="$("$PY" - "$PASSWD_FILE" <<'PYEOF'
+    py_init_passwd="$(cat <<'PYEOF'
 import fcntl
 import os
 import pty
-import secrets
 import select
-import string
+import stat
 import subprocess
 import sys
 import termios
 import time
 
-passwd_file = sys.argv[1]
-alphabet = string.ascii_letters + string.digits + "!@#%^&*_-+="
-# Klasický VNC DES (RFB -rfbauth) skracuje heslo na 8 znakov => plná entropia miešanej abecedy v 8 znakoch.
-pw = "".join(secrets.choice(alphabet) for _ in range(8))
+x11vnc_bin, passwd_file, from_stdin_raw, from_file = sys.argv[1:5]
+from_stdin = from_stdin_raw == "1"
+
+if os.path.islink(passwd_file):
+    print("VNC FAIL-CLOSED: cieľový súbor s heslom nesmie byť symlink", file=sys.stderr)
+    raise SystemExit(11)
+
+if from_file:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(from_file, flags)
+    except OSError as exc:
+        print(f"VNC FAIL-CLOSED: --from-file sa nedá otvoriť alebo je symlink ({exc.strerror})", file=sys.stderr)
+        raise SystemExit(11)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            print("VNC FAIL-CLOSED: --from-file musí byť obyčajný súbor", file=sys.stderr)
+            raise SystemExit(11)
+        if stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
+            print("VNC FAIL-CLOSED: --from-file musí mať práva 0600 alebo 0400", file=sys.stderr)
+            raise SystemExit(11)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            pw = fh.readline().rstrip("\r\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+elif from_stdin:
+    pw = sys.stdin.readline().rstrip("\r\n")
+else:
+    print("VNC FAIL-CLOSED: zadaj --from-stdin alebo --from-file PATH (heslo nikdy nepatrí do CLI argumentov ani výstupu)", file=sys.stderr)
+    raise SystemExit(2)
+
+if len(pw) < 6 or any(ord(c) < 32 or ord(c) == 127 for c in pw):
+    print("VNC FAIL-CLOSED: VNC heslo musí mať aspoň 6 tlačiteľných znakov (klasický RFB DES používa prvých 8 znakov)", file=sys.stderr)
+    raise SystemExit(11)
 
 master_fd, slave_fd = pty.openpty()
 proc = None
@@ -226,9 +295,15 @@ try:
         os.setsid()
         if hasattr(termios, "TIOCSCTTY"):
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        try:
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+        except OSError:
+            pass
 
     proc = subprocess.Popen(
-        ["x11vnc", "-storepasswd", passwd_file],
+        [x11vnc_bin, "-storepasswd", passwd_file],
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=slave_fd,
@@ -250,14 +325,16 @@ try:
             if not chunk:
                 break
             if sent < len(responses) and (b":" in chunk or b"?" in chunk or b"Write" in chunk):
-                os.write(master_fd, responses[sent].encode("ascii"))
+                os.write(master_fd, responses[sent].encode("utf-8"))
                 sent += 1
-    if proc.poll() is None:
+    remaining = max(0.1, deadline - time.monotonic())
+    try:
+        rc = proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
         print("VNC FAIL-CLOSED: x11vnc -storepasswd vypršal (timeout)", file=sys.stderr)
         raise SystemExit(1)
-    rc = proc.wait(timeout=5)
     if rc != 0:
         print(f"VNC FAIL-CLOSED: x11vnc -storepasswd zlyhal (kód {rc})", file=sys.stderr)
         raise SystemExit(1)
@@ -265,14 +342,15 @@ finally:
     if slave_fd >= 0:
         os.close(slave_fd)
     os.close(master_fd)
-
-print(pw)
 PYEOF
 )"
-    chown surebet-exec:surebet-exec "$PASSWD_FILE"
+    "$PY" -c "$py_init_passwd" "$X11VNC_BIN" "$PASSWD_FILE" "$FROM_STDIN" "$FROM_FILE"
+    if [ "$(id -u)" -eq 0 ]; then
+      chown "${OWNER_USER}:${OWNER_GROUP}" "$PASSWD_FILE"
+    fi
     chmod 0600 "$PASSWD_FILE"
-    echo "VNC heslo vygenerované (uložené len ako hash v ${PASSWD_FILE}, práva 0600; RFB DES limit 8 znakov)."
-    echo "Jednorazové zobrazenie pre operátora (neukladať do Gitu ani logov): ${pw}"
+    validate_passwd_file
+    echo "VNC INIT-PASSWD OK: uložené zahashované VNC heslo v ${PASSWD_FILE} (práva 0600, vlastník ${OWNER_USER}:${OWNER_GROUP}; heslo sa nevypisuje)."
     exit 0
     ;;
   start)
@@ -316,7 +394,7 @@ PYEOF
   run)
     validate_passwd_file
     CMD=(
-      x11vnc
+      "$X11VNC_BIN"
       -display ":${DISPLAY_NUM}"
       -auth "${XAUTH_FILE}"
       -localhost
