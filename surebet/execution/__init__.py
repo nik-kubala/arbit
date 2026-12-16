@@ -52,6 +52,7 @@ from .journal import (
 from .policy import (
     AcceptedTicketRecord,
     ActiveHoldRecord,
+    BOOKMAKER_POSTPONEMENT_WINDOWS,
     BRATISLAVA_TZ,
     DEFAULT_BLOCKED_BOOKMAKER_PAIRS,
     EventIdentity,
@@ -65,6 +66,7 @@ from .policy import (
     bratislava_local_dt,
     evaluate_policy,
     extract_direction,
+    infer_r18_postponement_tier,
     is_within_active_hours,
     same_event,
 )
@@ -82,7 +84,6 @@ from .state_machine import (
     TransitionOutcome,
     active_holds_from_journal,
     assert_offline_only,
-    is_live_execution_requested,
 )
 from .storno import (
     CANONICAL_BOOKMAKERS,
@@ -96,9 +97,8 @@ from .storno import (
     get_storno_rule,
     select_leg_order,
 )
-# Note: ``is_live_execution_requested`` remains bound to ``.state_machine`` above to
-# preserve the core bool-returning contract; ``surebet.execution.adapter.is_live_execution_requested``
-# exposes the stricter raising variant on the adapter submodule.
+# Unify package-level ``is_live_execution_requested`` with ``surebet.execution.adapter`` so
+# invalid/ambiguous values (e.g. ``"maybe"``) always fail closed by raising ``LiveExecutionDisabledError``.
 from .adapter import (
     BookmakerExecutionAdapter,
     CancelStatus,
@@ -126,6 +126,7 @@ from .adapter import (
     assert_phase_b_offline_safety,
     cents_to_decimal_eur,
     coerce_exact_odds,
+    is_live_execution_requested,
     odds_to_fraction,
 )
 from .mock_adapter import (
@@ -200,6 +201,7 @@ __all__ = [
     "AdapterCallRecord",
     "AdapterCrashRule",
     "AdapterSimulatedCrash",
+    "BOOKMAKER_POSTPONEMENT_WINDOWS",
     "BRATISLAVA_TZ",
     "BalanceDeltaInsufficientError",
     "BalanceDeltaObservation",
@@ -302,6 +304,7 @@ __all__ = [
     "get_storno_rule",
     "implied_roi_fraction",
     "implied_roi_pct",
+    "infer_r18_postponement_tier",
     "is_live_execution_requested",
     "is_over_cap_fixed",
     "is_within_active_hours",

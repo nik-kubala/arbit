@@ -1,9 +1,10 @@
-"""R16 execution policy evaluator (Bratislava hours/DST, caps, holds, spacing, direction, pair risk, freshness, settlement).
+"""R16/R18 execution policy evaluator (Bratislava hours/DST, caps, holds, spacing, direction, pair risk, freshness, two-tier settlement).
 
 Matches repository contracts in ``surebet/execution_policy.py``,
 ``surebet/inspector/redesign/bettracker_policy.py`` (including ``lab-lean``
 BUG-16 active holds / negative-cap fail-closed and BUG-17 exposure symmetry),
-``surebet/ingestion/freshness.py``, and ``surebet/settlement_tiers.py``.
+``surebet/ingestion/freshness.py``, and ``surebet/settlement_tiers.py``
+(including R18 Tier-2 postponement honesty).
 Pure Python stdlib only, 100% offline.
 """
 from __future__ import annotations
@@ -26,8 +27,22 @@ from .storno import canonical_bookmaker, get_storno_rule
 
 BRATISLAVA_TZ = ZoneInfo("Europe/Bratislava")
 _HM_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+_PAIR_SPLIT_RE = re.compile(r"\s*(?:×|\||/)\s*|\s+[xX]\s+")
 DEFAULT_BLOCKED_BOOKMAKER_PAIRS: tuple[tuple[str, str], ...] = (("Stake", "Synottip"),)
 _MAX_EUR_POLICY = Fraction(1_000_000, 1)
+
+# R18 documented calendar postponement windows per canonical bookmaker
+# (aligned with ``surebet/settlement_tiers.py:_BOOKS`` and ``docs/SETTLEMENT_COVERAGE_LEDGER.md``).
+# Matching a single calendar window NEVER auto-proves postponement='verified'.
+BOOKMAKER_POSTPONEMENT_WINDOWS: dict[str, str | None] = {
+    "FortunaSK": "D+1",
+    "Tipos": "D+2",
+    "NikeSK": "24h",
+    "MonacoBetSK": "12h",
+    "TipsportSK": "12h",
+    "Synottip": None,
+    "Stake": "48h",
+}
 
 
 class PolicyConfigError(ValueError):
@@ -144,6 +159,30 @@ def is_within_active_hours(ts: float | int | datetime, start_hm: str, end_hm: st
     return (hm >= start_hm or hm < end_hm, hm)
 
 
+def _parse_pair_spec(item: Any) -> tuple[str, str]:
+    """Parse a 2-bookmaker pair from a 2-element iterable or R18 pair string (e.g. ``'Stake × Synottip'``)."""
+    if isinstance(item, str):
+        parts = [part.strip() for part in _PAIR_SPLIT_RE.split(item.strip()) if part.strip()]
+        if len(parts) != 2:
+            raise PolicyConfigError(f"Invalid blocked bookmaker pair: {item!r}")
+        members: list[Any] = parts
+    elif isinstance(item, bytes) or not isinstance(item, Iterable):
+        raise PolicyConfigError(f"Invalid blocked bookmaker pair: {item!r}")
+    else:
+        members = list(item)
+        if len(members) != 2:
+            raise PolicyConfigError(f"Each blocked pair must have exactly 2 bookmakers, got {item!r}")
+    try:
+        c1 = canonical_bookmaker(members[0])
+        c2 = canonical_bookmaker(members[1])
+    except (TypeError, ValueError) as exc:
+        raise PolicyConfigError(f"Invalid bookmaker in blocked_bookmaker_pairs: {item!r}") from exc
+    if c1.casefold() == c2.casefold():
+        raise PolicyConfigError(f"Blocked pair must contain 2 distinct bookmakers, got {item!r}")
+    a, b = sorted((c1, c2))
+    return (a, b)
+
+
 def _normalize_blocked_pairs(raw: Any) -> tuple[tuple[str, str], ...]:
     if raw is None:
         return ()
@@ -151,21 +190,37 @@ def _normalize_blocked_pairs(raw: Any) -> tuple[tuple[str, str], ...]:
         raise PolicyConfigError("blocked_bookmaker_pairs must be an iterable of 2-bookmaker pairs")
     pairs: set[tuple[str, str]] = set()
     for item in raw:
-        if isinstance(item, (str, bytes)) or not isinstance(item, Iterable):
-            raise PolicyConfigError(f"Invalid blocked bookmaker pair: {item!r}")
-        members = list(item)
-        if len(members) != 2:
-            raise PolicyConfigError(f"Each blocked pair must have exactly 2 bookmakers, got {item!r}")
-        try:
-            c1 = canonical_bookmaker(members[0])
-            c2 = canonical_bookmaker(members[1])
-        except (TypeError, ValueError) as exc:
-            raise PolicyConfigError(f"Invalid bookmaker in blocked_bookmaker_pairs: {item!r}") from exc
-        if c1.casefold() == c2.casefold():
-            raise PolicyConfigError(f"Blocked pair must contain 2 distinct bookmakers, got {item!r}")
-        a, b = sorted((c1, c2))
-        pairs.add((a, b))
+        pairs.add(_parse_pair_spec(item))
     return tuple(sorted(pairs))
+
+
+def infer_r18_postponement_tier(legs: Sequence[Any], sport: str | None = None) -> str:
+    """Return honest R18 Tier-2 postponement status (``'different'`` or ``'unverified'``; NEVER ``'verified'``).
+
+    Mirrors ``surebet/settlement_tiers.py`` and ``docs/SETTLEMENT_COVERAGE_LEDGER.md``:
+    - ``tennis`` and ``tabletennis`` always return ``'unverified'``.
+    - On other sports, >= 2 distinct known bookmaker calendar windows return ``'different'``.
+    - Otherwise (including identical single windows like MonacoBet 12h + Tipsport 12h) returns ``'unverified'``.
+    """
+    sport_norm = sport.strip().lower() if isinstance(sport, str) else ""
+    if sport_norm in ("tennis", "tabletennis"):
+        return "unverified"
+    books: set[str] = set()
+    windows: set[str] = set()
+    for leg in legs:
+        raw_bm = leg.get("bookmaker") if isinstance(leg, Mapping) else getattr(leg, "bookmaker", None)
+        if not isinstance(raw_bm, str) or not raw_bm.strip():
+            continue
+        cb = canonical_bookmaker(raw_bm)
+        books.add(cb)
+        win = BOOKMAKER_POSTPONEMENT_WINDOWS.get(cb)
+        if cb == "Stake" and sport_norm and sport_norm not in ("soccer", "volleyball"):
+            win = None
+        if win:
+            windows.add(win)
+    if len(books) < 2:
+        return "unverified"
+    return "different" if len(windows) > 1 else "unverified"
 
 
 def _parse_r16_exact_eur_cents(value: Any, *, field_name: str, min_eur: Fraction, max_eur: Fraction) -> int:
@@ -204,9 +259,10 @@ class ExecutionPolicy:
     high_roi_reconfirm_max_age_sec: float = 15.0
     clock_ahead_sec: float = 5.0
     require_verified_completed_settlement: bool = True
+    require_verified_postponement_settlement: bool = False
     require_online_cancellable_leg1: bool = True
-    block_jurisdiction_blocked: bool = False
-    require_review_approval_for_incomparable: bool = False
+    block_jurisdiction_blocked: bool = True
+    require_review_approval_for_incomparable: bool = True
     enforce_storno_window_before_leg2: bool = True
     storno_safety_margin_sec: float = 0.0
     blocked_bookmaker_pairs: tuple[tuple[str, str], ...] = DEFAULT_BLOCKED_BOOKMAKER_PAIRS
@@ -234,6 +290,7 @@ class ExecutionPolicy:
         for bname in (
             "two_leg_only",
             "require_verified_completed_settlement",
+            "require_verified_postponement_settlement",
             "require_online_cancellable_leg1",
             "block_jurisdiction_blocked",
             "require_review_approval_for_incomparable",
@@ -290,6 +347,30 @@ class ExecutionPolicy:
             raw["stake"], field_name="stake", min_eur=Fraction(1, 1), max_eur=_MAX_EUR_POLICY
         )
 
+        # Reconcile optional R18 pair-risk fields from ``surebet/execution_policy.py`` fail-closed
+        # (never silently dropping DEFAULT_BLOCKED_BOOKMAKER_PAIRS).
+        blocked_pairs_list: list[tuple[str, str]] = list(DEFAULT_BLOCKED_BOOKMAKER_PAIRS)
+        if "double_no_storno_action" in raw and raw["double_no_storno_action"] is not None:
+            action = raw["double_no_storno_action"]
+            if not isinstance(action, str) or action not in ("warn", "block"):
+                raise PolicyConfigError(f"Invalid double_no_storno_action: {action!r}")
+        if "blocked_pairs" in raw and raw["blocked_pairs"] is not None:
+            raw_bp = raw["blocked_pairs"]
+            if isinstance(raw_bp, (str, bytes)) or not isinstance(raw_bp, Iterable):
+                raise PolicyConfigError("blocked_pairs must be an iterable of bookmaker pairs")
+            for item in raw_bp:
+                blocked_pairs_list.append(_parse_pair_spec(item))
+        if "pair_risk_overrides" in raw and raw["pair_risk_overrides"] is not None:
+            raw_ov = raw["pair_risk_overrides"]
+            if not isinstance(raw_ov, Mapping):
+                raise PolicyConfigError("pair_risk_overrides must be a mapping")
+            for raw_pair, raw_action in raw_ov.items():
+                pair_spec = _parse_pair_spec(raw_pair)
+                if not isinstance(raw_action, str) or raw_action not in ("warn", "block", "allow"):
+                    raise PolicyConfigError(f"Invalid pair_risk_overrides action: {raw_action!r}")
+                if raw_action == "block":
+                    blocked_pairs_list.append(pair_spec)
+
         return cls(
             daily_ticket_limit=daily_limit,
             daily_turnover_cap_cents=daily_cap_cents,
@@ -299,6 +380,7 @@ class ExecutionPolicy:
             active_hours_end=raw["end"],
             spacing_sec=spacing_min * 60,
             two_leg_only=raw["two_only"],
+            blocked_bookmaker_pairs=tuple(blocked_pairs_list),
         )
 
 
@@ -634,9 +716,11 @@ def evaluate_policy(
     open_exposures: Sequence[OpenExposure] = (),
     detected_at: float | None = None,
     roi_pct: float | int | Decimal | Fraction | None = None,
-    settlement_completed: str | None = "verified",
+    settlement_completed: str | None = None,
     settlement_status: str | None = None,
-    identity_verified: bool = True,
+    settlement_postponement: str | None = None,
+    settlement_tiers: Mapping[str, Any] | None = None,
+    identity_verified: bool = False,
     is_live: bool = False,
     review_approved: bool = False,
     kill_switch_active: bool = False,
@@ -644,11 +728,12 @@ def evaluate_policy(
     daily_turnover_cents_override: int | None = None,
     last_external_accepted_at_override: float | None = None,
 ) -> PolicyEvaluation:
-    """Evaluate all R16 policy, hold, pair-risk, exposure, freshness, kill-switch, and settlement gates fail-closed."""
+    """Evaluate all R16/R18 policy, hold, pair-risk, exposure, freshness, kill-switch, and two-tier settlement gates fail-closed."""
     if not isinstance(policy, ExecutionPolicy):
         raise TypeError("policy must be an ExecutionPolicy")
     if type(kill_switch_active) is not bool:
         raise TypeError("kill_switch_active must be a bool")
+    is_review_approved = review_approved is True
     norm_now_ts = _normalize_timestamp(now_ts)
     d_now = _to_exact_decimal(norm_now_ts)
     if d_now is None:
@@ -683,37 +768,175 @@ def evaluate_policy(
     if is_live or any(leg.is_live for leg in legs):
         blocks.append(PolicyIssue("live_not_allowed", "PREMATCH execution policy rejects LIVE markets"))
 
-    if not identity_verified:
-        blocks.append(PolicyIssue("identity_unverified", "Opportunity identity is not verified"))
+    if identity_verified is not True:
+        blocks.append(
+            PolicyIssue(
+                "identity_unverified",
+                "Opportunity identity is not verified",
+                {"identity_verified": identity_verified},
+            )
+        )
 
-    # Settlement compatibility gate: ALWAYS block incompatible regardless of require_verified_completed_settlement.
-    sc_norm = settlement_completed.strip().lower() if isinstance(settlement_completed, str) else None
-    ss_norm = settlement_status.strip().lower() if isinstance(settlement_status, str) else None
-    if sc_norm == "incompatible" or ss_norm == "incompatible":
+    # Extract optional R18 settlement_tiers / postponement / compatibility metadata from event Mapping if not passed explicitly.
+    tiers_explicit = settlement_tiers is not None
+    eff_tiers: Any = settlement_tiers
+    if not tiers_explicit and isinstance(event, Mapping) and "settlement_tiers" in event:
+        tiers_explicit = True
+        eff_tiers = event.get("settlement_tiers")
+
+    postp_explicit = settlement_postponement is not None
+    eff_postponement: Any = settlement_postponement
+    if not postp_explicit and isinstance(event, Mapping):
+        if "settlement_postponement" in event:
+            postp_explicit = True
+            eff_postponement = event.get("settlement_postponement")
+        elif "postponement_tier" in event:
+            postp_explicit = True
+            eff_postponement = event.get("postponement_tier")
+
+    status_explicit = settlement_status is not None
+    eff_status: Any = settlement_status
+    if not status_explicit and isinstance(event, Mapping):
+        if "settlement_status" in event:
+            status_explicit = True
+            eff_status = event.get("settlement_status")
+        elif "settlement_compatibility" in event:
+            status_explicit = True
+            eff_status = event.get("settlement_compatibility")
+
+    postp_from_arg_or_event = postp_explicit
+    tiers_completed: Any = None
+    tiers_postponement: Any = None
+    tiers_valid = True
+    if tiers_explicit:
+        if not isinstance(eff_tiers, Mapping):
+            tiers_valid = False
+            requires_review = True
+            blocks.append(
+                PolicyIssue(
+                    "settlement_tiers_invalid",
+                    "settlement_tiers must be a mapping with 'completed' and 'postponement'",
+                    {"settlement_tiers": repr(eff_tiers)},
+                )
+            )
+        else:
+            tiers_completed = eff_tiers.get("completed")
+            tiers_postponement = eff_tiers.get("postponement")
+            if not postp_explicit:
+                postp_explicit = True
+                eff_postponement = tiers_postponement
+
+    # Normalize Tier-1 completed settlement & overall settlement status (fail-closed on conflict).
+    sc_direct = settlement_completed.strip().lower() if isinstance(settlement_completed, str) else None
+    sc_from_tiers = tiers_completed.strip().lower() if isinstance(tiers_completed, str) else None
+    sc_conflict = bool(
+        settlement_completed is not None and tiers_explicit and tiers_valid and sc_direct != sc_from_tiers
+    )
+    if settlement_completed is not None:
+        sc_norm = sc_direct
+    elif tiers_explicit and tiers_valid:
+        sc_norm = sc_from_tiers
+    else:
+        sc_norm = None
+
+    ss_norm = eff_status.strip().lower() if isinstance(eff_status, str) else None
+
+    # Normalize Tier-2 postponement settlement (fail-closed on conflict).
+    sp_direct = eff_postponement.strip().lower() if isinstance(eff_postponement, str) else None
+    sp_from_tiers = tiers_postponement.strip().lower() if isinstance(tiers_postponement, str) else None
+    sp_conflict = bool(
+        postp_from_arg_or_event and tiers_explicit and tiers_valid and sp_direct != sp_from_tiers
+    )
+    sp_norm = sp_direct
+
+    # Tier-1 settlement compatibility gate: ALWAYS block incompatible regardless of require_verified_completed_settlement.
+    if sc_direct == "incompatible" or sc_from_tiers == "incompatible" or ss_norm == "incompatible":
         blocks.append(
             PolicyIssue(
                 "settlement_completed_incompatible",
                 "Settlement rules are incompatible",
-                {"settlement_completed": settlement_completed, "settlement_status": settlement_status},
+                {
+                    "settlement_completed": settlement_completed,
+                    "settlement_status": eff_status,
+                    "tiers_completed": tiers_completed,
+                },
             )
         )
     elif policy.require_verified_completed_settlement:
-        if sc_norm != "verified":
+        if sc_conflict or sc_norm != "verified":
             blocks.append(
                 PolicyIssue(
                     "settlement_completed_unverified",
                     "Settlement completed tier must be 'verified'",
-                    {"settlement_completed": settlement_completed},
+                    {
+                        "settlement_completed": settlement_completed,
+                        "tiers_completed": tiers_completed,
+                    },
                 )
             )
-        elif ss_norm is not None and ss_norm not in ("verified", "compatible"):
+        if status_explicit and ss_norm not in ("verified", "compatible"):
             blocks.append(
                 PolicyIssue(
                     "settlement_status_unverified",
                     "Settlement status must be 'verified' or 'compatible'",
-                    {"settlement_status": settlement_status},
+                    {"settlement_status": eff_status},
                 )
             )
+
+    # R18 Tier-2 postponement honesty gate:
+    # - Explicit "incompatible" ALWAYS blocks (never overridable by review_approved).
+    # - Explicit "different" or "unverified"/missing/invalid postponement tier MUST fail closed
+    #   (requires_review=True) when review_approved is not True, or always when
+    #   policy.require_verified_postponement_settlement is True.
+    # - When policy.require_verified_postponement_settlement is True, omitted postponement also blocks.
+    # - Honesty invariant (R18 arb.py / telegram_alerts.py): overall settlement_status cannot claim
+    #   "verified"/"compatible" while Tier-2 postponement is unverified/different.
+    if sp_direct == "incompatible" or sp_from_tiers == "incompatible":
+        requires_review = True
+        blocks.append(
+            PolicyIssue(
+                "settlement_postponement_incompatible",
+                "Tier-2 postponement settlement rules are incompatible",
+                {
+                    "settlement_postponement": eff_postponement,
+                    "tiers_postponement": tiers_postponement,
+                },
+            )
+        )
+    elif postp_explicit or policy.require_verified_postponement_settlement:
+        postp_verified = (sp_norm == "verified") and not sp_conflict and tiers_valid
+        if not postp_verified:
+            requires_review = True
+            is_different = sp_direct == "different" or sp_from_tiers == "different"
+            p_code = "settlement_postponement_different" if is_different else "settlement_postponement_unverified"
+            p_msg = (
+                "Tier-2 postponement windows differ across bookmakers (R18 honesty gate)"
+                if is_different
+                else "Tier-2 postponement settlement rules are not verified (R18 honesty gate)"
+            )
+            p_issue = PolicyIssue(
+                p_code,
+                p_msg,
+                {
+                    "settlement_postponement": eff_postponement,
+                    "tiers_postponement": tiers_postponement,
+                },
+            )
+            if policy.require_verified_postponement_settlement or not is_review_approved:
+                blocks.append(p_issue)
+            else:
+                warnings.append(p_issue)
+            if status_explicit and ss_norm in ("verified", "compatible"):
+                blocks.append(
+                    PolicyIssue(
+                        "settlement_status_unverified",
+                        "Overall settlement status cannot be 'verified'/'compatible' while Tier-2 postponement is not verified",
+                        {
+                            "settlement_status": eff_status,
+                            "settlement_postponement": eff_postponement,
+                        },
+                    )
+                )
 
     # Pair risk block (e.g. Stake x SYNOTtip — symmetric, canonical/alias-safe).
     if legs and policy.blocked_bookmaker_pairs:
@@ -734,6 +957,33 @@ def evaluate_policy(
                                 {"pair": list(label)},
                             )
                         )
+
+    # Bookmaker storno / SR jurisdiction blocks (evaluated before stakes early-return so callers always see them).
+    if legs:
+        leg1_rule = get_storno_rule(legs[0].bookmaker)
+        if not (leg1_rule.is_verified_online_cancellable and legs[0].storno_verified and legs[0].storno_activated and not legs[0].is_live):
+            issue = PolicyIssue(
+                "leg1_not_online_cancellable",
+                "Leg 1 does not have verified online storno",
+                {"bookmaker": legs[0].bookmaker},
+            )
+            if policy.require_online_cancellable_leg1:
+                blocks.append(issue)
+            else:
+                warnings.append(issue)
+
+        for idx, leg in enumerate(legs):
+            r = get_storno_rule(leg.bookmaker)
+            if r.jurisdiction_blocked:
+                issue = PolicyIssue(
+                    "jurisdiction_blocked",
+                    "Bookmaker is blocked in SR jurisdiction",
+                    {"leg": idx, "bookmaker": leg.bookmaker},
+                )
+                if policy.block_jurisdiction_blocked:
+                    blocks.append(issue)
+                else:
+                    warnings.append(issue)
 
     if stakes_cents is None or len(stakes_cents) != len(legs) or any(
         not _is_strict_int(s) or s <= 0 for s in stakes_cents
@@ -916,33 +1166,6 @@ def evaluate_policy(
                 )
             )
 
-    # Bookmaker storno / jurisdiction advisories (or hard blocks).
-    if legs:
-        leg1_rule = get_storno_rule(legs[0].bookmaker)
-        if not (leg1_rule.is_verified_online_cancellable and legs[0].storno_verified and legs[0].storno_activated and not legs[0].is_live):
-            issue = PolicyIssue(
-                "leg1_not_online_cancellable",
-                "Leg 1 does not have verified online storno",
-                {"bookmaker": legs[0].bookmaker},
-            )
-            if policy.require_online_cancellable_leg1:
-                blocks.append(issue)
-            else:
-                warnings.append(issue)
-
-        for idx, leg in enumerate(legs):
-            r = get_storno_rule(leg.bookmaker)
-            if r.jurisdiction_blocked:
-                issue = PolicyIssue(
-                    "jurisdiction_blocked",
-                    "Bookmaker is blocked in SR jurisdiction",
-                    {"leg": idx, "bookmaker": leg.bookmaker},
-                )
-                if policy.block_jurisdiction_blocked:
-                    blocks.append(issue)
-                else:
-                    warnings.append(issue)
-
     # Same-bookmaker same-match direction exposure check (BUG-17: intra-op + swapped orientation + multi-leg).
     my_by_book: dict[str, set[str]] = {}
     my_book_label: dict[str, str] = {}
@@ -1046,7 +1269,7 @@ def evaluate_policy(
                         "op_id": exp.op_id,
                     },
                 )
-                if policy.require_review_approval_for_incomparable and not review_approved:
+                if policy.require_review_approval_for_incomparable and not is_review_approved:
                     blocks.append(issue)
                 else:
                     warnings.append(issue)

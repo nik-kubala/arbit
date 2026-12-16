@@ -124,6 +124,7 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
         duplicate_ref_rejections = 0
         uncertain_retry_blocks = 0
         stake_synottip_blocks = 0
+        jurisdiction_blocks = 0
         kill_switch_blocks = 0
         leg2_prepare_fail_paths = 0
         active_hold_evaluations = 0
@@ -153,6 +154,7 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
                             break
 
                 is_stake_synottip = {canonical_bookmaker(b1), canonical_bookmaker(b2)} == {"Stake", "Synottip"}
+                has_stake = "Stake" in {canonical_bookmaker(b1), canonical_bookmaker(b2)}
                 base_now = rng.choice(anchor_times) + rng.uniform(0, 120)
                 detected_at = base_now - rng.uniform(2.0, 12.0)
 
@@ -425,12 +427,17 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
                             self.assertTrue(rep1.replayed)
                             self.assertFalse(rep1.external_submit_allowed)
 
-                    # Hard safety assertions: Stake x SYNOTtip, non-online Leg 1, and kill-switch NEVER submit!
+                    # Hard safety assertions: Stake (SR jurisdiction-blocked), Stake x SYNOTtip, non-online Leg 1, and kill-switch NEVER submit!
                     if is_stake_synottip:
                         self.assertEqual(sm.state, ExecutionState.ABORTED)
                         self.assertIn("policy_blocked_pair", sm.runtime.get("pre_submit_blocks", []))
                         self.assertEqual(len(journal.list_intents(exec_id)), 0)
                         stake_synottip_blocks += 1
+                    if has_stake:
+                        self.assertEqual(sm.state, ExecutionState.ABORTED)
+                        self.assertIn("jurisdiction_blocked", sm.runtime.get("pre_submit_blocks", []))
+                        self.assertEqual(len(journal.list_intents(exec_id)), 0)
+                        jurisdiction_blocks += 1
                     if kill_switch:
                         self.assertEqual(sm.state, ExecutionState.ABORTED)
                         self.assertIn("policy_kill_switch", sm.runtime.get("pre_submit_blocks", []))
@@ -917,6 +924,7 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
         self.assertGreater(duplicate_ref_rejections, 20)
         self.assertGreater(uncertain_retry_blocks, 100)
         self.assertGreater(stake_synottip_blocks, 50)
+        self.assertGreater(jurisdiction_blocks, 100)
         self.assertGreater(kill_switch_blocks, 40)
         self.assertGreater(leg2_prepare_fail_paths, 30)
         self.assertGreater(active_hold_evaluations, 100)

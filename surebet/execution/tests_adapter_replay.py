@@ -93,7 +93,7 @@ from surebet.execution.state_machine import (
 from surebet.execution.storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
 
 SEED = 20261215
-NUM_RANDOMIZED_SCENARIOS = 2100
+NUM_RANDOMIZED_SCENARIOS = 2300
 
 
 def _daytime_ts(hour: int = 12, minute: int = 0) -> float:
@@ -214,14 +214,18 @@ class AdapterContractAndSafetyTests(unittest.TestCase):
             assert_phase_b_offline_safety(_FakeNonMockAdapter(), env={})
 
     def test_phase_b_live_execution_fail_closed_gate(self) -> None:
-        self.assertFalse(is_live_execution_requested({}))
-        self.assertFalse(is_live_execution_requested({PHASE_B_LIVE_EXECUTION_ENV: "0"}))
-        self.assertFalse(is_live_execution_requested({PHASE_B_LIVE_EXECUTION_ENV: "false"}))
-        self.assertTrue(is_live_execution_requested({PHASE_B_LIVE_EXECUTION_ENV: "1"}))
-        self.assertTrue(is_live_execution_requested({PHASE_B_LIVE_EXECUTION_ENV: "true"}))
+        import surebet.execution as ex
 
-        with self.assertRaises(LiveExecutionDisabledError):
-            is_live_execution_requested({PHASE_B_LIVE_EXECUTION_ENV: "maybe"})
+        self.assertIs(ex.is_live_execution_requested, is_live_execution_requested)
+        for fn in (is_live_execution_requested, ex.is_live_execution_requested):
+            self.assertFalse(fn({}))
+            self.assertFalse(fn({PHASE_B_LIVE_EXECUTION_ENV: "0"}))
+            self.assertFalse(fn({PHASE_B_LIVE_EXECUTION_ENV: "false"}))
+            self.assertTrue(fn({PHASE_B_LIVE_EXECUTION_ENV: "1"}))
+            self.assertTrue(fn({PHASE_B_LIVE_EXECUTION_ENV: "true"}))
+            self.assertTrue(fn({PHASE_B_LIVE_EXECUTION_ENV: "yes"}))
+            with self.assertRaises(LiveExecutionDisabledError):
+                fn({PHASE_B_LIVE_EXECUTION_ENV: "maybe"})
 
         # Direct live execution attempts ALWAYS fail closed even if env var is set to 1.
         self.assertTrue(issubclass(LiveExecutionDisabledError, LiveExecutionForbiddenError))
@@ -684,9 +688,37 @@ class FaultModeReplayTests(unittest.TestCase):
         )
         self.assertEqual(res4.final_state, ExecutionState.STORNO_CONFIRMED)
 
-        # 5. Stake x {FortunaSK, NikeSK, Tipos} ALWAYS places Leg 1 on verified online-cancellable book
+        # 5. Default fail-closed policy blocks SR jurisdiction-blocked Stake pre-submit with 0 adapter calls,
+        #    while storno-first ordering ALWAYS places verified online-cancellable book as Leg 1
+        #    (verified both on Synottip under default policy and on Stake with explicit opt-out).
         for online_book in ("FortunaSK", "NikeSK", "Tipos"):
-            sc_ord = _make_pair_scenario(f"order-stake-{online_book.lower()}", book1="Stake", book2=online_book)
+            sc_blk = _make_pair_scenario(f"order-stake-blk-{online_book.lower()}", book1="Stake", book2=online_book)
+            res_blk, ad_blk = self._run_one(
+                sc_blk,
+                ExecutionFaultPlan(leg2=LegFaultSpec(submit_outcome="rejected")),
+            )
+            self.assertEqual(res_blk.leg1_bookmaker, online_book)
+            self.assertEqual(res_blk.leg2_bookmaker, "Stake")
+            self.assertEqual(res_blk.final_state, ExecutionState.ABORTED)
+            self.assertEqual(ad_blk.submit_attempts_by_intent, {})
+            self.assertEqual(res_blk.net_unhedged_exposure_cents, 0)
+
+            sc_syn = _make_pair_scenario(f"order-synottip-{online_book.lower()}", book1="Synottip", book2=online_book)
+            res_syn, _ = self._run_one(
+                sc_syn,
+                ExecutionFaultPlan(leg2=LegFaultSpec(submit_outcome="rejected")),
+            )
+            self.assertEqual(res_syn.leg1_bookmaker, online_book)
+            self.assertEqual(res_syn.leg2_bookmaker, "Synottip")
+            self.assertEqual(res_syn.final_state, ExecutionState.STORNO_CONFIRMED)
+            self.assertEqual(res_syn.net_unhedged_exposure_cents, 0)
+
+            sc_ord = _make_pair_scenario(
+                f"order-stake-{online_book.lower()}",
+                book1="Stake",
+                book2=online_book,
+                policy=ExecutionPolicy(block_jurisdiction_blocked=False),
+            )
             res_ord, _ = self._run_one(
                 sc_ord,
                 ExecutionFaultPlan(leg2=LegFaultSpec(submit_outcome="rejected")),
@@ -1524,8 +1556,14 @@ class RandomizedFaultInjectionSuiteTests(unittest.TestCase):
         for intent_id, count in adapter.cancel_attempts_by_intent.items():
             self.assertEqual(count, 1, f"Duplicate cancel detected for {intent_id}: count={count}")
 
-        # Verify exact integer cent conservation across all 2,100 results
+        # Verify exact integer cent conservation & SR jurisdiction-block invariant across all scenarios
+        stake_aborted_count = 0
         for res in results:
+            if "Stake" in (res.leg1_bookmaker, res.leg2_bookmaker):
+                self.assertEqual(res.final_state, ExecutionState.ABORTED)
+                self.assertIsNone(res.leg1_accepted_cents)
+                self.assertIsNone(res.leg2_accepted_cents)
+                stake_aborted_count += 1
             if res.final_state == ExecutionState.STORNO_CONFIRMED:
                 self.assertEqual(res.refunded_cents, res.leg1_accepted_cents)
                 self.assertEqual(res.net_unhedged_exposure_cents, 0)
@@ -1536,6 +1574,7 @@ class RandomizedFaultInjectionSuiteTests(unittest.TestCase):
             elif res.final_state == ExecutionState.HEDGED:
                 self.assertGreater(res.final_worst_net_cents or 0, 0)
                 self.assertEqual(res.net_unhedged_exposure_cents, 0)
+        self.assertGreater(stake_aborted_count, 200)
 
     def test_deterministic_seeded_replay_reproducibility(self) -> None:
         def _run_seed(seed: int) -> list[tuple[str, str, int | None, int | None, int | None]]:

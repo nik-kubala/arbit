@@ -54,7 +54,9 @@ from surebet.execution.journal import (
 from surebet.execution.policy import (
     AcceptedTicketRecord,
     ActiveHoldRecord,
+    BOOKMAKER_POSTPONEMENT_WINDOWS,
     BRATISLAVA_TZ,
+    DEFAULT_BLOCKED_BOOKMAKER_PAIRS,
     EventIdentity,
     ExecutionPolicy,
     LegQuote,
@@ -64,6 +66,7 @@ from surebet.execution.policy import (
     bratislava_local_dt,
     evaluate_policy,
     extract_direction,
+    infer_r18_postponement_tier,
     is_within_active_hours,
     same_event,
 )
@@ -386,7 +389,15 @@ class PolicyTests(unittest.TestCase):
             AcceptedTicketRecord("e1", early, 1000, "EUR"),
             AcceptedTicketRecord("e2", fold1, 1000, "EUR"),
         ]
-        res = evaluate_policy(pol, self._pair(late), late, stakes_cents=(500, 500), accepted_tickets=tix)
+        res = evaluate_policy(
+            pol,
+            self._pair(late),
+            late,
+            stakes_cents=(500, 500),
+            accepted_tickets=tix,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
         self.assertFalse(res.allowed)
         self.assertIn("policy_daily_limit", res.block_codes)  # 2 used + 2 needed = 4 > 3
         res_cont = evaluate_policy(
@@ -396,8 +407,10 @@ class PolicyTests(unittest.TestCase):
             stakes_cents=(500, 500),
             accepted_leg_indices=frozenset({0}),
             accepted_tickets=tix,
+            settlement_completed="verified",
+            identity_verified=True,
         )
-        self.assertTrue(res_cont.allowed)  # 2 used + 1 remaining = 3 <= 3, 2000 + 500 <= 3000
+        self.assertTrue(res_cont.allowed, res_cont.blocks)  # 2 used + 1 remaining = 3 <= 3, 2000 + 500 <= 3000
 
     def test_spacing_across_midnight_and_eur_only_turnover(self) -> None:
         t_day1 = _ts_bratislava(2026, 12, 14, 23, 50)
@@ -411,7 +424,15 @@ class PolicyTests(unittest.TestCase):
         )
         # External ticket across midnight blocks spacing.
         ext = [AcceptedTicketRecord("ext-op", t_day1, 2000, "EUR")]
-        res = evaluate_policy(pol, self._pair(t_day2), t_day2, stakes_cents=(500, 500), accepted_tickets=ext)
+        res = evaluate_policy(
+            pol,
+            self._pair(t_day2),
+            t_day2,
+            stakes_cents=(500, 500),
+            accepted_tickets=ext,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
         self.assertIn("policy_spacing", res.block_codes)
 
         # Own Leg 1 accepted at 23:50 does NOT trigger spacing against Leg 2 at 00:10,
@@ -425,6 +446,8 @@ class PolicyTests(unittest.TestCase):
             accepted_leg_indices=frozenset({0}),
             current_op_id="op-self",
             accepted_tickets=own,
+            settlement_completed="verified",
+            identity_verified=True,
         )
         self.assertTrue(res_self.allowed, res_self.blocks)
 
@@ -432,21 +455,30 @@ class PolicyTests(unittest.TestCase):
         usd_tix = [AcceptedTicketRecord("usd-op", _ts_bratislava(2026, 12, 15, 10, 0), 999_999, "USD")]
         now_noon = _ts_bratislava(2026, 12, 15, 12, 0)
         pol_day = ExecutionPolicy(daily_ticket_limit=10, daily_turnover_cap_cents=3000)
-        res_usd = evaluate_policy(pol_day, self._pair(now_noon), now_noon, stakes_cents=(1000, 1000), accepted_tickets=usd_tix)
+        res_usd = evaluate_policy(
+            pol_day,
+            self._pair(now_noon),
+            now_noon,
+            stakes_cents=(1000, 1000),
+            accepted_tickets=usd_tix,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
         self.assertTrue(res_usd.allowed, res_usd.blocks)
 
     def test_direction_exposure_and_freshness_and_settlement(self) -> None:
         now = _ts_bratislava(2026, 12, 15, 12, 0)
         pol = ExecutionPolicy()
         ev = EventIdentity(event_id="ev1", sport="soccer", home="A", away="B", start=int(now) + 3600)
+        verified_kw = {"settlement_completed": "verified", "identity_verified": True}
 
-        # Same direction on FortunaSK allowed; opposite direction blocked; incomparable requires review.
+        # Same direction on FortunaSK allowed; opposite direction blocked; incomparable blocked by default unless review_approved.
         exp_home = OpenExposure("op-old", "FortunaSK", ev, outcome="home", semantics={"family": "handicap", "way": 2, "line": -1})
-        res_same = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home])
-        self.assertTrue(res_same.allowed)
+        res_same = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], **verified_kw)
+        self.assertTrue(res_same.allowed, res_same.blocks)
 
         exp_away = OpenExposure("op-old2", "FortunaSK", ev, outcome="away", semantics={"family": "winner", "way": 3})
-        res_opp = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_away])
+        res_opp = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_away], **verified_kw)
         self.assertFalse(res_opp.allowed)
         self.assertIn("same_direction_opposite", res_opp.block_codes)
 
@@ -455,54 +487,64 @@ class PolicyTests(unittest.TestCase):
             LegQuote("FortunaSK", "2.10", outcome="Over 2.5", confirmed_at=now - 2, semantics={"family": "totals", "way": 2}),
             LegQuote("NikeSK", "2.10", outcome="Under 2.5", confirmed_at=now - 2, semantics={"family": "totals", "way": 2}),
         )
-        res_inc = evaluate_policy(pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home])
-        self.assertTrue(res_inc.allowed)
-        self.assertTrue(res_inc.requires_review)
-        self.assertIn("same_direction_unknown", res_inc.warning_codes)
-
-        pol_strict_rev = ExecutionPolicy(require_review_approval_for_incomparable=True)
-        res_inc_blk = evaluate_policy(pol_strict_rev, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home])
+        # Default policy fails closed on incomparable exposure without explicit review_approved=True.
+        res_inc_blk = evaluate_policy(pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], **verified_kw)
         self.assertFalse(res_inc_blk.allowed)
-        self.assertTrue(
-            evaluate_policy(pol_strict_rev, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], review_approved=True).allowed
+        self.assertTrue(res_inc_blk.requires_review)
+        self.assertIn("same_direction_unknown", res_inc_blk.block_codes)
+
+        res_inc_ok = evaluate_policy(
+            pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], review_approved=True, **verified_kw
         )
+        self.assertTrue(res_inc_ok.allowed, res_inc_ok.blocks)
+        self.assertTrue(res_inc_ok.requires_review)
+        self.assertIn("same_direction_unknown", res_inc_ok.warning_codes)
+
+        pol_relaxed_rev = ExecutionPolicy(require_review_approval_for_incomparable=False)
+        res_inc_relaxed = evaluate_policy(
+            pol_relaxed_rev, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], **verified_kw
+        )
+        self.assertTrue(res_inc_relaxed.allowed, res_inc_relaxed.blocks)
+        self.assertTrue(res_inc_relaxed.requires_review)
+        self.assertIn("same_direction_unknown", res_inc_relaxed.warning_codes)
 
         # Freshness <= 30s normal, <= 15s + post-detection reconfirmation for ROI >= 20%.
-        self.assertTrue(evaluate_policy(pol, self._pair(now, age1=30.0), now, stakes_cents=(1000, 1000)).allowed)
-        self.assertIn("freshness_stale", evaluate_policy(pol, self._pair(now, age1=30.1), now, stakes_cents=(1000, 1000)).block_codes)
+        self.assertTrue(evaluate_policy(pol, self._pair(now, age1=30.0), now, stakes_cents=(1000, 1000), **verified_kw).allowed)
+        self.assertIn("freshness_stale", evaluate_policy(pol, self._pair(now, age1=30.1), now, stakes_cents=(1000, 1000), **verified_kw).block_codes)
 
         rich = self._pair(now, p1="2.50", p2="2.50", age1=2.0, age2=2.0)  # 25% ROI
-        r_no_reconf = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 2.0)
+        r_no_reconf = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 2.0, **verified_kw)
         self.assertIn("freshness_reconfirmation_required", r_no_reconf.block_codes)
-        r_ok = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 5.0)
+        r_ok = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 5.0, **verified_kw)
         self.assertTrue(r_ok.allowed, r_ok.blocks)
         rich_old = self._pair(now, p1="2.50", p2="2.50", age1=16.0, age2=2.0)
         self.assertIn(
             "freshness_stale_high_roi",
-            evaluate_policy(pol, rich_old, now, stakes_cents=(1000, 1000), detected_at=now - 20.0).block_codes,
+            evaluate_policy(pol, rich_old, now, stakes_cents=(1000, 1000), detected_at=now - 20.0, **verified_kw).block_codes,
         )
 
         # Settlement completed gate.
         self.assertIn(
             "settlement_completed_unverified",
-            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="unverified").block_codes,
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="unverified", identity_verified=True).block_codes,
         )
         self.assertIn(
             "settlement_completed_incompatible",
-            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="incompatible").block_codes,
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="incompatible", identity_verified=True).block_codes,
         )
         self.assertTrue(same_event({"legs": [{"bookmaker": "fortuna", "fixture": "fx1"}]}, {"legs": [{"bookmaker": "FortunaSK", "fixture": "fx1"}]}))
 
     def test_bug16_active_holds_and_r16_subcent_and_override_guards(self) -> None:
         now = _ts_bratislava(2026, 12, 15, 12, 0)
         pol = ExecutionPolicy(daily_ticket_limit=2, daily_turnover_cap_cents=2500)
+        verified_kw = {"settlement_completed": "verified", "identity_verified": True}
         holds_other = [
             ActiveHoldRecord("op-other", 1200, "EUR", "FortunaSK", ticket_count=1),
             ActiveHoldRecord("op-other", 1300, "EUR", "NikeSK", ticket_count=1),
         ]
         # Other op's active holds MUST block prospective daily limit & EUR cap.
         res_blk = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1200, 1300), current_op_id="op-mine", active_holds=holds_other
+            pol, self._pair(now), now, stakes_cents=(1200, 1300), current_op_id="op-mine", active_holds=holds_other, **verified_kw
         )
         self.assertFalse(res_blk.allowed)
         self.assertIn("policy_daily_limit", res_blk.block_codes)
@@ -512,18 +554,18 @@ class PolicyTests(unittest.TestCase):
 
         # Own op holds do NOT self-block; legacy_unknown holds are ignored.
         res_self = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1200, 1300), current_op_id="op-other", active_holds=holds_other
+            pol, self._pair(now), now, stakes_cents=(1200, 1300), current_op_id="op-other", active_holds=holds_other, **verified_kw
         )
         self.assertTrue(res_self.allowed, res_self.blocks)
         legacy_holds = [ActiveHoldRecord("op-old", 5000, "EUR", "FortunaSK", ticket_count=5, kind="legacy_unknown")]
         self.assertTrue(
-            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1200, 1300), active_holds=legacy_holds).allowed
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1200, 1300), active_holds=legacy_holds, **verified_kw).allowed
         )
 
         # Non-EUR hold counts toward ticket slots but NOT EUR daily turnover cap.
         pol_tix4 = ExecutionPolicy(daily_ticket_limit=4, daily_turnover_cap_cents=2500)
         usd_hold = [ActiveHoldRecord("op-usd", 99999, "USD", "Stake", ticket_count=2)]
-        res_usd = evaluate_policy(pol_tix4, self._pair(now), now, stakes_cents=(1200, 1300), active_holds=usd_hold)
+        res_usd = evaluate_policy(pol_tix4, self._pair(now), now, stakes_cents=(1200, 1300), active_holds=usd_hold, **verified_kw)
         self.assertTrue(res_usd.allowed, res_usd.blocks)
         self.assertEqual((res_usd.active_held_count, res_usd.active_held_turnover_cents), (2, 0))
 
@@ -534,7 +576,7 @@ class PolicyTests(unittest.TestCase):
             {"daily_turnover_cents_override": -100},
             {"last_external_accepted_at_override": float("nan")},
         ):
-            r = evaluate_policy(pol_tix4, self._pair(now), now, stakes_cents=(1000, 1000), **kw)  # type: ignore[arg-type]
+            r = evaluate_policy(pol_tix4, self._pair(now), now, stakes_cents=(1000, 1000), **verified_kw, **kw)  # type: ignore[arg-type]
             self.assertFalse(r.allowed)
             self.assertIn("invalid_ledger_override", r.block_codes)
 
@@ -579,7 +621,8 @@ class PolicyTests(unittest.TestCase):
             LegQuote("nike", "2.10", outcome="home", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
         )
         res_swap_blk = evaluate_policy(
-            pol, pair_swapped_opp, now, stakes_cents=(1000, 1000), event=ev_ba, open_exposures=[exp_slovan]
+            pol, pair_swapped_opp, now, stakes_cents=(1000, 1000), event=ev_ba, open_exposures=[exp_slovan],
+            settlement_completed="verified", identity_verified=True,
         )
         self.assertIn("same_direction_opposite", res_swap_blk.block_codes)
 
@@ -589,7 +632,8 @@ class PolicyTests(unittest.TestCase):
             LegQuote("nike", "2.10", outcome="away", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
         )
         res_swap_ok = evaluate_policy(
-            pol, pair_swapped_same, now, stakes_cents=(1000, 1000), event=ev_ba, open_exposures=[exp_slovan]
+            pol, pair_swapped_same, now, stakes_cents=(1000, 1000), event=ev_ba, open_exposures=[exp_slovan],
+            settlement_completed="verified", identity_verified=True,
         )
         self.assertTrue(res_swap_ok.allowed, res_swap_ok.blocks)
 
@@ -598,7 +642,10 @@ class PolicyTests(unittest.TestCase):
             LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=now - 1),
             LegQuote("fortuna", "2.10", outcome="away", confirmed_at=now - 1),
         )
-        res_intra = evaluate_policy(pol, intra_pair, now, stakes_cents=(1000, 1000), open_exposures=())
+        res_intra = evaluate_policy(
+            pol, intra_pair, now, stakes_cents=(1000, 1000), open_exposures=(),
+            settlement_completed="verified", identity_verified=True,
+        )
         self.assertIn("same_direction_opposite", res_intra.block_codes)
 
         # 4) Multi-leg same bookmaker {"home", "unknown"} vs open "away" STILL blocks (no collapse to unknown!).
@@ -611,7 +658,8 @@ class PolicyTests(unittest.TestCase):
         exp_empty_op = OpenExposure("", "fortuna", ev_ab, outcome="away", semantics={"family": "winner"})
         # Also tests that op_id="" with current_op_id="" is NOT skipped!
         res_multi = evaluate_policy(
-            pol_3, three_legs, now, stakes_cents=(500, 500, 500), current_op_id="", event=ev_ab, open_exposures=[exp_empty_op]
+            pol_3, three_legs, now, stakes_cents=(500, 500, 500), current_op_id="", event=ev_ab, open_exposures=[exp_empty_op],
+            settlement_completed="verified", identity_verified=True,
         )
         self.assertIn("same_direction_opposite", res_multi.block_codes)
 
@@ -632,8 +680,17 @@ class PolicyTests(unittest.TestCase):
             outcome="Over 2.5",
             semantics={"family": "totals", "way": 2},
         )
+        res_tot_blk = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_totals],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertFalse(res_tot_blk.allowed)
+        self.assertEqual(res_tot_blk.block_codes, ("same_direction_unknown",))
+        self.assertTrue(res_tot_blk.requires_review)
+
         res_tot = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_totals]
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_totals],
+            settlement_completed="verified", identity_verified=True, review_approved=True,
         )
         self.assertTrue(res_tot.allowed, res_tot.blocks)
         self.assertEqual(res_tot.warning_codes, ("same_direction_unknown",))
@@ -647,7 +704,8 @@ class PolicyTests(unittest.TestCase):
             semantics=None,
         )
         res_fb = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_no_explicit]
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_no_explicit],
+            settlement_completed="verified", identity_verified=True,
         )
         self.assertIn("same_direction_opposite", res_fb.block_codes)
 
@@ -661,6 +719,7 @@ class PolicyTests(unittest.TestCase):
     def test_pair_risk_block_kill_switch_exact_hours_dst_datetimes_and_roi_guards(self) -> None:
         now = _ts_bratislava(2026, 12, 15, 12, 0)
         pol = ExecutionPolicy()
+        verified_kw = {"settlement_completed": "verified", "identity_verified": True}
 
         # Stake x SYNOTtip blocked regardless of order or aliases!
         for b1, b2 in (("Stake", "Synottip"), ("Synottip", "Stake"), ("stake.com", "SYNOT tip")):
@@ -668,16 +727,17 @@ class PolicyTests(unittest.TestCase):
                 LegQuote(b1, "2.10", outcome="home", confirmed_at=now - 1),
                 LegQuote(b2, "2.10", outcome="away", confirmed_at=now - 1),
             )
-            res = evaluate_policy(pol, pair, now, stakes_cents=(1000, 1000))
+            res = evaluate_policy(pol, pair, now, stakes_cents=(1000, 1000), **verified_kw)
             self.assertFalse(res.allowed)
             self.assertIn("policy_blocked_pair", res.block_codes)
             self.assertIn("leg1_not_online_cancellable", res.block_codes)
+            self.assertIn("jurisdiction_blocked", res.block_codes)
 
         # Kill-switch blocks new entry (accepted_leg_indices empty), allows hedging already-accepted Leg 1.
-        res_ks = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), kill_switch_active=True)
+        res_ks = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), kill_switch_active=True, **verified_kw)
         self.assertIn("policy_kill_switch", res_ks.block_codes)
         res_ks_hedge = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices=frozenset({0}), kill_switch_active=True
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices=frozenset({0}), kill_switch_active=True, **verified_kw
         )
         self.assertNotIn("policy_kill_switch", res_ks_hedge.block_codes)
         self.assertTrue(res_ks_hedge.allowed, res_ks_hedge.blocks)
@@ -700,25 +760,279 @@ class PolicyTests(unittest.TestCase):
 
         # Explicit lower roi_pct cannot hide actual 25% ROI reconfirmation gate; NaN roi_pct fails closed.
         rich = self._pair(now, p1="2.50", p2="2.50", age1=2.0, age2=2.0)
-        res_hide = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 2.0, roi_pct=3.0)
+        res_hide = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 2.0, roi_pct=3.0, **verified_kw)
         self.assertIn("freshness_reconfirmation_required", res_hide.block_codes)
-        res_nan = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), roi_pct=float("nan"))
+        res_nan = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), roi_pct=float("nan"), **verified_kw)
         self.assertIn("invalid_roi_pct", res_nan.block_codes)
 
         # Incompatible settlement ALWAYS blocked even when require_verified_completed_settlement=False.
         pol_relaxed = ExecutionPolicy(require_verified_completed_settlement=False)
         res_incomp = evaluate_policy(
-            pol_relaxed, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="INCOMPATIBLE"
+            pol_relaxed, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="INCOMPATIBLE", identity_verified=True
         )
         self.assertIn("settlement_completed_incompatible", res_incomp.block_codes)
 
         # Invalid leg price and invalid accepted_leg_indices rejected.
         bad_price_pair = self._pair(now, p1="1.00", p2="2.10")
-        self.assertIn("invalid_leg_price", evaluate_policy(pol, bad_price_pair, now, stakes_cents=(1000, 1000)).block_codes)
+        self.assertIn("invalid_leg_price", evaluate_policy(pol, bad_price_pair, now, stakes_cents=(1000, 1000), **verified_kw).block_codes)
         with self.assertRaises(ValueError):
-            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices={True})  # type: ignore[arg-type]
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices={True}, **verified_kw)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices={5})
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices={5}, **verified_kw)
+
+    def test_p0_5_fail_closed_defaults_jurisdiction_incomparable_and_r18_postponement(self) -> None:
+        now = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol = ExecutionPolicy()
+        self.assertTrue(pol.block_jurisdiction_blocked)
+        self.assertTrue(pol.require_review_approval_for_incomparable)
+        self.assertTrue(pol.require_verified_completed_settlement)
+        self.assertTrue(pol.require_online_cancellable_leg1)
+
+        stake_pair = (
+            LegQuote("FortunaSK", "2.10", outcome="home", fixture="fx1", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+            LegQuote("Stake", "2.10", outcome="away", fixture="fx2", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+        )
+
+        # 1) Exact AG-REVIEW repro: omitting settlement_completed & identity_verified on ["FortunaSK", "Stake"] MUST fail closed!
+        res_repro = evaluate_policy(pol, stake_pair, now, stakes_cents=(1000, 1000))
+        self.assertFalse(res_repro.allowed)
+        self.assertIn("identity_unverified", res_repro.block_codes)
+        self.assertIn("settlement_completed_unverified", res_repro.block_codes)
+        self.assertIn("jurisdiction_blocked", res_repro.block_codes)
+
+        # Even if stakes_cents is omitted, jurisdiction_blocked + identity/settlement blocks are still reported!
+        res_repro_no_stakes = evaluate_policy(pol, stake_pair, now)
+        self.assertFalse(res_repro_no_stakes.allowed)
+        self.assertIn("identity_unverified", res_repro_no_stakes.block_codes)
+        self.assertIn("settlement_completed_unverified", res_repro_no_stakes.block_codes)
+        self.assertIn("jurisdiction_blocked", res_repro_no_stakes.block_codes)
+        self.assertIn("policy_stake_unknown", res_repro_no_stakes.block_codes)
+
+        # 2) Omitting settlement_completed alone on valid non-Stake pair MUST fail closed (also empty/unknown/non-str).
+        for bad_sc in (None, "", "   ", "unverified", "unknown", 123):
+            kw = {"identity_verified": True} if bad_sc is None else {"settlement_completed": bad_sc, "identity_verified": True}
+            r_sc = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), **kw)  # type: ignore[arg-type]
+            self.assertFalse(r_sc.allowed, f"Expected fail-closed for settlement_completed={bad_sc!r}")
+            self.assertIn("settlement_completed_unverified", r_sc.block_codes)
+
+        # 3) Omitting identity_verified alone on valid non-Stake pair MUST fail closed (also False/None/non-bool).
+        r_id_default = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="verified")
+        self.assertFalse(r_id_default.allowed)
+        self.assertIn("identity_unverified", r_id_default.block_codes)
+        for bad_id in (False, None, "true", 1):
+            r_id = evaluate_policy(
+                pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="verified", identity_verified=bad_id  # type: ignore[arg-type]
+            )
+            self.assertFalse(r_id.allowed, f"Expected fail-closed for identity_verified={bad_id!r}")
+            self.assertIn("identity_unverified", r_id.block_codes)
+
+        # 4) ["FortunaSK", "Stake"] (and alias "Stake.com") with explicit verified settlement & identity STILL blocked by default!
+        for stake_alias in ("Stake", "Stake.com"):
+            sp = (
+                LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=now - 1),
+                LegQuote(stake_alias, "2.10", outcome="away", confirmed_at=now - 1),
+            )
+            r_jur = evaluate_policy(pol, sp, now, stakes_cents=(1000, 1000), settlement_completed="verified", identity_verified=True)
+            self.assertFalse(r_jur.allowed)
+            self.assertEqual(r_jur.block_codes, ("jurisdiction_blocked",))
+
+        # 5) Incomparable exposure without review_approved=True MUST fail closed by default.
+        ev = EventIdentity(event_id="ev-p05", sport="soccer", home="A", away="B", start=int(now) + 3600)
+        exp_home = OpenExposure("op-prev", "FortunaSK", ev, outcome="home", semantics={"family": "winner", "way": 3})
+        totals_pair = (
+            LegQuote("FortunaSK", "2.10", outcome="Over 2.5", confirmed_at=now - 1, semantics={"family": "totals", "way": 2}),
+            LegQuote("NikeSK", "2.10", outcome="Under 2.5", confirmed_at=now - 1, semantics={"family": "totals", "way": 2}),
+        )
+        r_inc_fail = evaluate_policy(
+            pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertFalse(r_inc_fail.allowed)
+        self.assertTrue(r_inc_fail.requires_review)
+        self.assertIn("same_direction_unknown", r_inc_fail.block_codes)
+
+        # 6) R18 Tier-2 postponement honesty checks.
+        self.assertEqual(BOOKMAKER_POSTPONEMENT_WINDOWS["FortunaSK"], "D+1")
+        self.assertEqual(BOOKMAKER_POSTPONEMENT_WINDOWS["NikeSK"], "24h")
+        self.assertEqual(BOOKMAKER_POSTPONEMENT_WINDOWS["Tipos"], "D+2")
+        self.assertEqual(infer_r18_postponement_tier(self._pair(now), sport="soccer"), "different")
+        self.assertEqual(infer_r18_postponement_tier(self._pair(now), sport="tennis"), "unverified")
+        self.assertEqual(infer_r18_postponement_tier(self._pair(now), sport="tabletennis"), "unverified")
+        self.assertEqual(
+            infer_r18_postponement_tier(
+                (LegQuote("MonacoBetSK", "2.10"), LegQuote("TipsportSK", "2.10")), sport="soccer"
+            ),
+            "unverified",
+        )
+        self.assertEqual(
+            infer_r18_postponement_tier((LegQuote("FortunaSK", "2.10"), LegQuote("Stake", "2.10")), sport="soccer"),
+            "different",
+        )
+        self.assertEqual(
+            infer_r18_postponement_tier((LegQuote("FortunaSK", "2.10"), LegQuote("Stake", "2.10")), sport="icehockey"),
+            "unverified",
+        )
+
+        # Unverified or different Tier-2 postponement fails closed by default!
+        r_p_diff = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified", settlement_postponement="different", identity_verified=True,
+        )
+        self.assertFalse(r_p_diff.allowed)
+        self.assertTrue(r_p_diff.requires_review)
+        self.assertIn("settlement_postponement_different", r_p_diff.block_codes)
+
+        for bad_postp in ("unverified", "", "unknown", 99):
+            r_p_unv = evaluate_policy(
+                pol, self._pair(now), now, stakes_cents=(1000, 1000),
+                settlement_completed="verified", settlement_postponement=bad_postp, identity_verified=True,  # type: ignore[arg-type]
+            )
+            self.assertFalse(r_p_unv.allowed, f"Expected fail-closed for settlement_postponement={bad_postp!r}")
+            self.assertTrue(r_p_unv.requires_review)
+            self.assertIn("settlement_postponement_unverified", r_p_unv.block_codes)
+
+        # Incompatible postponement ALWAYS fails closed — even with review_approved=True & relaxed completed!
+        r_p_inc = evaluate_policy(
+            ExecutionPolicy(require_verified_completed_settlement=False),
+            self._pair(now),
+            now,
+            stakes_cents=(1000, 1000),
+            settlement_completed="verified",
+            settlement_postponement="incompatible",
+            identity_verified=True,
+            review_approved=True,
+        )
+        self.assertFalse(r_p_inc.allowed)
+        self.assertIn("settlement_postponement_incompatible", r_p_inc.block_codes)
+
+        # R18 settlement_tiers dict integration (fail closed on different/unverified/missing/invalid, allow verified).
+        r_tiers_diff = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers={"completed": "verified", "postponement": "different"},
+            identity_verified=True,
+        )
+        self.assertFalse(r_tiers_diff.allowed)
+        self.assertIn("settlement_postponement_different", r_tiers_diff.block_codes)
+
+        r_tiers_missing_postp = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers={"completed": "verified"},
+            identity_verified=True,
+        )
+        self.assertFalse(r_tiers_missing_postp.allowed)
+        self.assertIn("settlement_postponement_unverified", r_tiers_missing_postp.block_codes)
+
+        r_tiers_bad = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers="not-a-dict",  # type: ignore[arg-type]
+            identity_verified=True,
+        )
+        self.assertFalse(r_tiers_bad.allowed)
+        self.assertIn("settlement_tiers_invalid", r_tiers_bad.block_codes)
+
+        # Event dict carrying R18 settlement_tiers / postponement_tier / settlement_compatibility fails closed.
+        r_ev_tiers = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            event={"event_id": "ev-r18", "settlement_tiers": {"completed": "verified", "postponement": "different"}},
+            identity_verified=True,
+        )
+        self.assertFalse(r_ev_tiers.allowed)
+        self.assertIn("settlement_postponement_different", r_ev_tiers.block_codes)
+
+        r_ev_compat = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            event={"event_id": "ev-r18-2", "settlement_compatibility": "unknown"},
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertFalse(r_ev_compat.allowed)
+        self.assertIn("settlement_status_unverified", r_ev_compat.block_codes)
+
+        # Event vs settlement_tiers postponement conflict fails closed (even if event claims 'verified').
+        r_ev_conflict = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            event={"event_id": "ev-r18-conflict", "settlement_postponement": "verified"},
+            settlement_tiers={"completed": "verified", "postponement": "different"},
+            identity_verified=True,
+        )
+        self.assertFalse(r_ev_conflict.allowed)
+        self.assertIn("settlement_postponement_different", r_ev_conflict.block_codes)
+
+        # R18 honesty contradiction: cannot claim settlement_status="compatible" while postponement is "different" even with review_approved=True!
+        r_dishonest = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified",
+            settlement_status="compatible",
+            settlement_postponement="different",
+            identity_verified=True,
+            review_approved=True,
+        )
+        self.assertFalse(r_dishonest.allowed)
+        self.assertIn("settlement_status_unverified", r_dishonest.block_codes)
+
+        # Explicit review_approved=True without dishonest overall status allows with honest warning when require_verified_postponement_settlement=False.
+        r_rev_ok = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified",
+            settlement_postponement="different",
+            identity_verified=True,
+            review_approved=True,
+        )
+        self.assertTrue(r_rev_ok.allowed, r_rev_ok.blocks)
+        self.assertTrue(r_rev_ok.requires_review)
+        self.assertIn("settlement_postponement_different", r_rev_ok.warning_codes)
+
+        # Strict require_verified_postponement_settlement=True blocks omitted AND reviewed-different postponement!
+        pol_strict_postp = ExecutionPolicy(require_verified_postponement_settlement=True)
+        r_sp_omit = evaluate_policy(
+            pol_strict_postp, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertFalse(r_sp_omit.allowed)
+        self.assertIn("settlement_postponement_unverified", r_sp_omit.block_codes)
+        r_sp_diff = evaluate_policy(
+            pol_strict_postp, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified", settlement_postponement="different", identity_verified=True, review_approved=True,
+        )
+        self.assertFalse(r_sp_diff.allowed)
+        self.assertIn("settlement_postponement_different", r_sp_diff.block_codes)
+
+        # Valid verified R18 inputs succeed cleanly!
+        r_r18_ok = evaluate_policy(
+            pol_strict_postp, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers={"completed": "verified", "postponement": "verified"},
+            settlement_status="compatible",
+            identity_verified=True,
+        )
+        self.assertTrue(r_r18_ok.allowed, r_r18_ok.blocks)
+
+        # 7) Reconciled R18 dict loading from surebet/execution_policy.py preserves fail-closed defaults & pair blocks.
+        r18_pol = ExecutionPolicy.from_r16_dict(
+            {
+                "leg_limit": 15,
+                "daily_limit": 4,
+                "daily_cap": 0,
+                "start": "08:00",
+                "end": "22:00",
+                "spacing": 15,
+                "two_only": True,
+                "stake": 25,
+                "double_no_storno_action": "block",
+                "blocked_pairs": ["FortunaSK × Tipos"],
+                "pair_risk_overrides": {"FortunaSK × NikeSK": "block"},
+            }
+        )
+        self.assertTrue(r18_pol.block_jurisdiction_blocked)
+        self.assertTrue(r18_pol.require_review_approval_for_incomparable)
+        for pair_t in (DEFAULT_BLOCKED_BOOKMAKER_PAIRS[0], ("FortunaSK", "Tipos"), ("FortunaSK", "NikeSK")):
+            self.assertIn(tuple(sorted(pair_t)), r18_pol.blocked_bookmaker_pairs)
+        with self.assertRaises(PolicyConfigError):
+            ExecutionPolicy.from_r16_dict(
+                {
+                    "leg_limit": 15, "daily_limit": 4, "daily_cap": 0, "start": "08:00", "end": "22:00",
+                    "spacing": 0, "two_only": True, "stake": 25, "double_no_storno_action": "invalid",
+                }
+            )
 
 
 class StateMachineAndJournalTests(unittest.TestCase):
@@ -739,18 +1053,36 @@ class StateMachineAndJournalTests(unittest.TestCase):
     def test_happy_path_storno_ordering_and_wal_append_only(self) -> None:
         with ExecutionJournal(self.db_path) as journal:
             self.assertEqual(journal.journal_mode.lower(), "wal")
-            sm = ExecutionStateMachine.plan(
+            # Default fail-closed policy blocks SR jurisdiction-blocked Stake pre-submit with 0 intents,
+            # while storno ordering STILL places FortunaSK ahead of Stake in PLANNED!
+            sm_stake = ExecutionStateMachine.plan(
                 journal,
-                "cmd-plan",
-                "exec-1",
+                "cmd-plan-stake",
+                "exec-stake-blocked",
                 legs=self._legs("Stake", "FortunaSK"),
                 policy=ExecutionPolicy(),
                 now_ts=self.now,
                 anchor_euros=10,
             )
-            # Invariant: FortunaSK (rank 1) selected as Leg 1, NEVER Stake (rank 6)!
+            self.assertEqual(sm_stake.leg1.bookmaker, "FortunaSK")
+            self.assertEqual(sm_stake.leg2.bookmaker, "Stake")
+            out_stake = sm_stake.begin_leg1_submit("cmd-l1-sub-stake", self.now)
+            self.assertEqual(out_stake.state, ExecutionState.ABORTED)
+            self.assertIn("jurisdiction_blocked", out_stake.details["blocks"])
+            self.assertEqual(len(journal.list_intents("exec-stake-blocked")), 0)
+
+            # Non-jurisdiction-blocked pair (Synottip rank 5 + FortunaSK rank 1): FortunaSK ALWAYS Leg 1!
+            sm = ExecutionStateMachine.plan(
+                journal,
+                "cmd-plan",
+                "exec-1",
+                legs=self._legs("Synottip", "FortunaSK"),
+                policy=ExecutionPolicy(),
+                now_ts=self.now,
+                anchor_euros=10,
+            )
             self.assertEqual(sm.leg1.bookmaker, "FortunaSK")
-            self.assertEqual(sm.leg2.bookmaker, "Stake")
+            self.assertEqual(sm.leg2.bookmaker, "Synottip")
             self.assertEqual(sm.state, ExecutionState.PLANNED)
 
             out1 = sm.begin_leg1_submit("cmd-l1-sub", self.now)
@@ -766,7 +1098,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm.confirm_leg1("cmd-l1-acc", self.now + 1, ticket_id="T1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
             self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
 
-            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=LegQuote("Stake", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=LegQuote("Synottip", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
             self.assertEqual(sm.state, ExecutionState.LEG2_RECALC)
 
             out2 = sm.evaluate_and_begin_leg2_submit("cmd-l2-sub", self.now + 2.5)
@@ -1014,6 +1346,8 @@ class StateMachineAndJournalTests(unittest.TestCase):
             stakes_cents=(1000, 1000),
             event=EventIdentity(event_id="rot-new"),
             open_exposures=[exp_rot],
+            settlement_completed="verified",
+            identity_verified=True,
         )
         self.assertIn("same_direction_opposite", res_rot.block_codes)
 
@@ -1093,6 +1427,28 @@ class StateMachineAndJournalTests(unittest.TestCase):
                 cancellation_proof=CancellationProof("F-E1", "FortunaSK", "CR-OK", self.now + 4.5),
             )
             self.assertEqual(sm.state, ExecutionState.STORNO_CONFIRMED)
+
+    def test_p1_3_package_is_live_execution_requested_matches_adapter(self) -> None:
+        import surebet.execution as ex
+        from surebet.execution import adapter as adapter_mod
+
+        self.assertIs(ex.is_live_execution_requested, adapter_mod.is_live_execution_requested)
+        for env, expected in (
+            ({}, False),
+            ({"PHASE_B_LIVE_EXECUTION": "0"}, False),
+            ({"PHASE_B_LIVE_EXECUTION": "false"}, False),
+            ({"PHASE_B_LIVE_EXECUTION": "1"}, True),
+            ({"PHASE_B_LIVE_EXECUTION": "true"}, True),
+            ({"PHASE_B_LIVE_EXECUTION": "yes"}, True),
+        ):
+            self.assertEqual(ex.is_live_execution_requested(env), expected)
+            self.assertEqual(adapter_mod.is_live_execution_requested(env), expected)
+
+        for invalid in ("maybe", "live", "2", "enabled"):
+            with self.assertRaises(ex.LiveExecutionDisabledError):
+                ex.is_live_execution_requested({"PHASE_B_LIVE_EXECUTION": invalid})
+            with self.assertRaises(adapter_mod.LiveExecutionDisabledError):
+                adapter_mod.is_live_execution_requested({"PHASE_B_LIVE_EXECUTION": invalid})
 
     def test_hardened_leg2_caps_prepare_failure_dual_proof_and_journal_invariants(self) -> None:
         # 1) Offline-only Phase B guard.
