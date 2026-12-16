@@ -307,9 +307,9 @@ class CaptureSource:
     def _ttl(self) -> float:
         return effective_max_age(self._freshness)
 
-    def _target_for(self, start: float | None, now: float) -> float:
+    def _target_for(self, start: float | None, now: float, *, matched: bool = True) -> float:
         if self._freshness.mode == "unified_300s":
-            return self._freshness.refresh_target_for(start, now, matched=True)
+            return self._freshness.refresh_target_for(start, now, matched=matched)
         return self._ttl() / 2.0
     # ------------------------------------------------------------------------ vstup
     def accept(self, item: dict) -> str | None:
@@ -956,7 +956,7 @@ class CaptureSource:
                     if now - last >= ttl:
                         overdue += 1
                         wanted.append((order, eid))
-                    target = last + self._target_for(start, now)
+                    target = last + self._target_for(start, now, matched=(eligible_keys > 0 if detail.complete_at else True))
                 refresh.append((target, edge, eid))
             self._single_market_skipped = single_ok_count
             wanted.sort()

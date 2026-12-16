@@ -184,9 +184,13 @@ export class StakeCollector {
     // Bez čitateľnej zdieľanej konfigurácie fail-closed na dokumentovaný interný rozpočet 1 rps (source_budgets.json:
     // stake authorized_max_rps = 1.0) – neznáma autorizácia nikdy nepovolí viac.
     let central = null;
-    try {
-      central = loadBookmakerConfig({configPath: c.bookmakers_config, legacyCfg: c}).bookmakers?.stake || null;
-    } catch (_) { central = null; }
+    if (c.bookmakers_central && typeof c.bookmakers_central === 'object') {
+      central = c.bookmakers_central;
+    } else {
+      try {
+        central = loadBookmakerConfig({configPath: c.bookmakers_config, legacyCfg: c}).bookmakers?.stake || null;
+      } catch (_) { central = null; }
+    }
     const fin = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
     const bounds = central ? [central.authorized_max_rps, central.technical_max_rps, central.effective_ceiling_rps].map(fin).filter(v => v !== null) : [];
     this.configError = central ? '' : 'zdieľaná konfigurácia nečitateľná – tempo fail-closed na 1/s';
@@ -197,14 +201,20 @@ export class StakeCollector {
     const initial = Math.min(hardSafe, Math.max(0.2, central ? initBase : (knob ?? initBase)));
     // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na schválený obal
     // a persistovaný strop regulátora nie je skryto orezaný. Bez centrály ostáva konzervatívny initial.
+    // R20: zdieľané kľúče AdaptiveRate (180 s / 1 okno / +20 % / +0.75) – v centrálnom režime nepreberá legacy 900 s.
     const rateCfg = {...c, stake_initial_rps: initial, stake_hard_max_rps: hardSafe,
-      stake_adaptive_ceiling_rps: central ? hardSafe : initial};
+      stake_adaptive_ceiling_rps: central ? hardSafe : initial,
+      stake_rate_window_sec: central ? (fin(central.adaptive_window_sec ?? central.window_sec ?? central.adaptive_rate?.window_sec) ?? 180) : (fin(c.stake_rate_window_sec) ?? 180),
+      stake_ramp_windows: central ? (fin(central.ramp_windows ?? central.adaptive_rate?.ramp_windows) ?? 1) : (fin(c.stake_ramp_windows) ?? 1),
+      stake_ramp_factor: central ? (fin(central.ramp_factor ?? central.adaptive_rate?.ramp_factor) ?? 1.20) : (fin(c.stake_ramp_factor) ?? 1.20),
+      stake_ramp_add: central ? (fin(central.ramp_add ?? central.adaptive_rate?.ramp_add) ?? 0.75) : (fin(c.stake_ramp_add) ?? 0.75)};
     this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'stake', initial, 1, hardSafe);
     if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.freshnessMode = String(c.freshness_mode || (central && central.freshness_mode) || 'legacy');
     const ttlOverride = fin(c.candidate_ttl_sec);
     this.candidateTtlSec = ttlOverride !== null && ttlOverride > 0 ? ttlOverride
       : (this.freshnessMode === 'unified_300s' ? UNIFIED_MAX_AGE : PRE_MAX_AGE);
+    this.explicitWorkers = fin(c.stake_workers);
     this.configuredWorkers = fin(c.stake_workers ?? (central && central.workers));
     this.bgReserveShare = Math.min(0.9, Math.max(0.05, fin(c.background_reserve_share ?? (central && central.background_reserve_share)) ?? 0.15));
     this.discSec = Math.max(120, Number(c.stake_disc_sec) || DISCOVERY_SEC);
@@ -229,6 +239,12 @@ export class StakeCollector {
     this.pool = null; this.poolSize = 0;
     this.fastScan = 0; this.fastPick = null;   // cache najstaršej prekrytej udalosti pre fast layer
     this.ewmaRtt = 0.25;
+    this.verifyWanted = new Map();    // ID -> počet aktívnych C4 verify požiadaviek čakajúcich na receipt
+    this._pagesCache = {at: -Infinity, total: 0};
+    this._running = false;
+    this._stopCheck = null;
+    this._refillTimer = null;
+    this._lastPruneAt = 0;
     this._stopped = false;
     this._verifyTimer = null;
     this.verifyPoller = d.api ? this.attachVerifyPoller(d.api) : null;
@@ -250,20 +266,38 @@ export class StakeCollector {
   backgroundOverBudget() { return (this.adaptive.background || 0) >= this.adaptive.current; }
   recordRtt(sec) { if (Number.isFinite(sec) && sec >= 0) this.ewmaRtt = this.ewmaRtt * 0.8 + sec * 0.2; }
   workers() {
-    if (this.configuredWorkers !== null && this.configuredWorkers >= 1) return Math.max(1, Math.min(MAX_WORKERS, Math.floor(this.configuredWorkers)));
-    // Little's Law: súbežnosť len prekrýva RTT (tempo nenásobí); pri 1 rps a RTT 0,3 s stačí 1–2 workery.
-    const rtt = Math.max(0.15, Math.min(0.6, this.ewmaRtt || 0.25));
-    return Math.max(1, Math.min(MAX_WORKERS, Math.ceil(this.adaptive.current * rtt * 1.5)));
+    if (this.explicitWorkers !== null && this.explicitWorkers >= 1) {
+      return Math.max(1, Math.min(MAX_WORKERS, Math.floor(this.explicitWorkers)));
+    }
+    // Option A: centrálna hodnota `workers` je spodná hranica; pri vyššom tempe škálujeme podľa Little's Law
+    // (RTT + réžia CDP/fronty) až po MAX_WORKERS pod jedným AdaptiveRate / sieťovým permitom.
+    const floor = this.configuredWorkers !== null && this.configuredWorkers >= 1
+      ? Math.max(1, Math.min(MAX_WORKERS, Math.floor(this.configuredWorkers))) : 1;
+    const rate = Math.max(0, this.adaptive.current || 0);
+    const rtt = Math.max(0.2, Math.min(0.8, this.ewmaRtt || 0.25));
+    const needed = Math.ceil(Math.max(rate * (rtt + 0.15) * 1.5, rate * 0.6));
+    return Math.max(floor, Math.min(MAX_WORKERS, needed));
   }
   ensurePool() {
     const target = this.workers();
-    if (!this.pool || this.poolSize !== target) {
-      // Pacing ostáva jediné miesto v gql() -> adaptive.pace(); pool nesmie zdvojiť čakanie.
-      if (this.pool) this.pool.stop();
+    if (!this.pool) {
       this.poolSize = target;
+      // Pacing ostáva jediné miesto v gql() -> adaptive.pace(); pool nesmie zdvojiť čakanie.
       this.pool = createWorkerPool({maxWorkers: target, pace: async () => true, maxQueue: 512, now: () => this.d.now()});
+    } else if (this.poolSize !== target) {
+      // Živá zmena stropu bez `pool.stop()` – rozbehnuté C4 verify/pass úlohy a deduplikácia sa nikdy nezrušia.
+      this.poolSize = target;
+      this.pool.setMaxWorkers(target);
     }
     return this.pool;
+  }
+  scheduleRefill() {
+    if (!this._running || this._stopped || this._stopCheck?.() || this.blocked() || this._refillTimer) return;
+    this._refillTimer = setImmediate(() => {
+      this._refillTimer = null;
+      if (!this._running || this._stopped || this._stopCheck?.() || this.blocked()) return;
+      this.schedule().catch(() => {});
+    });
   }
   submit(key, layer, priority, fn) {
     // Všetky úlohy cez jeden pool; `busy` drží výber mimo duplicít (pool dedup je len poistka).
@@ -271,7 +305,10 @@ export class StakeCollector {
     const pool = this.ensurePool();
     this.busy.add(key);
     const sub = pool.submit(key, fn, {layer, priority});
-    sub.promise.catch(() => {}).finally(() => this.busy.delete(key));
+    sub.promise.catch(() => {}).finally(() => {
+      this.busy.delete(key);
+      this.scheduleRefill();
+    });
     return sub;
   }
 
@@ -492,6 +529,13 @@ export class StakeCollector {
     return fx && fx.slug ? overlapTier(overlap, fx.slug) : 'unmatched';
   }
   // Prepočet cieľa/váhy turnaja najviac raz za GOAL_CACHE_SEC – overlap sa mení zvolna, horizonty tiež.
+  totalTourPages(now) {
+    if (now - this._pagesCache.at < 1) return this._pagesCache.total;
+    let total = 0;
+    for (const t of this.tours.values()) total += Math.max(1, t.pagesDone || 1);
+    this._pagesCache = {at: now, total};
+    return total;
+  }
   evalTour(key, now, overlap) {
     const t = this.tours.get(key);
     if (!t) return {goal: HORIZON_GOALS.unmatched_bg, weight: 1, minStart: null, background: true, yieldW: 1};
@@ -532,10 +576,13 @@ export class StakeCollector {
     }
     const pages = Math.max(1, t.pagesDone || 1);
     // Len neprekrytá jednostránková ponuka. Pri rovnakej cene stránky rozdeľuj frekvenciu
-    // podľa √počtu otvorených trhov: 16 → 120 s, 64 → 60 s. Kratší cieľ podľa štartu má prednosť.
+    // podľa √počtu otvorených trhov (16 → 120 s, 64 → 60 s), ale s podlahou odvodenou od
+    // dostupnej kapacity (`totalPages / (effRps * 0.5)`), aby vysoký post-R19 yield nepreťažil rozpočet.
     if (background && this.freshnessMode === 'unified_300s' && t.pageYield > 0 && minStart !== null) {
+      const effRps = Math.max(0.5, this.adaptive.effective ? this.adaptive.effective() : this.rate);
+      const bgFloor = Math.max(45, Math.min(HORIZON_GOALS.gt_24h, this.totalTourPages(now) / Math.max(0.5, effRps * 0.5)));
       const byYield = HORIZON_GOALS.h1_6 * Math.sqrt(64 / t.pageYield);
-      best = Math.min(best, HORIZON_GOALS.h6_24, Math.max(45, byYield));
+      best = Math.min(best, Math.max(bgFloor, byYield));
     }
     const yieldW = !yieldObs ? 1 : Math.min(1.5, Math.max(0.7, 1 + (yieldSum / pages - 16) / 160));
     const out = {at: now, goal: Number.isFinite(best) ? best : HORIZON_GOALS.unmatched_bg, weight, minStart, background, yieldW};
@@ -553,7 +600,7 @@ export class StakeCollector {
   pickJob(now, spareWorker = true) {
     if (this.discoveryNeed(now)) return {kind: 'discovery'};
     const overlap = overlapSnapshot(this.d.plan(), 'stake');
-    let best = null, bestScore = 0, oldestBg = null, oldestBgAge = -1, missed = 0;
+    let best = null, bestScore = 0, bestCritical = null, bestCriticalScore = 0, oldestBg = null, oldestBgAge = -1, missed = 0;
     let spare = null, spareYield = 0;
     for (const [key, t] of this.tours) {
       if (this.busy.has('pass:' + key)) continue;
@@ -581,6 +628,8 @@ export class StakeCollector {
       const horizonW = horizon !== null && horizon >= 0 ? (horizon <= 1800 ? 1.6 : horizon <= 7200 ? 1.25 : 1) : 1;
       const sc = ev.weight * (1 + effAge / Math.max(1, ev.goal)) * horizonW * (ev.yieldW || 1);
       if (sc > bestScore) { bestScore = sc; best = key; }
+      const criticalAge = Math.min(this.candidateTtlSec * 0.8, Math.max(ev.goal * 2, 90));
+      if ((!last || effAge >= criticalAge) && sc > bestCriticalScore) { bestCriticalScore = sc; bestCritical = key; }
     }
     this.missedNow = missed;
     // Vynútenie rezervy: sledovaný podiel v kĺzavom okne 64 výberov.
@@ -593,7 +642,7 @@ export class StakeCollector {
     if (!needBg) {
       if (now - this.fastScan >= 1) {
         this.fastScan = now; this.fastPick = null;
-        let fastAge = -1;
+        let fastRank = -Infinity;
         const ids = new Set([...(overlap.stale ? [] : Object.keys(overlap.fixtures)), ...overlap.boostSet]);
         for (const id of ids) {
           const fx = this.fxIndex.get(String(id));
@@ -607,36 +656,44 @@ export class StakeCollector {
           if (fx.start !== null && fx.start <= now) continue;
           const tier = this.tierOf(overlap, id, fx);
           if (tier !== 'active_arb' && tier !== 'high_overlap') continue;
+          const horizon = fx.start !== null ? fx.start - now : Infinity;
+          const threshold = tier === 'active_arb' ? FAST_LAYER_SEC
+            : horizon <= 3600 ? FAST_LAYER_SEC
+            : horizon <= 21600 ? 45 : 60;
           const age = now - (fx.at || 0);
-          if (age > fastAge) { fastAge = age; this.fastPick = {id: String(id), key: fx.key, age}; }
+          if (age < threshold) continue;
+          const rank = (tier === 'active_arb' ? 1e6 : 0) + (age - threshold);
+          if (rank > fastRank) { fastRank = rank; this.fastPick = {id: String(id), key: fx.key, tier, threshold, age}; }
         }
       }
       const pick = this.fastPick;
-      if (pick && pick.age >= FAST_LAYER_SEC && !this.busy.has('detail:' + pick.id)
+      const pickFx = pick && this.fxIndex.get(pick.id);
+      if (pick && pickFx && !this.busy.has('detail:' + pick.id)
           && !this.busy.has('pass:' + pick.key)
-          && !(this.fxIndex.get(pick.id)?.start !== null && this.fxIndex.get(pick.id)?.start <= now)
-          && (!this.fxIndex.get(pick.id)?.fastFailAt || now - this.fxIndex.get(pick.id).fastFailAt >= FAST_RETRY_SEC)
-          && now - (this.fxIndex.get(pick.id)?.at || 0) >= FAST_LAYER_SEC) fast = {id: pick.id, key: pick.key};
+          && !(pickFx.start !== null && pickFx.start <= now)
+          && (!pickFx.fastFailAt || now - pickFx.fastFailAt >= FAST_RETRY_SEC)
+          && now - (pickFx.at || 0) >= pick.threshold) fast = {id: pick.id, key: pick.key, tier: pick.tier};
     }
-    // Fast detail vlastného turnaja je duplicitný, keď je turnaj splatný, jednostránkový a viaczápasový:
-    // prechod stojí rovnako (1 požiadavka), ale potvrdí viac trhov naraz. Viacstránkový alebo
-    // jednozápasový turnaj zostáva pri cielenom detaile. Explicitná revalidácia (verify) sa nikdy nemení.
+    // Fast detail vlastného turnaja je duplicitný, keď je turnaj jednostránkový a viaczápasový
+    // s odstupom aspoň FAST_LAYER_SEC: prechod stojí rovnako (1 požiadavka), potvrdí všetky zápasy
+    // aj `passAt`. Viacstránkový alebo jednozápasový turnaj zostáva pri cielenom detaile; verify sa nemení.
     let preferPass = false;
     if (fast) {
       const t = this.tours.get(fast.key);
       if (t) {
-        const ev = this.evalTour(fast.key, now, overlap);
         const size = this.tourFx.get(fast.key)?.size || 0;
         const last = t.passAt || 0;
         const effAge = last ? now - last : 1e9;
-        const due = !last || effAge >= Math.min(ev.goal, this.candidateTtlSec);
-        if ((t.pagesDone || 0) === 1 && size >= 2 && due && !this.passCooledDown(t, now)) preferPass = true;
+        const batchReady = !last || effAge >= FAST_LAYER_SEC;
+        if ((t.pagesDone || 0) === 1 && size >= 2 && batchReady && !this.passCooledDown(t, now)) preferPass = true;
       }
     }
     if (!best && !oldestBg && !fast) return spare ? {kind: 'pass', key: spare, lane: 'spare'} : null;
     let job;
     if (needBg) job = {kind: 'pass', key: oldestBg, lane: 'background'};
     else if (preferPass) job = {kind: 'pass', key: fast.key, lane: 'refresh'};
+    else if (fast && fast.tier === 'active_arb') job = {kind: 'detail', id: fast.id, key: fast.key, lane: 'fast'};
+    else if (bestCritical) job = {kind: 'pass', key: bestCritical, lane: 'refresh'};
     else if (fast) job = {kind: 'detail', id: fast.id, key: fast.key, lane: 'fast'};
     else if (best) job = {kind: 'pass', key: best, lane: 'refresh'};
     else job = {kind: 'pass', key: oldestBg, lane: 'background'};
@@ -716,6 +773,7 @@ export class StakeCollector {
     if (whole && pageCount) {
       t.passAt = this.d.now(); t.pagesDone = pageCount; t.lastEnd = 'done';
       t.pageYield = pageCount === 1 ? pageYield : 0;
+      t.evalCache = null;
       t.passFail = 0; t.passFailAt = 0;                        // úspech zruší odstup po zlyhaniach
       this.stat.passes++;
       this.gaps.delete('pass_capped:' + key);
@@ -724,6 +782,7 @@ export class StakeCollector {
       // odstránení; priznaná diera v pokrytí, nie odrezaná snímka.
       this.stat.passes_capped++;
       t.passAt = Math.max(t.passAt || 0, n0); t.lastEnd = this.blocked() ? 'blocked' : 'cap';
+      t.evalCache = null;
       if (!this.blocked()) this.gaps.add('pass_capped:' + key);
     } else if (!this.blocked()) {
       // Ani jedna použiteľná stránka (chyba prvej stránky, neznámy turnaj, chýbajúci fixtureList):
@@ -795,7 +854,7 @@ export class StakeCollector {
     for (const [id, fx] of this.fxIndex) if (fx.slug === fid) return {id, ...fx};
     return null;
   }
-  async execDetail(found) {
+  async execDetail(found, {waitForReceipt = false} = {}) {
     const started = this.d.now();
     const cur = this.fxIndex.get(found.id);
     if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, started);
@@ -814,14 +873,18 @@ export class StakeCollector {
     // `path` aj keď sa medzitým turnaj z katalógu vypratal (Python cestu validuje).
     const [sport, tail] = String(found.key).split('|');
     const [category, tournament] = String(tail || '').split('/');
-    // Počkáme na potvrdenie prijatia bránou (`waitForReceipt: true`), aby `/api/ingest-verify-result`
-    // nikdy nepredbehlo uloženie detailu do OddsStore (zachováva 1-arg kompatibilitu unit mockov).
-    const delivered = await this.d.upload({
+    // Synchrónne `waitForReceipt: true` len pre explicitný C4 verify (alebo súbežne povýšený detail),
+    // NIE pre bežný `fast`-lane detail – inak fronta nahrávania zablokuje Stake workery.
+    const needReceipt = waitForReceipt === true || (this.verifyWanted.get(found.id) || 0) > 0;
+    const payload = {
       url: STAKE_ORIGIN + '/_api/v1/graphql', body: found.key + '|v',
       data: {sport: sport || '', path: (category || '') + '/' + (tournament || ''), light: false, native: true, detail: true, rows: 1,
         fx: [fx], tournament: this.meta(found.key)},
       started_at: started, captured_at: this.d.now(),
-    }, {waitForReceipt: true});
+    };
+    const delivered = needReceipt
+      ? await this.d.upload(payload, {waitForReceipt: true})
+      : await this.d.upload(payload);
     if (delivered === false) return null;
     this.stat.details++;
     // Vlastné pozorovanie detailu: čerstvosť, cache trhov aj dôkaz z TOHTO objektu (nie z porovnania časov).
@@ -829,10 +892,10 @@ export class StakeCollector {
     const entry = this.fxIndex.get(found.id);
     if (entry) {
       entry.at = Math.max(entry.at || 0, started);
-      entry.detailAt = started; entry.detailEnd = this.d.now(); entry.detailMk = mk;
+      entry.detailAt = started; entry.detailEnd = this.d.now(); entry.detailMk = mk; entry.detailReceipt = needReceipt;
       this.observeRow(entry, f, started, mk);
     }
-    return {at: started, mk};
+    return {at: started, mk, receiptConfirmed: needReceipt};
   }
   async verifyFixture(item) {
     const fid = item && (item.fixture_id ?? item.id);
@@ -857,55 +920,61 @@ export class StakeCollector {
     // vykoná čerstvý detail (started_at >= attemptAt), aby brána dostala dôkaz `confirmed_at >= started_at`.
     const key = 'detail:' + found.id;
     let own = null, joined = false, deduplicated = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated}; }
-      if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated}; }
-      const busyNow = this.busy.has(key);
-      const sub = this.submit(key, 'publish_verify', 1, async () => {
-        if (this.d.now() >= deadline || this.blocked()) return null;
-        return this.execDetail(found);
-      });
-      if (sub) {
-        deduplicated = sub.deduplicated;
-        own = await sub.promise.catch(() => null);
-        break;
+    this.verifyWanted.set(found.id, (this.verifyWanted.get(found.id) || 0) + 1);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated}; }
+        if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated}; }
+        const busyNow = this.busy.has(key);
+        const sub = this.submit(key, 'publish_verify', 1, async () => {
+          if (this.d.now() >= deadline || this.blocked()) return null;
+          return this.execDetail(found, {waitForReceipt: true});
+        });
+        if (sub) {
+          deduplicated = sub.deduplicated;
+          own = await sub.promise.catch(() => null);
+          break;
+        }
+        if (!busyNow) break;
+        deduplicated = true;
+        // Zlúčenie so súbežnou úlohou: čaká sa na jej výsledok; termín ani zákaz sa neobchádzajú.
+        const r = await new Promise(res => {
+          const check = () => {
+            if (this.blocked()) return res('off');
+            if (this.d.now() >= deadline) return res('late');
+            if (this.busy.has(key)) return void setTimeout(check, 50);
+            res('done');
+          };
+          check();
+        }).catch(() => 'none');
+        if (r === 'off') { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: true}; }
+        if (r === 'late') { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: true}; }
+        if (r !== 'done') break;
+        const cur = this.fxIndex.get(found.id);
+        if (cur && (cur.detailAt || 0) >= attemptAt && cur.detailReceipt) {
+          joined = true;
+          break;
+        }
+        // Ak pripojená požiadavka začala až od `attemptAt` a zlyhala (žiadny nový detailAt), neopakujeme ju agresívne.
+        if (cur && (cur.detailStarted || 0) >= attemptAt && (cur.detailAt || 0) < attemptAt) {
+          joined = true;
+          break;
+        }
+        // Pripojená rozbehnutá požiadavka buď začala PRED `attemptAt` (jej confirmed_at = started_at < attemptAt
+        // by u brány zlyhalo ako verify_proof_not_fresh), alebo odišla bez `waitForReceipt`: odošleme vlastný detail.
       }
-      if (!busyNow) break;
-      deduplicated = true;
-      // Zlúčenie so súbežnou úlohou: čaká sa na jej výsledok; termín ani zákaz sa neobchádzajú.
-      const r = await new Promise(res => {
-        const check = () => {
-          if (this.blocked()) return res('off');
-          if (this.d.now() >= deadline) return res('late');
-          if (this.busy.has(key)) return void setTimeout(check, 50);
-          res('done');
-        };
-        check();
-      }).catch(() => 'none');
-      if (r === 'off') { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: true}; }
-      if (r === 'late') { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: true}; }
-      if (r !== 'done') break;
-      const cur = this.fxIndex.get(found.id);
-      if (cur && (cur.detailAt || 0) >= attemptAt) {
-        joined = true;
-        break;
-      }
-      // Ak pripojená požiadavka začala až od `attemptAt` a zlyhala, neopakujeme ju agresívne.
-      if (cur && (cur.detailStarted || 0) >= attemptAt) {
-        joined = true;
-        break;
-      }
-      // Pripojená rozbehnutá požiadavka začala PRED `attemptAt` (jej confirmed_at = started_at < attemptAt
-      // by u brány zlyhalo ako verify_proof_not_fresh): odošleme vlastný čerstvý execDetail().
+    } finally {
+      const left = (this.verifyWanted.get(found.id) || 1) - 1;
+      if (left <= 0) this.verifyWanted.delete(found.id); else this.verifyWanted.set(found.id, left);
     }
     if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated}; }
     // Termín sa kontroluje pred úspechom: odpoveď dokončená po ňom nie je úspešná revalidácia.
     if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated}; }
     const entry = this.fxIndex.get(found.id);
     // Dôkaz sa stavia z objektu, ktorý sa PRÁVE vrátil: vlastnej odpovede (`at >= attemptAt`), alebo (pri zlúčení)
-    // odpovede súbežnej úlohy začatej až od začiatku tohto pokusu (`detailAt >= attemptAt` – cdp_source.py `confirmed_at = started_at`).
-    const view = (own && own.at >= attemptAt ? own : null)
-      || (joined && entry && (entry.detailAt || 0) >= attemptAt ? {at: entry.detailAt, mk: entry.detailMk} : null);
+    // odpovede súbežnej úlohy začatej až od začiatku tohto pokusu a potvrdenej receiptom.
+    const view = (own && own.at >= attemptAt && own.receiptConfirmed ? own : null)
+      || (joined && entry && (entry.detailAt || 0) >= attemptAt && entry.detailReceipt ? {at: entry.detailAt, mk: entry.detailMk} : null);
     if (view && this.proof(view, wantM, wantS, this.d.now(), maxAge)) {
       this.stat.verifyOk++;
       this.lanes.verify++;
@@ -1029,6 +1098,8 @@ export class StakeCollector {
   }
   stop() {
     this._stopped = true;
+    this._running = false;
+    if (this._refillTimer) { clearImmediate(this._refillTimer); this._refillTimer = null; }
     if (this._verifyTimer) { clearInterval(this._verifyTimer); this._verifyTimer = null; }
     if (this.pool) this.pool.stop();
   }
@@ -1058,25 +1129,36 @@ export class StakeCollector {
   }
   async runRounds(stopped) {
     let stateAt = 0;
-    for (;;) {
-      if (stopped()) {
-        // STOP: žiadna ďalšia požiadavka ani upload – fronta sa zruší, rozbehnuté evalAsync zlyhá so zatvorenou kartou.
-        if (this.pool) this.pool.stop();
-        return 'stopped';
+    this._running = true;
+    this._stopCheck = stopped;
+    try {
+      for (;;) {
+        if (stopped()) {
+          // STOP: žiadna ďalšia požiadavka ani upload – fronta sa zruší, rozbehnuté evalAsync zlyhá so zatvorenou kartou.
+          if (this.pool) this.pool.stop();
+          return 'stopped';
+        }
+        if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
+        const n = this.d.now();
+        if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: STAKE_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+        const ran = !this.blocked();
+        if (ran) {
+          this.stat.roundAt = n;
+          await this.schedule();
+          if (n - this._lastPruneAt >= 10) {
+            this._lastPruneAt = n;
+            this.prune();
+          }
+          this.stat.rounds++;
+        }
+        await this.d.sleep(400);
+        // Kolo = jedna obrátka slučky (rozvrh + čakanie), takže trvanie je skutočne zmerané, nie alias času požiadavky.
+        if (ran) this.stat.roundEnd = this.d.now();
       }
-      if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
-      const n = this.d.now();
-      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: STAKE_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
-      const ran = !this.blocked();
-      if (ran) {
-        this.stat.roundAt = n;
-        await this.schedule();
-        this.prune();
-        this.stat.rounds++;
-      }
-      await this.d.sleep(400);
-      // Kolo = jedna obrátka slučky (rozvrh + čakanie), takže trvanie je skutočne zmerané, nie alias času požiadavky.
-      if (ran) this.stat.roundEnd = this.d.now();
+    } finally {
+      this._running = false;
+      this._stopCheck = null;
+      if (this._refillTimer) { clearImmediate(this._refillTimer); this._refillTimer = null; }
     }
   }
 }
