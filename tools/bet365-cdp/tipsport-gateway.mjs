@@ -1,4 +1,8 @@
-import {gzipSync} from 'node:zlib';
+import {gzip} from 'node:zlib';
+
+function gzipAsync(payload) {
+  return new Promise((resolve, reject) => gzip(payload, (err, buf) => (err ? reject(err) : resolve(buf))));
+}
 
 export function tipsportRetries(previous, duration, reason, planExpired, collector) {
   // Výpadok plánu ukončí aj zdravú kartu. Novú aj tak nepovolí bez čerstvého plánu.
@@ -12,10 +16,14 @@ export function gatewayVerification(api, internal = () => {}) {
   return {
     async uploadVerified(item) {
       const json = JSON.stringify({items: [item]});
-      const body = gzipSync(json);
+      const body = await gzipAsync(json);
       let accepted = false;
       try {
-        const r = await api('/api/ingest', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Gzip': '1'}, body});
+        const r = await api('/api/ingest', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-Gzip': '1', 'X-Surebet-Site': 'tipsport'},
+          body,
+        });
         if (r.ok) {
           const ack = await r.json();
           accepted = ack.ok === true && ack.accepted === 1 && Object.keys(ack.rejected ?? {}).length === 0;

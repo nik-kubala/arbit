@@ -140,7 +140,9 @@ export function createMarkerPoster({api, now, say = () => {}, sleep = ms => new 
   async function once(item) {
     // Požiadavka nesmie prežiť `hold` – inak by ukončenie programu čakalo na nedostupnú bránu.
     const left = Math.max(1, Math.floor((deadline - now()) * 1000));      // ms – zaokrúhlenie nahor na sekundy by `hard` prekročilo
-    const r = await api('/api/ingest', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({items: [item]}), signal: AbortSignal.timeout(left)});
+    const site = markerSite(item && item.url, item && item.via);
+    const headers = {'Content-Type': 'application/json', ...(site ? {'X-Surebet-Site': site} : {})};
+    const r = await api('/api/ingest', {method: 'POST', headers, body: JSON.stringify({items: [item]}), signal: AbortSignal.timeout(left)});
     if (!r.ok) return r.status === 413 || r.status === 429 || r.status >= 500 ? 'retry' : 'drop';
     let j = null;
     try { j = JSON.parse(await r.text()); } catch (_) {}

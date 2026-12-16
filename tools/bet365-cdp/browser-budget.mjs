@@ -109,3 +109,45 @@ export function centralBlocked(central, site) {
   const b = central[key];
   return !b || b.enabled === false || !(Number(b.effective_ceiling_rps) > 0);
 }
+
+// Nezávislé per-bookmaker rozpočty fronty odosielania (R20 Objective 1):
+// každá stávkovka má vlastnú ohraničenú frontu, batch bajtový strop a chránenú spodnú hranicu RAM
+// (`minSiteBytes`), pričom celková pamäť všetkých front je ohraničená `globalMaxBytes` (ochrana hosta / Guard).
+const MIB = 1024 * 1024;
+export const DEFAULT_SITE_QUEUE_BUDGET = Object.freeze({
+  keep: 120,
+  size: 30,
+  bytes: 24 * MIB,
+  synottipBytes: 32 * MIB,
+  batchMaxBytes: 8 * MIB,
+  minSiteBytes: 16 * MIB,
+  globalMaxBytes: 128 * MIB,
+});
+
+function clampInt(raw, fallback, lo, hi) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(hi, Math.max(lo, Math.floor(n)));
+}
+
+export function siteQueueBudget(site, rawCfg = {}) {
+  const key = String(site || 'other').trim().toLowerCase() || 'other';
+  const cfg = rawCfg && typeof rawCfg === 'object' ? rawCfg : {};
+  const defaultBytes = key === 'synottip' ? DEFAULT_SITE_QUEUE_BUDGET.synottipBytes : DEFAULT_SITE_QUEUE_BUDGET.bytes;
+  const bytes = clampInt(cfg[`${key}_upload_bytes`] ?? cfg.upload_bytes, defaultBytes, MIB, 64 * MIB);
+  const keep = clampInt(cfg[`${key}_upload_keep`] ?? cfg.upload_keep, DEFAULT_SITE_QUEUE_BUDGET.keep, 16, 1000);
+  const size = clampInt(cfg[`${key}_upload_batch_size`] ?? cfg.upload_batch_size, DEFAULT_SITE_QUEUE_BUDGET.size, 1, 100);
+  const batchMaxBytes = Math.min(
+    bytes,
+    clampInt(cfg[`${key}_upload_batch_bytes`] ?? cfg.upload_batch_bytes, DEFAULT_SITE_QUEUE_BUDGET.batchMaxBytes, 256 * 1024, 32 * MIB),
+  );
+  return {keep, size, bytes, batchMaxBytes};
+}
+
+export function globalQueueBudget(rawCfg = {}) {
+  const cfg = rawCfg && typeof rawCfg === 'object' ? rawCfg : {};
+  const globalMaxBytes = clampInt(cfg.upload_global_bytes, DEFAULT_SITE_QUEUE_BUDGET.globalMaxBytes, 32 * MIB, 256 * MIB);
+  const maxFloor = Math.max(MIB, Math.floor(globalMaxBytes / 6));
+  const minSiteBytes = clampInt(cfg.upload_min_site_bytes, Math.min(DEFAULT_SITE_QUEUE_BUDGET.minSiteBytes, maxFloor), MIB, maxFloor);
+  return {globalMaxBytes, minSiteBytes};
+}
