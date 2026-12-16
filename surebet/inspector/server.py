@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from .. import match_profiles
 from . import bandwidth
 from .arb import ArbSearch
+from .freshness_ux import apply_latency_thresholds
 from .archive_browse import ArchiveBrowse, BrowseCapacity, CursorExpired
 from .archive_writer import ArchiveMutationBlocked
 from .hub import Hub
@@ -50,7 +51,7 @@ log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
          **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
-            for name in ("execution", "assisted", "analytics", "prep_panel")},
+            for name in ("freshness", "execution", "assisted", "analytics", "prep_panel")},
          "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
          "/review.js": ("review.js", "text/javascript; charset=utf-8"),
          "/proxy.js": ("proxy.js", "text/javascript; charset=utf-8"),
@@ -455,7 +456,23 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             try:
                 state = arb.state()
                 if self._operator_ok() and os.environ.get("SUREBET_OWNER_STAKE_FILE"):
-                    state = dict(state, execution=execution_policy.policy())
+                    exec_pol = execution_policy.policy()
+                    updates: dict[str, Any] = {"execution": exec_pol}
+                    opps = state.get("opportunities")
+                    if isinstance(opps, list) and opps:
+                        updates["opportunities"] = [apply_latency_thresholds(o, exec_pol) for o in opps]
+                    lanes = state.get("lanes")
+                    if isinstance(lanes, dict) and isinstance((lanes.get("B") or {}).get("opportunities"), list):
+                        updates["lanes"] = {
+                            **lanes,
+                            "B": {
+                                **lanes["B"],
+                                "opportunities": [
+                                    apply_latency_thresholds(o, exec_pol) for o in lanes["B"]["opportunities"]
+                                ],
+                            },
+                        }
+                    state = dict(state, **updates)
             except (ValueError, OSError):
                 return self._json(503, {"error": "Neplatné pravidlá vlastníka"})
             return self._json(status, state if payload is None else {**payload, "state": state})

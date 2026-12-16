@@ -135,8 +135,9 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(warns[0]['severity'], 'warn')
         self.assertEqual(warns[0]['pair'], 'Stake × Synottip')
         self.assertEqual(warns[0]['books'], ['Stake', 'Synottip'])
-        self.assertIn('28,6–50,0 %', warns[0]['message'])
-        self.assertIn('simulácia', warns[0]['message'])
+        self.assertIn('online storna', warns[0]['message'])
+        self.assertIn('nehedgovaná expozícia', warns[0]['message'])
+        self.assertNotIn('simulácia', warns[0]['message'])
 
         blocks_gen, warns_gen = evaluate_pair_risk(['Bet365', 'Stake'], DEFAULTS)
         self.assertEqual(blocks_gen, [])
@@ -220,19 +221,47 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(len(soft_w), 1)
         self.assertEqual(soft_w[0]['field'], 'policy_latency_soft_warn')
         self.assertEqual(soft_w[0]['severity'], 'warn')
+        self.assertEqual(soft_w[0]['age_kind'], 'confirmed')
         self.assertEqual(soft_w[0]['age_sec'], 10.5)
+        self.assertEqual(soft_w[0]['age_label'], '11 s')
         self.assertEqual(soft_w[0]['threshold_sec'], 10.0)
-        self.assertIn('simulácia', soft_w[0]['message'])
+        self.assertIn('11 s', soft_w[0]['message'])
+        self.assertIn('spomaľuje sa', soft_w[0]['message'])
+        self.assertNotIn('simulácia', soft_w[0]['message'])
+
+        # Boundary 10.2s rounds to 10s -> must NOT emit self-contradictory "10 s" + "(> 10 s)"
+        soft_edge = evaluate_latency_cutoff(10.2, DEFAULTS)
+        self.assertEqual(soft_edge[0]['field'], 'policy_latency_soft_warn')
+        self.assertEqual(soft_edge[0]['age_label'], '10 s')
+        self.assertNotIn('pred 10 s', soft_edge[0]['message'])
+        self.assertIn('spomaľuje sa (> 10 s)', soft_edge[0]['message'])
 
         # Boundary 15.0s is still soft (>10, not >15); 15.01s escalates to single hard warning
+        # without tautological "15 s > 15 s"
         self.assertEqual(evaluate_latency_cutoff(15.0, DEFAULTS)[0]['field'], 'policy_latency_soft_warn')
         hard_w = evaluate_latency_cutoff(15.01, DEFAULTS)
         self.assertEqual(len(hard_w), 1)
         self.assertEqual(hard_w[0]['field'], 'policy_latency_hard_warn')
         self.assertEqual(hard_w[0]['severity'], 'hard_warn')
+        self.assertEqual(hard_w[0]['age_kind'], 'confirmed')
+        self.assertEqual(hard_w[0]['age_label'], '15 s')
         self.assertEqual(hard_w[0]['threshold_sec'], 15.0)
         self.assertEqual(hard_w[0]['breakeven_sim_sec'], 19.0)
-        self.assertIn('18,7–19,0 s', hard_w[0]['message'])
+        self.assertIn('Potvrdenie vypršalo (> 15 s)', hard_w[0]['message'])
+        self.assertNotIn('15 s > 15 s', hard_w[0]['message'])
+        self.assertNotIn('simulácia', hard_w[0]['message'])
+        self.assertNotIn('15.01', hard_w[0]['message'])
+
+        # Large confirmed age formats cleanly ("2 m 30 s"), never raw float "150.34"
+        long_w = evaluate_latency_cutoff(150.34, DEFAULTS)
+        self.assertEqual(long_w[0]['age_label'], '2 m 30 s')
+        self.assertIn('2 m 30 s', long_w[0]['message'])
+        self.assertNotIn('150.34', long_w[0]['message'])
+
+        # Passive catalog quote age NEVER fires a reaction-window alarm
+        for passive_kind in ('passive', 'catalog', 'passive_catalog'):
+            self.assertEqual(evaluate_latency_cutoff(150.34, DEFAULTS, age_kind=passive_kind), [])
+            self.assertEqual(evaluate_latency_cutoff(12.5, DEFAULTS, age_kind=passive_kind), [])
 
         # Disabling cutoffs via 0
         soft_off = validate({**LEGACY_DEFAULTS, 'latency_warn_soft_sec': 0, 'latency_warn_hard_sec': 15.0})

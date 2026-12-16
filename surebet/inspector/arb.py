@@ -51,6 +51,7 @@ from .arb_history import (
     _fingerprint as _archive_fingerprint,
     group_key as _history_group_key,
 )
+from .freshness_ux import build_opportunity_freshness
 from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
@@ -574,7 +575,7 @@ def evaluate_feasibility(view_row: dict, *, raw_row: dict, reval: dict | None, a
     quotes_fresh = bool(proved or est_live)
 
     confirmed_at = None
-    if proved and isinstance(reval, dict) and not is_live:
+    if (proved or est_live) and isinstance(reval, dict) and not is_live:
         leg_cats = [_num(l.get("confirmed_at")) for l in (reval.get("legs") or ()) if isinstance(l, dict)]
         leg_cats = [c for c in leg_cats if c is not None and c > 0]
         confirmed_at = min(leg_cats) if leg_cats else _num(reval.get("completed_at"))
@@ -1688,11 +1689,14 @@ class Lane:
             # Raw status/reason/legs ostávajú pre badge; money/profit sa potlačí.
             proof_ok = bool(guarantee_safe or (row.get("live") and proved))
             view["manual_review_until"] = None
+            _est_live = False
+            _use_reval_legs = False
+            _reval_by_key = {}
             if reval is not None:
                 view_reval = self._sanitize_reval(row, reval, running=running,
                                                   row_now=row_now, proved=proved)
                 view["revalidation"] = view_reval
-                _est_live = reval_status == "estimated" and view_reval.get("quotes_fresh")
+                _est_live = bool(reval_status == "estimated" and view_reval.get("quotes_fresh"))
                 if _est_live:
                     view["manual_review_until"] = self._manual_deadline(row, reval, row_now)
                 if proof_ok and reval.get("confirmed_profit") is not None:
@@ -1705,6 +1709,7 @@ class Lane:
                 by_key = {(ls.get("bookmaker"), ls.get("fixture_id") or ls.get("fixture"),
                            ls.get("market_id"), ls.get("selection_id")): ls
                           for ls in ((reval.get("legs") or ()) if _use_reval_legs else ())}
+                _reval_by_key = by_key
                 if by_key:
                     view["legs"] = [dict(leg,
                                          quote_age_sec=(by_key.get((leg.get("bookmaker"), leg.get("fixture"),
@@ -1868,6 +1873,40 @@ class Lane:
                 proved=proved,
                 verification=feas["verification"],
             )
+            eff_profit_for_fresh = _num(view.get("confirmed_profit"))
+            if eff_profit_for_fresh is None:
+                eff_profit_for_fresh = _num((feas.get("math") or {}).get("roi_pct"))
+            if eff_profit_for_fresh is None:
+                eff_profit_for_fresh = _num(row.get("profit"))
+            opp_fresh, leg_fresh_list = build_opportunity_freshness(
+                raw_row=row,
+                view_legs=view["legs"],
+                reval=reval,
+                now=row_now,
+                proved=proved,
+                est_live=_est_live,
+                actionable=actionable,
+                actionable_until=view["actionable_until"],
+                manual_review_until=view["manual_review_until"],
+                policy=policy,
+                profit_pct=eff_profit_for_fresh,
+            )
+            view["legs"] = [
+                dict(
+                    leg,
+                    confirmed_at=(
+                        _num((_reval_by_key.get((leg.get("bookmaker"), leg.get("fixture"),
+                                                 leg.get("market_id"), leg.get("selection_id"))) or {}).get("confirmed_at"))
+                        if _use_reval_legs else None
+                    ),
+                    freshness=lf,
+                )
+                for leg, lf in zip(view["legs"], leg_fresh_list)
+            ]
+            view["freshness"] = opp_fresh
+            view["freshness_phase"] = opp_fresh["phase"]
+            view["passive_age_sec"] = opp_fresh["passive_age_sec"]
+            view["confirmed_age_sec"] = opp_fresh["confirmed_age_sec"]
             opps.append(view)
         return opps
 

@@ -125,11 +125,13 @@ test('evaluatePairRisk: Stake × Synottip default warn vs opt-in block & per-pai
   assert.equal(defEval.blocks.length, 0);
   assert.equal(defEval.warnings.length, 1);
   assert.equal(defEval.warnings[0].field, 'policy_pair_double_no_storno_warn');
+  assert.ok(!/kalibrovan|30-dňová simulácia/i.test(defEval.warnings[0].message), 'active card risk warning must not embed simulation disclaimer');
 
   const blkEval = calc.evaluatePairRisk(['Stake', 'Synottip'], { ...POLICY, double_no_storno_action: 'block' });
   assert.equal(blkEval.blocks.length, 1);
   assert.equal(blkEval.blocks[0].field, 'policy_pair_double_no_storno_block');
   assert.equal(blkEval.warnings.length, 0);
+  assert.ok(!/kalibrovan|30-dňová simulácia/i.test(blkEval.blocks[0].message), 'active card block warning must not embed simulation disclaimer');
 
   const allowOv = calc.evaluatePairRisk(['Stake', 'Synottip'], {
     ...POLICY, double_no_storno_action: 'block', pair_risk_overrides: { 'Stake × Synottip': 'allow' },
@@ -144,21 +146,58 @@ test('evaluatePairRisk: Stake × Synottip default warn vs opt-in block & per-pai
   assert.equal(explicitBlk.blocks[0].field, 'policy_pair_blocked');
 });
 
-test('evaluateLatencyCutoff: 10s soft / 15s hard warnings and editable thresholds', () => {
+test('evaluateLatencyCutoff: 10s soft / 15s hard warnings, passive bypass, clean formatting & zero simulation copy', () => {
   assert.equal(calc.evaluateLatencyCutoff(5, POLICY).level, 'ok');
   assert.equal(calc.evaluateLatencyCutoff(10, POLICY).level, 'ok');
 
   const soft = calc.evaluateLatencyCutoff(11.5, POLICY);
   assert.equal(soft.level, 'soft_warn');
   assert.equal(soft.warning.field, 'policy_latency_soft_warn');
+  assert.ok(!/kalibrovan|simuláci|11\.5|zvýšený vek\/latencia/i.test(soft.warning.message), soft.warning.message);
+  assert.ok(soft.warning.message.includes('12 s'), soft.warning.message);
 
   const hard = calc.evaluateLatencyCutoff(16.2, POLICY);
   assert.equal(hard.level, 'hard_warn');
   assert.equal(hard.warning.field, 'policy_latency_hard_warn');
+  assert.ok(!/kalibrovan|simuláci|16\.2|kritický vek\/latencia/i.test(hard.warning.message), hard.warning.message);
+  assert.ok(hard.warning.message.includes('16 s > 15 s'), hard.warning.message);
+
+  // Passive catalog quotes (e.g. 150.34 s) MUST NOT trigger reaction-window warnings
+  const passive = calc.evaluateLatencyCutoff(150.34, POLICY, { confirmed: false });
+  assert.equal(passive.level, 'passive');
+  assert.equal(passive.warning, null);
+  const passivePhase = calc.evaluateLatencyCutoff(150.34, POLICY, { phase: 'passive_catalog' });
+  assert.equal(passivePhase.level, 'passive');
+  assert.equal(passivePhase.warning, null);
 
   const custom = calc.evaluateLatencyCutoff(8.0, { ...POLICY, latency_warn_soft_sec: 6, latency_warn_hard_sec: 12 });
   assert.equal(custom.level, 'soft_warn');
 
   const disabled = calc.evaluateLatencyCutoff(30.0, { ...POLICY, latency_warn_soft_sec: 0, latency_warn_hard_sec: 0 });
   assert.equal(disabled.level, 'ok');
+
+  // AG-REVIEW P1-1/P1-3/P2-1: explicit confirmed/expired opts with null/clock-ahead age MUST fail closed to hard_warn
+  const expNull = calc.evaluateLatencyCutoff(null, POLICY, { confirmed: true, phase: 'expired', expired: true });
+  assert.equal(expNull.level, 'hard_warn');
+  assert.equal(expNull.warning.field, 'policy_latency_hard_warn');
+
+  const confNull = calc.evaluateLatencyCutoff(null, POLICY, { confirmed: true });
+  assert.equal(confNull.level, 'hard_warn');
+  assert.equal(confNull.warning.field, 'policy_latency_hard_warn');
+
+  // Bare 2-arg null stays back-compatible 'ok'
+  assert.equal(calc.evaluateLatencyCutoff(null, POLICY).level, 'ok');
+
+  // Early expire at 5 s never claims 5 s > 15 s; boundary 15.01 s never claims 15 s > 15 s
+  const early5 = calc.evaluateLatencyCutoff(5, POLICY, { confirmed: true, expired: true, publishMaxAgeSec: 30 });
+  assert.equal(early5.level, 'hard_warn');
+  assert.ok(early5.warning.message.includes('(5 s)') && !early5.warning.message.includes('> 15 s'), early5.warning.message);
+
+  const b15 = calc.evaluateLatencyCutoff(15.01, POLICY, { confirmed: true, publishMaxAgeSec: 30 });
+  assert.equal(b15.level, 'hard_warn');
+  assert.ok(!b15.warning.message.includes('15 s > 15 s'), b15.warning.message);
+
+  const b10 = calc.evaluateLatencyCutoff(10.2, POLICY, { confirmed: true, publishMaxAgeSec: 30 });
+  assert.equal(b10.level, 'soft_warn');
+  assert.ok(!b10.warning.message.includes('pred 10 s'), b10.warning.message);
 });

@@ -250,14 +250,26 @@ def _finite_nonneg(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def _epoch_ts(value) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value) and value >= 1_000_000_000:
+        return float(value)
+    return None
+
+
 def _row_latency_sec(row, now, *, ages=None, reaction_latency_sec=None, accepted_legs=None) -> float | None:
-    """Best available prospective quote age / reaction latency in seconds (remaining legs only)."""
+    """Post-revalidation confirmation age / reaction latency in seconds (remaining legs only).
+
+    Strictly separates post-revalidation `confirmed_at` from passive catalog `updated`:
+    - Passive `leg.updated` NEVER poisons a leg that has `confirmed_at`.
+    - Unconfirmed passive-only rows (no `confirmed_at` and no explicit `reaction_latency_sec`)
+      return `None` so they never trigger post-revalidation reaction-window alarms.
+    """
     if _finite_nonneg(reaction_latency_sec):
         return float(reaction_latency_sec)
     if not isinstance(row, dict):
         return None
     candidates: list[float] = []
-    for key in ("reaction_latency_sec", "age_sec", "quote_age_sec"):
+    for key in ("reaction_latency_sec", "confirmed_age_sec"):
         val = row.get(key)
         if _finite_nonneg(val):
             candidates.append(float(val))
@@ -265,28 +277,39 @@ def _row_latency_sec(row, now, *, ages=None, reaction_latency_sec=None, accepted
     accepted = set(row.get("accepted") or ()) if isinstance(row.get("accepted"), (list, tuple, set)) else set()
     if accepted_legs is not None:
         accepted |= {i for i in accepted_legs if isinstance(i, int) and not isinstance(i, bool)}
-    legs = row.get("legs") if isinstance(row.get("legs"), list) else []
-    for i, leg in enumerate(legs):
-        if i in accepted or not isinstance(leg, dict):
-            continue
-        q_age = leg.get("quote_age_sec")
-        if _finite_nonneg(q_age):
-            candidates.append(float(q_age))
-        if now_s is not None:
-            for ts_key in ("confirmed_at", "quote_updated_at", "updated"):
-                ts = leg.get(ts_key)
-                if type(ts) in (int, float) and math.isfinite(ts) and ts >= 1_000_000_000:
-                    candidates.append(max(0.0, now_s - float(ts)))
-    if isinstance(ages, dict) and isinstance(ages.get("legs"), list) and now_s is not None:
+
+    ages_by_ord: dict[int, dict] = {}
+    if isinstance(ages, dict) and isinstance(ages.get("legs"), list):
         for aleg in ages["legs"]:
             if not isinstance(aleg, dict):
                 continue
-            if aleg.get("ordinal") in accepted:
-                continue
-            for ts_key in ("confirmed_at", "quote_updated_at", "scanner_updated"):
-                ts = aleg.get(ts_key)
-                if type(ts) in (int, float) and math.isfinite(ts) and ts >= 1_000_000_000:
-                    candidates.append(max(0.0, now_s - float(ts)))
+            ord_idx = aleg.get("ordinal")
+            if isinstance(ord_idx, int) and not isinstance(ord_idx, bool):
+                ages_by_ord[ord_idx] = aleg
+            elif now_s is not None:
+                cat = _epoch_ts(aleg.get("confirmed_at"))
+                if cat is not None:
+                    candidates.append(max(0.0, now_s - cat))
+
+    legs = row.get("legs") if isinstance(row.get("legs"), list) else []
+    for i, leg in enumerate(legs):
+        if i in accepted:
+            continue
+        aleg = ages_by_ord.get(i)
+        cat = _epoch_ts(aleg.get("confirmed_at")) if isinstance(aleg, dict) else None
+        if cat is None and isinstance(leg, dict):
+            cat = _epoch_ts(leg.get("confirmed_at"))
+            if cat is None and isinstance(leg.get("freshness"), dict):
+                cat = _epoch_ts(leg["freshness"].get("confirmed_at"))
+        if cat is not None and now_s is not None:
+            candidates.append(max(0.0, now_s - cat))
+    # Include any ages["legs"] ordinals not covered by row["legs"]
+    for ord_idx, aleg in ages_by_ord.items():
+        if ord_idx in accepted or 0 <= ord_idx < len(legs):
+            continue
+        cat = _epoch_ts(aleg.get("confirmed_at"))
+        if cat is not None and now_s is not None:
+            candidates.append(max(0.0, now_s - cat))
     return max(candidates) if candidates else None
 
 

@@ -449,7 +449,7 @@ async function bootFull(fetchHandler, opts = {}) {
   if (opts.helperOrigin) ctx.SUREBET_HELPER_ORIGIN = opts.helperOrigin;
   vm.createContext(ctx);
 
-  for (const fname of ["execution.js", "assisted.js", "prep_panel.js", "app.js"]) {
+  for (const fname of ["freshness.js", "execution.js", "assisted.js", "prep_panel.js", "app.js"]) {
     const src = await readFile(join(STATIC, fname), "utf8");
     vm.runInContext(src, ctx, { filename: fname });
   }
@@ -1933,5 +1933,211 @@ test("AG-REVIEW fixes: MonacoBetSK real prefill-m7 event_link=false/event_url=nu
   }
 
   delete ctx.confirm;
+  assert.equal(consoleErrors.length, 0);
+});
+
+test("R20 Latency UX & Freshness Clarity: passive 150.34s neutral, 4s/12s/18s reaction window, mixed legs, zero simulation on active cards", async () => {
+  const N = NOW0 + 100;
+  const baseLegs = makeOpp().legs;
+  // 1) Passive 150.34 s un-revalidated card with match_confidence=100: neutral waiting, no red alarm, no 150.34, no simulácia
+  const passiveOpp = makeOpp({
+    key: "r20-passive",
+    actionable: false,
+    actionable_until: null,
+    realizable: false,
+    match_confidence: { score: 100, pairs: [] },
+    revalidation: { status: "detected", legs: [] },
+    legs: [
+      { ...baseLegs[0], bookmaker: "NikeSK", updated: N - 12, confirmed_at: null },
+      { ...baseLegs[1], bookmaker: "Tipos", updated: N - 150.34, confirmed_at: null },
+    ],
+    actionable_window: { valid_until: null, policy_max_age_sec: 30, insufficient_samples: true, sample_count: 0, min_samples_required: 5 },
+  });
+
+  // 2) Confirmed 4 s ago (optimal reaction window)
+  const conf4At = N - 4;
+  const conf4Opp = makeOpp({
+    key: "r20-conf-4s",
+    actionable: true,
+    actionable_until: conf4At + 30,
+    confirmed_at: conf4At,
+    revalidation: {
+      status: "confirmed",
+      confirmed_profit: 4.2,
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: baseLegs[0].fixture, market_id: baseLegs[0].market_id, selection_id: baseLegs[0].selection_id, confirmed_at: conf4At, status: "refreshed" },
+        { bookmaker: "Tipos", fixture_id: baseLegs[1].fixture, market_id: baseLegs[1].market_id, selection_id: baseLegs[1].selection_id, confirmed_at: conf4At, status: "fresh_enough" },
+      ],
+    },
+    legs: [
+      { ...baseLegs[0], bookmaker: "NikeSK", updated: N - 120, confirmed_at: conf4At },
+      { ...baseLegs[1], bookmaker: "Tipos", updated: N - 150.34, confirmed_at: conf4At },
+    ],
+  });
+
+  // 3) Confirmed 12 s ago (elevated) & 18 s ago (>15 s expired reaction window)
+  const conf12At = N - 12;
+  const conf12Opp = makeOpp({
+    key: "r20-conf-12s",
+    actionable: true,
+    actionable_until: conf12At + 30,
+    confirmed_at: conf12At,
+    revalidation: {
+      status: "confirmed",
+      confirmed_profit: 4.2,
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: baseLegs[0].fixture, market_id: baseLegs[0].market_id, selection_id: baseLegs[0].selection_id, confirmed_at: conf12At },
+        { bookmaker: "Tipos", fixture_id: baseLegs[1].fixture, market_id: baseLegs[1].market_id, selection_id: baseLegs[1].selection_id, confirmed_at: conf12At },
+      ],
+    },
+    legs: [
+      { ...baseLegs[0], bookmaker: "NikeSK", updated: N - 80, confirmed_at: conf12At },
+      { ...baseLegs[1], bookmaker: "Tipos", updated: N - 80, confirmed_at: conf12At },
+    ],
+  });
+
+  const conf18At = N - 18;
+  const conf18Opp = makeOpp({
+    key: "r20-conf-18s",
+    actionable: true,
+    actionable_until: conf18At + 30,
+    confirmed_at: conf18At,
+    revalidation: {
+      status: "confirmed",
+      confirmed_profit: 4.2,
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: baseLegs[0].fixture, market_id: baseLegs[0].market_id, selection_id: baseLegs[0].selection_id, confirmed_at: conf18At },
+        { bookmaker: "Tipos", fixture_id: baseLegs[1].fixture, market_id: baseLegs[1].market_id, selection_id: baseLegs[1].selection_id, confirmed_at: conf18At },
+      ],
+    },
+    legs: [
+      { ...baseLegs[0], bookmaker: "NikeSK", updated: N - 80, confirmed_at: conf18At },
+      { ...baseLegs[1], bookmaker: "Tipos", updated: N - 80, confirmed_at: conf18At },
+    ],
+  });
+
+  // 4) Mixed legs: Niké confirmed 4 s vs Tipos passive 20 s
+  const mixedOpp = makeOpp({
+    key: "r20-mixed",
+    actionable: false,
+    actionable_until: null,
+    realizable: false,
+    revalidation: { status: "detected", legs: [] },
+    legs: [
+      { ...baseLegs[0], bookmaker: "NikeSK", updated: N - 60, confirmed_at: N - 4,
+        freshness: { bookmaker: "NikeSK", phase: "confirmed", passive_updated_at: N - 60, confirmed_at: N - 4, revalidation_status: "refreshed" } },
+      { ...baseLegs[1], bookmaker: "Tipos", updated: N - 20, confirmed_at: null,
+        freshness: { bookmaker: "Tipos", phase: "passive_catalog", passive_updated_at: N - 20, confirmed_at: null } },
+    ],
+    actionable_window: { valid_until: null, policy_max_age_sec: 30, insufficient_samples: true, sample_count: 0, min_samples_required: 5 },
+  });
+
+  // 5) AG-REVIEW P1-2 & P2-4: estimated_window with manual_review_until expiring at N + 5
+  const estConfAt = N - 3;
+  const estOpp = makeOpp({
+    key: "r20-est-manual",
+    actionable: false,
+    actionable_until: null,
+    manual_review_until: N + 5,
+    identity_valid_until: N + 600,
+    revalidation: {
+      status: "estimated",
+      quotes_fresh: true,
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: baseLegs[0].fixture, market_id: baseLegs[0].market_id, selection_id: baseLegs[0].selection_id, confirmed_at: estConfAt },
+        { bookmaker: "Tipos", fixture_id: baseLegs[1].fixture, market_id: baseLegs[1].market_id, selection_id: baseLegs[1].selection_id, confirmed_at: estConfAt },
+      ],
+    },
+    legs: [
+      { ...baseLegs[0], bookmaker: "NikeSK", updated: N - 40, confirmed_at: estConfAt },
+      { ...baseLegs[1], bookmaker: "Tipos", updated: N - 40, confirmed_at: estConfAt },
+    ],
+  });
+
+  const state = {
+    ...EMPTY_ARB,
+    now: N,
+    execution: { ...EMPTY_ARB.execution, latency_warn_soft_sec: 10, latency_warn_hard_sec: 15 },
+    opportunities: [passiveOpp, conf4Opp, conf12Opp, conf18Opp, mixedOpp, estOpp],
+  };
+
+  const { ctx, body, consoleErrors } = await bootFull(async (url) => {
+    const u = String(url);
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: N, books: [], ingest: false }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => state };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u.includes("/api/arb/prep/support-matrix")) return { ok: true, status: 200, json: async () => ({ version: "1", rows: [] }) };
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  vm.runInContext("S.arb = globalThis.__r20Arb; S.off = globalThis.__r20Off;", Object.assign(ctx, {
+    __r20Arb: state,
+    __r20Off: N - Date.now() / 1000,
+  }));
+  ctx.renderArbShell();
+  ctx.renderArbBody();
+
+  const passiveHtml = ctx.oppCard(passiveOpp, state, N, new Set());
+  assert.ok(passiveHtml.includes("Čaká na potvrdenie · vek v ponuke 2 m 30 s"), passiveHtml);
+  assert.ok(passiveHtml.includes("zhoda zápasu <b>100</b> %"), "match pill clarified as zhoda zápasu");
+  assert.ok(passiveHtml.includes("Niké · ponuka 12 s") && passiveHtml.includes("Tipos · ponuka 2 m 30 s"), passiveHtml);
+  assert.ok(!/kritický vek|latencia &gt;15|150\.34|kalibrovaná simulácia/i.test(passiveHtml), passiveHtml);
+
+  const c4Html = ctx.oppCard(conf4Opp, state, N, new Set());
+  assert.ok(c4Html.includes("Potvrdené pred 4 s · reakčné okno OK"), c4Html);
+  assert.ok(c4Html.includes("Niké · potvrdené 4 s") && c4Html.includes("Tipos · potvrdené 4 s"), c4Html);
+  assert.ok(!/kalibrovaná simulácia|kritický vek/i.test(c4Html), c4Html);
+
+  const c12Html = ctx.oppCard(conf12Opp, state, N, new Set());
+  assert.ok(c12Html.includes("Potvrdené pred 12 s · spomaľuje sa"), c12Html);
+  assert.ok(c12Html.includes("spomaľuje sa (&gt; 10 s)"), c12Html);
+  assert.ok(!/kalibrovaná simulácia|kritický vek/i.test(c12Html), c12Html);
+
+  const c18Html = ctx.oppCard(conf18Opp, state, N, new Set());
+  assert.ok(c18Html.includes("Potvrdenie vypršalo (18 s &gt; 15 s) — nutná nová kontrola"), c18Html);
+  assert.ok(!/kalibrovaná simulácia|kritický vek/i.test(c18Html), c18Html);
+
+  const mixedHtml = ctx.oppCard(mixedOpp, state, N, new Set());
+  assert.ok(mixedHtml.includes("Niké · potvrdené 4 s"), mixedHtml);
+  assert.ok(mixedHtml.includes("Tipos · ponuka 20 s"), mixedHtml);
+  assert.ok(!/kritický vek|Potvrdenie vypršalo/i.test(mixedHtml), mixedHtml);
+
+  // Prep panel displays per-leg freshness badges
+  await ctx.PrepPanel.openPrepPanel("r20-mixed");
+  const ppHtml = body.querySelector("#prep-panel-overlay").innerHTML;
+  assert.ok(ppHtml.includes("potvrdené 4 s") && ppHtml.includes("ponuka 20 s"), ppHtml);
+  ctx.PrepPanel.closePrepPanel();
+
+  // Live tick advances conf4Opp from 4 s -> 12 s (spomaľuje sa) without poll and refreshes title/attrs
+  vm.runInContext("S.off = globalThis.__r20Off2;", Object.assign(ctx, { __r20Off2: (N + 8) - Date.now() / 1000 }));
+  ctx.tick();
+  const tickedPill = body.querySelector('[data-opp-key="r20-conf-4s"]')?.querySelector?.("[data-fresh-pill]")
+    || body.querySelector('[data-opp-fresh-key="r20-conf-4s"]');
+  assert.ok(tickedPill && tickedPill.textContent.includes("Potvrdené pred 12 s · spomaľuje sa"), tickedPill?.textContent);
+  assert.equal(tickedPill.getAttribute("data-fresh-zone"), "elevated");
+  assert.ok((tickedPill.getAttribute("title") || "").includes("10 s"), tickedPill.getAttribute("title"));
+
+  // AG-REVIEW P1-2 & P2-4: estimated_window expires across manual_review_until on tick() (card + leg pills + PrepPanel)
+  const estCardBefore = ctx.oppCard(estOpp, state, N, new Set());
+  assert.ok(estCardBefore.includes("Overené pred 3 s · bez garancie"), estCardBefore);
+  assert.ok(estCardBefore.includes(`data-fresh-until="${N + 5}"`), "estimated card must emit manual_review_until on data-fresh-until");
+  vm.runInContext("S.off = globalThis.__r20EstOff1;", Object.assign(ctx, { __r20EstOff1: N - Date.now() / 1000 }));
+  ctx.renderArbBody();
+  await ctx.PrepPanel.openPrepPanel("r20-est-manual");
+  // Advance past manual_review_until (N + 6 -> age 9 s <= 15 s, yet manual_review_until elapsed!)
+  vm.runInContext("S.off = globalThis.__r20EstOff2;", Object.assign(ctx, { __r20EstOff2: (N + 6) - Date.now() / 1000 }));
+  ctx.tick();
+  const estPillAfter = body.querySelector('[data-opp-fresh-key="r20-est-manual"]');
+  const estCardAfter = ctx.oppCard(estOpp, state, N + 6, new Set());
+  assert.ok(estPillAfter, "estimated freshness pill must remain present after tick()");
+  assert.equal(estPillAfter.getAttribute("data-fresh-phase"), "expired");
+  assert.equal(estPillAfter.getAttribute("data-fresh-zone"), "expired");
+  assert.ok(estCardAfter.includes("Potvrdenie vypršalo (9 s)") && !estCardAfter.includes("Potvrdenie vypršalo (9 s &gt; 15 s)"), estCardAfter);
+  const ppFresh = body.querySelector("[data-pp-freshness]");
+  assert.ok(ppFresh && ppFresh.textContent.includes("Potvrdenie vypršalo (9 s)"), ppFresh?.textContent);
+  const ppLeg0 = body.querySelector('[data-pp-leg-freshness="0"]');
+  assert.ok(ppLeg0 && ppLeg0.textContent.includes("vypršalo"), ppLeg0?.textContent);
+  ctx.PrepPanel.closePrepPanel();
+
   assert.equal(consoleErrors.length, 0);
 });
