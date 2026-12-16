@@ -22,9 +22,13 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Mapping
+from typing import Any
+
+_INF = math.inf
+_NEG_INF = -math.inf
 
 from ..identity import SquadClass, UNKNOWN
 from ..markets import interval_role, role_interval   # interval_role: adaptéry skladajú roly „od:do“
@@ -100,7 +104,10 @@ class Semantics:
             return [f"{self.family} nesmie mať časti"]
         if type(self.way) is not int or self.way not in ways:
             out.append(f"{self.family} nemôže mať {self.way} výsledky")
-        if not isinstance(self.period, str) or not _PERIOD.match(self.period):
+        if type(self.period) is not str:
+            if not isinstance(self.period, str) or (self.period != MATCH and not _PERIOD.match(self.period)):
+                out.append(f"neplatné obdobie {self.period!r}")
+        elif self.period != MATCH and not _PERIOD.match(self.period):
             out.append(f"neplatné obdobie {self.period!r}")
         if self.scope not in SCOPES:
             out.append(f"neplatný rozsah {self.scope!r}")
@@ -212,7 +219,7 @@ class Fixture:
     def __post_init__(self):
         # Rovnaká hranica pre lokálny Batch aj JSON. Chybný doklad nikdy nepovýšime na reťazcové ID.
         conflict = self.identity_conflict is not False
-        if not isinstance(self.refs, Mapping):
+        if type(self.refs) is not dict and not isinstance(self.refs, Mapping):
             conflict = True
             object.__setattr__(self, "refs", {})
         elif self.refs:
@@ -305,11 +312,13 @@ def _squad_out(s) -> dict | None:
 
 def _squad_in(d) -> "SquadClass | None":
     """JSON -> SquadClass; chýbajúci/neplatný objekt = None (fail closed, nikdy hádanka)."""
-    if not isinstance(d, Mapping):
+    if type(d) is not dict and not isinstance(d, Mapping):
         return None
     return SquadClass(*(str(d.get(k) or UNKNOWN) for k in ("gender", "age", "reserve")))
 
 def _finite(v) -> bool:
+    if type(v) is float:
+        return _NEG_INF < v < _INF
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return False
     try:
@@ -318,6 +327,8 @@ def _finite(v) -> bool:
         return False
 
 def valid_price(v) -> bool:
+    if type(v) is float:
+        return 1.0 < v < _INF
     return _finite(v) and v > 1
 
 
@@ -329,91 +340,115 @@ def compatible(schema) -> bool:
 
 def market_problems(m: Market) -> list[str]:
     out = []
-    if not isinstance(m, Market):
+    if type(m) is not Market and not isinstance(m, Market):
         return ["neplatný trh"]
-    if not isinstance(m.id, str) or not m.id:
+    mid = m.id
+    if (type(mid) is not str and not isinstance(mid, str)) or not mid:
         return ["trh bez ID"]
     if m.status not in STATUSES:
         out.append(f"neplatný stav trhu {m.status!r}")
-    if not isinstance(m.selections, (tuple, list)):
+    sels = m.selections
+    if type(sels) is not tuple and not isinstance(sels, (tuple, list)):
         return out + ["trh bez výberov"]
-    if not isinstance(m.extra, Mapping):
+    m_extra = m.extra
+    if type(m_extra) is not dict and not isinstance(m_extra, Mapping):
         out.append("neplatné extra trhu")
-    if not _finite(m.observed_at):
+    obs = m.observed_at
+    if not ((_NEG_INF < obs < _INF) if type(obs) is float else _finite(obs)):
         out.append("neplatné observed_at trhu")
+    sem = m.semantics
     seen = set()
-    for s in m.selections:
-        if not isinstance(s, Selection):
+    roles: list[str] | None = [] if sem is not None else None
+    for s in sels:
+        if type(s) is not Selection and not isinstance(s, Selection):
             out.append("neplatný výber")
             continue
-        if not isinstance(s.id, str) or not s.id or s.id in seen:
-            out.append(f"výsledok bez ID alebo duplicitné ID {s.id!r}")
+        sid = s.id
+        if (type(sid) is not str and not isinstance(sid, str)) or not sid or sid in seen:
+            out.append(f"výsledok bez ID alebo duplicitné ID {sid!r}")
         else:
-            seen.add(s.id)
+            seen.add(sid)
         if s.status not in STATUSES:
             out.append(f"neplatný stav výsledku {s.status!r}")
-        if s.price is not None and not valid_price(s.price):
-            out.append(f"neplatný kurz {s.price!r}")
-        if s.role is not None:
-            if not isinstance(s.role, str):
-                out.append(f"neplatná rola {s.role!r}")
-            elif m.semantics is None:
+        sp = s.price
+        if sp is not None and not ((1.0 < sp < _INF) if type(sp) is float else valid_price(sp)):
+            out.append(f"neplatný kurz {sp!r}")
+        sr = s.role
+        if sr is not None:
+            if type(sr) is not str and not isinstance(sr, str):
+                out.append(f"neplatná rola {sr!r}")
+            elif sem is None:
                 out.append("rola výsledku bez významu trhu")
-        if not isinstance(s.extra, Mapping):
+            elif roles is not None:
+                roles.append(sr)
+        s_extra = s.extra
+        if type(s_extra) is not dict and not isinstance(s_extra, Mapping):
             out.append("neplatné extra výberu")
-    if m.semantics is not None:
-        if not isinstance(m.semantics, Semantics):
+    if sem is not None:
+        if type(sem) is not Semantics and not isinstance(sem, Semantics):
             return out + ["neplatný význam trhu"]
-        bad = m.semantics.problems()
+        bad = sem.problems()
         if bad:
             return out + bad
         # K6/WP3.4: výber BEZ roly v trhu so významom nie je porušenie kontraktu – adaptér ho
         # nemapoval; most ho preskočí a spočíta (Report.role_less). Prísne zostáva všetko ostatné:
         # duplicitné aj neznáme roly trh vyradia celý.
-        roles = [s.role for s in m.selections if isinstance(s, Selection) and isinstance(s.role, str)]
-        if len(set(roles)) != len(roles) or not all(m.semantics.role_ok(r) for r in roles):
-            out.append(f"výsledky {roles} nezodpovedajú {m.semantics.roles()}")
-    if m.confirmed_at is not None and (not _finite(m.confirmed_at) or m.confirmed_at <= 0):
+        assert roles is not None
+        if len(set(roles)) != len(roles):
+            out.append(f"výsledky {roles} nezodpovedajú {sem.roles()}")
+        elif sem.family not in INTERVAL:
+            allowed = sem.roles()
+            if not all(r in allowed for r in roles):
+                out.append(f"výsledky {roles} nezodpovedajú {allowed}")
+        elif not all(sem.role_ok(r) for r in roles):
+            out.append(f"výsledky {roles} nezodpovedajú {sem.roles()}")
+    mc = m.confirmed_at
+    if mc is not None and not ((0.0 < mc < _INF) if type(mc) is float else (_finite(mc) and mc > 0)):
         out.append("neplatné confirmed_at trhu")
-    if m.max_age is not None and (not _finite(m.max_age) or m.max_age <= 0):
+    ma = m.max_age
+    if ma is not None and not ((0.0 < ma < _INF) if type(ma) is float else (_finite(ma) and ma > 0)):
         out.append("neplatné max_age trhu")
     return out
 
 
 def fixture_problems(fx: Fixture) -> list[str]:
     """Chyby samotného zápasu (bez trhov) – taký zápas store odmietne celý."""
-    if not isinstance(fx, Fixture):
+    if type(fx) is not Fixture and not isinstance(fx, Fixture):
         return ["neplatný zápas"]
-    if not isinstance(fx.id, str) or not fx.id:
+    if (type(fx.id) is not str and not isinstance(fx.id, str)) or not fx.id:
         return ["zápas bez ID"]
     out = []
     if fx.status not in STATUSES:
         out.append(f"neplatný stav zápasu {fx.status!r}")
-    if not isinstance(fx.live, bool):
+    if type(fx.live) is not bool:
         out.append(f"neplatné live {fx.live!r}")
-    if not isinstance(fx.extra, Mapping):
+    if type(fx.extra) is not dict and not isinstance(fx.extra, Mapping):
         out.append("neplatné extra zápasu")
-    if not isinstance(fx.sport_raw, str):
+    if type(fx.sport_raw) is not str and not isinstance(fx.sport_raw, str):
         out.append("neplatný sport_raw")
-    if fx.sport is not None and not isinstance(fx.sport, str):
+    if fx.sport is not None and type(fx.sport) is not str and not isinstance(fx.sport, str):
         out.append("neplatný sport")
-    if not isinstance(fx.competition, str):
+    if type(fx.competition) is not str and not isinstance(fx.competition, str):
         out.append("neplatná súťaž")
-    if fx.home is not None and not isinstance(fx.home, str):
+    if fx.home is not None and type(fx.home) is not str and not isinstance(fx.home, str):
         out.append("neplatný home")
-    if fx.away is not None and not isinstance(fx.away, str):
+    if fx.away is not None and type(fx.away) is not str and not isinstance(fx.away, str):
         out.append("neplatný away")
     if fx.declared_markets is not None and (type(fx.declared_markets) is not int or fx.declared_markets < 0):
         out.append("neplatný declared_markets")
-    if not _finite(fx.confirmed_at) or fx.confirmed_at <= 0:
+    ca = fx.confirmed_at
+    if not ((0.0 < ca < _INF) if type(ca) is float else (_finite(ca) and ca > 0)):
         out.append("chýba confirmed_at")
-    if not _finite(fx.max_age) or fx.max_age <= 0:
+    ma = fx.max_age
+    if not ((0.0 < ma < _INF) if type(ma) is float else (_finite(ma) and ma > 0)):
         out.append("chýba max_age")
-    if not _finite(fx.observed_at):
+    obs = fx.observed_at
+    if not ((_NEG_INF < obs < _INF) if type(obs) is float else _finite(obs)):
         out.append("neplatné observed_at")
-    if fx.start is not None and not _finite(fx.start):
+    st = fx.start
+    if st is not None and not ((_NEG_INF < st < _INF) if type(st) is float else _finite(st)):
         out.append("neplatný začiatok")
-    if not isinstance(fx.markets, (tuple, list)):
+    if type(fx.markets) is not tuple and not isinstance(fx.markets, (tuple, list)):
         out.append("neplatné trhy")
     return out
 
@@ -461,24 +496,42 @@ def batch_problems(b: Batch) -> list[str]:
             out.append("delta s after == seq nesmie niesť zmeny")
     else:
         out.append(f"neznámy druh dávky {b.kind!r}")
-    if not isinstance(b.removed, (tuple, list)) or any(not isinstance(x, str) or not x for x in b.removed):
+    if type(b.removed) is not tuple and not isinstance(b.removed, (tuple, list)):
         out.append("neplatné removed")
-    if not isinstance(b.confirmed, (tuple, list)) or any(
-            not (isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], str) and x[0]
-                 and _finite(x[1]) and x[1] > 0) for x in b.confirmed):
+    else:
+        for x in b.removed:
+            if not (type(x) is str and x) and (not isinstance(x, str) or not x):
+                out.append("neplatné removed")
+                break
+    if type(b.confirmed) is not tuple and not isinstance(b.confirmed, (tuple, list)):
         out.append("neplatné confirmed")
-    if not isinstance(b.market_confirmed, (tuple, list)) or any(
-            not (isinstance(x, tuple) and len(x) == 3 and isinstance(x[0], str) and isinstance(x[1], str)
-                 and _finite(x[2]) and x[2] > 0) for x in b.market_confirmed):
+    else:
+        for x in b.confirmed:
+            if type(x) is tuple and len(x) == 2 and type(x[0]) is str and x[0] and type(x[1]) is float and 0.0 < x[1] < _INF:
+                continue
+            if not (isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], str) and x[0]
+                    and _finite(x[1]) and x[1] > 0):
+                out.append("neplatné confirmed")
+                break
+    if type(b.market_confirmed) is not tuple and not isinstance(b.market_confirmed, (tuple, list)):
         out.append("neplatné market_confirmed")
+    else:
+        for x in b.market_confirmed:
+            if (type(x) is tuple and len(x) == 3 and type(x[0]) is str and type(x[1]) is str
+                    and type(x[2]) is float and 0.0 < x[2] < _INF):
+                continue
+            if not (isinstance(x, tuple) and len(x) == 3 and isinstance(x[0], str) and isinstance(x[1], str)
+                    and _finite(x[2]) and x[2] > 0):
+                out.append("neplatné market_confirmed")
+                break
     if not _finite(b.at):
         out.append("chýba čas dávky")
     if not isinstance(b.health, Health) or not _finite(b.health.ttl) or b.health.ttl <= 0:
         out.append("neplatné health.ttl")
     if b.coverage is not None and (
             not isinstance(b.coverage, Coverage)
-            or not isinstance(b.coverage.declared, Mapping)
-            or not isinstance(b.coverage.pending, Mapping)):
+            or (type(b.coverage.declared) is not dict and not isinstance(b.coverage.declared, Mapping))
+            or (type(b.coverage.pending) is not dict and not isinstance(b.coverage.pending, Mapping))):
         out.append("neplatné coverage")
     return out
 
@@ -680,18 +733,18 @@ def _market_in(d: Mapping, texts: dict[str, str]) -> Market:
 
 
 def _fixture_in(f: Mapping) -> Fixture:
-    markets = f.get("markets", []) if isinstance(f, Mapping) else None
+    markets = f.get("markets", []) if (type(f) is dict or isinstance(f, Mapping)) else None
     if not isinstance(markets, list):
         raise ContractError("Fixture: chýba markets")
     if isinstance(f.get("id"), (list, dict)):
         raise ContractError("Fixture: ID nesmie byť zložená hodnota")
     raw_refs, raw_squad = f.get("refs"), f.get("squad")
-    if raw_refs is not None and not isinstance(raw_refs, Mapping):
+    if raw_refs is not None and type(raw_refs) is not dict and not isinstance(raw_refs, Mapping):
         raise ContractError("Fixture: refs musí byť objekt")
-    if raw_squad is not None and not isinstance(raw_squad, Mapping):
+    if raw_squad is not None and type(raw_squad) is not dict and not isinstance(raw_squad, Mapping):
         raise ContractError("Fixture: squad musí byť objekt")
     raw_extra = f.get("extra")
-    if raw_extra is not None and not isinstance(raw_extra, Mapping):
+    if raw_extra is not None and type(raw_extra) is not dict and not isinstance(raw_extra, Mapping):
         raise ContractError("Fixture: extra musí byť objekt")
     texts = {}
     return _pick(Fixture, f, markets=tuple(_market_in(m, texts) for m in markets), refs=raw_refs or {},
@@ -712,8 +765,9 @@ def _parse_ts(val: Any) -> float:
 
 def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batch:
     """JSON -> Batch. ContractError pri nekompatibilnej schéme alebo chýbajúcej povinnej časti obálky."""
-    if not isinstance(d, Mapping) or not compatible(d.get("schema")):
-        raise ContractError(f"nepodporovaná schéma {d.get('schema') if isinstance(d, Mapping) else d!r}")
+    is_map = type(d) is dict or isinstance(d, Mapping)
+    if not is_map or not compatible(d.get("schema")):
+        raise ContractError(f"nepodporovaná schéma {d.get('schema') if is_map else d!r}")
     if fixture_stream is not None and "fixtures" in d:
         raise ContractError("Batch: stream nesmie obsahovať fixtures v obálke")
     fixtures = d.get("fixtures", [])
@@ -759,7 +813,8 @@ def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batc
         raise ContractError("Batch: neplatné confirmed/market_confirmed") from None
     out = tuple(_fixture_in(f) for f in (fixtures if fixture_stream is None else fixture_stream))
     cov, health = d.get("coverage"), d.get("health")
-    if not isinstance(health, Mapping) or (cov is not None and not isinstance(cov, Mapping)):
+    if (type(health) is not dict and not isinstance(health, Mapping)) or (
+            cov is not None and type(cov) is not dict and not isinstance(cov, Mapping)):
         raise ContractError("Batch: chýba health alebo neplatné coverage")
     reasons = health.get("reasons", ())
     if not isinstance(reasons, (list, tuple)):
@@ -770,8 +825,8 @@ def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batc
         declared = cov.get("declared", {})
         pending = cov.get("pending", {})
         if (not isinstance(gaps, (list, tuple))
-                or not isinstance(declared, Mapping)
-                or not isinstance(pending, Mapping)):
+                or (type(declared) is not dict and not isinstance(declared, Mapping))
+                or (type(pending) is not dict and not isinstance(pending, Mapping))):
             raise ContractError("Batch: neplatné coverage polia")
         cov_obj = _pick(Coverage, cov, gaps=tuple(gaps), declared=declared, pending=pending)
     if any(not isinstance(i, str) or not i for i in removed_raw):
@@ -793,10 +848,15 @@ def is_srl_fixture(fx: Fixture) -> bool:
 
 
 def _positive_int_extra(extra: Any, key: str, default: int = 1) -> int:
-    m = _as_map(extra)
-    if m is None or not m:
-        return default
-    val = m.get(key)
+    if type(extra) is dict:
+        if not extra:
+            return default
+        val = extra.get(key)
+    else:
+        m = _as_map(extra)
+        if m is None or not m:
+            return default
+        val = m.get(key)
     if val is None or type(val) is bool:
         return default
     if type(val) is int:
@@ -830,30 +890,45 @@ def market_confirmed_at(fx: Fixture, m: Market, *, strict: bool = False) -> tupl
         explicitnom dôkaze (`m.extra["confirmed_by_fixture"] is True`, alebo úplná snímka `fx.complete=True`
         bez `partial_source` a so zhodným `observed_at`), inak vráti `(None, "unconfirmed")`.
     """
-    if m.confirmed_at is not None:
-        if _finite(m.confirmed_at) and m.confirmed_at > 0:
-            return float(m.confirmed_at), "market"
+    mc = m.confirmed_at
+    if mc is not None:
+        if type(mc) is float:
+            return (mc, "market") if 0.0 < mc < _INF else (None, "unconfirmed")
+        if _finite(mc) and mc > 0:
+            return float(mc), "market"
         return None, "unconfirmed"
-    m_extra = _as_map(m.extra) or {}
-    f_extra = _as_map(fx.extra) or {}
+    m_extra = m.extra
+    if type(m_extra) is not dict:
+        m_extra = _as_map(m_extra) or {}
+    f_extra = fx.extra
+    if type(f_extra) is not dict:
+        f_extra = _as_map(f_extra) or {}
     if m_extra and (m_extra.get("confirmed_by_fixture") is False or m_extra.get("unconfirmed") is True):
         return None, "unconfirmed"
     if f_extra and f_extra.get("header_only_confirm") is True:
         return None, "unconfirmed"
-    if not (_finite(fx.confirmed_at) and fx.confirmed_at > 0):
+    fc = fx.confirmed_at
+    if type(fc) is float:
+        if not (0.0 < fc < _INF):
+            return None, "unconfirmed"
+        fc_f = fc
+    elif _finite(fc) and fc > 0:
+        fc_f = float(fc)
+    else:
         return None, "unconfirmed"
     if m_extra and m_extra.get("confirmed_by_fixture") is True:
-        return float(fx.confirmed_at), "fixture_explicit"
+        return fc_f, "fixture_explicit"
     if (fx.complete and m_extra.get("partial_source") is None
             and f_extra.get("partial_overview") is not True
             and (m.observed_at == 0.0 or fx.observed_at == 0.0 or m.observed_at == fx.observed_at)):
-        return float(fx.confirmed_at), "fixture_explicit"
+        return fc_f, "fixture_explicit"
     if strict:
         return None, "unconfirmed"
     if f_extra.get("partial_overview") is True:
-        if not _finite(m.observed_at) or (m.observed_at > 0 and fx.confirmed_at > m.observed_at):
+        obs = m.observed_at
+        if not ((_NEG_INF < obs < _INF) if type(obs) is float else _finite(obs)) or (obs > 0 and fc_f > obs):
             return None, "unconfirmed"
-    return float(fx.confirmed_at), "fixture_legacy"
+    return fc_f, "fixture_legacy"
 
 
 def market_confirmation_trusted(fx: Fixture, m: Market) -> bool:

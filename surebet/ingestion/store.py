@@ -14,6 +14,7 @@ Každá zmena dostane číslo revízie; `changes()` z nich skladá snapshot/delt
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -22,7 +23,11 @@ from dataclasses import dataclass, replace
 
 from ..identity import exact_name, participant_parts
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Market,
-                       bad_markets, batch_problems, fixture_problems, market_confirmed_at)
+                       Selection, _finite, batch_problems, fixture_problems, market_confirmed_at,
+                       market_problems)
+
+_INF = math.inf
+_NEG_INF = -math.inf
 
 APPLIED, DUPLICATE, GAP, REJECTED = "applied", "duplicate", "gap", "rejected"
 NO_SNAPSHOT = "no_snapshot"
@@ -127,6 +132,92 @@ class _Entry:
     revision: tuple[int, str, int]  # posledný zápis, epocha a seq producenta, nie heartbeat
     mrev: int = 0   # revízia posledného potvrdenia jednotlivého trhu (`market_confirmed`)
     mconf: dict[str, int] | None = None   # ID trhu -> revízia jeho posledného potvrdenia
+    safe_markets: bool = False  # True = tuple(Market) s tuple(Selection), hĺbkovo nemenné pre bad_markets
+
+
+def _bad_markets_inc(fx: Fixture, old: _Entry | None) -> tuple[dict[str, list[str]], bool]:
+    """Ako `bad_markets(fx)`, ale preskočí re-validáciu nemenných už overených `Market` objektov."""
+    if type(fx) is not Fixture and not isinstance(fx, Fixture):
+        return {}, False
+    mkts = fx.markets
+    if type(mkts) is not tuple and not isinstance(mkts, (tuple, list)):
+        return {}, False
+    if old is not None and old.safe_markets:
+        old_mkts = old.fixture.markets
+        if mkts is old_mkts:
+            return {}, True
+        n_old = len(old_mkts)
+        old_by_id: dict[str, Market] | None = None
+        out: dict[str, list[str]] = {}
+        seen: set[str] = set()
+        all_safe = type(mkts) is tuple
+        for i, m in enumerate(mkts):
+            if i < n_old and old_mkts[i] is m:
+                mid = m.id
+                if mid in seen:
+                    out.setdefault(mid, []).append("duplicitné ID trhu")
+                else:
+                    seen.add(mid)
+                continue
+            if type(m) is Market and type(m.id) is str and m.id:
+                mid = m.id
+                if old_by_id is None:
+                    if i < n_old and old_mkts[i].id == mid:
+                        om: Market | None = old_mkts[i]
+                    else:
+                        old_by_id = {x.id: x for x in old_mkts}
+                        om = old_by_id.get(mid)
+                else:
+                    om = old_by_id.get(mid)
+                if om is m:
+                    if mid in seen:
+                        out.setdefault(mid, []).append("duplicitné ID trhu")
+                    else:
+                        seen.add(mid)
+                    continue
+                if (om is not None and m.selections is om.selections and m.semantics is om.semantics
+                        and m.status == om.status and m.extra is om.extra):
+                    obs = m.observed_at
+                    mc = m.confirmed_at
+                    ma = m.max_age
+                    if (((_NEG_INF < obs < _INF) if type(obs) is float else _finite(obs))
+                            and (mc is None or ((0.0 < mc < _INF) if type(mc) is float else (_finite(mc) and mc > 0)))
+                            and (ma is None or ((0.0 < ma < _INF) if type(ma) is float else (_finite(ma) and ma > 0)))):
+                        if mid in seen:
+                            out.setdefault(mid, []).append("duplicitné ID trhu")
+                        else:
+                            seen.add(mid)
+                        continue
+            bad = market_problems(m)
+            mid_v = m.id if isinstance(m, Market) else None
+            if isinstance(mid_v, str) and mid_v:
+                if mid_v in seen:
+                    bad = bad + ["duplicitné ID trhu"]
+                seen.add(mid_v)
+            if bad:
+                out.setdefault(str(mid_v), []).extend(bad)
+            elif all_safe:
+                if (type(m) is not Market or type(m.selections) is not tuple
+                        or not all(type(s) is Selection for s in m.selections)):
+                    all_safe = False
+        return out, (all_safe and not out)
+    out = {}
+    seen = set()
+    all_safe = type(mkts) is tuple
+    for m in mkts:
+        bad = market_problems(m)
+        mid_v = m.id if isinstance(m, Market) else None
+        if isinstance(mid_v, str) and mid_v:
+            if mid_v in seen:
+                bad = bad + ["duplicitné ID trhu"]
+            seen.add(mid_v)
+        if bad:
+            out.setdefault(str(mid_v), []).extend(bad)
+        elif all_safe:
+            if (type(m) is not Market or type(m.selections) is not tuple
+                    or not all(type(s) is Selection for s in m.selections)):
+                all_safe = False
+    return out, (all_safe and not out)
 
 
 class _Source:
@@ -333,9 +424,12 @@ class OddsStore:
                     # Aj 50-tisíc potvrdení v jednej dávke. Neskúmaj polia dataclass pre každý trh.
                     if markets is None:
                         markets = list(mkts)
-                    markets[i] = (Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics,
-                                         m.note, m.observed_at, m.source_ts, m.transport, at, m.max_age, m.extra)
-                                  if type(m) is Market else replace(m, confirmed_at=at))
+                    if type(m) is Market:
+                        markets[i] = Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics,
+                                            m.note, m.observed_at, m.source_ts, m.transport, at, m.max_age, m.extra)
+                    else:
+                        markets[i] = replace(m, confirmed_at=at)
+                        e.safe_markets = False
                     moved.append(mid)
                 else:
                     src.counters["market_confirmed_stale"] += 1
@@ -485,15 +579,16 @@ class OddsStore:
             if isinstance(fid, str):
                 self._drop(src, fid, now)               # starý stav nesmie prežiť ako platný
             return None
-        bad = bad_markets(fx)
+        old = src.entries.get(fx.id)
+        bad, safe_markets = _bad_markets_inc(fx, old)
         if bad:
             src.counters["rejected_markets"] += len(bad)
             for mid, why in list(bad.items())[:5]:
                 src.rejects.append((now, f"market {fx.id}/{mid}", "; ".join(why)))
             src._rejects_ver += 1
             fx = _clone_fixture(fx, markets=tuple(m for m in fx.markets if isinstance(m, Market) and str(m.id) not in bad))
+            safe_markets = False
         rev = self._bump()
-        old = src.entries.get(fx.id)
         if self._identity is not None:
             if old is None:
                 self._index_fixture(src, fx, True)
@@ -518,7 +613,8 @@ class OddsStore:
                 continuity = old.continuity
             else:
                 self._tomb(src, fx.id, now)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte
-        src.entries[fx.id] = _Entry(fx, rev, rev, continuity, (rev, batch.epoch, batch.seq))
+        src.entries[fx.id] = _Entry(fx, rev, rev, continuity, (rev, batch.epoch, batch.seq),
+                                    safe_markets=safe_markets)
         src._mconf_entries.pop(fx.id, None)
         src._changed.pop(fx.id, None)
         src._changed[fx.id] = rev

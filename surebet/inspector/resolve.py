@@ -26,9 +26,9 @@ Kurzy majú vždy bookmaker = stávkovka, takže dva prúdy tej istej stávkovky
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Callable, Mapping
 
 from ..ingestion import bridge
 from ..ingestion.contract import Fixture, Market
@@ -113,32 +113,40 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
     if len(entries) == 1:
         s0, fx0 = entries[0]
         sv = s0.view
+        sid = s0.id
         revs = getattr(sv, "fixture_revisions", None)
-        key = ((s0.id, revs.get(fid) if revs is not None else None, s0.available, s0.why, s0.priority),)
+        rev = revs.get(fid) if revs is not None else None
         hit = memo.get(fid) if memo is not None else None
-        if hit is not None and hit[0] == key and hit[1].entries[0][1] is fx0:
-            res = hit[1]
-            dl0 = sv.deadline
-            has_rev = key[0][1] is not None
-            if has_rev:
-                if res.header is None or (res.deadline == dl0 and not res.origin and res.entries[0][0] is s0):
-                    if len(res.entries) == 1 and res.entries[0][0] is s0:
-                        return res
-                new_dl = dl0 if res.header is not None else res.deadline
-                new_origin = {mid: (sid, dl0) for mid, (sid, _d) in res.origin.items()} if (res.header is not None and res.origin) else res.origin
-                res = Resolution(res.fid, res.live, entries, res.fixture, res.header, new_dl,
-                                 res.reason, res.detail, new_origin, res.markets)
-            else:
-                res.entries = entries
-                if res.header is not None:
-                    res.deadline = dl0
-                    if res.origin:
-                        res.origin = {mid: (sid, dl0) for mid, (sid, _d) in res.origin.items()}
-            memo[fid] = (key, res)
-            return res
+        if hit is not None:
+            hkey = hit[0]
+            if (len(hkey) == 1
+                    and (k0 := hkey[0])[0] == sid
+                    and k0[1] == rev
+                    and k0[2] == s0.available
+                    and k0[3] == s0.why
+                    and k0[4] == s0.priority
+                    and hit[1].entries[0][1] is fx0):
+                res = hit[1]
+                dl0 = sv.deadline
+                if rev is not None:
+                    if res.header is None or (res.deadline == dl0 and not res.origin and res.entries[0][0] is s0):
+                        if len(res.entries) == 1 and res.entries[0][0] is s0:
+                            return res
+                    new_dl = dl0 if res.header is not None else res.deadline
+                    new_origin = {mid: (osid, dl0) for mid, (osid, _d) in res.origin.items()} if (res.header is not None and res.origin) else res.origin
+                    res = Resolution(res.fid, res.live, entries, res.fixture, res.header, new_dl,
+                                     res.reason, res.detail, new_origin, res.markets)
+                else:
+                    res.entries = entries
+                    if res.header is not None:
+                        res.deadline = dl0
+                        if res.origin:
+                            res.origin = {mid: (osid, dl0) for mid, (osid, _d) in res.origin.items()}
+                memo[fid] = (hkey, res)
+                return res
         res = _resolve(fid, entries, gone)
         if memo is not None:
-            memo[fid] = (key, res)
+            memo[fid] = (((sid, rev, s0.available, s0.why, s0.priority),), res)
         return res
     if len(entries) > 1:
         entries = sorted(entries, key=lambda e: e[0].id)
@@ -266,12 +274,79 @@ def authority(fid: str, entries: list[tuple[Stream, Fixture]], market_id: str | 
 
 
 def resolve(streams: list[Stream], memo: dict | None = None, gone: Gone | None = None) -> dict[str, Resolution]:
+    if not streams:
+        if memo is not None and memo:
+            memo.clear()
+        return {}
+    if len(streams) == 1:
+        s0 = streams[0]
+        sv = s0.view
+        sid = s0.id
+        avail = s0.available
+        why = s0.why
+        prio = s0.priority
+        dl0 = sv.deadline
+        revs = getattr(sv, "fixture_revisions", None)
+        has_revs = revs is not None
+        no_avail_detail = None if avail else f"{sid}: {', '.join(why)}"
+        out: dict[str, Resolution] = {}
+        dup_fid = False
+        memo_get = memo.get if memo is not None else None
+        for fx in sv.fixtures:
+            fid = fx.id
+            if fid in out:
+                dup_fid = True
+                break
+            rev = revs.get(fid) if has_revs else None
+            if memo_get is not None:
+                hit = memo_get(fid)
+                if hit is not None:
+                    hkey = hit[0]
+                    if (len(hkey) == 1
+                            and (k0 := hkey[0])[0] == sid
+                            and k0[1] == rev
+                            and k0[2] == avail
+                            and k0[3] == why
+                            and k0[4] == prio
+                            and hit[1].entries[0][1] is fx):
+                        res = hit[1]
+                        if rev is not None:
+                            if res.header is None or (res.deadline == dl0 and not res.origin and res.entries[0][0] is s0):
+                                if len(res.entries) == 1 and res.entries[0][0] is s0:
+                                    out[fid] = res
+                                    continue
+                            new_dl = dl0 if res.header is not None else res.deadline
+                            new_origin = ({mid: (osid, dl0) for mid, (osid, _d) in res.origin.items()}
+                                          if (res.header is not None and res.origin) else res.origin)
+                            res = Resolution(res.fid, res.live, [(s0, fx)], res.fixture, res.header, new_dl,
+                                             res.reason, res.detail, new_origin, res.markets)
+                        else:
+                            res.entries = [(s0, fx)]
+                            if res.header is not None:
+                                res.deadline = dl0
+                                if res.origin:
+                                    res.origin = {mid: (osid, dl0) for mid, (osid, _d) in res.origin.items()}
+                        memo[fid] = (hkey, res)
+                        out[fid] = res
+                        continue
+            if avail:
+                res = Resolution(fid, fx.live, [(s0, fx)], fx, sid, dl0)
+            else:
+                res = Resolution(fid, fx.live, [(s0, fx)], None, None, None, "no_available_stream", no_avail_detail)
+            if memo is not None:
+                memo[fid] = (((sid, rev, avail, why, prio),), res)
+            out[fid] = res
+        if not dup_fid:
+            if memo is not None and len(memo) > len(out):
+                for fid in [f for f in memo if f not in out]:
+                    del memo[fid]
+            return out
     by_fid: dict[str, list[tuple[Stream, Fixture]]] = {}
     for s in streams:
         for fx in s.view.fixtures:
             by_fid.setdefault(fx.id, []).append((s, fx))
     out = {fid: resolve_fixture(fid, entries, memo, gone) for fid, entries in by_fid.items()}
-    if memo is not None:
+    if memo is not None and len(memo) > len(out):
         for fid in [f for f in memo if f not in out]:
             del memo[fid]
     return out
@@ -283,6 +358,9 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
     rep = bridge.Report(bookmaker, live, now)
     events, memo = [], {}
     cache = static if static is not None else {}, memo
+    last_sv = None
+    last_ftoks = None
+    last_frevs = None
     for r in resolutions.values():
         if r.fixture is None:
             if r.live == live:
@@ -300,10 +378,12 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
             continue
         if len(r.entries) == 1 and not r.origin:
             sv = r.entries[0][0].view
-            ftoks = getattr(sv, "fixture_tokens", None)
-            frevs = getattr(sv, "fixture_revisions", None)
-            token = ftoks.get(r.fid) if ftoks else None
-            revision = frevs.get(r.fid) if frevs else None
+            if sv is not last_sv:
+                last_sv = sv
+                last_ftoks = getattr(sv, "fixture_tokens", None)
+                last_frevs = getattr(sv, "fixture_revisions", None)
+            token = last_ftoks.get(r.fid) if last_ftoks else None
+            revision = last_frevs.get(r.fid) if last_frevs else None
             origins = None
         else:
             tokens = {stream.id: (getattr(stream.view, "fixture_tokens", None) or {}).get(r.fid)
