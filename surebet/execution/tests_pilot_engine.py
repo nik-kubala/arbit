@@ -125,6 +125,7 @@ def _make_opp(
     is_live: bool = False,
     now_ts: float = T0,
     extra_leg: PilotLegInput | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> PilotOpportunity:
     ev_start = now_ts + 7200.0
     l1 = PilotLegInput(
@@ -185,6 +186,7 @@ def _make_opp(
         identity_status=identity_status,
         identity_conflict=identity_conflict,
         identity_valid_until=identity_valid_until,
+        extra=dict(extra) if extra else {},
     )
 
 
@@ -362,16 +364,29 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
         # Upstream opportunity classification is NEVER mutated
         self.assertEqual(opp_unver.settlement, "unverified")
 
-        # P0-4: identity_verified=False MUST STAY HARD-BLOCKED even when allow_unverified_pilot=True!
+        # R21.4: diagnostic/unverified identity is REJECTED when allow_unverified_pilot=False,
+        # ACCEPTED when allow_unverified_pilot=True (with diagnostic_identity_override=True and
+        # zero mutation of upstream identity_verified=False!).
         opp_unver_id = _make_opp(
             settlement="unverified",
             settlement_completed="unverified",
             identity_verified=False,
-            identity_status="unverified",
+            identity_status="diagnostic",
         )
-        d_unver_id = PilotGate.evaluate(opp_unver_id, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
-        self.assertFalse(d_unver_id.allowed)
-        self.assertIn("identity_unverified", d_unver_id.blocks)
+        d_unver_id_off = PilotGate.evaluate(opp_unver_id, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_unver_id_off.allowed)
+        self.assertIn("identity_unverified", d_unver_id_off.blocks)
+
+        d_unver_id_on = PilotGate.evaluate(opp_unver_id, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertTrue(d_unver_id_on.allowed)
+        self.assertTrue(d_unver_id_on.unverified_pilot_override)
+        self.assertTrue(d_unver_id_on.diagnostic_identity_override)
+        self.assertEqual(
+            set(d_unver_id_on.unverified_override_reasons),
+            {"diagnostic_identity", "settlement_unverified"},
+        )
+        self.assertFalse(opp_unver_id.identity_verified)
+        self.assertEqual(opp_unver_id.identity_status, "diagnostic")
 
         # 2. STRICT HARD-BLOCK on ANY INCOMPATIBLE settlement even with allow_unverified_pilot=True!
         for kw in (
@@ -385,11 +400,16 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
             self.assertFalse(d_inc.allowed, f"Expected hard-block for {kw}")
             self.assertIn("settlement_incompatible", d_inc.blocks)
 
-        # 3. STRICT HARD-BLOCK on identity conflict / mismatch / expiry / squad mismatch / sport / teams
+        # 3. STRICT HARD-BLOCK on identity conflict / mismatch / blocked / expiry / squad mismatch / sport / teams
         bad_id_cases = [
             ({"identity_conflict": True, "identity_verified": False}, "identity_conflict"),
             ({"identity_status": "mismatch", "identity_verified": False}, "identity_mismatch"),
             ({"identity_status": "conflict", "identity_verified": False}, "identity_mismatch"),
+            ({"identity_status": "blocked", "identity_verified": False}, "identity_mismatch"),
+            ({"identity_status": "rejected", "identity_verified": False}, "identity_mismatch"),
+            ({"identity_status": "operator_blocked", "identity_verified": False}, "identity_mismatch"),
+            ({"identity_status": "diagnostic", "identity_verified": False, "extra": {"operator_blocked": True}}, "identity_mismatch"),
+            ({"identity_status": "diagnostic", "identity_verified": False, "extra": {"identity_blocked": True}}, "identity_mismatch"),
             ({"identity_status": "expired", "identity_verified": False}, "identity_expired"),
             ({"identity_valid_until": T0 - 1, "identity_verified": False}, "identity_expired"),
             ({"leg1_home": "Slovan Bratislava", "leg1_away": "Spartak Trnava", "leg2_home": "Real Madrid", "leg2_away": "Barcelona"}, "identity_team_mismatch"),
@@ -2192,20 +2212,80 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         self.assertTrue(PilotGate.evaluate(opp_ah_swap_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
 
     def test_p0_4_identity_mandatory_and_team_collision_and_blank_teams_hard_blocked(self) -> None:
-        # 1) identity_verified=False MUST remain hard-blocked even when allow_unverified_pilot=True (engine executes 0 calls)
+        # 1a) identity_verified=False MUST remain blocked when allow_unverified_pilot=False (0 adapter calls)
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
             engine, store, journal, _, _, _ = _setup_live_engine(
-                tmp, fortuna=fa, nike=na, allow_unverified=True, arm_live=True
+                tmp, fortuna=fa, nike=na, allow_unverified=False, arm_live=True
             )
             try:
-                opp_unv_id = _make_opp(identity_verified=False, identity_status="unverified")
+                opp_unv_id = _make_opp(identity_verified=False, identity_status="diagnostic")
                 res = engine.execute_opportunity(opp_unv_id, now_ts=T0)
                 self.assertFalse(res.allowed)
                 self.assertIn("identity_unverified", res.blocks)
                 self.assertEqual(len(fa.prepare_calls), 0)
                 self.assertEqual(len(fa.submit_calls), 0)
+            finally:
+                store.close()
+                journal.close()
+
+        # 1b) R21.4: diagnostic_identity IS allowed when allow_unverified_pilot=True, preserving
+        # truthful identity_verified=False in ExecutionJournal snapshot and tagging audit + Telegram!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+            na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+            from .pilot_telegram import DIAGNOSTIC_IDENTITY_WARNING_SK
+
+            engine, store, journal, audit_store, sent_tg, _ = _setup_live_engine(
+                tmp,
+                fortuna=fa,
+                nike=na,
+                allow_unverified=True,
+                arm_live=True,
+                with_real_ledger_and_telegram=True,
+            )
+            try:
+                opp_diag = _make_opp(
+                    sport="volleyball",
+                    market="h2h",
+                    home="GKS Katowice",
+                    away="Kedzierzyn Kozle",
+                    leg1_home="GKS Katowice",
+                    leg1_away="Kedzierzyn Kozle",
+                    leg2_home="GKS Katowice",
+                    leg2_away="Kedzierzyn-Kozle",
+                    leg1_outcome="home",
+                    leg2_outcome="away",
+                    price1="2.40",
+                    price2="1.78",
+                    settlement="unverified",
+                    settlement_completed="unverified",
+                    identity_verified=False,
+                    identity_status="diagnostic",
+                )
+                res = engine.execute_opportunity(opp_diag, now_ts=T0)
+                self.assertTrue(res.allowed, f"Expected diagnostic identity override allowed, got {res.blocks}")
+                self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
+                self.assertTrue(res.unverified_pilot_override)
+                self.assertTrue(res.diagnostic_identity_override)
+                self.assertIn("diagnostic_identity", res.unverified_override_reasons)
+                self.assertIn("settlement_unverified", res.unverified_override_reasons)
+                # Upstream object & journal snapshot NEVER falsify identity_verified!
+                self.assertFalse(opp_diag.identity_verified)
+                jrec = journal.get_execution(res.execution_id)
+                assert jrec is not None
+                self.assertFalse(jrec.snapshot["identity_verified"])
+                # Audit summary records diagnostic_identity_override=True + raw_identity_verified=False
+                summary = json.loads((Path(res.audit_dir or "") / "attempt.json").read_text(encoding="utf-8"))
+                self.assertTrue(summary["diagnostic_identity_override"])
+                self.assertFalse(summary["raw_identity_verified"])
+                self.assertEqual(summary["raw_identity_status"], "diagnostic")
+                # Both Leg 1 and Leg 2 Telegram alerts include BOTH diagnostic identity & unverified settlement warnings!
+                self.assertGreaterEqual(len(sent_tg), 2)
+                for msg in sent_tg[:2]:
+                    self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, msg)
+                    self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, msg)
             finally:
                 store.close()
                 journal.close()

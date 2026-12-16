@@ -372,22 +372,50 @@ class TestPilotR213Integration(unittest.TestCase):
                         ),
                         now_ts=now,
                     )
-                # Enable DRY-RUN + allow_unverified_pilot=True
-                store.update_config({"dry_run": True, "allow_unverified_pilot": True}, now_ts=now)
+                # Enable DRY-RUN with allow_unverified_pilot=False first to verify strict diagnostic_identity block
+                store.update_config({"dry_run": True, "allow_unverified_pilot": False}, now_ts=now)
 
                 disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
 
-                # 1. Vilnius-like diagnostic/provisional identity -> HARD-BLOCKED & recorded as diagnostic_identity!
-                vilnius = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
-                vilnius["key"] = "basketball|vilnius|galatasaray|totals_140.5"
-                vilnius["event"]["home"] = "Vilnius Kibirkstis"
-                vilnius["event"]["away"] = "Galatasaray"
-                res_v = disp.process_batch([vilnius], now_ts=now)
+                # 1a. Diagnostic/provisional identity with allow_unverified_pilot=False -> BLOCKED as diagnostic_identity!
+                gks_diag = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
+                gks_diag["key"] = "prov:FortunaSK:ufo:mtch:1yo-0hr+NikeSK:1016985766|h2h|home@FortunaSK|away@NikeSK"
+                gks_diag["market"] = "h2h"
+                gks_diag["label"] = "GKS Katowice - Kedzierzyn Kozle"
+                gks_diag["event"].update({"sport": "volleyball", "home": "GKS Katowice", "away": "Kedzierzyn Kozle"})
+                # Test exact live ArbSearch leg["updated"] timestamp format (no confirmed_at on raw leg!)
+                gks_diag["legs"][0].pop("confirmed_at", None)
+                gks_diag["legs"][1].pop("confirmed_at", None)
+                gks_diag["legs"][0].update({"updated": now - 3.0, "event_name": "GKS Katowice - Kedzierzyn Kozle", "outcome": "home"})
+                gks_diag["legs"][1].update({"updated": now - 3.0, "event_name": "GKS Katowice – Kedzierzyn-Kozle", "outcome": "away"})
+                res_v = disp.process_batch([gks_diag], now_ts=now)
                 self.assertIsNone(res_v)
                 st_v = store.build_status(now_ts=now)
                 self.assertIsNotNone(st_v["last_skip"])
                 self.assertEqual(st_v["last_skip"]["reason_code"], "diagnostic_identity")
                 self.assertEqual(len(bm_mgr.adapters["FortunaSK"].submit_calls), 0)
+
+                # Now enable allow_unverified_pilot=True
+                store.update_config({"dry_run": True, "allow_unverified_pilot": True}, now_ts=now)
+
+                # 1b. Explicitly blocked / mismatched identity stays HARD-BLOCKED even when allow_unverified_pilot=True!
+                blocked_pair = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
+                blocked_pair["identity_blocked"] = True
+                res_b = disp.process_batch([blocked_pair], now_ts=now)
+                self.assertIsNone(res_b)
+                self.assertEqual(len(bm_mgr.adapters["FortunaSK"].submit_calls), 0)
+
+                # 1c. R21.4: diagnostic_identity IS accepted when allow_unverified_pilot=True -> DRY_RUN_COMPLETE!
+                res_diag = disp.process_batch([gks_diag], now_ts=now)
+                self.assertIsNotNone(res_diag)
+                assert res_diag is not None
+                self.assertTrue(res_diag.allowed)
+                self.assertTrue(res_diag.diagnostic_identity_override)
+                self.assertIn("diagnostic_identity", res_diag.unverified_override_reasons)
+                self.assertEqual(res_diag.status, PilotAttemptStatus.DRY_RUN_COMPLETE)
+                diag_sum = json.loads((audit_dir / res_diag.attempt_id / "attempt.json").read_text(encoding="utf-8"))
+                self.assertTrue(diag_sum["diagnostic_identity_override"])
+                self.assertFalse(diag_sum["raw_identity_verified"])
 
                 # 2. INCOMPATIBLE settlement -> HARD-BLOCKED & recorded as incompatible_settlement!
                 incompat = _make_skjern_opp(now, identity_verified=True, settlement="incompatible")
@@ -408,17 +436,18 @@ class TestPilotR213Integration(unittest.TestCase):
                 self.assertIsNotNone(res_ok)
                 assert res_ok is not None
                 self.assertTrue(res_ok.allowed)
+                self.assertFalse(res_ok.diagnostic_identity_override)
                 self.assertEqual(res_ok.mode, "DRY_RUN")
                 self.assertEqual(res_ok.status, PilotAttemptStatus.DRY_RUN_COMPLETE)
                 self.assertFalse(res_ok.halt_triggered)
                 # Zero real bets: both adapter submits had dry_run=True and no live guard
                 for bk in ("FortunaSK", "NikeSK"):
-                    self.assertEqual(len(bm_mgr.adapters[bk].submit_calls), 1)
-                    self.assertTrue(bm_mgr.adapters[bk].submit_calls[0]["dry_run"])
-                    self.assertFalse(bm_mgr.adapters[bk].submit_calls[0]["has_guard"])
+                    self.assertEqual(len(bm_mgr.adapters[bk].submit_calls), 2)
+                    self.assertTrue(all(c["dry_run"] for c in bm_mgr.adapters[bk].submit_calls))
+                    self.assertTrue(all(not c["has_guard"] for c in bm_mgr.adapters[bk].submit_calls))
                 # Native market names forwarded to adapters!
-                self.assertEqual(bm_mgr.adapters["FortunaSK"].prepare_calls[0]["market"], "Počet gólov v zápase")
-                self.assertEqual(bm_mgr.adapters["NikeSK"].prepare_calls[0]["market"], "Počet gólov")
+                self.assertEqual(bm_mgr.adapters["FortunaSK"].prepare_calls[-1]["market"], "Počet gólov v zápase")
+                self.assertEqual(bm_mgr.adapters["NikeSK"].prepare_calls[-1]["market"], "Počet gólov")
                 # Audit bundle written inside exec-broker audit_dir with attempt.json + timeline.jsonl
                 att_dir = audit_dir / res_ok.attempt_id
                 self.assertTrue((att_dir / "attempt.json").is_file())

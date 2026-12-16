@@ -260,6 +260,7 @@ class ExecutionPolicy:
     clock_ahead_sec: float = 5.0
     require_verified_completed_settlement: bool = True
     require_verified_postponement_settlement: bool = False
+    require_verified_identity: bool = True
     require_online_cancellable_leg1: bool = True
     block_jurisdiction_blocked: bool = True
     require_review_approval_for_incomparable: bool = True
@@ -291,6 +292,7 @@ class ExecutionPolicy:
             "two_leg_only",
             "require_verified_completed_settlement",
             "require_verified_postponement_settlement",
+            "require_verified_identity",
             "require_online_cancellable_leg1",
             "block_jurisdiction_blocked",
             "require_review_approval_for_incomparable",
@@ -768,7 +770,7 @@ def evaluate_policy(
     if is_live or any(leg.is_live for leg in legs):
         blocks.append(PolicyIssue("live_not_allowed", "PREMATCH execution policy rejects LIVE markets"))
 
-    if identity_verified is not True:
+    if policy.require_verified_identity and identity_verified is not True:
         blocks.append(
             PolicyIssue(
                 "identity_unverified",

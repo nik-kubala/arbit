@@ -1101,6 +1101,7 @@ class PilotGateDecision:
     warnings: tuple[str, ...]
     unverified_pilot_override: bool
     unverified_override_reasons: tuple[str, ...]
+    diagnostic_identity_override: bool = False
     leg1: PilotLegInput | None = None
     leg2: PilotLegInput | None = None
     leg1_stake_cents: int = 0
@@ -1122,6 +1123,7 @@ class PilotAttemptResult:
     blocks: tuple[str, ...] = ()
     unverified_pilot_override: bool = False
     unverified_override_reasons: tuple[str, ...] = ()
+    diagnostic_identity_override: bool = False
     leg1_ticket_id: str | None = None
     leg2_ticket_id: str | None = None
     leg1_accepted_cents: int | None = None

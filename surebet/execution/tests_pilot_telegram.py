@@ -506,6 +506,50 @@ class PilotTelegramNotifierTests(unittest.TestCase):
             self.assertNotIn(leaked, san, f"Leaked {leaked!r} in {san!r}")
         self.assertIn("[REDACTED]", san)
 
+    def test_r21_4_diagnostic_identity_warning_in_leg1_and_leg2_alerts(self) -> None:
+        from .pilot_telegram import DIAGNOSTIC_IDENTITY_WARNING_SK, UNVERIFIED_OVERRIDE_WARNING_SK
+
+        sent: list[str] = []
+        n = PilotTelegramNotifier(transport=lambda t: (sent.append(t) or True))
+
+        # 1. Diagnostic identity ONLY (settlement verified) -> diagnostic warning only
+        r1 = n.notify_leg1_placed(
+            "GKS Katowice - Kedzierzyn Kozle",
+            "h2h",
+            "1",
+            Decimal("2.40"),
+            stake_cents=600,
+            ticket_id="FT-DIAG-1",
+            unverified_pilot_override=True,
+            diagnostic_identity_override=True,
+            unverified_override_reasons=("diagnostic_identity",),
+            audit_attempt_id="att-diag-1",
+        )
+        self.assertTrue(r1.ok)
+        self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, r1.text)
+        self.assertNotIn(UNVERIFIED_OVERRIDE_WARNING_SK, r1.text)
+
+        # 2. Both diagnostic identity AND unverified settlement -> BOTH warnings on Leg 1 and Leg 2
+        r2 = n.notify_leg2_complete(
+            "GKS Katowice - Kedzierzyn Kozle",
+            "FT-DIAG-1",
+            "NK-DIAG-2",
+            26,
+            1,
+            3,
+            leg1_stake_cents=600,
+            leg2_stake_cents=800,
+            leg1_odds=Decimal("2.40"),
+            leg2_odds=Decimal("1.78"),
+            unverified_pilot_override=True,
+            diagnostic_identity_override=True,
+            unverified_override_reasons=("diagnostic_identity", "settlement_unverified"),
+            audit_attempt_id="att-diag-1",
+        )
+        self.assertTrue(r2.ok)
+        self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, r2.text)
+        self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, r2.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -885,14 +885,20 @@ def arb_opp_to_pilot_opportunity(
     opp_id = str(raw_opp.get("key") or raw_opp.get("opportunity_id") or f"arb:{ev.get('id') or 'x'}:{market}").strip()
     match_name = f"{home} - {away}" if (home and away) else str(raw_opp.get("label") or opp_id).strip()
 
-    # Preserve raw identity classification verbatim (NEVER weaken or upgrade diagnostic/provisional!)
+    # Preserve raw identity classification verbatim (NEVER weaken or upgrade diagnostic/provisional
+    # or downgrade explicit conflict/mismatch/operator-blocked states!)
     raw_id_verified = raw_opp.get("identity_verified") is True
     raw_id_provisional = raw_opp.get("identity_provisional") is True
-    raw_id_conflict = bool(raw_opp.get("identity_conflict")) or str(raw_opp.get("klass") or "").strip().lower() == "conflict"
+    raw_id_blocked = bool(raw_opp.get("identity_blocked") or raw_opp.get("operator_blocked"))
     raw_klass = str(raw_opp.get("klass") or "").strip().lower()
     raw_id_status = str(raw_opp.get("identity_status") or "").strip().lower()
+    raw_id_conflict = bool(raw_opp.get("identity_conflict")) or raw_klass == "conflict"
+    _HARD_BAD_ID = ("conflict", "mismatch", "revoked", "blocked", "rejected", "operator_blocked", "incompatible")
     if raw_id_conflict:
         id_status = "conflict"
+        id_verified = False
+    elif raw_id_blocked or raw_klass in _HARD_BAD_ID:
+        id_status = raw_klass if raw_klass in _HARD_BAD_ID else "blocked"
         id_verified = False
     elif raw_id_status:
         id_status = raw_id_status
@@ -900,12 +906,40 @@ def arb_opp_to_pilot_opportunity(
     elif raw_id_verified and not raw_id_provisional and raw_klass not in ("provisional", "diagnostic"):
         id_status = "verified"
         id_verified = True
-    elif raw_id_provisional or raw_klass in ("provisional", "diagnostic"):
+    elif raw_klass == "diagnostic" or raw_opp.get("diagnostic") is True:
+        id_status = "diagnostic"
+        id_verified = False
+    elif raw_id_provisional or raw_klass == "provisional":
         id_status = "provisional"
         id_verified = False
     else:
         id_status = "unverified"
         id_verified = False
+
+    # Index per-leg revalidation confirmed_at strictly by exact native leg tuple (never cross-leg!)
+    reval_leg_confirmed: dict[tuple[str, str, str, str], float] = {}
+    raw_reval = raw_opp.get("revalidation")
+    if isinstance(raw_reval, Mapping):
+        for rlg in raw_reval.get("legs") or ():
+            if not isinstance(rlg, Mapping):
+                continue
+            r_status = str(rlg.get("status") or "").strip().lower()
+            if r_status and r_status not in ("fresh_enough", "refreshed", "confirmed"):
+                continue
+            r_cat = _finite_float_or_none(rlg.get("confirmed_at"))
+            if r_cat is None or r_cat <= 0:
+                continue
+            try:
+                r_bm = canonical_bookmaker(str(rlg.get("bookmaker") or ""))
+            except Exception:
+                continue
+            r_key = (
+                r_bm,
+                str(rlg.get("fixture") or "").strip(),
+                str(rlg.get("market_id") or "").strip(),
+                str(rlg.get("selection_id") or "").strip(),
+            )
+            reval_leg_confirmed[r_key] = r_cat
 
     # Preserve raw settlement classification verbatim
     sett_tiers = raw_opp.get("settlement_tiers") if isinstance(raw_opp.get("settlement_tiers"), Mapping) else None
@@ -926,9 +960,19 @@ def arb_opp_to_pilot_opportunity(
             leg_start = _finite_float_or_none(lg.get("event_start_at"))
         if leg_start is None:
             leg_start = ev_start
+        leg_key = (
+            cbm,
+            str(lg.get("fixture") or "").strip(),
+            str(lg.get("market_id") or "").strip(),
+            str(lg.get("selection_id") or "").strip(),
+        )
         conf_at = _finite_float_or_none(lg.get("confirmed_at"))
         if conf_at is None:
+            conf_at = reval_leg_confirmed.get(leg_key)
+        if conf_at is None:
             conf_at = _finite_float_or_none(lg.get("observed_at"))
+        if conf_at is None:
+            conf_at = _finite_float_or_none(lg.get("updated"))
         match_url = (
             _safe_https_url(lg.get("hud_event_url"))
             or _safe_https_url(lg.get("match_url"))

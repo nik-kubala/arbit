@@ -159,8 +159,12 @@ _CLUB_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _EVENT_SPLIT_RE = re.compile(r"\s+(?:-|–|—|vs\.?|v\.)\s+", re.IGNORECASE)
-_INCOMPATIBLE_IDENTITY_STATUSES: frozenset[str] = frozenset({"conflict", "mismatch", "revoked"})
-_UNVERIFIED_IDENTITY_STATUSES: frozenset[str] = frozenset({"unverified", "provisional", "unknown", ""})
+_INCOMPATIBLE_IDENTITY_STATUSES: frozenset[str] = frozenset(
+    {"conflict", "mismatch", "revoked", "blocked", "rejected", "operator_blocked", "incompatible"}
+)
+_UNVERIFIED_IDENTITY_STATUSES: frozenset[str] = frozenset(
+    {"diagnostic", "unverified", "provisional", "unknown", ""}
+)
 _START_TIME_TOLERANCE_SEC: float = 900.0  # 15 minutes
 
 # P0-1 / P0-3: Canonical outcome synonyms, swapped home/away orientation, and 2-way partition specs
@@ -1167,12 +1171,17 @@ class PilotGate:
             blocks.append("leg1_storno_unavailable")
 
         # ------------------------------------------------------------------
-        # HARD-BLOCK #1: Identity conflict / mismatch / expiry / missing teams (NEVER overridable!)
+        # HARD-BLOCK #1: Identity conflict / mismatch / blocked / expiry / missing teams (NEVER overridable!)
         # ------------------------------------------------------------------
         id_status = (opportunity.identity_status or "").strip().lower()
         if opportunity.identity_conflict:
             blocks.append("identity_conflict")
-        if id_status in _INCOMPATIBLE_IDENTITY_STATUSES:
+        if (
+            id_status in _INCOMPATIBLE_IDENTITY_STATUSES
+            or opportunity.extra.get("identity_blocked") is True
+            or opportunity.extra.get("operator_blocked") is True
+            or opportunity.extra.get("identity_mismatch") is True
+        ):
             blocks.append("identity_mismatch")
         if id_status == "expired":
             blocks.append("identity_expired")
@@ -1257,7 +1266,10 @@ class PilotGate:
             blocks.append("settlement_incompatible")
 
         # ------------------------------------------------------------------
-        # Identity verification MUST ALWAYS remain verified (P0-4: NEVER overridden by allow_unverified_pilot!)
+        # R21.4 Diagnostic / provisional identity override under allow_unverified_pilot=True
+        # (ONLY when ZERO hard identity blocks triggered: no conflict, mismatch, blocked/rejected,
+        # expiry, sport/start/esport mismatch, blank teams, or team/squad/suffix collision!)
+        # Upstream Scanner/Inspector identity classification is NEVER mutated or falsified.
         # ------------------------------------------------------------------
         identity_valid_until_ok = (
             opportunity.identity_valid_until is None
@@ -1268,16 +1280,40 @@ class PilotGate:
                 and float(opportunity.identity_valid_until) > now
             )
         )
+        identity_hard_blocked = any(
+            b in blocks
+            for b in (
+                "identity_conflict",
+                "identity_mismatch",
+                "identity_expired",
+                "identity_missing_leg_teams",
+                "identity_team_mismatch",
+                "identity_squad_class_mismatch",
+                "identity_team_suffix_mismatch",
+                "identity_participant_kind_mismatch",
+                "identity_ambiguous_orientation",
+                "identity_esport_game_mismatch",
+                "event_sport_mismatch",
+                "event_start_mismatch",
+            )
+        )
         identity_verified_clean = (
             opportunity.identity_verified is True
             and not opportunity.identity_conflict
             and id_status in ("verified", "")
             and identity_valid_until_ok
         )
-        if not identity_verified_clean and not any(
-            b in blocks for b in ("identity_conflict", "identity_mismatch", "identity_expired")
-        ):
-            blocks.append("identity_unverified")
+        diagnostic_identity_override = False
+        if not identity_verified_clean and not identity_hard_blocked:
+            if id_status in _UNVERIFIED_IDENTITY_STATUSES:
+                if allow_unverified_pilot:
+                    diagnostic_identity_override = True
+                    override_reasons.append("diagnostic_identity")
+                    warnings.append("diagnostic_identity_override_active")
+                else:
+                    blocks.append("identity_unverified")
+            else:
+                blocks.append("identity_mismatch")
 
         # ------------------------------------------------------------------
         # Unverified settlement pilot override evaluation
@@ -1309,15 +1345,14 @@ class PilotGate:
         )
 
         if not settlement_verified and "settlement_incompatible" not in blocks:
-            override_reasons.append("settlement_unverified")
-
-        unverified_override = False
-        if override_reasons:
             if allow_unverified_pilot:
-                unverified_override = True
-                warnings.append("unverified_pilot_override_active")
+                override_reasons.append("settlement_unverified")
             else:
-                blocks.extend(override_reasons)
+                blocks.append("settlement_unverified")
+
+        unverified_override = bool(override_reasons) and allow_unverified_pilot
+        if unverified_override:
+            warnings.append("unverified_pilot_override_active")
 
         # ------------------------------------------------------------------
         # WholeEuroAlloc optimal sizing within <= max_stake_eur (hard <= 15 EUR)
@@ -1399,6 +1434,7 @@ class PilotGate:
             warnings=tuple(dict.fromkeys(warnings)),
             unverified_pilot_override=unverified_override,
             unverified_override_reasons=tuple(dict.fromkeys(override_reasons)),
+            diagnostic_identity_override=diagnostic_identity_override,
             leg1=leg1,
             leg2=leg2,
             leg1_stake_cents=s1_c,
@@ -2047,6 +2083,7 @@ class PilotEngine:
                 blocks=gate.blocks,
                 unverified_pilot_override=gate.unverified_pilot_override,
                 unverified_override_reasons=gate.unverified_override_reasons,
+                diagnostic_identity_override=gate.diagnostic_identity_override,
                 reason=",".join(gate.blocks),
             )
 
@@ -2112,6 +2149,7 @@ class PilotEngine:
                     blocks=tuple(bal_blocks),
                     unverified_pilot_override=gate.unverified_pilot_override,
                     unverified_override_reasons=gate.unverified_override_reasons,
+                    diagnostic_identity_override=gate.diagnostic_identity_override,
                     reason="; ".join(bal_msgs),
                 )
 
@@ -2277,6 +2315,9 @@ class PilotEngine:
                 "roi_pct": roi_val,
                 "unverified_pilot_override": gate.unverified_pilot_override,
                 "unverified_override_reasons": list(gate.unverified_override_reasons),
+                "diagnostic_identity_override": gate.diagnostic_identity_override,
+                "raw_identity_verified": opportunity.identity_verified,
+                "raw_identity_status": opportunity.identity_status,
                 "total_stake_eur": tot_c // 100 if tot_c % 100 == 0 else format_eur_exact(tot_c)[0],
                 "total_stake_cents": tot_c,
                 "guaranteed_net_profit_eur": net_eur_str,
@@ -2328,8 +2369,9 @@ class PilotEngine:
                 active_hours_end=None,
                 spacing_sec=0,
                 two_leg_only=True,
-                require_verified_completed_settlement=not gate.unverified_pilot_override,
+                require_verified_completed_settlement="settlement_unverified" not in gate.unverified_override_reasons,
                 require_verified_postponement_settlement=False,
+                require_verified_identity=not gate.diagnostic_identity_override,
                 require_online_cancellable_leg1=True,
                 block_jurisdiction_blocked=True,
                 enforce_storno_window_before_leg2=True,
@@ -2397,7 +2439,8 @@ class PilotEngine:
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
                 settlement_status=opportunity.settlement_status,
-                # P0-4: NEVER falsify identity_verified=False even when allow_unverified_pilot=True
+                # Never falsify upstream identity_verified in the journal snapshot;
+                # diagnostic_identity_override is enforced explicitly via exec_policy.require_verified_identity.
                 identity_verified=bool(opportunity.identity_verified),
                 is_live=False,
             )
@@ -2416,6 +2459,7 @@ class PilotEngine:
                     "worst_net_cents": gate.worst_net_cents,
                     "unverified_pilot_override": gate.unverified_pilot_override,
                     "unverified_override_reasons": list(gate.unverified_override_reasons),
+                    "diagnostic_identity_override": gate.diagnostic_identity_override,
                     "raw_identity_verified": opportunity.identity_verified,
                     "raw_identity_status": opportunity.identity_status,
                     "raw_settlement": raw_sett_completed,
@@ -3217,6 +3261,8 @@ class PilotEngine:
                 stake_cents=leg1_acc_cents,
                 bookmaker=PILOT_LEG1_BOOKMAKER,
                 unverified_pilot_override=gate.unverified_pilot_override,
+                diagnostic_identity_override=gate.diagnostic_identity_override,
+                unverified_override_reasons=gate.unverified_override_reasons,
                 audit_attempt_id=attempt_id,
                 capped=is_leg1_capped,
             )
@@ -3678,6 +3724,8 @@ class PilotEngine:
                                             market=opportunity.market,
                                             roi_pct_str=roi2_str,
                                             unverified_pilot_override=gate.unverified_pilot_override,
+                                            diagnostic_identity_override=gate.diagnostic_identity_override,
+                                            unverified_override_reasons=gate.unverified_override_reasons,
                                             audit_attempt_id=attempt_id,
                                         )
                                         return self._finish(
@@ -4591,6 +4639,7 @@ class PilotEngine:
             meta={
                 "unverified_pilot_override": gate.unverified_pilot_override,
                 "unverified_override_reasons": list(gate.unverified_override_reasons),
+                "diagnostic_identity_override": gate.diagnostic_identity_override,
                 "storno_triggered": storno_triggered,
                 "storno_confirmed": storno_confirmed,
             },
@@ -4623,6 +4672,7 @@ class PilotEngine:
             blocks=tuple(dict.fromkeys((*gate.blocks, *extra_blocks))),
             unverified_pilot_override=gate.unverified_pilot_override,
             unverified_override_reasons=gate.unverified_override_reasons,
+            diagnostic_identity_override=gate.diagnostic_identity_override,
             leg1_ticket_id=leg1_ticket_id,
             leg2_ticket_id=leg2_ticket_id,
             leg1_accepted_cents=leg1_acc_cents,

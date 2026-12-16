@@ -773,7 +773,9 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
     unvCheck.dispatch("change");
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(calls.some((c) => c.url === "/api/pilot/config" && c.body?.allow_unverified_pilot === true));
-    assert.match(root.find((e) => e.attrs.id === "p-pl-unverified-tip").textContent, /INCOMPATIBLE/);
+    const tipText = root.find((e) => e.attrs.id === "p-pl-unverified-tip").textContent;
+    assert.match(tipText, /INCOMPATIBLE/);
+    assert.match(tipText, /diagnostickú identitu/i);
 
     // 7. Odhlásiť confirmation modal -> POST /api/pilot/session/FortunaSK/logout
     const fortunaCard = root.find((e) => e.attrs["data-pilot-session"] === "FortunaSK");

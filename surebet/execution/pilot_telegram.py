@@ -27,6 +27,7 @@ from typing import Any, Protocol, runtime_checkable
 from ..inspector.telegram_alerts import BETTRACKER_URL, TelegramAlerter
 
 __all__ = [
+    "DIAGNOSTIC_IDENTITY_WARNING_SK",
     "NotificationResult",
     "PilotTelegramNotifier",
     "TelegramSenderProtocol",
@@ -40,6 +41,7 @@ log = logging.getLogger("surebet.execution.pilot_telegram")
 
 MAX_TELEGRAM_CHARS = 4000
 UNVERIFIED_OVERRIDE_WARNING_SK = "⚠️ Neoverený settlement — skontroluj v okne storna (5–10 min)"
+DIAGNOSTIC_IDENTITY_WARNING_SK = "⚠️ Diagnostická identita — skontroluj tímy v okne storna (5–10 min)"
 
 _HTML_INPUT_TAG_RE = re.compile(r"(?i)<input\b[^>]*>")
 _HTML_INPUT_SECRET_ATTR_RE = re.compile(
@@ -457,6 +459,29 @@ class PilotTelegramNotifier:
             out.append(f'<a href="{BETTRACKER_URL}">Otvoriť BetTracker</a>')
         return out
 
+    def _override_warning_lines(
+        self,
+        *,
+        unverified_pilot_override: bool = False,
+        diagnostic_identity_override: bool = False,
+        unverified_override_reasons: Any = None,
+    ) -> list[str]:
+        reasons = {
+            str(r).strip().lower()
+            for r in (unverified_override_reasons or ())
+            if str(r).strip()
+        }
+        has_diag = bool(diagnostic_identity_override) or ("diagnostic_identity" in reasons)
+        has_unver_sett = ("settlement_unverified" in reasons) or (
+            bool(unverified_pilot_override) and not has_diag and not reasons
+        )
+        out: list[str] = []
+        if has_diag:
+            out.append(DIAGNOSTIC_IDENTITY_WARNING_SK)
+        if has_unver_sett:
+            out.append(UNVERIFIED_OVERRIDE_WARNING_SK)
+        return out
+
     # -- Alert #1: Leg 1 placed ----------------------------------------------
 
     def notify_leg1_placed(
@@ -471,6 +496,8 @@ class PilotTelegramNotifier:
         stake_cents: int | None = None,
         bookmaker: str = "FortunaSK",
         unverified_pilot_override: bool = False,
+        diagnostic_identity_override: bool = False,
+        unverified_override_reasons: Any = None,
         audit_attempt_id: str | None = None,
         capped: bool = False,
     ) -> NotificationResult:
@@ -486,8 +513,13 @@ class PilotTelegramNotifier:
             f"<b>Kurz:</b> <b>{format_odds_display(odds)}</b> · <b>Vklad:</b> <code>{stake_txt}</code>{cap_note}",
             f"<b>Tiket ID ({_book_display(bookmaker)}):</b> <code>{sanitize_telegram_text(ticket_id, max_len=128)}</code>",
         ]
-        if unverified_pilot_override:
-            lines.append(UNVERIFIED_OVERRIDE_WARNING_SK)
+        lines.extend(
+            self._override_warning_lines(
+                unverified_pilot_override=unverified_pilot_override,
+                diagnostic_identity_override=diagnostic_identity_override,
+                unverified_override_reasons=unverified_override_reasons,
+            )
+        )
         lines.extend(self._footer(audit_attempt_id))
         return self._send("leg1_placed", _clip_message(lines))
 
@@ -511,6 +543,8 @@ class PilotTelegramNotifier:
         market: str | None = None,
         roi_pct_str: str | None = None,
         unverified_pilot_override: bool = False,
+        diagnostic_identity_override: bool = False,
+        unverified_override_reasons: Any = None,
         audit_attempt_id: str | None = None,
     ) -> NotificationResult:
         """Alert #2 immediately after Leg 2 (NikeSK) placement completing the 2-leg arb."""
@@ -549,8 +583,13 @@ class PilotTelegramNotifier:
             f"<b>Garantovaný čistý zisk:</b> <b>{profit_txt}</b>{roi_suffix}",
             f"<b>Denný limit pilota:</b> <b>{daily_count} / {daily_limit}</b>",
         ])
-        if unverified_pilot_override:
-            lines.append(UNVERIFIED_OVERRIDE_WARNING_SK)
+        lines.extend(
+            self._override_warning_lines(
+                unverified_pilot_override=unverified_pilot_override,
+                diagnostic_identity_override=diagnostic_identity_override,
+                unverified_override_reasons=unverified_override_reasons,
+            )
+        )
         lines.extend(self._footer(audit_attempt_id))
         return self._send("leg2_complete", _clip_message(lines))
 

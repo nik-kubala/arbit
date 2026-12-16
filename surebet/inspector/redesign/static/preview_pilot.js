@@ -1959,7 +1959,7 @@ export function createPilotController({
       : null;
 
     const unverifiedTipId = "p-pl-unverified-tip";
-    const unverifiedTooltipText = "Povolí mikro-pilot aj pre zatiaľ neoverené páry (FortunaSK × NikeSK). Páry označené ako INCOMPATIBLE zostávajú natrvalo zablokované.";
+    const unverifiedTooltipText = "Povolí mikro-pilot (FortunaSK × NikeSK) aj pre neoverené pravidlá vyhodnotenia a diagnostickú identitu zápasu (s upozornením v Telegrame). Páry označené ako INCOMPATIBLE a zablokované nezhody zápasov zostávajú natrvalo zablokované.";
     const unverifiedCheckbox = h("input", {
       type: "checkbox",
       id: "p-pl-allow-unverified",
