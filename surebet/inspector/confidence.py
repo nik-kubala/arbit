@@ -679,9 +679,14 @@ def _witness_key(book: str, fx) -> tuple:
             fx.identity_extra_refs, fx.identity_extra_headers, fx.identity_conflict, sr_t, ex_esport)
 
 
-def stamp(rows):
+def stamp(rows, *, prune_live: bool | None = None):
     """Zápas/identita, nie revízia ceny. Zahŕňa aj dôkazy z vyradených hlavičiek."""
     if not rows:
+        if prune_live is not None:
+            pl = bool(prune_live)
+            with _ROW_MEMO_LOCK:
+                for scope in [s for s in _STAMP_CUR if s[2] == pl]:
+                    del _STAMP_CUR[scope]
         return frozenset()
     with _ROW_MEMO_LOCK:
         cur_snap = dict(_STAMP_CUR)
@@ -709,6 +714,10 @@ def stamp(rows):
     with _ROW_MEMO_LOCK:
         for scope, nxt in next_by_scope.items():
             _STAMP_CUR[scope] = nxt
+        if prune_live is not None:
+            pl = bool(prune_live)
+            for scope in [s for s in _STAMP_CUR if s[2] == pl and s not in next_by_scope]:
+                del _STAMP_CUR[scope]
     return frozenset(out)
 
 
@@ -732,9 +741,14 @@ def same_members(old: dict, new: dict, members) -> bool:
     return all(m in old and old[m] == new.get(m) for m in members)
 
 
-def witness_events(rows) -> tuple[list, list]:
+def witness_events(rows, *, prune_live: bool | None = None) -> tuple[list, list]:
     """(natívne udalosti svedkov, neúplné hlavičky) – nezávislé od profilu, porovnanie A/B ich zdieľa."""
     if not rows:
+        if prune_live is not None:
+            pl = bool(prune_live)
+            with _ROW_MEMO_LOCK:
+                for scope in [s for s in _WITNESS_CUR if s[2] == pl]:
+                    del _WITNESS_CUR[scope]
         return [], []
     with _ROW_MEMO_LOCK:
         cur_snap = dict(_WITNESS_CUR)
@@ -766,7 +780,21 @@ def witness_events(rows) -> tuple[list, list]:
     with _ROW_MEMO_LOCK:
         for scope, nxt in next_by_scope.items():
             _WITNESS_CUR[scope] = nxt
+        if prune_live is not None:
+            pl = bool(prune_live)
+            for scope in [s for s in _WITNESS_CUR if s[2] == pl and s not in next_by_scope]:
+                del _WITNESS_CUR[scope]
     return witnesses, incomplete
+
+
+def prune_row_caches(live: bool) -> None:
+    """Uvoľní zachytené snímky pre fázu `live`, keď v cykle už neexistujú žiadne prúdy tejto fázy."""
+    pl = bool(live)
+    with _ROW_MEMO_LOCK:
+        for scope in [s for s in _STAMP_CUR if s[2] == pl]:
+            del _STAMP_CUR[scope]
+        for scope in [s for s in _WITNESS_CUR if s[2] == pl]:
+            del _WITNESS_CUR[scope]
 
 
 def _event_fp(ev: Event) -> tuple:
@@ -1634,7 +1662,7 @@ class CandidateMemo:
             self._inc.pop(live, None)
             out = candidates(sources, evidence, resolved, family, now, rules=rules)
         else:
-            witnesses, incomplete = natives() if natives is not None else witness_events(rows)
+            witnesses, incomplete = natives() if natives is not None else witness_events(rows, prune_live=bool(live))
             inc = self._inc.get(live)
             if inc is None or inc.ev_rev != ev_rev or inc.fam_t != fam_t or inc.rules != rules:
                 inc = _IncCandidateGraph(bool(live), ev_rev, fam_t, rules)

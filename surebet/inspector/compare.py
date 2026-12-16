@@ -134,15 +134,28 @@ class Summary:
 def summarize(lane: str, seq: int, params: dict, comp, *, lightweight: bool = False) -> Summary:
     if lightweight:
         # Tieňová dráha B je vypnutá: vynechaj stavbu 10k+ slovníkov `pairs`/`decisions` aj retenciu `plans`,
-        # ale zachovaj presné počty pre `LaneStats.last` a `LaneStats.decisions`.
+        # ale zachovaj presné počty pre `LaneStats.last` a `LaneStats.decisions` vrátane vylúčenia už
+        # overených párov pri 3-knihových diagnostických klikách obsahujúcich overenú 2-knihovú podmnožinu.
         verified_groups = verified_pairs = candidates = groups = unverified_pairs = 0
         dec_counts: Counter = Counter()
+        verified_gid: dict[str, int | set[int]] = {}
+        gid = 0
         for resolved in comp.resolved.values():
             for ev in resolved.confirmed:
                 n = len(ev.members)
                 if ev.identity_proof and n > 1:
                     verified_groups += 1
                     verified_pairs += n * (n - 1) // 2
+                    gid += 1
+                    for mid in ev.members:
+                        prev = verified_gid.get(mid)
+                        if prev is None:
+                            verified_gid[mid] = gid
+                        elif type(prev) is int:
+                            if prev != gid:
+                                verified_gid[mid] = {prev, gid}
+                        else:
+                            prev.add(gid)
             for dec in resolved.decisions:
                 n_mem = len(dec["members"])
                 if n_mem:
@@ -154,8 +167,22 @@ def summarize(lane: str, seq: int, params: dict, comp, *, lightweight: bool = Fa
                 min_conf = params["min_confidence"]
                 for _ids, gpairs in plan.groups:
                     for p in gpairs:
-                        if p.score >= min_conf:
-                            unverified_pairs += 1
+                        if p.score < min_conf:
+                            continue
+                        if verified_gid:
+                            ga = verified_gid.get(p.a)
+                            if ga is not None:
+                                gb = verified_gid.get(p.b)
+                                if gb is not None:
+                                    if type(ga) is int and type(gb) is int:
+                                        if ga == gb:
+                                            continue
+                                    else:
+                                        sa = {ga} if type(ga) is int else ga
+                                        sb = {gb} if type(gb) is int else gb
+                                        if not sa.isdisjoint(sb):
+                                            continue
+                        unverified_pairs += 1
         return Summary(
             lane, seq, params, {}, dict(comp.sigs), {}, {},
             candidates, groups, verified_groups,

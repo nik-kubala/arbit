@@ -567,6 +567,76 @@ def test_lightweight_compare_summarize_parity() -> None:
     assert set(v_lite["pairs"].keys()) == {"verified", "diagnostic"}
 
 
+def test_lightweight_compare_summarize_excludes_verified_subset_in_3book_clique() -> None:
+    """When verified 2-book group {A, B} is a subset of a 3-book diagnostic clique {A, B, C},
+    lightweight summarize MUST exclude (A, B) from unverified_pairs identically to full summarize."""
+    ev_v = _ev_from_fx("FortunaSK", "prematch", _mk_fx("a1", "Team A", "Team B"))
+    ev_v.members = ["FortunaSK:a1", "NikeSK:b1"]
+    ev_v.identity_proof = SimpleNamespace(contexts=(("competition", "c1"),))
+    resolved = Resolution(confirmed=[ev_v], provisional=[], decisions=[])
+
+    p_ab = confidence.Pair("FortunaSK:a1", "NikeSK:b1", 95, "same", 98, 98, 0.0, (), ())
+    p_ac = confidence.Pair("FortunaSK:a1", "Tipos:c1", 88, "same", 90, 90, 0.0, (), ())
+    p_bc = confidence.Pair("NikeSK:b1", "Tipos:c1", 86, "same", 88, 88, 0.0, (), ())
+    plan = confidence.Candidates(
+        groups=[(("FortunaSK:a1", "NikeSK:b1", "Tipos:c1"), (p_ab, p_ac, p_bc))],
+        counts={"pairs": 3},
+    )
+    comp = SimpleNamespace(resolved={False: resolved}, plans={False: plan}, sigs={}, counts={})
+    params = {"min_confidence": 75}
+
+    s_full = compare.summarize("A", 1, params, comp, lightweight=False)
+    s_lite = compare.summarize("A", 1, params, comp, lightweight=True)
+    full_ver = sum(1 for c, _ in s_full.pairs.values() if c == "verified")
+    full_unver = sum(1 for c, _ in s_full.pairs.values() if c == "diagnostic")
+    assert full_ver == 1 and full_unver == 2, (full_ver, full_unver)
+    assert s_lite.verified_pairs_count == full_ver == 1
+    assert s_lite.unverified_pairs_count == full_unver == 2
+
+
+def test_row_memo_prunes_disconnected_scopes_and_empty_live_phase() -> None:
+    """`stamp(..., prune_live=...)`, `witness_events(..., prune_live=...)`, and `prune_row_caches`
+    immediately release pinned `Fixture`/`Event` caches when a bookmaker disconnects or LIVE drops to 0."""
+    f_pre_a = _mk_fx("pa1", "Alpha", "Beta", live=False)
+    f_pre_b = _mk_fx("pb1", "Alpha", "Beta", live=False)
+    f_live_a = _mk_fx("la1", "Gamma", "Delta", live=True, score="1:0")
+
+    pre_both = [("FortunaSK", "prematch", f_pre_a), ("NikeSK", "prematch", f_pre_b)]
+    live_one = [("FortunaSK", "live", f_live_a)]
+
+    confidence.stamp(pre_both, prune_live=False)
+    confidence.witness_events(pre_both, prune_live=False)
+    confidence.stamp(live_one, prune_live=True)
+    confidence.witness_events(live_one, prune_live=True)
+
+    assert ("FortunaSK", "prematch", False) in confidence._STAMP_CUR
+    assert ("NikeSK", "prematch", False) in confidence._STAMP_CUR
+    assert ("FortunaSK", "live", True) in confidence._STAMP_CUR
+    assert ("NikeSK", "prematch", False) in confidence._WITNESS_CUR
+    assert ("FortunaSK", "live", True) in confidence._WITNESS_CUR
+
+    # NikeSK disconnects from prematch -> must be pruned from both caches; live untouched!
+    pre_only_a = [("FortunaSK", "prematch", f_pre_a)]
+    confidence.stamp(pre_only_a, prune_live=False)
+    confidence.witness_events(pre_only_a, prune_live=False)
+    assert ("NikeSK", "prematch", False) not in confidence._STAMP_CUR
+    assert ("NikeSK", "prematch", False) not in confidence._WITNESS_CUR
+    assert ("FortunaSK", "prematch", False) in confidence._STAMP_CUR
+    assert ("FortunaSK", "live", True) in confidence._STAMP_CUR
+
+    # LIVE drops to 0 fixtures overnight -> empty rows with prune_live=True must clear all LIVE scopes!
+    assert confidence.stamp((), prune_live=True) == frozenset()
+    assert confidence.witness_events((), prune_live=True) == ([], [])
+    assert not any(scope[2] is True for scope in confidence._STAMP_CUR)
+    assert not any(scope[2] is True for scope in confidence._WITNESS_CUR)
+    assert ("FortunaSK", "prematch", False) in confidence._STAMP_CUR
+
+    # prune_row_caches(False) clears prematch scopes cleanly
+    confidence.prune_row_caches(False)
+    assert not any(scope[2] is False for scope in confidence._STAMP_CUR)
+    assert not any(scope[2] is False for scope in confidence._WITNESS_CUR)
+
+
 def test_versioned_snapshot_candidates_index() -> None:
     """`Snapshot.candidates` caches incremental inverted index on `Lane`, returns identical hits
     across adds/price updates/header renames/drops, and skips `identity_index_keys` on price-only updates."""
@@ -886,12 +956,14 @@ def run() -> None:
     test_review_queue_submit_many_equivalence_c10_and_atomicity()
     test_background_ops_review_sync_nonblocking_and_single_flight()
     test_lightweight_compare_summarize_parity()
+    test_lightweight_compare_summarize_excludes_verified_subset_in_3book_clique()
+    test_row_memo_prunes_disconnected_scopes_and_empty_live_phase()
     test_versioned_snapshot_candidates_index()
     test_parallel_revalidation_distinct_books_speedup_and_snapshot_reuse()
     test_parallel_revalidation_serializes_same_bookmaker()
     test_parallel_revalidation_preserves_high_roi_post_detection_cutoff()
     test_hub_maybe_full_gc_guard()
-    print("tests_loop_perf: ALL OK (11 scenarios)")
+    print("tests_loop_perf: ALL OK (13 scenarios)")
 
 
 if __name__ == "__main__":

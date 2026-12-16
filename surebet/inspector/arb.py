@@ -939,7 +939,7 @@ class Input:
     def natives(self, live: bool):
         key = ("natives", live)
         if key not in self._cache:
-            self._cache[key] = confidence.witness_events(self.witnesses.get(live, ()))
+            self._cache[key] = confidence.witness_events(self.witnesses.get(live, ()), prune_live=bool(live))
         return self._cache[key]
 
     def observed_index(self, live: bool) -> dict:
@@ -979,7 +979,8 @@ class Check:
                     return self._stamps[live]
             if self._witness_rows is None:
                 self._witness_rows = confidence.witness_snapshot(self.snapshot, self.family)
-            self._stamps[live] = confidence.stamp_index(confidence.stamp(self._witness_rows[live]))
+            self._stamps[live] = confidence.stamp_index(
+                confidence.stamp(self._witness_rows[live], prune_live=bool(live)))
         return self._stamps[live]
 
 
@@ -2863,7 +2864,10 @@ class ArbSearch:
                                    now=now)
                     phases[live] = Phase(live, exports, options, max_age)
             versions = {bk: self.hub.version(bk) for bk in sorted(family)}
-        observed = {live: confidence.stamp(witnesses.get(live, ())) for live in phases}
+        observed = {live: confidence.stamp(witnesses.get(live, ()), prune_live=bool(live)) for live in phases}
+        for live in (False, True):
+            if live not in phases and not witnesses.get(live):
+                confidence.prune_row_caches(live)
         revision = {"seq": self._seq, "at": now, "registry": evidence.revision, "books": versions}
         revision["digest"] = hashlib.sha256(json.dumps(revision, sort_keys=True, default=str).encode()).hexdigest()[:12]
         return Input(self._seq, now, evidence, el, family, phases, events, witnesses, observed, revision,
