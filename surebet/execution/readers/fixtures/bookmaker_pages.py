@@ -230,6 +230,79 @@ def fortuna_dynamic_js_stake_page() -> str:
     return render_document("FortunaSK · Dynamic Stake Input", body)
 
 
+def fortuna_multi_ticket_storno_page() -> str:
+    """FortunaSK multi-ticket page with ``T-OTHER`` (585s storno) and ``T-SECOND`` (no storno).
+
+    Regression fixture for P1-1: querying ``ticket_id="T-MISSING-999"`` or
+    ``ticket_id="T-SECOND"`` MUST NEVER fall back to page scope and leak
+    ``T-OTHER``'s accepted receipt or visible ``585s`` storno button.
+    """
+    body = (
+        '<header class="site-hdr">'
+        "<span>FortunaSK · Viac tiketov</span>"
+        '<span data-test="user-balance">Účet · 250,00 €</span>'
+        "</header>"
+        '<div class="layout-grid">'
+        "<main>"
+        '<section class="panel" data-test="open-tickets-panel">'
+        "<h2>Otvorené tikety</h2>"
+        '<div class="ticket-row open-ticket-row" data-test="open-ticket-row" '
+        'data-ticket-id="T-OTHER" data-status="accepted" data-odds="2.35" '
+        'data-stake-cents="1500" data-payout-cents="3525">'
+        '<div class="ticket-id" data-field="ticket-id">T-OTHER</div>'
+        '<span class="badge ticket-status" data-field="status">Prijatý</span>'
+        '<div class="event-name" data-field="match">Slovan Bratislava - DAC Dunajská Streda</div>'
+        '<div class="selection-name" data-field="selection">Zápas: Výhra 1</div>'
+        '<div class="ticket-odds" data-field="odds">2.35</div>'
+        '<div class="ticket-stake" data-field="stake">15,00 €</div>'
+        '<div class="ticket-payout" data-field="payout">35,25 €</div>'
+        "</div>"
+        '<div class="ticket-row open-ticket-row" data-test="open-ticket-row" '
+        'data-ticket-id="T-SECOND" data-status="open" data-odds="1.80" '
+        'data-stake-cents="500" data-payout-cents="900">'
+        '<div class="ticket-id" data-field="ticket-id">T-SECOND</div>'
+        '<span class="badge ticket-status" data-field="status">Nevyhodnotený</span>'
+        '<div class="event-name" data-field="match">Žilina - Trenčín</div>'
+        '<div class="selection-name" data-field="selection">Zápas: Výhra 1</div>'
+        '<div class="ticket-odds" data-field="odds">1.80</div>'
+        '<div class="ticket-stake" data-field="stake">5,00 €</div>'
+        "</div>"
+        "</section>"
+        '<section class="panel receipt-card ticket-receipt" data-ticket-receipt="true" '
+        'data-test="ticket-receipt" data-ticket-id="T-OTHER" data-status="accepted" '
+        'data-odds="2.35" data-stake-cents="1500" data-payout-cents="3525">'
+        "<h2>Potvrdenie tiketu T-OTHER</h2>"
+        '<div class="ticket-id" data-field="ticket-id">T-OTHER</div>'
+        '<div class="ticket-status" data-field="status">Prijatý</div>'
+        '<div class="event-name" data-field="match">Slovan Bratislava - DAC Dunajská Streda</div>'
+        '<div class="selection-name" data-field="selection">Zápas: Výhra 1</div>'
+        '<div class="ticket-odds" data-field="odds">2.35</div>'
+        '<div class="ticket-stake" data-field="stake">15,00 €</div>'
+        '<div class="stake-cap-banner" data-test="stake-cap-banner">Maximálny vklad: 15 € -> 10 €</div>'
+        '<div data-test="storno-section">'
+        '<button type="button" class="btn-storno storno-button" data-storno-button="true" '
+        'data-test="storno-button" data-unsafe-action="fortuna-storno">Stornovať tiket</button>'
+        '<span class="storno-countdown" data-storno-countdown="true" '
+        'data-test="storno-countdown">09:45</span>'
+        "</div>"
+        "</section>"
+        '<section class="panel receipt-card ticket-receipt" data-ticket-receipt="true" '
+        'data-test="ticket-receipt" data-ticket-id="T-SECOND" data-status="open" '
+        'data-odds="1.80" data-stake-cents="500">'
+        "<h2>Potvrdenie tiketu T-SECOND</h2>"
+        '<div class="ticket-id" data-field="ticket-id">T-SECOND</div>'
+        '<div class="ticket-status" data-field="status">Nevyhodnotený</div>'
+        '<div class="event-name" data-field="match">Žilina - Trenčín</div>'
+        '<div class="selection-name" data-field="selection">Zápas: Výhra 1</div>'
+        '<div class="ticket-odds" data-field="odds">1.80</div>'
+        '<div class="ticket-stake" data-field="stake">5,00 €</div>'
+        "</section>"
+        "</main>"
+        "</div>"
+    )
+    return render_document("FortunaSK · Multi-Ticket Storno Isolation", body)
+
+
 def nike_active_page() -> str:
     """NikeSK active betslip + open receipt + online storno (04:30 / 270s)."""
     body = (

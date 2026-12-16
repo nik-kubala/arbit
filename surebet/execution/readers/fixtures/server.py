@@ -246,6 +246,8 @@ class LocalFixtureServer:
             return self._ok(bookmaker_pages.fortuna_substring_collision_page())
         if path == "/fortuna/dynamic-stake":
             return self._ok(bookmaker_pages.fortuna_dynamic_js_stake_page())
+        if path == "/fortuna/multi-ticket-storno":
+            return self._ok(bookmaker_pages.fortuna_multi_ticket_storno_page())
 
         if path == "/nike/active":
             return self._ok(bookmaker_pages.nike_active_page())

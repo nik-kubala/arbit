@@ -590,8 +590,27 @@ class BaseReadOnlyReader:
                 selector_status=self._spec.provisional_selector_status,
             )
 
-        container = self._find_ticket_container(scope, ticket_id) if ticket_id else None
-        target = container if container is not None else scope
+        if ticket_id is not None:
+            clean_tid = ticket_id.strip()
+            container = self._find_ticket_container(scope, clean_tid) if clean_tid else None
+            if container is None:
+                return StornoButtonState(
+                    bookmaker=self._bookmaker,
+                    ticket_id=ticket_id,
+                    observed_at=now,
+                    visible=False,
+                    enabled=False,
+                    remaining_seconds=None,
+                    countdown_text=None,
+                    button_label=None,
+                    online_storno_supported=online_supported,
+                    policy_note=policy_note,
+                    gate=gate,
+                    selector_status=self._spec.provisional_selector_status,
+                )
+            target = container
+        else:
+            target = scope
         return self._scan_storno_in_container(
             target,
             ticket_id=ticket_id,
@@ -1077,35 +1096,63 @@ class BaseReadOnlyReader:
             )
 
         receipt_el: Optional[Any] = None
-        for sel in self._spec.ticket_receipt:
-            cnt = _safe_count(scope, sel)
-            if cnt <= 0:
-                continue
-            loc = scope.locator(sel)
-            if ticket_id:
-                for i in range(min(cnt, 20)):
-                    cand = loc.nth(i)
-                    f = self._extract_ticket_fields(cand)
-                    if f["ticket_id"] == ticket_id:
-                        receipt_el = cand
-                        break
-            if receipt_el is None and not ticket_id:
-                receipt_el = loc.first
-            if receipt_el is not None:
-                break
+        explicit_tid = ticket_id.strip() if ticket_id is not None else None
+        if ticket_id is None or explicit_tid:
+            for sel in self._spec.ticket_receipt:
+                cnt = _safe_count(scope, sel)
+                if cnt <= 0:
+                    continue
+                loc = scope.locator(sel)
+                if explicit_tid is not None:
+                    for i in range(min(cnt, 25)):
+                        cand = loc.nth(i)
+                        f = self._extract_ticket_fields(cand)
+                        if f["ticket_id"] == explicit_tid:
+                            receipt_el = cand
+                            break
+                else:
+                    receipt_el = loc.first
+                if receipt_el is not None:
+                    break
 
         if receipt_el is None:
+            if ticket_id is not None:
+                # Fail closed: NEVER fall back to page-level scope when an explicit
+                # ticket_id is absent (prevents cross-ticket storno/receipt misattribution).
+                return TicketReceiptSnapshot(
+                    bookmaker=self._bookmaker,
+                    observed_at=now,
+                    ticket_id=ticket_id,
+                    status=TicketReadStatus.UNKNOWN,
+                    match_text=None,
+                    selection_text=None,
+                    odds=None,
+                    stake_cents=None,
+                    offered_max_stake_cents=None,
+                    stake_cap_banner=StakeCapBanner.none(
+                        selector_status=self._spec.provisional_selector_status
+                    ),
+                    storno_state=empty_storno,
+                    ticket_id_cancelled_proof=None,
+                    ledger_credit_proof=None,
+                    dual_proof_refund=None,
+                    gate=gate,
+                    page_url=page_url,
+                    frame_origin=origin,
+                    selector_status=self._spec.provisional_selector_status,
+                    warnings=("ticket_id_not_found",),
+                )
             cap_banner = self._scan_stake_cap_in_scope(scope)
             storno_state = self._scan_storno_in_container(
                 scope,
-                ticket_id=ticket_id,
+                ticket_id=None,
                 observed_at=now,
                 gate=gate,
             )
             return TicketReceiptSnapshot(
                 bookmaker=self._bookmaker,
                 observed_at=now,
-                ticket_id=ticket_id,
+                ticket_id=None,
                 status=TicketReadStatus.UNKNOWN,
                 match_text=None,
                 selection_text=None,
@@ -1128,7 +1175,7 @@ class BaseReadOnlyReader:
         resolved_tid = fields["ticket_id"] or ticket_id
 
         cap_banner = self._scan_stake_cap_in_scope(receipt_el)
-        if not cap_banner.detected:
+        if not cap_banner.detected and ticket_id is None:
             cap_banner = self._scan_stake_cap_in_scope(scope)
         offered_max = _parse_int_attr(_safe_attr(receipt_el, "data-offered-max-stake-cents"))
         if offered_max is None and cap_banner.detected:

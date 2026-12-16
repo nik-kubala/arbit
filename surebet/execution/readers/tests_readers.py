@@ -8,7 +8,10 @@ EXCLUDE 127.0.0.1`` so ZERO external network requests can occur.
 """
 from __future__ import annotations
 
+import base64
+import contextlib
 import http.client
+import io
 import json
 import os
 import socket
@@ -63,9 +66,14 @@ from surebet.execution.readers import (
 )
 from surebet.execution.readers.cdp import (
     CdpProtocolError,
+    ReadOnlyCdpClient,
+    ReadOnlyCdpPage,
+    _atomic_write_bytes_0600,
+    assert_safe_navigation_url,
     launch_readonly_cdp_browser,
 )
-from surebet.execution.readers.cli import load_and_validate_proxy_route
+from surebet.execution.readers import cli as readers_cli
+from surebet.execution.readers.cli import _write_private_json, load_and_validate_proxy_route
 from surebet.execution.readers.fixtures import (
     DEFAULT_CHROMIUM_ARGS,
     LocalFixtureServer,
@@ -659,6 +667,78 @@ class TestRealChromiumReaders(unittest.TestCase):
         self.assertEqual(rec_1234.ledger_credit_proof.ticket_id, "T-1234")
         self.assertEqual(rec_1234.ledger_credit_proof.refunded_cents, 2000)
 
+    # --- 12. P1-1: Zero cross-ticket storno/receipt misattribution ---
+    def test_missing_ticket_id_fails_closed_without_leaking_other_ticket(self) -> None:
+        meta = _goto_with_response_meta(self.page, self.server.url("/fortuna/multi-ticket-storno"))
+
+        # Positive control: T-OTHER is accepted with visible 585s storno button.
+        other_storno = detect_storno_button_state(
+            "FortunaSK", self.page, ticket_id="T-OTHER", response_meta=meta
+        )
+        self.assertTrue(other_storno.visible)
+        self.assertTrue(other_storno.enabled)
+        self.assertEqual(other_storno.remaining_seconds, 585)
+
+        other_receipt = inspect_ticket_receipt(
+            "FortunaSK", self.page, ticket_id="T-OTHER", response_meta=meta
+        )
+        self.assertEqual(other_receipt.ticket_id, "T-OTHER")
+        self.assertEqual(other_receipt.status, TicketReadStatus.ACCEPTED)
+        self.assertEqual(other_receipt.stake_cents, 1500)
+        self.assertEqual(other_receipt.storno_state.remaining_seconds, 585)
+
+        # Negative control 1: T-MISSING-999 MUST fail closed (never leak T-OTHER fields or 585s storno!).
+        missing_storno = detect_storno_button_state(
+            "FortunaSK", self.page, ticket_id="T-MISSING-999", response_meta=meta
+        )
+        self.assertEqual(missing_storno.ticket_id, "T-MISSING-999")
+        self.assertFalse(missing_storno.visible)
+        self.assertFalse(missing_storno.enabled)
+        self.assertIsNone(missing_storno.remaining_seconds)
+        self.assertIsNone(missing_storno.countdown_text)
+        self.assertIsNone(missing_storno.button_label)
+
+        missing_receipt = inspect_ticket_receipt(
+            "FortunaSK", self.page, ticket_id="T-MISSING-999", response_meta=meta
+        )
+        self.assertEqual(missing_receipt.ticket_id, "T-MISSING-999")
+        self.assertEqual(missing_receipt.status, TicketReadStatus.UNKNOWN)
+        self.assertIsNone(missing_receipt.match_text)
+        self.assertIsNone(missing_receipt.selection_text)
+        self.assertIsNone(missing_receipt.odds)
+        self.assertIsNone(missing_receipt.stake_cents)
+        self.assertIsNone(missing_receipt.offered_max_stake_cents)
+        self.assertFalse(missing_receipt.stake_cap_banner.detected)
+        self.assertFalse(missing_receipt.storno_state.visible)
+        self.assertFalse(missing_receipt.storno_state.enabled)
+        self.assertIsNone(missing_receipt.storno_state.remaining_seconds)
+        self.assertIsNone(missing_receipt.storno_state.countdown_text)
+        self.assertIsNone(missing_receipt.storno_state.button_label)
+        self.assertIsNone(missing_receipt.ticket_id_cancelled_proof)
+        self.assertIsNone(missing_receipt.ledger_credit_proof)
+        self.assertIsNone(missing_receipt.dual_proof_refund)
+        self.assertEqual(missing_receipt.warnings, ("ticket_id_not_found",))
+
+        # probe_readonly_page with missing ticket_id must also fail closed without leaking T-OTHER.
+        missing_probe = probe_readonly_page(
+            "FortunaSK", self.page, ticket_id="T-MISSING-999", response_meta=meta
+        )
+        assert missing_probe.ticket_receipt is not None
+        assert missing_probe.storno_state is not None
+        self.assertEqual(missing_probe.ticket_receipt.status, TicketReadStatus.UNKNOWN)
+        self.assertFalse(missing_probe.storno_state.visible)
+        self.assertIsNone(missing_probe.storno_state.remaining_seconds)
+        self.assertIn("ticket_id_not_found", missing_probe.warnings)
+
+        # Negative control 2: T-SECOND exists without storno; must NOT inherit T-OTHER's storno.
+        second_storno = detect_storno_button_state(
+            "FortunaSK", self.page, ticket_id="T-SECOND", response_meta=meta
+        )
+        self.assertEqual(second_storno.ticket_id, "T-SECOND")
+        self.assertFalse(second_storno.visible)
+        self.assertIsNone(second_storno.remaining_seconds)
+        _assert_zero_unsafe_actions(self, self.page)
+
 
 class TestDualProofRefundValidation(unittest.TestCase):
     """Strict dual-proof refund tests — balance delta ALONE MUST ALWAYS FAIL CLOSED."""
@@ -1235,6 +1315,40 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
             env["PREFILL_PROXY_FAIL_CLOSED"] = "1"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
 
+            # First prove default production mode rejects 127.0.0.1 loopback proxy BEFORE connecting.
+            prod_reject = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "surebet.execution.readers.cli",
+                    "--backend",
+                    "cdp",
+                    "--cdp-port",
+                    str(_pick_free_localhost_port()),
+                    "--bookmaker",
+                    "FortunaSK",
+                    "--url",
+                    "http://offline-proxy-target.invalid/fortuna",
+                    "--proxy-config",
+                    str(proxy_cfg),
+                    "--chrome-bin",
+                    chrome_bin,
+                    "--dry-run-preflight",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(
+                prod_reject.returncode,
+                0,
+                "Production mode MUST reject loopback 127.0.0.1 proxy without --allow-loopback-proxy-for-test",
+            )
+            self.assertEqual(mock_407.request_count, 0)
+
             res = subprocess.run(
                 [
                     sys.executable,
@@ -1251,6 +1365,7 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
                     "http://offline-proxy-target.invalid/fortuna",
                     "--proxy-config",
                     str(proxy_cfg),
+                    "--allow-loopback-proxy-for-test",
                     "--chrome-bin",
                     chrome_bin,
                     "--user-data-dir",
@@ -1404,12 +1519,21 @@ class TestP1P2RegressionHardening(unittest.TestCase):
             )
             os.chmod(valid_path, 0o600)
 
-            r_fort = load_and_validate_proxy_route(valid_path, "FortunaSK")
+            # Default production mode rejects loopback proxy hosts
+            with self.assertRaises(ReadOnlyProxyConfigError):
+                load_and_validate_proxy_route(valid_path, "FortunaSK")
+
+            # Explicit test opt-in allows loopback proxy route parsing
+            r_fort = load_and_validate_proxy_route(
+                valid_path, "FortunaSK", allow_unauth_or_local_proxy=True
+            )
             self.assertEqual(r_fort.scheme, "http")
             self.assertEqual(r_fort.host, "127.0.0.1")
             self.assertEqual(r_fort.port, 18080)
 
-            r_nike = load_and_validate_proxy_route(valid_path, "NikeSK")
+            r_nike = load_and_validate_proxy_route(
+                valid_path, "NikeSK", allow_unauth_or_local_proxy=True
+            )
             self.assertEqual(r_nike.scheme, "http")
             self.assertEqual(r_nike.host, "127.0.0.1")
             self.assertEqual(r_nike.port, 18081)
@@ -1423,7 +1547,7 @@ class TestP1P2RegressionHardening(unittest.TestCase):
                             {
                                 bad_key: {
                                     "type": "http",
-                                    "host": "127.0.0.1",
+                                    "host": "85.237.224.10",
                                     "port": 18080,
                                     "username": "u1",
                                     "password": "p1",
@@ -1444,7 +1568,7 @@ class TestP1P2RegressionHardening(unittest.TestCase):
                     {
                         "FortunaSK": {
                             "type": "http",
-                            "host": "127.0.0.1",
+                            "host": "85.237.224.10",
                             "port": 18080,
                             "username": "u1",
                             "password": "p1",
@@ -1461,7 +1585,9 @@ class TestP1P2RegressionHardening(unittest.TestCase):
             # 4. Rejects permissive 0644 permissions
             os.chmod(valid_path, 0o644)
             with self.assertRaises(ReadOnlyProxyConfigError):
-                load_and_validate_proxy_route(valid_path, "FortunaSK")
+                load_and_validate_proxy_route(
+                    valid_path, "FortunaSK", allow_unauth_or_local_proxy=True
+                )
 
             # 5. Rejects POSIX FIFO without hanging (O_NONBLOCK)
             fifo_path = tmp / "proxy.fifo"
@@ -1471,6 +1597,388 @@ class TestP1P2RegressionHardening(unittest.TestCase):
                 load_and_validate_proxy_route(fifo_path, "FortunaSK")
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 2.0, f"FIFO proxy config check must fail immediately (took {elapsed:.2f}s)")
+
+    def test_p0_1_blocks_javascript_and_non_https_urls_everywhere(self) -> None:
+        """P0-1: Reject javascript:, data:, file:, chrome:, blob:, vbscript:, and embedded creds."""
+        forbidden_urls = (
+            "javascript:alert(1)",
+            "JavaScript:document.forms[0].submit()",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "blob:https://www.ifortuna.sk/1234",
+            "vbscript:msgbox(1)",
+            "http://secretuser:SuperSecretPass99@www.ifortuna.sk/",
+            "https://onlyuser@www.ifortuna.sk/betslip",
+            "http://@127.0.0.1:8080/",
+            "http:///no-hostname",
+            " https://www.ifortuna.sk/",
+            "https://www.ifortuna.sk/\n",
+            "",
+        )
+
+        # 1. Direct helper checks
+        for bad_url in forbidden_urls:
+            with self.subTest(helper_url=bad_url):
+                with self.assertRaises(ReadOnlyLockViolationError):
+                    assert_safe_navigation_url(bad_url, allow_about_blank=False)
+                with self.assertRaises(ReadOnlyLockViolationError):
+                    assert_safe_navigation_url(bad_url, allow_about_blank=True)
+
+        # about:blank allowed ONLY when allow_about_blank=True and exact match
+        with self.assertRaises(ReadOnlyLockViolationError):
+            assert_safe_navigation_url("about:blank", allow_about_blank=False)
+        with self.assertRaises(ReadOnlyLockViolationError):
+            assert_safe_navigation_url("about:blank?x=1", allow_about_blank=True)
+        self.assertEqual(
+            assert_safe_navigation_url("about:blank", allow_about_blank=True),
+            "about:blank",
+        )
+        self.assertEqual(
+            assert_safe_navigation_url("https://www.ifortuna.sk/", allow_about_blank=False),
+            "https://www.ifortuna.sk/",
+        )
+
+        # 2. ReadOnlyCdpClient.send() for Page.navigate and Target.createTarget (ZERO wire sends)
+        class _RecordingFakeWs:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            def send_text(self, text: str) -> None:
+                self.sent.append(text)
+
+            def recv_text(self, *, timeout: float | None = None) -> str:
+                del timeout
+                req = json.loads(self.sent[-1])
+                return json.dumps({"id": req["id"], "result": {"targetId": "t1"}})
+
+            def close(self) -> None:
+                return
+
+        fake_ws = _RecordingFakeWs()
+        client = object.__new__(ReadOnlyCdpClient)
+        client._ws = fake_ws  # type: ignore[assignment]
+        client._next_id = 1
+        client._events = []
+        client._default_timeout = 5.0
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "chrome://version",
+            "http://u:p@www.ifortuna.sk/",
+            "about:blank",
+        ):
+            with self.subTest(cdp_navigate=bad_url):
+                with self.assertRaises(ReadOnlyLockViolationError):
+                    client.send("Page.navigate", {"url": bad_url})
+        self.assertEqual(fake_ws.sent, [], "Forbidden Page.navigate must NEVER hit wire")
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "chrome://version",
+            "http://u:p@www.ifortuna.sk/",
+            "about:blank?foo=1",
+        ):
+            with self.subTest(cdp_create_target=bad_url):
+                with self.assertRaises(ReadOnlyLockViolationError):
+                    client.send("Target.createTarget", {"url": bad_url})
+        self.assertEqual(fake_ws.sent, [], "Forbidden Target.createTarget must NEVER hit wire")
+
+        # Target.createTarget allows exact "about:blank"
+        res_blank = client.send("Target.createTarget", {"url": "about:blank"})
+        self.assertEqual(res_blank.get("targetId"), "t1")
+        self.assertEqual(len(fake_ws.sent), 1)
+
+        # 3. ReadOnlyCdpPage.goto() fails closed before sending CDP Page.navigate
+        fake_page = object.__new__(ReadOnlyCdpPage)
+        fake_page._client = client
+        fake_page._session_id = "sess-1"
+        fake_page._url = "about:blank"
+        fake_page._frame_id = None
+        fake_page._fixed_root_node_id = None
+        fake_page._cached_doc_node_id = None
+        fake_page._target_id = "t1"
+        fake_page._oopif_sessions = {}
+        fake_page._last_response_meta = None
+        fake_page._main_frame_id = None
+        sent_before = len(fake_ws.sent)
+        for bad_url in (
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "about:blank",
+            "http://u:p@www.ifortuna.sk/",
+        ):
+            with self.subTest(page_goto=bad_url):
+                with self.assertRaises(ReadOnlyLockViolationError):
+                    fake_page.goto(bad_url)
+        self.assertEqual(len(fake_ws.sent), sent_before)
+
+        # 4. cli.main(..., "--dry-run-preflight") rejects every forbidden URI (exits non-zero, never leaks creds)
+        safe_env = {
+            PHASE_B_LIVE_EXECUTION_ENV: "0",
+            PHASE_B_READONLY_ONLY_ENV: "1",
+        }
+        for bad_url in (
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "http://secretuser:SuperSecretPass99@127.0.0.1:8080/fortuna",
+        ):
+            for extra_flags in ([], ["--offline-fixture"]):
+                with self.subTest(cli_url=bad_url, extra=extra_flags):
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc = readers_cli.main(
+                            [
+                                "--bookmaker",
+                                "FortunaSK",
+                                "--url",
+                                bad_url,
+                                "--dry-run-preflight",
+                                *extra_flags,
+                            ],
+                            env=safe_env,
+                        )
+                    self.assertNotEqual(rc, 0, f"CLI --dry-run-preflight MUST reject {bad_url!r}")
+                    self.assertNotIn("SuperSecretPass99", err_buf.getvalue())
+                    self.assertNotIn("SuperSecretPass99", out_buf.getvalue())
+
+    def test_p2_1_atomic_write_0600_rejects_symlinks_and_enforces_mode(self) -> None:
+        """P2-1: Atomic O_NOFOLLOW 0600 writer enforces 0600 and rejects existing/dangling symlinks."""
+        with tempfile.TemporaryDirectory(prefix="phaseb_atomic_0600_") as tmp_dir:
+            tmp = Path(tmp_dir)
+
+            # 1. Fresh JSON report write creates strict 0600 regular file with zero leftover temp files
+            json_target = tmp / "report.json"
+            _write_private_json(json_target, {"ok": True, "cookie": "SECRET_COOKIE_VALUE"})
+            st_json = os.lstat(json_target)
+            self.assertTrue(stat.S_ISREG(st_json.st_mode))
+            self.assertEqual(stat.S_IMODE(st_json.st_mode), 0o600)
+            self.assertNotIn("SECRET_COOKIE_VALUE", json_target.read_text(encoding="utf-8"))
+            leftover = [p.name for p in tmp.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftover, [])
+
+            # 2. Replacing a permissive 0644 file atomically tightens permissions to 0600
+            perm_target = tmp / "existing.bin"
+            perm_target.write_bytes(b"old")
+            os.chmod(perm_target, 0o644)
+            _atomic_write_bytes_0600(perm_target, b"new-secret-payload")
+            self.assertEqual(perm_target.read_bytes(), b"new-secret-payload")
+            self.assertEqual(stat.S_IMODE(os.lstat(perm_target).st_mode), 0o600)
+
+            # 3. Symlink to an existing file MUST be rejected and victim file left untouched
+            victim = tmp / "victim.txt"
+            victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+            sym_existing = tmp / "report-link.json"
+            os.symlink(victim, sym_existing)
+            with self.assertRaises(OSError):
+                _write_private_json(sym_existing, {"tampered": True})
+            self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+
+            # 4. Dangling symlink MUST also be rejected
+            dangling_target = tmp / "does-not-exist.png"
+            sym_dangling = tmp / "shot-link.png"
+            os.symlink(dangling_target, sym_dangling)
+            with self.assertRaises(OSError):
+                _atomic_write_bytes_0600(sym_dangling, b"\x89PNG\r\n\x1a\n")
+            self.assertFalse(dangling_target.exists())
+
+            # 5. ReadOnlyCdpPage.screenshot(path=...) uses atomic 0600 writer and rejects symlink target
+            png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data"
+            png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+            class _ShotClient:
+                def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: Any = None) -> dict[str, Any]:
+                    del params, session_id, timeout
+                    assert method == "Page.captureScreenshot"
+                    return {"data": png_b64}
+
+            shot_page = object.__new__(ReadOnlyCdpPage)
+            shot_page._client = _ShotClient()  # type: ignore[assignment]
+            shot_page._session_id = "sess-shot"
+
+            shot_ok = tmp / "shot.png"
+            out_bytes = shot_page.screenshot(path=shot_ok, full_page=True)
+            self.assertEqual(out_bytes, png_bytes)
+            self.assertEqual(shot_ok.read_bytes(), png_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(shot_ok).st_mode), 0o600)
+
+            with self.assertRaises(OSError):
+                shot_page.screenshot(path=sym_dangling, full_page=True)
+            self.assertFalse(dangling_target.exists())
+
+    def test_p2_3_proxy_production_mode_requires_auth_and_rejects_local_or_private_hosts(self) -> None:
+        """P2-3: Production mode requires auth and rejects loopback/RFC1918/link-local/unspecified hosts."""
+        with tempfile.TemporaryDirectory(prefix="phaseb_proxy_prod_") as tmp_dir:
+            tmp = Path(tmp_dir)
+
+            def _write_cfg(name: str, entry: Any) -> Path:
+                p = tmp / f"{name}.json"
+                p.write_text(json.dumps({"FortunaSK": entry}), encoding="utf-8")
+                os.chmod(p, 0o600)
+                return p
+
+            # 1. Valid authenticated public IP & hostname PASS default production mode
+            pub_ip_cfg = _write_cfg(
+                "pub_ip",
+                {
+                    "mode": "proxy",
+                    "type": "http",
+                    "host": "85.237.224.10",
+                    "port": 8080,
+                    "username": "sk_user",
+                    "password": "sk_password_123",
+                },
+            )
+            r_pub = load_and_validate_proxy_route(pub_ip_cfg, "FortunaSK")
+            self.assertEqual(r_pub.host, "85.237.224.10")
+            self.assertEqual(r_pub.username, "sk_user")
+
+            pub_dns_cfg = _write_cfg("pub_dns", "https://sk_user:sk_pass@proxy1.sk-isp.example.net:3128")
+            r_dns = load_and_validate_proxy_route(pub_dns_cfg, "FortunaSK")
+            self.assertEqual(r_dns.host, "proxy1.sk-isp.example.net")
+
+            # 2. Unauthenticated proxies REJECTED in production mode (dict and URL string)
+            unauth_cases = {
+                "dict_no_auth": {"mode": "proxy", "type": "http", "host": "85.237.224.10", "port": 8080},
+                "url_no_auth": "http://85.237.224.10:8080",
+                "empty_user": {
+                    "mode": "proxy",
+                    "type": "http",
+                    "host": "85.237.224.10",
+                    "port": 8080,
+                    "username": "",
+                    "password": "p1",
+                },
+                "empty_pass": {
+                    "mode": "proxy",
+                    "type": "http",
+                    "host": "85.237.224.10",
+                    "port": 8080,
+                    "username": "u1",
+                    "password": "",
+                },
+            }
+            for cname, entry in unauth_cases.items():
+                with self.subTest(unauth_case=cname):
+                    cfg = _write_cfg(cname, entry)
+                    with self.assertRaises(ReadOnlyProxyConfigError):
+                        load_and_validate_proxy_route(cfg, "FortunaSK")
+
+            # 3. Loopback, RFC1918 private, link-local, and unspecified hosts REJECTED in production mode
+            forbidden_hosts = (
+                "127.0.0.1",
+                "127.255.0.1",
+                "::1",
+                "localhost",
+                "sub.localhost",
+                "::ffff:127.0.0.1",
+                "10.0.0.1",
+                "172.16.0.1",
+                "172.31.255.254",
+                "192.168.1.10",
+                "fc00::1",
+                "169.254.169.254",
+                "fe80::1",
+                "0.0.0.0",
+                "::",
+                "2130706433",
+            )
+            for bad_host in forbidden_hosts:
+                with self.subTest(forbidden_proxy_host=bad_host):
+                    cfg = _write_cfg(
+                        f"host_{abs(hash(bad_host))}",
+                        {
+                            "mode": "proxy",
+                            "type": "http",
+                            "host": bad_host,
+                            "port": 8080,
+                            "username": "u1",
+                            "password": "p1",
+                        },
+                    )
+                    with self.assertRaises(ReadOnlyProxyConfigError):
+                        load_and_validate_proxy_route(cfg, "FortunaSK")
+
+            # 4. CLI --allow-loopback-proxy-for-test relaxes loopback host ONLY (still requires auth!)
+            with LocalMock407ProxyServer() as live_local_proxy:
+                loop_auth_cfg = _write_cfg(
+                    "loop_auth",
+                    {
+                        "mode": "proxy",
+                        "type": "http",
+                        "host": "127.0.0.1",
+                        "port": live_local_proxy.port,
+                        "username": "u1",
+                        "password": "p1",
+                    },
+                )
+                loop_unauth_cfg = _write_cfg(
+                    "loop_unauth",
+                    {
+                        "mode": "proxy",
+                        "type": "http",
+                        "host": "127.0.0.1",
+                        "port": live_local_proxy.port,
+                    },
+                )
+                safe_env = {
+                    PHASE_B_LIVE_EXECUTION_ENV: "0",
+                    PHASE_B_READONLY_ONLY_ENV: "1",
+                    "SUREBET_PHASE_B_ALLOW_DIRECT": "0",
+                    "PREFILL_PROXY_FAIL_CLOSED": "1",
+                }
+                # Without flag: rejected
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_no_flag = readers_cli.main(
+                        [
+                            "--bookmaker",
+                            "FortunaSK",
+                            "--proxy-config",
+                            str(loop_auth_cfg),
+                            "--dry-run-preflight",
+                        ],
+                        env=safe_env,
+                    )
+                self.assertNotEqual(rc_no_flag, 0)
+
+                # With flag + NO auth: STILL rejected
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_unauth = readers_cli.main(
+                        [
+                            "--bookmaker",
+                            "FortunaSK",
+                            "--proxy-config",
+                            str(loop_unauth_cfg),
+                            "--allow-loopback-proxy-for-test",
+                            "--dry-run-preflight",
+                        ],
+                        env=safe_env,
+                    )
+                self.assertNotEqual(rc_unauth, 0)
+
+                # With flag + auth + reachable local port: succeeds in --dry-run-preflight
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_ok = readers_cli.main(
+                        [
+                            "--bookmaker",
+                            "FortunaSK",
+                            "--proxy-config",
+                            str(loop_auth_cfg),
+                            "--allow-loopback-proxy-for-test",
+                            "--dry-run-preflight",
+                        ],
+                        env=safe_env,
+                    )
+                self.assertEqual(rc_ok, 0)
 
 
 if __name__ == "__main__":

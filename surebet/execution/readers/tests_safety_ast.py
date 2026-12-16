@@ -21,16 +21,19 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from surebet.execution.readers.safety_audit import (
+    FORBIDDEN_BARE_CALLS,
     FORBIDDEN_CALL_ATTRS,
     FORBIDDEN_STRING_PATTERNS,
     SafetyAuditReport,
     audit_readonly_package,
+    audit_readonly_shell_scripts,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 READERS_DIR = Path(__file__).resolve().parent
 FIXTURES_DIR = READERS_DIR / "fixtures"
-PILOT_PROBE_BIN = REPO_ROOT / "deploy" / "phase-b" / "readonly-pilot" / "bin" / "phaseb-ro-probe"
+PILOT_BIN_DIR = REPO_ROOT / "deploy" / "phase-b" / "readonly-pilot" / "bin"
+PILOT_PROBE_BIN = PILOT_BIN_DIR / "phaseb-ro-probe"
 
 
 def _is_python_script(path: Path) -> bool:
@@ -85,18 +88,68 @@ class TestStaticSafetyAuditPackage(unittest.TestCase):
         self.assertGreaterEqual(len(report.files_audited), 4)
 
     def test_forbidden_constants_cover_core_hazards(self) -> None:
-        for attr in ("click", "submit", "fill", "dispatch_event", "submit_leg", "cancel_ticket", "evaluate"):
+        for attr in (
+            "click",
+            "submit",
+            "fill",
+            "dispatch_event",
+            "submit_leg",
+            "cancel_ticket",
+            "evaluate",
+            "down",
+            "up",
+            "move",
+            "wheel",
+            "insert_text",
+            "keyboard",
+            "mouse",
+            "touchscreen",
+            "eval",
+            "exec",
+            "compile",
+            "__import__",
+            "methodcaller",
+            "attrgetter",
+            "setattr",
+            "delattr",
+        ):
             self.assertIn(attr, FORBIDDEN_CALL_ATTRS)
+        for bare in (
+            "submit_leg",
+            "cancel_ticket",
+            "eval",
+            "exec",
+            "compile",
+            "__import__",
+            "methodcaller",
+            "attrgetter",
+            "setattr",
+            "delattr",
+        ):
+            self.assertIn(bare, FORBIDDEN_BARE_CALLS)
         for pat in (
             ".click(",
             ".submit(",
             ".requestSubmit(",
             "dispatchEvent(",
+            "javascript:",
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-web-security",
         ):
             self.assertIn(pat, FORBIDDEN_STRING_PATTERNS)
+
+    def test_pilot_shell_scripts_pass_zero_violations(self) -> None:
+        """Audit deploy/phase-b/readonly-pilot/bin/*.sh via audit_readonly_shell_scripts."""
+        shell_paths = sorted(PILOT_BIN_DIR.glob("*.sh"))
+        self.assertGreaterEqual(len(shell_paths), 3, f"Expected pilot .sh scripts in {PILOT_BIN_DIR}")
+        report = audit_readonly_shell_scripts(shell_paths)
+        self.assertIsInstance(report, SafetyAuditReport)
+        self.assertTrue(
+            report.passed,
+            f"Expected 0 shell script safety violations in {PILOT_BIN_DIR}, got: {report.violations!r}",
+        )
+        self.assertEqual(len(report.violations), 0)
 
 
 class TestStaticSafetyAuditNegativeMutations(unittest.TestCase):
@@ -110,7 +163,11 @@ class TestStaticSafetyAuditNegativeMutations(unittest.TestCase):
 
     def test_clean_readonly_reader_passes_positive_control(self) -> None:
         clean_src = (
+            "import os\n"
+            "import re\n"
+            "PAT = re.compile(r'^[0-9]+$')\n"
             "def read_slip(page, cdp):\n"
+            "    flags = getattr(os, 'O_NOFOLLOW', 0)\n"
             "    title = page.title()\n"
             "    url = page.url\n"
             "    loc = page.locator('[data-test=\"betslip-leg\"]')\n"
@@ -121,7 +178,7 @@ class TestStaticSafetyAuditNegativeMutations(unittest.TestCase):
             "    doc = cdp.send('DOM.getDocument', {'depth': -1})\n"
             "    frames = cdp.send('Page.getFrameTree')\n"
             "    shot = cdp.send('Page.captureScreenshot', {'format': 'png'})\n"
-            "    return title, url, txt, vis, val, doc, frames, shot\n"
+            "    return flags, PAT, title, url, txt, vis, val, doc, frames, shot\n"
         )
         report = self._audit_snippet(clean_src, filename="clean_reader.py")
         self.assertTrue(report.passed, f"Clean read-only snippet failed audit: {report.violations!r}")
@@ -226,6 +283,119 @@ class TestStaticSafetyAuditNegativeMutations(unittest.TestCase):
                 report = self._audit_snippet(src)
                 self.assertFalse(report.passed, f"Auditor failed to catch CDP write method {name}")
                 self.assertGreater(len(report.violations), 0)
+
+    def test_catches_playwright_mouse_keyboard_touchscreen_mutators(self) -> None:
+        cases = {
+            "mouse_down": "def bad(page):\n    page.mouse.down()\n",
+            "mouse_up": "def bad(page):\n    page.mouse.up()\n",
+            "mouse_move": "def bad(page):\n    page.mouse.move(10, 20)\n",
+            "mouse_wheel": "def bad(page):\n    page.mouse.wheel(0, 120)\n",
+            "bare_mouse_down": "def bad(m):\n    m.down()\n",
+            "bare_mouse_up": "def bad(m):\n    m.up()\n",
+            "bare_mouse_move": "def bad(m):\n    m.move(5, 5)\n",
+            "bare_mouse_wheel": "def bad(m):\n    m.wheel(0, 50)\n",
+            "keyboard_insert_text": "def bad(page):\n    page.keyboard.insert_text('10')\n",
+            "bare_insert_text": "def bad(kb):\n    kb.insert_text('10')\n",
+            "touchscreen_access": "def bad(page):\n    return page.touchscreen\n",
+            "mouse_attr_access": "def bad(page):\n    return page.mouse\n",
+            "keyboard_attr_access": "def bad(page):\n    return page.keyboard\n",
+        }
+        for name, src in cases.items():
+            with self.subTest(case=name):
+                report = self._audit_snippet(src)
+                self.assertFalse(report.passed, f"Auditor failed to catch {name}")
+                self.assertGreater(len(report.violations), 0)
+
+    def test_catches_dynamic_execution_dispatch_and_nonliteral_getattr(self) -> None:
+        cases = {
+            "bare_eval": 'def bad():\n    return eval("1 + 1")\n',
+            "bare_exec": 'def bad():\n    exec("x = 1")\n',
+            "bare_compile": 'def bad():\n    return compile("x = 1", "<str>", "exec")\n',
+            "builtins_compile": 'import builtins\ndef bad():\n    return builtins.compile("x=1", "s", "exec")\n',
+            "aliased_re_compile": 'import builtins as re\ndef bad():\n    return re.compile("x=1", "s", "exec")\n',
+            "bare_import": 'def bad():\n    return __import__("os")\n',
+            "methodcaller_bare": 'from operator import methodcaller\ndef bad(page):\n    return methodcaller("click")(page)\n',
+            "operator_methodcaller": 'import operator\ndef bad(page):\n    return operator.methodcaller("click")(page)\n',
+            "operator_attrgetter": 'import operator\ndef bad(page):\n    return operator.attrgetter("click")(page)\n',
+            "bare_setattr": 'def bad(obj):\n    setattr(obj, "x", 1)\n',
+            "bare_delattr": 'def bad(obj):\n    delattr(obj, "x")\n',
+            "nonliteral_getattr_var": 'def bad(page, fn):\n    return getattr(page, fn)()\n',
+            "nonliteral_getattr_concat": 'def bad(page):\n    return getattr(page, "cli" + "ck")()\n',
+            "builtins_nonliteral_getattr": 'import builtins\ndef bad(page, fn):\n    return builtins.getattr(page, fn)()\n',
+            "literal_forbidden_getattr": 'def bad(page):\n    return getattr(page, "click")()\n',
+            "literal_forbidden_getattr_mouse": 'def bad(page):\n    return getattr(page, "mouse")\n',
+        }
+        for name, src in cases.items():
+            with self.subTest(case=name):
+                report = self._audit_snippet(src)
+                self.assertFalse(report.passed, f"Auditor failed to catch {name}")
+                self.assertGreater(len(report.violations), 0)
+
+    def test_catches_javascript_uri_and_string_concat_or_fstring_obfuscation(self) -> None:
+        cases = {
+            "literal_javascript_uri": 'URL = "javascript:alert(1)"\n',
+            "mixed_case_javascript_uri": 'URL = "JavaScript:document.forms[0].submit()"\n',
+            "concat_javascript_uri": 'URL = "java" + "script:alert(1)"\n',
+            "concat_javascript_with_var": 'def bad(payload):\n    return "java" + ("script:" + payload)\n',
+            "concat_dot_click": 'JS = ".cli" + "ck()"\n',
+            "concat_cdp_mouse": 'CMD = "Input." + "dispatchMouseEvent"\n',
+            "concat_cdp_eval": 'CMD = "Runtime." + "evaluate"\n',
+            "concat_no_sandbox": 'FLAG = "--no-" + "sandbox"\n',
+            "fstring_javascript": 'URL = f"java{\'script:\'}alert(1)"\n',
+            "fstring_dot_click": 'JS = f"btn.cli{\'ck(\'})"\n',
+            "fstring_cdp_mouse": 'CMD = f"{\'Input.\'}{\'dispatchMouseEvent\'}"\n',
+        }
+        for name, src in cases.items():
+            with self.subTest(case=name):
+                report = self._audit_snippet(src)
+                self.assertFalse(report.passed, f"Auditor failed to catch obfuscated pattern {name}")
+                self.assertGreater(len(report.violations), 0)
+
+    def test_shell_script_auditor_accepts_clean_and_catches_dirty_scripts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="phaseb_shell_audit_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            clean_sh = tmp / "clean.sh"
+            clean_sh.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "cookie='deadbeef'\n"
+                "printf 'add :99 MIT-MAGIC-COOKIE-1 %s\\n' \"$cookie\" | xauth -q -f \"$auth_tmp\" source - # safe stdin\n"
+                "exec /usr/bin/Xvfb :99 -nolisten tcp -auth \"$auth_tmp\"\n",
+                encoding="utf-8",
+            )
+            clean_report = audit_readonly_shell_scripts([clean_sh])
+            self.assertTrue(
+                clean_report.passed,
+                f"Clean shell script failed audit: {clean_report.violations!r}",
+            )
+            self.assertEqual(len(clean_report.violations), 0)
+
+            dirty_cases = {
+                "xauth_cli_add_var": (
+                    "#!/usr/bin/env bash\n"
+                    "xauth -q -f \"$auth_tmp\" add \":${DISPLAY_NUM}\" MIT-MAGIC-COOKIE-1 \"$cookie\"\n"
+                ),
+                "xauth_cli_add_subshell": (
+                    "#!/usr/bin/env bash\n"
+                    "xauth -q -f \"$auth_tmp\" add :99 MIT-MAGIC-COOKIE-1 \"$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')\"\n"
+                ),
+                "xauth_cli_add_multiline": (
+                    "#!/usr/bin/env bash\n"
+                    "xauth -q -f \"$auth_tmp\" \\\n"
+                    "  add :99 . \"$cookie\"\n"
+                ),
+                "no_sandbox": "#!/usr/bin/env bash\n/usr/bin/chromium --no-sandbox https://example.com\n",
+                "disable_setuid_sandbox": "#!/usr/bin/env bash\n/usr/bin/chromium --disable-setuid-sandbox\n",
+                "disable_web_security": "#!/usr/bin/env bash\n/usr/bin/chromium --disable-web-security\n",
+                "javascript_uri": "#!/usr/bin/env bash\n/usr/bin/chromium 'javascript:alert(1)'\n",
+            }
+            for name, content in dirty_cases.items():
+                with self.subTest(shell_case=name):
+                    dirty_sh = tmp / f"{name}.sh"
+                    dirty_sh.write_text(content, encoding="utf-8")
+                    rep = audit_readonly_shell_scripts([dirty_sh])
+                    self.assertFalse(rep.passed, f"Shell auditor failed to catch {name}")
+                    self.assertGreater(len(rep.violations), 0)
 
 
 if __name__ == "__main__":

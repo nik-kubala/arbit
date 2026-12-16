@@ -32,6 +32,7 @@ from .cdp import (
     ReadOnlyCdpPage,
     assert_cdp_port_allowed,
     assert_safe_chrome_args,
+    assert_safe_navigation_url,
     detect_chrome_binary,
     launch_readonly_cdp_browser,
 )
@@ -88,6 +89,7 @@ from .safety_audit import (
     audit_file,
     audit_python_source,
     audit_readonly_package,
+    audit_readonly_shell_scripts,
 )
 from .selectors import (
     BOOKMAKER_SELECTOR_SPECS,
@@ -169,9 +171,11 @@ __all__ = [
     "assert_cdp_port_allowed",
     "assert_readonly_pilot_locks",
     "assert_safe_chrome_args",
+    "assert_safe_navigation_url",
     "audit_file",
     "audit_python_source",
     "audit_readonly_package",
+    "audit_readonly_shell_scripts",
     "build_storno_policy_summary",
     "detect_access_gate",
     "detect_chrome_binary",

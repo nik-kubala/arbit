@@ -13,13 +13,16 @@ Hard architectural guarantee:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import html.parser
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -80,6 +83,112 @@ DEFAULT_CHROME_CANDIDATES: tuple[str, ...] = (
 
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def assert_safe_navigation_url(url: Any, *, allow_about_blank: bool = False) -> str:
+    """Enforce strict http(s):// navigation URLs with non-empty host and zero embedded creds.
+
+    When ``allow_about_blank=True`` (used solely for initial ``Target.createTarget`` blank tab
+    creation), exact ``"about:blank"`` is also permitted. Every other scheme, opaque URL,
+    control character, missing hostname, invalid port, or embedded username/password fails
+    closed with ``ReadOnlyLockViolationError``.
+    """
+    if not isinstance(url, str) or not url:
+        raise ReadOnlyLockViolationError(
+            "Navigation URL must be a non-empty http:// or https:// string"
+        )
+    if _URL_CTRL_RE.search(url) or url != url.strip():
+        raise ReadOnlyLockViolationError(
+            "Navigation URL must not contain control characters or surrounding whitespace"
+        )
+    if allow_about_blank and url == "about:blank":
+        return url
+
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ReadOnlyLockViolationError(
+            f"Forbidden navigation URL scheme {scheme!r}: only http:// and https:// are permitted"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ReadOnlyLockViolationError(
+            "Navigation URL must not contain embedded credentials"
+        )
+    if not parsed.hostname:
+        raise ReadOnlyLockViolationError(
+            f"Navigation URL missing hostname: {sanitize_text(url)!r}"
+        )
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ReadOnlyLockViolationError(
+            f"Navigation URL has invalid port: {sanitize_text(url)!r}"
+        ) from None
+    return url
+
+
+def _atomic_write_bytes_0600(path: str | Path, data: bytes) -> Path:
+    """Atomically write ``data`` to ``path`` with mode ``0600``, rejecting symlink targets."""
+    out_path = Path(path)
+
+    def _reject_unsafe_existing_target() -> None:
+        try:
+            st = os.lstat(out_path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing to write to symlink target: {out_path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing to write to non-regular target: {out_path}")
+
+    _reject_unsafe_existing_target()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    tmp_path: Optional[Path] = None
+    fd = -1
+    for _ in range(8):
+        cand = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{secrets.token_hex(12)}"
+        try:
+            fd = os.open(str(cand), open_flags, 0o600)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if fd < 0 or tmp_path is None:
+        raise OSError(errno.EEXIST, f"Failed to allocate unique temp file for {out_path}")
+
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _reject_unsafe_existing_target()
+        os.replace(str(tmp_path), str(out_path))
+        tmp_path = None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
+    return out_path
 
 _BLOCK_TAGS: frozenset[str] = frozenset(
     {
@@ -334,6 +443,12 @@ class ReadOnlyCdpClient:
             raise ReadOnlyLockViolationError(
                 f"CDP method {method!r} is forbidden in strictly read-only Phase B mode"
             )
+        if method == "Page.navigate":
+            nav_url = params.get("url") if isinstance(params, Mapping) else None
+            assert_safe_navigation_url(nav_url, allow_about_blank=False)
+        elif method == "Target.createTarget":
+            target_url = params.get("url") if isinstance(params, Mapping) else None
+            assert_safe_navigation_url(target_url, allow_about_blank=True)
         req_id = self._next_id
         self._next_id += 1
         payload: dict[str, Any] = {"id": req_id, "method": method}
@@ -705,6 +820,7 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
 
     def goto(self, url: str, *, timeout_ms: int = 25000) -> dict[str, Any]:
         """Navigate strictly read-only to ``url`` and capture main-document HTTP metadata."""
+        assert_safe_navigation_url(url, allow_about_blank=False)
         self._invalidate_doc_cache()
         self._client.drain_events()
 
@@ -923,15 +1039,7 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
         raw_b64 = str(res.get("data") or "")
         data = base64.b64decode(raw_b64)
         if path is not None:
-            out_path = Path(path)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            try:
-                os.chmod(str(out_path), 0o600)
-            except OSError:
-                pass
+            _atomic_write_bytes_0600(path, data)
         return data
 
     def close(self) -> None:
@@ -1280,8 +1388,10 @@ __all__ = [
     "ReadOnlyCdpFrame",
     "ReadOnlyCdpLocator",
     "ReadOnlyCdpPage",
+    "_atomic_write_bytes_0600",
     "assert_cdp_port_allowed",
     "assert_safe_chrome_args",
+    "assert_safe_navigation_url",
     "detect_chrome_binary",
     "launch_readonly_cdp_browser",
 ]

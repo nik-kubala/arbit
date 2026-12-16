@@ -20,6 +20,7 @@ Hard safety guarantees:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -38,8 +39,10 @@ from ..storno import canonical_bookmaker
 from .cdp import (
     DEFAULT_CDP_PORT,
     RESERVED_CDP_PORTS,
+    _atomic_write_bytes_0600,
     assert_cdp_port_allowed,
     assert_safe_chrome_args,
+    assert_safe_navigation_url,
     detect_chrome_binary,
     launch_readonly_cdp_browser,
 )
@@ -66,6 +69,22 @@ PREFILL_PROXY_FAIL_CLOSED_ENV: str = "PREFILL_PROXY_FAIL_CLOSED"
 PHASE_B_RO_CDP_PORT_ENV: str = "PHASE_B_RO_CDP_PORT"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_FORBIDDEN_LOCAL_HOSTNAMES: frozenset[str] = frozenset(
+    {"localhost", "ip6-localhost", "ip6-loopback"}
+)
+_FORBIDDEN_PROXY_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
 _FALSEY_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _HOST_RE = re.compile(r"^[a-zA-Z0-9._:-]+$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -137,6 +156,48 @@ def _looks_like_placeholder(value: str) -> bool:
     return any(marker in low for marker in _PLACEHOLDER_MARKERS)
 
 
+def _assert_production_proxy_host(canonical_book: str, host: str) -> None:
+    """Reject loopback, RFC1918 private, link-local, and unspecified proxy hosts in prod mode."""
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    low = bare.rstrip(".").lower()
+    if (
+        low in _FORBIDDEN_LOCAL_HOSTNAMES
+        or low.endswith(".localhost")
+        or low.endswith(".local")
+    ):
+        raise ReadOnlyProxyConfigError(
+            f"Proxy entry for {canonical_book} forbids local/loopback host {host!r} in production mode"
+        )
+    if bare.isdigit():
+        raise ReadOnlyProxyConfigError(
+            f"Proxy entry for {canonical_book} forbids ambiguous integer host {host!r} in production mode"
+        )
+    try:
+        ip_obj = ipaddress.ip_address(bare)
+    except ValueError:
+        parts = [p for p in bare.split(".") if p]
+        if parts and all(_NUMERIC_LABEL_RE.fullmatch(p) for p in parts):
+            raise ReadOnlyProxyConfigError(
+                f"Proxy entry for {canonical_book} forbids non-canonical numeric host {host!r} in production mode"
+            ) from None
+        return
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or any(ip_obj in net for net in _FORBIDDEN_PROXY_NETWORKS if ip_obj.version == net.version)
+    ):
+        raise ReadOnlyProxyConfigError(
+            f"Proxy entry for {canonical_book} forbids loopback/private/link-local/unspecified "
+            f"host {host!r} in production mode"
+        )
+
+
 def _validate_proxy_fields(
     canonical_book: str,
     *,
@@ -145,6 +206,8 @@ def _validate_proxy_fields(
     port_raw: Any,
     username: Any,
     password: Any,
+    allow_local_proxy: bool = False,
+    allow_unauth_proxy: bool = False,
 ) -> ProxyRoute:
     if not isinstance(scheme_raw, str) or scheme_raw.strip().lower() not in ("http", "https"):
         raise ReadOnlyProxyConfigError(
@@ -162,6 +225,8 @@ def _validate_proxy_fields(
             f"Proxy entry for {canonical_book} has missing, invalid, or placeholder host"
         )
     host = host_raw.strip()
+    if not allow_local_proxy:
+        _assert_production_proxy_host(canonical_book, host)
 
     if isinstance(port_raw, bool) or not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
         raise ReadOnlyProxyConfigError(
@@ -171,6 +236,10 @@ def _validate_proxy_fields(
     if (username is None) != (password is None):
         raise ReadOnlyProxyConfigError(
             f"Proxy entry for {canonical_book} must specify both username and password or neither"
+        )
+    if not allow_unauth_proxy and (username is None or password is None):
+        raise ReadOnlyProxyConfigError(
+            f"Proxy entry for {canonical_book} requires non-empty username and password in production mode"
         )
     if username is not None and password is not None:
         if (
@@ -203,7 +272,13 @@ def _validate_proxy_fields(
     )
 
 
-def _parse_proxy_url_string(canonical_book: str, raw_url: str) -> ProxyRoute:
+def _parse_proxy_url_string(
+    canonical_book: str,
+    raw_url: str,
+    *,
+    allow_local_proxy: bool = False,
+    allow_unauth_proxy: bool = False,
+) -> ProxyRoute:
     s = raw_url.strip()
     if not s or s.lower() == "direct":
         raise ReadOnlyProxyConfigError(f"DIRECT or empty proxy string forbidden for {canonical_book}")
@@ -229,14 +304,27 @@ def _parse_proxy_url_string(canonical_book: str, raw_url: str) -> ProxyRoute:
         port_raw=port,
         username=username,
         password=password,
+        allow_local_proxy=allow_local_proxy,
+        allow_unauth_proxy=allow_unauth_proxy,
     )
 
 
-def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
+def _parse_proxy_entry(
+    canonical_book: str,
+    entry: Any,
+    *,
+    allow_local_proxy: bool = False,
+    allow_unauth_proxy: bool = False,
+) -> ProxyRoute:
     if entry is None:
         raise ReadOnlyProxyConfigError(f"Proxy entry for {canonical_book} is null (direct forbidden)")
     if isinstance(entry, str):
-        return _parse_proxy_url_string(canonical_book, entry)
+        return _parse_proxy_url_string(
+            canonical_book,
+            entry,
+            allow_local_proxy=allow_local_proxy,
+            allow_unauth_proxy=allow_unauth_proxy,
+        )
     if not isinstance(entry, Mapping):
         raise ReadOnlyProxyConfigError(
             f"Proxy entry for {canonical_book} must be a JSON object or http(s):// proxy URL string"
@@ -250,7 +338,12 @@ def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
             )
 
     if "url" in entry and isinstance(entry.get("url"), str) and "host" not in entry:
-        return _parse_proxy_url_string(canonical_book, entry["url"])
+        return _parse_proxy_url_string(
+            canonical_book,
+            entry["url"],
+            allow_local_proxy=allow_local_proxy,
+            allow_unauth_proxy=allow_unauth_proxy,
+        )
 
     return _validate_proxy_fields(
         canonical_book,
@@ -259,14 +352,25 @@ def _parse_proxy_entry(canonical_book: str, entry: Any) -> ProxyRoute:
         port_raw=entry.get("port"),
         username=entry.get("username"),
         password=entry.get("password"),
+        allow_local_proxy=allow_local_proxy,
+        allow_unauth_proxy=allow_unauth_proxy,
     )
 
 
-def load_and_validate_proxy_route(proxy_config_path: str | Path, bookmaker: str) -> ProxyRoute:
+def load_and_validate_proxy_route(
+    proxy_config_path: str | Path,
+    bookmaker: str,
+    allow_unauth_or_local_proxy: bool = False,
+    *,
+    _allow_local_proxy_only: bool = False,
+) -> ProxyRoute:
     """Load, permission-check (``<= 0600``), normalize, and validate a bookmaker proxy route.
 
     Strictly forbids ``default`` / ``_default`` wildcards, ``direct`` mode, placeholders,
     duplicate alias keys, symlinks, and FIFOs (via ``O_NONBLOCK`` + ``S_ISREG``).
+    In default production mode (``allow_unauth_or_local_proxy=False``), requires non-empty
+    username & password AND rejects loopback, RFC1918 private, link-local, and unspecified
+    proxy hosts.
     """
     canonical_book = canonical_bookmaker(bookmaker)
     if canonical_book not in ALL_READONLY_BOOKMAKERS:
@@ -333,7 +437,12 @@ def load_and_validate_proxy_route(proxy_config_path: str | Path, bookmaker: str)
             f"Proxy config {path} missing explicit entry for bookmaker {canonical_book!r} (no direct or wildcard fallback)"
         )
 
-    return _parse_proxy_entry(canonical_book, normalized_entries[canonical_book])
+    return _parse_proxy_entry(
+        canonical_book,
+        normalized_entries[canonical_book],
+        allow_local_proxy=bool(allow_unauth_or_local_proxy or _allow_local_proxy_only),
+        allow_unauth_proxy=bool(allow_unauth_or_local_proxy),
+    )
 
 
 def preflight_proxy_tcp(route: ProxyRoute, *, timeout_s: float = 5.0) -> None:
@@ -374,11 +483,8 @@ def build_offline_fixture_chrome_args() -> tuple[str, ...]:
 
 
 def _validate_offline_fixture_url(url: str) -> None:
+    assert_safe_navigation_url(url, allow_about_blank=False)
     parts = urlsplit(url)
-    if parts.scheme.lower() not in ("http", "https"):
-        raise ReadOnlyProxyConfigError(
-            f"--offline-fixture requires http:// or https:// loopback URL, got scheme {parts.scheme!r}"
-        )
     host = (parts.hostname or "").lower()
     if host not in _LOOPBACK_HOSTS:
         raise ReadOnlyProxyConfigError(
@@ -387,16 +493,8 @@ def _validate_offline_fixture_url(url: str) -> None:
 
 
 def _write_private_json(path: str | Path, payload: Mapping[str, Any]) -> None:
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(sanitize_payload(payload), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(raw)
-    try:
-        os.chmod(str(out_path), 0o600)
-    except OSError:
-        pass
+    _atomic_write_bytes_0600(path, raw)
 
 
 def _load_prefill_relay():
@@ -419,6 +517,7 @@ def _run_cdp_probe(
     allowed_frame_origins: Optional[Sequence[str]],
     screenshot_out: Optional[str],
 ) -> ReadOnlyProbeReport:
+    assert_safe_navigation_url(url, allow_about_blank=False)
     with launch_readonly_cdp_browser(
         chrome_bin=chrome_bin,
         cdp_port=cdp_port,
@@ -453,6 +552,7 @@ def _run_playwright_probe(
     allowed_frame_origins: Optional[Sequence[str]],
     screenshot_out: Optional[str],
 ) -> ReadOnlyProbeReport:
+    assert_safe_navigation_url(url, allow_about_blank=False)
     from playwright.sync_api import sync_playwright
 
     binary = detect_chrome_binary(chrome_bin)
@@ -511,13 +611,8 @@ def _run_playwright_probe(
                 allowed_frame_origins=allowed_frame_origins,
             )
             if screenshot_out:
-                out_path = Path(screenshot_out)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(out_path), full_page=True)
-                try:
-                    os.chmod(str(out_path), 0o600)
-                except OSError:
-                    pass
+                png_bytes = page.screenshot(full_page=True)
+                _atomic_write_bytes_0600(screenshot_out, png_bytes)
             return report
         finally:
             if page is not None:
@@ -621,6 +716,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run Chromium headed (for Xvfb :99 pilot sessions; default is headless).",
     )
+    parser.add_argument(
+        "--allow-loopback-proxy-for-test",
+        action="store_true",
+        help="Test-only opt-in permitting loopback/local proxy hosts (still requires auth; forbidden in production).",
+    )
     return parser
 
 
@@ -639,7 +739,9 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                 f"Unsupported bookmaker {args.bookmaker!r}; expected one of {ALL_READONLY_BOOKMAKERS}"
             )
         spec = get_selector_spec(canonical_book)
-        target_url = args.url or spec.default_probe_url
+        target_url = args.url if args.url is not None else spec.default_probe_url
+        # 2. Enforce strict http(s):// navigation URL in ALL modes (including --dry-run-preflight & --offline-fixture).
+        assert_safe_navigation_url(target_url, allow_about_blank=False)
 
         if args.cdp_port is not None:
             cdp_port = assert_cdp_port_allowed(int(args.cdp_port))
@@ -668,7 +770,11 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                     "Proxy config is required for non-offline inspection "
                     f"(pass --proxy-config or set {PHASE_B_PROXY_CONFIG_ENV})"
                 )
-            route = load_and_validate_proxy_route(proxy_cfg_path, canonical_book)
+            route = load_and_validate_proxy_route(
+                proxy_cfg_path,
+                canonical_book,
+                _allow_local_proxy_only=bool(args.allow_loopback_proxy_for_test),
+            )
             preflight_proxy_tcp(route)
 
         if args.dry_run_preflight:
