@@ -48,7 +48,7 @@ def test_full_pass_prunes_disappeared_markets_prevents_ghosts():
     _feed(src, full2)
     after = _fixtures(src)[AB]
     ids = {m.id.split(":", 1)[1] for m in after.markets}
-    assert ids == {"mkt88000001", "mkt88000016", "mkt88000018"}, ids
+    assert ids == {"mkt88000001", "mkt88000016:hcp=-0.5", "mkt88000018:total=2.5"}, ids
     assert all(m.confirmed_at == FULL_AT + 30.0 for m in after.markets)
 
     # Prázdne group=[] v novšom Q_FULL (všetky trhy stiahnuté) vyčistí staré trhy
@@ -83,7 +83,7 @@ def test_detail_and_light_passes_never_prune_sibling_markets():
     assert len(after_detail.markets) == 12
     by_id = {m.id.split(":", 1)[1]: m for m in after_detail.markets}
     assert by_id["mkt88000001"].confirmed_at == FULL_AT + 20.0
-    assert by_id["mkt88000018"].confirmed_at == 1795500029.5
+    assert by_id["mkt88000018:total=2.5"].confirmed_at == 1795500029.5
 
     light = copy.deepcopy(_item(light=True, fid=AB))
     light["started_at"] = FULL_AT + 40.0
@@ -91,7 +91,7 @@ def test_detail_and_light_passes_never_prune_sibling_markets():
     _feed(src, light)
     after_light = _fixtures(src)[AB]
     assert len(after_light.markets) == 12
-    assert next(m for m in after_light.markets if m.id.endswith(":mkt88000018")).confirmed_at == 1795500029.5
+    assert next(m for m in after_light.markets if m.id.endswith(":mkt88000018:total=2.5")).confirmed_at == 1795500029.5
 
 
 def test_out_of_order_full_pass_never_prunes_or_overwrites_newer_observations():
@@ -142,7 +142,7 @@ def test_out_of_order_full_pass_never_prunes_or_overwrites_newer_observations():
     src.resync(SOURCE)
     ids_t50 = {m.id.split(":", 1)[1] for m in _fixtures(src)[AB].markets}
     assert "mkt88999999" in ids_t50, "trh s m_order (90) > order (50) musí prežiť"
-    assert "mkt88000018" not in ids_t50, "starší neprítomný trh (29.5 <= 50) sa odreže"
+    assert "mkt88000018:total=2.5" not in ids_t50, "starší neprítomný trh (29.5 <= 50) sa odreže"
 
     # Novší Q_FULL na T=FULL_AT+95 (>= 90) bez mkt88999999 ho už čisto odreže
     full_t95 = _clone_full_with_markets({88000001}, started_at=FULL_AT + 95.0, captured_at=FULL_AT + 96.0)
