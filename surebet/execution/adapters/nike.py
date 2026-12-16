@@ -161,7 +161,9 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         ".selection-name",
     ),
     betslip_odds=(
+        '[data-atid="te-pick-odds"]',
         '[data-atid="ts-pick-odd"]',
+        '[data-atid="te-submit-odds"]',
         '[data-atid="n1-bet-odd"]',
         ".pick-odd",
         ".odds-value",
@@ -177,10 +179,11 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_empty_markers=(".te-empty .te-empty-text", ".te-empty", '[data-atid="te-empty"]'),
     betslip_empty_texts=("Váš tiket je prázdny",),
     betslip_count=('[data-atid="te-slip-count"]',),
-    betslip_remove_marker=('[data-atid="ts-pick-remove"]',),
-    betslip_clear_button=('[data-atid="te-clear-slip"]', '[data-atid="ts-clear-all"]'),
+    betslip_remove_marker=('[data-atid="te-pick-close-button"]', '[data-atid="ts-pick-remove"]'),
+    betslip_clear_button=('[data-atid="te-clear-button"]', '[data-atid="te-pick-close-button"]', '[data-atid="te-clear-slip"]', '[data-atid="ts-clear-all"]'),
     betslip_stake_input=('input[data-atid="te-simple-stake-input"]',),
     betslip_payout=(
+        '[data-atid="te-submit-win"]',
         '[data-atid="te-simple-possible-win"]',
         '[data-atid="te-simple-payout"]',
         '[data-atid="te-potential-win"]',
@@ -196,6 +199,8 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         "[data-stake-cap]",
     ),
     submit_button=(
+        'div#TeStickySubmit [data-atid="te-submit-button"]',
+        '[data-atid="te-submit-button"]',
         'div#TeStickySubmit [data-atid="te-submit"]',
         '[data-atid="te-submit"]',
     ),
@@ -396,6 +401,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         prematch_rows = self._driver.query_all('[data-game-state="PREMATCH"]')
         if prematch_rows:
             matched: list[BrowserElement] = []
+            seen_nodes: set[Any] = set()
             for row in prematch_rows:
                 if not row.is_visible():
                     continue
@@ -425,16 +431,23 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 for box in boxes:
                     if not box.is_visible() or _is_unsafe_control(box):
                         continue
+                    box_key = getattr(box, "_node_id", None)
+                    if box_key is not None and box_key in seen_nodes:
+                        continue
                     if selection_id:
                         box_sid = box.get_attribute("data-selection-id") or box.get_attribute("data-id")
                         if box_sid and box_sid.strip() == selection_id.strip():
                             matched.append(box)
+                            if box_key is not None:
+                                seen_nodes.add(box_key)
                             continue
                         if box_sid and box_sid.strip() != selection_id.strip():
                             continue
                     lbl = _first_element_text(box, self._selectors.selection_label_subselectors)
                     if lbl and _norm_ci(lbl) == target_sel:
                         matched.append(box)
+                        if box_key is not None:
+                            seen_nodes.add(box_key)
                     elif self._selection_matches_target(
                         box,
                         market=market,
@@ -443,6 +456,8 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                         market_id=market_id,
                     ):
                         matched.append(box)
+                        if box_key is not None:
+                            seen_nodes.add(box_key)
             if matched:
                 return '[data-game-state="PREMATCH"] a[data-atid="n1-bet-box"]', matched
 

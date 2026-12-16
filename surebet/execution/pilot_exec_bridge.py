@@ -935,6 +935,11 @@ def arb_opp_to_pilot_opportunity(
             or _safe_https_url(lg.get("event_link"))
             or _safe_https_url(lg.get("url"))
         )
+        fid_str = str(lg.get("fixture") or "").strip()
+        if match_url and cbm == PILOT_LEG1_BOOKMAKER and "ifortuna.sk/" in match_url and "filter=" not in match_url:
+            match_url = f"{match_url}{'&' if '?' in match_url else '?'}filter=all&tab=offer"
+        elif cbm == PILOT_LEG2_BOOKMAKER and fid_str.isdigit() and (not match_url or "/tipovanie/zapas/" not in match_url):
+            match_url = f"https://www.nike.sk/tipovanie/zapas/{fid_str}"
         sem = dict(lg["semantics"]) if isinstance(lg.get("semantics"), Mapping) else None
         legs_out.append(
             PilotLegInput(

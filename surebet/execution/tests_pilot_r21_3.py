@@ -559,6 +559,20 @@ class TestPilotR213Integration(unittest.TestCase):
     def test_non_fortuna_nike_opportunities_ignored_and_skip_classifier(self) -> None:
         now = time.time()
         opp = _make_skjern_opp(now)
+        # Verify FortunaSK & NikeSK match URL normalization on raw ArbSearch payloads
+        opp_norm = _make_skjern_opp(now)
+        opp_norm["legs"][0]["hud_event_url"] = "https://www.ifortuna.sk/stavkovanie/futbal/test-match"
+        opp_norm["legs"][1]["hud_event_url"] = None
+        opp_norm["legs"][1]["fixture"] = "1019414126"
+        conv = arb_opp_to_pilot_opportunity(opp_norm, now_ts=now)
+        self.assertIsNotNone(conv)
+        assert conv is not None
+        self.assertEqual(
+            conv.legs[0].match_url,
+            "https://www.ifortuna.sk/stavkovanie/futbal/test-match?filter=all&tab=offer",
+        )
+        self.assertEqual(conv.legs[1].match_url, "https://www.nike.sk/tipovanie/zapas/1019414126")
+
         opp["legs"][0]["bookmaker"] = "Tipos"
         self.assertIsNone(arb_opp_to_pilot_opportunity(opp, now_ts=now))
         self.assertEqual(classify_skip_reason(["identity_unverified"])[0], "diagnostic_identity")

@@ -2569,5 +2569,200 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
             self.assertGreater(hs["elapsed_ms"], session.steps[0]["elapsed_ms"])
 
 
+class TestR213LiveDomSelectors(unittest.TestCase):
+    """Regression tests pinned to real live proxmox2 FortunaSK & NikeSK DOM captures (R21.3)."""
+
+    def test_fortuna_collapsed_card_expansion_live_payout_and_placement_button(self) -> None:
+        state: dict[str, Any] = {"card_clicks": 0, "selection_clicks": 0, "submit_clicks": 0}
+        driver = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie/futbal/anglicko/crystal-palace-sunderland?filter=all&tab=offer",
+            title="Crystal Palace - Sunderland | Fortuna",
+        )
+        financial_el = FakeElement(text="Celkový kurz:\n2.16\nMožná výhra:\n0,00 €")
+        stake_el = FakeElement(
+            value="",
+            attrs={"data-test": "betslip-payin-input", "type": "text"},
+            bbox=BoundingBox(50, 40, 40, 20),
+        )
+
+        def _on_fill(_el: FakeElement, val: str) -> None:
+            win = (Decimal(val) * Decimal("2.16")).quantize(Decimal("0.01"))
+            financial_el.text = f"Celkový kurz:\n2.16\nMožná výhra:\n{win:.2f} €".replace(".", ",")
+
+        stake_el.on_fill = _on_fill
+        leg_el = FakeElement(
+            text=(
+                "dnes 20:30\nCrystal Palace - Sunderland\n"
+                "Počet gólov 2.5: Menej ako 2.5\n2.16\n"
+                "Futbal / Anglicko - EFL Cup štvrťfinále"
+            ),
+            attrs={"data-test": "betslip-leg"},
+            children={"[data-selection-id]": [FakeElement(attrs={"data-selection-id": "ufo:opt:1yk-008-02g-01"})]},
+        )
+
+        def _on_submit(_el: FakeElement) -> None:
+            state["submit_clicks"] += 1
+
+        placement_btn = FakeElement(
+            text="STAVIŤ 5,00 €",
+            attrs={"data-test": "betslip-placement-button", "type": "button"},
+            bbox=BoundingBox(60, 50, 60, 24),
+            on_click=_on_submit,
+        )
+
+        def _on_pick(_el: FakeElement) -> None:
+            state["selection_clicks"] += 1
+            driver.elements['[data-test="betslip-leg"]'] = [leg_el]
+            driver.elements['input[data-test="betslip-payin-input"]'] = [stake_el]
+            driver.elements[".betslip-financial"] = [financial_el]
+            driver.elements['[data-test="betslip-placement-button"]'] = [placement_btn]
+
+        odds_btn = FakeElement(
+            text="Menej ako 2.5\n2.16",
+            attrs={
+                "data-id": "ufo:opt:1yk-008-02g-01",
+                "aria-label": "Menej ako 2.5: 2.16",
+            },
+            children={".odds-button__value-current": [FakeElement(text="2.16")]},
+            bbox=BoundingBox(25, 25, 40, 20),
+            on_click=_on_pick,
+        )
+
+        def _on_expand(_el: FakeElement) -> None:
+            state["card_clicks"] += 1
+            driver.elements['div.match-detail-card[aria-expanded="false"]'] = []
+            driver.elements['button.odds-button[data-id="ufo:opt:1yk-008-02g-01"]'] = [odds_btn]
+
+        card_h2 = FakeElement(text="Počet gólov", bbox=BoundingBox(10, 10, 80, 20), on_click=_on_expand)
+        collapsed_card = FakeElement(
+            text="Počet gólov",
+            attrs={"aria-expanded": "false", "aria-label": "Počet gólov"},
+            children={"h2": [card_h2]},
+        )
+
+        driver.elements = {
+            "body": [FakeElement(text="Crystal Palace - Sunderland Počet gólov")],
+            "div#user-box-view": [FakeElement(text="VKLAD 25,00 €")],
+            "div#user-box-view a.user-box-balance": [FakeElement(text="25,00 €")],
+            'div.match-detail-card[aria-expanded="false"]': [collapsed_card],
+        }
+
+        adapter = FortunaSKAdapter(driver, poll_interval_s=0.01)
+        prep = adapter.prepare_leg(
+            "https://www.ifortuna.sk/stavkovanie/futbal/anglicko/crystal-palace-sunderland?filter=all&tab=offer",
+            "Počet gólov 2.5",
+            "Menej ako 2.5",
+            5,
+            Decimal("2.10"),
+            selection_id="ufo:opt:1yk-008-02g-01",
+            leg="LEG1",
+        )
+        self.assertTrue(prep.ready, f"Expected READY, got {prep.status}: {prep.reason}")
+        self.assertEqual(state["card_clicks"], 1)
+        self.assertEqual(state["selection_clicks"], 1)
+        self.assertEqual(prep.observed_odds, Decimal("2.16"))
+        self.assertEqual(prep.potential_payout_cents, 1080)
+        self.assertEqual(prep.submit_selector, '[data-test="betslip-placement-button"]')
+
+        halt = adapter.submit_leg(prep, dry_run=True, leg="LEG1")
+        self.assertEqual(halt.status, AdapterSubmitStatus.DRY_RUN_HALT)
+        self.assertEqual(state["submit_clicks"], 0)
+
+    def test_nike_live_te_selectors_and_nested_prematch_dedup(self) -> None:
+        state: dict[str, Any] = {"selection_clicks": 0, "submit_clicks": 0}
+        driver = FakeDriver(
+            url="https://www.nike.sk/tipovanie/zapas/1019414126",
+            title="Crystal Palace - Sunderland | Niké",
+        )
+        payout_el = FakeElement(text="0,00 €")
+        stake_el = FakeElement(
+            value="",
+            attrs={"data-atid": "te-simple-stake-input", "type": "text"},
+            bbox=BoundingBox(50, 40, 40, 20),
+        )
+        leg_odds_el = FakeElement(text="2.14")
+
+        def _on_fill(_el: FakeElement, val: str) -> None:
+            win = (Decimal(val) * Decimal("2.14")).quantize(Decimal("0.01"))
+            payout_el.text = f"{win:.2f} €".replace(".", ",")
+
+        stake_el.on_fill = _on_fill
+        leg_el = FakeElement(
+            text="Crystal Palace - Sunderland\nmenej ako 2.5\n2.14",
+            attrs={"id": "te-pick-simple-971097034-50"},
+            children={'[data-atid="te-pick-odds"]': [leg_odds_el]},
+        )
+
+        def _on_submit(_el: FakeElement) -> None:
+            state["submit_clicks"] += 1
+
+        submit_btn = FakeElement(
+            text="Podať tiket",
+            attrs={"data-atid": "te-submit-button", "type": "button"},
+            bbox=BoundingBox(60, 50, 40, 24),
+            on_click=_on_submit,
+        )
+
+        def _on_pick(_el: FakeElement) -> None:
+            state["selection_clicks"] += 1
+            driver.elements[".te-empty .te-empty-text"] = []
+            driver.elements['[data-atid="ts-pick-view"]'] = [leg_el]
+            driver.elements['input[data-atid="te-simple-stake-input"]'] = [stake_el]
+            driver.elements['[data-atid="te-submit-win"]'] = [payout_el]
+            driver.elements['[data-atid="te-submit-button"]'] = [submit_btn]
+
+        shared_box = FakeElement(
+            text="menej ako 2.5\n2.14",
+            attrs={"data-atid": "n1-bet-box"},
+            children={
+                ".bet-left": [FakeElement(text="menej ako 2.5")],
+                '[data-atid="n1-bet-odd"]': [FakeElement(text="2.14")],
+            },
+            bbox=BoundingBox(25, 25, 40, 20),
+            on_click=_on_pick,
+        )
+        # Simulate live NikeSK nested [data-game-state="PREMATCH"] rows returning the same DOM node twice.
+        setattr(shared_box, "_node_id", 4242)
+        outer_row = FakeElement(
+            text="Počet gólov 2.5 | menej ako 2.5 2.14",
+            attrs={"data-game-state": "PREMATCH", "title": "Bet ID: 971097034"},
+            children={'a[data-atid="n1-bet-box"]': [shared_box]},
+        )
+        inner_row = FakeElement(
+            text="menej ako 2.5 2.14",
+            attrs={"data-game-state": "PREMATCH", "title": "Bet ID: 971097034"},
+            children={'a[data-atid="n1-bet-box"]': [shared_box]},
+        )
+
+        driver.elements = {
+            "body": [FakeElement(text="Crystal Palace - Sunderland menej ako 2.5 2.14")],
+            '[data-atid="infobox-username"]': [FakeElement(text="player")],
+            '[data-atid="infobox-balance"]': [FakeElement(text="40,00 €")],
+            ".te-empty .te-empty-text": [FakeElement(text="Váš tiket je prázdny")],
+            '[data-game-state="PREMATCH"]': [outer_row, inner_row],
+        }
+
+        adapter = NikeSKAdapter(driver, poll_interval_s=0.01)
+        prep = adapter.prepare_leg(
+            "https://www.nike.sk/tipovanie/zapas/1019414126",
+            "Počet gólov 2.5",
+            "menej ako 2.5",
+            5,
+            Decimal("2.10"),
+            market_id="971097034",
+            selection_id="50",
+            leg="LEG2",
+        )
+        self.assertTrue(prep.ready, f"Expected READY, got {prep.status}: {prep.reason}")
+        self.assertEqual(state["selection_clicks"], 1)
+        self.assertEqual(prep.observed_odds, Decimal("2.14"))
+        self.assertEqual(prep.potential_payout_cents, 1070)
+        self.assertEqual(prep.submit_selector, '[data-atid="te-submit-button"]')
+
+        halt = adapter.submit_leg(prep, dry_run=True, leg="LEG2")
+        self.assertEqual(halt.status, AdapterSubmitStatus.DRY_RUN_HALT)
+        self.assertEqual(state["submit_clicks"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

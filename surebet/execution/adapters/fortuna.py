@@ -183,8 +183,9 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_empty_markers=('[data-test="betslip-empty"]', ".betslip-empty"),
     betslip_empty_texts=("Tiket je prázdny",),
     betslip_count=('[data-test="betslip-count"]',),
-    betslip_remove_marker=('[data-test="betslip-leg-remove"]',),
+    betslip_remove_marker=('[data-test="betslip-leg-remove-button"]', '[data-test="betslip-leg-remove"]'),
     betslip_clear_button=(
+        '[data-test="betslip-leg-remove-button"]',
         'button[data-test="betslip-clear-open-button"]',
         '[data-test="betslip-clear"]',
         '[data-test="betslip-remove-all"]',
@@ -207,7 +208,7 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
         ".max-stake-banner",
         "[data-stake-cap]",
     ),
-    submit_button=('[data-test="betslip-submit"]',),
+    submit_button=('[data-test="betslip-placement-button"]', '[data-test="betslip-submit"]'),
     # Post-submit receipt & rejection (provisional authenticated)
     ticket_receipt=(
         '[data-test="ticket-receipt"]',
@@ -622,6 +623,47 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             market_id=market_id,
         )
 
+    def _expand_collapsed_market_card(self, *, market: str) -> bool:
+        """Expand a collapsed live FortunaSK ``div.match-detail-card[aria-expanded="false"]`` accordion."""
+        target = _norm_ci(market)
+        if not target:
+            return False
+        # Strip trailing numeric line from market name (e.g. "Počet gólov 2.5" -> "počet gólov")
+        base_target = re.sub(r"\s+[+-]?\d+(?:[.,]\d+)?\s*$", "", target).strip()
+        cards = self._driver.query_all('div.match-detail-card[aria-expanded="false"]')
+        if not cards:
+            return False
+        exact_hit = None
+        prefix_hit = None
+        for card in cards:
+            if not card.is_visible():
+                continue
+            lbl = _norm_ci(card.get_attribute("aria-label"))
+            if not lbl:
+                h2s = card.query_all("h2")
+                if h2s:
+                    lbl = _norm_ci(h2s[0].inner_text())
+            if not lbl:
+                continue
+            if lbl == target or (base_target and lbl == base_target):
+                exact_hit = card
+                break
+            if prefix_hit is None and (target.startswith(lbl + " ") or (base_target and lbl.startswith(base_target))):
+                prefix_hit = card
+        chosen = exact_hit or prefix_hit
+        if chosen is None:
+            return False
+        hdrs = [el for el in chosen.query_all("h2") if el.is_visible()]
+        click_target = hdrs[0] if hdrs else chosen
+        if _is_unsafe_control(click_target):
+            return False
+        try:
+            click_target.click()
+            self._driver.wait_ms(550)
+            return True
+        except Exception:
+            return False
+
     def _find_selection_candidates(
         self,
         *,
@@ -645,7 +687,56 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             event_name=event_name,
         )
         filtered = [el for el in candidates if self._is_fortuna_button_selectable(el)]
+        if filtered:
+            return sel_css, filtered
+        # R21.3 live DOM: FortunaSK collapses markets below top-6 with aria-expanded="false".
+        # Safely expand matching market accordion card once and re-query.
+        if self._expand_collapsed_market_card(market=market):
+            if selection_id:
+                safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
+                sel = f'button.odds-button[data-id="{safe_id}"]'
+                matches = [el for el in self._driver.query_all(sel) if self._is_fortuna_button_selectable(el)]
+                if matches:
+                    return sel, matches
+            sel_css2, candidates2 = super()._find_selection_candidates(
+                market=market,
+                selection=selection,
+                selection_id=selection_id,
+                market_id=market_id,
+                event_name=event_name,
+            )
+            return sel_css2, [el for el in candidates2 if self._is_fortuna_button_selectable(el)]
         return sel_css, filtered
+
+    def _read_betslip_payout_cents(self) -> Optional[int]:
+        """Read FortunaSK potential payout from explicit selectors or live ``.betslip-financial``."""
+        direct = super()._read_betslip_payout_cents()
+        if direct is not None:
+            return direct
+        # R21.3 live DOM: FortunaSK renders "Celkový kurz:\n2.16\nMožná výhra:\n10,80 €" inside
+        # div.betslip-financial with the amount in a child .font-bold element (no data-test attr).
+        for box in self._driver.query_all(".betslip-financial"):
+            if not box.is_visible():
+                continue
+            txt = box.inner_text() or ""
+            m = re.search(
+                r"(?:možn[aá]|potenci[aá]ln[aá])?\s*v[yý]hra\s*:?\s*([0-9][0-9\s.,]*\s*€?)",
+                txt,
+                re.IGNORECASE,
+            )
+            if m:
+                parsed = parse_eur_cents(m.group(1))
+                if parsed is not None:
+                    return parsed
+            for child in box.query_all(".font-bold"):
+                if not child.is_visible():
+                    continue
+                ct = (child.inner_text() or "").strip()
+                if "€" in ct:
+                    parsed = parse_eur_cents(ct)
+                    if parsed is not None:
+                        return parsed
+        return None
 
     def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
         info = super()._read_betslip_leg_info(leg_el)

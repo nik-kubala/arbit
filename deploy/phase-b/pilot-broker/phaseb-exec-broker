@@ -870,14 +870,29 @@ class ExecBrokerHandler:
     def _clear_betslip_after_dry_run(self, bookmaker: str, drv: Any) -> None:
         try:
             if bookmaker == "FortunaSK":
-                sels = ('button[data-test="betslip-clear-open-button"]', '[data-test="betslip-leg-remove"]')
+                sels = (
+                    '[data-test="betslip-leg-remove-button"]',
+                    'button[data-test="betslip-clear-open-button"]',
+                    '[data-test="betslip-leg-remove"]',
+                )
             else:
-                sels = ('[data-atid="ts-pick-remove"]', '[data-atid="te-clear-slip"]')
+                sels = (
+                    '[data-atid="te-pick-close-button"]',
+                    '[data-atid="te-clear-button"]',
+                    '[data-atid="ts-pick-remove"]',
+                    '[data-atid="te-clear-slip"]',
+                )
             for sel in sels:
                 for btn in drv.query_all(sel):
                     if btn.is_visible():
                         btn.click()
                         time.sleep(0.35)
+                        if bookmaker == "FortunaSK" and "clear-open" in sel:
+                            for cbtn in drv.query_all('[data-test="betslip-clear-confirm-button"], [data-test*="clear-confirm"]'):
+                                if cbtn.is_visible():
+                                    cbtn.click()
+                                    time.sleep(0.25)
+                                    break
                         return
         except Exception:
             pass
