@@ -4,8 +4,9 @@ Orchestrates:
 - Strict allowed-pair gate (ONLY 2-leg ``FortunaSK`` Leg 1 x ``NikeSK`` Leg 2, PREMATCH).
 - ``WholeEuroAlloc`` exact rational/integer-cent stake solver (<= ``max_stake_eur`` <= 15 EUR,
   0 float drift; preserves exact cents on capped Leg 1 fills via ``fit_fixed``).
-- ``allow_unverified_pilot`` override (permits ``unverified`` settlement/identity ONLY for
-  ``FortunaSK x NikeSK`` while STRICTLY HARD-BLOCKING known ``INCOMPATIBLE`` settlement and
+- ``allow_unverified_pilot`` override (permits ``unverified`` settlement ONLY for
+  ``FortunaSK x NikeSK`` while keeping ``identity_verified=True`` mandatory and STRICTLY
+  HARD-BLOCKING known ``INCOMPATIBLE`` settlement, non-exhaustive 3-way markets, and
   mismatched/conflicting/expired event or team identity; NEVER weakens Scanner/Inspector).
 - Master safety lock (``PHASE_B_LIVE_EXECUTION=0`` env default, ``live_enabled=False`` boot
   default, explicit 2-step unlock-then-arm after halt, ``dry_run`` ``stop_before_submit=True``).
@@ -34,7 +35,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from .. import arbitrage, identity, settlement
+from .. import arbitrage, identity, markets, settlement
 from ..settlement_tiers import settlement_tiers as eval_settlement_tiers
 from .adapter import (
     CancelTicketRequest,
@@ -94,6 +95,8 @@ from .pilot_contracts import (
     PilotSubmitResult,
     PilotSubmitStatus,
     SessionHealthResult,
+    _parse_eur_to_cents,
+    _parse_minor_cents,
     adapt_kwarg_adapter,
     format_eur_exact,
     is_pilot_env_live_allowed,
@@ -146,9 +149,6 @@ _CLUB_STOPWORDS: frozenset[str] = frozenset(
         "hkm",
         "club",
         "clube",
-        "sport",
-        "sporting",
-        "atletico",
         "de",
         "del",
         "la",
@@ -161,6 +161,89 @@ _EVENT_SPLIT_RE = re.compile(r"\s+(?:-|–|—|vs\.?|v\.)\s+", re.IGNORECASE)
 _INCOMPATIBLE_IDENTITY_STATUSES: frozenset[str] = frozenset({"conflict", "mismatch", "revoked"})
 _UNVERIFIED_IDENTITY_STATUSES: frozenset[str] = frozenset({"unverified", "provisional", "unknown", ""})
 _START_TIME_TOLERANCE_SEC: float = 900.0  # 15 minutes
+
+# P0-1 / P0-3: Canonical outcome synonyms, swapped home/away orientation, and 2-way partition specs
+_OUTCOME_SYNONYMS: dict[str, str] = {
+    "1": "home",
+    "home": "home",
+    "w1": "home",
+    "2": "away",
+    "away": "away",
+    "w2": "away",
+    "x": "draw",
+    "0": "draw",
+    "draw": "draw",
+    "1x": "1X",
+    "10": "1X",
+    "home_or_draw": "1X",
+    "homeordraw": "1X",
+    "x2": "X2",
+    "02": "X2",
+    "draw_or_away": "X2",
+    "draworaway": "X2",
+    "12": "12",
+    "home_or_away": "12",
+    "homeoraway": "12",
+    "over": "over",
+    "o": "over",
+    "under": "under",
+    "u": "under",
+    "yes": "yes",
+    "y": "yes",
+    "ano": "yes",
+    "no": "no",
+    "n": "no",
+    "nie": "no",
+    "odd": "odd",
+    "neparne": "odd",
+    "even": "even",
+    "parne": "even",
+}
+_ORIENTED_SWAP: dict[str, str] = {"home": "away", "away": "home", "1X": "X2", "X2": "1X"}
+_TWO_WAY_DRAW_FREE_SPORTS: frozenset[str] = frozenset(
+    {
+        "tennis",
+        "tabletennis",
+        "table_tennis",
+        "volleyball",
+        "badminton",
+        "beach_volleyball",
+        "snooker",
+        "baseball",
+        "mma",
+        "ufc",
+        "boxing",
+        "darts",
+        "esports",
+    }
+)
+_SOCCER_SPORTS: frozenset[str] = frozenset({"soccer", "football"})
+_THREE_WAY_MARKET_ALIASES: frozenset[str] = frozenset(
+    {"1x2", "3way", "3-way", "3_way", "match_result", "rt_h2h", "h2h_rt", "h2h_3way"}
+)
+_CROSS_DNB_RE = re.compile(r"^(1h_|2h_|p[1-3]_|q[1-4]_)?dnb_(home|away)$")
+_CROSS_H2H_RE = re.compile(r"^(1h_|2h_|p[1-3]_|q[1-4]_)?cross_(home|away|draw)$")
+_SEM_CONFLICT_KEYS: tuple[str, ...] = (
+    "push",
+    "push_rule",
+    "void",
+    "void_rule",
+    "retirement",
+    "retirement_rule",
+    "walkover",
+    "dead_heat",
+    "shootout",
+    "penalties",
+    "extra_time",
+    "abandoned",
+    "settlement_rule",
+)
+_FRESHNESS_MAX_AGE_SEC = Decimal("30")
+_FRESHNESS_HIGH_PROFIT_PCT = Fraction(10, 1)
+_FRESHNESS_HIGH_PROFIT_AGE_SEC = Decimal("15")
+_FRESHNESS_HIGH_ROI_RECONFIRM_PCT = Fraction(20, 1)
+_FRESHNESS_HIGH_ROI_RECONFIRM_AGE_SEC = Decimal("15")
+_FRESHNESS_CLOCK_AHEAD_SEC = Decimal("5")
 
 
 # ---------------------------------------------------------------------------
@@ -246,14 +329,23 @@ def solve_whole_euro_pilot_stakes(
 
 
 # ---------------------------------------------------------------------------
-# Strict Event / Team Identity & Settlement Compatibility Checks
+# Strict Event / Team Identity, Exhaustive 2-Way Partition & Settlement Checks
 # ---------------------------------------------------------------------------
 
-def _norm_tokens(text: str) -> set[str]:
+def _tokenize_team(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(core_tokens, single_letter_initials)`` normalized to lowercase ASCII."""
     plain = unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode("ascii")
-    raw_toks = [t for t in re.sub(r"[^a-z0-9]+", " ", plain).split() if len(t) >= 2]
-    filtered = {t for t in raw_toks if t not in _CLUB_STOPWORDS}
-    return filtered or set(raw_toks)
+    raw_toks = [t for t in re.sub(r"[^a-z0-9]+", " ", plain).split() if t]
+    initials = tuple(t for t in raw_toks if len(t) == 1 and t.isalpha())
+    multi = [t for t in raw_toks if len(t) >= 2]
+    filtered = [t for t in multi if t not in _CLUB_STOPWORDS]
+    core = tuple(filtered if filtered else multi)
+    return (core, initials)
+
+
+def _norm_tokens(text: str) -> set[str]:
+    core, _ = _tokenize_team(text)
+    return set(core)
 
 
 def _extract_leg_teams(leg: PilotLegInput) -> tuple[str, str] | None:
@@ -266,6 +358,84 @@ def _extract_leg_teams(leg: PilotLegInput) -> tuple[str, str] | None:
     return None
 
 
+def _is_founding_year(tok: str) -> bool:
+    return len(tok) == 4 and tok.isdigit() and 1850 <= int(tok) <= 2030
+
+
+def _tokens_prefix_bijection(only1: set[str], only2: set[str]) -> bool:
+    """True iff ``only1`` and ``only2`` have equal size and a 1-to-1 >=3-char prefix match."""
+    if not only1 or len(only1) != len(only2):
+        return False
+    a_list = sorted(only1)
+    b_list = sorted(only2)
+
+    def _match(idx: int, used: int) -> bool:
+        if idx == len(a_list):
+            return True
+        a = a_list[idx]
+        for j, b in enumerate(b_list):
+            if used & (1 << j):
+                continue
+            if min(len(a), len(b)) >= 3 and (a.startswith(b) or b.startswith(a)):
+                if _match(idx + 1, used | (1 << j)):
+                    return True
+        return False
+
+    return _match(0, 0)
+
+
+def _team_names_compatible(name1: str, name2: str, *, kind: str) -> bool:
+    """Strict team/person name matcher rejecting single-token collisions & blank names."""
+    if not (name1 and name1.strip() and name2 and name2.strip()):
+        return False
+    core1, init1 = _tokenize_team(name1)
+    core2, init2 = _tokenize_team(name2)
+    if not core1 or not core2:
+        return False
+
+    set1, set2 = set(core1), set(core2)
+    if set1 == set2:
+        if init1 and init2 and not (set(init1) & set(init2)):
+            return False
+        return True
+
+    common = set1 & set2
+    only1 = set1 - set2
+    only2 = set2 - set1
+
+    if kind == "person":
+        if not common:
+            return False
+        # Allow "Novak Djokovic" vs "Djokovic N." (single-char initial matches unmatched given name)
+        if only1 and not only2:
+            if init2 and all(any(w.startswith(ch) for w in only1) for ch in init2):
+                return True
+            return False
+        if only2 and not only1:
+            if init1 and all(any(w.startswith(ch) for w in only2) for ch in init1):
+                return True
+            return False
+        return _tokens_prefix_bijection(only1, only2)
+
+    # Team / pair comparison:
+    # 1. Both sides carry unmatched distinguishing tokens (e.g. Manchester United vs Manchester City,
+    #    Slovan Bratislava vs Slovan Liberec, Real Madrid vs Real Sociedad) -> reject unless every
+    #    unmatched token pairs 1-to-1 via >=3-char prefix abbreviation (e.g. "Brat." -> "Bratislava").
+    if only1 and only2:
+        return _tokens_prefix_bijection(only1, only2)
+
+    # 2. Strict subset (e.g. "Slovan" vs "Slovan Bratislava" or "AC Milan" vs "Inter Milan"):
+    #    reject unless at least 2 distinguishing tokens already match OR extra tokens are founding years.
+    extra = only1 or only2
+    if not common:
+        return False
+    if len(common) >= 2:
+        return True
+    if all(_is_founding_year(t) for t in extra):
+        return True
+    return False
+
+
 def _teams_compatible_pair(
     left_a: str,
     left_b: str,
@@ -275,11 +445,14 @@ def _teams_compatible_pair(
     sport: str,
     league_left: str = "",
     league_right: str = "",
-) -> tuple[bool, str | None]:
-    """Verify two (home, away) pairs do not contradict on team identity, squad class, or suffix."""
+) -> tuple[bool, bool, str | None]:
+    """Return ``(ok, swapped, err)`` verifying two (home, away) pairs represent the same matchup."""
+    if not all(isinstance(x, str) and x.strip() for x in (left_a, left_b, right_a, right_b)):
+        return (False, False, "identity_missing_leg_teams")
+
     kind = identity.participant_kind(left_a, left_b, sport)
     if kind != identity.participant_kind(right_a, right_b, sport):
-        return (False, "identity_participant_kind_mismatch")
+        return (False, False, "identity_participant_kind_mismatch")
 
     def _pair_side_ok(name1: str, name2: str) -> tuple[bool, str | None]:
         cls1 = identity.squad_class_from_text(name1).fill(identity.squad_class_from_text(league_left))
@@ -290,32 +463,370 @@ def _teams_compatible_pair(
         suf2 = identity.team_suffix_marker(name2)
         if suf1 != suf2:
             return (False, "identity_team_suffix_mismatch")
-        tok1 = _norm_tokens(name1)
-        tok2 = _norm_tokens(name2)
-        if tok1 and tok2 and not (tok1 & tok2):
+        if not _team_names_compatible(name1, name2, kind=kind):
             return (False, "identity_team_mismatch")
         return (True, None)
 
     ok_s1, err_s1 = _pair_side_ok(left_a, right_a)
     ok_s2, err_s2 = _pair_side_ok(left_b, right_b)
-    if ok_s1 and ok_s2:
-        return (True, None)
+    straight_ok = ok_s1 and ok_s2
 
-    # Check swapped orientation (home/away reversed between FortunaSK and NikeSK)
     ok_sw1, err_sw1 = _pair_side_ok(left_a, right_b)
     ok_sw2, err_sw2 = _pair_side_ok(left_b, right_a)
-    if ok_sw1 and ok_sw2:
-        return (True, None)
+    swapped_ok = ok_sw1 and ok_sw2
+
+    if straight_ok and swapped_ok:
+        return (False, False, "identity_ambiguous_orientation")
+    if straight_ok:
+        return (True, False, None)
+    if swapped_ok:
+        return (True, True, None)
 
     # Report the most specific mismatch reason
     for err in (err_s1, err_s2, err_sw1, err_sw2):
         if err and err != "identity_team_mismatch":
-            return (False, err)
-    return (False, "identity_team_mismatch")
+            return (False, False, err)
+    return (False, False, "identity_team_mismatch")
 
 
-def _check_known_incompatible_settlement(opp: PilotOpportunity, leg1: PilotLegInput, leg2: PilotLegInput) -> bool:
-    """Return True iff ANY authoritative source classifies settlement as INCOMPATIBLE."""
+def _canonicalize_outcome(raw: str) -> str:
+    """Canonicalize outcome synonyms (e.g. ``1``->``home``, ``x2``->``X2``, ``o``->``over``)."""
+    s = raw.strip()
+    if not s:
+        return ""
+    plain = unicodedata.normalize("NFKD", s.lower()).encode("ascii", "ignore").decode("ascii")
+    norm = re.sub(r"[\s\-]+", "_", plain).strip("_")
+    return _OUTCOME_SYNONYMS.get(norm, norm)
+
+
+def _sem_ot_flag(sem: Mapping[str, Any]) -> bool | None:
+    for k in ("ot", "includes_ot", "include_ot", "overtime", "with_ot", "inc_ot"):
+        if k in sem and sem[k] is not None:
+            v = sem[k]
+            if isinstance(v, bool):
+                return v
+            if isinstance(v, str):
+                sv = v.strip().lower()
+                if sv in ("1", "true", "yes", "ot", "overtime", "inc_ot", "including_overtime"):
+                    return True
+                if sv in ("0", "false", "no", "rt", "ft", "regulation", "regtime", "no_ot"):
+                    return False
+    scope = str(sem.get("scope") or "").strip().lower()
+    if scope in ("overtime", "ot", "inc_ot", "including_overtime", "incl_ot", "full_with_ot", "match_with_ot"):
+        return True
+    if scope in ("regulation", "regtime", "rt", "regular_time", "90m", "60m", "no_ot", "excl_ot", "excluding_overtime"):
+        return False
+    period = str(sem.get("period") or "").strip().lower()
+    if period in ("ot", "ft_ot", "match_ot", "with_ot", "inc_ot", "overtime"):
+        return True
+    if period in ("ft", "rt", "regtime", "regulation", "90m", "60m"):
+        return False
+    return None
+
+
+def _sem_norm_scope(sem: Mapping[str, Any]) -> str | None:
+    raw = sem.get("scope")
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    if s in ("overtime", "ot", "inc_ot", "including_overtime", "incl_ot"):
+        return "overtime"
+    if s in ("regulation", "regtime", "rt", "regular_time", "90m", "60m"):
+        return "regulation"
+    if s in ("na", "n/a", "not_applicable", "none"):
+        return "not_applicable"
+    return s
+
+
+def _sem_norm_period(sem: Mapping[str, Any]) -> str | None:
+    raw = sem.get("period")
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    aliases = {
+        "full_time": "ft",
+        "fulltime": "ft",
+        "ft": "ft",
+        "match": "match",
+        "ot": "ot",
+        "ft_ot": "ot",
+        "match_ot": "ot",
+        "with_ot": "ot",
+        "overtime": "ot",
+        "rt": "regtime",
+        "regtime": "regtime",
+        "regulation": "regtime",
+        "1h": "half1",
+        "first_half": "half1",
+        "1st_half": "half1",
+        "half1": "half1",
+        "2h": "half2",
+        "second_half": "half2",
+        "2nd_half": "half2",
+        "half2": "half2",
+        "p1": "period1",
+        "1p": "period1",
+        "period1": "period1",
+        "p2": "period2",
+        "2p": "period2",
+        "period2": "period2",
+        "p3": "period3",
+        "3p": "period3",
+        "period3": "period3",
+        "q1": "quarter1",
+        "1q": "quarter1",
+        "quarter1": "quarter1",
+        "q2": "quarter2",
+        "2q": "quarter2",
+        "quarter2": "quarter2",
+        "q3": "quarter3",
+        "3q": "quarter3",
+        "quarter3": "quarter3",
+        "q4": "quarter4",
+        "4q": "quarter4",
+        "quarter4": "quarter4",
+    }
+    return aliases.get(s, s)
+
+
+def _sem_norm_family(sem: Mapping[str, Any]) -> str | None:
+    raw = sem.get("family") if sem.get("family") is not None else sem.get("market_family")
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    aliases = {
+        "winner": "h2h",
+        "1x2": "h2h",
+        "moneyline": "h2h",
+        "ml": "h2h",
+        "h2h": "h2h",
+        "double_chance": "dc",
+        "dc": "dc",
+        "draw_no_bet": "dnb",
+        "dnb": "dnb",
+        "handicap": "ah",
+        "asian_handicap": "ah",
+        "ah": "ah",
+        "european_handicap": "eh",
+        "3way_handicap": "eh",
+        "eh": "eh",
+        "total": "totals",
+        "totals": "totals",
+        "over_under": "totals",
+        "ou": "totals",
+        "both_teams_to_score": "btts",
+        "btts": "btts",
+        "odd_even": "oddeven",
+        "oddeven": "oddeven",
+    }
+    return aliases.get(s, s)
+
+
+def _sem_norm_way(sem: Mapping[str, Any]) -> int | None:
+    raw = sem.get("way")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def _sem_norm_unit(sem: Mapping[str, Any]) -> str | None:
+    if "unit" not in sem or sem["unit"] is None:
+        return None
+    s = str(sem["unit"]).strip().lower()
+    if not s:
+        return ""
+    aliases = {
+        "pts": "points",
+        "point": "points",
+        "points": "points",
+        "goal": "goals",
+        "goals": "goals",
+        "corner": "corners",
+        "corners": "corners",
+        "set": "sets",
+        "sets": "sets",
+        "game": "games",
+        "games": "games",
+        "map": "maps",
+        "maps": "maps",
+        "card": "cards",
+        "cards": "cards",
+    }
+    return aliases.get(s, s)
+
+
+def _sem_norm_side(sem: Mapping[str, Any]) -> str | None:
+    if "side" not in sem or sem["side"] is None:
+        return None
+    s = str(sem["side"]).strip().lower()
+    if s in ("", "match", "total", "both"):
+        return ""
+    if s in ("home", "1"):
+        return "home"
+    if s in ("away", "2"):
+        return "away"
+    return s
+
+
+def _sem_norm_line(sem: Mapping[str, Any]) -> Decimal | None:
+    for k in ("line", "handicap", "total", "points_line", "spread"):
+        if k in sem and sem[k] is not None:
+            v = sem[k]
+            if isinstance(v, bool):
+                continue
+            try:
+                d = v if isinstance(v, Decimal) else Decimal(str(v).strip())
+            except Exception:
+                continue
+            if d.is_finite():
+                return d
+    return None
+
+
+def _is_proven_cross_market(market_raw: str) -> bool:
+    m = market_raw.strip()
+    if not m or m.lower().startswith("crossot_"):
+        return False
+    return bool(_CROSS_H2H_RE.match(m) or _CROSS_DNB_RE.match(m) or ("~" in m and "=" in m))
+
+
+def _semantics_conflict(
+    opp: PilotOpportunity,
+    leg1: PilotLegInput,
+    leg2: PilotLegInput,
+    *,
+    swapped: bool = False,
+) -> bool:
+    """Directly compare per-leg ``semantics`` dicts REGARDLESS of ``type_id`` (P0-2)."""
+    s1 = leg1.semantics if isinstance(leg1.semantics, Mapping) else None
+    s2 = leg2.semantics if isinstance(leg2.semantics, Mapping) else None
+    if not s1 or not s2:
+        return False
+
+    market_raw = opp.market.strip()
+    is_cross = _is_proven_cross_market(market_raw)
+    mk = markets.parse(market_raw) if market_raw else markets.MarketKey("", 0)
+
+    # 1. Explicit postponement=incompatible inside semantics
+    for s in (s1, s2):
+        for pk in ("postponement", "postponement_rule"):
+            pv = s.get(pk)
+            if isinstance(pv, str) and pv.strip().lower() == settlement.INCOMPATIBLE:
+                return True
+
+    # 2. RT vs OT / scope / period conflicts
+    ot1, ot2 = _sem_ot_flag(s1), _sem_ot_flag(s2)
+    if ot1 is not None and ot2 is not None and ot1 != ot2:
+        return True
+
+    sc1, sc2 = _sem_norm_scope(s1), _sem_norm_scope(s2)
+    if sc1 and sc2 and sc1 != sc2:
+        return True
+
+    p1, p2 = _sem_norm_period(s1), _sem_norm_period(s2)
+    if p1 and p2 and p1 != p2:
+        # "match" vs "ft" is compatible only when neither leg asserts an OT conflict (already checked above)
+        if {p1, p2} != {"match", "ft"}:
+            return True
+
+    # 3. Family & way conflicts (outside proven non-crossot cross-covers)
+    f1, f2 = _sem_norm_family(s1), _sem_norm_family(s2)
+    if f1 and f2 and f1 != f2:
+        if not (is_cross and {f1, f2} in ({"h2h", "dc"}, {"dnb", "dc"})):
+            return True
+
+    w1, w2 = _sem_norm_way(s1), _sem_norm_way(s2)
+    if w1 is not None and w2 is not None and w1 != w2:
+        if not (is_cross and (({f1, f2} <= {"h2h", "dc", "dnb"}) or (f1 is None and f2 is None))):
+            return True
+
+    # 4. Unit conflicts
+    u1, u2 = _sem_norm_unit(s1), _sem_norm_unit(s2)
+    if u1 is not None and u2 is not None and u1 != u2:
+        default_unit = "points" if opp.sport.strip().lower() == "basketball" else "goals"
+        u1_eff = u1 or default_unit
+        u2_eff = u2 or default_unit
+        if u1_eff != u2_eff:
+            return True
+
+    # 5. Side conflicts (accounting for swapped home/away orientation)
+    sd1, sd2 = _sem_norm_side(s1), _sem_norm_side(s2)
+    if sd1 is not None and sd2 is not None:
+        if not swapped and sd1 != sd2:
+            return True
+        if swapped:
+            if (sd1 == "") != (sd2 == ""):
+                return True
+            if sd1 in ("home", "away") and sd1 == sd2:
+                return True
+
+    # 6. Line / handicap / total conflicts
+    d1, d2 = _sem_norm_line(s1), _sem_norm_line(s2)
+    if d1 is not None and d2 is not None:
+        eff_fam = f1 or f2 or mk.family
+        if eff_fam == "totals" or ("total" in s1 and "total" in s2):
+            # Allow differing lines ONLY if market is an explicit 2-line axis `~` market
+            if d1 != d2 and "~" not in market_raw:
+                return True
+        elif eff_fam in ("ah", "eh") or ("handicap" in s1 or "handicap" in s2 or "spread" in s1 or "spread" in s2):
+            # Both canonical home-relative (d1 == d2) and selection-relative (d1 == -d2) satisfy abs(d1) == abs(d2)
+            if abs(d1) != abs(d2):
+                return True
+            o1_c = _canonicalize_outcome(leg1.outcome)
+            o2_c = _canonicalize_outcome(leg2.outcome)
+            if swapped:
+                # Under BOTH home-relative and selection-relative conventions, swapped AH legs MUST have opposite signs (d1 + d2 == 0)
+                if d1 != 0 and (d1 + d2) != 0:
+                    return True
+                if mk.family in ("ah", "eh") and mk.line is not None:
+                    mk_d = Decimal(str(mk.line))
+                    if abs(d1) != abs(mk_d) or abs(d2) != abs(mk_d):
+                        return True
+                    if o1_c == "home" and d1 != mk_d:
+                        return True
+                    if o2_c == "home" and d2 != -mk_d:
+                        return True
+            elif mk.family in ("ah", "eh") and mk.line is not None:
+                mk_d = Decimal(str(mk.line))
+                if abs(d1) != abs(mk_d) or abs(d2) != abs(mk_d):
+                    return True
+                if o1_c == "home" and d1 != mk_d:
+                    return True
+                if o2_c == "home" and d2 != mk_d:
+                    return True
+        else:
+            if d1 != d2 and "~" not in market_raw:
+                return True
+
+    # 7. Settlement condition conflicts (push / void / retirement / shootout / dead_heat / etc.)
+    for rk in _SEM_CONFLICT_KEYS:
+        if rk in s1 and rk in s2 and s1[rk] is not None and s2[rk] is not None:
+            v1 = str(s1[rk]).strip().lower()
+            v2 = str(s2[rk]).strip().lower()
+            if v1 != v2:
+                return True
+
+    return False
+
+
+def _check_known_incompatible_settlement(
+    opp: PilotOpportunity,
+    leg1: PilotLegInput,
+    leg2: PilotLegInput,
+    *,
+    swapped: bool = False,
+) -> bool:
+    """Return True iff ANY authoritative source or per-leg semantics classifies settlement as INCOMPATIBLE."""
     raw_vals: list[Any] = [opp.settlement, opp.settlement_status, opp.settlement_completed]
     if isinstance(opp.settlement_tiers, Mapping):
         raw_vals.append(opp.settlement_tiers.get("completed"))
@@ -333,14 +844,26 @@ def _check_known_incompatible_settlement(opp: PilotOpportunity, leg1: PilotLegIn
         if isinstance(v, str) and v.strip().lower() == settlement.INCOMPATIBLE:
             return True
 
+    # P0-2: crossot_* (OT-inclusive single vs regulation DC) is ALWAYS hard-blocked as incompatible
+    mkt_clean = opp.market.strip()
+    if mkt_clean and (
+        mkt_clean.lower().startswith("crossot_")
+        or "crossot" in settlement.market_families(mkt_clean)
+    ):
+        return True
+
+    # P0-2: Direct per-leg semantics comparison REGARDLESS of type_id
+    if _semantics_conflict(opp, leg1, leg2, swapped=swapped):
+        return True
+
     # Cross-check repository evidence table (D5)
-    if opp.sport.strip() and opp.market.strip():
+    if opp.sport.strip() and mkt_clean:
         try:
             fams = (
                 arbitrage.book_family(PILOT_LEG1_BOOKMAKER),
                 arbitrage.book_family(PILOT_LEG2_BOOKMAKER),
             )
-            st, _ = settlement.settlement_status(opp.market.strip(), opp.sport.strip().lower(), fams)
+            st, _ = settlement.settlement_status(mkt_clean, opp.sport.strip().lower(), fams)
             if st == settlement.INCOMPATIBLE:
                 return True
         except Exception:
@@ -351,7 +874,7 @@ def _check_known_incompatible_settlement(opp: PilotOpportunity, leg1: PilotLegIn
             try:
                 tiers = eval_settlement_tiers(
                     opp.sport.strip().lower(),
-                    opp.market.strip(),
+                    mkt_clean,
                     [
                         {
                             "bookmaker": PILOT_LEG1_BOOKMAKER,
@@ -379,12 +902,180 @@ def _check_known_incompatible_settlement(opp: PilotOpportunity, leg1: PilotLegIn
                         },
                     ],
                 )
-                if tiers.get("completed") == settlement.INCOMPATIBLE:
+                if (
+                    tiers.get("completed") == settlement.INCOMPATIBLE
+                    or tiers.get("postponement") == settlement.INCOMPATIBLE
+                ):
                     return True
             except Exception:
                 pass
 
     return False
+
+
+def _leg_proves_two_way_ot(leg: PilotLegInput) -> bool:
+    """Return True iff leg semantics explicitly prove a 2-way overtime/moneyline winner market."""
+    sem = leg.semantics if isinstance(leg.semantics, Mapping) else None
+    if not sem:
+        return False
+    way = _sem_norm_way(sem)
+    ot_flag = _sem_ot_flag(sem)
+    return way == 2 and ot_flag is True
+
+
+def _validate_exhaustive_two_way_market(
+    opp: PilotOpportunity,
+    leg1: PilotLegInput,
+    leg2: PilotLegInput,
+    o1_canon: str,
+    o2_aligned: str,
+    *,
+    swapped: bool,
+) -> list[str]:
+    """Validate that the 2 legs form an exhaustive 2-way partition (P0-1 & P0-3).
+
+    Hard-blocks any 3-way market missing its 3rd leg (e.g. soccer/icehockey/handball/basketball
+    ``h2h`` / ``h2h_regtime`` / ``1x2``), non-half push lines, standalone DC/DNB, combo markets,
+    ``crossot_*``, same-side outcomes (including synonyms & swapped home/away orientation), and
+    unknown markets. NEVER overridable by ``allow_unverified_pilot``.
+    """
+    if not o1_canon or not o2_aligned:
+        return ["invalid_market_outcomes"]
+    if o1_canon == o2_aligned:
+        return ["same_outcome_not_hedge"]
+
+    market_raw = opp.market.strip()
+    if not market_raw:
+        return ["non_exhaustive_market_partition"]
+    market_low = market_raw.lower()
+    sport_norm = opp.sport.strip().lower()
+    out_pair = {o1_canon, o2_aligned}
+
+    if market_low in _THREE_WAY_MARKET_ALIASES:
+        return ["three_way_market_not_exhaustive"]
+    if market_low.startswith("crossot_"):
+        return ["non_exhaustive_market_partition"]
+
+    # Proven 2-way cross shorthand: cross_home / cross_away / cross_draw / dnb_home / dnb_away
+    m_h2h_cross = _CROSS_H2H_RE.match(market_raw)
+    if m_h2h_cross:
+        side = m_h2h_cross.group(2)
+        expected = {"home": {"home", "X2"}, "away": {"away", "1X"}, "draw": {"draw", "12"}}[side]
+        return [] if out_pair == expected else ["invalid_market_outcomes"]
+
+    m_dnb_cross = _CROSS_DNB_RE.match(market_raw)
+    if m_dnb_cross:
+        side = m_dnb_cross.group(2)
+        expected = {"home": {"home", "X2"}, "away": {"away", "1X"}}[side]
+        return [] if out_pair == expected else ["invalid_market_outcomes"]
+
+    # Explicit 2-part axis / cross syntax: e.g. `h2h=home~dc=X2`, `h2h_regtime=home~dc=X2`, `dnb=home~dc=X2`
+    if "~" in market_raw and "=" in market_raw:
+        parts = market_raw.split("~")
+        if len(parts) != 2:
+            return ["non_exhaustive_market_partition"]
+        specs: list[tuple[str, str]] = []
+        for p in parts:
+            mk_s, sep, out_s = p.rpartition("=")
+            if not sep or not mk_s.strip() or not out_s.strip():
+                return ["non_exhaustive_market_partition"]
+            specs.append((mk_s.strip(), _canonicalize_outcome(out_s)))
+        mk_a = markets.parse(specs[0][0])
+        mk_b = markets.parse(specs[1][0])
+        if mk_a.way == 0 or mk_b.way == 0:
+            return ["non_exhaustive_market_partition"]
+        fams = {mk_a.family, mk_b.family}
+        if fams == {"dc"} or any(s[0].lower().startswith("crossot_") for s in specs):
+            return ["non_exhaustive_market_partition"]
+        spec_outs = {specs[0][1], specs[1][1]}
+        if fams == {"h2h", "dc"}:
+            mk_h2h = mk_a if mk_a.family == "h2h" else mk_b
+            mk_dc = mk_b if mk_a.family == "h2h" else mk_a
+            # On OT sports (icehockey/basketball/handball), bare `h2h` is OT-inclusive -> MUST be regtime/period!
+            is_ot_sport = sport_norm in ("icehockey", "hockey", "basketball", "handball")
+            period_ok = (
+                (mk_h2h.period == mk_dc.period and not (is_ot_sport and mk_h2h.period == "match"))
+                or (is_ot_sport and mk_h2h.period == "regtime" and mk_dc.period == "match")
+            )
+            if not period_ok or spec_outs not in ({"home", "X2"}, {"away", "1X"}, {"draw", "12"}):
+                return ["non_exhaustive_market_partition"]
+            return [] if out_pair == spec_outs else ["invalid_market_outcomes"]
+        if fams == {"dnb", "dc"}:
+            if mk_a.period != mk_b.period or spec_outs not in ({"home", "X2"}, {"away", "1X"}):
+                return ["non_exhaustive_market_partition"]
+            return [] if out_pair == spec_outs else ["invalid_market_outcomes"]
+        # General 2-part axis coverage via canonical arbitrage.axis_dim / leg_interval / covers
+        dims = [arbitrage.axis_dim(sport_norm, s[0]) for s in specs]
+        if any(d is None for d in dims) or dims[0] != dims[1]:
+            return ["non_exhaustive_market_partition"]
+        ivs = [arbitrage.leg_interval(s[0], s[1]) for s in specs]
+        if any(iv is None for iv in ivs) or not arbitrage.covers(ivs, count=(dims[0][0] == "count")):
+            return ["non_exhaustive_market_partition"]
+        return [] if out_pair == spec_outs else ["invalid_market_outcomes"]
+
+    mk = markets.parse(market_raw)
+    if mk.way == 0:
+        return ["non_exhaustive_market_partition"]
+
+    if mk.family == "h2h":
+        if sport_norm in _SOCCER_SPORTS or mk.period in arbitrage._LEVEL:
+            return ["three_way_market_not_exhaustive"]
+        if sport_norm in _TWO_WAY_DRAW_FREE_SPORTS:
+            for lg in (leg1, leg2):
+                if isinstance(lg.semantics, Mapping) and _sem_norm_way(lg.semantics) == 3:
+                    return ["three_way_market_not_exhaustive"]
+            return [] if out_pair == {"home", "away"} else ["invalid_market_outcomes"]
+        # Draw-capable sports (icehockey, basketball, handball, rugby, futsal, or unknown):
+        # require BOTH legs to explicitly prove 2-way OT/moneyline semantics.
+        if not (_leg_proves_two_way_ot(leg1) and _leg_proves_two_way_ot(leg2)):
+            return ["three_way_market_not_exhaustive"]
+        return [] if out_pair == {"home", "away"} else ["invalid_market_outcomes"]
+
+    if mk.family == "totals":
+        if not markets.is_half(mk.line):
+            return ["non_half_line_not_exhaustive"]
+        if swapped and mk.side:
+            sd1 = _sem_norm_side(leg1.semantics) if isinstance(leg1.semantics, Mapping) else None
+            sd2 = _sem_norm_side(leg2.semantics) if isinstance(leg2.semantics, Mapping) else None
+            if not (sd1 in ("home", "away") and sd2 in ("home", "away") and sd1 != sd2):
+                return ["swapped_team_side_mismatch"]
+        return [] if out_pair == {"over", "under"} else ["invalid_market_outcomes"]
+
+    if mk.family == "ah":
+        if not markets.is_half(mk.line):
+            return ["non_half_line_not_exhaustive"]
+        if swapped and mk.line:
+            d1 = _sem_norm_line(leg1.semantics) if isinstance(leg1.semantics, Mapping) else None
+            d2 = _sem_norm_line(leg2.semantics) if isinstance(leg2.semantics, Mapping) else None
+            mk_d = Decimal(str(mk.line))
+            o2_raw = _canonicalize_outcome(leg2.outcome)
+            if (
+                d1 is None
+                or d2 is None
+                or (d1 + d2) != 0
+                or abs(d1) != abs(mk_d)
+                or (o1_canon == "home" and d1 != mk_d)
+                or (o2_raw == "home" and d2 != -mk_d)
+            ):
+                return ["swapped_handicap_sign_unverified"]
+        return [] if out_pair == {"home", "away"} else ["invalid_market_outcomes"]
+
+    if mk.family == "btts":
+        return [] if out_pair == {"yes", "no"} else ["invalid_market_outcomes"]
+
+    if mk.family == "oddeven":
+        if swapped and mk.side:
+            sd1 = _sem_norm_side(leg1.semantics) if isinstance(leg1.semantics, Mapping) else None
+            sd2 = _sem_norm_side(leg2.semantics) if isinstance(leg2.semantics, Mapping) else None
+            if not (sd1 in ("home", "away") and sd2 in ("home", "away") and sd1 != sd2):
+                return ["swapped_team_side_mismatch"]
+        return [] if out_pair == {"odd", "even"} else ["invalid_market_outcomes"]
+
+    if mk.family == "eh":
+        return ["three_way_market_not_exhaustive"]
+
+    # Standalone dc, dnb, combo (x:*), range, margin, etc. are NOT exhaustive 2-leg hedges
+    return ["non_exhaustive_market_partition"]
 
 
 class PilotGate:
@@ -471,20 +1162,11 @@ class PilotGate:
             if isinstance(lg.price, float) or parse_price_fraction(lg.price) is None:
                 blocks.append(f"leg{idx}_invalid_price")
 
-        if leg1.outcome.strip() and leg2.outcome.strip() and leg1.outcome.strip().lower() == leg2.outcome.strip().lower():
-            blocks.append("same_outcome_not_hedge")
-
         if not (leg1.storno_verified and leg1.storno_activated):
             blocks.append("leg1_storno_unavailable")
 
         # ------------------------------------------------------------------
-        # HARD-BLOCK #1: Known INCOMPATIBLE settlement (NEVER overridable!)
-        # ------------------------------------------------------------------
-        if _check_known_incompatible_settlement(opportunity, leg1, leg2):
-            blocks.append("settlement_incompatible")
-
-        # ------------------------------------------------------------------
-        # HARD-BLOCK #2: Identity conflict / mismatch / expiry (NEVER overridable!)
+        # HARD-BLOCK #1: Identity conflict / mismatch / expiry / missing teams (NEVER overridable!)
         # ------------------------------------------------------------------
         id_status = (opportunity.identity_status or "").strip().lower()
         if opportunity.identity_conflict:
@@ -519,10 +1201,14 @@ class PilotGate:
             if g1 and g2 and g1 != g2:
                 blocks.append("identity_esport_game_mismatch")
 
+        teams_swapped = False
         teams1 = _extract_leg_teams(leg1)
         teams2 = _extract_leg_teams(leg2)
-        if teams1 is not None and teams2 is not None:
-            ok_teams, team_err = _teams_compatible_pair(
+        if teams1 is None or teams2 is None:
+            # P0-4: Both legs MUST carry non-blank team names (home/away or parseable event_name)
+            blocks.append("identity_missing_leg_teams")
+        else:
+            ok_teams, teams_swapped, team_err = _teams_compatible_pair(
                 teams1[0],
                 teams1[1],
                 teams2[0],
@@ -533,25 +1219,68 @@ class PilotGate:
             )
             if not ok_teams and team_err:
                 blocks.append(team_err)
-        elif opportunity.home.strip() and opportunity.away.strip():
-            # Validate any single leg that carries explicit team names against the opportunity event
-            for lg_teams, lg_league in ((teams1, leg1.league), (teams2, leg2.league)):
-                if lg_teams is not None:
-                    ok_t, t_err = _teams_compatible_pair(
-                        opportunity.home.strip(),
-                        opportunity.away.strip(),
-                        lg_teams[0],
-                        lg_teams[1],
-                        sport=sport_norm or "soccer",
-                        league_left=opportunity.competition,
-                        league_right=lg_league or opportunity.competition,
-                    )
-                    if not ok_t and t_err:
-                        blocks.append(t_err)
+            elif opportunity.home.strip() and opportunity.away.strip():
+                ok_hdr, _, hdr_err = _teams_compatible_pair(
+                    opportunity.home.strip(),
+                    opportunity.away.strip(),
+                    teams1[0],
+                    teams1[1],
+                    sport=sport_norm or "soccer",
+                    league_left=opportunity.competition,
+                    league_right=leg1.league or opportunity.competition,
+                )
+                if not ok_hdr and hdr_err:
+                    blocks.append(hdr_err)
 
         # ------------------------------------------------------------------
-        # Unverified settlement/identity pilot override evaluation
-        # (only when NOT incompatible/mismatched/expired; conflicting tiers fail closed)
+        # HARD-BLOCK #2: Swapped-orientation outcome check & Exhaustive 2-way partition (P0-1 & P0-3)
+        # ------------------------------------------------------------------
+        o1_canon = _canonicalize_outcome(leg1.outcome)
+        o2_canon = _canonicalize_outcome(leg2.outcome)
+        o2_aligned = _ORIENTED_SWAP.get(o2_canon, o2_canon) if teams_swapped else o2_canon
+        blocks.extend(
+            _validate_exhaustive_two_way_market(
+                opportunity,
+                leg1,
+                leg2,
+                o1_canon,
+                o2_aligned,
+                swapped=teams_swapped,
+            )
+        )
+
+        # ------------------------------------------------------------------
+        # HARD-BLOCK #3: Known INCOMPATIBLE settlement (NEVER overridable! P0-2)
+        # ------------------------------------------------------------------
+        if _check_known_incompatible_settlement(opportunity, leg1, leg2, swapped=teams_swapped):
+            blocks.append("settlement_incompatible")
+
+        # ------------------------------------------------------------------
+        # Identity verification MUST ALWAYS remain verified (P0-4: NEVER overridden by allow_unverified_pilot!)
+        # ------------------------------------------------------------------
+        identity_valid_until_ok = (
+            opportunity.identity_valid_until is None
+            or (
+                not isinstance(opportunity.identity_valid_until, bool)
+                and isinstance(opportunity.identity_valid_until, (int, float))
+                and math.isfinite(float(opportunity.identity_valid_until))
+                and float(opportunity.identity_valid_until) > now
+            )
+        )
+        identity_verified_clean = (
+            opportunity.identity_verified is True
+            and not opportunity.identity_conflict
+            and id_status in ("verified", "")
+            and identity_valid_until_ok
+        )
+        if not identity_verified_clean and not any(
+            b in blocks for b in ("identity_conflict", "identity_mismatch", "identity_expired")
+        ):
+            blocks.append("identity_unverified")
+
+        # ------------------------------------------------------------------
+        # Unverified settlement pilot override evaluation
+        # (governs settlement ONLY, and ONLY when NOT incompatible)
         # ------------------------------------------------------------------
         completed_signals: list[str] = []
         for raw_sig in (
@@ -577,28 +1306,9 @@ class PilotGate:
             and all(sig == settlement.VERIFIED for sig in completed_signals)
             and (ss_norm in (None, "verified", "compatible"))
         )
-        identity_valid_until_ok = (
-            opportunity.identity_valid_until is None
-            or (
-                not isinstance(opportunity.identity_valid_until, bool)
-                and isinstance(opportunity.identity_valid_until, (int, float))
-                and math.isfinite(float(opportunity.identity_valid_until))
-                and float(opportunity.identity_valid_until) > now
-            )
-        )
-        identity_verified_clean = (
-            opportunity.identity_verified is True
-            and not opportunity.identity_conflict
-            and id_status in ("verified", "")
-            and identity_valid_until_ok
-        )
 
         if not settlement_verified and "settlement_incompatible" not in blocks:
             override_reasons.append("settlement_unverified")
-        if not identity_verified_clean and not any(
-            b in blocks for b in ("identity_conflict", "identity_mismatch", "identity_expired")
-        ):
-            override_reasons.append("identity_unverified")
 
         unverified_override = False
         if override_reasons:
@@ -614,7 +1324,15 @@ class PilotGate:
         s1_c = s2_c = 0
         w_cents: int | None = None
         roi_dec: Decimal | None = None
+        eff_roi_frac: Fraction | None = None
         if not any(b.endswith("_invalid_price") for b in blocks):
+            f1 = parse_price_fraction(leg1.price)
+            f2 = parse_price_fraction(leg2.price)
+            implied_roi_frac: Fraction | None = None
+            if f1 is not None and f2 is not None:
+                inv_sum = Fraction(1, 1) / f1 + Fraction(1, 1) / f2
+                if inv_sum > 0:
+                    implied_roi_frac = (Fraction(1, 1) / inv_sum - Fraction(1, 1)) * 100
             solved = solve_whole_euro_pilot_stakes(
                 leg1.price,
                 leg2.price,
@@ -622,8 +1340,56 @@ class PilotGate:
             )
             if solved is None:
                 blocks.append("no_profitable_whole_euro_allocation")
+                eff_roi_frac = implied_roi_frac
             else:
                 s1_c, s2_c, w_cents, roi_dec = solved
+                act_frac = actual_roi_fraction(s1_c, f1, s2_c, f2) if (f1 is not None and f2 is not None) else None
+                roi_cands = [x for x in (implied_roi_frac, act_frac) if x is not None]
+                eff_roi_frac = max(roi_cands) if roi_cands else None
+
+        # ------------------------------------------------------------------
+        # Exact publication freshness policy inside PilotGate (P1-1)
+        # <= 30s normal; <= 15s for ROI >= 10%; <= 15s + post-detection for ROI >= 20%
+        # ------------------------------------------------------------------
+        if eff_roi_frac is not None and eff_roi_frac >= _FRESHNESS_HIGH_ROI_RECONFIRM_PCT:
+            d_age_limit = _FRESHNESS_HIGH_ROI_RECONFIRM_AGE_SEC
+            needs_post_detect = True
+        elif eff_roi_frac is not None and eff_roi_frac >= _FRESHNESS_HIGH_PROFIT_PCT:
+            d_age_limit = _FRESHNESS_HIGH_PROFIT_AGE_SEC
+            needs_post_detect = False
+        else:
+            d_age_limit = _FRESHNESS_MAX_AGE_SEC
+            needs_post_detect = False
+
+        d_now = Decimal(str(now))
+        d_det: Decimal | None = None
+        if opportunity.detected_at is not None and not isinstance(opportunity.detected_at, bool):
+            if isinstance(opportunity.detected_at, (int, float)) and math.isfinite(float(opportunity.detected_at)):
+                d_det = Decimal(str(float(opportunity.detected_at)))
+
+        for lg in (leg1, leg2):
+            if (
+                lg.confirmed_at is None
+                or isinstance(lg.confirmed_at, bool)
+                or not isinstance(lg.confirmed_at, (int, float))
+                or not math.isfinite(float(lg.confirmed_at))
+            ):
+                continue
+            d_conf = Decimal(str(float(lg.confirmed_at)))
+            d_delta = d_now - d_conf
+            if d_delta < -_FRESHNESS_CLOCK_AHEAD_SEC:
+                blocks.append("freshness_clock_ahead")
+                continue
+            d_age = d_delta if d_delta > 0 else Decimal(0)
+            if d_age > d_age_limit:
+                stale_code = (
+                    "freshness_stale_high_roi"
+                    if needs_post_detect
+                    else ("freshness_stale_high_profit" if d_age_limit < _FRESHNESS_MAX_AGE_SEC else "freshness_stale")
+                )
+                blocks.append(stale_code)
+            if needs_post_detect and (d_det is None or d_conf <= d_det):
+                blocks.append("freshness_reconfirmation_required")
 
         uniq_blocks = tuple(dict.fromkeys(blocks))
         return PilotGateDecision(
@@ -959,13 +1725,17 @@ class PilotEngine:
         attempt_id: str | None = None,
         bookmaker: str | None = None,
         ticket_id: str | None = None,
+        secondary_bookmaker: str | None = None,
+        secondary_ticket_id: str | None = None,
+        session_drop_bookmaker: str | None = None,
         match: str | None = None,
         remaining_storno_sec: float | None = None,
         notify_kind: str = "anomaly",  # "anomaly" | "storno_failed"
         storno_status: str = "FAILED",
         stake_cents: int | None = None,
     ) -> None:
-        if bookmaker in PILOT_BOOKMAKERS and code in (
+        drop_bm = session_drop_bookmaker if session_drop_bookmaker is not None else bookmaker
+        if drop_bm in PILOT_BOOKMAKERS and code in (
             PilotAnomalyCode.LOGGED_OUT,
             PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
             PilotAnomalyCode.ACCESS_DENIED_WAF,
@@ -973,9 +1743,9 @@ class PilotEngine:
             is_att = code != PilotAnomalyCode.LOGGED_OUT
             try:
                 self.store.update_session_state(
-                    bookmaker,
+                    drop_bm,
                     SessionHealthResult(
-                        bookmaker=bookmaker,
+                        bookmaker=drop_bm,
                         status=PilotSessionStatus.NEEDS_ATTENTION if is_att else PilotSessionStatus.LOGGED_OUT,
                         logged_in=False,
                         checked_at=now_ts,
@@ -1009,30 +1779,53 @@ class PilotEngine:
                 stake_cents=stake_cents,
             )
         else:
+            notify_kw: dict[str, Any] = {
+                "bookmaker": bookmaker,
+                "ticket_id": ticket_id,
+                "match": match,
+                "audit_attempt_id": attempt_id,
+                "remaining_storno_minutes": rem_min,
+            }
+            if secondary_bookmaker is not None or secondary_ticket_id is not None:
+                notify_kw["secondary_bookmaker"] = secondary_bookmaker
+                notify_kw["secondary_ticket_id"] = secondary_ticket_id
             self._safe_notify(
                 "notify_anomaly_stop",
                 code.value.upper(),
                 reason,
-                bookmaker=bookmaker,
-                ticket_id=ticket_id,
-                match=match,
-                audit_attempt_id=attempt_id,
-                remaining_storno_minutes=rem_min,
+                **notify_kw,
             )
 
-    def _preflight_live_sessions(self, now: float) -> tuple[bool, PilotAnomalyCode, str | None, str]:
+    def _preflight_live_sessions(
+        self, now: float
+    ) -> tuple[bool, PilotAnomalyCode, str | None, str, dict[str, int | None]]:
         """Actively run read-only ``check_session_health()`` on BOTH FortunaSK & NikeSK before Leg 1 submit."""
+        balances: dict[str, int | None] = {PILOT_LEG1_BOOKMAKER: None, PILOT_LEG2_BOOKMAKER: None}
         for bm in PILOT_BOOKMAKERS:
             adapter = self.adapters.get(bm)
             if adapter is None:
-                return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, f"Missing adapter for {bm}")
+                return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, f"Missing adapter for {bm}", balances)
             try:
                 health = adapter.check_session_health()
             except PilotAdapterAnomalyError as exc:
                 self._persist_dropped_session(bm, exc.anomaly_code, exc.detail, now)
-                return (False, exc.anomaly_code, bm, exc.detail)
+                return (False, exc.anomaly_code, bm, exc.detail, balances)
             except Exception as exc:
-                return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, f"{bm} check_session_health error: {type(exc).__name__}")
+                return (
+                    False,
+                    PilotAnomalyCode.UNHANDLED_EXCEPTION,
+                    bm,
+                    f"{bm} check_session_health error: {type(exc).__name__}",
+                    balances,
+                )
+            if health.checked_at > now + 60.0:
+                return (
+                    False,
+                    PilotAnomalyCode.UNHANDLED_EXCEPTION,
+                    bm,
+                    f"{bm} session health timestamp is in the future ({health.checked_at:.1f} > {now:.1f}+60s)",
+                    balances,
+                )
             # Stamp authoritative probe timestamp so live preflight freshness is accurate
             fresh_health = SessionHealthResult(
                 bookmaker=health.bookmaker,
@@ -1050,10 +1843,22 @@ class PilotEngine:
                 last_login_at=health.last_login_at,
                 login_active=health.login_active,
                 vnc_started_at=health.vnc_started_at,
+                vnc_bind=health.vnc_bind,
+                vnc_port=health.vnc_port,
+                vnc_url=health.vnc_url,
+                vnc_ssh_tunnel_cmd=health.vnc_ssh_tunnel_cmd,
+                vnc_idle_timeout_sec=health.vnc_idle_timeout_sec,
                 detail=health.detail,
             )
             self.store.update_session_state(bm, fresh_health, now_ts=now)
-            if not fresh_health.logged_in or fresh_health.status != PilotSessionStatus.LOGGED_IN:
+            # P1-6: strictly require clean LOGGED_IN session without attention/login_active/anomaly flags
+            if (
+                not fresh_health.logged_in
+                or fresh_health.status != PilotSessionStatus.LOGGED_IN
+                or fresh_health.needs_attention
+                or fresh_health.login_active
+                or fresh_health.anomaly_code != PilotAnomalyCode.NONE
+            ):
                 anom = (
                     fresh_health.anomaly_code
                     if fresh_health.anomaly_code != PilotAnomalyCode.NONE
@@ -1063,8 +1868,14 @@ class PilotEngine:
                         else PilotAnomalyCode.LOGGED_OUT
                     )
                 )
-                return (False, anom, bm, f"{bm} session unhealthy: {fresh_health.detail or fresh_health.status.value}")
-        return (True, PilotAnomalyCode.NONE, None, "")
+                reason_tag = fresh_health.detail or (
+                    "login_in_progress"
+                    if fresh_health.login_active
+                    else (fresh_health.attention_reason or fresh_health.status.value)
+                )
+                return (False, anom, bm, f"{bm} session unhealthy: {reason_tag}", balances)
+            balances[bm] = fresh_health.balance_minor
+        return (True, PilotAnomalyCode.NONE, None, "", balances)
 
     def _persist_dropped_session(self, bm: str, code: PilotAnomalyCode, detail: str, now: float) -> None:
         is_att = code != PilotAnomalyCode.LOGGED_OUT
@@ -1213,9 +2024,9 @@ class PilotEngine:
         leg1_in = gate.leg1
         leg2_in = gate.leg2
 
-        # 3. Live preflight session health check before reserving slot
+        # 3. Live preflight session health & known balance pre-check before reserving slot
         if not is_dry_run and self.check_session_before_live:
-            ok_sess, sess_anom, sess_bm, sess_msg = self._preflight_live_sessions(now)
+            ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(now)
             if not ok_sess:
                 self._trigger_halt(
                     code=sess_anom,
@@ -1235,6 +2046,30 @@ class PilotEngine:
                     anomaly_code=sess_anom,
                     halt_triggered=True,
                     reason=sess_msg,
+                )
+            # P2: pre-check known balance_minor < planned_leg_stake_cents before Leg 1 submit
+            bal_l1 = live_balances.get(PILOT_LEG1_BOOKMAKER)
+            bal_l2 = live_balances.get(PILOT_LEG2_BOOKMAKER)
+            bal_blocks: list[str] = []
+            bal_msgs: list[str] = []
+            if bal_l1 is not None and bal_l1 < gate.leg1_stake_cents:
+                bal_blocks.append("leg1_insufficient_balance")
+                bal_msgs.append(f"{PILOT_LEG1_BOOKMAKER} balance {bal_l1}c < planned Leg 1 stake {gate.leg1_stake_cents}c")
+            if bal_l2 is not None and bal_l2 < gate.leg2_stake_cents:
+                bal_blocks.append("leg2_insufficient_balance")
+                bal_msgs.append(f"{PILOT_LEG2_BOOKMAKER} balance {bal_l2}c < planned Leg 2 stake {gate.leg2_stake_cents}c")
+            if bal_blocks:
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode="LIVE",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=tuple(bal_blocks),
+                    unverified_pilot_override=gate.unverified_pilot_override,
+                    unverified_override_reasons=gate.unverified_override_reasons,
+                    reason="; ".join(bal_msgs),
                 )
 
         # 4. Atomically reserve attempt + DST-safe 3/day cap BEFORE creating audit dir (no orphan dirs on reject)
@@ -1406,7 +2241,10 @@ class PilotEngine:
                 "error_code": None if anomaly_val == PilotAnomalyCode.NONE else anomaly_val.value,
                 "error_message": reason_val if status_val in (PilotAttemptStatus.FAILED, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED, PilotAttemptStatus.ABORTED) else None,
             }
-            audit.write_summary(summary)
+            try:
+                audit.write_summary(summary)
+            finally:
+                audit.close()
             self.audit_store.enforce_retention(protect_attempt_ids={attempt_id})
 
         try:
@@ -1490,9 +2328,8 @@ class PilotEngine:
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
                 settlement_status=opportunity.settlement_status,
-                # Policy enforces identity_verified=True; PilotGate already hard-blocked all mismatches/conflicts/expiry
-                # and recorded the honest raw status in PilotStore, attempt.json, BetTracker v2, and Telegram.
-                identity_verified=True if gate.unverified_pilot_override else bool(opportunity.identity_verified),
+                # P0-4: NEVER falsify identity_verified=False even when allow_unverified_pilot=True
+                identity_verified=bool(opportunity.identity_verified),
                 is_live=False,
             )
 
@@ -2447,6 +3284,189 @@ class PilotEngine:
                                 storno_on_unavailable=True,
                             )
                         if sm.state == ExecutionState.LEG2_RECALC:
+                            # P0-5: When shifted Leg 2 live odds or caps change recalculated stake != prepared stake
+                            # (or initial prepare was not READY) while still profitable, re-prepare ONCE with the
+                            # exact recalculated stake so the NikeSK DOM betslip NEVER submits a stale stake.
+                            recalc_s2 = int(sm.runtime.get("leg2_recalc_cents") or 0)
+                            recalc_w = sm.runtime.get("leg2_recalc_worst_net_cents")
+                            prep_meta_cents = _parse_minor_cents(prep2.metadata.get("prepared_stake_cents"))
+                            if prep_meta_cents is None and "stake_eur" in prep2.metadata:
+                                prep_meta_cents = _parse_eur_to_cents(prep2.metadata.get("stake_eur"))
+                            prepared_s2_cents = prep_meta_cents if prep_meta_cents is not None else req_s2
+
+                            need_reprepare = (
+                                recalc_w is not None
+                                and int(recalc_w) > 0
+                                and recalc_s2 >= 100
+                                and (recalc_s2 != prepared_s2_cents or prep2.status != PrepareStatus.READY)
+                            )
+                            if need_reprepare:
+                                ks2_re, _ = self.kill_switch.is_engaged(env=self._env)
+                                cfg2_re = self.store.get_config()
+                                if (
+                                    ks2_re
+                                    or not is_pilot_env_live_allowed(self._env)
+                                    or cfg2_re.halted
+                                    or not cfg2_re.live_enabled
+                                ):
+                                    leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                                    sm.fail_leg2_prepare(
+                                        next_cmd("fail_leg2_reprep_stop"),
+                                        clock_now,
+                                        reason="stop_or_kill_switch_before_leg2_reprepare",
+                                    )
+                                else:
+                                    try:
+                                        prep2_re: PilotPrepareResult = nike.prepare_leg(
+                                            PilotPrepareRequest(
+                                                attempt_id=attempt_id,
+                                                execution_id=execution_id,
+                                                command_id=next_cmd("reprep_leg2"),
+                                                leg_role=LegRole.LEG2,
+                                                bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                stake_cents=recalc_s2,
+                                                expected_odds=prep2.live_odds,
+                                                min_acceptable_odds=prep2.live_odds,
+                                                requested_at=clock_now,
+                                                match_url=leg2_in.match_url,
+                                                match_name=match_name,
+                                                market=opportunity.market,
+                                                selection=leg2_in.selection_name or leg2_in.outcome,
+                                                outcome=leg2_in.outcome,
+                                                fixture=leg2_in.fixture,
+                                                market_id=leg2_in.market_id,
+                                                selection_id=leg2_in.selection_id,
+                                                event_start_at=ev_start_l2,
+                                            ),
+                                            audit=audit,
+                                        )
+                                    except PilotAdapterAnomalyError as exc:
+                                        deferred_halt_anomaly = exc.anomaly_code
+                                        deferred_halt_reason = exc.detail
+                                        deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                                        leg2_outcome_label = exc.anomaly_code.value.upper()
+                                        sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom_exc"), clock_now, reason=exc.detail)
+                                    except Exception as exc:  # noqa: BLE001 — never submit blindly; storno Leg 1 first then halt
+                                        deferred_halt_anomaly = PilotAnomalyCode.UNHANDLED_EXCEPTION
+                                        deferred_halt_reason = sanitize_pilot_text(f"{type(exc).__name__}: {exc}")[:400]
+                                        deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                                        leg2_outcome_label = "REPREPARE_EXCEPTION"
+                                        try:
+                                            audit.record_step(
+                                                bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                leg="LEG2",
+                                                state=sm.state.value,
+                                                action="reprepare_leg_exception",
+                                                outcome="storno_leg1_then_halt",
+                                                error_code=deferred_halt_anomaly.value,
+                                                error=deferred_halt_reason,
+                                                ts=clock_now,
+                                            )
+                                        except Exception as audit_exc:  # noqa: BLE001
+                                            log.warning("Audit record_step failed during leg2 reprepare exception: %s", type(audit_exc).__name__)
+                                        sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_exc"), clock_now, reason=deferred_halt_reason)
+                                    else:
+                                        clock_now = max(clock_now, prep2_re.observed_at)
+                                        if prep2_re.live_odds is not None:
+                                            leg2_obs_odds = prep2_re.live_odds
+                                        re_meta_cents = _parse_minor_cents(prep2_re.metadata.get("prepared_stake_cents"))
+                                        if re_meta_cents is None and "stake_eur" in prep2_re.metadata:
+                                            re_meta_cents = _parse_eur_to_cents(prep2_re.metadata.get("stake_eur"))
+                                        re_prepared_cents = re_meta_cents if re_meta_cents is not None else recalc_s2
+                                        if prep2_re.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                                            deferred_halt_anomaly = prep2_re.anomaly_code
+                                            deferred_halt_reason = prep2_re.reason or prep2_re.anomaly_code.value
+                                            deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                                            leg2_outcome_label = prep2_re.anomaly_code.value.upper()
+                                            sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom"), clock_now, reason=deferred_halt_reason)
+                                        elif prep2_re.status != PrepareStatus.READY or prep2_re.live_odds is None:
+                                            leg2_outcome_label = f"REPREP_{prep2_re.status.value}"
+                                            sm.fail_leg2_prepare(
+                                                next_cmd("fail_leg2_reprep_not_ready"),
+                                                clock_now,
+                                                reason=prep2_re.reason or f"leg2_reprepare_{prep2_re.status.value.lower()}",
+                                            )
+                                        elif re_prepared_cents != recalc_s2:
+                                            leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
+                                            sm.fail_leg2_prepare(
+                                                next_cmd("fail_leg2_reprep_stake_mismatch"),
+                                                clock_now,
+                                                reason=f"prepared_stake_mismatch:{re_prepared_cents}!={recalc_s2}",
+                                            )
+                                        elif prep2_re.max_stake_cents is not None and prep2_re.max_stake_cents < recalc_s2:
+                                            leg2_outcome_label = "REPREP_CAPPED"
+                                            sm.fail_leg2_prepare(
+                                                next_cmd("fail_leg2_reprep_cap"),
+                                                clock_now,
+                                                reason=f"leg2_reprepare_capped:{prep2_re.max_stake_cents}<{recalc_s2}",
+                                            )
+                                        else:
+                                            re_eff_rem: int | None = None
+                                            if prep2_re.max_stake_cents is not None:
+                                                re_eff_rem = (prep2_re.max_stake_cents // 100) * 100
+                                            re_leg_cap_eur = (
+                                                min(eff_max_stake_eur, re_eff_rem // 100)
+                                                if re_eff_rem is not None
+                                                else eff_max_stake_eur
+                                            )
+                                            re_cap = CapSpec(
+                                                leg_cap_euros=re_leg_cap_eur,
+                                                total_cap_cents=max_stake_cents,
+                                                total_cap_euros=eff_max_stake_eur,
+                                            )
+                                            _, s2_after_re = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, prep2_re.live_odds), re_cap)
+                                            w_after_re = worst_net_cents(leg1_acc_cents, leg1_acc_odds, s2_after_re, prep2_re.live_odds)
+                                            if s2_after_re != recalc_s2 or w_after_re is None or w_after_re <= 0:
+                                                leg2_outcome_label = "REPREP_ODDS_DRIFT"
+                                                sm.fail_leg2_prepare(
+                                                    next_cmd("fail_leg2_reprep_drift"),
+                                                    clock_now,
+                                                    reason=f"leg2_reprepare_drift:s2={s2_after_re}!=recalc={recalc_s2},w={w_after_re}",
+                                                )
+                                            else:
+                                                prep2 = prep2_re
+                                                prepared_s2_cents = re_prepared_cents
+                                                eff_rem_cents = re_eff_rem
+                                                fresh_q2 = LegQuote(
+                                                    bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                    price=prep2_re.live_odds,
+                                                    outcome=leg2_in.outcome,
+                                                    fixture=leg2_in.fixture,
+                                                    market_id=leg2_in.market_id,
+                                                    selection_id=leg2_in.selection_id,
+                                                    confirmed_at=prep2_re.observed_at,
+                                                    status="open",
+                                                    currency="EUR",
+                                                    semantics=leg2_in.semantics,
+                                                    event_start_at=ev_start_l2,
+                                                    is_live=False,
+                                                    storno_verified=True,
+                                                    storno_activated=leg2_in.storno_activated,
+                                                    ticket_storno_deadline_at=leg2_in.ticket_storno_deadline_at,
+                                                )
+
+                            # Belt-and-suspenders: verify exact planned submit stake == prepared betslip stake BEFORE entering LEG2_SUBMITTING
+                            if sm.state == ExecutionState.LEG2_RECALC and recalc_w is not None and int(recalc_w) > 0:
+                                chk_leg_cap_eur = (
+                                    min(eff_max_stake_eur, eff_rem_cents // 100)
+                                    if eff_rem_cents is not None
+                                    else eff_max_stake_eur
+                                )
+                                chk_cap = CapSpec(
+                                    leg_cap_euros=chk_leg_cap_eur,
+                                    total_cap_cents=max_stake_cents,
+                                    total_cap_euros=eff_max_stake_eur,
+                                )
+                                _, chk_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, fresh_q2.price), chk_cap)
+                                if chk_s2 != prepared_s2_cents:
+                                    leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
+                                    sm.fail_leg2_prepare(
+                                        next_cmd("fail_leg2_stake_mismatch"),
+                                        clock_now,
+                                        reason=f"prepared_stake_mismatch:{prepared_s2_cents}!={chk_s2}",
+                                    )
+
+                        if sm.state == ExecutionState.LEG2_RECALC:
                             out_b2 = sm.evaluate_and_begin_leg2_submit(
                                 next_cmd("begin_leg2"),
                                 clock_now,
@@ -2534,7 +3554,7 @@ class PilotEngine:
                                         counts_for_daily = True
                                         final_status = PilotAttemptStatus.HEDGED
                                         final_reason = "hedged"
-                                        today_cnt = self.store.get_today_live_count(now_ts=clock_now)
+                                        today_cnt = self.store.get_today_live_count(now_ts=now)
                                         roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents, leg2_acc_odds)
                                         roi2_str = f"{roi2_dec:.2f}" if roi2_dec is not None else None
                                         leg2_fill_dict = _build_leg_fill_payload(
@@ -2669,8 +3689,10 @@ class PilotEngine:
                                             reason=final_reason,
                                             now_ts=clock_now,
                                             attempt_id=attempt_id,
-                                            bookmaker=PILOT_LEG2_BOOKMAKER,
-                                            ticket_id=leg2_ticket_id,
+                                            bookmaker=PILOT_LEG1_BOOKMAKER,
+                                            ticket_id=leg1_ticket_id,
+                                            secondary_bookmaker=PILOT_LEG2_BOOKMAKER,
+                                            secondary_ticket_id=leg2_ticket_id,
                                             match=match_name,
                                             remaining_storno_sec=rem_s,
                                         )
@@ -2771,8 +3793,11 @@ class PilotEngine:
                                         reason=final_reason,
                                         now_ts=clock_now,
                                         attempt_id=attempt_id,
-                                        bookmaker=PILOT_LEG2_BOOKMAKER,
+                                        bookmaker=PILOT_LEG1_BOOKMAKER,
                                         ticket_id=leg1_ticket_id,
+                                        secondary_bookmaker=PILOT_LEG2_BOOKMAKER,
+                                        secondary_ticket_id=sub2.ticket_id,
+                                        session_drop_bookmaker=PILOT_LEG2_BOOKMAKER,
                                         match=match_name,
                                         remaining_storno_sec=rem_s,
                                     )
@@ -3226,13 +4251,26 @@ class PilotEngine:
                 if (leg1_ticket_id is not None or (sm is not None and sm.state == ExecutionState.MANUAL_INTERVENTION_REQUIRED))
                 else PilotAttemptStatus.FAILED
             )
+            exc_primary_bm = (
+                PILOT_LEG1_BOOKMAKER
+                if leg1_ticket_id is not None and (was_leg2_submitting or err_bm == PILOT_LEG2_BOOKMAKER or leg2_ticket_id is not None)
+                else (PILOT_LEG1_BOOKMAKER if (leg1_ticket_id is not None and err_bm is None) else err_bm)
+            )
+            exc_secondary_bm = (
+                PILOT_LEG2_BOOKMAKER
+                if leg1_ticket_id is not None and (was_leg2_submitting or err_bm == PILOT_LEG2_BOOKMAKER or leg2_ticket_id is not None)
+                else None
+            )
             self._trigger_halt(
                 code=final_anomaly,
                 reason=final_reason,
                 now_ts=clock_now,
                 attempt_id=attempt_id,
-                bookmaker=err_bm,
+                bookmaker=exc_primary_bm,
                 ticket_id=leg1_ticket_id,
+                secondary_bookmaker=exc_secondary_bm,
+                secondary_ticket_id=leg2_ticket_id if exc_secondary_bm is not None else None,
+                session_drop_bookmaker=err_bm,
                 match=match_name,
                 remaining_storno_sec=rem_s,
                 notify_kind="storno_failed" if storno_triggered and leg1_ticket_id else "anomaly",

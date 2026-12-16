@@ -20,8 +20,10 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 import threading
 import time
+import zlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -108,6 +110,163 @@ def generate_attempt_id(ts: float | None = None) -> str:
 def format_utc_iso(ts: float) -> str:
     dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(ctype)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _render_red_ring_png(png_bytes: bytes, x: int, y: int) -> bytes | None:
+    """Pure-stdlib red click-ring renderer for 8-bit RGB/RGBA PNG screenshots (zip-bomb safe)."""
+    if (
+        not isinstance(png_bytes, (bytes, bytearray))
+        or len(png_bytes) < len(PNG_MAGIC) + 25
+        or len(png_bytes) > MAX_SCREENSHOT_BYTES
+        or bytes(png_bytes[: len(PNG_MAGIC)]) != PNG_MAGIC
+    ):
+        return None
+
+    pos = len(PNG_MAGIC)
+    total_len = len(png_bytes)
+    width = height = bit_depth = color_type = compression = filter_method = interlace = -1
+    idat_parts: list[bytes] = []
+    seen_ihdr = False
+    while pos + 12 <= total_len:
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = bytes(png_bytes[pos + 4 : pos + 8])
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > total_len:
+            return None
+        if ctype == b"IHDR":
+            if length != 13:
+                return None
+            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+                ">IIBBBBB", png_bytes[data_start:data_end]
+            )
+            seen_ihdr = True
+        elif ctype == b"IDAT":
+            idat_parts.append(bytes(png_bytes[data_start:data_end]))
+        elif ctype == b"IEND":
+            break
+        pos = data_end + 4
+
+    if (
+        not seen_ihdr
+        or not idat_parts
+        or bit_depth != 8
+        or color_type not in (2, 6)
+        or compression != 0
+        or filter_method != 0
+        or interlace != 0
+        or width < 1
+        or height < 1
+        or width > 8192
+        or height > 8192
+    ):
+        return None
+
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    expected_raw = height * (1 + stride)
+    if expected_raw > 64 * 1024 * 1024:
+        return None
+
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(b"".join(idat_parts), expected_raw + 1)
+        if len(raw) != expected_raw or not decomp.eof:
+            return None
+    except zlib.error:
+        return None
+
+    pixels = bytearray(height * stride)
+    for row in range(height):
+        src_off = row * (1 + stride)
+        ftype = raw[src_off]
+        src_row = src_off + 1
+        dst_off = row * stride
+        prev_off = dst_off - stride
+        if ftype == 0:
+            pixels[dst_off : dst_off + stride] = raw[src_row : src_row + stride]
+        elif ftype == 1:
+            for i in range(stride):
+                a = pixels[dst_off + i - bpp] if i >= bpp else 0
+                pixels[dst_off + i] = (raw[src_row + i] + a) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                b = pixels[prev_off + i] if row > 0 else 0
+                pixels[dst_off + i] = (raw[src_row + i] + b) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = pixels[dst_off + i - bpp] if i >= bpp else 0
+                b = pixels[prev_off + i] if row > 0 else 0
+                pixels[dst_off + i] = (raw[src_row + i] + ((a + b) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = pixels[dst_off + i - bpp] if i >= bpp else 0
+                b = pixels[prev_off + i] if row > 0 else 0
+                c = pixels[prev_off + i - bpp] if (row > 0 and i >= bpp) else 0
+                pixels[dst_off + i] = (raw[src_row + i] + _paeth_predictor(a, b, c)) & 0xFF
+        else:
+            return None
+
+    cx = max(0, min(width - 1, int(x)))
+    cy = max(0, min(height - 1, int(y)))
+
+    def _paint_red(px: int, py: int) -> None:
+        if 0 <= px < width and 0 <= py < height:
+            off = py * stride + px * bpp
+            pixels[off] = 255
+            pixels[off + 1] = 32
+            pixels[off + 2] = 32
+            if bpp == 4:
+                pixels[off + 3] = 255
+
+    if width <= 4 or height <= 4:
+        _paint_red(cx, cy)
+    else:
+        outer_r = min(18, max(3, min(width, height) // 3))
+        inner_r = max(1, outer_r - 3)
+        outer_r2 = outer_r * outer_r
+        inner_r2 = inner_r * inner_r
+        for dy in range(-outer_r, outer_r + 1):
+            py = cy + dy
+            if py < 0 or py >= height:
+                continue
+            dy2 = dy * dy
+            for dx in range(-outer_r, outer_r + 1):
+                d2 = dx * dx + dy2
+                if (inner_r2 <= d2 <= outer_r2) or d2 <= 4:
+                    _paint_red(cx + dx, py)
+
+    out_scanlines = bytearray(expected_raw)
+    for row in range(height):
+        dst_off = row * (1 + stride)
+        out_scanlines[dst_off] = 0
+        src_off = row * stride
+        out_scanlines[dst_off + 1 : dst_off + 1 + stride] = pixels[src_off : src_off + stride]
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    idat = zlib.compress(bytes(out_scanlines), level=6)
+    out_png = PNG_MAGIC + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    if len(out_png) > MAX_SCREENSHOT_BYTES:
+        return None
+    return out_png
 
 
 def _normalize_click_xy(click_xy: Any) -> dict[str, int] | None:
@@ -213,6 +372,37 @@ class AuditAttemptSession:
 
         self._timeline_path = self._attempt_dir / "timeline.jsonl"
         self._summary_path = self._attempt_dir / "attempt.json"
+        self._active_lock_path = self._attempt_dir / ".active.lock"
+        # Create 0600 O_NOFOLLOW .active.lock so enforce_retention() never prunes an active attempt
+        lfd = os.open(
+            str(self._active_lock_path),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(lfd, f"{os.getpid()}\n".encode("ascii"))
+            os.fsync(lfd)
+        finally:
+            os.close(lfd)
+        try:
+            os.chmod(self._active_lock_path, 0o600)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        """Release ``.active.lock`` cleanly once the attempt has completed or closed."""
+        with self._lock:
+            try:
+                if not self._active_lock_path.is_symlink():
+                    self._active_lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def __enter__(self) -> AuditAttemptSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     @property
     def attempt_id(self) -> str:
@@ -402,6 +592,8 @@ class AuditAttemptSession:
         marked_png: str | bytes | Path | None = None,
         dom_snapshot: str | bytes | Path | None = None,
         dom_html: str | bytes | None = None,
+        mark_click: bool | None = None,
+        marker_source: str | None = None,
         meta: Mapping[str, Any] | None = None,
         ts: float | str | None = None,
     ) -> dict[str, Any]:
@@ -418,27 +610,61 @@ class AuditAttemptSession:
         if isinstance(stake_cents, int) and not isinstance(stake_cents, bool):
             stake_eur_val = stake_cents // 100 if stake_cents % 100 == 0 else format_eur_exact(stake_cents)[0]
 
+        norm_click_xy = _normalize_click_xy(click_xy)
         with self._lock:
             self._step_seq += 1
             seq = self._step_seq
+            before_in = before_screenshot if before_screenshot is not None else before_png
+            after_in = after_screenshot if after_screenshot is not None else after_png
+            marked_in = marked_screenshot if marked_screenshot is not None else marked_png
             b_ref = self._ingest_screenshot_input(
-                before_screenshot if before_screenshot is not None else before_png,
+                before_in,
                 step_seq=seq,
                 action=str(action),
                 phase="before",
             )
             a_ref = self._ingest_screenshot_input(
-                after_screenshot if after_screenshot is not None else after_png,
+                after_in,
                 step_seq=seq,
                 action=str(action),
                 phase="after",
             )
             m_ref = self._ingest_screenshot_input(
-                marked_screenshot if marked_screenshot is not None else marked_png,
+                marked_in,
                 step_seq=seq,
                 action=str(action),
                 phase="marked",
             )
+            # #44 / #41 parity: when mark_click=True and no explicit marked screenshot was supplied,
+            # render a valid red-ring *_marked.png directly onto before_png / after_png at click_xy.
+            if m_ref is None and mark_click is True and norm_click_xy is not None:
+                src_choice = str(marker_source or "before").strip().lower()
+                src_bytes: bytes | None = None
+                primary_in, fallback_in = (after_in, before_in) if src_choice == "after" else (before_in, after_in)
+                primary_ref, fallback_ref = (a_ref, b_ref) if src_choice == "after" else (b_ref, a_ref)
+                for cand in (primary_in, fallback_in):
+                    if isinstance(cand, (bytes, bytearray)):
+                        src_bytes = bytes(cand)
+                        break
+                if src_bytes is None:
+                    for ref_name in (primary_ref, fallback_ref):
+                        if ref_name is not None:
+                            ref_path = self._attempt_dir / ref_name
+                            if ref_path.is_file() and not ref_path.is_symlink():
+                                try:
+                                    src_bytes = ref_path.read_bytes()
+                                    break
+                                except OSError:
+                                    pass
+                if src_bytes is not None:
+                    marked_bytes = _render_red_ring_png(src_bytes, norm_click_xy["x"], norm_click_xy["y"])
+                    if marked_bytes is not None:
+                        m_ref = self.save_screenshot(
+                            step_seq=seq,
+                            action=str(action),
+                            phase="marked",
+                            png_bytes=marked_bytes,
+                        )
             d_ref = (
                 self._ingest_dom_input(dom_snapshot, step_seq=seq, action=str(action), is_html_content=False)
                 if dom_snapshot is not None
@@ -456,7 +682,7 @@ class AuditAttemptSession:
                 "selector": sanitize_pilot_text(selector) if selector is not None else None,
                 "frame_url": strip_url_query(frame_url) if frame_url is not None else None,
                 "element_text": sanitize_pilot_text(element_text)[:256] if element_text is not None else None,
-                "click_xy": _normalize_click_xy(click_xy),
+                "click_xy": norm_click_xy,
                 "expected_odds": safe_decimal_str(expected_odds) if isinstance(expected_odds, Decimal) else (sanitize_pilot_text(str(expected_odds))[:64] if expected_odds is not None else None),
                 "observed_odds": safe_decimal_str(observed_odds) if isinstance(observed_odds, Decimal) else (sanitize_pilot_text(str(observed_odds))[:64] if observed_odds is not None else None),
                 "stake_cents": stake_cents if (isinstance(stake_cents, int) and not isinstance(stake_cents, bool)) else None,
@@ -469,6 +695,8 @@ class AuditAttemptSession:
                 "after_screenshot": a_ref,
                 "marked_screenshot": m_ref,
                 "dom_snapshot": d_ref,
+                "mark_click": bool(mark_click) if isinstance(mark_click, bool) else None,
+                "marker_source": sanitize_pilot_text(str(marker_source))[:64] if marker_source is not None else None,
                 "meta": sanitize_pilot_payload(dict(meta or {})),
             }
             line = json.dumps(sanitize_pilot_payload(row), ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -514,6 +742,7 @@ class AuditAttemptSession:
                 os.chmod(self._summary_path, 0o600)
             except OSError:
                 pass
+            self.close()
             return clean
 
 

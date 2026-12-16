@@ -42,12 +42,15 @@ from surebet.execution.pilot_contracts import (
     PilotNotFoundError,
     PilotOpportunity,
     PilotPreconditionError,
+    PilotPrepareResult,
     PilotSessionStatus,
+    PilotSubmitResult,
     PilotSubmitStatus,
     PilotValidationError,
     SessionHealthResult,
     TINY_VALID_PNG,
-    _parse_balance_to_cents,
+    _parse_eur_to_cents,
+    _parse_minor_cents,
     adapt_kwarg_adapter,
     format_eur_exact,
     is_pilot_env_live_allowed,
@@ -87,19 +90,30 @@ def _make_opp(
     price1: str | Decimal = "2.15",
     price2: str | Decimal = "2.10",
     sport: str = "soccer",
-    market: str = "h2h",
+    market: str = "totals_2.5",
+    leg1_outcome: str = "over",
+    leg2_outcome: str = "under",
     home: str = "Slovan Bratislava",
     away: str = "Spartak Trnava",
     leg1_home: str = "Slovan Bratislava",
     leg1_away: str = "Spartak Trnava",
     leg2_home: str = "Slovan Bratislava",
     leg2_away: str = "Spartak Trnava",
+    leg1_event_name: str = "",
+    leg2_event_name: str = "",
     leg1_sport: str = "",
     leg2_sport: str = "",
     leg1_league: str = "",
     leg2_league: str = "",
     leg1_start: float | None = None,
     leg2_start: float | None = None,
+    leg1_confirmed_at: float | None = None,
+    leg2_confirmed_at: float | None = None,
+    detected_at: float | None = None,
+    leg1_semantics: dict[str, Any] | None = None,
+    leg2_semantics: dict[str, Any] | None = None,
+    leg1_type_id: str = "",
+    leg2_type_id: str = "",
     settlement: str | None = "verified",
     settlement_status: str | None = "compatible",
     settlement_completed: str | None = "verified",
@@ -116,34 +130,40 @@ def _make_opp(
     l1 = PilotLegInput(
         bookmaker=book1,
         price=price1,
-        outcome="home",
+        outcome=leg1_outcome,
         fixture="fx-f-101",
         market_id="mkt-f-1",
         selection_id="sel-f-1",
-        confirmed_at=now_ts - 1.0,
+        confirmed_at=(now_ts - 1.0) if leg1_confirmed_at is None else leg1_confirmed_at,
         event_start_at=ev_start if leg1_start is None else leg1_start,
         home=leg1_home,
         away=leg1_away,
+        event_name=leg1_event_name,
         sport=leg1_sport,
         league=leg1_league,
+        semantics=leg1_semantics,
+        type_id=leg1_type_id,
         match_url="https://www.ifortuna.sk/stavkovanie/futbal/slovan-spartak",
-        selection_name="Slovan Bratislava",
+        selection_name=leg1_outcome,
     )
     l2 = PilotLegInput(
         bookmaker=book2,
         price=price2,
-        outcome="away",
+        outcome=leg2_outcome,
         fixture="fx-n-202",
         market_id="mkt-n-1",
         selection_id="sel-n-2",
-        confirmed_at=now_ts - 1.0,
+        confirmed_at=(now_ts - 1.0) if leg2_confirmed_at is None else leg2_confirmed_at,
         event_start_at=ev_start if leg2_start is None else leg2_start,
         home=leg2_home,
         away=leg2_away,
+        event_name=leg2_event_name,
         sport=leg2_sport,
         league=leg2_league,
+        semantics=leg2_semantics,
+        type_id=leg2_type_id,
         match_url="https://www.nike.sk/tipovanie/futbal/slovan-spartak",
-        selection_name="Spartak Trnava",
+        selection_name=leg2_outcome,
     )
     legs = (l1, l2, extra_leg) if extra_leg is not None else (l1, l2)
     return PilotOpportunity(
@@ -155,6 +175,7 @@ def _make_opp(
         away=away,
         match_name=f"{home} - {away}",
         event_start_at=ev_start,
+        detected_at=detected_at,
         is_live=is_live,
         settlement=settlement,
         settlement_status=settlement_status,
@@ -320,28 +341,37 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
         self.assertIn("event_already_started", d_started.blocks)
 
     def test_allow_unverified_pilot_vs_strict_incompatible_and_identity_mismatch_hard_blocks(self) -> None:
-        # 1. Unverified settlement + unverified identity blocked when allow_unverified_pilot=False
+        # 1. Unverified settlement (with verified identity) blocked when allow_unverified_pilot=False
         opp_unver = _make_opp(
             settlement="unverified",
             settlement_status="unknown",
             settlement_completed="unverified",
             settlement_tiers={"completed": "unverified", "postponement": "different"},
-            identity_verified=False,
-            identity_status="unverified",
+            identity_verified=True,
+            identity_status="verified",
         )
         d_strict = PilotGate.evaluate(opp_unver, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
         self.assertFalse(d_strict.allowed)
         self.assertIn("settlement_unverified", d_strict.blocks)
-        self.assertIn("identity_unverified", d_strict.blocks)
 
         # Permitted ONLY when allow_unverified_pilot=True, explicitly tagged unverified_pilot_override=True
         d_pilot = PilotGate.evaluate(opp_unver, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
         self.assertTrue(d_pilot.allowed)
         self.assertTrue(d_pilot.unverified_pilot_override)
-        self.assertEqual(set(d_pilot.unverified_override_reasons), {"settlement_unverified", "identity_unverified"})
+        self.assertEqual(set(d_pilot.unverified_override_reasons), {"settlement_unverified"})
         # Upstream opportunity classification is NEVER mutated
         self.assertEqual(opp_unver.settlement, "unverified")
-        self.assertFalse(opp_unver.identity_verified)
+
+        # P0-4: identity_verified=False MUST STAY HARD-BLOCKED even when allow_unverified_pilot=True!
+        opp_unver_id = _make_opp(
+            settlement="unverified",
+            settlement_completed="unverified",
+            identity_verified=False,
+            identity_status="unverified",
+        )
+        d_unver_id = PilotGate.evaluate(opp_unver_id, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_unver_id.allowed)
+        self.assertIn("identity_unverified", d_unver_id.blocks)
 
         # 2. STRICT HARD-BLOCK on ANY INCOMPATIBLE settlement even with allow_unverified_pilot=True!
         for kw in (
@@ -362,30 +392,69 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
             ({"identity_status": "conflict", "identity_verified": False}, "identity_mismatch"),
             ({"identity_status": "expired", "identity_verified": False}, "identity_expired"),
             ({"identity_valid_until": T0 - 1, "identity_verified": False}, "identity_expired"),
-            ({"leg1_home": "Slovan Bratislava", "leg1_away": "Spartak Trnava", "leg2_home": "Real Madrid", "leg2_away": "Barcelona", "identity_verified": False}, "identity_team_mismatch"),
-            ({"leg1_home": "Slavia Praha", "leg1_away": "Sparta Praha", "leg2_home": "Slavia Praha U21", "leg2_away": "Sparta Praha", "identity_verified": False}, "identity_squad_class_mismatch"),
-            ({"leg1_home": "Arsenal", "leg1_away": "Chelsea", "leg2_home": "Arsenal Women", "leg2_away": "Chelsea Women", "identity_verified": False}, "identity_squad_class_mismatch"),
-            ({"leg1_home": "Japan 1", "leg1_away": "Korea 1", "leg2_home": "Japan 3", "leg2_away": "Korea 1", "identity_verified": False}, "identity_team_suffix_mismatch"),
-            ({"leg1_sport": "soccer", "leg2_sport": "basketball", "identity_verified": False}, "event_sport_mismatch"),
-            ({"leg1_start": T0 + 3600, "leg2_start": T0 + 10800, "identity_verified": False}, "event_start_mismatch"),
-            ({"sport": "esports", "leg1_home": "Team Liquid", "leg1_away": "G2", "leg2_home": "Team Liquid", "leg2_away": "G2", "leg1_league": "ESL CS2", "leg2_league": "LEC LoL", "identity_verified": False}, "identity_esport_game_mismatch"),
+            ({"leg1_home": "Slovan Bratislava", "leg1_away": "Spartak Trnava", "leg2_home": "Real Madrid", "leg2_away": "Barcelona"}, "identity_team_mismatch"),
+            ({"leg1_home": "Slavia Praha", "leg1_away": "Sparta Praha", "leg2_home": "Slavia Praha U21", "leg2_away": "Sparta Praha"}, "identity_squad_class_mismatch"),
+            ({"leg1_home": "Arsenal", "leg1_away": "Chelsea", "leg2_home": "Arsenal Women", "leg2_away": "Chelsea Women"}, "identity_squad_class_mismatch"),
+            ({"leg1_home": "Japan 1", "leg1_away": "Korea 1", "leg2_home": "Japan 3", "leg2_away": "Korea 1"}, "identity_team_suffix_mismatch"),
+            ({"leg1_sport": "soccer", "leg2_sport": "basketball"}, "event_sport_mismatch"),
+            ({"leg1_start": T0 + 3600, "leg2_start": T0 + 10800}, "event_start_mismatch"),
+            ({"sport": "esports", "market": "h2h", "leg1_outcome": "home", "leg2_outcome": "away", "leg1_home": "Team Liquid", "leg1_away": "G2", "leg2_home": "Team Liquid", "leg2_away": "G2", "leg1_league": "ESL CS2", "leg2_league": "LEC LoL"}, "identity_esport_game_mismatch"),
         ]
         for kw, expected_code in bad_id_cases:
             d_bad = PilotGate.evaluate(_make_opp(**kw), allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
             self.assertFalse(d_bad.allowed, f"Expected hard-block {expected_code} for {kw}")
             self.assertIn(expected_code, d_bad.blocks)
 
-        # Swapped home/away orientation on same teams IS allowed!
-        opp_swap = _make_opp(
+        # Swapped home/away orientation on side-free totals_2.5 IS allowed (with verified identity)!
+        opp_swap_totals = _make_opp(
+            market="totals_2.5",
+            leg1_outcome="over",
+            leg2_outcome="under",
             leg1_home="Slovan Bratislava",
             leg1_away="Spartak Trnava",
             leg2_home="Spartak Trnava",
             leg2_away="ŠK Slovan Bratislava",
-            identity_verified=False,
-            identity_status="unverified",
+            identity_verified=True,
+            identity_status="verified",
         )
-        d_swap = PilotGate.evaluate(opp_swap, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
-        self.assertTrue(d_swap.allowed)
+        d_swap_totals = PilotGate.evaluate(opp_swap_totals, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertTrue(d_swap_totals.allowed)
+
+        # Swapped home/away orientation on side-oriented 2-way tennis h2h: home + home = opposite players (ALLOWED),
+        # while home + away = SAME player (HARD-BLOCKED)!
+        opp_swap_tennis_ok = _make_opp(
+            sport="tennis",
+            market="h2h",
+            home="Carlos Alcaraz",
+            away="Jannik Sinner",
+            leg1_home="Carlos Alcaraz",
+            leg1_away="Jannik Sinner",
+            leg2_home="Jannik Sinner",
+            leg2_away="Carlos Alcaraz",
+            leg1_outcome="home",
+            leg2_outcome="home",
+            identity_verified=True,
+            identity_status="verified",
+        )
+        self.assertTrue(PilotGate.evaluate(opp_swap_tennis_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+
+        opp_swap_tennis_bad = _make_opp(
+            sport="tennis",
+            market="h2h",
+            home="Carlos Alcaraz",
+            away="Jannik Sinner",
+            leg1_home="Carlos Alcaraz",
+            leg1_away="Jannik Sinner",
+            leg2_home="Jannik Sinner",
+            leg2_away="Carlos Alcaraz",
+            leg1_outcome="home",
+            leg2_outcome="away",
+            identity_verified=True,
+            identity_status="verified",
+        )
+        d_swap_bad = PilotGate.evaluate(opp_swap_tennis_bad, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_swap_bad.allowed)
+        self.assertIn("same_outcome_not_hedge", d_swap_bad.blocks)
 
 
 class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
@@ -776,7 +845,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             assert bt_ledger is not None
             # Cached session in PilotStore still says logged_in=True, but live NikeSK session expired!
             na.logged_in = False
-            res = engine.execute_opportunity(_make_opp(), now_ts=T0 + 60)
+            res = engine.execute_opportunity(_make_opp(now_ts=T0 + 60), now_ts=T0 + 60)
             self.assertFalse(res.allowed)
             self.assertTrue(res.halt_triggered)
             self.assertEqual(res.anomaly_code, PilotAnomalyCode.LOGGED_OUT)
@@ -1139,11 +1208,13 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             selection_id="nk-sel-2",
             confirmed_at=T0,
             event_start_at=T0 + 3600,
+            home="Slovan Bratislava",
+            away="Spartak Trnava",
         )
         opp_same = PilotOpportunity(
             opportunity_id="opp-same",
             sport="soccer",
-            market="h2h",
+            market="totals_2.5",
             legs=(l1, l2),
             home="Slovan Bratislava",
             away="Spartak Trnava",
@@ -1279,9 +1350,12 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         # Huge-exponent Decimal DoS guard (zero 50k-char expansion!)
         huge = Decimal("1e50000")
         self.assertEqual(safe_decimal_str(huge), "?")
-        self.assertIsNone(_parse_balance_to_cents(huge))
-        self.assertIsNone(_parse_balance_to_cents("1e50000"))
-        self.assertIsNone(_parse_balance_to_cents("-5.00"))
+        self.assertIsNone(_parse_eur_to_cents(huge))
+        self.assertIsNone(_parse_eur_to_cents("1e50000"))
+        self.assertIsNone(_parse_eur_to_cents("-5.00"))
+        self.assertIsNone(_parse_minor_cents(huge))
+        self.assertIsNone(_parse_minor_cents("1e50000"))
+        self.assertIsNone(_parse_minor_cents("-500"))
         clean_p = sanitize_pilot_payload({"x": huge, "chat_id": "999888", "rfbauth": "/tmp/pw"})
         self.assertEqual(clean_p["x"], "?")
         self.assertEqual(clean_p["chat_id"], "<REDACTED>")
@@ -1597,9 +1671,9 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 self.assertEqual(h_lock.status, PilotSessionStatus.NEEDS_ATTENTION)
                 self.assertEqual(h_lock.attention_reason, "active_browser_lock")
 
-                # Verify AuditAttemptSession preserves before_png bytes + redacted dom_html + respects .active.lock / .audit.lock + parses ISO timestamps!
+                # Verify AuditAttemptSession preserves before_png bytes + redacted dom_html + auto .active.lock / .audit.lock + ISO timestamps!
                 s_a = audit_store.start_attempt(attempt_id="20261216-100000_locked01", started_at=T0 - 60)
-                (s_a.attempt_dir / ".active.lock").write_text("1", encoding="utf-8")
+                self.assertTrue((s_a.attempt_dir / ".active.lock").exists())
                 step = s_a.record_step(
                     bookmaker=PILOT_LEG1_BOOKMAKER,
                     state="PLANNED",
@@ -1613,16 +1687,20 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 self.assertIsNotNone(step["dom_snapshot"])
                 dom_text = (s_a.attempt_dir / str(step["dom_snapshot"])).read_text(encoding="utf-8")
                 self.assertNotIn("dXNlcjpzZWNyZXQ", dom_text)
-                s_a.write_summary({"mode": "DRY_RUN", "status": "DRY_RUN_COMPLETE", "started_at": "2026-12-16T11:00:00Z", "finished_at": "2026-12-16T11:00:02Z"})
-                det = audit_store.read_attempt("20261216-100000_locked01")
-                self.assertIsInstance(det["summary"]["started_at"], float)
 
+                # While s_a is active (before write_summary/close), enforce_retention MUST NOT evict it!
                 s_b = audit_store.start_attempt(attempt_id="20261216-100001_locked02", started_at=T0 - 50)
                 (s_b.attempt_dir / ".audit.lock").write_text("1", encoding="utf-8")
                 s_b.write_summary({"mode": "DRY_RUN", "status": "DRY_RUN_COMPLETE", "started_at": T0 - 50})
-                evicted = audit_store.enforce_retention()
-                self.assertNotIn("20261216-100000_locked01", evicted)
-                self.assertNotIn("20261216-100001_locked02", evicted)
+                evicted_active = audit_store.enforce_retention()
+                self.assertNotIn("20261216-100000_locked01", evicted_active)
+                self.assertNotIn("20261216-100001_locked02", evicted_active)
+
+                # Once s_a writes summary, .active.lock is released cleanly
+                s_a.write_summary({"mode": "DRY_RUN", "status": "DRY_RUN_COMPLETE", "started_at": "2026-12-16T11:00:00Z", "finished_at": "2026-12-16T11:00:02Z"})
+                self.assertFalse((s_a.attempt_dir / ".active.lock").exists())
+                det = audit_store.read_attempt("20261216-100000_locked01")
+                self.assertIsInstance(det["summary"]["started_at"], float)
             finally:
                 store.close()
                 journal.close()
@@ -1694,19 +1772,18 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 journal.close()
 
     def test_verifier_p1_4_missing_confirmed_at_blocked_not_fabricated(self) -> None:
-        base = _make_opp()
         l1 = PilotLegInput(
-            bookmaker=PILOT_LEG1_BOOKMAKER, price="2.15", outcome="home",
+            bookmaker=PILOT_LEG1_BOOKMAKER, price="2.15", outcome="over",
             fixture="f1", market_id="m1", selection_id="s1",
             confirmed_at=None, event_start_at=T0 + 3600, home="Slovan Bratislava", away="Spartak Trnava",
         )
         l2 = PilotLegInput(
-            bookmaker=PILOT_LEG2_BOOKMAKER, price="2.10", outcome="away",
+            bookmaker=PILOT_LEG2_BOOKMAKER, price="2.10", outcome="under",
             fixture="f2", market_id="m2", selection_id="s2",
             confirmed_at=None, event_start_at=T0 + 3600, home="Slovan Bratislava", away="Spartak Trnava",
         )
         opp_missing_conf = PilotOpportunity(
-            opportunity_id="opp-no-conf", sport="soccer", market="h2h", legs=(l1, l2),
+            opportunity_id="opp-no-conf", sport="soccer", market="totals_2.5", legs=(l1, l2),
             home="Slovan Bratislava", away="Spartak Trnava", event_start_at=T0 + 3600,
             settlement="verified", settlement_completed="verified", settlement_status="compatible",
             identity_verified=True, identity_status="verified",
@@ -1869,6 +1946,834 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 self.assertFalse(st["live_enabled"])
                 self.assertIsNone(st["active_attempt_id"])
                 self.assertGreaterEqual(len(msgs), 1)
+            finally:
+                store.close()
+                journal.close()
+                if bt_ledger is not None:
+                    bt_ledger.close()
+
+
+class TestRound2ReviewRegressions(unittest.TestCase):
+    """Regression suite covering EVERY P0, P1, and P2 finding from AG-REVIEW (#41 & #44)."""
+
+    def test_p0_1_three_way_and_non_exhaustive_markets_hard_blocked_even_with_allow_unverified(self) -> None:
+        # 2-leg 3-way markets MUST be hard-blocked regardless of allow_unverified_pilot
+        bad_cases = [
+            ("soccer", "h2h", "home", "away", "three_way_market_not_exhaustive"),
+            ("soccer", "1x2", "home", "away", "three_way_market_not_exhaustive"),
+            ("soccer", "1h_h2h", "home", "away", "three_way_market_not_exhaustive"),
+            ("soccer", "eh_-1.0", "home", "away", "three_way_market_not_exhaustive"),
+            ("icehockey", "h2h", "home", "away", "three_way_market_not_exhaustive"),
+            ("icehockey", "h2h_regtime", "home", "away", "three_way_market_not_exhaustive"),
+            ("icehockey", "1x2", "home", "away", "three_way_market_not_exhaustive"),
+            ("handball", "h2h", "home", "away", "three_way_market_not_exhaustive"),
+            ("handball", "h2h_regtime", "home", "away", "three_way_market_not_exhaustive"),
+            ("basketball", "h2h", "home", "away", "three_way_market_not_exhaustive"),
+            ("basketball", "h2h_regtime", "home", "away", "three_way_market_not_exhaustive"),
+            ("soccer", "totals_2.0", "over", "under", "non_half_line_not_exhaustive"),
+            ("soccer", "ah_-1.0", "home", "away", "non_half_line_not_exhaustive"),
+            ("soccer", "dc", "1X", "X2", "non_exhaustive_market_partition"),
+            ("soccer", "dnb", "home", "away", "non_exhaustive_market_partition"),
+            ("soccer", "x:h2h&totals_2.5", "home+over", "away+under", "non_exhaustive_market_partition"),
+        ]
+        for sport, market, o1, o2, expected_code in bad_cases:
+            opp = _make_opp(sport=sport, market=market, leg1_outcome=o1, leg2_outcome=o2)
+            for allow_unv in (False, True):
+                dec = PilotGate.evaluate(opp, allow_unverified_pilot=allow_unv, max_stake_eur=15, now_ts=T0)
+                self.assertFalse(dec.allowed, f"Expected hard-block for {(sport, market, allow_unv)}")
+                self.assertIn(expected_code, dec.blocks, f"Expected {expected_code} in {dec.blocks} for {(sport, market)}")
+
+        # Valid exhaustive 2-way partitions MUST pass!
+        good_cases = [
+            ("soccer", "totals_2.5", "over", "under", None, None),
+            ("soccer", "btts", "yes", "no", None, None),
+            ("soccer", "ah_-1.5", "home", "away", None, None),
+            ("soccer", "oddeven", "odd", "even", None, None),
+            ("soccer", "cross_home", "home", "X2", None, None),
+            ("soccer", "h2h=home~dc=X2", "home", "X2", None, None),
+            ("tennis", "h2h", "home", "away", None, None),
+            (
+                "icehockey",
+                "h2h",
+                "home",
+                "away",
+                {"family": "winner", "way": 2, "scope": "overtime", "ot": True},
+                {"family": "winner", "way": 2, "scope": "overtime", "ot": True},
+            ),
+        ]
+        for sport, market, o1, o2, s1, s2 in good_cases:
+            opp = _make_opp(
+                sport=sport,
+                market=market,
+                leg1_outcome=o1,
+                leg2_outcome=o2,
+                leg1_semantics=s1,
+                leg2_semantics=s2,
+            )
+            dec = PilotGate.evaluate(opp, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+            self.assertTrue(dec.allowed, f"Expected valid 2-way {(sport, market)} allowed, got blocks={dec.blocks}")
+
+    def test_p0_2_direct_semantics_comparison_with_and_without_type_id_and_crossot_and_postponement(self) -> None:
+        # 1) icehockey crossot_home -> hard-blocked settlement_incompatible (with & without type_id)
+        for tid in ("", "tid-1"):
+            opp_crossot = _make_opp(
+                sport="icehockey",
+                market="crossot_home",
+                leg1_outcome="home",
+                leg2_outcome="X2",
+                leg1_type_id=tid,
+                leg2_type_id=tid,
+            )
+            dec = PilotGate.evaluate(opp_crossot, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed)
+            self.assertIn("settlement_incompatible", dec.blocks)
+
+        # 2) icehockey {period:ft, ot:False} vs {period:ot, ot:True} (with & without type_id)
+        for tid in ("", "tid-2"):
+            opp_rt_ot = _make_opp(
+                sport="icehockey",
+                market="totals_5.5",
+                leg1_outcome="over",
+                leg2_outcome="under",
+                leg1_semantics={"period": "ft", "ot": False},
+                leg2_semantics={"period": "ot", "ot": True},
+                leg1_type_id=tid,
+                leg2_type_id=tid,
+            )
+            dec = PilotGate.evaluate(opp_rt_ot, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed)
+            self.assertIn("settlement_incompatible", dec.blocks)
+
+        # 3) totals 2.5 vs 3.5 (with & without type_id)
+        for tid in ("", "tid-3"):
+            opp_tot_line = _make_opp(
+                sport="soccer",
+                market="totals_2.5",
+                leg1_outcome="over",
+                leg2_outcome="under",
+                leg1_semantics={"family": "totals", "line": 2.5},
+                leg2_semantics={"family": "totals", "line": 3.5},
+                leg1_type_id=tid,
+                leg2_type_id=tid,
+            )
+            dec = PilotGate.evaluate(opp_tot_line, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed)
+            self.assertIn("settlement_incompatible", dec.blocks)
+
+        # 4) AH -1.5 vs AH +2.5 (with & without type_id)
+        for tid in ("", "tid-4"):
+            opp_ah_line = _make_opp(
+                sport="soccer",
+                market="ah_-1.5",
+                leg1_outcome="home",
+                leg2_outcome="away",
+                leg1_semantics={"family": "ah", "handicap": -1.5},
+                leg2_semantics={"family": "ah", "handicap": 2.5},
+                leg1_type_id=tid,
+                leg2_type_id=tid,
+            )
+            dec = PilotGate.evaluate(opp_ah_line, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed)
+            self.assertIn("settlement_incompatible", dec.blocks)
+
+        # 5) postponement=incompatible (via semantics AND via settlement_tiers) + push/void/unit conflicts
+        for kw in (
+            {"leg1_semantics": {"postponement": "incompatible"}, "leg2_semantics": {"postponement": "24h"}},
+            {"settlement_tiers": {"completed": "verified", "postponement": "incompatible"}},
+            {"leg1_semantics": {"push": "refund"}, "leg2_semantics": {"push": "loss"}},
+            {"leg1_semantics": {"unit": "goals"}, "leg2_semantics": {"unit": "corners"}},
+            {"leg1_semantics": {"family": "totals"}, "leg2_semantics": {"family": "btts"}},
+        ):
+            dec = PilotGate.evaluate(_make_opp(**kw), allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed, f"Expected settlement_incompatible for {kw}")
+            self.assertIn("settlement_incompatible", dec.blocks)
+
+    def test_p0_3_swapped_orientation_and_outcome_synonyms_hard_blocked(self) -> None:
+        # 1) Fortuna (Slovan-Trnava, outcome="home") + Nike (Trnava-Slovan, outcome="away") -> BOTH back Slovan!
+        for sport, market in (("tennis", "h2h"), ("soccer", "ah_-1.5")):
+            opp_same_swapped = _make_opp(
+                sport=sport,
+                market=market,
+                leg1_home="Slovan Bratislava",
+                leg1_away="Spartak Trnava",
+                leg2_home="Spartak Trnava",
+                leg2_away="Slovan Bratislava",
+                leg1_outcome="home",
+                leg2_outcome="away",
+            )
+            dec = PilotGate.evaluate(opp_same_swapped, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed)
+            self.assertIn("same_outcome_not_hedge", dec.blocks)
+
+        # 2) Outcome synonyms: Fortuna "1" + Nike "home" -> same side -> hard-blocked!
+        opp_syn_h2h = _make_opp(sport="tennis", market="h2h", leg1_outcome="1", leg2_outcome="home")
+        dec_syn = PilotGate.evaluate(opp_syn_h2h, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(dec_syn.allowed)
+        self.assertIn("same_outcome_not_hedge", dec_syn.blocks)
+
+        opp_syn_ou = _make_opp(sport="soccer", market="totals_2.5", leg1_outcome="o", leg2_outcome="over")
+        dec_ou = PilotGate.evaluate(opp_syn_ou, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(dec_ou.allowed)
+        self.assertIn("same_outcome_not_hedge", dec_ou.blocks)
+
+        # 3) Valid swapped cross_home: Fortuna (Slovan-Trnava, "home") + Nike (Trnava-Slovan, "1X") -> true hedge!
+        opp_swap_cross_ok = _make_opp(
+            sport="soccer",
+            market="cross_home",
+            leg1_home="Slovan Bratislava",
+            leg1_away="Spartak Trnava",
+            leg2_home="Spartak Trnava",
+            leg2_away="Slovan Bratislava",
+            leg1_outcome="1",
+            leg2_outcome="1x",
+        )
+        self.assertTrue(PilotGate.evaluate(opp_swap_cross_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+
+        # 4) #48 AH sign/swapped edge cases:
+        # 4a) Swapped AH double-loss (-1.5 & -1.5 on opposing teams) -> HARD-BLOCKED!
+        opp_ah_swap_dbl = _make_opp(
+            sport="soccer",
+            market="ah_-1.5",
+            leg1_home="Slovan Bratislava",
+            leg1_away="Spartak Trnava",
+            leg2_home="Spartak Trnava",
+            leg2_away="Slovan Bratislava",
+            leg1_outcome="home",
+            leg2_outcome="home",
+            leg1_semantics={"family": "ah", "handicap": -1.5},
+            leg2_semantics={"family": "ah", "handicap": -1.5},
+        )
+        d_ah_dbl = PilotGate.evaluate(opp_ah_swap_dbl, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_ah_dbl.allowed)
+        self.assertIn("settlement_incompatible", d_ah_dbl.blocks)
+        self.assertIn("swapped_handicap_sign_unverified", d_ah_dbl.blocks)
+
+        # 4b) Unswapped AH o2=="home" sign mismatch (away -1.5 + home +1.5 on ah_-1.5) -> HARD-BLOCKED!
+        opp_ah_o2_bad = _make_opp(
+            sport="soccer",
+            market="ah_-1.5",
+            leg1_outcome="away",
+            leg2_outcome="home",
+            leg1_semantics={"family": "ah", "handicap": -1.5},
+            leg2_semantics={"family": "ah", "handicap": 1.5},
+        )
+        d_ah_o2 = PilotGate.evaluate(opp_ah_o2_bad, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_ah_o2.allowed)
+        self.assertIn("settlement_incompatible", d_ah_o2.blocks)
+
+        # 4c) Swapped AH without semantics line proof -> HARD-BLOCKED!
+        opp_ah_swap_noproof = _make_opp(
+            sport="soccer",
+            market="ah_-1.5",
+            leg1_home="Slovan Bratislava",
+            leg1_away="Spartak Trnava",
+            leg2_home="Spartak Trnava",
+            leg2_away="Slovan Bratislava",
+            leg1_outcome="home",
+            leg2_outcome="home",
+        )
+        d_ah_np = PilotGate.evaluate(opp_ah_swap_noproof, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_ah_np.allowed)
+        self.assertIn("swapped_handicap_sign_unverified", d_ah_np.blocks)
+
+        # 4d) Valid swapped AH (Slovan-Trnava home -1.5 + Trnava-Slovan home +1.5) -> ALLOWED!
+        opp_ah_swap_ok = _make_opp(
+            sport="soccer",
+            market="ah_-1.5",
+            leg1_home="Slovan Bratislava",
+            leg1_away="Spartak Trnava",
+            leg2_home="Spartak Trnava",
+            leg2_away="Slovan Bratislava",
+            leg1_outcome="home",
+            leg2_outcome="home",
+            leg1_semantics={"family": "ah", "handicap": -1.5},
+            leg2_semantics={"family": "ah", "handicap": 1.5},
+        )
+        self.assertTrue(PilotGate.evaluate(opp_ah_swap_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+
+    def test_p0_4_identity_mandatory_and_team_collision_and_blank_teams_hard_blocked(self) -> None:
+        # 1) identity_verified=False MUST remain hard-blocked even when allow_unverified_pilot=True (engine executes 0 calls)
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+            na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, _, _ = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, allow_unverified=True, arm_live=True
+            )
+            try:
+                opp_unv_id = _make_opp(identity_verified=False, identity_status="unverified")
+                res = engine.execute_opportunity(opp_unv_id, now_ts=T0)
+                self.assertFalse(res.allowed)
+                self.assertIn("identity_unverified", res.blocks)
+                self.assertEqual(len(fa.prepare_calls), 0)
+                self.assertEqual(len(fa.submit_calls), 0)
+            finally:
+                store.close()
+                journal.close()
+
+        # 2) Single-token collisions MUST be rejected
+        collision_pairs = [
+            ("Manchester United", "Liverpool", "Manchester City", "Liverpool"),
+            ("Slovan Bratislava", "Spartak Trnava", "Slovan Liberec", "Spartak Trnava"),
+            ("Real Madrid", "Barcelona", "Real Sociedad", "Barcelona"),
+            ("Atletico Madrid", "Barcelona", "Real Madrid", "Barcelona"),
+            ("AC Milan", "Juventus", "Inter Milan", "Juventus"),
+        ]
+        for h1, a1, h2, a2 in collision_pairs:
+            opp = _make_opp(home=h1, away=a1, leg1_home=h1, leg1_away=a1, leg2_home=h2, leg2_away=a2)
+            dec = PilotGate.evaluate(opp, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(dec.allowed, f"Expected collision block for {h1!r} vs {h2!r}")
+            self.assertIn("identity_team_mismatch", dec.blocks)
+
+        # 3) Blank / missing leg team names MUST be rejected
+        opp_blank = _make_opp(leg1_home="", leg1_away="", leg1_event_name="", leg2_home="", leg2_away="", leg2_event_name="")
+        dec_blank = PilotGate.evaluate(opp_blank, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(dec_blank.allowed)
+        self.assertIn("identity_missing_leg_teams", dec_blank.blocks)
+
+    def test_p0_5_leg2_recalc_reprepare_and_kwarg_wrapper_native_ids_and_stake_mismatch_fail_closed(self) -> None:
+        # 1) Shifted Leg 2 live odds changing recalculated stake -> single re-prepare -> updated stake_eur submitted cleanly!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+
+            class _ShiftedOddsNikeAdapter(MockPilotAdapter):
+                def prepare_leg(self, request: Any, *, audit: Any = None) -> PilotPrepareResult:
+                    self.prepare_calls.append(request)
+                    obs = request.requested_at + 0.1
+                    # Call #1: odds jumped 2.10 -> 2.50 (recalc changes Leg 2 stake from 700c -> 600c!)
+                    # Call #2 (re-prepare): confirms READY at 2.50 with updated 600c stake
+                    is_first = len(self.prepare_calls) == 1
+                    return PilotPrepareResult(
+                        status=PrepareStatus.ODDS_SHIFTED if is_first else PrepareStatus.READY,
+                        bookmaker=self._bookmaker,
+                        observed_at=obs,
+                        live_odds=Decimal("2.50"),
+                        selection_open=True,
+                        prepare_token=f"tok-nike-{len(self.prepare_calls)}",
+                        metadata={"prepared_stake_cents": request.stake_cents},
+                        reason="odds_shifted" if is_first else "ready_after_reprepare",
+                    )
+
+            na = _ShiftedOddsNikeAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, _, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
+            )
+            try:
+                res = engine.execute_opportunity(_make_opp(price1="2.15", price2="2.10"), now_ts=T0)
+                self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
+                self.assertEqual(len(na.prepare_calls), 2)
+                self.assertNotEqual(na.prepare_calls[0].stake_cents, na.prepare_calls[1].stake_cents)
+                self.assertEqual(len(na.submit_calls), 1)
+                self.assertEqual(na.submit_calls[0][0].stake_cents, na.prepare_calls[1].stake_cents)
+                self.assertEqual(na.submit_calls[0][0].prepare_token, "tok-nike-2")
+                self.assertGreater(int(res.guaranteed_net_cents or 0), 0)
+            finally:
+                store.close()
+                journal.close()
+                if bt_ledger is not None:
+                    bt_ledger.close()
+
+        # 2) If re-prepare returns mismatched prepared_stake_cents -> 0 Leg 2 submits, routes cleanly to FortunaSK online storno!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER, cancel_mode="valid_dual_proof")
+
+            class _MismatchStakeNikeAdapter(MockPilotAdapter):
+                def prepare_leg(self, request: Any, *, audit: Any = None) -> PilotPrepareResult:
+                    self.prepare_calls.append(request)
+                    return PilotPrepareResult(
+                        status=PrepareStatus.READY,
+                        bookmaker=self._bookmaker,
+                        observed_at=request.requested_at + 0.1,
+                        live_odds=Decimal("2.50"),
+                        selection_open=True,
+                        prepare_token=f"tok-bad-{len(self.prepare_calls)}",
+                        metadata={"prepared_stake_cents": 900},  # wrong DOM betslip stake!
+                        reason="wrong_dom_stake",
+                    )
+
+            na = _MismatchStakeNikeAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
+            try:
+                res = engine.execute_opportunity(_make_opp(price1="2.15", price2="2.10"), now_ts=T0)
+                self.assertEqual(res.status, PilotAttemptStatus.STORNO_CONFIRMED)
+                self.assertTrue(res.storno_confirmed)
+                self.assertEqual(len(na.submit_calls), 0)
+            finally:
+                store.close()
+                journal.close()
+
+        # 3) KwargPilotAdapterWrapper forwards selection_id, market_id, event_name, expected_odds AND fails closed on stake mismatch!
+        seen_prep_kwargs: dict[str, Any] = {}
+        inner_submits: list[dict[str, Any]] = []
+
+        class _KwargInspectAdapter:
+            adapter_name = "kwarg_inspect"
+            is_offline_mock = True
+
+            def prepare_leg(
+                self,
+                *,
+                match_url: Any,
+                market: Any,
+                selection: Any,
+                stake_eur: int,
+                min_acceptable_odds: Any,
+                expected_odds: Any = None,
+                selection_id: str | None = None,
+                market_id: str | None = None,
+                event_name: str | None = None,
+                fixture: str | None = None,
+                outcome: str | None = None,
+                audit: Any = None,
+            ) -> dict[str, Any]:
+                seen_prep_kwargs.update(
+                    {
+                        "stake_eur": stake_eur,
+                        "expected_odds": expected_odds,
+                        "selection_id": selection_id,
+                        "market_id": market_id,
+                        "event_name": event_name,
+                        "fixture": fixture,
+                        "outcome": outcome,
+                    }
+                )
+                return {"status": "READY", "live_odds": "2.10", "stake_eur": stake_eur, "prepare_token": "tok-kw-1"}
+
+            def submit_leg(self, *, prepared_leg: Any, stake_eur: int, dry_run: bool = True) -> dict[str, Any]:
+                inner_submits.append({"stake_eur": stake_eur, "dry_run": dry_run})
+                return {"status": "DRY_RUN_STOPPED"}
+
+        wrapped = adapt_kwarg_adapter(_KwargInspectAdapter(), bookmaker=PILOT_LEG2_BOOKMAKER, clock=lambda: T0)
+        from surebet.execution.adapter import LegRole
+        from surebet.execution.pilot_contracts import PilotPrepareRequest, PilotSubmitRequest
+
+        prep_res = wrapped.prepare_leg(
+            PilotPrepareRequest(
+                attempt_id="att-1",
+                execution_id="exec-1",
+                command_id="cmd-1",
+                leg_role=LegRole.LEG2,
+                bookmaker=PILOT_LEG2_BOOKMAKER,
+                stake_cents=700,
+                expected_odds=Decimal("2.10"),
+                requested_at=T0,
+                match_name="Slovan - Trnava",
+                market="totals_2.5",
+                selection="over",
+                outcome="over",
+                fixture="fx-1",
+                market_id="mkt-99",
+                selection_id="sel-77",
+            )
+        )
+        self.assertEqual(seen_prep_kwargs["selection_id"], "sel-77")
+        self.assertEqual(seen_prep_kwargs["market_id"], "mkt-99")
+        self.assertEqual(seen_prep_kwargs["event_name"], "Slovan - Trnava")
+        self.assertEqual(seen_prep_kwargs["expected_odds"], Decimal("2.10"))
+        self.assertEqual(prep_res.metadata.get("prepared_stake_cents"), 700)
+
+        with self.assertRaises(PilotPreconditionError) as ctx:
+            wrapped.submit_leg(
+                PilotSubmitRequest(
+                    attempt_id="att-1",
+                    execution_id="exec-1",
+                    intent_id="int-1",
+                    command_id="cmd-2",
+                    leg_role=LegRole.LEG2,
+                    bookmaker=PILOT_LEG2_BOOKMAKER,
+                    stake_cents=600,  # != prepared 700c!
+                    expected_odds=Decimal("2.10"),
+                    submitted_at=T0,
+                    prepare_token=prep_res.prepare_token,
+                ),
+                dry_run=True,
+            )
+        self.assertEqual(ctx.exception.code, "prepared_stake_mismatch")
+        self.assertEqual(len(inner_submits), 0)
+
+    def test_p1_1_freshness_policy_enforced_in_pilot_gate_before_dry_run_or_adapters(self) -> None:
+        # 1) 600s-stale odds fail directly in PilotGate BEFORE dry-run / check_session_health / prepare_leg!
+        with _tmp_root() as tmp:
+            health_called = [0]
+
+            class _CountingHealthAdapter(MockPilotAdapter):
+                def check_session_health(self, *, timeout_sec: float = 15.0) -> SessionHealthResult:
+                    health_called[0] += 1
+                    return super().check_session_health(timeout_sec=timeout_sec)
+
+            fa = _CountingHealthAdapter(PILOT_LEG1_BOOKMAKER)
+            na = _CountingHealthAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na, arm_live=True)
+            try:
+                opp_stale = _make_opp(leg1_confirmed_at=T0 - 600.0, leg2_confirmed_at=T0 - 600.0, now_ts=T0)
+                res = engine.execute_opportunity(opp_stale, now_ts=T0)
+                self.assertFalse(res.allowed)
+                self.assertIn("freshness_stale", res.blocks)
+                self.assertEqual(health_called[0], 0)
+                self.assertEqual(len(fa.prepare_calls), 0)
+                # Also blocked in DRY_RUN before any adapter calls
+                engine.update_config({"mode": "dry_run"}, now_ts=T0)
+                res_dry = engine.execute_opportunity(opp_stale, now_ts=T0)
+                self.assertFalse(res_dry.allowed)
+                self.assertIn("freshness_stale", res_dry.blocks)
+                self.assertEqual(len(fa.prepare_calls), 0)
+            finally:
+                store.close()
+                journal.close()
+
+        # 2) ROI >= 10% (2.30 x 2.30 -> 15% ROI) requires <= 15s age
+        opp_hi10_stale = _make_opp(price1="2.30", price2="2.30", leg1_confirmed_at=T0 - 20.0, leg2_confirmed_at=T0 - 5.0, now_ts=T0)
+        d10_bad = PilotGate.evaluate(opp_hi10_stale, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d10_bad.allowed)
+        self.assertIn("freshness_stale_high_profit", d10_bad.blocks)
+
+        opp_hi10_ok = _make_opp(price1="2.30", price2="2.30", leg1_confirmed_at=T0 - 10.0, leg2_confirmed_at=T0 - 10.0, now_ts=T0)
+        self.assertTrue(PilotGate.evaluate(opp_hi10_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+
+        # 3) ROI >= 20% (2.50 x 2.50 -> 25% ROI) requires <= 15s AND strictly post-detection (confirmed_at > detected_at)
+        opp_hi20_no_reconf = _make_opp(
+            price1="2.50", price2="2.50", detected_at=T0 - 2.0, leg1_confirmed_at=T0 - 2.0, leg2_confirmed_at=T0 - 1.0, now_ts=T0
+        )
+        d20_bad = PilotGate.evaluate(opp_hi20_no_reconf, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d20_bad.allowed)
+        self.assertIn("freshness_reconfirmation_required", d20_bad.blocks)
+
+        opp_hi20_ok = _make_opp(
+            price1="2.50", price2="2.50", detected_at=T0 - 5.0, leg1_confirmed_at=T0 - 2.0, leg2_confirmed_at=T0 - 1.0, now_ts=T0
+        )
+        self.assertTrue(PilotGate.evaluate(opp_hi20_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+
+        # 4) Clock-ahead confirmed_at > now + 5s -> blocked
+        opp_ahead = _make_opp(leg1_confirmed_at=T0 + 10.0, leg2_confirmed_at=T0 - 1.0, now_ts=T0)
+        d_ahead = PilotGate.evaluate(opp_ahead, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+        self.assertFalse(d_ahead.allowed)
+        self.assertIn("freshness_clock_ahead", d_ahead.blocks)
+
+    def test_p1_2_split_minor_cents_and_eur_to_cents_parsers(self) -> None:
+        self.assertEqual(_parse_eur_to_cents(5), 500)
+        self.assertEqual(_parse_eur_to_cents("5000"), 500000)
+        self.assertEqual(_parse_eur_to_cents("12,50 €"), 1250)
+        self.assertEqual(_parse_eur_to_cents("1\xa0250,50 EUR"), 125050)
+        self.assertEqual(_parse_minor_cents(5000), 5000)
+        self.assertEqual(_parse_minor_cents("5000"), 5000)
+        self.assertIsNone(_parse_minor_cents(5.0))
+        self.assertIsNone(_parse_minor_cents("5.00"))
+        self.assertIsNone(_parse_minor_cents(Decimal("500")))
+
+    def test_p1_3_urgent_stop_alerts_include_both_fortuna_and_nike_ticket_ids(self) -> None:
+        # 1) LEG2_UNHEDGED_PARTIAL -> Telegram STOP alert carries BOTH Fortuna Leg 1 AND Nike Leg 2 Ticket IDs
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+            na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, submit_status=PilotSubmitStatus.CAPPED, submit_accepted_cents=100)
+            engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
+            )
+            try:
+                res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                self.assertEqual(res.anomaly_code, PilotAnomalyCode.LEG2_UNHEDGED_PARTIAL)
+                assert res.leg1_ticket_id and res.leg2_ticket_id
+                stop_msg = msgs[-1]
+                self.assertIn("Fortuna", stop_msg)
+                self.assertIn("Niké", stop_msg)
+                self.assertIn(res.leg1_ticket_id, stop_msg)
+                self.assertIn(res.leg2_ticket_id, stop_msg)
+            finally:
+                store.close()
+                journal.close()
+                if bt_ledger is not None:
+                    bt_ledger.close()
+
+        # 2) LEG2_UNCERTAIN (with NikeSK LOGGED_OUT) -> Telegram STOP alert labels Fortuna Leg 1 Ticket ID AND Niké Leg 2
+        #    AND marks NikeSK (not FortunaSK) as logged_out in PilotStore!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+
+            class _UncertainNikeLogoutAdapter(MockPilotAdapter):
+                def submit_leg(self, request: Any, *, dry_run: bool = True, audit: Any = None) -> PilotSubmitResult:
+                    self.submit_calls.append((request, dry_run))
+                    return PilotSubmitResult(
+                        status=PilotSubmitStatus.UNCERTAIN,
+                        bookmaker=self._bookmaker,
+                        observed_at=request.submitted_at + 0.1,
+                        ticket_id="NK-UNC-777",
+                        anomaly_code=PilotAnomalyCode.LOGGED_OUT,
+                        reason="nike_session_dropped_mid_submit",
+                    )
+
+            na = _UncertainNikeLogoutAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
+            )
+            try:
+                res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                self.assertEqual(res.status, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED)
+                assert res.leg1_ticket_id
+                stop_msg = msgs[-1]
+                self.assertIn(res.leg1_ticket_id, stop_msg)
+                self.assertIn("NK-UNC-777", stop_msg)
+                self.assertIn("Fortuna", stop_msg)
+                self.assertIn("Niké", stop_msg)
+                st = engine.get_status(now_ts=T0)
+                self.assertTrue(st["sessions"]["FortunaSK"]["logged_in"])
+                self.assertFalse(st["sessions"]["NikeSK"]["logged_in"])
+            finally:
+                store.close()
+                journal.close()
+                if bt_ledger is not None:
+                    bt_ledger.close()
+
+    def test_p1_4_p1_5_p1_6_p1_7_and_p2_hardening_and_red_ring_audit_parity(self) -> None:
+        import stat as stat_mod
+        import struct
+        import zlib
+        from surebet.execution.adapter import CancelTicketRequest
+        from surebet.execution.pilot_audit import _png_chunk
+
+        # P1-4: Raw JWT & HTML data-test / data-atid / data-testid secret input redaction
+        raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzNDU2In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        for raw, secret in (
+            (f"Bearerless jwt={raw_jwt} leaked", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+            ('<input data-test="password-input" value="DomPassSecret42">', "DomPassSecret42"),
+            ('<input data-atid="login-token" value="AtidSecret99">', "AtidSecret99"),
+            ('<input value="RevOrderSecret7" data-testid="otp-secret">', "RevOrderSecret7"),
+        ):
+            clean = sanitize_pilot_text(raw)
+            self.assertNotIn(secret, clean, f"Leaked {secret!r} in {clean!r}")
+
+        # P1-5 + #44 + P2 (pilot_audit): 0600 .active.lock + red-ring *_marked.png rendering + mark_click/marker_source
+        with _tmp_root() as tmp:
+            audit_store = PilotAuditStore(Path(tmp) / "audit", max_attempts=0, max_total_bytes=1)
+            sess = audit_store.start_attempt(attempt_id="20261216-120000_ring0001", started_at=T0)
+            lock_path = sess.attempt_dir / ".active.lock"
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(stat_mod.S_IMODE(lock_path.stat().st_mode), 0o600)
+
+            # Build a clean 40x40 blue RGB PNG in pure stdlib
+            w, h = 40, 40
+            raw_rows = bytearray()
+            for _ in range(h):
+                raw_rows.append(0)
+                raw_rows.extend(b"\x10\x20\xd0" * w)
+            blue_png = (
+                PNG_MAGIC
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + _png_chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+                + _png_chunk(b"IEND", b"")
+            )
+            step = sess.record_step(
+                bookmaker=PILOT_LEG1_BOOKMAKER,
+                state="LEG1_SUBMITTING",
+                action="click_submit",
+                outcome="clicked",
+                before_png=blue_png,
+                click_xy=(20, 20),
+                mark_click=True,
+                marker_source="before",
+                ts=T0 + 1.5,
+            )
+            self.assertEqual(step["mark_click"], True)
+            self.assertEqual(step["marker_source"], "before")
+            self.assertIsNotNone(step["before_screenshot"])
+            self.assertIsNotNone(step["marked_screenshot"])
+            marked_bytes = audit_store.read_screenshot_bytes("20261216-120000_ring0001", step["marked_screenshot"])
+            self.assertTrue(marked_bytes.startswith(PNG_MAGIC))
+            self.assertNotEqual(marked_bytes, blue_png)
+            # Decode marked PNG and verify bright red (255, 32, 32) click center & ring!
+            idat_start = marked_bytes.index(b"IDAT")
+            idat_len = struct.unpack(">I", marked_bytes[idat_start - 4 : idat_start])[0]
+            dec_rows = zlib.decompress(marked_bytes[idat_start + 4 : idat_start + 4 + idat_len])
+            center_off = 20 * (1 + w * 3) + 1 + 20 * 3
+            self.assertEqual(tuple(dec_rows[center_off : center_off + 3]), (255, 32, 32))
+
+            # Active locked attempt MUST NOT be deleted by enforce_retention
+            evicted = audit_store.enforce_retention()
+            self.assertEqual(evicted, [])
+            self.assertTrue(sess.attempt_dir.exists())
+            sess.write_summary({"mode": "DRY_RUN", "status": "DRY_RUN_COMPLETE", "started_at": T0})
+            self.assertFalse(lock_path.exists())
+
+        # P1-6: _preflight_live_sessions rejects needs_attention / login_active / anomaly_code / future checked_at
+        for bad_kwargs in (
+            {"needs_attention": True, "attention_reason": "captcha_warning"},
+            {"login_active": True},
+            {"anomaly_code": PilotAnomalyCode.ACCESS_DENIED_WAF},
+            {"checked_at": T0 + 120.0},
+        ):
+            with _tmp_root() as tmp:
+                fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+
+                class _WeirdHealthAdapter(MockPilotAdapter):
+                    def check_session_health(self, *, timeout_sec: float = 15.0) -> SessionHealthResult:
+                        kw = {
+                            "bookmaker": self._bookmaker,
+                            "status": PilotSessionStatus.LOGGED_IN,
+                            "logged_in": True,
+                            "checked_at": T0,
+                            "balance_minor": 25000,
+                        }
+                        kw.update(bad_kwargs)
+                        return SessionHealthResult(**kw)  # type: ignore[arg-type]
+
+                na = _WeirdHealthAdapter(PILOT_LEG2_BOOKMAKER)
+                engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                try:
+                    res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                    self.assertFalse(res.allowed, f"Expected preflight reject for {bad_kwargs}")
+                    self.assertTrue(res.halt_triggered)
+                    self.assertEqual(len(fa.submit_calls), 0)
+                finally:
+                    store.close()
+                    journal.close()
+
+        # P1-7 + P2 (PilotStore): persist custom VNC fields, clear on stop/logout, reject future checked_at, 0600 WAL/SHM
+        with _tmp_root() as tmp:
+            db_path = Path(tmp) / "pilot_vnc.sqlite3"
+            store = PilotStore(db_path, env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: T0)
+            try:
+                store.update_session_state(
+                    PILOT_LEG1_BOOKMAKER,
+                    {
+                        "status": "login_in_progress",
+                        "logged_in": False,
+                        "login_active": True,
+                        "checked_at": T0,
+                        "vnc": {
+                            "bind": "127.0.0.1:5998",
+                            "port": 5998,
+                            "vnc_url": "vnc://127.0.0.1:5998",
+                            "ssh_tunnel_cmd": "ssh -N -L 127.0.0.1:5998:127.0.0.1:5998 proxmox2",
+                            "idle_timeout_sec": 180,
+                            "started_at": T0,
+                        },
+                    },
+                    now_ts=T0,
+                )
+                st1 = store.build_status(now_ts=T0)
+                vnc_out = st1["sessions"]["FortunaSK"]["vnc"]
+                self.assertEqual(vnc_out["port"], 5998)
+                self.assertEqual(vnc_out["idle_timeout_sec"], 180)
+                self.assertIn("5998", vnc_out["ssh_tunnel_cmd"])
+
+                # Clearing on check/logout resets VNC to inactive defaults (clears custom 5998/180 & tunnel cmd)
+                store.update_session_state(
+                    PILOT_LEG1_BOOKMAKER,
+                    {"status": "logged_in", "logged_in": True, "login_active": False, "checked_at": T0 + 1},
+                    now_ts=T0 + 1,
+                )
+                vnc_cleared = store.build_status(now_ts=T0 + 1)["sessions"]["FortunaSK"]["vnc"]
+                self.assertFalse(vnc_cleared["active"])
+                self.assertIsNone(vnc_cleared["vnc_url"])
+                self.assertIsNone(vnc_cleared["ssh_tunnel_cmd"])
+                self.assertIsNone(vnc_cleared["started_at"])
+                self.assertEqual(vnc_cleared["port"], 5999)
+                self.assertEqual(vnc_cleared["idle_timeout_sec"], 300)
+
+                # Future-skewed checked_at > now + 60s fails closed
+                with self.assertRaises(PilotValidationError) as ctx_ts:
+                    store.update_session_state(
+                        PILOT_LEG1_BOOKMAKER,
+                        {"status": "logged_in", "logged_in": True, "checked_at": T0 + 120.0},
+                        now_ts=T0,
+                    )
+                self.assertEqual(ctx_ts.exception.code, "invalid_timestamp")
+
+                # DB & WAL/SHM permissions 0600
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(f"{db_path}{suffix}")
+                    if p.exists():
+                        self.assertEqual(stat_mod.S_IMODE(p.stat().st_mode), 0o600, f"{p.name} perms not 0600")
+            finally:
+                store.close()
+
+        # P2 (pilot_contracts): unique per-attempt storno arm token + case-insensitive env parsing
+        arm_tokens: list[str] = []
+
+        class _CancelTokenCaptureAdapter:
+            adapter_name = "cancel_cap"
+            is_offline_mock = True
+
+            def cancel_leg_online(self, *, ticket_id: str, expected_refund_cents: int, pilot_guard: Any = None, dry_run: bool = True) -> dict[str, Any]:
+                arm_tokens.append(str(pilot_guard))
+                return {"status": "REJECTED", "reason": "mock"}
+
+        w_cap = adapt_kwarg_adapter(
+            _CancelTokenCaptureAdapter(),
+            bookmaker=PILOT_LEG1_BOOKMAKER,
+            clock=lambda: T0,
+            pilot_guard_factory=lambda tok: tok,
+        )
+        for i in range(2):
+            w_cap.cancel_leg_online(
+                CancelTicketRequest(
+                    execution_id=f"exec-st-{i}",
+                    intent_id=f"int-{i}",
+                    command_id=f"cmd-{i}",
+                    bookmaker=PILOT_LEG1_BOOKMAKER,
+                    ticket_id=f"FT-{i}",
+                    expected_refund_cents=500,
+                    accepted_at=T0,
+                    requested_at=T0 + 1,
+                ),
+                dry_run=False,
+            )
+        self.assertEqual(len(arm_tokens), 2)
+        self.assertNotEqual(arm_tokens[0], arm_tokens[1])
+        self.assertIn("exec-st-0", arm_tokens[0])
+        for truthy in ("1", "true", "TRUE", "Yes", "on", " ON "):
+            self.assertTrue(is_pilot_env_live_allowed({PHASE_B_LIVE_EXECUTION_ENV: truthy}))
+        for falsey in ("", "0", "false", "no", "off", "maybe"):
+            self.assertFalse(is_pilot_env_live_allowed({PHASE_B_LIVE_EXECUTION_ENV: falsey}))
+
+        # P2 (pilot_engine): known balance_minor < planned_leg_stake_cents aborts cleanly BEFORE Leg 1 submit!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER, balance_minor=300)  # 3 EUR < planned ~7 EUR!
+            na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, balance_minor=25000)
+            engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
+            try:
+                res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                self.assertFalse(res.allowed)
+                self.assertEqual(res.status, PilotAttemptStatus.ABORTED)
+                self.assertIn("leg1_insufficient_balance", res.blocks)
+                self.assertFalse(res.halt_triggered)
+                self.assertEqual(len(fa.prepare_calls), 0)
+                self.assertEqual(len(fa.submit_calls), 0)
+                self.assertEqual(store.get_today_live_count(now_ts=T0), 0)
+            finally:
+                store.close()
+                journal.close()
+
+        # P2 (pilot_engine): midnight-straddling attempt reports today_cnt=1 (using started_at `now`), NOT 0!
+        with _tmp_root() as tmp:
+            t_before_mid = _ts_sk(2026, 12, 16, 23, 59, 59)
+            now_box = [t_before_mid]
+
+            class _SlowMidAdapter(MockPilotAdapter):
+                def submit_leg(self, request: Any, *, dry_run: bool = True, audit: Any = None) -> PilotSubmitResult:
+                    # Leg 2 finishes 3 seconds later -> 00:00:02 on 2026-12-17 Bratislava!
+                    self.submit_calls.append((request, dry_run))
+                    obs = request.submitted_at + 3.0
+                    now_box[0] = max(now_box[0], obs)
+                    return PilotSubmitResult(
+                        status=PilotSubmitStatus.ACCEPTED,
+                        bookmaker=self._bookmaker,
+                        observed_at=obs,
+                        ticket_id=f"{'FT' if self._bookmaker == PILOT_LEG1_BOOKMAKER else 'NK'}-MID-1",
+                        accepted_cents=request.stake_cents,
+                        accepted_odds=request.expected_odds,
+                        accepted_at=obs,
+                        storno_activated=True,
+                        reason="accepted",
+                    )
+
+            fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+            na = _SlowMidAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, now_ref=now_box, with_real_ledger_and_telegram=True
+            )
+            try:
+                res = engine.execute_opportunity(_make_opp(now_ts=t_before_mid), now_ts=t_before_mid)
+                self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
+                # Alert #2 MUST report "1 / 3" (the attempt's reserved Bratislava day), NOT "0 / 3"!
+                self.assertIn("1 / 3", msgs[-1])
             finally:
                 store.close()
                 journal.close()

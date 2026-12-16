@@ -9,6 +9,7 @@ import inspect
 import math
 import os
 import re
+import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
@@ -440,7 +441,7 @@ _AUTH_SCHEME_EXT_RE = re.compile(
     r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}(?![A-Za-z0-9._~+/=-])"
 )
 _JWT_EXT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
 )
 _HEX64_KEY_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 _QUERY_SECRET_EXT_RE = re.compile(
@@ -454,10 +455,10 @@ _INLINE_AUTH_HEADER_RE = re.compile(
     r"(?i)\b((?:proxy-)?authorization|x-api-key|x-auth-token)\s*[:=]\s*[^\r\n,;<>\"']+"
 )
 _HTML_INPUT_SECRET_NAME_THEN_VAL_RE = re.compile(
-    r"(?i)(<input\b[^>]*\b(?:(?:name|id)\s*=\s*[\"'][^\"']*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|auth|session)[^\"']*[\"']|type\s*=\s*[\"']password[\"'])[^>]*\bvalue\s*=\s*[\"'])([^\"']*)([\"'])"
+    r"(?i)(<input\b[^>]*\b(?:(?:name|id|data-test|data-testid|data-atid|aria-label|autocomplete)\s*=\s*[\"'][^\"']*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|auth|session|otp|pin|2fa)[^\"']*[\"']|type\s*=\s*[\"']password[\"'])[^>]*\bvalue\s*=\s*[\"'])([^\"']*)([\"'])"
 )
 _HTML_INPUT_VAL_THEN_SECRET_NAME_RE = re.compile(
-    r"(?i)(<input\b[^>]*\bvalue\s*=\s*[\"'])([^\"']*)([\"'][^>]*\b(?:(?:name|id)\s*=\s*[\"'][^\"']*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|auth|session)[^\"']*[\"']|type\s*=\s*[\"']password[\"']))"
+    r"(?i)(<input\b[^>]*\bvalue\s*=\s*[\"'])([^\"']*)([\"'][^>]*\b(?:(?:name|id|data-test|data-testid|data-atid|aria-label|autocomplete)\s*=\s*[\"'][^\"']*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|auth|session|otp|pin|2fa)[^\"']*[\"']|type\s*=\s*[\"']password[\"']))"
 )
 _JSON_SECRET_KV_RE = re.compile(
     r"(?i)([\"'][A-Za-z0-9_.-]*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|cookie|authorization|api_?key|session_?id|phpsessid|jsessionid|rfbauth|cf_clearance)[A-Za-z0-9_.-]*[\"']\s*:\s*[\"'])([^\"'\\]*(?:\\.[^\"'\\]*)*)([\"'])"
@@ -561,21 +562,51 @@ def _freeze_meta(meta: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return MappingProxyType({str(k): v for k, v in meta.items()})
 
 
-def _parse_balance_to_cents(raw: Any) -> int | None:
-    """Parse exact EUR balance (int cents or Decimal/str EUR) into non-negative integer cents without floats."""
+def _parse_minor_cents(raw: Any) -> int | None:
+    """Parse strict integer minor EUR cents ONLY (rejects bool, float, Decimal, decimal strings)."""
     if raw is None:
         return None
     if isinstance(raw, bool):
-        raise TypeError("balance must not be bool")
+        raise TypeError("minor cents must not be bool")
     if isinstance(raw, int):
         return raw if 0 <= raw <= 10**12 else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or len(s) > 13 or not s.isdigit():
+            return None
+        val = int(s)
+        return val if 0 <= val <= 10**12 else None
+    return None
+
+
+def _parse_eur_to_cents(raw: Any) -> int | None:
+    """Parse exact EUR units (int EUR, Decimal EUR, str EUR) into non-negative integer cents without float drift.
+
+    ``int(5)`` EUR -> ``500`` cents; ``"5000"`` EUR -> ``500000`` cents; ``"12,50 €"`` -> ``1250`` cents.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise TypeError("EUR balance must not be bool")
+    if isinstance(raw, int):
+        if raw < 0 or raw > 10**10:
+            return None
+        return raw * 100
     if isinstance(raw, Decimal):
         if not raw.is_finite() or raw < 0 or raw.adjusted() > 10 or raw.adjusted() < -10:
             return None
         f = Fraction(raw)
         return (f.numerator * 100) // f.denominator
     if isinstance(raw, str):
-        s = raw.strip().replace("€", "").replace("EUR", "").replace(" ", "").replace(",", ".")
+        s = (
+            raw.strip()
+            .replace("€", "")
+            .replace("EUR", "")
+            .replace("eur", "")
+            .replace(" ", "")
+            .replace("\xa0", "")
+            .replace(",", ".")
+        )
         if not s or len(s) > 48:
             return None
         try:
@@ -633,6 +664,11 @@ class SessionHealthResult:
     last_login_at: float | None = None
     login_active: bool = False
     vnc_started_at: float | None = None
+    vnc_bind: str | None = None
+    vnc_port: int | None = None
+    vnc_url: str | None = None
+    vnc_ssh_tunnel_cmd: str | None = None
+    vnc_idle_timeout_sec: int | None = None
     detail: str = ""
 
     def __post_init__(self) -> None:
@@ -651,6 +687,10 @@ class SessionHealthResult:
             object.__setattr__(self, "last_login_at", require_finite_ts(self.last_login_at, "last_login_at"))
         if self.vnc_started_at is not None:
             object.__setattr__(self, "vnc_started_at", require_finite_ts(self.vnc_started_at, "vnc_started_at"))
+        if self.vnc_port is not None:
+            require_strict_int(self.vnc_port, "vnc_port", min_val=5900, max_val=5999)
+        if self.vnc_idle_timeout_sec is not None:
+            require_strict_int(self.vnc_idle_timeout_sec, "vnc_idle_timeout_sec", min_val=30, max_val=3600)
         if self.balance_minor is not None:
             require_strict_int(self.balance_minor, "balance_minor", min_val=0)
         if self.currency != "EUR":
@@ -666,6 +706,12 @@ class SessionHealthResult:
         object.__setattr__(self, "detail", sanitize_pilot_text(self.detail))
         if self.attention_reason is not None:
             object.__setattr__(self, "attention_reason", sanitize_pilot_text(self.attention_reason))
+        if self.vnc_bind is not None:
+            object.__setattr__(self, "vnc_bind", sanitize_pilot_text(self.vnc_bind))
+        if self.vnc_url is not None:
+            object.__setattr__(self, "vnc_url", sanitize_pilot_text(self.vnc_url))
+        if self.vnc_ssh_tunnel_cmd is not None:
+            object.__setattr__(self, "vnc_ssh_tunnel_cmd", sanitize_pilot_text(self.vnc_ssh_tunnel_cmd))
 
     @property
     def balance_eur(self) -> str | None:
@@ -677,6 +723,11 @@ class SessionHealthResult:
 
     def to_api_dict(self) -> dict[str, Any]:
         bal_eur, bal_disp = format_eur_exact(self.balance_minor)
+        eff_port = self.vnc_port if self.vnc_port is not None else PILOT_VNC_PORT
+        eff_bind = self.vnc_bind or f"127.0.0.1:{eff_port}"
+        eff_url = self.vnc_url or f"vnc://{eff_bind}"
+        eff_ssh = self.vnc_ssh_tunnel_cmd or f"ssh -N -L 127.0.0.1:{eff_port}:127.0.0.1:{eff_port} proxmox2"
+        eff_idle = self.vnc_idle_timeout_sec if self.vnc_idle_timeout_sec is not None else PILOT_VNC_IDLE_TIMEOUT_SEC
         return {
             "bookmaker": self.bookmaker,
             "status": self.status.value,
@@ -693,12 +744,12 @@ class SessionHealthResult:
             "login_active": self.login_active,
             "vnc": {
                 "active": self.login_active,
-                "bind": PILOT_VNC_BIND,
-                "port": PILOT_VNC_PORT,
-                "vnc_url": PILOT_VNC_URL if self.login_active else None,
-                "ssh_tunnel_cmd": PILOT_VNC_SSH_TUNNEL_CMD if self.login_active else None,
+                "bind": eff_bind,
+                "port": eff_port,
+                "vnc_url": eff_url if self.login_active else None,
+                "ssh_tunnel_cmd": eff_ssh if self.login_active else None,
                 "started_at": self.vnc_started_at if self.login_active else None,
-                "idle_timeout_sec": PILOT_VNC_IDLE_TIMEOUT_SEC,
+                "idle_timeout_sec": eff_idle,
             },
         }
 
@@ -1119,8 +1170,10 @@ class AuditStepRecorder(Protocol):
         after_screenshot: str | None = None,
         marked_screenshot: str | None = None,
         dom_snapshot: str | None = None,
+        mark_click: bool | None = None,
+        marker_source: str | None = None,
         meta: Mapping[str, Any] | None = None,
-        ts: float | None = None,
+        ts: float | str | None = None,
     ) -> dict[str, Any]: ...
 
     def save_screenshot(
@@ -1484,11 +1537,11 @@ def _coerce_ledger_refund(
     entry_id = _first_attr(raw_lr, "ledger_entry_id", "ledger_refund_ref", "entry_id", "transaction_id", "ref")
     if not isinstance(entry_id, str) or not entry_id.strip():
         return None
-    cents = _first_attr(raw_lr, "refunded_cents", "amount_cents", "credited_cents")
+    cents = _parse_minor_cents(_first_attr(raw_lr, "refunded_cents", "amount_cents", "credited_cents"))
     if cents is None:
         eur_val = _first_attr(raw_lr, "refunded_eur", "amount_eur")
         if eur_val is not None:
-            cents = _parse_balance_to_cents(eur_val)
+            cents = _parse_eur_to_cents(eur_val)
     if isinstance(cents, bool) or not isinstance(cents, int) or cents <= 0:
         return None
     tid = _first_attr(raw_lr, "ticket_id", default=default_ticket_id)
@@ -1574,6 +1627,7 @@ class KwargPilotAdapterWrapper:
         self._clock = clock or (lambda: 0.0)
         self._pilot_guard_factory = pilot_guard_factory
         self._prepared_cache: dict[str, Any] = {}
+        self._prepared_stakes_cents: dict[str, int] = {}
 
     @property
     def bookmaker(self) -> str:
@@ -1653,11 +1707,9 @@ class KwargPilotAdapterWrapper:
             if anom == PilotAnomalyCode.NONE:
                 anom = PilotAnomalyCode.LOGGED_OUT
 
-        bal_minor = _first_attr(raw, "balance_minor", "balance_cents", default=None)
-        if bal_minor is not None:
-            bal_minor = _parse_balance_to_cents(bal_minor)
+        bal_minor = _parse_minor_cents(_first_attr(raw, "balance_minor", "balance_cents", default=None))
         if bal_minor is None:
-            bal_minor = _parse_balance_to_cents(_first_attr(raw, "balance_eur", "balance_display", default=None))
+            bal_minor = _parse_eur_to_cents(_first_attr(raw, "balance_eur", "balance_display", default=None))
         if not logged_in:
             bal_minor = None
         checked_at = _safe_ts(_first_attr(raw, "checked_at", "last_checked_at", default=None), self._clock())
@@ -1696,6 +1748,12 @@ class KwargPilotAdapterWrapper:
                 "selection": request.selection or request.outcome,
                 "stake_eur": request.stake_eur,
                 "min_acceptable_odds": request.min_acceptable_odds or request.expected_odds,
+                "expected_odds": request.expected_odds,
+                "selection_id": request.selection_id or None,
+                "market_id": request.market_id or None,
+                "event_name": request.match_name or None,
+                "fixture": request.fixture or None,
+                "outcome": request.outcome or None,
                 "audit": audit,
                 "leg": request.leg_role.value,
             },
@@ -1705,13 +1763,20 @@ class KwargPilotAdapterWrapper:
             return raw
         token = _first_attr(raw, "prepare_token", default=None) or f"prep:{request.command_id}"
         self._prepared_cache[str(token)] = raw
+        raw_prep_stake_cents = _parse_minor_cents(_first_attr(raw, "stake_cents", default=None))
+        if raw_prep_stake_cents is None:
+            raw_prep_stake_eur = _first_attr(raw, "stake_eur", default=None)
+            if raw_prep_stake_eur is not None:
+                raw_prep_stake_cents = _parse_eur_to_cents(raw_prep_stake_eur)
+        eff_prep_stake_cents = raw_prep_stake_cents if raw_prep_stake_cents is not None else request.stake_cents
+        self._prepared_stakes_cents[str(token)] = eff_prep_stake_cents
         raw_status_str = _enum_str(_first_attr(raw, "status", default="UNCERTAIN"), "UNCERTAIN").strip().upper() or "UNCERTAIN"
         status = _coerce_prepare_status(raw_status_str)
-        max_cents = _first_attr(raw, "max_stake_cents", default=None)
+        max_cents = _parse_minor_cents(_first_attr(raw, "max_stake_cents", default=None))
         if max_cents is None:
             max_eur = _first_attr(raw, "max_stake_eur", default=None)
             if max_eur is not None:
-                max_cents = _parse_balance_to_cents(max_eur)
+                max_cents = _parse_eur_to_cents(max_eur)
         live_odds_raw = _first_attr(raw, "live_odds", "observed_odds", default=None)
         live_odds = coerce_exact_odds(live_odds_raw, "live_odds") if live_odds_raw is not None else None
         anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
@@ -1734,11 +1799,14 @@ class KwargPilotAdapterWrapper:
             status = PrepareStatus.UNCERTAIN
             sel_open = False
         if status == PrepareStatus.CAPPED and max_cents is None:
-            max_cents = _first_attr(raw, "stake_cents", default=None)
+            max_cents = _parse_minor_cents(_first_attr(raw, "stake_cents", default=None))
             if max_cents is None:
                 status = PrepareStatus.UNCERTAIN
                 sel_open = False
         raw_dl = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at", default=None)
+        raw_meta = _first_attr(raw, "metadata", default=None)
+        out_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        out_meta.setdefault("prepared_stake_cents", eff_prep_stake_cents)
         return PilotPrepareResult(
             status=status,
             bookmaker=self._bookmaker,
@@ -1751,7 +1819,7 @@ class KwargPilotAdapterWrapper:
             prepare_token=str(token),
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=raw_status_str.lower()), ""),
-            metadata=_first_attr(raw, "metadata", default=None) or {},
+            metadata=out_meta,
         )
 
     def submit_leg(
@@ -1761,7 +1829,23 @@ class KwargPilotAdapterWrapper:
         dry_run: bool = True,
         audit: AuditStepRecorder | None = None,
     ) -> PilotSubmitResult:
-        prepared = self._prepared_cache.get(request.prepare_token or "")
+        tok_key = request.prepare_token or ""
+        prepared = self._prepared_cache.get(tok_key)
+        prep_stake_cents: int | None = None
+        if prepared is not None:
+            prep_stake_cents = _parse_minor_cents(_first_attr(prepared, "stake_cents", default=None))
+            if prep_stake_cents is None:
+                prep_stake_eur = _first_attr(prepared, "stake_eur", default=None)
+                if prep_stake_eur is not None:
+                    prep_stake_cents = _parse_eur_to_cents(prep_stake_eur)
+        if prep_stake_cents is None and tok_key in self._prepared_stakes_cents:
+            prep_stake_cents = self._prepared_stakes_cents[tok_key]
+        if prep_stake_cents is not None and prep_stake_cents != request.stake_cents:
+            raise PilotPreconditionError(
+                "prepared_stake_mismatch",
+                f"Prepared betslip stake {prep_stake_cents}c != submit request stake {request.stake_cents}c; re-prepare required",
+                reasons=["prepared_stake_mismatch"],
+            )
         pilot_guard = None if dry_run else self._build_pilot_guard(request.armed_token)
         kwargs = _filter_kwargs(
             self._inner.submit_leg,
@@ -1780,11 +1864,11 @@ class KwargPilotAdapterWrapper:
         raw = self._inner.submit_leg(**kwargs)
         if isinstance(raw, PilotSubmitResult):
             return raw
-        acc_cents = _first_attr(raw, "accepted_cents", "accepted_stake_cents", default=None)
+        acc_cents = _parse_minor_cents(_first_attr(raw, "accepted_cents", "accepted_stake_cents", default=None))
         if acc_cents is None:
             acc_eur = _first_attr(raw, "accepted_stake_eur", default=None)
             if acc_eur is not None:
-                acc_cents = _parse_balance_to_cents(acc_eur)
+                acc_cents = _parse_eur_to_cents(acc_eur)
         acc_odds_raw = _first_attr(raw, "accepted_odds", "observed_odds", default=None)
         acc_odds = coerce_exact_odds(acc_odds_raw, "accepted_odds") if acc_odds_raw is not None else None
         obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.submitted_at)
@@ -1834,7 +1918,8 @@ class KwargPilotAdapterWrapper:
                 "invalid_refund_cents",
                 f"expected_refund_cents must be a strict positive integer, got {exp_refund!r}",
             )
-        pilot_guard = None if dry_run else self._build_pilot_guard("storno_armed")
+        storno_arm_token = f"armed:{request.execution_id}:STORNO:{secrets.token_hex(8)}"
+        pilot_guard = None if dry_run else self._build_pilot_guard(storno_arm_token)
         cancel_fn = self._inner.cancel_leg_online
         try:
             c_params = list(inspect.signature(cancel_fn).parameters.values())

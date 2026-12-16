@@ -99,6 +99,11 @@ _PILOT_DDL: tuple[str, ...] = (
         last_login_at REAL,
         login_active INTEGER NOT NULL CHECK (login_active IN (0, 1)),
         vnc_started_at REAL,
+        vnc_bind TEXT,
+        vnc_port INTEGER CHECK (vnc_port IS NULL OR (vnc_port BETWEEN 5900 AND 5999)),
+        vnc_url TEXT,
+        vnc_ssh_tunnel_cmd TEXT,
+        vnc_idle_timeout_sec INTEGER CHECK (vnc_idle_timeout_sec IS NULL OR (vnc_idle_timeout_sec BETWEEN 30 AND 3600)),
         detail TEXT NOT NULL,
         updated_at REAL NOT NULL
     ) STRICT""",
@@ -195,6 +200,12 @@ def _chmod_private_file(path: Path) -> None:
         pass
 
 
+def _chmod_private_db_files(db_path: Path) -> None:
+    _chmod_private_file(db_path)
+    _chmod_private_file(Path(f"{db_path}-wal"))
+    _chmod_private_file(Path(f"{db_path}-shm"))
+
+
 def _is_printable_text(value: str, max_len: int = 256) -> bool:
     if len(value) > max_len:
         return False
@@ -235,7 +246,7 @@ class PilotStore:
         self._init_db(reset_live_on_boot=reset_live_on_boot)
 
         if not self._is_memory:
-            _chmod_private_file(Path(self.db_path))
+            _chmod_private_db_files(Path(self.db_path))
 
     def _now(self, now_ts: float | None = None) -> float:
         return require_finite_ts(self._clock() if now_ts is None else now_ts, "now_ts")
@@ -258,6 +269,21 @@ class PilotStore:
             try:
                 for stmt in _PILOT_DDL:
                     self._conn.execute(stmt)
+
+                # Forward-compatible migration for existing pilot_sessions tables missing VNC persistence columns
+                sess_cols = {
+                    str(r["name"])
+                    for r in self._conn.execute("PRAGMA table_info(pilot_sessions)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("vnc_bind", "TEXT"),
+                    ("vnc_port", "INTEGER"),
+                    ("vnc_url", "TEXT"),
+                    ("vnc_ssh_tunnel_cmd", "TEXT"),
+                    ("vnc_idle_timeout_sec", "INTEGER"),
+                ):
+                    if col_name not in sess_cols:
+                        self._conn.execute(f"ALTER TABLE pilot_sessions ADD COLUMN {col_name} {col_ddl}")
 
                 cfg_row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
                 if cfg_row is None:
@@ -366,6 +392,11 @@ class PilotStore:
             last_login_at=row["last_login_at"],
             login_active=bool(row["login_active"]),
             vnc_started_at=row["vnc_started_at"],
+            vnc_bind=row["vnc_bind"],
+            vnc_port=row["vnc_port"],
+            vnc_url=row["vnc_url"],
+            vnc_ssh_tunnel_cmd=row["vnc_ssh_tunnel_cmd"],
+            vnc_idle_timeout_sec=row["vnc_idle_timeout_sec"],
             detail=row["detail"] or "",
         )
 
@@ -432,8 +463,12 @@ class PilotStore:
                 vnc_active_bm = bm
             if not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN:
                 blockers.append(f"session_{bm}_not_logged_in")
-            elif s.checked_at is None or (now_ts - float(s.checked_at)) > self.max_session_age_sec:
-                # Fail closed against ~22-min idle session expiry on FortunaSK & NikeSK
+            elif (
+                s.checked_at is None
+                or (now_ts - float(s.checked_at)) > self.max_session_age_sec
+                or float(s.checked_at) > now_ts + 60.0
+            ):
+                # Fail closed against ~22-min idle session expiry AND future-skewed checked_at (> now + 60s)
                 blockers.append(f"session_{bm}_stale")
         if vnc_active_bm is not None:
             blockers.append("vnc_login_active")
@@ -894,11 +929,37 @@ class PilotStore:
                     and st_enum == PilotSessionStatus.LOGGED_OUT
                 )
                 raw_vnc_started = snapshot.get("vnc_started_at")
-                if raw_vnc_started is None and isinstance(snapshot.get("vnc"), Mapping):
-                    raw_vnc_started = snapshot["vnc"].get("started_at")
-                    if "active" in snapshot["vnc"]:
-                        login_active = bool(snapshot["vnc"]["active"])
-                vnc_started_at = parse_timestamp_float(raw_vnc_started)
+                raw_vnc_bind = snapshot.get("vnc_bind")
+                raw_vnc_port = snapshot.get("vnc_port")
+                raw_vnc_url = snapshot.get("vnc_url")
+                raw_vnc_ssh = snapshot.get("vnc_ssh_tunnel_cmd")
+                raw_vnc_idle = snapshot.get("vnc_idle_timeout_sec")
+                vnc_obj = snapshot.get("vnc")
+                if isinstance(vnc_obj, Mapping):
+                    if "active" in vnc_obj:
+                        login_active = bool(vnc_obj["active"])
+                    if raw_vnc_started is None:
+                        raw_vnc_started = vnc_obj.get("started_at")
+                    if raw_vnc_bind is None:
+                        raw_vnc_bind = vnc_obj.get("bind")
+                    if raw_vnc_port is None:
+                        raw_vnc_port = vnc_obj.get("port")
+                    if raw_vnc_url is None:
+                        raw_vnc_url = vnc_obj.get("vnc_url")
+                    if raw_vnc_ssh is None:
+                        raw_vnc_ssh = vnc_obj.get("ssh_tunnel_cmd")
+                    if raw_vnc_idle is None:
+                        raw_vnc_idle = vnc_obj.get("idle_timeout_sec")
+                vnc_started_at = parse_timestamp_float(raw_vnc_started) if login_active else None
+                vnc_port_val: int | None = None
+                if login_active and isinstance(raw_vnc_port, int) and not isinstance(raw_vnc_port, bool) and 5900 <= raw_vnc_port <= 5999:
+                    vnc_port_val = raw_vnc_port
+                vnc_idle_val: int | None = None
+                if login_active and isinstance(raw_vnc_idle, int) and not isinstance(raw_vnc_idle, bool) and 30 <= raw_vnc_idle <= 3600:
+                    vnc_idle_val = raw_vnc_idle
+                vnc_bind_val = str(raw_vnc_bind).strip() if (login_active and isinstance(raw_vnc_bind, str) and raw_vnc_bind.strip()) else None
+                vnc_url_val = str(raw_vnc_url).strip() if (login_active and isinstance(raw_vnc_url, str) and raw_vnc_url.strip()) else None
+                vnc_ssh_val = str(raw_vnc_ssh).strip() if (login_active and isinstance(raw_vnc_ssh, str) and raw_vnc_ssh.strip()) else None
                 sess = SessionHealthResult(
                     bookmaker=bm,
                     status=st_enum,
@@ -910,11 +971,23 @@ class PilotStore:
                     last_login_at=last_login_at,
                     login_active=login_active,
                     vnc_started_at=vnc_started_at,
+                    vnc_bind=vnc_bind_val,
+                    vnc_port=vnc_port_val,
+                    vnc_url=vnc_url_val,
+                    vnc_ssh_tunnel_cmd=vnc_ssh_val,
+                    vnc_idle_timeout_sec=vnc_idle_val,
                     profile_exists=profile_exists,
                     detail=str(snapshot.get("detail", snapshot.get("reason", "")) or ""),
                 )
             else:
                 raise PilotValidationError("invalid_field", "snapshot must be SessionHealthResult or mapping")
+
+            # Fail closed on future-skewed checked_at (> now + 60s)
+            if sess.checked_at is not None and float(sess.checked_at) > now + 60.0:
+                raise PilotValidationError(
+                    "invalid_timestamp",
+                    f"Session checked_at for {bm} is more than 60s in the future",
+                )
 
             halt_triggered = False
             self._conn.execute("BEGIN IMMEDIATE")
@@ -927,11 +1000,20 @@ class PilotStore:
                     if explicit_clear_last_login or (sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "logout"):
                         last_login = None
 
+                # Clear persisted VNC settings whenever login_active is False (stop/logout/check)
+                eff_vnc_started = sess.vnc_started_at if sess.login_active else None
+                eff_vnc_bind = sess.vnc_bind if sess.login_active else None
+                eff_vnc_port = sess.vnc_port if sess.login_active else None
+                eff_vnc_url = sess.vnc_url if sess.login_active else None
+                eff_vnc_ssh = sess.vnc_ssh_tunnel_cmd if sess.login_active else None
+                eff_vnc_idle = sess.vnc_idle_timeout_sec if sess.login_active else None
+
                 self._conn.execute(
                     "UPDATE pilot_sessions SET "
                     "status = ?, logged_in = ?, needs_attention = ?, attention_reason = ?, "
                     "balance_minor = ?, currency = 'EUR', last_checked_at = ?, last_login_at = ?, "
-                    "login_active = ?, vnc_started_at = ?, detail = ?, updated_at = ? "
+                    "login_active = ?, vnc_started_at = ?, vnc_bind = ?, vnc_port = ?, "
+                    "vnc_url = ?, vnc_ssh_tunnel_cmd = ?, vnc_idle_timeout_sec = ?, detail = ?, updated_at = ? "
                     "WHERE bookmaker = ?",
                     (
                         sess.status.value,
@@ -942,7 +1024,12 @@ class PilotStore:
                         sess.checked_at,
                         last_login,
                         int(sess.login_active),
-                        sess.vnc_started_at,
+                        eff_vnc_started,
+                        eff_vnc_bind,
+                        eff_vnc_port,
+                        eff_vnc_url,
+                        eff_vnc_ssh,
+                        eff_vnc_idle,
                         sess.detail,
                         now,
                         bm,
