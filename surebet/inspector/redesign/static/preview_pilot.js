@@ -695,7 +695,9 @@ export function createPilotController({
 
   // Sledovanie všetkých blob: URL pre garantované URL.revokeObjectURL()
   const blobCache = new Map(); // requestUrl -> { state: "loading"|"ready"|"error", objectUrl: string|null }
+  const thumbSlots = new Map(); // requestUrl -> Set<{ frame: Element, shot: object }>
   let overlayRoot = null;
+  let overlaySlots = null; // { detail, confirm, lightbox }
   let escBound = false;
 
   function getFetch() {
@@ -707,7 +709,9 @@ export function createPilotController({
   }
 
   function notify() {
-    syncOverlays();
+    if (!isUnlocked()) {
+      removeOverlayRoot();
+    }
     if (typeof onChange === "function") {
       try { onChange(); } catch { /* izolácia volajúceho */ }
     }
@@ -747,13 +751,13 @@ export function createPilotController({
     if (lightbox) {
       e.preventDefault?.();
       lightbox = null;
-      syncOverlays();
+      syncOverlays({ detail: false, confirm: false, lightbox: true });
       return;
     }
     if (confirmModal) {
       e.preventDefault?.();
       confirmModal = null;
-      syncOverlays();
+      syncOverlays({ detail: false, confirm: true, lightbox: false });
       return;
     }
     if (detailModal) {
@@ -763,11 +767,13 @@ export function createPilotController({
   }
 
   function removeOverlayRoot() {
+    thumbSlots.clear();
     if (overlayRoot) {
       clear(overlayRoot);
       overlayRoot.parentNode?.removeChild?.(overlayRoot);
       overlayRoot = null;
     }
+    overlaySlots = null;
     unbindEscListener();
   }
 
@@ -776,7 +782,7 @@ export function createPilotController({
     detailModal = null;
     lightbox = null;
     revokeAllBlobs();
-    syncOverlays();
+    syncOverlays({ detail: true, confirm: false, lightbox: true });
   }
 
   function unmountOverlays() {
@@ -1102,7 +1108,7 @@ export function createPilotController({
       confirmLabel: `Odhlásiť ${bk}`,
       confirmCls: "danger",
     };
-    syncOverlays();
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
   }
 
   async function executeLogout(bookmaker) {
@@ -1111,6 +1117,7 @@ export function createPilotController({
     const localGen = gen;
     const actionKey = `session:${bk}`;
     confirmModal = null;
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
     busyAction = actionKey;
     feedback = null;
     notify();
@@ -1156,13 +1163,14 @@ export function createPilotController({
       confirmLabel: "Aktivovať živý pilot (ON)",
       confirmCls: "primary",
     };
-    syncOverlays();
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
   }
 
   async function updatePilotConfig(patch, okMessage, actionKey = "config") {
     if (!isUnlocked() || busyAction) return;
     const localGen = gen;
     confirmModal = null;
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
     busyAction = actionKey;
     feedback = null;
     notify();
@@ -1189,6 +1197,7 @@ export function createPilotController({
     if (!isUnlocked() || busyAction === "emergency-stop") return;
     const localGen = gen;
     confirmModal = null;
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
     busyAction = "emergency-stop";
     feedback = null;
     notify();
@@ -1232,6 +1241,32 @@ export function createPilotController({
 
   // ---------------------------------------------------------------------------------------------- Forensic Debug Viewer + autentifikované PNG snímky
 
+  function renderThumbFrameContent(entry, shot) {
+    if (entry?.state === "ready" && entry.objectUrl) {
+      return h("img", {
+        class: "p-pl-thumb-img",
+        src: entry.objectUrl,
+        alt: `${shot.label} · ${shot.filename}`,
+      });
+    }
+    return h("span", { class: "muted", style: { fontSize: "11px" } },
+      entry?.state === "error" ? "Nedostupné" : "Načítavam…");
+  }
+
+  function patchScreenshotSlots(reqUrl) {
+    const entry = blobCache.get(reqUrl) || null;
+    const slots = thumbSlots.get(reqUrl);
+    if (slots) {
+      for (const { frame, shot } of slots) {
+        render(frame, renderThumbFrameContent(entry, shot));
+      }
+    }
+    if (lightbox && lightbox.url === reqUrl) {
+      lightbox.objectUrl = entry?.objectUrl || null;
+      syncOverlays({ detail: false, confirm: false, lightbox: true });
+    }
+  }
+
   function ensureScreenshotLoaded(reqUrl, attemptId, expectedDetailSeq = detailSeq) {
     const safeUrl = validateScreenshotUrl(reqUrl);
     if (!safeUrl) return null;
@@ -1250,15 +1285,12 @@ export function createPilotController({
           ? URL.createObjectURL(blob)
           : null;
         blobCache.set(safeUrl, { state: objectUrl ? "ready" : "error", objectUrl });
-        if (lightbox && lightbox.url === safeUrl && objectUrl) {
-          lightbox.objectUrl = objectUrl;
-        }
-        syncOverlays();
+        patchScreenshotSlots(safeUrl);
       })
       .catch((err) => {
         if (localGen !== gen || expectedDetailSeq !== detailSeq || err?.stale || err?.locked) return;
         blobCache.set(safeUrl, { state: "error", objectUrl: null });
-        syncOverlays();
+        patchScreenshotSlots(safeUrl);
       });
     return entry;
   }
@@ -1278,7 +1310,7 @@ export function createPilotController({
       loading: true,
       error: null,
     };
-    syncOverlays();
+    syncOverlays({ detail: true, confirm: false, lightbox: true });
     try {
       const data = await pilotRequest("GET", PILOT_ENDPOINTS.auditDetail(attemptSummary.attemptId));
       if (localGen !== gen || localDetailSeq !== detailSeq || !isUnlocked() || !detailModal) return;
@@ -1327,11 +1359,11 @@ export function createPilotController({
         loading: false,
         error: null,
       };
+      syncOverlays({ detail: true, confirm: false, lightbox: false });
       for (const st of steps) {
         for (const sh of st.screenshots) ensureScreenshotLoaded(sh.url, attemptSummary.attemptId, localDetailSeq);
       }
       for (const sh of extraScreenshots) ensureScreenshotLoaded(sh.url, attemptSummary.attemptId, localDetailSeq);
-      syncOverlays();
     } catch (err) {
       if (localGen !== gen || localDetailSeq !== detailSeq || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       if (detailModal && detailModal.attemptId === attemptSummary.attemptId) {
@@ -1340,7 +1372,7 @@ export function createPilotController({
           loading: false,
           error: err?.message || "Detail pokusu sa nepodarilo načítať.",
         };
-        syncOverlays();
+        syncOverlays({ detail: true, confirm: false, lightbox: false });
       }
     }
   }
@@ -1355,7 +1387,7 @@ export function createPilotController({
       caption: [stepCaption, shot.label, shot.filename].filter(Boolean).join(" · "),
       zoomed: false,
     };
-    syncOverlays();
+    syncOverlays({ detail: false, confirm: false, lightbox: true });
   }
 
   // ---------------------------------------------------------------------------------------------- vykreslenie prekryvných okien (modály + lightbox)
@@ -1372,7 +1404,7 @@ export function createPilotController({
     };
     const onCancel = () => {
       confirmModal = null;
-      syncOverlays();
+      syncOverlays({ detail: false, confirm: true, lightbox: false });
     };
     return h("div", {
       class: "p-pl-modal-back",
@@ -1410,7 +1442,16 @@ export function createPilotController({
     return h("div", { class: "p-pl-thumbs" },
       ...shots.map((shot) => {
         const entry = shot.url ? ensureScreenshotLoaded(shot.url, attemptId) : null;
-        const isReady = entry?.state === "ready" && Boolean(entry.objectUrl);
+        const frame = h("span", { class: "p-pl-thumb-frame", "data-pilot-thumb-frame": "true" },
+          renderThumbFrameContent(entry, shot));
+        if (shot.url) {
+          let set = thumbSlots.get(shot.url);
+          if (!set) {
+            set = new Set();
+            thumbSlots.set(shot.url, set);
+          }
+          set.add({ frame, shot });
+        }
         return h("button", {
           type: "button",
           class: "p-pl-thumb-btn",
@@ -1418,20 +1459,12 @@ export function createPilotController({
           "aria-label": `Zväčšiť snímku ${shot.label} (${shot.filename})`,
           onclick: () => openLightbox(attemptId, shot, stepCaption),
         },
-          h("span", { class: "p-pl-thumb-frame" },
-            isReady
-              ? h("img", {
-                class: "p-pl-thumb-img",
-                src: entry.objectUrl,
-                alt: `${shot.label} · ${shot.filename}`,
-              })
-              : h("span", { class: "muted", style: { fontSize: "11px" } },
-                entry?.state === "error" ? "Nedostupné" : "Načítavam…")),
+          frame,
           h("span", { class: `p-pl-thumb-cap ${shot.kind === "marked" ? "is-marked" : ""}`.trim() }, shot.label));
       }));
   }
 
-  function renderDetailModalNode() {
+  function renderDetailModalNode({ animate = true } = {}) {
     if (!detailModal) return null;
     const dm = detailModal;
     const sum = dm.summary;
@@ -1442,7 +1475,7 @@ export function createPilotController({
       onmousedown: (e) => { if (e.target === e.currentTarget) closeDetailModal(); },
     },
       h("div", {
-        class: "p-pl-modal is-wide",
+        class: `p-pl-modal is-wide ${animate ? "" : "is-settled"}`.trim(),
         role: "dialog",
         "aria-modal": "true",
         "aria-label": title,
@@ -1537,7 +1570,11 @@ export function createPilotController({
     const lb = lightbox;
     const closeLb = () => {
       lightbox = null;
-      syncOverlays();
+      syncOverlays({ detail: false, confirm: false, lightbox: true });
+    };
+    const toggleZoom = () => {
+      lb.zoomed = !lb.zoomed;
+      syncOverlays({ detail: false, confirm: false, lightbox: true });
     };
     return h("div", {
       class: "p-pl-lightbox-back",
@@ -1552,7 +1589,7 @@ export function createPilotController({
         h("div", { class: "p-pl-head-controls" },
           btn(lb.zoomed ? "Prispôsobiť oknu" : "100 % zoom", {
             cls: "sm",
-            onClick: () => { lb.zoomed = !lb.zoomed; syncOverlays(); },
+            onClick: toggleZoom,
           }),
           btn("Zavrieť (ESC)", { cls: "sm", icon: "x", onClick: closeLb }))),
       h("div", { class: "p-pl-lightbox-stage" },
@@ -1561,12 +1598,12 @@ export function createPilotController({
             class: `p-pl-lightbox-img ${lb.zoomed ? "is-zoomed" : ""}`.trim(),
             src: lb.objectUrl,
             alt: lb.caption,
-            onclick: () => { lb.zoomed = !lb.zoomed; syncOverlays(); },
+            onclick: toggleZoom,
           })
           : h("div", { class: "p-bt-panel muted" }, "Načítavam snímku…")));
   }
 
-  function syncOverlays() {
+  function syncOverlays({ detail = true, confirm = true, lightbox: syncLightbox = true } = {}) {
     if (typeof document === "undefined" || !document.body) return;
     const hasOverlay = Boolean(confirmModal || detailModal || lightbox);
     if (!hasOverlay || !isUnlocked()) {
@@ -1575,15 +1612,26 @@ export function createPilotController({
     }
     if (!overlayRoot) {
       overlayRoot = h("div", { id: "p-pl-overlays", "data-pilot-overlays": "true" });
+      overlaySlots = {
+        detail: h("div", { "data-pilot-slot": "detail" }),
+        confirm: h("div", { "data-pilot-slot": "confirm" }),
+        lightbox: h("div", { "data-pilot-slot": "lightbox" }),
+      };
+      overlayRoot.append(overlaySlots.detail, overlaySlots.confirm, overlaySlots.lightbox);
       document.body.appendChild(overlayRoot);
     }
     bindEscListener();
-    render(
-      overlayRoot,
-      renderDetailModalNode(),
-      renderConfirmModalNode(),
-      renderLightboxNode(),
-    );
+    if (detail) {
+      const wasOpen = Boolean(overlaySlots.detail.firstChild);
+      thumbSlots.clear();
+      render(overlaySlots.detail, renderDetailModalNode({ animate: !wasOpen }));
+    }
+    if (confirm) {
+      render(overlaySlots.confirm, renderConfirmModalNode());
+    }
+    if (syncLightbox) {
+      render(overlaySlots.lightbox, renderLightboxNode());
+    }
   }
 
   // ---------------------------------------------------------------------------------------------- vykreslenie hlavnej sekcie „Automat (Fortuna × Niké)“

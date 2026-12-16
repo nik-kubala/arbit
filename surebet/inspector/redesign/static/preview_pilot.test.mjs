@@ -885,4 +885,104 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
     assert.equal(ctrl.renderSection(), null);
     assert.equal(ctrl.renderCompactEmergencyStop(), null);
   });
+
+  it("patches forensic PNG thumbnails and lightbox in-place without rebuilding .p-pl-modal or resetting scrollTop", withDomAndBlobMocks(async (dom, { createdBlobs, revokedBlobs }) => {
+    const pngResolvers = [];
+    const auditItem = {
+      attempt_id: "att_inplace_01",
+      started_at: "2026-12-16T11:40:00Z",
+      finished_at: "2026-12-16T11:40:02Z",
+      mode: "dry_run",
+      status: "dry_run_ok",
+      match: "Slovan – Trnava",
+      leg1: { bookmaker: "FortunaSK", ticket_id: "FT-1" },
+      leg2: { bookmaker: "NikeSK", ticket_id: "NK-2" },
+      step_count: 1,
+      screenshot_count: 3,
+    };
+    const mockFetch = (url) => {
+      if (url === "/api/bettracker/v2/overview") {
+        return Promise.resolve(jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] }));
+      }
+      if (url.startsWith("/api/bettracker/v2/")) {
+        return Promise.resolve(jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] }));
+      }
+      if (url === "/api/pilot/status") {
+        return Promise.resolve(jsonResponse(200, makeStatusPayload()));
+      }
+      if (url.startsWith("/api/pilot/audits?")) {
+        return Promise.resolve(jsonResponse(200, { items: [auditItem] }));
+      }
+      if (url === "/api/pilot/audits/att_inplace_01") {
+        return Promise.resolve(jsonResponse(200, {
+          schema: "surebet.pilot.audit.detail.v1",
+          attempt_id: "att_inplace_01",
+          summary: auditItem,
+          screenshots: [],
+          timeline: [{
+            step_seq: 1,
+            ts_utc: "2026-12-16T11:40:01Z",
+            bookmaker: "FortunaSK",
+            action: "click_selection",
+            selector: "button.odd",
+            click_xy: { x: 100, y: 200 },
+            outcome: "ok",
+            before_screenshot: "0001_before.png",
+            marked_screenshot: "0001_marked.png",
+            after_screenshot: "0001_after.png",
+          }],
+        }));
+      }
+      if (url.startsWith("/api/pilot/audits/att_inplace_01/screenshot/")) {
+        return new Promise((resolve) => { pngResolvers.push(() => resolve(pngResponse(200))); });
+      }
+      return Promise.resolve(jsonResponse(404, { error: "not_found" }));
+    };
+
+    const root = dom.document.createElement("section");
+    const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
+    await ctrl.mount(root, "tracker");
+    await ctrl.unlockWithKey(VALID_KEY);
+
+    // Open audit detail -> detail JSON resolves while PNG fetches remain pending
+    root.find((e) => e.attrs["data-pilot-audit-id"] === "att_inplace_01").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const findDetailDialog = () => dom.body.find((e) => e.attrs.role === "dialog" && String(e.className || "").includes("is-wide"));
+    const modalEl = findDetailDialog();
+    const bodyEl = dom.body.find((e) => String(e.className || "").includes("p-pl-modal-body"));
+    assert.ok(modalEl);
+    assert.ok(bodyEl);
+    assert.ok(String(modalEl.className).includes("is-settled"), "loading->loaded detail render must suppress entrance re-fade");
+    bodyEl.scrollTop = 240;
+    assert.equal(pngResolvers.length, 3);
+
+    // Resolve all 3 PNGs one-by-one -> .p-pl-modal DOM node and scrollTop MUST remain identical!
+    for (const resolvePng of pngResolvers) {
+      resolvePng();
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(findDetailDialog(), modalEl);
+      assert.equal(bodyEl.scrollTop, 240);
+    }
+    assert.equal(createdBlobs.length, 3);
+    const thumbImgs = modalEl.findAll((e) => e.tagName === "IMG" && String(e.attrs.src || "").startsWith("blob:"));
+    assert.equal(thumbImgs.length, 3);
+
+    // Open & close lightbox -> .p-pl-modal DOM node and scrollTop MUST still remain identical!
+    modalEl.find((e) => e.attrs["data-pilot-thumb"] === "0001_marked.png").dispatch("click");
+    assert.ok(dom.body.find((e) => e.attrs["data-pilot-lightbox"] === "true"));
+    assert.equal(findDetailDialog(), modalEl);
+    assert.equal(bodyEl.scrollTop, 240);
+
+    dom.document.fireKeydown("Escape");
+    assert.equal(dom.body.find((e) => e.attrs["data-pilot-lightbox"] === "true"), null);
+    assert.equal(findDetailDialog(), modalEl);
+    assert.equal(bodyEl.scrollTop, 240);
+
+    // Second ESC closes forensic modal and revokes all 3 blobs
+    dom.document.fireKeydown("Escape");
+    assert.equal(revokedBlobs.length, 3);
+    ctrl.lock();
+    ctrl.unmount();
+  }));
 });
