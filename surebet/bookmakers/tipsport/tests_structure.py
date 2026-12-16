@@ -177,7 +177,8 @@ def test_indistinguishable_payload_after_hidden_semantics_change_stays_unclassif
         afterA = CaptureSource(clock=lambda: t0 + 100)
         cells = _half_cells()
         for src in (afterA, afterB):
-            assert src.accept(_view(t0 + 60, started=t0 + 60, cells=cells, start=start)) is None
+            assert src.accept(_view(t0 + 60, started=t0 + 60, cells=cells,
+                                    view="DOUBLE_CHANCE_FIRST_GAME_PART", start=start)) is None
         fxA, fxB = _collect_all(afterA)[EID], _collect_all(afterB)[EID]
         _assert_same_fixture(fxA, fxB)
         halfA = next((m for m in fxA.markets if m.id == str(HALF_EVENT)), None)
