@@ -31,14 +31,16 @@ class PrefillSupportMatrixTests(unittest.TestCase):
         self.assertEqual(matrix["helper_min_version"], prefill_support.HELPER_MIN_VERSION)
         self.assertEqual(
             matrix["bookmakers"],
-            ["FortunaSK", "NikeSK", "Tipos", "Synottip", "TipsportSK", "Stake"],
+            ["FortunaSK", "NikeSK", "Tipos", "Synottip", "TipsportSK", "Stake", "MonacoBetSK"],
         )
         self.assertIs(matrix["profile_empty_slip_click_default"], False)
+        self.assertIs(matrix["stake_input_prefill_default"], False)
         self.assertGreater(len(matrix["entries"]), 20)
 
         for entry in matrix["entries"]:
-            # Na tejto vetve je opt-in kliknutie do profilu vždy vypnuté.
+            # Opt-in prepínače pre prázdny tiket aj predvyplnenie vkladu sú predvolene vypnuté.
             self.assertIs(entry["profile_empty_slip_click"], False)
+            self.assertIs(entry["stake_input_prefill"], False)
             self.assertEqual(entry["version"], prefill_support.MATRIX_VERSION)
             self.assertEqual(entry["last_verified"], entry["last_verified_date"])
             if entry["prefill"]:
@@ -103,12 +105,81 @@ class PrefillSupportMatrixTests(unittest.TestCase):
         tp_hcp = prefill_support.lookup_support("TipsportSK", sport="soccer", market_key="ah_-1.5")
         self.assertEqual(tp_hcp["supported_level"], "open_only")
 
-        # MonacoBetSK a neznáme stávkovky: poctivé unsupported.
-        mb = prefill_support.lookup_support("MonacoBetSK", sport="soccer", market_key="h2h")
-        self.assertEqual(mb["supported_level"], "unsupported")
-        self.assertFalse(mb["open"])
+        # MonacoBetSK: klasifikované (sport, market_family) z mapping.py sú offline_dom / iframe_cdp_dom;
+        # neklasifikované športy (tenis, esports) a neklasifikované rodiny/Other sú open_only.
+        mb_soc = prefill_support.lookup_support("MonacoBetSK", sport="soccer", market_key="h2h")
+        self.assertEqual(mb_soc["supported_level"], "full")
+        self.assertEqual(mb_soc["verification_level"], "offline_dom")
+        self.assertEqual(mb_soc["transport"], "iframe_cdp_dom")
+        self.assertEqual(mb_soc["last_verified"], "2026-12-16")
+        self.assertIs(mb_soc["stake_input_prefill"], False)
+
+        mb_soc_ah = prefill_support.lookup_support("MonacoBetSK", sport="soccer", market_key="ah_-0.5")
+        self.assertEqual(mb_soc_ah["supported_level"], "full")
+        self.assertEqual(mb_soc_ah["verification_level"], "offline_dom")
+
+        mb_hok_btts = prefill_support.lookup_support("MonacoBetSK", sport="ice-hockey", market_key="btts")
+        self.assertEqual(mb_hok_btts["supported_level"], "open_only")
+        self.assertFalse(mb_hok_btts["prefill"])
+        self.assertEqual(mb_hok_btts["transport"], "iframe_cdp_dom")
+        self.assertIsNone(mb_hok_btts["last_verified"])
+
+        mb_bask_tot = prefill_support.lookup_support("MonacoBetSK", sport="basketball", market_key="pts_totals_155.5")
+        self.assertEqual(mb_bask_tot["supported_level"], "full")
+        self.assertEqual(mb_bask_tot["verification_level"], "offline_dom")
+
+        mb_bask_dnb = prefill_support.lookup_support("MonacoBetSK", sport="basketball", market_key="dnb")
+        self.assertEqual(mb_bask_dnb["supported_level"], "open_only")
+        self.assertIsNone(mb_bask_dnb["last_verified"])
+
+        mb_tt_tot = prefill_support.lookup_support("MonacoBetSK", sport="table-tennis", market_key="pts_totals_70.5")
+        self.assertEqual(mb_tt_tot["supported_level"], "full")
+
+        mb_ten = prefill_support.lookup_support("MonacoBetSK", sport="tennis", market_key="h2h")
+        self.assertEqual(mb_ten["supported_level"], "open_only")
+        self.assertFalse(mb_ten["prefill"])
+        self.assertEqual(mb_ten["transport"], "iframe_cdp_dom")
+        self.assertIsNone(mb_ten["last_verified"])
+
+        mb_other = prefill_support.lookup_support("MonacoBetSK", sport="soccer", market_key="x:h2h&totals_2.5")
+        self.assertEqual(mb_other["supported_level"], "open_only")
+        self.assertEqual(mb_other["transport"], "iframe_cdp_dom")
+        self.assertEqual(mb_other["matched_rule"], "other_market_open_only")
+
+        # Neznáma stávkovka: poctivé unsupported.
         unk = prefill_support.lookup_support("UnknownBook", sport="soccer", market_key="h2h")
         self.assertEqual(unk["supported_level"], "unsupported")
+        self.assertFalse(unk["open"])
+
+    def test_monacobet_matrix_matches_mapping_rules(self):
+        from surebet.bookmakers.monacobet import mapping as mb_mapping
+        from surebet.ingestion import contract as c
+
+        fam_map = {
+            c.WINNER: "1X2/Moneyline",
+            c.DOUBLE_CHANCE: "Double Chance",
+            c.DRAW_NO_BET: "Draw No Bet",
+            c.HANDICAP: "Handicap",
+            c.TOTALS: "Totals",
+            c.BTTS: "BTTS",
+        }
+        derived = {}
+        for sport_code, rules in mb_mapping.RULES.items():
+            canonical_sport = mb_mapping.SPORTS[sport_code]
+            derived[canonical_sport] = {fam_map[row[1]] for row in rules.values()}
+
+        self.assertEqual(set(prefill_support.MONACOBET_CLASSIFIED_MARKETS), set(derived))
+        for sport, expected_fams in derived.items():
+            self.assertEqual(set(prefill_support.MONACOBET_CLASSIFIED_MARKETS[sport]), expected_fams)
+            for fam in prefill_support.MARKET_FAMILIES:
+                entry = prefill_support.lookup_support("MonacoBetSK", sport=sport, market_family=fam)
+                if fam in expected_fams:
+                    self.assertEqual(entry["supported_level"], "full", (sport, fam))
+                    self.assertEqual(entry["verification_level"], "offline_dom", (sport, fam))
+                    self.assertEqual(entry["transport"], "iframe_cdp_dom", (sport, fam))
+                else:
+                    self.assertEqual(entry["supported_level"], "open_only", (sport, fam))
+                    self.assertIsNone(entry["last_verified"], (sport, fam))
 
     def test_summarize_opportunity_support_levels(self):
         full = prefill_support.summarize_opportunity_support(
@@ -138,8 +209,16 @@ class PrefillSupportMatrixTests(unittest.TestCase):
         self.assertTrue(open_only["all_open"])
         self.assertFalse(open_only["any_prefill"])
 
+        mb_full = prefill_support.summarize_opportunity_support(
+            [{"bookmaker": "FortunaSK"}, {"bookmaker": "MonacoBetSK"}],
+            sport="soccer",
+            market_key="h2h",
+        )
+        self.assertEqual(mb_full["level"], "full")
+        self.assertTrue(mb_full["all_open"] and mb_full["all_prefill"] and mb_full["all_hud_verify"])
+
         unsup = prefill_support.summarize_opportunity_support(
-            [{"bookmaker": "MonacoBetSK"}, {"bookmaker": "UnknownBook"}],
+            [{"bookmaker": "UnknownBook"}, {"bookmaker": "AnotherUnknown"}],
             sport="soccer",
             market_key="h2h",
         )

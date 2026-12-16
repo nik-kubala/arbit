@@ -1,13 +1,12 @@
-"""Jediná verzovaná matica podpory predvyplnenia (Idea #6).
+"""Jediná verzovaná matica podpory predvyplnenia (Idea #6, R19: 7 stávkoviek).
 
 Zdieľaný, bez-závislostný modul (len stdlib) importovaný súčasne Inšpektorom
 (`arb.py`, `server.py`) aj lokálnym pomocníkom (`tools/prefill.py`).
 
 Všetky schopnosti v tejto matici musia byť poctivo podložené skutočne
 implementovanými cestami v `tools/prefill.py` a `tools/prefill.js` — žiadne
-vymyslené „verified“ tvrdenia. Pole `profile_empty_slip_click` je na tejto
-vetve explicitne `False` (predvolene vypnuté; rozšíriteľný slot pre integráciu
-vetvy `feat/prefill-all-bookmakers`).
+vymyslené „verified“ tvrdenia. Polia `profile_empty_slip_click` a
+`stake_input_prefill` sú predvolene `False` (opt-in brány v pomocníkovi).
 """
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 SCHEMA_VERSION = "surebet-prefill-support/1"
-MATRIX_VERSION = "2026-12-15.1"
+MATRIX_VERSION = "2026-12-16.1"
 HELPER_MIN_VERSION = "1.0.0"
 HELPER_COMPATIBLE_MAJOR = 1
 
@@ -27,6 +26,7 @@ CANONICAL_BOOKMAKERS: tuple[str, ...] = (
     "Synottip",
     "TipsportSK",
     "Stake",
+    "MonacoBetSK",
 )
 
 CANONICAL_SPORTS: tuple[str, ...] = (
@@ -56,7 +56,44 @@ TIPOS_SYNOTTIP_MATCH_SPORTS: tuple[str, ...] = (
     "icehockey",
 )
 
+# Presné rodiny klasifikované v `surebet/bookmakers/monacobet/mapping.py` (RULES).
+MONACOBET_CLASSIFIED_MARKETS: Mapping[str, tuple[str, ...]] = {
+    "soccer": (
+        "1X2/Moneyline",
+        "Double Chance",
+        "Draw No Bet",
+        "Handicap",
+        "Totals",
+        "BTTS",
+    ),
+    "icehockey": (
+        "1X2/Moneyline",
+        "Double Chance",
+        "Draw No Bet",
+        "Totals",
+    ),
+    "basketball": (
+        "1X2/Moneyline",
+        "Totals",
+    ),
+    "handball": (
+        "1X2/Moneyline",
+        "Double Chance",
+        "Draw No Bet",
+        "Totals",
+    ),
+    "volleyball": (
+        "1X2/Moneyline",
+        "Totals",
+    ),
+    "tabletennis": (
+        "1X2/Moneyline",
+        "Totals",
+    ),
+}
+
 PROFILE_EMPTY_SLIP_CLICK_DEFAULT = False
+STAKE_INPUT_PREFILL_DEFAULT = False
 
 _SPORT_ALIASES: Mapping[str, str] = {
     "football": "soccer",
@@ -99,6 +136,7 @@ class SupportEntry:
     verify: bool
     hud_verify: bool
     profile_empty_slip_click: bool = PROFILE_EMPTY_SLIP_CLICK_DEFAULT
+    stake_input_prefill: bool = STAKE_INPUT_PREFILL_DEFAULT
     verification_level: str = "unverified"
     transport: str = "manual"
     last_verified: str | None = None
@@ -123,6 +161,7 @@ class SupportEntry:
             "verify": self.verify,
             "hud_verify": self.hud_verify,
             "profile_empty_slip_click": self.profile_empty_slip_click,
+            "stake_input_prefill": self.stake_input_prefill,
             "supported_level": self.supported_level,
             "verification_level": self.verification_level,
             "transport": self.transport,
@@ -539,6 +578,53 @@ def _build_entries() -> tuple[SupportEntry, ...]:
             )
         )
 
+    # --- MonacoBetSK (DualSoft cross-origin OOPIF: kurzy.monacobet.sk -> ibet-monaco.dualsoft.bet) ---
+    for sp, fams in MONACOBET_CLASSIFIED_MARKETS.items():
+        for fam in fams:
+            entries.append(
+                SupportEntry(
+                    bookmaker="MonacoBetSK",
+                    sport=sp,
+                    market_family=fam,
+                    open=True,
+                    prefill=True,
+                    verify=True,
+                    hud_verify=True,
+                    profile_empty_slip_click=False,
+                    stake_input_prefill=False,
+                    verification_level="offline_dom",
+                    transport="iframe_cdp_dom",
+                    last_verified="2026-12-16",
+                    notes=(
+                        "Overené na offline cross-origin OOPIF (`kurzy.monacobet.sk` -> "
+                        "`ibet-monaco.dualsoft.bet`, CDP izolovaný svet a horný HUD); pred "
+                        "povýšením na `verified_dom` vyžaduje 1 živý smoke test a fail-closed "
+                        "kontrolu nejednoznačného iframe/DOM."
+                    ),
+                )
+            )
+    for fam in MARKET_FAMILIES:
+        entries.append(
+            SupportEntry(
+                bookmaker="MonacoBetSK",
+                sport="*",
+                market_family=fam,
+                open=True,
+                prefill=False,
+                verify=False,
+                hud_verify=False,
+                profile_empty_slip_click=False,
+                stake_input_prefill=False,
+                verification_level="open_only",
+                transport="iframe_cdp_dom",
+                last_verified=None,
+                notes=(
+                    "Mimo klasifikovaných športov a rodín v `surebet/bookmakers/monacobet/mapping.py` "
+                    "len otvorenie portálu `kurzy.monacobet.sk` bez kliknutia na tiket."
+                ),
+            )
+        )
+
     return tuple(entries)
 
 
@@ -621,29 +707,12 @@ def lookup_support(
         out["matched_rule"] = matched_rule
         return out
 
-    if book == "MonacoBetSK":
-        fallback = SupportEntry(
-            bookmaker=book,
-            sport=norm_sport,
-            market_family=norm_family,
-            open=False,
-            prefill=False,
-            verify=False,
-            hud_verify=False,
-            profile_empty_slip_click=False,
-            verification_level="unverified",
-            transport="manual",
-            last_verified=None,
-            notes="Portálová trasa na konkrétny zápas nie je doložená; len ručné vyhľadanie.",
-        )
-        out = fallback.as_dict()
-        out["requested_sport"] = norm_sport
-        out["requested_market_family"] = norm_family
-        out["matched_rule"] = "bookmaker_unsupported"
-        return out
-
     if book in CANONICAL_BOOKMAKERS:
-        transport = "guest_search_dom" if book in ("Stake", "TipsportSK") else "direct_url_only"
+        transport = (
+            "iframe_cdp_dom" if book == "MonacoBetSK"
+            else "guest_search_dom" if book in ("Stake", "TipsportSK")
+            else "direct_url_only"
+        )
         fallback = SupportEntry(
             bookmaker=book,
             sport=norm_sport,
@@ -653,6 +722,7 @@ def lookup_support(
             verify=False,
             hud_verify=False,
             profile_empty_slip_click=False,
+            stake_input_prefill=False,
             verification_level="open_only",
             transport=transport,
             last_verified=None,
@@ -784,6 +854,7 @@ def export_matrix(
         "sports": list(CANONICAL_SPORTS),
         "market_families": list(MARKET_FAMILIES),
         "profile_empty_slip_click_default": PROFILE_EMPTY_SLIP_CLICK_DEFAULT,
+        "stake_input_prefill_default": STAKE_INPUT_PREFILL_DEFAULT,
         "entries": filtered,
     }
     if book_filter:

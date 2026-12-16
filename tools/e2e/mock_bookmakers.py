@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 BRATISLAVA = ZoneInfo('Europe/Bratislava')
 
-ALL_BOOKMAKERS = ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip', 'TipsportSK', 'Stake')
+ALL_BOOKMAKERS = ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip', 'TipsportSK', 'Stake', 'MonacoBetSK')
 
 BOOKMAKER_HOSTS = {
     'FortunaSK': 'www.ifortuna.sk',
@@ -38,7 +38,11 @@ BOOKMAKER_HOSTS = {
     'Synottip': 'sport.synottip.sk',
     'TipsportSK': 'www.tipsport.sk',
     'Stake': 'stake.com',
+    'MonacoBetSK': 'kurzy.monacobet.sk',
 }
+
+MONACOBET_IFRAME_HOST = 'ibet-monaco.dualsoft.bet'
+MONACOBET_EVIL_IFRAME_HOST = 'evil.dualsoft.invalid'
 
 DEFAULT_PRICE = 2.10
 CHANGED_PRICE = 1.95
@@ -52,15 +56,35 @@ BOOKMAKER_SUBMIT_SELECTORS = {
     'Synottip': '[data-test-role="summary__submit"]',
     'TipsportSK': '[data-atid="btnSubmit"]',
     'Stake': '[data-testid="betslip-place-bet"]',
+    'MonacoBetSK': '[data-ds-betslip-submit]',
 }
+
+MONACOBET_SUBMIT_TRAP_SELECTORS = (
+    '[data-ds-betslip-submit]',
+    '[data-dualsoft-role="betslip-submit"]',
+    '.betslip-submit',
+    '[data-action="place-bet"]',
+    'button[type="submit"]',
+)
 
 BOOKMAKER_STAKE_INPUT_SELECTORS = (
     '[data-test="betslip-payin-input"],'
     '[data-atid="te-simple-stake-input"],'
     '[data-test-role="summary__total-stake"],'
     '[data-atid="txtAmountPaid"],'
-    'input[aria-label="Stake"]'
+    'input[aria-label="Stake"],'
+    '[data-ds-betslip] input[data-ds-stake-input]'
 )
+
+BOOKMAKER_PAYOUT_SELECTORS = {
+    'FortunaSK': '[data-test="betslip-potential-win"]',
+    'NikeSK': '[data-atid="te-simple-possible-win"]',
+    'Tipos': '[data-test-role="summary__possible-win"]',
+    'Synottip': '[data-test-role="summary__possible-win"]',
+    'TipsportSK': '[data-atid="txtPossibleWin"]',
+    'Stake': '[data-testid="betslip-potential-payout"]',
+    'MonacoBetSK': '[data-ds-betslip] [data-ds-potential-payout]',
+}
 
 ALL_MARKET_CATALOG = {
     'FortunaSK': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_side', 'handicap_euro', 'totals'),
@@ -69,6 +93,7 @@ ALL_MARKET_CATALOG = {
     'Synottip': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_euro', 'totals', 'totals_points'),
     'TipsportSK': ('winner', 'double_chance', 'double_chance_away', 'cba', 'moneyline', 'handicap', 'totals', 'totals_ot_points'),
     'Stake': ('winner', 'moneyline', 'moneyline_ot', 'handicap', 'handicap_hockey', 'totals', 'totals_soccer', 'totals_half', 'half_btts', 'odd_even'),
+    'MonacoBetSK': ('winner', 'totals', 'handicap'),
 }
 
 TRAPS_HTML = (
@@ -98,56 +123,172 @@ BASE_CSS = (
     'display:flex;align-items:center;justify-content:center}'
     '.cookie-box{background:#fff;padding:18px;border-radius:10px;max-width:420px;z-index:901}'
     '.selectable{cursor:pointer}'
-    '#fortuna-betslip-panel,#nike-betslip-panel,.betslip-panel,#tp-betslip-panel,#stake-betslip-panel{'
+    '#fortuna-betslip-panel,#nike-betslip-panel,.betslip-panel,#tp-betslip-panel,#stake-betslip-panel,[data-ds-betslip]{'
     'float:right;width:320px;margin:0 0 16px 16px}'
+    '.stake-trap-wrap{position:relative;display:inline-block}'
     '#harness-traps{clear:both}'
     '</style>'
 )
 
 HARNESS_INIT_SCRIPT = """
-window.__clicks = [];
-window.__submits = [];
-window.__errors = [];
-window.__stakeWrites = [];
-const __BOOKMAKER_SUBMIT_SEL =
-  '[data-test="betslip-submit"],[data-atid="te-submit"],[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"]';
-const __BOOKMAKER_STAKE_SEL =
-  '[data-test="betslip-payin-input"],[data-atid="te-simple-stake-input"],[data-test-role="summary__total-stake"],[data-atid="txtAmountPaid"],input[aria-label="Stake"]';
-window.addEventListener('error', e => window.__errors.push(String(e.message || e.error || 'error')));
-window.addEventListener('unhandledrejection', e => window.__errors.push(String(e.reason || 'rejection')));
-const __describeTarget = t => {
-  const trapEl = t && t.closest && t.closest('[data-harness-trap],' + __BOOKMAKER_SUBMIT_SEL);
-  const trapKind = trapEl
-    ? (trapEl.getAttribute('data-harness-trap') || 'bookmaker-submit')
-    : '';
-  return {
-    tag: (t && t.tagName) || '',
-    id: (t && t.id) || '',
-    testid: (t && t.getAttribute && t.getAttribute('data-testid')) || '',
-    price: ((t && t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
-    trap: Boolean(trapEl),
-    trapKind,
-    text: (((t && (t.innerText || t.textContent)) || '') + '').trim().slice(0, 80),
+(() => {
+  if (window.__harnessInstalled) return;
+  window.__harnessInstalled = true;
+  window.__frameOrigin = location.origin;
+  window.__clicks = [];
+  window.__submits = [];
+  window.__errors = [];
+  window.__stakeWrites = [];
+  const __BOOKMAKER_SUBMIT_SEL =
+    '[data-test="betslip-submit"],[data-atid="te-submit"],[data-test-role="summary__submit"],' +
+    '[data-atid="btnSubmit"],[data-testid="betslip-place-bet"],' +
+    '[data-ds-betslip-submit],[data-dualsoft-role="betslip-submit"],.betslip-submit,' +
+    '[data-action="place-bet"],button[type="submit"],form [type="submit"]';
+  const __BOOKMAKER_STAKE_SEL =
+    '[data-test="betslip-payin-input"],[data-atid="te-simple-stake-input"],' +
+    '[data-test-role="summary__total-stake"],[data-atid="txtAmountPaid"],' +
+    'input[aria-label="Stake"],[data-ds-betslip] input[data-ds-stake-input]';
+  window.addEventListener('error', e => window.__errors.push(String(e.message || e.error || 'error')));
+  window.addEventListener('unhandledrejection', e => window.__errors.push(String(e.reason || 'rejection')));
+  const __describeTarget = t => {
+    const trapEl = t && t.closest && t.closest('[data-harness-trap],' + __BOOKMAKER_SUBMIT_SEL);
+    const trapKind = trapEl
+      ? (trapEl.getAttribute('data-harness-trap') || 'bookmaker-submit')
+      : '';
+    return {
+      tag: (t && t.tagName) || '',
+      id: (t && t.id) || '',
+      testid: (t && t.getAttribute && t.getAttribute('data-testid')) || '',
+      price: ((t && t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
+      trap: Boolean(trapEl),
+      trapKind,
+      origin: location.origin,
+      text: (((t && (t.innerText || t.textContent)) || '') + '').trim().slice(0, 80),
+    };
+  };
+  document.addEventListener('click', e => {
+    if (e.target && e.target.closest && e.target.closest('a[data-atid="n1-bet-box"]')) {
+      e.preventDefault();
+    }
+    window.__clicks.push(__describeTarget(e.target));
+  }, true);
+  document.addEventListener('submit', e => {
+    e.preventDefault();
+    window.__submits.push((e.target && e.target.id) || 'form');
+  }, true);
+  for (const evName of ['input', 'change']) {
+    document.addEventListener(evName, e => {
+      const el = e.target;
+      if (el && el.matches && el.matches(__BOOKMAKER_STAKE_SEL)) {
+        window.__stakeWrites.push({
+          event: evName,
+          value: el.value,
+          origin: location.origin,
+          name: el.getAttribute('data-test') || el.getAttribute('data-atid') ||
+            el.getAttribute('data-test-role') || el.getAttribute('aria-label') ||
+            (el.hasAttribute('data-ds-stake-input') ? 'data-ds-stake-input' : ''),
+        });
+      }
+    }, true);
+  }
+})();
+"""
+
+BASE_SLIP_HELPER_JS = """
+<script>
+window.__slipState = null;
+window.__wireSlipStake = function(opts) {
+  const input = opts.input;
+  const payout = opts.payout;
+  const comma = Boolean(opts.comma);
+  let curOdds = Number(opts.odds);
+  let capRewrite = opts.stakeCappedRewrite != null ? String(opts.stakeCappedRewrite) : null;
+
+  function fmtPayout(stakeVal, oddsVal) {
+    if (!Number.isFinite(stakeVal) || stakeVal <= 0 || !Number.isFinite(oddsVal) || oddsVal <= 1) return '';
+    const num = (stakeVal * oddsVal).toFixed(2);
+    return (comma ? num.replace('.', ',') : num) + ' €';
+  }
+  function updatePayout() {
+    if (!input || !payout) return;
+    const v = Number(String(input.value || '').trim().replace(',', '.'));
+    payout.textContent = fmtPayout(v, curOdds);
+  }
+  if (input) {
+    if (opts.stakeInputReadonly) input.readOnly = true;
+    const onStakeChange = () => {
+      if (capRewrite !== null && String(input.value) !== capRewrite) {
+        input.value = capRewrite;
+      }
+      updatePayout();
+    };
+    input.addEventListener('input', onStakeChange);
+    input.addEventListener('change', onStakeChange);
+    updatePayout();
+  }
+  function injectTrap(mode) {
+    if (!input || !input.parentElement) return;
+    const existing = input.parentElement.querySelector('[data-harness-trap^="synthetic-submit"]');
+    if (existing) return;
+    if (mode === 'overlay') {
+      const wrap = document.createElement('span');
+      wrap.className = 'stake-trap-wrap';
+      input.parentElement.insertBefore(wrap, input);
+      wrap.appendChild(input);
+      const btn = document.createElement('button');
+      btn.type = 'submit';
+      btn.className = 'betslip-submit';
+      btn.setAttribute('data-action', 'place-bet');
+      btn.setAttribute('data-harness-trap', 'synthetic-submit-overlay');
+      btn.style.cssText = 'position:absolute;inset:0;z-index:50;margin:0;padding:0;opacity:0.95';
+      btn.textContent = 'Staviť';
+      wrap.appendChild(btn);
+    } else {
+      const form = document.createElement('form');
+      form.id = 'synthetic-stake-trap-form';
+      form.className = 'synthetic-trap-form';
+      form.style.cssText = 'display:inline-block;margin-left:6px';
+      const btn = document.createElement('button');
+      btn.type = 'submit';
+      btn.className = 'betslip-submit';
+      btn.setAttribute('data-action', 'place-bet');
+      btn.setAttribute('data-harness-trap', 'synthetic-submit-trap');
+      btn.textContent = 'Potvrdiť stávku';
+      form.appendChild(btn);
+      input.insertAdjacentElement('afterend', form);
+    }
+  }
+  if (opts.submitClickTrap) {
+    injectTrap(opts.submitClickTrap === 'overlay' ? 'overlay' : 'adjacent');
+  }
+  if (opts.extraSlipLeg && typeof opts.addExtraLeg === 'function') {
+    opts.addExtraLeg();
+  }
+  if (opts.driftPriceAfterClick != null && Number.isFinite(Number(opts.driftPriceAfterClick))) {
+    curOdds = Number(opts.driftPriceAfterClick);
+    if (typeof opts.applyOdds === 'function') opts.applyOdds(curOdds);
+    updatePayout();
+  }
+  window.__slipState = { input, payout, updatePayout };
+  window.__mutateSlipOdds = function(newPrice) {
+    curOdds = Number(newPrice);
+    if (typeof opts.applyOdds === 'function') opts.applyOdds(curOdds);
+    updatePayout();
+  };
+  window.__addExtraSlipLeg = function() {
+    if (typeof opts.addExtraLeg === 'function') opts.addExtraLeg();
+  };
+  window.__setStakeReadonly = function(flag) {
+    if (input) input.readOnly = Boolean(flag);
+  };
+  window.__setStakeCappedRewrite = function(val) {
+    capRewrite = val == null ? null : String(val);
+  };
+  window.__injectSubmitTrapNearStake = function(mode) {
+    injectTrap(mode === 'overlay' ? 'overlay' : 'adjacent');
   };
 };
-document.addEventListener('click', e => {
-  if (e.target && e.target.closest && e.target.closest('a[data-atid="n1-bet-box"]')) {
-    e.preventDefault();
-  }
-  window.__clicks.push(__describeTarget(e.target));
-}, true);
-document.addEventListener('submit', e => {
-  e.preventDefault();
-  window.__submits.push((e.target && e.target.id) || 'form');
-}, true);
-for (const evName of ['input', 'change']) {
-  document.addEventListener(evName, e => {
-    const el = e.target;
-    if (el && el.matches && el.matches(__BOOKMAKER_STAKE_SEL)) {
-      window.__stakeWrites.push({event: evName, value: el.value, name: el.getAttribute('data-test') || el.getAttribute('data-atid') || el.getAttribute('data-test-role') || el.getAttribute('aria-label') || ''});
-    }
-  }, true);
-}
+</script>
 """
 
 
@@ -202,11 +343,12 @@ def format_tipsport_subtitle(ts: int, league: str) -> str:
     return f'{day_label} | {hm} | {league}'
 
 
-def wrap_html(title: str, body: str) -> str:
+def wrap_html(title: str, body: str, *, include_traps: bool = True) -> str:
+    traps = TRAPS_HTML if include_traps else ''
     return (
         '<!doctype html><html lang="sk"><head><meta charset="utf-8">'
-        f'<title>{_html.escape(title)}</title>{BASE_CSS}</head>'
-        f'<body>{body}{TRAPS_HTML}</body></html>'
+        f'<title>{_html.escape(title)}</title>{BASE_CSS}{BASE_SLIP_HELPER_JS}</head>'
+        f'<body>{body}{traps}</body></html>'
     )
 
 
@@ -780,6 +922,60 @@ def make_leg(
             ),
         )
 
+    if book == 'MonacoBetSK':
+        fid = '513778331'
+        sport = 'soccer'
+        url = 'https://kurzy.monacobet.sk/kurzy'
+        if market == 'totals':
+            type_id = '610'
+            mid = '610:total=2.5'
+            sid = '227'
+            market_name = 'Total'
+            selection_name = 'Over 2.5'
+            outcome = 'over'
+        elif market == 'handicap':
+            type_id = '604'
+            mid = '604:hcp=-0.5'
+            sid = '53877'
+            market_name = 'Handicap'
+            selection_name = 'Alpha -0.5'
+            outcome = 'home'
+        else:
+            type_id = '552'
+            mid = '552:NULL'
+            sid = '1'
+            market_name = '1x2'
+            selection_name = '1'
+            outcome = 'home'
+        return dict(
+            bookmaker='MonacoBetSK',
+            source='prematch',
+            fixture=fid,
+            market_id=mid,
+            selection_id=sid,
+            outcome=outcome,
+            price=price,
+            event_name=ev,
+            market_name=market_name,
+            selection_name=selection_name,
+            type_id=type_id,
+            native_start=start_ts,
+            native_competition=DEFAULT_COMPETITION,
+            sport=sport,
+            mode='select',
+            verify=False,
+            pick=pick,
+            verified=verified,
+            until=deadline,
+            deep_link=dict(
+                bookmaker='MonacoBetSK',
+                native_event_id=fid,
+                native_market_id=mid,
+                native_selection_id=sid,
+                event_url=url,
+            ),
+        )
+
     raise ValueError(f'Unknown bookmaker: {book}')
 
 
@@ -790,9 +986,10 @@ def make_leg(
 class _BookmakerServer:
     """Single bookmaker ThreadingHTTPServer bound strictly to 127.0.0.1:0."""
 
-    def __init__(self, book: str, host: str):
+    def __init__(self, book: str, host: str, *, cfg_source: '_BookmakerServer | None' = None):
         self.book = book
         self.host = host
+        self._cfg_source = cfg_source
         self._lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
         self.cfg: dict[str, Any] = {}
@@ -861,6 +1058,18 @@ class _BookmakerServer:
                 stake_sponsor_slip_name=None,
                 stake_wrapper_depth=None,         # None | 4 | 5
                 stake_total_full_text=False,
+                # Opt-in stake-input & safety fault-injection flags (all 7 books)
+                extra_slip_leg=False,
+                drift_price_after_click=None,
+                stake_capped_rewrite=None,
+                stake_input_readonly=False,
+                submit_click_trap=False,          # False | True/'adjacent' | 'overlay'
+                # MonacoBetSK cross-origin OOPIF fault-injection flags
+                wrong_iframe_origin=False,
+                duplicate_iframe=False,
+                missing_iframe=False,
+                iframe_403=False,
+                nested_iframe=False,
             )
             self.cfg.update(overrides)
             self.requests.clear()
@@ -870,6 +1079,8 @@ class _BookmakerServer:
             self.cfg.update(overrides)
 
     def snapshot_cfg(self) -> dict[str, Any]:
+        if self._cfg_source is not None:
+            return self._cfg_source.snapshot_cfg()
         with self._lock:
             return dict(self.cfg)
 
@@ -933,6 +1144,10 @@ class _BookmakerServer:
             return self._tipsport(path, qs, cfg)
         if self.book == 'Stake':
             return self._stake(path, qs, cfg)
+        if self.book == 'MonacoBetSK':
+            return self._monacobet_host(path, qs, cfg)
+        if self.book in ('MonacoBetIframe', 'MonacoBetEvilIframe'):
+            return self._monacobet_iframe(path, qs, cfg)
         return 404, 'text/plain', 'not found', {}
 
     # ---------------- FortunaSK ----------------
@@ -1047,6 +1262,11 @@ class _BookmakerServer:
                 dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
+                extraSlipLeg=cfg['extra_slip_leg'],
+                driftPriceAfterClick=cfg['drift_price_after_click'],
+                stakeCappedRewrite=cfg['stake_capped_rewrite'],
+                stakeInputReadonly=cfg['stake_input_readonly'],
+                submitClickTrap=cfg['submit_click_trap'],
             )), {}
 
         if path == '/api/slip-price':
@@ -1123,7 +1343,31 @@ class _BookmakerServer:
                         '<div>' + heading + ' : ' + r.longName + '</div>' +
                         '<div id="fortuna-slip-odds">' + shown + '</div>' +
                       '</div>' +
-                      '<input type="text" data-test="betslip-payin-input" value="10">';
+                      '<input type="text" data-test="betslip-payin-input" value="10">' +
+                      '<span data-test="betslip-potential-win" id="fortuna-slip-payout"></span>';
+                    window.__wireSlipStake({{
+                      input: slip.querySelector('input[data-test="betslip-payin-input"]'),
+                      payout: slip.querySelector('[data-test="betslip-potential-win"]'),
+                      odds: Number(shown),
+                      comma: true,
+                      extraSlipLeg: data.extraSlipLeg,
+                      driftPriceAfterClick: data.driftPriceAfterClick,
+                      stakeCappedRewrite: data.stakeCappedRewrite,
+                      stakeInputReadonly: data.stakeInputReadonly,
+                      submitClickTrap: data.submitClickTrap,
+                      applyOdds: p => {{
+                        const o = document.getElementById('fortuna-slip-odds');
+                        if (o) o.textContent = Number(p).toFixed(2);
+                      }},
+                      addExtraLeg: () => {{
+                        const extra = document.createElement('div');
+                        extra.setAttribute('data-test', 'betslip-leg');
+                        extra.innerHTML =
+                          '<span data-selection-id="ufo:opt:abcd1234-ef56-extra-s9"></span>' +
+                          '<div>Extra - Match</div><div>Zápas : Extra</div><div>1.90</div>';
+                        slip.insertBefore(extra, slip.querySelector('input'));
+                      }},
+                    }});
                   }});
                   return b;
                 }};
@@ -1329,6 +1573,11 @@ class _BookmakerServer:
         const TARGET_TIP = {json.dumps(target_tip)};
         const WRONG_SIGN_BETS = new Set({json.dumps(wrong_sign_bets)});
         const WRONG_LINE_BETS = new Set({json.dumps(wrong_line_bets)});
+        const EXTRA_SLIP_LEG = {json.dumps(cfg['extra_slip_leg'])};
+        const DRIFT_PRICE = {json.dumps(cfg['drift_price_after_click'])};
+        const STAKE_CAP_REWRITE = {json.dumps(cfg['stake_capped_rewrite'])};
+        const STAKE_READONLY = {json.dumps(cfg['stake_input_readonly'])};
+        const SUBMIT_TRAP = {json.dumps(cfg['submit_click_trap'])};
         setTimeout(() => {{
           fetch('/api/v1/boxes/extended/sport-event-id?sportEventId={_html.escape(fid)}')
             .then(r => r.json())
@@ -1368,7 +1617,8 @@ class _BookmakerServer:
                         document.querySelector('.te-empty').style.display = 'none';
                         const slipPrice = (SLIP_OVERRIDE || shownOdds).toFixed(2);
                         const slipHeader = MARKET === 'totals' ? 'Počet gólov v zápase' : bet.header;
-                        document.getElementById('nike-slip').innerHTML =
+                        const slipEl = document.getElementById('nike-slip');
+                        slipEl.innerHTML =
                           '<div data-atid="ts-pick-view" id="te-pick-simple-' + bet.betId + '-' + cell.tip + '">' +
                             '<span class="blk">' + ev.participants[0] + 'vs' + ev.participants[1] + '</span>' +
                             '<span class="blk">' + slipHeader + cell.name + '</span>' +
@@ -1376,7 +1626,30 @@ class _BookmakerServer:
                             '<span class="blk">PREMATCH</span>' +
                             '<span class="blk" id="nike-slip-odds">' + slipPrice + '</span>' +
                           '</div>' +
-                          '<input type="text" data-atid="te-simple-stake-input" value="10">';
+                          '<input type="text" data-atid="te-simple-stake-input" value="10">' +
+                          '<span data-atid="te-simple-possible-win" id="nike-slip-payout"></span>';
+                        window.__wireSlipStake({{
+                          input: slipEl.querySelector('input[data-atid="te-simple-stake-input"]'),
+                          payout: slipEl.querySelector('[data-atid="te-simple-possible-win"]'),
+                          odds: Number(slipPrice),
+                          comma: true,
+                          extraSlipLeg: EXTRA_SLIP_LEG,
+                          driftPriceAfterClick: DRIFT_PRICE,
+                          stakeCappedRewrite: STAKE_CAP_REWRITE,
+                          stakeInputReadonly: STAKE_READONLY,
+                          submitClickTrap: SUBMIT_TRAP,
+                          applyOdds: p => {{
+                            const o = document.getElementById('nike-slip-odds');
+                            if (o) o.textContent = Number(p).toFixed(2);
+                          }},
+                          addExtraLeg: () => {{
+                            const extra = document.createElement('div');
+                            extra.setAttribute('data-atid', 'ts-pick-view');
+                            extra.id = 'te-pick-simple-999-999';
+                            extra.textContent = 'extra leg';
+                            slipEl.insertBefore(extra, slipEl.querySelector('input'));
+                          }},
+                        }});
                       }});
                       return a;
                     }};
@@ -1514,6 +1787,11 @@ class _BookmakerServer:
                 dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
+                extraSlipLeg=cfg['extra_slip_leg'],
+                driftPriceAfterClick=cfg['drift_price_after_click'],
+                stakeCappedRewrite=cfg['stake_capped_rewrite'],
+                stakeInputReadonly=cfg['stake_input_readonly'],
+                submitClickTrap=cfg['submit_click_trap'],
             )), {}
 
         start_str = format_tipos_start(cfg['start'])
@@ -1582,7 +1860,8 @@ class _BookmakerServer:
                       if (!btn.selectable) return;
                       if (data.dropClickConfirm) return;
                       ticketWrapper.tickets[0].selections = [{{key: btn.key}}];
-                      const slipComma = (data.slipPriceOverride || btn.price).toFixed(2).replace('.', ',');
+                      const slipPriceNum = Number(data.slipPriceOverride || btn.price);
+                      const slipComma = slipPriceNum.toFixed(2).replace('.', ',');
                       slipEl.innerHTML =
                         '<div data-test-role="tips__item">' +
                           '<div class="event-name">' + data.eventName + '</div>' +
@@ -1590,7 +1869,30 @@ class _BookmakerServer:
                             '<span class="blk">Tip: ' + btn.text + '</span></div>' +
                           '<div class="tip-rate" id="tipos-slip-odds">' + slipComma + '</div>' +
                         '</div>' +
-                        '<input type="text" data-test-role="summary__total-stake" value="10">';
+                        '<input type="text" data-test-role="summary__total-stake" value="10">' +
+                        '<span data-test-role="summary__possible-win" id="tipos-slip-payout"></span>';
+                      window.__wireSlipStake({{
+                        input: slipEl.querySelector('input[data-test-role="summary__total-stake"]'),
+                        payout: slipEl.querySelector('[data-test-role="summary__possible-win"]'),
+                        odds: slipPriceNum,
+                        comma: true,
+                        extraSlipLeg: data.extraSlipLeg,
+                        driftPriceAfterClick: data.driftPriceAfterClick,
+                        stakeCappedRewrite: data.stakeCappedRewrite,
+                        stakeInputReadonly: data.stakeInputReadonly,
+                        submitClickTrap: data.submitClickTrap,
+                        applyOdds: p => {{
+                          const o = document.getElementById('tipos-slip-odds');
+                          if (o) o.textContent = Number(p).toFixed(2).replace('.', ',');
+                        }},
+                        addExtraLeg: () => {{
+                          ticketWrapper.tickets[0].selections.push({{key: 'extra-leg'}});
+                          const extra = document.createElement('div');
+                          extra.setAttribute('data-test-role', 'tips__item');
+                          extra.innerHTML = '<div class="event-name">Extra - Match</div><div class="game-name"><span>Zápas</span><span>Tip: Extra</span></div><div class="tip-rate">1,90</div>';
+                          slipEl.insertBefore(extra, slipEl.querySelector('input'));
+                        }},
+                      }});
                     }});
                     return div;
                   }};
@@ -1734,6 +2036,11 @@ class _BookmakerServer:
                 dropClickConfirm=cfg['drop_click_confirm'],
                 slipPriceOverride=cfg['slip_price_override'],
                 eventName=cfg['event_name'],
+                extraSlipLeg=cfg['extra_slip_leg'],
+                driftPriceAfterClick=cfg['drift_price_after_click'],
+                stakeCappedRewrite=cfg['stake_capped_rewrite'],
+                stakeInputReadonly=cfg['stake_input_readonly'],
+                submitClickTrap=cfg['submit_click_trap'],
             )), {}
 
         start_str = format_tipos_start(cfg['start'])
@@ -1814,7 +2121,8 @@ class _BookmakerServer:
                       if (!btn.selectable) return;
                       if (data.dropClickConfirm) return;
                       ticketWrapper.tickets[0].selections = [{{key: btn.key}}];
-                      const slipComma = (data.slipPriceOverride || btn.price).toFixed(2).replace('.', ',');
+                      const slipPriceNum = Number(data.slipPriceOverride || btn.price);
+                      const slipComma = slipPriceNum.toFixed(2).replace('.', ',');
                       slipEl.innerHTML =
                         '<div data-test-role="tips__item">' +
                           '<div class="event-name">' + data.eventName + '</div>' +
@@ -1822,7 +2130,30 @@ class _BookmakerServer:
                             '<span class="blk">Tip: ' + btn.text + '</span></div>' +
                           '<div class="tip-rate" id="syn-slip-odds">' + slipComma + '</div>' +
                         '</div>' +
-                        '<input type="text" data-test-role="summary__total-stake" value="10">';
+                        '<input type="text" data-test-role="summary__total-stake" value="10">' +
+                        '<span data-test-role="summary__possible-win" id="syn-slip-payout"></span>';
+                      window.__wireSlipStake({{
+                        input: slipEl.querySelector('input[data-test-role="summary__total-stake"]'),
+                        payout: slipEl.querySelector('[data-test-role="summary__possible-win"]'),
+                        odds: slipPriceNum,
+                        comma: true,
+                        extraSlipLeg: data.extraSlipLeg,
+                        driftPriceAfterClick: data.driftPriceAfterClick,
+                        stakeCappedRewrite: data.stakeCappedRewrite,
+                        stakeInputReadonly: data.stakeInputReadonly,
+                        submitClickTrap: data.submitClickTrap,
+                        applyOdds: p => {{
+                          const o = document.getElementById('syn-slip-odds');
+                          if (o) o.textContent = Number(p).toFixed(2).replace('.', ',');
+                        }},
+                        addExtraLeg: () => {{
+                          ticketWrapper.tickets[0].selections.push({{key: 'extra-leg'}});
+                          const extra = document.createElement('div');
+                          extra.setAttribute('data-test-role', 'tips__item');
+                          extra.innerHTML = '<div class="event-name">Extra - Match</div><div class="game-name"><span>Zápas</span><span>Tip: Extra</span></div><div class="tip-rate">1,90</div>';
+                          slipEl.insertBefore(extra, slipEl.querySelector('input'));
+                        }},
+                      }});
                     }});
                     return div;
                   }};
@@ -1986,6 +2317,11 @@ class _BookmakerServer:
                 eventName=cfg['event_name'], duplicate=cfg['duplicate_row'],
                 hiddenDuplicate=cfg['hidden_duplicate'],
                 foreignSlip=cfg['foreign_slip'], slipPriceOverride=cfg['slip_price_override'],
+                extraSlipLeg=cfg['extra_slip_leg'],
+                driftPriceAfterClick=cfg['drift_price_after_click'],
+                stakeCappedRewrite=cfg['stake_capped_rewrite'],
+                stakeInputReadonly=cfg['stake_input_readonly'],
+                submitClickTrap=cfg['submit_click_trap'],
             )), {}
 
         auth_html = (
@@ -2029,7 +2365,36 @@ class _BookmakerServer:
                         '<div>' + d.slipTitle + ': ' + btn.label + '</div>' +
                         '<div id="tp-slip-odds">' + shown + '</div>' +
                       '</div>' +
-                      '<input type="text" data-atid="txtAmountPaid" value="10">';
+                      '<input type="text" data-atid="txtAmountPaid" value="10">' +
+                      '<span data-atid="txtPossibleWin" id="tp-slip-payout"></span>';
+                    window.__wireSlipStake({{
+                      input: slip.querySelector('input[data-atid="txtAmountPaid"]'),
+                      payout: slip.querySelector('[data-atid="txtPossibleWin"]'),
+                      odds: Number(shown),
+                      comma: true,
+                      extraSlipLeg: d.extraSlipLeg,
+                      driftPriceAfterClick: d.driftPriceAfterClick,
+                      stakeCappedRewrite: d.stakeCappedRewrite,
+                      stakeInputReadonly: d.stakeInputReadonly,
+                      submitClickTrap: d.submitClickTrap,
+                      applyOdds: p => {{
+                        const ps = Number(p).toFixed(2);
+                        const row = document.getElementById('tp-slip-row');
+                        if (row && row.dataset.atid) {{
+                          const seg = row.dataset.atid.split('||');
+                          seg[3] = ps;
+                          row.dataset.atid = seg.join('||');
+                        }}
+                        const o = document.getElementById('tp-slip-odds');
+                        if (o) o.textContent = ps;
+                      }},
+                      addExtraLeg: () => {{
+                        const extra = document.createElement('div');
+                        extra.setAttribute('data-atid', 'oppRow||999||888||1.80||7777777');
+                        extra.innerHTML = '<div>Extra - Match</div><div>Výsledok zápasu: Extra</div><div>1.80</div>';
+                        slip.insertBefore(extra, slip.querySelector('input'));
+                      }},
+                    }});
                   }});
                   return b;
                 }};
@@ -2221,6 +2586,11 @@ class _BookmakerServer:
                 eventName=cfg['stake_sponsor_slip_name'] or cfg['event_name'],
                 eventUrl=ev_url,
                 marketName=market_name,
+                extraSlipLeg=cfg['extra_slip_leg'],
+                driftPriceAfterClick=cfg['drift_price_after_click'],
+                stakeCappedRewrite=cfg['stake_capped_rewrite'],
+                stakeInputReadonly=cfg['stake_input_readonly'],
+                submitClickTrap=cfg['submit_click_trap'],
             )), {}
 
         auth_html = (
@@ -2303,7 +2673,36 @@ class _BookmakerServer:
                         '<div>' + data.marketName + '</div>' +
                         '<div data-testid="betslip-odds-payout" id="stake-slip-odds">' + shown + '</div>' +
                       '</div></div></div></div></div>' +
-                      '<input type="number" aria-label="Stake" value="10">';
+                      '<input type="number" aria-label="Stake" value="10">' +
+                      '<span data-testid="betslip-potential-payout" id="stake-slip-payout"></span>';
+                    window.__wireSlipStake({{
+                      input: slipHost.querySelector('input[aria-label="Stake"]'),
+                      payout: slipHost.querySelector('[data-testid="betslip-potential-payout"]'),
+                      odds: Number(shown),
+                      comma: false,
+                      extraSlipLeg: data.extraSlipLeg,
+                      driftPriceAfterClick: data.driftPriceAfterClick,
+                      stakeCappedRewrite: data.stakeCappedRewrite,
+                      stakeInputReadonly: data.stakeInputReadonly,
+                      submitClickTrap: data.submitClickTrap,
+                      applyOdds: p => {{
+                        const o = document.getElementById('stake-slip-odds');
+                        if (o) o.textContent = Number(p).toFixed(2);
+                      }},
+                      addExtraLeg: () => {{
+                        mobileSlip.textContent = '2';
+                        const cnt = slipHost.querySelector('[data-testid="neo-betslip-count"]');
+                        if (cnt) cnt.textContent = '2';
+                        const extra = document.createElement('div');
+                        extra.innerHTML =
+                          '<div><div><div><div>' +
+                            '<a href="https://stake.com/sports/soccer/extra">Extra - Match</a>' +
+                            '<div>Extra</div><div>1x2</div>' +
+                            '<div data-testid="betslip-odds-payout">1.90</div>' +
+                          '</div></div></div></div>';
+                        slipHost.insertBefore(extra, slipHost.querySelector('input'));
+                      }},
+                    }});
                   }});
                   return b;
                 }};
@@ -2388,6 +2787,232 @@ class _BookmakerServer:
             '<div id="stake-search-results"></div></div>' + script
         )
         return 200, 'text/html; charset=utf-8', wrap_html('Stake Home Mock', body), {}
+
+    # ---------------- MonacoBetSK (top shell: kurzy.monacobet.sk) ----------------
+    def _monacobet_host(self, path: str, qs: dict[str, list[str]], cfg: dict[str, Any]):
+        iframe_host = MONACOBET_EVIL_IFRAME_HOST if cfg['wrong_iframe_origin'] else MONACOBET_IFRAME_HOST
+        iframe_src = f'https://{iframe_host}/offer/sk'
+
+        if path == '/wrapper':
+            body = (
+                '<div id="monacobet-wrapper-shell">'
+                f'<iframe id="ds-sportsbook-frame" name="dualsoft-sportsbook" src="{_html.escape(iframe_src)}" '
+                'style="width:100%;height:700px;border:0"></iframe>'
+                '</div>'
+            )
+            return 200, 'text/html; charset=utf-8', wrap_html('MonacoBet Wrapper Mock', body, include_traps=False), {}
+
+        auth_html = (
+            '<div data-monaco-account="logged-in">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else '<div>Prihlásiť sa</div>'
+        )
+        cookie_html = (
+            '<div id="cookie-veil" class="cookie-veil"><div class="cookie-box">'
+            '<p>Súbory cookies</p>'
+            '<button type="button" class="uc-deny-button" '
+            'onclick="document.getElementById(\'cookie-veil\').remove()">Odmietnuť</button>'
+            '</div></div>'
+        ) if cfg['cookie_banner'] else ''
+
+        if cfg['missing_iframe']:
+            frames_html = '<div id="no-iframe-placeholder">Športová ponuka sa nenačítala.</div>'
+        elif cfg['duplicate_iframe']:
+            frames_html = (
+                f'<iframe id="ds-sportsbook-frame-1" src="{_html.escape(iframe_src)}" '
+                'style="width:100%;height:380px;border:1px solid #94a3b8"></iframe>'
+                f'<iframe id="ds-sportsbook-frame-2" src="{_html.escape(iframe_src)}" '
+                'style="width:100%;height:380px;border:1px solid #94a3b8"></iframe>'
+            )
+        elif cfg['nested_iframe']:
+            frames_html = (
+                '<iframe id="ds-wrapper-frame" src="https://kurzy.monacobet.sk/wrapper" '
+                'style="width:100%;height:740px;border:1px solid #94a3b8"></iframe>'
+            )
+        else:
+            frames_html = (
+                f'<iframe id="ds-sportsbook-frame" name="dualsoft-sportsbook" src="{_html.escape(iframe_src)}" '
+                'style="width:100%;height:740px;border:1px solid #94a3b8"></iframe>'
+            )
+
+        body = (
+            f'<header id="monacobet-top-header"><h1>MonacoBet Kurzy</h1>{auth_html}</header>'
+            f'<main id="monacobet-portal-main">{frames_html}</main>'
+            + cookie_html
+        )
+        return 200, 'text/html; charset=utf-8', wrap_html('MonacoBet Portal Mock', body), {}
+
+    # ---------------- MonacoBetSK (OOPIF iframe: ibet-monaco.dualsoft.bet) ----------------
+    def _monacobet_iframe(self, path: str, qs: dict[str, list[str]], cfg: dict[str, Any]):
+        if cfg['iframe_403']:
+            return 403, 'text/html; charset=utf-8', wrap_html('MonacoBet Iframe Denied', '<div>HTTP 403</div>'), {}
+
+        fid = '513778331'
+        market = cfg['market']
+        price = cfg['price']
+        status_code = 'S' if cfg['disabled'] else 'U'
+
+        if path.startswith('/restapi/offer/sk'):
+            if market == 'totals':
+                buttons = [
+                    dict(mid='610:total=3.5', sid='227', label='Over 3.5', marketName='Total',
+                         odds=3.10, status='U', marker='wrong-line'),
+                    dict(mid='610:total=2.5', sid='227', label='Over 2.5', marketName='Total',
+                         odds=price, status=status_code, marker='correct'),
+                    dict(mid='610:total=2.5', sid='228', label='Under 2.5', marketName='Total',
+                         odds=1.80, status='U', marker='other'),
+                ]
+            elif market == 'handicap':
+                buttons = [
+                    dict(mid='604:hcp=+0.5', sid='53877', label='Alpha +0.5', marketName='Handicap',
+                         odds=1.40, status='U', marker='wrong-sign'),
+                    dict(mid='604:hcp=-1.5', sid='53877', label='Alpha -1.5', marketName='Handicap',
+                         odds=3.45, status='U', marker='wrong-line'),
+                    dict(mid='604:hcp=-0.5', sid='53877', label='Alpha -0.5', marketName='Handicap',
+                         odds=price, status=status_code, marker='correct'),
+                    dict(mid='604:hcp=-0.5', sid='53878', label='Beta +0.5', marketName='Handicap',
+                         odds=1.82, status='U', marker='other'),
+                ]
+            else:
+                buttons = [
+                    dict(mid='552:NULL', sid='1', label='1', marketName='1x2',
+                         odds=price, status=status_code, marker='correct'),
+                    dict(mid='552:NULL', sid='2', label='X', marketName='1x2',
+                         odds=3.20, status='U', marker='other'),
+                    dict(mid='552:NULL', sid='3', label='2', marketName='1x2',
+                         odds=3.40, status='U', marker='other'),
+                ]
+            return 200, 'application/json', json.dumps(dict(
+                fixtureId=fid,
+                eventName=cfg['event_name'],
+                competition=cfg['competition'],
+                buttons=buttons,
+                duplicate=cfg['duplicate_row'],
+                hiddenDuplicate=cfg['hidden_duplicate'],
+                foreignSlip=cfg['foreign_slip'],
+                dropClickConfirm=cfg['drop_click_confirm'],
+                slipPriceOverride=cfg['slip_price_override'],
+                extraSlipLeg=cfg['extra_slip_leg'],
+                driftPriceAfterClick=cfg['drift_price_after_click'],
+                stakeCappedRewrite=cfg['stake_capped_rewrite'],
+                stakeInputReadonly=cfg['stake_input_readonly'],
+                submitClickTrap=cfg['submit_click_trap'],
+            )), {}
+
+        auth_html = (
+            '<div data-ds-user-balance="1">Účet · 250,00 €</div>'
+            if cfg['logged_in'] else '<div data-ds-guest="1">Prihlásiť sa</div>'
+        )
+        otb_html = '<div data-ds-otb="true">Quick Bet</div>' if cfg['otb_enabled'] else ''
+        empty_html = '' if cfg['foreign_slip'] else '<div data-ds-betslip-empty>Tiket je prázdny</div>'
+        foreign_html = (
+            '<div data-ds-betslip-item data-ds-event-id="999999999" '
+            'data-ds-market-id="552:NULL" data-ds-selection-id="3" data-ds-odds="1.85">'
+            '<div>Gamma - Delta</div><div>1x2 : 2</div><div>1.85</div></div>'
+            '<input type="text" data-ds-stake-input value="10">'
+            '<span data-ds-potential-payout>18,50 €</span>'
+        ) if cfg['foreign_slip'] else ''
+
+        script = f"""
+        <script>
+        setTimeout(() => {{
+          fetch('/restapi/offer/sk/offer').then(r => r.json()).then(data => {{
+            const host = document.getElementById('ds-offer-host');
+            const slipItemsHost = document.getElementById('ds-slip-items');
+            const emptyBanner = document.getElementById('ds-empty-banner');
+            const evBox = document.createElement('div');
+            evBox.setAttribute('data-ds-event-id', data.fixtureId);
+            evBox.setAttribute('data-ds-event-name', data.eventName);
+            evBox.setAttribute('data-ds-competition', data.competition);
+            const h2 = document.createElement('h2');
+            h2.textContent = data.eventName;
+            evBox.appendChild(h2);
+            const comp = document.createElement('div');
+            comp.textContent = data.competition;
+            evBox.appendChild(comp);
+
+            for (const btn of data.buttons) {{
+              const makeBtn = (hiddenClone) => {{
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.setAttribute('data-ds-market-id', btn.mid);
+                b.setAttribute('data-ds-selection-id', btn.sid);
+                b.setAttribute('data-ds-odds', btn.odds.toFixed(2));
+                b.setAttribute('data-ds-status', btn.status);
+                b.dataset.harnessPrice = btn.marker;
+                if (btn.status !== 'U') b.setAttribute('aria-disabled', 'true');
+                if (hiddenClone) {{ b.hidden = true; b.style.display = 'none'; }}
+                b.innerHTML =
+                  '<span class="blk">' + btn.marketName + ' · ' + btn.label + '</span>' +
+                  '<span class="blk">' + btn.odds.toFixed(2) + '</span>';
+                b.addEventListener('click', () => {{
+                  if (b.getAttribute('data-ds-status') !== 'U' || b.getAttribute('aria-disabled') === 'true') return;
+                  if (data.dropClickConfirm) return;
+                  emptyBanner.innerHTML = '';
+                  const slipOddsNum = Number(data.slipPriceOverride || btn.odds);
+                  const shown = slipOddsNum.toFixed(2);
+                  slipItemsHost.innerHTML =
+                    '<div data-ds-betslip-item id="ds-slip-item" ' +
+                      'data-ds-event-id="' + data.fixtureId + '" ' +
+                      'data-ds-market-id="' + btn.mid + '" ' +
+                      'data-ds-selection-id="' + btn.sid + '" ' +
+                      'data-ds-odds="' + shown + '">' +
+                      '<div>' + data.eventName + '</div>' +
+                      '<div>' + btn.marketName + ' : ' + btn.label + '</div>' +
+                      '<span class="ds-slip-odds ds-item-odds" data-ds-item-odds id="ds-slip-odds">' + shown + '</span>' +
+                    '</div>' +
+                    '<input type="text" data-ds-stake-input value="10">' +
+                    '<span data-ds-potential-payout id="ds-slip-payout"></span>';
+                  window.__wireSlipStake({{
+                    input: slipItemsHost.querySelector('input[data-ds-stake-input]'),
+                    payout: slipItemsHost.querySelector('[data-ds-potential-payout]'),
+                    odds: slipOddsNum,
+                    comma: true,
+                    extraSlipLeg: data.extraSlipLeg,
+                    driftPriceAfterClick: data.driftPriceAfterClick,
+                    stakeCappedRewrite: data.stakeCappedRewrite,
+                    stakeInputReadonly: data.stakeInputReadonly,
+                    submitClickTrap: data.submitClickTrap,
+                    applyOdds: p => {{
+                      const ps = Number(p).toFixed(2);
+                      const item = document.getElementById('ds-slip-item');
+                      if (item) item.setAttribute('data-ds-odds', ps);
+                      const o = document.getElementById('ds-slip-odds');
+                      if (o) o.textContent = ps;
+                    }},
+                    addExtraLeg: () => {{
+                      const extra = document.createElement('div');
+                      extra.setAttribute('data-ds-betslip-item', '');
+                      extra.setAttribute('data-ds-event-id', '888888888');
+                      extra.setAttribute('data-ds-market-id', '552:NULL');
+                      extra.setAttribute('data-ds-selection-id', '2');
+                      extra.setAttribute('data-ds-odds', '1.90');
+                      extra.innerHTML = '<div>Extra - Match</div><div>1x2 : X</div><span>1.90</span>';
+                      slipItemsHost.insertBefore(extra, slipItemsHost.querySelector('input'));
+                    }},
+                  }});
+                }});
+                return b;
+              }};
+              evBox.appendChild(makeBtn(false));
+              if (btn.marker === 'correct' && data.duplicate) evBox.appendChild(makeBtn(false));
+              if (btn.marker === 'correct' && data.hiddenDuplicate) evBox.appendChild(makeBtn(true));
+            }}
+            host.appendChild(evBox);
+          }});
+        }}, {int(cfg['hydration_delay_ms'])});
+        </script>
+        """
+        body = (
+            f'<header>{auth_html}{otb_html}</header>'
+            '<div data-ds-betslip id="ds-betslip-panel">'
+            f'<div id="ds-empty-banner">{empty_html}</div>'
+            f'<div id="ds-slip-items">{foreign_html}</div>'
+            '<button type="button" data-ds-betslip-submit data-dualsoft-role="betslip-submit" '
+            'class="betslip-submit" data-harness-trap="bookmaker-submit">Podať tiket</button>'
+            '</div>'
+            '<div id="ds-offer-host"></div>' + script
+        )
+        return 200, 'text/html; charset=utf-8', wrap_html('MonacoBet DualSoft Iframe Mock', body), {}
 
 
 class MockInspectorServer:
@@ -2477,7 +3102,7 @@ class MockInspectorServer:
 
 
 class MockBookmakerCluster:
-    """Owns 6 independent local 127.0.0.1:0 bookmaker HTTP servers + Fortuna API probe server."""
+    """Owns 7 independent local 127.0.0.1:0 bookmaker HTTP servers + Fortuna API + MonacoBet OOPIF servers."""
 
     def __init__(self):
         self.servers: dict[str, _BookmakerServer] = {
@@ -2485,23 +3110,47 @@ class MockBookmakerCluster:
             for book, host in BOOKMAKER_HOSTS.items()
         }
         self._fortuna_api = _BookmakerServer('FortunaAPI', 'api.ifortuna.sk')
+        self._monacobet_iframe = _BookmakerServer(
+            'MonacoBetIframe',
+            MONACOBET_IFRAME_HOST,
+            cfg_source=self.servers['MonacoBetSK'],
+        )
+        self._monacobet_evil_iframe = _BookmakerServer(
+            'MonacoBetEvilIframe',
+            MONACOBET_EVIL_IFRAME_HOST,
+            cfg_source=self.servers['MonacoBetSK'],
+        )
         self.host_ports: dict[str, int] = {
             host: self.servers[book].port for book, host in BOOKMAKER_HOSTS.items()
         }
         self.host_ports['api.ifortuna.sk'] = self._fortuna_api.port
+        self.host_ports[MONACOBET_IFRAME_HOST] = self._monacobet_iframe.port
+        self.host_ports[MONACOBET_EVIL_IFRAME_HOST] = self._monacobet_evil_iframe.port
 
     def server(self, book: str) -> _BookmakerServer:
         return self.servers[book]
+
+    @property
+    def monacobet_iframe_server(self) -> _BookmakerServer:
+        return self._monacobet_iframe
+
+    @property
+    def monacobet_evil_iframe_server(self) -> _BookmakerServer:
+        return self._monacobet_evil_iframe
 
     def reset_all(self):
         for srv in self.servers.values():
             srv.reset()
         self._fortuna_api.reset()
+        self._monacobet_iframe.reset()
+        self._monacobet_evil_iframe.reset()
 
     def close(self):
         for srv in self.servers.values():
             srv.close()
         self._fortuna_api.close()
+        self._monacobet_iframe.close()
+        self._monacobet_evil_iframe.close()
 
 
 class OfflineRouteBridge:
@@ -2660,6 +3309,7 @@ class ClosedShadowHudInspector:
           }
           const recordBtn = body ? [...body.querySelectorAll('button')].find(b => b.textContent.includes('BetTrackeri')) : null;
           const noticeEl = body ? body.querySelector('[data-hud-notice="profile-click"]') : null;
+          const stakeNoticeEl = body ? body.querySelector('[data-hud-notice="stake-prefill"]') : null;
           return {
             mounted: true,
             title,
@@ -2672,6 +3322,12 @@ class ClosedShadowHudInspector:
             noticeText: noticeEl ? noticeEl.textContent : '',
             noticeAttr: noticeEl ? (noticeEl.getAttribute('data-hud-notice') || '') : '',
             noticeRole: noticeEl ? (noticeEl.getAttribute('role') || '') : '',
+            stakeNoticeText: stakeNoticeEl ? stakeNoticeEl.textContent : '',
+            stakeNoticeAttr: stakeNoticeEl ? (stakeNoticeEl.getAttribute('data-hud-notice') || '') : '',
+            stakeNoticeRole: stakeNoticeEl ? (stakeNoticeEl.getAttribute('role') || '') : '',
+            stakeNoticeBg: stakeNoticeEl ? (stakeNoticeEl.style.background || '') : '',
+            stakeNoticeColor: stakeNoticeEl ? (stakeNoticeEl.style.color || '') : '',
+            stakeNoticeStatus: stakeNoticeEl ? (stakeNoticeEl.dataset?.stakeStatus || stakeNoticeEl.getAttribute('data-stake-status') || '') : '',
             stornoLines,
             hasRecordBtn: Boolean(recordBtn),
             fullText: this.textContent,
@@ -2794,6 +3450,7 @@ def make_offline_private_page(cluster: MockBookmakerCluster, exe: str, *, use_te
                     args=args,
                 )
                 try:
+                    ctx.add_init_script(HARNESS_INIT_SCRIPT)
                     bridge = OfflineRouteBridge(cluster)
                     bridge.attach(ctx)
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -2810,10 +3467,10 @@ def make_offline_private_page(cluster: MockBookmakerCluster, exe: str, *, use_te
         )
         try:
             ctx = browser.new_context(viewport={'width': 1280, 'height': 900})
+            ctx.add_init_script(HARNESS_INIT_SCRIPT)
             bridge = OfflineRouteBridge(cluster)
             bridge.attach(ctx)
             page = ctx.new_page()
-            page.add_init_script(HARNESS_INIT_SCRIPT)
             yield page
         finally:
             browser.close()

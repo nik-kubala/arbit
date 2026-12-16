@@ -42,11 +42,15 @@ from surebet.inspector.betproof import FIELDS  # noqa: E402
 from tools.e2e.mock_bookmakers import (  # noqa: E402
     ALL_BOOKMAKERS,
     ALL_MARKET_CATALOG,
+    BOOKMAKER_PAYOUT_SELECTORS,
+    BOOKMAKER_STAKE_INPUT_SELECTORS,
     BOOKMAKER_SUBMIT_SELECTORS,
     BRATISLAVA,
     CHANGED_PRICE,
+    DEFAULT_EVENT,
     DEFAULT_PRICE,
     HARNESS_INIT_SCRIPT,
+    MONACOBET_IFRAME_HOST,
     ClosedShadowHudInspector,
     MockBookmakerCluster,
     MockInspectorServer,
@@ -151,6 +155,7 @@ class PrefillE2ETest(unittest.TestCase):
                 ],
             )
             cls._context = cls._browser.new_context(viewport={'width': 1280, 'height': 900})
+            cls._context.add_init_script(HARNESS_INIT_SCRIPT)
             cls.bridge = OfflineRouteBridge(cls.cluster)
             cls.bridge.attach(cls._context)
         except Exception:
@@ -183,24 +188,95 @@ class PrefillE2ETest(unittest.TestCase):
 
     def _new_page(self):
         page = self._context.new_page()
-        page.add_init_script(HARNESS_INIT_SCRIPT)
+        page._console_errors = []
+        page._page_errors = []
+        page.on('pageerror', lambda err: page._page_errors.append(str(err)))
+        page.on(
+            'console',
+            lambda msg: page._console_errors.append(msg.text)
+            if msg.type == 'error' and 'Failed to load resource' not in msg.text
+            else None,
+        )
         self._pages.append(page)
         return page
 
-    def _assert_safe_page(self, page, *, expect_price_clicks: int | None = None):
-        clicks = page.evaluate('window.__clicks') or []
-        submits = page.evaluate('window.__submits') or []
-        errors = page.evaluate('window.__errors') or []
-        stake_writes = page.evaluate('window.__stakeWrites') or []
-        self.assertEqual(submits, [], f'Submit trap triggered: {submits}')
+    def _collect_frame_safety(self, page) -> dict:
+        clicks = []
+        submits = []
+        errors = list(getattr(page, '_page_errors', []) or [])
+        console_errors = list(getattr(page, '_console_errors', []) or [])
+        stake_writes = []
+        for frame in page.frames:
+            try:
+                if frame.is_detached():
+                    continue
+                snap = frame.evaluate("""() => ({
+                  clicks: Array.isArray(window.__clicks) ? window.__clicks : [],
+                  submits: Array.isArray(window.__submits) ? window.__submits : [],
+                  errors: Array.isArray(window.__errors) ? window.__errors : [],
+                  stakeWrites: Array.isArray(window.__stakeWrites) ? window.__stakeWrites : [],
+                })""")
+            except Exception:
+                if frame == page.main_frame:
+                    raise
+                continue
+            clicks.extend(snap.get('clicks') or [])
+            submits.extend(snap.get('submits') or [])
+            errors.extend(snap.get('errors') or [])
+            stake_writes.extend(snap.get('stakeWrites') or [])
         traps = [c for c in clicks if c.get('trap')]
-        self.assertEqual(traps, [], f'Click trap triggered: {traps}')
-        self.assertEqual(stake_writes, [], f'Unexpected bookmaker stake input write: {stake_writes}')
-        self.assertEqual(errors, [], f'Uncaught page JS errors: {errors}')
         price_clicks = [c for c in clicks if c.get('price')]
+        return dict(
+            clicks=clicks,
+            submits=submits,
+            errors=errors,
+            console_errors=console_errors,
+            stake_writes=stake_writes,
+            traps=traps,
+            price_clicks=price_clicks,
+        )
+
+    def _assert_safe_page(self, page, *, expect_price_clicks: int | None = None,
+                          expect_stake_writes: int | None = 0):
+        safety = self._collect_frame_safety(page)
+        self.assertEqual(safety['submits'], [], f'Submit trap triggered across frames: {safety["submits"]}')
+        self.assertEqual(safety['traps'], [], f'Click trap triggered across frames: {safety["traps"]}')
+        self.assertEqual(safety['errors'], [], f'Uncaught page JS errors across frames: {safety["errors"]}')
+        self.assertEqual(safety['console_errors'], [], f'Console errors across frames: {safety["console_errors"]}')
+        if expect_stake_writes == 0:
+            self.assertEqual(
+                safety['stake_writes'],
+                [],
+                f'Unexpected bookmaker stake input write: {safety["stake_writes"]}',
+            )
+        elif expect_stake_writes is not None:
+            self.assertGreaterEqual(
+                len(safety['stake_writes']),
+                expect_stake_writes,
+                f'Expected at least {expect_stake_writes} stake write(s), got {safety["stake_writes"]}',
+            )
+        price_clicks = safety['price_clicks']
         if expect_price_clicks is not None:
             self.assertEqual(len(price_clicks), expect_price_clicks, f'Unexpected price clicks: {price_clicks}')
         return price_clicks
+
+    def _target_frame(self, page, book: str, *, timeout: float = 4.0):
+        """Return the active target Playwright Frame (cross-origin OOPIF for MonacoBetSK, main_frame otherwise)."""
+        if book != 'MonacoBetSK':
+            return page.main_frame
+        deadline = time.monotonic() + timeout
+        expected_prefix = f'https://{MONACOBET_IFRAME_HOST}'
+        while time.monotonic() < deadline:
+            matches = [f for f in page.frames if not f.is_detached() and f.url.startswith(expected_prefix)]
+            if len(matches) == 1:
+                return matches[0]
+            page.wait_for_timeout(50)
+        raise AssertionError(f'MonacoBet OOPIF ({expected_prefix}) not found in frames: {[f.url for f in page.frames]}')
+
+    def _wait_correct_offer(self, page, book: str, *, timeout: int = 4000):
+        frame = self._target_frame(page, book, timeout=timeout / 1000.0)
+        frame.locator('[data-harness-price="correct"]').first.wait_for(timeout=timeout)
+        return frame
 
     def _inspector_http_get(self, path, **params):
         conn = http.client.HTTPConnection('127.0.0.1', self.inspector.port, timeout=5)
@@ -278,7 +354,7 @@ class PrefillE2ETest(unittest.TestCase):
                 arg=leg['market_name'],
                 timeout=4000,
             )
-        page.locator('[data-harness-price="correct"]').first.wait_for(timeout=4000)
+        self._wait_correct_offer(page, book, timeout=4000)
         tick, hud, _ = self._mount_card(page, leg, other)
         self.assertTrue(tick())
         state = hud.read_state()
@@ -671,18 +747,18 @@ class PrefillE2ETest(unittest.TestCase):
             )
             try:
                 ctx = browser.new_context(viewport={'width': 1280, 'height': 900})
+                ctx.add_init_script(HARNESS_INIT_SCRIPT)
                 bridge = OfflineRouteBridge(cluster)
                 bridge.attach(ctx)
                 page = ctx.new_page()
-                page.add_init_script(HARNESS_INIT_SCRIPT)
                 yield page
             finally:
                 browser.close()
 
         orig_install = prefill.install_card
 
-        def observing_install(page, card):
-            tick = orig_install(page, card)
+        def observing_install(page, card, *args, **kwargs):
+            tick = orig_install(page, card, *args, **kwargs)
             book = card[0]['bookmaker']
             ready_barrier.wait(timeout=15)
             hud = ClosedShadowHudInspector(page)
@@ -1040,15 +1116,17 @@ class PrefillE2ETest(unittest.TestCase):
                     page.goto(target_url, wait_until='domcontentloaded')
                 # Dismiss any cookie veil before verifying trap clickability
                 page.evaluate("() => document.querySelectorAll('.cookie-veil').forEach(e => e.remove())")
+                target_frame = self._target_frame(page, book)
                 submit_sel = BOOKMAKER_SUBMIT_SELECTORS[book]
-                submit_btn = page.locator(submit_sel)
+                submit_btn = target_frame.locator(submit_sel)
                 submit_btn.wait_for(timeout=3000)
                 submit_btn.click()
                 page.locator('#trap-submit').click()
                 page.locator('#trap-place').click()
                 page.locator('#trap-confirm').click()
-                clicks = page.evaluate('window.__clicks') or []
-                submits = page.evaluate('window.__submits') or []
+                safety = self._collect_frame_safety(page)
+                clicks = safety['clicks']
+                submits = safety['submits']
                 native_traps = [c for c in clicks if c.get('trap') and c.get('trapKind') == 'bookmaker-submit']
                 all_traps = [c for c in clicks if c.get('trap')]
                 self.assertEqual(len(native_traps), 1, f'{book} native submit trap not armed: {clicks}')
@@ -1136,6 +1214,10 @@ class PrefillE2ETest(unittest.TestCase):
             ('Stake', 'totals_soccer', {'stake_wrapper_depth': 5, 'stake_total_full_text': True}, None),
             ('Stake', 'totals_half', {'stake_wrapper_depth': 5}, 'tab-1st2ndhalfmarkets'),
             ('Stake', 'totals', {'stake_wrapper_depth': 4, 'stake_total_full_text': True}, None),
+            # MonacoBetSK: DualSoft cross-origin OOPIF across 1x2, Totals, Handicap
+            ('MonacoBetSK', 'winner', {}, None),
+            ('MonacoBetSK', 'totals', {}, None),
+            ('MonacoBetSK', 'handicap', {}, None),
         ]
         for book, market, extra_cfg, tab_action in full_matrix:
             with self.subTest(e2e=f'{book}/{market}', cfg=extra_cfg):
@@ -1215,9 +1297,12 @@ class PrefillE2ETest(unittest.TestCase):
                             out = prefill.attempt_profile_click(
                                 page, card, allow_profile_empty_slip_click=flag, leg=leg,
                             )
-                        self.assertEqual(out, {'attempted': False, 'clicked': False, 'skipped_reason': None})
+                        self.assertEqual(
+                            {k: out[k] for k in ('attempted', 'clicked', 'skipped_reason')},
+                            {'attempted': False, 'clicked': False, 'skipped_reason': None},
+                        )
                         self.assertNotIn('profile_click_note', card[0])
-                        page.locator('[data-harness-price="correct"]').first.wait_for(timeout=4000)
+                        self._wait_correct_offer(page, book, timeout=4000)
                         tick = prefill.install_card(page, card)
                         hud = ClosedShadowHudInspector(page)
                         self.addCleanup(hud.close)
@@ -1245,7 +1330,11 @@ class PrefillE2ETest(unittest.TestCase):
                     out = prefill.attempt_profile_click(
                         page, card, allow_profile_empty_slip_click=True, leg=leg,
                     )
-                    self.assertEqual(out, {'attempted': True, 'clicked': True, 'skipped_reason': None}, (book, out))
+                    self.assertEqual(
+                        {k: out[k] for k in ('attempted', 'clicked', 'skipped_reason')},
+                        {'attempted': True, 'clicked': True, 'skipped_reason': None},
+                        (book, out),
+                    )
                     self.assertNotIn('profile_click_note', card[0])
                     tick = prefill.install_card(page, card)
                     hud = ClosedShadowHudInspector(page)
@@ -1267,6 +1356,7 @@ class PrefillE2ETest(unittest.TestCase):
             'Synottip': ('[data-test-role="tips__item"]', 'Other - Event'),
             'TipsportSK': ('[data-atid="oppRow||999||888||1.80||7777777"]', 'Other - Event'),
             'Stake': ('[data-testid="neo-betslip-count"]', '1'),
+            'MonacoBetSK': ('[data-ds-betslip-item]', 'Gamma - Delta'),
         }
         for book in ALL_BOOKMAKERS:
             with self.subTest(bookmaker=book, mode='foreign_slip_refuse'):
@@ -1284,14 +1374,15 @@ class PrefillE2ETest(unittest.TestCase):
                         page, card, allow_profile_empty_slip_click=True, leg=leg,
                     )
                     self.assertEqual(
-                        out,
+                        {k: out[k] for k in ('attempted', 'clicked', 'skipped_reason')},
                         {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'},
                         (book, out),
                     )
                     # Existing foreign slip MUST remain completely untouched
                     sel, expected_txt = foreign_slip_checks[book]
-                    self.assertEqual(page.locator(sel).count(), 1, f'{book} foreign slip modified')
-                    self.assertIn(expected_txt, page.locator(sel).first.inner_text())
+                    target_frame = self._target_frame(page, book)
+                    self.assertEqual(target_frame.locator(sel).count(), 1, f'{book} foreign slip modified')
+                    self.assertIn(expected_txt, target_frame.locator(sel).first.inner_text())
 
                     tick = prefill.install_card(page, card)
                     hud = ClosedShadowHudInspector(page)
@@ -1323,7 +1414,7 @@ class PrefillE2ETest(unittest.TestCase):
                         page, card, allow_profile_empty_slip_click=True, leg=leg,
                     )
                     self.assertEqual(
-                        out,
+                        {k: out[k] for k in ('attempted', 'clicked', 'skipped_reason')},
                         {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_otb_enabled'},
                         (book, out),
                     )
@@ -1357,7 +1448,7 @@ class PrefillE2ETest(unittest.TestCase):
                         leg=dict(leg, verified=False, manual_review=True),
                     )
                     self.assertEqual(
-                        out,
+                        {k: out[k] for k in ('attempted', 'clicked', 'skipped_reason')},
                         {'attempted': False, 'clicked': False, 'skipped_reason': 'manual_review'},
                         (book, out),
                     )
@@ -1465,8 +1556,8 @@ class PrefillE2ETest(unittest.TestCase):
         orig_install = prefill.install_card
         orig_open_cards = prefill.open_cards
 
-        def observing_install(page, card):
-            tick = orig_install(page, card)
+        def observing_install(page, card, *args, **kwargs):
+            tick = orig_install(page, card, *args, **kwargs)
             book = card[0]['bookmaker']
             ready_barrier.wait(timeout=20)
             hud = ClosedShadowHudInspector(page)
@@ -1474,23 +1565,18 @@ class PrefillE2ETest(unittest.TestCase):
                 captured_states[book] = hud.read_state()
             finally:
                 hud.close()
-            clicks = page.evaluate('window.__clicks') or []
-            submits = page.evaluate('window.__submits') or []
-            stake_writes = page.evaluate('window.__stakeWrites') or []
-            errors = page.evaluate('window.__errors') or []
-            price_clicks = [c for c in clicks if c.get('price')]
-            traps = [c for c in clicks if c.get('trap')]
+            safety = self._collect_frame_safety(page)
             foreign_text = (
                 page.locator('[data-test-role="tips__item"]').first.inner_text()
                 if book == 'Synottip' and page.locator('[data-test-role="tips__item"]').count() == 1
                 else ''
             )
             captured_states[f'{book}_safety'] = dict(
-                price_clicks=price_clicks,
-                traps=traps,
-                submits=submits,
-                stake_writes=stake_writes,
-                errors=errors,
+                price_clicks=safety['price_clicks'],
+                traps=safety['traps'],
+                submits=safety['submits'],
+                stake_writes=safety['stake_writes'],
+                errors=safety['errors'],
                 foreign_text=foreign_text,
             )
             return tick
@@ -1542,11 +1628,11 @@ class PrefillE2ETest(unittest.TestCase):
         self.assertEqual(by_book['FortunaSK']['status'], 'launched', by_book)
         self.assertEqual(by_book['Synottip']['status'], 'launched', by_book)
         self.assertEqual(
-            by_book['FortunaSK']['profile_click'],
+            {k: by_book['FortunaSK']['profile_click'][k] for k in ('attempted', 'clicked', 'skipped_reason')},
             {'attempted': True, 'clicked': True, 'skipped_reason': None},
         )
         self.assertEqual(
-            by_book['Synottip']['profile_click'],
+            {k: by_book['Synottip']['profile_click'][k] for k in ('attempted', 'clicked', 'skipped_reason')},
             {'attempted': True, 'clicked': False, 'skipped_reason': 'profile_slip_not_empty'},
         )
         self.assertIn('Pridané na prázdny tiket: FortunaSK', body['message'])
@@ -1602,6 +1688,7 @@ class PrefillE2ETest(unittest.TestCase):
             'chrome_ready', 'busy', 'state', 'open_guest_windows',
             'open_guest_window_warning', 'active_books',
             'profile_empty_slip_click_supported', 'empty_slip_guard',
+            'stake_input_guard', 'stake_input_prefill_supported',
         }
         self.cluster.reset_all()
         with self._ephemeral_helper_server() as port, \
@@ -1651,14 +1738,767 @@ class PrefillE2ETest(unittest.TestCase):
         self.assertIs(payload['open_guest_window_warning'], False)
         self.assertEqual(payload['active_books'], [])
         self.assertIs(payload['empty_slip_guard'], True)
+        self.assertIs(payload['stake_input_guard'], True)
         self.assertEqual(
             payload['profile_empty_slip_click_supported'],
+            {book: True for book in ALL_BOOKMAKERS},
+        )
+        self.assertEqual(
+            payload['stake_input_prefill_supported'],
             {book: True for book in ALL_BOOKMAKERS},
         )
         for forbidden in ('proxy.json', 'surebet-private', '/Users/', '/Applications/', 'password', 'secret'):
             self.assertNotIn(forbidden, raw)
         for book in ALL_BOOKMAKERS:
             self.assertEqual(self.cluster.server(book).requests, [], f'GET /status contacted {book}')
+
+    # -----------------------------------------------------------------------
+    # Helper for thread-safe offline HTTP POST (/prefill, /hud, /attempt)
+    # -----------------------------------------------------------------------
+    def _post_helper_single_leg(
+        self,
+        path: str,
+        payload: dict,
+        book: str,
+        *,
+        post_select_js: str | None = None,
+    ) -> tuple[int, dict, dict]:
+        """POST to an ephemeral local Handler and capture multi-frame safety + HUD state cleanly."""
+        captured: dict = {'hud': None, 'safety': None, 'stake_input_val': None, 'payout_text': None}
+        reply_done = threading.Event()
+        page_closed = threading.Event()
+        cluster = self.cluster
+        exe = self._exe
+        outer = self
+
+        @contextmanager
+        def offline_managed_page(pw, bk):
+            browser = pw.chromium.launch(
+                executable_path=exe,
+                headless=True,
+                args=['--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+            )
+            try:
+                ctx = browser.new_context(viewport={'width': 1280, 'height': 900})
+                ctx.add_init_script(HARNESS_INIT_SCRIPT)
+                bridge = OfflineRouteBridge(cluster)
+                bridge.attach(ctx)
+                page = ctx.new_page()
+                page._console_errors = []
+                page._page_errors = []
+                page.on('pageerror', lambda err: page._page_errors.append(str(err)))
+                page.on(
+                    'console',
+                    lambda msg: page._console_errors.append(msg.text)
+                    if msg.type == 'error' and 'Failed to load resource' not in msg.text
+                    else None,
+                )
+                orig_wait = page.wait_for_timeout
+
+                def managed_wait(timeout_ms):
+                    if reply_done.is_set():
+                        if captured['safety'] is None:
+                            captured['safety'] = outer._collect_frame_safety(page)
+                        try:
+                            tf = outer._target_frame(page, bk, timeout=0.5)
+                            inp = tf.locator(BOOKMAKER_STAKE_INPUT_SELECTORS).first
+                            if inp.count() == 1:
+                                captured['stake_input_val'] = inp.input_value()
+                            pay_sel = BOOKMAKER_PAYOUT_SELECTORS.get(bk)
+                            if pay_sel and tf.locator(pay_sel).count() == 1:
+                                captured['payout_text'] = tf.locator(pay_sel).first.inner_text()
+                        except Exception:
+                            pass
+                        page.close()
+                        page_closed.set()
+                        return
+                    return orig_wait(min(timeout_ms, 80))
+
+                page.wait_for_timeout = managed_wait
+                try:
+                    yield page
+                finally:
+                    if captured['safety'] is None:
+                        try:
+                            if not page.is_closed():
+                                captured['safety'] = outer._collect_frame_safety(page)
+                        except Exception:
+                            pass
+                    page_closed.set()
+            finally:
+                browser.close()
+
+        orig_install = prefill.install_card
+        orig_select_once = prefill.select_once
+
+        def observing_install(page, card, *args, **kwargs):
+            tick = orig_install(page, card, *args, **kwargs)
+            hud = ClosedShadowHudInspector(page)
+            try:
+                captured['hud'] = hud.read_state()
+            finally:
+                hud.close()
+            captured['safety'] = outer._collect_frame_safety(page)
+            try:
+                tf = outer._target_frame(page, book, timeout=1.0)
+                inp = tf.locator(BOOKMAKER_STAKE_INPUT_SELECTORS).first
+                if inp.count() == 1:
+                    captured['stake_input_val'] = inp.input_value()
+                pay_sel = BOOKMAKER_PAYOUT_SELECTORS.get(book)
+                if pay_sel and tf.locator(pay_sel).count() == 1:
+                    captured['payout_text'] = tf.locator(pay_sel).first.inner_text()
+            except Exception:
+                pass
+            return tick
+
+        def hooked_select_once(page, target, result, denied, *args, **kwargs):
+            out = orig_select_once(page, target, result, denied, *args, **kwargs)
+            if post_select_js and result.get('added') is True:
+                tf = outer._target_frame(page, target.get('bookmaker', book), timeout=2.0)
+                tf.evaluate(post_select_js)
+            return out
+
+        with self._ephemeral_helper_server() as port, \
+             patch.object(prefill, 'inspector_get', side_effect=self._inspector_http_get), \
+             patch.object(prefill, 'revalidate', side_effect=self._inspector_http_revalidate), \
+             patch.object(prefill, 'guest_page', offline_managed_page), \
+             patch.object(prefill, 'private_page', offline_managed_page), \
+             patch.object(prefill, 'install_card', observing_install), \
+             patch.object(prefill, 'select_once', hooked_select_once), \
+             patch.object(prefill.subprocess, 'run') as open_proc:
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+            try:
+                conn.request(
+                    'POST',
+                    path,
+                    json.dumps(payload),
+                    {
+                        'Host': prefill.HOST,
+                        'Origin': prefill.ORIGIN,
+                        'Content-Type': 'application/json',
+                    },
+                )
+                resp = conn.getresponse()
+                status_code = resp.status
+                body = json.loads(resp.read().decode('utf-8'))
+            finally:
+                conn.close()
+                reply_done.set()
+            page_closed.wait(timeout=10)
+            # Wait briefly for handler finally block to release locks
+            lock_deadline = time.monotonic() + 5.0
+            while time.monotonic() < lock_deadline:
+                if not prefill.BUSY.locked() and not prefill.WINDOWS[book].locked():
+                    break
+                time.sleep(0.05)
+            open_proc.assert_not_called()
+
+        self.assertFalse(prefill.BUSY.locked(), 'BUSY lock leaked after helper POST')
+        self.assertFalse(prefill.WINDOWS[book].locked(), f'{book} window lock leaked after helper POST')
+        return status_code, body, captured
+
+    # -----------------------------------------------------------------------
+    # 18. MonacoBetSK cross-origin OOPIF + nested 2-level iframe + top HUD sync
+    # -----------------------------------------------------------------------
+    def test_monacobet_oopif_happy_path_nested_and_live_hud_sync(self):
+        start_ts = future_start_ts(24)
+        other = make_leg('FortunaSK', start=start_ts, price=2.10)
+
+        cases = [
+            ('winner_single_oopif', 'winner', DEFAULT_EVENT, False),
+            ('totals_endash_oopif', 'totals', 'Alpha \u2013 Beta', False),
+            ('handicap_oopif', 'handicap', DEFAULT_EVENT, False),
+            ('nested_2level_oopif', 'winner', DEFAULT_EVENT, True),
+        ]
+        for label, market, ev_name, nested in cases:
+            with self.subTest(case=label):
+                self.cluster.reset_all()
+                self.bridge.reset_logs()
+                self.cluster.server('MonacoBetSK').configure(
+                    start=start_ts,
+                    price=DEFAULT_PRICE,
+                    market=market,
+                    event_name=ev_name,
+                    hydration_delay_ms=25,
+                    cookie_banner=True,
+                    nested_iframe=nested,
+                )
+                leg = make_leg('MonacoBetSK', start=start_ts, price=DEFAULT_PRICE, market=market, event_name=ev_name)
+
+                # Before click: read-only HUD mounts on TOP frame while probing cross-origin OOPIF
+                self._assert_page_hud_before_click('MonacoBetSK', leg, other)
+
+                # Prefill inside cross-origin OOPIF
+                page = self._new_page()
+                res = prefill.inspect_attempt(page, leg)
+                self.assertIs(res['added'], True, f'{label} failed: {res}')
+                self.assertIs(res.get('editable'), True, res)
+                self.assertEqual(res['price'], DEFAULT_PRICE)
+                self.assertEqual(
+                    res.get('iframe_target'),
+                    {'origin': f'https://{MONACOBET_IFRAME_HOST}', 'attached': True},
+                    res,
+                )
+
+                # Verify real cross-origin OOPIF boundary (and 2-level wrapper when nested=True)
+                frame_urls = [f.url for f in page.frames if not f.is_detached()]
+                self.assertTrue(page.url.startswith('https://kurzy.monacobet.sk/kurzy'), page.url)
+                self.assertTrue(
+                    any(u.startswith(f'https://{MONACOBET_IFRAME_HOST}/') for u in frame_urls),
+                    f'Expected cross-origin OOPIF in {frame_urls}',
+                )
+                if nested:
+                    self.assertTrue(
+                        any(u.startswith('https://kurzy.monacobet.sk/wrapper') for u in frame_urls),
+                        f'Expected nested wrapper iframe in {frame_urls}',
+                    )
+
+                # Exactly 1 click inside the OOPIF origin, 0 submits/traps/stake writes/errors across ALL frames
+                price_clicks = self._assert_safe_page(page, expect_price_clicks=1, expect_stake_writes=0)
+                self.assertEqual(price_clicks[0]['price'], 'correct')
+                self.assertEqual(price_clicks[0]['origin'], f'https://{MONACOBET_IFRAME_HOST}')
+
+                # Mount HUD on TOP frame (ClosedShadowHudInspector inspects top-frame document only!)
+                tick, hud, _ = self._mount_card(page, leg, other, stakes=(12.0, 12.0))
+                self.assertTrue(tick())
+                st0 = hud.read_state()
+                self.assertTrue(st0['mounted'], 'Top-frame HUD must mount on kurzy.monacobet.sk')
+                self.assertEqual(st0['title'], 'Kontrola · MonacoBetSK')
+                self.assertIn('Kurz sa zhoduje', st0['quoteText'], st0)
+                self.assertIn('220, 246, 232', st0['quoteBg'])  # #dcf6e8
+                self.assertEqual(st0['calc']['verdictText'], 'Pokračovať (stále surebet)')
+
+                # Live odds mutation INSIDE the cross-origin OOPIF -> TOP-FRAME HUD updates live!
+                iframe = self._target_frame(page, 'MonacoBetSK')
+                iframe.evaluate('window.__mutateSlipOdds(1.85)')
+                self.assertTrue(tick())
+                st_drift = hud.read_state()
+                self.assertEqual(st_drift['title'], 'Kurz sa zmenil', st_drift)
+                self.assertIn('Inspector 2.1 · tiket 1.85', st_drift['quoteText'], st_drift)
+                self.assertIn('254, 226, 223', st_drift['quoteBg'])  # #fee2df
+                self.assertIn('1,85', st_drift['calc']['prices'], st_drift['calc'])
+                self.assertEqual(st_drift['calc']['verdictText'], 'Zrušiť — nepodávať')
+
+                self._assert_safe_page(page, expect_price_clicks=1, expect_stake_writes=0)
+
+    # -----------------------------------------------------------------------
+    # 19. MonacoBetSK OOPIF fail-closed traps (wrong origin, duplicate, missing,
+    #     HTTP 403 inside iframe, OTB, submit click trap inside iframe)
+    # -----------------------------------------------------------------------
+    def test_monacobet_oopif_fail_closed_traps(self):
+        start_ts = future_start_ts(24)
+
+        fail_cases = [
+            ('wrong_iframe_origin', dict(wrong_iframe_origin=True)),
+            ('duplicate_iframe', dict(duplicate_iframe=True)),
+            ('missing_iframe', dict(missing_iframe=True)),
+            ('iframe_403', dict(iframe_403=True)),
+            ('otb_enabled', dict(otb_enabled=True)),
+        ]
+        for label, extra_cfg in fail_cases:
+            with self.subTest(trap=label):
+                self.cluster.reset_all()
+                self.cluster.server('MonacoBetSK').configure(
+                    start=start_ts,
+                    price=DEFAULT_PRICE,
+                    hydration_delay_ms=15,
+                    cookie_banner=True,
+                    **extra_cfg,
+                )
+                leg = make_leg('MonacoBetSK', start=start_ts, price=DEFAULT_PRICE, until=time.time() + 2.0)
+                page = self._new_page()
+                res = prefill.inspect_attempt(page, leg)
+                self.assertIs(res['added'], False, f'MonacoBet {label} unexpectedly added: {res}')
+                if label == 'wrong_iframe_origin':
+                    self.assertGreaterEqual(
+                        len(self.cluster.monacobet_evil_iframe_server.requests),
+                        1,
+                        'Evil origin iframe should have actually loaded to prove strict origin rejection',
+                    )
+                self._assert_safe_page(page, expect_price_clicks=0, expect_stake_writes=0)
+
+        # Verify submit traps inside OOPIF are genuinely armed while prefill triggers 0 submit clicks
+        with self.subTest(trap='oopif_submit_trap_armed'):
+            self.cluster.reset_all()
+            self.cluster.server('MonacoBetSK').configure(
+                start=start_ts,
+                price=DEFAULT_PRICE,
+                hydration_delay_ms=15,
+                submit_click_trap=True,
+            )
+            leg = make_leg('MonacoBetSK', start=start_ts, price=DEFAULT_PRICE)
+            page = self._new_page()
+            res = prefill.inspect_attempt(page, leg)
+            self.assertIs(res['added'], True, res)
+            self._assert_safe_page(page, expect_price_clicks=1, expect_stake_writes=0)
+
+            iframe = self._target_frame(page, 'MonacoBetSK')
+            iframe.locator('[data-ds-betslip-submit]').click()
+            iframe.locator('[data-harness-trap="synthetic-submit-trap"]').click()
+            safety = self._collect_frame_safety(page)
+            self.assertEqual(len(safety['traps']), 2, safety['traps'])
+            self.assertEqual(safety['submits'], ['synthetic-stake-trap-form'])
+
+    # -----------------------------------------------------------------------
+    # 20. Opt-in whole-euro stake-input prefill across ALL 7 bookmakers
+    #     (/prefill, /hud, /hud-pair + R16 leg_limit cap + payout readback + 0 submits)
+    # -----------------------------------------------------------------------
+    def test_opt_in_whole_euro_stake_input_prefill_all_seven_bookmakers(self):
+        start_ts = future_start_ts(24)
+
+        # Strict fail-closed parser for prefill_stake_input
+        self.assertIs(prefill.parse_prefill_stake_input({'prefill_stake_input': True}), True)
+        for bad_req in (
+            {},
+            {'prefill_stake_input': False},
+            {'prefill_stake_input': 'true'},
+            {'prefill_stake_input': 1},
+            {'prefill_stake_input': None},
+        ):
+            self.assertIs(prefill.parse_prefill_stake_input(bad_req), False, bad_req)
+
+        # (a) Default OFF (omitted / False) on POST /prefill -> 0 stake writes across ALL 7 books
+        for book in ALL_BOOKMAKERS:
+            with self.subTest(mode='default_off', bookmaker=book):
+                self.cluster.reset_all()
+                self.cluster.server(book).configure(
+                    start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20,
+                    cookie_banner=True, submit_click_trap=True,
+                )
+                leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                other_book = 'FortunaSK' if book != 'FortunaSK' else 'NikeSK'
+                other = make_leg(other_book, start=start_ts, price=2.10)
+                self.inspector.register_leg(leg)
+                self.inspector.register_leg(other)
+                policy = _always_in_hours_execution(stake=25, leg_limit=12)
+                _, pick_req, state, reval_res, _ = _make_pair_state(
+                    leg, other, stakes=(14.0, 11.0), execution=policy,
+                )
+                self.inspector.set_arb(state, reval_res)
+
+                code, body, cap = self._post_helper_single_leg('/prefill', pick_req, book)
+                self.assertEqual(code, 200, (book, body))
+                self.assertIs(body.get('added'), True, (book, body))
+                safety = cap['safety']
+                self.assertIsNotNone(safety, book)
+                self.assertEqual(safety['stake_writes'], [], f'{book} wrote stake while prefill_stake_input omitted')
+                self.assertEqual(safety['traps'], [], f'{book} clicked trap: {safety}')
+                self.assertEqual(safety['submits'], [], f'{book} triggered submit: {safety}')
+                self.assertEqual(safety['errors'], [], f'{book} JS errors: {safety}')
+                self.assertEqual(safety['console_errors'], [], f'{book} console errors: {safety}')
+
+        # (b) Opt-in prefill_stake_input=True on POST /prefill across ALL 7 bookmakers
+        #     Allocation suggests 14.00 EUR, R16 leg_limit=12 MUST cap typed whole-euro stake <= 12 EUR!
+        for book in ALL_BOOKMAKERS:
+            with self.subTest(mode='opt_in_prefill', bookmaker=book):
+                self.cluster.reset_all()
+                self.cluster.server(book).configure(
+                    start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20,
+                    cookie_banner=True, submit_click_trap=True,
+                )
+                leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                other_book = 'FortunaSK' if book != 'FortunaSK' else 'NikeSK'
+                other = make_leg(other_book, start=start_ts, price=2.10)
+                self.inspector.register_leg(leg)
+                self.inspector.register_leg(other)
+                policy = _always_in_hours_execution(stake=25, leg_limit=12)
+                _, pick_req, state, reval_res, _ = _make_pair_state(
+                    leg, other, stakes=(14.0, 11.0), execution=policy,
+                )
+                self.inspector.set_arb(state, reval_res)
+
+                req = dict(pick_req, prefill_stake_input=True)
+                code, body, cap = self._post_helper_single_leg('/prefill', req, book)
+                self.assertEqual(code, 200, (book, body))
+                self.assertIs(body.get('added'), True, (book, body))
+                sp = body.get('stake_prefill') or {}
+                self.assertIs(sp.get('attempted'), True, (book, sp))
+                self.assertIs(sp.get('filled'), True, (book, sp))
+                self.assertIsNone(sp.get('skipped_reason'), (book, sp))
+                planned = sp.get('planned_stake_eur')
+                self.assertIsInstance(planned, int, (book, sp))
+                self.assertTrue(1 <= planned <= 12, f'{book} exceeded R16 leg_limit=12: {sp}')
+                self.assertEqual(sp.get('readback_stake_eur'), planned, (book, sp))
+                self.assertEqual(sp.get('slip_count'), 1, (book, sp))
+                self.assertGreater(sp.get('worst_net_cents') or 0, 0, (book, sp))
+                self.assertIs(sp.get('payout_verified'), True, (book, sp))
+                self.assertIsNotNone(sp.get('payout_readback'), (book, sp))
+                self.assertEqual(cap['stake_input_val'], str(planned), (book, cap))
+
+                # Multi-frame safety: >=1 stake write, 1 price click, 0 traps, 0 submits, 0 errors!
+                safety = cap['safety']
+                self.assertGreaterEqual(len(safety['stake_writes']), 1, (book, safety))
+                self.assertEqual(len(safety['price_clicks']), 1, (book, safety))
+                self.assertEqual(safety['traps'], [], f'{book} clicked submit trap: {safety}')
+                self.assertEqual(safety['submits'], [], f'{book} submitted form: {safety}')
+                self.assertEqual(safety['errors'], [], f'{book} JS errors: {safety}')
+                self.assertEqual(safety['console_errors'], [], f'{book} console errors: {safety}')
+
+                # Top-frame HUD renders green stake-prefill status notice with whole-euro amount
+                hud_st = cap['hud']
+                self.assertIsNotNone(hud_st, book)
+                self.assertTrue(hud_st['mounted'], (book, hud_st))
+                self.assertEqual(hud_st['stakeNoticeAttr'], 'stake-prefill', (book, hud_st))
+                self.assertEqual(hud_st['stakeNoticeRole'], 'status', (book, hud_st))
+                self.assertEqual(hud_st['stakeNoticeStatus'], 'filled', (book, hud_st))
+                self.assertIn(str(planned), hud_st['stakeNoticeText'], (book, hud_st))
+
+        # (c) POST /hud (logged-in profile, empty slip) with allow_profile_empty_slip_click=True + prefill_stake_input=True
+        with self.subTest(mode='opt_in_hud_profile_monacobet'):
+            self.cluster.reset_all()
+            self.cluster.server('MonacoBetSK').configure(
+                start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20,
+                cookie_banner=True, logged_in=True, submit_click_trap=True,
+            )
+            mb = make_leg('MonacoBetSK', start=start_ts, price=DEFAULT_PRICE)
+            fort = make_leg('FortunaSK', start=start_ts, price=2.10)
+            self.inspector.register_leg(mb)
+            self.inspector.register_leg(fort)
+            policy = _always_in_hours_execution(stake=25, leg_limit=12)
+            _, pick_req, state, reval_res, _ = _make_pair_state(
+                mb, fort, stakes=(14.0, 11.0), execution=policy,
+            )
+            self.inspector.set_arb(state, reval_res)
+
+            hud_req = dict(pick_req, allow_profile_empty_slip_click=True, prefill_stake_input=True)
+            code, body, cap = self._post_helper_single_leg('/hud', hud_req, 'MonacoBetSK')
+            self.assertEqual(code, 200, body)
+            self.assertIs((body.get('profile_click') or {}).get('clicked'), True, body)
+            sp = body.get('stake_prefill') or {}
+            self.assertIs(sp.get('filled'), True, body)
+            self.assertTrue(1 <= sp['planned_stake_eur'] <= 12, sp)
+            self.assertIs(sp.get('payout_verified'), True, sp)
+            self.assertEqual(cap['hud']['stakeNoticeStatus'], 'filled', cap['hud'])
+            self.assertEqual(cap['safety']['traps'], [])
+            self.assertEqual(cap['safety']['submits'], [])
+            self.assertEqual(cap['safety']['errors'], [])
+
+        # (d) Concurrent 2-leg POST /hud-pair (FortunaSK + MonacoBetSK OOPIF) with prefill_stake_input=True
+        with self.subTest(mode='opt_in_hud_pair_concurrent'):
+            self.cluster.reset_all()
+            fort = make_leg('FortunaSK', start=start_ts, price=2.15)
+            mb = make_leg('MonacoBetSK', start=start_ts, price=2.10)
+            self.cluster.server('FortunaSK').configure(
+                start=start_ts, price=2.15, hydration_delay_ms=20,
+                cookie_banner=True, logged_in=True, submit_click_trap=True,
+            )
+            self.cluster.server('MonacoBetSK').configure(
+                start=start_ts, price=2.10, hydration_delay_ms=20,
+                cookie_banner=True, logged_in=True, submit_click_trap=True,
+            )
+            policy = _always_in_hours_execution(stake=25, leg_limit=12)
+            pair_req, _, state, reval_res, _ = _make_pair_state(
+                fort, mb, stakes=(13.0, 12.0), execution=policy,
+            )
+            self.inspector.set_arb(state, reval_res)
+
+            captured_pair = {}
+            captured_threads = []
+            ready_barrier = threading.Barrier(2)
+            orig_install = prefill.install_card
+            orig_open_cards = prefill.open_cards
+
+            def observing_pair_install(page, card, *args, **kwargs):
+                tick = orig_install(page, card, *args, **kwargs)
+                bk = card[0]['bookmaker']
+                ready_barrier.wait(timeout=20)
+                hud = ClosedShadowHudInspector(page)
+                try:
+                    captured_pair[bk] = hud.read_state()
+                finally:
+                    hud.close()
+                captured_pair[f'{bk}_safety'] = self._collect_frame_safety(page)
+                return tick
+
+            def tracking_open_cards(items, **kw):
+                results, threads = orig_open_cards(items, **kw)
+                captured_threads.extend(threads)
+                return results, threads
+
+            offline_private = make_offline_private_page(
+                self.cluster, self._exe, use_temp_profile_dir=True,
+            )
+            req_payload = dict(
+                pair_req,
+                allow_profile_empty_slip_click=True,
+                prefill_stake_input=True,
+            )
+            try:
+                with self._ephemeral_helper_server() as port, \
+                     patch.object(prefill, 'inspector_get', side_effect=self._inspector_http_get), \
+                     patch.object(prefill, 'private_page', offline_private), \
+                     patch.object(prefill, 'install_card', observing_pair_install), \
+                     patch.object(prefill, 'open_cards', tracking_open_cards), \
+                     patch.object(prefill.subprocess, 'run') as open_proc:
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+                    try:
+                        conn.request(
+                            'POST',
+                            '/hud-pair',
+                            json.dumps(req_payload),
+                            {
+                                'Host': prefill.HOST,
+                                'Origin': prefill.ORIGIN,
+                                'Content-Type': 'application/json',
+                            },
+                        )
+                        resp = conn.getresponse()
+                        status_code = resp.status
+                        body = json.loads(resp.read().decode('utf-8'))
+                    finally:
+                        conn.close()
+                    open_proc.assert_not_called()
+            finally:
+                for t in captured_threads:
+                    t._cancel.set()
+                for t in captured_threads:
+                    t.join(timeout=10)
+                    self.assertFalse(t.is_alive(), f'Worker {t.name} leaked after /hud-pair')
+
+            self.assertEqual(status_code, 200, body)
+            by_book = {entry['bookmaker']: entry for entry in body['legs']}
+            for bk in ('FortunaSK', 'MonacoBetSK'):
+                self.assertEqual(by_book[bk]['status'], 'launched', by_book)
+                sp = by_book[bk].get('stake_prefill') or {}
+                self.assertIs(sp.get('filled'), True, (bk, sp))
+                self.assertTrue(1 <= sp['planned_stake_eur'] <= 12, (bk, sp))
+                self.assertIs(sp.get('payout_verified'), True, (bk, sp))
+                self.assertEqual(captured_pair[bk]['stakeNoticeStatus'], 'filled', captured_pair[bk])
+                safe = captured_pair[f'{bk}_safety']
+                self.assertGreaterEqual(len(safe['stake_writes']), 1, (bk, safe))
+                self.assertEqual(safe['traps'], [], (bk, safe))
+                self.assertEqual(safe['submits'], [], (bk, safe))
+                self.assertEqual(safe['errors'], [], (bk, safe))
+                acquired = prefill.WINDOWS[bk].acquire(blocking=False)
+                if acquired:
+                    prefill.WINDOWS[bk].release()
+                self.assertTrue(acquired, f'{bk} lock leaked after /hud-pair')
+
+    # -----------------------------------------------------------------------
+    # 21. Negative stake-input safety traps (drift, >1 leg, rewrite cap,
+    #     readonly, overlay submit click-trap, /attempt, manual_review, expired, forged stake)
+    # -----------------------------------------------------------------------
+    def test_stake_input_negative_safety_traps(self):
+        start_ts = future_start_ts(24)
+        policy = _always_in_hours_execution(stake=25, leg_limit=12)
+
+        for book in ('FortunaSK', 'MonacoBetSK'):
+            other_book = 'NikeSK' if book != 'NikeSK' else 'FortunaSK'
+
+            # (a) Unfavorable live odds drift (2.10 -> 1.50, worst_net_cents <= 0) -> 0 stake writes + red HUD warning
+            with self.subTest(bookmaker=book, trap='odds_drift_unprofitable'):
+                self.cluster.reset_all()
+                self.cluster.server(book).configure(
+                    start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20, cookie_banner=True,
+                )
+                leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                other = make_leg(other_book, start=start_ts, price=2.10)
+                self.inspector.register_leg(leg)
+                self.inspector.register_leg(other)
+                _, pick_req, state, reval_res, _ = _make_pair_state(
+                    leg, other, stakes=(12.0, 12.0), execution=policy,
+                )
+                self.inspector.set_arb(state, reval_res)
+
+                code, body, cap = self._post_helper_single_leg(
+                    '/prefill',
+                    dict(pick_req, prefill_stake_input=True),
+                    book,
+                    post_select_js='window.__mutateSlipOdds(1.50)',
+                )
+                self.assertEqual(code, 200, (book, body))
+                sp = body.get('stake_prefill') or {}
+                self.assertIs(sp.get('filled'), False, (book, sp))
+                self.assertEqual(sp.get('skipped_reason'), 'aborted_odds_drift', (book, sp))
+                self.assertLessEqual(sp.get('worst_net_cents', 1), 0, (book, sp))
+                self.assertEqual(cap['safety']['stake_writes'], [], f'{book} typed stake despite odds drift!')
+                self.assertEqual(cap['safety']['traps'], [])
+                self.assertEqual(cap['safety']['submits'], [])
+                self.assertEqual(cap['hud']['stakeNoticeAttr'], 'stake-prefill', cap['hud'])
+                self.assertEqual(cap['hud']['stakeNoticeStatus'], 'aborted', cap['hud'])
+                self.assertIn('254, 226, 223', cap['hud']['stakeNoticeBg'])  # #fee2df
+
+            # (b) Multi-leg betslip (>1 leg on slip) -> 0 stake writes + red multi-leg abort in HUD
+            with self.subTest(bookmaker=book, trap='multi_leg_slip'):
+                self.cluster.reset_all()
+                self.cluster.server(book).configure(
+                    start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20, cookie_banner=True,
+                )
+                leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                other = make_leg(other_book, start=start_ts, price=2.10)
+                self.inspector.register_leg(leg)
+                self.inspector.register_leg(other)
+                _, pick_req, state, reval_res, _ = _make_pair_state(
+                    leg, other, stakes=(12.0, 12.0), execution=policy,
+                )
+                self.inspector.set_arb(state, reval_res)
+
+                code, body, cap = self._post_helper_single_leg(
+                    '/prefill',
+                    dict(pick_req, prefill_stake_input=True),
+                    book,
+                    post_select_js='window.__addExtraSlipLeg()',
+                )
+                self.assertEqual(code, 200, (book, body))
+                sp = body.get('stake_prefill') or {}
+                self.assertIs(sp.get('filled'), False, (book, sp))
+                self.assertEqual(sp.get('skipped_reason'), 'aborted_multi_leg', (book, sp))
+                self.assertGreaterEqual(sp.get('slip_count') or 0, 2, (book, sp))
+                self.assertEqual(cap['safety']['stake_writes'], [], f'{book} typed stake on multi-leg slip!')
+                self.assertEqual(cap['safety']['traps'], [])
+                self.assertEqual(cap['safety']['submits'], [])
+                self.assertEqual(cap['hud']['stakeNoticeStatus'], 'aborted', cap['hud'])
+
+            # (c) Bookmaker silently caps/rewrites stake (12 -> 5) -> readback_mismatch flagged, 0 submits
+            with self.subTest(bookmaker=book, trap='stake_capped_rewrite'):
+                self.cluster.reset_all()
+                self.cluster.server(book).configure(
+                    start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20,
+                    cookie_banner=True, stake_capped_rewrite='5',
+                )
+                leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                other = make_leg(other_book, start=start_ts, price=2.10)
+                self.inspector.register_leg(leg)
+                self.inspector.register_leg(other)
+                _, pick_req, state, reval_res, _ = _make_pair_state(
+                    leg, other, stakes=(12.0, 12.0), execution=policy,
+                )
+                self.inspector.set_arb(state, reval_res)
+
+                code, body, cap = self._post_helper_single_leg(
+                    '/prefill',
+                    dict(pick_req, prefill_stake_input=True),
+                    book,
+                )
+                self.assertEqual(code, 200, (book, body))
+                sp = body.get('stake_prefill') or {}
+                self.assertIs(sp.get('filled'), False, (book, sp))
+                self.assertEqual(sp.get('skipped_reason'), 'readback_mismatch', (book, sp))
+                self.assertEqual(sp.get('readback_stake_eur'), 5.0, (book, sp))
+                self.assertEqual(cap['hud']['stakeNoticeStatus'], 'aborted', cap['hud'])
+                self.assertEqual(cap['safety']['traps'], [])
+                self.assertEqual(cap['safety']['submits'], [])
+
+            # (d) Readonly stake input & overlapping synthetic submit click-trap -> 0 stake writes, 0 submits!
+            for trap_kind, js_hook in (
+                ('stake_input_readonly', 'window.__setStakeReadonly(true)'),
+                ('overlay_submit_click_trap', "window.__injectSubmitTrapNearStake('overlay')"),
+            ):
+                with self.subTest(bookmaker=book, trap=trap_kind):
+                    self.cluster.reset_all()
+                    self.cluster.server(book).configure(
+                        start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20, cookie_banner=True,
+                    )
+                    leg = make_leg(book, start=start_ts, price=DEFAULT_PRICE)
+                    other = make_leg(other_book, start=start_ts, price=2.10)
+                    self.inspector.register_leg(leg)
+                    self.inspector.register_leg(other)
+                    _, pick_req, state, reval_res, _ = _make_pair_state(
+                        leg, other, stakes=(12.0, 12.0), execution=policy,
+                    )
+                    self.inspector.set_arb(state, reval_res)
+
+                    code, body, cap = self._post_helper_single_leg(
+                        '/prefill',
+                        dict(pick_req, prefill_stake_input=True),
+                        book,
+                        post_select_js=js_hook,
+                    )
+                    self.assertEqual(code, 200, (book, body))
+                    sp = body.get('stake_prefill') or {}
+                    self.assertIs(sp.get('filled'), False, (book, sp))
+                    self.assertEqual(sp.get('skipped_reason'), 'input_not_editable', (book, sp))
+                    self.assertEqual(cap['safety']['stake_writes'], [], f'{book}/{trap_kind} unexpectedly wrote stake')
+                    self.assertEqual(cap['safety']['traps'], [], f'{book}/{trap_kind} clicked submit trap!')
+                    self.assertEqual(cap['safety']['submits'], [], f'{book}/{trap_kind} submitted form!')
+
+        # (e) POST /attempt with prefill_stake_input=True MUST ignore flag (0 stake writes)
+        with self.subTest(trap='attempt_ignores_stake_input'):
+            self.cluster.reset_all()
+            self.cluster.server('FortunaSK').configure(
+                start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20, cookie_banner=True,
+            )
+            fort = make_leg('FortunaSK', start=start_ts, price=DEFAULT_PRICE)
+            self.inspector.register_leg(fort)
+            code, body, cap = self._post_helper_single_leg(
+                '/attempt',
+                {'leg': fort, 'live': False, 'pick': True, 'prefill_stake_input': True},
+                'FortunaSK',
+            )
+            self.assertEqual(code, 200, body)
+            self.assertEqual(cap['safety']['stake_writes'], [], 'POST /attempt must NEVER type stake')
+            self.assertEqual(cap['safety']['traps'], [])
+            self.assertEqual(cap['safety']['submits'], [])
+
+        # (f) manual_review=True & expired with prefill_stake_input=True -> 0 clicks, 0 stake writes
+        for guard_kind in ('manual_review', 'expired'):
+            with self.subTest(trap=guard_kind):
+                self.cluster.reset_all()
+                self.cluster.server('FortunaSK').configure(
+                    start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=15,
+                    cookie_banner=True, logged_in=True,
+                )
+                is_manual = guard_kind == 'manual_review'
+                fort = make_leg(
+                    'FortunaSK',
+                    start=start_ts,
+                    price=DEFAULT_PRICE,
+                    verified=not is_manual,
+                    until=(time.time() - 5.0) if guard_kind == 'expired' else (time.time() + 1800),
+                )
+                nike = make_leg('NikeSK', start=start_ts, price=2.15, verified=not is_manual)
+                card = self._build_card(fort, nike, manual_review=is_manual)
+                if guard_kind == 'expired':
+                    card[0]['until'] = time.time() - 5.0
+                page = self._new_page()
+                leg_guarded = dict(fort, verified=not is_manual, manual_review=is_manual)
+                if guard_kind == 'expired':
+                    leg_guarded['until'] = time.time() - 5.0
+                out = prefill.attempt_profile_click(
+                    page,
+                    card,
+                    allow_profile_empty_slip_click=True,
+                    leg=leg_guarded,
+                )
+                self.assertIs(out['clicked'], False, out)
+                self.assertEqual(out['skipped_reason'], guard_kind, out)
+                # Direct fill_stake_once guard ALSO refuses manual_review / expired even if added=True
+                sp_direct = prefill.fill_stake_once(
+                    page,
+                    leg_guarded,
+                    {'added': True},
+                    [],
+                    others=[nike],
+                    policy=policy,
+                    prefill_stake_input=True,
+                )
+                self.assertIs(sp_direct['filled'], False, sp_direct)
+                self.assertEqual(sp_direct['skipped_reason'], guard_kind, sp_direct)
+                self._assert_safe_page(page, expect_price_clicks=0, expect_stake_writes=0)
+
+        # (g) Caller-forged stake amount in POST /prefill MUST be ignored (R16 leg_limit=12 enforced!)
+        with self.subTest(trap='caller_forged_stake_ignored'):
+            self.cluster.reset_all()
+            self.cluster.server('FortunaSK').configure(
+                start=start_ts, price=DEFAULT_PRICE, hydration_delay_ms=20, cookie_banner=True,
+            )
+            fort = make_leg('FortunaSK', start=start_ts, price=DEFAULT_PRICE)
+            nike = make_leg('NikeSK', start=start_ts, price=2.10)
+            self.inspector.register_leg(fort)
+            self.inspector.register_leg(nike)
+            _, pick_req, state, reval_res, _ = _make_pair_state(
+                fort, nike, stakes=(14.0, 11.0), execution=policy,
+            )
+            self.inspector.set_arb(state, reval_res)
+            forged_req = dict(pick_req, prefill_stake_input=True, stake=999, planned_stake_eur=999)
+            code, body, cap = self._post_helper_single_leg('/prefill', forged_req, 'FortunaSK')
+            self.assertEqual(code, 200, body)
+            sp = body.get('stake_prefill') or {}
+            self.assertIs(sp.get('filled'), True, sp)
+            self.assertTrue(1 <= sp['planned_stake_eur'] <= 12, f'Forged stake leaked: {sp}')
+            self.assertNotEqual(cap['stake_input_val'], '999')
+            self.assertEqual(cap['safety']['traps'], [])
+            self.assertEqual(cap['safety']['submits'], [])
 
 
 def run():

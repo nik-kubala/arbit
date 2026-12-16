@@ -78,6 +78,14 @@ class PrefillPassiveStatusTests(unittest.TestCase):
             dict(prefill.PROFILE_EMPTY_SLIP_CLICK_SUPPORTED),
         )
         self.assertIs(body['empty_slip_guard'], True)
+        self.assertIs(body['stake_input_guard'], True)
+        self.assertEqual(
+            body['stake_input_prefill_supported'],
+            dict(prefill.STAKE_INPUT_PREFILL_SUPPORTED),
+        )
+        for book in ('FortunaSK', 'NikeSK', 'Tipos', 'Synottip', 'TipsportSK', 'Stake', 'MonacoBetSK'):
+            self.assertIs(body['profile_empty_slip_click_supported'][book], True)
+            self.assertIs(body['stake_input_prefill_supported'][book], True)
 
         # Nikdy nevracia žiadne súborové cesty ani tajomstvá.
         dumped = json.dumps(body)
@@ -97,9 +105,10 @@ class PrefillPassiveStatusTests(unittest.TestCase):
             with patch.dict(os.environ, {'CHROME_FOR_TESTING': str(missing_chrome)}):
                 self.assertFalse(prefill.status_payload()['chrome_ready'])
 
-        # Busy + active_books + guest window warning
+        # Busy + active_books + guest window warning (including MonacoBetSK)
         prefill.BUSY.acquire()
         prefill.WINDOWS['FortunaSK'].acquire()
+        prefill.WINDOWS['MonacoBetSK'].acquire()
         try:
             with prefill._track_guest_window():
                 payload = prefill.status_payload()
@@ -108,7 +117,9 @@ class PrefillPassiveStatusTests(unittest.TestCase):
                 self.assertEqual(payload['open_guest_windows'], 1)
                 self.assertTrue(payload['open_guest_window_warning'])
                 self.assertIn('FortunaSK', payload['active_books'])
+                self.assertIn('MonacoBetSK', payload['active_books'])
         finally:
+            prefill.WINDOWS['MonacoBetSK'].release()
             prefill.WINDOWS['FortunaSK'].release()
             prefill.BUSY.release()
 
@@ -118,6 +129,7 @@ class PrefillPassiveStatusTests(unittest.TestCase):
         self.assertEqual(after['open_guest_windows'], 0)
         self.assertFalse(after['open_guest_window_warning'])
         self.assertNotIn('FortunaSK', after['active_books'])
+        self.assertNotIn('MonacoBetSK', after['active_books'])
 
     def test_status_live_loopback_http_and_cors_headers(self):
         srv = prefill.ThreadingHTTPServer(('127.0.0.1', 0), prefill.Handler)

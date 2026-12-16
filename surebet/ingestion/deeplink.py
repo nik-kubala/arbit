@@ -151,6 +151,14 @@ DEFAULT_CAPABILITIES: dict[str, DeepLinkCapabilities] = {
         prefill_betslip=False,
         limitations=("source_access_restricted",),
     ),
+    "MonacoBetSK": DeepLinkCapabilities(
+        bookmaker="MonacoBetSK",
+        allowed_domains=("kurzy.monacobet.sk", "monacobet.sk", "ibet-monaco.dualsoft.bet"),
+        event_link=False,
+        market_link=False,
+        prefill_betslip=False,
+        limitations=("iframe_portal_only", "event_url_unverified", "prefill_betslip_unverified"),
+    ),
 }
 
 
