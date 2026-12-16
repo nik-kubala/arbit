@@ -720,9 +720,13 @@ function renderOpsTelegramCard(tg) {
   if (!tg || typeof tg !== "object") {
     return `<div class="card" id="ops-telegram-card"><div class="ops-tg-head"><h3>Telegram v2 (notifikácie &amp; súhrny)</h3><a class="btn btn-sm" href="#/arb">Nastaviť v Arbitráži</a></div><p class="note" style="margin:0">Telegram nekonfigurovaný</p></div>`;
   }
+  const safeNum = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   const rej = tg.gate_rejections && typeof tg.gate_rejections === "object" ? Object.entries(tg.gate_rejections) : [];
   const rejChips = rej.length
-    ? rej.map(([k, v]) => `<span class="tag ${Number(v) > 0 ? "warn" : "stale"}">${esc(TELEGRAM_GATE_SK[k] || k)}: <b class="mono">${esc(v)}</b></span>`).join("")
+    ? rej.map(([k, v]) => {
+        const val = typeof v === "object" && v !== null ? tgSafeText(v) : (v ?? 0);
+        return `<span class="tag ${Number(v) > 0 ? "warn" : "stale"}">${esc(TELEGRAM_GATE_SK[k] || k)}: <b class="mono">${esc(val)}</b></span>`;
+      }).join("")
     : '<span class="note">Žiadne odmietnutia bránami.</span>';
   const lastDigest = tg.last_digest_at != null && Number.isFinite(Number(tg.last_digest_at))
     ? esc(fmtFull(Number(tg.last_digest_at)))
@@ -730,11 +734,11 @@ function renderOpsTelegramCard(tg) {
   return `<div class="card" id="ops-telegram-card">
     <div class="ops-tg-head"><h3>Telegram v2 (notifikácie &amp; súhrny)</h3><a class="btn btn-sm" href="#/arb">Nastaviť v Arbitráži</a></div>
     <div class="bw-tiles ops-tg-tiles">
-      <div class="bw-tile"><span>Pokusy</span><b>${esc(tg.attempted ?? 0)}</b></div>
-      <div class="bw-tile"><span>Úspešné</span><b class="up">${esc(tg.successes ?? 0)}</b></div>
-      <div class="bw-tile"><span>HTTP chyby</span><b class="${Number(tg.http_errors || 0) > 0 ? "down" : ""}">${esc(tg.http_errors ?? 0)}</b></div>
-      <div class="bw-tile"><span>Chyby</span><b class="${Number(tg.errors || 0) > 0 ? "down" : ""}">${esc(tg.errors ?? 0)}</b></div>
-      <div class="bw-tile"><span>Cooldown</span><b class="mono">${esc(tg.cooldown ?? 0)}</b></div>
+      <div class="bw-tile"><span>Pokusy</span><b>${esc(safeNum(tg.attempted))}</b></div>
+      <div class="bw-tile"><span>Úspešné</span><b class="up">${esc(safeNum(tg.successes))}</b></div>
+      <div class="bw-tile"><span>HTTP chyby</span><b class="${safeNum(tg.http_errors) > 0 ? "down" : ""}">${esc(safeNum(tg.http_errors))}</b></div>
+      <div class="bw-tile"><span>Chyby</span><b class="${safeNum(tg.errors) > 0 ? "down" : ""}">${esc(safeNum(tg.errors))}</b></div>
+      <div class="bw-tile"><span>Cooldown</span><b class="mono">${esc(safeNum(tg.cooldown))}</b></div>
       <div class="bw-tile"><span>Posledný súhrn</span><b class="mono ops-tg-ts">${lastDigest}</b></div>
     </div>
     <div class="ops-tg-gates"><span class="note">Odmietnutia bránami:</span>${rejChips}</div>
@@ -3172,16 +3176,54 @@ function tgV2EffectiveConfig() {
   };
 }
 
+function tgSafeText(val) {
+  if (val == null) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (typeof val === "object") {
+    if (typeof val.message === "string" && val.message) return val.message;
+    if (typeof val.error === "string" && val.error) return val.error;
+    try { return JSON.stringify(val); } catch { return ""; }
+  }
+  return "";
+}
+
+function formatTelegramDigestSchedule(schedule) {
+  if (typeof schedule === "string") {
+    const s = schedule.trim();
+    return s || "–";
+  }
+  if (!schedule || typeof schedule !== "object" || Array.isArray(schedule)) return "–";
+  const slots = [];
+  const morning = typeof schedule.morning === "string" ? schedule.morning.trim() : "";
+  const evening = typeof schedule.evening === "string" ? schedule.evening.trim() : "";
+  if (schedule.morning_enabled !== false && morning) slots.push(`ráno ${morning}`);
+  if (schedule.evening_enabled !== false && evening) slots.push(`večer ${evening}`);
+  const base = slots.length ? slots.join(" · ") : "vypnuté";
+  const tz = typeof schedule.timezone === "string" ? schedule.timezone.trim() : "";
+  return tz ? `${base} (${tz})` : base;
+}
+
 function renderTelegramV2Body() {
   const host = $("#telegram-v2-body");
   if (!host) return;
   const st = S.telegramV2;
   const cfg = tgV2EffectiveConfig();
   const pairsText = Array.isArray(cfg.blocked_pairs) ? cfg.blocked_pairs.join(", ") : "";
-  const dig = st.telemetry?.digest || null;
+  const dig = st.telemetry?.digest && typeof st.telemetry.digest === "object" ? st.telemetry.digest : null;
+  const digSchedule = dig ? formatTelegramDigestSchedule(dig.schedule) : "–";
+  const digSent = dig && Number.isFinite(Number(dig.sent_count)) ? Number(dig.sent_count) : 0;
+  const digFailed = dig && Number.isFinite(Number(dig.failed_count)) ? Number(dig.failed_count) : 0;
+  const digLastAt = dig && dig.last_digest_at != null && Number.isFinite(Number(dig.last_digest_at))
+    ? esc(fmtFull(Number(dig.last_digest_at))) : "–";
+  const digNextAt = dig && dig.next_digest_at != null && Number.isFinite(Number(dig.next_digest_at))
+    ? esc(fmtFull(Number(dig.next_digest_at))) : "–";
+  const digLastSlot = dig ? tgSafeText(dig.last_digest_slot) : "";
+  const digNextSlot = dig ? tgSafeText(dig.next_digest_slot) : "";
+  const digLastError = dig ? tgSafeText(dig.last_error) : "";
   const digHtml = dig ? `<div class="pol-block tg-digest-meta">
       <div class="pol-block-head"><b>Stav súhrnov (digest)</b></div>
-      <div class="note mono">Plán: ${esc(dig.schedule || "–")} · odoslané: ${esc(dig.sent_count ?? 0)} · zlyhané: ${esc(dig.failed_count ?? 0)} · posledný: ${dig.last_digest_at ? esc(fmtFull(Number(dig.last_digest_at))) : "–"}${dig.last_digest_slot ? ` (${esc(dig.last_digest_slot)})` : ""} · ďalší: ${dig.next_digest_at ? esc(fmtFull(Number(dig.next_digest_at))) : "–"}${dig.next_digest_slot ? ` (${esc(dig.next_digest_slot)})` : ""}${dig.last_error ? ` · chyba: ${esc(dig.last_error)}` : ""}</div>
+      <div class="note mono">Plán: ${esc(digSchedule)}${dig.enabled === false ? " (súhrny vypnuté)" : ""} · odoslané: ${esc(digSent)} · zlyhané: ${esc(digFailed)} · posledný: ${digLastAt}${digLastSlot ? ` (${esc(digLastSlot)})` : ""} · ďalší: ${digNextAt}${digNextSlot ? ` (${esc(digNextSlot)})` : ""}${digLastError ? ` · chyba: ${esc(digLastError)}` : ""}</div>
     </div>` : "";
   const cfgBadge = st.configured === true
     ? '<span class="tag ok">Telegram nakonfigurovaný</span>'
@@ -4170,7 +4212,7 @@ const eventSites = {
   MonacoBetSK: ["MonacoBet", /^https:\/\/kurzy\.monacobet\.sk\/kurzy$/],
 };
 function validSlip(l, dl) {
-  if (dl.capabilities.prefill_betslip !== true || !dl.betslip_url) return false;
+  if (dl.capabilities?.prefill_betslip !== true || !dl.betslip_url) return false;
   if (l.bookmaker === "FortunaSK") {
     const opt = /^ufo:opt:([a-z0-9]+-[a-z0-9]+)-([a-z0-9]+)-[a-z0-9]+$/.exec(l.selection_id);
     return opt && l.fixture === `ufo:mtch:${opt[1]}` && l.market_id === `ufo:mkt:${opt[1]}-${opt[2]}`
@@ -4200,18 +4242,26 @@ function guestPick(l, url) {
 function eventAction(l, o, index, n) {
   const dl = l.deep_link;
   const site = Object.hasOwn(eventSites, l.bookmaker) && eventSites[l.bookmaker];
-  const route = site && typeof dl?.event_url === "string" && site[1].exec(dl.event_url);
-  if (!route || (route[1] && route[1] !== l.fixture) || dl.schema !== "surebet-deeplink/1"
-      || dl.capabilities?.event_link !== true || dl.bookmaker !== l.bookmaker
+  if (!site || !dl || dl.schema !== "surebet-deeplink/1" || dl.bookmaker !== l.bookmaker
       || !l.fixture || dl.native_event_id !== l.fixture || !l.market_id || dl.native_market_id !== l.market_id
       || !l.selection_id || dl.native_selection_id !== l.selection_id
       || dl.limitations?.includes("unverified_or_not_actionable")) {
     return null;
   }
+  const route = typeof dl.event_url === "string" ? site[1].exec(dl.event_url) : null;
+  const hasEventUrl = Boolean(route && (!route[1] || route[1] === l.fixture) && dl.capabilities?.event_link === true);
+  const monacoPortalNoEventLink = l.bookmaker === "MonacoBetSK"
+    && dl.event_url == null
+    && dl.capabilities?.event_link !== true;
+  if (!hasEventUrl && !monacoPortalNoEventLink) {
+    return null;
+  }
   const pick = `${site[0]} · ${l.event_name || l.fixture} · ${l.market_name || l.market_id} › ${l.selection_name || l.selection_id}`;
   const label = esc(`Otvoriť ${pick} (nová karta)`);
-  const event = `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`;
-  if (!Number.isFinite(l.native_start) || l.native_start <= n) return event;
+  const event = hasEventUrl
+    ? `<a class="btn event-action" href="${esc(dl.event_url)}" target="_blank" rel="noopener noreferrer" aria-label="${label}" title="${label}">${I.ext} Otvoriť zápas</a>`
+    : "";
+  if (!Number.isFinite(l.native_start) || l.native_start <= n) return event || null;
   const matrixPick = typeof PrepPanel !== "undefined" && typeof PrepPanel.supportsMatrixPick === "function"
     ? PrepPanel.supportsMatrixPick(l, o, dl.event_url) : null;
   const nativePick = matrixPick !== null
@@ -4224,13 +4274,12 @@ function eventAction(l, o, index, n) {
     ? (["TipsportSK", "Stake", "MonacoBetSK"].includes(l.bookmaker) && matrixPick)
     : guestPick(l, dl.event_url);
   const episode = imEpisodeOf(o);
-  if (!episode || (!nativePick && !guestOk && !validSlip(l, dl))) return event;
+  if (!episode || (!nativePick && !guestOk && !validSlip(l, dl))) return event || null;
   // Po potvrdení dostane lokálny Chrome iba identitu, nie importnú URL z DOM.
   const request = { key: o.key, episode, index, until: Math.min(o.actionable_until, o.identity_valid_until, l.native_start),
     legs: pairLegs(o) };
   const attrs = `data-slip="${esc(JSON.stringify(request))}" data-pick="${esc(pick)} · ${price(l.price)}"`;
-  return `<div class="leg-actions">${event}
-    <button type="button" class="btn event-action" ${attrs} data-hud aria-label="Ručná kontrola: ${esc(pick)}">Kontrola v profile</button>
+  return `<div class="leg-actions">${event ? `${event}\n    ` : ""}<button type="button" class="btn event-action" ${attrs} data-hud aria-label="Ručná kontrola: ${esc(pick)}">Kontrola v profile</button>
     <button type="button" class="btn event-action" ${attrs} aria-label="Predvyplniť tiket: ${esc(pick)}">Predvyplniť ako hosť</button></div>`;
 }
 
@@ -4364,7 +4413,7 @@ function oppCard(o, a, n, opened) {
     const stake = showStakes && al ? numOrNull(al.stake) : null;
     const payout = showStakes && al ? (numOrNull(al.payout) !== null ? numOrNull(al.payout) : (stake !== null && numOrNull(legPriceEarly) !== null ? Math.round(stake * numOrNull(legPriceEarly) * 100) / 100 : null)) : null;
     const link = canNavigate && eventAction(l, o, i, n);
-    if (link) hasEventLink = true;
+    if (link && link.includes("<a ")) hasEventLink = true;
     const warning = (actionUntil && actionUntil <= n) || o.state === "expired" ? "Pôvodný kurz už nie je aktuálny."
       : canNavigate ? "Tento pokus neoveruje ostatné kurzy." : "Neoverené: zápas, pravidlá alebo kurz nemusia sedieť.";
     const legAction = attemptActions({...l, price:legPriceEarly}, ev, [warning, o.reason || o.revalidation?.reason].filter(Boolean).join(" "), link, isLive);
@@ -5074,6 +5123,8 @@ document.addEventListener("click", async e => {
     }
     try {
       const {status, data} = await post(`http://127.0.0.1:18791/${hud ? "hud" : "prefill"}`, reqBody);
+      const stStr = typeof data?.status === "string" ? data.status.toLowerCase() : "";
+      const helperOk = status === 200 && data?.ok !== false && (!stStr || stStr === "launched" || stStr === "ok");
       if (typeof PrepPanel !== "undefined") {
         PrepPanel.logTelemetry({
           event_kind: hud ? "hud" : "prefill",
@@ -5081,12 +5132,12 @@ document.addEventListener("click", async e => {
           opportunity_key: slipReq?.key,
           episode_since: slipReq?.episode,
           duration_ms: Date.now() - t0,
-          outcome: status === 200 ? "ok" : "failed",
-          failure_reason: status === 200 ? null : (data?.error || `http_${status}`),
+          outcome: helperOk ? "ok" : "failed",
+          failure_reason: helperOk ? null : (data?.error || data?.status || `http_${status}`),
         });
       }
-      S.arbNotice = status === 200 ? data.message : "";
-      S.arbMsg = status === 200 ? "" : data.message;
+      S.arbNotice = helperOk ? (data?.message || "") : "";
+      S.arbMsg = helperOk ? "" : (data?.message || data?.error || `Chyba HTTP ${status}`);
     } catch {
       if (typeof PrepPanel !== "undefined") {
         PrepPanel.logTelemetry({

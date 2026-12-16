@@ -136,11 +136,44 @@
     aborted_odds_drift: "zrušené — kurz sa zmenil",
     input_not_editable: "pole vkladu nie je upraviteľné",
     readback_mismatch: "zrušené — nezhoda prečítaného vkladu",
+    readback_unparseable: "zrušené — prečítaný vklad nemožno rozpoznať",
     payout_mismatch: "zrušené — nezhoda výplaty",
+    expired: "návrh Inspectora vypršal",
+    pair_blocked: "zrušené — pár blokovaný pravidlom rizika",
+    access_denied: "stávkovka odmietla načítanie",
+    stake_unavailable: "nepodarilo sa vypočítať bezpečný celoeurový vklad",
+    exceeds_leg_cap: "zrušené — vklad prekračuje R16 limit na nohu",
+    exceeds_total_cap: "zrušené — vklad prekračuje R16 celkový limit",
     iframe_not_found: "iframe sa nenašiel",
     iframe_ambiguous: "nejednoznačný iframe",
+    iframe_origin_mismatch: "zrušené — neoverený pôvod iframe",
+    iframe_detached: "iframe bol odpojený",
+    iframe_eval_failed: "zlyhalo vyhodnotenie v iframe",
     selectors_unverified: "neoverené selektory vkladu",
+    cap_too_small: "R16 limit vkladu je príliš nízky",
+    stake_below_min: "vklad je pod minimálnym limitom",
+    missing_stake_budget: "chýba rozpočet vkladu v pravidlách",
+    invalid_allocation: "neplatná alokácia vkladov",
+    invalid_legs: "neplatné nohy pre výpočet vkladu",
+    invalid_stake: "neplatná hodnota vkladu",
+    invalid_price: "neplatný kurz pre výpočet vkladu",
+    invalid_counterpart: "neplatný protikus pre výpočet vkladu",
+    invalid_input: "neplatný vstup vkladu",
   };
+  function stakeSkipReasonLabel(reason) {
+    if (!reason) return "";
+    const k = String(reason);
+    return STAKE_SKIP_REASON_SK[k] || k;
+  }
+  function isHelperLegOk(httpOk, resp) {
+    if (!httpOk || !resp || typeof resp !== "object") return false;
+    if (resp.ok === false) return false;
+    if (typeof resp.status === "string" && resp.status) {
+      const st = resp.status.toLowerCase();
+      return st === "launched" || st === "ok";
+    }
+    return true;
+  }
   function transportLabel(t) {
     if (!t) return "–";
     return TRANSPORT_SK[String(t)] || String(t);
@@ -265,6 +298,16 @@
       : null;
     if (!teams || teams.length !== 2 || !teams.every(Boolean) || teams[0] === teams[1]) return false;
     return true;
+  }
+
+  function isValidMonacoBetDeepLink(l) {
+    if (!isValidMonacoBetLeg(l)) return false;
+    const dl = l.deep_link;
+    if (!dl || dl.schema !== "surebet-deeplink/1" || dl.bookmaker !== "MonacoBetSK") return false;
+    if (dl.native_event_id !== l.fixture || dl.native_market_id !== l.market_id || dl.native_selection_id !== l.selection_id) return false;
+    if (dl.limitations?.includes("unverified_or_not_actionable")) return false;
+    if (dl.event_url == null) return dl.capabilities?.event_link !== true;
+    return validatedEventUrl(l) !== null;
   }
 
   function validatedEventUrl(l) {
@@ -1473,7 +1516,7 @@
         const pay = sp.payoutVerified === true ? " · výplata overená" : (sp.payoutVerified === false ? " · výplata neoverená" : "");
         badges.push(`<span class="tag ok" data-pp-stake-prefill="filled">Vklad predvyplnený${rb ? `: ${esc(rb)}` : ""}${esc(plan)}${esc(pay)}</span>`);
       } else if (sp.skippedReason) {
-        const reasonSk = STAKE_SKIP_REASON_SK[sp.skippedReason] || sp.skippedReason;
+        const reasonSk = stakeSkipReasonLabel(sp.skippedReason);
         const plan = sp.plannedStakeEur != null ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
         const cls = sp.skippedReason === "disabled" ? "stale" : "warn";
         badges.push(`<span class="tag ${cls}" data-pp-stake-prefill="skipped">Vklad nevpísaný: ${esc(reasonSk)}${esc(plan)}</span>`);
@@ -1621,8 +1664,9 @@
     const doneCnt = (leg.matchOpened ? 1 : 0) + (leg.marketConfirmed ? 1 : 0) + (leg.selectionConfirmed ? 1 : 0);
     const eventUrl = validatedEventUrl(leg.rawLeg);
     const isActionable = isRealizableLive(o, a, n) && !isVerificationExpiredLive(o, a, n);
-    const hasPrefillCap = Boolean(leg.support?.prefill);
-    const hasHudCap = Boolean(leg.support?.hud_verify);
+    const monacoValid = leg.bookmaker !== "MonacoBetSK" || isValidMonacoBetDeepLink(leg.rawLeg);
+    const hasPrefillCap = Boolean(leg.support?.prefill && monacoValid);
+    const hasHudCap = Boolean(leg.support?.hud_verify && monacoValid);
 
     return `<article class="pp-leg-card ${doneCnt === 3 ? "ready" : ""} ${leg.jurisdictionBlocked ? "blocked" : ""}" data-pp-leg="${pos}">
       <div class="pp-leg-top">
@@ -2153,37 +2197,43 @@
         ? Math.abs(observedOdds - leg.expectedPrice) > 1e-4
         : false;
 
+      let actionOk = res.ok;
       if (leg) {
         if (observedOdds !== null && observedOdds > 1) {
           leg.livePrice = observedOdds;
           leg.livePriceInput = String(observedOdds).replace(".", ",");
           rebalancePrepStakes();
         }
+        actionOk = isHelperLegOk(res.ok, d);
         const prefix = action === "attempt" ? "Pokus (/attempt) — nepočíta sa ako overená príprava: " : "";
         leg.lastAttempt = {
-          ok: Boolean(res.ok),
-          text: `${prefix}${d.message || (res.ok ? "Dokončené — skontroluj okno stávkovky." : `Chyba HTTP ${res.status}`)}`,
+          ok: actionOk,
+          text: `${prefix}${d.message || (actionOk ? "Dokončené — skontroluj okno stávkovky." : (d.status ? `Pomocník zlyhal (${d.status}).` : `Chyba HTTP ${res.status}`))}`,
           stakePrefill: normalizeStakePrefillInfo(d.stake_prefill),
           iframeTarget: normalizeIframeTargetInfo(d.iframe_target),
         };
       } else {
         p.notice = d.message || (res.ok ? "Obe nohy otvorené na ručnú kontrolu." : `Chyba HTTP ${res.status}`);
         if (Array.isArray(d.legs)) {
+          let anyLegOk = false;
           for (const respLeg of d.legs) {
             if (!respLeg || typeof respLeg !== "object") continue;
             const targetLeg = p.legs.find((x) => x.bookmaker === respLeg.bookmaker);
             if (!targetLeg) continue;
+            const legOk = isHelperLegOk(res.ok, respLeg);
+            if (legOk) anyLegOk = true;
             const spInfo = normalizeStakePrefillInfo(respLeg.stake_prefill);
             const ifrInfo = normalizeIframeTargetInfo(respLeg.iframe_target);
-            if (spInfo || ifrInfo || respLeg.message) {
+            if (spInfo || ifrInfo || respLeg.message || respLeg.status) {
               targetLeg.lastAttempt = {
-                ok: Boolean(res.ok && respLeg.ok !== false),
-                text: respLeg.message || targetLeg.lastAttempt?.text || (res.ok ? "HUD otvorený." : `Chyba HTTP ${res.status}`),
+                ok: legOk,
+                text: respLeg.message || targetLeg.lastAttempt?.text || (legOk ? "HUD otvorený." : (respLeg.status ? `HUD zlyhal (${respLeg.status}).` : `Chyba HTTP ${res.status}`)),
                 stakePrefill: spInfo,
                 iframeTarget: ifrInfo,
               };
             }
           }
+          if (d.legs.length > 0 && !anyLegOk) actionOk = false;
         }
       }
 
@@ -2199,8 +2249,8 @@
         expected_odds: leg ? leg.expectedPrice : null,
         observed_odds: observedOdds,
         odds_changed: oddsChanged,
-        outcome: res.ok ? (d.added === true ? "added" : "ok") : "failed",
-        failure_reason: res.ok ? null : (d.error || `http_${res.status}`),
+        outcome: actionOk ? (d.added === true ? "added" : "ok") : "failed",
+        failure_reason: actionOk ? null : (d.error || d.status || `http_${res.status}`),
         helper_version: state.helper.status?.version || null,
         matrix_version: state.matrix.data?.version || null,
         support_level: leg?.support?.supported_level || o.feasibility?.technical?.support_summary?.level || null,
@@ -2722,7 +2772,10 @@
     helperSupportsStakeInputPrefill,
     supportsMatrixPick,
     isValidMonacoBetLeg,
+    isValidMonacoBetDeepLink,
     transportLabel,
+    stakeSkipReasonLabel,
+    isHelperLegOk,
     validatedEventUrl,
     normalizeMarketFamily,
     translateCause,
