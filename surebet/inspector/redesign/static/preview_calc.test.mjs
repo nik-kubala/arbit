@@ -13,7 +13,15 @@ new Function(execSrc)();
 const realCalc = globalThis.SurebetExecution?.calc;
 assert.ok(realCalc, 'SurebetExecution.calc musí byť načítaný');
 
-import { CALC_BOOKS, DEFAULT_EXECUTION_POLICY, calculator, recalcExecutionPlan } from './preview_calc.js';
+import {
+  CALC_BOOKS,
+  DEFAULT_EXECUTION_POLICY,
+  MAX_STAKE_CENTS,
+  MAX_STAKE_EUR,
+  calculator,
+  recalcExecutionPlan,
+  remapStakesToOrigOrder,
+} from './preview_calc.js';
 
 // ---------------------------------------------------------------------------
 // 1) Čistá BigInt matematika cez recalcExecutionPlan + reálny execution.js
@@ -297,6 +305,9 @@ function makeMiniDom() {
       if (i >= 0) { this.children.splice(i, 1); n.parentNode = null; }
       return n;
     }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
     get textContent() { return this.children.map(c => c.textContent).join(''); }
     set textContent(v) { this.children = v === '' || v == null ? [] : [new FakeText(String(v))]; }
   }
@@ -380,10 +391,13 @@ function makeMiniDom() {
     }
     find(pred) { return this.findAll(pred)[0] || null; }
   }
+  const body = new FakeElement('body');
   const doc = {
+    body,
     createElement: tag => new FakeElement(tag),
     createElementNS: (_ns, tag) => new FakeElement(tag),
     createTextNode: txt => new FakeText(txt),
+    getElementById: id => body.find(el => el.getAttribute('id') === id),
   };
   return { Node: FakeNode, document: doc };
 }
@@ -396,6 +410,20 @@ function withMiniDom(fn) {
   globalThis.document = dom.document;
   try {
     return fn(dom.document);
+  } finally {
+    globalThis.Node = prevNode;
+    globalThis.document = prevDoc;
+  }
+}
+
+async function withMiniDomAsync(fn) {
+  const prevNode = globalThis.Node;
+  const prevDoc = globalThis.document;
+  const dom = makeMiniDom();
+  globalThis.Node = dom.Node;
+  globalThis.document = dom.document;
+  try {
+    return await fn(dom.document);
   } finally {
     globalThis.Node = prevNode;
     globalThis.document = prevDoc;
@@ -551,5 +579,378 @@ test('calculator() inline 2-leg vs 3-leg row + opts.initialMode', () => {
     const budgetInput = unallocOpt.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Celkový vklad v eurách');
     assert.equal(budgetInput.value, '40');
     assert.match(unallocOpt.find(el => el.classList.contains('result')).textContent, /Min\. zisk/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3) P1-9: Extrémne vklady, kurzy, limity a vedecký zápis (0 výnimiek, 0 Infinity/NaN)
+// ---------------------------------------------------------------------------
+
+function assertNoInfinityOrNaN(obj, label) {
+  const fields = [obj?.error, obj?.verdictLabel, obj?.verdictDetail];
+  for (const s of fields) {
+    if (typeof s === 'string') {
+      assert.doesNotMatch(s, /Infinity|NaN/, `${label}: text nesmie obsahovať Infinity/NaN (${s})`);
+    }
+  }
+  const serialized = JSON.stringify(obj);
+  assert.doesNotMatch(serialized, /Infinity|NaN/, `${label}: JSON nesmie obsahovať Infinity/NaN`);
+}
+
+test('P1-9: recalcExecutionPlan odmieta extrémne vklady, vedecký zápis, Infinity/NaN bez výnimky', () => {
+  assert.equal(MAX_STAKE_EUR, 1_000_000);
+  assert.equal(MAX_STAKE_CENTS, 100_000_000);
+
+  const extremeStakes = [
+    '1e309',
+    '1e500000000',
+    '1E5',
+    '1000000.01',
+    '1000000,01',
+    1000000.01,
+    '99999999999999999999',
+    'Infinity',
+    '-Infinity',
+    'NaN',
+    Infinity,
+    -Infinity,
+    NaN,
+    1e25,
+    -5,
+  ];
+
+  let parseCentsCalls = 0;
+  const spyCalc = {
+    ...realCalc,
+    parseCents(v) {
+      parseCentsCalls += 1;
+      return realCalc.parseCents(v);
+    },
+  };
+
+  for (const leg1Mode of ['cap', 'accepted']) {
+    for (const badStake of extremeStakes) {
+      parseCentsCalls = 0;
+      const res = recalcExecutionPlan({
+        legs: [{ bookmaker: 'Tipos', price: 2.15 }, { bookmaker: 'FortunaSK', price: 2.05 }],
+        policy: { stake: 0, leg_limit: 0, daily_cap: 0 },
+        anchorIndex: 0,
+        leg1Mode,
+        anchorStakeInput: badStake,
+        livePrices: [2.15, 2.05],
+      }, spyCalc);
+      assert.equal(res.valid, false, `mode=${leg1Mode}, stake=${String(badStake)} musí byť neplatný`);
+      assert.ok(typeof res.error === 'string' && res.error.length > 0, `mode=${leg1Mode}, stake=${String(badStake)} musí mať chybu`);
+      assert.equal(parseCentsCalls, 0, `calcApi.parseCents nesmie byť zavolané pre ${String(badStake)}`);
+      assertNoInfinityOrNaN(res, `stake=${String(badStake)}`);
+    }
+  }
+
+  // Horná hranica 1 000 000 € musí prejsť presne a bezpečne (žiadne Infinity/NaN)
+  const maxOk = recalcExecutionPlan({
+    legs: [{ bookmaker: 'Tipos', price: 2.15 }, { bookmaker: 'FortunaSK', price: 2.05 }],
+    policy: { stake: 0, leg_limit: 0, daily_cap: 0 },
+    leg1Mode: 'accepted',
+    anchorStakeInput: '1000000,00',
+    livePrices: [2.15, 2.05],
+  }, realCalc);
+  assert.equal(maxOk.valid, true);
+  assert.equal(maxOk.stakesCents[0], MAX_STAKE_CENTS);
+  assert.ok(Number.isSafeInteger(maxOk.totalCents));
+  assert.ok(Number.isSafeInteger(maxOk.worstNetCents));
+  assertNoInfinityOrNaN(maxOk, 'max boundary 1000000');
+
+  // Extrémne kurzy (livePrices aj legs[].price)
+  const extremePrices = ['1e309', '1e500000000', '100000.01', 100000.01, '99999999999999999999', 'Infinity', Infinity, NaN];
+  for (const badPrice of extremePrices) {
+    const resLive = recalcExecutionPlan({
+      legs: [{ bookmaker: 'Tipos', price: 2.15 }, { bookmaker: 'FortunaSK', price: 2.05 }],
+      policy: DEFAULT_EXECUTION_POLICY,
+      leg1Mode: 'cap',
+      anchorStakeInput: '4',
+      livePrices: [badPrice, 2.05],
+    }, realCalc);
+    assert.equal(resLive.valid, false, `livePrice=${String(badPrice)} musí byť neplatný`);
+    assertNoInfinityOrNaN(resLive, `livePrice=${String(badPrice)}`);
+
+    const resLeg = recalcExecutionPlan({
+      legs: [{ bookmaker: 'Tipos', price: badPrice }, { bookmaker: 'FortunaSK', price: 2.05 }],
+      policy: DEFAULT_EXECUTION_POLICY,
+      leg1Mode: 'cap',
+      anchorStakeInput: '4',
+    }, realCalc);
+    assert.equal(resLeg.valid, false, `legPrice=${String(badPrice)} musí byť neplatný`);
+    assertNoInfinityOrNaN(resLeg, `legPrice=${String(badPrice)}`);
+  }
+
+  // Extrémne limity policy (stake, leg_limit, daily_cap)
+  for (const capField of ['stake', 'leg_limit', 'daily_cap']) {
+    for (const badCap of ['1e309', '1e500000000', '1000000.01', '99999999999999999999', Infinity, NaN, -10]) {
+      const resCap = recalcExecutionPlan({
+        legs: [{ bookmaker: 'Tipos', price: 2.15 }, { bookmaker: 'FortunaSK', price: 2.05 }],
+        policy: { stake: 25, leg_limit: 15, daily_cap: 0, [capField]: badCap },
+        leg1Mode: 'cap',
+        anchorStakeInput: '4',
+        livePrices: [2.15, 2.05],
+      }, realCalc);
+      assert.equal(resCap.valid, false, `policy.${capField}=${String(badCap)} musí byť neplatný`);
+      assertNoInfinityOrNaN(resCap, `policy.${capField}=${String(badCap)}`);
+    }
+  }
+});
+
+test('P1-9 DOM: živé oninput s "1e309", "1e500000000", "99999999999999999999" zobrazí chybu bez pádu a Infinity/NaN', () => {
+  withMiniDom(doc => {
+    const root = doc.createElement('section');
+    calculator(root);
+
+    const tabRec = root.find(el => el.dataset.mode === 'recalc');
+    const optPane = root.find(el => el.classList.contains('p-calc-optimizer'));
+    const recPane = root.find(el => el.classList.contains('p-calc-recalc'));
+    tabRec.dispatch('click');
+
+    const modeAcc = recPane.find(el => el.dataset.legMode === 'accepted');
+    const modeCap = recPane.find(el => el.dataset.legMode === 'cap');
+    const price0 = recPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Kurz 1. nohy');
+    const price1 = recPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Kurz 2. nohy');
+    const totalCapInput = recPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Celkový maximálny vklad (€)');
+    const legCapInput = recPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Maximálny vklad na nohu (€)');
+    const partnerVal = recPane.find(el => el.classList.contains('p-calc-paired-val'));
+
+    const findStake0 = () => recPane.find(
+      el => el.tagName === 'INPUT' && /1\. nohy \(€\)/.test(el.getAttribute('aria-label') || ''),
+    );
+
+    const extremeInputs = ['1e309', '1e500000000', '99999999999999999999', '1000000.01', 'Infinity'];
+
+    // Recalc stake0 v oboch režimoch (cap aj accepted)
+    for (const btnMode of [modeCap, modeAcc]) {
+      btnMode.dispatch('click');
+      const stake0 = findStake0();
+      for (const bad of extremeInputs) {
+        assert.doesNotThrow(() => {
+          stake0.value = bad;
+          stake0.dispatch('input');
+        });
+        const verdictEl = recPane.find(el => el.classList.contains('p-calc-verdict'));
+        assert.equal(verdictEl.dataset.verdict, 'invalid', `stake0=${bad} musí vrátiť invalid`);
+        assert.equal(partnerVal.textContent, '–');
+        assert.doesNotMatch(recPane.textContent, /Infinity|NaN/, `DOM nesmie obsahovať Infinity/NaN pre ${bad}`);
+      }
+      // Obnoviť platný vklad
+      stake0.value = '4';
+      stake0.dispatch('input');
+    }
+
+    // Recalc extrémne kurzy
+    for (const bad of ['1e309', '1e500000000', '99999999999999999999']) {
+      assert.doesNotThrow(() => {
+        price0.value = bad;
+        price0.dispatch('input');
+      });
+      assert.equal(recPane.find(el => el.classList.contains('p-calc-verdict')).dataset.verdict, 'invalid');
+      assert.doesNotMatch(recPane.textContent, /Infinity|NaN/);
+    }
+    price0.value = '2,15';
+    price0.dispatch('input');
+    price1.value = '1e309';
+    price1.dispatch('input');
+    assert.equal(recPane.find(el => el.classList.contains('p-calc-verdict')).dataset.verdict, 'invalid');
+    assert.doesNotMatch(recPane.textContent, /Infinity|NaN/);
+    price1.value = '2,05';
+    price1.dispatch('input');
+
+    // Recalc extrémne limity (Celkom max / Noha max)
+    for (const capEl of [totalCapInput, legCapInput]) {
+      for (const bad of ['1e309', '1e500000000', '99999999999999999999', '1000000.01']) {
+        assert.doesNotThrow(() => {
+          capEl.value = bad;
+          capEl.dispatch('input');
+        });
+        assert.equal(recPane.find(el => el.classList.contains('p-calc-verdict')).dataset.verdict, 'invalid');
+        assert.doesNotMatch(recPane.textContent, /Infinity|NaN/);
+      }
+    }
+    totalCapInput.value = '25';
+    legCapInput.value = '15';
+    legCapInput.dispatch('input');
+    assert.equal(recPane.find(el => el.classList.contains('p-calc-verdict')).dataset.verdict, 'continue');
+
+    // Klasický optimizer: extrémny rozpočet a vklad
+    const budget = optPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Celkový vklad v eurách');
+    const stake1 = optPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Vklad 1');
+    const odds1 = optPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Kurz 1');
+    for (const bad of ['1e309', '1e500000000', '99999999999999999999', '1000000.01']) {
+      assert.doesNotThrow(() => {
+        budget.value = bad;
+        budget.dispatch('input');
+      });
+      assert.doesNotMatch(optPane.textContent, /Infinity|NaN/);
+      assert.match(optPane.find(el => el.classList.contains('result')).textContent, /1 000 000 €/);
+    }
+    budget.value = '100';
+    budget.dispatch('input');
+    for (const bad of ['1e309', '1e500000000', '1000000.01']) {
+      assert.doesNotThrow(() => {
+        stake1.value = bad;
+        stake1.dispatch('input');
+      });
+      assert.doesNotMatch(optPane.textContent, /Infinity|NaN/);
+    }
+    odds1.value = '1e309';
+    odds1.dispatch('input');
+    assert.doesNotMatch(optPane.textContent, /Infinity|NaN/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4) P1-7: Zosúladenie poradia nôh inline kalkulačky so Storno poradím + origIndices
+// ---------------------------------------------------------------------------
+
+test('P1-7: inline 2-leg kalkulačka v Storno poradí [Fortuna, MonacoBet] zosúladí obe záložky aj origIndices', async () => {
+  // Jednotkový test remapStakesToOrigOrder
+  assert.deepEqual(remapStakesToOrigOrder([1280, 1220], [1, 0]), [1220, 1280]);
+  assert.deepEqual(remapStakesToOrigOrder([100, 200, 300], [2, 0, 1]), [200, 300, 100]);
+  assert.deepEqual(remapStakesToOrigOrder([1280, 1220], null), [1280, 1220]);
+
+  await withMiniDomAsync(async doc => {
+    const monacoLeg = {
+      bookmaker: 'MonacoBetSK',
+      outcome: 'home',
+      selection_name: 'HC Košice',
+      price: 2.05,
+      stake: 12.2,
+    };
+    const fortunaLeg = {
+      bookmaker: 'FortunaSK',
+      outcome: 'away',
+      selection_name: 'HC Slovan Bratislava',
+      price: 2.15,
+      stake: 12.8,
+    };
+    const scannerRow = {
+      key: 'arb:mb-fortuna',
+      first_seen: 1700000000,
+      market: 'h2h',
+      start: 1700003600,
+      legs: [monacoLeg, fortunaLeg], // pôvodné poradie zo scannera: [0]=MonacoBet, [1]=Fortuna
+    };
+
+    // Scenár A: preview.js odovzdá storno-zoradený pohľad riadku [Fortuna, MonacoBet] + origIndices: [1, 0]
+    const stornoRow = {
+      deadline: Date.now() / 1000 + 600,
+      payout_basis: 'market_outcomes',
+      scannerRow,
+      legs: [fortunaLeg, monacoLeg],
+    };
+    const rootA = doc.createElement('div');
+    calculator(rootA, stornoRow, true, {
+      policy: { stake: 25, leg_limit: 15 },
+      origIndices: [1, 0],
+      initialMode: 'optimizer',
+    });
+
+    // 1) Klasický optimizer: 1. riadok = Fortuna (HC Slovan Bratislava, 12.8 €), 2. riadok = MonacoBet (HC Košice, 12.2 €)
+    const optPane = rootA.find(el => el.classList.contains('p-calc-optimizer'));
+    const calcRows = optPane.findAll(el => el.classList.contains('calc-row') && !el.classList.contains('muted'));
+    assert.equal(calcRows.length, 2);
+    assert.equal(calcRows[0].dataset.bookmaker, 'FortunaSK');
+    assert.equal(calcRows[0].dataset.legIndex, '0');
+    assert.equal(calcRows[0].dataset.origLegIndex, '1');
+    assert.match(calcRows[0].textContent, /HC Slovan Bratislava/);
+    assert.equal(calcRows[0].find(el => el.tagName === 'INPUT').value, '12.8');
+
+    assert.equal(calcRows[1].dataset.bookmaker, 'MonacoBetSK');
+    assert.equal(calcRows[1].dataset.legIndex, '1');
+    assert.equal(calcRows[1].dataset.origLegIndex, '0');
+    assert.match(calcRows[1].textContent, /HC Košice/);
+    assert.equal(calcRows[1].find(el => el.tagName === 'INPUT').value, '12.2');
+
+    // 2) "Limit / zmena kurzu" (recalcPane): 1. noha = Fortuna (storno 10 min), 2. noha = MonacoBet
+    const recPane = rootA.find(el => el.classList.contains('p-calc-recalc'));
+    const book0 = recPane.find(el => el.tagName === 'SELECT' && el.getAttribute('aria-label') === 'Stávkovka 1. nohy');
+    const book1 = recPane.find(el => el.tagName === 'SELECT' && el.getAttribute('aria-label') === 'Stávkovka 2. nohy');
+    const price0 = recPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Kurz 1. nohy');
+    const price1 = recPane.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Kurz 2. nohy');
+    const stake0 = recPane.find(el => el.tagName === 'INPUT' && /1\. nohy \(€\)/.test(el.getAttribute('aria-label') || ''));
+    const legAnchor = recPane.find(el => el.classList.contains('p-calc-leg-anchor'));
+    const legPartner = recPane.find(el => el.classList.contains('p-calc-leg-partner'));
+
+    assert.equal(book0.value, 'FortunaSK');
+    assert.equal(price0.value, '2,15');
+    assert.equal(stake0.value, '12');
+    assert.match(legAnchor.textContent, /HC Slovan Bratislava/);
+    assert.match(legAnchor.textContent, /Fortuna: online storno 10 min/);
+
+    assert.equal(book1.value, 'MonacoBetSK');
+    assert.equal(price1.value, '2,05');
+    assert.match(legPartner.textContent, /HC Košice/);
+    assert.match(legPartner.textContent, /MonacoBet: online storno/);
+
+    const scenarios = recPane.find(el => el.classList.contains('p-calc-scenarios'));
+    assert.match(scenarios.textContent, /1\. noha \(Fortuna\).*2\. noha \(MonacoBet\)/);
+
+    // 3) Overiť mapovanie origIndices pri odoslaní record() na /api/app/bets
+    const saveBtn = optPane.find(el => el.tagName === 'BUTTON' && el.textContent.includes('BetTrackera'));
+    assert.ok(saveBtn && !saveBtn.disabled);
+
+    const posted = [];
+    const prevFetch = globalThis.fetch;
+    const prevLocation = globalThis.location;
+    const prevSetTimeout = globalThis.setTimeout;
+    globalThis.location = { hash: '' };
+    globalThis.setTimeout = (fn, _ms) => { fn(); return 0; };
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      posted.push({ url, body });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ bet: { client_request_id: body.client_request_id }, balances: {} }),
+      };
+    };
+    try {
+      saveBtn.dispatch('click');
+      await new Promise(resolve => queueMicrotask(resolve));
+      await new Promise(resolve => queueMicrotask(resolve));
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.location = prevLocation;
+      globalThis.setTimeout = prevSetTimeout;
+    }
+
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].url, '/api/app/bets');
+    // Pôvodné scannerRow.legs = [MonacoBet (12.2 € @ 2.05 = 25.01 €), Fortuna (12.8 € @ 2.15 = 27.52 €)]
+    assert.deepEqual(posted[0].body.stakes_eur, [12.2, 12.8]);
+    assert.deepEqual(posted[0].body.calc.payouts_eur, [25.01, 27.52]);
+
+    // Scenár B: pôvodný neusporiadaný row + opts.orderedLegs z orderLegsForStorno(row)
+    const rawRow = {
+      deadline: Date.now() / 1000 + 600,
+      payout_basis: 'market_outcomes',
+      scannerRow,
+      legs: [monacoLeg, fortunaLeg],
+    };
+    const rootB = doc.createElement('div');
+    calculator(rootB, rawRow, false, {
+      policy: { stake: 25, leg_limit: 15 },
+      orderedLegs: [
+        { order: 1, legIndex: 1, leg: fortunaLeg },
+        { order: 2, legIndex: 0, leg: monacoLeg },
+      ],
+      initialMode: 'recalc',
+    });
+
+    const optRowsB = rootB.find(el => el.classList.contains('p-calc-optimizer'))
+      .findAll(el => el.classList.contains('calc-row') && !el.classList.contains('muted'));
+    assert.equal(optRowsB[0].dataset.bookmaker, 'FortunaSK');
+    assert.equal(optRowsB[0].dataset.origLegIndex, '1');
+    assert.equal(optRowsB[1].dataset.bookmaker, 'MonacoBetSK');
+    assert.equal(optRowsB[1].dataset.origLegIndex, '0');
+
+    const recPaneB = rootB.find(el => el.classList.contains('p-calc-recalc'));
+    assert.equal(recPaneB.find(el => el.tagName === 'SELECT' && el.getAttribute('aria-label') === 'Stávkovka 1. nohy').value, 'FortunaSK');
+    assert.equal(recPaneB.find(el => el.tagName === 'SELECT' && el.getAttribute('aria-label') === 'Stávkovka 2. nohy').value, 'MonacoBetSK');
   });
 });

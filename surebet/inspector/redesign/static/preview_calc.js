@@ -1,6 +1,10 @@
 import { api, bookKey, btn, fmt, h, ico, render, shared, toast } from './core.js';
 import { evaluate, fromCents, idealStakes, linkedStakes, suggest, supports, toCents, validPrices } from './optimizer.js';
 
+export const MAX_STAKE_EUR = 1_000_000;
+export const MAX_STAKE_CENTS = 100_000_000;
+export const MAX_PRICE = 100_000;
+
 export const DEFAULT_EXECUTION_POLICY = Object.freeze({
   stake: 25,
   leg_limit: 15,
@@ -47,9 +51,11 @@ const STANDALONE_EXAMPLES = Object.freeze([
   }),
 ]);
 
-const euros = cents => fmt.eur(fromCents(cents));
-const field = (label, value, max = 1000000) => h('input', { type: 'number', inputmode: 'decimal',
+const euros = cents => (Number.isFinite(cents) ? fmt.eur(fromCents(cents)) : '–');
+const field = (label, value, max = MAX_STAKE_EUR) => h('input', { type: 'number', inputmode: 'decimal',
   min: 0.01, max, step: 0.01, value, 'aria-label': label });
+
+const POLICY_CAP_KEYS = ['stake', 'leg_limit', 'daily_cap'];
 
 function mergePolicy(rawPolicy) {
   const out = { ...DEFAULT_EXECUTION_POLICY };
@@ -59,6 +65,184 @@ function mergePolicy(rawPolicy) {
     }
   }
   return out;
+}
+
+/**
+ * Safely parse a EUR stake/cap input into integer cents without ever passing
+ * scientific notation, non-finite numbers, or unsafe values to `calcApi.parseCents` / `BigInt`.
+ */
+function parseSafeCents(raw, calcApi, { allowZero = false, maxCents = MAX_STAKE_CENTS } = {}) {
+  const maxEur = maxCents / 100;
+  if (raw == null || typeof raw === 'boolean' || typeof raw === 'symbol' || typeof raw === 'object') {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (typeof raw === 'bigint') {
+    if (raw < 0n || (!allowZero && raw === 0n)) return { ok: false, reason: 'invalid' };
+    if (raw > BigInt(Math.floor(maxEur))) return { ok: false, reason: 'range' };
+    const cents = Number(raw) * 100;
+    return Number.isSafeInteger(cents) && cents <= maxCents
+      ? { ok: true, cents }
+      : { ok: false, reason: 'range' };
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return { ok: false, reason: 'invalid' };
+    if (raw < 0 || (!allowZero && raw <= 0)) return { ok: false, reason: 'invalid' };
+    if (raw > maxEur) return { ok: false, reason: 'range' };
+    if (raw === 0 || raw < 0.01) return allowZero ? { ok: true, cents: 0 } : { ok: false, reason: 'invalid' };
+    let cents;
+    try {
+      cents = typeof calcApi?.parseCents === 'function'
+        ? calcApi.parseCents(raw)
+        : Math.floor(raw * 100 + 1e-9);
+    } catch {
+      return { ok: false, reason: 'invalid' };
+    }
+    if (!Number.isSafeInteger(cents) || cents < 0 || (!allowZero && cents <= 0) || cents > maxCents) {
+      return { ok: false, reason: cents > maxCents ? 'range' : 'invalid' };
+    }
+    return { ok: true, cents };
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim().replace(/\s+/g, '');
+    if (!s) return { ok: false, reason: 'empty' };
+    if (/[eE]/.test(s)) return { ok: false, reason: 'invalid' };
+    const m = /^(\d+)(?:[.,](\d*))?$/.exec(s);
+    if (!m) return { ok: false, reason: 'invalid' };
+    const intStr = m[1].replace(/^0+(?=\d)/, '');
+    const fracStr = m[2] || '';
+    const maxIntDigits = String(Math.floor(maxEur)).length;
+    if (intStr.length > maxIntDigits) return { ok: false, reason: 'range' };
+    const intVal = Number(intStr);
+    if (!Number.isSafeInteger(intVal) || intVal > maxEur) return { ok: false, reason: 'range' };
+    if (intVal === maxEur && /[1-9]/.test(fracStr)) return { ok: false, reason: 'range' };
+    const normalized = fracStr ? `${intStr}.${fracStr.slice(0, 2)}` : intStr;
+    let cents;
+    try {
+      cents = typeof calcApi?.parseCents === 'function'
+        ? calcApi.parseCents(normalized)
+        : (intVal * 100 + Number((fracStr + '00').slice(0, 2)));
+    } catch {
+      return { ok: false, reason: 'invalid' };
+    }
+    if (!Number.isSafeInteger(cents) || cents < 0 || (!allowZero && cents <= 0) || cents > maxCents) {
+      return { ok: false, reason: cents > maxCents ? 'range' : 'invalid' };
+    }
+    return { ok: true, cents };
+  }
+  return { ok: false, reason: 'invalid' };
+}
+
+/**
+ * Safely parse a decimal odd (> 1 and <= MAX_PRICE), rejecting scientific notation
+ * and non-finite inputs before calling `calcApi.parsePrice` / `BigInt`.
+ */
+function parseSafePrice(raw, calcApi) {
+  if (raw == null || typeof raw === 'boolean' || typeof raw === 'symbol' || typeof raw === 'object') {
+    return null;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 1 || raw > MAX_PRICE) return null;
+    try {
+      const p = typeof calcApi?.parsePrice === 'function' ? calcApi.parsePrice(raw) : raw;
+      return Number.isFinite(p) && p > 1 && p <= MAX_PRICE ? p : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim().replace(/\s+/g, '');
+    if (!s || /[eE]/.test(s)) return null;
+    const m = /^(\d+)(?:[.,](\d+))?$/.exec(s);
+    if (!m) return null;
+    const intStr = m[1].replace(/^0+(?=\d)/, '');
+    const fracStr = m[2] || '';
+    if (intStr.length > String(MAX_PRICE).length) return null;
+    const intVal = Number(intStr);
+    if (!Number.isSafeInteger(intVal) || intVal > MAX_PRICE) return null;
+    if (intVal === MAX_PRICE && /[1-9]/.test(fracStr)) return null;
+    const bounded = fracStr.length > 20 ? `${intStr}.${fracStr.slice(0, 20)}` : `${intStr}${fracStr ? `.${fracStr}` : ''}`;
+    try {
+      const p = typeof calcApi?.parsePrice === 'function' ? calcApi.parsePrice(bounded) : Number(bounded);
+      return Number.isFinite(p) && p > 1 && p <= MAX_PRICE ? p : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseSafePolicy(rawPolicy, calcApi) {
+  const merged = mergePolicy(rawPolicy);
+  const sanitized = { ...merged };
+  for (const key of POLICY_CAP_KEYS) {
+    const val = merged[key];
+    if (val == null || val === '' || (typeof val === 'string' && val.trim() === '')) {
+      sanitized[key] = 0;
+      continue;
+    }
+    const parsed = parseSafeCents(val, calcApi, { allowZero: true, maxCents: MAX_STAKE_CENTS });
+    if (!parsed.ok) {
+      return { ok: false, policy: sanitized, invalidField: key };
+    }
+    sanitized[key] = parsed.cents / 100;
+  }
+  return { ok: true, policy: sanitized, invalidField: null };
+}
+
+function normalizeOrigIndices(rawIndices, count) {
+  if (!Number.isInteger(count) || count <= 0) return [];
+  if (Array.isArray(rawIndices) && rawIndices.length === count) {
+    const seen = new Set();
+    let valid = true;
+    for (const idx of rawIndices) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= count || seen.has(idx)) {
+        valid = false;
+        break;
+      }
+      seen.add(idx);
+    }
+    if (valid) return rawIndices.slice();
+  }
+  return Array.from({ length: count }, (_, i) => i);
+}
+
+/**
+ * Remap an array ordered by displayed (storno) leg index back to original `row.scannerRow.legs` order.
+ * `origIndices[displayIdx]` is the original leg index in `scannerRow.legs`.
+ */
+export function remapStakesToOrigOrder(values, origIndices) {
+  if (!Array.isArray(values)) return [];
+  const norm = normalizeOrigIndices(origIndices, values.length);
+  const out = new Array(values.length);
+  for (let displayIdx = 0; displayIdx < values.length; displayIdx++) {
+    out[norm[displayIdx]] = values[displayIdx];
+  }
+  return out;
+}
+
+function resolveCalcRow(row, opts) {
+  if (!row) return { displayRow: null, origIndices: [] };
+  const baseLegs = Array.isArray(row.legs) ? row.legs : [];
+  if (Array.isArray(opts?.orderedLegs) && opts.orderedLegs.length > 0) {
+    const wrapped = opts.orderedLegs.every(item => item && typeof item === 'object' && item.leg && typeof item.leg === 'object');
+    const orderedLegs = wrapped ? opts.orderedLegs.map(item => item.leg) : opts.orderedLegs.slice();
+    let inferredIndices = null;
+    if (wrapped && opts.orderedLegs.every(item => Number.isInteger(item.legIndex))) {
+      inferredIndices = opts.orderedLegs.map(item => item.legIndex);
+    } else if (!wrapped && baseLegs.length === orderedLegs.length) {
+      const idxByRef = orderedLegs.map(leg => baseLegs.indexOf(leg));
+      if (idxByRef.every(i => i >= 0) && new Set(idxByRef).size === orderedLegs.length) {
+        inferredIndices = idxByRef;
+      }
+    }
+    const origIndices = normalizeOrigIndices(opts?.origIndices ?? inferredIndices, orderedLegs.length);
+    return {
+      displayRow: { ...row, legs: orderedLegs },
+      origIndices,
+    };
+  }
+  const origIndices = normalizeOrigIndices(opts?.origIndices, baseLegs.length);
+  return { displayRow: row, origIndices };
 }
 
 function canonicalBookId(name, calcApi = globalThis.SurebetExecution?.calc) {
@@ -83,15 +267,21 @@ function bookMeta(name, calcApi) {
   };
 }
 
+function fmtEurSafe(cents, calcApi) {
+  if (cents == null || !Number.isFinite(cents)) return '–';
+  return typeof calcApi?.fmtEUR === 'function' ? calcApi.fmtEUR(cents) : euros(cents);
+}
+
 function fmtSignedEur(cents, calcApi) {
   if (cents == null || !Number.isFinite(cents)) return '–';
-  const txt = typeof calcApi?.fmtEUR === 'function' ? calcApi.fmtEUR(cents) : euros(cents);
+  const txt = fmtEurSafe(cents, calcApi);
   return cents > 0 ? `+${txt}` : txt;
 }
 
 function fmtPriceInput(price, calcApi) {
+  if (!Number.isFinite(price) || price <= 1 || price > MAX_PRICE) return '';
   if (typeof calcApi?.fmtPrice === 'function') return calcApi.fmtPrice(price);
-  return Number.isFinite(price) && price > 1 ? String(price).replace('.', ',') : '';
+  return String(price).replace('.', ',');
 }
 
 function invalidPlan(error, extra = {}) {
@@ -129,11 +319,18 @@ export function recalcExecutionPlan(input, calcApi = globalThis.SurebetExecution
     return invalidPlan('Prepočet podporuje práve 2 nohy.');
   }
 
-  const policy = mergePolicy(input?.policy);
-  const cap = calcApi.capsWhole(policy);
   const anchorIndex = input?.anchorIndex === 1 ? 1 : 0;
   const partnerIndex = 1 - anchorIndex;
   const leg1Mode = input?.leg1Mode === 'accepted' ? 'accepted' : 'cap';
+
+  const parsedPolicy = parseSafePolicy(input?.policy, calcApi);
+  if (!parsedPolicy.ok) {
+    return invalidPlan('Zadajte platný limit do 1 000 000 €.', {
+      anchorIndex, partnerIndex, leg1Mode,
+    });
+  }
+  const policy = parsedPolicy.policy;
+  const cap = calcApi.capsWhole(policy);
 
   const pairRisk = typeof calcApi.evaluatePairRisk === 'function'
     ? calcApi.evaluatePairRisk(legs, policy)
@@ -146,40 +343,65 @@ export function recalcExecutionPlan(input, calcApi = globalThis.SurebetExecution
       ? input.livePrices[i]
       : legs[i]?.price
   ));
-  const prices = rawPrices.map(p => calcApi.parsePrice(p));
+  const prices = rawPrices.map(p => parseSafePrice(p, calcApi));
   if (prices[0] == null || prices[1] == null) {
-    return invalidPlan('Zadajte oba kurzy vyššie ako 1.', {
+    return invalidPlan('Zadajte oba kurzy vyššie ako 1 (max. 100 000).', {
       anchorIndex, partnerIndex, leg1Mode, caps: cap, pairBlocks, pairWarnings,
     });
   }
 
-  const parsedAnchorCents = calcApi.parseCents(input?.anchorStakeInput);
-  if (parsedAnchorCents == null || parsedAnchorCents <= 0) {
-    return invalidPlan(`Zadajte kladný vklad pre ${anchorIndex + 1}. nohu.`, {
+  const parsedAnchor = parseSafeCents(input?.anchorStakeInput, calcApi, { allowZero: false, maxCents: MAX_STAKE_CENTS });
+  if (!parsedAnchor.ok) {
+    return invalidPlan('Zadajte kladný vklad do 1 000 000 €.', {
+      anchorIndex, partnerIndex, leg1Mode, prices, caps: cap, pairBlocks, pairWarnings,
+    });
+  }
+  const parsedAnchorCents = parsedAnchor.cents;
+
+  let stakesCents;
+  let scenarioNetsCents;
+  let worstNetCents;
+  try {
+    if (leg1Mode === 'accepted') {
+      stakesCents = calcApi.fitFixed(anchorIndex, parsedAnchorCents, prices, cap);
+    } else {
+      const anchorWholeEuros = calcApi.wholeEuros(parsedAnchorCents);
+      if (!Number.isSafeInteger(anchorWholeEuros) || anchorWholeEuros < 1 || anchorWholeEuros > MAX_STAKE_EUR) {
+        return invalidPlan('Znížený limit musí byť aspoň 1 € (celé eurá, max. 1 000 000 €).', {
+          anchorIndex, partnerIndex, leg1Mode, prices, caps: cap, pairBlocks, pairWarnings,
+        });
+      }
+      stakesCents = calcApi.fitSuggested(anchorIndex, anchorWholeEuros, prices, cap);
+    }
+
+    if (!Array.isArray(stakesCents) || stakesCents.length !== 2
+        || !stakesCents.every(v => Number.isSafeInteger(v) && v >= 0)) {
+      return invalidPlan('Zadajte kladný vklad do 1 000 000 €.', {
+        anchorIndex, partnerIndex, leg1Mode, prices, caps: cap, pairBlocks, pairWarnings,
+      });
+    }
+
+    scenarioNetsCents = calcApi.scenarioNets(stakesCents[0], prices[0], stakesCents[1], prices[1]);
+    worstNetCents = scenarioNetsCents
+      ? calcApi.worstNetCents(stakesCents[0], prices[0], stakesCents[1], prices[1])
+      : null;
+  } catch {
+    return invalidPlan('Zadajte kladný vklad do 1 000 000 €.', {
       anchorIndex, partnerIndex, leg1Mode, prices, caps: cap, pairBlocks, pairWarnings,
     });
   }
 
-  let stakesCents;
-  if (leg1Mode === 'accepted') {
-    stakesCents = calcApi.fitFixed(anchorIndex, parsedAnchorCents, prices, cap);
-  } else {
-    const anchorWholeEuros = calcApi.wholeEuros(parsedAnchorCents);
-    if (anchorWholeEuros < 1) {
-      return invalidPlan('Znížený limit musí byť aspoň 1 € (celé eurá).', {
-        anchorIndex, partnerIndex, leg1Mode, prices, caps: cap, pairBlocks, pairWarnings,
-      });
-    }
-    stakesCents = calcApi.fitSuggested(anchorIndex, anchorWholeEuros, prices, cap);
-  }
-
   const pairedWholeEuros = Math.max(0, Math.round((stakesCents[partnerIndex] || 0) / 100));
   const totalCents = (stakesCents[0] || 0) + (stakesCents[1] || 0);
-  const scenarioNetsCents = calcApi.scenarioNets(stakesCents[0], prices[0], stakesCents[1], prices[1]);
-  const worstNetCents = scenarioNetsCents
-    ? calcApi.worstNetCents(stakesCents[0], prices[0], stakesCents[1], prices[1])
-    : null;
-  const roiPct = worstNetCents != null && totalCents > 0 ? (worstNetCents / totalCents) * 100 : null;
+  if (!Number.isSafeInteger(totalCents) || !Number.isSafeInteger(pairedWholeEuros)
+      || (scenarioNetsCents && !scenarioNetsCents.every(Number.isSafeInteger))
+      || (worstNetCents != null && !Number.isSafeInteger(worstNetCents))) {
+    return invalidPlan('Zadajte kladný vklad do 1 000 000 €.', {
+      anchorIndex, partnerIndex, leg1Mode, prices, caps: cap, pairBlocks, pairWarnings,
+    });
+  }
+  const rawRoi = worstNetCents != null && totalCents > 0 ? (worstNetCents / totalCents) * 100 : null;
+  const roiPct = rawRoi != null && Number.isFinite(rawRoi) ? rawRoi : null;
 
   const legCapCents = Number.isFinite(cap.legCapEuros) ? cap.legCapEuros * 100 : Infinity;
   const overCapFixed = leg1Mode === 'accepted' && (
@@ -206,15 +428,15 @@ export function recalcExecutionPlan(input, calcApi = globalThis.SurebetExecution
     verdictTone = 'bad';
     verdictLabel = `Stornovať ${anchorNum}. nohu`;
     if (overCapFixed && (pairedWholeEuros <= 0 || worstNetCents == null)) {
-      verdictDetail = `Prijatý vklad ${calcApi.fmtEUR(stakesCents[anchorIndex])} prekračuje limit a pre ${partnerNum}. nohu nezostáva miesto — stornujte ${anchorNum}. nohu v okne.`;
+      verdictDetail = `Prijatý vklad ${fmtEurSafe(stakesCents[anchorIndex], calcApi)} prekračuje limit a pre ${partnerNum}. nohu nezostáva miesto — stornujte ${anchorNum}. nohu v okne.`;
     } else if (overCapFixed) {
-      verdictDetail = `Prijatý vklad ${calcApi.fmtEUR(stakesCents[anchorIndex])} prekračuje nastavený limit — stornujte ${anchorNum}. nohu v okne.`;
+      verdictDetail = `Prijatý vklad ${fmtEurSafe(stakesCents[anchorIndex], calcApi)} prekračuje nastavený limit — stornujte ${anchorNum}. nohu v okne.`;
     } else if (pairedWholeEuros <= 0 || worstNetCents == null) {
       verdictDetail = `Pod nastaveným limitom nezostáva miesto pre ${partnerNum}. nohu — stornujte ${anchorNum}. nohu v okne.`;
     } else if (worstNetCents < 0) {
-      verdictDetail = `Pri novom kurze je garantovaná strata ${calcApi.fmtEUR(worstNetCents)} — stornujte ${anchorNum}. nohu v okne.`;
+      verdictDetail = `Pri novom kurze je garantovaná strata ${fmtEurSafe(worstNetCents, calcApi)} — stornujte ${anchorNum}. nohu v okne.`;
     } else {
-      verdictDetail = `Pri novom kurze je minimálny zisk ${calcApi.fmtEUR(0)} — zvážte storno ${anchorNum}. nohy v okne.`;
+      verdictDetail = `Pri novom kurze je minimálny zisk ${fmtEurSafe(0, calcApi)} — zvážte storno ${anchorNum}. nohy v okne.`;
     }
   } else if (leg1Mode === 'cap' && (worstNetCents == null || worstNetCents <= 0)) {
     verdict = 'cancel_none';
@@ -223,15 +445,15 @@ export function recalcExecutionPlan(input, calcApi = globalThis.SurebetExecution
     if (pairedWholeEuros <= 0 || worstNetCents == null) {
       verdictDetail = `V rámci nastavených limitov nie je možné zostaviť ${partnerNum}. nohu za celé eurá — nepodávajte.`;
     } else if (worstNetCents < 0) {
-      verdictDetail = `Pri celoeurovom vklade je garantovaná strata ${calcApi.fmtEUR(worstNetCents)} — nepodávajte.`;
+      verdictDetail = `Pri celoeurovom vklade je garantovaná strata ${fmtEurSafe(worstNetCents, calcApi)} — nepodávajte.`;
     } else {
-      verdictDetail = `Pri celoeurovom vklade je minimálny zisk ${calcApi.fmtEUR(0)} — nepodávajte.`;
+      verdictDetail = `Pri celoeurovom vklade je minimálny zisk ${fmtEurSafe(0, calcApi)} — nepodávajte.`;
     }
   } else {
     verdict = 'continue';
     verdictTone = pairWarnings.length > 0 ? 'warn' : 'ok';
     verdictLabel = 'Pokračovať';
-    verdictDetail = `Podajte ${partnerNum}. nohu za ${pairedWholeEuros} € · min. zisk +${calcApi.fmtEUR(worstNetCents)}`;
+    verdictDetail = `Podajte ${partnerNum}. nohu za ${pairedWholeEuros} € · min. zisk +${fmtEurSafe(worstNetCents, calcApi)}`;
   }
 
   return {
@@ -268,13 +490,16 @@ function split(prices, budgetC) {
   return stakes;
 }
 
-async function record(button, row, result) {
-  if (row.deadline <= Date.now() / 1000 || button.disabled) return;
+async function record(button, row, result, origIndices = null) {
+  if (!row || !result || !row.scannerRow || row.deadline <= Date.now() / 1000 || button.disabled) return;
   button.disabled = true;
   const raw = row.scannerRow;
+  const hasOrigMap = Array.isArray(origIndices) && origIndices.length === result.stakes.length;
+  const orderedStakes = hasOrigMap ? remapStakesToOrigOrder(result.stakes, origIndices) : result.stakes;
+  const orderedPayouts = hasOrigMap ? remapStakesToOrigOrder(result.payouts, origIndices) : result.payouts;
   const payload = {
-    client_request_id: crypto.randomUUID(), stakes_eur: result.stakes.map(fromCents),
-    calc: { basis: 'market_outcomes', payouts_eur: result.payouts.map(fromCents), total_eur: result.total / 100,
+    client_request_id: crypto.randomUUID(), stakes_eur: orderedStakes.map(fromCents),
+    calc: { basis: 'market_outcomes', payouts_eur: orderedPayouts.map(fromCents), total_eur: result.total / 100,
       worst_eur: result.worst / 100, profit_eur: result.profit / 100, roi_pct: result.roi },
     opportunity: { key: raw.key, episode: raw.first_seen, market: raw.market, start: raw.start, legs: raw.legs, raw },
   };
@@ -294,16 +519,22 @@ async function record(button, row, result) {
 function buildRecalcPane(row, opts = {}) {
   const calcApi = opts?.calcApi || globalThis.SurebetExecution?.calc;
   const policy = mergePolicy(opts?.policy);
+  const initPol = parseSafePolicy(policy, calcApi);
+  const safeInitPolicy = initPol.ok ? initPol.policy : DEFAULT_EXECUTION_POLICY;
   const initialCaps = typeof calcApi?.capsWhole === 'function'
-    ? calcApi.capsWhole(policy)
+    ? calcApi.capsWhole(safeInitPolicy)
     : { legCapEuros: 15, totalCapEuros: 25, totalCapCents: 2500 };
 
   const initialLeg0Stake = (() => {
     if (!row) return '4';
     const s = Number(row.legs[0]?.stake);
-    if (!Number.isFinite(s) || s < 1) return String(Math.min(10, Number.isFinite(initialCaps.legCapEuros) ? initialCaps.legCapEuros : 10));
-    const room = Number.isFinite(initialCaps.totalCapEuros) ? Math.max(1, initialCaps.totalCapEuros - 1) : Infinity;
-    return String(Math.max(1, Math.min(Math.floor(s), initialCaps.legCapEuros, room)));
+    if (!Number.isFinite(s) || s < 1) {
+      return String(Math.min(10, Number.isFinite(initialCaps.legCapEuros) ? initialCaps.legCapEuros : 10));
+    }
+    const cappedStake = Math.min(Math.floor(s), MAX_STAKE_EUR);
+    const room = Number.isFinite(initialCaps.totalCapEuros) ? Math.max(1, initialCaps.totalCapEuros - 1) : MAX_STAKE_EUR;
+    const legCap = Number.isFinite(initialCaps.legCapEuros) ? initialCaps.legCapEuros : MAX_STAKE_EUR;
+    return String(Math.max(1, Math.min(cappedStake, legCap, room)));
   })();
 
   const state = {
@@ -363,8 +594,8 @@ function buildRecalcPane(row, opts = {}) {
   const leg1Meta = h('div', { class: 'p-calc-leg-meta' });
 
   // Policy strip (editable in standalone, compact read-only in inline)
-  const totalCapInput = !row ? textInput('Celkový maximálny vklad (€)', policy.stake ? String(policy.stake) : '', '25') : null;
-  const legCapInput = !row ? textInput('Maximálny vklad na nohu (€)', policy.leg_limit ? String(policy.leg_limit) : '', '15') : null;
+  const totalCapInput = !row ? textInput('Celkový maximálny vklad (€)', safeInitPolicy.stake ? String(safeInitPolicy.stake) : '', '25') : null;
+  const legCapInput = !row ? textInput('Maximálny vklad na nohu (€)', safeInitPolicy.leg_limit ? String(safeInitPolicy.leg_limit) : '', '15') : null;
   const policyStrip = h('div', { class: 'p-calc-policy' });
 
   // Standalone quick example chips
@@ -384,9 +615,24 @@ function buildRecalcPane(row, opts = {}) {
 
   const output = h('div', { class: 'p-calc-output', 'aria-live': 'polite' });
 
+  function renderInvalidOutput(message) {
+    partnerStakeVal.textContent = '–';
+    partnerStakeVal.className = 'p-calc-paired-val is-muted';
+    render(output,
+      h('div', { class: 'p-calc-verdict p-tone-warn', dataset: { verdict: 'invalid' } },
+        h('div', { class: 'p-calc-verdict-top' },
+          h('span', { class: 'p-calc-verdict-title' }, ico('info', { size: 17 }), h('strong', message)))));
+  }
+
   function syncPolicyText() {
     if (!row) return;
-    const cap = typeof calcApi?.capsWhole === 'function' ? calcApi.capsWhole(policy) : initialCaps;
+    const liveCalcApi = opts?.calcApi || globalThis.SurebetExecution?.calc;
+    const parsedPol = parseSafePolicy(policy, liveCalcApi);
+    if (!parsedPol.ok) {
+      render(policyStrip, ico('shield', { size: 14 }), h('span', 'Limity: neplatná hodnota'));
+      return;
+    }
+    const cap = typeof liveCalcApi?.capsWhole === 'function' ? liveCalcApi.capsWhole(parsedPol.policy) : initialCaps;
     const parts = [];
     if (Number.isFinite(cap.totalCapEuros)) parts.push(`Celkom max ${cap.totalCapEuros} €`);
     if (Number.isFinite(cap.legCapEuros)) parts.push(`Noha max ${cap.legCapEuros} €`);
@@ -397,17 +643,16 @@ function buildRecalcPane(row, opts = {}) {
 
   if (!row) {
     const syncStandalonePolicy = () => {
-      const apiRef = opts?.calcApi || globalThis.SurebetExecution?.calc;
-      const parsePol = (v, prev) => {
-        const s = String(v ?? '').trim();
-        if (!s) return 0;
-        const c = typeof apiRef?.parseCents === 'function' ? apiRef.parseCents(s) : null;
-        return c != null ? c / 100 : prev;
-      };
-      policy.stake = parsePol(totalCapInput.value, policy.stake);
-      policy.leg_limit = parsePol(legCapInput.value, policy.leg_limit);
-      state.activeExample = null;
-      recompute();
+      try {
+        const totalRaw = String(totalCapInput.value ?? '').trim();
+        const legRaw = String(legCapInput.value ?? '').trim();
+        policy.stake = totalRaw === '' ? 0 : totalRaw;
+        policy.leg_limit = legRaw === '' ? 0 : legRaw;
+        state.activeExample = null;
+        recompute();
+      } catch {
+        renderInvalidOutput('Zadajte platný limit do 1 000 000 €.');
+      }
     };
     totalCapInput.oninput = syncStandalonePolicy;
     legCapInput.oninput = syncStandalonePolicy;
@@ -415,7 +660,8 @@ function buildRecalcPane(row, opts = {}) {
       h('span', { class: 'p-calc-policy-title' }, ico('shield', { size: 14 }), 'Limity'),
       h('label', { class: 'p-calc-policy-field' }, h('span', 'Celkom max (€)'), totalCapInput),
       h('label', { class: 'p-calc-policy-field' }, h('span', 'Noha max (€)'), legCapInput),
-      policy.daily_cap > 0 && h('span', { class: 'p-calc-policy-note' }, `Denný strop ${policy.daily_cap} €`));
+      Number.isFinite(safeInitPolicy.daily_cap) && safeInitPolicy.daily_cap > 0
+        && h('span', { class: 'p-calc-policy-note' }, `Denný strop ${safeInitPolicy.daily_cap} €`));
   } else {
     syncPolicyText();
   }
@@ -448,135 +694,139 @@ function buildRecalcPane(row, opts = {}) {
     recompute();
   }
 
-  function setLeg1Mode(nextMode) {
-    state.leg1Mode = nextMode === 'accepted' ? 'accepted' : 'cap';
-    state.activeExample = null;
-    recompute();
-  }
+  const safeRecompute = fn => () => {
+    try {
+      if (fn) fn();
+      recompute();
+    } catch {
+      renderInvalidOutput('Zadajte platné kurzy a kladný vklad do 1 000 000 €.');
+    }
+  };
 
-  modeBtnCap.onclick = () => setLeg1Mode('cap');
-  modeBtnAcc.onclick = () => setLeg1Mode('accepted');
+  modeBtnCap.onclick = safeRecompute(() => { state.leg1Mode = 'cap'; state.activeExample = null; });
+  modeBtnAcc.onclick = safeRecompute(() => { state.leg1Mode = 'accepted'; state.activeExample = null; });
 
-  book0.onchange = () => { state.legs[0].bookmaker = book0.value; state.activeExample = null; recompute(); };
-  book1.onchange = () => { state.legs[1].bookmaker = book1.value; state.activeExample = null; recompute(); };
-  price0.oninput = () => { state.legs[0].priceInput = price0.value; state.activeExample = null; recompute(); };
-  price1.oninput = () => { state.legs[1].priceInput = price1.value; state.activeExample = null; recompute(); };
-  stake0.oninput = () => { state.anchorStakeInput = stake0.value; state.activeExample = null; recompute(); };
+  book0.onchange = safeRecompute(() => { state.legs[0].bookmaker = book0.value; state.activeExample = null; });
+  book1.onchange = safeRecompute(() => { state.legs[1].bookmaker = book1.value; state.activeExample = null; });
+  price0.oninput = safeRecompute(() => { state.legs[0].priceInput = price0.value; state.activeExample = null; });
+  price1.oninput = safeRecompute(() => { state.legs[1].priceInput = price1.value; state.activeExample = null; });
+  stake0.oninput = safeRecompute(() => { state.anchorStakeInput = stake0.value; state.activeExample = null; });
 
   function recompute() {
-    const liveCalcApi = opts?.calcApi || globalThis.SurebetExecution?.calc;
-    const isAcc = state.leg1Mode === 'accepted';
-    modeBtnCap.setAttribute('aria-pressed', String(!isAcc));
-    modeBtnAcc.setAttribute('aria-pressed', String(isAcc));
-    if (!isAcc) {
-      modeBtnCap.setAttribute('aria-current', 'true');
-      modeBtnAcc.removeAttribute('aria-current');
-    } else {
-      modeBtnAcc.setAttribute('aria-current', 'true');
-      modeBtnCap.removeAttribute('aria-current');
+    try {
+      const liveCalcApi = opts?.calcApi || globalThis.SurebetExecution?.calc;
+      const isAcc = state.leg1Mode === 'accepted';
+      modeBtnCap.setAttribute('aria-pressed', String(!isAcc));
+      modeBtnAcc.setAttribute('aria-pressed', String(isAcc));
+      if (!isAcc) {
+        modeBtnCap.setAttribute('aria-current', 'true');
+        modeBtnAcc.removeAttribute('aria-current');
+      } else {
+        modeBtnAcc.setAttribute('aria-current', 'true');
+        modeBtnCap.removeAttribute('aria-current');
+      }
+
+      stake0LabelText.textContent = isAcc ? 'Prijatý vklad (€)' : 'Znížený limit (€)';
+      stake0.placeholder = isAcc ? 'napr. 4,13' : 'napr. 4';
+      stake0.setAttribute('aria-label', isAcc ? 'Prijatý vklad 1. nohy (€)' : 'Znížený limit 1. nohy (€)');
+      leg0Badge.textContent = isAcc ? 'Už prijatá · presne' : 'Kotva · celé €';
+      leg0Badge.className = `p-calc-role ${isAcc ? 'is-accepted' : ''}`.trim();
+
+      for (const chip of chipButtons) {
+        chip.classList.toggle('on', chip.dataset.example === state.activeExample);
+      }
+
+      leg0Sel.textContent = state.legs[0].selection || '';
+      leg0Sel.hidden = !state.legs[0].selection;
+      leg1Sel.textContent = state.legs[1].selection || '';
+      leg1Sel.hidden = !state.legs[1].selection;
+
+      const meta0 = bookMeta(state.legs[0].bookmaker, liveCalcApi);
+      const meta1 = bookMeta(state.legs[1].bookmaker, liveCalcApi);
+
+      const plan = recalcExecutionPlan({
+        legs: state.legs.map(l => {
+          const m = bookMeta(l.bookmaker, liveCalcApi);
+          return {
+            bookmaker: m.id,
+            price: l.priceInput,
+            stornoMinutes: m.stornoMinutes,
+            stornoOnline: m.stornoOnline,
+          };
+        }),
+        policy,
+        anchorIndex: 0,
+        leg1Mode: state.leg1Mode,
+        anchorStakeInput: state.anchorStakeInput,
+        livePrices: [state.legs[0].priceInput, state.legs[1].priceInput],
+      }, liveCalcApi);
+
+      const leg0Hints = [`${meta0.label}: ${meta0.stornoShort}`];
+      if (plan.valid && plan.anchorClamped) {
+        leg0Hints.push(`počítam s ${Math.round(plan.stakesCents[0] / 100)} €`);
+      } else if (plan.valid && plan.overCapFixed) {
+        leg0Hints.push('nad limitom — ponechané v plnej sume');
+      }
+      leg0Meta.textContent = leg0Hints.join(' · ');
+      leg0Meta.className = `p-calc-leg-meta ${plan.overCapFixed ? 'is-bad' : ''}`.trim();
+      leg1Meta.textContent = `${meta1.label}: ${meta1.stornoShort}`;
+
+      partnerStakeVal.textContent = plan.valid && plan.pairedWholeEuros > 0
+        ? `${plan.pairedWholeEuros} €`
+        : '–';
+      partnerStakeVal.className = `p-calc-paired-val ${plan.valid && plan.verdict === 'continue' ? 'is-ok' : 'is-muted'}`;
+
+      if (!plan.valid) {
+        renderInvalidOutput(plan.error);
+        return;
+      }
+
+      const iconName = plan.verdictTone === 'ok' ? 'check' : 'warn';
+      const netClass = c => (c == null ? '' : c > 0 ? 'pos' : c < 0 ? 'neg' : '');
+      const fmtNet = c => fmtSignedEur(c, liveCalcApi);
+      const fmtStake = c => fmtEurSafe(c, liveCalcApi);
+
+      const nowrap = txt => h('span', { class: 'p-calc-nowrap' }, txt);
+      const verdictCard = h('div', {
+        class: `p-calc-verdict p-tone-${plan.verdictTone}`,
+        dataset: { verdict: plan.verdict },
+      },
+        h('div', { class: 'p-calc-verdict-top' },
+          h('span', { class: 'p-calc-verdict-title' },
+            ico(iconName, { size: 18 }),
+            h('strong', plan.verdictLabel)),
+          plan.verdict === 'continue' && plan.pairedWholeEuros > 0 && h('span', { class: 'p-calc-verdict-pill' },
+            `2. noha: ${plan.pairedWholeEuros} €`)),
+        h('p', { class: 'p-calc-verdict-detail' }, plan.verdictDetail),
+        plan.scenarioNetsCents && h('div', { class: 'p-calc-scenarios' },
+          h('div', { class: 'p-calc-metric' },
+            h('small', { title: `Ak vyhrá 1. noha (${meta0.label})` }, `1. noha (${meta0.label})`),
+            h('strong', { class: netClass(plan.scenarioNetsCents[0]) }, nowrap(fmtNet(plan.scenarioNetsCents[0])))),
+          h('div', { class: 'p-calc-metric' },
+            h('small', { title: `Ak vyhrá 2. noha (${meta1.label})` }, `2. noha (${meta1.label})`),
+            h('strong', { class: netClass(plan.scenarioNetsCents[1]) }, nowrap(fmtNet(plan.scenarioNetsCents[1])))),
+          h('div', { class: 'p-calc-metric' },
+            h('small', 'Min. zisk / výnos'),
+            h('strong', { class: netClass(plan.worstNetCents) },
+              nowrap(fmtNet(plan.worstNetCents)),
+              plan.roiPct != null ? h('span', { class: 'p-calc-roi' }, ` (${fmt.pct(plan.roiPct)})`) : null))),
+        h('div', { class: 'p-calc-totals-line' },
+          'Spolu vklad: ', nowrap(fmtStake(plan.totalCents)),
+          ' · 1. noha ', nowrap(fmtStake(plan.stakesCents[0])),
+          ' + 2. noha ', nowrap(fmtStake(plan.stakesCents[1]))));
+
+      const risks = [...plan.pairBlocks, ...plan.pairWarnings];
+      const riskList = risks.length
+        ? h('div', { class: 'p-calc-risk-list' },
+          risks.map(r => h('div', { class: `p-calc-risk p-tone-${r.severity === 'block' ? 'bad' : 'warn'}` },
+            ico('warn', { size: 15 }),
+            h('span', r.message))))
+        : null;
+
+      render(output, verdictCard, riskList);
+    } catch {
+      renderInvalidOutput('Zadajte platné kurzy a kladný vklad do 1 000 000 €.');
     }
-
-    stake0LabelText.textContent = isAcc ? 'Prijatý vklad (€)' : 'Znížený limit (€)';
-    stake0.placeholder = isAcc ? 'napr. 4,13' : 'napr. 4';
-    stake0.setAttribute('aria-label', isAcc ? 'Prijatý vklad 1. nohy (€)' : 'Znížený limit 1. nohy (€)');
-    leg0Badge.textContent = isAcc ? 'Už prijatá · presne' : 'Kotva · celé €';
-    leg0Badge.className = `p-calc-role ${isAcc ? 'is-accepted' : ''}`.trim();
-
-    for (const chip of chipButtons) {
-      chip.classList.toggle('on', chip.dataset.example === state.activeExample);
-    }
-
-    leg0Sel.textContent = state.legs[0].selection || '';
-    leg0Sel.hidden = !state.legs[0].selection;
-    leg1Sel.textContent = state.legs[1].selection || '';
-    leg1Sel.hidden = !state.legs[1].selection;
-
-    const meta0 = bookMeta(state.legs[0].bookmaker, liveCalcApi);
-    const meta1 = bookMeta(state.legs[1].bookmaker, liveCalcApi);
-
-    const plan = recalcExecutionPlan({
-      legs: state.legs.map(l => {
-        const m = bookMeta(l.bookmaker, liveCalcApi);
-        return {
-          bookmaker: m.id,
-          price: l.priceInput,
-          stornoMinutes: m.stornoMinutes,
-          stornoOnline: m.stornoOnline,
-        };
-      }),
-      policy,
-      anchorIndex: 0,
-      leg1Mode: state.leg1Mode,
-      anchorStakeInput: state.anchorStakeInput,
-      livePrices: [state.legs[0].priceInput, state.legs[1].priceInput],
-    }, liveCalcApi);
-
-    const leg0Hints = [`${meta0.label}: ${meta0.stornoShort}`];
-    if (plan.valid && plan.anchorClamped) {
-      leg0Hints.push(`počítam s ${Math.round(plan.stakesCents[0] / 100)} €`);
-    } else if (plan.valid && plan.overCapFixed) {
-      leg0Hints.push('nad limitom — ponechané v plnej sume');
-    }
-    leg0Meta.textContent = leg0Hints.join(' · ');
-    leg0Meta.className = `p-calc-leg-meta ${plan.overCapFixed ? 'is-bad' : ''}`.trim();
-    leg1Meta.textContent = `${meta1.label}: ${meta1.stornoShort}`;
-
-    partnerStakeVal.textContent = plan.valid && plan.pairedWholeEuros > 0
-      ? `${plan.pairedWholeEuros} €`
-      : '–';
-    partnerStakeVal.className = `p-calc-paired-val ${plan.valid && plan.verdict === 'continue' ? 'is-ok' : 'is-muted'}`;
-
-    if (!plan.valid) {
-      render(output,
-        h('div', { class: 'p-calc-verdict p-tone-warn', dataset: { verdict: 'invalid' } },
-          h('div', { class: 'p-calc-verdict-top' },
-            h('span', { class: 'p-calc-verdict-title' }, ico('info', { size: 17 }), h('strong', plan.error)))));
-      return;
-    }
-
-    const iconName = plan.verdictTone === 'ok' ? 'check' : 'warn';
-    const netClass = c => (c == null ? '' : c > 0 ? 'pos' : c < 0 ? 'neg' : '');
-    const fmtNet = c => fmtSignedEur(c, liveCalcApi);
-    const fmtStake = c => (typeof liveCalcApi?.fmtEUR === 'function' ? liveCalcApi.fmtEUR(c) : euros(c));
-
-    const nowrap = txt => h('span', { class: 'p-calc-nowrap' }, txt);
-    const verdictCard = h('div', {
-      class: `p-calc-verdict p-tone-${plan.verdictTone}`,
-      dataset: { verdict: plan.verdict },
-    },
-      h('div', { class: 'p-calc-verdict-top' },
-        h('span', { class: 'p-calc-verdict-title' },
-          ico(iconName, { size: 18 }),
-          h('strong', plan.verdictLabel)),
-        plan.verdict === 'continue' && plan.pairedWholeEuros > 0 && h('span', { class: 'p-calc-verdict-pill' },
-          `2. noha: ${plan.pairedWholeEuros} €`)),
-      h('p', { class: 'p-calc-verdict-detail' }, plan.verdictDetail),
-      plan.scenarioNetsCents && h('div', { class: 'p-calc-scenarios' },
-        h('div', { class: 'p-calc-metric' },
-          h('small', { title: `Ak vyhrá 1. noha (${meta0.label})` }, `1. noha (${meta0.label})`),
-          h('strong', { class: netClass(plan.scenarioNetsCents[0]) }, nowrap(fmtNet(plan.scenarioNetsCents[0])))),
-        h('div', { class: 'p-calc-metric' },
-          h('small', { title: `Ak vyhrá 2. noha (${meta1.label})` }, `2. noha (${meta1.label})`),
-          h('strong', { class: netClass(plan.scenarioNetsCents[1]) }, nowrap(fmtNet(plan.scenarioNetsCents[1])))),
-        h('div', { class: 'p-calc-metric' },
-          h('small', 'Min. zisk / výnos'),
-          h('strong', { class: netClass(plan.worstNetCents) },
-            nowrap(fmtNet(plan.worstNetCents)),
-            plan.roiPct != null ? h('span', { class: 'p-calc-roi' }, ` (${fmt.pct(plan.roiPct)})`) : null))),
-      h('div', { class: 'p-calc-totals-line' },
-        'Spolu vklad: ', nowrap(fmtStake(plan.totalCents)),
-        ' · 1. noha ', nowrap(fmtStake(plan.stakesCents[0])),
-        ' + 2. noha ', nowrap(fmtStake(plan.stakesCents[1]))));
-
-    const risks = [...plan.pairBlocks, ...plan.pairWarnings];
-    const riskList = risks.length
-      ? h('div', { class: 'p-calc-risk-list' },
-        risks.map(r => h('div', { class: `p-calc-risk p-tone-${r.severity === 'block' ? 'bad' : 'warn'}` },
-          ico('warn', { size: 15 }),
-          h('span', r.message))))
-      : null;
-
-    render(output, verdictCard, riskList);
   }
 
   const swapBtn = btn('Vymeniť', {
@@ -617,8 +867,9 @@ function buildRecalcPane(row, opts = {}) {
 
 // Standalone mode has editable odds, never a tracker action or bookmaker links.
 export function calculator(root, row = null, trackerEnabled = false, opts = {}) {
-  const canOptimize = !row || supports(row.payout_basis);
-  const canRecalc = !row || (Array.isArray(row.legs) && row.legs.length === 2);
+  const { displayRow, origIndices } = resolveCalcRow(row, opts);
+  const canOptimize = !displayRow || supports(displayRow.payout_basis);
+  const canRecalc = !displayRow || (Array.isArray(displayRow.legs) && displayRow.legs.length === 2);
   if (!canOptimize && !canRecalc) {
     render(root);
     return;
@@ -628,35 +879,68 @@ export function calculator(root, row = null, trackerEnabled = false, opts = {}) 
   let drawClassic = null;
 
   if (canOptimize) {
+    const isValidClassicInput = (el, { min = 0.01, exclusiveMin = null, max = MAX_STAKE_EUR } = {}) => {
+      const raw = String(el?.value ?? '').trim();
+      if (!raw || /[eE]/.test(raw)) return false;
+      if (el.validity && !el.validity.valid) return false;
+      const n = el.valueAsNumber;
+      if (!Number.isFinite(n) || n > max) return false;
+      return exclusiveMin != null ? n > exclusiveMin : n >= min;
+    };
+
     const hasPositiveStakes = Boolean(
-      row && Array.isArray(row.legs) && row.legs.length > 0
-      && row.legs.every(l => Number.isFinite(Number(l.stake)) && Number(l.stake) > 0),
+      displayRow && Array.isArray(displayRow.legs) && displayRow.legs.length > 0
+      && displayRow.legs.every(l => {
+        const n = Number(l.stake);
+        return Number.isFinite(n) && n > 0 && n <= MAX_STAKE_EUR;
+      }),
     );
-    const policyStake = Number(opts?.policy?.stake);
-    const defaultBudget = hasPositiveStakes
-      ? row.legs.reduce((s, l) => s + toCents(l.stake), 0) / 100
-      : (Number.isFinite(policyStake) && policyStake >= 1 ? policyStake : 100);
-    const budget = field('Celkový vklad v eurách', defaultBudget);
+    const rawRowTotalCents = hasPositiveStakes
+      ? displayRow.legs.reduce((s, l) => s + toCents(Number(l.stake)), 0)
+      : 0;
+    const useRowStakes = hasPositiveStakes && Number.isSafeInteger(rawRowTotalCents)
+      && rawRowTotalCents > 0 && rawRowTotalCents <= MAX_STAKE_CENTS;
+    const parsedPolicyStake = parseSafeCents(opts?.policy?.stake, opts?.calcApi, { allowZero: false, maxCents: MAX_STAKE_CENTS });
+    const defaultBudget = useRowStakes
+      ? rawRowTotalCents / 100
+      : (parsedPolicyStake.ok && parsedPolicyStake.cents >= 100 ? parsedPolicyStake.cents / 100 : 100);
+    const budget = field('Celkový vklad v eurách', defaultBudget, MAX_STAKE_EUR);
     const lines = h('div', { class: 'calc-lines' });
     const summary = h('div', { class: 'result', 'aria-live': 'polite' });
     const alternatives = h('div', { class: 'variants' });
     const linked = h('input', { type: 'checkbox', checked: true });
-    const picks = row ? row.legs.map(l => l.price) : [2.1, 2.05];
+    const picks = displayRow ? displayRow.legs.map(l => l.price) : [2.1, 2.05];
     const odds = [], stakes = [], payouts = [];
     let result;
-    const save = row && trackerEnabled && btn('Pridať do BetTrackera', { icon: 'ticket', cls: 'primary block',
-      onClick: () => record(save, row, result) });
+    const save = displayRow && trackerEnabled && btn('Pridať do BetTrackera', { icon: 'ticket', cls: 'primary block',
+      onClick: () => record(save, displayRow, result, origIndices) });
     const variants = btn('Navrhnúť zaokrúhlenie', { icon: 'sliders', onClick: () => {
       if (alternatives.childElementCount) return render(alternatives);
+      if (!result?.covered) return;
       const choices = suggest({ prices: prices(), budgetEur: result.total / 100, limit: 4 }).ranked || [];
       render(alternatives, h('p', { class: 'muted' }, choices.length ? 'Návrhy menia celkový vklad. Vyberte sumu a zisk.' : 'Na návrhy treba aspoň 1 € na výber.'),
         choices.map(c => h('button', { class: 'btn', onclick: () => apply(c.stakes) }, c.tierLabel,
           h('b', euros(c.total)), h('span', { class: c.profitable ? 'pos' : 'neg' }, euros(c.profit)))));
     } });
-    const prices = () => row ? picks : odds.map(n => n.valueAsNumber);
+    const prices = () => displayRow ? picks : odds.map(n => n.valueAsNumber);
     function update(error = '') {
       render(alternatives);
-      result = error ? null : evaluate(prices(), stakes.map(n => toCents(n.valueAsNumber)));
+      let nextResult = null;
+      if (!error) {
+        const curPrices = prices();
+        const stakeCents = stakes.map(n => toCents(n.valueAsNumber));
+        if (validPrices(curPrices) && curPrices.every(p => p <= MAX_PRICE)
+            && stakeCents.every(c => Number.isSafeInteger(c) && c >= 0 && c <= MAX_STAKE_CENTS)) {
+          const ev = evaluate(curPrices, stakeCents);
+          if (ev && Number.isSafeInteger(ev.total) && ev.total <= MAX_STAKE_CENTS
+              && Number.isFinite(ev.worst) && Number.isFinite(ev.profit)
+              && (ev.roi == null || Number.isFinite(ev.roi))
+              && ev.payouts.every(Number.isFinite)) {
+            nextResult = ev;
+          }
+        }
+      }
+      result = nextResult;
       if (save) save.disabled = !result?.profitable;
       variants.disabled = !result?.covered;
       payouts.forEach((p, i) => { p.textContent = result?.covered ? euros(result.payouts[i]) : '–'; });
@@ -672,45 +956,75 @@ export function calculator(root, row = null, trackerEnabled = false, opts = {}) 
       update();
     }
     function recalc(anchor = -1) {
-      if (!validPrices(prices()) || odds.some(n => !n.validity.valid)) return update('Zadajte všetky kurzy vyššie ako 1.');
-      const valid = n => n.value && n.validity.valid;
-      if (anchor < 0) {
-        if (!valid(budget)) return update('Zadajte kladný vklad do 1 000 000 € na centy.');
-        const values = split(prices(), toCents(budget.value));
-        stakes.forEach((n, i) => { n.value = (values[i] / 100).toFixed(2); });
-        return update();
+      try {
+        const curPrices = prices();
+        if (!validPrices(curPrices) || curPrices.some(p => p > MAX_PRICE)
+            || odds.some(n => !isValidClassicInput(n, { exclusiveMin: 1, max: MAX_PRICE }))) {
+          return update('Zadajte všetky kurzy vyššie ako 1.');
+        }
+        const validStake = n => isValidClassicInput(n, { min: 0.01, max: MAX_STAKE_EUR });
+        if (anchor < 0) {
+          if (!validStake(budget)) return update('Zadajte kladný vklad do 1 000 000 € na centy.');
+          const budgetCents = toCents(budget.valueAsNumber);
+          if (!Number.isSafeInteger(budgetCents) || budgetCents <= 0 || budgetCents > MAX_STAKE_CENTS) {
+            return update('Zadajte kladný vklad do 1 000 000 € na centy.');
+          }
+          const values = split(curPrices, budgetCents);
+          stakes.forEach((n, i) => { n.value = (values[i] / 100).toFixed(2); });
+          return update();
+        }
+        if (!validStake(stakes[anchor])) return update('Zadajte kladný vklad do 1 000 000 € na centy.');
+        if (linked.checked) {
+          const proposal = linkedStakes(curPrices, anchor, stakes[anchor].valueAsNumber).applied;
+          if (!proposal || !Number.isSafeInteger(proposal.total) || proposal.total > MAX_STAKE_CENTS) {
+            return update('Prepojené vklady musia byť aspoň 1 € a spolu najviac 1 000 000 €.');
+          }
+          return apply(proposal.stakes, anchor);
+        }
+        if (!stakes.every(validStake)) return update('Doplňte vklady pre všetky výbery.');
+        const sumCents = stakes.reduce((s, n) => s + toCents(n.valueAsNumber), 0);
+        if (!Number.isSafeInteger(sumCents) || sumCents <= 0 || sumCents > MAX_STAKE_CENTS) {
+          return update('Celkový vklad presahuje limit.');
+        }
+        budget.value = sumCents / 100;
+        if (!validStake(budget)) return update('Celkový vklad presahuje limit.');
+        update();
+      } catch {
+        update('Zadajte kladný vklad do 1 000 000 € na centy.');
       }
-      if (!valid(stakes[anchor])) return update('Zadajte kladný vklad na centy.');
-      if (linked.checked) {
-        const proposal = linkedStakes(prices(), anchor, stakes[anchor].valueAsNumber).applied;
-        if (!proposal || proposal.total > 100000000) return update('Prepojené vklady musia byť aspoň 1 € a spolu najviac 1 000 000 €.');
-        return apply(proposal.stakes, anchor);
-      }
-      if (!stakes.every(valid)) return update('Doplňte vklady pre všetky výbery.');
-      budget.value = stakes.reduce((s, n) => s + toCents(n.value), 0) / 100;
-      if (!valid(budget)) return update('Celkový vklad presahuje limit.');
-      update();
     }
     drawClassic = function draw() {
       odds.length = stakes.length = payouts.length = 0;
-      render(lines, h('div', { class: 'calc-row muted' }, h('span', row ? 'Výber' : 'Kurz'), h('span', 'Vklad (€)'), h('span', 'Výplata')),
+      render(lines, h('div', { class: 'calc-row muted' }, h('span', displayRow ? 'Výber' : 'Kurz'), h('span', 'Vklad (€)'), h('span', 'Výplata')),
         picks.map((price, i) => {
-          const stake = field(`Vklad ${i + 1}`, hasPositiveStakes ? row.legs[i].stake : '');
+          const stake = field(`Vklad ${i + 1}`, useRowStakes ? displayRow.legs[i].stake : '', MAX_STAKE_EUR);
           stake.oninput = () => recalc(i);
           stakes.push(stake);
           const payout = h('b');
           payouts.push(payout);
           let name;
-          if (row) name = h('span', row.legs[i].selection_name || row.legs[i].outcome);
-          else {
-            name = field(`Kurz ${i + 1}`, price, 100000);
+          if (displayRow) {
+            const leg = displayRow.legs[i];
+            name = h('span', leg.selection_name || leg.bet_label || leg.outcome || '');
+          } else {
+            name = field(`Kurz ${i + 1}`, price, MAX_PRICE);
             name.step = 'any';
             name.oninput = () => { picks[i] = name.value; recalc(); };
             odds.push(name);
           }
-          return h('div', { class: 'calc-row' }, name, stake, payout);
+          const rowAttrs = displayRow
+            ? {
+              class: 'calc-row',
+              dataset: {
+                legIndex: String(i),
+                origLegIndex: String(origIndices[i]),
+                bookmaker: canonicalBookId(displayRow.legs[i]?.bookmaker, opts?.calcApi),
+              },
+            }
+            : { class: 'calc-row' };
+          return h('div', rowAttrs, name, stake, payout);
         }));
-      if (row && hasPositiveStakes) update(); else recalc();
+      if (displayRow && useRowStakes) update(); else recalc();
     };
     budget.oninput = () => recalc();
     linked.onchange = () => linked.checked ? recalc() : recalc(0);
@@ -718,7 +1032,7 @@ export function calculator(root, row = null, trackerEnabled = false, opts = {}) 
     count.onchange = () => { picks.splice(+count.value); while (picks.length < +count.value) picks.push(''); drawClassic(); };
 
     classicPane = h('div', { class: 'p-calc-pane p-calc-optimizer' },
-      h('div', { class: 'bar' }, h('h3', row ? 'Upraviť vklady' : 'Rozdelenie vkladu'), !row && count),
+      h('div', { class: 'bar' }, h('h3', displayRow ? 'Upraviť vklady' : 'Rozdelenie vkladu'), !displayRow && count),
       h('label', { class: 'budget' }, 'Celkový vklad (€)', budget), lines,
       h('label', { class: 'sync' }, linked, ico('link', { size: 15 }), 'Prepojiť vklady'), summary, variants, alternatives, save,
       h('small', save ? 'Iba lokálny záznam. Stávku musíte podať sami.' : 'Výpočet predpokladá, že vyhrá práve jeden výber. Nezahŕňa poplatky ani vrátené stávky.'));
@@ -728,7 +1042,7 @@ export function calculator(root, row = null, trackerEnabled = false, opts = {}) 
   let recalcPane = null;
 
   if (canRecalc) {
-    recalcPane = buildRecalcPane(row, opts);
+    recalcPane = buildRecalcPane(displayRow, opts);
     if (canOptimize) {
       const reqMode = opts?.initialMode;
       let activeMode = (reqMode === 'recalc' || reqMode === 'limit' || reqMode === 'execution') ? 'recalc' : 'optimizer';
@@ -758,6 +1072,6 @@ export function calculator(root, row = null, trackerEnabled = false, opts = {}) 
     }
   }
 
-  render(root, h('div', { class: `calc${row ? ' p-calc-inline' : ''}` }, modeTabs, classicPane, recalcPane));
+  render(root, h('div', { class: `calc${displayRow ? ' p-calc-inline' : ''}` }, modeTabs, classicPane, recalcPane));
   if (drawClassic) drawClassic();
 }
