@@ -43,6 +43,7 @@ unit_files = sorted(
     [
         *root.glob("systemd/*"),
         *root.glob("readonly-pilot/systemd/*"),
+        *root.glob("pilot-broker/systemd/*"),
     ]
 )
 assert unit_files, f"No systemd units found under {root}"
@@ -71,5 +72,6 @@ PYEOF
 
 echo "=== [4/4] Offline static & behavioral suite ($("$PY" --version)) ==="
 PYTHONDONTWRITEBYTECODE=1 PHASE_B_PYTHON="$PY" "$PY" -B -m unittest discover -s "$SCRIPT_DIR" -p 'test_*.py' -v
+PYTHONDONTWRITEBYTECODE=1 PHASE_B_PYTHON="$PY" "$PY" -B -m unittest "$SCRIPT_DIR/pilot-broker/test_pilot_broker.py" -v
 
 echo "=== OFFLINE VERIFIKÁCIA deploy/phase-b/ DOKONČENÁ ==="

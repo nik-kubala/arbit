@@ -1,4 +1,4 @@
-"""Offline unit & real loopback AF_UNIX tests for deploy/phase-b/pilot-broker/phaseb-pilot-broker."""
+"""Offline unit, bare-stdlib subprocess, slowloris & AF_UNIX tests for deploy/phase-b/pilot-broker."""
 from __future__ import annotations
 
 import importlib.machinery
@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -49,10 +50,20 @@ MINIMAL_PNG = (
 
 
 class _BrokerServerThread:
-    def __init__(self, sock_path: Path, handler, *, allowed_uids: set[int]) -> None:
+    def __init__(
+        self,
+        sock_path: Path,
+        handler,
+        *,
+        allowed_uids: set[int],
+        read_deadline_sec: float = 2.0,
+        write_deadline_sec: float = 5.0,
+    ) -> None:
         self._sock_path = sock_path
         self._handler = handler
         self._allowed = allowed_uids
+        self._read_deadline = read_deadline_sec
+        self._write_deadline = write_deadline_sec
         self._stop = threading.Event()
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -67,7 +78,12 @@ class _BrokerServerThread:
         self._thread = threading.Thread(
             target=BROKER.serve_forever,
             args=(self._listener, self._handler),
-            kwargs={"allowed_uids": self._allowed, "stop_flag": self._stop.is_set},
+            kwargs={
+                "allowed_uids": self._allowed,
+                "stop_flag": self._stop.is_set,
+                "read_deadline_sec": self._read_deadline,
+                "write_deadline_sec": self._write_deadline,
+            },
             daemon=True,
         )
         self._thread.start()
@@ -90,7 +106,7 @@ class _BrokerServerThread:
 
 
 class TestPilotBroker(unittest.TestCase):
-    def test_empty_allowlist_fails_closed(self) -> None:
+    def test_empty_allowlist_and_unicode_digits_fail_closed(self) -> None:
         s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             ok, reason = BROKER._check_peer_cred(s1, set())
@@ -99,11 +115,23 @@ class TestPilotBroker(unittest.TestCase):
         finally:
             s1.close()
             s2.close()
+        # Unicode Arabic-Indic zero "٠" MUST NOT resolve to root UID 0!
+        uids = BROKER._resolve_allowed_uids(["\u0660", "nonexistent_surebet_user_xyz"], allow_current_uid=False)
+        self.assertEqual(uids, set())
+        self.assertEqual(BROKER._resolve_allowed_uids(["1000"], allow_current_uid=False), {1000})
 
-    def test_audit_broker_roundtrip_with_unix_socket_audit_reader(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="pilot_broker_audit_") as td:
-            root = Path(td)
-            audit_dir = root / "audit"
+    def test_manual_socket_refuses_to_unlink_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_file_") as td:
+            regular = Path(td) / "not_a_socket"
+            regular.write_text("keep-me", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                BROKER._bind_manual_socket(regular, 0o600)
+            self.assertEqual(regular.read_text(encoding="utf-8"), "keep-me")
+
+    def test_bare_stdlib_subprocess_audit_broker_roundtrip(self) -> None:
+        """P0-2: verify phaseb-pilot-broker runs under bare python3 -B -S with ZERO PYTHONPATH/site-packages."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_bare_") as td:
+            audit_dir = Path(td) / "audit"
             aid = "20261216T140000Z_dryrun_fn01"
             adir = audit_dir / aid
             adir.mkdir(parents=True, mode=0o700)
@@ -140,9 +168,42 @@ class TestPilotBroker(unittest.TestCase):
             (adir / "0001_before.png").write_bytes(MINIMAL_PNG)
             (adir / "not_a_png.png").write_bytes(b"NOT_PNG_DATA")
 
-            sock_path = Path("/tmp") / f"sb_audit_test_{os.getpid()}.sock"
-            handler = BROKER.AuditBrokerHandler(audit_dir)
-            with _BrokerServerThread(sock_path, handler, allowed_uids={os.geteuid()}):
+            sock_path = Path("/tmp") / f"sb_bare_audit_{os.getpid()}.sock"
+            if sock_path.exists():
+                sock_path.unlink()
+            clean_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-S",
+                    str(BROKER_BIN),
+                    "--mode",
+                    "audit",
+                    "--socket",
+                    str(sock_path),
+                    "--socket-mode",
+                    "0600",
+                    "--audit-dir",
+                    str(audit_dir),
+                    "--allowed-users",
+                    "",
+                    "--allow-current-uid",
+                ],
+                env=clean_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        _, err = proc.communicate(timeout=2)
+                        self.fail(f"Bare -S audit broker exited early rc={proc.returncode}: {err}")
+                    time.sleep(0.05)
+                self.assertTrue(sock_path.exists(), "Audit broker socket did not appear")
+
                 reader = UnixSocketAuditReader(sock_path)
                 self.assertEqual(reader.count_attempts(), 1)
                 listed = reader.list_attempts(limit=10, offset=0)
@@ -161,11 +222,60 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertIsNone(reader.read_screenshot_bytes(aid, "not_a_png.png"))
                 self.assertIsNone(reader.read_attempt("20261216T000000Z_missing"))
 
-                with self.assertRaises(PilotApiError) as cm:
-                    reader.read_screenshot_bytes(aid, "../attempt.json")
-                self.assertEqual(cm.exception.status, 400)
+                # Non-string status/mode/date rejected with 400 directly on wire.
+                for bad_req in (
+                    {"action": "list_attempts", "status": 123},
+                    {"action": "list_attempts", "mode": ["DRY_RUN"]},
+                    {"action": "list_attempts", "date": 20261216},
+                ):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                        c.connect(str(sock_path))
+                        c.sendall(json.dumps(bad_req).encode("utf-8") + b"\n")
+                        resp = json.loads(c.recv(4096).decode("utf-8"))
+                    self.assertEqual(resp["http_status"], 400)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                if sock_path.exists():
+                    sock_path.unlink()
 
-    def test_session_broker_roundtrip_with_unix_socket_session_bridge(self) -> None:
+    def test_slowloris_bounded_total_deadline(self) -> None:
+        """P1-3: trickling 1B/0.08s cannot freeze concurrent clients beyond read_deadline_sec."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_slow_") as td:
+            sock_path = Path("/tmp") / f"sb_slow_{os.getpid()}.sock"
+            handler = BROKER.AuditBrokerHandler(Path(td) / "missing_audit_dir")
+            with _BrokerServerThread(
+                sock_path,
+                handler,
+                allowed_uids={os.geteuid()},
+                read_deadline_sec=0.30,
+                write_deadline_sec=1.0,
+            ):
+                def _attacker() -> None:
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.connect(str(sock_path))
+                            for ch in b'{"action":"count_attempts"}':
+                                s.sendall(bytes([ch]))
+                                time.sleep(0.08)
+                    except OSError:
+                        pass
+
+                atk = threading.Thread(target=_attacker, daemon=True)
+                atk.start()
+                time.sleep(0.05)
+                t0 = time.monotonic()
+                reader = UnixSocketAuditReader(sock_path)
+                self.assertEqual(reader.count_attempts(), 0)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5, f"Slowloris stalled second client for {elapsed:.2f}s")
+                atk.join(timeout=2.0)
+
+    def test_session_broker_roundtrip_and_explicit_stop_bookmaker(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pilot_broker_sess_") as td:
             helper = Path(td) / "fake_vnc_login_profile.py"
             helper.write_text(
@@ -177,10 +287,10 @@ class TestPilotBroker(unittest.TestCase):
                 "    print(json.dumps({'ok': True, 'status': 'started', 'bookmaker': 'FortunaSK', 'vnc_port': 5999, 'vnc_bind': '127.0.0.1:5999'}))\n"
                 "    raise SystemExit(0)\n"
                 "if sub == 'start' and args[1] == 'NikeSK':\n"
-                "    print(json.dumps({'ok': False, 'error': 'conflict', 'detail': 'FortunaSK active', 'active_bookmaker': 'FortunaSK'}))\n"
+                "    print(json.dumps({'ok': False, 'error': 'conflict', 'detail': 'FortunaSK active Bearer s3cr3tTok3n', 'active_bookmaker': 'FortunaSK'}))\n"
                 "    raise SystemExit(14)\n"
-                "if sub == 'stop':\n"
-                "    print(json.dumps({'ok': True, 'status': 'stopped'}))\n"
+                "if sub == 'stop' and args[1] == 'FortunaSK':\n"
+                "    print(json.dumps({'ok': True, 'status': 'stopped', 'bookmaker': args[1]}))\n"
                 "    raise SystemExit(0)\n"
                 "if sub == 'check-session':\n"
                 "    print(json.dumps({'ok': True, 'bookmaker': args[1], 'status': 'logged_out', 'logged_in': False, 'guest_detected': True, 'checked_at': 1797430000.0}))\n"
@@ -205,7 +315,7 @@ class TestPilotBroker(unittest.TestCase):
                     bridge.login_start("NikeSK")
                 self.assertEqual(cm_conflict.exception.status, 409)
                 self.assertEqual(cm_conflict.exception.code, "session_conflict")
-                self.assertEqual(cm_conflict.exception.extra.get("active_bookmaker"), "FortunaSK")
+                self.assertNotIn("s3cr3tTok3n", str(cm_conflict.exception.detail))
 
                 res_chk = bridge.check("FortunaSK")
                 self.assertEqual(res_chk["status"], "logged_out")
@@ -216,12 +326,14 @@ class TestPilotBroker(unittest.TestCase):
 
                 res_stop = bridge.login_stop("FortunaSK")
                 self.assertEqual(res_stop["status"], "stopped")
+                self.assertEqual(res_stop["bookmaker"], "FortunaSK")
 
                 with self.assertRaises(PilotApiError) as cm_bk:
                     bridge.check("TipsportSK")
                 self.assertEqual(cm_bk.exception.status, 400)
 
-    def test_session_broker_systemd_run_wrapping_for_root_probe(self) -> None:
+    def test_session_broker_systemd_run_hardening_and_timeout_cleanup(self) -> None:
+        """P1-1: Guard BindsTo, RuntimeMaxSec=36, --timeout-sec 32, sandbox props, and systemctl stop on timeout."""
         with tempfile.TemporaryDirectory(prefix="pilot_broker_sd_") as td:
             helper = Path(td) / "vnc-login-profile"
             helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
@@ -230,49 +342,117 @@ class TestPilotBroker(unittest.TestCase):
 
             def _fake_run(cmd, **_kw):
                 captured.append(list(cmd))
-                return subprocess.CompletedProcess(
-                    cmd,
-                    0,
-                    stdout=json.dumps({"ok": True, "bookmaker": "FortunaSK", "status": "logged_out", "logged_in": False}),
-                    stderr="",
-                )
+                if cmd[0] == "/usr/bin/systemd-run":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=38.0)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
             orig_which = BROKER.shutil.which
-            BROKER.shutil.which = lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else orig_which(name)
+
+            def _fake_which(name: str):
+                if name == "systemd-run":
+                    return "/usr/bin/systemd-run"
+                if name == "systemctl":
+                    return "/usr/bin/systemctl"
+                return orig_which(name)
+
+            BROKER.shutil.which = _fake_which
             try:
                 handler = BROKER.SessionBrokerHandler(helper, run_fn=_fake_run, use_systemd_run_for_probe=True)
                 res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
-                self.assertEqual(res["http_status"], 200)
-                self.assertEqual(len(captured), 1)
+                self.assertEqual(res["http_status"], 503)
+                self.assertEqual(res["error"], "vnc_helper_timeout")
+                self.assertEqual(len(captured), 2)
                 cmd = captured[0]
+                stop_cmd = captured[1]
                 self.assertEqual(cmd[0], "/usr/bin/systemd-run")
-                self.assertIn("Slice=surebet-phase-b.slice", cmd)
-                self.assertIn("User=surebet-exec", cmd)
-                self.assertIn("MemoryMax=2G", cmd)
-                self.assertIn("MemorySwapMax=0", cmd)
-                self.assertIn("Nice=10", cmd)
-                self.assertNotIn("CPUQuota=", " ".join(cmd))
+                unit_arg = [x for x in cmd if x.startswith("--unit=surebet-phase-b-sess-probe-FortunaSK-")]
+                self.assertEqual(len(unit_arg), 1)
+                unit_name = unit_arg[0].split("=", 1)[1]
+                self.assertEqual(stop_cmd, ["/usr/bin/systemctl", "stop", unit_name])
+                joined = " ".join(cmd)
+                for req_prop in (
+                    "Slice=surebet-phase-b.slice",
+                    "BindsTo=surebet-server-collection-guard.service",
+                    "After=surebet-server-collection-guard.service",
+                    "User=surebet-exec",
+                    "RuntimeMaxSec=36",
+                    "TimeoutStopSec=10s",
+                    "MemoryMax=2G",
+                    "MemorySwapMax=0",
+                    "Nice=10",
+                    "OOMPolicy=kill",
+                    "OOMScoreAdjust=550",
+                    "CapabilityBoundingSet=",
+                    "AmbientCapabilities=",
+                    "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+                    "-/var/lib/surebet-phase-b/vnc",
+                    "-/var/lib/surebet-phase-b/x11",
+                    "-/var/lib/surebet-phase-b/audit",
+                    "--timeout-sec 32",
+                ):
+                    self.assertIn(req_prop, joined)
+                self.assertNotIn("CPUQuota=", joined)
             finally:
                 BROKER.shutil.which = orig_which
 
-    def test_systemd_units_hardening_invariants(self) -> None:
+    def test_systemd_units_p0_p1_hardening_invariants(self) -> None:
         units = sorted(SYSTEMD_DIR.glob("surebet-phase-b-*-broker.*"))
         self.assertEqual(len(units), 4)
         for u in units:
             txt = u.read_text(encoding="utf-8")
             self.assertNotIn("CPUQuota=", txt, f"CPUQuota= forbidden in {u.name}")
+            self.assertNotIn("[Install]", txt, f"[Install] forbidden in {u.name}")
+
+        # P0-1: dedicated root-owned socket dir, NEVER /run/surebet-phase-b/
+        for sock_name in ("surebet-phase-b-audit-broker.socket", "surebet-phase-b-session-broker.socket"):
+            stxt = (SYSTEMD_DIR / sock_name).read_text(encoding="utf-8")
+            self.assertNotIn("/run/surebet-phase-b/", stxt)
+            self.assertIn("ListenStream=/run/surebet-phase-b-broker/", stxt)
+            self.assertIn("DirectoryMode=0755", stxt)
+            self.assertIn("SocketGroup=surebet-server", stxt)
+            self.assertIn("SocketMode=0660", stxt)
+
+        # P0-2 + P1-4: pure stdlib -B -S audit broker + TemporaryFileSystem + optional BindReadOnlyPaths
         audit_svc = (SYSTEMD_DIR / "surebet-phase-b-audit-broker.service").read_text(encoding="utf-8")
-        self.assertIn("User=surebet-exec", audit_svc)
-        self.assertIn("MemorySwapMax=0", audit_svc)
-        self.assertIn("Nice=10", audit_svc)
-        self.assertIn("/var/lib/surebet-phase-b/profiles", audit_svc)
-        self.assertIn("/etc/surebet-phase-b", audit_svc)
-        self.assertIn("RestrictAddressFamilies=AF_UNIX", audit_svc)
+        for req in (
+            "User=surebet-exec",
+            "/usr/bin/python3 -B -S ",
+            "Restart=no",
+            "MemorySwapMax=0",
+            "Nice=10",
+            "PrivateNetwork=yes",
+            "PrivateIPC=yes",
+            "MemoryDenyWriteExecute=yes",
+            "RestrictAddressFamilies=AF_UNIX",
+            "TemporaryFileSystem=/var/lib/surebet-phase-b:ro",
+            "BindReadOnlyPaths=-/var/lib/surebet-phase-b/audit",
+            "-/var/lib/surebet-phase-b/profiles",
+            "-/var/lib/surebet-phase-b/x11",
+            "-/var/lib/surebet-phase-b/locks",
+            "/etc/surebet-phase-b",
+        ):
+            self.assertIn(req, audit_svc)
+
+        # P1-2: hardened session broker
         sess_svc = (SYSTEMD_DIR / "surebet-phase-b-session-broker.service").read_text(encoding="utf-8")
-        self.assertIn("User=root", sess_svc)
-        self.assertIn("MemorySwapMax=0", sess_svc)
-        self.assertIn("Nice=10", sess_svc)
-        self.assertIn("InaccessiblePaths=/var/lib/surebet-server", sess_svc)
+        for req in (
+            "Slice=surebet-phase-b.slice",
+            "BindsTo=surebet-server-collection-guard.service",
+            "User=root",
+            "Restart=no",
+            "PHASE_B_LIVE_EXECUTION=0",
+            "PHASE_B_READONLY_ONLY=1",
+            "SUREBET_PHASE_B_ALLOW_DIRECT=0",
+            "MemorySwapMax=0",
+            "Nice=10",
+            "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_KILL",
+            "AmbientCapabilities=",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "-/var/lib/surebet-phase-b/audit",
+            "/var/lib/surebet-server",
+        ):
+            self.assertIn(req, sess_svc)
+
         self.assertTrue(os.access(str(BROKER_BIN), os.X_OK), "phaseb-pilot-broker must be executable")
         mode = stat.S_IMODE(BROKER_BIN.stat().st_mode)
         self.assertEqual(mode & 0o100, 0o100)

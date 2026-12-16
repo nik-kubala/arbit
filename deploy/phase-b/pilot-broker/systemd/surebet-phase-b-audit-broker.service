@@ -1,5 +1,5 @@
 [Unit]
-Description=Surebet Phase B Read-Only Audit Broker (serves /var/lib/surebet-phase-b/audit only; profiles & proxy inaccessible)
+Description=Surebet Phase B Read-Only Audit Broker (pure stdlib, serves /var/lib/surebet-phase-b/audit only; all other Phase B & prod dirs isolated)
 Requires=surebet-phase-b-audit-broker.socket
 After=surebet-phase-b-audit-broker.socket
 
@@ -8,10 +8,9 @@ Type=simple
 Slice=surebet-phase-b.slice
 User=surebet-exec
 Group=surebet-exec
-Environment=PYTHONPATH=/opt/surebet-phase-b/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 -B /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-pilot-broker --mode audit --audit-dir /var/lib/surebet-phase-b/audit --allowed-users surebet-server,root
-Restart=on-failure
-RestartSec=3s
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B -S /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-pilot-broker --mode audit --audit-dir /var/lib/surebet-phase-b/audit --allowed-users surebet-server,root
+Restart=no
 MemoryAccounting=yes
 MemoryHigh=96M
 MemoryMax=128M
@@ -25,6 +24,8 @@ UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
@@ -36,11 +37,14 @@ ProtectHostname=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
-ReadOnlyPaths=/opt/surebet-phase-b /var/lib/surebet-phase-b/audit
-InaccessiblePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/vnc /etc/surebet-phase-b /var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+TemporaryFileSystem=/var/lib/surebet-phase-b:ro
+BindReadOnlyPaths=-/var/lib/surebet-phase-b/audit
+ReadOnlyPaths=/opt/surebet-phase-b
+InaccessiblePaths=-/var/lib/surebet-phase-b/profiles -/var/lib/surebet-phase-b/vnc -/var/lib/surebet-phase-b/x11 -/var/lib/surebet-phase-b/locks -/var/lib/surebet-phase-b/reports -/var/lib/surebet-phase-b/journal -/var/lib/surebet-phase-b/logs -/var/lib/surebet-phase-b/tmp /etc/surebet-phase-b /var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200

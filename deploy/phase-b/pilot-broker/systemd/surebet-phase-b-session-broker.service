@@ -1,16 +1,18 @@
 [Unit]
 Description=Surebet Phase B Session Broker (fixed allowlisted vnc-login-profile / check-session / logout-profile for FortunaSK & NikeSK)
+BindsTo=surebet-server-collection-guard.service
 Requires=surebet-phase-b-session-broker.socket
-After=surebet-phase-b-session-broker.socket
+After=surebet-phase-b-session-broker.socket surebet-server-collection-guard.service
 
 [Service]
 Type=simple
+Slice=surebet-phase-b.slice
 User=root
 Group=root
-Environment=PYTHONPATH=/opt/surebet-phase-b/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 -B /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-pilot-broker --mode session --vnc-helper /opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile --allowed-users surebet-server,root
-Restart=on-failure
-RestartSec=3s
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=PHASE_B_LIVE_EXECUTION=0 PHASE_B_READONLY_ONLY=1 SUREBET_PHASE_B_ALLOW_DIRECT=0 PREFILL_PROXY_FAIL_CLOSED=1 PREFILL_PROXY_RELAY_HOST=127.0.0.1
+ExecStart=/usr/bin/python3 -B -S /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-pilot-broker --mode session --vnc-helper /opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile --allowed-users surebet-server,root
+Restart=no
 MemoryAccounting=yes
 MemoryHigh=96M
 MemoryMax=128M
@@ -28,9 +30,19 @@ ProtectHome=yes
 ProtectSystem=strict
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_KILL
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
 ReadOnlyPaths=/opt/surebet-phase-b /etc/surebet-phase-b
 ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp
-InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+InaccessiblePaths=-/var/lib/surebet-phase-b/audit /var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200

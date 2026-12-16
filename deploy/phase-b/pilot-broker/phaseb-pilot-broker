@@ -1,35 +1,44 @@
 #!/usr/bin/env python3
-"""Hardened least-privilege AF_UNIX broker for Surebet Phase B Pilot (R21).
+"""Hardened pure-stdlib least-privilege AF_UNIX broker for Surebet Phase B Pilot (R21).
 
-Bridges the unprivileged ``surebet-server`` Inspector process and the isolated
+Zero third-party imports (runs cleanly under bare ``python3 -B -S``):
+bridges the unprivileged ``surebet-server`` Inspector process and the isolated
 ``surebet-exec`` Phase B pilot domain WITHOUT weakening ``0700`` profile/audit
 permissions or granting ``sudo`` to Inspector:
 
-- ``--mode audit`` (runs as ``surebet-exec``, ``InaccessiblePaths`` blocks
-  ``profiles/`` and ``/etc/surebet-phase-b``): serves strictly read-only
-  ``count_attempts``, ``list_attempts``, ``read_attempt``, ``read_screenshot``
-  over ``/run/surebet-phase-b/audit-broker.sock`` matching
-  ``surebet.inspector.pilot_routes.UnixSocketAuditReader``.
-- ``--mode session`` (runs as ``root``): accepts ONLY allowlisted
-  ``{action, bookmaker}`` requests (``login-start``, ``login-stop``, ``check``,
-  ``logout`` for ``FortunaSK`` / ``NikeSK``) and invokes the fixed, hardcoded
-  ``vnc-login-profile`` CLI with ``shell=False``, returning sanitized JSON
-  matching ``surebet.inspector.pilot_routes.UnixSocketSessionBridge``.
+- ``--mode audit`` (runs as ``surebet-exec``, ``TemporaryFileSystem=/var/lib/surebet-phase-b:ro``
+  + ``BindReadOnlyPaths=-/var/lib/surebet-phase-b/audit``, zero network): serves
+  strictly read-only ``count_attempts``, ``list_attempts``, ``read_attempt``,
+  ``read_screenshot`` over ``/run/surebet-phase-b-broker/audit-broker.sock``
+  matching ``surebet.inspector.pilot_routes.UnixSocketAuditReader``.
+- ``--mode session`` (runs as ``root`` inside ``surebet-phase-b.slice``):
+  accepts ONLY allowlisted ``{action, bookmaker}`` requests (``login-start``,
+  ``login-stop``, ``check``, ``logout`` for ``FortunaSK`` / ``NikeSK``),
+  wraps ``check --mode probe`` in a Guard-bound ``systemd-run`` transient unit
+  as ``User=surebet-exec`` (``MemoryMax=2G``, ``0`` swap, ``Nice=10``,
+  ``0 CPUQuota=``), and returns sanitized JSON matching
+  ``surebet.inspector.pilot_routes.UnixSocketSessionBridge``.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import json
+import math
 import os
+from pathlib import Path
 import pwd
+import re
+import secrets
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
-from pathlib import Path
+import time
 from typing import Any, Callable, Mapping
 
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
@@ -38,14 +47,123 @@ ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
 ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
     ("count_attempts", "list_attempts", "read_attempt", "read_screenshot")
 )
+AUDIT_STATUS_FILTERS: frozenset[str] = frozenset(
+    (
+        "all",
+        "HEDGED",
+        "STORNO_CONFIRMED",
+        "ABORTED",
+        "MANUAL_INTERVENTION_REQUIRED",
+        "DRY_RUN_COMPLETE",
+        "IN_PROGRESS",
+        "FAILED",
+    )
+)
+AUDIT_MODE_FILTERS: frozenset[str] = frozenset(("all", "ALL", "live", "LIVE", "dry_run", "DRY_RUN"))
+
 MAX_REQUEST_BYTES: int = 16 * 1024
 PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
 MAX_PNG_BYTES: int = 8 * 1024 * 1024
+MAX_ATTEMPT_JSON_BYTES: int = 512 * 1024
+MAX_TIMELINE_BYTES: int = 4 * 1024 * 1024
+MAX_TIMELINE_STEPS: int = 500
+DEFAULT_READ_DEADLINE_SEC: float = 2.0
+DEFAULT_WRITE_DEADLINE_SEC: float = 5.0
+DEFAULT_SESSION_TIMEOUT_SEC: float = 38.0
+DEFAULT_PROBE_INNER_TIMEOUT_SEC: int = 32
+DEFAULT_PROBE_RUNTIME_MAX_SEC: int = 36
+
 DEFAULT_VNC_HELPER: str = "/opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile"
 DEFAULT_AUDIT_DIR: str = "/var/lib/surebet-phase-b/audit"
 DEFAULT_PROBE_USER: str = "surebet-exec"
 DEFAULT_PROBE_GROUP: str = "surebet-exec"
 DEFAULT_PROBE_PYTHONPATH: str = "/opt/surebet-phase-b/current"
+
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
+_SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_BEARER_BASIC_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}(?![A-Za-z0-9._~+/=-])", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])")
+_TG_URL_RE = re.compile(r"https?://api\.telegram\.org/bot[^\s\"'<>]+", re.IGNORECASE)
+_TG_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
+_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_URL_USERINFO_RE = re.compile(r"(https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://[^\s/@]+@", re.IGNORECASE)
+_COOKIE_HDR_RE = re.compile(
+    r"(?i)\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n]+"
+)
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(token|password|passwd|secret|cookie|session_?id|api_?key|auth_?key|csrf|access_token)\s*=\s*[^\s&;\"',]+"
+)
+_SECRET_KEY_RE = re.compile(
+    r"(?:token|chat_?id|password|passwd|secret|bearer|authorization|api_?key|cookie|private_?key|"
+    r"auth_?key|auth_?file|owner_?key|proxy_(?:auth|user|pass|url)|session_(?:id|cookie|token)|"
+    r"set[-_]?cookie|rfbauth|vnc_?pass|csrf|raw_?headers|raw_?env|credential)",
+    re.IGNORECASE,
+)
+
+
+def _redact_text(text: str) -> str:
+    out = _TG_URL_RE.sub("https://api.telegram.org/bot[REDACTED]", text)
+    out = _COOKIE_HDR_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", out)
+    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}://[REDACTED]@", out)
+    out = _BEARER_BASIC_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", out)
+    out = _JWT_RE.sub("[REDACTED_JWT]", out)
+    out = _TG_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = _HEX64_RE.sub("[REDACTED_KEY]", out)
+    out = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
+    return out
+
+
+def _is_secret_key(key: str) -> bool:
+    low = key.strip().lower()
+    if low == "cookies_wiped":
+        return False
+    return bool(_SECRET_KEY_RE.search(low))
+
+
+def _sanitize_obj(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _is_secret_key(ks):
+                continue
+            clean[ks] = _sanitize_obj(v)
+        return clean
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_obj(x) for x in obj]
+    if isinstance(obj, str):
+        return _redact_text(obj)
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    return obj
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            fval = float(s)
+            return fval if math.isfinite(fval) else None
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def _resolve_allowed_uids(usernames: list[str], *, allow_current_uid: bool) -> set[int]:
@@ -56,7 +174,8 @@ def _resolve_allowed_uids(usernames: list[str], *, allow_current_uid: bool) -> s
         cleaned = name.strip()
         if not cleaned:
             continue
-        if cleaned.isdigit():
+        # Strictly ASCII digits only (reject Unicode digits like Arabic-Indic "٠" -> 0!).
+        if cleaned.isascii() and cleaned.isdigit():
             uids.add(int(cleaned))
             continue
         try:
@@ -67,23 +186,88 @@ def _resolve_allowed_uids(usernames: list[str], *, allow_current_uid: bool) -> s
 
 
 def _check_peer_cred(conn: socket.socket, allowed_uids: set[int]) -> tuple[bool, str]:
-    """Verify Linux SO_PEERCRED UID against allowlist; always fail closed on empty allowlist or error."""
+    """Verify Linux SO_PEERCRED (pid_t, uid_t, gid_t) against allowlist; always fail closed."""
     if not allowed_uids:
         return False, "empty_allowlist"
     so_peercred = getattr(socket, "SO_PEERCRED", None)
     if so_peercred is None:
         if sys.platform.startswith("linux"):
             return False, "peercred_unavailable"
-        # Non-Linux (macOS) loopback unit tests: require explicit --allow-current-uid match.
         return (os.geteuid() in allowed_uids), f"non_linux_euid={os.geteuid()}"
     try:
-        raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
-        pid, uid, _gid = struct.unpack("3i", raw)
+        raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iII"))
+        pid, uid, _gid = struct.unpack("iII", raw)
     except OSError:
         return False, "peercred_error"
+    if pid <= 0:
+        return False, f"invalid_pid:{pid}"
     if uid not in allowed_uids:
         return False, f"uid_denied:{uid}"
     return True, f"pid={pid},uid={uid}"
+
+
+def _recv_json_line_bounded(
+    conn: socket.socket,
+    *,
+    max_bytes: int = MAX_REQUEST_BYTES,
+    deadline_sec: float = DEFAULT_READ_DEADLINE_SEC,
+) -> tuple[bytes | None, str | None]:
+    """Read a single newline-terminated frame within a strict monotonic total deadline."""
+    deadline = time.monotonic() + max(0.05, float(deadline_sec))
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "read_deadline_exceeded"
+        conn.settimeout(remaining)
+        try:
+            chunk = conn.recv(min(4096, max_bytes - total + 1))
+        except socket.timeout:
+            return None, "read_deadline_exceeded"
+        except OSError:
+            return None, "read_io_error"
+        if not chunk:
+            break
+        nl_idx = chunk.find(b"\n")
+        if nl_idx != -1:
+            part = chunk[: nl_idx + 1]
+            total += len(part)
+            if total > max_bytes:
+                return None, "request_too_large"
+            chunks.append(part)
+            return b"".join(chunks), None
+        total += len(chunk)
+        if total > max_bytes:
+            return None, "request_too_large"
+        chunks.append(chunk)
+    return None, "incomplete_request"
+
+
+def _sendall_bounded(
+    conn: socket.socket,
+    data: bytes,
+    *,
+    deadline_sec: float = DEFAULT_WRITE_DEADLINE_SEC,
+) -> bool:
+    """Send full reply within a strict monotonic total deadline."""
+    deadline = time.monotonic() + max(0.05, float(deadline_sec))
+    view = memoryview(data)
+    sent = 0
+    total = len(data)
+    while sent < total:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        conn.settimeout(remaining)
+        try:
+            n = conn.send(view[sent:])
+        except (socket.timeout, OSError):
+            return False
+        if n <= 0:
+            return False
+        sent += n
+    return True
 
 
 def _parse_json_line(raw: bytes) -> dict[str, Any] | None:
@@ -99,22 +283,264 @@ def _parse_json_line(raw: bytes) -> dict[str, Any] | None:
 
 
 def _json_err(http_status: int, code: str, detail: str, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"ok": False, "http_status": http_status, "error": code, "detail": detail}
+    out: dict[str, Any] = {
+        "ok": False,
+        "http_status": int(http_status),
+        "error": str(code),
+        "detail": _redact_text(str(detail))[:240],
+    }
     if extra:
         for k, v in extra.items():
-            if k not in out:
-                out[k] = v
+            ks = str(k)
+            if ks not in out and not _is_secret_key(ks):
+                out[ks] = _sanitize_obj(v)
     return out
 
 
+# ------------------------------------------------------------------ Pure-stdlib dir_fd Audit Reader
+
+
+def _open_dir_nofollow(path: Path) -> int | None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return None
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _open_child_dir_nofollow(parent_fd: int, name: str) -> int | None:
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return None
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _read_regular_at_nofollow(dir_fd: int, filename: str, max_bytes: int) -> bytes | None:
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, min(65536, max_bytes - total + 1))
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                return None
+            chunks.append(buf)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 class AuditBrokerHandler:
-    """Strictly read-only handler backed by ``FilesystemAuditReader``."""
+    """100% pure-stdlib read-only forensic audit handler (dir_fd, O_NOFOLLOW, PNG-only)."""
 
     def __init__(self, audit_dir: str | Path) -> None:
-        from surebet.inspector.pilot_routes import FilesystemAuditReader, PilotApiError
+        self._root = Path(audit_dir)
 
-        self._reader = FilesystemAuditReader(audit_dir)
-        self._api_err = PilotApiError
+    def _list_png_names_fd(self, attempt_fd: int) -> list[str]:
+        names: list[str] = []
+        try:
+            entries = os.listdir(attempt_fd)
+        except OSError:
+            return []
+        for name in entries:
+            if not _SCREENSHOT_NAME_RE.fullmatch(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=attempt_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            names.append(name)
+        names.sort()
+        return names
+
+    def _read_summary_fd(self, attempt_fd: int, attempt_id: str) -> dict[str, Any] | None:
+        raw = _read_regular_at_nofollow(attempt_fd, "attempt.json", MAX_ATTEMPT_JSON_BYTES)
+        if raw is None:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        summary = _sanitize_obj(parsed)
+        summary["attempt_id"] = attempt_id
+        for ts_key, utc_alias in (("started_at", "started_at_utc"), ("finished_at", "finished_at_utc")):
+            raw_ts = summary.get(ts_key)
+            if raw_ts is None and summary.get(utc_alias) is not None:
+                raw_ts = summary.get(utc_alias)
+            parsed_ts = _parse_timestamp(raw_ts)
+            if parsed_ts is not None:
+                summary[ts_key] = parsed_ts
+        if "screenshot_count" not in summary:
+            summary["screenshot_count"] = len(self._list_png_names_fd(attempt_fd))
+        return summary
+
+    def _count_attempts(self) -> int:
+        root_fd = _open_dir_nofollow(self._root)
+        if root_fd is None:
+            return 0
+        count = 0
+        try:
+            for name in os.listdir(root_fd):
+                if not _ATTEMPT_ID_RE.fullmatch(name):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=root_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    continue
+                count += 1
+        except OSError:
+            return 0
+        finally:
+            os.close(root_fd)
+        return count
+
+    def _list_attempts(
+        self,
+        *,
+        limit: int,
+        offset: int,
+        status: str | None,
+        mode: str | None,
+        date: str | None,
+    ) -> dict[str, Any]:
+        root_fd = _open_dir_nofollow(self._root)
+        if root_fd is None:
+            return {"total": 0, "items": []}
+        items: list[dict[str, Any]] = []
+        try:
+            for name in os.listdir(root_fd):
+                if not _ATTEMPT_ID_RE.fullmatch(name):
+                    continue
+                attempt_fd = _open_child_dir_nofollow(root_fd, name)
+                if attempt_fd is None:
+                    continue
+                try:
+                    summary = self._read_summary_fd(attempt_fd, name)
+                finally:
+                    os.close(attempt_fd)
+                if summary is None:
+                    continue
+                if status and status != "all" and str(summary.get("status") or "") != status:
+                    continue
+                if mode and mode.lower() != "all" and str(summary.get("mode") or "").upper() != mode.upper():
+                    continue
+                if date and str(summary.get("date_bratislava") or "") != date:
+                    continue
+                items.append(summary)
+        except OSError:
+            items = []
+        finally:
+            os.close(root_fd)
+        items.sort(
+            key=lambda x: (_parse_timestamp(x.get("started_at")) or 0.0, str(x.get("attempt_id") or "")),
+            reverse=True,
+        )
+        return {"total": len(items), "items": items[offset : offset + limit]}
+
+    def _read_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        root_fd = _open_dir_nofollow(self._root)
+        if root_fd is None:
+            return None
+        attempt_fd: int | None = None
+        try:
+            attempt_fd = _open_child_dir_nofollow(root_fd, attempt_id)
+            if attempt_fd is None:
+                return None
+            summary = self._read_summary_fd(attempt_fd, attempt_id)
+            if summary is None:
+                return None
+            screenshots = self._list_png_names_fd(attempt_fd)
+            raw_tl = _read_regular_at_nofollow(attempt_fd, "timeline.jsonl", MAX_TIMELINE_BYTES)
+        finally:
+            if attempt_fd is not None:
+                os.close(attempt_fd)
+            os.close(root_fd)
+
+        timeline: list[dict[str, Any]] = []
+        truncated = False
+        if raw_tl is not None:
+            for line in raw_tl.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if len(timeline) >= MAX_TIMELINE_STEPS:
+                    truncated = True
+                    break
+                try:
+                    row = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(row, dict):
+                    timeline.append(_sanitize_obj(row))
+        if "step_count" not in summary:
+            summary["step_count"] = len(timeline)
+        summary["screenshot_count"] = len(screenshots)
+        return {
+            "attempt_id": attempt_id,
+            "summary": summary,
+            "screenshots": screenshots,
+            "timeline": timeline,
+            "timeline_truncated": truncated,
+        }
+
+    def _read_screenshot_bytes(self, attempt_id: str, filename: str) -> bytes | None:
+        root_fd = _open_dir_nofollow(self._root)
+        if root_fd is None:
+            return None
+        attempt_fd: int | None = None
+        try:
+            attempt_fd = _open_child_dir_nofollow(root_fd, attempt_id)
+            if attempt_fd is None:
+                return None
+            raw = _read_regular_at_nofollow(attempt_fd, filename, MAX_PNG_BYTES)
+        finally:
+            if attempt_fd is not None:
+                os.close(attempt_fd)
+            os.close(root_fd)
+        if raw is None or len(raw) < len(PNG_MAGIC) or not raw.startswith(PNG_MAGIC):
+            return None
+        return raw
 
     def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
         action = req.get("action")
@@ -122,7 +548,8 @@ class AuditBrokerHandler:
             return _json_err(400, "invalid_request", "Nepovolená akcia audit brokera.")
         try:
             if action == "count_attempts":
-                return {"ok": True, "http_status": 200, "total": int(self._reader.count_attempts())}
+                return {"ok": True, "http_status": 200, "total": self._count_attempts()}
+
             if action == "list_attempts":
                 limit = req.get("limit", 50)
                 offset = req.get("offset", 0)
@@ -131,21 +558,25 @@ class AuditBrokerHandler:
                 if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= 100_000):
                     return _json_err(400, "invalid_request", "offset musí byť 0..100000.")
                 status = req.get("status")
+                if status is not None:
+                    if not isinstance(status, str) or status not in AUDIT_STATUS_FILTERS:
+                        return _json_err(400, "invalid_request", "Neplatný filter status.")
                 mode = req.get("mode")
+                if mode is not None:
+                    if not isinstance(mode, str) or mode not in AUDIT_MODE_FILTERS:
+                        return _json_err(400, "invalid_request", "Neplatný filter mode.")
                 date = req.get("date")
-                res = self._reader.list_attempts(
-                    limit=limit,
-                    offset=offset,
-                    status=str(status) if isinstance(status, str) else None,
-                    mode=str(mode) if isinstance(mode, str) else None,
-                    date=str(date) if isinstance(date, str) else None,
-                )
+                if date is not None:
+                    if not isinstance(date, str) or not _DATE_RE.fullmatch(date):
+                        return _json_err(400, "invalid_request", "Neplatný filter date (YYYY-MM-DD).")
+                res = self._list_attempts(limit=limit, offset=offset, status=status, mode=mode, date=date)
                 return {"ok": True, "http_status": 200, "total": res["total"], "items": res["items"]}
+
             if action == "read_attempt":
                 aid = req.get("attempt_id")
-                if not isinstance(aid, str) or not aid:
-                    return _json_err(400, "invalid_request", "Chýba attempt_id.")
-                detail = self._reader.read_attempt(aid)
+                if not isinstance(aid, str) or not _ATTEMPT_ID_RE.fullmatch(aid):
+                    return _json_err(400, "invalid_request", "Neplatný attempt_id.")
+                detail = self._read_attempt(aid)
                 if detail is None:
                     return {"ok": True, "found": False, "http_status": 404, "error": "not_found"}
                 return {
@@ -158,24 +589,25 @@ class AuditBrokerHandler:
                     "timeline": detail["timeline"],
                     "timeline_truncated": bool(detail.get("timeline_truncated", False)),
                 }
+
             if action == "read_screenshot":
                 aid = req.get("attempt_id")
                 fname = req.get("filename")
-                if not isinstance(aid, str) or not isinstance(fname, str):
-                    return _json_err(400, "invalid_request", "Chýba attempt_id alebo filename.")
-                raw = self._reader.read_screenshot_bytes(aid, fname)
+                if not isinstance(aid, str) or not _ATTEMPT_ID_RE.fullmatch(aid):
+                    return _json_err(400, "invalid_request", "Neplatný attempt_id.")
+                if not isinstance(fname, str) or not _SCREENSHOT_NAME_RE.fullmatch(fname):
+                    return _json_err(400, "invalid_request", "Neplatný filename.")
+                raw = self._read_screenshot_bytes(aid, fname)
                 if raw is None:
                     return {"ok": True, "found": False, "http_status": 404, "error": "not_found"}
                 if not raw.startswith(PNG_MAGIC) or len(raw) > MAX_PNG_BYTES:
-                    return _json_err(502, "invalid_screenshot", "Neplatný PNG súbor.")
+                    return _json_err(503, "invalid_screenshot", "Neplatný PNG súbor.")
                 return {
                     "ok": True,
                     "found": True,
                     "http_status": 200,
                     "png_base64": base64.b64encode(raw).decode("ascii"),
                 }
-        except self._api_err as exc:
-            return _json_err(exc.status, exc.code, exc.detail or exc.code)
         except Exception:
             return _json_err(503, "audit_broker_error", "Interná chyba audit brokera.")
         return _json_err(400, "invalid_request", "Neznáma akcia.")
@@ -189,7 +621,8 @@ class SessionBrokerHandler:
         helper_path: str | Path = DEFAULT_VNC_HELPER,
         *,
         python_bin: str | None = None,
-        timeout_sec: float = 40.0,
+        timeout_sec: float = DEFAULT_SESSION_TIMEOUT_SEC,
+        probe_inner_timeout_sec: int = DEFAULT_PROBE_INNER_TIMEOUT_SEC,
         run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         use_systemd_run_for_probe: bool | None = None,
         probe_user: str = DEFAULT_PROBE_USER,
@@ -199,6 +632,7 @@ class SessionBrokerHandler:
         self._helper = Path(helper_path)
         self._python = python_bin or sys.executable
         self._timeout = float(timeout_sec)
+        self._probe_inner_timeout = int(probe_inner_timeout_sec)
         self._run = run_fn or subprocess.run
         if use_systemd_run_for_probe is None:
             self._use_systemd_run = sys.platform.startswith("linux") and os.geteuid() == 0
@@ -208,22 +642,32 @@ class SessionBrokerHandler:
         self._probe_group = probe_group
         self._probe_pythonpath = probe_pythonpath
 
-    def _build_cmd(self, action: str, bookmaker: str, mode: str) -> list[str]:
+    def _build_cmd(self, action: str, bookmaker: str, mode: str) -> tuple[list[str], str | None]:
         base = [self._python, "-B", str(self._helper)]
         if action == "login-start":
-            return [*base, "start", bookmaker, "--json"]
+            return [*base, "start", bookmaker, "--json"], None
         if action == "login-stop":
-            return [*base, "stop", "--json"]
+            return [*base, "stop", bookmaker, "--json"], None
         if action == "check":
-            inner = [*base, "check-session", bookmaker, "--mode", mode, "--json"]
+            inner = [
+                *base,
+                "check-session",
+                bookmaker,
+                "--mode",
+                mode,
+                "--timeout-sec",
+                str(self._probe_inner_timeout),
+                "--json",
+            ]
             if mode == "probe" and self._use_systemd_run:
                 sd_run = shutil.which("systemd-run")
                 if not sd_run:
                     raise RuntimeError("systemd_run_unavailable")
-                # Isolate live Chromium session probe as unprivileged surebet-exec inside surebet-phase-b.slice
-                # (2G MemoryMax, 0 swap, Nice=10, 0 CPUQuota, never root Chromium, never escapes 128M broker cgroup).
+                unit_name = f"surebet-phase-b-sess-probe-{bookmaker}-{secrets.token_hex(4)}.service"
+                runtime_max = max(self._probe_inner_timeout + 4, DEFAULT_PROBE_RUNTIME_MAX_SEC)
                 return [
                     sd_run,
+                    f"--unit={unit_name}",
                     "--wait",
                     "--pipe",
                     "--collect",
@@ -231,11 +675,21 @@ class SessionBrokerHandler:
                     "-p",
                     "Slice=surebet-phase-b.slice",
                     "-p",
+                    "BindsTo=surebet-server-collection-guard.service",
+                    "-p",
+                    "After=surebet-server-collection-guard.service",
+                    "-p",
                     f"User={self._probe_user}",
                     "-p",
                     f"Group={self._probe_group}",
                     "-p",
                     "WorkingDirectory=/var/lib/surebet-phase-b",
+                    "-p",
+                    f"RuntimeMaxSec={runtime_max}",
+                    "-p",
+                    "TimeoutStopSec=10s",
+                    "-p",
+                    "KillSignal=SIGTERM",
                     "-p",
                     "MemoryAccounting=yes",
                     "-p",
@@ -255,6 +709,12 @@ class SessionBrokerHandler:
                     "-p",
                     "TasksMax=256",
                     "-p",
+                    "OOMPolicy=kill",
+                    "-p",
+                    "OOMScoreAdjust=550",
+                    "-p",
+                    "UMask=0077",
+                    "-p",
                     "NoNewPrivileges=yes",
                     "-p",
                     "PrivateTmp=yes",
@@ -265,11 +725,37 @@ class SessionBrokerHandler:
                     "-p",
                     "ProtectHome=yes",
                     "-p",
+                    "ProtectKernelTunables=yes",
+                    "-p",
+                    "ProtectKernelModules=yes",
+                    "-p",
+                    "ProtectKernelLogs=yes",
+                    "-p",
+                    "ProtectControlGroups=yes",
+                    "-p",
+                    "ProtectClock=yes",
+                    "-p",
+                    "ProtectHostname=yes",
+                    "-p",
+                    "RestrictSUIDSGID=yes",
+                    "-p",
+                    "RestrictRealtime=yes",
+                    "-p",
+                    "LockPersonality=yes",
+                    "-p",
+                    "CapabilityBoundingSet=",
+                    "-p",
+                    "AmbientCapabilities=",
+                    "-p",
+                    "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+                    "-p",
+                    "SystemCallArchitectures=native",
+                    "-p",
                     "ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b",
                     "-p",
                     "ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp",
                     "-p",
-                    "InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server",
+                    "InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server -/var/lib/surebet-phase-b/vnc -/var/lib/surebet-phase-b/x11 -/var/lib/surebet-phase-b/audit",
                     "-E",
                     f"PYTHONPATH={self._probe_pythonpath}",
                     "-E",
@@ -294,11 +780,28 @@ class SessionBrokerHandler:
                     "PREFILL_PROXY_RELAY_HOST=127.0.0.1",
                     "--",
                     *inner,
-                ]
-            return inner
+                ], unit_name
+            return inner, None
         if action == "logout":
-            return [*base, "logout-profile", bookmaker, "--json"]
+            return [*base, "logout-profile", bookmaker, "--json"], None
         raise ValueError(f"Unsupported action: {action}")
+
+    def _cleanup_transient_unit(self, unit_name: str, env: dict[str, str]) -> None:
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            return
+        try:
+            self._run(
+                [systemctl, "stop", unit_name],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+                shell=False,
+                env=env,
+            )
+        except Exception:
+            pass
 
     def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
         action = req.get("action")
@@ -316,7 +819,7 @@ class SessionBrokerHandler:
             return _json_err(503, "vnc_helper_unavailable", "Helper vnc-login-profile neexistuje.")
 
         try:
-            cmd = self._build_cmd(action, bookmaker, mode)
+            cmd, transient_unit = self._build_cmd(action, bookmaker, mode)
         except RuntimeError:
             return _json_err(503, "vnc_helper_unavailable", "Izolovaný probe runner (systemd-run) nie je dostupný.")
         env = {
@@ -341,7 +844,9 @@ class SessionBrokerHandler:
                 env=env,
             )
         except subprocess.TimeoutExpired:
-            return _json_err(504, "vnc_helper_timeout", "Časový limit akcie relácie vypršal.")
+            if transient_unit:
+                self._cleanup_transient_unit(transient_unit, env)
+            return _json_err(503, "vnc_helper_timeout", "Časový limit akcie relácie vypršal.")
         except OSError:
             return _json_err(503, "vnc_helper_unavailable", "Nepodarilo sa spustiť session helper.")
 
@@ -368,7 +873,7 @@ class SessionBrokerHandler:
                     parsed = None
 
         if res.returncode == 0 and parsed is not None:
-            out = dict(parsed)
+            out = _sanitize_obj(dict(parsed))
             out.setdefault("http_status", 200)
             return out
 
@@ -383,15 +888,14 @@ class SessionBrokerHandler:
             extra: dict[str, Any] = {}
             if parsed and isinstance(parsed.get("active_bookmaker"), str):
                 extra["active_bookmaker"] = parsed["active_bookmaker"]
-            return _json_err(409, err_code, reason[:240], extra=extra)
+            return _json_err(409, err_code, reason, extra=extra)
 
         if res.returncode == 11:
             reason = str((parsed or {}).get("detail") or (parsed or {}).get("reason") or "host_headroom_pause")
-            return _json_err(503, "host_headroom_pause", reason[:240])
+            return _json_err(503, "host_headroom_pause", reason)
 
         if parsed is not None and action == "check":
-            # check-session returns non-zero on probe_failed/timeout while carrying structured fail-closed JSON.
-            out = dict(parsed)
+            out = _sanitize_obj(dict(parsed))
             out.setdefault("http_status", 200)
             return out
 
@@ -401,7 +905,7 @@ class SessionBrokerHandler:
             or (parsed or {}).get("error")
             or f"helper_rc_{res.returncode}"
         )
-        return _json_err(503, "vnc_helper_error", reason[:200])
+        return _json_err(503, "vnc_helper_error", reason)
 
 
 def serve_forever(
@@ -410,6 +914,8 @@ def serve_forever(
     *,
     allowed_uids: set[int],
     stop_flag: Callable[[], bool] | None = None,
+    read_deadline_sec: float = DEFAULT_READ_DEADLINE_SEC,
+    write_deadline_sec: float = DEFAULT_WRITE_DEADLINE_SEC,
 ) -> None:
     listener.settimeout(0.5)
     while True:
@@ -422,26 +928,53 @@ def serve_forever(
         except OSError:
             break
         with conn:
-            conn.settimeout(5.0)
             ok_peer, peer_info = _check_peer_cred(conn, allowed_uids)
             if not ok_peer:
                 reply = _json_err(403, "forbidden", f"Peer denied ({peer_info})")
             else:
-                try:
-                    with conn.makefile("rb") as reader:
-                        raw = reader.readline(MAX_REQUEST_BYTES + 1)
+                raw, read_err = _recv_json_line_bounded(conn, deadline_sec=read_deadline_sec)
+                if read_err is not None or raw is None:
+                    code = "request_timeout" if read_err == "read_deadline_exceeded" else "invalid_request"
+                    status = 408 if read_err == "read_deadline_exceeded" else 400
+                    reply = _json_err(status, code, f"Neplatná požiadavka ({read_err}).")
+                else:
                     req = _parse_json_line(raw)
                     if req is None:
                         reply = _json_err(400, "invalid_request", "Neplatná JSON požiadavka.")
                     else:
-                        reply = handler.handle(req)
-                except OSError:
-                    reply = _json_err(503, "broker_io_error", "Chyba čítania požiadavky.")
+                        try:
+                            reply = handler.handle(req)
+                        except Exception:
+                            reply = _json_err(503, "broker_error", "Interná chyba brokera.")
             try:
-                wire = json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-                conn.sendall(wire)
-            except OSError:
-                pass
+                wire = json.dumps(reply, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+            except Exception:
+                wire = b'{"ok":false,"http_status":503,"error":"broker_error","detail":"Chyba serializacie."}\n'
+            _sendall_bounded(conn, wire, deadline_sec=write_deadline_sec)
+
+
+def _bind_manual_socket(sock_path: Path, mode_octal: int) -> socket.socket:
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        st = os.lstat(str(sock_path))
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if not stat.S_ISSOCK(st.st_mode):
+            raise RuntimeError(f"Refusing to unlink non-socket path: {sock_path}")
+        sock_path.unlink()
+    old_umask = os.umask(0o177)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(sock_path))
+        os.chmod(str(sock_path), mode_octal)
+        listener.listen(16)
+    except Exception:
+        listener.close()
+        raise
+    finally:
+        os.umask(old_umask)
+    return listener
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -453,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vnc-helper", default=DEFAULT_VNC_HELPER)
     ap.add_argument("--allowed-users", default="surebet-server,root")
     ap.add_argument("--allow-current-uid", action="store_true")
-    ap.add_argument("--timeout-sec", type=float, default=40.0)
+    ap.add_argument("--timeout-sec", type=float, default=DEFAULT_SESSION_TIMEOUT_SEC)
     args = ap.parse_args(argv)
 
     allowed_uids = _resolve_allowed_uids(
@@ -480,19 +1013,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.socket:
         sock_path = Path(args.socket)
-        sock_path.parent.mkdir(parents=True, exist_ok=True)
-        if sock_path.exists():
-            sock_path.unlink()
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(sock_path))
-        os.chmod(str(sock_path), int(args.socket_mode, 8))
-        listener.listen(16)
+        try:
+            listener = _bind_manual_socket(sock_path, int(args.socket_mode, 8))
+        except RuntimeError as exc:
+            print(f"PILOT-BROKER FAIL-CLOSED: {exc}", file=sys.stderr)
+            return 2
         try:
             serve_forever(listener, handler, allowed_uids=allowed_uids, stop_flag=lambda: stopping)
         finally:
             listener.close()
             try:
-                sock_path.unlink()
+                st = os.lstat(str(sock_path))
+                if stat.S_ISSOCK(st.st_mode):
+                    sock_path.unlink()
             except OSError:
                 pass
         return 0
