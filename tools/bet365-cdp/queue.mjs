@@ -174,7 +174,11 @@ export function createQueue({
     let count = 0;
     let takenBytes = 0;
     const limit = Math.min(batchSize, up.queue.length);
+    // Prioritné C4 receipt položky nikdy nevezmú so sebou hromadný bulk backlog (4s C4 deadline);
+    // susedné prioritné receipt položky sa stále dávkujú spolu až po limit/batchMaxBytes.
+    const priorityBatch = receipts.has(up.queue[0]);
     while (count < limit) {
+      if (priorityBatch && !receipts.has(up.queue[count])) break;
       const b = Math.max(0, sizeOf(up.queue[count]));
       if (count > 0 && takenBytes + b > maxBatchBytes) break;
       takenBytes += b;

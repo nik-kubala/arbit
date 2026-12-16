@@ -192,6 +192,40 @@ const makeItem = (site, id, padBytes = 64, extra = {}) => ({
   assert.deepEqual(sentOrder[1], ['rcpt-1', 'rcpt-2'], 'druhý POST poslal oba C4 receipt v FIFO pred vráteným bulk backlogom');
 }
 
+// ------------------------------------------------------------------ 3b. [P2-2] C4 receipt batch never piggybacks bulk items
+{
+  const batches = [];
+  let releaseHold;
+  const hold = new Promise(r => { releaseHold = r; });
+  let first = true;
+  const api = async (_p, init) => {
+    const items = decode(init.body);
+    batches.push(items.map(i => i.data.id));
+    if (first) { first = false; await hold; }
+    return okResp(items.length);
+  };
+  const {up, flush, receipt} = createQueue({
+    api, now: () => 100, say: () => {},
+    keep: 50, size: 10, bytes: 128 * 1024, batchMaxBytes: 64 * 1024, site: 'stake',
+  });
+  // Prvý POST obsadí busy; počas neho prídu 3 bulk + 2 C4 receipt (všetkých 5 by sa zmestilo do size=10).
+  up.queue.push(makeItem('stake', 'in-flight', 64));
+  const pFirst = flush();
+  up.queue.push(makeItem('stake', 'bulk-a', 64), makeItem('stake', 'bulk-b', 64), makeItem('stake', 'bulk-c', 64));
+  const pRa = receipt(makeItem('stake', 'rcpt-a', 64));
+  const pRb = receipt(makeItem('stake', 'rcpt-b', 64));
+  releaseHold();
+  await pFirst;
+  assert.equal(await pRa, true);
+  assert.equal(await pRb, true);
+  await wait(25);
+  assert.deepEqual(batches, [
+    ['in-flight'],
+    ['rcpt-a', 'rcpt-b'],
+    ['bulk-a', 'bulk-b', 'bulk-c'],
+  ], 'C4 receipt dávka nikdy neberie so sebou bulk položky ani keď size=10 stačí; bulk ide hneď v zreťazenej dávke');
+}
+
 // ------------------------------------------------------------------ 4. Global RAM cap trims ONLY offending site above minSiteBytes floor
 {
   const router = createSiteQueueRouter({

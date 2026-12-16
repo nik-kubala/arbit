@@ -3116,6 +3116,26 @@ def test_per_site_plan_cache_isolation_and_site_filter_http() -> None:
             srv.shutdown()
             srv.server_close()
 
+    # [P2-3] Filtered plan(site_filter=...) na čerstvej bráne (pred plným plan(), kedy majú nefiltrované
+    # stránky ešte `gen_seen == -1`) vráti živé generácie zo `states` zhodné s `generation_claimed`.
+    with tempfile.TemporaryDirectory() as tmp2:
+        gw2 = Gateway(["synottip", "nike", "stake", "tipsport"], tmp2, clock=clock, lock_dir="",
+                      modules=_budget_test_mods(self_locked={"nike", "stake", "tipsport", "synottip"}))
+        operator = mod.SiteStates(gw2.states.path, clock)
+        assert operator.set("stake", mod.ENABLED, None, "operator")
+        outcome, gen = operator.claim_generation("stake", 0, CLAIM1)
+        assert outcome == "advanced" and gen == 1
+        assert gw2.sites["stake"].gen_seen == -1 and gw2.sites["nike"].gen_seen == -1
+        p_tip = gw2.plan(site_filter="tipsport")
+        assert gw2.sites["stake"].gen_seen == -1, "filtered plan nesmie synchronizovať nefiltrovaného peera"
+        assert p_tip["generation"]["stake"] == 1 and p_tip["generation_claimed"]["stake"] is True, p_tip
+        assert p_tip["generation"]["tipsport"] == 0 and p_tip["generation"]["nike"] == 0 and p_tip["generation"]["synottip"] == 0, p_tip
+        assert all(g >= 0 for g in p_tip["generation"].values()), p_tip
+        operator.set("stake", "disabled", "údržba", "operator")
+        operator.set("stake", "enabled", None, "operator")
+        p_tip2 = gw2.plan(site_filter="tipsport")
+        assert p_tip2["generation"]["stake"] == 2 and p_tip2["generation_claimed"]["stake"] is False, p_tip2
+
 
 def test_per_site_refresh_pump_concurrency() -> None:
     """Pomalý targeted pump SYNOTtipu v `_refresh_workers` nesmie blokovať súbežný C4 refresh Niké."""
@@ -3220,74 +3240,143 @@ def test_http_upload_admission_isolation_and_ram_guard() -> None:
         t1 = threading.Thread(target=_send_heavy, daemon=True)
         t2 = threading.Thread(target=_send_heavy, daemon=True)
         try:
-            t1.start()
-            # Počkáme, kým t1 vstúpi do accept(), potom pošleme t2, ktorý zoberie 2. heavy parse slot a čaká na synottip.lock.
-            deadline = time.monotonic() + 5.0
-            while heavy_entered_count < 1 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert heavy_entered_count == 1
-            t2.start()
-            time.sleep(0.15)  # t2 načíta 528 KiB na loopbacku a získa 2. heavy parse slot
+            try:
+                t1.start()
+                # Počkáme, kým t1 vstúpi do accept(), potom pošleme t2, ktorý zoberie 2. heavy parse slot a čaká na synottip.lock.
+                deadline = time.monotonic() + 5.0
+                while heavy_entered_count < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert heavy_entered_count == 1
+                t2.start()
+                time.sleep(0.15)  # t2 načíta 528 KiB na loopbacku a získa 2. heavy parse slot
 
-            # 1) Normálne POSTy ostatných 3 stávkoviek musia prejsť okamžite 200 OK (žiadne 503!).
-            for site, host in (("nike", "www.nike.sk"), ("stake", "stake.com"), ("tipsport", "www.tipsport.sk")):
-                r = requests.post(
+                # 1) Normálne POSTy ostatných 3 stávkoviek musia prejsť okamžite 200 OK (žiadne 503!).
+                for site, host in (("nike", "www.nike.sk"), ("stake", "stake.com"), ("tipsport", "www.tipsport.sk")):
+                    r = requests.post(
+                        base + "/api/ingest",
+                        json={"items": [_item(f"{site}_ok", at=clock.t, host=host)]},
+                        headers={**hdr_base, "X-Surebet-Site": site},
+                        timeout=3.0,
+                    )
+                    assert r.status_code == 200 and r.json()["accepted"] == 1, (site, r.status_code, r.text)
+
+                # 2) Malý __surebet_blocked marker (<= 4 KiB) aj na inú stávkovku (napr. tipsport) aj cez control reserve prejde 200 OK.
+                r_ctl = requests.post(
                     base + "/api/ingest",
-                    json={"items": [_item(f"{site}_ok", at=clock.t, host=host)]},
-                    headers={**hdr_base, "X-Surebet-Site": site},
+                    json={"items": [{"url": "https://www.tipsport.sk/__surebet_blocked", "data": {"status": 403}, "captured_at": clock.t}]},
+                    headers={**hdr_base, "X-Surebet-Site": "tipsport"},
                     timeout=3.0,
                 )
-                assert r.status_code == 200 and r.json()["accepted"] == 1, (site, r.status_code, r.text)
+                assert r_ctl.status_code == 200 and r_ctl.json()["accepted"] == 1, (r_ctl.status_code, r_ctl.text)
+                assert "tipsport" in gw.plan()["disabled"]
 
-            # 2) Malý __surebet_blocked marker (<= 4 KiB) aj na inú stávkovku (napr. tipsport) aj cez control reserve prejde 200 OK.
-            r_ctl = requests.post(
-                base + "/api/ingest",
-                json={"items": [{"url": "https://www.tipsport.sk/__surebet_blocked", "data": {"status": 403}, "captured_at": clock.t}]},
-                headers={**hdr_base, "X-Surebet-Site": "tipsport"},
-                timeout=3.0,
-            )
-            assert r_ctl.status_code == 200 and r_ctl.json()["accepted"] == 1, (r_ctl.status_code, r_ctl.text)
-            assert "tipsport" in gw.plan()["disabled"]
+                # 3) 3. ťažký POST (> HEAVY_BODY_BYTES) je ohraničený RAM strážou (503 busy).
+                heavy_body_3 = json.dumps({"items": [
+                    _item("h3", at=clock.t, host="www.nike.sk", data={"id": "h3", "price": 2.0, "pad": heavy_pad})
+                ]}).encode()
+                r_h3 = requests.post(
+                    base + "/api/ingest",
+                    data=heavy_body_3,
+                    headers={**hdr_base, "X-Surebet-Site": "nike"},
+                    timeout=5.0,
+                )
+                assert r_h3.status_code == 503 and r_h3.json()["error"] == "busy", (r_h3.status_code, r_h3.text)
 
-            # 3) 3. ťažký POST (> HEAVY_BODY_BYTES) je ohraničený RAM strážou (503 busy).
-            heavy_body_3 = json.dumps({"items": [
-                _item("h3", at=clock.t, host="www.nike.sk", data={"id": "h3", "price": 2.0, "pad": heavy_pad})
-            ]}).encode()
-            r_h3 = requests.post(
-                base + "/api/ingest",
-                data=heavy_body_3,
-                headers={**hdr_base, "X-Surebet-Site": "nike"},
-                timeout=5.0,
-            )
-            assert r_h3.status_code == 503 and r_h3.json()["error"] == "busy", (r_h3.status_code, r_h3.text)
+                # 4) [P2-4] Vysoko-komprimovaná gzip bomba (<= 512 KiB wire, ale ~8 MiB dekomprimované)
+                #    sa rozbalí PRED upgrade_to_heavy() najviac na HEAVY_DECOMPRESSED_BYTES + 1 B a dostane 503 busy!
+                bomb_raw = json.dumps({"items": [
+                    _item("bomb", at=clock.t, host="www.nike.sk",
+                          data={"id": "bomb", "price": 2.0, "pad": "A" * (mod.HEAVY_DECOMPRESSED_BYTES * 2)})
+                ]}).encode()
+                bomb_gz = gzip.compress(bomb_raw)
+                assert len(bomb_gz) < mod.HEAVY_BODY_BYTES and len(bomb_raw) > mod.HEAVY_DECOMPRESSED_BYTES * 2
+                decompressed_before_503: list[int] = []
+                real_decompressobj = mod.zlib.decompressobj
 
-            # 4) Vysoko-komprimovaná gzip bomba (<= 512 KiB wire, ale > 4 MiB dekomprimované) sa povýši na heavy -> 503 busy!
-            bomb_raw = json.dumps({"items": [
-                _item("bomb", at=clock.t, host="www.nike.sk",
-                      data={"id": "bomb", "price": 2.0, "pad": "A" * (mod.HEAVY_DECOMPRESSED_BYTES + 65_536)})
-            ]}).encode()
-            bomb_gz = gzip.compress(bomb_raw)
-            assert len(bomb_gz) < mod.HEAVY_BODY_BYTES and len(bomb_raw) > mod.HEAVY_DECOMPRESSED_BYTES
-            r_bomb = requests.post(
+                def _spy_decompressobj(*a, **kw):
+                    real_d = real_decompressobj(*a, **kw)
+
+                    class _SpyD:
+                        def decompress(self, data, max_length=0):
+                            out = real_d.decompress(data, max_length)
+                            decompressed_before_503.append(len(out))
+                            return out
+
+                        @property
+                        def unconsumed_tail(self):
+                            return real_d.unconsumed_tail
+
+                        @property
+                        def unused_data(self):
+                            return real_d.unused_data
+
+                        @property
+                        def eof(self):
+                            return real_d.eof
+
+                    return _SpyD()
+
+                with patch.object(mod.zlib, "decompressobj", side_effect=_spy_decompressobj):
+                    r_bomb = requests.post(
+                        base + "/api/ingest",
+                        data=bomb_gz,
+                        headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "nike"},
+                        timeout=5.0,
+                    )
+                assert r_bomb.status_code == 503 and r_bomb.json()["error"] == "busy", (r_bomb.status_code, r_bomb.text)
+                assert decompressed_before_503 and sum(decompressed_before_503) <= mod.HEAVY_DECOMPRESSED_BYTES + 1, (
+                    f"pre-upgrade gunzip rozbalil priveľa bajtov pred 503: {decompressed_before_503}"
+                )
+
+                # 4b) [P2-4] Malá gzipovaná dátová dávka (<= 4 KiB wire) na obsadenej stávkovke NESMIE ísť cez control rezervu -> 503 busy!
+                tiny_gz = gzip.compress(json.dumps({"items": [_item("syn_tiny", at=clock.t, host="sport.synottip.sk")]}).encode())
+                assert len(tiny_gz) <= mod.MARKER_BYPASS_BYTES
+                r_tiny_gz = requests.post(
+                    base + "/api/ingest",
+                    data=tiny_gz,
+                    headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "synottip"},
+                    timeout=5.0,
+                )
+                assert r_tiny_gz.status_code == 503 and r_tiny_gz.json()["error"] == "busy", (r_tiny_gz.status_code, r_tiny_gz.text)
+
+                # 5) Priamy dôkaz control-reserve na tej istej stávkovke: aj keď má synottip 2/2 data uploady,
+                #    nekomprimovaný malý marker (is_control=True) dostane okamžite "control" slot, kým gzipovaná
+                #    dátová dávka (is_control=False) ide do "data" fronty a neobíde per-site limit.
+                adm = mod._UploadAdmission(site_count=4, max_uploads_per_site=2, max_heavy_parse=2, max_normal_per_site=1)
+                assert adm.acquire_upload("synottip", 100_000, timeout=0.05, is_control=False) == "data"
+                assert adm.acquire_upload("synottip", 100_000, timeout=0.05, is_control=False) == "data"
+                assert adm.acquire_upload("synottip", 512, timeout=0.02, is_control=False) is None  # malý gzip dáta != control
+                assert adm.acquire_upload("synottip", 512, timeout=0.05, is_control=True) == "control"
+                assert adm.acquire_upload("nike", 100_000, timeout=0.05, is_control=False) == "data"
+            finally:
+                heavy_release.set()
+                t1.join(5.0)
+                t2.join(5.0)
+
+            # 6) Po uvoľnení heavy slotov musí 2-fázové rozbalenie veľkej gzip dávky (> 4 MiB) dobehnúť 200 OK
+            #    a dávka nad MAX_JSON vrátiť 413 decompressed_size.
+            r_bomb_ok = requests.post(
                 base + "/api/ingest",
                 data=bomb_gz,
                 headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "nike"},
                 timeout=5.0,
             )
-            assert r_bomb.status_code == 503 and r_bomb.json()["error"] == "busy", (r_bomb.status_code, r_bomb.text)
-
-            # 5) Priamy dôkaz control-reserve na tej istej stávkovke: aj keď má synottip 2/2 data uploady,
-            #    malý <= MARKER_BYPASS_BYTES (__surebet_blocked) dostane okamžite "control" slot bez blokácie.
-            adm = mod._UploadAdmission(site_count=4, max_uploads_per_site=2, max_heavy_parse=2, max_normal_per_site=1)
-            assert adm.acquire_upload("synottip", 100_000, timeout=0.05) == "data"
-            assert adm.acquire_upload("synottip", 100_000, timeout=0.05) == "data"
-            assert adm.acquire_upload("synottip", 100_000, timeout=0.02) is None   # 3. data upload na synottip = busy
-            assert adm.acquire_upload("synottip", 512, timeout=0.05) == "control"  # control reserve prejde okamžite!
-            assert adm.acquire_upload("nike", 100_000, timeout=0.05) == "data"     # iná stávkovka neovplyvnená!
+            assert r_bomb_ok.status_code == 200 and r_bomb_ok.json()["accepted"] == 1, (r_bomb_ok.status_code, r_bomb_ok.text)
+            old_max_json = mod.MAX_JSON
+            try:
+                mod.MAX_JSON = mod.HEAVY_DECOMPRESSED_BYTES + 1024
+                r_bomb_413 = requests.post(
+                    base + "/api/ingest",
+                    data=bomb_gz,
+                    headers={**hdr_base, "X-Gzip": "1", "X-Surebet-Site": "nike"},
+                    timeout=5.0,
+                )
+                assert r_bomb_413.status_code == 413 and r_bomb_413.json()["error"] == "decompressed_size", (
+                    r_bomb_413.status_code, r_bomb_413.text
+                )
+            finally:
+                mod.MAX_JSON = old_max_json
         finally:
-            heavy_release.set()
-            t1.join(5.0)
-            t2.join(5.0)
             srv.shutdown()
             srv.server_close()
         assert heavy_results == [200, 200], heavy_results

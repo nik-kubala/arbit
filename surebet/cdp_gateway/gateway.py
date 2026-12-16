@@ -1375,7 +1375,10 @@ class Gateway:
         self._sync_states(sync_names)
         with self._control_lock:
             disabled = self.disabled()
-            generations = {name: site.gen_seen for name, site in self.sites.items()}
+            generations = {
+                name: (site.gen_seen if (site_filter is None or name == site_filter) else self.states.generation(name))
+                for name, site in self.sites.items()
+            }
             now = self._clock()
         target_names = [
             name for name in self.sites
@@ -1477,7 +1480,10 @@ class Gateway:
         with self._control_lock:
             disabled = self.disabled()
             sites = [name for name in self.sites if name not in disabled]
-            heads = {name: site.gen_seen for name, site in self.sites.items()}
+            heads = {
+                name: (site.gen_seen if (site_filter is None or name == site_filter) else self.states.generation(name))
+                for name, site in self.sites.items()
+            }
             claimed = {name: self.states.claimed(name) for name in self.sites}
         plan: dict[str, Any] = {"at": now, "disabled": disabled, "sites": sites, GEN_KEY: heads,
                                 "generation_claimed": claimed}
@@ -2040,9 +2046,14 @@ class _UploadAdmission:
             self._cond.wait(timeout=rem)
         return True
 
-    def acquire_upload(self, bucket: str, size: int, timeout: float = 2.0) -> str | None:
+    def acquire_upload(self, bucket: str, size: int, timeout: float = 2.0, *,
+                       is_control: bool | None = None) -> str | None:
+        use_control = (
+            (size <= MARKER_BYPASS_BYTES) if is_control is None
+            else (bool(is_control) and size <= MARKER_BYPASS_BYTES)
+        )
         with self._cond:
-            if size <= MARKER_BYPASS_BYTES:
+            if use_control:
                 if not self._wait_for(
                     lambda: self._control_uploads < self._max_control_uploads and self._site_control[bucket] < 2,
                     timeout,
@@ -2074,8 +2085,13 @@ class _UploadAdmission:
                     self._site_uploads.pop(bucket, None)
             self._cond.notify_all()
 
-    def acquire_parse(self, bucket: str, size: int, timeout: float = 2.0) -> str | None:
-        if size <= MARKER_BYPASS_BYTES:
+    def acquire_parse(self, bucket: str, size: int, timeout: float = 2.0, *,
+                      is_control: bool | None = None) -> str | None:
+        use_control = (
+            (size <= MARKER_BYPASS_BYTES) if is_control is None
+            else (bool(is_control) and size <= MARKER_BYPASS_BYTES)
+        )
+        if use_control:
             return "control"
         with self._cond:
             if size > HEAVY_BODY_BYTES:
@@ -2353,35 +2369,68 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             if size < 0 or size > MAX_BODY:
                 self.close_connection = True
                 return self._send(413 if size > MAX_BODY else 411, {"error": "size"})
+            is_gzip = self.headers.get("X-Gzip") == "1" or self.headers.get("Content-Encoding") == "gzip"
+            # Kontrolná rezerva patrí len nekomprimovaným malým markerom (<= 4 KiB: heartbeat / __surebet_blocked),
+            # nikdy nie komprimovaným dátovým dávkam, ktoré sa stlačili pod 4 KiB.
+            is_control = (not is_gzip) and size <= MARKER_BYPASS_BYTES
             bucket = self._site_bucket(path)
-            upload_kind = admission.acquire_upload(bucket, size, timeout=2.0)
+            upload_kind = admission.acquire_upload(bucket, size, timeout=2.0, is_control=is_control)
             if upload_kind is None:    # preťaženie: automat dávku zopakuje, nič sa nestratí
                 self.close_connection = True
                 return self._send(503, {"error": "busy"})
             try:
-                self._upload(path, size, bucket)
+                self._upload(path, size, bucket, is_gzip=is_gzip, is_control=is_control)
             finally:
                 admission.release_upload(bucket, upload_kind)
 
-        def _upload(self, path: str, size: int, bucket: str) -> None:
+        def _upload(self, path: str, size: int, bucket: str, *, is_gzip: bool = False,
+                    is_control: bool = False) -> None:
             raw = self._body(size)
             if raw is None:
                 self.close_connection = True
                 return self._send(400, {"error": "incomplete_body"})
-            parse_kind = admission.acquire_parse(bucket, size, timeout=2.0)
+            parse_kind = admission.acquire_parse(bucket, size, timeout=2.0, is_control=is_control)
             if parse_kind is None:     # pamäť viazaná počtom súbežných spracovaní, nie len týmto telom
                 self.close_connection = True
                 return self._send(503, {"error": "busy"})
             try:    # povolenie platí až do odpovede: `body` žije aj počas čakania na zámok v `gw.ingest`
                 try:
-                    if self.headers.get("X-Gzip") == "1" or self.headers.get("Content-Encoding") == "gzip":
+                    if is_gzip:
                         d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                        raw = d.decompress(raw, MAX_JSON)
-                        if d.unconsumed_tail:
-                            return self._send(413, {"error": "decompressed_size"})
-                        if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
-                            return self._send(400, {"error": "incomplete_gzip"})
-                    if parse_kind != "heavy" and len(raw) > HEAVY_DECOMPRESSED_BYTES:
+                        if parse_kind == "heavy":
+                            raw = d.decompress(raw, MAX_JSON)
+                            if d.unconsumed_tail:
+                                return self._send(413, {"error": "decompressed_size"})
+                            if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                                return self._send(400, {"error": "incomplete_gzip"})
+                        else:
+                            # Ohraničená 1. fáza gunzip (<= HEAVY_DECOMPRESSED_BYTES + 1 B) PRED upgrade_to_heavy(),
+                            # aby čakajúca gzip bomba nikdy nedržala v RAM až MAX_JSON (96 MiB) pred pridelením slotu.
+                            first_limit = min(MAX_JSON, HEAVY_DECOMPRESSED_BYTES + 1)
+                            head = d.decompress(raw, first_limit)
+                            del raw
+                            if d.unconsumed_tail or len(head) > HEAVY_DECOMPRESSED_BYTES:
+                                upgraded = admission.upgrade_to_heavy(bucket, parse_kind, timeout=2.0)
+                                if upgraded is None:
+                                    self.close_connection = True
+                                    return self._send(503, {"error": "busy"})
+                                parse_kind = upgraded
+                                tail_limit = MAX_JSON - len(head)
+                                if d.unconsumed_tail and tail_limit <= 0:
+                                    return self._send(413, {"error": "decompressed_size"})
+                                tail = d.decompress(d.unconsumed_tail, tail_limit) if d.unconsumed_tail else b""
+                                if d.unconsumed_tail:
+                                    return self._send(413, {"error": "decompressed_size"})
+                                if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                                    return self._send(400, {"error": "incomplete_gzip"})
+                                raw = head + tail if tail else head
+                                del head, tail
+                            else:
+                                if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                                    return self._send(400, {"error": "incomplete_gzip"})
+                                raw = head
+                                del head
+                    elif parse_kind != "heavy" and len(raw) > HEAVY_DECOMPRESSED_BYTES:
                         upgraded = admission.upgrade_to_heavy(bucket, parse_kind, timeout=2.0)
                         if upgraded is None:
                             self.close_connection = True
